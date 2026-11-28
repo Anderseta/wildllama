@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -275,6 +276,13 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 		return
 	}
 	asset := imageAssetRecord{imageAsset: imageAsset{AssetID: id + "/" + filename, RequestID: requestID, SessionID: sessionID, JobID: id, Filename: filename, MIMEType: kind, Path: path, Width: config.Width, Height: config.Height}, OutputRoot: outputRoot, Input: true}
+	if sessionID == "" && requestID == "" {
+		asset.GeneratedAtMS = time.Now().UnixMilli()
+		name := c.Query("name")
+		if len(name) <= 255 && !strings.ContainsAny(name, "/\\\x00\r\n") {
+			asset.ReferenceName = name
+		}
+	}
 	if requestID != "" {
 		asset.UploadFingerprint = fingerprint
 	}

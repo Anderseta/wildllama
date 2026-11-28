@@ -106,6 +106,7 @@ type imageAsset struct {
 	SessionID       string  `json:"session_id,omitempty"`
 	JobID           string  `json:"job_id"`
 	Filename        string  `json:"filename"`
+	ReferenceName   string  `json:"reference_name,omitempty"`
 	MIMEType        string  `json:"mime_type"`
 	Path            string  `json:"path"`
 	Width           int     `json:"width"`
@@ -203,6 +204,7 @@ type imageService struct {
 	sessionDeleteErr  error
 	assetOwnersDirty  bool
 	assetCatalogError error
+	referencesIndexed bool
 	galleryIndexed    bool
 	galleryRevision   uint64
 	assetDeletions    map[string]imageAssetRecord
@@ -510,6 +512,8 @@ func (s *Server) registerImageRoutes(r *gin.Engine) {
 	r.POST("/api/images/jobs/by-request/:request_id/cancel", s.imageCancelHandler)
 	r.GET("/api/images/assets/:id/:filename", s.imageAssetHandler)
 	r.GET("/api/images/assets/:id/:filename/metadata", s.imageAssetMetadataHandler)
+	r.GET("/api/images/references", s.imageReferencesHandler)
+	r.POST("/api/images/references", s.imageReferencesHandler)
 	r.GET("/api/images/gallery", s.imageGalleryHandler)
 	r.DELETE("/api/images/gallery/day", s.imageGalleryDayDeleteHandler)
 	r.DELETE("/api/images/assets/:id/:filename", s.imageAssetDeleteHandler)

@@ -33,7 +33,7 @@ func (v *imageService) openImageCatalog() (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, record BLOB NOT NULL); CREATE TABLE IF NOT EXISTS catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`); err != nil {
+	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS reference_usage(id TEXT PRIMARY KEY, used INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS reference_usage_recent ON reference_usage(used DESC,id DESC); CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, record BLOB NOT NULL); CREATE TABLE IF NOT EXISTS catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -145,8 +145,23 @@ func (v *imageService) commitImageAssetsLocked(changed map[string]imageAssetReco
 		if _, err = tx.Exec(`INSERT INTO assets(id,record) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record`, id, data); err != nil {
 			return err
 		}
+		if asset.Input && asset.SessionID == "" && asset.RequestID == "" && asset.GeneratedAtMS > 0 {
+			if _, err := tx.Exec(recordReferenceUse, id, asset.GeneratedAtMS); err != nil {
+				return err
+			}
+		}
+		if !asset.Input && asset.SessionID == "" && asset.BatchIndex <= 1 {
+			for _, ref := range asset.ReferenceAssetIDs {
+				if _, err := tx.Exec(recordReferenceUse, ref, asset.GeneratedAtMS); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	for _, id := range removed {
+		if _, err := tx.Exec("DELETE FROM reference_usage WHERE id=?", id); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(`DELETE FROM assets WHERE id=?`, id); err != nil {
 			return err
 		}
