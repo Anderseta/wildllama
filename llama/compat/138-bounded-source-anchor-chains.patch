@@ -1,0 +1,205 @@
+--- a/common/mtp-edit-lookup.h
++++ b/common/mtp-edit-lookup.h
+@@ -12,8 +12,14 @@
+     static constexpr size_t anchor = 6;
+     static constexpr size_t slots = 8192;
+     static constexpr size_t limit = 32768;
+-    struct positions { uint16_t newest, previous; };
+-    std::vector<positions> offsets;
++    // Each position links to the previous end in its bucket. All end offsets
++    // fit in 16 bits; zero is the sentinel because the anchor is nonempty.
++    static constexpr size_t extended_min = 2048;
++    static constexpr size_t probe_limit = 12;
++    std::vector<uint16_t> offsets;
++    std::vector<uint16_t> previous;
++    std::vector<uint16_t> long_offsets;
++    static_assert(limit <= UINT16_MAX, "source offsets must fit");
+     tokens source;
+ 
+     // A prior source match is only a hint. Verify the accepted history again:
+@@ -105,25 +111,53 @@
+         return found;
+     }
+ 
+-    template<class At> static size_t bucket(At at) {
+-        uint32_t hash = 2166136261u;
++    template<class At> static uint32_t hash_anchor(At at, uint32_t hash = 2166136261u) {
+         for (size_t i = 0; i < anchor; ++i) { hash = (hash ^ uint32_t(at(i))) * 16777619u; }
+-        return hash % slots;
++        return hash;
+     }
+ 
+ public:
+     void begin(const tokens & prompt) {
+         last_source_end = 0;
+         observations = 0;
+-        offsets.clear();
+-        source.clear();
+-        if (prompt.size() < anchor + 2) { return; }
+         const size_t count = std::min(limit, prompt.size());
+-        source.assign(prompt.end() - count, prompt.end());
+-        offsets.assign(slots, {});
+-        for (size_t end = anchor; end + 2 <= count; ++end) {
+-            auto & entry = offsets[bucket([&](size_t i) { return source[end - anchor + i]; })];
+-            entry = {uint16_t(end), entry.newest};
++        if (count < anchor + 2) {
++            source.clear();
++            offsets.clear();
++            previous.clear();
++            long_offsets.clear();
++            return;
++        }
++        // Small prompts keep their original hash and two-position search.
++        size_t buckets = count < extended_min ? slots : 1;
++        while (buckets < count && buckets < slots) { buckets *= 2; }
++        const auto first = prompt.end() - count;
++        const bool use_long = count >= slots / 2;
++        size_t first_end = anchor;
++        // Only unchanged token prefixes in the same index layout can share
++        // postings. Recheck contents even when the new request has the same size.
++        if (offsets.size() == buckets && use_long == !long_offsets.empty() &&
++                count >= source.size() && std::equal(source.begin(), source.end(), first)) {
++            const size_t old_count = source.size();
++            if (old_count == count) { return; }
++            // Old ends through old_count-2 had two available continuation tokens.
++            first_end = old_count - 1;
++            source.insert(source.end(), first + old_count, prompt.end());
++        } else {
++            source.assign(first, prompt.end());
++            offsets.assign(buckets, 0);
++            long_offsets.assign(use_long ? buckets : 0, 0);
++        }
++        previous.resize(count - anchor - 1);
++        for (size_t end = first_end; end + 2 <= count; ++end) {
++            const auto key = hash_anchor([&](size_t i) { return source[end - anchor + i]; });
++            auto & entry = offsets[key & (buckets - 1)];
++            previous[end - anchor] = entry;
++            entry = static_cast<uint16_t>(end);
++            if (!long_offsets.empty() && end >= 2 * anchor) {
++                const auto long_key = hash_anchor([&](size_t i) { return source[end - 2 * anchor + i]; }, key);
++                long_offsets[long_key & (buckets - 1)] = entry;
++            }
+         }
+     }
+ 
+@@ -141,24 +175,37 @@
+             const auto at = [&](size_t i) {
+                 return i == anchor - 1 ? last : history[history.size() - (anchor - 1) + i];
+             };
+-            const auto entry = offsets[bucket(at)];
+-            auto matches = [&](size_t pos) {
+-                return pos && source[pos - 1] == last && std::equal(source.begin() + pos - anchor,
+-                    source.begin() + pos - 1, history.end() - (anchor - 1));
+-            };
+-            const bool newest = matches(entry.newest);
+-            const bool previous = matches(entry.previous);
+-            end = newest ? entry.newest : previous ? entry.previous : 0;
+-            if (newest && previous) {
+-                // Extend only ambiguous matches. Equal suffix lengths prefer the newest.
+-                for (size_t back = anchor; back < anchor + 32 && back <= history.size(); ++back) {
+-                    const auto token = history[history.size() - back];
+-                    const bool a = entry.newest > back && source[entry.newest - 1 - back] == token;
+-                    const bool b = entry.previous > back && source[entry.previous - 1 - back] == token;
+-                    if (!a || !b) {
+-                        if (b) { end = entry.previous; }
+-                        break;
+-                    }
++            // A hash collision must not displace a verified occurrence. Among
++            // repeated anchors, prefer the longest preceding match; ties keep
++            // the newest. Bound both adversarial chains and boilerplate scans.
++            const size_t max_extra = std::min(size_t(32), history.size() - (anchor - 1));
++            const auto key = hash_anchor(at);
++            const size_t mask = offsets.size() - 1;
++            if (!long_offsets.empty() && max_extra >= anchor) {
++                // An exact match of the entire comparison window already has the
++                // best possible score. A collision falls through to the short chain.
++                const auto long_key = hash_anchor([&](size_t i) { return history[history.size() - (2 * anchor - 1) + i]; }, key);
++                const size_t pos = long_offsets[long_key & mask];
++                const size_t span = anchor + max_extra;
++                if (pos >= span && source[pos - 1] == last &&
++                        std::equal(source.begin() + pos - span, source.begin() + pos - 1, history.end() - (span - 1))) {
++                    end = pos;
++                }
++            }
++            size_t best_extra = 0;
++            const size_t probes_max = source.size() < extended_min ? 2 : probe_limit;
++            for (size_t pos = end ? 0 : offsets[key & mask], probes = 0; pos && probes < probes_max;
++                 pos = previous[pos - anchor], ++probes) {
++                if (source[pos - 1] != last || !std::equal(source.begin() + pos - anchor,
++                        source.begin() + pos - 1, history.end() - (anchor - 1))) { continue; }
++                if (!end && (!previous[pos - anchor] || !max_extra)) { end = pos; break; }
++                size_t extra = 0;
++                while (extra < max_extra && pos > anchor + extra &&
++                       source[pos - anchor - extra - 1] == history[history.size() - anchor - extra]) { ++extra; }
++                if (!end || extra > best_extra) {
++                    end = pos;
++                    best_extra = extra;
++                    if (extra == max_extra) { break; }
+                 }
+             }
+             if (!end) { return false; }
+--- a/tests/test-server-mtp-depth.cpp
++++ b/tests/test-server-mtp-depth.cpp
+@@ -131,6 +131,62 @@
+     history = {1,2,3,4,5};
+     result.clear();
+     check(lookup.propose(history, 6, 2, result) && result.front() == 91, "hash collision hid verified older anchor");
++
++    // Recover an older code block hidden by both boilerplate and hash collisions.
++    source.assign(2048, 77);
++    for (int block = 0; block < 6; ++block) {
++        source.insert(source.end(), {700 + block, 1,2,3,4,5,6, 100 + block, 200 + block});
++    }
++    for (int block = 1; block <= 3; ++block) {
++        source.insert(source.end(), {900, 1 + block * 8192,2,3,4,5,6, 300,400});
++    }
++    lookup.begin(source);
++    history = {701,1,2,3,4,5};
++    result.clear();
++    check(lookup.propose(history, 6, 2, result) && result == std::vector<int32_t>({101,201}),
++          "older exact occurrence with the longest context was lost");
++    history = {1,2,3,4,5};
++    result.clear();
++    check(lookup.propose(history, 6, 2, result) && result.front() == 105,
++          "equally good repeated anchors must prefer the newest verified occurrence");
++
++    // More recent identical short anchors exceed the probe budget. Recover
++    // the earlier function only if its full preceding context actually matches.
++    source.assign(4096, 77);
++    for (int block = 0; block < 32; ++block) {
++        source.insert(source.end(), {701 + block, 11,12,13,14,15, 1,2,3,4,5,6, 111 + block, 222 + block});
++    }
++    lookup.begin(source);
++    history = {701,11,12,13,14,15,1,2,3,4,5};
++    result.clear();
++    check(lookup.propose(history, 6, 2, result) && result.front() == 111,
++          "exact long context hidden behind the short chain probe limit");
++    history[0] += 8192;
++    result.clear();
++    check(lookup.propose(history, 6, 2, result) && result.front() == 142,
++          "long-context hash collision bypassed token verification");
++
++    // Appending can index two formerly terminal tokens. A clipped window,
++    // changed prefix, shorter prompt or new index layout must match a fresh build.
++    source.clear();
++    for (size_t n : {8,9,10,63,2047,2048,2049,4095,4096,4097,8191,8192,32768,32771,2000,2000}) {
++        const size_t old_size = source.size();
++        source.resize(n);
++        for (size_t i = old_size; i < n; ++i) { source[i] = static_cast<int32_t>((i * 1777) % 50021); }
++        if (old_size == n) { source[n / 2] += 50021; }
++        lookup.begin(source);
++        common_mtp_edit_lookup fresh;
++        fresh.begin(source);
++        for (size_t end = 6; end + 2 <= n; ++end) {
++            if (end > 9 && end + 3 < n && end % 127 && end != n / 2 + 3) { continue; }
++            history.assign(source.begin() + (end > 38 ? end - 38 : 0), source.begin() + end - 1);
++            result.clear();
++            std::vector<int32_t> expected;
++            const bool want = fresh.propose(history, source[end-1], 4, expected);
++            check(lookup.propose(history, source[end-1], 4, result) == want && result == expected,
++                  "updated source index differs from a fresh request");
++        }
++    }
+ 
+     source = {10,11,12,13,14,15,41,20,21,22,41,23,24,25,41,26,27,28,41,29,30};
+     const auto ask = [&](const std::vector<int32_t> & confirmed) {

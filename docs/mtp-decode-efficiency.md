@@ -105,7 +105,7 @@ profile, the launcher also enables these native runner options:
 
 | Runner environment option | Effect |
 | --- | --- |
-| `WILDLLAMA_MTP_EDIT_LOOKUP` | Matches six confirmed tokens against the last 32,768 text prompt tokens and proposes a matching continuation. The target verifies each proposed token with its actual deterministic proposal probability. Cost is up to 144 KiB of host index and token storage per eligible slot. |
+| `WILDLLAMA_MTP_EDIT_LOOKUP` | Matches six confirmed tokens against the last 32,768 text prompt tokens and proposes a matching continuation. The target verifies each proposed token. At the longest supported prompt, the source tokens and index entries occupy 224 KiB of host memory per eligible slot. |
 | `WILDLLAMA_MTP_REUSE_TARGET_FENCE` | Reuses an immediately preceding target synchronization when the MTP consumer reads already-ready host embeddings. Other backends and state layouts retain their required waits. |
 
 Both accept an explicit runner override of `0`. The target weights, logits
@@ -140,9 +140,20 @@ reasoning tokens and requests for token probabilities take the full-row path.
 After three consecutive ambiguous rows the sampler waits 16 eligible rows
 before trying again. The selection uses host memory only.
 
-For edit drafts, a request-local index retains the two latest positions per
-anchor bucket. It verifies the six anchor tokens and compares up to 32 earlier
-tokens for ambiguous matches. The target still verifies the resulting proposal.
+When an edit loses its place in the source, the lookup checks two positions
+for prompts shorter than 2,048 tokens and up to twelve for longer prompts.
+It verifies all six anchor tokens and prefers the occurrence that matches the
+longest preceding context, up to 32 more tokens. Equal matches favor the
+newest occurrence. From 4,096 tokens, a second index can recover a match in
+one probe when the entire comparison window agrees. This helps distinguish
+functions with the same boilerplate and different literals. Following an
+already aligned span bypasses both searches.
+
+On a later turn the slot compares the retained source token IDs with the new
+prompt. If the indexed window is an exact prefix and the bucket layout still
+fits, only newly eligible positions are indexed. A different prefix, a shorter
+window, or a layout change triggers a rebuild. Each request starts with fresh
+alignment and substitution state.
 
 CUDA runners can opt into exact single-row top-k readback using
 `WILDLLAMA_EXACT_GPU_TOP_K=1` in the runner environment. With a supported leading
