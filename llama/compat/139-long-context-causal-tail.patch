@@ -1,0 +1,229 @@
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-kv-cache.h"
+ #include "llama-device-mask.h"
++#include "llama-long-context.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-io.h"
+@@ -774,10 +775,7 @@
+ bool llama_kv_cache::grow_compute_reservation(uint32_t required) {
+     if (!compute_reservation_tokens || required <= compute_reservation_tokens) { return false; }
+     const uint32_t previous = compute_reservation_tokens;
+-    const uint64_t doubled = uint64_t(previous) * 2;
+-    const uint64_t padding = std::max(n_pad, 256u);
+-    const uint64_t requested = std::max<uint64_t>(required, doubled);
+-    compute_reservation_tokens = uint32_t(std::min<uint64_t>(get_size(), (requested + padding - 1) / padding * padding));
++    compute_reservation_tokens = llama_next_compute_reservation(previous, required, get_size(), std::max(n_pad, 256u));
+     return compute_reservation_tokens > previous;
+ }
+ 
+@@ -1655,7 +1653,12 @@
+         auto * base=static_cast<uint8_t *>(ggml_backend_buffer_get_base(buf.get()));
+         for (auto * tensor=ggml_get_first_tensor(ctx.get());tensor;tensor=ggml_get_next_tensor(ctx.get(),tensor)) {
+             if (tensor->view_src) { continue; }
+-            if (!api->commit(buf.get(),static_cast<uint8_t *>(tensor->data)-base,tensor->nb[1]*tokens)) {
++            // All tensors are backed through the shared watermark. Trims
++            // lower it before releasing pages, and a failed grow never
++            // advances it. A retry can safely revisit just the new suffix.
++            const size_t stride = tensor->nb[1];
++            const size_t offset = static_cast<uint8_t *>(tensor->data) - base + stride*growth_committed_tokens;
++            if (!api->commit(buf.get(), offset, stride*(tokens - growth_committed_tokens))) {
+                 LLAMA_LOG_ERROR("KV growth: cannot commit %u cells within available CUDA memory/quota; logical context remains %u\n",tokens,get_size());
+                 return false;
+             }
+@@ -2368,6 +2371,26 @@
+ 
+     const T mask_keep = llama_cast<T>(0.0f);
+     const T mask_drop = llama_cast<T>(-INFINITY);
++
++    if constexpr (causal && !swa && !alibi) {
++        if (n_stream == 1 && ubatch->n_seqs_unq == 1 && n_tps <= 16 && n_kv >= 1024) {
++            const auto sequence = ubatch->seq_id[0][0];
++            const auto & cells = v_cells.at(seq_to_stream[sequence]);
++            bool complete = true;
++            for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
++                const auto x = is_2d ? ubatch->pos[i + 2*ubatch->n_tokens] : 0;
++                const auto y = is_2d ? ubatch->pos[i + ubatch->n_tokens] : 0;
++                if (!llama_fill_dense_causal_tail<is_2d>(cells, sequence, ubatch->pos[i], x, y,
++                            data + i*n_kv, uint32_t(n_kv), mask_keep, mask_drop)) {
++                    complete = false;
++                    break;
++                }
++            }
++            if (complete) {
++                return;
++            }
++        }
++    }
+ 
+     // the min position in the batch for each sequence
+     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+diff --git a/src/llama-long-context.h b/src/llama-long-context.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-long-context.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include "llama-kv-cells.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++
++// Long windows need bounded scratch headroom. This only sizes the next graph
++// reservation; the attention graph still sees every occupied KV cell.
++inline uint32_t llama_next_compute_reservation(
++        uint32_t previous, uint32_t required, uint32_t capacity, uint32_t padding) {
++    const uint64_t step = std::min(previous, 16384u);
++    const uint64_t wanted = std::max<uint64_t>(required, uint64_t(previous) + step);
++    return uint32_t(std::min<uint64_t>(capacity, ((wanted + padding - 1) / padding) * padding));
++}
++
++// Decode and short speculative verification usually query the newest positions.
++// When every occupied row belongs to this sequence, only future positions and
++// spatial ties can be hidden. Use the existing ordered index to find those
++// exceptions. Physical KV order need not match token order.
++template<bool spatial, typename T>
++bool llama_fill_dense_causal_tail(
++        const llama_kv_cells & cells, llama_seq_id sequence, llama_pos position,
++        llama_pos x, llama_pos y, T * row, uint32_t width, T keep, T drop) {
++    const uint32_t occupied = cells.used_max_p1();
++    const auto & positions = cells.seq_pos_get(sequence);
++    if (occupied > width || occupied != cells.get_used() || positions.size() != occupied) {
++        return false;
++    }
++
++    std::array<uint32_t, 32> hidden;
++    size_t count = 0, visited = 0;
++    for (auto it = positions.rbegin(); it != positions.rend(); ++it) {
++        const auto key = it->first;
++        if (key < position || (!spatial && key == position)) {
++            break;
++        }
++        if (++visited > hidden.size()) {
++            return false;
++        }
++        if (key > position || (spatial && cells.ext_get(it->second).is_2d_gt(x, y))) {
++            hidden[count++] = it->second;
++        }
++    }
++
++    std::fill_n(row, occupied, keep);
++    std::fill(row + occupied, row + width, drop);
++    for (size_t i = 0; i < count; ++i) {
++        row[hidden[i]] = drop;
++    }
++    return true;
++}
+diff --git a/tests/test-compute-growth.cpp b/tests/test-compute-growth.cpp
+--- a/tests/test-compute-growth.cpp
++++ b/tests/test-compute-growth.cpp
+@@ -6,6 +6,7 @@
+ #include "speculative.h"
+ #include "../src/llama-ext.h"
+ #include "../src/llama-kv-cache.h"
++#include "../src/llama-long-context.h"
+ #include "../src/llama-memory-hybrid.h"
+ 
+ #include <algorithm>
+@@ -311,6 +312,42 @@
+     std::puts("COMPUTE_GROWTH_MTP draft_flag_independent=1 attention_only_owner=1 actual_paged_reads=1 catchup_growth=1 greedy_proposals=identical PASS");
+ }
+ 
++static void check_long_context() {
++    require(llama_next_compute_reservation(512, 513, 65536, 256) == 1024, "early growth changed");
++    require(llama_next_compute_reservation(32768, 32769, 131072, 256) == 49152, "excess long-window headroom");
++    require(llama_next_compute_reservation(32768, 65537, 131072, 256) == 65792, "large batch under-reserved");
++    require(llama_next_compute_reservation(UINT32_MAX-255, UINT32_MAX, UINT32_MAX, 256) == UINT32_MAX,
++            "last growth wrapped");
++
++    llama_kv_cells cells;
++    cells.resize(96);
++    for (uint32_t i = 0; i < 80; ++i) {
++        cells.pos_set(i, (79-i)/2);
++        cells.ext_set(i, {int32_t(i%5), int32_t(i%7), int32_t(i)});
++        cells.seq_add(i, 1);
++        if (i%3 == 0) { cells.seq_add(i, 0); }
++    }
++    uint16_t row[96];
++    for (bool spatial : {false, true}) {
++        for (int p = 32; p <= 41; ++p) {
++            const bool ok = spatial ? llama_fill_dense_causal_tail<true>(cells, 1, p, 2, 3, row, 96, uint16_t(0), uint16_t(0xfc00)) :
++                                      llama_fill_dense_causal_tail<false>(cells, 1, p, 2, 3, row, 96, uint16_t(0), uint16_t(0xfc00));
++            require(ok, "dense shuffled positions declined");
++            for (uint32_t k = 0; k < 96; ++k) {
++                const bool visible = !cells.is_empty(k) && cells.seq_has(k,1) &&
++                    (cells.pos_get(k) < p || (cells.pos_get(k) == p && (!spatial || !cells.ext_get(k).is_2d_gt(2,3))));
++                require(row[k] == (visible ? 0 : 0xfc00), "indexed causal mask differs from cell-wise reference");
++            }
++        }
++    }
++    auto admitted = [&](uint32_t width, int seq, int p) {
++        return llama_fill_dense_causal_tail<true>(cells, seq, p, 0, 0, row, width, uint16_t(0), uint16_t(0xfc00));
++    };
++    require(!admitted(96, 0, 39) && !admitted(96, 1, 0) && !admitted(64, 1, 39), "unsafe layout accepted");
++    cells.rm(22);
++    require(!admitted(96, 1, 39), "hole in physical prefix accepted");
++}
++
+ int main(int argc, char ** argv) {
+     try {
+         std::setvbuf(stdout, nullptr, _IONBF, 0); gpu = argc == 2 && std::strcmp(argv[1], "--cuda") == 0;
+@@ -325,6 +362,7 @@
+             std::puts("SKIP: CUDA backend not built"); return 77;
+ #endif
+         }
++        check_long_context();
+         environment("WILDLLAMA_KV_CACHE_INITIAL_TOKENS", "256"); environment("WILDLLAMA_KV_CACHE_PAGING", "0");
+         environment("WILDLLAMA_GRAPH_VARIANTS_MIB", "0"); environment("WILDLLAMA_PAGED_DRAFT", "0");
+         llama_backend_init();
+diff --git a/tools/server/server-prefix-ram-budget.h b/tools/server/server-prefix-ram-budget.h
+--- a/tools/server/server-prefix-ram-budget.h
++++ b/tools/server/server-prefix-ram-budget.h
+@@ -9,6 +9,13 @@
+     size_t total = 0;
+     bool known = false;
+ };
++
++// Private snapshot allocations require both physical headroom and available
++// commit. Windows reports them independently, especially with a small page file.
++inline server_prefix_ram_info server_prefix_windows_ram(
++        size_t physical_available, size_t physical_total, size_t commit_available) {
++    return {std::min(physical_available, commit_available), physical_total, true};
++}
+ 
+ // This is an admission ceiling for optional cached snapshots, not a process
+ // memory limit. Live model/KV state is never discarded by this policy.
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -28,7 +28,8 @@
+     MEMORYSTATUSEX status = {};
+     status.dwLength = sizeof(status);
+     if (GlobalMemoryStatusEx(&status)) {
+-        return { size_t(status.ullAvailPhys), size_t(status.ullTotalPhys), true };
++        return server_prefix_windows_ram(size_t(status.ullAvailPhys), size_t(status.ullTotalPhys),
++                    size_t(status.ullAvailPageFile));
+     }
+ #elif defined(__linux__)
+     // MemFree alone ignores reclaimable page cache and would over-evict.
+diff --git a/tests/test-server-prefix-cache.cpp b/tests/test-server-prefix-cache.cpp
+--- a/tests/test-server-prefix-cache.cpp
++++ b/tests/test-server-prefix-cache.cpp
+@@ -358,6 +358,12 @@
+     constexpr size_t mib = 1024ull * 1024ull;
+     constexpr size_t gib = 1024ull * mib;
+     const size_t unlimited = std::numeric_limits<size_t>::max();
++    require(server_prefix_ram_budget(8*gib, 0, server_prefix_windows_ram(16*gib, 32*gib, gib/2)) == 0,
++        "optional snapshot exceeded Windows commit headroom");
++    require(server_prefix_ram_budget(8*gib, 0, server_prefix_windows_ram(gib/2, 32*gib, 16*gib)) == 0,
++        "optional snapshot exceeded physical headroom");
++    require(server_prefix_ram_budget(8*gib, 0, server_prefix_windows_ram(16*gib, 32*gib, 16*gib)) == 8*gib,
++        "ample headroom changed configured RAM budget");
+     require(server_prefix_ram_budget(8*gib, 0, {}) == 8*gib, "unknown memory changed configured ceiling");
+     require(server_prefix_ram_budget(0, 0, {}) == unlimited, "legacy unlimited ceiling changed");
+     require(server_prefix_ram_budget(8*gib, 2*gib, {2*gib, 32*gib, true}) == 2*gib + 2*gib - (32*gib)/20,
