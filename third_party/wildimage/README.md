@@ -159,6 +159,9 @@ add the reference contribution without allocating a separate output tensor.
 On compatible CUDA graphs, the FP8 packer reads the projected values using their
 original strides and rounds to FP16 on load. This avoids a separate FP16 value
 tensor while preserving the existing rounding and FP8 output.
+For single-video cross-attention, CUDA packs the projected queries directly
+from their head strides. It also packs keys directly when the text or reference
+has up to 512 tokens and computes the key means and value scales together.
 Larger head groups are split to limit temporary projection storage. From
 16,384 key tokens, the
 key means and value scales share a tiled reduction in the existing key scratch
