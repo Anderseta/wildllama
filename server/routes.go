@@ -1929,7 +1929,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 				ctx = c.Request.Context()
 			}
 			if resp, ok := s.modelCaches.show.GetCloudSWR(ctx, req); ok {
-				c.JSON(http.StatusOK, resp)
+				writeModelResponse(c, resp)
 				return
 			}
 		}
@@ -1962,7 +1962,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 			return
 		}
 
-		c.JSON(http.StatusOK, resp)
+		writeModelResponse(c, resp)
 		return
 	}
 
@@ -1991,7 +1991,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 		resp.ModelInfo["general.basename"] = requestedModel
 	}
 
-	c.JSON(http.StatusOK, resp)
+	writeModelResponse(c, resp)
 }
 
 func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
@@ -2282,7 +2282,7 @@ func (s *Server) ListHandler(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, api.ListResponse{Models: models})
+	writeModelResponse(c, api.ListResponse{Models: models})
 }
 
 func (s *Server) CopyHandler(c *gin.Context) {
@@ -2587,7 +2587,10 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.POST("/v1/completions", s.withInferenceRequestLogging("/v1/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.CompletionsMiddleware(), s.GenerateHandler)...)
 	r.POST("/v1/embeddings", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.EmbeddingsMiddleware(), s.EmbedHandler)
 	r.GET("/v1/models", middleware.ListMiddleware(), s.ListHandler)
-	r.GET("/v1/models/:model", cloudModelPathPassthroughMiddleware(cloudErrRemoteModelDetailsUnavailable), middleware.RetrieveMiddleware(), s.ShowHandler)
+	modelDetails := r.Group("/v1/models", cloudModelPathPassthroughMiddleware(cloudErrRemoteModelDetailsUnavailable), middleware.RetrieveMiddleware())
+	for _, path := range []string{"/:model", "/:model/:second", "/:model/:second/:third"} {
+		modelDetails.GET(path, s.ShowHandler)
+	}
 	r.POST("/v1/responses", s.withInferenceRequestLogging("/v1/responses", s.responsesCompactionMiddleware(), cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ResponsesMiddleware(lookupThinking), s.ChatHandler)...)
 	r.POST("/v1/responses/compact", s.ResponsesCompactHandler)
 	// OpenAI-compatible audio endpoints

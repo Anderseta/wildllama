@@ -1216,6 +1216,40 @@ func TestRoutes(t *testing.T) {
 			},
 		},
 		{
+			Name: "OpenAI retrieve namespaced model",
+			Setup: func(t *testing.T, req *http.Request) {
+				createTestModel(t, "creator/code:small")
+			},
+			Method: http.MethodGet,
+			Path:   "/v1/models/creator%2Fcode:small",
+			Expected: func(t *testing.T, resp *http.Response) {
+				var m openai.Model
+				if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+					t.Fatal(err)
+				}
+				if resp.StatusCode != http.StatusOK || m.Id != "creator/code:small" || m.OwnedBy != "creator" {
+					t.Fatalf("retrieved model: HTTP %d, %+v", resp.StatusCode, m)
+				}
+			},
+		},
+		{
+			Name: "OpenAI retrieve fully qualified model",
+			Setup: func(t *testing.T, req *http.Request) {
+				createTestModel(t, "example.com/creator/code:small")
+			},
+			Method: http.MethodGet,
+			Path:   "/v1/models/example.com/creator/code:small",
+			Expected: func(t *testing.T, resp *http.Response) {
+				var m openai.Model
+				if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+					t.Fatal(err)
+				}
+				if resp.StatusCode != http.StatusOK || m.Id != "example.com/creator/code:small" || m.OwnedBy != "creator" {
+					t.Fatalf("retrieved model: HTTP %d, %+v", resp.StatusCode, m)
+				}
+			},
+		},
+		{
 			Name:   "Method Not Allowed",
 			Method: http.MethodGet,
 			Path:   "/api/show",

@@ -364,7 +364,7 @@ func TestBuildModelListSummaryRejectsInvalidRunner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = displayRunnerForManifest(mf)
+	_, err = describeModelRows(mf.Name(), mf)
 	if err == nil || err.Error() != `unknown runner "bad"` {
 		t.Fatalf("error = %v, want unknown runner", err)
 	}

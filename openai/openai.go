@@ -508,18 +508,21 @@ func ToCompleteChunk(id string, r api.GenerateResponse) CompletionChunk {
 // ToListCompletion converts an api.ListResponse to ListCompletion
 func ToListCompletion(r api.ListResponse) ListCompletion {
 	var data []Model
-	for _, m := range r.Models {
+	if len(r.Models) > 0 {
+		data = make([]Model, len(r.Models))
+	}
+	for i, m := range r.Models {
 		id := m.Model
 		if id == "" {
 			id = m.Name
 		}
 
-		data = append(data, Model{
+		data[i] = Model{
 			Id:      id,
 			Object:  "model",
 			Created: m.ModifiedAt.Unix(),
 			OwnedBy: model.ParseName(id).Namespace,
-		})
+		}
 	}
 
 	return ListCompletion{
@@ -568,11 +571,22 @@ func ToEmbeddingList(model string, r api.EmbedResponse, encodingFormat string) E
 
 // floatsToBase64 encodes a []float32 to a base64 string
 func floatsToBase64(floats []float32) string {
-	buf := make([]byte, 4*len(floats))
-	for i, v := range floats {
-		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+	// Whole blocks contain a multiple of three bytes so only the last block
+	// needs base64 padding. The builder owns the returned string's storage.
+	var raw [768]byte
+	var encoded [1024]byte
+	var out strings.Builder
+	out.Grow(base64.StdEncoding.EncodedLen(len(floats) * 4))
+	for len(floats) > 0 {
+		n := min(len(floats), len(raw)/4)
+		for i, v := range floats[:n] {
+			binary.LittleEndian.PutUint32(raw[4*i:], math.Float32bits(v))
+		}
+		base64.StdEncoding.Encode(encoded[:], raw[:4*n])
+		out.Write(encoded[:base64.StdEncoding.EncodedLen(4*n)])
+		floats = floats[n:]
 	}
-	return base64.StdEncoding.EncodeToString(buf)
+	return out.String()
 }
 
 // ToModel converts an api.ShowResponse to Model

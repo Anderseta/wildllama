@@ -21,6 +21,7 @@ import (
 	"github.com/ollama/ollama/auth"
 	"github.com/ollama/ollama/envconfig"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/version"
 )
@@ -138,7 +139,7 @@ func cloudPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 
 func cloudModelPathPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		modelName := strings.TrimSpace(c.Param("model"))
+		modelName := strings.TrimSpace(middleware.ModelPathName(c))
 		if modelName == "" {
 			c.Next()
 			return

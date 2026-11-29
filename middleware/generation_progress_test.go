@@ -30,7 +30,8 @@ func (shortEventWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 func TestEventFramePreservesWireAndReportsShortWrite(t *testing.T) {
 	for _, name := range []string{"", "response.output_text.delta"} {
 		var out strings.Builder
-		if err := writeEventFrame(&out, name, "line\n<"); err != nil {
+		var writer eventFrameWriter
+		if err := writer.encode(&out, name, "line\n<"); err != nil {
 			t.Fatal(err)
 		}
 		want := "data: \"line\\n\\u003c\"\n\n"
@@ -40,7 +41,7 @@ func TestEventFramePreservesWireAndReportsShortWrite(t *testing.T) {
 		if got := out.String(); got != want {
 			t.Fatalf("frame = %q, want %q", got, want)
 		}
-		if err := writeEventFrame(shortEventWriter{}, name, 1); !errors.Is(err, io.ErrShortWrite) {
+		if err := writer.encode(shortEventWriter{}, name, 1); !errors.Is(err, io.ErrShortWrite) {
 			t.Fatalf("short write: %v", err)
 		}
 	}

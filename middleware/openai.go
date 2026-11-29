@@ -26,6 +26,7 @@ const maxDecompressedBodySize = 20 << 20
 
 type BaseWriter struct {
 	gin.ResponseWriter
+	frames eventFrameWriter
 }
 
 // A parser may withhold complete tool calls while receiving real model output.
@@ -106,41 +107,52 @@ type completionStreamError struct {
 	Code  *string `json:"code"`
 }
 
-func (e completionStreamError) write(w gin.ResponseWriter) error {
+func (e completionStreamError) write(w *BaseWriter) error {
 	response := openai.NewError(http.StatusInternalServerError, *e.Error)
 	response.Error.Code = e.Code
 	w.Header().Set("Content-Type", "text/event-stream")
-	return writeCompletionEvent(w, response)
+	return w.writeFrame("", response)
 }
 
-func writeCompletionEvent(w io.Writer, value any) error {
-	return writeEventFrame(w, "", value)
+func (w *BaseWriter) writeFrame(event string, value any) error {
+	return w.frames.encode(w.ResponseWriter, event, value)
 }
 
-func writeEventFrame(w io.Writer, event string, value any) error {
-	payload, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
+func (w *eventFrameWriter) encode(dst io.Writer, event string, value any) error {
+	w.dst, w.event = dst, event
+	return json.NewEncoder(w).Encode(value)
+}
+
+// Encode supplies a complete JSON value with its trailing newline. Frame it
+// in one transport write while the encoder still owns the JSON buffer.
+type eventFrameWriter struct {
+	dst   io.Writer
+	event string
+}
+
+func (w *eventFrameWriter) Write(payload []byte) (int, error) {
 	const prefix = "data: "
-	size := len(prefix) + len(payload) + 2
-	if event != "" {
-		size += len("event: ") + len(event) + 1
+	size := len(prefix) + len(payload) + 1
+	if w.event != "" {
+		size += len("event: ") + len(w.event) + 1
 	}
 	frame := make([]byte, 0, size)
-	if event != "" {
+	if w.event != "" {
 		frame = append(frame, "event: "...)
-		frame = append(frame, event...)
+		frame = append(frame, w.event...)
 		frame = append(frame, '\n')
 	}
 	frame = append(frame, prefix...)
 	frame = append(frame, payload...)
-	frame = append(frame, '\n', '\n')
-	n, err := w.Write(frame)
-	if err == nil && n != len(frame) {
-		return io.ErrShortWrite
+	frame = append(frame, '\n')
+	n, err := w.dst.Write(frame)
+	if err != nil {
+		return 0, err
 	}
-	return err
+	if n != len(frame) {
+		return 0, io.ErrShortWrite
+	}
+	return len(payload), nil
 }
 
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
@@ -152,7 +164,7 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 		return 0, err
 	}
 	if w.stream && frame.Error != nil {
-		if err := frame.write(w.ResponseWriter); err != nil {
+		if err := frame.write(&w.BaseWriter); err != nil {
 			return 0, err
 		}
 	} else if err := w.WriteModelResponse(frame.ChatResponse); err != nil {
@@ -201,7 +213,7 @@ func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 				if !w.toolCallSent && len(c.Choices) > 0 && len(c.Choices[0].Delta.ToolCalls) > 0 {
 					w.toolCallSent = true
 				}
-				if err := writeCompletionEvent(w.ResponseWriter, c); err != nil {
+				if err := w.writeFrame("", c); err != nil {
 					return err
 				}
 			}
@@ -212,7 +224,7 @@ func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 
 		if chatResponse.Done {
 			finishChunk := openai.FinishChunk(w.id, chatResponse, w.toolCallSent)
-			if err := writeCompletionEvent(w.ResponseWriter, finishChunk); err != nil {
+			if err := w.writeFrame("", finishChunk); err != nil {
 				return err
 			}
 
@@ -221,7 +233,7 @@ func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 				finishChunk.Usage = &u
 				finishChunk.Timings = openai.ToTimings(chatResponse.Metrics)
 				finishChunk.Choices = []openai.ChunkChoice{}
-				if err := writeCompletionEvent(w.ResponseWriter, finishChunk); err != nil {
+				if err := w.writeFrame("", finishChunk); err != nil {
 					return err
 				}
 			}
@@ -257,7 +269,7 @@ func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
 		return 0, err
 	}
 	if w.stream && frame.Error != nil {
-		if err := frame.write(w.ResponseWriter); err != nil {
+		if err := frame.write(&w.BaseWriter); err != nil {
 			return 0, err
 		}
 	} else if err := w.WriteModelResponse(frame.GenerateResponse); err != nil {
@@ -275,7 +287,7 @@ func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateRespons
 		}
 
 		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
-		if err := writeCompletionEvent(w.ResponseWriter, c); err != nil {
+		if err := w.writeFrame("", c); err != nil {
 			return err
 		}
 
@@ -285,7 +297,7 @@ func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateRespons
 				c.Usage = &u
 				c.Timings = openai.ToTimings(generateResponse.Metrics)
 				c.Choices = []openai.CompleteChunkChoice{}
-				if err := writeCompletionEvent(w.ResponseWriter, c); err != nil {
+				if err := w.writeFrame("", c); err != nil {
 					return err
 				}
 			}
@@ -319,13 +331,16 @@ func (w *ListWriter) writeResponse(data []byte) (int, error) {
 		return 0, err
 	}
 
-	w.ResponseWriter.Header().Set("Content-Type", "application/json")
-	err = json.NewEncoder(w.ResponseWriter).Encode(openai.ToListCompletion(listResponse))
-	if err != nil {
+	if err := w.WriteModelResponse(listResponse); err != nil {
 		return 0, err
 	}
 
 	return len(data), nil
+}
+
+func (w *ListWriter) WriteModelResponse(resp api.ListResponse) error {
+	w.ResponseWriter.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w.ResponseWriter).Encode(openai.ToListCompletion(resp))
 }
 
 func (w *ListWriter) Write(data []byte) (int, error) {
@@ -344,14 +359,16 @@ func (w *RetrieveWriter) writeResponse(data []byte) (int, error) {
 		return 0, err
 	}
 
-	// retrieve completion
-	w.ResponseWriter.Header().Set("Content-Type", "application/json")
-	err = json.NewEncoder(w.ResponseWriter).Encode(openai.ToModel(showResponse, w.model))
-	if err != nil {
+	if err := w.WriteModelResponse(&showResponse); err != nil {
 		return 0, err
 	}
 
 	return len(data), nil
+}
+
+func (w *RetrieveWriter) WriteModelResponse(resp *api.ShowResponse) error {
+	w.ResponseWriter.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w.ResponseWriter).Encode(openai.ToModel(*resp, w.model))
 }
 
 func (w *RetrieveWriter) Write(data []byte) (int, error) {
@@ -400,10 +417,23 @@ func ListMiddleware() gin.HandlerFunc {
 	}
 }
 
+// ModelPathName reconstructs the registry name from the retrieval route.
+func ModelPathName(c *gin.Context) string {
+	name := c.Param("model")
+	if second := c.Param("second"); second != "" {
+		name += "/" + second
+		if third := c.Param("third"); third != "" {
+			name += "/" + third
+		}
+	}
+	return name
+}
+
 func RetrieveMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		name := ModelPathName(c)
 		var b bytes.Buffer
-		if err := json.NewEncoder(&b).Encode(api.ShowRequest{Name: c.Param("model")}); err != nil {
+		if err := json.NewEncoder(&b).Encode(api.ShowRequest{Name: name}); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
@@ -412,7 +442,7 @@ func RetrieveMiddleware() gin.HandlerFunc {
 
 		w := &RetrieveWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},
-			model:      c.Param("model"),
+			model:      name,
 		}
 
 		c.Writer = w
@@ -561,7 +591,7 @@ type ResponsesWriter struct {
 }
 
 func (w *ResponsesWriter) writeEvent(eventType string, data any) error {
-	return writeSSE(w.ResponseWriter, eventType, data)
+	return w.writeSSE(eventType, data)
 }
 
 func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {

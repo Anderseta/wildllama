@@ -2,11 +2,28 @@ package openai
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/ollama/ollama/api"
 )
+
+func BenchmarkFloatsToBase64(b *testing.B) {
+	for _, width := range []int{128, 768, 4096} {
+		b.Run(strconv.Itoa(width), func(b *testing.B) {
+			values := make([]float32, width)
+			for i := range values {
+				values[i] = float32(i) / float32(width)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				floatsToBase64(values)
+			}
+		})
+	}
+}
 
 func TestToEmbeddingList(t *testing.T) {
 	testCases := []struct {
@@ -120,6 +137,21 @@ func TestFloatsToBase64(t *testing.T) {
 
 		if math.Abs(float64(decodedFloat-expected)) > 1e-6 {
 			t.Errorf("float[%d]: expected %f, got %f", i, expected, decodedFloat)
+		}
+	}
+}
+
+func TestFloatsToBase64BlockBoundaries(t *testing.T) {
+	for _, n := range []int{1, 2, 3, 191, 192, 193, 383, 384, 385, 4096} {
+		values := make([]float32, n)
+		raw := make([]byte, n*4)
+		for i := range values {
+			bits := uint32(i+1) * 0x9e3779b9
+			values[i] = math.Float32frombits(bits)
+			binary.LittleEndian.PutUint32(raw[i*4:], bits)
+		}
+		if floatsToBase64(values) != base64.StdEncoding.EncodeToString(raw) {
+			t.Fatalf("wire representation changed for %d values", n)
 		}
 	}
 }

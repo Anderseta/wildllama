@@ -2,12 +2,36 @@ package middleware
 
 import (
 	"encoding/json"
+	"io"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
 )
+
+func BenchmarkEventFrame(b *testing.B) {
+	for _, size := range []struct {
+		name, content string
+	}{
+		{"token", " pedaço"},
+		{"tool", strings.Repeat("arquivo<novo>\n", 512)},
+	} {
+		b.Run(size.name, func(b *testing.B) {
+			var writer eventFrameWriter
+			event := struct {
+				Delta string `json:"delta"`
+			}{size.content}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := writer.encode(io.Discard, "response.output_text.delta", event); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 // Account for the whole adapter, including the native JSON round trip when
 // a protocol writer has no direct frame path.

@@ -55,7 +55,7 @@ func (w *AnthropicWriter) writeError(data []byte) (int, error) {
 }
 
 func (w *AnthropicWriter) writeEvent(eventType string, data any) error {
-	return writeSSE(w.ResponseWriter, eventType, data)
+	return w.writeSSE(eventType, data)
 }
 
 func (w *AnthropicWriter) writeResponse(data []byte) (int, error) {
@@ -614,7 +614,7 @@ func (w *WebSearchAnthropicWriter) writePassthroughStreamChunk(chatResponse api.
 			w.terminalSent = true
 		}
 
-		if err := writeSSE(w.ResponseWriter, event.Event, event.Data); err != nil {
+		if err := w.writeSSE(event.Event, event.Data); err != nil {
 			return err
 		}
 	}
@@ -632,7 +632,7 @@ func (w *WebSearchAnthropicWriter) ensureStreamMessageStart(usage anthropic.Usag
 		inputTokens = w.estimatedInputTokens
 	}
 
-	if err := writeSSE(w.ResponseWriter, "message_start", anthropic.MessageStartEvent{
+	if err := w.writeSSE("message_start", anthropic.MessageStartEvent{
 		Type: "message_start",
 		Message: anthropic.MessagesResponse{
 			ID:      w.inner.id,
@@ -658,7 +658,7 @@ func (w *WebSearchAnthropicWriter) closeOpenStreamBlock() error {
 		return nil
 	}
 
-	if err := writeSSE(w.ResponseWriter, "content_block_stop", anthropic.ContentBlockStopEvent{
+	if err := w.writeSSE("content_block_stop", anthropic.ContentBlockStopEvent{
 		Type:  "content_block_stop",
 		Index: w.streamOpenBlockIndex,
 	}); err != nil {
@@ -677,7 +677,7 @@ func (w *WebSearchAnthropicWriter) writeStreamContentBlocks(content []anthropic.
 		index := w.streamNextIndex
 		if block.Type == "text" {
 			emptyText := ""
-			if err := writeSSE(w.ResponseWriter, "content_block_start", anthropic.ContentBlockStartEvent{
+			if err := w.writeSSE("content_block_start", anthropic.ContentBlockStartEvent{
 				Type:  "content_block_start",
 				Index: index,
 				ContentBlock: anthropic.ContentBlock{
@@ -692,7 +692,7 @@ func (w *WebSearchAnthropicWriter) writeStreamContentBlocks(content []anthropic.
 			if block.Text != nil {
 				text = *block.Text
 			}
-			if err := writeSSE(w.ResponseWriter, "content_block_delta", anthropic.ContentBlockDeltaEvent{
+			if err := w.writeSSE("content_block_delta", anthropic.ContentBlockDeltaEvent{
 				Type:  "content_block_delta",
 				Index: index,
 				Delta: anthropic.Delta{
@@ -703,7 +703,7 @@ func (w *WebSearchAnthropicWriter) writeStreamContentBlocks(content []anthropic.
 				return err
 			}
 		} else {
-			if err := writeSSE(w.ResponseWriter, "content_block_start", anthropic.ContentBlockStartEvent{
+			if err := w.writeSSE("content_block_start", anthropic.ContentBlockStartEvent{
 				Type:         "content_block_start",
 				Index:        index,
 				ContentBlock: block,
@@ -712,7 +712,7 @@ func (w *WebSearchAnthropicWriter) writeStreamContentBlocks(content []anthropic.
 			}
 		}
 
-		if err := writeSSE(w.ResponseWriter, "content_block_stop", anthropic.ContentBlockStopEvent{
+		if err := w.writeSSE("content_block_stop", anthropic.ContentBlockStopEvent{
 			Type:  "content_block_stop",
 			Index: index,
 		}); err != nil {
@@ -749,7 +749,7 @@ func (w *WebSearchAnthropicWriter) writeTerminalResponse(response anthropic.Mess
 		return err
 	}
 
-	if err := writeSSE(w.ResponseWriter, "message_delta", anthropic.MessageDeltaEvent{
+	if err := w.writeSSE("message_delta", anthropic.MessageDeltaEvent{
 		Type: "message_delta",
 		Delta: anthropic.MessageDelta{
 			StopReason: response.StopReason,
@@ -763,7 +763,7 @@ func (w *WebSearchAnthropicWriter) writeTerminalResponse(response anthropic.Mess
 		return err
 	}
 
-	if err := writeSSE(w.ResponseWriter, "message_stop", anthropic.MessageStopEvent{
+	if err := w.writeSSE("message_stop", anthropic.MessageStopEvent{
 		Type: "message_stop",
 	}); err != nil {
 		return err
@@ -922,13 +922,11 @@ func isCloudModelName(name string) bool {
 }
 
 // writeSSE writes a Server-Sent Event
-func writeSSE(w http.ResponseWriter, eventType string, data any) error {
-	if err := writeEventFrame(w, eventType, data); err != nil {
+func (w *BaseWriter) writeSSE(eventType string, data any) error {
+	if err := w.writeFrame(eventType, data); err != nil {
 		return err
 	}
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	w.Flush()
 	return nil
 }
 
