@@ -1,0 +1,231 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -485,28 +485,46 @@
+ }
+ 
+ #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+-// Widen eight E4M3 values directly into the same swizzled shared-memory
++// Widen E4M3 values directly into the same swizzled shared-memory
+ // fragment the FP16 kernel consumes. No full-length unpacked K/V buffer.
+ template<int stride_tile, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
+ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
+         const uint16_t * KV, half2 * tile, int D2, int stride_KV,
+         int row0, int row_count, const int32_t *) {
+     static_assert(!use_cp_async && !use_sparse, "packed E4M3 uses dense synchronous tiles");
+-    const int chunks = D2 / 4;
+-    for (int c = threadIdx.y * WARP_SIZE + threadIdx.x; c < nbatch_fa * chunks; c += nwarps * WARP_SIZE) {
+-        const int row = c / chunks;
+-        const int offset = (c % chunks) * 4;
+-        uint2 packed = {};
+-        if (!oob_check || row < row_count) {
+-            ggml_cuda_memcpy_1<8>(&packed, KV + int64_t(row0 + row) * stride_KV + offset);
+-        }
+-        alignas(16) const half2 widened[4] = {
+-            __nv_cvt_fp8x2_to_halfraw2(uint16_t(packed.x), __NV_E4M3),
+-            __nv_cvt_fp8x2_to_halfraw2(uint16_t(packed.x >> 16), __NV_E4M3),
+-            __nv_cvt_fp8x2_to_halfraw2(uint16_t(packed.y), __NV_E4M3),
+-            __nv_cvt_fp8x2_to_halfraw2(uint16_t(packed.y >> 16), __NV_E4M3),
+-        };
+-        ggml_cuda_memcpy_1<16>(swizzle<stride_tile>(tile, row * stride_tile + offset, row), widened);
++    // Issue independent 16-byte reads before widening them. A warp can have
++    // several cache rows in flight while keeping the same half2 MMA fragments.
++    constexpr int groups = 4;
++    constexpr int threads = nwarps * WARP_SIZE;
++    const int chunks = D2 / 8;
++    for (int base = threadIdx.y * WARP_SIZE + threadIdx.x; base < nbatch_fa * chunks; base += groups * threads) {
++        alignas(16) uint2 packed[groups][2] = {};
++#pragma unroll
++        for (int g = 0; g < groups; ++g) {
++            const int c = base + g * threads;
++            const int row = c / chunks;
++            if (row < nbatch_fa && (!oob_check || row < row_count)) {
++                ggml_cuda_memcpy_1<16>(packed[g], KV + int64_t(row0 + row) * stride_KV + (c % chunks) * 8);
++            }
++        }
++#pragma unroll
++        for (int g = 0; g < groups; ++g) {
++            const int c = base + g * threads;
++            const int row = c / chunks;
++            if (row >= nbatch_fa) { break; }
++#pragma unroll
++            for (int w = 0; w < 2; ++w) {
++                const uint2 p = packed[g][w];
++                alignas(16) const half2 widened[4] = {
++                    __nv_cvt_fp8x2_to_halfraw2(uint16_t(p.x), __NV_E4M3),
++                    __nv_cvt_fp8x2_to_halfraw2(uint16_t(p.x >> 16), __NV_E4M3),
++                    __nv_cvt_fp8x2_to_halfraw2(uint16_t(p.y), __NV_E4M3),
++                    __nv_cvt_fp8x2_to_halfraw2(uint16_t(p.y >> 16), __NV_E4M3),
++                };
++                const int offset = (c % chunks) * 8 + w * 4;
++                ggml_cuda_memcpy_1<16>(swizzle<stride_tile>(tile, row * stride_tile + offset, row), widened);
++            }
++        }
+     }
+ }
+ #endif
+@@ -658,6 +676,20 @@
+     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : (swz ? nbatch_V2 : nbatch_V2 + 4);
+ 
+     const int k_VKQ_0 = kb0 * nbatch_fa;
++    if constexpr (std::is_same<KVPair, uint16_t>::value && !last_iter) {
++        static_assert(DKQ == 256 && DV == 256 && !oob_check && !use_sparse, "dense padded E4M3 tiles required");
++        static_assert(nbatch_K2 % 8 == 0 && nbatch_V2 % 8 == 0, "unaligned packed tile");
++        // The next complete tile belongs to this Stream-K slice. Warm its two
++        // 128-byte lines per head/row while the current tile performs MMA.
++        constexpr int lines = DKQ / 128;
++        for (int i = threadIdx.y * WARP_SIZE + threadIdx.x; i < lines * nbatch_fa; i += nwarps * WARP_SIZE) {
++            const int row = k_VKQ_0 + nbatch_fa + i / lines;
++            const int col = (i % lines) * (128 / sizeof(KVPair));
++            ggml_cuda_prefetch_l2(K_h2 + int64_t(row) * stride_K + col);
++            ggml_cuda_prefetch_l2(V_h2 + int64_t(row) * stride_V + col);
++        }
++    }
++
+ #if defined(TURING_MMA_AVAILABLE)
+     T_C_KQ KQ_C[nbatch_fa/(np*(cols_per_warp == 8 ? T_C_KQ::I : T_C_KQ::J))];
+ #elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3766,7 +3766,7 @@
+         int32_t il) {
+     if (ggml_tensor * scale = mctx->get_k_scale(il)) {
+         // Store K/s and move its dequant scale to Q: (Q*s) dot (K/s) = Q dot K.
+-        q = ggml_mul(ctx, q, scale);
++        if (q) { q = ggml_mul(ctx, q, scale); }
+         if (k) {
+             k = ggml_div(ctx, k, scale);
+         }
+@@ -3810,7 +3810,7 @@
+     GGML_ASSERT(v_mla == nullptr);
+ 
+     if (inp->self_k_rot) {
+-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot);
++        if (q_cur) { q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot); }
+         k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot);
+     }
+ 
+@@ -3823,7 +3823,7 @@
+     // expand k later to enable rope fusion which directly writes into k-v cache
+     const auto * mctx_cur = inp->mctx;
+     build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
+-    ggml_build_forward_expand(gf, q_cur);
++    if (q_cur) { ggml_build_forward_expand(gf, q_cur); }
+     ggml_build_forward_expand(gf, v_cur);
+     ggml_build_forward_expand(gf, k_cur);
+ 
+@@ -3855,6 +3855,14 @@
+ 
+             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
++        }
++
++        // A draft catch-up with no output rows ends at the normal K/V writes.
++        // Rotation, scaling, cache row selection and storage types are shared
++        // with the decoding path above.
++        if (!q_cur) {
++            GGML_ASSERT(!paged_table && !wo && !kq_b && !sinks);
++            return nullptr;
+         }
+ 
+         k = paged_table ? mctx_cur->get_k_paged(ctx0, il) : mctx_cur->get_k(ctx0, il);
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -584,9 +584,12 @@
+     res->add_input(std::move(inp));
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+-
+     auto * inp_attn = build_attn_inp_kv();
++    // This single MTP block has no later layer consuming its attention output.
++    // With masked hidden outputs, zero output rows require only the cache write.
++    const bool store_only = n_outputs == 0 && cparams.embeddings_nextn_masked && !cparams.embeddings &&
++            !cparams.training && !cparams.cb_eval && !inp_attn->self_paged_table && !inp_attn->self_dense_fallback_mask;
++    ggml_tensor * inp_out_ids = store_only ? nullptr : build_inp_out_ids();
+ 
+     ggml_tensor * h_norm = build_norm(h_embd, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+     cb(h_norm, "mtp_hnorm", il);
+@@ -647,7 +650,10 @@
+ 
+     cur = build_attn(inp_attn,
+             nullptr, nullptr, nullptr,
+-            Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++            store_only ? nullptr : Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++    if (store_only) {
++        return;
++    }
+     cb(cur, "mtp_attn_pregate", il);
+ 
+     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+diff --git a/tests/test-mtp-state.cpp b/tests/test-mtp-state.cpp
+--- a/tests/test-mtp-state.cpp
++++ b/tests/test-mtp-state.cpp
+@@ -287,6 +287,49 @@
+     require(a.main == b.main && a.drft == b.drft && a.spec == b.spec, message);
+ }
+ 
++// K/V bytes after a no-output catch-up must match ordinary draft evaluation,
++// including after the following step consumes that cache.
++static void test_cache_only_catchup(llama_model * model, int width, bool flash) {
++    session run(model, 1, nullptr, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, false, flash);
++    auto * ctx = run.draft.get();
++    std::vector<float> hidden(4 * width);
++    for (size_t i = 0; i < hidden.size(); ++i) {
++        hidden[i] = float(int(i % 19) - 9) / 16.f;
++    }
++    auto decode = [&](int first, int count, bool output) {
++        common_batch batch(ctx);
++        for (int i = first; i < first + count; ++i) {
++            int row = batch.add(11 + i, i, 0, output);
++            batch.set_embd_state(row, {hidden.data() + i * width, 1, size_t(width)});
++        }
++        require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "draft cache-only decode");
++    };
++    auto kv = [&] {
++        size_t size = llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
++        std::vector<uint8_t> bytes(size);
++        require(size && llama_state_seq_get_data_ext(ctx, bytes.data(), size, 0, LLAMA_STATE_SEQ_FLAGS_NONE) == size,
++                "draft cache read");
++        return bytes;
++    };
++    auto logits = [&] {
++        decode(3, 1, true);
++        const float * values = llama_get_logits_ith(ctx, -1);
++        require(values != nullptr, "missing draft continuation logits");
++        return std::vector<float>(values, values + 64);
++    };
++    decode(0, 3, true);
++    auto reference = kv();
++    auto expected = logits();
++    run.clear();
++    decode(0, 3, false);
++    require(kv() == reference && logits() == expected, "cache-only catch-up changed KV or continuation");
++    run.clear();
++    llama_set_embeddings_nextn(ctx, true, false);
++    decode(0, 3, false);
++    require(llama_get_embeddings_nextn(ctx) != nullptr && kv() == reference,
++            "unmasked draft hidden rows missing after zero-output batch");
++}
++
+ static void test_selective_catchup(llama_model * model) {
+     const auto set_mode = [](const char * mode) {
+ #ifdef _WIN32
+@@ -464,6 +507,7 @@
+             setenv("WILDLLAMA_FP8_KV", "1", 1);
+ #endif
+             auto weights = tiny_model(gpu, 128);
++            test_cache_only_catchup(weights.get(), 128, true);
+             session test(weights.get(), 1, nullptr, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, false, true);
+             test.prefill({11, 12, 13});
+             auto state = test.save();
+@@ -476,6 +520,7 @@
+             return 0;
+         }
+         auto model = tiny_model();
++        test_cache_only_catchup(model.get(), 32, false);
+         require(llama_model_size(model.get()) < 4*1024*1024, "fixture exceeds 4 MiB");
+         // Exercise the public draft API on a real small recurrent model. The
+         // response source proposes a point mass, including for stochastic targets.
