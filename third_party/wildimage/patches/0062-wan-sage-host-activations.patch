@@ -1,0 +1,390 @@
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -13,6 +13,7 @@
+ #include "core/segment_weight_pipeline.h"
+ #include "core/tensor_ggml.hpp"
+ #include "core/util.h"
++#include "core/wan_activation_spill.h"
+ 
+ std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine() {
+     if (execution_engine_ == nullptr) {
+@@ -596,6 +597,10 @@
+         const bool profile_diffusion = video_progress && std::getenv("WILDLLAMA_WAN_TIMINGS");
+         int64_t weight_us = 0, execute_us = 0;
+         int64_t last_video_report = 0;
++        // Reuse pinned allocations across layers of this evaluation. Keep mapped
++        // pages only for this denoiser evaluation, never across jobs or steps.
++        using Buffer = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
++        std::vector<Buffer> host_slots;
+         if (video_progress) LOG_INFO("wildvideo segment 0/%zu", plan.segments.size());
+         for (size_t index = 0; index < plan.segments.size(); ++index) {
+             const auto& segment = plan.segments[index];
+@@ -647,6 +652,85 @@
+             }
+             const size_t cut_bytes = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
+             size_t new_cache_bytes = add_bytes(cut_bytes, session_.cache_.pending_bytes(segment_graph));
++            auto spill_projections = [&]() {
++                if (cache_outputs.size() == 1) {
++                    auto* output = const_cast<ggml_tensor*>(*cache_outputs.begin());
++                    if (session_.cut_cache_.reuse_residual(output, segment)) {
++                        new_cache_bytes = add_bytes(session_.cut_cache_.estimate_output_bytes(graph, segment),
++                                                    session_.cache_.pending_bytes(segment_graph));
++                        measurement = measure(segment_graph, &cache_outputs);
++                        cache_outputs.clear(); // Already bound to the retired residual.
++                        if (!measurement.buffers.empty() && fits(memory_requests(measurement.buffers, new_cache_bytes), weights.params(index))) {
++                            host_slots.clear();
++                            return true;
++                        }
++                    }
++                }
++                std::vector<ggml_tensor*> candidates;
++                for (auto name : {"wan.sage.value", "wan.sage.key", "wan.sage.query", "wan.sage.input", "wan.sage.heads", "wan.sage.ffn", "wan.sage.raw_key"}) {
++                    auto* t = ggml_graph_get_tensor(segment_graph, name);
++                    if (t && !t->buffer && !t->data && !t->view_src && t->op != GGML_OP_NONE &&
++                        t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)) candidates.push_back(t);
++                }
++                if (candidates.empty() || !session_.workspace_.release()) return false;
++                sync_runtime_residency();
++                // Prefer the least host traffic. For equal sizes, the order above
++                // prioritizes the per-head tensors over the input to three projections.
++                struct Placement {
++                    size_t bytes;
++                    unsigned mask;
++                    bool operator<(const Placement& other) const {
++                        return bytes != other.bytes ? bytes < other.bytes : mask < other.mask;
++                    }
++                };
++                std::vector<Placement> placements;
++                for (unsigned mask = 1; mask < (1u << candidates.size()); ++mask) {
++                    size_t bytes = 0;
++                    for (size_t i = 0; i < candidates.size(); ++i) {
++                        if (mask & (1u << i)) bytes = add_bytes(bytes, ggml_nbytes(candidates[i]));
++                    }
++                    placements.push_back({bytes, mask});
++                }
++                std::sort(placements.begin(), placements.end());
++                for (const auto& placement : placements) {
++                    std::vector<ggml_tensor*> selected;
++                    for (size_t i = 0; i < candidates.size(); ++i) {
++                        if (placement.mask & (1u << i)) selected.push_back(candidates[i]);
++                    }
++                    auto external = cache_outputs;
++                    external.insert(selected.begin(), selected.end());
++                    auto trial = measure(segment_graph, &external);
++                    if (trial.buffers.empty() || !fits(memory_requests(trial.buffers, new_cache_bytes), weights.params(index))) continue;
++                    std::stable_sort(selected.begin(), selected.end(), [](auto* a, auto* b) { return ggml_nbytes(a) > ggml_nbytes(b); });
++                    if (host_slots.size() > selected.size()) host_slots.erase(host_slots.begin() + selected.size(), host_slots.end());
++                    if (!session_.workspace_.prepare(trial)) return false;
++                    for (size_t i = 0; i < host_slots.size(); ++i) {
++                        const size_t size = ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(session_.backend_), selected[i]);
++                        if (ggml_backend_buffer_get_size(host_slots[i].get()) != size) host_slots[i].reset();
++                    }
++                    for (size_t i = 0; i < selected.size(); ++i) {
++                        const size_t size = ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(session_.backend_), selected[i]);
++                        if (i == host_slots.size()) host_slots.emplace_back(nullptr, ggml_backend_buffer_free);
++                        if (!host_slots[i]) {
++                            host_slots[i].reset(sd_wan_alloc_mapped_activation(session_.backend_, size));
++                            if (!host_slots[i]) return false;
++                        }
++                    }
++                    for (size_t i = 0; i < selected.size(); ++i) {
++                        auto buffer = host_slots[i].get();
++                        if (ggml_backend_tensor_alloc(buffer, selected[i], ggml_backend_buffer_get_base(buffer)) != GGML_STATUS_SUCCESS) return false;
++                    }
++                    measurement = std::move(trial);
++                    LOG_INFO("Wan SageAttention: %zu activation(s) in mapped RAM for %s (%.0f MiB)", selected.size(),
++                             segment.group_name.c_str(), placement.bytes / 1048576.);
++                    return true;
++                }
++                return false;
++            };
++            const bool wan_block = segmented && !is_multi_device() && (segment.group_name.rfind("wan.self.", 0) == 0 ||
++                                   segment.group_name.rfind("wan.cross.", 0) == 0 || segment.group_name.rfind("wan.blocks.", 0) == 0);
++            bool may_spill = wan_block;
++            bool used_spill = false;
+             auto ensure_capacity   = [&]() {
+                 sync_runtime_residency();
+                 auto requests = memory_requests(measurement.buffers, new_cache_bytes);
+@@ -660,7 +744,24 @@
+                     sync_runtime_residency();
+                     requests = memory_requests(measurement.buffers, new_cache_bytes);
+                 }
+-                const bool ready = weights.ensure_segment_capacity(index, requests);
++                bool ready;
++                if (may_spill && sd_backend_is(session_.backend_, "CUDA") &&
++                    (ggml_graph_get_tensor(segment_graph, "wan.sage.query") || ggml_graph_get_tensor(segment_graph, "wan.sage.ffn"))) {
++                    // Give normal eviction first opportunity. An optional probe
++                    // must not turn a recovered allocation into a GPU failure.
++                    may_spill = false;
++                    {
++                        wildimage_ram::OptionalWork probe;
++                        ready = weights.ensure_segment_capacity(index, requests);
++                    }
++                    if (!ready) {
++                        used_spill = spill_projections();
++                        ready = used_spill;
++                    }
++                    if (!ready) wildimage_ram::gpu_failure();
++                } else {
++                    ready = weights.ensure_segment_capacity(index, requests);
++                }
+                 if (!ready && manager != nullptr) {
+                     last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+                 }
+@@ -670,6 +771,8 @@
+             if (!weights.segment_start(index, ensure_capacity)) {
+                 return fail_segment("weight preparation");
+             }
++            may_spill = false;
++            if (wan_block && !used_spill && segment.group_name.rfind("wan.self.", 0) == 0) host_slots.clear();
+             if (profile_diffusion) weight_us += ggml_time_us() - phase_start;
+             // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
+             if (!session_.workspace_.prepare(measurement)) {
+diff --git a/src/core/ggml_extend_backend.cpp b/src/core/ggml_extend_backend.cpp
+--- a/src/core/ggml_extend_backend.cpp
++++ b/src/core/ggml_extend_backend.cpp
+@@ -1,9 +1,13 @@
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_extensions.h"
++#include "core/wan_activation_spill.h"
++#include "core/wildimage_ram_budget.h"
+ 
+ #include <algorithm>
+ #include <cctype>
+ #include <cstdlib>
++#include <cstring>
++#include <memory>
+ #include <mutex>
+ #include <sstream>
+ #include <stdexcept>
+@@ -13,6 +17,9 @@
+ 
+ #ifdef SD_USE_CUDA
+ #include <cuda.h>
++#ifndef SD_USE_UPSTREAM_GGML
++#include "ggml-backend-impl.h"
++#endif
+ #endif
+ 
+ #ifdef SD_USE_HIP
+@@ -22,6 +29,95 @@
+ #include "core/ggml_compat.h"
+ #include "core/util.h"
+ #include "stable-diffusion.h"
++
++ggml_backend_buffer_t sd_wan_alloc_mapped_activation(ggml_backend_t backend, size_t bytes) {
++#if defined(SD_USE_CUDA) && !defined(SD_USE_UPSTREAM_GGML)
++    if (!backend || !bytes || !sd_backend_is(backend, "CUDA")) return nullptr;
++    const auto device = ggml_backend_get_device(backend);
++    ggml_backend_dev_props props{};
++    ggml_backend_dev_get_props(device, &props);
++    if (!props.caps.host_buffer || !props.device_id) return nullptr;
++    auto memory = wildimage_ram::system_memory();
++#ifdef _WIN32
++    MEMORYSTATUSEX state{};
++    state.dwLength = sizeof(state);
++    if (!GlobalMemoryStatusEx(&state)) return nullptr;
++    memory.available = std::min<uint64_t>(memory.available, state.ullAvailPageFile);
++#endif
++    const auto available = wildimage_ram::effective_limit(0, memory);
++    if (bytes > available) {
++        LOG_WARN("Wan SageAttention needs %.0f MiB of mapped RAM; system headroom is %.0f MiB",
++                 bytes / 1048576., available / 1048576.);
++        wildimage_ram::budget().fail();
++        return nullptr;
++    }
++
++    struct Mapped {
++        wildimage_ram::Reservation ram;
++        CUdevice device{};
++        CUcontext context = nullptr;
++        void* base = nullptr;
++        ~Mapped() {
++            if (!context) return;
++            if (base && cuCtxPushCurrent(context) == CUDA_SUCCESS) {
++                cuMemFreeHost(base);
++                CUcontext popped;
++                cuCtxPopCurrent(&popped);
++            }
++            cuDevicePrimaryCtxRelease(device);
++        }
++    };
++    auto allocation = std::make_unique<Mapped>();
++    if (!allocation->ram.try_reset(bytes)) {
++        LOG_WARN("Wan SageAttention needs %.0f MiB of mapped RAM; %.0f MiB remains in the host budget",
++                 bytes / 1048576., wildimage_ram::budget().remaining() / 1048576.);
++        wildimage_ram::budget().fail();
++        return nullptr;
++    }
++    int maps_host = 0;
++    if (cuDeviceGetByPCIBusId(&allocation->device, props.device_id) != CUDA_SUCCESS ||
++        cuDeviceGetAttribute(&maps_host, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, allocation->device) != CUDA_SUCCESS ||
++        !maps_host || cuDevicePrimaryCtxRetain(&allocation->context, allocation->device) != CUDA_SUCCESS) return nullptr;
++    if (cuCtxPushCurrent(allocation->context) != CUDA_SUCCESS) return nullptr;
++    CUdeviceptr alias = 0;
++    const auto allocated = cuMemHostAlloc(&allocation->base, bytes, CU_MEMHOSTALLOC_DEVICEMAP);
++    bool accessible = allocated == CUDA_SUCCESS &&
++                      cuMemHostGetDevicePointer(&alias, allocation->base, 0) == CUDA_SUCCESS &&
++                      alias == reinterpret_cast<uintptr_t>(allocation->base);
++    CUcontext popped;
++    cuCtxPopCurrent(&popped);
++    if (!accessible) {
++        if (allocated == CUDA_ERROR_OUT_OF_MEMORY) {
++            LOG_WARN("CUDA could not pin %.0f MiB of system memory for Wan SageAttention", bytes / 1048576.);
++            wildimage_ram::budget().fail();
++        }
++        return nullptr;
++    }
++    // Expose the verified device address as CUDA storage, so ggml keeps each
++    // head's packing and attention on CUDA instead of copying the entire base
++    // tensor to VRAM. The CUDA allocator never owns or frees this address.
++    ggml_backend_buffer_i iface{};
++    iface.free_buffer = [](ggml_backend_buffer_t b) { delete static_cast<Mapped*>(b->context); };
++    iface.get_base = [](ggml_backend_buffer_t b) { return static_cast<Mapped*>(b->context)->base; };
++    iface.set_tensor = [](ggml_backend_buffer_t, ggml_tensor* t, const void* src, size_t off, size_t n) {
++        std::memcpy(static_cast<char*>(t->data) + off, src, n);
++    };
++    iface.get_tensor = [](ggml_backend_buffer_t, const ggml_tensor* t, void* dst, size_t off, size_t n) {
++        std::memcpy(dst, static_cast<const char*>(t->data) + off, n);
++    };
++    iface.memset_tensor = [](ggml_backend_buffer_t, ggml_tensor* t, uint8_t value, size_t off, size_t n) {
++        std::memset(static_cast<char*>(t->data) + off, value, n);
++    };
++    iface.clear = [](ggml_backend_buffer_t b, uint8_t value) {
++        std::memset(static_cast<Mapped*>(b->context)->base, value, ggml_backend_buffer_get_size(b));
++    };
++    auto buffer = ggml_backend_buffer_init(ggml_backend_get_default_buffer_type(backend), iface, allocation.get(), bytes);
++    if (buffer) allocation.release();
++    return buffer;
++#else
++    return nullptr;
++#endif
++}
+ 
+ static std::string trim_copy(const std::string& value) {
+     size_t begin = 0;
+diff --git a/src/core/runner_cache.cpp b/src/core/runner_cache.cpp
+--- a/src/core/runner_cache.cpp
++++ b/src/core/runner_cache.cpp
+@@ -176,6 +176,29 @@
+     bool GraphCutTensorCache::can_bind_output(ggml_backend_t backend, const ggml_tensor* tensor) {
+         return tensor != nullptr && tensor->view_src == nullptr && tensor->op != GGML_OP_NONE &&
+                ggml_is_contiguous(tensor) && ggml_backend_supports_op(backend, tensor);
++    }
++
++    bool GraphCutTensorCache::reuse_residual(ggml_tensor* output, const ggml_graph_cut::Segment& segment) {
++        // Wan self-attention has a single terminal residual add. Every other
++        // read of the old residual feeds that add and has therefore finished.
++        if (!output || output->op != GGML_OP_ADD || output->view_src || segment.output_node_indices.size() != 1)
++            return false;
++        auto* input = output->src[0];
++        if (!input || input->op != GGML_OP_NONE || input->view_src || !input->buffer ||
++            output->type != GGML_TYPE_F32 || input->type != output->type ||
++            !ggml_are_same_shape(input, output) || !ggml_are_same_stride(input, output) ||
++            segment.future_cut_names.count(input->name) || tensors_.count(output->name)) return false;
++        auto it = tensors_.find(input->name);
++        if (it == tensors_.end() || it->second->buffer != input->buffer || it->second->tensor->data != input->data)
++            return false;
++        auto entry = tensors_.extract(it);
++        entry.key() = output->name;
++        output->buffer = input->buffer;
++        output->data = input->data;
++        output->extra = input->extra;
++        ggml_set_name(entry.mapped()->tensor, output->name);
++        tensors_.insert(std::move(entry));
++        return true;
+     }
+ 
+     bool GraphCutTensorCache::bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs) {
+diff --git a/src/core/runner_cache.h b/src/core/runner_cache.h
+--- a/src/core/runner_cache.h
++++ b/src/core/runner_cache.h
+@@ -63,6 +63,7 @@
+         size_t estimate_output_bytes(ggml_cgraph* graph,
+                                      const ggml_graph_cut::Segment& segment) const;
+         static bool can_bind_output(ggml_backend_t backend, const ggml_tensor* tensor);
++        bool reuse_residual(ggml_tensor* output, const ggml_graph_cut::Segment& segment);
+         bool bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs);
+         ggml_status capture(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment, const char* log_desc);
+         void prune(const std::unordered_set<std::string>& keep_names);
+diff --git a/src/core/wan_activation_spill.h b/src/core/wan_activation_spill.h
+new file mode 100644
+--- /dev/null
++++ b/src/core/wan_activation_spill.h
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include "ggml-backend.h"
++
++// CUDA-accessible host storage for contiguous FP32 intermediates. The caller
++// retains the allocation until the last GPU access has synchronized.
++ggml_backend_buffer_t sd_wan_alloc_mapped_activation(ggml_backend_t backend, size_t bytes);
++
+diff --git a/src/model/diffusion/wan.hpp b/src/model/diffusion/wan.hpp
+--- a/src/model/diffusion/wan.hpp
++++ b/src/model/diffusion/wan.hpp
+@@ -109,6 +109,11 @@
+             return value && std::strcmp(value, "sage_fp8") == 0;
+         }();
+         return enabled;
++    }
++
++    inline void mark_sage_storage(ggml_tensor* tensor, const char* name) {
++        auto* owner = tensor->view_src ? tensor->view_src : tensor;
++        if (owner->op != GGML_OP_NONE && !sd::ggml_graph_cut::is_graph_cut_tensor(owner)) ggml_set_name(owner, name);
+     }
+ 
+     [[noreturn]] inline void wan_sage_unavailable(GGMLRunnerContext* ctx, const char* reason,
+@@ -315,7 +320,8 @@
+             auto norm_q = std::dynamic_pointer_cast<UnaryBlock>(blocks["norm_q"]);
+             auto norm_k = std::dynamic_pointer_cast<UnaryBlock>(blocks["norm_k"]);
+ 
+-            auto k = norm_k->forward(ctx, k_proj->forward(ctx, x));
++            auto key_projection = k_proj->forward(ctx, x);
++            auto k = norm_k->forward(ctx, key_projection);
+             auto v = v_proj->forward(ctx, x);
+             k = ggml_reshape_4d(ctx->ggml_ctx, k, head_dim, num_heads, n_token, N);  // [N, n_token, n_head, d_head]
+             v = ggml_reshape_4d(ctx->ggml_ctx, v, head_dim, num_heads, n_token, N);  // [N, n_token, n_head, d_head]
+@@ -332,8 +338,16 @@
+                     (ctx->attn_scale > 0.f && ctx->attn_scale != 1.f) ? "custom self-attention scale unsupported" : nullptr;
+                 if (reason) wan_sage_unavailable(ctx, reason, x, k, v);
+                 auto query = norm_q->forward(ctx, q_proj->forward(ctx, x));
++                // Ownership hints for the pressure-only activation planner.
++                mark_sage_storage(query, "wan.sage.query");
++                mark_sage_storage(key_projection, "wan.sage.raw_key");
++                mark_sage_storage(k, "wan.sage.key");
++                mark_sage_storage(v, "wan.sage.value");
++                mark_sage_storage(x, "wan.sage.input");
+                 query = ggml_reshape_4d(ctx->ggml_ctx, query, head_dim, num_heads, n_token, 1);
+                 auto out = attention_by_head(ctx, query, k, v, pe, wan_head_group(head_dim, n_token), true);
++                if (out->op == GGML_OP_CONCAT && out->src[0]->op == GGML_OP_CONCAT)
++                    ggml_set_name(out->src[0], "wan.sage.heads");
+                 return o_proj->forward(ctx, out);
+             }
+ #endif
+@@ -384,8 +398,12 @@
+             (ctx->attn_scale > 0.f && ctx->attn_scale != 1.f) ? "custom cross-attention scale unsupported" : nullptr;
+         if (reason) wan_sage_unavailable(ctx, reason, q, k, v);
+         auto split = [&](ggml_tensor* t) { return ggml_reshape_4d(ctx->ggml_ctx, t, d, heads, t->ne[1], 1); };
+-        return attention_by_head(ctx, split(q), split(k), split(v), nullptr, wan_head_group(d, q->ne[1]), true,
++        mark_sage_storage(q, "wan.sage.query");
++        auto* out = attention_by_head(ctx, split(q), split(k), split(v), nullptr, wan_head_group(d, q->ne[1]), true,
+                                  image_k ? split(image_k) : nullptr, image_v ? split(image_v) : nullptr);
++        if (out->op == GGML_OP_CONCAT && out->src[0]->op == GGML_OP_CONCAT)
++            mark_sage_storage(out->src[0], "wan.sage.heads");
++        return out;
+     }
+ #endif
+ 
+@@ -688,7 +706,10 @@
+                     auto last = self(self, at + left, count - left);
+                     return ggml_concat(ctx->ggml_ctx, first, last, 1);
+                 };
++                if (wan_sage_requested()) mark_sage_storage(y, "wan.sage.ffn");
+                 y = eval_range(eval_range, 0, y->ne[1]);
++                if (wan_sage_requested() && y->op == GGML_OP_CONCAT && y->src[0]->op == GGML_OP_CONCAT)
++                    mark_sage_storage(y->src[0], "wan.sage.heads");
+             } else {
+                 y = feed_forward(y);
+             }
