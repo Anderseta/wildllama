@@ -74,6 +74,21 @@ func WanVRAMShortfall(log string) string {
 	return "VRAM insuficiente. " + strings.Join(reasons, " ") + " Reduza o número de quadros ou a resolução."
 }
 
+// These are native terminal admission failures. The process exit code decides
+// whether they should be surfaced, independently of earlier device-fit probes.
+var wanHostCapacity = regexp.MustCompile(`(?i)wan sageattention needs ([0-9]+) mib of (?:additional ram for the block, |mapped ram; (?:system headroom is )?)([0-9]+) mib\b`)
+var wanHostPin = regexp.MustCompile(`(?i)cuda could not pin ([0-9]+) mib of system memory for wan sageattention`)
+
+func wanRAMShortfall(line string) string {
+	if m := wanHostCapacity.FindStringSubmatch(line); m != nil {
+		return fmt.Sprintf("RAM insuficiente para o Wan usar a GPU com apoio da RAM. A etapa precisava de mais %s MiB e havia %s MiB disponíveis para essa reserva.", m[1], m[2])
+	}
+	if m := wanHostPin.FindStringSubmatch(line); m != nil {
+		return fmt.Sprintf("O CUDA não conseguiu reservar %s MiB de RAM para acesso direto pela GPU.", m[1])
+	}
+	return ""
+}
+
 func (p Profile) IsWanRapid() bool { return p.ModelID == WanRapidI2V || p.ModelID == WanRapidT2V }
 
 // The Wan pipeline holds an RGB float32 clip on the host for VAE conditioning

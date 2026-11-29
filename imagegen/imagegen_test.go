@@ -150,6 +150,13 @@ func fakeChild(mode string) {
 	if err != nil || !strings.Contains(string(prompt), "literal --prompt ; &") {
 		os.Exit(3)
 	}
+	if mode == "wan-activation-ram" {
+		fmt.Fprintln(os.Stderr, "[W] Wan SageAttention needs 1840 MiB of additional RAM for the block, 916 MiB available")
+		for range 25 {
+			fmt.Fprintln(os.Stderr, "finalizing native resources")
+		}
+		os.Exit(RAMBudgetExitCode)
+	}
 	if mode == "ram-budget" {
 		fmt.Fprintln(os.Stderr, "managed RAM budget exhausted")
 		os.Exit(RAMBudgetExitCode)

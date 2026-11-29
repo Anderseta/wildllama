@@ -697,48 +697,23 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		residentFailedAt = r.GPUResidentFailedAtMiB
 		log.emit(Progress{Phase: "ram_offload", Message: "Reutilizando a execução em GPU com apoio da RAM, validada neste lote."}, true)
 	}
-	var reference, checkpoint wanReference
-	if r.Video != nil && !r.CPUOnly && p.OffloadToCPU && p.ModelID == WanRapidI2V {
-		latentBytes := WanLatentBytes(p.Width, p.Height, r.Video.Frames)
-		budget := int64(256 << 20)
-		if p.MaxRAMMiB > 0 {
-			budget = min(budget, (int64(p.MaxRAMMiB)<<20)/16)
-		}
-		if r.Video.Frames >= 65 && latentBytes+1 <= budget {
-			reference = newWanReference(latentBytes + 1)
-			if reference.close != nil {
-				defer reference.close()
-				budget -= latentBytes + 1
-			}
-		}
-		// Two alternating slots preserve the last complete Euler A step even
-		// if a child exits during the next copy. The parent owns their lifetime.
-		if size := 16 + 2*latentBytes; p.Steps > 1 && p.Sampler == "euler_a" && size <= budget {
-			if r.VideoCheckpoint.Step() > 0 {
-				if r.VideoCheckpoint.size != size {
-					return Result{}, errors.New("A resolução diverge do passo salvo.")
-				}
-				checkpoint = r.VideoCheckpoint.memory
-				log.wan.savedStep = r.VideoCheckpoint.Step()
-			} else {
-				checkpoint = newWanReference(size)
-			}
-			if checkpoint.close != nil {
-				defer func() {
-					if step := checkpoint.publishedStep(p.Steps); r.VideoCheckpoint != nil && step > 0 {
-						*r.VideoCheckpoint = VideoCheckpoint{memory: checkpoint, step: step, size: size, seed: seed}
-					} else {
-						checkpoint.close()
-						if r.VideoCheckpoint != nil {
-							*r.VideoCheckpoint = VideoCheckpoint{}
-						}
-					}
-				}()
-			}
-		}
+	reference, checkpoint, err := prepareWanRecovery(p, r)
+	if err != nil {
+		return Result{}, err
 	}
-	if r.VideoCheckpoint.Step() > 0 && checkpoint.view == nil {
-		return Result{}, errors.New("Memória disponível insuficiente para retomar o vídeo na GPU.")
+	defer reference.release()
+	if checkpoint.close != nil {
+		log.wan.savedStep = r.VideoCheckpoint.Step()
+		defer func() {
+			if step := checkpoint.publishedStep(p.Steps); r.VideoCheckpoint != nil && step > 0 {
+				*r.VideoCheckpoint = VideoCheckpoint{memory: checkpoint, step: step, size: checkpoint.size, seed: seed}
+			} else {
+				checkpoint.release()
+				if r.VideoCheckpoint != nil {
+					*r.VideoCheckpoint = VideoCheckpoint{}
+				}
+			}
+		}()
 	}
 	var runErr error
 	var decoded image.Image
@@ -751,7 +726,16 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		if s := r.seriesRun; s != nil {
 			firstPending = s.next
 		}
-		err = e.runChild(ctx, p, r, jobDir, output, seed, mode, eagerCUDA, runnerStatus, log, reference, checkpoint)
+		childProfile := p
+		if p.MaxRAMMiB > 0 {
+			// The parent owns these mappings for the full attempt. Round their
+			// combined size up once so native allocations stay inside the job cap.
+			childProfile.MaxRAMMiB -= int((reference.size + checkpoint.size + (1 << 20) - 1) >> 20)
+			if childProfile.MaxRAMMiB <= 0 {
+				return Result{}, errors.New("O limite de RAM foi consumido pela memória de retomada do vídeo.")
+			}
+		}
+		err = e.runChild(ctx, childProfile, r, jobDir, output, seed, mode, eagerCUDA, runnerStatus, log, reference, checkpoint)
 		if s := r.seriesRun; s != nil {
 			// The process can exit after a rename and before its stdout notification.
 			s.collect(len(s.plan.Outputs))
@@ -793,6 +777,15 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			log.emit(Progress{Phase: "preparing", BatchIndex: s.next + 1,
 				Message: fmt.Sprintf("Reabrindo o gerador para continuar na imagem %d de %d.", s.next+1, len(s.plan.Outputs))}, true)
 			continue
+		}
+		if r.Video != nil && exit.ExitCode() == RAMBudgetExitCode {
+			reason := log.wan.ramShortfall
+			if reason == "" {
+				reason = "RAM insuficiente para concluir esta etapa do vídeo dentro da memória disponível."
+			}
+			log.emit(Progress{Phase: "ram_memory_limit", Message: reason}, true)
+			err = errors.Join(errors.New(reason), err)
+			break
 		}
 		if mode == imageRAMCPU {
 			break
@@ -852,6 +845,10 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				break
 			}
 			mode = imageRAMCPU
+			reference.release()
+			if log.wan.savedStep == 0 {
+				checkpoint.release()
+			}
 			log.emit(Progress{Phase: "cpu_fallback", Message: "A GPU não comportou o cálculo com offload; tentando na CPU dentro do orçamento de RAM."}, true)
 		}
 	}

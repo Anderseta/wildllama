@@ -4,6 +4,7 @@
 #include "core/probe/backend_probe.h"
 #include "core/wildimage_ram_budget.h"
 #include "core/wan_activation_plan.h"
+#include "core/wan_conditioning.h"
 #include "core/wan_activation_spill.h"
 #include "ggml-alloc.h"
 #include "model/diffusion/wan.hpp"
@@ -266,8 +267,58 @@ static std::vector<float> mapped_join(ggml_backend_t gpu, bool recycle) {
     return data;
 }
 
+// Compare cold and cached references to the former mask+concat implementation.
+static bool check_wan_conditioning(bool measure_long_reference) {
+    auto& ram = wildimage_ram::budget();
+    const auto memory = wildimage_ram::system_memory();
+    for (const int64_t time : {1, 17, 61}) {
+        if (time == 61 && !measure_long_reference) break;
+        const bool large = time == 61;
+        const std::vector<int64_t> shape{large ? 128 : 32, large ? 96 : 24, time, 16, 1};
+        const size_t elements = sd::tensor_numel(shape);
+        std::vector<float> values(elements);
+        for (size_t i = 0; i < elements; ++i) values[i] = static_cast<float>(i % 93) / 17.0f;
+        std::vector<uint8_t> mapping(1 + elements * sizeof(float));
+        std::memcpy(mapping.data() + 1, values.data(), elements * sizeof(float));
+        for (bool first : {false, true}) for (bool last : {false, true}) {
+            if (large && (!first || !last)) continue;
+            if (!ram.configure(192 << 20, memory, false)) return false;
+            std::vector<float> expected;
+            {
+                sd::Tensor<float> encoded(shape, values);
+                sd::Tensor<float> mask({shape[0], shape[1], time, 4, 1});
+                if (first) sd::ops::fill_slice(&mask, 2, 0, 1, 1.0f);
+                if (last) {
+                    auto channel = sd::ops::slice(mask, 3, 3, 4);
+                    sd::ops::fill_slice(&channel, 2, time - 1, time, 1.0f);
+                    sd::ops::slice_assign(&mask, 3, 3, 4, channel);
+                }
+                expected = sd::ops::concat(mask, encoded, 3).values();
+            }
+            const auto previous = ram.peak();
+            for (bool cached : {false, true}) {
+                if (!ram.configure(192 << 20, memory, false)) return false;
+                auto input_shape = shape;
+                if (cached) input_shape.pop_back();
+                sd::Tensor<float> encoded;
+                if (!cached) encoded = sd::Tensor<float>(shape, values);
+                auto out = sd::wan_conditioning(input_shape, cached ? static_cast<const void*>(mapping.data()+1) : encoded.data(),
+                                                elements * sizeof(float), first, last);
+                if (out.shape() != std::vector<int64_t>{shape[0], shape[1], time, 20, 1} || out.values() != expected ||
+                    ram.peak() != (expected.size() + (cached ? 0 : elements)) * sizeof(float) || ram.peak() >= previous) return false;
+                if (first && last && time > 1)
+                    std::printf("Wan reference %lld frames %s: identical output, peak %llu -> %llu bytes\n", (long long)(4*(time-1)+1), cached ? "cached" : "fresh",
+                                (unsigned long long)previous, (unsigned long long)ram.peak());
+            }
+        }
+        if (!sd::wan_conditioning(shape, mapping.data()+1, mapping.size()-2, true, true).empty()) return false;
+    }
+    return !ram.used();
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+    const bool long_reference = argc == 3 && std::strcmp(argv[2], "--reference-241") == 0;
+    if ((argc != 2 && !long_reference) || !check_wan_conditioning(long_reference)) return 2;
     ggml_backend_load_all_from_path(argv[1]);
     auto gpu = ggml_backend_init_by_name("CUDA0", nullptr);
     if (!gpu) return 3;

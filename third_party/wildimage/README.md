@@ -186,6 +186,13 @@ them. The runner releases the pool before entering a segment that cannot use
 it, or at the end of the evaluation. This keeps global attention, precision and sampling intact.
 PCIe transfers can add time on this path. A block can still exceed either budget.
 
+Wan I2V builds the four conditioning mask channels directly in the final
+reference tensor. A retry can copy the cached VAE reference into that tensor
+without creating another latent. When a job has an explicit RAM limit, its
+shared reference and checkpoint mappings count toward the same limit as the
+native runner. Under a tight limit the saved diffusion step takes priority
+over the optional reference cache.
+
 The CUDA reference encoder carries the stationary early-layer activation between
 eight-group graphs within a single spatial tile. Reuse requires the validated
 Wan VAE layout, a bitwise-zero input tail, and a replacement activation that

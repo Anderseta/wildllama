@@ -80,7 +80,7 @@ func (v *imageService) recordProgress(job *imageJob, report imagegen.Progress, c
 		previous.BatchIndex = report.BatchIndex
 		previous.SamplingCurrent, previous.SamplingTotal = 0, 0
 	}
-	if job.Kind == "video" && (phase == "ram_offload" || phase == "cpu_fallback" || phase == "gpu_memory_limit") {
+	if job.Kind == "video" && (phase == "ram_offload" || phase == "cpu_fallback" || phase == "gpu_memory_limit" || phase == "ram_memory_limit") {
 		job.VideoMemoryIssue = message
 		if previous.VideoAttempt > 0 && previous.Message != "" {
 			job.VideoMemoryIssue += " Última etapa observada: " + previous.Message + "."

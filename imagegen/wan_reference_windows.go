@@ -22,7 +22,7 @@ func newWanReference(size int64) wanReference {
 		}
 		return wanReference{}
 	}
-	return wanReference{name: name, close: func() { windows.CloseHandle(h) }, view: func(length int, use func([]byte) error) error {
+	return wanReference{size: size, name: name, close: func() { windows.CloseHandle(h) }, view: func(length int, use func([]byte) error) error {
 		addr, err := windows.MapViewOfFile(h, windows.FILE_MAP_READ|windows.FILE_MAP_WRITE, 0, 0, uintptr(length))
 		if err != nil {
 			return err

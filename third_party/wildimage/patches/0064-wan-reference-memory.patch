@@ -1,0 +1,140 @@
+diff --git a/src/core/wan_conditioning.h b/src/core/wan_conditioning.h
+new file mode 100644
+--- /dev/null
++++ b/src/core/wan_conditioning.h
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include "core/tensor.hpp"
++#include <algorithm>
++#include <cstring>
++
++namespace sd {
++// The four mask channels precede the planar VAE latents. Assemble both in
++// their final allocation, including when the source is an unaligned mapping.
++inline Tensor<float> wan_conditioning(std::vector<int64_t> shape, const void* source, size_t bytes,
++                                      bool first_frame, bool last_frame) {
++    if (shape.size() == 4) shape.push_back(1);
++    if (shape.size() != 5 || shape[4] != 1 || !source ||
++        std::any_of(shape.begin(), shape.end(), [](int64_t n) { return n <= 0; })) return {};
++    if (bytes % sizeof(float)) return {};
++    const size_t elements = bytes / sizeof(float);
++    size_t remaining = elements;
++    for (const int64_t n : shape) {
++        if (static_cast<uint64_t>(n) > remaining || remaining % n) return {};
++        remaining /= n;
++    }
++    if (remaining != 1) return {};
++    const size_t channel = elements / shape[3];
++    const size_t plane = channel / shape[2];
++    if (channel > (SIZE_MAX / sizeof(float) - elements) / 4) return {};
++    shape[3] += 4;
++    Tensor<float> result(std::move(shape));
++    float* out = result.data();
++    if (first_frame) {
++        for (size_t c = 0; c < 4; ++c) std::fill_n(out + c * channel, plane, 1.0f);
++    }
++    if (last_frame) std::fill_n(out + 4 * channel - plane, plane, 1.0f);
++    std::memcpy(out + 4 * channel, source, bytes);
++    return result;
++}
++} // namespace sd
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -18,6 +18,7 @@
+ #include "core/rng.hpp"
+ #include "core/rng_philox.hpp"
+ #include "core/wan_shared_memory.h"
++#include "core/wan_conditioning.h"
+ #include "diffusion_engine.h"
+ #include "model/diffusion/minimax_h3.hpp"
+ #include "model/upscaler/h3_latent_upscaler.hpp"
+@@ -54,17 +55,6 @@
+         }
+         latent = std::move(full);
+         return true;
+-    }
+-
+-    static sd::Tensor<float> restore_wan_reference(const WanSharedMemory& mem, std::vector<int64_t> shape) {
+-        if (!mem.data) return {};
+-        const int rank = mem.data[0];
+-        if (rank != 4 && rank != 5) return {};
+-        shape.resize(rank);
+-        sd::Tensor<float> result(shape);
+-        if (result.numel() * sizeof(float) != mem.bytes - 1) return {};
+-        std::memcpy(result.data(), mem.data + 1, mem.bytes - 1);
+-        return result;
+     }
+ 
+     static void save_wan_reference(WanSharedMemory& mem, const sd::Tensor<float>& value,
+@@ -1080,42 +1070,32 @@
+             }
+             const std::vector<int64_t> shape{request->width / 8, request->height / 8, (request->frames - 1) / 4 + 1, 16, 1};
+             WanSharedMemory retry(retry_name, 1 + size_t(shape[0]) * shape[1] * shape[2] * shape[3] * sizeof(float));
+-            auto concat_latent = restore_wan_reference(retry, shape);
+-            if (concat_latent.empty()) {
+-                concat_latent = encode_clip(constant_tail ? 125 : request->frames);
+-                if (constant_tail && !concat_latent.empty() && !extend_constant_wan_tail(concat_latent, request->frames)) {
+-                    concat_latent = {};
+-                    concat_latent = encode_clip(request->frames);
+-                } else if (constant_tail && !concat_latent.empty()) {
++            const bool first = !start_image.empty(), last = !end_image.empty();
++            if (retry.data && (retry.data[0] == 4 || retry.data[0] == 5)) {
++                // The cached payload starts at byte one and can be unaligned.
++                latents.concat_latent = sd::wan_conditioning(shape, retry.data + 1, retry.bytes - 1, first, last);
++                if (!latents.concat_latent.empty()) LOG_INFO("wildvideo reference reused");
++            }
++            if (latents.concat_latent.empty()) {
++                auto encoded = encode_clip(constant_tail ? 125 : request->frames);
++                if (constant_tail && !encoded.empty() && !extend_constant_wan_tail(encoded, request->frames)) {
++                    encoded = {};
++                    encoded = encode_clip(request->frames);
++                } else if (constant_tail && !encoded.empty()) {
+                     LOG_INFO("Wan reference encoded 125 source frames; stationary tail verified for %d", request->frames);
+                 }
+-                if (!concat_latent.empty()) save_wan_reference(retry, concat_latent, shape);
+-            } else {
+-                LOG_INFO("wildvideo reference reused");
+-            }
+-            if (concat_latent.empty()) {
+-                LOG_ERROR("failed to encode video conditioning frames");
++                if (!encoded.empty()) {
++                    save_wan_reference(retry, encoded, shape);
++                    latents.concat_latent = sd::wan_conditioning(encoded.shape(), encoded.data(), encoded.numel() * sizeof(float), first, last);
++                }
++            }
++            if (latents.concat_latent.empty()) {
++                LOG_ERROR("failed to prepare video conditioning frames");
+                 return std::nullopt;
+             }
+-            latents.concat_latent = std::move(concat_latent);
+ 
+             int64_t t2 = ggml_time_ms();
+             LOG_INFO("encode_first_stage completed, taking %" PRId64 " ms", t2 - t1);
+-
+-            sd::Tensor<float> concat_mask = sd::zeros<float>({latents.concat_latent.shape()[0],
+-                                                              latents.concat_latent.shape()[1],
+-                                                              latents.concat_latent.shape()[2],
+-                                                              4,
+-                                                              1});  // [b, 4, t, h/vae_scale_factor, w/vae_scale_factor]
+-            if (!start_image.empty()) {
+-                sd::ops::fill_slice(&concat_mask, 2, 0, 1, 1.0f);
+-            }
+-            if (!end_image.empty()) {
+-                auto last_channel = sd::ops::slice(concat_mask, 3, 3, 4);
+-                sd::ops::fill_slice(&last_channel, 2, last_channel.shape()[2] - 1, last_channel.shape()[2], 1.0f);
+-                sd::ops::slice_assign(&concat_mask, 3, 3, 4, last_channel);
+-            }
+-            latents.concat_latent = sd::ops::concat(concat_mask, latents.concat_latent, 3);  // [b, 4+c, t, h/vae_scale_factor, w/vae_scale_factor]
+         } else if (sd->diffusion_model->get_desc() == "Wan2.2-TI2V-5B" && !start_image.empty()) {
+             LOG_INFO("IMG2VID");
+ 
+@@ -1405,6 +1385,7 @@
+         // auto z = sd::load_tensor_from_file_as_tensor<float>("ltx_vae_z.bin");
+         int64_t t4            = ggml_time_ms();
+         sd::Tensor<float> vid = sd->decode_first_stage(video_latent, true);
++        video_latent = {};
+         int64_t t5            = ggml_time_ms();
+         LOG_INFO("decode_first_stage completed, taking %.2fs", (t5 - t4) * 1.0f / 1000);
+         if (vid.empty()) {
