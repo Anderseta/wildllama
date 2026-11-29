@@ -1,0 +1,92 @@
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <cstdlib>
+ #include <cstring>
++#include "llama-kv-cache.h"
+ #include "llama-memory-recurrent.h"
+ 
+ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
+@@ -587,7 +588,10 @@
+     auto * inp_attn = build_attn_inp_kv();
+     // This single MTP block has no later layer consuming its attention output.
+     // With masked hidden outputs, zero output rows require only the cache write.
+-    const bool store_only = n_outputs == 0 && cparams.embeddings_nextn_masked && !cparams.embeddings &&
++    // Tiny draft updates can reuse the ordinary graph cheaply. Avoid introducing
++    // a second graph shape for them until scanning the attention history is costly.
++    const bool store_only = n_outputs == 0 && (n_tokens >= 64 || inp_attn->mctx->get_n_kv() >= 8192) &&
++            cparams.embeddings_nextn_masked && !cparams.embeddings &&
+             !cparams.training && !cparams.cb_eval && !inp_attn->self_paged_table && !inp_attn->self_dense_fallback_mask;
+     ggml_tensor * inp_out_ids = store_only ? nullptr : build_inp_out_ids();
+ 
+diff --git a/tests/test-mtp-state.cpp b/tests/test-mtp-state.cpp
+--- a/tests/test-mtp-state.cpp
++++ b/tests/test-mtp-state.cpp
+@@ -289,17 +289,17 @@
+ 
+ // K/V bytes after a no-output catch-up must match ordinary draft evaluation,
+ // including after the following step consumes that cache.
+-static void test_cache_only_catchup(llama_model * model, int width, bool flash) {
++static void test_cache_only_catchup(llama_model * model, int width, bool flash, int rows) {
+     session run(model, 1, nullptr, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, false, flash);
+     auto * ctx = run.draft.get();
+-    std::vector<float> hidden(4 * width);
++    std::vector<float> hidden((rows + 1) * width);
+     for (size_t i = 0; i < hidden.size(); ++i) {
+         hidden[i] = float(int(i % 19) - 9) / 16.f;
+     }
+     auto decode = [&](int first, int count, bool output) {
+         common_batch batch(ctx);
+         for (int i = first; i < first + count; ++i) {
+-            int row = batch.add(11 + i, i, 0, output);
++            int row = batch.add(11 + i % 8, i, 0, output);
+             batch.set_embd_state(row, {hidden.data() + i * width, 1, size_t(width)});
+         }
+         require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "draft cache-only decode");
+@@ -312,20 +312,20 @@
+         return bytes;
+     };
+     auto logits = [&] {
+-        decode(3, 1, true);
++        decode(rows, 1, true);
+         const float * values = llama_get_logits_ith(ctx, -1);
+         require(values != nullptr, "missing draft continuation logits");
+         return std::vector<float>(values, values + 64);
+     };
+-    decode(0, 3, true);
++    decode(0, rows, true);
+     auto reference = kv();
+     auto expected = logits();
+     run.clear();
+-    decode(0, 3, false);
++    decode(0, rows, false);
+     require(kv() == reference && logits() == expected, "cache-only catch-up changed KV or continuation");
+     run.clear();
+     llama_set_embeddings_nextn(ctx, true, false);
+-    decode(0, 3, false);
++    decode(0, rows, false);
+     require(llama_get_embeddings_nextn(ctx) != nullptr && kv() == reference,
+             "unmasked draft hidden rows missing after zero-output batch");
+ }
+@@ -507,7 +507,8 @@
+             setenv("WILDLLAMA_FP8_KV", "1", 1);
+ #endif
+             auto weights = tiny_model(gpu, 128);
+-            test_cache_only_catchup(weights.get(), 128, true);
++            test_cache_only_catchup(weights.get(), 128, true, 3);
++            test_cache_only_catchup(weights.get(), 128, true, 64);
+             session test(weights.get(), 1, nullptr, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, false, true);
+             test.prefill({11, 12, 13});
+             auto state = test.save();
+@@ -520,7 +521,8 @@
+             return 0;
+         }
+         auto model = tiny_model();
+-        test_cache_only_catchup(model.get(), 32, false);
++        test_cache_only_catchup(model.get(), 32, false, 3);
++        test_cache_only_catchup(model.get(), 32, false, 64);
+         require(llama_model_size(model.get()) < 4*1024*1024, "fixture exceeds 4 MiB");
+         // Exercise the public draft API on a real small recurrent model. The
+         // response source proposes a point mass, including for stochastic targets.
