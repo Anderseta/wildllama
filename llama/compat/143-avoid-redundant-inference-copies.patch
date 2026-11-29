@@ -1,0 +1,735 @@
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2421,7 +2421,7 @@
+ 
+     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+ 
+-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.overwrite(ckpt_size), ckpt_size, seq_id, flags);
++    const size_t n = capture_buffer(data_tgt, ctx, seq_id, flags, ckpt_size);
+     if (n != ckpt_size) {
+         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+     }
+@@ -2437,7 +2437,7 @@
+ 
+     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+ 
+-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.overwrite(ckpt_size), ckpt_size, seq_id, flags);
++    const size_t n = capture_buffer(data_dft, ctx, seq_id, flags, ckpt_size);
+     if (n != ckpt_size) {
+         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+     }
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -1325,6 +1325,11 @@
+             llama_pos pos_min,
+             llama_pos pos_max);
+ 
++    static size_t capture_buffer(common_checkpoint_buffer & buffer, llama_context * ctx, llama_seq_id seq_id,
++                                 llama_state_seq_flags flags, size_t size) {
++        return llama_state_seq_get_data_ext(ctx, buffer.overwrite(size), size, seq_id, flags);
++    }
++
+     void update_tgt(
+             llama_context * ctx,
+             llama_seq_id seq_id,
+diff --git a/common/json.cpp b/common/json.cpp
+--- a/common/json.cpp
++++ b/common/json.cpp
+@@ -423,6 +423,10 @@
+ 
+ #undef COMMON_JSON_GET
+ 
++const std::string & common_json::string_ref() const & {
++    return guard([&]() -> const std::string & { return as_json(this).get_ref<const std::string &>(); });
++}
++
+ // must stay below the get<std::string> specialization
+ common_json::operator std::string() const {
+     return get<std::string>();
+diff --git a/common/json.h b/common/json.h
+--- a/common/json.h
++++ b/common/json.h
+@@ -227,6 +227,10 @@
+     // note: a numeric one would make "str = json;" ambiguous, a number converts to char too
+     operator std::string() const;
+ 
++    // Borrow a string until its owning JSON value is moved or modified.
++    const std::string & string_ref() const &;
++    const std::string & string_ref() const && = delete;
++
+     template <typename T>
+     T value(const std::string & key, T def) const {
+         return contains(key) ? at(key).get<T>() : def;
+diff --git a/common/mtp-device-state.h b/common/mtp-device-state.h
+--- a/common/mtp-device-state.h
++++ b/common/mtp-device-state.h
+@@ -74,7 +74,6 @@
+             if (!llama_nextn_device_read(verify[i], next.verify.data() + i*width, count)) { return false; }
+             i += count;
+         }
+-        std::copy_n(next.verify.data() + (verify.size() - 1)*width, width, next.pending.begin());
+         if (!next.valid(width, max_rows)) { return false; }
+         host = std::move(next);
+         return true;
+@@ -83,19 +82,18 @@
+     bool upload(const common_mtp_state & host, const std::shared_ptr<llama_nextn_device_owner> & owner, size_t max_rows) {
+         if (!host.valid(host.width, max_rows)) { return false; }
+         if (host.positions.empty()) { clear(); return true; }
+-        auto storage = llama_nextn_device_allocate(owner, host.width, host.positions.size() + 2);
++        auto storage = llama_nextn_device_allocate(owner, host.width, host.positions.size() + 1);
+         if (!storage) { return false; }
+         const size_t stride = host.width*sizeof(float);
+-        ggml_backend_tensor_set(storage->tensor, host.pending.data(), 0, stride);
+-        ggml_backend_tensor_set(storage->tensor, host.boundary.data(), stride, stride);
+-        ggml_backend_tensor_set(storage->tensor, host.verify.data(), 2*stride, host.verify.size()*sizeof(float));
++        ggml_backend_tensor_set(storage->tensor, host.boundary.data(), 0, stride);
++        ggml_backend_tensor_set(storage->tensor, host.verify.data(), stride, host.verify.size()*sizeof(float));
+         common_mtp_device_state next;
+         next.pending_pos = host.pending_pos; next.boundary_pos = host.boundary_pos;
+-        next.pending = {storage, 0};
+-        next.boundary = {storage, 1};
++        next.boundary = {storage, 0};
+         next.positions = host.positions;
+         next.verify.reserve(host.positions.size());
+-        for (size_t i = 0; i < host.positions.size(); ++i) { next.verify.push_back({storage, i + 2}); }
++        for (size_t i = 0; i < host.positions.size(); ++i) { next.verify.push_back({storage, i + 1}); }
++        next.pending = next.verify.back();
+         *this = std::move(next);
+         return true;
+     }
+diff --git a/common/mtp-state.h b/common/mtp-state.h
+--- a/common/mtp-state.h
++++ b/common/mtp-state.h
+@@ -14,16 +14,23 @@
+     uint32_t width = 0;
+     int64_t pending_pos = -1;
+     int64_t boundary_pos = -1;
+-    std::vector<float> pending;
++    // V1 stored a separate carry even in an empty snapshot. Nonempty
++    // states always carry the last retained verification row.
++    std::vector<float> empty_carry;
+     std::vector<float> boundary;
+     std::vector<float> verify;
+     std::vector<int64_t> positions;
+ 
+-    explicit common_mtp_state(uint32_t width = 0) : width(width), pending(width, 0), boundary(width, 0) {}
++    explicit common_mtp_state(uint32_t width = 0) : width(width), boundary(width, 0) {}
++
++    const float * pending_row() const {
++        if (!positions.empty()) { return verify.data() + (positions.size() - 1)*size_t(width); }
++        return empty_carry.empty() ? boundary.data() : empty_carry.data();
++    }
+ 
+     void clear() {
+         pending_pos = boundary_pos = -1;
+-        std::fill(pending.begin(), pending.end(), 0.0f);
++        empty_carry.clear();
+         std::fill(boundary.begin(), boundary.end(), 0.0f);
+         verify.clear();
+         positions.clear();
+@@ -31,7 +38,7 @@
+ 
+     const float * at(int64_t position) const {
+         if (position < 0 || position > pending_pos) { return nullptr; }
+-        if (pending_pos == position) { return pending.data(); }
++        if (pending_pos == position) { return pending_row(); }
+         const auto it = std::lower_bound(positions.begin(), positions.end(), position);
+         if (it != positions.end() && *it == position) { return verify.data() + (it - positions.begin())*width; }
+         return boundary_pos == position ? boundary.data() : nullptr;
+@@ -44,19 +51,17 @@
+     // including a one-row verification batch and accept(0).
+     bool record(std::vector<int64_t> next_positions, std::vector<float> rows) {
+         if (!width || next_positions.empty() || rows.size() != next_positions.size()*size_t(width)) { return false; }
+-        std::vector<float> previous(width, 0.0f);
+         const int64_t previous_pos = next_positions.front() - 1;
+         if (previous_pos >= 0) {
+             const float * row = at(previous_pos);
+             if (!row) { return false; }
+-            std::copy(row, row + width, previous.begin());
+-        }
+-        boundary = std::move(previous);
++            if (row != boundary.data()) { std::copy_n(row, width, boundary.begin()); }
++        } else { std::fill(boundary.begin(), boundary.end(), 0.0f); }
++        empty_carry.clear();
+         boundary_pos = previous_pos;
+         positions = std::move(next_positions);
+         verify = std::move(rows);
+         pending_pos = positions.back();
+-        std::copy(verify.end() - width, verify.end(), pending.begin());
+         return true;
+     }
+ 
+@@ -71,8 +76,9 @@
+         positions.reserve(count);
+         verify.reserve(count*width);
+         const float * previous = first_position ? at(first_position - 1) : nullptr;
+-        if (previous) { std::copy_n(previous, width, boundary.begin()); }
+-        else { std::fill(boundary.begin(), boundary.end(), 0.0f); }
++        if (!previous) { std::fill(boundary.begin(), boundary.end(), 0.0f); }
++        else if (previous != boundary.data()) { std::copy_n(previous, width, boundary.begin()); }
++        empty_carry.clear();
+         boundary_pos = first_position - 1;
+         positions.resize(count);
+         verify.resize(count*width);
+@@ -80,13 +86,11 @@
+     }
+     void finish_record() {
+         pending_pos = positions.back();
+-        std::copy(verify.end() - width, verify.end(), pending.begin());
+     }
+ 
+     bool accept(size_t row) {
+         if (row >= positions.size()) { return false; }
+         pending_pos = positions[row];
+-        std::copy_n(verify.data() + row*width, width, pending.begin());
+         // Target rows after this boundary belonged to rejected proposals.
+         // Keep capacity, but never expose them as a reusable cached prefix.
+         positions.resize(row + 1);
+@@ -95,7 +99,8 @@
+     }
+ 
+     bool valid(uint32_t expected_width, size_t max_rows) const {
+-        if (!expected_width || width != expected_width || pending.size() != width || boundary.size() != width ||
++        if (!expected_width || width != expected_width || boundary.size() != width ||
++            (!empty_carry.empty() && (empty_carry.size() != width || !positions.empty())) ||
+             positions.size() > max_rows || positions.size() > SIZE_MAX/width || verify.size() != positions.size()*width) { return false; }
+         if (positions.empty()) {
+             if (pending_pos != -1 || boundary_pos != -1) { return false; }
+@@ -106,14 +111,12 @@
+                 if (positions[i] < 0 || positions[i] > INT32_MAX ||
+                     (i && positions[i] != positions[i-1] + 1)) { return false; }
+             }
+-            if (boundary_pos != positions.front() - 1 || pending_pos != positions.back() ||
+-                !std::binary_search(positions.begin(), positions.end(), pending_pos)) { return false; }
+-            if (std::memcmp(pending.data(), verify.data() + (positions.size()-1)*width, width*sizeof(float)) != 0) { return false; }
++            if (boundary_pos != positions.front() - 1 || pending_pos != positions.back()) { return false; }
+         }
+         const auto finite = [](const auto & row) {
+             return std::all_of(row.begin(), row.end(), [](float v) { return std::isfinite(v); });
+         };
+-        return finite(pending) && finite(boundary) && finite(verify);
++        return finite(empty_carry) && finite(boundary) && finite(verify);
+     }
+ 
+     bool save(std::vector<uint8_t> & destination, size_t max_rows) const {
+@@ -135,7 +138,7 @@
+         append(header, sizeof(header));
+         append(&pending_pos, sizeof(pending_pos));
+         append(&boundary_pos, sizeof(boundary_pos));
+-        append(pending.data(), pending.size()*sizeof(float));
++        append(pending_row(), size_t(width)*sizeof(float)); // v1 wire representation
+         append(boundary.data(), boundary.size()*sizeof(float));
+         append(verify.data(), verify.size()*sizeof(float));
+         append(positions.data(), positions.size()*sizeof(int64_t));
+@@ -163,12 +166,19 @@
+         auto read = [&](void * ptr, size_t n) { if (n) { std::memcpy(ptr, data.data() + offset, n); } offset += n; };
+         read(&next.pending_pos, sizeof(next.pending_pos));
+         read(&next.boundary_pos, sizeof(next.boundary_pos));
+-        read(next.pending.data(), next.pending.size()*sizeof(float));
++        const size_t row_bytes = size_t(expected_width)*sizeof(float);
++        const uint8_t * wire_carry = data.data() + offset;
++        offset += row_bytes;
+         read(next.boundary.data(), next.boundary.size()*sizeof(float));
+         next.verify.resize(count*size_t(expected_width));
+         next.positions.resize(count);
+         read(next.verify.data(), next.verify.size()*sizeof(float));
+         read(next.positions.data(), next.positions.size()*sizeof(int64_t));
++        if (std::memcmp(wire_carry, next.pending_row(), row_bytes) != 0) {
++            if (count) { return false; }
++            next.empty_carry.resize(expected_width);
++            std::memcpy(next.empty_carry.data(), wire_carry, row_bytes);
++        }
+         if (!next.valid(expected_width, max_rows)) { return false; }
+         *this = std::move(next);
+         return true;
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1994,7 +1994,7 @@
+                 } else {
+                     const float * h_row = k == i_batch_beg[seq_id]
+                         ? (start_zero[seq_id] ? zero_h.data() :
+-                           position_tracking[seq_id] ? state[seq_id].at(int64_t(t.pos[0]) - 1) : state[seq_id].pending.data())
++                           position_tracking[seq_id] ? state[seq_id].at(int64_t(t.pos[0]) - 1) : state[seq_id].pending_row())
+                         : h_tgt + (size_t) (k - 1) * n_embd;
+                     set_hidden(idx, h_row);
+                 }
+@@ -2049,10 +2049,10 @@
+                 saved.verify.resize(size_t(n_rows)*n_embd);
+                 saved.positions.resize(size_t(n_rows));
+             }
++            const float * first_row = h_tgt + size_t(i_batch_beg[seq_id])*n_embd;
++            std::memcpy(saved.verify.data(), first_row, size_t(n_rows)*row_bytes);
+             for (int32_t i = 0; i < n_rows; ++i) {
+                 const int32_t index = i_batch_beg[seq_id] + i;
+-                const float * h = h_tgt + (size_t) index*n_embd;
+-                std::memcpy(saved.verify.data() + (size_t) i*n_embd, h, row_bytes);
+                 saved.positions[i] = batch_in.tokens[index].pos[0];
+             }
+             saved.finish_record();
+@@ -2162,12 +2162,12 @@
+ 
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+             if (device_state_enabled) { set_hidden(idx, nullptr, device_state[seq_id].pending); }
+-            else { set_hidden(idx, state[seq_id].pending.data()); }
++            else { set_hidden(idx, state[seq_id].pending_row()); }
+ 
+             i_last[seq_id] = idx;
+ 
+             if (chain_heads) {
+-                chain_h[seq_id].assign(state[seq_id].pending.begin(), state[seq_id].pending.end());
++                chain_h[seq_id].assign(state[seq_id].pending_row(), state[seq_id].pending_row() + n_embd);
+             }
+         }
+ 
+diff --git a/common/speculative.h b/common/speculative.h
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -18,14 +18,19 @@
+ bool common_speculative_type_needs_prompt_tokens(common_speculative_type type);
+ bool common_speculative_needs_prompt_tokens(const common_speculative * spec);
+ 
+-// Materialize at most once, only when an installed implementation may use it.
+-// Storage remains owned by the slot while the draft call runs asynchronously.
++// Both borrowed text and materialized media history are owned by the slot
++// and remain stable until the draft call returns.
+ template <typename Materialize>
+ const llama_tokens * common_speculative_prepare_prompt(const common_speculative * spec,
+-                                                      llama_tokens & storage, Materialize materialize) {
++                                                      llama_tokens & storage, Materialize materialize,
++                                                      const llama_tokens * text = nullptr) {
+     if (!common_speculative_needs_prompt_tokens(spec)) {
+         storage.clear();
+         return nullptr;
++    }
++    if (text) {
++        storage.clear();
++        return text;
+     }
+     storage = materialize();
+     return &storage;
+diff --git a/tests/test-mtp-carry-state.cpp b/tests/test-mtp-carry-state.cpp
+--- a/tests/test-mtp-carry-state.cpp
++++ b/tests/test-mtp-carry-state.cpp
+@@ -40,6 +40,7 @@
+             std::fill_n(state.verify.data() + 4*i, 4, float(10+i));
+         }
+         state.finish_record();
++        require(state.pending_row() == state.verify.data() + 8, "last row of a batch was copied");
+         auto * const storage = state.verify.data();
+         require(state.begin_record(3, 3), "sequential record rejected");
+         require(state.boundary_pos == 2 && state.boundary[0] == 12, "verification predecessor lost");
+@@ -49,13 +50,21 @@
+         }
+         state.finish_record();
+         require(state.verify.data() == storage, "hot path discarded reusable history capacity");
+-        require(state.accept(0) && state.pending_pos == 3 && state.pending[0] == 13, "accept(0) selected wrong carry");
++        require(state.accept(0) && state.pending_pos == 3 && state.pending_row()[0] == 13, "accept(0) selected wrong carry");
+         require(state.positions.size() == 1 && state.verify.size() == 4 && !state.at(4) && !state.can_resume(5),
+                 "rejected target rows leaked into reusable history");
+         require(state.at(2) && state.at(2)[0] == 12 && state.can_resume(3), "first-token replay used h_current instead of h_previous");
++        require(state.pending_row() == state.verify.data(), "carry duplicated the retained verification row");
+         std::vector<uint8_t> a;
+         require(state.save(a, 64), "valid snapshot rejected");
+         common_mtp_state b(4);
++        common_mtp_state empty(4);
++        std::vector<uint8_t> legacy, round_trip;
++        require(empty.save(legacy, 64), "empty snapshot save");
++        const float different = 1.25f;
++        std::memcpy(legacy.data() + 32, &different, sizeof(different));
++        require(empty.load(legacy, 4, 64) && empty.pending_row()[0] == different &&
++                empty.save(round_trip, 64) && round_trip == legacy, "legacy empty v1 snapshot changed");
+         require(b.load(a, 4, 64) && b.pending_pos == 3 && b.at(2)[0] == 12, "A/B snapshot restored wrong boundary");
+         require(b.begin_record(3, 1), "cached last-token record rejected");
+         b.positions[0] = 3; std::fill_n(b.verify.data(), 4, 13); b.finish_record();
+@@ -109,7 +118,7 @@
+         }
+         require(state.load({}, 4, 64) && state.positions.empty() && state.pending_pos == -1 && state.boundary_pos == -1,
+                 "empty reset retained history provenance");
+-        require(state.can_resume(0) && !state.can_resume(1) && state.pending == std::vector<float>(4,0), "empty reset retained usable carry");
++        require(state.can_resume(0) && !state.can_resume(1) && std::all_of(state.pending_row(), state.pending_row()+4, [](float v) { return v == 0; }), "empty reset retained usable carry");
+         std::puts("PASS: MTP position-aware state, one-row cached replay, A/B boundary, accept(0), bounded/malformed payloads, empty reset and hot-path capacity reuse");
+         return 0;
+     } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
+diff --git a/tests/test-mtp-device-state.cpp b/tests/test-mtp-device-state.cpp
+--- a/tests/test-mtp-device-state.cpp
++++ b/tests/test-mtp-device-state.cpp
+@@ -122,8 +122,8 @@
+         {
+             common_mtp_device_state malformed;
+             malformed.pending_pos = 4;
+-            common_mtp_state sentinel(32); sentinel.pending[0] = 42.f;
+-            require(!malformed.materialize(sentinel,32,64) && sentinel.pending[0] == 42.f,
++            common_mtp_state sentinel(32); sentinel.boundary[0] = 42.f;
++            require(!malformed.materialize(sentinel,32,64) && sentinel.pending_row()[0] == 42.f,
+                     "malformed empty device state published a host replacement");
+         }
+         option(false); session host(model.get());
+diff --git a/tests/test-mtp-state.cpp b/tests/test-mtp-state.cpp
+--- a/tests/test-mtp-state.cpp
++++ b/tests/test-mtp-state.cpp
+@@ -279,7 +279,7 @@
+         common_mtp_state first, second;
+         if (first.load(a.spec, 32, 64) && second.load(b.spec, 32, 64)) {
+             double maximum = 0;
+-            for (size_t i = 0; i < first.pending.size(); ++i) { maximum = std::max(maximum, std::abs(double(first.pending[i]) - second.pending[i])); }
++            for (size_t i = 0; i < first.width; ++i) { maximum = std::max(maximum, std::abs(double(first.pending_row()[i]) - second.pending_row()[i])); }
+             std::fprintf(stderr, "mtp-state DIFF carry pending_max_abs=%.12g\n", maximum);
+         }
+     }
+@@ -630,7 +630,7 @@
+         common_mtp_state history;
+         require(history.load(saved.spec, 32, 64), "invalid saved format");
+         require(history.pending_pos == 3 && history.boundary_pos == 2 && history.can_resume(3), "one-row checkpoint lost previous h");
+-        require(history.at(2) != nullptr && std::memcmp(history.at(2), history.pending.data(), 32*sizeof(float)) != 0, "fixture does not distinguish predecessor and current h");
++        require(history.at(2) != nullptr && std::memcmp(history.at(2), history.pending_row(), 32*sizeof(float)) != 0, "fixture does not distinguish predecessor and current h");
+         step("restore pre-final checkpoint and replay reference last token");
+         require(reference.restore(before_final, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY), "reference pre-final checkpoint restore failed");
+         reference.rewind(3); reference.process(a[3], 3);
+diff --git a/tests/test-speculative-depth.cpp b/tests/test-speculative-depth.cpp
+--- a/tests/test-speculative-depth.cpp
++++ b/tests/test-speculative-depth.cpp
+@@ -253,7 +253,7 @@
+             absent_materializations == 0 && scratch.empty(), "absent spec materialized or retained stale history");
+     llama_tokens prompt;
+     for (int i = 0; i < 64; ++i) { prompt.push_back(1 + i%4); }
+-    auto draft = [&](bool lazy) {
++    auto draft = [&](bool lazy, bool borrow = false) {
+         common_params_speculative config;
+         config.types = {COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE};
+         config.ngram_simple.size_n = 2; config.ngram_simple.size_m = 4;
+@@ -264,13 +264,15 @@
+         int calls = 0;
+         auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+         dp.drafting = true; dp.n_max = 4; dp.pos0 = llama_pos(prompt.size()); dp.id_last = 1; dp.result = &output;
+-        dp.prompt = lazy ? common_speculative_prepare_prompt(spec.get(), storage, [&] { ++calls; return prompt; }) : &prompt;
++        dp.prompt = lazy ? common_speculative_prepare_prompt(spec.get(), storage, [&] { ++calls; return prompt; },
++                                                          borrow ? &prompt : nullptr) : &prompt;
++        if (borrow) { require(dp.prompt == &prompt && storage.empty(), "text history was materialized"); }
+         common_speculative_draft(spec.get());
+-        require(calls == (lazy ? 1 : 0), "ngram materialization count differs from one");
++        require(calls == (lazy && !borrow ? 1 : 0), "ngram materialization count differs");
+         return output;
+     };
+     const auto lazy = draft(true), control = draft(false);
+-    require(!lazy.empty() && lazy == control, "lazy ngram history changed actual lookup proposals");
++    require(!lazy.empty() && lazy == control && draft(true, true) == control, "lazy ngram history changed actual lookup proposals");
+     std::puts("PASS prompt materialization: absent 0, ngram 1, identical real lookup proposals, conservative mixed/future policy");
+ }
+ 
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -515,6 +515,9 @@
+ server_tokens::server_tokens(const llama_tokens & tokens, bool has_mtmd) : has_mtmd(has_mtmd), tokens(tokens) {
+ }
+ 
++server_tokens::server_tokens(llama_tokens && input, bool has_mtmd) : has_mtmd(has_mtmd), tokens(std::move(input)) {
++}
++
+ llama_pos server_tokens::pos_next(int64_t n_tokens) const {
+     if (!has_mtmd) {
+         if (n_tokens < 0) {
+@@ -740,7 +743,7 @@
+         throw std::runtime_error("Unsupported server tokens state version");
+     }
+ 
+-    const llama_tokens tokens = reader.read_vector<llama_token>();
++    llama_tokens tokens = reader.read_vector<llama_token>();
+ 
+     // the media start indices, followed by the media chunks in the same order
+     const std::vector<uint32_t> media_keys = reader.read_vector<uint32_t>();
+@@ -748,7 +751,7 @@
+         throw std::runtime_error("Cannot restore media tokens without an mmproj");
+     }
+ 
+-    server_tokens result(tokens, has_mtmd);
++    server_tokens result(std::move(tokens), has_mtmd);
+ 
+     for (const uint32_t key : media_keys) {
+         const size_t start_idx = key;
+@@ -821,14 +824,12 @@
+ }
+ 
+ std::string server_tokens::detokenize(const llama_context * ctx, bool special) const {
+-    llama_tokens text_tokens;
+-    text_tokens.reserve(tokens.size());
+-    for (const auto & t : tokens) {
+-        if (t != LLAMA_TOKEN_NULL) {
+-            text_tokens.push_back(t);
+-        }
+-    }
+-    return common_detokenize(ctx, text_tokens, special);
++    if (const auto * text = text_view()) {
++        if (std::find(text->begin(), text->end(), LLAMA_TOKEN_NULL) == text->end()) {
++            return common_detokenize(ctx, *text, special);
++        }
++    }
++    return common_detokenize(ctx, get_text_tokens(), special);
+ }
+ 
+ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
+@@ -856,8 +857,8 @@
+ 
+             GGML_ASSERT(a_chunk && b_chunk);
+ 
+-            const std::string id_ai = mtmd_input_chunk_get_id(a_chunk.get());
+-            const std::string id_bi = mtmd_input_chunk_get_id(b_chunk.get());
++            const std::string_view id_ai = mtmd_input_chunk_get_id(a_chunk.get());
++            const std::string_view id_bi = mtmd_input_chunk_get_id(b_chunk.get());
+ 
+             const size_t n_tok_a = mtmd_input_chunk_get_n_tokens(a_chunk.get());
+             const size_t n_tok_b = mtmd_input_chunk_get_n_tokens(b_chunk.get());
+@@ -1010,7 +1011,7 @@
+         bool first = true;
+         for (const auto & p : json_prompt) {
+             if (p.is_string()) {
+-                auto s = p.template get<std::string>();
++                const auto & s = p.string_ref();
+ 
+                 llama_tokens p;
+                 if (first) {
+@@ -1020,7 +1021,11 @@
+                     p = common_tokenize(vocab, s, false, parse_special);
+                 }
+ 
+-                prompt_tokens.insert(prompt_tokens.end(), p.begin(), p.end());
++                if (prompt_tokens.empty()) {
++                    prompt_tokens = std::move(p);
++                } else {
++                    prompt_tokens.insert(prompt_tokens.end(), p.begin(), p.end());
++                }
+             } else {
+                 if (first) {
+                     first = false;
+@@ -1030,7 +1035,7 @@
+             }
+         }
+     } else {
+-        auto s = json_prompt.template get<std::string>();
++        const auto & s = json_prompt.string_ref();
+         prompt_tokens = common_tokenize(vocab, s, add_special, parse_special);
+     }
+ 
+@@ -1122,11 +1127,11 @@
+     if (json_prompt.is_string() || json_is_array_of_mixed_numbers_strings(json_prompt)) {
+         // string or mixed
+         llama_tokens tmp = tokenize_mixed(vocab, json_prompt, add_special, parse_special);
+-        return server_tokens(tmp, false);
++        return server_tokens(std::move(tmp), false);
+     } else if (json_is_array_of_numbers(json_prompt)) {
+         // array of tokens
+         llama_tokens tmp = json_prompt.get<llama_tokens>();
+-        return server_tokens(tmp, false);
++        return server_tokens(std::move(tmp), false);
+     } else if (json_prompt.contains(JSON_STRING_PROMPT_KEY)) {
+         // JSON object with prompt key.
+         if (json_prompt.contains(JSON_MTMD_DATA_KEY)) {
+@@ -1138,11 +1143,11 @@
+             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
+                 files.push_back(base64_decode(entry));
+             }
+-            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt);
++            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY).string_ref(), files, init_opt);
+         } else {
+             // Not multimodal, but contains a subobject.
+             llama_tokens tmp = tokenize_mixed(vocab, json_prompt.at(JSON_STRING_PROMPT_KEY), add_special, parse_special);
+-            return server_tokens(tmp, false);
++            return server_tokens(std::move(tmp), false);
+         }
+    } else {
+        throw std::invalid_argument("\"prompt\" elements must be a string, a list of tokens, a JSON object containing a prompt string, or a list of mixed strings & tokens.");
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -198,6 +198,7 @@
+ 
+     server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd);
+     server_tokens(const llama_tokens & tokens, bool has_mtmd);
++    server_tokens(llama_tokens && input, bool has_mtmd);
+ 
+     // for debugging
+     std::string str() const;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -801,7 +801,7 @@
+         }
+     }
+ 
+-    size_t find_stopping_strings(const std::string & text, const size_t last_token_size, bool is_full_stop) {
++    size_t find_stopping_strings(std::string_view text, const size_t last_token_size, bool is_full_stop) {
+         GGML_ASSERT(task);
+ 
+         size_t stop_pos = std::string::npos;
+@@ -2356,10 +2356,12 @@
+         if (deferred_partial) { *deferred_partial = false; }
+         if (deferred_stop_stats) { *deferred_stop_stats = false; }
+         // remember which tokens were sampled - used for repetition penalties during sampling
+-        const std::string token_str = result.text_to_send;
++        const size_t piece_start = slot.generated.size();
++        const size_t piece_size = result.text_to_send.size();
++        const std::string debug_piece = common_log_get_verbosity_thold() >= LOG_LEVEL_DEBUG ? result.text_to_send : std::string{};
+         slot.sampled = result.tok;
+ 
+-        slot.generated.append(token_str, result.tok);
++        slot.generated.append(result.text_to_send, result.tok);
+         if (slot.task->params.return_tokens && !slot.task->params.stream) {
+             slot.generated_tokens.push_back(result.tok);
+         }
+@@ -2372,22 +2374,24 @@
+         if (!incomplete) {
+             size_t pos = std::min(slot.n_sent_text, slot.generated.text.size());
+ 
+-            const std::string str_test = slot.generated.text.substr(pos);
++            const auto str_test = std::string_view(slot.generated.text).substr(pos);
+             bool send_text = true;
+ 
+-            size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
++            size_t stop_pos = slot.find_stopping_strings(str_test, piece_size, true);
+             if (stop_pos != std::string::npos) {
+                 slot.generated.truncate(pos + stop_pos);
+                 pos = std::min(slot.n_sent_text, slot.generated.text.size());
+             } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
+-                stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
++                stop_pos = slot.find_stopping_strings(str_test, piece_size, false);
+                 send_text = stop_pos == std::string::npos;
+             }
+ 
+             // check if there is any token to predict
+             if (send_text) {
+                 // no send the stop word in the response
+-                result.text_to_send = slot.generated.text.substr(pos, std::string::npos);
++                if (pos != piece_start || slot.generated.size() - pos != piece_size) {
++                    result.text_to_send.assign(slot.generated.text, pos, std::string::npos);
++                }
+                 slot.n_sent_text += result.text_to_send.size();
+                 // add the token to slot queue and cache
+             } else {
+@@ -2482,7 +2486,7 @@
+             SLT_DBG(slot, "%s", "stopped by EOS\n");
+         }
+ 
+-        SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
++        SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, debug_piece.c_str());
+ 
+         return slot.has_next_token; // continue
+     }
+@@ -2983,7 +2987,7 @@
+     }
+ 
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
++    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, int64_t restored_prefix) {
+         const int id_task = slot.task->id;
+         const size_t target_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         const size_t draft_bytes = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0;
+@@ -3031,6 +3035,18 @@
+         {
+             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+                 if (it->n_tokens == prefix_tokens) {
++                    // A full restore at this boundary is already a usable snapshot.
++                    // Keep it only after normal eviction and with enough headroom to
++                    // admit a fresh one. Older duplicates still pass through erase.
++                    if (restored_prefix == prefix_tokens && prefix_tokens > 0 && pos_min == prefix_tokens - 1 &&
++                            pos_max == pos_min && it->pos_min == pos_min && it->pos_max == pos_max &&
++                            std::next(it) == slot.prompt.checkpoints.end() && it->data_tgt.size() == target_bytes &&
++                            it->data_dft.size() == draft_bytes && (!adaptive ||
++                            server_checkpoint_can_allocate(checkpoint_ram_held(), state_bytes, server_prefix_system_ram()))) {
++                        it->id_task = id_task;
++                        SLT_TRC(slot, "reused restored context checkpoint (n_tokens = %" PRId64 ")\n", restored_prefix);
++                        return;
++                    }
+                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
+                     it = slot.prompt.checkpoints.erase(it);
+                 } else {
+@@ -3060,8 +3076,14 @@
+             // must not be charged as another pending allocation by the check.
+             common_speculative_get_state(spec.get(), slot.id, cur.data_spec.mutable_buffer());
+             if (!checkpoint_ram_admit(state_bytes)) { return; }
+-            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+-            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++            // Memory admission and capture refer to the same unevaluated batch.
++            // Use the byte counts already obtained for admission.
++            constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
++            if (!target_bytes || cur.capture_buffer(cur.data_tgt, ctx_tgt, slot.id, flags, target_bytes) != target_bytes ||
++                    (ctx_dft && (!draft_bytes || cur.capture_buffer(cur.data_dft, ctx_dft, slot.id, flags, draft_bytes) != draft_bytes))) {
++                SLT_WRN(slot, "%s", "incomplete optional checkpoint; leaving prompt replay available\n");
++                return;
++            }
+             slot.prompt.checkpoints.emplace_back(std::move(cur));
+         } catch (const std::bad_alloc &) {
+             SLT_WRN(slot, "%s", "optional checkpoint allocation failed; continuing with prompt replay available\n");
+@@ -4418,7 +4440,7 @@
+                         }
+ 
+                         const llama_tokens * draft_prompt = common_speculative_prepare_prompt(spec.get(), slot.spec_prompt,
+-                                [&] { return slot.prompt.tokens.get_text_tokens(); });
++                                [&] { return slot.prompt.tokens.get_text_tokens(); }, slot.prompt.tokens.text_view());
+ 
+                         const auto & draft_params = params_base.speculative.draft;
+                         const int block_depth = std::min(draft_params.n_max, n_draft_max);
+@@ -4743,6 +4765,8 @@
+ 
+                     // used to determine the number of tokens added to the batch for the current slot
+                     const auto n_tokens_prev = batch.size();
++                    // Valid only in this pass, before any new token is evaluated.
++                    int64_t restored_prefix = -1;
+ 
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+@@ -5041,6 +5065,12 @@
+                                     if (!do_reset) {
+                                         pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
+                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
++                                        if (n_past > 0 && n_past == it->n_tokens && it->pos_max == n_past - 1 &&
++                                            it->pos_min == it->pos_max && n_prefix >= n_past && slot.lora.empty() &&
++                                            !input_tokens.has_media() && !slot.prompt.tokens.has_media() &&
++                                            slot.task->n_tokens_shared == 0) {
++                                            restored_prefix = n_past;
++                                        }
+                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
+                                     }
+ 
+@@ -5364,7 +5394,7 @@
+                         const auto memory = llama_get_memory(ctx_tgt);
+                         const auto pos_min = llama_memory_seq_pos_min(memory, slot.id);
+                         if (pos_min >= 0) {
+-                            create_checkpoint(slot, n_tokens_cur, pos_min, llama_memory_seq_pos_max(memory, slot.id));
++                            create_checkpoint(slot, n_tokens_cur, pos_min, llama_memory_seq_pos_max(memory, slot.id), restored_prefix);
+                         }
+                     }
+                 }
+@@ -5746,7 +5776,11 @@
+                 slot.state = SLOT_STATE_GENERATING;
+ 
+                 if (slot.can_speculate()) {
+-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
++                    if (const auto * text = slot.prompt.tokens.text_view()) {
++                        common_speculative_begin(spec.get(), slot.id, *text);
++                    } else {
++                        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
++                    }
+                 }
+             } else if (slot.state != SLOT_STATE_GENERATING) {
+                 return;
+@@ -6413,7 +6447,7 @@
+         if (inputs.empty()) {
+             if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+                 // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+-                inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
++                inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.string_ref(), files, ctx_server.init_opt));
+             } else {
+                 // Everything else, including multimodal completions.
+                 inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+@@ -7436,7 +7470,7 @@
+         const auto limit = key.empty() ? 0 : prepared_chat_limit(req);
+         if (limit && files.empty() && json_value(body, "count_tokens", false)) {
+             std::vector<server_tokens> inputs;
+-            const auto prompt = data.at("prompt").get<std::string>();
++            const auto & prompt = data.at("prompt").string_ref();
+             size_t count;
+             if (ctx_server.mctx && prompt.find(mtmd_get_marker(ctx_server.mctx)) != std::string::npos) {
+                 // A literal marker can disappear when Go truncates the history.
