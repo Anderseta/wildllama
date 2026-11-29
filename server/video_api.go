@@ -77,6 +77,21 @@ type videoRecord struct {
 	FPS               int       `json:"fps"`
 }
 
+// Repair the old Sage fallback label only when the original failure contains
+// the native planner's measurements. Preserve the stage and native diagnostic.
+func (j *imageJob) repairWanMemoryDiagnostic() {
+	const old = "SageAttention FP8 exige uma GPU CUDA compatível. Libere VRAM ou escolha CuTe para permitir a tentativa na CPU."
+	if j.Video == nil || j.Status != "failed" || j.HistoryCleared || !strings.HasPrefix(j.Error, old+"\nimage runner failed: exit status 75:") {
+		return
+	}
+	if reason := imagegen.WanVRAMShortfall(j.Error); reason != "" {
+		j.Error = reason + strings.TrimPrefix(j.Error, old)
+		if strings.HasPrefix(j.VideoMemoryIssue, old) {
+			j.VideoMemoryIssue = reason + strings.TrimPrefix(j.VideoMemoryIssue, old)
+		}
+	}
+}
+
 func (v *imageService) registerVideoResult(job *imageJob, result imagegen.Result) error {
 	r := videoRecord{AttentionUsed: result.VideoAttentionUsed, GenerationSeconds: job.PriorVideoSeconds + result.DurationSeconds, ID: job.ID, Path: result.Path, Seed: result.Seed, Created: time.Now().UTC(), Frames: job.Video.Frames, FPS: job.Video.FPS}
 	v.mu.Lock()

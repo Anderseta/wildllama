@@ -12,6 +12,7 @@ import (
 // The step counter comes from the sampler; segment counters subdivide an evaluation.
 type wanProgress struct {
 	attentionUsed                                     string
+	vramShortfall                                     string
 	savedStep, resumedStep                            int
 	stage                                             string
 	attempt, high, evaluations, evaluation, stepsDone int
@@ -30,6 +31,10 @@ func (w *wanProgress) restart(cfg float64) {
 func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	if w.attempt == 0 {
 		w.restart(1)
+	}
+	if strings.Contains(line, "execution engine cannot make enough memory available on cuda") {
+		w.vramShortfall = WanVRAMShortfall(line)
+		return Progress{}, false
 	}
 	switch line {
 	case "wildvideo attention sage_fp8":

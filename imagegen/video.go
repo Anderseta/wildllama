@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
+	"strconv"
+	"strings"
 )
 
 const WanRapidI2V = "wan-rapid-v10-i2v"
@@ -35,12 +38,40 @@ func (v *VideoOptions) CPUFallbackError() error {
 		return nil
 	}
 	if v.AttentionPreference() == WanAttentionSageFP8 {
-		return errors.New("SageAttention FP8 exige uma GPU CUDA compatível. Libere VRAM ou escolha CuTe para permitir a tentativa na CPU.")
+		return errors.New("VRAM insuficiente para o vídeo. SageAttention FP8 executa na GPU. Reduza o número de quadros ou a resolução.")
 	}
 	if !v.AllowCPUFallback {
 		return errors.New("VRAM insuficiente para o vídeo. Reduza os quadros ou a resolução, libere VRAM ou habilite a tentativa na CPU.")
 	}
 	return nil
+}
+
+// The native planner prints binary MiB (labelled MB) and distinguishes the
+// allocation still needed on the device from the total allowed for the job.
+var wanCUDACapacity = regexp.MustCompile(`(?i)execution engine cannot make enough memory available on CUDA[0-9]+: need ([0-9.]+) MB device / ([0-9.]+) MB budget, available (unknown|[0-9.]+ MB) device / (unlimited|[0-9.]+ MB) budget`)
+
+// WanVRAMShortfall describes a measured CUDA shortfall, including in saved logs.
+func WanVRAMShortfall(log string) string {
+	m := wanCUDACapacity.FindStringSubmatch(log)
+	if m == nil {
+		return ""
+	}
+	var reasons []string
+	formatGiB := func(mib float64) string {
+		return strings.ReplaceAll(fmt.Sprintf("%.1f", mib/1024), ".", ",")
+	}
+	for i, format := range []string{"A etapa precisava alocar mais %s GiB na GPU e havia %s GiB livres.", "O cálculo precisava de %s GiB e o orçamento disponível na GPU era de %s GiB."} {
+		needed, e1 := strconv.ParseFloat(m[i+1], 64)
+		number, _, _ := strings.Cut(m[i+3], " ")
+		available, e2 := strconv.ParseFloat(number, 64)
+		if e1 == nil && e2 == nil && needed > available {
+			reasons = append(reasons, fmt.Sprintf(format, formatGiB(needed), formatGiB(available)))
+		}
+	}
+	if len(reasons) == 0 {
+		return ""
+	}
+	return "VRAM insuficiente. " + strings.Join(reasons, " ") + " Reduza o número de quadros ou a resolução."
 }
 
 func (p Profile) IsWanRapid() bool { return p.ModelID == WanRapidI2V || p.ModelID == WanRapidT2V }

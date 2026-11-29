@@ -75,6 +75,7 @@ func TestWanVideoNativeProgress(t *testing.T) {
 		{"IMG2VID", "encoding"},
 		{"|### | 2/7 - 3.5s/it", "encoding"},
 		{"generate_video 480x832x221", "sampling"},
+		{"|#### | 5/7 - 370.00MB/s", "sampling"},
 		{"|#### | 3/7 - 1.5s/it", "sampling"},
 		{"generating latent video completed, taking 4.2s", "decoding"},
 		{"|### | 2/5 - 1.0s/it", "decoding"},
@@ -82,6 +83,50 @@ func TestWanVideoNativeProgress(t *testing.T) {
 	} {
 		log.line(stage.native)
 		require.Equal(t, stage.phase, last.Phase, stage.native)
+		if strings.HasSuffix(stage.native, "MB/s") {
+			require.NotEqual(t, 5, last.Current)
+			require.Contains(t, log.tail(), stage.native)
+		}
+	}
+}
+
+const wanCapacityLog = "[W] execution engine cannot make enough memory available on CUDA0: need 25867.16 MB device / 29478.31 MB budget, available 11261.82 MB device / 15027.73 MB budget"
+
+func TestWanVideoMeasuredCapacity(t *testing.T) {
+	diagnostic := WanVRAMShortfall(wanCapacityLog)
+	for _, amount := range []string{"25,3 GiB", "11,0 GiB", "28,8 GiB", "14,7 GiB"} {
+		require.Contains(t, diagnostic, amount)
+	}
+	log := progressLog{video: true}
+	for _, chunk := range []string{"unrelated\x1b[32mline\r\n", wanCapacityLog + "\x1b", "[Kbar\r", "\n" + strings.Repeat("trailing line\n", 20)} {
+		_, err := log.Write([]byte(chunk))
+		require.NoError(t, err)
+	}
+	require.Equal(t, diagnostic, log.wan.vramShortfall)
+	require.NotContains(t, log.tail(), "CUDA0")
+	log.wan.restart(1)
+	require.Empty(t, log.wan.vramShortfall)
+	require.Empty(t, WanVRAMShortfall("SageAttention FP8: unsupported tensor layout"))
+	budgetOnly := WanVRAMShortfall(strings.Replace(wanCapacityLog, "11261.82 MB device", "unknown device", 1))
+	require.NotContains(t, budgetOnly, "livres")
+	require.Contains(t, budgetOnly, "14,7 GiB")
+	deviceOnly := WanVRAMShortfall(strings.Replace(wanCapacityLog, "15027.73 MB budget", "unlimited budget", 1))
+	require.Contains(t, deviceOnly, "11,0 GiB")
+	require.NotContains(t, deviceOnly, "orçamento")
+}
+
+func TestNativeLogDelimitersAcrossWrites(t *testing.T) {
+	for _, chunkSize := range []int{1, 2, 3, 17, 1000} {
+		log := progressLog{video: true}
+		data := []byte("alpha\x1b[31m\r\nbravo\x1b[Kcharlie\rdelta\necho\x1b[")
+		for len(data) > 0 {
+			n := min(len(data), chunkSize)
+			_, err := log.Write(data[:n])
+			require.NoError(t, err)
+			data = data[n:]
+		}
+		log.flush()
+		require.Equal(t, []string{"alpha\x1b[31m", "bravo", "charlie", "delta", "echo\x1b["}, log.lines)
 	}
 }
 
@@ -105,6 +150,7 @@ func TestWanVideoCPUFallbackRequiresOptIn(t *testing.T) {
 	}{
 		{"default", "", false, []string{"cuda0", "cuda0"}},
 		{"strict", WanAttentionSageFP8, true, []string{"cuda0", "cuda0"}},
+		{"measured", WanAttentionSageFP8, true, []string{"cuda0", "cuda0"}},
 		{"opt-in", "", true, []string{"cuda0", "cuda0", "cpu"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -113,8 +159,20 @@ func TestWanVideoCPUFallbackRequiresOptIn(t *testing.T) {
 			r := Request{Prompt: "literal --prompt ; &", OutputPath: filepath.Join(config.OutputDir, tc.name+".webm"), Video: &VideoOptions{Frames: 5, FPS: 16, AllowCPUFallback: tc.allow}}
 			r.Video.AttentionBackend = tc.attention
 			t.Setenv("WILDIMAGE_FAKE_EXPECT_WAN_ATTENTION", r.Video.AttentionBackend)
-			_, err := engine.Run(t.Context(), p, r, nil)
-			if tc.attention == WanAttentionSageFP8 {
+			if tc.name == "measured" {
+				t.Setenv("WILDIMAGE_FAKE_WAN_CAPACITY", "1")
+			}
+			var memoryIssue string
+			_, err := engine.Run(t.Context(), p, r, func(event Progress) {
+				if event.Phase == "gpu_memory_limit" {
+					memoryIssue = event.Message
+				}
+			})
+			if tc.name == "measured" {
+				require.Equal(t, WanVRAMShortfall(wanCapacityLog), memoryIssue)
+				require.ErrorContains(t, err, memoryIssue)
+				require.ErrorContains(t, err, "exit status 75")
+			} else if tc.attention == WanAttentionSageFP8 {
 				require.ErrorContains(t, err, "SageAttention")
 			}
 			if !tc.allow {

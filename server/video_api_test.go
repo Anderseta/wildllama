@@ -21,6 +21,23 @@ type videoTestRunner struct {
 	payload []byte
 }
 
+func TestWanVideoRepairsMeasuredHistoricalFailure(t *testing.T) {
+	const old = "SageAttention FP8 exige uma GPU CUDA compatível. Libere VRAM ou escolha CuTe para permitir a tentativa na CPU."
+	const measured = "execution engine cannot make enough memory available on CUDA0: need 25867.16 MB device / 29478.31 MB budget, available 11261.82 MB device / 15027.73 MB budget"
+	const stage = " Última etapa observada: Difusão."
+	job := imageJob{Status: "failed", Video: &imagegen.VideoOptions{}, Error: old + "\nimage runner failed: exit status 75: " + measured, VideoMemoryIssue: old + stage}
+	job.repairWanMemoryDiagnostic()
+	want := imagegen.WanVRAMShortfall(measured)
+	require.NotEmpty(t, want)
+	require.Equal(t, want+stage, job.VideoMemoryIssue)
+	require.Equal(t, want+"\nimage runner failed: exit status 75: "+measured, job.Error)
+	job.repairWanMemoryDiagnostic()
+	require.Equal(t, want+stage, job.VideoMemoryIssue)
+	job.Error, job.VideoMemoryIssue = old+"\nimage runner failed: exit status 77: layout", old
+	job.repairWanMemoryDiagnostic()
+	require.Equal(t, old, job.VideoMemoryIssue)
+}
+
 func (r *videoTestRunner) Status() imagegen.RunnerStatus {
 	status := r.imageTestRunner.Status()
 	status.WanVideoStagingSupported = true

@@ -844,6 +844,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			log.emit(Progress{Phase: "ram_offload", Message: "Os pesos e buffers não couberam na GPU; usando RAM dentro do orçamento e mantendo o cálculo na GPU."}, true)
 		} else {
 			if cpuErr := r.Video.CPUFallbackError(); cpuErr != nil {
+				if log.wan.vramShortfall != "" {
+					cpuErr = errors.New(log.wan.vramShortfall)
+				}
 				log.emit(Progress{Phase: "gpu_memory_limit", Message: cpuErr.Error()}, true)
 				err = errors.Join(cpuErr, err)
 				break
@@ -1299,21 +1302,27 @@ func (p *progressLog) Write(data []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pending += string(data)
-	for {
-		i := strings.IndexAny(p.pending, "\r\n")
+	for at := 0; at < len(p.pending); {
+		next := strings.IndexAny(p.pending[at:], "\r\n\x1b")
+		if next < 0 {
+			break
+		}
+		i := at + next
 		width := 1
 		// Native bars start with CR and end with erase-to-EOL, without a
 		// trailing newline until the final step. Consume the completed bar
 		// now, not when the next step (or unrelated log) finally arrives.
-		if end := strings.Index(p.pending, "\x1b[K"); end >= 0 && (i < 0 || end < i) {
-			i, width = end, 3
-		}
-		if i < 0 {
-			break
+		if p.pending[i] == '\x1b' {
+			if !strings.HasPrefix(p.pending[i:], "\x1b[K") {
+				at = i + 1
+				continue
+			}
+			width = 3
 		}
 		line := p.pending[:i]
 		p.pending = p.pending[i+width:]
 		p.line(line)
+		at = 0
 	}
 	if len(p.pending) > 65536 {
 		p.line(p.pending[:65536])
@@ -1336,13 +1345,18 @@ func (p *progressLog) line(line string) {
 	if p.series != nil && p.series.notice(line) {
 		return
 	}
-	lower := strings.ToLower(line)
 	if p.video {
-		if update, ok := p.wan.observe(lower, p.expectedSteps); ok {
+		// Tensor load bars are retained in the diagnostic tail. They cannot
+		// advance video stages or sampling, even if the counters coincide.
+		if line[0] == '|' && strings.HasSuffix(line, "B/s") {
+			return
+		}
+		if update, ok := p.wan.observe(strings.ToLower(line), p.expectedSteps); ok {
 			p.emit(update, false)
 		}
 		return
 	}
+	lower := strings.ToLower(line)
 	imageBatchHeader := strings.Contains(lower, "generating image:")
 	samplerSelected := strings.Contains(lower, "sampling using ") || strings.Contains(lower, "sampling(high noise) using ")
 	update := Progress{}

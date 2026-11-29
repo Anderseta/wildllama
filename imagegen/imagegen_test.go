@@ -182,6 +182,9 @@ func fakeChild(mode string) {
 		os.Exit(-1073740791) // Windows 0xc0000409 after a native fail-fast.
 	}
 	if mode == "gpu-oom-always" || mode == "gpu-oom-then-cpu" && values["--backend"] != "cpu" {
+		if os.Getenv("WILDIMAGE_FAKE_WAN_CAPACITY") == "1" {
+			fmt.Fprintln(os.Stderr, wanCapacityLog)
+		}
 		fmt.Fprintln(os.Stderr, "classified GPU allocation failure")
 		os.Exit(GPUOutOfMemoryExitCode)
 	}

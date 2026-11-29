@@ -269,6 +269,7 @@ func (s *Server) imageService() *imageService {
 					continue
 				}
 				valid = append(valid, job)
+				job.repairWanMemoryDiagnostic()
 				if len(job.Results) == 0 && job.Result != nil {
 					job.Results = []imageAsset{*job.Result}
 				}
