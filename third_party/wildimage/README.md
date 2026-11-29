@@ -171,14 +171,19 @@ unsupported attention operator reports the rejected constraint and tensor
 layouts. SageAttention FP8 stays selected through GPU memory recovery. The
 gallery records observed kernels separately from the profile preference.
 
-On a single CUDA GPU, a segmented Wan SageAttention job can use system RAM
-when a diffusion block exceeds the device budget after normal weight eviction.
-The runner first tries to reuse the incoming residual for the final addition
-if that residual has no later readers. If the block still exceeds the budget,
-the runner measures placements for individual activations and selects the
-smallest total that fits. CUDA reads and writes the mapped host pages directly.
-Pinned pages count against the host budget and are released by the end of the
-denoiser evaluation. This keeps global attention, precision and sampling intact.
+On a single CUDA GPU, a segmented Wan SageAttention job first tries to reuse
+the incoming residual for the final addition when the device budget is tight
+and that residual has no later readers. If device memory reclamation still
+leaves too little room, the runner selects the smallest mapped allocation
+that fits. A head concatenation can reuse earlier activation storage when
+its dependencies establish that every reader of the original data has finished.
+Before pinning new pages, the runner checks the combined host requirement for
+activations, pending CPU workspace and weights against the RAM budget and
+available system memory. On Windows it also checks available commit. CUDA
+reads and writes the mapped host pages directly.
+Pinned pages count against the host budget. Consecutive Wan blocks can reuse
+them. The runner releases the pool before entering a segment that cannot use
+it, or at the end of the evaluation. This keeps global attention, precision and sampling intact.
 PCIe transfers can add time on this path. A block can still exceed either budget.
 
 The CUDA reference encoder carries the stationary early-layer activation between
