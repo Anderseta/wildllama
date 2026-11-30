@@ -1,6 +1,7 @@
 package imagegen
 
 import (
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/png"
@@ -218,5 +219,24 @@ func TestQwenStreamGroupBudget(t *testing.T) {
 	b, err = io.ReadAll(s.seedInput())
 	if err != nil || !strings.HasPrefix(string(b), "0 8 2\n") {
 		t.Fatal(string(b), err)
+	}
+}
+
+func TestImagePromptSeriesWireResumesWithCorrectSettings(t *testing.T) {
+	plan := &ImageSeries{Outputs: []SeriesOutput{{"one.png", 1}, {"two.png", 9007199254741099}},
+		Prompts: []SeriesPrompt{{Prompt: "first", Steps: 6, CFGScale: 1}, {Prompt: "segunda\n\"cena\" 山", NegativePrompt: "x\ny", Steps: 12, CFGScale: 2.5}}}
+	run := imageSeriesRun{plan: plan, next: 1, group: 1}
+	data, err := io.ReadAll(run.seedInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, line, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
+	var fields []json.RawMessage
+	if header != "1 1 1" || json.Unmarshal([]byte(line), &fields) != nil || len(fields) != 5 || string(fields[0]) != "9007199254741099" || string(fields[3]) != "12" || string(fields[4]) != "2.5" {
+		t.Fatalf("incorrect wire payload %s", data)
+	}
+	var prompt string
+	if json.Unmarshal(fields[1], &prompt) != nil || prompt != plan.Prompts[1].Prompt {
+		t.Fatal(prompt)
 	}
 }

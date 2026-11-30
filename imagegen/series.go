@@ -1,6 +1,7 @@
 package imagegen
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -23,9 +24,17 @@ type SeriesOutput struct {
 	Seed     int64
 }
 
+// SeriesPrompt contains resolved sampling settings for one trajectory.
+type SeriesPrompt struct {
+	Prompt, NegativePrompt string
+	Steps                  int
+	CFGScale               float64
+}
+
 // Publish runs in output order, only for completely decoded and committed files.
 type ImageSeries struct {
 	Outputs []SeriesOutput
+	Prompts []SeriesPrompt
 	Publish func(int, Result) error
 }
 
@@ -33,6 +42,9 @@ func (s *ImageSeries) validate(first string, seed int64) error {
 	if len(s.Outputs) < 2 || len(s.Outputs) > MaxImageSeries || s.Publish == nil ||
 		s.Outputs[0].Seed != seed || s.Outputs[0].Filename != filepath.Base(first) {
 		return errors.New("invalid image series")
+	}
+	if len(s.Prompts) != 0 && len(s.Prompts) != len(s.Outputs) {
+		return errors.New("image series requires one prompt per output")
 	}
 	names := make(map[string]bool, len(s.Outputs))
 	for _, item := range s.Outputs {
@@ -100,7 +112,14 @@ func (s *imageSeriesRun) seedInput() io.Reader {
 		group = min(group, s.legacyGroup)
 	}
 	fmt.Fprintf(&input, "%d %d %d\n", s.next, len(s.plan.Outputs)-s.next, group)
-	for _, item := range s.plan.Outputs[s.next:] {
+	encoder := json.NewEncoder(&input)
+	for n, item := range s.plan.Outputs[s.next:] {
+		if len(s.plan.Prompts) > 0 {
+			p := s.plan.Prompts[s.next+n]
+			// JSON lines keep newlines, quotes and multilingual prompts distinct.
+			_ = encoder.Encode([5]any{item.Seed, p.Prompt, p.NegativePrompt, p.Steps, p.CFGScale})
+			continue
+		}
 		fmt.Fprintln(&input, item.Seed)
 	}
 	return strings.NewReader(input.String())

@@ -62,7 +62,16 @@ type imageConfig struct {
 	Profiles []imageProfile `json:"profiles"`
 }
 
+type imagePromptItem struct {
+	Prompt         string   `json:"prompt"`
+	NegativePrompt string   `json:"negative_prompt,omitempty"`
+	Seed           *int64   `json:"seed,omitempty"`
+	Steps          *int     `json:"steps,omitempty"`
+	CFGScale       *float64 `json:"cfg_scale,omitempty"`
+}
+
 type imageJobRequest struct {
+	Items            []imagePromptItem     `json:"items,omitempty"`
 	RequestID        string                `json:"request_id,omitempty"`
 	SessionID        string                `json:"session_id,omitempty"`
 	ProfileID        string                `json:"profile_id,omitempty"`
@@ -100,23 +109,29 @@ type imageProgress struct {
 	SamplingTotal   int64  `json:"sampling_total,omitempty"`
 }
 
+type imageOutputSampling struct {
+	Steps    int     `json:"steps"`
+	CFGScale float64 `json:"cfg_scale"`
+}
+
 type imageAsset struct {
-	AssetID         string  `json:"asset_id"`
-	RequestID       string  `json:"request_id,omitempty"`
-	SessionID       string  `json:"session_id,omitempty"`
-	JobID           string  `json:"job_id"`
-	Filename        string  `json:"filename"`
-	ReferenceName   string  `json:"reference_name,omitempty"`
-	MIMEType        string  `json:"mime_type"`
-	Path            string  `json:"path"`
-	Width           int     `json:"width"`
-	Height          int     `json:"height"`
-	Seed            int64   `json:"seed"`
-	DurationSeconds float64 `json:"duration_seconds"`
-	GeneratedAtMS   int64   `json:"generated_at_ms,omitempty"`
-	BatchIndex      int     `json:"batch_index,omitempty"`
-	BatchCount      int     `json:"batch_count,omitempty"`
-	ParentAssetID   string  `json:"parent_asset_id,omitempty"`
+	Sampling        *imageOutputSampling `json:"sampling,omitempty"`
+	AssetID         string               `json:"asset_id"`
+	RequestID       string               `json:"request_id,omitempty"`
+	SessionID       string               `json:"session_id,omitempty"`
+	JobID           string               `json:"job_id"`
+	Filename        string               `json:"filename"`
+	ReferenceName   string               `json:"reference_name,omitempty"`
+	MIMEType        string               `json:"mime_type"`
+	Path            string               `json:"path"`
+	Width           int                  `json:"width"`
+	Height          int                  `json:"height"`
+	Seed            int64                `json:"seed"`
+	DurationSeconds float64              `json:"duration_seconds"`
+	GeneratedAtMS   int64                `json:"generated_at_ms,omitempty"`
+	BatchIndex      int                  `json:"batch_index,omitempty"`
+	BatchCount      int                  `json:"batch_count,omitempty"`
+	ParentAssetID   string               `json:"parent_asset_id,omitempty"`
 }
 
 type imageJob struct {

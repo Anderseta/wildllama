@@ -11,6 +11,7 @@ import (
 )
 
 type imageGenerationSummary struct {
+	items              []imagegen.SeriesPrompt
 	UserPrompt         string       `json:"user_prompt"`
 	UserNegativePrompt string       `json:"user_negative_prompt"`
 	Prompt             string       `json:"prompt"`
@@ -23,6 +24,12 @@ type imageGenerationSummary struct {
 
 func imageBatchCount(request imageJobRequest) (int, error) {
 	count := request.Count
+	if request.Items != nil {
+		if len(request.Items) == 0 || count != 0 && count != len(request.Items) {
+			return 0, errors.New("image count must match the number of prompt items")
+		}
+		count = len(request.Items)
+	}
 	if count == 0 {
 		count = 1
 	}
@@ -43,16 +50,68 @@ func imageBatchSeed(request imageJobRequest, profile imageProfile, count int) (i
 		return 0, errors.New("image seed must be -1 or nonnegative")
 	}
 	const maxSeed = int64(1<<63 - 1)
-	if seed >= 0 && int64(count-1) > maxSeed-seed {
+	last := count - 1
+	for last >= 0 && request.Items != nil && request.Items[last].Seed != nil {
+		last--
+	}
+	if seed >= 0 && int64(last) > maxSeed-seed {
 		return 0, errors.New("image batch seed would exceed the supported integer range")
 	}
 	return seed, nil
+}
+
+func imageOutputSeed(request imageJobRequest, seed int64, offset int) int64 {
+	if request.Items != nil && request.Items[offset].Seed != nil {
+		return *request.Items[offset].Seed
+	}
+	if seed >= 0 {
+		return seed + int64(offset)
+	}
+	return seed
 }
 
 func imageGenerationFor(request imageJobRequest, profile imageProfile) (*imageGenerationSummary, error) {
 	count, err := imageBatchCount(request)
 	if err != nil {
 		return nil, err
+	}
+	if len(request.Items) > 0 {
+		if _, err := imageBatchSeed(request, profile, count); err != nil {
+			return nil, err
+		}
+		var first *imageGenerationSummary
+		items := make([]imagegen.SeriesPrompt, 0, count)
+		for index, item := range request.Items {
+			if strings.TrimSpace(item.Prompt) == "" || item.Steps != nil && (*item.Steps < 1 || *item.Steps > 100) {
+				return nil, fmt.Errorf("image %d: provide a prompt and 1–100 steps", index+1)
+			}
+			one := request
+			one.Items, one.Count = nil, 1
+			one.Prompt = strings.TrimSpace(strings.TrimSpace(request.Prompt) + "\n" + item.Prompt)
+			one.NegativePrompt = strings.TrimSpace(strings.TrimSpace(request.NegativePrompt) + "\n" + item.NegativePrompt)
+			if item.Steps != nil {
+				one.Steps = *item.Steps
+			}
+			if item.CFGScale != nil {
+				one.CFGScale = item.CFGScale
+			}
+			if item.Seed != nil {
+				one.Seed = item.Seed
+			}
+			g, err := imageGenerationFor(one, profile)
+			if err == nil {
+				err = imagegen.ValidateImagePrompts(g.Prompt, g.NegativePrompt)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("image %d: %w", index+1, err)
+			}
+			if first == nil {
+				first = g
+			}
+			items = append(items, imagegen.SeriesPrompt{Prompt: g.Prompt, NegativePrompt: g.NegativePrompt, Steps: g.Profile.Steps, CFGScale: g.Profile.CFGScale})
+		}
+		first.Count, first.items = count, items
+		return first, nil
 	}
 	if _, err = imageBatchSeed(request, profile, count); err != nil {
 		return nil, err
@@ -155,6 +214,12 @@ func (v *imageService) registerImageResult(job *imageJob, result imagegen.Result
 	if job.Generation != nil {
 		asset.ReferenceAssetIDs = append([]string(nil), job.Generation.ReferenceAssetIDs...)
 		asset.Generation = imageMetadataFor(job.Generation)
+		if len(job.Generation.items) > 0 {
+			item := job.Generation.items[index-1]
+			asset.Generation.Prompt, asset.Generation.NegativePrompt = item.Prompt, item.NegativePrompt
+			asset.Generation.Steps, asset.Generation.CFGScale = item.Steps, item.CFGScale
+			asset.Sampling = &imageOutputSampling{Steps: item.Steps, CFGScale: item.CFGScale}
+		}
 	}
 	file, err := openImageAsset(asset)
 	if err != nil {

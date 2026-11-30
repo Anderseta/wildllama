@@ -20,6 +20,7 @@ func cloneImageJobLocked(job *imageJob) *imageJob {
 	}
 	if job.Generation != nil {
 		value := *job.Generation
+		value.items = nil
 		value.Profile = cloneImageProfile(value.Profile)
 		value.ReferenceAssetIDs = append([]string(nil), value.ReferenceAssetIDs...)
 		copy.Generation = &value

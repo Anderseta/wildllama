@@ -1,0 +1,47 @@
+--- a/examples/cli/main.cpp
++++ b/examples/cli/main.cpp
+@@ -24,6 +24,7 @@
+ #include "common/media_io.h"
+ #include "common/resource_owners.hpp"
+ #include "image_metadata.h"
++#include "../../thirdparty/json.hpp"
+ #include "core/wildimage_ram_budget.h"
+ #ifdef _WIN32
+ #include <psapi.h>
+@@ -559,14 +560,34 @@
+             if (*extended && !*end && size > group && size <= 32) group = static_cast<int>(size);
+         }
+     }
++    const bool varied = std::getenv("WILDIMAGE_SERIES_ITEMS") != nullptr;
++    if (varied) group = 1;
+     SeriesMemory memory;
+     const bool allow_reopen = (params.ref_images_count || params.init_image.data) &&
+                               std::getenv("WILDIMAGE_SERIES_REOPEN") != nullptr;
+     for (int i = first; i < first + count;) {
+         params.batch_count = std::min(group, first + count - i);
+         std::vector<int64_t> seeds(params.batch_count);
+-        for (auto& seed : seeds) {
+-            if (!(std::cin >> seed) || seed < 0) return false;
++        std::string prompt, negative;
++        if (varied) {
++            std::string line;
++            if (!std::getline(std::cin >> std::ws, line)) return false;
++            const auto item = nlohmann::json::parse(line, nullptr, false);
++            if (!item.is_array() || item.size() != 5 || !item[0].is_number_integer() ||
++                !item[1].is_string() || !item[2].is_string() || !item[3].is_number_integer() ||
++                !item[4].is_number()) return false;
++            seeds[0] = item[0].get<int64_t>();
++            prompt = item[1].get<std::string>();
++            negative = item[2].get<std::string>();
++            params.prompt = prompt.c_str();
++            params.negative_prompt = negative.c_str();
++            params.sample_params.sample_steps = item[3].get<int>();
++            params.sample_params.guidance.txt_cfg = item[4].get<float>();
++            if (seeds[0] < 0 || prompt.empty() || params.sample_params.sample_steps < 1) return false;
++        } else {
++            for (auto& seed : seeds) {
++                if (!(std::cin >> seed) || seed < 0) return false;
++            }
+         }
+         params.seed = seeds.front();
+         std::cout << "WILDIMAGE_GROUP " << i << ' ' << params.batch_count << std::endl;

@@ -88,6 +88,7 @@ func (e *Engine) Status() RunnerStatus {
 			Features struct {
 				QwenStreamSeries  bool `json:"qwen_stream_series"`
 				ImageSeries       bool `json:"image_series"`
+				ImagePromptSeries bool `json:"image_prompt_series"`
 				ConditioningCache bool `json:"conditioning_cache"`
 				RAMBudget         bool `json:"ram_budget"`
 				MOSSEdit          bool `json:"moss_edit"`
@@ -143,6 +144,7 @@ func (e *Engine) Status() RunnerStatus {
 		}
 		status.Revision = manifest.Revision
 		status.ImageSeriesSupported = manifest.Features.ImageSeries
+		status.ImagePromptSeriesSupported = manifest.Features.ImagePromptSeries
 		status.QwenStreamSeriesSupported = manifest.Features.QwenStreamSeries
 		status.ConditioningCacheSupported = manifest.Features.ConditioningCache
 		status.RAMBudgetSupported = manifest.Features.RAMBudget
@@ -311,6 +313,19 @@ func prepareImageRequest(p Profile, r Request) (Profile, *image.Gray, error) {
 	return p, mask, validateImageInputs(p, r)
 }
 
+func ValidateImagePrompts(prompt, negative string) error {
+	if strings.TrimSpace(prompt) == "" || len(prompt) > 32768 || len(negative) > 32768 {
+		return errors.New("image prompt must contain 1–32768 bytes; negative prompt is limited to 32768 bytes")
+	}
+	if strings.IndexByte(prompt, 0) >= 0 || strings.IndexByte(negative, 0) >= 0 {
+		return errors.New("image prompts cannot contain NUL")
+	}
+	if strings.Contains(strings.ToLower(prompt), "<lora:") || strings.Contains(strings.ToLower(negative), "<lora:") {
+		return errors.New("select LoRAs explicitly in the image profile instead of embedding loader tags in the prompt")
+	}
+	return nil
+}
+
 func validateImageInputs(p Profile, r Request) error {
 	if err := ValidateProfile(p); err != nil {
 		return err
@@ -319,14 +334,8 @@ func validateImageInputs(p Profile, r Request) error {
 		return fmt.Errorf("o tensor RGB do vídeo exige pelo menos %d MiB de RAM para %d quadros em %d × %d; o perfil permite %d MiB",
 			(r.Video.RGBFloatBytes(p.Width, p.Height)+(1<<20)-1)>>20, r.Video.Frames, p.Width, p.Height, p.MaxRAMMiB)
 	}
-	if strings.TrimSpace(r.Prompt) == "" || len(r.Prompt) > 32768 || len(r.NegativePrompt) > 32768 {
-		return errors.New("image prompt must contain 1–32768 bytes; negative prompt is limited to 32768 bytes")
-	}
-	if strings.IndexByte(r.Prompt, 0) >= 0 || strings.IndexByte(r.NegativePrompt, 0) >= 0 {
-		return errors.New("image prompts cannot contain NUL")
-	}
-	if strings.Contains(strings.ToLower(r.Prompt), "<lora:") || strings.Contains(strings.ToLower(r.NegativePrompt), "<lora:") {
-		return errors.New("select LoRAs explicitly in the image profile instead of embedding loader tags in the prompt")
+	if err := ValidateImagePrompts(r.Prompt, r.NegativePrompt); err != nil {
+		return err
 	}
 	for role, path := range map[string]string{"diffusion model": p.DiffusionModel, "text encoder": p.TextEncoder, "VAE": p.VAE} {
 		if err := validateModelFile(path); err != nil {
@@ -677,6 +686,22 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				return composeInpaint(ctx, mask, r.ReferenceImages[0], img, dest, r.crop)
 			}
 		}
+		if len(r.Series.Prompts) != 0 {
+			if !runnerStatus.ImagePromptSeriesSupported {
+				return Result{}, errors.New("runner does not support distinct image prompts")
+			}
+			series.group, series.legacyGroup = 1, 1
+			plan := *r.Series
+			plan.Prompts = append([]SeriesPrompt(nil), plan.Prompts...)
+			if count := len(r.ReferenceImages); count > 0 {
+				format := imageReferenceFormat(p.DiffusionModel)
+				for i := range plan.Prompts {
+					item := &plan.Prompts[i]
+					item.Prompt, item.NegativePrompt = formatReferencePrompts(format, count, item.Prompt, item.NegativePrompt)
+				}
+			}
+			series.plan = &plan
+		}
 		r.seriesRun = series
 		log.series = series
 		series.stop = cancel
@@ -940,6 +965,9 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	}
 	cmd.Dir = jobDir
 	cmd.Env = isolatedEnvironment(e.config, jobDir)
+	if s := r.seriesRun; s != nil && len(s.plan.Prompts) != 0 {
+		cmd.Env = append(cmd.Env, "WILDIMAGE_SERIES_ITEMS=1")
+	}
 	if runtime.GOOS == "windows" && r.seriesRun != nil && len(r.ReferenceImages) > 0 {
 		cmd.Env = append(cmd.Env, "WILDIMAGE_SERIES_REOPEN=1")
 	}
@@ -1340,6 +1368,9 @@ func (p *progressLog) line(line string) {
 		p.lines = p.lines[len(p.lines)-16:]
 	}
 	if p.series != nil && p.series.notice(line) {
+		if len(p.series.plan.Prompts) > 0 && strings.HasPrefix(line, "WILDIMAGE_GROUP ") {
+			p.expectedSteps = p.series.plan.Prompts[p.series.first].Steps
+		}
 		return
 	}
 	if p.video {

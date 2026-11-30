@@ -594,6 +594,9 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		}
 	}()
 	status := engine.Status()
+	if len(generation.items) > 1 && !(status.ImageSeriesSupported && status.ImagePromptSeriesSupported) {
+		return errors.New("image runtime does not support distinct prompts in a series")
+	}
 	if !status.Ready {
 		return fmt.Errorf("image runtime is not ready: %s", status.Error)
 	}
@@ -652,10 +655,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		if err := job.ctx.Err(); err != nil {
 			return err
 		}
-		input.Seed = seed
-		if seed >= 0 {
-			input.Seed += int64(index - 1)
-		}
+		input.Seed = imageOutputSeed(request, seed, index-1)
 		filename := "video.webm"
 		if job.Video == nil {
 			input.Seed = imagegen.ResolveSeed(input.Seed)
@@ -688,15 +688,12 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			items := make([]imagegen.SeriesOutput, generation.Count)
 			items[0] = imagegen.SeriesOutput{Filename: filename, Seed: input.Seed}
 			for offset := 1; offset < generation.Count; offset++ {
-				itemSeed := seed
-				if seed >= 0 {
-					itemSeed += int64(offset)
-				}
+				itemSeed := imageOutputSeed(request, seed, offset)
 				itemSeed = imagegen.ResolveSeed(itemSeed)
 				items[offset] = imagegen.SeriesOutput{Filename: imageOutputFilename(profile, itemSeed), Seed: itemSeed}
 			}
 			published := 0
-			input.Series = &imagegen.ImageSeries{Outputs: items, Publish: func(offset int, result imagegen.Result) error {
+			input.Series = &imagegen.ImageSeries{Outputs: items, Prompts: generation.items, Publish: func(offset int, result imagegen.Result) error {
 				if offset != published || offset >= len(items) {
 					return errors.New("unexpected native image series order")
 				}
@@ -956,7 +953,7 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 	if !imageBind(c, &request) {
 		return
 	}
-	if strings.TrimSpace(request.Prompt) == "" || len(request.Prompt) > 32768 || len(request.NegativePrompt) > 32768 || len(request.SessionID) > 256 || len(request.ReferenceImages) > 4 || !validImageMode(request.ExecutionMode, true) || request.Seed != nil && *request.Seed < -1 || request.Count < 0 || request.Count > imagegen.MaxImageSeries || len(request.ParentAssetID) > 512 {
+	if (len(request.Items) == 0 && strings.TrimSpace(request.Prompt) == "") || len(request.Prompt) > 32768 || len(request.NegativePrompt) > 32768 || len(request.SessionID) > 256 || len(request.ReferenceImages) > 4 || !validImageMode(request.ExecutionMode, true) || request.Seed != nil && *request.Seed < -1 || request.Count < 0 || request.Count > imagegen.MaxImageSeries || len(request.ParentAssetID) > 512 {
 		c.JSON(400, gin.H{"error": "invalid image job request"})
 		return
 	}
@@ -1030,6 +1027,10 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 	_ = probe.Close()
 	if !status.Ready {
 		c.JSON(400, gin.H{"error": "image runtime is not ready: " + status.Error})
+		return
+	}
+	if len(generation.items) > 1 && !(status.ImageSeriesSupported && status.ImagePromptSeriesSupported) {
+		c.JSON(400, gin.H{"error": "Atualize o runtime de imagem do Wildllama para gerar uma fila com prompts diferentes."})
 		return
 	}
 	if profile.UsesMOSSEdit() && len(generation.ReferenceAssetIDs) > 0 && !status.MOSSEditSupported {

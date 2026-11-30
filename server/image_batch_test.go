@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -435,4 +436,41 @@ func TestImageBatchNativeSeries(t *testing.T) {
 		require.Len(t, runner.calls, 1)
 		require.Equal(t, 1, countImageEvent(events, "restore_text"))
 	}
+}
+
+func TestImageBatchDistinctPromptsUseOneRunner(t *testing.T) {
+	_, service, _, events, runner := newImageBatchTestService(t)
+	runner.base.status = &imagegen.RunnerStatus{Ready: true, RAMBudgetSupported: true, ImageSeriesSupported: true, ImagePromptSeriesSupported: true}
+	job := imageLifecycleJob(service, "")
+	job.Request.Prompt = "shared"
+	zero := int64(0)
+	for i := 0; i < 10; i++ {
+		job.Request.Items = append(job.Request.Items, imagePromptItem{Prompt: fmt.Sprintf("scene %d", i), NegativePrompt: fmt.Sprintf("avoid %d", i), Seed: &zero})
+	}
+	job, err := service.enqueue(job)
+	require.NoError(t, err)
+	waitImageBatchTerminal(t, service, job)
+	require.Equal(t, "completed", job.Status, job.Error)
+	require.Len(t, runner.calls, 1)
+	require.Equal(t, 1, countImageEvent(events, "restore_text"))
+	require.Len(t, job.Results, 10)
+	for i, asset := range job.Results {
+		require.Equal(t, int64(0), asset.Seed)
+		require.Equal(t, i+1, asset.BatchIndex)
+		metadata := service.assets[asset.AssetID].Generation
+		require.Contains(t, metadata.Prompt, fmt.Sprintf("shared\nscene %d", i))
+		require.Contains(t, metadata.NegativePrompt, fmt.Sprintf("avoid %d", i))
+		require.Equal(t, metadata.Prompt, runner.calls[0].Series.Prompts[i].Prompt)
+	}
+}
+
+func TestImageBatchRejectsInvalidPromptBeforeStarting(t *testing.T) {
+	_, service, _, _, _ := newImageBatchTestService(t)
+	job := imageLifecycleJob(service, "")
+	job.Request.Items = []imagePromptItem{{Prompt: "first"}, {Prompt: "<lora:test:1>"}}
+	_, err := imageGenerationFor(job.Request, job.Profile)
+	require.ErrorContains(t, err, "image 2")
+	job.Request.Count = 10
+	_, err = imageGenerationFor(job.Request, job.Profile)
+	require.ErrorContains(t, err, "count")
 }

@@ -39,9 +39,12 @@ func runnerReferencePrompts(modelPath string, r Request) (string, string) {
 	if count == 0 || (!imageReferenceTag.MatchString(r.Prompt) && !imageReferenceTag.MatchString(r.NegativePrompt)) {
 		return r.Prompt, r.NegativePrompt
 	}
-	format := imageReferenceFormat(modelPath)
+	return formatReferencePrompts(imageReferenceFormat(modelPath), count, r.Prompt, r.NegativePrompt)
+}
+
+func formatReferencePrompts(format string, count int, positive, negative string) (string, string) {
 	if format == "" {
-		return r.Prompt, r.NegativePrompt
+		return positive, negative
 	}
 	replace := func(tag string) string {
 		number, err := strconv.Atoi(tag[len("<image") : len(tag)-1])
@@ -50,8 +53,8 @@ func runnerReferencePrompts(modelPath string, r Request) (string, string) {
 		}
 		return fmt.Sprintf(format, number)
 	}
-	return imageReferenceTag.ReplaceAllStringFunc(r.Prompt, replace),
-		imageReferenceTag.ReplaceAllStringFunc(r.NegativePrompt, replace)
+	return imageReferenceTag.ReplaceAllStringFunc(positive, replace),
+		imageReferenceTag.ReplaceAllStringFunc(negative, replace)
 }
 
 // Read model headers only, never weight payloads.
