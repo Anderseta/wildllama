@@ -524,6 +524,7 @@ func (s *Server) registerImageRoutes(r *gin.Engine) {
 	r.POST("/api/images/jobs", s.imageJobsHandler)
 	r.DELETE("/api/images/jobs/history", s.imageJobHistoryClearHandler)
 	r.GET("/api/images/jobs/:id", s.imageJobHandler)
+	r.GET("/api/images/jobs/:id/outputs", s.imageBatchOutputsHandler)
 	r.POST("/api/images/jobs/:id/cancel", s.imageCancelHandler)
 	r.POST("/api/images/jobs/by-request/:request_id/cancel", s.imageCancelHandler)
 	r.GET("/api/images/assets/:id/:filename", s.imageAssetHandler)

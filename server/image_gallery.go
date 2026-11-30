@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -94,6 +95,57 @@ func (v *imageService) visibleGalleryAssetLocked(id string) (imageAssetRecord, b
 	asset, ok := v.assets[id]
 	_, deleted := v.assetDeletions[id]
 	return asset, ok && !asset.Input && !asset.DeletionCompleted && !deleted && !v.deletedSessions[asset.SessionID]
+}
+
+// Resolve saved outputs by their indexed asset-ID prefix. This works after
+// the job leaves recent history and for batches that span more than one date.
+func (s *Server) imageBatchOutputsHandler(c *gin.Context) {
+	id := c.Param("id")
+	if !imageSafeID(id) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid image job ID"})
+		return
+	}
+	v := s.imageService()
+	v.mu.Lock()
+	outputs, err := v.imageBatchOutputsLocked(c.Request.Context(), id)
+	v.mu.Unlock()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"images": outputs})
+}
+
+func (v *imageService) imageBatchOutputsLocked(ctx context.Context, id string) ([]imageAsset, error) {
+	if v.assetCatalogError != nil {
+		return nil, v.assetCatalogError
+	}
+	db, err := v.openImageCatalog()
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	if err := v.prepareImageGalleryLocked(db); err != nil {
+		return nil, err
+	}
+	// The next byte after '/' is '0', so this is the exact job prefix.
+	rows, err := db.QueryContext(ctx, "SELECT id FROM assets WHERE id >= ? AND id < ? AND "+imageGalleryOutputs+" ORDER BY id", id+"/", id+"0")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	outputs := make([]imageAsset, 0)
+	for rows.Next() {
+		var assetID string
+		if err := rows.Scan(&assetID); err != nil {
+			return nil, err
+		}
+		if asset, ok := v.visibleGalleryAssetLocked(assetID); ok && asset.JobID == id && !v.deletedRequests[asset.RequestID] {
+			outputs = append(outputs, asset.imageAsset)
+		}
+	}
+	return outputs, rows.Err()
 }
 
 func splitGalleryCursor(cursor string) (int64, string, bool) {

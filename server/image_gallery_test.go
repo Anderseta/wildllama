@@ -82,6 +82,29 @@ func TestImageGalleryPagesDurableOutputsByLocalDay(t *testing.T) {
 	require.Equal(t, 400, imageTestHTTP(router, "GET", route+"&day=2026-11-14&before=invalid", nil, "").Code)
 }
 
+func TestImageBatchOutputsReadsFullArchivedBatch(t *testing.T) {
+	_, service, router, _, _ := newImageBatchTestService(t)
+	for i := 1; i <= 25; i++ {
+		name := fmt.Sprintf("image-%02d.png", i)
+		a := imageAsset{AssetID: "batch/" + name, JobID: "batch", Filename: name, BatchIndex: i,
+			BatchCount: 25, GeneratedAtMS: time.Date(2026, 11, i, 0, 0, 0, 0, time.UTC).UnixMilli()}
+		service.assets[a.AssetID] = imageAssetRecord{imageAsset: a}
+	}
+	a := imageAsset{AssetID: "batch-foreign/image.png", JobID: "batch-foreign", Filename: "image.png"}
+	service.assets[a.AssetID] = imageAssetRecord{imageAsset: a}
+	removed := service.assets["batch/image-01.png"]
+	removed.DeletionCompleted = true
+	service.assets[removed.AssetID] = removed
+	response := imageTestHTTP(router, "GET", "/api/images/jobs/batch/outputs", nil, "")
+	require.Equal(t, 200, response.Code, response.Body.String())
+	var result struct{ Images []imageAsset }
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
+	require.Len(t, result.Images, 24)
+	require.Empty(t, service.jobs)
+	require.Equal(t, 2, result.Images[0].BatchIndex)
+	require.Equal(t, 25, result.Images[23].BatchIndex)
+}
+
 func TestImageGalleryDeleteDayChecksTheWholeSelectionAndCanRetry(t *testing.T) {
 	_, service, router, _, _ := newImageBatchTestService(t)
 	const zone = "America/Sao_Paulo"
