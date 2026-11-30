@@ -1,0 +1,298 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -590,6 +590,32 @@
+     gsmpl->prev.push_back(token);
+ }
+ 
++void common_sampler_accept_text_prompt(common_sampler * sampler, const llama_tokens & tokens) {
++    if (!sampler || tokens.empty()) { return; }
++    // A user-defined observer may throw after accepting part of the prompt.
++    // Keep the history committed through its last successful callback in that case.
++    if (!llama_sampler_can_defer_candidates(sampler->chain)) {
++        for (const llama_token token : tokens) { common_sampler_accept(sampler, token, false); }
++        return;
++    }
++    const auto tm = sampler->tm();
++    // Prompt tokens update the chain and the display history only. Replay every
++    // token to the chain: penalties, DRY and custom callbacks may observe it.
++    for (const llama_token token : tokens) {
++        llama_sampler_accept(sampler->chain, token);
++    }
++    auto & history = sampler->prev;
++    if (tokens.size() >= history.capacity) {
++        // All earlier entries have been overwritten. Start with the oldest
++        // surviving token, so rat(), the next push, and clones see the same order.
++        std::copy(tokens.end() - history.capacity, tokens.end(), history.data.begin());
++        history.sz = history.capacity;
++        history.first = history.pos = 0;
++    } else {
++        for (const llama_token token : tokens) { history.push_back(token); }
++    }
++}
++
+ void common_sampler_reset(struct common_sampler * gsmpl) {
+     if (!gsmpl) {
+         return;
+diff --git a/common/sampling.h b/common/sampling.h
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -47,6 +47,8 @@
+ 
+ // if is_generated is true, the token is accepted by the sampling chain, the reasoning budget sampler, and the grammar sampler
+ void                    common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated);
++// Replay text tokens (no media placeholders) before generation.
++void                    common_sampler_accept_text_prompt(common_sampler * gsmpl, const llama_tokens & tokens);
+ void                    common_sampler_reset (struct common_sampler * gsmpl);
+ struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
+ void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
+diff --git a/tests/test-mtp-raw-top-k.cpp b/tests/test-mtp-raw-top-k.cpp
+--- a/tests/test-mtp-raw-top-k.cpp
++++ b/tests/test-mtp-raw-top-k.cpp
+@@ -27,7 +27,7 @@
+ 
+     std::mt19937 rng(713);
+     std::vector<llama_token_data> got;
+-    for (int size : {4096, 4111, 248320}) {
++    for (int size : {4096, 4111, 4149, 248320}) {
+         std::vector<float> row(size);
+         std::iota(row.begin(), row.end(), float(-size / 2));
+         for (int round = 0; round < 4; ++round) {
+@@ -87,7 +87,7 @@
+         row.back() = float(size);
+         for (auto v : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                        -std::numeric_limits<float>::infinity()}) {
+-            for (int pos : {0, 21, 22, 24, 29, 36, 37, size / 2, size - 1}) {
++            for (int pos : {0, 21, 28, 29, 36, 37, 44, 45, 52, 53, size / 2, size - 1}) {
+                 const float saved = row[pos];
+                 row[pos] = v;
+                 check(!common_mtp_raw_top_k(row.data(), size, 20, got));
+diff --git a/tests/test-sampler-output-view.cpp b/tests/test-sampler-output-view.cpp
+--- a/tests/test-sampler-output-view.cpp
++++ b/tests/test-sampler-output-view.cpp
+@@ -1656,6 +1656,37 @@
+         llama_vocab_n_tokens(llama_model_get_vocab(model)),cpu,accelerated,cpu/accelerated);
+ }
+ 
++// Compare prompt replay with the public one-token API, including a partially
++// occupied ring, full wraparound, an active penalty and a subsequent draw.
++static void text_prompt_history(llama_model * model) {
++    auto ctx = fixture_context(model);
++    common_batch batch(ctx.get());
++    batch.add(3 + 'x', 0, 0, true);
++    require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "prompt fixture decode");
++    for (float penalty : {1.f, 1.2f}) {
++        common_params_sampling params;
++        params.seed = 317;
++        params.n_prev = 32;
++        params.penalty_repeat = penalty;
++        common_sampler_ptr scalar(common_sampler_init(model, params));
++        common_sampler_ptr bulk(common_sampler_clone(scalar.get()));
++        for (int n : {0, 7, 32, 1, 83, 3}) {
++            llama_tokens tokens;
++            for (int i = 0; i < n; ++i) { tokens.push_back(3 + 'a' + i % 19); }
++            for (auto id : tokens) { common_sampler_accept(scalar.get(), id, false); }
++            common_sampler_accept_text_prompt(bulk.get(), tokens);
++            require(common_sampler_prev_str(bulk.get(), ctx.get(), 64) ==
++                    common_sampler_prev_str(scalar.get(), ctx.get(), 64), "prompt history changed");
++            auto id = common_sampler_sample(scalar.get(), ctx.get(), 0);
++            require(id == common_sampler_sample(bulk.get(), ctx.get(), 0), "prompt replay changed sampled token");
++            same_candidates(*common_sampler_get_candidates(scalar.get(), false),
++                            *common_sampler_get_candidates(bulk.get(), false));
++            common_sampler_accept(scalar.get(), id, true);
++            common_sampler_accept(bulk.get(), id, true);
++        }
++    }
++}
++
+ int main(int argc, char ** argv) {
+     try {
+         bool cuda=false,benchmark=false;
+@@ -1682,6 +1713,7 @@
+         llama_backend_init();
+         if(benchmark) {auto wide=fixture_model(false,32768);grammar_first_benchmark(wide.get());return 0;}
+         auto model = fixture_model();
++        text_prompt_history(model.get());
+         auto hybrid = fixture_model(true);
+         token_mask_operator();
+         grammar_mask_equivalence(model.get());
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -591,12 +591,17 @@
+ 
+         int n_text = 0;
+ 
+-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+-            const llama_token id = prompt.tokens[i];
+-
+-            if (id != LLAMA_TOKEN_NULL) {
+-                common_sampler_accept(smpl.get(), id, false);
+-                n_text++;
++        const auto * text = prompt.tokens.text_view();
++        if (text && std::find(text->begin(), text->end(), LLAMA_TOKEN_NULL) == text->end()) {
++            common_sampler_accept_text_prompt(smpl.get(), *text);
++            n_text = (int) text->size();
++        } else {
++            for (size_t i = 0; i < prompt.tokens.size(); ++i) {
++                const llama_token id = prompt.tokens[i];
++                if (id != LLAMA_TOKEN_NULL) {
++                    common_sampler_accept(smpl.get(), id, false);
++                    ++n_text;
++                }
+             }
+         }
+ 
+diff --git a/common/mtp-raw-top-k.h b/common/mtp-raw-top-k.h
+--- a/common/mtp-raw-top-k.h
++++ b/common/mtp-raw-top-k.h
+@@ -10,10 +10,88 @@
+ 
+ #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+ #include <emmintrin.h>
++#define COMMON_MTP_SSE2 1
+ #endif
+ 
+-// An exact shortlist for chains that begin with top-k. Keep a witness just
+-// outside the cutoff so ties there can fall back to the original CPU ordering.
++#if defined(COMMON_MTP_SSE2) && !defined(_M_ARM64EC) && (defined(_MSC_VER) || defined(__GNUC__))
++#include <immintrin.h>
++#if defined(_MSC_VER) && !defined(__clang__)
++#include <intrin.h>
++#define COMMON_MTP_AVX_FN __declspec(noinline)
++#define COMMON_MTP_AVX_INLINE __forceinline
++#else
++#define COMMON_MTP_AVX_FN __attribute__((target("avx"), noinline))
++#define COMMON_MTP_AVX_INLINE __attribute__((target("avx"), always_inline)) inline
++#endif
++#endif
++
++namespace common_mtp_top_k_detail {
++
++// The root is the smallest retained score. With a larger replacement only
++// the downward path can change, so repair it once.
++inline void consider(llama_token_data * heap, int k, int id, float score) {
++    if (score <= heap[0].logit) { return; }
++    if (k > 32) {
++        const auto descending = [](const auto & a, const auto & b) { return a.logit > b.logit; };
++        std::pop_heap(heap, heap + k + 1, descending);
++        heap[k] = {id, score, 0.0f};
++        std::push_heap(heap, heap + k + 1, descending);
++        return;
++    }
++    int hole = 0;
++    for (int child = 1; child <= k; child = 2 * hole + 1) {
++        if (child < k && heap[child + 1].logit < heap[child].logit) { ++child; }
++        if (score <= heap[child].logit) { break; }
++        heap[hole] = heap[child];
++        hole = child;
++    }
++    heap[hole] = {id, score, 0.0f};
++}
++
++#ifdef COMMON_MTP_AVX_FN
++inline bool has_avx() {
++#if defined(_MSC_VER) && !defined(__clang__)
++    static const bool available = [] {
++        int cpu[4];
++        __cpuid(cpu, 1);
++        constexpr int avx_osxsave = (1 << 28) | (1 << 27);
++        return (cpu[2] & avx_osxsave) == avx_osxsave && (_xgetbv(0) & 6) == 6;
++    }();
++    return available;
++#else
++    return __builtin_cpu_supports("avx");
++#endif
++}
++
++// Ordered comparisons classify NaNs and either infinity as requiring inspection.
++COMMON_MTP_AVX_INLINE __m256 below_threshold(const float * scores, __m256 threshold, __m256 lowest) {
++    const __m256 v = _mm256_loadu_ps(scores);
++    return _mm256_and_ps(_mm256_cmp_ps(v, threshold, _CMP_LE_OQ), _mm256_cmp_ps(v, lowest, _CMP_GE_OQ));
++}
++
++COMMON_MTP_AVX_FN inline bool scan_avx(const float * logits, int i, int end, llama_token_data * heap, int k) {
++    const __m256 lowest = _mm256_set1_ps(-std::numeric_limits<float>::max());
++    for (; i < end; i += 32) {
++        const __m256 threshold = _mm256_set1_ps(heap[0].logit);
++        const float * scores = logits + i;
++        const __m256 left = _mm256_and_ps(below_threshold(scores, threshold, lowest),
++                                          below_threshold(scores + 8, threshold, lowest));
++        const __m256 right = _mm256_and_ps(below_threshold(scores + 16, threshold, lowest),
++                                           below_threshold(scores + 24, threshold, lowest));
++        const __m256 skip = _mm256_and_ps(left, right);
++        if (_mm256_movemask_ps(skip) == 255) { continue; }
++        for (int j = i; j < i + 32; ++j) {
++            if (!std::isfinite(logits[j])) { return false; }
++            consider(heap, k, j, logits[j]);
++        }
++    }
++    return true;
++}
++#endif
++
++} // namespace common_mtp_top_k_detail
++
++// Keep one witness beyond the cutoff; ties defer to the original sampler.
+ inline bool common_mtp_raw_top_k(const float * logits, int n, int k, std::vector<llama_token_data> & out) {
+     if (!logits || k < 1 || k >= 128 || n < 4096) { return false; }
+     const auto descending = [](const auto & a, const auto & b) { return a.logit > b.logit; };
+@@ -24,40 +102,42 @@
+         heap[i] = {i, logits[i], 0.0f};
+     }
+     std::make_heap(heap.begin(), end, descending);
+-    const auto consider = [&](int i) {
+-        const float score = logits[i];
+-        if (!std::isfinite(score)) { return false; }
+-        if (score > heap.front().logit) {
+-            std::pop_heap(heap.begin(), end, descending);
+-            heap[k] = {i, score, 0.0f};
+-            std::push_heap(heap.begin(), end, descending);
+-        }
+-        return true;
+-    };
+     int i = k + 1;
+-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
++#ifdef COMMON_MTP_AVX_FN
++    if (common_mtp_top_k_detail::has_avx()) {
++        const int end32 = n - (n - i) % 32;
++        if (!common_mtp_top_k_detail::scan_avx(logits, i, end32, heap.data(), k)) { return false; }
++        i = end32;
++    }
++#endif
++#ifdef COMMON_MTP_SSE2
+     const __m128 lowest = _mm_set1_ps(-std::numeric_limits<float>::max());
+     for (; i <= n - 16; i += 16) {
+         const __m128 threshold = _mm_set1_ps(heap.front().logit);
+         const auto outside = [&](int offset) {
+             const __m128 v = _mm_loadu_ps(logits + i + offset);
+-            // Ordered range comparisons also reject NaN and both infinities.
+             return _mm_and_ps(_mm_cmple_ps(v, threshold), _mm_cmpge_ps(v, lowest));
+         };
+         const __m128 all = _mm_and_ps(_mm_and_ps(outside(0), outside(4)), _mm_and_ps(outside(8), outside(12)));
+         if (_mm_movemask_ps(all) == 15) { continue; }
+         for (int j = i; j < i + 16; ++j) {
+-            if (!consider(j)) { return false; }
++            if (!std::isfinite(logits[j])) { return false; }
++            common_mtp_top_k_detail::consider(heap.data(), k, j, logits[j]);
+         }
+     }
+ #endif
+     for (; i < n; ++i) {
+-        if (!consider(i)) { return false; }
++        if (!std::isfinite(logits[i])) { return false; }
++        common_mtp_top_k_detail::consider(heap.data(), k, i, logits[i]);
+     }
+     std::sort_heap(heap.begin(), end, descending);
+-    for (int i = 1; i <= k; ++i) {
+-        if (heap[i].logit == heap[i - 1].logit) { return false; }
++    for (int j = 1; j <= k; ++j) {
++        if (heap[j].logit == heap[j - 1].logit) { return false; }
+     }
+     out.assign(heap.begin(), end - 1);
+     return true;
+ }
++
++#undef COMMON_MTP_AVX_INLINE
++#undef COMMON_MTP_AVX_FN
++#undef COMMON_MTP_SSE2
