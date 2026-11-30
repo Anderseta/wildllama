@@ -522,6 +522,11 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	if !validImageMode(mode, false) {
 		return errors.New("invalid image execution mode")
 	}
+	// A chat series owns one GPU turn from the first prompt to the last saved image.
+	chatSeries := job.SessionID != "" && job.Video == nil && generation.Count > 1
+	if chatSeries {
+		mode = "exclusive"
+	}
 	if mode == "simultaneous" && profile.MaxVRAMMiB <= 0 {
 		return errors.New("simultaneous mode requires a positive image VRAM fitting target")
 	}
@@ -693,7 +698,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 				items[offset] = imagegen.SeriesOutput{Filename: imageOutputFilename(profile, itemSeed), Seed: itemSeed}
 			}
 			published := 0
-			input.Series = &imagegen.ImageSeries{Outputs: items, Prompts: generation.items, Publish: func(offset int, result imagegen.Result) error {
+			input.Series = &imagegen.ImageSeries{Sequential: chatSeries, Outputs: items, Prompts: generation.items, Publish: func(offset int, result imagegen.Result) error {
 				if offset != published || offset >= len(items) {
 					return errors.New("unexpected native image series order")
 				}

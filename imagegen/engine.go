@@ -686,11 +686,13 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				return composeInpaint(ctx, mask, r.ReferenceImages[0], img, dest, r.crop)
 			}
 		}
+		if r.Series.Sequential || len(r.Series.Prompts) != 0 {
+			series.group, series.legacyGroup = 1, 1
+		}
 		if len(r.Series.Prompts) != 0 {
 			if !runnerStatus.ImagePromptSeriesSupported {
 				return Result{}, errors.New("runner does not support distinct image prompts")
 			}
-			series.group, series.legacyGroup = 1, 1
 			plan := *r.Series
 			plan.Prompts = append([]SeriesPrompt(nil), plan.Prompts...)
 			if count := len(r.ReferenceImages); count > 0 {

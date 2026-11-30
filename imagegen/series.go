@@ -33,9 +33,11 @@ type SeriesPrompt struct {
 
 // Publish runs in output order, only for completely decoded and committed files.
 type ImageSeries struct {
-	Outputs []SeriesOutput
-	Prompts []SeriesPrompt
-	Publish func(int, Result) error
+	// Sequential commits each image before starting the next trajectory.
+	Sequential bool
+	Outputs    []SeriesOutput
+	Prompts    []SeriesPrompt
+	Publish    func(int, Result) error
 }
 
 func (s *ImageSeries) validate(first string, seed int64) error {

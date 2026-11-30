@@ -414,6 +414,10 @@ func TestImageBatchNativeSeries(t *testing.T) {
 		runner.base.status = &imagegen.RunnerStatus{Ready: true, Revision: "test", RAMBudgetSupported: true, ImageSeriesSupported: true}
 		job := imageLifecycleJob(service, "")
 		job.Request.Count, job.Request.Seed = 5, &seed
+		if seed >= 0 {
+			job.SessionID = "chat"
+			job.Request.ExecutionMode = "simultaneous"
+		}
 		job, err := service.enqueue(job)
 		require.NoError(t, err)
 		waitImageBatchTerminal(t, service, job)
@@ -434,6 +438,9 @@ func TestImageBatchNativeSeries(t *testing.T) {
 			require.FileExists(t, r.Path)
 		}
 		require.Len(t, runner.calls, 1)
+		require.Equal(t, job.SessionID != "", runner.calls[0].Series.Sequential)
+		require.Equal(t, "exclusive", job.EffectiveMode)
+		require.Equal(t, 1, countImageEvent(events, "suspend_text"))
 		require.Equal(t, 1, countImageEvent(events, "restore_text"))
 	}
 }
