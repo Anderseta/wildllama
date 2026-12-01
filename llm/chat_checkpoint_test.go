@@ -107,7 +107,19 @@ func TestChatCheckpointRestartIsolationAndDeletion(t *testing.T) {
 	if len(files) != 1 {
 		t.Fatal(files)
 	}
-	if err := os.WriteFile(filepath.Join(c.directory, files[0].name), []byte("corrupt!"), 0600); err != nil {
+	slot := filepath.Join(c.directory, files[0].name)
+	_, err = runner("a").beginChatCheckpoint(ctx, "project", func() ([]int, error) {
+		// Change the size between directory enumeration and verification.
+		// A failed read of the expected extent is not a completed checksum.
+		if err := os.WriteFile(slot, []byte("changed size"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return nil, fmt.Errorf("no tokenization")
+	})
+	if _, statErr := os.Stat(slot); err != nil || statErr != nil || restores != 1 {
+		t.Fatal("checkpoint removed or restored after an inconclusive read", err, statErr)
+	}
+	if err := os.WriteFile(slot, []byte("corrupt!"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	begin(runner("a"), "project")

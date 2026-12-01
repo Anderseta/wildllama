@@ -26,10 +26,14 @@ func checkpointBase(path string) (string, error) {
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	if n < 8 || string(header[:8]) != deltaMagic {
+	return checkpointBaseDigest(header[:n])
+}
+
+func checkpointBaseDigest(header []byte) (string, error) {
+	if len(header) < 8 || string(header[:8]) != deltaMagic {
 		return "", nil
 	}
-	if n != len(header) {
+	if len(header) != 72 {
 		return "", io.ErrUnexpectedEOF
 	}
 	id := string(header[8:])
@@ -46,7 +50,7 @@ type checkpointReader struct {
 	input                  *bufio.Reader
 	base                   io.ReaderAt
 	baseSize, limit, total int64
-	remaining              io.LimitedReader
+	remaining, baseOffset  int64
 	done                   bool
 }
 
@@ -61,7 +65,7 @@ func (r *checkpointReader) Read(dst []byte) (int, error) {
 	if r.done {
 		return 0, io.EOF
 	}
-	if r.remaining.N == 0 {
+	if r.remaining == 0 {
 		kind, err := r.input.ReadByte()
 		if err != nil {
 			return 0, io.ErrUnexpectedEOF
@@ -76,31 +80,42 @@ func (r *checkpointReader) Read(dst []byte) (int, error) {
 		if kind != 1 && kind != 2 {
 			return 0, fmt.Errorf("invalid checkpoint record")
 		}
-		var length uint32
-		if err = binary.Read(r.input, binary.LittleEndian, &length); err != nil {
+		headerSize := 4
+		if kind == 2 {
+			headerSize += 8
+		}
+		header, err := r.input.Peek(headerSize)
+		if err != nil {
 			return 0, io.ErrUnexpectedEOF
 		}
-		n := int64(length)
+		n := int64(binary.LittleEndian.Uint32(header))
 		if n == 0 || n > 65536 || n > r.limit-r.total {
 			return 0, fmt.Errorf("invalid checkpoint length")
 		}
-		if kind == 1 {
-			r.remaining = io.LimitedReader{R: r.input, N: n}
-		} else {
-			var off uint64
-			if err = binary.Read(r.input, binary.LittleEndian, &off); err != nil {
-				return 0, io.ErrUnexpectedEOF
-			}
+		r.baseOffset = -1 // literal data follows the header
+		if kind == 2 {
+			off := binary.LittleEndian.Uint64(header[4:])
 			if n > r.baseSize || off > uint64(r.baseSize-n) {
 				return 0, fmt.Errorf("invalid checkpoint span")
 			}
-			r.remaining = io.LimitedReader{R: io.NewSectionReader(r.base, int64(off), n), N: n}
+			r.baseOffset = int64(off)
 		}
+		_, _ = r.input.Discard(headerSize)
+		r.remaining = n
 		r.total += n
 	}
-	n, err := r.remaining.Read(dst)
+	dst = dst[:min(int64(len(dst)), r.remaining)]
+	var n int
+	var err error
+	if r.baseOffset >= 0 {
+		n, err = r.base.ReadAt(dst, r.baseOffset)
+		r.baseOffset += int64(n)
+	} else {
+		n, err = r.input.Read(dst)
+	}
+	r.remaining -= int64(n)
 	if err == io.EOF {
-		if r.remaining.N != 0 {
+		if r.remaining != 0 {
 			return n, io.ErrUnexpectedEOF
 		}
 		err = nil

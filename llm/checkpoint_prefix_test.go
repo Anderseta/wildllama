@@ -70,6 +70,56 @@ func TestCheckpointSelectsEditedBranchBeforeReadingState(t *testing.T) {
 	}
 }
 
+func TestCheckpointPrefixAtBufferBoundary(t *testing.T) {
+	const count = 2048
+	prompt := make([]int, count)
+	for _, extended := range []bool{true, false} {
+		header := []uint32{0x67677371, 4, count}
+		if extended {
+			header = []uint32{0x67677371, 4, count + 4, 0xffffffff, 1, count}
+		}
+		var data []byte
+		for _, v := range header {
+			data = binary.LittleEndian.AppendUint32(data, v)
+		}
+		start := len(data)
+		data = append(data, make([]byte, 4*count)...)
+		firstAfterRefill := (4096 - start) / 4
+		for _, i := range []int{0, firstAfterRefill - 1, firstAfterRefill, count - 1} {
+			// A mismatch is decidable even if later bytes are missing.
+			binary.LittleEndian.PutUint32(data[start+4*i:], 0xfffffffe)
+			matched, full, err := checkpointMatch(bytes.NewReader(data[:start+4*(i+1)]), prompt)
+			if err != nil || full || matched != i {
+				t.Fatalf("extended=%v, token %d: got %d, %v, %v", extended, i, matched, full, err)
+			}
+			binary.LittleEndian.PutUint32(data[start+4*i:], 0)
+		}
+	}
+}
+
+func BenchmarkCheckpointTokenPrefix(b *testing.B) {
+	for _, count := range []int{256, 59392} {
+		prompt := make([]int, count)
+		var data []byte
+		for _, v := range []uint32{0x67677371, 4, uint32(count + 4), 0xffffffff, 1, uint32(count)} {
+			data = binary.LittleEndian.AppendUint32(data, v)
+		}
+		for i := range prompt {
+			prompt[i] = i % 31000
+			data = binary.LittleEndian.AppendUint32(data, uint32(prompt[i]))
+		}
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				n, full, err := checkpointMatch(bytes.NewReader(data), prompt)
+				if err != nil || !full || n != count {
+					b.Fatal(n, full, err)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckpointUsesPreparedWireTokens(t *testing.T) {
 	// A prepared ChatRequest no longer owns its messages, tool schema or template parameters.
 	wire := []byte(`{"messages":[{"role":"user","content":"edited"}],"tools":[{"type":"function"}],"count_tokens":true}`)

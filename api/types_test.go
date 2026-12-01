@@ -232,6 +232,36 @@ func TestGenerationDefaultMappingsAreOptions(t *testing.T) {
 	}
 }
 
+func BenchmarkRequestOptionsFromMap(b *testing.B) {
+	for _, fixture := range []struct {
+		name   string
+		values map[string]any
+	}{
+		{"default", nil},
+		{"profile", map[string]any{"num_ctx": float64(59392), "num_batch": float64(512), "temperature": 0.75, "gpu_vram_limit_mib": float64(12800), "stop": []any{"end", "stop"}}},
+	} {
+		b.Run(fixture.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var options Options
+				if err := options.FromMap(fixture.values); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestFormatParamsEmptyValues(t *testing.T) {
+	for _, name := range []string{"temperature", "num_ctx", "use_mmap", "speculative_type"} {
+		_, err := FormatParams(map[string][]string{name: nil})
+		require.ErrorContains(t, err, name)
+	}
+	formatted, err := FormatParams(map[string][]string{"stop": {}})
+	require.NoError(t, err)
+	require.Equal(t, []string{}, formatted["stop"])
+}
+
 func TestUseMmapFormatParams(t *testing.T) {
 	tr := true
 	fa := false

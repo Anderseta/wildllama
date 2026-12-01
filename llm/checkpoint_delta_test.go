@@ -43,6 +43,48 @@ func TestCheckpointDeltaRecords(t *testing.T) {
 	}
 }
 
+func TestCheckpointDeltaReadsAcrossSmallBuffers(t *testing.T) {
+	base := bytes.NewReader([]byte("0123456789"))
+	records := append(copyRecord(5, 1), 1, 3, 0, 0, 0, 'a', 'b', 'c')
+	records = append(append(records, copyRecord(2, 8)...), 0)
+	r := readCheckpointRecords(bytes.NewReader(records), base, base.Size(), 10)
+	var got bytes.Buffer
+	var pair [2]byte
+	for {
+		n, err := r.Read(pair[:])
+		got.Write(pair[:n])
+		if err == io.EOF {
+			break
+		}
+		if err != nil || n == 0 {
+			t.Fatal(n, err)
+		}
+	}
+	if got.String() != "12345abc89" {
+		t.Fatalf("reconstructed %q", got.String())
+	}
+}
+
+func BenchmarkCheckpointDeltaRead(b *testing.B) {
+	base := make([]byte, 2<<20)
+	for _, step := range []int{512, 65536} {
+		var data []byte
+		for off := 0; off < len(base); off += step {
+			data = append(data, copyRecord(uint32(step), uint64(off))...)
+		}
+		data = append(data, 0)
+		b.Run(fmt.Sprint(step), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				n, err := expandCheckpoint(bytes.NewReader(data), bytes.NewReader(base), int64(len(base)), io.Discard, int64(len(base)))
+				if err != nil || n != int64(len(base)) {
+					b.Fatal(n, err)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckpointDeltaIsolation(t *testing.T) {
 	dir := t.TempDir()
 	c := chatCheckpoint{directory: dir, owner: strings.Repeat("a", 64), runtime: strings.Repeat("b", 64), maxFile: 1024}

@@ -35,7 +35,7 @@ func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire []b
 		return nil, fmt.Errorf("checkpoint tokenization returned %d", response.StatusCode)
 	}
 	var rendered struct {
-		Tokens []int
+		Tokens nativeTokenIDs
 		Prompt *string
 	}
 	if err = json.NewDecoder(response.Body).Decode(&rendered); err != nil {
@@ -102,15 +102,25 @@ func checkpointMatch(input io.Reader, prompt []int) (int, bool, error) {
 		}
 		matched = 1
 	}
-	for uint64(matched) < uint64(count) && matched < len(prompt) {
-		tok, err := word()
+	limit := int(min(uint64(count), uint64(len(prompt))))
+	for matched < limit {
+		_, err := r.Peek(4)
 		if err != nil {
 			return 0, false, err
 		}
-		if int32(tok) < 0 || int(tok) != prompt[matched] {
-			break
+		// Compare complete words already in the buffer. Requesting a full
+		// block up front would turn an early mismatch into an EOF error.
+		n := min(r.Buffered()/4, limit-matched)
+		block, _ := r.Peek(4 * n)
+		for i := range n {
+			tok := int32(binary.LittleEndian.Uint32(block[4*i:]))
+			if tok < 0 || int(tok) != prompt[matched] {
+				_, _ = r.Discard(4 * (i + 1))
+				return matched, false, nil
+			}
+			matched++
 		}
-		matched++
+		_, _ = r.Discard(4 * n)
 	}
 	return matched, uint64(matched) == uint64(count), nil
 }
@@ -119,17 +129,22 @@ var errUnknownCheckpointLayout = errors.New("unknown checkpoint token layout")
 
 func (c *chatCheckpoint) match(f checkpointFile, tokens []int) (int, bool, error) {
 	path := filepath.Join(c.directory, f.name)
-	digest, err := checkpointBase(path)
-	if err != nil {
-		return 0, false, err
-	}
 	src, err := os.Open(path)
 	if err != nil {
 		return 0, false, err
 	}
 	defer src.Close()
+	r := bufio.NewReaderSize(src, 4096)
+	header, err := r.Peek(72)
+	if err != nil && err != io.EOF {
+		return 0, false, err
+	}
+	digest, err := checkpointBaseDigest(header)
+	if err != nil {
+		return 0, false, err
+	}
 	if digest == "" {
-		return checkpointMatch(src, tokens)
+		return checkpointMatch(r, tokens)
 	}
 	basePath := filepath.Join(c.directory, c.prefix()+digest+".slot")
 	info, err := os.Lstat(basePath)
@@ -144,10 +159,8 @@ func (c *chatCheckpoint) match(f checkpointFile, tokens []int) (int, bool, error
 		return 0, false, err
 	}
 	defer base.Close()
-	if _, err = src.Seek(72, io.SeekStart); err != nil {
-		return 0, false, err
-	}
-	return checkpointMatch(readCheckpointRecords(src, base, info.Size(), c.maxFile), tokens)
+	_, _ = r.Discard(72) // a delta digest requires the complete header
+	return checkpointMatch(readCheckpointRecords(r, base, info.Size(), c.maxFile), tokens)
 }
 
 func (c *chatCheckpoint) restoreCandidates(all []checkpointFile, prompt func() ([]int, error)) []checkpointFile {

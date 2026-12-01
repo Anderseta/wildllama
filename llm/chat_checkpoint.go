@@ -229,7 +229,11 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 		}
 		source := filepath.Join(c.directory, f.name)
 		sum, err := handoffChecksum(source, f.size)
-		if err != nil || hex.EncodeToString(sum[:]) != strings.TrimSuffix(strings.TrimPrefix(f.name, c.prefix()), ".slot") {
+		if err != nil {
+			// An interrupted read does not prove that the published slot is corrupt.
+			continue
+		}
+		if hex.EncodeToString(sum[:]) != strings.TrimSuffix(strings.TrimPrefix(f.name, c.prefix()), ".slot") {
 			os.Remove(source)
 			continue
 		}

@@ -1241,19 +1241,21 @@ func (m *Metrics) Summary() {
 	}
 }
 
-func (opts *Options) FromMap(m map[string]any) error {
-	valueOpts := reflect.ValueOf(opts).Elem() // names of the fields in the options struct
-	typeOpts := reflect.TypeOf(opts).Elem()   // types of the fields in the options struct
-
-	// build map of json struct tags to their types
-	jsonOpts := make(map[string]reflect.StructField)
-	for _, field := range reflect.VisibleFields(typeOpts) {
-		jsonTag := strings.Split(field.Tag.Get("json"), ",")[0]
-		if jsonTag != "" {
-			jsonOpts[jsonTag] = field
+// All requests share the option schema, including fields promoted from Runner.
+// Only the destination values are request-local.
+var optionFields = func() map[string]reflect.StructField {
+	fields := make(map[string]reflect.StructField)
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[Options]()) {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if field.IsExported() && name != "" && name != "-" {
+			fields[name] = field
 		}
 	}
+	return fields
+}()
 
+func (opts *Options) FromMap(m map[string]any) error {
+	valueOpts := reflect.ValueOf(opts).Elem()
 	for key, val := range m {
 		if key == "reasoning_budget" && val != nil {
 			var n float64
@@ -1308,13 +1310,13 @@ func (opts *Options) FromMap(m map[string]any) error {
 			opts.RunnerEnv = env
 			continue
 		}
-		opt, ok := jsonOpts[key]
+		opt, ok := optionFields[key]
 		if !ok {
 			slog.Warn("invalid option provided", "option", key)
 			continue
 		}
 
-		field := valueOpts.FieldByName(opt.Name)
+		field := valueOpts.FieldByIndex(opt.Index)
 		if field.IsValid() && field.CanSet() {
 			if val == nil {
 				continue
@@ -1502,77 +1504,62 @@ func (d *Duration) UnmarshalJSON(b []byte) (err error) {
 
 // FormatParams converts specified parameter options to their correct types
 func FormatParams(params map[string][]string) (map[string]any, error) {
-	opts := Options{}
-	valueOpts := reflect.ValueOf(&opts).Elem() // names of the fields in the options struct
-	typeOpts := reflect.TypeOf(opts)           // types of the fields in the options struct
-
-	// build map of json struct tags to their types
-	jsonOpts := make(map[string]reflect.StructField)
-	for _, field := range reflect.VisibleFields(typeOpts) {
-		jsonTag := strings.Split(field.Tag.Get("json"), ",")[0]
-		if jsonTag != "" {
-			jsonOpts[jsonTag] = field
-		}
-	}
-
-	out := make(map[string]any)
-	// iterate params and set values based on json struct tags
+	out := make(map[string]any, len(params))
 	for key, vals := range params {
-		if opt, ok := jsonOpts[key]; !ok {
+		opt, ok := optionFields[key]
+		if !ok {
 			return nil, fmt.Errorf("unknown parameter '%s'", key)
-		} else {
-			field := valueOpts.FieldByName(opt.Name)
-			if field.IsValid() && field.CanSet() {
-				switch field.Kind() {
-				case reflect.Float32:
-					floatVal, err := strconv.ParseFloat(vals[0], 32)
-					if err != nil {
-						return nil, fmt.Errorf("invalid float value %s", vals)
-					}
-
-					out[key] = float32(floatVal)
-				case reflect.Int:
-					intVal, err := strconv.ParseInt(vals[0], 10, 64)
-					if err != nil {
-						return nil, fmt.Errorf("invalid int value %s", vals)
-					}
-
-					out[key] = intVal
-				case reflect.Bool:
-					boolVal, err := strconv.ParseBool(vals[0])
-					if err != nil {
-						return nil, fmt.Errorf("invalid bool value %s", vals)
-					}
-
-					out[key] = boolVal
-				case reflect.String:
-					out[key] = vals[0]
-				case reflect.Slice:
-					// TODO: only string slices are supported right now
-					out[key] = vals
-				case reflect.Pointer:
-					switch field.Type().Elem().Kind() {
-					case reflect.Bool:
-						boolVal, err := strconv.ParseBool(vals[0])
-						if err != nil {
-							return nil, fmt.Errorf("invalid bool value %s", vals)
-						}
-						out[key] = &boolVal
-					case reflect.Int:
-						intVal, err := strconv.ParseInt(vals[0], 10, 64)
-						if err != nil {
-							return nil, fmt.Errorf("invalid int value %s", vals)
-						}
-						out[key] = intVal
-					default:
-						return nil, fmt.Errorf("unknown type %s for %s", field.Kind(), key)
-					}
-				default:
-					return nil, fmt.Errorf("unknown type %s for %s", field.Kind(), key)
-				}
+		}
+		if len(vals) == 0 && opt.Type.Kind() != reflect.Slice {
+			return nil, fmt.Errorf("missing value for parameter %q", key)
+		}
+		switch opt.Type.Kind() {
+		case reflect.Float32:
+			floatVal, err := strconv.ParseFloat(vals[0], 32)
+			if err != nil {
+				return nil, fmt.Errorf("invalid float value %s", vals)
 			}
+
+			out[key] = float32(floatVal)
+		case reflect.Int:
+			intVal, err := strconv.ParseInt(vals[0], 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid int value %s", vals)
+			}
+
+			out[key] = intVal
+		case reflect.Bool:
+			boolVal, err := strconv.ParseBool(vals[0])
+			if err != nil {
+				return nil, fmt.Errorf("invalid bool value %s", vals)
+			}
+
+			out[key] = boolVal
+		case reflect.String:
+			out[key] = vals[0]
+		case reflect.Slice:
+			// TODO: only string slices are supported right now
+			out[key] = vals
+		case reflect.Pointer:
+			switch opt.Type.Elem().Kind() {
+			case reflect.Bool:
+				boolVal, err := strconv.ParseBool(vals[0])
+				if err != nil {
+					return nil, fmt.Errorf("invalid bool value %s", vals)
+				}
+				out[key] = &boolVal
+			case reflect.Int:
+				intVal, err := strconv.ParseInt(vals[0], 10, 64)
+				if err != nil {
+					return nil, fmt.Errorf("invalid int value %s", vals)
+				}
+				out[key] = intVal
+			default:
+				return nil, fmt.Errorf("unknown type %s for %s", opt.Type.Kind(), key)
+			}
+		default:
+			return nil, fmt.Errorf("unknown type %s for %s", opt.Type.Kind(), key)
 		}
 	}
-
 	return out, nil
 }
