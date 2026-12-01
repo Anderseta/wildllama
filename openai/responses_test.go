@@ -29,6 +29,74 @@ func BenchmarkResponsesLongStream(b *testing.B) {
 	}
 }
 
+func BenchmarkResponsesReasoningHistory(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		count int
+		calls bool
+	}{
+		{"single", 1, false},
+		{"summaries", 512, false},
+		{"parallel_calls", 512, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var input ResponsesInput
+			line := strings.Repeat("reasoning ", 16)
+			for range tc.count {
+				input.Items = append(input.Items, ResponsesReasoningInput{Summary: []ResponsesReasoningSummary{{Text: line}}})
+				if tc.calls {
+					input.Items = append(input.Items, ResponsesFunctionCall{Name: "lookup"})
+				}
+			}
+			wantLen := tc.count*(len(line)+1) - 1
+			request := ResponsesRequest{Input: input}
+			b.ReportAllocs()
+			for b.Loop() {
+				chat, err := FromResponsesRequest(request)
+				if err != nil || len(chat.Messages) != 1 || len(chat.Messages[0].Thinking) != wantLen {
+					b.Fatal("incorrect reasoning history", err)
+				}
+			}
+		})
+	}
+}
+
+func TestResponsesHistoryReasoningBoundaries(t *testing.T) {
+	reason := func(lines ...string) ResponsesReasoningInput {
+		var item ResponsesReasoningInput
+		for _, line := range lines {
+			item.Summary = append(item.Summary, ResponsesReasoningSummary{Text: line})
+		}
+		return item
+	}
+	request := ResponsesRequest{Input: ResponsesInput{Items: []ResponsesInputItem{
+		reason("a", ""), ResponsesInputMessage{Role: "assistant"},
+		reason("b"), ResponsesFunctionCall{Name: "lookup", CallID: "one"},
+		reason("", ""), ResponsesToolSearchCall{CallID: "two"},
+		reason("next"), ResponsesInputMessage{Role: "assistant"},
+		reason(""), reason("", "trailing"), ResponsesInputMessage{Role: "user"},
+		reason("last"), ResponsesWebSearchCall{},
+	}}}
+	chat, err := FromResponsesRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A summary with two empty parts contributes a newline. A summary with
+	// one empty part contributes nothing. Both can occur in replayed input.
+	want := []string{"a\n\nb\n\n", "next", "\ntrailing", "", "last"}
+	if len(chat.Messages) != len(want) {
+		t.Fatalf("messages = %+v", chat.Messages)
+	}
+	for i, text := range want {
+		if chat.Messages[i].Thinking != text {
+			t.Errorf("message %d thinking = %q, want %q", i, chat.Messages[i].Thinking, text)
+		}
+	}
+	if calls := chat.Messages[0].ToolCalls; len(calls) != 2 || calls[0].ID != "one" || calls[1].ID != "two" {
+		t.Errorf("tool calls = %+v", calls)
+	}
+}
+
 func TestResponsesInputMessage_UnmarshalJSON(t *testing.T) {
 	tests := []struct {
 		name    string

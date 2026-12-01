@@ -237,6 +237,44 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestRenderDispatchAfterNamedTemplateEdit(t *testing.T) {
+	tmpl, err := Parse(`{{define "body"}}{{.Prompt}}{{end}}{{template "body" .}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := Values{Messages: []api.Message{{Role: "user", Content: "hello"}}}
+	var out strings.Builder
+	if err := tmpl.Execute(&out, v); err != nil || out.String() != "hello" {
+		t.Fatalf("legacy helper: output %q, error %v", out.String(), err)
+	}
+	_, err = tmpl.Template.Parse(`{{define "body"}}{{range .Messages}}{{.Role}}={{.Content}}{{end}}{{end}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := tmpl.Execute(&out, v); err != nil || out.String() != "user=hello" {
+		t.Fatalf("message helper: output %q, error %v", out.String(), err)
+	}
+}
+
+func BenchmarkTemplateMessageDispatch(b *testing.B) {
+	// A tool-aware template still needs to select its rendering mode when
+	// the request contains no tools and none of these branches execute.
+	source := strings.Repeat("{{if .Tools}}{{range .Tools}}{{.Function.Name}}{{end}}{{end}}", 48) +
+		"{{range .Messages}}{{.Content}}{{end}}"
+	tmpl, err := Parse(source)
+	if err != nil {
+		b.Fatal(err)
+	}
+	v := Values{Messages: []api.Message{{Role: "user", Content: "hello"}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := tmpl.Execute(io.Discard, v); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestParseError(t *testing.T) {
 	invalidCases := []struct {
 		name     string

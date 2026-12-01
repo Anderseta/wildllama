@@ -172,11 +172,11 @@ func (t *Template) Vars() ([]string, error) {
 	var vars []string
 	for _, tt := range t.Templates() {
 		for _, n := range tt.Root.Nodes {
-			v, err := Identifiers(n)
+			v, err := appendIdentifiers(vars, n)
 			if err != nil {
 				return vars, err
 			}
-			vars = append(vars, v...)
+			vars = v
 		}
 	}
 
@@ -190,6 +190,32 @@ func (t *Template) Vars() ([]string, error) {
 
 func (t *Template) Contains(s string) bool {
 	return strings.Contains(t.raw, s)
+}
+
+// Rendering needs only one field. Reuse scratch across nodes and still
+// validate named templates, which callers can edit through text/template.
+func (t *Template) usesMessages() (bool, error) {
+	var local [16]string
+	fields := local[:0]
+	found := false
+	for _, tt := range t.Templates() {
+		for _, n := range tt.Root.Nodes {
+			var err error
+			fields, err = appendIdentifiers(fields[:0], n)
+			if err != nil {
+				return false, err
+			}
+			if !found {
+				for _, field := range fields {
+					if len(field) == len("messages") && strings.EqualFold(field, "messages") {
+						found = true
+						break
+					}
+				}
+			}
+		}
+	}
+	return found, nil
 }
 
 type Values struct {
@@ -266,11 +292,11 @@ func (t *Template) Execute(w io.Writer, v Values) error {
 		})
 	}
 	system, messages := collate(v.Messages)
-	vars, err := t.Vars()
+	usesMessages, err := t.usesMessages()
 	if err != nil {
 		return err
 	}
-	if !v.forceLegacy && slices.Contains(vars, "messages") {
+	if !v.forceLegacy && usesMessages {
 		return t.Template.Execute(w, map[string]any{
 			"System":     system,
 			"Messages":   convertMessagesForTemplate(messages),
@@ -556,71 +582,73 @@ func convertMessagesForTemplate(messages []*api.Message) []*templateMessage {
 
 // Identifiers walks the node tree returning any identifiers it finds along the way
 func Identifiers(n parse.Node) ([]string, error) {
+	return appendIdentifiers(nil, n)
+}
+
+func appendIdentifiers(names []string, n parse.Node) ([]string, error) {
 	switch n := n.(type) {
 	case *parse.ListNode:
-		var names []string
 		for _, n := range n.Nodes {
-			i, err := Identifiers(n)
+			next, err := appendIdentifiers(names, n)
 			if err != nil {
 				return names, err
 			}
-			names = append(names, i...)
+			names = next
 		}
 
 		return names, nil
 	case *parse.TemplateNode:
 		if n.Pipe == nil {
-			return nil, errors.New("undefined template specified")
+			return names, errors.New("undefined template specified")
 		}
-		return Identifiers(n.Pipe)
+		return appendIdentifiers(names, n.Pipe)
 	case *parse.ActionNode:
 		if n.Pipe == nil {
-			return nil, errors.New("undefined action in template")
+			return names, errors.New("undefined action in template")
 		}
-		return Identifiers(n.Pipe)
+		return appendIdentifiers(names, n.Pipe)
 	case *parse.BranchNode:
 		if n.Pipe == nil {
-			return nil, errors.New("undefined branch")
+			return names, errors.New("undefined branch")
 		}
-		names, err := Identifiers(n.Pipe)
+		names, err := appendIdentifiers(names, n.Pipe)
 		if err != nil {
 			return names, err
 		}
 		for _, n := range []*parse.ListNode{n.List, n.ElseList} {
 			if n != nil {
-				i, err := Identifiers(n)
+				next, err := appendIdentifiers(names, n)
 				if err != nil {
 					return names, err
 				}
-				names = append(names, i...)
+				names = next
 			}
 		}
 		return names, nil
 	case *parse.IfNode:
-		return Identifiers(&n.BranchNode)
+		return appendIdentifiers(names, &n.BranchNode)
 	case *parse.RangeNode:
-		return Identifiers(&n.BranchNode)
+		return appendIdentifiers(names, &n.BranchNode)
 	case *parse.WithNode:
-		return Identifiers(&n.BranchNode)
+		return appendIdentifiers(names, &n.BranchNode)
 	case *parse.PipeNode:
-		var names []string
 		for _, c := range n.Cmds {
 			for _, a := range c.Args {
-				i, err := Identifiers(a)
+				next, err := appendIdentifiers(names, a)
 				if err != nil {
 					return names, err
 				}
-				names = append(names, i...)
+				names = next
 			}
 		}
 		return names, nil
 	case *parse.FieldNode:
-		return n.Ident, nil
+		return append(names, n.Ident...), nil
 	case *parse.VariableNode:
-		return n.Ident, nil
+		return append(names, n.Ident...), nil
 	}
 
-	return nil, nil
+	return names, nil
 }
 
 // deleteNode walks the node list and deletes nodes that match the predicate

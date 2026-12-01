@@ -138,7 +138,7 @@ func (f *File) readTensor() (TensorInfo, error) {
 		return TensorInfo{}, err
 	}
 
-	dims, err := read[uint32](f)
+	dims, err := f.reader.uint32(f.byteOrder)
 	if err != nil {
 		return TensorInfo{}, err
 	}
@@ -148,18 +148,18 @@ func (f *File) readTensor() (TensorInfo, error) {
 
 	shape := make([]uint64, dims)
 	for i := range dims {
-		shape[i], err = read[uint64](f)
+		shape[i], err = f.reader.uint64(f.byteOrder)
 		if err != nil {
 			return TensorInfo{}, err
 		}
 	}
 
-	type_, err := read[uint32](f)
+	type_, err := f.reader.uint32(f.byteOrder)
 	if err != nil {
 		return TensorInfo{}, err
 	}
 
-	offset, err := read[uint64](f)
+	offset, err := f.reader.uint64(f.byteOrder)
 	if err != nil {
 		return TensorInfo{}, err
 	}
@@ -453,10 +453,10 @@ func maxInt64() uint64 {
 
 func (f *File) stopReading() {
 	if f.keyValues != nil {
-		f.keyValues.stop()
+		f.keyValues.read = nil
 	}
 	if f.tensors != nil {
-		f.tensors.stop()
+		f.tensors.read = nil
 	}
 }
 
@@ -496,6 +496,15 @@ func (f *File) KeyValues() iter.Seq2[int, KeyValue] {
 	return f.keyValues.All()
 }
 
+func (f *File) finishKeyValues() {
+	f.keyValues.rest()
+	if f.keyValues.Err() != nil {
+		// The tensor table starts after the complete metadata section. Bytes
+		// following an invalid key/value have no known record boundary.
+		f.tensors.read = nil
+	}
+}
+
 func (f *File) TensorInfo(name string) TensorInfo {
 	if index := slices.IndexFunc(f.tensors.values, func(t TensorInfo) bool {
 		return t.Name == name
@@ -503,8 +512,7 @@ func (f *File) TensorInfo(name string) TensorInfo {
 		return f.tensors.values[index]
 	}
 
-	// fast-forward through key values if we haven't already
-	_ = f.keyValues.rest()
+	f.finishKeyValues()
 	for tensor, ok := f.tensors.next(); ok; tensor, ok = f.tensors.next() {
 		if tensor.Name == name {
 			return tensor
@@ -522,8 +530,8 @@ func (f *File) NumTensors() int {
 // offset is only known after all tensor metadata has been read because GGUF
 // stores it after the tensor-info table.
 func (f *File) TensorDataOffset() int64 {
-	_ = f.keyValues.rest()
-	_ = f.tensors.rest()
+	f.finishKeyValues()
+	f.tensors.rest()
 	return f.offset
 }
 
@@ -535,8 +543,7 @@ func (f *File) ReaderAt() io.ReaderAt {
 }
 
 func (f *File) TensorInfos() iter.Seq2[int, TensorInfo] {
-	// fast forward through key values if we haven't already
-	f.keyValues.rest()
+	f.finishKeyValues()
 	return f.tensors.All()
 }
 
@@ -567,8 +574,8 @@ func (f *File) TensorReader(name string) (TensorInfo, io.Reader, error) {
 }
 
 func (f *File) validateTensorData() error {
-	for range f.TensorInfos() {
-	}
+	f.finishKeyValues()
+	f.tensors.rest()
 	if err := f.Err(); err != nil {
 		return err
 	}

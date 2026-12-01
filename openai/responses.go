@@ -608,23 +608,42 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 		})
 	}
 
-	// Handle array of input items
-	// Track pending reasoning to merge with the next assistant message
-	var pendingThinking string
+	// Parallel calls can share a single assistant message. Keep the summary
+	// parts until its boundary so each text byte is joined just once.
+	var short [8]string
+	reasoning := short[:0]
+	attached := 0 // leading parts belonging to the last message; the rest are pending
+	finishThinking := func() {
+		if attached == 0 {
+			return
+		}
+		messages[len(messages)-1].Thinking = strings.Join(reasoning[:attached], "\n")
+		remaining := copy(reasoning, reasoning[attached:])
+		reasoning = reasoning[:remaining]
+		attached = 0
+	}
+	appendMessage := func(msg api.Message) {
+		finishThinking()
+		messages = append(messages, msg)
+		attached = len(reasoning)
+	}
+	appendToolCall := func(call api.ToolCall) {
+		if len(messages) == 0 || messages[len(messages)-1].Role != "assistant" {
+			appendMessage(api.Message{Role: "assistant"})
+		}
+		last := &messages[len(messages)-1]
+		last.ToolCalls = append(last.ToolCalls, call)
+		attached = len(reasoning)
+	}
 	flushThinking := func() {
-		if pendingThinking == "" {
+		if len(reasoning) == attached {
 			return
 		}
 		if len(messages) > 0 && messages[len(messages)-1].Role == "assistant" && len(messages[len(messages)-1].ToolCalls) > 0 {
-			last := &messages[len(messages)-1]
-			if last.Thinking != "" {
-				last.Thinking += "\n"
-			}
-			last.Thinking += pendingThinking
+			attached = len(reasoning)
 		} else {
-			messages = append(messages, api.Message{Role: "assistant", Thinking: pendingThinking})
+			appendMessage(api.Message{Role: "assistant"})
 		}
-		pendingThinking = ""
 	}
 
 	for i, item := range r.Input.Items {
@@ -642,22 +661,18 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 		case ResponsesReasoningInput:
 			// Ollama writes the same text to summary and encrypted_content. Only
 			// the summary is portable; another provider's ciphertext is opaque.
-			var parts []string
-			for _, part := range v.Summary {
-				parts = append(parts, part.Text)
-			}
-			if summary := strings.Join(parts, "\n"); summary != "" {
-				if pendingThinking != "" {
-					pendingThinking += "\n"
+			// Even two empty parts contribute their internal newline.
+			if len(v.Summary) > 1 || (len(v.Summary) == 1 && v.Summary[0].Text != "") {
+				for _, part := range v.Summary {
+					reasoning = append(reasoning, part.Text)
 				}
-				pendingThinking += summary
 			}
 		case ResponsesAgentMessageInput:
 			content, _, err := convertResponsesContent(v.Content)
 			if err != nil {
 				return nil, err
 			}
-			messages = append(messages, api.Message{
+			appendMessage(api.Message{
 				Role:    "user",
 				Content: agentMessageContent(v.Author, v.Recipient, content),
 			})
@@ -665,11 +680,6 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 			msg, err := convertInputMessage(v)
 			if err != nil {
 				return nil, err
-			}
-			// If this is an assistant message, attach pending thinking
-			if msg.Role == "assistant" && pendingThinking != "" {
-				msg.Thinking = pendingThinking
-				pendingThinking = ""
 			}
 			// Responses may replay an assistant message between a function_call and
 			// its function_call_output. Keep those items in one Chat assistant message
@@ -693,12 +703,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 						}
 						lastMsg.Content += msg.Content
 						lastMsg.Images = append(lastMsg.Images, msg.Images...)
-						if msg.Thinking != "" {
-							if lastMsg.Thinking != "" {
-								lastMsg.Thinking += "\n"
-							}
-							lastMsg.Thinking += msg.Thinking
-						}
+						attached = len(reasoning)
 						merged = true
 						break
 					}
@@ -707,7 +712,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 					}
 				}
 			}
-			messages = append(messages, msg)
+			appendMessage(msg)
 		case ResponsesFunctionCall:
 			// Convert function call to assistant message with tool calls
 			var args api.ToolCallFunctionArguments
@@ -730,7 +735,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 				},
 			}
 
-			messages = appendResponseToolCall(messages, toolCall, &pendingThinking)
+			appendToolCall(toolCall)
 		case ResponsesFunctionCallOutput:
 			content := v.Output
 			var images []api.ImageData
@@ -750,15 +755,15 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 			if v.CallID == "" {
 				message.ToolName = qualifyNamespaceToolName(v.Namespace, v.Name)
 			}
-			messages = append(messages, message)
+			appendMessage(message)
 		case ResponsesToolSearchCall:
-			messages = appendResponseToolCall(messages, api.ToolCall{
+			appendToolCall(api.ToolCall{
 				ID: v.CallID,
 				Function: api.ToolCallFunction{
 					Name:      "tool_search",
 					Arguments: v.Arguments,
 				},
-			}, &pendingThinking)
+			})
 		case ResponsesToolSearchOutput:
 			tools := v.Tools
 			if tools == nil {
@@ -772,7 +777,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 			if err != nil {
 				return nil, fmt.Errorf("failed to encode tool search output: %w", err)
 			}
-			messages = append(messages, api.Message{
+			appendMessage(api.Message{
 				Role:       "tool",
 				Content:    string(content),
 				ToolName:   "tool_search",
@@ -789,6 +794,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 	}
 
 	flushThinking()
+	finishThinking()
 
 	options := make(map[string]any)
 
@@ -887,28 +893,6 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 		Format:   format,
 		Think:    think,
 	}, nil
-}
-
-func appendResponseToolCall(messages []api.Message, toolCall api.ToolCall, pendingThinking *string) []api.Message {
-	if len(messages) > 0 && messages[len(messages)-1].Role == "assistant" {
-		last := &messages[len(messages)-1]
-		last.ToolCalls = append(last.ToolCalls, toolCall)
-		if *pendingThinking != "" {
-			if last.Thinking != "" {
-				last.Thinking += "\n"
-			}
-			last.Thinking += *pendingThinking
-			*pendingThinking = ""
-		}
-		return messages
-	}
-
-	msg := api.Message{Role: "assistant", ToolCalls: []api.ToolCall{toolCall}}
-	if *pendingThinking != "" {
-		msg.Thinking = *pendingThinking
-		*pendingThinking = ""
-	}
-	return append(messages, msg)
 }
 
 func isWebSearchTool(t ResponsesTool) bool { return t.Type == "web_search" }

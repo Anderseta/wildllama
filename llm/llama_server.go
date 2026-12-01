@@ -2164,6 +2164,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	var finalResp CompletionResponse
 	var hasFinalResp bool
 	var progress llamaServerProgressEmitter
+	var lsResp llamaServerCompletionResponse
 
 	for scanner.Scan() {
 		select {
@@ -2183,7 +2184,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 				evt = line
 			}
 
-			var lsResp llamaServerCompletionResponse
+			lsResp = llamaServerCompletionResponse{}
 			if err := json.Unmarshal(evt, &lsResp); err != nil {
 				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
 			}
@@ -2578,6 +2579,8 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	var hasFinalResp bool
 	var progress llamaServerProgressEmitter
 	var generationProgress GenerationProgressEmitter
+	var lsResp llamaServerChatResponse
+	var firstChoice [1]llamaServerChatChoice
 
 	for scanner.Scan() {
 		select {
@@ -2600,7 +2603,10 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 				return errors.New("llama-server chat stream ended without a completion marker")
 			}
 
-			var lsResp llamaServerChatResponse
+			// Native chat normally streams one choice per token. Reuse that slot
+			// within this request, clearing omitted fields before each decode.
+			firstChoice[0] = llamaServerChatChoice{}
+			lsResp = llamaServerChatResponse{Choices: firstChoice[:0]}
 			if err := json.Unmarshal(evt, &lsResp); err != nil {
 				return fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
 			}

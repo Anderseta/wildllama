@@ -26,7 +26,7 @@ import (
 // The fake runner is a local HTTP server, not a model or a helper process.
 // splitDirs is a sentinel: Close would remove it, which must never happen for
 // a clean but incomplete HTTP response.
-func terminalTestRunner(t *testing.T, stream string, callback func()) (*llamaServerRunner, *atomic.Int32, string) {
+func terminalTestRunner(t testing.TB, stream string, callback func()) (*llamaServerRunner, *atomic.Int32, string) {
 	t.Helper()
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +65,71 @@ func terminalTestRunner(t *testing.T, stream string, callback func()) (*llamaSer
 		splitDirs: []string{sentinel},
 	}
 	return runner, &requests, sentinel
+}
+
+func TestNativeStreamEventsAreIndependent(t *testing.T) {
+	t.Run("chat", func(t *testing.T) {
+		stream := strings.Join([]string{
+			`data: {"choices":[{"delta":{"reasoning_content":"thinking"}},{"delta":{"content":"unused"}}],"timings":{"predicted_n":9}}`,
+			`data: {"choices":[{"delta":{"content":"hello"}}]}`,
+			`data: {"choices":null}`,
+			`data: {}`,
+			`data: {"choices":[{"finish_reason":"stop"}]}`,
+		}, "\n")
+		runner, _, _ := terminalTestRunner(t, stream, nil)
+		var responses []ChatResponse
+		if err := runner.Chat(t.Context(), ChatRequest{}, func(r ChatResponse) { responses = append(responses, r) }); err != nil {
+			t.Fatal(err)
+		}
+		if len(responses) != 3 || responses[0].Message.Thinking != "thinking" ||
+			responses[1].Message.Content != "hello" || responses[1].Message.Thinking != "" ||
+			!responses[2].Done || responses[2].Message.Content != "" || responses[2].EvalCount != 0 {
+			t.Fatalf("unexpected chat frames: %+v", responses)
+		}
+	})
+	t.Run("completion", func(t *testing.T) {
+		stream := strings.Join([]string{
+			`data: {"content":"hello","completion_probabilities":[{"token":"hello","logprob":-0.2}],"timings":{"predicted_n":9}}`,
+			`data: {}`,
+			`data: {"stop":true}`,
+		}, "\n")
+		runner, _, _ := terminalTestRunner(t, stream, nil)
+		var responses []CompletionResponse
+		if err := runner.Completion(t.Context(), CompletionRequest{Prompt: "hi"}, func(r CompletionResponse) { responses = append(responses, r) }); err != nil {
+			t.Fatal(err)
+		}
+		if len(responses) != 2 || responses[0].Content != "hello" || len(responses[0].Logprobs) != 1 ||
+			!responses[1].Done || responses[1].Content != "" || len(responses[1].Logprobs) != 0 || responses[1].EvalCount != 0 {
+			t.Fatalf("unexpected completion frames: %+v", responses)
+		}
+	})
+}
+
+func BenchmarkNativeTokenStream(b *testing.B) {
+	for _, chat := range []bool{false, true} {
+		name := "completion"
+		a, z, final := `{"content":"example","stop":false}`, `{"content":" token","stop":false}`, `{"stop":true}`
+		if chat {
+			name = "chat"
+			a, z, final = `{"choices":[{"delta":{"content":"example"}}]}`, `{"choices":[{"delta":{"content":" token"}}]}`, `{"choices":[{"finish_reason":"stop"}]}`
+		}
+		b.Run(name, func(b *testing.B) {
+			stream := strings.Repeat("data: "+a+"\n\ndata: "+z+"\n\n", 512) + "data: " + final + "\n\n"
+			runner, _, _ := terminalTestRunner(b, stream, nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				var err error
+				if chat {
+					err = runner.Chat(b.Context(), ChatRequest{}, func(ChatResponse) {})
+				} else {
+					err = runner.Completion(b.Context(), CompletionRequest{Prompt: "hi"}, func(CompletionResponse) {})
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestLlamaServerChatRequiresTerminalMarker(t *testing.T) {

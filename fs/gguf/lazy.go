@@ -8,8 +8,7 @@ import (
 
 type lazy[T any] struct {
 	count  uint64
-	next   func() (T, bool)
-	stop   func()
+	read   func() (T, error)
 	values []T
 	err    error
 
@@ -18,7 +17,7 @@ type lazy[T any] struct {
 }
 
 func newLazy[T any](f *File, fn func() (T, error)) (*lazy[T], error) {
-	it := lazy[T]{}
+	it := lazy[T]{read: fn}
 	if f.Version == 1 {
 		var count uint32
 		if err := binary.Read(f.reader, f.byteOrder, &count); err != nil {
@@ -32,30 +31,30 @@ func newLazy[T any](f *File, fn func() (T, error)) (*lazy[T], error) {
 		return nil, fmt.Errorf("GGUF item count %d exceeds maximum %d", it.count, maxInt())
 	}
 
-	it.values = make([]T, 0)
-	it.next, it.stop = iter.Pull(func(yield func(T) bool) {
-		for i := range it.count {
-			t, err := fn()
-			if err != nil {
-				it.err = fmt.Errorf("error reading GGUF item %d: %w", i, err)
-				return
-			}
-
-			it.values = append(it.values, t)
-			if !yield(t) {
-				break
-			}
-		}
-
-		if it.successFunc != nil {
-			if err := it.successFunc(); err != nil {
-				it.err = err
-				return
-			}
-		}
-	})
-
 	return &it, nil
+}
+
+func (g *lazy[T]) next() (T, bool) {
+	var zero T
+	if g.read == nil {
+		return zero, false
+	}
+	index := len(g.values)
+	if uint64(index) == g.count {
+		g.read = nil
+		if g.successFunc != nil {
+			g.err = g.successFunc()
+		}
+		return zero, false
+	}
+	value, err := g.read()
+	if err != nil {
+		g.err = fmt.Errorf("error reading GGUF item %d: %w", index, err)
+		g.read = nil
+		return zero, false
+	}
+	g.values = append(g.values, value)
+	return value, true
 }
 
 func (g *lazy[T]) All() iter.Seq2[int, T] {
@@ -78,22 +77,17 @@ func (g *lazy[T]) All() iter.Seq2[int, T] {
 			}
 		}
 
-		// Resume once after the final yielded item so the producer can run its
-		// completion callback and publish any state derived from the section.
-		g.rest()
+		// Finish even empty sections so their derived file offsets are valid.
+		g.next()
 	}
 }
 
-func (g *lazy[T]) rest() (collected bool) {
+func (g *lazy[T]) rest() {
 	for {
-		_, ok := g.next()
-		collected = collected || ok
-		if !ok {
-			break
+		if _, ok := g.next(); !ok {
+			return
 		}
 	}
-
-	return collected
 }
 
 func (g *lazy[T]) Err() error {

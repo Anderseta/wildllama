@@ -12,6 +12,74 @@ import (
 	"testing"
 )
 
+func TestLazySectionResumesAfterPartialIteration(t *testing.T) {
+	var reads, finished int
+	section := lazy[int]{
+		count: 3,
+		read: func() (int, error) {
+			reads++
+			return reads, nil
+		},
+		successFunc: func() error {
+			finished++
+			return nil
+		},
+	}
+	for _, v := range section.All() {
+		if v != 1 {
+			t.Fatal(v)
+		}
+		break
+	}
+	if reads != 1 || finished != 0 {
+		t.Fatalf("partial section read %d, finished %d times", reads, finished)
+	}
+	if v, ok := section.next(); !ok || v != 2 {
+		t.Fatalf("next = (%d, %v)", v, ok)
+	}
+	for range 2 {
+		var values []int
+		for _, v := range section.All() {
+			values = append(values, v)
+		}
+		if !slices.Equal(values, []int{1, 2, 3}) || reads != 3 || finished != 1 {
+			t.Fatalf("values %v, read %d, finished %d times", values, reads, finished)
+		}
+	}
+}
+
+func TestInvalidMetadataStopsBeforeTensorTable(t *testing.T) {
+	var data bytes.Buffer
+	data.WriteString("GGUF")
+	writeInternalRaw(t, &data, uint32(3))
+	writeInternalRaw(t, &data, uint64(1))
+	writeInternalRaw(t, &data, uint64(1))
+	writeInternalString(t, &data, "bad.type")
+	writeInternalRaw(t, &data, ^uint32(0))
+	boundary := int64(data.Len())
+	// These bytes happen to form a valid descriptor if read at the wrong offset.
+	writeInternalString(t, &data, "wrong.weight")
+	writeInternalRaw(t, &data, uint32(1))
+	writeInternalRaw(t, &data, uint64(32))
+	writeInternalRaw(t, &data, uint32(TensorTypeF32))
+	writeInternalRaw(t, &data, uint64(0))
+
+	f, err := Open(writeTempFile(t, data.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if ti := f.TensorInfo("wrong.weight"); ti.Valid() {
+		t.Fatalf("unexpected tensor %v", ti)
+	}
+	for _, ti := range f.TensorInfos() {
+		t.Fatalf("unexpected tensor %v", ti)
+	}
+	if offset := f.TensorDataOffset(); offset != 0 || f.reader.offset != boundary || !errors.Is(f.Err(), ErrUnsupported) {
+		t.Fatalf("data offset %d, read through %d, error %v", offset, f.reader.offset, f.Err())
+	}
+}
+
 func TestStringArrayBufferBoundaries(t *testing.T) {
 	values := []string{"short", "", "á", "x", strings.Repeat("z", 99), "end"}
 	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
