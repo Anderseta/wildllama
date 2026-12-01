@@ -158,7 +158,7 @@ func (v *imageService) enqueue(job *imageJob) (*imageJob, error) {
 	}
 	if job.Kind == "video_install" {
 		for _, existing := range v.jobs {
-			if existing.Kind == job.Kind && existing.Config.ModelsDir == job.Config.ModelsDir && !imageTerminal(existing.Status) {
+			if existing.Kind == job.Kind && existing.ModelID == job.ModelID && existing.Config.ModelsDir == job.Config.ModelsDir && !imageTerminal(existing.Status) {
 				return existing, nil
 			}
 		}
@@ -328,7 +328,7 @@ func (v *imageService) workQueue(transfer bool) {
 		v.mu.Unlock()
 		var err error
 		if job.Kind == "video_install" {
-			err = v.installWanVideo(job)
+			err = v.installVideoPackage(job)
 		} else if job.Kind == "install_lora" {
 			err = v.installLoRA(job)
 		} else if job.Kind == "import" {
@@ -610,7 +610,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		if profile.Tokenizer != "" && !status.WanExtendedUMT5Supported {
 			return errors.New("atualize o motor de mídia do Wildllama para usar o vocabulário estendido do UMT5")
 		}
-		if !status.WanVideoStagingSupported {
+		if profile.IsWanRapid() && !status.WanVideoStagingSupported {
 			return errors.New("atualize o motor de mídia do Wildllama para habilitar a geração Wan por etapas")
 		}
 		if job.Video.AttentionPreference() == imagegen.WanAttentionSageFP8 && !status.WanSageFP8Supported {

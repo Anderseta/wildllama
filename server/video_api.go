@@ -18,6 +18,8 @@ import (
 
 // Video settings are independent of the active image and chat profiles.
 type videoProfile struct {
+	Recipe     string  `json:"recipe,omitempty"`
+	AudioVAE   string  `json:"audio_vae,omitempty"`
 	Diffusion  string  `json:"diffusion_model"`
 	Encoder    string  `json:"text_encoder"`
 	VAE        string  `json:"vae"`
@@ -36,7 +38,21 @@ func defaultVideoProfile() videoProfile {
 	return videoProfile{Width: 832, Height: 480, Steps: 4, CFG: 1, VideoOptions: imagegen.VideoOptions{Frames: 33, FPS: 16, AttentionBackend: imagegen.WanAttentionCuTe}, Reserve: imagegen.DefaultVRAMReserveMiB}
 }
 
+func defaultMiniMaxVideoProfile() videoProfile {
+	return videoProfile{Recipe: imagegen.MiniMaxVideoPackageID, Width: 832, Height: 480, Steps: 8, CFG: 1, VideoOptions: imagegen.VideoOptions{Frames: 56, FPS: 24, AttentionBackend: "auto"}, Reserve: imagegen.DefaultVRAMReserveMiB}
+}
+
 func (p videoProfile) runtimeProfile(mode string) imageProfile {
+	if p.Recipe == imagegen.MiniMaxVideoPackageID {
+		model := imagegen.MiniMaxVideoI2V
+		if mode == "t2v" {
+			model = imagegen.MiniMaxVideoT2V
+		}
+		return imageProfile{Name: "MiniMax H3 · TriPRISM TurboFusion W4A8", ExecutionMode: "exclusive", Profile: imagegen.Profile{ID: model, ModelID: model,
+			DiffusionModel: p.Diffusion, TextEncoder: p.Encoder, VisionEncoder: p.Encoder, VAE: p.VAE, AudioVAE: p.AudioVAE,
+			Width: p.Width, Height: p.Height, Steps: p.Steps, CFGScale: p.CFG, Sampler: "euler", Scheduler: "discrete",
+			OffloadToCPU: true, StageComponents: true, FlashAttention: true, VAETiling: true, MaxRAMMiB: p.RAM, VRAMReserveMiB: p.Reserve}}
+	}
 	model := imagegen.WanRapidI2V
 	if mode == "t2v" {
 		model = imagegen.WanRapidT2V
@@ -48,13 +64,13 @@ func (p videoProfile) runtimeProfile(mode string) imageProfile {
 }
 
 func (p videoProfile) validate(mode string) error {
-	if err := p.VideoOptions.Validate(); err != nil {
+	if err := p.VideoOptions.ValidateFor(p.runtimeProfile(mode).Profile); err != nil {
 		return err
 	}
 	if err := imagegen.ValidateProfile(p.runtimeProfile(mode).Profile); err != nil {
 		return err
 	}
-	for _, path := range []string{p.Diffusion, p.Encoder, p.VAE, p.Vision} {
+	for _, path := range []string{p.Diffusion, p.Encoder, p.VAE, p.Vision, p.AudioVAE} {
 		if path == "" {
 			continue
 		}
@@ -111,8 +127,22 @@ func (v *imageService) registerVideoResult(job *imageJob, result imagegen.Result
 }
 
 func (v *imageService) loadVideoProfile(mode string) (videoProfile, error) {
+	return v.loadVideoRecipe(mode, "")
+}
+
+func (v *imageService) videoProfilePath(mode, recipe string) string {
+	if recipe == imagegen.MiniMaxVideoPackageID {
+		return filepath.Join(v.root, "video-"+imagegen.MiniMaxVideoPackageID+".json")
+	}
+	return filepath.Join(v.root, "video-"+mode+".json")
+}
+
+func (v *imageService) loadVideoRecipe(mode, recipe string) (videoProfile, error) {
 	p := defaultVideoProfile()
-	data, err := os.ReadFile(filepath.Join(v.root, "video-"+mode+".json"))
+	if recipe == imagegen.MiniMaxVideoPackageID {
+		p = defaultMiniMaxVideoProfile()
+	}
+	data, err := os.ReadFile(v.videoProfilePath(mode, recipe))
 	if errors.Is(err, os.ErrNotExist) {
 		return p, nil
 	}
@@ -121,13 +151,18 @@ func (v *imageService) loadVideoProfile(mode string) (videoProfile, error) {
 	}
 	return p, err
 }
-func videoMode(c *gin.Context) (string, bool) {
+func videoSelection(c *gin.Context) (string, string, bool) {
 	mode := c.DefaultQuery("mode", "i2v")
 	if mode != "i2v" && mode != "t2v" {
 		c.JSON(400, gin.H{"error": "unknown video mode"})
-		return "", false
+		return "", "", false
 	}
-	return mode, true
+	recipe := c.Query("recipe")
+	if recipe != "" && recipe != imagegen.MiniMaxVideoPackageID {
+		c.JSON(400, gin.H{"error": "unknown video profile"})
+		return "", "", false
+	}
+	return mode, recipe, true
 }
 
 func (s *Server) registerVideoRoutes(r *gin.Engine) {
@@ -153,12 +188,16 @@ func (s *Server) registerVideoRoutes(r *gin.Engine) {
 
 // Inspect the unsaved profile without reading model weights or acquiring the generation gate.
 func (s *Server) videoMemoryHandler(c *gin.Context) {
-	mode, ok := videoMode(c)
+	mode, recipe, ok := videoSelection(c)
 	if !ok {
 		return
 	}
 	var p videoProfile
 	if !imageBind(c, &p) {
+		return
+	}
+	if p.Recipe != recipe {
+		c.JSON(400, gin.H{"error": "video profile selection mismatch"})
 		return
 	}
 	if err := p.validate(mode); err != nil {
@@ -173,6 +212,10 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	tokens := int64(p.Width/16) * int64(p.Height/16) * int64(latentFrames)
 	result := gin.H{"rgb_float_bytes": p.RGBFloatBytes(p.Width, p.Height), "latent_frames": latentFrames,
 		"wan14b_qkv_bytes": tokens * 5120 * 3 * 4}
+	if profile.IsMiniMaxVideo() {
+		delete(result, "wan14b_qkv_bytes")
+		result["latent_frames"] = 2 + 5*((p.Frames-5)/17)
+	}
 	if mem, err := discover.GetCPUMem(); err == nil {
 		result["free_ram_bytes"] = mem.FreeMemory
 		if mem.CommitLimit > 0 {
@@ -189,7 +232,7 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 		previous := job.Generation.Profile
 		if previous.ModelID != profile.ModelID || previous.Width != p.Width || previous.Height != p.Height ||
 			previous.DiffusionModel != p.Diffusion || previous.TextEncoder != p.Encoder || previous.VAE != p.VAE ||
-			previous.VisionEncoder != p.Vision || previous.Tokenizer != p.Vocabulary || previous.MaxRAMMiB != p.RAM ||
+			previous.AudioVAE != p.AudioVAE || previous.VisionEncoder != profile.VisionEncoder || previous.Tokenizer != p.Vocabulary || previous.MaxRAMMiB != p.RAM ||
 			previous.VRAMReserveMiB != p.Reserve || previous.CFGScale != p.CFG || job.Video.AttentionPreference() != p.AttentionPreference() {
 			continue
 		}
@@ -212,7 +255,7 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 func (s *Server) videoConfigHandler(c *gin.Context) {
-	mode, ok := videoMode(c)
+	mode, recipe, ok := videoSelection(c)
 	if !ok {
 		return
 	}
@@ -224,25 +267,64 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		if !imageBind(c, &p) {
 			return
 		}
+		if p.Recipe != recipe {
+			c.JSON(400, gin.H{"error": "video profile selection mismatch"})
+			return
+		}
 		if err := p.validate(mode); err != nil {
 			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
-		p.AttentionBackend = p.AttentionPreference()
-		if err := writeImageJSON(filepath.Join(v.root, "video-"+mode+".json"), p); err != nil {
+		if recipe == "" {
+			p.AttentionBackend = p.AttentionPreference()
+		} else {
+			p.AttentionBackend = "auto"
+		}
+		if err := writeImageJSON(v.videoProfilePath(mode, recipe), p); err != nil {
 			c.JSON(500, gin.H{"error": err.Error()})
 			return
 		}
 	}
-	profile, err := v.loadVideoProfile(mode)
+	profile, err := v.loadVideoRecipe(mode, recipe)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
 	v.mu.Lock()
-	out := v.config.OutputDir
+	out, modelsDir := v.config.OutputDir, v.config.ModelsDir
 	v.mu.Unlock()
-	c.JSON(200, gin.H{"profile": profile, "output_dir": filepath.Join(out, "videos")})
+	response := gin.H{"profile": profile, "output_dir": filepath.Join(out, "videos")}
+	if recipe == imagegen.MiniMaxVideoPackageID {
+		files := imagegen.MiniMaxVideoComponents()
+		response["components"] = files
+		configured := map[string]string{"diffusion": profile.Diffusion, "text_encoder": profile.Encoder, "vae": profile.VAE, "audio_vae": profile.AudioVAE}
+		if configured["text_encoder"] == "" {
+			configured["text_encoder"] = imagegen.SharedMiniMaxEncoder(modelsDir)
+		}
+		var remaining int64
+		for _, file := range files {
+			target := filepath.Join(modelsDir, "videos", recipe, filepath.Base(file.Filename))
+			local := false
+			for _, path := range []string{configured[file.Role], target} {
+				if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == file.Size {
+					local = true
+					break
+				}
+			}
+			if file.Role == "text_encoder" {
+				response["local_encoder"] = local
+			}
+			if !local {
+				needed := file.Size
+				if info, err := os.Stat(target + ".part"); err == nil && info.Mode().IsRegular() && info.Size() < file.Size {
+					needed -= info.Size()
+				}
+				remaining += needed
+			}
+		}
+		response["estimated_download_bytes"] = remaining
+	}
+	c.JSON(200, response)
 }
 func (s *Server) videoJobsHandler(c *gin.Context) {
 	v := s.imageService()
@@ -303,7 +385,7 @@ func (s *Server) videoClearHandler(c *gin.Context) {
 }
 
 func (s *Server) videoStartHandler(c *gin.Context) {
-	mode, ok := videoMode(c)
+	mode, recipe, ok := videoSelection(c)
 	if !ok {
 		return
 	}
@@ -324,6 +406,9 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	}
 	v := s.imageService()
 	fingerprint := imageFingerprint([]any{"video", mode, req})
+	if recipe != "" {
+		fingerprint = imageFingerprint([]any{"video", mode, recipe, req})
+	}
 	v.mu.Lock()
 	config := cloneImageConfig(v.config)
 	asset, exists := v.assets[req.Asset]
@@ -340,7 +425,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		}
 	}
 	v.mu.Unlock()
-	p, err := v.loadVideoProfile(mode)
+	p, err := v.loadVideoRecipe(mode, recipe)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return

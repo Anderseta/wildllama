@@ -15,6 +15,14 @@ import (
 const WanRapidI2V = "wan-rapid-v10-i2v"
 const WanRapidT2V = "wan-rapid-v10-t2v"
 
+const MiniMaxVideoPackageID = "minimax-h3-triprism-w4a8"
+const MiniMaxVideoI2V = MiniMaxVideoPackageID + "-i2v"
+const MiniMaxVideoT2V = MiniMaxVideoPackageID + "-t2v"
+
+func (p Profile) IsMiniMaxVideo() bool {
+	return p.ModelID == MiniMaxVideoI2V || p.ModelID == MiniMaxVideoT2V
+}
+
 const WanAttentionCuTe = "cute"
 const WanAttentionSageFP8 = "sage_fp8"
 
@@ -97,6 +105,19 @@ func (v VideoOptions) RGBFloatBytes(width, height int) int64 {
 	return int64(width) * int64(height) * int64(v.Frames) * 3 * 4
 }
 
+func (v VideoOptions) ValidateFor(p Profile) error {
+	if !p.IsMiniMaxVideo() {
+		return v.Validate()
+	}
+	if v.FPS != 24 || v.Frames < 5 || v.Frames > 241 || (v.Frames-5)%17 != 0 {
+		return errors.New("MiniMax H3 usa 24 FPS e contagens de 5 + 17n quadros")
+	}
+	if v.AttentionBackend != "" && v.AttentionBackend != "auto" {
+		return errors.New("MiniMax H3 usa atenção automática")
+	}
+	return nil
+}
+
 func (v VideoOptions) Validate() error {
 	switch v.AttentionPreference() {
 	case WanAttentionCuTe, WanAttentionSageFP8:
@@ -122,20 +143,20 @@ func OutputSpaceBudget(width, height int, video *VideoOptions) int64 {
 }
 
 func validateVideoMode(p Profile, r Request) error {
-	if r.Video == nil && !p.IsWanRapid() {
+	if r.Video == nil && !p.IsWanRapid() && !p.IsMiniMaxVideo() {
 		return nil
 	}
-	if r.Video == nil || !p.IsWanRapid() || r.Inpaint != nil {
+	if r.Video == nil || (!p.IsWanRapid() && !p.IsMiniMaxVideo()) || r.Inpaint != nil {
 		return errors.New("incompatible video pipeline or request")
 	}
 	refs := 0
-	if p.ModelID == WanRapidI2V {
+	if p.ModelID == WanRapidI2V || p.ModelID == MiniMaxVideoI2V {
 		refs = 1
 	}
 	if len(r.ReferenceImages) != refs {
 		return fmt.Errorf("this video profile requires %d reference images", refs)
 	}
-	return r.Video.Validate()
+	return r.Video.ValidateFor(p)
 }
 
 // Skip encoded payloads with Seek. The native writer produces one video track
@@ -167,13 +188,13 @@ func webmVint(r io.ByteReader, id bool) (int64, bool, error) {
 	return n, !id && n == (1<<(7*width))-1, nil
 }
 
-func checkWebM(path string, frames, width, height int) error {
+func checkWebM(path string, frames, width, height int, requireAudio bool) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	return scanWanWebM(file, frames, width, height, nil, nil)
+	return scanVideoWebM(file, frames, width, height, requireAudio, nil, nil)
 }
 
 // Wan writes independently decodable VP8 keyframes at constant FPS. Rewrap
@@ -183,7 +204,7 @@ func MiddleVideoWebP(file *os.File, frames int) ([]byte, error) {
 		return nil, errors.New("invalid frame count")
 	}
 	var poster []byte
-	err := scanWanWebM(file, frames, 0, 0, func(offset, size int64) error {
+	err := scanVideoWebM(file, frames, 0, 0, false, func(offset, size int64) error {
 		if size < 10 || size > 32<<20 {
 			return errors.New("invalid VP8 frame size")
 		}
@@ -209,16 +230,16 @@ func MiddleVideoWebP(file *os.File, frames int) ([]byte, error) {
 // Read the native writer's COMMENT only for historical records without job metadata.
 func EmbeddedVideoParameters(file *os.File, frames int) ([]byte, error) {
 	var data []byte
-	err := scanWanWebM(file, frames, 0, 0, nil, &data)
+	err := scanVideoWebM(file, frames, 0, 0, false, nil, &data)
 	return data, err
 }
 
-func scanWanWebM(file *os.File, frames, width, height int, middle func(int64, int64) error, comment *[]byte) error {
+func scanVideoWebM(file *os.File, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte) error {
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
-	var header bool
+	var header, audioPacket bool
 	var pixelWidth, pixelHeight int
 	count := 0
 	found := errors.New("requested WebM data found")
@@ -303,11 +324,17 @@ func scanWanWebM(file *os.File, frames, width, height int, middle func(int64, in
 					return err
 				}
 			case (parent == 0x1f43b675 && id == 0xa3 || parent == 0xa0 && id == 0xa1) && size > 4:
+				track, _, err := webmVint(r, false)
+				if err != nil {
+					return err
+				}
+				if track != 1 {
+					// The native muxer writes video on track 1 and H3 PCM on track 2.
+					audioPacket = audioPacket || track == 2
+					start = pos + size
+					continue
+				}
 				if middle != nil && count == frames/2 {
-					track, _, err := webmVint(r, false)
-					if err != nil || track != 1 {
-						return errors.New("invalid Wan video track")
-					}
 					var h [3]byte
 					if _, err = io.ReadFull(r, h[:]); err != nil {
 						return err
@@ -340,14 +367,17 @@ func scanWanWebM(file *os.File, frames, width, height int, middle func(int64, in
 	if width > 0 && (pixelWidth != width || pixelHeight != height) {
 		return fmt.Errorf("invalid WebM: expected %dx%d, found %dx%d", width, height, pixelWidth, pixelHeight)
 	}
+	if requireAudio && !audioPacket {
+		return errors.New("MiniMax H3 output has no audio packets")
+	}
 	if count != frames {
 		return fmt.Errorf("invalid WebM: expected %d video frames, found %d", frames, count)
 	}
 	return nil
 }
 
-func publishWebM(partial, target string, frames, width, height int) error {
-	if err := checkWebM(partial, frames, width, height); err != nil {
+func publishWebM(partial, target string, frames, width, height int, requireAudio bool) error {
+	if err := checkWebM(partial, frames, width, height, requireAudio); err != nil {
 		return fmt.Errorf("incomplete generated video: %w", err)
 	}
 	return os.Rename(partial, target)

@@ -40,6 +40,7 @@ type Profile struct {
 	DiffusionModel  string  `json:"diffusion_model"`
 	TextEncoder     string  `json:"text_encoder"`
 	VAE             string  `json:"vae"`
+	AudioVAE        string  `json:"audio_vae,omitempty"`
 	VisionEncoder   string  `json:"vision_encoder,omitempty"`
 	Tokenizer       string  `json:"tokenizer,omitempty"`
 	Width           int     `json:"width"`

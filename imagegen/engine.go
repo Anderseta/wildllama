@@ -342,6 +342,11 @@ func validateImageInputs(p Profile, r Request) error {
 			return fmt.Errorf("%s: %w", role, err)
 		}
 	}
+	if p.IsMiniMaxVideo() {
+		if err := validateModelFile(p.AudioVAE); err != nil {
+			return fmt.Errorf("audio VAE: %w", err)
+		}
+	}
 	if p.Tokenizer != "" || p.ModelID == MOSSRecipeID {
 		validate := validateTokenizerFile
 		if p.IsWanRapid() {
@@ -527,7 +532,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if r.Video != nil && p.Tokenizer != "" && !runnerStatus.WanExtendedUMT5Supported {
 		return Result{}, errors.New("update the Wildllama media runtime to use an extended Wan UMT5 vocabulary")
 	}
-	if r.Video != nil && !runnerStatus.WanVideoStagingSupported {
+	if p.IsWanRapid() && !runnerStatus.WanVideoStagingSupported {
 		return Result{}, errors.New("update the Wildllama media runtime to enable staged Wan video generation")
 	}
 	if r.Video != nil && r.Video.AttentionPreference() == WanAttentionSageFP8 && !runnerStatus.WanSageFP8Supported {
@@ -832,7 +837,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			break
 		}
 		if r.Video != nil {
-			if checkWebM(output, r.Video.Frames, p.Width, p.Height) == nil {
+			if checkWebM(output, r.Video.Frames, p.Width, p.Height, p.IsMiniMaxVideo()) == nil {
 				break
 			}
 		} else if r.seriesRun == nil {
@@ -890,7 +895,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		return r.seriesRun.last, runErr
 	}
 	if r.Video != nil {
-		if err := publishWebM(output, finalPath, r.Video.Frames, p.Width, p.Height); err != nil {
+		if err := publishWebM(output, finalPath, r.Video.Frames, p.Width, p.Height, p.IsMiniMaxVideo()); err != nil {
 			if runErr != nil {
 				return Result{}, runErr
 			}
@@ -981,7 +986,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		if mode != imageRAMCPU && r.Video.AttentionPreference() == WanAttentionSageFP8 {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_WAN_ATTENTION="+WanAttentionSageFP8)
 		}
-		if mode != imageRAMCPU && (p.Steps > 1 || p.CFGScale > 1) {
+		if p.IsWanRapid() && mode != imageRAMCPU && (p.Steps > 1 || p.CFGScale > 1) {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_WAN_WEIGHT_CACHE=1")
 		}
 		if mode != imageRAMCPU {
@@ -1082,7 +1087,7 @@ func buildArguments(p Profile, r Request, jobDir, output string, seed int64) []s
 func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int64, mode imageMemoryMode) []string {
 	p = p.WithLoRASampling()
 	encoderFlag := "--llm"
-	if r.Video != nil {
+	if p.IsWanRapid() {
 		encoderFlag = "--t5xxl"
 	}
 	args := []string{"--diffusion-model", p.DiffusionModel, encoderFlag, p.TextEncoder, "--vae", p.VAE,
@@ -1174,8 +1179,14 @@ func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int
 	}
 	if r.Video != nil {
 		args = append(args, "-M", "vid_gen", "--video-frames", strconv.Itoa(r.Video.Frames), "--fps", strconv.Itoa(r.Video.FPS), "--mmap", "--temporal-tiling")
+		if p.IsMiniMaxVideo() {
+			args = append(args, "--audio-vae", p.AudioVAE, "--flow-shift", "12")
+		}
 		if len(r.ReferenceImages) == 1 {
-			args = append(args, "--init-img", r.ReferenceImages[0], "--clip_vision", p.VisionEncoder)
+			args = append(args, "--init-img", r.ReferenceImages[0])
+			if p.IsWanRapid() {
+				args = append(args, "--clip_vision", p.VisionEncoder)
+			}
 		}
 	} else if len(r.ReferenceImages) > 0 {
 		if p.UsesMOSSEdit() {

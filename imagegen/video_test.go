@@ -61,7 +61,7 @@ func TestWanVideoLateFailurePreservesCompletedFile(t *testing.T) {
 	result, err := engine.Run(t.Context(), p, r, nil)
 	require.Error(t, err)
 	require.Equal(t, r.OutputPath, result.Path, "%v", err)
-	require.NoError(t, checkWebM(result.Path, 5, 64, 64))
+	require.NoError(t, checkWebM(result.Path, 5, 64, 64, false))
 	require.Len(t, imageAttempts(t, log), 1)
 	p.Width, p.Height, p.MaxRAMMiB, r.Video.Frames = 480, 832, 512, 221
 	require.ErrorContains(t, validateImageInputs(p, r), "tensor RGB")
@@ -303,11 +303,43 @@ func TestWanVideoOnlyPublishesCompleteOutput(t *testing.T) {
 	dir := t.TempDir()
 	part, target := filepath.Join(dir, "part.webm"), filepath.Join(dir, "video.webm")
 	require.NoError(t, os.WriteFile(part, data[:len(data)/2], 0600))
-	require.Error(t, publishWebM(part, target, 5, 64, 64))
+	require.Error(t, publishWebM(part, target, 5, 64, 64, false))
 	require.NoFileExists(t, target)
 	require.NoError(t, os.WriteFile(part, data, 0600))
-	require.Error(t, publishWebM(part, target, 9, 64, 64))
-	require.ErrorContains(t, publishWebM(part, target, 5, 128, 64), "expected 128x64")
-	require.NoError(t, publishWebM(part, target, 5, 64, 64))
+	require.Error(t, publishWebM(part, target, 9, 64, 64, false))
+	require.ErrorContains(t, publishWebM(part, target, 5, 128, 64, false), "expected 128x64")
+	require.NoError(t, publishWebM(part, target, 5, 64, 64, false))
 	require.FileExists(t, target)
+}
+
+func TestMiniMaxVideoNativeProfileAndAudio(t *testing.T) {
+	p := testProfile(t, t.TempDir())
+	p.ModelID, p.Sampler, p.Scheduler, p.Sigmas = MiniMaxVideoI2V, "euler", "discrete", ""
+	p.AudioVAE = p.VAE
+	p.Steps = 8
+	r := Request{Video: &VideoOptions{Frames: 56, FPS: 24, AttentionBackend: "auto"}, ReferenceImages: []string{"first.png"}}
+	require.NoError(t, validateVideoMode(p, r))
+	args := buildArguments(p, r, "dir", "film.webm", 17)
+	for _, pair := range [][2]string{{"--llm", p.TextEncoder}, {"--audio-vae", p.AudioVAE}, {"--flow-shift", "12"}, {"--init-img", "first.png"}, {"--video-frames", "56"}, {"--fps", "24"}, {"--sampling-method", "euler"}, {"--scheduler", "discrete"}} {
+		require.Equal(t, pair[1], imageArgument(t, args, pair[0]))
+	}
+	require.NotContains(t, args, "--clip_vision")
+	require.NotContains(t, args, "--t5xxl")
+	p.ModelID = MiniMaxVideoT2V
+	require.Error(t, validateVideoMode(p, r))
+	r.ReferenceImages = nil
+	require.NoError(t, validateVideoMode(p, r))
+	for _, bad := range []VideoOptions{{Frames: 33, FPS: 24}, {Frames: 56, FPS: 16}, {Frames: 56, FPS: 24, AttentionBackend: WanAttentionSageFP8}} {
+		r.Video = &bad
+		require.Error(t, validateVideoMode(p, r))
+	}
+	require.ErrorContains(t, checkWebM(filepath.Join("testdata", "wan-five-frames.webm"), 5, 64, 64, true), "audio")
+	// Minimal EBML segment containing two video blocks interleaved with audio.
+	data := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff, 0x1f, 0x43, 0xb6, 0x75, 0x9c}
+	for _, track := range []byte{0x81, 0x82, 0x81, 0x82} {
+		data = append(data, 0xa3, 0x85, track, 0, 0, 0x80, 42)
+	}
+	path := filepath.Join(t.TempDir(), "audio-video.webm")
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	require.NoError(t, checkWebM(path, 2, 0, 0, true))
 }

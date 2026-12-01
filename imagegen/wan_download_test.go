@@ -39,7 +39,7 @@ func TestWanPackageResumesAndReusesExactLocalComponents(t *testing.T) {
 	}))
 	defer srv.Close()
 	for i := 0; i < 2; i++ {
-		paths, err := downloadWan(context.Background(), root, map[string]string{"text_encoder": ext}, components, srv.Client(), srv.URL, nil)
+		paths, err := downloadVideoPackage(context.Background(), root, WanI2VPackageID, map[string]string{"text_encoder": ext}, components, srv.Client(), srv.URL, nil)
 		require.NoError(t, err)
 		require.Equal(t, ext, paths["text_encoder"])
 		require.NoFileExists(t, filepath.Join(dir, "model.gguf"))

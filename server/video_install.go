@@ -2,7 +2,6 @@ package server
 
 import (
 	"errors"
-	"path/filepath"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/imagegen"
@@ -22,7 +21,19 @@ func (s *Server) videoInstallHandler(c *gin.Context) {
 		return
 	}
 	v := s.imageService()
-	p, err := v.loadVideoProfile("i2v")
+	mode, recipe, ok := videoSelection(c)
+	if !ok {
+		return
+	}
+	if recipe == "" && mode != "i2v" {
+		c.JSON(400, gin.H{"error": "the Wan download is for I2V"})
+		return
+	}
+	packageID := imagegen.WanI2VPackageID
+	if recipe != "" {
+		packageID = recipe
+	}
+	p, err := v.loadVideoRecipe(mode, recipe)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -30,7 +41,7 @@ func (s *Server) videoInstallHandler(c *gin.Context) {
 	v.mu.Lock()
 	cfg := cloneImageConfig(v.config)
 	v.mu.Unlock()
-	job, err := v.enqueue(&imageJob{Kind: "video_install", ModelID: imagegen.WanI2VPackageID, RequestID: req.RequestID, Fingerprint: imageFingerprint([]string{imagegen.WanI2VPackageID, req.RequestID}), Config: cfg, Profile: p.runtimeProfile("i2v")})
+	job, err := v.enqueue(&imageJob{Kind: "video_install", ModelID: packageID, RequestID: req.RequestID, Fingerprint: imageFingerprint([]string{packageID, req.RequestID}), Config: cfg, Profile: p.runtimeProfile(mode)})
 	if err != nil {
 		c.JSON(409, gin.H{"error": err.Error()})
 		return
@@ -38,35 +49,48 @@ func (s *Server) videoInstallHandler(c *gin.Context) {
 	v.writeJob(c, 202, job)
 }
 
-func (v *imageService) installWanVideo(job *imageJob) error {
+func (v *imageService) installVideoPackage(job *imageJob) error {
 	p := job.Profile.Profile
-	paths, err := imagegen.InstallWanI2V(job.ctx, job.Config.ModelsDir, map[string]string{
-		"diffusion": p.DiffusionModel, "text_encoder": p.TextEncoder, "vae": p.VAE, "vision_encoder": p.VisionEncoder, "wan_vocabulary": p.Tokenizer,
-	}, func(progress imagegen.DownloadProgress) { v.updateDownload(job, progress) })
+	report := func(progress imagegen.DownloadProgress) { v.updateDownload(job, progress) }
+	var paths map[string]string
+	var err error
+	if p.IsMiniMaxVideo() {
+		paths, err = imagegen.InstallMiniMaxVideo(job.ctx, job.Config.ModelsDir, p, report)
+	} else {
+		paths, err = imagegen.InstallWanI2V(job.ctx, job.Config.ModelsDir, map[string]string{
+			"diffusion": p.DiffusionModel, "text_encoder": p.TextEncoder, "vae": p.VAE, "vision_encoder": p.VisionEncoder, "wan_vocabulary": p.Tokenizer,
+		}, report)
+	}
 	if err != nil {
 		return err
 	}
-	return v.applyWanVideoPackage(job, paths)
+	return v.applyVideoPackage(job, paths)
 }
 
-func (v *imageService) applyWanVideoPackage(job *imageJob, paths map[string]string) error {
+func (v *imageService) applyVideoPackage(job *imageJob, paths map[string]string) error {
 	p := job.Profile.Profile
+	recipe := ""
+	if p.IsMiniMaxVideo() {
+		recipe = imagegen.MiniMaxVideoPackageID
+	}
 	v.videoProfileMu.Lock()
 	defer v.videoProfileMu.Unlock()
 	if err := job.ctx.Err(); err != nil {
 		return err
 	}
-	latest, err := v.loadVideoProfile("i2v")
+	latest, err := v.loadVideoRecipe("i2v", recipe)
 	if err != nil {
 		return err
 	}
-	if latest.Diffusion != p.DiffusionModel || latest.Encoder != p.TextEncoder || latest.VAE != p.VAE || latest.Vision != p.VisionEncoder || latest.Vocabulary != p.Tokenizer {
+	saved := latest.runtimeProfile("i2v").Profile
+	if saved.DiffusionModel != p.DiffusionModel || saved.TextEncoder != p.TextEncoder || saved.VisionEncoder != p.VisionEncoder || saved.Tokenizer != p.Tokenizer || saved.VAE != p.VAE || saved.AudioVAE != p.AudioVAE {
 		return errors.New("Pacote baixado. Os componentes do perfil foram editados durante o download. Clique em baixar novamente para aplicar os arquivos verificados.")
 	}
-	latest.Diffusion = paths["diffusion"]
-	latest.Encoder = paths["text_encoder"]
-	latest.VAE = paths["vae"]
-	latest.Vision = paths["vision_encoder"]
-	latest.Vocabulary = paths["wan_vocabulary"]
-	return writeImageJSON(filepath.Join(v.root, "video-i2v.json"), latest)
+	latest.Diffusion, latest.Encoder, latest.VAE = paths["diffusion"], paths["text_encoder"], paths["vae"]
+	if p.IsMiniMaxVideo() {
+		latest.AudioVAE = paths["audio_vae"]
+	} else {
+		latest.Vision, latest.Vocabulary = paths["vision_encoder"], paths["wan_vocabulary"]
+	}
+	return writeImageJSON(v.videoProfilePath("i2v", recipe), latest)
 }

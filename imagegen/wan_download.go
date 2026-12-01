@@ -61,10 +61,10 @@ func validateWanVocabulary(path string) error {
 }
 
 func InstallWanI2V(ctx context.Context, modelsDir string, configured map[string]string, progress func(DownloadProgress)) (map[string]string, error) {
-	return downloadWan(ctx, modelsDir, configured, wanComponents(), downloadClient, "https://huggingface.co", progress)
+	return downloadVideoPackage(ctx, modelsDir, WanI2VPackageID, configured, wanComponents(), downloadClient, "https://huggingface.co", progress)
 }
 
-func downloadWan(ctx context.Context, modelsDir string, configured map[string]string, components []Component, client *http.Client, base string, progress func(DownloadProgress)) (map[string]string, error) {
+func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, configured map[string]string, components []Component, client *http.Client, base string, progress func(DownloadProgress)) (map[string]string, error) {
 	if err := validateWritePath(modelsDir); err != nil {
 		return nil, err
 	}
@@ -74,7 +74,7 @@ func downloadWan(ctx context.Context, modelsDir string, configured map[string]st
 	case <-installSlot:
 	}
 	defer func() { installSlot <- struct{}{} }()
-	dir := filepath.Join(modelsDir, "videos", WanI2VPackageID)
+	dir := filepath.Join(modelsDir, "videos", packageID)
 	if err := validateWritePath(dir); err != nil {
 		return nil, err
 	}

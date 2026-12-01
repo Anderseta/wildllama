@@ -15,6 +15,10 @@ import (
 	"time"
 )
 
+func miniMaxVideoEncoder() Component {
+	return Component{Role: "text_encoder", Repo: "pottokao/MiniMax-H3-TextEncoder-16GB-abliterated-GGUF", Revision: "58964486de6d8954974b4b02aac8b8885666cc6e", Filename: "MiniMax-H3-TextEncoder-Qwen3VL-32B-abliterated-12.5G_vis.gguf", SHA256: "0fae39d7618ef442d87667bd63ca1989c415656f35f892505cb207050a338fe2", Size: 13698284224, Required: true}
+}
+
 func Recipes() []Recipe {
 	encoder := Component{Role: "text_encoder", Repo: "AtomicChat/Qwen-Image-2.1-Turbo-Uncensored-GGUF", Revision: "881a778e306c44920e42536def3e52c3a3ecc7cd", Filename: "Qwen-Image-2.1-Turbo-Uncensored-AD-Q4_K.gguf", SHA256: "8123f36d2b3e562deef164dffdae33bdb1d152797ad10bb630827eaa7bce795d", Size: 5287517120, Required: true}
 	vae := Component{Role: "vae", Repo: "Comfy-Org/Qwen-Image-2.1", Revision: "aacf31a6d48e707f352ecba714cee0680da3479b", Filename: "vae/qwen_image_2.1_vae_bf16.safetensors", SHA256: "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9", Size: 675509688, Required: true}
@@ -45,7 +49,7 @@ func Recipes() []Recipe {
 		Capabilities: []string{"generate", "edit"}, DefaultProfile: DefaultProfile(MiniMaxH3RecipeID),
 		Components: []Component{
 			{Role: "diffusion_model", Repo: "Abiray/MiniMax-H3-Image-GGUF", Revision: "fec7ec774db49d0c785bdc2174a488576b7396dd", Filename: "MiniMax-H3-Image-Pruned-Q5_K_M.gguf", SHA256: "f4e139d7aa5cd67727b6645a5b1c17d1c931f7289d46a3b1ea183d7a9b8ce44b", Size: 14077892224, Required: true},
-			{Role: "text_encoder", Repo: "pottokao/MiniMax-H3-TextEncoder-16GB-abliterated-GGUF", Revision: "58964486de6d8954974b4b02aac8b8885666cc6e", Filename: "MiniMax-H3-TextEncoder-Qwen3VL-32B-abliterated-12.5G_vis.gguf", SHA256: "0fae39d7618ef442d87667bd63ca1989c415656f35f892505cb207050a338fe2", Size: 13698284224, Required: true},
+			miniMaxVideoEncoder(),
 			{Role: "vae", Repo: "Comfy-Org/MiniMax-H3-Image", Revision: "0bb149f51e3156ed4b90dd45d5620346bfe1df8f", Filename: "vae/minimax_h3_image_vae_fp16.safetensors", SHA256: "d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af", Size: 1168505312, Required: true},
 		},
 	})

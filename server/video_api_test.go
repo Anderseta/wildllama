@@ -61,14 +61,14 @@ func TestWanPackageActivatesOnlyAfterSuccessAndPreservesEdits(t *testing.T) {
 	path := filepath.Join(s.root, "video-i2v.json")
 	require.NoError(t, writeImageJSON(path, p))
 	files := map[string]string{"diffusion": "wan.gguf", "text_encoder": "fp8.safetensors", "vae": "vae.safetensors", "vision_encoder": "clip.safetensors", "wan_vocabulary": "tokens.json"}
-	require.NoError(t, s.applyWanVideoPackage(job, files))
+	require.NoError(t, s.applyVideoPackage(job, files))
 	actual, err := s.loadVideoProfile("i2v")
 	require.NoError(t, err)
 	require.Equal(t, p.Steps, actual.Steps)
 	require.Equal(t, files["wan_vocabulary"], actual.Vocabulary)
 	actual.Encoder = "manual.gguf"
 	require.NoError(t, writeImageJSON(path, actual))
-	require.ErrorContains(t, s.applyWanVideoPackage(job, files), "editados")
+	require.ErrorContains(t, s.applyVideoPackage(job, files), "editados")
 	after, err := s.loadVideoProfile("i2v")
 	require.NoError(t, err)
 	require.Equal(t, actual, after)
@@ -244,4 +244,49 @@ func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	require.Equal(t, "cancelled", queued.Status)
 	require.Empty(t, service.queue)
 	require.Nil(t, queued.checkpoint)
+}
+
+func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	svc.transferStarted = true // inspect real enqueue without initiating downloads
+	recipe := imagegen.MiniMaxVideoPackageID
+	url := "/api/videos/config?mode=t2v&recipe=" + recipe
+	get := imageTestHTTP(router, "GET", url, nil, "")
+	require.Equal(t, 200, get.Code)
+	var result struct {
+		Profile    videoProfile
+		Components []imagegen.Component
+	}
+	require.NoError(t, json.Unmarshal(get.Body.Bytes(), &result))
+	require.Len(t, result.Components, 4)
+	p := result.Profile
+	require.Equal(t, recipe, p.Recipe)
+	require.Equal(t, 8, p.Steps)
+	require.Equal(t, 24, p.FPS)
+	p.Frames = 73
+	body, err := json.Marshal(p)
+	require.NoError(t, err)
+	require.Equal(t, 200, imageTestHTTP(router, "PUT", url, body, "application/json").Code)
+	require.Equal(t, 400, imageTestHTTP(router, "PUT", "/api/videos/config", body, "application/json").Code)
+	other, err := svc.loadVideoRecipe("i2v", recipe)
+	require.NoError(t, err)
+	require.Equal(t, p, other)
+	require.Equal(t, 202, imageTestHTTP(router, "POST", "/api/videos/install", []byte(`{"request_id":"wan-one"}`), "application/json").Code)
+	for _, mode := range []string{"t2v", "i2v"} {
+		res := imageTestHTTP(router, "POST", "/api/videos/install?mode="+mode+"&recipe="+recipe, []byte(`{"request_id":"h3-`+mode+`"}`), "application/json")
+		require.Equal(t, 202, res.Code, res.Body.String())
+	}
+	require.Len(t, svc.jobs, 2)
+	job := svc.jobs[1]
+	require.Equal(t, recipe, job.ModelID)
+	files := map[string]string{"diffusion": "h3.safetensors", "text_encoder": "shared.gguf", "vae": "video.safetensors", "audio_vae": "audio.safetensors"}
+	require.NoError(t, svc.applyVideoPackage(job, files))
+	installed, err := svc.loadVideoRecipe("i2v", recipe)
+	require.NoError(t, err)
+	require.Equal(t, files["audio_vae"], installed.AudioVAE)
+	require.Equal(t, 73, installed.Frames)
+	wan, err := svc.loadVideoProfile("i2v")
+	require.NoError(t, err)
+	require.Empty(t, wan.Diffusion)
+	require.ErrorContains(t, svc.applyVideoPackage(job, files), "editados")
 }
