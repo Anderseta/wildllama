@@ -39,8 +39,11 @@ func isGenerationProgressOnly(r api.ChatResponse) bool {
 }
 
 func writeGenerationProgressComment(w gin.ResponseWriter) error {
-	if _, err := io.WriteString(w, ": generation_progress\n\n"); err != nil {
+	const comment = ": generation_progress\n\n"
+	if n, err := io.WriteString(w, comment); err != nil {
 		return err
+	} else if n != len(comment) {
+		return io.ErrShortWrite
 	}
 	w.Flush()
 	return nil
@@ -126,8 +129,19 @@ func (w *eventFrameWriter) encode(dst io.Writer, event string, value any) error 
 // Encode supplies a complete JSON value with its trailing newline. Frame it
 // in one transport write while the encoder still owns the JSON buffer.
 type eventFrameWriter struct {
-	dst   io.Writer
-	event string
+	dst     io.Writer
+	event   string
+	scratch []byte
+}
+
+// A large tool result must not raise the memory floor for a long-lived stream.
+const maxRetainedEventFrame = 4 << 10
+
+func setEventStreamHeader(w gin.ResponseWriter) {
+	h := w.Header()
+	if h.Get("Content-Type") != "text/event-stream" {
+		h.Set("Content-Type", "text/event-stream")
+	}
 }
 
 func (w *eventFrameWriter) Write(payload []byte) (int, error) {
@@ -136,7 +150,13 @@ func (w *eventFrameWriter) Write(payload []byte) (int, error) {
 	if w.event != "" {
 		size += len("event: ") + len(w.event) + 1
 	}
-	frame := make([]byte, 0, size)
+	frame := w.scratch[:0]
+	if cap(frame) < size {
+		frame = make([]byte, 0, max(size, 256))
+		if size <= maxRetainedEventFrame {
+			w.scratch = frame
+		}
+	}
 	if w.event != "" {
 		frame = append(frame, "event: "...)
 		frame = append(frame, w.event...)
@@ -176,7 +196,7 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 	// chat chunk
 	if w.stream {
-		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+		setEventStreamHeader(w.ResponseWriter)
 
 		if isGenerationProgressOnly(chatResponse) {
 			if err := writeGenerationProgressComment(w.ResponseWriter); err != nil {
@@ -286,7 +306,7 @@ func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateRespons
 			c.Usage = &openai.Usage{}
 		}
 
-		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+		setEventStreamHeader(w.ResponseWriter)
 		if err := w.writeFrame("", c); err != nil {
 			return err
 		}
@@ -597,7 +617,7 @@ func (w *ResponsesWriter) writeEvent(eventType string, data any) error {
 func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	if w.stream {
 		if message, ok := streamErrorMessage(data); ok {
-			w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+			setEventStreamHeader(w.ResponseWriter)
 			for _, event := range w.converter.ResponseFailed(map[string]any{
 				"error": openai.ResponsesError{Code: "server_error", Message: message},
 			}) {
@@ -622,7 +642,7 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 
 func (w *ResponsesWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 	if w.stream {
-		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+		setEventStreamHeader(w.ResponseWriter)
 
 		if isGenerationProgressOnly(chatResponse) {
 			// SSE comments carry liveness without creating response events or
@@ -874,7 +894,7 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 	defer cancel()
 
 	if w.inner.stream {
-		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+		setEventStreamHeader(w.ResponseWriter)
 	}
 	final, calls, usage, err := w.runLoop(ctx, initial, call)
 	if err != nil {
@@ -1269,7 +1289,7 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 		}
 		return json.NewEncoder(w.ResponseWriter).Encode(openai.NewError(status, message))
 	}
-	w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+	setEventStreamHeader(w.ResponseWriter)
 	response := map[string]any{
 		"error": map[string]any{"code": errorCode, "message": message},
 		"usage": map[string]any{

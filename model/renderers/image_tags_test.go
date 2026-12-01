@@ -2,6 +2,25 @@ package renderers
 
 import "testing"
 
+func TestNumberImagePlaceholders(t *testing.T) {
+	for _, tt := range []struct {
+		content string
+		spaced  bool
+		want    string
+	}{
+		{"", true, "[img-9][img-10]"},
+		{"é[img]", true, "[img-10] é[img-9]"},
+		{"é[img]", false, "[img-10]é[img-9]"},
+		{"\u00a0[img]", true, "[img-10]\u00a0[img-9]"},
+		{"\xff[img]", true, "[img-10]\xff[img-9]"},
+		{"[img][img][img]", true, "[img-9][img-10][img]"},
+	} {
+		if got := NumberImagePlaceholders(tt.content, 9, 2, tt.spaced); got != tt.want {
+			t.Errorf("NumberImagePlaceholders(%q, 9, 2, %t) = %q, want %q", tt.content, tt.spaced, got, tt.want)
+		}
+	}
+}
+
 func TestRenderContentWithImageTags(t *testing.T) {
 	tests := []struct {
 		name        string

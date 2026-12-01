@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
@@ -55,23 +57,41 @@ func TestSchedulerPriorityBoundedBurstAndAging(t *testing.T) {
 func TestSchedulerPriorityBoundedCompatibleGrouping(t *testing.T) {
 	now := time.Now()
 	first := priorityFixture(t.Context(), "A", false, now)
-	queue := &pendingModelQueue{previous: first}
+	queue := &pendingModelQueue{previous: modelAffinity(first)}
 	oldest := priorityFixture(t.Context(), "B", false, now)
 	second := priorityFixture(t.Context(), "A", false, now)
 	third := priorityFixture(t.Context(), "A", false, now)
 	queue.requests = []*LlmRequest{oldest, second, third}
 	resident := &loadedRunnerSnapshot{byKey: map[string]*runnerRef{"A": {}}}
 	require.Same(t, second, queue.take(now, resident))
+	queue.previous = modelAffinity(second)
 	require.Same(t, oldest, queue.take(now, resident), "a resident model may not repeatedly overtake an older request")
+	queue.previous = modelAffinity(oldest)
 	require.Same(t, third, queue.take(now, resident))
 
 	changed := priorityFixture(t.Context(), "A", false, now)
 	changed.opts.NumCtx = 64
-	queue = &pendingModelQueue{previous: first, requests: []*LlmRequest{oldest, changed, second}}
+	queue = &pendingModelQueue{previous: modelAffinity(first), requests: []*LlmRequest{oldest, changed, second}}
 	require.Same(t, oldest, queue.take(now, resident), "a queued model configuration change fences later reuse")
-	queue = &pendingModelQueue{previous: first, requests: []*LlmRequest{oldest, second}}
+	queue = &pendingModelQueue{previous: modelAffinity(first), requests: []*LlmRequest{oldest, second}}
 	oldest.queuedAt = now.Add(-pendingAgingTime)
 	require.Same(t, oldest, queue.take(now, resident), "an aged request may not be bypassed for cache affinity")
+}
+
+func TestSchedulerAffinityReleasesPreviousModel(t *testing.T) {
+	now := time.Now()
+	queue := &pendingModelQueue{}
+	previous := func() weak.Pointer[Model] {
+		request := priorityFixture(t.Context(), "A", false, now)
+		request.model.AdapterPaths = []string{"adapter"}
+		queue.previous = modelAffinity(request)
+		return weak.Make(request.model)
+	}()
+	runtime.GC()
+	require.Nil(t, previous.Value(), "an idle queue must not retain the previous model")
+	next := priorityFixture(t.Context(), "A", false, now)
+	next.model.AdapterPaths = []string{"adapter"}
+	require.True(t, queue.previous.compatibleOptions(next))
 }
 
 func TestSchedulerGroupingNeverChangesMemoryDraftOrAdapterRequirements(t *testing.T) {
@@ -92,7 +112,8 @@ func TestSchedulerGroupingNeverChangesMemoryDraftOrAdapterRequirements(t *testin
 		t.Run(change.name, func(t *testing.T) {
 			next := priorityFixture(t.Context(), "A", false, now)
 			change.apply(next)
-			require.False(t, compatiblePendingModels(first, next))
+			affinity := modelAffinity(first)
+			require.False(t, affinity.compatibleOptions(next))
 		})
 	}
 }

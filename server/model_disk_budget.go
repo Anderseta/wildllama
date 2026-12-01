@@ -30,7 +30,7 @@ type modelDiskReservation struct {
 	lastCheck time.Time
 }
 
-var modelTransfersDisk = modelDiskBudget{active: map[*modelDiskReservation]bool{}, check: imagegen.CheckDiskSpace, filesystem: imagegen.DiskFilesystem}
+var modelTransfersDisk = &modelDiskBudget{active: map[*modelDiskReservation]bool{}, check: imagegen.CheckDiskSpace, filesystem: imagegen.DiskFilesystem}
 
 func (b *modelDiskBudget) reserve(ctx context.Context, path string, size int64) (*modelDiskReservation, error) {
 	mib := envconfig.MinFreeDiskMiB()

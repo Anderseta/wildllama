@@ -348,26 +348,61 @@ func readArrayString(f *File, n uint64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if f.maxArraySize >= 0 && size > f.maxArraySize {
-		for range size {
-			if err := skipString(f); err != nil {
+	keep := f.maxArraySize < 0 || size <= f.maxArraySize
+	var values []string
+	if keep {
+		values = make([]string, 0, min(size, 4096))
+	}
+
+	for left := size; left > 0; {
+		// Tokenizer vocabularies contain many short strings. Consume complete
+		// records from the existing buffer together, without reading ahead of
+		// the array. Boundary records use the normal length and EOF checks.
+		buf, _ := f.reader.Peek(f.reader.Buffered())
+		used := 0
+		for left > 0 && len(buf)-used >= 8 {
+			length := f.byteOrder.Uint64(buf[used : used+8])
+			start := used + 8
+			if length > MaxStringLength || length > uint64(len(buf)-start) {
+				break
+			}
+			end := start + int(length)
+			valueEnd := end
+			if f.Version == 1 {
+				if length == 0 || buf[end-1] != 0 {
+					break // let the scalar reader report the precise format error
+				}
+				valueEnd--
+			}
+			if keep {
+				values = append(values, string(buf[start:valueEnd]))
+			}
+			used = end
+			left--
+		}
+		if used > 0 {
+			// Peek returned all of these bytes, so Discard cannot refill or fail.
+			_ = f.reader.discard(used)
+		}
+		if left == 0 {
+			break
+		}
+		if keep {
+			value, err := readString(f)
+			if err != nil {
 				return nil, err
 			}
-		}
-		return skippedArray{size: size}, nil
-	}
-
-	s := make([]string, 0, min(size, 4096))
-	for range size {
-		e, err := readString(f)
-		if err != nil {
+			values = append(values, value)
+		} else if err := skipString(f); err != nil {
 			return nil, err
 		}
-
-		s = append(s, e)
+		left--
 	}
 
-	return s, nil
+	if !keep {
+		return skippedArray{size: size}, nil
+	}
+	return values, nil
 }
 
 func skipString(f *File) error {

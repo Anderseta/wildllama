@@ -97,7 +97,7 @@ func TestCreateBlobDiskPreflightRejectsBeforeWriting(t *testing.T) {
 	previous := modelTransfersDisk
 	t.Cleanup(func() { modelTransfersDisk = previous })
 	free := int64(0)
-	modelTransfersDisk = *testModelDiskBudget(&free)
+	modelTransfersDisk = testModelDiskBudget(&free)
 	payload := []byte("model-fixture")
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(payload))
 	server := &Server{}

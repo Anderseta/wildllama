@@ -338,8 +338,14 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 
 	fullPromptLimit := s.options.NumCtx - 1
-	if len(tokens) <= fullPromptLimit {
+	// An empty token array means a batch of zero prompts to llama-server.
+	if len(tokens) == 0 {
 		return prompt, nil
+	}
+	if len(tokens) <= fullPromptLimit {
+		// /tokenize above uses the same BOS and special-token rules as
+		// /completion. Pass those exact IDs to avoid a second tokenizer pass.
+		return tokens, nil
 	}
 
 	if !s.launch.config.ContextShift {
@@ -350,10 +356,10 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	if nKeep < 0 {
 		nKeep = len(tokens)
 	}
-	if s.tokenizerAddsBOS() {
+	nKeep = min(nKeep, fullPromptLimit)
+	if nKeep < fullPromptLimit && s.tokenizerAddsBOS() {
 		nKeep++
 	}
-	nKeep = min(nKeep, fullPromptLimit)
 
 	limit := contextShiftPromptLimit(s.options.NumCtx, nKeep)
 	discard := len(tokens) - limit
@@ -3223,6 +3229,27 @@ func isEmbeddingInputLimitError(errMsg string) bool {
 		strings.Contains(msg, "exceeds the available context")
 }
 
+type nativeTokenIDs []int
+
+func (ids *nativeTokenIDs) UnmarshalJSON(data []byte) error {
+	// The runner normally sends a compact array of decimal integers. Count it
+	// once so a long context doesn't repeatedly grow and copy the result.
+	if len(data) > 2 && data[0] == '[' {
+		comma := []byte(",")
+		values := make([]int, 0, 1+bytes.Count(data, comma))
+		for token := range bytes.SplitSeq(data[1:len(data)-1], comma) {
+			value, err := strconv.Atoi(string(token))
+			if err != nil {
+				return json.Unmarshal(data, (*[]int)(ids))
+			}
+			values = append(values, value)
+		}
+		*ids = values
+		return nil
+	}
+	return json.Unmarshal(data, (*[]int)(ids))
+}
+
 func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecial bool) ([]int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -3262,7 +3289,7 @@ func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecia
 	}
 
 	var result struct {
-		Tokens []int `json:"tokens"`
+		Tokens nativeTokenIDs `json:"tokens"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return nil, err

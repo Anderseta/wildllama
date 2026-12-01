@@ -355,6 +355,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 
 		if pending.ctx.Err() != nil {
 			slog.Debug("pending request cancelled or timed out, skipping scheduling")
+			queue.previous = pendingModelAffinity{}
 			continue
 		}
 		logutil.Trace("processing incoming request", "model", pending.model.ModelPath)
@@ -374,9 +375,12 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			s.loadedMu.Lock()
 			runner := s.loaded[pendingKey]
 			loadedCount := len(s.loaded)
-			runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(s.loaded))
-			for _, r := range s.loaded {
-				runnersSnapshot = append(runnersSnapshot, r)
+			var runnersSnapshot []ml.FilteredRunnerDiscovery
+			if runner == nil {
+				runnersSnapshot = make([]ml.FilteredRunnerDiscovery, 0, loadedCount)
+				for _, r := range s.loaded {
+					runnersSnapshot = append(runnersSnapshot, r)
+				}
 			}
 			s.loadedMu.Unlock()
 
@@ -493,6 +497,8 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				break pendingLoop
 			}
 		}
+		// Loading may have resolved automatic context, batch and mmap settings.
+		queue.previous = modelAffinity(pending)
 	}
 }
 

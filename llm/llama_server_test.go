@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -674,11 +675,43 @@ func TestLlamaServerCompletionContextShiftAllowsPromptWithHeadroom(t *testing.T)
 	if !tokenizeReq.AddSpecial {
 		t.Fatal("expected tokenize request to add special tokens")
 	}
-	if capturedReq.Prompt != prompt {
-		t.Fatalf("prompt = %q, want %q", capturedReq.Prompt, prompt)
+	want := []any{float64(0), float64(1), float64(2), float64(3), float64(4), float64(5), float64(6)}
+	if !reflect.DeepEqual(capturedReq.Prompt, want) {
+		t.Fatalf("completion prompt = %v, want the preflight token IDs %v", capturedReq.Prompt, want)
 	}
 	if capturedReq.NKeep != opts.NumKeep {
 		t.Fatalf("n_keep = %d, want %d", capturedReq.NKeep, opts.NumKeep)
+	}
+}
+
+func TestCompletionPreflightEmptyTokensAndMaximumKeep(t *testing.T) {
+	prompt := "this prompt exceeds eight bytes"
+	for _, tt := range []struct {
+		name   string
+		tokens string
+		want   any
+	}{
+		{"empty", "[]", prompt},
+		{"maximum keep with BOS", "[0,1,2,3,4,5,6,7,8]", []int{0, 1, 2, 3, 4, 5, 6}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"tokens":%s}`, tt.tokens)
+			}))
+			defer srv.Close()
+			runner := &llamaServerRunner{
+				port:     srv.Listener.Addr().(*net.TCPAddr).Port,
+				options:  api.Options{Runner: api.Runner{NumCtx: 8}},
+				metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "llama", "tokenizer.ggml.add_bos_token": true}),
+				launch:   llamaServerLaunchConfig{config: LlamaServerConfig{ContextShift: true}},
+			}
+			opts := api.DefaultOptions()
+			opts.NumKeep = math.MaxInt
+			got, err := runner.completionPromptForRequest(t.Context(), CompletionRequest{Prompt: prompt, Options: &opts, Truncate: true})
+			if err != nil || !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got (%v, %v), want (%v, nil)", got, err, tt.want)
+			}
+		})
 	}
 }
 
@@ -1697,6 +1730,55 @@ func TestQwenVLServerArgs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := qwenVLServerArgs(tt.arch); !slices.Equal(got, tt.want) {
 				t.Fatalf("qwenVLServerArgs(%q) = %v, want %v", tt.arch, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNativeTokenIDs(t *testing.T) {
+	for _, input := range []string{
+		"[]", "null", "[0,1,-7,75311]", " [ 1,\n2 ] ", "[null,3]",
+		fmt.Sprintf("[%d,%d]", math.MinInt, math.MaxInt),
+		"[9999999999999999999999999]", "[1.5]", "[2e3]", `["token"]`, "{}", "[1,]",
+	} {
+		t.Run(input, func(t *testing.T) {
+			var got nativeTokenIDs
+			var want []int
+			gotErr := json.Unmarshal([]byte(input), &got)
+			wantErr := json.Unmarshal([]byte(input), &want)
+			if (gotErr == nil) != (wantErr == nil) || gotErr == nil && !reflect.DeepEqual([]int(got), want) {
+				t.Fatalf("decoded %q as %v (%v), want %v (%v)", input, got, gotErr, want, wantErr)
+			}
+		})
+	}
+}
+
+func BenchmarkNativeTokenIDs(b *testing.B) {
+	for _, length := range []int{16, 32768} {
+		tokens := make([]int, length)
+		for i := range tokens {
+			tokens[i] = (i * 73) % 78111
+		}
+		data, err := json.Marshal(struct{ Tokens []int }{tokens})
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(strconv.Itoa(length)+"/stdlib", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var result struct{ Tokens []int }
+				if err := json.Unmarshal(data, &result); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(strconv.Itoa(length)+"/native", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var result struct{ Tokens nativeTokenIDs }
+				if err := json.Unmarshal(data, &result); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
@@ -4099,6 +4181,9 @@ func fakeRunningCmd() *exec.Cmd {
 // wraps the format rules behind the closing string, and content and metrics
 // pass through unchanged.
 func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
+	previousCache := schemaGrammars
+	schemaGrammars = newSchemaGrammarCache(schemaGrammarsSize, schemaGrammarsMaxBytes)
+	t.Cleanup(func() { schemaGrammars = previousCache })
 	schema := json.RawMessage(`{"type":"object"}`)
 	converted := "root ::= \"{\" space \"}\"\nspace ::= | \" \"\n"
 	sseLines := []string{

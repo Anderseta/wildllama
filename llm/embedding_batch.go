@@ -56,7 +56,7 @@ func (s *llamaServerRunner) TokenizeBatch(ctx context.Context, inputs []string) 
 		return nil, fmt.Errorf("tokenization batch must contain 1 to 64 strings")
 	}
 	var response struct {
-		Tokens [][]int `json:"tokens_batch"`
+		Tokens []nativeTokenIDs `json:"tokens_batch"`
 	}
 	if err := s.batchJSON(ctx, "/tokenize", map[string]any{"contents": inputs}, &response); err != nil {
 		return nil, err
@@ -64,7 +64,11 @@ func (s *llamaServerRunner) TokenizeBatch(ctx context.Context, inputs []string) 
 	if len(response.Tokens) != len(inputs) {
 		return nil, fmt.Errorf("invalid tokenization batch length")
 	}
-	return response.Tokens, nil
+	result := make([][]int, len(response.Tokens))
+	for i, tokens := range response.Tokens {
+		result[i] = tokens
+	}
+	return result, nil
 }
 
 func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string) ([][]float32, int, error) {

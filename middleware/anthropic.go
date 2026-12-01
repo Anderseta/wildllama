@@ -78,7 +78,7 @@ func (w *AnthropicWriter) writeResponse(data []byte) (int, error) {
 
 func (w *AnthropicWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 	if w.stream {
-		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+		setEventStreamHeader(w.ResponseWriter)
 
 		if isGenerationProgressOnly(chatResponse) {
 			// A ping is transport activity, not the beginning or end of a
@@ -591,7 +591,7 @@ func (w *WebSearchAnthropicWriter) callFollowUpChat(ctx context.Context, message
 }
 
 func (w *WebSearchAnthropicWriter) writePassthroughStreamChunk(chatResponse api.ChatResponse) error {
-	w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+	setEventStreamHeader(w.ResponseWriter)
 	events := w.inner.converter.Process(chatResponse)
 	for _, event := range events {
 		switch e := event.Data.(type) {

@@ -4,11 +4,72 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestStringArrayBufferBoundaries(t *testing.T) {
+	values := []string{"short", "", "á", "x", strings.Repeat("z", 99), "end"}
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		for _, version := range []uint32{1, 3} {
+			var data bytes.Buffer
+			for _, s := range values {
+				if version == 1 {
+					s += "\x00"
+				}
+				_ = binary.Write(&data, order, uint64(len(s)))
+				data.WriteString(s)
+			}
+			for _, limit := range []int{-1, 0} {
+				t.Run(fmt.Sprintf("%s/v%d/limit%d", order, version, limit), func(t *testing.T) {
+					newFile := func(b []byte) *File {
+						f := testFile(b)
+						f.reader = newBufferedReader(bytes.NewReader(b), 43)
+						f.Version, f.byteOrder, f.maxArraySize = version, order, limit
+						return f
+					}
+					f := newFile(append(slices.Clone(data.Bytes()), 0xff))
+					v, err := readArrayString(f, uint64(len(values)))
+					if err != nil || f.reader.offset != int64(data.Len()) {
+						t.Fatalf("offset %d, err %v", f.reader.offset, err)
+					}
+					if limit < 0 {
+						if !slices.Equal(v.([]string), values) {
+							t.Fatalf("values = %q", v)
+						}
+					} else if v != (skippedArray{size: len(values)}) {
+						t.Fatalf("skipped = %v", v)
+					}
+					// Check every truncation against the underlying single-string reader.
+					// In particular EOF during a size prefix differs from EOF in a body.
+					for cut := 0; cut < data.Len(); cut++ {
+						b := data.Bytes()[:cut]
+						f, scalar := newFile(b), newFile(b)
+						_, err := readArrayString(f, uint64(len(values)))
+						var want error
+						for range values {
+							if limit < 0 {
+								_, want = readString(scalar)
+							} else {
+								want = skipString(scalar)
+							}
+							if want != nil {
+								break
+							}
+						}
+						if want == nil || !errors.Is(err, want) || f.reader.offset != scalar.reader.offset {
+							t.Fatalf("cut %d: got %v at %d, want %v at %d", cut, err, f.reader.offset, want, scalar.reader.offset)
+						}
+					}
+				})
+			}
+		}
+	}
+}
 
 func TestBufferedMetadataAcrossBoundaries(t *testing.T) {
 	for _, order := range []binary.ByteOrder{binary.BigEndian, binary.LittleEndian} {

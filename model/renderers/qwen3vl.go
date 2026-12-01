@@ -18,25 +18,6 @@ func (r *Qwen3VLRenderer) LeadingBOS() string {
 	return ""
 }
 
-func (r *Qwen3VLRenderer) renderContent(content api.Message, imageOffset int) (string, int) {
-	if r.useImgTags {
-		return renderContentWithImageTags(content.Content, len(content.Images), imageOffset)
-	}
-
-	// This assumes all images are at the front of the message - same assumption as ollama/ollama/runner.go
-	var subSb strings.Builder
-	for range content.Images {
-		// TODO: (jmorganca): how to render this is different for different
-		// model backends, and so we should eventually parameterize this or
-		// only output a placeholder such as [img]
-		subSb.WriteString("<|vision_start|><|image_pad|><|vision_end|>")
-	}
-	// TODO: support videos
-
-	subSb.WriteString(content.Content)
-	return subSb.String(), imageOffset
-}
-
 func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
 	var sb strings.Builder
 
@@ -48,7 +29,8 @@ func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think
 	if len(tools) > 0 {
 		sb.WriteString(imStartTag + "system\n")
 		if len(messages) > 0 && messages[0].Role == "system" {
-			sb.WriteString(messages[0].Content + "\n\n")
+			sb.WriteString(messages[0].Content)
+			sb.WriteString("\n\n")
 		}
 		sb.WriteString("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>")
 		for _, tool := range tools {
@@ -59,53 +41,47 @@ func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think
 		}
 		sb.WriteString("\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n")
 	} else if len(messages) > 0 && messages[0].Role == "system" {
-		sb.WriteString("<|im_start|>system\n" + messages[0].Content + "<|im_end|>\n")
+		sb.WriteString("<|im_start|>system\n")
+		sb.WriteString(messages[0].Content)
+		sb.WriteString("<|im_end|>\n")
 	}
-	multiStepTool := true
 	lastQueryIndex := len(messages) - 1 // so this is the last user message
 
 	for i := len(messages) - 1; i >= 0; i-- {
 		message := messages[i]
-		if multiStepTool && message.Role == "user" {
+		if message.Role == "user" {
 			// Check if content starts with <tool_response> and ends with </tool_response>
-			content, _ := r.renderContent(message, 0)
+			content, _ := qwenVisionContent(message, 0, r.useImgTags)
 			if !(strings.HasPrefix(content, "<tool_response>") && strings.HasSuffix(content, "</tool_response>")) {
-				multiStepTool = false
 				lastQueryIndex = i
+				break
 			}
 		}
 	}
 
 	imageOffset := 0
 	for i, message := range messages {
-		content, nextImageOffset := r.renderContent(message, imageOffset)
+		content, nextImageOffset := qwenVisionContent(message, imageOffset, r.useImgTags)
 		imageOffset = nextImageOffset
 
 		lastMessage := i == len(messages)-1
 		prefill := lastMessage && message.Role == "assistant"
 
 		if message.Role == "user" || message.Role == "system" && i != 0 {
-			sb.WriteString("<|im_start|>" + message.Role + "\n" + content + "<|im_end|>\n")
+			sb.WriteString(imStartTag + message.Role + "\n")
+			sb.WriteString(content)
+			sb.WriteString(imEndTag + "\n")
 		} else if message.Role == "assistant" {
-			contentReasoning := ""
-
-			if isThinking {
-				if message.Thinking != "" {
-					contentReasoning = message.Thinking
-				}
-			}
-
-			if isThinking && i > lastQueryIndex {
-				if i == len(messages)-1 || contentReasoning != "" {
-					sb.WriteString("<|im_start|>" + message.Role + "\n<think>\n" + strings.Trim(contentReasoning, "\n")) // do we want to add a new line here?
-					if content != "" {
-						sb.WriteString("\n</think>\n\n" + strings.TrimLeft(content, "\n"))
-					}
-				} else {
-					sb.WriteString("<|im_start|>" + message.Role + "\n" + content)
+			sb.WriteString(imStartTag + "assistant\n")
+			if isThinking && i > lastQueryIndex && (lastMessage || message.Thinking != "") {
+				sb.WriteString("<think>\n")
+				sb.WriteString(strings.Trim(message.Thinking, "\n"))
+				if content != "" {
+					sb.WriteString("\n</think>\n\n")
+					sb.WriteString(strings.TrimLeft(content, "\n"))
 				}
 			} else {
-				sb.WriteString("<|im_start|>" + message.Role + "\n" + content)
+				sb.WriteString(content)
 			}
 
 			if len(message.ToolCalls) > 0 {
@@ -129,7 +105,9 @@ func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think
 			if i == 0 || messages[i-1].Role != "tool" {
 				sb.WriteString("<|im_start|>user")
 			}
-			sb.WriteString("\n<tool_response>\n" + content + "\n</tool_response>")
+			sb.WriteString("\n<tool_response>\n")
+			sb.WriteString(content)
+			sb.WriteString("\n</tool_response>")
 			if i == len(messages)-1 || messages[i+1].Role != "tool" {
 				sb.WriteString("<|im_end|>\n")
 			}

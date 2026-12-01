@@ -73,20 +73,21 @@ func (r *Qwen35Renderer) LeadingBOS() string {
 	return ""
 }
 
-func (r *Qwen35Renderer) renderContent(content api.Message, imageOffset int) (string, int) {
-	if r.useImgTags {
-		return renderContentWithImageTags(content.Content, len(content.Images), imageOffset)
+func qwenVisionContent(message api.Message, offset int, useImgTags bool) (string, int) {
+	if len(message.Images) == 0 {
+		return message.Content, offset
 	}
-
-	// This assumes all images are at the front of the message - same assumption as ollama/ollama/runner.go
-	var subSb strings.Builder
-	for range content.Images {
-		subSb.WriteString("<|vision_start|><|image_pad|><|vision_end|>")
+	if useImgTags {
+		return renderContentWithImageTags(message.Content, len(message.Images), offset)
 	}
-	// TODO: support videos
-
-	subSb.WriteString(content.Content)
-	return subSb.String(), imageOffset
+	const vision = "<|vision_start|><|image_pad|><|vision_end|>"
+	var content strings.Builder
+	content.Grow(len(message.Content) + len(vision)*len(message.Images))
+	for range message.Images {
+		content.WriteString(vision)
+	}
+	content.WriteString(message.Content)
+	return content.String(), offset
 }
 
 func splitQwen35ReasoningContent(content, messageThinking string, isThinking, extractTaggedReasoning bool) (reasoning string, remaining string) {
@@ -170,34 +171,24 @@ func NormalizeQwenInstructionMessages(messages []api.Message) ([]api.Message, er
 	return normalized, nil
 }
 
-func (r *Qwen35Renderer) validateMessages(messages []api.Message) error {
-	if r.variant != qwen35Renderer38 {
-		return nil
+func (r *Qwen35Renderer) lastQueryIndex(messages []api.Message) (int, error) {
+	if r.variant == qwen35Renderer38 && len(messages) == 0 {
+		return 0, fmt.Errorf("no messages provided")
 	}
-	if len(messages) == 0 {
-		return fmt.Errorf("no messages provided")
-	}
-	if messages[0].Role == "system" && len(messages[0].Images) > 0 {
-		return fmt.Errorf("system message cannot contain images")
-	}
-
-	foundUserQuery := false
-	for _, message := range messages {
-		if message.Role != "user" {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != "user" {
 			continue
 		}
-		content, _ := r.renderContent(message, 0)
+		content, _ := qwenVisionContent(messages[i], 0, r.useImgTags)
 		content = strings.TrimSpace(content)
 		if !(strings.HasPrefix(content, "<tool_response>") && strings.HasSuffix(content, "</tool_response>")) {
-			foundUserQuery = true
-			break
+			return i, nil
 		}
 	}
-	if !foundUserQuery {
-		return fmt.Errorf("no user query found in messages")
+	if r.variant == qwen35Renderer38 {
+		return 0, fmt.Errorf("no user query found in messages")
 	}
-
-	return nil
+	return len(messages) - 1, nil
 }
 
 func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
@@ -208,7 +199,8 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 			return "", err
 		}
 	}
-	if err := r.validateMessages(messages); err != nil {
+	lastQueryIndex, err := r.lastQueryIndex(messages)
+	if err != nil {
 		return "", err
 	}
 
@@ -241,7 +233,7 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 		}
 		sb.WriteString(qwen35ToolPostamble)
 		if len(messages) > 0 && messages[0].Role == "system" {
-			systemContent, _ := r.renderContent(messages[0], 0)
+			systemContent, _ := qwenVisionContent(messages[0], 0, r.useImgTags)
 			systemContent = strings.TrimSpace(systemContent)
 			if systemContent != "" {
 				sb.WriteString("\n\n")
@@ -250,7 +242,7 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 		}
 		sb.WriteString(imEndTag + "\n")
 	} else if len(messages) > 0 && messages[0].Role == "system" {
-		systemContent, _ := r.renderContent(messages[0], 0)
+		systemContent, _ := qwenVisionContent(messages[0], 0, r.useImgTags)
 		systemContent = strings.TrimSpace(systemContent)
 		if r.variant != qwen35Renderer38 || systemContent != "" || reasoningInstructions != "" {
 			sb.WriteString(imStartTag + "system\n")
@@ -260,30 +252,16 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 					sb.WriteString("\n\n")
 				}
 			}
-			sb.WriteString(systemContent + imEndTag + "\n")
+			sb.WriteString(systemContent)
+			sb.WriteString(imEndTag + "\n")
 		}
 	} else if reasoningInstructions != "" {
 		sb.WriteString(imStartTag + "system\n" + reasoningInstructions + imEndTag + "\n")
 	}
 
-	multiStepTool := true
-	lastQueryIndex := len(messages) - 1 // so this is the last user message
-
-	for i := len(messages) - 1; i >= 0; i-- {
-		message := messages[i]
-		if multiStepTool && message.Role == "user" {
-			content, _ := r.renderContent(message, 0)
-			content = strings.TrimSpace(content)
-			if !(strings.HasPrefix(content, "<tool_response>") && strings.HasSuffix(content, "</tool_response>")) {
-				multiStepTool = false
-				lastQueryIndex = i
-			}
-		}
-	}
-
 	imageOffset := 0
 	for i, message := range messages {
-		content, nextImageOffset := r.renderContent(message, imageOffset)
+		content, nextImageOffset := qwenVisionContent(message, imageOffset, r.useImgTags)
 		imageOffset = nextImageOffset
 		content = strings.TrimSpace(content)
 
@@ -294,7 +272,9 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 			if r.variant == qwen35Renderer38 && message.Role == "system" {
 				slog.Warn("non-leading system message", "renderer", "qwen3.8")
 			}
-			sb.WriteString(imStartTag + message.Role + "\n" + content + imEndTag + "\n")
+			sb.WriteString(imStartTag + message.Role + "\n")
+			sb.WriteString(content)
+			sb.WriteString(imEndTag + "\n")
 		} else if message.Role == "assistant" {
 			renderAssistantThinkBlock := r.alwaysRenderAssistantThinkBlock || (isThinking && i > lastQueryIndex)
 			contentReasoning, content := splitQwen35ReasoningContent(
@@ -304,11 +284,13 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 				r.variant != qwen35Renderer38,
 			)
 
+			sb.WriteString(imStartTag + "assistant\n")
 			if renderAssistantThinkBlock {
-				sb.WriteString(imStartTag + message.Role + "\n<think>\n" + contentReasoning + "\n</think>\n\n" + content)
-			} else {
-				sb.WriteString(imStartTag + message.Role + "\n" + content)
+				sb.WriteString("<think>\n")
+				sb.WriteString(contentReasoning)
+				sb.WriteString("\n</think>\n\n")
 			}
+			sb.WriteString(content)
 
 			if len(message.ToolCalls) > 0 {
 				for j, toolCall := range message.ToolCalls {
@@ -337,13 +319,17 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 			if i == 0 || messages[i-1].Role != "tool" {
 				sb.WriteString(imStartTag + "user")
 			}
-			sb.WriteString("\n<tool_response>\n" + content + "\n</tool_response>")
+			sb.WriteString("\n<tool_response>\n")
+			sb.WriteString(content)
+			sb.WriteString("\n</tool_response>")
 			if i == len(messages)-1 || messages[i+1].Role != "tool" {
 				sb.WriteString(imEndTag + "\n")
 			}
 		} else if r.variant == qwen35Renderer38 && message.Role != "system" {
 			slog.Warn("unexpected message role", "renderer", "qwen3.8", "role", message.Role)
-			sb.WriteString(imStartTag + message.Role + "\n" + content + imEndTag + "\n")
+			sb.WriteString(imStartTag + message.Role + "\n")
+			sb.WriteString(content)
+			sb.WriteString(imEndTag + "\n")
 		}
 
 		// prefill at the end

@@ -1,7 +1,7 @@
 package renderers
 
 import (
-	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -19,21 +19,58 @@ func renderContentWithImageTags(content string, imageCount int, imageOffset int)
 		return content, imageOffset + imageCount
 	}
 
-	var prefix strings.Builder
-	for i := range imageCount {
-		imgTag := fmt.Sprintf("[img-%d]", imageOffset+i)
-		if strings.Contains(content, "[img]") {
-			content = strings.Replace(content, "[img]", imgTag, 1)
-		} else {
-			prefix.WriteString(imgTag)
+	return NumberImagePlaceholders(content, imageOffset, imageCount, true), imageOffset + imageCount
+}
+
+// NumberImagePlaceholders replaces [img] in order and prepends tags for any
+// remaining images. Some templates separate these prefix tags from the text.
+func NumberImagePlaceholders(content string, firstID, count int, spaceAfterPrefix bool) string {
+	if count <= 0 {
+		return content
+	}
+	const marker = "[img]"
+	rest := content
+	placed := 0
+	for placed < count {
+		_, tail, found := strings.Cut(rest, marker)
+		if !found {
+			break
 		}
+		rest = tail
+		placed++
 	}
 
-	if prefix.Len() > 0 && content != "" {
-		if r, _ := utf8.DecodeRuneInString(content); r != utf8.RuneError && !unicode.IsSpace(r) {
-			prefix.WriteByte(' ')
+	var out strings.Builder
+	var digits [20]byte
+	tagSize := len("[img-]") + len(strconv.AppendInt(digits[:0], int64(firstID+count-1), 10))
+	size := len(content) - len(marker)*placed + tagSize*count
+	space := false
+	if placed < count && spaceAfterPrefix && content != "" {
+		r, _ := utf8.DecodeRuneInString(content)
+		space = r != utf8.RuneError && !unicode.IsSpace(r)
+		if space {
+			size++
 		}
 	}
-
-	return prefix.String() + content, imageOffset + imageCount
+	out.Grow(size)
+	writeTag := func(id int) {
+		out.WriteString("[img-")
+		out.Write(strconv.AppendInt(digits[:0], int64(id), 10))
+		out.WriteByte(']')
+	}
+	for i := placed; i < count; i++ {
+		writeTag(firstID + i)
+	}
+	if space {
+		out.WriteByte(' ')
+	}
+	rest = content
+	for i := 0; i < placed; i++ {
+		head, tail, _ := strings.Cut(rest, marker)
+		out.WriteString(head)
+		writeTag(firstID + i)
+		rest = tail
+	}
+	out.WriteString(rest)
+	return out.String()
 }

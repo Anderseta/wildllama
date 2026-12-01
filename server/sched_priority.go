@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"slices"
 	"time"
+
+	"github.com/ollama/ollama/api"
 )
 
 const (
@@ -19,7 +21,29 @@ type pendingModelQueue struct {
 	requests         []*LlmRequest
 	interactiveBurst int
 	groupedOvertakes int
-	previous         *LlmRequest
+	previous         pendingModelAffinity
+}
+
+// The queue may sleep indefinitely. Keep only the placement inputs needed to
+// group the next request, not the previous HTTP context, channels or model.
+type pendingModelAffinity struct {
+	key, runner, draftPath                              string
+	adapterPaths, projectorPaths, draftShardPaths       []string
+	options                                             api.Runner
+	numCtxAuto, numBatchAuto, useMMapAuto, contextShift bool
+}
+
+func modelAffinity(req *LlmRequest) pendingModelAffinity {
+	m := req.model
+	if m == nil {
+		return pendingModelAffinity{}
+	}
+	return pendingModelAffinity{
+		key: schedulerModelKey(m), runner: m.Runner, draftPath: m.DraftPath,
+		adapterPaths: m.AdapterPaths, projectorPaths: m.ProjectorPaths, draftShardPaths: m.DraftShardPaths,
+		options: req.opts.Runner, numCtxAuto: req.numCtxAuto, numBatchAuto: req.numBatchAuto,
+		useMMapAuto: req.useMMapAuto, contextShift: req.contextShift,
+	}
 }
 
 // Channel slots alone are insufficient once requests have entered the reorder
@@ -157,6 +181,9 @@ func (queue *pendingModelQueue) take(now time.Time, resident *loadedRunnerSnapsh
 		} else if interactive < 0 {
 			interactive = i
 		}
+		if background >= 0 && interactive >= 0 {
+			break
+		}
 	}
 	selected := interactive
 	if background >= 0 && (interactive < 0 || queue.interactiveBurst >= pendingInteractiveBurst || agedBackground && queue.interactiveBurst > 0) {
@@ -166,14 +193,14 @@ func (queue *pendingModelQueue) take(now time.Time, resident *loadedRunnerSnapsh
 	// At most one compatible request can pass the oldest same-priority item,
 	// only while the previous model is still resident and the oldest is fresh.
 	// A queued configuration change for that same model is an ordering fence.
-	if queue.previous != nil && queue.groupedOvertakes < pendingGroupingOvertakes && now.Sub(oldest.queuedAt) < pendingAgingTime && resident != nil && resident.byKey[schedulerModelKey(queue.previous.model)] != nil {
+	if queue.previous.key != "" && queue.groupedOvertakes < pendingGroupingOvertakes && now.Sub(oldest.queuedAt) < pendingAgingTime && resident != nil && resident.byKey[queue.previous.key] != nil {
 		for i := selected; i < len(queue.requests); i++ {
 			candidate := queue.requests[i]
 			if candidate.background != oldest.background {
 				continue
 			}
-			if schedulerModelKey(candidate.model) == schedulerModelKey(queue.previous.model) {
-				if compatiblePendingModels(queue.previous, candidate) {
+			if schedulerModelKey(candidate.model) == queue.previous.key {
+				if queue.previous.compatibleOptions(candidate) {
 					selected = i
 				}
 				break
@@ -194,15 +221,11 @@ func (queue *pendingModelQueue) take(now time.Time, resident *loadedRunnerSnapsh
 	} else {
 		queue.interactiveBurst = min(pendingInteractiveBurst, queue.interactiveBurst+1)
 	}
-	queue.previous = req
 	return req
 }
 
-func compatiblePendingModels(first, next *LlmRequest) bool {
-	if first.model == nil || next.model == nil || schedulerModelKey(first.model) != schedulerModelKey(next.model) {
-		return false
-	}
-	a, b := first.opts.Runner, next.opts.Runner
+func (first *pendingModelAffinity) compatibleOptions(next *LlmRequest) bool {
+	a, b := first.options, next.opts.Runner
 	if first.numCtxAuto && next.numCtxAuto {
 		b.NumCtx = a.NumCtx
 	}
@@ -217,10 +240,10 @@ func compatiblePendingModels(first, next *LlmRequest) bool {
 		b.NumGPU = -1
 	}
 	return first.contextShift == next.contextShift &&
-		first.model.Runner == next.model.Runner &&
+		first.runner == next.model.Runner &&
 		reflect.DeepEqual(a, b) &&
-		slices.Equal(first.model.AdapterPaths, next.model.AdapterPaths) &&
-		slices.Equal(first.model.ProjectorPaths, next.model.ProjectorPaths) &&
-		first.model.DraftPath == next.model.DraftPath &&
-		slices.Equal(first.model.DraftShardPaths, next.model.DraftShardPaths)
+		slices.Equal(first.adapterPaths, next.model.AdapterPaths) &&
+		slices.Equal(first.projectorPaths, next.model.ProjectorPaths) &&
+		first.draftPath == next.model.DraftPath &&
+		slices.Equal(first.draftShardPaths, next.model.DraftShardPaths)
 }

@@ -47,6 +47,23 @@ func TestEventFramePreservesWireAndReportsShortWrite(t *testing.T) {
 	}
 }
 
+func TestEventFrameScratchAcrossDifferentSizedWrites(t *testing.T) {
+	var writer eventFrameWriter
+	var out strings.Builder
+	for _, content := range []string{"short", strings.Repeat("x", 2*maxRetainedEventFrame), "end"} {
+		out.Reset()
+		if err := writer.encode(&out, "", content); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != "data: \""+content+"\"\n\n" {
+			t.Fatal("incorrect frame after resizing")
+		}
+		if cap(writer.scratch) == 0 || cap(writer.scratch) > maxRetainedEventFrame {
+			t.Fatalf("retained %d bytes", cap(writer.scratch))
+		}
+	}
+}
+
 func generationProgressProtocols() []generationProgressProtocol {
 	return []generationProgressProtocol{
 		{
