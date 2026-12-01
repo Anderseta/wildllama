@@ -4,8 +4,98 @@ import (
 	"bytes"
 	"encoding/base64"
 	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 )
+
+var numberedMediaTag = regexp.MustCompile(`\[img--?[0-9]+\]`)
+
+// Native markers are positional, while Go templates reference attachment IDs.
+// For example, a template can prepend [img-1] ahead of an explicit [img-0].
+func completionMediaPrompt(prompt, marker string, media []MediaData) (llamaServerMultimodalPrompt, error) {
+	result := llamaServerMultimodalPrompt{PromptString: prompt, MultimodalData: make([][]byte, len(media))}
+	for i, attachment := range media {
+		data, err := llamaServerMediaBytes(attachment.Data)
+		if err != nil {
+			return llamaServerMultimodalPrompt{}, err
+		}
+		result.MultimodalData[i] = data
+	}
+	if len(media) == 0 || !strings.Contains(prompt, "[img-") {
+		return result, nil
+	}
+	tag := func(id int) string { return "[img-" + strconv.Itoa(id) + "]" }
+	if len(media) == 1 {
+		result.PromptString = strings.Replace(prompt, tag(media[0].ID), marker, 1)
+		return result, nil
+	}
+
+	type binding struct {
+		offset, width int
+		data          []byte
+	}
+	slots := make([]binding, len(media))
+	pending := make(map[string][]int, len(media))
+	for i, attachment := range media {
+		slots[i] = binding{offset: len(prompt), data: result.MultimodalData[i]}
+		key := tag(attachment.ID)
+		pending[key] = append(pending[key], i)
+	}
+	size := len(prompt)
+	for start := 0; len(pending) > 0; {
+		match := numberedMediaTag.FindStringIndex(prompt[start:])
+		if match == nil {
+			break
+		}
+		offset, end := start+match[0], start+match[1]
+		start = end
+		key := prompt[offset:end]
+		if ids := pending[key]; len(ids) != 0 {
+			slots[ids[0]].offset, slots[ids[0]].width = offset, len(key)
+			size += len(marker) - len(key)
+			if len(ids) == 1 {
+				delete(pending, key)
+			} else {
+				pending[key] = ids[1:]
+			}
+		}
+	}
+
+	// Keep unnumbered native markers in arrival order, including mixed raw
+	// and rendered prompts. Extra payloads remain visible to runner validation.
+	native := 0
+	for i := range slots {
+		if slots[i].width == 0 {
+			if offset := strings.Index(prompt[native:], marker); offset >= 0 {
+				slots[i].offset = native + offset
+				native = slots[i].offset + len(marker)
+			} else {
+				break
+			}
+		}
+	}
+	slices.SortStableFunc(slots, func(a, b binding) int { return a.offset - b.offset })
+	var out strings.Builder
+	start := 0
+	for i, slot := range slots {
+		result.MultimodalData[i] = slot.data
+		if slot.width > 0 {
+			if start == 0 {
+				out.Grow(size)
+			}
+			out.WriteString(prompt[start:slot.offset])
+			out.WriteString(marker)
+			start = slot.offset + slot.width
+		}
+	}
+	if start > 0 {
+		out.WriteString(prompt[start:])
+		result.PromptString = out.String()
+	}
+	return result, nil
+}
 
 // Write the prefix and encoded image into the same string allocation.
 func imageDataURL(mime string, data []byte) string {

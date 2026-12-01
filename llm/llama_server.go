@@ -2095,21 +2095,11 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	// Convert media: replace Ollama's stable [img-N] markers with the per-process
 	// llama-server media marker and package the matching payloads as base64.
 	if len(req.Media) > 0 {
-		promptStr := lsReq.Prompt.(string)
-		mediaData := make([][]byte, 0, len(req.Media))
-		for _, media := range req.Media {
-			marker := fmt.Sprintf("[img-%d]", media.ID)
-			promptStr = strings.Replace(promptStr, marker, s.llamaServerMediaMarker(), 1)
-			data, err := llamaServerMediaBytes(media.Data)
-			if err != nil {
-				return err
-			}
-			mediaData = append(mediaData, data)
+		multimodal, err := completionMediaPrompt(lsReq.Prompt.(string), s.llamaServerMediaMarker(), req.Media)
+		if err != nil {
+			return err
 		}
-		lsReq.Prompt = llamaServerMultimodalPrompt{
-			PromptString:   promptStr,
-			MultimodalData: mediaData,
-		}
+		lsReq.Prompt = multimodal
 	}
 
 	buffer := &bytes.Buffer{}
@@ -3238,32 +3228,63 @@ func isEmbeddingInputLimitError(errMsg string) bool {
 type nativeTokenIDs []int
 
 func (ids *nativeTokenIDs) UnmarshalJSON(data []byte) error {
-	// The runner normally sends a compact array of decimal integers. Count it
-	// once so a long context doesn't repeatedly grow and copy the result.
-	end := len(data) - 1
-	if end > 1 && data[0] == '[' && data[end] == ']' {
-		values := make([]int, 0, 1+bytes.Count(data, []byte(",")))
-		for i := 1; i < end; {
-			start := i
-			value := 0
-			for i < end && data[i]-'0' < 10 {
-				value = value*10 + int(data[i]-'0')
-				i++
-			}
-			// Nine decimal digits fit on every supported architecture. Leave
-			// signed, oversized and non-compact values to encoding/json.
-			digits := i - start
-			if digits == 0 || digits > 9 || (digits > 1 && data[start] == '0') ||
-				(i < end && (data[i] != ',' || i+1 == end)) {
-				return json.Unmarshal(data, (*[]int)(ids))
-			}
-			values = append(values, value)
-			i++
-		}
+	if values, ok := compactTokenIDs(data); ok {
 		*ids = values
 		return nil
 	}
 	return json.Unmarshal(data, (*[]int)(ids))
+}
+
+func compactTokenIDs(data []byte) ([]int, bool) {
+	// The runner normally sends a compact array of decimal integers. Count it
+	// once so a long context doesn't repeatedly grow and copy the result.
+	end := len(data) - 1
+	if end <= 1 || data[0] != '[' || data[end] != ']' || data[1]-'0' >= 10 {
+		return nil, false
+	}
+	n := 1 + bytes.Count(data, []byte(","))
+	if n > end/2 { // Each ID needs at least one digit between separators.
+		return nil, false
+	}
+	values := make([]int, 0, n)
+	for i := 1; i < end; {
+		start := i
+		value := 0
+		for i < end && data[i]-'0' < 10 {
+			value = value*10 + int(data[i]-'0')
+			i++
+		}
+		// Nine decimal digits fit on every supported architecture. Leave
+		// signed, oversized and non-compact values to encoding/json.
+		digits := i - start
+		if digits == 0 || digits > 9 || (digits > 1 && data[start] == '0') ||
+			(i < end && (data[i] != ',' || i+1 == end)) {
+			return nil, false
+		}
+		values = append(values, value)
+		i++
+	}
+	return values, true
+}
+
+func decodeTokenizeResponse(body []byte) ([]int, error) {
+	// A successful /tokenize reply normally contains just this one field.
+	// The compact reader validates every byte in the array itself. Avoid
+	// scanning a long context twice inside the enclosing JSON decoder.
+	const prefix = `{"tokens":`
+	trimmed := bytes.Trim(body, " \r\n\t")
+	if bytes.HasPrefix(trimmed, []byte(prefix)) && trimmed[len(trimmed)-1] == '}' {
+		if values, ok := compactTokenIDs(trimmed[len(prefix) : len(trimmed)-1]); ok {
+			return values, nil
+		}
+	}
+	var result struct {
+		Tokens nativeTokenIDs `json:"tokens"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, err
+	}
+	return result.Tokens, nil
 }
 
 func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecial bool) ([]int, error) {
@@ -3304,14 +3325,7 @@ func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecia
 		return nil, fmt.Errorf("tokenize error: %s", body)
 	}
 
-	var result struct {
-		Tokens nativeTokenIDs `json:"tokens"`
-	}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, err
-	}
-
-	return result.Tokens, nil
+	return decodeTokenizeResponse(body)
 }
 
 // Tokenize calls llama-server's /tokenize endpoint.

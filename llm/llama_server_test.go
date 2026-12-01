@@ -927,9 +927,9 @@ func TestLlamaServerCompletionWithMediaUsesRunnerMarker(t *testing.T) {
 
 	opts := api.DefaultOptions()
 	err := runner.Completion(t.Context(), CompletionRequest{
-		Prompt:  "look [img-7] now",
+		Prompt:  "[img-8] look [img-7] now",
 		Options: &opts,
-		Media:   []MediaData{NewMediaData(7, []byte("media-bytes"))},
+		Media:   []MediaData{NewMediaData(7, []byte("media-bytes")), NewMediaData(8, []byte("second"))},
 	}, func(cr CompletionResponse) {})
 	if err != nil {
 		t.Fatalf("Completion error: %v", err)
@@ -939,18 +939,64 @@ func TestLlamaServerCompletionWithMediaUsesRunnerMarker(t *testing.T) {
 	if !ok {
 		t.Fatalf("prompt = %T, want multimodal prompt object", capturedReq.Prompt)
 	}
-	if got, want := promptObj["prompt_string"], "look "+mediaMarker+" now"; got != want {
+	if got, want := promptObj["prompt_string"], mediaMarker+" look "+mediaMarker+" now"; got != want {
 		t.Fatalf("prompt_string = %q, want %q", got, want)
 	}
 	data, ok := promptObj["multimodal_data"].([]any)
 	if !ok {
 		t.Fatalf("multimodal_data = %T, want array", promptObj["multimodal_data"])
 	}
-	if len(data) != 1 {
-		t.Fatalf("multimodal_data len = %d, want 1", len(data))
+	want := []any{base64.StdEncoding.EncodeToString([]byte("second")), base64.StdEncoding.EncodeToString([]byte("media-bytes"))}
+	if !slices.Equal(data, want) {
+		t.Fatalf("multimodal_data = %v, want %v", data, want)
 	}
-	if got, want := data[0], base64.StdEncoding.EncodeToString([]byte("media-bytes")); got != want {
-		t.Fatalf("multimodal_data[0] = %q, want %q", got, want)
+}
+
+func TestCompletionMediaBindings(t *testing.T) {
+	const m = "<__media__>"
+	for _, tt := range []struct {
+		name, prompt, wantPrompt, wantBlobs string
+		ids                                 []int
+	}{
+		{"native", m + m, m + m, "ab", []int{0, 1}},
+		{"mixed", m + "[img-2]" + m + "[img-0]", m + m + m + m, "bcda", []int{0, 1, 2, 3}},
+		{"surplus payload", "[img-2]", m, "cab", []int{0, 1, 2}},
+		{"duplicate IDs", "[img-7][img-2][img-7][img-7]", m + m + m + "[img-7]", "acb", []int{7, 7, 2}},
+		{"literal tags", "[img-01][img-x][img-1][img-0][img-1]", "[img-01][img-x]" + m + m + "[img-1]", "ba", []int{0, 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			media := make([]MediaData, len(tt.ids))
+			for i, id := range tt.ids {
+				media[i] = MediaData{ID: id, Data: []byte{byte('a' + i)}}
+			}
+			got, err := completionMediaPrompt(tt.prompt, m, media)
+			if blobs := string(bytes.Join(got.MultimodalData, nil)); err != nil || got.PromptString != tt.wantPrompt || blobs != tt.wantBlobs {
+				t.Fatalf("prompt=%q, blobs=%q, err=%v, want %q, %q", got.PromptString, blobs, err, tt.wantPrompt, tt.wantBlobs)
+			}
+		})
+	}
+}
+
+func BenchmarkCompletionMediaPrompt(b *testing.B) {
+	const marker = "<__ollama_media_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__>"
+	for _, attachments := range []int{1, 8, 24} {
+		b.Run(strconv.Itoa(attachments), func(b *testing.B) {
+			media := make([]MediaData, attachments)
+			var input strings.Builder
+			for i := range media {
+				media[i] = MediaData{ID: i, Data: []byte("image")}
+				input.WriteString(strings.Repeat("x", (128<<10)/attachments))
+				fmt.Fprintf(&input, "[img-%d]", i)
+			}
+			prompt := input.String()
+			b.ReportAllocs()
+			for b.Loop() {
+				_, err := completionMediaPrompt(prompt, marker, media)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
@@ -1760,7 +1806,9 @@ func BenchmarkNativeTokenIDs(b *testing.B) {
 		for i := range tokens {
 			tokens[i] = (i * 73) % 78111
 		}
-		data, err := json.Marshal(struct{ Tokens []int }{tokens})
+		data, err := json.Marshal(struct {
+			Tokens []int `json:"tokens"`
+		}{tokens})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -1782,6 +1830,33 @@ func BenchmarkNativeTokenIDs(b *testing.B) {
 				}
 			}
 		})
+		b.Run(strconv.Itoa(length)+"/reply", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := decodeTokenizeResponse(data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestDecodeTokenizeResponse(t *testing.T) {
+	for _, input := range []string{
+		`{"tokens":[12,3,4]}`, "\t{\"tokens\":[23]}\r\n", `{"unused":3,"tokens":[7]}`,
+		`{"tokens":[1],"tokens":[2]}`, `{"tokens":[1],"other":[2]}`, `{"t\u006fkens":[5]}`,
+		`{"Tokens":[1, 2]}`, `{"tokens":[]}`, `{"tokens":null}`, "{}", "",
+		`{"tokens":[1000000000,-5]}`, `{"tokens":[1,]}`, `{"tokens":[1],"tokens":[]]`,
+		`{"tokens":[0,1.5]}`, `{"tokens":[01]}`, `{"tokens":[1]}{}`, "\u00a0{\"tokens\":[1]}",
+	} {
+		var want struct {
+			Tokens []int `json:"tokens"`
+		}
+		wantErr := json.Unmarshal([]byte(input), &want)
+		got, err := decodeTokenizeResponse([]byte(input))
+		if (err == nil) != (wantErr == nil) || (err == nil && !reflect.DeepEqual(got, want.Tokens)) {
+			t.Errorf("%q returned %v (%v), want %v (%v)", input, got, err, want.Tokens, wantErr)
+		}
 	}
 }
 
