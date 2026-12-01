@@ -345,6 +345,81 @@ func TestManifestStoreLockKeepsManifestBlobDuringConcurrentPrune(t *testing.T) {
 	}
 }
 
+func TestPruneRetainsWeightsWhenAnotherManifestIsDamaged(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	layer, err := NewLayer(strings.NewReader("shared weights"), "application/vnd.ollama.image.model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := model.ParseName("damaged")
+	if err := WriteManifest(name, Layer{}, []Layer{layer}); err != nil {
+		t.Fatal(err)
+	}
+	// This named document is still present, but its references cannot be read.
+	path, err := V2PathForName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := RemoveUnreferencedBlobs(layer.Digest)
+	if len(removed) != 0 || err == nil {
+		t.Fatalf("prune on incomplete catalog removed %v, error %v", removed, err)
+	}
+	blob, err := BlobsPath(layer.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(blob); err != nil || string(data) != "shared weights" {
+		t.Fatalf("lost layer: %q %v", data, err)
+	}
+}
+
+func BenchmarkManifestLayerReferences(b *testing.B) {
+	b.Setenv("OLLAMA_MODELS", b.TempDir())
+	m := Manifest{SchemaVersion: 2, MediaType: MediaTypeManifest}
+	for i := range 256 {
+		m.Layers = append(m.Layers, Layer{Digest: fmt.Sprintf("sha256:%064x", i), Size: 4})
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got, err := referencedBlobDigestsForData("", data); err != nil || len(got) != len(m.Layers) {
+			b.Fatalf("references: %d, %v", len(got), err)
+		}
+	}
+}
+
+func TestStoreWithLiteralBracketsKeepsNamedLayers(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", filepath.Join(t.TempDir(), "models [local]"))
+	layer, err := NewLayer(strings.NewReader("named weights"), "application/vnd.ollama.image.model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := model.ParseName("named")
+	if err := WriteManifest(name, Layer{}, []Layer{layer}); err != nil {
+		t.Fatal(err)
+	}
+	models, err := Manifests(false)
+	if err != nil || len(models) != 1 {
+		t.Errorf("expected one named model in literal directory, got %v, error %v", models, err)
+	}
+	if removed, err := RemoveUnreferencedBlobs(layer.Digest); err != nil || len(removed) != 0 {
+		t.Fatalf("pruning named layer: removed %v, error %v", removed, err)
+	}
+	prefix := strings.TrimPrefix(layer.Digest, "sha256:")[:16]
+	if digest, found, err := ResolveDigestReference(prefix); err != nil || !found || digest != layer.Digest {
+		t.Fatalf("lookup by prefix: %q %v %v", digest, found, err)
+	}
+}
+
 func TestWriteManifestBlobDoesNotRemoveDestinationOnRenameFailure(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 

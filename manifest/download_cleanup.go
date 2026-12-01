@@ -3,7 +3,6 @@ package manifest
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -67,26 +66,9 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 		}
 	}
 	pin.Digests = digests
-	retained, err := downloadPinnedBlobsLocked(name)
+	retained, err := retainedBlobDigestsLocked(name)
 	if err != nil {
 		return result, err
-	}
-	refs, err := namedManifestRefs(true, nil)
-	if err != nil {
-		return result, err
-	}
-	for _, ref := range refs {
-		data, _, digest, err := readVerifiedManifestLocked(ref.path, ref.root)
-		if err != nil {
-			return result, fmt.Errorf("cannot verify installed models: %w", err)
-		}
-		digests, err := referencedBlobDigestsForData(digest, data)
-		if err != nil {
-			return result, err
-		}
-		for _, digest := range digests {
-			retained[digest] = struct{}{}
-		}
 	}
 	type candidate struct {
 		path  string
@@ -94,28 +76,34 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 	}
 	files := map[string][]candidate{}
 	for _, digest := range pin.Digests {
-		if _, exists := files[digest]; exists {
-			continue
-		}
 		if _, used := retained[digest]; used {
 			result.RetainedBlobs++
 			continue
 		}
-		blob, err := BlobsPath(digest)
-		if err != nil {
-			return result, err
-		}
-		parts, err := filepath.Glob(blob + "-partial-*")
-		if err != nil {
-			return result, err
-		}
-		paths := append([]string{blob, blob + "-partial"}, parts...)
 		files[digest] = nil
-		for _, path := range paths {
-			if path != blob && !downloadPartSuffix.MatchString(strings.TrimPrefix(path, blob)) {
+	}
+	// Look up artifacts for all unshared shards in one directory pass.
+	// The store path is literal and filenames must match the pin exactly.
+	if len(files) > 0 {
+		root, err := BlobsPath("")
+		if err != nil {
+			return result, err
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return result, err
+		}
+		for _, entry := range entries {
+			base, _, hasSuffix := strings.Cut(entry.Name(), "-partial")
+			hex, ok := strings.CutPrefix(base, "sha256-")
+			digest := "sha256:" + hex
+			if _, owned := files[digest]; !ok || !owned {
 				continue
 			}
-			info, err := os.Lstat(path)
+			if hasSuffix && !downloadPartSuffix.MatchString(entry.Name()[len(base):]) {
+				continue
+			}
+			info, err := entry.Info()
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
@@ -125,7 +113,7 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 			if !info.Mode().IsRegular() {
 				return result, errors.New("download artifact is not a regular file")
 			}
-			files[digest] = append(files[digest], candidate{path, info.Size()})
+			files[digest] = append(files[digest], candidate{filepath.Join(root, entry.Name()), info.Size()})
 		}
 	}
 	for digest, candidates := range files {

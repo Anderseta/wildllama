@@ -374,15 +374,15 @@ func resolveBlobDigestPrefix(prefix string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	matches, err := filepath.Glob(filepath.Join(root, "sha256-"+prefix+"*"))
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return "", err
 	}
 
 	var digest string
-	for _, match := range matches {
-		base := filepath.Base(match)
-		if !blobFilenamePattern.MatchString(base) {
+	for _, entry := range entries {
+		base := entry.Name()
+		if !strings.HasPrefix(base, "sha256-"+prefix) || !blobFilenamePattern.MatchString(base) {
 			continue
 		}
 		if digest != "" {

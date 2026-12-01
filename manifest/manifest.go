@@ -53,6 +53,7 @@ type Manifest struct {
 	fi             os.FileInfo
 	digest         string
 	selectedDigest string
+	selectedRunner string
 	name           model.Name
 	parsedConfig   *model.ConfigV2
 }
@@ -196,6 +197,15 @@ func (m *Manifest) SelectedDigest() string {
 	}
 
 	return m.digest
+}
+
+// SelectedRunner reports the runner advertised by the selected list entry.
+// Several entries can use the same child blob with different runners.
+func (m *Manifest) SelectedRunner() string {
+	if m.selectedRunner != "" {
+		return m.selectedRunner
+	}
+	return m.Runner
 }
 
 func (m *Manifest) BlobDigest() string {
@@ -437,27 +447,25 @@ func ReferencedBlobDigestsForName(n model.Name) ([]string, error) {
 
 // retainedBlobDigestsLocked returns the complete set of blob digests reachable from
 // all named manifest objects in the local store.
-func retainedBlobDigestsLocked() (map[string]struct{}, error) {
-	refs, err := namedManifestRefs(true, nil)
+func retainedBlobDigestsLocked(excludePin ...model.Name) (map[string]struct{}, error) {
+	refs, err := namedManifestRefs(false, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	retained, err := downloadPinnedBlobsLocked()
+	retained, err := downloadPinnedBlobsLocked(excludePin...)
 	if err != nil {
 		return nil, err
 	}
 	for n, ref := range refs {
 		data, _, digest, err := readVerifiedManifestLocked(ref.path, ref.root)
 		if err != nil {
-			slog.Warn("bad manifest", "name", n, "error", err)
-			continue
+			return nil, fmt.Errorf("cannot verify references for %s: %w", n, err)
 		}
 
 		digests, err := referencedBlobDigestsForData(digest, data)
 		if err != nil {
-			slog.Warn("bad manifest", "name", n, "error", err)
-			continue
+			return nil, fmt.Errorf("cannot verify references for %s: %w", n, err)
 		}
 
 		for _, digest := range digests {
@@ -614,6 +622,9 @@ func RemoveUnreferencedBlobs(candidates ...string) ([]string, error) {
 }
 
 func removeUnreferencedBlobs(candidates ...string) ([]string, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
 	inUse, err := retainedBlobDigestsLocked()
 	if err != nil {
 		return nil, err
@@ -797,6 +808,7 @@ func selectManifestWithPreferences(manifests []Manifest, preferences []string) (
 			return nil, err
 		}
 		if ok {
+			resolved.selectedRunner = child.Runner
 			return resolved, nil
 		}
 	}
@@ -1022,7 +1034,7 @@ func parseManifestBlobIfExists(digest string) (*Manifest, bool, error) {
 }
 
 func canonicalBlobDigest(digest string) (string, error) {
-	if _, err := BlobsPath(digest); err != nil {
+	if err := ValidateDigest(digest); err != nil {
 		return "", err
 	}
 
@@ -1575,8 +1587,7 @@ func MigrateManifestLinks() (int, error) {
 		return 0, err
 	}
 
-	// TODO(mxyng): use something less brittle
-	matches, err := filepath.Glob(filepath.Join(manifests, "*", "*", "*", "*"))
+	matches, err := manifestPaths(manifests, nil, false)
 	if err != nil {
 		return 0, err
 	}
@@ -1788,33 +1799,51 @@ func namedManifestRefs(continueOnError bool, target *model.Name) (map[model.Name
 	return refs, nil
 }
 
-// A single-model lookup needs the stored spelling even on a case-insensitive
-// filesystem. Walk only matching components, taking public host aliases and
-// the on-disk host:port encoding into account. As in Glob, directory read
-// errors do not produce matches. Each final match is verified by the caller.
-func manifestPaths(root string, target *model.Name) ([]string, error) {
-	if target == nil {
-		return filepath.Glob(filepath.Join(root, "*", "*", "*", "*"))
-	}
-	if !target.IsValid() {
-		return nil, nil
+// Enumerate literal paths: the store directory itself may contain brackets.
+// Single-name lookups keep the stored spelling, including public host aliases.
+func manifestPaths(root string, target *model.Name, continueOnError bool) ([]string, error) {
+	var parts [4]string
+	if target != nil {
+		if !target.IsValid() {
+			return nil, nil
+		}
+		parts = [4]string{target.Host, target.Namespace, target.Model, target.Tag}
 	}
 	paths := []string{root}
-	for depth, want := range [...]string{target.Host, target.Namespace, target.Model, target.Tag} {
+	for depth, want := range parts {
 		var next []string
 		for _, path := range paths {
-			entries, _ := os.ReadDir(path)
+			entries, err := os.ReadDir(path)
+			if err != nil && !continueOnError {
+				return nil, err
+			}
 			for _, e := range entries {
-				part := e.Name()
-				if depth == 0 {
-					part = decodeV2ManifestHost(part)
-					if isDefaultPublicHost(part) && isDefaultPublicHost(want) {
-						part = want
+				if target != nil {
+					part := e.Name()
+					if depth == 0 {
+						part = decodeV2ManifestHost(part)
+						if isDefaultPublicHost(part) && isDefaultPublicHost(want) {
+							part = want
+						}
+					}
+					if !strings.EqualFold(part, want) {
+						continue
 					}
 				}
-				if strings.EqualFold(part, want) {
-					next = append(next, filepath.Join(path, e.Name()))
+				child := filepath.Join(path, e.Name())
+				if depth < len(parts)-1 && !e.IsDir() {
+					if e.Type()&os.ModeSymlink == 0 {
+						continue
+					}
+					info, err := os.Stat(child)
+					if err != nil && !continueOnError && !os.IsNotExist(err) {
+						return nil, err
+					}
+					if err != nil || !info.IsDir() {
+						continue
+					}
 				}
+				next = append(next, child)
 			}
 		}
 		paths = next
@@ -1823,7 +1852,7 @@ func manifestPaths(root string, target *model.Name) ([]string, error) {
 }
 
 func collectManifestRefs(refs map[model.Name]namedManifestRef, root string, continueOnError bool, target *model.Name) error {
-	matches, err := manifestPaths(root, target)
+	matches, err := manifestPaths(root, target, continueOnError)
 	if err != nil {
 		return err
 	}

@@ -11,7 +11,7 @@ import (
 )
 
 func TestDiscardDownloadKeepsInstalledAndOtherPendingWeights(t *testing.T) {
-	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_MODELS", filepath.Join(t.TempDir(), "models [local]"))
 	layer := func(value string) Layer {
 		t.Helper()
 		l, err := NewLayer(strings.NewReader(value), MediaTypeImageModel)

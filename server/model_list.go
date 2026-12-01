@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -37,111 +36,21 @@ func listModels(ctx context.Context) ([]api.ListModelResponse, error) {
 			continue
 		}
 
-		rows, err := describeModelRows(name, mf)
+		row, err := describeModelRow(name, mf)
 		if err != nil {
 			slog.Warn("failed to describe model", "model", name.String(), "error", err)
 			continue
 		}
-		models = append(models, rows...)
+		models = append(models, row)
 	}
 
 	sortListModelResponses(models)
 	return models, nil
 }
 
-// describeModelRows describes one named manifest for /api/tags. A manifest
-// list describes its selected child, keyed by the child digest and
-// carrying the parent's modification time; every other manifest describes
-// itself.
-func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelResponse, error) {
-	// Manifests already verified and parsed this file. Only a list has a
-	// separate child digest and needs its parent's reference annotations.
-	if mf.SelectedDigest() == mf.Digest() {
-		return describeSingleModelRow(name, mf)
-	}
-	parent, modified, ok, err := readManifestList(name)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		// The named manifest changed after enumeration.
-		return describeSingleModelRow(name, mf)
-	}
-
-	rows := make([]api.ListModelResponse, 0, len(parent.Manifests))
-	for _, child := range parent.Manifests {
-		digest, err := manifest.ChildManifestDigest(child)
-		if err != nil {
-			return nil, err
-		}
-		if !manifest.SameDigest(digest, mf.SelectedDigest()) {
-			continue
-		}
-		resolved, ok, err := resolveLocalShowManifestChild(child)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-
-		runner, err := normalizeRunner(child.Runner)
-		if err != nil {
-			return nil, err
-		}
-
-		m, err := GetModelForRunner(name.String(), child.Runner)
-		if err != nil {
-			slog.Warn("could not load model to describe it", "model", name.String(), "runner", child.Runner, "error", err)
-			m = nil
-		}
-
-		cfg, err := readModelListConfig(resolved)
-		if err != nil {
-			return nil, err
-		}
-		row := describeModelFromManifest(name, resolved, runner, m, cfg)
-		row.Digest = strings.TrimPrefix(digest, "sha256:")
-		row.Size = resolved.Size()
-		if !modified.IsZero() {
-			row.ModifiedAt = modified
-		}
-		rows = append(rows, row)
-	}
-
-	return rows, nil
-}
-
-// readManifestList returns the named manifest parsed as a manifest list along
-// with its modification time. It reports ok=false when the name is not a
-// manifest list.
-func readManifestList(name model.Name) (*manifest.Manifest, time.Time, bool, error) {
-	data, err := manifest.ReadManifestData(name)
-	if err != nil {
-		return nil, time.Time{}, false, err
-	}
-
-	var parent manifest.Manifest
-	if err := json.Unmarshal(data, &parent); err != nil {
-		return nil, time.Time{}, false, err
-	}
-	if parent.MediaType != manifest.MediaTypeManifestList {
-		return nil, time.Time{}, false, nil
-	}
-
-	path, err := manifest.ResolvePathForName(name)
-	if err != nil {
-		return nil, time.Time{}, false, err
-	}
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return nil, time.Time{}, false, err
-	}
-
-	return &parent, fi.ModTime(), true, nil
-}
-
-func describeSingleModelRow(name model.Name, mf *manifest.Manifest) ([]api.ListModelResponse, error) {
+// Enumeration has already read and verified the selected child's manifest.
+// Its file info describes the named parent and its selected digest the child.
+func describeModelRow(name model.Name, mf *manifest.Manifest) (api.ListModelResponse, error) {
 	m, err := modelFromManifest(name, mf)
 	var cfg model.ConfigV2
 	if err == nil {
@@ -152,18 +61,18 @@ func describeSingleModelRow(name model.Name, mf *manifest.Manifest) ([]api.ListM
 		slog.Warn("could not load model to describe it", "model", name.String(), "error", err)
 		cfg, err = readModelListConfig(mf)
 		if err != nil {
-			return nil, err
+			return api.ListModelResponse{}, err
 		}
 	}
-	runner := mf.Runner
+	runner := mf.SelectedRunner()
 	if runner == "" {
 		runner, _ = manifest.MetadataForConfig(cfg)
 	}
 	runner, err = normalizeRunner(runner)
 	if err != nil {
-		return nil, err
+		return api.ListModelResponse{}, err
 	}
-	return []api.ListModelResponse{describeModelFromManifest(name, mf, runner, m, cfg)}, nil
+	return describeModelFromManifest(name, mf, runner, m, cfg), nil
 }
 
 // describeModelFromManifest describes one manifest, enriching the row from
@@ -183,7 +92,7 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner st
 		RemoteModel: cfg.RemoteModel,
 		RemoteHost:  cfg.RemoteHost,
 		Size:        mf.Size(),
-		Digest:      strings.TrimPrefix(mf.Digest(), "sha256:"),
+		Digest:      strings.TrimPrefix(mf.SelectedDigest(), "sha256:"),
 		ModifiedAt:  modified,
 		Details: api.ModelDetails{
 			Format:            cfg.ModelFormat,

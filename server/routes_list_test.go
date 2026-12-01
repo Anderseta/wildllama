@@ -205,7 +205,7 @@ type manifestListFixtureChild struct {
 // already-written child manifests and writes it. It returns the parsed child
 // manifests in the same order as children so callers can inspect their
 // digests and layers.
-func writeManifestListFixture(t *testing.T, name string, children ...manifestListFixtureChild) []*manifest.Manifest {
+func writeManifestListFixture(t testing.TB, name string, children ...manifestListFixtureChild) []*manifest.Manifest {
 	t.Helper()
 
 	refs := make([]manifest.Manifest, 0, len(children))
@@ -348,6 +348,64 @@ func TestListShowsPreferredManifestListChild(t *testing.T) {
 	}
 }
 
+func TestListSelectsOneRunnerForSharedChild(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	cfg := makeManifestListConfig(t, manifest.FormatGGUF)
+	name := model.ParseName("shared-weights")
+	if err := manifest.WriteManifestWithMetadata(name, cfg, nil, manifest.RunnerGGML, manifest.FormatGGUF); err != nil {
+		t.Fatal(err)
+	}
+	child, err := manifest.ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refs []manifest.Manifest
+	for _, runner := range []string{manifest.RunnerGGML, manifest.RunnerLlamaCPP} {
+		ref, err := manifest.NewManifestReference(child.BlobDigest(), runner, manifest.FormatGGUF)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, ref)
+	}
+	if _, err := manifest.WriteManifestList(model.ParseName("shared-variants"), refs); err != nil {
+		t.Fatal(err)
+	}
+	models, err := listModels(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []api.ListModelResponse
+	for _, row := range models {
+		if row.Name == "shared-variants:latest" {
+			rows = append(rows, row)
+		}
+	}
+	if len(rows) != 1 || rows[0].Digest != child.Digest() || rows[0].Details.Runner != manifest.RunnerLlamaCPP {
+		t.Fatalf("expected one row for the selected reference and its runner, got %+v", rows)
+	}
+}
+
+func BenchmarkListModelsWithVariants(b *testing.B) {
+	b.Setenv("OLLAMA_MODELS", b.TempDir())
+	cfg, err := manifest.NewLayer(strings.NewReader(`{"model_format":"gguf","capabilities":["completion"]}`), "application/vnd.docker.container.image.v1+json")
+	if err != nil {
+		b.Fatal(err)
+	}
+	child := "weights"
+	if err := manifest.WriteManifestWithMetadata(model.ParseName(child), cfg, nil, manifest.RunnerGGML, manifest.FormatGGUF); err != nil {
+		b.Fatal(err)
+	}
+	for _, name := range []string{"coding", "chat", "creative", "long-context"} {
+		writeManifestListFixture(b, name, manifestListFixtureChild{child, manifest.RunnerGGML, manifest.FormatGGUF})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if rows, err := listModels(b.Context()); err != nil || len(rows) != 5 {
+			b.Fatalf("listed %d models: %v", len(rows), err)
+		}
+	}
+}
+
 func TestBuildModelListSummaryRejectsInvalidRunner(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
@@ -364,7 +422,7 @@ func TestBuildModelListSummaryRejectsInvalidRunner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = describeModelRows(mf.Name(), mf)
+	_, err = describeModelRow(mf.Name(), mf)
 	if err == nil || err.Error() != `unknown runner "bad"` {
 		t.Fatalf("error = %v, want unknown runner", err)
 	}
