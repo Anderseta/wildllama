@@ -9,11 +9,74 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
+	"golang.org/x/sync/errgroup"
 )
 
 type embeddingInput struct {
 	text  string
 	media [][]byte
+}
+
+// Each active input owns its tokenizer result through a possible retry.
+// Reuse the finished embedding for identical text. Media inputs can carry
+// different bytes for the same text and must be processed independently.
+func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, single func(context.Context, embeddingInput) ([]float32, int, error)) ([][]float32, int, error) {
+	if len(inputs) == 1 {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		vector, count, err := single(ctx, inputs[0])
+		if err != nil {
+			return nil, 0, err
+		}
+		return [][]float32{vector}, count, nil
+	}
+	group, workCtx := errgroup.WithContext(ctx)
+	group.SetLimit(16)
+	vectors := make([][]float32, len(inputs))
+	counts := make([]int, len(inputs))
+	first := make(map[string]int)
+	type duplicate struct{ from, to int }
+	var duplicates []duplicate
+	for i, item := range inputs {
+		if workCtx.Err() != nil {
+			break
+		}
+		if len(item.media) == 0 {
+			if previous, found := first[item.text]; found {
+				duplicates = append(duplicates, duplicate{previous, i})
+				continue
+			}
+			first[item.text] = i
+		}
+		group.Go(func() error {
+			if err := workCtx.Err(); err != nil {
+				return err
+			}
+			vec, count, err := single(workCtx, item)
+			if err == nil {
+				vectors[i], counts[i] = vec, count
+			}
+			return err
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	for _, d := range duplicates {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		vectors[d.to], counts[d.to] = slices.Clone(vectors[d.from]), counts[d.from]
+	}
+	var total int
+	for _, n := range counts {
+		total += n
+	}
+	return vectors, total, nil
 }
 
 func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs []embeddingInput,

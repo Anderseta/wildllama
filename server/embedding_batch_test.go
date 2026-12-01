@@ -80,6 +80,24 @@ func TestEmbeddingBatchGroupingDedupAndFallback(t *testing.T) {
 
 func rawEmbedding(v []float32) ([]float32, error) { return v, nil }
 
+func TestIndividualEmbeddingReuseExcludesMedia(t *testing.T) {
+	input := []embeddingInput{{text: "same"}, {text: "same", media: [][]byte{{2}}}, {text: "same"}, {text: "same", media: [][]byte{{4}}}}
+	vectors, count, err := embedIndividualInputs(t.Context(), input, func(_ context.Context, item embeddingInput) ([]float32, int, error) {
+		val := 1
+		if len(item.media) != 0 {
+			val = int(item.media[0][0])
+		}
+		return []float32{float32(val)}, val, nil
+	})
+	if err != nil || count != 8 || len(vectors) != 4 {
+		t.Fatalf("vectors=%v count=%d err=%v", vectors, count, err)
+	}
+	vectors[0][0] = 9
+	if vectors[1][0] != 2 || vectors[2][0] != 1 || vectors[3][0] != 4 {
+		t.Fatalf("media order or independence changed: %v", vectors)
+	}
+}
+
 func TestFinalizeEmbeddingBatchOncePerPreparedText(t *testing.T) {
 	f := &embeddingRetentionFixture{cache: make(map[string][]int)}
 	input := []embeddingInput{{text: "long"}, {text: "other"}, {text: "trimmed"}, {text: "long"}}

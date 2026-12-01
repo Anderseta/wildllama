@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -84,5 +86,59 @@ func TestDecodeSingleEmbeddingRejectsIncompleteResults(t *testing.T) {
 		if _, _, err := decodeEmbeddingResponse([]byte(body)); err == nil {
 			t.Errorf("accepted %s", body)
 		}
+	}
+}
+
+func TestPackedEmbeddingDecodeBlockBoundaries(t *testing.T) {
+	for _, dims := range []int{191, 192, 193, 194, 195, 384} {
+		raw := make([]byte, dims*4)
+		for i := range dims {
+			binary.NativeEndian.PutUint32(raw[4*i:], math.Float32bits(-float32(i)/777))
+		}
+		encoded := base64.StdEncoding.EncodeToString(raw)
+		for _, content := range []string{encoded, encoded[:7] + "\r\n" + encoded[7:]} {
+			wire, err := json.Marshal(content)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var vector nativeEmbeddingVector
+			if err := json.Unmarshal(wire, &vector); err != nil || len(vector) != dims {
+				t.Fatalf("decoded %d dimensions as %d: %v", dims, len(vector), err)
+			}
+			for i, value := range vector {
+				if math.Float32bits(value) != binary.NativeEndian.Uint32(raw[4*i:]) {
+					t.Fatalf("float %d changed bits", i)
+				}
+			}
+		}
+	}
+	// Padding can only terminate the entire vector, even if it lands
+	// exactly at the boundary of two independently decoded blocks.
+	var invalid nativeEmbeddingVector
+	wire := `"` + strings.Repeat("AAAA", 255) + `AA==AAAAAA=="`
+	if err := json.Unmarshal([]byte(wire), &invalid); err == nil {
+		t.Fatal("accepted padding inside the vector")
+	}
+}
+
+func BenchmarkPackedEmbeddingDecode(b *testing.B) {
+	for _, dims := range []int{128, 768, 4096} {
+		raw := make([]byte, 4*dims)
+		for i := range dims {
+			binary.NativeEndian.PutUint32(raw[4*i:], math.Float32bits(float32(i)/float32(dims)))
+		}
+		wire, err := json.Marshal(raw)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(strconv.Itoa(dims), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var vector nativeEmbeddingVector
+				if err := json.Unmarshal(wire, &vector); err != nil || len(vector) != dims {
+					b.Fatalf("decode %d dimensions: %v", dims, err)
+				}
+			}
+		})
 	}
 }

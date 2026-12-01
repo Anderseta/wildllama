@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
@@ -21,6 +25,71 @@ type preparedEmbeddingFixture struct {
 	tokenBatches, tokenizations, detokenizations int
 	embedded                                     []string
 	rejectLong                                   bool
+}
+
+type individualEmbeddingFixture struct {
+	mockLlm
+	mu          sync.Mutex
+	tokenArrays []weak.Pointer[int]
+	liveAtLast  int
+	inferences  atomic.Int32
+}
+
+func (f *individualEmbeddingFixture) Tokenize(_ context.Context, text string) ([]int, error) {
+	tokens := make([]int, 1024)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tokenArrays = append(f.tokenArrays, weak.Make(&tokens[0]))
+	if text == "last" {
+		runtime.GC()
+		for _, p := range f.tokenArrays {
+			if p.Value() != nil {
+				f.liveAtLast++
+			}
+		}
+	}
+	return tokens, nil
+}
+
+func (f *individualEmbeddingFixture) Embedding(context.Context, string, [][]byte) ([]float32, int, error) {
+	f.inferences.Add(1)
+	return []float32{3, 4}, 1024, nil
+}
+
+func TestIndividualEmbeddingsReleaseTokensAndReuseText(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	writeShowManifestVariant(t, "embedding-individual", manifest.RunnerGGML, manifest.FormatGGUF,
+		model.ConfigV2{ModelFormat: manifest.FormatGGUF, Capabilities: []string{string(model.CapabilityEmbedding)}, EmbedLen: 2},
+		map[string]any{"general.architecture": "llama", "llama.context_length": uint32(2048)})
+	runner := &individualEmbeddingFixture{}
+	s := &Server{sched: InitScheduler(t.Context())}
+	s.sched.getGpuFn, s.sched.getSystemInfoFn = getGpuFn, getSystemInfoFn
+	s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+		req.successCh <- &runnerRef{llama: runner}
+		return false
+	}
+	go s.sched.Run(t.Context())
+	texts := make([]string, 0, 129)
+	for i := range 64 {
+		text := fmt.Sprint(i)
+		texts = append(texts, text, text)
+	}
+	texts = append(texts, "last")
+	res := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: "embedding-individual", Input: texts, Options: map[string]any{"num_ctx": 2048}})
+	if res.Code != http.StatusOK {
+		t.Fatal(res.Body.String())
+	}
+	var output api.EmbedResponse
+	if err := json.Unmarshal(res.Body.Bytes(), &output); err != nil {
+		t.Fatal(err)
+	}
+	if runner.inferences.Load() != 65 || len(runner.tokenArrays) != 65 || runner.liveAtLast < 1 || runner.liveAtLast > 16 {
+		t.Fatalf("inferences=%d, tokenizations=%d, live token vectors at last input=%d", runner.inferences.Load(), len(runner.tokenArrays), runner.liveAtLast)
+	}
+	t.Logf("%d inputs, %d distinct texts, %d token vectors live at last input", len(texts), len(runner.tokenArrays), runner.liveAtLast)
+	if len(output.Embeddings) != len(texts) || output.PromptEvalCount != 1024*len(texts) {
+		t.Fatalf("output count=%d, usage=%d", len(output.Embeddings), output.PromptEvalCount)
+	}
 }
 
 func (f *preparedEmbeddingFixture) EmbeddingBatchLimits() (int, int) { return 3, 3 }

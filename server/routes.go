@@ -25,14 +25,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/image/webp"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/auth"
@@ -1152,7 +1150,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	// embed.
 	type embedInput = embeddingInput
 
-	var input []embedInput
+	input := make([]embedInput, 0, items)
 
 	// parseMultimodalItem reads one map-shaped input item. Any of "text",
 	// "image", "audio" are accepted (short names, base64-encoded blobs for
@@ -1256,11 +1254,13 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 
 	ctx, cancelEmbeddings := context.WithCancel(c.Request.Context())
 	defer cancelEmbeddings()
-	var tokenCache sync.Map
-	rememberTokens := func(text string, tokens []int) { tokenCache.Store(text, tokens) }
+	// Only the sequential batch preparation uses this window. Individual
+	// requests keep their own tokens until the current embedding finishes.
+	tokenCache := make(map[string][]int)
+	rememberTokens := func(text string, tokens []int) { tokenCache[text] = tokens }
 	cachedTokenize := func(text string) ([]int, error) {
-		if value, exists := tokenCache.Load(text); exists {
-			return value.([]int), nil
+		if value, exists := tokenCache[text]; exists {
+			return value, nil
 		}
 		tokens, err := r.Tokenize(ctx, text)
 		if err == nil {
@@ -1292,19 +1292,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		}
 		return limit
 	}
-	inputTokensAndContext := func(text string) ([]int, int, error) {
-		tokens, err := cachedTokenize(text)
-		if err != nil {
-			return nil, 0, err
-		}
-		return tokens, adjustTokenLimit(tokens, contextLimit), nil
-	}
-
-	truncateInputToLimit := func(text string, limit int) (string, bool, error) {
-		tokens, ctxLen, err := inputTokensAndContext(text)
-		if err != nil {
-			return "", false, err
-		}
+	truncate := req.Truncate == nil || *req.Truncate
+	prepareText := func(ctx context.Context, text string, tokens []int, limit int) (string, bool, error) {
+		ctxLen := adjustTokenLimit(tokens, contextLimit)
 		if limit > 0 {
 			ctxLen = min(ctxLen, adjustTokenLimit(tokens, limit))
 		}
@@ -1315,6 +1305,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		if len(tokens) <= ctxLen {
 			return text, false, nil
 		}
+		if !truncate {
+			return "", false, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "the input length exceeds the context length"}
+		}
 
 		truncated, err := r.Detokenize(ctx, tokens[:ctxLen])
 		if err != nil {
@@ -1323,31 +1316,22 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return truncated, true, nil
 	}
 
-	truncateInput := func(text string) (string, bool, error) {
-		return truncateInputToLimit(text, 0)
-	}
-
-	embedWithRetry := func(item embedInput, prepared bool) ([]float32, int, error) {
+	embedWithRetry := func(ctx context.Context, item embedInput, prepared bool) ([]float32, int, error) {
 		text := item.text
-		if !prepared && req.Truncate != nil && !*req.Truncate {
-			tokens, ctxLen, err := inputTokensAndContext(text)
+		var retryTokens []int
+		reuseTokens := false
+		if !prepared {
+			tokens, err := r.Tokenize(ctx, text)
 			if err != nil {
 				return nil, 0, err
 			}
-			if ctxLen <= 0 {
-				return nil, 0, fmt.Errorf("input after truncation exceeds maximum context length")
-			}
-			if len(tokens) > ctxLen {
-				return nil, 0, api.StatusError{
-					StatusCode:   http.StatusBadRequest,
-					ErrorMessage: "the input length exceeds the context length",
-				}
-			}
-		} else if !prepared {
-			var err error
-			text, _, err = truncateInput(text)
+			var changed bool
+			text, changed, err = prepareText(ctx, text, tokens, 0)
 			if err != nil {
 				return nil, 0, err
+			}
+			if truncate && !changed {
+				retryTokens, reuseTokens = tokens, true
 			}
 		}
 
@@ -1363,7 +1347,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		if !errors.As(err, &serr) || serr.StatusCode != http.StatusRequestEntityTooLarge {
 			return nil, 0, err
 		}
-		if req.Truncate != nil && !*req.Truncate {
+		if !truncate {
 			return nil, 0, err
 		}
 
@@ -1371,7 +1355,14 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		if opts.NumUbatch > 0 && (physicalLimit == 0 || opts.NumUbatch < physicalLimit) {
 			physicalLimit = opts.NumUbatch
 		}
-		truncated, ok, terr := truncateInputToLimit(text, physicalLimit)
+		if !reuseTokens {
+			var tokenErr error
+			retryTokens, tokenErr = r.Tokenize(ctx, text)
+			if tokenErr != nil {
+				return nil, 0, tokenErr
+			}
+		}
+		truncated, ok, terr := prepareText(ctx, text, retryTokens, physicalLimit)
 		if terr != nil {
 			return nil, 0, terr
 		}
@@ -1391,26 +1382,17 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return r.Embedding(ctx, truncated, item.media)
 	}
 
-	prepareBatchText := truncateInput
-	if req.Truncate != nil && !*req.Truncate {
-		prepareBatchText = func(text string) (string, bool, error) {
-			tokens, limit, err := inputTokensAndContext(text)
-			if err != nil {
-				return "", false, err
-			}
-			if limit <= 0 {
-				return "", false, fmt.Errorf("input after truncation exceeds maximum context length")
-			}
-			if len(tokens) > limit {
-				return "", false, api.StatusError{StatusCode: 400, ErrorMessage: "the input length exceeds the context length"}
-			}
-			return text, false, nil
+	prepareBatchText := func(text string) (string, bool, error) {
+		tokens, err := cachedTokenize(text)
+		if err != nil {
+			return "", false, err
 		}
+		return prepareText(ctx, text, tokens, 0)
 	}
 	// Batched jobs already passed the same validation/truncation. Their token
 	// arrays can be released before inference without tokenizing each one again.
 	embedPrepared := func(item embeddingInput) ([]float32, int, error) {
-		return embedWithRetry(item, true)
+		return embedWithRetry(ctx, item, true)
 	}
 	var trainedDimensions []int
 	if req.Dimensions > 0 {
@@ -1421,28 +1403,16 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	finish := func(vector []float32) ([]float32, error) {
 		return finalizeEmbedding(vector, req.Dimensions, trainedDimensions)
 	}
-	embeddings, batchTokens, usedBatch, err := prepareEmbeddingBatch(ctx, r, input, rememberTokens, tokenCache.Clear, cachedTokenize, prepareBatchText, embedPrepared, finish)
-	totalTokens := uint64(batchTokens)
+	embeddings, totalTokens, usedBatch, err := prepareEmbeddingBatch(ctx, r, input, rememberTokens, func() { clear(tokenCache) }, cachedTokenize, prepareBatchText, embedPrepared, finish)
 	if err == nil && !usedBatch {
-		g, groupContext := errgroup.WithContext(ctx)
-		ctx = groupContext
-		g.SetLimit(16)
-		embeddings = make([][]float32, len(input))
-		for i, item := range input {
-			g.Go(func() error {
-				embedding, count, err := embedWithRetry(item, false)
-				if err != nil {
-					return err
-				}
-				embeddings[i], err = finish(embedding)
-				if err != nil {
-					return err
-				}
-				atomic.AddUint64(&totalTokens, uint64(count))
-				return nil
-			})
-		}
-		err = g.Wait()
+		embeddings, totalTokens, err = embedIndividualInputs(ctx, input, func(ctx context.Context, item embeddingInput) ([]float32, int, error) {
+			vector, count, err := embedWithRetry(ctx, item, false)
+			if err != nil {
+				return nil, 0, err
+			}
+			vector, err = finish(vector)
+			return vector, count, err
+		})
 	}
 	if err != nil {
 		s.sched.expireRunnersForRuntimeOOM(m, err)
@@ -1465,7 +1435,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		Embeddings:      embeddings,
 		TotalDuration:   time.Since(checkpointStart),
 		LoadDuration:    checkpointLoaded.Sub(checkpointStart),
-		PromptEvalCount: int(totalTokens),
+		PromptEvalCount: totalTokens,
 	}
 	writeModelResponse(c, resp)
 }
