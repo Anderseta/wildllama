@@ -65,7 +65,20 @@ func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thin
 	return tools // Qwen doesn't modify tools
 }
 
+// The Qwen formats can emit ordinary text directly when there is no pending
+// tag or trailing space. Keep the event path for detailed trace logging.
+func plainQwenDelta(s string) bool {
+	if s == "" || !utf8.RuneStart(s[0]) || strings.IndexByte(s, '<') >= 0 {
+		return false
+	}
+	last, _ := utf8.DecodeLastRuneInString(s)
+	return last != utf8.RuneError && !unicode.IsSpace(last) && !logutil.TraceEnabled(context.Background())
+}
+
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	if p.state == qwenParserState_LookingForToolStart && p.acc.Len() == 0 && plainQwenDelta(s) {
+		return s, "", nil, nil
+	}
 	p.acc.WriteString(s)
 
 	events := p.parseEvents()

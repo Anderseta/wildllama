@@ -1,0 +1,181 @@
+package parsers
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/ollama/ollama/api"
+)
+
+var streamedToolFormats = []struct{ parser, prefix, suffix, close string }{
+	{"qwen3", `<tool_call>{"name":"write","arguments":{"value":"`, `"}}`, "</tool_call>"},
+	{"qwen3-vl-instruct", `<tool_call>{"name":"write","arguments":{"value":"`, `"}}`, "</tool_call>"},
+	{"glm-4.7", "<tool_call>write<arg_key>value</arg_key><arg_value>", "</arg_value>", "</tool_call>"},
+	{"gemma4", `<|tool_call>call:write{value:<|"|>`, `<|"|>}`, "<tool_call|>"},
+	{"functiongemma", `<start_function_call>call:write{value:<escape>`, `<escape>}`, "<end_function_call>"},
+	{"cohere", `<|START_ACTION|>[{"tool_name":"write","parameters":{"value":"`, `"}}]`, "<|END_ACTION|>"},
+}
+
+func TestStreamedToolTerminatorSplits(t *testing.T) {
+	off := &api.ThinkValue{Value: false}
+	for _, f := range streamedToolFormats {
+		t.Run(f.parser, func(t *testing.T) {
+			value := "not a delimiter " + f.close[:len(f.close)-1] + "x"
+			for i := 0; i <= len(f.close); i++ {
+				p := ParserForName(f.parser)
+				p.Init(nil, nil, off)
+				var calls []api.ToolCall
+				for _, s := range []string{f.prefix, value, f.suffix + f.close[:i], f.close[i:], f.prefix + "ok" + f.suffix + f.close} {
+					text, thinking, got, err := p.Add(s, false)
+					if text != "" || thinking != "" || err != nil {
+						t.Fatalf("split %d: %q, %q, %v", i, text, thinking, err)
+					}
+					calls = append(calls, got...)
+				}
+				if len(calls) != 2 {
+					t.Fatalf("split %d: %d calls", i, len(calls))
+				}
+				for j, want := range []string{value, "ok"} {
+					got, _ := calls[j].Function.Arguments.Get("value")
+					if got != want || calls[j].Function.Name != "write" || calls[j].Function.Index != j {
+						t.Fatalf("split %d, call %d: %#v", i, j, calls[j])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestToolParserReuseAfterIncompleteCall(t *testing.T) {
+	off := &api.ThinkValue{Value: false}
+	for _, f := range streamedToolFormats {
+		t.Run(f.parser, func(t *testing.T) {
+			p := ParserForName(f.parser)
+			p.Init(nil, nil, off)
+			if _, _, _, err := p.Add(f.prefix+"abandoned", false); err != nil {
+				t.Fatal(err)
+			}
+			p.Init(nil, nil, off)
+			text, thinking, calls, err := p.Add(f.prefix+"fresh"+f.suffix+f.close, true)
+			if err != nil || text != "" || thinking != "" || len(calls) != 1 {
+				t.Fatalf("reused parser returned %q, %q, %v, %v", text, thinking, calls, err)
+			}
+			if value, _ := calls[0].Function.Arguments.Get("value"); value != "fresh" || calls[0].Function.Index != 0 {
+				t.Fatalf("unexpected call: %#v", calls[0])
+			}
+		})
+	}
+}
+
+func TestFunctionGemmaContentBetweenCallsInOneChunk(t *testing.T) {
+	p := ParserForName("functiongemma")
+	p.Init(nil, nil, nil)
+	call := "<start_function_call>call:write{}<end_function_call>"
+	text, _, calls, err := p.Add("before"+call+"between"+call+"after", true)
+	if err != nil || text != "beforebetweenafter" || len(calls) != 2 {
+		t.Fatalf("got %q, %v, %v", text, calls, err)
+	}
+}
+
+func TestFunctionGemmaUnmatchedEscape(t *testing.T) {
+	p := ParserForName("functiongemma")
+	p.Init(nil, nil, nil)
+	_, _, calls, err := p.Add("<start_function_call>call:write{value:<escape>}<end_function_call>", true)
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("got %v, %v", calls, err)
+	}
+	if value, _ := calls[0].Function.Arguments.Get("value"); value != "<escape>" {
+		t.Fatalf("incomplete escape returned %q", value)
+	}
+}
+
+func TestGemmaMixedStringSyntaxPreservesLiteralToolContent(t *testing.T) {
+	raw := `{raw:"say \"hi\", key: raw",nested:{value:<|"|>quote", path:C:\tmp, {key: 1},
+line2<|"|>},list:[<|"|>x<|"|>,"y"]}`
+	got := gemma4ArgsToJSON(raw)
+	var out struct {
+		Raw    string
+		Nested struct{ Value string }
+		List   []string
+	}
+	if err := json.Unmarshal([]byte(got), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Raw != `say "hi", key: raw` || out.Nested.Value != "quote\", path:C:\\tmp, {key: 1},\nline2" || len(out.List) != 2 || out.List[0] != "x" || out.List[1] != "y" {
+		t.Fatalf("unexpected decoded values: %#v", out)
+	}
+}
+
+func TestQwenTextSplitWithinRune(t *testing.T) {
+	for _, name := range []string{"qwen3.5", "qwen3-coder", "qwen3-thinking", "qwen3-vl-thinking"} {
+		t.Run(name, func(t *testing.T) {
+			p := ParserForName(name)
+			p.Init(nil, nil, nil)
+			input := "ação 🙂!"
+			var content, thinking strings.Builder
+			for i := range len(input) {
+				delta := input[i : i+1]
+				if delta[0] >= 0x80 && plainQwenDelta(delta) {
+					t.Fatalf("partial rune bypassed parser: %x", delta)
+				}
+				c, th, calls, err := p.Add(delta, i == len(input)-1)
+				if err != nil || len(calls) != 0 {
+					t.Fatalf("byte %d: calls=%v, err=%v", i, calls, err)
+				}
+				content.WriteString(c)
+				thinking.WriteString(th)
+			}
+			if name == "qwen3-coder" {
+				if content.String() != input || thinking.Len() != 0 {
+					t.Fatalf("incorrect content: %q, %q", content.String(), thinking.String())
+				}
+			} else if thinking.String() != input || content.Len() != 0 {
+				t.Fatalf("incorrect thinking: %q, %q", content.String(), thinking.String())
+			}
+		})
+	}
+}
+
+func BenchmarkChunkedToolArguments(b *testing.B) {
+	// The closing delimiter usually arrives thousands of deltas after the call starts.
+	const chunkSize = 16
+	value := strings.Repeat("abcde", 13000)
+	for _, f := range streamedToolFormats {
+		b.Run(f.parser, func(b *testing.B) {
+			input := f.prefix + value + f.suffix + f.close
+			b.SetBytes(int64(len(input)))
+			for b.Loop() {
+				p := ParserForName(f.parser)
+				p.Init(nil, nil, &api.ThinkValue{Value: false})
+				n := 0
+				for start := 0; start < len(input); start += chunkSize {
+					end := min(start+chunkSize, len(input))
+					_, _, calls, err := p.Add(input[start:end], end == len(input))
+					if err != nil {
+						b.Fatal(err)
+					}
+					n += len(calls)
+				}
+				if n != 1 {
+					b.Fatalf("got %d calls", n)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkQwenTextDelta(b *testing.B) {
+	for _, name := range []string{"qwen3.5", "qwen3-coder", "qwen3", "qwen3-vl-instruct"} {
+		b.Run(name, func(b *testing.B) {
+			p := ParserForName(name)
+			p.Init(nil, nil, nil)
+			for b.Loop() {
+				c, th, _, err := p.Add(" café", false)
+				if c+th != " café" || err != nil {
+					b.Fatal(c, th, err)
+				}
+			}
+		})
+	}
+}

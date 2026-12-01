@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -29,8 +28,6 @@ const (
 	gemma4ToolResponseTag  = "<|tool_response>"
 	gemma4StringDelimiter  = `<|"|>`
 )
-
-var gemma4QuotedStringRe = regexp.MustCompile(`(?s)<\|"\|>(.*?)<\|"\|>`)
 
 type Gemma4Parser struct {
 	state                 Gemma4ParserState
@@ -70,6 +67,8 @@ func (p *Gemma4Parser) PreservedTokens() []string {
 }
 
 func (p *Gemma4Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
+	p.needsChannelNameStrip = false
 	p.tools = tools
 	p.callIndex = 0
 
@@ -121,7 +120,9 @@ func (gemma4EventContent) isGemma4Event()         {}
 func (gemma4EventToolCall) isGemma4Event()        {}
 
 func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	if appendToolDelta(&p.buffer, s, !done && p.state == Gemma4CollectingToolCall, gemma4ToolCallCloseTag) {
+		return "", "", nil, nil
+	}
 	events := p.parseEvents(done)
 
 	var toolCalls []api.ToolCall
@@ -436,28 +437,20 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 
 // gemma4ArgsToJSON converts Gemma 4's custom argument format to valid JSON.
 func gemma4ArgsToJSON(s string) string {
-	var quotedStrings []string
-	text := gemma4QuotedStringRe.ReplaceAllStringFunc(s, func(match string) string {
-		submatches := gemma4QuotedStringRe.FindStringSubmatch(match)
-		quotedStrings = append(quotedStrings, submatches[1])
-		return "\x00" + string(rune(len(quotedStrings)-1)) + "\x00"
-	})
-
-	text = quoteGemma4BareKeys(text)
-
-	for i, value := range quotedStrings {
-		escaped, _ := json.Marshal(value)
-		text = strings.ReplaceAll(text, "\x00"+string(rune(i))+"\x00", string(escaped))
-	}
-
-	return text
-}
-
-func quoteGemma4BareKeys(s string) string {
 	var sb strings.Builder
 	sb.Grow(len(s) + 16)
 
 	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+			start := i + len(gemma4StringDelimiter)
+			value, _, closed := strings.Cut(s[start:], gemma4StringDelimiter)
+			if closed {
+				escaped, _ := json.Marshal(value)
+				sb.Write(escaped)
+				i = start + len(value) + len(gemma4StringDelimiter)
+				continue
+			}
+		}
 		if s[i] == '"' {
 			if end := gemma4JSONQuotedStringEnd(s, i); end != -1 {
 				sb.WriteString(s[i:end])

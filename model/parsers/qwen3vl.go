@@ -71,6 +71,7 @@ func (p *Qwen3VLParser) setInitialState(lastMessage *api.Message) {
 }
 
 func (p *Qwen3VLParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
 	p.tools = tools
 	p.callIndex = 0
 	p.setInitialState(lastMessage)
@@ -84,7 +85,17 @@ type qwenEventThinkingContent struct {
 func (qwenEventThinkingContent) isQwenEvent() {}
 
 func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	if p.buffer.Len() == 0 && plainQwenDelta(s) {
+		switch p.state {
+		case CollectingContent:
+			return s, "", nil, nil
+		case CollectingThinkingContent:
+			return "", s, nil, nil
+		}
+	}
+	if appendToolDelta(&p.buffer, s, !done && p.state == CollectingToolContent, toolCloseTag) {
+		return "", "", nil, nil
+	}
 	events := p.parseEvents()
 
 	var contentSb strings.Builder

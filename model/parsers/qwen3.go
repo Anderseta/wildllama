@@ -111,7 +111,17 @@ type qwen3EventThinkingContent struct {
 func (qwen3EventThinkingContent) isQwen3Event() {}
 
 func (p *Qwen3Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	if p.buffer.Len() == 0 && plainQwenDelta(s) {
+		if p.state == qwen3ParserStateCollectingContent {
+			return s, "", nil, nil
+		}
+		if p.state == qwen3ParserStateCollectingThinking && !p.maybeThinkingOpenAtBOL {
+			return "", s, nil, nil
+		}
+	}
+	if appendToolDelta(&p.buffer, s, !done && p.state == qwen3ParserStateCollectingToolContent, qwen3ToolCloseTag) {
+		return "", "", nil, nil
+	}
 	events := p.parseEvents()
 
 	var contentSb strings.Builder

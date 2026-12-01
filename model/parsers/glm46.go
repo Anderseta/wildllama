@@ -73,6 +73,8 @@ func (p *GLM46Parser) PreservedTokens() []string {
 
 // func (p *GLM46Parser) Init(tools []api.Tool, lastMessage *api.Message) []api.Tool {
 func (p *GLM46Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
+	p.state = glm46ParserState_LookingForThinkingOpen
 	p.tools = tools
 	p.callIndex = 0
 	p.thinkingEnabled = thinkValue == nil || thinkValue.Bool()
@@ -102,7 +104,9 @@ type glm46EventThinkingContent struct {
 func (glm46EventThinkingContent) isGLM46Event() {}
 
 func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	if appendToolDelta(&p.buffer, s, !done && p.state == glm46ParserState_CollectingToolContent, glm46ToolCloseTag) {
+		return "", "", nil, nil
+	}
 	events := p.parseEvents()
 
 	if done && (p.state == glm46ParserState_ToolStartedEatingWhitespace || p.state == glm46ParserState_CollectingToolContent) {

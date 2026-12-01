@@ -40,6 +40,7 @@ func (p *FunctionGemmaParser) PreservedTokens() []string {
 }
 
 func (p *FunctionGemmaParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
 	p.tools = tools
 	p.state = FunctionGemmaCollectingContent
 	p.callIndex = 0
@@ -62,7 +63,9 @@ func (FunctionGemmaEventContent) isFunctionGemmaEvent()  {}
 func (functionGemmaEventToolCall) isFunctionGemmaEvent() {}
 
 func (p *FunctionGemmaParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	if appendToolDelta(&p.buffer, s, !done && p.state == FunctionGemmaCollectingToolCalls, functionGemmaFunctionCallClose) {
+		return "", "", nil, nil
+	}
 	events := p.parseEvents()
 
 	var toolCalls []api.ToolCall
@@ -147,9 +150,7 @@ func (p *FunctionGemmaParser) eat() ([]functionGemmaEvent, bool) {
 				events = append(events, functionGemmaEventToolCall{toolCall: tc})
 			}
 
-			if !strings.Contains(remaining, functionGemmaFunctionCallOpen) {
-				p.state = FunctionGemmaCollectingContent
-			}
+			p.state = FunctionGemmaCollectingContent
 			return events, true
 		}
 		return nil, false
@@ -259,9 +260,10 @@ func (p *FunctionGemmaParser) splitArguments(argsStr string) []string {
 // parseValue parses a single value from the FunctionGemma format
 func (p *FunctionGemmaParser) parseValue(value string) any {
 	// Check for escaped string
-	if strings.HasPrefix(value, "<escape>") && strings.HasSuffix(value, "<escape>") {
-		// Remove the escape tags
-		return value[8 : len(value)-8]
+	if inner, ok := strings.CutPrefix(value, "<escape>"); ok {
+		if inner, ok := strings.CutSuffix(inner, "<escape>"); ok {
+			return inner
+		}
 	}
 
 	// Check for boolean

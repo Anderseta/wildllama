@@ -91,7 +91,9 @@ func (p *CohereParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVal
 }
 
 func (p *CohereParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	if appendToolDelta(&p.buffer, s, !done && p.state == cohereCollectingAction, cohereEndAction) {
+		return "", "", nil, nil
+	}
 
 	var contentSb, thinkingSb strings.Builder
 	for {

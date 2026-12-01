@@ -107,6 +107,9 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 	if p.state == qwen35ParserStateCollectingContent && p.buffer.Len() == 0 {
 		return p.toolParser.Add(s, done)
 	}
+	if p.state == qwen35ParserStateCollectingThinking && !p.allowLeadingThinkOpenTag && !p.trimLeadingThinkingSpace && p.buffer.Len() == 0 && plainQwenDelta(s) {
+		return "", s, nil, nil
+	}
 
 	p.buffer.WriteString(s)
 	events := p.parseEvents()

@@ -140,20 +140,28 @@ func (p *PassthroughParser) HasThinkingSupport() bool {
 }
 
 func splitAtTag(sb *strings.Builder, tag string, trimAfter bool) (string, string) {
-	split := strings.SplitN(sb.String(), tag, 2)
-	if len(split) == 1 {
+	before, after, found := strings.Cut(sb.String(), tag)
+	if !found {
 		sb.Reset()
-		return split[0], ""
+		return before, ""
 	}
-	before := split[0]
 	before = strings.TrimRightFunc(before, unicode.IsSpace)
-	after := split[1]
 	if trimAfter {
 		after = strings.TrimLeftFunc(after, unicode.IsSpace)
 	}
 	sb.Reset()
 	sb.WriteString(after)
 	return before, after // return events
+}
+
+// appendToolDelta appends a chunk and reports whether the parser is still
+// waiting for a closing tag. The old bytes were already scanned in the
+// preceding Add; only their last len(tag)-1 bytes can start a split tag.
+// The caller always runs its normal parser on the final chunk.
+func appendToolDelta(buf *strings.Builder, s string, waiting bool, tag string) bool {
+	before := buf.Len()
+	buf.WriteString(s)
+	return waiting && !strings.Contains(buf.String()[max(0, before-len(tag)+1):], tag)
 }
 
 // overlap returns the longest overlap between the suffix of s and the prefix of delim
