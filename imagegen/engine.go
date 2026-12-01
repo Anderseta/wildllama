@@ -751,6 +751,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	var runErr error
 	var decoded image.Image
+	pngValidated := false
 	eagerCUDA := false
 	retriedStep := false
 	retriedSeries := false
@@ -843,10 +844,12 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				break
 			}
 		} else if r.seriesRun == nil {
-			decoded, _ = readOutputPNG(output, p.Width, p.Height, true)
-		}
-		if decoded != nil {
-			break
+			var checkErr error
+			decoded, checkErr = readOutputPNG(output, p.Width, p.Height, r.Inpaint != nil)
+			if checkErr == nil {
+				pngValidated = true
+				break
+			}
 		}
 		// The failed process and its CPU/GPU resources have been fully closed.
 		// A saved PNG, cancellation, and unrelated errors must never trigger a
@@ -909,10 +912,10 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		}
 		return Result{Path: finalPath, MIMEType: "video/webm", VideoAttentionUsed: attentionUsed, Width: p.Width, Height: p.Height, Seed: seed, DurationSeconds: time.Since(start).Seconds(), RunnerRevision: runnerStatus.Revision}, runErr
 	}
-	if decoded == nil {
+	if !pngValidated {
 		log.emit(Progress{Phase: "validating_output", Message: "Verificando o PNG salvo"}, true)
 		var decodeErr error
-		decoded, decodeErr = readOutputPNG(output, p.Width, p.Height, true)
+		decoded, decodeErr = readOutputPNG(output, p.Width, p.Height, r.Inpaint != nil)
 		if decodeErr != nil {
 			_ = os.Remove(output)
 			if runErr != nil {

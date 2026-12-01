@@ -173,12 +173,17 @@ func (s *Server) videoGalleryHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
-	v := s.imageService()
+	status, result := s.imageService().videoGallery(c, day, zone, loc)
+	c.JSON(status, result)
+}
+
+// Build a detached response before writing to clients. The queue also uses mu
+// for cancellation, progress and publishing completed images and videos.
+func (v *imageService) videoGallery(c *gin.Context, day, zone string, loc *time.Location) (int, gin.H) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if err = v.loadVideoGalleryLocked(); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
+	if err := v.loadVideoGalleryLocked(); err != nil {
+		return 500, gin.H{"error": err.Error()}
 	}
 	if day == "" {
 		groups := map[string][]string{}
@@ -191,39 +196,32 @@ func (s *Server) videoGalleryHandler(c *gin.Context) {
 			days = append(days, imageGalleryDay{Day: key, Count: len(ids), DeleteToken: imageGalleryDeleteToken(key, zone, ids)})
 		}
 		sort.Slice(days, func(i, j int) bool { return days[i].Day > days[j].Day })
-		c.JSON(200, gin.H{"days": days, "today": time.Now().In(loc).Format(imageGalleryDate)})
-		return
+		return 200, gin.H{"days": days, "today": time.Now().In(loc).Format(imageGalleryDate)}
 	}
-	if _, err = time.Parse(imageGalleryDate, day); err != nil {
-		c.JSON(400, gin.H{"error": "dia inválido"})
-		return
+	if _, err := time.Parse(imageGalleryDate, day); err != nil {
+		return 400, gin.H{"error": "dia inválido"}
 	}
 	clips := v.dayVideosLocked(day, loc)
 	if c.Request.Method == "DELETE" {
 		if len(clips) == 0 || c.Query("token") != videoDayToken(day, zone, clips) {
-			c.JSON(409, gin.H{"error": "Os vídeos do dia mudaram. Atualize e confirme novamente."})
-			return
+			return 409, gin.H{"error": "Os vídeos do dia mudaram. Atualize e confirme novamente."}
 		}
 		for _, r := range clips {
 			if err := v.deleteVideoLocked(r); err != nil {
-				c.JSON(409, gin.H{"error": err.Error()})
-				return
+				return 409, gin.H{"error": err.Error()}
 			}
 		}
 		if err := v.persistJobsLocked(); err != nil {
-			c.JSON(500, gin.H{"error": err.Error()})
-			return
+			return 500, gin.H{"error": err.Error()}
 		}
-		c.JSON(200, gin.H{"deleted": len(clips)})
-		return
+		return 200, gin.H{"deleted": len(clips)}
 	}
 	if before := c.Query("before"); before != "" {
 		// The timestamp + ID cursor stays valid if an earlier page is deleted.
 		stamp, id, ok := strings.Cut(before, "|")
 		when, err := time.Parse(time.RFC3339Nano, stamp)
 		if !ok || err != nil || !imageSafeID(id) {
-			c.JSON(400, gin.H{"error": "cursor inválido"})
-			return
+			return 400, gin.H{"error": "cursor inválido"}
 		}
 		start := sort.Search(len(clips), func(i int) bool {
 			return clips[i].Created.Before(when) || clips[i].Created.Equal(when) && clips[i].ID < id
@@ -239,7 +237,7 @@ func (s *Server) videoGalleryHandler(c *gin.Context) {
 	if clips == nil {
 		clips = []videoRecord{}
 	}
-	c.JSON(200, gin.H{"videos": clips, "next": next})
+	return 200, gin.H{"videos": clips, "next": next}
 }
 
 func openVideoRoot(r videoRecord) (*os.Root, error) {
@@ -304,37 +302,39 @@ func removeVideoOutput(r videoRecord) error {
 	return nil
 }
 func (s *Server) videoDetailHandler(c *gin.Context) {
-	v := s.imageService()
-	id := c.Param("id")
-	if c.Request.Method == "DELETE" {
+	status, result := s.imageService().videoDetail(c.Param("id"), c.Request.Method == "DELETE")
+	if result == nil {
+		c.Status(status)
+		return
+	}
+	c.JSON(status, result)
+}
+
+func (v *imageService) videoDetail(id string, remove bool) (int, any) {
+	if remove {
 		v.mu.Lock()
 		defer v.mu.Unlock()
 	}
 	r, err := v.readVideo(id)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			c.Status(404)
-		} else {
-			c.JSON(500, gin.H{"error": err.Error()})
+			return 404, nil
 		}
-		return
+		return 500, gin.H{"error": err.Error()}
 	}
-	if c.Request.Method == "DELETE" {
-		if err = v.deleteVideoLocked(r.videoRecord); err != nil {
-			c.JSON(409, gin.H{"error": err.Error()})
-			return
+	if remove {
+		if err := v.deleteVideoLocked(r.videoRecord); err != nil {
+			return 409, gin.H{"error": err.Error()}
 		}
 		if err := v.persistJobsLocked(); err != nil {
-			c.JSON(500, gin.H{"error": err.Error()})
-			return
+			return 500, gin.H{"error": err.Error()}
 		}
-		c.JSON(200, gin.H{"deleted": true})
-		return
+		return 200, gin.H{"deleted": true}
 	}
 	if r.Details == nil {
 		r.Details = legacyVideoDetails(r.videoRecord)
 	}
-	c.JSON(200, r)
+	return 200, r
 }
 func (s *Server) videoPosterHandler(c *gin.Context) {
 	v := s.imageService()

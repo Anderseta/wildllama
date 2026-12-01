@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,6 +13,16 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+type videoGalleryTestWriter struct {
+	*httptest.ResponseRecorder
+	beforeWrite func()
+}
+
+func (w videoGalleryTestWriter) WriteHeader(status int) {
+	w.beforeWrite()
+	w.ResponseRecorder.WriteHeader(status)
+}
 
 func TestVideoGallerySurvivesHistoryPruningAndDeletesOnlyManagedClips(t *testing.T) {
 	s, v, _, _, _ := newImageTestService(t)
@@ -29,7 +40,11 @@ func TestVideoGallerySurvivesHistoryPruningAndDeletesOnlyManagedClips(t *testing
 	}
 	day := "/api/videos/gallery?tz=America%2FSao_Paulo"
 	get := func(method, path string) []byte {
-		resp := imageTestHTTP(router, method, path, nil, "")
+		resp := videoGalleryTestWriter{httptest.NewRecorder(), func() {
+			require.True(t, v.mu.TryLock(), "a slow gallery client would block the generation queue")
+			v.mu.Unlock()
+		}}
+		router.ServeHTTP(resp, httptest.NewRequest(method, path, nil))
 		require.Equal(t, 200, resp.Code, resp.Body.String())
 		return resp.Body.Bytes()
 	}
