@@ -2,12 +2,46 @@ package server
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
 )
+
+func parseEmbeddingItem(fields map[string]any) (embeddingInput, error) {
+	var item embeddingInput
+	for key, value := range fields {
+		if _, ok := value.(string); !ok {
+			return item, fmt.Errorf("input.%s must be a string", key)
+		}
+		switch key {
+		case "text", "image", "audio":
+		case "video":
+			return item, errors.New("input.video not supported")
+		default:
+			return item, fmt.Errorf("unknown input field %q", key)
+		}
+	}
+
+	item.text, _ = fields["text"].(string)
+	// The runner binds media to prompt markers by position. JSON object key
+	// order must not change the embedding for the same document.
+	for _, key := range [...]string{"image", "audio"} {
+		if encoded, ok := fields[key].(string); ok {
+			raw, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				return item, fmt.Errorf("input.%s: %w", key, err)
+			}
+			item.media = append(item.media, raw)
+		}
+	}
+	if item.text == "" && len(item.media) == 0 {
+		return item, errors.New("input item has no text, image, or audio")
+	}
+	return item, nil
+}
 
 // Validate aggregate work before decoding media or reserving a model. A compact
 // list of repeated strings can otherwise allocate arbitrarily many full vectors.

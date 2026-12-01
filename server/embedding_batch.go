@@ -191,9 +191,19 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 			vectors, count, err = batcher.EmbeddingBatch(ctx, values)
 		}
 		var status api.StatusError
-		if len(group) == 1 || (errors.As(err, &status) && status.StatusCode == 413) {
+		tooLarge := errors.As(err, &status) && status.StatusCode == 413
+		if tooLarge && len(group) >= 4 {
+			// The runner can have a lower physical limit than it advertised.
+			// Repack from the same offset. Only successful work advances it.
+			maxItems = len(group) / 2
+			continue
+		}
+		if len(group) == 1 || tooLarge {
 			vectors, count, err = make([][]float32, len(group)), 0, nil
 			for i, job := range group {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, true, err
+				}
 				var n int
 				vectors[i], n, err = single(embeddingInput{text: job.text})
 				if err != nil {

@@ -1144,53 +1144,15 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		req.Runner = runner
 	}
 
-	// embedInput is one item from the input list: its text plus whatever
-	// media blobs it carries. Items without media go through the plain
-	// text embed path; items with media go through the runner's media-aware
-	// embed.
-	type embedInput = embeddingInput
-
-	input := make([]embedInput, 0, items)
-
-	// parseMultimodalItem reads one map-shaped input item. Any of "text",
-	// "image", "audio" are accepted (short names, base64-encoded blobs for
-	// media); "video" exists in the config but the runner has no video tower
-	// yet, so it's a hard error rather than silently ignored.
-	parseMultimodalItem := func(m map[string]any) (embedInput, error) {
-		var item embedInput
-		for key, v := range m {
-			str, ok := v.(string)
-			if !ok {
-				return item, fmt.Errorf("input.%s must be a string", key)
-			}
-			switch key {
-			case "text":
-				item.text = str
-			case "image", "audio":
-				raw, err := base64.StdEncoding.DecodeString(str)
-				if err != nil {
-					return item, fmt.Errorf("input.%s: %v", key, err)
-				}
-				item.media = append(item.media, raw)
-			case "video":
-				return item, fmt.Errorf("input.video not supported")
-			default:
-				return item, fmt.Errorf("unknown input field %q", key)
-			}
-		}
-		if item.text == "" && len(item.media) == 0 {
-			return item, errors.New("input item has no text, image, or audio")
-		}
-		return item, nil
-	}
+	input := make([]embeddingInput, 0, items)
 
 	switch i := req.Input.(type) {
 	case string:
 		if i != "" {
-			input = append(input, embedInput{text: i})
+			input = append(input, embeddingInput{text: i})
 		}
 	case map[string]any:
-		item, err := parseMultimodalItem(i)
+		item, err := parseEmbeddingItem(i)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
@@ -1200,9 +1162,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		for _, v := range i {
 			switch v := v.(type) {
 			case string:
-				input = append(input, embedInput{text: v})
+				input = append(input, embeddingInput{text: v})
 			case map[string]any:
-				item, err := parseMultimodalItem(v)
+				item, err := parseEmbeddingItem(v)
 				if err != nil {
 					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 					return
@@ -1316,7 +1278,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return truncated, true, nil
 	}
 
-	embedWithRetry := func(ctx context.Context, item embedInput, prepared bool) ([]float32, int, error) {
+	embedWithRetry := func(ctx context.Context, item embeddingInput, prepared bool) ([]float32, int, error) {
 		text := item.text
 		var retryTokens []int
 		reuseTokens := false

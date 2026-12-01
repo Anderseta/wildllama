@@ -1674,7 +1674,7 @@ Generate embeddings from a model
 ### Parameters
 
 - `model`: name of model to generate embeddings from
-- `input`: text or list of text to generate embeddings for. To embed media (images or audio) alongside text on models that accept multimodal embeddings, each entry may instead be an object with any of `text` (string), `image` (base64-encoded bytes), `audio` (base64-encoded bytes). In a list, entries can mix plain strings and such objects; each object owns its own media. `video` is not currently accepted.
+- `input`: text or list of text to generate embeddings for. On models that support multimodal embeddings, each entry may be an object with any of `text` (string), `image` (base64-encoded bytes), and `audio` (base64-encoded bytes). When both media fields are present, the runner receives the image first and the audio second. A list can mix plain strings and objects. Each object owns its media. The `video` field is unsupported.
 
 Advanced parameters:
 

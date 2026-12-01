@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -79,6 +80,61 @@ func TestEmbeddingBatchGroupingDedupAndFallback(t *testing.T) {
 }
 
 func rawEmbedding(v []float32) ([]float32, error) { return v, nil }
+
+type limitedEmbeddingBatch struct {
+	batchFixture
+	attempts []int
+}
+
+func (*limitedEmbeddingBatch) EmbeddingBatchLimits() (int, int) { return 16, 2048 }
+func (f *limitedEmbeddingBatch) EmbeddingBatch(ctx context.Context, inputs []string) ([][]float32, int, error) {
+	f.attempts = append(f.attempts, len(inputs))
+	if len(inputs) > 4 {
+		return nil, 0, api.StatusError{StatusCode: 413}
+	}
+	return f.batchFixture.EmbeddingBatch(ctx, inputs)
+}
+
+func TestEmbeddingBatchAdaptsToPhysicalLimit(t *testing.T) {
+	f := &limitedEmbeddingBatch{}
+	cache := make(map[string][]int)
+	inputs := make([]embeddingInput, 64)
+	for i := range inputs {
+		inputs[i].text = fmt.Sprintf("%d%s", i, strings.Repeat("x", i))
+	}
+	inputs = append(inputs, inputs[7])
+	singles := 0
+	result, count, used, err := prepareEmbeddingBatch(t.Context(), f, inputs,
+		func(text string, tokens []int) { cache[text] = tokens }, func() { clear(cache) },
+		func(text string) ([]int, error) { return cache[text], nil },
+		func(text string) (string, bool, error) { return text, false, nil },
+		func(item embeddingInput) ([]float32, int, error) {
+			singles++
+			return []float32{float32(len(item.text)), 1}, 1, nil
+		}, rawEmbedding)
+	if err != nil || !used || count != 64 || len(result) != len(inputs) {
+		t.Fatalf("count=%d, vectors=%d, used=%v, err=%v", count, len(result), used, err)
+	}
+	for i, item := range inputs {
+		if result[i][0] != float32(len(item.text)) {
+			t.Fatalf("wrong vector at %d", i)
+		}
+	}
+	t.Logf("%d native calls for 64 unique inputs (%d batch, %d individual)", len(f.attempts)+singles, len(f.attempts), singles)
+	if len(f.attempts) != 18 || !slices.Equal(f.attempts[:2], []int{16, 8}) || singles != 0 {
+		t.Fatalf("batch sizes=%v, singles=%d", f.attempts, singles)
+	}
+}
+
+func TestEmbeddingMediaOrder(t *testing.T) {
+	item := map[string]any{"audio": "YQ==", "text": "both", "image": "aQ=="}
+	for range 64 {
+		got, err := parseEmbeddingItem(item)
+		if err != nil || got.text != "both" || len(got.media) != 2 || string(got.media[0]) != "i" || string(got.media[1]) != "a" {
+			t.Fatalf("unexpected runner input %+v, err=%v", got, err)
+		}
+	}
+}
 
 func TestIndividualEmbeddingReuseExcludesMedia(t *testing.T) {
 	input := []embeddingInput{{text: "same"}, {text: "same", media: [][]byte{{2}}}, {text: "same"}, {text: "same", media: [][]byte{{4}}}}
