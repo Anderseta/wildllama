@@ -1,5 +1,6 @@
 #include "core/wildimage_fp8.h"
 #include "core/wildimage_flash_values.h"
+#include "core/wildimage_h3_values.h"
 #include "core/wildimage_scaled_projection.h"
 #include "core/cuda/runtime.h"
 #include <cuda_fp8.h>
@@ -295,6 +296,37 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
 }
 }
 
+namespace wildimage_h3_values {
+// One warp packs a full channel row, including non-contiguous head groups.
+static __global__ void pack_values(const float* src, half2* dst, int64_t tokens, size_t head_stride, size_t token_stride) {
+    const int64_t token = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
+    if (token >= tokens) return;
+    const auto* from = src + blockIdx.y * head_stride + token * token_stride + 4 * threadIdx.x;
+    auto* to = dst + (int64_t(blockIdx.y) * tokens + token) * 64 + 2 * threadIdx.x;
+    for (int i = 0; i < 2; ++i) {
+        to[i] = __floats2half2_rn(__fmaf_rn(from[2*i], 1.f/128.f, 0.f),
+                                  __fmaf_rn(from[2*i+1], 1.f/128.f, 0.f));
+    }
+}
+
+static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+    ggml_ext_tensor_desc out;
+    return shape(node->src, 1, nullptr, &out) && node->type == out.type &&
+           !std::memcmp(node->ne, out.ne, sizeof(out.ne)) && ggml_is_contiguous(node);
+}
+
+static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+    ggml_ext_gpu_context gpu;
+    if (!sd_cuda::cuda_context(e->backend, &gpu)) return GGML_STATUS_FAILED;
+    auto* src = nodes[0]->src[0];
+    const dim3 block(32, 8), grid(unsigned((src->ne[2] + 7) / 8), unsigned(src->ne[1]));
+    pack_values<<<grid, block, 0, static_cast<cudaStream_t>(gpu.stream)>>>(
+        static_cast<const float*>(src->data), static_cast<half2*>(nodes[0]->data),
+        src->ne[2], src->nb[1] / sizeof(float), src->nb[2] / sizeof(float));
+    return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+}
+}
+
 void wildimage_register_fp8(ggml_backend_dev_t device) {
     const auto info = sd_cuda::cuda_device_info(device);
     int major = 0, minor = 0;
@@ -339,5 +371,10 @@ void wildimage_register_fp8(ggml_backend_dev_t device) {
     values.custom_op = wildimage_flash_values::operation();
     values.supports = wildimage_flash_values::supports;
     values.execute = wildimage_flash_values::execute;
+    GGML_ASSERT(ggml_ext_register_kernel_ex(device, &values, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+    values.name = "wildimage.h3_video_values.cuda.v1";
+    values.custom_op = wildimage_h3_values::operation();
+    values.supports = wildimage_h3_values::supports;
+    values.execute = wildimage_h3_values::execute;
     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &values, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 }

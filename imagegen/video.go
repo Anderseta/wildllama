@@ -25,6 +25,8 @@ func (p Profile) IsMiniMaxVideo() bool {
 
 const WanAttentionCuTe = "cute"
 const WanAttentionSageFP8 = "sage_fp8"
+const MiniMaxAttentionFlash = "flash"
+const MiniMaxAttentionSage = "sage"
 
 type VideoOptions struct {
 	Frames           int    `json:"frames"`
@@ -40,6 +42,13 @@ func (v VideoOptions) AttentionPreference() string {
 	return v.AttentionBackend
 }
 
+func (v VideoOptions) MiniMaxAttentionPreference() string {
+	if v.AttentionBackend == "" || v.AttentionBackend == "auto" {
+		return MiniMaxAttentionFlash
+	}
+	return v.AttentionBackend
+}
+
 // CPUFallbackError applies both at admission and after the two CUDA attempts.
 func (v *VideoOptions) CPUFallbackError() error {
 	if v == nil {
@@ -47,6 +56,9 @@ func (v *VideoOptions) CPUFallbackError() error {
 	}
 	if v.AttentionPreference() == WanAttentionSageFP8 {
 		return errors.New("VRAM insuficiente para o vídeo. SageAttention FP8 executa na GPU. Reduza o número de quadros ou a resolução.")
+	}
+	if v.AttentionBackend == MiniMaxAttentionSage {
+		return errors.New("SageAttention do MiniMax requer CUDA. Libere VRAM, reduza o vídeo ou escolha Flash Attention para permitir a tentativa na CPU.")
 	}
 	if !v.AllowCPUFallback {
 		return errors.New("VRAM insuficiente para o vídeo. Reduza os quadros ou a resolução, libere VRAM ou habilite a tentativa na CPU.")
@@ -112,8 +124,10 @@ func (v VideoOptions) ValidateFor(p Profile) error {
 	if v.FPS != 24 || v.Frames < 5 || v.Frames > 241 || (v.Frames-5)%17 != 0 {
 		return errors.New("MiniMax H3 usa 24 FPS e contagens de 5 + 17n quadros")
 	}
-	if v.AttentionBackend != "" && v.AttentionBackend != "auto" {
-		return errors.New("MiniMax H3 usa atenção automática")
+	switch v.MiniMaxAttentionPreference() {
+	case MiniMaxAttentionFlash, MiniMaxAttentionSage:
+	default:
+		return errors.New("atenção inválida para o MiniMax H3")
 	}
 	return nil
 }

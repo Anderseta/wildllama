@@ -985,7 +985,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	}
 	if r.Video != nil {
 		cmd.Env = append(cmd.Env, "WILDLLAMA_VIDEO_PROGRESS=1")
-		if mode != imageRAMCPU && r.Video.AttentionPreference() == WanAttentionSageFP8 {
+		if p.IsWanRapid() && mode != imageRAMCPU && r.Video.AttentionPreference() == WanAttentionSageFP8 {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_WAN_ATTENTION="+WanAttentionSageFP8)
 		}
 		if p.IsWanRapid() && mode != imageRAMCPU && (p.Steps > 1 || p.CFGScale > 1) {
@@ -1169,12 +1169,18 @@ func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int
 	if p.CPUThreads > 0 {
 		args = append(args, "--threads", strconv.Itoa(p.CPUThreads))
 	}
-	if p.FlashAttention {
+	flash, sage := p.FlashAttention, p.SageAttention
+	if r.Video != nil && p.IsMiniMaxVideo() {
+		// Eligible diffusion layers can use Sage. The encoder, VAE and
+		// unsupported diffusion shapes retain the existing flash path.
+		flash, sage = true, r.Video.MiniMaxAttentionPreference() == MiniMaxAttentionSage
+	}
+	if flash {
 		args = append(args, "--flash-attn", "on")
 	} else {
 		args = append(args, "--flash-attn", "off")
 	}
-	if p.SageAttention && mode != imageRAMCPU {
+	if sage && mode != imageRAMCPU {
 		args = append(args, "--sage-attn")
 	}
 	if p.VAETiling {

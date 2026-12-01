@@ -39,7 +39,7 @@ func defaultVideoProfile() videoProfile {
 }
 
 func defaultMiniMaxVideoProfile() videoProfile {
-	return videoProfile{Recipe: imagegen.MiniMaxVideoPackageID, Width: 832, Height: 480, Steps: 8, CFG: 1, VideoOptions: imagegen.VideoOptions{Frames: 56, FPS: 24, AttentionBackend: "auto"}, Reserve: imagegen.DefaultVRAMReserveMiB}
+	return videoProfile{Recipe: imagegen.MiniMaxVideoPackageID, Width: 832, Height: 480, Steps: 8, CFG: 1, VideoOptions: imagegen.VideoOptions{Frames: 56, FPS: 24, AttentionBackend: imagegen.MiniMaxAttentionFlash}, Reserve: imagegen.DefaultVRAMReserveMiB}
 }
 
 func (p videoProfile) runtimeProfile(mode string) imageProfile {
@@ -51,7 +51,7 @@ func (p videoProfile) runtimeProfile(mode string) imageProfile {
 		return imageProfile{Name: "MiniMax H3 · TriPRISM TurboFusion W4A8", ExecutionMode: "exclusive", Profile: imagegen.Profile{ID: model, ModelID: model,
 			DiffusionModel: p.Diffusion, TextEncoder: p.Encoder, VisionEncoder: p.Encoder, VAE: p.VAE, AudioVAE: p.AudioVAE,
 			Width: p.Width, Height: p.Height, Steps: p.Steps, CFGScale: p.CFG, Sampler: "euler", Scheduler: "discrete",
-			OffloadToCPU: true, StageComponents: true, FlashAttention: true, VAETiling: true, MaxRAMMiB: p.RAM, VRAMReserveMiB: p.Reserve}}
+			OffloadToCPU: true, StageComponents: true, FlashAttention: true, SageAttention: p.MiniMaxAttentionPreference() == imagegen.MiniMaxAttentionSage, VAETiling: true, MaxRAMMiB: p.RAM, VRAMReserveMiB: p.Reserve}}
 	}
 	model := imagegen.WanRapidI2V
 	if mode == "t2v" {
@@ -148,6 +148,9 @@ func (v *imageService) loadVideoRecipe(mode, recipe string) (videoProfile, error
 	}
 	if err == nil {
 		err = json.Unmarshal(data, &p)
+		if recipe == imagegen.MiniMaxVideoPackageID {
+			p.AttentionBackend = p.MiniMaxAttentionPreference()
+		}
 	}
 	return p, err
 }
@@ -278,7 +281,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		if recipe == "" {
 			p.AttentionBackend = p.AttentionPreference()
 		} else {
-			p.AttentionBackend = "auto"
+			p.AttentionBackend = p.MiniMaxAttentionPreference()
 		}
 		if err := writeImageJSON(v.videoProfilePath(mode, recipe), p); err != nil {
 			c.JSON(500, gin.H{"error": err.Error()})
@@ -296,6 +299,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	response := gin.H{"profile": profile, "output_dir": filepath.Join(out, "videos")}
 	if recipe == imagegen.MiniMaxVideoPackageID {
 		files := imagegen.MiniMaxVideoComponents()
+		response["attention_backends"] = []string{imagegen.MiniMaxAttentionFlash, imagegen.MiniMaxAttentionSage}
 		response["components"] = files
 		configured := map[string]string{"diffusion": profile.Diffusion, "text_encoder": profile.Encoder, "vae": profile.VAE, "audio_vae": profile.AudioVAE}
 		if configured["text_encoder"] == "" {

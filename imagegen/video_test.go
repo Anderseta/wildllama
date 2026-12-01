@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -342,4 +343,23 @@ func TestMiniMaxVideoNativeProfileAndAudio(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audio-video.webm")
 	require.NoError(t, os.WriteFile(path, data, 0600))
 	require.NoError(t, checkWebM(path, 2, 0, 0, true))
+}
+
+func TestMiniMaxVideoAttentionModes(t *testing.T) {
+	for _, id := range []string{MiniMaxVideoI2V, MiniMaxVideoT2V} {
+		p := Profile{ModelID: id}
+		for _, choice := range []string{"", "auto", MiniMaxAttentionFlash, MiniMaxAttentionSage} {
+			v := VideoOptions{Frames: 56, FPS: 24, AttentionBackend: choice, AllowCPUFallback: true}
+			require.NoError(t, v.ValidateFor(p))
+			for _, mode := range []imageMemoryMode{imageGPUResident, imageRAMGPU, imageRAMCPU} {
+				args := buildArgumentsForMode(p, Request{Video: &v}, "job", "out", 17, mode)
+				require.Equal(t, "on", imageArgument(t, args, "--flash-attn"))
+				require.Equal(t, choice == MiniMaxAttentionSage && mode != imageRAMCPU, slices.Contains(args, "--sage-attn"))
+			}
+			require.Equal(t, choice == MiniMaxAttentionSage, v.CPUFallbackError() != nil)
+		}
+	}
+	for _, choice := range []string{MiniMaxAttentionFlash, MiniMaxAttentionSage} {
+		require.Error(t, (VideoOptions{Frames: 33, FPS: 16, AttentionBackend: choice}).ValidateFor(Profile{ModelID: WanRapidI2V}))
+	}
 }

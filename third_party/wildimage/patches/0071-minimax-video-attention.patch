@@ -1,0 +1,128 @@
+--- a/src/core/ggml_extend.h
++++ b/src/core/ggml_extend.h
+@@ -184,7 +184,8 @@
+                                     bool skip_reshape     = false,
+                                     bool flash_attn       = false,
+                                     float kv_scale        = 1.0f,
+-                                    bool* used_flash_attn = nullptr);
++                                    bool* used_flash_attn = nullptr,
++                                    bool h3_video_values  = false);
+ 
+ ggml_tensor* ggml_ext_layer_norm(GGMLRunnerContext* runner_ctx,
+                                  ggml_tensor* x,
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -314,6 +314,7 @@
+         int64_t head_dim;
+         float head_chunk_budget_gib = DEFAULT_ATTN_CHUNK_BUDGET_GIB;
+         bool split_projections;
++        bool pack_video_values = false;
+ 
+         Attention(int64_t hidden_size,
+                   int64_t heads,
+@@ -467,7 +468,7 @@
+                                               nullptr,
+                                               true,
+                                               ctx->flash_attn_enabled,
+-                                              1.f / 128.f);
++                                              1.f / 128.f, nullptr, pack_video_values);
+             return out;
+         }
+ 
+@@ -1333,6 +1334,7 @@
+             for (auto block : blocks) {
+                 if (auto attention = dynamic_cast<Attention*>(block)) {
+                     attention->head_chunk_budget_gib = head_chunk_budget_gib;
++                    attention->pack_video_values = config.audio_latent_channels > 0;
+                 }
+             }
+             LOG_INFO("MiniMax-H3 attention chunk budget: %.3g GiB (0 disables grouping)", head_chunk_budget_gib);
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_runner.h"
++#include "core/wildimage_h3_values.h"
+ 
+ ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
+     auto ctx = runner_ctx->ggml_ctx;
+@@ -628,7 +629,8 @@
+                                     bool skip_reshape,
+                                     bool flash_attn,
+                                     float kv_scale,
+-                                    bool* used_flash_attn) {
++                                    bool* used_flash_attn,
++                                    bool h3_video_values) {
+     auto ctx     = runner_ctx->ggml_ctx;
+     auto backend = runner_ctx->backend;
+     if (runner_ctx->attn_scale > 0.f) {
+@@ -668,6 +670,14 @@
+ 
+     ggml_tensor* kqv = nullptr;
+ 
++    ggml_tensor* packed_v = nullptr;
++#ifndef SD_USE_UPSTREAM_GGML
++    if (h3_video_values && (flash_attn || sage_attn) && kv_scale == 1.f / 128.f &&
++        d_head == 128 && sd_backend_is(backend, "CUDA")) {
++        packed_v = wildimage_h3_values::pack(ctx, backend, v);
++    }
++#endif
++
+     auto build_kqv = [&](ggml_tensor* q_in, ggml_tensor* k_in, ggml_tensor* v_in, ggml_tensor* mask_in) -> ggml_tensor* {
+         const bool pad_head = d_head > 0 && d_head < 64 && q_in->ne[0] == d_head && k_in->ne[0] == d_head &&
+                               q_in->type == GGML_TYPE_F32 && k_in->type == GGML_TYPE_F32 &&
+@@ -683,15 +693,19 @@
+         }
+         k_in = ggml_ext_attention_key_f16(runner_ctx, k_in);
+ 
+-        if (kv_scale != 1.0f) {
+-            v_in = ggml_ext_scale(runner_ctx, v_in, kv_scale);
+-        }
+-        v_in       = ggml_permute(ctx, v_in, 0, 2, 1, 3);
+-        auto v_f16 = ggml_cast(ctx, v_in, GGML_TYPE_F16);
+-        if (!ggml_backend_supports_op(backend, v_f16)) {
+-            v_f16 = ggml_cast(ctx, ggml_ext_cont(runner_ctx, v_in), GGML_TYPE_F16);
+-        }
+-        v_in = v_f16;
++        if (packed_v) {
++            v_in = packed_v;
++        } else {
++            if (kv_scale != 1.0f) {
++                v_in = ggml_ext_scale(runner_ctx, v_in, kv_scale);
++            }
++            v_in = ggml_permute(ctx, v_in, 0, 2, 1, 3);
++            auto v_f16 = ggml_cast(ctx, v_in, GGML_TYPE_F16);
++            if (!ggml_backend_supports_op(backend, v_f16)) {
++                v_f16 = ggml_cast(ctx, ggml_ext_cont(runner_ctx, v_in), GGML_TYPE_F16);
++            }
++            v_in = v_f16;
++        }
+         v_in = ggml_reshape_3d(ctx, v_in, v_in->ne[0], L_k, n_kv_head * N);
+ 
+         if (mask_in != nullptr) {
+@@ -728,9 +742,9 @@
+     if (sage_attn && mask == nullptr && d_head > 0 && d_head <= 128) {
+         auto q_in                 = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, q->type == GGML_TYPE_F32 ? q : ggml_cast(ctx, q, GGML_TYPE_F32)), d_head, L_q, n_head, N);
+         auto k_in                 = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, k->type == GGML_TYPE_F32 ? k : ggml_cast(ctx, k, GGML_TYPE_F32)), d_head, L_k, n_kv_head, N);
+-        auto v_in                 = ggml_ext_cont(runner_ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
++        auto v_in                 = packed_v ? packed_v : ggml_ext_cont(runner_ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
+         const int64_t padded_head = d_head <= 64 ? 64 : 128;
+-        if ((padded_head != d_head || kv_scale != 1.0f) && v_in->type != GGML_TYPE_F32) {
++        if (!packed_v && (padded_head != d_head || kv_scale != 1.0f) && v_in->type != GGML_TYPE_F32) {
+             v_in = ggml_cast(ctx, v_in, GGML_TYPE_F32);
+         }
+         if (padded_head != d_head) {
+@@ -741,9 +755,9 @@
+         }
+         if (kv_scale != 1.0f) {
+             k_in = ggml_ext_scale(runner_ctx, k_in, kv_scale);
+-            v_in = ggml_ext_scale(runner_ctx, v_in, kv_scale);
+-        }
+-        v_in     = ggml_cast(ctx, v_in, GGML_TYPE_F16);
++            if (!packed_v) v_in = ggml_ext_scale(runner_ctx, v_in, kv_scale);
++        }
++        if (!packed_v) v_in = ggml_cast(ctx, v_in, GGML_TYPE_F16);
+         auto out = ggml_ext_sage_attn(runner_ctx, q_in, k_in, v_in, scale / kv_scale, GGML_SAGE_ATTN_AUTO);
+         if (ggml_backend_supports_op(backend, out)) {
+             kqv = kv_scale != 1.0f ? ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale) : out;

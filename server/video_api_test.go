@@ -261,9 +261,12 @@ func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	require.Len(t, result.Components, 4)
 	p := result.Profile
 	require.Equal(t, recipe, p.Recipe)
+	require.Equal(t, imagegen.MiniMaxAttentionFlash, p.AttentionBackend)
+	require.Contains(t, get.Body.String(), `"attention_backends":["flash","sage"]`)
 	require.Equal(t, 8, p.Steps)
 	require.Equal(t, 24, p.FPS)
 	p.Frames = 73
+	p.AttentionBackend = imagegen.MiniMaxAttentionSage
 	body, err := json.Marshal(p)
 	require.NoError(t, err)
 	require.Equal(t, 200, imageTestHTTP(router, "PUT", url, body, "application/json").Code)
@@ -271,6 +274,7 @@ func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	other, err := svc.loadVideoRecipe("i2v", recipe)
 	require.NoError(t, err)
 	require.Equal(t, p, other)
+	require.True(t, other.runtimeProfile("i2v").SageAttention)
 	require.Equal(t, 202, imageTestHTTP(router, "POST", "/api/videos/install", []byte(`{"request_id":"wan-one"}`), "application/json").Code)
 	for _, mode := range []string{"t2v", "i2v"} {
 		res := imageTestHTTP(router, "POST", "/api/videos/install?mode="+mode+"&recipe="+recipe, []byte(`{"request_id":"h3-`+mode+`"}`), "application/json")
@@ -285,8 +289,14 @@ func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, files["audio_vae"], installed.AudioVAE)
 	require.Equal(t, 73, installed.Frames)
+	require.Equal(t, imagegen.MiniMaxAttentionSage, installed.AttentionBackend)
 	wan, err := svc.loadVideoProfile("i2v")
 	require.NoError(t, err)
 	require.Empty(t, wan.Diffusion)
+	require.Equal(t, imagegen.WanAttentionCuTe, wan.AttentionBackend)
 	require.ErrorContains(t, svc.applyVideoPackage(job, files), "editados")
+	require.NoError(t, os.WriteFile(svc.videoProfilePath("i2v", recipe), []byte(`{"attention_backend":"auto"}`), 0600))
+	legacy, err := svc.loadVideoRecipe("t2v", recipe)
+	require.NoError(t, err)
+	require.Equal(t, imagegen.MiniMaxAttentionFlash, legacy.AttentionBackend)
 }
