@@ -64,7 +64,7 @@
 +    ggml_tensor* packed_v = nullptr;
 +#ifndef SD_USE_UPSTREAM_GGML
 +    if (h3_video_values && (flash_attn || sage_attn) && kv_scale == 1.f / 128.f &&
-+        d_head == 128 && sd_backend_is(backend, "CUDA")) {
++        d_head == 128 && wildimage_h3_values::worth_packing(v, sage_attn) && sd_backend_is(backend, "CUDA")) {
 +        packed_v = wildimage_h3_values::pack(ctx, backend, v);
 +    }
 +#endif

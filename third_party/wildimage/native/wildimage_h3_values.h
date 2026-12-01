@@ -4,6 +4,12 @@
 #include "ggml-ext.h"
 
 namespace wildimage_h3_values {
+// Small inputs are cheaper on the original graph. Contiguous Flash inputs
+// also retain the backend's existing attention fusion.
+inline bool worth_packing(const ggml_tensor* v, bool sage) {
+    return ggml_nelements(v) >= (1 << 20) && (sage || !ggml_is_contiguous(v));
+}
+
 // H3 audiovisual V is [128, heads, tokens]. Both attention backends consume
 // [128, tokens, heads] after scaling by 1/128 and rounding once to half.
 inline bool shape(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {

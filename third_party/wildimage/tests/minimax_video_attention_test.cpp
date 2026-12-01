@@ -39,7 +39,8 @@ static void compare(ggml_backend_t gpu, int tokens, bool sage, bool sliced) {
                                                   1.f / 128.f, nullptr, variant == 1);
         graphs[variant] = ggml_new_graph(ctx);
         ggml_build_forward_expand(graphs[variant], outputs[variant]);
-        GGML_ASSERT(contains(graphs[variant], GGML_OP_CUSTOM, wildimage_h3_values::operation()) == (variant == 1));
+        bool expected_pack = variant == 1 && int64_t(tokens) * width * heads >= (1 << 20) && (sliced || sage);
+        GGML_ASSERT(contains(graphs[variant], GGML_OP_CUSTOM, wildimage_h3_values::operation()) == expected_pack);
         GGML_ASSERT(sage ? contains(graphs[variant], GGML_OP_CUSTOM, sd_ggml_sage_attn_op())
                          : contains(graphs[variant], GGML_OP_FLASH_ATTN_EXT));
     }
@@ -97,6 +98,8 @@ int main() {
     for (bool sage : {false, true}) {
         compare(gpu, 129, sage, false);
         compare(gpu, 1025, sage, true);
+        compare(gpu, 4097, sage, false);
+        compare(gpu, 4097, sage, true);
     }
     ggml_backend_free(gpu);
 }
