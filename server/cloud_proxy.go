@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buger/jsonparser"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 
@@ -115,13 +116,6 @@ func cloudPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 			return
 		}
 
-		normalizedBody, err := replaceJSONModelField(body, modelRef.Base)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			c.Abort()
-			return
-		}
-
 		// Keep server-side web search on the local compatibility middleware path.
 		// The converted model requests use Ollama's /api/chat contract, including
 		// for cloud models; all other cloud compatibility traffic remains raw
@@ -132,6 +126,12 @@ func cloudPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 			return
 		}
 
+		normalizedBody, err := replaceJSONModelField(body, modelRef.Base)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			c.Abort()
+			return
+		}
 		proxyCloudRequest(c, normalizedBody, disabledOperation)
 		c.Abort()
 	}
@@ -332,17 +332,35 @@ func readRequestBody(r *http.Request) ([]byte, error) {
 }
 
 func extractModelField(body []byte) (string, bool) {
-	if len(body) == 0 {
+	if !json.Valid(body) {
+		return "", false
+	}
+	body = bytes.TrimSpace(body)
+	if body[0] != '{' {
 		return "", false
 	}
 
-	var payload map[string]json.RawMessage
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", false
+	// Inspect top-level fields without copying messages or base64 attachments.
+	// As with a RawMessage map, the last exact key wins, including a null.
+	var raw []byte
+	err := jsonparser.ObjectEach(body, func(key, value []byte, kind jsonparser.ValueType, end int) error {
+		if string(key) == "model" {
+			raw = nil
+			if kind == jsonparser.String {
+				raw = body[end-len(value)-2 : end]
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		// encoding/json also accepts unpaired UTF-16 surrogates in field names.
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(body, &fields) != nil {
+			return "", false
+		}
+		raw = fields["model"]
 	}
-
-	raw, ok := payload["model"]
-	if !ok {
+	if len(raw) == 0 {
 		return "", false
 	}
 

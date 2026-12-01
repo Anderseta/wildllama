@@ -11,6 +11,40 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+func TestModelRoutingInspectsTheLastExactKey(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"Model":"other","messages":[{"model":"nested"}]}`, ""},
+		{`{"MODEL":"other","mo\u0064el":"  coder  ","Model":"other"}`, "coder"},
+		{`{"model":false,"model":"a\u002fb"}`, "a/b"},
+		{`{"model":"one","model":null}`, ""},
+		{`{"model":"one","model":42}`, ""},
+		{`{"model":"one","\ud800":true}`, "one"},
+		{`{"model":"a\ud800"}`, "a\uFFFD"},
+		{`{"model":"one","tail":[0,]}`, ""},
+		{`{"model":"one"}null`, ""},
+		{`null`, ""},
+	} {
+		got, ok := extractModelField([]byte(tc.body))
+		if got != tc.want || ok != (tc.want != "") {
+			t.Errorf("%s: model=%q ok=%v, want %q", tc.body, got, ok, tc.want)
+		}
+	}
+}
+
+func BenchmarkModelRoutingWithHistory(b *testing.B) {
+	turn := []byte(`{"role":"user","content":"` + string(bytes.Repeat([]byte{'x'}, 512)) + `"}`)
+	body := append([]byte(`{"messages":[`), bytes.Repeat(append(turn, ','), 511)...)
+	body = append(body, turn...)
+	body = append(body, `],"model":"local"}`...)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		if name, ok := extractModelField(body); !ok || name != "local" {
+			b.Fatal(name)
+		}
+	}
+}
+
 func TestReadRequestBodyReusesOnlyUnreadBytes(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString("abcdefgh"))
 	first, err := readRequestBody(req)
