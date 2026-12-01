@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -679,8 +680,8 @@ func (m *Model) String() string {
 		})
 	}
 
-	for k, v := range m.Options {
-		switch v := v.(type) {
+	for _, k := range slices.Sorted(maps.Keys(m.Options)) {
+		switch v := m.Options[k].(type) {
 		case []any:
 			for _, s := range v {
 				modelfile.Commands = append(modelfile.Commands, parser.Command{

@@ -27,6 +27,16 @@ import (
 	"github.com/ollama/ollama/version"
 )
 
+func TestModelfileParameterOrder(t *testing.T) {
+	m := Model{ModelPath: "weights", Options: map[string]any{
+		"temperature": 0.5, "stop": []any{"z", "a"}, "num_ctx": 128,
+	}}
+	want := "PARAMETER num_ctx 128\nPARAMETER stop z\nPARAMETER stop a\nPARAMETER temperature 0.5"
+	if !strings.Contains(m.String(), want) {
+		t.Fatalf("unexpected parameter order in %s", m.String())
+	}
+}
+
 func TestModelFromManifestReusesConfigReadForRunnerSelection(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	name := model.ParseName("legacy-runner-selection")

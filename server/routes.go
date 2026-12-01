@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"math/rand"
 	"net"
@@ -2123,14 +2124,14 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 
 	var params []string
 	cs := 30
-	for k, v := range m.Options {
-		switch val := v.(type) {
+	for _, k := range slices.Sorted(maps.Keys(m.Options)) {
+		switch val := m.Options[k].(type) {
 		case []any:
 			for _, nv := range val {
 				params = append(params, fmt.Sprintf("%-*s %#v", cs, k, nv))
 			}
 		default:
-			params = append(params, fmt.Sprintf("%-*s %#v", cs, k, v))
+			params = append(params, fmt.Sprintf("%-*s %#v", cs, k, val))
 		}
 	}
 	resp.Parameters = strings.Join(params, "\n")
