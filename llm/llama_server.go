@@ -3240,15 +3240,25 @@ type nativeTokenIDs []int
 func (ids *nativeTokenIDs) UnmarshalJSON(data []byte) error {
 	// The runner normally sends a compact array of decimal integers. Count it
 	// once so a long context doesn't repeatedly grow and copy the result.
-	if len(data) > 2 && data[0] == '[' {
-		comma := []byte(",")
-		values := make([]int, 0, 1+bytes.Count(data, comma))
-		for token := range bytes.SplitSeq(data[1:len(data)-1], comma) {
-			value, err := strconv.Atoi(string(token))
-			if err != nil {
+	end := len(data) - 1
+	if end > 1 && data[0] == '[' && data[end] == ']' {
+		values := make([]int, 0, 1+bytes.Count(data, []byte(",")))
+		for i := 1; i < end; {
+			start := i
+			value := 0
+			for i < end && data[i]-'0' < 10 {
+				value = value*10 + int(data[i]-'0')
+				i++
+			}
+			// Nine decimal digits fit on every supported architecture. Leave
+			// signed, oversized and non-compact values to encoding/json.
+			digits := i - start
+			if digits == 0 || digits > 9 || (digits > 1 && data[start] == '0') ||
+				(i < end && (data[i] != ',' || i+1 == end)) {
 				return json.Unmarshal(data, (*[]int)(ids))
 			}
 			values = append(values, value)
+			i++
 		}
 		*ids = values
 		return nil

@@ -72,17 +72,35 @@ func promptInstruction(role string) bool {
 	return role == "system" || role == "developer"
 }
 
-func promptMessagesFrom(messages []api.Message, start int) []api.Message {
+type promptHistory struct {
+	messages     []api.Message
+	instructions []int
+}
+
+// Build a candidate from the original messages every time: a renderer can
+// edit the headers it receives. Index pinned instructions only after a cut.
+func (h *promptHistory) selectInto(dst []api.Message, start int) []api.Message {
 	if start == 0 {
-		return slices.Clone(messages)
+		return append(dst[:0], h.messages...)
 	}
-	system := make([]api.Message, 0)
-	for _, message := range messages[:start] {
-		if promptInstruction(message.Role) {
-			system = append(system, message)
+	if h.instructions == nil {
+		h.instructions = []int{}
+		for i := range h.messages {
+			if promptInstruction(h.messages[i].Role) {
+				h.instructions = append(h.instructions, i)
+			}
 		}
 	}
-	return append(system, messages[start:]...)
+	before, _ := slices.BinarySearch(h.instructions, start)
+	if size := len(h.messages) - start + before; cap(dst) < size {
+		dst = make([]api.Message, 0, size)
+	} else {
+		dst = dst[:0]
+	}
+	for _, i := range h.instructions[:before] {
+		dst = append(dst, h.messages[i])
+	}
+	return append(dst, h.messages[start:]...)
 }
 
 func fittingPromptStart(ctx context.Context, messages []api.Message, budget int, limit func([]bool) int, count func(int) (int, error)) (int, error) {

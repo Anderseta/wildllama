@@ -352,12 +352,12 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 	}
 
 	for i, msg := range r.Messages {
-		converted, err := convertMessage(msg)
+		var err error
+		messages, err = appendConvertedMessage(messages, msg)
 		if err != nil {
 			logutil.Trace("anthropic: message conversion failed", "index", i, "role", msg.Role, "err", err)
 			return nil, err
 		}
-		messages = append(messages, converted...)
 	}
 
 	options := make(map[string]any)
@@ -448,15 +448,17 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 	return convertedRequest, nil
 }
 
-// convertMessage converts an Anthropic MessageParam to Ollama api.Message(s)
-func convertMessage(msg MessageParam) ([]api.Message, error) {
-	var messages []api.Message
+// appendConvertedMessage appends one turn, including its separate tool results.
+func appendConvertedMessage(messages []api.Message, msg MessageParam) ([]api.Message, error) {
+	start := len(messages)
 	role := strings.ToLower(msg.Role)
 
-	var textContent strings.Builder
+	// Join returns the original string for a single part and allocates
+	// the exact size once for multiple parts.
+	textParts := make([]string, 0, 4)
+	thinkingParts := make([]string, 0, 2)
 	var images []api.ImageData
 	var toolCalls []api.ToolCall
-	var thinking string
 	var toolResults []api.Message
 	textBlocks := 0
 	imageBlocks := 0
@@ -471,8 +473,8 @@ func convertMessage(msg MessageParam) ([]api.Message, error) {
 		switch block.Type {
 		case "text":
 			textBlocks++
-			if block.Text != nil {
-				textContent.WriteString(*block.Text)
+			if block.Text != nil && *block.Text != "" {
+				textParts = append(textParts, *block.Text)
 			}
 
 		case "image":
@@ -524,8 +526,8 @@ func convertMessage(msg MessageParam) ([]api.Message, error) {
 
 		case "thinking":
 			thinkingBlocks++
-			if block.Thinking != nil {
-				thinking = *block.Thinking
+			if block.Thinking != nil && *block.Thinking != "" {
+				thinkingParts = append(thinkingParts, *block.Thinking)
 			}
 
 		case "server_tool_use":
@@ -554,19 +556,19 @@ func convertMessage(msg MessageParam) ([]api.Message, error) {
 		messages = append(messages, toolResults...)
 	}
 
-	if textContent.Len() > 0 || len(images) > 0 || len(toolCalls) > 0 || thinking != "" {
+	if len(textParts) > 0 || len(images) > 0 || len(toolCalls) > 0 || len(thinkingParts) > 0 {
 		m := api.Message{
 			Role:      role,
-			Content:   textContent.String(),
+			Content:   strings.Join(textParts, ""),
 			Images:    images,
 			ToolCalls: toolCalls,
-			Thinking:  thinking,
+			Thinking:  strings.Join(thinkingParts, ""),
 		}
 		messages = append(messages, m)
 	}
 
 	// Add tool results as separate messages.
-	if role != "user" || len(toolResults) == 0 {
+	if role != "user" {
 		messages = append(messages, toolResults...)
 	}
 	if logutil.TraceEnabled(context.Background()) {
@@ -581,7 +583,7 @@ func convertMessage(msg MessageParam) ([]api.Message, error) {
 			"web_search_result", webSearchToolResultBlocks,
 			"thinking", thinkingBlocks,
 			"unknown", unknownBlocks,
-			"messages", TraceAPIMessages(messages),
+			"messages", TraceAPIMessages(messages[start:]),
 		)
 	}
 
@@ -757,10 +759,8 @@ type StreamConverter struct {
 	inputTokens          int
 	cacheReadTokens      *int
 	outputTokens         int
-	estimatedInputTokens int // Estimated tokens from request (used when actual metrics are 0)
-	thinkingStarted      bool
-	thinkingDone         bool
-	textStarted          bool
+	estimatedInputTokens int    // Estimated tokens from request (used when actual metrics are 0)
+	openBlock            string // "text", "thinking", or empty; tool blocks are emitted atomically
 	toolCallsSent        map[string]bool
 }
 
@@ -770,7 +770,6 @@ func NewStreamConverter(id, model string, estimatedInputTokens int) *StreamConve
 		Model:                model,
 		firstWrite:           true,
 		estimatedInputTokens: estimatedInputTokens,
-		toolCallsSent:        make(map[string]bool),
 	}
 }
 
@@ -778,6 +777,19 @@ func NewStreamConverter(id, model string, estimatedInputTokens int) *StreamConve
 type StreamEvent struct {
 	Event string
 	Data  any
+}
+
+func (c *StreamConverter) closeBlock(events []StreamEvent) []StreamEvent {
+	if c.openBlock == "" {
+		return events
+	}
+	events = append(events, StreamEvent{
+		Event: "content_block_stop",
+		Data:  ContentBlockStopEvent{Type: "content_block_stop", Index: c.contentIndex},
+	})
+	c.contentIndex++
+	c.openBlock = ""
+	return events
 }
 
 // Process converts an Ollama ChatResponse to Anthropic streaming events
@@ -814,21 +826,10 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 		})
 	}
 
-	if r.Message.Thinking != "" && !c.thinkingDone {
-		if c.textStarted {
-			events = append(events, StreamEvent{
-				Event: "content_block_stop",
-				Data: ContentBlockStopEvent{
-					Type:  "content_block_stop",
-					Index: c.contentIndex,
-				},
-			})
-			c.contentIndex++
-			c.textStarted = false
-		}
-
-		if !c.thinkingStarted {
-			c.thinkingStarted = true
+	if r.Message.Thinking != "" {
+		if c.openBlock != "thinking" {
+			events = c.closeBlock(events)
+			c.openBlock = "thinking"
 			events = append(events, StreamEvent{
 				Event: "content_block_start",
 				Data: ContentBlockStartEvent{
@@ -856,20 +857,9 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 	}
 
 	if r.Message.Content != "" {
-		if c.thinkingStarted && !c.thinkingDone {
-			c.thinkingDone = true
-			events = append(events, StreamEvent{
-				Event: "content_block_stop",
-				Data: ContentBlockStopEvent{
-					Type:  "content_block_stop",
-					Index: c.contentIndex,
-				},
-			})
-			c.contentIndex++
-		}
-
-		if !c.textStarted {
-			c.textStarted = true
+		if c.openBlock != "text" {
+			events = c.closeBlock(events)
+			c.openBlock = "text"
 			events = append(events, StreamEvent{
 				Event: "content_block_start",
 				Data: ContentBlockStartEvent{
@@ -901,36 +891,12 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 			continue
 		}
 
-		// Close thinking block if still open (thinking → tool_use without text in between)
-		if c.thinkingStarted && !c.thinkingDone {
-			c.thinkingDone = true
-			events = append(events, StreamEvent{
-				Event: "content_block_stop",
-				Data: ContentBlockStopEvent{
-					Type:  "content_block_stop",
-					Index: c.contentIndex,
-				},
-			})
-			c.contentIndex++
-		}
-
-		if c.textStarted {
-			events = append(events, StreamEvent{
-				Event: "content_block_stop",
-				Data: ContentBlockStopEvent{
-					Type:  "content_block_stop",
-					Index: c.contentIndex,
-				},
-			})
-			c.contentIndex++
-			c.textStarted = false
-		}
-
 		argsJSON, err := json.Marshal(tc.Function.Arguments)
 		if err != nil {
 			slog.Error("failed to marshal tool arguments", "error", err, "tool_id", tc.ID)
 			continue
 		}
+		events = c.closeBlock(events)
 		events = append(events, StreamEvent{
 			Event: "content_block_start",
 			Data: ContentBlockStartEvent{
@@ -965,28 +931,15 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 			},
 		})
 
+		if c.toolCallsSent == nil {
+			c.toolCallsSent = make(map[string]bool)
+		}
 		c.toolCallsSent[tc.ID] = true
 		c.contentIndex++
 	}
 
 	if r.Done {
-		if c.textStarted {
-			events = append(events, StreamEvent{
-				Event: "content_block_stop",
-				Data: ContentBlockStopEvent{
-					Type:  "content_block_stop",
-					Index: c.contentIndex,
-				},
-			})
-		} else if c.thinkingStarted && !c.thinkingDone {
-			events = append(events, StreamEvent{
-				Event: "content_block_stop",
-				Data: ContentBlockStopEvent{
-					Type:  "content_block_stop",
-					Index: c.contentIndex,
-				},
-			})
-		}
+		events = c.closeBlock(events)
 
 		usage := UsageFromMetrics(r.Metrics)
 		c.inputTokens = usage.InputTokens

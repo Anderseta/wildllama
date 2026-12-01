@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"reflect"
 	"slices"
@@ -20,6 +21,35 @@ func longTruncationHistory() []api.Message {
 		messages = append(messages, api.Message{Role: "user", Content: fmt.Sprintf("Question %d", i)}, api.Message{Role: "assistant", Content: "Answer"})
 	}
 	return append(messages, api.Message{Role: "user", Content: "Latest question"})
+}
+
+// Direct implementation against which to check indexed selections.
+func promptMessagesFrom(messages []api.Message, start int) []api.Message {
+	var selected []api.Message
+	for _, msg := range messages[:start] {
+		if promptInstruction(msg.Role) {
+			selected = append(selected, msg)
+		}
+	}
+	return append(selected, messages[start:]...)
+}
+
+func TestPromptHistorySelectionAcrossCuts(t *testing.T) {
+	messages := []api.Message{
+		{Role: "system", Content: "one"}, {Role: "user", Content: "question"},
+		{Role: "developer", Content: "two"}, {Role: "assistant", Content: "answer"},
+		{Role: "system", Content: "three"}, {Role: "user", Content: "continue"},
+	}
+	h := promptHistory{messages: messages}
+	var scratch []api.Message
+	for _, start := range []int{0, 5, 1, 3, 4, 2, 0} {
+		want := promptMessagesFrom(messages, start)
+		scratch = h.selectInto(scratch, start)
+		if !reflect.DeepEqual(scratch, want) {
+			t.Fatalf("cut %d: got %v, want %v", start, scratch, want)
+		}
+		scratch[0].Content = "edited by renderer"
+	}
 }
 
 func TestFittingPromptStartMatchesLinearWithFewerCounts(t *testing.T) {
@@ -153,12 +183,86 @@ func BenchmarkPromptTruncation(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
+				history := promptHistory{messages: messages}
+				var scratch []api.Message
 				_, err := fittingPromptStart(b.Context(), messages, 20, func([]bool) int { return limit }, func(i int) (int, error) {
 					// Mirror the word tokenizer used by the HTTP runner test fixture.
-					return len(strings.Fields(nativeChatQualityPrompt(llm.ChatRequest{Messages: promptMessagesFrom(messages, i)}))), nil
+					scratch = history.selectInto(scratch, i)
+					return len(strings.Fields(nativeChatQualityPrompt(llm.ChatRequest{Messages: scratch}))), nil
 				})
 				if err != nil {
 					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+type countingHistoryRunner struct{ mockRunner }
+
+func (countingHistoryRunner) ApplyChatTemplateWithTokenCount(_ context.Context, req llm.ChatRequest) (string, int, error) {
+	return "", len(req.Messages), nil
+}
+
+type retainingHistoryRunner struct {
+	countingHistoryRunner
+	snapshots []llm.PreparedChat
+}
+
+func (r *retainingHistoryRunner) PrepareChatSnapshot(_ context.Context, req llm.ChatRequest, _ string, budget int) (int, llm.PreparedChat, error) {
+	count := len(req.Messages)
+	if count > budget {
+		return count, nil, nil
+	}
+	want := slices.Clone(req.Messages)
+	submit := func(context.Context, func(llm.ChatResponse)) error {
+		if !reflect.DeepEqual(req.Messages, want) {
+			return errors.New("accepted history changed after another sizing probe")
+		}
+		return nil
+	}
+	r.snapshots = append(r.snapshots, submit)
+	return count, submit, nil
+}
+
+func TestNativeHistorySnapshotsSurviveBinarySizing(t *testing.T) {
+	source, err := os.ReadFile("testdata/qwen35_chat_template.jinja")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Model{metadata: ggufMetadata{KV: map[string]any{"tokenizer.chat_template": string(source), "general.architecture": "qwen35"}}}
+	r := &retainingHistoryRunner{}
+	req := llm.ChatRequest{Messages: longTruncationHistory()}
+	opts := &api.Options{Runner: api.Runner{NumCtx: 600}}
+	got, submit, err := truncateNativeChatMessages(t.Context(), m, r, opts, &req, true, "test")
+	if err != nil || len(got) != 600 || submit == nil || len(r.snapshots) < 2 {
+		t.Fatalf("selected %d messages, snapshots %d, error %v", len(got), len(r.snapshots), err)
+	}
+	for _, snapshot := range r.snapshots {
+		if err := snapshot(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkNativeHistorySelection(b *testing.B) {
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	b.Cleanup(func() { slog.SetDefault(previous) })
+	messages := longTruncationHistory()
+	for _, tc := range []struct {
+		name   string
+		budget int
+	}{{"fits", len(messages)}, {"cut-most", 16}} {
+		b.Run(tc.name, func(b *testing.B) {
+			req := llm.ChatRequest{Messages: messages}
+			opts := &api.Options{Runner: api.Runner{NumCtx: tc.budget}}
+			runner := &countingHistoryRunner{}
+			b.ReportAllocs()
+			for b.Loop() {
+				got, _, err := truncateNativeChatMessages(b.Context(), nil, runner, opts, &req, true, "")
+				if err != nil || len(got) != tc.budget {
+					b.Fatalf("selected %d messages: %v", len(got), err)
 				}
 			}
 		})

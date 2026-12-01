@@ -10,7 +10,7 @@ func (t *Tokenizer) Decode(ids []int32) string {
 	var sb strings.Builder
 
 	for _, id := range ids {
-		if int(id) >= len(t.vocab.Values) {
+		if id < 0 || int(id) >= len(t.vocab.Values) {
 			continue
 		}
 

@@ -10,6 +10,35 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
+func BenchmarkPromptJSONFormatting(b *testing.B) {
+	// Long text with escaped delimiters, and a schema with many short fields.
+	longText, err := json.Marshal(map[string]string{"text": strings.Repeat("ação: a,b \"ok\"\n", 8192)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	schema := []byte("[" + strings.Repeat(`{"name":"arg","type":["string","null"]},`, 255) + "{}]")
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{{"text", longText}, {"schema", schema}} {
+		b.Run(tc.name+"/separators", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				AddJSONSpaces(tc.data)
+			}
+		})
+		b.Run(tc.name+"/python", func(b *testing.B) {
+			raw := json.RawMessage(tc.data)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := PythonJSON(raw, 2); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestMarshalWithSpaces(t *testing.T) {
 	tests := []struct {
 		name     string

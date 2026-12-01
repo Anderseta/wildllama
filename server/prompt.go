@@ -23,6 +23,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 	currMsgIdx := 0
 	countedStart := -1
 	var countedPrompt string
+	history := promptHistory{messages: msgs}
 
 	if truncate {
 		textOnly := !slices.ContainsFunc(msgs, func(message api.Message) bool { return len(message.Images) > 0 })
@@ -34,6 +35,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				return "", nil, err
 			}
 		}
+		var scratch []api.Message
 		currMsgIdx, err = fittingPromptStart(ctx, msgs, opts.NumCtx, func(valid []bool) int {
 			return monotonicPromptLimit(m, msgs, false, valid)
 		}, func(i int) (int, error) {
@@ -42,7 +44,8 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 			candidate := msgs
 			// Go templates read the original history. Isolate custom renderers.
 			if i > 0 || m.Config.Renderer != "" {
-				candidate = promptMessagesFrom(msgs, i)
+				scratch = history.selectInto(scratch, i)
+				candidate = scratch
 			}
 			p, err := renderPrompt(m, candidate, tools, think)
 			if err != nil {
@@ -78,7 +81,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 
 	selected := msgs
 	if currMsgIdx > 0 {
-		selected = promptMessagesFrom(msgs, currMsgIdx)
+		selected = history.selectInto(nil, currMsgIdx)
 	}
 	renderMsgs, media, err := imageTaggedMessages(m, selected, false)
 	if err != nil {

@@ -1738,6 +1738,7 @@ func TestQwenVLServerArgs(t *testing.T) {
 func TestNativeTokenIDs(t *testing.T) {
 	for _, input := range []string{
 		"[]", "null", "[0,1,-7,75311]", " [ 1,\n2 ] ", "[null,3]",
+		"[0,999999999,1000000000]", "[431,0,7]", "[0,-0,2]", "[01]", "[2,,3]",
 		fmt.Sprintf("[%d,%d]", math.MinInt, math.MaxInt),
 		"[9999999999999999999999999]", "[1.5]", "[2e3]", `["token"]`, "{}", "[1,]",
 	} {

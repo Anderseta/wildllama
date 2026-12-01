@@ -839,6 +839,24 @@ func TestFromMessagesRequest_ThinkingOnlyBlock(t *testing.T) {
 	}
 }
 
+func TestFromMessagesRequest_ReplaysAllTextAndThinkingBlocks(t *testing.T) {
+	result, err := FromMessagesRequest(MessagesRequest{Messages: []MessageParam{{
+		Role: "assistant", Content: []ContentBlock{
+			{Type: "thinking", Thinking: ptr("first\n")},
+			{Type: "text", Text: ptr("answer ")},
+			{Type: "thinking", Thinking: ptr("second")},
+			{Type: "text", Text: ptr("continued")},
+			{Type: "thinking", Thinking: ptr("")},
+		},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]api.Message{{Role: "assistant", Content: "answer continued", Thinking: "first\nsecond"}}, result.Messages); diff != "" {
+		t.Fatal(diff)
+	}
+}
+
 func TestFromMessagesRequest_ToolUseMissingID(t *testing.T) {
 	req := MessagesRequest{
 		Model:     "test-model",
@@ -1355,12 +1373,14 @@ func TestStreamConverter_ThinkingDirectlyFollowedByToolCall(t *testing.T) {
 	}
 }
 
-func TestStreamConverter_TextBeforeThinking(t *testing.T) {
+func TestStreamConverter_AlternatingTextAndThinking(t *testing.T) {
 	conv := NewStreamConverter("msg_123", "test-model", 0)
 
 	responses := []api.ChatResponse{
 		{Message: api.Message{Role: "assistant", Content: "---\n"}},
 		{Message: api.Message{Role: "assistant", Thinking: "Let me think."}},
+		{Message: api.Message{Role: "assistant", Content: "First part."}},
+		{Message: api.Message{Role: "assistant", Thinking: "Checking again."}},
 		{
 			Message:    api.Message{Role: "assistant", Content: "The answer."},
 			Done:       true,
@@ -1396,6 +1416,12 @@ func TestStreamConverter_TextBeforeThinking(t *testing.T) {
 		"content_block_start:text:2",
 		"content_block_delta:text_delta:2",
 		"content_block_stop:2",
+		"content_block_start:thinking:3",
+		"content_block_delta:thinking_delta:3",
+		"content_block_stop:3",
+		"content_block_start:text:4",
+		"content_block_delta:text_delta:4",
+		"content_block_stop:4",
 		"message_delta",
 		"message_stop",
 	}
@@ -1934,7 +1960,7 @@ func TestConvertMessage_ServerToolUse(t *testing.T) {
 		},
 	}
 
-	messages, err := convertMessage(msg)
+	messages, err := appendConvertedMessage(nil, msg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1975,7 +2001,7 @@ func TestConvertMessage_WebSearchToolResult(t *testing.T) {
 		},
 	}
 
-	messages, err := convertMessage(msg)
+	messages, err := appendConvertedMessage(nil, msg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -2010,7 +2036,7 @@ func TestConvertMessage_WebSearchToolResultEmptyStillCreatesToolMessage(t *testi
 		},
 	}
 
-	messages, err := convertMessage(msg)
+	messages, err := appendConvertedMessage(nil, msg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -2044,7 +2070,7 @@ func TestConvertMessage_WebSearchToolResultErrorStillCreatesToolMessage(t *testi
 		},
 	}
 
-	messages, err := convertMessage(msg)
+	messages, err := appendConvertedMessage(nil, msg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

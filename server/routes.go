@@ -3825,6 +3825,8 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	haveTokenCount := false
 	preparedStart := -1
 	var preparedSubmit llm.PreparedChat
+	history := promptHistory{messages: req.Messages}
+	var scratch []api.Message
 	preparer, canPrepare := r.(interface {
 		PrepareChatSnapshot(context.Context, llm.ChatRequest, string, int) (int, llm.PreparedChat, error)
 	})
@@ -3847,7 +3849,8 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	}, func(i int) (int, error) {
 		renderReq := *req
 		if i > 0 {
-			renderReq.Messages = promptMessagesFrom(req.Messages, i)
+			scratch = history.selectInto(scratch, i)
+			renderReq.Messages = scratch
 		}
 		var ctxLen int
 		if canPrepare && prepareKey != "" {
@@ -3858,6 +3861,9 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			ctxLen = count
 			if prepared != nil {
 				preparedStart, preparedSubmit = i, prepared
+				// The submit function may retain this exact candidate while
+				// binary search tests a different cut.
+				scratch = nil
 			}
 		} else if canCount {
 			_, count, err := counter.ApplyChatTemplateWithTokenCount(ctx, renderReq)
@@ -3911,7 +3917,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	if currMsgIdx == 0 {
 		return req.Messages, preparedSubmit, nil
 	}
-	return promptMessagesFrom(req.Messages, currMsgIdx), preparedSubmit, nil
+	return history.selectInto(nil, currMsgIdx), preparedSubmit, nil
 }
 
 func countChatImages(msgs []api.Message) int {

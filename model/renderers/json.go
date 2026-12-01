@@ -24,36 +24,25 @@ func marshalWithSpaces(v any) ([]byte, error) {
 // changing string values or escaping.
 func AddJSONSpaces(b []byte) []byte {
 	out := make([]byte, 0, len(b)+len(b)/8)
-	inStr, esc := false, false
-	for _, c := range b {
-		if inStr {
-			out = append(out, c)
-			if esc {
-				esc = false
-				continue
-			}
-			if c == '\\' {
-				esc = true
-				continue
-			}
-			if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch c {
+	start := 0
+	for i := 0; i < len(b); i++ {
+		switch b[i] {
 		case '"':
-			inStr = true
-			out = append(out, c)
-		case ':':
-			out = append(out, ':', ' ')
-		case ',':
-			out = append(out, ',', ' ')
-		default:
-			out = append(out, c)
+			for i++; i < len(b); i++ {
+				if b[i] == '"' {
+					break
+				}
+				if b[i] == '\\' {
+					i++
+				}
+			}
+		case ':', ',':
+			out = append(out, b[start:i+1]...)
+			out = append(out, ' ')
+			start = i + 1
 		}
 	}
-	return out
+	return append(out, b[start:]...)
 }
 
 const maxPythonJSONDepth = 64
@@ -80,50 +69,110 @@ func pythonJSON(v any, indent int, sep, colon string) (string, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
-	var render func(int) (string, error)
-	render = func(depth int) (string, error) {
+	var out strings.Builder
+	out.Grow(len(b))
+	var padding string
+	newline := func(depth int) {
+		if indent > 0 {
+			out.WriteByte('\n')
+			if depth > 0 && padding == "" {
+				padding = strings.Repeat(" ", indent)
+			}
+			for range depth {
+				out.WriteString(padding)
+			}
+		}
+	}
+	var render func(int) error
+	render = func(depth int) error {
 		if depth > maxPythonJSONDepth {
-			return "", fmt.Errorf("JSON nesting exceeds %d levels", maxPythonJSONDepth)
+			return fmt.Errorf("JSON nesting exceeds %d levels", maxPythonJSONDepth)
 		}
 		token, err := dec.Token()
 		if err != nil {
-			return "", err
+			return err
 		}
 		delim, ok := token.(json.Delim)
 		if !ok {
-			return pythonScalar(token)
-		}
-		var parts []string
-		for dec.More() {
-			var part string
-			if indent > 0 {
-				part = "\n" + strings.Repeat(" ", indent*(depth+1))
+			if str, ok := token.(string); ok {
+				writePythonString(&out, str)
+				return nil
 			}
+			scalar, err := pythonScalar(token)
+			out.WriteString(scalar)
+			return err
+		}
+		out.WriteByte(byte(delim))
+		empty := true
+		for dec.More() {
+			if !empty {
+				out.WriteString(sep)
+			}
+			empty = false
+			newline(depth + 1)
 			if delim == '{' {
 				key, err := dec.Token()
 				if err != nil {
-					return "", err
+					return err
 				}
-				quoted, _ := pythonScalar(key)
-				part += quoted + colon
+				writePythonString(&out, key.(string))
+				out.WriteString(colon)
 			}
-			value, err := render(depth + 1)
-			if err != nil {
-				return "", err
+			if err := render(depth + 1); err != nil {
+				return err
 			}
-			parts = append(parts, part+value)
 		}
 		end, err := dec.Token()
 		if err != nil {
-			return "", err
+			return err
 		}
-		closing := fmt.Sprint(end)
-		if indent > 0 && len(parts) > 0 {
-			closing = "\n" + strings.Repeat(" ", indent*depth) + closing
+		if !empty {
+			newline(depth)
 		}
-		return delim.String() + strings.Join(parts, sep) + closing, nil
+		out.WriteByte(byte(end.(json.Delim)))
+		return nil
 	}
-	return render(0)
+	if err := render(0); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+// The decoder has already normalized UTF-8. Copy runs of text verbatim and
+// escape only the ASCII bytes that Python's ensure_ascii=False escapes.
+func writePythonString(b *strings.Builder, value string) {
+	const hex = "0123456789abcdef"
+	b.WriteByte('"')
+	start := 0
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		b.WriteString(value[start:i])
+		b.WriteByte('\\')
+		switch c {
+		case '"', '\\':
+			b.WriteByte(c)
+		case '\b':
+			b.WriteByte('b')
+		case '\f':
+			b.WriteByte('f')
+		case '\n':
+			b.WriteByte('n')
+		case '\r':
+			b.WriteByte('r')
+		case '\t':
+			b.WriteByte('t')
+		default:
+			b.WriteString("u00")
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		}
+		start = i + 1
+	}
+	b.WriteString(value[start:])
+	b.WriteByte('"')
 }
 
 func pythonScalar(token json.Token) (string, error) {
@@ -132,34 +181,6 @@ func pythonScalar(token json.Token) (string, error) {
 		return "null", nil
 	case bool:
 		return strconv.FormatBool(v), nil
-	case string:
-		var b strings.Builder
-		b.WriteByte('"')
-		for _, r := range v {
-			switch r {
-			case '"', '\\':
-				b.WriteByte('\\')
-				b.WriteRune(r)
-			case '\b':
-				b.WriteString(`\b`)
-			case '\f':
-				b.WriteString(`\f`)
-			case '\n':
-				b.WriteString(`\n`)
-			case '\r':
-				b.WriteString(`\r`)
-			case '\t':
-				b.WriteString(`\t`)
-			default:
-				if r < 0x20 {
-					fmt.Fprintf(&b, `\u%04x`, r)
-				} else {
-					b.WriteRune(r)
-				}
-			}
-		}
-		b.WriteByte('"')
-		return b.String(), nil
 	case json.Number:
 		if !strings.ContainsAny(string(v), ".eE") {
 			if v == "-0" {

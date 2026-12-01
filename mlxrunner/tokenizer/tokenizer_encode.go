@@ -2,6 +2,7 @@ package tokenizer
 
 import (
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -46,8 +47,12 @@ func (t *Tokenizer) forEachPartChunk(part string, fn func(encodeChunk)) {
 		return
 	}
 
-	parts := []string{part}
-	for _, stage := range t.pretokenizer {
+	if len(t.pretokenizer) == 0 {
+		fn(encodeChunk{text: part})
+		return
+	}
+	parts := t.pretokenizer[0].split(part)
+	for _, stage := range t.pretokenizer[1:] {
 		var next []string
 		for _, text := range parts {
 			next = append(next, stage.split(text)...)
@@ -106,9 +111,12 @@ func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
 		}
 	}
 
+	var ids []int32
+	if addBOS && t.vocab.BOS >= 0 {
+		ids = append(ids, t.vocab.BOS)
+	}
 	// Fast path: encode sequentially without materializing chunk slices.
 	if len(s) < encodeParallelMinInputBytes || runtime.GOMAXPROCS(0) == 1 {
-		var ids []int32
 		for _, part := range parts {
 			if part.isSpecial {
 				ids = t.appendEncodedChunk(ids, part)
@@ -119,9 +127,6 @@ func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
 			})
 		}
 
-		if addBOS && t.vocab.BOS >= 0 {
-			ids = append([]int32{t.vocab.BOS}, ids...)
-		}
 		return ids
 	}
 
@@ -148,7 +153,6 @@ func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
 		useParallel = false
 	}
 
-	var ids []int32
 	if !useParallel {
 		for _, c := range allChunks {
 			ids = t.appendEncodedChunk(ids, c)
@@ -180,14 +184,16 @@ func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
 		}
 		wg.Wait()
 
+		var tokens int
+		for _, r := range results {
+			tokens += len(r)
+		}
+		ids = slices.Grow(ids, tokens)
 		for _, r := range results {
 			ids = append(ids, r...)
 		}
 	}
 
-	if addBOS && t.vocab.BOS >= 0 {
-		ids = append([]int32{t.vocab.BOS}, ids...)
-	}
 	return ids
 }
 
@@ -201,21 +207,31 @@ func (t *Tokenizer) encodeChunkInto(s string, ids []int32) []int32 {
 	// Apply encoding transformation
 	// SentencePiece: replace space with ▁
 	// BPE: convert bytes using precomputed table (GPT-2 byte-level encoding)
-	var encoded string
+	encoded := s
 	if t.typ == TokenizerSentencePiece {
 		encoded = strings.ReplaceAll(s, " ", "▁")
 	} else {
-		var sb strings.Builder
-		sb.Grow(len(s) * 2)
 		for i := range len(s) {
-			sb.WriteRune(byteToRune[s[i]])
+			if s[i] >= '!' && s[i] <= '~' {
+				continue
+			}
+			// Printable ASCII is unchanged in GPT-2's byte alphabet.
+			// Most code identifiers and punctuation need no copy.
+			var sb strings.Builder
+			sb.Grow(len(s) + (len(s) - i))
+			sb.WriteString(s[:i])
+			for j := i; j < len(s); j++ {
+				sb.WriteRune(byteToRune[s[j]])
+			}
+			encoded = sb.String()
+			break
 		}
-		encoded = sb.String()
 	}
 
 	// A whole-vocabulary match can bypass ranked merges only when the model
 	// requests it. Otherwise a higher-priority pair may split that same word.
-	if t.ignoreMerges || utf8.RuneCountInString(encoded) == 1 {
+	_, firstSize := utf8.DecodeRuneInString(encoded)
+	if t.ignoreMerges || firstSize == len(encoded) {
 		if id, ok := t.vocab.Reverse[encoded]; ok {
 			return append(ids, id)
 		}

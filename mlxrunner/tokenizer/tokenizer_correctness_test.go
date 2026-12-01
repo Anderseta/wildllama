@@ -45,6 +45,15 @@ func TestEncodeRoundtripMiniLlama(t *testing.T) {
 	}
 }
 
+func TestDecodeIgnoresInvalidIDs(t *testing.T) {
+	for _, typ := range []TokenizerType{TokenizerBPE, TokenizerSentencePiece} {
+		tok := &Tokenizer{typ: typ, vocab: &Vocabulary{Values: []string{"a", "b"}}}
+		if got := tok.Decode([]int32{-1, 0, 2, -2147483648, 1}); got != "ab" {
+			t.Errorf("invalid token IDs changed decoded text: %q", got)
+		}
+	}
+}
+
 func TestSplitBySpecialTokensGreedyLongest(t *testing.T) {
 	data := []byte(`{
 		"model": {

@@ -124,7 +124,9 @@ func (t *Tokenizer) encodeBPEMerge(encoded string, ids []int32) []int32 {
 		if left.next != pair.right || right.prev != pair.left {
 			continue
 		}
-		if left.token+right.token != pair.value {
+		// A node's start never moves. Adjacent live nodes therefore still
+		// represent this candidate exactly when their combined length matches.
+		if len(left.token)+len(right.token) != len(pair.value) {
 			continue
 		}
 
