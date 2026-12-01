@@ -3,11 +3,14 @@ package create
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -18,6 +21,60 @@ import (
 )
 
 type captureStore struct{ blobs map[string][]byte }
+
+func BenchmarkStackExpertWeights(b *testing.B) {
+	const experts, width = 8, 256 << 10
+	blocks := make([][]byte, experts)
+	for i := range blocks {
+		blocks[i] = bytes.Repeat([]byte{byte(i)}, width)
+	}
+	spec := TensorSpec{Transform: TransformStackExperts, Name: "experts", OutDtype: "U8", OutShape: []int32{experts, width}}
+	b.SetBytes(experts * width)
+	b.ReportAllocs()
+	for b.Loop() {
+		sources := make([]*st.TensorData, experts)
+		for i, block := range blocks {
+			sources[i] = st.NewTensorDataFromBytes(fmt.Sprint(i), "U8", []int32{width}, block)
+		}
+		tensor, err := applyByteTransform(spec, sources)
+		if err != nil {
+			b.Fatal(err)
+		}
+		n, err := io.Copy(sha256.New(), tensor.Reader())
+		if n != experts*width || err != nil {
+			b.Fatalf("hash stack: %d bytes, %v", n, err)
+		}
+	}
+}
+
+func TestWriteBlobsTruncatedExpertIsNotPublished(t *testing.T) {
+	models, source := t.TempDir(), t.TempDir()
+	t.Setenv("OLLAMA_MODELS", models)
+	path := filepath.Join(source, "model.safetensors")
+	createTestSafetensors(t, path, []*st.TensorData{
+		st.NewTensorDataFromBytes("w", "U8", []int32{4}, []byte{1, 2, 3, 4}),
+	})
+	specs := []BlobSpec{{Name: "bank", Tensors: []TensorSpec{{
+		Name: "bank", Transform: TransformStackExperts, OutDtype: "U8", OutShape: []int32{2, 4},
+		Sources: []SourceTensor{{File: "model.safetensors", Name: "w"}, {File: "model.safetensors", Name: "w"}},
+	}}}}
+	store := blobStoreFunc(func(r io.Reader, mediaType, name string) (LayerInfo, error) {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, fi.Size()-1); err != nil {
+			t.Fatal(err)
+		}
+		return (ManifestBlobStore{}).WriteBlob(r, mediaType, name)
+	})
+	if layers, err := WriteBlobs(t.Context(), specs, source, store); len(layers) != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated import returned %v, %v", layers, err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(models, "blobs")); err != nil || len(entries) != 0 {
+		t.Fatalf("failed import left blobs: %v, %v", entries, err)
+	}
+}
 
 func newCaptureStore() *captureStore { return &captureStore{blobs: make(map[string][]byte)} }
 

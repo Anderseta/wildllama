@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -461,6 +462,72 @@ func TestBuildPackedSafetensorsReader(t *testing.T) {
 		if !bytes.Equal(dataRegion[:8], data2) {
 			t.Error("tensor 'b' data mismatch")
 		}
+	}
+}
+
+func TestStackedAndRenamedTensorReadersAreIndependent(t *testing.T) {
+	data := []byte{1, 2, 3, 4}
+	td := NewTensorDataFromBytes("a", "U8", []int32{4}, data)
+	alias := td.WithName("b")
+	partial := td.Reader()
+	if _, err := io.ReadFull(partial, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	parts := []*TensorData{td, alias}
+	stack, err := StackTensorData("stack", "U8", []int32{2, 4}, parts)
+	if err != nil || stack.Size != 8 {
+		t.Fatalf("stack = %v, %v", stack, err)
+	}
+	packed := BuildPackedSafetensorsReader(parts)
+	parts[0] = nil
+	want, err := io.ReadAll(NewTensorDataFromBytes("stack", "U8", []int32{2, 4}, bytes.Repeat(data, 2)).SafetensorsReader())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(stack.SafetensorsReader())
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("stacked blob differs from contiguous tensor: %v", err)
+	}
+	for _, reader := range []io.Reader{packed, stack.SafetensorsReader(), stack.SafetensorsReader()} {
+		got, err := ExtractRawFromSafetensors(reader)
+		if err != nil || !bytes.Equal(got, bytes.Repeat(data, 2)) {
+			t.Fatalf("packed payload = %v, %v", got, err)
+		}
+	}
+	tail, err := io.ReadAll(partial)
+	if err != nil || !bytes.Equal(tail, data[1:]) {
+		t.Fatalf("partial reader = %v, %v", tail, err)
+	}
+	if _, err := StackTensorData("stack", "U8", []int32{7}, []*TensorData{td, alias}); err == nil {
+		t.Fatal("expected error for inconsistent output shape")
+	}
+	if _, err := StackTensorData("stack", "U8", []int32{0, -1}, []*TensorData{NewTensorDataFromBytes("empty", "U8", []int32{0}, nil)}); err == nil {
+		t.Fatal("expected error for negative dimension after zero")
+	}
+}
+
+func TestStackedFileTensorReportsTruncation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "weights.safetensors")
+	createRawSafetensors(t, path, map[string]any{"a": tensorInfo{"U8", []int32{4}, []int64{0, 4}}}, []byte{1, 2, 3, 4})
+	extractor, err := OpenForExtraction(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extractor.Close()
+	td, err := extractor.GetTensor("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stack, err := StackTensorData("s", "U8", []int32{2, 4}, []*TensorData{td, td})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, extractor.dataOffset+2); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(stack.Reader())
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !bytes.Equal(got, []byte{1, 2}) {
+		t.Fatalf("short stack = %v, %v", got, err)
 	}
 }
 

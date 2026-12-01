@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -31,15 +32,15 @@ type TensorExtractor struct {
 
 // TensorData holds tensor metadata and a reader for its raw bytes.
 type TensorData struct {
-	Name   string
-	Dtype  string
-	Shape  []int32
-	Size   int64
-	reader *io.SectionReader
+	Name  string
+	Dtype string
+	Shape []int32
+	Size  int64
+	open  func() io.Reader
 }
 
 // WithName returns a shallow copy of TensorData with a different logical tensor
-// name but the same underlying raw data reader.
+// name and the same underlying data.
 func (td *TensorData) WithName(name string) *TensorData {
 	if td == nil {
 		return nil
@@ -47,17 +48,17 @@ func (td *TensorData) WithName(name string) *TensorData {
 	shape := make([]int32, len(td.Shape))
 	copy(shape, td.Shape)
 	return &TensorData{
-		Name:   name,
-		Dtype:  td.Dtype,
-		Shape:  shape,
-		Size:   td.Size,
-		reader: td.reader,
+		Name:  name,
+		Dtype: td.Dtype,
+		Shape: shape,
+		Size:  td.Size,
+		open:  td.open,
 	}
 }
 
-// Reader returns an io.Reader for the tensor's raw bytes.
+// Reader returns an independent reader positioned at the first tensor byte.
 func (td *TensorData) Reader() io.Reader {
-	return td.reader
+	return td.open()
 }
 
 // safetensorsHeader builds the JSON header for a minimal safetensors blob
@@ -91,8 +92,7 @@ func (td *TensorData) SafetensorsReader() io.Reader {
 	headerBuf.Write(headerJSON)
 
 	// Return multi-reader: header + tensor data
-	td.reader.Seek(0, io.SeekStart)
-	return io.MultiReader(headerBuf, td.reader)
+	return io.MultiReader(headerBuf, td.Reader())
 }
 
 // SafetensorsSize returns the total size of the safetensors-wrapped tensor.
@@ -105,12 +105,52 @@ func (td *TensorData) SafetensorsSize() int64 {
 // This is useful for constructing packed blobs from already-extracted data.
 func NewTensorDataFromBytes(name, dtype string, shape []int32, rawData []byte) *TensorData {
 	return &TensorData{
-		Name:   name,
-		Dtype:  dtype,
-		Shape:  shape,
-		Size:   int64(len(rawData)),
-		reader: io.NewSectionReader(bytes.NewReader(rawData), 0, int64(len(rawData))),
+		Name:  name,
+		Dtype: dtype,
+		Shape: shape,
+		Size:  int64(len(rawData)),
+		open:  func() io.Reader { return bytes.NewReader(rawData) },
 	}
+}
+
+// StackTensorData concatenates tensors in source order without materializing
+// the weights. File-backed sources must stay open until reading completes.
+func StackTensorData(name, dtype string, shape []int32, sources []*TensorData) (*TensorData, error) {
+	if len(sources) == 0 {
+		return nil, fmt.Errorf("stack_experts expects at least one source")
+	}
+	parts := make([]func() io.Reader, len(sources))
+	var size int64
+	for i, s := range sources {
+		if s == nil || s.open == nil {
+			return nil, fmt.Errorf("stack_experts source %d has no data", i)
+		}
+		if s.Dtype != sources[0].Dtype {
+			return nil, fmt.Errorf("stack_experts source %d dtype %s != %s", i, s.Dtype, sources[0].Dtype)
+		}
+		if s.Size < 0 || s.Size > maxInt64-size {
+			return nil, fmt.Errorf("stack_experts invalid total size at source %d", i)
+		}
+		size += s.Size
+		parts[i] = s.open
+	}
+	expected, err := tensorByteSize(dtype, shape)
+	if err != nil {
+		return nil, err
+	}
+	if size != expected {
+		return nil, fmt.Errorf("stack_experts sources contain %d bytes, output shape requires %d", size, expected)
+	}
+	return &TensorData{
+		Name: name, Dtype: dtype, Shape: slices.Clone(shape), Size: size,
+		open: func() io.Reader {
+			readers := make([]io.Reader, len(parts))
+			for i, open := range parts {
+				readers[i] = open()
+			}
+			return io.MultiReader(readers...)
+		},
+	}, nil
 }
 
 // ExtractRawFromSafetensors reads a safetensors-wrapped reader and extracts
@@ -217,8 +257,7 @@ func BuildPackedSafetensorsReaderWithMetadata(tensors []*TensorData, metadata ma
 	readers := make([]io.Reader, 0, 1+len(tensors))
 	readers = append(readers, headerBuf)
 	for _, td := range tensors {
-		td.reader.Seek(0, io.SeekStart)
-		readers = append(readers, td.reader)
+		readers = append(readers, td.Reader())
 	}
 
 	return io.MultiReader(readers...)
@@ -320,7 +359,7 @@ func tensorByteSize(dtype string, shape []int32) (int64, error) {
 		}
 		if dim == 0 {
 			elements = 0
-			break
+			continue
 		}
 		if elements > maxInt64/int64(dim) {
 			return 0, fmt.Errorf("shape %v overflows element count", shape)
@@ -360,13 +399,26 @@ func (te *TensorExtractor) GetTensor(name string) (*TensorData, error) {
 	start := te.dataOffset + info.DataOffsets[0]
 	size := info.DataOffsets[1] - info.DataOffsets[0]
 
+	file := tensorFile{te.file}
 	return &TensorData{
-		Name:   name,
-		Dtype:  info.Dtype,
-		Shape:  info.Shape,
-		Size:   size,
-		reader: io.NewSectionReader(te.file, start, size),
+		Name:  name,
+		Dtype: info.Dtype,
+		Shape: info.Shape,
+		Size:  size,
+		open:  func() io.Reader { return io.NewSectionReader(file, start, size) },
 	}, nil
+}
+
+// SectionReader bounds reads to the validated extent. EOF inside that extent
+// means the file shrank; allowing a MultiReader to advance would lose bytes.
+type tensorFile struct{ *os.File }
+
+func (f tensorFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.File.ReadAt(p, off)
+	if n < len(p) && err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 // ListTensors returns all tensor names in sorted order.

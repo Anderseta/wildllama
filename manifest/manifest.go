@@ -326,7 +326,7 @@ func ChildManifestDigest(child Manifest) (string, error) {
 
 func removeDigestFromManifestLists(digest string) ([]string, error) {
 	target := strings.TrimPrefix(digest, "sha256:")
-	refs, err := namedManifestRefs(true)
+	refs, err := namedManifestRefs(true, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +393,7 @@ func removeNamedManifestPathsForDigest(digest string) error {
 	}
 	target := strings.TrimPrefix(digest, "sha256:")
 
-	refs, err := namedManifestRefs(true)
+	refs, err := namedManifestRefs(true, nil)
 	if err != nil {
 		return err
 	}
@@ -438,7 +438,7 @@ func ReferencedBlobDigestsForName(n model.Name) ([]string, error) {
 // retainedBlobDigestsLocked returns the complete set of blob digests reachable from
 // all named manifest objects in the local store.
 func retainedBlobDigestsLocked() (map[string]struct{}, error) {
-	refs, err := namedManifestRefs(true)
+	refs, err := namedManifestRefs(true, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1697,16 +1697,14 @@ func checkBlobDigestReader(r io.Reader, digest string) error {
 // os.ErrNotExist. Like Manifests, it ignores invalid manifests and prefers v2
 // entries, but only reads manifest contents for matching names.
 func FindName(n model.Name) (model.Name, error) {
-	refs, err := namedManifestRefs(true)
+	refs, err := namedManifestRefs(true, &n)
 	if err != nil {
 		return model.Name{}, err
 	}
 
 	for name, ref := range refs {
-		if name.EqualFold(n) {
-			if _, err := parseManifestFile(name, ref.path, ref.root, runnerPreferences()); err == nil {
-				return name, nil
-			}
+		if _, err := parseManifestFile(name, ref.path, ref.root, runnerPreferences()); err == nil {
+			return name, nil
 		}
 	}
 	return model.Name{}, os.ErrNotExist
@@ -1716,16 +1714,13 @@ func FindName(n model.Name) (model.Name, error) {
 // its verified, runner-selected manifest. It reports an invalid matching
 // manifest when no valid selection exists.
 func FindNamedManifestForRunner(n model.Name, runner string) (*Manifest, error) {
-	refs, err := namedManifestRefs(true)
+	refs, err := namedManifestRefs(true, &n)
 	if err != nil {
 		return nil, err
 	}
 
 	var invalid, noCompatible error
 	for name, ref := range refs {
-		if !name.EqualFold(n) {
-			continue
-		}
 		selected, err := parseManifestFile(name, ref.path, ref.root, runnerPreferencesFor(runner))
 		if err == nil {
 			return selected, nil
@@ -1745,7 +1740,7 @@ func FindNamedManifestForRunner(n model.Name, runner string) (*Manifest, error) 
 }
 
 func Manifests(continueOnError bool) (map[model.Name]*Manifest, error) {
-	refs, err := namedManifestRefs(continueOnError)
+	refs, err := namedManifestRefs(continueOnError, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1771,14 +1766,14 @@ type namedManifestRef struct {
 	root string
 }
 
-func namedManifestRefs(continueOnError bool) (map[model.Name]namedManifestRef, error) {
+func namedManifestRefs(continueOnError bool, target *model.Name) (map[model.Name]namedManifestRef, error) {
 	refs := make(map[model.Name]namedManifestRef)
 
 	manifestsV2, err := V2Path()
 	if err != nil {
 		return nil, err
 	}
-	if err := collectManifestRefs(refs, manifestsV2, continueOnError); err != nil {
+	if err := collectManifestRefs(refs, manifestsV2, continueOnError, target); err != nil {
 		return nil, err
 	}
 
@@ -1786,16 +1781,49 @@ func namedManifestRefs(continueOnError bool) (map[model.Name]namedManifestRef, e
 	if err != nil {
 		return nil, err
 	}
-	if err := collectManifestRefs(refs, manifests, continueOnError); err != nil {
+	if err := collectManifestRefs(refs, manifests, continueOnError, target); err != nil {
 		return nil, err
 	}
 
 	return refs, nil
 }
 
-func collectManifestRefs(refs map[model.Name]namedManifestRef, root string, continueOnError bool) error {
-	// TODO(mxyng): use something less brittle
-	matches, err := filepath.Glob(filepath.Join(root, "*", "*", "*", "*"))
+// A single-model lookup needs the stored spelling even on a case-insensitive
+// filesystem. Walk only matching components, taking public host aliases and
+// the on-disk host:port encoding into account. As in Glob, directory read
+// errors do not produce matches. Each final match is verified by the caller.
+func manifestPaths(root string, target *model.Name) ([]string, error) {
+	if target == nil {
+		return filepath.Glob(filepath.Join(root, "*", "*", "*", "*"))
+	}
+	if !target.IsValid() {
+		return nil, nil
+	}
+	paths := []string{root}
+	for depth, want := range [...]string{target.Host, target.Namespace, target.Model, target.Tag} {
+		var next []string
+		for _, path := range paths {
+			entries, _ := os.ReadDir(path)
+			for _, e := range entries {
+				part := e.Name()
+				if depth == 0 {
+					part = decodeV2ManifestHost(part)
+					if isDefaultPublicHost(part) && isDefaultPublicHost(want) {
+						part = want
+					}
+				}
+				if strings.EqualFold(part, want) {
+					next = append(next, filepath.Join(path, e.Name()))
+				}
+			}
+		}
+		paths = next
+	}
+	return paths, nil
+}
+
+func collectManifestRefs(refs map[model.Name]namedManifestRef, root string, continueOnError bool, target *model.Name) error {
+	matches, err := manifestPaths(root, target)
 	if err != nil {
 		return err
 	}

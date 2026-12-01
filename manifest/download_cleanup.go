@@ -71,7 +71,7 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 	if err != nil {
 		return result, err
 	}
-	refs, err := namedManifestRefs(true)
+	refs, err := namedManifestRefs(true, nil)
 	if err != nil {
 		return result, err
 	}

@@ -1307,6 +1307,55 @@ func TestFindName(t *testing.T) {
 	}
 }
 
+func BenchmarkFindNamedManifest(b *testing.B) {
+	for _, count := range []int{1, 128} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			b.Setenv("OLLAMA_MODELS", b.TempDir())
+			for i := range count {
+				n := model.ParseName(fmt.Sprintf("Org-%02d/Model-%03d:Q8", i%8, i))
+				if err := WriteManifestData(n, []byte(`{"runner":"llamacpp"}`)); err != nil {
+					b.Fatal(err)
+				}
+			}
+			query := model.ParseName("org-00/model-000:q8")
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := FindNamedManifestForRunner(query, RunnerLlamaCPP); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestFindNamedManifestStoredHostAndCase(t *testing.T) {
+	for _, tc := range []struct{ root, host, query, logicalHost string }{
+		{v2DirName, "ollama.com", "ollama.com", defaultPublicHost},
+		{legacyDirName, "REGISTRY.OLLAMA.AI", "ollama.com", defaultPublicHost},
+		{v2DirName, "MyHost.test%3a5000", "myhost.test:5000", "MyHost.test:5000"},
+		{legacyDirName, "MyHost.test:5000", "myhost.test:5000", "MyHost.test:5000"},
+	} {
+		t.Run(tc.root+"/"+tc.host, func(t *testing.T) {
+			name := model.ParseName(tc.logicalHost + "/MyOrg/MyModel:Q8")
+			if tc.root == legacyDirName && !legacyManifestPathSupported(name) {
+				t.Skip("this filesystem cannot store a raw host:port directory")
+			}
+			dir := t.TempDir()
+			t.Setenv("OLLAMA_MODELS", dir)
+			createManifestAtRoot(t, dir, tc.root, filepath.Join(tc.host, "MyOrg", "MyModel", "Q8"))
+			query := model.ParseName(tc.query + "/myorg/mymodel:q8")
+			got, err := FindName(query)
+			if err != nil || got.String() != name.String() {
+				t.Fatalf("FindName(%s) = %s, %v; want %s", query, got, err, name)
+			}
+			selected, err := FindNamedManifestForRunner(query, RunnerLlamaCPP)
+			if err != nil || selected.Name().String() != name.String() {
+				t.Fatalf("FindNamedManifestForRunner(%s) = %v, %v; want %s", query, selected, err, name)
+			}
+		})
+	}
+}
+
 func TestFindNamedManifestForRunner(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	name := model.ParseName("MyOrg/MyModel:Q8")

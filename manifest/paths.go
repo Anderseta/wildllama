@@ -277,7 +277,7 @@ func encodeV2ManifestHost(host string) string {
 }
 
 func decodeV2ManifestHost(host string) string {
-	return strings.NewReplacer("%3A", ":", "%3a", ":").Replace(host)
+	return strings.ReplaceAll(strings.ReplaceAll(host, "%3A", ":"), "%3a", ":")
 }
 
 func legacyNameCandidates(n model.Name) []model.Name {

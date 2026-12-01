@@ -147,18 +147,18 @@ func quantizeInputReader(ts TensorSpec, sources []*safetensors.TensorData) (io.R
 		}
 		n := len(sources) / 2
 		weights, scales := sources[:n], sources[n:]
-		stackedWeight, err := stackExpertTensors(ts.Name, ts.OutDtype, ts.OutShape, weights)
+		stackedWeight, err := safetensors.StackTensorData(ts.Name, ts.OutDtype, ts.OutShape, weights)
 		if err != nil {
 			return nil, err
 		}
 		scaleShape := append([]int32{int32(n)}, scales[0].Shape...)
-		stackedScale, err := stackExpertTensors(ts.Name+".scale_inv", scales[0].Dtype, scaleShape, scales)
+		stackedScale, err := safetensors.StackTensorData(ts.Name+".scale_inv", scales[0].Dtype, scaleShape, scales)
 		if err != nil {
 			return nil, err
 		}
 		return safetensors.BuildPackedSafetensorsReader([]*safetensors.TensorData{stackedWeight, stackedScale}), nil
 	case TransformStackExperts:
-		stacked, err := stackExpertTensors(ts.Name, ts.OutDtype, ts.OutShape, sources)
+		stacked, err := safetensors.StackTensorData(ts.Name, ts.OutDtype, ts.OutShape, sources)
 		if err != nil {
 			return nil, err
 		}

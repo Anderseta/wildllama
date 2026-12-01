@@ -46,8 +46,8 @@ func NewLayer(r io.Reader, mediatype string) (Layer, error) {
 	if err != nil {
 		return Layer{}, err
 	}
-	defer temp.Close()
 	defer os.Remove(temp.Name())
+	defer temp.Close() // Windows requires the handle to close before removing a failed download or import.
 
 	sha256sum := sha256.New()
 	n, err := io.Copy(io.MultiWriter(temp, sha256sum), r)
