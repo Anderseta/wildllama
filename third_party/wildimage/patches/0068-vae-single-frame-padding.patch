@@ -1,0 +1,22 @@
+--- a/src/model/vae/wan_vae.hpp
++++ b/src/model/vae/wan_vae.hpp
+@@ -86,10 +86,15 @@ namespace WAN {
+                 lp2 -= (int)cache_x->ne[2];
+             }
+ 
+-            // With causal history present, CUDA's direct 3D convolution can supply
+-            // the zero border itself. Wrapped axes still need their explicit samples.
+-            const bool implicit_border = (lp0 || lp1) && lp2 == 0 && x->ne[2] > 1 &&
+-                w->ne[2] > 1 && ctx->conv3d_direct_enabled && ggml_is_contiguous(x) &&
++            // ggml_ext_conv_3d lowers this one-frame layout to conv2d. Use the
++            // convolution's own zero border instead of copying the activation.
++            static const bool image_padding = [] {
++                const char* value = std::getenv("WILDIMAGE_SINGLE_FRAME_VAE_PADDING");
++                return !value || std::strcmp(value, "0") != 0;
++            }();
++            const bool single_frame = image_padding && x->ne[2] == 1 && w->ne[2] == 1 && x->ne[3] == in_channels;
++            const bool direct_video = x->ne[2] > 1 && w->ne[2] > 1 && ctx->conv3d_direct_enabled;
++            const bool implicit_border = (lp0 || lp1) && lp2 == 0 && (single_frame || direct_video) && ggml_is_contiguous(x) &&
+                 !ctx->circular_x_enabled && !ctx->circular_y_enabled && sd_backend_is(ctx->backend, "CUDA");
+             if (!implicit_border) {
+                 x = ggml_ext_pad_ext(ctx, x, lp0, rp0, lp1, rp1, lp2, rp2, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);

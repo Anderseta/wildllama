@@ -113,6 +113,59 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
 }
 }
 namespace wildimage_projection {
+// Reproduce MUL -> ADD -> SwiGLU with the same FP32 rounding and swish
+// expression as ggml CUDA, directly from the two LoRA matrices.
+__device__ __forceinline__ float lora_gate_value(float base_gate, float base_up, float scale, float delta_gate, float delta_up) {
+    const float gate = __fadd_rn(__fmul_rn(base_gate, scale), delta_gate);
+    const float up   = __fadd_rn(__fmul_rn(base_up, scale), delta_up);
+    return __fmul_rn(gate / (1.f + expf(-gate)), up);
+}
+
+template<class T>
+__global__ void lora_gate_kernel(const T* base, const float* scale, const T* delta_gate,
+                                 const T* delta_up, T* out, int64_t width, int64_t rows) {
+    const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const float s = *scale;
+    for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+        const int64_t index = row * width + col;
+        const auto a = base[2 * row * width + col], b = base[(2 * row + 1) * width + col];
+        const auto da = delta_gate[index], db = delta_up[index];
+        if constexpr (sizeof(T) == sizeof(float)) {
+            out[index] = lora_gate_value(a, b, s, da, db);
+        } else {
+            out[index] = make_float4(lora_gate_value(a.x, b.x, s, da.x, db.x), lora_gate_value(a.y, b.y, s, da.y, db.y),
+                                     lora_gate_value(a.z, b.z, s, da.z, db.z), lora_gate_value(a.w, b.w, s, da.w, db.w));
+        }
+    }
+}
+
+static bool lora_gate_supported(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+    ggml_ext_tensor_desc shape;
+    return lora_gate_shape(node->src, 4, nullptr, &shape) && matrix(node) &&
+           node->ne[0] <= INT32_MAX && !std::memcmp(node->ne, shape.ne, sizeof(shape.ne));
+}
+
+template<class T>
+static void launch_lora_gate(ggml_tensor* node, cudaStream_t stream) {
+    const int64_t width = node->ne[0] / (sizeof(T) / sizeof(float));
+    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min<int64_t>(node->ne[1], 65535)));
+    lora_gate_kernel<<<grid, 256, 0, stream>>>(static_cast<const T*>(node->src[0]->data), static_cast<const float*>(node->src[1]->data),
+        static_cast<const T*>(node->src[2]->data), static_cast<const T*>(node->src[3]->data), static_cast<T*>(node->data), width, node->ne[1]);
+}
+
+static ggml_status execute_lora_gate(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
+    ggml_ext_gpu_context context;
+    if (!sd_cuda::cuda_context(execution->backend, &context)) return GGML_STATUS_FAILED;
+    auto* node = nodes[0];
+    auto stream = static_cast<cudaStream_t>(context.stream);
+    uintptr_t alignment = reinterpret_cast<uintptr_t>(node->data);
+    for (int i : {0, 2, 3}) alignment |= reinterpret_cast<uintptr_t>(node->src[i]->data);
+    if (node->ne[0] % 4 == 0 && alignment % alignof(float4) == 0) launch_lora_gate<float4>(node, stream);
+    else launch_lora_gate<float>(node, stream);
+    return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+}
+
 template <bool residual>
 __device__ __forceinline__ float finish(float a, float b, float c, float scale) {
     const float value = __fmul_rn(a, scale);
@@ -270,6 +323,15 @@ void wildimage_register_fp8(ggml_backend_dev_t device) {
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &epilogue, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
     }
     ggml_ext_kernel_desc values{};
+    ggml_ext_kernel_desc gate{};
+    gate.abi_version = GGML_EXT_ABI_VERSION;
+    gate.op = GGML_OP_CUSTOM;
+    gate.priority = 100;
+    gate.custom_op = wildimage_projection::lora_gate_op();
+    gate.name = "wildimage.lora_swiglu.cuda.v1";
+    gate.supports = wildimage_projection::lora_gate_supported;
+    gate.execute = wildimage_projection::execute_lora_gate;
+    GGML_ASSERT(ggml_ext_register_kernel_ex(device, &gate, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
     values.abi_version = GGML_EXT_ABI_VERSION;
     values.op = GGML_OP_CUSTOM;
     values.priority = 100;

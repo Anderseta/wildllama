@@ -19,7 +19,7 @@ void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, bool unaligned, bool benchmark) {
+void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, bool unaligned, bool benchmark, bool lora = false) {
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({2 << 20, nullptr, true}), ggml_free);
     auto* arena = ctx.get();
     const int projected_width = residual ? width : 2 * width;
@@ -33,6 +33,15 @@ void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, b
     auto x = ggml_new_tensor_2d(arena, GGML_TYPE_F32, width, rows);
     auto tgt = ggml_new_tensor_1d(arena, GGML_TYPE_F32, width);
     auto pre = ggml_dup_tensor(arena, tgt);
+    std::vector<ggml_tensor*> inputs{proj, x, tgt, pre};
+    if (lora) {
+        auto dg = ggml_dup_tensor(arena, x);
+        auto du = ggml_dup_tensor(arena, x);
+        auto delta = ggml_concat(arena, dg, du, 0);
+        check(!wildimage_projection::fuse(arena, gpu, ggml_add(arena, scaled, delta)), "unexpected non-private adapter sum fused");
+        scaled = ggml_add_inplace(arena, scaled, delta);
+        inputs.insert(inputs.end(), {dg, du});
+    }
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(), ggml_backend_free);
     check(cpu && !wildimage_projection::fuse(arena, cpu.get(), scaled), "CPU should use its original graph");
     check(!wildimage_projection::fuse(arena, gpu, ggml_add(arena, scaled, scale)), "unexpected projection operation fused");
@@ -63,7 +72,7 @@ void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, b
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> memory(ggml_backend_alloc_ctx_tensors(arena, gpu), ggml_backend_buffer_free);
     check(memory != nullptr, "GPU allocation failed");
     uint32_t rng = 47;
-    for (auto t : {proj, x, tgt, pre}) {
+    for (auto t : inputs) {
         std::vector<float> values(ggml_nelements(t));
         for (auto& v : values) {
             rng = rng * 1664525u + 1013904223u;
@@ -92,7 +101,7 @@ void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, b
         }
         for (auto& times : sample) std::sort(times.begin(), times.end());
         std::printf("%s width=%d rows=%d prefix=%d: median %.4f -> %.4f ms\n",
-                    residual ? "residual" : "SwiGLU", width, rows, prefix, sample[0][4], sample[1][4]);
+                    residual ? "residual" : (lora ? "LoRA SwiGLU" : "SwiGLU"), width, rows, prefix, sample[0][4], sample[1][4]);
     }
 }
 }
@@ -106,5 +115,7 @@ int main() {
     trial(gpu.get(), 12288, 1024, false, 0, false, true);
     trial(gpu.get(), 4096, 1024, true, 0, false, true);
     trial(gpu.get(), 4096, 1024, true, 41, false, true);
+    trial(gpu.get(), 15, 3, false, 0, true, false, true);
+    trial(gpu.get(), 12288, 257, false, 0, false, true, true);
     std::puts("Qwen scaled projection CUDA parity: PASS");
 }
