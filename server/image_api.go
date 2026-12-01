@@ -302,18 +302,6 @@ func (s *Server) imageService() *imageService {
 			}
 			service.jobs = valid
 		}
-		if data, err := os.ReadFile(filepath.Join(service.root, "assets.json")); err == nil {
-			if json.Unmarshal(data, &service.assets) != nil {
-				service.configError = "Invalid saved image asset catalog"
-				service.assetCatalogError = errors.New(service.configError)
-				service.assets = map[string]imageAssetRecord{}
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			service.assetCatalogError = err
-		}
-		if service.assets == nil {
-			service.assets = map[string]imageAssetRecord{}
-		}
 		if err := service.loadImageCatalog(); err != nil {
 			service.assetCatalogError = err
 			service.configError = "Cannot load image asset catalog: " + err.Error()

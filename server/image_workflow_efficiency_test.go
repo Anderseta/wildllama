@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,6 +86,7 @@ func TestImagePendingTransferDoesNotBlockReadyGeneration(t *testing.T) {
 func TestImageAssetCatalogMigrationAndIncrementalDeletion(t *testing.T) {
 	root := t.TempDir()
 	legacy := imageAssetRecord{imageAsset: imageAsset{AssetID: "first/image.png", JobID: "first", Filename: "image.png", SessionID: "session-a", ParentAssetID: "input/image.png"}, ReferenceAssetIDs: []string{"input/image.png"}, OutputRoot: root}
+	legacy.Generation = &imageGenerationMetadata{Prompt: "shared scene", Steps: 20}
 	old := map[string]imageAssetRecord{legacy.AssetID: legacy}
 	data, err := json.Marshal(old)
 	require.NoError(t, err)
@@ -100,6 +103,7 @@ func TestImageAssetCatalogMigrationAndIncrementalDeletion(t *testing.T) {
 	loaded := &imageService{root: root}
 	require.NoError(t, loaded.loadImageCatalog())
 	require.Equal(t, service.assets, loaded.assets)
+	require.Same(t, loaded.assets[legacy.AssetID].Generation, loaded.assets[second.AssetID].Generation)
 	delete(service.assets, legacy.AssetID)
 	require.NoError(t, service.persistImageAssetsLocked(nil, []string{legacy.AssetID}))
 	loaded = &imageService{root: root, assets: old}
@@ -131,6 +135,74 @@ func TestImageTerminalHistoryFailureKeepsRecoverableResult(t *testing.T) {
 	restarted.recoverImageJobStates()
 	require.Equal(t, "completed", restarted.jobs[0].Status)
 	require.Equal(t, job.Result, restarted.jobs[0].Result)
+}
+
+func TestRestartUsesCommittedImageCatalog(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("WILDLLAMA_IMAGES_DIR", root)
+	record := imageAssetRecord{imageAsset: imageAsset{AssetID: "one/image.png", JobID: "one", BatchIndex: 1, BatchCount: 1}}
+	legacy := imageAssetRecord{imageAsset: imageAsset{AssetID: "old/image.png", JobID: "old"}}
+	service := &imageService{root: root, assets: map[string]imageAssetRecord{record.AssetID: record, legacy.AssetID: legacy}}
+	require.NoError(t, service.persistImageAssetsLocked(service.assets, nil))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "assets.json"), []byte("{"), 0600))
+	require.NoError(t, writeImageJSON(filepath.Join(root, "jobs.json"), []*imageJob{
+		{ID: "one", Kind: "generate", Status: "running"},
+		{ID: "old", Kind: "generate", Status: "running"},
+	}))
+	restarted := &Server{}
+	t.Cleanup(restarted.stopImageJobs)
+	v := restarted.imageService()
+	require.Empty(t, v.configError)
+	require.NoError(t, v.assetCatalogError)
+	require.Equal(t, record, v.assets[record.AssetID])
+	require.Equal(t, "interrupted", v.jobs[0].Status)
+	require.Equal(t, &record.imageAsset, v.jobs[0].Result)
+	require.Equal(t, []imageAsset{record.imageAsset}, v.jobs[0].Results)
+	require.Equal(t, []imageAsset{legacy.imageAsset}, v.jobs[1].Results)
+	v.recoverImageJobStates()
+	require.Len(t, v.jobs[0].Results, 1)
+	require.Len(t, v.jobs[1].Results, 1)
+}
+
+func TestImageCatalogFallbackUntilMigrationCommit(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "assets.json")
+	record := imageAssetRecord{imageAsset: imageAsset{AssetID: "old/image.png", JobID: "old"}}
+	require.NoError(t, writeImageJSON(path, map[string]imageAssetRecord{record.AssetID: record}))
+	v := &imageService{root: root}
+	require.NoError(t, v.loadImageCatalog())
+	require.Equal(t, record, v.assets[record.AssetID])
+	db, err := v.openImageCatalog() // Tables may exist before the migration commits.
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	v.assets = nil
+	require.NoError(t, v.loadImageCatalog())
+	require.Equal(t, record, v.assets[record.AssetID])
+	require.NoError(t, os.WriteFile(path, []byte("{"), 0600))
+	require.ErrorContains(t, v.loadImageCatalog(), "invalid saved image asset catalog")
+}
+
+func BenchmarkRestartMigratedImageCatalog(b *testing.B) {
+	root := b.TempDir()
+	b.Setenv("WILDLLAMA_IMAGES_DIR", root)
+	service := &imageService{root: root, assets: map[string]imageAssetRecord{}}
+	prompt := strings.Repeat("scene ", 180)
+	for i := range 1024 {
+		job := strconv.Itoa(i)
+		id := job + "/image.png"
+		service.assets[id] = imageAssetRecord{imageAsset: imageAsset{AssetID: id, JobID: job}, Generation: &imageGenerationMetadata{Prompt: prompt}}
+	}
+	require.NoError(b, writeImageJSON(filepath.Join(root, "assets.json"), service.assets))
+	require.NoError(b, service.persistImageAssetsLocked(service.assets, nil))
+	b.ReportAllocs()
+	for b.Loop() {
+		s := &Server{}
+		v := s.imageService()
+		if len(v.assets) != 1024 || v.configError != "" {
+			b.Fatalf("catalog has %d items, err=%s", len(v.assets), v.configError)
+		}
+		s.stopImageJobs()
+	}
 }
 
 func TestRuntimeActivitySnapshotSurvivesSchedulerContention(t *testing.T) {

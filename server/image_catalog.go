@@ -13,8 +13,8 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-// The old JSON snapshot is left untouched for recovery/downgrade. Once the
-// catalog exists its committed rows are authoritative, including deletions.
+// The old JSON snapshot is left untouched for recovery/downgrade. After
+// migration commits, SQLite is authoritative, including deletions.
 // The caller closes its connection after the operation or image series.
 func (v *imageService) openImageCatalog() (*sql.DB, error) {
 	path := filepath.Join(v.root, "assets.sqlite3")
@@ -43,7 +43,7 @@ func (v *imageService) openImageCatalog() (*sql.DB, error) {
 
 func (v *imageService) loadImageCatalog() error {
 	if _, err := os.Lstat(filepath.Join(v.root, "assets.sqlite3")); errors.Is(err, os.ErrNotExist) {
-		return nil
+		return v.loadLegacyImageCatalog()
 	} else if err != nil {
 		return err
 	}
@@ -54,7 +54,7 @@ func (v *imageService) loadImageCatalog() error {
 	defer db.Close()
 	var migrated string
 	if err := db.QueryRow(`SELECT value FROM catalog_meta WHERE key='json_migrated'`).Scan(&migrated); errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return v.loadLegacyImageCatalog()
 	} else if err != nil {
 		return err
 	}
@@ -64,15 +64,25 @@ func (v *imageService) loadImageCatalog() error {
 	}
 	defer rows.Close()
 	assets := map[string]imageAssetRecord{}
+	var lastGeneration *imageGenerationMetadata
 	for rows.Next() {
 		var id string
-		var data []byte
+		var data sql.RawBytes
 		var record imageAssetRecord
 		if err = rows.Scan(&id, &data); err != nil {
 			return err
 		}
 		if err = json.Unmarshal(data, &record); err != nil || record.AssetID != id {
 			return fmt.Errorf("invalid image catalog record %q", id)
+		}
+		// Outputs of one series often share the exact immutable generation
+		// metadata. Avoid keeping another copy of both prompts for each row.
+		if record.Generation != nil {
+			if lastGeneration != nil && *record.Generation == *lastGeneration {
+				record.Generation = lastGeneration
+			} else {
+				lastGeneration = record.Generation
+			}
 		}
 		assets[id] = record
 	}
@@ -81,6 +91,26 @@ func (v *imageService) loadImageCatalog() error {
 	}
 	v.assets = assets
 	v.assetCatalogError = nil
+	return nil
+}
+
+func (v *imageService) loadLegacyImageCatalog() error {
+	data, err := os.ReadFile(filepath.Join(v.root, "assets.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// Publish only complete records. A malformed legacy file must not leave
+	// a partially decoded map available for migration.
+	var assets map[string]imageAssetRecord
+	if err := json.Unmarshal(data, &assets); err != nil {
+		return fmt.Errorf("invalid saved image asset catalog: %w", err)
+	}
+	if assets != nil {
+		v.assets = assets
+	}
 	return nil
 }
 
@@ -216,6 +246,7 @@ func (v *imageService) recoverImageJobStates() {
 		if job.Status != "interrupted" || job.Kind != "generate" || v.assetCatalogError != nil {
 			continue
 		}
+		lastSaved[job.ID] = -1 // Single outputs from before batch indexing use zero.
 		for _, asset := range job.Results {
 			lastSaved[job.ID] = max(lastSaved[job.ID], asset.BatchIndex)
 		}
@@ -235,7 +266,7 @@ func (v *imageService) recoverImageJobStates() {
 	// the catalog commit and the checkpoint or deleting the checkpoint itself.
 	for _, asset := range v.assets {
 		job := interrupted[asset.JobID]
-		if job == nil || asset.Input || asset.DeletionCompleted || asset.BatchCount < 2 || asset.BatchIndex <= lastSaved[asset.JobID] || slices.Contains(job.DeletedAssetIDs, asset.AssetID) {
+		if job == nil || asset.Input || asset.DeletionCompleted || asset.BatchIndex <= lastSaved[asset.JobID] || slices.Contains(job.DeletedAssetIDs, asset.AssetID) {
 			continue
 		}
 		job.Results = append(job.Results, asset.imageAsset)

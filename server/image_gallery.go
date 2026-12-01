@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -113,6 +114,9 @@ func (s *Server) imageBatchOutputsHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	// Output names contain random IDs. Replay the submitted prompt order even
+	// for archived jobs. Equal legacy indices keep their existing ID order.
+	slices.SortStableFunc(outputs, func(a, b imageAsset) int { return cmp.Compare(a.BatchIndex, b.BatchIndex) })
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"images": outputs})
 }
