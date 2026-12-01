@@ -222,6 +222,23 @@ func TestQwenStreamGroupBudget(t *testing.T) {
 	}
 }
 
+func BenchmarkFirstImagePromptSeriesRead(b *testing.B) {
+	text := strings.Repeat("uma paisagem; mountains 山\n", 120)
+	plan := ImageSeries{Prompts: make([]SeriesPrompt, 1000), Outputs: make([]SeriesOutput, 1000)}
+	for i := range plan.Outputs {
+		plan.Outputs[i].Seed = int64(i)
+		plan.Prompts[i] = SeriesPrompt{Prompt: text, Steps: 8, CFGScale: 1}
+	}
+	run := imageSeriesRun{plan: &plan, group: 1}
+	buf := make([]byte, 32768)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := io.ReadFull(run.seedInput(), buf); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestImagePromptSeriesWireResumesWithCorrectSettings(t *testing.T) {
 	plan := &ImageSeries{Outputs: []SeriesOutput{{"one.png", 1}, {"two.png", 9007199254741099}},
 		Prompts: []SeriesPrompt{{Prompt: "first", Steps: 6, CFGScale: 1}, {Prompt: "segunda\n\"cena\" 山", NegativePrompt: "x\ny", Steps: 12, CFGScale: 2.5}}}
@@ -238,5 +255,29 @@ func TestImagePromptSeriesWireResumesWithCorrectSettings(t *testing.T) {
 	var prompt string
 	if json.Unmarshal(fields[1], &prompt) != nil || prompt != plan.Prompts[1].Prompt {
 		t.Fatal(prompt)
+	}
+}
+
+func TestImagePromptSeriesInputIsIndependentOfPublication(t *testing.T) {
+	plan := &ImageSeries{}
+	for i := 0; i < 150; i++ {
+		plan.Outputs = append(plan.Outputs, SeriesOutput{Seed: int64(i)})
+		plan.Prompts = append(plan.Prompts, SeriesPrompt{Prompt: strings.Repeat(fmt.Sprint(i, "\n山"), 90), Steps: 8, CFGScale: 1})
+	}
+	run := imageSeriesRun{plan: plan, next: 12, group: 1}
+	reader := run.seedInput()
+	run.next = 42 // The reader may still be writing the previous process's input.
+	var want strings.Builder
+	fmt.Fprintln(&want, 12, 138, 1)
+	enc := json.NewEncoder(&want)
+	for i := 12; i < len(plan.Prompts); i++ {
+		p := plan.Prompts[i]
+		if err := enc.Encode([5]any{plan.Outputs[i].Seed, p.Prompt, p.NegativePrompt, p.Steps, p.CFGScale}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := io.ReadAll(reader)
+	if err != nil || string(got) != want.String() {
+		t.Fatalf("incorrect remaining prompt stream (%d bytes), err=%v", len(got), err)
 	}
 }

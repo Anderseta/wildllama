@@ -2,6 +2,7 @@ package imagegen
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -15,8 +16,94 @@ import (
 	"time"
 )
 
+// Match the native writer's eight-bit RGB, optional metadata and single IDAT.
+func runnerPNGFixture(t testing.TB, width, height int, change func([]byte)) []byte {
+	t.Helper()
+	raw := make([]byte, (1+3*width)*height)
+	for y := range height {
+		row := raw[y*(1+3*width):][:1+3*width]
+		row[0] = byte(y % 5)
+		for x := 1; x < len(row); x++ {
+			row[x] = byte(x*7 + y)
+		}
+	}
+	if change != nil {
+		change(raw)
+	}
+	var compressed bytes.Buffer
+	z := zlib.NewWriter(&compressed)
+	if _, err := z.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out := []byte("\x89PNG\r\n\x1a\n")
+	chunk := func(name string, data []byte) {
+		out = binary.BigEndian.AppendUint32(out, uint32(len(data)))
+		start := len(out)
+		out = append(out, name...)
+		out = append(out, data...)
+		out = binary.BigEndian.AppendUint32(out, crc32.ChecksumIEEE(out[start:]))
+	}
+	header := binary.BigEndian.AppendUint32(nil, uint32(width))
+	header = binary.BigEndian.AppendUint32(header, uint32(height))
+	chunk("IHDR", append(header, 8, 2, 0, 0, 0))
+	chunk("tEXt", []byte("parameters\x00fixture"))
+	chunk("IDAT", compressed.Bytes())
+	chunk("IEND", nil)
+	return out
+}
+
+func BenchmarkValidateSeriesPNG(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "output.png")
+	if err := os.WriteFile(path, runnerPNGFixture(b, 1536, 1024, nil), 0600); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := validateOutputPNG(path, 1536, 1024); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestPublishedRunnerPNGRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "native.png")
+	good := runnerPNGFixture(t, 64, 64, nil)
+	for _, tc := range []struct {
+		name string
+		data []byte
+		ok   bool
+	}{
+		{"native", good, true},
+		{"invalid filter", runnerPNGFixture(t, 64, 64, func(raw []byte) { raw[63*193] = 5 }), false},
+		{"missing rows", runnerPNGFixture(t, 64, 63, nil), false},
+		{"extra rows", runnerPNGFixture(t, 64, 65, nil), false},
+		{"missing IEND", good[:len(good)-12], false},
+		{"truncated tail", good[:len(good)-1], false},
+		{"metadata checksum", bytes.Replace(good, []byte("fixture"), []byte("damaged"), 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Keep the declared dimensions identical while varying the compressed rows.
+			copy(tc.data[:33], good[:33])
+			if err := os.WriteFile(path, tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			img, err := readOutputPNG(path, 64, 64, false)
+			if (err == nil) != tc.ok || img != nil {
+				t.Fatalf("validation: image=%T err=%v want valid=%t", img, err, tc.ok)
+			}
+			pixels, err := readOutputPNG(path, 64, 64, true)
+			if (err == nil) != tc.ok || (pixels != nil) != tc.ok {
+				t.Fatalf("composite: image=%T err=%v want valid=%t", pixels, err, tc.ok)
+			}
+		})
+	}
+}
+
 func validateOutputPNG(path string, w, h int) error {
-	_, err := decodeOutputPNG(path, w, h)
+	_, err := readOutputPNG(path, w, h, false)
 	return err
 }
 

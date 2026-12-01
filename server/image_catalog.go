@@ -1,20 +1,21 @@
 package server
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	_ "github.com/mattn/go-sqlite3"
 )
 
 // The old JSON snapshot is left untouched for recovery/downgrade. Once the
 // catalog exists its committed rows are authoritative, including deletions.
-// Every operation closes its connection, so neither shutdown nor a portable
-// installation move can leave a catalog handle behind.
+// The caller closes its connection after the operation or image series.
 func (v *imageService) openImageCatalog() (*sql.DB, error) {
 	path := filepath.Join(v.root, "assets.sqlite3")
 	if err := imageWriteAllowed(path); err != nil {
@@ -86,22 +87,25 @@ func (v *imageService) loadImageCatalog() error {
 // Called under v.mu. Transactions change only the affected records after the
 // first migration, rather than re-encoding/fsyncing the entire asset history.
 func (v *imageService) persistImageAssetsLocked(changed map[string]imageAssetRecord, removed []string) error {
-	return v.commitImageAssetsLocked(changed, removed, false)
+	return v.commitImageAssetsLocked(nil, changed, removed, false)
 }
 
 func (v *imageService) syncImageAssetsLocked() error {
-	return v.commitImageAssetsLocked(v.assets, nil, true)
+	return v.commitImageAssetsLocked(nil, v.assets, nil, true)
 }
 
-func (v *imageService) commitImageAssetsLocked(changed map[string]imageAssetRecord, removed []string, reconcile bool) error {
+func (v *imageService) commitImageAssetsLocked(db *sql.DB, changed map[string]imageAssetRecord, removed []string, reconcile bool) error {
 	if v.assetCatalogError != nil {
 		return v.assetCatalogError
 	}
-	db, err := v.openImageCatalog()
-	if err != nil {
-		return err
+	if db == nil {
+		var err error
+		db, err = v.openImageCatalog()
+		if err != nil {
+			return err
+		}
+		defer db.Close()
 	}
-	defer db.Close()
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -132,7 +136,9 @@ func (v *imageService) commitImageAssetsLocked(changed map[string]imageAssetReco
 		rows.Close()
 	}
 	var migrated string
-	if err = tx.QueryRow(`SELECT value FROM catalog_meta WHERE key='json_migrated'`).Scan(&migrated); errors.Is(err, sql.ErrNoRows) {
+	err = tx.QueryRow(`SELECT value FROM catalog_meta WHERE key='json_migrated'`).Scan(&migrated)
+	firstMigration := errors.Is(err, sql.ErrNoRows)
+	if firstMigration {
 		changed = v.assets
 	} else if err != nil {
 		return err
@@ -166,8 +172,10 @@ func (v *imageService) commitImageAssetsLocked(changed map[string]imageAssetReco
 			return err
 		}
 	}
-	if _, err = tx.Exec(`INSERT OR REPLACE INTO catalog_meta(key,value) VALUES('json_migrated','1')`); err != nil {
-		return err
+	if firstMigration {
+		if _, err = tx.Exec(`INSERT INTO catalog_meta(key,value) VALUES('json_migrated','1')`); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -193,17 +201,52 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 }
 
 func (v *imageService) recoverImageJobStates() {
+	interrupted := make(map[string]*imageJob)
+	lastSaved := make(map[string]int)
 	for _, job := range v.jobs {
 		if job.HistoryCleared || !imageSafeID(job.ID) {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(v.root, "job-state", job.ID+".json"))
-		if err != nil {
+		var recovered imageJob
+		valid := err == nil && json.Unmarshal(data, &recovered) == nil && recovered.ID == job.ID
+		if valid && imageTerminal(recovered.Status) && recovered.FinishedAt != nil && (job.Status == "interrupted" || job.FinishedAt == nil || !recovered.FinishedAt.Before(*job.FinishedAt)) {
+			*job = recovered
+		}
+		if job.Status != "interrupted" || job.Kind != "generate" || v.assetCatalogError != nil {
 			continue
 		}
-		var recovered imageJob
-		if json.Unmarshal(data, &recovered) == nil && recovered.ID == job.ID && imageTerminal(recovered.Status) && recovered.FinishedAt != nil && (job.Status == "interrupted" || job.FinishedAt == nil || !recovered.FinishedAt.Before(*job.FinishedAt)) {
-			*job = recovered
+		for _, asset := range job.Results {
+			lastSaved[job.ID] = max(lastSaved[job.ID], asset.BatchIndex)
+		}
+		interrupted[job.ID] = job
+		if valid && recovered.Status == "running" && recovered.Result != nil && recovered.Result.BatchIndex > lastSaved[job.ID] {
+			asset, ok := v.assets[recovered.Result.AssetID]
+			if ok && asset.JobID == job.ID && asset.BatchIndex == recovered.Result.BatchIndex && !asset.Input && !asset.DeletionCompleted {
+				job.Progress, job.Memory, job.Timings = recovered.Progress, recovered.Memory, recovered.Timings
+				job.ComputeBackend, job.RAMOffload = recovered.ComputeBackend, recovered.RAMOffload
+			}
+		}
+	}
+	if len(interrupted) == 0 {
+		return
+	}
+	// Assets are independently durable. This also covers losing power between
+	// the catalog commit and the checkpoint or deleting the checkpoint itself.
+	for _, asset := range v.assets {
+		job := interrupted[asset.JobID]
+		if job == nil || asset.Input || asset.DeletionCompleted || asset.BatchCount < 2 || asset.BatchIndex <= lastSaved[asset.JobID] || slices.Contains(job.DeletedAssetIDs, asset.AssetID) {
+			continue
+		}
+		job.Results = append(job.Results, asset.imageAsset)
+		job.Progress.BatchIndex = max(job.Progress.BatchIndex, asset.BatchIndex)
+		job.Progress.BatchCount = max(job.Progress.BatchCount, asset.BatchCount)
+	}
+	for _, job := range interrupted {
+		if len(job.Results) > 0 {
+			slices.SortStableFunc(job.Results, func(a, b imageAsset) int { return cmp.Compare(a.BatchIndex, b.BatchIndex) })
+			first := job.Results[0]
+			job.Result = &first
 		}
 	}
 }

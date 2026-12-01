@@ -1,8 +1,10 @@
 package server
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -201,7 +203,7 @@ func (v *imageService) setImageBatchProgress(job *imageJob, index, count int) {
 	job.Progress.BatchCount = count
 }
 
-func (v *imageService) registerImageResult(job *imageJob, result imagegen.Result, filename string, seed int64, index, count int) error {
+func (v *imageService) registerImageResult(catalog *sql.DB, job *imageJob, result imagegen.Result, filename string, seed int64, index, count int) error {
 	expected := filepath.Join(job.Config.OutputDir, job.ID, filename)
 	if filepath.Clean(result.Path) != filepath.Clean(expected) {
 		return errors.New("image runner returned an unexpected output path")
@@ -229,7 +231,7 @@ func (v *imageService) registerImageResult(job *imageJob, result imagegen.Result
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.assets[asset.AssetID] = asset
-	if err = v.persistImageAssetsLocked(map[string]imageAssetRecord{asset.AssetID: asset}, nil); err != nil {
+	if err = v.commitImageAssetsLocked(catalog, map[string]imageAssetRecord{asset.AssetID: asset}, nil, false); err != nil {
 		delete(v.assets, asset.AssetID)
 		return err
 	}
@@ -238,10 +240,24 @@ func (v *imageService) registerImageResult(job *imageJob, result imagegen.Result
 		first := asset.imageAsset
 		job.Result = &first
 	}
-	// Each published output is recoverable after a restart, even if a later
-	// batch image fails. A history error never rolls back the registered asset.
+	// The catalog above already committed this output. Save just the mutable
+	// telemetry between the first and last images. Rewriting every result
+	// and every historical job here makes long series quadratic on disk.
+	if index > 1 && index < count {
+		checkpoint := imageJob{ID: job.ID, Status: "running", Result: &asset.imageAsset,
+			Progress: job.Progress, Timings: job.Timings, Memory: job.Memory,
+			ComputeBackend: job.ComputeBackend, RAMOffload: job.RAMOffload}
+		if err := writeImageJSON(filepath.Join(v.root, "job-state", job.ID+".json"), &checkpoint); err == nil {
+			return nil
+		}
+		// If the small checkpoint is unavailable, try the full snapshot.
+	}
+	// A history error never rolls back the registered asset.
 	if err = v.persistJobsLocked(); err != nil {
 		return fmt.Errorf("image saved but job history could not be persisted: %w", err)
+	}
+	if index == count && count > 2 {
+		_ = os.Remove(filepath.Join(v.root, "job-state", job.ID+".json"))
 	}
 	return nil
 }

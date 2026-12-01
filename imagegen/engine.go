@@ -836,7 +836,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				break
 			}
 		} else if r.seriesRun == nil {
-			decoded, _ = decodeOutputPNG(output, p.Width, p.Height)
+			decoded, _ = readOutputPNG(output, p.Width, p.Height, true)
 		}
 		if decoded != nil {
 			break
@@ -905,7 +905,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if decoded == nil {
 		log.emit(Progress{Phase: "validating_output", Message: "Verificando o PNG salvo"}, true)
 		var decodeErr error
-		decoded, decodeErr = decodeOutputPNG(output, p.Width, p.Height)
+		decoded, decodeErr = readOutputPNG(output, p.Width, p.Height, true)
 		if decodeErr != nil {
 			_ = os.Remove(output)
 			if runErr != nil {

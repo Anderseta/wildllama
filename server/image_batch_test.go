@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +33,36 @@ type imageBatchTestRunner struct {
 	closeEntered      chan struct{}
 	closeRelease      chan struct{}
 	closeOnce         sync.Once
+}
+
+func BenchmarkImageBatchPublishWithHistory(b *testing.B) {
+	root := b.TempDir()
+	service := &imageService{root: root, assets: make(map[string]imageAssetRecord)}
+	for i := range 128 {
+		service.jobs = append(service.jobs, &imageJob{ID: strconv.Itoa(i), Kind: "generate", Status: "completed",
+			Generation: &imageGenerationSummary{Prompt: strings.Repeat("caption ", 512)}})
+	}
+	job := &imageJob{ID: "batch", Kind: "generate", Status: "running", Generation: &imageGenerationSummary{Count: 10}}
+	job.Config.OutputDir = filepath.Join(root, "outputs")
+	service.jobs = append(service.jobs, job)
+	file := filepath.Join(job.Config.OutputDir, job.ID, "image.png")
+	require.NoError(b, os.MkdirAll(filepath.Dir(file), 0700))
+	f, err := os.Create(file)
+	require.NoError(b, err)
+	require.NoError(b, png.Encode(f, image.NewGray(image.Rect(0, 0, 1, 1))))
+	require.NoError(b, f.Close())
+	result := imagegen.Result{Path: file, Width: 1, Height: 1}
+	catalog, err := service.openImageCatalog()
+	require.NoError(b, err)
+	b.Cleanup(func() { catalog.Close() })
+	require.NoError(b, service.registerImageResult(catalog, job, result, "image.png", 0, 1, 10))
+	b.ReportAllocs()
+	for b.Loop() {
+		job.Results = job.Results[:1]
+		if err := service.registerImageResult(catalog, job, result, "image.png", 0, 2, 10); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func TestImageOmniNegativeConditioning(t *testing.T) {
@@ -170,7 +203,7 @@ func TestImageBatchSequentialResultsUseOneTextTransition(t *testing.T) {
 
 func TestImageBatchResultsPersistWhileLaterImageIsRunningAndSurviveRestart(t *testing.T) {
 	_, service, router, events, runner := newImageBatchTestService(t)
-	runner.blockAt = 2
+	runner.blockAt = 3
 	runner.blocked = make(chan struct{})
 	release := make(chan struct{})
 	runner.release = release
@@ -184,7 +217,7 @@ func TestImageBatchResultsPersistWhileLaterImageIsRunningAndSurviveRestart(t *te
 	select {
 	case <-runner.blocked:
 	case <-time.After(time.Second):
-		t.Fatal("second image did not start")
+		t.Fatal("third image did not start")
 	}
 	data, err := os.ReadFile(filepath.Join(service.root, "jobs.json"))
 	require.NoError(t, err)
@@ -200,7 +233,16 @@ func TestImageBatchResultsPersistWhileLaterImageIsRunningAndSurviveRestart(t *te
 	recovered := restarted.imageService()
 	require.Len(t, recovered.jobs, 1)
 	require.Equal(t, "interrupted", recovered.jobs[0].Status)
-	require.Len(t, recovered.jobs[0].Results, 1)
+	require.Len(t, recovered.jobs[0].Results, 2)
+	require.Equal(t, 1, recovered.jobs[0].Results[0].BatchIndex)
+	require.Equal(t, 2, recovered.jobs[0].Results[1].BatchIndex)
+	require.Equal(t, 2, recovered.jobs[0].Progress.BatchIndex)
+	// Even a crash between the catalog commit and the telemetry checkpoint
+	// must retain the exact same outputs and their original batch order.
+	require.NoError(t, os.Remove(filepath.Join(service.root, "job-state", job.ID+".json")))
+	withoutCheckpoint := &Server{}
+	t.Cleanup(withoutCheckpoint.stopImageJobs)
+	require.Equal(t, recovered.jobs[0].Results, withoutCheckpoint.imageService().jobs[0].Results)
 	response := imageTestHTTP(mustImageRouter(t, restarted), "GET", "/api/images/jobs?session_id=session-a", nil, "")
 	require.Equal(t, 200, response.Code)
 	asset := recovered.jobs[0].Results[0]
@@ -216,7 +258,7 @@ func TestImageBatchResultsPersistWhileLaterImageIsRunningAndSurviveRestart(t *te
 	service.mu.Unlock()
 	require.Equal(t, "cancelled", status)
 	require.False(t, deferred)
-	require.Equal(t, 1, count)
+	require.Equal(t, 2, count)
 	require.Equal(t, 1, countImageEvent(events, "restore_text"))
 }
 

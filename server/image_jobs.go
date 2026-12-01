@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -652,10 +653,23 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			return err
 		}
 	}
+	// Each output still commits separately. Keep the SQLite connection open
+	// across the series to avoid reopening and checkpointing its WAL between
+	// images, and release it before restoring the text model.
+	var batchCatalog *sql.DB
 	v.mu.Lock()
 	v.active = engine
 	activeOwned = true
+	if generation.Count > 1 && job.Video == nil {
+		batchCatalog, err = v.openImageCatalog()
+	}
 	v.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if batchCatalog != nil {
+		defer batchCatalog.Close()
+	}
 	for index := 1; index <= generation.Count; index++ {
 		if err := job.ctx.Err(); err != nil {
 			return err
@@ -703,7 +717,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 					return errors.New("unexpected native image series order")
 				}
 				item := items[offset]
-				if err := v.registerImageResult(job, result, item.Filename, item.Seed, offset+1, generation.Count); err != nil {
+				if err := v.registerImageResult(batchCatalog, job, result, item.Filename, item.Seed, offset+1, generation.Count); err != nil {
 					return err
 				}
 				published++
@@ -721,7 +735,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			if job.Video != nil {
 				saveErr = v.registerVideoResult(job, result)
 			} else {
-				saveErr = v.registerImageResult(job, result, filename, input.Seed, index, generation.Count)
+				saveErr = v.registerImageResult(batchCatalog, job, result, filename, input.Seed, index, generation.Count)
 			}
 			if err := saveErr; err != nil {
 				return errors.Join(generationErr, err)

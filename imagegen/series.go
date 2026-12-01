@@ -1,6 +1,7 @@
 package imagegen
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,17 +115,47 @@ func (s *imageSeriesRun) seedInput() io.Reader {
 		group = min(group, s.legacyGroup)
 	}
 	fmt.Fprintf(&input, "%d %d %d\n", s.next, len(s.plan.Outputs)-s.next, group)
-	encoder := json.NewEncoder(&input)
-	for n, item := range s.plan.Outputs[s.next:] {
-		if len(s.plan.Prompts) > 0 {
-			p := s.plan.Prompts[s.next+n]
-			// JSON lines keep newlines, quotes and multilingual prompts distinct.
-			_ = encoder.Encode([5]any{item.Seed, p.Prompt, p.NegativePrompt, p.Steps, p.CFGScale})
-			continue
-		}
+	outputs := s.plan.Outputs[s.next:]
+	if len(s.plan.Prompts) > 0 {
+		// Capture the starting offset now; the output callback advances next
+		// independently as the subprocess consumes this input.
+		return io.MultiReader(strings.NewReader(input.String()), &seriesPromptReader{
+			outputs: outputs, prompts: s.plan.Prompts[s.next:],
+		})
+	}
+	for _, item := range outputs {
 		fmt.Fprintln(&input, item.Seed)
 	}
 	return strings.NewReader(input.String())
+}
+
+// Feed JSON lines as the runner requests them. Cancelling or reopening a long
+// batch should not build a second copy of all its remaining prompts in RAM.
+type seriesPromptReader struct {
+	outputs []SeriesOutput
+	prompts []SeriesPrompt
+	buf     bytes.Buffer
+}
+
+func (r *seriesPromptReader) Read(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if r.buf.Len() == 0 {
+		if len(r.prompts) == 0 {
+			return 0, io.EOF
+		}
+		r.buf.Reset()
+		encoder := json.NewEncoder(&r.buf)
+		for len(r.prompts) > 0 && r.buf.Len() < min(len(dst), 32<<10) {
+			p := r.prompts[0]
+			if err := encoder.Encode([5]any{r.outputs[0].Seed, p.Prompt, p.NegativePrompt, p.Steps, p.CFGScale}); err != nil {
+				return 0, err
+			}
+			r.prompts, r.outputs = r.prompts[1:], r.outputs[1:]
+		}
+	}
+	return r.buf.Read(dst)
 }
 
 func (s *imageSeriesRun) notice(line string) bool {
@@ -167,7 +198,7 @@ func (s *imageSeriesRun) publish(path string) (err error) {
 			err = fmt.Errorf("image series publication failed: %v", cause)
 		}
 	}()
-	img, err := decodeOutputPNG(path, s.width, s.height)
+	img, err := readOutputPNG(path, s.width, s.height, s.compose != nil)
 	if err != nil {
 		return err
 	}

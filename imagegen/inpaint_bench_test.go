@@ -54,7 +54,7 @@ func BenchmarkFinalizeInpaint(b *testing.B) {
 			mask := InpaintMask{AssetID: "fixture", PNG: base64.StdEncoding.EncodeToString(buf.Bytes())}
 			b.ReportAllocs()
 			for b.Loop() {
-				decoded, err := decodeOutputPNG(generated, c.editW, c.editH)
+				decoded, err := readOutputPNG(generated, c.editW, c.editH, true)
 				if err != nil {
 					b.Fatal(err)
 				}
