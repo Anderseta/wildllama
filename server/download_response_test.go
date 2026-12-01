@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,127 @@ import (
 
 	"github.com/ollama/ollama/transfer"
 )
+
+func TestDownloadResumesShortChunkedResponse(t *testing.T) {
+	// Flushing headers leaves the body chunked: the first response ends with
+	// plain EOF rather than the UnexpectedEOF from a short Content-Length body.
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requested := req.Header.Get("Range")
+		switch requested {
+		case "bytes=0-9":
+			w.Header().Set("Content-Range", "bytes 0-9/10")
+			w.WriteHeader(206)
+			w.(http.Flusher).Flush()
+			fmt.Fprint(w, "abcdef")
+		case "bytes=6-9":
+			w.Header().Set("Content-Range", "bytes 6-9/10")
+			w.WriteHeader(206)
+			fmt.Fprint(w, "ghij")
+		default:
+			t.Errorf("unexpected request: %s", requested)
+			w.WriteHeader(400)
+		}
+	}))
+	defer cdn.Close()
+	address, _ := url.Parse(cdn.URL)
+	first := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Digest: sharedDownloadOptions(cdn.URL).digest, Total: 10}
+	resumed := &blobDownload{Name: first.Name, Digest: first.Digest, Total: 10}
+	for attempt, download := range []*blobDownload{first, resumed} {
+		if err := download.Prepare(t.Context(), address, nil); err != nil {
+			t.Fatal(err)
+		}
+		part := download.Parts[0]
+		wantStart := []int64{0, 6}[attempt]
+		if part.StartsAt() != wantStart || download.Completed.Load() != wantStart {
+			t.Fatalf("attempt %d starts at %d, progress %d, want %d", attempt, part.StartsAt(), download.Completed.Load(), wantStart)
+		}
+		file, err := os.OpenFile(first.Name+"-partial", os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = download.downloadChunk(t.Context(), cdn.Client(), address, io.NewOffsetWriter(file, part.StartsAt()), part)
+		if closeErr := file.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if (attempt == 0 && !errors.Is(err, io.EOF)) || (attempt == 1 && err != nil) {
+			t.Fatalf("attempt %d returned %v", attempt, err)
+		}
+	}
+	if data, err := os.ReadFile(first.Name + "-partial"); err != nil || string(data) != "abcdefghij" {
+		t.Fatalf("data=%q err=%v", data, err)
+	}
+}
+
+func TestDownloadRebuildsIncompletePartLayout(t *testing.T) {
+	for _, tc := range []struct {
+		name, checkpoint string
+		want             int64
+	}{
+		{"first only", fmt.Sprintf(`{"N":0,"Size":%d,"Completed":3}`, minDownloadPartSize), 3},
+		{"truncated partial", fmt.Sprintf(`{"N":0,"Size":%d,"Completed":100}`, minDownloadPartSize), 5},
+		{"torn checkpoint", `{"N":`, 0},
+		{"from other range", `{"N":1,"Size":3,"Completed":3}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Digest: sharedDownloadOptions("http://localhost").digest, Total: minDownloadPartSize + 1}
+			if err := os.WriteFile(d.Name+"-partial", []byte("hello"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(d.Name+"-partial-0", []byte(tc.checkpoint), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Prepare(t.Context(), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(d.Parts) != 2 || d.Parts[1].Offset != minDownloadPartSize || d.Parts[1].Size != 1 ||
+				d.Parts[0].Completed.Load() != tc.want || d.Completed.Load() != tc.want {
+				t.Fatalf("incomplete layout: parts=%v progress=%d", d.Parts, d.Completed.Load())
+			}
+		})
+	}
+}
+
+func TestDownloadRetriesPublicationOffline(t *testing.T) {
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Digest: sharedDownloadOptions("http://localhost").digest, Total: 3}
+	if err := os.WriteFile(d.Name+"-partial", []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := d.Name + "-partial-0"
+	if err := os.WriteFile(checkpoint, []byte(`{"Size":3,"Completed":3}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// An occupied destination prevents the rename.
+	if err := os.Mkdir(d.Name, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 2 {
+		next := &blobDownload{Name: d.Name, Digest: d.Digest, Total: d.Total}
+		if err := next.Prepare(t.Context(), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		err := next.run(t.Context(), nil, nil)
+		if attempt == 0 {
+			if err == nil {
+				t.Fatal("expected publication to fail")
+			}
+			if _, err := os.Stat(checkpoint); err != nil {
+				t.Fatal("lost completed download on failed rename:", err)
+			}
+			if err := os.Remove(d.Name); err != nil {
+				t.Fatal(err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if data, err := os.ReadFile(d.Name); err != nil || string(data) != "abc" {
+		t.Fatalf("published %q: %v", data, err)
+	}
+	if _, err := os.Stat(checkpoint); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("checkpoint left after publication:", err)
+	}
+}
 
 func TestDownloadChunkRejectsWrongBytesBeforeWriting(t *testing.T) {
 	for _, tc := range []struct {
@@ -82,9 +204,7 @@ func TestDownloadPartFailureCancelsSiblingBackoff(t *testing.T) {
 	defer registry.Close()
 	download := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Total: 2, Digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}
 	for i := range 2 {
-		if err := download.newPart(int64(i), 1); err != nil {
-			t.Fatal(err)
-		}
+		download.Parts = append(download.Parts, &blobDownloadPart{blobDownload: download, N: i, Offset: int64(i), Size: 1})
 	}
 	address, _ := url.Parse(registry.URL)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)

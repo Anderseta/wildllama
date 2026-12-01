@@ -35,6 +35,7 @@ const maxRetries = 6
 var (
 	errMaxRetriesExceeded   = errors.New("max retries exceeded")
 	errPartStalled          = errors.New("part stalled")
+	errDownloadCheckpoint   = errors.New("could not save blob download progress")
 	errMaxRedirectsExceeded = errors.New("maximum redirects exceeded (10) for directURL")
 )
 
@@ -80,29 +81,6 @@ type jsonBlobDownloadPart struct {
 	Completed int64
 }
 
-func (p *blobDownloadPart) MarshalJSON() ([]byte, error) {
-	return json.Marshal(jsonBlobDownloadPart{
-		N:         p.N,
-		Offset:    p.Offset,
-		Size:      p.Size,
-		Completed: p.Completed.Load(),
-	})
-}
-
-func (p *blobDownloadPart) UnmarshalJSON(b []byte) error {
-	var j jsonBlobDownloadPart
-	if err := json.Unmarshal(b, &j); err != nil {
-		return err
-	}
-	*p = blobDownloadPart{
-		N:      j.N,
-		Offset: j.Offset,
-		Size:   j.Size,
-	}
-	p.Completed.Store(j.Completed)
-	return nil
-}
-
 const (
 	numDownloadParts          = 16
 	minDownloadPartSize int64 = 100 * format.MegaByte
@@ -135,51 +113,41 @@ func (p *blobDownloadPart) Write(b []byte) (n int, err error) {
 }
 
 func (b *blobDownload) Prepare(ctx context.Context, requestURL *url.URL, opts *registryOptions) error {
-	partFilePaths, err := filepath.Glob(b.Name + "-partial-*")
-	if err != nil {
-		return err
-	}
-
-	for _, partFilePath := range partFilePaths {
-		part, err := b.readPart(partFilePath)
-		if err != nil {
-			return err
-		}
-
-		b.Total += part.Size
-		b.Completed.Add(part.Completed.Load())
-		b.Parts = append(b.Parts, part)
-	}
-
-	if len(b.Parts) == 0 {
+	// The manifest (or HEAD for older manifests) defines the complete blob.
+	// A checkpoint can be missing or interrupted independently of its siblings.
+	if b.Total == 0 {
 		resp, err := makeRequestWithRetry(ctx, http.MethodHead, requestURL, nil, nil, opts)
 		if err != nil {
 			return err
 		}
 		defer resp.Body.Close()
 
-		b.Total, _ = strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
-
-		size := b.Total / numDownloadParts
-		switch {
-		case size < minDownloadPartSize:
-			size = minDownloadPartSize
-		case size > maxDownloadPartSize:
-			size = maxDownloadPartSize
+		b.Total, err = strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid blob Content-Length: %w", err)
 		}
-
-		var offset int64
-		for offset < b.Total {
-			if offset+size > b.Total {
-				size = b.Total - offset
-			}
-
-			if err := b.newPart(offset, size); err != nil {
-				return err
-			}
-
-			offset += size
+	}
+	if b.Total < 0 {
+		return errors.New("invalid negative blob size")
+	}
+	var partialSize int64
+	if info, err := os.Stat(b.Name + "-partial"); err == nil {
+		partialSize = info.Size()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	size := max(minDownloadPartSize, min(b.Total/numDownloadParts, maxDownloadPartSize))
+	for offset := int64(0); offset < b.Total; {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		part := &blobDownloadPart{blobDownload: b, N: len(b.Parts), Offset: offset, Size: min(size, b.Total-offset)}
+		if err := part.restore(partialSize); err != nil {
+			return err
+		}
+		b.Completed.Add(part.Completed.Load())
+		b.Parts = append(b.Parts, part)
+		offset += part.Size
 	}
 
 	if len(b.Parts) > 0 {
@@ -233,6 +201,30 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 		return err
 	}
 
+	if b.Completed.Load() < b.Total {
+		if err := b.downloadParts(ctx, requestURL, opts, file); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), b.Name); err != nil {
+		return err
+	}
+	// Keep every checkpoint until the complete file is published.
+	for _, part := range b.Parts {
+		if err := os.Remove(part.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("could not remove completed blob checkpoint", "path", part.Name(), "error", err)
+		}
+	}
+	return nil
+}
+
+func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, opts *registryOptions, file *os.File) error {
 	directURL, err := func() (*url.URL, error) {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -296,7 +288,7 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 				}
 				err = b.downloadChunk(inner, client, directURL, w, part)
 				switch {
-				case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ENOSPC), imagegen.IsDiskSpaceError(err), errors.Is(err, transfer.ErrInvalidDownloadRange):
+				case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ENOSPC), imagegen.IsDiskSpaceError(err), errors.Is(err, transfer.ErrInvalidDownloadRange), errors.Is(err, errDownloadCheckpoint):
 					// Do not retry cancellation, disk exhaustion or a response that
 					// cannot safely advance this byte range.
 					return err
@@ -323,26 +315,7 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 		})
 	}
 
-	if err := g.Wait(); err != nil {
-		return err
-	}
-
-	// explicitly close the file so we can rename it
-	if err := file.Close(); err != nil {
-		return err
-	}
-
-	for i := range b.Parts {
-		if err := os.Remove(file.Name() + "-" + strconv.Itoa(i)); err != nil {
-			return err
-		}
-	}
-
-	if err := os.Rename(file.Name(), b.Name); err != nil {
-		return err
-	}
-
-	return nil
+	return g.Wait()
 }
 
 // downloadDiscoveryRedirect follows only redirects within the original
@@ -401,18 +374,14 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 		}
 
 		n, err := io.CopyN(downloadProgressWriter{writer: w, part: part}, resp.Body, part.Size-part.Completed.Load())
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.ErrUnexpectedEOF) && !imagegen.IsDiskSpaceError(err) && !errors.Is(err, syscall.ENOSPC) {
-			// rollback progress
-			b.Completed.Add(-n)
-			return err
+		if n > 0 {
+			// The range was validated before copying. Even after a connection
+			// reset the prefix accepted by the file writer can be resumed.
+			part.Completed.Add(n)
+			if err := part.checkpoint(); err != nil {
+				return fmt.Errorf("%w: %w", errDownloadCheckpoint, err)
+			}
 		}
-
-		part.Completed.Add(n)
-		if err := b.writePart(part.Name(), part); err != nil {
-			return err
-		}
-
-		// return nil or context.Canceled or UnexpectedEOF (resumable)
 		return err
 	})
 
@@ -462,40 +431,44 @@ func (w downloadProgressWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (b *blobDownload) newPart(offset, size int64) error {
-	part := blobDownloadPart{blobDownload: b, Offset: offset, Size: size, N: len(b.Parts)}
-	if err := b.writePart(part.Name(), &part); err != nil {
-		return err
+func (part *blobDownloadPart) restore(partialSize int64) error {
+	path := part.Name()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-
-	b.Parts = append(b.Parts, &part)
-	return nil
-}
-
-func (b *blobDownload) readPart(partName string) (*blobDownloadPart, error) {
-	var part blobDownloadPart
-	partFile, err := os.Open(partName)
-	if err != nil {
-		return nil, err
-	}
-	defer partFile.Close()
-
-	if err := json.NewDecoder(partFile).Decode(&part); err != nil {
-		return nil, err
-	}
-
-	part.blobDownload = b
-	return &part, nil
-}
-
-func (b *blobDownload) writePart(partName string, part *blobDownloadPart) error {
-	partFile, err := os.OpenFile(partName, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
-	defer partFile.Close()
+	var saved jsonBlobDownloadPart
+	if json.Unmarshal(data, &saved) == nil && saved.N == part.N && saved.Offset == part.Offset &&
+		saved.Size == part.Size && saved.Completed >= 0 && saved.Completed <= part.Size {
+		available := max(0, partialSize-part.Offset)
+		part.Completed.Store(min(saved.Completed, available))
+		if saved.Completed <= available {
+			return nil
+		}
+		if available > 0 {
+			return part.checkpoint()
+		}
+	}
+	// Clear stale progress before run grows the sparse file to its full size.
+	return os.Remove(path)
+}
 
-	return json.NewEncoder(partFile).Encode(part)
+func (part *blobDownloadPart) checkpoint() error {
+	path := part.Name()
+	file, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	err = json.NewEncoder(file).Encode(jsonBlobDownloadPart{N: part.N, Offset: part.Offset, Size: part.Size, Completed: part.Completed.Load()})
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	return os.Rename(file.Name(), path)
 }
 
 func (b *blobDownload) acquire() bool {
@@ -549,6 +522,7 @@ func (b *blobDownload) Wait(ctx context.Context, fn func(api.ProgressResponse)) 
 type downloadOpts struct {
 	n       model.Name
 	digest  string
+	size    int64
 	regOpts *registryOptions
 	fn      func(api.ProgressResponse)
 }
@@ -588,7 +562,7 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 			return !pending, nil
 		}
 		shared, cancel := context.WithCancel(context.Background())
-		candidate := &blobDownload{Name: fp, Digest: opts.digest, context: shared,
+		candidate := &blobDownload{Name: fp, Digest: opts.digest, Total: opts.size, context: shared,
 			CancelFunc: cancel, done: make(chan struct{}), ready: make(chan struct{})}
 		// Own the first reference before publishing, so cancellation cannot
 		// race startup and leave a background transfer without any consumers.

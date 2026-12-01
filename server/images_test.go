@@ -1333,8 +1333,9 @@ func TestPullModelDuplicateDigestVerifiesBlob(t *testing.T) {
 					"size": 5
 				}]
 			}`, bogusDigest, bogusDigest)
-		case strings.Contains(r.URL.Path, "/internal/blobs/"):
-			w.Write([]byte("attacker-controlled-bytes"))
+		case strings.HasPrefix(r.URL.Path, "/internal/"):
+			// Match the declared length so this exercises digest verification.
+			w.Write([]byte("wrong"))
 		case strings.Contains(r.URL.Path, "/blobs/"):
 			w.Header().Set("Location", backendURL+"/internal"+r.URL.Path)
 			w.WriteHeader(http.StatusOK)

@@ -209,7 +209,7 @@ func pullHuggingFaceGGUF(ctx context.Context, name model.Name, runner string, op
 		}
 		report(api.ProgressResponse{Status: fmt.Sprintf("downloading Hugging Face file %d/%d: %s", index+1, len(files), file.Filename)})
 		digest := "sha256:" + file.LFS.SHA256
-		cached, err := downloadBlob(ctx, downloadOpts{n: name, digest: digest, regOpts: options, fn: report})
+		cached, err := downloadBlob(ctx, downloadOpts{n: name, digest: digest, size: file.Size, regOpts: options, fn: report})
 		if err != nil {
 			return err
 		}

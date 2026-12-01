@@ -408,9 +408,7 @@ func TestDownloadRedirect(t *testing.T) {
 			Name: filepath.Join(t.TempDir(), "blob"), Total: 1,
 			Digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
 		}
-		if err := download.newPart(0, 1); err != nil {
-			t.Fatal(err)
-		}
+		download.Parts = []*blobDownloadPart{{blobDownload: download, Size: 1}}
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		err := download.run(ctx, requestURL, &registryOptions{Insecure: insecure})
 		cancel()

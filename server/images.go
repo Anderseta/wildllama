@@ -1292,6 +1292,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 		cacheHit, err := downloadBlob(ctx, downloadOpts{
 			n:       n,
 			digest:  layer.Digest,
+			size:    layer.Size,
 			regOpts: regOpts,
 			fn:      fn,
 		})
