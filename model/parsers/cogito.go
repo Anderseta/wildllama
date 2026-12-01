@@ -22,14 +22,14 @@ const (
 const (
 	cogitoThinkingCloseTag    = "</think>"
 	cogitoToolCallsBeginTag   = "<｜tool▁calls▁begin｜>"
-	cogitoToolCallsEndTag     = "<｜tool▁calls▁end｜>"
+	cogitoToolCallsEndTag     = "<｜tool▁calls" + nestedToolEndSuffix
 	cogitoToolCallBeginTag    = "<｜tool▁call▁begin｜>"
-	cogitoToolCallEndTag      = "<｜tool▁call▁end｜>"
+	cogitoToolCallEndTag      = "<｜tool▁call" + nestedToolEndSuffix
 	cogitoToolSepTag          = "<｜tool▁sep｜>"
 	cogitoToolOutputBeginTag  = "<｜tool▁output▁begin｜>"
-	cogitoToolOutputEndTag    = "<｜tool▁output▁end｜>"
+	cogitoToolOutputEndTag    = "<｜tool▁output" + nestedToolEndSuffix
 	cogitoToolOutputsBeginTag = "<｜tool▁outputs▁begin｜>"
-	cogitoToolOutputsEndTag   = "<｜tool▁outputs▁end｜>"
+	cogitoToolOutputsEndTag   = "<｜tool▁outputs" + nestedToolEndSuffix
 )
 
 type CogitoParser struct {
@@ -95,6 +95,7 @@ func (p *CogitoParser) setInitialState(lastMessage *api.Message, tools []api.Too
 }
 
 func (p *CogitoParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
 	p.callIndex = 0
 	p.setInitialState(lastMessage, tools, thinkValue)
 	return tools
@@ -121,7 +122,10 @@ func (cogitoEventContent) isCogitoEvent()         {}
 func (cogitoEventToolCall) isCogitoEvent()        {}
 
 func (p *CogitoParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	waiting := !done && (p.state == CogitoCollectingToolCalls || p.state == CogitoCollectingToolOutput)
+	if appendToolDelta(&p.buffer, s, waiting, nestedToolEndSuffix) {
+		return "", "", nil, nil
+	}
 	events := p.parseEvents()
 
 	var toolCalls []api.ToolCall
@@ -254,18 +258,17 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 			if endIdx := strings.Index(bufStr[startIdx:], cogitoToolCallEndTag); endIdx != -1 {
 				toolCallContent := bufStr[startIdx : startIdx+endIdx]
 
-				if toolCall, err := p.parseToolCallContent(toolCallContent); err == nil {
-					remaining := bufStr[startIdx+endIdx+len(cogitoToolCallEndTag):]
-					remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+				remaining := strings.TrimLeftFunc(bufStr[startIdx+endIdx+len(cogitoToolCallEndTag):], unicode.IsSpace)
+				p.buffer.Reset()
+				p.buffer.WriteString(remaining)
 
-					p.buffer.Reset()
-					p.buffer.WriteString(remaining)
-
-					events = append(events, cogitoEventToolCall{toolCall: toolCall})
-					return events, true
-				} else {
+				toolCall, err := p.parseToolCallContent(toolCallContent)
+				if err != nil {
 					slog.Warn("cogito tool call parsing failed", "error", err)
+					return events, true
 				}
+				events = append(events, cogitoEventToolCall{toolCall: toolCall})
+				return events, true
 			}
 		}
 

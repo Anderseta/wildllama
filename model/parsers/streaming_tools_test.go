@@ -179,3 +179,73 @@ func BenchmarkQwenTextDelta(b *testing.B) {
 		})
 	}
 }
+
+// DeepSeek and Cogito delimit individual calls inside an outer block.
+var nestedTools = []struct{ parser, callOpen, callArgsEnd, outputsOpen, outputsClose, visibleOutput string }{
+	{"deepseek3", deepseekToolCallBeginTag + "write" + deepseekToolSepTag + `{"value":"`, `"}`, deepseekToolOutputBeginTag, deepseekToolOutputEndTag, "result"},
+	{"cogito", cogitoToolCallBeginTag + "function" + cogitoToolSepTag + "write\n```json\n" + `{"value":"`, "\"}\n```", cogitoToolOutputsBeginTag + cogitoToolOutputBeginTag, cogitoToolOutputEndTag + cogitoToolOutputsEndTag, ""},
+}
+
+func TestNestedToolDelimitersAndReuse(t *testing.T) {
+	for _, f := range nestedTools {
+		t.Run(f.parser, func(t *testing.T) {
+			p := ParserForName(f.parser)
+			p.Init(nil, nil, nil)
+			p.Add(deepseekToolCallsBeginTag+"abandoned", false)
+			p.Init(nil, nil, nil)
+			// Split every byte, including the multibyte delimiters. An invalid
+			// first call must allow a later valid sibling in the same block.
+			text, _, _, _ := p.Add(deepseekToolCallsBeginTag, false)
+			if text != "" {
+				t.Fatalf("previous request leaked into content: %q", text)
+			}
+			stream := deepseekToolCallBeginTag + "invalid" + deepseekToolCallEndTag + f.callOpen + "ação" + f.callArgsEnd + deepseekToolCallEndTag + deepseekToolCallsEndTag
+			var calls []api.ToolCall
+			for i := range len(stream) {
+				c, th, got, err := p.Add(stream[i:i+1], false)
+				if err != nil || c != "" || th != "" {
+					t.Fatalf("byte %d: %q, %q, %v", i, c, th, err)
+				}
+				calls = append(calls, got...)
+			}
+			if len(calls) != 1 || calls[0].Function.Name != "write" || calls[0].Function.Index != 0 {
+				t.Fatalf("unexpected calls: %#v", calls)
+			}
+			if v, _ := calls[0].Function.Arguments.Get("value"); v != "ação" {
+				t.Fatalf("argument: %v", v)
+			}
+			p.Add(f.outputsOpen+"result", false)
+			var result strings.Builder
+			for i := range len(f.outputsClose) {
+				c, _, _, _ := p.Add(f.outputsClose[i:i+1], false)
+				result.WriteString(c)
+			}
+			c, _, _, _ := p.Add("after", true)
+			if result.String() != f.visibleOutput || c != "after" {
+				t.Fatalf("tool output or trailing text: %q, %q", result.String(), c)
+			}
+		})
+	}
+}
+
+func BenchmarkNestedToolArguments(b *testing.B) {
+	value := strings.Repeat("abcd", 16384)
+	for _, f := range nestedTools {
+		b.Run(f.parser, func(b *testing.B) {
+			tail := f.callArgsEnd + deepseekToolCallEndTag + deepseekToolCallsEndTag
+			b.SetBytes(int64(len(value)))
+			for b.Loop() {
+				p := ParserForName(f.parser)
+				p.Init(nil, nil, nil)
+				p.Add(deepseekToolCallsBeginTag+f.callOpen, false)
+				for i := 0; i < len(value); i += 16 {
+					p.Add(value[i:i+16], false)
+				}
+				_, _, got, err := p.Add(tail, true)
+				if err != nil || len(got) != 1 {
+					b.Fatalf("calls=%d, err=%v", len(got), err)
+				}
+			}
+		})
+	}
+}

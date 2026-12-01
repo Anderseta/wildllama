@@ -19,15 +19,18 @@ const (
 	DeepSeekCollectingToolOutput
 )
 
+// Both DeepSeek and Cogito delimit nested tool blocks with this suffix.
+const nestedToolEndSuffix = "▁end｜>"
+
 const (
 	deepseekThinkingCloseTag   = "</think>"
 	deepseekToolCallsBeginTag  = "<｜tool▁calls▁begin｜>"
-	deepseekToolCallsEndTag    = "<｜tool▁calls▁end｜>"
+	deepseekToolCallsEndTag    = "<｜tool▁calls" + nestedToolEndSuffix
 	deepseekToolCallBeginTag   = "<｜tool▁call▁begin｜>"
-	deepseekToolCallEndTag     = "<｜tool▁call▁end｜>"
+	deepseekToolCallEndTag     = "<｜tool▁call" + nestedToolEndSuffix
 	deepseekToolSepTag         = "<｜tool▁sep｜>"
 	deepseekToolOutputBeginTag = "<｜tool▁output▁begin｜>"
-	deepseekToolOutputEndTag   = "<｜tool▁output▁end｜>"
+	deepseekToolOutputEndTag   = "<｜tool▁output" + nestedToolEndSuffix
 )
 
 type DeepSeek3Parser struct {
@@ -85,6 +88,7 @@ func (p *DeepSeek3Parser) setInitialState(lastMessage *api.Message, tools []api.
 }
 
 func (p *DeepSeek3Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
 	p.callIndex = 0
 	p.setInitialState(lastMessage, tools, thinkValue)
 	return tools
@@ -111,7 +115,10 @@ func (deepseekEventContent) isDeepSeekEvent()         {}
 func (deepseekEventToolCall) isDeepSeekEvent()        {}
 
 func (p *DeepSeek3Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	waiting := !done && (p.state == DeepSeekCollectingToolCalls || p.state == DeepSeekCollectingToolOutput)
+	if appendToolDelta(&p.buffer, s, waiting, nestedToolEndSuffix) {
+		return "", "", nil, nil
+	}
 	events := p.parseEvents()
 
 	var toolCalls []api.ToolCall
@@ -245,18 +252,17 @@ func (p *DeepSeek3Parser) eat() ([]deepseekEvent, bool) {
 			if endIdx := strings.Index(bufStr[startIdx:], deepseekToolCallEndTag); endIdx != -1 {
 				toolCallContent := bufStr[startIdx : startIdx+endIdx]
 
-				if toolCall, err := p.parseToolCallContent(toolCallContent); err == nil {
-					remaining := bufStr[startIdx+endIdx+len(deepseekToolCallEndTag):]
-					remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+				remaining := strings.TrimLeftFunc(bufStr[startIdx+endIdx+len(deepseekToolCallEndTag):], unicode.IsSpace)
+				p.buffer.Reset()
+				p.buffer.WriteString(remaining)
 
-					p.buffer.Reset()
-					p.buffer.WriteString(remaining)
-
-					events = append(events, deepseekEventToolCall{toolCall: toolCall})
-					return events, true
-				} else {
+				toolCall, err := p.parseToolCallContent(toolCallContent)
+				if err != nil {
 					slog.Warn("deepseek tool call parsing failed", "error", err)
+					return events, true
 				}
+				events = append(events, deepseekEventToolCall{toolCall: toolCall})
+				return events, true
 			}
 		}
 
