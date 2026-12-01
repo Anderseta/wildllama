@@ -236,7 +236,7 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 		if previous.ModelID != profile.ModelID || previous.Width != p.Width || previous.Height != p.Height ||
 			previous.DiffusionModel != p.Diffusion || previous.TextEncoder != p.Encoder || previous.VAE != p.VAE ||
 			previous.AudioVAE != p.AudioVAE || previous.VisionEncoder != profile.VisionEncoder || previous.Tokenizer != p.Vocabulary || previous.MaxRAMMiB != p.RAM ||
-			previous.VRAMReserveMiB != p.Reserve || previous.CFGScale != p.CFG || job.Video.AttentionPreference() != p.AttentionPreference() {
+			previous.VRAMReserveMiB != p.Reserve || previous.CFGScale != p.CFG || job.Video.AttentionPreferenceFor(profile.Profile) != p.AttentionPreferenceFor(profile.Profile) {
 			continue
 		}
 		distance := max(job.Video.Frames-p.Frames, p.Frames-job.Video.Frames)

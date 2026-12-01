@@ -351,6 +351,11 @@ func TestMiniMaxVideoAttentionModes(t *testing.T) {
 		for _, choice := range []string{"", "auto", MiniMaxAttentionFlash, MiniMaxAttentionSage} {
 			v := VideoOptions{Frames: 56, FPS: 24, AttentionBackend: choice, AllowCPUFallback: true}
 			require.NoError(t, v.ValidateFor(p))
+			if choice == "" || choice == "auto" {
+				require.Equal(t, MiniMaxAttentionFlash, v.AttentionPreferenceFor(p))
+			} else {
+				require.Equal(t, choice, v.AttentionPreferenceFor(p))
+			}
 			for _, mode := range []imageMemoryMode{imageGPUResident, imageRAMGPU, imageRAMCPU} {
 				args := buildArgumentsForMode(p, Request{Video: &v}, "job", "out", 17, mode)
 				require.Equal(t, "on", imageArgument(t, args, "--flash-attn"))

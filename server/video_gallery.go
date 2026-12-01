@@ -44,7 +44,7 @@ func (r *storedVideo) fromJob(j *imageJob) {
 	p := g.Profile
 	r.Details = &videoDetails{Prompt: g.Prompt, Negative: g.NegativePrompt, Model: filepath.Base(p.DiffusionModel), Width: p.Width, Height: p.Height, Steps: p.Steps, CFG: p.CFGScale, Sampler: p.Sampler, Scheduler: p.Scheduler, Backend: j.ComputeBackend, Timings: j.imageTimingSnapshot(time.Now())}
 	if j.Video != nil {
-		r.Details.AttentionPreference = j.Video.AttentionPreference()
+		r.Details.AttentionPreference = j.Video.AttentionPreferenceFor(p.Profile)
 	}
 	if r.GenerationSeconds <= 0 && r.Details.Timings != nil {
 		r.GenerationSeconds = r.Details.Timings.RunSeconds

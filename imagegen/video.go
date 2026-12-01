@@ -49,6 +49,14 @@ func (v VideoOptions) MiniMaxAttentionPreference() string {
 	return v.AttentionBackend
 }
 
+// Normalize historical requests before matching measurements or reporting a saved clip.
+func (v VideoOptions) AttentionPreferenceFor(p Profile) string {
+	if p.IsMiniMaxVideo() {
+		return v.MiniMaxAttentionPreference()
+	}
+	return v.AttentionPreference()
+}
+
 // CPUFallbackError applies both at admission and after the two CUDA attempts.
 func (v *VideoOptions) CPUFallbackError() error {
 	if v == nil {
