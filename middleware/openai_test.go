@@ -24,6 +24,22 @@ func testIntPtr(v int) *int {
 	return &v
 }
 
+func TestConvertedRequestBodyReleasesConsumedJSON(t *testing.T) {
+	data := []byte(`{"model":"local"}`)
+	reader := newConvertedRequestBody(data)
+	first := make([]byte, 3)
+	if n, err := reader.Read(first); n != len(first) || err != nil || !bytes.Equal(first, data[:3]) {
+		t.Fatal("first read", n, err)
+	}
+	last := make([]byte, len(data)-3)
+	if n, err := reader.Read(last); err != nil || n != len(last) || !bytes.Equal(last, data[3:]) || *reader != nil {
+		t.Fatal("last read retained the request buffer or changed bytes", n, err)
+	}
+	if n, err := reader.Read(last); n != 0 || err != io.EOF {
+		t.Fatal("read after end", n, err)
+	}
+}
+
 // testPropsMap creates a ToolPropertiesMap from a map (convenience function for tests)
 func testPropsMap(m map[string]api.ToolProperty) *api.ToolPropertiesMap {
 	props := api.NewToolPropertiesMap()

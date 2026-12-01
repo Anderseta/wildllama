@@ -17,6 +17,35 @@ import (
 	"github.com/ollama/ollama/openai"
 )
 
+// Mirrors the server's typed delivery when the adapter supports it.
+func BenchmarkSearchEnabledTextStream(b *testing.B) {
+	recorder := httptest.NewRecorder()
+	recorder.Body = nil
+	ctx, _ := gin.CreateTestContext(recorder)
+	request := openai.ResponsesRequest{Model: "test", Tools: []openai.ResponsesTool{{Type: "web_search"}}}
+	chunk := api.ChatResponse{Model: "test", Message: api.Message{Role: "assistant", Content: "abc"}}
+	b.ReportAllocs()
+	for b.Loop() {
+		inner := &ResponsesWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, model: "test", stream: true,
+			converter: openai.NewResponsesStreamConverter("r", "i", "test", request), request: request}
+		writer := &WebSearchResponsesWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, inner: inner}
+		typed, ok := any(writer).(interface{ WriteModelResponse(api.ChatResponse) error })
+		encoder := json.NewEncoder(writer)
+		for i := range 2048 {
+			chunk.Done = i == 2047
+			var err error
+			if ok {
+				err = typed.WriteModelResponse(chunk)
+			} else {
+				err = encoder.Encode(chunk)
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
 func TestWebSearchResponsesWriterNonStreaming(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
@@ -390,12 +419,18 @@ func TestWebSearchResponsesWriterStreamingPreservesThinkingBeforeToolCall(t *tes
 			if assistant.Thinking != "I should search first." {
 				t.Fatalf("follow-up thinking = %q", assistant.Thinking)
 			}
+			if len(assistant.ToolCalls) != 1 || assistant.ToolCalls[0].ID != "call_1" {
+				t.Fatalf("follow-up used the wrong search: %#v", assistant.ToolCalls)
+			}
 			return api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "done"}}, nil
 		},
 	}
 
-	thinking, _ := json.Marshal(api.ChatResponse{Message: api.Message{Role: "assistant", Thinking: "I should search first."}})
-	if _, err := writer.Write(thinking); err != nil {
+	thinking := api.ChatResponse{
+		Message: api.Message{Role: "assistant", Thinking: "I should search first."},
+		Metrics: api.Metrics{PromptEvalCount: 11, PromptEvalCachedCount: ptr(3)},
+	}
+	if err := writer.WriteModelResponse(thinking); err != nil {
 		t.Fatal(err)
 	}
 	if body := recorder.Body.String(); !strings.Contains(body, "response.reasoning_summary_text.delta") || !strings.Contains(body, "I should search first.") {
@@ -407,8 +442,11 @@ func TestWebSearchResponsesWriterStreamingPreservesThinkingBeforeToolCall(t *tes
 	if _, err := writer.Write(toolChunk); err != nil {
 		t.Fatal(err)
 	}
-	done, _ := json.Marshal(api.ChatResponse{Done: true})
-	if _, err := writer.Write(done); err != nil {
+	done := api.ChatResponse{
+		Done: true, Message: api.Message{ToolCalls: []api.ToolCall{{ID: "ignored", Function: api.ToolCallFunction{Name: "web_search"}}}},
+		Metrics: api.Metrics{PromptEvalCount: 1, PromptEvalCachedCount: ptr(0), EvalCount: 5},
+	}
+	if err := writer.WriteModelResponse(done); err != nil {
 		t.Fatal(err)
 	}
 
@@ -418,6 +456,9 @@ func TestWebSearchResponsesWriterStreamingPreservesThinkingBeforeToolCall(t *tes
 	searchStarted := strings.Index(body, "response.web_search_call.in_progress")
 	if reasoningDelta < 0 || reasoningDone < reasoningDelta || searchStarted < reasoningDone {
 		t.Fatalf("reasoning/search lifecycle is out of order: %s", body)
+	}
+	if !strings.Contains(body, `"input_tokens":11`) || !strings.Contains(body, `"cached_tokens":3`) || !strings.Contains(body, `"output_tokens":5`) {
+		t.Fatalf("terminal usage lost metrics from earlier chunks: %s", body)
 	}
 }
 
@@ -1135,6 +1176,33 @@ func completedResponseOutput(t *testing.T, body string) []map[string]any {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestWebSearchResponsesPendingCallInheritsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	router := gin.New()
+	router.POST("/v1/responses", ResponsesMiddleware(), func(c *gin.Context) {
+		writer := c.Writer.(*WebSearchResponsesWriter)
+		writer.search = func(ctx context.Context, query string) (*api.WebSearchResponse, error) {
+			if query != "weather" || ctx.Err() != context.Canceled {
+				t.Fatalf("query = %q, context error = %v", query, ctx.Err())
+			}
+			return nil, ctx.Err()
+		}
+		call := api.ToolCall{Function: api.ToolCallFunction{Name: "web_search", Arguments: testArgs(map[string]any{"query": "weather"})}}
+		if err := writer.WriteModelResponse(api.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{call}}}); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if err := writer.WriteModelResponse(api.ChatResponse{Done: true}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	recorder := httptest.NewRecorder()
+	body := strings.NewReader(`{"model":"test-model","input":"hello","stream":true,"tools":[{"type":"web_search"}]}`)
+	router.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", body))
+	assertFailedResponsesStream(t, recorder.Body.String(), "api_error", context.Canceled.Error(), []string{"web_search_call"})
+}
 
 func TestWebSearchResponsesStreamFailure(t *testing.T) {
 	for _, failSearch := range []bool{true, false} {

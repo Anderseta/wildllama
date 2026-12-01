@@ -2757,6 +2757,10 @@ func streamResponse(c *gin.Context, ch chan any) {
 		chatWriter = writer
 	case *middleware.AnthropicWriter:
 		chatWriter = writer
+	case *middleware.WebSearchResponsesWriter:
+		chatWriter = writer
+	case *middleware.WebSearchAnthropicWriter:
+		chatWriter = writer
 	}
 	generateWriter, _ := c.Writer.(*middleware.CompleteWriter)
 	wroteFrame := func(err error) bool {

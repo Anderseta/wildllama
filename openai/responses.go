@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -471,28 +472,30 @@ type ResponsesInput struct {
 }
 
 func (r *ResponsesInput) UnmarshalJSON(data []byte) error {
-	// Try string first
-	var s string
-	if err := json.Unmarshal(data, &s); err == nil {
-		r.Text = s
+	data = bytes.Trim(data, " \t\r\n")
+	if len(data) > 0 && (data[0] == '"' || data[0] == 'n') {
+		var text string
+		if err := json.Unmarshal(data, &text); err != nil {
+			return err
+		}
+		*r = ResponsesInput{Text: text}
 		return nil
 	}
 
-	// Otherwise, try array of input items
 	var rawItems []json.RawMessage
 	if err := json.Unmarshal(data, &rawItems); err != nil {
 		return fmt.Errorf("input must be a string or array: %w", err)
 	}
 
-	r.Items = make([]ResponsesInputItem, 0, len(rawItems))
+	items := make([]ResponsesInputItem, len(rawItems))
 	for i, raw := range rawItems {
 		item, err := unmarshalResponsesInputItem(raw)
 		if err != nil {
 			return fmt.Errorf("input[%d]: %w", i, err)
 		}
-		r.Items = append(r.Items, item)
+		items[i] = item
 	}
-
+	*r = ResponsesInput{Items: items}
 	return nil
 }
 
@@ -1046,8 +1049,22 @@ func modelToolSearchTools(tools []json.RawMessage) ([]json.RawMessage, error) {
 	return flattened, nil
 }
 
+// ReleaseInputMessages drops history after the chat request has been converted.
+// Response writers still need tool search outputs to resolve namespace names.
+func (r *ResponsesRequest) ReleaseInputMessages() {
+	var toolOutputs []ResponsesInputItem
+	for _, item := range r.Input.Items {
+		if _, ok := item.(ResponsesToolSearchOutput); ok {
+			toolOutputs = append(toolOutputs, item)
+		}
+	}
+	r.Input = ResponsesInput{Items: toolOutputs}
+}
+
 func responsesRequestTools(r ResponsesRequest) []ResponsesTool {
-	tools := append([]ResponsesTool(nil), r.Tools...)
+	// Consumers read the catalog. Appending a dynamic definition must give it
+	// separate storage even if the caller reserved capacity for more tools.
+	tools := r.Tools[:len(r.Tools):len(r.Tools)]
 	for _, item := range r.Input.Items {
 		output, ok := item.(ResponsesToolSearchOutput)
 		if !ok {

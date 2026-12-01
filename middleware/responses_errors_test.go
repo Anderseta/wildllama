@@ -149,6 +149,13 @@ func TestResponsesMiddlewareStreamFailure(t *testing.T) {
 			router.POST("/v1/responses", ResponsesMiddleware(), func(c *gin.Context) {
 				encoder := json.NewEncoder(c.Writer)
 				for _, chunk := range test.chunks {
+					if test.webSearch {
+						writer := c.Writer.(*WebSearchResponsesWriter)
+						if err := writer.WriteModelResponse(chunk); err != nil {
+							t.Fatal(err)
+						}
+						continue
+					}
 					if err := encoder.Encode(chunk); err != nil {
 						t.Fatal(err)
 					}
@@ -161,12 +168,16 @@ func TestResponsesMiddlewareStreamFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Late chunks must not reopen a failed response or emit another terminal event.
-				if !test.webSearch {
-					for _, late := range []any{api.ChatResponse{Message: api.Message{Content: "late answer"}, Done: true}, gin.H{"error": "late error"}} {
-						if err := encoder.Encode(late); err != nil {
-							t.Fatal(err)
-						}
+				late := api.ChatResponse{Message: api.Message{Content: "late answer"}, Done: true}
+				if test.webSearch {
+					if err := c.Writer.(*WebSearchResponsesWriter).WriteModelResponse(late); err != nil {
+						t.Fatal(err)
 					}
+				} else if err := encoder.Encode(late); err != nil {
+					t.Fatal(err)
+				}
+				if err := encoder.Encode(gin.H{"error": "late error"}); err != nil {
+					t.Fatal(err)
 				}
 			})
 			request := map[string]any{"model": "test-model", "input": "hello", "stream": true}

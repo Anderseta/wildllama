@@ -1196,8 +1196,9 @@ func TestWebSearchToolPresent_ModelCallsIt_Streaming(t *testing.T) {
 		}
 		c.Writer.WriteHeader(http.StatusOK)
 		for _, chunk := range chunks {
-			data, _ := json.Marshal(chunk)
-			_, _ = c.Writer.Write(data)
+			if err := c.Writer.(*WebSearchAnthropicWriter).WriteModelResponse(chunk); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 

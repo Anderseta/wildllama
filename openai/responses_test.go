@@ -10,6 +10,54 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestResponsesInputReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{`{"input":"old","input":[{"role":"user","content":"new"}]}`, "new"},
+		{`{"input":[{"role":"user","content":"old"}],"input":"new"}`, "new"},
+		{`{"input":[{"role":"user","content":"old"}],"input":null}`, ""},
+	} {
+		var req ResponsesRequest
+		if err := json.Unmarshal([]byte(tc.body), &req); err != nil {
+			t.Fatal(err)
+		}
+		chat, err := FromResponsesRequest(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" && len(chat.Messages) == 0 {
+			continue
+		}
+		if tc.want == "" || len(chat.Messages) != 1 || chat.Messages[0].Content != tc.want {
+			t.Fatalf("messages after replacement = %#v", chat.Messages)
+		}
+	}
+}
+
+func TestResponsesWriterRetainsOnlyDynamicToolInput(t *testing.T) {
+	tools := make([]ResponsesTool, 1, 2)
+	tools[0] = ResponsesTool{Type: "tool_search"}
+	request := ResponsesRequest{Model: "model", Instructions: "instructions", Tools: tools}
+	request.Input.Items = []ResponsesInputItem{
+		ResponsesInputMessage{Role: "user", Content: []ResponsesContent{ResponsesTextContent{Text: "history"}}},
+		ResponsesToolSearchOutput{Type: "tool_search_output", Tools: []json.RawMessage{json.RawMessage(`{"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]}`)}},
+	}
+	wantTools := responsesRequestTools(request)
+	output := request
+	output.ReleaseInputMessages()
+	if !reflect.DeepEqual(wantTools, responsesRequestTools(output)) || len(output.Input.Items) != 1 ||
+		len(request.Input.Items) != 2 || output.Instructions != request.Instructions || tools[:cap(tools)][1].Type != "" {
+		t.Fatal("history release modified the input request or the resolved tool catalog")
+	}
+	output.Input = ResponsesInput{Text: "history"}
+	output.ReleaseInputMessages()
+	if output.Input.Text != "" || output.Input.Items != nil {
+		t.Fatal("text-only history still retained")
+	}
+}
+
 func BenchmarkResponsesLongStream(b *testing.B) {
 	thinking := api.ChatResponse{Message: api.Message{Thinking: "evaluando "}}
 	text := api.ChatResponse{Message: api.Message{Content: "resposta "}}

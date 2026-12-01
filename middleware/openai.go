@@ -24,6 +24,31 @@ import (
 // maxDecompressedBodySize limits the size of a decompressed request body
 const maxDecompressedBodySize = 20 << 20
 
+// These bytes are only needed while the native handler decodes the converted
+// request. Release them on the last successful read, even if the JSON decoder
+// never asks for EOF and the HTTP request stays open during a long generation.
+type convertedRequestBody []byte
+
+func newConvertedRequestBody(data []byte) *convertedRequestBody {
+	body := convertedRequestBody(data)
+	return &body
+}
+
+func (b *convertedRequestBody) Read(p []byte) (int, error) {
+	if len(*b) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, *b)
+	if n == len(*b) {
+		*b = nil
+	} else {
+		*b = (*b)[n:]
+	}
+	return n, nil
+}
+
+func (*convertedRequestBody) Close() error { return nil }
+
 type BaseWriter struct {
 	gin.ResponseWriter
 	frames eventFrameWriter
@@ -458,7 +483,7 @@ func RetrieveMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = io.NopCloser(&b)
+		c.Request.Body = newConvertedRequestBody(b.Bytes())
 
 		w := &RetrieveWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},
@@ -492,7 +517,7 @@ func CompletionsMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = io.NopCloser(&b)
+		c.Request.Body = newConvertedRequestBody(b.Bytes())
 
 		w := &CompleteWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
@@ -543,7 +568,7 @@ func EmbeddingsMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = io.NopCloser(&b)
+		c.Request.Body = newConvertedRequestBody(b.Bytes())
 
 		w := &EmbedWriter{
 			BaseWriter:     BaseWriter{ResponseWriter: c.Writer},
@@ -585,7 +610,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = io.NopCloser(&b)
+		c.Request.Body = newConvertedRequestBody(b.Bytes())
 
 		w := &ChatWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
@@ -715,8 +740,7 @@ type WebSearchResponsesWriter struct {
 	// Keep the initial model response for the follow-up context while streaming
 	// ordinary output immediately. Once web_search appears, its private function
 	// call and terminal chunk are intercepted and replaced by native events.
-	buffered              []api.ChatResponse
-	webSearchPending      bool
+	initial               streamedSearchInput
 	streamedInitialOutput bool
 	status                int
 	done                  bool
@@ -727,6 +751,36 @@ type WebSearchResponsesWriter struct {
 	preSearchContent    string         // text the model emitted before calling web_search
 	otherToolCalls      []api.ToolCall // non-web_search tool calls from mixed responses
 	finalOutputStreamed bool
+}
+
+type streamedSearchInput struct {
+	content, thinking strings.Builder
+	usage             api.Metrics
+	search            api.ToolCall
+}
+
+// Only these fields are needed if the model later requests a search. Logprobs,
+// progress, timings and complete response frames never enter follow-up history.
+func (s *streamedSearchInput) append(response api.ChatResponse) []api.ToolCall {
+	s.content.WriteString(response.Message.Content)
+	s.thinking.WriteString(response.Message.Thinking)
+	s.usage.PromptEvalCount = max(s.usage.PromptEvalCount, response.PromptEvalCount)
+	if count := response.PromptEvalCachedCount; count != nil {
+		if s.usage.PromptEvalCachedCount == nil {
+			s.usage.PromptEvalCachedCount = new(int)
+		}
+		*s.usage.PromptEvalCachedCount = max(*s.usage.PromptEvalCachedCount, *count)
+	}
+	s.usage.EvalCount = max(s.usage.EvalCount, response.EvalCount)
+	var clientCalls []api.ToolCall
+	for _, tc := range response.Message.ToolCalls {
+		if tc.Function.Name != "web_search" {
+			clientCalls = append(clientCalls, tc)
+		} else if s.search.Function.Name == "" {
+			s.search = tc
+		}
+	}
+	return clientCalls
 }
 
 // SetThinking keeps web-search follow-ups aligned with the resolved chat request.
@@ -757,12 +811,13 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 		return len(data), nil
 	}
 	if w.Status() != http.StatusOK {
+		w.initial = streamedSearchInput{}
 		return len(data), w.writeWebSearchError(decodeWebSearchResponseError(w.Status(), data), api.Metrics{})
 	}
 	if w.inner.stream {
 		if _, ok := streamErrorMessage(data); ok {
 			w.done = true
-			w.buffered = nil
+			w.initial = streamedSearchInput{}
 			return w.inner.writeResponse(data)
 		}
 	}
@@ -771,13 +826,21 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 	if err := json.Unmarshal(data, &response); err != nil {
 		return 0, err
 	}
+	return w.writeChatResponse(response, len(data))
+}
+
+func (w *WebSearchResponsesWriter) WriteModelResponse(response api.ChatResponse) error {
+	if w.done {
+		return nil
+	}
+	_, err := w.writeChatResponse(response, 0)
+	return err
+}
+
+func (w *WebSearchResponsesWriter) writeChatResponse(response api.ChatResponse, size int) (int, error) {
 	if w.inner.stream {
-		w.buffered = append(w.buffered, response)
-		_, hasWebSearch, _ := findWebSearchToolCall(response.Message.ToolCalls)
-		if hasWebSearch {
-			w.webSearchPending = true
-		}
-		if !w.webSearchPending && len(response.Message.ToolCalls) == 0 {
+		otherToolCalls := w.initial.append(response)
+		if w.initial.search.Function.Name == "" && len(response.Message.ToolCalls) == 0 {
 			if err := w.inner.WriteModelResponse(response); err != nil {
 				return 0, err
 			}
@@ -785,10 +848,10 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 				w.streamedInitialOutput = true
 			}
 			if response.Done {
-				w.buffered = nil
+				w.initial = streamedSearchInput{}
 				w.done = true
 			}
-			return len(data), nil
+			return size, nil
 		}
 
 		// Tool-bearing chunks never pass through Process: its normal tool path
@@ -802,12 +865,6 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 				return 0, err
 			}
 			w.streamedInitialOutput = true
-		}
-		var otherToolCalls []api.ToolCall
-		for _, tc := range response.Message.ToolCalls {
-			if tc.Function.Name != "web_search" {
-				otherToolCalls = append(otherToolCalls, tc)
-			}
 		}
 		if len(otherToolCalls) > 0 {
 			for _, event := range w.inner.converter.Process(api.ChatResponse{}) {
@@ -828,65 +885,36 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 			w.streamedInitialOutput = true
 		}
 		if response.Done {
-			if w.webSearchPending {
-				return len(data), w.finishStream()
+			if call := w.initial.search; call.Function.Name != "" {
+				initial := api.ChatResponse{
+					Message: api.Message{
+						Role:     "assistant",
+						Content:  w.initial.content.String(),
+						Thinking: w.initial.thinking.String(),
+					},
+					Metrics: w.initial.usage,
+				}
+				w.initial = streamedSearchInput{}
+				return size, w.runAndWrite(initial, call)
 			}
 			response.Message = api.Message{}
 			if err := w.inner.WriteModelResponse(response); err != nil {
 				return 0, err
 			}
-			w.buffered = nil
+			w.initial = streamedSearchInput{}
 			w.done = true
 		}
-		return len(data), nil
+		return size, nil
 	}
 
 	call, found, mixed := findWebSearchToolCall(response.Message.ToolCalls)
 	if !found {
-		return len(data), w.inner.WriteModelResponse(response)
+		return size, w.inner.WriteModelResponse(response)
 	}
 	if mixed {
 		slog.Debug("preferring web_search tool call over client tool calls in mixed Responses response")
 	}
-	return len(data), w.runAndWrite(response, call)
-}
-
-func (w *WebSearchResponsesWriter) finishStream() error {
-	var initial api.ChatResponse
-	var call api.ToolCall
-	var found bool
-	var observed api.Metrics
-	var contentBuilder strings.Builder
-	var thinkingBuilder strings.Builder
-	var toolCalls []api.ToolCall
-	for _, response := range w.buffered {
-		observed.PromptEvalCount = max(observed.PromptEvalCount, response.Metrics.PromptEvalCount)
-		observed.PromptEvalCachedCount = maxOptionalInts(observed.PromptEvalCachedCount, response.Metrics.PromptEvalCachedCount)
-		observed.EvalCount = max(observed.EvalCount, response.Metrics.EvalCount)
-		if response.Message.Content != "" {
-			contentBuilder.WriteString(response.Message.Content)
-		}
-		if response.Message.Thinking != "" {
-			thinkingBuilder.WriteString(response.Message.Thinking)
-		}
-		toolCalls = append(toolCalls, response.Message.ToolCalls...)
-		if candidate, ok, mixed := findWebSearchToolCall(response.Message.ToolCalls); ok && !found {
-			if mixed {
-				slog.Debug("preferring web_search tool call over client tool calls in mixed Responses response")
-			}
-			initial, call, found = response, candidate, true
-		}
-	}
-	if !found {
-		return fmt.Errorf("web_search call disappeared before the terminal chunk")
-	}
-	// Combine model output from all streamed chunks into the initial response so
-	// runLoop can preserve it before the web search events and in the follow-up.
-	initial.Message.Content = contentBuilder.String()
-	initial.Message.Thinking = thinkingBuilder.String()
-	initial.Message.ToolCalls = toolCalls
-	initial.Metrics = observed
-	return w.runAndWrite(initial, call)
+	return size, w.runAndWrite(response, call)
 }
 
 func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call api.ToolCall) error {
@@ -929,14 +957,12 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 	for loop := 1; loop <= maxWebSearchLoops; loop++ {
 		// Collect non-web_search tool calls from mixed responses so they can
 		// be surfaced to the client instead of silently dropped.
-		var currentOtherToolCalls []api.ToolCall
-		for _, tc := range current.Message.ToolCalls {
-			if tc.Function.Name != "web_search" {
-				currentOtherToolCalls = append(currentOtherToolCalls, tc)
-			}
-		}
 		if !w.inner.stream {
-			otherToolCalls = append(otherToolCalls, currentOtherToolCalls...)
+			for _, tc := range current.Message.ToolCalls {
+				if tc.Function.Name != "web_search" {
+					otherToolCalls = append(otherToolCalls, tc)
+				}
+			}
 		}
 
 		if w.inner.stream && currentOutputStreamed {
@@ -1363,6 +1389,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 
 		// Pass streaming preference to the underlying chat request
 		chatReq.Stream = &streamRequested
+		req.ReleaseInputMessages()
 
 		var b bytes.Buffer
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
@@ -1370,7 +1397,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = io.NopCloser(&b)
+		c.Request.Body = newConvertedRequestBody(b.Bytes())
 
 		responseID := fmt.Sprintf("resp_%d", rand.Intn(999999))
 		itemID := fmt.Sprintf("msg_%d", rand.Intn(999999))
@@ -1507,7 +1534,7 @@ func TranscriptionMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = io.NopCloser(&b)
+		c.Request.Body = newConvertedRequestBody(b.Bytes())
 		c.Request.ContentLength = int64(b.Len())
 		c.Request.Header.Set("Content-Type", "application/json")
 

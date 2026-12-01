@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -122,7 +121,7 @@ type WebSearchAnthropicWriter struct {
 	BaseWriter
 	newLoopContext func() (context.Context, context.CancelFunc)
 	inner          *AnthropicWriter
-	req            anthropic.MessagesRequest // original Anthropic request
+	req            anthropic.MessagesRequest // model and web search tool settings
 	chatReq        *api.ChatRequest          // converted Ollama request (for followup calls)
 	stream         bool
 
@@ -191,17 +190,28 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 		w.terminalSent = true
 		return w.inner.writeError(data)
 	}
-	chatResponse := chunk.ChatResponse
+	return w.writeChatResponse(chunk.ChatResponse, len(data))
+}
+
+func (w *WebSearchAnthropicWriter) WriteModelResponse(response api.ChatResponse) error {
+	if w.terminalSent {
+		return nil
+	}
+	_, err := w.writeChatResponse(response, 0)
+	return err
+}
+
+func (w *WebSearchAnthropicWriter) writeChatResponse(chatResponse api.ChatResponse, size int) (int, error) {
 	w.recordObservedUsage(chatResponse.Metrics)
 
 	if w.stream && w.loopInFlight {
 		if !chatResponse.Done {
-			return len(data), nil
+			return size, nil
 		}
 		if err := w.writeLoopResult(); err != nil {
-			return len(data), err
+			return size, err
 		}
-		return len(data), nil
+		return size, nil
 	}
 
 	webSearchCall, hasWebSearch, hasOtherTools := findWebSearchToolCall(chatResponse.Message.ToolCalls)
@@ -222,9 +232,9 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 			if err := w.writePassthroughStreamChunk(chatResponse); err != nil {
 				return 0, err
 			}
-			return len(data), nil
+			return size, nil
 		}
-		return len(data), w.inner.WriteModelResponse(chatResponse)
+		return size, w.inner.WriteModelResponse(chatResponse)
 	}
 
 	if w.stream {
@@ -238,10 +248,10 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 		w.startLoopWorker(chatResponse, webSearchCall)
 		if chatResponse.Done {
 			if err := w.writeLoopResult(); err != nil {
-				return len(data), err
+				return size, err
 			}
 		}
-		return len(data), nil
+		return size, nil
 	}
 
 	loopCtx, cancel := w.startLoopContext()
@@ -257,14 +267,14 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 	}
 	response, loopErr := w.runWebSearchLoop(loopCtx, chatResponse, webSearchCall, initialUsage)
 	if loopErr != nil {
-		return len(data), w.sendError(loopErr.code, loopErr.query, loopErr.usage)
+		return size, w.sendError(loopErr.code, loopErr.query, loopErr.usage)
 	}
 
 	if err := w.writeTerminalResponse(response); err != nil {
 		return 0, err
 	}
 
-	return len(data), nil
+	return size, nil
 }
 
 func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initialResponse api.ChatResponse, initialToolCall api.ToolCall, initialUsage anthropic.Usage) (anthropic.MessagesResponse, *webSearchLoopError) {
@@ -857,12 +867,15 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 			return
 		}
 
-		c.Request.Body = io.NopCloser(&b)
+		c.Request.Body = newConvertedRequestBody(b.Bytes())
 
 		messageID := anthropic.GenerateMessageID()
 
 		// Estimate input tokens for streaming (actual count not available until generation completes)
-		estimatedTokens := anthropic.EstimateInputTokens(req)
+		var estimatedTokens int
+		if req.Stream {
+			estimatedTokens = anthropic.EstimateInputTokens(req)
+		}
 
 		innerWriter := &AnthropicWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},
@@ -894,7 +907,7 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 					return context.WithTimeout(requestCtx, 5*time.Minute)
 				},
 				inner:                innerWriter,
-				req:                  req,
+				req:                  anthropic.MessagesRequest{Model: req.Model, Tools: req.Tools},
 				chatReq:              chatReq,
 				stream:               req.Stream,
 				estimatedInputTokens: estimatedTokens,
