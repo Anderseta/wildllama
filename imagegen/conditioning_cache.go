@@ -232,6 +232,11 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	conditioningProfile.VRAMReserveMiB = 0
 	conditioningProfile.ID = ""
 	conditioningProfile.ModelID = ""
+	if request.Video != nil {
+		// The video encoder uses its own prompt template. I2V pixels are
+		// fingerprinted above and again by the native conditioning key.
+		conditioningProfile.ModelID = profile.ModelID
+	}
 	encoded, err := json.Marshal(struct {
 		Schema     int               `json:"schema"`
 		Runtime    string            `json:"runtime"`

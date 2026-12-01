@@ -1,0 +1,180 @@
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -13,6 +13,7 @@
+ #include "core/rng_mt19937.hpp"
+ #include "model/common/rope.hpp"
+ #include "model/diffusion/dit.hpp"
++#include "core/wildimage_h3_frames.h"
+ #include "model/vae/minimax_h3_sol_attention.hpp"
+ #include "model/vae/vae.hpp"
+ 
+@@ -637,6 +638,7 @@
+         sd::Tensor<float> latents_mean;
+         sd::Tensor<float> latents_std;
+         sd::Tensor<float> rope_cache;
++        std::array<int64_t, 3> rope_shape{};
+ 
+         MiniMaxH3VideoVAERunner(ggml_backend_t backend,
+                                 const String2TensorStorage& tensor_storage_map,
+@@ -738,40 +740,6 @@
+             return params;
+         }
+ 
+-        static sd::Tensor<float> repeat_last_frame(const sd::Tensor<float>& input,
+-                                                   int64_t count) {
+-            auto result = input;
+-            auto last   = sd::ops::slice(input, 2, input.shape()[2] - 1, input.shape()[2]);
+-            for (int64_t i = 0; i < count; ++i) {
+-                result = sd::ops::concat(result, last, 2);
+-            }
+-            return result;
+-        }
+-
+-        static sd::Tensor<float> blend_temporal(const sd::Tensor<float>& previous,
+-                                                const sd::Tensor<float>& current,
+-                                                int64_t extent) {
+-            auto output            = current;
+-            extent                 = std::min({extent, previous.shape()[2], current.shape()[2]});
+-            int64_t previous_start = previous.shape()[2] - extent;
+-            for (int64_t b = 0; b < current.shape()[4]; ++b) {
+-                for (int64_t c = 0; c < current.shape()[3]; ++c) {
+-                    for (int64_t t = 0; t < extent; ++t) {
+-                        float wb = static_cast<float>(t) / extent;
+-                        float wa = 1.f - wb;
+-                        for (int64_t h = 0; h < current.shape()[1]; ++h) {
+-                            for (int64_t w = 0; w < current.shape()[0]; ++w) {
+-                                output.index(w, h, t, c, b) =
+-                                    previous.index(w, h, previous_start + t, c, b) * wa +
+-                                    current.index(w, h, t, c, b) * wb;
+-                            }
+-                        }
+-                    }
+-                }
+-            }
+-            return output;
+-        }
+-
+         sd::Tensor<float> encode(int n_threads,
+                                  const sd::Tensor<float>& x,
+                                  sd_tiling_params_t tiling_params,
+@@ -799,7 +767,7 @@
+                 pad += 17;
+             }
+             if (pad > 0) {
+-                input = repeat_last_frame(input, pad);
++                input = pad_last_frame(input, pad);
+             }
+             auto plan   = make_vae_temporal_tile_plan(input.shape()[2], {17, 0});
+             auto result = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
+@@ -909,9 +877,6 @@
+             constexpr int64_t tokens_per_chunk  = 5;
+             constexpr int64_t token_drop        = 3;
+             constexpr int64_t token_overlap     = 2;
+-            constexpr int64_t frames_per_chunk  = 20;
+-            constexpr int64_t frame_pre_padding = 3;
+-            constexpr int64_t frame_overlap     = 5;
+ 
+             int64_t pseudo_tokens = input.shape()[2] + token_drop;
+             int64_t pad_tokens    = (tokens_per_chunk - pseudo_tokens % tokens_per_chunk) % tokens_per_chunk;
+@@ -922,61 +887,28 @@
+                 num_chunks += 1;
+             }
+             if (pad_tokens > 0) {
+-                input = repeat_last_frame(input, pad_tokens);
+-            }
+-
+-            sd::Tensor<float> overlap;
++                input = pad_last_frame(input, pad_tokens);
++            }
++
++            const int64_t expected_frames = std::max<int64_t>(1, ((x.shape()[2] - 2) / 5) * 17 + 5);
++            sd::Tensor<float> overlap, result;
++            int64_t written = 0;
+             auto plan = make_vae_temporal_tile_plan(
+                 input.shape()[2],
+                 {static_cast<int>(tokens_per_chunk + token_overlap), static_cast<int>(token_overlap)});
+             GGML_ASSERT(plan.tiles.size() == static_cast<size_t>(num_chunks));
+-            auto result = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
+-                // keep the runner alive across chunks; ending it here would
+-                // evict and reload the decoder weights every chunk
+-                auto decoded = VAE::decode(n_threads,
+-                                           chunk,
+-                                           tiling,
+-                                           true,
+-                                           circular_x,
+-                                           circular_y,
+-                                           silent,
+-                                           false);
+-                if (decoded.empty()) {
+-                    return sd::Tensor<float>();
+-                }
+-
+-                int64_t first_end = std::min<int64_t>(frames_per_chunk, decoded.shape()[2]);
+-                auto first        = sd::ops::slice(decoded,
+-                                                   2,
+-                                                   std::min<int64_t>(frame_pre_padding, first_end),
+-                                                   first_end);
+-                if (!overlap.empty()) {
+-                    first   = blend_temporal(overlap, first, frame_overlap);
+-                    overlap = {};
+-                }
+-
+-                if (decoded.shape()[2] > frames_per_chunk + frame_pre_padding) {
+-                    overlap = sd::ops::slice(decoded,
+-                                             2,
+-                                             frames_per_chunk + frame_pre_padding,
+-                                             decoded.shape()[2]);
+-                }
+-                if (tile.last && !overlap.empty()) {
+-                    first   = sd::ops::concat(first, overlap, 2);
+-                    overlap = {};
+-                }
+-                return first;
+-            });
++            for (const auto& tile : plan.tiles) {
++                auto run = [&](const sd::Tensor<float>& chunk) {
++                    return VAE::decode(n_threads, chunk, tiling, true, circular_x, circular_y, silent, false);
++                };
++                auto decoded = (tile.start == 0 && tile.end == input.shape()[2])
++                    ? run(input) : run(sd::ops::slice(input, 2, tile.start, tile.end));
++                if (!store_decoded_tile(decoded, tile.last, expected_frames, written, overlap, result)) {
++                    runner_end();
++                    return {};
++                }
++            }
+             runner_end();
+-            if (result.empty()) {
+-                return {};
+-            }
+-
+-            int64_t expected_frames = input.shape()[2] <= 1 ? 1 : ((x.shape()[2] - 2) / 5) * 17 + 5;
+-            expected_frames         = std::max<int64_t>(1, expected_frames);
+-            if (result.shape()[2] > expected_frames) {
+-                result = sd::ops::slice(result, 2, 0, expected_frames);
+-            }
+             return result;
+         }
+ 
+@@ -1021,15 +953,18 @@
+         sd::Tensor<float> _compute(const int n_threads,
+                                    const sd::Tensor<float>& z,
+                                    bool decode_graph) override {
+-            auto input = ensure_video_shape(z);
++            const auto reshaped = z.dim() == 5 ? sd::Tensor<float>() : ensure_video_shape(z);
++            const auto& input = z.dim() == 5 ? z : reshaped;
+             std::unique_ptr<SolAttentionPlan> sol_plan;
+             std::unique_ptr<SolAttentionPlan> shifted_plan;
+             sd::Tensor<float> shifted_rope;
+             sd::Tensor<int32_t> sol_row_ids;
+             if (decode_graph) {
+-                rope_cache = build_rope(input.shape()[0],
+-                                        input.shape()[1],
+-                                        input.shape()[2]);
++                const std::array<int64_t, 3> grid{input.shape()[0], input.shape()[1], input.shape()[2]};
++                if (grid != rope_shape || rope_cache.empty()) {
++                    rope_cache = build_rope(grid[0], grid[1], grid[2]);
++                    rope_shape = grid;
++                }
+                 if (config.sol) {
+                     const auto& shape  = input.shape();
+                     sol_plan           = std::make_unique<SolAttentionPlan>(shape[0], shape[1], shape[2], false);

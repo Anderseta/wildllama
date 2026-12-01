@@ -86,16 +86,17 @@ func (e *Engine) Status() RunnerStatus {
 		var manifest struct {
 			Revision string `json:"revision"`
 			Features struct {
-				QwenStreamSeries  bool `json:"qwen_stream_series"`
-				ImageSeries       bool `json:"image_series"`
-				ImagePromptSeries bool `json:"image_prompt_series"`
-				ConditioningCache bool `json:"conditioning_cache"`
-				RAMBudget         bool `json:"ram_budget"`
-				MOSSEdit          bool `json:"moss_edit"`
-				WanExtendedUMT5   bool `json:"wan_extended_umt5"`
-				WanVideoStaging   bool `json:"wan_video_staging"`
-				WanSageFP8        bool `json:"wan_diffusion_sage_fp8"`
-				InpaintCrop       bool `json:"inpaint_crop"`
+				QwenStreamSeries    bool `json:"qwen_stream_series"`
+				ImageSeries         bool `json:"image_series"`
+				ImagePromptSeries   bool `json:"image_prompt_series"`
+				ConditioningCache   bool `json:"conditioning_cache"`
+				MiniMaxVideoStaging bool `json:"minimax_video_staging"`
+				RAMBudget           bool `json:"ram_budget"`
+				MOSSEdit            bool `json:"moss_edit"`
+				WanExtendedUMT5     bool `json:"wan_extended_umt5"`
+				WanVideoStaging     bool `json:"wan_video_staging"`
+				WanSageFP8          bool `json:"wan_diffusion_sage_fp8"`
+				InpaintCrop         bool `json:"inpaint_crop"`
 			} `json:"features"`
 			Files []struct {
 				Name   string `json:"name"`
@@ -147,6 +148,7 @@ func (e *Engine) Status() RunnerStatus {
 		status.ImagePromptSeriesSupported = manifest.Features.ImagePromptSeries
 		status.QwenStreamSeriesSupported = manifest.Features.QwenStreamSeries
 		status.ConditioningCacheSupported = manifest.Features.ConditioningCache
+		status.MiniMaxVideoStaging = manifest.Features.MiniMaxVideoStaging
 		status.RAMBudgetSupported = manifest.Features.RAMBudget
 		status.MOSSEditSupported = manifest.Features.MOSSEdit
 		status.WanExtendedUMT5Supported = manifest.Features.WanExtendedUMT5
@@ -997,7 +999,8 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	if eagerCUDA && mode != imageRAMCPU {
 		cmd.Env = append(cmd.Env, cudaload.ModuleLoadingEnv+"=EAGER")
 	}
-	if r.Video == nil && status.ConditioningCacheSupported && e.config.ConditioningCacheMiB > 0 {
+	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && status.MiniMaxVideoStaging)
+	if cacheable && status.ConditioningCacheSupported && e.config.ConditioningCacheMiB > 0 {
 		cacheEnv, cacheErr := conditioningCacheEnvironment(ctx, e.config, p, r, status.Revision, log.callback)
 		if ctx.Err() != nil {
 			return ctx.Err()

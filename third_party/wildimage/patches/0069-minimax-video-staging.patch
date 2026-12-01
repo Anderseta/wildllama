@@ -1,0 +1,132 @@
+--- a/src/core/backend_fit.cpp
++++ b/src/core/backend_fit.cpp
+@@ -101,10 +101,13 @@
+     static std::vector<Component> estimate_components(ModelLoader& loader, ggml_type override_wtype) {
+         int64_t bytes[3]          = {0, 0, 0};
+         int64_t largest_tensor[3] = {0, 0, 0};
++        const bool h3_video = loader.get_sd_version() == VERSION_MINIMAX_H3;
+         for (const auto& [name, stored_tensor] : loader.get_tensor_storage_map()) {
+             TensorStorage ts = stored_tensor;
+             ComponentKind kind;
+-            if (!classify_tensor(ts.name, kind)) {
++            if (h3_video && ts.name.rfind("audio_vae.", 0) == 0) {
++                kind = ComponentKind::VAE;
++            } else if (!classify_tensor(ts.name, kind)) {
+                 continue;
+             }
+             if (ts.expected_type != GGML_TYPE_COUNT) {
+@@ -442,7 +445,7 @@
+         // Resolve once to ensure dynamic backends are loaded before enumerating devices.
+         sd_backend_resolve_name("");
+         const auto components = estimate_components(loader, override_wtype);
+-        const auto devices    = enumerate_gpu_devices(budgets, !runtime_spec.empty());
++        auto devices          = enumerate_gpu_devices(budgets, !runtime_spec.empty());
+         std::vector<Runtime> runtimes;
+         if (!runtime_spec.empty() && !resolve_runtimes(components, devices, runtime_spec, runtimes, error)) {
+             LOG_ERROR("%s", error.c_str());
+@@ -480,6 +483,40 @@
+             }
+ #endif
+         }
++        if (version == VERSION_MINIMAX_H3 && wildimage_ram::budget().stage_components) {
++            ram_budget = std::min<int64_t>(ram_budget, wildimage_ram::budget().remaining());
++#ifdef _WIN32
++            // CUDA residency is also charged against Windows commit. Budget the
++            // single discrete compute device and its host backing together. Do
++            // not apply one device's allowance to a distributed or CPU graph.
++            const size_t gpu = select_main_device(devices);
++            MEMORYSTATUSEX memory{};
++            memory.dwLength = sizeof(memory);
++            const bool single_gpu = gpu != SIZE_MAX && devices[gpu].type == GGML_BACKEND_DEVICE_TYPE_GPU &&
++                std::all_of(runtimes.begin(), runtimes.end(), [&](const Runtime& r) {
++                    return r.devices.size() == 1 && r.devices.front() == gpu;
++                });
++            if (single_gpu && GlobalMemoryStatusEx(&memory) && memory.ullAvailPageFile > 0) {
++                // Leave room for unmanaged driver, staging and decoder work.
++                const int64_t available = std::max<int64_t>(0, int64_t(memory.ullAvailPageFile) - 5 * 1024 * MiB);
++                if (available < MiB) {
++                    LOG_ERROR("MiniMax H3: insufficient Windows commit for CUDA video generation");
++                    return false;
++                }
++                auto& device = devices[gpu];
++                const int64_t prior = device.budget_bytes;
++                device.budget_bytes = std::min(device.budget_bytes, available);
++                ram_budget = std::min(ram_budget, available - device.budget_bytes);
++                // Whole-file views compete with GPU residency on small WDDM
++                // systems. Buffered reads keep the segmented path bounded.
++                if (device.budget_bytes < prior || components[int(ComponentKind::CONDITIONER)].params_bytes > ram_budget) {
++                    enable_mmap = false;
++                    LOG_INFO("MiniMax H3: staged video, GPU budget %.0f MiB, host weight allowance %.0f MiB, buffered reads",
++                             device.budget_bytes / double(MiB), ram_budget / double(MiB));
++                }
++            }
++#endif
++        }
+         const auto plan          = compute_plan(components, devices, ram_budget, runtimes);
+         params_spec.clear();
+         if (!plan.valid) {
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -1300,7 +1300,10 @@
+         condition_params.text                  = request.prompt;
+         condition_params.zero_out_masked       = true;
+         condition_params.ref_images            = &latents.ref_images;
+-        condition_params.minimax_h3_references = &latents.minimax_presentation_refs;
++        // The cache hashes ordinary keyframe pixels. Only Ref2VA presentation
++        // items are encoder inputs, and must bypass the plain prompt cache.
++        condition_params.minimax_h3_references = sd->version == VERSION_MINIMAX_H3 && latents.minimax_presentation_refs.empty()
++                                                     ? nullptr : &latents.minimax_presentation_refs;
+         condition_params.ref_image_params      = ref_image_params;
+ 
+         int64_t prepare_start_ms = ggml_time_ms();
+@@ -2011,9 +2014,13 @@
+         // All subsequent Wan stages consume computed host tensors. Release reloadable
+         // weights only at completed boundaries, never between denoising steps.
+         const bool stage_wan = stage_wan_weights(sd->version);
+-        if (stage_wan) {
++        const bool stage_h3 = sd->version == VERSION_MINIMAX_H3 && wildimage_ram::budget().stage_components;
++        if (stage_wan || stage_h3) {
+             sd->end_runners();
+             sd->model_manager->evict_inactive_components({ModelComponent::VAE, ModelComponent::CLIPVision}, true);
++        }
++        if (stage_h3 && !latents.reference_audio_latents.empty()) {
++            sd->model_manager->evict_inactive_components({ModelComponent::AudioVAE}, true);
+         }
+         auto embeds_opt = prepare_video_generation_embeds(sd,
+                                                           sd_vid_gen_params,
+@@ -2024,7 +2031,7 @@
+             return false;
+         }
+         ImageGenerationEmbeds embeds = std::move(*embeds_opt);
+-        if (stage_wan) {
++        if (stage_wan || stage_h3) {
+             sd->end_runners();
+             sd->model_manager->evict_inactive_components({ModelComponent::Conditioner}, true);
+         }
+@@ -2307,6 +2314,14 @@
+                      (sampling_end - sampling_start) * 1.0f / 1000);
+         }
+ 
++        // Audio decode runs before video decode and can itself consume GiBs.
++        // The sampled latent is host-owned and no later stage uses the DiT.
++        if (stage_h3) {
++            sd->end_runners();
++            sd->model_manager->evict_inactive_components({ModelComponent::Diffusion, ModelComponent::LoRA}, true);
++            embeds = {};
++            x_t = {};
++        }
+         int64_t latent_end = ggml_time_ms();
+         LOG_INFO("generating latent video completed, taking %.2fs", (latent_end - latent_start) * 1.0f / 1000);
+ 
+@@ -2393,6 +2408,11 @@
+             x_t = {};
+             latents = {};
+         }
++        if (stage_h3) {
++            if (sd->audio_vae_model) sd->audio_vae_model->runner_end();
++            sd->model_manager->evict_inactive_components({ModelComponent::AudioVAE}, true);
++            latents = {};
++        }
+         auto result = decode_video_outputs(sd, latent_upscale_enabled ? hires_request : request, std::move(final_latent), num_frames_out);
+         LOG_DEBUG("decode_video_outputs returned %s", result == nullptr ? "nullptr (failed)" : "frames");
+         if (result == nullptr) {

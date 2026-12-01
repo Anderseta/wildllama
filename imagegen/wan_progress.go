@@ -92,6 +92,8 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		return Progress{Phase: "encoding", Message: "Referência recuperada da tentativa anterior", VideoPercent: w.high, VideoAttempt: w.attempt}, true
 	case strings.Contains(line, "wildvideo stage negative"):
 		w.stage = "negative"
+	case strings.Contains(line, "conditioning disk cache hit"):
+		return Progress{Phase: "encoding", Message: "Codificação do prompt recuperada do cache", VideoPercent: w.high, VideoAttempt: w.attempt}, true
 	case strings.Contains(line, "generate_video ") && !strings.Contains(line, "completed"):
 		w.stage, w.samplingSince = "sample", time.Now()
 	case strings.Contains(line, "generating latent video completed"):
@@ -123,9 +125,9 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	case "vision":
 		p.Phase, p.Message, local = "encoding", "Lendo a imagem inicial com CLIP Vision", 2
 	case "text", "negative":
-		p.Phase, p.Message, local = "encoding", "Codificando o prompt com UMT5", 25
+		p.Phase, p.Message, local = "encoding", "Codificando o prompt do vídeo", 25
 		if w.stage == "negative" {
-			p.Message, local = "Codificando o prompt negativo com UMT5", 28
+			p.Message, local = "Codificando o prompt negativo do vídeo", 28
 		}
 	case "reference", "decode":
 		f := float64(w.tile) + float64(w.chunk)/float64(max(1, w.chunks))

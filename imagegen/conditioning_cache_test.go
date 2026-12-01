@@ -18,6 +18,38 @@ func envValue(env []string, key string) string {
 	return ""
 }
 
+func TestMiniMaxVideoPromptNamespace(t *testing.T) {
+	dir := t.TempDir()
+	profile := testProfile(t, dir)
+	profile.ModelID = MiniMaxVideoT2V
+	config := Config{WorkDir: filepath.Join(dir, "work"), ConditioningCacheMiB: 256}
+	cacheKey := func(r Request) string {
+		t.Helper()
+		env, err := conditioningCacheEnvironment(context.Background(), config, profile, r, "native")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return envValue(env, "WILDIMAGE_CONDITION_NAMESPACE")
+	}
+	req := Request{Video: &VideoOptions{Frames: 56, FPS: 24}}
+	key := cacheKey(req)
+	req.Video.Frames = 22
+	req.Seed++
+	if key == "" || cacheKey(req) != key || cacheKey(Request{}) == key {
+		t.Fatal("identical video conditioning should be reusable and isolated from image templates")
+	}
+	profile.ModelID = MiniMaxVideoI2V
+	profile.VisionEncoder = profile.TextEncoder
+	ref := filepath.Join(dir, "frame.png")
+	req.ReferenceImages = []string{ref}
+	putModel(t, ref, []byte("frame A"))
+	first := cacheKey(req)
+	putModel(t, ref, []byte("frame B"))
+	if first == key || cacheKey(req) == first {
+		t.Fatal("a changed video reference must miss the previous conditioning namespace")
+	}
+}
+
 func TestConditioningCacheNamespacePreservesSamplingIndependenceAndInvalidatesInputs(t *testing.T) {
 	dir := t.TempDir()
 	profile := testProfile(t, dir)
