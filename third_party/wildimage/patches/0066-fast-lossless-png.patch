@@ -1,0 +1,121 @@
+--- a/thirdparty/miniz.h
++++ b/thirdparty/miniz.h
+@@ -1786,6 +1786,7 @@
+  *
+  **************************************************************************/
+ 
++#ifndef MINIZ_HEADER_FILE_ONLY
+ typedef unsigned char mz_validate_uint16[sizeof(mz_uint16) == 2 ? 1 : -1];
+ typedef unsigned char mz_validate_uint32[sizeof(mz_uint32) == 4 ? 1 : -1];
+ typedef unsigned char mz_validate_uint64[sizeof(mz_uint64) == 8 ? 1 : -1];
+@@ -10128,3 +10129,4 @@
+ #endif
+ 
+ #endif /*#ifndef MINIZ_NO_ARCHIVE_APIS*/
++#endif /* MINIZ_HEADER_FILE_ONLY */
+--- a/thirdparty/stb_image_write.h
++++ b/thirdparty/stb_image_write.h
+@@ -1168,10 +1168,10 @@
+                best_filter = filter_type;
+             }
+          }
+-         if (filter_type != best_filter) {  // If the last iteration already got us the best filter, don't redo it
++         if (best_filter != 4) {  // Filter 4 was the last encoded row.
+             stbiw__encode_png_line((unsigned char*)(pixels), stride_bytes, x, y, j, n, best_filter, line_buffer);
+-            filter_type = best_filter;
+          }
++         filter_type = best_filter;
+       }
+       // when we get here, filter_type contains the filter type, and line_buffer contains the data
+       filt[j*(x*n+1)] = (unsigned char) filter_type;
+@@ -1189,7 +1189,7 @@
+ 
+    // each tag requires 12 bytes of overhead
+    out = (unsigned char *) STBIW_MALLOC(8 + 12+13 + 12+zlen + 12 + ((parameters)?(param_length+12):0));
+-   if (!out) return 0;
++   if (!out) { STBIW_FREE(zlib); return 0; }
+    *out_len = 8 + 12+13 + 12+zlen + 12 + ((parameters)?(param_length+12):0);
+ 
+    o=out;
+--- a/examples/common/media_io.cpp
++++ b/examples/common/media_io.cpp
+@@ -13,6 +13,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <future>
++#include <limits>
+ #include <string>
+ #include <vector>
+ 
+@@ -24,6 +25,40 @@
+ #define STBI_WINDOWS_UTF8
+ #include "stb_image.h"
+ 
++// zip.c already provides the pinned miniz implementation. Keep its deflate
++// workspace and output inside the same host memory budget as the PNG filter.
++#define MINIZ_HEADER_FILE_ONLY
++#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
++#include "miniz.h"
++
++static unsigned char* compress_png_data(unsigned char* pixels, int size, int* written, int) {
++    // Compute miniz's documented worst-case bound in 64 bits. mz_ulong is
++    // only 32 bits on Windows and its intermediate 110 * size may wrap.
++    if (size <= 0) return nullptr;
++    const uint64_t bytes = static_cast<uint64_t>(size);
++    const uint64_t bound = 128 + std::max(bytes * 110 / 100, bytes + (bytes / (31 * 1024) + 1) * 5);
++    if (bound > static_cast<uint64_t>(std::numeric_limits<int>::max())) return nullptr;
++    std::unique_ptr<unsigned char, FreeDeleter> output(static_cast<unsigned char*>(sd_host_malloc(static_cast<size_t>(bound))));
++    if (!output) return nullptr;
++    mz_stream stream{};
++    stream.zalloc = [](void*, size_t count, size_t width) -> void* {
++        if (width && count > SIZE_MAX / width) return nullptr;
++        return sd_host_malloc(count * width);
++    };
++    stream.zfree = [](void*, void* data) { sd_host_free(data); };
++    stream.next_in = pixels;
++    stream.avail_in = static_cast<unsigned int>(size);
++    stream.next_out = output.get();
++    stream.avail_out = static_cast<unsigned int>(bound);
++    if (mz_deflateInit(&stream, MZ_BEST_SPEED) != MZ_OK) return nullptr;
++    const int status = mz_deflate(&stream, MZ_FINISH);
++    const int end = mz_deflateEnd(&stream);
++    if (status != MZ_STREAM_END || end != MZ_OK) return nullptr;
++    *written = static_cast<int>(stream.total_out);
++    return output.release();
++}
++
++#define STBIW_ZLIB_COMPRESS compress_png_data
+ #define STB_IMAGE_WRITE_IMPLEMENTATION
+ #define STBIW_MALLOC(bytes) sd_host_malloc(bytes)
+ #define STBIW_REALLOC(ptr,bytes) sd_host_realloc(ptr,bytes)
+@@ -767,6 +802,19 @@
+                          int quality) {
+     const EncodedImageFormat format = encoded_image_format_from_path(path);
+     if(width<=0 || height<=0 || channels<=0 || static_cast<uint64_t>(width)*height>SIZE_MAX/(static_cast<size_t>(channels)*2)) return false;
++    if (format == EncodedImageFormat::PNG) {
++        const std::string metadata = generation_info_to_image_metadata(parameters);
++        int length = 0;
++        // STB owns one budgeted contiguous PNG. Write it before releasing it
++        // instead of reserving and copying a second encoded image into a vector.
++        std::unique_ptr<unsigned char, FreeDeleter> png(stbi_write_png_to_mem(
++            image, width * channels, width, height, channels, &length, metadata.empty() ? nullptr : metadata.c_str()));
++        if (!png) return false;
++        std::ofstream output(fs::u8path(path), std::ios::binary);
++        output.write(reinterpret_cast<const char*>(png.get()), length);
++        output.close();
++        return output.good();
++    }
+     SDHostReservation encoded_memory;
+     if(!encoded_memory.acquire(static_cast<size_t>(width)*height*channels*2)) return false;
+ 
+--- a/examples/server/CMakeLists.txt
++++ b/examples/server/CMakeLists.txt
+@@ -104,7 +104,7 @@
+ target_include_directories(${TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+ 
+ install(TARGETS ${TARGET} RUNTIME)
+-target_link_libraries(${TARGET} PRIVATE stable-diffusion ${CMAKE_THREAD_LIBS_INIT})
++target_link_libraries(${TARGET} PRIVATE stable-diffusion zip ${CMAKE_THREAD_LIBS_INIT})
+ if(SD_WEBP)
+     target_compile_definitions(${TARGET} PRIVATE SD_USE_WEBP)
+     target_link_libraries(${TARGET} PRIVATE webp libwebpmux)
