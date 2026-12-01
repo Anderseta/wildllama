@@ -11,6 +11,29 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+func TestReadRequestBodyReusesOnlyUnreadBytes(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString("abcdefgh"))
+	first, err := readRequestBody(req)
+	if err != nil || string(first) != "abcdefgh" {
+		t.Fatalf("first read %q, %v", first, err)
+	}
+	if _, err := io.CopyN(io.Discard, req.Body, 3); err != nil {
+		t.Fatal(err)
+	}
+	second, err := readRequestBody(req)
+	if err != nil || string(second) != "defgh" || &second[0] != &first[3] {
+		t.Fatalf("buffered read %q, %v", second, err)
+	}
+	rest, err := io.ReadAll(req.Body)
+	if err != nil || !bytes.Equal(rest, second) {
+		t.Fatalf("handler read %q, %v", rest, err)
+	}
+	last, err := readRequestBody(req)
+	if err != nil || len(last) != 0 {
+		t.Fatalf("exhausted body %q, %v", last, err)
+	}
+}
+
 func TestCopyProxyRequestHeaders_StripsConnectionTokenHeaders(t *testing.T) {
 	src := http.Header{}
 	src.Add("Connection", "keep-alive, X-Trace-Hop, x-alt-hop")

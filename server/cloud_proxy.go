@@ -301,9 +301,25 @@ func marshalNoHTMLEscape(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
+// A request can pass through compaction, model detection and a protocol
+// adapter before inference. Share the bytes already buffered for inspection.
+type bufferedRequestBody struct {
+	*bytes.Reader
+	data []byte
+}
+
+func newBufferedRequestBody(data []byte) *bufferedRequestBody {
+	return &bufferedRequestBody{Reader: bytes.NewReader(data), data: data}
+}
+
+func (*bufferedRequestBody) Close() error { return nil }
+
 func readRequestBody(r *http.Request) ([]byte, error) {
 	if r.Body == nil {
 		return nil, nil
+	}
+	if buffered, ok := r.Body.(*bufferedRequestBody); ok {
+		return buffered.data[len(buffered.data)-buffered.Len():], nil
 	}
 
 	body, err := io.ReadAll(r.Body)
@@ -311,7 +327,7 @@ func readRequestBody(r *http.Request) ([]byte, error) {
 		return nil, err
 	}
 
-	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.Body = newBufferedRequestBody(body)
 	return body, nil
 }
 

@@ -11,6 +11,60 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func BenchmarkResponsesCompactionDispatch(b *testing.B) {
+	message := `{"type":"message","role":"user","content":"` + strings.Repeat("da conversa ", 40) + `"}`
+	body := []byte(`{"model":"test","input":[` + strings.Repeat(message+",", 511) + message + "]}")
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if plan, rewritten, err := DispatchResponsesCompaction(body); err != nil || plan != nil || rewritten != nil {
+			b.Fatal(plan, rewritten, err)
+		}
+	}
+}
+
+func TestDispatchResponsesCompaction(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, err string
+		plan, rewritten bool
+	}{
+		{name: "text", body: `{"model":"m","input":"compaction_trigger"}`},
+		{name: "unknown fields", body: `{"model":"m","input":[{"unknown":true}],"custom":9}`},
+		{name: "marker in text", body: `{"model":"m","input":[{"content":"compaction_trigger"}]}`},
+		{name: "unicode in ordinary text", body: `{"model":"m","input":[{"content":"\u0061"}]}`},
+		{name: "empty array", body: `{"model":"m","input":[]}`},
+		{name: "escaped trigger", body: `{"model":"m","stream":true,"input":[{"role":"user","content":"abc"},{"\u0074ype":"co\u006dpaction_trigger"}]}`, plan: true},
+		{name: "escaped foreign state", body: `{"model":"m","input":[{"TYPE":"co\u006dpaction","encrypted_content":"foreign"},{"role":"user","content":"<x>&"}],"custom":9}`, rewritten: true},
+		{name: "input null", body: `{"model":"m","input":null}`, err: "input is required"},
+		{name: "wrong shape", body: `{"model":"m","input":123}`, err: "input must be a string or array"},
+		{name: "invalid tools", body: `{"model":"m","input":[],"tools":{}}`, err: "invalid tools:"},
+		{name: "missing model", body: `{"input":[]}`, err: "model is required"},
+		{name: "invalid stream", body: `{"model":"m","input":[],"stream":"no"}`, err: "invalid stream value:"},
+		{name: "invalid JSON", body: `{"model":"m","input":[}`, err: "invalid Responses request:"},
+		{name: "trigger needs streaming", body: `{"model":"m","input":[{"type":"compaction_trigger"}]}`, err: "compaction_trigger requires stream=true"},
+		{name: "two triggers", body: `{"model":"m","stream":true,"input":[{"type":"compaction_trigger"},{"type":"compaction_trigger"}]}`, err: "must be the final and only"},
+		{name: "last input wins", body: `{"model":"m","input":[{"type":"compaction_trigger"}],"\u0069nput":[]}`},
+		{name: "last input invalid", body: `{"model":"m","input":[],"input":null}`, err: "input is required"},
+		{name: "last model invalid", body: `{"model":"m","model":4,"input":[]}`, err: "model is required"},
+		{name: "last tools valid", body: `{"model":"m","tools":{},"tools":[],"input":[]}`},
+		{name: "last type wins", body: `{"model":"m","input":[{"type":"compaction_trigger","tYpE":"message"}]}`},
+		{name: "last type trigger", body: `{"model":"m","input":[{"type":"message","TYPe":"compaction_trigger"}]}`, err: "compaction_trigger requires stream=true"},
+		{name: "wrong role type", body: `{"model":"m","input":[{"type":"compaction_trigger","role":7}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, rewritten, err := DispatchResponsesCompaction([]byte(tc.body))
+			if (plan != nil) != tc.plan || (rewritten != nil) != tc.rewritten ||
+				(err != nil) != (tc.err != "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
+				t.Fatalf("plan=%v, rewritten=%s, err=%v", plan, rewritten, err)
+			}
+			if tc.rewritten && (!bytes.Contains(rewritten, []byte(`"custom":9`)) ||
+				!bytes.Contains(rewritten, []byte("<x>&")) || bytes.Contains(rewritten, []byte("foreign"))) {
+				t.Fatalf("unexpected rewrite: %s", rewritten)
+			}
+		})
+	}
+}
+
 func TestCompactionTrimPreservesProtectedState(t *testing.T) {
 	body := []byte(`{"model":"test","input":[
 		{"type":"message","role":"system","content":"system instructions"},

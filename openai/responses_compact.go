@@ -118,13 +118,34 @@ type rawResponsesRequest struct {
 	Fields map[string]json.RawMessage `json:"-"`
 }
 
+// DispatchResponsesCompaction returns a summary plan for a terminal trigger,
+// a replacement body for continuation state, or two nil values for passthrough.
+func DispatchResponsesCompaction(body []byte) (*ResponsesCompactionPlan, []byte, error) {
+	req, items, err := decodeRawResponsesRequest(body, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if plan, requested, err := prepareTriggeredCompaction(req, items); requested || err != nil {
+		return plan, nil, err
+	}
+	rewritten, changed, err := expandResponsesCompactionInput(req, items, body)
+	if !changed || err != nil {
+		return nil, nil, err
+	}
+	return nil, rewritten, nil
+}
+
 // PrepareTriggeredCompaction recognizes the Codex v2 terminal trigger. It
 // returns requested=false without changing ordinary Responses requests.
 func PrepareTriggeredCompaction(body []byte) (*ResponsesCompactionPlan, bool, error) {
-	req, items, err := decodeRawResponsesRequest(body)
+	req, items, err := decodeRawResponsesRequest(body, false)
 	if err != nil {
 		return nil, false, err
 	}
+	return prepareTriggeredCompaction(req, items)
+}
+
+func prepareTriggeredCompaction(req rawResponsesRequest, items []json.RawMessage) (*ResponsesCompactionPlan, bool, error) {
 	if len(items) == 0 || rawInputItemType(items[len(items)-1]) != "compaction_trigger" {
 		return nil, false, nil
 	}
@@ -137,7 +158,7 @@ func PrepareTriggeredCompaction(body []byte) (*ResponsesCompactionPlan, bool, er
 		}
 	}
 
-	items, _, err = expandOllamaCompactionItems(items[:len(items)-1])
+	items, _, err := expandOllamaCompactionItems(items[:len(items)-1])
 	if err != nil {
 		return nil, true, err
 	}
@@ -147,7 +168,7 @@ func PrepareTriggeredCompaction(body []byte) (*ResponsesCompactionPlan, bool, er
 
 // PrepareStandaloneCompaction validates a POST /v1/responses/compact body.
 func PrepareStandaloneCompaction(body []byte) (*ResponsesCompactionPlan, error) {
-	req, items, err := decodeRawResponsesRequest(body)
+	req, items, err := decodeRawResponsesRequest(body, true)
 	if err != nil {
 		return nil, err
 	}
@@ -167,10 +188,14 @@ func PrepareStandaloneCompaction(body []byte) (*ResponsesCompactionPlan, error) 
 // newest Ollama compaction item with its summary and retained messages. Other
 // input items remain in their original order.
 func ExpandResponsesCompactionInput(body []byte) ([]byte, bool, error) {
-	req, items, err := decodeRawResponsesRequest(body)
+	req, items, err := decodeRawResponsesRequest(body, false)
 	if err != nil {
 		return nil, false, err
 	}
+	return expandResponsesCompactionInput(req, items, body)
+}
+
+func expandResponsesCompactionInput(req rawResponsesRequest, items []json.RawMessage, body []byte) ([]byte, bool, error) {
 	items, changed, err := expandOllamaCompactionItems(items)
 	if err != nil || !changed {
 		return body, changed, err
@@ -185,7 +210,7 @@ func ExpandResponsesCompactionInput(body []byte) ([]byte, bool, error) {
 	return rewritten, true, err
 }
 
-func decodeRawResponsesRequest(body []byte) (rawResponsesRequest, []json.RawMessage, error) {
+func decodeRawResponsesRequest(body []byte, standalone bool) (rawResponsesRequest, []json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil {
 		return rawResponsesRequest{}, nil, fmt.Errorf("invalid Responses request: %w", err)
@@ -209,6 +234,21 @@ func decodeRawResponsesRequest(body []byte) (rawResponsesRequest, []json.RawMess
 		}
 	}
 
+	// The enclosing Unmarshal has already validated the JSON. String input
+	// cannot carry a control item. In arrays the discriminator values contain
+	// literal "compaction" unless encoded with a JSON Unicode escape. Keep
+	// escaped inputs on the structural path so escaped keys and values work.
+	if !standalone && len(req.Input) > 0 {
+		switch req.Input[0] {
+		case '"':
+			return req, nil, nil
+		case '[':
+			if !bytes.Contains(req.Input, []byte(`"compaction`)) && !bytes.Contains(req.Input, []byte(`\u`)) {
+				return req, nil, nil
+			}
+		}
+	}
+
 	items, err := decodeRawResponsesInput(req.Input)
 	if err != nil {
 		return rawResponsesRequest{}, nil, err
@@ -221,8 +261,11 @@ func decodeRawResponsesInput(input json.RawMessage) ([]json.RawMessage, error) {
 		return nil, errors.New("input is required")
 	}
 
-	var text string
-	if err := json.Unmarshal(input, &text); err == nil {
+	if input[0] == '"' {
+		var text string
+		if err := json.Unmarshal(input, &text); err != nil {
+			return nil, err
+		}
 		item, err := json.Marshal(map[string]any{
 			"type": "message", "role": "user", "content": text,
 		})

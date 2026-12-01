@@ -28,23 +28,18 @@ func (s *Server) responsesCompactionMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		plan, requested, err := openai.PrepareTriggeredCompaction(body)
+		plan, rewritten, err := openai.DispatchResponsesCompaction(body)
 		if err != nil {
 			writeResponsesCompactionError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
-		if requested {
+		if plan != nil {
 			c.Abort()
 			s.handleResponsesCompaction(c, plan, true)
 			return
 		}
 
-		rewritten, changed, err := openai.ExpandResponsesCompactionInput(body)
-		if err != nil {
-			writeResponsesCompactionError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return
-		}
-		if changed {
+		if rewritten != nil {
 			resetResponsesRequestBody(c.Request, rewritten)
 		}
 		c.Next()
@@ -93,7 +88,7 @@ func readResponsesCompactionBody(c *gin.Context) ([]byte, error) {
 }
 
 func resetResponsesRequestBody(r *http.Request, body []byte) {
-	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.Body = newBufferedRequestBody(body)
 	r.ContentLength = int64(len(body))
 	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
 }
