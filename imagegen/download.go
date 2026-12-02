@@ -106,6 +106,9 @@ type receipt struct {
 }
 
 func downloadComponent(ctx context.Context, client *http.Client, base string, c InstalledComponent, progress func(DownloadProgress)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := validateWritePath(c.Path); err != nil {
 		return err
 	}

@@ -655,7 +655,7 @@ func TestOpenForExtraction_MetadataIgnored(t *testing.T) {
 
 	// Manually create a safetensors file with __metadata__
 	header := map[string]any{
-		"__metadata__": map[string]string{"format": "pt"},
+		"__metadata__": map[string]string{"format": "pt", "shape": "original shape", "data_offsets": "producer information"},
 		"weight": tensorInfo{
 			Dtype:       "F32",
 			Shape:       []int32{2},
@@ -681,5 +681,27 @@ func TestOpenForExtraction_MetadataIgnored(t *testing.T) {
 	// __metadata__ should be stripped
 	if ext.TensorCount() != 1 {
 		t.Errorf("TensorCount() = %d, want 1 (metadata should be stripped)", ext.TensorCount())
+	}
+}
+
+func TestMetadataCannotHideAnInvalidTensorShape(t *testing.T) {
+	for _, header := range []string{
+		`{"__metadata__":{"shape":"description"},"w":{"dtype":"U8","shape":"wrong","data_offsets":[0,1]}}`,
+		`{"w":{"dtype":"U8","shape":"wrong","data_offsets":[0,1]},"__metadata__":{"shape":"description"}}`,
+	} {
+		var file bytes.Buffer
+		if err := binary.Write(&file, binary.LittleEndian, uint64(len(header))); err != nil {
+			t.Fatal(err)
+		}
+		file.WriteString(header)
+		file.WriteByte(0)
+		path := filepath.Join(t.TempDir(), "test.safetensors")
+		if err := os.WriteFile(path, file.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if extractor, err := OpenForExtraction(path); err == nil {
+			extractor.Close()
+			t.Fatal("accepted invalid tensor shape")
+		}
 	}
 }

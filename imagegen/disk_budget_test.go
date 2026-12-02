@@ -23,4 +23,9 @@ func TestImageDiskBudgetAccountsRemainingBytesAndReserve(t *testing.T) {
 	require.Error(t, checkDiskSpace(path, math.MaxInt64, 1, probe))
 	require.Error(t, checkDiskSpace(path, 1, 1, func(string) (uint64, error) { return 0, errors.New("unavailable") }))
 	require.NoError(t, CheckDiskSpace(WithDiskReserve(context.Background(), 0), "missing", math.MaxInt64))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, reserve := range []int{0, 1} {
+		require.ErrorIs(t, CheckDiskSpace(WithDiskReserve(ctx, reserve), root, 0), context.Canceled)
+	}
 }

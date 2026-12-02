@@ -28,9 +28,13 @@ func TestImageQueuedRuntimePreflightDoesNotUnloadResidentText(t *testing.T) {
 }
 
 func TestImagePreparedRuntimeIsClosedWhenTransitionIsCancelled(t *testing.T) {
-	_, service, _, events, _ := newImageTestService(t)
+	_, service, _, events, runner := newImageTestService(t)
 	ctx, cancel := context.WithCancel(service.ctx)
-	cancel()
+	defer cancel()
+	service.newEngine = func(imagegen.Config) (imagegen.Runner, error) {
+		cancel()
+		return runner, nil
+	}
 	job := imageLifecycleJob(service, "cancelled-before-unload")
 	job.ctx = ctx
 	require.ErrorIs(t, service.generate(job), context.Canceled)
@@ -39,6 +43,20 @@ func TestImagePreparedRuntimeIsClosedWhenTransitionIsCancelled(t *testing.T) {
 	waiting := len(service.gate.writers)
 	service.gate.mu.Unlock()
 	require.Zero(t, waiting)
+}
+
+func TestImageCancelledBeforePreflightDoesNotPrepareRuntime(t *testing.T) {
+	_, service, _, events, _ := newImageTestService(t)
+	ctx, cancel := context.WithCancel(service.ctx)
+	cancel()
+	job := imageLifecycleJob(service, "cancelled-before-preflight")
+	job.ctx = ctx
+	service.newEngine = func(imagegen.Config) (imagegen.Runner, error) {
+		t.Fatal("prepared a runner for an already cancelled job")
+		return nil, nil
+	}
+	require.ErrorIs(t, service.generate(job), context.Canceled)
+	require.Empty(t, events.snapshot())
 }
 
 type imageRecoveryText struct {

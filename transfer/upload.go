@@ -45,6 +45,48 @@ type uploader struct {
 	makeParts func(int64) []uploadPart // controls how blobs are split for chunked upload
 }
 
+var (
+	errUploadUnauthorized   = errors.New("upload returned status 401 (unauthorized)")
+	errUploadTokenRefreshed = errors.New("retry part with renewed registry token")
+)
+
+// metadataRequest can replay a small request once after renewing a registry
+// token. Close the rejected response first, including on single-connection
+// transports. A storage service uses its own signed session URL.
+func (u *uploader) metadataRequest(ctx context.Context, method, address string, headers http.Header, body []byte) (*http.Response, error) {
+	base, err := url.Parse(u.baseURL)
+	if err != nil {
+		return nil, err
+	}
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(req.Header, headers)
+		req.Header.Set("User-Agent", u.userAgent)
+		local := sameOrigin(req.URL, base)
+		var prev string
+		if local {
+			prev = u.authToken()
+			if prev != "" {
+				req.Header.Set("Authorization", "Bearer "+prev)
+			}
+		}
+		resp, err := u.client.Do(req)
+		if err != nil || resp.StatusCode != http.StatusUnauthorized {
+			return resp, err
+		}
+		resp.Body.Close()
+		if attempt > 0 || !local || u.getToken == nil {
+			return nil, errUploadUnauthorized
+		}
+		if err := u.refreshToken(ctx, parseAuthChallenge(resp.Header.Get("WWW-Authenticate")), prev); err != nil {
+			return nil, fmt.Errorf("%w: %w", errUploadUnauthorized, err)
+		}
+	}
+}
+
 // authToken returns the current bearer token. Safe to call concurrently with
 // refreshToken.
 func (u *uploader) authToken() string {
@@ -220,13 +262,15 @@ func (u *uploader) upload(ctx context.Context, blob Blob) error {
 			return nil
 		}
 
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			logutil.Trace("blob upload cancelled", "digest", blob.Digest, "error", err)
+		if n != 0 {
+			u.progress.add(-n)
+		}
+		if errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			logutil.Trace("blob upload stopped", "digest", blob.Digest, "error", err)
 			return err
 		}
 
 		logutil.Trace("blob upload failed, retrying", "digest", blob.Digest, "attempt", attempt+1, "bytes", n, "error", err)
-		u.progress.add(-n)
 		lastErr = err
 	}
 	return fmt.Errorf("%w: %w", errMaxRetriesExceeded, lastErr)
@@ -267,27 +311,13 @@ func (u *uploader) uploadOnce(ctx context.Context, blob Blob) (int64, error) {
 }
 
 func (u *uploader) exists(ctx context.Context, blob Blob) (bool, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, fmt.Sprintf("%s/v2/%s/blobs/%s", u.baseURL, u.repository, blob.Digest), nil)
-	req.Header.Set("User-Agent", u.userAgent)
-	prev := u.authToken()
-	if prev != "" {
-		req.Header.Set("Authorization", "Bearer "+prev)
-	}
-
-	resp, err := u.client.Do(req)
+	address := fmt.Sprintf("%s/v2/%s/blobs/%s", u.baseURL, u.repository, blob.Digest)
+	resp, err := u.metadataRequest(ctx, http.MethodHead, address, nil, nil)
 	if err != nil {
 		return false, err
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-
-	if resp.StatusCode == http.StatusUnauthorized && u.getToken != nil {
-		ch := parseAuthChallenge(resp.Header.Get("WWW-Authenticate"))
-		if err := u.refreshToken(ctx, ch, prev); err != nil {
-			return false, err
-		}
-		return u.exists(ctx, blob)
-	}
 
 	return resp.StatusCode == http.StatusOK, nil
 }
@@ -315,10 +345,16 @@ type uploadEndpoint struct {
 // use. The server may return a direct-upload URL alongside the session URL;
 // the caller branches on whether one came back.
 func (u *uploader) initUpload(ctx context.Context, blob Blob) (uploadEndpoint, error) {
-	endpoint, _ := url.Parse(fmt.Sprintf("%s/v2/%s/blobs/uploads/", u.baseURL, u.repository))
+	endpoint, err := url.Parse(fmt.Sprintf("%s/v2/%s/blobs/uploads/", u.baseURL, u.repository))
+	if err != nil {
+		return uploadEndpoint{}, err
+	}
 	q := endpoint.Query()
 	q.Set("digest", blob.Digest)
 	endpoint.RawQuery = q.Encode()
+	headers := make(http.Header)
+	headers.Set("X-Redirect-Uploads", "2")
+	headers.Set("X-Content-Length", fmt.Sprint(blob.Size))
 
 	var lastErr error
 	for attempt := range maxInitRetries {
@@ -329,30 +365,16 @@ func (u *uploader) initUpload(ctx context.Context, blob Blob) (uploadEndpoint, e
 			logutil.Trace("retrying init upload", "digest", blob.Digest, "attempt", attempt+1, "error", lastErr)
 		}
 
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), nil)
-		req.Header.Set("User-Agent", u.userAgent)
-		req.Header.Set("X-Redirect-Uploads", "2")
-		req.Header.Set("X-Content-Length", fmt.Sprintf("%d", blob.Size))
-		prev := u.authToken()
-		if prev != "" {
-			req.Header.Set("Authorization", "Bearer "+prev)
-		}
-
-		resp, err := u.client.Do(req)
+		resp, err := u.metadataRequest(ctx, http.MethodPost, endpoint.String(), headers, nil)
 		if err != nil {
+			if errors.Is(err, errUploadUnauthorized) {
+				return uploadEndpoint{}, err
+			}
 			lastErr = err
 			continue
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-
-		if resp.StatusCode == http.StatusUnauthorized && u.getToken != nil {
-			ch := parseAuthChallenge(resp.Header.Get("WWW-Authenticate"))
-			if err := u.refreshToken(ctx, ch, prev); err != nil {
-				return uploadEndpoint{}, err
-			}
-			continue
-		}
 
 		if resp.StatusCode == http.StatusCreated {
 			// Server matched our ?digest= against existing storage —
@@ -374,11 +396,11 @@ func (u *uploader) initUpload(ctx context.Context, blob Blob) (uploadEndpoint, e
 			continue
 		}
 
-		sessionURL, _ := url.Parse(loc)
-		base, _ := url.Parse(u.baseURL)
-		if !sessionURL.IsAbs() {
-			sessionURL = base.ResolveReference(sessionURL)
+		sessionURL, err := endpoint.Parse(loc)
+		if err != nil {
+			return uploadEndpoint{}, fmt.Errorf("invalid upload location: %w", err)
 		}
+		base, _ := url.Parse(u.baseURL)
 		if err := ValidateRedirectScheme(sessionURL, u.baseURL); err != nil {
 			return uploadEndpoint{}, err
 		}
@@ -493,6 +515,8 @@ func (u *uploader) commit(ctx context.Context, sessionURL, digest string) error 
 // backoff on transport/server errors and once on auth challenge. op is used
 // as the error prefix.
 func (u *uploader) bodylessRegistryPUT(ctx context.Context, url string, op string) error {
+	headers := make(http.Header)
+	headers.Set("Content-Type", "application/octet-stream")
 	var lastErr error
 	for try := range maxRetries {
 		if try > 0 {
@@ -501,29 +525,16 @@ func (u *uploader) bodylessRegistryPUT(ctx context.Context, url string, op strin
 			}
 		}
 
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPut, url, nil)
-		req.ContentLength = 0
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("User-Agent", u.userAgent)
-		prev := u.authToken()
-		if prev != "" {
-			req.Header.Set("Authorization", "Bearer "+prev)
-		}
-
-		resp, err := u.client.Do(req)
+		resp, err := u.metadataRequest(ctx, http.MethodPut, url, headers, nil)
 		if err != nil {
+			if errors.Is(err, errUploadUnauthorized) {
+				return err
+			}
 			lastErr = err
 			continue
 		}
 
 		switch {
-		case resp.StatusCode == http.StatusUnauthorized && u.getToken != nil:
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			ch := parseAuthChallenge(resp.Header.Get("WWW-Authenticate"))
-			if err := u.refreshToken(ctx, ch, prev); err != nil {
-				return err
-			}
 		case resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK:
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
@@ -596,19 +607,23 @@ func (u *uploader) putChunked(ctx context.Context, uploadURL string, f *os.File,
 func (u *uploader) uploadOnePartWithRetry(ctx context.Context, sessionURL *url.URL, part *uploadPart, f *os.File) (*url.URL, []byte, error) {
 	const maxPartRetries = 3
 	var lastErr error
+	authRefreshed := false
 	for try := range maxPartRetries {
 		if try > 0 {
 			if err := backoff(ctx, try, 2*time.Second<<uint(try-1)); err != nil {
 				return nil, nil, err
 			}
 		}
-		next, partHash, n, err := u.uploadOnePart(ctx, sessionURL, part, f)
+		next, partHash, n, err := u.uploadOnePart(ctx, sessionURL, part, f, !authRefreshed)
 		if err == nil {
 			return next, partHash, nil
 		}
 		// Roll back this attempt's progress so retries don't double-count.
 		u.progress.add(-n)
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, errUploadTokenRefreshed) {
+			authRefreshed = true
+		}
+		if errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, nil, err
 		}
 		lastErr = err
@@ -620,7 +635,7 @@ func (u *uploader) uploadOnePartWithRetry(ctx context.Context, sessionURL *url.U
 // session URL, the part's MD5 sum, the bytes written, and any error. If the
 // server replies 307, the body is re-uploaded to the redirect URL via a
 // follow-up PUT; the next session URL still comes from the 307 response.
-func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part *uploadPart, f *os.File) (*url.URL, []byte, int64, error) {
+func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part *uploadPart, f *os.File, allowRefresh bool) (*url.URL, []byte, int64, error) {
 	// Hold the body slot across both the PATCH and any subsequent CDN PUT —
 	// both transfer body bytes and shouldn't double-count against the cap.
 	release, err := u.holdBody(ctx)
@@ -635,15 +650,23 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	pr := &progressReader{reader: br, tracker: u.progress}
 	body := io.TeeReader(pr, partHash)
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPatch, sessionURL.String(), body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, sessionURL.String(), body)
+	if err != nil {
+		return nil, nil, 0, err
+	}
 	req.ContentLength = part.size
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Content-Range", fmt.Sprintf("%d-%d", part.offset, part.offset+part.size-1))
 	req.Header.Set("X-Redirect-Uploads", "1")
 	req.Header.Set("User-Agent", u.userAgent)
-	prev := u.authToken()
-	if prev != "" {
-		req.Header.Set("Authorization", "Bearer "+prev)
+	base, _ := url.Parse(u.baseURL)
+	registry := sameOrigin(sessionURL, base)
+	var prev string
+	if registry {
+		prev = u.authToken()
+		if prev != "" {
+			req.Header.Set("Authorization", "Bearer "+prev)
+		}
 	}
 
 	resp, err := u.client.Do(req)
@@ -672,7 +695,6 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		if err := ValidateRedirectScheme(next, u.baseURL); err != nil {
 			return nil, nil, pr.bytes(), err
 		}
-		base, _ := url.Parse(u.baseURL)
 		if !sameOrigin(next, base) {
 			if err := ValidateRedirectTarget(ctx, next, u.baseURL, u.allowPrivate); err != nil {
 				return nil, nil, pr.bytes(), err
@@ -701,12 +723,15 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		}
 		return next, cdnSum, cdnN, nil
 
-	case resp.StatusCode == http.StatusUnauthorized && u.getToken != nil:
+	case resp.StatusCode == http.StatusUnauthorized:
+		if !registry || !allowRefresh || u.getToken == nil {
+			return nil, nil, pr.bytes(), errUploadUnauthorized
+		}
 		ch := parseAuthChallenge(resp.Header.Get("WWW-Authenticate"))
 		if err := u.refreshToken(ctx, ch, prev); err != nil {
-			return nil, nil, pr.bytes(), err
+			return nil, nil, pr.bytes(), fmt.Errorf("%w: %w", errUploadUnauthorized, err)
 		}
-		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: auth retry", part.n)
+		return nil, nil, pr.bytes(), errUploadTokenRefreshed
 
 	case resp.StatusCode >= http.StatusBadRequest:
 		body, _ := io.ReadAll(resp.Body)
@@ -792,27 +817,14 @@ func computePartsWithLimits(totalSize int64, nParts int, minPart, maxPart int64)
 }
 
 func (u *uploader) pushManifest(ctx context.Context, repo, ref string, manifest []byte, mediaType string) error {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("%s/v2/%s/manifests/%s", u.baseURL, repo, ref), bytes.NewReader(manifest))
-	req.Header.Set("Content-Type", mediaType)
-	req.Header.Set("User-Agent", u.userAgent)
-	prev := u.authToken()
-	if prev != "" {
-		req.Header.Set("Authorization", "Bearer "+prev)
-	}
-
-	resp, err := u.client.Do(req)
+	address := fmt.Sprintf("%s/v2/%s/manifests/%s", u.baseURL, repo, ref)
+	headers := make(http.Header)
+	headers.Set("Content-Type", mediaType)
+	resp, err := u.metadataRequest(ctx, http.MethodPut, address, headers, manifest)
 	if err != nil {
 		return err
 	}
 	defer func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
-
-	if resp.StatusCode == http.StatusUnauthorized && u.getToken != nil {
-		ch := parseAuthChallenge(resp.Header.Get("WWW-Authenticate"))
-		if err := u.refreshToken(ctx, ch, prev); err != nil {
-			return err
-		}
-		return u.pushManifest(ctx, repo, ref, manifest, mediaType)
-	}
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)

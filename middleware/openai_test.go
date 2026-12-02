@@ -20,6 +20,44 @@ import (
 	"github.com/ollama/ollama/openai"
 )
 
+func TestIndependentCompletionIDs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name         string
+		handler      gin.HandlerFunc
+		body, prefix string
+	}{
+		{"chat", ChatMiddleware(), `{"model":"local","messages":[{"role":"user","content":"hi"}]}`, "chatcmpl-"},
+		{"completion", CompletionsMiddleware(), `{"model":"local","prompt":"hi"}`, "cmpl-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			seen := map[string]bool{}
+			router.POST("/", tc.handler, func(c *gin.Context) {
+				var id string
+				switch w := c.Writer.(type) {
+				case *ChatWriter:
+					id = w.id
+				case *CompleteWriter:
+					id = w.id
+				}
+				if !strings.HasPrefix(id, tc.prefix) || seen[id] {
+					t.Fatalf("invalid or repeated completion ID %q after %d requests", id, len(seen))
+				}
+				seen[id] = true
+			})
+			for range 1000 {
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func testIntPtr(v int) *int {
 	return &v
 }

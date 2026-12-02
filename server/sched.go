@@ -409,35 +409,37 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				}
 			} else if maxRunners > 0 && loadedCount >= int(maxRunners) {
 				slog.Debug("max runners achieved, unloading one to make room", "runner_count", loadedCount)
-				runnerToExpire = s.findRunnerToUnload()
+				runnerToExpire = s.findRunnerToUnload(ctx, pending.ctx)
 			} else {
 				// Either no models are loaded or below envconfig.MaxRunners
 				// Get a refreshed GPU list
 				var gpus []ml.DeviceInfo
+				if pending.opts.NumGPU != 0 || maxRunners == 0 {
+					logutil.Trace("refreshing GPU list", "model", pending.model.ModelPath)
+					scanCtx, cancelScan := context.WithCancel(pending.ctx)
+					stop := context.AfterFunc(ctx, cancelScan)
+					gpus = s.getGpuFn(scanCtx, runnersSnapshot)
+					stop()
+					cancelScan()
+					if ctx.Err() != nil || pending.ctx.Err() != nil {
+						// Cancellation can yield partial discovery. Retry with the next
+						// live request before committing the automatic runner limit.
+						continue
+					}
+					if maxRunners == 0 {
+						maxRunners = uint(defaultModelsPerGPU * max(len(gpus), 1))
+						slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", maxRunners, "gpu_count", len(gpus))
+					}
+				}
 				if pending.opts.NumGPU == 0 {
 					gpus = []ml.DeviceInfo{}
-				} else {
-					logutil.Trace("refreshing GPU list", "model", pending.model.ModelPath)
-					gpus = s.getGpuFn(ctx, runnersSnapshot)
 				}
 				logutil.Trace("refreshing system information", "model", pending.model.ModelPath)
 				systemInfo := s.getSystemInfoFn()
-				if maxRunners <= 0 {
-					// No user specified MaxRunners, so figure out what automatic setting to use for the next load attempt
-					if pending.opts.NumGPU == 0 {
-						// Need to get actual GPU list to set the correct default max models
-						logutil.Trace("refreshing GPU list", "model", pending.model.ModelPath)
-						g := s.getGpuFn(ctx, runnersSnapshot)
-						maxRunners = uint(defaultModelsPerGPU * max(len(g), 1))
-					} else {
-						maxRunners = uint(defaultModelsPerGPU * max(len(gpus), 1))
-					}
-					slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", maxRunners, "gpu_count", len(gpus))
-				}
 
 				// Update free memory from currently loaded models
 				logutil.Trace("updating free space", "gpu_count", len(gpus), "model", pending.model.ModelPath)
-				s.updateFreeSpace(gpus)
+				s.updateFreeSpace(ctx, pending.ctx, gpus)
 				if ctx.Err() != nil || pending.ctx.Err() != nil {
 					s.discardPendingLoading(pending)
 					if ctx.Err() != nil {
@@ -481,7 +483,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					continue
 				}
 
-				runnerToExpire = s.findRunnerToUnload()
+				runnerToExpire = s.findRunnerToUnload(ctx, pending.ctx)
 			}
 
 			if runnerToExpire == nil {
@@ -1720,7 +1722,7 @@ func runnerUsesMmap(r *runnerRef) bool {
 	return *r.Options.UseMMap
 }
 
-func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
+func (s *Scheduler) updateFreeSpace(ctx, requestCtx context.Context, allGpus []ml.DeviceInfo) {
 	if len(allGpus) == 0 {
 		return
 	}
@@ -1732,7 +1734,15 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 	}
 	s.loadedMu.Unlock()
 	for _, r := range runners {
-		r.refMu.Lock()
+		if !r.refMu.lockContext(ctx, requestCtx) {
+			return
+		}
+		if r.unloaded {
+			// Registry snapshots outlive retirement. A closed runner can still
+			// report its last recorded allocation.
+			r.refMu.Unlock()
+			continue
+		}
 		if r.llama != nil {
 			for _, gpu := range allGpus {
 				predMap[gpu.DeviceID] += r.llama.VRAMByGPU(gpu.DeviceID)
@@ -1777,7 +1787,7 @@ type runnerRef struct {
 	llama        llm.LlamaServer
 	pid          int
 	loading      bool          // True only during initial load, then false forever
-	gpus         []ml.DeviceID // Recorded at time of provisioning
+	gpus         []ml.DeviceID // Immutable after provisioning, including through concurrent discovery and unload.
 	discreteGPUs bool          // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
 	runner       string
 	vramSize     uint64
@@ -1818,7 +1828,6 @@ func (runner *runnerRef) unload() {
 	runner.model.Store(nil)
 	runner.status.Store(nil)
 	runner.Options = nil
-	runner.gpus = nil
 	runner.contextShift = false
 }
 
@@ -1914,7 +1923,7 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 	}
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), s.waitForRecovery)
-	devices := slices.Clone(runner.gpus)
+	devices := runner.gpus
 
 	// Establish a baseline before we unload
 	gpusBefore := s.getGpuFn(ctx, runners)
@@ -2027,6 +2036,9 @@ func (runner *runnerRef) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo {
 }
 
 func (runner *runnerRef) GetActiveDeviceIDs() []ml.DeviceID {
+	if runner.model.Load() == nil {
+		return nil
+	}
 	return runner.gpus
 }
 
@@ -2147,7 +2159,7 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 }
 
 // findRunnerToUnload finds a runner to unload to make room for a new model
-func (s *Scheduler) findRunnerToUnload() *runnerRef {
+func (s *Scheduler) findRunnerToUnload(ctx, requestCtx context.Context) *runnerRef {
 	s.loadedMu.Lock()
 	runnerList := make([]*runnerRef, 0, len(s.loaded))
 	for _, r := range s.loaded {
@@ -2167,7 +2179,9 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 	names := make(map[*runnerRef]string, len(runnerList))
 	allKnown := true
 	for _, runner := range runnerList {
-		runner.refMu.Lock()
+		if !runner.refMu.lockContext(ctx, requestCtx) {
+			return nil
+		}
 		values[runner] = runnerEvictionValue(runner, now)
 		durations[runner] = runner.sessionDuration
 		names[runner] = runner.modelPath
@@ -2190,7 +2204,9 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 
 	// First try to find a runner that's already idle
 	for _, runner := range runnerList {
-		runner.refMu.Lock()
+		if !runner.refMu.lockContext(ctx, requestCtx) {
+			return nil
+		}
 		rc := runner.refCount
 		runner.refMu.Unlock()
 		if rc == 0 {

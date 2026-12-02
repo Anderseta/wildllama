@@ -9,10 +9,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1419,6 +1421,9 @@ func TestEnsureLocalCompatibilityMigrationRepairsDanglingV2Entry(t *testing.T) {
 	}
 	missing := filepath.Join("..", "..", "blobs", "sha256-"+strings.Repeat("0", 64))
 	if err := os.Symlink(missing, v2Path); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) { // ERROR_PRIVILEGE_NOT_HELD
+			t.Skipf("creating the dangling symlink requires Windows symlink privileges: %v", err)
+		}
 		t.Fatalf("symlink dangling v2 entry: %v", err)
 	}
 

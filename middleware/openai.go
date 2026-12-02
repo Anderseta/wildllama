@@ -3,12 +3,12 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
 	"net/http"
 	"slices"
 	"strings"
@@ -522,7 +522,7 @@ func CompletionsMiddleware() gin.HandlerFunc {
 		w := &CompleteWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("cmpl-%d", rand.Intn(999)),
+			id:            "cmpl-" + rand.Text(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -615,7 +615,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		w := &ChatWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("chatcmpl-%d", rand.Intn(999)),
+			id:            "chatcmpl-" + rand.Text(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -687,8 +687,6 @@ func (w *ResponsesWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 	// Non-streaming response
 	w.ResponseWriter.Header().Set("Content-Type", "application/json")
 	response := openai.ToResponse(w.model, w.responseID, w.itemID, chatResponse, w.request)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	return json.NewEncoder(w.ResponseWriter).Encode(response)
 }
 
@@ -854,9 +852,8 @@ func (w *WebSearchResponsesWriter) writeChatResponse(response api.ChatResponse, 
 			return size, nil
 		}
 
-		// Tool-bearing chunks never pass through Process: its normal tool path
-		// latches text off for the rest of the stream. Stream ordinary output,
-		// then emit client tools through the latch-free path.
+		// A native chunk can contain both public output and a server-side search.
+		// Forward text and client tools while keeping the search in this loop.
 		if response.Message.Content != "" || response.Message.Thinking != "" {
 			streamed := response
 			streamed.Message.ToolCalls = nil
@@ -1207,8 +1204,6 @@ func formatResponsesWebSearchResults(results []api.WebSearchResult) string {
 
 func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse, calls []openai.ResponsesWebSearchCall, usage api.Metrics) error {
 	response := openai.ToResponse(w.inner.model, w.inner.responseID, w.inner.itemID, final, w.req)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	response.Output = buildResponsesWebSearchOutput(response.Output, w.preSearchThinking, w.preSearchContent, calls, w.otherToolCalls)
 	if response.Usage != nil {
 		response.Usage.InputTokens = usage.PromptEvalCount
@@ -1399,8 +1394,9 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 
 		c.Request.Body = newConvertedRequestBody(b.Bytes())
 
-		responseID := fmt.Sprintf("resp_%d", rand.Intn(999999))
-		itemID := fmt.Sprintf("msg_%d", rand.Intn(999999))
+		suffix := rand.Text()
+		responseID := "resp_" + suffix
+		itemID := "msg_" + suffix
 
 		w := &ResponsesWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},

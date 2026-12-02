@@ -376,5 +376,5 @@ func verifyFile(ctx context.Context, path string, size int64, digest string, pro
 	if progress != nil {
 		progress(total)
 	}
-	return nil
+	return ctx.Err()
 }

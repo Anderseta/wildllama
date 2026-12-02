@@ -10,6 +10,96 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestResponsesMixedOutputPreservesOrder(t *testing.T) {
+	call := api.ToolCall{ID: "call_1", Function: api.ToolCallFunction{Name: "date", Arguments: testArgs(nil)}}
+	converter := NewResponsesStreamConverter("resp_test", "msg_first", "test", ResponsesRequest{})
+	var events []ResponsesStreamEvent
+	for _, frame := range []api.ChatResponse{
+		{Message: api.Message{Content: "One "}},
+		{Message: api.Message{Content: "moment.", ToolCalls: []api.ToolCall{call}}},
+		{Message: api.Message{Content: "Next."}},
+		{Message: api.Message{Thinking: "Check.", Content: "Ready."}, Done: true},
+	} {
+		events = append(events, converter.Process(frame)...)
+	}
+	want := []string{"One moment.", "date", "Next.", "Check.", "Ready."}
+	var closed []any
+	for _, event := range events {
+		data := event.Data.(map[string]any)
+		switch event.Event {
+		case "response.output_item.added":
+			if data["output_index"] != len(closed) {
+				t.Errorf("opened index %v while %d items were closed", data["output_index"], len(closed))
+			}
+		case "response.output_item.done":
+			if data["output_index"] != len(closed) {
+				t.Errorf("closed index %v, expected %d", data["output_index"], len(closed))
+			}
+			closed = append(closed, data["item"])
+		case "response.completed":
+			output := data["response"].(map[string]any)["output"]
+			if !reflect.DeepEqual(output, closed) {
+				t.Errorf("terminal output differs from closed items: %#v, %#v", output, closed)
+			}
+		}
+	}
+	var values []string
+	for _, item := range closed {
+		m := item.(map[string]any)
+		switch m["type"] {
+		case "message":
+			values = append(values, m["content"].([]map[string]any)[0]["text"].(string))
+		case "function_call":
+			values = append(values, m["name"].(string))
+		case "reasoning":
+			values = append(values, m["encrypted_content"].(string))
+		}
+	}
+	if !reflect.DeepEqual(values, want) {
+		t.Errorf("streamed items = %q, want %q", values, want)
+	}
+	res := ToResponse("test", "resp_test", "msg_first", api.ChatResponse{
+		Message: api.Message{Content: "One moment.", ToolCalls: []api.ToolCall{call}}, Done: true,
+	}, ResponsesRequest{})
+	if len(res.Output) != 2 || res.Output[0].Type != "message" || res.Output[0].Content[0].Text != want[0] || res.Output[1].Name != "date" {
+		t.Errorf("mixed JSON output = %#v", res.Output)
+	}
+}
+
+func TestResponsesLengthLimit(t *testing.T) {
+	partial := api.ChatResponse{
+		Message: api.Message{Role: "assistant", Content: "Partial"},
+		Done:    true, DoneReason: "length", Metrics: api.Metrics{EvalCount: 2},
+	}
+	res := ToResponse("test", "resp_len", "msg_len", partial, ResponsesRequest{})
+	if res.Status != "incomplete" || res.IncompleteDetails == nil || res.IncompleteDetails.Reason != "max_output_tokens" ||
+		res.CompletedAt != nil || res.Output[0].Status != "incomplete" || res.Usage.OutputTokens != 2 {
+		t.Errorf("JSON reported status=%s details=%v completed=%v item=%s", res.Status, res.IncompleteDetails, res.CompletedAt, res.Output[0].Status)
+	}
+	converter := NewResponsesStreamConverter("resp_len", "msg_len", "test", ResponsesRequest{})
+	started := time.Unix(1_700_000_000, 0)
+	converter.Process(api.ChatResponse{CreatedAt: started})
+	partial.CreatedAt = started.Add(time.Minute)
+	events := converter.Process(partial)
+	last := events[len(events)-1]
+	wire, err := json.Marshal(last.Data.(map[string]any)["response"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamed ResponsesResponse
+	if err := json.Unmarshal(wire, &streamed); err != nil {
+		t.Fatal(err)
+	}
+	if last.Event != "response.incomplete" || streamed.Status != "incomplete" || streamed.CreatedAt != started.Unix() || streamed.IncompleteDetails == nil ||
+		streamed.IncompleteDetails.Reason != "max_output_tokens" || streamed.CompletedAt != nil || len(streamed.Output) != 1 ||
+		streamed.Output[0].Status != "incomplete" || streamed.Output[0].Content[0].Text != "Partial" || streamed.Usage.OutputTokens != 2 {
+		t.Errorf("last event=%s status=%s details=%v output=%v", last.Event, streamed.Status, streamed.IncompleteDetails, streamed.Output)
+	}
+	if more := converter.Process(api.ChatResponse{Done: true}); len(more) != 0 {
+		t.Errorf("duplicate terminal: %#v", more)
+	}
+}
+
 func TestResponsesInputReplacement(t *testing.T) {
 	for _, tc := range []struct {
 		body string
@@ -3306,8 +3396,7 @@ func TestResponsesStreamConverter_FinishMessageItem(t *testing.T) {
 		}
 	}
 
-	// buildFinalOutput should include the completed message item
-	output := converter.buildFinalOutput()
+	output := converter.completedItems
 	if len(output) != 1 {
 		t.Fatalf("output count = %d, want 1", len(output))
 	}

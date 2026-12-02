@@ -23,7 +23,12 @@ func fakeSeriesExit(mode string, args map[string]string) {
 	if mode == "series-exit-handoff" {
 		total = 1000
 	}
-	if _, err := fmt.Fscan(os.Stdin, &first, &count, &group); err != nil || count != total-first || (first > 0 && group != 1) {
+	groupRecovery := mode == "series-exit-decode-group" || mode == "series-exit-ram-group"
+	if _, err := fmt.Fscan(os.Stdin, &first, &count, &group); err != nil || count != total-first || (!groupRecovery && first > 0 && group != 1) {
+		os.Exit(8)
+	}
+	if _, ok := os.LookupEnv("WILDIMAGE_SERIES_ITEMS"); ok {
+		// Native code selects the JSON prompt protocol by presence alone.
 		os.Exit(8)
 	}
 	if mode == "series-exit-no-progress" {
@@ -33,6 +38,16 @@ func fakeSeriesExit(mode string, args map[string]string) {
 		var seed int64
 		if _, err := fmt.Fscan(os.Stdin, &seed); err != nil || seed != 57+int64(i) {
 			os.Exit(8)
+		}
+		if i == 1 && group > 1 {
+			switch mode {
+			case "series-exit-ram-group":
+				os.Exit(RAMBudgetExitCode)
+			case "series-exit-decode-group":
+				fmt.Fprintln(os.Stderr, "decoding 9 latents")
+				fmt.Fprintln(os.Stderr, "loading VAE tensors")
+				os.Exit(GPUOutOfMemoryExitCode)
+			}
 		}
 		if mode == "series-exit-twice" && i == 1 {
 			os.Exit(int(code))
@@ -50,6 +65,51 @@ func fakeSeriesExit(mode string, args map[string]string) {
 			}
 			os.Exit(seriesReopenExitCode)
 		}
+	}
+}
+
+func TestSeriesBudgetRecoveryWithoutProgressObserver(t *testing.T) {
+	for _, mode := range []string{"series-exit-decode-group", "series-exit-ram-group"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			p := testProfile(t, dir)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := Config{RunnerPath: exe, WorkDir: filepath.Join(dir, "work"), OutputDir: filepath.Join(dir, "outputs"), ModelsDir: filepath.Join(dir, "models")}
+			engine, err := NewEngine(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+			trace := filepath.Join(dir, "attempts.jsonl")
+			t.Setenv("WILDIMAGE_FAKE_ATTEMPTS", trace)
+			t.Setenv("WILDIMAGE_FAKE_CHILD", mode)
+			count := 0
+			series := &ImageSeries{Publish: func(i int, result Result) error {
+				if i != count || result.Seed != int64(i+57) {
+					return fmt.Errorf("unexpected output %d, seed %d", i, result.Seed)
+				}
+				count++
+				return nil
+			}}
+			for i := range 10 {
+				series.Outputs = append(series.Outputs, SeriesOutput{fmt.Sprintf("out%d.png", i), int64(57 + i)})
+			}
+			cpu := mode == "series-exit-ram-group"
+			_, err = engine.Run(t.Context(), p, Request{Prompt: "literal --prompt ; &", Seed: 57,
+				OutputPath: filepath.Join(cfg.OutputDir, "out0.png"), Series: series, CPUOnly: cpu}, nil)
+			attempts := imageAttempts(t, trace)
+			if err != nil || count != 10 || len(attempts) != 4 {
+				t.Fatalf("outputs %d, attempts %d: %v", count, len(attempts), err)
+			}
+			for _, args := range attempts[1:] {
+				if !reflect.DeepEqual(args, attempts[0]) {
+					t.Fatal("retry changed the backend, budget or sampling settings")
+				}
+			}
+		})
 	}
 }
 

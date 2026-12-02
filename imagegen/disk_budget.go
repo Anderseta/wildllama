@@ -26,9 +26,12 @@ func WithDiskReserve(ctx context.Context, mib int) context.Context {
 // destination. It reserves space for known remaining bytes plus free headroom;
 // it is a preflight, not a filesystem quota against other applications.
 func CheckDiskSpace(ctx context.Context, path string, incoming int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	mib, _ := ctx.Value(diskReserveKey{}).(int)
 	if mib <= 0 {
-		return ctx.Err()
+		return nil
 	}
 	return checkDiskSpace(path, incoming, int64(mib)<<20, availableDiskSpace)
 }

@@ -640,7 +640,7 @@ func TestUploadPatchContinuationRejectsPrivateHost(t *testing.T) {
 		progress: newProgressTracker(4, nil), token: "secret",
 	}
 	defer u.client.CloseIdleConnections()
-	_, _, _, err = u.uploadOnePart(t.Context(), session, &uploadPart{size: 4}, f)
+	_, _, _, err = u.uploadOnePart(t.Context(), session, &uploadPart{size: 4}, f, true)
 	if !errors.Is(err, errRedirectNotAllowed) {
 		t.Fatalf("private continuation allowed: %v", err)
 	}

@@ -6,7 +6,64 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/ml"
+	"github.com/stretchr/testify/require"
 )
+
+func TestFreeSpaceIgnoresRunnerRetiredAfterSnapshot(t *testing.T) {
+	dev := ml.DeviceID{Library: "CUDA", ID: "1"}
+	gpus := []ml.DeviceInfo{{DeviceID: dev, TotalMemory: 1000, FreeMemory: 950}}
+	s, runner := idleFixture(t, 0)
+	runner.llama = &mockLlm{vramByGPU: map[ml.DeviceID]uint64{dev: 800}}
+	runner.refMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.updateFreeSpace(t.Context(), t.Context(), gpus)
+	}()
+	func() {
+		defer runner.refMu.Unlock()
+		// The calculation has copied the registry but cannot read the runner yet.
+		require.Eventually(t, func() bool {
+			runner.refMu.waitMu.Lock()
+			defer runner.refMu.waitMu.Unlock()
+			return runner.refMu.waitCh != nil
+		}, time.Second, time.Millisecond)
+		s.loadedMu.Lock()
+		runner.unload()
+		delete(s.loaded, runner.modelKey)
+		s.loadedMu.Unlock()
+	}()
+	<-done
+	require.Equal(t, uint64(950), gpus[0].FreeMemory)
+}
+
+func TestDiscoveryDeviceIDsDuringUnload(t *testing.T) {
+	dev := ml.DeviceID{Library: "CUDA", ID: "1"}
+	runner := &runnerRef{gpus: []ml.DeviceID{dev}}
+	runner.model.Store(&Model{ModelPath: "resident"})
+	if ids := runner.GetActiveDeviceIDs(); len(ids) != 1 || ids[0] != dev {
+		t.Fatalf("resident devices = %v", ids)
+	}
+	// Discovery retains a snapshot of runner pointers past registry unlock.
+	// It also calls this accessor inside the unload path while refMu is held.
+	start, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		<-start
+		ids := runner.GetActiveDeviceIDs()
+		if len(ids) > 0 && ids[0] != dev {
+			t.Errorf("invalid device snapshot: %v", ids)
+		}
+		close(done)
+	}()
+	runner.refMu.Lock()
+	close(start)
+	runner.unload()
+	runner.refMu.Unlock()
+	<-done
+	if ids := runner.GetActiveDeviceIDs(); len(ids) != 0 {
+		t.Fatalf("retired runner still advertises devices: %v", ids)
+	}
+}
 
 func TestGPUFreeMemoryForDevices(t *testing.T) {
 	a := ml.DeviceID{Library: "CUDA", ID: "0"}

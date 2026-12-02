@@ -921,7 +921,7 @@ func TestSchedUpdateFreeSpace(t *testing.T) {
 	s.loaded["b"] = r2
 	s.loadedMu.Unlock()
 
-	s.updateFreeSpace(gpus)
+	s.updateFreeSpace(ctx, ctx, gpus)
 	require.Equal(t, uint64(1000-50-125), gpus[0].FreeMemory)
 	require.Equal(t, uint64(2000-50-75), gpus[1].FreeMemory)
 }
@@ -940,10 +940,10 @@ func TestSchedFindRunnerToUnload(t *testing.T) {
 	s.loaded["b"] = r2
 	s.loadedMu.Unlock()
 
-	resp := s.findRunnerToUnload()
+	resp := s.findRunnerToUnload(ctx, ctx)
 	require.Equal(t, r2, resp)
 	r2.refCount = 1
-	resp = s.findRunnerToUnload()
+	resp = s.findRunnerToUnload(ctx, ctx)
 	require.Equal(t, r1, resp)
 }
 
@@ -2239,7 +2239,7 @@ func TestSchedLlamaServerEvictsExistingOnPending(t *testing.T) {
 	require.True(t, hasLoadedRunner(s))
 
 	// The findRunnerToUnload should find and return the llama-server runner
-	runner := s.findRunnerToUnload()
+	runner := s.findRunnerToUnload(ctx, ctx)
 	require.NotNil(t, runner)
 }
 
@@ -2357,7 +2357,7 @@ func TestRunnerCanBeEvicted(t *testing.T) {
 	require.Len(t, s.loaded, 1)
 	s.loadedMu.Unlock()
 
-	runner := s.findRunnerToUnload()
+	runner := s.findRunnerToUnload(ctx, ctx)
 	require.NotNil(t, runner)
 	require.Equal(t, "/fake/model", runner.modelPath)
 }
@@ -2406,7 +2406,7 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 			FreeMemory:  24 * format.GigaByte,
 		},
 	}
-	s.updateFreeSpace(gpus)
+	s.updateFreeSpace(ctx, ctx, gpus)
 
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)

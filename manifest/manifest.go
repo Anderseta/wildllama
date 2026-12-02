@@ -1393,19 +1393,8 @@ func tempManifestPath(dir string) (string, error) {
 }
 
 func replaceManifestPath(tempName, dst string) error {
-	if err := os.Rename(tempName, dst); err == nil {
-		return nil
-	} else if runtime.GOOS != "windows" {
-		return err
-	}
-
-	// Windows does not replace an existing destination with Rename. The store
-	// mutex keeps this path safe within a process; callers still prepare the new
-	// ref before the old one is removed.
-	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-
+	// Go requests replacement on Windows too. Unlinking dst after a failed
+	// rename can lose the last usable manifest if the staged file is unavailable.
 	return os.Rename(tempName, dst)
 }
 

@@ -128,6 +128,38 @@ func TestSchedulerCancelledLoaderCleanupPreservesOtherModel(t *testing.T) {
 	require.False(t, loader.closeCalled.Load())
 }
 
+func TestSchedulerCancellationDuringPlacement(t *testing.T) {
+	for _, phase := range []string{"memory accounting", "eviction selection"} {
+		t.Run(phase, func(t *testing.T) {
+			s, runner := idleFixture(t, 0)
+			runner.refMu.Lock() // an unrelated runner is still loading
+			defer runner.refMu.Unlock()
+			requestCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if phase == "memory accounting" {
+					s.updateFreeSpace(t.Context(), requestCtx, []ml.DeviceInfo{{}})
+				} else if got := s.findRunnerToUnload(t.Context(), requestCtx); got != nil {
+					t.Errorf("cancelled placement selected a runner")
+				}
+			}()
+			require.Eventually(t, func() bool {
+				runner.refMu.waitMu.Lock()
+				defer runner.refMu.waitMu.Unlock()
+				return runner.refMu.waitCh != nil
+			}, time.Second, time.Millisecond)
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("cancelled placement still blocked on a loading runner")
+			}
+		})
+	}
+}
+
 func TestSchedulerCancellationDuringDiscoveryDoesNotStartLoading(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "2")
@@ -137,10 +169,10 @@ func TestSchedulerCancellationDuringDiscoveryDoesNotStartLoading(t *testing.T) {
 	defer cancelRequest()
 	s := InitScheduler(ctx)
 	s.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{} }
-	discovered, release := make(chan struct{}), make(chan struct{})
-	s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+	discovered := make(chan struct{})
+	s.getGpuFn = func(scanCtx context.Context, _ []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
 		close(discovered)
-		<-release
+		<-scanCtx.Done()
 		return nil
 	}
 	loads := make(chan struct{}, 1)
@@ -158,7 +190,6 @@ func TestSchedulerCancellationDuringDiscoveryDoesNotStartLoading(t *testing.T) {
 		t.Fatal("discovery did not start")
 	}
 	cancelRequest()
-	close(release)
 	// A marker request passes the loop only after the cancelled request was skipped.
 	s.pendingReqCh <- &LlmRequest{ctx: ctx, model: &Model{ModelPath: "marker-B"}, opts: api.Options{Runner: api.Runner{NumGPU: 0}}}
 	select {

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
 	"strings"
 	"time"
 
@@ -1318,9 +1317,22 @@ func derefFloat64(p *float64, def float64) float64 {
 	return def
 }
 
+func responsesTerminalStatus(doneReason string) (string, *ResponsesIncompleteDetails) {
+	if doneReason == "length" {
+		return "incomplete", &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
+	}
+	return "completed", nil
+}
+
 // ToResponse converts an api.ChatResponse to a Responses API response.
 // The request is used to echo back request parameters in the response.
 func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse, request ResponsesRequest) ResponsesResponse {
+	status, incomplete := responsesTerminalStatus(chatResponse.DoneReason)
+	var completedAt *int64
+	if incomplete == nil {
+		now := time.Now().Unix()
+		completedAt = &now
+	}
 	var output []ResponsesOutputItem
 
 	// Add reasoning item if thinking is present
@@ -1335,6 +1347,28 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 				},
 			},
 			EncryptedContent: chatResponse.Message.Thinking, // Plain text for now
+		})
+	}
+
+	if chatResponse.Message.Content != "" || len(chatResponse.Message.ToolCalls) == 0 {
+		messageStatus := status
+		if len(chatResponse.Message.ToolCalls) > 0 {
+			// The text accompanying a complete tool call precedes that call.
+			messageStatus = "completed"
+		}
+		output = append(output, ResponsesOutputItem{
+			ID:     itemID,
+			Type:   "message",
+			Status: messageStatus,
+			Role:   "assistant",
+			Content: []ResponsesOutputContent{
+				{
+					Type:        "output_text",
+					Text:        chatResponse.Message.Content,
+					Annotations: []any{},
+					Logprobs:    []any{},
+				},
+			},
 		})
 	}
 
@@ -1364,21 +1398,6 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 				Arguments: tc.Function.Arguments,
 			})
 		}
-	} else {
-		output = append(output, ResponsesOutputItem{
-			ID:     itemID,
-			Type:   "message",
-			Status: "completed",
-			Role:   "assistant",
-			Content: []ResponsesOutputContent{
-				{
-					Type:        "output_text",
-					Text:        chatResponse.Message.Content,
-					Annotations: []any{},
-					Logprobs:    []any{},
-				},
-			},
-		})
 	}
 
 	var instructions *string
@@ -1420,9 +1439,9 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 		ID:                 responseID,
 		Object:             "response",
 		CreatedAt:          chatResponse.CreatedAt.Unix(),
-		CompletedAt:        nil, // Set by middleware when writing final response
-		Status:             "completed",
-		IncompleteDetails:  nil, // Only populated if response incomplete
+		CompletedAt:        completedAt,
+		Status:             status,
+		IncompleteDetails:  incomplete,
 		Model:              model,
 		PreviousResponseID: nil, // Not supported
 		Instructions:       instructions,
@@ -1485,10 +1504,10 @@ type ResponsesStreamConverter struct {
 
 	// State tracking (mutated across Process calls)
 	firstWrite      bool
+	createdAt       int64
 	outputIndex     int
 	contentIndex    int
 	contentStarted  bool
-	toolCallsSent   bool
 	accumulatedText strings.Builder
 	sequenceNumber  int
 	terminated      bool
@@ -1498,7 +1517,7 @@ type ResponsesStreamConverter struct {
 	reasoningItemID     string
 	reasoningStarted    bool
 
-	// Items completed before the final message, in streamed output-index order.
+	// Closed items in streamed output-index order.
 	completedItems []any
 
 	// A server-side search reserves its output index before execution finishes.
@@ -1520,11 +1539,12 @@ func (c *ResponsesStreamConverter) newEvent(eventType string, data map[string]an
 // NewResponsesStreamConverter creates a new converter with the given configuration.
 func NewResponsesStreamConverter(responseID, itemID, model string, request ResponsesRequest) *ResponsesStreamConverter {
 	return &ResponsesStreamConverter{
-		responseID: responseID,
-		itemID:     itemID,
-		model:      model,
-		request:    request,
-		firstWrite: true,
+		responseID:     responseID,
+		itemID:         itemID,
+		model:          model,
+		request:        request,
+		firstWrite:     true,
+		completedItems: []any{},
 	}
 }
 
@@ -1537,30 +1557,26 @@ func (c *ResponsesStreamConverter) Process(r api.ChatResponse) []ResponsesStream
 	}
 	var events []ResponsesStreamEvent
 
-	hasToolCalls := len(r.Message.ToolCalls) > 0
-	hasThinking := r.Message.Thinking != ""
-
 	// First chunk - emit initial events
 	if c.firstWrite {
 		c.firstWrite = false
+		if r.CreatedAt.IsZero() {
+			c.createdAt = time.Now().Unix()
+		} else {
+			c.createdAt = r.CreatedAt.Unix()
+		}
 		events = append(events, c.createResponseCreatedEvent())
 		events = append(events, c.createResponseInProgressEvent())
 	}
 
-	// Handle reasoning/thinking (before other content)
-	if hasThinking {
+	if r.Message.Thinking != "" {
 		events = append(events, c.processThinking(r.Message.Thinking)...)
 	}
-
-	// Handle tool calls
-	if hasToolCalls {
-		events = append(events, c.processToolCalls(r.Message.ToolCalls)...)
-		c.toolCallsSent = true
-	}
-
-	// Handle text content (only if no tool calls)
-	if !hasToolCalls && !c.toolCallsSent && r.Message.Content != "" {
+	if r.Message.Content != "" {
 		events = append(events, c.processTextContent(r.Message.Content)...)
+	}
+	if len(r.Message.ToolCalls) > 0 {
+		events = append(events, c.EmitFunctionCallItems(r.Message.ToolCalls)...)
 	}
 
 	// Done - emit closing events
@@ -1634,7 +1650,7 @@ func (c *ResponsesStreamConverter) buildResponseObject(status string, output []a
 	return map[string]any{
 		"id":                   c.responseID,
 		"object":               "response",
-		"created_at":           time.Now().Unix(),
+		"created_at":           c.createdAt,
 		"completed_at":         nil,
 		"status":               status,
 		"incomplete_details":   nil,
@@ -1683,8 +1699,9 @@ func (c *ResponsesStreamConverter) processThinking(thinking string) []ResponsesS
 
 	// Start reasoning item if not started
 	if !c.reasoningStarted {
+		events = c.FinishMessageItem()
 		c.reasoningStarted = true
-		c.reasoningItemID = fmt.Sprintf("rs_%d", rand.Intn(999999))
+		c.reasoningItemID = fmt.Sprintf("rs_%s_%d", c.responseID, c.outputIndex)
 
 		events = append(events, c.newEvent("response.output_item.added", map[string]any{
 			"output_index": c.outputIndex,
@@ -1750,7 +1767,8 @@ func (c *ResponsesStreamConverter) finishReasoning() []ResponsesStreamEvent {
 	return events
 }
 
-func (c *ResponsesStreamConverter) processToolCalls(toolCalls []api.ToolCall) []ResponsesStreamEvent {
+// EmitFunctionCallItems closes any active item and emits client tool calls in order.
+func (c *ResponsesStreamConverter) EmitFunctionCallItems(toolCalls []api.ToolCall) []ResponsesStreamEvent {
 	events := c.finishReasoning()
 	// A preceding text item must close before a tool uses the next output index.
 	events = append(events, c.FinishMessageItem()...)
@@ -1767,7 +1785,7 @@ func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCa
 	for i, tc := range converted {
 		outputIndex := c.outputIndex + i
 		if tc.Function.Name == "tool_search" && HasToolSearchTool(c.request.Tools) {
-			itemID := fmt.Sprintf("tsc_%d_%d", rand.Intn(999999), i)
+			itemID := fmt.Sprintf("tsc_%s_%d", c.responseID, outputIndex)
 			arguments := toolSearchArguments(tc.Function.Arguments)
 			item := map[string]any{
 				"id":        itemID,
@@ -1797,7 +1815,7 @@ func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCa
 			)
 			continue
 		}
-		fcItemID := fmt.Sprintf("fc_%d_%d", rand.Intn(999999), i)
+		fcItemID := fmt.Sprintf("fc_%s_%d", c.responseID, outputIndex)
 		namespace, name := responsesToolCallName(availableTools, tc.Function.Name)
 
 		toolCallItem := map[string]any{
@@ -1911,7 +1929,7 @@ func (c *ResponsesStreamConverter) ResponseFailed(details map[string]any) []Resp
 		}))
 		c.webSearchCall = nil
 	}
-	output := c.buildFinalOutput()
+	output := c.completedItems
 	response := c.buildResponseObject("failed", output, nil)
 	for key, value := range details {
 		response[key] = value
@@ -1992,13 +2010,6 @@ func (c *ResponsesStreamConverter) finishMessageItem(status string) []ResponsesS
 	}
 }
 
-// EmitFunctionCallItems emits client-provided tool calls from the web-search
-// wrapper, closing any open reasoning item first. It does not set toolCallsSent,
-// so subsequent text content can still be processed.
-func (c *ResponsesStreamConverter) EmitFunctionCallItems(toolCalls []api.ToolCall) []ResponsesStreamEvent {
-	return append(c.finishReasoning(), c.emitFunctionCallEvents(toolCalls)...)
-}
-
 func (c *ResponsesStreamConverter) processTextContent(content string) []ResponsesStreamEvent {
 	var events []ResponsesStreamEvent
 
@@ -2050,76 +2061,15 @@ func (c *ResponsesStreamConverter) processTextContent(content string) []Response
 	return events
 }
 
-func (c *ResponsesStreamConverter) buildFinalOutput() []any {
-	output := append([]any{}, c.completedItems...)
-	if c.contentStarted {
-		// Add message item if we had text content
-		output = append(output, map[string]any{
-			"id":     c.itemID,
-			"type":   "message",
-			"status": "completed",
-			"role":   "assistant",
-			"content": []map[string]any{{
-				"type":        "output_text",
-				"text":        c.accumulatedText.String(),
-				"annotations": []any{},
-				"logprobs":    []any{},
-			}},
-		})
-	}
-
-	return output
-}
-
 func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []ResponsesStreamEvent {
 	var events []ResponsesStreamEvent
 
 	// Finish reasoning if not done
 	events = append(events, c.finishReasoning()...)
 
-	// Emit text completion events if we had text content
-	if !c.toolCallsSent && c.contentStarted {
-		// response.output_text.done
-		events = append(events, c.newEvent("response.output_text.done", map[string]any{
-			"item_id":       c.itemID,
-			"output_index":  c.outputIndex,
-			"content_index": 0,
-			"text":          c.accumulatedText.String(),
-			"logprobs":      []any{},
-		}))
+	status, incomplete := responsesTerminalStatus(r.DoneReason)
+	events = append(events, c.finishMessageItem(status)...)
 
-		// response.content_part.done
-		events = append(events, c.newEvent("response.content_part.done", map[string]any{
-			"item_id":       c.itemID,
-			"output_index":  c.outputIndex,
-			"content_index": 0,
-			"part": map[string]any{
-				"type":        "output_text",
-				"text":        c.accumulatedText.String(),
-				"annotations": []any{},
-				"logprobs":    []any{},
-			},
-		}))
-
-		// response.output_item.done
-		events = append(events, c.newEvent("response.output_item.done", map[string]any{
-			"output_index": c.outputIndex,
-			"item": map[string]any{
-				"id":     c.itemID,
-				"type":   "message",
-				"status": "completed",
-				"role":   "assistant",
-				"content": []map[string]any{{
-					"type":        "output_text",
-					"text":        c.accumulatedText.String(),
-					"annotations": []any{},
-					"logprobs":    []any{},
-				}},
-			},
-		}))
-	}
-
-	// response.completed
 	usage := map[string]any{
 		"input_tokens":  r.PromptEvalCount,
 		"output_tokens": r.EvalCount,
@@ -2131,9 +2081,13 @@ func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []Respo
 			"reasoning_tokens": 0,
 		},
 	}
-	response := c.buildResponseObject("completed", c.buildFinalOutput(), usage)
-	response["completed_at"] = time.Now().Unix()
-	events = append(events, c.newEvent("response.completed", map[string]any{
+	response := c.buildResponseObject(status, c.completedItems, usage)
+	if incomplete != nil {
+		response["incomplete_details"] = incomplete
+	} else {
+		response["completed_at"] = time.Now().Unix()
+	}
+	events = append(events, c.newEvent("response."+status, map[string]any{
 		"response": response,
 	}))
 

@@ -825,13 +825,17 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			err = errors.Join(errors.New(reason), err)
 			break
 		}
+		if s := r.seriesRun; s != nil && (exit.ExitCode() == RAMBudgetExitCode || exit.ExitCode() == GPUOutOfMemoryExitCode && log.counterPhase == "decoding") {
+			// Reduce resident latents on the current backend before changing placement.
+			// The decoder phase survives tensor-load messages and requires no UI listener.
+			if remaining := min(s.group, len(s.plan.Outputs)-s.next); remaining > 1 {
+				s.group = remaining / 2
+				log.emit(Progress{Phase: "preparing", Message: "Reduzindo o grupo de imagens para respeitar a memória disponível."}, true)
+				continue
+			}
+		}
 		if mode == imageRAMCPU {
 			break
-		}
-		if s := r.seriesRun; s != nil && min(s.group, len(s.plan.Outputs)-s.next) > 1 && (exit.ExitCode() == RAMBudgetExitCode || exit.ExitCode() == GPUOutOfMemoryExitCode && log.lastPhase == "decoding") {
-			s.group = max(1, min(s.group, len(s.plan.Outputs)-s.next)/2)
-			log.emit(Progress{Phase: "preparing", Message: "Reduzindo o grupo de imagens para respeitar a memória disponível."}, true)
-			continue
 		}
 		retryCUDA := allowCUDARetry && !eagerCUDA && cudaload.IsSharedObjectInitFailure(log.tail())
 		retryMemory := p.OffloadToCPU && exit.ExitCode() == GPUOutOfMemoryExitCode
@@ -1309,7 +1313,7 @@ func isolatedEnvironment(config Config, jobDir string) []string {
 	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("WILDIMAGE_CUDA_WAIT")) == "" {
 		overrides["WILDIMAGE_CUDA_WAIT"] = "blocking"
 	}
-	for _, key := range []string{"WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
+	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
 		overrides[key] = ""
 	}
 	// Filter the inherited environment once. Only keys need case folding;

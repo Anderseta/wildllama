@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/buger/jsonparser"
 )
 
 const maxSafetensorsHeaderSize = 100 << 20
@@ -278,7 +280,22 @@ func OpenForExtraction(path string) (*TensorExtractor, error) {
 	}
 
 	var header map[string]tensorInfo
-	if err := json.Unmarshal(headerBytes, &header); err != nil {
+	err = json.Unmarshal(headerBytes, &header)
+	if typeErr, ok := err.(*json.UnmarshalTypeError); ok {
+		// __metadata__ is a string dictionary. Its keys can legally be called
+		// "shape" or "data_offsets". Only retry if the type error came from
+		// that dictionary; real tensor descriptors must still decode strictly.
+		value, kind, end, lookupErr := jsonparser.Get(headerBytes, "__metadata__")
+		if lookupErr == nil && kind == jsonparser.Object && typeErr.Offset > int64(end-len(value)) && typeErr.Offset <= int64(end) {
+			// The header buffer belongs to this reader. Leave an empty object
+			// in place so even a large header needs no second byte buffer.
+			for i := 1; i < len(value)-1; i++ {
+				value[i] = ' '
+			}
+			err = json.Unmarshal(headerBytes, &header)
+		}
+	}
+	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("failed to parse header: %w", err)
 	}

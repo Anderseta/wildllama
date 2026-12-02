@@ -736,6 +736,9 @@ func ToMessagesResponse(id string, r api.ChatResponse) MessagesResponse {
 
 // mapStopReason converts Ollama done_reason to Anthropic stop_reason
 func mapStopReason(reason string, hasToolCalls bool) string {
+	if reason == "length" {
+		return "max_tokens"
+	}
 	if hasToolCalls {
 		return "tool_use"
 	}
@@ -743,8 +746,6 @@ func mapStopReason(reason string, hasToolCalls bool) string {
 	switch reason {
 	case "stop":
 		return "end_turn"
-	case "length":
-		return "max_tokens"
 	default:
 		if reason != "" {
 			return "stop_sequence"

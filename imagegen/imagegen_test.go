@@ -26,6 +26,7 @@ func TestImageRunnerEnvironmentIsolation(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("Hf_HuB_CaChE", "replaced")
 	t.Setenv("WildLLAMA_WAN_Attention", "cleared")
+	t.Setenv("WILDIMAGE_SERIES_ITEMS", "1")
 	t.Setenv("WILDLLAMA_WAN_ATTENTION_EXTRA", "Retain=Mixed/Case")
 	env := isolatedEnvironment(Config{RunnerPath: filepath.Join(dir, "sd-cli"), WorkDir: dir}, dir)
 	found := 0
@@ -37,8 +38,8 @@ func TestImageRunnerEnvironmentIsolation(t *testing.T) {
 			if key != "HF_HUB_CACHE" || value != filepath.Join(dir, "hf/hub") {
 				t.Fatalf("wrong isolated cache %q", entry)
 			}
-		case strings.EqualFold(key, "WILDLLAMA_WAN_ATTENTION"):
-			t.Fatal("inherited attention override")
+		case strings.EqualFold(key, "WILDLLAMA_WAN_ATTENTION"), strings.EqualFold(key, "WILDIMAGE_SERIES_ITEMS"):
+			t.Fatalf("inherited job override %s", key)
 		}
 	}
 	if found != 1 || !slices.Contains(env, "WILDLLAMA_WAN_ATTENTION_EXTRA=Retain=Mixed/Case") {
@@ -423,6 +424,31 @@ func TestDownloadCancelKeepsPartial(t *testing.T) {
 	}
 	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("canceled download published")
+	}
+}
+func TestCanceledVerificationResumesWithoutDownloadingAgain(t *testing.T) {
+	data := modelBytes()
+	target := filepath.Join(t.TempDir(), "w.gguf")
+	c := InstalledComponent{Path: target, Component: Component{Size: int64(len(data)), SHA256: digest(data)}}
+	putModel(t, target+".part", data)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := downloadComponent(ctx, http.DefaultClient, "", c, func(p DownloadProgress) {
+		if p.Phase == "verifying" && p.Completed == c.Size {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled verification returned %v", err)
+	}
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected published component: %v", err)
+	}
+	if err := downloadComponent(t.Context(), http.DefaultClient, "", c, nil); err != nil {
+		t.Fatalf("resume from complete local partial: %v", err)
+	}
+	if err := downloadComponent(ctx, http.DefaultClient, "", c, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled verification with receipt returned %v", err)
 	}
 }
 func TestImportAndReadOnlyStatus(t *testing.T) {

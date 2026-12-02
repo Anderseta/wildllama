@@ -60,31 +60,7 @@ func NewLayer(r io.Reader, mediatype string) (Layer, error) {
 	}
 
 	digest := fmt.Sprintf("sha256:%x", sha256sum.Sum(nil))
-	blob, err := BlobsPath(digest)
-	if err != nil {
-		return Layer{}, err
-	}
-
-	status := "using existing layer"
-	if _, err := os.Stat(blob); err != nil {
-		status = "creating new layer"
-		if err := os.Rename(temp.Name(), blob); err != nil {
-			return Layer{}, err
-		}
-		if err := os.Chmod(blob, 0o644); err != nil {
-			return Layer{}, err
-		}
-	}
-	if err := touchLayer(blob); err != nil {
-		return Layer{}, err
-	}
-
-	return Layer{
-		MediaType: mediatype,
-		Digest:    digest,
-		Size:      n,
-		Status:    fmt.Sprintf("%s %s", status, digest),
-	}, nil
+	return publishLayer(temp.Name(), mediatype, digest, n)
 }
 
 func NewLayerFromFile(path, mediatype string) (Layer, error) {
@@ -104,13 +80,23 @@ func NewLayerFromFile(path, mediatype string) (Layer, error) {
 	}
 
 	digest := fmt.Sprintf("sha256:%x", sha256sum.Sum(nil))
+	return publishLayer(path, mediatype, digest, n)
+}
+
+func publishLayer(path, mediatype, digest string, size int64) (Layer, error) {
 	blob, err := BlobsPath(digest)
 	if err != nil {
 		return Layer{}, err
 	}
 
 	status := "using existing layer"
-	if _, err := os.Stat(blob); err != nil {
+	fi, err := os.Stat(blob)
+	switch {
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return Layer{}, err
+	case err == nil && !fi.Mode().IsRegular():
+		return Layer{}, fmt.Errorf("layer %s is not a regular file", digest)
+	case err != nil || fi.Size() != size:
 		status = "creating new layer"
 		if err := os.Rename(path, blob); err != nil {
 			return Layer{}, err
@@ -126,7 +112,7 @@ func NewLayerFromFile(path, mediatype string) (Layer, error) {
 	return Layer{
 		MediaType: mediatype,
 		Digest:    digest,
-		Size:      n,
+		Size:      size,
 		Status:    fmt.Sprintf("%s %s", status, digest),
 	}, nil
 }
