@@ -46,6 +46,7 @@ import (
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/middleware"
+	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/template"
@@ -2663,21 +2664,8 @@ func Serve(ln net.Listener) error {
 	gpus := discover.GPUDevices(ctx, nil)
 	discover.LogDetails(gpus)
 
-	var totalVRAM uint64
-	for _, gpu := range gpus {
-		totalVRAM += gpu.TotalMemory - envconfig.GpuOverhead()
-	}
-
-	// Set default context based on VRAM tier
-	// Use slightly lower thresholds (47/23 GiB vs. 48/24 GiB) to account for small differences in the exact value
-	switch {
-	case totalVRAM >= 47*format.GibiByte:
-		s.defaultNumCtx = 262144
-	case totalVRAM >= 23*format.GibiByte:
-		s.defaultNumCtx = 32768
-	default:
-		s.defaultNumCtx = 4096
-	}
+	totalVRAM, defaultCtx := defaultContextForGPUs(gpus, envconfig.GpuOverhead())
+	s.defaultNumCtx = defaultCtx
 	slog.Info("vram-based default context", "total_vram", format.HumanBytes2(totalVRAM), "default_num_ctx", s.defaultNumCtx)
 
 	err = srvr.Serve(ln)
@@ -2688,6 +2676,22 @@ func Serve(ln net.Listener) error {
 	}
 	<-ctx.Done()
 	return nil
+}
+
+func defaultContextForGPUs(gpus []ml.DeviceInfo, reserve uint64) (uint64, int) {
+	var total uint64
+	for _, gpu := range gpus {
+		total = saturatingMemorySum(total, gpu.TotalMemory-min(gpu.TotalMemory, reserve))
+	}
+	// Allow for small differences in the usable capacity of nominal 24/48 GiB cards.
+	switch {
+	case total >= 47*format.GibiByte:
+		return total, 262144
+	case total >= 23*format.GibiByte:
+		return total, 32768
+	default:
+		return total, 4096
+	}
 }
 
 const incompleteResponseMessage = "response stream ended before completion"

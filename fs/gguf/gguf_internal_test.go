@@ -516,6 +516,55 @@ func TestTensorReaderRejectsInvalidOffset(t *testing.T) {
 	}
 }
 
+func TestTernaryTensorPayload(t *testing.T) {
+	for _, tc := range []struct {
+		kind       TensorType
+		blockBytes int
+	}{{tensorTypeTQ1_0, 54}, {tensorTypeTQ2_0, 66}} {
+		t.Run(tc.kind.String(), func(t *testing.T) {
+			// Build the wire fixture independently of the type-size table.
+			var b bytes.Buffer
+			b.WriteString("GGUF")
+			writeInternalRaw(t, &b, uint32(3))
+			writeInternalRaw(t, &b, uint64(1))
+			writeInternalRaw(t, &b, uint64(0))
+			writeInternalString(t, &b, "weight")
+			writeInternalRaw(t, &b, uint32(2))
+			writeInternalRaw(t, &b, []uint64{256, 2})
+			writeInternalRaw(t, &b, uint32(tc.kind))
+			writeInternalRaw(t, &b, uint64(0))
+			b.Write(make([]byte, (32-b.Len()%32)%32))
+			payload := bytes.Repeat([]byte{0x53}, tc.blockBytes*2)
+			b.Write(payload)
+			path := writeTempFile(t, b.Bytes())
+			m, err := ReadFileMetadata(path, 0)
+			if err != nil || m.ParameterCount() != 512 {
+				t.Fatalf("read metadata: parameters=%d, error=%v", m.ParameterCount(), err)
+			}
+			f, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, reader, err := f.TensorReader("weight")
+			if err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(reader)
+			f.Close()
+			if err != nil || !bytes.Equal(payload, got) || info.NumBytes() != int64(len(payload)) {
+				t.Fatalf("payload: %d bytes, reported %d, error %v", len(got), info.NumBytes(), err)
+			}
+			if err := os.Truncate(path, int64(b.Len()-1)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadFileMetadata(path, 0); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("truncated payload: %v", err)
+			}
+		})
+	}
+}
+
 func TestTensorReaderRejectsMissingTensor(t *testing.T) {
 	var b bytes.Buffer
 	writeInternalRaw(t, &b, []byte("GGUF"))

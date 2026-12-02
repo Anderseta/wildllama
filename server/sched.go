@@ -896,6 +896,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+			estimatedBatch := req.opts.NumBatch
 			estimate := llm.EstimateServerVRAM(req.model.ModelPath, f, req.opts, numParallel)
 			predicted := estimate.Total()
 			req.contextShift = launchContextShift(req.shift, req.model)
@@ -915,8 +916,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			launchOpts.NumBatch = req.opts.NumBatch
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
+			// Sliding-window caches can depend on the physical batch. Use the
+			// final estimate for both memory mapping and admission.
+			if launchOpts.NumBatch != estimatedBatch {
+				estimate = llm.EstimateServerVRAM(req.model.ModelPath, f, launchOpts, numParallel)
+				predicted = estimate.Total()
+			}
 			predictedForLoad := saturatingMemorySum(predicted, batchMemory)
-			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
+			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f.KV().BlockCount(), predicted, availableForBatch)
 			if observed, ok := llm.ObservedServerVRAM(req.model.ModelPath, f, launchOpts, loadGpus, numParallel, config); ok {
 				predictedForLoad = observed
 			}
@@ -927,7 +934,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if requireFull && !policy.Exclusive && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
 				freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 				// Use 80% of free memory as threshold to leave headroom.
-				if predictedForLoad > freeMemory*80/100 {
+				if predictedForLoad > memoryPercent(freeMemory, 80) {
 					slog.Info("llama-server model predicted to exceed available memory, evicting",
 						"predicted", format.HumanBytes2(predictedForLoad),
 						"predicted_num_ctx", predictedCtx,
@@ -971,7 +978,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 			modelName := req.model.ShortName
-			llama, err = mlxrunner.NewClient(modelName, req.opts.NumCtx)
+			llama, err = mlxrunner.NewClientWithRunnerOptions(modelName, req.opts.Runner)
 		}
 		if err != nil {
 			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
@@ -1008,16 +1015,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		slog.Info("system memory", "total", format.HumanBytes2(systemTotalMemory), "free", format.HumanBytes2(systemFreeMemory), "free_swap", format.HumanBytes2(systemInfo.FreeSwap))
 	}
 
+	gpuReserve := envconfig.GpuOverhead()
 	for _, gpu := range loadGpus {
-		available := gpu.FreeMemory - envconfig.GpuOverhead() - gpu.MinimumMemory()
-		if gpu.FreeMemory < envconfig.GpuOverhead()+gpu.MinimumMemory() {
-			available = 0
-		}
+		available := gpu.FreeAfterReserve(gpu.FreeMemory, gpuReserve)
 		slog.Info("gpu memory", "id", gpu.ID, "library", gpu.Library,
 			"available", format.HumanBytes2(available),
 			"free", format.HumanBytes2(gpu.FreeMemory),
 			"minimum", format.HumanBytes2(gpu.MinimumMemory()),
-			"overhead", format.HumanBytes2(envconfig.GpuOverhead()))
+			"overhead", format.HumanBytes2(gpuReserve))
 	}
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
@@ -1227,6 +1232,11 @@ func saturatingMemorySum(a, b uint64) uint64 {
 	return a + b
 }
 
+// percent is a memory budget percentage between 0 and 100.
+func memoryPercent(n, percent uint64) uint64 {
+	return n/100*percent + (n%100)*percent/100
+}
+
 const (
 	llamaServerGenerationBatchDefault     = 512
 	llamaServerGenerationBatchConstrained = 256
@@ -1254,6 +1264,9 @@ func automaticGenerationBatch(effectiveCtx int, predictedVRAM, availableMemory u
 	}
 
 	batch := generationBatchForContext(effectiveCtx)
+	if availableMemory == 0 && slices.ContainsFunc(gpus, func(g ml.DeviceInfo) bool { return g.TotalMemory > 0 }) {
+		return llamaServerGenerationBatchDefault
+	}
 	for batch > llamaServerGenerationBatchDefault && !generationBatchFits(batch, predictedVRAM, availableMemory) {
 		batch = nextLowerGenerationBatch(batch)
 	}
@@ -1298,7 +1311,7 @@ func generationBatchFits(batch int, predictedVRAM, availableMemory uint64) bool 
 		return true
 	}
 
-	threshold := availableMemory * 80 / 100
+	threshold := memoryPercent(availableMemory, 80)
 	if predictedVRAM > threshold {
 		return false
 	}
@@ -1312,9 +1325,9 @@ func generationBatchFits(batch int, predictedVRAM, availableMemory uint64) bool 
 func generationBatchHasHeadroom(batch int, predictedVRAM, availableMemory uint64) bool {
 	switch {
 	case batch >= llamaServerGenerationBatchLarge:
-		return predictedVRAM <= availableMemory*llamaServerGenerationBatchLargeHeadroomPercent/100
+		return predictedVRAM <= memoryPercent(availableMemory, llamaServerGenerationBatchLargeHeadroomPercent)
 	case batch >= llamaServerGenerationBatchMedium:
-		return predictedVRAM <= availableMemory*llamaServerGenerationBatchMediumHeadroomPercent/100
+		return predictedVRAM <= memoryPercent(availableMemory, llamaServerGenerationBatchMediumHeadroomPercent)
 	default:
 		return true
 	}
@@ -1344,11 +1357,11 @@ func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (ava
 	var sharedGPUFree uint64
 	var discreteGPUFree uint64
 	for _, gpu := range gpus {
-		gpuFree += gpu.FreeMemory
+		gpuFree = saturatingMemorySum(gpuFree, gpu.FreeMemory)
 		if gpu.Integrated {
-			sharedGPUFree += gpu.FreeMemory
+			sharedGPUFree = saturatingMemorySum(sharedGPUFree, gpu.FreeMemory)
 		} else {
-			discreteGPUFree += gpu.FreeMemory
+			discreteGPUFree = saturatingMemorySum(discreteGPUFree, gpu.FreeMemory)
 		}
 	}
 
@@ -1357,8 +1370,8 @@ func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (ava
 	// allocations from that baseline. Current system free memory is a separate
 	// live measurement that already includes those loaded runners, so use the
 	// smaller value for shared-memory GPUs without discounting discrete VRAM.
-	if systemInfo.FreeMemory > 0 && sharedGPUFree > 0 && systemInfo.FreeMemory < sharedGPUFree {
-		return discreteGPUFree + systemInfo.FreeMemory, gpuFree, true
+	if systemInfo.HasMemoryInfo() && systemInfo.FreeMemory < sharedGPUFree {
+		return saturatingMemorySum(discreteGPUFree, systemInfo.FreeMemory), gpuFree, true
 	}
 
 	return gpuFree, gpuFree, false
@@ -1476,7 +1489,7 @@ func bestSingleGPUFit(systemInfo ml.SystemInfo, groups [][]ml.DeviceInfo, predic
 	for _, group := range groups {
 		for _, candidate := range group {
 			candidateAvailable := availableMemoryForGPU(systemInfo, candidate)
-			if predictedVRAM > candidateAvailable*80/100 {
+			if predictedVRAM > memoryPercent(candidateAvailable, 80) {
 				continue
 			}
 			if !ok || betterPlacementGPU(candidate, candidateAvailable, gpu, available) {
@@ -1532,7 +1545,7 @@ func hasDiscreteGPU(gpus []ml.DeviceInfo) bool {
 }
 
 func availableMemoryForGPU(systemInfo ml.SystemInfo, gpu ml.DeviceInfo) uint64 {
-	if gpu.Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < gpu.FreeMemory {
+	if gpu.Integrated && systemInfo.HasMemoryInfo() && systemInfo.FreeMemory < gpu.FreeMemory {
 		return systemInfo.FreeMemory
 	}
 
@@ -1550,30 +1563,27 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
 		"available_gpu_count", len(all))
 }
 
-func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) api.Options {
-	if policy, err := api.ResolveGPUExecution(req.opts); err == nil && policy.Exclusive {
-		if req.opts.UseMMap == nil {
-			enabled := true
-			req.opts.UseMMap = &enabled
-			req.useMMapAuto = true
-		}
+func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, blockCount, predictedVRAM, availableVRAM uint64) api.Options {
+	if req.opts.UseMMap != nil {
 		launchOpts.UseMMap = req.opts.UseMMap
 		return launchOpts
 	}
-	predictionOpts := launchOpts
-	predictionOpts.NumCtx = req.opts.NumCtx
-	predictedVRAM := llm.EstimateServerVRAM(req.model.ModelPath, f, predictionOpts, numParallel).Total()
-	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
-
-	if reason := disableMmapDefaultReason(runtime.GOOS, req.opts, gpus, f.KV().BlockCount(), predictedVRAM, availableVRAM); reason != "" {
+	if policy, err := api.ResolveGPUExecution(req.opts); err == nil && policy.Exclusive {
+		enabled := true
+		req.opts.UseMMap = &enabled
+		req.useMMapAuto = true
+		launchOpts.UseMMap = req.opts.UseMMap
+		return launchOpts
+	}
+	if reason := disableMmapDefaultReason(runtime.GOOS, req.opts, gpus, blockCount, predictedVRAM, availableVRAM); reason != "" {
 		useMmap := false
 		req.opts.UseMMap = &useMmap
 		req.useMMapAuto = true
 		slog.Info("disabling mmap for llama-server load by default",
 			"model", req.model.ModelPath,
 			"reason", reason)
-	} else {
-		s.maybeDisableMmapForHostPressure(req, launchOpts, systemInfo, gpus, f, numParallel)
+	} else if runtime.GOOS == "linux" {
+		s.maybeDisableMmapForHostPressure(req, launchOpts, systemInfo, gpus, predictedVRAM, availableVRAM)
 	}
 
 	launchOpts.UseMMap = req.opts.UseMMap
@@ -1622,13 +1632,9 @@ func allDevicesLibrary(gpus []ml.DeviceInfo, library string) bool {
 	return true
 }
 
-func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) {
+func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM, availableVRAM uint64) {
 	modelSize := modelFileSize(req.model.modelPaths()...)
 	loadedMmapSize := s.loadedMmapModelSizeLocked()
-	predictionOpts := launchOpts
-	predictionOpts.NumCtx = req.opts.NumCtx
-	predictedVRAM := llm.EstimateServerVRAM(req.model.ModelPath, f, predictionOpts, numParallel).Total()
-	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 	placementGpus := gpusForPlacement(gpus, launchOpts)
 
 	if !disableMmapForHostPressure(runtime.GOOS, req.opts, systemInfo, placementGpus, modelSize, loadedMmapSize, predictedVRAM, availableVRAM) {
@@ -1651,18 +1657,18 @@ func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts 
 }
 
 func disableMmapForHostPressure(goos string, opts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelSize, loadedMmapSize, predictedVRAM, availableVRAM uint64) bool {
-	if opts.UseMMap != nil || goos != "linux" || modelSize == 0 || systemInfo.FreeMemory == 0 || !allDiscreteGPUs(gpus) {
+	if opts.UseMMap != nil || goos != "linux" || modelSize == 0 || !systemInfo.HasMemoryInfo() || !allDiscreteGPUs(gpus) {
 		return false
 	}
 
 	// Only back off mmap when we still expect the model to fit on discrete GPU.
 	// If VRAM is already tight, disabling mmap can make partial CPU offload
 	// worse by turning file-backed mappings into anonymous memory.
-	if predictedVRAM == 0 || availableVRAM == 0 || predictedVRAM > availableVRAM*80/100 {
+	if predictedVRAM == 0 || availableVRAM == 0 || predictedVRAM > memoryPercent(availableVRAM, 80) {
 		return false
 	}
 
-	pressure := modelSize + loadedMmapSize + mmapHostPressureHeadroom(systemInfo.TotalMemory)
+	pressure := saturatingMemorySum(saturatingMemorySum(modelSize, loadedMmapSize), mmapHostPressureHeadroom(systemInfo.TotalMemory))
 	return systemInfo.FreeMemory < pressure
 }
 
@@ -1707,9 +1713,9 @@ func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
 			continue
 		}
 		if size := modelFileSize(r.model.Load().modelPaths()...); size > 0 {
-			total += size
+			total = saturatingMemorySum(total, size)
 		} else {
-			total += r.totalSize
+			total = saturatingMemorySum(total, r.totalSize)
 		}
 	}
 	return total
@@ -1745,7 +1751,7 @@ func (s *Scheduler) updateFreeSpace(ctx, requestCtx context.Context, allGpus []m
 		}
 		if r.llama != nil {
 			for _, gpu := range allGpus {
-				predMap[gpu.DeviceID] += r.llama.VRAMByGPU(gpu.DeviceID)
+				predMap[gpu.DeviceID] = saturatingMemorySum(predMap[gpu.DeviceID], r.llama.VRAMByGPU(gpu.DeviceID))
 			}
 		} else {
 			slog.Warn("unexpected nil runner reference, memory prediction may be incorrect")

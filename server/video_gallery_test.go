@@ -11,8 +11,46 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/ollama/ollama/imagegen"
 	"github.com/stretchr/testify/require"
 )
+
+func TestVideoRestartRecoversResultPublishedBeforeHistory(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("WILDLLAMA_IMAGES_DIR", root)
+	job := &imageJob{
+		ID: "published-video", Kind: "video", Status: "running", Phase: "restoring_text",
+		Video: &imagegen.VideoOptions{Frames: 5, FPS: 16}, Generation: &imageGenerationSummary{},
+	}
+	pending := &imageJob{ID: "unpublished-video", Kind: "video", Status: "running", Video: job.Video, Generation: job.Generation}
+	require.NoError(t, writeImageJSON(filepath.Join(root, "jobs.json"), []*imageJob{job, pending}))
+	v := &imageService{root: root}
+	path := filepath.Join(root, "outputs", "videos", job.ID, "video.webm")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+	require.NoError(t, os.WriteFile(path, []byte("test clip"), 0600))
+	require.NoError(t, v.registerVideoResult(job, imagegen.Result{Path: path, Seed: 81934}))
+
+	server := &Server{}
+	router := gin.New()
+	server.registerVideoRoutes(router)
+	t.Cleanup(server.stopImageJobs)
+	res := imageTestHTTP(router, "GET", "/api/videos/jobs", nil, "")
+	require.Equal(t, 200, res.Code)
+	var list struct{ Jobs []imageJob }
+	require.NoError(t, json.Unmarshal(res.Body.Bytes(), &list))
+	require.Len(t, list.Jobs, 2)
+	for _, j := range list.Jobs {
+		require.Equal(t, "interrupted", j.Status, "restoration still had to finish")
+		if j.ID == job.ID {
+			require.NotNil(t, j.VideoFile)
+			require.Equal(t, path, j.VideoFile.Path)
+			require.Equal(t, int64(81934), j.VideoFile.Seed)
+		} else {
+			require.Nil(t, j.VideoFile)
+			require.False(t, j.HistoryCleared)
+		}
+	}
+}
 
 type videoGalleryTestWriter struct {
 	*httptest.ResponseRecorder

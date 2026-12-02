@@ -217,6 +217,11 @@ func (tt TensorType) typeSize() int64 {
 		return 8
 	case tensorTypeIQ1_M:
 		return tt.blockSize()/8 + tt.blockSize()/16 + tt.blockSize()/32
+	case tensorTypeTQ1_0:
+		// A GGML block has 48 packed five-trit bytes, four high bytes and an FP16 scale.
+		return 54
+	case tensorTypeTQ2_0:
+		return 2 + tt.blockSize()/4
 	case TensorTypeBF16:
 		return 2
 	case TensorTypeMXFP4:

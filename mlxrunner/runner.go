@@ -198,7 +198,7 @@ func logitsWidth(m model.Model) (width int) {
 }
 
 func configureWiredMemory() {
-	if !mlx.GPUIsAvailable() {
+	if !mlx.DefaultDevice().IsGPU() {
 		return
 	}
 

@@ -20,7 +20,7 @@ func TestGPUExclusiveSchedulingPreservesContextAndMmap(t *testing.T) {
 		t.Fatal("context changed")
 	}
 	s := &Scheduler{}
-	got := s.applyLlamaServerMmapDefaults(req, opts, ml.SystemInfo{}, nil, nil, 1)
+	got := s.applyLlamaServerMmapDefaults(req, opts, ml.SystemInfo{}, nil, 0, 0, 0)
 	if got.UseMMap == nil || !*got.UseMMap {
 		t.Fatal("strict GPU mode disabled demand-paged weights")
 	}

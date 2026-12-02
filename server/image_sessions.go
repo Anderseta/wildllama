@@ -416,6 +416,17 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 	for jobID, dir := range v.ownedDirectories {
 		if v.deletedSessions[dir.SessionID] {
 			directories[directory{dir.Root, jobID}] = true
+			// Directory ownership survives pruning of the bounded job history.
+			if _, exists := owners[jobID]; !exists {
+				owners[jobID] = dir.SessionID
+			}
+		}
+	}
+	for jobID, session := range owners {
+		if session == id && imageSafeID(jobID) {
+			if err := removeImageOwnedPath(v.root, filepath.Join("job-state", jobID+".json"), false); err != nil {
+				return 0, removed, retained, fmt.Errorf("cannot remove image job recovery record: %w", err)
+			}
 		}
 	}
 	for dir := range directories {

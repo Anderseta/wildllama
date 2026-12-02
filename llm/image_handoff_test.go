@@ -15,7 +15,7 @@ import (
 )
 
 func TestImageHandoffLifecycle(t *testing.T) {
-	for _, test := range []string{"restore", "corrupt", "incompatible", "failed-clear"} {
+	for _, test := range []string{"restore", "corrupt", "incompatible", "failed-clear", "abandoned-chat-restore"} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
 			exe := filepath.Join(dir, "runner")
@@ -24,6 +24,17 @@ func TestImageHandoffLifecycle(t *testing.T) {
 			}
 			cfg := &imageHandoffConfig{auth: "private", directory: dir, budget: 64}
 			path := filepath.Join(dir, handoffFile)
+			previous := filepath.Join(dir, "previous.slot")
+			if test == "abandoned-chat-restore" {
+				// A peer restoring a full checkpoint died after linking it as
+				// resume.bin. Its OS lock was released, but the link survived.
+				if err := os.WriteFile(previous, []byte("durable chat prefix"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(previous, path); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var restores, erases int
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body struct {
@@ -56,6 +67,12 @@ func TestImageHandoffLifecycle(t *testing.T) {
 			port := srv.Listener.Addr().(*net.TCPAddr).Port
 			runner := &llamaServerRunner{cmd: exec.Command(exe, "--port", strconv.Itoa(port)), port: port, launch: llamaServerLaunchConfig{handoff: cfg, config: LlamaServerConfig{ManifestDigest: "a"}}}
 			runner.SaveImageHandoff(context.Background())
+			if test == "abandoned-chat-restore" {
+				contents, err := os.ReadFile(previous)
+				if err != nil || string(contents) != "durable chat prefix" {
+					t.Errorf("overwrote a durable chat checkpoint: %q, %v", contents, err)
+				}
+			}
 			if _, err := os.Stat(path); err != nil {
 				t.Fatal(err)
 			}

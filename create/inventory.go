@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/fs/safetensors"
@@ -305,5 +307,40 @@ func inventoryShardFiles(dir string, index map[string]string) ([]string, error) 
 	if monolithic && len(files) > 1 {
 		return nil, fmt.Errorf("found both model.safetensors and sharded model-*.safetensors weights in %s: ambiguous source", dir)
 	}
+	if err := checkUnindexedShardSet(files); err != nil {
+		return nil, err
+	}
 	return files, nil
+}
+
+var numberedModelShard = regexp.MustCompile(`^model-([0-9]+)-of-([0-9]+)\.safetensors$`)
+
+// In the absence of a weight map, standard Hugging Face shard names are the
+// only record of how many weight files the publisher intended to include.
+func checkUnindexedShardSet(files []string) error {
+	var total int
+	seen := make(map[int]bool)
+	for _, file := range files {
+		m := numberedModelShard.FindStringSubmatch(file)
+		if m == nil {
+			continue
+		}
+		part, partErr := strconv.Atoi(m[1])
+		count, countErr := strconv.Atoi(m[2])
+		if partErr != nil || countErr != nil || part < 1 || part > count {
+			return fmt.Errorf("invalid shard number in %q", file)
+		}
+		if total != 0 && count != total {
+			return fmt.Errorf("inconsistent shard counts: %q declares %d, expected %d", file, count, total)
+		}
+		if seen[part] {
+			return fmt.Errorf("duplicate shard number %d in %q", part, file)
+		}
+		seen[part] = true
+		total = count
+	}
+	if len(seen) != total {
+		return fmt.Errorf("source model is incomplete: found %d of %d numbered safetensors shards", len(seen), total)
+	}
+	return nil
 }

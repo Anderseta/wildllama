@@ -68,22 +68,18 @@ func (b *schedulerImageText) Suspend(ctx context.Context) ([]imageTextState, err
 			runner.refMu.Unlock()
 			return saved, err
 		}
-		saved = append(saved, imageTextState{model: runner.model.Load(), options: options, duration: runner.sessionDuration,
-			numCtxAuto: runner.numCtxAuto, numBatchAuto: runner.numBatchAuto, useMMapAuto: runner.useMMapAuto, shift: runner.contextShift, key: runner.modelKey, pid: runner.pid})
+		state := imageTextState{model: runner.model.Load(), options: options, duration: runner.sessionDuration,
+			numCtxAuto: runner.numCtxAuto, numBatchAuto: runner.numBatchAuto, useMMapAuto: runner.useMMapAuto, shift: runner.contextShift, key: runner.modelKey, pid: runner.pid}
 		if native, ok := runner.llama.(interface{ SaveImageHandoff(context.Context) }); ok {
 			native.SaveImageHandoff(ctx)
 		}
-		runner.sessionDuration = 0
-		if runner.expireTimer != nil {
-			runner.expireTimer.Stop()
-			runner.expireTimer = nil
-		}
-		runner.publishStatusLocked()
 		runner.refMu.Unlock()
-		select {
-		case scheduler.expiredCh <- runner:
-		case <-ctx.Done():
+		enqueued, ok := scheduler.expireIdleRunner(ctx, ctx, runner)
+		if !ok {
 			return saved, ctx.Err()
+		}
+		if enqueued {
+			saved = append(saved, state)
 		}
 	}
 	// Ownership is the original runner's key+PID, never an arbitrary new process.

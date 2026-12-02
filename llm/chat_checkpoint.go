@@ -223,13 +223,19 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 		return c, nil
 	}
 	files = c.restoreCandidates(files, prompt)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for _, f := range files {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		source := filepath.Join(c.directory, f.name)
-		sum, err := handoffChecksum(source, f.size)
+		sum, err := handoffChecksum(ctx, source, f.size)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			// An interrupted read does not prove that the published slot is corrupt.
 			continue
 		}
@@ -249,10 +255,13 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 		direct := cfg.directRestore && digest != ""
 		var logical int64
 		if direct {
-			err = c.linkRestore(source, scratch, digest)
+			err = c.linkRestore(ctx, source, scratch, digest)
 		} else {
 			digest = ""
-			logical, err = c.materialize(source, scratch, f.size, c.budget-used)
+			logical, err = c.materialize(ctx, source, scratch, f.size, c.budget-used)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		if err != nil {
 			continue
@@ -266,9 +275,21 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 			return nil, err
 		}
 		if err != nil || n <= 0 || n > c.maxFile || (!direct && n != logical) {
-			os.Remove(source)
-			if _, clearErr := s.handoffAction(ctx, "erase"); clearErr != nil {
+			// A busy native runner or failed HTTP exchange says nothing
+			// about the already verified on-disk state.
+			if err == nil {
+				os.Remove(source)
+			}
+			// Reset the native slot before it can serve the next chat, even
+			// when the requesting client disconnected during the restore.
+			if _, clearErr := s.checkpointIO(ctx, "erase", c.maxFile, lock, scratch, ""); clearErr != nil {
+				if errors.Is(clearErr, errCheckpointWriterActive) {
+					release = false
+				}
 				return nil, fmt.Errorf("reset failed chat restore: %w", clearErr)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			continue
 		}
@@ -322,7 +343,10 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 		return
 	}
 	os.Remove(scratch + ".base")
-	base := c.linkDeltaBase(files, scratch)
+	// The client can close its stream after receiving the final token. A
+	// completed turn with a native save in flight still needs publication.
+	saveCtx := context.WithoutCancel(ctx)
+	base := c.linkDeltaBase(saveCtx, files, scratch)
 	os.Remove(scratch)
 	f, err := os.OpenFile(scratch, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -344,7 +368,7 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 	if err != nil || n <= 0 || n > c.maxFile || c.revoked() {
 		return
 	}
-	sum, err := handoffChecksum(scratch, n)
+	sum, err := handoffChecksum(saveCtx, scratch, n)
 	if err != nil {
 		return
 	}

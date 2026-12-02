@@ -33,20 +33,23 @@ func Execute(args []string) error {
 	flagSet := flag.NewFlagSet("mlxrunner", flag.ExitOnError)
 	flagSet.StringVar(&modelName, "model", "", "Model name")
 	flagSet.IntVar(&port, "port", 0, "Port to listen on")
+	cpuOnly := flagSet.Bool("cpu", false, "Run on CPU")
 	_ = flagSet.Bool("verbose", false, "Enable debug logging")
 	flagSet.Parse(args)
 
+	device := "cpu"
 	worker, err := mlxthread.Start("mlxrunner", func() error {
 		if err := mlx.CheckInit(); err != nil {
 			return fmt.Errorf("MLX not available: %w", err)
 		}
 
-		if mlx.GPUIsAvailable() {
+		if !*cpuOnly && mlx.GPUIsAvailable() {
 			mlx.SetDefaultDeviceGPU()
-			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "gpu")
+			device = "gpu"
 		} else {
-			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "cpu")
+			mlx.SetDefaultDeviceCPU()
 		}
+		slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", device)
 
 		return nil
 	})
@@ -70,22 +73,19 @@ func Execute(args []string) error {
 	}
 	defer runner.Close()
 
-	readMemory := func() (uint64, error) {
-		return uint64(mlx.ActiveMemory() + mlx.CacheMemory()), nil
+	var memoryCache *statusMemoryCache
+	if device == "gpu" {
+		refresh := func() (uint64, error) {
+			return mlxthread.Call(runnerCtx, worker, func() (uint64, error) {
+				return uint64(mlx.ActiveMemory() + mlx.CacheMemory()), nil
+			})
+		}
+		initialMemory, err := refresh()
+		if err != nil {
+			return err
+		}
+		memoryCache = newStatusMemoryCache(runnerCtx, initialMemory, time.Now(), statusMemoryRefreshWait, refresh)
 	}
-	initialMemory, err := mlxthread.Call(context.Background(), worker, readMemory)
-	if err != nil {
-		return err
-	}
-	memoryCache := newStatusMemoryCache(
-		runnerCtx,
-		initialMemory,
-		time.Now(),
-		statusMemoryRefreshWait,
-		func() (uint64, error) {
-			return mlxthread.Call(runnerCtx, worker, readMemory)
-		},
-	)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/score", runner.scoreHandler)
@@ -94,7 +94,10 @@ func Execute(args []string) error {
 			Status:        0,
 			Progress:      100,
 			ContextLength: runner.contextLength,
-			Memory:        memoryCache.Memory(),
+			Device:        device,
+		}
+		if memoryCache != nil {
+			resp.Memory = memoryCache.Memory()
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
 			resp.EmbeddingDimensions = em.EmbeddingDimensions()

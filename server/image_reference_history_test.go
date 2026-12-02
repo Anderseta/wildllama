@@ -3,10 +3,50 @@ package server
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/stretchr/testify/require"
+	"io"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+type imageReferenceRequestReader struct {
+	io.Reader
+	beforeRead func()
+}
+
+func (r imageReferenceRequestReader) Read(p []byte) (int, error) {
+	r.beforeRead()
+	return r.Reader.Read(p)
+}
+
+func TestImageReferenceNetworkIOReleasesMediaLock(t *testing.T) {
+	_, service, router, _, _ := newImageBatchTestService(t)
+	checkUnlocked := func() {
+		t.Helper()
+		if !service.mu.TryLock() {
+			t.Error("media jobs cannot progress during reference HTTP I/O")
+			return
+		}
+		service.mu.Unlock()
+	}
+	for _, method := range []string{"GET", "POST"} {
+		req := httptest.NewRequest(method, "/api/images/references", nil)
+		if method == "POST" {
+			req.Body = io.NopCloser(imageReferenceRequestReader{strings.NewReader(`{"asset_id":"unknown"}`), checkUnlocked})
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := videoGalleryTestWriter{httptest.NewRecorder(), checkUnlocked}
+		router.ServeHTTP(rec, req)
+		if method == "POST" {
+			require.Equal(t, 404, rec.Code)
+		} else {
+			require.Equal(t, 200, rec.Code)
+		}
+	}
+}
 
 func TestImageReferenceHistoryMigratesPagesAndTracksReuse(t *testing.T) {
 	_, v, router, _, _ := newImageBatchTestService(t)

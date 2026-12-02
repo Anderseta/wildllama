@@ -131,6 +131,22 @@ func TestReadInventorySkipsConsolidated(t *testing.T) {
 	}
 }
 
+func TestInventoryRejectsEmptyWeightIndex(t *testing.T) {
+	dir := t.TempDir()
+	writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
+	createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes("weight", "U8", []int32{1}, []byte{1}),
+	})
+	for _, index := range []string{`{}`, `{"weight_map":{}}`, `{"weight_map":null}`} {
+		if err := os.WriteFile(filepath.Join(dir, "model.safetensors.index.json"), []byte(index), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadInventory(dir); err == nil {
+			t.Errorf("import accepted index %s", index)
+		}
+	}
+}
+
 func TestReadInventoryRejectsMonolithicPlusShards(t *testing.T) {
 	dir := t.TempDir()
 	writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
@@ -160,6 +176,41 @@ func TestReadInventoryRejectsDuplicateTensorAcrossShards(t *testing.T) {
 	_, err := ReadInventory(dir)
 	if err == nil || !strings.Contains(err.Error(), "duplicate tensor") {
 		t.Fatalf("ReadInventory() error = %v, want a 'duplicate tensor' error", err)
+	}
+}
+
+func TestInventoryUnindexedShardSet(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		shards    []string
+		wantError bool
+	}{
+		{"complete", []string{"00001-of-00002", "00002-of-00002"}, false},
+		{"missing last", []string{"00001-of-00002"}, true},
+		{"missing middle", []string{"00001-of-00003", "00003-of-00003"}, true},
+		{"inconsistent totals", []string{"00001-of-00001", "00002-of-00002"}, true},
+		{"out of range", []string{"00000-of-00001"}, true},
+		{"duplicate part number", []string{"01-of-02", "1-of-2"}, true},
+		{"custom shard names", []string{"embeddings", "layers"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
+			for _, shard := range tc.shards {
+				createTestSafetensors(t, filepath.Join(dir, "model-"+shard+".safetensors"), []*st.TensorData{
+					st.NewTensorDataFromBytes(shard, "F32", []int32{1}, make([]byte, 4)),
+				})
+			}
+			files, transferErr := SafetensorsWeightFiles(dir)
+			inv, readErr := ReadInventory(dir)
+			if tc.wantError {
+				if transferErr == nil || readErr == nil {
+					t.Fatalf("incomplete shard set accepted: transfer %v, import %v", transferErr, readErr)
+				}
+			} else if transferErr != nil || readErr != nil || len(files) != len(tc.shards) || len(inv.Tensors) != len(tc.shards) {
+				t.Fatalf("complete shard set: files %v, import %v, transfer %v", files, readErr, transferErr)
+			}
+		})
 	}
 }
 

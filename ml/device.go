@@ -110,6 +110,11 @@ type SystemInfo struct {
 	FreeSwap uint64 `json:"free_swap,omitempty"`
 }
 
+// HasMemoryInfo distinguishes an exhausted machine from a failed discovery.
+func (s SystemInfo) HasMemoryInfo() bool {
+	return s.TotalMemory != 0 || s.FreeMemory != 0
+}
+
 func (d DeviceInfo) Compute() string {
 	// AMD gfx is encoded into the major minor in hex form
 	if strings.EqualFold(d.Library, "ROCm") {
@@ -130,6 +135,13 @@ func (d DeviceInfo) MinimumMemory() uint64 {
 		return 512 * format.MebiByte
 	}
 	return 457 * format.MebiByte
+}
+
+// FreeAfterReserve leaves room for backend allocations and the operator's
+// per-device reserve. Subtract each from the remaining bytes to avoid wrap.
+func (d DeviceInfo) FreeAfterReserve(free, reserve uint64) uint64 {
+	free -= min(free, reserve)
+	return free - min(free, d.MinimumMemory())
 }
 
 // Sort by Free Space.

@@ -77,24 +77,31 @@ func (v *imageService) readVideoFile(id, path string) (storedVideo, error) {
 	return r, nil
 }
 
-// Old records have the prompt only in the bounded job history. Preserve it
-// before jobs can be pruned, and keep the frequent queue response small.
+// A clip's record is committed before the job history. On restart, reconnect
+// published clips and copy details that older records kept only in the job.
 func (v *imageService) preserveVideoDetails() {
 	for _, j := range v.jobs {
-		if j.VideoFile == nil || j.Generation == nil || !imageSafeID(j.ID) {
+		recoverOutput := j.VideoFile == nil && j.Status == "interrupted" && j.Kind == "video" && j.Video != nil && !j.HistoryCleared
+		preserveDetails := j.VideoFile != nil && j.Generation != nil
+		if !(recoverOutput || preserveDetails) || !imageSafeID(j.ID) {
 			continue
 		}
 		r, err := v.readVideo(j.ID)
 		if errors.Is(err, fs.ErrNotExist) {
-			j.VideoFile = nil
-			j.HistoryCleared = true
+			if j.VideoFile != nil {
+				j.VideoFile = nil
+				j.HistoryCleared = true
+			}
 			continue
 		}
 		if err != nil {
 			j.PersistenceError = err.Error()
 			continue
 		}
-		if r.Details == nil {
+		if recoverOutput {
+			j.VideoFile = &r.videoRecord
+		}
+		if r.Details == nil && j.Generation != nil {
 			r.fromJob(j)
 			if err := writeImageJSON(v.videoRecordPath(j.ID), r); err != nil {
 				j.PersistenceError = err.Error()

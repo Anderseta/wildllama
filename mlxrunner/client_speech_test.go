@@ -58,7 +58,9 @@ func TestClientSpeechCancellation(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer srv.Close()
-	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	status := &llm.StatusWriter{}
+	status.SetLastError("previous request failed to allocate memory")
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client(), status: status}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)

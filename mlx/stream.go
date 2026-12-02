@@ -50,10 +50,25 @@ func GPUIsAvailable() bool {
 
 // SetDefaultDeviceGPU sets the default MLX device to GPU.
 func SetDefaultDeviceGPU() {
-	dev := mlxCheck(C.mlx_device_new_type(C.MLX_GPU, 0))
+	setDefaultDevice(C.MLX_GPU)
+}
+
+// SetDefaultDeviceCPU selects CPU even when the runtime supports a GPU.
+func SetDefaultDeviceCPU() {
+	setDefaultDevice(C.MLX_CPU)
+}
+
+func setDefaultDevice(kind C.mlx_device_type) {
+	dev := mlxCheck(C.mlx_device_new_type(kind, 0))
 	mlxCheck(C.mlx_set_default_device(dev))
 	freeDevice(dev)
 	resetDefaultStreamCache()
+}
+
+func (d Device) IsGPU() bool {
+	var kind C.mlx_device_type
+	mlxCheck(C.mlx_device_get_type(&kind, d.ctx))
+	return kind == C.MLX_GPU
 }
 
 type Stream struct {

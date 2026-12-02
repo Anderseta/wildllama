@@ -76,6 +76,35 @@ func TestWriteBlobsTruncatedExpertIsNotPublished(t *testing.T) {
 	}
 }
 
+func TestWriteBlobsRejectsChangedSourceLayout(t *testing.T) {
+	for _, tc := range []struct {
+		name, dtype string
+		shape       []int32
+	}{
+		{"shape", "BF16", []int32{4, 2}},
+		{"type", "F16", []int32{2, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
+			path := filepath.Join(dir, "model.safetensors")
+			payload := make([]byte, 16)
+			createTestSafetensors(t, path, []*st.TensorData{st.NewTensorDataFromBytes("weight", "BF16", []int32{2, 4}, payload)})
+			inv, err := ReadInventory(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			specs := []BlobSpec{{Name: "weight", Tensors: []TensorSpec{{Name: "weight", Sources: []SourceTensor{inv.Tensors["weight"]}}}}}
+			createTestSafetensors(t, path, []*st.TensorData{st.NewTensorDataFromBytes("weight", tc.dtype, tc.shape, payload)})
+			store := newCaptureStore()
+			layers, err := WriteBlobs(t.Context(), specs, dir, store)
+			if err == nil || len(layers) != 0 || len(store.blobs) != 0 {
+				t.Fatalf("published changed tensor layout: layers %v, error %v", layers, err)
+			}
+		})
+	}
+}
+
 func newCaptureStore() *captureStore { return &captureStore{blobs: make(map[string][]byte)} }
 
 func (c *captureStore) WriteBlob(r io.Reader, mediaType, name string) (LayerInfo, error) {

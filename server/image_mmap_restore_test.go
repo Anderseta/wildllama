@@ -9,6 +9,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type cancellingImageHandoff struct {
+	mockLlm
+	cancel context.CancelFunc
+}
+
+func (r *cancellingImageHandoff) SaveImageHandoff(context.Context) { r.cancel() }
+
+func TestCancelledImageHandoffKeepsResidentExpiration(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := InitScheduler(t.Context())
+	s.expiredCh = make(chan *runnerRef, 1)
+	s.expiredCh <- &runnerRef{}
+	timer := time.AfterFunc(time.Hour, func() {})
+	defer timer.Stop()
+	model := &Model{Name: "keep-resident", ModelPath: "keep-resident"}
+	options := api.DefaultOptions()
+	runner := withModel(&runnerRef{
+		modelKey: model.ModelPath, modelPath: model.ModelPath, Options: &options,
+		llama: &cancellingImageHandoff{cancel: cancel}, sessionDuration: time.Hour, expireTimer: timer,
+	}, model)
+	s.loaded[model.ModelPath] = runner
+	s.publishLoadedSnapshotLocked()
+	backend := &schedulerImageText{server: &Server{sched: s}}
+	saved, err := backend.Suspend(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, time.Hour, runner.sessionDuration)
+	require.Same(t, timer, runner.expireTimer)
+	require.False(t, runner.evicting)
+	require.Empty(t, saved, "the runner never left the text scheduler")
+}
+
 func TestImageHandoffPreservesAutomaticMmapWithoutReloadingNextTurn(t *testing.T) {
 	for _, test := range []struct {
 		name             string

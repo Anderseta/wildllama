@@ -4,8 +4,46 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestVRAMReserveAndSharedMemoryBounds(t *testing.T) {
+	const gib = 1 << 30
+	if got, want := memoryPercent(^uint64(0), 80), (^uint64(0)/5)*4; got != want {
+		t.Fatalf("80%% budget = %d, want %d", got, want)
+	}
+	for _, tc := range []struct {
+		devices       []ml.DeviceInfo
+		reserve, want uint64
+		context       int
+	}{
+		{[]ml.DeviceInfo{{TotalMemory: 2 * gib}}, 4 * gib, 0, 4096},
+		{[]ml.DeviceInfo{{TotalMemory: 1 * gib}, {TotalMemory: 32 * gib}}, 4 * gib, 28 * gib, 32768},
+		{[]ml.DeviceInfo{{TotalMemory: 48 * gib}}, gib, 47 * gib, 262144},
+	} {
+		total, n := defaultContextForGPUs(tc.devices, tc.reserve)
+		if total != tc.want || n != tc.context {
+			t.Fatalf("total=%d, num_ctx=%d, want %d, %d", total, n, tc.want, tc.context)
+		}
+	}
+	shared := ml.DeviceInfo{Integrated: true, FreeMemory: 8 * gib}
+	dedicated := ml.DeviceInfo{FreeMemory: 4 * gib}
+	if n := shared.FreeAfterReserve(3*gib, ^uint64(0)); n != 0 {
+		t.Fatalf("over-reserved device has %d bytes available", n)
+	}
+	if n := shared.FreeAfterReserve(3*gib, gib); n != 2*gib-shared.MinimumMemory() {
+		t.Fatalf("unexpected budget %d", n)
+	}
+	full := ml.SystemInfo{TotalMemory: 16 * gib}
+	n, _, limited := availableMemoryForLoad(full, []ml.DeviceInfo{shared, dedicated})
+	if !limited || n != dedicated.FreeMemory || availableMemoryForGPU(full, shared) != 0 {
+		t.Fatalf("out of host memory: available=%d limited=%v", n, limited)
+	}
+	if n, _, limited := availableMemoryForLoad(ml.SystemInfo{}, []ml.DeviceInfo{shared, dedicated}); limited || n != 12*gib {
+		t.Fatalf("unknown host memory: available=%d limited=%v", n, limited)
+	}
+}
 
 func TestModelOptionsNumCtxPriority(t *testing.T) {
 	tests := []struct {

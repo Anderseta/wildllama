@@ -551,5 +551,8 @@ func readSourceTensorFiles(modelDir string) (map[string]string, error) {
 	if err := json.Unmarshal(data, &index); err != nil {
 		return nil, err
 	}
+	if len(index.WeightMap) == 0 {
+		return nil, fmt.Errorf("model.safetensors.index.json has no entries in weight_map")
+	}
 	return index.WeightMap, nil
 }

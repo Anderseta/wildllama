@@ -179,7 +179,21 @@ func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action st
 	return out.Read, nil
 }
 
-func handoffChecksum(path string, size int64) ([32]byte, error) {
+// Check between bounded reads so abandoning a long restore also releases the
+// single-slot lease without finishing a multi-GiB checksum or delta expansion.
+type checkpointInput struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r checkpointInput) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+func handoffChecksum(ctx context.Context, path string, size int64) ([32]byte, error) {
 	var sum [32]byte
 	f, err := os.Open(path)
 	if err != nil {
@@ -194,7 +208,7 @@ func handoffChecksum(path string, size int64) ([32]byte, error) {
 		return sum, errors.New("incomplete image handoff")
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, size+1))
+	n, err := io.Copy(h, checkpointInput{ctx, io.LimitReader(f, size+1)})
 	if err == nil && n != size {
 		err = io.ErrUnexpectedEOF
 	}
@@ -217,7 +231,17 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 		return
 	}
 	receipt := &imageReceipt{key: key, identity: id, path: filepath.Join(cfg.directory, handoffFile), lock: lock}
-	f, err := os.OpenFile(receipt.path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	// An interrupted restore can leave this path hard-linked to a durable
+	// chat slot. Give the native writer its own inode under the shared lock.
+	if err := os.Remove(receipt.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		lock.Close()
+		return
+	}
+	if err := os.Remove(receipt.path + ".base"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		lock.Close()
+		return
+	}
+	f, err := os.OpenFile(receipt.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		lock.Close()
 		return
@@ -258,7 +282,7 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 		cleanup(out)
 		return
 	}
-	sum, err := handoffChecksum(receipt.path, n)
+	sum, err := handoffChecksum(ctx, receipt.path, n)
 	if err != nil {
 		receipt.discard()
 		return
@@ -302,9 +326,9 @@ func (s *llamaServerRunner) restoreImageHandoff(ctx context.Context) error {
 	receipt.timer.Stop()
 	suspendedImagePrefix.Unlock()
 	defer receipt.discard()
-	sum, err := handoffChecksum(receipt.path, receipt.size)
+	sum, err := handoffChecksum(ctx, receipt.path, receipt.size)
 	if err != nil || sum != receipt.checksum {
-		return nil
+		return ctx.Err()
 	}
 	n, err := s.handoffAction(ctx, "restore")
 	if err != nil || n != receipt.size {

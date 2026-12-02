@@ -72,10 +72,11 @@ func ResetPeakMemory() {
 // for resident Metal allocations.
 func MaxRecommendedWorkingSetSize() (int, error) {
 	info := mlxCheck(C.mlx_device_info_new())
-	if err := mlxError(C.mlx_device_info_get(&info, DefaultDevice().ctx)); err != nil {
+	err := mlxError(C.mlx_device_info_get(&info, DefaultDevice().ctx))
+	defer freeDeviceInfo(info)
+	if err != nil {
 		return 0, err
 	}
-	defer freeDeviceInfo(info)
 
 	key := C.CString("max_recommended_working_set_size")
 	defer C.free(unsafe.Pointer(key))

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 
 	"github.com/ollama/ollama/fs/safetensors"
 	"github.com/ollama/ollama/manifest"
@@ -207,6 +208,10 @@ func (s *sourceFiles) resolve(sources []SourceTensor) ([]*safetensors.TensorData
 		td, err := ext.GetTensor(st.Name)
 		if err != nil {
 			return nil, fmt.Errorf("read %s from %s: %w", st.Name, st.File, err)
+		}
+		if st.Dtype != "" && (td.Dtype != st.Dtype || !slices.Equal(td.Shape, st.Shape)) {
+			return nil, fmt.Errorf("source tensor %s in %s changed since planning: expected %s %v, found %s %v",
+				st.Name, st.File, st.Dtype, st.Shape, td.Dtype, td.Shape)
 		}
 		out[i] = td
 	}

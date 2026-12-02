@@ -1272,6 +1272,14 @@ func TestAutomaticGenerationBatch(t *testing.T) {
 			want:         1024,
 		},
 		{
+			name:         "no free device memory prevents automatic promotion",
+			effectiveCtx: 131072,
+			predicted:    8 * format.GibiByte,
+			gpus:         []ml.DeviceInfo{{TotalMemory: 16 * format.GibiByte}},
+			flash:        ml.FlashAttentionAuto,
+			want:         512,
+		},
+		{
 			name:         "large context uses 2048 with headroom",
 			effectiveCtx: 131072,
 			predicted:    8 * format.GibiByte,
@@ -1854,6 +1862,8 @@ func TestDisableMmapForHostPressure(t *testing.T) {
 		TotalMemory: 100 * format.GigaByte,
 		FreeMemory:  50 * format.GigaByte,
 	}
+	require.True(t, disableMmapForHostPressure("linux", api.Options{}, ml.SystemInfo{TotalMemory: systemInfo.TotalMemory}, gpus, 1, 0, 3, 10))
+	require.False(t, disableMmapForHostPressure("linux", api.Options{}, ml.SystemInfo{}, gpus, 1, 0, 3, 10))
 
 	require.True(t, disableMmapForHostPressure(
 		"linux",

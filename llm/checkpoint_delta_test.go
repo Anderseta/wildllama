@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -28,17 +29,17 @@ func TestCheckpointDeltaRecords(t *testing.T) {
 	base := []byte("0123456789abcdef")
 	records := append(copyRecord(8, 4), 1, 2, 0, 0, 0, 'x', 'y', 0)
 	var out bytes.Buffer
-	n, err := expandCheckpoint(bytes.NewReader(records), bytes.NewReader(base), 16, &out, 10)
+	n, err := expandCheckpoint(t.Context(), bytes.NewReader(records), bytes.NewReader(base), 16, &out, 10)
 	if err != nil || n != 10 || out.String() != "456789abxy" {
 		t.Fatal(out.String(), n, err)
 	}
 	for _, bad := range [][]byte{records[:len(records)-1], append(bytes.Clone(records), 0), copyRecord(2, 15),
 		copyRecord(1, ^uint64(0)), {1, 2, 0, 0, 0, 5}, {1, 0, 0, 0, 0}, {9}, {0}} {
-		if _, err := expandCheckpoint(bytes.NewReader(bad), bytes.NewReader(base), 16, io.Discard, 10); err == nil {
+		if _, err := expandCheckpoint(t.Context(), bytes.NewReader(bad), bytes.NewReader(base), 16, io.Discard, 10); err == nil {
 			t.Fatalf("accepted corrupt delta %x", bad)
 		}
 	}
-	if _, err := expandCheckpoint(bytes.NewReader(records), bytes.NewReader(base), 16, io.Discard, 9); err == nil {
+	if _, err := expandCheckpoint(t.Context(), bytes.NewReader(records), bytes.NewReader(base), 16, io.Discard, 9); err == nil {
 		t.Fatal("expanded beyond budget")
 	}
 }
@@ -65,6 +66,31 @@ func TestCheckpointDeltaReadsAcrossSmallBuffers(t *testing.T) {
 	}
 }
 
+type cancelCheckpointWrite struct{ cancel context.CancelFunc }
+
+func (w cancelCheckpointWrite) Write(p []byte) (int, error) {
+	w.cancel()
+	return len(p), nil
+}
+
+func TestCancelledCheckpointRestoreStopsReading(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	base := bytes.Repeat([]byte("x"), 1024)
+	records := append(append(copyRecord(1024, 0), copyRecord(1024, 0)...), 0)
+	n, err := expandCheckpoint(ctx, bytes.NewReader(records), bytes.NewReader(base), 1024, cancelCheckpointWrite{cancel}, 2048)
+	if !errors.Is(err, context.Canceled) || n != 1024 {
+		t.Fatalf("continued past cancellation: n=%d err=%v", n, err)
+	}
+	path := filepath.Join(t.TempDir(), "full.slot")
+	if err := os.WriteFile(path, base, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handoffChecksum(ctx, path, 1024); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled checksum returned %v", err)
+	}
+}
+
 func BenchmarkCheckpointDeltaRead(b *testing.B) {
 	base := make([]byte, 2<<20)
 	for _, step := range []int{512, 65536} {
@@ -76,7 +102,7 @@ func BenchmarkCheckpointDeltaRead(b *testing.B) {
 		b.Run(fmt.Sprint(step), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				n, err := expandCheckpoint(bytes.NewReader(data), bytes.NewReader(base), int64(len(base)), io.Discard, int64(len(base)))
+				n, err := expandCheckpoint(b.Context(), bytes.NewReader(data), bytes.NewReader(base), int64(len(base)), io.Discard, int64(len(base)))
 				if err != nil || n != int64(len(base)) {
 					b.Fatal(n, err)
 				}
@@ -101,20 +127,20 @@ func TestCheckpointDeltaIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := filepath.Join(dir, "restore")
-	n, err := c.materialize(src, dst, int64(len(data)), 1024)
+	n, err := c.materialize(t.Context(), src, dst, int64(len(data)), 1024)
 	got, _ := os.ReadFile(dst)
 	if err != nil || n != 40 || !bytes.Equal(got, base[6:46]) {
 		t.Fatal(n, err, string(got))
 	}
 	other := c
 	other.owner = strings.Repeat("c", 64)
-	if _, err := other.materialize(src, dst+"2", int64(len(data)), 1024); err == nil {
+	if _, err := other.materialize(t.Context(), src, dst+"2", int64(len(data)), 1024); err == nil {
 		t.Fatal("cross-session base")
 	}
 	if err = os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte("z"), len(base)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.materialize(src, dst+"3", int64(len(data)), 1024); err == nil {
+	if _, err := c.materialize(t.Context(), src, dst+"3", int64(len(data)), 1024); err == nil {
 		t.Fatal("accepted modified keyframe")
 	}
 }
@@ -221,5 +247,32 @@ func TestCheckpointQuotaRecoversAfterReduction(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(c.directory, good)); err != nil {
 		t.Fatal("lost usable slot", err)
+	}
+}
+
+func TestCheckpointQuotaDoesNotKeepUnusableDeltaOverFullSlot(t *testing.T) {
+	c := chatCheckpoint{directory: t.TempDir(), owner: strings.Repeat("a", 64), runtime: strings.Repeat("b", 64), maxFile: 100, budget: 300}
+	save := func(data []byte) checkpointFile {
+		t.Helper()
+		f := checkpointFile{name: fmt.Sprintf("%s%x.slot", c.prefix(), sha256.Sum256(data)), size: int64(len(data))}
+		if err := os.WriteFile(filepath.Join(c.directory, f.name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	oversizedBase := save(bytes.Repeat([]byte("a"), 120))
+	delta := save(append(append([]byte(deltaMagic+oversizedBase.name[130:194]), copyRecord(30, 0)...), 0))
+	full := save(bytes.Repeat([]byte("b"), 50))
+	files := []checkpointFile{delta, full, oversizedBase}
+	if !c.reserveSaveSpace(files, delta.size+full.size+oversizedBase.size) {
+		t.Fatal("could not reserve enough space")
+	}
+	if _, err := os.Stat(filepath.Join(c.directory, full.name)); err != nil {
+		t.Fatal("evicted the last usable full checkpoint:", err)
+	}
+	for _, removed := range []checkpointFile{delta, oversizedBase} {
+		if _, err := os.Stat(filepath.Join(c.directory, removed.name)); !os.IsNotExist(err) {
+			t.Fatalf("unusable file %s still consumes quota: %v", removed.name, err)
+		}
 	}
 }
