@@ -129,6 +129,9 @@ func TestWanVideoReferenceToStream(t *testing.T) {
 	}
 	saved := call("PUT", "/api/videos/config?mode=i2v", profile)
 	require.Equal(t, 200, saved.Code, saved.Body.String())
+	var wan struct{ Limits imagegen.VideoLimits }
+	require.NoError(t, json.Unmarshal(saved.Body.Bytes(), &wan))
+	require.Equal(t, profile.runtimeProfile("i2v").VideoLimits(), wan.Limits)
 	invalid := profile
 	invalid.AttentionBackend = "unknown"
 	require.Equal(t, 400, call("PUT", "/api/videos/config?mode=i2v", invalid).Code)
@@ -256,6 +259,7 @@ func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	var result struct {
 		Profile    videoProfile
 		Components []imagegen.Component
+		Limits     imagegen.VideoLimits
 	}
 	require.NoError(t, json.Unmarshal(get.Body.Bytes(), &result))
 	require.Len(t, result.Components, 4)
@@ -265,10 +269,14 @@ func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	require.Contains(t, get.Body.String(), `"attention_backends":["flash","sage"]`)
 	require.Equal(t, 8, p.Steps)
 	require.Equal(t, 24, p.FPS)
-	p.Frames = 73
+	require.Equal(t, imagegen.VideoLimits{MinFrames: 5, MaxFrames: 362, FrameStep: 17, MinFPS: 24, MaxFPS: 24}, result.Limits)
+	p.Frames = result.Limits.MaxFrames
 	p.AttentionBackend = imagegen.MiniMaxAttentionSage
 	body, err := json.Marshal(p)
 	require.NoError(t, err)
+	estimate := imageTestHTTP(router, "POST", "/api/videos/memory?mode=t2v&recipe="+recipe, body, "application/json")
+	require.Equal(t, 200, estimate.Code, estimate.Body.String())
+	require.Contains(t, estimate.Body.String(), `"latent_frames":107`)
 	require.Equal(t, 200, imageTestHTTP(router, "PUT", url, body, "application/json").Code)
 	require.Equal(t, 400, imageTestHTTP(router, "PUT", "/api/videos/config", body, "application/json").Code)
 	other, err := svc.loadVideoRecipe("i2v", recipe)
@@ -288,7 +296,7 @@ func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	installed, err := svc.loadVideoRecipe("i2v", recipe)
 	require.NoError(t, err)
 	require.Equal(t, files["audio_vae"], installed.AudioVAE)
-	require.Equal(t, 73, installed.Frames)
+	require.Equal(t, p.Frames, installed.Frames)
 	require.Equal(t, imagegen.MiniMaxAttentionSage, installed.AttentionBackend)
 	wan, err := svc.loadVideoProfile("i2v")
 	require.NoError(t, err)

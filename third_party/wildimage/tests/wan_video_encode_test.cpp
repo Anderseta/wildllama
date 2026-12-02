@@ -10,7 +10,7 @@
 int main(int argc, char** argv) {
     if (argc != 4) return 2;
     const int frames = std::atoi(argv[2]);
-    if (frames < 5 || frames > 241 || (frames - 1) % 4 != 0) return 2;
+    if (frames < 5 || frames > 4093 || (frames - 1) % 4 != 0) return 2;
     const bool compare = std::strcmp(argv[3], "compare") == 0;
     if (!compare && std::strcmp(argv[3], "long") != 0) return 2;
     auto backend = sd_backend_cpu_init();

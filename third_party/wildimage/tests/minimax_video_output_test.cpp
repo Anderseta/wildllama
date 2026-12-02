@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
         rotations(1,1,1,image);
         rotations(7,9,5,image);
     }
-    for (int count = 5; count <= 226; count += 17) {
+    for (int count = 5; count <= 362; count += 17) {
         for (int tail : {5,7}) for (int limit : {1, count-1, count, 0}) {
             int n1 = 0, n2 = 0;
             auto* a = decode(false,11,13,count,tail,limit,n1);

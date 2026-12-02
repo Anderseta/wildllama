@@ -61,7 +61,7 @@ int main(int argc, char**) {
         auto tile = fixture(13,7,23+tail,2);
         auto alternate = tile;
         for (float& value : alternate.values()) value += 1.f;
-        for (int frames = 5; frames <= 241; frames += 17) {
+        for (int frames = 5; frames <= 362; frames += 17) {
             const int chunks = std::max(1, (frames-5)/17);
             const int expected = std::min(frames, chunks*17+tail);
             equal(reference(tile,chunks,expected,&alternate), assemble(tile,chunks,expected,&alternate));

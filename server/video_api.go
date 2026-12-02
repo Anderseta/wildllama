@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -213,20 +214,25 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	// Wan Rapid 14B has width 5120 and three F32 Q/K/V projections. Its
 	// spatial VAE stride is 8 and its transformer uses 2x2 latent patches.
 	tokens := int64(p.Width/16) * int64(p.Height/16) * int64(latentFrames)
-	result := gin.H{"rgb_float_bytes": p.RGBFloatBytes(p.Width, p.Height), "latent_frames": latentFrames,
+	result := gin.H{"rgb_float_bytes": p.RGBFloatBytes(p.Width, p.Height), "frame_buffer_bytes": p.FrameBufferBytes(profile.Profile), "latent_frames": latentFrames,
 		"wan14b_qkv_bytes": tokens * 5120 * 3 * 4}
 	if profile.IsMiniMaxVideo() {
 		delete(result, "wan14b_qkv_bytes")
 		result["latent_frames"] = 2 + 5*((p.Frames-5)/17)
 	}
+	var totalPhysical uint64
 	if mem, err := discover.GetCPUMem(); err == nil {
+		totalPhysical = mem.TotalMemory
 		result["free_ram_bytes"] = mem.FreeMemory
 		if mem.CommitLimit > 0 {
 			result["available_commit_bytes"] = mem.CommitAvailable
 		}
 	}
+	if err := p.CheckFrameMemory(profile.Profile, totalPhysical); err != nil {
+		result["frame_memory_error"] = err.Error()
+	}
 	v.mu.Lock()
-	nearest := 242
+	nearest := math.MaxInt
 	for i := len(v.jobs) - 1; i >= 0; i-- {
 		job := v.jobs[i]
 		if job.Status != "completed" || job.Video == nil || job.Generation == nil || job.Memory == nil || job.Memory.PeakRSSBytes == 0 {
@@ -296,7 +302,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	v.mu.Lock()
 	out, modelsDir := v.config.OutputDir, v.config.ModelsDir
 	v.mu.Unlock()
-	response := gin.H{"profile": profile, "output_dir": filepath.Join(out, "videos")}
+	response := gin.H{"profile": profile, "output_dir": filepath.Join(out, "videos"), "limits": profile.runtimeProfile(mode).VideoLimits()}
 	if recipe == imagegen.MiniMaxVideoPackageID {
 		files := imagegen.MiniMaxVideoComponents()
 		response["attention_backends"] = []string{imagegen.MiniMaxAttentionFlash, imagegen.MiniMaxAttentionSage}
@@ -439,6 +445,11 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		return
 	}
 	profile := p.runtimeProfile(mode)
+	mem, _ := discover.GetCPUMem()
+	if err := p.CheckFrameMemory(profile.Profile, mem.TotalMemory); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if req.PreparedFrame && (mode != "i2v" || !exists || asset.Width != p.Width || asset.Height != p.Height) {
 		c.JSON(409, gin.H{"error": "O primeiro quadro diverge da resolução do perfil atual. Recarregue o perfil e confira o recorte."})
 		return

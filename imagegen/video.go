@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -33,6 +34,25 @@ type VideoOptions struct {
 	FPS              int    `json:"fps"`
 	AllowCPUFallback bool   `json:"allow_cpu_fallback,omitempty"`
 	AttentionBackend string `json:"attention_backend,omitempty"`
+}
+
+type VideoLimits struct {
+	MinFrames int `json:"min_frames"`
+	MaxFrames int `json:"max_frames"`
+	FrameStep int `json:"frame_step"`
+	MinFPS    int `json:"min_fps"`
+	MaxFPS    int `json:"max_fps"`
+}
+
+// The H3 audiovisual timeline advances by 17 frames per block. The native
+// 15-second preset uses 21 blocks after its 5 initial frames (362 at 24 FPS).
+func (p Profile) VideoLimits() VideoLimits {
+	if p.IsMiniMaxVideo() {
+		return VideoLimits{MinFrames: 5, MaxFrames: 362, FrameStep: 17, MinFPS: 24, MaxFPS: 24}
+	}
+	// Wan exposes 1024 temporal RoPE positions. The VAE emits its first
+	// frame followed by four output frames for each further latent position.
+	return VideoLimits{MinFrames: 5, MaxFrames: 1 + 4*(1024-1), FrameStep: 4, MinFPS: 1, MaxFPS: 60}
 }
 
 func (v VideoOptions) AttentionPreference() string {
@@ -125,34 +145,67 @@ func (v VideoOptions) RGBFloatBytes(width, height int) int64 {
 	return int64(width) * int64(height) * int64(v.Frames) * 3 * 4
 }
 
-func (v VideoOptions) ValidateFor(p Profile) error {
-	if !p.IsMiniMaxVideo() {
-		return v.Validate()
+// H3 packs the decoded chunks directly into RGB8 output frames. Wan decodes
+// an entire float32 clip first. Neither figure includes model weights or scratch.
+func (v VideoOptions) FrameBufferBytes(p Profile) int64 {
+	bytes := v.RGBFloatBytes(p.Width, p.Height)
+	if p.IsMiniMaxVideo() {
+		return bytes / 4
 	}
-	if v.FPS != 24 || v.Frames < 5 || v.Frames > 241 || (v.Frames-5)%17 != 0 {
-		return errors.New("MiniMax H3 usa 24 FPS e contagens de 5 + 17n quadros")
+	return bytes
+}
+
+func (v VideoOptions) CheckFrameMemory(p Profile, totalPhysical uint64) error {
+	required := v.FrameBufferBytes(p)
+	var limitMiB uint64
+	var source string
+	if totalPhysical > 0 && uint64(required) > totalPhysical {
+		limitMiB, source = totalPhysical>>20, "a máquina tem"
 	}
-	switch v.MiniMaxAttentionPreference() {
-	case MiniMaxAttentionFlash, MiniMaxAttentionSage:
-	default:
-		return errors.New("atenção inválida para o MiniMax H3")
+	if p.MaxRAMMiB > 0 && required > int64(p.MaxRAMMiB)<<20 && (source == "" || uint64(p.MaxRAMMiB) <= limitMiB) {
+		limitMiB, source = uint64(p.MaxRAMMiB), "o perfil permite"
+	}
+	if source != "" {
+		return fmt.Errorf("o tensor RGB do vídeo exige pelo menos %d MiB de RAM para %d quadros em %d × %d. %s %d MiB. Reduza os quadros ou a resolução",
+			(required+(1<<20)-1)>>20, v.Frames, p.Width, p.Height, source, limitMiB)
 	}
 	return nil
 }
 
-func (v VideoOptions) Validate() error {
+func (v VideoOptions) ValidateFor(p Profile) error {
+	limits := p.VideoLimits()
+	if v.Frames < limits.MinFrames || v.Frames > limits.MaxFrames || (v.Frames-limits.MinFrames)%limits.FrameStep != 0 {
+		return fmt.Errorf("selecione de %d a %d quadros, em incrementos de %d", limits.MinFrames, limits.MaxFrames, limits.FrameStep)
+	}
+	// Tensor::randn passes the number of latent elements to the native RNG
+	// as uint32. Reject an unrepresentable shape before allocating anything.
+	if p.IsWanRapid() && WanLatentBytes(p.Width, p.Height, v.Frames)/4 > math.MaxUint32 {
+		return errors.New("o tensor de ruído do Wan excede o limite do motor. Reduza os quadros ou a resolução")
+	}
+	if v.FPS < limits.MinFPS || v.FPS > limits.MaxFPS {
+		if limits.MinFPS == limits.MaxFPS {
+			return fmt.Errorf("este modelo usa %d FPS", limits.MinFPS)
+		}
+		return fmt.Errorf("selecione entre %d e %d FPS", limits.MinFPS, limits.MaxFPS)
+	}
+	if p.IsMiniMaxVideo() {
+		switch v.MiniMaxAttentionPreference() {
+		case MiniMaxAttentionFlash, MiniMaxAttentionSage:
+			return nil
+		default:
+			return errors.New("atenção inválida para o MiniMax H3")
+		}
+	}
 	switch v.AttentionPreference() {
 	case WanAttentionCuTe, WanAttentionSageFP8:
+		return nil
 	default:
 		return errors.New("unknown Wan attention backend")
 	}
-	if v.Frames < 5 || v.Frames > 241 || (v.Frames-1)%4 != 0 {
-		return errors.New("Wan requires 4n+1 frames between 5 and 241")
-	}
-	if v.FPS < 1 || v.FPS > 60 {
-		return errors.New("video FPS must be between 1 and 60")
-	}
-	return nil
+}
+
+func (v VideoOptions) Validate() error {
+	return v.ValidateFor(Profile{ModelID: WanRapidI2V})
 }
 
 // OutputSpaceBudget uses an uncompressed frame allowance, including room for the container.
@@ -222,7 +275,7 @@ func checkWebM(path string, frames, width, height int, requireAudio bool) error 
 // Wan writes independently decodable VP8 keyframes at constant FPS. Rewrap
 // the compressed center frame as WebP without decoding or transcoding it.
 func MiddleVideoWebP(file *os.File, frames int) ([]byte, error) {
-	if frames < 1 || frames > 241 {
+	if frames < 1 {
 		return nil, errors.New("invalid frame count")
 	}
 	var poster []byte

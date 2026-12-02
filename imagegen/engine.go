@@ -332,9 +332,10 @@ func validateImageInputs(p Profile, r Request) error {
 	if err := ValidateProfile(p); err != nil {
 		return err
 	}
-	if r.Video != nil && p.MaxRAMMiB > 0 && r.Video.RGBFloatBytes(p.Width, p.Height) > int64(p.MaxRAMMiB)<<20 {
-		return fmt.Errorf("o tensor RGB do vídeo exige pelo menos %d MiB de RAM para %d quadros em %d × %d; o perfil permite %d MiB",
-			(r.Video.RGBFloatBytes(p.Width, p.Height)+(1<<20)-1)>>20, r.Video.Frames, p.Width, p.Height, p.MaxRAMMiB)
+	if r.Video != nil {
+		if err := r.Video.CheckFrameMemory(p, 0); err != nil {
+			return err
+		}
 	}
 	if err := ValidateImagePrompts(r.Prompt, r.NegativePrompt); err != nil {
 		return err

@@ -42,6 +42,41 @@ func TestWanVideoPosterPreservesExactMiddlePacket(t *testing.T) {
 	require.Equal(t, data[offsets[2]:offsets[2]+size], poster[20:20+size])
 }
 
+func TestMiniMaxLongestClipAndPoster(t *testing.T) {
+	const frames = 362
+	// One small cluster per frame, each with a VP8 keyframe and an audio packet.
+	data := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff}
+	for i := range frames {
+		data = append(data, 0x1f, 0x43, 0xb6, 0x75, 0x97, 0xa3, 0x8e, 0x81, 0, 0, 0x80,
+			0, 0, 0, 0x9d, 0x01, 0x2a, 0, 0, 0, byte(i), 0xa3, 0x85, 0x82, 0, 0, 0x80, 0)
+	}
+	path := filepath.Join(t.TempDir(), "long.webm")
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	require.NoError(t, checkWebM(path, frames, 0, 0, true))
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer f.Close()
+	poster, err := MiddleVideoWebP(f, frames)
+	require.NoError(t, err)
+	require.Equal(t, byte(frames/2), poster[len(poster)-1])
+}
+
+func TestVideoFrameMemoryLimits(t *testing.T) {
+	wan := Profile{ModelID: WanRapidI2V, Width: 1024, Height: 768}
+	long := VideoOptions{Frames: 4093, FPS: 22}
+	require.NoError(t, long.ValidateFor(wan))
+	require.ErrorContains(t, long.CheckFrameMemory(wan, 32<<30), "Reduza os quadros")
+	wan.Width, wan.Height = 4096, 4096
+	require.ErrorContains(t, long.ValidateFor(wan), "tensor de ruído")
+	// The packed H3 output fits even though a float32 copy of the clip would exceed this cap.
+	h3 := Profile{ModelID: MiniMaxVideoI2V, Width: 1024, Height: 768, MaxRAMMiB: 1024}
+	clip := VideoOptions{Frames: 362, FPS: 24}
+	require.Equal(t, int64(1024*768*362*3), clip.FrameBufferBytes(h3))
+	require.NoError(t, clip.CheckFrameMemory(h3, 32<<30))
+	h3.MaxRAMMiB = 512
+	require.ErrorContains(t, clip.CheckFrameMemory(h3, 32<<30), "perfil permite 512 MiB")
+}
+
 func TestWanVideoLateFailurePreservesCompletedFile(t *testing.T) {
 	dir := t.TempDir()
 	exe, err := os.Executable()
@@ -278,6 +313,11 @@ func TestWanVideoModesAndArguments(t *testing.T) {
 	require.NotContains(t, args, "--init-img")
 	r.Video.Frames = 32
 	require.Error(t, validateVideoMode(p, r))
+	r.Video.Frames = 4093
+	require.NoError(t, validateVideoMode(p, r))
+	require.Equal(t, "4093", imageArgument(t, buildArguments(p, r, "dir", "film.webm", 42), "--video-frames"))
+	r.Video.Frames += 4
+	require.Error(t, validateVideoMode(p, r))
 }
 
 func TestWanRestoresOnlyPublishedSamplerSteps(t *testing.T) {
@@ -330,7 +370,10 @@ func TestMiniMaxVideoNativeProfileAndAudio(t *testing.T) {
 	require.Error(t, validateVideoMode(p, r))
 	r.ReferenceImages = nil
 	require.NoError(t, validateVideoMode(p, r))
-	for _, bad := range []VideoOptions{{Frames: 33, FPS: 24}, {Frames: 56, FPS: 16}, {Frames: 56, FPS: 24, AttentionBackend: WanAttentionSageFP8}} {
+	r.Video.Frames = 362
+	require.NoError(t, validateVideoMode(p, r))
+	require.Equal(t, "362", imageArgument(t, buildArguments(p, r, "dir", "film.webm", 17), "--video-frames"))
+	for _, bad := range []VideoOptions{{Frames: 33, FPS: 24}, {Frames: 379, FPS: 24}, {Frames: 56, FPS: 16}, {Frames: 56, FPS: 24, AttentionBackend: WanAttentionSageFP8}} {
 		r.Video = &bad
 		require.Error(t, validateVideoMode(p, r))
 	}
