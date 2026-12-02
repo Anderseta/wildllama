@@ -1,0 +1,311 @@
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "qwen35-attention-gate.h"
+ 
+ #include <cstdlib>
+ #include <cstring>
+@@ -313,7 +314,7 @@
+         ggml_element_size(Qcur_full) * n_embd_head * 2,
+         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+         ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
++    gate = qwen35_prepare_attention_gate(ctx0, gate, model.layers[il].wo, cparams.cb_eval != nullptr);
+     cb(gate, "gate_reshaped", il);
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+@@ -346,7 +347,7 @@
+     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+     cb(gate_sigmoid, "gate_sigmoid", il);
+ 
+-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
++    cur = qwen35_mul_attention_gate(ctx0, cur, gate_sigmoid);
+     cb(cur, "attn_gated", il);
+ 
+     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+@@ -635,7 +636,7 @@
+             ggml_element_size(Qcur_full) * n_embd_head * 2,
+             ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+             ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
++    gate = qwen35_prepare_attention_gate(ctx0, gate, model.layers[il].wo, cparams.cb_eval != nullptr);
+     cb(gate, "mtp_gate", il);
+ 
+     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+@@ -663,7 +664,7 @@
+     }
+     cb(cur, "mtp_attn_pregate", il);
+ 
+-    cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
++    cur = qwen35_mul_attention_gate(ctx0, cur, ggml_sigmoid(ctx0, gate));
+     cur = build_lora_mm(layer.wo, cur, layer.wo_s);
+     cb(cur, "mtp_attn_out", il);
+ 
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "qwen35-attention-gate.h"
+ #include "llama-memory-recurrent.h"
+ 
+ void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
+@@ -312,7 +313,7 @@
+         ggml_element_size(Qcur_full) * n_embd_head * 2,
+         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+         ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
++    gate = qwen35_prepare_attention_gate(ctx0, gate, model.layers[il].wo, cparams.cb_eval != nullptr);
+     cb(gate, "gate_reshaped", il);
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+@@ -345,7 +346,7 @@
+     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+     cb(gate_sigmoid, "gate_sigmoid", il);
+ 
+-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
++    cur = qwen35_mul_attention_gate(ctx0, cur, gate_sigmoid);
+     cb(cur, "attn_gated", il);
+ 
+     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+@@ -640,7 +641,7 @@
+             ggml_element_size(Qcur_full) * n_embd_head * 2,
+             ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+             ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
++    gate = qwen35_prepare_attention_gate(ctx0, gate, model.layers[il].wo, cparams.cb_eval != nullptr);
+     cb(gate, "mtp_gate", il);
+ 
+     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+@@ -665,7 +666,7 @@
+             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+     cb(cur, "mtp_attn_pregate", il);
+ 
+-    cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
++    cur = qwen35_mul_attention_gate(ctx0, cur, ggml_sigmoid(ctx0, gate));
+     cur = build_lora_mm(layer.wo, cur, layer.wo_s);
+     cb(cur, "mtp_attn_out", il);
+ 
+diff --git a/src/models/qwen35-attention-gate.h b/src/models/qwen35-attention-gate.h
+new file mode 100644
+--- /dev/null
++++ b/src/models/qwen35-attention-gate.h
+@@ -0,0 +1,37 @@
++#pragma once
++
++#include "ggml-backend.h"
++#include <cstring>
++
++// Qwen stores [Q_head | gate_head] pairs in the same projection. A sigmoid on
++// the second half can read each padded row in place on the CUDA backend.
++inline ggml_tensor * qwen35_prepare_attention_gate(
++        ggml_context * ctx, ggml_tensor * gate, const ggml_tensor * projection, bool inspect) {
++    // Small decode/verification batches already fit in cache. Pitched reads
++    // pay off on the measured 256-wide CUDA prefill once the packed copy is large.
++    const bool large_prefill = gate->ne[0] == 256 && gate->ne[2] >= 128 &&
++                               ggml_nelements(gate) >= 128 * 1024;
++    if (!inspect && large_prefill && gate->type == GGML_TYPE_F32 &&
++        ggml_is_contiguous_1(gate) && projection && projection->buffer) {
++        auto * type = ggml_backend_buffer_get_type(projection->buffer);
++        auto * dev = ggml_backend_buft_get_device(type);
++        // Pinned host and row-split weights can also belong to the CUDA registry.
++        if (dev && !ggml_backend_buft_is_host(type) && type == ggml_backend_dev_buffer_type(dev) &&
++            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
++            return gate;
++        }
++    }
++    return ggml_cont_2d(ctx, gate, gate->ne[0] * gate->ne[1], gate->ne[2]);
++}
++
++inline ggml_tensor * qwen35_mul_attention_gate(ggml_context * ctx, ggml_tensor * attn, ggml_tensor * activated) {
++    if (ggml_are_same_shape(attn, activated)) {
++        return ggml_mul(ctx, attn, activated);
++    }
++    if (!ggml_is_contiguous(attn)) {
++        return ggml_mul(ctx, attn, ggml_reshape_2d(ctx, activated, attn->ne[0], attn->ne[1]));
++    }
++    // Match head rows for the existing stride-aware sigmoid/multiply fusion.
++    auto * result = ggml_mul(ctx, ggml_reshape(ctx, attn, activated), activated);
++    return ggml_reshape_2d(ctx, result, attn->ne[0], attn->ne[1]);
++}
+diff --git a/tests/test-qwen-attention-gate.cpp b/tests/test-qwen-attention-gate.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test-qwen-attention-gate.cpp
+@@ -0,0 +1,174 @@
++#include "ggml-cpp.h"
++#include "../src/models/qwen35-attention-gate.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <stdexcept>
++#include <vector>
++
++static void require(bool ok, const char * msg) {
++    if (!ok) throw std::runtime_error(msg);
++}
++
++static void initialize(ggml_tensor * tensor, int salt) {
++    std::vector<float> values(ggml_nelements(tensor));
++    for (size_t i = 0; i < values.size(); ++i) {
++        const int value = int((i * 37 + (i / 31) * 23 + salt) % 251) - 125;
++        values[i] = float(value) / 128.f;
++    }
++    ggml_backend_tensor_set(tensor, values.data(), 0, ggml_nbytes(tensor));
++}
++
++struct gate_graph {
++    ggml_context_ptr ctx{ggml_init({1 << 20, nullptr, true})};
++    ggml_backend_buffer_ptr buffer;
++    ggml_cgraph * graph;
++    ggml_tensor * output;
++    ggml_tensor * prepared;
++    bool direct;
++
++    gate_graph(ggml_backend_t backend, ggml_tensor * projection, int heads, int tokens,
++               bool inspect, bool project, bool force_view = false) {
++        auto * c = ctx.get();
++        const int width = projection->ne[0] / heads, full = width * heads;
++        auto * packed = ggml_new_tensor_2d(c, GGML_TYPE_F32, 2 * full, tokens);
++        auto * attn = ggml_new_tensor_2d(c, GGML_TYPE_F32, full, tokens);
++        auto * gate = ggml_view_3d(c, packed, width, heads, tokens,
++                                   sizeof(float) * width * 2, sizeof(float) * full * 2, sizeof(float) * width);
++        prepared = force_view ? gate : qwen35_prepare_attention_gate(c, gate, projection, inspect);
++        direct = prepared == gate;
++        auto * gated = qwen35_mul_attention_gate(c, attn, ggml_sigmoid(c, prepared));
++        output = gated;
++        ggml_tensor * down = nullptr, * up = nullptr;
++        if (project) {
++            down = ggml_new_tensor_2d(c, GGML_TYPE_F32, full, 3);
++            up   = ggml_new_tensor_2d(c, GGML_TYPE_F32, 3, projection->ne[1]);
++            auto * base = ggml_mul_mat(c, projection, gated);
++            auto * lora = ggml_mul_mat(c, up, ggml_mul_mat(c, down, gated));
++            output = ggml_add(c, base, ggml_scale(c, lora, 0.375f));
++        }
++        graph = ggml_new_graph_custom(c, 96, false);
++        ggml_build_forward_expand(graph, output);
++        buffer.reset(ggml_backend_alloc_ctx_tensors(c, backend));
++        require(bool(buffer), "graph allocation");
++        initialize(attn, 17);
++        initialize(packed, 31);
++        if (down) { initialize(down, 57); initialize(up, 83); }
++    }
++
++    std::vector<uint8_t> read(ggml_backend_t backend) {
++        require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "compute");
++        std::vector<uint8_t> values(ggml_nbytes(output));
++        ggml_backend_tensor_get(output, values.data(), 0, ggml_nbytes(output));
++        return values;
++    }
++    double measure(ggml_backend_t backend) {
++        constexpr int repeats = 48;
++        auto start = std::chrono::steady_clock::now();
++        for (int r = 0; r < repeats; ++r) {
++            require(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS, "benchmark compute");
++        }
++        ggml_backend_synchronize(backend);
++        return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now() - start).count() / repeats;
++    }
++};
++
++int main(int argc, char ** argv) {
++    try {
++        ggml_backend_load_all();
++        ggml_backend_dev_t device = nullptr;
++        const char * requested = argc > 1 && !std::strcmp(argv[1], "--cuda") ? "CUDA" : "CPU";
++        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++            auto * candidate = ggml_backend_dev_get(i);
++            if (!std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(candidate)), requested)) {
++                device = candidate;
++                break;
++            }
++        }
++        if (!device) return 77;
++        ggml_backend_ptr backend(ggml_backend_dev_init(device,nullptr));
++        require(bool(backend), "backend init");
++        const bool cuda = std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "CUDA") == 0;
++        const bool bench = argc > 2 && !std::strcmp(argv[2],"--bench");
++        // Exercise both sides of the prefill threshold and the smaller projection/LoRA.
++        for (int n : {1, 3, 127, 128, 256}) {
++            for (bool project : {false, true}) {
++                const int heads = project ? 4 : 16;
++                ggml_context_ptr weights(ggml_init({64 << 10, nullptr, true}));
++                auto * w = ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, 256 * heads, project ? 128 : 1);
++                ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(weights.get(), backend.get()));
++                require(bool(buf), "projection buffer");
++                initialize(w, 7);
++                gate_graph ref(backend.get(), w, heads, n, true, project);
++                gate_graph curr(backend.get(), w, heads, n, false, project);
++                require(!ref.direct, "inspection must preserve the packed tensor");
++                require(curr.direct == (cuda && n >= 128), "unexpected backend gate selection");
++                for (int i = 0; i < 3; ++i) {
++                    require(ref.read(backend.get()) == curr.read(backend.get()), "gate output differs");
++                }
++                // Exercise the strided unfused CPU operation as a scheduling fallback.
++                if (!cuda) {
++                    gate_graph strided(backend.get(), w, heads, n, false, project, true);
++                    require(ref.read(backend.get()) == strided.read(backend.get()), "CPU stride fallback differs");
++                }
++                if (bench && cuda) {
++                    std::array<double,9> a{},b{};
++                    for (size_t i=0;i<a.size();++i) {
++                        if (i%2) { b[i]=curr.measure(backend.get()); a[i]=ref.measure(backend.get()); }
++                        else { a[i]=ref.measure(backend.get()); b[i]=curr.measure(backend.get()); }
++                    }
++                    std::sort(a.begin(),a.end()); std::sort(b.begin(),b.end());
++                    std::printf("n=%d heads=%d projection_lora=%d packed=%.3f selected=%.3f us\n",n,heads,int(project),a[4],b[4]);
++                }
++            }
++        }
++        if (cuda) {
++            // CUDA_Host and CUDA_Split are owned by the same registry as device memory.
++            auto * registry = ggml_backend_dev_backend_reg(device);
++            auto get_split = reinterpret_cast<ggml_backend_split_buffer_type_t>(
++                    ggml_backend_reg_get_proc_address(registry, "ggml_backend_split_buffer_type"));
++            auto * split = get_split ? get_split(0, nullptr) : nullptr;
++            for (auto * type : {ggml_backend_dev_host_buffer_type(device), split}) {
++                if (!type) continue;
++                ggml_context_ptr meta(ggml_init({64 << 10, nullptr, true}));
++                auto * c = meta.get();
++                auto * w = ggml_new_tensor_2d(c, GGML_TYPE_F32, 1024, 64);
++                ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(c, type));
++                require(bool(buf), "host/split projection allocation");
++                auto * src = ggml_new_tensor_2d(c, GGML_TYPE_F32, 2048, 128);
++                auto * gate = ggml_view_3d(c, src, 256, 4, 128, 512 * sizeof(float),
++                                           2048 * sizeof(float), 256 * sizeof(float));
++                require(qwen35_prepare_attention_gate(c, gate, w, false)->op == GGML_OP_CONT,
++                        "host/split projection must preserve the previous placement");
++                std::printf("PASS: %s stayed packed\n", ggml_backend_buft_name(type));
++            }
++        }
++        // An unplaced projection, an unmeasured width, and a narrow projection stay packed.
++        {
++            ggml_context_ptr meta(ggml_init({64 << 10, nullptr, true}));
++            auto * c = meta.get();
++            auto * projection = ggml_new_tensor_1d(c, GGML_TYPE_F32, 16);
++            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(c, backend.get()));
++            require(bool(buf), "placement test buffer");
++            for (int width : {128, 256}) {
++                const int heads = width == 256 ? 2 : 16;
++                auto * source = ggml_new_tensor_2d(c, GGML_TYPE_F32, 2 * width * heads, 128);
++                auto * view = ggml_view_3d(c, source, width, heads, 128, 2 * width * sizeof(float),
++                                           2 * width * heads * sizeof(float), width * sizeof(float));
++                require(qwen35_prepare_attention_gate(c, view, projection, false)->op == GGML_OP_CONT,
++                        "untested geometry must stay packed");
++                require(qwen35_prepare_attention_gate(c, view, nullptr, false)->op == GGML_OP_CONT,
++                        "unplaced projection must stay packed");
++            }
++        }
++        std::printf("PASS: %s gate and projection/LoRA agree byte for byte\n", ggml_backend_dev_name(device));
++        return 0;
++    } catch (const std::exception & e) {
++        std::fprintf(stderr,"FAIL: %s\n",e.what());
++        return 1;
++    }
++}

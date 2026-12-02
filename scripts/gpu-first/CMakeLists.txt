@@ -456,6 +456,17 @@ foreach(portable_policy IN ITEMS test-execution-plan test-prefill-batch-contract
     target_compile_features(${portable_policy} PRIVATE cxx_std_17)
     add_test(NAME ${portable_policy} COMMAND ${portable_policy})
 endforeach()
+validation_target(test-qwen-attention-gate ggml)
+add_dependencies(test-qwen-attention-gate ggml-cpu)
+add_test(NAME qwen-attention-gate-cpu COMMAND test-qwen-attention-gate)
+set_tests_properties(qwen-attention-gate-cpu PROPERTIES ENVIRONMENT "GGML_BACKEND_PATH=$<TARGET_FILE:ggml-cpu>")
+if(TARGET ggml-cuda)
+    add_dependencies(test-qwen-attention-gate ggml-cuda)
+    add_test(NAME qwen-attention-gate-cuda COMMAND test-qwen-attention-gate --cuda)
+    set_tests_properties(qwen-attention-gate-cuda PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+        ENVIRONMENT "GGML_BACKEND_PATH=$<TARGET_FILE:ggml-cuda>")
+endif()
+
 validation_target(test-affine-gate ggml)
 target_include_directories(test-affine-gate PRIVATE "${WILDLLAMA_NATIVE}/ggml/src")
 add_dependencies(test-affine-gate ggml-cpu)
