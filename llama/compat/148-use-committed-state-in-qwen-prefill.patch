@@ -1,0 +1,241 @@
+Use the current FP32 recurrent row directly for proved single-stream Qwen prefill. Preserve dynamic gathers for rollback rows, reserve and multi-sequence graphs.
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 79b1987..9ebd2c2 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -432,6 +432,24 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
+     }
+ }
+ 
++ggml_tensor * llm_graph_input_rs::prefill_row(ggml_context * ctx, ggml_tensor * cache, int64_t elements, int64_t tokens) {
++    if (tokens < 64 || mctx->get_size() != 1 || !ggml_is_matrix(cache) ||
++            cache->type != GGML_TYPE_F32 || cache->ne[0] != elements || !ggml_is_contiguous(cache)) {
++        return nullptr;
++    }
++    check_prefill_source = true;
++    reads_current = mctx->reads_current_single_row();
++    if (!reads_current) {
++        return nullptr;
++    }
++    auto * row = ggml_view_1d(ctx, cache, elements, 0);
++    return mctx->get_rs_z() == 0 ? ggml_fill_inplace(ctx, row, 0.0f) : row;
++}
++
++bool llm_graph_input_rs::prefill_source_matches(const llama_memory_recurrent_context * current) const {
++    return !check_prefill_source || reads_current == current->reads_current_single_row();
++}
++
+ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+     GGML_UNUSED(ubatch);
+ 
+@@ -461,6 +479,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+ 
+     res &= head == mctx->get_head();
+     res &= rs_z == mctx->get_rs_z();
++    res &= prefill_source_matches(mctx);
+ 
+     return res;
+ }
+@@ -1270,6 +1289,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+ 
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
++    res &= inp_rs->prefill_source_matches(mctx->get_recr());
+ 
+     return res;
+ }
+@@ -1312,6 +1332,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
+ 
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
++    res &= inp_rs->prefill_source_matches(mctx->get_recr());
+ 
+     return res;
+ }
+@@ -1399,6 +1420,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
+ 
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
++    res &= inp_rs->prefill_source_matches(mctx->get_recr());
+ 
+     return res;
+ }
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index bf54eb5..81dd9c1 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -291,6 +291,12 @@ public:
+ 
+     bool can_reuse(const llm_graph_params & params) override;
+ 
++    ggml_tensor * prefill_row(ggml_context * ctx, ggml_tensor * cache, int64_t elements, int64_t tokens);
++    bool prefill_source_matches(const llama_memory_recurrent_context * current) const;
++    // A direct view embeds row zero in the graph; recheck it on every graph reuse.
++    bool check_prefill_source = false;
++    bool reads_current = false;
++
+     ggml_tensor * s_copy;  // I32 [n_rs]
+ 
+     // views of s_copy, computed once per graph
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index f9e020e..b57bce1 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -1451,6 +1451,22 @@ ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
+     return mem->p_l[il];
+ }
+ 
++// Inspect without consuming the pending rollback index (s_copy does consume it).
++bool llama_memory_recurrent_context::reads_current_single_row() const {
++    if (is_full || mem->n != 1 || mem->size != 1 || mem->head != 0) {
++        return false;
++    }
++    const auto & cell = mem->cells.front();
++    if (cell.src0 != 0) {
++        return false;
++    }
++    if (!mem->n_rs_seq || cell.seq_id.empty()) {
++        return true;
++    }
++    const auto seq = *cell.seq_id.begin();
++    return seq >= 0 && size_t(seq) < mem->rs_idx.size() && mem->rs_idx[seq] == 0;
++}
++
+ int32_t llama_memory_recurrent_context::s_copy(int i) const {
+     const uint32_t cell_idx = i + mem->head;
+     const int32_t  src0     = mem->cells[cell_idx].src0;
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index 2007b2a..1cfbfcd 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -194,6 +194,7 @@ public:
+     ggml_tensor * get_compact_record(int32_t il) const;
+     ggml_tensor * get_p_l(int32_t il) const;
+ 
++    bool reads_current_single_row() const;
+     int32_t s_copy(int i) const;
+ 
+ private:
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 2ff2941..65d74a4 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -549,20 +549,28 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+         const int stored = std::min(2, snapshots);
+         const int64_t score_elements = width * heads * tokens;
+         const int64_t record_elements = snapshots >= 2 ? ggml_gdn_extended_record(snapshots) : 0;
+-        // Long prefill uses the original MMA path with a materialized input.
+-        const int64_t state_scratch = (prefill ? 2 : stored) * state_elements;
+-        auto * result = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, score_elements + state_scratch + record_elements);
+-        result->op = GGML_OP_GATED_DELTA_NET;
+-        result->op_params[0] = snapshots;
+-        result->op_params[1] = extended ? 2 : 1;
+-        result->src[0] = q;
+-        result->src[1] = k;
+-        result->src[2] = v;
+-        result->src[3] = g;
+-        result->src[4] = b;
+-        result->src[5] = ssm_states_all;
+-        result->src[6] = inp->s_copy_main;
+-        result->src[7] = record;
++        auto * current = prefill ? inp->prefill_row(ctx0, ssm_states_all, state_elements, tokens) : nullptr;
++        const int64_t state_scratch = (prefill && !current ? 2 : stored) * state_elements;
++        ggml_tensor * result;
++        if (current) {
++            // The ordinary GDN consumes exactly the same FP32 state; its existing
++            // writeback can place the final row directly into the cache on CUDA.
++            auto * state = ggml_reshape_4d(ctx0, current, width, width, heads, 1);
++            result = ggml_gated_delta_net(ctx0, q, k, v, g, b, state, 1);
++        } else {
++            result = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, score_elements + state_scratch + record_elements);
++            result->op = GGML_OP_GATED_DELTA_NET;
++            result->op_params[0] = snapshots;
++            result->op_params[1] = extended ? 2 : 1;
++            result->src[0] = q;
++            result->src[1] = k;
++            result->src[2] = v;
++            result->src[3] = g;
++            result->src[4] = b;
++            result->src[5] = ssm_states_all;
++            result->src[6] = inp->s_copy_main;
++            result->src[7] = record;
++        }
+ 
+         const auto device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ssm_states_all->buffer));
+         ggml_backend_t backend = nullptr;
+@@ -581,7 +589,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+ 
+         const size_t state_bytes = state_elements * sizeof(float);
+         const int zero_row = mctx_cur->get_rs_z();
+-        if (zero_row >= 0) {
++        if (zero_row >= 0 && !current) {
+             auto * zero = ggml_view_1d(ctx0, ssm_states_all, state_elements, zero_row * state_bytes);
+             ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, zero, 0));
+         }
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 17cb49b..fa40027 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -416,7 +416,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+         mctx_cur->get_size() == 1 && cparams.n_rs_seq == 2 &&
+         n_seq_tokens <= 3 && head_v_dim == 128 && num_v_heads == 48 && num_k_heads == 16;
+     auto build_state = [&] {
+-        auto * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++        auto * state = inp->prefill_row(ctx0, ssm_states_all, hparams.n_embd_s(), n_seq_tokens);
++        if (!state) {
++            state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++        }
+         state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+         cb(state, "state_predelta", il);
+         return state;
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index b6efc2a..d080a7d 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -409,7 +409,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+     const bool compact_state = mctx_cur->get_compact_record(il) != nullptr;
+     ggml_tensor * state = nullptr;
+     if (!compact_state) {
+-        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++        state = inp->prefill_row(ctx0, ssm_states_all, hparams.n_embd_s(), n_seq_tokens);
++        if (!state) {
++            state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++        }
+         state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+         cb(state, "state_predelta", il);
+     }
+diff --git a/tests/test-mtp-state.cpp b/tests/test-mtp-state.cpp
+--- a/tests/test-mtp-state.cpp
++++ b/tests/test-mtp-state.cpp
+@@ -399,7 +399,7 @@
+     auto model = tiny_model(true, 32, 128, -1, true);
+     require(llama_model_size(model.get()) < 16 * 1024 * 1024, "compact fixture exceeded weight budget");
+     auto params = llama_context_default_params();
+-    params.n_ctx = 128;
++    params.n_ctx = 192;
+     params.n_batch = params.n_ubatch = 64;
+     params.n_seq_max = 1;
+     params.n_rs_seq = 2;
+@@ -449,6 +449,21 @@
+     require(prefix == save(compact.get()), "compact prefill changed checkpoint bytes");
+     require(!llama_memory_seq_rm(llama_get_memory(compact.get()), 0, 63, -1),
+             "compact prefill accepted an unpublished snapshot");
++
++    // Prefill after a verification batch must fetch the selected rollback row.
++    // A 64-token continuation exercises both the direct and reconstructed cases.
++    for (int rejected : {0, 1, 2}) {
++        restore(reference.get(), prefix);
++        restore(compact.get(), prefix);
++        require(run(reference.get(), 64, 3) == run(compact.get(), 64, 3), "prefill setup changed verification");
++        const int next = 67 - rejected;
++        if (rejected > 0) {
++            require(llama_memory_seq_rm(llama_get_memory(reference.get()), 0, next, -1) &&
++                    llama_memory_seq_rm(llama_get_memory(compact.get()), 0, next, -1), "prefill rollback failed");
++        }
++        require(run(reference.get(), next, 64) == run(compact.get(), next, 64), "long continuation used the wrong row");
++        require(save(reference.get()) == save(compact.get()), "long continuation changed canonical state");
++    }
+ 
+     for (int width : {2, 3}) {
+         for (int rejected = 0; rejected < width; ++rejected) {

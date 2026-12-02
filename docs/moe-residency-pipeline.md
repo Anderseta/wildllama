@@ -106,6 +106,42 @@ incomplete; replay rejects that by default.
 Its bundle-level model is an estimate of cache traffic, not an exact simulator of
 every native per-layout tile bank and not a tokens-per-second prediction.
 
+### Optional read-ahead during decode
+
+With the coordinated runtime, shared route planning and pooled expert weights,
+`WILDLLAMA_MOE_SSD_LOOKAHEAD=1` lets the Windows runner issue one overlapped
+GGUF read while a single token's GPU routing decision returns. It requires
+three consecutive matching first experts, three measured cold transfers, a
+free direct-I/O staging slot and unused **already committed** weight pages.
+The byte budget is based on one quarter of observed routing wait, capped at
+2 ms of estimated transfer time and 1 MiB per attempt. The GPU's normal route
+selects the experts. Only a matching read that has already finished can supply
+weight bytes. A wrong or late read triggers a 16-evaluation cooldown. Demand
+can use the remaining staging slots while such a read finishes. Prefill and
+platforms with synchronous direct I/O use the regular path. Read-ahead is
+disabled by default. The teardown log reports requested and timely bytes.
+
+For separate SSD and PCIe estimates, capture independent training and evaluation
+traces from the same model and supply measured link rates and a layer window:
+
+```shell
+python scripts/gpu-first/replay-expert-cache.py evaluation.jsonl \
+  --overlap-train training.jsonl --vram-mib 2048 --ram-mib 6144 \
+  --window-us 500 --ssd-mib-s 1500 --pcie-mib-s 10000
+```
+
+These rates and budgets are examples. Replay freezes a cross-layer predictor
+before reading evaluation routes, then reports timely, wasted and uncovered
+bytes separately on each link. It estimates one complete bundle in spare
+capacity. The native SSD policy uses recent same-layer decisions and can read
+part of a tile. The two policies answer different questions. For PCIe, the
+estimate assumes a reusable destination with a completion fence. Today's native
+GPU upload queue orders writes against the compute stream in both directions.
+An empty map entry can also represent an invalidated slot with prior work in
+flight. A speculative PCIe write would require an independent upload submission,
+an exclusive slot reservation and its own readiness event. Demand uploads
+continue to use the actual router output.
+
 The isolated benchmark accepts `--moe-runtime`, `--moe-dynamic-prefill`,
 `--fixed-expert-cache` and `--expert-trace-path`. Compare fixed-budget runs first,
 then measure automatic budgeting separately. Record SSD bytes/output token,

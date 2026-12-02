@@ -4,27 +4,6 @@ project(wildllama_gpu_first_validation C CXX)
 get_filename_component(WILDLLAMA_REPO "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(WILDLLAMA_NATIVE "${WILDLLAMA_REPO}/.build/gpu-first-moe/native" CACHE PATH "Prepared native source tree")
 if(MSVC)
-    # A toolchain with only a localized language pack can ignore VSLANG. Older
-    # CMake versions decode its /showIncludes prefix incorrectly. Preserve the
-    # compiler's raw bytes so Ninja can match the installed compiler locale.
-    set(_prefix_probe_dir "${CMAKE_BINARY_DIR}/showincludes-probe")
-    file(MAKE_DIRECTORY "${_prefix_probe_dir}")
-    file(WRITE "${_prefix_probe_dir}/probe.h" "")
-    file(WRITE "${_prefix_probe_dir}/probe.cpp" "#include \"probe.h\"\n")
-    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /nologo /utf-8 /showIncludes /EP /TP "${_prefix_probe_dir}/probe.cpp"
-        WORKING_DIRECTORY "${_prefix_probe_dir}" RESULT_VARIABLE _prefix_probe_status
-        OUTPUT_VARIABLE _prefix_probe_out ERROR_VARIABLE _prefix_probe_err ENCODING NONE)
-    file(TO_NATIVE_PATH "${_prefix_probe_dir}/probe.h" _prefix_probe_header)
-    set(_prefix_probe_text "${_prefix_probe_err}${_prefix_probe_out}")
-    string(FIND "${_prefix_probe_text}" "${_prefix_probe_header}" _prefix_probe_position)
-    if(NOT _prefix_probe_status EQUAL 0 OR _prefix_probe_position LESS 0)
-        message(FATAL_ERROR "Cannot detect the installed MSVC /showIncludes prefix")
-    endif()
-    string(SUBSTRING "${_prefix_probe_text}" 0 ${_prefix_probe_position} _prefix_probe_lines)
-    string(REPLACE "\r" "" _prefix_probe_lines "${_prefix_probe_lines}")
-    string(REPLACE "\n" ";" _prefix_probe_lines "${_prefix_probe_lines}")
-    list(GET _prefix_probe_lines -1 _gpu_first_msvc_include_prefix)
-    set(CMAKE_CL_SHOWINCLUDES_PREFIX "${_gpu_first_msvc_include_prefix}")
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
                         $<$<COMPILE_LANGUAGE:C,CXX>:/diagnostics:caret>)
 endif()
@@ -109,6 +88,8 @@ validation_target(test-prepare-async ggml)
 target_include_directories(test-prepare-async PRIVATE "${WILDLLAMA_NATIVE}/ggml/src")
 find_package(Threads REQUIRED)
 validation_target(test-moe-ram-pool llama ${RAM_TEST_INTERNALS})
+validation_target(test-moe-lookahead llama ${RAM_TEST_INTERNALS})
+add_test(NAME moe-lookahead COMMAND test-moe-lookahead "${CMAKE_BINARY_DIR}/moe-lookahead-fixtures")
 validation_target(test-moe-normal-upload llama ${RAM_TEST_INTERNALS})
 target_link_libraries(test-moe-normal-upload PRIVATE Threads::Threads)
 add_test(NAME moe-normal-upload COMMAND test-moe-normal-upload "${CMAKE_BINARY_DIR}/moe-normal-upload-fixtures")
@@ -294,7 +275,8 @@ add_test(NAME cuda-dense COMMAND test-cuda-dense)
 add_test(NAME dense-embedding COMMAND test-dense-embedding "${CMAKE_BINARY_DIR}/dense-embedding-fixtures")
 set_tests_properties(dense-embedding PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 add_test(NAME cuda-kv-growth COMMAND test-cuda-kv-growth)
-set_tests_properties(cuda-dense cuda-kv-growth PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+add_test(NAME cuda-kv-warmup-budget COMMAND test-cuda-kv-growth --warmup-budget)
+set_tests_properties(cuda-dense cuda-kv-growth cuda-kv-warmup-budget PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
 # One CUDA build also supplies the base runner libraries. The normal project
 # installs these in a separate CPU build; reuse the identical shared targets.
@@ -319,9 +301,8 @@ install(FILES "${CMAKE_BINARY_DIR}/ollama-vendor-licenses/LLAMA_CPP_VENDORS_LICE
 
 # enable_language(CUDA) in the child project can replace the root definition.
 # Ninja writes its single shared prefix from the root directory at generation.
-if(MSVC)
-    set(CMAKE_CL_SHOWINCLUDES_PREFIX "${_gpu_first_msvc_include_prefix}")
-endif()
+include("${WILDLLAMA_REPO}/cmake/msvc-ninja-deps.cmake")
+wildllama_detect_ninja_include_prefix()
 
 # Header-only cache-safety tests also work in standalone CPU builds.
 validation_target(test-kv-indexed-copy llama)

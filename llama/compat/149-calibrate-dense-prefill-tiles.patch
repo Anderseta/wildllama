@@ -1,0 +1,232 @@
+diff --git a/ggml/include/ggml-cuda-tuning.h b/ggml/include/ggml-cuda-tuning.h
+index a323d86..ae4487d 100644
+--- a/ggml/include/ggml-cuda-tuning.h
++++ b/ggml/include/ggml-cuda-tuning.h
+@@ -14,6 +14,7 @@ enum ggml_cuda_tuning_kernel {
+     GGML_CUDA_TUNING_DEFAULT = 0,
+     GGML_CUDA_TUNING_MMVQ = 1,
+     GGML_CUDA_TUNING_MMQ = 2,
++    GGML_CUDA_TUNING_MMQ_NARROW = 3, // dense prefill with a smaller compiled MMQ tile
+ };
+ 
+ enum ggml_cuda_tuning_status {
+@@ -44,7 +45,7 @@ struct ggml_cuda_tuning_result {
+     enum ggml_cuda_tuning_kernel original;
+     enum ggml_cuda_tuning_kernel selected;
+     uint32_t pairs;
+-    double mmvq_ms;
++    double mmvq_ms; // prefill: narrower MMQ time (keeps the ABI 1 layout)
+     double mmq_ms;
+     double minimum_speedup;
+     size_t scratch_bytes;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f6d5e54..f9aa723 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -43,6 +43,7 @@
+ #include "ggml-cuda/im2col.cuh"
+ #include "ggml-cuda/mmf.cuh"
+ #include "ggml-cuda/mmq.cuh"
++#include "ggml-cuda/mmq-prefill.cuh"
+ #include "ggml-cuda/mmq-few.cuh"
+ #include "ggml-cuda/mmvf.cuh"
+ #include "ggml-cuda/mmvq.cuh"
+@@ -2405,6 +2406,8 @@ static bool ggml_cuda_tuning_key(ggml_backend_cuda_context & ctx, const ggml_ten
+         ggml_backend_buffer_get_usage(a->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) { return false; }
+     const auto & hardware = ggml_cuda_info().devices[ctx.device];
+     if (hardware.physical_share_count > 1 || !ggml_cuda_should_use_mmq(a->type, hardware.cc, b->ne[1], 0)) { return false; }
++    // A cached choice must be compared to the actual default path.
++    if (ggml_cuda_should_use_mmq_few(a, b, hardware.cc)) { return false; }
+     key = {int(a->type), a->ne[0], a->ne[1], b->ne[1]};
+     original = ggml_cuda_should_use_mmvq(a->type, hardware.cc, b->ne[1]) ? GGML_CUDA_TUNING_MMVQ : GGML_CUDA_TUNING_MMQ;
+     return true;
+@@ -2465,6 +2468,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+                 ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+                 return;
+             }
++            if (selected == GGML_CUDA_TUNING_MMQ_NARROW && ggml_cuda_mul_mat_q_narrow(ctx, src0, src1, dst)) {
++                return;
++            }
+             if (selected == GGML_CUDA_TUNING_MMQ) {
+                 ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+                 return;
+@@ -2633,6 +2639,10 @@ static ggml_cuda_tuning_status ggml_cuda_tuning_calibrate(ggml_backend_t backend
+             if (cudaEventRecord(events.start, stream) != cudaSuccess) { return GGML_CUDA_TUNING_CUDA_ERROR; }
+             if (kernel == GGML_CUDA_TUNING_MMVQ) {
+                 ggml_cuda_mul_mat_vec_q(calibration, op->src[0], op->src[1], nullptr, op);
++            } else if (kernel == GGML_CUDA_TUNING_MMQ_NARROW) {
++                if (!ggml_cuda_mul_mat_q_narrow(calibration, op->src[0], op->src[1], op)) {
++                    return GGML_CUDA_TUNING_UNSUPPORTED;
++                }
+             } else {
+                 ggml_cuda_mul_mat_q(calibration, op->src[0], op->src[1], nullptr, op);
+             }
+@@ -2645,18 +2655,19 @@ static ggml_cuda_tuning_status ggml_cuda_tuning_calibrate(ggml_backend_t backend
+             ms = elapsed;
+             return stop();
+         };
+-        std::array<double, 16> mmvq{}, mmq{};
++        const auto first_kernel = wildllama_cuda_tuning::prefill_rows(shape.n) ? GGML_CUDA_TUNING_MMQ_NARROW : GGML_CUDA_TUNING_MMVQ;
++        std::array<double, 16> first_ms{}, mmq{};
+         double ignored;
+         // Both candidates warm up explicitly; --no-warmup rejects before any
+         // launch. Measured pairs alternate order to avoid a fixed-order bias.
+-        for (auto kernel : {GGML_CUDA_TUNING_MMVQ, GGML_CUDA_TUNING_MMQ}) {
++        for (auto kernel : {first_kernel, GGML_CUDA_TUNING_MMQ}) {
+             const auto status = run(kernel, reference, ignored);
+             if (status != GGML_CUDA_TUNING_APPROVED) { return finish(status); }
+         }
+         for (uint32_t pair = 0; pair < limits->pairs; ++pair) {
+             for (unsigned i = 0; i < 2; ++i) {
+                 const bool mv = ((pair + i) % 2) == 0;
+-                const auto status = mv ? run(GGML_CUDA_TUNING_MMVQ, reference, mmvq[pair]) :
++                const auto status = mv ? run(first_kernel, reference, first_ms[pair]) :
+                                          run(GGML_CUDA_TUNING_MMQ, candidate, mmq[pair]);
+                 if (status != GGML_CUDA_TUNING_APPROVED) { return finish(status); }
+             }
+@@ -2668,14 +2679,14 @@ static ggml_cuda_tuning_status ggml_cuda_tuning_calibrate(ggml_backend_t backend
+                 return finish(GGML_CUDA_TUNING_DIFFERENT);
+             }
+             ++result->pairs;
+-            result->mmvq_ms += mmvq[pair] / limits->pairs;
++            result->mmvq_ms += first_ms[pair] / limits->pairs;
+             result->mmq_ms += mmq[pair] / limits->pairs;
+         }
+-        if (!wildllama_cuda_tuning::repeatable_gain(mmvq.data(), mmq.data(), limits->pairs, result->original, result->minimum_speedup)) {
++        if (!wildllama_cuda_tuning::repeatable_gain(first_ms.data(), mmq.data(), limits->pairs, result->original, result->minimum_speedup)) {
+             return finish(GGML_CUDA_TUNING_NO_GAIN);
+         }
+         result->workspace_bytes = static_cast<ggml_cuda_tuning_pool *>(calibration.pools[source.device][0].get())->peak;
+-        result->selected = result->original == GGML_CUDA_TUNING_MMVQ ? GGML_CUDA_TUNING_MMQ : GGML_CUDA_TUNING_MMVQ;
++        result->selected = result->original == GGML_CUDA_TUNING_MMVQ ? GGML_CUDA_TUNING_MMQ : first_kernel;
+         return finish(GGML_CUDA_TUNING_APPROVED);
+     } catch (const std::bad_alloc &) {
+         return finish(GGML_CUDA_TUNING_BUDGET);
+diff --git a/ggml/src/ggml-cuda/mmq-prefill.cuh b/ggml/src/ggml-cuda/mmq-prefill.cuh
+new file mode 100644
+index 0000000..3cb2b13
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq-prefill.cuh
+@@ -0,0 +1,8 @@
++#pragma once
++
++struct ggml_backend_cuda_context;
++struct ggml_tensor;
++
++// Returns false before launching if this shape has no distinct narrower tile.
++bool ggml_cuda_mul_mat_q_narrow(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++                                const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 46efdfe..db67412 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1,5 +1,6 @@
+ #include "common.cuh"
+ #include "mmq.cuh"
++#include "mmq-prefill.cuh"
+ #include "quantize.cuh"
+ #include "mmid.cuh"
+ 
+@@ -131,7 +132,8 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggm
+     return GGML_PREC_Q4;
+ }
+ 
+-void ggml_cuda_mul_mat_q(
++template<bool narrow_prefill>
++static bool ggml_cuda_mul_mat_q_impl(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+@@ -202,6 +204,7 @@ void ggml_cuda_mul_mat_q(
+         }
+ 
+         int ntiles_J_best = INT_MAX;
++        int previous_J = 0, previous_threads = 0;
+ 
+         for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+             const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1);
+@@ -216,11 +219,20 @@ void ggml_cuda_mul_mat_q(
+             const int ntiles_x = (ncols_opt + config.J - 1) / config.J;
+ 
+             if (ntiles_x < ntiles_J_best) {
++                if constexpr (narrow_prefill) {
++                    previous_J = J_best;
++                    previous_threads = nthreads_best;
++                }
+                 J_best = J;
+                 nthreads_best = config.nthreads;
+                 ntiles_J_best = ntiles_x;
+             }
+         }
++        if constexpr (narrow_prefill) {
++            if (!previous_J) return false;
++            J_best = previous_J;
++            nthreads_best = previous_threads;
++        }
+     }
+     GGML_ASSERT(J_best > 0);
+ 
+@@ -270,7 +282,7 @@ void ggml_cuda_mul_mat_q(
+             ne03, ne13, s03, s13, s3,
+             ne1, J_best};
+         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+-        return;
++        return true;
+     }
+ 
+     GGML_ASSERT(ne13 == 1);
+@@ -350,6 +362,17 @@ void ggml_cuda_mul_mat_q(
+         ne12, J_best};
+ 
+     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
++    return true;
++}
++
++void ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++                         const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    ggml_cuda_mul_mat_q_impl<false>(ctx, src0, src1, ids, dst);
++}
++
++bool ggml_cuda_mul_mat_q_narrow(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++                                const ggml_tensor * src1, ggml_tensor * dst) {
++    return ggml_cuda_mul_mat_q_impl<true>(ctx, src0, src1, nullptr, dst);
+ }
+ 
+ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+diff --git a/ggml/src/ggml-cuda/resident-tuning-policy.h b/ggml/src/ggml-cuda/resident-tuning-policy.h
+index 77d8e25..e5fa0fc 100644
+--- a/ggml/src/ggml-cuda/resident-tuning-policy.h
++++ b/ggml/src/ggml-cuda/resident-tuning-policy.h
+@@ -50,21 +50,27 @@ inline bool fingerprint_valid(const std::string & value) {
+     return true;
+ }
+ 
++inline bool prefill_rows(int64_t n) {
++    return n >= 16 && n <= 512;
++}
++
+ inline bool supported_shape(int64_t k, int64_t m, int64_t n) {
+     // Retain the original bounded range and admit the 17408-wide FFN used
+     // by Qwen dense models. Other larger widths still use normal dispatch.
+     const auto bounded = [](int64_t dimension) { return dimension <= 16384 || dimension == 17408; };
+     return k >= 256 && bounded(k) && k % 256 == 0 &&
+-        m >= 128 && bounded(m) && m % 128 == 0 && n >= 1 && n <= 8;
++        m >= 128 && bounded(m) && m % 128 == 0 && ((n >= 1 && n <= 8) || prefill_rows(n));
+ }
+ 
+ inline bool valid(const entry & e) {
+-    return e.shape.type >= 0 && e.shape.type < GGML_TYPE_COUNT &&
++    const bool eligible_pair = prefill_rows(e.shape.n)
++        ? e.original == GGML_CUDA_TUNING_MMQ && e.selected == GGML_CUDA_TUNING_MMQ_NARROW
++        : ((e.original == GGML_CUDA_TUNING_MMVQ && e.selected == GGML_CUDA_TUNING_MMQ) ||
++           (e.original == GGML_CUDA_TUNING_MMQ && e.selected == GGML_CUDA_TUNING_MMVQ));
++    return eligible_pair && e.shape.type >= 0 && e.shape.type < GGML_TYPE_COUNT &&
+         supported_shape(e.shape.k, e.shape.m, e.shape.n) && e.pairs >= 3 && e.pairs <= 16 &&
+-        (e.original == GGML_CUDA_TUNING_MMVQ || e.original == GGML_CUDA_TUNING_MMQ) &&
+-        (e.selected == GGML_CUDA_TUNING_MMVQ || e.selected == GGML_CUDA_TUNING_MMQ) &&
+-        e.original != e.selected && e.workspace_bytes > 0 && e.workspace_bytes <= size_t(256) * 1024 * 1024 && std::isfinite(e.minimum_speedup) &&
++        e.workspace_bytes > 0 && e.workspace_bytes <= size_t(256) * 1024 * 1024 && std::isfinite(e.minimum_speedup) &&
+         e.minimum_speedup >= required_speedup && e.minimum_speedup < 1000.0;
+ }
+ 
+ inline bool finite_bitwise_equal(const float * a, const float * b, size_t n) {

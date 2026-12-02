@@ -1,0 +1,325 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 3db6ad5..ed8041b 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -279,6 +279,51 @@ struct llama_model_ram_cache::impl {
+     std::string last_error;
+     uint8_t * staging = nullptr;
+     std::array<read_request, io_depth> requests;
++    // A speculative request can borrow the last slot of the *existing* direct
++    // I/O ring. Only the caller under compute_mutex mutates this metadata. The
++    // OS writes staging only; it never holds a pointer to a cache page.
++    uint64_t completed_warm_bytes = 0;
++    region * warm_region = nullptr;
++    size_t warm_first = 0, warm_count = 0, warm_prefix = 0;
++    size_t demand_depth() const { return io_depth - (warm_region != nullptr); }
++    static constexpr size_t warm_slot = io_depth - 1;
++
++    size_t poll_warm(bool adopt) {
++        if (!warm_region || !requests[warm_slot].ready()) return 0;
++        auto & r = *warm_region;
++        warm_region = nullptr;
++        // A failed/truncated speculative read is retried by the ordinary path.
++        const size_t got = requests[warm_slot].finish();
++        bytes_read += got;
++        completed_warm_bytes += got;
++        if (!adopt || free_slots.size() < 2 * warm_count) return 0;
++        const size_t needed = std::min(warm_count * page_size, r.size - warm_first * page_size);
++        if (got < warm_prefix + needed) return 0;
++        const uint8_t * input = staging + warm_slot * (io_chunk + alignment) + warm_prefix;
++        size_t copied = 0;
++        for (size_t n = 0; n < warm_count; ++n) {
++            auto & entry = r.pages[warm_first + n];
++            if (entry.resident) continue;
++            // Allocate queue metadata before taking an arena slot. Predicting
++            // never commits or evicts weight pages, or increases their priority.
++            const auto pos = queue_nodes.append(probation, &entry);
++            probation.splice(probation.begin(), probation, pos);
++            entry.position = pos;
++            entry.storage = free_slots.back();
++            free_slots.pop_back();
++            const size_t length = std::min(page_size, r.size - entry.index * page_size);
++            std::memcpy(entry.storage, input + n * page_size, length);
++            entry.prefetched = true;
++            entry.hot = false;
++            entry.resident = true;
++            copied += length;
++        }
++        return copied;
++    }
++    void discard_completed_warm() noexcept {
++        try { poll_warm(false); } catch (...) { /* Demand retains its own errors. */ }
++    }
++
+     struct upload_staging {
+         ggml_backend_buffer_ptr buffer;
+         ggml_backend_event_t events[2] = { nullptr, nullptr };
+@@ -557,6 +602,7 @@ struct llama_model_ram_cache::impl {
+     void ensure(std::vector<page *> & needed, bool prefetch = false, const std::function<void()> & on_ready = {}) {
+         if (poisoned) { throw std::runtime_error("MoE RAM cache: unusable after failed page release"); }
+         if (needed.size() > limit / page_size) { throw std::runtime_error("MoE RAM cache: this operation needs more weight pages than the limit"); }
++        if (warm_region) discard_completed_warm();
+         size_t missing = 0;
+         const bool adaptive = frequency_admission;
+         for (page * p : needed) {
+@@ -696,10 +742,16 @@ struct llama_model_ram_cache::impl {
+             job.committed = false;
+         };
+         try {
+-            llama_model_ram_run_io<io_depth>(submit, complete, [&] { if (on_ready) { on_ready(); } });
++            const auto ready = [&] { if (on_ready) { on_ready(); } };
++            if constexpr (io_depth > 1) {
++                if (warm_region) llama_model_ram_run_io<io_depth - 1>(submit, complete, ready);
++                else llama_model_ram_run_io<io_depth>(submit, complete, ready);
++            } else {
++                llama_model_ram_run_io<io_depth>(submit, complete, ready);
++            }
+         } catch (...) {
+             // I/O must finish before its buffers or destination pages can be released.
+-            for (auto & request : requests) { request.drain(); }
++            for (size_t j = 0; j < demand_depth(); ++j) { requests[j].drain(); }
+             for (auto & job : jobs) {
+                 if (job.committed) {
+                     try {
+@@ -859,7 +911,8 @@ void llama_model_ram_cache::load_device_tensor(ggml_tensor * tensor, uint16_t fi
+     const bool device = device_tensor(tensor);
+     const size_t size = ggml_nbytes(tensor);
+     for (size_t done = 0; done < size;) {
+-        const size_t n = std::min(size - done, io_size);
++        if (p.warm_region) p.discard_completed_warm();
++        const size_t n = std::min(size - done, p.demand_depth() * io_chunk);
+         // tensor_set completes the upload before the locked staging buffer is reused.
+         const uint8_t * data = p.staged_read(file, checked_add(offset, done), n);
+         const int64_t start = device ? p.clock() : 0;
+@@ -887,6 +940,49 @@ void llama_model_ram_cache::read(const ggml_tensor * src, size_t offset, void *
+         done += n;
+     }
+ }
++uint64_t llama_model_ram_cache::read_bytes_locked() const { return pimpl->bytes_read - pimpl->completed_warm_bytes; }
++
++size_t llama_model_ram_cache::warm_spare(const llama_model_ram_range & range, size_t budget) {
++    // POSIX currently uses a blocking O_DIRECT reader. Never put that reader
++    // in the interval between submitting router D2H and consuming its result.
++    if constexpr (io_depth == 1) return 0;
++    auto & p = *pimpl;
++    if (p.warm_region) p.discard_completed_warm();
++    if (p.warm_region || !p.pooled || p.poisoned || budget < page_size + alignment || !range.tensor || !range.size) return 0;
++    auto * r = p.find(range.tensor);
++    if (!r || range.offset > ggml_nbytes(range.tensor) || range.size > ggml_nbytes(range.tensor) - range.offset) return 0;
++    const size_t start = checked_add(uintptr_t(range.tensor->data) - uintptr_t(r->data), range.offset);
++    const size_t end = checked_add(start, range.size);
++    if (end > r->size) return 0;
++    const size_t cap = std::min({(budget - alignment) / page_size, p.free_slots.size() / 2, io_chunk / page_size});
++    if (!cap) return 0;
++    // Bound metadata scanning as well as I/O, including a fully warm tensor.
++    const size_t last = std::min(round_up(end, page_size) / page_size, start / page_size + 32);
++    size_t first = start / page_size;
++    while (first < last && r->pages[first].resident) ++first;
++    if (first == last) return 0;
++    size_t count = 1;
++    while (first + count < last && count < cap && !r->pages[first + count].resident) ++count;
++    const size_t offset = checked_add(r->offset, first * page_size);
++    const size_t prefix = offset % alignment;
++    const size_t bytes = std::min(count * page_size, r->size - first * page_size);
++    const size_t span = round_up(prefix + bytes, alignment);
++    p.requests[p.warm_slot].start(*p.readers[r->file], p.staging + p.warm_slot * (io_chunk + alignment),
++                                  span, offset - prefix);
++    p.warm_region = r;
++    p.warm_first = first;
++    p.warm_count = count;
++    p.warm_prefix = prefix;
++    ++p.read_calls;
++    return span;
++}
++
++size_t llama_model_ram_cache::finish_warm_spare(bool wanted) {
++    // Poll only. A late read relinquishes its staging slot after completion;
++    // normal demand can always use the other slots without waiting for it.
++    return pimpl->poll_warm(wanted);
++}
++
+ bool llama_model_ram_cache::prefetch(const std::vector<llama_model_ram_range> & ranges) {
+     auto & p = *pimpl;
+     ++p.epoch;
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+index 846cc0d..821b23e 100644
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -47,6 +47,11 @@ public:
+     // ring. Source pages may be processed in quota-bounded groups. Caller holds
+     // acquire(); unsupported backends/layouts return false before any upload.
+     bool copy_rows(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, const int32_t * rows, size_t count);
++    // Caller owns the cache execution lock. A speculative read only warms cold
++    // pages from a validated weight range and may not evict a demand page.
++    size_t warm_spare(const llama_model_ram_range & range, size_t max_read);
++    size_t finish_warm_spare(bool wanted);
++    uint64_t read_bytes_locked() const;
+     bool prefetch(const std::vector<llama_model_ram_range> & ranges);
+     void device_residency(const ggml_tensor * tensor, size_t offset, size_t size, bool resident);
+     void load_device_tensor(ggml_tensor * tensor, uint16_t file, size_t offset);
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 5e03907..19a8a88 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,6 +1,7 @@
+ #include "llama-moe-cache.h"
+ #include "llama-runtime-activity.h"
+ #include "llama-moe-runtime.h"
++#include "llama-moe-lookahead.h"
+ #include "llama-moe-admission.h"
+ #include "llama-expert-trace.h"
+ #include "llama-moe-partition.h"
+@@ -304,6 +305,19 @@ struct llama_moe_cache::impl {
+     std::unordered_map<const ggml_tensor *,route_snapshot> route_snapshots;
+     std::deque<std::vector<int32_t>> map_snapshots;
+     uint64_t evaluation = 0;
++    struct lookahead_layers { llama_moe_lookahead layer[256]{}; };
++    std::unique_ptr<lookahead_layers> lookahead;
++    static bool warm_enabled() {
++#if !defined(_WIN32)
++        return false; // No asynchronous direct I/O reader on this backend yet.
++#else
++        static const bool enabled = [] {
++            const auto * value = std::getenv("WILDLLAMA_MOE_SSD_LOOKAHEAD");
++            return value && std::strcmp(value, "1") == 0 && llama_moe_runtime::enabled();
++        }();
++        return enabled;
++#endif
++    }
+     std::map<std::tuple<const ggml_tensor *,int64_t,int64_t>,ggml_tensor *> graph_selections;
+ 
+ #include "llama-moe-executor.inl"
+@@ -799,13 +813,52 @@ struct llama_moe_cache::impl {
+         const ggml_tensor * canonical=sel->view_src ? sel->view_src : sel;
+         auto found=route_snapshots.find(canonical);
+         const bool shared=llama_moe_runtime::option("WILDLLAMA_MOE_ROUTE_PLAN") || llama_expert_trace::enabled();
++        llama_moe_lookahead * prediction = nullptr;
+         if (!shared || found==route_snapshots.end()) {
+         ids.resize(ggml_nelements(sel));
+         {
+         llama_runtime_activity::scope activity("routing", llama_runtime_activity::layer(b.weight->name));
++        if (warm_enabled() && shared && model.ram_cache && ids.size() == size_t(model.hparams.n_expert_used_max()) &&
++            !ids.empty() && ids.size() <= 32) {
++            const int layer_idx = llama_runtime_activity::layer(b.weight->name);
++            if (layer_idx >= 0 && layer_idx < 256) {
++                if (!lookahead) lookahead.reset(new (std::nothrow) lookahead_layers());
++                if (lookahead) prediction = &lookahead->layer[layer_idx];
++            }
++        }
+         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
++        const auto started = prediction ? ggml_time_us() : 0;
++        size_t warmed = 0;
++        if (prediction) {
++            const size_t budget = prediction->budget(evaluation);
++            const auto & group = stream_groups[b.group];
++            const auto * slots = group.adaptive ? group.admission.slot_map[b.key] : group.slru.slot_map[b.key];
++            const auto id = prediction->expert;
++            if (budget && slots && id >= 0 && id < b.weight->ne[2] && slots[id] < 0) {
++                // The router output is still pending. Do not inspect ids or touch
++                // device slots until the regular stream fence below has completed.
++                try {
++                    warmed = model.ram_cache->warm_spare({b.weight, size_t(id) * b.weight->nb[2] +
++                        size_t(b.row) * b.weight->nb[1], size_t(b.rows) * b.weight->nb[1]}, budget);
++                } catch (const std::exception &) {
++                    prediction->cooldown_until = evaluation + 64;
++                }
++            }
++        }
++        const auto before_wait = prediction ? ggml_time_us() : 0;
+         // Also protects bank slots and host maps from reuse before the previous tile completes.
+         ggml_backend_synchronize(backend);
++        if (prediction) {
++            const auto wait = ggml_time_us() - before_wait;
++            size_t timely = 0;
++            if (warmed) {
++                const bool wanted = std::find(ids.begin(), ids.end(), prediction->expert) != ids.end();
++                try { timely = model.ram_cache->finish_warm_spare(wanted); }
++                catch (const std::exception &) { prediction->cooldown_until = evaluation + 64; }
++            }
++            prediction->finish(evaluation, ids.data(), ids.size(), wait, warmed,
++                               before_wait - started, timely);
++        }
+         }
+         if (shared) { found=route_snapshots.emplace(canonical,route_snapshot{std::move(ids)}).first; }
+         if (llama_expert_trace::enabled()) {
+@@ -819,7 +872,10 @@ struct llama_moe_cache::impl {
+             llama_expert_trace::record_route(evaluation,il,actual.data(),actual.size(),uint32_t(actual.size()/k),k,bytes);
+         }
+         }
++        const auto transfer_start = prediction ? ggml_time_us() : 0;
++        const auto before_read = prediction ? model.ram_cache->read_bytes_locked() : 0;
+         prepare_stream_binding(backend,b,shared ? found->second.ids : ids);
++        if (prediction) prediction->transfer(model.ram_cache->read_bytes_locked() - before_read, ggml_time_us() - transfer_start);
+         const void * mapping=root->data;
+         if (llama_moe_runtime::enabled()) {
+             map_snapshots.emplace_back(static_cast<const int32_t *>(root->data),
+@@ -831,6 +887,15 @@ struct llama_moe_cache::impl {
+     }
+ 
+     ~impl() {
++        if (lookahead) {
++            uint64_t reads = 0, hits = 0, bytes = 0, timely = 0, overruns = 0;
++            for (const auto & layer : lookahead->layer) {
++                reads += layer.issued; hits += layer.correct; bytes += layer.bytes; timely += layer.timely_bytes; overruns += layer.overruns;
++            }
++            LLAMA_LOG_INFO("moe_lookahead: reads=%llu matching_routes=%llu issued_bytes=%llu timely_bytes=%llu overruns=%llu\n",
++                (unsigned long long) reads, (unsigned long long) hits,
++                (unsigned long long) bytes, (unsigned long long) timely, (unsigned long long) overruns);
++        }
+         executor_drain();
+         log_stats();
+     }
+diff --git a/src/llama-moe-lookahead.h b/src/llama-moe-lookahead.h
+new file mode 100644
+index 0000000..b49404d
+--- /dev/null
++++ b/src/llama-moe-lookahead.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++// One independent estimate per routed layer. A quarter of the shorter observed
++// wait leaves room for estimator noise, storage latency and desktop contention.
++struct llama_moe_lookahead {
++    uint64_t evaluation = 0, cooldown_until = 0;
++    int32_t expert = -1;
++    unsigned streak = 0, samples = 0;
++    double bytes_per_us = 0, wait_us = 0;
++    uint64_t issued = 0, correct = 0, bytes = 0, timely_bytes = 0, overruns = 0;
++
++    size_t budget(uint64_t next) const {
++        if (expert < 0 || streak < 3 || samples < 3 || evaluation + 1 != next ||
++            next < cooldown_until || next % 8 == 0) return 0;
++        return size_t(std::min(1048576.0, std::min(2000.0, wait_us * 0.25) * bytes_per_us));
++    }
++
++    void transfer(uint64_t count, int64_t us) {
++        if (!count || us <= 0) return;
++        const double sample = std::min(65536.0, double(count) / us);
++        bytes_per_us = samples ? std::min(sample, (bytes_per_us * 3 + sample) / 4) : sample;
++        samples = std::min(samples + 1, 3u);
++    }
++
++    void finish(uint64_t next, const int32_t * ids, size_t n, int64_t wait,
++                size_t warmed, int64_t warm_us, size_t timely) {
++        if (warmed) {
++            ++issued;
++            bytes += warmed;
++            timely_bytes += timely;
++            if (std::find(ids, ids + n, expert) != ids + n) ++correct;
++            if (!timely) cooldown_until = std::max(cooldown_until, next + 16);
++            if (warm_us > std::min(2000.0, wait_us * 0.25)) {
++                ++overruns;
++                cooldown_until = std::max(cooldown_until, next + 16);
++            }
++        } else if (wait >= 0) {
++            wait_us = evaluation ? std::min(double(wait), (wait_us * 3 + wait) / 4) : double(wait);
++        }
++        streak = evaluation + 1 == next && expert == ids[0] ? std::min(streak + 1, 3u) : 1u;
++        expert = ids[0];
++        evaluation = next;
++    }
++};

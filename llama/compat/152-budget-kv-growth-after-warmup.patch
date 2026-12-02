@@ -1,0 +1,192 @@
+diff --git a/ggml/src/ggml-cuda/kv-warmup-budget.h b/ggml/src/ggml-cuda/kv-warmup-budget.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/kv-warmup-budget.h
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <limits>
++
++// Callers hold the per-device allocation policy lock. Only transient allocations
++// observed during warmup are protected. Model loading can have a much higher peak.
++struct ggml_kv_warmup_budget {
++    size_t depth = 0, peak = 0, transient = 0, desktop = 0;
++
++    void begin(size_t live, size_t margin) {
++        if (depth++ == 0) { peak = live; }
++        desktop = std::max(desktop, margin);
++    }
++    void allocated(size_t live) {
++        if (depth) { peak = std::max(peak, live); }
++    }
++    void finish(size_t live) {
++        if (depth && --depth == 0) {
++            transient = std::max(transient, peak - std::min(peak, live));
++        }
++    }
++
++    bool admits(size_t requested, size_t limit, size_t free_after, size_t driver_floor) const {
++        if (depth) { return true; } // Warmup must be allowed to establish its working set.
++        const size_t floor = std::max(desktop, driver_floor);
++        return (!limit || (requested <= limit && transient <= limit - requested)) &&
++               free_after >= floor && transient <= free_after - floor;
++    }
++};
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -214,7 +214,10 @@
+ // All byte accounting is per physical GPU, including virtual devices sharing it.
+ // The disabled fast path only counts outstanding allocations, so enabling cannot
+ // silently omit buffers created before the policy. Policy changes require quiescence.
++#include "kv-warmup-budget.h"
++
+ struct ggml_cuda_memory_policy {
++    ggml_kv_warmup_budget kv_warmup;
+     std::atomic<size_t> untracked_allocations { 0 };
+     bool enabled = false;
+     size_t owners = 0;
+@@ -250,7 +253,7 @@
+     bool valid = false;
+     bool committed = false;
+ 
+-    ggml_cuda_memory_reservation(int device, size_t size) :
++    ggml_cuda_memory_reservation(int device, size_t size, bool kv_pages = false) :
+         physical_device(ggml_cuda_get_physical_device(device)), size(size) {
+         auto & policy = state.devices[physical_device];
+         if (!state.activated.load(std::memory_order_acquire)) {
+@@ -277,7 +280,14 @@
+         const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+         const bool no_headroom = info != cudaSuccess || policy.pending > free_bytes || size > free_bytes - policy.pending ||
+                                  free_bytes - policy.pending - size < GGML_CUDA_DRIVER_HEADROOM;
+-        if (overflow || (policy.limit && requested > policy.limit) || no_headroom) {
++        const bool kv_reserve_denied = kv_pages && !overflow && !no_headroom &&
++            !policy.kv_warmup.admits(requested, policy.limit, free_bytes - policy.pending - size, GGML_CUDA_DRIVER_HEADROOM);
++        if (kv_reserve_denied) {
++            GGML_LOG_WARN("KV growth: keeping %.2f MiB for measured transient allocations and %.2f MiB of device headroom\n",
++                          policy.kv_warmup.transient/1048576.0,
++                          std::max(policy.kv_warmup.desktop, GGML_CUDA_DRIVER_HEADROOM)/1048576.0);
++        }
++        if (overflow || (policy.limit && requested > policy.limit) || no_headroom || kv_reserve_denied) {
+             ++policy.denied;
+             GGML_LOG_ERROR("%s: GPU %d allocation denied: request %.2f MiB, managed %.2f MiB, pending %.2f MiB, "
+                            "limit %.2f MiB, driver free %.2f MiB, headroom %.2f MiB\n", __func__, physical_device,
+@@ -307,6 +317,7 @@
+             policy.pending -= size;
+             policy.used += size;
+             policy.peak = std::max(policy.peak, policy.used);
++            policy.kv_warmup.allocated(policy.used);
+         }
+         committed = true;
+         return true;
+@@ -6797,6 +6808,16 @@
+ 
+ static const ggml_backend_cuda_moe_api ggml_cuda_moe_api {1,ggml_cuda_moe_mmvq_batch_limit};
+ 
++// Optional registry extension. Older backends keep their regular admission checks.
++static void ggml_cuda_kv_warmup_boundary(bool begin, size_t desktop) {
++    auto & state = ggml_cuda_memory();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    auto & policy = state.devices[0]; // the caller proves a single CUDA device
++    if (!policy.enabled) { return; }
++    if (begin) { policy.kv_warmup.begin(policy.used, desktop); }
++    else { policy.kv_warmup.finish(policy.used); }
++}
++
+ bool ggml_backend_cuda_set_memory_limit(ggml_backend_dev_t device, size_t limit_bytes, bool enabled) {
+     if (!device || ggml_backend_dev_backend_reg(device) != ggml_backend_cuda_reg()) { return false; }
+     if (enabled && ggml_cuda_unified_memory_enabled()) {
+@@ -6810,6 +6831,7 @@
+     auto & policy = state.devices[physical_device];
+     if (!enabled) {
+         if (policy.owners && --policy.owners == 0) {
++            policy.kv_warmup = {};
+             policy.enabled = false;
+             policy.limit = 0;
+         }
+@@ -7887,6 +7909,9 @@
+             strcmp(name, "ggml_backend_cuda_kv_trim_unused") == 0) {
+         return (void *) ggml_cuda_kv_trim_empty;
+     }
++    if (strcmp(name, "ggml_cuda_kv_warmup_boundary") == 0) {
++        return reinterpret_cast<void *>(ggml_cuda_kv_warmup_boundary);
++    }
+     if (strcmp(name, "ggml_backend_cuda_set_memory_limit") == 0) {
+         return (void *)ggml_backend_cuda_set_memory_limit;
+     }
+diff --git a/ggml/src/ggml-cuda/kv-growth.cuh b/ggml/src/ggml-cuda/kv-growth.cuh
+--- a/ggml/src/ggml-cuda/kv-growth.cuh
++++ b/ggml/src/ggml-cuda/kv-growth.cuh
+@@ -52,7 +52,7 @@
+             const size_t start = i;
+             i = ggml_kv_paging_run_end(pages, i, end, segment_pages);
+             const size_t bytes = (i-start)*granularity;
+-            ggml_cuda_memory_reservation reservation(device, bytes);
++            ggml_cuda_memory_reservation reservation(device, bytes, true);
+             if (!reservation.valid) { return false; }
+             CUmemAllocationProp prop = {};
+             prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1503,6 +1503,25 @@
+     }
+ 
+     if (params.warmup) {
++        struct kv_warmup_window {
++            using fn = void (*)(bool, size_t);
++            fn notify = nullptr;
++            ~kv_warmup_window() { if (notify) { notify(false, 0); } }
++        } window;
++        const char * initial_kv = std::getenv("WILDLLAMA_KV_CACHE_INITIAL_TOKENS");
++        if (initial_kv && std::atoll(initial_kv) > 0) {
++            auto * reg = ggml_backend_reg_by_name("CUDA");
++            if (reg && ggml_backend_reg_dev_count(reg) == 1) {
++                window.notify = reinterpret_cast<kv_warmup_window::fn>(
++                    ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_warmup_boundary"));
++                if (window.notify) {
++                    const size_t margin = (params.fit_params || std::getenv("LLAMA_ARG_FIT_TARGET")) &&
++                                          !params.fit_params_target.empty() ? params.fit_params_target.front() : 0;
++                    window.notify(true, margin);
++                    COM_DBG("%s: measuring CUDA KV warmup with a %.2f MiB fit margin\n", __func__, margin/1048576.0);
++                }
++            }
++        }
+         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
+ 
+         std::vector<llama_token> tmp;
+diff --git a/tests/test-kv-warmup-budget.cpp b/tests/test-kv-warmup-budget.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test-kv-warmup-budget.cpp
+@@ -0,0 +1,28 @@
++#include "../ggml/src/ggml-cuda/kv-warmup-budget.h"
++#include <cstdio>
++#include <cstdint>
++
++int main() {
++    ggml_kv_warmup_budget b;
++    auto check = [](bool ok, int line) { if (!ok) { std::fprintf(stderr, "failed at line %d\n", line); } return ok; };
++#define REQUIRE(x) do { if (!check((x), __LINE__)) { return 1; } } while (0)
++    b.allocated(1000); // Loading peak is unrelated to warmup.
++    b.begin(400, 30);
++    b.allocated(510);
++    b.begin(480, 20);
++    b.allocated(600);
++    b.finish(510);
++    REQUIRE(b.depth == 1 && b.admits(100, 110, 12, 10));
++    b.finish(520);
++    REQUIRE(b.transient == 80 && b.desktop == 30);
++    REQUIRE(b.admits(520, 600, 110, 10));
++    REQUIRE(!b.admits(521, 600, 110, 10));
++    REQUIRE(!b.admits(520, 600, 109, 10)); // Another desktop process took memory.
++    REQUIRE(b.admits(520, 0, 110, 10)); // Unlimited managed quota, physical limit intact.
++    b.begin(520, 30); b.allocated(720); b.finish(720);
++    REQUIRE(b.transient == 80); // Retained graph storage is already counted as live.
++    REQUIRE(!b.admits(SIZE_MAX, SIZE_MAX, SIZE_MAX, 10));
++    b = {};
++    REQUIRE(b.admits(SIZE_MAX, SIZE_MAX, 10, 10));
++    return 0;
++}

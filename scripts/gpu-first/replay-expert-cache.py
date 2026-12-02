@@ -219,6 +219,7 @@ class Replay:
         layer_stats["h2d_bytes"] += len(missing_gpu) * size
         layer_stats["ssd_bytes"] += len(missing_ram) * size
         self.routes += 1
+        return missing_gpu, missing_ram
 
     def summary(self):
         return {"policy": self.policy, "routes": self.routes,
@@ -228,20 +229,133 @@ class Replay:
                            for (model, layer), value in sorted(self.layer_stats.items())]}
 
 
-def replay(path, vram_mib, ram_mib, policies, allow_incomplete=False):
+class OverlapReplay:
+    """One speculative bundle, one layer ahead. Expired reservations never evict demand data."""
+    def __init__(self, transitions, window_us, ssd_mib_s, pcie_mib_s):
+        self.transitions = transitions
+        self.window_us = window_us
+        self.rates = [rate * 1024**2 / 1e6 for rate in (ssd_mib_s, pcie_mib_s)]
+        self.pending = None
+        self.issued = [0, 0]
+        self.covered = [0, 0]
+        self.correct = self.proposals = self.denied_space = self.denied_time = 0
+
+    @staticmethod
+    def train(records):
+        # Freeze training before opening the evaluation trace. No prompt or
+        # sampled tokens are needed: count the most frequent next-layer expert.
+        candidates, samples = {}, Counter()
+        previous = None
+        keys = 0
+        for record in records:
+            if (previous is not None and previous["tokens"] == record["tokens"] == 1
+                    and (previous["model"], previous["eval"]) == (record["model"], record["eval"])
+                    and previous["layer"] < record["layer"]):
+                source = (previous["model"], previous["layer"], previous["experts"][0])
+                samples[source] += 1
+                counts = candidates.setdefault(source, Counter())
+                for expert in set(record["experts"]):
+                    proposal = (record["layer"], expert, record["bytes"])
+                    if proposal not in counts:
+                        keys += 1
+                        if keys > 65536:
+                            raise ValueError("Overlap training exceeds 65536 layer/expert entries")
+                    counts[proposal] += 1
+            previous = record
+        result = {}
+        for source, counts in candidates.items():
+            # A deterministic tie-break independent of trace serialization.
+            proposal = min(counts, key=lambda key: (-counts[key], key))
+            if samples[source] >= 3 and counts[proposal] * 5 >= samples[source] * 4:
+                result[source] = proposal
+        return result
+
+    def score(self, record, missing_gpu, missing_ram):
+        if self.pending:
+            key, evaluation, size, early_ssd, early_pcie = self.pending
+            if (record["eval"] == evaluation and record["bytes"] == size
+                    and record["tokens"] == 1 and key in missing_gpu):
+                self.correct += 1
+                self.covered[0] += early_ssd if key in missing_ram else 0
+                self.covered[1] += early_pcie
+        self.pending = None
+
+    def predict(self, record, cache):
+        proposal = self.transitions.get((record["model"], record["layer"], record["experts"][0]))
+        if record["tokens"] != 1 or proposal is None:
+            return
+        layer, expert, size = proposal
+        key = (record["model"], layer, expert)
+        if key in cache.gpu:
+            return
+        # Capacity is measured after this route. A speculative reservation
+        # can never replace a demand entry. Budget the two links serially.
+        host_hit = key in cache.ram
+        ssd = 0 if host_hit else size
+        room_ram = cache.ram.capacity - cache.ram.used
+        room_gpu = cache.gpu.capacity - cache.gpu.used
+        if (ssd and room_ram < size) or (not ssd and room_gpu < size):
+            self.denied_space += 1
+            return
+        ssd_us = ssd / self.rates[0]
+        if ssd_us > self.window_us:
+            self.denied_time += 1
+            return
+        pcie = size if room_gpu >= size and ssd_us + size / self.rates[1] <= self.window_us else 0
+        if not pcie and not ssd:
+            self.denied_time += 1
+            return
+        self.proposals += 1
+        self.issued[0] += ssd
+        self.issued[1] += pcie
+        self.pending = key, record["eval"], size, ssd, pcie
+
+    def summary(self, baseline):
+        result = {"proposals": self.proposals, "correct": self.correct, "denied_space": self.denied_space,
+                  "denied_time": self.denied_time, "trained_sources": len(self.transitions)}
+        for name, issued, covered, demand in zip(("ssd", "pcie"), self.issued, self.covered,
+                                                (baseline.ssd_bytes, baseline.h2d_bytes)):
+            result[name] = {"early_bytes": issued, "timely_demand_bytes": covered,
+                            "wasted_bytes": issued - covered, "uncovered_demand_bytes": demand - covered,
+                            "total_transfer_bytes": demand + issued - covered}
+        return result
+
+
+def replay(path, vram_mib, ram_mib, policies, allow_incomplete=False, overlap=None):
     simulations = [Replay(vram * 1024**2, ram_mib * 1024**2, policy)
                    for vram in vram_mib for policy in policies]
+    predictors = []
+    if overlap:
+        training, window, ssd, pcie = overlap
+        if Path(training).samefile(path):
+            raise ValueError("Overlap training and evaluation require different traces")
+        for value in (window, ssd, pcie):
+            integer(value, "overlap window/rate", 1, 10**9)
+        transitions = OverlapReplay.train(read_trace(training))
+        predictors = [OverlapReplay(transitions, window, ssd, pcie) for _ in simulations]
     for record in read_trace(path, allow_incomplete):
-        for simulation in simulations:
-            simulation.route(record)
-    return {"version": 1, "partial_allowed": allow_incomplete,
+        for index, simulation in enumerate(simulations):
+            gpu, ram = simulation.route(record)
+            if predictors:
+                predictors[index].score(record, gpu, ram)
+                predictors[index].predict(record, simulation)
+    results = [simulation.summary() for simulation in simulations]
+    for result, prediction, simulation in zip(results, predictors, simulations):
+        result["lookahead"] = prediction.summary(simulation)
+    report = {"version": 1, "partial_allowed": allow_incomplete,
             "scope": "unified_quantized_expert_bundles_inclusive_ram_gpu",
             "limitations": ["No estimate of tokens/s, disk latency, compute or synchronization.",
                             "Native per-layout banks and row tiles are not represented.",
                             "Repeated experts within one route are transferred once.",
                             "Trace evaluations are not necessarily generated tokens.",
                             "Results use an initially empty cache and the recorded shared-runner order."],
-            "results": [simulation.summary() for simulation in simulations]}
+            "results": results}
+    if overlap:
+        report["overlap_assumptions"] = {"window_us": window, "ssd_mib_s": ssd, "pcie_mib_s": pcie,
+            "scope": "held-out decode trace; empty caches, one bundle, spare slots, fixed measured rates, serial links",
+            "limitations": "Optimistic timely-byte bound within the specified window. OS I/O jitter, dispatch overhead, "
+                           "page alignment, native tile banks and in-flight slot fences are not modeled."}
+    return report
 
 
 def main():
@@ -252,13 +366,21 @@ def main():
     parser.add_argument("--policies", nargs="+", choices=["lru", "slru", "admission"], default=["lru", "slru", "admission"])
     parser.add_argument("--allow-incomplete", action="store_true")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--overlap-train", type=Path, help="Separate complete training trace from the same model")
+    parser.add_argument("--window-us", type=int, help="Measured overlap window per layer in microseconds")
+    parser.add_argument("--ssd-mib-s", type=int, help="Measured effective SSD throughput")
+    parser.add_argument("--pcie-mib-s", type=int, help="Measured effective host-to-device throughput")
     args = parser.parse_args()
     if args.ram_mib < 0 or any(value < 0 for value in args.vram_mib):
         parser.error("Memory budgets must be nonnegative")
     if args.allow_incomplete:
         print("Warning: partial traces can bias cache estimates; no throughput inference is valid.", file=sys.stderr)
     try:
-        report = replay(args.trace, args.vram_mib, args.ram_mib, args.policies, args.allow_incomplete)
+        overlap = (args.overlap_train, args.window_us, args.ssd_mib_s, args.pcie_mib_s)
+        if any(value is not None for value in overlap) and any(value is None for value in overlap):
+            parser.error("Overlap replay requires --overlap-train, --window-us, --ssd-mib-s and --pcie-mib-s together")
+        report = replay(args.trace, args.vram_mib, args.ram_mib, args.policies, args.allow_incomplete,
+                        overlap if args.overlap_train else None)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Trace replay failed: {error}\n")
     encoded = json.dumps(report, indent=2)

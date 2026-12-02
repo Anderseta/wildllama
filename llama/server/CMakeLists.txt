@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
 project(ollama-llama-server C CXX)
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "^Ninja")
+    # Refresh objects from build trees whose old dependency database omitted headers.
+    add_compile_definitions("$<$<COMPILE_LANGUAGE:C,CXX>:WILDLLAMA_NINJA_HEADER_DEPS=1>")
+endif()
+
 # Handle cross-compilation on macOS: when CMAKE_OSX_ARCHITECTURES is set to a
 # single architecture different from the host, make downstream architecture
 # detection match the target slice. ggml uses CMAKE_SYSTEM_PROCESSOR to decide
@@ -186,6 +191,11 @@ FetchContent_Declare(
     ${_ollama_compat_patch_cmd}
 )
 FetchContent_MakeAvailable(llama_cpp)
+
+# A child enabling CUDA can change the detected compiler prefix. Ninja emits
+# one prefix for the entire build, so restore the actual host compiler bytes.
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/msvc-ninja-deps.cmake")
+wildllama_detect_ninja_include_prefix()
 
 if(NOT COMMAND license_add_file)
     message(FATAL_ERROR "llama.cpp license registry (cmake/license.cmake) not found; check the llama.cpp update")

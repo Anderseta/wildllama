@@ -124,8 +124,33 @@ static void iq3_and_ffn_admission() {
         "IQ3_S policy with available workspace rejected");
 }
 
+static void prefill_tiles() {
+    const std::string identity(64, 'c');
+    auto p = fixture();
+    auto & entry = p.entries[0];
+    for (int n : {16, 63, 128, 512}) {
+        entry.shape.n = n;
+        entry.original = GGML_CUDA_TUNING_MMQ;
+        entry.selected = GGML_CUDA_TUNING_MMQ_NARROW;
+        std::ostringstream encoded;
+        require(tuning::serialize(encoded, identity, p), "prefill rule was not serialized");
+        tuning::policy loaded;
+        std::istringstream source(encoded.str());
+        require(tuning::parse(source, identity, loaded), "prefill rule failed to round trip");
+        require(loaded.lookup(entry.shape, entry.original, 4095) == GGML_CUDA_TUNING_DEFAULT, "insufficient pool");
+        require(loaded.lookup(entry.shape, entry.original, 4096) == entry.selected, "exact prefill shape missed");
+        entry.selected = GGML_CUDA_TUNING_MMVQ;
+        require(!tuning::valid(entry), "MMVQ cannot execute a large prefill");
+    }
+    entry.selected = GGML_CUDA_TUNING_MMQ_NARROW;
+    for (int n : {1, 8, 9, 15, 513}) {
+        entry.shape.n = n;
+        require(!tuning::valid(entry), "narrow rule accepted the wrong row count");
+    }
+}
+
 int main() {
-    try { persistence(); validation(); iq3_and_ffn_admission(); }
+    try { persistence(); validation(); iq3_and_ffn_admission(); prefill_tiles(); }
     catch (const std::exception & error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
     std::puts("PASS: bounded policy persistence, fingerprint invalidation, real lookup, bitwise/finite validation, repeatable gain");
     return 0;

@@ -126,6 +126,56 @@ class CacheReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "route count"):
             list(replay.read_trace(self.path))
 
+    def test_overlap_uses_separate_traces_and_counts_wrong_predictions(self):
+        size = 1024**2
+        def sequence(experts):
+            records = []
+            for evaluation, expert in enumerate(experts, 1):
+                records.extend([{**route(2 * evaluation - 1, 0, [0], size), "eval": evaluation},
+                                {**route(2 * evaluation, 1, [expert], size), "eval": evaluation}])
+            return records
+        self.trace(sequence([7, 7, 7]))
+        with self.assertRaisesRegex(ValueError, "different traces"):
+            replay.replay(self.path, [4], 4, ["lru"], overlap=(self.path, 2000, 1000, 1000))
+        training = self.path.with_name("training.jsonl")
+        self.path.rename(training)
+        self.trace(sequence([1, 7]))
+        result = replay.replay(self.path, [4], 4, ["lru"], overlap=(training, 2000, 1000, 1000))["results"][0]
+        for link in ("pcie", "ssd"):
+            self.assertEqual(result["lookahead"][link], {"early_bytes": 2 * size, "timely_demand_bytes": size,
+                "wasted_bytes": size, "uncovered_demand_bytes": 2 * size, "total_transfer_bytes": 4 * size})
+        self.assertEqual(result["lookahead"]["correct"], 1)
+        self.assertEqual(replay.OverlapReplay.train(sequence([1, 2, 1])), {})
+        self.assertEqual(replay.OverlapReplay.train(sequence([7, 7])), {})
+
+    def test_overlap_separates_ram_hits_from_pcie_and_never_evicts(self):
+        size = 1024**2
+        model, layer, expert = 0, 1, 11
+        transitions = {(model, 0, 2): (layer, expert, size)}
+        source = route(1, 0, [2], size)
+        dest = {**route(2, 1, [expert], size), "eval": source["eval"]}
+        key = (model, layer, expert)
+        for budget, window, covered in [(size, 1000, size), (0, 1000, 0), (size, 999, 0)]:
+            simulation = replay.Replay(budget, size, "lru")
+            simulation.ram.access_batch({key: 1}, size)
+            predictor = replay.OverlapReplay(transitions, window, 1, 1000)
+            predictor.predict(source, simulation)
+            predictor.score(dest, *simulation.route(dest))
+            result = predictor.summary(simulation)
+            self.assertEqual(result["ssd"]["total_transfer_bytes"], 0)
+            self.assertEqual(result["pcie"]["timely_demand_bytes"], covered)
+            self.assertEqual(result["pcie"]["total_transfer_bytes"], size)
+            self.assertEqual((simulation.gpu.evictions, simulation.ram.evictions), (0, 0))
+
+    def test_overlap_never_credits_a_later_evaluation_or_model(self):
+        simulation = replay.Replay(32768, 32768, "lru")
+        prediction = replay.OverlapReplay({(0, 0, 1): (1, 2, 4096)}, 100, 100, 100)
+        for request in [route(2, 1, [2], 4096), {**route(2, 1, [2], 4096, model=1), "eval": 1}]:
+            prediction.predict(route(1, 0, [1], 4096), simulation)
+            prediction.score(request, {(request["model"], 1, 2)}, {(request["model"], 1, 2)})
+        self.assertEqual(prediction.covered, [0, 0])
+        self.assertEqual(prediction.issued, [8192, 8192])
+
     def test_replay_grid_uses_mib_and_reports_no_throughput_prediction(self):
         self.trace([route(1, 0, [0, 1], size=1024**2), route(2, 0, [0, 1], size=1024**2)])
         result = replay.replay(self.path, [1, 2], 1, ["lru", "slru"])

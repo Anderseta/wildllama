@@ -53,11 +53,12 @@ static const char * status_name(ggml_cuda_tuning_status status) {
     }
 }
 
-static void report(ggml_cuda_tuning_status status, const ggml_cuda_tuning_result & result) {
+static void report(ggml_cuda_tuning_status status, const ggml_cuda_tuning_result & result, int64_t rows) {
     std::printf("{\"status\":\"%s\",\"reason\":\"%s\",\"original\":%d,\"selected\":%d,"
-        "\"pairs\":%u,\"mmvq_ms\":%.9g,\"mmq_ms\":%.9g,\"minimum_speedup\":%.9g,\"scratch_bytes\":%zu,\"workspace_bytes\":%zu}\n",
+        "\"pairs\":%u,\"%s\":%.9g,\"mmq_ms\":%.9g,\"minimum_speedup\":%.9g,\"scratch_bytes\":%zu,\"workspace_bytes\":%zu}\n",
         status == GGML_CUDA_TUNING_APPROVED ? "approved" : "fallback", status_name(status),
-        int(result.original), int(result.selected), result.pairs, result.mmvq_ms, result.mmq_ms,
+        int(result.original), int(result.selected), result.pairs, tuning::prefill_rows(rows) ? "mmq_narrow_ms" : "mmvq_ms",
+        result.mmvq_ms, result.mmq_ms,
         std::isfinite(result.minimum_speedup) ? result.minimum_speedup : 0.0, result.scratch_bytes, result.workspace_bytes);
 }
 
@@ -106,7 +107,7 @@ static options parse(int argc, char ** argv) {
     require(!o.output.empty() && fs::u8path(o.output).is_absolute(), "output must be an absolute path");
     require(tuning::fingerprint_valid(o.fingerprint), "fingerprint must be 64 lowercase hexadecimal characters");
     require(tuning::supported_shape(o.k, o.m, o.n),
-        "unsupported shape: k multiple256, m multiple128, dimensions<=16384 or exactly17408, n1..8");
+        "unsupported shape: k multiple256, m multiple128, dimensions<=16384 or exactly17408, n1..8 or 16..512");
     require(o.pairs >= 3 && o.pairs <= 16 && o.time_ms <= 10000 && o.max_mib <= 256 && o.scratch_mib <= o.max_mib,
         "limits: pairs3..16, time<=10000ms, scratch<=max<=256MiB");
     return o;
@@ -175,7 +176,7 @@ static void publish(const fs::path & destination, const std::string & text) {
 int main(int argc, char ** argv) {
     try {
         const auto o = parse(argc, argv);
-        if (!o.warmup) { report(GGML_CUDA_TUNING_UNSUPPORTED, {}); return 0; }
+        if (!o.warmup) { report(GGML_CUDA_TUNING_UNSUPPORTED, {}, o.n); return 0; }
         const auto type = quant_type(o.type);
         require(!fs::exists(fs::u8path(o.output)), "output already exists; choose a new cache filename");
         require(fs::is_directory(fs::u8path(o.output).parent_path()), "cache parent directory must exist");
@@ -226,7 +227,7 @@ int main(int argc, char ** argv) {
         for (unsigned fixture = 0; fixture < 3; ++fixture) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
             if (elapsed >= o.time_ms || interrupted) {
-                report(interrupted ? GGML_CUDA_TUNING_CANCELLED : GGML_CUDA_TUNING_BUDGET, result);
+                report(interrupted ? GGML_CUDA_TUNING_CANCELLED : GGML_CUDA_TUNING_BUDGET, result, o.n);
                 return 0;
             }
             for (size_t i = 0; i < floats.size(); ++i) { floats[i] = std::sin(float(i % 104729) * 0.017f + float(fixture) * 0.41f) * (fixture + 1); }
@@ -235,17 +236,17 @@ int main(int argc, char ** argv) {
                 importance.empty() ? nullptr : importance.data()) == quant_bytes,
                 "weight quantization failed");
             if (interrupted || std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(o.time_ms)) {
-                report(interrupted ? GGML_CUDA_TUNING_CANCELLED : GGML_CUDA_TUNING_BUDGET, result); return 0;
+                report(interrupted ? GGML_CUDA_TUNING_CANCELLED : GGML_CUDA_TUNING_BUDGET, result, o.n); return 0;
             }
             ggml_backend_tensor_set(weights, quantized.data(), 0, quant_bytes);
             ggml_backend_tensor_set(input, activations.data(), 0, activations.size() * sizeof(float));
             const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-            if (used >= o.time_ms) { report(GGML_CUDA_TUNING_BUDGET, result); return 0; }
+            if (used >= o.time_ms) { report(GGML_CUDA_TUNING_BUDGET, result, o.n); return 0; }
             ggml_cuda_tuning_limits limits{1, o.pairs, uint32_t(o.time_ms - used), scratch_bytes, true, abort_calibration, nullptr};
             const auto status = api->calibrate(backend.get(), output, &limits, &result);
-            if (status != GGML_CUDA_TUNING_APPROVED) { report(status, result); return 0; }
+            if (status != GGML_CUDA_TUNING_APPROVED) { report(status, result, o.n); return 0; }
             if (fixture && (selected.original != result.original || selected.selected != result.selected)) {
-                report(GGML_CUDA_TUNING_NO_GAIN, result); return 0;
+                report(GGML_CUDA_TUNING_NO_GAIN, result, o.n); return 0;
             }
             selected.original = result.original;
             selected.selected = result.selected;
@@ -266,7 +267,7 @@ int main(int argc, char ** argv) {
         ggml_cuda_tuning_stats stats{};
         require(api->get_stats(backend.get(), &stats) && stats.enabled && stats.entries == 1, "native policy was not installed");
         result.minimum_speedup = selected.minimum_speedup;
-        report(GGML_CUDA_TUNING_APPROVED, result);
+        report(GGML_CUDA_TUNING_APPROVED, result, o.n);
         return 0;
     } catch (const std::exception & error) {
         std::fprintf(stderr, "Calibration failed: %s\n", error.what());

@@ -1,0 +1,120 @@
+diff --git a/tests/test-moe-lookahead.cpp b/tests/test-moe-lookahead.cpp
+new file mode 100644
+index 0000000..8922dfd
+--- /dev/null
++++ b/tests/test-moe-lookahead.cpp
+@@ -0,0 +1,114 @@
++#include "../src/llama-model-ram.h"
++#include "../src/llama-moe-lookahead.h"
++#include "ggml-cpp.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <random>
++#include <stdexcept>
++#include <thread>
++#include <vector>
++
++static void require(bool condition, const char * message) {
++    if (!condition) throw std::runtime_error(message);
++}
++
++static void test_window() {
++    llama_moe_lookahead state;
++    int32_t ids[] = {4, 7};
++    for (uint64_t eval = 1; eval <= 3; ++eval) {
++        require(state.budget(eval) == 0, "predicted without sufficient evidence");
++        state.transfer(1000000, 1000);
++        state.finish(eval, ids, 2, 1000, 0, 0, 0);
++    }
++    require(state.budget(4) == 250000 && state.budget(7) == 0, "incorrect timing window / discontinuity");
++    state.finish(4, ids, 2, 1, 131072, 20, 131072);
++    require(state.issued == 1 && state.correct == 1 && state.timely_bytes == 131072, "missed timely data");
++    const int32_t different[] = {2, 3};
++    state.finish(5, different, 2, 1, 131072, 1100, 0);
++    require(state.correct == 1 && state.overruns == 1 && state.cooldown_until == 21, "missing fallback after miss");
++    for (uint64_t eval = 6; eval <= 20; ++eval) {
++        require(state.budget(eval) == 0, "unbounded failed predictions");
++        state.finish(eval, ids, 2, 1000, 0, 0, 0);
++    }
++    require(state.budget(21) == 250000, "failed prediction disabled progress");
++    state.finish(21, ids, 2, 1, 65536, 10, 0);
++    require(state.correct == 2 && state.cooldown_until == 37, "late correct read charged as timely");
++}
++
++static void test_reader(const std::filesystem::path & dir) {
++    constexpr size_t page = 65536, prefix = 37, budget = 8 * page, size = 20 * page;
++    std::filesystem::create_directories(dir);
++    struct fixture {
++        std::filesystem::path path;
++        ~fixture() { std::error_code ec; std::filesystem::remove(path, ec); }
++    } file{dir / ("moe-read-ahead-" + std::to_string(std::random_device{}()) + ".bin")};
++    std::vector<uint8_t> raw(prefix + size), output(budget);
++    for (size_t i = 0; i < raw.size(); ++i) raw[i] = uint8_t(i * 37 + i / 251);
++    {
++        std::ofstream f(file.path, std::ios::binary);
++        f.write(reinterpret_cast<const char *>(raw.data()), raw.size());
++        require(f.good(), "failed to write fixture");
++    }
++#ifdef _WIN32
++    _putenv_s("WILDLLAMA_MOE_RUNTIME", "1");
++#else
++    setenv("WILDLLAMA_MOE_RUNTIME", "1", 1);
++#endif
++    llama_files files;
++    files.emplace_back(new llama_file(file.path.string().c_str(), "rb"));
++    ggml_context_ptr ctx(ggml_init({4 * ggml_tensor_overhead(), nullptr, true}));
++    auto * tensor = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, size);
++    llama_model_ram_cache cache(budget, files, true);
++    cache.bind(tensor, 0, prefix);
++    const auto guard = cache.acquire();
++    const llama_model_ram_range range{tensor, 2 * page, 2 * page};
++    require(cache.warm_spare(range, 3 * page) == 0, "committed cold pool memory speculatively");
++    cache.read(tensor, 0, output.data(), page);
++    require(!std::memcmp(output.data(), raw.data() + prefix, page), "cold demand corrupted");
++    const auto before = cache.stats(guard);
++    const size_t issued = cache.warm_spare(range, 3 * page);
++#ifdef _WIN32
++    require(issued == 2 * page + 4096, "incorrect unaligned overlapped range");
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
++    size_t adopted = 0;
++    do {
++        adopted = cache.finish_warm_spare(true);
++        if (!adopted) std::this_thread::yield();
++    } while (!adopted && std::chrono::steady_clock::now() < deadline);
++    require(adopted == 2 * page && cache.warm_spare(range, 3 * page) == 0, "did not adopt completed cold range");
++    const auto ready = cache.stats(guard);
++    cache.read(tensor, range.offset, output.data(), range.size);
++    require(cache.stats(guard).bytes_read == ready.bytes_read, "timely read did not avoid demand disk I/O");
++    require(!std::memcmp(output.data(), raw.data() + prefix + range.offset, range.size), "wrong unaligned page content");
++    require(ready.resident == before.resident && ready.io_buffer_bytes == before.io_buffer_bytes &&
++            ready.evicted_pages == before.evicted_pages, "prediction allocated memory or evicted data");
++    require(cache.warm_spare({tensor, 4 * page, page}, 2 * page) > 0, "cannot exercise wrong prediction");
++    cache.finish_warm_spare(false);
++#else
++    require(issued == 0, "a synchronous reader entered the speculative path");
++#endif
++    // Immediately use the entire model RAM quota, irrespective of whether the
++    // failed prediction's I/O has finished. Its DMA cannot alias demand staging.
++    cache.read(tensor, 10 * page, output.data(), budget);
++    require(!std::memcmp(output.data(), raw.data() + prefix + 10 * page, budget), "in-flight read damaged demand staging");
++    const auto full = cache.stats(guard);
++    require(full.peak <= budget && cache.warm_spare(range, 3 * page) == 0, "full pool admitted speculative read");
++}
++
++int main(int argc, char ** argv) {
++    try {
++        require(argc == 2, "provide a temporary fixture directory");
++        test_window();
++        test_reader(argv[1]);
++        std::puts("bounded MoE lookahead: ok");
++        return 0;
++    } catch (const std::exception & ex) {
++        std::fprintf(stderr, "%s\n", ex.what());
++        return 1;
++    }
++}

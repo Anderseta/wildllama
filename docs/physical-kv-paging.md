@@ -7,6 +7,13 @@ existing policy; enabling paging does not silently choose a different value.
 The initial physical floor, logical context and tensor virtual addresses remain
 unchanged. No extra GPU cache or device workspace is reserved.
 
+On a single CUDA device with managed memory accounting and model warmup enabled,
+KV growth also leaves room for the transient allocation peak observed during
+warmup and the configured fit margin. Each new mapping checks current driver
+free memory, so other desktop applications still count against available space.
+Pages already committed remain usable. A denied mapping can be retried after
+memory becomes available.
+
 ## What can be reclaimed
 
 At a synchronized idle boundary, `llama_memory_trim_unused(ctx)` protects the
@@ -54,6 +61,8 @@ Enabling the established tail-paging option does not automatically enable it.
   initial floor, dense hole protection and overflow-safe padding policy.
 * `test-cuda-kv-growth --paging`: 16 MiB managed quota, exact retained bytes,
   released mappings, protected padding, stable address and zero-filled recommit.
+* `test-cuda-kv-growth --warmup-budget`: transient headroom, desktop margin,
+  allocation denial and successful retry under a 16 MiB managed quota.
 * `test-hybrid-prefix --cuda-paging`: synthetic Qwen3.5 hybrid with a 128 MiB
   managed quota, a live retained prefix after a longer prompt, byte-exact
   attention/recurrent state and identical continuation logits after reclamation.

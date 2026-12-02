@@ -371,3 +371,26 @@ nor a verdict against MTP: real acceptance and cache/kernel behavior need a
 joint-budget target/draft benchmark. The publisher's speed claim alone does not
 establish a large SSD-traffic reduction on this machine. Source hashes and
 methodology are preserved in the summary's `expert_overlap_diagnostic` field.
+
+### Bounded SSD lookahead, 2026-12-02
+
+The Qwen3 MoE Q4 fixture (1,433,632 bytes, SHA-256
+`90eb3c2b4777a18373486fe27751788f3aea394e7306fa9a46c85a44fb78a8b3`)
+ran on an RTX 5060 Ti with a 512 KiB host-weight pool and 128 KiB expert GPU
+cache. Separate input sequences supplied 48 single-token evaluations and 192
+routed layers each for training and evaluation. On the evaluation sequence,
+enabling lookahead produced identical FP32 logits across all positions,
+the same 39.46 MiB of application-issued reads and the same 512 KiB weight
+cache peak. Between the start and end of the 48 single-token decodes, native
+counters recorded 40,993,664 SSD bytes in 558 reads and 13,495,424 PCIe bytes
+in 1,318 uploads in each configuration. The policy issued zero speculative
+reads on this fixture.
+
+A held-out bundle replay with 1 MiB on each tier and an illustrative
+100 µs window at 1,000 MiB/s SSD and 10,000 MiB/s PCIe counted 1,434,624 SSD
+bytes and 2,660,352 host-to-device bytes. One conditional cross-layer transition
+met the training threshold. Spare-capacity checks rejected the candidate on
+evaluation, giving zero timely bytes. The component reader test separately
+exercised a successful asynchronous read of two unaligned pages and verified
+their contents, unchanged staging allocation and demand progress after a wrong
+prediction. These measurements do not establish a full-model speedup.
