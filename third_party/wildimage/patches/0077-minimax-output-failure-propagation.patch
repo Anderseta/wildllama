@@ -1,0 +1,56 @@
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -909,7 +909,7 @@
+             PackedVideoOutput& output;
+             sd::Tensor<float>& previous;
+             int64_t total, written;
+-            bool last, read_started = false, complete = false;
++            bool last, graph_offered = false, read_started = false, complete = false;
+         };
+ 
+         template<class Store>
+@@ -939,8 +939,10 @@
+             GGML_ASSERT(plan.tiles.size() == static_cast<size_t>(num_chunks));
+             bool device_tiles = false;
+ #ifndef SD_USE_UPSTREAM_GGML
++            // Tiny frames are cheaper to read in one transfer and pack on the host.
++            const int64_t scale = get_scale_factor();
+             if (packed && !circular_x && !circular_y && !circular_x_enabled && !circular_y_enabled &&
+-                sd_backend_is(runtime_backend, "CUDA")) {
++                input.shape()[0]*input.shape()[1]*scale*scale >= 4096 && sd_backend_is(runtime_backend, "CUDA")) {
+                 // Spatial overlaps are still accumulated on the host. Only bypass the
+                 // spatial planner when its identity (one full tile) branch applies.
+                 int w,h; float spatial_overlap;
+@@ -960,7 +962,8 @@
+                             written = dst.written;
+                             return true;
+                         }
+-                        if (dst.read_started) return false; // Cancellation or incomplete read.
++                        if (dst.read_started || (dst.graph_offered && last_compute_status() != GGML_STATUS_ALLOC_FAILED))
++                            return false; // Never repeat cancelled or failed graph execution.
+                         // Different backend/layout or a failed reservation for the
+                         // byte output. Retry this chunk with the original host path.
+                         device_tiles = false;
+@@ -1062,6 +1065,8 @@
+                         packed = wildimage_h3_epilogue::rgb(runner_ctx.ggml_ctx,runtime_backend,out,
+                                                            make_optional_input(dst->previous),p);
+                         if (!packed) return nullptr;
++                        dst->graph_offered = true;
++                        ggml_set_output(packed);
+                         out = packed;
+                     }
+ #endif
+@@ -1091,10 +1096,11 @@
+                         dst->previous = {};
+                     }
+                     dst->written += count;
+-                    return dst->last ? dst->written == dst->total : dst->written < dst->total;
++                    dst->complete = dst->last ? dst->written == dst->total : dst->written < dst->total;
++                    return dst->complete;
+                 };
+                 GGMLRunner::compute(get_graph,n_threads,false,true,read);
+-                dst->complete = dst->read_started && last_compute_status() == GGML_STATUS_SUCCESS;
++                dst->complete = dst->complete && last_compute_status() == GGML_STATUS_SUCCESS;
+                 return {};
+             }
+             return restore_trailing_singleton_dims(

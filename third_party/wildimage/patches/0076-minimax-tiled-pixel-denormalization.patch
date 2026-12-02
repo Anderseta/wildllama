@@ -1,0 +1,29 @@
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -540,6 +540,13 @@
+             auto norm_out              = std::dynamic_pointer_cast<LayerNorm>(blocks["norm_out"]);
+             auto proj_out              = std::dynamic_pointer_cast<Linear>(blocks["proj_out"]);
+             auto denormalize_and_clamp = [&](ggml_tensor* pixels) {
++#ifndef SD_USE_UPSTREAM_GGML
++                // Spatially tiled decodes also benefit before the necessary FP32 host merge.
++                if (!sol && num_frames > 1 && sd_backend_is(ctx->backend,"CUDA")) {
++                    if (auto* fused = wildimage_h3_epilogue::pixels(ctx->ggml_ctx,ctx->backend,pixels,pixel_mean,pixel_std))
++                        return fused;
++                }
++#endif
+                 auto scaled = ggml_mul(ctx->ggml_ctx, pixels, pixel_std);
+                 return ggml_clamp(ctx->ggml_ctx, ggml_add(ctx->ggml_ctx, scaled, pixel_mean), 0.f, 1.f);
+             };
+@@ -944,9 +951,12 @@
+             for (const auto& tile : plan.tiles) {
+                 auto run = [&](const sd::Tensor<float>& chunk) {
+                     if (device_tiles) {
++                        if (std::getenv("WILDLLAMA_VIDEO_PROGRESS")) LOG_INFO("wildvideo tile 0/1");
++                        const int64_t started = ggml_time_ms();
+                         DeviceTile dst{*packed, overlap, expected_frames, written, tile.last};
+                         compute_chunk(n_threads, chunk, true, &dst);
+                         if (dst.complete) {
++                            if (!silent) pretty_progress(1,1,(ggml_time_ms()-started)/1000.f);
+                             written = dst.written;
+                             return true;
+                         }

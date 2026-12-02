@@ -1,0 +1,181 @@
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -15,6 +15,7 @@
+ #include <utility>
+ #include <vector>
+ #include "core/ggml_tensor_utils.h"
++#include "core/wildimage_h3_epilogue.h"
+ 
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_graph_cut.h"
+@@ -689,12 +690,20 @@
+                 auto part = ggml_ext_slice(ctx, attended, 1, segment.start - query_start, segment.end - query_start, false);
+                 projections.push_back(attn->project_output(ctx, part));
+             }
++            auto gate_residual = [&](ggml_tensor* base, ggml_tensor* branch, ggml_tensor* row) {
++#ifndef SD_USE_UPSTREAM_GGML
++                if (config.audio_latent_channels > 0 && sd_backend_is(ctx->backend, "CUDA")) {
++                    if (auto* fused = wildimage_h3_epilogue::gate(ctx->ggml_ctx,ctx->backend,base,branch,row))
++                        return fused;
++                }
++#endif
++                return ggml_add(ctx->ggml_ctx, base, ggml_mul(ctx->ggml_ctx,branch,row));
++            };
+             ggml_tensor* output = nullptr;
+             for (size_t i = first_output; i < segments.size(); ++i) {
+-                auto residual = ggml_add(ctx->ggml_ctx, inputs[i],
+-                                         ggml_mul(ctx->ggml_ctx, projections[i - first_output], rows[i][2]));
++                auto residual = gate_residual(inputs[i], projections[i - first_output], rows[i][2]);
+                 auto h        = modulate(norm2->forward(ctx, residual), rows[i], 3, 4);
+-                h             = ggml_add(ctx->ggml_ctx, residual, ggml_mul(ctx->ggml_ctx, mlp->forward(ctx, h), rows[i][5]));
++                h             = gate_residual(residual, mlp->forward(ctx, h), rows[i][5]);
+                 output        = output == nullptr ? h : ggml_concat(ctx->ggml_ctx, output, h, 1);
+             }
+             return output;
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -14,6 +14,7 @@
+ #include "model/common/rope.hpp"
+ #include "model/diffusion/dit.hpp"
+ #include "core/wildimage_h3_frames.h"
++#include "core/wildimage_h3_epilogue.h"
+ #include "core/wildimage_h3_rope.h"
+ #include "model/vae/minimax_h3_sol_attention.hpp"
+ #include "model/vae/vae.hpp"
+@@ -894,12 +895,19 @@
+                     return emit_decoded_tile(tile, last, total, written, overlap, [&](int64_t frame) {
+                         return output.append(tile, frame, total);
+                     });
+-                });
+-        }
++                }, &output);
++        }
++
++        struct DeviceTile {
++            PackedVideoOutput& output;
++            sd::Tensor<float>& previous;
++            int64_t total, written;
++            bool last, read_started = false, complete = false;
++        };
+ 
+         template<class Store>
+         bool decode_tiles(int n_threads, const sd::Tensor<float>& x, sd_tiling_params_t tiling,
+-                          bool circular_x, bool circular_y, bool silent, Store store) {
++                          bool circular_x, bool circular_y, bool silent, Store store, PackedVideoOutput* packed = nullptr) {
+             constexpr int64_t tokens_per_chunk  = 5;
+             constexpr int64_t token_drop        = 3;
+             constexpr int64_t token_overlap     = 2;
+@@ -922,13 +930,37 @@
+                 input.shape()[2],
+                 {static_cast<int>(tokens_per_chunk + token_overlap), static_cast<int>(token_overlap)});
+             GGML_ASSERT(plan.tiles.size() == static_cast<size_t>(num_chunks));
++            bool device_tiles = false;
++#ifndef SD_USE_UPSTREAM_GGML
++            if (packed && !circular_x && !circular_y && !circular_x_enabled && !circular_y_enabled &&
++                sd_backend_is(runtime_backend, "CUDA")) {
++                // Spatial overlaps are still accumulated on the host. Only bypass the
++                // spatial planner when its identity (one full tile) branch applies.
++                int w,h; float spatial_overlap;
++                device_tiles = !tiling.enabled || (get_tile_sizes(w,h,spatial_overlap,tiling,input.shape()[0],input.shape()[1]) &&
++                              w >= input.shape()[0] && h >= input.shape()[1]);
++            }
++#endif
+             for (const auto& tile : plan.tiles) {
+                 auto run = [&](const sd::Tensor<float>& chunk) {
+-                    return VAE::decode(n_threads, chunk, tiling, true, circular_x, circular_y, silent, false);
++                    if (device_tiles) {
++                        DeviceTile dst{*packed, overlap, expected_frames, written, tile.last};
++                        compute_chunk(n_threads, chunk, true, &dst);
++                        if (dst.complete) {
++                            written = dst.written;
++                            return true;
++                        }
++                        if (dst.read_started) return false; // Cancellation or incomplete read.
++                        // Different backend/layout or a failed reservation for the
++                        // byte output. Retry this chunk with the original host path.
++                        device_tiles = false;
++                    }
++                    auto decoded = VAE::decode(n_threads, chunk, tiling, true, circular_x, circular_y, silent, false);
++                    return store(decoded, tile.last, expected_frames, written, overlap);
+                 };
+-                auto decoded = (tile.start == 0 && tile.end == input.shape()[2])
++                const bool ok = (tile.start == 0 && tile.end == input.shape()[2])
+                     ? run(input) : run(sd::ops::slice(input, 2, tile.start, tile.end));
+-                if (!store(decoded, tile.last, expected_frames, written, overlap)) {
++                if (!ok) {
+                     runner_end();
+                     return false;
+                 }
+@@ -959,6 +991,10 @@
+         sd::Tensor<float> _compute(const int n_threads,
+                                    const sd::Tensor<float>& z,
+                                    bool decode_graph) override {
++            return compute_chunk(n_threads,z,decode_graph,nullptr);
++        }
++
++        sd::Tensor<float> compute_chunk(int n_threads, const sd::Tensor<float>& z, bool decode_graph, DeviceTile* dst) {
+             const auto reshaped = z.dim() == 5 ? sd::Tensor<float>() : ensure_video_shape(z);
+             const auto& input = z.dim() == 5 ? z : reshaped;
+             std::unique_ptr<SolAttentionPlan> sol_plan;
+@@ -984,6 +1020,9 @@
+                     }
+                 }
+             }
++            ggml_tensor* packed = nullptr;
++            int width = 0, height = 0;
++            DecodedTileLayout layout{};
+             auto get_graph = [&]() -> ggml_cgraph* {
+                 auto value       = make_input(input);
+                 auto mean        = make_input(pixel_mean);
+@@ -1003,12 +1042,51 @@
+                         sol_inputs[1].row_ids = row_ids;
+                     }
+                     out = model.decode(&runner_ctx, value, pe, shifted_pe, sol_inputs, mean, std);
++#ifndef SD_USE_UPSTREAM_GGML
++                    if (dst) {
++                        const int64_t previous = dst->previous.empty() ? 0 : dst->previous.shape()[2];
++                        layout = tile_layout(out->ne[2], previous, dst->total-dst->written, dst->last);
++                        const int carry = dst->last ? 0 : int(std::min<int64_t>(layout.tail,5));
++                        const wildimage_h3_epilogue::TileParams p{int(layout.keep),int(layout.append),int(layout.blend),carry};
++                        width = int(out->ne[0]); height = int(out->ne[1]);
++                        packed = wildimage_h3_epilogue::rgb(runner_ctx.ggml_ctx,runtime_backend,out,
++                                                           make_optional_input(dst->previous),p);
++                        if (!packed) return nullptr;
++                        out = packed;
++                    }
++#endif
+                 } else {
+                     out = model.encode(&runner_ctx, value, mean, std);
+                 }
+                 ggml_build_forward_expand(graph, out);
+                 return graph;
+             };
++            if (dst) {
++                const auto read = [&]() {
++                    dst->read_started = true;
++                    if (!packed || !packed->buffer) return false;
++                    const size_t one_frame = size_t(width)*height*3;
++                    const int64_t count = layout.keep + layout.append;
++                    for (int64_t i=0; i<count; ++i) {
++                        if (!dst->output.append_rgb(width,height,dst->total,[&](uint8_t* out,size_t bytes) {
++                            ggml_backend_tensor_get(packed,out,i*one_frame,bytes);
++                        })) return false;
++                    }
++                    const int64_t tail = dst->last ? 0 : std::min<int64_t>(layout.tail,5);
++                    if (tail) {
++                        dst->previous.resize({width,height,tail,3,1});
++                        const size_t offset = (count*one_frame+3)&~size_t(3);
++                        ggml_backend_tensor_get(packed,dst->previous.data(),offset,tail*one_frame*sizeof(float));
++                    } else {
++                        dst->previous = {};
++                    }
++                    dst->written += count;
++                    return dst->last ? dst->written == dst->total : dst->written < dst->total;
++                };
++                GGMLRunner::compute(get_graph,n_threads,false,true,read);
++                dst->complete = dst->read_started && last_compute_status() == GGML_STATUS_SUCCESS;
++                return {};
++            }
+             return restore_trailing_singleton_dims(
+                 GGMLRunner::compute(get_graph,
+                                     n_threads,
