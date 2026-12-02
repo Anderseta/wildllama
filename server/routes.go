@@ -690,7 +690,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					prompt = b.String()
 				}
 			} else {
-				prompt, media, err = chatPrompt(c.Request.Context(), m, r.Tokenize, optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
+				prompt, media, err = chatPrompt(c.Request.Context(), m, promptTokenCounter(r), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
@@ -3476,7 +3476,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, err := chatPrompt(c.Request.Context(), m, r.Tokenize, promptOpts, msgs, processedTools, req.Think, truncate)
+	prompt, media, err := chatPrompt(c.Request.Context(), m, promptTokenCounter(r), promptOpts, msgs, processedTools, req.Think, truncate)
 	if err != nil {
 		slog.Error("chat prompt error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -3790,6 +3790,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	var previousTokenCount int
 	haveTokenCount := false
 	preparedStart := -1
+	countPrompt := promptTokenCounter(r)
 	var preparedSubmit llm.PreparedChat
 	history := promptHistory{messages: req.Messages}
 	var scratch []api.Message
@@ -3846,11 +3847,11 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			// ignore old turns; avoid repeated tokenization without hashing or
 			// retaining sensitive prompts across requests.
 			if !haveTokenCount || prompt != previousPrompt {
-				tokens, err := r.Tokenize(ctx, prompt)
+				count, err := countPrompt(ctx, prompt)
 				if err != nil {
 					return 0, err
 				}
-				previousPrompt, previousTokenCount = prompt, len(tokens)
+				previousPrompt, previousTokenCount = prompt, count
 				haveTokenCount = true
 			}
 			ctxLen = previousTokenCount
@@ -3933,24 +3934,27 @@ func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Messa
 	}
 
 	// Loaded runners retain m, so request messages must not share its backing slice.
-	msgs := append(slices.Clone(m.Messages), requestMessages...)
+	n := len(m.Messages) + len(requestMessages)
+	var msgs []api.Message
 	if requestMessages[0].Role != "system" && m.System != "" {
-		msgs = append([]api.Message{{Role: "system", Content: m.System}}, msgs...)
+		msgs = make([]api.Message, 0, n+1)
+		msgs = append(msgs, api.Message{Role: "system", Content: m.System})
+	} else {
+		msgs = make([]api.Message, 0, n)
 	}
+	msgs = append(msgs, m.Messages...)
+	msgs = append(msgs, requestMessages...)
 	return filterThinkTags(msgs, m)
 }
 
 func filterThinkTags(msgs []api.Message, m *Model) []api.Message {
 	if m.Config.ModelFamily == "qwen3" || model.ParseName(m.Name).Model == "deepseek-r1" {
-		finalUserIndex := -1
-		for i, msg := range msgs {
-			if msg.Role == "user" {
-				finalUserIndex = i
-			}
+		end := len(msgs)
+		for end > 0 && msgs[end-1].Role != "user" {
+			end--
 		}
-
-		for i, msg := range msgs {
-			if msg.Role == "assistant" && i < finalUserIndex {
+		for i, msg := range msgs[:end] {
+			if msg.Role == "assistant" {
 				// TODO(drifkin): this is from before we added proper thinking support.
 				// However, even if thinking is not enabled (and therefore we shouldn't
 				// change the user output), we should probably perform this filtering
@@ -3961,6 +3965,10 @@ func filterThinkTags(msgs []api.Message, m *Model) []api.Message {
 					ClosingTag: "</think>",
 				}
 				_, content := thinkTagParser.AddContent(msg.Content)
+				// A short answer can be a view into a long historical trace.
+				if len(msg.Content) > 4096 && len(content) < len(msg.Content)/2 {
+					content = strings.Clone(content)
+				}
 				msgs[i].Content = content
 			}
 		}

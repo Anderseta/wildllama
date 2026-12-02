@@ -27,6 +27,44 @@ func BenchmarkResponsesToolHistoryJSON(b *testing.B) {
 	}
 }
 
+func BenchmarkChatMultipartToolHistory(b *testing.B) {
+	result := strings.Repeat("if n < 10 && enabled { run() }\n", 384)
+	req := ChatCompletionRequest{}
+	for range 32 {
+		req.Messages = append(req.Messages,
+			Message{Role: "user", Content: "show the changes"},
+			Message{Role: "tool", ToolCallID: "call", Content: []any{
+				map[string]any{"type": "text", "text": result},
+			}},
+		)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		chat, err := FromChatRequest(req)
+		if err != nil || len(chat.Messages) != len(req.Messages) || chat.Messages[len(req.Messages)-1].Content != result {
+			b.Fatal("incorrect tool history", err)
+		}
+	}
+}
+
+func BenchmarkDispatchCodingHistory(b *testing.B) {
+	message, err := json.Marshal(map[string]string{
+		"type": "function_call_output", "call_id": "call",
+		"output": strings.Repeat("if n < 10 && enabled { run() }\n", 384),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	body := []byte(`{"model":"test","input":[` + strings.Repeat(string(message)+",", 31) + string(message) + "]}")
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if plan, rewritten, err := DispatchResponsesCompaction(body); err != nil || plan != nil || rewritten != nil {
+			b.Fatal("ordinary tool history triggered compaction", err)
+		}
+	}
+}
+
 func TestResponsesArrayOwnershipAndErrors(t *testing.T) {
 	wire := []byte(`[{"ROLE":"user","content":[{"type":"input_text","text":"} ] \" [] [ ]"}]},{"type":"tool_search_output","tools":[{"name":"f","parameters":{"x":[[1]]}}]}]`)
 	var r ResponsesInput

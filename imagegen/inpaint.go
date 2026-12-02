@@ -39,8 +39,11 @@ func (m *InpaintMask) bitmap() (*image.Gray, error) {
 	if err != nil {
 		return nil, err
 	}
-	mask := image.NewGray(img.Bounds())
-	draw.Draw(mask, mask.Bounds(), img, image.Point{}, draw.Src)
+	mask, ok := img.(*image.Gray)
+	if !ok {
+		mask = image.NewGray(img.Bounds())
+		draw.Draw(mask, mask.Bounds(), img, img.Bounds().Min, draw.Src)
+	}
 	selected := false
 	for i, v := range mask.Pix {
 		if v >= 128 {
@@ -159,20 +162,7 @@ func composeInpaint(ctx context.Context, mask *image.Gray, reference string, edi
 	}
 	// Start with the original raster to preserve transparency and 16-bit samples
 	// exactly outside the mask. Resize only the generated pixels.
-	var dst draw.Image
-	switch src := original.(type) {
-	case *image.NRGBA:
-		dst = src
-	case *image.NRGBA64:
-		dst = src
-	default:
-		if original.ColorModel() == color.Gray16Model || original.ColorModel() == color.RGBA64Model {
-			dst = image.NewNRGBA64(b)
-		} else {
-			dst = image.NewNRGBA(b)
-		}
-		draw.Draw(dst, b, original, b.Min, draw.Src)
-	}
+	dst := inpaintCanvas(original)
 	if err := overlayInpaintRegion(ctx, dst, edited, mask, crop); err != nil {
 		return zero, err
 	}
@@ -191,6 +181,34 @@ func composeInpaint(ctx context.Context, mask *image.Gray, reference string, edi
 		return zero, err
 	}
 	return b.Size(), nil
+}
+
+// The decoded reference is owned by this edit. In opaque RGB(A) data,
+// premultiplied and straight channel bytes are identical, including at 16 bits.
+func inpaintCanvas(original image.Image) draw.Image {
+	b := original.Bounds()
+	switch src := original.(type) {
+	case *image.NRGBA:
+		return src
+	case *image.NRGBA64:
+		return src
+	case *image.RGBA:
+		if src.Opaque() {
+			return &image.NRGBA{Pix: src.Pix, Stride: src.Stride, Rect: b}
+		}
+	case *image.RGBA64:
+		if src.Opaque() {
+			return &image.NRGBA64{Pix: src.Pix, Stride: src.Stride, Rect: b}
+		}
+	}
+	var dst draw.Image
+	if original.ColorModel() == color.Gray16Model || original.ColorModel() == color.RGBA64Model {
+		dst = image.NewNRGBA64(b)
+	} else {
+		dst = image.NewNRGBA(b)
+	}
+	draw.Draw(dst, b, original, b.Min, draw.Src)
+	return dst
 }
 
 // Keep the full bilinear coordinate transform. Restrict the destination
@@ -219,7 +237,14 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 			return errors.New("inpaint crop no longer matches the reference")
 		}
 		scaled := image.NewNRGBA(rect)
-		xdraw.BiLinear.Scale(scaled, crop, edited, edited.Bounds(), draw.Src, nil)
+		// BiLinear sizes its horizontal pass for the entire transform,
+		// even when the writable destination covers only the mask.
+		src := edited.Bounds()
+		dx0, dx1, sx0, sx1 := inpaintScaleAxis(crop.Dx(), src.Dx(), rect.Min.X-crop.Min.X, rect.Max.X-crop.Min.X)
+		dy0, dy1, sy0, sy1 := inpaintScaleAxis(crop.Dy(), src.Dy(), rect.Min.Y-crop.Min.Y, rect.Max.Y-crop.Min.Y)
+		dr := image.Rect(dx0, dy0, dx1, dy1).Add(crop.Min)
+		sr := image.Rect(sx0, sy0, sx1, sy1).Add(src.Min)
+		xdraw.BiLinear.Scale(scaled, dr, edited, sr, draw.Src, nil)
 		edited = scaled
 	} else {
 		region = image.Rect(0, 0, mw, mh)
@@ -249,4 +274,22 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 		}
 	}
 	return ctx.Err()
+}
+
+// Clip to whole periods of the original pixel ratio, with one period of
+// padding on either side for bilinear support (including downsampling).
+// Preserve the origin for non-binary ratios: translating those sample
+// centers could round differently in the interpolator.
+func inpaintScaleAxis(dst, src, first, end int) (int, int, int, int) {
+	groups, rem := dst, src
+	for rem != 0 {
+		groups, rem = rem, groups%rem
+	}
+	destStep, srcStep := dst/groups, src/groups
+	low := 0
+	if destStep&(destStep-1) == 0 {
+		low = max(0, first/destStep-1)
+	}
+	high := min(groups, (end+destStep-1)/destStep+1)
+	return low * destStep, high * destStep, low * srcStep, high * srcStep
 }

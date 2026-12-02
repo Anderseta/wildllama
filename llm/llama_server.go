@@ -335,19 +335,12 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 		return prompt, nil
 	}
 
-	body, err := s.tokenizeReply(ctx, prompt, true)
+	body, err := s.tokenizeReply(ctx, prompt, true, false)
 	if err != nil {
 		return nil, err
 	}
 	fullPromptLimit := s.options.NumCtx - 1
-	// When the entire sequence fits, forward the original numeric array to
-	// /completion. Only an actual mid-prompt truncation needs Go integers.
-	forwardLimit := fullPromptLimit
-	if noShift || !s.launch.config.ContextShift {
-		// An oversized prompt is rejected using just its exact count.
-		forwardLimit = math.MaxInt
-	}
-	reply, err := parseTokenizeResponse(body, forwardLimit)
+	reply, err := parseTokenizeResponse(body, true)
 	if err != nil {
 		return nil, err
 	}
@@ -374,10 +367,9 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
 	}
 
-	tokens := reply.ids
 	nKeep := req.Options.NumKeep
 	if nKeep < 0 {
-		nKeep = len(tokens)
+		nKeep = fullPromptLimit
 	}
 	nKeep = min(nKeep, fullPromptLimit)
 	if nKeep < fullPromptLimit && s.tokenizerAddsBOS() {
@@ -385,13 +377,14 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 
 	limit := contextShiftPromptLimit(s.options.NumCtx, nKeep)
-	discard := len(tokens) - limit
+	tail := limit - nKeep
+	slog.Warn("truncating input prompt", "limit", limit, "prompt", reply.count, "keep", nKeep, "new", limit)
+	if reply.compact != nil {
+		return reply.compact.keepEnds(nKeep, tail), nil
+	}
 	truncated := make([]int, 0, limit)
-	truncated = append(truncated, tokens[:nKeep]...)
-	truncated = append(truncated, tokens[nKeep+discard:]...)
-
-	slog.Warn("truncating input prompt", "limit", limit, "prompt", len(tokens), "keep", nKeep, "new", len(truncated))
-	return truncated, nil
+	truncated = append(truncated, reply.ids[:nKeep]...)
+	return append(truncated, reply.ids[reply.count-tail:]...), nil
 }
 
 func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
@@ -1855,7 +1848,7 @@ func (s *llamaServerRunner) convertSchemaGrammar(ctx context.Context, schema jso
 		return "", fmt.Errorf("llama-server grammar request failed: %v", err)
 	}
 	defer res.Body.Close()
-	resBody, err := io.ReadAll(res.Body)
+	resBody, err := readNativeReply(res.Body, res.ContentLength)
 	if err != nil {
 		return "", fmt.Errorf("failed reading llama-server grammar response: %w", err)
 	}
@@ -2463,8 +2456,7 @@ func (s *llamaServerRunner) chatTemplateTokenCount(ctx context.Context, response
 		}
 		return *response.TokenCount, nil
 	}
-	tokens, err := s.tokenize(ctx, response.Prompt, true)
-	return len(tokens), err
+	return s.tokenCount(ctx, response.Prompt, true)
 }
 
 const preparedChatHeader = "X-Wildllama-Chat-Preparation"
@@ -2515,7 +2507,7 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 	}
 	defer res.Body.Close()
 
-	bodyBytes, err := io.ReadAll(res.Body)
+	bodyBytes, err := readNativeReply(res.Body, res.ContentLength)
 	if err != nil {
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("failed reading llama-server template response: %w", err)
 	}
@@ -3177,7 +3169,7 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readNativeReply(resp.Body, resp.ContentLength)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error reading embed response: %w", err)
 	}
@@ -3308,13 +3300,12 @@ func (ids *nativeTokenIDs) UnmarshalJSON(data []byte) error {
 }
 
 func compactTokenIDs(data []byte) ([]int, bool) {
-	ids, _, ok := readCompactTokenIDs(data, 0)
+	ids, _, ok := readCompactTokenIDs(data, false)
 	return ids, ok
 }
 
 // Keep the token array as validated wire bytes when the caller can forward it.
-// A zero forwardLimit always materializes IDs, as required by Tokenize.
-func readCompactTokenIDs(data []byte, forwardLimit int) ([]int, int, bool) {
+func readCompactTokenIDs(data []byte, forward bool) ([]int, int, bool) {
 	// The runner normally sends a compact array of decimal integers. Count it
 	// once so a long context doesn't repeatedly grow and copy the result.
 	end := len(data) - 1
@@ -3326,7 +3317,7 @@ func readCompactTokenIDs(data []byte, forwardLimit int) ([]int, int, bool) {
 		return nil, 0, false
 	}
 	var values []int
-	if n > forwardLimit {
+	if !forward {
 		values = make([]int, 0, n)
 	}
 	for i := 1; i < end; {
@@ -3357,20 +3348,46 @@ const nativeTokensPrefix = `{"tokens":`
 // Its envelope is replaced at submission. No request shares this storage.
 type compactCompletionTokens []byte
 
+// keepEnds removes a nonempty middle span of a validated compact integer array.
+// Search inwards from the retained ends, leaving their original digits intact.
+func (tokens compactCompletionTokens) keepEnds(keep, tail int) compactCompletionTokens {
+	front := len(nativeTokensPrefix) + 1 // skip the opening bracket
+	for range keep {
+		front += bytes.IndexByte(tokens[front:], ',') + 1
+	}
+	back := len(tokens) - 2 // keep both closing delimiters
+	for range tail {
+		back = bytes.LastIndexByte(tokens[:back], ',')
+	}
+	if tail > 0 {
+		back++ // front already includes any required comma
+	} else if keep > 0 {
+		front-- // no suffix follows the last kept ID
+	}
+	length := front + len(tokens) - back
+	if length < cap(tokens)/2 {
+		// Release a disproportionately large tokenizer reply during inference.
+		result := make(compactCompletionTokens, 0, length+bytes.MinRead)
+		result = append(result, tokens[:front]...)
+		return append(result, tokens[back:]...)
+	}
+	return append(tokens[:front], tokens[back:]...)
+}
+
 type nativeTokenReply struct {
 	ids     []int
 	compact compactCompletionTokens
 	count   int
 }
 
-func parseTokenizeResponse(body []byte, forwardLimit int) (nativeTokenReply, error) {
+func parseTokenizeResponse(body []byte, forward bool) (nativeTokenReply, error) {
 	// For short prompts the normal encoder is cheaper than splitting the body.
 	if len(body) < 4096 {
-		forwardLimit = 0
+		forward = false
 	}
 	trimmed := bytes.Trim(body, " \r\n\t")
 	if bytes.HasPrefix(trimmed, []byte(nativeTokensPrefix)) && trimmed[len(trimmed)-1] == '}' {
-		if ids, n, ok := readCompactTokenIDs(trimmed[len(nativeTokensPrefix):len(trimmed)-1], forwardLimit); ok {
+		if ids, n, ok := readCompactTokenIDs(trimmed[len(nativeTokensPrefix):len(trimmed)-1], forward); ok {
 			if ids == nil {
 				return nativeTokenReply{compact: compactCompletionTokens(trimmed), count: n}, nil
 			}
@@ -3408,12 +3425,12 @@ func encodeNativeCompletion(req llamaServerCompletionRequest) (*bytes.Buffer, er
 }
 
 func decodeTokenizeResponse(body []byte) ([]int, error) {
-	reply, err := parseTokenizeResponse(body, 0)
+	reply, err := parseTokenizeResponse(body, false)
 	return reply.ids, err
 }
 
 func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecial bool) ([]int, error) {
-	body, err := s.tokenizeReply(ctx, content, addSpecial)
+	body, err := s.tokenizeReply(ctx, content, addSpecial, false)
 	if err != nil {
 		return nil, err
 	}
@@ -3422,7 +3439,7 @@ func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecia
 
 // Native fixed-length replies need just one allocation at common context sizes.
 // The hint is bounded; chunked, longer and older-server responses can still grow.
-func readTokenReply(body io.Reader, length int64) ([]byte, error) {
+func readNativeReply(body io.Reader, length int64) ([]byte, error) {
 	if length < 4096 {
 		return io.ReadAll(body)
 	}
@@ -3432,16 +3449,18 @@ func readTokenReply(body io.Reader, length int64) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
-func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addSpecial bool) ([]byte, error) {
+func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addSpecial, countOnly bool) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	req := struct {
 		Content    any  `json:"content"`
 		AddSpecial bool `json:"add_special,omitempty"`
+		CountOnly  bool `json:"count_only,omitempty"`
 	}{
 		Content:    content,
 		AddSpecial: addSpecial,
+		CountOnly:  countOnly,
 	}
 
 	data, err := json.Marshal(req)
@@ -3461,7 +3480,7 @@ func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addS
 	}
 	defer resp.Body.Close()
 
-	body, err := readTokenReply(resp.Body, resp.ContentLength)
+	body, err := readNativeReply(resp.Body, resp.ContentLength)
 	if err != nil {
 		return nil, err
 	}
@@ -3500,7 +3519,7 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readNativeReply(resp.Body, resp.ContentLength)
 	if err != nil {
 		return "", err
 	}

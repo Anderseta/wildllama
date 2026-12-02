@@ -102,12 +102,15 @@ func (m *MessageParam) UnmarshalJSON(data []byte) error {
 	}
 	m.Role = raw.Role
 
-	var s string
-	if err := json.Unmarshal(raw.Content, &s); err == nil {
-		m.Content = []ContentBlock{{Type: "text", Text: &s}}
+	// A missing field is invalid. JSON null historically normalizes to empty text.
+	if len(raw.Content) != 0 && (raw.Content[0] == '"' || raw.Content[0] == 'n') {
+		var text string
+		if err := json.Unmarshal(raw.Content, &text); err != nil {
+			return err
+		}
+		m.Content = []ContentBlock{{Type: "text", Text: &text}}
 		return nil
 	}
-
 	return json.Unmarshal(raw.Content, &m.Content)
 }
 

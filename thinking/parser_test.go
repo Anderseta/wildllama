@@ -1,8 +1,56 @@
 package thinking
 
 import (
+	"strings"
 	"testing"
 )
+
+func TestThinkingChunkBoundaries(t *testing.T) {
+	for _, tc := range []struct{ input, thought, answer string }{
+		{" \n <reason>  a<r</reason> b</reason>", "a<r", "b</reason>"},
+		{"\t  <ready>answer", "", "\t  <ready>answer"},
+		{" <reason> </reason>  olá", "", "olá"},
+	} {
+		for i := 0; i <= len(tc.input); i++ {
+			for j := i; j <= len(tc.input); j++ {
+				p := Parser{OpeningTag: "<reason>", ClosingTag: "</reason>"}
+				var thought, answer strings.Builder
+				for _, chunk := range []string{tc.input[:i], tc.input[i:j], tc.input[j:]} {
+					a, b := p.AddContent(chunk)
+					thought.WriteString(a)
+					answer.WriteString(b)
+				}
+				if thought.String() != tc.thought || answer.String() != tc.answer {
+					t.Fatalf("input %q split at (%d, %d): got (%q, %q)", tc.input, i, j, thought.String(), answer.String())
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkReasoningStream(b *testing.B) {
+	chunks := []string{"<th", "ink>", "  "}
+	for range 256 {
+		chunks = append(chunks, "reasoning ")
+	}
+	chunks = append(chunks, "</thi", "nk>", "\n")
+	for range 256 {
+		chunks = append(chunks, "output ")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		p := Parser{OpeningTag: "<think>", ClosingTag: "</think>"}
+		var thoughtBytes, answerBytes int
+		for _, chunk := range chunks {
+			thought, answer := p.AddContent(chunk)
+			thoughtBytes += len(thought)
+			answerBytes += len(answer)
+		}
+		if thoughtBytes != 256*len("reasoning ") || answerBytes != 256*len("output ") {
+			b.Fatal(thoughtBytes, answerBytes)
+		}
+	}
+}
 
 func TestExtractThinking(t *testing.T) {
 	tests := []struct {

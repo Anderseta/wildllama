@@ -14,12 +14,24 @@ import (
 	"github.com/ollama/ollama/template"
 )
 
-type tokenizeFunc func(context.Context, string) ([]int, error)
+type tokenCountFunc func(context.Context, string) (int, error)
+
+func promptTokenCounter(r llm.LlamaServer) tokenCountFunc {
+	if counter, ok := r.(interface {
+		TokenCount(context.Context, string) (int, error)
+	}); ok {
+		return counter.TokenCount
+	}
+	return func(ctx context.Context, text string) (int, error) {
+		tokens, err := r.Tokenize(ctx, text)
+		return len(tokens), err
+	}
+}
 
 // chatPrompt accepts a list of messages and returns the prompt and media that should be used for the next chat turn.
 // chatPrompt truncates any messages that exceed the context window of the model, making sure to always include 1) the
 // latest message and 2) system and developer instructions
-func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, _ error) {
+func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, _ error) {
 	currMsgIdx := 0
 	countedStart := -1
 	var countedPrompt string
@@ -54,15 +66,15 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 			if textOnly {
 				countedPrompt, countedStart = p, i
 			}
-			s, err := tokenize(ctx, p)
+			textTokens, err := countTokens(ctx, p)
 			if err != nil {
 				return 0, err
 			}
 			mediaTokens := budget.at(i)
-			if mediaTokens > math.MaxInt-len(s) {
+			if mediaTokens > math.MaxInt-textTokens {
 				return math.MaxInt, nil
 			}
-			return len(s) + mediaTokens, nil
+			return textTokens + mediaTokens, nil
 		})
 		if err != nil {
 			return "", nil, err

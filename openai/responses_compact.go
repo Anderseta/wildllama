@@ -236,14 +236,16 @@ func decodeRawResponsesRequest(body []byte, standalone bool) (rawResponsesReques
 
 	// The enclosing Unmarshal has already validated the JSON. String input
 	// cannot carry a control item. In arrays the discriminator values contain
-	// literal "compaction" unless encoded with a JSON Unicode escape. Keep
-	// escaped inputs on the structural path so escaped keys and values work.
+	// literal "compaction" unless one of its lowercase ASCII letters is
+	// escaped. Escapes for HTML in tool output, such as \u003c, cannot
+	// conceal that prefix. Escaped keys do not affect this value check.
 	if !standalone && len(req.Input) > 0 {
 		switch req.Input[0] {
 		case '"':
 			return req, nil, nil
 		case '[':
-			if !bytes.Contains(req.Input, []byte(`"compaction`)) && !bytes.Contains(req.Input, []byte(`\u`)) {
+			if !bytes.Contains(req.Input, []byte(`"compaction`)) &&
+				!bytes.Contains(req.Input, []byte(`\u006`)) && !bytes.Contains(req.Input, []byte(`\u007`)) {
 				return req, nil, nil
 			}
 		}

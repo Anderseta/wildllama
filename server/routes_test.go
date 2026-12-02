@@ -322,6 +322,24 @@ func TestChatMessagesForRequestIsolation(t *testing.T) {
 	}
 }
 
+func BenchmarkChatReasoningHistory(b *testing.B) {
+	m := &Model{Name: "qwen3", System: "Respond to the coding request"}
+	m.Config.ModelFamily = "qwen3"
+	trace := strings.Repeat("check the function signature; ", 256)
+	messages := []api.Message{{Role: "user", Content: "Review this code"}}
+	for range 48 {
+		messages = append(messages, api.Message{Role: "assistant", Content: "<think>" + trace + "</think>Done."},
+			api.Message{Role: "user", Content: "Check the next function."})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		got := chatMessagesForRequest(m, messages)
+		if len(got) != len(messages)+1 || got[2].Content != "Done." || got[len(got)-2].Content != "Done." {
+			b.Fatal("incorrect conversation history")
+		}
+	}
+}
+
 func TestLoadedModelLookupVerifiesRegularManifest(t *testing.T) {
 	listData, err := json.Marshal(manifest.Manifest{
 		SchemaVersion: 2,

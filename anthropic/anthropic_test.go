@@ -20,6 +20,50 @@ func testIntPtr(v int) *int {
 	return &v
 }
 
+func TestMessageContentWireForms(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		text  string
+		valid bool
+	}{
+		{`{"content":null}`, "", true},
+		{`{"content":"a\nb"}`, "a\nb", true},
+		{`{"content":[{"type":"text","text":"b"}]}`, "b", true},
+		{`{"content":{}}`, "", false},
+		{`{}`, "", false},
+	} {
+		var msg MessageParam
+		err := json.Unmarshal([]byte(tc.body), &msg)
+		if tc.valid {
+			if err != nil || len(msg.Content) != 1 || msg.Content[0].Text == nil || *msg.Content[0].Text != tc.text {
+				t.Fatalf("input %s: wrong content %v (%v)", tc.body, msg.Content, err)
+			}
+		} else if err == nil {
+			t.Fatalf("accepted %s", tc.body)
+		}
+	}
+}
+
+func BenchmarkDecodeCodingMessages(b *testing.B) {
+	text := strings.Repeat("if (n < max && pending) { step(); }\n", 192)
+	msg := MessageParam{Role: "user", Content: []ContentBlock{{Type: "tool_result", ToolUseID: "call", Content: text}}}
+	req := MessagesRequest{Model: "m", MaxTokens: 64}
+	for range 32 {
+		req.Messages = append(req.Messages, msg)
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		var req MessagesRequest
+		if err := json.Unmarshal(body, &req); err != nil || len(req.Messages) != 32 || req.Messages[31].Content[0].Content != text {
+			b.Fatal("invalid decoded tool output", err)
+		}
+	}
+}
+
 // textContent is a convenience for constructing []ContentBlock with a single text block in tests.
 func textContent(s string) []ContentBlock {
 	return []ContentBlock{{Type: "text", Text: &s}}

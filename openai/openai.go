@@ -800,6 +800,10 @@ func appendMessageParts(messages []api.Message, base api.Message, content []any)
 			if !ok {
 				return nil, errors.New("invalid message format")
 			}
+			if len(content) == 1 && text != "" {
+				base.Content = text
+				return append(messages, base), nil
+			}
 			textParts.WriteString(text)
 		case "image_url":
 			var url string

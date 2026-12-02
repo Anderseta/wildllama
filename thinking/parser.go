@@ -3,6 +3,7 @@ package thinking
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type thinkingState int
@@ -48,117 +49,80 @@ type Parser struct {
 	state      thinkingState
 	OpeningTag string
 	ClosingTag string
-	acc        strings.Builder
+
+	// A possible delimiter can straddle chunks. Leading whitespace must also
+	// be retained until we know whether the stream starts with an opening tag.
+	pending           strings.Builder
+	leadingSpaceBytes int
 }
 
-// AddContent returns the thinking content and the non-thinking content that
-// should be immediately sent to the user. It will internally buffer if it needs
-// to see more raw content to disambiguate
+// AddContent returns the reasoning and visible text that are unambiguous after this chunk.
 func (s *Parser) AddContent(content string) (string, string) {
-	s.acc.WriteString(content)
-
-	var thinkingSb, remainingSb strings.Builder
-
-	var thinking, remaining string
-	keepLooping := true
-	// we loop because we might pass through multiple parsing states in a single
-	// call to addContent, and we want to make sure callers don't have to wait for
-	// data that's already unambiguous
-	for keepLooping {
-		thinking, remaining, keepLooping = eat(s)
-		thinkingSb.WriteString(thinking)
-		remainingSb.WriteString(remaining)
+	if s.state == thinkingState_ThinkingDone {
+		return "", content
 	}
 
-	return thinkingSb.String(), remainingSb.String()
+	buffered := s.pending.Len() != 0
+	if buffered {
+		s.pending.WriteString(content)
+		content = s.pending.String()
+	}
+	if s.state == thinkingState_LookingForOpening {
+		trimmed := strings.TrimLeftFunc(content[s.leadingSpaceBytes:], unicode.IsSpace)
+		if strings.HasPrefix(trimmed, s.OpeningTag) {
+			_, content, _ = cutTag(trimmed, s.OpeningTag)
+			s.state = thinkingState_ThinkingStartedEatingWhitespace
+		} else if strings.HasPrefix(s.OpeningTag, trimmed) {
+			if !buffered {
+				s.pending.WriteString(content)
+			}
+			s.leadingSpaceBytes = len(content) - len(trimmed)
+			return "", ""
+		} else {
+			s.pending.Reset()
+			s.state = thinkingState_ThinkingDone
+			return "", content
+		}
+	}
+	s.pending.Reset()
+
+	if s.state == thinkingState_ThinkingStartedEatingWhitespace || s.state == thinkingState_ThinkingDoneEatingWhitespace {
+		content = strings.TrimLeftFunc(content, unicode.IsSpace)
+		if content == "" {
+			return "", ""
+		}
+		if s.state == thinkingState_ThinkingDoneEatingWhitespace {
+			s.state = thinkingState_ThinkingDone
+			return "", content
+		}
+		s.state = thinkingState_Thinking
+	}
+
+	if before, after, found := cutTag(content, s.ClosingTag); found {
+		after = strings.TrimLeftFunc(after, unicode.IsSpace)
+		s.state = thinkingState_ThinkingDone
+		if after == "" {
+			s.state = thinkingState_ThinkingDoneEatingWhitespace
+		}
+		return before, after
+	}
+
+	// Copy only an ambiguous suffix into the next round. A tiny fragment
+	// should not keep an entire generation chunk alive in the parser.
+	k := overlap(content, s.ClosingTag)
+	if k > 0 {
+		s.pending.WriteString(content[len(content)-k:])
+	}
+	return content[:len(content)-k], ""
 }
 
-// the additional bool return is true iff we should continue eating
-func eat(s *Parser) (string, string, bool) {
-	switch s.state {
-	case thinkingState_LookingForOpening:
-		trimmed := strings.TrimLeftFunc(s.acc.String(), unicode.IsSpace)
-		if strings.HasPrefix(trimmed, s.OpeningTag) {
-			after := strings.Join(strings.Split(trimmed, s.OpeningTag)[1:], s.OpeningTag)
-			after = strings.TrimLeftFunc(after, unicode.IsSpace)
-			// after might contain more than just thinking tokens, so we continue
-			// parsing instead of returning it as thinking tokens here
-			s.acc.Reset()
-			s.acc.WriteString(after)
-			if after == "" {
-				s.state = thinkingState_ThinkingStartedEatingWhitespace
-			} else {
-				s.state = thinkingState_Thinking
-			}
-			return "", "", true
-		} else if strings.HasPrefix(s.OpeningTag, trimmed) {
-			// partial opening seen, so let's keep accumulating
-			return "", "", false
-		} else if trimmed == "" {
-			// saw whitespace only, so let's keep accumulating
-			return "", "", false
-		} else {
-			// didn't see an opening tag, but we have content, so thinking was skipped
-			s.state = thinkingState_ThinkingDone
-			// note that we use the original content, not the trimmed one because we
-			// don't want to eat any whitespace in the real content if there were no
-			// thinking tags
-			untrimmed := s.acc.String()
-			s.acc.Reset()
-			return "", untrimmed, false
-		}
-	case thinkingState_ThinkingStartedEatingWhitespace:
-		trimmed := strings.TrimLeftFunc(s.acc.String(), unicode.IsSpace)
-		s.acc.Reset()
-		if trimmed == "" {
-			return "", "", false
-		} else {
-			s.state = thinkingState_Thinking
-			s.acc.WriteString(trimmed)
-			return "", "", true
-		}
-	case thinkingState_Thinking:
-		acc := s.acc.String()
-		if strings.Contains(acc, s.ClosingTag) {
-			split := strings.Split(acc, s.ClosingTag)
-			thinking := split[0]
-			remaining := strings.Join(split[1:], s.ClosingTag)
-			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
-			s.acc.Reset()
-			if remaining == "" {
-				s.state = thinkingState_ThinkingDoneEatingWhitespace
-			} else {
-				s.state = thinkingState_ThinkingDone
-			}
-			return thinking, remaining, false
-		} else if overlapLen := overlap(acc, s.ClosingTag); overlapLen > 0 {
-			thinking := acc[:len(acc)-overlapLen]
-			remaining := acc[len(acc)-overlapLen:]
-			s.acc.Reset()
-			// keep track of the candidate closing tag. We have to buffer it until it
-			// becomes disambiguated
-			s.acc.WriteString(remaining)
-			return thinking, "", false
-		} else {
-			// purely just thinking tokens, so we can return them
-			s.acc.Reset()
-			return acc, "", false
-		}
-	case thinkingState_ThinkingDoneEatingWhitespace:
-		trimmed := strings.TrimLeftFunc(s.acc.String(), unicode.IsSpace)
-		s.acc.Reset()
-		// if we see non-whitespace, we're done eating the leading whitespace of the content
-		if trimmed != "" {
-			s.state = thinkingState_ThinkingDone
-		}
-		return "", trimmed, false
-	case thinkingState_ThinkingDone:
-		acc := s.acc.String()
-		s.acc.Reset()
-		return "", acc, false
-	default:
-		panic("unknown state")
+// An empty separator historically splits on UTF-8 rune boundaries.
+func cutTag(content, tag string) (string, string, bool) {
+	if tag != "" {
+		return strings.Cut(content, tag)
 	}
+	_, size := utf8.DecodeRuneInString(content)
+	return content[:size], content[size:], true
 }
 
 // longest overlap between suffix of s and prefix of delim

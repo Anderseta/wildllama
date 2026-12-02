@@ -1,0 +1,49 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -7592,6 +7592,10 @@
+             const bool with_pieces = json_value(body, "with_pieces", false);
+ 
+             llama_tokens tokens = tokenize_mixed(ctx_server.vocab, body.at("content"), add_special, parse_special);
++            if (!with_pieces && json_value(body, "count_only", false)) {
++                res->ok({{"count", tokens.size()}});
++                return res;
++            }
+ 
+             if (with_pieces) {
+                 for (const auto& token : tokens) {
+diff --git a/tools/server/README.md b/tools/server/README.md
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -695,6 +695,8 @@
+ 
+ `with_pieces`: (Optional) Boolean indicating whether to return token pieces along with IDs.  Default: `false`
+ 
++`count_only`: Return `{"count": N}` for a single `content` value, with the same tokenizer and special-token settings. Defaults to `false`. Batch and `with_pieces` requests keep their usual responses.
++
+ **Response:**
+ 
+ Returns a JSON object with a `tokens` field containing the tokenization result. The `tokens` array contains either just token IDs or objects with `id` and `piece` fields, depending on the `with_pieces` parameter. The piece field is a string if the piece is valid unicode or a list of bytes otherwise.
+diff --git a/tools/server/tests/unit/test_tokenize.py b/tools/server/tests/unit/test_tokenize.py
+--- a/tools/server/tests/unit/test_tokenize.py
++++ b/tools/server/tests/unit/test_tokenize.py
+@@ -72,3 +72,19 @@
+     singles = [server.make_request("POST", "/tokenize", data={"content": text}) for text in texts]
+     assert all(single.status_code == 200 for single in singles)
+     assert batch.body == {"tokens_batch": [single.body["tokens"] for single in singles]}
++
++
++def test_tokenize_count_only():
++    server.start()
++    for content in ["", "Olá 👋", ["hello", 1, " world"], [0, 1, 2], "<s>"]:
++        for add_special, parse_special in [(True, False), (False, True)]:
++            request = {"content": content, "add_special": add_special, "parse_special": parse_special}
++            ids = server.make_request("POST", "/tokenize", data=request)
++            count = server.make_request("POST", "/tokenize", data={**request, "count_only": True})
++            assert ids.status_code == count.status_code == 200
++            assert count.body == {"count": len(ids.body["tokens"])}
++    for request in [{"contents": ["one", "two"]}, {"content": "one", "with_pieces": True}]:
++        result = server.make_request("POST", "/tokenize", data=request)
++        flagged = server.make_request("POST", "/tokenize", data={**request, "count_only": True})
++        assert result.status_code == flagged.status_code == 200
++        assert result.body == flagged.body

@@ -24,6 +24,7 @@ func BenchmarkResponsesCompactionDispatch(b *testing.B) {
 }
 
 func TestDispatchResponsesCompaction(t *testing.T) {
+	// Literal and escaped forms of both control types must reach the same decoder.
 	for _, tc := range []struct {
 		name, body, err string
 		plan, rewritten bool
@@ -32,6 +33,9 @@ func TestDispatchResponsesCompaction(t *testing.T) {
 		{name: "unknown fields", body: `{"model":"m","input":[{"unknown":true}],"custom":9}`},
 		{name: "marker in text", body: `{"model":"m","input":[{"content":"compaction_trigger"}]}`},
 		{name: "unicode in ordinary text", body: `{"model":"m","input":[{"content":"\u0061"}]}`},
+		{name: "escaped HTML and non-ASCII text", body: `{"model":"m","input":[{"role":"user","content":"\u003capp\u003e\u0026\u4E00"}]}`},
+		{name: "control value with escaped initial letter", body: `{"model":"m","input":[{"type":"\u0063ompaction_trigger"}]}`, err: "compaction_trigger requires stream=true"},
+		{name: "control value with escaped interior letter", body: `{"model":"m","input":[{"type":"compac\u0074ion_trigger"}]}`, err: "compaction_trigger requires stream=true"},
 		{name: "empty array", body: `{"model":"m","input":[]}`},
 		{name: "escaped trigger", body: `{"model":"m","stream":true,"input":[{"role":"user","content":"abc"},{"\u0074ype":"co\u006dpaction_trigger"}]}`, plan: true},
 		{name: "escaped foreign state", body: `{"model":"m","input":[{"TYPE":"co\u006dpaction","encrypted_content":"foreign"},{"role":"user","content":"<x>&"}],"custom":9}`, rewritten: true},

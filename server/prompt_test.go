@@ -28,11 +28,11 @@ func TestTruncationRetainsInstructionsAndTheirMedia(t *testing.T) {
 		{Role: "user", Content: "old request", Images: []api.ImageData{[]byte("outdated")}},
 		{Role: "user", Content: "current", Images: []api.ImageData{[]byte("current picture")}},
 	}
-	count := func(_ context.Context, p string) ([]int, error) {
+	count := func(_ context.Context, p string) (int, error) {
 		if strings.Contains(p, "old request") {
-			return make([]int, 8193), nil
+			return 8193, nil
 		}
-		return []int{1}, nil
+		return 1, nil
 	}
 	p, media, err := chatPrompt(t.Context(), &Model{Template: tmpl, ProjectorPaths: []string{"vision"}}, count, &api.Options{Runner: api.Runner{NumCtx: 8192}}, history, nil, nil, true)
 	if err != nil || p != "system:[img-0]guide;developer:keep this rule;user:[img-1]current;" || len(media) != 2 || string(media[0].Data) != "guide picture" || string(media[1].Data) != "current picture" {
@@ -269,7 +269,7 @@ func TestChatPrompt(t *testing.T) {
 			model := tt.model
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}
 			think := false
-			prompt, images, err := chatPrompt(t.Context(), &model, mockRunner{}.Tokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, tt.truncate)
+			prompt, images, err := chatPrompt(t.Context(), &model, promptTokenCounter(&mockRunner{}), &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, tt.truncate)
 			if tt.error == nil && err != nil {
 				t.Fatal(err)
 			} else if tt.error != nil && err != tt.error {
@@ -344,10 +344,10 @@ func TestChatPromptTokenizeCalls(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			tokenizeCount := 0
-			countingTokenize := func(ctx context.Context, s string) ([]int, error) {
+			countingTokenize := func(ctx context.Context, s string) (int, error) {
 				tokenizeCount++
 				tokens, err := mockRunner{}.Tokenize(ctx, s)
-				return tokens, err
+				return len(tokens), err
 			}
 
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}
@@ -381,7 +381,7 @@ func TestChatPromptRendererDoesNotRewriteMessageContent(t *testing.T) {
 	opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
 	think := false
 
-	prompt, images, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
+	prompt, images, err := chatPrompt(t.Context(), &m, promptTokenCounter(&mockRunner{}), &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +415,7 @@ func TestChatPromptGLMOcrRendererAddsImageTags(t *testing.T) {
 	opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
 	think := false
 
-	prompt, images, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
+	prompt, images, err := chatPrompt(t.Context(), &m, promptTokenCounter(&mockRunner{}), &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +502,7 @@ func TestChatPromptRendererAddsToolImageTags(t *testing.T) {
 			opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
 			think := false
 
-			prompt, images, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
+			prompt, images, err := chatPrompt(t.Context(), &m, promptTokenCounter(&mockRunner{}), &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -572,7 +572,7 @@ func TestChatPromptRendererPreservesExplicitImagePlaceholders(t *testing.T) {
 			opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
 			think := false
 
-			prompt, images, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
+			prompt, images, err := chatPrompt(t.Context(), &m, promptTokenCounter(&mockRunner{}), &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 			if err != nil {
 				t.Fatal(err)
 			}

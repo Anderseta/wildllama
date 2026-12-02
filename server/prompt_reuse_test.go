@@ -30,7 +30,7 @@ func TestChatPromptReusesExactlyCountedText(t *testing.T) {
 			{Role: "user", Content: "continue"},
 		}
 		var counted string
-		count := func(_ context.Context, text string) ([]int, error) { counted = text; return []int{1}, nil }
+		count := func(_ context.Context, text string) (int, error) { counted = text; return 1, nil }
 		prompt, media, err := chatPrompt(t.Context(), &Model{Template: tmpl}, count, &api.Options{Runner: api.Runner{NumCtx: 4096}}, messages, nil, nil, truncate)
 		if err != nil || len(media) != 0 || calls != 1 {
 			t.Fatalf("truncate=%v renders=%d media=%d error=%v", truncate, calls, len(media), err)
@@ -63,7 +63,7 @@ func benchmarkChatPromptText(b *testing.B, alternating bool) {
 		}
 	}
 	opts := &api.Options{Runner: api.Runner{NumCtx: 65536}}
-	count := func(context.Context, string) ([]int, error) { return []int{1}, nil }
+	count := func(context.Context, string) (int, error) { return 1, nil }
 	b.ReportAllocs()
 	for b.Loop() {
 		prompt, _, err := chatPrompt(b.Context(), m, count, opts, messages, nil, nil, true)

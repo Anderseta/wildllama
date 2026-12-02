@@ -1868,16 +1868,16 @@ func TestCompactCompletionWire(t *testing.T) {
 	opts := llamaServerCompletionRequest{NPredict: 7, ResponseFields: []string{"a<b", "&"}, Stop: []string{"{}"}}
 	for _, tt := range []struct {
 		name, reply string
-		limit       int
+		forward     bool
 		wantRaw     bool
 	}{
-		{"exact fit", "{\"tokens\":" + array + "}\r\n", 1537, true},
-		{"needs truncation", "{\"tokens\":" + array + "}", 1536, false},
-		{"noncanonical", "{\"tokens\": " + array + ",\"extra\":42}", 1537, false},
+		{"forward", "{\"tokens\":" + array + "}\r\n", true, true},
+		{"materialize", "{\"tokens\":" + array + "}", false, false},
+		{"noncanonical", "{\"tokens\": " + array + ",\"extra\":42}", true, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			query := opts
-			reply, err := parseTokenizeResponse([]byte(tt.reply), tt.limit)
+			reply, err := parseTokenizeResponse([]byte(tt.reply), tt.forward)
 			if err != nil || reply.count != 1537 || (reply.compact != nil) != tt.wantRaw {
 				t.Fatalf("count=%d compact=%t err=%v", reply.count, reply.compact != nil, err)
 			}
@@ -1903,7 +1903,7 @@ func TestCompactCompletionWire(t *testing.T) {
 	}
 	for _, invalid := range []string{"true", `"42"`, "1.5", "01", "1e1", "-", ""} {
 		reply := []byte(`{"tokens":[` + strings.Repeat("99,", 1800) + invalid + "]}")
-		if _, err := parseTokenizeResponse(reply, 2000); err == nil {
+		if _, err := parseTokenizeResponse(reply, true); err == nil {
 			t.Fatalf("invalid token %q was accepted", invalid)
 		}
 	}
@@ -1928,11 +1928,11 @@ func BenchmarkLongCompletionWire(b *testing.B) {
 				for b.Loop() {
 					// Both paths include reading the private HTTP response body.
 					if forward {
-						body, err := readTokenReply(bytes.NewReader(reply), int64(len(reply)))
+						body, err := readNativeReply(bytes.NewReader(reply), int64(len(reply)))
 						if err != nil {
 							b.Fatal(err)
 						}
-						parsed, err := parseTokenizeResponse(body, n)
+						parsed, err := parseTokenizeResponse(body, true)
 						if err != nil {
 							b.Fatal(err)
 						}

@@ -229,6 +229,54 @@ func TestOverlayInpaintMatchesFullCanvas(t *testing.T) {
 	}
 }
 
+func TestClippedInpaintScalePreservesSamples(t *testing.T) {
+	for _, size := range [][4]int{
+		{161, 113, 161, 113}, {192, 120, 128, 80}, {128, 80, 192, 120},
+		{121, 117, 65, 63}, {192, 160, 16, 32}, {48, 80, 192, 240},
+	} {
+		dstBounds := image.Rect(11, 13, size[0]+27, size[1]+29)
+		crop := dstBounds.Inset(8)
+		edited := image.NewNRGBA(image.Rect(5, 9, 5+size[2], 9+size[3]))
+		for i := range edited.Pix {
+			edited.Pix[i] = byte(i*17 + i/127)
+		}
+		full := image.NewNRGBA(crop)
+		xdraw.BiLinear.Scale(full, crop, edited, edited.Bounds(), draw.Src, nil)
+		for _, fraction := range []int{0, 1, 2, 3, 4} {
+			start := image.Pt((crop.Dx()-4)*fraction/4, (crop.Dy()-6)*fraction/4)
+			area := image.Rect(0, 0, 4, 6).Add(start).Add(crop.Min)
+			original := image.NewNRGBA(dstBounds)
+			draw.Draw(original, dstBounds, image.White, image.Point{}, draw.Src)
+			want := image.NewNRGBA(dstBounds)
+			copy(want.Pix, original.Pix)
+			draw.Draw(want, area, full, area.Min, draw.Src)
+			mask := image.NewGray(image.Rectangle{Max: dstBounds.Size()})
+			draw.Draw(mask, area.Sub(dstBounds.Min), image.White, image.Point{}, draw.Src)
+			if err := overlayInpaintRegion(t.Context(), original, edited, mask, crop); err != nil || !bytes.Equal(want.Pix, original.Pix) {
+				t.Fatalf("transform %v at %v: pixel mismatch (%v)", size, area, err)
+			}
+		}
+	}
+}
+
+func TestInpaintCanvasOpaqueAndPremultiplied(t *testing.T) {
+	b := image.Rect(3, 5, 53, 37)
+	for _, src := range []draw.Image{image.NewRGBA(b), image.NewRGBA64(b)} {
+		for _, alpha := range []uint16{0xffff, 0x9b21} {
+			draw.Draw(src, b, image.NewUniform(color.NRGBA64{R: 0x1234, G: 0xc05a, B: 0x8812, A: alpha}), image.Point{}, draw.Src)
+			var old draw.Image = image.NewNRGBA(b)
+			if _, ok := src.(*image.RGBA64); ok {
+				old = image.NewNRGBA64(b)
+			}
+			draw.Draw(old, b, src, b.Min, draw.Src)
+			got := inpaintCanvas(src)
+			if got.ColorModel() != old.ColorModel() || got.At(3, 5) != old.At(3, 5) {
+				t.Fatalf("%T alpha %x: got %v want %v", src, alpha, got.At(3, 5), old.At(3, 5))
+			}
+		}
+	}
+}
+
 func TestInpaintEnginePublishesOnlyCompleteEdit(t *testing.T) {
 	for _, mode := range []string{"generate", "truncated-output", "late-failure"} {
 		t.Run(mode, func(t *testing.T) {
