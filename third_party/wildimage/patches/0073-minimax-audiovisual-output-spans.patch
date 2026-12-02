@@ -1,0 +1,70 @@
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -558,6 +558,29 @@
+         int64_t end;
+         int64_t modulation_row;
+     };
++
++    // Each output head reads its own span. Earlier blocks and the final attention
++    // still consume the entire sequence, including text and reference modalities.
++    static size_t final_output_suffix(const std::vector<TokenModulationSpan>& segments, bool audiovisual,
++                                      TokenModulationSpan& video, TokenModulationSpan& audio) {
++        if (segments.empty() || segments.back().start != video.start || segments.back().end != video.end)
++            return 0;
++        size_t first = segments.size() - 1;
++        if (audiovisual) {
++            if (first == 0 || audio.end != video.start ||
++                segments[first - 1].start != audio.start || segments[first - 1].end != audio.end)
++                return 0;
++            --first;
++        }
++        const auto offset = segments[first].start;
++        video.start -= offset;
++        video.end -= offset;
++        if (audiovisual) {
++            audio.start -= offset;
++            audio.end -= offset;
++        }
++        return first;
++    }
+ 
+     enum class SequenceKind {
+         TEXT,
+@@ -990,28 +1013,24 @@
+                                         curve_fractions);
+             auto pe = build_rope(ctx, position_ids);
+             auto final_video = video_segment;
++            auto final_audio = audio_segment;
+             for (int64_t i = 0; i < config.num_layers; ++i) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
+-                // The image head only consumes the target span. The last block
+-                // still attends to every token; operations after attention act
+-                // independently on each segment and only the target is needed.
+                 size_t first_output = 0;
+-                if (i + 1 == config.num_layers && config.audio_latent_channels == 0 &&
+-                    !segments.empty() && segments.back().start == video_segment.start &&
+-                    segments.back().end == video_segment.end) {
+-                    first_output = segments.size() - 1;
+-                    final_video.end -= final_video.start;
+-                    final_video.start = 0;
+-                }
+-                h = block->forward(ctx, h, t_emb, segments, pe, first_output,
+-                                   first_output > 0 && target_only_queries && !ctx->sage_attn_enabled);
++                if (i + 1 == config.num_layers && (config.audio_latent_channels == 0 || audio != nullptr)) {
++                    first_output = final_output_suffix(segments, config.audio_latent_channels != 0, final_video, final_audio);
++                }
++                // Keep the original audiovisual Q/K/V shapes for both attention backends.
++                const bool trim_queries = config.audio_latent_channels == 0 && first_output > 0 &&
++                                          target_only_queries && !ctx->sage_attn_enabled;
++                h = block->forward(ctx, h, t_emb, segments, pe, first_output, trim_queries);
+                 sd::ggml_graph_cut::mark_graph_cut(h,
+                                                    "minimax_h3.blocks." + std::to_string(i),
+                                                    "hidden_states");
+             }
+ 
+             auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
+-            auto output      = final_layer->forward(ctx, h, t_emb, final_video, audio_segment, sigma, sigma_next);
++            auto output      = final_layer->forward(ctx, h, t_emb, final_video, final_audio, sigma, sigma_next);
+             auto video_out   = DiT::unpatchify_3d(ctx,
+                                                   output.first,
+                                                   video->ne[2] / config.patch_t,

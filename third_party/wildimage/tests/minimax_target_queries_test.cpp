@@ -9,6 +9,8 @@
 
 using Clock = std::chrono::steady_clock;
 
+enum class Audiovisual { Off, AllSpans, OutputSpans };
+
 struct Measurement {
     std::vector<float> output;
     size_t workspace;
@@ -16,7 +18,8 @@ struct Measurement {
 };
 
 static Measurement run(ggml_backend_t backend, int references, bool grouped, bool flash,
-                       bool target_queries, bool split, int target_tokens, bool change_reference = false) {
+                       bool target_queries, bool split, int target_tokens, bool change_reference = false,
+                       Audiovisual av = Audiovisual::Off, bool sage = false) {
     MiniMaxH3::Config config;
     config.hidden_size = 256;
     config.num_attention_heads = 4;
@@ -39,6 +42,7 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
     block.get_all_blocks(children);
     for (auto* child : children) {
         if (auto* attention = dynamic_cast<MiniMaxH3::Attention*>(child)) {
+            attention->pack_video_values = av != Audiovisual::Off;
             attention->head_chunk_budget_gib = grouped ? 0.0001f : 0.f;
         }
     }
@@ -46,6 +50,10 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
     for (int i = 0; i < references; ++i) {
         auto start = spans.back().end;
         spans.push_back({start, start + 257 + i, 1});
+    }
+    if (av != Audiovisual::Off) {
+        auto offset = spans.back().end;
+        spans.push_back({offset, offset + 23, 2});
     }
     auto start = spans.back().end;
     spans.push_back({start, start + target_tokens, 2});
@@ -103,17 +111,40 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
     runner.backend = backend;
     runner.flash_attn_enabled = flash;
     runner.graph = ggml_new_graph_custom(ctx, 4096, false);
-    auto output = block.forward(&runner, x, t, spans, pe, spans.size() - 1, target_queries);
-    GGML_ASSERT(output->ne[0] == config.hidden_size && output->ne[1] == target_tokens);
+    runner.sage_attn_enabled = sage;
+    auto video = spans.back(), audio = spans[spans.size() - 2];
+    size_t first = spans.size() - 1;
+    if (av != Audiovisual::Off) {
+        first = av == Audiovisual::OutputSpans ? MiniMaxH3::final_output_suffix(spans, true, video, audio) : 0;
+    }
+    auto output = block.forward(&runner, x, t, spans, pe, first, target_queries);
+    if (av != Audiovisual::Off) {
+        // Read the audio and video through the same remapped ranges as the two heads.
+        auto a = ggml_ext_slice(&runner, output, 1, audio.start, audio.end);
+        auto v = ggml_ext_slice(&runner, output, 1, video.start, video.end);
+        output = ggml_concat(ctx, a, v, 1);
+    }
+    GGML_ASSERT(output->ne[0] == config.hidden_size &&
+                output->ne[1] == target_tokens + (av != Audiovisual::Off ? 23 : 0));
     ggml_build_forward_expand(runner.graph, output);
+    if (av != Audiovisual::Off && sd_backend_is(backend, "CUDA")) {
+        bool used_backend = false;
+        for (int i = 0; i < ggml_graph_n_nodes(runner.graph); ++i) {
+            const auto* node = ggml_graph_node(runner.graph, i);
+            used_backend |= sage ? (node->op == GGML_OP_CUSTOM && ggml_ext_op_get(node) == sd_ggml_sage_attn_op())
+                                 : node->op == GGML_OP_FLASH_ATTN_EXT;
+        }
+        GGML_ASSERT(used_backend);
+    }
     auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, runner.graph));
     std::vector<double> times;
-    for (int i = 0; i < 12; ++i) {
+    const bool timed_video_gpu = av != Audiovisual::Off && sd_backend_is(backend, "CUDA");
+    for (int i = 0; i < (timed_video_gpu ? 64 : 12); ++i) {
         auto begin = Clock::now();
         GGML_ASSERT(ggml_backend_graph_compute(backend, runner.graph) == GGML_STATUS_SUCCESS);
         ggml_backend_synchronize(backend);
-        if (i >= 3) {
+        if (i >= (timed_video_gpu ? 12 : 3)) {
             times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - begin).count());
         }
     }
@@ -130,7 +161,7 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
 
 int main(int argc, char** argv) {
     std::string mode = argc == 2 ? argv[1] : "";
-    if (argc > 2 || (!mode.empty() && mode != "--require-exact" && mode != "--baseline" && mode != "--target")) {
+    if (argc > 2 || (!mode.empty() && mode != "--require-exact" && mode != "--baseline" && mode != "--target" && mode != "--video-outputs")) {
         return 2;
     }
     auto backend = ggml_backend_cuda_init(0);
@@ -144,6 +175,39 @@ int main(int argc, char** argv) {
     auto cpu = ggml_backend_cpu_init();
     GGML_ASSERT(cpu && !MiniMaxH3::target_queries_enabled(cpu, nullptr));
     GGML_ASSERT(MiniMaxH3::target_queries_enabled(cpu, "1"));
+    if (mode == "--video-outputs") {
+        for (auto backend_choice : {cpu, backend}) {
+            for (bool sage : {false, true}) {
+                if (backend_choice == cpu && sage) continue;
+                for (int refs : {0, 1}) {
+                    auto measure = [&](Audiovisual av) {
+                        return run(backend_choice, refs, false, true, false, false, 96, false, av, sage);
+                    };
+                    std::vector<double> previous, current;
+                    size_t before = 0, after = 0;
+                    for (int pair = 0; pair < (backend_choice == cpu ? 1 : 6); ++pair) {
+                        auto a = measure(pair % 2 ? Audiovisual::OutputSpans : Audiovisual::AllSpans);
+                        auto b = measure(pair % 2 ? Audiovisual::AllSpans : Audiovisual::OutputSpans);
+                        if (pair % 2) std::swap(a, b);
+                        GGML_ASSERT(a.output == b.output && std::memcmp(a.output.data(), b.output.data(), a.output.size()*sizeof(float)) == 0);
+                        before = a.workspace;
+                        after = b.workspace;
+                        previous.push_back(a.milliseconds);
+                        current.push_back(b.milliseconds);
+                    }
+                    auto median = [](std::vector<double>& v) {
+                        std::sort(v.begin(), v.end());
+                        return (v[(v.size()-1)/2] + v[v.size()/2]) / 2;
+                    };
+                    std::printf("backend=%s sage=%d refs=%d ms=%.3f,%.3f workspace=%zu,%zu exact=1\n",
+                                ggml_backend_name(backend_choice), sage, refs, median(previous), median(current), before, after);
+                }
+            }
+        }
+        ggml_backend_free(cpu);
+        ggml_backend_free(backend);
+        return 0;
+    }
     ggml_backend_free(cpu);
     if (mode == "--baseline" || mode == "--target") {
         // Separate processes let an external device-memory sampler compare peaks.

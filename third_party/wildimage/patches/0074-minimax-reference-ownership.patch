@@ -1,0 +1,115 @@
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -590,28 +590,28 @@
+             auto add_visual_noise = [&](sd::Tensor<float> latent) {
+                 auto condition_rng = std::make_shared<PhiloxRNG>();
+                 condition_rng->manual_seed(static_cast<uint64_t>(request->seed));
+-                return latent * MiniMaxH3::VISUAL_COND_TIMESTEP +
+-                       sd::Tensor<float>::randn_like(latent, condition_rng) *
+-                           (1.f - MiniMaxH3::VISUAL_COND_TIMESTEP);
++                auto noise = sd::Tensor<float>::randn_like(latent, condition_rng);
++                latent *= MiniMaxH3::VISUAL_COND_TIMESTEP;
++                noise *= 1.f - MiniMaxH3::VISUAL_COND_TIMESTEP;
++                latent += noise;
++                return latent;
+             };
+ 
+-            auto add_keyframe = [&](const sd::Tensor<float>& image,
++            auto add_keyframe = [&](sd::Tensor<float> image,
+                                     int32_t frame_index,
+                                     const char* name) -> bool {
+                 if (image.empty()) {
+                     return true;
+                 }
+-                auto video_image = image.reshape({image.shape()[0],
+-                                                  image.shape()[1],
+-                                                  1,
+-                                                  image.shape()[2],
+-                                                  image.shape()[3]});
+-                auto latent      = sd->encode_first_stage(video_image);
++                const auto image_shape = image.shape();
++                image.reshape_({image_shape[0], image_shape[1], 1, image_shape[2], image_shape[3]});
++                auto latent = sd->encode_first_stage(image);
++                image.reshape_(image_shape);
+                 if (latent.empty()) {
+                     LOG_ERROR("failed to encode MiniMax-H3 %s keyframe", name);
+                     return false;
+                 }
+-                latents.ref_images.push_back(image);
++                latents.ref_images.push_back(std::move(image));
+                 latents.ref_latents.push_back(add_visual_noise(std::move(latent)));
+                 latents.keyframe_indices.push_back(frame_index);
+                 return true;
+@@ -816,8 +816,8 @@
+                                                                                                                 : "MiniMax-H3 end-frame conditioning");
+             }
+             if (!has_references &&
+-                (!add_keyframe(start_image, 0, "start") ||
+-                 !add_keyframe(end_image, request->frames - 1, "end"))) {
++                (!add_keyframe(std::move(start_image), 0, "start") ||
++                 !add_keyframe(std::move(end_image), request->frames - 1, "end"))) {
+                 return std::nullopt;
+             }
+         }
+@@ -1315,9 +1315,9 @@
+             return std::nullopt;
+         }
+         if (sd_version_is_minimax_h3(sd->version)) {
+-            embeds.cond.c_ref_images       = latents.ref_latents;
+-            embeds.cond.c_ref_audios       = latents.reference_audio_latents;
+-            embeds.cond.c_reference_blocks = latents.minimax_reference_blocks;
++            embeds.cond.c_ref_images       = std::move(latents.ref_latents);
++            embeds.cond.c_ref_audios       = std::move(latents.reference_audio_latents);
++            embeds.cond.c_reference_blocks = std::move(latents.minimax_reference_blocks);
+             if (!latents.keyframe_indices.empty()) {
+                 embeds.cond.c_position_ids = sd::Tensor<int32_t>(
+                     {static_cast<int64_t>(latents.keyframe_indices.size())},
+@@ -1342,9 +1342,9 @@
+             embeds.uncond.c_concat = latents.concat_latent;
+             embeds.uncond.c_vector = latents.clip_vision_output;
+             if (sd_version_is_minimax_h3(sd->version)) {
+-                embeds.uncond.c_ref_images       = latents.ref_latents;
+-                embeds.uncond.c_ref_audios       = latents.reference_audio_latents;
+-                embeds.uncond.c_reference_blocks = latents.minimax_reference_blocks;
++                embeds.uncond.c_ref_images       = embeds.cond.c_ref_images;
++                embeds.uncond.c_ref_audios       = embeds.cond.c_ref_audios;
++                embeds.uncond.c_reference_blocks = embeds.cond.c_reference_blocks;
+                 embeds.uncond.c_position_ids     = embeds.cond.c_position_ids;
+             }
+             if (sd->version == VERSION_WAN2_2_S2V) {
+@@ -1355,6 +1355,11 @@
+             }
+         }
+ 
++        if (sd->version == VERSION_MINIMAX_H3) {
++            // Both prompt encoders finished; diffusion only uses the encoded references.
++            latents.ref_images.clear();
++            latents.minimax_presentation_refs.clear();
++        }
+         embeds.cond.c_concat = std::move(latents.concat_latent);
+         embeds.cond.c_vector = std::move(latents.clip_vision_output);
+ 
+@@ -2124,12 +2129,13 @@
+         }
+         LOG_VERBOSE("sample %dx%dx%d", W, H, T);
+         int64_t sampling_start         = ggml_time_ms();
++        const SDCondition no_condition;
+         sd::Tensor<float> final_latent = sd->sample(sd->diffusion_model,
+                                                     true,
+                                                     x_t,
+                                                     std::move(noise),
+                                                     embeds.cond,
+-                                                    request.use_uncond ? embeds.uncond : SDCondition(),
++                                                    request.use_uncond ? embeds.uncond : no_condition,
+                                                     embeds.img_uncond,
+                                                     sd::Tensor<float>(),
+                                                     0.f,
+@@ -2294,7 +2300,7 @@
+                                         x_t,
+                                         std::move(noise),
+                                         embeds.cond,
+-                                        hires_request.use_uncond ? embeds.uncond : SDCondition(),
++                                        hires_request.use_uncond ? embeds.uncond : no_condition,
+                                         embeds.img_uncond,
+                                         sd::Tensor<float>(),
+                                         0.f,

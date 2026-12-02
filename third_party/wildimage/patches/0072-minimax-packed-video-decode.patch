@@ -1,0 +1,247 @@
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -5,6 +5,7 @@
+ #include <limits>
+ 
+ #include "core/tensor_ggml.hpp"
++#include "core/wildimage_video_output.h"
+ #include "model/common/block.hpp"
+ #include "model/vae/vae_tiling.hpp"
+ #include "model_manager.h"
+@@ -330,6 +331,13 @@
+         return std::move(output);
+     }
+ 
++    // A decoder may deliver completed temporal tiles directly to the video output.
++    // nullopt selects its regular tensor path; false reports a failed attempt.
++    virtual std::optional<bool> decode_video_frames(int, const sd::Tensor<float>&, sd_tiling_params_t,
++                                                    bool, bool, PackedVideoOutput&) {
++        return std::nullopt;
++    }
++
+     virtual sd::Tensor<float> decode(int n_threads,
+                                      const sd::Tensor<float>& x,
+                                      sd_tiling_params_t tiling_params,
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -14,6 +14,7 @@
+ #include "model/common/rope.hpp"
+ #include "model/diffusion/dit.hpp"
+ #include "core/wildimage_h3_frames.h"
++#include "core/wildimage_h3_rope.h"
+ #include "model/vae/minimax_h3_sol_attention.hpp"
+ #include "model/vae/vae.hpp"
+ 
+@@ -833,7 +834,8 @@
+                                  bool circular_x   = false,
+                                  bool circular_y   = false,
+                                  bool silent       = false) override {
+-            auto input = ensure_video_shape(x);
++            const auto reshaped = x.dim() == 5 ? sd::Tensor<float>() : ensure_video_shape(x);
++            const auto& input = x.dim() == 5 ? x : reshaped;
+             if (config.sol) {
+                 circular_x = circular_x || circular_x_enabled;
+                 circular_y = circular_y || circular_y_enabled;
+@@ -874,11 +876,35 @@
+                 return decoded;
+             }
+ 
++            sd::Tensor<float> result;
++            const bool ok = decode_tiles(n_threads, input, tiling, circular_x, circular_y, silent,
++                [&](sd::Tensor<float>& tile, bool last, int64_t total, int64_t& written, sd::Tensor<float>& overlap) {
++                    return store_decoded_tile(tile, last, total, written, overlap, result);
++                });
++            return ok ? std::move(result) : sd::Tensor<float>();
++        }
++
++        std::optional<bool> decode_video_frames(int n_threads, const sd::Tensor<float>& x, sd_tiling_params_t tiling,
++                                                bool circular_x, bool circular_y, PackedVideoOutput& output) override {
++            if (config.sol || config.patch_size_t == 1 || x.dim() != 5 || x.shape()[4] != 1 || x.shape()[2] <= 1) {
++                return std::nullopt;
++            }
++            return decode_tiles(n_threads, x, resolve_tiling_params(tiling), circular_x, circular_y, false,
++                [&](sd::Tensor<float>& tile, bool last, int64_t total, int64_t& written, sd::Tensor<float>& overlap) {
++                    return emit_decoded_tile(tile, last, total, written, overlap, [&](int64_t frame) {
++                        return output.append(tile, frame, total);
++                    });
++                });
++        }
++
++        template<class Store>
++        bool decode_tiles(int n_threads, const sd::Tensor<float>& x, sd_tiling_params_t tiling,
++                          bool circular_x, bool circular_y, bool silent, Store store) {
+             constexpr int64_t tokens_per_chunk  = 5;
+             constexpr int64_t token_drop        = 3;
+             constexpr int64_t token_overlap     = 2;
+ 
+-            int64_t pseudo_tokens = input.shape()[2] + token_drop;
++            int64_t pseudo_tokens = x.shape()[2] + token_drop;
+             int64_t pad_tokens    = (tokens_per_chunk - pseudo_tokens % tokens_per_chunk) % tokens_per_chunk;
+             pseudo_tokens += pad_tokens;
+             int64_t num_chunks = pseudo_tokens / tokens_per_chunk - 1;
+@@ -886,12 +912,11 @@
+                 pad_tokens += tokens_per_chunk;
+                 num_chunks += 1;
+             }
+-            if (pad_tokens > 0) {
+-                input = pad_last_frame(input, pad_tokens);
+-            }
++            const auto padded = pad_tokens > 0 ? pad_last_frame(x, pad_tokens) : sd::Tensor<float>();
++            const auto& input = pad_tokens > 0 ? padded : x;
+ 
+             const int64_t expected_frames = std::max<int64_t>(1, ((x.shape()[2] - 2) / 5) * 17 + 5);
+-            sd::Tensor<float> overlap, result;
++            sd::Tensor<float> overlap;
+             int64_t written = 0;
+             auto plan = make_vae_temporal_tile_plan(
+                 input.shape()[2],
+@@ -903,51 +928,32 @@
+                 };
+                 auto decoded = (tile.start == 0 && tile.end == input.shape()[2])
+                     ? run(input) : run(sd::ops::slice(input, 2, tile.start, tile.end));
+-                if (!store_decoded_tile(decoded, tile.last, expected_frames, written, overlap, result)) {
++                if (!store(decoded, tile.last, expected_frames, written, overlap)) {
+                     runner_end();
+-                    return {};
++                    return false;
+                 }
+             }
+             runner_end();
+-            return result;
++            return true;
+         }
+ 
+         sd::Tensor<float> build_rope(int64_t width,
+                                      int64_t height,
+                                      int64_t num_frames,
+                                      bool shifted = false) {
+-            std::vector<std::vector<float>> ids;
+-            const int64_t global_rows = config.sol ? ((num_frames + sol_block_size - 1) / sol_block_size) * sol_global_rows : 5;
+-            ids.reserve(static_cast<size_t>(width * height * num_frames + global_rows));
+-            constexpr float two_pi      = 6.28318530717958647692f;
+-            const int64_t spatial_shift = shifted ? sol_spatial_shift : 0;
+-            const int64_t time_shift    = shifted ? sol_temporal_shift : 0;
+-            for (int64_t t = 0; t < num_frames; ++t) {
+-                const float time = config.sol ? ((t + time_shift) % sol_block_size + 0.5f) / sol_block_size
+-                                              : (config.patch_size_t == 1 ? 0.5f / 7.f : (t + 0.5f) / num_frames);
+-                float pt         = (2.f * time - 1.f) * two_pi;
+-                for (int64_t h = 0; h < height; ++h) {
+-                    const float y = config.sol ? ((h + spatial_shift) % sol_window_size + 0.5f) / sol_window_size : (h + 0.5f) / height;
+-                    float ph      = (2.f * y - 1.f) * two_pi;
+-                    for (int64_t w = 0; w < width; ++w) {
+-                        const float x = config.sol ? ((w + spatial_shift) % sol_window_size + 0.5f) / sol_window_size : (w + 0.5f) / width;
+-                        float pw      = (2.f * x - 1.f) * two_pi;
+-                        ids.push_back(config.vit_decoder_2d ? std::vector<float>{ph, pw} : std::vector<float>{pt, ph, pw});
+-                    }
+-                }
+-            }
+-            for (int64_t i = 0; i < global_rows; ++i) {
+-                ids.push_back(std::vector<float>(config.vit_decoder_2d ? 2 : 3, 0.f));
+-            }
+-            auto values = Rope::embed_nd(ids,
+-                                         1,
+-                                         100.f,
+-                                         config.vit_decoder_2d ? std::vector<int>{16, 16} : std::vector<int>{16, 16, 16});
+-            return sd::Tensor<float>({2,
+-                                      2,
+-                                      config.vit_decoder_2d ? 16 : 24,
+-                                      static_cast<int64_t>(ids.size())},
+-                                     std::move(values));
++            const int64_t globals = config.sol ? ((num_frames + sol_block_size - 1) / sol_block_size) * sol_global_rows : 5;
++            constexpr float two_pi = 6.28318530717958647692f;
++            auto time = [&](int64_t t) {
++                float v = config.sol ? ((t + (shifted ? sol_temporal_shift : 0)) % sol_block_size + 0.5f) / sol_block_size
++                                     : (config.patch_size_t == 1 ? 0.5f / 7.f : (t + 0.5f) / num_frames);
++                return (2.f * v - 1.f) * two_pi;
++            };
++            auto space = [&](int64_t i, int64_t extent) {
++                float v = config.sol ? ((i + (shifted ? sol_spatial_shift : 0)) % sol_window_size + 0.5f) / sol_window_size
++                                     : (i + 0.5f) / extent;
++                return (2.f * v - 1.f) * two_pi;
++            };
++            return grid_rope(width, height, num_frames, globals, config.vit_decoder_2d, time, space);
+         }
+ 
+         sd::Tensor<float> _compute(const int n_threads,
+--- a/src/pipeline/diffusion_engine.h
++++ b/src/pipeline/diffusion_engine.h
+@@ -25,6 +25,7 @@
+ #include "stable-diffusion.h"
+ 
+ class RNG;
++class PackedVideoOutput;
+ struct Denoiser;
+ struct LoraModel;
+ struct ConditionerParams;
+@@ -509,7 +510,7 @@
+ 
+     sd::Tensor<float> encode_first_stage(const sd::Tensor<float>& x);
+ 
+-    sd::Tensor<float> decode_first_stage(const sd::Tensor<float>& x, bool decode_video = false);
++    sd::Tensor<float> decode_first_stage(const sd::Tensor<float>& x, bool decode_video = false, PackedVideoOutput* frames = nullptr);
+ 
+     sd::Tensor<float> normalize_ltx_video_latents(const sd::Tensor<float>& x);
+ 
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -3051,7 +3051,7 @@
+     return latents;
+ }
+ 
+-sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float>& x, bool decode_video) {
++sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float>& x, bool decode_video, PackedVideoOutput* frames) {
+     generation_progress.report("vae_decode");
+     if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS) {
+         return sd::ops::clamp((x + 1.f) * 0.5f, 0.0f, 1.0f);
+@@ -3095,7 +3095,16 @@
+         {
+             wildimage_ram::OptionalWork optional(trial_layout);
+             try {
+-                decoded = first_stage_model->decode(n_threads, latents, tiling_params, decode_video, circular_x, circular_y);
++                std::optional<bool> packed;
++                if (frames) {
++                    packed = first_stage_model->decode_video_frames(n_threads, latents, tiling_params, circular_x, circular_y, *frames);
++                    if (packed.value_or(false)) return {};
++                    frames->reset();
++                    if (get_cancel_flag() == SD_CANCEL_ALL) return {};
++                }
++                if (!packed.has_value()) {
++                    decoded = first_stage_model->decode(n_threads, latents, tiling_params, decode_video, circular_x, circular_y);
++                }
+             } catch (const wildimage_ram::Exceeded&) {
+                 if (!trial_layout) throw;
+                 allocation_failed = true;
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -1378,7 +1378,14 @@
+         }
+         if ((sd_version_is_ltxav(sd->version) || sd_version_is_minimax_h3(sd->version)) &&
+             video_latent.shape()[3] > sd->get_latent_channel()) {
+-            video_latent = sd::ops::slice(video_latent, 3, 0, sd->get_latent_channel());
++            if (sd->version == VERSION_MINIMAX_H3 && (video_latent.dim() == 4 || video_latent.shape()[4] == 1)) {
++                // Audio was decoded from the trailing channels. The video is a contiguous prefix.
++                auto shape = video_latent.shape();
++                shape[3] = sd->get_latent_channel();
++                video_latent.resize(std::move(shape));
++            } else {
++                video_latent = sd::ops::slice(video_latent, 3, 0, sd->get_latent_channel());
++            }
+         }
+         LOG_VERBOSE("decode_video_outputs latent %dx%dx%dx%d",
+                     (int)video_latent.shape()[0],
+@@ -1387,10 +1394,14 @@
+                     (int)video_latent.shape()[3]);
+         // auto z = sd::load_tensor_from_file_as_tensor<float>("ltx_vae_z.bin");
+         int64_t t4            = ggml_time_ms();
+-        sd::Tensor<float> vid = sd->decode_first_stage(video_latent, true);
++        PackedVideoOutput packed(request.frames, [&] { return sd->get_cancel_flag() == SD_CANCEL_ALL; });
++        sd::Tensor<float> vid = sd->decode_first_stage(video_latent, true, sd->version == VERSION_MINIMAX_H3 ? &packed : nullptr);
+         video_latent = {};
+         int64_t t5            = ggml_time_ms();
+         LOG_INFO("decode_first_stage completed, taking %.2fs", (t5 - t4) * 1.0f / 1000);
++        if (auto* bytes = packed.take(num_frames_out)) {
++            return bytes;
++        }
+         if (vid.empty()) {
+             LOG_ERROR("decode_first_stage failed for video");
+             return nullptr;

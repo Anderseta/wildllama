@@ -4,11 +4,45 @@
 
 namespace MiniMaxH3VAE {
 
-// H3 emits 17 new frames per decoder tile and overlaps the next tile by five.
-// Keep channel/batch planes contiguous and use precisely the original FP32 blend.
+// Each H3 tile supplies up to 17 body frames following three leading frames,
+// then a tail starting at 23. Only the final five tail frames can overlap.
+struct DecodedTileLayout {
+    int64_t keep, tail, append, blend, previous;
+};
+
+inline DecodedTileLayout tile_layout(int64_t t, int64_t previous, int64_t remaining, bool last) {
+    const int64_t body = std::max<int64_t>(0, std::min<int64_t>(t, 20) - 3);
+    const int64_t keep = std::min(body, remaining);
+    const int64_t tail = std::max<int64_t>(0, t - 23);
+    return {keep, tail, last ? std::min(tail, remaining - keep) : 0, std::min(body, previous), previous};
+}
+
+inline bool valid_tile(const sd::Tensor<float>& tile, const sd::Tensor<float>& overlap, int64_t written, int64_t total) {
+    if (tile.dim() != 5 || tile.empty() || written < 0 || written >= total) return false;
+    if (overlap.empty()) return true;
+    const auto& a = tile.shape();
+    const auto& b = overlap.shape();
+    return b.size() == 5 && a[0] == b[0] && a[1] == b[1] && a[3] == b[3] && a[4] == b[4];
+}
+
+inline void blend_plane(float* dst, const float* prior, const float* current, int64_t plane, int64_t index, int64_t blend) {
+    const float wb = static_cast<float>(index) / blend, wa = 1.f - wb;
+    for (int64_t pixel = 0; pixel < plane; ++pixel)
+        dst[pixel] = prior[pixel] * wa + current[pixel] * wb;
+}
+
+inline bool finish_tile(const sd::Tensor<float>& tile, bool last, int64_t total, int64_t& written,
+                        const DecodedTileLayout& layout, sd::Tensor<float>& overlap) {
+    written += layout.keep + layout.append;
+    if (last) return written == total;
+    const int64_t t = tile.shape()[2];
+    overlap = layout.tail ? sd::ops::slice(tile, 2, t - std::min<int64_t>(layout.tail, 5), t) : sd::Tensor<float>();
+    return written < total;
+}
+
 inline bool store_decoded_tile(const sd::Tensor<float>& tile, bool last, int64_t total,
                                int64_t& written, sd::Tensor<float>& overlap, sd::Tensor<float>& output) {
-    if (tile.dim() != 5 || tile.empty() || written < 0 || written >= total) return false;
+    if (!valid_tile(tile, overlap, written, total)) return false;
     auto shape = tile.shape();
     const int64_t t = shape[2], plane = shape[0] * shape[1], groups = shape[3] * shape[4];
     shape[2] = total;
@@ -17,38 +51,44 @@ inline bool store_decoded_tile(const sd::Tensor<float>& tile, bool last, int64_t
     } else if (output.shape() != shape) {
         return false;
     }
-
-    const int64_t body = std::max<int64_t>(0, std::min<int64_t>(t, 20) - 3);
-    const int64_t keep = std::min(body, total - written);
-    const int64_t tail = std::max<int64_t>(0, t - 23);
-    const int64_t append = last ? std::min(tail, total - written - keep) : 0;
-    const int64_t prev = overlap.empty() ? 0 : overlap.shape()[2];
-    const int64_t blend = std::min(body, prev);
-
+    const auto layout = tile_layout(t, overlap.empty() ? 0 : overlap.shape()[2], total - written, last);
+    const int64_t blended = std::min(layout.keep, layout.blend);
     for (int64_t g = 0; g < groups; ++g) {
         const float* src = tile.data() + g * t * plane;
         float* dst = output.data() + (g * total + written) * plane;
-        const int64_t blended = std::min(keep, blend);
         for (int64_t i = 0; i < blended; ++i) {
-            const float wb = static_cast<float>(i) / blend, wa = 1.f - wb;
-            const float* a = overlap.data() + (g * prev + prev - blend + i) * plane;
-            const float* b = src + (3 + i) * plane;
-            for (int64_t pixel = 0; pixel < plane; ++pixel)
-                dst[i * plane + pixel] = a[pixel] * wa + b[pixel] * wb;
+            const float* prior = overlap.data() + (g * layout.previous + layout.previous - layout.blend + i) * plane;
+            blend_plane(dst + i * plane, prior, src + (3 + i) * plane, plane, i, layout.blend);
         }
-        if (keep > blended)
-            std::copy_n(src + (3 + blended) * plane, (keep - blended) * plane, dst + blended * plane);
-        if (append) std::copy_n(src + 23 * plane, append * plane, dst + keep * plane);
+        if (layout.keep > blended)
+            std::copy_n(src + (3 + blended) * plane, (layout.keep - blended) * plane, dst + blended * plane);
+        if (layout.append) std::copy_n(src + 23 * plane, layout.append * plane, dst + layout.keep * plane);
     }
-    written += keep + append;
-    if (last) return written == total;
-    if (tail) {
-        // Only the last five frames can participate in the next blend.
-        overlap = sd::ops::slice(tile, 2, t - std::min<int64_t>(tail, 5), t);
-    } else {
-        overlap = {};
+    return finish_tile(tile, last, total, written, layout, overlap);
+}
+
+// The final video consumer needs RGB bytes. Blend into the owned tile before
+// conversion so boundary pixels use the same FP32 arithmetic as tensor output.
+template<class Emit>
+bool emit_decoded_tile(sd::Tensor<float>& tile, bool last, int64_t total, int64_t& written,
+                       sd::Tensor<float>& overlap, Emit emit) {
+    if (!valid_tile(tile, overlap, written, total) || tile.shape()[4] != 1) return false;
+    const auto& shape = tile.shape();
+    const int64_t t = shape[2], plane = shape[0] * shape[1];
+    const auto layout = tile_layout(t, overlap.empty() ? 0 : overlap.shape()[2], total - written, last);
+    for (int64_t i = 0; i < layout.keep; ++i) {
+        if (i < layout.blend) {
+            for (int64_t c = 0; c < shape[3]; ++c) {
+                float* current = tile.data() + (c * t + 3 + i) * plane;
+                const float* prior = overlap.data() + (c * layout.previous + layout.previous - layout.blend + i) * plane;
+                blend_plane(current, prior, current, plane, i, layout.blend);
+            }
+        }
+        if (!emit(3 + i)) return false;
     }
-    return written < total;
+    for (int64_t i = 0; i < layout.append; ++i)
+        if (!emit(23 + i)) return false;
+    return finish_tile(tile, last, total, written, layout, overlap);
 }
 
 inline sd::Tensor<float> pad_last_frame(const sd::Tensor<float>& input, int64_t count) {
