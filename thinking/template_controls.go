@@ -1,6 +1,7 @@
 package thinking
 
 import (
+	"iter"
 	"regexp"
 	"slices"
 	"strings"
@@ -11,7 +12,6 @@ import (
 var (
 	jinjaComment      = regexp.MustCompile(`(?s)\{#.*?#\}`)
 	jinjaRaw          = regexp.MustCompile(`(?s)\{%[-+]?\s*raw\s*[-+]?%\}.*?\{%[-+]?\s*endraw\s*[-+]?%\}`)
-	jinjaStatement    = regexp.MustCompile(`(?s)\{%[-+]?\s*(.*?)\s*[-+]?%\}`)
 	effortDefault     = regexp.MustCompile(`^set\s+([A-Za-z_][A-Za-z_0-9]*)\s*=\s*reasoning_effort\s*\|\s*default\s*\(\s*(?:'([A-Za-z0-9_-]+)'|"([A-Za-z0-9_-]+)")\s*\)\s*$`)
 	effortOverride    = regexp.MustCompile(`^set\s+reasoning_effort\s*=`)
 	jinjaAssignment   = regexp.MustCompile(`^set\s+([A-Za-z_][A-Za-z_0-9]*)\s*=`)
@@ -32,7 +32,16 @@ func TemplateControls(source string) *model.Thinking {
 	if len(source) > 1<<20 {
 		return nil
 	}
-	source = jinjaRaw.ReplaceAllString(jinjaComment.ReplaceAllString(source, ""), "")
+	if strings.Contains(source, "{#") {
+		source = jinjaComment.ReplaceAllString(source, "")
+	}
+	if strings.Contains(source, "endraw") {
+		source = jinjaRaw.ReplaceAllString(source, "")
+	}
+	hasEffort := strings.Contains(source, "reasoning_effort")
+	if !hasEffort && !strings.Contains(source, "enable_thinking") {
+		return nil
+	}
 	if !TemplateSupportsThinking(source) {
 		return nil
 	}
@@ -44,22 +53,26 @@ func TemplateControls(source string) *model.Thinking {
 		strings.Contains(source, "<|message_system|><|content_text|>Thinking effort level:") {
 		return &model.Thinking{Values: []any{"none", "minimal", "low", "medium", "high", "xhigh", "max"}, Default: "high"}
 	}
-	statements := jinjaStatement.FindAllStringSubmatch(source, -1)
 	toggle := false
-	for _, statement := range statements {
-		code := strings.TrimSpace(statement[1])
+	for statement := range jinjaStatements(source) {
+		if !strings.Contains(statement, "enable_thinking") {
+			continue
+		}
+		code := strings.TrimSpace(statement)
 		if match := jinjaAssignment.FindStringSubmatch(code); match != nil && match[1] == "enable_thinking" && !thinkingDefault.MatchString(code) {
 			return nil // A fixed or computed override need not honor the caller.
 		}
-		if thinkingCondition.MatchString(statement[1]) {
+		if thinkingCondition.MatchString(statement) {
 			toggle = true
 		}
 	}
-	if named := templateEffortControls(statements); named != nil {
-		if toggle {
-			named.Values = append([]any{false}, named.Values...)
+	if hasEffort {
+		if named := templateEffortControls(source); named != nil {
+			if toggle {
+				named.Values = append([]any{false}, named.Values...)
+			}
+			return named
 		}
-		return named
 	}
 	if toggle {
 		// Native thinking-capable models historically receive think:true on
@@ -69,10 +82,42 @@ func TemplateControls(source string) *model.Thinking {
 	return nil
 }
 
-func templateEffortControls(statements [][]string) *model.Thinking {
+// Yield views into the original template. Whitespace-control markers are
+// special only immediately next to a delimiter. Use Jinja's statement
+// matcher whitespace here, including form feed but excluding vertical tab.
+func jinjaStatements(source string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		const space = " \t\n\f\r"
+		for rest := source; ; {
+			_, body, ok := strings.Cut(rest, "{%")
+			if !ok {
+				return
+			}
+			statement, next, ok := strings.Cut(body, "%}")
+			if !ok {
+				return
+			}
+			if len(statement) > 0 && (statement[0] == '-' || statement[0] == '+') {
+				statement = statement[1:]
+			}
+			if n := len(statement); n > 0 && (statement[n-1] == '-' || statement[n-1] == '+') {
+				statement = statement[:n-1]
+			}
+			if !yield(strings.Trim(statement, space)) {
+				return
+			}
+			rest = next
+		}
+	}
+}
+
+func templateEffortControls(source string) *model.Thinking {
 	var alias, fallback string
-	for _, statement := range statements {
-		code := strings.TrimSpace(statement[1])
+	for statement := range jinjaStatements(source) {
+		if !strings.Contains(statement, "reasoning_effort") {
+			continue
+		}
+		code := strings.TrimSpace(statement)
 		if match := effortDefault.FindStringSubmatch(code); match != nil {
 			if alias != "" {
 				return nil // Ambiguous assignments need a reviewed renderer.
@@ -87,8 +132,11 @@ func templateEffortControls(statements [][]string) *model.Thinking {
 	}
 	var levels []string
 	used := false
-	for _, statement := range statements {
-		code := strings.TrimSpace(statement[1])
+	for statement := range jinjaStatements(source) {
+		if !strings.Contains(statement, alias) {
+			continue
+		}
+		code := strings.TrimSpace(statement)
 		if match := jinjaAssignment.FindStringSubmatch(code); match != nil && match[1] == alias && !effortDefault.MatchString(code) {
 			return nil
 		}

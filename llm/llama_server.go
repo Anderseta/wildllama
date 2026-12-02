@@ -2475,7 +2475,7 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 		return llamaServerApplyTemplateResponse{}, err
 	}
 	if countTokens {
-		data["count_tokens"] = true
+		data.CountTokens = true
 	}
 
 	body, err := encodeLlamaServerChatRequest(data)
@@ -2574,7 +2574,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			return err
 		}
 		if key != "" {
-			data["count_tokens"] = true
+			data.CountTokens = true
 		}
 		buffer, err := encodeLlamaServerChatRequest(data)
 		if err != nil {
@@ -2881,66 +2881,90 @@ func (s *llamaServerRunner) boundedChatOptions(options *api.Options) *api.Option
 	return &bounded
 }
 
-func encodeLlamaServerChatRequest(data map[string]any) (*bytes.Buffer, error) {
+// Keep the sorted field order used by the native prepared-chat wire format.
+type nativeChatRequest struct {
+	BackendSampling     *bool               `json:"backend_sampling,omitempty"`
+	CachePrompt         bool                `json:"cache_prompt"`
+	ChatTemplateKwargs  map[string]any      `json:"chat_template_kwargs,omitempty"`
+	CountTokens         bool                `json:"count_tokens,omitempty"`
+	FrequencyPenalty    float32             `json:"frequency_penalty"`
+	Logprobs            bool                `json:"logprobs,omitempty"`
+	Messages            []nativeChatMessage `json:"messages"`
+	MinP                float32             `json:"min_p"`
+	NKeep               int                 `json:"n_keep"`
+	NPredict            int                 `json:"n_predict"`
+	PresencePenalty     float32             `json:"presence_penalty"`
+	ReasoningBudget     *int                `json:"reasoning_budget_tokens,omitempty"`
+	RepeatLastN         int                 `json:"repeat_last_n"`
+	RepeatPenalty       float32             `json:"repeat_penalty"`
+	ResponseFormat      map[string]any      `json:"response_format,omitempty"`
+	ReturnProgress      bool                `json:"return_progress"`
+	Seed                int                 `json:"seed"`
+	SpeculativeAdaptive *bool               `json:"speculative_adaptive,omitempty"`
+	Stop                []string            `json:"stop"`
+	Stream              bool                `json:"stream"`
+	Temperature         float32             `json:"temperature"`
+	Tools               api.Tools           `json:"tools,omitempty"`
+	TopK                int                 `json:"top_k"`
+	TopLogprobs         int                 `json:"top_logprobs,omitempty"`
+	TopP                float32             `json:"top_p"`
+	TypicalP            float32             `json:"typical_p"`
+}
+
+func encodeLlamaServerChatRequest(data *nativeChatRequest) (*bytes.Buffer, error) {
 	buffer := &bytes.Buffer{}
 	encoder := json.NewEncoder(buffer)
 	encoder.SetEscapeHTML(false)
 	return buffer, encoder.Encode(data)
 }
 
-func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool) (map[string]any, error) {
+func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool) (*nativeChatRequest, error) {
 	if req.Options == nil {
 		opts := api.DefaultOptions()
 		req.Options = &opts
 	}
 
-	messages := make([]nativeChatMessage, 0, len(req.Messages))
-	for _, msg := range req.Messages {
-		converted, err := llamaServerChatMessage(MessageFromAPI(msg))
+	messages := make([]nativeChatMessage, len(req.Messages))
+	for i := range req.Messages {
+		converted, err := llamaServerChatMessage(&req.Messages[i])
 		if err != nil {
 			return nil, err
 		}
-		messages = append(messages, converted)
+		messages[i] = converted
 	}
 
-	body := map[string]any{
-		"messages":          messages,
-		"stream":            stream,
-		"return_progress":   stream,
-		"cache_prompt":      true,
-		"n_predict":         req.Options.NumPredict,
-		"n_keep":            req.Options.NumKeep,
-		"temperature":       req.Options.Temperature,
-		"top_k":             req.Options.TopK,
-		"top_p":             req.Options.TopP,
-		"min_p":             req.Options.MinP,
-		"stop":              req.Options.Stop,
-		"repeat_penalty":    req.Options.RepeatPenalty,
-		"repeat_last_n":     req.Options.RepeatLastN,
-		"frequency_penalty": req.Options.FrequencyPenalty,
-		"presence_penalty":  req.Options.PresencePenalty,
-		"typical_p":         req.Options.TypicalP,
-		"seed":              req.Options.Seed,
-	}
-	if len(req.Tools) > 0 {
-		body["tools"] = req.Tools
-	}
-	if req.Options.BackendSampling != nil {
-		body["backend_sampling"] = *req.Options.BackendSampling
-	}
-	if req.Options.SpeculativeAdaptive != nil {
-		body["speculative_adaptive"] = *req.Options.SpeculativeAdaptive
+	body := &nativeChatRequest{
+		Messages:            messages,
+		Stream:              stream,
+		ReturnProgress:      stream,
+		CachePrompt:         true,
+		NPredict:            req.Options.NumPredict,
+		NKeep:               req.Options.NumKeep,
+		Temperature:         req.Options.Temperature,
+		TopK:                req.Options.TopK,
+		TopP:                req.Options.TopP,
+		MinP:                req.Options.MinP,
+		Stop:                req.Options.Stop,
+		RepeatPenalty:       req.Options.RepeatPenalty,
+		RepeatLastN:         req.Options.RepeatLastN,
+		FrequencyPenalty:    req.Options.FrequencyPenalty,
+		PresencePenalty:     req.Options.PresencePenalty,
+		TypicalP:            req.Options.TypicalP,
+		Seed:                req.Options.Seed,
+		Tools:               req.Tools,
+		BackendSampling:     req.Options.BackendSampling,
+		SpeculativeAdaptive: req.Options.SpeculativeAdaptive,
 	}
 	if req.Options.ReasoningBudget != nil {
 		budget := *req.Options.ReasoningBudget
 		if budget < -1 || budget > 2097152 {
 			return nil, fmt.Errorf("reasoning_budget must be between -1 and 2097152")
 		}
-		body["reasoning_budget_tokens"] = budget
+		body.ReasoningBudget = req.Options.ReasoningBudget
 	}
 	if req.Logprobs {
-		body["logprobs"] = true
-		body["top_logprobs"] = max(req.TopLogprobs, 1)
+		body.Logprobs = true
+		body.TopLogprobs = max(req.TopLogprobs, 1)
 	}
 	if kwargs := llamaServerChatTemplateKwargs(req.Think); kwargs != nil {
 		if s.launch.modelArch == inkling2Architecture && req.Think.IsBool() {
@@ -2950,12 +2974,12 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 				kwargs["reasoning_effort"] = "none"
 			}
 		}
-		body["chat_template_kwargs"] = kwargs
+		body.ChatTemplateKwargs = kwargs
 	}
 	if format, err := llamaServerChatResponseFormat(req.Format); err != nil {
 		return nil, err
 	} else if format != nil {
-		body["response_format"] = format
+		body.ResponseFormat = format
 	}
 
 	return body, nil
@@ -2987,7 +3011,7 @@ type nativeChatMessage struct {
 	Calls     []llamaServerChatToolCall `json:"tool_calls,omitempty"`
 }
 
-func llamaServerChatMessage(msg Message) (nativeChatMessage, error) {
+func llamaServerChatMessage(msg *api.Message) (nativeChatMessage, error) {
 	converted := nativeChatMessage{Role: msg.Role, Name: msg.ToolName, CallID: msg.ToolCallID}
 	// Native templates decide which assistant reasoning belongs in the history.
 	// Preserve it separately instead of changing content or thinking policy here.
@@ -3002,20 +3026,19 @@ func llamaServerChatMessage(msg Message) (nativeChatMessage, error) {
 		converted.Calls = toolCalls
 	}
 
-	if len(msg.Media) == 0 {
-		converted.Content = msg.Content
+	if len(msg.Images) == 0 {
+		// The message slice lives through encoding. Reuse its string header to
+		// avoid allocating a boxed string for every text turn.
+		converted.Content = &msg.Content
 		return converted, nil
 	}
 
-	parts := make([]map[string]any, 0, len(msg.Media)+1)
+	parts := make([]nativeChatContentPart, 0, len(msg.Images)+1)
 	if msg.Content != "" {
-		parts = append(parts, map[string]any{
-			"type": "text",
-			"text": msg.Content,
-		})
+		parts = append(parts, nativeChatContentPart{Text: msg.Content, Type: "text"})
 	}
-	for _, media := range msg.Media {
-		part, err := llamaServerChatMediaPart(media)
+	for _, data := range msg.Images {
+		part, err := llamaServerChatMediaPart(data)
 		if err != nil {
 			return nativeChatMessage{}, err
 		}
@@ -3025,31 +3048,36 @@ func llamaServerChatMessage(msg Message) (nativeChatMessage, error) {
 	return converted, nil
 }
 
-func llamaServerChatMediaPart(media MediaData) (map[string]any, error) {
-	if format, ok := AudioFormat(media.Data); ok {
-		return map[string]any{
-			"type": "input_audio",
-			"input_audio": map[string]any{
-				"data":   media.Data,
-				"format": format,
-			},
-		}, nil
+type nativeChatContentPart struct {
+	ImageURL   *nativeChatImageURL   `json:"image_url,omitempty"`
+	InputAudio *nativeChatInputAudio `json:"input_audio,omitempty"`
+	Text       string                `json:"text,omitempty"`
+	Type       string                `json:"type"`
+}
+
+type nativeChatImageURL struct {
+	URL string `json:"url"`
+}
+
+type nativeChatInputAudio struct {
+	Data   []byte `json:"data"`
+	Format string `json:"format"`
+}
+
+func llamaServerChatMediaPart(data []byte) (nativeChatContentPart, error) {
+	if format, ok := AudioFormat(data); ok {
+		return nativeChatContentPart{Type: "input_audio", InputAudio: &nativeChatInputAudio{Data: data, Format: format}}, nil
 	}
 
-	data, err := llamaServerMediaBytes(media.Data)
+	data, err := llamaServerMediaBytes(data)
 	if err != nil {
-		return nil, err
+		return nativeChatContentPart{}, err
 	}
 	mime := http.DetectContentType(data)
 	if !strings.HasPrefix(mime, "image/") {
 		mime = "image/jpeg"
 	}
-	return map[string]any{
-		"type": "image_url",
-		"image_url": map[string]any{
-			"url": imageDataURL(mime, data),
-		},
-	}, nil
+	return nativeChatContentPart{Type: "image_url", ImageURL: &nativeChatImageURL{URL: imageDataURL(mime, data)}}, nil
 }
 
 func llamaServerMediaBytes(data []byte) ([]byte, error) {

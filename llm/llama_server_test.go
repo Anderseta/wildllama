@@ -4222,7 +4222,7 @@ func TestLlamaServerChatMessageConvertsToolCalls(t *testing.T) {
 	args := api.NewToolCallFunctionArguments()
 	args.Set("command", "ls")
 
-	msg, err := llamaServerChatMessage(Message{
+	msg, err := llamaServerChatMessage(&api.Message{
 		Role: "assistant",
 		ToolCalls: []api.ToolCall{{
 			ID: "call_1",
@@ -4258,17 +4258,23 @@ func TestLlamaServerChatMessageConvertsMediaParts(t *testing.T) {
 	wav := []byte("RIFF\x00\x00\x00\x00WAVE")
 	mp3 := []byte("ID3\x04\x00\x00")
 
-	msg, err := llamaServerChatMessage(Message{
+	msg, err := llamaServerChatMessage(&api.Message{
 		Role:    "user",
 		Content: "describe these",
-		Media:   []MediaData{NewMediaData(0, png), NewMediaData(1, webp), NewMediaData(2, wav), NewMediaData(3, mp3)},
+		Images:  []api.ImageData{png, webp, wav, mp3},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	parts, ok := msg.Content.([]map[string]any)
-	if !ok || len(parts) != 5 {
+	// Inspect the content parts as the native template receives them.
+	wire, err := json.Marshal(msg.Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parts []map[string]any
+	err = json.Unmarshal(wire, &parts)
+	if err != nil || len(parts) != 5 {
 		t.Fatalf("expected five content parts, got %#v", msg.Content)
 	}
 	if parts[1]["type"] != "image_url" {

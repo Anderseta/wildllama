@@ -135,6 +135,27 @@ func encodedInpaintPNG(t *testing.T, img image.Image) []byte {
 	}
 	return buf.Bytes()
 }
+
+func TestUncroppedInpaintMaskPNG(t *testing.T) {
+	// The subimage has a nonzero origin and a stride larger than its width.
+	raw := image.NewGray(image.Rect(0, 0, 24, 18))
+	for i := range raw.Pix {
+		raw.Pix[i] = byte(i*29 + i/7)
+	}
+	mask := raw.SubImage(image.Rect(4, 3, 20, 15)).(*image.Gray)
+	dir := t.TempDir()
+	for _, size := range []image.Point{{16, 12}, {16, 7}, {23, 12}, {41, 29}, {8, 6}, {1, 1}, {9, 25}} {
+		want := image.NewGray(image.Rectangle{Max: size})
+		xdraw.NearestNeighbor.Scale(want, want.Bounds(), mask, mask.Bounds(), draw.Src, nil)
+		if err := writeInpaintMask(mask, dir, size.X, size.Y, image.Rectangle{}, image.Point{}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "mask.png"))
+		if err != nil || !bytes.Equal(got, encodedInpaintPNG(t, want)) {
+			t.Fatalf("mask at %v differs from nearest-neighbor PNG: %v", size, err)
+		}
+	}
+}
 func TestInpaintProtectedPixels(t *testing.T) {
 	dir := t.TempDir()
 	original := image.NewNRGBA64(image.Rect(0, 0, 9, 7))

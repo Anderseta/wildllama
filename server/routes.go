@@ -187,7 +187,7 @@ func shouldApplyEmbeddingBatchDefault(m *Model, requestOpts map[string]any) bool
 	if slices.Contains(m.Config.Capabilities, string(model.CapabilityEmbedding)) {
 		return true
 	}
-	return m.ModelPath != "" && m.CheckCapabilities(model.CapabilityEmbedding) == nil
+	return m.ModelPath != "" && slices.Contains(m.Capabilities(), model.CapabilityEmbedding)
 }
 
 func hasOption(opts map[string]any, name string) bool {
@@ -499,7 +499,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
-	if slices.Contains(m.Capabilities(), model.CapabilityImage) {
+	modelCaps := m.Capabilities()
+	if slices.Contains(modelCaps, model.CapabilityImage) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "image generation models are not currently supported"})
 		return
 	}
@@ -509,7 +510,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
-	thinking := m.genericThinking()
+	thinking := m.genericThinking(modelCaps)
 	if thinking == nil {
 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -525,7 +526,6 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	requestedThink := req.Think
 	think := renderers.ResolveThinking(requestedThink, thinking)
 	req.Think = think
-	modelCaps := m.Capabilities()
 	if slices.Contains(modelCaps, model.CapabilityThinking) {
 		caps = append(caps, model.CapabilityThinking)
 		if req.Think == nil && thinking == nil {
@@ -1979,7 +1979,11 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 		return nil, err
 	}
 
-	m, err := GetModelForRunner(name.String(), req.Runner)
+	mf, err := manifest.ParseNamedManifestForRunner(name, req.Runner)
+	if err != nil {
+		return nil, err
+	}
+	m, err := modelFromManifest(name, mf)
 	if err != nil {
 		return nil, err
 	}
@@ -2003,25 +2007,6 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 		Runner:            m.Runner,
 	}
 
-	// For safetensors completion, decision and speech models, populate details from config.json.
-	isSafetensorsLLM := m.IsMLX() && (slices.Contains(m.Config.Capabilities, "completion") || slices.Contains(m.Config.Capabilities, "decision") || slices.Contains(m.Config.Capabilities, "speech"))
-	if isSafetensorsLLM {
-		if info, err := getSafetensorsLLMInfoForRunner(name, req.Runner); err == nil {
-			if arch, ok := info["general.architecture"].(string); ok && arch != "" {
-				modelDetails.Family = arch
-			}
-			if paramCount, ok := info["general.parameter_count"].(int64); ok && paramCount > 0 {
-				modelDetails.ParameterSize = format.HumanNumber(uint64(paramCount))
-			}
-		}
-		// Older manifests may not have file_type populated for safetensors models.
-		if modelDetails.QuantizationLevel == "" {
-			if dtype, err := getSafetensorsDtypeForRunner(name, req.Runner); err == nil && dtype != "" {
-				modelDetails.QuantizationLevel = dtype
-			}
-		}
-	}
-
 	if req.System != "" {
 		m.System = req.System
 	}
@@ -2029,11 +2014,6 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 	msgs := make([]api.Message, len(m.Messages))
 	for i, msg := range m.Messages {
 		msgs[i] = api.Message{Role: msg.Role, Content: msg.Content}
-	}
-
-	mf, err := manifest.ParseNamedManifestForRunner(name, req.Runner)
-	if err != nil {
-		return nil, err
 	}
 
 	resp := &api.ShowResponse{
@@ -2053,16 +2033,18 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 	resp.Parser = m.Config.Parser
 	resp.TemplateSource = m.templateSource()
 	if !slices.Contains(resp.Capabilities, model.CapabilityDecision) {
-		resp.Thinking = m.Thinking()
+		resp.Thinking = m.thinkingWithCapabilities(resp.Capabilities)
 	}
 	if slices.Contains(resp.Capabilities, model.CapabilitySpeech) {
 		resp.Voices = speechVoices(mf)
 	}
 
-	if summaries, err := manifestSummariesForShow(name, mf.SelectedDigest()); err != nil {
-		return nil, err
-	} else {
-		resp.Manifests = summaries
+	// Only a manifest list has a separate selected child and runner summaries.
+	if mf.SelectedDigest() != mf.Digest() {
+		resp.Manifests, err = manifestSummariesForShow(name, mf.SelectedDigest())
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if m.Config.RemoteHost != "" {
@@ -2125,52 +2107,42 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 	}
 	resp.Modelfile = sb.String()
 
-	// skip loading tensor information if this is a remote model
-	if m.Config.RemoteHost != "" && m.Config.RemoteModel != "" {
-		return resp, nil
-	}
-
-	// For safetensors completion and decision models, populate ModelInfo from config.json.
-	if isSafetensorsLLM {
-		if info, err := getSafetensorsLLMInfoForRunner(name, req.Runner); err == nil {
+	remote := m.Config.RemoteHost != "" && m.Config.RemoteModel != ""
+	if m.IsMLX() && (slices.Contains(m.Config.Capabilities, "completion") || slices.Contains(m.Config.Capabilities, "decision") || slices.Contains(m.Config.Capabilities, "speech")) {
+		info, tensors, dtype := readSafetensorsModelInfo(mf, req.Verbose && !remote, resp.Details.QuantizationLevel == "")
+		if arch, ok := info["general.architecture"].(string); ok && arch != "" {
+			resp.Details.Family = arch
+		}
+		if count, ok := info["general.parameter_count"].(int64); ok && count > 0 {
+			resp.Details.ParameterSize = format.HumanNumber(uint64(count))
+		}
+		if resp.Details.QuantizationLevel == "" {
+			resp.Details.QuantizationLevel = dtype
+		}
+		if !remote && info != nil {
 			resp.ModelInfo = info
 		}
-		// Populate tensor info if verbose
-		if req.Verbose {
-			if tensors, err := getSafetensorsTensorInfoForRunner(name, req.Runner); err == nil {
-				resp.Tensors = tensors
-			}
-		}
+		resp.Tensors = tensors
 		return resp, nil
 	}
 
-	// Image generation models are stored as safetensors tensor layers with no
-	// GGUF model layer to introspect; return what we have (incl. the "image"
-	// capability) rather than failing to load a non-existent model file.
+	if remote {
+		return resp, nil
+	}
+
+	// Image and embedding models have safetensors layers rather than a GGUF.
 	if slices.Contains(m.Capabilities(), model.CapabilityImage) {
-		// Populate tensor info if verbose
 		if req.Verbose {
-			if tensors, err := getSafetensorsTensorInfoForRunner(name, req.Runner); err == nil {
-				resp.Tensors = tensors
-			}
+			resp.Tensors = scanSafetensorsLayers(mf, true, false).tensors
 		}
 		return resp, nil
 	}
-
-	// Safetensors embedding models (e.g. Gemma4Embedding) likewise have no
-	// GGUF model layer to introspect; withoutCompletion=false and the image
-	// fallback above don't cover them, so mirror that branch rather than
-	// falling through to a GGUF read that returns os.ErrNotExist on an empty
-	// path list.
-	if m.Config.ModelFormat == "safetensors" && slices.Contains(m.Capabilities(), model.CapabilityEmbedding) {
-		if info, err := getSafetensorsLLMInfoForRunner(name, req.Runner); err == nil {
+	if m.IsMLX() && slices.Contains(m.Capabilities(), model.CapabilityEmbedding) {
+		info, tensors, _ := readSafetensorsModelInfo(mf, req.Verbose, false)
+		if info != nil {
 			resp.ModelInfo = info
 		}
-		if req.Verbose {
-			if tensors, err := getSafetensorsTensorInfoForRunner(name, req.Runner); err == nil {
-				resp.Tensors = tensors
-			}
-		}
+		resp.Tensors = tensors
 		return resp, nil
 	}
 
@@ -3409,7 +3381,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
-	thinking := m.genericThinking()
+	modelCaps := m.Capabilities()
+	thinking := m.genericThinking(modelCaps)
 	if thinking == nil {
 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -3425,7 +3398,6 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	requestedThink := req.Think
 	think := renderers.ResolveThinking(requestedThink, thinking)
 	req.Think = think
-	modelCaps := m.Capabilities()
 	if slices.Contains(modelCaps, model.CapabilityThinking) {
 		caps = append(caps, model.CapabilityThinking)
 		if req.Think == nil && thinking == nil {

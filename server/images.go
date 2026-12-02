@@ -570,28 +570,28 @@ func projectorSuppressesAudioCapability(md ggufMetadata) bool {
 	return false
 }
 
-// CheckCapabilities checks if the model has the specified capabilities returning an error describing
-// any missing or unknown capabilities
+var capabilityErrors = map[model.Capability]error{
+	model.CapabilityCompletion: errCapabilityCompletion,
+	model.CapabilityTools:      errCapabilityTools,
+	model.CapabilityInsert:     errCapabilityInsert,
+	model.CapabilityVision:     errCapabilityVision,
+	model.CapabilityAudio:      errCapabilityAudio,
+	model.CapabilityEmbedding:  errCapabilityEmbedding,
+	model.CapabilityThinking:   errCapabilityThinking,
+	model.CapabilityImage:      errCapabilityImage,
+	model.CapabilityDecision:   errors.New("decision"),
+	model.CapabilitySpeech:     errors.New("speech"),
+}
+
+// CheckCapabilities reports unknown or missing capabilities required by the request.
 func (m *Model) CheckCapabilities(want ...model.Capability) error {
+	if len(want) == 0 {
+		return nil
+	}
 	available := m.Capabilities()
 	var errs []error
-
-	// Map capabilities to their corresponding error
-	capToErr := map[model.Capability]error{
-		model.CapabilityCompletion: errCapabilityCompletion,
-		model.CapabilityTools:      errCapabilityTools,
-		model.CapabilityInsert:     errCapabilityInsert,
-		model.CapabilityVision:     errCapabilityVision,
-		model.CapabilityAudio:      errCapabilityAudio,
-		model.CapabilityEmbedding:  errCapabilityEmbedding,
-		model.CapabilityThinking:   errCapabilityThinking,
-		model.CapabilityImage:      errCapabilityImage,
-		model.CapabilityDecision:   errors.New("decision"),
-		model.CapabilitySpeech:     errors.New("speech"),
-	}
-
 	for _, cap := range want {
-		err, ok := capToErr[cap]
+		err, ok := capabilityErrors[cap]
 		if !ok {
 			slog.Error("unknown capability", "capability", cap)
 			return fmt.Errorf("unknown capability: %s", cap)
@@ -872,11 +872,11 @@ func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
 		}
 	}
 
-	ggufCaps := chatTemplateCapabilities(nil, ggufChatTemplate)
-	goCaps := goTemplateCapabilities(m.Template)
 	usesHarmony := m.Template != nil && shouldUseHarmony(m)
-	if !goTemplateEnvSet() && m.HasGoTemplate && ggufChatTemplate != "" && m.Config.Renderer == "" && m.Config.Parser == "" && !usesHarmony && shouldPreferChatTemplate(ggufChatTemplate, ggufCaps, m.Template, goCaps) {
-		m.PreferChatTemplate = true
+	if !goTemplateEnvSet() && m.HasGoTemplate && ggufChatTemplate != "" && m.Config.Renderer == "" && m.Config.Parser == "" && !usesHarmony {
+		ggufCaps := chatTemplateCapabilities(nil, ggufChatTemplate)
+		goCaps := goTemplateCapabilities(m.Template)
+		m.PreferChatTemplate = shouldPreferChatTemplate(ggufChatTemplate, ggufCaps, m.Template, goCaps)
 	}
 
 	if m.ModelPath != "" && m.isGGUF() && !modelHasPooling && !m.HasChatTemplate && (!m.HasGoTemplate || !envconfig.GoTemplate(true)) && m.Config.Renderer == "" && m.Config.Parser == "" && !usesHarmony && m.metadata.String("decision.type") == "" {

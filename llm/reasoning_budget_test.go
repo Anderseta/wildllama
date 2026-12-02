@@ -14,13 +14,13 @@ func TestNativeChatReasoningBudgetDoesNotChangeThinking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if body["reasoning_budget_tokens"] != budget {
+		if body.ReasoningBudget == nil || *body.ReasoningBudget != budget {
 			t.Fatal("explicit budget lost")
 		}
-		if _, exists := body["chat_template_kwargs"]; exists {
+		if body.ChatTemplateKwargs != nil {
 			t.Fatal("setting a budget changed thinking mode")
 		}
-		if body["n_predict"] != opts.NumPredict {
+		if body.NPredict != opts.NumPredict {
 			t.Fatal("thinking budget changed total prediction limit")
 		}
 	}

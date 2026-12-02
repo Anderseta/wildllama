@@ -59,8 +59,8 @@ func BenchmarkNativeChatHistoryEncoding(b *testing.B) {
 func TestNativeChatPreservesAssistantReasoningOnly(t *testing.T) {
 	for _, role := range []string{"assistant", "user", "system", "tool"} {
 		t.Run(role, func(t *testing.T) {
-			message := Message{Role: role, Content: "visible answer", Thinking: "  reasoning before a tool\n"}
-			converted, err := llamaServerChatMessage(message)
+			message := api.Message{Role: role, Content: "visible answer", Thinking: "  reasoning before a tool\n"}
+			converted, err := llamaServerChatMessage(&message)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +85,7 @@ func TestNativeChatPreservesAssistantReasoningOnly(t *testing.T) {
 			}
 		})
 	}
-	converted, err := llamaServerChatMessage(Message{Role: "assistant"})
+	converted, err := llamaServerChatMessage(&api.Message{Role: "assistant"})
 	if err != nil {
 		t.Fatal(err)
 	}

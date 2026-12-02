@@ -97,11 +97,41 @@ func planInpaintCrop(mask *image.Gray, original, canvas image.Point) (image.Rect
 	return crop, image.Pt(align(crop.Dx(), canvas.X), align(crop.Dy(), canvas.Y))
 }
 
+// Sample the same pixel centers as NearestNeighbor directly in the gray raster.
+// A repeated source row only needs to be sampled once.
+func scaleInpaintMask(mask *image.Gray, w, h int) *image.Gray {
+	mw, mh := mask.Rect.Dx(), mask.Rect.Dy()
+	if mw == w && mh == h {
+		return mask
+	}
+	dst := image.NewGray(image.Rect(0, 0, w, h))
+	columns := make([]int, w)
+	for x := range columns {
+		columns[x] = (2*x + 1) * mw / (2 * w)
+	}
+	previous := -1
+	for y := range h {
+		sy := (2*y + 1) * mh / (2 * h)
+		row := dst.Pix[y*w:][:w]
+		if sy == previous {
+			copy(row, dst.Pix[(y-1)*w:y*w])
+			continue
+		}
+		src := mask.Pix[sy*mask.Stride:][:mw]
+		for x, sx := range columns {
+			row[x] = src[sx]
+		}
+		previous = sy
+	}
+	return dst
+}
+
 func writeInpaintMask(mask *image.Gray, dir string, w, h int, crop image.Rectangle, original image.Point) error {
-	scaled := image.NewGray(image.Rect(0, 0, w, h))
+	var scaled *image.Gray
 	if crop.Empty() {
-		xdraw.NearestNeighbor.Scale(scaled, scaled.Bounds(), mask, mask.Bounds(), draw.Src, nil)
+		scaled = scaleInpaintMask(mask, w, h)
 	} else {
+		scaled = image.NewGray(image.Rect(0, 0, w, h))
 		// Cover even a one-pixel mark when reducing the work canvas. Final
 		// compositing still uses the original mask at original resolution.
 		for y := 0; y < mask.Rect.Dy(); y++ {

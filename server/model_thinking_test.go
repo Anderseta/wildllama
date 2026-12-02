@@ -134,7 +134,7 @@ func TestModelThinking(t *testing.T) {
 		if got := harmony.Thinking(); !reflect.DeepEqual(got, want) {
 			t.Fatalf("Harmony discovery = %#v, want %#v", got, want)
 		}
-		if harmony.genericThinking() != nil {
+		if harmony.genericThinking(nil) != nil {
 			t.Fatal("Harmony must retain legacy inference behavior")
 		}
 	}

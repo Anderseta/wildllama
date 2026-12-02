@@ -12,6 +12,34 @@ import (
 	"testing"
 )
 
+// Include encoding and writing the same mask file consumed by the runner.
+func BenchmarkWriteInpaintMask(b *testing.B) {
+	mask := image.NewGray(image.Rect(0, 0, 192, 128))
+	for y := range mask.Rect.Dy() {
+		for x := range mask.Rect.Dx() {
+			if (x-96)*(x-96)+(y-64)*(y-64) < 42*42 {
+				mask.SetGray(x, y, color.Gray{Y: 255})
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		size image.Point
+	}{
+		{"identical", mask.Rect.Size()}, {"upscale", image.Pt(512, 384)}, {"downscale", image.Pt(96, 64)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			dir := b.TempDir()
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := writeInpaintMask(mask, dir, tc.size.X, tc.size.Y, image.Rectangle{}, image.Point{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // Measure the edit's lossless host-side finalization, including PNG validation
 // and publication, with both full-size and localized resized edits.
 func BenchmarkFinalizeInpaint(b *testing.B) {

@@ -6,12 +6,50 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestGetModelInfoSafetensorsCapabilities(t *testing.T) {
+	for _, capability := range []string{"completion", "decision", "speech", "embedding", "image"} {
+		t.Run(capability, func(t *testing.T) {
+			name := writeSafetensorsShowFixture(t, capability)
+			for _, verbose := range []bool{false, true} {
+				resp, err := GetModelInfo(api.ShowRequest{Model: name, Verbose: verbose})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if capability == "image" {
+					if len(resp.ModelInfo) != 0 {
+						t.Fatalf("unexpected image model info %v", resp.ModelInfo)
+					}
+				} else if resp.ModelInfo["general.parameter_count"] != int64(544) || resp.ModelInfo["fixture.context_length"] != 512 {
+					t.Fatalf("model info %v", resp.ModelInfo)
+				}
+				if capability != "embedding" && capability != "image" {
+					if resp.Details.Family != "fixture" || resp.Details.ParameterSize != "544" || resp.Details.QuantizationLevel != "int8" {
+						t.Fatalf("details %+v", resp.Details)
+					}
+				} else if resp.Details.ParameterSize != "" || resp.Details.QuantizationLevel != "" {
+					t.Fatalf("unexpected inferred details %+v", resp.Details)
+				}
+				if verbose {
+					if len(resp.Tensors) != 16 || resp.Tensors[0].Name != "draft.layer.15.weight" ||
+						resp.Tensors[0].Type != "int4" || !slices.Equal(resp.Tensors[0].Shape, []uint64{2, 32}) {
+						t.Fatalf("verbose tensors %v", resp.Tensors)
+					}
+				} else if len(resp.Tensors) != 0 {
+					t.Fatalf("unexpected non-verbose tensors %v", resp.Tensors)
+				}
+			}
+		})
+	}
+}
 
 func TestBuildModelInfo(t *testing.T) {
 	tests := []struct {
@@ -484,10 +522,7 @@ func TestGetTensorInfoFromManifest(t *testing.T) {
 		Layers:        layers,
 	}
 
-	result, err := getTensorInfoFromManifest(mf)
-	if err != nil {
-		t.Fatalf("getTensorInfoFromManifest() error = %v", err)
-	}
+	result := scanSafetensorsLayers(mf, true, false).tensors
 
 	if len(result) != 3 {
 		t.Errorf("got %d tensors, want 3", len(result))
@@ -570,10 +605,7 @@ func TestGetTensorInfoFromManifest_Quantized(t *testing.T) {
 		},
 	}
 
-	result, err := getTensorInfoFromManifest(mf)
-	if err != nil {
-		t.Fatalf("getTensorInfoFromManifest() error = %v", err)
-	}
+	result := scanSafetensorsLayers(mf, true, false).tensors
 
 	if len(result) != 1 {
 		t.Fatalf("got %d tensors, want 1", len(result))
@@ -595,7 +627,7 @@ func TestGetTensorInfoFromManifest_Quantized(t *testing.T) {
 func createSafetensorsManifestForRunner(t *testing.T, name, runner, tensorName string) manifest.Manifest {
 	t.Helper()
 
-	configLayer, err := manifest.NewLayer(bytes.NewReader([]byte("{}")), "application/vnd.docker.container.image.v1+json")
+	configLayer, err := manifest.NewLayer(strings.NewReader(`{"model_format":"safetensors","capabilities":["completion"]}`), "application/vnd.docker.container.image.v1+json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -671,10 +703,11 @@ func TestGetSafetensorsTensorInfoForRunnerSelectsChildManifest(t *testing.T) {
 		{runner: manifest.RunnerGGML, want: "ggml.weight"},
 	} {
 		t.Run(tt.runner, func(t *testing.T) {
-			tensors, err := getSafetensorsTensorInfoForRunner(model.ParseName("runner-list"), tt.runner)
+			resp, err := GetModelInfo(api.ShowRequest{Model: "runner-list", Runner: tt.runner, Verbose: true})
 			if err != nil {
 				t.Fatal(err)
 			}
+			tensors := resp.Tensors
 			if len(tensors) != 1 {
 				t.Fatalf("tensor count = %d, want 1", len(tensors))
 			}
@@ -772,10 +805,7 @@ func TestGetParameterCountFromManifest(t *testing.T) {
 		},
 	}
 
-	paramCount, err := getParameterCountFromManifest(mf)
-	if err != nil {
-		t.Fatalf("getParameterCountFromManifest() error = %v", err)
-	}
+	paramCount := scanSafetensorsLayers(mf, false, false).parameters
 
 	const want int64 = 180 // 20 + 160
 	if paramCount != want {
@@ -855,10 +885,7 @@ func TestGetParameterCountFromManifest_MixedQuantizedPacked(t *testing.T) {
 		},
 	}
 
-	paramCount, err := getParameterCountFromManifest(mf)
-	if err != nil {
-		t.Fatalf("getParameterCountFromManifest() error = %v", err)
-	}
+	paramCount := scanSafetensorsLayers(mf, false, false).parameters
 
 	const want int64 = 640 // 320 + 320
 	if paramCount != want {
@@ -1166,10 +1193,7 @@ func TestGetTensorInfoFromManifest_Packed(t *testing.T) {
 		},
 	}
 
-	result, err := getTensorInfoFromManifest(mf)
-	if err != nil {
-		t.Fatalf("getTensorInfoFromManifest() error = %v", err)
-	}
+	result := scanSafetensorsLayers(mf, true, false).tensors
 
 	// Should have 3 tensors: 1 single + 2 packed main tensors
 	if len(result) != 3 {
@@ -1235,6 +1259,7 @@ func TestGetSafetensorsDtypeChoosesLowestPrecisionQuantizedBlob(t *testing.T) {
 
 	configData, err := json.Marshal(map[string]any{
 		"model_format": "safetensors",
+		"capabilities": []string{"completion"},
 	})
 	if err != nil {
 		t.Fatalf("failed to marshal config: %v", err)
@@ -1291,10 +1316,15 @@ func TestGetSafetensorsDtypeChoosesLowestPrecisionQuantizedBlob(t *testing.T) {
 		t.Fatalf("failed to write manifest: %v", err)
 	}
 
-	got, err := getSafetensorsDtypeForRunner(name, "")
-	if err != nil {
-		t.Fatalf("getSafetensorsDtypeForRunner() error = %v", err)
+	showDtype := func(name model.Name) string {
+		t.Helper()
+		resp, err := GetModelInfo(api.ShowRequest{Model: name.String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.Details.QuantizationLevel
 	}
+	got := showDtype(name)
 	if got != "nvfp4" {
 		t.Fatalf("getSafetensorsDtypeForRunner() = %q, want nvfp4", got)
 	}
@@ -1306,10 +1336,7 @@ func TestGetSafetensorsDtypeChoosesLowestPrecisionQuantizedBlob(t *testing.T) {
 	if err := manifest.WriteManifest(name, configLayer, []manifest.Layer{unquantized, quantized, draft}); err != nil {
 		t.Fatalf("failed to write target/draft manifest: %v", err)
 	}
-	got, err = getSafetensorsDtypeForRunner(name, "")
-	if err != nil {
-		t.Fatalf("getSafetensorsDtypeForRunner() error = %v", err)
-	}
+	got = showDtype(name)
 	if got != "mxfp8" {
 		t.Fatalf("getSafetensorsDtypeForRunner() = %q, want target mxfp8", got)
 	}
@@ -1323,10 +1350,7 @@ func TestGetSafetensorsDtypeChoosesLowestPrecisionQuantizedBlob(t *testing.T) {
 	if err := manifest.WriteManifest(name, configLayer, []manifest.Layer{unquantized, draft, configJSON}); err != nil {
 		t.Fatalf("failed to write BF16 target/draft manifest: %v", err)
 	}
-	got, err = getSafetensorsDtypeForRunner(name, "")
-	if err != nil {
-		t.Fatalf("getSafetensorsDtypeForRunner() error = %v", err)
-	}
+	got = showDtype(name)
 	if got != "bfloat16" {
 		t.Fatalf("getSafetensorsDtypeForRunner() = %q, want target bfloat16", got)
 	}

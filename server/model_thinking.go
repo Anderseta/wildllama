@@ -64,6 +64,10 @@ var legacyThinking = map[string]model.Thinking{
 // Thinking returns the effective local serving contract. Remote models obtain
 // their current contract from the remote show response.
 func (m *Model) Thinking() *model.Thinking {
+	return m.thinkingWithCapabilities(nil)
+}
+
+func (m *Model) thinkingWithCapabilities(capabilities []model.Capability) *model.Thinking {
 	if m == nil || m.Config.RemoteHost != "" {
 		return nil
 	}
@@ -76,7 +80,10 @@ func (m *Model) Thinking() *model.Thinking {
 			return nil
 		}
 		// Discovery must match the controls accepted by the serving boundary.
-		if !slices.Contains(m.Capabilities(), model.CapabilityThinking) {
+		if capabilities == nil {
+			capabilities = m.Capabilities()
+		}
+		if !slices.Contains(capabilities, model.CapabilityThinking) {
 			return &model.Thinking{Values: []any{false}, Default: false}
 		}
 		// Preserve the local endpoint's historical default-on behavior.
@@ -98,11 +105,11 @@ func (m *Model) Thinking() *model.Thinking {
 
 // genericThinking excludes Harmony and legacy Go-template paths from new fallback
 // rules. Native Jinja templates can declare their own exact named controls.
-func (m *Model) genericThinking() *model.Thinking {
+func (m *Model) genericThinking(capabilities []model.Capability) *model.Thinking {
 	if m == nil || shouldUseHarmony(m) || (m.Config.Renderer == "" && usesOllamaRenderedChat(m)) {
 		return nil
 	}
-	return m.Thinking()
+	return m.thinkingWithCapabilities(capabilities)
 }
 
 // lookupThinking lets compatibility middleware preserve named efforts only for
@@ -121,5 +128,5 @@ func lookupThinking(name string) *model.Thinking {
 	if err != nil {
 		return nil
 	}
-	return m.genericThinking()
+	return m.genericThinking(nil)
 }

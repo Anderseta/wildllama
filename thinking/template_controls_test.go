@@ -3,11 +3,31 @@ package thinking
 import (
 	"os"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestJinjaStatementBoundaries(t *testing.T) {
+	previous := regexp.MustCompile(`(?s)\{%[-+]?\s*(.*?)\s*[-+]?%\}`)
+	for _, body := range []string{"", "-", "+", "  - ", "\vif enable_thinking", "if foo\n\f\r\t", "set nested = '{%'", "\xff", "-%}{%+", "if value == 'x'"} {
+		for _, left := range []string{"", "-", "+", " \t", "\f -"} {
+			for _, right := range []string{"", "-", "+", " -", "- ", "+\v"} {
+				source := "literal {%" + left + body + right + "%}{% endif %}{% unclosed"
+				var want []string
+				for _, match := range previous.FindAllStringSubmatch(source, -1) {
+					want = append(want, match[1])
+				}
+				if got := slices.Collect(jinjaStatements(source)); !slices.Equal(got, want) {
+					t.Fatalf("%q: got %q, want %q", source, got, want)
+				}
+			}
+		}
+	}
+}
 
 func TestInklingEffortControls(t *testing.T) {
 	source := `{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}

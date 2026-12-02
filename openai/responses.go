@@ -993,18 +993,28 @@ func qualifyNamespaceToolName(namespace, member string) string {
 }
 
 func responsesToolCallName(tools []ResponsesTool, qualified string) (namespace, name string) {
-	for _, tool := range tools {
+	for i := range tools {
+		tool := &tools[i]
 		if tool.Type != "namespace" || tool.Name == "" {
 			continue
 		}
-		for _, member := range tool.Tools {
+		suffix, prefixed := strings.CutPrefix(qualified, tool.Name)
+		// An empty member's native name is empty even inside a namespace.
+		if !prefixed && qualified != "" {
+			continue
+		}
+		explicit := len(suffix) > 0 && (suffix[0] == '.' || suffix[0] == ':')
+		for j := range tool.Tools {
+			member := &tool.Tools[j]
 			if member.Type == "namespace" {
 				continue
 			}
-			native := qualifyNamespaceToolName(tool.Name, member.Name)
-			dotted := tool.Name + "." + member.Name
-			colon := tool.Name + ":" + member.Name
-			if native == qualified || dotted == qualified || colon == qualified {
+			if explicit && member.Name == suffix[1:] {
+				return tool.Name, member.Name
+			}
+			// A native alias can also be prequalified or start with an
+			// underscore. Only construct it for a matching candidate.
+			if (member.Name == qualified || member.Name == suffix) && qualifyNamespaceToolName(tool.Name, member.Name) == qualified {
 				return tool.Name, member.Name
 			}
 		}
@@ -1332,7 +1342,7 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 		toolCalls := ToToolCalls(chatResponse.Message.ToolCalls)
 		availableTools := responsesRequestTools(request)
 		for i, tc := range toolCalls {
-			if HasToolSearchTool(request.Tools) && tc.Function.Name == "tool_search" {
+			if tc.Function.Name == "tool_search" && HasToolSearchTool(request.Tools) {
 				output = append(output, ResponsesOutputItem{
 					ID:        fmt.Sprintf("tsc_%s_%d", responseID, i),
 					Type:      "tool_search_call",
@@ -1756,7 +1766,7 @@ func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCa
 
 	for i, tc := range converted {
 		outputIndex := c.outputIndex + i
-		if HasToolSearchTool(c.request.Tools) && tc.Function.Name == "tool_search" {
+		if tc.Function.Name == "tool_search" && HasToolSearchTool(c.request.Tools) {
 			itemID := fmt.Sprintf("tsc_%d_%d", rand.Intn(999999), i)
 			arguments := toolSearchArguments(tc.Function.Arguments)
 			item := map[string]any{

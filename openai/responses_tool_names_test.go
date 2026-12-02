@@ -1,0 +1,67 @@
+package openai
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/ollama/ollama/api"
+)
+
+func TestResponsesToolNameAliases(t *testing.T) {
+	tools := []ResponsesTool{
+		{Type: "namespace", Name: "repo", Tools: []ResponsesTool{
+			{Type: "namespace", Name: "nested"},
+			{Name: "sub.read"}, {Name: "_find"}, {Name: "repo_save"}, {Name: ""},
+		}},
+		{Type: "namespace", Name: "repo.sub", Tools: []ResponsesTool{{Name: "read"}}},
+		{Type: "namespace", Name: "_", Tools: []ResponsesTool{{Name: "__special"}}},
+	}
+	for _, tc := range []struct{ call, ns, member string }{
+		{"repo.sub.read", "repo", "sub.read"}, // first declaration wins
+		{"repo:_find", "repo", "_find"},
+		{"repo._find", "repo", "_find"},
+		{"repo_find", "repo", "_find"},
+		{"repo_save", "repo", "repo_save"},
+		{"repo:repo_save", "repo", "repo_save"},
+		{"repo.nested", "", "repo.nested"},
+		{"repo.", "repo", ""},
+		{"", "repo", ""},
+		{"__special", "_", "__special"},
+		{"___special", "", "___special"},
+		{"repos.sub.read", "", "repos.sub.read"},
+	} {
+		ns, member := responsesToolCallName(tools, tc.call)
+		if ns != tc.ns || member != tc.member {
+			t.Errorf("%q resolved to (%q, %q), want (%q, %q)", tc.call, ns, member, tc.ns, tc.member)
+		}
+	}
+}
+
+func BenchmarkResponsesToolCatalog(b *testing.B) {
+	for _, namespaces := range []int{1, 12} {
+		b.Run(fmt.Sprint(namespaces), func(b *testing.B) {
+			var request ResponsesRequest
+			var chat api.ChatResponse
+			for i := range namespaces {
+				ns := ResponsesTool{Type: "namespace", Name: fmt.Sprintf("mcp__workspace__service_%02d", i)}
+				for j := range 8 {
+					ns.Tools = append(ns.Tools, ResponsesTool{Type: "function", Name: fmt.Sprintf("_lookup_item_%02d", j)})
+				}
+				request.Tools = append(request.Tools, ns)
+			}
+			for _, i := range []int{0, namespaces / 2, namespaces - 1} {
+				tool := request.Tools[i]
+				chat.Message.ToolCalls = append(chat.Message.ToolCalls, api.ToolCall{
+					ID: fmt.Sprint(i), Function: api.ToolCallFunction{Name: tool.Name + tool.Tools[7].Name},
+				})
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				response := ToResponse("model", "response", "item", chat, request)
+				if response.Output[2].Namespace != request.Tools[namespaces-1].Name {
+					b.Fatal("lost namespace")
+				}
+			}
+		})
+	}
+}

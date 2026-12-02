@@ -1,0 +1,108 @@
+package llm
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/ollama/ollama/api"
+)
+
+func TestNativeChatRequestWire(t *testing.T) {
+	runner := &llamaServerRunner{}
+	zero, disabled := 0, false
+	opts := api.Options{BackendSampling: &disabled, SpeculativeAdaptive: &disabled, ReasoningBudget: &zero,
+		NumKeep: 3, Seed: -1, NumPredict: 9, TopK: 8, TopP: .7, MinP: .2, TypicalP: .8, RepeatLastN: 4,
+		Temperature: .5, RepeatPenalty: 1.2, PresencePenalty: -.5, FrequencyPenalty: .1, Stop: []string{}}
+	// Prepared chat reuses the exact serialized body. These reference requests
+	// preserve the previous encoder's field order, omissions, and escaping.
+	const empty = `{
+		"cache_prompt":true,"frequency_penalty":0,"messages":[],"min_p":0,"n_keep":0,"n_predict":0,
+		"presence_penalty":0,"repeat_last_n":0,"repeat_penalty":0,"return_progress":false,
+		"seed":0,"stop":null,"stream":false,"temperature":0,"top_k":0,"top_p":0,"typical_p":0
+	}`
+	const options = `{
+		"backend_sampling":false,"cache_prompt":true,
+		"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"high"},
+		"frequency_penalty":0.1,"logprobs":true,"messages":[{"content":[
+			{"text":"<&","type":"text"},
+			{"image_url":{"url":"data:image/jpeg;base64,AQID"},"type":"image_url"},
+			{"input_audio":{"data":"SUQzeA==","format":"mp3"},"type":"input_audio"}
+		],"role":"user"}],
+		"min_p":0.2,"n_keep":3,"n_predict":9,"presence_penalty":-0.5,
+		"reasoning_budget_tokens":0,"repeat_last_n":4,"repeat_penalty":1.2,
+		"response_format":{"json_schema":{"name":"schema","schema":{"type":"string"}},"type":"json_schema"},
+		"return_progress":true,"seed":-1,"speculative_adaptive":false,"stop":[],"stream":true,
+		"temperature":0.5,"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"","properties":null}}}],
+		"top_k":8,"top_logprobs":1,"top_p":0.7,"typical_p":0.8
+	}`
+	for _, tc := range []struct {
+		name   string
+		req    ChatRequest
+		stream bool
+		want   string
+	}{
+		{"empty", ChatRequest{Options: &api.Options{}}, false, empty},
+		{"options", ChatRequest{Options: &opts, Think: &api.ThinkValue{Value: "high"}, Logprobs: true,
+			Messages: []api.Message{{Role: "user", Content: "<&", Images: []api.ImageData{{1, 2, 3}, []byte("ID3x")}}},
+			Tools:    api.Tools{{Type: "function", Function: api.ToolFunction{Name: "read"}}},
+			Format:   json.RawMessage(`{"type":"string"}`)}, true, options},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := runner.llamaServerChatRequest(tc.req, tc.stream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := encodeLlamaServerChatRequest(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want bytes.Buffer
+			if err := json.Compact(&want, []byte(tc.want)); err != nil {
+				t.Fatal(err)
+			}
+			want.WriteByte('\n')
+			if !bytes.Equal(wire.Bytes(), want.Bytes()) {
+				t.Fatalf("native request changed:\ngot  %s\nwant %s", wire, &want)
+			}
+		})
+	}
+}
+
+func BenchmarkNativeChatRequestWire(b *testing.B) {
+	runner := &llamaServerRunner{}
+	image := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{0x7f}, 256<<10)...)
+	audio := make([]api.ImageData, 16)
+	for i := range audio {
+		audio[i] = append([]byte("ID3"), bytes.Repeat([]byte("a"), 256)...)
+	}
+	for _, tc := range []struct {
+		name   string
+		count  int
+		images []api.ImageData
+	}{
+		{"one-message", 1, nil},
+		{"1024-messages", 1024, nil},
+		{"image-256KiB", 1, []api.ImageData{image}},
+		{"audio-16-parts", 1, audio},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req := ChatRequest{Messages: make([]api.Message, tc.count)}
+			for i := range req.Messages {
+				req.Messages[i] = api.Message{Role: "user", Content: strings.Repeat("a", 32), Images: tc.images}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				data, err := runner.llamaServerChatRequest(req, true)
+				if err != nil {
+					b.Fatal(err)
+				}
+				wire, err := encodeLlamaServerChatRequest(data)
+				if err != nil || wire.Len() == 0 {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

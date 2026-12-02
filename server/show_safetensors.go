@@ -14,7 +14,6 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx/quant"
-	"github.com/ollama/ollama/types/model"
 )
 
 func canonicalQuantType(quantType string) string {
@@ -42,39 +41,29 @@ type modelConfig struct {
 	} `json:"text_config"`
 }
 
-// getSafetensorsLLMInfoForRunner extracts model information from the safetensors
-// LLM manifest selected for runner. It reads the config.json layer and returns a
-// map compatible with GGML's KV format.
-func getSafetensorsLLMInfoForRunner(name model.Name, runner string) (map[string]any, error) {
-	mf, err := manifest.ParseNamedManifestForRunner(name, runner)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load manifest: %w", err)
-	}
-
+// readSafetensorsModelInfo uses the already selected manifest. Tensor headers are
+// shared by the parameter count, optional dtype fallback, and verbose response.
+func readSafetensorsModelInfo(mf *manifest.Manifest, verbose, inferDtype bool) (map[string]any, []api.Tensor, string) {
+	data, err := mf.ReadConfig("config.json")
 	var config modelConfig
-	if err := mf.ReadConfigJSON("config.json", &config); err != nil {
-		return nil, fmt.Errorf("failed to read config.json: %w", err)
+	hasConfig := err == nil && json.Unmarshal(data, &config) == nil
+	if !hasConfig && !verbose && !inferDtype {
+		return nil, nil, ""
 	}
-
-	// Calculate total tensor bytes from manifest layers
-	var totalBytes int64
-	var tensorCount int64
-	for _, layer := range mf.Layers {
-		if layer.MediaType == manifest.MediaTypeImageTensor {
-			totalBytes += layer.Size
-			tensorCount++
+	stats := scanSafetensorsLayers(mf, verbose, !hasConfig && !verbose)
+	var info map[string]any
+	if hasConfig {
+		info = buildModelInfo(config, stats.totalBytes, stats.layerCount)
+		if stats.parameters > 0 {
+			info["general.parameter_count"] = stats.parameters
 		}
 	}
-
-	info := buildModelInfo(config, totalBytes, tensorCount)
-
-	// For quantized models, byte-based estimation can significantly undercount
-	// parameters. Prefer exact counting from tensor shapes in safetensors headers.
-	if paramCount, err := getParameterCountFromManifest(mf); err == nil && paramCount > 0 {
-		info["general.parameter_count"] = paramCount
+	dtype := stats.targetQuant
+	if inferDtype && dtype == "" {
+		// Dtype fields can still be valid if unrelated model fields are malformed.
+		dtype = safetensorsConfigDtype(data)
 	}
-
-	return info, nil
+	return info, stats.tensors, dtype
 }
 
 // buildModelInfo constructs the model info map from config and tensor stats.
@@ -171,193 +160,106 @@ func buildModelInfo(config modelConfig, totalTensorBytes, tensorCount int64) map
 	return info
 }
 
-// getParameterCountFromManifest counts model parameters from tensor shapes.
-// This accounts for quantized tensors by using unpacked shapes from
-// getTensorInfoFromManifest.
-func getParameterCountFromManifest(mf *manifest.Manifest) (int64, error) {
-	tensors, err := getTensorInfoFromManifest(mf)
-	if err != nil {
-		return 0, err
-	}
-
-	var total int64
-	for _, tensor := range tensors {
-		if len(tensor.Shape) == 0 {
-			continue
-		}
-
-		elements := int64(1)
-		for _, dim := range tensor.Shape {
-			if dim == 0 {
-				elements = 0
-				break
-			}
-
-			if dim > uint64(math.MaxInt64) {
-				return 0, fmt.Errorf("tensor %s dimension too large: %d", tensor.Name, dim)
-			}
-
-			d := int64(dim)
-			if elements > math.MaxInt64/d {
-				return 0, fmt.Errorf("tensor %s element count overflow", tensor.Name)
-			}
-			elements *= d
-		}
-
-		if elements == 0 {
-			continue
-		}
-		if total > math.MaxInt64-elements {
-			return 0, fmt.Errorf("total parameter count overflow")
-		}
-		total += elements
-	}
-
-	return total, nil
+type safetensorsStats struct {
+	totalBytes, layerCount int64
+	parameters             int64 // -1 on overflow; retain the byte-based estimate
+	targetQuant            string
+	tensors                []api.Tensor
 }
 
-// getSafetensorsTensorInfoForRunner extracts tensor information from the safetensors
-// model layers selected for runner. Each tensor is stored as a minimal safetensors
-// file with an 88-byte header containing metadata.
-func getSafetensorsTensorInfoForRunner(name model.Name, runner string) ([]api.Tensor, error) {
-	mf, err := manifest.ParseNamedManifestForRunner(name, runner)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load manifest: %w", err)
+func tensorElements(shape []int64) int64 {
+	if len(shape) == 0 {
+		return 0
 	}
-
-	return getTensorInfoFromManifest(mf)
+	elements := int64(1)
+	for _, dim := range shape {
+		if dim == 0 {
+			return 0
+		}
+		if dim < 0 || elements > math.MaxInt64/dim {
+			return -1
+		}
+		elements *= dim
+	}
+	return elements
 }
 
-// getTensorInfoFromManifest extracts tensor info from a manifest.
-// This is separated for testability.
-// For quantized tensors, reads quant_type from blob __metadata__.
-// For packed blobs (multiple tensors per blob), enumerates all tensors in the blob.
-func getTensorInfoFromManifest(mf *manifest.Manifest) ([]api.Tensor, error) {
-	var tensors []api.Tensor
-
+// scanSafetensorsLayers retains a sorted inventory only for verbose responses.
+// A dtype-only lookup can skip draft blobs; full parameter counts include them.
+func scanSafetensorsLayers(mf *manifest.Manifest, verbose, targetOnly bool) safetensorsStats {
+	var stats safetensorsStats
 	for _, layer := range mf.Layers {
 		if layer.MediaType != manifest.MediaTypeImageTensor {
 			continue
 		}
+		stats.totalBytes += layer.Size
+		stats.layerCount++
+		draft := strings.HasPrefix(layer.Name, "draft.")
+		if targetOnly && draft {
+			continue
+		}
 
-		// Read all tensor entries from the safetensors header
-		blobPath, err := manifest.BlobsPath(layer.Digest)
+		path, err := manifest.BlobsPath(layer.Digest)
 		if err != nil {
 			continue
 		}
-
-		f, err := os.Open(blobPath)
-		if err != nil {
-			continue
-		}
-
-		allInfos, err := parseSafetensorsAllHeaders(f)
-		f.Close()
-		if err != nil {
-			continue
-		}
-
-		// Determine if this is a packed blob (multiple main tensors)
-		isPacked := len(allInfos) > 1
-
-		for _, info := range allInfos {
-			tensorName := layer.Name
-			if isPacked {
-				// For packed blobs, use the tensor name from the header
-				tensorName = info.Name
-			}
-
-			if info.QuantType != "" {
-				quantType := canonicalQuantType(info.QuantType)
-
-				shape := make([]uint64, len(info.Shape))
-				for i, s := range info.Shape {
-					shape[i] = uint64(s)
-				}
-
-				// Quantized weights are packed into U32 words; report the
-				// logical unpacked shape. PackFactor covers every quant type
-				// the engine produces (including mxfp4) from one table.
-				packFactor := int64(quant.PackFactor(info.QuantType))
-				if packFactor > 0 && len(shape) >= 2 {
-					shape[len(shape)-1] = uint64(info.Shape[len(info.Shape)-1] * packFactor)
-				}
-
-				tensors = append(tensors, api.Tensor{
-					Name:  tensorName,
-					Type:  quantType,
-					Shape: shape,
-				})
-			} else {
-				shape := make([]uint64, len(info.Shape))
-				for i, s := range info.Shape {
-					shape[i] = uint64(s)
-				}
-
-				tensors = append(tensors, api.Tensor{
-					Name:  tensorName,
-					Type:  info.Dtype,
-					Shape: shape,
-				})
-			}
-		}
-	}
-
-	sort.Slice(tensors, func(i, j int) bool {
-		return tensors[i].Name < tensors[j].Name
-	})
-
-	return tensors, nil
-}
-
-// getSafetensorsDtypeForRunner returns the quantization type for the safetensors
-// manifest selected for runner. Reads tensor headers and reports the
-// lowest-precision quantized target weight type. Falls back to the target dtype
-// from config.json if no target quant metadata exists.
-func getSafetensorsDtypeForRunner(name model.Name, runner string) (string, error) {
-	mf, err := manifest.ParseNamedManifestForRunner(name, runner)
-	if err != nil {
-		return "", fmt.Errorf("failed to load manifest: %w", err)
-	}
-
-	var bestQuantType string
-	var bestPrecision int
-
-	for _, layer := range mf.Layers {
-		if layer.MediaType != manifest.MediaTypeImageTensor || strings.HasPrefix(layer.Name, "draft.") {
-			continue
-		}
-		blobPath, err := manifest.BlobsPath(layer.Digest)
-		if err != nil {
-			continue
-		}
-		f, err := os.Open(blobPath)
+		f, err := os.Open(path)
 		if err != nil {
 			continue
 		}
 		infos, err := parseSafetensorsAllHeaders(f)
-		_ = f.Close()
+		f.Close()
 		if err != nil {
 			continue
 		}
 		for _, info := range infos {
 			quantType := canonicalQuantType(info.QuantType)
-			if quantType == "" {
+			if !draft && quantType != "" {
+				bits, best := quant.Bits(quantType), quant.Bits(stats.targetQuant)
+				if stats.targetQuant == "" || (bits > 0 && (best == 0 || bits < best)) {
+					stats.targetQuant = quantType
+				}
+			}
+			if targetOnly {
 				continue
 			}
-			precision := quantTypePrecision(quantType)
-			if bestQuantType == "" || (precision > 0 && (bestPrecision == 0 || precision < bestPrecision)) {
-				bestQuantType = quantType
-				bestPrecision = precision
+			// Count the logical shape, expanding the packed U32 column.
+			pack := int64(quant.PackFactor(info.QuantType))
+			if info.QuantType != "" && pack > 0 && len(info.Shape) >= 2 {
+				info.Shape[len(info.Shape)-1] *= pack
+			}
+			if stats.parameters >= 0 {
+				n := tensorElements(info.Shape)
+				if n < 0 || stats.parameters > math.MaxInt64-n {
+					stats.parameters = -1
+				} else {
+					stats.parameters += n
+				}
+			}
+			if verbose {
+				shape := make([]uint64, len(info.Shape))
+				for i, dim := range info.Shape {
+					shape[i] = uint64(dim)
+				}
+				name := layer.Name
+				if len(infos) > 1 {
+					name = info.Name
+				}
+				tensorType := info.Dtype
+				if info.QuantType != "" {
+					tensorType = quantType
+				}
+				stats.tensors = append(stats.tensors, api.Tensor{Name: name, Type: tensorType, Shape: shape})
 			}
 		}
 	}
-
-	if bestQuantType != "" {
-		return bestQuantType, nil
+	if verbose {
+		sort.Slice(stats.tensors, func(i, j int) bool { return stats.tensors[i].Name < stats.tensors[j].Name })
 	}
+	return stats
+}
 
-	// Not quantized - return the target dtype from config.json.
+func safetensorsConfigDtype(data []byte) string {
 	var cfg struct {
 		TorchDtype string `json:"torch_dtype"`
 		Dtype      string `json:"dtype"`
@@ -366,15 +268,10 @@ func getSafetensorsDtypeForRunner(name model.Name, runner string) (string, error
 			Dtype      string `json:"dtype"`
 		} `json:"text_config"`
 	}
-	if err := mf.ReadConfigJSON("config.json", &cfg); err != nil {
-		return "", fmt.Errorf("failed to read config.json: %w", err)
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return ""
 	}
-
-	return cmp.Or(cfg.TorchDtype, cfg.Dtype, cfg.TextConfig.TorchDtype, cfg.TextConfig.Dtype), nil
-}
-
-func quantTypePrecision(quantType string) int {
-	return quant.Bits(quantType)
+	return cmp.Or(cfg.TorchDtype, cfg.Dtype, cfg.TextConfig.TorchDtype, cfg.TextConfig.Dtype)
 }
 
 // safetensorsTensorInfo holds metadata about a tensor from a safetensors header
@@ -422,12 +319,6 @@ func parseSafetensorsAllHeaders(r io.Reader) ([]safetensorsTensorInfo, error) {
 		}
 	}
 
-	// Build a set of all keys for checking .scale/.bias presence
-	headerKeys := make(map[string]bool, len(header))
-	for k := range header {
-		headerKeys[k] = true
-	}
-
 	// Collect all main tensor entries (sorted for deterministic output)
 	var mainNames []string
 	for name := range header {
@@ -438,7 +329,7 @@ func parseSafetensorsAllHeaders(r io.Reader) ([]safetensorsTensorInfo, error) {
 	}
 	sort.Strings(mainNames)
 
-	var results []safetensorsTensorInfo
+	results := make([]safetensorsTensorInfo, 0, len(mainNames))
 	for _, name := range mainNames {
 		var info safetensorsTensorInfo
 		if err := json.Unmarshal(header[name], &info); err != nil {
@@ -450,9 +341,9 @@ func parseSafetensorsAllHeaders(r io.Reader) ([]safetensorsTensorInfo, error) {
 			// Use global metadata
 			info.QuantType = globalQuantType
 			info.GroupSize = globalGroupSize
-		} else if headerKeys[name+".scale"] {
+		} else if scale, ok := header[name+".scale"]; ok {
 			// No global metadata, but has .scale - infer quant type from shape
-			info.QuantType = inferQuantType(header, name)
+			info.QuantType = inferQuantType(info.Shape, scale)
 		}
 
 		results = append(results, info)
@@ -474,20 +365,12 @@ func isSafetensorsCompanionTensor(name string) bool {
 
 // inferQuantType infers the quantization type for a tensor from its shape and scale shape.
 // Returns "int4", "int8", etc. or "" if not quantized.
-func inferQuantType(header map[string]json.RawMessage, name string) string {
-	// Parse the main tensor shape
-	var mainInfo struct {
-		Shape []int64 `json:"shape"`
-	}
-	if json.Unmarshal(header[name], &mainInfo) != nil || len(mainInfo.Shape) < 2 {
+func inferQuantType(shape []int64, scaleRaw json.RawMessage) string {
+	if len(shape) < 2 {
 		return ""
 	}
 
 	// Parse scale shape to determine group size
-	scaleRaw, ok := header[name+".scale"]
-	if !ok {
-		return ""
-	}
 	var scaleInfo struct {
 		Shape []int64 `json:"shape"`
 	}
@@ -499,7 +382,7 @@ func inferQuantType(header map[string]json.RawMessage, name string) string {
 	// Main dtype is U32, so we need to figure out the pack factor
 	// For int4: pack=8, group=32. scale_cols = original_cols / 32 = main_cols * 8 / 32 = main_cols / 4
 	// For int8: pack=4, group=64. scale_cols = original_cols / 64 = main_cols * 4 / 64 = main_cols / 16
-	mainCols := mainInfo.Shape[len(mainInfo.Shape)-1]
+	mainCols := shape[len(shape)-1]
 	scaleCols := scaleInfo.Shape[len(scaleInfo.Shape)-1]
 	if scaleCols == 0 {
 		return ""
