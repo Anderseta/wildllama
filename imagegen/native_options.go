@@ -7,7 +7,7 @@ func allowMiniMaxSegmentation(p Profile, mode imageMemoryMode) bool {
 	if mode != imageGPUResident || !p.StageComponents || !p.OffloadToCPU {
 		return false
 	}
-	adapter := detectImageReferenceAdapter(p.DiffusionModel)
+	adapter := p.referenceAdapter()
 	return adapter != nil && adapter.family == "minimax-h3-image"
 }
 

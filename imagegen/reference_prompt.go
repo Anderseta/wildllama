@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/fs/safetensors"
@@ -34,12 +35,11 @@ var imageReferenceAdapters = []imageReferenceAdapter{
 
 // Keep the canonical form in the request and history. Only adapt the text
 // passed to a known model that needs a different spelling.
-func runnerReferencePrompts(modelPath string, r Request) (string, string) {
-	count := len(r.ReferenceImages)
-	if count == 0 || (!imageReferenceTag.MatchString(r.Prompt) && !imageReferenceTag.MatchString(r.NegativePrompt)) {
-		return r.Prompt, r.NegativePrompt
+func (p Profile) runnerReferencePrompts(count int, positive, negative string) (string, string) {
+	if count == 0 || (!imageReferenceTag.MatchString(positive) && !imageReferenceTag.MatchString(negative)) {
+		return positive, negative
 	}
-	return formatReferencePrompts(imageReferenceFormat(modelPath), count, r.Prompt, r.NegativePrompt)
+	return formatReferencePrompts(p.imageReferenceFormat(), count, positive, negative)
 }
 
 func formatReferencePrompts(format string, count int, positive, negative string) (string, string) {
@@ -57,19 +57,40 @@ func formatReferencePrompts(format string, count int, positive, negative string)
 		imageReferenceTag.ReplaceAllStringFunc(negative, replace)
 }
 
-// Read model headers only, never weight payloads.
-func imageReferenceFormat(path string) string {
-	if adapter := detectImageReferenceAdapter(path); adapter != nil {
+// An edit can need the same model header for its prompt, series and allocator.
+// Drop the lookup at the end of the run so model replacements take effect.
+func (p Profile) withReferenceProbe() Profile {
+	path := p.DiffusionModel
+	p.lookupReferenceAdapter = sync.OnceValue(func() *imageReferenceAdapter {
+		return detectImageReferenceAdapter(path)
+	})
+	return p
+}
+
+func (p Profile) referenceAdapter() *imageReferenceAdapter {
+	if p.lookupReferenceAdapter != nil {
+		return p.lookupReferenceAdapter()
+	}
+	return detectImageReferenceAdapter(p.DiffusionModel)
+}
+
+func (p Profile) imageReferenceFormat() string {
+	if adapter := p.referenceAdapter(); adapter != nil {
 		return adapter.format
 	}
 	return ""
 }
 
+// Read model headers only, never weight payloads.
 func detectImageReferenceAdapter(path string) *imageReferenceAdapter {
 	names := make(map[string]bool)
-	observe := func(name string) {
-		name = strings.TrimPrefix(strings.TrimPrefix(name, "model."), "diffusion_model.")
-		names[name] = true
+	for _, adapter := range imageReferenceAdapters {
+		for _, name := range adapter.required {
+			names[name] = false
+		}
+		for _, name := range adapter.excluded {
+			names[name] = false
+		}
 	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".gguf":
@@ -78,7 +99,10 @@ func detectImageReferenceAdapter(path string) *imageReferenceAdapter {
 			return nil
 		}
 		for name := range metadata.TensorTypes() {
-			observe(name)
+			name = strings.TrimPrefix(strings.TrimPrefix(name, "model."), "diffusion_model.")
+			if _, relevant := names[name]; relevant {
+				names[name] = true
+			}
 		}
 	case ".safetensors":
 		tensors, err := safetensors.OpenForExtraction(path)
@@ -86,8 +110,15 @@ func detectImageReferenceAdapter(path string) *imageReferenceAdapter {
 			return nil
 		}
 		defer tensors.Close()
-		for _, name := range tensors.ListTensors() {
-			observe(name)
+		// The extractor already indexed the names. Probe just the recognized
+		// spellings instead of sorting and copying the full tensor list.
+		for name := range names {
+			for _, prefix := range [...]string{"", "model.", "diffusion_model.", "model.diffusion_model."} {
+				if tensors.HasTensor(prefix + name) {
+					names[name] = true
+					break
+				}
+			}
 		}
 	}
 adapters:

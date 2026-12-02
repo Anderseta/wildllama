@@ -1,0 +1,88 @@
+package renderers
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/ollama/ollama/api"
+)
+
+func TestQwenLargeHistoryPreservesContentOrder(t *testing.T) {
+	history := func(expand func(string) string) []api.Message {
+		return []api.Message{
+			{Role: "system", Content: expand("@system@")},
+			{Role: "user", Content: expand("@user@")},
+			{Role: "assistant", Content: expand("@answer@"), Thinking: expand("@thought@"), ToolCalls: []api.ToolCall{
+				{Function: api.ToolCallFunction{Name: "read", Arguments: testArgsOrdered([]orderedArg{{Key: "path", Value: expand("@arg@")}})}},
+			}},
+			{Role: "tool", Content: expand("@tool@")},
+			{Role: "tool", Content: expand("@tool@")},
+			{Role: "assistant", Content: expand("@prefill@")},
+		}
+	}
+	short := history(func(s string) string { return s })
+	large := history(func(s string) string { return strings.Repeat(s, 300) })
+	for _, r := range []Renderer{&Qwen35Renderer{isThinking: true}, newQwen38Renderer(), &Qwen3CoderRenderer{}} {
+		reference, err := r.Render(short, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, marker := range []string{"@system@", "@user@", "@answer@", "@thought@", "@arg@", "@tool@", "@prefill@"} {
+			reference = strings.ReplaceAll(reference, marker, strings.Repeat(marker, 300))
+		}
+		got, err := r.Render(large, nil, nil)
+		if err != nil || got != reference {
+			t.Fatalf("%T changed large prompt content or delimiters (error %v)", r, err)
+		}
+	}
+}
+
+func TestQwen3CoderIgnoresSystemTurnsInToolGroupsAndPrefill(t *testing.T) {
+	r := &Qwen3CoderRenderer{}
+	turns := []api.Message{
+		{Role: "user", Content: "question"},
+		{Role: "tool", Content: "first"},
+		{Role: "tool", Content: "second"},
+		{Role: "assistant", Content: "prefix"},
+	}
+	instruction := api.Message{Role: "system", Content: "chosen"}
+	want, err := r.Render(append([]api.Message{instruction}, turns...), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := []api.Message{{Role: "system"}, turns[0], instruction, turns[1], {Role: "system", Content: "ignored"}, turns[2], turns[3], {Role: "system"}}
+	got, err := r.Render(mixed, nil, nil)
+	if err != nil || got != want {
+		t.Fatalf("interleaved system turns: %v\nwant %q\ngot  %q", err, want, got)
+	}
+}
+
+func BenchmarkQwenHistory(b *testing.B) {
+	transcript := []api.Message{{Role: "system", Content: "Answer in Portuguese."}}
+	toolOutput := strings.Repeat("resultado da ferramenta\n", 512)
+	for range 16 {
+		transcript = append(transcript,
+			api.Message{Role: "user", Content: "Examine o arquivo."},
+			api.Message{Role: "tool", Content: toolOutput},
+			api.Message{Role: "assistant", Content: "Pronto."},
+		)
+	}
+	for _, model := range []struct {
+		name     string
+		renderer Renderer
+	}{{"Qwen35", &Qwen35Renderer{}}, {"Qwen38", newQwen38Renderer()}, {"Coder", &Qwen3CoderRenderer{}}} {
+		for _, history := range []struct {
+			name     string
+			messages []api.Message
+		}{{"Short", transcript[:2]}, {"ToolHistory", transcript}} {
+			b.Run(model.name+"/"+history.name, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := model.renderer.Render(history.messages, nil, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}

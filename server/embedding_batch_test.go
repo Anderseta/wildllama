@@ -205,3 +205,41 @@ func TestFinalizeEmbeddingPreservesNormalization(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFinalizeEmbeddingPrefixStorageAndBits(t *testing.T) {
+	for _, scale := range []float32{0, 1e-30, 1, 1e19} {
+		input := make([]float32, 1024)
+		for i := range input {
+			input[i] = float32(i%39-17) * scale
+		}
+		for _, width := range []int{1, 17, 128, 512, 513, 1023, 1024} {
+			full, err := normalize(slices.Clone(input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := full
+			if width < len(input) {
+				want, err = normalize(full[:width])
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			source := slices.Clone(input)
+			got, err := finalizeEmbedding(source, width, nil)
+			if err != nil || len(got) != width {
+				t.Fatalf("width %d: length %d, err %v", width, len(got), err)
+			}
+			for i := range want {
+				if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+					t.Fatalf("scale %g, width %d: element %d differs", scale, width, i)
+				}
+			}
+			if (&got[0] != &source[0]) != (width <= len(input)/2) {
+				t.Fatalf("unexpected storage for width %d", width)
+			}
+			if width < len(input) && cap(got) != width {
+				t.Fatalf("prefix of width %d exposed capacity %d", width, cap(got))
+			}
+		}
+	}
+}

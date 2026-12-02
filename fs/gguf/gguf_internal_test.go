@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -185,6 +186,56 @@ func TestReadStringRejectsOversizedLength(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "string") {
 		t.Fatalf("readString error = %q, want string length error", err)
+	}
+}
+
+func TestNumericArrayShortReadConsumesAvailableBytes(t *testing.T) {
+	const count = 4100
+	for _, readerSize := range []int{32, 32 << 10} {
+		for _, length := range []int{0, 1, 4096*4 - 1, 4096 * 4, count*4 - 1} {
+			data := make([]byte, length)
+			f := testFile(data)
+			f.maxArraySize = -1
+			f.reader = newBufferedReader(bytes.NewReader(data), readerSize)
+			_, err := readArrayData[float32](f, count)
+			want := io.ErrUnexpectedEOF
+			if length == 0 || length == 4096*4 {
+				want = io.EOF
+			}
+			if !errors.Is(err, want) || f.reader.offset != int64(length) {
+				t.Fatalf("buffer %d, length %d: err=%v, offset=%d", readerSize, length, err, f.reader.offset)
+			}
+		}
+	}
+}
+
+func TestNumericFileMetadataPreservesFloatBits(t *testing.T) {
+	const count = 16385
+	patterns := [...]uint32{0, 0x80000000, 1, 0x3f000000, 0x7fc00123, 0xff800000}
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		// Start unaligned and cross chunk and buffer boundaries.
+		data := make([]byte, 3+4*count)
+		for i := range count {
+			order.PutUint32(data[3+4*i:], patterns[i%len(patterns)])
+		}
+		file, err := os.Open(writeTempFile(t, data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { file.Close() })
+		f := &File{file: file, reader: newBufferedReader(file, 32<<10), byteOrder: order, maxArraySize: -1}
+		if err := f.reader.discard(3); err != nil {
+			t.Fatal(err)
+		}
+		values, err := readArrayData[float32](f, count)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, value := range values.([]float32) {
+			if math.Float32bits(value) != patterns[i%len(patterns)] {
+				t.Fatalf("element %d lost its wire representation", i)
+			}
+		}
 	}
 }
 

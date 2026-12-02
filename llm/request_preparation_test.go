@@ -36,8 +36,7 @@ func TestNativeCancelledRequestSkipsSerialization(t *testing.T) {
 			var err error
 			switch route {
 			case "batch":
-				var output any
-				err = runner.batchJSON(ctx, "/tokenize", &spy, &output)
+				err = runner.batchJSON(ctx, "/tokenize", &spy, nil)
 			case "tokenize":
 				_, err = runner.tokenize(ctx, &spy, false)
 			case "template":

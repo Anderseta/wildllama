@@ -22,7 +22,7 @@ func (s *llamaServerRunner) EmbeddingBatchLimits() (int, int) {
 	return min(s.launch.numParallel, 32), physical
 }
 
-func (s *llamaServerRunner) batchJSON(ctx context.Context, route string, input, output any) error {
+func (s *llamaServerRunner) batchJSON(ctx context.Context, route string, input any, decode func(*http.Response) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -48,20 +48,45 @@ func (s *llamaServerRunner) batchJSON(ctx context.Context, route string, input, 
 		status, message := normalizeEmbeddingError(response.StatusCode, body)
 		return api.StatusError{StatusCode: status, ErrorMessage: message}
 	}
-	return json.NewDecoder(response.Body).Decode(output)
+	return decode(response)
 }
 
 func (s *llamaServerRunner) TokenizeBatch(ctx context.Context, inputs []string) ([][]int, error) {
 	if len(inputs) == 0 || len(inputs) > 64 {
 		return nil, fmt.Errorf("tokenization batch must contain 1 to 64 strings")
 	}
+	var result [][]int
+	err := s.batchJSON(ctx, "/tokenize", struct {
+		Contents []string `json:"contents"`
+	}{inputs}, func(r *http.Response) error {
+		var err error
+		result, err = decodeBatchTokenIDs(r, len(inputs))
+		return err
+	})
+	return result, err
+}
+
+func decodeBatchTokenIDs(r *http.Response, count int) ([][]int, error) {
+	var reader io.Reader = r.Body
+	// Native replies have a compact envelope and a known length. For large
+	// batches, read once and parse each row with the single-request decoder.
+	if r.ContentLength >= 4096 {
+		body, err := readNativeReply(reader, r.ContentLength)
+		if err != nil {
+			return nil, err
+		}
+		if rows, ok := compactTokenBatch(body, count); ok {
+			return rows, nil
+		}
+		reader = bytes.NewReader(body)
+	}
 	var response struct {
 		Tokens []nativeTokenIDs `json:"tokens_batch"`
 	}
-	if err := s.batchJSON(ctx, "/tokenize", map[string]any{"contents": inputs}, &response); err != nil {
+	if err := json.NewDecoder(reader).Decode(&response); err != nil {
 		return nil, err
 	}
-	if len(response.Tokens) != len(inputs) {
+	if len(response.Tokens) != count {
 		return nil, fmt.Errorf("invalid tokenization batch length")
 	}
 	result := make([][]int, len(response.Tokens))
@@ -69,6 +94,35 @@ func (s *llamaServerRunner) TokenizeBatch(ctx context.Context, inputs []string) 
 		result[i] = tokens
 	}
 	return result, nil
+}
+
+func compactTokenBatch(data []byte, count int) ([][]int, bool) {
+	const prefix = `{"tokens_batch":[`
+	rows, ok := bytes.CutPrefix(data, []byte(prefix))
+	if !ok {
+		return nil, false
+	}
+	result := make([][]int, count)
+	for i := range result {
+		if i != 0 {
+			rows, ok = bytes.CutPrefix(rows, []byte(","))
+			if !ok {
+				return nil, false
+			}
+		}
+		end := bytes.IndexByte(rows, ']')
+		if end < 0 {
+			return nil, false
+		}
+		row := rows[:end+1]
+		if bytes.Equal(row, []byte("[]")) {
+			result[i] = []int{}
+		} else if result[i], ok = compactTokenIDs(row); !ok {
+			return nil, false
+		}
+		rows = rows[end+1:]
+	}
+	return result, bytes.Equal(rows, []byte("]}"))
 }
 
 func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string) ([][]float32, int, error) {
@@ -94,7 +148,9 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 			Tokens int `json:"prompt_tokens"`
 		} `json:"usage"`
 	}
-	if err := s.batchJSON(ctx, "/v1/embeddings", request, &response); err != nil {
+	if err := s.batchJSON(ctx, "/v1/embeddings", request, func(r *http.Response) error {
+		return json.NewDecoder(r.Body).Decode(&response)
+	}); err != nil {
 		return nil, 0, err
 	}
 	if len(response.Data) != len(inputs) {

@@ -316,28 +316,52 @@ func readArrayData[T any](f *File, n uint64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var value T
+	width := binary.Size(value)
+	if width <= 0 || size > maxInt()/width {
+		return nil, fmt.Errorf("array byte size overflows")
+	}
 	if f.maxArraySize >= 0 && size > f.maxArraySize {
-		var value T
-		width := binary.Size(value)
-		if width <= 0 || size > maxInt()/width {
-			return nil, fmt.Errorf("array byte size overflows")
-		}
 		if err := f.reader.discard(size * width); err != nil {
 			return nil, err
 		}
 		return skippedArray{size: size}, nil
 	}
 
-	s := make([]T, 0, min(size, 4096))
-	// Grow only as the file supplies data. A short header can declare millions
-	// of elements, so reserving the whole array here would waste memory.
+	capacity := min(size, 4096)
+	if size > capacity && f.file != nil {
+		// Most numeric vocabulary tables fit in one MiB. Reserve that space
+		// only when the actual file can supply every declared element.
+		if info, err := f.file.Stat(); err == nil && int64(size*width) <= info.Size()-f.reader.offset {
+			capacity = min(size, (1<<20)/width)
+		}
+	}
+	s := make([]T, 0, capacity)
 	for len(s) < size {
 		start := len(s)
 		count := min(4096, size-start)
 		s = slices.Grow(s, count)[:start+count]
-		if err := binary.Read(f.reader, f.byteOrder, s[start:]); err != nil {
+		nbytes := count * width
+		if nbytes > f.reader.Size() {
+			if err := binary.Read(f.reader, f.byteOrder, s[start:]); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		// Decode directly from the shared input buffer. binary.Read allocates
+		// another byte slice for each chunk before converting its elements.
+		raw, err := f.reader.Peek(nbytes)
+		if err != nil {
+			_ = f.reader.discard(len(raw))
+			if err == io.EOF && len(raw) > 0 {
+				err = io.ErrUnexpectedEOF
+			}
 			return nil, err
 		}
+		if _, err := binary.Decode(raw, f.byteOrder, s[start:]); err != nil {
+			return nil, err
+		}
+		_ = f.reader.discard(nbytes)
 	}
 
 	return s, nil

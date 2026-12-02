@@ -421,6 +421,12 @@ func (f tensorFile) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
+// HasTensor reports whether the header contains a tensor with this exact name.
+func (te *TensorExtractor) HasTensor(name string) bool {
+	_, ok := te.header[name]
+	return ok
+}
+
 // ListTensors returns all tensor names in sorted order.
 func (te *TensorExtractor) ListTensors() []string {
 	names := make([]string, 0, len(te.header))

@@ -68,6 +68,9 @@ type Profile struct {
 	VAETiling      bool `json:"vae_tiling"`
 	VAEOnCPU       bool `json:"vae_on_cpu"`
 	EncoderOnCPU   bool `json:"encoder_on_cpu"`
+
+	// Shared only by copies belonging to one image run.
+	lookupReferenceAdapter func() *imageReferenceAdapter
 }
 
 // A missing margin in an old profile adopts the image-specific default. An

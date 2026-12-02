@@ -658,7 +658,10 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	prompt, negativePrompt := r.Prompt, r.NegativePrompt
 	if r.Video == nil {
-		prompt, negativePrompt = runnerReferencePrompts(p.DiffusionModel, r)
+		if r.Series != nil || len(r.ReferenceImages) > 0 && p.StageComponents && p.OffloadToCPU {
+			p = p.withReferenceProbe()
+		}
+		prompt, negativePrompt = p.runnerReferencePrompts(len(r.ReferenceImages), prompt, negativePrompt)
 	}
 	if err := os.WriteFile(filepath.Join(jobDir, "prompt.txt"), []byte(prompt+loraTags), 0600); err != nil {
 		return Result{}, err
@@ -703,7 +706,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			plan := *r.Series
 			plan.Prompts = append([]SeriesPrompt(nil), plan.Prompts...)
 			if count := len(r.ReferenceImages); count > 0 {
-				format := imageReferenceFormat(p.DiffusionModel)
+				format := p.imageReferenceFormat()
 				for i := range plan.Prompts {
 					item := &plan.Prompts[i]
 					item.Prompt, item.NegativePrompt = formatReferencePrompts(format, count, item.Prompt, item.NegativePrompt)

@@ -5,10 +5,12 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,6 +18,77 @@ import (
 	"github.com/ollama/ollama/api"
 	"golang.org/x/sync/semaphore"
 )
+
+type tokenBatchReply string
+
+func (reply tokenBatchReply) RoundTrip(r *http.Request) (*http.Response, error) {
+	r.Body.Close()
+	return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(reply)), Body: io.NopCloser(strings.NewReader(string(reply)))}, nil
+}
+
+func TestNativeTokenizeBatchLargeReplies(t *testing.T) {
+	row := "[" + strings.Repeat("1234,", 1024) + "9]"
+	for _, tc := range []struct {
+		name, body string
+		valid      bool
+	}{
+		{"compact", `{"tokens_batch":[` + row + `,[],[0,3]]}`, true},
+		{"other-fields", `{"other":1, "tokens_batch":[` + row + `,null,[ -2, 1500000000 ]]}`, true},
+		{"duplicate-key", `{"tokens_batch":[` + row + `,[],[0,3]],"tokens_batch":[[3],[2],[1]]}`, true},
+		{"missing-row", `{"tokens_batch":[` + row + `,[]]}`, false},
+		{"extra-row", `{"tokens_batch":[` + row + `,[],[],[]]}`, false},
+		{"invalid-int", `{"tokens_batch":[` + row + `,[],[001]]}`, false},
+		{"missing-comma", `{"tokens_batch":[` + row + `,[][]]}`, false},
+		{"invalid-tail", `{"tokens_batch":[` + row + `,[],[]]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(tc.body)}}
+			got, err := runner.TokenizeBatch(t.Context(), []string{"a", "", "c"})
+			if !tc.valid {
+				if err == nil {
+					t.Fatal("accepted invalid batch")
+				}
+				return
+			}
+			var want struct {
+				Tokens [][]int `json:"tokens_batch"`
+			}
+			if jsonErr := json.Unmarshal([]byte(tc.body), &want); jsonErr != nil {
+				t.Fatal(jsonErr)
+			}
+			if err != nil || !reflect.DeepEqual(want.Tokens, got) {
+				t.Fatalf("batch decoding differs from encoding/json: %v", err)
+			}
+		})
+	}
+}
+
+func BenchmarkNativeTokenizeBatchReply(b *testing.B) {
+	for _, shape := range []struct{ rows, tokens int }{{1, 16}, {16, 256}, {64, 1024}} {
+		inputs := make([]string, shape.rows)
+		rows := make([][]int, shape.rows)
+		for i := range rows {
+			rows[i] = make([]int, shape.tokens)
+			for j := range rows[i] {
+				rows[i][j] = (i*71 + j*173) % 151000
+			}
+		}
+		body, err := json.Marshal(map[string]any{"tokens_batch": rows})
+		if err != nil {
+			b.Fatal(err)
+		}
+		runner := llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(body)}}
+		b.Run(fmt.Sprintf("%dx%d", shape.rows, shape.tokens), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := runner.TokenizeBatch(b.Context(), inputs)
+				if err != nil || len(got) != shape.rows || len(got[0]) != shape.tokens {
+					b.Fatalf("invalid batch: %v", err)
+				}
+			}
+		})
+	}
+}
 
 func TestNativeEmbeddingBatchOrderAndTokenization(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

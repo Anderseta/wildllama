@@ -1413,26 +1413,40 @@ func writeModelResponse[T any](c *gin.Context, resp T) {
 	c.JSON(http.StatusOK, resp)
 }
 
-// Normalize at full width before truncation to preserve the runner's existing
-// float32 rounding and reject nonfinite values even outside the requested prefix.
 func finalizeEmbedding(vector []float32, dimensions int, trained []int) ([]float32, error) {
-	vector, err := normalize(vector)
+	width := len(vector)
+	prefix := width
+	if dimensions > 0 && dimensions < width {
+		prefix = dimensions
+	}
+	vector, err := normalizeEmbeddingPrefix(vector, prefix)
 	if err != nil || dimensions <= 0 {
 		return vector, err
 	}
-	if dimensions > len(vector) {
-		return nil, fmt.Errorf("dimensions %d exceeds embedding length %d", dimensions, len(vector))
+	if dimensions > width {
+		return nil, fmt.Errorf("dimensions %d exceeds embedding length %d", dimensions, width)
 	}
 	if len(trained) > 0 && !slices.Contains(trained, dimensions) {
 		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: fmt.Sprintf("dimensions %d not supported by this model; valid values are %v", dimensions, trained)}
 	}
-	if dimensions < len(vector) {
+	if dimensions < width {
+		// Give back a large suffix while the batch is being assembled and sent.
+		// Keep modest reductions in place to avoid a near-full-sized allocation.
+		if dimensions <= width/2 && width-dimensions >= 256 {
+			vector = slices.Clone(vector)
+		}
 		return normalize(vector[:dimensions:dimensions])
 	}
 	return vector, nil
 }
 
 func normalize(vec []float32) ([]float32, error) {
+	return normalizeEmbeddingPrefix(vec, len(vec))
+}
+
+// Measure the norm over the entire vector, including its discarded suffix.
+// Scale only the requested prefix, keeping both existing rounding steps.
+func normalizeEmbeddingPrefix(vec []float32, width int) ([]float32, error) {
 	var sum float32
 	for _, v := range vec {
 		sum += v * v
@@ -1455,6 +1469,7 @@ func normalize(vec []float32) ([]float32, error) {
 			wideSum += value * value
 		}
 		norm := 1.0 / max(math.Sqrt(wideSum), 1e-12)
+		vec = vec[:width]
 		for i, v := range vec {
 			vec[i] = float32(float64(v) * norm)
 		}
@@ -1462,6 +1477,7 @@ func normalize(vec []float32) ([]float32, error) {
 	}
 
 	norm := float32(1.0 / max(math.Sqrt(float64(sum)), 1e-12))
+	vec = vec[:width]
 	for i := range vec {
 		vec[i] *= norm
 	}

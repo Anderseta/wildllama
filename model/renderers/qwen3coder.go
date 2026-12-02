@@ -63,19 +63,14 @@ func renderAdditionalKeys(obj any, handledKeys map[string]bool) string {
 type Qwen3CoderRenderer struct{}
 
 func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ *api.ThinkValue) (string, error) {
-	var sb strings.Builder
+	var sb promptBuilder
 
-	// filter out system messages and choose the first (if any) to win
+	// The first nonempty system message supplies the system prompt.
 	var systemMessage string
-	var filteredMessages []api.Message
-	for _, message := range messages {
-		if message.Role != "system" {
-			filteredMessages = append(filteredMessages, message)
-			continue
-		}
-
-		if systemMessage == "" {
-			systemMessage = message.Content
+	for i := range messages {
+		if messages[i].Role == "system" && messages[i].Content != "" {
+			systemMessage = messages[i].Content
+			break
 		}
 	}
 
@@ -87,7 +82,7 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 			systemMessage = "You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks."
 		}
 
-		sb.WriteString(systemMessage)
+		sb.writeContent(systemMessage)
 
 		if len(tools) > 0 {
 			sb.WriteString("\n\n# Tools\n\nYou have access to the following functions:\n\n")
@@ -140,28 +135,42 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 		sb.WriteString(imEndTag + "\n")
 	}
 
-	for i, message := range filteredMessages {
-		lastMessage := i == len(filteredMessages)-1
+	previousTool := false
+	for i := 0; i < len(messages); {
+		message := &messages[i]
+		i++
+		if message.Role == "system" {
+			continue
+		}
+		// Look past system turns so tool grouping and assistant prefill use
+		// the next message that will actually appear in the prompt.
+		for i < len(messages) && messages[i].Role == "system" {
+			i++
+		}
+		lastMessage := i == len(messages)
 		prefill := lastMessage && message.Role == "assistant"
 		switch message.Role {
 		case "assistant":
 			if len(message.ToolCalls) > 0 {
 				sb.WriteString(imStartTag + "assistant\n")
 				if message.Content != "" {
-					sb.WriteString(message.Content + "\n")
+					sb.writeContent(message.Content)
+					sb.WriteByte('\n')
 				}
 				for _, toolCall := range message.ToolCalls {
 					sb.WriteString("\n<tool_call>\n<function=" + toolCall.Function.Name + ">")
 					for name, value := range toolCall.Function.Arguments.All() {
 						valueStr := formatToolCallArgument(value)
-						sb.WriteString("\n<parameter=" + name + ">\n" + valueStr + "\n</parameter>")
+						sb.WriteString("\n<parameter=" + name + ">\n")
+						sb.writeContent(valueStr)
+						sb.WriteString("\n</parameter>")
 					}
 					sb.WriteString("\n</function>\n</tool_call>")
 				}
 				sb.WriteString("<|im_end|>\n")
 			} else {
 				sb.WriteString(imStartTag + "assistant\n")
-				sb.WriteString(message.Content)
+				sb.writeContent(message.Content)
 				if !prefill {
 					sb.WriteString(imEndTag + "\n")
 				}
@@ -171,24 +180,25 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 			// have their own <tool_response> tags
 
 			// only start a new user block if this is the first tool response
-			if i == 0 || filteredMessages[i-1].Role != "tool" {
+			if !previousTool {
 				sb.WriteString(imStartTag + "user")
 			}
 
 			sb.WriteString("\n<tool_response>\n")
-			sb.WriteString(message.Content)
+			sb.writeContent(message.Content)
 			sb.WriteString("\n</tool_response>")
 
 			// close the user block only if this is the last tool response
-			if i == len(filteredMessages)-1 || filteredMessages[i+1].Role != "tool" {
+			if lastMessage || messages[i].Role != "tool" {
 				sb.WriteString(imEndTag + "\n")
 			}
 		default:
 			sb.WriteString(imStartTag + message.Role + "\n")
-			sb.WriteString(message.Content)
+			sb.writeContent(message.Content)
 			sb.WriteString(imEndTag + "\n")
 		}
 
+		previousTool = message.Role == "tool"
 		if lastMessage && !prefill {
 			sb.WriteString(imStartTag + "assistant\n")
 		}

@@ -63,7 +63,9 @@ func (memo *conditioningDigestMemo) fileIdentity(ctx context.Context, path strin
 		}
 	}
 	hash := sha256.New()
-	buffer := make([]byte, 1<<20)
+	// Small manifests and references need only their own size. Keep a
+	// nonempty read buffer for empty files and the final EOF check.
+	buffer := make([]byte, max(1, min(info.Size(), 1<<20)))
 	var copied int64
 	lastReport := time.Now()
 	if len(reports) > 0 && reports[0] != nil {
