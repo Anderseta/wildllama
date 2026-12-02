@@ -2188,6 +2188,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	var hasFinalResp bool
 	var progress llamaServerProgressEmitter
 	var lsResp llamaServerCompletionResponse
+	var events streamEventDecoder
 
 	for scanner.Scan() {
 		select {
@@ -2208,7 +2209,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			}
 
 			lsResp = llamaServerCompletionResponse{}
-			if err := json.Unmarshal(evt, &lsResp); err != nil {
+			if err := events.decode(evt, &lsResp); err != nil {
 				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
 			}
 			if lsResp.Error != nil {
@@ -2635,6 +2636,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	var generationProgress GenerationProgressEmitter
 	var lsResp llamaServerChatResponse
 	var firstChoice [1]llamaServerChatChoice
+	var events streamEventDecoder
 
 	for scanner.Scan() {
 		select {
@@ -2661,7 +2663,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			// within this request, clearing omitted fields before each decode.
 			firstChoice[0] = llamaServerChatChoice{}
 			lsResp = llamaServerChatResponse{Choices: firstChoice[:0]}
-			if err := json.Unmarshal(evt, &lsResp); err != nil {
+			if err := events.decode(evt, &lsResp); err != nil {
 				return fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
 			}
 			if lsResp.Error != nil {

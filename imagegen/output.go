@@ -1,6 +1,7 @@
 package imagegen
 
 import (
+	"bufio"
 	"compress/zlib"
 	"encoding/binary"
 	"errors"
@@ -11,8 +12,20 @@ import (
 	"os"
 )
 
+// A series publishes one output at a time and can reuse the inflate window
+// and scanline until its last image. A single output uses a fresh validator.
+type pngValidator struct {
+	input   bufio.Reader
+	inflate io.ReadCloser
+	row     []byte
+}
+
 // Always check the complete file. Compositing also needs decoded pixels.
 func readOutputPNG(path string, width, height int, needPixels bool) (image.Image, error) {
+	return new(pngValidator).readOutput(path, width, height, needPixels)
+}
+
+func (v *pngValidator) readOutput(path string, width, height int, needPixels bool) (image.Image, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -25,8 +38,10 @@ func readOutputPNG(path string, width, height int, needPixels bool) (image.Image
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("image output is not a regular file")
 	}
-	config, format, err := image.DecodeConfig(f)
-	if err != nil || format != "png" || config.Width != width || config.Height != height {
+	v.input.Reset(f)
+	defer v.input.Reset(nil)
+	config, err := png.DecodeConfig(&v.input)
+	if err != nil || config.Width != width || config.Height != height {
 		return nil, errors.New("invalid PNG header or unexpected dimensions")
 	}
 	if width < 64 || width > 4096 || height < 64 || height > 4096 {
@@ -35,7 +50,7 @@ func readOutputPNG(path string, width, height int, needPixels bool) (image.Image
 	var decoded image.Image
 	checked := false
 	if !needPixels {
-		checked, err = checkRunnerPNG(f, info.Size(), width, height)
+		checked, err = v.checkRunnerPNG(f, info.Size(), width, height)
 		if err != nil {
 			return nil, err
 		}
@@ -62,7 +77,7 @@ func readOutputPNG(path string, width, height int, needPixels bool) (image.Image
 // For non-interlaced 8-bit RGB(A), any pixel byte is legal for filters 0..4.
 // Verifying rows and checksums needs one scanline, without applying filters
 // or converting RGB into a full RGBA image. Other layouts use image/png.
-func checkRunnerPNG(f *os.File, size int64, width, height int) (bool, error) {
+func (v *pngValidator) checkRunnerPNG(f *os.File, size int64, width, height int) (bool, error) {
 	var format [5]byte
 	if _, err := f.ReadAt(format[:], 24); err != nil {
 		return false, err
@@ -113,7 +128,7 @@ func checkRunnerPNG(f *os.File, size int64, width, height int) (bool, error) {
 				return false, err
 			}
 		} else {
-			if err := checkPNGRows(data, width*channels+1, height); err != nil {
+			if err := v.checkRows(data, width*channels+1, height); err != nil {
 				return false, err
 			}
 			// A nonstandard stream with trailing compressed data is left
@@ -136,15 +151,24 @@ func checkRunnerPNG(f *os.File, size int64, width, height int) (bool, error) {
 	}
 }
 
-func checkPNGRows(data io.Reader, rowBytes, height int) error {
-	r, err := zlib.NewReader(data)
+func (v *pngValidator) checkRows(data io.Reader, rowBytes, height int) error {
+	v.input.Reset(data)
+	var err error
+	if v.inflate == nil {
+		v.inflate, err = zlib.NewReader(&v.input)
+	} else {
+		err = v.inflate.(zlib.Resetter).Reset(&v.input, nil)
+	}
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-	row := make([]byte, rowBytes)
+	defer v.inflate.Close()
+	if cap(v.row) < rowBytes {
+		v.row = make([]byte, rowBytes)
+	}
+	row := v.row[:rowBytes]
 	for range height {
-		if _, err := io.ReadFull(r, row); err != nil {
+		if _, err := io.ReadFull(v.inflate, row); err != nil {
 			return err
 		}
 		if row[0] > 4 {
@@ -152,7 +176,7 @@ func checkPNGRows(data io.Reader, rowBytes, height int) error {
 		}
 	}
 	// Reading to EOF verifies the Adler-32 of the uncompressed bytes.
-	if n, err := io.ReadFull(r, row[:1]); n != 0 || err != io.EOF {
+	if n, err := io.ReadFull(v.inflate, row[:1]); n != 0 || err != io.EOF {
 		if err != nil {
 			return err
 		}

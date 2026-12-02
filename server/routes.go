@@ -1835,6 +1835,17 @@ func (s *Server) DeleteHandler(c *gin.Context) {
 	}
 }
 
+// Gin serializes model details synchronously and RetrieveWriter reads only
+// public metadata. Other typed writers retain their independent response.
+func sharedShowResponseFor(w gin.ResponseWriter) func(*api.ShowResponse) *api.ShowResponse {
+	if _, custom := w.(interface{ WriteModelResponse(*api.ShowResponse) error }); custom {
+		if _, knownReader := w.(*middleware.RetrieveWriter); !knownReader {
+			return cloneShowResponse
+		}
+	}
+	return func(resp *api.ShowResponse) *api.ShowResponse { return resp }
+}
+
 func (s *Server) ShowHandler(c *gin.Context) {
 	var req api.ShowRequest
 	err := c.ShouldBindJSON(&req)
@@ -1877,7 +1888,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 			if c.Request != nil {
 				ctx = c.Request.Context()
 			}
-			if resp, ok := s.modelCaches.show.GetCloudSWR(ctx, req); ok {
+			if resp, ok := s.modelCaches.show.cloudResponse(ctx, req, sharedShowResponseFor(c.Writer)); ok {
 				writeModelResponse(c, resp)
 				return
 			}
@@ -1916,7 +1927,8 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	}
 
 	if modelShowCacheable(req) && s.modelCaches != nil && s.modelCaches.show != nil {
-		resp, err = s.modelCaches.show.GetLocalContext(c.Request.Context(), req)
+		key := modelShowLocalKey{Model: name.String(), Runner: req.Runner, Verbose: req.Verbose}
+		resp, err = s.modelCaches.show.localResponse(c.Request.Context(), req, key, sharedShowResponseFor(c.Writer))
 	} else {
 		resp, err = GetModelInfo(req)
 	}
@@ -1932,6 +1944,11 @@ func (s *Server) ShowHandler(c *gin.Context) {
 
 	userAgent := c.Request.UserAgent()
 	if strings.HasPrefix(userAgent, copilotChatUserAgentPrefix) {
+		// Override one top-level key. The vocabulary and tensors can stay in
+		// the immutable snapshot shared with simultaneous ordinary requests.
+		overlay := *resp
+		overlay.ModelInfo = maps.Clone(resp.ModelInfo)
+		resp = &overlay
 		if resp.ModelInfo == nil {
 			resp.ModelInfo = map[string]any{}
 		}

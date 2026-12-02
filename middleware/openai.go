@@ -598,7 +598,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 
 		var b bytes.Buffer
 
-		thinking := modelThinking(thinkingLookup, req.Model)
+		thinking := modelThinking(thinkingLookup, req.Model, needsOpenAIThinking(req.RequestedReasoningEffort(), nil))
 		chatReq, err := openai.FromChatRequest(req, thinking)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
@@ -1371,7 +1371,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
-		thinking := modelThinking(thinkingLookup, req.Model)
+		thinking := modelThinking(thinkingLookup, req.Model, needsOpenAIThinking(req.Reasoning.Effort, req.Think))
 		chatReq, err := openai.FromResponsesRequest(req, thinking)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))

@@ -235,6 +235,19 @@ func TestHarmonyParserNonStreaming(t *testing.T) {
 	}
 }
 
+func TestEmptyStartTagWaitsForSecondRune(t *testing.T) {
+	p := HarmonyParser{HeaderEndTag: "|", MessageEndTag: "~"}
+	for _, part := range []string{"", "界"} {
+		if events := p.AddContent(part); events != nil {
+			t.Fatalf("chunk %q emitted %#v", part, events)
+		}
+	}
+	want := []HarmonyEvent{HarmonyEventMessageStart{}, HarmonyEventHeaderComplete{Header: HarmonyHeader{Role: "user"}}, HarmonyEventContentEmitted{Content: "hi"}, HarmonyEventMessageEnd{}}
+	if events := p.AddContent("user|hi~"); !reflect.DeepEqual(events, want) {
+		t.Fatalf("got %#v, want %#v", events, want)
+	}
+}
+
 func TestHarmonyParserStreaming(t *testing.T) {
 	type step struct {
 		input      string

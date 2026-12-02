@@ -131,6 +131,18 @@ type ChatCompletionRequest struct {
 	KeepAlive *api.Duration `json:"keep_alive,omitempty"`
 }
 
+// RequestedReasoningEffort gives the nested reasoning object precedence over
+// reasoning_effort, including when the object specifies no effort.
+func (r *ChatCompletionRequest) RequestedReasoningEffort() string {
+	if r.Reasoning != nil {
+		return r.Reasoning.Effort
+	}
+	if r.ReasoningEffort != nil {
+		return *r.ReasoningEffort
+	}
+	return ""
+}
+
 // Timings reports server-side inference performance metrics.
 type Timings struct {
 	PromptN             int     `json:"prompt_n"`
@@ -743,15 +755,7 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 		}
 	}
 
-	var effort string
-
-	if r.Reasoning != nil {
-		effort = r.Reasoning.Effort
-	} else if r.ReasoningEffort != nil {
-		effort = *r.ReasoningEffort
-	}
-
-	think, err := ThinkingFromReasoningEffort(effort, thinking...)
+	think, err := ThinkingFromReasoningEffort(r.RequestedReasoningEffort(), thinking...)
 	if err != nil {
 		return nil, err
 	}

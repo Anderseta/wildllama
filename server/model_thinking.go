@@ -22,12 +22,14 @@ func (s *Server) thinkingInputError(ctx context.Context, name string, inputErr e
 		if disabled, _ := cloud.Status(); disabled {
 			return inputErr
 		}
-		cache := newModelShowCache()
+		var cache *modelShowCache
 		if s.modelCaches != nil && s.modelCaches.show != nil {
 			cache = s.modelCaches.show
+		} else {
+			cache = newModelShowCache()
 		}
 		key := modelShowCloudKeyForModel(ref.Base, false)
-		info, ok := cache.getCloud(key)
+		info, ok := cache.cloudSnapshot(key)
 		if !ok {
 			info, err = cache.fetchCloudShow(ctx, ref.Base, false)
 			if err != nil {

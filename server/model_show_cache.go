@@ -65,9 +65,8 @@ const (
 var errModelShowNoCloud = errors.New("cloud disabled")
 
 // modelShowCache owns process-local show response caches for local and cloud
-// models. All cached responses are cloned at read/write boundaries so
-// handler-specific mutations, such as user-agent compatibility tweaks, cannot
-// leak back into the cache.
+// models. Entries are immutable after publication. Readers that need to
+// mutate a response receive an independent copy.
 type modelShowCache struct {
 	mu           sync.RWMutex
 	localFlights singleflight.Group
@@ -176,16 +175,28 @@ func (c *modelShowCache) GetLocalContext(ctx context.Context, req api.ShowReques
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	key, digest, err := modelShowLocalKeyForRequest(req)
+	key, err := resolveShowLocalKey(req)
 	if err != nil {
 		return nil, err
 	}
+	return c.localResponse(ctx, req, key, cloneShowResponse)
+}
 
-	if resp, ok := c.getLocal(key, digest); ok {
+// onShared runs only for cache-owned or coalesced results. A sole caller
+// on a cache miss already owns its result.
+func (c *modelShowCache) localResponse(ctx context.Context, req api.ShowRequest, key modelShowLocalKey, onShared func(*api.ShowResponse) *api.ShowResponse) (*api.ShowResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	digest, err := key.currentDigest()
+	if err != nil {
+		return nil, err
+	}
+	if resp, ok := c.localSnapshot(key, digest); ok {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return resp, nil
+		return onShared(resp), nil
 	}
 
 	load := func() (value any, err error) {
@@ -236,7 +247,7 @@ func (c *modelShowCache) GetLocalContext(ctx context.Context, req api.ShowReques
 	}
 	response := loaded.Val.(*api.ShowResponse)
 	if loaded.Shared {
-		return cloneShowResponse(response), nil
+		return onShared(response), nil
 	}
 	// GetModelInfo creates a request-owned response; setLocal retains an
 	// independent clone. A single waiter can own this result without a
@@ -248,17 +259,26 @@ func (c *modelShowCache) GetLocalContext(ctx context.Context, req api.ShowReques
 // background refresh. The boolean is false on a cold miss so callers can
 // preserve existing synchronous proxy behavior.
 func (c *modelShowCache) GetCloudSWR(ctx context.Context, req api.ShowRequest) (*api.ShowResponse, bool) {
+	return c.cloudResponse(ctx, req, cloneShowResponse)
+}
+
+func (c *modelShowCache) cloudResponse(ctx context.Context, req api.ShowRequest, onShared func(*api.ShowResponse) *api.ShowResponse) (*api.ShowResponse, bool) {
 	key := modelShowCloudKeyForModel(req.Model, req.Verbose)
-	resp, ok := c.getCloud(key)
+	resp, ok := c.cloudSnapshot(key)
 	if !ok {
 		return nil, false
 	}
 
 	c.triggerCloudRefreshOnRead(ctx, key)
-	return resp, true
+	return onShared(resp), true
 }
 
 func (c *modelShowCache) getLocal(key modelShowLocalKey, digest string) (*api.ShowResponse, bool) {
+	resp, ok := c.localSnapshot(key, digest)
+	return cloneShowResponse(resp), ok
+}
+
+func (c *modelShowCache) localSnapshot(key modelShowLocalKey, digest string) (*api.ShowResponse, bool) {
 	c.mu.Lock()
 	entry, ok := c.local[key]
 	if ok && entry.Digest == digest && entry.Response != nil {
@@ -270,7 +290,7 @@ func (c *modelShowCache) getLocal(key modelShowLocalKey, digest string) (*api.Sh
 	if !ok || entry.Digest != digest || entry.Response == nil {
 		return nil, false
 	}
-	return cloneShowResponse(entry.Response), true
+	return entry.Response, true
 }
 
 func (c *modelShowCache) setLocal(key modelShowLocalKey, digest string, resp *api.ShowResponse) {
@@ -311,6 +331,11 @@ func (c *modelShowCache) invalidateLocal(name model.Name) {
 }
 
 func (c *modelShowCache) getCloud(key modelShowCloudKey) (*api.ShowResponse, bool) {
+	resp, ok := c.cloudSnapshot(key)
+	return cloneShowResponse(resp), ok
+}
+
+func (c *modelShowCache) cloudSnapshot(key modelShowCloudKey) (*api.ShowResponse, bool) {
 	c.mu.Lock()
 	resp, ok := c.cloud[key]
 	if ok && resp != nil {
@@ -323,7 +348,7 @@ func (c *modelShowCache) getCloud(key modelShowCloudKey) (*api.ShowResponse, boo
 	if !ok || resp == nil {
 		return nil, false
 	}
-	return cloneShowResponse(resp), true
+	return resp, true
 }
 
 func (c *modelShowCache) setCloud(key modelShowCloudKey, resp *api.ShowResponse) {
@@ -609,30 +634,43 @@ func modelShowStatusError(resp *http.Response, body []byte) error {
 // on-disk model name and returns the current manifest digest used to validate
 // the cached entry.
 func modelShowLocalKeyForRequest(req api.ShowRequest) (modelShowLocalKey, string, error) {
-	runner, err := normalizeRunner(req.Runner)
+	key, err := resolveShowLocalKey(req)
 	if err != nil {
 		return modelShowLocalKey{}, "", err
+	}
+	digest, err := key.currentDigest()
+	if err != nil {
+		return modelShowLocalKey{}, "", err
+	}
+	return key, digest, nil
+}
+
+func resolveShowLocalKey(req api.ShowRequest) (modelShowLocalKey, error) {
+	runner, err := normalizeRunner(req.Runner)
+	if err != nil {
+		return modelShowLocalKey{}, err
 	}
 
 	name := model.ParseName(req.Model)
 	if !name.IsValid() {
-		return modelShowLocalKey{}, "", model.Unqualified(name)
+		return modelShowLocalKey{}, model.Unqualified(name)
 	}
 	name, err = getExistingName(name)
 	if err != nil {
-		return modelShowLocalKey{}, "", err
+		return modelShowLocalKey{}, err
 	}
 
-	mf, err := manifest.ParseNamedManifestForRunner(name, runner)
+	return modelShowLocalKey{Model: name.String(), Runner: runner, Verbose: req.Verbose}, nil
+}
+
+// The HTTP handler has already verified the spelling and selected the runner.
+// Reuse that name, but still verify the current manifest on each cache hit.
+func (key modelShowLocalKey) currentDigest() (string, error) {
+	mf, err := manifest.ParseNamedManifestForRunner(model.ParseName(key.Model), key.Runner)
 	if err != nil {
-		return modelShowLocalKey{}, "", err
+		return "", err
 	}
-
-	return modelShowLocalKey{
-		Model:   name.String(),
-		Runner:  runner,
-		Verbose: req.Verbose,
-	}, mf.Digest(), nil
+	return mf.Digest(), nil
 }
 
 func modelShowCloudKeyForModel(modelName string, verbose bool) modelShowCloudKey {

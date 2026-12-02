@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 func terminalTestRunner(t testing.TB, stream string, callback func()) (*llamaServerRunner, *atomic.Int32, string) {
 	t.Helper()
 	var requests atomic.Int32
+	body := []byte(stream)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
 			fmt.Fprint(w, `{"status":"ok"}`)
@@ -41,7 +43,7 @@ func terminalTestRunner(t testing.TB, stream string, callback func()) (*llamaSer
 		}
 		requests.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, stream)
+		w.Write(body)
 		if callback != nil {
 			callback()
 		}
@@ -105,16 +107,50 @@ func TestNativeStreamEventsAreIndependent(t *testing.T) {
 	})
 }
 
+func TestStreamEventDecoderParity(t *testing.T) {
+	var decoder streamEventDecoder
+	var got, want []llamaServerCompletionResponse
+	for i, frame := range []string{
+		` {"content":"café \ud83d\ude80\n\t\"","stop":false}`,
+		`{"content":"first","CONTENT":"second","timings":{"gpu_first":{"x":4}}}`,
+		`{"content":"` + strings.Repeat("z", llamaServerStreamInitialBufferSize) + `"}`,
+		"null", "{} \t", "{}",
+		// A valid first value must not hide a second value or malformed tail.
+		`{"stop":true} {"content":"trailing"}`, `{"stop":true}oops}`,
+		`{"timings":{"predicted_n":"wrong type"}}`, `{"content":}`,
+		`{"content":"last","stop":true}`,
+	} {
+		event := []byte(frame)
+		var actual, expected llamaServerCompletionResponse
+		wantErr := json.Unmarshal(event, &expected)
+		gotErr := decoder.decode(event, &actual)
+		if fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
+			t.Fatalf("event %d: error %v, want %v", i, gotErr, wantErr)
+		}
+		if gotErr == nil {
+			got = append(got, actual)
+			want = append(want, expected)
+		}
+	}
+	// Callbacks may retain all previous strings and raw JSON through later reads.
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("decoded frames changed after reusing the decoder")
+	}
+}
+
 func BenchmarkNativeTokenStream(b *testing.B) {
 	for _, chat := range []bool{false, true} {
 		name := "completion"
-		a, z, final := `{"content":"example","stop":false}`, `{"content":" token","stop":false}`, `{"stop":true}`
+		frame := `{"index":0,"content":"%s","tokens":[56],"stop":false,"id_slot":0,"tokens_predicted":128,"tokens_evaluated":12}`
+		final := `{"stop":true}`
 		if chat {
 			name = "chat"
-			a, z, final = `{"choices":[{"delta":{"content":"example"}}]}`, `{"choices":[{"delta":{"content":" token"}}]}`, `{"choices":[{"finish_reason":"stop"}]}`
+			frame = `{"choices":[{"finish_reason":null,"index":0,"delta":{"content":"%s"}}],"created":1795000000,"id":"chatcmpl-fixture","model":"fixture","system_fingerprint":"b1234","object":"chat.completion.chunk"}`
+			final = `{"choices":[{"finish_reason":"stop"}]}`
 		}
 		b.Run(name, func(b *testing.B) {
-			stream := strings.Repeat("data: "+a+"\n\ndata: "+z+"\n\n", 512) + "data: " + final + "\n\n"
+			first, second := fmt.Sprintf(frame, "example"), fmt.Sprintf(frame, " token")
+			stream := strings.Repeat("data: "+first+"\n\ndata: "+second+"\n\n", 512) + "data: " + final + "\n\n"
 			runner, _, _ := terminalTestRunner(b, stream, nil)
 			b.ReportAllocs()
 			for b.Loop() {

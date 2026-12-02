@@ -39,7 +39,6 @@ type HarmonyParser struct {
 	MessageEndTag   string
 	HeaderEndTag    string
 	acc             strings.Builder
-	lifetimeAcc     strings.Builder
 }
 
 type HarmonyEvent interface {
@@ -91,96 +90,76 @@ func (s *HarmonyParser) AddImplicitStartOrPrefill(lastMessage *api.Message) {
 }
 
 func (s *HarmonyParser) AddContent(content string) []HarmonyEvent {
-	s.lifetimeAcc.WriteString(content)
-	s.acc.WriteString(content)
-
-	var events []HarmonyEvent
-
-	keepLooping := true
-	// we loop because we might pass through multiple parsing states in a single
-	// call to addContent, and we want to make sure callers don't have to wait for
-	// data that's already unambiguous
-	for keepLooping {
-		var newEvents []HarmonyEvent
-		newEvents, keepLooping = eat(s)
-		events = append(events, newEvents...)
+	// Join chunks only when the previous call left a partial tag or header.
+	if s.acc.Len() > 0 {
+		s.acc.WriteString(content)
+		content = s.acc.String()
 	}
 
+	var events []HarmonyEvent
+parse:
+	for {
+		switch s.state {
+		case harmonyParserState_LookingForMessageStart:
+			before, after, found := cutHarmonyTag(content, s.MessageStartTag)
+			if !found {
+				break parse
+			}
+			if before != "" {
+				slog.Warn("harmony parser: found message start tag in the middle of the content", "content", content)
+			}
+			events = append(events, HarmonyEventMessageStart{})
+			s.state = harmonyParserState_ParsingHeader
+			content = after
+		case harmonyParserState_ParsingHeader:
+			header, after, found := cutHarmonyTag(content, s.HeaderEndTag)
+			if !found {
+				break parse
+			}
+			events = append(events, HarmonyEventHeaderComplete{Header: s.parseHeader(header)})
+			s.state = harmonyParserState_ParsingContent
+			content = after
+		case harmonyParserState_ParsingContent:
+			body, after, found := cutHarmonyTag(content, s.MessageEndTag)
+			if !found {
+				// Emit clear text immediately. Copy only the ambiguous suffix
+				// into the parser so it cannot retain a large input chunk.
+				end := len(content) - overlap(content, s.MessageEndTag)
+				if end > 0 {
+					events = append(events, HarmonyEventContentEmitted{Content: content[:end]})
+					content = content[end:]
+					s.acc.Reset()
+				}
+				break parse
+			}
+			if body != "" {
+				events = append(events, HarmonyEventContentEmitted{Content: body})
+			}
+			events = append(events, HarmonyEventMessageEnd{})
+			s.state = harmonyParserState_LookingForMessageStart
+			content = after
+		}
+		s.acc.Reset()
+	}
+
+	// If the same partial input is already buffered, keep its capacity for
+	// the next chunk. Otherwise take ownership of the unconsumed suffix.
+	if s.acc.Len() == 0 {
+		s.acc.WriteString(content)
+	}
 	return events
 }
 
-// the additional bool return is true iff we should continue eating
-func eat(s *HarmonyParser) ([]HarmonyEvent, bool) {
-	switch s.state {
-	case harmonyParserState_LookingForMessageStart:
-		// does the acc contain the message start tag?
-		if strings.Contains(s.acc.String(), s.MessageStartTag) {
-			// split the acc into the message start tag and the rest
-			split := strings.SplitN(s.acc.String(), s.MessageStartTag, 2)
-			before := split[0]
-			if before != "" {
-				slog.Warn("harmony parser: found message start tag in the middle of the content", "content", s.acc.String())
-			}
-			after := split[1]
-			s.acc.Reset()
-			s.acc.WriteString(after)
-			s.state = harmonyParserState_ParsingHeader
-			return []HarmonyEvent{HarmonyEventMessageStart{}}, true
+func cutHarmonyTag(content, tag string) (string, string, bool) {
+	if tag == "" {
+		// Preserve SplitN's UTF-8 boundaries for a caller-supplied empty tag.
+		parts := strings.SplitN(content, tag, 2)
+		if len(parts) < 2 {
+			return content, "", false
 		}
-
-		// no match, so we keep accumulating
-		return nil, false
-	case harmonyParserState_ParsingHeader:
-		if strings.Contains(s.acc.String(), s.HeaderEndTag) {
-			split := strings.SplitN(s.acc.String(), s.HeaderEndTag, 2)
-			header := split[0]
-			after := split[1]
-			s.acc.Reset()
-			s.acc.WriteString(after)
-			s.state = harmonyParserState_ParsingContent
-			return []HarmonyEvent{HarmonyEventHeaderComplete{Header: s.parseHeader(header)}}, true
-		}
-		return nil, false
-	case harmonyParserState_ParsingContent:
-		if strings.Contains(s.acc.String(), s.MessageEndTag) {
-			// if we already have the message end tag, we can emit the content up to it
-			split := strings.SplitN(s.acc.String(), s.MessageEndTag, 2)
-			content := split[0]
-			after := split[1]
-			s.acc.Reset()
-			s.acc.WriteString(after)
-			s.state = harmonyParserState_LookingForMessageStart
-			events := []HarmonyEvent{}
-			if content != "" {
-				events = append(events, HarmonyEventContentEmitted{Content: content})
-			}
-			events = append(events, HarmonyEventMessageEnd{})
-			return events, true
-		} else if overlapLen := overlap(s.acc.String(), s.MessageEndTag); overlapLen > 0 {
-			// if our suffix contains the start of the message end tag, we can emit
-			// the content up to the start of the message end tag
-			content := s.acc.String()[:len(s.acc.String())-overlapLen]
-			remaining := s.acc.String()[len(s.acc.String())-overlapLen:]
-			s.acc.Reset()
-			s.acc.WriteString(remaining)
-			// emit the content we know isn't part of the message end tag, and keep
-			// accumulating to disambiguate the rest
-			if content == "" {
-				return nil, false
-			}
-			return []HarmonyEvent{HarmonyEventContentEmitted{Content: content}}, false
-		} else {
-			// no end tag, so it's still normal content that we can immediately emit
-			content := s.acc.String()
-			if content == "" {
-				return nil, false
-			}
-			s.acc.Reset()
-			return []HarmonyEvent{HarmonyEventContentEmitted{Content: content}}, false
-		}
+		return parts[0], parts[1], true
 	}
-
-	return nil, false
+	return strings.Cut(content, tag)
 }
 
 func (s *HarmonyParser) parseHeader(raw string) HarmonyHeader {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/png"
@@ -64,6 +65,78 @@ func BenchmarkValidateSeriesPNG(b *testing.B) {
 	for b.Loop() {
 		if err := validateOutputPNG(path, 1536, 1024); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPublishSeriesPNG(b *testing.B) {
+	for _, dims := range []image.Point{{X: 64, Y: 64}, {X: 512, Y: 384}} {
+		b.Run(fmt.Sprintf("%dx%d", dims.X, dims.Y), func(b *testing.B) {
+			dir := b.TempDir()
+			staged, published := filepath.Join(dir, "stage.png"), filepath.Join(dir, "published.png")
+			if err := os.WriteFile(staged, runnerPNGFixture(b, dims.X, dims.Y, nil), 0600); err != nil {
+				b.Fatal(err)
+			}
+			s := imageSeriesRun{
+				plan: &ImageSeries{
+					Outputs: []SeriesOutput{{Filename: filepath.Base(published)}},
+					Publish: func(int, Result) error { return nil },
+				},
+				width: dims.X, height: dims.Y, destination: dir, started: time.Now(),
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := s.publish(staged); err != nil {
+					b.Fatal(err)
+				}
+				if err := os.Rename(published, staged); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestSeriesPNGValidationAcrossFiles(t *testing.T) {
+	dir := t.TempDir()
+	path, output := filepath.Join(dir, "staged.png"), filepath.Join(dir, "frame.png")
+	s := imageSeriesRun{
+		plan: &ImageSeries{
+			Outputs: []SeriesOutput{{Filename: filepath.Base(output)}},
+			Publish: func(int, Result) error { return nil },
+		},
+		height: 64, destination: dir, started: time.Now(),
+	}
+	for _, tc := range []struct {
+		width int
+		valid bool
+	}{
+		{64, true}, {320, false}, {128, true}, {512, true}, {64, false}, {64, true},
+	} {
+		data := runnerPNGFixture(t, tc.width, 64, func(rows []byte) {
+			if !tc.valid {
+				rows[63*(1+3*tc.width)] = 5
+			}
+		})
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, wantErr := png.Decode(bytes.NewReader(data))
+		s.width = tc.width
+		err := s.publish(path)
+		if (err == nil) != tc.valid || (err == nil) != (wantErr == nil) {
+			t.Fatalf("width %d: publication error %v; png.Decode error %v", tc.width, err, wantErr)
+		}
+		published, readErr := os.ReadFile(output)
+		if tc.valid {
+			if readErr != nil || !bytes.Equal(published, data) {
+				t.Fatalf("width %d: publication changed PNG bytes or failed: %v", tc.width, readErr)
+			}
+			if err := os.Remove(output); err != nil {
+				t.Fatal(err)
+			}
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			t.Fatalf("width %d: invalid image published: %v", tc.width, readErr)
 		}
 	}
 }

@@ -104,6 +104,7 @@ type imageSeriesRun struct {
 	started                                                     time.Time
 	stop                                                        func()
 	compose                                                     func(image.Image, string) (image.Point, error)
+	validator                                                   pngValidator
 	last                                                        Result
 	err                                                         error
 }
@@ -198,7 +199,7 @@ func (s *imageSeriesRun) publish(path string) (err error) {
 			err = fmt.Errorf("image series publication failed: %v", cause)
 		}
 	}()
-	img, err := readOutputPNG(path, s.width, s.height, s.compose != nil)
+	img, err := s.validator.readOutput(path, s.width, s.height, s.compose != nil)
 	if err != nil {
 		return err
 	}

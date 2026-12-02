@@ -851,7 +851,9 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 			return
 		}
 
-		thinking := modelThinking(thinkingLookup, req.Model)
+		hasEffort := req.OutputConfig != nil && req.OutputConfig.Effort != ""
+		explicitToggle := req.Thinking != nil && (req.Thinking.Type == "enabled" || req.Thinking.Type == "disabled")
+		thinking := modelThinking(thinkingLookup, req.Model, hasEffort && !explicitToggle)
 		chatReq, err := anthropic.FromMessagesRequest(req, thinking)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, anthropic.NewError(http.StatusBadRequest, err.Error()))
