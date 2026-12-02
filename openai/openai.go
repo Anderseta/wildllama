@@ -397,26 +397,24 @@ func toChunk(id string, r api.ChatResponse, includeRole bool) ChatCompletionChun
 // includeRole controls whether the "role" field appears in the delta (should be true
 // only for the first chunk in a stream, matching the OpenAI spec).
 func ToStreamChunks(id string, r api.ChatResponse, includeRole bool) []ChatCompletionChunk {
+	chunk := toChunk(id, r, includeRole)
 	hasMixedResponse := r.Message.Thinking != "" && (r.Message.Content != "" || len(r.Message.ToolCalls) > 0)
 	if !hasMixedResponse {
-		return []ChatCompletionChunk{toChunk(id, r, includeRole)}
+		return []ChatCompletionChunk{chunk}
 	}
 
-	reasoningChunk := toChunk(id, r, includeRole)
-	// The logprobs here might include tokens not in this chunk because we now split between thinking and content/tool calls.
-	reasoningChunk.Choices[0].Delta.Content = nil
-	reasoningChunk.Choices[0].Delta.ToolCalls = nil
-
-	contentOrToolCallsChunk := toChunk(id, r, false)
-	// Keep both split chunks on the same timestamp since they represent one logical emission.
-	contentOrToolCallsChunk.Created = reasoningChunk.Created
-	contentOrToolCallsChunk.Choices[0].Delta.Reasoning = ""
-	contentOrToolCallsChunk.Choices[0].Logprobs = nil
-
-	return []ChatCompletionChunk{
-		reasoningChunk,
-		contentOrToolCallsChunk,
-	}
+	// A mixed native emission has a single timestamp and set of probabilities.
+	// Keep the converted tool arguments on the content choice.
+	reasoning := chunk
+	choice := &chunk.Choices[0]
+	reasoning.Choices = []ChunkChoice{{
+		Index: choice.Index, Logprobs: choice.Logprobs,
+		Delta: Delta{Role: choice.Delta.Role, Reasoning: choice.Delta.Reasoning},
+	}}
+	choice.Delta.Role = ""
+	choice.Delta.Reasoning = ""
+	choice.Logprobs = nil
+	return []ChatCompletionChunk{reasoning, chunk}
 }
 
 // FinishChunk creates a dedicated finish-reason chunk with an empty delta,

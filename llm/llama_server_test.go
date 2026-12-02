@@ -1861,6 +1861,105 @@ func TestDecodeTokenizeResponse(t *testing.T) {
 	}
 }
 
+func TestCompactCompletionWire(t *testing.T) {
+	// Use IDs with different decimal widths, including zero and the largest
+	// ID handled by the compact parser.
+	array := "[" + strings.Repeat("0,42,999999999,", 512) + "5]"
+	opts := llamaServerCompletionRequest{NPredict: 7, ResponseFields: []string{"a<b", "&"}, Stop: []string{"{}"}}
+	for _, tt := range []struct {
+		name, reply string
+		limit       int
+		wantRaw     bool
+	}{
+		{"exact fit", "{\"tokens\":" + array + "}\r\n", 1537, true},
+		{"needs truncation", "{\"tokens\":" + array + "}", 1536, false},
+		{"noncanonical", "{\"tokens\": " + array + ",\"extra\":42}", 1537, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			query := opts
+			reply, err := parseTokenizeResponse([]byte(tt.reply), tt.limit)
+			if err != nil || reply.count != 1537 || (reply.compact != nil) != tt.wantRaw {
+				t.Fatalf("count=%d compact=%t err=%v", reply.count, reply.compact != nil, err)
+			}
+			query.Prompt = reply.ids
+			if reply.compact != nil {
+				query.Prompt = reply.compact
+			}
+			wire, err := encodeNativeCompletion(query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out struct {
+				Prompt         json.RawMessage
+				NPredict       int      `json:"n_predict"`
+				ResponseFields []string `json:"response_fields"`
+				Stop           []string
+			}
+			if err := json.Unmarshal(wire.Bytes(), &out); err != nil || string(out.Prompt) != array || out.NPredict != 7 ||
+				!slices.Equal(opts.ResponseFields, out.ResponseFields) || !slices.Equal(opts.Stop, out.Stop) {
+				t.Fatalf("token IDs or options changed during forwarding, err=%v", err)
+			}
+		})
+	}
+	for _, invalid := range []string{"true", `"42"`, "1.5", "01", "1e1", "-", ""} {
+		reply := []byte(`{"tokens":[` + strings.Repeat("99,", 1800) + invalid + "]}")
+		if _, err := parseTokenizeResponse(reply, 2000); err == nil {
+			t.Fatalf("invalid token %q was accepted", invalid)
+		}
+	}
+}
+
+func BenchmarkLongCompletionWire(b *testing.B) {
+	for _, n := range []int{16, 8192, 59392} {
+		ids := make([]int, n)
+		for i := range ids {
+			ids[i] = (i * 73) % 150001
+		}
+		reply, err := json.Marshal(struct {
+			Tokens []int `json:"tokens"`
+		}{ids})
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, forward := range []bool{false, true} {
+			b.Run(fmt.Sprintf("%d/forward=%t", n, forward), func(b *testing.B) {
+				req := llamaServerCompletionRequest{NPredict: 256, Stream: true, CachePrompt: true}
+				b.ReportAllocs()
+				for b.Loop() {
+					// Both paths include reading the private HTTP response body.
+					if forward {
+						body, err := readTokenReply(bytes.NewReader(reply), int64(len(reply)))
+						if err != nil {
+							b.Fatal(err)
+						}
+						parsed, err := parseTokenizeResponse(body, n)
+						if err != nil {
+							b.Fatal(err)
+						}
+						req.Prompt = parsed.ids
+						if parsed.compact != nil {
+							req.Prompt = parsed.compact
+						}
+					} else {
+						body, err := io.ReadAll(bytes.NewReader(reply))
+						if err != nil {
+							b.Fatal(err)
+						}
+						req.Prompt, err = decodeTokenizeResponse(body)
+						if err != nil {
+							b.Fatal(err)
+						}
+					}
+					buf, err := encodeNativeCompletion(req)
+					if err != nil || buf.Len() < len(reply) {
+						b.Fatal("invalid completion body", err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestLlamaServerTokenize(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/tokenize" {

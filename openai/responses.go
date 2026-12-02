@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buger/jsonparser"
+
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
 )
@@ -89,31 +91,18 @@ func (m *ResponsesInputMessage) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 
-	// Try to parse content as a string first (shorthand format)
-	var contentStr string
-	if err := json.Unmarshal(aux.Content, &contentStr); err == nil {
-		m.Content = []ResponsesContent{
-			ResponsesTextContent{Type: "input_text", Text: contentStr},
+	if aux.Content[0] != '[' {
+		var text string
+		if err := json.Unmarshal(aux.Content, &text); err != nil {
+			return fmt.Errorf("content must be a string or array: %w", err)
 		}
+		m.Content = []ResponsesContent{ResponsesTextContent{Type: "input_text", Text: text}}
 		return nil
 	}
 
-	// Otherwise, parse as an array of content items
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(aux.Content, &rawItems); err != nil {
-		return fmt.Errorf("content must be a string or array: %w", err)
-	}
-
-	m.Content = make([]ResponsesContent, 0, len(rawItems))
-	for i, raw := range rawItems {
-		content, err := unmarshalResponsesContent(raw)
-		if err != nil {
-			return fmt.Errorf("content[%d]: %w", i, err)
-		}
-		m.Content = append(m.Content, content)
-	}
-
-	return nil
+	content, err := decodeResponsesArray(aux.Content, "content", unmarshalResponsesContent)
+	m.Content = content
+	return err
 }
 
 func unmarshalResponsesContent(data []byte) (ResponsesContent, error) {
@@ -235,34 +224,29 @@ func (o *ResponsesFunctionCallOutput) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 
-	var output string
-	if err := json.Unmarshal(aux.Output, &output); err == nil {
-		o.Output = output
+	if aux.Output[0] != '[' {
+		if err := json.Unmarshal(aux.Output, &o.Output); err != nil {
+			return fmt.Errorf("output must be a string or array: %w", err)
+		}
 		return nil
 	}
 
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(aux.Output, &rawItems); err != nil {
-		return fmt.Errorf("output must be a string or array: %w", err)
+	items, err := decodeResponsesArray(aux.Output, "output", unmarshalResponsesContent)
+	if err != nil {
+		return err
 	}
-
-	o.OutputItems = make([]ResponsesContent, 0, len(rawItems))
-	var outputText strings.Builder
-	for i, raw := range rawItems {
-		content, err := unmarshalResponsesContent(raw)
-		if err != nil {
-			return fmt.Errorf("output[%d]: %w", i, err)
-		}
-		o.OutputItems = append(o.OutputItems, content)
-
+	o.OutputItems = items
+	var short [8]string
+	texts := short[:0]
+	for _, content := range items {
 		switch v := content.(type) {
 		case ResponsesTextContent:
-			outputText.WriteString(v.Text)
+			texts = append(texts, v.Text)
 		case ResponsesOutputTextContent:
-			outputText.WriteString(v.Text)
+			texts = append(texts, v.Text)
 		}
 	}
-	o.Output = outputText.String()
+	o.Output = strings.Join(texts, "")
 	return nil
 }
 
@@ -372,7 +356,7 @@ func unmarshalResponsesInputItem(data []byte) (ResponsesInputItem, error) {
 	switch itemType {
 	case "message":
 		var msg ResponsesInputMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
+		if err := msg.UnmarshalJSON(data); err != nil {
 			return nil, err
 		}
 		return msg, nil
@@ -408,7 +392,7 @@ func unmarshalResponsesInputItem(data []byte) (ResponsesInputItem, error) {
 		return call.ResponsesFunctionCall, nil
 	case "function_call_output", "custom_tool_call_output":
 		var output ResponsesFunctionCallOutput
-		if err := json.Unmarshal(data, &output); err != nil {
+		if err := output.UnmarshalJSON(data); err != nil {
 			return nil, err
 		}
 		output.Type = "function_call_output"
@@ -482,21 +466,44 @@ func (r *ResponsesInput) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(data, &rawItems); err != nil {
-		return fmt.Errorf("input must be a string or array: %w", err)
+	if len(data) == 0 || data[0] != '[' || !json.Valid(data) {
+		return errors.New("input must be a string or array")
 	}
-
-	items := make([]ResponsesInputItem, len(rawItems))
-	for i, raw := range rawItems {
-		item, err := unmarshalResponsesInputItem(raw)
-		if err != nil {
-			return fmt.Errorf("input[%d]: %w", i, err)
-		}
-		items[i] = item
+	items, err := decodeResponsesArray(data, "input", unmarshalResponsesInputItem)
+	if err != nil {
+		return err
 	}
 	*r = ResponsesInput{Items: items}
 	return nil
+}
+
+// data is a validated JSON array. Decode each object while its source bytes
+// are in scope. The returned strings and RawMessages own their storage.
+func decodeResponsesArray[T any](data []byte, field string, decode func([]byte) (T, error)) ([]T, error) {
+	items := make([]T, 0)
+	var itemErr error
+	_, err := jsonparser.ArrayEach(data, func(raw []byte, kind jsonparser.ValueType, _ int, _ error) {
+		if itemErr != nil {
+			return
+		}
+		if kind != jsonparser.Object {
+			itemErr = fmt.Errorf("%s[%d]: expected a JSON object", field, len(items))
+			return
+		}
+		item, err := decode(raw)
+		if err != nil {
+			itemErr = fmt.Errorf("%s[%d]: %w", field, len(items), err)
+			return
+		}
+		items = append(items, item)
+	})
+	if itemErr != nil {
+		return nil, itemErr
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", field, err)
+	}
+	return items, nil
 }
 
 type ResponsesReasoning struct {

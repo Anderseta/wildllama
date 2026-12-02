@@ -128,38 +128,55 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 			changed = false
 		}
 	}
-	fits := func(index int) (bool, error) {
+	countAt := func(index int) (int, error) {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return 0, err
 		}
 		size, err := count(starts[index])
 		if err == nil {
 			err = ctx.Err()
 		}
-		return size <= budget, err
+		return size, err
 	}
 	next := 1
 	if len(starts) >= 32 {
 		monotonicLimit := limit(valid)
 		high := sort.Search(len(starts), func(i int) bool { return starts[i] > monotonicLimit }) - 1
 		if high > 1 {
-			ok, err := fits(high)
+			highTokens, err := countAt(high)
 			if err != nil {
 				return 0, err
 			}
-			if ok {
-				low := 0
+			if highTokens <= budget {
+				low, lowTokens := 0, size
+				// Estimate the next legal cut from the two exact counts. Halve the
+				// maximum remaining span on every probe: even one enormous tool
+				// reply or a long plateau costs at most one extra bisection probe.
+				span := high
 				for high-low > 1 {
-					mid := low + (high-low)/2
-					ok, err = fits(mid)
+					gap := high - low
+					fraction := float64(lowTokens-budget) / float64(lowTokens-highTokens)
+					offset := int(float64(gap)*fraction + 0.5)
+					// Probe one boundary toward the midpoint. If the estimate
+					// lies just short of a cut near an endpoint, this can
+					// bracket it there rather than retaining the whole interval.
+					if offset < gap/2 {
+						offset++
+					} else if offset > gap/2 {
+						offset--
+					}
+					offset = min(max(offset, 1, gap-span), gap-1, span)
+					mid := low + offset
+					tokens, err := countAt(mid)
 					if err != nil {
 						return 0, err
 					}
-					if ok {
-						high = mid
+					if tokens <= budget {
+						high, highTokens = mid, tokens
 					} else {
-						low = mid
+						low, lowTokens = mid, tokens
 					}
+					span -= span / 2
 				}
 				return starts[high], nil
 			}
@@ -167,8 +184,8 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 		}
 	}
 	for i := next; i < len(starts); i++ {
-		ok, err := fits(i)
-		if err != nil || ok {
+		tokens, err := countAt(i)
+		if err != nil || tokens <= budget {
 			return starts[i], err
 		}
 	}

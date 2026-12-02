@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/bits"
 	"os"
 	"reflect"
 	"slices"
@@ -70,6 +71,40 @@ func TestFittingPromptStartMatchesLinearWithFewerCounts(t *testing.T) {
 			t.Fatalf("budget=%d excessive counts=%d", budget, fastCalls)
 		}
 		t.Logf("budget=%d exact sizing calls: %d -> %d; same retained messages", budget, linearCalls, fastCalls)
+	}
+}
+
+func TestPromptSizingSkewAndPlateaus(t *testing.T) {
+	const turns = 257
+	messages := make([]api.Message, turns)
+	for i := range messages {
+		messages[i].Role = "user"
+	}
+	for _, spike := range []int{0, 23, turns - 2} {
+		counts := make([]int, turns)
+		for i := turns - 2; i >= 0; i-- {
+			counts[i] = counts[i+1]
+			if i%7 == 0 {
+				counts[i] += 2
+			}
+			if i == spike {
+				counts[i] += 4096
+			}
+		}
+		for budget := 0; budget <= counts[0]; budget++ {
+			want := 0
+			for counts[want] > budget {
+				want++
+			}
+			probes := 0
+			got, err := fittingPromptStart(t.Context(), messages, budget, func([]bool) int { return turns - 1 }, func(i int) (int, error) {
+				probes++
+				return counts[i], nil
+			})
+			if err != nil || got != want || probes > 3+bits.Len(uint(turns-2)) {
+				t.Fatalf("spike=%d budget=%d cut=%d want=%d probes=%d err=%v", spike, budget, got, want, probes, err)
+			}
+		}
 	}
 }
 
@@ -199,6 +234,32 @@ func BenchmarkPromptTruncation(b *testing.B) {
 }
 
 type countingHistoryRunner struct{ mockRunner }
+
+func BenchmarkPromptSizingCodingHistory(b *testing.B) {
+	messages := longTruncationHistory()
+	for i := 2; i < len(messages); i += 2 {
+		messages[i].Content = strings.Repeat("return value\n", 12+i%19)
+	}
+	for _, budget := range []int{22000, 4000} {
+		b.Run(fmt.Sprintf("budget=%d", budget), func(b *testing.B) {
+			calls := 0
+			b.ReportAllocs()
+			for b.Loop() {
+				history := promptHistory{messages: messages}
+				var scratch []api.Message
+				_, err := fittingPromptStart(b.Context(), messages, budget, func([]bool) int { return len(messages) - 1 }, func(i int) (int, error) {
+					calls++
+					scratch = history.selectInto(scratch, i)
+					return len(strings.Fields(nativeChatQualityPrompt(llm.ChatRequest{Messages: scratch}))), nil
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(calls)/float64(b.N), "counts/op")
+		})
+	}
+}
 
 func (countingHistoryRunner) ApplyChatTemplateWithTokenCount(_ context.Context, req llm.ChatRequest) (string, int, error) {
 	return "", len(req.Messages), nil
