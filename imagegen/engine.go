@@ -1292,38 +1292,41 @@ func prepareLoRAs(ctx context.Context, loras []LoRA, jobDir string) (string, err
 }
 
 func isolatedEnvironment(config Config, jobDir string) []string {
-	env := os.Environ()
-	set := func(key, value string) {
-		prefix := strings.ToUpper(key) + "="
-		for i := len(env) - 1; i >= 0; i-- {
-			if strings.HasPrefix(strings.ToUpper(env[i]), prefix) {
-				env = append(env[:i], env[i+1:]...)
-			}
-		}
-		if value != "" {
-			env = append(env, key+"="+value)
-		}
-	}
-	for _, key := range []string{"TEMP", "TMP", "TMPDIR"} {
-		set(key, jobDir)
+	overrides := map[string]string{
+		"TEMP": jobDir, "TMP": jobDir, "TMPDIR": jobDir,
+		"PATH": filepath.Dir(config.RunnerPath) + string(os.PathListSeparator) + os.Getenv("PATH"),
 	}
 	for key, sub := range map[string]string{"CUDA_CACHE_PATH": "cuda-cache", "XDG_CACHE_HOME": "cache", "HF_HOME": "hf", "HF_HUB_CACHE": "hf/hub", "HF_XET_CACHE": "hf/xet", "LOCALAPPDATA": "local", "APPDATA": "appdata", "HOME": "home", "USERPROFILE": "home"} {
-		set(key, filepath.Join(config.WorkDir, sub))
+		overrides[key] = filepath.Join(config.WorkDir, sub)
 	}
 	// This upstream variable names an optional plugin FILE, not a directory.
 	// Clear a parent text-runner override; the image loader discovers its own
 	// modules beside sd-cli and dependent DLLs resolve from that private folder.
-	set("GGML_BACKEND_PATH", "")
+	overrides["GGML_BACKEND_PATH"] = ""
 	// Long GPU image kernels need no busy-waiting CPU core. This only affects
 	// the isolated image process; the text runner and numerical work are intact.
 	// Keep an explicit override for driver/platform latency investigations.
 	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("WILDIMAGE_CUDA_WAIT")) == "" {
-		set("WILDIMAGE_CUDA_WAIT", "blocking")
+		overrides["WILDIMAGE_CUDA_WAIT"] = "blocking"
 	}
 	for _, key := range []string{"WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
-		set(key, "")
+		overrides[key] = ""
 	}
-	set("PATH", filepath.Dir(config.RunnerPath)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Filter the inherited environment once. Only keys need case folding;
+	// values such as PATH can be large and must retain their exact bytes.
+	inherited := os.Environ()
+	env := inherited[:0]
+	for _, entry := range inherited {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, replaced := overrides[strings.ToUpper(key)]; !replaced {
+			env = append(env, entry)
+		}
+	}
+	for key, value := range overrides {
+		if value != "" {
+			env = append(env, key+"="+value)
+		}
+	}
 	return env
 }
 

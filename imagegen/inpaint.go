@@ -222,6 +222,12 @@ func inpaintCanvas(original image.Image) draw.Image {
 		return src
 	case *image.NRGBA64:
 		return src
+	case *image.YCbCr, *image.Gray, *image.CMYK:
+		// These reference formats are opaque. Draw straight into the canvas
+		// through an RGBA view to use the standard library's row converters.
+		dst := image.NewNRGBA(b)
+		draw.Draw(&image.RGBA{Pix: dst.Pix, Stride: dst.Stride, Rect: b}, b, src, b.Min, draw.Src)
+		return dst
 	case *image.RGBA:
 		if src.Opaque() {
 			return &image.NRGBA{Pix: src.Pix, Stride: src.Stride, Rect: b}

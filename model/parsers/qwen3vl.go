@@ -96,7 +96,7 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 	if appendToolDelta(&p.buffer, s, !done && p.state == CollectingToolContent, toolCloseTag) {
 		return "", "", nil, nil
 	}
-	events := p.parseEvents()
+	events := p.parseDelta(s)
 
 	var contentSb strings.Builder
 	var thinkingSb strings.Builder
@@ -124,6 +124,21 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 	}
 
 	return contentSb.String(), thinkingSb.String(), calls, nil
+}
+
+func (p *Qwen3VLParser) parseDelta(chunk string) []qwenEvent {
+	if p.state == CollectingContent || (p.state == CollectingThinkingContent) {
+		if text, ok := splitQwenTextDelta(&p.buffer, chunk); ok {
+			if text == "" {
+				return nil
+			}
+			if p.state == CollectingContent {
+				return []qwenEvent{qwenEventContent{content: text}}
+			}
+			return []qwenEvent{qwenEventThinkingContent{content: text}}
+		}
+	}
+	return p.parseEvents()
 }
 
 func (p *Qwen3VLParser) parseEvents() []qwenEvent {

@@ -113,7 +113,9 @@ func (p *LagunaV8Parser) Init(tools []api.Tool, _ *api.Message, thinkValue *api.
 }
 
 func (p *LagunaParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	if appendToolDelta(&p.buffer, s, !done && p.state == lagunaParserStateTool, lagunaToolCallCloseTag) {
+		return "", "", nil, nil
+	}
 	var contentSB, thinkingSB strings.Builder
 
 	for {

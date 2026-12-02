@@ -10,6 +10,7 @@ import (
 
 var streamedToolFormats = []struct{ parser, prefix, suffix, close string }{
 	{"qwen3", `<tool_call>{"name":"write","arguments":{"value":"`, `"}}`, "</tool_call>"},
+	{"laguna", `<tool_call>{"name":"write","arguments":{"value":"`, `"}}`, "</tool_call>"},
 	{"qwen3-vl-instruct", `<tool_call>{"name":"write","arguments":{"value":"`, `"}}`, "</tool_call>"},
 	{"glm-4.7", "<tool_call>write<arg_key>value</arg_key><arg_value>", "</arg_value>", "</tool_call>"},
 	{"gemma4", `<|tool_call>call:write{value:<|"|>`, `<|"|>}`, "<tool_call|>"},
@@ -112,7 +113,7 @@ func TestQwenTextSplitWithinRune(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := ParserForName(name)
 			p.Init(nil, nil, nil)
-			input := "ação 🙂!"
+			input := "aÃ§Ã£o ðŸ™‚!"
 			var content, thinking strings.Builder
 			for i := range len(input) {
 				delta := input[i : i+1]
@@ -132,6 +133,28 @@ func TestQwenTextSplitWithinRune(t *testing.T) {
 				}
 			} else if thinking.String() != input || content.Len() != 0 {
 				t.Fatalf("incorrect thinking: %q, %q", content.String(), thinking.String())
+			}
+		})
+	}
+}
+
+func TestQwenHeldWhitespacePerDelta(t *testing.T) {
+	for _, name := range []string{"qwen3-coder", "qwen3.5", "qwen3-thinking", "qwen3-vl-thinking"} {
+		t.Run(name, func(t *testing.T) {
+			p := ParserForName(name)
+			p.Init(nil, nil, nil)
+			for _, step := range []struct{ input, output string }{
+				{"begin", "begin"}, {" \t", ""}, {"\u2003", ""}, {"line\n", " \t\u2003line"},
+				{"  ", ""}, {"next ", "\n  next"}, {"<", ""}, {"xyz", " <xyz"},
+				{"\n", ""}, {"<", ""}, {"tool_", ""}, {"call>", ""},
+			} {
+				c, th, calls, err := p.Add(step.input, false)
+				if err != nil || len(calls) != 0 || c+th != step.output {
+					t.Fatalf("%q: content=%q thinking=%q calls=%v err=%v; want %q", step.input, c, th, calls, err, step.output)
+				}
+				if (name == "qwen3-coder" && th != "") || (name != "qwen3-coder" && c != "") {
+					t.Fatalf("%q emitted in wrong channel", step.input)
+				}
 			}
 		})
 	}
@@ -171,9 +194,28 @@ func BenchmarkQwenTextDelta(b *testing.B) {
 			p := ParserForName(name)
 			p.Init(nil, nil, nil)
 			for b.Loop() {
-				c, th, _, err := p.Add(" café", false)
-				if c+th != " café" || err != nil {
+				c, th, _, err := p.Add(" cafÃ©", false)
+				if c+th != " cafÃ©" || err != nil {
 					b.Fatal(c, th, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkQwenCodeWhitespace(b *testing.B) {
+	for _, name := range []string{"qwen3-coder", "qwen3.5"} {
+		b.Run(name, func(b *testing.B) {
+			p := ParserForName(name)
+			p.Init(nil, nil, nil)
+			p.Add("begin", false)
+			chunks := []string{"\n", "    ", "if", " ready", ":", "\n", "    ", "    ", "return", " value"}
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, chunk := range chunks {
+					if _, _, _, err := p.Add(chunk, false); err != nil {
+						b.Fatal(err)
+					}
 				}
 			}
 		})
@@ -199,7 +241,7 @@ func TestNestedToolDelimitersAndReuse(t *testing.T) {
 			if text != "" {
 				t.Fatalf("previous request leaked into content: %q", text)
 			}
-			stream := deepseekToolCallBeginTag + "invalid" + deepseekToolCallEndTag + f.callOpen + "ação" + f.callArgsEnd + deepseekToolCallEndTag + deepseekToolCallsEndTag
+			stream := deepseekToolCallBeginTag + "invalid" + deepseekToolCallEndTag + f.callOpen + "aÃ§Ã£o" + f.callArgsEnd + deepseekToolCallEndTag + deepseekToolCallsEndTag
 			var calls []api.ToolCall
 			for i := range len(stream) {
 				c, th, got, err := p.Add(stream[i:i+1], false)
@@ -211,7 +253,7 @@ func TestNestedToolDelimitersAndReuse(t *testing.T) {
 			if len(calls) != 1 || calls[0].Function.Name != "write" || calls[0].Function.Index != 0 {
 				t.Fatalf("unexpected calls: %#v", calls)
 			}
-			if v, _ := calls[0].Function.Arguments.Get("value"); v != "ação" {
+			if v, _ := calls[0].Function.Arguments.Get("value"); v != "aÃ§Ã£o" {
 				t.Fatalf("argument: %v", v)
 			}
 			p.Add(f.outputsOpen+"result", false)

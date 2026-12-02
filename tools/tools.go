@@ -24,9 +24,16 @@ type Parser struct {
 	state  toolsState
 	buffer []byte
 	n      int
+
+	object        jsonSpan
+	ending        jsonSpan
+	bufferExposed bool
 }
 
+// GetBuffer exposes mutable pending bytes. Such callers can change delimiters
+// between chunks, so their parser must keep scanning the full buffer.
 func (p *Parser) GetBuffer() []byte {
+	p.bufferExposed = true
 	return p.buffer
 }
 
@@ -56,7 +63,20 @@ func (p *Parser) Add(s string) (calls []api.ToolCall, content string) {
 		return nil, s
 	}
 
+	// Most text chunks cannot contain even the first byte of the delimiter.
+	// Forward those directly when no partial tag was carried from the last one.
+	if p.state == toolsState_LookingForTag && len(p.buffer) == 0 && p.tag != "" && strings.IndexByte(s, p.tag[0]) < 0 {
+		if (p.tag == "{" || p.tag == "[") && strings.TrimSpace(s) != "" {
+			p.state = toolsState_Done
+		}
+		p.buffer = []byte{}
+		return nil, s
+	}
+
 	p.buffer = append(p.buffer, s...)
+	if p.bufferExposed {
+		p.object, p.ending = jsonSpan{}, jsonSpan{}
+	}
 
 	if p.state == toolsState_LookingForTag {
 		i, found := p.findTag()
@@ -86,6 +106,7 @@ func (p *Parser) Add(s string) (calls []api.ToolCall, content string) {
 		p.state = toolsState_ToolCalling
 	}
 
+	buffered := len(p.buffer)
 	for {
 		call := p.parseToolCall()
 		if call == nil {
@@ -99,6 +120,9 @@ func (p *Parser) Add(s string) (calls []api.ToolCall, content string) {
 		p.state = toolsState_Done
 		content = string(p.buffer)
 		p.buffer = []byte{}
+	} else if !p.bufferExposed && len(calls) != 0 && buffered >= 64<<10 && len(p.buffer) <= 4096 {
+		// A trailing delimiter must not keep a large, consumed argument alive.
+		p.buffer = bytes.Clone(p.buffer)
 	}
 
 	return calls, content
@@ -126,13 +150,18 @@ func (p *Parser) findTag() (int, bool) {
 // parseToolCall finds the next complete tool call in the buffer
 // incrementing n and advancing the buffer.
 func (p *Parser) parseToolCall() *api.ToolCall {
+	// Every supported argument form requires a complete JSON object. Wait for
+	// it before looking up tool names in a potentially long, partial argument.
+	if !p.object.advance(p.buffer, '{', '}', true) {
+		return nil
+	}
 	tool, end := findTool(p.tools, p.buffer)
 	if tool == nil {
 		return nil
 	}
 
 	var argsMap map[string]any
-	if found, i := findArguments(tool, p.buffer); found == nil {
+	if found, i := p.object.findArguments(tool, p.buffer); found == nil {
 		return nil
 	} else {
 		argsMap = found
@@ -156,6 +185,7 @@ func (p *Parser) parseToolCall() *api.ToolCall {
 
 	p.n++
 	p.buffer = p.buffer[end:]
+	p.object, p.ending = jsonSpan{}, jsonSpan{}
 	return tc
 }
 
@@ -231,115 +261,65 @@ func findTool(tools []api.Tool, buf []byte) (*api.Tool, int) {
 // objects for functions that have all-optional parameters
 // e.g. `{"name": "get_conditions", "arguments": {}}` will work but
 // `{"name": "get_conditions"}` will not currently work
-func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
-	if len(buffer) == 0 {
-		return nil, 0
+func (span *jsonSpan) findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
+	for span.advance(buffer, '{', '}', true) {
+		var data map[string]any
+		if err := json.Unmarshal(buffer[span.start:span.next], &data); err != nil {
+			span.complete = false
+			continue
+		}
+		if args, found := toolArgumentObject(tool, data); found {
+			return args, span.next - 1
+		}
+		return data, span.next - 1
 	}
-
-	start := -1
-	var braces int
-	var inString, escaped bool
-
-	for i := range buffer {
-		c := buffer[i]
-
-		if escaped {
-			escaped = false
-			continue
-		}
-
-		if c == '\\' {
-			escaped = true
-			continue
-		}
-
-		if c == '"' {
-			inString = !inString
-			continue
-		}
-
-		if inString {
-			continue
-		}
-
-		if c == '{' {
-			if braces == 0 {
-				start = i
-			}
-			braces++
-		} else if c == '}' {
-			braces--
-			if braces == 0 && start != -1 {
-				object := buffer[start : i+1]
-
-				var data map[string]any
-				if err := json.Unmarshal(object, &data); err != nil {
-					// not a valid object, keep looking
-					start = -1
-					continue
-				}
-
-				var findObject func(obj map[string]any) (map[string]any, bool)
-				findObject = func(obj map[string]any) (map[string]any, bool) {
-					findMap := func(name string, obj map[string]any) (map[string]any, bool) {
-						if args, ok := obj[name].(map[string]any); ok {
-							return args, true
-						}
-						if argsStr, ok := obj[name].(string); ok {
-							var argsData map[string]interface{}
-							if err := json.Unmarshal([]byte(argsStr), &argsData); err == nil {
-								return argsData, ok
-							}
-						}
-						return nil, false
-					}
-					if _, hasName := obj["name"]; hasName {
-						if args, ok := findMap("arguments", obj); ok {
-							return args, true
-						}
-						if args, ok := findMap("parameters", obj); ok {
-							return args, true
-						}
-						return nil, true
-					}
-					if args, ok := findMap(tool.Function.Name, obj); ok {
-						return args, true
-					}
-
-					for _, v := range obj {
-						switch child := v.(type) {
-						case map[string]any:
-							if result, found := findObject(child); found {
-								return result, true
-							}
-						case []any:
-							for _, item := range child {
-								if childObj, ok := item.(map[string]any); ok {
-									if result, found := findObject(childObj); found {
-										return result, true
-									}
-								}
-							}
-						}
-					}
-
-					return nil, false
-				}
-
-				if args, found := findObject(data); found {
-					return args, i
-				}
-
-				return data, i
-			}
-
-			if braces < 0 {
-				braces = 0
-			}
-		}
-	}
-
 	return nil, 0
+}
+
+func toolArgumentObject(tool *api.Tool, obj map[string]any) (map[string]any, bool) {
+	findMap := func(name string, obj map[string]any) (map[string]any, bool) {
+		if args, ok := obj[name].(map[string]any); ok {
+			return args, true
+		}
+		if argsStr, ok := obj[name].(string); ok {
+			var argsData map[string]interface{}
+			if err := json.Unmarshal([]byte(argsStr), &argsData); err == nil {
+				return argsData, ok
+			}
+		}
+		return nil, false
+	}
+	if _, hasName := obj["name"]; hasName {
+		if args, ok := findMap("arguments", obj); ok {
+			return args, true
+		}
+		if args, ok := findMap("parameters", obj); ok {
+			return args, true
+		}
+		return nil, true
+	}
+	if args, ok := findMap(tool.Function.Name, obj); ok {
+		return args, true
+	}
+
+	for _, v := range obj {
+		switch child := v.(type) {
+		case map[string]any:
+			if result, found := toolArgumentObject(tool, child); found {
+				return result, true
+			}
+		case []any:
+			for _, item := range child {
+				if childObj, ok := item.(map[string]any); ok {
+					if result, found := toolArgumentObject(tool, childObj); found {
+						return result, true
+					}
+				}
+			}
+		}
+	}
+
+	return nil, false
 }
 
 // done checks if the parser is done parsing by looking
@@ -347,44 +327,56 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 // for closing tags as {} or [] pairs may not always
 // represent tool calls and we need to send the content back
 func (p *Parser) done() bool {
-	var open, close rune
 	switch p.tag {
 	case "{":
-		open, close = '{', '}'
+		return p.ending.advance(p.buffer, '{', '}', false)
 	case "[":
-		open, close = '[', ']'
+		return p.ending.advance(p.buffer, '[', ']', false)
 	default:
 		return false
 	}
+}
 
-	var count int
-	var inString, escaped bool
-	for _, c := range p.buffer {
-		if escaped {
-			escaped = false
+// jsonSpan tracks the first complete delimited value in a growing buffer.
+// The indices remain valid across appends, even when the backing array moves.
+type jsonSpan struct {
+	start, next, depth        int
+	quoted, escaped, complete bool
+}
+
+func (span *jsonSpan) advance(buf []byte, open, close byte, ignoreStrayClose bool) bool {
+	if span.complete {
+		return true
+	}
+	for i := span.next; i < len(buf); i++ {
+		c := buf[i]
+		switch {
+		case span.escaped:
+			span.escaped = false
+		case c == '\\':
+			span.escaped = true
+		case c == '"':
+			span.quoted = !span.quoted
+		case span.quoted:
 			continue
-		}
-		if c == '\\' {
-			escaped = true
-			continue
-		}
-		if c == '"' {
-			inString = !inString
-			continue
-		}
-		if inString {
-			continue
-		}
-		if c == byte(open) {
-			count++
-		} else if c == byte(close) {
-			count--
-			if count == 0 {
+		case c == open:
+			if span.depth == 0 {
+				span.start = i
+			}
+			span.depth++
+		case c == close:
+			if ignoreStrayClose && span.depth == 0 {
+				continue
+			}
+			span.depth--
+			if span.depth == 0 {
+				span.next = i + 1
+				span.complete = true
 				return true
 			}
 		}
 	}
-
+	span.next = len(buf)
 	return false
 }
 

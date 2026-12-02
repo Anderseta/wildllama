@@ -787,6 +787,61 @@ func TestParser(t *testing.T) {
 	}
 }
 
+func TestStreamToolBoundaries(t *testing.T) {
+	catalog := []api.Tool{{Function: api.ToolFunction{Name: "write_file"}}}
+	for _, tag := range []string{"{", "[", "<tool_call>"} {
+		t.Run(tag, func(t *testing.T) {
+			p := NewParserWithTag(catalog, tag)
+			const object = `{"name":"write_file","arguments":{"text":"} ] \" \\ ação"}}`
+			prefix := tag
+			if tag == "{" {
+				prefix = ""
+			}
+			stream := prefix + object
+			for i := range len(stream) {
+				calls, _ := p.Add(stream[i : i+1])
+				if i+1 < len(stream) {
+					if len(calls) != 0 {
+						t.Fatalf("partial call at byte %d", i)
+					}
+					continue
+				}
+				if len(calls) != 1 || calls[0].Function.Index != 0 {
+					t.Fatalf("expected a complete tool call, got %v", calls)
+				}
+				if v, _ := calls[0].Function.Arguments.Get("text"); v != `} ] " \ ação` {
+					t.Fatalf("wrong argument %q", v)
+				}
+			}
+		})
+	}
+	t.Run("tool name after object", func(t *testing.T) {
+		p := NewParserWithTag(catalog, "<tool_call>")
+		for _, s := range []string{`<tool_call>{broken}{"text":"ready"}`, "write_f"} {
+			if calls, _ := p.Add(s); len(calls) > 0 {
+				t.Fatalf("early call %v", calls)
+			}
+		}
+		calls, _ := p.Add("ile ")
+		if len(calls) != 1 {
+			t.Fatalf("expected tool name in next chunk, got %v", calls)
+		}
+		if v, _ := calls[0].Function.Arguments.Get("text"); v != "ready" {
+			t.Fatalf("wrong argument %q", v)
+		}
+	})
+	t.Run("edited pending bytes", func(t *testing.T) {
+		p := NewParserWithTag(catalog, "<tool_call>")
+		p.Add(`<tool_call>{"name":"write_file","arguments":{"x":"a"} `)
+		view := p.GetBuffer()
+		p.Add("")
+		view[len(view)-1] = '}'
+		if calls, _ := p.Add(""); len(calls) != 1 {
+			t.Fatalf("missed completed call after editing the buffer: %v", calls)
+		}
+	})
+}
+
 func TestDone(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -1354,7 +1409,8 @@ func TestFindArguments(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, _ := findArguments(&api.Tool{Function: api.ToolFunction{Name: tt.tool}}, tt.buffer)
+			var span jsonSpan
+			got, _ := span.findArguments(&api.Tool{Function: api.ToolFunction{Name: tt.tool}}, tt.buffer)
 
 			if diff := cmp.Diff(got, tt.want); diff != "" {
 				t.Errorf("findArguments() args mismatch (-got +want):\n%s", diff)

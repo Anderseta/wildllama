@@ -22,6 +22,30 @@ import (
 	"time"
 )
 
+func TestImageRunnerEnvironmentIsolation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("Hf_HuB_CaChE", "replaced")
+	t.Setenv("WildLLAMA_WAN_Attention", "cleared")
+	t.Setenv("WILDLLAMA_WAN_ATTENTION_EXTRA", "Retain=Mixed/Case")
+	env := isolatedEnvironment(Config{RunnerPath: filepath.Join(dir, "sd-cli"), WorkDir: dir}, dir)
+	found := 0
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		switch {
+		case strings.EqualFold(key, "HF_HUB_CACHE"):
+			found++
+			if key != "HF_HUB_CACHE" || value != filepath.Join(dir, "hf/hub") {
+				t.Fatalf("wrong isolated cache %q", entry)
+			}
+		case strings.EqualFold(key, "WILDLLAMA_WAN_ATTENTION"):
+			t.Fatal("inherited attention override")
+		}
+	}
+	if found != 1 || !slices.Contains(env, "WILDLLAMA_WAN_ATTENTION_EXTRA=Retain=Mixed/Case") {
+		t.Fatal("duplicate/missing cache or changed unrelated variable")
+	}
+}
+
 func TestMain(m *testing.M) {
 	if mode := os.Getenv("WILDIMAGE_FAKE_CHILD"); mode != "" {
 		fakeChild(mode)

@@ -60,6 +60,27 @@ func TestNamed(t *testing.T) {
 	}
 }
 
+func TestNamedEditLimitUsesRunes(t *testing.T) {
+	entries, err := templatesOnce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	longest := entries[0]
+	for _, entry := range entries {
+		if len(entry.Template) > len(longest.Template) {
+			longest = entry
+		}
+	}
+	for _, n := range []int{0, 1, 99, 100, 1 << 16} {
+		matched, err := Named(strings.Repeat("猫", n) + longest.Template)
+		if n < 100 && (err != nil || matched != longest) {
+			t.Fatalf("%d insertions: got %v, %v", n, matched, err)
+		} else if n >= 100 && (err == nil || matched != nil) {
+			t.Fatalf("matched a template after %d insertions", n)
+		}
+	}
+}
+
 func TestTemplate(t *testing.T) {
 	cases := make(map[string][]api.Message)
 	for _, mm := range [][]api.Message{

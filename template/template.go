@@ -7,13 +7,13 @@ import (
 	"errors"
 	"io"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 	"sync"
 	"text/template"
 	"text/template/parse"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agnivade/levenshtein"
 
@@ -75,20 +75,54 @@ func Named(s string) (*named, error) {
 		return nil, err
 	}
 
-	var template *named
-	score := math.MaxInt
 	for _, t := range templates {
-		if s := levenshtein.ComputeDistance(s, t.Template); s < score {
-			score = s
+		if s == t.Template {
+			return t, nil
+		}
+	}
+
+	// Each edit can change the rune count by at most one. Discard
+	// templates that cannot beat the acceptance limit or the best match.
+	length := utf8.RuneCountInString(s)
+	var template *named
+	score := 100
+	for _, t := range templates {
+		if diff := length - utf8.RuneCountInString(t.Template); diff >= score || diff <= -score {
+			continue
+		}
+		if distance := templateDistance(s, t.Template); distance < score {
+			score = distance
 			template = t
 		}
 	}
 
-	if score < 100 {
+	if template != nil {
 		return template, nil
 	}
 
 	return nil, errors.New("no matching template found")
+}
+
+// Identical leading and trailing runes don't affect edit distance. Catalog
+// variants commonly differ only in a delimiter or a few whitespace characters.
+func templateDistance(a, b string) int {
+	for len(a) > 0 && len(b) > 0 {
+		x, nx := utf8.DecodeRuneInString(a)
+		y, ny := utf8.DecodeRuneInString(b)
+		if x != y {
+			break
+		}
+		a, b = a[nx:], b[ny:]
+	}
+	for len(a) > 0 && len(b) > 0 {
+		x, nx := utf8.DecodeLastRuneInString(a)
+		y, ny := utf8.DecodeLastRuneInString(b)
+		if x != y {
+			break
+		}
+		a, b = a[:len(a)-nx], b[:len(b)-ny]
+	}
+	return levenshtein.ComputeDistance(a, b)
 }
 
 var DefaultTemplate, _ = Parse("{{ .Prompt }}")

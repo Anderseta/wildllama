@@ -333,6 +333,24 @@ func TestFromChatRequest_ToolMessageEmptyArrayContent(t *testing.T) {
 	}
 }
 
+func TestFromChatRequestAdjacentTextAndMedia(t *testing.T) {
+	text := func(s string) any { return map[string]any{"type": "text", "text": s} }
+	audio := map[string]any{"type": "input_audio", "input_audio": map[string]any{"data": "AQID"}}
+	parts := []any{text(""), text("A"), text(""), text(" B"), audio, text(""), audio, text("ça"), text("")}
+	resp, err := FromChatRequest(ChatCompletionRequest{Messages: []Message{{Role: "user", Content: parts}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Messages) != 4 || resp.Messages[0].Content != "A B" || resp.Messages[3].Content != "ça" {
+		t.Fatalf("incorrect text runs: %#v", resp.Messages)
+	}
+	for _, m := range resp.Messages[1:3] {
+		if len(m.Images) != 1 || string(m.Images[0]) != "\x01\x02\x03" || m.Content != "" {
+			t.Fatalf("incorrect audio part: %#v", m)
+		}
+	}
+}
+
 func TestFromCompleteRequest_Basic(t *testing.T) {
 	temp := float32(0.8)
 	req := CompletionRequest{

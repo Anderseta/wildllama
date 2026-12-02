@@ -663,6 +663,17 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 			if len(content) == 0 && len(msg.ToolCalls) == 0 && msg.Reasoning == "" && base.ToolName == "" && base.ToolCallID == "" {
 				continue
 			}
+			if len(content) == 1 {
+				if part, ok := content[0].(map[string]any); ok && part["type"] == "text" {
+					text, ok := part["text"].(string)
+					if !ok {
+						return nil, errors.New("invalid message format")
+					}
+					base.Content = text
+					messages = append(messages, base)
+					break
+				}
+			}
 			var err error
 			messages, err = appendMessageParts(messages, base, content)
 			if err != nil {
@@ -777,23 +788,35 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 
 // appendMessageParts preserves media order while joining adjacent text from the same turn.
 func appendMessageParts(messages []api.Message, base api.Message, content []any) ([]api.Message, error) {
-	var textParts strings.Builder
+	// Most runs contain a single text part beside an image or audio item.
+	// Join adjacent fragments once, borrowing the original string for one.
+	var firstText string
+	var textStart, textBytes int
 	start := len(messages)
-	flushText := func() {
-		if textParts.Len() > 0 {
+	flushText := func(end int) {
+		if textBytes > 0 {
 			part := base
-			part.Content = textParts.String()
+			part.Content = firstText
+			if textBytes > len(firstText) {
+				var joined strings.Builder
+				joined.Grow(textBytes)
+				for _, item := range content[textStart:end] {
+					// These parts were validated in the main loop.
+					joined.WriteString(item.(map[string]any)["text"].(string))
+				}
+				part.Content = joined.String()
+			}
 			messages = append(messages, part)
-			textParts.Reset()
+			textBytes = 0
 		}
 	}
-	appendMedia := func(data api.ImageData) {
-		flushText()
+	appendMedia := func(data api.ImageData, index int) {
+		flushText(index)
 		part := base
 		part.Images = []api.ImageData{data}
 		messages = append(messages, part)
 	}
-	for _, c := range content {
+	for i, c := range content {
 		data, ok := c.(map[string]any)
 		if !ok {
 			return nil, errors.New("invalid message format")
@@ -804,11 +827,11 @@ func appendMessageParts(messages []api.Message, base api.Message, content []any)
 			if !ok {
 				return nil, errors.New("invalid message format")
 			}
-			if len(content) == 1 && text != "" {
-				base.Content = text
-				return append(messages, base), nil
+			if textBytes == 0 {
+				firstText = text
+				textStart = i
 			}
-			textParts.WriteString(text)
+			textBytes += len(text)
 		case "image_url":
 			var url string
 			if urlMap, ok := data["image_url"].(map[string]any); ok {
@@ -826,7 +849,7 @@ func appendMessageParts(messages []api.Message, base api.Message, content []any)
 				return nil, err
 			}
 
-			appendMedia(img)
+			appendMedia(img, i)
 		case "input_audio":
 			audioMap, ok := data["input_audio"].(map[string]any)
 			if !ok {
@@ -840,12 +863,12 @@ func appendMessageParts(messages []api.Message, base api.Message, content []any)
 			if err != nil {
 				return nil, fmt.Errorf("invalid input_audio base64 data: %w", err)
 			}
-			appendMedia(audioBytes)
+			appendMedia(audioBytes, i)
 		default:
 			return nil, errors.New("invalid message format")
 		}
 	}
-	flushText()
+	flushText(len(content))
 	if len(messages) == start {
 		messages = append(messages, base)
 	}

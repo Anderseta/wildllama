@@ -75,13 +75,38 @@ func plainQwenDelta(s string) bool {
 	return last != utf8.RuneError && !unicode.IsSpace(last) && !logutil.TraceEnabled(context.Background())
 }
 
+// Between plain text fragments these parsers retain only trailing whitespace
+// and, optionally, a partial tag. Every partial Qwen tag ends in a
+// non-whitespace byte. A new tag-free fragment can therefore resolve the
+// pending whitespace without scanning or copying that prefix a second time.
+func splitQwenTextDelta(buf *strings.Builder, chunk string) (string, bool) {
+	if chunk == "" || !utf8.RuneStart(chunk[0]) || strings.IndexByte(chunk, '<') >= 0 || logutil.TraceEnabled(context.Background()) {
+		return "", false
+	}
+	all := buf.String()
+	if previous := all[:len(all)-len(chunk)]; previous != "" {
+		last, _ := utf8.DecodeLastRuneInString(previous)
+		if !unicode.IsSpace(last) {
+			return "", false
+		}
+	}
+	tail := trailingWhitespaceLen(chunk)
+	if tail == len(chunk) {
+		return "", true
+	}
+	end := len(all) - tail
+	buf.Reset()
+	buf.WriteString(all[end:])
+	return all[:end], true
+}
+
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	if p.state == qwenParserState_LookingForToolStart && p.acc.Len() == 0 && plainQwenDelta(s) {
 		return s, "", nil, nil
 	}
 	p.acc.WriteString(s)
 
-	events := p.parseEvents()
+	events := p.parseDelta(s)
 	if done {
 		switch p.state {
 		case qwenParserState_LookingForToolStart:
@@ -118,6 +143,18 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 	}
 
 	return sb.String(), "", toolCalls, nil
+}
+
+func (p *Qwen3CoderParser) parseDelta(chunk string) []qwenEvent {
+	if p.state == qwenParserState_LookingForToolStart {
+		if text, ok := splitQwenTextDelta(&p.acc, chunk); ok {
+			if text == "" {
+				return nil
+			}
+			return []qwenEvent{qwenEventContent{content: text}}
+		}
+	}
+	return p.parseEvents()
 }
 
 func (p *Qwen3CoderParser) parseEvents() []qwenEvent {
