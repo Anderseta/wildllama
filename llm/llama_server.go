@@ -328,7 +328,10 @@ func (s *llamaServerRunner) tokenizerAddsBOS() bool {
 
 func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req CompletionRequest) (any, error) {
 	prompt := s.completionPrompt(req.Prompt, req.LeadingBOS)
-	if !req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(prompt) < s.options.NumCtx {
+	noShift := s.requestDisablesShift(req.Shift)
+	// The native media processor needs the original placeholders and counts
+	// the projected embeddings itself. A text-only tokenization cannot do that.
+	if len(req.Media) > 0 || (!noShift && (!req.Truncate || s.options.NumCtx <= 1 || len(prompt) < s.options.NumCtx)) {
 		return prompt, nil
 	}
 
@@ -337,6 +340,12 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 		return nil, err
 	}
 
+	if noShift {
+		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, len(tokens))
+		if err != nil {
+			return nil, err
+		}
+	}
 	fullPromptLimit := s.options.NumCtx - 1
 	// An empty token array means a batch of zero prompts to llama-server.
 	if len(tokens) == 0 {
@@ -369,6 +378,21 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 
 	slog.Warn("truncating input prompt", "limit", limit, "prompt", len(tokens), "keep", nKeep, "new", len(truncated))
 	return truncated, nil
+}
+
+func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
+	return !shift && s.launch.config.ContextShift && len(s.launch.projectors) == 0 && s.options.NumCtx > 1
+}
+
+func noShiftNumPredict(requested, context, promptTokens int) (int, error) {
+	remaining := context - promptTokens
+	if remaining <= 0 {
+		return 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+	}
+	if requested < 0 || requested > remaining {
+		return remaining, nil
+	}
+	return requested, nil
 }
 
 func contextShiftPromptLimit(numCtx, numKeep int) int {
@@ -1764,7 +1788,7 @@ type llamaServerCompletionRequest struct {
 	CachePrompt         bool            `json:"cache_prompt"`
 	ReturnProgress      bool            `json:"return_progress,omitempty"`
 	ResponseFields      []string        `json:"response_fields,omitempty"`
-	NPredict            int             `json:"n_predict,omitempty"`
+	NPredict            int             `json:"n_predict"`
 	NKeep               int             `json:"n_keep,omitempty"`
 	Temperature         float32         `json:"temperature"`
 	TopK                int             `json:"top_k"`
@@ -2005,6 +2029,10 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 
 	if req.Options == nil {
 		opts := api.DefaultOptions()
+		req.Options = &opts
+	} else if s.requestDisablesShift(req.Shift) {
+		// The request-local cap must not mutate the caller's shared options.
+		opts := *req.Options
 		req.Options = &opts
 	}
 
@@ -2386,6 +2414,27 @@ func (s *llamaServerRunner) PrepareChatSnapshot(ctx context.Context, req ChatReq
 	if err != nil || body == nil {
 		return count, nil, err
 	}
+	if s.requestDisablesShift(req.Shift) {
+		opts := s.boundedChatOptions(req.Options)
+		capped, err := noShiftNumPredict(opts.NumPredict, s.options.NumCtx, count)
+		if err != nil {
+			// The caller may still fit a shorter candidate during history truncation.
+			return count, nil, nil
+		}
+		if capped != opts.NumPredict {
+			opts.NumPredict = capped
+			req.Options = opts
+			data, err := s.llamaServerChatRequest(req, true)
+			if err != nil {
+				return 0, nil, err
+			}
+			buffer, err := encodeLlamaServerChatRequest(data)
+			if err != nil {
+				return 0, nil, err
+			}
+			body, key = buffer.Bytes(), "" // the budget differs from the prepared wire body
+		}
+	}
 	// Capture the wire bytes and the decoding option, never the original history.
 	decode := ChatRequest{TopLogprobs: req.TopLogprobs, CheckpointSession: req.CheckpointSession}
 	submit := func(ctx context.Context, fn func(ChatResponse)) error {
@@ -2504,6 +2553,17 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 
 	if wire == nil {
 		req.Options = s.boundedChatOptions(req.Options)
+		if s.requestDisablesShift(req.Shift) {
+			_, count, err := s.ApplyChatTemplateWithTokenCount(ctx, req)
+			if err != nil {
+				return err
+			}
+			req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, count)
+			if err != nil {
+				return err
+			}
+			key = "" // a previously prepared request could have a different budget
+		}
 		data, err := s.llamaServerChatRequest(req, true)
 		if err != nil {
 			return err

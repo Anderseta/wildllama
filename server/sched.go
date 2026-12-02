@@ -191,11 +191,19 @@ func schedulerModelKey(m *Model) string {
 }
 
 func resolveContextShift(shift *bool, m *Model) bool {
+	if m != nil && len(m.ProjectorPaths) != 0 {
+		return false
+	}
 	if shift != nil {
 		return *shift
 	}
 
 	return supportsContextShift(m)
+}
+
+// A capable runner can enforce a smaller generation budget for a no-shift request.
+func launchContextShift(shift *bool, m *Model) bool {
+	return resolveContextShift(nil, m) || resolveContextShift(shift, m)
 }
 
 func supportsContextShift(m *Model) bool {
@@ -266,7 +274,7 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 
 	contextShift := false
 	if m.ModelPath != "" {
-		contextShift = resolveContextShift(shift, m)
+		contextShift = launchContextShift(shift, m)
 	}
 
 	req := &LlmRequest{
@@ -888,7 +896,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 			estimate := llm.EstimateServerVRAM(req.model.ModelPath, f, req.opts, numParallel)
 			predicted := estimate.Total()
-			req.contextShift = resolveContextShift(req.shift, req.model)
+			req.contextShift = launchContextShift(req.shift, req.model)
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = req.contextShift
 			// An exact prior signature is useful before placement as well as
@@ -1080,7 +1088,7 @@ iGPUScan:
 	trainContext := modelTrainContext(f)
 	if effectiveNumCtx := llama.ContextLength(); req.model.ModelPath != "" && effectiveNumCtx > 0 {
 		req.opts.NumCtx = effectiveNumCtx
-		req.contextShift = resolveContextShift(req.shift, req.model)
+		req.contextShift = launchContextShift(req.shift, req.model)
 	}
 	runnerName := loadedRunnerName(req.model, llama)
 	runner := &runnerRef{
@@ -1870,7 +1878,7 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 	if req.model.ModelPath != "" {
 		contextShift = resolveContextShift(req.shift, req.model)
 	}
-	if runner.contextShift != contextShift {
+	if contextShift && !runner.contextShift {
 		return false
 	}
 

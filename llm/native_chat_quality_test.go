@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -298,6 +299,63 @@ func TestNativeChatPreparedBodyMatchesGeneration(t *testing.T) {
 			}
 			if opts.NumPredict != 1000 {
 				t.Fatal("preparation or generation changed the caller's options")
+			}
+		})
+	}
+}
+
+func TestNoShiftPreparedSnapshotUsesCountedHistory(t *testing.T) {
+	for _, tc := range []struct {
+		requested, promptTokens, expected int
+		useKey                            bool
+	}{{200, 17, 47, false}, {2, 17, 2, true}, {200, 64, 0, false}} {
+		t.Run(strconv.Itoa(tc.requested)+"-"+strconv.Itoa(tc.promptTokens), func(t *testing.T) {
+			const key = "prepared-no-shift"
+			var reqData struct {
+				NPredict int           `json:"n_predict"`
+				Messages []api.Message `json:"messages"`
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/health":
+					io.WriteString(w, `{"status":"ok"}`)
+				case "/apply-template":
+					json.NewEncoder(w).Encode(map[string]any{"token_count": tc.promptTokens, "prepared": true})
+				case "/v1/chat/completions":
+					if err := json.NewDecoder(r.Body).Decode(&reqData); err != nil {
+						t.Error(err)
+					}
+					if (r.Header.Get(preparedChatHeader) == key) != tc.useKey {
+						t.Error("mismatched cached request identity")
+					}
+					io.WriteString(w, "data: "+`{"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":1,"predicted_n":1}}`+"\n\n")
+					io.WriteString(w, "data: [DONE]\n\n")
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+			r := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd(),
+				sem: semaphore.NewWeighted(1), options: api.Options{Runner: api.Runner{NumCtx: 64}},
+				launch: llamaServerLaunchConfig{config: LlamaServerConfig{ContextShift: true}}}
+			opts := api.DefaultOptions()
+			opts.NumPredict = tc.requested
+			req := ChatRequest{Options: &opts, Messages: []api.Message{{Role: "user", Content: "original"}}}
+			n, submit, err := r.PrepareChatSnapshot(t.Context(), req, key, 64)
+			if err != nil || n != tc.promptTokens || (submit != nil) != (n < 64) {
+				t.Fatalf("count=%d submit=%t error=%v", n, submit != nil, err)
+			}
+			if submit != nil {
+				req.Messages[0].Content = "edited after preparation"
+				if err := submit(t.Context(), func(ChatResponse) {}); err != nil {
+					t.Fatal(err)
+				}
+				if reqData.NPredict != tc.expected || len(reqData.Messages) != 1 || reqData.Messages[0].Content != "original" {
+					t.Errorf("unexpected snapshot: %+v", reqData)
+				}
+			}
+			if opts.NumPredict != tc.requested {
+				t.Error("shared options changed")
 			}
 		})
 	}
