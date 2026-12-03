@@ -668,6 +668,41 @@ func TestToListCompletionUsesModelIdentity(t *testing.T) {
 	}
 }
 
+func TestCompletionLogprobSplitUTF8Offsets(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tokens []api.TokenLogprob
+		want   []int
+	}{
+		{"accent", []api.TokenLogprob{{Token: "�", Bytes: []int{0xc3}}, {Token: "�", Bytes: []int{0xa7}}, {Token: "!"}}, []int{0, 0, 1}},
+		{"emoji and adjacent characters", []api.TokenLogprob{
+			{Token: "a�", Bytes: []int{'a', 0xf0}}, {Token: "�", Bytes: []int{0x9f}}, {Token: "�", Bytes: []int{0x8c}}, {Token: "�é", Bytes: []int{0xbf, 0xc3, 0xa9}}, {Token: "end"},
+		}, []int{0, 1, 1, 1, 3}},
+		{"incomplete then ASCII", []api.TokenLogprob{{Token: "�", Bytes: []int{0xe2}}, {Token: "�", Bytes: []int{0x82}}, {Token: "ok"}, {Token: "!"}}, []int{0, 0, 2, 4}},
+		{"empty and fallback", []api.TokenLogprob{{Token: "ação"}, {Token: "<empty>", Bytes: []int{}}, {Token: "!"}}, []int{0, 4, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := CompletionStreamState{}
+			var all []api.Logprob
+			var offsets []int
+			for _, token := range tc.tokens {
+				prob := api.Logprob{TokenLogprob: token}
+				all = append(all, prob)
+				chunk := state.Chunk("id", api.GenerateResponse{Logprobs: []api.Logprob{prob}})
+				offsets = append(offsets, chunk.Choices[0].Logprobs.TextOffset...)
+				state.Chunk("id", api.GenerateResponse{})
+			}
+			if diff := cmp.Diff(tc.want, offsets); diff != "" {
+				t.Errorf("streamed offsets (-want +got):\n%s", diff)
+			}
+			result := ToCompletion("id", api.GenerateResponse{Done: true, Logprobs: all})
+			if diff := cmp.Diff(tc.want, result.Choices[0].Logprobs.TextOffset); diff != "" {
+				t.Errorf("aggregated offsets (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestToChatCompletion_WithLogprobs(t *testing.T) {
 	createdAt := time.Unix(1234567890, 0)
 	resp := api.ChatResponse{

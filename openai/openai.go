@@ -483,25 +483,78 @@ func ToUsageGenerate(r api.GenerateResponse) Usage {
 
 // ToCompletion converts an api.GenerateResponse to Completion
 func ToCompletion(id string, r api.GenerateResponse) Completion {
-	choice, _ := completionChoice(r, 0)
+	var offset completionTextOffset
 	return Completion{
 		Id:                id,
 		Object:            "text_completion",
 		Created:           r.CreatedAt.Unix(),
 		Model:             r.Model,
 		SystemFingerprint: "fp_ollama",
-		Choices:           []CompleteChunkChoice{choice},
+		Choices:           []CompleteChunkChoice{offset.choice(r)},
 		Usage:             ToUsageGenerate(r),
 	}
 }
 
-func completionChoice(r api.GenerateResponse, offset int) (CompleteChunkChoice, int) {
+// A token's display name may be a replacement character or a byte label.
+// Use its original bytes, retaining only an incomplete UTF-8 prefix between tokens.
+type completionTextOffset struct {
+	runes      int
+	pending    [utf8.UTFMax]byte
+	pendingLen int
+}
+
+func (s *completionTextOffset) addByte(b byte) int {
+	if s.pendingLen == 0 && b < utf8.RuneSelf {
+		s.runes++
+		return s.runes - 1
+	}
+	s.pending[s.pendingLen] = b
+	prefix := s.pending[:s.pendingLen+1]
+	if !utf8.FullRune(prefix) {
+		s.pendingLen++
+		return s.runes
+	}
+	_, size := utf8.DecodeRune(prefix)
+	if size == 1 && s.pendingLen != 0 {
+		// The new byte cannot complete the prefix. Count each invalid prefix
+		// byte as RuneError and process the new byte as a fresh start.
+		s.runes += s.pendingLen
+		s.pendingLen = 0
+		return s.addByte(b)
+	}
+	s.pendingLen = 0
+	s.runes++
+	return s.runes - 1
+}
+
+func (s *completionTextOffset) addToken(token api.TokenLogprob) int {
+	n := len(token.Bytes)
+	if token.Bytes == nil {
+		n = len(token.Token)
+	}
+	start := s.runes
+	for i := 0; i < n; i++ {
+		var b byte
+		if token.Bytes == nil {
+			b = token.Token[i]
+		} else {
+			b = byte(token.Bytes[i])
+		}
+		pos := s.addByte(b)
+		if i == 0 {
+			start = pos
+		}
+	}
+	return start
+}
+
+func (s *completionTextOffset) choice(r api.GenerateResponse) CompleteChunkChoice {
 	choice := CompleteChunkChoice{Text: r.Response}
 	if r.DoneReason != "" {
 		choice.FinishReason = &r.DoneReason
 	}
 	if len(r.Logprobs) == 0 {
-		return choice, offset
+		return choice
 	}
 	n := len(r.Logprobs)
 	probs := &CompletionLogprobs{Tokens: make([]string, n), TokenLogprobs: make([]float64, n),
@@ -509,8 +562,7 @@ func completionChoice(r api.GenerateResponse, offset int) (CompleteChunkChoice, 
 	for i, lp := range r.Logprobs {
 		probs.Tokens[i] = lp.Token
 		probs.TokenLogprobs[i] = lp.Logprob
-		probs.TextOffset[i] = offset
-		offset += utf8.RuneCountInString(lp.Token)
+		probs.TextOffset[i] = s.addToken(lp.TokenLogprob)
 		top := make(map[string]float64, len(lp.TopLogprobs)+1)
 		for _, alt := range lp.TopLogprobs {
 			if previous, found := top[alt.Token]; !found || alt.Logprob > previous {
@@ -521,14 +573,14 @@ func completionChoice(r api.GenerateResponse, offset int) (CompleteChunkChoice, 
 		probs.TopLogprobs[i] = top
 	}
 	choice.Logprobs = probs
-	return choice, offset
+	return choice
 }
 
 // CompletionStreamState holds the first timestamp and token text offset for
 // one stream, including tokens emitted while a parser buffers visible text.
 type CompletionStreamState struct {
 	createdAt  time.Time
-	textOffset int
+	textOffset completionTextOffset
 }
 
 // ToCompleteChunk converts an api.GenerateResponse to CompletionChunk
@@ -543,15 +595,13 @@ func (s *CompletionStreamState) Chunk(id string, r api.GenerateResponse) Complet
 			s.createdAt = time.Now()
 		}
 	}
-	choice, next := completionChoice(r, s.textOffset)
-	s.textOffset = next
 	return CompletionChunk{
 		Id:                id,
 		Object:            "text_completion",
 		Created:           s.createdAt.Unix(),
 		Model:             r.Model,
 		SystemFingerprint: "fp_ollama",
-		Choices:           []CompleteChunkChoice{choice},
+		Choices:           []CompleteChunkChoice{s.textOffset.choice(r)},
 	}
 }
 
