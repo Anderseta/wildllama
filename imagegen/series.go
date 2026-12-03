@@ -212,14 +212,15 @@ func (s *imageSeriesRun) publish(path string) (err error) {
 	}
 	size := image.Pt(s.width, s.height)
 	if s.compose != nil {
-		size, err = s.compose(img, dest)
-		if err == nil {
-			_ = os.Remove(path)
+		composed := filepath.Join(s.staging, "composite.png")
+		size, err = s.compose(img, composed)
+		if err != nil {
+			return err
 		}
-	} else {
-		err = os.Rename(path, dest)
+		_ = os.Remove(path)
+		path = composed
 	}
-	if err != nil {
+	if err := publishOutput(path, dest); err != nil {
 		return err
 	}
 	s.last = Result{Path: dest, Width: size.X, Height: size.Y, Seed: item.Seed, MIMEType: "image/png", RunnerRevision: s.revision,

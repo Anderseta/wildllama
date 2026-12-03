@@ -22,6 +22,35 @@ func admissionLimits() inferenceLimits {
 	return inferenceLimits{InFlight: 1, Queue: 8, BodyBytes: 64, MemoryBytes: 8 << 20, EmbedItems: 2, DecodedBytes: 16, OutputBytes: 1 << 20}
 }
 
+func TestAdmissionLetsLargeWaitingRequestRun(t *testing.T) {
+	limits := admissionLimits()
+	limits.MemoryBytes, limits.InFlight = 100, 3
+	a := &inferenceAdmission{limits: limits, active: 1, bytes: 50}
+	large := &admissionWaiter{weight: 100, ready: make(chan struct{})}
+	a.waiting = append(a.waiting, large)
+	// A busy server keeps getting smaller chats while an embedding batch waits.
+	grants := 0
+	for range 24 {
+		small := &admissionWaiter{weight: 20, interactive: true, ready: make(chan struct{})}
+		a.waiting = append(a.waiting, small)
+		a.grantLocked()
+		if !small.granted {
+			break
+		}
+		grants++
+		(&inferenceReservation{admission: a, waiter: small}).release()
+	}
+	if grants == 0 || grants == 24 || large.granted {
+		t.Fatalf("small requests granted while the larger one waited: %d", grants)
+	}
+	a.active--
+	a.bytes -= 50
+	a.grantLocked()
+	if !large.granted || a.active != 1 || a.bytes != 100 {
+		t.Fatalf("freed budget did not reach oldest request: %+v", a)
+	}
+}
+
 func waitAdmissionQueue(t *testing.T, a *inferenceAdmission, count int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
@@ -35,6 +64,54 @@ func waitAdmissionQueue(t *testing.T, a *inferenceAdmission, count int) {
 		runtime.Gosched()
 	}
 	t.Fatalf("admission queue did not reach %d", count)
+}
+
+func TestAdmissionCancellationReleasesProtectedQueue(t *testing.T) {
+	limits := admissionLimits()
+	limits.MemoryBytes, limits.InFlight = 100, 3
+	a := &inferenceAdmission{limits: limits}
+	release, err := a.acquire(t.Context(), 50, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	large := make(chan error, 1)
+	go func() {
+		_, err := a.acquire(ctx, 100, false)
+		large <- err
+	}()
+	waitAdmissionQueue(t, a, 1)
+	for range 4 {
+		releaseSmall, err := a.acquire(t.Context(), 20, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		releaseSmall()
+	}
+	ready := make(chan error, 1)
+	go func() {
+		done, err := a.acquire(t.Context(), 20, true)
+		if err == nil {
+			done()
+		}
+		ready <- err
+	}()
+	waitAdmissionQueue(t, a, 2)
+	cancel()
+	if err := <-large; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-ready:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelling the protected request did not wake the next waiter")
+	}
 }
 
 func TestInferenceAdmissionPriorityAndCancellation(t *testing.T) {

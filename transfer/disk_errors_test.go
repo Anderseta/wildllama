@@ -37,7 +37,7 @@ func TestTransferCopyReportsActualShortAndFailedWrites(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
 			hash := sha256.New()
-			n, err := downloader.copy(ctx, cancel, failedTransferWriter{err: failure, short: short}, strings.NewReader("abcdef"), hash)
+			n, err := downloader.copy(ctx, cancel, failedTransferWriter{err: failure, short: short}, strings.NewReader("abcdef"), hash, 6)
 			require.Equal(t, int64(2), n)
 			require.Equal(t, int64(2), tracker.completed.Load())
 			if short {

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +49,7 @@ var errInferenceBusy = errors.New("inference queue is full; retry when capacity 
 var errInferenceSize = errors.New("request exceeds the configured inference memory budget")
 
 type admissionWaiter struct {
+	bypassed    int
 	weight      int64
 	interactive bool
 	ready       chan struct{}
@@ -128,12 +130,23 @@ func (s *Server) requestAdmission() *inferenceAdmission {
 }
 
 func (a *inferenceAdmission) grantLocked() {
-	for a.active < a.limits.InFlight {
+	const maxBypasses = 4
+	for len(a.waiting) > 0 && a.active < a.limits.InFlight {
 		selected := -1
-		preferInteractive := a.interactiveBurst < 4
+		free := a.limits.MemoryBytes - a.bytes
+		// Allow small requests to use spare capacity, but eventually drain
+		// enough of it for the oldest waiter. Priority alone cannot do this
+		// when that waiter's reservation never fits between short requests.
+		if a.waiting[0].bypassed >= maxBypasses {
+			if a.waiting[0].weight > free {
+				return
+			}
+			selected = 0
+		}
+		preferInteractive := a.interactiveBurst < maxBypasses
 		for pass := 0; pass < 2 && selected < 0; pass++ {
 			for index, waiter := range a.waiting {
-				if waiter.weight <= a.limits.MemoryBytes-a.bytes && waiter.interactive == preferInteractive {
+				if waiter.weight <= free && waiter.interactive == preferInteractive {
 					selected = index
 					break
 				}
@@ -143,13 +156,16 @@ func (a *inferenceAdmission) grantLocked() {
 		if selected < 0 {
 			return
 		}
+		if selected > 0 {
+			a.waiting[0].bypassed++
+		}
 		waiter := a.waiting[selected]
-		a.waiting = append(a.waiting[:selected], a.waiting[selected+1:]...)
+		a.waiting = slices.Delete(a.waiting, selected, selected+1)
 		waiter.granted = true
 		a.active++
 		a.bytes += waiter.weight
 		if waiter.interactive {
-			a.interactiveBurst++
+			a.interactiveBurst = min(a.interactiveBurst+1, maxBypasses)
 		} else {
 			a.interactiveBurst = 0
 		}
@@ -195,7 +211,7 @@ func (a *inferenceAdmission) acquireReservation(ctx context.Context, weight int6
 		if !granted {
 			for index, item := range a.waiting {
 				if item == waiter {
-					a.waiting = append(a.waiting[:index], a.waiting[index+1:]...)
+					a.waiting = slices.Delete(a.waiting, index, index+1)
 					break
 				}
 			}

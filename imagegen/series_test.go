@@ -232,6 +232,41 @@ func TestImageSeriesPublicationAndResume(t *testing.T) {
 	}
 }
 
+func TestEditedSeriesCollisionDuringComposition(t *testing.T) {
+	dst, staging := t.TempDir(), t.TempDir()
+	final := filepath.Join(dst, "one.png")
+	run := &imageSeriesRun{
+		plan: &ImageSeries{Outputs: []SeriesOutput{{"one.png", 1}}, Publish: func(int, Result) error {
+			t.Fatal("published a colliding result")
+			return nil
+		}},
+		staging: staging, destination: dst, width: 64, height: 64,
+		compose: func(img image.Image, output string) (image.Point, error) {
+			// Simulate another export winning while the mask is being composed.
+			if err := os.WriteFile(final, []byte("other complete export"), 0600); err != nil {
+				return image.Point{}, err
+			}
+			return img.Bounds().Size(), os.WriteFile(output, []byte("composed"), 0600)
+		},
+	}
+	staged := filepath.Join(staging, "0.png")
+	f, err := os.Create(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = png.Encode(f, image.NewGray(image.Rect(0, 0, 64, 64)))
+	if closeErr := f.Close(); closeErr != nil || err != nil {
+		t.Fatal(closeErr, err)
+	}
+	if err := run.publish(staged); err == nil {
+		t.Fatal("expected publication to fail")
+	}
+	data, err := os.ReadFile(final)
+	if err != nil || string(data) != "other complete export" {
+		t.Fatalf("lost concurrently published file: %q, %v", data, err)
+	}
+}
+
 func TestImageSeriesBudgetsAndDestinations(t *testing.T) {
 	p := Profile{Width: 1536, Height: 1024}
 	if group := seriesGroupSize(p, Request{}); group < 5 || group > 32 {

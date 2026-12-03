@@ -250,6 +250,15 @@ func NewRedirectClient(baseURL string, allowPrivate bool) *http.Client {
 	return client
 }
 
+// NewRegistryBlobClient reads ranges served by the registry itself. Attach
+// its credentials at the transport boundary so redirects never copy them.
+func NewRegistryBlobClient(baseURL string, allowPrivate bool, authorization string) *http.Client {
+	client := checkedClient(baseURL, allowPrivate)
+	client.Transport.(*checkedTransport).registryAuthorization = authorization
+	client.CheckRedirect = nil // use the standard bounded redirect loop
+	return client
+}
+
 // checkedClient exempts the exact registry origin selected by the caller.
 func checkedClient(baseURL string, allowPrivate bool) *http.Client {
 	return newCheckedClient(baseURL, allowPrivate, true)
@@ -323,12 +332,13 @@ func newTransferTransport(proxy *url.URL, dial func(context.Context, string, str
 // shared mutable proxy address is unsafe when direct and proxied requests
 // run concurrently.
 type checkedTransport struct {
-	baseURL         string
-	base            *url.URL
-	allowPrivate    bool
-	direct          *http.Transport
-	mu              sync.Mutex
-	proxyTransports map[proxyTransportKey]*http.Transport
+	baseURL               string
+	base                  *url.URL
+	allowPrivate          bool
+	direct                *http.Transport
+	mu                    sync.Mutex
+	proxyTransports       map[proxyTransportKey]*http.Transport
+	registryAuthorization string
 }
 
 type proxyTransportKey struct {
@@ -340,6 +350,9 @@ func (t *checkedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		if err := ValidateRedirectTarget(req.Context(), req.URL, t.baseURL, t.allowPrivate); err != nil {
 			return nil, err
 		}
+	} else if t.registryAuthorization != "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", t.registryAuthorization)
 	}
 	proxy, err := proxyFromEnvironment(req)
 	if err != nil {

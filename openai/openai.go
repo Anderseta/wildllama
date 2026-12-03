@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
@@ -66,10 +67,18 @@ type ChunkChoice struct {
 }
 
 type CompleteChunkChoice struct {
-	Text         string          `json:"text"`
-	Index        int             `json:"index"`
-	FinishReason *string         `json:"finish_reason"`
-	Logprobs     *ChoiceLogprobs `json:"logprobs,omitempty"`
+	Text         string              `json:"text"`
+	Index        int                 `json:"index"`
+	FinishReason *string             `json:"finish_reason"`
+	Logprobs     *CompletionLogprobs `json:"logprobs,omitempty"`
+}
+
+// Text completions use parallel arrays, unlike chat completion logprobs.
+type CompletionLogprobs struct {
+	Tokens        []string             `json:"tokens"`
+	TokenLogprobs []float64            `json:"token_logprobs"`
+	TopLogprobs   []map[string]float64 `json:"top_logprobs"`
+	TextOffset    []int                `json:"text_offset"`
 }
 
 type PromptTokensDetails struct {
@@ -190,7 +199,7 @@ type CompletionRequest struct {
 	Stream           bool           `json:"stream"`
 	StreamOptions    *StreamOptions `json:"stream_options"`
 	Temperature      *float32       `json:"temperature"`
-	TopP             float32        `json:"top_p"`
+	TopP             *float32       `json:"top_p"`
 	Suffix           string         `json:"suffix"`
 	Logprobs         *int           `json:"logprobs"`
 	DebugRenderOnly  bool           `json:"_debug_render_only"`
@@ -474,44 +483,75 @@ func ToUsageGenerate(r api.GenerateResponse) Usage {
 
 // ToCompletion converts an api.GenerateResponse to Completion
 func ToCompletion(id string, r api.GenerateResponse) Completion {
+	choice, _ := completionChoice(r, 0)
 	return Completion{
 		Id:                id,
 		Object:            "text_completion",
 		Created:           r.CreatedAt.Unix(),
 		Model:             r.Model,
 		SystemFingerprint: "fp_ollama",
-		Choices: []CompleteChunkChoice{{
-			Text:  r.Response,
-			Index: 0,
-			FinishReason: func(reason string) *string {
-				if len(reason) > 0 {
-					return &reason
-				}
-				return nil
-			}(r.DoneReason),
-		}},
-		Usage: ToUsageGenerate(r),
+		Choices:           []CompleteChunkChoice{choice},
+		Usage:             ToUsageGenerate(r),
 	}
+}
+
+func completionChoice(r api.GenerateResponse, offset int) (CompleteChunkChoice, int) {
+	choice := CompleteChunkChoice{Text: r.Response}
+	if r.DoneReason != "" {
+		choice.FinishReason = &r.DoneReason
+	}
+	if len(r.Logprobs) == 0 {
+		return choice, offset
+	}
+	n := len(r.Logprobs)
+	probs := &CompletionLogprobs{Tokens: make([]string, n), TokenLogprobs: make([]float64, n),
+		TopLogprobs: make([]map[string]float64, n), TextOffset: make([]int, n)}
+	for i, lp := range r.Logprobs {
+		probs.Tokens[i] = lp.Token
+		probs.TokenLogprobs[i] = lp.Logprob
+		probs.TextOffset[i] = offset
+		offset += utf8.RuneCountInString(lp.Token)
+		top := make(map[string]float64, len(lp.TopLogprobs)+1)
+		for _, alt := range lp.TopLogprobs {
+			if previous, found := top[alt.Token]; !found || alt.Logprob > previous {
+				top[alt.Token] = alt.Logprob
+			}
+		}
+		top[lp.Token] = lp.Logprob
+		probs.TopLogprobs[i] = top
+	}
+	choice.Logprobs = probs
+	return choice, offset
+}
+
+// CompletionStreamState holds the first timestamp and token text offset for
+// one stream, including tokens emitted while a parser buffers visible text.
+type CompletionStreamState struct {
+	createdAt  time.Time
+	textOffset int
 }
 
 // ToCompleteChunk converts an api.GenerateResponse to CompletionChunk
 func ToCompleteChunk(id string, r api.GenerateResponse) CompletionChunk {
+	return new(CompletionStreamState).Chunk(id, r)
+}
+
+func (s *CompletionStreamState) Chunk(id string, r api.GenerateResponse) CompletionChunk {
+	if s.createdAt.IsZero() {
+		s.createdAt = r.CreatedAt
+		if s.createdAt.IsZero() {
+			s.createdAt = time.Now()
+		}
+	}
+	choice, next := completionChoice(r, s.textOffset)
+	s.textOffset = next
 	return CompletionChunk{
 		Id:                id,
 		Object:            "text_completion",
-		Created:           time.Now().Unix(),
+		Created:           s.createdAt.Unix(),
 		Model:             r.Model,
 		SystemFingerprint: "fp_ollama",
-		Choices: []CompleteChunkChoice{{
-			Text:  r.Response,
-			Index: 0,
-			FinishReason: func(reason string) *string {
-				if len(reason) > 0 {
-					return &reason
-				}
-				return nil
-			}(r.DoneReason),
-		}},
+		Choices:           []CompleteChunkChoice{choice},
 	}
 }
 
@@ -960,15 +1000,18 @@ func FromCompleteRequest(r CompletionRequest) (api.GenerateRequest, error) {
 
 	options["presence_penalty"] = r.PresencePenalty
 
-	if r.TopP != 0.0 {
-		options["top_p"] = r.TopP
+	if r.TopP != nil {
+		options["top_p"] = *r.TopP
 	} else {
 		options["top_p"] = 1.0
 	}
 
 	var logprobs bool
 	var topLogprobs int
-	if r.Logprobs != nil && *r.Logprobs > 0 {
+	if r.Logprobs != nil {
+		if *r.Logprobs < 0 {
+			return api.GenerateRequest{}, errors.New("logprobs must be non-negative")
+		}
 		logprobs = true
 		topLogprobs = *r.Logprobs
 	}

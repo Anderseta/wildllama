@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -109,6 +110,50 @@ func TestTransferRejectsWrongResumedRangeWithoutReadingOrRetry(t *testing.T) {
 	contents, err := os.ReadFile(partial)
 	if err != nil || string(contents) != "old" || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) || downloader.progress.completed.Load() != 0 {
 		t.Fatalf("valid partial state changed: contents=%q size=%d error=%v", contents, after.Size(), err)
+	}
+}
+
+func TestTransferSeeOtherAndPermanentRedirects(t *testing.T) {
+	for _, code := range []int{http.StatusSeeOther, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/content" {
+					http.Redirect(w, r, "/content", code)
+					return
+				}
+				fmt.Fprint(w, "test")
+			}))
+			defer server.Close()
+			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("test"))), Size: 4}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := Download(ctx, DownloadOptions{Blobs: []Blob{blob}, BaseURL: server.URL, DestDir: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDownloadStallDeadlineIncludesResponseHeaders(t *testing.T) {
+	for _, discovery := range []bool{true, false} {
+		t.Run(fmt.Sprintf("discovery-%v", discovery), func(t *testing.T) {
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hits.Add(1) == 1 && !discovery {
+					fmt.Fprint(w, "data")
+					return
+				}
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+			d := &downloader{baseURL: server.URL, destDir: t.TempDir(), client: server.Client(), stallTimeout: 45 * time.Millisecond}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err := d.downloadOnce(ctx, Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("data"))), Size: 4})
+			if !errors.Is(err, errStalled) || ctx.Err() != nil {
+				t.Fatalf("result %v, parent %v", err, ctx.Err())
+			}
+		})
 	}
 }
 

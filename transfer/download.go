@@ -12,7 +12,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -100,6 +102,9 @@ func download(ctx context.Context, opts DownloadOptions) error {
 	var total, alreadyCompleted, remaining int64
 	seen := make(map[string]int64, len(opts.Blobs))
 	for _, blob := range opts.Blobs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if size, ok := seen[blob.Digest]; ok {
 			if size != blob.Size {
 				return fmt.Errorf("conflicting sizes for blob %s", blob.Digest)
@@ -137,8 +142,13 @@ func download(ctx context.Context, opts DownloadOptions) error {
 		return nil
 	}
 
+	client := opts.Client
+	if client == nil {
+		client = checkedClient(opts.BaseURL, opts.AllowPrivateHosts)
+		defer client.CloseIdleConnections()
+	}
 	d := &downloader{
-		client:         cmp.Or(opts.Client, checkedClient(opts.BaseURL, opts.AllowPrivateHosts)),
+		client:         client,
 		baseURL:        opts.BaseURL,
 		destDir:        opts.DestDir,
 		repository:     cmp.Or(opts.Repository, "library/_"),
@@ -157,20 +167,19 @@ func download(ctx context.Context, opts DownloadOptions) error {
 	d.bodySem = semaphore.NewWeighted(int64(max(1, opts.BodyConcurrency)))
 
 	concurrency := max(1, cmp.Or(opts.Concurrency, DefaultDownloadConcurrency))
-	sem := semaphore.NewWeighted(int64(concurrency))
-
 	start := time.Now()
-	g, ctx := errgroup.WithContext(ctx)
+	g, workers := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
 	for _, blob := range blobs {
-		g.Go(func() error {
-			if err := sem.Acquire(ctx, 1); err != nil {
-				return err
-			}
-			defer sem.Release(1)
-			return d.download(ctx, blob)
-		})
+		if workers.Err() != nil {
+			break
+		}
+		g.Go(func() error { return d.download(workers, blob) })
 	}
 	err := g.Wait()
+	if err == nil {
+		err = ctx.Err()
+	}
 	elapsed := time.Since(start)
 	done := d.progress.completed.Load() - alreadyCompleted
 	mbps := float64(done) / 1e6 / max(0.001, elapsed.Seconds())
@@ -185,6 +194,43 @@ func download(ctx context.Context, opts DownloadOptions) error {
 }
 
 func (d *downloader) download(ctx context.Context, blob Blob) error {
+	// Separate model pulls can share a tensor. The resumable file and its
+	// rename need one owner across calls, not just within one manifest.
+	dest, err := filepath.Abs(filepath.Join(d.destDir, digestToPath(blob.Digest)))
+	if err != nil {
+		return err
+	}
+	key := dest
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	done := make(chan struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		active, loaded := activeBlobFiles.LoadOrStore(key, done)
+		if !loaded {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-active.(chan struct{}):
+		}
+	}
+	defer func() {
+		activeBlobFiles.Delete(key)
+		close(done)
+	}()
+	// Another caller may have published between preflight and acquisition.
+	if fi, err := os.Stat(dest); err == nil && fi.Mode().IsRegular() && fi.Size() == blob.Size {
+		d.progress.add(blob.Size)
+		return nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
 	var lastErr error
 	var slowRetries, stallRetries, retries int
 	attempt := 0
@@ -247,6 +293,8 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 	return fmt.Errorf("%w: %w", errMaxRetriesExceeded, lastErr)
 }
 
+var activeBlobFiles sync.Map // absolute destination -> chan struct{} closed after publication or failure
+
 func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error) {
 	if d.logger != nil {
 		d.logger.Debug("downloading blob", "digest", blob.Digest, "size", blob.Size)
@@ -303,8 +351,7 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error)
 
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	req.Header.Set("User-Agent", d.userAgent)
-	// Add auth only for same-host (not CDN)
-	if u.Host == baseURL.Host {
+	if sameOrigin(u, baseURL) {
 		if t := d.authToken(); t != "" {
 			req.Header.Set("Authorization", "Bearer "+t)
 		}
@@ -313,7 +360,7 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error)
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingSize))
 	}
 
-	resp, err := d.client.Do(req)
+	resp, err := d.getHeaders(req, cancel)
 	if err != nil {
 		return 0, err
 	}
@@ -332,6 +379,26 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error)
 		return n, err // bytes credited to progress, to roll back on failure
 	}
 	return n - existingSize, nil
+}
+
+// The body watchdog begins after the response opens. Bound the preceding
+// wait independently so a silent registry cannot hold a transfer slot.
+func (d *downloader) getHeaders(req *http.Request, cancel context.CancelCauseFunc) (*http.Response, error) {
+	if d.stallTimeout <= 0 {
+		return d.client.Do(req)
+	}
+	timer := time.AfterFunc(d.stallTimeout, func() { cancel(errStalled) })
+	resp, err := d.client.Do(req)
+	if !timer.Stop() {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if cause := context.Cause(req.Context()); cause != nil {
+			return nil, cause
+		}
+		return nil, errStalled
+	}
+	return resp, err
 }
 
 type partialFileReader struct {
@@ -408,8 +475,13 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 	if reservation != nil {
 		destination = reservedDiskWriter{writer: f, reservation: reservation}
 	}
-	n, err := d.copy(ctx, cancel, destination, r, h)
+	n, err := d.copy(ctx, cancel, destination, r, h, blob.Size-existingSize)
 	if err != nil {
+		if errors.Is(err, ErrInvalidDownloadRange) {
+			// This response exceeded its declared range. Retain only the
+			// verified offset from before this attempt.
+			err = errors.Join(err, f.Truncate(existingSize))
+		}
 		// Don't remove .tmp here — download() handles cleanup based on blob size
 		return existingSize + n, err
 	}
@@ -431,7 +503,7 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 
 // copy streams src to dst, cancelling the caller's request context when the
 // transfer stalls or falls far behind the median speed.
-func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, dst io.Writer, src io.Reader, h io.Writer) (int64, error) {
+func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, dst io.Writer, src io.Reader, h io.Writer, size int64) (int64, error) {
 	var n atomic.Int64
 	var lastRead atomic.Int64
 	lastRead.Store(time.Now().UnixNano())
@@ -475,7 +547,14 @@ func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, d
 			return n.Load(), err
 		}
 
-		nr, err := src.Read(buf)
+		remaining := size - n.Load()
+		// Read at most one byte past the advertised end, even for chunked
+		// responses. Never charge or write that byte to the partial file.
+		nr, err := src.Read(buf[:min(int64(len(buf))-1, remaining)+1])
+		overlong := int64(nr) > remaining
+		if overlong {
+			nr = int(remaining)
+		}
 		if nr > 0 {
 			lastRead.Store(time.Now().UnixNano())
 			nw, writeErr := dst.Write(buf[:nr])
@@ -493,7 +572,16 @@ func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, d
 				return n.Load(), io.ErrShortWrite
 			}
 		}
+		if overlong {
+			return n.Load(), fmt.Errorf("%w: body exceeds expected size", ErrInvalidDownloadRange)
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			return n.Load(), cause
+		}
 		if err == io.EOF {
+			if n.Load() != size {
+				return n.Load(), io.ErrUnexpectedEOF
+			}
 			return n.Load(), nil
 		}
 		if err != nil {
@@ -506,16 +594,24 @@ func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, d
 // Uses GET (not HEAD) because registries may return 200 for HEAD without
 // redirecting to CDN, while GET triggers the actual CDN redirect.
 func (d *downloader) resolve(ctx context.Context, rawURL string) (*url.URL, error) {
-	u, _ := url.Parse(rawURL)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
 	for range 10 {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return nil, err
+		}
 		req.Header.Set("User-Agent", d.userAgent)
 		prev := d.authToken()
 		if prev != "" {
 			req.Header.Set("Authorization", "Bearer "+prev)
 		}
 
-		resp, err := d.client.Do(req)
+		resp, err := d.getHeaders(req, cancel)
 		if err != nil {
 			return nil, err
 		}
@@ -534,12 +630,15 @@ func (d *downloader) resolve(ctx context.Context, rawURL string) (*url.URL, erro
 			if err := d.refreshToken(ctx, ch, prev); err != nil {
 				return nil, err
 			}
-		case http.StatusTemporaryRedirect, http.StatusFound, http.StatusMovedPermanently:
-			loc, _ := resp.Location()
+		case http.StatusTemporaryRedirect, http.StatusPermanentRedirect, http.StatusFound, http.StatusSeeOther, http.StatusMovedPermanently:
+			loc, err := resp.Location()
+			if err != nil {
+				return nil, err
+			}
 			if err := ValidateRedirectScheme(loc, d.baseURL); err != nil {
 				return nil, err
 			}
-			if loc.Host != u.Host {
+			if !sameOrigin(loc, u) {
 				if err := ValidateRedirectTarget(ctx, loc, d.baseURL, d.allowPrivate); err != nil {
 					return nil, err
 				}

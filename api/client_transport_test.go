@@ -18,6 +18,89 @@ type transportTestBody struct {
 	closed bool
 }
 
+func TestResultEndpointsRequireAResponse(t *testing.T) {
+	for _, data := range []string{"", " \r\n", "null"} {
+		body := &transportTestBody{reader: strings.NewReader(data)}
+		result, err := transportTestClient(200, body).Embed(t.Context(), &EmbedRequest{})
+		if err == nil || result != nil || !body.closed {
+			t.Fatalf("body %q produced %v, err %v, closed %v", data, result, err, body.closed)
+		}
+	}
+	// Older servers acknowledge a successful model copy with an empty body.
+	body := &transportTestBody{reader: strings.NewReader("")}
+	if _, err := transportTestClient(200, body).Copy(t.Context(), &CopyRequest{}); err != nil {
+		t.Fatalf("legacy copy acknowledgement: %v", err)
+	}
+}
+
+func TestHTTPErrorBodyAcrossLinesAndStatus(t *testing.T) {
+	for _, streamed := range []bool{false, true} {
+		body := &transportTestBody{reader: strings.NewReader("{\n  \"error\":\"temporarily busy\",\n  \"StatusCode\":404\n}")}
+		client := transportTestClient(503, body)
+		var err error
+		if streamed {
+			err = client.Chat(t.Context(), &ChatRequest{}, func(ChatResponse) error { t.Fatal("unexpected result"); return nil })
+		} else {
+			_, err = client.List(t.Context())
+		}
+		var status StatusError
+		if !errors.As(err, &status) || status.StatusCode != 503 || status.ErrorMessage != "temporarily busy" || !body.closed {
+			t.Fatalf("streamed %v returned %v", streamed, err)
+		}
+	}
+}
+
+func TestHTTPErrorDiagnosticBoundAndSignIn(t *testing.T) {
+	body := &transportTestBody{reader: strings.NewReader(strings.Repeat("x", 128<<10))}
+	_, err := transportTestClient(http.StatusBadGateway, body).List(t.Context())
+	var status StatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusBadGateway || !strings.HasSuffix(status.ErrorMessage, "…") || body.read != (64<<10)+1 || !body.closed {
+		t.Fatalf("oversized response: code=%d read=%d closed=%t", status.StatusCode, body.read, body.closed)
+	}
+
+	const signin = "https://example.org/signin"
+	body = &transportTestBody{reader: strings.NewReader("{\n  \"signin_url\": \"" + signin + "\"\n}")}
+	err = transportTestClient(http.StatusUnauthorized, body).Chat(t.Context(), &ChatRequest{}, func(ChatResponse) error {
+		t.Fatal("authorization failure reached response callback")
+		return nil
+	})
+	var auth AuthorizationError
+	if !errors.As(err, &auth) || auth.SigninURL != signin || !body.closed {
+		t.Fatalf("authorization response: %+v closed=%t", auth, body.closed)
+	}
+}
+
+func TestSingleJSONAndStreamFraming(t *testing.T) {
+	disabled := false
+	text := strings.Repeat("x", maxBufferSize+1)
+	body := &transportTestBody{reader: strings.NewReader("{\n\"response\":\"" + text + "\",\n\"done\":true\n}")}
+	calls := 0
+	err := transportTestClient(200, body).Generate(t.Context(), &GenerateRequest{Stream: &disabled}, func(r GenerateResponse) error {
+		calls++
+		if !r.Done || r.Response != text {
+			t.Error("single result changed")
+		}
+		return nil
+	})
+	if err != nil || calls != 1 || !body.closed {
+		t.Fatalf("single JSON: calls=%d err=%v", calls, err)
+	}
+	for _, tc := range []struct {
+		wire      string
+		wantError bool
+	}{
+		{"\r\n \t\n{\"done\":true}\n", false},
+		{"null\n{\"done\":true}\n", true},
+	} {
+		n := 0
+		body := &transportTestBody{reader: strings.NewReader(tc.wire)}
+		err := transportTestClient(200, body).Chat(t.Context(), &ChatRequest{}, func(ChatResponse) error { n++; return nil })
+		if (err != nil) != tc.wantError || (tc.wantError && n != 0) || (!tc.wantError && n != 1) {
+			t.Fatalf("wire %q: calls=%d err=%v", tc.wire, n, err)
+		}
+	}
+}
+
 func (b *transportTestBody) Read(p []byte) (int, error) {
 	n, err := b.reader.Read(p)
 	b.read += n

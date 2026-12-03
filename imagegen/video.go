@@ -455,5 +455,5 @@ func publishWebM(partial, target string, frames, width, height int, requireAudio
 	if err := checkWebM(partial, frames, width, height, requireAudio); err != nil {
 		return fmt.Errorf("incomplete generated video: %w", err)
 	}
-	return os.Rename(partial, target)
+	return publishOutput(partial, target)
 }

@@ -11,11 +11,151 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/transfer"
 )
+
+func TestDownloadRegistryServesBlobDirectly(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	var hits atomic.Int32
+	data := "model weights"
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Error("registry did not receive its token")
+			w.WriteHeader(403)
+			return
+		}
+		if r.URL.Path != "/content" {
+			http.Redirect(w, r, "/content", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.Header.Get("Range") != "" && r.Header.Get("Range") != "bytes=0-12" {
+			t.Errorf("unexpected Range %s", r.Header.Get("Range"))
+		}
+		fmt.Fprint(w, data)
+	}))
+	defer registry.Close()
+	opts := sharedDownloadOptions(registry.URL)
+	opts.regOpts.Token = "test-token"
+	opts.size = int64(len(data))
+	target, err := manifest.BlobsPath(opts.digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := downloadBlob(t.Context(), opts); err != nil {
+		t.Fatalf("direct pull: %v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("requests: got %d, want discovery, redirect and ranged GET", hits.Load())
+	}
+	if body, err := os.ReadFile(target); err != nil || string(body) != data {
+		t.Fatalf("got %q, %v", body, err)
+	}
+}
+
+func TestDownloadReplacesTruncatedCache(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "fresh") }))
+	defer cdn.Close()
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, cdn.URL, 307) }))
+	defer registry.Close()
+	opts := sharedDownloadOptions(registry.URL)
+	opts.size = 5
+	path, err := manifest.BlobsPath(opts.digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hit, err := downloadBlob(t.Context(), opts)
+	if data, readErr := os.ReadFile(path); err != nil || readErr != nil || hit || string(data) != "fresh" {
+		t.Fatalf("hit=%v file=%q pull=%v read=%v", hit, data, err, readErr)
+	}
+}
+
+func TestDownloadRegistryOKWithBlobLocation(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "data") }))
+	defer cdn.Close()
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			t.Error("ranges belong to the advertised CDN")
+			w.WriteHeader(500)
+			return
+		}
+		w.Header().Set("Location", cdn.URL)
+	}))
+	defer registry.Close()
+	opts := sharedDownloadOptions(registry.URL)
+	opts.size = 4
+	if _, err := downloadBlob(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDirectBlobRangeCanMoveToCDN(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	var served atomic.Bool
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Range") != "bytes=0-3" {
+			t.Error("unexpected CDN request headers")
+		}
+		served.Store(true)
+		fmt.Fprint(w, "data")
+	}))
+	defer cdn.Close()
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Error("registry token missing")
+		}
+		if r.Header.Get("Range") != "" {
+			http.Redirect(w, r, cdn.URL, 307)
+			return
+		}
+		fmt.Fprint(w, "data")
+	}))
+	defer registry.Close()
+	opts := sharedDownloadOptions(registry.URL)
+	opts.regOpts.Token = "test-token"
+	opts.size = 4
+	if _, err := downloadBlob(t.Context(), opts); err != nil || !served.Load() {
+		t.Fatalf("served=%v err=%v", served.Load(), err)
+	}
+}
+
+func TestDownloadStopsRepeatedStalls(t *testing.T) {
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	old := downloadStallTimeout
+	downloadStallTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { downloadStallTimeout = old })
+	var hits atomic.Int32
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); <-r.Context().Done() }))
+	defer cdn.Close()
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, cdn.URL, 307) }))
+	defer registry.Close()
+	address, _ := url.Parse(registry.URL)
+	d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Digest: sharedDownloadOptions(registry.URL).digest, Total: 1}
+	d.Parts = []*blobDownloadPart{{blobDownload: d, Size: 1}}
+	ctx, cancel := context.WithTimeout(t.Context(), 1400*time.Millisecond)
+	defer cancel()
+	err := d.run(ctx, address, &registryOptions{Insecure: true})
+	if !errors.Is(err, errMaxRetriesExceeded) || !errors.Is(err, errPartStalled) || hits.Load() != maxRetries {
+		t.Fatalf("attempts=%d err=%v", hits.Load(), err)
+	}
+}
 
 func TestDownloadResumesShortChunkedResponse(t *testing.T) {
 	// Flushing headers leaves the body chunked: the first response ends with

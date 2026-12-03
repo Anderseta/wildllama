@@ -20,6 +20,16 @@ type pngValidator struct {
 	row     []byte
 }
 
+// A hard link publishes the validated bytes without replacing another writer.
+// The engine owns the staging directory and removes leftover names on exit.
+func linkOutput(staged, target string) error {
+	if err := os.Link(staged, target); err != nil {
+		return err
+	}
+	_ = os.Remove(staged)
+	return nil
+}
+
 // Always check the complete file. Compositing also needs decoded pixels.
 func readOutputPNG(path string, width, height int, needPixels bool) (image.Image, error) {
 	return new(pngValidator).readOutput(path, width, height, needPixels)

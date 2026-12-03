@@ -88,6 +88,7 @@ type ChatWriter struct {
 
 type CompleteWriter struct {
 	stream        bool
+	state         openai.CompletionStreamState
 	streamOptions *openai.StreamOptions
 	id            string
 	BaseWriter
@@ -326,10 +327,7 @@ func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
 func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateResponse) error {
 	// completion chunk
 	if w.stream {
-		c := openai.ToCompleteChunk(w.id, generateResponse)
-		if w.streamOptions != nil && w.streamOptions.IncludeUsage {
-			c.Usage = &openai.Usage{}
-		}
+		c := w.state.Chunk(w.id, generateResponse)
 
 		setEventStreamHeader(w.ResponseWriter)
 		if err := w.writeFrame("", c); err != nil {
@@ -743,11 +741,6 @@ type WebSearchResponsesWriter struct {
 	status                int
 	done                  bool
 
-	// Accumulated across loop iterations by runLoop, consumed by
-	// writeWebSearchResponse / writeWebSearchStream.
-	preSearchThinking   string         // reasoning the model emitted before calling web_search
-	preSearchContent    string         // text the model emitted before calling web_search
-	otherToolCalls      []api.ToolCall // non-web_search tool calls from mixed responses
 	finalOutputStreamed bool
 }
 
@@ -921,51 +914,38 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 	if w.inner.stream {
 		setEventStreamHeader(w.ResponseWriter)
 	}
-	final, calls, usage, err := w.runLoop(ctx, initial, call)
+	final, prior, usage, err := w.runLoop(ctx, initial, call)
 	if err != nil {
 		return w.writeWebSearchError(err, usage)
 	}
 	if w.inner.stream {
 		return w.writeWebSearchStream(final, usage)
 	}
-	return w.writeWebSearchResponse(final, calls, usage)
+	return w.writeWebSearchResponse(final, prior, usage)
 }
 
-func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.ChatResponse, call api.ToolCall) (api.ChatResponse, []openai.ResponsesWebSearchCall, api.Metrics, error) {
+func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.ChatResponse, call api.ToolCall) (api.ChatResponse, []openai.ResponsesOutputItem, api.Metrics, error) {
 	messages := append([]api.Message(nil), w.chat.Messages...)
 	tools := append(api.Tools(nil), w.chat.Tools...)
 	usage := initial.Metrics
 	current, currentCall := initial, call
-	calls := make([]openai.ResponsesWebSearchCall, 0, maxWebSearchLoops)
-	var preSearchThinking strings.Builder
-	var preSearchContent strings.Builder
-	var otherToolCalls []api.ToolCall
+	var prior []openai.ResponsesOutputItem
 	currentOutputStreamed := w.streamedInitialOutput
 
 	// Emit response.created / response.in_progress once, before the loop.
 	if w.inner.stream {
 		for _, event := range w.inner.converter.Process(api.ChatResponse{}) {
 			if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-				return api.ChatResponse{}, calls, usage, err
+				return api.ChatResponse{}, nil, usage, err
 			}
 		}
 	}
 
 	for loop := 1; loop <= maxWebSearchLoops; loop++ {
-		// Collect non-web_search tool calls from mixed responses so they can
-		// be surfaced to the client instead of silently dropped.
-		if !w.inner.stream {
-			for _, tc := range current.Message.ToolCalls {
-				if tc.Function.Name != "web_search" {
-					otherToolCalls = append(otherToolCalls, tc)
-				}
-			}
-		}
-
 		if w.inner.stream && currentOutputStreamed {
 			for _, event := range w.inner.converter.FinishMessageItem() {
 				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return api.ChatResponse{}, calls, usage, err
+					return api.ChatResponse{}, nil, usage, err
 				}
 			}
 		}
@@ -976,40 +956,27 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			thinkingResponse := api.ChatResponse{Message: api.Message{Role: "assistant", Thinking: current.Message.Thinking}}
 			for _, event := range w.inner.converter.Process(thinkingResponse) {
 				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return api.ChatResponse{}, calls, usage, err
+					return api.ChatResponse{}, nil, usage, err
 				}
 			}
 		}
-		if current.Message.Thinking != "" && !w.inner.stream {
-			if preSearchThinking.Len() > 0 {
-				preSearchThinking.WriteString("\n")
+		if current.Message.Content != "" && w.inner.stream && !currentOutputStreamed {
+			contentResponse := api.ChatResponse{Message: api.Message{Role: "assistant", Content: current.Message.Content}}
+			for _, event := range w.inner.converter.Process(contentResponse) {
+				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
+					return api.ChatResponse{}, nil, usage, err
+				}
 			}
-			preSearchThinking.WriteString(current.Message.Thinking)
-		}
-		if current.Message.Content != "" {
-			if w.inner.stream && !currentOutputStreamed {
-				contentResponse := api.ChatResponse{Message: api.Message{Role: "assistant", Content: current.Message.Content}}
-				for _, event := range w.inner.converter.Process(contentResponse) {
-					if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-						return api.ChatResponse{}, calls, usage, err
-					}
+			for _, event := range w.inner.converter.FinishMessageItem() {
+				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
+					return api.ChatResponse{}, nil, usage, err
 				}
-				for _, event := range w.inner.converter.FinishMessageItem() {
-					if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-						return api.ChatResponse{}, calls, usage, err
-					}
-				}
-			} else if !w.inner.stream {
-				if preSearchContent.Len() > 0 {
-					preSearchContent.WriteString("\n")
-				}
-				preSearchContent.WriteString(current.Message.Content)
 			}
 		}
 
 		query := extractQueryFromToolCall(&currentCall)
 		if strings.TrimSpace(query) == "" {
-			return api.ChatResponse{}, calls, usage, fmt.Errorf("web_search requires a non-empty string query")
+			return api.ChatResponse{}, nil, usage, fmt.Errorf("web_search requires a non-empty string query")
 		}
 		responseCall := openai.ResponsesWebSearchCall{
 			ID:     fmt.Sprintf("ws_%s_%d", strings.TrimPrefix(w.inner.responseID, "resp_"), loop),
@@ -1023,24 +990,37 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			outputIndex, events = w.inner.converter.StartWebSearchCall(responseCall)
 			for _, event := range events {
 				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return api.ChatResponse{}, calls, usage, err
+					return api.ChatResponse{}, nil, usage, err
 				}
 			}
 		}
 		slog.Debug("executing Responses web search", "loop", loop)
 		searchResponse, err := w.webSearch(ctx, query)
 		if err != nil {
-			return api.ChatResponse{}, calls, usage, err
+			return api.ChatResponse{}, nil, usage, err
 		}
 		slog.Debug("completed Responses web search", "loop", loop, "results", len(searchResponse.Results))
 		if w.inner.stream {
 			for _, event := range w.inner.converter.FinishWebSearchCall(responseCall, outputIndex) {
 				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return api.ChatResponse{}, calls, usage, err
+					return api.ChatResponse{}, nil, usage, err
 				}
 			}
+		} else {
+			msg := current.Message
+			msg.ToolCalls = nil
+			for _, tc := range current.Message.ToolCalls {
+				if tc.Function.Name != "web_search" {
+					msg.ToolCalls = append(msg.ToolCalls, tc)
+				}
+			}
+			if msg.Thinking != "" || msg.Content != "" || len(msg.ToolCalls) != 0 {
+				legID := fmt.Sprintf("%s_leg%d", w.inner.responseID, loop)
+				items := openai.ResponseOutputItems(legID, "msg_"+legID, msg, "completed", w.req)
+				prior = append(prior, items...)
+			}
+			prior = append(prior, openai.WebSearchCallOutputItem(responseCall))
 		}
-		calls = append(calls, responseCall)
 
 		resultContent := formatResponsesWebSearchResults(searchResponse.Results)
 		if loop == maxWebSearchLoops {
@@ -1061,7 +1041,7 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			followUp, err = w.callFollowUp(ctx, messages, tools)
 		}
 		if err != nil {
-			return api.ChatResponse{}, calls, usage, err
+			return api.ChatResponse{}, nil, usage, err
 		}
 		usage.PromptEvalCount += followUp.Metrics.PromptEvalCount
 		usage.PromptEvalCachedCount = addOptionalInts(usage.PromptEvalCachedCount, followUp.Metrics.PromptEvalCachedCount)
@@ -1072,21 +1052,15 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			slog.Debug("preferring web_search tool call over client tool calls in mixed Responses followup")
 		}
 		if !hasWebSearch {
-			w.preSearchThinking = preSearchThinking.String()
-			w.preSearchContent = preSearchContent.String()
-			w.otherToolCalls = otherToolCalls
 			w.finalOutputStreamed = followUpOutputStreamed
 			followUp.Metrics = usage
-			return followUp, calls, usage, nil
+			return followUp, prior, usage, nil
 		}
 		current, currentCall = followUp, next
 		currentOutputStreamed = followUpOutputStreamed
 	}
 
-	w.preSearchThinking = preSearchThinking.String()
-	w.preSearchContent = preSearchContent.String()
-	w.otherToolCalls = otherToolCalls
-	return current, calls, usage, fmt.Errorf("web_search exceeded the maximum of %d calls", maxWebSearchLoops)
+	return current, nil, usage, fmt.Errorf("web_search exceeded the maximum of %d calls", maxWebSearchLoops)
 }
 
 func (w *WebSearchResponsesWriter) loopContext() (context.Context, context.CancelFunc) {
@@ -1202,9 +1176,9 @@ func formatResponsesWebSearchResults(results []api.WebSearchResult) string {
 	return text.String()
 }
 
-func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse, calls []openai.ResponsesWebSearchCall, usage api.Metrics) error {
+func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse, prior []openai.ResponsesOutputItem, usage api.Metrics) error {
 	response := openai.ToResponse(w.inner.model, w.inner.responseID, w.inner.itemID, final, w.req)
-	response.Output = buildResponsesWebSearchOutput(response.Output, w.preSearchThinking, w.preSearchContent, calls, w.otherToolCalls)
+	response.Output = append(prior, response.Output...)
 	if response.Usage != nil {
 		response.Usage.InputTokens = usage.PromptEvalCount
 		response.Usage.OutputTokens = usage.EvalCount
@@ -1214,54 +1188,6 @@ func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse
 	w.ResponseWriter.Header().Set("Content-Type", "application/json")
 	w.done = true
 	return json.NewEncoder(w.ResponseWriter).Encode(response)
-}
-
-// buildResponsesWebSearchOutput assembles the final non-streaming output in
-// model-leg order: pre-search reasoning/text, server and mixed tool calls, then
-// the final model output.
-func buildResponsesWebSearchOutput(output []openai.ResponsesOutputItem, preSearchThinking, preSearchContent string, searchCalls []openai.ResponsesWebSearchCall, otherToolCalls []api.ToolCall) []openai.ResponsesOutputItem {
-	items := make([]openai.ResponsesOutputItem, 0, len(output)+len(searchCalls)+len(otherToolCalls)+2)
-	if preSearchThinking != "" {
-		items = append(items, openai.ResponsesOutputItem{
-			ID:   "rs_presearch",
-			Type: "reasoning",
-			Summary: []openai.ResponsesReasoningSummary{
-				{Type: "summary_text", Text: preSearchThinking},
-			},
-			EncryptedContent: preSearchThinking,
-		})
-	}
-	// pre-search message (if the model emitted content before calling web_search)
-	if preSearchContent != "" {
-		items = append(items, openai.ResponsesOutputItem{
-			ID:     "msg_presearch",
-			Type:   "message",
-			Status: "completed",
-			Role:   "assistant",
-			Content: []openai.ResponsesOutputContent{
-				{Type: "output_text", Text: preSearchContent, Annotations: []any{}, Logprobs: []any{}},
-			},
-		})
-	}
-	// web_search_call items
-	for _, call := range searchCalls {
-		items = append(items, openai.WebSearchCallOutputItem(call))
-	}
-	// function_call items from mixed responses
-	convertedCalls := openai.ToToolCalls(otherToolCalls)
-	for i, tc := range convertedCalls {
-		items = append(items, openai.ResponsesOutputItem{
-			ID:        fmt.Sprintf("fc_mixed_%d", i),
-			Type:      "function_call",
-			Status:    "completed",
-			CallID:    tc.ID,
-			Name:      tc.Function.Name,
-			Arguments: tc.Function.Arguments,
-		})
-	}
-	// remaining items (final reasoning, message, or function calls)
-	items = append(items, output...)
-	return items
 }
 
 func (w *WebSearchResponsesWriter) writeWebSearchStream(final api.ChatResponse, usage api.Metrics) error {

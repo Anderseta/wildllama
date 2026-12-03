@@ -65,10 +65,15 @@ func NewEngine(config Config) (*Engine, error) {
 }
 
 func (e *Engine) Status() RunnerStatus {
+	return e.runnerStatus(context.Background())
+}
+
+func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	status := RunnerStatus{RunnerPath: e.config.RunnerPath, Revision: "unknown", Running: e.done != nil, PID: e.pid, LoRASamplingPresets: true}
-	if e.closed {
+	closed := e.closed
+	e.mu.Unlock()
+	if closed {
 		status.Error = "image engine is closed"
 		return status
 	}
@@ -134,7 +139,7 @@ func (e *Engine) Status() RunnerStatus {
 			status.Error = "runtime manifest does not include this executable"
 			return status
 		}
-		digest, err := conditioningFileIdentity(context.Background(), e.config.RunnerPath, true)
+		digest, err := conditioningFileIdentity(ctx, e.config.RunnerPath, true)
 		if err != nil {
 			status.Error = err.Error()
 			return status
@@ -527,8 +532,33 @@ func within(root, path string) bool {
 }
 
 func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Progress)) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	ctx = WithDiskReserve(ctx, e.config.MinFreeDiskMiB)
-	runnerStatus := e.Status()
+	e.mu.Lock()
+	if e.closed || e.done != nil {
+		e.mu.Unlock()
+		return Result{}, errors.New("image engine is closed or already running")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	e.done = done
+	e.cancel = cancel
+	e.mu.Unlock()
+	defer func() {
+		cancel()
+		e.mu.Lock()
+		e.done = nil
+		e.cancel = nil
+		e.pid = 0
+		close(done)
+		e.mu.Unlock()
+	}()
+	runnerStatus := e.runnerStatus(ctx)
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	if !runnerStatus.Ready {
 		return Result{}, errors.New(runnerStatus.Error)
 	}
@@ -603,30 +633,10 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if err := CheckDiskSpace(ctx, e.config.WorkDir, 16<<20); err != nil {
 		return Result{}, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
 	var diskGuard <-chan error
 	if e.config.MinFreeDiskMiB > 0 {
 		diskGuard = monitorImageDisks(ctx, cancel, []string{e.config.WorkDir, filepath.Dir(output)})
 	}
-	e.mu.Lock()
-	if e.closed || e.done != nil {
-		e.mu.Unlock()
-		cancel()
-		return Result{}, errors.New("image engine is closed or already running")
-	}
-	done := make(chan struct{})
-	e.done = done
-	e.cancel = cancel
-	e.mu.Unlock()
-	defer func() {
-		cancel()
-		e.mu.Lock()
-		e.done = nil
-		e.cancel = nil
-		e.pid = 0
-		close(done)
-		e.mu.Unlock()
-	}()
 	for _, dir := range []string{e.config.WorkDir, filepath.Dir(output)} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return Result{}, err
@@ -643,15 +653,18 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	defer os.RemoveAll(jobDir)
 	finalPath := output
-	if r.Video != nil {
-		output = filepath.Join(filepath.Dir(output), filepath.Base(jobDir)+"-"+filepath.Base(output))
-		defer os.Remove(output)
+	// A second engine or exporter may claim the destination during inference.
+	// Keep all native writes and retry cleanup private until validation succeeds.
+	staging, err := os.MkdirTemp(filepath.Dir(finalPath), ".wildimage-")
+	if err != nil {
+		return Result{}, err
 	}
+	defer os.RemoveAll(staging)
+	output = filepath.Join(staging, "generated"+extension)
 	if r.Inpaint != nil {
 		if err := writeInpaintMask(mask, jobDir, p.Width, p.Height, r.crop, original); err != nil {
 			return Result{}, err
 		}
-		output = filepath.Join(jobDir, "generated.png")
 	}
 	loraTags, err := prepareLoRAs(ctx, p.requestLoRAs(r.ReferenceImages), jobDir)
 	if err != nil {
@@ -681,11 +694,6 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	start := time.Now()
 	log := &progressLog{callback: progress, start: start, expectedSteps: p.Steps, video: r.Video != nil}
 	if r.Series != nil {
-		staging, err := os.MkdirTemp(filepath.Dir(finalPath), ".series-")
-		if err != nil {
-			return Result{}, err
-		}
-		defer os.RemoveAll(staging)
 		series := &imageSeriesRun{plan: r.Series, staging: staging, destination: filepath.Dir(finalPath), started: start,
 			width: p.Width, height: p.Height, group: seriesGroupSize(p, r), revision: runnerStatus.Revision}
 		series.legacyGroup = series.group
@@ -936,14 +944,17 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		if runErr != nil {
 			return Result{}, runErr
 		}
-		size, err := composeInpaint(ctx, mask, r.ReferenceImages[0], decoded, finalPath, r.crop)
+		output = filepath.Join(staging, "composite.png")
+		size, err := composeInpaint(ctx, mask, r.ReferenceImages[0], decoded, output, r.crop)
 		if err != nil {
 			return Result{}, err
 		}
 		p.Width, p.Height = size.X, size.Y
-		output = finalPath
 	}
-	result := Result{Path: output, MIMEType: "image/png", Width: p.Width, Height: p.Height, Seed: seed, DurationSeconds: time.Since(start).Seconds(), RunnerRevision: runnerStatus.Revision}
+	if err := publishOutput(output, finalPath); err != nil {
+		return Result{}, errors.Join(runErr, err)
+	}
+	result := Result{Path: finalPath, MIMEType: "image/png", Width: p.Width, Height: p.Height, Seed: seed, DurationSeconds: time.Since(start).Seconds(), RunnerRevision: runnerStatus.Revision}
 	// A process can fail, or cancellation can arrive, immediately after it saves
 	// the complete image. Return both facts so the caller can preserve the asset
 	// while still reporting cancellation/failure and restoring the chat model.

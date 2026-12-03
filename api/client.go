@@ -40,26 +40,32 @@ type Client struct {
 	http *http.Client
 }
 
-func checkError(resp *http.Response, body []byte) error {
-	if resp.StatusCode < http.StatusBadRequest {
-		return nil
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		authError := AuthorizationError{StatusCode: resp.StatusCode}
-		json.Unmarshal(body, &authError)
-		return authError
-	}
-
-	apiError := StatusError{StatusCode: resp.StatusCode}
-
-	err := json.Unmarshal(body, &apiError)
+// Read the diagnostic as a single HTTP entity, even for a streaming request.
+// Reverse proxies sometimes send a formatted JSON object or a long HTML page.
+func responseError(resp *http.Response, stream bool) error {
+	const maxDiagnostic = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
 	if err != nil {
-		// Use the full body as the message if we fail to decode a response.
-		apiError.ErrorMessage = string(body)
+		return err
 	}
-
-	return apiError
+	var detail struct {
+		Message   string `json:"error"`
+		SigninURL string `json:"signin_url"`
+	}
+	if len(body) > maxDiagnostic {
+		detail.Message = string(body[:maxDiagnostic]) + "…"
+	} else if err := json.Unmarshal(body, &detail); err != nil {
+		detail.Message = string(bytes.TrimSpace(body))
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return AuthorizationError{StatusCode: resp.StatusCode, Status: resp.Status, SigninURL: detail.SigninURL}
+	}
+	failure := StatusError{StatusCode: resp.StatusCode, ErrorMessage: detail.Message}
+	// Existing non-stream callers display the server's message verbatim.
+	if stream || detail.Message == "" {
+		failure.Status = resp.Status
+	}
+	return failure
 }
 
 // ClientFromEnvironment creates a new [Client] using configuration from the
@@ -93,7 +99,7 @@ func getAuthorizationToken(ctx context.Context, challenge string) (string, error
 	return token, nil
 }
 
-func (c *Client) do(ctx context.Context, method, path string, reqData, respData any) error {
+func (c *Client) request(ctx context.Context, method, path string, reqData any, accept string) (*http.Response, error) {
 	var reqBody io.Reader
 	var data []byte
 	var err error
@@ -107,7 +113,7 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 	default:
 		data, err = json.Marshal(reqData)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		reqBody = bytes.NewReader(data)
@@ -121,7 +127,7 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 		chal := fmt.Sprintf("%s,%s?ts=%s", method, path, now)
 		token, err = getAuthorizationToken(ctx, chal)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		q := requestURL.Query()
@@ -131,24 +137,33 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 
 	request, err := http.NewRequestWithContext(ctx, method, requestURL.String(), reqBody)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Accept", accept)
 	request.Header.Set("User-Agent", fmt.Sprintf("ollama/%s (%s %s) Go/%s", version.Version, runtime.GOARCH, runtime.GOOS, runtime.Version()))
 
 	if token != "" {
 		request.Header.Set("Authorization", token)
 	}
 
-	respObj, err := c.http.Do(request)
+	return c.http.Do(request)
+}
+
+var errEmptyResponse = fmt.Errorf("empty JSON response: %w", io.ErrUnexpectedEOF)
+
+func (c *Client) do(ctx context.Context, method, path string, reqData, respData any) error {
+	respObj, err := c.request(ctx, method, path, reqData, "application/json")
 	if err != nil {
 		return err
 	}
 	defer respObj.Body.Close()
 
-	if respObj.StatusCode < http.StatusBadRequest && respData == nil {
+	if respObj.StatusCode >= http.StatusBadRequest {
+		return responseError(respObj, false)
+	}
+	if respData == nil {
 		// Drain successful acknowledgements without retaining a response-sized
 		// allocation. Reading to EOF still permits HTTP connection reuse and
 		// propagates body read errors (including request cancellation).
@@ -161,120 +176,87 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 		return err
 	}
 
-	if err := checkError(respObj, respBody); err != nil {
-		return err
+	respBody = bytes.TrimSpace(respBody)
+	if len(respBody) == 0 {
+		return errEmptyResponse
 	}
-
-	if len(respBody) > 0 && respData != nil {
-		if err := json.Unmarshal(respBody, respData); err != nil {
-			return err
-		}
+	if bytes.Equal(respBody, []byte("null")) {
+		return errors.New("expected JSON result, received null")
 	}
-	return nil
+	return json.Unmarshal(respBody, respData)
 }
 
 const maxBufferSize = 8 * format.MegaByte
 
+func singleOperationResponse(request any) bool {
+	switch r := request.(type) {
+	case *GenerateRequest:
+		return r != nil && r.Stream != nil && !*r.Stream
+	case *ChatRequest:
+		return r != nil && r.Stream != nil && !*r.Stream
+	case *PullRequest:
+		return r != nil && r.Stream != nil && !*r.Stream
+	case *PushRequest:
+		return r != nil && r.Stream != nil && !*r.Stream
+	case *CreateRequest:
+		return r != nil && r.Stream != nil && !*r.Stream
+	default:
+		return false
+	}
+}
+
 func (c *Client) stream(ctx context.Context, method, path string, data any, fn func([]byte) error) error {
-	var buf io.Reader
-	if data != nil {
-		bts, err := json.Marshal(data)
-		if err != nil {
-			return err
-		}
-
-		buf = bytes.NewBuffer(bts)
+	single := singleOperationResponse(data)
+	accept := "application/x-ndjson"
+	if single {
+		accept = "application/json"
 	}
-
-	requestURL := c.base.JoinPath(path)
-
-	var token string
-	if envconfig.UseAuth() || c.base.Hostname() == "ollama.com" {
-		var err error
-		now := strconv.FormatInt(time.Now().Unix(), 10)
-		chal := fmt.Sprintf("%s,%s?ts=%s", method, path, now)
-		token, err = getAuthorizationToken(ctx, chal)
-		if err != nil {
-			return err
-		}
-
-		q := requestURL.Query()
-		q.Set("ts", now)
-		requestURL.RawQuery = q.Encode()
-	}
-
-	request, err := http.NewRequestWithContext(ctx, method, requestURL.String(), buf)
-	if err != nil {
-		return err
-	}
-
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Accept", "application/x-ndjson")
-	request.Header.Set("User-Agent", fmt.Sprintf("ollama/%s (%s %s) Go/%s", version.Version, runtime.GOARCH, runtime.GOOS, runtime.Version()))
-
-	if token != "" {
-		request.Header.Set("Authorization", token)
-	}
-
-	response, err := c.http.Do(request)
+	response, err := c.request(ctx, method, path, data, accept)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
 
-	err = readStreamFrames(response.Body, response.ContentLength, func(bts []byte) error {
+	if response.StatusCode >= http.StatusBadRequest {
+		return responseError(response, true)
+	}
+	visit := func(bts []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var errorResponse struct {
-			Error     string `json:"error,omitempty"`
-			SigninURL string `json:"signin_url,omitempty"`
-		}
-
-		if err := json.Unmarshal(bts, &errorResponse); err != nil {
-			if response.StatusCode >= http.StatusBadRequest {
-				return StatusError{
-					StatusCode:   response.StatusCode,
-					Status:       response.Status,
-					ErrorMessage: string(bts),
-				}
-			}
-			return errors.New(string(bts))
-		}
-
-		if response.StatusCode == http.StatusUnauthorized {
-			return AuthorizationError{
-				StatusCode: response.StatusCode,
-				Status:     response.Status,
-				SigninURL:  errorResponse.SigninURL,
-			}
-		} else if response.StatusCode >= http.StatusBadRequest {
-			return StatusError{
-				StatusCode:   response.StatusCode,
-				Status:       response.Status,
-				ErrorMessage: errorResponse.Error,
-			}
-		}
-
-		if errorResponse.Error != "" {
-			return errors.New(errorResponse.Error)
-		}
-
-		return fn(bts)
-	})
-	if err != nil {
-		return err
+		return visitOperationFrame(bts, fn)
 	}
-	// An HTTP failure may legitimately have no body (e.g. a reverse proxy).
-	// No frame reaches the status checks above in that case.
-	if response.StatusCode == http.StatusUnauthorized {
-		return AuthorizationError{StatusCode: response.StatusCode, Status: response.Status}
+	if single {
+		// A non-streamed result is one JSON document. Its formatting and
+		// total size are independent of the per-line bound on token frames.
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			return err
+		}
+		return visit(body)
 	}
-	if response.StatusCode >= http.StatusBadRequest {
-		return StatusError{StatusCode: response.StatusCode, Status: response.Status}
-	}
+	return readStreamFrames(response.Body, response.ContentLength, visit)
+}
 
-	return nil
+func visitOperationFrame(frame []byte, fn func([]byte) error) error {
+	frame = bytes.TrimSpace(frame)
+	if len(frame) == 0 {
+		return nil
+	}
+	if frame[0] != '{' {
+		const previewLimit = 1024
+		return fmt.Errorf("expected a JSON object in response: %s", frame[:min(len(frame), previewLimit)])
+	}
+	var envelope struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(frame, &envelope); err != nil {
+		return fmt.Errorf("invalid JSON response: %w", err)
+	}
+	if envelope.Error != "" {
+		return errors.New(envelope.Error)
+	}
+	return fn(frame)
 }
 
 // Read short token frames with a small buffer. Promote only when a single line
@@ -446,7 +428,7 @@ func (c *Client) ListRunning(ctx context.Context) (*ProcessResponse, error) {
 // that are not held locally.
 func (c *Client) Copy(ctx context.Context, req *CopyRequest) (*ProgressResponse, error) {
 	var resp ProgressResponse
-	if err := c.do(ctx, http.MethodPost, "/api/copy", req, &resp); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/api/copy", req, &resp); err != nil && err != errEmptyResponse {
 		return nil, err
 	}
 	return &resp, nil

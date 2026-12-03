@@ -225,6 +225,7 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 }
 
 func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, opts *registryOptions, file *os.File) error {
+	var registryAuth string
 	directURL, err := func() (*url.URL, error) {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -240,6 +241,9 @@ func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, o
 
 			resp, err := makeRequestWithRetry(ctx, http.MethodGet, requestURL, nil, nil, newOpts)
 			if err != nil {
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, errUnauthorized) {
+					return nil, err
+				}
 				slog.Warn("failed to get direct URL; backing off and retrying", "err", err)
 				if err := backoff(ctx); err != nil {
 					return nil, err
@@ -248,7 +252,14 @@ func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, o
 			}
 			defer resp.Body.Close()
 			switch resp.StatusCode {
-			case http.StatusOK, http.StatusMovedPermanently, http.StatusFound,
+			case http.StatusOK:
+				// A registry can serve the blob itself, including after a
+				// same-origin redirect. Its range requests need the same auth.
+				registryAuth = resp.Request.Header.Get("Authorization")
+				if resp.Header.Get("Location") == "" {
+					return resp.Request.URL, nil
+				}
+			case http.StatusMovedPermanently, http.StatusFound,
 				http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 			default:
 				return nil, fmt.Errorf("unexpected status code %d", resp.StatusCode)
@@ -267,7 +278,12 @@ func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, o
 		return err
 	}
 
-	client := transfer.NewRedirectClient(requestURL.String(), opts.Insecure)
+	var client *http.Client
+	if sameRegistryOrigin(directURL, requestURL) {
+		client = transfer.NewRegistryBlobClient(requestURL.String(), opts.Insecure, registryAuth)
+	} else {
+		client = transfer.NewRedirectClient(requestURL.String(), opts.Insecure)
+	}
 	defer client.CloseIdleConnections()
 
 	g, inner := errgroup.WithContext(ctx)
@@ -282,6 +298,7 @@ func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, o
 		g.Go(func() error {
 			var err error
 			for try := 0; try < maxRetries; try++ {
+				start := part.Completed.Load()
 				var w io.Writer = io.NewOffsetWriter(file, part.StartsAt())
 				if b.disk != nil {
 					w = &modelDiskWriter{writer: w, reservation: b.disk, part: part, position: part.Completed.Load()}
@@ -293,9 +310,16 @@ func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, o
 					// cannot safely advance this byte range.
 					return err
 				case errors.Is(err, errPartStalled):
-					try--
+					// A slow but advancing connection may keep resuming.
+					// Repeated stalls at the same byte must exhaust the budget.
+					if part.Completed.Load() > start {
+						try = -1
+					}
 					continue
 				case err != nil:
+					if try+1 == maxRetries {
+						break
+					}
 					sleep := time.Second * time.Duration(math.Pow(2, float64(try)))
 					slog.Info(fmt.Sprintf("%s part %d attempt %d failed: %v, retrying in %s", b.Digest[7:19], part.N, try, err, sleep))
 					timer := time.NewTimer(sleep)
@@ -535,6 +559,9 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 	if opts.digest == "" {
 		return false, fmt.Errorf("%s: %s", opts.n.DisplayNamespaceModel(), "digest is empty")
 	}
+	if opts.size < 0 {
+		return false, errors.New("invalid negative blob size")
+	}
 
 	fp, err := manifest.BlobsPath(opts.digest)
 	if err != nil {
@@ -552,7 +579,9 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 		case errors.Is(err, os.ErrNotExist):
 		case err != nil:
 			return false, err
-		default:
+		case !fi.Mode().IsRegular():
+			return false, fmt.Errorf("blob path is not a regular file: %s", fp)
+		case opts.size == 0 || fi.Size() == opts.size:
 			pending, err := blobVerificationPending(opts.digest)
 			if err != nil {
 				return false, err

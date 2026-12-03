@@ -351,6 +351,12 @@ func TestWanVideoOnlyPublishesCompleteOutput(t *testing.T) {
 	require.ErrorContains(t, publishWebM(part, target, 5, 128, 64, false), "expected 128x64")
 	require.NoError(t, publishWebM(part, target, 5, 64, 64, false))
 	require.FileExists(t, target)
+	require.NoError(t, os.WriteFile(target, []byte("other completed job"), 0600))
+	require.NoError(t, os.WriteFile(part, data, 0600))
+	require.Error(t, publishWebM(part, target, 5, 64, 64, false))
+	preserved, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "other completed job", string(preserved))
 }
 
 func TestMiniMaxVideoNativeProfileAndAudio(t *testing.T) {

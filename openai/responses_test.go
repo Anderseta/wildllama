@@ -2342,9 +2342,8 @@ func TestResponsesStreamConverter_Reasoning(t *testing.T) {
 		},
 	})
 
-	// Should have: created, in_progress, output_item.added (reasoning), reasoning_summary_text.delta
-	if len(events) != 4 {
-		t.Fatalf("expected 4 events, got %d", len(events))
+	if len(events) != 5 {
+		t.Fatalf("expected 5 events, got %d", len(events))
 	}
 
 	if events[2].Event != "response.output_item.added" {
@@ -2357,8 +2356,20 @@ func TestResponsesStreamConverter_Reasoning(t *testing.T) {
 		t.Errorf("item type = %q, want %q", item["type"], "reasoning")
 	}
 
-	if events[3].Event != "response.reasoning_summary_text.delta" {
-		t.Errorf("events[3].Event = %q, want %q", events[3].Event, "response.reasoning_summary_text.delta")
+	checkPart := func(e ResponsesStreamEvent, kind, text string) {
+		t.Helper()
+		data := e.Data.(map[string]any)
+		if e.Event != kind || data["item_id"] != item["id"] || data["summary_index"] != 0 || data["output_index"] != 0 {
+			t.Fatalf("invalid summary event %+v", e)
+		}
+		part := data["part"].(map[string]any)
+		if part["type"] != "summary_text" || part["text"] != text {
+			t.Fatalf("invalid summary part %+v", part)
+		}
+	}
+	checkPart(events[3], "response.reasoning_summary_part.added", "")
+	if events[4].Event != "response.reasoning_summary_text.delta" {
+		t.Errorf("events[4].Event = %q, want %q", events[4].Event, "response.reasoning_summary_text.delta")
 	}
 
 	// Second chunk with text content (reasoning should close first)
@@ -2368,22 +2379,52 @@ func TestResponsesStreamConverter_Reasoning(t *testing.T) {
 		},
 	})
 
-	// Should have: reasoning_summary_text.done, output_item.done (reasoning), output_item.added (message), content_part.added, output_text.delta
-	if len(events) != 5 {
-		t.Fatalf("expected 5 events, got %d", len(events))
+	if len(events) != 6 {
+		t.Fatalf("expected 6 events, got %d", len(events))
 	}
 
 	if events[0].Event != "response.reasoning_summary_text.done" {
 		t.Errorf("events[0].Event = %q, want %q", events[0].Event, "response.reasoning_summary_text.done")
 	}
-	if events[1].Event != "response.output_item.done" {
-		t.Errorf("events[1].Event = %q, want %q", events[1].Event, "response.output_item.done")
+	checkPart(events[1], "response.reasoning_summary_part.done", "Let me think...")
+	if events[2].Event != "response.output_item.done" {
+		t.Errorf("events[2].Event = %q, want %q", events[2].Event, "response.output_item.done")
 	}
 	// Check the reasoning done item has encrypted_content
-	doneData := events[1].Data.(map[string]any)
+	doneData := events[2].Data.(map[string]any)
 	doneItem := doneData["item"].(map[string]any)
 	if doneItem["encrypted_content"] != "Let me think..." {
 		t.Errorf("encrypted_content = %q, want %q", doneItem["encrypted_content"], "Let me think...")
+	}
+}
+
+func TestResponsesTruncatedReasoning(t *testing.T) {
+	msg := api.Message{Thinking: "partial"}
+	req := ResponsesRequest{}
+	truncated := api.ChatResponse{Message: msg, Done: true, DoneReason: "length"}
+	response := ToResponse("model", "resp", "msg", truncated, req)
+	if response.Status != "incomplete" || len(response.Output) != 1 || response.Output[0].Type != "reasoning" || response.Output[0].Status != "incomplete" {
+		t.Fatalf("truncated response: %+v", response)
+	}
+	for _, terminal := range []string{"response.incomplete", "response.failed"} {
+		t.Run(terminal, func(t *testing.T) {
+			c := NewResponsesStreamConverter("resp", "msg", "model", req)
+			c.Process(api.ChatResponse{Message: msg})
+			var events []ResponsesStreamEvent
+			if terminal == "response.failed" {
+				events = c.ResponseFailed(nil)
+			} else {
+				events = c.Process(api.ChatResponse{Done: true, DoneReason: "length"})
+			}
+			if len(events) != 4 || events[1].Event != "response.reasoning_summary_part.done" || events[2].Event != "response.output_item.done" || events[3].Event != terminal {
+				t.Fatalf("unexpected terminal events: %+v", events)
+			}
+			part := events[1].Data.(map[string]any)
+			item := events[2].Data.(map[string]any)["item"].(map[string]any)
+			if part["status"] != "incomplete" || item["status"] != "incomplete" || item["encrypted_content"] != msg.Thinking {
+				t.Fatalf("truncated reasoning: part=%v item=%v", part, item)
+			}
+		})
 	}
 }
 

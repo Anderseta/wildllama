@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,6 +41,98 @@ func TestDownloadPlanReservesUniqueMissingBytes(t *testing.T) {
 	opts.Blobs = []Blob{a, c}
 	if err := Download(t.Context(), opts); err == nil || errors.Is(err, stop) {
 		t.Fatalf("conflicting sizes: %v", err)
+	}
+}
+
+func TestConcurrentPullsOwnPartialUntilPublication(t *testing.T) {
+	var hits atomic.Int32
+	hold, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "6")
+		if hits.Add(1) == 2 {
+			_, _ = fmt.Fprint(w, "ab")
+			w.(http.Flusher).Flush()
+			close(hold)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = fmt.Fprint(w, "cdef")
+			return
+		}
+		_, _ = fmt.Fprint(w, "abcdef")
+	}))
+	defer server.Close()
+	defer unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
+	opts := DownloadOptions{DestDir: t.TempDir(), Blobs: []Blob{blob}, BaseURL: server.URL, Client: server.Client()}
+	owner := make(chan error, 1)
+	go func() { owner <- Download(ctx, opts) }()
+	select {
+	case <-hold:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	wait, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer stop()
+	if err := Download(wait, opts); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second caller should wait for the active writer: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("concurrent pull started its own transfer, requests=%d", hits.Load())
+	}
+	waiting := make(chan error, 1)
+	go func() { waiting <- Download(ctx, opts) }()
+	unblock()
+	if err := <-owner; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-waiting; err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(opts.DestDir, digestToPath(blob.Digest)))
+	if hits.Load() != 2 || err != nil || string(data) != "abcdef" {
+		t.Fatalf("published %q requests=%d err=%v", data, hits.Load(), err)
+	}
+}
+
+func TestChunkedDownloadSizeEnforcedWhileCopying(t *testing.T) {
+	for _, tc := range []struct {
+		name, wire string
+		want       error
+		wantBytes  int64
+	}{
+		{"short", "ab", io.ErrUnexpectedEOF, 2},
+		{"oversized", "abcdefghij", ErrInvalidDownloadRange, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &downloader{destDir: t.TempDir(), stallTimeout: time.Second, speeds: &speedTracker{}, progress: newProgressTracker(6, func(int64, int64) {})}
+			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			n, err := d.save(ctx, cancel, blob, bytes.NewReader([]byte(tc.wire)), 0)
+			if !errors.Is(err, tc.want) || n != tc.wantBytes || d.progress.completed.Load() != tc.wantBytes {
+				t.Fatalf("saved %d, progress=%d err=%v", n, d.progress.completed.Load(), err)
+			}
+			target := filepath.Join(d.destDir, digestToPath(blob.Digest))
+			if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("published invalid body: %v", err)
+			}
+			if tc.want == io.ErrUnexpectedEOF {
+				buf, err := os.ReadFile(target + ".tmp")
+				if err != nil || string(buf) != "ab" {
+					t.Fatalf("resume prefix = %q: %v", buf, err)
+				}
+				n, err = d.save(ctx, cancel, blob, bytes.NewReader([]byte("cdef")), 2)
+				if n != 6 || err != nil {
+					t.Fatalf("retry: %d %v", n, err)
+				}
+			}
+		})
 	}
 }
 

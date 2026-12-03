@@ -572,3 +572,72 @@ func TestIsolatedProcessSuccessAndCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestImageOutputCollisionAfterAdmission(t *testing.T) {
+	for _, mode := range []string{"generate", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			p := testProfile(t, dir)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine, err := NewEngine(Config{RunnerPath: exe, WorkDir: filepath.Join(dir, "work"), ModelsDir: filepath.Join(dir, "models"), OutputDir: filepath.Join(dir, "outputs")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			t.Setenv("WILDIMAGE_FAKE_CHILD", "generate")
+			r := Request{Prompt: "literal --prompt ; &", Seed: 42, OutputPath: filepath.Join(engine.config.OutputDir, "winner.png")}
+			const existing = "published by another job"
+			inserted := false
+			result, err := engine.Run(ctx, p, r, func(v Progress) {
+				if !inserted && v.Phase == "starting" {
+					if err := os.WriteFile(r.OutputPath, []byte(existing), 0600); err != nil {
+						t.Error(err)
+					}
+					inserted = true
+					if mode == "cancel" {
+						cancel()
+					}
+				}
+			})
+			data, readErr := os.ReadFile(r.OutputPath)
+			if !inserted || err == nil || result.Path != "" || string(data) != existing || readErr != nil {
+				t.Fatalf("collision preserved=%v, result=%+v, run error=%v, read error=%v", string(data) == existing, result, err, readErr)
+			}
+		})
+	}
+}
+
+func TestImageRunRejectsBusyAndCanceledBeforePreparingInputs(t *testing.T) {
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngine(Config{RunnerPath: exe, WorkDir: filepath.Join(dir, "work"), ModelsDir: filepath.Join(dir, "models"), OutputDir: filepath.Join(dir, "outputs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := engine.Run(canceled, Profile{}, Request{}, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled request prepared its invalid inputs: %v", err)
+	}
+
+	p := testProfile(t, dir)
+	t.Setenv("WILDIMAGE_FAKE_CHILD", "generate")
+	var busy error
+	_, err = engine.Run(t.Context(), p, Request{Prompt: "literal --prompt ; &", Seed: 42, OutputPath: filepath.Join(engine.config.OutputDir, "first.png")}, func(v Progress) {
+		if v.Phase == "starting" {
+			_, busy = engine.Run(t.Context(), Profile{}, Request{}, nil)
+		}
+	})
+	if err != nil || busy == nil || !strings.Contains(busy.Error(), "already running") {
+		t.Errorf("active request error %v, concurrent request prepared its invalid inputs: %v", err, busy)
+	}
+}
