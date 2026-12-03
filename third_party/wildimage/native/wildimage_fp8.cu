@@ -329,10 +329,13 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
 
 #include "core/wildimage_h3_epilogue.cuh"
 #include "core/wildimage_h3_rotary.cuh"
+#include "core/wildimage_qwen_rows.cuh"
 
 void wildimage_register_fp8(ggml_backend_dev_t device) {
     wildimage_h3_epilogue::register_cuda(device);
     wildimage_h3_rotary::register_cuda(device);
+    wildimage_qwen_rows::register_cuda<false>(device);
+    wildimage_qwen_rows::register_cuda<true>(device);
     const auto info = sd_cuda::cuda_device_info(device);
     int major = 0, minor = 0;
     if (info.device < 0 || info.kind != GGML_EXT_GPU_CUDA ||
