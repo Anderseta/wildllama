@@ -117,6 +117,38 @@ func TestImageTextAdmissionRemainsClosedUntilRestoreCompletes(t *testing.T) {
 	}
 }
 
+func TestImageChatCancelAbortsRestoreAndReleasesTextGate(t *testing.T) {
+	_, service, router, events, _ := newImageBatchTestService(t)
+	fallback := make(chan struct{})
+	defer close(fallback)
+	bridge := &imageBlockedRestore{imageTestText: &imageTestText{events: events}, entered: make(chan struct{}), release: fallback}
+	service.text = bridge
+	job := imageLifecycleJob(service, "")
+	job.SessionID, job.Request.SessionID = "chat", "chat"
+	job.Request.Count = 2
+	job, err := service.enqueue(job)
+	require.NoError(t, err)
+	select {
+	case <-bridge.entered:
+	case <-time.After(time.Second):
+		t.Fatal("text restoration did not start")
+	}
+	reply := imageTestHTTP(router, "POST", "/api/images/jobs/"+job.ID+"/cancel", nil, "")
+	require.Equal(t, 200, reply.Code)
+	require.Contains(t, reply.Body.String(), `"phase":"cancelling"`)
+	waitImageBatchTerminal(t, service, job)
+	service.mu.Lock()
+	status, saved := job.Status, len(job.Results)
+	service.mu.Unlock()
+	require.Equal(t, "cancelled", status)
+	require.Equal(t, 2, saved)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	release, err := service.gate.reader(ctx)
+	require.NoError(t, err)
+	release()
+}
+
 func (b *imageRecoveryText) FreeVRAM(context.Context) (uint64, error) {
 	b.events.add("free_memory")
 	index := b.queries

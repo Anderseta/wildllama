@@ -259,7 +259,7 @@ func TestImageBatchResultsPersistWhileLaterImageIsRunningAndSurviveRestart(t *te
 	require.Equal(t, "cancelled", status)
 	require.False(t, deferred)
 	require.Equal(t, 2, count)
-	require.Equal(t, 1, countImageEvent(events, "restore_text"))
+	require.Zero(t, countImageEvent(events, "restore_text"))
 }
 
 func TestImageBatchDeferRestoreCommitsOnlyCompletedFullBatch(t *testing.T) {

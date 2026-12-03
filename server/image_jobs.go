@@ -74,6 +74,9 @@ func (v *imageService) recordProgress(job *imageJob, report imagegen.Progress, c
 		}
 		job.Memory.PeakRSSBytes = max(job.Memory.PeakRSSBytes, peakRSSBytes)
 	}
+	if job.Phase == "cancelling" {
+		return
+	}
 	job.trackImagePhase(phase, time.Now())
 	job.Phase = phase
 	previous := job.Progress
@@ -541,8 +544,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	var saved []imageTextState
 	var beforeImageFree uint64
 	imageStarted, activeOwned := false, false
-	// Cleanup owns its own deadline: cancelling image generation must still
-	// release its process and restore unchanged prior text profiles when chosen.
+	// Always close the image process before releasing the GPU lease.
 	defer func() {
 		if release != nil {
 			defer release()
@@ -581,9 +583,16 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			}
 		}
 		v.mu.Unlock()
-		if job.Config.RestoreTextModels && needsRestore && !shuttingDown && !restoreDeferred {
+		restoreParent := v.ctx
+		if job.Kind == "generate" && job.SessionID != "" {
+			// The next chat turn can load text on demand. Do not hold the
+			// GPU lease preloading it after the user has stopped this job.
+			restoreParent = job.ctx
+		}
+		if job.Config.RestoreTextModels && needsRestore && !shuttingDown && !restoreDeferred && restoreParent.Err() == nil {
 			v.update(job, "restoring_text", "Restoring previously resident text models and profiles", 0, 0)
-			cleanup, cancel := context.WithTimeout(v.ctx, 10*time.Minute)
+			cleanup, cancel := context.WithTimeout(restoreParent, 10*time.Minute)
+			defer cancel()
 			if imageStarted && beforeImageFree > 0 {
 				v.update(job, "restoring_text", "Waiting briefly for released image memory before restoring text", 0, 0)
 				// Driver accounting can lag behind process exit. This is a short
@@ -591,9 +600,14 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 				// memory, and the normal scheduler still gets to attempt restore.
 				_ = v.waitForImageMemoryRecovery(cleanup, beforeImageFree)
 			}
+			if restoreParent.Err() != nil {
+				return
+			}
 			v.update(job, "restoring_text", "Restoring previously resident text models and profiles", 0, 0)
 			failures := v.text.Restore(cleanup, saved)
-			cancel()
+			if restoreParent.Err() != nil {
+				return
+			}
 			v.mu.Lock()
 			job.RestoreErrors = failures
 			v.mu.Unlock()
@@ -1095,6 +1109,13 @@ func (s *Server) imageCancelHandler(c *gin.Context) {
 		}
 		if job.cancel != nil && !imageTerminal(job.Status) {
 			job.cancel()
+			if job.Status == "running" && job.Kind == "generate" && job.SessionID != "" && job.Phase != "cancelling" {
+				job.trackImagePhase("cancelling", time.Now())
+				job.Phase = "cancelling"
+				job.Progress.Message = ""
+				job.Progress.SamplingCurrent, job.Progress.SamplingTotal = 0, 0
+				job.Progress.Current, job.Progress.Total = 0, 0
+			}
 		}
 		if job.Status == "queued" {
 			now := time.Now().UTC()
