@@ -1,0 +1,125 @@
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -16,6 +16,7 @@
+ #include <vector>
+ #include "core/ggml_tensor_utils.h"
+ #include "core/wildimage_h3_epilogue.h"
++#include "core/wildimage_h3_rotary.h"
+ 
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_graph_cut.h"
+@@ -882,6 +883,12 @@
+ 
+         ggml_tensor* build_rope(GGMLRunnerContext* ctx,
+                                 ggml_tensor* position_ids) {
++#ifndef SD_USE_UPSTREAM_GGML
++            if (config.audio_latent_channels > 0 && sd_backend_is(ctx->backend, "CUDA")) {
++                if (auto* matrix = wildimage_h3_rotary::build(ctx->ggml_ctx, ctx->backend, params["rope.inv_freq"], position_ids))
++                    return matrix;
++            }
++#endif
+             auto inv            = ggml_reshape_2d(ctx->ggml_ctx,
+                                                   params["rope.inv_freq"],
+                                                   config.rope_inv_freq_len,
+@@ -1104,6 +1111,22 @@
+         return static_cast<int>(layout->timesteps.size() - 1);
+     }
+ 
++    static std::vector<int64_t> position_key(int64_t text, int64_t w, int64_t h, int64_t frames, int64_t audio,
++                                             const std::vector<sd::Tensor<float>>& videos,
++                                             const std::vector<sd::Tensor<float>>& audios,
++                                             const sd::Tensor<int32_t>& keyframes,
++                                             const std::vector<MiniMaxH3ReferenceBlock>& blocks) {
++        std::vector<int64_t> key{text, w, h, frames, audio, static_cast<int64_t>(videos.size()),
++                                 static_cast<int64_t>(audios.size()), keyframes.numel(), static_cast<int64_t>(blocks.size())};
++        for (const auto& video : videos)
++            key.insert(key.end(), {video.shape()[0], video.shape()[1], video.shape()[2]});
++        for (const auto& ref : audios) key.push_back(ref.shape()[0]);
++        key.insert(key.end(), keyframes.values().begin(), keyframes.values().end());
++        for (const auto& block : blocks)
++            key.insert(key.end(), {static_cast<int64_t>(block.kind), block.video_index, block.audio_index});
++        return key;
++    }
++
+     static PackedSequenceLayout build_layout(int64_t text_len,
+                                              int64_t latent_t,
+                                              int64_t latent_h,
+@@ -1325,7 +1348,7 @@
+         MiniMaxH3Transformer3DModel model;
+         sd::Tensor<float> position_input_cache;
+         // Coordinates depend on geometry, not pixel values, text tags or sigma.
+-        // Cache only still image layouts. Dynamic modulation rows are rebuilt.
++        // Keep only the current geometry. Dynamic modulation rows are rebuilt each step.
+         std::vector<int64_t> position_geometry;
+         sd::Tensor<float> timestep_feature_input_cache;
+         sd::Tensor<float> endpoint_feature_input_cache;
+@@ -1463,18 +1486,9 @@
+             // latent follows one sigma schedule. Restore x_a for the H3 network.
+             auto audio_ctx = get_context();
+             auto audio     = audio_carrier == nullptr ? nullptr : ggml_ext_scale(&audio_ctx, audio_carrier, sigma_a / sigma_v);
+-            std::vector<int64_t> geometry;
+-            if (config.audio_latent_channels == 0 && audio_length == 0 && condition_audios.empty() && keyframe_indices.empty()) {
+-                geometry = {context_tensor.shape()[1], packed.shape()[0], packed.shape()[1], packed.shape()[2],
+-                            static_cast<int64_t>(condition_videos.size())};
+-                for (const auto& ref : condition_videos) {
+-                    geometry.insert(geometry.end(), {ref.shape()[0], ref.shape()[1], ref.shape()[2]});
+-                }
+-                for (const auto& block : reference_blocks) {
+-                    geometry.insert(geometry.end(), {static_cast<int64_t>(block.kind), block.video_index, block.audio_index});
+-                }
+-            }
+-            const bool reuse_positions = !geometry.empty() && geometry == position_geometry;
++            auto geometry = position_key(context_tensor.shape()[1], packed.shape()[0], packed.shape()[1], packed.shape()[2],
++                                         audio_length, condition_videos, condition_audios, keyframe_indices, reference_blocks);
++            const bool reuse_positions = geometry == position_geometry;
+             auto layout    = build_layout(context_tensor.shape()[1],
+                                           packed.shape()[2],
+                                           packed.shape()[1],
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -927,14 +927,13 @@
+                 pad_tokens += tokens_per_chunk;
+                 num_chunks += 1;
+             }
+-            const auto padded = pad_tokens > 0 ? pad_last_frame(x, pad_tokens) : sd::Tensor<float>();
+-            const auto& input = pad_tokens > 0 ? padded : x;
++            const int64_t padded_length = x.shape()[2] + pad_tokens;
+ 
+             const int64_t expected_frames = std::max<int64_t>(1, ((x.shape()[2] - 2) / 5) * 17 + 5);
+             sd::Tensor<float> overlap;
+             int64_t written = 0;
+             auto plan = make_vae_temporal_tile_plan(
+-                input.shape()[2],
++                padded_length,
+                 {static_cast<int>(tokens_per_chunk + token_overlap), static_cast<int>(token_overlap)});
+             GGML_ASSERT(plan.tiles.size() == static_cast<size_t>(num_chunks));
+             bool device_tiles = false;
+@@ -942,12 +941,12 @@
+             // Tiny frames are cheaper to read in one transfer and pack on the host.
+             const int64_t scale = get_scale_factor();
+             if (packed && !circular_x && !circular_y && !circular_x_enabled && !circular_y_enabled &&
+-                input.shape()[0]*input.shape()[1]*scale*scale >= 4096 && sd_backend_is(runtime_backend, "CUDA")) {
++                x.shape()[0]*x.shape()[1]*scale*scale >= 4096 && sd_backend_is(runtime_backend, "CUDA")) {
+                 // Spatial overlaps are still accumulated on the host. Only bypass the
+                 // spatial planner when its identity (one full tile) branch applies.
+                 int w,h; float spatial_overlap;
+-                device_tiles = !tiling.enabled || (get_tile_sizes(w,h,spatial_overlap,tiling,input.shape()[0],input.shape()[1]) &&
+-                              w >= input.shape()[0] && h >= input.shape()[1]);
++                device_tiles = !tiling.enabled || (get_tile_sizes(w,h,spatial_overlap,tiling,x.shape()[0],x.shape()[1]) &&
++                              w >= x.shape()[0] && h >= x.shape()[1]);
+             }
+ #endif
+             for (const auto& tile : plan.tiles) {
+@@ -971,8 +970,8 @@
+                     auto decoded = VAE::decode(n_threads, chunk, tiling, true, circular_x, circular_y, silent, false);
+                     return store(decoded, tile.last, expected_frames, written, overlap);
+                 };
+-                const bool ok = (tile.start == 0 && tile.end == input.shape()[2])
+-                    ? run(input) : run(sd::ops::slice(input, 2, tile.start, tile.end));
++                const bool ok = (tile.start == 0 && tile.end == x.shape()[2])
++                    ? run(x) : run(temporal_window(x, tile.start, tile.end));
+                 if (!ok) {
+                     runner_end();
+                     return false;

@@ -19,7 +19,79 @@ static bool test_crop() {
     return true;
 }
 
+static void test_video_geometry() {
+    using namespace MiniMaxH3;
+    using Float = sd::Tensor<float>;
+    using Int = sd::Tensor<int32_t>;
+    std::vector<Float> videos{Float({32, 24, 2, 1}), Float({24, 20, 1, 1})};
+    std::vector<Float> audios{Float({23, 2})};
+    Int keyframes({2}, std::vector<int32_t>{0, 1}), tags;
+    std::vector<MiniMaxH3ReferenceBlock> blocks;
+    auto key = [&](int text = 192, int w = 64, int h = 48, int frames = 17, int audio = 51) {
+        return position_key(text, w, h, frames, audio, videos, audios, keyframes, blocks);
+    };
+    auto original = key();
+    GGML_ASSERT(key(191) != original && key(192, 48, 64) != original &&
+                key(192, 64, 48, 18) != original && key(192, 64, 48, 17, 52) != original);
+    keyframes[0] = 1;
+    GGML_ASSERT(key() != original);
+    keyframes[0] = 0;
+    std::swap(videos[0], videos[1]);
+    GGML_ASSERT(key() != original);
+    std::swap(videos[0], videos[1]);
+    videos[0][0] += 1.f;
+    GGML_ASSERT(key() == original);
+    audios[0] = Float({24, 2});
+    GGML_ASSERT(key() != original);
+    auto layout = [&](int step, bool emit) {
+        return build_layout(192, 17, 48, 64, 51, videos, audios, keyframes, blocks, tags,
+                            step / 7.f, step / 8.f, (step + 1) / 7.f, (step + 1) / 8.f, emit);
+    };
+    for (int mode = 0; mode < 2; ++mode) {
+        if (mode) {
+            blocks = {{MiniMaxH3ReferenceKind::VIDEO_AUDIO, 0, 0}, {MiniMaxH3ReferenceKind::IMAGE, 1, -1}};
+            const auto ordered = key();
+            std::swap(blocks[0], blocks[1]);
+            GGML_ASSERT(key() != ordered);
+        }
+        const auto first = layout(0, true);
+        const auto geometry = key();
+        tags = Int({192});
+        std::fill_n(tags.data(), 96, 1);
+        for (int step = 1; step <= 6; ++step) {
+            const auto rebuilt = layout(step, true), hit = layout(step, false);
+            GGML_ASSERT(key() == geometry && rebuilt.positions == first.positions && hit.positions.empty());
+            GGML_ASSERT(hit.timesteps == rebuilt.timesteps && hit.timesteps != first.timesteps &&
+                        hit.endpoints == rebuilt.endpoints && hit.segments.size() == rebuilt.segments.size());
+            for (size_t i = 0; i < hit.segments.size(); ++i) {
+                const auto& a = hit.segments[i];
+                const auto& b = rebuilt.segments[i];
+                GGML_ASSERT(a.start == b.start && a.end == b.end && a.modulation_row == b.modulation_row);
+            }
+        }
+    }
+    size_t coordinates = 0;
+    double time[2]{};
+    for (int pair = 0; pair < 40; ++pair) {
+        for (int trial = 0; trial < 2; ++trial) {
+            const int cached = (pair + trial) % 2;
+            std::vector<int64_t> previous;
+            const auto start = std::chrono::steady_clock::now();
+            for (int step = 0; step < 6; ++step) {
+                const auto current = cached ? key() : std::vector<int64_t>{};
+                const auto pass = layout(step, !cached || previous != current);
+                previous = current;
+                coordinates += pass.positions.size();
+            }
+            time[cached] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        }
+    }
+    std::printf("Audiovisual layout, six steps with references: %.2f -> %.2f us (%zu coordinates)\n",
+                time[0] / 40, time[1] / 40, coordinates);
+}
+
 int main() {
+    test_video_geometry();
     if (!test_crop()) return 1;
     using namespace MiniMaxH3;
     std::vector<sd::Tensor<float>> refs{sd::Tensor<float>({64, 48, 1, 1}), sd::Tensor<float>({48, 32, 1, 1})};

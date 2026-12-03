@@ -57,6 +57,15 @@ static FrameTensor fixture(int w, int h, int t, int batches) {
 }
 
 int main(int argc, char**) {
+    for (int frames : {1, 2, 7, 8, 12, 31}) {
+        const auto input = fixture(13, 7, frames, 2);
+        auto padded = input;
+        const auto last = sd::ops::slice(input, 2, frames - 1, frames);
+        for (int i = 0; i < 6; ++i) padded = sd::ops::concat(padded, last, 2);
+        for (int start = 0; start < frames + 6; ++start)
+            for (int end = start + 1; end <= frames + 6; ++end)
+                equal(sd::ops::slice(padded, 2, start, end), MiniMaxH3VAE::temporal_window(input, start, end));
+    }
     for (int tail : {3,5,7}) {
         auto tile = fixture(13,7,23+tail,2);
         auto alternate = tile;

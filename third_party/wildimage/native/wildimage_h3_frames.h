@@ -91,19 +91,27 @@ bool emit_decoded_tile(sd::Tensor<float>& tile, bool last, int64_t total, int64_
     return finish_tile(tile, last, total, written, layout, overlap);
 }
 
-inline sd::Tensor<float> pad_last_frame(const sd::Tensor<float>& input, int64_t count) {
+// Read one temporal window of the virtually padded clip. Only the final
+// frame is repeated, independently in each channel and batch.
+inline sd::Tensor<float> temporal_window(const sd::Tensor<float>& input, int64_t start, int64_t end) {
     auto shape = input.shape();
-    const int64_t t = shape[2], plane = shape[0] * shape[1];
-    shape[2] += count;
-    sd::Tensor<float> padded(shape);
-    for (int64_t g = 0; g < input.numel() / (plane * t); ++g) {
+    const int64_t t = shape[2], plane = shape[0] * shape[1], length = end - start;
+    if (end <= t) return sd::ops::slice(input, 2, start, end);
+    const int64_t copied = std::max<int64_t>(0, t - start);
+    shape[2] = length;
+    sd::Tensor<float> window(shape);
+    for (int64_t g = 0; g < shape[3] * shape[4]; ++g) {
         const float* src = input.data() + g * t * plane;
-        float* dst = padded.data() + g * shape[2] * plane;
-        std::copy_n(src, t * plane, dst);
-        for (int64_t i = 0; i < count; ++i)
-            std::copy_n(src + (t - 1) * plane, plane, dst + (t + i) * plane);
+        float* dst = window.data() + g * length * plane;
+        if (copied) std::copy_n(src + start * plane, copied * plane, dst);
+        for (int64_t i = copied; i < length; ++i)
+            std::copy_n(src + (t - 1) * plane, plane, dst + i * plane);
     }
-    return padded;
+    return window;
+}
+
+inline sd::Tensor<float> pad_last_frame(const sd::Tensor<float>& input, int64_t count) {
+    return temporal_window(input, 0, input.shape()[2] + count);
 }
 
 }  // namespace MiniMaxH3VAE
