@@ -1,0 +1,112 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -1062,6 +1062,57 @@
+     auto & p = *pimpl;
+     const bool device = device_tensor(tensor);
+     const size_t size = ggml_nbytes(tensor);
++#ifdef _WIN32
++    // During model load, let the SSD fill one half of the existing staging
++    // buffer while the backend consumes the other. Interior reads end on a
++    // disk-sector boundary even when the tensor itself is unaligned.
++    if (!p.warm_region && size >= io_size) {
++        if (file >= p.readers.size() || offset > p.readers[file]->size || size > p.readers[file]->size - offset) {
++            throw std::runtime_error("MoE RAM cache: device tensor exceeds GGUF bounds");
++        }
++        constexpr size_t window = io_size / 2;
++        static_assert(window % alignment == 0 && io_depth >= 2, "invalid load window");
++        struct part { size_t tensor_offset, prefix, length; } parts[2] = {};
++        size_t next = 0;
++        auto submit = [&](size_t slot) {
++            const size_t position = offset + next;
++            const size_t prefix = position % alignment;
++            const size_t length = std::min(size - next, window - prefix);
++            parts[slot] = { next, prefix, length };
++            const int64_t start = p.clock();
++            p.requests[slot].start(*p.readers[file], p.staging + slot * window,
++                                   round_up(prefix + length, alignment), position - prefix);
++            p.elapsed(start, p.io_submit_us);
++            ++p.read_calls;
++            next += length;
++        };
++        try {
++            submit(0);
++            for (size_t slot = 0;; slot ^= 1) {
++                const bool more = next < size;
++                if (more) { submit(slot ^ 1); }
++                const auto & part = parts[slot];
++                int64_t start = p.clock();
++                const size_t got = p.requests[slot].finish();
++                p.elapsed(start, p.io_wait_us);
++                p.bytes_read += got;
++                if (got < part.prefix + part.length) {
++                    throw std::runtime_error("MoE RAM cache: truncated device tensor read");
++                }
++                start = device ? p.clock() : 0;
++                ggml_backend_tensor_set(tensor, p.staging + slot * window + part.prefix, part.tensor_offset, part.length);
++                p.uploaded(device, part.length);
++                p.elapsed(start, p.h2d_us);
++                if (!more) { break; }
++            }
++        } catch (...) {
++            p.requests[0].drain();
++            p.requests[1].drain();
++            throw;
++        }
++        return;
++    }
++#endif
+     for (size_t done = 0; done < size;) {
+         if (p.warm_region) p.discard_completed_warm();
+         const size_t n = std::min(size - done, p.demand_depth() * io_chunk);
+diff --git a/tests/test-moe-ram.cpp b/tests/test-moe-ram.cpp
+--- a/tests/test-moe-ram.cpp
++++ b/tests/test-moe-ram.cpp
+@@ -174,7 +174,7 @@
+         std::filesystem::path path;
+         ~fixture() { std::error_code ec; std::filesystem::remove(path, ec); }
+     } file { std::filesystem::path(directory) / ("llama-moe-ram-" + std::to_string(std::random_device{}()) + ".bin") };
+-    std::vector<uint8_t> raw(2*1024*1024 + 31);
++    std::vector<uint8_t> raw(6*1024*1024 + 31);
+     for (size_t i = 0; i < raw.size(); ++i) { raw[i] = (uint8_t) (i*17 + i/257); }
+     {
+         std::ofstream output(file.path, std::ios::binary);
+@@ -194,6 +194,7 @@
+     auto * indices4 = ggml_view_3d(ctx.get(), ids_storage, 2, 2, 2, 16, 32, 0);
+     auto * dst = ggml_dup_tensor(ctx.get(), weights);
+     auto * tail = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, 127);
++    auto * load_target = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, raw.size() - 17);
+     ggml_backend_ptr backend(ggml_backend_init_by_type(gpu ? GGML_BACKEND_DEVICE_TYPE_GPU : GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+     require(backend != nullptr, "test backend missing");
+     ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+@@ -201,6 +202,14 @@
+     test_binding_failures(files, tail, raw);
+     test_engram_rows(files, ctx.get(), raw);
+     llama_model_ram_cache cache(4*page, files);
++    // Exercise multiple staging-slot reuses, an unaligned tensor and a short
++    // final disk sector at EOF. Works with either backend selected by this test.
++    cache.load_device_tensor(load_target, 0, 17);
++    {
++        std::vector<uint8_t> output(ggml_nbytes(load_target));
++        ggml_backend_tensor_get(load_target, output.data(), 0, output.size());
++        require(std::equal(output.begin(), output.end(), raw.begin() + 17), "staged load changed weight bytes");
++    }
+     cache.bind(weights, 0, 31); cache.bind(alias, 0, 31);
+     cache.bind(table, 0, 31 + 8*page); cache.bind(bias, 0, 31 + 16*page);
+     require(weights->data == alias->data, "tied weights were duplicated");
+@@ -316,6 +325,15 @@
+     node.data = nullptr;
+     std::filesystem::resize_file(file.path, 31);
+     rejected = false;
++    try { cache.load_device_tensor(load_target, 0, 17); } catch (const std::exception &) { rejected = true; }
++    require(rejected, "staged load accepted a shortened file");
++    ggml_tensor retry_tensor = *load_target;
++    retry_tensor.ne[0] = 16;
++    cache.load_device_tensor(&retry_tensor, 0, 0);
++    uint8_t retry[16];
++    ggml_backend_tensor_get(load_target, retry, 0, sizeof(retry));
++    require(!std::memcmp(retry, raw.data(), sizeof(retry)), "staged load retry left an outstanding read");
++    rejected = false;
+     try { cache.prefetch({ { weights, 0, 4*page } }); } catch (const std::exception &) { rejected = true; }
+     require(rejected && cache.stats().peak <= 4*page, "truncated read did not fail within budget");
+     std::fill(result.begin(), result.end(), 0x4d);

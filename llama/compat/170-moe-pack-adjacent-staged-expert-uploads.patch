@@ -1,0 +1,201 @@
+diff --git a/src/llama-moe-copy-plan.h b/src/llama-moe-copy-plan.h
+--- a/src/llama-moe-copy-plan.h
++++ b/src/llama-moe-copy-plan.h
+@@ -2,6 +2,7 @@
+ 
+ #include "llama-model-ram.h"
+ 
++#include <algorithm>
+ #include <limits>
+ #include <vector>
+ 
+@@ -25,3 +26,42 @@
+     }
+     copies.push_back(next);
+ }
++
++// The caller validated every tensor bound. Gather the original fragments in order
++// into one existing staging slot; consecutive destination bytes can then share a
++// DMA even when the corresponding host experts are far apart. Submit immediately
++// on a gap so the host can prepare the next unrelated upload while this one runs.
++template <typename Stage, typename Submit, typename Rotate>
++void llama_moe_stage_uploads(const std::vector<llama_model_ram_copy> & copies,
++        size_t capacity, size_t chunk, Stage stage, Submit submit, Rotate rotate) {
++    size_t used = 0, first = 0;
++    for (size_t i = 0; i < copies.size(); ++i) {
++        const auto & copy = copies[i];
++        for (size_t done = 0; done < copy.size;) {
++            const size_t n = std::min(copy.size - done, chunk);
++            if (n > capacity - used) {
++                // The lookahead below already submitted the previous slot.
++                rotate();
++                used = first = 0;
++            }
++            stage(copy, done, used, n);
++            done += n;
++            used += n;
++            // A partial copy has contiguous target bytes too, on backends that
++            // split a staging slot into multiple chunks without events.
++            if (done < copy.size && std::min(copy.size - done, chunk) <= capacity - used) {
++                continue;
++            }
++            if (done == copy.size && i + 1 < copies.size()) {
++                const auto & next = copies[i + 1];
++                if (next.dst == copy.dst && next.dst_offset == copy.dst_offset + done &&
++                        next.size && std::min(next.size, chunk) <= capacity - used) {
++                    continue;
++                }
++            }
++            const size_t bytes = used - first;
++            submit(copy.dst, copy.dst_offset + done - bytes, first, bytes);
++            first = used;
++        }
++    }
++}
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-model-ram.h"
++#include "llama-moe-copy-plan.h"
+ #include "llama-model-ram-ready.h"
+ #include "llama-model-ram-pipeline.h"
+ #include "llama-model-ram-read-plan.h"
+@@ -1321,34 +1322,32 @@
+     const size_t capacity = use_events ? io_size/2 : io_size;
+     const size_t chunk = use_events ? capacity : io_chunk;
+     bool pending[2] = { false, false };
+-    size_t slot = 0, used = 0;
+-    for (const auto & copy : copies) {
+-        for (size_t done = 0; done < copy.size;) {
+-            const size_t n = std::min(copy.size - done, chunk);
+-            if (n > capacity - used) {
+-                if (use_events) {
+-                    ggml_backend_event_record(upload->events[slot], backend);
+-                    pending[slot] = true;
+-                    slot ^= 1;
+-                    if (pending[slot]) {
+-                        const int64_t wait = device ? p.clock() : 0;
+-                        ggml_backend_event_synchronize(upload->events[slot]);
+-                        if (device) { ++p.h2d_slot_waits; p.elapsed(wait, p.h2d_wait_us); }
+-                        pending[slot] = false;
+-                    }
+-                } else { p.synchronize(backend, device); }
+-                used = 0;
+-            }
+-            uint8_t * target = data_upload + slot*capacity + used;
+-            const int64_t host_start = p.clock();
+-            p.copy_out(copy.src,copy.src_offset+done,target,n);
+-            p.elapsed(host_start, p.host_copy_us);
+-            ggml_backend_tensor_set_async(backend, copy.dst, target, copy.dst_offset + done, n);
+-            p.uploaded(device_tensor(copy.dst), n);
+-            used += n;
+-            done += n;
+-        }
+-    }
++    size_t slot = 0;
++    auto stage = [&](const llama_model_ram_copy & copy, size_t done, size_t offset, size_t bytes) {
++        const int64_t start = p.clock();
++        p.copy_out(copy.src, copy.src_offset + done, data_upload + slot*capacity + offset, bytes);
++        p.elapsed(start, p.host_copy_us);
++    };
++    auto submit = [&](ggml_tensor * dst, size_t dest, size_t offset, size_t bytes) {
++        ggml_backend_tensor_set_async(backend, dst, data_upload + slot*capacity + offset, dest, bytes);
++        p.uploaded(device_tensor(dst), bytes);
++    };
++    auto rotate = [&]() {
++        if (!use_events) {
++            p.synchronize(backend, device);
++            return;
++        }
++        ggml_backend_event_record(upload->events[slot], backend);
++        pending[slot] = true;
++        slot ^= 1;
++        if (pending[slot]) {
++            const int64_t wait = device ? p.clock() : 0;
++            ggml_backend_event_synchronize(upload->events[slot]);
++            if (device) { ++p.h2d_slot_waits; p.elapsed(wait, p.h2d_wait_us); }
++            pending[slot] = false;
++        }
++    };
++    llama_moe_stage_uploads(copies, capacity, chunk, stage, submit, rotate);
+     p.synchronize(backend, device);
+     guard.backend = nullptr;
+     p.elapsed(start, p.h2d_us);
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -52,6 +52,56 @@
+     require(copies.size() == 2, "merged copy size overflowed");
+ }
+ 
++
++void staged_packets() {
++    ggml_tensor weights[2] {}, banks[2] {};
++    uint8_t raw[2][65], got[2][65], expected[2][65], staging[16];
++    for (size_t i = 0; i < 65; ++i) {
++        raw[0][i] = uint8_t(i + 7);
++        raw[1][i] = uint8_t(200 - i);
++    }
++    auto run = [&](const std::vector<llama_model_ram_copy> & copies, size_t capacity, size_t chunk) {
++        std::memset(expected, 0xa5, sizeof(expected));
++        std::memset(got, 0xa5, sizeof(got));
++        for (const auto & c : copies) {
++            std::memcpy(expected[c.dst - banks] + c.dst_offset, raw[c.src - weights] + c.src_offset, c.size);
++        }
++        size_t calls = 0;
++        auto stage = [&](const llama_model_ram_copy & c, size_t done, size_t at, size_t n) {
++            require(at + n <= capacity, "staged upload overran the ring");
++            std::memcpy(staging + at, raw[c.src - weights] + c.src_offset + done, n);
++        };
++        auto submit = [&](ggml_tensor * dst, size_t offset, size_t at, size_t n) {
++            require(offset + n <= sizeof(got[0]) && at + n <= capacity, "packed transfer out of bounds");
++            std::memcpy(got[dst - banks] + offset, staging + at, n);
++            ++calls;
++        };
++        auto rotate = [&] { std::memset(staging, 0x39, sizeof(staging)); };
++        llama_moe_stage_uploads(copies, capacity, chunk, stage, submit, rotate);
++        require(!std::memcmp(got, expected, sizeof(got)), "packed transfer bytes or guard regions differ");
++        return calls;
++    };
++    const std::vector<llama_model_ram_copy> sparse = {
++        {weights, banks, 50, 1, 3}, {weights + 1, banks, 4, 4, 2},
++        {weights, banks, 24, 6, 4}, {weights, banks, 0, 10, 1},
++    };
++    require(run(sparse, 16, 16) == 1, "scattered contiguous-destination experts did not share one DMA");
++    require(run(sparse, 6, 3) == 2, "staging-slot boundary should split the DMA");
++    std::mt19937 rng(721736);
++    for (size_t i = 0; i < 2000; ++i) {
++        std::vector<llama_model_ram_copy> copies;
++        size_t output = 0;
++        for (size_t j = 0; j < 12; ++j) {
++            const size_t n = rng() % 19, from = rng() % (65 - n);
++            if (output + n > 65 || rng() % 3 == 0) { output = rng() % (65 - n); }
++            copies.push_back({weights + rng()%2, banks + rng()%2, from, output, n});
++            output += n;
++        }
++        const size_t capacity = 1 + rng()%16;
++        run(copies, capacity, 1 + rng()%capacity);
++    }
++}
++
+ struct result {
+     double milliseconds = 0;
+     uint64_t calls = 0;
+@@ -106,7 +156,7 @@
+         output.peak=after.peak;
+         require(after.h2d_bytes-before.h2d_bytes == (gpu ? planes*plane_bytes : 0),"uploaded bytes changed");
+         if (gpu && after.upload_buffer_bytes) {
+-            require(output.calls == copies.size(),"coalesced copies did not reduce actual backend upload calls");
++            require(output.calls == planes,"adjacent staged destination ranges must use one upload per bank");
+         }
+     }
+     std::vector<uint8_t> actual(plane_bytes+2*guard_bytes);
+@@ -128,6 +178,7 @@
+             throw std::runtime_error("usage: test-moe-copy-plan DIRECTORY [--gpu]");
+         }
+         boundaries();
++        staged_packets();
+         std::filesystem::create_directories(argv[1]);
+         const bool gpu=argc==3;
+         ggml_backend_load_all();
