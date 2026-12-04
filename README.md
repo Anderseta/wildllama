@@ -151,6 +151,8 @@ The corresponding server environment variable is `OLLAMA_MOE_RAM_LIMIT_MIB`. The
 
 For a mixed GPU and RAM setup, `LLAMA_ARG_MOE_CACHE_MIB=auto` measures how much VRAM is available for experts after accounting for the requested context, model placement, projector, VRAM cap and fit margin. An explicit `LLAMA_ARG_N_CPU_MOE` still controls which layers keep expert weights in host memory. GPU-exclusive and speculative configurations can use an explicit cache size. On Windows the directly addressed host cache also recycles cold pages when physical memory or system commit runs low.
 
+On Windows, a Qwen4 MoE profile with all compute layers on one CUDA GPU can set `WILDLLAMA_MOE_FILE_EXPERTS=warm` to read host-stored experts from a local GGUF in file order during startup. This trades a longer load for fewer random SSD reads during generation. The mapped experts count toward `moe_ram_limit_mib` alongside the private weight cache. Windows can reclaim their clean pages under pressure. Use `1` to fetch experts on first use or `0` for the original direct reader. Admission requires enough host-weight budget for the eligible expert set. Other placements and unsupported models use the direct reader.
+
 ### Opt into coordinated CUDA MoE execution
 
 The following illustrates the extension fields for an eligible MoE model. **These budgets are examples, not a universal model profile.** Keep enough memory for the model's fixed tensors, KV, compute workspace, and other applications.

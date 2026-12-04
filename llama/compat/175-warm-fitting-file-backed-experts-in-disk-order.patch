@@ -1,0 +1,153 @@
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -42,6 +42,7 @@
+     ~llama_model_ram_cache();
+     // Optional only after all host regions are bound, and before the first evaluation.
+     bool enable_mapped_experts(const llama_files & files);
++    bool prime_mapped_experts(bool (*progress)(float, void *), void * user);
+     void bind(ggml_tensor * tensor, uint16_t file, size_t offset);
+     bool contains(const ggml_tensor * tensor) const;
+     bool needs_prepare(const ggml_tensor * node) const;
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -1157,7 +1157,7 @@
+ #if defined(_WIN32) && defined(_MSC_VER)
+     auto & p = *pimpl;
+     const auto * flag = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
+-    if (!flag || std::strcmp(flag, "1") != 0 || p.pooled || p.resident || p.mapped_charge) { return false; }
++    if (!flag || (std::strcmp(flag, "1") && std::strcmp(flag, "warm")) || p.pooled || p.resident || p.mapped_charge) { return false; }
+     SYSTEM_INFO info = {};
+     GetSystemInfo(&info);
+     const size_t granularity = info.dwAllocationGranularity, vm_page = info.dwPageSize;
+@@ -1219,7 +1219,7 @@
+     }
+ #if _WIN32_WINNT >= 0x0602
+     const char * hint_flag = std::getenv("WILDLLAMA_MOE_MAPPED_PREFETCH");
+-    if (hint_flag && std::strcmp(hint_flag, "1") == 0) {
++    if (std::strcmp(flag, "warm") && (!hint_flag || !std::strcmp(hint_flag, "1"))) {
+         auto advise = reinterpret_cast<decltype(p.mapped_prefetch)>(
+             GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
+         size_t metadata = 0;
+@@ -1252,6 +1252,47 @@
+     GGML_UNUSED(files);
+     return false;
+ #endif
++}
++bool llama_model_ram_cache::prime_mapped_experts(bool (*progress)(float, void *), void * user) {
++#if defined(_WIN32) && defined(_MSC_VER) && _WIN32_WINNT >= 0x0602
++    auto & p = *pimpl;
++    if (!p.mapped_charge) { return true; }
++    const auto advise = reinterpret_cast<decltype(&PrefetchVirtualMemory)>(
++        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
++    if (!advise) { return true; }
++    std::vector<impl::region *> ordered;
++    size_t total = 0;
++    for (const auto & r : p.regions) {
++        if (r->mapped_expert()) { ordered.push_back(r.get()); total += r->size; }
++    }
++    // Read in GGUF order. Keep the wait between cancellation and pressure
++    // checks bounded; the system may always reclaim these clean file pages.
++    std::sort(ordered.begin(), ordered.end(), [](const auto * a, const auto * b) {
++        return a->file == b->file ? a->offset < b->offset : a->file < b->file;
++    });
++    size_t done = 0;
++    for (const auto * r : ordered) {
++        for (size_t at = 0; at < r->size;) {
++            if (progress && !progress(float(double(done) / total), user)) { return false; }
++            const size_t n = std::min<size_t>(r->size - at, 16u << 20);
++            if (!p.allow_mapped_demand() || p.sampled_physical < llama_model_ram_headroom::reserve + n) {
++                LLAMA_LOG_INFO("moe_ram: stopped expert warmup at %.2f MiB under physical memory pressure\n", done / 1048576.0);
++                return true;
++            }
++            WIN32_MEMORY_RANGE_ENTRY entry{const_cast<uint8_t *>(r->expert_view->data + at), n};
++            if (!advise(GetCurrentProcess(), 1, &entry, 0)) {
++                LLAMA_LOG_WARN("moe_ram: Windows declined expert warmup; remaining weights will load on demand\n");
++                return true;
++            }
++            at += n;
++            done += n;
++        }
++    }
++    LLAMA_LOG_INFO("moe_ram: finished sequential warmup of %.2f MiB of mapped experts\n", done / 1048576.0);
++#else
++    GGML_UNUSED(progress); GGML_UNUSED(user);
++#endif
++    return true;
+ }
+ void llama_model_ram_cache::set_diagnostics(bool enabled) {
+     auto guard = acquire();
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2112,20 +2112,37 @@
+         });
+     }
+ 
+-    // load tensor data
++    bool file_experts = false, warm_experts = false;
++#if defined(_WIN32) && defined(_MSC_VER)
++    const char * mode = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
++    file_experts = mode && ram_cache && arch == LLM_ARCH_QWEN4EXP && !params.gpu_exclusive &&
++        n_gpu_layers >= n_layer_all && devices.size() == 1 &&
++        std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0;
++    warm_experts = file_experts && std::strcmp(mode, "warm") == 0;
++#endif
++    struct load_stage {
++        llama_progress_callback callback;
++        void * user;
++        float begin, end;
++        static bool update(float fraction, void * data) {
++            auto & stage = *static_cast<load_stage *>(data);
++            return stage.callback(stage.begin + fraction * (stage.end - stage.begin), stage.user);
++        }
++    } stage{params.progress_callback, params.progress_callback_user_data, 0.0f, 0.8f};
++    const bool staged_progress = warm_experts && stage.callback;
++    auto callback = staged_progress ? load_stage::update : params.progress_callback;
++    void * callback_data = staged_progress ? &stage : params.progress_callback_user_data;
+     for (auto & [ctx, bufs] : ctx_bufs) {
+-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
++        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, callback, callback_data)) {
+             return false;
+         }
+     }
+-
+-    // Only consider the complete set of ordinary GPU-dispatched host experts.
+-    // Keep CPU-only, split, streaming and allocation-only loads on their original path.
+-    if (ram_cache && arch == LLM_ARCH_QWEN4EXP && !params.gpu_exclusive &&
+-            n_gpu_layers >= n_layer_all && devices.size() == 1 &&
+-            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0) {
+-        ram_cache->enable_mapped_experts(ml.files);
+-    }
++    if (file_experts && ram_cache->enable_mapped_experts(ml.files) && warm_experts) {
++        stage.begin = stage.end;
++        stage.end = 1.0f;
++        if (!ram_cache->prime_mapped_experts(callback, callback_data)) { return false; }
++    }
++    if (staged_progress && !stage.callback(1.0f, stage.user)) { return false; }
+     if (use_mmap_buffer) {
+         for (auto & mapping : ml.mappings) {
+             pimpl->mappings.emplace_back(std::move(mapping));
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -184,6 +184,18 @@
+         require(cache.enable_mapped_experts(files) == fits, "incorrect all-or-nothing mapped admission");
+         std::vector<uint8_t> actual(bytes);
+         auto guard = cache.acquire();
++#if _WIN32_WINNT >= 0x0602
++        if (fits) {
++            bool called = false;
++            auto cancel = [](float f, void * user) {
++                *static_cast<bool *>(user) = true;
++                require(f == 0.0f, "expert warmup did not start at the first range");
++                return false;
++            };
++            require(!cache.prime_mapped_experts(cancel, &called) && called, "expert warmup ignored cancellation");
++            require(cache.prime_mapped_experts(nullptr, nullptr), "expert warmup retry failed");
++        }
++#endif
+         const auto initial = cache.stats(guard);
+         require(initial.limit == quota && !initial.resident && !initial.mapped_expert_demand &&
+                 !initial.bytes_read, "enabling mapped experts eagerly populated weights");

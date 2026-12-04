@@ -1,0 +1,538 @@
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -24,6 +24,9 @@
+     uint64_t hits = 0, misses = 0, bytes_read = 0, read_calls = 0, evicted_pages = 0, eviction_calls = 0;
+     uint64_t h2d_bytes = 0, h2d_calls = 0, h2d_sync_calls = 0, h2d_slot_waits = 0;
+     size_t io_buffer_bytes = 0, upload_buffer_bytes = 0;
++    // Maximum model working-set charge of read-only file views, not measured resident RAM.
++    size_t mapped_expert_charge = 0;
++    uint64_t mapped_expert_demand = 0; // bytes served by mapped views; physical reads are OS-managed
+     int64_t io_submit_us = 0, io_wait_us = 0, host_copy_us = 0;
+     int64_t commit_us = 0, release_us = 0, h2d_us = 0, h2d_wait_us = 0;
+     bool timings_enabled = false;
+@@ -37,6 +40,8 @@
+     llama_model_ram_cache(size_t limit, const llama_files & files);
+     llama_model_ram_cache(size_t limit, const llama_files & files, bool streaming);
+     ~llama_model_ram_cache();
++    // Optional only after all host regions are bound, and before the first evaluation.
++    bool enable_mapped_experts(const llama_files & files);
+     void bind(ggml_tensor * tensor, uint16_t file, size_t offset);
+     bool contains(const ggml_tensor * tensor) const;
+     bool needs_prepare(const ggml_tensor * node) const;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2119,6 +2119,13 @@
+         }
+     }
+ 
++    // Only consider the complete set of ordinary GPU-dispatched host experts.
++    // Keep CPU-only, split, streaming and allocation-only loads on their original path.
++    if (ram_cache && arch == LLM_ARCH_QWEN4EXP && !params.gpu_exclusive &&
++            n_gpu_layers >= n_layer_all && devices.size() == 1 &&
++            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0) {
++        ram_cache->enable_mapped_experts(ml.files);
++    }
+     if (use_mmap_buffer) {
+         for (auto & mapping : ml.mappings) {
+             pimpl->mappings.emplace_back(std::move(mapping));
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -17,6 +17,7 @@
+ #include <cerrno>
+ #include <cstdlib>
+ #include <cstring>
++#include <cwchar>
+ #include <exception>
+ #include <functional>
+ #include <limits>
+@@ -238,6 +239,37 @@
+         return {first, round_up(offset + size, granularity) - first};
+     }
+ };
++
++#if defined(_WIN32) && defined(_MSC_VER)
++// Keep SEH in a leaf without C++ objects that require unwinding. The caller
++// recovers a failed storage page-in via the existing checked direct reader.
++int mapped_read_exception(EXCEPTION_POINTERS * ep, const void * src, size_t size) noexcept {
++    const auto * failure = ep->ExceptionRecord;
++    if (failure->ExceptionCode != EXCEPTION_IN_PAGE_ERROR || failure->NumberParameters < 2 ||
++            failure->ExceptionInformation[0] != 0) { return EXCEPTION_CONTINUE_SEARCH; }
++    const uintptr_t address = failure->ExceptionInformation[1], first = (uintptr_t) src;
++    return address >= first && address - first < size ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
++}
++
++bool copy_mapped_bytes(void * dst, const void * src, size_t bytes) noexcept {
++    __try {
++        std::memcpy(dst, src, bytes);
++        return true;
++    } __except (mapped_read_exception(GetExceptionInformation(), src, bytes)) {
++        return false;
++    }
++}
++
++struct expert_file_view {
++    const uint8_t * base = nullptr;
++    const uint8_t * data = nullptr;
++    bool failed = false;
++    expert_file_view() = default;
++    expert_file_view(const expert_file_view &) = delete;
++    expert_file_view & operator=(const expert_file_view &) = delete;
++    ~expert_file_view() { if (base) { UnmapViewOfFile(base); } }
++};
++#endif
+ 
+ bool device_tensor(const ggml_tensor * tensor) {
+     while (tensor->view_src) { tensor = tensor->view_src; }
+@@ -294,6 +326,16 @@
+         std::vector<page> pages;
+         std::vector<row_window> windows;
+         bool sparse_commit = false;
++#if defined(_WIN32) && defined(_MSC_VER)
++        std::unique_ptr<expert_file_view> expert_view;
++#endif
++        bool mapped_expert() const {
++#if defined(_WIN32) && defined(_MSC_VER)
++            return expert_view != nullptr;
++#else
++            return false;
++#endif
++        }
+         size_t bytes_at(size_t index) const { return std::min(page_size, size - index * page_size); }
+         byte_span commit_span(size_t index, byte_span loaded) const {
+             if (!sparse_commit || loaded.size == bytes_at(index)) { return {0, page_size}; }
+@@ -310,6 +352,12 @@
+         ~region() { if (data) { release(data, reserved); } }
+     };
+     size_t limit, resident = 0, peak = 0;
++    size_t mapped_charge = 0;
++    uint64_t mapped_demand = 0;
++#if defined(_WIN32) && defined(_MSC_VER)
++    bool allow_mapped_io = true;
++    int64_t next_physical_check = 0;
++#endif
+     bool pooled = false;
+     bool frequency_admission = false;
+     uint8_t * arena = nullptr;
+@@ -661,6 +709,48 @@
+         }
+         uint8_t * result = free_slots.back(); free_slots.pop_back(); return result;
+     }
++    bool allow_mapped_demand() {
++#if defined(_WIN32) && defined(_MSC_VER)
++        const int64_t now = ggml_time_us();
++        if (now >= next_physical_check) {
++            MEMORYSTATUSEX memory = {};
++            memory.dwLength = sizeof(memory);
++            allow_mapped_io = GlobalMemoryStatusEx(&memory) &&
++                llama_model_ram_headroom::allow_clean_pages(memory.ullAvailPhys, 0, allow_mapped_io);
++            next_physical_check = now + llama_model_ram_headroom::time_interval_us;
++        }
++        return allow_mapped_io;
++#else
++        return false;
++#endif
++    }
++    void copy_mapped(region & r, const ggml_tensor * t, size_t offset, void * dst, size_t bytes, bool allow) {
++#if defined(_WIN32) && defined(_MSC_VER)
++        const size_t first = checked_add((uintptr_t) t->data - (uintptr_t) r.data, offset);
++        if (first > r.size || bytes > r.size - first) {
++            throw std::runtime_error("MoE mapped expert read exceeds tensor bounds");
++        }
++        if (allow && !r.expert_view->failed && copy_mapped_bytes(dst, r.expert_view->data + first, bytes)) {
++            mapped_demand += bytes;
++            return;
++        }
++        // Keep the already charged view valid until teardown. Direct I/O checks
++        // the full range and reports any permanent storage failure to the graph.
++        if (allow && !r.expert_view->failed) {
++            r.expert_view->failed = true;
++            LLAMA_LOG_WARN("moe_ram: mapped expert page-in failed; using direct reads for its remaining requests\n");
++        }
++        for (size_t done = 0; done < bytes;) {
++            const size_t count = std::min(bytes - done, io_size);
++            std::memcpy(static_cast<uint8_t *>(dst) + done,
++                staged_read(r.file, r.offset + first + done, count), count);
++            done += count;
++        }
++#else
++        GGML_UNUSED(r); GGML_UNUSED(t); GGML_UNUSED(offset); GGML_UNUSED(dst); GGML_UNUSED(bytes); GGML_UNUSED(allow);
++        throw std::logic_error("mapped experts unavailable on this backend");
++#endif
++    }
+     void copy_out(const ggml_tensor * tensor, size_t offset, void * dst, size_t bytes) const {
+         if (!pooled) { memcpy(dst, static_cast<const uint8_t *>(tensor->data)+offset, bytes); return; }
+         const region * r = find(tensor);
+@@ -736,7 +826,7 @@
+         if (required > limit) { throw std::runtime_error("MoE RAM cache: this operation needs more weight pages than the limit"); }
+         if (!missing && !promote) { return; }
+         llama_runtime_activity::scope activity("reading_weights");
+-        llama_runtime_activity::ram(resident, limit, bytes_read, h2d_bytes);
++        llama_runtime_activity::ram(resident, limit + mapped_charge, bytes_read, h2d_bytes);
+ #ifdef _WIN32
+         size_t pending = missing;
+ #endif
+@@ -901,7 +991,7 @@
+             const size_t got = requests[slot].finish();
+             elapsed(start, io_wait_us);
+             bytes_read += got;
+-            llama_runtime_activity::ram(resident, limit, bytes_read, h2d_bytes);
++            llama_runtime_activity::ram(resident, limit + mapped_charge, bytes_read, h2d_bytes);
+             if (got < job.read.required) { throw std::runtime_error("MoE RAM cache: truncated queued GGUF read"); }
+             start = clock();
+             const uint8_t * input = staging + slot*(io_chunk+alignment);
+@@ -989,8 +1079,12 @@
+         }
+         p.next_report_us = now + 10 * 1000 * 1000;
+     }
++    if (p.mapped_charge) {
++        LLAMA_LOG_INFO("moe_ram: mapped expert demand = %.2f MiB (physical reads managed by Windows); resident, peak, hits, misses and SSD reads below cover only the private cache\n",
++            p.mapped_demand / 1048576.0);
++    }
+     LLAMA_LOG_INFO("moe_ram: limit = %.2f MiB, resident = %.2f MiB, peak = %.2f MiB, hits = %llu, misses = %llu, SSD reads = %.2f MiB\n",
+-        p.limit / 1048576.0, p.resident / 1048576.0, p.peak / 1048576.0,
++        (p.limit + p.mapped_charge) / 1048576.0, p.resident / 1048576.0, p.peak / 1048576.0,
+         (unsigned long long) p.hits, (unsigned long long) p.misses, p.bytes_read / 1048576.0);
+     if (p.diagnostics) {
+         LLAMA_LOG_INFO("moe_ram: demand page misses while diagnostics enabled: experts = %llu, per-layer embeddings = %llu (%zu-byte pages)\n",
+@@ -1001,6 +1095,83 @@
+             (unsigned long long) p.evicted_pages, p.h2d_us/1000.0, p.h2d_wait_us/1000.0, p.h2d_bytes/1048576.0);
+     }
+ }
++bool llama_model_ram_cache::enable_mapped_experts(const llama_files & files) {
++#if defined(_WIN32) && defined(_MSC_VER)
++    auto & p = *pimpl;
++    const auto * flag = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
++    if (!flag || std::strcmp(flag, "1") != 0 || p.pooled || p.resident || p.mapped_charge) { return false; }
++    SYSTEM_INFO info = {};
++    GetSystemInfo(&info);
++    const size_t granularity = info.dwAllocationGranularity, vm_page = info.dwPageSize;
++    if (!granularity || !vm_page || granularity % vm_page || files.size() != p.readers.size()) { return false; }
++
++    size_t charge = 0, largest = 0;
++    for (const auto & r : p.regions) {
++        if (r->kind != impl::weight_kind::expert) { continue; }
++        const size_t span = round_up(checked_add(r->offset % granularity, r->size), vm_page);
++        if (span > p.limit - charge) { return false; }
++        charge += span; // aliases sharing the same region were deduplicated by bind()
++        largest = std::max(largest, r->size);
++    }
++    // Direct-cache accounting and eviction units are 64 KiB. Reserve enough
++    // for a full fallback layer (gate/up/down) and the direct transfer buffer.
++    charge = round_up(charge, page_size);
++    if (!charge || charge >= p.limit || p.limit - charge < io_size ||
++            largest > (p.limit - charge - io_size)/3) { return false; }
++    MEMORYSTATUSEX memory = {};
++    memory.dwLength = sizeof(memory);
++    if (!GlobalMemoryStatusEx(&memory) ||
++            !llama_model_ram_headroom::allow_clean_pages(memory.ullAvailPhys, charge, true)) { return false; }
++
++    // The OS may reclaim these clean pages under pressure. Each view ends at
++    // its tensor, including the alignment prefix in its worst-case charge.
++    // Create views using the very same GGUF handles used to validate and bind
++    // the weights. Virtual addresses of managed tensors remain untouched.
++    struct section {
++        HANDLE handle = nullptr;
++        ~section() { if (handle) { CloseHandle(handle); } }
++    };
++    std::vector<section> sections(files.size());
++    std::vector<std::pair<impl::region *, std::unique_ptr<expert_file_view>>> views;
++    for (const auto & r : p.regions) {
++        if (r->kind != impl::weight_kind::expert) { continue; }
++        auto & sec = sections[r->file];
++        if (!sec.handle) {
++            const auto h = (HANDLE) _get_osfhandle(files[r->file]->file_id());
++            // Admit only local fixed drives.
++            const DWORD needed = GetFinalPathNameByHandleW(h, nullptr, 0, FILE_NAME_NORMALIZED);
++            if (!needed || needed > 32768) { return false; }
++            std::vector<wchar_t> name(needed + 1);
++            const DWORD len = GetFinalPathNameByHandleW(h, name.data(), DWORD(name.size()), FILE_NAME_NORMALIZED);
++            if (len < 7 || len >= name.size() || std::wcsncmp(name.data(), L"\\\\?\\", 4) != 0 ||
++                    name[5] != L':' || name[6] != L'\\') { return false; }
++            const wchar_t path[] = {name[4], L':', L'\\', 0};
++            if (GetDriveTypeW(path) != DRIVE_FIXED) { return false; }
++            sec.handle = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
++            if (!sec.handle) { return false; }
++        }
++        auto view = std::make_unique<expert_file_view>();
++        const size_t prefix = r->offset % granularity;
++        const uint64_t base = r->offset - prefix;
++        view->base = static_cast<const uint8_t *>(MapViewOfFile(sec.handle, FILE_MAP_READ,
++            DWORD(base >> 32), DWORD(base), prefix + r->size));
++        if (!view->base) { return false; }
++        view->data = view->base + prefix;
++        views.emplace_back(r.get(), std::move(view));
++    }
++    // Publish only once every requested view exists. No file bytes were
++    // prefetched, committed privately, or pinned by creating these views.
++    for (auto & item : views) { item.first->expert_view = std::move(item.second); }
++    p.limit -= charge;
++    p.mapped_charge = charge;
++    LLAMA_LOG_INFO("moe_ram: clean expert views = %.2f MiB maximum, private cache limit = %.2f MiB\n",
++        charge / 1048576.0, p.limit / 1048576.0);
++    return true;
++#else
++    GGML_UNUSED(files);
++    return false;
++#endif
++}
+ void llama_model_ram_cache::set_diagnostics(bool enabled) {
+     auto guard = acquire();
+     pimpl->diagnostics = enabled;
+@@ -1015,7 +1186,9 @@
+         throw std::logic_error("MoE RAM cache: snapshot requires its own cache lock");
+     }
+     llama_model_ram_stats result;
+-    result.limit = p.limit; result.resident = p.resident; result.peak = p.peak;
++    result.mapped_expert_charge = p.mapped_charge;
++    result.mapped_expert_demand = p.mapped_demand;
++    result.limit = p.limit + p.mapped_charge; result.resident = p.resident; result.peak = p.peak;
+     result.hits = p.hits; result.misses = p.misses; result.bytes_read = p.bytes_read;
+     result.read_calls = p.read_calls; result.evicted_pages = p.evicted_pages; result.eviction_calls = p.eviction_calls;
+     result.h2d_bytes = p.h2d_bytes; result.h2d_calls = p.h2d_calls;
+@@ -1031,6 +1204,7 @@
+ llama_model_ram_stats llama_model_ram_stats_delta(const llama_model_ram_stats & before, const llama_model_ram_stats & after) {
+     llama_model_ram_stats result = after;
+ #define RAM_DELTA(field) result.field = after.field >= before.field ? after.field - before.field : 0
++    RAM_DELTA(mapped_expert_demand);
+     RAM_DELTA(hits); RAM_DELTA(misses); RAM_DELTA(bytes_read); RAM_DELTA(read_calls);
+     RAM_DELTA(evicted_pages); RAM_DELTA(eviction_calls); RAM_DELTA(h2d_bytes); RAM_DELTA(h2d_calls);
+     RAM_DELTA(h2d_sync_calls); RAM_DELTA(h2d_slot_waits);
+@@ -1209,8 +1383,9 @@
+ void llama_model_ram_cache::read(const ggml_tensor * src, size_t offset, void * dst, size_t size) {
+     auto & p = *pimpl;
+     if (checked_add(offset, size) > ggml_nbytes(src)) { throw std::runtime_error("MoE RAM cache: invalid host-copy range"); }
+-    if (!contains(src)) { ggml_backend_tensor_get(src, dst, offset, size); return; }
+-    const auto * r = p.find(src);
++    auto * r = p.find(src);
++    if (!r) { ggml_backend_tensor_get(src, dst, offset, size); return; }
++    if (r->mapped_expert()) { p.copy_mapped(*r, src, offset, dst, size, p.allow_mapped_demand()); return; }
+     for (size_t done = 0; done < size;) {
+         const size_t at = checked_add((uintptr_t) src->data - (uintptr_t) r->data, checked_add(offset, done));
+         const size_t n = std::min({ size - done, io_size, p.limit - at % page_size });
+@@ -1280,6 +1455,7 @@
+         const size_t start = checked_add((uintptr_t) range.tensor->data - (uintptr_t) r->data, range.offset);
+         const size_t end = checked_add(start, range.size);
+         if (end > r->size) { throw std::runtime_error("MoE RAM cache: prefetch exceeds GGUF tensor bounds"); }
++        if (r->mapped_expert()) { continue; } // The OS supplies these ranges on actual demand.
+         // An oversized batch uses the existing bounded streaming path.
+         if (round_up(end, page_size)/page_size - start/page_size > p.limit/page_size) { return false; }
+         p.range(needed, range.tensor, range.offset, range.size);
+@@ -1307,17 +1483,25 @@
+     auto & p = *pimpl;
+     ++p.epoch;
+     std::vector<impl::page *> needed;
++    bool has_mapped = false;
+     for (const auto & copy : copies) {
+         if (!copy.src || !copy.dst || contains(copy.dst) ||
+             checked_add(copy.src_offset, copy.size) > ggml_nbytes(copy.src) ||
+             checked_add(copy.dst_offset, copy.size) > ggml_nbytes(copy.dst)) {
+             throw std::runtime_error("MoE RAM cache: invalid batched device-copy range");
+         }
+-        if (!contains(copy.src)) { return false; }
++        const auto * r = p.find(copy.src);
++        if (!r) { return false; }
++        if (r->mapped_expert() && copy.size) {
++            const size_t start = checked_add((uintptr_t) copy.src->data - (uintptr_t) r->data, copy.src_offset);
++            if (start > r->size || copy.size > r->size - start) { throw std::runtime_error("invalid mapped expert range"); }
++            has_mapped = true;
++            continue;
++        }
+         p.range(needed, copy.src, copy.src_offset, copy.size);
+         if (needed.size() > p.limit/page_size) { return false; }
+     }
+-    if (needed.empty()) { return true; }
++    if (needed.empty() && !has_mapped) { return true; }
+     auto * upload = p.upload_buffer(backend);
+     if (!upload) {
+         if (!p.try_ensure(needed, true)) { return false; }
+@@ -1326,6 +1510,9 @@
+         }
+         return true;
+     }
++    // The overlapping queue's readiness tracker expects private pages. If a
++    // future backend exposes it in this mode, decline before issuing any DMA.
++    if (has_mapped && upload->queue) { return false; }
+     if (upload->queue) {
+         const auto * api = upload->api;
+         if (!api->begin(upload->queue,backend)) { throw std::runtime_error("MoE upload: cannot begin batch"); }
+@@ -1403,9 +1590,15 @@
+     const size_t chunk = use_events ? capacity : io_chunk;
+     bool pending[2] = { false, false };
+     size_t slot = 0;
++    // During physical pressure use the existing direct reader/staging instead
++    // of faulting additional clean file pages into the system working set.
++    const bool allow_mapped = has_mapped && p.allow_mapped_demand();
+     auto stage = [&](const llama_model_ram_copy & copy, size_t done, size_t offset, size_t bytes) {
+         const int64_t start = p.clock();
+-        p.copy_out(copy.src, copy.src_offset + done, data_upload + slot*capacity + offset, bytes);
++        auto * target = data_upload + slot*capacity + offset;
++        auto * mapped = has_mapped ? p.find(copy.src) : nullptr;
++        if (mapped && mapped->mapped_expert()) { p.copy_mapped(*mapped, copy.src, copy.src_offset + done, target, bytes, allow_mapped); }
++        else { p.copy_out(copy.src, copy.src_offset + done, target, bytes); }
+         p.elapsed(start, p.host_copy_us);
+     };
+     auto submit = [&](ggml_tensor * dst, size_t dest, size_t offset, size_t bytes) {
+@@ -1431,7 +1624,7 @@
+     p.synchronize(backend, device);
+     guard.backend = nullptr;
+     p.elapsed(start, p.h2d_us);
+-    llama_runtime_activity::ram(p.resident, p.limit, p.bytes_read, p.h2d_bytes);
++    llama_runtime_activity::ram(p.resident, p.limit + p.mapped_charge, p.bytes_read, p.h2d_bytes);
+     return true;
+ }
+ bool llama_model_ram_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, size_t src_offset, size_t dst_offset, size_t size) {
+@@ -1445,6 +1638,8 @@
+     const bool device = device_tensor(dst);
+     if (device && llama_moe_runtime::enabled()) { p.synchronize(backend,true); }
+     const auto * r = p.find(src);
++    if (r->mapped_expert() && device && p.upload_buffer(backend) &&
++            copy_batch(backend, {{src, dst, src_offset, dst_offset, size}})) { return true; }
+     if (p.pooled && device && p.upload_buffer(backend)) {
+         // The full union can exceed the RAM quota even though each bounded
+         // chunk fits. Reuse pinned staging instead of a synchronous transfer
+@@ -1581,7 +1776,7 @@
+     if (!api->end(upload->queue,backend)) { throw std::runtime_error("MoE row upload: incomplete batch"); }
+     guard.complete = true;
+     p.elapsed(started,p.h2d_us);
+-    llama_runtime_activity::ram(p.resident,p.limit,p.bytes_read,p.h2d_bytes);
++    llama_runtime_activity::ram(p.resident,p.limit + p.mapped_charge,p.bytes_read,p.h2d_bytes);
+     return true;
+ }
+ std::unique_lock<std::mutex> llama_model_ram_cache::acquire() { return std::unique_lock<std::mutex>(pimpl->compute_mutex); }
+diff --git a/src/llama-model-ram-headroom.h b/src/llama-model-ram-headroom.h
+--- a/src/llama-model-ram-headroom.h
++++ b/src/llama-model-ram-headroom.h
+@@ -13,6 +13,11 @@
+     size_t ceiling = 0;
+     size_t sampled_resident = 0;
+     int64_t next_sample_us = 0;
++
++    static bool allow_clean_pages(uint64_t free, size_t new_charge, bool already_allowed) {
++        const uint64_t margin = reserve + (already_allowed ? 0 : 256u << 20);
++        return free >= new_charge && free - new_charge >= margin;
++    }
+ 
+     template<class Sample>
+     size_t update(size_t limit, size_t resident, size_t page_size, int64_t now, Sample sample) {
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -1,10 +1,19 @@
+ #include "../src/llama-moe-copy-plan.h"
+ #include "ggml-cpp.h"
++
++#if defined(_WIN32) && defined(_MSC_VER)
++#include "../src/llama-model-ram-headroom.h"
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
+ 
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
++#include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
+ #include <limits>
+@@ -102,6 +111,85 @@
+     }
+ }
+ 
++#if defined(_WIN32) && defined(_MSC_VER)
++void mapped_expert_fixture(const std::filesystem::path & path, const std::vector<uint8_t> & raw, ggml_backend_t backend) {
++    const auto reserve = llama_model_ram_headroom::reserve;
++    const size_t charge = 384*1024;
++    require(!llama_model_ram_headroom::allow_clean_pages(reserve - 1, 0, true) &&
++            llama_model_ram_headroom::allow_clean_pages(reserve, 0, true) &&
++            !llama_model_ram_headroom::allow_clean_pages(reserve, 0, false) &&
++            llama_model_ram_headroom::allow_clean_pages(reserve + (256u << 20), 0, false) &&
++            !llama_model_ram_headroom::allow_clean_pages(reserve + charge - 1, charge, true) &&
++            llama_model_ram_headroom::allow_clean_pages(reserve + charge, charge, true),
++            "mapped expert pressure thresholds or recovery hysteresis changed");
++    MEMORYSTATUSEX available = {};
++    available.dwLength = sizeof(available);
++    if (GetDriveTypeW(std::filesystem::absolute(path).root_path().c_str()) != DRIVE_FIXED ||
++            !GlobalMemoryStatusEx(&available) || available.ullAvailPhys < reserve + (256u << 20)) {
++        std::puts("SKIP file mapping fixture (local fixed drive and physical headroom required)");
++        return;
++    }
++    const char * previous = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
++    struct restore {
++        std::string value;
++        ~restore() { _putenv_s("WILDLLAMA_MOE_FILE_EXPERTS", value.c_str()); }
++    } restore_env {previous ? previous : ""};
++    _putenv_s("WILDLLAMA_MOE_FILE_EXPERTS", "1");
++    for (bool fits : {false, true}) {
++        constexpr size_t bytes = 128*1024, file_offset = 65117;
++        const size_t quota = (fits ? 8 : 1)*1024*1024;
++        llama_files files;
++        files.emplace_back(new llama_file(path.string().c_str(), "rb"));
++        ggml_context_ptr ctx(ggml_init({4*ggml_tensor_overhead(), nullptr, true}));
++        require(ctx != nullptr, "mapped expert fixture metadata failed");
++        auto expert = [&] {
++            auto * t = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I8, 256, 256, 2);
++            ggml_set_name(t, "blk.0.ffn_down_exps.weight");
++            return t;
++        };
++        auto * target = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, bytes);
++        ggml_backend_buffer_ptr output(ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), bytes));
++        require(output != nullptr, "mapped fixture destination failed");
++        ggml_backend_tensor_alloc(output.get(), target, ggml_backend_buffer_get_base(output.get()));
++        auto * t = expert(), * alias = expert(), * second = expert();
++        llama_model_ram_cache cache(quota, files);
++        cache.bind(t, 0, file_offset);
++        cache.bind(alias, 0, file_offset);
++        cache.bind(second, 0, file_offset + bytes + 47);
++        require(t->data == alias->data, "duplicate expert lost its backing identity");
++        require(cache.enable_mapped_experts(files) == fits, "incorrect all-or-nothing mapped admission");
++        std::vector<uint8_t> actual(bytes);
++        auto guard = cache.acquire();
++        const auto initial = cache.stats(guard);
++        require(initial.limit == quota && !initial.resident && !initial.mapped_expert_demand &&
++                !initial.bytes_read, "enabling mapped experts eagerly populated weights");
++        require((initial.mapped_expert_charge > 0) == fits, "incorrect mapped working-set charge");
++        // Both unaligned views include their complete alignment prefix; an alias
++        // shares its view. A rejected plan must leave all existing regions usable.
++        if (fits) { require(initial.mapped_expert_charge == 6*65536, "incorrect rounded charge or alias counted twice"); }
++        cache.read(alias, 0, actual.data(), bytes);
++        require(!std::memcmp(actual.data(), raw.data()+file_offset, bytes), "mapped read returned wrong GGUF bytes");
++        const auto read_stats = cache.stats(guard);
++        if (fits) {
++            require(!read_stats.resident && !read_stats.bytes_read && read_stats.mapped_expert_demand == bytes,
++                "mapped demand duplicated locked private pages or misreported disk reads");
++        } else {
++            require(read_stats.resident && read_stats.bytes_read && !read_stats.mapped_expert_demand,
++                "quota refusal bypassed ordinary bounded backing");
++        }
++        require(cache.copy_batch(backend, {{second,target,0,0,bytes/2}, {alias,target,bytes/2,bytes/2,bytes/2}}),
++                "mapped expert transfer denied within quota");
++        ggml_backend_synchronize(backend);
++        ggml_backend_tensor_get(target, actual.data(), 0, bytes);
++        require(!std::memcmp(actual.data(), raw.data()+file_offset+bytes+47, bytes/2) &&
++                !std::memcmp(actual.data()+bytes/2, raw.data()+file_offset+bytes/2, bytes/2),
++                "misaligned mapped gather changed expert bytes or order");
++        const auto stats = cache.stats(guard);
++        require(stats.mapped_expert_charge + stats.peak <= quota, "combined host quota exceeded");
++    }
++}
++#endif
++
+ struct result {
+     double milliseconds = 0;
+     uint64_t calls = 0;
+@@ -193,6 +281,9 @@
+         for (size_t i=0; i<raw.size(); ++i) { raw[i]=uint8_t(i*29+i/127); }
+         { std::ofstream stream(file.path,std::ios::binary); stream.write((const char *)raw.data(),raw.size());
+           require(stream.good(),"cannot write test expert fixture"); }
++#if defined(_WIN32) && defined(_MSC_VER)
++        mapped_expert_fixture(file.path, raw, backend.get());
++#endif
+         std::vector<double> baseline_times, merged_times;
+         result baseline, merged;
+         for (int round=0; round<7; ++round) {

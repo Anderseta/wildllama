@@ -31,6 +31,32 @@ func TestRunnerEnvironmentClearDoesNotPassEmptyNativeArgument(t *testing.T) {
 	}
 }
 
+func TestExpertReadModeIsIsolatedToModelRunner(t *testing.T) {
+	const key = "WILDLLAMA_MOE_FILE_EXPERTS"
+	t.Setenv(key, "warm")
+	for _, mode := range []string{"", "0", "1", "warm"} {
+		profile, err := api.ParseRunnerEnvironment(map[string]string{
+			key: mode, "LLAMA_ARG_MOE_RAM_LIMIT_MIB": "20480",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := &exec.Cmd{}
+		SetupLlamaServerCommandEnv(cmd, "llama-server", nil, profile)
+		env := map[string]string{}
+		for _, entry := range cmd.Env {
+			name, value, _ := strings.Cut(entry, "=")
+			env[name] = value
+		}
+		if value, present := env[key]; value != mode || present != (mode != "") || env["LLAMA_ARG_MOE_RAM_LIMIT_MIB"] != "20480" {
+			t.Fatalf("mode %q reached runner as %q, present=%v, quota=%q", mode, value, present, env["LLAMA_ARG_MOE_RAM_LIMIT_MIB"])
+		}
+	}
+	if os.Getenv(key) != "warm" {
+		t.Fatal("profile changed parent process")
+	}
+}
+
 func TestMTPTransportEnvironmentPreservesMemoryPolicies(t *testing.T) {
 	t.Setenv("WILDLLAMA_MTP_DEVICE_STATE_MIB", "4")
 	cmd := &exec.Cmd{}

@@ -1,0 +1,135 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -836,7 +836,8 @@
+             }
+         }
+     }
+-    void ensure(std::vector<page *> & needed, bool prefetch = false, const std::function<void()> & on_ready = {}) {
++    void ensure(std::vector<page *> & needed, bool prefetch = false,
++                const std::function<void()> & on_ready = {}, bool cpu_prepare = false) {
+         if (poisoned) { throw std::runtime_error("MoE RAM cache: unusable after failed page release"); }
+         if (warm_region) discard_completed_warm();
+         size_t missing = 0, required = 0;
+@@ -875,6 +876,24 @@
+             }
+             required = checked_add(required, needed_bytes);
+         }
++#if defined(_WIN32) && defined(_MSC_VER)
++        if (required > limit && cpu_prepare && mapped_charge && required <= limit + mapped_charge) {
++            // prepare runs under the model compute lock after the scheduler
++            // fence. Mapped bytes reach GPU work only via separate staging;
++            // private tensor addresses, locked pages and LRU entries stay valid.
++            for (auto & r : regions) { r->expert_view.reset(); }
++            limit += mapped_charge;
++            mapped_charge = 0;
++            headroom = {};
++#if _WIN32_WINNT >= 0x0602
++            mapped_prefetch = nullptr;
++#endif
++            LLAMA_LOG_INFO("moe_ram: released clean expert views for CPU operation; private limit restored to %.2f MiB\n",
++                limit/1048576.0);
++        }
++#else
++        GGML_UNUSED(cpu_prepare);
++#endif
+         if (required > limit) { throw std::runtime_error("MoE RAM cache: this operation needs more weight pages than the limit"); }
+         if (!missing && !promote) { return; }
+         llama_runtime_activity::scope activity("reading_weights");
+@@ -1137,7 +1156,7 @@
+             (unsigned long long) p.mapped_hint_calls, p.mapped_hint_bytes / 1048576.0);
+     }
+ #endif
+-    if (p.mapped_charge) {
++    if (p.mapped_charge || p.mapped_demand) {
+         LLAMA_LOG_INFO("moe_ram: mapped expert demand = %.2f MiB (physical reads managed by Windows); resident, peak, hits, misses and SSD reads below cover only the private cache\n",
+             p.mapped_demand / 1048576.0);
+     }
+@@ -1372,7 +1391,7 @@
+                 if (!ids || ids->type != GGML_TYPE_I32 || ids->ne[3] != 1) { throw std::runtime_error("MoE RAM cache: unsupported routing index layout"); }
+                 if (contains(ids)) {
+                     p.range(needed, ids, 0, ggml_nbytes(ids));
+-                    p.ensure(needed);
++                    p.ensure(needed, false, {}, true);
+                 }
+                 std::vector<uint8_t> data(ggml_nbytes(ids));
+                 ggml_backend_tensor_get(ids, data.data(), 0, data.size());
+@@ -1396,7 +1415,7 @@
+                 }
+             } else { p.range(needed, t, 0, ggml_nbytes(t)); }
+         }
+-        p.ensure(needed);
++        p.ensure(needed, false, {}, true);
+         return true;
+     } catch (const std::exception & e) { p.last_error = e.what(); LLAMA_LOG_ERROR("%s\n", e.what()); return false; }
+ }
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -136,6 +136,58 @@
+ }
+ 
+ #if defined(_WIN32) && defined(_MSC_VER)
++void cpu_fallback_limit(const std::filesystem::path & original) {
++    constexpr size_t page = 65536, quota = 6u << 20, other_bytes = quota - page;
++    struct scratch {
++        std::filesystem::path path;
++        ~scratch() { std::error_code error; std::filesystem::remove(path, error); }
++    } file {original.string()+".cpu"};
++    std::vector<uint8_t> block(page);
++    for (size_t i = 0; i < page; ++i) { block[i] = uint8_t(i*17 + i/33); }
++    {
++        std::ofstream output(file.path, std::ios::binary);
++        for (size_t i = 0; i < quota/page + 3; ++i) { output.write((const char *) block.data(), block.size()); }
++        require(output.good(), "cannot write CPU fallback fixture");
++    }
++    llama_files files;
++    files.emplace_back(new llama_file(file.path.string().c_str(), "rb"));
++    ggml_context_ptr ctx(ggml_init({3*ggml_tensor_overhead(), nullptr, true}));
++    auto * expert = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I8,256,256,2);
++    auto * alias = ggml_dup_tensor(ctx.get(), expert);
++    auto * other = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, other_bytes);
++    ggml_set_name(expert,"blk.0.ffn_down_exps.weight");
++    ggml_set_name(alias,"blk.0.ffn_down_exps.weight");
++    llama_model_ram_cache cache(quota, files);
++    cache.bind(expert,0,other_bytes+129);
++    cache.bind(alias,0,other_bytes+129);
++    cache.bind(other,0,0);
++    require(cache.enable_mapped_experts(files), "fallback test did not enter mapped mode");
++    const void * expert_ptr = expert->data;
++    auto guard = cache.acquire();
++    const auto charged = cache.stats(guard).mapped_expert_charge;
++    require(charged > page && expert_ptr == alias->data, "fixture mapped working set is too small");
++    ggml_tensor node {};
++    node.op = GGML_OP_DUP;
++    node.src[0] = other;
++    node.src[1] = expert; // requests more than the configured quota
++    require(!cache.prepare(&node), "CPU preparation exceeded the original user quota");
++    const auto denied = cache.stats(guard);
++    require(denied.mapped_expert_charge == charged && !denied.resident && !denied.bytes_read,
++            "oversized CPU operation discarded views or published partial pages");
++    node.src[1] = nullptr; // fits after the file-backed reservation is returned
++    require(cache.prepare(&node), "CPU fallback failed to return the combined limit to private pages");
++    const auto restored = cache.stats(guard);
++    require(restored.limit == quota && !restored.mapped_expert_charge && restored.resident == other_bytes &&
++            restored.peak <= quota && expert->data == expert_ptr && alias->data == expert_ptr,
++            "fallback changed quota, published incorrect private footprint or broke aliases");
++    require(!std::memcmp(other->data,block.data(),page) &&
++            !std::memcmp(static_cast<uint8_t *>(other->data)+other_bytes-page,block.data(),page),
++            "large CPU operation did not see the original GGUF bytes");
++    uint8_t value = 0;
++    cache.read(alias,17,&value,1);
++    require(value == block[146] && cache.stats(guard).peak <= quota, "post-fallback expert bytes/limit changed");
++}
++
+ void mapped_expert_fixture(const std::filesystem::path & path, const std::vector<uint8_t> & raw, ggml_backend_t backend) {
+     const auto reserve = llama_model_ram_headroom::reserve;
+     const size_t charge = 384*1024;
+@@ -159,6 +211,7 @@
+         ~restore() { _putenv_s("WILDLLAMA_MOE_FILE_EXPERTS", value.c_str()); }
+     } restore_env {previous ? previous : ""};
+     _putenv_s("WILDLLAMA_MOE_FILE_EXPERTS", "1");
++    cpu_fallback_limit(path);
+     for (bool fits : {false, true}) {
+         constexpr size_t bytes = 128*1024, file_offset = 65117;
+         const size_t quota = (fits ? 8 : 1)*1024*1024;

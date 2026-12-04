@@ -1,0 +1,252 @@
+diff --git a/src/llama-model-ram-expert-hints.h b/src/llama-model-ram-expert-hints.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-model-ram-expert-hints.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++// Sources are immutable. Hint complete experts on their first routed demand
++// only; leave partial edges (including MMQ padding) to normal mapped reads.
++struct llama_model_ram_expert_hints {
++    size_t stride = 0, bytes = 0;
++    std::vector<uint64_t> seen;
++
++    void init(size_t size, size_t expert_bytes) {
++        if (!expert_bytes || size % expert_bytes) { return; }
++        const size_t count = size/expert_bytes;
++        seen.assign(count/64 + (count%64 != 0), 0);
++        stride = expert_bytes;
++        bytes = size;
++    }
++    template<class Emit>
++    void visit(size_t offset, size_t size, Emit emit) {
++        if (!stride || offset > bytes || size > bytes - offset) { return; }
++        const size_t end = (offset + size)/stride;
++        size_t at = offset/stride + (offset%stride != 0);
++        while (at < end) {
++            const size_t first = at;
++            while (at < end) {
++                const uint64_t bit = uint64_t(1) << (at%64);
++                auto & word = seen[at/64];
++                if (word & bit) { break; }
++                word |= bit;
++                ++at;
++            }
++            if (first != at) { emit(first*stride, (at-first)*stride); }
++            if (at < end) { ++at; } // this expert was requested on an earlier pass
++        }
++    }
++};
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -3,6 +3,7 @@
+ #include "llama-model-ram-ready.h"
+ #include "llama-model-ram-pipeline.h"
+ #include "llama-model-ram-read-plan.h"
++#include "llama-model-ram-expert-hints.h"
+ #include "llama-model-ram-admission.h"
+ #include "llama-model-ram-queue-nodes.h"
+ #include "llama-impl.h"
+@@ -264,6 +265,7 @@
+     const uint8_t * base = nullptr;
+     const uint8_t * data = nullptr;
+     bool failed = false;
++    llama_model_ram_expert_hints hints;
+     expert_file_view() = default;
+     expert_file_view(const expert_file_view &) = delete;
+     expert_file_view & operator=(const expert_file_view &) = delete;
+@@ -328,6 +330,7 @@
+         bool sparse_commit = false;
+ #if defined(_WIN32) && defined(_MSC_VER)
+         std::unique_ptr<expert_file_view> expert_view;
++        size_t expert_stride = 0;
+ #endif
+         bool mapped_expert() const {
+ #if defined(_WIN32) && defined(_MSC_VER)
+@@ -357,6 +360,11 @@
+ #if defined(_WIN32) && defined(_MSC_VER)
+     bool allow_mapped_io = true;
+     int64_t next_physical_check = 0;
++    uint64_t sampled_physical = 0;
++#if _WIN32_WINNT >= 0x0602
++    decltype(&PrefetchVirtualMemory) mapped_prefetch = nullptr;
++    uint64_t mapped_hint_calls = 0, mapped_hint_bytes = 0;
++#endif
+ #endif
+     bool pooled = false;
+     bool frequency_admission = false;
+@@ -715,13 +723,57 @@
+         if (now >= next_physical_check) {
+             MEMORYSTATUSEX memory = {};
+             memory.dwLength = sizeof(memory);
+-            allow_mapped_io = GlobalMemoryStatusEx(&memory) &&
+-                llama_model_ram_headroom::allow_clean_pages(memory.ullAvailPhys, 0, allow_mapped_io);
++            sampled_physical = GlobalMemoryStatusEx(&memory) ? memory.ullAvailPhys : 0;
++            allow_mapped_io = llama_model_ram_headroom::allow_clean_pages(sampled_physical, 0, allow_mapped_io);
+             next_physical_check = now + llama_model_ram_headroom::time_interval_us;
+         }
+         return allow_mapped_io;
+ #else
+         return false;
++#endif
++    }
++    void hint_mapped_demand(const std::vector<llama_model_ram_copy> & copies) {
++#if defined(_WIN32) && defined(_MSC_VER) && _WIN32_WINNT >= 0x0602
++        if (!mapped_prefetch || sampled_physical <= llama_model_ram_headroom::reserve) { return; }
++        WIN32_MEMORY_RANGE_ENTRY ranges[64];
++        const size_t cap = size_t(std::min<uint64_t>(16u << 20, sampled_physical - llama_model_ram_headroom::reserve));
++        size_t n = 0, total = 0;
++        const region * previous = nullptr;
++        for (const auto & copy : copies) {
++            auto * r = find(copy.src);
++            if (!r || !r->expert_view || r->expert_view->failed || !copy.size) { continue; }
++            auto & view = *r->expert_view;
++            const size_t first = (uintptr_t) copy.src->data - (uintptr_t) r->data + copy.src_offset;
++            view.hints.visit(first, copy.size, [&](size_t offset, size_t bytes) {
++                // An omitted range is still about to be read. Never predict,
++                // repeat hints, or exceed this batch's physical margin.
++                const size_t room = cap - total;
++                const size_t take = std::min(bytes, (room/view.hints.stride)*view.hints.stride);
++                if (!take) { return; }
++                auto * ptr = const_cast<uint8_t *>(view.data + offset);
++                if (previous == r && n && (uint8_t *)ranges[n-1].VirtualAddress + ranges[n-1].NumberOfBytes == ptr) {
++                    ranges[n-1].NumberOfBytes += take;
++                } else {
++                    if (n == sizeof(ranges)/sizeof(ranges[0])) { return; }
++                    ranges[n++] = {ptr, take};
++                    previous = r;
++                }
++                total += take;
++            });
++        }
++        // A single tiny range is cheaper to fault on demand. Multiple cold
++        // experts let the OS issue concurrent reads. The call does not pin
++        // pages, and successful hints say nothing about physical I/O.
++        if (n < 2 && total < (2u << 20)) { return; }
++        if (mapped_prefetch(GetCurrentProcess(), n, ranges, 0)) {
++            ++mapped_hint_calls;
++            mapped_hint_bytes += total;
++        } else {
++            mapped_prefetch = nullptr;
++            LLAMA_LOG_WARN("moe_ram: Windows declined expert range hints; continuing with ordinary mapped reads\n");
++        }
++#else
++        GGML_UNUSED(copies);
+ #endif
+     }
+     void copy_mapped(region & r, const ggml_tensor * t, size_t offset, void * dst, size_t bytes, bool allow) {
+@@ -1079,6 +1131,12 @@
+         }
+         p.next_report_us = now + 10 * 1000 * 1000;
+     }
++#if defined(_WIN32) && defined(_MSC_VER) && _WIN32_WINNT >= 0x0602
++    if (p.mapped_hint_calls) {
++        LLAMA_LOG_INFO("moe_ram: %llu Windows demand hints, %.2f MiB advised (actual I/O managed by Windows)\n",
++            (unsigned long long) p.mapped_hint_calls, p.mapped_hint_bytes / 1048576.0);
++    }
++#endif
+     if (p.mapped_charge) {
+         LLAMA_LOG_INFO("moe_ram: mapped expert demand = %.2f MiB (physical reads managed by Windows); resident, peak, hits, misses and SSD reads below cover only the private cache\n",
+             p.mapped_demand / 1048576.0);
+@@ -1159,6 +1217,29 @@
+         view->data = view->base + prefix;
+         views.emplace_back(r.get(), std::move(view));
+     }
++#if _WIN32_WINNT >= 0x0602
++    const char * hint_flag = std::getenv("WILDLLAMA_MOE_MAPPED_PREFETCH");
++    if (hint_flag && std::strcmp(hint_flag, "1") == 0) {
++        auto advise = reinterpret_cast<decltype(p.mapped_prefetch)>(
++            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
++        size_t metadata = 0;
++        for (const auto & item : views) {
++            const auto & r = *item.first;
++            if (!r.expert_stride) { continue; }
++            const size_t count = r.size/r.expert_stride;
++            metadata = checked_add(metadata, (count/64 + (count%64 != 0))*sizeof(uint64_t));
++        }
++        if (advise && metadata && metadata <= 32u*1024) {
++            try {
++                for (auto & item : views) { item.second->hints.init(item.first->size, item.first->expert_stride); }
++                p.mapped_prefetch = advise;
++                LLAMA_LOG_INFO("moe_ram: first-demand expert read hints enabled (%zu metadata bytes)\n", metadata);
++            } catch (const std::bad_alloc &) {
++                for (auto & item : views) { item.second->hints = {}; }
++            }
++        }
++    }
++#endif
+     // Publish only once every requested view exists. No file bytes were
+     // prefetched, committed privately, or pinned by creating these views.
+     for (auto & item : views) { item.first->expert_view = std::move(item.second); }
+@@ -1229,6 +1310,12 @@
+     } else if (t->ne[2] > 1 && std::strstr(t->name, "exps") != nullptr) {
+         r->kind = impl::weight_kind::expert;
+     }
++#if defined(_WIN32) && defined(_MSC_VER)
++    if (r->kind == impl::weight_kind::expert && t->ne[3] == 1 && ggml_is_contiguous(t) &&
++            t->nb[2] && bytes/t->nb[2] == size_t(t->ne[2]) && bytes%t->nb[2] == 0) {
++        r->expert_stride = t->nb[2];
++    }
++#endif
+     r->file = file; r->offset = offset; r->size = bytes; r->reserved = round_up(bytes, page_size);
+     r->data = (uint8_t *) reserve(r->reserved);
+     r->pages.resize(r->reserved / page_size);
+@@ -1593,6 +1680,7 @@
+     // During physical pressure use the existing direct reader/staging instead
+     // of faulting additional clean file pages into the system working set.
+     const bool allow_mapped = has_mapped && p.allow_mapped_demand();
++    if (allow_mapped) { p.hint_mapped_demand(copies); }
+     auto stage = [&](const llama_model_ram_copy & copy, size_t done, size_t offset, size_t bytes) {
+         const int64_t start = p.clock();
+         auto * target = data_upload + slot*capacity + offset;
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -1,3 +1,4 @@
++#include "../src/llama-model-ram-expert-hints.h"
+ #include "../src/llama-moe-copy-plan.h"
+ #include "ggml-cpp.h"
+ 
+@@ -61,6 +62,29 @@
+     require(copies.size() == 2, "merged copy size overflowed");
+ }
+ 
++
++void first_demand_ranges() {
++    llama_model_ram_expert_hints hints;
++    hints.init(130*1024, 1024);
++    require(hints.seen.size() == 3, "expected one initial bit per expert");
++    std::vector<std::pair<size_t, size_t>> ranges;
++    auto visit = [&](size_t offset, size_t bytes) {
++        hints.visit(offset, bytes, [&](size_t first, size_t count) { ranges.emplace_back(first, count); });
++    };
++    visit(1023, 1); // MMQ padding is not a full expert
++    visit(64*1024, 1024);
++    visit(62*1024+511, 4*1024); // experts 63 and 65, across a bitmap word and a previous hit
++    visit(64*1024, 1024);
++    visit(130*1024, 1);
++    visit(0, 0);
++    require(ranges == std::vector<std::pair<size_t,size_t>>{{64*1024,1024},{63*1024,1024},{65*1024,1024}},
++        "hint crossed a partial range, repeated a demand, or missed a new complete expert");
++    ranges.clear();
++    visit(2*1024, 3*1024+5);
++    visit(2*1024, 3*1024+5);
++    require(ranges.size() == 1 && ranges[0] == std::make_pair(size_t(2*1024),size_t(3*1024)),
++        "first-use contiguous full experts did not form a single exact range");
++}
+ 
+ void staged_packets() {
+     ggml_tensor weights[2] {}, banks[2] {};
+@@ -267,6 +291,7 @@
+         }
+         boundaries();
+         staged_packets();
++        first_demand_ranges();
+         std::filesystem::create_directories(argv[1]);
+         const bool gpu=argc==3;
+         ggml_backend_load_all();
