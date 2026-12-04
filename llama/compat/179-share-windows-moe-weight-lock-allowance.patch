@@ -1,0 +1,215 @@
+diff --git a/src/llama-model-ram-working-set.h b/src/llama-model-ram-working-set.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-model-ram-working-set.h
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include <windows.h>
++#include <algorithm>
++#include <limits>
++#include <mutex>
++#include <stdexcept>
++
++// VirtualLock consumes the process working-set allowance. A target and its
++// draft can acquire, grow and release their caches in either order.
++class llama_ram_lock_allowance {
++    struct process_state {
++        std::mutex mutex;
++        SIZE_T reserved = 0;
++        SIZE_T original_min = 0;
++        SIZE_T original_max = 0;
++        DWORD flags = 0;
++
++        bool resize(SIZE_T bytes) const {
++            const SIZE_T minimum = std::max(original_min, bytes);
++            const SIZE_T slack = std::min<SIZE_T>(256u << 20, std::numeric_limits<SIZE_T>::max() - minimum);
++            const SIZE_T maximum = bytes && !(flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE)
++                    ? std::max(original_max, minimum + slack) : original_max;
++            return minimum <= maximum && SetProcessWorkingSetSizeEx(GetCurrentProcess(), minimum, maximum, flags);
++        }
++    };
++    static process_state & process() {
++        static process_state value;
++        return value;
++    }
++    SIZE_T reserved = 0;
++
++public:
++    llama_ram_lock_allowance() = default;
++    llama_ram_lock_allowance(const llama_ram_lock_allowance &) = delete;
++    llama_ram_lock_allowance & operator=(const llama_ram_lock_allowance &) = delete;
++
++    void grow(SIZE_T wanted) {
++        if (wanted <= reserved) { return; }
++        auto & state = process();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        if (!state.reserved && !GetProcessWorkingSetSizeEx(GetCurrentProcess(), &state.original_min,
++                    &state.original_max, &state.flags)) {
++            throw std::runtime_error("MoE RAM cache: cannot query lock allowance");
++        }
++        const SIZE_T delta = wanted - reserved;
++        if (delta > std::numeric_limits<SIZE_T>::max() - state.reserved || !state.resize(state.reserved + delta)) {
++            throw std::runtime_error("MoE RAM cache: cannot increase combined weight-lock allowance");
++        }
++        state.reserved += delta;
++        reserved = wanted;
++    }
++
++    ~llama_ram_lock_allowance() {
++        if (!reserved) { return; }
++        auto & state = process();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        state.reserved -= reserved;
++        // Windows may decline a shrink. The remaining caches still own their allowance.
++        state.resize(state.reserved);
++    }
++};
++
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -32,6 +32,7 @@
+ #define NOMINMAX
+ #include <windows.h>
+ #include "llama-model-ram-headroom.h"
++#include "llama-model-ram-working-set.h"
+ #include <io.h>
+ #else
+ #include <fcntl.h>
+@@ -462,7 +463,7 @@
+     std::map<ggml_backend_dev_t, upload_staging> upload_buffers;
+     bool poisoned = false;
+ #ifdef _WIN32
+-    SIZE_T old_min = 0, old_max = 0, current_min = 0;
++    llama_ram_lock_allowance windows_locks;
+ #endif
+ 
+     int64_t clock() const { return diagnostics ? ggml_time_us() : 0; }
+@@ -487,10 +488,7 @@
+         const char * admission_env=std::getenv("WILDLLAMA_MOE_RAM_ADMISSION");
+         frequency_admission=pooled && admission_env && std::strcmp(admission_env,"1")==0;
+         if (!limit) { throw std::runtime_error("MoE RAM cache: limit is smaller than a cache page"); }
+-#ifdef _WIN32
+-        if (!GetProcessWorkingSetSize(GetCurrentProcess(), &old_min, &old_max)) { throw std::runtime_error("MoE RAM cache: cannot query lock allowance"); }
+-        current_min = old_min;
+-#else
++#ifndef _WIN32
+         struct rlimit locked = {};
+         if (getrlimit(RLIMIT_MEMLOCK, &locked) == 0 && locked.rlim_cur != RLIM_INFINITY &&
+             locked.rlim_cur < checked_add(limit, staging_size)) {
+@@ -512,9 +510,6 @@
+         if (staging && mlock(staging, staging_size) != 0) { free(staging); staging = nullptr; }
+ #endif
+         if (!staging) {
+-#ifdef _WIN32
+-            SetProcessWorkingSetSize(GetCurrentProcess(), old_min, old_max);
+-#endif
+             throw std::runtime_error("MoE RAM cache: cannot allocate and lock the I/O buffer");
+         }
+         if (pooled) {
+@@ -525,7 +520,6 @@
+             catch (...) {
+ #ifdef _WIN32
+                 VirtualUnlock(staging, staging_size); VirtualFree(staging, 0, MEM_RELEASE);
+-                SetProcessWorkingSetSize(GetCurrentProcess(), old_min, old_max);
+ #else
+                 munlock(staging, staging_size); free(staging);
+ #endif
+@@ -542,7 +536,6 @@
+ #ifdef _WIN32
+         VirtualUnlock(staging, staging_size);
+         VirtualFree(staging, 0, MEM_RELEASE);
+-        if (old_min) { SetProcessWorkingSetSize(GetCurrentProcess(), old_min, old_max); }
+ #else
+         munlock(staging, staging_size);
+         free(staging);
+@@ -617,11 +610,7 @@
+ #ifdef _WIN32
+         // Grow the lock allowance in chunks rather than making a system call per cache page.
+         size_t need = checked_add(std::min(limit, round_up(wanted, 64 * 1024 * 1024)), 32 * 1024 * 1024);
+-        if (need > current_min) {
+-            SIZE_T maximum = std::max<size_t>(old_max, checked_add(need, 256 * 1024 * 1024));
+-            if (!SetProcessWorkingSetSize(GetCurrentProcess(), need, maximum)) { throw std::runtime_error("MoE RAM cache: cannot increase weight-lock allowance"); }
+-            current_min = need;
+-        }
++        windows_locks.grow(need);
+ #else
+         (void) wanted;
+ #endif
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5606,7 +5606,11 @@
+                     err = "Compute error.";
+                 }
+ 
+-                // TODO: handle ret == 2 (abort) when we start aborting
++                // A backend abort (including a failed managed weight upload) cannot
++                // be recovered by splitting the KV batch. Only status 1 is retryable.
++                if (ret == 2) {
++                    err = "Backend aborted the decode. See the runner log for details.";
++                }
+ 
+                 if (!err.empty()) {
+                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
+diff --git a/tests/test-moe-normal-upload.cpp b/tests/test-moe-normal-upload.cpp
+--- a/tests/test-moe-normal-upload.cpp
++++ b/tests/test-moe-normal-upload.cpp
+@@ -14,6 +14,12 @@
+ #include <stdexcept>
+ #include <string>
+ #include <vector>
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include "../src/llama-model-ram-working-set.h"
++#endif
+ 
+ namespace {
+ constexpr size_t page = 65536, experts = 8, planes = 3, plane_bytes = experts*page;
+@@ -22,6 +28,33 @@
+ void require(bool value, const char * message) {
+     if (!value) { throw std::runtime_error(message); }
+ }
++#ifdef _WIN32
++void check_shared_lock_allowance() {
++    auto working_set = [] {
++        SIZE_T minimum, maximum;
++        require(GetProcessWorkingSetSize(GetCurrentProcess(), &minimum, &maximum), "query working set");
++        return std::make_pair(minimum, maximum);
++    };
++    const auto original = working_set();
++    constexpr SIZE_T mib = 1u << 20;
++    auto target = std::make_unique<llama_ram_lock_allowance>();
++    auto draft = std::make_unique<llama_ram_lock_allowance>();
++    target->grow(8 * mib);
++    draft->grow(12 * mib);
++    target->grow(16 * mib);
++    require(working_set().first >= 28 * mib, "target and draft need a combined lock allowance");
++    try {
++        draft->grow(std::numeric_limits<SIZE_T>::max());
++        throw std::logic_error("overflowing reservation unexpectedly succeeded");
++    } catch (const std::runtime_error &) {
++        require(working_set().first >= 28 * mib, "failed growth lost another reservation");
++    }
++    target.reset();
++    require(working_set().first >= 12 * mib, "target teardown revoked the draft allowance");
++    draft.reset();
++    require(working_set() == original, "last owner did not restore initial working set");
++}
++#endif
+ struct fixture {
+     std::filesystem::path path;
+     std::vector<uint8_t> bytes;
+@@ -249,6 +282,9 @@
+ int main(int argc,char ** argv) {
+     try {
+         require(argc>=2,"usage: test-moe-normal-upload DIRECTORY [--gpu] [--model tiny.gguf]");
++#ifdef _WIN32
++        check_shared_lock_allowance();
++#endif
+         bool gpu=false; const char * model=nullptr;
+         for (int i=2; i<argc; ++i) {
+             const std::string arg=argv[i];
