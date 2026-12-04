@@ -22,6 +22,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/transfer"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -251,7 +252,9 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 	md5sum := md5.New()
 	w := &progressWriter{blobUpload: b}
 
-	resp, err := makeRequest(ctx, method, requestURL, headers, io.TeeReader(sr, io.MultiWriter(w, md5sum)), opts)
+	body := transfer.NewUploadBody(io.TeeReader(sr, io.MultiWriter(w, md5sum)))
+	resp, err := makeRequest(ctx, method, requestURL, headers, body, opts)
+	body.Close()
 	if err != nil {
 		w.Rollback()
 		return err
@@ -272,16 +275,16 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 
 	switch {
 	case resp.StatusCode == http.StatusTemporaryRedirect:
+		resp.Body.Close()
 		w.Rollback()
+		redirectURL, err := resp.Location()
+		if err != nil {
+			return err
+		}
 		select {
 		case b.nextURL <- nextURL:
 		case <-ctx.Done():
 			return ctx.Err()
-		}
-
-		redirectURL, err := resp.Location()
-		if err != nil {
-			return err
 		}
 
 		// retry uploading to the redirect URL
@@ -307,6 +310,7 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 		return fmt.Errorf("%w: %w", errMaxRetriesExceeded, err)
 
 	case resp.StatusCode == http.StatusUnauthorized:
+		resp.Body.Close()
 		w.Rollback()
 		challenge := parseRegistryChallenge(resp.Header.Get("www-authenticate"))
 		token, err := getAuthorizationToken(ctx, challenge, requestURL.Host)
@@ -315,10 +319,10 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 		}
 
 		opts.Token = token
-		fallthrough
+		return fmt.Errorf("http status %s", resp.Status)
 	case resp.StatusCode >= http.StatusBadRequest:
 		w.Rollback()
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 512))
 		if err != nil {
 			return err
 		}
@@ -326,6 +330,10 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 		return fmt.Errorf("http status %s: %s", resp.Status, body)
 	}
 
+	if w.written != part.Size {
+		w.Rollback()
+		return fmt.Errorf("incomplete upload of part %d: %w", part.N, io.ErrUnexpectedEOF)
+	}
 	if method == http.MethodPatch {
 		select {
 		case b.nextURL <- nextURL:

@@ -167,10 +167,13 @@ func newProgressTracker(total int64, callback func(completed, total int64)) *pro
 }
 
 func (p *progressTracker) add(n int64) {
-	if p == nil || p.callback == nil {
+	if p == nil {
 		return
 	}
 	completed := p.completed.Add(n)
+	if p.callback == nil {
+		return
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Debug("progress callback panic (likely closed channel)", "recovered", r)
@@ -181,27 +184,54 @@ func (p *progressTracker) add(n int64) {
 
 // Download downloads blobs in parallel with streaming hash verification.
 func Download(ctx context.Context, opts DownloadOptions) error {
-	if err := validateBlobs(opts.Blobs); err != nil {
+	blobs, total, err := planBlobs(ctx, opts.Blobs)
+	if err != nil {
 		return err
 	}
-	return download(ctx, opts)
+	opts.Blobs = blobs
+	return download(ctx, opts, total)
 }
 
 // Upload uploads blobs in parallel.
 func Upload(ctx context.Context, opts UploadOptions) error {
-	if err := validateBlobs(opts.Blobs); err != nil {
+	blobs, total, err := planBlobs(ctx, opts.Blobs)
+	if err != nil {
 		return err
 	}
-	return upload(ctx, opts)
+	opts.Blobs = blobs
+	return upload(ctx, opts, total)
 }
 
-func validateBlobs(blobs []Blob) error {
+// The same physical tensor may appear in multiple manifest entries. Transfer
+// and account for it once, retaining the first available mount source.
+func planBlobs(ctx context.Context, blobs []Blob) ([]Blob, int64, error) {
+	seen := make(map[string]int, len(blobs))
+	unique := make([]Blob, 0, len(blobs))
+	var total int64
 	for _, blob := range blobs {
-		if err := manifest.ValidateDigest(blob.Digest); err != nil {
-			return fmt.Errorf("blob %q: %w", blob.Digest, err)
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
 		}
+		if err := manifest.ValidateDigest(blob.Digest); err != nil {
+			return nil, 0, fmt.Errorf("blob %q: %w", blob.Digest, err)
+		}
+		if i, ok := seen[blob.Digest]; ok {
+			if unique[i].Size != blob.Size {
+				return nil, 0, fmt.Errorf("conflicting sizes for blob %s", blob.Digest)
+			}
+			if unique[i].From == "" {
+				unique[i].From = blob.From
+			}
+			continue
+		}
+		if blob.Size < 0 || blob.Size > (1<<62)-total {
+			return nil, 0, errors.New("invalid model transfer size")
+		}
+		seen[blob.Digest] = len(unique)
+		unique = append(unique, blob)
+		total += blob.Size
 	}
-	return nil
+	return unique, total, nil
 }
 
 // digestToPath converts sha256:abc123 to sha256-abc123

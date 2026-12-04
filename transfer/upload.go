@@ -129,13 +129,18 @@ func (u *uploader) holdBody(ctx context.Context) (func(), error) {
 	return func() { u.bodySem.Release(1) }, nil
 }
 
-func upload(ctx context.Context, opts UploadOptions) error {
+func upload(ctx context.Context, opts UploadOptions, totalSize int64) error {
 	if len(opts.Blobs) == 0 && len(opts.Manifest) == 0 {
 		return nil
 	}
 
+	client := opts.Client
+	if client == nil {
+		client = checkedClient(opts.BaseURL, opts.AllowPrivateHosts)
+		defer client.CloseIdleConnections()
+	}
 	u := &uploader{
-		client:       cmp.Or(opts.Client, checkedClient(opts.BaseURL, opts.AllowPrivateHosts)),
+		client:       client,
 		baseURL:      opts.BaseURL,
 		srcDir:       opts.SrcDir,
 		repository:   cmp.Or(opts.Repository, "library/_"),
@@ -154,6 +159,9 @@ func upload(ctx context.Context, opts UploadOptions) error {
 		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(128)
 		for i, blob := range opts.Blobs {
+			if gctx.Err() != nil {
+				break
+			}
 			g.Go(func() error {
 				exists, err := u.exists(gctx, blob)
 				if err != nil {
@@ -170,12 +178,14 @@ func upload(ctx context.Context, opts UploadOptions) error {
 		if err := g.Wait(); err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
 		// Filter to only blobs that need uploading, but track total across all blobs
-		var toUpload []Blob
-		var totalSize, alreadyExists int64
+		toUpload := opts.Blobs[:0]
+		var alreadyExists int64
 		for i, blob := range opts.Blobs {
-			totalSize += blob.Size
 			if needsUpload[i] {
 				toUpload = append(toUpload, blob)
 			} else {
@@ -197,16 +207,15 @@ func upload(ctx context.Context, opts UploadOptions) error {
 			// Upload the blobs the server doesn't already have. Concurrency
 			// caps blob-level parallelism.
 			concurrency := max(1, cmp.Or(opts.Concurrency, DefaultUploadConcurrency))
-			sem := semaphore.NewWeighted(int64(concurrency))
 
 			start := time.Now()
 			g, gctx := errgroup.WithContext(ctx)
+			g.SetLimit(concurrency)
 			for _, blob := range toUpload {
+				if gctx.Err() != nil {
+					break
+				}
 				g.Go(func() error {
-					if err := sem.Acquire(gctx, 1); err != nil {
-						return err
-					}
-					defer sem.Release(1)
 					return u.upload(gctx, blob)
 				})
 			}
@@ -222,6 +231,9 @@ func upload(ctx context.Context, opts UploadOptions) error {
 				"max_transfers", max(1, opts.BodyConcurrency),
 			)
 			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
@@ -319,7 +331,14 @@ func (u *uploader) exists(ctx context.Context, blob Blob) (bool, error) {
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 
-	return resp.StatusCode == http.StatusOK, nil
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return false, nil // Some registries support uploads but not HEAD.
+	default:
+		return false, fmt.Errorf("check blob %s: status %d", blob.Digest, resp.StatusCode)
+	}
 }
 
 const maxInitRetries = 12
@@ -474,7 +493,11 @@ func (u *uploader) streamPutBody(ctx context.Context, ep uploadEndpoint, f *os.F
 	br := bufio.NewReaderSize(f, 256*1024)
 	pr := &progressReader{reader: br, tracker: u.progress}
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, ep.directUploadURL, pr)
+	body := NewUploadBody(pr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, ep.directUploadURL, body)
+	if err != nil {
+		return pr, err
+	}
 	req.ContentLength = blob.Size
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("User-Agent", u.userAgent)
@@ -485,14 +508,18 @@ func (u *uploader) streamPutBody(ctx context.Context, ep uploadEndpoint, f *os.F
 	// No Authorization — the direct-upload URL carries its own credential.
 
 	resp, err := u.client.Do(req)
+	body.Close()
 	if err != nil {
 		return pr, fmt.Errorf("direct put: %w", err)
 	}
 	defer func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return pr, fmt.Errorf("direct put: status %d: %s", resp.StatusCode, body)
+	}
+	if pr.bytes() != blob.Size {
+		return pr, fmt.Errorf("incomplete direct upload: sent %d of %d bytes", pr.bytes(), blob.Size)
 	}
 	return pr, nil
 }
@@ -648,7 +675,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	br := bufio.NewReaderSize(sr, 256*1024)
 	partHash := md5.New()
 	pr := &progressReader{reader: br, tracker: u.progress}
-	body := io.TeeReader(pr, partHash)
+	body := NewUploadBody(io.TeeReader(pr, partHash))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, sessionURL.String(), body)
 	if err != nil {
@@ -670,10 +697,11 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	}
 
 	resp, err := u.client.Do(req)
+	body.Close()
 	if err != nil {
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: %w", part.n, err)
 	}
-	defer func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
+	defer resp.Body.Close()
 
 	// The server may return either an absolute or a relative URL in
 	// Location / Docker-Upload-Location; resolve relative ones against the
@@ -704,6 +732,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 
 	switch {
 	case resp.StatusCode == http.StatusTemporaryRedirect:
+		resp.Body.Close() // release the connection before issuing a nested PUT
 		redirectURL, _ := resp.Location()
 		if redirectURL == nil {
 			return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: 307 without Location", part.n)
@@ -712,10 +741,6 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 			return nil, nil, pr.bytes(), err
 		}
 		// The PATCH attempt's progress is wasted — we re-upload to CDN.
-		// We can't safely Reset partHash here: the http transport's
-		// writeLoop may still be feeding TeeReader bytes into it, so
-		// abandon it and let putPartToCDN compute a fresh hash from the
-		// bytes that actually land on the storage backend.
 		u.progress.add(-pr.bytes())
 		cdnSum, cdnN, err := u.putPartToCDN(ctx, redirectURL, part, f)
 		if err != nil {
@@ -724,6 +749,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		return next, cdnSum, cdnN, nil
 
 	case resp.StatusCode == http.StatusUnauthorized:
+		resp.Body.Close() // token renewal may use the same host and transport
 		if !registry || !allowRefresh || u.getToken == nil {
 			return nil, nil, pr.bytes(), errUploadUnauthorized
 		}
@@ -734,12 +760,15 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		return nil, nil, pr.bytes(), errUploadTokenRefreshed
 
 	case resp.StatusCode >= http.StatusBadRequest:
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: status %d: %s", part.n, resp.StatusCode, body)
 	}
 
 	if next == nil {
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: no next URL in response", part.n)
+	}
+	if pr.bytes() != part.size {
+		return nil, nil, pr.bytes(), fmt.Errorf("incomplete part %d: sent %d of %d bytes", part.n, pr.bytes(), part.size)
 	}
 	return next, partHash.Sum(nil), pr.bytes(), nil
 }
@@ -754,23 +783,30 @@ func (u *uploader) putPartToCDN(ctx context.Context, cdnURL *url.URL, part *uplo
 	br := bufio.NewReaderSize(sr, 256*1024)
 	pr := &progressReader{reader: br, tracker: u.progress}
 	partHash := md5.New()
-	body := io.TeeReader(pr, partHash)
+	body := NewUploadBody(io.TeeReader(pr, partHash))
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, cdnURL.String(), body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, cdnURL.String(), body)
+	if err != nil {
+		return nil, 0, err
+	}
 	req.ContentLength = part.size
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("User-Agent", u.userAgent)
 	// No Authorization — the redirect URL carries its own credential.
 
 	resp, err := u.client.Do(req)
+	body.Close()
 	if err != nil {
 		return nil, pr.bytes(), fmt.Errorf("cdn put part %d: %w", part.n, err)
 	}
 	defer func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, pr.bytes(), fmt.Errorf("cdn put part %d: status %d: %s", part.n, resp.StatusCode, body)
+	}
+	if pr.bytes() != part.size {
+		return nil, pr.bytes(), fmt.Errorf("incomplete CDN part %d: sent %d of %d bytes", part.n, pr.bytes(), part.size)
 	}
 	return partHash.Sum(nil), pr.bytes(), nil
 }
@@ -833,10 +869,34 @@ func (u *uploader) pushManifest(ctx context.Context, repo, ref string, manifest 
 	return nil
 }
 
-// progressReader counts bytes streamed through Read. The byte counter is
-// atomic because the HTTP transport's writeLoop runs concurrently with the
-// goroutine that returns the count after a non-2xx response — the transport
-// may still be calling Read while we're already returning from uploadOnePart.
+// NewUploadBody wraps a local file reader. Close it when Do returns, even
+// though net/http also closes request bodies. A transport may return before
+// its final body read finishes. Finalizing the checksum or rolling back
+// progress must wait for that read and prevent any later reads.
+func NewUploadBody(src io.Reader) io.ReadCloser { return &uploadBody{src: src} }
+
+type uploadBody struct {
+	mu  sync.Mutex
+	src io.Reader
+}
+
+func (b *uploadBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.src == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return b.src.Read(p)
+}
+
+func (b *uploadBody) Close() error {
+	b.mu.Lock()
+	b.src = nil
+	b.mu.Unlock()
+	return nil
+}
+
+// progressReader counts bytes streamed through Read.
 type progressReader struct {
 	reader  io.Reader
 	tracker *progressTracker

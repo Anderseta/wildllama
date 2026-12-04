@@ -93,29 +93,18 @@ func (d *downloader) holdBody(ctx context.Context) (func(), error) {
 	return func() { d.bodySem.Release(1) }, nil
 }
 
-func download(ctx context.Context, opts DownloadOptions) error {
+func download(ctx context.Context, opts DownloadOptions, total int64) error {
 	if len(opts.Blobs) == 0 {
 		return nil
 	}
 
-	var blobs []Blob
-	var total, alreadyCompleted, remaining int64
-	seen := make(map[string]int64, len(opts.Blobs))
+	// planBlobs returned an owned slice, so compact pending work in place.
+	blobs := opts.Blobs[:0]
+	var alreadyCompleted, remaining int64
 	for _, blob := range opts.Blobs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if size, ok := seen[blob.Digest]; ok {
-			if size != blob.Size {
-				return fmt.Errorf("conflicting sizes for blob %s", blob.Digest)
-			}
-			continue
-		}
-		if blob.Size < 0 || blob.Size > (1<<62)-total {
-			return errors.New("invalid model download size")
-		}
-		seen[blob.Digest] = blob.Size
-		total += blob.Size
 		path := filepath.Join(opts.DestDir, digestToPath(blob.Digest))
 		if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && fi.Size() == blob.Size {
 			alreadyCompleted += blob.Size

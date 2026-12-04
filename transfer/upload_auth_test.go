@@ -2,14 +2,130 @@ package transfer
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestPartReleasesConnectionBeforeFollowup(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusTemporaryRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			client := &http.Client{
+				Transport:     &http.Transport{MaxConnsPerHost: 1},
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}
+			defer client.CloseIdleConnections()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				if r.URL.Path == "/session" {
+					w.Header().Set("Docker-Upload-Location", "/next")
+					w.Header().Set("Location", "/store")
+					http.Error(w, "body occupies this connection until closed", status)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			blob, _ := createTestBlob(t, dir, 32)
+			f, err := os.Open(filepath.Join(dir, digestToPath(blob.Digest)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			u := &uploader{baseURL: srv.URL, client: client, allowPrivate: true, getToken: func(ctx context.Context, _ AuthChallenge) (string, error) {
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/token", nil)
+				resp, err := client.Do(req)
+				if err != nil {
+					return "", err
+				}
+				resp.Body.Close()
+				return "renewed", nil
+			}}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			session, _ := url.Parse(srv.URL + "/session")
+			next, sum, n, err := u.uploadOnePart(ctx, session, &uploadPart{size: blob.Size}, f, true)
+			if status == http.StatusUnauthorized {
+				if !errors.Is(err, errUploadTokenRefreshed) {
+					t.Fatalf("token renewal failed: %v", err)
+				}
+			} else if err != nil || n != blob.Size || len(sum) == 0 || next == nil || next.Path != "/next" {
+				t.Fatalf("next=%v bytes=%d hash=%x err=%v", next, n, sum, err)
+			}
+		})
+	}
+}
+
+func TestPartRejectsEarlySuccessAndStopsReading(t *testing.T) {
+	for _, operation := range []string{"patch", "cdn", "direct"} {
+		t.Run(operation, func(t *testing.T) {
+			var requestBody io.ReadCloser
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				// An HTTP transport may still hold the body after it returns a response.
+				requestBody = r.Body
+				if _, err := io.ReadFull(requestBody, make([]byte, 1)); err != nil {
+					t.Fatal(err)
+				}
+				return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{"Location": {"/next"}},
+					Body: http.NoBody, Request: r}, nil
+			})}
+			dir := t.TempDir()
+			blob, _ := createTestBlob(t, dir, 32)
+			f, err := os.Open(filepath.Join(dir, digestToPath(blob.Digest)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			u := &uploader{baseURL: "https://registry.example", client: client}
+			session, _ := url.Parse(u.baseURL + "/session")
+			part := &uploadPart{size: blob.Size}
+			switch operation {
+			case "patch":
+				_, _, _, err = u.uploadOnePart(t.Context(), session, part, f, false)
+			case "cdn":
+				_, _, err = u.putPartToCDN(t.Context(), session, part, f)
+			case "direct":
+				_, err = u.streamPutBody(t.Context(), uploadEndpoint{directUploadURL: session.String()}, f, blob)
+			}
+			if err == nil {
+				t.Fatal("accepted a short upload")
+			}
+			if n, err := requestBody.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("late read consumed %d bytes: %v", n, err)
+			}
+		})
+	}
+}
+
+func TestFailedBlobLookupDoesNotStartUpload(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead {
+					t.Errorf("unexpected %s after failed blob lookup", r.Method)
+					w.WriteHeader(http.StatusCreated)
+					return
+				}
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			blob, _ := createTestBlob(t, dir, 16)
+			if err := Upload(t.Context(), UploadOptions{BaseURL: srv.URL, SrcDir: dir, Blobs: []Blob{blob}}); err == nil {
+				t.Fatal("failed blob lookup was reported as a successful upload")
+			}
+		})
+	}
+}
 
 func TestUploadStopsAfterRejectedRefresh(t *testing.T) {
 	for _, method := range []string{http.MethodHead, http.MethodPost, http.MethodPatch, http.MethodPut} {

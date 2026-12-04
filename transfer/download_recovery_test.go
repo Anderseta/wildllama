@@ -212,10 +212,11 @@ func TestTransferNegativeConcurrencyAndDuplicateDownloads(t *testing.T) {
 	if err := Download(ctx, opts); err != nil || end != blob.Size || files.Load() != 2 {
 		t.Fatalf("cached progress=%d err=%v", end, err)
 	}
-	if err := Upload(ctx, UploadOptions{Blobs: []Blob{blob}, BaseURL: server.URL, Client: server.Client(), SrcDir: dir, Concurrency: -1}); err != nil {
+	end = 0
+	if err := Upload(ctx, UploadOptions{Blobs: []Blob{blob, blob}, BaseURL: server.URL, Client: server.Client(), SrcDir: dir, Concurrency: -1, Progress: opts.Progress}); err != nil {
 		t.Fatal(err)
 	}
-	if checks.Load() != 1 || mounts.Load() != 1 {
-		t.Fatalf("upload checks=%d mounts=%d", checks.Load(), mounts.Load())
+	if checks.Load() != 1 || mounts.Load() != 1 || end != blob.Size {
+		t.Fatalf("upload checks=%d mounts=%d progress=%d", checks.Load(), mounts.Load(), end)
 	}
 }
