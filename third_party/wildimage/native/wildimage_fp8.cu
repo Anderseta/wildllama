@@ -7,6 +7,7 @@
 #include <cublasLt.h>
 #include <algorithm>
 #include <new>
+#include <type_traits>
 
 namespace wildimage_fp8 {
 // Identical global absolute maximum and E4M3 rounding to the native FP8 path.
@@ -244,8 +245,8 @@ static ggml_status execute(const ggml_ext_execution_context* execution, ggml_ten
 namespace wildimage_flash_values {
 // A warp writes one 128-channel row. Copy cached half bits verbatim and
 // round fresh values once, directly into their final attention layout.
-template<bool aligned>
-__global__ void pack_rows(const half* prefix, const float* target, half* output,
+template<bool aligned, bool scaled, bool adapter>
+__global__ void pack_rows(const half* prefix, const float* target, const float* scale, const float* delta, half* output,
                           int64_t heads, int64_t prefix_len, int64_t total) {
     const int64_t token = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
     if (token >= total) return;
@@ -259,21 +260,36 @@ __global__ void pack_rows(const half* prefix, const float* target, half* output,
             for (int i = 0; i < 4; ++i) dst[i] = src[i];
         }
     } else {
-        const float* src = target + ((token - prefix_len) * heads + head) * 128 + col;
+        const int64_t offset = ((token - prefix_len) * heads + head) * 128 + col;
+        const float* src = target + offset;
         if constexpr (aligned) {
-            const float4 v = *reinterpret_cast<const float4*>(src);
+            float4 v = *reinterpret_cast<const float4*>(src);
+            if constexpr (scaled) {
+                const float s = *scale;
+                v = make_float4(__fmul_rn(v.x, s), __fmul_rn(v.y, s), __fmul_rn(v.z, s), __fmul_rn(v.w, s));
+            }
+            if constexpr (adapter) {
+                const float4 d = *reinterpret_cast<const float4*>(delta + offset);
+                v = make_float4(__fadd_rn(v.x, d.x), __fadd_rn(v.y, d.y), __fadd_rn(v.z, d.z), __fadd_rn(v.w, d.w));
+            }
             auto* d = reinterpret_cast<half2*>(dst);
             d[0] = __floats2half2_rn(v.x, v.y);
             d[1] = __floats2half2_rn(v.z, v.w);
         } else {
-            for (int i = 0; i < 4; ++i) dst[i] = __float2half_rn(src[i]);
+            for (int i = 0; i < 4; ++i) {
+                float v = src[i];
+                if constexpr (scaled) v = __fmul_rn(v, *scale);
+                if constexpr (adapter) v = __fadd_rn(v, delta[offset + i]);
+                dst[i] = __float2half_rn(v);
+            }
         }
     }
 }
 
 static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
     ggml_ext_tensor_desc out;
-    return shape(node->src, 2, nullptr, &out) && node->type == out.type &&
+    const int count = node->src[3] ? 4 : node->src[2] ? 3 : 2;
+    return shape(node->src, count, nullptr, &out) && node->type == out.type &&
            !std::memcmp(node->ne, out.ne, sizeof(out.ne)) && ggml_is_contiguous(node);
 }
 
@@ -287,11 +303,18 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
     const int64_t prefix = node->src[0]->ne[1], total = node->ne[1], heads = node->ne[2];
     const dim3 block(32, 8), grid(unsigned((total + 7) / 8), unsigned(heads));
     const auto stream = static_cast<cudaStream_t>(context.stream);
-    if (!(uintptr_t(p) % alignof(uint2)) && !(uintptr_t(t) % alignof(float4)) && !(uintptr_t(out) % alignof(uint2))) {
-        pack_rows<true><<<grid, block, 0, stream>>>(p, t, out, heads, prefix, total);
-    } else {
-        pack_rows<false><<<grid, block, 0, stream>>>(p, t, out, heads, prefix, total);
-    }
+    const float* scale = node->src[2] ? static_cast<const float*>(node->src[2]->data) : nullptr;
+    const float* delta = node->src[3] ? static_cast<const float*>(node->src[3]->data) : nullptr;
+    const bool aligned = !((uintptr_t(p) | uintptr_t(out)) % alignof(uint2)) &&
+                         !((uintptr_t(t) | uintptr_t(delta)) % alignof(float4));
+    auto launch = [&](auto scale_flag, auto delta_flag) {
+        constexpr bool scaled = decltype(scale_flag)::value, adapter = decltype(delta_flag)::value;
+        if (aligned) pack_rows<true, scaled, adapter><<<grid, block, 0, stream>>>(p, t, scale, delta, out, heads, prefix, total);
+        else pack_rows<false, scaled, adapter><<<grid, block, 0, stream>>>(p, t, scale, delta, out, heads, prefix, total);
+    };
+    if (delta) launch(std::true_type{}, std::true_type{});
+    else if (scale) launch(std::true_type{}, std::false_type{});
+    else launch(std::false_type{}, std::false_type{});
     return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 }
@@ -330,12 +353,14 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
 #include "core/wildimage_h3_epilogue.cuh"
 #include "core/wildimage_h3_rotary.cuh"
 #include "core/wildimage_qwen_rows.cuh"
+#include "core/wildimage_qwen_norm.cuh"
 
 void wildimage_register_fp8(ggml_backend_dev_t device) {
     wildimage_h3_epilogue::register_cuda(device);
     wildimage_h3_rotary::register_cuda(device);
     wildimage_qwen_rows::register_cuda<false>(device);
     wildimage_qwen_rows::register_cuda<true>(device);
+    wildimage_qwen_norm::register_cuda(device);
     const auto info = sd_cuda::cuda_device_info(device);
     int major = 0, minor = 0;
     if (info.device < 0 || info.kind != GGML_EXT_GPU_CUDA ||

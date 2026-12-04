@@ -1,0 +1,109 @@
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index eddd0d5..82493c5 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2264,6 +2264,13 @@ void StableDiffusionGGML::report_sample_progress(int step,
+     }
+ }
+ 
++// Diffusion inputs are read-only. Only materialize a scaled latent if its values change.
++static const sd::Tensor<float>& scaled_or_original(const sd::Tensor<float>& input, float scale, sd::Tensor<float>& storage) {
++    if (scale == 1.f) return input;
++    storage = input * scale;
++    return storage;
++}
++
+ static sd::Tensor<float> batch_two_condition_tensors(const sd::Tensor<float>& a, const sd::Tensor<float>& b) {
+     if (a.empty() || b.empty() || a.dim() != b.dim()) {
+         return {};
+@@ -2452,7 +2459,7 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+     sd::Tensor<float> x_t                         = !noise.empty()
+                                                         ? denoiser->noise_scaling(sigmas[0], noise, sampling_init_latent)
+                                                         : sampling_init_latent;
+-    sd::Tensor<float> denoised                    = x_t;
++    sd::Tensor<float> denoised;
+ 
+ #ifdef SD_USE_UPSTREAM_GGML
+     // workaround for sd.cpp #2149
+@@ -2514,11 +2521,6 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+             GGML_ASSERT(target_index > 0 && target_index < sigmas.size());
+             flux3_target_timestep = sd::Tensor<float>::from_vector({sigmas[target_index]});
+         }
+-        sd::Tensor<float> noised_input = x * c_in;
+-        if (apply_denoise_mask && (version == VERSION_WAN2_2_TI2V || sd_version_is_ltxav(version) || sd_version_is_lingbot_video(version))) {
+-            noised_input = noised_input * denoise_mask + sampling_init_latent * (1.0f - denoise_mask);
+-        }
+-
+         if (cache_runtime.spectrum_enabled && cache_runtime.spectrum.should_predict()) {
+             cache_runtime.spectrum.predict(&denoised);
+             if (apply_denoise_mask) {
+@@ -2533,6 +2535,15 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+             return output;
+         }
+ 
++        sd::Tensor<float> input_storage;
++        const auto& scaled_input = scaled_or_original(x, c_in, input_storage);
++        const bool mask_input = apply_denoise_mask &&
++                                (version == VERSION_WAN2_2_TI2V || sd_version_is_ltxav(version) || sd_version_is_lingbot_video(version));
++        if (mask_input) {
++            input_storage = scaled_input * denoise_mask + sampling_init_latent * (1.0f - denoise_mask);
++        }
++        const auto& noised_input = mask_input ? input_storage : scaled_input;
++
+         if (preview_needed && sd_should_preview_noisy()) {
+             preview_image(step, noised_input, version, preview.mode, preview.callback, preview.data, true);
+         }
+@@ -2883,14 +2894,15 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+             return {};
+         }
+ 
+-        denoised = guided.pred * c_out + x * c_skip;
+         sd::guidance::GuiderOutput output;
+-        output.pred = denoised;
+-        if (needs_uncond_denoised) {
+-            const sd::Tensor<float>& base_uncond = !img_uncond_out.empty()
+-                                                       ? img_uncond_out
+-                                                       : (!uncond_out.empty() ? uncond_out : cond_out);
+-            output.pred_uncond                   = base_uncond * c_out + x * c_skip;
++        {
++            sd::Tensor<float> skip_storage;
++            const auto& skip = scaled_or_original(x, c_skip, skip_storage);
++            denoised = std::move(guided.pred) * c_out + skip;
++            if (needs_uncond_denoised) {
++                const auto& base = !img_uncond_out.empty() ? img_uncond_out : (!uncond_out.empty() ? uncond_out : cond_out);
++                output.pred_uncond = base * c_out + skip;
++            }
+         }
+         if (cache_runtime.spectrum_enabled) {
+             cache_runtime.spectrum.update(denoised);
+@@ -2902,7 +2914,8 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+             preview_image(step, denoised, version, preview.mode, preview.callback, preview.data, false);
+         }
+         report_sample_progress(step, steps, terminal_sigma_is_zero, &last_progress_us);
+-        output.pred = denoised;
++        // Spectrum writes its next extrapolation into the previous prediction's storage.
++        output.pred = cache_runtime.spectrum_enabled ? denoised : std::move(denoised);
+         return output;
+     };
+ 
+diff --git a/src/runtime/guidance.cpp b/src/runtime/guidance.cpp
+index 854b556..abb9ecd 100644
+--- a/src/runtime/guidance.cpp
++++ b/src/runtime/guidance.cpp
+@@ -158,7 +158,6 @@ namespace sd::guidance {
+         }
+ 
+         const sd::Tensor<float>& pred_cond = *input.pred_cond;
+-        output.pred                        = pred_cond;
+         if (has_tensor(input.pred_uncond)) {
+             const sd::Tensor<float>& pred_uncond = *input.pred_uncond;
+             if (has_tensor(input.pred_img_uncond)) {
+@@ -173,6 +172,8 @@ namespace sd::guidance {
+         } else if (has_tensor(input.pred_img_uncond)) {
+             const sd::Tensor<float>& pred_img_uncond = *input.pred_img_uncond;
+             output.pred                              = pred_img_uncond + guidance_scale * (pred_cond - pred_img_uncond);
++        } else {
++            output.pred = pred_cond;
+         }
+ 
+         return output;

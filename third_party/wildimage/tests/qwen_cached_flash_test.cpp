@@ -123,6 +123,60 @@ static void compare(ggml_backend_t backend, int prefix, int tokens, int heads) {
     }
 }
 
+static void compare_projection_pack(ggml_backend_t backend, bool with_lora, bool misaligned) {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> arena(ggml_init({2 << 20, nullptr, true}), ggml_free);
+    auto a = arena.get();
+    constexpr int width = 128, heads = 8, prefix = 13;
+    const int tokens = misaligned ? 17 : 1024;
+    auto cached = ggml_new_tensor_2d(a, GGML_TYPE_F16, width * heads, prefix);
+    auto raw = ggml_new_tensor_2d(a, GGML_TYPE_F32, width * heads, tokens);
+    auto delta = ggml_dup_tensor(a, raw);
+    if (misaligned) {
+        auto backing = ggml_new_tensor_1d(a, GGML_TYPE_F32, ggml_nelements(raw) + 1);
+        raw = ggml_view_2d(a, backing, width * heads, tokens, raw->nb[1], sizeof(float));
+    }
+    auto scale = ggml_new_tensor_1d(a, GGML_TYPE_F32, 1);
+    auto scaled = ggml_mul(a, raw, scale);
+    auto sum = with_lora ? ggml_add_inplace(a, scaled, delta) : scaled;
+    auto values = ggml_reshape_3d(a, sum, width, heads, tokens);
+    ggml_tensor* inputs[] = {cached, values};
+    auto reference = ggml_ext_op_create(a, wildimage_flash_values::operation(), inputs, 2, nullptr);
+    auto fused = wildimage_flash_values::pack(a, backend, cached, values);
+    check(reference && fused && fused->src[1]->src[0] == raw && fused->src[2] == scale &&
+          (with_lora ? fused->src[3] && fused->src[3]->src[0] == delta : !fused->src[3]));
+    ggml_cgraph* graphs[] = {ggml_new_graph(a), ggml_new_graph(a)};
+    ggml_build_forward_expand(graphs[0], reference);
+    ggml_build_forward_expand(graphs[1], fused);
+    for (int i = 0; i < ggml_graph_n_nodes(graphs[1]); ++i) {
+        auto n = ggml_graph_node(graphs[1], i);
+        check(n != scaled && n != sum);
+    }
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> storage(ggml_backend_alloc_ctx_tensors(a, backend), ggml_backend_buffer_free);
+    check(storage != nullptr);
+    std::vector<ggml_fp16_t> prefix_bits(ggml_nelements(cached));
+    for (size_t i = 0; i < prefix_bits.size(); ++i) prefix_bits[i] = static_cast<ggml_fp16_t>(i);
+    ggml_backend_tensor_set(cached, prefix_bits.data(), 0, ggml_nbytes(cached));
+    std::vector<float> x(ggml_nelements(raw)), d(x.size());
+    uint32_t rng = 11987;
+    for (size_t i = 0; i < x.size(); ++i) {
+        rng = 1664525u * rng + 1013904223u;
+        x[i] = i % 4096 == 0 ? -0.f : (float(int(rng >> 9) - (1 << 22)) / float(1 << 22));
+        rng = 1664525u * rng + 1013904223u;
+        d[i] = float(int(rng >> 13) - (1 << 18)) / float(1 << 20);
+    }
+    ggml_backend_tensor_set(raw, x.data(), 0, ggml_nbytes(raw));
+    ggml_backend_tensor_set(delta, d.data(), 0, ggml_nbytes(delta));
+    std::vector<ggml_fp16_t> expected(ggml_nelements(reference)), actual(expected.size());
+    for (const float s : {-0.f, 0.12345679f, 3.1415927f}) {
+        ggml_backend_tensor_set(scale, &s, 0, sizeof(s));
+        for (auto graph : graphs) check(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(reference, expected.data(), 0, ggml_nbytes(reference));
+        ggml_backend_tensor_get(fused, actual.data(), 0, ggml_nbytes(fused));
+        check(expected == actual);
+    }
+    if (!misaligned) benchmark(backend, graphs, with_lora ? "scaled LoRA value pack" : "scaled value pack", tokens, heads);
+}
+
 int main() {
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cuda(ggml_backend_cuda_init(0), ggml_backend_free);
     check(cuda != nullptr);
@@ -131,5 +185,9 @@ int main() {
     compare(cuda.get(), 13, 129, 4);
     compare(cuda.get(), 257, 256, 8);
     compare(cuda.get(), 57, 1024, 8);
+    for (bool with_lora : {false, true}) {
+        compare_projection_pack(cuda.get(), with_lora, false);
+        compare_projection_pack(cuda.get(), with_lora, true);
+    }
     std::puts("Qwen CUDA cached attention matches original values: PASS");
 }

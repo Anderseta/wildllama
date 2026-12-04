@@ -1,0 +1,25 @@
+diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
+--- a/src/model/diffusion/qwen_image_2_1.hpp
++++ b/src/model/diffusion/qwen_image_2_1.hpp
+@@ -6,6 +6,7 @@
+ #include "core/pe_cache.h"
+ #include "core/wildimage_scaled_projection.h"
+ #include "core/wildimage_qwen_rows.h"
++#include "core/wildimage_qwen_norm.h"
+ #include "core/wildimage_flash_values.h"
+ #include "model/diffusion/qwen_image.hpp"
+ 
+@@ -380,7 +381,12 @@
+         }
+ 
+         static ggml_tensor* modulate(GGMLRunnerContext* ctx, ggml_tensor* x, const std::array<ggml_tensor*, 2>& rows, int64_t prefix_length) {
+-            if (prefix_length == 0) return ggml_mul(ctx->ggml_ctx, x, rows[0]);
++            if (prefix_length == 0) {
++#ifndef SD_USE_UPSTREAM_GGML
++                if (auto* fused = wildimage_qwen_norm::fuse(ctx->ggml_ctx, ctx->backend, x, rows[0])) return fused;
++#endif
++                return ggml_mul(ctx->ggml_ctx, x, rows[0]);
++            }
+ #ifndef SD_USE_UPSTREAM_GGML
+             if (auto* fused = wildimage_qwen_rows::modulate(ctx->ggml_ctx, ctx->backend, x, rows[0], rows[1], prefix_length))
+                 return fused;
