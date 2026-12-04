@@ -96,7 +96,8 @@ WILDLLAMA_EXPERT_TRACE=<absolute path of a new JSONL file>
 WILDLLAMA_EXPERT_TRACE_MAX_BYTES=<byte cap, default 64 MiB>
 ```
 
-The bounded asynchronous trace records numeric expert IDs, layer/evaluation
+The normal whole-expert bank can also trace its router decisions. The bounded
+asynchronous trace records numeric expert IDs, layer/evaluation
 identity, counts and byte costs. It contains no prompts, token IDs or file paths.
 It never overwrites an existing trace. A footer distinguishes complete,
 truncated and dropped observations. Forced process termination can leave a trace
@@ -105,6 +106,14 @@ incomplete; replay rejects that by default.
 `scripts/gpu-first/replay-expert-cache.py` compares storage budgets and policies.
 Its bundle-level model is an estimate of cache traffic, not an exact simulator of
 every native per-layout tile bank and not a tokens-per-second prediction.
+
+On a single GPU with `--moe-cache-mib auto`, the number of host expert layers
+changes how VRAM is divided. Increasing `--n-cpu-moe` leaves fewer complete sets
+of experts permanently on the GPU and gives the shared bank room to keep experts
+from more layers. Banked layers still run their expert matrix products on the
+GPU. Compare fresh prompts as well as repeated prompts, and measure cold load
+time separately. Warming a larger host set can take longer and needs sufficient
+physical RAM for those pages to remain available.
 
 ### Optional read-ahead during decode
 
