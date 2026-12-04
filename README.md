@@ -153,6 +153,8 @@ For a mixed GPU and RAM setup, `LLAMA_ARG_MOE_CACHE_MIB=auto` measures how much 
 
 On Windows, a Qwen4 MoE profile with all compute layers on one CUDA GPU can set `WILDLLAMA_MOE_FILE_EXPERTS=warm` to read host-stored experts from a local GGUF in file order during startup. This trades a longer load for fewer random SSD reads during generation. The mapped experts count toward `moe_ram_limit_mib` alongside the private weight cache. Windows can reclaim their clean pages under pressure. Use `1` to fetch experts on first use or `0` for the original direct reader. Admission requires enough host-weight budget for the eligible expert set. Other placements and unsupported models use the direct reader.
 
+With sufficient physical RAM on Windows, choose `WILDLLAMA_MOE_FILE_EXPERTS=resident` to lock every managed host weight, including embedding tables, for the loaded model's lifetime. This mode requires a supported raw MoE GGUF, a positive host-weight budget, and a non-exclusive runner. Startup reads the GGUF in shard and offset order. Inference then uses the locked weights and the existing GPU expert cache. Insufficient quota, available memory or locking allowance fails the load explicitly. Size the host budget for the actual placement and leave room for the operating system, context, and other processes.
+
 ### Opt into coordinated CUDA MoE execution
 
 The following illustrates the extension fields for an eligible MoE model. **These budgets are examples, not a universal model profile.** Keep enough memory for the model's fixed tensors, KV, compute workspace, and other applications.

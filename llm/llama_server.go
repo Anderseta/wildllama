@@ -435,6 +435,12 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		return nil, 0, err
 	}
 
+	expertReadMode := gpuNativeEnvironment(launch.opts, "WILDLLAMA_MOE_FILE_EXPERTS")
+	if (expertReadMode == "resident" || (expertReadMode == "" && os.Getenv("WILDLLAMA_MOE_RESIDENT_WEIGHTS") == "1")) &&
+		!NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_MOE_RESIDENT_WEIGHTS") {
+		return nil, 0, fmt.Errorf("the selected native runner does not support resident MoE host weights")
+	}
+
 	// Allocate a port
 	port = 0
 	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {

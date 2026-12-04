@@ -32,7 +32,7 @@ func ParseRunnerEnvironment(value any) (map[string]string, error) {
 		var choices string
 		switch key {
 		case "WILDLLAMA_MOE_FILE_EXPERTS":
-			choices = "|0|1|warm"
+			choices = "|0|1|warm|resident"
 		case "LLAMA_ARG_LOAD_MODE":
 			choices = "|auto|mmap|none|dio"
 		case "LLAMA_ARG_LAZY_MODE", "LLAMA_ARG_FIT", "LLAMA_ARG_FLASH_ATTN":

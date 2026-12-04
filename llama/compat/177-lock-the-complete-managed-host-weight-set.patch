@@ -1,0 +1,308 @@
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -42,6 +42,7 @@
+     ~llama_model_ram_cache();
+     // Optional only after all host regions are bound, and before the first evaluation.
+     bool enable_mapped_experts(const llama_files & files);
++    bool lock_all_weights(bool (*progress)(float, void *), void * user);
+     bool prime_mapped_experts(bool (*progress)(float, void *), void * user);
+     void bind(ggml_tensor * tensor, uint16_t file, size_t offset);
+     bool contains(const ggml_tensor * tensor) const;
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -366,6 +366,7 @@
+     uint64_t mapped_hint_calls = 0, mapped_hint_bytes = 0;
+ #endif
+ #endif
++    bool fully_resident = false;
+     bool pooled = false;
+     bool frequency_admission = false;
+     uint8_t * arena = nullptr;
+@@ -822,6 +823,7 @@
+         size_t start = checked_add((uintptr_t) t->data - (uintptr_t) r->data, offset);
+         size_t end = checked_add(start, size);
+         if (end > r->size) { throw std::runtime_error("MoE RAM cache: weight read exceeds GGUF tensor bounds"); }
++        if (fully_resident) { return; } // Bounds still apply to tensor aliases.
+         for (size_t i = start / page_size; i < round_up(end, page_size) / page_size; ++i) {
+             page & p = r->pages[i];
+             const bool fresh = p.epoch != epoch;
+@@ -839,6 +841,7 @@
+     void ensure(std::vector<page *> & needed, bool prefetch = false,
+                 const std::function<void()> & on_ready = {}, bool cpu_prepare = false) {
+         if (poisoned) { throw std::runtime_error("MoE RAM cache: unusable after failed page release"); }
++        if (fully_resident) { return; }
+         if (warm_region) discard_completed_warm();
+         size_t missing = 0, required = 0;
+         bool promote = false;
+@@ -1272,6 +1275,97 @@
+     return false;
+ #endif
+ }
++bool llama_model_ram_cache::lock_all_weights(bool (*progress)(float, void *), void * user) {
++#ifdef _WIN32
++    auto & p = *pimpl;
++    if (p.fully_resident) { return true; }
++    if (p.pooled || p.resident || p.mapped_charge || p.poisoned) {
++        throw std::logic_error("Resident MoE weights require a fresh directly addressable host cache");
++    }
++    // bind() has already deduplicated aliases. Include the rounded final pages
++    // in the quota and visit each shard in disk order.
++    struct extent { impl::region * r; size_t committed = 0; };
++    std::vector<extent> ordered;
++    size_t total = 0;
++    for (const auto & r : p.regions) {
++        total = checked_add(total, r->reserved);
++        ordered.push_back({r.get()});
++    }
++    if (total > p.limit) {
++        throw std::runtime_error("Resident MoE weights need " + std::to_string(round_up(total, 1u << 20) >> 20) +
++            " MiB of host weight RAM; profile limit is " + std::to_string(p.limit >> 20) + " MiB");
++    }
++    std::sort(ordered.begin(), ordered.end(), [](const extent & a, const extent & b) {
++        return a.r->file == b.r->file ? a.r->offset < b.r->offset : a.r->file < b.r->file;
++    });
++    auto check_headroom = [](size_t remaining) {
++        MEMORYSTATUSEX m = {};
++        m.dwLength = sizeof(m);
++        if (!GlobalMemoryStatusEx(&m)) { throw std::runtime_error("Cannot query available RAM for resident MoE weights"); }
++        const auto free = std::min(m.ullAvailPhys, m.ullAvailPageFile);
++        if (free < remaining || free - remaining < llama_model_ram_headroom::reserve) {
++            throw std::runtime_error("Insufficient available physical RAM or Windows commit to lock the remaining " +
++                std::to_string(round_up(remaining, 1u << 20) >> 20) + " MiB of MoE weights");
++        }
++    };
++    size_t done = 0, next_check = 0;
++    auto fill = [&]() {
++        for (auto & entry : ordered) {
++            auto & r = *entry.r;
++            while (entry.committed < r.size) {
++                if (progress && !progress(float(double(done) / total), user)) { return false; }
++                if (done >= next_check) {
++                    check_headroom(total - done);
++                    next_check = checked_add(done, llama_model_ram_headroom::growth_interval);
++                }
++                const size_t at = entry.committed, n = std::min(io_size, r.size - at);
++                const size_t charge = round_up(n, page_size);
++                p.allowance(done + charge);
++                auto * dst = r.data + at;
++                commit_lock(dst, charge);
++                entry.committed += charge;
++                done += charge;
++                const size_t offset = r.offset + at;
++                if (offset % alignment == 0 && n % alignment == 0) {
++                    // Both ends are aligned: unbuffered disk I/O can fill the
++                    // final locked destination without an intermediate copy.
++                    const auto got = p.readers[r.file]->read_at(dst, n, offset);
++                    ++p.read_calls;
++                    p.bytes_read += got;
++                    if (got != n) { throw std::runtime_error("Truncated GGUF during resident weight load"); }
++                } else {
++                    std::memcpy(dst, p.staged_read(r.file, offset, n), n);
++                }
++            }
++        }
++        return !progress || progress(1.0f, user);
++    };
++    auto undo = [&]() {
++        for (auto & entry : ordered) {
++            if (entry.committed && !VirtualFree(entry.r->data, entry.committed, MEM_DECOMMIT)) {
++                p.poisoned = true;
++            }
++        }
++    };
++    bool complete;
++    try { complete = fill(); } catch (...) { undo(); throw; }
++    if (!complete) { undo(); return false; }
++    p.fully_resident = true;
++    p.resident = p.peak = done;
++    // Permanent contiguous residency needs neither sparse-row nor replacement metadata.
++    for (auto & entry : ordered) {
++        std::vector<impl::page>().swap(entry.r->pages);
++        std::vector<impl::row_window>().swap(entry.r->windows);
++    }
++    LLAMA_LOG_INFO("moe_ram: locked all %.2f MiB of managed host weights; no weight reads during inference\n", done / 1048576.0);
++    llama_runtime_activity::ram(done, p.limit, p.bytes_read, p.h2d_bytes);
++    return true;
++#else
++    GGML_UNUSED(progress); GGML_UNUSED(user);
++    throw std::runtime_error("Resident MoE host weights require Windows");
++#endif
++}
++
+ bool llama_model_ram_cache::prime_mapped_experts(bool (*progress)(float, void *), void * user) {
+ #if defined(_WIN32) && defined(_MSC_VER) && _WIN32_WINNT >= 0x0602
+     auto & p = *pimpl;
+@@ -1357,6 +1451,7 @@
+ }
+ void llama_model_ram_cache::bind(ggml_tensor * t, uint16_t file, size_t offset) {
+     auto & p = *pimpl;
++    if (p.fully_resident) { throw std::logic_error("Cannot bind more weights after resident model load"); }
+     const size_t bytes = ggml_nbytes(t);
+     if (file >= p.readers.size() || offset > p.readers[file]->size || bytes > p.readers[file]->size - offset) {
+         throw std::runtime_error("MoE RAM cache: tensor exceeds GGUF file bounds");
+@@ -1532,6 +1627,12 @@
+     if (checked_add(offset, size) > ggml_nbytes(src)) { throw std::runtime_error("MoE RAM cache: invalid host-copy range"); }
+     auto * r = p.find(src);
+     if (!r) { ggml_backend_tensor_get(src, dst, offset, size); return; }
++    if (p.fully_resident) {
++        std::vector<impl::page *> unused;
++        p.range(unused, src, offset, size);
++        if (size) { p.copy_out(src, offset, dst, size); }
++        return;
++    }
+     if (r->mapped_expert()) { p.copy_mapped(*r, src, offset, dst, size, p.allow_mapped_demand()); return; }
+     for (size_t done = 0; done < size;) {
+         const size_t at = checked_add((uintptr_t) src->data - (uintptr_t) r->data, checked_add(offset, done));
+@@ -1648,7 +1749,7 @@
+         p.range(needed, copy.src, copy.src_offset, copy.size);
+         if (needed.size() > p.limit/page_size) { return false; }
+     }
+-    if (needed.empty() && !has_mapped) { return true; }
++    if (copies.empty() || (needed.empty() && !has_mapped && !p.fully_resident)) { return true; }
+     auto * upload = p.upload_buffer(backend);
+     if (!upload) {
+         if (!p.try_ensure(needed, true)) { return false; }
+@@ -1786,6 +1887,14 @@
+     const bool device = device_tensor(dst);
+     if (device && llama_moe_runtime::enabled()) { p.synchronize(backend,true); }
+     const auto * r = p.find(src);
++    if (p.fully_resident) {
++        std::vector<impl::page *> unused;
++        p.range(unused, src, src_offset, size);
++        ggml_backend_tensor_set(dst, static_cast<const uint8_t *>(src->data) + src_offset, dst_offset, size);
++        p.uploaded(device, size);
++        p.synchronize(backend, device);
++        return true;
++    }
+     if (r->mapped_expert() && device && p.upload_buffer(backend) &&
+             copy_batch(backend, {{src, dst, src_offset, dst_offset, size}})) { return true; }
+     if (p.pooled && device && p.upload_buffer(backend)) {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2112,9 +2112,15 @@
+         });
+     }
+ 
++    const char * resident_option = std::getenv("WILDLLAMA_MOE_RESIDENT_WEIGHTS");
++    const char * mode = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
++    const bool resident_weights = mode && *mode ? std::strcmp(mode, "resident") == 0
++        : resident_option && std::strcmp(resident_option, "1") == 0;
++    if (resident_weights && (!ram_cache || params.gpu_exclusive)) {
++        throw std::runtime_error("Resident MoE weights require a positive host-weight RAM limit and the non-exclusive runner");
++    }
+     bool file_experts = false, warm_experts = false;
+ #if defined(_WIN32) && defined(_MSC_VER)
+-    const char * mode = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
+     file_experts = mode && ram_cache && arch == LLM_ARCH_QWEN4EXP && !params.gpu_exclusive &&
+         n_gpu_layers >= n_layer_all && devices.size() == 1 &&
+         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0;
+@@ -2128,8 +2134,8 @@
+             auto & stage = *static_cast<load_stage *>(data);
+             return stage.callback(stage.begin + fraction * (stage.end - stage.begin), stage.user);
+         }
+-    } stage{params.progress_callback, params.progress_callback_user_data, 0.0f, 0.8f};
+-    const bool staged_progress = warm_experts && stage.callback;
++    } stage{params.progress_callback, params.progress_callback_user_data, 0.0f, resident_weights ? 0.5f : 0.8f};
++    const bool staged_progress = (resident_weights || warm_experts) && stage.callback;
+     auto callback = staged_progress ? load_stage::update : params.progress_callback;
+     void * callback_data = staged_progress ? &stage : params.progress_callback_user_data;
+     for (auto & [ctx, bufs] : ctx_bufs) {
+@@ -2137,7 +2143,11 @@
+             return false;
+         }
+     }
+-    if (file_experts && ram_cache->enable_mapped_experts(ml.files) && warm_experts) {
++    if (resident_weights) {
++        stage.begin = stage.end;
++        stage.end = 1.0f;
++        if (!ram_cache->lock_all_weights(callback, callback_data)) { return false; }
++    } else if (file_experts && ram_cache->enable_mapped_experts(ml.files) && warm_experts) {
+         stage.begin = stage.end;
+         stage.end = 1.0f;
+         if (!ram_cache->prime_mapped_experts(callback, callback_data)) { return false; }
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1488,7 +1488,7 @@
+             // than infer support from its path or a retained wrapper version.
+             printf("%s%s%s\n", R"json({"schema":1,"environment":[)json",
+ #if defined(_WIN32) && defined(_MSC_VER)
+-                   R"json("WILDLLAMA_MOE_FILE_EXPERTS",)json",
++                   R"json("WILDLLAMA_MOE_FILE_EXPERTS","WILDLLAMA_MOE_RESIDENT_WEIGHTS",)json",
+ #else
+                    "",
+ #endif
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -186,6 +186,59 @@
+     uint8_t value = 0;
+     cache.read(alias,17,&value,1);
+     require(value == block[146] && cache.stats(guard).peak <= quota, "post-fallback expert bytes/limit changed");
++}
++
++void resident_fixture(const std::filesystem::path & path, const std::vector<uint8_t> & raw, ggml_backend_t backend) {
++    constexpr size_t page = 64*1024;
++    llama_files files;
++    files.emplace_back(new llama_file(path.string().c_str(), "rb"));
++    ggml_context_ptr ctx(ggml_init({6*ggml_tensor_overhead(), nullptr, true}));
++    auto * expert = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I8, 256, 256, 2);
++    ggml_set_name(expert, "blk.0.ffn_down_exps.weight");
++    auto * embedding = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, 64, 1025);
++    ggml_set_name(embedding, "per_layer_token_embd.weight");
++    auto * alias = ggml_dup_tensor(ctx.get(), expert);
++    auto * dest = ggml_dup_tensor(ctx.get(), expert);
++    const size_t bytes = ggml_nbytes(expert), emb_at = 2*page+51;
++    ggml_backend_buffer_ptr output(ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), bytes));
++    require(bool(output), "resident fixture destination unavailable");
++    ggml_backend_tensor_alloc(output.get(), dest, ggml_backend_buffer_get_base(output.get()));
++    for (size_t quota : {3*page, 4*page}) {
++        llama_model_ram_cache cache(quota, files);
++        cache.bind(embedding, 0, emb_at);
++        cache.bind(alias, 0, 0);
++        cache.bind(expert, 0, 0);
++        if (quota == 3*page) {
++            bool refused = false;
++            try { cache.lock_all_weights(nullptr, nullptr); }
++            catch (const std::runtime_error & e) { refused = std::strstr(e.what(), "profile limit") != nullptr; }
++            require(refused && !cache.stats().resident && !cache.stats().read_calls, "quota rejection performed weight I/O");
++            continue;
++        }
++        auto cancel = [](float progress, void *) { return progress == 0; };
++        require(!cache.lock_all_weights(cancel, nullptr) && !cache.stats().resident, "resident cancellation");
++        require(cache.lock_all_weights(nullptr, nullptr), "resident retry");
++        auto guard = cache.acquire();
++        const auto before = cache.stats(guard);
++        require(before.resident == quota && before.peak == quota && before.read_calls > 0 && expert->data == alias->data,
++                "resident budget or alias");
++        require(std::memcmp(expert->data,raw.data(),bytes) == 0 &&
++                std::memcmp(embedding->data,raw.data()+emb_at,ggml_nbytes(embedding)) == 0, "resident host weights");
++        const size_t off = 307, n = 65091;
++        require(cache.prefetch({{alias, off, n}}), "resident prefetch");
++        require(cache.copy_batch(backend, {{alias,dest,off,0,n}, {expert,dest,5,n,128}}), "resident batched upload");
++        require(cache.copy(backend,embedding,dest,11,n+128,34), "resident single copy");
++        std::vector<uint8_t> actual(n+128+34);
++        ggml_backend_tensor_get(dest,actual.data(),0,actual.size());
++        require(!std::memcmp(actual.data(),raw.data()+off,n) && !std::memcmp(actual.data()+n,raw.data()+5,128) &&
++                !std::memcmp(actual.data()+n+128,raw.data()+emb_at+11,34), "resident upload changed bytes");
++        cache.read(embedding, 63711, actual.data(), 500);
++        require(!std::memcmp(actual.data(),raw.data()+emb_at+63711,500), "resident embedding read");
++        const auto after = cache.stats(guard);
++        require(after.bytes_read == before.bytes_read && after.read_calls == before.read_calls &&
++                after.resident == quota && !after.evicted_pages, "resident decode read disk or evicted weights");
++    }
++    std::puts("PASS resident host weights: exact aliases, embeddings and uploads; quota refusal, cancellation/retry, zero demand I/O");
+ }
+ 
+ void mapped_expert_fixture(const std::filesystem::path & path, const std::vector<uint8_t> & raw, ggml_backend_t backend) {
+@@ -372,6 +425,7 @@
+         { std::ofstream stream(file.path,std::ios::binary); stream.write((const char *)raw.data(),raw.size());
+           require(stream.good(),"cannot write test expert fixture"); }
+ #if defined(_WIN32) && defined(_MSC_VER)
++        resident_fixture(file.path, raw, backend.get());
+         mapped_expert_fixture(file.path, raw, backend.get());
+ #endif
+         std::vector<double> baseline_times, merged_times;

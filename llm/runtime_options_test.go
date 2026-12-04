@@ -34,7 +34,7 @@ func TestRunnerEnvironmentClearDoesNotPassEmptyNativeArgument(t *testing.T) {
 func TestExpertReadModeIsIsolatedToModelRunner(t *testing.T) {
 	const key = "WILDLLAMA_MOE_FILE_EXPERTS"
 	t.Setenv(key, "warm")
-	for _, mode := range []string{"", "0", "1", "warm"} {
+	for _, mode := range []string{"", "0", "1", "warm", "resident"} {
 		profile, err := api.ParseRunnerEnvironment(map[string]string{
 			key: mode, "LLAMA_ARG_MOE_RAM_LIMIT_MIB": "20480",
 		})
