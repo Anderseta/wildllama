@@ -1,0 +1,119 @@
+diff --git a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -885,6 +885,7 @@
+     uint32_t n_gpu_layers() const;
+     llama_split_mode split_mode() const;
+     bool gpu_exclusive() const { return params.gpu_exclusive; }
++    bool has_managed_host_weights() const { return params.moe_ram_limit != 0; }
+     bool gpu_diagnostics() const { return params.gpu_diagnostics; }
+     uint64_t gpu_vram_limit_mib() const { return params.gpu_vram_limit_mib; }
+ 
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -31,7 +31,7 @@
+     ggml_backend_t backend(int32_t il) const;
+ 
+     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
+-    ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
++    ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, uint32_t n_ubatch) const;
+ 
+     // the experts of w in the cache, nullptr if w is not cached
+     ggml_tensor * get_experts(const ggml_tensor * w) const;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -254,6 +254,7 @@
+         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
+         size_t host_bytes = 0;
+         int32_t n_slots = 0;
++        bool prompt_cache = false;
+         moe_cache_slru slru;
+     };
+ 
+@@ -452,11 +453,15 @@
+         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
+         std::vector<size_t> n_tensors(devices.size(), 0);
+         size_t n_tensors_host = 0;
++        const char * prefill = std::getenv("WILDLLAMA_MOE_PREFILL_CACHE");
++        const bool try_prefill = (!prefill || !*prefill || std::strcmp(prefill, "1") == 0) && model.has_managed_host_weights();
+         for (group & g : groups) {
+             const device & d = devices[g.id];
+             const int32_t n_expert  = g.ref[0]->ne[2];
+             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+-            const int32_t max_slots = g.layers.size()*n_expert;
++            const int64_t group_slots = int64_t(g.layers.size()) * n_expert;
++            // Slot indices and the one extra guard slot must fit in int32_t.
++            const int32_t max_slots = int32_t(std::min<int64_t>(group_slots, INT32_MAX - 1));
+             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+                 g.n_slots++;
+             }
+@@ -464,6 +469,23 @@
+                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
+                 g.n_slots = 0;
+                 continue;
++            }
++            // A bank holding at least half the group's experts retains useful prompt
++            // weights for decode. Smaller banks churn during prefill. Limit the span
++            // scanned by CUDA's per-expert indexer also in the allocation-only fit.
++            if (try_prefill && g.n_slots >= n_expert && g.n_slots <= 4096 &&
++                    int64_t(g.n_slots)*2 >= group_slots && alloc_size(g, g.n_slots) >= (256u << 20)) {
++                const auto dev = ggml_backend_get_device(d.backend);
++                g.prompt_cache = std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0 &&
++                    std::all_of(g.ref.begin(), g.ref.end(), [](const ggml_tensor * t) {
++                        // Use only formats validated on the batched MMQ path.
++                        return t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K ||
++                               t->type == GGML_TYPE_Q6_K || t->type == GGML_TYPE_Q8_0;
++                    });
++                if (g.prompt_cache && !model.hparams.no_alloc) {
++                    LLAMA_LOG_INFO("%s: prompt expert cache eligible for %zu layers (%d slots with %d experts per layer)\n",
++                                   __func__, g.layers.size(), g.n_slots, n_expert);
++                }
+             }
+             g.slru.init(model.layers.size(), n_expert, g.n_slots);
+             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
+@@ -923,14 +945,17 @@
+         log_stats();
+     }
+ 
+-    ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
++    ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, uint32_t n_ubatch) const {
+         if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+             return nullptr;
+         }
+         const layer & l = layers[il];
+ 
+-        // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
++        const group & g = groups[l.ig];
++        // Reserve and execution must pick the same graph for the largest allowed ubatch.
++        // Larger prefills use the ordinary route and can still copy already-cached experts.
++        const int64_t batch_limit = g.prompt_cache && n_ubatch <= 64 && n_expert_used <= 32 ? 64 : max_batch;
++        if (n_tokens == 0 || n_tokens > batch_limit || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > g.n_slots) {
+             return nullptr;
+         }
+         return l.slot_map;
+@@ -1132,8 +1157,8 @@
+     return pimpl->backend(il);
+ }
+ 
+-ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
+-    return pimpl->get_slot_map(il, n_tokens, n_expert_used);
++ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, uint32_t n_ubatch) const {
++    return pimpl->get_slot_map(il, n_tokens, n_expert_used, n_ubatch);
+ }
+ 
+ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3068,7 +3068,7 @@
+ 
+     if (moe_cache->streaming()) { return nullptr; }
+ 
+-    ggml_tensor * slot_map = moe_cache->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0]);
++    ggml_tensor * slot_map = moe_cache->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cparams.n_ubatch);
+     if (slot_map == nullptr) {
+         return nullptr;
+     }
