@@ -291,6 +291,79 @@ func TestModelRecommendationsSnapshotPersistAndLoad(t *testing.T) {
 	}
 }
 
+func TestModelRecommendationsReadRefreshPrecedesTimer(t *testing.T) {
+	setupModelRecommendationsTestEnv(t, "")
+	cache := newModelRecommendationsCache()
+	old := []api.ModelRecommendation{{Model: "saved-local"}}
+	if err := cache.persistSnapshot(old); err != nil {
+		t.Fatal(err)
+	}
+	cache.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if !slices.Equal(cache.Get(), old) {
+			t.Error("saved snapshot was not available during the first read-triggered fetch")
+		}
+		return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"fresh-local"}]}`), nil
+	})}
+	cache.GetSWR(t.Context())
+	waitForCacheIdle(t, cache)
+	// The timer starts later, while the file still holds an older version
+	// (for example, after a failed write) and a second fetch is unavailable.
+	if err := cache.persistSnapshot(old); err != nil {
+		t.Fatal(err)
+	}
+	cache.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("offline")
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cache.run(ctx)
+	if got := cache.Get(); len(got) != 1 || got[0].Model != "fresh-local" {
+		t.Fatalf("late timer replaced the remote update with %v", got)
+	}
+}
+
+func TestModelRecommendationsSnapshotSkipsUnchangedAndRepairsFailedWrite(t *testing.T) {
+	setupModelRecommendationsTestEnv(t, "")
+	cache := newModelRecommendationsCache()
+	cache.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"current","thinking":{"values":["low","high"],"default":"high"}}]}`), nil
+	})}
+	path, err := modelRecommendationsSnapshotPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the destination blocks atomic replacement on all hosts.
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := cache.Get(); len(got) != 1 || got[0].Model != "current" {
+		t.Fatalf("failed write discarded the live update: %v", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Unix(1_600_000_000, 0)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatalf("snapshot was not restored: %v", err)
+	}
+	if err := cache.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(stamp) {
+		t.Fatal("identical recommendations rewrote the snapshot")
+	}
+}
+
 func TestModelRecommendationsLoadSnapshotInvalidDoesNotOverwrite(t *testing.T) {
 	setupModelRecommendationsTestEnv(t, "")
 

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,7 @@ type modelRecommendationsCache struct {
 	refreshing           bool
 	nextReadRefreshAfter time.Time
 	once                 sync.Once
+	snapshotOnce         sync.Once
 	client               *http.Client
 }
 
@@ -149,8 +151,6 @@ func (c *modelRecommendationsCache) triggerRefreshOnRead(ctx context.Context) {
 }
 
 func (c *modelRecommendationsCache) run(ctx context.Context) {
-	c.loadSnapshot()
-
 	failures := 0
 	for {
 		started, err := c.refreshIfIdle(ctx)
@@ -186,6 +186,9 @@ func (c *modelRecommendationsCache) run(ctx context.Context) {
 }
 
 func (c *modelRecommendationsCache) refresh(ctx context.Context) error {
+	// Whichever path wins the first refresh (timer or read) installs the saved
+	// recommendations first. An older disk snapshot cannot replace a live update.
+	c.snapshotOnce.Do(c.loadSnapshot)
 	if envconfig.NoCloud() {
 		return errModelRecommendationsNoCloud
 	}
@@ -270,16 +273,23 @@ func (c *modelRecommendationsCache) persistSnapshot(recs []api.ModelRecommendati
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-
 	payload := api.ModelRecommendationsResponse{Recommendations: recs}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
 	}
-
+	// Repeated reads can trigger a refresh every few seconds. Compare the
+	// actual file so a removed snapshot or failed write is repaired on retry.
+	if existing, err := os.Open(path); err == nil {
+		saved, readErr := io.ReadAll(io.LimitReader(existing, int64(len(data))+1))
+		existing.Close()
+		if readErr == nil && bytes.Equal(saved, data) {
+			return nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".model-recommendations-*.tmp")
 	if err != nil {
 		return err
