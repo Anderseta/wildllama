@@ -57,6 +57,13 @@ func isHuggingFaceProjector(filename string) bool {
 	return strings.HasPrefix(strings.ToLower(name), "mmproj") || huggingFaceProjectorMarker.MatchString(name)
 }
 
+// Some GGUF repositories publish a separate multi-token prediction head for
+// each quantization. Main models with embedded MTP also use MTP in their name.
+func isHuggingFaceDraftHead(filename string) bool {
+	dir, base := path.Split(strings.ToLower(filename))
+	return strings.HasPrefix(base, "mtp-") || strings.Contains("/"+dir, "/mtp/")
+}
+
 func validateHuggingFaceProjector(files []huggingFaceFile) error {
 	for _, file := range files {
 		if err := validateHuggingFaceFile(file); err != nil {
@@ -92,7 +99,11 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 			projectorGroups[key] = append(projectorGroups[key], file)
 			continue
 		}
+		// Keep explicit file imports available for pairing an external draft.
 		key := huggingFaceFileGroup(file.Filename)
+		if isHuggingFaceDraftHead(file.Filename) && (choice.File == "" || huggingFaceFileGroup(choice.File) != key) {
+			continue
+		}
 		groups[key] = append(groups[key], file)
 	}
 	var selected []huggingFaceFile

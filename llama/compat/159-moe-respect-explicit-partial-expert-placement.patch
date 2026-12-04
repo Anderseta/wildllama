@@ -1,0 +1,91 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -784,6 +784,12 @@
+             arg_to_options[arg] = {&opt, /* is_positive */ false};
+         }
+     }
++
++    // Track an explicit layer count, including zero, independently of the
++    // resulting override list. The RAM budget governs host residency only.
++    const auto n_cpu_moe = arg_to_options.find("--n-cpu-moe");
++    const common_arg * layer_option = n_cpu_moe == arg_to_options.end() ? nullptr : n_cpu_moe->second.first;
++    bool explicit_cpu_moe_layers = layer_option && layer_option->has_value_from_env();
+ 
+     // handle environment variables
+     for (auto & opt : ctx_arg.options) {
+@@ -840,6 +846,7 @@
+             auto & tmp = arg_to_options[arg];
+             auto opt = *tmp.first;
+             bool is_positive = tmp.second;
++            if (&opt == layer_option) { explicit_cpu_moe_layers = true; }
+             if (opt.has_value_from_env()) {
+                 fprintf(stderr, "warn: %s environment variable is set, but will be overwritten by command line argument %s\n", opt.env, arg.c_str());
+             }
+@@ -957,7 +964,7 @@
+ 
+     // Apply the final limit after environment and CLI precedence is resolved.
+     // An explicit zero must not retain a CPU override from an earlier env value.
+-    if (params.moe_ram_limit) {
++    if (params.moe_ram_limit && !explicit_cpu_moe_layers) {
+         params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
+     }
+     // pad tensor_buft_overrides for llama_params_fit:
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -249,7 +249,9 @@
+     };
+     static_assert(sizeof(page)==sizeof(original_page_layout),
+                   "RAM admission history must fit the existing page metadata padding");
++    enum class weight_kind { other, expert, engram };
+     struct region {
++        weight_kind kind = weight_kind::other;
+         uint16_t file;
+         size_t offset, size, reserved;
+         uint8_t * data = nullptr;
+@@ -265,6 +267,7 @@
+     uint64_t epoch = 0, hits = 0, misses = 0, bytes_read = 0;
+     uint64_t read_calls = 0, evicted_pages = 0, eviction_calls = 0;
+     bool diagnostics = false;
++    uint64_t expert_page_misses = 0, engram_page_misses = 0;
+     int64_t io_submit_us = 0, io_wait_us = 0, host_copy_us = 0;
+     int64_t release_us = 0, commit_us = 0, h2d_us = 0, h2d_wait_us = 0;
+     uint64_t h2d_bytes = 0, h2d_calls = 0, h2d_sync_calls = 0, h2d_slot_waits = 0;
+@@ -617,7 +620,14 @@
+                     if (!p->prefetched) { touch(*p); }
+                     p->prefetched = false;
+                 }
+-            } else { ++misses; missing += page_size; }
++            } else {
++                ++misses;
++                missing += page_size;
++                if (diagnostics && !prefetch) {
++                    expert_page_misses += p->owner->kind == weight_kind::expert;
++                    engram_page_misses += p->owner->kind == weight_kind::engram;
++                }
++            }
+         }
+         if (!missing) { return; }
+         llama_runtime_activity::scope activity("reading_weights");
+@@ -778,6 +788,8 @@
+         p.limit / 1048576.0, p.resident / 1048576.0, p.peak / 1048576.0,
+         (unsigned long long) p.hits, (unsigned long long) p.misses, p.bytes_read / 1048576.0);
+     if (p.diagnostics) {
++        LLAMA_LOG_INFO("moe_ram: demand page misses while diagnostics enabled: experts = %llu, per-layer embeddings = %llu (%zu-byte pages)\n",
++            (unsigned long long) p.expert_page_misses, (unsigned long long) p.engram_page_misses, page_size);
+         LLAMA_LOG_INFO("moe_ram: I/O submit = %.1f ms, wait = %.1f ms / %llu reads, host copy = %.1f ms, commit = %.1f ms, release = %.1f ms / %llu calls / %llu pages, H2D wall = %.1f ms, explicit wait = %.1f ms, uploaded = %.2f MiB\n",
+             p.io_submit_us/1000.0, p.io_wait_us/1000.0, (unsigned long long) p.read_calls, p.host_copy_us/1000.0,
+             p.commit_us/1000.0, p.release_us/1000.0, (unsigned long long) p.eviction_calls,
+@@ -833,6 +845,11 @@
+         if (r->file == file && r->offset == offset && r->size == bytes) { t->data = r->data; return; }
+     }
+     auto r = std::unique_ptr<impl::region>(new impl::region);
++    if (std::strcmp(t->name, "per_layer_token_embd.weight") == 0) {
++        r->kind = impl::weight_kind::engram;
++    } else if (t->ne[2] > 1 && std::strstr(t->name, "exps") != nullptr) {
++        r->kind = impl::weight_kind::expert;
++    }
+     r->file = file; r->offset = offset; r->size = bytes; r->reserved = round_up(bytes, page_size);
+     r->data = (uint8_t *) reserve(r->reserved);
+     r->pages.resize(r->reserved / page_size);

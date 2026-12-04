@@ -47,6 +47,27 @@ func TestHuggingFaceProjectorNameBoundaries(t *testing.T) {
 	}
 }
 
+func TestHuggingFaceDraftHeadIsNotASecondModelQuant(t *testing.T) {
+	main := "Qwen4-With-MTP-Q4_K_M.gguf"
+	files := []huggingFaceFile{
+		huggingFaceTestFile(main),
+		huggingFaceTestFile("mtp-Qwen4-Q4_K_M.gguf"),
+		huggingFaceTestFile("MTP/Qwen4-Q4_K_M.gguf"),
+		huggingFaceTestFile("mmproj-Qwen4-BF16.gguf"),
+	}
+	catalog := huggingFaceVariants("org/model", huggingFaceRepository{Files: files})
+	if len(catalog.Variants) != 1 || catalog.Variants[0].Filename != main || len(catalog.Projectors) != 1 {
+		t.Fatalf("unexpected catalog: %+v", catalog)
+	}
+	for _, tag := range []string{"latest", "q4_k_m"} {
+		none := "none"
+		got, err := selectHuggingFaceGGUF(files, tag, huggingFaceSelection{Projector: &none})
+		if err != nil || len(got) != 1 || got[0].Filename != main {
+			t.Fatalf("tag %q: got %v, error %v", tag, got, err)
+		}
+	}
+}
+
 func TestHuggingFaceSelectShardsAndVision(t *testing.T) {
 	files := []huggingFaceFile{
 		huggingFaceTestFile("model-IQ3_S-00002-of-00002.gguf"),

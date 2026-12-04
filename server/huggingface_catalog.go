@@ -145,6 +145,10 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 			projectorGroups[key] = append(projectorGroups[key], file)
 			continue
 		}
+		if isHuggingFaceDraftHead(file.Filename) {
+			result.UnsupportedFiles++
+			continue
+		}
 		key := huggingFaceFileGroup(file.Filename)
 		groups[key] = append(groups[key], file)
 	}
