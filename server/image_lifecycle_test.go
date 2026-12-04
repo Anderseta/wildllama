@@ -4,14 +4,100 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/imagegen"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUnreadableMediaHistoryPreservesJobs(t *testing.T) {
+	const valid = `[{"id":"previous","kind":"video","status":"completed"}]`
+	for _, unreadable := range []bool{false, true} {
+		name := "invalid JSON"
+		if unreadable {
+			name = "read failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("WILDLLAMA_IMAGES_DIR", root)
+			path := filepath.Join(root, "jobs.json")
+			original := []byte(`[{"id":"previous"}`)
+			if unreadable {
+				require.NoError(t, os.Mkdir(path, 0700))
+			} else {
+				require.NoError(t, os.WriteFile(path, original, 0600))
+			}
+			s := &Server{}
+			service := s.imageService()
+			t.Cleanup(s.stopImageJobs)
+			if unreadable {
+				// Even if access returns, this running service did not load the file.
+				require.NoError(t, os.Remove(path))
+				original = []byte(valid)
+				require.NoError(t, os.WriteFile(path, original, 0600))
+			}
+			router := gin.New()
+			s.registerImageRoutes(router)
+			for _, route := range []struct{ method, path string }{
+				{"GET", "/api/images/jobs"}, {"GET", "/api/videos/jobs"},
+				{"GET", "/api/images/jobs/previous"}, {"GET", "/api/images/jobs/previous/outputs"},
+				{"POST", "/api/images/jobs/by-request/previous/cancel"}, {"POST", "/api/videos/jobs/previous/resume"},
+			} {
+				resp := imageTestHTTP(router, route.method, route.path, nil, "")
+				require.Equal(t, 500, resp.Code)
+				require.Contains(t, resp.Body.String(), "job history")
+			}
+			_, err := service.enqueue(&imageJob{Kind: "generate"})
+			require.ErrorContains(t, err, "job history")
+			resp := imageTestHTTP(router, "DELETE", "/api/images/sessions/example", nil, "")
+			require.Equal(t, 500, resp.Code)
+			require.NoFileExists(t, filepath.Join(root, "deleted-sessions.json"))
+			require.ErrorContains(t, service.persistJobsLocked(), "job history")
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, original, got)
+			require.NoError(t, os.WriteFile(path, []byte(valid), 0600))
+			restarted := &Server{}
+			t.Cleanup(restarted.stopImageJobs)
+			history := restarted.imageService()
+			require.NoError(t, history.jobHistoryError)
+			require.Len(t, history.jobs, 1)
+			require.Equal(t, "previous", history.jobs[0].ID)
+		})
+	}
+}
+
+func TestMediaHistoryAndResumeReleaseLockBeforeHTTPWrite(t *testing.T) {
+	_, service, router, _, _ := newImageTestService(t)
+	service.jobs = []*imageJob{
+		{ID: "image", Kind: "generate", Status: "failed"},
+		{ID: "video", Kind: "video", Status: "failed"},
+		{ID: "resumed", Kind: "video", Video: &imagegen.VideoOptions{}, Status: "queued", isResume: true},
+	}
+	for _, tc := range []struct {
+		method, url string
+		status      int
+	}{
+		{"DELETE", "/api/images/jobs/history", 200},
+		{"DELETE", "/api/videos/jobs/video/history", 200},
+		{"POST", "/api/videos/jobs/resumed/resume", 202},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			rec := videoGalleryTestWriter{httptest.NewRecorder(), func() {
+				require.True(t, service.mu.TryLock(), "media queue is blocked during the HTTP write")
+				service.mu.Unlock()
+			}}
+			router.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.url, nil))
+			require.Equal(t, tc.status, rec.Code)
+		})
+	}
+}
 
 func imageLifecycleJob(service *imageService, id string) *imageJob {
 	return &imageJob{ID: id, Kind: "generate", Config: cloneImageConfig(service.config), Profile: service.config.Profiles[0], Request: imageJobRequest{Prompt: "lifecycle fixture"}, ctx: service.ctx}

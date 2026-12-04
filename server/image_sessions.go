@@ -113,6 +113,9 @@ func (v *imageService) loadDeletedImageSessions() {
 }
 
 func (v *imageService) checkImageSessionLocked(id string, requestIDs ...string) error {
+	if v.jobHistoryError != nil {
+		return v.jobHistoryError
+	}
 	if v.assetCatalogError != nil {
 		return fmt.Errorf("cannot verify image asset catalog: %w", v.assetCatalogError)
 	}
@@ -184,6 +187,11 @@ func (s *Server) imageSessionDeleteHandler(c *gin.Context) {
 	}
 	v := s.imageService()
 	v.mu.Lock()
+	if v.jobHistoryError != nil {
+		v.mu.Unlock()
+		c.JSON(500, gin.H{"error": v.jobHistoryError.Error()})
+		return
+	}
 	if v.assetCatalogError != nil {
 		v.mu.Unlock()
 		c.JSON(500, gin.H{"error": "cannot verify image asset catalog before deletion: " + v.assetCatalogError.Error()})

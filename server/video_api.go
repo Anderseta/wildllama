@@ -173,19 +173,20 @@ func (s *Server) registerVideoRoutes(r *gin.Engine) {
 	r.GET("/api/videos/config", s.videoConfigHandler)
 	r.PUT("/api/videos/config", s.videoConfigHandler)
 	r.POST("/api/videos/memory", s.videoMemoryHandler)
-	r.POST("/api/videos/install", s.videoInstallHandler)
-	r.GET("/api/videos/jobs", s.videoJobsHandler)
+	r.POST("/api/videos/install", s.requireMediaJobHistory, s.videoInstallHandler)
+	jobs := r.Group("/api/videos/jobs", s.requireMediaJobHistory)
+	jobs.GET("", s.videoJobsHandler)
 	r.GET("/api/videos/gallery", s.videoGalleryHandler)
 	r.DELETE("/api/videos/gallery", s.videoGalleryHandler)
 	r.GET("/api/videos/records/:id", s.videoDetailHandler)
 	r.DELETE("/api/videos/records/:id", s.videoDetailHandler)
 	r.GET("/api/videos/posters/:id", s.videoPosterHandler)
 	r.HEAD("/api/videos/posters/:id", s.videoPosterHandler)
-	r.POST("/api/videos/jobs", s.videoStartHandler)
-	r.POST("/api/videos/jobs/:id/cancel", s.videoCancelHandler)
-	r.POST("/api/videos/jobs/:id/resume", s.videoResumeHandler)
+	jobs.POST("", s.videoStartHandler)
+	jobs.POST("/:id/cancel", s.videoCancelHandler)
+	jobs.POST("/:id/resume", s.videoResumeHandler)
 	r.POST("/api/videos/prepare-shutdown", s.videoShutdownHandler)
-	r.DELETE("/api/videos/jobs/:id/history", s.videoClearHandler)
+	jobs.DELETE("/:id/history", s.videoClearHandler)
 	r.GET("/api/videos/files/:id", s.videoFileHandler)
 	r.HEAD("/api/videos/files/:id", s.videoFileHandler)
 }
@@ -339,15 +340,16 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 func (s *Server) videoJobsHandler(c *gin.Context) {
 	v := s.imageService()
 	jobs := make([]*imageJob, 0)
+	queueOnly := c.Query("queue") == "true"
 	v.mu.Lock()
 	for i := len(v.jobs) - 1; i >= 0; i-- {
 		if job := v.jobs[i]; isVideoJob(job) && (!job.HistoryCleared || job.VideoFile != nil) {
-			if c.Query("queue") == "true" && job.VideoFile != nil && (job.Status == "completed" || job.HistoryCleared) {
+			if queueOnly && job.VideoFile != nil && (job.Status == "completed" || job.HistoryCleared) {
 				continue
 			}
-			copy := cloneImageJobLocked(job)
-			copy.Generation = nil
-			jobs = append(jobs, copy)
+			summary := *job
+			summary.Generation = nil
+			jobs = append(jobs, cloneImageJobLocked(&summary))
 		}
 	}
 	revision := v.videoRevision
@@ -357,16 +359,22 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 
 // Retain the request identity for retries and any already published video.
 func (s *Server) videoClearHandler(c *gin.Context) {
-	v := s.imageService()
+	status, result := s.imageService().clearVideoHistory(c.Param("id"))
+	c.JSON(status, result)
+}
+
+func (v *imageService) clearVideoHistory(id string) (int, gin.H) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.jobHistoryError != nil {
+		return 500, gin.H{"error": v.jobHistoryError.Error()}
+	}
 	for i, job := range v.jobs {
-		if !isVideoJob(job) || job.ID != c.Param("id") {
+		if !isVideoJob(job) || job.ID != id {
 			continue
 		}
 		if job.executing || !imageTerminal(job.Status) || job.Status == "completed" {
-			c.JSON(409, gin.H{"error": "Somente tentativas encerradas com erro ou canceladas podem ser limpas."})
-			return
+			return 409, gin.H{"error": "Somente tentativas encerradas com erro ou canceladas podem ser limpas."}
 		}
 		if !job.HistoryCleared {
 			previous := v.jobs
@@ -378,20 +386,17 @@ func (s *Server) videoClearHandler(c *gin.Context) {
 			v.jobs = jobs
 			if err := v.persistJobsLocked(); err != nil {
 				v.jobs = previous
-				c.JSON(500, gin.H{"error": err.Error()})
-				return
+				return 500, gin.H{"error": err.Error()}
 			}
 			job = &copy
 		}
 		// The durable clear must succeed before discarding the only live step.
 		if err := job.dropVideoCheckpoint(); err != nil {
-			c.JSON(500, gin.H{"error": err.Error()})
-			return
+			return 500, gin.H{"error": err.Error()}
 		}
-		c.JSON(200, gin.H{"cleared": true})
-		return
+		return 200, gin.H{"cleared": true}
 	}
-	c.JSON(404, gin.H{"error": "Tentativa de vídeo não encontrada."})
+	return 404, gin.H{"error": "Tentativa de vídeo não encontrada."}
 }
 
 func (s *Server) videoStartHandler(c *gin.Context) {

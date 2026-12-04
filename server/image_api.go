@@ -198,6 +198,7 @@ type imageService struct {
 	root              string
 	config            imageConfig
 	configError       string
+	jobHistoryError   error // Set at startup if the shared image/video history could not be loaded.
 	jobs              []*imageJob
 	assets            map[string]imageAssetRecord
 	gate              *imageGPUGate
@@ -274,8 +275,8 @@ func (s *Server) imageService() *imageService {
 			service.configError = "Image library cleanup requires attention: " + err.Error()
 		}
 		if data, err := os.ReadFile(filepath.Join(service.root, "jobs.json")); err == nil {
-			if json.Unmarshal(data, &service.jobs) != nil {
-				service.configError = "Invalid saved image job history"
+			if err := json.Unmarshal(data, &service.jobs); err != nil {
+				service.jobHistoryError = fmt.Errorf("cannot decode image and video job history; restore jobs.json and restart WildLlama: %w", err)
 				service.jobs = nil
 			}
 			valid := service.jobs[:0]
@@ -301,6 +302,8 @@ func (s *Server) imageService() *imageService {
 				}
 			}
 			service.jobs = valid
+		} else if !errors.Is(err, os.ErrNotExist) {
+			service.jobHistoryError = fmt.Errorf("cannot read image and video job history; restore access and restart WildLlama: %w", err)
 		}
 		if err := service.loadImageCatalog(); err != nil {
 			service.assetCatalogError = err
@@ -479,6 +482,9 @@ func (v *imageService) runtime() imagegen.RunnerStatus {
 	engine := v.active
 	config := v.config.Config
 	savedError := v.configError
+	if v.jobHistoryError != nil {
+		savedError = v.jobHistoryError.Error()
+	}
 	v.mu.Unlock()
 	if engine != nil {
 		return engine.Status()
@@ -494,6 +500,12 @@ func (v *imageService) runtime() imagegen.RunnerStatus {
 	return engine.Status()
 }
 
+func (s *Server) requireMediaJobHistory(c *gin.Context) {
+	if err := s.imageService().jobHistoryError; err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	}
+}
+
 func (s *Server) registerImageRoutes(r *gin.Engine) {
 	s.registerVideoRoutes(r)
 	r.GET("/api/images/config", s.imageConfigHandler)
@@ -506,15 +518,16 @@ func (s *Server) registerImageRoutes(r *gin.Engine) {
 	r.POST("/api/images/library/delete", s.imageLibraryDeleteHandler)
 	r.GET("/api/images/loras", s.imageLoRAsHandler)
 	r.GET("/api/images/loras/files", s.imageLoRAFilesHandler)
-	r.POST("/api/images/loras/install", s.imageLoRAInstallHandler)
-	r.POST("/api/images/models/install", s.imageInstallHandler)
-	r.GET("/api/images/jobs", s.imageJobsHandler)
-	r.POST("/api/images/jobs", s.imageJobsHandler)
-	r.DELETE("/api/images/jobs/history", s.imageJobHistoryClearHandler)
-	r.GET("/api/images/jobs/:id", s.imageJobHandler)
-	r.GET("/api/images/jobs/:id/outputs", s.imageBatchOutputsHandler)
-	r.POST("/api/images/jobs/:id/cancel", s.imageCancelHandler)
-	r.POST("/api/images/jobs/by-request/:request_id/cancel", s.imageCancelHandler)
+	r.POST("/api/images/loras/install", s.requireMediaJobHistory, s.imageLoRAInstallHandler)
+	r.POST("/api/images/models/install", s.requireMediaJobHistory, s.imageInstallHandler)
+	jobs := r.Group("/api/images/jobs", s.requireMediaJobHistory)
+	jobs.GET("", s.imageJobsHandler)
+	jobs.POST("", s.imageJobsHandler)
+	jobs.DELETE("/history", s.imageJobHistoryClearHandler)
+	jobs.GET("/:id", s.imageJobHandler)
+	jobs.GET("/:id/outputs", s.imageBatchOutputsHandler)
+	jobs.POST("/:id/cancel", s.imageCancelHandler)
+	jobs.POST("/by-request/:request_id/cancel", s.imageCancelHandler)
 	r.GET("/api/images/assets/:id/:filename", s.imageAssetHandler)
 	r.GET("/api/images/assets/:id/:filename/metadata", s.imageAssetMetadataHandler)
 	r.GET("/api/images/references", s.imageReferencesHandler)

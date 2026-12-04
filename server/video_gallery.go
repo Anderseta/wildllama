@@ -263,6 +263,9 @@ func openVideoRoot(r videoRecord) (*os.Root, error) {
 	return root, nil
 }
 func (v *imageService) deleteVideoLocked(r videoRecord) error {
+	if v.jobHistoryError != nil {
+		return v.jobHistoryError
+	}
 	for _, j := range v.jobs {
 		if j.ID == r.ID && (j.executing || !imageTerminal(j.Status)) {
 			return errors.New("aguarde o encerramento da geração")

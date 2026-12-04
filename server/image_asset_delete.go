@@ -78,6 +78,9 @@ func (v *imageService) fenceImageAssetRequestsLocked() error {
 }
 
 func (v *imageService) cleanupImageAssetDeletionsLocked() error {
+	if v.jobHistoryError != nil {
+		return v.jobHistoryError
+	}
 	if v.ownedDirectories == nil {
 		v.ownedDirectories = map[string]imageOwnedDirectory{}
 	}
@@ -218,6 +221,9 @@ func imageAssetDeletionResponse(c *gin.Context, removed []string, err error) {
 }
 
 func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch string) ([]string, error) {
+	if v.jobHistoryError != nil {
+		return nil, v.jobHistoryError
+	}
 	if v.assetDeleteErr != nil {
 		// A recorded filesystem failure is retryable. Invalid journals are not.
 		if len(v.assetDeletions) == 0 {

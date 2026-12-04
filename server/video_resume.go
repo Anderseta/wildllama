@@ -140,33 +140,35 @@ func (s *Server) videoShutdownHandler(c *gin.Context) {
 }
 
 func (s *Server) videoResumeHandler(c *gin.Context) {
-	v := s.imageService()
+	status, result := s.imageService().resumeVideo(c.Param("id"))
+	c.JSON(status, result)
+}
+
+func (v *imageService) resumeVideo(id string) (int, gin.H) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.jobHistoryError != nil {
+		return 500, gin.H{"error": v.jobHistoryError.Error()}
+	}
 	for i, job := range v.jobs {
-		if job.ID != c.Param("id") || job.Video == nil {
+		if job.ID != id || job.Video == nil {
 			continue
 		}
 		if v.closed {
-			c.JSON(409, gin.H{"error": "O Wildllama está encerrando."})
-			return
+			return 409, gin.H{"error": "O Wildllama está encerrando."}
 		}
 		if !imageTerminal(job.Status) && job.isResume {
-			c.JSON(202, gin.H{"job": cloneImageJobLocked(job)})
-			return
+			return 202, gin.H{"job": cloneImageJobLocked(job)}
 		}
 		if job.resumableStep() == 0 {
-			c.JSON(409, gin.H{"error": "Nenhum passo completo disponível para retomar."})
-			return
+			return 409, gin.H{"error": "Nenhum passo completo disponível para retomar."}
 		}
 		v.compactImageQueueLocked()
 		if len(v.queue) == cap(v.queue) {
-			c.JSON(409, gin.H{"error": errImageGPUQueueFull.Error()})
-			return
+			return 409, gin.H{"error": errImageGPUQueueFull.Error()}
 		}
 		if _, ok := v.assets[job.ParentAssetID]; !ok {
-			c.JSON(409, gin.H{"error": "A imagem de referência original está indisponível."})
-			return
+			return 409, gin.H{"error": "A imagem de referência original está indisponível."}
 		}
 		next := *job
 		next.Config = cloneImageConfig(v.config)
@@ -191,8 +193,7 @@ func (s *Server) videoResumeHandler(c *gin.Context) {
 		if err := v.persistJobsLocked(); err != nil {
 			next.cancel()
 			v.jobs[i] = job
-			c.JSON(500, gin.H{"error": err.Error()})
-			return
+			return 500, gin.H{"error": err.Error()}
 		}
 		if !v.workerStarted {
 			v.workerStarted = true
@@ -201,8 +202,7 @@ func (s *Server) videoResumeHandler(c *gin.Context) {
 		}
 		v.queue <- &next
 		v.notifyImageQueueLocked()
-		c.JSON(202, gin.H{"job": cloneImageJobLocked(&next)})
-		return
+		return 202, gin.H{"job": cloneImageJobLocked(&next)}
 	}
-	c.JSON(404, gin.H{"error": "Vídeo não encontrado."})
+	return 404, gin.H{"error": "Vídeo não encontrado."}
 }

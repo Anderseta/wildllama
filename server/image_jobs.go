@@ -29,6 +29,9 @@ type imageAssetRecord struct {
 }
 
 func (v *imageService) persistJobsLocked() error {
+	if v.jobHistoryError != nil {
+		return v.jobHistoryError
+	}
 	if v.assetOwnersDirty {
 		if err := v.persistImageAssetsLocked(v.assets, nil); err != nil {
 			return err
@@ -898,9 +901,16 @@ func (s *Server) imageInstallHandler(c *gin.Context) {
 }
 
 func (s *Server) imageJobHistoryClearHandler(c *gin.Context) {
-	v := s.imageService()
+	status, result := s.imageService().clearImageHistory()
+	c.JSON(status, result)
+}
+
+func (v *imageService) clearImageHistory() (int, gin.H) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.jobHistoryError != nil {
+		return 500, gin.H{"error": v.jobHistoryError.Error()}
+	}
 	previous := v.jobs
 	jobs := append([]*imageJob(nil), previous...)
 	cleared := []string{}
@@ -921,19 +931,17 @@ func (s *Server) imageJobHistoryClearHandler(c *gin.Context) {
 		v.jobs = jobs
 		if err := v.persistJobsLocked(); err != nil {
 			v.jobs = previous
-			c.JSON(500, gin.H{"error": err.Error()})
-			return
+			return 500, gin.H{"error": err.Error()}
 		}
 	}
 	for _, job := range jobs {
 		if job.HistoryCleared && imageSafeID(job.ID) {
 			if err := removeImageOwnedPath(v.root, filepath.Join("job-state", job.ID+".json"), false); err != nil {
-				c.JSON(500, gin.H{"error": err.Error()})
-				return
+				return 500, gin.H{"error": err.Error()}
 			}
 		}
 	}
-	c.JSON(200, gin.H{"cleared": len(cleared), "cleared_ids": cleared})
+	return 200, gin.H{"cleared": len(cleared), "cleared_ids": cleared}
 }
 
 func (s *Server) imageJobsHandler(c *gin.Context) {
@@ -1181,7 +1189,11 @@ func (s *Server) imageAssetHandler(c *gin.Context) {
 		return
 	}
 	defer file.Close()
-	info, _ := file.Stat()
+	info, err := file.Stat()
+	if err != nil {
+		c.JSON(404, gin.H{"error": "image asset is unavailable"})
+		return
+	}
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Cache-Control", "no-store")
 	http.ServeContent(c.Writer, c.Request, asset.Filename, info.ModTime(), file)
