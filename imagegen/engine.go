@@ -666,9 +666,13 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			return Result{}, err
 		}
 	}
-	loraTags, err := prepareLoRAs(ctx, p.requestLoRAs(r.ReferenceImages), jobDir)
+	loraTags, pinnedLoRA, err := prepareRunnerLoRAs(ctx, p.requestLoRAs(r.ReferenceImages), e.config.ModelsDir, jobDir)
 	if err != nil {
 		return Result{}, err
+	}
+	if pinnedLoRA != nil {
+		defer pinnedLoRA.Close()
+		r.loraDir = filepath.Dir(pinnedLoRA.Name())
 	}
 	prompt, negativePrompt := r.Prompt, r.NegativePrompt
 	if r.Video == nil {
@@ -1231,7 +1235,11 @@ func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int
 	}
 	for _, lora := range p.requestLoRAs(r.ReferenceImages) {
 		if lora.Scale != 0 {
-			args = append(args, "--lora-model-dir", filepath.Join(jobDir, "loras"), "--lora-apply-mode", "at_runtime")
+			directory := r.loraDir
+			if directory == "" {
+				directory = filepath.Join(jobDir, "loras")
+			}
+			args = append(args, "--lora-model-dir", directory, "--lora-apply-mode", "at_runtime")
 			break
 		}
 	}

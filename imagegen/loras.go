@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -32,6 +33,41 @@ type LoRAAsset struct {
 }
 
 type downloadTokenKey struct{}
+
+// Creating and removing a job hard link changes the original adapter's NTFS
+// change time. The next prompt-cache check would rehash every weight. Use the
+// installed name only when we can pin that exact file against edits and removal.
+func prepareRunnerLoRAs(ctx context.Context, loras []LoRA, modelsDir, jobDir string) (string, *os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	var selected *LoRA
+	for i := range loras {
+		if loras[i].Scale == 0 {
+			continue
+		}
+		if selected != nil {
+			// Preserve the alias order used by native multi-adapter accumulation.
+			selected = nil
+			break
+		}
+		selected = &loras[i]
+	}
+	if selected != nil && filepath.IsAbs(modelsDir) {
+		path := selected.Path
+		name, dir := filepath.Base(path), filepath.Dir(path)
+		if (name == "adapter.safetensors" || name == "adapter.gguf") && sameComponentPath(filepath.Dir(dir), filepath.Join(modelsDir, "loras")) {
+			id, err := hex.DecodeString(filepath.Base(dir))
+			if err == nil && len(id) == 32 {
+				if pin := pinRunnerLoRA(path); pin != nil {
+					return "\n<lora:" + name + ":" + strconv.FormatFloat(selected.Scale, 'g', -1, 64) + ">", pin, nil
+				}
+			}
+		}
+	}
+	tags, err := prepareLoRAs(ctx, loras, jobDir)
+	return tags, nil, err
+}
 
 // WithDownloadToken carries an ephemeral HF credential; it is never placed in
 // an asset manifest, command line, progress event, or process environment.

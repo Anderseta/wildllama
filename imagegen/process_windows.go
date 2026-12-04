@@ -4,7 +4,9 @@ package imagegen
 
 import (
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -13,6 +15,25 @@ import (
 )
 
 func prepareCommand(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true} }
+
+func pinRunnerLoRA(path string) *os.File {
+	// A directly addressed adapter must keep its name and contents through
+	// retries. Fall back to staging for redirected paths or active writers.
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil || !sameComponentPath(real, path) {
+		return nil
+	}
+	name, err := windows.UTF16PtrFromString(real)
+	if err != nil {
+		return nil
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil,
+		windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil
+	}
+	return os.NewFile(uintptr(handle), path)
+}
 
 type childJob struct {
 	mu     sync.Mutex

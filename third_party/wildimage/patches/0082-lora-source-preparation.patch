@@ -1,0 +1,223 @@
+diff --git a/src/model_loader.h b/src/model_loader.h
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -54,12 +54,14 @@
+         std::filesystem::file_time_type modified;
+     };
+ 
++    struct ScopedTensorCache;
+     struct FileRecord {
+         FileId id         = 0;
+         uint64_t revision = 0;
+         std::string path;
+         std::string prefix;
+         FileScope scope = FileScope::Catalog;
++        std::shared_ptr<ScopedTensorCache> scoped_cache;
+         std::vector<FileStamp> dependencies;
+         String2TensorStorage tensors;
+         std::map<std::string, std::string> metadata;
+@@ -78,6 +80,7 @@
+     bool parse_file(const std::string& path, const std::string& prefix);
+     bool add_file_impl(const std::string& path, const std::string& prefix, FileId* id, bool force, FileScope scope);
+     ModelLoader file_reader(FileId id, SDVersion version) const;
++    static std::shared_ptr<const String2TensorStorage> scoped_tensors(const FileRecord& file, SDVersion version);
+     void rebuild_catalog();
+     void invalidate_file_data();
+ 
+@@ -104,6 +107,7 @@
+     ModelLoader();
+ 
+     bool add_file(const std::string& path, const std::string& prefix = "", FileId* id = nullptr, bool force = false, FileScope scope = FileScope::Catalog);
++    FileId unchanged_file(const std::string& path, const std::string& prefix, FileScope scope) const;
+     bool del_file(FileId id);
+     uint64_t file_revision(FileId id) const;
+     std::string file_path(FileId id) const;
+diff --git a/src/model_loader_files.cpp b/src/model_loader_files.cpp
+--- a/src/model_loader_files.cpp
++++ b/src/model_loader_files.cpp
+@@ -3,9 +3,36 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <limits>
++#include <mutex>
+ 
+ #include "core/util.h"
+ #include "name_conversion.h"
++
++// A file revision owns one normalized index. Copies of the loader share only
++// immutable tensor metadata; file mappings and device buffers remain per reader.
++struct ModelLoader::ScopedTensorCache {
++    std::vector<size_t> file_indices;  // immutable physical shard indices for this revision
++    std::mutex mutex;
++    SDVersion version = VERSION_COUNT;
++    std::shared_ptr<const String2TensorStorage> tensors;
++};
++
++std::shared_ptr<const String2TensorStorage> ModelLoader::scoped_tensors(const FileRecord& file, SDVersion version) {
++    auto& cache = *file.scoped_cache;
++    std::lock_guard<std::mutex> lock(cache.mutex);
++    if (!cache.tensors || cache.version != version) {
++        auto normalized = std::make_shared<String2TensorStorage>();
++        for (const auto& entry : file.tensors) {
++            TensorStorage tensor = entry.second;
++            tensor.name = convert_tensor_name(tensor.name, version);
++            tensor.expected_type = GGML_TYPE_COUNT;  // scoped readers have no weight overrides
++            (*normalized)[tensor.name] = std::move(tensor);
++        }
++        cache.version = version;
++        cache.tensors = std::move(normalized);
++    }
++    return cache.tensors;
++}
+ 
+ static uint64_t next_source_revision() {
+     static std::atomic<uint64_t> revision{0};
+@@ -166,6 +193,7 @@
+     record.path   = root.path;
+     record.prefix = prefix;
+     record.scope  = scope;
++    if (scope == FileScope::Isolated) record.scoped_cache = std::make_shared<ScopedTensorCache>();
+     std::set<std::string> seen_dependencies;
+     for (auto& stamp : parsed.parsed_dependencies_) {
+         if (seen_dependencies.insert(stamp.path).second) {
+@@ -174,10 +202,15 @@
+     }
+     record.metadata = std::move(parsed.metadata_);
+     record.tensors  = std::move(parsed.tensor_storage_map);
++    std::set<size_t> isolated_shards;
+     for (auto& entry : record.tensors) {
+         entry.second.file_index    = file_indices[entry.second.file_index];
+         entry.second.file_id       = record.id;
+         entry.second.file_revision = record.revision;
++        if (record.scoped_cache) isolated_shards.insert(entry.second.file_index);
++    }
++    if (record.scoped_cache) {
++        record.scoped_cache->file_indices.assign(isolated_shards.begin(), isolated_shards.end());
+     }
+     if (id != nullptr) {
+         *id = record.id;
+@@ -202,6 +235,14 @@
+         *id = added_id;
+     }
+     return true;
++}
++
++ModelLoader::FileId ModelLoader::unchanged_file(const std::string& path, const std::string& prefix, FileScope scope) const {
++    for (const auto& file : files_) {
++        if (file.path == path && file.prefix == prefix && file.scope == scope &&
++            std::all_of(file.dependencies.begin(), file.dependencies.end(), file_unchanged)) return file.id;
++    }
++    return 0;
+ }
+ 
+ bool ModelLoader::del_file(FileId id) {
+@@ -309,7 +350,6 @@
+ 
+ ModelLoader ModelLoader::file_reader(FileId id, SDVersion version) const {
+     ModelLoader reader;
+-    reader.file_paths_      = file_paths_;
+     reader.n_threads_       = n_threads_;
+     reader.version_         = version;
+     reader.names_converted_ = true;
+@@ -317,9 +357,19 @@
+         if (file.id == id) {
+             reader.files_.push_back(file);
+             reader.files_.back().scope = FileScope::Catalog;
++            if (file.scoped_cache && version != VERSION_COUNT) {
++                reader.file_paths_.resize(file_paths_.size());
++                for (const size_t index : file.scoped_cache->file_indices) {
++                    reader.file_paths_[index] = file_paths_[index];
++                }
++                reader.tensor_storage_map = *scoped_tensors(file, version);
++                reader.metadata_ = file.metadata;
++                return reader;
++            }
+             break;
+         }
+     }
++    reader.file_paths_ = file_paths_;
+     reader.rebuild_catalog();
+     return reader;
+ }
+@@ -343,6 +393,11 @@
+ }
+ 
+ String2TensorStorage ModelLoader::file_tensors(FileId id, SDVersion version) const {
++    if (version != VERSION_COUNT) {
++        for (const auto& file : files_) {
++            if (file.id == id && file.scoped_cache) return *scoped_tensors(file, version);
++        }
++    }
+     return file_reader(id, version).tensor_storage_map;
+ }
+ 
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -115,6 +115,28 @@
+ }
+ 
+ bool ModelManager::prepare_lora_sources(std::vector<LoraSpec>& loras) {
++    // A repeated seed group may change gains or order without changing any files.
++    // Reuse the registered sources only after checking every physical dependency.
++    if (runtime_owners_.empty() &&
++        std::none_of(tensor_states_.begin(), tensor_states_.end(), [](const auto& state) { return state->pin_count != 0; })) {
++        std::set<ModelLoader::FileId> current;
++        std::vector<ModelLoader::FileId> ids;
++        ids.reserve(loras.size());
++        for (const auto& spec : loras) {
++            const auto id = model_loader_.unchanged_file(spec.path, spec.is_high_noise ? "lora.model.high_noise_" : "lora.",
++                                                         ModelLoader::FileScope::Isolated);
++            if (!id) break;
++            ids.push_back(id);
++            current.insert(id);
++        }
++        if (ids.size() == loras.size() && current == lora_sources_) {
++            for (size_t i = 0; i < ids.size(); ++i) {
++                loras[i].file_id = ids[i];
++                loras[i].file_revision = model_loader_.file_revision(ids[i]);
++            }
++            return true;
++        }
++    }
+     ModelLoader candidate = model_loader_;
+     std::vector<LoraSpec> resolved;
+     std::set<ModelLoader::FileId> sources;
+diff --git a/src/name_conversion.cpp b/src/name_conversion.cpp
+--- a/src/name_conversion.cpp
++++ b/src/name_conversion.cpp
+@@ -1639,14 +1639,14 @@
+     bool is_lora                             = false;
+     bool is_lycoris_underline                = false;
+     bool is_underline                        = false;
+-    std::vector<std::string> lora_prefix_vec = {
++    static const std::vector<std::string> lora_prefix_vec = {
+         "lora.lora.",
+         "lora.lora_",
+         "lora.lycoris_",
+         "lora.lycoris.",
+         "lora.",
+     };
+-    std::vector<std::string> underline_lora_prefix_vec = {
++    static const std::vector<std::string> underline_lora_prefix_vec = {
+         "unet_",
+         "te_",
+         "te1_",
+@@ -1673,7 +1673,7 @@
+     }
+     // preprocess lora tensor name
+     if (is_lora) {
+-        std::map<std::string, std::string> lora_suffix_map = {
++        static const std::map<std::string, std::string> lora_suffix_map = {
+             {".lora_down.weight", ".weight.lora_down"},
+             {".lora_mid.weight", ".weight.lora_mid"},
+             {".lora_up.weight", ".weight.lora_up"},
+@@ -1720,7 +1720,7 @@
+             name.replace(pos, strlen(".processor"), "");
+         }
+ 
+-        std::vector<std::string> dit_prefix_vec = {
++        static const std::vector<std::string> dit_prefix_vec = {
+             "transformer_blocks",
+             "single_transformer_blocks",
+             "token_refiner",

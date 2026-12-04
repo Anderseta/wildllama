@@ -107,6 +107,7 @@ type LocalInspection struct {
 type Request struct {
 	Series          *ImageSeries `json:"-"`
 	seriesRun       *imageSeriesRun
+	loraDir         string
 	Video           *VideoOptions    `json:"-"`
 	VideoCheckpoint *VideoCheckpoint `json:"-"`
 	crop            image.Rectangle
