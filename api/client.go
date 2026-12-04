@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -188,27 +189,27 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 
 const maxBufferSize = 8 * format.MegaByte
 
-func singleOperationResponse(request any) bool {
+func operationResponseMode(request any) (single, renderOnly bool) {
 	switch r := request.(type) {
 	case *GenerateRequest:
-		return r != nil && r.Stream != nil && !*r.Stream
+		return r != nil && r.Stream != nil && !*r.Stream, r != nil && r.DebugRenderOnly
 	case *ChatRequest:
-		return r != nil && r.Stream != nil && !*r.Stream
+		return r != nil && r.Stream != nil && !*r.Stream, r != nil && r.DebugRenderOnly
 	case *PullRequest:
-		return r != nil && r.Stream != nil && !*r.Stream
+		return r != nil && r.Stream != nil && !*r.Stream, false
 	case *PushRequest:
-		return r != nil && r.Stream != nil && !*r.Stream
+		return r != nil && r.Stream != nil && !*r.Stream, false
 	case *CreateRequest:
-		return r != nil && r.Stream != nil && !*r.Stream
+		return r != nil && r.Stream != nil && !*r.Stream, false
 	default:
-		return false
+		return false, false
 	}
 }
 
 func (c *Client) stream(ctx context.Context, method, path string, data any, fn func([]byte) error) error {
-	single := singleOperationResponse(data)
+	single, renderOnly := operationResponseMode(data)
 	accept := "application/x-ndjson"
-	if single {
+	if single || renderOnly {
 		accept = "application/json"
 	}
 	response, err := c.request(ctx, method, path, data, accept)
@@ -225,6 +226,11 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 			return err
 		}
 		return visitOperationFrame(bts, fn)
+	}
+	if renderOnly && !single {
+		// Older servers can ignore the render-only flag and stream real tokens.
+		mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
+		single = mediaType != "application/x-ndjson"
 	}
 	if single {
 		// A non-streamed result is one JSON document. Its formatting and

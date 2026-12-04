@@ -54,13 +54,14 @@ type BaseWriter struct {
 	frames eventFrameWriter
 }
 
-// A parser may withhold complete tool calls while receiving real model output.
+// Evaluating a prompt or buffering a tool call can take several stream intervals.
 // Keep transport activity separate from the protocol's message/tool lifecycle.
-func isGenerationProgressOnly(r api.ChatResponse) bool {
-	if r.GenerationProgress == nil || r.Done || r.Message.Content != "" || r.Message.Thinking != "" || len(r.Message.ToolCalls) > 0 || len(r.Logprobs) > 0 {
+func isChatProgressOnly(r api.ChatResponse) bool {
+	if r.Done || r.Message.Content != "" || r.Message.Thinking != "" || len(r.Message.ToolCalls) > 0 || len(r.Logprobs) > 0 {
 		return false
 	}
-	return r.GenerationProgress.Phase == "tool_call" || r.GenerationProgress.Phase == "buffered_output"
+	return r.PromptProgress != nil || (r.GenerationProgress != nil &&
+		(r.GenerationProgress.Phase == "tool_call" || r.GenerationProgress.Phase == "buffered_output"))
 }
 
 func writeGenerationProgressComment(w gin.ResponseWriter) error {
@@ -224,7 +225,7 @@ func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 	if w.stream {
 		setEventStreamHeader(w.ResponseWriter)
 
-		if isGenerationProgressOnly(chatResponse) {
+		if isChatProgressOnly(chatResponse) {
 			if err := writeGenerationProgressComment(w.ResponseWriter); err != nil {
 				return err
 			}
@@ -327,9 +328,12 @@ func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
 func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateResponse) error {
 	// completion chunk
 	if w.stream {
-		c := w.state.Chunk(w.id, generateResponse)
-
 		setEventStreamHeader(w.ResponseWriter)
+		if generateResponse.PromptProgress != nil && !generateResponse.Done && generateResponse.Response == "" &&
+			generateResponse.Thinking == "" && len(generateResponse.ToolCalls) == 0 && len(generateResponse.Logprobs) == 0 {
+			return writeGenerationProgressComment(w.ResponseWriter)
+		}
+		c := w.state.Chunk(w.id, generateResponse)
 		if err := w.writeFrame("", c); err != nil {
 			return err
 		}
@@ -667,7 +671,7 @@ func (w *ResponsesWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 	if w.stream {
 		setEventStreamHeader(w.ResponseWriter)
 
-		if isGenerationProgressOnly(chatResponse) {
+		if isChatProgressOnly(chatResponse) {
 			// SSE comments carry liveness without creating response events or
 			// consuming converter sequence numbers. The source bounds frequency.
 			return writeGenerationProgressComment(w.ResponseWriter)
@@ -830,6 +834,12 @@ func (w *WebSearchResponsesWriter) WriteModelResponse(response api.ChatResponse)
 
 func (w *WebSearchResponsesWriter) writeChatResponse(response api.ChatResponse, size int) (int, error) {
 	if w.inner.stream {
+		if isChatProgressOnly(response) {
+			if err := w.inner.WriteModelResponse(response); err != nil {
+				return 0, err
+			}
+			return size, nil
+		}
 		otherToolCalls := w.initial.append(response)
 		if w.initial.search.Function.Name == "" && len(response.Message.ToolCalls) == 0 {
 			if err := w.inner.WriteModelResponse(response); err != nil {
@@ -1097,6 +1107,9 @@ func (w *WebSearchResponsesWriter) callFollowUpStream(ctx context.Context, messa
 	outputStreamed := false
 
 	yield := func(response api.ChatResponse) error {
+		if isChatProgressOnly(response) {
+			return w.inner.WriteModelResponse(response)
+		}
 		final = response
 		if response.Message.Role != "" {
 			role = response.Message.Role

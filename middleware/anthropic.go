@@ -79,7 +79,7 @@ func (w *AnthropicWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 	if w.stream {
 		setEventStreamHeader(w.ResponseWriter)
 
-		if isGenerationProgressOnly(chatResponse) {
+		if isChatProgressOnly(chatResponse) {
 			// A ping is transport activity, not the beginning or end of a
 			// message or content block. The source bounds its frequency.
 			return w.writeEvent("ping", anthropic.PingEvent{Type: "ping"})
@@ -204,6 +204,12 @@ func (w *WebSearchAnthropicWriter) WriteModelResponse(response api.ChatResponse)
 func (w *WebSearchAnthropicWriter) writeChatResponse(chatResponse api.ChatResponse, size int) (int, error) {
 	w.recordObservedUsage(chatResponse.Metrics)
 
+	if w.stream && isChatProgressOnly(chatResponse) {
+		if err := w.inner.WriteModelResponse(chatResponse); err != nil {
+			return 0, err
+		}
+		return size, nil
+	}
 	if w.stream && w.loopInFlight {
 		if !chatResponse.Done {
 			return size, nil

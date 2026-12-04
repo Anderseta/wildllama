@@ -299,9 +299,48 @@ func TestOperationStreamRequiresTerminalFrame(t *testing.T) {
 	}
 }
 
+func TestDebugRenderOnlyLegacyNDJSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		io.WriteString(w, "{\"done\":false}\n{\"done\":true}\n")
+	}))
+	defer server.Close()
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(base, server.Client())
+	enabled, disabled := true, false
+	for _, stream := range []*bool{nil, &enabled, &disabled} {
+		for _, endpoint := range []string{"generate", "chat"} {
+			var frames []bool
+			if endpoint == "generate" {
+				err = client.Generate(t.Context(), &GenerateRequest{DebugRenderOnly: true, Stream: stream}, func(r GenerateResponse) error {
+					frames = append(frames, r.Done)
+					return nil
+				})
+			} else {
+				err = client.Chat(t.Context(), &ChatRequest{DebugRenderOnly: true, Stream: stream}, func(r ChatResponse) error {
+					frames = append(frames, r.Done)
+					return nil
+				})
+			}
+			if stream == &disabled {
+				if err == nil || len(frames) != 0 {
+					t.Fatalf("%s accepted multiple documents with stream=false: frames=%v, err=%v", endpoint, frames, err)
+				}
+			} else if err != nil || len(frames) != 2 || frames[0] || !frames[1] {
+				t.Fatalf("%s legacy stream: frames=%v, err=%v", endpoint, frames, err)
+			}
+		}
+	}
+}
+
 func TestOperationStreamDebugAndBufferedCancellation(t *testing.T) {
 	for _, generate := range []bool{false, true} {
-		body := &transportTestBody{reader: strings.NewReader(`{"_debug_info":{"rendered_template":"hello"}}`)}
+		// Both endpoints return a single JSON document for a render-only request,
+		// including when the caller leaves streaming at its default.
+		body := &transportTestBody{reader: strings.NewReader("{\n" + `"_debug_info":{"rendered_template":"hello"}}`)}
 		client := transportTestClient(http.StatusOK, body)
 		var err error
 		if generate {

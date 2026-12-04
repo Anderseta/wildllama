@@ -113,6 +113,79 @@ func writeGenerationProgressFrame(t *testing.T, writer io.Writer, frame api.Chat
 	}
 }
 
+func TestPromptProgressKeepsCompatibilityStreamsAlive(t *testing.T) {
+	progress := &api.PromptProgress{Total: 4096, Processed: 128}
+	for _, protocol := range generationProgressProtocols() {
+		t.Run(protocol.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			writer := protocol.writer(c.Writer, true)
+			for range 2 {
+				writeGenerationProgressFrame(t, writer, api.ChatResponse{PromptProgress: progress})
+			}
+			if !rec.Flushed || rec.Body.String() != strings.Repeat(protocol.keepalive, 2) {
+				t.Fatalf("unexpected prefill stream: %q", rec.Body.String())
+			}
+			writeGenerationProgressFrame(t, writer, api.ChatResponse{PromptProgress: progress, Message: api.Message{Content: "first token"}, Done: true})
+			if !strings.Contains(rec.Body.String(), "first token") {
+				t.Fatal("dropped output accompanying prompt progress")
+			}
+		})
+	}
+	t.Run("Completions", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		w := &CompleteWriter{BaseWriter: BaseWriter{ResponseWriter: c.Writer}, stream: true}
+		if err := w.WriteModelResponse(api.GenerateResponse{PromptProgress: progress}); err != nil {
+			t.Fatal(err)
+		}
+		if !rec.Flushed || rec.Body.String() != ": generation_progress\n\n" {
+			t.Fatalf("unexpected prefill stream: %q", rec.Body.String())
+		}
+		if err := w.WriteModelResponse(api.GenerateResponse{PromptProgress: progress, Response: "first token", Done: true}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(rec.Body.String(), "first token") || !strings.Contains(rec.Body.String(), "[DONE]") {
+			t.Fatalf("missing final output: %q", rec.Body.String())
+		}
+	})
+}
+
+func TestWebSearchKeepsPrefillAliveDuringToolCall(t *testing.T) {
+	frame := api.ChatResponse{PromptProgress: &api.PromptProgress{Processed: 32, Total: 64}}
+	for _, protocol := range generationProgressProtocols() {
+		if protocol.name == "Chat" {
+			continue
+		}
+		t.Run(protocol.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			base := BaseWriter{ResponseWriter: c.Writer}
+			switch inner := protocol.writer(c.Writer, true).(type) {
+			case *ResponsesWriter:
+				w := &WebSearchResponsesWriter{BaseWriter: base, inner: inner}
+				w.initial.search.Function.Name = "web_search"
+				writeGenerationProgressFrame(t, w, frame)
+				w.followUpStream = func(_ context.Context, _ []api.Message, _ api.Tools, yield func(api.ChatResponse) error) error {
+					return yield(frame)
+				}
+				final, streamed, err := w.callFollowUpStream(t.Context(), nil, nil)
+				if err != nil || streamed || final.PromptProgress != nil {
+					t.Fatalf("progress treated as search output: %v, %v", streamed, err)
+				}
+			case *AnthropicWriter:
+				w := &WebSearchAnthropicWriter{BaseWriter: base, inner: inner, stream: true, loopInFlight: true}
+				for range 2 {
+					writeGenerationProgressFrame(t, w, frame)
+				}
+			}
+			if !rec.Flushed || rec.Body.String() != strings.Repeat(protocol.keepalive, 2) {
+				t.Fatalf("unexpected search progress: %q", rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestBufferedGenerationProgressProtocolStreams(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, protocol := range generationProgressProtocols() {
