@@ -1,0 +1,397 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -964,6 +964,12 @@
+ 
+     // Apply the final limit after environment and CLI precedence is resolved.
+     // An explicit zero must not retain a CPU override from an earlier env value.
++    if (explicit_cpu_moe_layers && params.auto_moe_cache()) {
++        params.moe_cache_size = common_params::moe_cache_auto_keep_placement;
++    }
++    if (params.auto_moe_cache() && params.gpu_exclusive) {
++        throw std::invalid_argument("--gpu-exclusive requires a numeric --moe-cache-mib");
++    }
+     if (params.moe_ram_limit && !explicit_cpu_moe_layers) {
+         params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
+     }
+@@ -2855,13 +2861,19 @@
+         }
+     ).set_env("LLAMA_ARG_GPU_DIAGNOSTICS"));
+     add_opt(common_arg(
+-        {"--moe-cache-mib"}, "N",
+-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+-        [](common_params & params, int value) {
+-            if (value < 0) {
+-                throw std::invalid_argument("invalid value");
+-            }
+-            params.moe_cache_size = (size_t) value*1024*1024;
++        {"--moe-cache-mib"}, "N|auto",
++        "GPU expert cache in MiB (0 disables). With one GPU and --fit on, auto sizes the cache within the fit margin and VRAM limit.",
++        [](common_params & params, const std::string & value) {
++            if (value == "auto") {
++                params.moe_cache_size = common_params::moe_cache_auto;
++                return;
++            }
++            size_t end = 0;
++            const auto mib = std::stoll(value, &end);
++            if (end != value.size() || mib < 0 || uint64_t(mib) > (SIZE_MAX >> 20)) {
++                throw std::invalid_argument("expected a nonnegative MiB count or auto");
++            }
++            params.moe_cache_size = size_t(mib) << 20;
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+     add_opt(common_arg(
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1281,7 +1281,10 @@
+             params.fit_params_min_ctx,
+             has_draft || spec_mtp ? &extra : nullptr,
+             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+-            !model_only && !params.embedding, params.mmproj.path.empty(), vision);
++            !model_only && !params.embedding, params.mmproj.path.empty(), vision,
++            params.auto_moe_cache(), params.moe_cache_size == common_params::moe_cache_auto_keep_placement);
++    } else if (params.auto_moe_cache()) {
++        LOG_WRN("%s: automatic expert cache requires --fit on; using the requested placement without an expert cache\n", __func__);
+     }
+ 
+     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+@@ -1792,7 +1795,7 @@
+     cparams.type_k = params.cache_type_k;
+     cparams.type_v = params.cache_type_v;
+ 
+-    cparams.moe_cache_size = params.moe_cache_size;
++    cparams.moe_cache_size = params.auto_moe_cache() ? 0 : params.moe_cache_size;
+ 
+     return cparams;
+ }
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -605,6 +605,10 @@
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
+     size_t moe_ram_limit = 0; // host model weights only; bytes
++    // Numeric cache sizes are in whole MiB. These internal markers never reach libllama.
++    static constexpr size_t moe_cache_auto = SIZE_MAX;
++    static constexpr size_t moe_cache_auto_keep_placement = SIZE_MAX - 1; // --n-cpu-moe also accepts zero
++    bool auto_moe_cache() const { return moe_cache_size >= moe_cache_auto_keep_placement; }
+     size_t moe_cache_size = 0; // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+ 
+     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
+diff --git a/common/fit.cpp b/common/fit.cpp
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -5,6 +5,7 @@
+ #include "log.h"
+ 
+ #include "../src/llama-ext.h"
++#include "../src/llama-moe-budget.h"
+ 
+ #include <array>
+ #include <cassert>
+@@ -36,7 +37,8 @@
+         uint32_t & hp_ngl,
+         uint32_t & hp_n_ctx_train,
+         uint32_t & hp_n_expert,
+-        ggml_log_level log_level, bool * causal_generation = nullptr, bool * cpu_vision_supported = nullptr) {
++        ggml_log_level log_level, bool * causal_generation = nullptr, bool * cpu_vision_supported = nullptr,
++        size_t * cacheable_experts = nullptr) {
+     constexpr size_t staging_bytes = 4*1024*1024 + 8192;
+     if (mparams->moe_ram_limit > (size_t) INT64_MAX - staging_bytes) {
+         throw std::runtime_error("MoE RAM allowance overflows host memory accounting");
+@@ -85,6 +87,7 @@
+         llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+         *cpu_vision_supported = std::string(arch) == "qwen35";
+     }
++    if (cacheable_experts) { *cacheable_experts = llama_model_cacheable_expert_bytes(model); }
+     const size_t nd = llama_model_n_devices(model);
+     std::vector<llama_device_memory_data> ret(nd + 1);
+ 
+@@ -201,7 +204,8 @@
+         const char * path_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
+         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
+         size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level,
+-        bool generation, bool allow_smaller_ubatch, common_fit_projector * vision) {
++        bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
++        bool moe_cache_auto, bool moe_cache_keep_placement) {
+     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
+     }
+@@ -284,8 +288,12 @@
+ 
+     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
+     bool causal_generation = false, cpu_vision_supported = false;
++    // Separate speculative contexts can reserve device memory outside the projected graph.
++    const bool auto_bank = moe_cache_auto && !extra && !mparams->gpu_exclusive;
++    size_t cacheable_experts = 0;
+     dmds_t dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex,
+-        log_level, generation ? &causal_generation : nullptr, vision ? &cpu_vision_supported : nullptr);
++        log_level, generation ? &causal_generation : nullptr, vision ? &cpu_vision_supported : nullptr,
++        auto_bank ? &cacheable_experts : nullptr);
+ 
+     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
+     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
+@@ -318,6 +326,42 @@
+             margins.push_back(margin);
+         }
+     }
++
++    // Verify the selected expert-bank graph before committing it. Its tensor maps,
++    // alignment and workspace differ from the no-cache graph. No weights are read.
++    auto try_bank = [&](const dmds_t & baseline, size_t expert_bytes) {
++        if (!auto_bank || nd != 1 || !expert_bytes) { return false; }
++        const auto & gpu = baseline.front();
++        const size_t cap = mparams->gpu_vram_limit_mib < (SIZE_MAX >> 20) ?
++                mparams->gpu_vram_limit_mib * size_t(MiB) : SIZE_MAX;
++        const size_t projector = vision ? vision->bytes_on(devs[0]) : 0;
++        const size_t available = llama_moe_budget::available_bank(gpu.free, margins_s[0], cap, projector,
++                gpu.mb.total(), SIZE_MAX);
++        size_t bank = std::min(available / MiB, (expert_bytes - 1) / MiB + 1) * MiB;
++        for (int retry = 0; bank && retry < 2; ++retry) {
++            auto trial = *cparams;
++            trial.moe_cache_size = bank;
++            try {
++                const auto checked = common_get_device_memory_data_impl(path_model, mparams, &trial, devs,
++                        hp_ngl, hp_nct, hp_nex, log_level);
++                const size_t room = llama_moe_budget::available_bank(checked[0].free, margins_s[0], cap,
++                        projector, 0, SIZE_MAX);
++                const size_t used = checked[0].mb.total();
++                if (used <= room) {
++                    cparams->moe_cache_size = bank;
++                    LOG_INF("%s: auto expert cache %.2f MiB, verified %.2f MiB device projection\n",
++                            __func__, double(bank)/MiB, double(used)/MiB);
++                    return true;
++                }
++                const size_t excess = used - room;
++                bank = bank > excess ? ((bank - excess) / MiB) * MiB : 0;
++            } catch (const std::runtime_error & e) {
++                LOG_WRN("%s: skipping optional expert cache: %s\n", __func__, e.what());
++                return false;
++            }
++        }
++        return false;
++    };
+ 
+     std::vector<std::string> dev_names;
+     {
+@@ -382,6 +426,7 @@
+             if (projected_free_per_device[0] >= margins[0]) {
+                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
+                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
++                try_bank(dmds_full, cacheable_experts);
+                 return;
+             }
+         } else {
+@@ -612,6 +657,11 @@
+             throw common_params_fit_exception("MoE RAM mode cannot meet the VRAM margin at the requested context");
+         }
+         mparams->n_gpu_layers = best;
++        if (auto_bank) {
++            auto best_layout = common_get_device_memory_data_impl(path_model, mparams, cparams, devs,
++                hp_ngl, hp_nct, hp_nex, log_level, nullptr, nullptr, &cacheable_experts);
++            try_bank(best_layout, cacheable_experts);
++        }
+         LOG_INF("%s: MoE RAM mode fitted %d GPU layers, preserving context %u and CPU weight overrides\n",
+             __func__, best, cparams->n_ctx);
+         return;
+@@ -758,8 +808,17 @@
+ 
+         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
+         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
+-            path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
++            path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, nullptr,
++            auto_bank ? &cacheable_experts : nullptr);
+         add_extra_memory(dmds_cpu_moe);
++        if (auto_bank && !moe_cache_keep_placement && nd == 1 && cacheable_experts) {
++            const auto & gpu = dmds_cpu_moe[0];
++            const int64_t room = gpu.free - margins[0] - int64_t(gpu.mb.total());
++            // Upstream's measured crossover: keep a split that already leaves >=80% resident.
++            if (room > 0 && double(room) < 0.80 * cacheable_experts && try_bank(dmds_cpu_moe, cacheable_experts)) {
++                return;
++            }
++        }
+ 
+         for (size_t id = 0; id < nd; id++) {
+             global_surplus_cpu_moe += dmds_cpu_moe[id].free;
+@@ -1035,10 +1094,25 @@
+         uint32_t n_ctx_min,
+         const common_fit_extra_model * extra,
+         ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision) {
++    return common_fit_generation(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins,
++            n_ctx_min, extra, log_level, generation, allow_smaller_ubatch, vision, false, true);
++}
++
++enum common_params_fit_status common_fit_generation(
++        const char * path_model,
++        llama_model_params * mparams,
++        llama_context_params * cparams,
++        float * tensor_split,
++        llama_model_tensor_buft_override * tensor_buft_overrides,
++        size_t * margins,
++        uint32_t n_ctx_min,
++        const common_fit_extra_model * extra,
++        ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
++        bool moe_cache_auto, bool moe_cache_keep_placement) {
+     const int64_t t0_us = llama_time_us();
+     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
+     try {
+-        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, generation, allow_smaller_ubatch, vision);
++        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, generation, allow_smaller_ubatch, vision, moe_cache_auto, moe_cache_keep_placement);
+         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
+     } catch (const common_params_fit_exception & e) {
+         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
+diff --git a/common/fit.h b/common/fit.h
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -57,6 +57,13 @@
+         size_t * margins, uint32_t n_ctx_min, const common_fit_extra_model * extra,
+         ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision);
+ 
++common_params_fit_status common_fit_generation(
++        const char * path_model, llama_model_params * mparams, llama_context_params * cparams,
++        float * tensor_split, llama_model_tensor_buft_override * tensor_buft_overrides,
++        size_t * margins, uint32_t n_ctx_min, const common_fit_extra_model * extra,
++        ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
++        bool moe_cache_auto, bool moe_cache_keep_placement);
++
+ // print estimated memory to stdout
+ void common_fit_print(
+                          const char * path_model,
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -144,6 +144,9 @@
+ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
+ 
+ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
++// Device cache upper bound for host-resident expert groups owned by a single GPU.
++LLAMA_API size_t llama_model_cacheable_expert_bytes(const struct llama_model * model);
++
+ 
+ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+ 
+diff --git a/src/llama-moe-budget.h b/src/llama-moe-budget.h
+--- a/src/llama-moe-budget.h
++++ b/src/llama-moe-budget.h
+@@ -7,6 +7,15 @@
+ namespace llama_moe_budget {
+ constexpr uint64_t mib = uint64_t(1) << 20;
+ constexpr uint64_t default_headroom = uint64_t(256) << 20;
++
++// Size an optional bank from an allocation-free projection. All inputs are bytes.
++inline uint64_t available_bank(uint64_t device_free, uint64_t margin, uint64_t cap, uint64_t projector,
++                               uint64_t fixed, uint64_t experts) noexcept {
++    if (device_free <= margin) { return 0; }
++    const uint64_t target = cap ? std::min(device_free - margin, cap) : device_free - margin;
++    if (projector >= target || fixed >= target - projector) { return 0; }
++    return std::min(experts, target - projector - fixed);
++}
+ 
+ // managed_used includes the current cache. Only the extra allocation is charged
+ // against free memory. Keep reserve in both the physical and managed budgets;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-moe-cache.h"
++#include "llama-ext.h"
+ #include "llama-runtime-activity.h"
+ #include "llama-moe-runtime.h"
+ #include "llama-moe-lookahead.h"
+@@ -205,6 +206,28 @@
+         ggml_backend_buffer_is_host(t->buffer);
+ }
+ 
++}
++
++size_t llama_model_cacheable_expert_bytes(const llama_model * model) {
++    if (model->n_devices() != 1 || model->hparams.n_expert == 0 ||
++        model->gpu_exclusive() || model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
++        return 0;
++    }
++    const auto dev = model->devices[0].dev;
++    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++        return 0;
++    }
++    size_t total = 0;
++    for (size_t il = 0; il < model->layers.size(); ++il) {
++        if (model->dev_layer(il) != dev) { continue; }
++        const auto experts = llama_moe_cache_layer_experts(model->layers[il]);
++        if (!std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) { continue; }
++        for (const auto * t : experts) {
++            // Include one guard slot per weight. The actual grouped banks may share that slot.
++            total += ggml_nbytes(t) + t->nb[2];
++        }
++    }
++    return total;
+ }
+ 
+ struct llama_moe_cache::impl {
+diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
+--- a/tests/test-arg-parser.cpp
++++ b/tests/test-arg-parser.cpp
+@@ -182,6 +182,16 @@
+ 
+     std::vector<std::string> argv;
+ 
++    for (const char * last : {"auto", "0", "2"}) {
++        common_params bank;
++        argv = {"binary", "-m", "model.gguf", "--moe-cache-mib", "auto", "--moe-cache-mib", last, "--n-cpu-moe", "0"};
++        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), bank, LLAMA_EXAMPLE_COMMON));
++        assert(bank.auto_moe_cache() == (std::string(last) == "auto"));
++        assert(bank.moe_cache_size == (std::string(last) == "auto" ? common_params::moe_cache_auto_keep_placement :
++                                      (std::string(last) == "2" ? 2u << 20 : 0)));
++        assert(common_context_params_to_llama(bank).moe_cache_size == (std::string(last) == "2" ? 2u << 20 : 0));
++    }
++
+     // Both spellings of the explicit CPU expert layer count, including zero,
+     // must suppress the host-budget fallback that moves every expert to CPU.
+     for (const char * option : {"--n-cpu-moe", "-ncmoe"}) {
+diff --git a/tests/test-moe-budget.cpp b/tests/test-moe-budget.cpp
+--- a/tests/test-moe-budget.cpp
++++ b/tests/test-moe-budget.cpp
+@@ -11,6 +11,13 @@
+ void require(bool value, const char * message) { if (!value) { throw std::runtime_error(message); } }
+ 
+ void examples() {
++    using llama_moe_budget::available_bank;
++    require(available_bank(15*gib, gib, 12*gib, gib, 3*gib, 20*gib) == 8*gib, "cap includes projector and fixed buffers");
++    require(available_bank(11*gib, 2*gib, 12*gib, gib, 3*gib, 20*gib) == 5*gib, "physical headroom is tighter");
++    require(available_bank(11*gib, 2*gib, 0, 0, 3*gib, gib) == gib, "cache cannot exceed experts");
++    require(available_bank(511, 512, 0, 0, 0, SIZE_MAX) == 0, "insufficient free memory");
++    require(available_bank(100, 0, 50, 51, 0, SIZE_MAX) == 0, "oversized projector");
++    require(available_bank(100, 10, 0, 10, 80, SIZE_MAX) == 0, "no room after fixed costs");
+     using llama_moe_budget::plan;
+     require(plan(gib, 12*gib, 6*gib + gib/4, 8*gib, 80*gib) == 6*gib + gib/2,
+             "managed quota slack was not computed from current allocation");
+diff --git a/tools/fit-params/fit-params.cpp b/tools/fit-params/fit-params.cpp
+--- a/tools/fit-params/fit-params.cpp
++++ b/tools/fit-params/fit-params.cpp
+@@ -31,10 +31,11 @@
+     auto cparams = common_context_params_to_llama(params);
+ 
+     if (!params.fit_params_print) {
+-        const common_params_fit_status status = common_fit_params(params.model.path.c_str(), &mparams, &cparams,
++        const common_params_fit_status status = common_fit_generation(params.model.path.c_str(), &mparams, &cparams,
+                 params.tensor_split, params.tensor_buft_overrides.data(), params.fit_params_target.data(), params.fit_params_min_ctx,
+                 nullptr,
+-                params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
++                params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
++                false, false, nullptr, params.auto_moe_cache(), params.moe_cache_size == common_params::moe_cache_auto_keep_placement);
+         if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+             LOG_ERR("%s: failed to fit CLI arguments to free memory, exiting...\n", __func__);
+             exit(1);
+@@ -66,7 +67,11 @@
+             printf("%s%s=%s", itbo > 0 ? "," : "", mparams.tensor_buft_overrides[itbo].pattern, ggml_backend_buft_name(mparams.tensor_buft_overrides[itbo].buft));
+             any_tbo = true;
+         }
+-        printf("%s\n", any_tbo ? "\"" : "");
++        printf("%s", any_tbo ? "\"" : "");
++        if (params.auto_moe_cache() || cparams.moe_cache_size) {
++            printf(" --moe-cache-mib %zu", cparams.moe_cache_size/1048576);
++        }
++        printf("\n");
+     } else {
+         LOG_INF("%s: printing estimated memory in MiB to stdout (device, model, context, compute) ...\n", __func__);
+         common_log_flush(common_log_main());

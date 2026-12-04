@@ -188,6 +188,10 @@ func (m *Metadata) BlockCount() uint64 {
 	return m.Uint("block_count")
 }
 
+func (m *Metadata) ExpertCount() uint64 {
+	return m.Uint("expert_count")
+}
+
 func (m *Metadata) EmbeddingLength() uint64 {
 	return m.Uint("embedding_length")
 }

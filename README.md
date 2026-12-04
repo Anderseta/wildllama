@@ -136,7 +136,7 @@ See the inherited [API documentation](https://docs.ollama.com/api) for standard 
 | --- | --- | --- |
 | `moe_ram_limit_mib` | Resident pages of the managed host-weight cache for supported MoE models. `10240` means 10 GiB; `0` disables it. | Total process RAM, KV cache, activations, metadata, staging buffers, other applications, or system-wide swapping. |
 | `gpu_vram_limit_mib` | Tracked native CUDA allocations on one physical device, including retained allocator pools. | Other processes, display/driver allocations, and every implicit library allocation. |
-| `LLAMA_ARG_MOE_CACHE_MIB` | The GPU cache used for host-stored expert weights. | The full GPU footprint; fixed weights, KV, and workspaces still need room. |
+| `LLAMA_ARG_MOE_CACHE_MIB` | GPU cache for host-stored experts. Set a size in MiB or use `auto` with one GPU and fitting enabled. | Fixed weights, KV cache and compute buffers have separate allocations. |
 | `kv_cache_initial_tokens` | Optional initial physical KV commitment on supported CUDA VMM layouts. Logical context capacity stays unchanged. | A maximum KV budget or permission to exceed the eventual allocation quota. Growing the context still needs memory. |
 
 `fit-target`/fit margin is placement guidance, not a hard VRAM allocation ceiling. The managed RAM and CUDA budgets are separate scopes; neither is a total machine-memory limiter. Locked managed weight pages avoid pageable storage for that cache, but **WildLlama cannot guarantee that the operating system never pages any other allocation**.
@@ -148,6 +148,8 @@ A server-wide MoE weight budget can be set with:
 ```
 
 The corresponding server environment variable is `OLLAMA_MOE_RAM_LIMIT_MIB`. The API option or a model's `PARAMETER moe_ram_limit_mib` takes precedence, including explicit zero. Server defaults apply to MoE models; an incompatible explicit request fails rather than silently ignoring the budget.
+
+For a mixed GPU and RAM setup, `LLAMA_ARG_MOE_CACHE_MIB=auto` measures how much VRAM is available for experts after accounting for the requested context, model placement, projector, VRAM cap and fit margin. An explicit `LLAMA_ARG_N_CPU_MOE` still controls which layers keep expert weights in host memory. GPU-exclusive and speculative configurations can use an explicit cache size. On Windows the directly addressed host cache also recycles cold pages when physical memory or system commit runs low.
 
 ### Opt into coordinated CUDA MoE execution
 

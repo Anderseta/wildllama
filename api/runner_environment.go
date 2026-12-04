@@ -93,7 +93,11 @@ func ParseRunnerEnvironment(value any) (map[string]string, error) {
 			continue
 		case "LLAMA_ARG_OVERRIDE_TENSOR":
 			continue
-		case "LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_MOE_CACHE_MIB", "LLAMA_ARG_CACHE_RAM", "LLAMA_ARG_MOE_RAM_LIMIT_MIB", "LLAMA_ARG_GPU_VRAM_LIMIT_MIB":
+		case "LLAMA_ARG_MOE_CACHE_MIB":
+			if value == "auto" {
+				continue
+			}
+		case "LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_CACHE_RAM", "LLAMA_ARG_MOE_RAM_LIMIT_MIB", "LLAMA_ARG_GPU_VRAM_LIMIT_MIB":
 		case "LLAMA_ARG_BATCH", "LLAMA_ARG_UBATCH":
 			if value != "" {
 				if err := runnerInteger(key, value, 1, 2097152); err != nil {

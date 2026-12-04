@@ -1,0 +1,26 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2045,10 +2045,18 @@
+                     need = sched->callback_eval && sched->callback_eval(t, true, sched->callback_eval_user_data);
+                 }
+ 
+-                struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+-
+-                if (!ggml_backend_sched_gpu_submit(sched, split_backend, &gv)) { return GGML_STATUS_FAILED; }
+-                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
++                // A prepare-only scan can leave the entire split untouched. Reuse its
++                // scheduler-assigned UID so CUDA can skip rechecking every node on decode.
++                // Partial ranges and evaluation callbacks keep their anonymous views.
++                struct ggml_cgraph gv;
++                struct ggml_cgraph * work = &split->graph;
++                if (sched->callback_eval || prepare || j0 != 0 || j1 + 1 != split->graph.n_nodes) {
++                    gv = ggml_graph_view(&split->graph, j0, j1 + 1);
++                    work = &gv;
++                }
++
++                if (!ggml_backend_sched_gpu_submit(sched, split_backend, work)) { return GGML_STATUS_FAILED; }
++                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, work);
+                 if (ec != GGML_STATUS_SUCCESS) {
+                     return ec;
+                 }

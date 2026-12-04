@@ -1,0 +1,37 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -844,7 +844,7 @@
+                 }
+             }
+             auto & tmp = arg_to_options[arg];
+-            auto opt = *tmp.first;
++            const auto & opt = *tmp.first;
+             bool is_positive = tmp.second;
+             if (&opt == layer_option) { explicit_cpu_moe_layers = true; }
+             if (opt.has_value_from_env()) {
+diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
+--- a/tests/test-arg-parser.cpp
++++ b/tests/test-arg-parser.cpp
+@@ -182,6 +182,21 @@
+ 
+     std::vector<std::string> argv;
+ 
++    // Both spellings of the explicit CPU expert layer count, including zero,
++    // must suppress the host-budget fallback that moves every expert to CPU.
++    for (const char * option : {"--n-cpu-moe", "-ncmoe"}) {
++        for (int count : {0, 2}) {
++            common_params placement;
++            argv = {"binary", "-m", "model.gguf", "--moe-ram-limit-mib", "64", option, std::to_string(count)};
++            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), placement, LLAMA_EXAMPLE_COMMON));
++            const auto & overrides = placement.tensor_buft_overrides;
++            for (int i = 0; i < count; ++i) {
++                assert(overrides.at(i).pattern == llm_ffn_block_regex(i, LLM_FFN_EXPS_REGEX));
++            }
++            assert(overrides.at(count).pattern == nullptr);
++        }
++    }
++
+     printf("test-arg-parser: test invalid usage\n\n");
+ 
+     // missing value

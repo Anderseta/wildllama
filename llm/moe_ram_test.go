@@ -6,18 +6,20 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
 
 func TestMoeRAMLimitArguments(t *testing.T) {
 	zero, override, invalid := 0, 2048, -1
 	for _, tt := range []struct {
-		name, server, native string
-		model                *int
-		experts              uint64
-		want                 []string
-		failure              bool
+		name, server, native, profile string
+		model                         *int
+		experts                       uint64
+		want                          []string
+		failure                       bool
 	}{
 		{name: "default", experts: 512},
+		{name: "Qwen4 profile", profile: "20480", experts: 256, want: []string{"--moe-ram-limit-mib", "20480"}},
 		{name: "server", server: "10240", experts: 512, want: []string{"--moe-ram-limit-mib", "10240"}},
 		{name: "native environment", native: "4096", experts: 512, want: []string{"--moe-ram-limit-mib", "4096"}},
 		{name: "model override", server: "10240", model: &override, experts: 512, want: []string{"--moe-ram-limit-mib", "2048"}},
@@ -32,7 +34,15 @@ func TestMoeRAMLimitArguments(t *testing.T) {
 			t.Setenv("LLAMA_ARG_MOE_RAM_LIMIT_MIB", tt.native)
 			opts := api.DefaultOptions()
 			opts.MoeRAMLimitMiB = tt.model
-			got, err := appendMoeRAMLimitArgs(nil, opts, tt.experts)
+			if tt.profile != "" {
+				opts.RunnerEnv = map[string]string{"LLAMA_ARG_MOE_RAM_LIMIT_MIB": tt.profile}
+			}
+			kv := gguftest.KV{"general.architecture": "llama"}
+			if tt.experts > 0 {
+				kv = gguftest.KV{"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(tt.experts)}
+			}
+			_, model := writeTestGGUF(t, kv, nil)
+			got, err := appendMoeRAMLimitArgs(nil, opts, model.KV().ExpertCount())
 			if (err != nil) != tt.failure {
 				t.Fatalf("error=%v failure=%v", err, tt.failure)
 			}

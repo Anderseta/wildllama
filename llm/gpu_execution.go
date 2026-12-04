@@ -41,13 +41,17 @@ func ValidateGPUExecution(opts api.Options, gpus []ml.DeviceInfo, modelLayers ui
 	if LlamaServerFlashAttentionForOptions(gpus, opts) == ml.FlashAttentionEnabled && !ml.FlashAttentionSupported(gpus) {
 		return fmt.Errorf("gpu_exclusive requested Flash Attention on a CUDA device that does not support it; select a supported device or explicitly disable Flash Attention")
 	}
+	cacheSize := gpuNativeEnvironment(opts, "LLAMA_ARG_MOE_CACHE_MIB")
+	if cacheSize == "auto" {
+		return fmt.Errorf("gpu_exclusive requires an explicit GPU expert cache size in MiB")
+	}
 	if raw := gpuNativeEnvironment(opts, "LLAMA_ARG_CPU_MOE"); raw != "" {
 		cpuStorage, err := strconv.ParseBool(raw)
 		if err != nil {
 			return fmt.Errorf("invalid LLAMA_ARG_CPU_MOE: %w", err)
 		}
 		if cpuStorage {
-			cache, err := strconv.ParseUint(gpuNativeEnvironment(opts, "LLAMA_ARG_MOE_CACHE_MIB"), 10, 64)
+			cache, err := strconv.ParseUint(cacheSize, 10, 64)
 			if err != nil || cache == 0 {
 				return fmt.Errorf("gpu_exclusive with CPU-stored experts requires a positive LLAMA_ARG_MOE_CACHE_MIB for CUDA execution")
 			}

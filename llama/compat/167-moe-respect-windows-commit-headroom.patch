@@ -1,0 +1,173 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -28,6 +28,7 @@
+ #ifdef _WIN32
+ #define NOMINMAX
+ #include <windows.h>
++#include "llama-model-ram-headroom.h"
+ #include <io.h>
+ #else
+ #include <fcntl.h>
+@@ -277,6 +278,9 @@
+     uint64_t read_calls = 0, evicted_pages = 0, eviction_calls = 0;
+     bool diagnostics = false;
+     int64_t next_report_us = 0;
++#ifdef _WIN32
++    llama_model_ram_headroom headroom;
++#endif
+     uint64_t expert_page_misses = 0, engram_page_misses = 0;
+     int64_t io_submit_us = 0, io_wait_us = 0, host_copy_us = 0;
+     int64_t release_us = 0, commit_us = 0, h2d_us = 0, h2d_wait_us = 0;
+@@ -572,6 +576,27 @@
+         }
+         throw std::runtime_error("MoE RAM cache: required weights exceed the limit");
+     }
++#ifdef _WIN32
++    struct low_headroom : std::runtime_error {
++        low_headroom() : std::runtime_error("MoE RAM cache: this operation cannot keep its required weights resident within available Windows commit and physical memory") {}
++    };
++    void reserve_direct_pages(size_t required, size_t pending) {
++        const size_t cap = headroom.update(limit, resident, page_size, ggml_time_us(), []() -> uint64_t {
++            MEMORYSTATUSEX memory = {};
++            memory.dwLength = sizeof(memory);
++            if (!GlobalMemoryStatusEx(&memory)) {
++                throw std::runtime_error("MoE RAM cache: cannot query available Windows memory");
++            }
++            return std::min(memory.ullAvailPhys, memory.ullAvailPageFile);
++        });
++        // required includes every hit and miss pinned by this operation. Reject a batch
++        // that cannot fit before evicting anything; copies may retry in smaller chunks.
++        if (required > cap) { throw low_headroom(); }
++        while (resident > cap - pending) {
++            evict(resident - (cap - pending));
++        }
++    }
++#endif
+     size_t available() const { return pooled ? free_slots.size()*page_size + limit-arena_committed : limit-resident; }
+     uint8_t * allocate_slot() {
+         if (free_slots.empty()) {
+@@ -665,7 +690,16 @@
+         if (!missing) { return; }
+         llama_runtime_activity::scope activity("reading_weights");
+         llama_runtime_activity::ram(resident, limit, bytes_read, h2d_bytes);
+-        while (missing > available()) { evict(missing - available()); }
++#ifdef _WIN32
++        const size_t required = needed.size() * page_size;
++        size_t pending = missing;
++        if (!pooled) {
++            reserve_direct_pages(required, pending);
++        } else
++#endif
++        {
++            while (missing > available()) { evict(missing - available()); }
++        }
+         if (!pooled) { allowance(resident + missing); }
+         std::sort(needed.begin(), needed.end(), [](page * a, page * b) {
+             if (a->owner->file != b->owner->file) { return a->owner->file < b->owner->file; }
+@@ -744,7 +778,17 @@
+                 if (pooled) {
+                     job.committed = true;
+                     for (page * p : job.ready) { p->storage = allocate_slot(); }
+-                } else { commit_lock(job.dst, job.bytes); }
++                } else {
++#ifdef _WIN32
++                    // Large prefills can take long enough for the GPU driver or another process
++                    // to consume system commit after the initial admission decision.
++                    reserve_direct_pages(required, pending);
++#endif
++                    commit_lock(job.dst, job.bytes);
++#ifdef _WIN32
++                    pending -= job.bytes;
++#endif
++                }
+                 if (!pooled) { elapsed(start, commit_us); }
+                 job.committed = true;
+                 if (!pooled) { resident += job.bytes; peak = std::max(peak, resident); }
+@@ -833,6 +877,20 @@
+             }
+             throw;
+         }
++    }
++    // A prefetch or upload union is optional. Its caller can stream the same bytes in
++    // smaller groups if the current working set will not fit the Windows headroom.
++    bool try_ensure(std::vector<page *> & needed, bool prefetch) {
++#ifdef _WIN32
++        try {
++            ensure(needed, prefetch);
++        } catch (const low_headroom &) {
++            return false;
++        }
++#else
++        ensure(needed, prefetch);
++#endif
++        return true;
+     }
+ };
+ 
+@@ -1095,8 +1153,7 @@
+         p.range(needed, range.tensor, range.offset, range.size);
+         if (needed.size() > p.limit/page_size) { return false; }
+     }
+-    p.ensure(needed, true);
+-    return true;
++    return p.try_ensure(needed, true);
+ }
+ void llama_model_ram_cache::device_residency(const ggml_tensor * tensor, size_t offset, size_t size, bool resident) {
+     auto & p = *pimpl;
+@@ -1131,7 +1188,7 @@
+     if (needed.empty()) { return true; }
+     auto * upload = p.upload_buffer(backend);
+     if (!upload) {
+-        p.ensure(needed, true);
++        if (!p.try_ensure(needed, true)) { return false; }
+         for (const auto & item : copies) {
+             copy(backend, item.src, item.dst, item.src_offset, item.dst_offset, item.size);
+         }
+@@ -1195,7 +1252,7 @@
+         p.elapsed(start,p.h2d_us);
+         return true;
+     }
+-    p.ensure(needed);
++    if (!p.try_ensure(needed, false)) { return false; }
+     const bool device = std::any_of(copies.begin(), copies.end(), [](const llama_model_ram_copy & copy) {
+         return device_tensor(copy.dst);
+     });
+diff --git a/src/llama-model-ram-headroom.h b/src/llama-model-ram-headroom.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-model-ram-headroom.h
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++// A snapshot bounds resident weight bytes after reclaim, never exceeding the configured quota.
++// The caller holds the cache's evaluation lock and samples only on a cache miss/commit.
++struct llama_model_ram_headroom {
++    static constexpr uint64_t reserve = 768ull << 20;
++    static constexpr size_t growth_interval = 32u << 20;
++    static constexpr int64_t time_interval_us = 100000;
++    size_t ceiling = 0;
++    size_t sampled_resident = 0;
++    int64_t next_sample_us = 0;
++
++    template<class Sample>
++    size_t update(size_t limit, size_t resident, size_t page_size, int64_t now, Sample sample) {
++        if (now >= next_sample_us ||
++                (resident > sampled_resident && resident - sampled_resident >= growth_interval)) {
++            const uint64_t free = sample();
++            if (free >= reserve) {
++                ceiling = resident + (size_t) std::min<uint64_t>(limit - resident, free - reserve);
++            } else {
++                ceiling = resident - (size_t) std::min<uint64_t>(resident, reserve - free);
++            }
++            ceiling -= ceiling % page_size;
++            sampled_resident = resident;
++            next_sample_us = now + time_interval_us;
++        }
++        return ceiling;
++    }
++};

@@ -22,7 +22,7 @@ func gpuExclusiveOptions(t *testing.T) api.Options {
 
 func TestGPUExclusiveBackendAndPlacementValidation(t *testing.T) {
 	cuda := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA"}, ComputeMajor: 8}
-	for _, name := range []string{"no CUDA", "other backend", "CPU request", "partial layers", "partial environment", "unsupported FA", "uncached CPU experts", "cached CPU experts", "normal", "all"} {
+	for _, name := range []string{"no CUDA", "other backend", "CPU request", "partial layers", "partial environment", "unsupported FA", "uncached CPU experts", "cached CPU experts", "automatic expert cache", "normal", "all"} {
 		t.Run(name, func(t *testing.T) {
 			opts := gpuExclusiveOptions(t)
 			gpus := []ml.DeviceInfo{cuda}
@@ -47,9 +47,12 @@ func TestGPUExclusiveBackendAndPlacementValidation(t *testing.T) {
 				opts.RunnerEnv = map[string]string{"LLAMA_ARG_CPU_MOE": "1", "LLAMA_ARG_MOE_CACHE_MIB": "1024"}
 				failure = false
 			case "normal":
+				opts.RunnerEnv = map[string]string{"LLAMA_ARG_MOE_CACHE_MIB": "auto"}
 				opts.GPUExclusive = nil
 				gpus = nil
 				failure = false
+			case "automatic expert cache":
+				opts.RunnerEnv = map[string]string{"LLAMA_ARG_MOE_CACHE_MIB": "auto"}
 			case "all":
 				failure = false
 			}

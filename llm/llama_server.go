@@ -1265,7 +1265,7 @@ func NewLlamaServerRunner(
 	launch := llamaServerLaunchConfig{
 		modelPath:    splitModel.modelPath,
 		modelArch:    arch,
-		modelExperts: f.KV().Uint(arch + ".expert_count"),
+		modelExperts: f.KV().ExpertCount(),
 		draftType:    draftType,
 		projectors:   slices.Clone(splitModel.projectors),
 		mmprojMemory: mmprojMemory,

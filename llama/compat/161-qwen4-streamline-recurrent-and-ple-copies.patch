@@ -1,0 +1,56 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1429,7 +1429,7 @@
+                 conv_states_all->nb[1],
+                 (slot * mem_size + kv_head) * row_size);
+ 
+-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, tail), dst));
++        ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
+     }
+ 
+     return conv_input;
+@@ -1512,6 +1512,17 @@
+             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+             hist, hc_dim, il);
+ 
++    // Materialize all kernel taps together. Each tap then reads a contiguous channel vector.
++    ggml_tensor * tap_weights = model.layers[il].ple_conv1d;
++    if (tap_weights->type != GGML_TYPE_F32) {
++        tap_weights = ggml_cast(ctx0, tap_weights, GGML_TYPE_F32);
++    }
++    tap_weights = ggml_transpose(ctx0, tap_weights);
++    if (!ggml_is_contiguous(tap_weights)) {
++        tap_weights = ggml_cont(ctx0, tap_weights);
++    }
++    tap_weights = ggml_reshape_2d(ctx0, tap_weights, hc_dim, kern);
++
+     ggml_tensor * conv_out = nullptr;
+     for (int64_t k = 0; k < kern; ++k) {
+         // tap k reads (kern-1-k)*dilation positions back
+@@ -1523,23 +1534,14 @@
+                                 padded->nb[1], padded->nb[2],
+                                 ggml_row_size(padded->type, start))));
+ 
+-        // column k of the [kern, hc_dim] kernel is one weight per channel
+-        ggml_tensor * wk = ggml_cont(ctx0,
+-                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
+-                        model.layers[il].ple_conv1d->nb[1],
+-                        k * model.layers[il].ple_conv1d->nb[0]));
+-        // this kernel keeps the file type, so cast it before it multiplies an f32 activation
+-        wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+-        if (wk->type != GGML_TYPE_F32) {
+-            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+-        }
++        ggml_tensor * wk = ggml_view_1d(ctx0, tap_weights, hc_dim, k * tap_weights->nb[1]);
+ 
+         ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+         conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
+     }
+ 
+     conv_out = ggml_silu(ctx0, conv_out);
+-    conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
++    conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
+     cb(conv_out, "ple_conv_out", il);
+ 
+     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));

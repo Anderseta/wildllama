@@ -1,0 +1,207 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -250,12 +250,21 @@
+     static_assert(sizeof(page)==sizeof(original_page_layout),
+                   "RAM admission history must fit the existing page metadata padding");
+     enum class weight_kind { other, expert, engram };
++    // Byte offsets inclusive within one 64 KiB cache page. The vectors only
++    // exist for narrow, random-access embeddings in directly addressable RAM.
++    struct row_window {
++        uint16_t first, last;       // requested during the current epoch
++        uint16_t loaded_first, loaded_last;
++        bool covers_request() const { return loaded_first <= first && loaded_last >= last; }
++    };
++    static_assert(page_size - 1 == UINT16_MAX, "row window offsets must cover a cache page");
+     struct region {
+         weight_kind kind = weight_kind::other;
+         uint16_t file;
+         size_t offset, size, reserved;
+         uint8_t * data = nullptr;
+         std::vector<page> pages;
++        std::vector<row_window> windows;
+         ~region() { if (data) { release(data, reserved); } }
+     };
+     size_t limit, resident = 0, peak = 0;
+@@ -599,7 +608,16 @@
+         if (end > r->size) { throw std::runtime_error("MoE RAM cache: weight read exceeds GGUF tensor bounds"); }
+         for (size_t i = start / page_size; i < round_up(end, page_size) / page_size; ++i) {
+             page & p = r->pages[i];
+-            if (p.epoch != epoch) { p.epoch = epoch; needed.push_back(&p); }
++            const bool fresh = p.epoch != epoch;
++            if (fresh) { p.epoch = epoch; needed.push_back(&p); }
++            if (!r->windows.empty()) {
++                const size_t base = i * page_size;
++                const uint16_t first = uint16_t(std::max(start, base) - base);
++                const uint16_t last  = uint16_t(std::min(end - 1, base + page_size - 1) - base);
++                auto & window = r->windows[i];
++                window.first = fresh ? first : std::min(window.first, first);
++                window.last  = fresh ? last  : std::max(window.last, last);
++            }
+         }
+     }
+     void ensure(std::vector<page *> & needed, bool prefetch = false, const std::function<void()> & on_ready = {}) {
+@@ -615,6 +633,20 @@
+                 frequency.observe(p->frequency,p->frequency_stamp);
+             }
+             if (p->resident) {
++                // A second demand outside the initial disk sector promotes
++                // the page in place. Bulk reads, views and aliases enter
++                // through range() too, so no consumer sees unfilled bytes.
++                if (!p->owner->windows.empty()) {
++                    auto & window = p->owner->windows[p->index];
++                    if (!window.covers_request()) {
++                        const size_t base = p->index * page_size;
++                        const size_t n = std::min(page_size, p->owner->size - base);
++                        const auto * src = staged_read(p->owner->file, p->owner->offset + base, n);
++                        std::memcpy(p->owner->data + base, src, n);
++                        window.loaded_first = 0;
++                        window.loaded_last = uint16_t(n - 1);
++                    }
++                }
+                 ++hits;
+                 if (!prefetch) {
+                     if (!p->prefetched) { touch(*p); }
+@@ -644,6 +676,7 @@
+             size_t bytes = 0;
+             llama_model_ram_read_plan read;
+             bool committed = false;
++            size_t window_start = 0, window_bytes = 0;
+         };
+         std::array<load_job, io_depth> jobs;
+         const bool coalesce = pooled && llama_moe_runtime::option("WILDLLAMA_MOE_READ_COALESCE");
+@@ -659,7 +692,21 @@
+                 const size_t offset = first->index*page_size;
+                 const size_t file_offset = checked_add(r.offset, offset);
+                 job.read = {};
+-                if (!job.read.append(r.file,file_offset,std::min(page_size,r.size-offset),alignment,
++                const size_t page_bytes = std::min(page_size,r.size-offset);
++                size_t start_in_page = 0, wanted = page_bytes;
++                if (!r.windows.empty()) {
++                    const auto & w = r.windows[first->index];
++                    // Round in file coordinates. GGUF tensor offsets are not
++                    // necessarily sector-aligned. Retain the whole fetched
++                    // sector that belongs to this page for nearby row hits.
++                    const size_t lo = (file_offset + w.first) / alignment * alignment;
++                    const size_t hi = round_up(file_offset + w.last + 1, alignment);
++                    start_in_page = std::max(lo, file_offset) - file_offset;
++                    wanted = std::min(hi - file_offset, page_bytes) - start_in_page;
++                }
++                job.window_start = start_in_page;
++                job.window_bytes = wanted != page_bytes ? wanted : 0;
++                if (!job.read.append(r.file,file_offset + start_in_page,wanted,alignment,
+                                      io_chunk+alignment,0)) {
+                     throw std::runtime_error("MoE RAM cache: source page exceeds I/O staging capacity");
+                 }
+@@ -668,7 +715,7 @@
+                 // submitting I/O. A hot page need not become cold simply to
+                 // coalesce its neighbours; only their source bytes are read.
+                 queue_nodes.append(job.ready, first);
+-                while (end < needed.size()) {
++                while (!job.window_bytes && end < needed.size()) {
+                     page * next = needed[end];
+                     if (next->resident) {
+                         if (!coalesce) { break; }
+@@ -676,6 +723,10 @@
+                     }
+                     const region & nr = *next->owner;
+                     const size_t no = next->index*page_size;
++                    if (!nr.windows.empty()) {
++                        const auto & w = nr.windows[next->index];
++                        if (w.first != 0 || size_t(w.last) + 1 != std::min(page_size,nr.size-no)) { break; }
++                    }
+                     if (!coalesce && (nr.file != r.file || next->owner != &r ||
+                                      next->index != first->index+n || n*page_size >= io_chunk)) { break; }
+                     auto read = job.read;
+@@ -739,12 +790,19 @@
+                 }
+             } else {
+                 const page * first = job.ready.front();
+-                const size_t source = checked_add(first->owner->offset,first->index*page_size)-job.read.offset;
+-                memcpy(job.dst,input+source,std::min(job.bytes,first->owner->size-first->index*page_size));
++                const size_t source = checked_add(first->owner->offset,first->index*page_size) + job.window_start - job.read.offset;
++                const size_t bytes = job.window_bytes ? job.window_bytes : std::min(job.bytes,first->owner->size-first->index*page_size);
++                memcpy(job.dst+job.window_start,input+source,bytes);
+             }
+             elapsed(start, host_copy_us);
+             for (auto it = job.ready.begin(); it != job.ready.end(); ++it) {
+                 page * p = *it;
++                if (!p->owner->windows.empty()) {
++                    auto & w = p->owner->windows[p->index];
++                    w.loaded_first = uint16_t(job.window_start);
++                    const size_t bytes = job.window_bytes ? job.window_bytes : std::min(page_size,p->owner->size-p->index*page_size);
++                    w.loaded_last = uint16_t(job.window_start + bytes - 1);
++                }
+                 p->resident = true; p->hot = false; p->prefetched = prefetch;
+                 p->position = it;
+             }
+@@ -853,6 +911,15 @@
+     r->file = file; r->offset = offset; r->size = bytes; r->reserved = round_up(bytes, page_size);
+     r->data = (uint8_t *) reserve(r->reserved);
+     r->pages.resize(r->reserved / page_size);
++    // Keep expert I/O sequential, and leave pooled GPU uploads unchanged.
++    // The directly addressable cache already reserves and bounds full pages;
++    // only reduce the bytes read for a cold sparse lookup.
++    const char * sector_reads = std::getenv("WILDLLAMA_ENGRAM_SECTOR_READS");
++    if (!p.pooled && r->kind == impl::weight_kind::engram && bytes >= page_size &&
++        ggml_is_matrix(t) && ggml_is_contiguous(t) && t->nb[1] <= alignment / 2 &&
++        (!sector_reads || std::strcmp(sector_reads, "0") != 0)) {
++        r->windows.resize(r->pages.size());
++    }
+     for (size_t i = 0; i < r->pages.size(); ++i) { r->pages[i].owner = r.get(); r->pages[i].index = i; }
+     // Publish the tensor only after both owning and lookup containers succeed.
+     // Growing either container can throw; no address may outlive its region.
+diff --git a/tests/test-moe-ram.cpp b/tests/test-moe-ram.cpp
+--- a/tests/test-moe-ram.cpp
++++ b/tests/test-moe-ram.cpp
+@@ -132,6 +132,42 @@
+     std::printf("PASS binding transaction: %u allocation failures preserve tensors, prior regions and tied-weight retries\n", failures);
+ }
+ 
++static void test_engram_rows(const llama_files & files, ggml_context * ctx, const std::vector<uint8_t> & raw) {
++    constexpr size_t page = 65536;
++    auto * table = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_0, 128, 2305);
++    ggml_set_name(table, "per_layer_token_embd.weight");
++    const size_t total = ggml_nbytes(table);
++    const size_t start = raw.size() - total;
++    llama_model_ram_cache cache(2 * page, files);
++    cache.bind(table, 0, start);
++    auto check = [&](size_t offset, size_t bytes) {
++        std::vector<uint8_t> output(bytes);
++        cache.read(table, offset, output.data(), bytes);
++        require(std::memcmp(output.data(), raw.data() + start + offset, bytes) == 0,
++                "Engram gather differs from GGUF bytes");
++    };
++    const size_t row = table->nb[1];
++    check(3 * row, row);
++    const uint64_t first = cache.stats().bytes_read;
++    const bool enabled = !std::getenv("WILDLLAMA_ENGRAM_SECTOR_READS") ||
++                         std::strcmp(std::getenv("WILDLLAMA_ENGRAM_SECTOR_READS"), "0") != 0;
++    require(first <= (enabled ? 8192u : page + 4096), "Engram cold row fetched too much");
++    check(3 * row, row);
++    require(cache.stats().bytes_read == first, "warm Engram row triggered I/O");
++    check(page / 2, row);
++    const auto promoted = cache.stats().bytes_read;
++    check(page / 3, row);
++    require(cache.stats().bytes_read == promoted, "promoted Engram page was read again");
++    check(page - 11, row);  // unaligned row crossing two cache pages
++    check(total - row, row); // last row ends at the physical EOF
++    check(2 * page + 13, row);
++    check(page - 25, page + 15);
++    check(3 * row, row);    // reload after displacing a partial page
++    require(cache.stats().peak <= 2 * page, "Engram rows exceeded RAM quota");
++    std::printf("PASS Engram cold row: %llu bytes; warm, promotion, cross-page, eviction and EOF exact\n",
++                (unsigned long long) first);
++}
++
+ static void test_cache(const char * directory, bool gpu = false) {
+     constexpr size_t page = 65536;
+     struct fixture {
+@@ -163,6 +199,7 @@
+     ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+     require(buf != nullptr, "cannot allocate test tensors");
+     test_binding_failures(files, tail, raw);
++    test_engram_rows(files, ctx.get(), raw);
+     llama_model_ram_cache cache(4*page, files);
+     cache.bind(weights, 0, 31); cache.bind(alias, 0, 31);
+     cache.bind(table, 0, 31 + 8*page); cache.bind(bias, 0, 31 + 16*page);

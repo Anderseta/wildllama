@@ -1,0 +1,55 @@
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -59,7 +59,7 @@
+     void read(const ggml_tensor * tensor, size_t offset, void * dst, size_t size);
+     std::unique_lock<std::mutex> acquire();
+     const char * error() const;
+-    void report() const;
++    void report(bool periodic = false) const;
+     // These methods lock the cache. Use the overload when acquire() is already held.
+     void set_diagnostics(bool enabled);
+     llama_model_ram_stats stats() const;
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -276,6 +276,7 @@
+     uint64_t epoch = 0, hits = 0, misses = 0, bytes_read = 0;
+     uint64_t read_calls = 0, evicted_pages = 0, eviction_calls = 0;
+     bool diagnostics = false;
++    int64_t next_report_us = 0;
+     uint64_t expert_page_misses = 0, engram_page_misses = 0;
+     int64_t io_submit_us = 0, io_wait_us = 0, host_copy_us = 0;
+     int64_t release_us = 0, commit_us = 0, h2d_us = 0, h2d_wait_us = 0;
+@@ -840,8 +841,17 @@
+     LLAMA_LOG_INFO("moe_ram: host weight budget = %zu bytes\n", pimpl->limit);
+ }
+ llama_model_ram_cache::~llama_model_ram_cache() { report(); }
+-void llama_model_ram_cache::report() const {
+-    const auto & p = *pimpl;
++void llama_model_ram_cache::report(bool periodic) const {
++    auto & p = *pimpl;
++    // The evaluation holds the model's weight lock. Keep per-graph details for explicit
++    // diagnostics and always let an unconditional caller (including teardown) report.
++    if (periodic && !p.diagnostics) {
++        const int64_t now = ggml_time_us();
++        if (now < p.next_report_us) {
++            return;
++        }
++        p.next_report_us = now + 10 * 1000 * 1000;
++    }
+     LLAMA_LOG_INFO("moe_ram: limit = %.2f MiB, resident = %.2f MiB, peak = %.2f MiB, hits = %llu, misses = %llu, SSD reads = %.2f MiB\n",
+         p.limit / 1048576.0, p.resident / 1048576.0, p.peak / 1048576.0,
+         (unsigned long long) p.hits, (unsigned long long) p.misses, p.bytes_read / 1048576.0);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4270,7 +4270,7 @@
+     }
+     if (model.ram_cache) {
+         ggml_backend_sched_synchronize(sched.get());
+-        model.ram_cache->report();
++        model.ram_cache->report(/*periodic=*/ true);
+         if (llama_runtime_activity::enabled()) {
+             const auto stats = model.ram_cache->stats(weight_guard);
+             llama_runtime_activity::ram(stats.resident, stats.limit, stats.bytes_read, stats.h2d_bytes);
