@@ -23,7 +23,17 @@ static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
            !std::memcmp(node->ne, out.ne, sizeof(out.ne)) && ggml_is_contiguous(node);
 }
 
-static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+static int match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+    // GGML graph accessors currently take a mutable graph even for lookup.
+    auto* g = const_cast<ggml_cgraph*>(graph);
+    if (first + 1 >= ggml_graph_n_nodes(g)) return 0;
+    const auto* node = ggml_graph_node(g, first);
+    const auto* copy = ggml_graph_node(g, first + 1);
+    return supports(device, node, nullptr) && copy->op == GGML_OP_CPY && copy->src[0] == node &&
+           copy->src[1] == node->src[0] && ggml_is_contiguous(copy) ? 2 : 0;
+}
+
+static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
     ggml_ext_gpu_context context;
     if (!sd_cuda::cuda_context(e->backend, &context)) return GGML_STATUS_FAILED;
     auto* node = nodes[0];
@@ -36,7 +46,7 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
     const dim3 grid(unsigned((node->ne[0] + 31) / 32), unsigned((node->ne[1] + 7) / 8), unsigned(node->ne[3]));
     add_first_frame<<<grid, block, 0, static_cast<cudaStream_t>(context.stream)>>>(
         static_cast<const float*>(node->src[0]->data), static_cast<const float*>(input->data),
-        static_cast<float*>(node->data), int(input->ne[0]), int(input->ne[1]), temporal, shift);
+        static_cast<float*>(nodes[count - 1]->data), int(input->ne[0]), int(input->ne[1]), temporal, shift);
     return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
@@ -48,6 +58,7 @@ static void register_cuda(ggml_backend_dev_t device) {
     d.name = "wildimage.qwen_vae_shortcut.cuda.v1";
     d.priority = 100;
     d.supports = supports;
+    d.match = match;
     d.execute = execute;
     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 }

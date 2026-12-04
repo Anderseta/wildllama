@@ -31,12 +31,16 @@ inline ggml_ext_op_t shortcut_op() {
     return id;
 }
 
-inline ggml_tensor* add_shortcut(ggml_context* arena, ggml_backend_t backend, ggml_tensor* main,
+inline ggml_tensor* consume_main_with_shortcut(ggml_context* arena, ggml_backend_t backend, ggml_tensor* main,
                                  ggml_tensor* input, int32_t temporal) {
     if (!backend) return nullptr;
     ggml_tensor* sources[] = {main, input};
     auto* node = ggml_ext_op_create(arena, shortcut_op(), sources, 2, &temporal);
-    return node && ggml_backend_supports_op(backend, node) ? node : nullptr;
+    if (!node || !ggml_backend_supports_op(backend, node)) return nullptr;
+    // Resample transfers its fresh spatial result; the temporal cache only
+    // holds earlier inputs. The explicit copy lets GGML track this write,
+    // even on a backend or graph split that cannot fuse it.
+    return ggml_cpy(arena, node, main);
 }
 }
 #endif

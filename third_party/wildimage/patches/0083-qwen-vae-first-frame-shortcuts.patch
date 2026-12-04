@@ -26,7 +26,7 @@ diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
 +        ggml_tensor* add_to(GGMLRunnerContext* ctx, ggml_tensor* main, ggml_tensor* input, bool first_chunk, int64_t b) {
 +#ifndef SD_USE_UPSTREAM_GGML
 +            if (use_image_shortcut && first_chunk && factor_s == 2 && b == 1) {
-+                if (auto* result = wildimage_qwen_vae::add_shortcut(ctx->ggml_ctx, ctx->backend, main, input, int32_t(factor_t)))
++                if (auto* result = wildimage_qwen_vae::consume_main_with_shortcut(ctx->ggml_ctx, ctx->backend, main, input, int32_t(factor_t)))
 +                    return result;
 +            }
 +#endif

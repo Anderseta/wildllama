@@ -24,13 +24,17 @@ static void compare(ggml_backend_t gpu, ggml_backend_t cpu, int w, int h, int ch
         ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
     }
     WAN::DupUp3D shortcut(channels, out_channels, temporal, 2);
-    auto* reference = shortcut.add_to(&ctx, main, low, true, 1);
+    // The decoder transfers a fresh result to the shortcut. Make independent
+    // graph-owned copies so either path can run repeatedly on identical data.
+    auto* reference = shortcut.add_to(&ctx, ggml_dup(arena, main), low, true, 1);
     GGML_ASSERT(reference->op == GGML_OP_ADD);
     shortcut.enable_image_shortcut();
-    GGML_ASSERT(!wildimage_qwen_vae::add_shortcut(arena, cpu, main, low, temporal));
-    GGML_ASSERT(!wildimage_qwen_vae::add_shortcut(arena, gpu, main, low, 3));
-    auto* fused = shortcut.add_to(&ctx, main, low, true, 1);
-    GGML_ASSERT(ggml_ext_op_get(fused) == wildimage_qwen_vae::shortcut_op());
+    GGML_ASSERT(!wildimage_qwen_vae::consume_main_with_shortcut(arena, cpu, main, low, temporal));
+    GGML_ASSERT(!wildimage_qwen_vae::consume_main_with_shortcut(arena, gpu, main, low, 3));
+    auto* owned = ggml_dup(arena, main);
+    auto* fused = shortcut.add_to(&ctx, owned, low, true, 1);
+    GGML_ASSERT(fused->view_src == owned);
+    GGML_ASSERT(fused->op == GGML_OP_CPY && ggml_ext_op_get(fused->src[0]) == wildimage_qwen_vae::shortcut_op());
     ggml_cgraph* graphs[2];
     ggml_gallocr_t pools[2];
     std::vector<float> expected(ggml_nelements(main)), actual(expected.size());
