@@ -834,14 +834,8 @@ func (w *WebSearchResponsesWriter) WriteModelResponse(response api.ChatResponse)
 
 func (w *WebSearchResponsesWriter) writeChatResponse(response api.ChatResponse, size int) (int, error) {
 	if w.inner.stream {
-		if isChatProgressOnly(response) {
-			if err := w.inner.WriteModelResponse(response); err != nil {
-				return 0, err
-			}
-			return size, nil
-		}
 		otherToolCalls := w.initial.append(response)
-		if w.initial.search.Function.Name == "" && len(response.Message.ToolCalls) == 0 {
+		if (w.initial.search.Function.Name == "" && len(response.Message.ToolCalls) == 0) || isChatProgressOnly(response) {
 			if err := w.inner.WriteModelResponse(response); err != nil {
 				return 0, err
 			}

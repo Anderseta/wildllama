@@ -152,7 +152,7 @@ func TestPromptProgressKeepsCompatibilityStreamsAlive(t *testing.T) {
 }
 
 func TestWebSearchKeepsPrefillAliveDuringToolCall(t *testing.T) {
-	frame := api.ChatResponse{PromptProgress: &api.PromptProgress{Processed: 32, Total: 64}}
+	frame := api.ChatResponse{PromptProgress: &api.PromptProgress{Processed: 32, Total: 64}, Metrics: api.Metrics{PromptEvalCount: 32}}
 	for _, protocol := range generationProgressProtocols() {
 		if protocol.name == "Chat" {
 			continue
@@ -166,6 +166,9 @@ func TestWebSearchKeepsPrefillAliveDuringToolCall(t *testing.T) {
 				w := &WebSearchResponsesWriter{BaseWriter: base, inner: inner}
 				w.initial.search.Function.Name = "web_search"
 				writeGenerationProgressFrame(t, w, frame)
+				if w.initial.usage.PromptEvalCount != 32 {
+					t.Fatal("lost prompt usage while reporting progress")
+				}
 				w.followUpStream = func(_ context.Context, _ []api.Message, _ api.Tools, yield func(api.ChatResponse) error) error {
 					return yield(frame)
 				}
