@@ -31,6 +31,51 @@ class CacheReplayTests(unittest.TestCase):
             values.append({"kind": "end", "routes": len(records), "truncated": truncated})
         self.path.write_text("".join(json.dumps(value) + "\n" for value in values), encoding="utf8")
 
+    def test_placement_pins_costly_layers_and_preserves_weight_bytes(self):
+        records = []
+        for step in range(12):
+            for layer, size in enumerate([4, 8, 4, 8]):
+                value = step % 4 if layer in (0, 3) else 0
+                record = route(len(records) + 1, layer, [value], size=size)
+                record["eval"] = step
+                records.append(record)
+        self.trace(records)
+        plan = replay.plan_placement(self.path, 4, 2, 4, 24)
+        self.assertEqual(plan["slots_per_layer"], 2)
+        self.assertEqual(plan["resident_layers"], [0, 3])
+        self.assertEqual(plan["host_layers"], [1, 2])
+        self.assertEqual(plan["decode_evaluations"], 12)
+        self.assertLess(plan["selected_shadow_miss_bytes"], plan["baseline_shadow_miss_bytes"])
+        self.assertIn("(1|2)", plan["override_tensor"])
+        full = replay.plan_placement(self.path, 4, 2, 4, 1000)
+        self.assertEqual(full["slots_per_layer"], 4)
+        with self.assertRaisesRegex(ValueError, "one slot"):
+            replay.plan_placement(self.path, 4, 2, 4, 1)
+
+    def test_placement_uses_split_prefill_as_warmup_only(self):
+        prefill = route(1, 0, [0, 1, 2], tokens=3)
+        self.trace([prefill, route(2, 0, [0]), {**route(3, 1, [1]), "eval": 2}])
+        plan = replay.plan_placement(self.path, 2, 1, 4, 2)
+        self.assertEqual(plan["decode_evaluations"], 1)
+        self.assertEqual(plan["baseline_shadow_miss_bytes"], 1)
+        self.trace([prefill])
+        with self.assertRaisesRegex(ValueError, "no complete"):
+            replay.plan_placement(self.path, 2, 1, 4, 2)
+
+    def test_placement_rejects_partial_or_mixed_model_coverage(self):
+        a = route(1, 0, [0])
+        b = {**route(2, 1, [0]), "eval": a["eval"]}
+        self.trace([a, b], end=False)
+        with self.assertRaisesRegex(ValueError, "no end record"):
+            replay.plan_placement(self.path, 2, 1, 4, 4)
+        for other, error in [({**b, "model": 1}, "single model"), ({**b, "layer": 0}, "single model"),
+                             ({**b, "eval": 2}, "every layer"), ({**b, "experts": [4]}, "expert count")]:
+            self.trace([a, other])
+            with self.assertRaisesRegex(ValueError, error):
+                replay.plan_placement(self.path, 2, 1, 4, 4)
+        self.trace([a, b])
+        self.assertEqual(replay.plan_placement(self.path, 2, 1, 4, 4)["host_layers"], [0])
+
     def test_read_rejects_missing_or_truncated_end_unless_explicit(self):
         records = [route(1, 0, [3])]
         self.trace(records, end=False)

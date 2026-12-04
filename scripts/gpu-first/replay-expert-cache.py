@@ -6,6 +6,7 @@ banks, compute, CUDA synchronization and disk latency are deliberately not
 simulated. The result is a byte-traffic estimate, never a tokens/s prediction.
 """
 from collections import Counter, OrderedDict
+from itertools import groupby
 import argparse
 import json
 from pathlib import Path
@@ -358,6 +359,95 @@ def replay(path, vram_mib, ram_mib, policies, allow_incomplete=False, overlap=No
     return report
 
 
+def plan_placement(path, layers, host_layers, experts_per_layer, bank_bytes):
+    """Estimate the cost of streaming each layer using equal-sized shadow caches."""
+    integer(layers, "layer count", 2, 4096)
+    integer(host_layers, "host layer count", 1, layers - 1)
+    integer(experts_per_layer, "expert count", 1, 65536)
+    integer(bank_bytes, "expert bank size", 1)
+    sizes = {}
+    caches = {}
+    scores = Counter()
+    model = previous_eval = None
+    decode_evals = 0
+    baseline = range(host_layers)
+    slots = None
+    for evaluation, records in groupby(read_trace(path), key=lambda row: row["eval"]):
+        if previous_eval is not None and evaluation <= previous_eval:
+            raise ValueError("Expected strictly increasing evaluation IDs from one runner")
+        previous_eval = evaluation
+        group = {}
+        for record in records:
+            if model is None:
+                model = record["model"]
+            layer = record["layer"]
+            if record["model"] != model or layer >= layers or layer in group:
+                raise ValueError("Expected one whole-expert route per layer of a single model")
+            if max(record["experts"]) >= experts_per_layer:
+                raise ValueError("Route exceeds the specified expert count")
+            if sizes.setdefault(layer, record["bytes"]) != record["bytes"]:
+                raise ValueError("Expert byte size changed within a layer")
+            group[layer] = (record["tokens"], dict.fromkeys(record["experts"]))
+        # A split prefill can omit the output layer when no logits are requested.
+        # Only complete decode evaluations contribute to the ranking.
+        decode = all(tokens == 1 for tokens, _ in group.values())
+        if decode and len(group) != layers:
+            raise ValueError("Capture must include every layer in each single-token decode evaluation")
+        if slots is None:
+            if any(layer not in sizes for layer in baseline):
+                continue
+            slots = min(experts_per_layer, bank_bytes // sum(sizes[layer] for layer in baseline))
+            if not slots:
+                raise ValueError("Expert bank is too small for one slot per host layer")
+            caches = {layer: ExpertCache(slots, "slru") for layer in range(layers)}
+        decode_evals += int(decode)
+        for layer, (_, ids) in group.items():
+            cache = caches[layer]
+            if len(ids) > slots:
+                if decode:
+                    raise ValueError("Too few slots for the routed experts of one token")
+                # Wide prefill allocations do not fit the per-layer shadow.
+                continue
+            # Mirror native promotion order and the sorted upload of misses.
+            order = [expert for expert in ids if expert in cache]
+            order.extend(sorted(expert for expert in ids if expert not in cache))
+            misses = cache.access_batch(dict.fromkeys(order, 1), 1)
+            if decode:
+                scores[layer] += len(misses) * sizes[layer]
+
+    if not decode_evals:
+        raise ValueError("Trace contains no complete single-token decode evaluations")
+    # Keep the original number of host layers in each bundle-size class so
+    # moving a high-miss layer to VRAM does not increase resident weight bytes.
+    quotas = Counter(sizes[layer] for layer in baseline)
+    host = []
+    for size, quota in quotas.items():
+        candidates = (layer for layer in sizes if sizes[layer] == size)
+        host.extend(sorted(candidates, key=lambda layer: (scores[layer], layer))[:quota])
+    host.sort()
+    resident = sorted(set(sizes).difference(host))
+    pattern = "blk[.](" + "|".join(map(str, host)) + ")[.]ffn_(gate|up|down|gate_up)_exps[.]"
+    return {"model": model, "decode_evaluations": decode_evals, "slots_per_layer": slots,
+            "host_layers": host, "resident_layers": resident, "override_tensor": pattern + "=CPU",
+            "baseline_shadow_miss_bytes": sum(scores[layer] for layer in baseline),
+            "selected_shadow_miss_bytes": sum(scores[layer] for layer in host)}
+
+
+def placement_main(argv):
+    parser = argparse.ArgumentParser(description="Plan whole-expert offload from a complete all-layer trace.")
+    parser.add_argument("trace", type=Path)
+    parser.add_argument("--layers", type=int, required=True)
+    parser.add_argument("--host-layers", type=int, required=True)
+    parser.add_argument("--experts-per-layer", type=int, required=True)
+    parser.add_argument("--bank-mib", type=int, required=True, help="Usable GPU expert bank in MiB")
+    args = parser.parse_args(argv)
+    try:
+        report = plan_placement(args.trace, args.layers, args.host_layers, args.experts_per_layer, args.bank_mib * 1024**2)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Placement planning failed: {error}\n")
+    print(json.dumps(report, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
@@ -392,4 +482,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["placement"]:
+        placement_main(sys.argv[2:])
+    else:
+        main()

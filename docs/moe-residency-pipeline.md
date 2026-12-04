@@ -166,3 +166,28 @@ Explicit `draft-mtp` and `draft-eagle3` selections preserve that configured path
 add missing MTP weights. GPU-exclusive streaming of a target plus an external
 draft still requires joint memory planning and sidecar validation; patch 006
 does not claim that combination has passed the Flash tests.
+
+### Choose persistent GPU layers from a routing trace
+
+Capture a representative workload with every MoE layer routed through the
+whole-expert cache. Close the recorder cleanly. Use a single model with uniform
+expert counts and contiguous MoE layer IDs starting at zero. The planner
+requires a complete trace containing every layer during decode. Set the bank
+size to the usable **GPU expert cache** reported by the production configuration.
+
+```sh
+python scripts/gpu-first/replay-expert-cache.py placement training.jsonl \
+  --layers 40 --host-layers 32 --experts-per-layer 256 --bank-mib 7141
+```
+
+The planner ranks layers by single-token miss bytes in an equal-share SLRU
+simulation. It keeps the host layer count within each expert bundle size class
+and puts the most expensive layers of each class permanently on the GPU.
+The byte counts are estimates for the simulated caches. A real shared bank
+can lend space across layers. Compare both placements on separate prompts.
+
+For standard GGUF expert tensor names, append the returned `override_tensor`
+to existing tensor overrides and set `--n-cpu-moe 0` to disable prefix selection.
+The CPU override controls weight residency; the GPU-first runner still executes
+the routed products on the GPU. Verify the loaded expert-layer count in the
+runner log. Recalibrate when changing model, quantization or memory budget.
