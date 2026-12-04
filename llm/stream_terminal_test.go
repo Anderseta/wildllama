@@ -29,8 +29,18 @@ import (
 // a clean but incomplete HTTP response.
 func terminalTestRunner(t testing.TB, stream string, callback func()) (*llamaServerRunner, *atomic.Int32, string) {
 	t.Helper()
-	var requests atomic.Int32
 	body := []byte(stream)
+	return terminalTestRunnerHTTP(t, func(w http.ResponseWriter, _ int32) {
+		w.Write(body)
+		if callback != nil {
+			callback()
+		}
+	})
+}
+
+func terminalTestRunnerHTTP(t testing.TB, writeStream func(http.ResponseWriter, int32)) (*llamaServerRunner, *atomic.Int32, string) {
+	t.Helper()
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
 			fmt.Fprint(w, `{"status":"ok"}`)
@@ -41,12 +51,8 @@ func terminalTestRunner(t testing.TB, stream string, callback func()) (*llamaSer
 			http.NotFound(w, r)
 			return
 		}
-		requests.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.Write(body)
-		if callback != nil {
-			callback()
-		}
+		writeStream(w, requests.Add(1))
 	}))
 	t.Cleanup(server.Close)
 	u, err := url.Parse(server.URL)
@@ -67,6 +73,50 @@ func terminalTestRunner(t testing.TB, stream string, callback func()) (*llamaSer
 		splitDirs: []string{sentinel},
 	}
 	return runner, &requests, sentinel
+}
+
+func TestTruncatedStreamKeepsRunnerUsable(t *testing.T) {
+	for _, tc := range []struct{ kind, partial, terminal string }{
+		{"completion", `{"content":"partial"}`, `{"stop":true}`},
+		{"chat", `{"choices":[{"delta":{"content":"partial"}}]}`, `{"choices":[{"finish_reason":"stop"}]}`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			runner, requests, sentinel := terminalTestRunnerHTTP(t, func(w http.ResponseWriter, n int32) {
+				if n == 1 {
+					w.Header().Set("Content-Length", "1024")
+					fmt.Fprintf(w, "data: %s\n\n", tc.partial)
+					return
+				}
+				fmt.Fprintf(w, "data: %s\n\n", tc.terminal)
+			})
+			generate := func() (string, bool, error) {
+				var content strings.Builder
+				var done bool
+				var err error
+				if tc.kind == "completion" {
+					err = runner.Completion(t.Context(), CompletionRequest{Prompt: "hi"}, func(r CompletionResponse) {
+						content.WriteString(r.Content)
+						done = r.Done
+					})
+				} else {
+					err = runner.Chat(t.Context(), ChatRequest{}, func(r ChatResponse) {
+						content.WriteString(r.Message.Content)
+						done = r.Done
+					})
+				}
+				return content.String(), done, err
+			}
+			if content, done, err := generate(); content != "partial" || done || err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+				t.Fatalf("truncated response = (%q, %t, %v)", content, done, err)
+			}
+			if _, err := os.Stat(sentinel); err != nil {
+				t.Fatalf("truncated response tore down shared runner resources: %v", err)
+			}
+			if _, done, err := generate(); !done || err != nil || requests.Load() != 2 {
+				t.Fatalf("subsequent request: done=%t err=%v requests=%d", done, err, requests.Load())
+			}
+		})
+	}
 }
 
 func TestNativeStreamEventsAreIndependent(t *testing.T) {

@@ -1434,21 +1434,23 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	return deviceIDs, nil
 }
 
-func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, error) {
+func (s *llamaServerRunner) retryWithMMProjCPUOffload(ctx context.Context, loadErr error, restart func() error) (bool, error) {
 	if !s.shouldRetryMMProjCPUOffload(loadErr) {
 		return false, nil
 	}
 
 	slog.Warn("llama-server startup failed with projector GPU offload; retrying with projector CPU offload", "model", s.modelPath, "error", loadErr)
 	s.mmprojOffloadOOMRetried = true
-	s.launch.forceNoMMProjOffload = true
 
 	if err := s.stopProcess(); err != nil {
 		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error stopping failed process: %v", loadErr, err)
 	}
 	s.resetLoadAccounting()
-
-	if err := s.startProcess(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("projector CPU offload startup retry cancelled before restart: %w", err)
+	}
+	s.launch.forceNoMMProjOffload = true
+	if err := restart(); err != nil {
 		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error starting retry: %v", loadErr, err)
 	}
 	return true, nil
@@ -2287,36 +2289,28 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return nil
 	}
 
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := llamaServerStreamLimitError("response", err); err != nil {
-			return err
-		}
-		if strings.Contains(err.Error(), "unexpected EOF") || strings.Contains(err.Error(), "forcibly closed") {
-			s.Close()
-			msg := s.lastErrMsg()
-			if msg == "" {
-				msg = err.Error()
-			}
-			return fmt.Errorf("an error was encountered while running the model: %s", msg)
-		}
-		return fmt.Errorf("error reading llama-server response: %v", err)
-	}
+	return s.incompleteStreamError(ctx, "completion", scanner.Err(), memoryVersion)
+}
 
+// One interrupted HTTP response does not establish that the shared process
+// exited. Leave its other slots and model files for the scheduler to manage.
+func (s *llamaServerRunner) incompleteStreamError(ctx context.Context, kind string, readErr error, memoryVersion uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.runtimeStreamError("llama-server completion stream ended without a completion marker", memoryVersion, http.StatusInternalServerError)
-}
-
-func llamaServerStreamLimitError(label string, err error) error {
-	if !strings.Contains(err.Error(), "token too long") {
-		return nil
+	message := "llama-server " + kind + " stream ended without a completion marker"
+	if readErr != nil {
+		if strings.Contains(readErr.Error(), "token too long") {
+			return fmt.Errorf("llama-server %s stream event exceeded %d MB limit", kind, llamaServerStreamMaxBufferSize/(1000*1000))
+		}
+		message += ": " + readErr.Error()
 	}
-
-	return fmt.Errorf("llama-server %s stream event exceeded %d MB limit", label, llamaServerStreamMaxBufferSize/(1000*1000))
+	if s.HasExited() {
+		if detail := s.lastErrMsg(); detail != "" {
+			message += ": " + detail
+		}
+	}
+	return s.runtimeStreamError(message, memoryVersion, http.StatusInternalServerError)
 }
 
 func (s *llamaServerRunner) statusErrorMessage(body []byte) string {
@@ -2656,7 +2650,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 				evt = line
 			}
 			if bytes.Equal(evt, []byte("[DONE]")) {
-				return errors.New("llama-server chat stream ended without a completion marker")
+				return s.incompleteStreamError(ctx, "chat", nil, memoryVersion)
 			}
 
 			// Native chat normally streams one choice per token. Reuse that slot
@@ -2766,28 +2760,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		return nil
 	}
 
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := llamaServerStreamLimitError("chat response", err); err != nil {
-			return err
-		}
-		if strings.Contains(err.Error(), "unexpected EOF") || strings.Contains(err.Error(), "forcibly closed") {
-			s.Close()
-			msg := s.lastErrMsg()
-			if msg == "" {
-				msg = err.Error()
-			}
-			return fmt.Errorf("an error was encountered while running the model: %s", msg)
-		}
-		return fmt.Errorf("error reading llama-server chat response: %v", err)
-	}
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return s.runtimeStreamError("llama-server chat stream ended without a completion marker", memoryVersion, http.StatusInternalServerError)
+	return s.incompleteStreamError(ctx, "chat", scanner.Err(), memoryVersion)
 }
 
 type llamaServerToolCallAccumulator struct {

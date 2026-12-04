@@ -235,3 +235,36 @@ func TestCUDAEagerRetryCancellationAfterReap(t *testing.T) {
 		t.Fatalf("cancel after reap restarted/changed env: retried=%v starts=%d err=%v", retried, starts, err)
 	}
 }
+
+func TestProjectorRetryCancellationAfterReap(t *testing.T) {
+	for _, cancelOnExit := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cancel=%t", cancelOnExit), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := cudaRetryTestRunner()
+			s.launch.projectors = []string{"projector.gguf"}
+			s.launch.modelArch, s.launch.modelLayers, s.launch.mmprojMemory = "qwen3vl", 33, 1<<20
+			s.launch.gpus[0].FreeMemory = 24 << 30
+			cudaRetryFakeChild(t, s, func() {
+				if cancelOnExit {
+					cancel()
+				}
+			})
+			starts, waits := 0, 0
+			err := s.waitUntilRunningWithStartupRetries(ctx, func(context.Context) error {
+				waits++
+				if waits == 1 {
+					return errors.New("out of memory")
+				}
+				return nil
+			}, func() error { starts++; return nil })
+			if cancelOnExit {
+				if !errors.Is(err, context.Canceled) || starts != 0 || waits != 1 || s.launch.forceNoMMProjOffload {
+					t.Fatalf("cancelled projector retry: starts=%d waits=%d err=%v", starts, waits, err)
+				}
+			} else if err != nil || starts != 1 || waits != 2 || !s.launch.forceNoMMProjOffload {
+				t.Fatalf("healthy projector retry: starts=%d waits=%d err=%v", starts, waits, err)
+			}
+		})
+	}
+}

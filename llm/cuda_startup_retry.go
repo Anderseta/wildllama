@@ -101,7 +101,7 @@ func (s *llamaServerRunner) waitUntilRunningWithStartupRetries(ctx context.Conte
 		}
 		// Preserve the pre-existing projector-OOM workaround. Each workaround
 		// has its own once flag, so startup attempts remain bounded.
-		retried, retryErr = s.retryWithMMProjCPUOffload(err)
+		retried, retryErr = s.retryWithMMProjCPUOffload(ctx, err, restart)
 		if retryErr != nil {
 			return retryErr
 		}
