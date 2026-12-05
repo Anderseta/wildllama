@@ -64,9 +64,8 @@ func (v *imageService) prepareReferenceHistory(ctx context.Context, db *sql.DB) 
 }
 
 func (v *imageService) selectableReference(id string) (imageAsset, bool) {
-	a, ok := v.assets[id]
-	_, pending := v.assetDeletions[id]
-	return a.imageAsset, ok && !pending && !a.DeletionCompleted && !v.deletedSessions[a.SessionID] && !v.deletedRequests[a.RequestID] && (!a.Input || a.SessionID == "" && a.RequestID == "")
+	a, visible := v.visibleImageAssetLocked(id)
+	return a.imageAsset, visible && (!a.Input || a.SessionID == "" && a.RequestID == "")
 }
 
 func (s *Server) imageReferencesHandler(c *gin.Context) {

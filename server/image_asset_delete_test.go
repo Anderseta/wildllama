@@ -49,6 +49,8 @@ func TestImageAssetDeletePreservesBatchSiblingAndSharedInput(t *testing.T) {
 	a := deletionFixture(t, v, "batch", "image.png", false)
 	b := deletionFixture(t, v, "batch", "image-2.png", false)
 	ref := deletionFixture(t, v, "shared", "image.png", true)
+	a.RequestID, b.RequestID = "batch-request", "batch-request"
+	b.Generation = &imageGenerationMetadata{Prompt: "keep this prompt"}
 	a.ReferenceAssetIDs = []string{ref.AssetID}
 	v.assets[a.AssetID] = a
 	v.assets[b.AssetID] = b
@@ -59,6 +61,23 @@ func TestImageAssetDeletePreservesBatchSiblingAndSharedInput(t *testing.T) {
 	require.FileExists(t, ref.Path)
 	require.Equal(t, b.AssetID, v.jobs[0].Result.AssetID)
 	require.Len(t, v.jobs[0].Results, 1)
+	// A generation retry stays fenced, but the other output can still be read
+	// and exported independently.
+	require.Error(t, v.checkImageSessionLocked(b.SessionID, b.RequestID))
+	response := imageTestHTTP(r, "GET", "/api/images/assets/"+b.AssetID+"/metadata?session_id=chat-a", nil, "")
+	require.Equal(t, 200, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), b.Generation.Prompt)
+	require.Equal(t, 404, imageTestHTTP(r, "GET", "/api/images/assets/"+a.AssetID+"/metadata", nil, "").Code)
+	require.Equal(t, 404, imageTestHTTP(r, "GET", "/api/images/assets/"+b.AssetID+"/metadata?session_id=chat-b", nil, "").Code)
+	response = imageTestHTTP(r, "GET", "/api/images/jobs/batch/outputs", nil, "")
+	require.Equal(t, 200, response.Code, response.Body.String())
+	var outputs struct{ Images []imageAsset }
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &outputs))
+	require.Len(t, outputs.Images, 1)
+	require.Equal(t, b.AssetID, outputs.Images[0].AssetID)
+	_, selectable := v.selectableReference(b.AssetID)
+	require.True(t, selectable)
+
 	require.Equal(t, 200, imageTestHTTP(r, "DELETE", "/api/images/assets/"+b.AssetID, nil, "").Code)
 	require.NoDirExists(t, filepath.Dir(b.Path))
 	require.NoDirExists(t, filepath.Dir(ref.Path))

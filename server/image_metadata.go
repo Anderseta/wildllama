@@ -62,10 +62,9 @@ func (v *imageService) backfillImageMetadata() error {
 func (s *Server) imageAssetMetadataHandler(c *gin.Context) {
 	v := s.imageService()
 	v.mu.Lock()
-	asset, ok := v.assets[c.Param("id")+"/"+c.Param("filename")]
-	deleted := v.deletedSessions[asset.SessionID] || v.deletedRequests[asset.RequestID]
+	asset, visible := v.visibleGalleryAssetLocked(c.Param("id") + "/" + c.Param("filename"))
 	v.mu.Unlock()
-	if !ok || deleted || asset.DeletionCompleted || asset.Input || (c.Query("session_id") != "" && c.Query("session_id") != asset.SessionID) {
+	if session := c.Query("session_id"); !visible || (session != "" && session != asset.SessionID) {
 		c.JSON(404, gin.H{"error": "image metadata not found"})
 		return
 	}

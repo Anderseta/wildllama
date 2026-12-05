@@ -92,10 +92,17 @@ func (v *imageService) prepareImageGalleryLocked(db *sql.DB) error {
 	return nil
 }
 
-func (v *imageService) visibleGalleryAssetLocked(id string) (imageAssetRecord, bool) {
+func (v *imageService) visibleImageAssetLocked(id string) (imageAssetRecord, bool) {
 	asset, ok := v.assets[id]
 	_, deleted := v.assetDeletions[id]
-	return asset, ok && !asset.Input && !asset.DeletionCompleted && !deleted && !v.deletedSessions[asset.SessionID]
+	// The request tombstone prevents replay. Saved siblings of a deleted
+	// output share that request ID and retain their individual visibility.
+	return asset, ok && !asset.DeletionCompleted && !deleted && !v.deletedSessions[asset.SessionID]
+}
+
+func (v *imageService) visibleGalleryAssetLocked(id string) (imageAssetRecord, bool) {
+	asset, visible := v.visibleImageAssetLocked(id)
+	return asset, visible && !asset.Input
 }
 
 // Resolve saved outputs by their indexed asset-ID prefix. This works after
@@ -145,7 +152,7 @@ func (v *imageService) imageBatchOutputsLocked(ctx context.Context, id string) (
 		if err := rows.Scan(&assetID); err != nil {
 			return nil, err
 		}
-		if asset, ok := v.visibleGalleryAssetLocked(assetID); ok && asset.JobID == id && !v.deletedRequests[asset.RequestID] {
+		if asset, ok := v.visibleGalleryAssetLocked(assetID); ok && asset.JobID == id {
 			outputs = append(outputs, asset.imageAsset)
 		}
 	}
