@@ -53,6 +53,11 @@ func TemplateControls(source string) *model.Thinking {
 		strings.Contains(source, "<|message_system|><|content_text|>Thinking effort level:") {
 		return &model.Thinking{Values: []any{"none", "minimal", "low", "medium", "high", "xhigh", "max"}, Default: "high"}
 	}
+	if hasEffort {
+		if qwen4 := qwen4EffortControls(source); qwen4 != nil {
+			return qwen4
+		}
+	}
 	toggle := false
 	for statement := range jinjaStatements(source) {
 		if !strings.Contains(statement, "enable_thinking") {
@@ -80,6 +85,39 @@ func TemplateControls(source string) *model.Thinking {
 		return &model.Thinking{Values: []any{false, true}, Default: true}
 	}
 	return nil
+}
+
+// Qwen4 uses a nullable input and resolves it separately for each value of
+// enable_thinking. Match the published contract instead of guessing from the model name.
+func qwen4EffortControls(source string) *model.Thinking {
+	if !strings.Contains(source, "'Reasoning effort is set to ' + effort") {
+		return nil
+	}
+	var toggle, input, guard, enabled, disabled int
+	for code := range jinjaStatements(source) {
+		switch code {
+		case "set enable_thinking = enable_thinking | default(none)":
+			toggle++
+		case "set reasoning_effort = reasoning_effort | default(none)":
+			input++
+		case "if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off')":
+			guard++
+		case "set effort = reasoning_effort if reasoning_effort is not none else 'high'":
+			enabled++
+		case "set effort = 'off'":
+			disabled++
+		default:
+			if m := jinjaAssignment.FindStringSubmatch(code); m != nil &&
+				(m[1] == "effort" || m[1] == "reasoning_effort" || m[1] == "enable_thinking") {
+				return nil
+			}
+		}
+	}
+	if toggle != 1 || input != 1 || guard != 1 || enabled != 2 || disabled != 1 {
+		return nil
+	}
+	// False sends enable_thinking=false; a named effort would enable thinking.
+	return &model.Thinking{Values: []any{false, "low", "high", "xhigh"}, Default: "high"}
 }
 
 // Yield views into the original template. Whitespace-control markers are

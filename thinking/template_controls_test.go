@@ -43,6 +43,32 @@ func TestInklingEffortControls(t *testing.T) {
 	}
 }
 
+func TestQwen4EffortControls(t *testing.T) {
+	const source = `
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+{{ raise_exception('Unexpected effort') }}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+{%- set effort = 'off' -%}
+{%- endif -%}
+{{ 'Reasoning effort is set to ' + effort }}<think></think>`
+	want := &model.Thinking{Values: []any{false, "low", "high", "xhigh"}, Default: "high"}
+	if got := TemplateControls(source); !reflect.DeepEqual(got, want) {
+		t.Fatalf("controls = %#v, want %#v", got, want)
+	}
+	for _, suffix := range []string{"{% set effort = 'low' %}", "{% set reasoning_effort = none %}", "{% set enable_thinking = true %}"} {
+		if got := TemplateControls(source + suffix); got != nil {
+			t.Fatalf("advertised controls after override %q: %#v", suffix, got)
+		}
+	}
+}
+
 func TestTemplateControlsPublishedQwenTemplates(t *testing.T) {
 	for _, tc := range []struct {
 		file string
