@@ -1,0 +1,192 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -851,7 +851,11 @@
+     ggml_tensor * pooled_new = nullptr;
+     for (int64_t i = 0; i < kpool; ++i) {
+         ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
+-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
++        if (pooled_new) {
++            pooled_new = ggml_add(ctx0, pooled_new, slice);
++        } else {
++            pooled_new = ggml_is_contiguous(slice) ? slice : ggml_cont(ctx0, slice);
++        }
+     }
+     pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+     pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+@@ -1541,9 +1545,8 @@
+     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+ 
+     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
+-    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+-            ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+-            hist, hc_dim, il);
++    auto * current = ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs);
++    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il), current, hist, hc_dim, il);
+ 
+     // Materialize all kernel taps together. Each tap then reads a contiguous channel vector.
+     ggml_tensor * tap_weights = model.layers[il].ple_conv1d;
+@@ -1561,7 +1564,8 @@
+         // tap k reads (kern-1-k)*dilation positions back
+         const int64_t start = hist - (kern - 1 - k) * dil;
+ 
+-        ggml_tensor * shifted = ggml_cont(ctx0,
++        // The last tap reads only this microbatch, already in channel order.
++        ggml_tensor * shifted = k == kern - 1 && current->type == padded->type ? current : ggml_cont(ctx0,
+                 ggml_transpose(ctx0,
+                         ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+                                 padded->nb[1], padded->nb[2],
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -775,10 +775,10 @@
+     };
+ 
+     // Sequences present in this ubatch, pools of absent sequences must fall on the scatter sentinel row.
+-    std::vector<uint8_t> seq_in_ub(LLAMA_MAX_SEQ, 0);
+-    for (uint32_t i = 0; i < n_tokens; ++i) {
+-        for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
+-            seq_in_ub[ubatch->seq_id[i][k]] = 1;
++    std::array<uint8_t, LLAMA_MAX_SEQ> seq_in_ub{};
++    if (n_stream_kv > 1) {
++        for (uint32_t i = 0; i < ubatch->n_seqs_unq; ++i) {
++            seq_in_ub[ubatch->seq_id_unq[i]] = 1;
+         }
+     }
+ 
+@@ -823,7 +823,7 @@
+     }
+ 
+     // pools are laid out per sequence
+-    std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
++    std::array<uint32_t, LLAMA_MAX_SEQ> seq_pool_start;
+     std::vector<llama_pos> pool_end;
+     pool_end.reserve(n_pool);
+ 
+@@ -837,6 +837,11 @@
+         std::fill(npos, npos + 4*n_new_g, 0);
+     }
+ 
++    // With R real rows and P pads there are at least P free entries in
++    // [0, R+P). Record only that prefix; duplicate representatives are fine.
++    const uint64_t n_pad = n_new_g - n_new;
++    const uint64_t prefix = n_pad ? std::min<uint64_t>(uint64_t(kv_size)*n_stream_kv, uint64_t(st.n_pool_real) + n_pad) : 0;
++    std::vector<uint64_t> occupied((prefix + 63)/64);
+     uint32_t i_new = 0;
+     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+         const auto & sq = lay.seqs[s];
+@@ -852,6 +857,9 @@
+             // The pooled key lives in the last member's row.
+             const uint32_t rep = sq.cells[j + kpool - 1].second;
+             pcell[ip] = (int32_t) gcell(sq, rep);
++            if (uint64_t(pcell[ip]) < prefix) {
++                occupied[pcell[ip]/64] |= uint64_t(1) << (pcell[ip]%64);
++            }
+ 
+             for (uint32_t k = 0; k < kpool; ++k) {
+                 pidx[(size_t) ip*kpool + k] = inert ? sentinel : (int32_t) sq.cells[j + k].second;
+@@ -883,15 +891,12 @@
+     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
+     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
+     if (n_new_g > n_new) {
+-        std::vector<int64_t> reps(pcell, pcell + pool_end.size());
+-        std::sort(reps.begin(), reps.end());
+-
+-        int64_t pad_cell = 0;
++        uint64_t pad_cell = 0;
+         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
+-            while (std::binary_search(reps.begin(), reps.end(), pad_cell)) {
++            while (pad_cell < prefix && (occupied[pad_cell/64] & (uint64_t(1) << (pad_cell%64)))) {
+                 ++pad_cell;
+             }
+-            GGML_ASSERT(pad_cell < (int64_t) kv_size*n_stream_kv);
++            GGML_ASSERT(pad_cell < prefix);
+             for (uint32_t k = 0; k < kpool; ++k) {
+                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+             }
+@@ -918,13 +923,14 @@
+             const llama_pos    p = ubatch->pos[i];
+ 
+             T * row = data + (size_t) i*n_pool;
+-            std::fill(row, row + n_pool, drop);
+ 
+             const uint32_t p0 = seq_pool_start[s];
+             const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+             const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                 (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
++            std::fill(row, row + p0, drop);
+             std::fill(row + p0, row + p0 + nv, keep);
++            std::fill(row + p0 + nv, row + n_pool, drop);
+ 
+             // Finite visible pools occupy the first min(nv, n_top) ranked slots.
+             if (gm != nullptr) {
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2775,7 +2775,15 @@
+         //       the n-gram architectures have to reject such batches
+         const llama_seq_id seq_id = ubatch.seq_id[i][0];
+ 
+-        for (uint32_t j = 0; j < n; ++j) {
++        uint32_t first = 0;
++        if (!by_order && i && n > 1 && seq_id == ubatch.seq_id[i - 1][0] &&
++                int64_t(ubatch.pos[i]) == int64_t(ubatch.pos[i - 1]) + 1) {
++            // Adjacent text tokens query overlapping windows in the same immutable
++            // cell index. Reuse those answers, including gaps and position ties.
++            first = n - 1;
++            std::copy_n(res.data() + size_t(i - 1)*n + 1, first, res.data() + size_t(i)*n);
++        }
++        for (uint32_t j = first; j < n; ++j) {
+             const llama_pos d = (llama_pos) (n - j);
+ 
+             llama_pos p;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -109,11 +109,13 @@
+     }
+ 
+     int32_t victim(int32_t il) const {
++        const uint32_t base = uint32_t(il)*uint32_t(n_expert);
+         for (int segment = 0; segment < 2; ++segment) {
+             for (int32_t s = head[segment]; s >= 0; s = next[s]) {
+                 const int32_t key = key_of[s];
+                 // keep every expert selected by this request, including earlier fills
+-                if (key < 0 || key / n_expert != il || seen[key % n_expert] != seen_gen) {
++                const uint32_t expert = uint32_t(key) - base;
++                if (key < 0 || expert >= uint32_t(n_expert) || seen[expert] != seen_gen) {
+                     return s;
+                 }
+             }
+@@ -135,6 +137,22 @@
+         if (++seen_gen == 0) {
+             std::fill(seen.begin(), seen.end(), 0);
+             seen_gen = 1;
++        }
++        // Most warm decode routes need no uploads. Check the short route
++        // before mutating the SLRU. Preserve first-occurrence promotion order.
++        int32_t * slots = slot_map[il];
++        if (n_ids && n_ids <= 32 && std::all_of(ids, ids + n_ids, [&](int32_t e) {
++                return uint32_t(e) < uint32_t(n_expert) && slots[e] >= 0;
++            })) {
++            for (size_t i = 0; i < n_ids; ++i) {
++                const int32_t e = ids[i];
++                if (seen[e] != seen_gen) {
++                    seen[e] = seen_gen;
++                    touch(slots[e]);
++                    ++n_hit;
++                }
++            }
++            return true;
+         }
+         uniq.clear();
+         for (size_t i = 0; i < n_ids; ++i) {
+@@ -149,8 +167,6 @@
+         }
+         // Reserve before changing slot mappings so allocation failure leaves them valid.
+         fills.reserve(uniq.size());
+-
+-        int32_t * slots = slot_map[il];
+ 
+         // promote hits before choosing victims for misses
+         size_t misses = 0;
