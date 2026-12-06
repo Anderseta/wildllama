@@ -71,6 +71,7 @@ type imagePromptItem struct {
 }
 
 type imageJobRequest struct {
+	DesktopLaunchMS  int64                 `json:"wildgoose_launch_ms,omitempty"`
 	Items            []imagePromptItem     `json:"items,omitempty"`
 	RequestID        string                `json:"request_id,omitempty"`
 	SessionID        string                `json:"session_id,omitempty"`
@@ -115,6 +116,7 @@ type imageOutputSampling struct {
 }
 
 type imageAsset struct {
+	DesktopLaunchMS int64                `json:"wildgoose_launch_ms,omitempty"`
 	Sampling        *imageOutputSampling `json:"sampling,omitempty"`
 	AssetID         string               `json:"asset_id"`
 	RequestID       string               `json:"request_id,omitempty"`

@@ -167,6 +167,7 @@ func TestImageBatchSequentialResultsUseOneTextTransition(t *testing.T) {
 	seed := int64(41)
 	job.Request.Count = 3
 	job.Request.Seed = &seed
+	job.Request.DesktopLaunchMS = 1796550000123
 	job, err := service.enqueue(job)
 	require.NoError(t, err)
 	waitImageBatchTerminal(t, service, job)
@@ -180,6 +181,7 @@ func TestImageBatchSequentialResultsUseOneTextTransition(t *testing.T) {
 	require.Len(t, results, 3)
 	require.Equal(t, results[0], first)
 	for i, asset := range results {
+		require.Equal(t, int64(1796550000123), asset.DesktopLaunchMS)
 		require.Equal(t, int64(41+i), asset.Seed)
 		require.Equal(t, i+1, asset.BatchIndex)
 		require.Equal(t, 3, asset.BatchCount)

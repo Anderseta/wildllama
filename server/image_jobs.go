@@ -998,7 +998,14 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "invalid image job request"})
 		return
 	}
-	fingerprint := imageFingerprint(request)
+	if request.DesktopLaunchMS < 0 || request.DesktopLaunchMS > 253402300799999 {
+		c.JSON(400, gin.H{"error": "invalid Wildgoose launch timestamp"})
+		return
+	}
+	// A retry from a different desktop launch is still the same generation.
+	fingerprintRequest := request
+	fingerprintRequest.DesktopLaunchMS = 0
+	fingerprint := imageFingerprint(fingerprintRequest)
 	v.mu.Lock()
 	if err := v.checkImageSessionLocked(request.SessionID, request.RequestID); err != nil {
 		v.mu.Unlock()

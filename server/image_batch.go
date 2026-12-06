@@ -212,7 +212,8 @@ func (v *imageService) registerImageResult(catalog *sql.DB, job *imageJob, resul
 		return errors.New("image runner returned an unexpected output seed")
 	}
 	asset := imageAssetRecord{imageAsset: imageAsset{AssetID: job.ID + "/" + filename, RequestID: job.RequestID, SessionID: job.SessionID, JobID: job.ID, Filename: filename, MIMEType: "image/png", Path: expected,
-		Width: result.Width, Height: result.Height, Seed: result.Seed, DurationSeconds: result.DurationSeconds, GeneratedAtMS: time.Now().UnixMilli(), BatchIndex: index, BatchCount: count, ParentAssetID: job.ParentAssetID}, OutputRoot: job.Config.OutputDir}
+		DesktopLaunchMS: job.Request.DesktopLaunchMS,
+		Width:           result.Width, Height: result.Height, Seed: result.Seed, DurationSeconds: result.DurationSeconds, GeneratedAtMS: time.Now().UnixMilli(), BatchIndex: index, BatchCount: count, ParentAssetID: job.ParentAssetID}, OutputRoot: job.Config.OutputDir}
 	if job.Generation != nil {
 		asset.ReferenceAssetIDs = append([]string(nil), job.Generation.ReferenceAssetIDs...)
 		asset.Generation = imageMetadataFor(job.Generation)
