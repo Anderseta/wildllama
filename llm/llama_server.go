@@ -562,6 +562,17 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	cmd.SysProcAttr = LlamaServerSysProcAttr
 	projectorLifecycleSupported := len(launch.projectors) > 0 && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment)
 	childEnvs := cloneStringMap(launch.extraEnvsForStart(projectorLifecycleSupported))
+	childEnvs["WILDLLAMA_QWEN4_LOOP"] = launch.opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"]
+	if childEnvs["WILDLLAMA_QWEN4_LOOP"] == "t3" {
+		if launch.modelArch != "qwen4exp" || !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_QWEN4_LOOP") {
+			return nil, 0, fmt.Errorf("Looped T3 requires a compatible Qwen4-35B-A3B model and native runner")
+		}
+		adapter := filepath.Join(envconfig.Models(), "mods", "qwen4-loop-t3.gguf")
+		if _, err := os.Stat(adapter); err != nil {
+			return nil, 0, fmt.Errorf("Looped T3 adapter: %w", err)
+		}
+		childEnvs["WILDLLAMA_QWEN4_LOOP_FILE"] = adapter
+	}
 	if launch.modelArch == inkling2Architecture {
 		// CUDA runtime dependencies may be shared; ggml backend plugins must match
 		// the engine that loads them. Empty means native discovery beside the exe.

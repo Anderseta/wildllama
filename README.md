@@ -70,6 +70,14 @@ The GPU-first path tiles expert matrices and prompt windows so the selected work
 
 The optimized paths work with supported original GGUF weights; they do not require a proprietary model conversion or an additional on-disk expert index. Architecture-independent graph hooks do not establish support for every architecture, quantization, adapter, or multimodal projector.
 
+### Optional Qwen4 Looped T3 adapter
+
+The 40-layer Qwen4-35B-A3B backbone can use the published T3 adapter. It reuses layers 12–27 for two additional passes with independent attention and recurrent state. This adds computation per token and increases context memory. The base GGUF stays shared. The standard model is the default.
+
+Download `mlx/default_t3/loop_adapter_mlx.safetensors` from the [Looped Qwen4 release](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B). With Python and NumPy installed, run `python scripts/convert-qwen4-loop.py INPUT OUTPUT` and save the result as `mods/qwen4-loop-t3.gguf` inside the configured model store. The converter checks the published weights before conversion.
+
+In Wildgoose, toggle **Looped Qwen4 · T3** in the model profile. API clients can send `"options": {"runner_env": {"WILDLLAMA_QWEN4_LOOP": "t3"}}`. An empty value selects the standard graph.
+
 ## Getting started
 
 Build **this repository** to get WildLlama. The upstream Ollama installers and `ollama/ollama` container image install Ollama, not the modifications in this fork.

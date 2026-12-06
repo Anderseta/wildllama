@@ -1,0 +1,219 @@
+diff --git a/src/models/models.h b/src/models/models.h
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2646,6 +2646,7 @@
+     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+ 
+     class llm_graph_input_kpool;
++    ggml_context * loop_weights = nullptr; // owned with the ordinary model buffers
+ 
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-model.h"
+ #include "llama-model-ram.h"
++#include "wildllama-qwen4-loop.h"
+ 
+ #include "llama-arch.h"
+ #include "llama-ext.h"
+@@ -2100,6 +2101,37 @@
+         }
+     }
+ 
++    const char * loop_mode = std::getenv("WILDLLAMA_QWEN4_LOOP");
++    if (arch == LLM_ARCH_QWEN4EXP && loop_mode && std::strcmp(loop_mode, "t3") == 0 && hc_head_norm) {
++        if (hparams.n_layer() != 40 || hparams.dsv4_hc_mult != 4 ||
++            n_layer_all + wildllama_loop::extra > LLAMA_MAX_LAYERS) {
++            throw std::runtime_error("Looped T3 requires the Qwen4-35B-A3B text backbone");
++        }
++        std::vector<ggml_backend_buffer_ptr> buffers;
++        auto ctx = wildllama_loop::load(std::getenv("WILDLLAMA_QWEN4_LOOP_FILE"),
++                ggml_backend_dev_buffer_type(dev_layer(wildllama_loop::start)),
++                ml.no_alloc, hparams.n_embd, buffers);
++        static_cast<llama_model_qwen4exp *>(this)->loop_weights = ctx.get();
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
++        const int total = n_layer_all + wildllama_loop::extra;
++        layers.resize(total);
++        pimpl->dev_layer.resize(total);
++        wildllama_loop::expand(layers, n_layer_all);
++        wildllama_loop::expand(pimpl->dev_layer, n_layer_all);
++        wildllama_loop::expand(hparams.n_head_arr, n_layer_all);
++        wildllama_loop::expand(hparams.n_head_kv_arr, n_layer_all);
++        wildllama_loop::expand(hparams.n_ff_arr, n_layer_all);
++        wildllama_loop::expand(hparams.n_ff_exp_arr, n_layer_all);
++        wildllama_loop::expand(hparams.n_expert_used_arr, n_layer_all);
++        wildllama_loop::expand(hparams.is_recr_impl, n_layer_all);
++        wildllama_loop::expand(hparams.is_ple_impl, n_layer_all);
++        wildllama_loop::expand(hparams.is_swa_impl, n_layer_all);
++        wildllama_loop::expand(hparams.dsv4_compress_ratios, n_layer_all);
++        wildllama_loop::expand(hparams.swiglu_clamp_exp, n_layer_all);
++        wildllama_loop::expand(hparams.swiglu_clamp_shexp, n_layer_all);
++        hparams.n_layer_all = total;
++        LLAMA_LOG_INFO("%s: Looped Qwen4 T3: 72 logical layers, 40 shared weight layers\n", __func__);
++    }
+     if (ml.no_alloc) {
+         return true;
+     }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "wildllama-qwen4-loop.h"
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+@@ -492,7 +493,9 @@
+     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+     ggml_build_forward_expand(gf, res_hc);
+ 
++    wildllama_loop::recurrence loop{ctx0, static_cast<const llama_model_qwen4exp &>(model).loop_weights};
+     for (int il = 0; il < n_layer; ++il) {
++        if (loop.weights) res_hc = loop.before(il, res_hc);
+         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1492,7 +1492,7 @@
+ #else
+                    "",
+ #endif
+-                   R"json("WILDLLAMA_FP8_KV","WILDLLAMA_GRAPH_VARIANTS_MIB","WILDLLAMA_DRY_BACKEND","WILDLLAMA_DECODE_OVERLAP","WILDLLAMA_MTP_DEVICE_STATE","WILDLLAMA_MTP_DEVICE_STATE_MIB","GGML_CUDA_DENSE_OPT","WILDLLAMA_KV_CACHE_PAGING","WILDLLAMA_VERIFY_DEVICE_MIB","WILDLLAMA_PREFIX_DISK_PAGE_CACHE_MIB","WILDLLAMA_PAGED_ATTENTION","WILDLLAMA_COMPUTE_GROWTH","WILDLLAMA_COMPACT_ATTN_MASK","WILDLLAMA_CUDA_POOL_TRIM","WILDLLAMA_PAGED_DRAFT","WILDLLAMA_MMPROJ_ON_DEMAND","WILDLLAMA_PREFIX_RAM_ADAPTIVE","WILDLLAMA_GDN_COMPACT_ROLLBACK","WILDLLAMA_MTP_SELECTIVE_CATCHUP","WILDLLAMA_GPU_THINKING_SAMPLE","WILDLLAMA_CUDA_IQ3_COLUMN_REUSE","WILDLLAMA_MTP_BLOCK_VERIFY","WILDLLAMA_MTP_BLOCK_PREVIEW","WILDLLAMA_CUDA_Q4_HEAD_SINGLE","WILDLLAMA_MTP_PROPOSAL_TUNE","WILDLLAMA_MTP_DYNAMIC_VOCAB","WILDLLAMA_MTP_GPU_DISTRIBUTION","WILDLLAMA_GDN_COMPACT_EXTENDED","WILDLLAMA_CUDA_IQ3_FAST_SIGN","WILDLLAMA_MTP_GPU_VERIFY","WILDLLAMA_MTP_PACKED_HEAD","WILDLLAMA_GDN_REUSE_REPLAY","WILDLLAMA_NGRAM_FEEDBACK","WILDLLAMA_CUDA_TOKEN_REUSE","WILDLLAMA_CUDA_L2_REUSE","WILDLLAMA_IMAGE_HANDOFF_MIB","WILDLLAMA_EXACT_GPU_TOP_K","WILDLLAMA_MTP_EDIT_LOOKUP","WILDLLAMA_MTP_REUSE_TARGET_FENCE","WILDLLAMA_MTP_RESPONSE_LOOKUP","WILDLLAMA_MTP_AUTO_STRATEGY","WILDLLAMA_MTP_EARLY_STOP","WILDLLAMA_SINGLE_PREFILL_TUNE","WILDLLAMA_CHECKPOINT_DIRECT_READ"]})json");
++                   R"json("WILDLLAMA_QWEN4_LOOP","WILDLLAMA_FP8_KV","WILDLLAMA_GRAPH_VARIANTS_MIB","WILDLLAMA_DRY_BACKEND","WILDLLAMA_DECODE_OVERLAP","WILDLLAMA_MTP_DEVICE_STATE","WILDLLAMA_MTP_DEVICE_STATE_MIB","GGML_CUDA_DENSE_OPT","WILDLLAMA_KV_CACHE_PAGING","WILDLLAMA_VERIFY_DEVICE_MIB","WILDLLAMA_PREFIX_DISK_PAGE_CACHE_MIB","WILDLLAMA_PAGED_ATTENTION","WILDLLAMA_COMPUTE_GROWTH","WILDLLAMA_COMPACT_ATTN_MASK","WILDLLAMA_CUDA_POOL_TRIM","WILDLLAMA_PAGED_DRAFT","WILDLLAMA_MMPROJ_ON_DEMAND","WILDLLAMA_PREFIX_RAM_ADAPTIVE","WILDLLAMA_GDN_COMPACT_ROLLBACK","WILDLLAMA_MTP_SELECTIVE_CATCHUP","WILDLLAMA_GPU_THINKING_SAMPLE","WILDLLAMA_CUDA_IQ3_COLUMN_REUSE","WILDLLAMA_MTP_BLOCK_VERIFY","WILDLLAMA_MTP_BLOCK_PREVIEW","WILDLLAMA_CUDA_Q4_HEAD_SINGLE","WILDLLAMA_MTP_PROPOSAL_TUNE","WILDLLAMA_MTP_DYNAMIC_VOCAB","WILDLLAMA_MTP_GPU_DISTRIBUTION","WILDLLAMA_GDN_COMPACT_EXTENDED","WILDLLAMA_CUDA_IQ3_FAST_SIGN","WILDLLAMA_MTP_GPU_VERIFY","WILDLLAMA_MTP_PACKED_HEAD","WILDLLAMA_GDN_REUSE_REPLAY","WILDLLAMA_NGRAM_FEEDBACK","WILDLLAMA_CUDA_TOKEN_REUSE","WILDLLAMA_CUDA_L2_REUSE","WILDLLAMA_IMAGE_HANDOFF_MIB","WILDLLAMA_EXACT_GPU_TOP_K","WILDLLAMA_MTP_EDIT_LOOKUP","WILDLLAMA_MTP_REUSE_TARGET_FENCE","WILDLLAMA_MTP_RESPONSE_LOOKUP","WILDLLAMA_MTP_AUTO_STRATEGY","WILDLLAMA_MTP_EARLY_STOP","WILDLLAMA_SINGLE_PREFILL_TUNE","WILDLLAMA_CHECKPOINT_DIRECT_READ"]})json");
+             exit(0);
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,4 +1,6 @@
+ #include "llama-moe-cache.h"
++#include "models/models.h"
++#include "wildllama-qwen4-loop.h"
+ #include "llama-ext.h"
+ #include "llama-runtime-activity.h"
+ #include "llama-moe-runtime.h"
+@@ -209,6 +211,10 @@
+ 
+ }
+ 
++static bool looped_t3(const llama_model & model) {
++    return model.arch == LLM_ARCH_QWEN4EXP && static_cast<const llama_model_qwen4exp &>(model).loop_weights;
++}
++
+ size_t llama_model_cacheable_expert_bytes(const llama_model * model) {
+     if (model->n_devices() != 1 || model->hparams.n_expert == 0 ||
+         model->gpu_exclusive() || model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+@@ -220,6 +226,7 @@
+     }
+     size_t total = 0;
+     for (size_t il = 0; il < model->layers.size(); ++il) {
++        if (looped_t3(*model) && il >= wildllama_loop::end && il < wildllama_loop::end + wildllama_loop::extra) continue;
+         if (model->dev_layer(il) != dev) { continue; }
+         const auto experts = llama_moe_cache_layer_experts(model->layers[il]);
+         if (!std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) { continue; }
+@@ -383,6 +390,8 @@
+             throw std::runtime_error("MoE cache requires a MoE model");
+         }
+ 
++        const bool looped = looped_t3(model);
++        std::vector<std::pair<int, int>> repeated;
+         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+         for (size_t il = 0; il < model.layers.size(); ++il) {
+             auto experts = llama_moe_cache_layer_experts(model.layers[il]);
+@@ -391,6 +400,10 @@
+             }
+             const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == model.dev_layer(il); });
+             if (it_dev == devices.end()) {
++                continue;
++            }
++            if (looped && il >= wildllama_loop::end && il < wildllama_loop::end + wildllama_loop::extra) {
++                repeated.emplace_back(int(il), wildllama_loop::physical(int(il)));
+                 continue;
+             }
+             const int32_t id = (int32_t) (it_dev - devices.begin());
+@@ -454,7 +467,7 @@
+ 
+         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
+         std::vector<size_t> n_tensors(devices.size(), 0);
+-        size_t n_tensors_host = 0;
++        size_t n_tensors_host = repeated.size();
+         const char * prefill = std::getenv("WILDLLAMA_MOE_PREFILL_CACHE");
+         const bool try_prefill = (!prefill || !*prefill || std::strcmp(prefill, "1") == 0) && model.has_managed_host_weights();
+         for (group & g : groups) {
+@@ -476,7 +489,7 @@
+             // weights for decode. Smaller banks churn during prefill. Limit the span
+             // scanned by CUDA's per-expert indexer also in the allocation-only fit.
+             if (try_prefill && g.n_slots >= n_expert && g.n_slots <= 4096 &&
+-                    int64_t(g.n_slots)*2 >= group_slots && alloc_size(g, g.n_slots) >= (256u << 20)) {
++                    (looped || int64_t(g.n_slots)*2 >= group_slots) && alloc_size(g, g.n_slots) >= (256u << 20)) {
+                 const auto dev = ggml_backend_get_device(d.backend);
+                 g.prompt_cache = std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0 &&
+                     std::all_of(g.ref.begin(), g.ref.end(), [](const ggml_tensor * t) {
+@@ -550,6 +563,18 @@
+             devices[g.id].buf_size += alloc_size(g, g.n_slots);
+         }
+ 
++        // Each graph visit needs its own scheduler copy edge. All visits of
++        // one physical layer use the same device bank, LRU and host slot map.
++        for (auto [il, owner] : repeated) {
++            const auto & source = layers[owner];
++            if (!source.slot_map) continue;
++            layers[il].ig = source.ig;
++            auto * map = ggml_dup_tensor(ctx_host.get(), source.slot_map);
++            ggml_format_name(map, "moe_cache.loop_map-%d", il);
++            layers[il].slot_map = map;
++            layer_of[map] = owner;
++            buf_host_size += GGML_PAD(ggml_nbytes(map), alignment_host);
++        }
+         if (model.hparams.no_alloc) {
+             // only used to measure the memory use, see llama_context::memory_breakdown
+             for (device & d : devices) {
+@@ -1122,7 +1147,7 @@
+         st.bytes  += bytes;
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
+-        ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
++        ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(src));
+         guard.complete = true;
+ 
+         return true;
+diff --git a/common/fit.cpp b/common/fit.cpp
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -428,6 +428,30 @@
+                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
+                 try_bank(dmds_full, cacheable_experts);
+                 return;
++            }
++            // Independent loop states consume more context memory. Try a smaller
++            // expert bank before moving computation off the GPU. Measure the graph
++            // with the draft/projector and never exceed the specified bank budget.
++            const char * loop = std::getenv("WILDLLAMA_QWEN4_LOOP");
++            if (loop && std::strcmp(loop, "t3") == 0 && hp_ngl == 72 && mparams->moe_ram_limit && cparams->moe_cache_size > 0) {
++                const int64_t deficit = margins[0] - projected_free_per_device[0];
++                const int64_t bank = int64_t(cparams->moe_cache_size) - deficit - 64*MiB;
++                if (bank >= 256*MiB) {
++                    auto trial = *cparams;
++                    trial.moe_cache_size = size_t(bank / MiB) * MiB;
++                    try {
++                        auto measured = common_get_device_memory_data_impl(path_model, mparams, &trial, devs,
++                                hp_ngl, hp_nct, hp_nex, log_level);
++                        add_extra_memory(measured);
++                        if (int64_t(measured[0].free) - int64_t(measured[0].mb.total()) >= margins[0]) {
++                            cparams->moe_cache_size = trial.moe_cache_size;
++                            LOG_INF("%s: Looped T3 fitted expert bank to %zu MiB, retaining GPU layers\n", __func__, trial.moe_cache_size / MiB);
++                            return;
++                        }
++                    } catch (const std::exception & e) {
++                        LOG_WRN("%s: Looped expert-bank fit: %s\n", __func__, e.what());
++                    }
++                }
+             }
+         } else {
+             bool changes_needed = false;

@@ -921,6 +921,7 @@ type ShowRequest struct {
 
 // ShowResponse is the response returned from [Client.Show].
 type ShowResponse struct {
+	ModelOptions   map[string]any     `json:"model_options,omitempty"`
 	Thinking       *model.Thinking    `json:"thinking,omitempty"`
 	License        string             `json:"license,omitempty"`
 	Modelfile      string             `json:"modelfile,omitempty"`

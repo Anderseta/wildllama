@@ -14,6 +14,8 @@ func TestRunnerEnvironmentValidation(t *testing.T) {
 		`{"runner_env":{"LLAMA_ARG_MOE_RAM_LIMIT_MIB":"2097152"}}`,
 		`{"runner_env":{"LLAMA_ARG_MOE_CACHE_MIB":"automatic"}}`,
 		`{"runner_env":{"WILDLLAMA_MOE_FILE_EXPERTS":"preload"}}`,
+		`{"runner_env":{"WILDLLAMA_QWEN4_LOOP":"t4"}}`,
+		`{"runner_env":{"WILDLLAMA_QWEN4_LOOP_FILE":"sidecar.gguf"}}`,
 		`{"runner_env":{"LLAMA_ARG_CPU_MOE":"true\n--model=other"}}`,
 		`{"runner_env":{"LLAMA_ARG_UBATCH":128}}`,
 		`{"num_ubatch":-1}`, `{"num_ubatch":1.5}`,

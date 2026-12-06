@@ -31,6 +31,8 @@ func ParseRunnerEnvironment(value any) (map[string]string, error) {
 		}
 		var choices string
 		switch key {
+		case "WILDLLAMA_QWEN4_LOOP":
+			choices = "|t3"
 		case "WILDLLAMA_MOE_FILE_EXPERTS":
 			choices = "|0|1|warm|resident"
 		case "LLAMA_ARG_LOAD_MODE":

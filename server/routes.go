@@ -2030,6 +2030,7 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 		// default we return an empty map.
 		ModelInfo: make(map[string]any),
 	}
+	resp.ModelOptions = m.Options
 	resp.Renderer = resolveRendererName(m)
 	resp.Parser = m.Config.Parser
 	resp.TemplateSource = m.templateSource()
