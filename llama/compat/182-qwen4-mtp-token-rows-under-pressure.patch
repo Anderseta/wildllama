@@ -1,0 +1,188 @@
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -67,5 +67,5 @@
+     void load_device_tensor(ggml_tensor * tensor, uint16_t file, size_t offset);
+     // Caller holds acquire(), as for prepare() and copy().
+-    void read(const ggml_tensor * tensor, size_t offset, void * dst, size_t size);
++    void read(const ggml_tensor * tensor, size_t offset, void * dst, size_t size, bool stream_on_pressure = false);
+     std::unique_lock<std::mutex> acquire();
+     const char * error() const;
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -380,4 +380,7 @@
+ #ifdef _WIN32
+     llama_model_ram_headroom headroom;
++    uint64_t direct_available_physical = 0;
++    uint64_t direct_available_commit = 0;
++    bool reported_staged_rows = false;
+ #endif
+     uint64_t expert_page_misses = 0, engram_page_misses = 0;
+@@ -684,8 +687,11 @@
+ #ifdef _WIN32
+     struct low_headroom : std::runtime_error {
+-        low_headroom() : std::runtime_error("MoE RAM cache: this operation cannot keep its required weights resident within available Windows commit and physical memory") {}
++        low_headroom(uint64_t physical, uint64_t commit, size_t needed, size_t cap)
++            : std::runtime_error(format("MoE RAM cache: Windows memory margin refused weight pages "
++                      "(physical available %.2f MiB, commit available %.2f MiB, required cache %.2f MiB, allowed %.2f MiB)",
++                      physical / 1048576.0, commit / 1048576.0, needed / 1048576.0, cap / 1048576.0)) {}
+     };
+     void reserve_direct_pages(size_t required, size_t pending) {
+-        const size_t cap = headroom.update(limit, resident, page_size, ggml_time_us(), []() -> uint64_t {
++        const size_t cap = headroom.update(limit, resident, page_size, ggml_time_us(), [this]() -> uint64_t {
+             MEMORYSTATUSEX memory = {};
+             memory.dwLength = sizeof(memory);
+@@ -693,9 +699,13 @@
+                 throw std::runtime_error("MoE RAM cache: cannot query available Windows memory");
+             }
+-            return std::min(memory.ullAvailPhys, memory.ullAvailPageFile);
++            direct_available_physical = memory.ullAvailPhys;
++            direct_available_commit = memory.ullAvailPageFile;
++            return std::min(direct_available_physical, direct_available_commit);
+         });
+         // required includes every hit and miss pinned by this operation. Reject a batch
+         // that cannot fit before evicting anything; copies may retry in smaller chunks.
+-        if (required > cap) { throw low_headroom(); }
++        if (required > cap) {
++            throw low_headroom(direct_available_physical, direct_available_commit, required, cap);
++        }
+         while (resident > cap - pending) {
+             evict(resident - (cap - pending));
+@@ -1623,5 +1633,5 @@
+     }
+ }
+-void llama_model_ram_cache::read(const ggml_tensor * src, size_t offset, void * dst, size_t size) {
++void llama_model_ram_cache::read(const ggml_tensor * src, size_t offset, void * dst, size_t size, bool stream_on_pressure) {
+     auto & p = *pimpl;
+     if (checked_add(offset, size) > ggml_nbytes(src)) { throw std::runtime_error("MoE RAM cache: invalid host-copy range"); }
+@@ -1641,8 +1651,25 @@
+         std::vector<impl::page *> needed;
+         p.range(needed, src, offset + done, n);
+-        p.ensure(needed);
+-        const int64_t start = p.clock();
+-        p.copy_out(src,offset+done,static_cast<uint8_t *>(dst)+done,n);
+-        p.elapsed(start, p.host_copy_us);
++        if (!stream_on_pressure) {
++            p.ensure(needed);
++        }
++        auto * out = static_cast<uint8_t *>(dst) + done;
++        if (stream_on_pressure && !p.try_ensure(needed, false)) {
++#ifdef _WIN32
++            if (!p.reported_staged_rows) {
++                LLAMA_LOG_INFO("moe_ram: using existing staging for draft rows under memory pressure "
++                               "(physical available %.2f MiB, commit available %.2f MiB)\n",
++                               p.direct_available_physical / 1048576.0, p.direct_available_commit / 1048576.0);
++                p.reported_staged_rows = true;
++            }
++#endif
++            // The direct I/O staging area was locked at model load. Copy the
++            // requested bytes without committing any new weight pages.
++            std::memcpy(out, p.staged_read(r->file, checked_add(r->offset, at), n), n);
++        } else {
++            const int64_t start = p.clock();
++            p.copy_out(src, offset + done, out, n);
++            p.elapsed(start, p.host_copy_us);
++        }
+         done += n;
+     }
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -28,4 +28,5 @@
+ 
+ class llama_moe_cache;
++class llama_model_ram_cache;
+ 
+ struct llama_memory_context_i;
+@@ -170,4 +171,9 @@
+     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
+     ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch]
++
++    llama_model_ram_cache * token_cache = nullptr;
++    const ggml_tensor * token_weights = nullptr;
++    std::vector<uint8_t> packed_token;
++    std::vector<float> token_rows;
+ 
+     const int64_t n_embd       = 0;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1,3 +1,4 @@
+ #include "llama-graph.h"
++#include "llama-model-ram.h"
+ #include "llama-draft-head.h"
+ #include "../ggml/src/ggml-impl.h"
+@@ -158,5 +159,27 @@
+     const int64_t n_tokens = ubatch->n_tokens;
+ 
+-    if (ubatch->token) {
++    if (ubatch->token && token_weights) {
++        const auto * weight = token_weights;
++        const size_t row_bytes = ggml_row_size(weight->type, n_embd);
++        const auto convert = ggml_get_type_traits(weight->type)->to_float;
++        packed_token.resize(convert ? row_bytes : 0);
++        token_rows.resize(n_tokens*n_embd);
++        {
++            auto lock = token_cache->acquire();
++            for (int64_t i = 0; i < n_tokens; ++i) {
++                const auto id = ubatch->token[i];
++                if (id < 0 || id >= weight->ne[1]) {
++                    throw std::runtime_error("invalid draft token embedding row");
++                }
++                float * row = token_rows.data() + i*n_embd;
++                token_cache->read(weight, size_t(id)*weight->nb[1],
++                        convert ? static_cast<void *>(packed_token.data()) : row, row_bytes, true);
++                if (convert) {
++                    convert(packed_token.data(), row, n_embd);
++                }
++            }
++        }
++        ggml_backend_tensor_set(embd, token_rows.data(), 0, ggml_nbytes(embd));
++    } else if (ubatch->token) {
+         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
+     } else {
+@@ -198,5 +221,9 @@
+     bool res = true;
+ 
+-    res &= (!params.ubatch.token)      || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
++    if (token_weights) {
++        res &= params.ubatch.token && embd && embd->ne[1] == params.ubatch.n_tokens;
++    } else {
++        res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
++    }
+     res &= (!params.ubatch.embd)       || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
+     res &= (!params.ubatch.embd_state) || (h      && h->ne[1]      == params.ubatch.n_tokens);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -4,4 +4,5 @@
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
++#include "llama-model-ram.h"
+ 
+ #include <algorithm>
+@@ -606,9 +607,19 @@
+     ggml_set_name(inp->h, "mtp_h_input");
+ 
+-    ggml_tensor * tok_embd;
++    ggml_tensor * tok_embd = inp->embd;
+     if (ubatch.token) {
+-        tok_embd = build_get_rows(model.tok_embd, inp->tokens);
+-    } else {
+-        tok_embd = inp->embd;
++        auto * weight = model.tok_embd;
++        // Managed CPU token embeddings are already gathered on the host.
++        // Gather into the input here so a cache miss can use the existing
++        // disk staging buffer when Windows declines more locked pages.
++        if (model.ram_cache && model.ram_cache->contains(weight) &&
++                weight->ne[0] == hparams.n_embd_inp() && weight->ne[2] == 1 && weight->ne[3] == 1 &&
++                ggml_is_contiguous(weight) &&
++                (weight->type == GGML_TYPE_F32 || ggml_get_type_traits(weight->type)->to_float)) {
++            inp->token_weights = weight;
++            inp->token_cache = model.ram_cache.get();
++        } else {
++            tok_embd = build_get_rows(weight, inp->tokens);
++        }
+     }
+     cb(tok_embd, "mtp_tok_embd", il);
