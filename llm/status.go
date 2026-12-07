@@ -17,6 +17,7 @@ type StatusWriter struct {
 	activityMu             sync.Mutex
 	activityTail           []byte
 	activityDiscardingLine bool
+	lastCUDAReservation    string // previous CUDA denial, protected by activityMu
 	kvReserveDiagnostic    string // previous complete runner line, protected by activityMu
 	activity               RuntimeActivity
 	activeRuntimeRequests  int

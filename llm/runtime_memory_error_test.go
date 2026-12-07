@@ -52,6 +52,16 @@ func TestKVReserveDenialIncludesOnlyAdjacentMargin(t *testing.T) {
 	}
 }
 
+func TestSpeculativeKVFailureUsesNativeMemoryDiagnostic(t *testing.T) {
+	w := NewStatusWriter(io.Discard)
+	start := w.memoryFailureVersion()
+	_, _ = io.WriteString(w, "ggml_cuda_memory_reservation: GPU 0 allocation denied: request 2.00 MiB\nKV growth: cannot commit 37120 cells within available CUDA memory/quota; logical context remains 57344\n")
+	err := (&llamaServerRunner{status: w}).runtimeStreamError("decode() failed: failed to process speculative batch", start, 500)
+	if !IsOutOfMemory(err) || !strings.Contains(err.Error(), "cannot commit 37120") || !strings.Contains(err.Error(), "2.00 MiB") {
+		t.Fatal(err)
+	}
+}
+
 func TestLlamaServerMemoryErrorFramesAbortChatAndCompletion(t *testing.T) {
 	for _, chat := range []bool{false, true} {
 		t.Run(fmt.Sprint("chat=", chat), func(t *testing.T) {

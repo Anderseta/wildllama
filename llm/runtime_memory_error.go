@@ -35,7 +35,7 @@ func (s *llamaServerRunner) runtimeStreamError(message string, since uint64, sta
 	}
 	detail := s.status.memoryFailureSince(since)
 	lower := strings.ToLower(message)
-	opaque := strings.Contains(lower, "compute error") || strings.Contains(lower, "without a completion marker") || strings.Contains(lower, "unexpectedly stopped")
+	opaque := strings.Contains(lower, "failed to process speculative batch") || strings.Contains(lower, "compute error") || strings.Contains(lower, "without a completion marker") || strings.Contains(lower, "unexpectedly stopped")
 	if IsOutOfMemoryMessage(message) || (detail != "" && opaque) {
 		if detail != "" && !strings.Contains(message, detail) {
 			message += "\n" + detail

@@ -177,6 +177,7 @@ func (w *StatusWriter) observeActivity(b []byte) {
 			}
 		} else {
 			w.kvReserveDiagnostic = ""
+			w.lastCUDAReservation = ""
 		}
 		w.activityTail = w.activityTail[:0]
 		w.activityDiscardingLine = false
@@ -187,14 +188,26 @@ func (w *StatusWriter) observeActivity(b []byte) {
 func (w *StatusWriter) observeActivityLine(line []byte, now int64) {
 	// This path already assembles full lines across pipe writes. Do not lose
 	// an allocation-denied diagnostic split between stdout/stderr chunks.
-	previousReserve := w.kvReserveDiagnostic
+	previousReserve, previousDenial := w.kvReserveDiagnostic, w.lastCUDAReservation
+	w.lastCUDAReservation = ""
 	w.kvReserveDiagnostic = ""
 	if bytes.HasPrefix(line, []byte("KV growth: keeping ")) {
 		w.kvReserveDiagnostic = string(bytes.TrimSpace(line))
+	} else if bytes.HasPrefix(line, []byte("KV growth: cannot commit ")) && bytes.Contains(line, []byte("CUDA memory/quota")) {
+		w.memoryErrorMu.Lock()
+		w.memoryErrorVersion++
+		w.memoryErrorMessage = string(bytes.TrimSpace(line))
+		if previousDenial != "" {
+			w.memoryErrorMessage = previousDenial + "\n" + w.memoryErrorMessage
+		}
+		w.memoryErrorMu.Unlock()
 	} else if !bytes.HasPrefix(line, []byte("wildllama_activity ")) && IsOutOfMemoryMessage(string(line)) {
 		detail := string(bytes.TrimSpace(line))
-		if previousReserve != "" && bytes.HasPrefix(line, []byte("ggml_cuda_memory_reservation:")) && bytes.Contains(line, []byte("allocation denied:")) {
-			detail = previousReserve + "\n" + detail
+		if bytes.HasPrefix(line, []byte("ggml_cuda_memory_reservation:")) && bytes.Contains(line, []byte("allocation denied:")) {
+			if previousReserve != "" {
+				detail = previousReserve + "\n" + detail
+			}
+			w.lastCUDAReservation = detail
 		}
 		w.memoryErrorMu.Lock()
 		w.memoryErrorVersion++

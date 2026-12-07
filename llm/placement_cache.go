@@ -44,7 +44,7 @@ func placementKey(path string, model *gguf.Model, opts api.Options, devices []ml
 	if info, err := os.Stat(path); err == nil {
 		modified = info.ModTime().UnixNano()
 	}
-	encoded, _ := json.Marshal([]any{path, modified, opts.Runner, gpu, parallel, config, environment})
+	encoded, _ := json.Marshal([]any{path, modified, opts.Runner, opts.HostKVRecovery, gpu, parallel, config, environment})
 	return sha256.Sum256(encoded)
 }
 

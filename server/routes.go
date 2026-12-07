@@ -292,11 +292,15 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
+	return s.acquireInferenceRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+}
+
+func (s *Server) acquireInferenceRunner(ctx context.Context, m *Model, opts api.Options, keepAlive *api.Duration, numCtxAuto, numBatchAuto bool, shift *bool) (llm.LlamaServer, *Model, *api.Options, error) {
 	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
-	case err = <-errCh:
+	case err := <-errCh:
 		return nil, nil, nil, err
 	case <-ctx.Done():
 		// Cancelled queued requests can be discarded without a runner or error.
@@ -558,7 +562,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift)
+	leaseCtx, releaseLease := context.WithCancel(c.Request.Context())
+	defer releaseLease()
+	r, m, opts, err := s.scheduleRunnerForModel(leaseCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support generate", req.Model)})
 		return
@@ -567,6 +573,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
+	recovery := s.hostKVRecovery(m, opts, req.KeepAlive, req.Shift, releaseLease)
 	checkpointLoaded := time.Now()
 
 	// load the model
@@ -763,7 +770,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			thinkingClose = thinkingCloseForCompletion(builtinParser, thinkTagParser)
 		}
 
-		if err := r.Completion(ctx, llm.CompletionRequest{
+		if err := recovery.completion(ctx, &r, llm.CompletionRequest{
 			Prompt:          prompt,
 			Media:           media,
 			Format:          req.Format,
@@ -3428,7 +3435,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift)
+	leaseCtx, releaseLease := context.WithCancel(c.Request.Context())
+	defer releaseLease()
+	r, m, opts, err := s.scheduleRunnerForModel(leaseCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support chat", req.Model)})
 		return
@@ -3437,6 +3446,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
+	recovery := s.hostKVRecovery(m, opts, req.KeepAlive, req.Shift, releaseLease)
 	checkpointLoaded := time.Now()
 
 	if len(req.Messages) == 0 {
@@ -3468,7 +3478,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	if chatModeForModel(m) == chatExecutionModeNative {
-		s.handleNativeChat(c, req, m, r, opts, msgs, checkpointStart, checkpointLoaded)
+		s.handleNativeChat(c, req, m, r, opts, msgs, checkpointStart, checkpointLoaded, recovery)
 		return
 	}
 
@@ -3543,7 +3553,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		var parserErr error
 		var generationProgress llm.GenerationProgressEmitter
 
-		err := r.Completion(ctx, llm.CompletionRequest{
+		err := recovery.completion(ctx, &r, llm.CompletionRequest{
 			Prompt:          prompt,
 			Media:           media,
 			Format:          req.Format,
@@ -3695,7 +3705,7 @@ func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, 
 	return nativeReq, submit, err
 }
 
-func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model, r llm.LlamaServer, opts *api.Options, msgs []api.Message, checkpointStart, checkpointLoaded time.Time) {
+func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model, r llm.LlamaServer, opts *api.Options, msgs []api.Message, checkpointStart, checkpointLoaded time.Time, recovery recoverHostKV) {
 	truncate := req.Truncate == nil || *req.Truncate
 	nativeReq, prepared, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
 		CheckpointSession: localCheckpointSession(c, msgs),
@@ -3783,12 +3793,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 
 			sendResponse(streamCtx, ch, res)
 		}
-		var err error
-		if prepared != nil {
-			err = prepared(streamCtx, onResponse)
-		} else {
-			err = r.Chat(streamCtx, nativeReq, onResponse)
-		}
+		err := recovery.chat(streamCtx, r, nativeReq, prepared, onResponse)
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
 			sendResponse(streamCtx, ch, inferenceErrorPayload(err))

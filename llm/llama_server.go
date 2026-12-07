@@ -546,6 +546,9 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	}
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
+	if launch.opts.HostKVRecovery {
+		params = append(params, "--no-kv-offload")
+	}
 
 	// Set up library paths for GPU backend discovery
 	if launch.handoff != nil {

@@ -1874,6 +1874,11 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 	// Don't reload runner if num_gpu=-1 was provided
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
+	// A successful RAM recovery can serve the next turn without first repeating
+	// the GPU failure. A recovery request must still replace a GPU-KV runner.
+	if optsExisting.HostKVRecovery && !optsNew.HostKVRecovery {
+		optsExisting.HostKVRecovery = false
+	}
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
 	if runner.numCtxAuto && req.numCtxAuto {
 		optsNew.NumCtx = optsExisting.NumCtx
