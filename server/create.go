@@ -326,6 +326,9 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				return
 			}
 		}
+		if len(r.Files) > 0 {
+			reportDownloadedThinking(reqCtx, name, fn)
+		}
 		send(api.ProgressResponse{Status: "success"})
 	}()
 

@@ -605,9 +605,25 @@ if(OLLAMA_RUNNER_DIR)
         endif()
     endif()
 else()
+    add_executable(llama-template-probe
+        template-probe.cpp
+        "${llama_cpp_SOURCE_DIR}/common/json.cpp"
+        "${llama_cpp_SOURCE_DIR}/common/unicode.cpp"
+        "${llama_cpp_SOURCE_DIR}/common/jinja/caps.cpp"
+        "${llama_cpp_SOURCE_DIR}/common/jinja/lexer.cpp"
+        "${llama_cpp_SOURCE_DIR}/common/jinja/parser.cpp"
+        "${llama_cpp_SOURCE_DIR}/common/jinja/runtime.cpp"
+        "${llama_cpp_SOURCE_DIR}/common/jinja/string.cpp"
+        "${llama_cpp_SOURCE_DIR}/common/jinja/value.cpp")
+    target_include_directories(llama-template-probe PRIVATE
+        "${llama_cpp_SOURCE_DIR}/common" "${llama_cpp_SOURCE_DIR}/vendor")
+    target_compile_features(llama-template-probe PRIVATE cxx_std_17)
+    target_link_libraries(llama-template-probe PRIVATE ggml-base)
+    add_dependencies(llama-server llama-template-probe)
+
     # CPU/base build — install llama-server, llama-quantize + all shared libs + CPU backend modules
     # RUNTIME covers executables and Windows DLLs; LIBRARY covers .so on Linux
-    install(TARGETS llama-server llama-quantize
+    install(TARGETS llama-server llama-quantize llama-template-probe
         RUNTIME DESTINATION ${_base_dest} COMPONENT llama-server OPTIONAL)
     set(_llama_server_base_libs ggml-base ggml llama mtmd)
     if(TARGET llama-common)

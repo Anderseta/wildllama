@@ -1597,6 +1597,12 @@ func (s *Server) PullHandler(c *gin.Context) {
 	go func() {
 		defer close(ch)
 		fn := func(r api.ProgressResponse) {
+			if r.Status == "success" {
+				reportDownloadedThinking(streamCtx, name, func(progress api.ProgressResponse) {
+					progress.OverallTotal, progress.OverallCompleted = r.OverallTotal, r.OverallCompleted
+					sendResponse(streamCtx, ch, progress)
+				})
+			}
 			sendResponse(streamCtx, ch, r)
 		}
 
@@ -2035,6 +2041,7 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 	resp.Parser = m.Config.Parser
 	resp.TemplateSource = m.templateSource()
 	if !slices.Contains(resp.Capabilities, model.CapabilityDecision) {
+		analyzeNativeThinking(context.Background(), m, nil)
 		resp.Thinking = m.thinkingWithCapabilities(resp.Capabilities)
 	}
 	if slices.Contains(resp.Capabilities, model.CapabilitySpeech) {

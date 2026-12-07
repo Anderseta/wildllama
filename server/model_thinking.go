@@ -93,7 +93,14 @@ func (m *Model) thinkingWithCapabilities(capabilities []model.Capability) *model
 		return thinking
 	}
 	if m.HasChatTemplate && !usesOllamaRenderedChat(m) {
-		return thinking.TemplateControls(m.metadata.String("tokenizer.chat_template"))
+		source := m.metadata.String("tokenizer.chat_template")
+		static := thinking.TemplateControls(source)
+		if !hasNamedThinking(static) && canProbeThinking(source) {
+			if inferred, _ := loadThinkingProbe(thinkingProbePath(source)); inferred.Valid() {
+				return inferred
+			}
+		}
+		return static
 	}
 	if shouldUseGoTemplate(m) {
 		if thinking, ok := legacyThinking[m.templateDigest]; ok {
