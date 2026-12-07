@@ -7,6 +7,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -14,6 +15,10 @@ func TestInferenceMemoryFailureIsExplicitAndNotRetryable(t *testing.T) {
 	got := inferenceErrorPayload(errors.New("out of memory: GPU allocation denied"))
 	if got["status"] != 507 || got["code"] != "out_of_memory" || got["retryable"] != false {
 		t.Fatalf("ambiguous memory error: %+v", got)
+	}
+	got = inferenceErrorPayload(errors.New("out of memory: Compute error.\nKV growth: keeping 0.00 MiB for measured transient allocations and 128.00 MiB of device headroom\nggml_cuda_memory_reservation: GPU 0 allocation denied: request 2.00 MiB"))
+	if got["status"] != 507 || got["retryable"] != false || !strings.Contains(got["error"].(string), "reserva de VRAM") || !strings.Contains(got["error"].(string), "128.00 MiB") {
+		t.Fatalf("KV reservation lost its diagnostic: %+v", got)
 	}
 	got = inferenceErrorPayload(errors.New("model compute failed: Compute error."))
 	if got["status"] != 422 || got["code"] != "model_compute_failed" || got["retryable"] != false {

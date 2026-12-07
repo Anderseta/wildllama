@@ -34,6 +34,24 @@ func TestRuntimeMemoryErrorsAreFramedAndRequestScoped(t *testing.T) {
 	}
 }
 
+func TestKVReserveDenialIncludesOnlyAdjacentMargin(t *testing.T) {
+	const margin = "KV growth: keeping 0.00 MiB for measured transient allocations and 128.00 MiB of device headroom"
+	const denial = "ggml_cuda_memory_reservation: GPU 0 allocation denied: request 2.00 MiB, driver free 128.00 MiB, headroom 64.00 MiB"
+	for _, gap := range []string{"", "ordinary log line\n", strings.Repeat("x", 33000) + "\n"} {
+		status := NewStatusWriter(io.Discard)
+		before := status.memoryFailureVersion()
+		_, _ = io.WriteString(status, margin[:12])
+		_, _ = io.WriteString(status, margin[12:]+"\r\n"+gap+denial+"\r\n")
+		want := denial
+		if gap == "" {
+			want = margin + "\n" + denial
+		}
+		if got := status.memoryFailureSince(before); got != want {
+			t.Fatalf("gap length %d: got %q, want %q", len(gap), got, want)
+		}
+	}
+}
+
 func TestLlamaServerMemoryErrorFramesAbortChatAndCompletion(t *testing.T) {
 	for _, chat := range []bool{false, true} {
 		t.Run(fmt.Sprint("chat=", chat), func(t *testing.T) {

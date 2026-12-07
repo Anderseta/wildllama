@@ -17,6 +17,7 @@ type StatusWriter struct {
 	activityMu             sync.Mutex
 	activityTail           []byte
 	activityDiscardingLine bool
+	kvReserveDiagnostic    string // previous complete runner line, protected by activityMu
 	activity               RuntimeActivity
 	activeRuntimeRequests  int
 	activeRuntimeRequestID string
