@@ -1,6 +1,8 @@
 package thinking
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"iter"
 	"regexp"
 	"slices"
@@ -31,6 +33,17 @@ var (
 func TemplateControls(source string) *model.Thinking {
 	if len(source) > 1<<20 {
 		return nil
+	}
+	// DavidAU's Qwen4 Turbo Brilliance wrapper saves and restores the API
+	// effort around its prompt presets. A user tag may still override it.
+	// Pin the reviewed template instead of trusting its marker or model name:
+	// other wrappers can assign the same variables and ignore the API input.
+	if strings.Contains(source, "set hold_reasoning_effort_DAU = reasoning_effort") {
+		const reviewed = "b07a499bb7903def97ef4a90aedc1f0e7f5f93c8d51422261862ebb4fea96653"
+		digest := sha256.Sum256([]byte(source))
+		if hex.EncodeToString(digest[:]) == reviewed {
+			return qwen4Thinking()
+		}
 	}
 	if strings.Contains(source, "{#") {
 		source = jinjaComment.ReplaceAllString(source, "")
@@ -116,6 +129,10 @@ func qwen4EffortControls(source string) *model.Thinking {
 	if toggle != 1 || input != 1 || guard != 1 || enabled != 2 || disabled != 1 {
 		return nil
 	}
+	return qwen4Thinking()
+}
+
+func qwen4Thinking() *model.Thinking {
 	// False sends enable_thinking=false; a named effort would enable thinking.
 	return &model.Thinking{Values: []any{false, "low", "high", "xhigh"}, Default: "high"}
 }
