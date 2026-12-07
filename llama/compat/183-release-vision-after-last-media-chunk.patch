@@ -1,0 +1,47 @@
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -247,6 +247,9 @@
+     bool empty() const { return tokens.empty(); }
+ 
+     bool has_media() const { return !map_idx_to_media.empty(); }
++    bool has_media_at_or_after(size_t token_index) const {
++        return has_media() && map_idx_to_media.rbegin()->first >= token_index;
++    }
+ 
+     void clear() {
+         map_idx_to_media.clear();
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4190,17 +4190,19 @@
+         }
+ #endif
+ 
+-        // Encoded image embeddings own their data; neither cached chunks nor
+-        // text generation borrow the projector. Release before generation once
+-        // no slot can still need media preprocessing in this prompt.
+-        bool projector_busy = false;
+-        for (const auto & slot : slots) {
+-            if (slot.is_processing() && slot.state != SLOT_STATE_GENERATING && slot.state != SLOT_STATE_DONE_PROMPT) {
+-                projector_busy = true;
+-                break;
+-            }
+-        }
+-        if (!projector_busy) { mtmd_unload_projector(mctx); }
++        // Encoded embeddings own their storage. Long text after the final image
++        // can need the projector's VRAM for KV growth even during prefill.
++        if (mctx) {
++            const bool pending_media = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
++                if (!slot.is_processing() || slot.state == SLOT_STATE_GENERATING || slot.state == SLOT_STATE_DONE_PROMPT) {
++                    return false;
++                }
++                // A newly assigned slot can still have the previous task's cached token count.
++                const size_t cursor = slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() : 0;
++                return slot.audio_stream || (slot.task && slot.task->tokens.has_media_at_or_after(cursor));
++            });
++            if (!pending_media) { mtmd_unload_projector(mctx); }
++        }
+ 
+         // check if all slots are idle
+         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
