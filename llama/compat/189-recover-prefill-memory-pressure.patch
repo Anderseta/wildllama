@@ -1,0 +1,283 @@
+diff --git a/ggml/src/ggml-cuda/kv-growth.cuh b/ggml/src/ggml-cuda/kv-growth.cuh
+--- a/ggml/src/ggml-cuda/kv-growth.cuh
++++ b/ggml/src/ggml-cuda/kv-growth.cuh
+@@ -50,8 +50,11 @@
+         ggml_cuda_set_device(device);
+         const int physical = ggml_cuda_get_physical_device(device);
+         const size_t previous = mappings.size();
+-        const bool mapped = map_missing(first, end, physical);
+-        if (previous == mappings.size()) { return mapped; }
++        if (!map_missing(first, end, physical)) {
++            rollback_growth(previous);
++            return false;
++        }
++        if (previous == mappings.size()) { return true; }
+ 
+         // Other streams may use a committed page as soon as ensure() returns.
+         // Initialize only fresh ranges and wait once before publishing them.
+@@ -65,9 +68,18 @@
+             status = cudaMemsetAsync(reinterpret_cast<void *>(address + begin), fill, end_offset - begin, cudaStreamPerThread);
+         }
+         const cudaError_t sync = cudaStreamSynchronize(cudaStreamPerThread);
+-        if (status == cudaSuccess && sync == cudaSuccess) { return mapped; }
++        if (status == cudaSuccess && sync == cudaSuccess) { return true; }
+ 
+         (void) cudaGetLastError();
++        rollback_growth(previous);
++        return false;
++#else
++        return false;
++#endif
++    }
++
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    void rollback_growth(size_t previous) {
+         while (mappings.size() > previous) {
+             const mapping m = mappings.back();
+             CU_CHECK(cuMemUnmap(address + m.offset, m.size));
+@@ -75,13 +87,8 @@
+             if (!m.host && host_location.enabled && ggml_kv_initial_room != SIZE_MAX) { ggml_kv_initial_room += m.size; }
+             mappings.pop_back();
+         }
+-        return false;
+-#else
+-        return false;
+-#endif
+-    }
+-
+-#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    }
++
+     void release_mapping(const mapping & m) {
+         std::fill(pages.begin() + m.offset/granularity,
+                   pages.begin() + (m.offset + m.size)/granularity, uint8_t(0));
+diff --git a/ggml/src/ggml-cuda/kv-host-tier.cuh b/ggml/src/ggml-cuda/kv-host-tier.cuh
+--- a/ggml/src/ggml-cuda/kv-host-tier.cuh
++++ b/ggml/src/ggml-cuda/kv-host-tier.cuh
+@@ -115,11 +115,20 @@
+     const uint64_t available = ggml_kv_available_ram();
+     constexpr uint64_t reserve = 512ull << 20;
+     if (ggml_kv_host_used > limit || bytes > limit - ggml_kv_host_used ||
+-            available < reserve || bytes > available - reserve) { return false; }
++            available < reserve || bytes > available - reserve) {
++        GGML_LOG_WARN("host spill denied: request %zu bytes, charged %llu, profile limit %llu, available for allocation %llu, reserve %llu bytes\n",
++                bytes, (unsigned long long) ggml_kv_host_used, (unsigned long long) limit,
++                (unsigned long long) available, (unsigned long long) reserve);
++        return false;
++    }
+     CUmemAllocationProp prop = {};
+     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+     prop.location = { CU_MEM_LOCATION_TYPE_HOST_NUMA, location.node };
+-    if (cuMemCreate(&handle, bytes, &prop, 0) != CUDA_SUCCESS) { return false; }
++    const CUresult result = cuMemCreate(&handle, bytes, &prop, 0);
++    if (result != CUDA_SUCCESS) {
++        GGML_LOG_WARN("host spill denied by CUDA: request %zu bytes, driver status %d\n", bytes, (int) result);
++        return false;
++    }
+     ggml_kv_host_used += bytes;
+     return true;
+ }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -29,6 +29,13 @@
+ #include "llama-moe-cache.h"
+ #include "llama-moe-runtime.h"
+ #include "llama-moe-budget.h"
++#include "llama-prefill-room.h"
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
+ #include "llama-ext.h"
+ #include "llama-sampler.h"
+ #include "llama.h"
+@@ -960,9 +967,36 @@
+     }
+     if (!attention) { return true; }
+     const uint32_t previous = cache->get_compute_reservation();
+-    if (!cache->grow_compute_reservation(attention->compute_reservation_required())) { return true; }
+-    LLAMA_LOG_INFO("compute growth: reserving %u -> %u KV rows; logical context remains %u\n",
+-        previous, cache->get_compute_reservation(), cparams.n_ctx);
++    const uint32_t required = attention->compute_reservation_required();
++    const bool grew = cache->grow_compute_reservation(required);
++    bool resize = false;
++#ifdef _WIN32
++    // Windows can run out of commit with physical RAM still free. Repartition
++    // the prompt before submitting kernels or advancing recurrent state.
++    if (required >= 32768 && cparams.n_ubatch > 32 && attention->get_ubatch().n_tokens >= 64 &&
++            cparams.causal_attn && cparams.flash_attn && !cparams.training && !cparams.embeddings &&
++            !llama_model_has_encoder(&model) && cparams.n_seq_max == 1 && model.devices.size() == 1) {
++        MEMORYSTATUSEX memory = {};
++        memory.dwLength = sizeof(memory);
++        if (GlobalMemoryStatusEx(&memory) && std::min(memory.ullAvailPhys, memory.ullAvailPageFile) < (1ull << 30)) {
++            auto device = model.devices.front().dev;
++            size_t free = 0, total = 0;
++            ggml_backend_dev_memory(device, &free, &total);
++            const uint32_t width = total ? llama_prefill_pressure_width(cparams.n_ubatch,
++                    std::max(32u, cparams.n_rs_seq + 1), required, free,
++                    std::min(memory.ullAvailPhys, memory.ullAvailPageFile)) : cparams.n_ubatch;
++            if (width < cparams.n_ubatch) {
++                LLAMA_LOG_WARN("compute growth: low GPU and host headroom; reducing prompt microbatch %u -> %u at %u KV rows\n",
++                        cparams.n_ubatch, width, required);
++                cparams.n_ubatch = width;
++                resize = true;
++            }
++        }
++    }
++#endif
++    if (!grew && !resize) { return true; }
++    if (grew) { LLAMA_LOG_INFO("compute growth: reserving %u -> %u KV rows; logical context remains %u\n",
++        previous, cache->get_compute_reservation(), cparams.n_ctx); }
+     // init_batch has only prepared the slots; neither attention nor recurrent
+     // apply() has run. All retained arenas/captures are synchronized and cleared
+     // by sched_reserve before attempting the larger bounded reservation.
+@@ -3509,6 +3543,12 @@
+ 
+                 memory->seq_rm(s, pos_min[s], -1);
+             }
++
++            const auto * failed_kv = dynamic_cast<const llama_kv_cache_context *>(mctx.get());
++            if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid_context *>(mctx.get())) {
++                failed_kv = hybrid->get_attn();
++            }
++            if (failed_kv && failed_kv->get_status() == LLAMA_MEMORY_STATUS_FAILED_PREPARE) { return -4; }
+ 
+             switch (status) {
+                 case GGML_STATUS_ABORTED:      return  2;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -3798,7 +3798,10 @@
+ 
+     // Commit before changing cells or submitting kernels. A denied expansion
+     // leaves the prior sequence metadata/data intact and returns a normal error.
+-    if (!kv->grow_for(sinfos[i_cur])) { return false; }
++    if (!kv->grow_for(sinfos[i_cur])) {
++        status = LLAMA_MEMORY_STATUS_FAILED_PREPARE;
++        return false;
++    }
+     kv->paged_storage_started = true;
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+     n_kv = kv->get_n_kv(sinfos[i_cur]);
+diff --git a/src/llama-prefill-room.h b/src/llama-prefill-room.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-prefill-room.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++// A long, wide causal prompt has position-by-token mask and staging buffers.
++// Bound the working width only when both the device and host are under pressure.
++inline uint32_t llama_prefill_pressure_width(uint32_t width, uint32_t minimum, uint32_t rows,
++        uint64_t gpu_free, uint64_t host_free) {
++    constexpr uint64_t mib = 1ull << 20;
++    if (rows < 32768 || host_free >= 1024 * mib || width <= minimum) { return width; }
++    const uint64_t gpu_room = gpu_free - std::min(gpu_free, 64 * mib);
++    const uint64_t host_room = host_free - std::min(host_free, 512 * mib);
++    const uint64_t room = gpu_room / 2 + host_room / 2;
++    while (width > minimum && uint64_t(rows) * width * sizeof(float) > room) {
++        width = std::max(minimum, width / 2);
++    }
++    return width;
++}
+diff --git a/tests/test-cuda-kv-growth.cpp b/tests/test-cuda-kv-growth.cpp
+--- a/tests/test-cuda-kv-growth.cpp
++++ b/tests/test-cuda-kv-growth.cpp
+@@ -101,6 +101,13 @@
+             if (!supported || !supported(buft)) { return 77; }
+             require(host != nullptr, "host accounting unavailable");
+             ggml_backend_buffer_ptr storage(api->reserve(buft, 32*mib));
++            if (tier) {
++                require(storage && api->commit(storage.get(), 0, page), "cannot create initial mapping");
++                require(!api->commit(storage.get(), page, 32*mib-page), "oversized mixed commit succeeded");
++                require(api->committed(storage.get()) == page && host(storage.get()) == 0 &&
++                        stats().managed_used_bytes == page && !resident(storage.get(), page, page),
++                        "partial mixed commit retained memory or residency");
++            }
+             require(storage && api->commit(storage.get(), 0, 16*mib), "GPU allocation failed");
+             require(host(storage.get()) == 0 && stats().managed_used_bytes == 16*mib, "premature spill");
+             void * base = ggml_backend_buffer_get_base(storage.get());
+diff --git a/tests/test-prefill-room.cpp b/tests/test-prefill-room.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test-prefill-room.cpp
+@@ -0,0 +1,12 @@
++#include "../src/llama-prefill-room.h"
++#include <cassert>
++
++int main() {
++    constexpr uint64_t mib = 1ull << 20;
++    assert(llama_prefill_pressure_width(512, 32, 109851, 210*mib, 420*mib) == 128);
++    assert(llama_prefill_pressure_width(512, 32, 109851, 210*mib, 2ull<<30) == 512);
++    assert(llama_prefill_pressure_width(512, 32, 109851, 2ull<<30, 420*mib) == 512);
++    assert(llama_prefill_pressure_width(512, 32, 8192, 0, 0) == 512);
++    assert(llama_prefill_pressure_width(512, 70, 59904, 0, 0) == 70);
++    assert(llama_prefill_pressure_width(32, 70, 59904, 0, 0) == 32);
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1249,6 +1249,7 @@
+     server_prefill_memory prefill_memory;
+     server_prefill_memory prefill_draft_memory;
+     bool prefill_memory_trace = false;
++    int64_t next_checkpoint_pressure_check = 0;
+     uint64_t prefill_memory_reported = 0;
+ 
+     llama_model   * model_dft = nullptr;
+@@ -2966,6 +2967,30 @@
+             SLT_TRC(slot, "coalescing optional checkpoint (n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                     checkpoint.n_tokens, double(checkpoint.size()) / 1024 / 1024);
+         });
++    }
++
++    void release_checkpoints_for_prefill() {
++        const auto now = ggml_time_us();
++        if (now < next_checkpoint_pressure_check || !checkpoint_ram_adaptive()) { return; }
++        next_checkpoint_pressure_check = now + 1000000;
++        if (!checkpoint_ram_held()) { return; }
++        // New snapshots retain two recent rewind points. A live allocation
++        // takes precedence over even those optional copies in an emergency.
++        for (;;) {
++            const auto memory = server_prefix_system_ram();
++            if (!memory.known || memory.available >= (768ull << 20)) { return; }
++            server_slot * victim = nullptr;
++            for (auto & candidate : slots) {
++                if (!candidate.prompt.checkpoints.empty() && (!victim ||
++                        candidate.prompt.checkpoints.front().id_task < victim->prompt.checkpoints.front().id_task)) {
++                    victim = &candidate;
++                }
++            }
++            if (!victim) { return; }
++            SLT_WRN(*victim, "releasing optional rewind checkpoint for active prefill (%.2f MiB)\n",
++                    victim->prompt.checkpoints.front().size() / 1048576.0);
++            victim->prompt.checkpoints.pop_front();
++        }
+     }
+ 
+     bool checkpoint_ram_admit(size_t bytes) {
+@@ -5530,6 +5555,7 @@
+             }
+         }
+ 
++        if (batch.view.size() >= 64 && batch.tokens[off].is_prompt) { release_checkpoints_for_prefill(); }
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+@@ -5603,7 +5629,9 @@
+                     err = "Invalid input batch.";
+                 }
+ 
+-                if (ret < -1) {
++                if (ret == -4) {
++                    err = "Out of memory while expanding KV cache within GPU and host memory budgets.";
++                } else if (ret < -1) {
+                     // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
+                     err = "Compute error.";
+                 }

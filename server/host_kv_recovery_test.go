@@ -72,6 +72,40 @@ func TestHostKVChecksPhysicalAndCommitHeadroom(t *testing.T) {
 	}
 }
 
+func TestPrefillRecoveryUsesSmallerWorkspaceWhenWholeCacheCannotFit(t *testing.T) {
+	opts := api.DefaultOptions()
+	opts.NumCtx, opts.NumBatch, opts.NumUbatch = 204800, 512, 256
+	mem := api.RuntimeMemory{KVGrowthObserved: true, KVCommitted: &api.RuntimeKVCommitment{GPUBytes: 2 << 30, HostBytes: 126 << 20, CapacityBytes: 6400 << 20}}
+	system := ml.SystemInfo{FreeMemory: 15 << 30, CommitLimit: 32 << 30, CommitAvailable: 420 << 20}
+	for _, message := range []string{
+		"KV growth: cannot commit 59904 cells within GPU and host memory budgets",
+		"Out of memory while expanding KV cache within GPU and host memory budgets.",
+		"chat stream ended without a completion marker: CUDA error: out of memory",
+	} {
+		next, ok := prefillMemoryRecovery(opts, errors.New(message), mem, system, "")
+		if !ok || next.NumCtx != opts.NumCtx || next.NumBatch != 512 || next.NumUbatch != 64 || next.HostKVRecovery || *next.OriginalUbatch != 256 {
+			t.Fatalf("%s: invalid bounded recovery %+v", message, next.Runner)
+		}
+		if _, again := prefillMemoryRecovery(next, errors.New(message), mem, system, ""); again {
+			t.Fatal("same failed fallback must not repeat")
+		}
+		model := &Model{}
+		r := &runnerRef{Options: &next, llama: &kvTestRunner{}}
+		r.model.Store(model)
+		req := &LlmRequest{model: model, opts: opts}
+		if !r.matchesRequestLocked(req) {
+			t.Fatal("ordinary follow-up lost the recovered cache")
+		}
+		req.opts.NumUbatch = 128
+		if r.matchesRequestLocked(req) {
+			t.Fatal("different profile reused fallback")
+		}
+	}
+	if _, ok := prefillMemoryRecovery(opts, errors.New("model compute failed: Compute error."), mem, system, ""); ok {
+		t.Fatal("unrelated compute error replayed")
+	}
+}
+
 func TestHostKVPlacementIsReusedUntilUnload(t *testing.T) {
 	opts := api.DefaultOptions()
 	m := &Model{}

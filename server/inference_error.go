@@ -12,7 +12,7 @@ import (
 
 func inferenceErrorPayload(err error) gin.H {
 	if llm.IsOutOfMemory(err) {
-		message := "Falta de VRAM ou memória para executar o modelo ou expandir seu cache KV. O pedido foi interrompido sem nova tentativa automática. Libere memória ou reduza contexto/lote antes de tentar novamente."
+		message := "Memória insuficiente para concluir o pedido com este perfil. Verifique a VRAM e a memória comprometida disponível no sistema antes de tentar novamente."
 		if strings.Contains(err.Error(), "KV growth: keeping ") {
 			message = "A expansão do cache KV na GPU atingiu a reserva de VRAM. Os detalhes mostram a margem efetiva e a memória livre naquele instante. Libere VRAM ou reduza o microlote antes de tentar novamente."
 		}

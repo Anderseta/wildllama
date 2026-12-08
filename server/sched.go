@@ -1879,6 +1879,10 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 	if optsExisting.HostKVRecovery && !optsNew.HostKVRecovery {
 		optsExisting.HostKVRecovery = false
 	}
+	if optsExisting.OriginalUbatch != nil && optsNew.OriginalUbatch == nil {
+		optsExisting.NumUbatch = *optsExisting.OriginalUbatch
+		optsExisting.OriginalUbatch = nil
+	}
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
 	if runner.numCtxAuto && req.numCtxAuto {
 		optsNew.NumCtx = optsExisting.NumCtx

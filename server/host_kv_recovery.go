@@ -48,7 +48,7 @@ func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Dura
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if !llm.IsOutOfMemory(err) || !(strings.Contains(err.Error(), "KV growth: cannot commit ") || strings.Contains(err.Error(), "KV growth: keeping ")) {
+		if !llm.IsOutOfMemory(err) {
 			return nil, err
 		}
 		policy, policyErr := api.ResolveGPUExecution(*opts)
@@ -57,23 +57,58 @@ func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Dura
 		if !specified {
 			limit = os.Getenv("WILDLLAMA_KV_HOST_MIB")
 		}
-		if policyErr != nil || policy.Exclusive || opts.HostKVRecovery || !ok || !hostKVFits(reporter.RuntimeMemory(), s.sched.getSystemInfoFn(), limit) {
+		if policyErr != nil || policy.Exclusive || !ok {
 			return nil, err
 		}
-		fallback := *opts
+		fallback, changed := prefillMemoryRecovery(*opts, err, reporter.RuntimeMemory(), s.sched.getSystemInfoFn(), limit)
+		if !changed {
+			return nil, err
+		}
 		fallback.NumCtx = current.ContextLength()
-		fallback.HostKVRecovery = true
 		release() // the scheduler can now reclaim this request's original GPU runner
-		slog.Info("reloading model with KV in host RAM after CUDA prefill exhaustion", "model", m.Name, "context", fallback.NumCtx)
+		slog.Info("recovering prefill after memory exhaustion", "model", m.Name, "context", fallback.NumCtx, "host_kv", fallback.HostKVRecovery, "microbatch", fallback.NumUbatch)
 		next, _, _, loadErr := s.acquireInferenceRunner(ctx, m, fallback, keepAlive, false, false, shift)
 		if loadErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, fmt.Errorf("falha ao recarregar o cache KV na RAM: %w", loadErr)
+			return nil, fmt.Errorf("falha ao recarregar o modelo após falta de memória (%v): %w", err, loadErr)
+		}
+		// An ordinary follow-up may already be using this fallback.
+		if next == current {
+			return nil, err
 		}
 		return next, nil
 	}
+}
+
+func prefillMemoryRecovery(opts api.Options, err error, mem api.RuntimeMemory, system ml.SystemInfo, limit string) (api.Options, bool) {
+	if opts.HostKVRecovery || opts.OriginalUbatch != nil || !llm.IsOutOfMemory(err) {
+		return opts, false
+	}
+	msg := strings.ToLower(err.Error())
+	kv := strings.Contains(msg, "kv growth: cannot commit ") || strings.Contains(msg, "kv growth: keeping ") || strings.Contains(msg, "out of memory while expanding kv")
+	cuda := strings.Contains(msg, "cuda error: out of memory") || strings.Contains(msg, "cuda compute pool exhausted")
+	if !kv && !cuda {
+		return opts, false
+	}
+	if kv && hostKVFits(mem, system, limit) {
+		opts.HostKVRecovery = true
+		return opts, true
+	}
+	// The host-only cache reserves the full context. When that would not fit,
+	// keep the incremental GPU/RAM placement and free prompt workspace instead.
+	width := opts.NumBatch
+	if opts.NumUbatch > 0 && (width <= 0 || opts.NumUbatch < width) {
+		width = opts.NumUbatch
+	}
+	if width <= 64 || mem.KVCommitted == nil && !mem.KVGrowthObserved && mem.GPU.KVBytes == 0 {
+		return opts, false
+	}
+	original := opts.NumUbatch
+	opts.OriginalUbatch = &original
+	opts.NumUbatch = 64
+	return opts, true
 }
 
 func (recover recoverHostKV) completion(ctx context.Context, runner *llm.LlamaServer, req llm.CompletionRequest, send func(llm.CompletionResponse)) error {

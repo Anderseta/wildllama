@@ -701,6 +701,7 @@ type Options struct {
 // Runner options which must be set when the model is loaded into memory
 type Runner struct {
 	HostKVRecovery       bool              `json:"-"` // transient placement after GPU KV exhaustion
+	OriginalUbatch       *int              `json:"-"` // reuse a smaller physical batch for this exact profile until unload
 	KVCacheInitialTokens *int              `json:"kv_cache_initial_tokens,omitempty"`
 	MOERuntime           *bool             `json:"moe_runtime,omitempty"`
 	GPUExclusive         *bool             `json:"gpu_exclusive,omitempty"`

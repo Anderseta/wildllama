@@ -111,6 +111,8 @@ var outOfMemorySubstrings = []string{
 	"failed to reserve graph",
 	"allocation denied",
 	"memory budget exhausted",
+	"kv growth: cannot commit ",
+	"cuda compute pool exhausted",
 }
 
 var recoverableOutOfMemorySubstrings = []string{
