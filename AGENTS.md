@@ -8,11 +8,14 @@
 
 ## Build and validation
 
-- Read `docs/development.md` for supported build workflows. Quick Go-only iteration against an existing native payload: `go build .`. Native changes require the corresponding CMake/backend checks.
-- Reuse installed SDKs and dependencies. In this workspace, keep outputs, downloads and `TEMP`/`TMP`/`TMPDIR` on G: or F:, never C:.
+- Read `docs/development.md` for build targets. On Windows x64, dot-source `. ./scripts/enter-windows-build-env.ps1 -Mode Go` for Go/CGO or `-Mode Native` for MSVC/CUDA in the shell running the build.
+- Use `$env:WILDLLAMA_GO` with the configured w64devkit GCC/G++ for Go builds. Use `$env:WILDLLAMA_CMAKE` with `$env:WILDLLAMA_NINJA`, MSVC and NVCC for native builds. The environment selects the tools. Check the executable paths and versions before building, and reconfigure in a fresh build directory after a toolchain change.
+- For text, use `$env:WILDLLAMA_CMAKE` with `-S llama/server`, the `cpu_windows` preset and the Windows preset for the configured CUDA family. Set separate `-B` paths under `$env:WILDLLAMA_BUILD_ROOT`. For a local GPU build, take the architecture from `$env:WILDLLAMA_CUDA_ARCHITECTURES`. Install matching native artifacts into a staging directory with the `llama-server` component, then run `& $env:WILDLLAMA_GO build -trimpath -o <staging-executable> .` in Go mode.
+- Use the repository's build scripts and pinned dependencies for internal tooling. For WildImage, load Native mode and run `scripts/build-wildimage.ps1` with the prepared source, matching GGML CUDA backend, and isolated build and destination directories. Keep app-private binaries in their runtime directories. Put downloads, caches, temporary files and build outputs on G: or F: in this workspace.
 - Format changed code and run the unit, race or integration tests that cover the affected paths. Reserve broader suites for changes that affect those additional paths, an explicit request, or a release that requires them. Documentation-only edits need a diff review. Use small fixtures first. Real GPU or large-model tests require user authorization and available hardware. Coordinate loads with Wildgoose and other tests.
 - Verify numerical correctness, cancellation, memory-budget behavior and compatibility where affected. Separate component measurements from real model throughput; do not claim a speedup without evidence.
 - Never overwrite an executable or library in use. Verify the build's source revision and hashes before installation; preserve user configuration, model stores and unaffected native libraries. Keep experimental runtimes isolated when requested.
+- If serving the active chat, stage and test the candidate on a separate local port and save the validation result. Hand off the final swap to an external updater or the user after the chat finishes. Verify the restart and restore the previous runtime if validation fails.
 
 ## Completion cleanup — required
 
