@@ -150,12 +150,21 @@ try {
     if ($BuildDirectory -ieq $SourceDirectory -or $BuildDirectory -ieq $Destination -or $Destination -ieq $SourceDirectory) {
         throw 'Use separate source, build and destination directories.'
     }
-    $toolDirectory = Join-Path $VisualStudioDirectory "VC/Tools/MSVC/$MsvcVersion/bin/Hostx64/x64"
+    $useBuildEnvironment = $env:WILDLLAMA_BUILD_MODE -eq 'Native' -and
+        -not $PSBoundParameters.ContainsKey('VisualStudioDirectory') -and -not $PSBoundParameters.ContainsKey('MsvcVersion')
+    if ($useBuildEnvironment) {
+        $toolDirectory = Split-Path -Parent (Assert-Tool $env:CC)
+        $MsvcVersion = $env:VCToolsVersion
+        $ninja = Assert-Tool $env:WILDLLAMA_NINJA
+        if (-not $PSBoundParameters.ContainsKey('CmakePath')) { $CmakePath = $env:WILDLLAMA_CMAKE }
+    } else {
+        $toolDirectory = Join-Path $VisualStudioDirectory "VC/Tools/MSVC/$MsvcVersion/bin/Hostx64/x64"
+        $vcvars = Assert-Tool (Join-Path $VisualStudioDirectory 'VC/Auxiliary/Build/vcvars64.bat')
+        $ninja = Assert-Tool (Join-Path $VisualStudioDirectory 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe')
+    }
     $cl = Assert-Tool (Join-Path $toolDirectory 'cl.exe')
     $lib = Assert-Tool (Join-Path $toolDirectory 'lib.exe')
     $dumpbin = Assert-Tool (Join-Path $toolDirectory 'dumpbin.exe')
-    $vcvars = Assert-Tool (Join-Path $VisualStudioDirectory 'VC/Auxiliary/Build/vcvars64.bat')
-    $ninja = Assert-Tool (Join-Path $VisualStudioDirectory 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe')
     $CmakePath = Assert-Tool $CmakePath
     $CudaDirectory = Find-WildLlamaCudaToolkit -Directory $CudaDirectory
     $nvcc = Assert-Tool (Join-Path $CudaDirectory 'bin/nvcc.exe')
@@ -179,11 +188,15 @@ try {
     # MSVC output can be decoded with the wrong code page during CMake probing.
     $env:VSLANG = '1033'
 
-    $toolsetVersion = (($MsvcVersion -split '\.')[0..1] -join '.')
-    $environmentLines = & $env:ComSpec /d /s /c ('call "' + $vcvars + '" -vcvars_ver=' + $toolsetVersion + ' >nul && set')
-    if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the existing MSVC 14.39 environment.' }
-    foreach ($line in $environmentLines) {
-        if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process') }
+    if (-not $useBuildEnvironment) {
+        $toolsetVersion = (($MsvcVersion -split '\.')[0..1] -join '.')
+        $environmentLines = & $env:ComSpec /d /s /c ('call "' + $vcvars + '" -vcvars_ver=' + $toolsetVersion + ' >nul && set')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the requested MSVC environment.' }
+        foreach ($line in $environmentLines) {
+            if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process') }
+        }
+    } elseif (-not $env:INCLUDE -or -not $env:LIB -or -not $MsvcVersion) {
+        throw 'Initialize the Native build environment before building WildImage.'
     }
     if ($env:VCToolsVersion -ne $MsvcVersion) { throw "Unexpected initialized MSVC version: $env:VCToolsVersion" }
     foreach ($name in @('CL', '_CL_', 'CFLAGS', 'CXXFLAGS', 'CUDAFLAGS', 'LDFLAGS')) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
