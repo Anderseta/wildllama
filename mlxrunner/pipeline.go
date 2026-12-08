@@ -19,8 +19,16 @@ import (
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
-func prefillChunkSize() int {
-	return 2 << 10
+// prefillChunkSize sizes the prefill chunk so the forward's hidden output
+// [1, L, hidden] float32 stays within a fixed byte budget: small-hidden models
+// process longer chunks at once, large-hidden models shorter ones. A zero or
+// unknown hidden size falls back to the legacy fixed chunk.
+func prefillChunkSize(hidden int) int {
+	const budget = 12 << 20 // 12 MiB hidden-output budget per chunk
+	if hidden <= 0 {
+		return 2 << 10
+	}
+	return budget / (hidden * 4)
 }
 
 // Prepare tokenizes the prompt and validates it against the model's
@@ -158,7 +166,7 @@ func (r *Runner) prefill(ctx context.Context, session *cacheSession, spec *specu
 	inputs := session.inputs
 	tokens := session.remaining
 	caches := session.caches
-	prefillChunk := prefillChunkSize()
+	prefillChunk := prefillChunkSize(r.Model.HiddenSize())
 
 	// Request periodic snapshots during prefill and near the end of the
 	// prompt so that long prompts can be partially restored and
@@ -285,11 +293,10 @@ func (r *Runner) decode(ctx context.Context, request Request, session *cacheSess
 	final.PromptEvalDuration = promptEval
 	now := time.Now()
 
-	// Release MLX's cached free buffers every clearCacheInterval tokens so the
-	// allocator's pool does not grow unbounded over a long generation. A
-	// speculative round emits several tokens at once, so the clear fires on
-	// crossing a multiple of the interval, not on landing exactly on one.
-	const clearCacheInterval = 256
+	// Release MLX's cached free buffers only when they grow past a budget so a
+	// steady-state run keeps its pool and pays for clearing only when the pool
+	// would otherwise expand over a long generation.
+	const clearCacheBudget = 512 << 20 // 512 MiB of cached free buffers
 
 	generated := 0
 	for generated < request.Options.NumPredict {
@@ -299,7 +306,6 @@ func (r *Runner) decode(ctx context.Context, request Request, session *cacheSess
 
 		var done bool
 		var err error
-		before := generated
 		mlx.Scoped(func() {
 			var results []sampler.Result
 			results, err = d.next(request.Options.NumPredict - generated)
@@ -330,11 +336,8 @@ func (r *Runner) decode(ctx context.Context, request Request, session *cacheSess
 				}
 			}
 
-			for _, res := range results[:stream] {
-				resp, ok := detok.detokenize(res)
-				if !ok {
-					continue
-				}
+			resp, ok := detok.detokenizeBatch(results[:stream])
+			if ok {
 				select {
 				case <-ctx.Done():
 					err = ctx.Err()
@@ -351,7 +354,7 @@ func (r *Runner) decode(ctx context.Context, request Request, session *cacheSess
 			break
 		}
 
-		if generated/clearCacheInterval != before/clearCacheInterval {
+		if mlx.CacheMemory() > clearCacheBudget {
 			mlx.ClearCache()
 		}
 	}
@@ -534,7 +537,31 @@ func (d *detokenizer) detokenize(res sampler.Result) (CompletionResponse, bool) 
 	return resp, true
 }
 
-// buildLogprob converts the sampler's logprob tensors into the wire-format
+// detokenizeBatch decodes a whole run of sampled tokens in one Decode call and
+// emits them as a single response, so a speculative round that accepts several
+// tokens pays the decode and the channel send once instead of per token. It
+// keeps the same UTF-8 flushing and per-token logprob alignment as detokenize.
+func (d *detokenizer) detokenizeBatch(results []sampler.Result) (CompletionResponse, bool) {
+	ids := make([]int32, len(results))
+	for i, res := range results {
+		ids[i] = res.Token.Int()
+	}
+	d.buf.WriteString(d.tokenizer.Decode(ids))
+	for _, res := range results {
+		logprobs := buildLogprob(res, d.wantLogprobs, d.wantTopLogprobs, d.tokenizer.Decode)
+		clampLogprobs(logprobs)
+		d.logprobs = append(d.logprobs, logprobs...)
+	}
+
+	content := flushValidUTF8Prefix(&d.buf)
+	if content == "" {
+		return CompletionResponse{}, false
+	}
+	resp := CompletionResponse{Content: content, Logprobs: d.logprobs}
+	d.logprobs = nil
+	return resp, true
+}
+
 // llm.Logprob entries the caller wants. The sampler populates its logprob
 // tensors whenever any registered slot requested them, so the caller must
 // gate emission on its own request config (wantLogprobs / wantTopLogprobs)

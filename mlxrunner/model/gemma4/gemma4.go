@@ -1270,6 +1270,9 @@ func (m *Model) MaxContextLength() int {
 	return int(m.MaxPositionEmbeddings)
 }
 
+// HiddenSize reports the model's hidden width for pipeline chunk sizing.
+func (m *Model) HiddenSize() int { return int(m.TextConfig.HiddenSize) }
+
 func (m *Model) Tokenizer() *tokenizer.Tokenizer {
 	return m.tok
 }

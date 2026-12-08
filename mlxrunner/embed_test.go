@@ -29,6 +29,7 @@ func (s *stubModel) Forward(*batch.Batch, []cache.Cache) (*mlx.Array, *mlx.Array
 func (s *stubModel) Unembed(*mlx.Array) *mlx.Array   { return nil }
 func (s *stubModel) Tokenizer() *tokenizer.Tokenizer { return nil }
 func (s *stubModel) MaxContextLength() int           { return 8 }
+func (s *stubModel) HiddenSize() int                 { return 768 }
 
 // stubEmbeddingModel adds EmbeddingDim so the handler's gate passes.
 type stubEmbeddingModel struct{ stubModel }
@@ -453,7 +454,7 @@ func TestPredictedEmbedAllocationBytes(t *testing.T) {
 	tests := []struct {
 		name string
 		tok  int
-		hid  int32
+		hid  int
 		want int64 // exact value for the formula
 	}{
 		{"empty", 0, 512, 0},

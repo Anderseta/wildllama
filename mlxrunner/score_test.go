@@ -94,8 +94,8 @@ func TestScoreSharedPrefix(t *testing.T) {
 		{"empty prefix", [][]int32{{1, 2}, {2, 1, 3}}},
 		{"one prompt", [][]int32{{1, 2, 3, 4}}},
 		{"one token", [][]int32{{1}, {1}, {2}}},
-		{"chunked prefix", [][]int32{append(slices.Repeat([]int32{1}, prefillChunkSize()+3), 2), append(slices.Repeat([]int32{1}, prefillChunkSize()+3), 3)}},
-		{"chunked suffix", [][]int32{append([]int32{1, 2}, slices.Repeat([]int32{3}, prefillChunkSize()+3)...), append([]int32{1, 2}, slices.Repeat([]int32{4}, prefillChunkSize()+3)...)}},
+		{"chunked prefix", [][]int32{append(slices.Repeat([]int32{1}, prefillChunkSize(0)+3), 2), append(slices.Repeat([]int32{1}, prefillChunkSize(0)+3), 3)}},
+		{"chunked suffix", [][]int32{append([]int32{1, 2}, slices.Repeat([]int32{3}, prefillChunkSize(0)+3)...), append([]int32{1, 2}, slices.Repeat([]int32{4}, prefillChunkSize(0)+3)...)}},
 	} {
 		mlxtest.RunSubtest(t, tt.name, func(t *mlxtest.T) {
 			m := &scoringTestModel{}

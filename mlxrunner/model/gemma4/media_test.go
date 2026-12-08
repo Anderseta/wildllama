@@ -144,7 +144,7 @@ func TestBuildMasks(t *testing.T) {
 func TestScatterMedia(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		m := visionTestModel()
-		m.HiddenSize = 4
+		m.TextConfig.HiddenSize = 4
 
 		features := mlx.FromValues([]float32{
 			1, 1, 1, 1,

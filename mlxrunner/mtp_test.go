@@ -79,6 +79,7 @@ func (m *fakeMTPModel) Unembed(x *mlx.Array) *mlx.Array { return x }
 func (m *fakeMTPModel) NumLayers() int                  { return 1 }
 func (m *fakeMTPModel) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 func (m *fakeMTPModel) MaxContextLength() int           { return 4096 }
+func (m *fakeMTPModel) HiddenSize() int                 { return 8 }
 func (m *fakeMTPModel) LoadWeights(map[string]*mlx.Array) error {
 	return nil
 }

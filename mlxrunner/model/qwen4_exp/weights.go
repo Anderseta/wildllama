@@ -349,10 +349,10 @@ func (m *Model) loadPLE(linears model.LinearFactory, tensors map[string]*mlx.Arr
 		return nil, err
 	}
 	if convWeight.NumDims() != 3 || convWeight.Dim(1) != 1 || convWeight.Dim(2) != int(m.PLEConvKernelSize) {
-		return nil, fmt.Errorf("%s.conv1d has shape %v, want [%d, 1, %d]", prefix, convWeight.Dims(), m.HCCount*m.HiddenSize, m.PLEConvKernelSize)
+		return nil, fmt.Errorf("%s.conv1d has shape %v, want [%d, 1, %d]", prefix, convWeight.Dims(), m.HCCount*m.Config.HiddenSize, m.PLEConvKernelSize)
 	}
 	convWeight = mlx.Transpose(convWeight, 0, 2, 1)
-	p.Conv = nn.NewConv1d(convWeight, nil, 1, 0, m.NGramSize, m.HCCount*m.HiddenSize)
+	p.Conv = nn.NewConv1d(convWeight, nil, 1, 0, m.NGramSize, m.HCCount*m.Config.HiddenSize)
 	if p.KeyProj, err = requiredLinear(linears, prefix+".key_proj"); err != nil {
 		return nil, err
 	}
@@ -484,7 +484,7 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		return fmt.Errorf("load MTP: %w", err)
 	}
 	m.Vision, err = qwen3_5.NewVisionAdapter(m.configData, tensors, qwen3_5.VisionAdapterConfig{
-		HiddenSize:   m.HiddenSize,
+		HiddenSize:   m.Config.HiddenSize,
 		RopeDim:      m.RopeDim,
 		RopeTheta:    m.RopeParameters.RopeTheta,
 		MropeSection: m.RopeParameters.MRoPESection,

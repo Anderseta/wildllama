@@ -221,7 +221,7 @@ func (r *Runner) scoreForward(ctx context.Context, tokens []int32, offset int, c
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n := media.extendChunk(offset, min(prefillChunkSize(), len(tokens)))
+		n := media.extendChunk(offset, min(prefillChunkSize(r.Model.HiddenSize()), len(tokens)))
 		mlx.Scoped(func() {
 			mlx.Scoped(func() {
 				hidden, _ := r.Model.Forward(&batch.Batch{

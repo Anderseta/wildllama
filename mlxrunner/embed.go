@@ -155,7 +155,7 @@ const embedFallbackBudgetBytes = 1 << 30
 // PredictedEmbedAllocationBytes estimates the forward's dominant
 // allocations: the attention mask (L*L float32, worst case), the hidden
 // output [1, L, D] float32, and the token row.
-func PredictedEmbedAllocationBytes(tokens int, hidden int32) int64 {
+func PredictedEmbedAllocationBytes(tokens int, hidden int) int64 {
 	if tokens < 0 {
 		tokens = 0
 	}
@@ -180,9 +180,8 @@ func EmbedCapacityBudget() int64 {
 // embedHiddenSize is the model's hidden width for the allocation estimate;
 // 0 when the model doesn't expose it (the hidden term is minor — the mask
 // dominates).
-func embedHiddenSize(m any) int32 {
-	type hiddenSizer interface{ HiddenSize() int32 }
-	if h, ok := m.(hiddenSizer); ok {
+func embedHiddenSize(m any) int {
+	if h, ok := m.(interface{ HiddenSize() int }); ok {
 		return h.HiddenSize()
 	}
 	return 0

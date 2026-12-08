@@ -43,6 +43,9 @@ func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 func (m *Model) MaxContextLength() int           { return m.config.MaxLen }
 func (m *Model) NewCaches() []cache.Cache        { return nil }
 
+// HiddenSize reports the encoder width for pipeline chunk sizing.
+func (m *Model) HiddenSize() int { return m.encoder.HiddenSize }
+
 func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	var loadErr error
 	weight := func(name string, shape ...int) *mlx.Array {
