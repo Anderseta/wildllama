@@ -15,7 +15,7 @@ every model, backend, adapter, or graph can use its optimized path.
 | `WILDLLAMA_FP8_KV` | Defaults on in WildLlama. Stores attention keys and values in OCP FP8 E4M3 on supported layouts, including compatible draft contexts. One byte per value, half the FP16 storage and 16/17 of Q8_0. | FP8 rounding can change logits compared with FP16. A configured K or V format smaller than one byte per value, including its scales, keeps its original precision and size. Set to 0 to use the configured K/V formats. Device support and context length determine throughput. |
 | `WILDLLAMA_COMPUTE_GROWTH` | Reserve attention-related compute graphs against a growing physical-row high-water mark instead of the complete logical context. | Synchronized scheduler/graph reconstruction at growth boundaries; long histories eventually need larger arenas. |
 | `WILDLLAMA_COMPACT_ATTN_MASK` | Compatible CUDA Flash Attention consumes compact causal/sequence metadata instead of a complete dense mask. | Additional visibility calculations inside attention; throughput depends on the kernel and shape. |
-| `WILDLLAMA_CUDA_POOL_TRIM` | Return eligible unused CUDA scratch allocations after a synchronized phase, retaining a warm allowance and release hysteresis. | Later allocations or graph captures may have to be rebuilt. |
+| `WILDLLAMA_CUDA_POOL_TRIM` | Return eligible unused CUDA scratch at synchronized boundaries, retaining a warm allowance and release hysteresis. The automatic policy checks for device pressure on single-GPU CUDA. | Later allocations or graph captures may have to be rebuilt. |
 | `WILDLLAMA_PAGED_ATTENTION` | Read compatible target KV pages directly and permit safe sparse physical reclamation. | The general page-table kernel can be slower than mature contiguous Flash Attention. |
 | `WILDLLAMA_PAGED_DRAFT` | Extend page-table admission to a separately proved attention-only MTP cache. | The auxiliary attention path may reduce MTP's throughput benefit. |
 | `WILDLLAMA_KV_CACHE_PAGING` | Return eligible unused physical tail mappings of the existing dense KV cache. | Future growth must recommit those mappings. |
@@ -42,6 +42,11 @@ padding. The scheduler reserves the larger graph before applying the prepared
 KV/recurrent batch. Allocation denial must return an error without advancing
 those states; a later retry may reserve again. This is a starting allocation
 policy, not a promise that an arbitrarily long conversation fits a small quota.
+
+For supported long causal prompts on Windows, a growing reservation can reduce
+the physical microbatch before writing tokens when device memory is tight.
+This preserves the logical context, the existing host fallback and the
+minimum batch required by speculative rollback.
 
 ## Compact masks and scratch trimming
 

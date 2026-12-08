@@ -1,0 +1,392 @@
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1951,7 +1951,12 @@
+ 
+ std::string common_token_to_piece(const struct llama_vocab * vocab, llama_token token, bool special) {
+     std::string piece;
+-    piece.resize(piece.capacity());  // using string internal cache, 15 bytes + '\n'
++    common_token_to_piece(vocab, token, special, piece);
++    return piece;
++}
++
++void common_token_to_piece(const struct llama_vocab * vocab, llama_token token, bool special, std::string & piece) {
++    piece.resize(std::min<size_t>(piece.capacity(), 64));
+     const int n_chars = llama_token_to_piece(vocab, token, &piece[0], piece.size(), 0, special);
+     if (n_chars < 0) {
+         piece.resize(-n_chars);
+@@ -1961,8 +1966,6 @@
+     else {
+         piece.resize(n_chars);
+     }
+-
+-    return piece;
+ }
+ 
+ std::string common_detokenize(const struct llama_context * ctx, const std::vector<llama_token> & tokens, bool special) {
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -1210,6 +1210,12 @@
+                        llama_token   token,
+                        bool          special = true);
+ 
++void common_token_to_piece(
++          const struct llama_vocab * vocab,
++                       llama_token   token,
++                       bool          special,
++                       std::string & piece);
++
+ // detokenizes a vector of tokens into a string
+ // should work similar to Python's `tokenizer.decode`
+ // optionally renders special/control tokens
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3826,11 +3826,21 @@
+         }
+     }
+ 
+-    if (ggml_cuda_env_flag("WILDLLAMA_CUDA_POOL_TRIM")) {
++    static const bool auto_trim = std::getenv("WILDLLAMA_CUDA_POOL_TRIM") == nullptr;
++    static const bool force_trim = ggml_cuda_env_flag("WILDLLAMA_CUDA_POOL_TRIM");
++    static thread_local unsigned trim_clock = 0;
++    const bool check_pressure = auto_trim && ++trim_clock % ggml_cuda_pool_trim_policy::pressure_interval == 0 &&
++            ggml_cuda_info().device_count == 1;
++    if (force_trim || check_pressure) {
+         bool pending=false;
+         for (auto & row:cuda_ctx->pools) { for (auto & pool:row) {
+             if (pool) { pending=pool->plan_idle_trim() || pending; }
+         } }
++        if (pending && check_pressure) {
++            size_t free = 0, total = 0;
++            pending = cudaMemGetInfo(&free, &total) == cudaSuccess && total != 0 &&
++                free < std::min(total / 16, ggml_cuda_pool_trim_policy::pressure_threshold);
++        }
+         if (pending) {
+             // Already outside graph execution/capture. Other streams can still
+             // reference returned scratch, and retained graph executables can
+diff --git a/ggml/src/ggml-cuda/pool-trim-policy.h b/ggml/src/ggml-cuda/pool-trim-policy.h
+--- a/ggml/src/ggml-cuda/pool-trim-policy.h
++++ b/ggml/src/ggml-cuda/pool-trim-policy.h
+@@ -10,6 +10,8 @@
+ struct ggml_cuda_pool_trim_policy {
+     static constexpr size_t warm_bytes = 16ull << 20;
+     static constexpr size_t minimum_release = 32ull << 20;
++    static constexpr unsigned pressure_interval = 64;
++    static constexpr size_t pressure_threshold = 256ull << 20;
+     size_t peak = 0;
+     size_t last_peak = 0;
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -971,22 +971,23 @@
+     const bool grew = cache->grow_compute_reservation(required);
+     bool resize = false;
+ #ifdef _WIN32
+-    // Windows can run out of commit with physical RAM still free. Repartition
+-    // the prompt before submitting kernels or advancing recurrent state.
++    // Repartition before applying tokens, either to avoid unnecessary host
++    // workspace on graph growth or to respect tight Windows commit headroom.
+     if (required >= 32768 && cparams.n_ubatch > 32 && attention->get_ubatch().n_tokens >= 64 &&
+             cparams.causal_attn && cparams.flash_attn && !cparams.training && !cparams.embeddings &&
+             !llama_model_has_encoder(&model) && cparams.n_seq_max == 1 && model.devices.size() == 1) {
+         MEMORYSTATUSEX memory = {};
+         memory.dwLength = sizeof(memory);
+-        if (GlobalMemoryStatusEx(&memory) && std::min(memory.ullAvailPhys, memory.ullAvailPageFile) < (1ull << 30)) {
++        if (GlobalMemoryStatusEx(&memory) && (grew ||
++                std::min(memory.ullAvailPhys, memory.ullAvailPageFile) < (1ull << 30))) {
+             auto device = model.devices.front().dev;
+             size_t free = 0, total = 0;
+             ggml_backend_dev_memory(device, &free, &total);
+             const uint32_t width = total ? llama_prefill_pressure_width(cparams.n_ubatch,
+                     std::max(32u, cparams.n_rs_seq + 1), required, free,
+-                    std::min(memory.ullAvailPhys, memory.ullAvailPageFile)) : cparams.n_ubatch;
++                    std::min(memory.ullAvailPhys, memory.ullAvailPageFile), grew) : cparams.n_ubatch;
+             if (width < cparams.n_ubatch) {
+-                LLAMA_LOG_WARN("compute growth: low GPU and host headroom; reducing prompt microbatch %u -> %u at %u KV rows\n",
++                LLAMA_LOG_WARN("compute growth: low workspace headroom; reducing prompt microbatch %u -> %u at %u KV rows\n",
+                         cparams.n_ubatch, width, required);
+                 cparams.n_ubatch = width;
+                 resize = true;
+diff --git a/src/llama-prefill-room.h b/src/llama-prefill-room.h
+--- a/src/llama-prefill-room.h
++++ b/src/llama-prefill-room.h
+@@ -4,14 +4,22 @@
+ #include <cstdint>
+ 
+ // A long, wide causal prompt has position-by-token mask and staging buffers.
+-// Bound the working width only when both the device and host are under pressure.
++// Bound the working width before reserving a larger graph under device
++// pressure, or when host pressure makes a wider graph unsafe even without growth.
+ inline uint32_t llama_prefill_pressure_width(uint32_t width, uint32_t minimum, uint32_t rows,
+-        uint64_t gpu_free, uint64_t host_free) {
++        uint64_t gpu_free, uint64_t host_free, bool growing = false) {
+     constexpr uint64_t mib = 1ull << 20;
+-    if (rows < 32768 || host_free >= 1024 * mib || width <= minimum) { return width; }
++    const bool host_pressure = host_free < 1024 * mib;
++    const bool device_pressure = growing && gpu_free < 256 * mib;
++    if (rows < 32768 || (!host_pressure && !device_pressure) || width <= minimum) { return width; }
+     const uint64_t gpu_room = gpu_free - std::min(gpu_free, 64 * mib);
+     const uint64_t host_room = host_free - std::min(host_free, 512 * mib);
+-    const uint64_t room = gpu_room / 2 + host_room / 2;
++    const uint64_t room = gpu_room / 2 + (host_pressure ? host_room / 2 : 0);
++    if (!host_pressure) {
++        // Keep a throughput floor when RAM is still available. Severe combined
++        // pressure follows the existing lower emergency floor.
++        minimum = std::max(minimum, 128u);
++    }
+     while (width > minimum && uint64_t(rows) * width * sizeof(float) > room) {
+         width = std::max(minimum, width / 2);
+     }
+diff --git a/tests/test-prefill-room.cpp b/tests/test-prefill-room.cpp
+--- a/tests/test-prefill-room.cpp
++++ b/tests/test-prefill-room.cpp
+@@ -9,4 +9,9 @@
+     assert(llama_prefill_pressure_width(512, 32, 8192, 0, 0) == 512);
+     assert(llama_prefill_pressure_width(512, 70, 59904, 0, 0) == 70);
+     assert(llama_prefill_pressure_width(32, 70, 59904, 0, 0) == 32);
++    assert(llama_prefill_pressure_width(512, 32, 32768, 128*mib, 2ull<<30, true) == 256);
++    assert(llama_prefill_pressure_width(512, 32, 59904, 64*mib, 2ull<<30, true) == 128);
++    assert(llama_prefill_pressure_width(512, 160, 59904, 64*mib, 2ull<<30, true) == 160);
++    assert(llama_prefill_pressure_width(64, 32, 59904, 64*mib, 2ull<<30, true) == 64);
++    assert(llama_prefill_pressure_width(512, 32, 59904, 256*mib, 2ull<<30, true) == 512);
+ }
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "../tools/server/server-common.h"
+ #include "../tools/server/server-decision.h"
++#include "../tools/server/server-queue.h"
+ #include "../tools/server/server-task.h"
+ #include "../tools/server/server-schema.h"
+ 
+@@ -717,6 +718,33 @@
+     }
+ }
+ 
++static void test_response_queue_batch(testing & t) {
++    server_response queue;
++    const std::unordered_set<int> listeners{3, 4};
++    queue.add_waiting_task_ids(listeners);
++    queue.add_waiting_task_id(9);
++    queue.remove_waiting_task_id(9);
++    std::vector<server_task_result_ptr> results;
++    auto add = [&](int task, llama_token token) {
++        auto part = std::make_unique<server_task_result_cmpl_partial>();
++        part->id = task;
++        part->tokens.push_back(token);
++        results.emplace_back(std::move(part));
++    };
++    add(3, 11);
++    add(9, 12);
++    add(4, 13);
++    add(3, 14);
++    queue.send_batch(results);
++    t.assert_true("batch is consumed", results.empty());
++    for (const auto & [id, token] : std::vector<std::pair<int, llama_token>>{{3, 11}, {4, 13}, {3, 14}}) {
++        auto message = queue.recv_with_timeout(listeners, 0);
++        auto * part = dynamic_cast<server_task_result_cmpl_partial *>(message.get());
++        t.assert_true("queue preserves result identity and order", part && part->id == id && part->tokens == llama_tokens{token});
++    }
++    t.assert_true("cancelled listener receives nothing", queue.recv_with_timeout({9}, 0) == nullptr);
++}
++
+ int main(int argc, char ** argv) {
+     testing t;
+ 
+@@ -745,6 +773,7 @@
+     t.test("prompt_response_materialization", test_prompt_response_materialization);
+ 
+     t.test("stream_message_materialization", test_stream_message_materialization);
++    t.test("response_queue_batch", test_response_queue_batch);
+ 
+     return t.summary();
+ }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2358,7 +2358,7 @@
+     }
+ 
+     bool process_token(const completion_token_output & result, server_slot & slot, size_t * deferred_bytes = nullptr,
+-            bool * deferred_stop_stats = nullptr) {
++            bool * deferred_stop_stats = nullptr, std::vector<server_task_result_ptr> * ready = nullptr) {
+         if (deferred_bytes) { *deferred_bytes = std::string::npos; }
+         if (deferred_stop_stats) { *deferred_stop_stats = false; }
+         // remember which tokens were sampled - used for repetition penalties during sampling
+@@ -2408,7 +2408,7 @@
+                     *deferred_bytes = visible_size;
+                     if (deferred_stop_stats) { *deferred_stop_stats = slot.stop != STOP_TYPE_NONE; }
+                 }
+-                else { send_partial_response(slot, result, visible_size, false); }
++                else { send_partial_response(slot, result, visible_size, false, false, false, nullptr, ready); }
+             }
+         }
+ 
+@@ -2571,7 +2571,8 @@
+     }
+ 
+     void send_partial_response(server_slot & slot, const completion_token_output & tkn, size_t visible_size, bool is_progress, bool is_begin = false,
+-            bool before_stop_checks = false, const server_response_overlap::entry * staged = nullptr) {
++            bool before_stop_checks = false, const server_response_overlap::entry * staged = nullptr,
++            std::vector<server_task_result_ptr> * ready = nullptr) {
+         auto res = std::make_unique<server_task_result_cmpl_partial>();
+ 
+         res->id    = slot.task->id;
+@@ -2613,7 +2614,8 @@
+             res->stats = slot.stats;
+         }
+ 
+-        queue_results.send(std::move(res));
++        if (ready) { ready->emplace_back(std::move(res)); }
++        else { queue_results.send(std::move(res)); }
+     }
+ 
+     void send_tts_result(server_slot & slot, int32_t sample_rate, const char * data, size_t data_len, bool final) {
+@@ -3951,15 +3953,27 @@
+     }
+ 
+     void flush_response_overlap() {
+-        response_overlap.flush([&](const server_response_overlap::entry & saved) {
+-            auto * slot = get_slot_by_id(saved.slot);
+-            if (!slot || !slot->task || slot->task->id != saved.task) {
+-                throw std::logic_error("response-overlap owner changed before publication");
+-            }
+-            completion_token_output token;
+-            token.tok = saved.token;
+-            send_partial_response(*slot, token, saved.size, false, false, true, &saved);
+-        });
++        if (response_overlap.empty()) { return; }
++        std::vector<server_task_result_ptr> ready;
++        const bool batch_send = response_overlap.count() > 1;
++        if (batch_send) { ready.reserve(response_overlap.count()); }
++        try {
++            response_overlap.flush([&](const server_response_overlap::entry & saved) {
++                auto * slot = get_slot_by_id(saved.slot);
++                if (!slot || !slot->task || slot->task->id != saved.task) {
++                    throw std::logic_error("response-overlap owner changed before publication");
++                }
++                completion_token_output token;
++                token.tok = saved.token;
++                send_partial_response(*slot, token, saved.size, false, false, true, &saved,
++                        batch_send ? &ready : nullptr);
++            });
++        } catch (...) {
++            // flush() has advanced only for entries that were staged successfully.
++            queue_results.send_batch(ready);
++            throw;
++        }
++        queue_results.send_batch(ready);
+     }
+ 
+     void stage_response_overlap(server_slot & slot, const completion_token_output & token, size_t visible_size) {
+@@ -6062,15 +6076,24 @@
+             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+             if (slot.spec_control.enabled) { slot.spec_control.observe(ggml_time_us(), ids.size()); }
+ 
++            // Keep stop detection, UTF-8 and probability metadata per token.
++            // Only publish the already verified run through the shared queue in bulk.
++            std::vector<server_task_result_ptr> ready;
++            const bool batch_stream = ids.size() > 1 && ids.size() <= server_response_overlap::limit &&
++                slot.task->params.stream && !slot.task->params.timings_per_token && !can_stage_response_overlap(slot);
++            if (batch_stream) {
++                flush_response_overlap();
++                ready.reserve(ids.size());
++            }
++            completion_token_output result;
+             for (size_t i = 0; i < ids.size(); ++i) {
+-                completion_token_output result;
+-
+-                result.tok          = ids[i];
+-                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+-                result.prob         = 1.0f; // set later
++                result.tok = ids[i];
++                common_token_to_piece(vocab, result.tok, accept_special_token(slot, result.tok), result.text_to_send);
++                result.prob = 1.0f; // set later
+ 
+                 // post_sampling_probs is not supported with speculative decoding
+                 if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
++                    result.probs.clear();
+                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
+                 }
+ 
+@@ -6078,14 +6101,15 @@
+ 
+                 size_t staged_bytes = std::string::npos;
+                 bool staged_stop = false;
+-                const bool staged_overlap = can_stage_response_overlap(slot);
++                const bool staged_overlap = !batch_stream && can_stage_response_overlap(slot);
+                 const bool continues = process_token(result, slot, staged_overlap ? &staged_bytes : nullptr,
+-                        staged_overlap ? &staged_stop : nullptr);
++                        staged_overlap ? &staged_stop : nullptr, batch_stream ? &ready : nullptr);
+                 if (staged_bytes != std::string::npos) {
+                     if (continues) { stage_response_overlap(slot, result, staged_bytes); }
+                     else { flush_response_overlap(); send_partial_response(slot, result, staged_bytes, false, false, !staged_stop); }
+                 }
+                 if (!continues) {
++                    queue_results.send_batch(ready);
+                     slot.print_timings();
+                     send_final_response(slot);
+                     slot.release();
+@@ -6093,6 +6117,7 @@
+                     return;
+                 }
+             }
++            queue_results.send_batch(ready);
+ 
+             slot.print_timings_tg();
+ 
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -516,15 +516,26 @@
+     RES_DBG("sending result for task id = %d\n", result->id);
+ 
+     std::unique_lock<std::mutex> lock(mutex_results);
+-    for (const auto & id_task : waiting_task_ids) {
+-        if (result->id == id_task) {
+-            RES_DBG("task id = %d pushed to result queue\n", result->id);
+-
+-            queue_results.emplace_back(std::move(result));
+-            condition_results.notify_all();
+-            return;
+-        }
+-    }
++    if (waiting_task_ids.count(result->id)) {
++        queue_results.emplace_back(std::move(result));
++        condition_results.notify_all();
++    }
++}
++
++void server_response::send_batch(std::vector<server_task_result_ptr> & results) {
++    if (results.empty()) { return; }
++    bool queued = false;
++    {
++        std::unique_lock<std::mutex> lock(mutex_results);
++        for (auto & result : results) {
++            if (waiting_task_ids.count(result->id)) {
++                queue_results.emplace_back(std::move(result));
++                queued = true;
++            }
++        }
++    }
++    results.clear();
++    if (queued) { condition_results.notify_all(); }
+ }
+ 
+ void server_response::broadcast(server_task_result_ptr && result) {
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -196,6 +196,7 @@
+ 
+     // Send a new result to a waiting id_task
+     void send(server_task_result_ptr && result);
++    void send_batch(std::vector<server_task_result_ptr> & results);
+ 
+     // broadcast a new result to all waiting tasks
+     // (used by router mode)

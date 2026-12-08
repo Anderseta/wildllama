@@ -299,6 +299,11 @@ func (r *Runner) decode(ctx context.Context, request Request, session *cacheSess
 		cacheLimit := min(512<<20, max(0, limit-mlx.ActiveMemory())/8)
 		if previous, err := mlx.SetCacheLimit(cacheLimit); err == nil {
 			cacheLimited = true
+			if previous >= 0 && previous < cacheLimit {
+				if _, err := mlx.SetCacheLimit(previous); err != nil {
+					slog.Warn("honoring the existing MLX allocator cache limit", "error", err)
+				}
+			}
 			defer skipCleanupOnPanic(func() {
 				if _, err := mlx.SetCacheLimit(previous); err != nil {
 					slog.Warn("restoring the MLX allocator cache limit", "error", err)
