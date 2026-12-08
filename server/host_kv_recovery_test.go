@@ -57,11 +57,16 @@ func TestHostKVReplayStopsAtFirstModelOutput(t *testing.T) {
 
 func TestHostKVChecksPhysicalAndCommitHeadroom(t *testing.T) {
 	mem := api.RuntimeMemory{GPU: api.RuntimeMemoryBuffers{KVBytes: 4 << 20, RecurrentBytes: 64 << 20}, KVCommitted: &api.RuntimeKVCommitment{CapacityBytes: 2 << 30}}
+	for _, limit := range []string{"0", "2047", "invalid", "2048"} {
+		if hostKVFits(mem, ml.SystemInfo{FreeMemory: 8 << 30}, limit) != (limit == "2048") {
+			t.Fatalf("wrong KV RAM limit admission: %q", limit)
+		}
+	}
 	for _, test := range []struct {
 		free, commit uint64
 		want         bool
 	}{{6 << 30, 6 << 30, true}, {1 << 30, 6 << 30, false}, {6 << 30, 1 << 30, false}, {6 << 30, 0, false}} {
-		if hostKVFits(mem, ml.SystemInfo{FreeMemory: test.free, CommitLimit: 8 << 30, CommitAvailable: test.commit}) != test.want {
+		if hostKVFits(mem, ml.SystemInfo{FreeMemory: test.free, CommitLimit: 8 << 30, CommitAvailable: test.commit}, "") != test.want {
 			t.Fatalf("free=%d commit=%d", test.free, test.commit)
 		}
 	}

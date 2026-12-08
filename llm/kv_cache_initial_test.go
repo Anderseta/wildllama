@@ -74,3 +74,31 @@ func TestKVCacheInitialLoadObservationIsNotLifetimeBound(t *testing.T) {
 		t.Fatal("initial partial KV observation was reused as a lifetime allocation bound")
 	}
 }
+
+func TestKVCacheInitialCUDAAuto(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_INITIAL_TOKENS", "")
+	t.Setenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")
+	t.Setenv("WILDLLAMA_KV_HOST_MIB", "")
+	cuda := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA"}}
+	devices := []ml.DeviceInfo{cuda}
+	opts := api.DefaultOptions()
+	if !useAutomaticCUDAKV(opts, devices, "qwen4exp", false) ||
+		useAutomaticCUDAKV(opts, devices, inkling2Architecture, false) ||
+		useAutomaticCUDAKV(opts, devices, "bert", true) ||
+		useAutomaticCUDAKV(opts, nil, "llama", false) ||
+		useAutomaticCUDAKV(opts, []ml.DeviceInfo{cuda, cuda}, "llama", false) {
+		t.Fatal("wrong automatic KV eligibility")
+	}
+	opts.RunnerEnv = map[string]string{"WILDLLAMA_KV_HOST_MIB": "00"}
+	if useAutomaticCUDAKV(opts, devices, "llama", false) {
+		t.Fatal("disabled host tier")
+	}
+	opts.RunnerEnv["WILDLLAMA_KV_HOST_MIB"] = "10240"
+	if !useAutomaticCUDAKV(opts, devices, "llama", false) {
+		t.Fatal("explicit host allowance")
+	}
+	opts.KVCacheInitialTokens = new(int)
+	if useAutomaticCUDAKV(opts, devices, "llama", false) {
+		t.Fatal("overrode explicit full cache")
+	}
+}

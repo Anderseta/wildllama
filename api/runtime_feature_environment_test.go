@@ -77,3 +77,13 @@ func TestRuntimeFeatureRunnerEnvironment(t *testing.T) {
 		}
 	}
 }
+
+func TestHostKVBudgetEnvironment(t *testing.T) {
+	for _, value := range []string{"", "0", "10240", "2097152", "-1", "+1", "1.5", " 4", "2097153"} {
+		_, err := ParseRunnerEnvironment(map[string]string{"WILDLLAMA_KV_HOST_MIB": value})
+		valid := value == "" || value == "0" || value == "10240" || value == "2097152"
+		if (err == nil) != valid {
+			t.Errorf("host KV budget %q: %v", value, err)
+		}
+	}
+}

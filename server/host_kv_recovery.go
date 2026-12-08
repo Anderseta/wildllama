@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -11,11 +13,10 @@ import (
 	"github.com/ollama/ollama/ml"
 )
 
-// A CUDA KV buffer can't be extended with ordinary RAM. Reacquire the runner
-// with native host KV and replay only a prefill that produced no model output.
+// Last resort for layouts that cannot grow in place. Replay only a prefill without output.
 type recoverHostKV func(context.Context, llm.LlamaServer, error) (llm.LlamaServer, error)
 
-func hostKVFits(mem api.RuntimeMemory, system ml.SystemInfo) bool {
+func hostKVFits(mem api.RuntimeMemory, system ml.SystemInfo, limit string) bool {
 	capacity := mem.KVCapacityBytes
 	if kv := mem.KVCommitted; kv != nil {
 		if kv.GPUBytes == 0 && kv.HostBytes > 0 {
@@ -25,6 +26,12 @@ func hostKVFits(mem api.RuntimeMemory, system ml.SystemInfo) bool {
 	}
 	if capacity == 0 || mem.GPU.KVBytes == 0 && (mem.KVCommitted == nil || mem.KVCommitted.GPUBytes == 0) {
 		return false
+	}
+	if limit != "" {
+		mib, err := strconv.ParseUint(limit, 10, 32)
+		if err != nil || capacity > mib<<20 {
+			return false
+		}
 	}
 	// Check physical and commit headroom without counting swap as free RAM.
 	available := system.FreeMemory
@@ -46,7 +53,11 @@ func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Dura
 		}
 		policy, policyErr := api.ResolveGPUExecution(*opts)
 		reporter, ok := current.(llm.RuntimeMemoryReporter)
-		if policyErr != nil || policy.Exclusive || opts.HostKVRecovery || !ok || !hostKVFits(reporter.RuntimeMemory(), s.sched.getSystemInfoFn()) {
+		limit, specified := opts.RunnerEnv["WILDLLAMA_KV_HOST_MIB"]
+		if !specified {
+			limit = os.Getenv("WILDLLAMA_KV_HOST_MIB")
+		}
+		if policyErr != nil || policy.Exclusive || opts.HostKVRecovery || !ok || !hostKVFits(reporter.RuntimeMemory(), s.sched.getSystemInfoFn(), limit) {
 			return nil, err
 		}
 		fallback := *opts

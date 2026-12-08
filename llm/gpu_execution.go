@@ -74,6 +74,19 @@ func setMOERuntimeEnvironment(environment map[string]string, enabled bool) {
 	}
 }
 
+func useAutomaticCUDAKV(opts api.Options, gpus []ml.DeviceInfo, architecture string, embedding bool) bool {
+	if opts.KVCacheInitialTokens != nil || envconfig.Var("OLLAMA_KV_CACHE_INITIAL_TOKENS") != "" ||
+		embedding || opts.HostKVRecovery || architecture == inkling2Architecture || opts.NumGPU == 0 ||
+		len(gpus) != 1 || !strings.EqualFold(gpus[0].Library, "CUDA") {
+		return false
+	}
+	if unified := envconfig.Var("GGML_CUDA_ENABLE_UNIFIED_MEMORY"); unified != "" && strings.Trim(unified, "0") != "" {
+		return false
+	}
+	limit := gpuNativeEnvironment(opts, "WILDLLAMA_KV_HOST_MIB")
+	return limit == "" || strings.Trim(limit, "0") != ""
+}
+
 func setKVCacheInitialEnvironment(environment map[string]string, tokens int) {
 	environment["WILDLLAMA_KV_CACHE_INITIAL_TOKENS"] = strconv.Itoa(tokens)
 }

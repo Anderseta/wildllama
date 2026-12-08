@@ -1,0 +1,1139 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1492,7 +1492,7 @@
+ #else
+                    "",
+ #endif
+-                   R"json("WILDLLAMA_QWEN4_LOOP","WILDLLAMA_FP8_KV","WILDLLAMA_GRAPH_VARIANTS_MIB","WILDLLAMA_DRY_BACKEND","WILDLLAMA_DECODE_OVERLAP","WILDLLAMA_MTP_DEVICE_STATE","WILDLLAMA_MTP_DEVICE_STATE_MIB","GGML_CUDA_DENSE_OPT","WILDLLAMA_KV_CACHE_PAGING","WILDLLAMA_VERIFY_DEVICE_MIB","WILDLLAMA_PREFIX_DISK_PAGE_CACHE_MIB","WILDLLAMA_PAGED_ATTENTION","WILDLLAMA_COMPUTE_GROWTH","WILDLLAMA_COMPACT_ATTN_MASK","WILDLLAMA_CUDA_POOL_TRIM","WILDLLAMA_PAGED_DRAFT","WILDLLAMA_MMPROJ_ON_DEMAND","WILDLLAMA_PREFIX_RAM_ADAPTIVE","WILDLLAMA_GDN_COMPACT_ROLLBACK","WILDLLAMA_MTP_SELECTIVE_CATCHUP","WILDLLAMA_GPU_THINKING_SAMPLE","WILDLLAMA_CUDA_IQ3_COLUMN_REUSE","WILDLLAMA_MTP_BLOCK_VERIFY","WILDLLAMA_MTP_BLOCK_PREVIEW","WILDLLAMA_CUDA_Q4_HEAD_SINGLE","WILDLLAMA_MTP_PROPOSAL_TUNE","WILDLLAMA_MTP_DYNAMIC_VOCAB","WILDLLAMA_MTP_GPU_DISTRIBUTION","WILDLLAMA_GDN_COMPACT_EXTENDED","WILDLLAMA_CUDA_IQ3_FAST_SIGN","WILDLLAMA_MTP_GPU_VERIFY","WILDLLAMA_MTP_PACKED_HEAD","WILDLLAMA_GDN_REUSE_REPLAY","WILDLLAMA_NGRAM_FEEDBACK","WILDLLAMA_CUDA_TOKEN_REUSE","WILDLLAMA_CUDA_L2_REUSE","WILDLLAMA_IMAGE_HANDOFF_MIB","WILDLLAMA_EXACT_GPU_TOP_K","WILDLLAMA_MTP_EDIT_LOOKUP","WILDLLAMA_MTP_REUSE_TARGET_FENCE","WILDLLAMA_MTP_RESPONSE_LOOKUP","WILDLLAMA_MTP_AUTO_STRATEGY","WILDLLAMA_MTP_EARLY_STOP","WILDLLAMA_SINGLE_PREFILL_TUNE","WILDLLAMA_CHECKPOINT_DIRECT_READ"]})json");
++                   R"json("WILDLLAMA_KV_HOST_MIB","WILDLLAMA_QWEN4_LOOP","WILDLLAMA_FP8_KV","WILDLLAMA_GRAPH_VARIANTS_MIB","WILDLLAMA_DRY_BACKEND","WILDLLAMA_DECODE_OVERLAP","WILDLLAMA_MTP_DEVICE_STATE","WILDLLAMA_MTP_DEVICE_STATE_MIB","GGML_CUDA_DENSE_OPT","WILDLLAMA_KV_CACHE_PAGING","WILDLLAMA_VERIFY_DEVICE_MIB","WILDLLAMA_PREFIX_DISK_PAGE_CACHE_MIB","WILDLLAMA_PAGED_ATTENTION","WILDLLAMA_COMPUTE_GROWTH","WILDLLAMA_COMPACT_ATTN_MASK","WILDLLAMA_CUDA_POOL_TRIM","WILDLLAMA_PAGED_DRAFT","WILDLLAMA_MMPROJ_ON_DEMAND","WILDLLAMA_PREFIX_RAM_ADAPTIVE","WILDLLAMA_GDN_COMPACT_ROLLBACK","WILDLLAMA_MTP_SELECTIVE_CATCHUP","WILDLLAMA_GPU_THINKING_SAMPLE","WILDLLAMA_CUDA_IQ3_COLUMN_REUSE","WILDLLAMA_MTP_BLOCK_VERIFY","WILDLLAMA_MTP_BLOCK_PREVIEW","WILDLLAMA_CUDA_Q4_HEAD_SINGLE","WILDLLAMA_MTP_PROPOSAL_TUNE","WILDLLAMA_MTP_DYNAMIC_VOCAB","WILDLLAMA_MTP_GPU_DISTRIBUTION","WILDLLAMA_GDN_COMPACT_EXTENDED","WILDLLAMA_CUDA_IQ3_FAST_SIGN","WILDLLAMA_MTP_GPU_VERIFY","WILDLLAMA_MTP_PACKED_HEAD","WILDLLAMA_GDN_REUSE_REPLAY","WILDLLAMA_NGRAM_FEEDBACK","WILDLLAMA_CUDA_TOKEN_REUSE","WILDLLAMA_CUDA_L2_REUSE","WILDLLAMA_IMAGE_HANDOFF_MIB","WILDLLAMA_EXACT_GPU_TOP_K","WILDLLAMA_MTP_EDIT_LOOKUP","WILDLLAMA_MTP_REUSE_TARGET_FENCE","WILDLLAMA_MTP_RESPONSE_LOOKUP","WILDLLAMA_MTP_AUTO_STRATEGY","WILDLLAMA_MTP_EARLY_STOP","WILDLLAMA_SINGLE_PREFILL_TUNE","WILDLLAMA_CHECKPOINT_DIRECT_READ"]})json");
+             exit(0);
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1249,7 +1249,30 @@
+     auto mparams = common_model_params_to_llama(params);
+     auto cparams = common_context_params_to_llama(params);
+ 
+-    if (params.fit_params) {
++    struct initial_kv_budget {
++        using swap_fn = size_t (*)(size_t);
++        swap_fn swap = nullptr;
++        size_t previous = SIZE_MAX;
++        using floors_fn = const size_t * (*)(const size_t *);
++        floors_fn floors = nullptr;
++        const size_t * previous_floors = nullptr;
++        ~initial_kv_budget() {
++            if (swap) { swap(previous); }
++            if (floors) { floors(previous_floors); }
++        }
++    } kv_budget;
++    const auto cuda_reg = ggml_backend_reg_by_name("CUDA");
++    const auto supports_host = cuda_reg ? reinterpret_cast<bool (*)(ggml_backend_buffer_type_t)>(
++            ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_kv_host_supported")) : nullptr;
++    const bool fixed_kv_budget = !params.fit_params && mparams.gpu_vram_limit_mib && mparams.n_gpu_layers != 0 &&
++            !model_only && !params.embedding && cparams.offload_kqv && supports_host &&
++            ggml_backend_reg_dev_count(cuda_reg) == 1 &&
++            supports_host(ggml_backend_dev_buffer_type(ggml_backend_reg_dev_get(cuda_reg, 0)));
++    if (!params.fit_params && params.auto_moe_cache()) {
++        LOG_WRN("%s: automatic expert cache requires --fit on; using the requested placement without an expert cache\n", __func__);
++    }
++    if (params.fit_params || fixed_kv_budget) {
++        size_t kv_gpu_room = SIZE_MAX;
+         COM_TRC("%s", "fitting params to device memory ...\n");
+         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
+ 
+@@ -1274,7 +1297,10 @@
+             /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+         };
+ 
+-        common_fit_generation(params.model.path.c_str(), &mparams, &cparams,
++        auto fixed_model = mparams;
++        auto fixed_context = cparams;
++        common_fit_tiered(params.model.path.c_str(), fixed_kv_budget ? &fixed_model : &mparams,
++            fixed_kv_budget ? &fixed_context : &cparams,
+             params.tensor_split,
+             params.tensor_buft_overrides.data(),
+             params.fit_params_target.data(),
+@@ -1282,9 +1308,18 @@
+             has_draft || spec_mtp ? &extra : nullptr,
+             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+             !model_only && !params.embedding, params.mmproj.path.empty(), vision,
+-            params.auto_moe_cache(), params.moe_cache_size == common_params::moe_cache_auto_keep_placement);
+-    } else if (params.auto_moe_cache()) {
+-        LOG_WRN("%s: automatic expert cache requires --fit on; using the requested placement without an expert cache\n", __func__);
++            params.fit_params && params.auto_moe_cache(), params.moe_cache_size == common_params::moe_cache_auto_keep_placement, &kv_gpu_room, fixed_kv_budget);
++        const auto reg = ggml_backend_reg_by_name("CUDA");
++        kv_budget.floors = reg ? reinterpret_cast<initial_kv_budget::floors_fn>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_cuda_swap_kv_fit_floors")) : nullptr;
++        if (kv_budget.floors && params.fit_params_target.size() >= llama_max_devices()) {
++            kv_budget.previous_floors = kv_budget.floors(params.fit_params_target.data());
++        } else { kv_budget.floors = nullptr; }
++        if (kv_gpu_room != SIZE_MAX) {
++            kv_budget.swap = reg ? reinterpret_cast<initial_kv_budget::swap_fn>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_cuda_swap_kv_initial_room")) : nullptr;
++            if (kv_budget.swap) { kv_budget.previous = kv_budget.swap(kv_gpu_room); }
++        }
+     }
+ 
+     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+diff --git a/common/fit.cpp b/common/fit.cpp
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -1,5 +1,6 @@
+ #include "fit.h"
+ #include "common.h"
++#include "ggml-kv-host-limit.h"
+ 
+ #include "json.h"
+ #include "log.h"
+@@ -38,7 +39,7 @@
+         uint32_t & hp_n_ctx_train,
+         uint32_t & hp_n_expert,
+         ggml_log_level log_level, bool * causal_generation = nullptr, bool * cpu_vision_supported = nullptr,
+-        size_t * cacheable_experts = nullptr) {
++        size_t * cacheable_experts = nullptr, size_t * tierable = nullptr) {
+     constexpr size_t staging_bytes = 4*1024*1024 + 8192;
+     if (mparams->moe_ram_limit > (size_t) INT64_MAX - staging_bytes) {
+         throw std::runtime_error("MoE RAM allowance overflows host memory accounting");
+@@ -89,6 +90,7 @@
+     }
+     if (cacheable_experts) { *cacheable_experts = llama_model_cacheable_expert_bytes(model); }
+     const size_t nd = llama_model_n_devices(model);
++    if (tierable) { *tierable = nd == 1 ? llama_get_tierable_kv(ctx, llama_model_get_device(model, 0)) : 0; }
+     std::vector<llama_device_memory_data> ret(nd + 1);
+ 
+     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
+@@ -205,7 +207,7 @@
+         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
+         size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level,
+         bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
+-        bool moe_cache_auto, bool moe_cache_keep_placement) {
++        bool moe_cache_auto, bool moe_cache_keep_placement, size_t * kv_gpu_room, bool fixed_placement) {
+     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
+     }
+@@ -290,10 +292,10 @@
+     bool causal_generation = false, cpu_vision_supported = false;
+     // Separate speculative contexts can reserve device memory outside the projected graph.
+     const bool auto_bank = moe_cache_auto && !extra && !mparams->gpu_exclusive;
+-    size_t cacheable_experts = 0;
++    size_t cacheable_experts = 0, tierable = 0;
+     dmds_t dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex,
+         log_level, generation ? &causal_generation : nullptr, vision ? &cpu_vision_supported : nullptr,
+-        auto_bank ? &cacheable_experts : nullptr);
++        auto_bank ? &cacheable_experts : nullptr, kv_gpu_room ? &tierable : nullptr);
+ 
+     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
+     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
+@@ -305,7 +307,7 @@
+         if (n_streams > 1) {
+             LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
+                 __func__, n_ctx_max, n_streams);
+-            dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
++            dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, nullptr, nullptr, kv_gpu_room ? &tierable : nullptr);
+         }
+     }
+     add_extra_memory(dmds_full);
+@@ -327,6 +329,18 @@
+         }
+     }
+ 
++    size_t kv_workspace = 0;
++    if (kv_gpu_room && causal_generation && cparams->offload_kqv && nd == 1 && tierable) {
++        const auto reg = ggml_backend_dev_backend_reg(devs[0]);
++        const auto workspace = reinterpret_cast<size_t (*)(ggml_backend_buffer_type_t)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_startup_workspace"));
++        if (workspace) {
++            kv_workspace = workspace(ggml_backend_dev_buffer_type(devs[0]));
++            // An independent speculative context can acquire another BLAS handle and scratch pool.
++            if (extra && !dmds_extra.empty() && dmds_extra[0].mb.total()) { kv_workspace *= 2; }
++        }
++    }
++
+     // Verify the selected expert-bank graph before committing it. Its tensor maps,
+     // alignment and workspace differ from the no-cache graph. No weights are read.
+     auto try_bank = [&](const dmds_t & baseline, size_t expert_bytes) {
+@@ -334,7 +348,7 @@
+         const auto & gpu = baseline.front();
+         const size_t cap = mparams->gpu_vram_limit_mib < (SIZE_MAX >> 20) ?
+                 mparams->gpu_vram_limit_mib * size_t(MiB) : SIZE_MAX;
+-        const size_t projector = vision ? vision->bytes_on(devs[0]) : 0;
++        const size_t projector = (vision ? vision->bytes_on(devs[0]) : 0) + kv_workspace;
+         const size_t available = llama_moe_budget::available_bank(gpu.free, margins_s[0], cap, projector,
+                 gpu.mb.total(), SIZE_MAX);
+         size_t bank = std::min(available / MiB, (expert_bytes - 1) / MiB + 1) * MiB;
+@@ -423,7 +437,7 @@
+         LOG_TRC("%s: projected to use %" PRId64 " MiB of device memory vs. %" PRId64 " MiB of free device memory\n",
+             __func__, sum_projected_used/MiB, sum_free/MiB);
+         if (nd == 1) {
+-            if (projected_free_per_device[0] >= margins[0]) {
++            if (projected_free_per_device[0] - int64_t(kv_workspace) >= margins[0]) {
+                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
+                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
+                 try_bank(dmds_full, cacheable_experts);
+@@ -433,8 +447,8 @@
+             // expert bank before moving computation off the GPU. Measure the graph
+             // with the draft/projector and never exceed the specified bank budget.
+             const char * loop = std::getenv("WILDLLAMA_QWEN4_LOOP");
+-            if (loop && std::strcmp(loop, "t3") == 0 && hp_ngl == 72 && mparams->moe_ram_limit && cparams->moe_cache_size > 0) {
+-                const int64_t deficit = margins[0] - projected_free_per_device[0];
++            if (!fixed_placement && loop && std::strcmp(loop, "t3") == 0 && hp_ngl == 72 && mparams->moe_ram_limit && cparams->moe_cache_size > 0) {
++                const int64_t deficit = margins[0] - projected_free_per_device[0] + int64_t(kv_workspace);
+                 const int64_t bank = int64_t(cparams->moe_cache_size) - deficit - 64*MiB;
+                 if (bank >= 256*MiB) {
+                     auto trial = *cparams;
+@@ -443,7 +457,7 @@
+                         auto measured = common_get_device_memory_data_impl(path_model, mparams, &trial, devs,
+                                 hp_ngl, hp_nct, hp_nex, log_level);
+                         add_extra_memory(measured);
+-                        if (int64_t(measured[0].free) - int64_t(measured[0].mb.total()) >= margins[0]) {
++                        if (int64_t(measured[0].free) - int64_t(measured[0].mb.total()) - int64_t(kv_workspace) >= margins[0]) {
+                             cparams->moe_cache_size = trial.moe_cache_size;
+                             LOG_INF("%s: Looped T3 fitted expert bank to %zu MiB, retaining GPU layers\n", __func__, trial.moe_cache_size / MiB);
+                             return;
+@@ -467,6 +481,28 @@
+             }
+         }
+     }
++
++    // Keep the original context, layer placement and microbatch if spilling *only target
++    // attention KV* pays the deficit. The dry run includes recurrent state, graph buffers,
++    // the speculative context and MoE weights in their respective budgets.
++    if (kv_gpu_room && causal_generation && cparams->offload_kqv && nd == 1 && tierable) {
++        const int64_t deficit = margins[0] - projected_free_per_device[0] + int64_t(kv_workspace);
++        const auto & host = dmds_full.back();
++        const int64_t free_host = host.free - 512*MiB;
++        // Allow for a rounded physical mapping at the device/host boundary.
++        if (deficit > 0 && uint64_t(deficit) <= tierable && free_host > 0) {
++            const uint64_t spill = uint64_t(deficit) + 2*MiB;
++            if (spill <= ggml_kv_host_limit() && host.mb.total() <= uint64_t(free_host) &&
++                    spill <= uint64_t(free_host) - host.mb.total()) {
++                *kv_gpu_room = tierable - size_t(deficit);
++                LOG_INF("%s: retaining context and GPU layers; up to %zu MiB of initial target KV on GPU, overflow in RAM\n",
++                        __func__, *kv_gpu_room / size_t(MiB));
++                return;
++            }
++        }
++    }
++
++    if (fixed_placement) { return; } // --fit off: only the physical KV split may change.
+ 
+     // Compare full-layer layouts using allocation-free graphs before considering partial weights.
+     // The speculative context is separate and retains its originally measured placement.
+@@ -498,6 +534,7 @@
+                     if (devices != devs) { return false; }
+                     add_extra_memory(usage);
+                     const auto & gpu = usage.front();
++                    if (!gpu_kv && usage.back().mb.context > ggml_kv_host_limit()) { return false; }
+                     if (int64_t(gpu.mb.total()) > std::min(device.free, gpu.free) - margin || !within_cap(gpu) ||
+                         ((!gpu_kv || host_vision) && !fits_host(usage.back(), host_vision))) {
+                         return false;
+@@ -833,7 +870,7 @@
+         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
+         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
+             path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, nullptr,
+-            auto_bank ? &cacheable_experts : nullptr);
++            auto_bank ? &cacheable_experts : nullptr, kv_gpu_room ? &tierable : nullptr);
+         add_extra_memory(dmds_cpu_moe);
+         if (auto_bank && !moe_cache_keep_placement && nd == 1 && cacheable_experts) {
+             const auto & gpu = dmds_cpu_moe[0];
+@@ -1133,10 +1170,25 @@
+         const common_fit_extra_model * extra,
+         ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
+         bool moe_cache_auto, bool moe_cache_keep_placement) {
++    return common_fit_tiered(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min,
++        extra, log_level, generation, allow_smaller_ubatch, vision, moe_cache_auto, moe_cache_keep_placement, nullptr);
++}
++
++enum common_params_fit_status common_fit_tiered(
++        const char * path_model,
++        llama_model_params * mparams,
++        llama_context_params * cparams,
++        float * tensor_split,
++        llama_model_tensor_buft_override * tensor_buft_overrides,
++        size_t * margins,
++        uint32_t n_ctx_min,
++        const common_fit_extra_model * extra,
++        ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
++        bool moe_cache_auto, bool moe_cache_keep_placement, size_t * kv_gpu_room, bool fixed_placement) {
+     const int64_t t0_us = llama_time_us();
+     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
+     try {
+-        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, generation, allow_smaller_ubatch, vision, moe_cache_auto, moe_cache_keep_placement);
++        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, generation, allow_smaller_ubatch, vision, moe_cache_auto, moe_cache_keep_placement, kv_gpu_room, fixed_placement);
+         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
+     } catch (const common_params_fit_exception & e) {
+         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
+diff --git a/common/fit.h b/common/fit.h
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -64,6 +64,13 @@
+         ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
+         bool moe_cache_auto, bool moe_cache_keep_placement);
+ 
++common_params_fit_status common_fit_tiered(
++        const char * path_model, llama_model_params * mparams, llama_context_params * cparams,
++        float * tensor_split, llama_model_tensor_buft_override * tensor_buft_overrides,
++        size_t * margins, uint32_t n_ctx_min, const common_fit_extra_model * extra,
++        ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
++        bool moe_cache_auto, bool moe_cache_keep_placement, size_t * kv_gpu_room, bool fixed_placement = false);
++
+ // print estimated memory to stdout
+ void common_fit_print(
+                          const char * path_model,
+diff --git a/ggml/include/ggml-cuda-kv-growth.h b/ggml/include/ggml-cuda-kv-growth.h
+--- a/ggml/include/ggml-cuda-kv-growth.h
++++ b/ggml/include/ggml-cuda-kv-growth.h
+@@ -4,7 +4,7 @@
+ #include <stdint.h>
+ 
+ // Optional CUDA VMM storage. Logical buffer size/address stay fixed; only mapped
+-// physical pages consume the existing CUDA allocation quota. Never host-paged.
++// device pages consume CUDA quota. Compatible VMM buffers may map overflow pages in host RAM.
+ struct ggml_backend_cuda_kv_growth_api {
+     uint32_t version;
+     size_t (*granularity)(ggml_backend_buffer_type_t);
+diff --git a/ggml/include/ggml-kv-host-limit.h b/ggml/include/ggml-kv-host-limit.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/include/ggml-kv-host-limit.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++#include <limits>
++
++// Empty inherits automatic admission. Zero explicitly disables host spill.
++inline uint64_t ggml_kv_host_limit() {
++    const char * value = std::getenv("WILDLLAMA_KV_HOST_MIB");
++    if (!value || !*value) { return std::numeric_limits<uint64_t>::max(); }
++    uint64_t mib = 0;
++    for (; *value; ++value) {
++        if (*value < '0' || *value > '9') { return 0; }
++        mib = mib * 10 + (*value - '0');
++        if (mib > 2097152) { return 0; }
++    }
++    return mib << 20;
++}
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -44,6 +44,10 @@
+ // Includes retained pool allocations and cuBLAS workspaces in an enabled device budget.
+ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
+ cudaError_t ggml_cuda_device_free(void * ptr, int device);
++// Track the primary BLAS workspace until it is allocated, so KV cannot spend it first.
++size_t ggml_cuda_blas_workspace_bytes(int device);
++bool ggml_cuda_expect_blas_workspace(int device);
++void ggml_cuda_resolve_blas_workspace(int device, bool & expected);
+ 
+ #define STRINGIZE_IMPL(...) #__VA_ARGS__
+ #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
+@@ -1627,9 +1631,12 @@
+     }
+ #endif // USE_CUDA_GRAPH
+ 
++    bool primary_blas_expected = false;
++
+     explicit ggml_backend_cuda_context(int device) :
+         device(device),
+         name(GGML_CUDA_NAME + std::to_string(device)) {
++        primary_blas_expected = ggml_cuda_expect_blas_workspace(device);
+     }
+ 
+     ggml_cuda_stream_context concurrent_stream_context;
+@@ -1656,10 +1663,10 @@
+             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2))
+             if (cublas_workspace_sizes[device] == 0) {
+-                const int cc = ggml_cuda_info().devices[device].cc;
+-                cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
++                cublas_workspace_sizes[device] = ggml_cuda_blas_workspace_bytes(device);
+             }
+             CUDA_CHECK(ggml_cuda_device_malloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device], device));
++            if (curr_stream_no == 0) { ggml_cuda_resolve_blas_workspace(device, primary_blas_expected); }
+             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
+ #endif
+         }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -243,6 +243,29 @@
+ 
+ static constexpr size_t GGML_CUDA_DRIVER_HEADROOM = 64*1024*1024;
+ 
++// Primary cuBLAS handles are lazy. A decode-only warmup may never materialize the
++// workspace needed by the first batched prompt. This is an admission allowance,
++// not an allocation. Once the real workspace is charged it must not count twice.
++static std::atomic<size_t> ggml_cuda_pending_blas[GGML_CUDA_MAX_DEVICES] {};
++size_t ggml_cuda_blas_workspace_bytes(int device) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2))
++    return (ggml_cuda_info().devices[device].cc >= GGML_CUDA_CC_HOPPER ? 32u : 4u) << 20;
++#else
++    GGML_UNUSED(device); return 0;
++#endif
++}
++bool ggml_cuda_expect_blas_workspace(int device) {
++    const size_t bytes = ggml_cuda_blas_workspace_bytes(device);
++    if (bytes) { ggml_cuda_pending_blas[ggml_cuda_get_physical_device(device)].fetch_add(bytes, std::memory_order_relaxed); }
++    return bytes != 0;
++}
++void ggml_cuda_resolve_blas_workspace(int device, bool & expected) {
++    if (!expected) { return; }
++    ggml_cuda_pending_blas[ggml_cuda_get_physical_device(device)].fetch_sub(ggml_cuda_blas_workspace_bytes(device), std::memory_order_relaxed);
++    expected = false;
++}
++
++
+ // Reserve quota before touching the driver. Pending reservations count against
+ // concurrent allocations but are not reported as successful live allocations.
+ struct ggml_cuda_memory_reservation {
+@@ -253,7 +276,7 @@
+     bool valid = false;
+     bool committed = false;
+ 
+-    ggml_cuda_memory_reservation(int device, size_t size, bool kv_pages = false) :
++    ggml_cuda_memory_reservation(int device, size_t size, bool kv_pages = false, bool try_host = false, size_t kv_floor = GGML_CUDA_DRIVER_HEADROOM) :
+         physical_device(ggml_cuda_get_physical_device(device)), size(size) {
+         auto & policy = state.devices[physical_device];
+         if (!state.activated.load(std::memory_order_acquire)) {
+@@ -279,16 +302,20 @@
+         size_t free_bytes = 0, total_bytes = 0;
+         const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+         const bool no_headroom = info != cudaSuccess || policy.pending > free_bytes || size > free_bytes - policy.pending ||
+-                                 free_bytes - policy.pending - size < GGML_CUDA_DRIVER_HEADROOM;
++                                 free_bytes - policy.pending - size < kv_floor;
++        const size_t pending_blas = try_host ? ggml_cuda_pending_blas[physical_device].load(std::memory_order_relaxed) : 0;
++        const bool blas_denied = pending_blas && ((policy.limit && pending_blas > policy.limit - std::min(requested, policy.limit)) ||
++                (!no_headroom && pending_blas > free_bytes - policy.pending - size - kv_floor));
+         const bool kv_reserve_denied = kv_pages && !overflow && !no_headroom &&
+             !policy.kv_warmup.admits(requested, policy.limit, free_bytes - policy.pending - size, GGML_CUDA_DRIVER_HEADROOM);
+-        if (kv_reserve_denied) {
++        if (kv_reserve_denied && !try_host) {
+             GGML_LOG_WARN("KV growth: keeping %.2f MiB for measured transient allocations and %.2f MiB of device headroom\n",
+                           policy.kv_warmup.transient/1048576.0,
+                           std::max(policy.kv_warmup.desktop, GGML_CUDA_DRIVER_HEADROOM)/1048576.0);
+         }
+-        if (overflow || (policy.limit && requested > policy.limit) || no_headroom || kv_reserve_denied) {
++        if (overflow || (policy.limit && requested > policy.limit) || no_headroom || blas_denied || kv_reserve_denied) {
+             ++policy.denied;
++            if (try_host) { return; }
+             GGML_LOG_ERROR("%s: GPU %d allocation denied: request %.2f MiB, managed %.2f MiB, pending %.2f MiB, "
+                            "limit %.2f MiB, driver free %.2f MiB, headroom %.2f MiB\n", __func__, physical_device,
+                            size/1048576.0, policy.used/1048576.0, policy.pending/1048576.0,
+@@ -1041,6 +1068,7 @@
+ static std::atomic<int> ggml_cuda_lock_counter;
+ 
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
++    ggml_cuda_resolve_blas_workspace(device, primary_blas_expected);
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+ 
+@@ -1079,6 +1107,20 @@
+ 
+ 
+ // cuda buffer
++
++// Scoped to the thread constructing a fitted target context. Later token growth uses live budgets.
++static thread_local size_t ggml_kv_initial_room = SIZE_MAX;
++static thread_local const size_t * ggml_kv_fit_floors = nullptr;
++static const size_t * ggml_cuda_swap_kv_fit_floors(const size_t * floors) {
++    const size_t * previous = ggml_kv_fit_floors;
++    ggml_kv_fit_floors = floors;
++    return previous;
++}
++static size_t ggml_cuda_swap_kv_initial_room(size_t room) {
++    const size_t previous = ggml_kv_initial_room;
++    ggml_kv_initial_room = room;
++    return previous;
++}
+ 
+ #include "ggml-cuda/kv-growth.cuh"
+ 
+@@ -1300,6 +1342,28 @@
+ #else
+     GGML_UNUSED(buft); return 0;
+ #endif
++}
++
++// Preserve the ordinary contiguous allocation and single clear when full KV fits.
++static ggml_backend_buffer_t ggml_cuda_kv_try_full_device(ggml_backend_buffer_type_t buft, size_t bytes) {
++    if (!bytes || bytes > ggml_kv_initial_room) { return nullptr; }
++    const int device = static_cast<ggml_backend_cuda_buffer_type_context *>(buft->context)->device;
++    ggml_cuda_set_device(device);
++    const ggml_kv_host_location location(device, ggml_cuda_kv_granularity(buft));
++    if (!location.enabled) { return nullptr; }
++    ggml_cuda_memory_reservation reservation(device, bytes, true, true, location.free_gpu_floor);
++    if (!reservation.valid || (!reservation.tracked && !location.free_after(bytes))) { return nullptr; }
++    auto ctx = std::make_unique<ggml_backend_cuda_buffer_context>(device, nullptr);
++    void * ptr = nullptr;
++    auto err = cudaMalloc(&ptr, bytes);
++    if (err == cudaErrorMemoryAllocation) { (void) cudaGetLastError(); return nullptr; }
++    CUDA_CHECK(err);
++    if (!reservation.commit(ptr)) { CUDA_CHECK(cudaFree(ptr)); return nullptr; }
++    ctx->dev_ptr = ptr;
++    auto * buffer = ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx.get(), bytes);
++    ctx.release();
++    if (ggml_kv_initial_room != SIZE_MAX) { ggml_kv_initial_room -= bytes; }
++    return buffer;
+ }
+ 
+ static ggml_backend_buffer_t ggml_cuda_kv_reserve(ggml_backend_buffer_type_t buft, size_t size) {
+@@ -1334,6 +1398,24 @@
+     if (!buffer || !ggml_backend_buffer_is_cuda(buffer)) { return SIZE_MAX; }
+     auto * ctx=static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+     return ctx->kv_vmm ? ctx->kv_vmm->committed() : buffer->size;
++}
++
++static size_t ggml_cuda_kv_host_committed(ggml_backend_buffer_t buffer) {
++    if (!buffer || !ggml_backend_buffer_is_cuda(buffer)) { return 0; }
++    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
++    return ctx->kv_vmm ? ctx->kv_vmm->host_committed() : 0;
++}
++
++static size_t ggml_cuda_kv_startup_workspace(ggml_backend_buffer_type_t buft) {
++    const int device = static_cast<ggml_backend_cuda_buffer_type_context *>(buft->context)->device;
++    return ggml_cuda_blas_workspace_bytes(device) + ggml_cuda_kv_granularity(buft);
++}
++
++static bool ggml_cuda_kv_host_supported(ggml_backend_buffer_type_t buft) {
++    const size_t page = ggml_cuda_kv_granularity(buft);
++    if (!page) { return false; }
++    const int device = static_cast<ggml_backend_cuda_buffer_type_context *>(buft->context)->device;
++    return ggml_kv_host_location(device, page).enabled;
+ }
+ 
+ static bool ggml_cuda_kv_range_committed(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+@@ -7901,6 +7983,12 @@
+         return const_cast<ggml_backend_cuda_upload_api *>(&ggml_cuda_upload_api);
+     }
+ #endif
++    if (strcmp(name, "ggml_cuda_kv_host_committed") == 0) { return (void *) ggml_cuda_kv_host_committed; }
++    if (strcmp(name, "ggml_cuda_kv_try_full_device") == 0) { return (void *) ggml_cuda_kv_try_full_device; }
++    if (strcmp(name, "ggml_cuda_kv_startup_workspace") == 0) { return (void *) ggml_cuda_kv_startup_workspace; }
++    if (strcmp(name, "ggml_cuda_swap_kv_fit_floors") == 0) { return (void *) ggml_cuda_swap_kv_fit_floors; }
++    if (strcmp(name, "ggml_cuda_swap_kv_initial_room") == 0) { return (void *) ggml_cuda_swap_kv_initial_room; }
++    if (strcmp(name, "ggml_cuda_kv_host_supported") == 0) { return (void *) ggml_cuda_kv_host_supported; }
+     if (strcmp(name, "ggml_backend_cuda_kv_growth_api") == 0) {
+         return const_cast<ggml_backend_cuda_kv_growth_api *>(&ggml_cuda_kv_growth_api);
+     }
+diff --git a/ggml/src/ggml-cuda/kv-growth.cuh b/ggml/src/ggml-cuda/kv-growth.cuh
+--- a/ggml/src/ggml-cuda/kv-growth.cuh
++++ b/ggml/src/ggml-cuda/kv-growth.cuh
+@@ -1,24 +1,29 @@
+ #pragma once
+ 
+ #include "ggml-kv-paging.h"
++
++#include "kv-host-tier.cuh"
+ 
+ // Included after the shared CUDA allocation policy, before device buffers.
+ struct ggml_cuda_kv_vmm {
+     int device;
+     size_t capacity, granularity;
+     uintptr_t address = 0;
+-    struct mapping { size_t offset, size; bool tracked; };
++    struct mapping { size_t offset, size; bool tracked, host; };
+     std::vector<mapping> mappings;
+     std::vector<uint8_t> pages;
+     std::mutex mutex;
+     uint8_t fill = 0;
+     size_t segment_pages;
++    size_t host_bytes = 0;
++    ggml_kv_host_location host_location;
+ 
+     ggml_cuda_kv_vmm(int device, size_t capacity, size_t granularity) :
+         device(device), capacity(capacity), granularity(granularity), pages(capacity/granularity, 0),
+         segment_pages(ggml_kv_paging_segment_pages(capacity, granularity,
+             ggml_kv_paging_enabled(std::getenv("WILDLLAMA_KV_CACHE_PAGING")) ||
+-            ggml_kv_paging_enabled(std::getenv("WILDLLAMA_PAGED_ATTENTION")))) {}
++            ggml_kv_paging_enabled(std::getenv("WILDLLAMA_PAGED_ATTENTION")))),
++        host_location(device, granularity) {}
+ 
+     ~ggml_cuda_kv_vmm() {
+ #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+@@ -27,9 +32,11 @@
+         size_t tracked = 0, untracked = 0;
+         for (const auto & m : mappings) {
+             CU_CHECK(cuMemUnmap(address+m.offset, m.size));
++            if (m.host) { continue; }
+             if (m.tracked) { tracked += m.size; } else { ++untracked; }
+         }
+         CU_CHECK(cuMemAddressFree(address, capacity));
++        ggml_kv_host_release(host_bytes);
+         ggml_cuda_memory_release_vmm(ggml_cuda_get_physical_device(device), tracked, untracked);
+ #endif
+     }
+@@ -40,42 +47,71 @@
+ #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+         std::lock_guard<std::mutex> lock(mutex);
+         const size_t first = offset/granularity, end = (offset+size+granularity-1)/granularity;
+-        size_t runs = 0;
+-        for (size_t i=first; i<end;) {
++        ggml_cuda_set_device(device);
++        const int physical = ggml_cuda_get_physical_device(device);
++        for (size_t i = first; i < end;) {
+             if (pages[i]) { ++i; continue; }
+-            ++runs; i = ggml_kv_paging_run_end(pages, i, end, segment_pages);
+-        }
+-        try { mappings.reserve(mappings.size()+runs); } catch (...) { return false; }
+-        ggml_cuda_set_device(device);
+-        for (size_t i=first; i<end;) {
+-            if (pages[i]) { ++i; continue; }
+-            const size_t start = i;
+-            i = ggml_kv_paging_run_end(pages, i, end, segment_pages);
+-            const size_t bytes = (i-start)*granularity;
+-            ggml_cuda_memory_reservation reservation(device, bytes, true);
+-            if (!reservation.valid) { return false; }
+-            CUmemAllocationProp prop = {};
+-            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+-            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+-            prop.location.id = ggml_cuda_get_physical_device(device);
+-            CUmemGenericAllocationHandle handle = 0;
+-            if (cuMemCreate(&handle, bytes, &prop, 0) != CUDA_SUCCESS) { return false; }
+-            const CUdeviceptr ptr = address+start*granularity;
+-            if (cuMemMap(ptr, bytes, 0, handle, 0) != CUDA_SUCCESS) { cuMemRelease(handle); return false; }
+-            CUmemAccessDesc access = {};
+-            access.location = prop.location; access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+-            if (cuMemSetAccess(ptr, bytes, &access, 1) != CUDA_SUCCESS) {
+-                cuMemUnmap(ptr,bytes); cuMemRelease(handle); return false;
+-            }
+-            const cudaError_t zero = cudaMemsetAsync(reinterpret_cast<void *>(ptr), fill, bytes, cudaStreamPerThread);
+-            const cudaError_t synced = cudaStreamSynchronize(cudaStreamPerThread);
+-            if (zero != cudaSuccess || synced != cudaSuccess) {
+-                cuMemUnmap(ptr,bytes); cuMemRelease(handle); (void)cudaGetLastError(); return false;
+-            }
+-            CU_CHECK(cuMemRelease(handle)); // the mapping retains the physical allocation
+-            reservation.commit();
+-            mappings.push_back({start*granularity,bytes,reservation.tracked});
+-            std::fill(pages.begin()+start,pages.begin()+i,uint8_t(1));
++            const size_t max_run = host_location.enabled ? std::max(size_t(1), (64u << 20) / granularity) : end - i;
++            const size_t stop = ggml_kv_paging_run_end(pages, i, i + std::min(max_run, end-i), segment_pages);
++            size_t count = stop - i;
++            if (mappings.size() == mappings.capacity()) {
++                try { mappings.reserve(mappings.size() + std::max(size_t(8), mappings.size()/2)); }
++                catch (const std::bad_alloc &) { return false; }
++            }
++            for (;;) {
++                size_t bytes = count * granularity;
++                const CUdeviceptr ptr = address + i * granularity;
++                ggml_cuda_memory_reservation reservation(device, bytes, true, host_location.enabled, host_location.free_gpu_floor);
++                CUmemAllocationProp prop = {};
++                prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++                prop.location = { CU_MEM_LOCATION_TYPE_DEVICE, physical };
++                CUmemGenericAllocationHandle handle = 0;
++                const bool fits = !host_location.enabled || (bytes <= ggml_kv_initial_room &&
++                    (reservation.tracked || host_location.free_after(bytes)));
++                CUresult status = reservation.valid && fits ? cuMemCreate(&handle, bytes, &prop, 0) : CUDA_ERROR_OUT_OF_MEMORY;
++                const bool host = status == CUDA_ERROR_OUT_OF_MEMORY;
++                if (host) {
++                    reservation.cancel();
++                    if (!host_location.enabled) { return false; }
++                    if (count > 1) { count /= 2; continue; }
++                    // No GPU page fits. Map the rest of this run with one host allocation.
++                    count = stop - i;
++                    bytes = count * granularity;
++                    if (!ggml_kv_host_create(host_location, bytes, handle)) { return false; }
++                } else if (status != CUDA_SUCCESS) { return false; }
++
++                status = cuMemMap(ptr, bytes, 0, handle, 0);
++                const bool mapped = status == CUDA_SUCCESS;
++                CUmemAccessDesc access = {};
++                access.location = prop.location;
++                access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++                if (mapped) { status = cuMemSetAccess(ptr, bytes, &access, 1); }
++                CU_CHECK(cuMemRelease(handle));
++                if (status == CUDA_SUCCESS) {
++                    const auto zero = cudaMemsetAsync(reinterpret_cast<void *>(ptr), fill, bytes, cudaStreamPerThread);
++                    const auto sync = cudaStreamSynchronize(cudaStreamPerThread);
++                    if (zero != cudaSuccess || sync != cudaSuccess) {
++                        (void) cudaGetLastError();
++                        status = CUDA_ERROR_UNKNOWN;
++                    }
++                }
++                if (status != CUDA_SUCCESS) {
++                    if (mapped) { CU_CHECK(cuMemUnmap(ptr, bytes)); }
++                    if (host) { ggml_kv_host_release(bytes); }
++                    return false;
++                }
++                if (host) {
++                    if (!host_bytes) { GGML_LOG_INFO("KV growth: GPU reading overflow pages from host RAM\n"); }
++                    host_bytes += bytes;
++                } else {
++                    reservation.commit();
++                    if (host_location.enabled && ggml_kv_initial_room != SIZE_MAX) { ggml_kv_initial_room -= bytes; }
++                }
++                mappings.push_back({i * granularity, bytes, reservation.tracked, host});
++                std::fill(pages.begin()+i, pages.begin()+i+count, uint8_t(1));
++                i += count;
++                break;
++            }
+         }
+         return true;
+ #else
+@@ -145,7 +181,12 @@
+             }
+             std::fill(pages.begin() + m.offset/granularity,
+                       pages.begin() + (m.offset + m.size)/granularity, uint8_t(0));
+-            ggml_cuda_memory_release_vmm(ggml_cuda_get_physical_device(device), m.tracked ? m.size : 0, m.tracked ? 0 : 1);
++            if (m.host) {
++                host_bytes -= m.size;
++                ggml_kv_host_release(m.size);
++            } else {
++                ggml_cuda_memory_release_vmm(ggml_cuda_get_physical_device(device), m.tracked ? m.size : 0, m.tracked ? 0 : 1);
++            }
+         }
+         mappings.resize(retained);
+         return true;
+@@ -153,6 +194,10 @@
+         GGML_UNUSED(keep); GGML_UNUSED(count); return false;
+ #endif
+     }
++    size_t host_committed() {
++        std::lock_guard<std::mutex> lock(mutex);
++        return host_bytes;
++    }
+     size_t committed() {
+         std::lock_guard<std::mutex> lock(mutex);
+         size_t bytes=0; for (const auto & m : mappings) { bytes+=m.size; } return bytes;
+diff --git a/ggml/src/ggml-cuda/kv-host-tier.cuh b/ggml/src/ggml-cuda/kv-host-tier.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/kv-host-tier.cuh
+@@ -0,0 +1,138 @@
++#pragma once
++
++#include "ggml-kv-host-limit.h"
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDA_VERSION >= 12030
++#define GGML_CUDA_KV_HOST_NUMA
++#endif
++
++struct ggml_kv_host_location {
++    bool enabled = false;
++    int node = 0;
++    int physical = 0;
++    size_t free_gpu_floor = GGML_CUDA_DRIVER_HEADROOM;
++
++    ggml_kv_host_location(int device, size_t page) {
++#ifdef GGML_CUDA_KV_HOST_NUMA
++        if (!ggml_kv_host_limit() || ggml_cuda_unified_memory_enabled()) { return; }
++        // The runner accepts a separate fit margin per device. Honor it even before
++        // warmup or when the user explicitly disabled warmup.
++        const char * margin = std::getenv("LLAMA_ARG_FIT_TARGET");
++        for (int n = 0; margin && n < device; ++n) {
++            const char * next = std::strchr(margin, ',');
++            if (next) { margin = next + 1; }
++        }
++        if (margin && *margin >= '0' && *margin <= '9') {
++            char * end = nullptr;
++            unsigned long long mib = std::strtoull(margin, &end, 10);
++            if ((*end == 0 || *end == ',') && mib <= (SIZE_MAX >> 20)) {
++                free_gpu_floor = std::max(free_gpu_floor, size_t(mib) << 20);
++            }
++        }
++        if (ggml_kv_fit_floors) {
++            // common_init passes the parsed CLI margin, which takes precedence over the environment.
++            free_gpu_floor = std::max(GGML_CUDA_DRIVER_HEADROOM, ggml_kv_fit_floors[device]);
++        }
++        int supported = 0;
++        physical = ggml_cuda_get_physical_device(device);
++        if (cuDeviceGetAttribute(&supported, static_cast<CUdevice_attribute>(141), // HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
++                                 physical) != CUDA_SUCCESS || !supported) { return; }
++        if (cuDeviceGetAttribute(&node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, physical) != CUDA_SUCCESS) { return; }
++        node = std::max(0, node);
++        CUmemAllocationProp prop = {};
++        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++        prop.location = { CU_MEM_LOCATION_TYPE_HOST_NUMA, node };
++        size_t granularity = 0;
++        enabled = cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS &&
++                  granularity != 0 && page % granularity == 0;
++#else
++        GGML_UNUSED(device); GGML_UNUSED(page);
++#endif
++    }
++    bool free_after(size_t bytes) const {
++        size_t free = 0, total = 0;
++        const size_t pending = ggml_cuda_pending_blas[physical].load(std::memory_order_relaxed);
++        return cudaMemGetInfo(&free, &total) == cudaSuccess && bytes <= free && free - bytes >= free_gpu_floor &&
++                pending <= free - bytes - free_gpu_floor;
++    }
++};
++
++#ifdef GGML_CUDA_KV_HOST_NUMA
++static std::mutex ggml_kv_host_mutex;
++static uint64_t ggml_kv_host_used = 0;
++
++#ifdef __linux__
++// MemAvailable describes the machine. Respect the current cgroup v2 and its
++// ancestors as well, including containers whose mount root is their own cgroup.
++static uint64_t ggml_kv_linux_headroom(uint64_t available) {
++    std::ifstream membership("/proc/self/cgroup");
++    std::string line;
++    while (std::getline(membership, line)) {
++        if (line.compare(0, 3, "0::") != 0) { continue; }
++        const std::filesystem::path root("/sys/fs/cgroup");
++        const auto relative = std::filesystem::path("/" + line.substr(3)).lexically_normal().relative_path();
++        auto dir = (root / relative).lexically_normal();
++        while (dir != root.parent_path()) {
++            uint64_t limit = 0, used = 0;
++            if (std::ifstream(dir / "memory.max") >> limit && std::ifstream(dir / "memory.current") >> used) {
++                available = std::min(available, limit - std::min(limit, used));
++            }
++            dir = dir.parent_path();
++        }
++        break;
++    }
++    return available;
++}
++#endif
++
++static uint64_t ggml_kv_available_ram() {
++#ifdef _WIN32
++    MEMORYSTATUSEX memory = {};
++    memory.dwLength = sizeof(memory);
++    return GlobalMemoryStatusEx(&memory) ? std::min(memory.ullAvailPhys, memory.ullAvailPageFile) : 0;
++#elif defined(__linux__)
++    std::ifstream info("/proc/meminfo");
++    std::string line;
++    while (std::getline(info, line)) {
++        unsigned long long kib = 0;
++        if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &kib) == 1) { return ggml_kv_linux_headroom(kib * 1024); }
++    }
++    return 0;
++#else
++    return 0;
++#endif
++}
++
++static bool ggml_kv_host_create(const ggml_kv_host_location & location, size_t bytes, CUmemGenericAllocationHandle & handle) {
++    std::lock_guard<std::mutex> lock(ggml_kv_host_mutex);
++    const uint64_t limit = ggml_kv_host_limit();
++    const uint64_t available = ggml_kv_available_ram();
++    constexpr uint64_t reserve = 512ull << 20;
++    if (ggml_kv_host_used > limit || bytes > limit - ggml_kv_host_used ||
++            available < reserve || bytes > available - reserve) { return false; }
++    CUmemAllocationProp prop = {};
++    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++    prop.location = { CU_MEM_LOCATION_TYPE_HOST_NUMA, location.node };
++    if (cuMemCreate(&handle, bytes, &prop, 0) != CUDA_SUCCESS) { return false; }
++    ggml_kv_host_used += bytes;
++    return true;
++}
++
++static void ggml_kv_host_release(size_t bytes) {
++    if (!bytes) { return; }
++    std::lock_guard<std::mutex> lock(ggml_kv_host_mutex);
++    GGML_ASSERT(ggml_kv_host_used >= bytes);
++    ggml_kv_host_used -= bytes;
++}
++#else
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++static bool ggml_kv_host_create(const ggml_kv_host_location &, size_t, CUmemGenericAllocationHandle &) { return false; }
++#endif
++static void ggml_kv_host_release(size_t) {}
++#endif
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -21,6 +21,7 @@
+ #include "llama-memory.h"
+ #include "llama-kv-cache.h"
+ #include "llama-memory-hybrid.h"
++#include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ #include <typeinfo>
+ #include "llama-mmap.h"
+@@ -6332,19 +6333,41 @@
+     ctx->set_nextn_layer_offset(offset);
+ }
+ 
++// Each admitted entry owns an independent allocation. Recurrence and the
++// per-batch indexer workspace are not attention KV.
++static std::array<const llama_kv_cache *, 2> llama_target_kv_caches(const llama_context * ctx) {
++    auto * memory = ctx ? ctx->get_memory() : nullptr;
++    if (!memory) { return {}; }
++    if (typeid(*memory) == typeid(llama_kv_cache)) {
++        return {static_cast<const llama_kv_cache *>(memory), nullptr};
++    }
++    if (typeid(*memory) == typeid(llama_memory_hybrid)) {
++        return {static_cast<const llama_memory_hybrid *>(memory)->get_mem_attn(), nullptr};
++    }
++    if (typeid(*memory) == typeid(llama_memory_hybrid_idx)) {
++        const auto * indexed = static_cast<const llama_memory_hybrid_idx *>(memory);
++        return {indexed->get_mem_attn(), indexed->get_mem_idx()};
++    }
++    return {};
++}
++
+ bool llama_get_kv_memory_stats(const struct llama_context * ctx, struct llama_kv_memory_stats * result) {
+-    if (!ctx || !result) { return false; }
+-    const auto * memory = ctx->get_memory();
+-    if (!memory) { return false; }
+-    const llama_kv_cache * attention = nullptr;
+-    if (typeid(*memory) == typeid(llama_kv_cache)) {
+-        attention = static_cast<const llama_kv_cache *>(memory);
+-    } else if (typeid(*memory) == typeid(llama_memory_hybrid)) {
+-        attention = static_cast<const llama_memory_hybrid *>(memory)->get_mem_attn();
+-    }
+-    // Derived/indexed memories can own additional caches, so a partial count
+-    // would be misleading. Leave their live commitment explicitly unknown.
+-    return attention && attention->physical_memory_stats(*result);
++    if (!result) { return false; }
++    const auto caches = llama_target_kv_caches(ctx);
++    if (!caches.front()) { return false; }
++    llama_kv_memory_stats total {};
++    for (const auto * kv : caches) {
++        if (!kv) { continue; }
++        llama_kv_memory_stats part {};
++        if (!kv->physical_memory_stats(part) ||
++            part.gpu_bytes > UINT64_MAX-total.gpu_bytes || part.host_bytes > UINT64_MAX-total.host_bytes ||
++            part.capacity_bytes > UINT64_MAX-total.capacity_bytes) { return false; }
++        total.gpu_bytes += part.gpu_bytes;
++        total.host_bytes += part.host_bytes;
++        total.capacity_bytes += part.capacity_bytes;
++    }
++    *result = total;
++    return true;
+ }
+ 
+ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
+@@ -6887,6 +6910,26 @@
+ // ext
+ //
+ 
++size_t llama_get_tierable_kv(const llama_context * ctx, ggml_backend_dev_t device) {
++    if (!ctx || !device || !llama_get_model(ctx)->hparams.no_alloc) { return 0; }
++    auto reg = ggml_backend_dev_backend_reg(device);
++    auto supported = reinterpret_cast<bool (*)(ggml_backend_buffer_type_t)>(
++        ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_host_supported"));
++    auto buft = ggml_backend_dev_buffer_type(device);
++    if (!supported || !supported(buft)) { return 0; }
++    size_t total = 0;
++    for (const auto * kv : llama_target_kv_caches(ctx)) {
++        if (!kv) { continue; }
++        const auto usage = kv->memory_breakdown();
++        const auto found = usage.find(buft);
++        if (found != usage.end()) {
++            if (found->second > SIZE_MAX-total) { return 0; }
++            total += found->second;
++        }
++    }
++    return total;
++}
++
+ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
+     return ctx->memory_breakdown();
+ }
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -148,6 +148,9 @@
+ LLAMA_API size_t llama_model_cacheable_expert_bytes(const struct llama_model * model);
+ 
+ 
++// Estimated CUDA KV bytes eligible for host-backed pages during a no-allocation fit.
++LLAMA_API size_t llama_get_tierable_kv(const llama_context * ctx, ggml_backend_dev_t device);
++
+ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+ 
+ // the backend buffers that a state write of this memory would touch - empty caches report none
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -585,8 +585,14 @@
+                 // Prefer conventional storage instead of increasing VRAM use.
+                 growth=nullptr;
+             }
+-            buf = growth ? llama_kv_growth_alloc(ctx.get(),buft,growth,growth_initial_tokens) :
+-                           ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
++            if (growth) {
++                buf = llama_kv_growth_alloc(ctx.get(), buft, growth, growth_initial_tokens);
++            } else if (llama_kv_host_supported(buft) &&
++                       ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft) >= llama_kv_growth_api(buft)->granularity(buft)) {
++                buf = llama_kv_growth_alloc(ctx.get(), buft, llama_kv_growth_api(buft), 0);
++            } else {
++                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
++            }
+         }
+         if (!buf) {
+             throw std::runtime_error("failed to allocate buffer for kv cache");
+@@ -1192,7 +1198,10 @@
+         } else {
+             // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
+             const auto * growth=growth_initial_tokens ? llama_kv_growth_api(buft) : nullptr;
+-            ret[buft] += growth ? growth->committed(buf.get()) : ggml_backend_buffer_get_size(buf.get());
++            const size_t host = llama_kv_host_bytes(buf.get());
++            const auto * measured = host && !growth ? llama_kv_growth_api(buft) : growth;
++            ret[buft] += (measured ? measured->committed(buf.get()) : ggml_backend_buffer_get_size(buf.get())) - host;
++            if (host) { ret[ggml_backend_cpu_buffer_type()] += host; }
+         }
+     }
+ 
+@@ -1212,12 +1221,15 @@
+             (type == GGML_BACKEND_DEVICE_TYPE_GPU && !ggml_backend_buft_is_host(buft));
+         const bool host = !gpu && (ggml_backend_buft_is_host(buft) || type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL);
+         if (!host && !gpu) { return false; }
+-        const auto * growth = growth_initial_tokens ? llama_kv_growth_api(buft) : nullptr;
++        const uint64_t spilled = gpu ? llama_kv_host_bytes(buf.get()) : 0;
++        const auto * growth = growth_initial_tokens || spilled ? llama_kv_growth_api(buft) : nullptr;
+         const uint64_t physical = growth ? growth->committed(buf.get()) : ggml_backend_buffer_get_size(buf.get());
+         const uint64_t capacity = ggml_backend_buffer_get_size(buf.get());
+         auto & used = gpu ? measured.gpu_bytes : measured.host_bytes;
+         if (physical > UINT64_MAX - used || capacity > UINT64_MAX - measured.capacity_bytes) { return false; }
+-        used += physical;
++        if (spilled > physical || spilled > UINT64_MAX - measured.host_bytes) { return false; }
++        measured.host_bytes += spilled;
++        used += physical - spilled;
+         measured.capacity_bytes += capacity;
+     }
+     result = measured;
+@@ -1659,7 +1671,7 @@
+             const size_t stride = tensor->nb[1];
+             const size_t offset = static_cast<uint8_t *>(tensor->data) - base + stride*growth_committed_tokens;
+             if (!api->commit(buf.get(), offset, stride*(tokens - growth_committed_tokens))) {
+-                LLAMA_LOG_ERROR("KV growth: cannot commit %u cells within available CUDA memory/quota; logical context remains %u\n",tokens,get_size());
++                LLAMA_LOG_ERROR("KV growth: cannot commit %u cells within GPU and host memory budgets; logical context remains %u\n",tokens,get_size());
+                 return false;
+             }
+         }
+diff --git a/src/llama-kv-growth.h b/src/llama-kv-growth.h
+--- a/src/llama-kv-growth.h
++++ b/src/llama-kv-growth.h
+@@ -34,11 +34,38 @@
+     return api && api->version==1 && api->granularity(buft) ? api : nullptr;
+ }
+ 
++inline bool llama_kv_host_supported(ggml_backend_buffer_type_t buft) {
++    const auto dev = ggml_backend_buft_get_device(buft);
++    if (!dev) { return false; }
++    const auto check = reinterpret_cast<bool (*)(ggml_backend_buffer_type_t)>(
++        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_cuda_kv_host_supported"));
++    return check && check(buft);
++}
++
++inline size_t llama_kv_host_bytes(ggml_backend_buffer_t buf) {
++    const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
++    if (!dev) { return 0; }
++    const auto count = reinterpret_cast<size_t (*)(ggml_backend_buffer_t)>(
++        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_cuda_kv_host_committed"));
++    return count ? count(buf) : 0;
++}
++
+ inline ggml_backend_buffer_t llama_kv_growth_alloc(ggml_context * ctx,ggml_backend_buffer_type_t buft,
+         const ggml_backend_cuda_kv_growth_api * api,uint32_t initial) {
+     const size_t total=ggml_backend_alloc_ctx_tensors_from_buft_size(ctx,buft);
+-    ggml_backend_buffer_ptr buffer(api->reserve(buft,total));
++    ggml_backend_buffer_ptr buffer;
++    if (!initial) {
++        const auto dev = ggml_backend_buft_get_device(buft);
++        const auto alloc = reinterpret_cast<ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t)>(
++            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_cuda_kv_try_full_device"));
++        if (alloc) { buffer.reset(alloc(buft, total)); }
++    }
++    if (!buffer) { buffer.reset(api->reserve(buft, total)); }
+     if (!buffer) { throw std::runtime_error("KV growth: cannot reserve CUDA virtual addresses"); }
++    // A fully committed layout also supports tiering, including transposed or multi-stream KV.
++    if (!initial && !api->commit(buffer.get(), 0, total)) {
++        throw std::runtime_error("KV growth: cannot commit full cache within GPU and host budgets");
++    }
+     auto allocator=ggml_tallocr_new(buffer.get());
+     for (auto * t=ggml_get_first_tensor(ctx);t;t=ggml_get_next_tensor(ctx,t)) {
+         if (!t->data) {
+@@ -48,12 +75,13 @@
+             throw std::runtime_error("KV growth: tensor view initialization failed");
+         }
+     }
++    if (!initial) { return buffer.release(); }
+     auto * base=static_cast<uint8_t *>(ggml_backend_buffer_get_base(buffer.get()));
+     for (auto * t=ggml_get_first_tensor(ctx);t;t=ggml_get_next_tensor(ctx,t)) {
+         if (t->view_src) { continue; }
+         if (t->ne[2]!=1 || t->ne[3]!=1 || initial>uint64_t(t->ne[1]) ||
+             !api->commit(buffer.get(),static_cast<uint8_t *>(t->data)-base,t->nb[1]*initial)) {
+-            throw std::runtime_error("KV growth: initial physical allocation denied");
++            throw std::runtime_error("KV growth: cannot commit initial cache within GPU and host budgets");
+         }
+     }
+     return buffer.release();
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1611,7 +1611,8 @@
+     const int n_gpu_layers = this->n_gpu_layers();
+ 
+     const bool growing_cuda_kv=llama_kv_growth_initial()>0 && devices.size()==1 &&
+-        std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)),"CUDA")==0;
++        std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)),"CUDA")==0 &&
++        llama_kv_growth_api(ggml_backend_dev_buffer_type(devices.front().dev)) != nullptr;
+     if (params.gpu_exclusive || params.gpu_vram_limit_mib || growing_cuda_kv) {
+         if (devices.size() != 1) {
+             throw std::runtime_error("GPU-exclusive/VRAM budgets currently require exactly one CUDA device");
+diff --git a/tests/test-cuda-kv-growth.cpp b/tests/test-cuda-kv-growth.cpp
+--- a/tests/test-cuda-kv-growth.cpp
++++ b/tests/test-cuda-kv-growth.cpp
+@@ -26,6 +26,15 @@
+     try {
+         const bool attention=argc>1&&std::strcmp(argv[1],"--paged-attention")==0;
+         const bool paging=attention || (argc>1&&std::strcmp(argv[1],"--paging")==0);
++        const bool tier = argc > 1 && std::strcmp(argv[1], "--host-tier") == 0;
++        const bool automatic = argc > 1 && std::strcmp(argv[1], "--auto-host-tier") == 0;
++        const char * cap = tier ? "8" : "0";
++#ifdef _WIN32
++        require(_putenv_s("WILDLLAMA_KV_HOST_MIB", automatic ? "" : cap) == 0, "cannot set test host quota");
++#else
++        if (automatic) { unsetenv("WILDLLAMA_KV_HOST_MIB"); }
++        else { require(setenv("WILDLLAMA_KV_HOST_MIB", cap, 1) == 0, "cannot set test host quota"); }
++#endif
+         if(paging) {
+ #ifdef _WIN32
+             require(_putenv_s(attention ? "WILDLLAMA_PAGED_ATTENTION" : "WILDLLAMA_KV_CACHE_PAGING","1")==0,"cannot opt into physical paging");
+@@ -84,6 +93,39 @@
+         };
+         const size_t baseline = stats().managed_used_bytes;
+         require(stats().enabled && stats().limit_bytes == 16*mib, "test quota was not activated");
++        if (tier || automatic) {
++            auto supported = reinterpret_cast<bool (*)(ggml_backend_buffer_type_t)>(
++                ggml_backend_reg_get_proc_address(registry, "ggml_cuda_kv_host_supported"));
++            auto host = reinterpret_cast<size_t (*)(ggml_backend_buffer_t)>(
++                ggml_backend_reg_get_proc_address(registry, "ggml_cuda_kv_host_committed"));
++            if (!supported || !supported(buft)) { return 77; }
++            require(host != nullptr, "host accounting unavailable");
++            ggml_backend_buffer_ptr storage(api->reserve(buft, 32*mib));
++            require(storage && api->commit(storage.get(), 0, 16*mib), "GPU allocation failed");
++            require(host(storage.get()) == 0 && stats().managed_used_bytes == 16*mib, "premature spill");
++            void * base = ggml_backend_buffer_get_base(storage.get());
++            ggml_context_ptr ctx(ggml_init({4*ggml_tensor_overhead(), nullptr, true}));
++            auto flat = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, 32*mib);
++            require(ggml_backend_tensor_alloc(storage.get(), flat, base) == GGML_STATUS_SUCCESS, "tensor allocation failed");
++            require(api->commit(storage.get(), 16*mib, 8*mib), "cannot spill into host RAM");
++            const std::vector<uint8_t> data(64, 0x5a);
++            ggml_backend_tensor_set(flat, data.data(), 16*mib-32, data.size());
++            expect_fill(flat, 16*mib-32, data.size(), 0x5a);
++            ggml_backend_buffer_ptr draft(api->reserve(buft, page));
++            require(draft != nullptr, "draft reservation failed");
++            require(api->commit(draft.get(), 0, page) == automatic, "shared host budget ignored");
++            require(host(storage.get()) == 8*mib && api->committed(storage.get()) == 24*mib, "wrong physical placement");
++            const ggml_kv_trim_range keep[] = {{0, 16*mib+page}};
++            require(trim(storage.get(), keep, 1), "trim failed");
++            expect_fill(flat, 16*mib-32, data.size(), 0x5a);
++            storage.reset();
++            require(stats().managed_used_bytes == baseline, "GPU quota leaked");
++            draft.reset();
++            ggml_backend_buffer_ptr next(api->reserve(buft, 24*mib));
++            require(next && api->commit(next.get(), 0, 24*mib) && host(next.get()) == 8*mib, "quota not reusable");
++            std::puts("PASS: 16 MiB GPU + 8 MiB host, cross-tier bytes, shared quota, trim, release and reuse");
++            return 0;
++        }
+         if (argc > 1 && std::strcmp(argv[1], "--warmup-budget") == 0) {
+             const auto boundary = reinterpret_cast<void (*)(bool, size_t)>(
+                 ggml_backend_reg_get_proc_address(registry, "ggml_cuda_kv_warmup_boundary"));

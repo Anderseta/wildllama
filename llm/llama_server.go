@@ -1271,6 +1271,13 @@ func NewLlamaServerRunner(
 		serverEnvs[key] = value
 	}
 	setMOERuntimeEnvironment(serverEnvs, execution.Runtime)
+	if useAutomaticCUDAKV(opts, gpus, arch, isEmbedding) {
+		// Commit progressively on single-GPU text runners. Preserve explicit full/initial
+		// layouts and use the same value for placement, diagnostics and the child.
+		initial := 1024
+		opts.KVCacheInitialTokens = &initial
+		execution.KVCacheInitialTokens = initial
+	}
 	setKVCacheInitialEnvironment(serverEnvs, execution.KVCacheInitialTokens)
 	// Only resolved CLI flags carry these policies; clear inherited native aliases
 	// so an explicit API false cannot accidentally re-enable the mode in the child.
