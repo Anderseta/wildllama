@@ -37,6 +37,51 @@ func TestQSASelectsCompressedBlocksAndCausalTail(t *testing.T) {
 	})
 }
 
+func TestQSARotaryFrequenciesPreserveMRoPESections(t *testing.T) {
+	cfg := &Config{RopeDim: 12, RopeParameters: ropeParameters{
+		RopeTheta: 1000000, MRoPEInterleaved: true, MRoPESection: []int32{3, 2, 1},
+	}}
+	f := qsaFrequenciesFor(cfg)
+	if !slices.Equal(f.selector, []int32{0, 1, 2, 0, 1, 0}) || f.inverse[0] != 1 || math.Abs(float64(f.inverse[5])-1e-5) > 1e-10 {
+		t.Fatalf("unexpected frequencies: %+v", f)
+	}
+}
+
+func TestQSACacheAppendAndRewindMatchesFullPooling(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		cfg := &Config{IndexerCompressRatio: 2, IndexerHeadDim: 2, RopeDim: 2, RMSNormEps: 1e-6,
+			RopeParameters: ropeParameters{RopeTheta: 10000}}
+		idx := &attentionIndexer{KNorm: &nn.RMSNorm{Weight: mlx.FromValues([]float32{1, 2}, 2)}}
+		c := newQSACache(cfg.IndexerCompressRatio)
+		t.Cleanup(c.Free)
+		appendKeys := func(start int32, values []float32) {
+			tokens := len(values) / 2
+			b := &batch.Batch{SeqOffsets: []int32{start}}
+			positions := canonicalRopePositionRows(b, int32(tokens), nil)
+			h := c.Update(b, mlx.FromValues(values, 1, 1, tokens, 2), positions)
+			rope := &qsaRotary{cfg: cfg, positions: positions}
+			got := c.compressedKeys(h, idx, rope)
+			want := qsaCompressedKeys(h.K(), h.V(), idx, &qsaRotary{cfg: cfg}, 0)
+			mlx.Eval(got, want)
+			if !slices.Equal(got.Floats(), want.Floats()) {
+				t.Fatalf("at offset %d pooled keys differ: %v vs %v", c.Offset(), got.Floats(), want.Floats())
+			}
+		}
+		appendKeys(0, []float32{1, 2, 3, 4, 5, 6})
+		snap := c.Snapshot(0)
+		t.Cleanup(snap.Close)
+		appendKeys(3, []float32{7, 8, 9, 10, 11, 12})
+		if !c.Restore(nil, 3) || c.groups != 1 {
+			t.Fatal("rewind invalidated the wrong groups")
+		}
+		appendKeys(3, []float32{-7, 8})
+		if !c.Restore(snap, 3) || c.groups != 0 {
+			t.Fatal("restored snapshot reused derived groups")
+		}
+		appendKeys(3, []float32{8, -7})
+	})
+}
+
 func TestQSASelectionMasksFutureBlocks(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		cfg := &Config{IndexerBudget: 8, IndexerCompressRatio: 4}

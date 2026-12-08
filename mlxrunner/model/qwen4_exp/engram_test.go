@@ -7,7 +7,12 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/nn"
 )
+
+func putEngramTestBatch(c *engramCache, b *batch.Batch, ids, conv *mlx.Array) {
+	c.put(b, c.get(b).Concatenate(1, ids), c.getConvHistory(b, conv.DType()).Concatenate(1, conv))
+}
 
 func TestEngramHashes(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
@@ -31,6 +36,21 @@ func TestEngramHashes(t *testing.T) {
 	})
 }
 
+func TestEngramLookupKeepsGlobalShardOrder(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		p := &PLE{ShardRows: 2, EmbeddingShards: []nn.EmbeddingLayer{
+			nn.NewEmbedding(mlx.FromValues([]float32{1, 2, 3, 4}, 2, 2)),
+			nn.NewEmbedding(mlx.FromValues([]float32{5, 6, 7, 8}, 2, 2)),
+		}}
+		ids := mlx.FromValues([]int64{2, 0, 3, 1}, 1, 2, 2)
+		got := p.lookup(ids)
+		mlx.Eval(got)
+		if !slices.Equal(got.Floats(), []float32{5, 6, 1, 2, 7, 8, 3, 4}) {
+			t.Fatalf("unexpected shard rows: %v", got.Floats())
+		}
+	})
+}
+
 func TestEngramCacheCarriesChunkHistory(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		c := newEngramCache(2, 3, 1, 9)
@@ -39,9 +59,9 @@ func TestEngramCacheCarriesChunkHistory(t *testing.T) {
 			InputIDs:     mlx.FromValues([]int32{1, 2}, 1, 2),
 			SeqQueryLens: []int32{2},
 		}
-		c.put(b, mlx.FromValues([]int64{1, 2}, 1, 2), mlx.FromValues([]float32{10, 20}, 1, 2, 1))
+		putEngramTestBatch(c, b, mlx.FromValues([]int64{1, 2}, 1, 2), mlx.FromValues([]float32{10, 20}, 1, 2, 1))
 		b.InputIDs = mlx.FromValues([]int32{3, 4}, 1, 2)
-		c.put(b, mlx.FromValues([]int64{3, 4}, 1, 2), mlx.FromValues([]float32{30, 40}, 1, 2, 1))
+		putEngramTestBatch(c, b, mlx.FromValues([]int64{3, 4}, 1, 2), mlx.FromValues([]float32{30, 40}, 1, 2, 1))
 
 		history := c.history.AsType(mlx.DTypeInt32)
 		mlx.Eval(history, c.convHistory)
@@ -62,13 +82,13 @@ func TestEngramCacheRestoresScheduledSnapshot(t *testing.T) {
 			InputIDs:     mlx.FromValues([]int32{1, 2}, 1, 2),
 			SeqQueryLens: []int32{2},
 		}
-		c.put(b, mlx.FromValues([]int64{1, 2}, 1, 2), mlx.FromValues([]float32{10, 20}, 1, 2, 1))
+		putEngramTestBatch(c, b, mlx.FromValues([]int64{1, 2}, 1, 2), mlx.FromValues([]float32{10, 20}, 1, 2, 1))
 
 		c.PrepareSnapshots([]int{3, 4})
 		b.InputIDs = mlx.FromValues([]int32{3, 4}, 1, 2)
 		inputIDs := mlx.FromValues([]int64{3, 4}, 1, 2)
 		convInput := mlx.FromValues([]float32{30, 40}, 1, 2, 1)
-		c.put(b, inputIDs, convInput)
+		putEngramTestBatch(c, b, inputIDs, convInput)
 		snapshots := c.TakeSnapshots()
 		if len(snapshots) != 2 || snapshots[0] == nil || snapshots[1] == nil {
 			t.Fatalf("TakeSnapshots() = %v, want two captured snapshots", snapshots)
@@ -83,7 +103,7 @@ func TestEngramCacheRestoresScheduledSnapshot(t *testing.T) {
 		}
 
 		b.InputIDs = mlx.FromValues([]int32{5, 6}, 1, 2)
-		c.put(b, mlx.FromValues([]int64{5, 6}, 1, 2), mlx.FromValues([]float32{50, 60}, 1, 2, 1))
+		putEngramTestBatch(c, b, mlx.FromValues([]int64{5, 6}, 1, 2), mlx.FromValues([]float32{50, 60}, 1, 2, 1))
 		if !c.Restore(snapshots[0], 3) {
 			t.Fatal("Restore(snapshot, 3) failed")
 		}

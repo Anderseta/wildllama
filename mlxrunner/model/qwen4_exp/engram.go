@@ -5,7 +5,15 @@ import (
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/nn"
 )
+
+var weightedStreamRMSNorm = mlx.Compile3("Qwen4StreamRMSNorm", func(x, weight, eps *mlx.Array) *mlx.Array {
+	values := x.AsType(mlx.DTypeFloat32)
+	meanSquare := mlx.Mean(mlx.Mul(values, values), -1, true)
+	invRMS := mlx.Div(mlx.NewScalarArray(1), mlx.Add(meanSquare, eps).Sqrt())
+	return mlx.Mul(mlx.Mul(values, invRMS), weight.AsType(mlx.DTypeFloat32)).AsType(x.DType())
+}, mlx.Shapeless())
 
 func (n *streamRMSNorm) Forward(x *mlx.Array, eps float32) *mlx.Array {
 	originalShape := x.Dims()
@@ -14,11 +22,7 @@ func (n *streamRMSNorm) Forward(x *mlx.Array, eps float32) *mlx.Array {
 		shape = append(shape, n.Weight.Dim(0), n.Weight.Dim(1))
 		x = x.Reshape(shape...)
 	}
-	dtype := x.DType()
-	values := x.AsType(mlx.DTypeFloat32)
-	meanSquare := mlx.Mean(mlx.Mul(values, values), -1, true)
-	invRMS := mlx.Div(mlx.NewScalarArray(1), mlx.AddScalar(meanSquare, eps).Sqrt())
-	normalized := mlx.Mul(mlx.Mul(values, invRMS), n.Weight.AsType(mlx.DTypeFloat32)).AsType(dtype)
+	normalized := weightedStreamRMSNorm(x, n.Weight, mlx.FromValue(eps))
 	return normalized.Reshape(originalShape...)
 }
 
@@ -43,34 +47,35 @@ func (p *PLE) hashes(b *batch.Batch, history *mlx.Array, cfg *Config) (*mlx.Arra
 		}
 	}
 
-	hashes := make([]*mlx.Array, 0, (cfg.NGramSize-1)*cfg.HeadsPerNGram)
-	head := 0
+	terms := mlx.Mul(mlx.Stack(shifts, 2), p.LayerMultipliers)
+	mixes := make([]*mlx.Array, 0, cfg.NGramSize-1)
+	mix := terms.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, 1))
 	for ngram := int32(2); ngram <= cfg.NGramSize; ngram++ {
-		multiplier := mlx.Take(p.LayerMultipliers, mlx.FromValue(0), 0)
-		mix := mlx.Mul(shifts[0], multiplier)
-		for k := int32(1); k < ngram; k++ {
-			multiplier = mlx.Take(p.LayerMultipliers, mlx.FromValue(int(k)), 0)
-			mix = mix.BitwiseXor(mlx.Mul(shifts[k], multiplier))
-		}
-		for range cfg.HeadsPerNGram {
-			modulus := mlx.Take(p.HeadVocabSizes, mlx.FromValue(head), 0)
-			hashes = append(hashes, mix.Remainder(modulus))
-			head++
-		}
+		k := int(ngram - 1)
+		mix = mix.BitwiseXor(terms.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(k, k+1)))
+		mixes = append(mixes, mix)
 	}
-	return mlx.Add(mlx.Stack(hashes, 2), p.HeadOffsets), tokens
+	grouped := mlx.Stack(mixes, 2)
+	moduli := p.HeadVocabSizes.Reshape(int(cfg.NGramSize-1), int(cfg.HeadsPerNGram))
+	hashes := grouped.Remainder(moduli).Reshape(tokens.Dim(0), length, p.HeadVocabSizes.Size())
+	return mlx.Add(hashes, p.HeadOffsets), joined
 }
 
 func (p *PLE) lookup(globalIDs *mlx.Array) *mlx.Array {
+	if len(p.EmbeddingShards) == 1 {
+		return p.EmbeddingShards[0].Forward(globalIDs)
+	}
+	if mlx.GPUIsAvailable() {
+		if rows := p.gatherShards(globalIDs); rows != nil {
+			return rows
+		}
+	}
 	rows := mlx.FromValues([]int64{int64(p.ShardRows)}, 1)
 	shardIDs := globalIDs.FloorDivide(rows)
 	localIDs := globalIDs.Remainder(rows)
 	zeroID := mlx.FromValues([]int64{0}, 1)
 
-	// The checkpoint partitions one logical table into equal contiguous row
-	// shards. This portable fallback touches every shard, then masks and sums
-	// the selected rows. It prioritizes reference bring-up over performance;
-	// production support should replace it with a fused split-table lookup.
+	// Portable fallback for CPU or independently quantized shard formats.
 	var result *mlx.Array
 	for i, embedding := range p.EmbeddingShards {
 		mask := shardIDs.Equal(mlx.FromValues([]int64{int64(i)}, 1))
@@ -86,6 +91,50 @@ func (p *PLE) lookup(globalIDs *mlx.Array) *mlx.Array {
 	return result
 }
 
+func (p *PLE) gatherShards(ids *mlx.Array) *mlx.Array {
+	weights := make([]*mlx.Array, 0, len(p.EmbeddingShards))
+	switch first := p.EmbeddingShards[0].(type) {
+	case *nn.Embedding:
+		for _, shard := range p.EmbeddingShards {
+			e, ok := shard.(*nn.Embedding)
+			if !ok {
+				return nil
+			}
+			weights = append(weights, e.Weight)
+		}
+		return mlx.TryGatherSplitRows(ids, weights)
+	case *nn.QuantizedEmbedding:
+		scales := make([]*mlx.Array, 0, len(p.EmbeddingShards))
+		var biases []*mlx.Array
+		for _, shard := range p.EmbeddingShards {
+			e, ok := shard.(*nn.QuantizedEmbedding)
+			if !ok || e.Mode != first.Mode || e.Bits != first.Bits || e.GroupSize != first.GroupSize ||
+				e.GlobalScale != first.GlobalScale || (e.QBiases == nil) != (first.QBiases == nil) {
+				return nil
+			}
+			weights = append(weights, e.Weight)
+			scales = append(scales, e.Scales)
+			if e.QBiases != nil {
+				biases = append(biases, e.QBiases)
+			}
+		}
+		w, s := mlx.TryGatherSplitRows(ids, weights), mlx.TryGatherSplitRows(ids, scales)
+		if w == nil || s == nil {
+			return nil
+		}
+		var b *mlx.Array
+		if len(biases) > 0 {
+			b = mlx.TryGatherSplitRows(ids, biases)
+			if b == nil {
+				return nil
+			}
+		}
+		return mlx.Dequantize(w, s, b, first.GroupSize, first.Bits, first.Mode, first.GlobalScale)
+	default:
+		return nil
+	}
+}
+
 // Forward implements the published Engram dataflow against the checkpoint's
 // fused four-stream projections and split embedding table.
 func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens *engramCache, cfg *Config) *mlx.Array {
@@ -93,7 +142,7 @@ func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens *engramCache, cf
 	B, L := int32(dims[0]), int32(dims[1])
 	streams := mlx.Reshape(hidden, B, L, cfg.HCCount, cfg.HiddenSize)
 
-	hashes, inputIDs := p.hashes(b, tokens.get(b), cfg)
+	hashes, tokenWindow := p.hashes(b, tokens.get(b), cfg)
 	embeddings := p.lookup(hashes)
 	embeddings = mlx.Reshape(embeddings, B, L, cfg.HiddenSize)
 
@@ -109,9 +158,10 @@ func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens *engramCache, cf
 	convInput := p.NormConv.Forward(value, cfg.RMSNormEps)
 	convInput = mlx.Reshape(convInput, B, L, cfg.HCCount*cfg.HiddenSize)
 	convHistory := tokens.getConvHistory(b, convInput.DType())
-	conv := p.Conv.Forward(mlx.Concatenate([]*mlx.Array{convHistory, convInput}, 1))
+	convWindow := convHistory.Concatenate(1, convInput)
+	conv := p.Conv.Forward(convWindow)
 	conv = mlx.Reshape(mlx.SiLU(conv), B, L, cfg.HCCount, cfg.HiddenSize)
 
-	tokens.put(b, inputIDs, convInput)
+	tokens.put(b, tokenWindow, convWindow)
 	return mlx.Reshape(mlx.Add(value, conv), B, L, cfg.HCCount*cfg.HiddenSize).AsType(hidden.DType())
 }

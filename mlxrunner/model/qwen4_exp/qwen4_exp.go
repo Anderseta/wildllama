@@ -52,6 +52,7 @@ func NewModel(root *model.Root) (model.Model, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.rotary = qsaFrequenciesFor(&cfg)
 
 	tokenizerData, err := root.Manifest.ReadConfig("tokenizer.json")
 	if err != nil {
@@ -91,7 +92,7 @@ func (m *Model) NewCaches() []cache.Cache {
 			fullLayers++
 		}
 	}
-	caches := make([]cache.Cache, 0, len(m.Layers)+fullLayers+1)
+	caches := make([]cache.Cache, 0, len(m.Layers)+fullLayers+len(m.PLELayerIDs))
 	convTail := m.LinearConvKernelDim - 1
 	convDim := 2*m.LinearNumKeyHeads*m.LinearKeyHeadDim + m.LinearNumValueHeads*m.LinearValueHeadDim
 	for i := range m.Layers {
@@ -102,55 +103,59 @@ func (m *Model) NewCaches() []cache.Cache {
 		}
 	}
 	for range fullLayers {
-		// Full-history raw QSA keys plus exact 3-axis positions. This is the
-		// simple semantic implementation; a compressed streaming cache can
-		// replace it without changing the attention contract.
-		caches = append(caches, cache.NewKVCache())
+		caches = append(caches, newQSACache(m.IndexerCompressRatio))
 	}
-	caches = append(caches, newEngramCache(
+	for _, layer := range m.Layers {
+		if layer.PLE != nil {
+			caches = append(caches, m.newEngramCache())
+		}
+	}
+	return caches
+}
+
+func (m *Model) newEngramCache() *engramCache {
+	return newEngramCache(
 		int(m.NGramSize-1),
 		int((m.PLEConvKernelSize-1)*m.NGramSize),
 		int(m.HCCount*m.HiddenSize),
 		m.EOSTokenID,
-	))
-	return caches
+	)
+}
+
+func (m *Model) attentionRotary(b *batch.Batch) *qsaRotary {
+	L := int32(b.InputIDs.Dim(1))
+	var mrope []int32
+	if m.Vision != nil && len(b.Layout) != 0 {
+		mrope = m.Vision.RopePositions(b, L)
+	}
+	return &qsaRotary{cfg: m.Config, positions: canonicalRopePositionRows(b, L, mrope)}
 }
 
 func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.Array) {
-	positions := mlx.FromValues(b.SeqOffsets, len(b.SeqOffsets))
-	L := int32(b.InputIDs.Dim(1))
-	var mrope []int32
-	if m.Vision != nil {
-		mrope = m.Vision.RopePositions(b, L)
-	}
-	ropePositions := canonicalRopePositionRows(b, L, mrope)
+	rope := m.attentionRotary(b)
 	embedding := m.EmbedTokens.Forward(b.InputIDs)
 	if len(b.Media) > 0 {
 		embedding = m.Vision.ScatterMedia(embedding, b, 0)
 	}
 	hidden := expandStreams(embedding, m.Config)
 
-	var tokens *engramCache
 	pleCacheIndex := len(m.Layers)
 	for _, layer := range m.Layers {
 		if layer.Attention != nil {
 			pleCacheIndex++
 		}
 	}
-	if len(caches) > pleCacheIndex {
-		tokens, _ = caches[pleCacheIndex].(*engramCache)
-	}
-	if tokens == nil {
-		tokens = newEngramCache(
-			int(m.NGramSize-1),
-			int((m.PLEConvKernelSize-1)*m.NGramSize),
-			int(m.HCCount*m.HiddenSize),
-			m.EOSTokenID,
-		)
-	}
-
 	for i, layer := range m.Layers {
 		if layer.PLE != nil {
+			var tokens *engramCache
+			if pleCacheIndex < len(caches) {
+				tokens, _ = caches[pleCacheIndex].(*engramCache)
+			}
+			pleCacheIndex++
+			if tokens == nil {
+				tokens = m.newEngramCache()
+				defer tokens.Free()
+			}
 			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config))
 		}
 		var c cache.Cache
@@ -161,7 +166,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.
 		if layer.Attention != nil && layer.Attention.SideCacheIndex < len(caches) {
 			side = caches[layer.Attention.SideCacheIndex]
 		}
-		hidden = layer.Forward(hidden, b, c, side, positions, ropePositions, m.Config)
+		hidden = layer.Forward(hidden, b, c, side, rope, m.Config)
 	}
 	multiHidden := hidden
 	hidden = m.OutputMixer.Reduce(multiHidden, m.Config)
@@ -203,7 +208,7 @@ func (m *mtpDraft) NewCaches() []cache.Cache {
 	if m.MTP == nil {
 		return nil
 	}
-	return []cache.Cache{cache.NewKVCache(), cache.NewKVCache()}
+	return []cache.Cache{cache.NewKVCache(), newQSACache(m.IndexerCompressRatio)}
 }
 
 func (m *mtpDraft) LoadWeights(map[string]*mlx.Array) error { return nil }
@@ -212,12 +217,9 @@ func (m *mtpDraft) Unembed(x *mlx.Array) *mlx.Array { return (*Model)(m).Unembed
 
 func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Cache) (hidden, auxHidden *mlx.Array) {
 	B, L := int32(b.InputIDs.Dim(0)), int32(b.InputIDs.Dim(1))
-	positions := mlx.FromValues(b.SeqOffsets, len(b.SeqOffsets))
-	var mrope []int32
-	if m.Vision != nil {
-		mrope = m.Vision.RopePositions(b, L)
-	}
-	ropePositions := canonicalRopePositionRows(b, L, mrope)
+	// MTP may process different positions than the target. Reuse the fixed
+	// frequency plan while deriving the absolute positions of this batch.
+	rope := (*Model)(m).attentionRotary(b)
 
 	embedding := m.EmbedTokens.Forward(b.InputIDs)
 	// The reference MTP is text-only: visual information reaches it through
@@ -237,7 +239,7 @@ func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Cache) (hidden
 	if len(draftCaches) > 1 {
 		side = draftCaches[1]
 	}
-	multi := m.MTP.Layer.Forward(backbone, b, main, side, positions, ropePositions, m.Config)
+	multi := m.MTP.Layer.Forward(backbone, b, main, side, rope, m.Config)
 	sample := m.MTP.Mixer.Reduce(multi, m.Config)
 	return sample, multi
 }

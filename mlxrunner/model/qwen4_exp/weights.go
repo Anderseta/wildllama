@@ -32,6 +32,7 @@ type linearAttention struct {
 
 type attentionIndexer struct {
 	QKProj nn.LinearLayer
+	KProj  nn.LinearLayer
 	QNorm  *nn.RMSNorm
 	KNorm  *nn.RMSNorm
 }
@@ -241,7 +242,42 @@ func loadLinearAttention(linears model.LinearFactory, tensors map[string]*mlx.Ar
 	return a, nil
 }
 
-func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string, eps float32) (*fullAttention, error) {
+func indexKeyProjection(proj nn.LinearLayer, first int) nn.LinearLayer {
+	rows := func(a *mlx.Array) *mlx.Array {
+		if a == nil {
+			return nil
+		}
+		last := int(proj.OutputDim())
+		if a.NumDims() == 1 {
+			return a.Slice(mlx.Slice(first, last))
+		}
+		return a.Slice(mlx.Slice(first, last), mlx.Slice())
+	}
+	valid := func(a *mlx.Array, rank int) bool {
+		return a == nil || (a.NumDims() == rank && a.Dim(0) == int(proj.OutputDim()))
+	}
+	switch l := proj.(type) {
+	case *nn.Linear:
+		if !valid(l.Weight, 2) || !valid(l.Bias, 1) {
+			return nil
+		}
+		return nn.NewLinear(rows(l.Weight), rows(l.Bias))
+	case *nn.QuantizedLinear:
+		// The scale can describe the whole tensor or individual output rows.
+		// Leave unfamiliar layouts to the original packed projection.
+		if (l.GlobalScale != nil && l.GlobalScale.Size() != 1) || !valid(l.Weight, 2) ||
+			!valid(l.Scales, 2) || !valid(l.QBiases, 2) || !valid(l.Bias, 1) {
+			return nil
+		}
+		key := *l
+		key.Weight, key.Scales, key.QBiases, key.Bias = rows(l.Weight), rows(l.Scales), rows(l.QBiases), rows(l.Bias)
+		return &key
+	default:
+		return nil
+	}
+}
+
+func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string, cfg *Config) (*fullAttention, error) {
 	a := &fullAttention{}
 	var err error
 	for name, dst := range map[string]*nn.LinearLayer{
@@ -255,10 +291,10 @@ func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Arra
 			return nil, err
 		}
 	}
-	if a.QNorm, err = loadNorm(tensors, prefix+".q_norm", eps); err != nil {
+	if a.QNorm, err = loadNorm(tensors, prefix+".q_norm", cfg.RMSNormEps); err != nil {
 		return nil, err
 	}
-	if a.KNorm, err = loadNorm(tensors, prefix+".k_norm", eps); err != nil {
+	if a.KNorm, err = loadNorm(tensors, prefix+".k_norm", cfg.RMSNormEps); err != nil {
 		return nil, err
 	}
 
@@ -266,10 +302,13 @@ func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Arra
 	if idx.QKProj, err = requiredLinear(linears, prefix+".indexer.index_qk_proj"); err != nil {
 		return nil, err
 	}
-	if idx.QNorm, err = loadNorm(tensors, prefix+".indexer.q_layernorm", eps); err != nil {
+	if idx.QKProj.OutputDim() == (cfg.IndexerNumHeads+cfg.IndexerKVHeads)*cfg.IndexerHeadDim {
+		idx.KProj = indexKeyProjection(idx.QKProj, int(cfg.IndexerNumHeads*cfg.IndexerHeadDim))
+	}
+	if idx.QNorm, err = loadNorm(tensors, prefix+".indexer.q_layernorm", cfg.RMSNormEps); err != nil {
 		return nil, err
 	}
-	if idx.KNorm, err = loadNorm(tensors, prefix+".indexer.k_layernorm", eps); err != nil {
+	if idx.KNorm, err = loadNorm(tensors, prefix+".indexer.k_layernorm", cfg.RMSNormEps); err != nil {
 		return nil, err
 	}
 	a.Indexer = idx
@@ -372,7 +411,7 @@ func (m *Model) loadLayer(linears model.LinearFactory, tensors map[string]*mlx.A
 		if l.Linear, err = loadLinearAttention(linears, tensors, prefix+".linear_attn"); err != nil {
 			return nil, err
 		}
-	} else if l.Attention, err = loadFullAttention(linears, tensors, prefix+".self_attn", m.RMSNormEps); err != nil {
+	} else if l.Attention, err = loadFullAttention(linears, tensors, prefix+".self_attn", m.Config); err != nil {
 		return nil, err
 	}
 	if l.MoE, err = m.loadSparseMoE(linears, tensors, prefix+".mlp"); err != nil {

@@ -9,12 +9,12 @@ import (
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
-func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Cache, positions, ropePositions *mlx.Array, cfg *Config) *mlx.Array {
+func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Cache, rope *qsaRotary, cfg *Config) *mlx.Array {
 	branch, state := l.AttentionConnection.Prepare(x, cfg)
 	if l.Linear != nil {
 		branch = l.Linear.Forward(branch, b, c, cfg)
 	} else {
-		branch = l.Attention.Forward(branch, b, c, side, positions, ropePositions, cfg)
+		branch = l.Attention.Forward(branch, b, c, side, rope, cfg)
 	}
 	x = l.AttentionConnection.Inject(state, branch, cfg)
 
@@ -54,8 +54,7 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, c
 	out = mlx.RMSNormFn(out, a.NormWeight, cfg.RMSNormEps)
 	// Qwen 4 uses a sigmoid Gated DeltaNet output gate rather than the SiLU
 	// gate used by Qwen3.5.
-	gate := mlx.Sigmoid(z.AsType(mlx.DTypeFloat32))
-	out = mlx.Mul(out.AsType(mlx.DTypeFloat32), gate).AsType(outType)
+	out = linearOutputGate(out, z).AsType(outType)
 	out = a.Out.Forward(mlx.Reshape(out, B, L, valueDim))
 	if recurrent != nil {
 		recurrent.Put(b, convState, deltaState)
@@ -63,7 +62,15 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, c
 	return out
 }
 
-func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Cache, positions, ropePositions *mlx.Array, cfg *Config) *mlx.Array {
+var linearOutputGate = mlx.Compile2("Qwen4LinearOutputGate", func(out, z *mlx.Array) *mlx.Array {
+	return mlx.Mul(out.AsType(mlx.DTypeFloat32), mlx.Sigmoid(z.AsType(mlx.DTypeFloat32)))
+}, mlx.Shapeless())
+
+var combineExperts = mlx.Compile3("Qwen4CombineExperts", func(routed, shared, gate *mlx.Array) *mlx.Array {
+	return mlx.Add(routed, mlx.Mul(shared, mlx.Sigmoid(gate)))
+}, mlx.Shapeless())
+
+func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Cache, rope *qsaRotary, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
@@ -79,51 +86,54 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Cach
 	q = mlx.Transpose(q, 0, 2, 1, 3)
 	k = mlx.Transpose(k, 0, 2, 1, 3)
 	v = mlx.Transpose(v, 0, 2, 1, 3)
-	cos, sin := qsaRopeCosSin(cfg, ropePositions)
+	cos, sin := rope.tables()
 	q = applyQwenRoPE(q, cos, sin, cfg.RopeDim)
 	k = applyQwenRoPE(k, cos, sin, cfg.RopeDim)
 
-	projected := a.Indexer.QKProj.Forward(x)
-	indexQ := mlx.SliceStartStop(projected,
-		[]int32{0, 0, 0},
-		[]int32{B, L, cfg.IndexerNumHeads * cfg.IndexerHeadDim},
-	)
-	rawIndexK := mlx.SliceStartStop(projected,
-		[]int32{0, 0, cfg.IndexerNumHeads * cfg.IndexerHeadDim},
-		[]int32{B, L, (cfg.IndexerNumHeads + cfg.IndexerKVHeads) * cfg.IndexerHeadDim},
-	)
-	indexQ = mlx.Reshape(indexQ, B, L, cfg.IndexerNumHeads, cfg.IndexerHeadDim)
-	indexQ = a.Indexer.QNorm.Forward(indexQ, cfg.RMSNormEps)
-	indexQ = mlx.Transpose(indexQ, 0, 2, 1, 3)
-	indexQ = applyQwenRoPE(indexQ, cos, sin, cfg.RopeDim)
-	rawIndexK = mlx.Transpose(
-		mlx.Reshape(rawIndexK, B, L, cfg.IndexerKVHeads, cfg.IndexerHeadDim),
-		0, 2, 1, 3,
-	)
-
+	keyLength := L
+	for _, offset := range b.SeqOffsets {
+		keyLength = max(keyLength, offset+L)
+	}
+	sparse := c != nil && keyLength > cfg.IndexerBudget
 	var mainHistory, indexHistory *nn.KVHistory
+	var projected *mlx.Array
 	if c != nil {
 		mainHistory = c.(cache.Attention).Update(b, k, v)
 		if side == nil {
 			panic("QSA side cache is missing")
 		}
-		indexHistory = side.(cache.Attention).Update(b, rawIndexK, ropePositions)
+		// The dense path still needs raw K for a later sparse batch.
+		var rawIndexK *mlx.Array
+		queryWidth := int(cfg.IndexerNumHeads * cfg.IndexerHeadDim)
+		if !sparse && a.Indexer.KProj != nil {
+			rawIndexK = a.Indexer.KProj.Forward(x)
+		} else {
+			projected = a.Indexer.QKProj.Forward(x)
+			keyWidth := int(cfg.IndexerKVHeads * cfg.IndexerHeadDim)
+			rawIndexK = projected.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(queryWidth, queryWidth+keyWidth))
+		}
+		rawIndexK = mlx.Transpose(mlx.Reshape(rawIndexK, B, L, cfg.IndexerKVHeads, cfg.IndexerHeadDim), 0, 2, 1, 3)
+		indexHistory = side.(cache.Attention).Update(b, rawIndexK, rope.positions)
 	}
 
 	var out *mlx.Array
-	keyLength := L
-	for _, offset := range b.SeqOffsets {
-		keyLength = max(keyLength, offset+L)
-	}
 	if mainHistory == nil {
 		out = nn.ScaledDotProductAttention(b, q, cfg.Scale,
 			nn.WithKV(k, v, b.SeqQueryLens), nn.WithMask(nn.CausalMask()))
-	} else if keyLength <= cfg.IndexerBudget {
+	} else if !sparse {
 		// QSA selects the entire visible history within the indexer budget.
 		out = nn.ScaledDotProductAttention(b, q, cfg.Scale,
 			nn.WithKVHistory(mainHistory), nn.WithMask(nn.CausalMask()))
 	} else {
-		compressed := qsaCompressedKeys(indexHistory.K(), indexHistory.V(), a.Indexer, cfg)
+		indexQ := projected.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(cfg.IndexerNumHeads*cfg.IndexerHeadDim)))
+		indexQ = a.Indexer.QNorm.Forward(mlx.Reshape(indexQ, B, L, cfg.IndexerNumHeads, cfg.IndexerHeadDim), cfg.RMSNormEps)
+		indexQ = applyQwenRoPE(mlx.Transpose(indexQ, 0, 2, 1, 3), cos, sin, cfg.RopeDim)
+		var compressed *mlx.Array
+		if pooled, ok := side.(*qsaCache); ok {
+			compressed = pooled.compressedKeys(indexHistory, a.Indexer, rope)
+		} else {
+			compressed = qsaCompressedKeys(indexHistory.K(), indexHistory.V(), a.Indexer, rope, 0)
+		}
 		scores := mlx.Matmul(indexQ.AsType(mlx.DTypeFloat32), mlx.Transpose(compressed.AsType(mlx.DTypeFloat32), 0, 1, 3, 2))
 		scores = mlx.DivScalar(mlx.Sum(mlx.ReLU(scores), 1, false), float32(math.Sqrt(float64(cfg.IndexerHeadDim))))
 		logical, valid := qsaLogicalIndices(scores, b, keyLength, cfg)
@@ -198,6 +208,5 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	out := mlx.Sum(mlx.Mul(differentiated, mlx.ExpandDims(scores, -1)), 2, false)
 
 	shared := m.SharedDownProj.Forward(mlx.SwiGLU(m.SharedGateProj.Forward(x), m.SharedUpProj.Forward(x)))
-	shared = mlx.Mul(shared, mlx.Sigmoid(m.SharedGate.Forward(x)))
-	return mlx.Add(out, shared)
+	return combineExperts(out, shared, m.SharedGate.Forward(x))
 }

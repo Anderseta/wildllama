@@ -87,6 +87,7 @@ type Config struct {
 
 	Scale   float32 `json:"-"`
 	RopeDim int32   `json:"-"`
+	rotary  qsaFrequencies
 }
 
 func parseConfig(data []byte) (Config, error) {

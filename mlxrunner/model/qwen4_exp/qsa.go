@@ -30,9 +30,24 @@ func canonicalRopePositionRows(b *batch.Batch, L int32, mrope []int32) *mlx.Arra
 	return mlx.FromValues(rows, B, 1, int(L), 3)
 }
 
-// qsaRopeCosSin builds the main attention's exact 1D/MRoPE tables from
-// arbitrary cached positions. positions is [B, 1, L, 3].
-func qsaRopeCosSin(cfg *Config, positions *mlx.Array) (cos, sin *mlx.Array) {
+type qsaAngles struct{ cos, sin *mlx.Array }
+
+// One forward uses the same positions in every attention layer. Compressed
+// paths additionally share angles for the first positions of new blocks.
+type qsaRotary struct {
+	cfg               *Config
+	positions         *mlx.Array
+	selector, invFreq *mlx.Array
+	query             qsaAngles
+	pools             map[[2]int]qsaAngles
+}
+
+type qsaFrequencies struct {
+	selector []int32
+	inverse  []float32
+}
+
+func qsaFrequenciesFor(cfg *Config) qsaFrequencies {
 	half := int(cfg.RopeDim) / 2
 	selector := make([]int32, half)
 	sections := cfg.RopeParameters.MRoPESection
@@ -49,10 +64,45 @@ func qsaRopeCosSin(cfg *Config, positions *mlx.Array) (cos, sin *mlx.Array) {
 	for i := range invFreq {
 		invFreq[i] = float32(1 / math.Pow(float64(cfg.RopeParameters.RopeTheta), float64(2*i)/float64(cfg.RopeDim)))
 	}
-	selected := mlx.Take(positions, mlx.FromValues(selector, half), 3).AsType(mlx.DTypeFloat32)
-	angles := mlx.Mul(selected, mlx.FromValues(invFreq, 1, 1, 1, half))
+	return qsaFrequencies{selector, invFreq}
+}
+
+func (r *qsaRotary) makeTables(positions *mlx.Array) qsaAngles {
+	half := int(r.cfg.RopeDim) / 2
+	if r.selector == nil {
+		frequencies := r.cfg.rotary
+		if len(frequencies.inverse) != half {
+			frequencies = qsaFrequenciesFor(r.cfg)
+		}
+		r.selector = mlx.FromValues(frequencies.selector, half)
+		r.invFreq = mlx.FromValues(frequencies.inverse, 1, 1, 1, half)
+	}
+	selected := mlx.Take(positions, r.selector, 3).AsType(mlx.DTypeFloat32)
+	angles := mlx.Mul(selected, r.invFreq)
 	embedding := mlx.Concatenate([]*mlx.Array{angles, angles}, -1)
-	return mlx.Cos(embedding), mlx.Sin(embedding)
+	return qsaAngles{mlx.Cos(embedding), mlx.Sin(embedding)}
+}
+
+func (r *qsaRotary) tables() (cos, sin *mlx.Array) {
+	if r.query.cos == nil {
+		r.query = r.makeTables(r.positions)
+	}
+	return r.query.cos, r.query.sin
+}
+
+func (r *qsaRotary) poolTables(positions *mlx.Array, first, end int) qsaAngles {
+	cacheKey := [2]int{first, end}
+	if angles, ok := r.pools[cacheKey]; ok {
+		return angles
+	}
+	ratio := int(r.cfg.IndexerCompressRatio)
+	rows := positions.Slice(mlx.Slice(), mlx.Slice(0, 1), mlx.Slice(first*ratio, end*ratio, ratio), mlx.Slice())
+	angles := r.makeTables(rows)
+	if r.pools == nil {
+		r.pools = make(map[[2]int]qsaAngles)
+	}
+	r.pools[cacheKey] = angles
+	return angles
 }
 
 func applyQwenRoPE(x, cos, sin *mlx.Array, ropeDim int32) *mlx.Array {
@@ -85,29 +135,17 @@ func applyQwenRoPE(x, cos, sin *mlx.Array, ropeDim int32) *mlx.Array {
 	return mlx.Concatenate([]*mlx.Array{out, pass}, -1)
 }
 
-func qsaCompressedKeys(rawKeys, positions *mlx.Array, indexer *attentionIndexer, cfg *Config) *mlx.Array {
-	ratio := cfg.IndexerCompressRatio
-	groups := int32(rawKeys.Dim(2)) / ratio
-	complete := groups * ratio
-	rawKeys = mlx.SliceStartStop(rawKeys,
-		[]int32{0, 0, 0, 0},
-		[]int32{int32(rawKeys.Dim(0)), int32(rawKeys.Dim(1)), complete, int32(rawKeys.Dim(3))},
-	)
-	rawKeys = mlx.Reshape(rawKeys, int32(rawKeys.Dim(0)), int32(rawKeys.Dim(1)), groups, ratio, cfg.IndexerHeadDim)
+func qsaCompressedKeys(rawKeys, positions *mlx.Array, indexer *attentionIndexer, rope *qsaRotary, first int) *mlx.Array {
+	cfg := rope.cfg
+	ratio := int(cfg.IndexerCompressRatio)
+	end := rawKeys.Dim(2) / ratio
+	rawKeys = rawKeys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(first*ratio, end*ratio), mlx.Slice())
+	rawKeys = rawKeys.Reshape(rawKeys.Dim(0), rawKeys.Dim(1), end-first, ratio, rawKeys.Dim(3))
 	pooled := mlx.Mean(rawKeys.AsType(mlx.DTypeFloat32), 3, false).AsType(rawKeys.DType())
 	pooled = indexer.KNorm.Forward(pooled, cfg.RMSNormEps)
 
-	positions = mlx.SliceStartStop(positions,
-		[]int32{0, 0, 0, 0},
-		[]int32{int32(positions.Dim(0)), int32(positions.Dim(1)), complete, int32(positions.Dim(3))},
-	)
-	positions = mlx.Reshape(positions, int32(positions.Dim(0)), int32(positions.Dim(1)), groups, ratio, 3)
-	positions = mlx.Squeeze(mlx.SliceStartStop(positions,
-		[]int32{0, 0, 0, 0, 0},
-		[]int32{int32(positions.Dim(0)), int32(positions.Dim(1)), groups, 1, 3},
-	), 3)
-	cos, sin := qsaRopeCosSin(cfg, positions)
-	return applyQwenRoPE(pooled, cos, sin, cfg.RopeDim)
+	angles := rope.poolTables(positions, first, end)
+	return applyQwenRoPE(pooled, angles.cos, angles.sin, cfg.RopeDim)
 }
 
 // qsaLogicalIndices reproduces the reference's compressed-block top-k and
@@ -193,12 +231,7 @@ func qsaSparseAttention(q *mlx.Array, history *nn.KVHistory, indices, valid *mlx
 // qsaGatherHistory selects each batch row's logical token indices from a
 // [B, H, K, D] cache history and returns [B, H, L, S, D].
 func qsaGatherHistory(history, indices *mlx.Array) *mlx.Array {
-	B, H, K, D := int32(history.Dim(0)), int32(history.Dim(1)), int32(history.Dim(2)), int32(history.Dim(3))
-	offsets := make([]int32, B)
-	for i := range offsets {
-		offsets[i] = int32(i) * K
-	}
-	logical := mlx.Add(indices, mlx.FromValues(offsets, int(B), 1, 1))
-	flattened := mlx.Reshape(mlx.Transpose(history, 1, 0, 2, 3), H, B*K, D)
-	return mlx.Transpose(mlx.Take(flattened, logical, 1), 1, 0, 2, 3, 4)
+	// Broadcast over heads and features, leaving each batch row independent.
+	logical := mlx.ExpandDims(mlx.ExpandDims(indices, 1), -1)
+	return mlx.TakeAlongAxis(mlx.ExpandDims(history, 2), logical, 3)
 }

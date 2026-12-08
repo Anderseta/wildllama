@@ -37,17 +37,19 @@ func newEngramCache(width, convTail, convDim int, eosID int64) *engramCache {
 }
 
 func (c *engramCache) setHistory(value *mlx.Array) {
-	value = value.Clone()
-	c.scope.Attach(value)
-	c.scope.Discard(c.history)
-	c.history = value
+	if c.history == nil {
+		c.history = mlx.New("ENGRAM_TOKENS")
+		c.scope.Attach(c.history)
+	}
+	c.history.Set(value)
 }
 
 func (c *engramCache) setConvHistory(value *mlx.Array) {
-	value = value.Clone()
-	c.scope.Attach(value)
-	c.scope.Discard(c.convHistory)
-	c.convHistory = value
+	if c.convHistory == nil {
+		c.convHistory = mlx.New("ENGRAM_CONV")
+		c.scope.Attach(c.convHistory)
+	}
+	c.convHistory.Set(value)
 }
 
 func (c *engramCache) get(b *batch.Batch) *mlx.Array {
@@ -69,36 +71,24 @@ func (c *engramCache) getConvHistory(b *batch.Batch, dtype mlx.DType) *mlx.Array
 	return c.convHistory
 }
 
-func tailAfter(history, values *mlx.Array, count, width int) *mlx.Array {
-	if count > 0 && count < values.Dim(1) {
-		start := make([]int32, values.NumDims())
-		stop := make([]int32, values.NumDims())
-		for i, dim := range values.Dims() {
-			stop[i] = int32(dim)
-		}
-		stop[1] = int32(count)
-		values = mlx.SliceStartStop(values, start, stop)
+func tailAfter(window *mlx.Array, count, width int) *mlx.Array {
+	if width > 0 && window.Dim(1) > 2*width {
+		// A short view can otherwise keep the whole prefill window alive.
+		rows := mlx.Arange(float64(count), float64(count+width), 1, mlx.DTypeInt32)
+		return window.TakeAxis(rows, 1)
 	}
-	joined := history
-	if count > 0 {
-		joined = mlx.Concatenate([]*mlx.Array{history, values}, 1)
+	if window.NumDims() == 2 {
+		return window.Slice(mlx.Slice(), mlx.Slice(count, count+width))
 	}
-	dims := joined.Dims()
-	start := make([]int32, len(dims))
-	stop := make([]int32, len(dims))
-	for i, dim := range dims {
-		stop[i] = int32(dim)
-	}
-	start[1] = int32(joined.Dim(1) - width)
-	return mlx.SliceStartStop(joined, start, stop)
+	return window.Slice(mlx.Slice(), mlx.Slice(count, count+width), mlx.Slice())
 }
 
-func (c *engramCache) put(b *batch.Batch, inputIDs, convInput *mlx.Array) {
+// Reuse the windows already needed for hashing and convolution; snapshot
+// boundaries are views of the same storage and therefore add no concatenations.
+func (c *engramCache) put(b *batch.Batch, tokenWindow, convWindow *mlx.Array) {
 	if b.InputIDs.Dim(0) != 1 || len(b.SeqQueryLens) != 1 {
 		panic("Engram cache requires a single sequence")
 	}
-	history := c.get(b)
-	convHistory := c.getConvHistory(b, convInput.DType())
 	length := int(b.SeqQueryLens[0])
 	start, end := c.offset, c.offset+length
 	for i, boundary := range c.scheduled {
@@ -106,13 +96,13 @@ func (c *engramCache) put(b *batch.Batch, inputIDs, convInput *mlx.Array) {
 			continue
 		}
 		c.captured[i] = newEngramSnapshot(
-			tailAfter(history, inputIDs, boundary-start, c.width),
-			tailAfter(convHistory, convInput, boundary-start, c.convTail),
+			tailAfter(tokenWindow, boundary-start, c.width),
+			tailAfter(convWindow, boundary-start, c.convTail),
 			boundary,
 		)
 	}
-	c.setHistory(tailAfter(history, inputIDs, length, c.width))
-	c.setConvHistory(tailAfter(convHistory, convInput, length, c.convTail))
+	c.setHistory(tailAfter(tokenWindow, length, c.width))
+	c.setConvHistory(tailAfter(convWindow, length, c.convTail))
 	c.offset = end
 }
 
