@@ -80,7 +80,6 @@ func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, paral
 		return e
 	}
 	var recurrent uint64
-	preferFP8 := gpuNativeEnvironment(opts, "WILDLLAMA_FP8_KV") != "0"
 	for layer := uint64(0); layer < trunkLayers+mtpLayers; layer++ {
 		isMTP := layer >= trunkLayers
 		recr, ok := false, true
@@ -138,11 +137,8 @@ func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, paral
 			committedContext = context
 		}
 		row := vramAdd(kvRowBytes(vramMul(kvHeads, keyDim), strings.ToLower(layerK)), kvRowBytes(vramMul(kvHeads, valueDim), strings.ToLower(layerV)))
-		// Admission must cover either precision until native device/layout probes
-		// resolve the preference. FP8 may be larger than a 4- or 5-bit fallback.
-		if preferFP8 {
-			row = max(row, vramMul(kvHeads, vramAdd(keyDim, valueDim)))
-		}
+		// FP8 preference can only shrink a configured bank. Its original size
+		// covers both the preferred storage and a backend capability fallback.
 		layerContext := context
 		if swaPattern != nil && swaPattern[layer] {
 			layerContext, committedContext = swaContext, swaContext

@@ -10,7 +10,7 @@ are preserved.
 
 An admitted unified cache groups physical KV cells into 32-token pages. A compact,
 sorted block table lists the live physical pages. Attention reads those pages
-directly with the original F16, F32 or Q8_0 storage; it does not gather or
+directly with the original F16, F32, Q8_0 or FP8 E4M3 storage; it does not gather or
 requantize the KV history into another context-sized allocation. Sequence and
 causal visibility are expressed in the same logical block order. Shared prefix
 cells remain referenced until their last sequence owner releases them. New
@@ -21,12 +21,22 @@ uses bounded registers/shared memory and no context-sized global workspace.
 Table and allocator metadata use host memory; uploading the table and mask still
 uses the ordinary graph allocator and existing memory accounting.
 
-When live pages form a contiguous, 256-row-aligned span, compatible CUDA F16/Q8_0
+When live pages form a contiguous, 256-row-aligned span, compatible CUDA F16/Q8_0/FP8 E4M3
 consumers can reuse the existing Flash Attention kernel over a cropped view.
 Admission requires backend support and no extra result allocation beyond the
 ordinary output. Graph reuse checks the exact physical span; a changed layout
 rebuilds the graph instead of reusing stale cropped addresses. Fragmented or
 incompatible spans use the direct page-table kernel.
+
+The FP8 preference applies to attention keys and values independently, including
+the MTP context. A smaller configured cache format takes precedence. The model
+weight format does not determine KV precision. CUDA virtual-memory pages keep
+the same encoded bytes when backed by host RAM. On supported SM120 single-query
+Qwen4 layouts, sparse MMA reads E4M3 directly from the rows selected by the
+attention mask. The Q8 vector path skips masked K/V rows within each warp.
+Qwen4 also probes the pool indexer's row reads and writes independently. Packed
+subrows must align to their format's block size. Recurrent state retains its
+original precision.
 
 For physical VRAM savings, set a positive `kv_cache_initial_tokens` as well. At a
 synchronized idle boundary, the cache protects every live page, the initial floor
@@ -46,7 +56,7 @@ policy.
 
 Admission checks the actual per-layer storage and backend support before enabling
 the allocator. The initial implementation supports ordinary unified, single-stream
-attention caches, multiple sequence IDs, grouped-query attention and F16/F32/Q8_0
+attention caches, multiple sequence IDs, grouped-query attention and F16/F32/Q8_0/FP8 E4M3
 K/V on CPU and compatible NVIDIA CUDA devices, with Flash Attention enabled.
 An exact ordinary hybrid cache can use the same attention pages while keeping
 its recurrent state on the established path. Admission waits until the complete

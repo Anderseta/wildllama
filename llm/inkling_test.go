@@ -29,7 +29,10 @@ func TestInklingFitAndCache(t *testing.T) {
 	}
 	check("f8_e4m3", "f8_e4m3")
 	launch.opts.RunnerEnv["LLAMA_ARG_CACHE_TYPE_K"] = "f16"
-	check("f16", "f8_e4m3")
+	check("f8_e4m3", "f8_e4m3")
+	launch.opts.RunnerEnv["LLAMA_ARG_CACHE_TYPE_V"] = "q4_0"
+	check("f8_e4m3", "q4_0")
+	launch.opts.RunnerEnv["LLAMA_ARG_CACHE_TYPE_V"] = ""
 	launch.opts.RunnerEnv["WILDLLAMA_FP8_KV"] = "0"
 	check("f16", "q8_0")
 	launch.opts.RunnerEnv["LLAMA_ARG_CACHE_TYPE_K"] = ""

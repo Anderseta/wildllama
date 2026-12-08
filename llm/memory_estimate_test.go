@@ -135,7 +135,7 @@ func TestEstimateServerVRAMTransformerAndHeadDimensions(t *testing.T) {
 		t.Fatalf("explicit K/V dimensions, formats or block metadata ignored: %+v", e)
 	}
 	opts.RunnerEnv["WILDLLAMA_FP8_KV"] = "1"
-	if e := EstimateServerVRAM("", loadTestGGUF(t, base), opts, 1); !e.Valid || e.KV != 384*4096 {
+	if e := EstimateServerVRAM("", loadTestGGUF(t, base), opts, 1); !e.Valid || e.KV != (272+72)*4096 {
 		t.Fatalf("FP8 admission underestimated selected layout: %+v", e)
 	}
 	delete(base, "llama.attention.head_count_kv") // native default is MHA, not one KV head

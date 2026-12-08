@@ -617,20 +617,26 @@ func (launch llamaServerLaunchConfig) cacheStorageTypes() (string, string) {
 	if launch.modelArch != inkling2Architecture {
 		return base, base
 	}
-	// This engine selects its storage at launch. The scheduler still budgets
-	// for Q8 and explicit K/V choices take precedence independently.
-	if base == "q8_0" && launch.opts.NumGPU != 0 && len(launch.gpus) == 1 &&
-		strings.EqualFold(launch.gpus[0].Library, "cuda") && launch.gpus[0].ComputeMajor == 12 &&
-		gpuNativeEnvironment(launch.opts, "WILDLLAMA_FP8_KV") != "0" &&
-		LlamaServerFlashAttentionForOptions(launch.gpus, launch.opts) == ml.FlashAttentionEnabled {
-		base = "f8_e4m3"
-	}
 	k, v := gpuNativeEnvironment(launch.opts, "LLAMA_ARG_CACHE_TYPE_K"), gpuNativeEnvironment(launch.opts, "LLAMA_ARG_CACHE_TYPE_V")
 	if k == "" {
 		k = base
 	}
 	if v == "" {
 		v = base
+	}
+	if launch.opts.NumGPU != 0 && len(launch.gpus) == 1 &&
+		strings.EqualFold(launch.gpus[0].Library, "cuda") && launch.gpus[0].ComputeMajor == 12 &&
+		gpuNativeEnvironment(launch.opts, "WILDLLAMA_FP8_KV") != "0" &&
+		LlamaServerFlashAttentionForOptions(launch.gpus, launch.opts) == ml.FlashAttentionEnabled {
+		prefer := func(t string) string {
+			switch strings.ToLower(t) {
+			case "", "f32", "f16", "bf16", "q8_0":
+				return "f8_e4m3"
+			default:
+				return t
+			}
+		}
+		k, v = prefer(k), prefer(v)
 	}
 	return k, v
 }
