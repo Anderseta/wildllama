@@ -27,6 +27,19 @@ func (textOnlyModel) Tokenizer() *tokenizer.Tokenizer { return nil }
 func (textOnlyModel) MaxContextLength() int           { return 0 }
 func (textOnlyModel) HiddenSize() int                 { return 0 }
 
+func TestPrefillChunkBound(t *testing.T) {
+	for _, tt := range []struct{ hidden, want int }{
+		{0, 2048},
+		{768, 2048},
+		{4096, 768},
+		{int(^uint(0) >> 1), 1},
+	} {
+		if got := prefillChunkSize(tt.hidden); got != tt.want {
+			t.Errorf("prefillChunkSize(%d) = %d, want %d", tt.hidden, got, tt.want)
+		}
+	}
+}
+
 func TestPrepareRejectsMediaWithoutSupport(t *testing.T) {
 	r := &Runner{Model: textOnlyModel{}}
 	req := &Request{

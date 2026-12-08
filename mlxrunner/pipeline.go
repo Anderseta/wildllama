@@ -19,16 +19,15 @@ import (
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
-// prefillChunkSize sizes the prefill chunk so the forward's hidden output
-// [1, L, hidden] float32 stays within a fixed byte budget: small-hidden models
-// process longer chunks at once, large-hidden models shorter ones. A zero or
-// unknown hidden size falls back to the legacy fixed chunk.
+// Bound the hidden output without increasing the legacy chunk limit. The
+// attention workspace, KV cache and atomic media spans have separate costs.
 func prefillChunkSize(hidden int) int {
-	const budget = 12 << 20 // 12 MiB hidden-output budget per chunk
+	const legacy = 2 << 10
+	const float32Values = (12 << 20) / 4
 	if hidden <= 0 {
-		return 2 << 10
+		return legacy
 	}
-	return budget / (hidden * 4)
+	return max(1, min(legacy, float32Values/hidden))
 }
 
 // Prepare tokenizes the prompt and validates it against the model's
@@ -293,10 +292,21 @@ func (r *Runner) decode(ctx context.Context, request Request, session *cacheSess
 	final.PromptEvalDuration = promptEval
 	now := time.Now()
 
-	// Release MLX's cached free buffers only when they grow past a budget so a
-	// steady-state run keeps its pool and pays for clearing only when the pool
-	// would otherwise expand over a long generation.
-	const clearCacheBudget = 512 << 20 // 512 MiB of cached free buffers
+	// Allocate room for reuse from the allocator's remaining budget after
+	// prefill. The native allocator can enforce it without a per-token query.
+	cacheLimited := false
+	if limit, err := mlx.MemoryLimit(); err == nil && limit > 0 {
+		cacheLimit := min(512<<20, max(0, limit-mlx.ActiveMemory())/8)
+		if previous, err := mlx.SetCacheLimit(cacheLimit); err == nil {
+			cacheLimited = true
+			defer skipCleanupOnPanic(func() {
+				if _, err := mlx.SetCacheLimit(previous); err != nil {
+					slog.Warn("restoring the MLX allocator cache limit", "error", err)
+				}
+			})
+		}
+	}
+	const fallbackClearInterval = 256
 
 	generated := 0
 	for generated < request.Options.NumPredict {
@@ -306,6 +316,7 @@ func (r *Runner) decode(ctx context.Context, request Request, session *cacheSess
 
 		var done bool
 		var err error
+		before := generated
 		mlx.Scoped(func() {
 			var results []sampler.Result
 			results, err = d.next(request.Options.NumPredict - generated)
@@ -354,7 +365,7 @@ func (r *Runner) decode(ctx context.Context, request Request, session *cacheSess
 			break
 		}
 
-		if mlx.CacheMemory() > clearCacheBudget {
+		if !cacheLimited && generated/fallbackClearInterval != before/fallbackClearInterval {
 			mlx.ClearCache()
 		}
 	}
@@ -542,6 +553,12 @@ func (d *detokenizer) detokenize(res sampler.Result) (CompletionResponse, bool) 
 // tokens pays the decode and the channel send once instead of per token. It
 // keeps the same UTF-8 flushing and per-token logprob alignment as detokenize.
 func (d *detokenizer) detokenizeBatch(results []sampler.Result) (CompletionResponse, bool) {
+	switch len(results) {
+	case 0:
+		return CompletionResponse{}, false
+	case 1:
+		return d.detokenize(results[0])
+	}
 	ids := make([]int32, len(results))
 	for i, res := range results {
 		ids[i] = res.Token.Int()
@@ -562,7 +579,8 @@ func (d *detokenizer) detokenizeBatch(results []sampler.Result) (CompletionRespo
 	return resp, true
 }
 
-// llm.Logprob entries the caller wants. The sampler populates its logprob
+// buildLogprob converts the sampler's outputs into the llm.Logprob entries
+// the caller wants. The sampler populates its logprob
 // tensors whenever any registered slot requested them, so the caller must
 // gate emission on its own request config (wantLogprobs / wantTopLogprobs)
 // rather than on whether the tensors happen to be non-nil.
