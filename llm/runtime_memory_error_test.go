@@ -62,6 +62,22 @@ func TestSpeculativeKVFailureUsesNativeMemoryDiagnostic(t *testing.T) {
 	}
 }
 
+func TestHybridKVDenialExplainsCommitHeadroomToClient(t *testing.T) {
+	w := NewStatusWriter(io.Discard)
+	start := w.memoryFailureVersion()
+	const denial = "host spill denied: request 2097152 bytes, charged 132120576, profile limit 8589934592, available for allocation 450887680, reserve 536870912 bytes"
+	const final = "Out of memory while expanding KV cache within GPU and host memory budgets."
+	_, _ = io.WriteString(w, denial+"\n")
+	if w.memoryFailureSince(start) != "" {
+		t.Fatal("optional probe triggered recovery")
+	}
+	_, _ = io.WriteString(w, "KV growth: cannot commit 59904 cells within GPU and host memory budgets; logical context remains 204800\nsrv send_error: "+final+"\n")
+	err := (&llamaServerRunner{status: w}).runtimeStreamError(final, start, 500)
+	if !IsOutOfMemory(err) || !strings.Contains(err.Error(), denial) || !strings.Contains(err.Error(), "59904") {
+		t.Fatal(err)
+	}
+}
+
 func TestLlamaServerMemoryErrorFramesAbortChatAndCompletion(t *testing.T) {
 	for _, chat := range []bool{false, true} {
 		t.Run(fmt.Sprint("chat=", chat), func(t *testing.T) {

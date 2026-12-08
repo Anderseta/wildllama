@@ -193,7 +193,10 @@ func (w *StatusWriter) observeActivityLine(line []byte, now int64) {
 	w.kvReserveDiagnostic = ""
 	if bytes.HasPrefix(line, []byte("KV growth: keeping ")) {
 		w.kvReserveDiagnostic = string(bytes.TrimSpace(line))
-	} else if bytes.HasPrefix(line, []byte("KV growth: cannot commit ")) && bytes.Contains(line, []byte("CUDA memory/quota")) {
+	} else if bytes.HasPrefix(line, []byte("host spill denied")) {
+		// A denied optional allocation alone is not a terminal error.
+		w.lastCUDAReservation = string(bytes.TrimSpace(line))
+	} else if bytes.HasPrefix(line, []byte("KV growth: cannot commit ")) {
 		w.memoryErrorMu.Lock()
 		w.memoryErrorVersion++
 		w.memoryErrorMessage = string(bytes.TrimSpace(line))
@@ -201,7 +204,9 @@ func (w *StatusWriter) observeActivityLine(line []byte, now int64) {
 			w.memoryErrorMessage = previousDenial + "\n" + w.memoryErrorMessage
 		}
 		w.memoryErrorMu.Unlock()
-	} else if !bytes.HasPrefix(line, []byte("wildllama_activity ")) && IsOutOfMemoryMessage(string(line)) {
+	} else if !bytes.HasPrefix(line, []byte("wildllama_activity ")) &&
+		!bytes.Contains(line, []byte("Out of memory while expanding KV cache within GPU and host memory budgets.")) &&
+		IsOutOfMemoryMessage(string(line)) {
 		detail := string(bytes.TrimSpace(line))
 		if bytes.HasPrefix(line, []byte("ggml_cuda_memory_reservation:")) && bytes.Contains(line, []byte("allocation denied:")) {
 			if previousReserve != "" {
