@@ -1,0 +1,598 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -427,9 +427,16 @@
+         return NULL;
+     }
+ 
++    typedef ggml_backend_buffer_t (*alloc_compute_fn)(ggml_backend_buffer_type_t, size_t);
++    alloc_compute_fn alloc_compute = NULL;
++    ggml_backend_dev_t device = ggml_backend_buft_get_device(buft);
++    if (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE && device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) {
++        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
++        if (reg) { alloc_compute = (alloc_compute_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_alloc_compute_buffer"); }
++    }
+     for (int n = 0; n < talloc->n_chunks; n++) {
+         size_t chunk_size = talloc->chunks[n]->max_size;
+-        buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
++        buf->chunks[n] = alloc_compute && chunk_size ? alloc_compute(buft, chunk_size) : ggml_backend_buft_alloc_buffer(buft, chunk_size);
+         if (buf->chunks[n] == NULL) {
+             ggml_vbuffer_free(buf);
+             return NULL;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,4 +1,5 @@
+ #include "ggml-cuda.h"
++#include "ggml-cpp.h"
+ #include "ggml-cuda-upload.h"
+ #include "ggml-cuda-host-op.h"
+ #include "ggml-cuda-moe.h"
+@@ -405,12 +406,19 @@
+     return err;
+ }
+ 
+-cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
++static cudaError_t ggml_cuda_device_malloc_with_floor(void ** ptr, size_t size, int device, size_t floor, bool can_spill) {
+     *ptr = nullptr;
+     ggml_cuda_set_device(device);
+     if (size == 0) { return cudaSuccess; }
+-    ggml_cuda_memory_reservation reservation(device, size);
++    ggml_cuda_memory_reservation reservation(device, size, false, can_spill, floor);
+     if (!reservation.valid) { return cudaErrorMemoryAllocation; }
++    if (can_spill && !reservation.tracked) {
++        size_t free = 0, total = 0;
++        const cudaError_t status = cudaMemGetInfo(&free, &total);
++        if (status != cudaSuccess) { return status; }
++        const size_t blas = ggml_cuda_pending_blas[ggml_cuda_get_physical_device(device)].load(std::memory_order_relaxed);
++        if (size > free || floor > free - size || blas > free - size - floor) { return cudaErrorMemoryAllocation; }
++    }
+     const cudaError_t error = reservation.tracked ? cudaMalloc(ptr, size) : ggml_cuda_device_malloc_legacy(ptr, size, device);
+     if (error != cudaSuccess) { return error; }
+     if (!reservation.commit(*ptr)) {
+@@ -419,6 +427,10 @@
+         return cudaErrorMemoryAllocation;
+     }
+     return cudaSuccess;
++}
++
++cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
++    return ggml_cuda_device_malloc_with_floor(ptr, size, device, GGML_CUDA_DRIVER_HEADROOM, false);
+ }
+ 
+ cudaError_t ggml_cuda_device_free(void * ptr, int device) {
+@@ -687,6 +699,9 @@
+ }
+ 
+ // #define DEBUG_CUDA_MALLOC
++
++static thread_local const size_t * ggml_kv_fit_floors = nullptr;
++#include "ggml-cuda/kv-host-tier.cuh"
+ 
+ // buffer pool for cuda (legacy)
+ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -865,7 +880,7 @@
+     size_t granularity;
+     size_t managed_bytes = 0;
+     size_t untracked_allocations = 0;
+-    struct mapping { CUdeviceptr address;size_t size;bool tracked; };
++    struct mapping { CUdeviceptr address; size_t size; bool tracked; bool host; };
+     std::vector<mapping> mappings;
+     ggml_cuda_pool_trim_policy trim_policy;
+     size_t trim_target = 0;
+@@ -883,8 +898,12 @@
+         while (!mappings.empty() && mappings.back().address>=pool_addr+trim_target) {
+             const auto m=mappings.back();
+             CU_CHECK(cuMemUnmap(m.address,m.size));
+-            ggml_cuda_memory_release_vmm(physical_device,m.tracked ? m.size : 0,m.tracked ? 0 : 1);
+-            if (m.tracked) { managed_bytes-=m.size; } else { --untracked_allocations; }
++            if (m.host) {
++                ggml_kv_host_release(m.size);
++            } else {
++                ggml_cuda_memory_release_vmm(physical_device,m.tracked ? m.size : 0,m.tracked ? 0 : 1);
++                if (m.tracked) { managed_bytes-=m.size; } else { --untracked_allocations; }
++            }
+             pool_size-=m.size;mappings.pop_back();
+         }
+         return before-pool_size;
+@@ -902,6 +921,7 @@
+         if (pool_addr != 0) {
+             for (const auto & mapping : mappings) {
+                 CU_CHECK(cuMemUnmap(mapping.address,mapping.size));
++                if (mapping.host) { ggml_kv_host_release(mapping.size); }
+             }
+             // cuMemRelease(handle) does not release mapped physical memory. Its
+             // charge remains until the mappings above have actually been unmapped.
+@@ -936,18 +956,42 @@
+             // Reserve host bookkeeping before creating/mapping device backing.
+             mappings.reserve(mappings.size()+1);
+             ggml_cuda_set_device(device);
++            bool tracked = false, host = false;
++#ifdef GGML_CUDA_KV_HOST_NUMA
++            const ggml_kv_host_location location(device, granularity);
++            const bool can_spill = location.enabled && ggml_cuda_info().device_count == 1;
++            const size_t requested = reserve_size;
++            for (;;) {
++                ggml_cuda_memory_reservation reservation(device, reserve_size, false, can_spill,
++                        can_spill ? location.free_gpu_floor : GGML_CUDA_DRIVER_HEADROOM);
++                const bool fits = reservation.valid && (reservation.tracked || !can_spill || location.free_after(reserve_size));
++                const auto status = fits ? cuMemCreate(&handle, reserve_size, &prop, 0) : CUDA_ERROR_OUT_OF_MEMORY;
++                if (status == CUDA_SUCCESS) {
++                    tracked = reservation.tracked;
++                    reservation.commit();
++                    break;
++                }
++                reservation.cancel();
++                if (!can_spill || status != CUDA_ERROR_OUT_OF_MEMORY) { CU_CHECK(status); }
++                if (reserve_size > granularity) {
++                    reserve_size = (reserve_size/granularity/2)*granularity;
++                    continue;
++                }
++                reserve_size = requested;
++                if (!ggml_kv_host_create(location, reserve_size, handle)) {
++                    GGML_ABORT("CUDA compute pool exhausted its device and host memory budgets");
++                }
++                host = true;
++                GGML_LOG_INFO("CUDA compute pool: %.2f MiB overflow in host RAM\n", reserve_size/1048576.0);
++                break;
++            }
++#else
+             ggml_cuda_memory_reservation reservation(device, reserve_size);
+-            if (!reservation.valid) {
+-                GGML_ABORT("GPU memory budget exhausted while growing CUDA VMM compute pool");
+-            }
+-            const CUresult create_error = cuMemCreate(&handle, reserve_size, &prop, 0);
+-            if (create_error != CUDA_SUCCESS) {
+-                // Roll back pending quota before preserving the existing fatal
+-                // driver-error behavior of the compute pool.
+-                reservation.cancel();
+-                GGML_LOG_ERROR("%s: cuMemCreate failed for %.2f MiB\n", __func__, reserve_size/1048576.0);
+-                CU_CHECK(create_error);
+-            }
++            if (!reservation.valid) { GGML_ABORT("GPU memory budget exhausted while growing compute pool"); }
++            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
++            tracked = reservation.tracked;
++            reservation.commit();
++#endif
+ 
+             // reserve virtual address space (if not already reserved)
+             if (pool_addr == 0) {
+@@ -957,14 +1001,13 @@
+             // map at the end of the pool
+             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
+             CU_CHECK(cuMemMap(start_ptr, reserve_size, 0, handle, 0));
+-            mappings.push_back({start_ptr,reserve_size,reservation.tracked});
++            mappings.push_back({start_ptr,reserve_size,tracked,host});
+ 
+             // the memory allocation handle is no longer needed after mapping
+             CU_CHECK(cuMemRelease(handle));
+-            reservation.commit();
+-            if (reservation.tracked) {
++            if (tracked) {
+                 managed_bytes += reserve_size;
+-            } else {
++            } else if (!host) {
+                 ++untracked_allocations;
+             }
+ 
+@@ -1110,7 +1153,6 @@
+ 
+ // Scoped to the thread constructing a fitted target context. Later token growth uses live budgets.
+ static thread_local size_t ggml_kv_initial_room = SIZE_MAX;
+-static thread_local const size_t * ggml_kv_fit_floors = nullptr;
+ static const size_t * ggml_cuda_swap_kv_fit_floors(const size_t * floors) {
+     const size_t * previous = ggml_kv_fit_floors;
+     ggml_kv_fit_floors = floors;
+@@ -1129,6 +1171,9 @@
+     void * dev_ptr = nullptr;
+     std::string name;
+     std::unique_ptr<ggml_cuda_kv_vmm> kv_vmm;
++    // Workspace pages are fully mapped before submission. Kernels and copies
++    // use normal device pointers without lazy KV commit checks.
++    std::unique_ptr<ggml_cuda_kv_vmm> workspace_vmm;
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+         device(device), dev_ptr(dev_ptr),
+@@ -1137,7 +1182,7 @@
+ 
+     ~ggml_backend_cuda_buffer_context() {
+         if (kv_vmm) { kv_vmm.reset(); }
+-        else { CUDA_CHECK(ggml_cuda_device_free(dev_ptr, device)); }
++        else if (!workspace_vmm) { CUDA_CHECK(ggml_cuda_device_free(dev_ptr, device)); }
+     }
+ };
+ 
+@@ -1308,16 +1353,32 @@
+     return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
+ }
+ 
+-static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
++static ggml_backend_buffer_t ggml_cuda_workspace_overflow(ggml_backend_buffer_type_t buft, size_t size);
++static size_t ggml_cuda_kv_granularity(ggml_backend_buffer_type_t buft);
++
++static ggml_backend_buffer_t ggml_cuda_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size, bool workspace) {
+     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
+ 
+     ggml_cuda_set_device(buft_ctx->device);
+ 
+     void * dev_ptr;
+-    cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
++    size_t floor = GGML_CUDA_DRIVER_HEADROOM;
++    bool can_spill = false;
++    if (workspace && ggml_cuda_info().device_count == 1 && ggml_kv_host_limit()) {
++        const size_t granularity = ggml_cuda_kv_granularity(buft);
++        if (granularity) {
++            const ggml_kv_host_location location(buft_ctx->device, granularity);
++            can_spill = location.enabled;
++            if (can_spill) { floor = location.free_gpu_floor; }
++        }
++    }
++    cudaError_t err = ggml_cuda_device_malloc_with_floor(&dev_ptr, size, buft_ctx->device, floor, can_spill);
+     if (err != cudaSuccess) {
+         // clear the error
+         (void)cudaGetLastError();
++        if (can_spill && err == cudaErrorMemoryAllocation) {
++            if (auto * mixed = ggml_cuda_workspace_overflow(buft, size)) { return mixed; }
++        }
+         GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
+         return nullptr;
+     }
+@@ -1325,6 +1386,14 @@
+     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
+ 
+     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
++}
++
++static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
++    return ggml_cuda_alloc_buffer(buft, size, false);
++}
++
++static ggml_backend_buffer_t ggml_cuda_alloc_compute_buffer(ggml_backend_buffer_type_t buft, size_t size) {
++    return ggml_backend_buft_is_cuda(buft) ? ggml_cuda_alloc_buffer(buft, size, true) : ggml_backend_buft_alloc_buffer(buft, size);
+ }
+ 
+ static size_t ggml_cuda_kv_granularity(ggml_backend_buffer_type_t buft) {
+@@ -1383,6 +1452,27 @@
+         ctx.release();
+         return buffer;
+     } catch (const std::bad_alloc &) { return nullptr; }
++#else
++    GGML_UNUSED(buft); GGML_UNUSED(size); return nullptr;
++#endif
++}
++
++static ggml_backend_buffer_t ggml_cuda_workspace_overflow(ggml_backend_buffer_type_t buft, size_t size) {
++#ifdef GGML_CUDA_KV_HOST_NUMA
++    // The existing host VMM mapper grants access on one device only.
++    if (ggml_cuda_info().device_count != 1 || !ggml_kv_host_limit()) { return nullptr; }
++    ggml_backend_buffer_ptr buffer(ggml_cuda_kv_reserve(buft, size));
++    if (!buffer) { return nullptr; }
++    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
++    auto & storage = *ctx->kv_vmm;
++    if (!storage.host_location.enabled ||
++        !storage.map_missing(0, storage.pages.size(), ggml_cuda_get_physical_device(ctx->device), true)) {
++        return nullptr; // The unpublished buffer releases even a partially mapped range.
++    }
++    GGML_LOG_INFO("compute workspace: %.2f MiB on GPU, %.2f MiB in host RAM, GPU execution\n",
++            (storage.capacity - storage.host_bytes)/1048576.0, storage.host_bytes/1048576.0);
++    ctx->workspace_vmm = std::move(ctx->kv_vmm);
++    return buffer.release();
+ #else
+     GGML_UNUSED(buft); GGML_UNUSED(size); return nullptr;
+ #endif
+@@ -7983,6 +8073,7 @@
+         return const_cast<ggml_backend_cuda_upload_api *>(&ggml_cuda_upload_api);
+     }
+ #endif
++    if (strcmp(name, "ggml_backend_alloc_compute_buffer") == 0) { return (void *) ggml_cuda_alloc_compute_buffer; }
+     if (strcmp(name, "ggml_cuda_kv_host_committed") == 0) { return (void *) ggml_cuda_kv_host_committed; }
+     if (strcmp(name, "ggml_cuda_kv_try_full_device") == 0) { return (void *) ggml_cuda_kv_try_full_device; }
+     if (strcmp(name, "ggml_cuda_kv_startup_workspace") == 0) { return (void *) ggml_cuda_kv_startup_workspace; }
+diff --git a/ggml/src/ggml-cuda/kv-growth.cuh b/ggml/src/ggml-cuda/kv-growth.cuh
+--- a/ggml/src/ggml-cuda/kv-growth.cuh
++++ b/ggml/src/ggml-cuda/kv-growth.cuh
+@@ -93,7 +93,7 @@
+         }
+     }
+ 
+-    bool map_missing(size_t first, size_t end, int physical) {
++    bool map_missing(size_t first, size_t end, int physical, bool workspace = false) {
+         for (size_t i = first; i < end;) {
+             if (pages[i]) { ++i; continue; }
+             const size_t max_run = host_location.enabled ? std::max(size_t(1), (64u << 20) / granularity) : end - i;
+@@ -106,12 +106,12 @@
+             for (;;) {
+                 size_t bytes = count * granularity;
+                 const CUdeviceptr ptr = address + i * granularity;
+-                ggml_cuda_memory_reservation reservation(device, bytes, true, host_location.enabled, host_location.free_gpu_floor);
++                ggml_cuda_memory_reservation reservation(device, bytes, !workspace, host_location.enabled, host_location.free_gpu_floor);
+                 CUmemAllocationProp prop = {};
+                 prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+                 prop.location = { CU_MEM_LOCATION_TYPE_DEVICE, physical };
+                 CUmemGenericAllocationHandle handle = 0;
+-                const bool fits = !host_location.enabled || (bytes <= ggml_kv_initial_room &&
++                const bool fits = !host_location.enabled || ((workspace || bytes <= ggml_kv_initial_room) &&
+                     (reservation.tracked || host_location.free_after(bytes)));
+                 CUresult status = reservation.valid && fits ? cuMemCreate(&handle, bytes, &prop, 0) : CUDA_ERROR_OUT_OF_MEMORY;
+                 const bool host = status == CUDA_ERROR_OUT_OF_MEMORY;
+@@ -138,11 +138,11 @@
+                     return false;
+                 }
+                 if (host) {
+-                    if (!host_bytes) { GGML_LOG_INFO("KV growth: GPU reading overflow pages from host RAM\n"); }
++                    if (!host_bytes && !workspace) { GGML_LOG_INFO("KV growth: GPU reading overflow pages from host RAM\n"); }
+                     host_bytes += bytes;
+                 } else {
+                     reservation.commit();
+-                    if (host_location.enabled && ggml_kv_initial_room != SIZE_MAX) { ggml_kv_initial_room -= bytes; }
++                    if (!workspace && host_location.enabled && ggml_kv_initial_room != SIZE_MAX) { ggml_kv_initial_room -= bytes; }
+                 }
+                 mappings.push_back({i * granularity, bytes, reservation.tracked, host});
+                 std::fill(pages.begin()+i, pages.begin()+i+count, uint8_t(1));
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -912,6 +912,42 @@
+     return nullptr;
+ }
+ 
++namespace {
++struct llama_prefill_allocation_error : std::runtime_error {
++    llama_prefill_allocation_error() : std::runtime_error("failed to allocate compute pp buffers") {}
++};
++}
++
++bool llama_context::reserve_decode_workspace() {
++    if (!sched_need_reserve) { return true; }
++    const uint32_t previous = cparams.n_ubatch;
++    const uint32_t minimum = std::max(1u, cparams.n_rs_seq + 1);
++    for (;;) {
++        try {
++            sched_reserve();
++            return true;
++        } catch (const llama_prefill_allocation_error & error) {
++            sched_need_reserve = true;
++            // Only a causal single-stream prompt may be repartitioned here.
++            // The recurrent verifier's rollback tail must fit in one microbatch.
++            if (compute_growth_requested && cparams.causal_attn && !cparams.training && !cparams.embeddings &&
++                    !llama_model_has_encoder(&model) && cparams.n_seq_max == 1 && cparams.n_ubatch > minimum) {
++                const uint32_t smaller = std::max(minimum, cparams.n_ubatch / 2);
++                LLAMA_LOG_WARN("compute growth: retrying prompt workspace with microbatch %u -> %u before applying tokens\n",
++                        cparams.n_ubatch, smaller);
++                cparams.n_ubatch = smaller;
++                continue;
++            }
++            LLAMA_LOG_ERROR("compute growth: reservation denied before memory apply: %s\n", error.what());
++        } catch (const std::exception & error) {
++            sched_need_reserve = true;
++            LLAMA_LOG_ERROR("compute growth: reservation failed before memory apply: %s\n", error.what());
++        }
++        cparams.n_ubatch = previous;
++        return false;
++    }
++}
++
+ bool llama_context::preflight_compute_growth(const llama_memory_context_i * mctx) {
+     if (!compute_growth_requested) { return true; }
+     auto * cache = compute_growth_cache();
+@@ -931,16 +967,7 @@
+     // apply() has run. All retained arenas/captures are synchronized and cleared
+     // by sched_reserve before attempting the larger bounded reservation.
+     sched_need_reserve = true;
+-    try {
+-        sched_reserve();
+-        return true;
+-    } catch (const std::exception & error) {
+-        // A failed scheduler may have released its former arena. Retrying must
+-        // reserve it again, but must not remove old KV cells or advance RNN state.
+-        sched_need_reserve = true;
+-        LLAMA_LOG_ERROR("compute growth: reservation denied before memory apply: %s\n", error.what());
+-        return false;
+-    }
++    return reserve_decode_workspace();
+ }
+ 
+ void llama_context::sched_reserve() {
+@@ -1035,7 +1062,7 @@
+                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+-                throw std::runtime_error("failed to allocate compute pp buffers");
++                throw llama_prefill_allocation_error();
+             }
+         }
+ 
+@@ -1082,7 +1109,7 @@
+         };
+ 
+         if (!gf) {
+-            throw std::runtime_error("failed to allocate compute pp buffers");
++            throw llama_prefill_allocation_error();
+         }
+     }
+ 
+@@ -3363,16 +3390,7 @@
+     output_swaps.clear();
+     embd_batch_idxs.clear();
+ 
+-    try {
+-        sched_reserve();
+-    } catch (const std::exception & error) {
+-        // A previous compute-growth denial can leave a pending reservation.
+-        // Every retry, including repeated failures under the same pressure,
+-        // must return through the C API before memory updates or apply().
+-        sched_need_reserve = true;
+-        LLAMA_LOG_ERROR("%s: pending compute reservation failed before memory update: %s\n", __func__, error.what());
+-        return -2;
+-    }
++    if (!reserve_decode_workspace()) { return -2; }
+ 
+     bool did_optimize = false;
+ 
+@@ -3382,7 +3400,8 @@
+     llama_memory_context_ptr mctx;
+ 
+     while (true) {
+-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
++        const uint32_t prepared_width = cparams.n_ubatch;
++        mctx = memory->init_batch(*balloc, prepared_width, embd_all);
+         if (!mctx) {
+             return -2;
+         }
+@@ -3421,10 +3440,12 @@
+                 }
+         }
+ 
+-        break;
+-    }
+-
+-    if (!preflight_compute_growth(mctx.get())) { return -2; }
++        if (!preflight_compute_growth(mctx.get())) { return -2; }
++        if (prepared_width == cparams.n_ubatch) { break; }
++        // No tokens have been applied. Replan the same logical batch using
++        // the width for which the scheduler actually reserved its workspace.
++        mctx.reset();
++    }
+ 
+     // reserve output buffer
+     deferred_sampler_rows.clear(); device_verify_ordered = false;
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -397,6 +397,7 @@
+ private:
+     llama_kv_cache * compute_growth_cache() const;
+     bool preflight_compute_growth(const llama_memory_context_i * mctx);
++    bool reserve_decode_workspace();
+     llm_graph_result * get_gf_res_prev();
+ 
+     llm_graph_params graph_params(
+diff --git a/tests/test-compute-growth.cpp b/tests/test-compute-growth.cpp
+--- a/tests/test-compute-growth.cpp
++++ b/tests/test-compute-growth.cpp
+@@ -240,6 +240,9 @@
+ 
+ static void quota_denial(bool hybrid) {
+     if (!gpu) { return; }
++    const char * configured = std::getenv("WILDLLAMA_KV_HOST_MIB");
++    const std::string prior_host_limit = configured ? configured : "";
++    environment("WILDLLAMA_KV_HOST_MIB", "0");
+     auto weights = model(hybrid);
+     auto candidate = context(weights.get(), true, false, GGML_TYPE_F16);
+     decode(candidate.get(), 0, 256);
+@@ -257,18 +260,24 @@
+         b.token[i] = 3 + ((256 + i) * 13) % 256; b.pos[i] = 256 + i;
+         b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = i == 511;
+     }
+-    for (int attempt = 0; attempt < 2; ++attempt) {
+-        require(llama_decode(candidate.get(), b) == -2, "compute growth unexpectedly bypassed managed quota");
+-        require(state(candidate.get()) == before, "denied compute preflight changed attention/recurrent state");
+-        require(llama_memory_seq_pos_max(llama_get_memory(candidate.get()), 0) == 255, "denied compute preflight advanced sequence");
++    const auto requested = llama_n_ubatch(candidate.get());
++    const int first = llama_decode(candidate.get(), b);
++    if (first == 0) {
++        require(llama_n_ubatch(candidate.get()) < requested, "quota control did not force a smaller prefill");
++    } else {
++        require(first == -2 && state(candidate.get()) == before, "denied growth changed state");
++        require(llama_decode(candidate.get(), b) == -2 &&
++                state(candidate.get()) == before, "repeated denial changed state");
++        require(llama_memory_seq_pos_max(llama_get_memory(candidate.get()), 0) == 255, "denial advanced sequence");
+     }
+     llama_batch_free(b);
+     filler.reset();
+-    decode(candidate.get(), 256, 512);
++    if (first != 0) { decode(candidate.get(), 256, 512); }
+     require(llama_memory_seq_pos_max(llama_get_memory(candidate.get()), 0) == 767, "compute retry failed after quota release");
+     require(llama_model_get_gpu_memory_stats(weights.get(), &stats) && stats.managed_peak_bytes <= stats.limit_bytes,
+         "compute denial/retry exceeded managed VRAM quota");
+-    std::printf("COMPUTE_GROWTH_DENIAL model=%s repeated_denial=2 prior_state=exact retry_after_release=1 PASS\n", hybrid ? "hybrid" : "dense");
++    environment("WILDLLAMA_KV_HOST_MIB", prior_host_limit.empty() ? nullptr : prior_host_limit.c_str());
++    std::printf("COMPUTE_GROWTH_PRESSURE model=%s recovered_with_smaller_batch=%d PASS\n", hybrid ? "hybrid" : "dense", first == 0);
+ }
+ 
+ static void draft_ownership() {
+diff --git a/tests/test-cuda-workspace-spill.cpp b/tests/test-cuda-workspace-spill.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test-cuda-workspace-spill.cpp
+@@ -0,0 +1,80 @@
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include "ggml-cuda.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <stdexcept>
++#include <vector>
++
++static void check(bool ok, const char * message) {
++    if (!ok) { throw std::runtime_error(message); }
++}
++
++static void host_limit(const char * value) {
++#ifdef _WIN32
++    check(_putenv_s("WILDLLAMA_KV_HOST_MIB", value) == 0, "cannot set host quota");
++#else
++    check(setenv("WILDLLAMA_KV_HOST_MIB", value, 1) == 0, "cannot set host quota");
++#endif
++}
++
++static void run_graph(ggml_backend_t backend, bool should_fit) {
++    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
++    auto * graph = ggml_new_graph_custom(ctx.get(), 16, false);
++    auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 10 * 1024 * 1024);
++    ggml_set_input(input);
++    auto * result = ggml_add(ctx.get(), input, input);
++    ggml_set_output(result);
++    ggml_build_forward_expand(graph, result);
++    ggml_gallocr_ptr allocator(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
++    check(ggml_gallocr_reserve(allocator.get(), graph) == should_fit, "workspace admission differs from budget");
++    if (!should_fit) { return; }
++    check(ggml_gallocr_alloc_graph(allocator.get(), graph), "could not reuse reserved workspace");
++    std::vector<float> data(ggml_nelements(input));
++    for (size_t i = 0; i < data.size(); ++i) { data[i] = float(i % 4093) - 1900.f; }
++    ggml_backend_tensor_set(input, data.data(), 0, data.size()*sizeof(float));
++    check(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "CUDA add failed");
++    ggml_backend_tensor_get(result, data.data(), 0, data.size()*sizeof(float));
++    for (size_t i = 0; i < data.size(); ++i) {
++        check(data[i] == 2.f * (float(i % 4093) - 1900.f), "incorrect result across workspace pages");
++    }
++}
++
++int main() {
++    try {
++        auto * reg = ggml_backend_load(GGML_TEST_CUDA_BACKEND_PATH);
++        check(reg != nullptr, "cannot load CUDA backend");
++        auto * dev = ggml_backend_reg_dev_get(reg, 0);
++        auto set_limit = reinterpret_cast<decltype(&ggml_backend_cuda_set_memory_limit)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_memory_limit"));
++        auto stats = reinterpret_cast<decltype(&ggml_backend_cuda_get_memory_stats)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_memory_stats"));
++        auto supports_host = reinterpret_cast<bool (*)(ggml_backend_buffer_type_t)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_host_supported"));
++        check(dev && set_limit && stats && supports_host, "missing CUDA memory policy");
++        host_limit("80");
++        if (!supports_host(ggml_backend_dev_buffer_type(dev))) { return 77; }
++        constexpr size_t limit = 48u << 20;
++        check(set_limit(dev, limit, true), "cannot configure test quota");
++        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
++        check(bool(backend), "cannot initialize CUDA");
++        host_limit("1");
++        run_graph(backend.get(), false);
++        host_limit("80");
++        run_graph(backend.get(), true);
++        run_graph(backend.get(), true); // Previous pages must relinquish the shared host budget.
++        host_limit("0");
++        run_graph(backend.get(), false);
++        ggml_backend_cuda_memory_stats result{};
++        check(stats(dev, &result) && result.managed_used_bytes == 0 && result.managed_peak_bytes <= limit &&
++                result.managed_peak_bytes != 0, "GPU page accounting after release");
++        std::puts("CUDA workspace: two exact graph executions, partial allocation rollback, host quota and zero opt-out PASS");
++        return 0;
++    } catch (const std::exception & error) {
++        std::fprintf(stderr, "%s\n", error.what());
++        return 1;
++    }
++}

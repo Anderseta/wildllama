@@ -38,6 +38,21 @@ existing allocator. The live target-context report exposes GPU and host KV bytes
 separately. Context length, available memory, other working buffers and per-profile
 budgets still bound generation.
 
+## Compute workspace under pressure
+
+On a single CUDA device with host NUMA VMM, the graph workspace and the
+kernel scratch pool can use the same host budget as KV. A workspace that fits
+uses a normal device allocation. Under pressure, one CUDA address spans the
+remaining available device pages and pinned host pages. The GPU runs the same
+operators on both. Reads from system memory consume PCIe bandwidth.
+The pool also leaves room for the first cuBLAS workspace.
+
+If a growing causal single-sequence decoder cannot reserve its prefill graph
+within both budgets, it retries with fewer tokens per physical batch before
+applying any tokens. The retry preserves the logical context and the recurrent
+rollback tail. Vendor library handles and device-only workspaces still need
+device memory.
+
 ## What can be reclaimed
 
 At a synchronized idle boundary, `llama_memory_trim_unused(ctx)` protects the
