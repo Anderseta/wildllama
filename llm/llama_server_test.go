@@ -3064,6 +3064,23 @@ func TestAppendDraftArgsExplicitMode(t *testing.T) {
 	}
 }
 
+func TestDFlashRequiresMatchingDraft(t *testing.T) {
+	model, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "llama"}, nil)
+	target, err := LoadModel(model, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtp, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "gemma4-assistant", "gemma4-assistant.nextn_predict_layers": uint32(1)}, nil)
+	for _, path := range []string{"", mtp} {
+		opts := api.DefaultOptions()
+		opts.DraftNumPredict, opts.SpeculativeType = 4, draftTypeDFlash
+		_, err := NewLlamaServerRunner(nil, model, target, nil, nil, opts, 1, "", LlamaServerConfig{DraftModelPath: path})
+		if err == nil || !strings.Contains(err.Error(), "requires a separate DRAFT GGUF") {
+			t.Fatalf("loading DFlash with sidecar %q returned %v", path, err)
+		}
+	}
+}
+
 func TestExternalDraftType(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -3072,8 +3089,14 @@ func TestExternalDraftType(t *testing.T) {
 		want    string
 	}{
 		{
-			name: "dflash family is inferred by llama-server",
-			kv:   gguftest.KV{"general.architecture": "dflash"},
+			name: "dflash sidecar",
+			kv:   gguftest.KV{"general.architecture": "dflash", "dflash.selector_top_k": uint32(16)},
+			want: draftTypeDFlash,
+		},
+		{
+			name:    "DSpark retains native detection",
+			kv:      gguftest.KV{"general.architecture": "dflash"},
+			tensors: []*gguftest.Tensor{testGGUFTensor("markov_w1.weight", gguf.TensorTypeF32, []uint64{1})},
 		},
 		{
 			name: "eagle3",
@@ -3106,7 +3129,7 @@ func TestExternalDraftType(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			path, _ := writeTestGGUF(t, tt.kv, tt.tensors)
-			got, err := externalDraftType(path)
+			got, err := ExternalDraftType(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3121,7 +3144,7 @@ func TestExternalDraftType(t *testing.T) {
 		shard, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "unknown"}, []*gguftest.Tensor{
 			testGGUFTensor("mtp.fc.weight", gguf.TensorTypeF32, []uint64{1}),
 		})
-		got, err := externalDraftType(path, shard)
+		got, err := ExternalDraftType(path, shard)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -386,3 +386,46 @@ router dependencies and preserve transfer completion before bank/page reuse.
 Dense-weight streaming, adaptive repartitioning between fixed KV and expert
 memory, per-layer CUDA events and broader quality/long-run tests remain separate
 engineering work; no claim of maximum possible performance is made.
+
+## Routed transfers and Qwen4 decoding
+
+When selected experts occupy adjacent positions in the device bank, the
+runtime can gather their cached fragments into one upload. It reuses the
+existing staging slots and waits for the slot's transfer before overwriting
+it. Noncontiguous destinations still use separate transfers. This reduces
+submission overhead even when Windows serves the weights from its file cache.
+It does not change the selected experts or the configured memory allowances.
+
+On supported NVIDIA GPUs, the unbiased MoE router reduces the expert ranks
+within each warp. Tied scores retain the original expert order. Qwen4 also
+reuses the single active pool identifier during decode and directly pads index
+keys when the tensor layout supports it. Both paths preserve the full set of
+attention candidates.
+
+### Comparing speculative models
+
+The published [Magnitude benchmarks](https://magnitude.dev/benchmarks) use a
+specific target quantization and a separate DFlash2 block drafter. To compare
+it with MTP, keep the target GGUF, prompts, context, cache type and memory
+budgets fixed. Record generated tokens per second separately from startup and
+prompt processing. Compare output token IDs with greedy sampling and track
+accepted versus proposed tokens for each prompt. A larger proposal block
+only helps when its accepted prefix saves more target work than verification
+costs.
+
+With a compatible Qwen4 target, the native runner accepts the
+[DFlash2 GGUF](https://huggingface.co/magnitudedev/Qwen4-35B-A3B-GGUF)
+using `--spec-type draft-dflash --spec-draft-model <file.gguf>
+--spec-draft-n-max 7`. This sidecar shares the target tokenizer. The engine
+validates the vocabulary size, mask, embedding width and tapped layers before
+inference. Account for the drafter's weights, context and compute buffers
+when comparing available memory.
+
+For the Magnitude Qwen4 DFlash2 export, each tap names a completed layer.
+The next attention block's learned mixture of residual streams supplies the
+feature, and the last layer uses the final output mixer. The target publishes
+all requested views with one synchronization per forward. BF16 coefficients
+used for elementwise operations are widened exactly to F32; matrix weights
+retain their file types. The corresponding target implementation and converter
+document the tap convention. [Qwen4 layer mapping](https://github.com/magnitudedev/magnitude/blob/7e00001e61cbd4c9ed42d17fe598a3d451301646/inference/engine/families/qwen4exp/src/family.rs#L60-L85)
+· [DFlash2 conversion](https://github.com/magnitudedev/magnitude/blob/7e00001e61cbd4c9ed42d17fe598a3d451301646/inference/conversion/src/magnitude_conversion/dflash2.py#L143)

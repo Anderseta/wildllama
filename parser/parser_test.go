@@ -87,6 +87,22 @@ DRAFT ./draft.gguf
 	assert.Contains(t, req.DraftFiles, draft)
 }
 
+func TestCreateRequestDFlash(t *testing.T) {
+	dir := t.TempDir()
+	draft := filepath.Join(dir, "sidecar.gguf")
+	require.NoError(t, os.WriteFile(draft, []byte("draft"), 0o644))
+	mf, err := ParseFile(strings.NewReader("FROM base\nDRAFT ./sidecar.gguf\nPARAMETER speculative_type draft-dflash\nPARAMETER draft_num_predict 6\n"))
+	require.NoError(t, err)
+	req, err := mf.CreateRequest(dir)
+	require.NoError(t, err)
+	require.Len(t, req.DraftFiles, 1)
+	assert.Contains(t, req.DraftFiles, draft)
+	var opts api.Options
+	require.NoError(t, opts.FromMap(req.Parameters))
+	assert.Equal(t, "draft-dflash", opts.SpeculativeType)
+	assert.Equal(t, 6, opts.DraftNumPredict)
+}
+
 func TestCreateRequestDraftRejectsSameFile(t *testing.T) {
 	dir := t.TempDir()
 	model := filepath.Join(dir, "model.gguf")

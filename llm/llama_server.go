@@ -1107,6 +1107,7 @@ func appendContextShiftArgs(params []string, opts api.Options, enabled bool) []s
 const (
 	draftTypeMTP    = "draft-mtp"
 	draftTypeEagle3 = "draft-eagle3"
+	draftTypeDFlash = "draft-dflash"
 )
 
 func appendDraftArgs(params []string, draftType, draftModelPath string, opts api.Options) []string {
@@ -1115,7 +1116,7 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
 		switch draftType {
 		case "none":
 			return append(params, "--spec-type", "none")
-		case "draft-simple", draftTypeMTP, draftTypeEagle3, "draft-dflash", "draft-dspark":
+		case "draft-simple", draftTypeMTP, draftTypeEagle3, draftTypeDFlash, "draft-dspark":
 			// An explicit draft algorithm still needs its configured sidecar.
 		default:
 			// Self-speculative algorithms use the target without a draft model.
@@ -1142,10 +1143,21 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
 	return params
 }
 
-func externalDraftType(path string, shards ...string) (string, error) {
+// ExternalDraftType identifies a separate GGUF drafter without loading its weights.
+func ExternalDraftType(path string, shards ...string) (string, error) {
 	f, err := LoadModel(path, 1, shards...)
 	if err != nil {
 		return "", fmt.Errorf("load draft model metadata: %w", err)
+	}
+	if f.KV().Architecture() == "dflash" {
+		// DFlash and DSpark share an architecture; a Markov head selects
+		// the separate DSpark algorithm in the native runner.
+		for _, tensor := range f.Tensors().Items("markov_w1.weight") {
+			if tensor.Name == "markov_w1.weight" {
+				return "", nil
+			}
+		}
+		return draftTypeDFlash, nil
 	}
 	if hasMTPDraft(f) {
 		return draftTypeMTP, nil
@@ -1157,12 +1169,17 @@ func externalDraftType(path string, shards ...string) (string, error) {
 }
 
 func hasMTPDraft(f *gguf.Model) bool {
-	if f.KV().Uint("nextn_predict_layers") > 0 {
+	return HasEmbeddedMTP(f.KV(), f.Tensors())
+}
+
+// HasEmbeddedMTP checks GGUF metadata without loading weights.
+func HasEmbeddedMTP(kv *gguf.Metadata, tensors gguf.Tensors) bool {
+	if kv.Uint("nextn_predict_layers") > 0 {
 		return true
 	}
-	switch f.KV().Architecture() {
+	switch kv.Architecture() {
 	case "qwen35", "qwen35moe":
-		return f.Tensors().HasPrefix("mtp.")
+		return tensors.HasPrefix("mtp.")
 	default:
 		return false
 	}
@@ -1249,10 +1266,18 @@ func NewLlamaServerRunner(
 		draftType = draftTypeMTP
 	}
 	if config.DraftModelPath != "" {
-		draftType, err = externalDraftType(config.DraftModelPath, config.DraftModelShardPaths...)
+		draftType, err = ExternalDraftType(config.DraftModelPath, config.DraftModelShardPaths...)
 		if err != nil {
 			return nil, err
 		}
+		if opts.SpeculativeType == draftTypeMTP && draftType != draftTypeMTP && hasMTPDraft(f) {
+			config.DraftModelPath, config.DraftModelShardPaths = "", nil
+			config.EnableMTP = true
+			draftType = draftTypeMTP
+		}
+	}
+	if opts.SpeculativeType == draftTypeDFlash && opts.DraftNumPredict > 0 && draftType != draftTypeDFlash {
+		return nil, fmt.Errorf("draft-dflash requires a separate DRAFT GGUF with DFlash architecture")
 	}
 	splitModel, err := materializeSplitModels(f.Files(), projectors, config)
 	if err != nil {

@@ -575,6 +575,59 @@ func TestCreateModelRetainsSplitDraftGGUF(t *testing.T) {
 	}
 }
 
+func TestCreateFromModelReplacesInheritedGGUFDraft(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var s Server
+	createLocal := func(req api.CreateRequest) *Model {
+		t.Helper()
+		req.Stream = &stream
+		w := createRequest(t, s.CreateHandler, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("create %s: %d %s", req.Model, w.Code, w.Body.String())
+		}
+		created, err := GetModel(req.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created
+	}
+
+	_, target := createBinFile(t, gguftest.KV{"general.architecture": "llama"}, nil)
+	base := createLocal(api.CreateRequest{
+		Model: "base-with-draft",
+		Files: map[string]string{"target.gguf": target},
+		DraftFiles: map[string]string{
+			"draft-00001-of-00002.gguf": createSplitGGUFShard(t, 0, 2, 2, "blk.0.attn_q.weight"),
+			"draft-00002-of-00002.gguf": createSplitGGUFShard(t, 1, 2, 2, "blk.1.attn_q.weight"),
+		},
+	})
+	inherited := createLocal(api.CreateRequest{Model: "inherit-draft", From: "base-with-draft"})
+	if len(base.DraftShardPaths) != 1 || inherited.DraftPath != base.DraftPath || !slices.Equal(inherited.DraftShardPaths, base.DraftShardPaths) {
+		t.Fatalf("inherited draft = %q + %q, want %q + %q", inherited.DraftPath, inherited.DraftShardPaths, base.DraftPath, base.DraftShardPaths)
+	}
+
+	_, replacement := createBinFile(t, gguftest.KV{"general.architecture": "dflash"}, nil)
+	updated := createLocal(api.CreateRequest{
+		Model: "replace-draft", From: "base-with-draft",
+		DraftFiles: map[string]string{"dflash.gguf": replacement},
+	})
+	want, err := manifest.BlobsPath(replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.DraftPath != want || len(updated.DraftShardPaths) != 0 || updated.ModelPath != base.ModelPath || updated.Config.Draft == nil || updated.Config.Draft.Architecture != "dflash" {
+		t.Fatalf("replaced draft = %q + %q (%+v), target = %q", updated.DraftPath, updated.DraftShardPaths, updated.Config.Draft, updated.ModelPath)
+	}
+	show, err := GetModelInfo(api.ShowRequest{Model: "replace-draft", SpeculativeInfo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info := show.SpeculativeInfo; info == nil || info.DraftType != "draft-dflash" || info.EmbeddedMTP ||
+		!slices.Equal(info.TargetDigests, []string{target}) || !slices.Equal(info.DraftDigests, []string{replacement}) {
+		t.Fatalf("unexpected draft metadata: %+v", info)
+	}
+}
+
 func TestCreateModelDoesNotGroupSplitGGUFsAcrossDirectories(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	firstDigest := createSplitGGUFShard(t, 0, 2, 2, "blk.0.attn_q.weight")

@@ -918,6 +918,8 @@ type ShowRequest struct {
 
 	// Deprecated: set the model name with Model instead
 	Name string `json:"name"`
+
+	SpeculativeInfo bool `json:"speculative_info,omitempty"`
 }
 
 // ShowResponse is the response returned from [Client.Show].
@@ -944,6 +946,16 @@ type ShowResponse struct {
 	Manifests      []ManifestSummary  `json:"manifests,omitempty"`
 	ModifiedAt     time.Time          `json:"modified_at,omitempty"`
 	Requires       string             `json:"requires,omitempty"`
+
+	SpeculativeInfo *SpeculativeModelInfo `json:"speculative_info,omitempty"`
+}
+
+// SpeculativeModelInfo identifies the GGUF weights independently of mutable model tags.
+type SpeculativeModelInfo struct {
+	TargetDigests []string `json:"target_digests"`
+	EmbeddedMTP   bool     `json:"embedded_mtp,omitempty"`
+	DraftType     string   `json:"draft_type,omitempty"`
+	DraftDigests  []string `json:"draft_digests,omitempty"`
 }
 
 // ManifestSummary describes one child manifest available through a model tag.
@@ -1292,7 +1304,7 @@ func (opts *Options) FromMap(m map[string]any) error {
 		}
 		if key == "speculative_type" && val != nil {
 			value, ok := val.(string)
-			if !ok || !slices.Contains([]string{"", "auto", "none", "draft-mtp", "draft-eagle3", "ngram-simple", "ngram-mod", "ngram-cache"}, value) {
+			if !ok || !slices.Contains([]string{"", "auto", "none", "draft-mtp", "draft-eagle3", "draft-dflash", "ngram-simple", "ngram-mod", "ngram-cache"}, value) {
 				return fmt.Errorf("unsupported speculative_type")
 			}
 		}

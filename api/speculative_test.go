@@ -3,7 +3,7 @@ package api
 import "testing"
 
 func TestOptionsSpeculativeType(t *testing.T) {
-	for _, mode := range []string{"", "auto", "none", "draft-mtp", "draft-eagle3", "ngram-simple", "ngram-mod", "ngram-cache"} {
+	for _, mode := range []string{"", "auto", "none", "draft-mtp", "draft-eagle3", "draft-dflash", "ngram-simple", "ngram-mod", "ngram-cache"} {
 		t.Run("allowed_"+mode, func(t *testing.T) {
 			var opts Options
 			if err := opts.FromMap(map[string]any{"speculative_type": mode}); err != nil {
@@ -15,7 +15,7 @@ func TestOptionsSpeculativeType(t *testing.T) {
 		})
 	}
 
-	for _, mode := range []string{"unknown", "draft-simple", "draft-dflash", "draft-dspark", "DRAFT-MTP", "draft-mtp,ngram-simple"} {
+	for _, mode := range []string{"unknown", "draft-simple", "draft-dspark", "DRAFT-MTP", "draft-mtp,ngram-simple"} {
 		t.Run("rejected_"+mode, func(t *testing.T) {
 			var opts Options
 			if err := opts.FromMap(map[string]any{"speculative_type": mode}); err == nil {

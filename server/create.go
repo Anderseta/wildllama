@@ -298,6 +298,10 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		}
 
 		if len(draftLayers) > 0 {
+			// DRAFT replaces the inherited GGUF, including all of its shards.
+			baseLayers = slices.DeleteFunc(baseLayers, func(layer *modelLayer) bool {
+				return layer.MediaType == manifest.MediaTypeImageDraft
+			})
 			baseLayers = append(baseLayers, draftLayers...)
 		}
 

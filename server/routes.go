@@ -291,6 +291,10 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	m, err = resolveProfileDrafter(m, opts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 
 	return s.acquireInferenceRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
 }
@@ -2178,6 +2182,25 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 	delete(modelInfo, "general.name")
 	delete(modelInfo, "tokenizer.chat_template")
 	resp.ModelInfo = modelInfo
+
+	if req.SpeculativeInfo {
+		info := &api.SpeculativeModelInfo{EmbeddedMTP: llm.HasEmbeddedMTP(kvData, tensors)}
+		for _, layer := range mf.Layers {
+			switch layer.MediaType {
+			case "application/vnd.ollama.image.model":
+				info.TargetDigests = append(info.TargetDigests, layer.Digest)
+			case manifest.MediaTypeImageDraft:
+				info.DraftDigests = append(info.DraftDigests, layer.Digest)
+			}
+		}
+		if m.DraftPath != "" {
+			info.DraftType, err = llm.ExternalDraftType(m.DraftPath, m.DraftShardPaths...)
+			if err != nil {
+				return nil, err
+			}
+		}
+		resp.SpeculativeInfo = info
+	}
 
 	if req.Verbose {
 		tensorItems := tensors.Items()

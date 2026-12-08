@@ -133,6 +133,19 @@ For a split GGUF model, keep the original split filenames and use a wildcard tha
 FROM ./model-*.gguf
 ```
 
+### DRAFT
+
+Use `DRAFT` to attach a separate speculative model trained for the target. WildLlama detects DFlash and DFlash2 from the GGUF metadata. This example attaches a Qwen4 DFlash2 sidecar.
+
+```text
+FROM my-qwen4
+DRAFT ./Qwen4-35B-A3B-DFlash2-BF16.gguf
+PARAMETER speculative_type draft-dflash
+PARAMETER draft_num_predict 3
+```
+
+The target verifies the proposed tokens. Set `draft_num_predict` to `0` to run the target alone. Loading a draft uses additional memory for its weights, context and captured target features.
+
 ### PARAMETER
 
 The `PARAMETER` instruction defines a parameter that can be set when the model is run.

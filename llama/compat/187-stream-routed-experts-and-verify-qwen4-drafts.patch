@@ -1,0 +1,2094 @@
+diff --git a/common/fit.cpp b/common/fit.cpp
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -1,5 +1,6 @@
+ #include "fit.h"
+ #include "common.h"
++#include "llama-cpp.h"
+ #include "ggml-kv-host-limit.h"
+ 
+ #include "json.h"
+@@ -12,6 +13,7 @@
+ #include <cassert>
+ #include <stdexcept>
+ #include <cinttypes>
++#include <functional>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -30,6 +32,9 @@
+     using std::runtime_error::runtime_error;
+ };
+ 
++using fit_extra_measure = std::function<void(std::vector<llama_device_memory_data> &, llama_context *,
++                                              const std::vector<ggml_backend_dev_t> &)>;
++
+ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+         const char * path_model,
+         const llama_model_params * mparams,
+@@ -38,7 +43,8 @@
+         uint32_t & hp_ngl,
+         uint32_t & hp_n_ctx_train,
+         uint32_t & hp_n_expert,
+-        ggml_log_level log_level, bool * causal_generation = nullptr, bool * cpu_vision_supported = nullptr,
++        ggml_log_level log_level, const fit_extra_measure * measure_extra = nullptr,
++        bool * causal_generation = nullptr, bool * cpu_vision_supported = nullptr,
+         size_t * cacheable_experts = nullptr, size_t * tierable = nullptr) {
+     constexpr size_t staging_bytes = 4*1024*1024 + 8192;
+     if (mparams->moe_ram_limit > (size_t) INT64_MAX - staging_bytes) {
+@@ -172,10 +178,13 @@
+ 
+     common_memory_breakdown_print(ctx);
+ 
+-    llama_free(ctx);
+-    llama_model_free(model);
++    llama_model_ptr model_guard(model);
++    llama_context_ptr context_guard(ctx);
+     llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
+-
++    if (measure_extra) {
++        // Sidecars may borrow target tensors for their projected graph. Neither model loads weights.
++        (*measure_extra)(ret, ctx, devs);
++    }
+     return ret;
+ }
+ 
+@@ -230,39 +239,40 @@
+ 
+     // the extra model competes for the same memory as the main model, add it to every measurement
+     // its memory is measured again whenever the context it follows changes
+-    auto add_extra_memory = [&](dmds_t & dmds) {
+-        if (extra == nullptr) {
+-            return;
+-        }
+-
+-        if (dmds_extra.empty() || n_ctx_extra != cparams->n_ctx) {
++    const fit_extra_measure add_extra_memory = [&](dmds_t & dmds, llama_context * target,
++                                                    const std::vector<ggml_backend_dev_t> & target_devs) {
++        const auto n_ctx_target = llama_n_ctx(target);
++        // An external draft can share the input and output tensors whose placement changes during fitting.
++        if (!extra->shares_model || dmds_extra.empty() || n_ctx_extra != n_ctx_target) {
+             std::vector<ggml_backend_dev_t> devs_extra;
+             uint32_t ngl_extra = 0;
+             uint32_t nct_extra = 0;
+             uint32_t nex_extra = 0;
+ 
+-            extra->cparams->n_ctx = cparams->n_ctx;
++            auto draft_context = *extra->cparams;
++            draft_context.n_ctx = n_ctx_target;
++            draft_context.ctx_other = target;
+ 
+             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
+-                __func__, cparams->n_ctx);
++                __func__, n_ctx_target);
+ 
+             dmds_t measured;
+             try {
+                 measured = common_get_device_memory_data_impl(
+-                    extra->path_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nct_extra, nex_extra, log_level);
++                    extra->path_model, extra->mparams, &draft_context, devs_extra, ngl_extra, nct_extra, nex_extra, log_level);
+             } catch (const std::runtime_error & e) {
+                 // the extra model is optional, fit the main model alone rather than giving up
+                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
+-                dmds_extra = dmds_t(devs.size() + 1);
+-                n_ctx_extra = cparams->n_ctx;
++                dmds_extra = dmds_t(target_devs.size() + 1);
++                n_ctx_extra = n_ctx_target;
+                 return;
+             }
+ 
+-            dmds_extra = dmds_t(devs.size() + 1);
++            dmds_extra = dmds_t(target_devs.size() + 1);
+             dmds_extra.back().mb = measured.back().mb;
+             for (size_t je = 0; je < devs_extra.size(); je++) {
+-                for (size_t id = 0; id < devs.size(); id++) {
+-                    if (devs_extra[je] == devs[id]) {
++                for (size_t id = 0; id < target_devs.size(); id++) {
++                    if (devs_extra[je] == target_devs[id]) {
+                         dmds_extra[id].mb.model   += measured[je].mb.model;
+                         dmds_extra[id].mb.context += measured[je].mb.context;
+                         dmds_extra[id].mb.compute += measured[je].mb.compute;
+@@ -276,7 +286,7 @@
+                 }
+             }
+ 
+-            n_ctx_extra = cparams->n_ctx;
++            n_ctx_extra = n_ctx_target;
+         }
+ 
+         for (size_t id = 0; id < dmds.size(); id++) {
+@@ -285,6 +295,8 @@
+             dmds[id].mb.compute += dmds_extra[id].mb.compute;
+         }
+     };
++
++    const auto * projection = extra ? &add_extra_memory : nullptr;
+ 
+     // step 1: get data for default parameters and check whether any changes are necessary in the first place
+ 
+@@ -294,7 +306,7 @@
+     const bool auto_bank = moe_cache_auto && !extra && !mparams->gpu_exclusive;
+     size_t cacheable_experts = 0, tierable = 0;
+     dmds_t dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex,
+-        log_level, generation ? &causal_generation : nullptr, vision ? &cpu_vision_supported : nullptr,
++        log_level, projection, generation ? &causal_generation : nullptr, vision ? &cpu_vision_supported : nullptr,
+         auto_bank ? &cacheable_experts : nullptr, kv_gpu_room ? &tierable : nullptr);
+ 
+     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
+@@ -307,10 +319,10 @@
+         if (n_streams > 1) {
+             LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
+                 __func__, n_ctx_max, n_streams);
+-            dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, nullptr, nullptr, kv_gpu_room ? &tierable : nullptr);
+-        }
+-    }
+-    add_extra_memory(dmds_full);
++            dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, projection, nullptr, nullptr, nullptr, kv_gpu_room ? &tierable : nullptr);
++        }
++    }
++
+ 
+     const size_t nd = devs.size(); // number of devices
+ 
+@@ -357,7 +369,7 @@
+             trial.moe_cache_size = bank;
+             try {
+                 const auto checked = common_get_device_memory_data_impl(path_model, mparams, &trial, devs,
+-                        hp_ngl, hp_nct, hp_nex, log_level);
++                        hp_ngl, hp_nct, hp_nex, log_level, projection);
+                 const size_t room = llama_moe_budget::available_bank(checked[0].free, margins_s[0], cap,
+                         projector, 0, SIZE_MAX);
+                 const size_t used = checked[0].mb.total();
+@@ -455,8 +467,8 @@
+                     trial.moe_cache_size = size_t(bank / MiB) * MiB;
+                     try {
+                         auto measured = common_get_device_memory_data_impl(path_model, mparams, &trial, devs,
+-                                hp_ngl, hp_nct, hp_nex, log_level);
+-                        add_extra_memory(measured);
++                                hp_ngl, hp_nct, hp_nex, log_level, projection);
++
+                         if (int64_t(measured[0].free) - int64_t(measured[0].mb.total()) - int64_t(kv_workspace) >= margins[0]) {
+                             cparams->moe_cache_size = trial.moe_cache_size;
+                             LOG_INF("%s: Looped T3 fitted expert bank to %zu MiB, retaining GPU layers\n", __func__, trial.moe_cache_size / MiB);
+@@ -530,9 +542,9 @@
+                 uint32_t layers, context_train, experts;
+                 try {
+                     auto usage = common_get_device_memory_data_impl(path_model, mparams, &candidate,
+-                        devices, layers, context_train, experts, log_level);
++                        devices, layers, context_train, experts, log_level, projection);
+                     if (devices != devs) { return false; }
+-                    add_extra_memory(usage);
++
+                     const auto & gpu = usage.front();
+                     if (!gpu_kv && usage.back().mb.context > ggml_kv_host_limit()) { return false; }
+                     if (int64_t(gpu.mb.total()) > std::min(device.free, gpu.free) - margin || !within_cap(gpu) ||
+@@ -626,8 +638,8 @@
+ 
+                     int64_t sum_projected_used_min_ctx = 0;
+                     cparams->n_ctx = n_ctx_min_total;
+-                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+-                    add_extra_memory(dmds_min_ctx);
++                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, projection);
++
+                     if (nd == 0) {
+                         sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
+                     } else {
+@@ -705,8 +717,8 @@
+             llama_model_params candidate = *mparams;
+             candidate.n_gpu_layers = mid;
+             auto measured = common_get_device_memory_data_impl(
+-                path_model, &candidate, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+-            add_extra_memory(measured);
++                path_model, &candidate, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, projection);
++
+             if ((int64_t) measured[0].free - (int64_t) measured[0].mb.total() >= margins[0]) {
+                 best = mid;
+                 lo = mid + 1;
+@@ -720,7 +732,7 @@
+         mparams->n_gpu_layers = best;
+         if (auto_bank) {
+             auto best_layout = common_get_device_memory_data_impl(path_model, mparams, cparams, devs,
+-                hp_ngl, hp_nct, hp_nex, log_level, nullptr, nullptr, &cacheable_experts);
++                hp_ngl, hp_nct, hp_nex, log_level, projection, nullptr, nullptr, &cacheable_experts);
+             try_bank(best_layout, cacheable_experts);
+         }
+         LOG_INF("%s: MoE RAM mode fitted %d GPU layers, preserving context %u and CPU weight overrides\n",
+@@ -840,8 +852,8 @@
+         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
+ 
+         dmds_t dmd_nl = common_get_device_memory_data_impl(
+-            path_model, &mparams_copy, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+-        add_extra_memory(dmd_nl);
++            path_model, &mparams_copy, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, projection);
++
+ 
+         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
+         for (size_t id = 0; id < nd; id++) {
+@@ -869,9 +881,9 @@
+ 
+         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
+         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
+-            path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, nullptr,
++            path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, projection, nullptr, nullptr,
+             auto_bank ? &cacheable_experts : nullptr, kv_gpu_room ? &tierable : nullptr);
+-        add_extra_memory(dmds_cpu_moe);
++
+         if (auto_bank && !moe_cache_keep_placement && nd == 1 && cacheable_experts) {
+             const auto & gpu = dmds_cpu_moe[0];
+             const int64_t room = gpu.free - margins[0] - int64_t(gpu.mb.total());
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1057,6 +1057,8 @@
+     std::vector<float> lilicorr_embd;
+     std::vector<llama_pos> lilicorr_pos;
+ 
++    std::vector<int32_t> feature_slots;
++    std::vector<const float *> target_views;
+     bool    is_dflash2     = false;
+     bool    is_mrope       = false;
+     int32_t selector_top_k = 0;
+@@ -1093,6 +1095,7 @@
+         target_layer_ids   = llama_model_target_layer_ids  (model_dft);
+         target_layer_ids_n = llama_model_target_layer_ids_n(model_dft);
+         GGML_ASSERT(target_layer_ids_n > 0 && "DFlash model has no target_layer_ids");
++        target_views.resize(target_layer_ids_n);
+ 
+         n_embd_tgt    = llama_model_n_embd(model_tgt);
+         n_embd_dec    = llama_model_n_embd(model_dft);
+@@ -1161,13 +1164,16 @@
+         // embd batches on an M-RoPE draft carry 4 position rows per token
+         is_mrope = llama_model_rope_type(model_dft) == LLAMA_ROPE_TYPE_MROPE;
+ 
+-        smpls.resize(n_seq);
+-        for (auto & s : smpls) {
+-            common_params_sampling sparams;
+-            sparams.no_perf  = false;
+-            sparams.top_k    = 10;
+-            sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+-            s.reset(common_sampler_init(model_dft, sparams));
++        // Selector drafters walk their own candidate lattice and never sample raw logits.
++        if (!is_dflash2 && !is_lilicorr) {
++            smpls.resize(n_seq);
++            for (auto & s : smpls) {
++                common_params_sampling sparams;
++                sparams.no_perf  = false;
++                sparams.top_k    = 10;
++                sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
++                s.reset(common_sampler_init(model_dft, sparams));
++            }
+         }
+ 
+         // offload draft sampling to the backend
+@@ -1186,9 +1192,14 @@
+             }
+         }
+ 
+-        // turn on extraction of the target layers' input embeddings
+-        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
++        feature_slots.assign(target_layer_ids, target_layer_ids + target_layer_ids_n);
++        for (auto & layer : feature_slots) {
++            if (is_dflash2 && llama_vocab_type(llama_model_get_vocab(model_dft)) == LLAMA_VOCAB_TYPE_NONE) {
++                layer = llama_enable_dflash2_target_feature(ctx_tgt, layer);
++                if (layer < 0) { throw std::runtime_error("invalid DFlash2 target layer"); }
++            } else {
++                llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) layer, true);
++            }
+         }
+ 
+         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
+@@ -1265,6 +1276,8 @@
+         auto * ctx_tgt = this->params.ctx_tgt;
+         auto * ctx_dft = this->params.ctx_dft;
+ 
++        // Only the separate draft context advances inside the loop.
++        bool have_views = false;
+         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+@@ -1285,17 +1298,17 @@
+ 
+                 // gather target features per extract layer; the fused decode encodes and
+                 // injects them into the K/V cache at the target positions
+-                features_buf.resize((size_t) n_chunk * n_embd_enc);
+-                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+-                    const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+-                    if (!layer) {
+-                        GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
++                if (!have_views) {
++                    if (!llama_get_embeddings_layer_inputs(ctx_tgt, feature_slots.data(),
++                                target_views.size(), target_views.data())) {
++                        LOG_ERR("%s: target did not return the requested layer inputs\n", __func__);
++                        return false;
+                     }
+-                    for (int32_t i = 0; i < n_chunk; ++i) {
+-                        float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+-                        std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+-                    }
++                    have_views = true;
++                }
++                if (!common_speculative_pack_features(features_buf, target_views.data(), target_views.size(),
++                            size_t(n_embd_tgt), size_t(i_batch_beg[seq_id] + offset), size_t(n_chunk), size_t(n_tokens))) {
++                    return false;
+                 }
+ 
+                 batch_inject.clear();
+@@ -1350,8 +1363,6 @@
+                 continue;
+             }
+ 
+-            common_sampler_reset(smpls[seq_id].get());
+-
+             const int32_t n = (int32_t) dp.pos0;
+ 
+             const int32_t n_draft = params.n_max;
+@@ -1390,8 +1401,6 @@
+ 
+             const int32_t beg            = i_block_beg[seq_id];
+             const int32_t n_block_tokens = n_block[seq_id];
+-
+-            auto * smpl = smpls[seq_id].get();
+ 
+             auto & result = *dp.result;
+ 
+@@ -1474,6 +1483,8 @@
+                 continue;
+             }
+ 
++            auto * smpl = smpls[seq_id].get();
++            common_sampler_reset(smpl);
+             if (is_dspark) {
+                 // DSpark: read from the first draft slot, truncate below the confidence threshold
+                 const float * conf = params.p_min > 0.0f ? outputs.nextn() : nullptr;
+@@ -3096,6 +3107,23 @@
+     return spec->synth_probs;
+ }
+ 
++// An independently loaded dense draft has no experts to page. Keep the allowance
++// on MoE drafts (or on unrecognized metadata) and leave the target configuration alone.
++static bool common_draft_has_no_experts(const std::string & path) {
++    gguf_context_ptr meta(gguf_init_from_file(path.c_str(), { /*no_alloc*/ true, /*ctx*/ nullptr }));
++    if (!meta) {
++        return false;
++    }
++    const int64_t arch = gguf_find_key(meta.get(), "general.architecture");
++    if (arch < 0 || gguf_get_kv_type(meta.get(), arch) != GGUF_TYPE_STRING) {
++        return false;
++    }
++    const std::string name = gguf_get_val_str(meta.get(), arch);
++    const int64_t experts = gguf_find_key(meta.get(), (name + ".expert_count").c_str());
++    return !name.empty() && (experts < 0 ||
++        (gguf_get_kv_type(meta.get(), experts) == GGUF_TYPE_UINT32 && gguf_get_val_u32(meta.get(), experts) == 0));
++}
++
+ common_params common_base_params_to_speculative(const common_params & params) {
+     const bool has_draft = params.speculative.has_dft();
+ 
+@@ -3113,6 +3141,9 @@
+         result.model                 = params_spec.mparams;
+         result.n_gpu_layers          = params_spec.n_gpu_layers;
+         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
++        if (result.moe_ram_limit && common_draft_has_no_experts(result.model.path)) {
++            result.moe_ram_limit = 0;
++        }
+ 
+         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
+         // (the device list is null-terminated, so a single device means size 2)
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4332,7 +4332,9 @@
+     }
+ 
+     if (nodes[node_idx]->op == GGML_OP_RESHAPE) {
+-        //check RESHAPE->SUM_ROWS->CLAMP->DIV->RESHAPE
++        // A backend split may end partway through the optional norm.
++        if (n_nodes - node_idx < 5) { return true; }
++        // RESHAPE->SUM_ROWS->CLAMP->DIV->RESHAPE
+         static const std::vector<ggml_op> norm_ops = { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP };
+ 
+         args.norm = true;
+@@ -4361,7 +4363,7 @@
+         node_idx++;
+     }
+ 
+-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
++    if (node_idx < n_nodes && nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+         args.scale = true;
+     }
+ 
+@@ -4518,13 +4520,13 @@
+         return false;
+     }
+ 
+-    std::vector<ggml_op> ops(node_count, GGML_OP_VIEW);
++    ggml_op ops[2 * MOE_WEIGHTED_REDUCTION_MAX_EXPERTS + 1];
+     ops[0] = GGML_OP_MUL;
+     if (mul_count == 2) {
+         ops[1] = GGML_OP_MUL;
+     }
+-    std::vector<const ggml_tensor *> views;
+-    views.reserve(n_expert_used);
++    const ggml_tensor * views[MOE_WEIGHTED_REDUCTION_MAX_EXPERTS];
++    int n_views = 0;
+     const ggml_tensor * previous = nullptr;
+     int n_adds = 0;
+     for (int offset = mul_count; offset < node_count; ++offset) {
+@@ -4532,7 +4534,7 @@
+         ops[offset] = candidate->op;
+ 
+         if (candidate->op == GGML_OP_VIEW) {
+-            const int expert = (int) views.size();
++            const int expert = n_views;
+             if (expert >= n_expert_used || candidate->src[0] != weighted || candidate->view_src != weighted ||
+                     candidate->type != GGML_TYPE_F32 || candidate->ne[0] != weighted->ne[0] ||
+                     candidate->ne[1] != n_tokens || candidate->ne[2] != 1 || candidate->ne[3] != 1 ||
+@@ -4540,11 +4542,11 @@
+                     candidate->view_offs != (size_t) expert * weighted->nb[1]) {
+                 return false;
+             }
+-            views.push_back(candidate);
++            views[n_views++] = candidate;
+             continue;
+         }
+ 
+-        if (candidate->op != GGML_OP_ADD || views.size() < 2 || n_adds + 1 >= (int) views.size()) {
++        if (candidate->op != GGML_OP_ADD || n_views < 2 || n_adds + 1 >= n_views) {
+             return false;
+         }
+         const ggml_tensor * lhs = n_adds == 0 ? views[0] : previous;
+@@ -4556,7 +4558,7 @@
+         ++n_adds;
+     }
+ 
+-    if ((int) views.size() != n_expert_used || n_adds != n_expert_used - 1 || previous == nullptr) {
++    if (n_views != n_expert_used || n_adds != n_expert_used - 1 || previous == nullptr) {
+         return false;
+     }
+     if (!ggml_is_contiguous(previous) || previous->ne[0] != weighted->ne[0] ||
+@@ -4565,7 +4567,7 @@
+     }
+ 
+     const int output_idx = node_idx + node_count - 1;
+-    if (!ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops.data(), &output_idx, 1)) {
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops, &output_idx, 1)) {
+         return false;
+     }
+ 
+@@ -5125,10 +5127,9 @@
+             cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
+         ggml_cuda_topk_moe_args args;
+         const bool              can_fuse = ggml_cuda_topk_moe_fusion(cgraph, i, args);
+-        std::vector<ggml_op>    ops;
+-        ops.reserve(13);  // max ops; avoids gcc -Wstringop-overflow false positive
+-
+         if (can_fuse) {
++            std::vector<ggml_op> ops;
++            ops.reserve(13);
+             const ggml_tensor * logits  = node->src[0];
+             ggml_tensor *       weights = nullptr;
+             ggml_tensor *       ids     = nullptr;
+@@ -6416,12 +6417,11 @@
+                     cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
+                 ggml_cuda_topk_moe_args args;
+                 const bool              can_fuse = ggml_cuda_topk_moe_fusion(cgraph, i, args);
+-                std::vector<ggml_op>    ops;
+-                ops.reserve(13);  // max ops; avoids gcc -Wstringop-overflow false positive
+-
+                 const ggml_tensor * node = cgraph->nodes[i];
+ 
+                 if (can_fuse) {
++                    std::vector<ggml_op> ops;
++                    ops.reserve(13);
+                     const ggml_tensor * logits  = node->src[0];
+                     ggml_tensor *       weights = nullptr;
+                     ggml_tensor *       ids     = nullptr;
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -287,13 +287,26 @@
+                 }
+             }
+ 
+-#pragma unroll
+-            for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+-                const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
+-                const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
+-                if (val > max_val || (val == max_val && expert < max_expert)) {
+-                    max_val    = val;
+-                    max_expert = expert;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++            if constexpr (n_experts >= 64) {
++                // REDUX accepts integer keys. Preserve numeric ordering and
++                // treat signed zeros as equal, then break ties by expert ID.
++                const unsigned bits = max_val == 0.0f ? 0u : __float_as_uint(max_val);
++                const unsigned key = bits ^ (bits >> 31 ? ~0u : 0x80000000u);
++                const unsigned best = __reduce_max_sync(0xffffffffu, key);
++                max_expert = __reduce_min_sync(0xffffffffu, key == best ? max_expert : INT_MAX);
++                max_val = __shfl_sync(0xffffffffu, max_val, max_expert & (WARP_SIZE - 1));
++            } else
++#endif
++            {
++#pragma unroll
++                for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
++                    const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
++                    const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
++                    if (val > max_val || (val == max_val && expert < max_expert)) {
++                        max_val    = val;
++                        max_expert = expert;
++                    }
+                 }
+             }
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -282,6 +282,28 @@
+                 throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
+             }
+             cparams.ctx_other = params.ctx_other;
++        }
++    }
++
++    if (hparams.dflash_selector_top_k && model.vocab.get_type() == LLAMA_VOCAB_TYPE_NONE) {
++        if (!params.ctx_other) {
++            throw std::runtime_error("DFlash block drafter requires a target context");
++        }
++        const auto & target = *llama_get_model(params.ctx_other);
++        const auto mask = model.vocab.token_mask();
++        const auto target_mask = target.vocab.token_mask();
++        if (model.vocab.n_tokens() != target.vocab.n_tokens() || mask < 0 ||
++                uint32_t(mask) >= target.vocab.n_tokens() || (target_mask != LLAMA_TOKEN_NULL && mask != target_mask)) {
++            throw std::runtime_error("DFlash block drafter vocabulary or mask token ID does not match target");
++        }
++        if (hparams.n_embd != target.hparams.n_embd) {
++            throw std::runtime_error("DFlash block drafter expects a different target embedding width");
++        }
++        for (int32_t id : model.target_layer_ids) {
++            if (id < 0 || uint32_t(id) > target.hparams.n_layer() ||
++                    (uint32_t(id) == target.hparams.n_layer() && target.arch != LLM_ARCH_QWEN4EXP)) {
++                throw std::runtime_error("DFlash block drafter requests a layer outside the target");
++            }
+         }
+     }
+ 
+@@ -1915,6 +1937,37 @@
+     return embd_layer_inp[lid].data;
+ }
+ 
++int32_t llama_context::enable_dflash2_target_feature(int32_t layer) {
++    const uint32_t layers = model.hparams.n_layer();
++    if (layer < 0 || uint32_t(layer) > layers) { return -1; }
++    if (model.arch != LLM_ARCH_QWEN4EXP) {
++        set_embeddings_layer_inp(layer, true);
++        return layer;
++    }
++    // These checkpoints use the next block's learned mixed input, or the
++    // final head mix after the last block. Keep ordinary layer views distinct.
++    const size_t slot = layers + 1 + std::min(uint32_t(layer) + 1, layers);
++    if (cparams.embeddings_layer_inp.size() <= slot) {
++        cparams.embeddings_layer_inp.resize(slot + 1);
++        embd_layer_inp.resize(slot + 1);
++    }
++    cparams.embeddings_layer_inp[slot] = true;
++    sched_need_reserve = true;
++    return int32_t(slot);
++}
++
++bool llama_context::get_embeddings_layer_inputs(const int32_t * ids, size_t count, const float ** views) {
++    if (!ids || !views || !count) { return false; }
++    synchronize();
++    output_reorder();
++    for (size_t i = 0; i < count; ++i) {
++        const int32_t layer = ids[i];
++        if (layer < 0 || size_t(layer) >= embd_layer_inp.size() || !embd_layer_inp[layer].has_data()) { return false; }
++        views[i] = embd_layer_inp[layer].data;
++    }
++    return true;
++}
++
+ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
+     output_reorder();
+ 
+@@ -4206,6 +4259,18 @@
+             lctx->n_reallocs_same, lctx->n_reallocs_diff);
+ }
+ 
++// A linked draft can use target weights whose addresses are only valid while the target's
++// bounded RAM cache has prepared their pages. Weights already in VRAM need no guard.
++static llama_model_ram_cache * borrowed_weight_cache(const llama_model & model, llama_context * other) {
++    if (!other) { return nullptr; }
++    const auto & target = *llama_get_model(other);
++    auto * cache = target.ram_cache.get();
++    if (!cache || cache == model.ram_cache.get()) { return nullptr; }
++    const bool input = !model.tok_embd || model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
++    return (input && cache->contains(target.tok_embd)) ||
++            (!model.output && (cache->contains(target.output) || cache->contains(target.output_s))) ? cache : nullptr;
++}
++
+ ggml_status llama_context::graph_compute(
+             ggml_cgraph * gf,
+                    bool   batched) {
+@@ -4227,13 +4292,30 @@
+ 
+     copy_experts.reset();
+     if (moe_cache) { moe_cache->begin_evaluation(); }
+-    std::unique_lock<std::mutex> weight_guard;
+-    if (model.ram_cache) {
+-        weight_guard = model.ram_cache->acquire();
+-        ggml_backend_sched_set_prepare_callback(sched.get(), [](ggml_tensor * node, bool ask, void * data) {
+-            auto * cache = static_cast<llama_model_ram_cache *>(data);
+-            return ask ? cache->needs_prepare(node) : cache->prepare(node);
+-        }, model.ram_cache.get());
++    auto * own_cache = model.ram_cache.get();
++    auto * borrowed = borrowed_weight_cache(model, cparams.ctx_other);
++    auto * weights = own_cache ? own_cache : borrowed;
++    std::unique_lock<std::mutex> parent_guard, weight_guard;
++    if (own_cache && borrowed) {
++        // The parent never acquires the child's cache. Keep this lock order across linked contexts.
++        parent_guard = borrowed->acquire();
++    }
++    if (weights) {
++        weight_guard = weights->acquire();
++        if (own_cache && borrowed) {
++            ggml_backend_sched_set_prepare_callback(sched.get(), [](ggml_tensor * node, bool ask, void * data) {
++                auto * ctx = static_cast<llama_context *>(data);
++                auto * child = ctx->model.ram_cache.get();
++                auto * parent = llama_get_model(ctx->cparams.ctx_other)->ram_cache.get();
++                const bool c = child->needs_prepare(node), p = parent->needs_prepare(node);
++                return ask ? c || p : (!c || child->prepare(node)) && (!p || parent->prepare(node));
++            }, this);
++        } else {
++            ggml_backend_sched_set_prepare_callback(sched.get(), [](ggml_tensor * node, bool ask, void * data) {
++                auto * cache = static_cast<llama_model_ram_cache *>(data);
++                return ask ? cache->needs_prepare(node) : cache->prepare(node);
++            }, weights);
++        }
+     }
+     llama_runtime_activity::scope activity("compute");
+     if (llama_runtime_activity::cuda_snapshot_due()) {
+@@ -4263,17 +4345,17 @@
+     try {
+         status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+     } catch (const std::exception & e) {
+-        if (!model.ram_cache && !model.gpu_exclusive()) { throw; }
++        if (!weights && !model.gpu_exclusive()) { throw; }
+         // A weight-copy callback cannot return false on failure: that would trigger
+         // the ordinary whole-tensor copy from an uncommitted virtual address.
+         LLAMA_LOG_ERROR("MoE RAM graph aborted: %s\n", e.what());
+         status = GGML_STATUS_ABORTED;
+     }
+-    if (model.ram_cache) {
++    if (weights) {
+         ggml_backend_sched_synchronize(sched.get());
+-        model.ram_cache->report(/*periodic=*/ true);
++        weights->report(/*periodic=*/ true);
+         if (llama_runtime_activity::enabled()) {
+-            const auto stats = model.ram_cache->stats(weight_guard);
++            const auto stats = weights->stats(weight_guard);
+             llama_runtime_activity::ram(stats.resident, stats.limit, stats.bytes_read, stats.h2d_bytes);
+         }
+     }
+@@ -4294,7 +4376,11 @@
+         return true;
+     }
+ 
+-    if (lctx->model.ram_cache && lctx->model.ram_cache->contains(src)) {
++    auto * cache = lctx->model.ram_cache.get();
++    if (lctx->cparams.ctx_other && (!cache || !cache->contains(src))) {
++        cache = borrowed_weight_cache(lctx->model, lctx->cparams.ctx_other);
++    }
++    if (cache && cache->contains(src)) {
+         try {
+             const ggml_tensor * first = ggml_graph_n_nodes(graph) ? ggml_graph_node(graph, 0) : nullptr;
+             if (first && first->op == GGML_OP_MUL_MAT_ID && first->src[0] == dst) {
+@@ -4349,14 +4435,14 @@
+                     for (const auto & range : ranges) {
+                         copies.push_back({ src, dst, range.offset, range.offset, range.size });
+                     }
+-                    if (lctx->model.ram_cache->copy_batch(backend, copies)) { return true; }
++                    if (cache->copy_batch(backend, copies)) { return true; }
+                 } else {
+-                    lctx->model.ram_cache->prefetch(ranges);
++                    cache->prefetch(ranges);
+                 }
+                 for (const auto & range : ranges) {
+-                    lctx->model.ram_cache->copy(backend, src, dst, range.offset, range.offset, range.size);
++                    cache->copy(backend, src, dst, range.offset, range.offset, range.size);
+                 }
+-            } else { lctx->model.ram_cache->copy(backend, src, dst, 0, 0, ggml_nbytes(src)); }
++            } else { cache->copy(backend, src, dst, 0, 0, ggml_nbytes(src)); }
+             return true;
+         } catch (const std::exception & e) {
+             LLAMA_LOG_ERROR("MoE RAM weight copy failed: %s\n", e.what());
+@@ -6416,6 +6502,14 @@
+     return ctx->get_embeddings_layer_inp(lid);
+ }
+ 
++int32_t llama_enable_dflash2_target_feature(llama_context * ctx, int32_t layer) {
++    return ctx->enable_dflash2_target_feature(layer);
++}
++
++bool llama_get_embeddings_layer_inputs(llama_context * ctx, const int32_t * ids, size_t count, const float ** views) {
++    return ctx->get_embeddings_layer_inputs(ids, count, views);
++}
++
+ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
+     return ctx->set_sampler(seq_id, smpl);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -197,6 +197,8 @@
+     void place_nextn_input(llm_graph_result * result, ggml_backend_sched_t scheduler, ggml_backend_t backend) const;
+ 
+     float * get_embeddings_layer_inp(uint32_t lid);
++    int32_t enable_dflash2_target_feature(int32_t layer);
++    bool get_embeddings_layer_inputs(const int32_t * ids, size_t count, const float ** views);
+ 
+     llama_token * get_sampled_tokens() const;
+     bool has_thinking_prefilter() const;
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -210,6 +210,12 @@
+ // mirrors:
+ // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
+ LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
++// Enable the target feature used by a DFlash2 sidecar and return its output slot.
++LLAMA_API int32_t llama_enable_dflash2_target_feature(struct llama_context * ctx, int32_t layer);
++// Capture all requested host views from one target forward with one synchronization.
++// The views are valid until the target context is used again.
++LLAMA_API bool llama_get_embeddings_layer_inputs(struct llama_context * ctx,
++        const int32_t * ids, size_t count, const float ** views);
+ 
+ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
+ 
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -386,13 +386,46 @@
+ 
+ // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
+ struct llama_memory_hybrid_idx_context::kpool_state {
+-    std::vector<uint32_t> is_new;
+-    std::vector<uint32_t> rep_gen; // per global cell, the generation that last marked a pool with that rep
+-    uint32_t generation = 0;
++    // Allocated only on the second distinct representative in a microbatch.
++    std::vector<uint64_t> marked_pools;
++    std::vector<uint64_t> marked_reps;
+ 
+     uint32_t n_pool_real = 0;
+     uint32_t n_new       = 0;
+     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
++
++    size_t   first_rep  = 0;
++    uint32_t first_pool = 0;
++
++    // A decode token usually completes zero or one pool. Keep that first mark
++    // inline, regardless of context capacity or how many aliases share the rep.
++    void mark_pool(uint32_t pool, size_t rep, size_t rep_capacity) {
++        if (n_new == 0) {
++            first_pool = pool;
++            first_rep = rep;
++            n_new = 1;
++            return;
++        }
++        if (rep == first_rep) {
++            return;
++        }
++        if (n_new == 1) {
++            marked_pools.assign((size_t(n_pool_real) + 63) / 64, 0);
++            marked_reps.assign((rep_capacity + 63) / 64, 0);
++            marked_pools[first_pool / 64] |= uint64_t(1) << (first_pool % 64);
++        }
++        uint64_t & word = marked_reps[rep / 64];
++        const uint64_t bit = uint64_t(1) << (rep % 64);
++        if (!(word & bit)) {
++            word |= bit;
++            marked_pools[pool / 64] |= uint64_t(1) << (pool % 64);
++            ++n_new;
++        }
++    }
++
++    bool pool_is_new(uint32_t pool) const {
++        return n_new == 1 ? pool == first_pool : n_new > 1 && ((marked_pools[pool / 64] >> (pool % 64)) & 1);
++    }
+ };
+ 
+ namespace {
+@@ -670,13 +703,7 @@
+ 
+     st.n_pool_real = lay.n_pool_real;
+     st.n_new       = 0;
+-    if (++st.generation == 0) {
+-        std::fill(st.is_new.begin(),  st.is_new.end(),  0);
+-        std::fill(st.rep_gen.begin(), st.rep_gen.end(), 0);
+-        st.generation = 1;
+-    }
+-    st.is_new.resize(lay.n_pool_real, 0);
+-    st.rep_gen.resize((size_t) kv_size*idx->get_n_stream(), 0);
++    const size_t rep_capacity = size_t(kv_size) * idx->get_n_stream();
+ 
+     std::array<uint32_t, LLAMA_MAX_SEQ> pool_start;
+ 
+@@ -685,11 +712,7 @@
+     auto mark = [&](llama_seq_id s, size_t k) {
+         const auto & sq  = lay.seqs[s];
+         const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
+-        if (st.rep_gen[rep] != st.generation) {
+-            st.rep_gen[rep] = st.generation;
+-            st.is_new[pool_start[s] + k] = st.generation;
+-            ++st.n_new;
+-        }
++        st.mark_pool(pool_start[s] + k, rep, rep_capacity);
+     };
+ 
+     uint32_t ip = 0;
+@@ -711,7 +734,7 @@
+             mark(s, it - sq.pools.begin());
+         }
+     }
+-    GGML_ASSERT(ip == st.is_new.size());
++    GGML_ASSERT(ip == st.n_pool_real);
+ 
+     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
+     const bool by_order = mem->get_kpool_by_order();
+@@ -788,7 +811,6 @@
+     const bool by_order = mem->get_kpool_by_order();
+ 
+     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_real));
+-    GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
+@@ -860,7 +882,7 @@
+     // pools are laid out per sequence
+     std::array<uint32_t, LLAMA_MAX_SEQ> seq_pool_start;
+     std::vector<llama_pos> pool_end;
+-    pool_end.reserve(n_pool);
++    if (!by_order) { pool_end.reserve(st.n_pool_real); }
+ 
+     int32_t * pcell = (int32_t *) pool_cells->data;
+     int32_t * pidx  = (int32_t *) pool_idxs->data;
+@@ -878,15 +900,16 @@
+     const uint64_t prefix = n_pad ? std::min<uint64_t>(uint64_t(kv_size)*n_stream_kv, uint64_t(st.n_pool_real) + n_pad) : 0;
+     std::vector<uint64_t> occupied((prefix + 63)/64);
+     uint32_t i_new = 0;
++    uint32_t n_pool_real = 0;
+     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+         const auto & sq = lay.seqs[s];
+-        seq_pool_start[s] = (uint32_t) pool_end.size();
++        seq_pool_start[s] = n_pool_real;
+ 
+         const bool inert = n_stream_kv > 1 && !seq_in_ub[s];
+ 
+         for (size_t pi = 0; pi < sq.pools.size(); ++pi) {
+             const uint32_t j  = sq.pools[pi];
+-            const uint32_t ip = (uint32_t) pool_end.size();
++            const uint32_t ip = n_pool_real++;
+             GGML_ASSERT(ip + 1 < n_pool);
+ 
+             // The pooled key lives in the last member's row.
+@@ -900,7 +923,7 @@
+                 pidx[(size_t) ip*kpool + k] = inert ? sentinel : (int32_t) sq.cells[j + k].second;
+             }
+ 
+-            if (st.is_new[ip] == st.generation) {
++            if (st.pool_is_new(ip)) {
+                 GGML_ASSERT(i_new < n_new);
+                 for (uint32_t k = 0; k < kpool; ++k) {
+                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
+@@ -918,7 +941,7 @@
+                 ++i_new;
+             }
+ 
+-            pool_end.push_back(sq.cells[j + kpool - 1].first);
++            if (!by_order) { pool_end.push_back(sq.cells[j + kpool - 1].first); }
+         }
+     }
+     GGML_ASSERT(i_new == n_new);
+@@ -939,7 +962,7 @@
+         }
+     }
+ 
+-    const uint32_t n_pool_real = (uint32_t) pool_end.size();
++    GGML_ASSERT(n_pool_real == st.n_pool_real);
+     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
+         pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+         for (uint32_t k = 0; k < kpool; ++k) {
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -985,6 +985,9 @@
+                 ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
+                 op_tensor = ggml_mul_mat_id(ctx, w, b, ids);
+             } break;
++        case GGML_OP_CPY:
++            op_tensor = ggml_cast(ctx, w, GGML_TYPE_F32);
++            break;
+         case GGML_OP_ADD:
+             {
+                 ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], w->ne[1], w->ne[2], w->ne[3]);
+@@ -1209,7 +1212,11 @@
+         // tensors with "bias" suffix are always used with GGML_OP_ADD or GGML_OP_ADD_ID;
+         // embedded-adapter ".lora_a"/".lora_b" tensors are always used with GGML_OP_MUL_MAT_ID
+         ggml_op op;
+-        if (tn.suffix != nullptr && strcmp(tn.suffix, "bias") == 0) {
++        if ((flags & TENSOR_WIDEN_BF16) && t_meta->type == GGML_TYPE_BF16) {
++            // Probe the first consumer of the actual weight. Probing an F32
++            // multiply directly with BF16 can strand this tensor on the CPU.
++            op = GGML_OP_CPY;
++        } else if (tn.suffix != nullptr && strcmp(tn.suffix, "bias") == 0) {
+             op = info.op == GGML_OP_MUL_MAT_ID ? GGML_OP_ADD_ID : GGML_OP_ADD;
+         } else if (hparams.router_layer >= 0 && tn.suffix != nullptr &&
+                 (strcmp(tn.suffix, "lora_a") == 0 || strcmp(tn.suffix, "lora_b") == 0)) {
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -70,6 +70,9 @@
+     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
+     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
+     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
++
++    // The graph widens a BF16 coefficient to F32 before using it in arithmetic.
++    static const int TENSOR_WIDEN_BF16 = 1 << 6;
+ 
+     int n_kv      = 0;
+     int n_tensors = 0;
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -450,15 +450,9 @@
+         void * queue = nullptr;
+         size_t next_slot = 0;
+         bool cuda_ordered = false;
+-        ggml_backend_event_t tail = nullptr;
+-        void wait_tail() {
+-            if (tail) {
+-                ggml_backend_event_synchronize(tail);
+-                tail = nullptr;
+-            }
+-        }
++        llama_moe_upload_ring ring;
+         ~upload_staging() {
+-            wait_tail();
++            ring.drain([&](unsigned slot) { ggml_backend_event_synchronize(events[slot]); });
+             if (queue) { api->free(queue); }
+             for (auto event : events) { if (event) { ggml_backend_event_free(event); } }
+         }
+@@ -571,11 +565,12 @@
+                             auto reg = ggml_backend_dev_backend_reg(device);
+                             auto get = reinterpret_cast<const ggml_backend_cuda_upload_api *>(
+                                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_api"));
+-                            if (get) {
+-                                it->second.api = get;
+-                                if (!it->second.api || it->second.api->version != 1 ||
+-                                    !(it->second.queue = it->second.api->create(backend))) {
+-                                    throw std::runtime_error("MoE RAM cache: cannot create upload queue");
++                            if (get && get->version == 1) {
++                                it->second.queue = get->create(backend);
++                                if (it->second.queue) {
++                                    it->second.api = get;
++                                } else {
++                                    LLAMA_LOG_WARN("moe_ram: upload queue unavailable; using backend transfers\n");
+                                 }
+                             }
+                         }
+@@ -1753,6 +1748,11 @@
+         } else if (page.device_refs) { --page.device_refs; }
+     }
+ }
++void llama_model_ram_cache::backend_synchronized(ggml_backend_t backend) {
++    const auto it = pimpl->upload_buffers.find(ggml_backend_get_device(backend));
++    if (it != pimpl->upload_buffers.end()) { it->second.ring.completed(backend); }
++}
++
+ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector<llama_model_ram_copy> & copies,
+                                       bool stream_ordered) {
+     if (!backend) { throw std::runtime_error("MoE RAM cache: missing upload backend"); }
+@@ -1797,13 +1797,7 @@
+             bool finished = false;
+             ~queue_guard() { if (!finished) { upload->api->synchronize(upload->queue); } }
+         } guard { upload };
+-        struct task {
+-            const llama_model_ram_copy * copy;
+-            size_t done, size;
+-            llama_model_ram_ready_range<impl::page> ready;
+-            bool sent = false;
+-        };
+-        std::vector<task> tasks;
++        std::vector<llama_moe_upload_task<impl::page>> tasks;
+         const size_t capacity=io_size/2;
+         for (const auto & copy : copies) {
+             const auto * region = p.find(copy.src);
+@@ -1822,20 +1816,30 @@
+         auto * data=static_cast<uint8_t *>(ggml_backend_buffer_get_base(upload->buffer.get()));
+         size_t remaining=tasks.size();
+         auto dispatch = [&] {
+-            for (auto & task : tasks) {
+-                if (task.sent || !task.ready.ready()) { continue; }
+-                const unsigned slot=unsigned(upload->next_slot);
+-                const int64_t start=p.clock();
++            for (size_t first = 0; first < tasks.size();) {
++                auto & head = tasks[first];
++                if (head.sent || !head.ready.ready()) { ++first; continue; }
++                const size_t end = llama_moe_ready_packet_end(tasks, first, capacity);
++                const unsigned slot = unsigned(upload->next_slot);
++                const int64_t start = p.clock();
+                 if (!api->wait_host(upload->queue,slot)) { throw std::runtime_error("MoE upload: source-slot wait failed"); }
+                 ++p.h2d_slot_waits; p.elapsed(start,p.h2d_wait_us);
+-                const int64_t copied=p.clock();
+-                uint8_t * target=data+slot*capacity;
+-                p.copy_out(task.copy->src,task.copy->src_offset+task.done,target,task.size);
++                const int64_t copied = p.clock();
++                uint8_t * target = data + slot*capacity;
++                size_t bytes = 0;
++                for (size_t i = first; i < end; ++i) {
++                    const auto & part = tasks[i];
++                    p.copy_out(part.copy->src, part.copy->src_offset + part.done, target + bytes, part.size);
++                    bytes += part.size;
++                }
+                 p.elapsed(copied,p.host_copy_us);
+-                if (!api->copy(upload->queue,task.copy->dst,target,task.copy->dst_offset+task.done,task.size) ||
++                if (!api->copy(upload->queue,head.copy->dst,target,head.copy->dst_offset + head.done,bytes) ||
+                     !api->record(upload->queue,slot)) { throw std::runtime_error("MoE upload: transfer failed"); }
+-                p.uploaded(device_tensor(task.copy->dst),task.size);
+-                upload->next_slot^=1; task.sent=true; --remaining;
++                for (size_t i = first; i < end; ++i) { tasks[i].sent = true; }
++                p.uploaded(device_tensor(head.copy->dst),bytes);
++                upload->next_slot ^= 1;
++                remaining -= end - first;
++                first = end;
+             }
+         };
+         const int64_t start=p.clock();
+@@ -1853,22 +1857,28 @@
+     });
+     llama_runtime_activity::scope activity(device ? "uploading_weights" : "compute", llama_runtime_activity::layer(copies.front().src->name));
+     const int64_t start = device ? p.clock() : 0;
+-    // The route readback generally already completed the previous batch. This
+-    // event also protects the ring if another caller uses it on a different
+-    // stream or if the cache is destroyed before the next evaluation.
+-    upload->wait_tail();
+     struct upload_guard {
+         ggml_backend_t backend;
+         impl & cache;
+         bool device;
+-        ~upload_guard() { if (backend) { cache.synchronize(backend, device); } }
+-    } guard { backend, p, device };
++        llama_moe_upload_ring & ring;
++        ~upload_guard() {
++            if (backend) {
++                cache.synchronize(backend, device);
++                ring.completed(backend);
++            }
++        }
++    } guard { backend, p, device, upload->ring };
+     uint8_t * data_upload = (uint8_t *) ggml_backend_buffer_get_base(upload->buffer.get());
+     const bool use_events = upload->events[0] && upload->events[1];
+     const size_t capacity = use_events ? io_size/2 : io_size;
+     const size_t chunk = use_events ? capacity : io_chunk;
+-    bool pending[2] = { false, false };
+-    size_t slot = 0;
++    const auto wait = [&](unsigned slot) {
++        const int64_t begin = device ? p.clock() : 0;
++        ggml_backend_event_synchronize(upload->events[slot]);
++        if (device) { ++p.h2d_slot_waits; p.elapsed(begin, p.h2d_wait_us); }
++    };
++    unsigned slot = use_events ? upload->ring.acquire(backend, wait) : 0;
+     // During physical pressure use the existing direct reader/staging instead
+     // of faulting additional clean file pages into the system working set.
+     const bool allow_mapped = has_mapped && p.allow_mapped_demand();
+@@ -1891,14 +1901,8 @@
+             return;
+         }
+         ggml_backend_event_record(upload->events[slot], backend);
+-        pending[slot] = true;
+-        slot ^= 1;
+-        if (pending[slot]) {
+-            const int64_t wait = device ? p.clock() : 0;
+-            ggml_backend_event_synchronize(upload->events[slot]);
+-            if (device) { ++p.h2d_slot_waits; p.elapsed(wait, p.h2d_wait_us); }
+-            pending[slot] = false;
+-        }
++        upload->ring.recorded(backend);
++        slot = upload->ring.acquire(backend, wait);
+     };
+     llama_moe_stage_uploads(copies, capacity, chunk, stage, submit, rotate);
+     if (stream_ordered && device && use_events && upload->cuda_ordered) {
+@@ -1906,9 +1910,10 @@
+         // same compute stream. Only reusing/freeing the pinned source needs a
+         // host wait. The final event covers every earlier packet in this batch.
+         ggml_backend_event_record(upload->events[slot], backend);
+-        upload->tail = upload->events[slot];
++        upload->ring.recorded(backend);
+     } else {
+         p.synchronize(backend, device);
++        upload->ring.completed(backend);
+     }
+     guard.backend = nullptr;
+     p.elapsed(start, p.h2d_us);
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -49,6 +49,8 @@
+     bool needs_prepare(const ggml_tensor * node) const;
+     bool prepare(ggml_tensor * node);
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, size_t src_offset, size_t dst_offset, size_t size);
++    // Call under acquire() after the backend has completed its previous work.
++    void backend_synchronized(ggml_backend_t backend);
+     // With stream_ordered, a CUDA bank can be consumed immediately on the same
+     // stream. Other consumers retain the original completion contract.
+     bool copy_batch(ggml_backend_t backend, const std::vector<llama_model_ram_copy> & copies,
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1154,6 +1154,9 @@
+         // Keep all selected gate/up/down pages pinned through one admitted
+         // upload batch. Its existing event handoff orders compute after every
+         // bank write; denial retains the quota-bounded per-run fallback.
++        // The router fence above also completed this stream's previous DMA.
++        // Leave other streams' staging events intact.
++        if (!fills.empty() && model.ram_cache) { model.ram_cache->backend_synchronized(backend); }
+         const size_t bytes = llama_moe_upload_normal_cache(
+             backend, model.ram_cache.get(), devices[g.id].batch_uploads, l.experts, g.banks, fills, upload_plan);
+ 
+diff --git a/src/llama-moe-copy-plan.h b/src/llama-moe-copy-plan.h
+--- a/src/llama-moe-copy-plan.h
++++ b/src/llama-moe-copy-plan.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "llama-model-ram.h"
++#include "llama-model-ram-ready.h"
+ 
+ #include <algorithm>
+ #include <limits>
+@@ -25,6 +26,77 @@
+         }
+     }
+     copies.push_back(next);
++}
++
++// Two pinned staging slots shared by backend streams on one device. An
++// event owns each slot until the corresponding DMA has consumed its bytes.
++// Only the newest event is needed to drain one ordered stream.
++struct llama_moe_upload_ring {
++    ggml_backend_t owner = nullptr;
++    unsigned next = 0;
++    bool pending[2] = {};
++
++    void completed(ggml_backend_t backend) {
++        if (owner == backend) {
++            pending[0] = pending[1] = false;
++            next = 0; // the entire ring is reusable after the fence
++            owner = nullptr;
++        }
++    }
++
++    template<class Wait>
++    void drain(Wait wait) {
++        if (owner) {
++            wait(next ^ 1);
++            completed(owner);
++        }
++    }
++
++    template<class Wait>
++    unsigned acquire(ggml_backend_t backend, Wait wait) {
++        if (owner && owner != backend) { drain(wait); }
++        if (pending[next]) {
++            wait(next);
++            pending[next] = false;
++        }
++        return next;
++    }
++
++    void recorded(ggml_backend_t backend) {
++        owner = backend;
++        pending[next] = true;
++        next ^= 1;
++    }
++};
++
++template<class Page>
++struct llama_moe_upload_task {
++    const llama_model_ram_copy * copy;
++    size_t done, size;
++    llama_model_ram_ready_range<Page> ready;
++    bool sent = false;
++};
++
++// The first task is ready. Gather only already-ready, adjacent destination
++// bytes. A bank boundary, a hole or a late SSD request ends this packet;
++// the caller may still dispatch other independent tasks in the same scan.
++template<class Page>
++size_t llama_moe_ready_packet_end(std::vector<llama_moe_upload_task<Page>> & tasks,
++                                   size_t first, size_t capacity) {
++    const auto & head = tasks[first];
++    const auto * dst = head.copy->dst;
++    size_t dest_end = head.copy->dst_offset + head.done + head.size;
++    size_t available = capacity - head.size;
++    size_t next = first + 1;
++    while (next < tasks.size()) {
++        auto & t = tasks[next];
++        if (t.sent || t.copy->dst != dst || t.copy->dst_offset + t.done != dest_end ||
++                t.size > available || !t.ready.ready()) { break; }
++        dest_end += t.size;
++        available -= t.size;
++        ++next;
++    }
++    return next;
+ }
+ 
+ // The caller validated every tensor bound. Gather the original fragments in order
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2053,6 +2053,7 @@
+ 
+ struct llama_vocab::impl {
+     uint32_t n_token_types = 0; // for BERT-style token types
++    uint32_t draft_token_count = 0; // an ID-only block drafter uses the target tokenizer
+ 
+     std::string tokenizer_model;
+     std::string tokenizer_pre;
+@@ -2143,6 +2144,7 @@
+ 
+     uint8_t token_to_byte(llama_token id) const;
+ 
++    const token_data & get_token_data(llama_token id) const;
+     llama_token_attr token_get_attr(llama_token id) const;
+ 
+     void init_tokenizer(enum llama_vocab_type type);
+@@ -2201,7 +2203,15 @@
+ 
+     // determine vocab type
+     {
+-        ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model);
++        uint32_t selector_k = 0;
++        const bool block_drafter = ml.get_arch() == LLM_ARCH_DFLASH &&
++            ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K, selector_k, false) && selector_k > 0;
++        if (!ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model, !block_drafter)) {
++            if (gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_LIST).c_str()) >= 0) {
++                throw std::runtime_error("DFlash tokenizer has a token list but no tokenizer model");
++            }
++            tokenizer_model = "none";
++        }
+         ml.get_key(LLM_KV_TOKENIZER_PRE,   tokenizer_pre, false);
+ 
+         ml.get_key(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT, n_token_types, false);
+@@ -2220,7 +2230,16 @@
+ 
+             // read vocab size from metadata
+             uint32_t n_tokens = 0;
+-            if (ml.get_key(LLM_KV_VOCAB_SIZE, n_tokens, false)) {
++            if (block_drafter) {
++                uint32_t mask = 0;
++                ml.get_key(LLM_KV_VOCAB_SIZE, n_tokens);
++                ml.get_key(LLM_KV_TOKENIZER_MASK_ID, mask);
++                if (n_tokens == 0 || n_tokens > INT32_MAX || mask >= n_tokens) {
++                    throw std::runtime_error("DFlash block drafter has an invalid vocabulary size or mask token ID");
++                }
++                draft_token_count = n_tokens;
++                special_mask_id = static_cast<llama_token>(mask);
++            } else if (ml.get_key(LLM_KV_VOCAB_SIZE, n_tokens, false)) {
+                 LLAMA_LOG_WARN("%s: adding %u dummy tokens\n", __func__, n_tokens);
+                 id_to_token.resize(n_tokens);
+             }
+@@ -3492,33 +3511,27 @@
+ }
+ 
+ bool llama_vocab::impl::is_normal(llama_token id) const {
+-    GGML_ASSERT(type != LLAMA_VOCAB_TYPE_NONE);
+-    return id_to_token[id].attr & LLAMA_TOKEN_ATTR_NORMAL;
++    return token_get_attr(id) & LLAMA_TOKEN_ATTR_NORMAL;
+ }
+ 
+ bool llama_vocab::impl::is_unknown(llama_token id) const {
+-    GGML_ASSERT(type != LLAMA_VOCAB_TYPE_NONE);
+-    return id_to_token[id].attr & LLAMA_TOKEN_ATTR_UNKNOWN;
++    return token_get_attr(id) & LLAMA_TOKEN_ATTR_UNKNOWN;
+ }
+ 
+ bool llama_vocab::impl::is_control(llama_token id) const {
+-    GGML_ASSERT(type != LLAMA_VOCAB_TYPE_NONE);
+-    return id_to_token[id].attr & LLAMA_TOKEN_ATTR_CONTROL;
++    return token_get_attr(id) & LLAMA_TOKEN_ATTR_CONTROL;
+ }
+ 
+ bool llama_vocab::impl::is_byte(llama_token id) const {
+-    GGML_ASSERT(type != LLAMA_VOCAB_TYPE_NONE);
+-    return id_to_token[id].attr & LLAMA_TOKEN_ATTR_BYTE;
++    return token_get_attr(id) & LLAMA_TOKEN_ATTR_BYTE;
+ }
+ 
+ bool llama_vocab::impl::is_user_defined(llama_token id) const {
+-    GGML_ASSERT(type != LLAMA_VOCAB_TYPE_NONE);
+-    return id_to_token[id].attr & LLAMA_TOKEN_ATTR_USER_DEFINED;
++    return token_get_attr(id) & LLAMA_TOKEN_ATTR_USER_DEFINED;
+ }
+ 
+ bool llama_vocab::impl::is_unused(llama_token id) const {
+-    GGML_ASSERT(type != LLAMA_VOCAB_TYPE_NONE);
+-    return id_to_token[id].attr & LLAMA_TOKEN_ATTR_UNUSED;
++    return token_get_attr(id) & LLAMA_TOKEN_ATTR_UNUSED;
+ }
+ 
+ bool llama_vocab::impl::is_eog(llama_token id) const {
+@@ -3548,9 +3561,19 @@
+     }
+ }
+ 
++const llama_vocab::token_data & llama_vocab::impl::get_token_data(llama_token id) const {
++    if (draft_token_count) {
++        // A sidecar declares one special ID, but carries no text, scores or other token attributes.
++        static const token_data empty = { {}, 0.0f, LLAMA_TOKEN_ATTR_UNDEFINED };
++        static const token_data mask  = { {}, 0.0f, LLAMA_TOKEN_ATTR_CONTROL };
++        return id == special_mask_id ? mask : empty;
++    }
++    GGML_ASSERT(type != LLAMA_VOCAB_TYPE_NONE);
++    return id_to_token.at(id);
++}
++
+ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
+-    GGML_ASSERT(type != LLAMA_VOCAB_TYPE_NONE);
+-    return id_to_token.at(id).attr;
++    return get_token_data(id).attr;
+ }
+ 
+ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
+@@ -3760,6 +3783,9 @@
+         const std::string & raw_text,
+         bool add_special,
+         bool parse_special) const {
++    if (draft_token_count) {
++        return {};
++    }
+     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
+ 
+     std::vector<llama_token> output;
+@@ -4151,6 +4177,9 @@
+ }
+ 
+ const std::string & llama_vocab::impl::token_to_piece(llama_token token) const {
++    if (draft_token_count) {
++        return get_token_data(token).text;
++    }
+     return cache_token_to_piece.at(token);
+ }
+ 
+@@ -4278,6 +4307,11 @@
+     LLAMA_LOG_INFO("%s: n_vocab               = %u\n",     __func__, vocab.n_tokens());
+     LLAMA_LOG_INFO("%s: n_merges              = %u\n",     __func__, (uint32_t) bpe_ranks.size());
+ 
++    if (draft_token_count) {
++        LLAMA_LOG_INFO("%s: draft mask token      = %d (uses target tokenizer)\n", __func__, special_mask_id);
++        return;
++    }
++
+     // special tokens
+     if (special_bos_id  != LLAMA_TOKEN_NULL)    { LLAMA_LOG_INFO( "%s: BOS token             = %d '%s'\n", __func__, special_bos_id,     id_to_token.at(special_bos_id).text.c_str() );  }
+     if (special_eos_id  != LLAMA_TOKEN_NULL)    { LLAMA_LOG_INFO( "%s: EOS token             = %d '%s'\n", __func__, special_eos_id,     id_to_token.at(special_eos_id).text.c_str() );  }
+@@ -4330,7 +4364,7 @@
+ }
+ 
+ uint32_t llama_vocab::n_tokens() const {
+-    return (uint32_t) pimpl->id_to_token.size();
++    return pimpl->draft_token_count ? pimpl->draft_token_count : (uint32_t) pimpl->id_to_token.size();
+ }
+ 
+ uint32_t llama_vocab::n_token_types() const {
+@@ -4374,6 +4408,9 @@
+ }
+ 
+ llama_token llama_vocab::byte_to_token(uint8_t ch) const {
++    if (pimpl->draft_token_count) {
++        return LLAMA_TOKEN_NULL;
++    }
+     GGML_ASSERT(get_type() != LLAMA_VOCAB_TYPE_NONE);
+     static const char * hex = "0123456789ABCDEF";
+     switch (get_type()) {
+@@ -4408,6 +4445,9 @@
+ }
+ 
+ llama_token llama_vocab::text_to_token(const std::string & text) const {
++    if (pimpl->draft_token_count) {
++        return LLAMA_TOKEN_NULL;
++    }
+     GGML_ASSERT(pimpl->type != LLAMA_VOCAB_TYPE_NONE);
+     auto it = pimpl->token_to_id.find(text);
+     if (it != pimpl->token_to_id.end()) {
+@@ -4417,18 +4457,15 @@
+ }
+ 
+ const llama_vocab::token_data & llama_vocab::get_token_data(llama_token id) const {
+-    GGML_ASSERT(pimpl->type != LLAMA_VOCAB_TYPE_NONE);
+-    return pimpl->id_to_token.at(id);
++    return pimpl->get_token_data(id);
+ }
+ 
+ const char * llama_vocab::token_get_text(llama_token id) const {
+-    GGML_ASSERT(pimpl->type != LLAMA_VOCAB_TYPE_NONE);
+-    return pimpl->id_to_token.at(id).text.c_str();
++    return get_token_data(id).text.c_str();
+ }
+ 
+ float llama_vocab::token_get_score(llama_token id) const {
+-    GGML_ASSERT(pimpl->type != LLAMA_VOCAB_TYPE_NONE);
+-    return pimpl->id_to_token.at(id).score;
++    return get_token_data(id).score;
+ }
+ 
+ llama_token_attr llama_vocab::token_get_attr(llama_token id) const {
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -236,11 +236,12 @@
+         lilicorr_anchor_out_head_b      = create_tensor(tn(LLM_TENSOR_LILICORR_ANCHOR_OUT_HEAD, "bias"), { factor },           0);
+     }
+ 
++    const int coefficient = hparams.dflash_selector_top_k ? llama_model_loader::TENSOR_WIDEN_BF16 : 0;
+     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, 0);
+     fc_s            = create_tensor(tn(LLM_TENSOR_FC,              "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
+     fc_in_s         = create_tensor(tn(LLM_TENSOR_FC,              "input_scale"), { 1 }, TENSOR_NOT_REQUIRED);
+-    output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, 0); // encoder hidden_norm (after fc)
+-    output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
++    output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, coefficient); // encoder hidden_norm (after fc)
++    output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, coefficient); // decoder final norm
+ 
+     // optional: reduced-vocab drafts ship their own lm head, full-vocab drafts can share the target's via ctx_other
+     // a draft with its own embeddings + head references no target tensors and can run on devices the target does not use (e.g. -devd with a tensor-split target)
+@@ -299,25 +300,25 @@
+     for (int i = 0; i < n_layer; ++i) {
+         auto & layer = layers[i];
+ 
+-        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
++        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, coefficient);
+ 
+         layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * n_head }, 0);
+         layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_embd_k_gqa }, 0);
+         layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
+         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
+ 
+-        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
+-        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
+-
+-        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+-        layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,  "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+-        layer.out_scale      = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), { 1 }, TENSOR_NOT_REQUIRED);
++        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, coefficient);
++        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, coefficient);
++
++        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, coefficient | TENSOR_NOT_REQUIRED);
++        layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,  "weight", i), { n_embd }, coefficient | TENSOR_NOT_REQUIRED);
++        layer.out_scale      = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), { 1 }, coefficient | TENSOR_NOT_REQUIRED);
+         layer.rope_freqs     = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), { n_embd_head_k/2 }, TENSOR_NOT_REQUIRED | (i > 0 ? TENSOR_DUPLICATED : 0));
+ 
+         // optional per-head attention sinks (e.g. Nemotron DSpark)
+         layer.attn_sinks = create_tensor(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), { n_head }, TENSOR_NOT_REQUIRED);
+ 
+-        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
++        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, coefficient);
+         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff }, 0);
+         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
+         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
+@@ -326,9 +327,9 @@
+             const int64_t kernel = hparams.dflash_conv_kernel_size;
+             const int64_t groups = n_embd / hparams.dflash_conv_group_size;
+             const int64_t projected = 2 * kernel * groups;
+-            layer.dflash_attn_conv_base = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
++            layer.dflash_attn_conv_base = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_BASE, i), { n_embd, kernel, 2 }, coefficient);
+             layer.dflash_attn_conv_proj = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
+-            layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
++            layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE, i), { n_embd, kernel, 2 }, coefficient);
+             layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  "weight", i), { n_embd, projected }, 0);
+         }
+     }
+@@ -481,6 +482,13 @@
+     ggml_build_forward_expand(g.gf, out);
+ }
+ 
++// Some DFlash2 exports store even the small broadcast coefficients in BF16.
++// Widen coefficients before elementwise arithmetic so activations stay F32 on
++// backends without mixed input support. The projection matrices remain BF16.
++static ggml_tensor * dflash_coefficient(ggml_context * ctx, ggml_tensor * weight) {
++    return weight && weight->type == GGML_TYPE_BF16 ? ggml_cast(ctx, weight, GGML_TYPE_F32) : weight;
++}
++
+ static ggml_tensor * build_dflash2_conv(
+         llm_graph_context & g,
+         ggml_tensor * hidden,
+@@ -520,7 +528,7 @@
+             ggml_view_1d(ctx0, base, hidden_size * kernel_size, side * base->nb[2]),
+             group_size, n_groups, kernel_size, 1);
+ 
+-    ggml_tensor * weight_all = ggml_add(ctx0, coeff_all, base_side);
++    ggml_tensor * weight_all = ggml_add(ctx0, coeff_all, dflash_coefficient(ctx0, base_side));
+ 
+     // taps at or past block_size only read the left padding and add nothing
+     const int64_t n_taps = std::min(kernel_size, block_size);
+@@ -806,6 +814,10 @@
+ //   * token batch -> noise-block diffusion: attend over [committed, MASK...] to generate draft tokens
+ template <>
+ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
++    auto rms = [&](ggml_tensor * activations, ggml_tensor * weight, int il) {
++        return build_norm(activations, dflash_coefficient(ctx0, weight), nullptr, LLM_NORM_RMS, il);
++    };
++
+     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
+     const int64_t n_embd_head = hparams.n_embd_head_v();
+ 
+@@ -855,7 +867,7 @@
+ 
+         // fuse the target features through the encoder
+         ggml_tensor * inp_g = build_lora_mm(model.fc, inp_target, model.fc_s);
+-        inp_g = build_norm(inp_g, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
++        inp_g = rms(inp_g, model.output_norm_enc, -1);
+         cb(inp_g, "inp_g_embeddings", -1);
+ 
+         for (int il = 0; il < n_layer; ++il) {
+@@ -868,7 +880,7 @@
+             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+ 
+-            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
++            Kcur = rms(Kcur, layer.attn_k_norm, il);
+             if (shared_kv) {
+                 Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+             }
+@@ -954,7 +966,7 @@
+     for (int il = 0; il < n_layer; ++il) {
+         const auto & layer = model.layers[il];
+ 
+-        ggml_tensor * noise_norm = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
++        ggml_tensor * noise_norm = rms(inpL, layer.attn_norm, il);
+         cb(noise_norm, "noise_norm", il);
+ 
+         ggml_tensor * attn_dynamic = nullptr;
+@@ -973,8 +985,8 @@
+         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+ 
+-        Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+-        Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
++        Qcur = rms(Qcur, layer.attn_q_norm, il);
++        Kcur = rms(Kcur, layer.attn_k_norm, il);
+         if (shared_kv) {
+             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+         }
+@@ -1001,14 +1013,14 @@
+         }
+ 
+         if (layer.attn_post_norm) {
+-            cur = build_norm(cur, layer.attn_post_norm, NULL, LLM_NORM_RMS, il);
++            cur = rms(cur, layer.attn_post_norm, il);
+             cb(cur, "attn_post_norm", il);
+         }
+ 
+         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
+         cb(ffn_inp, "ffn_inp", il);
+ 
+-        cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
++        cur = rms(ffn_inp, layer.ffn_norm, il);
+         cb(cur, "ffn_norm", il);
+ 
+         ggml_tensor * ffn_dynamic = nullptr;
+@@ -1032,20 +1044,20 @@
+         }
+ 
+         if (layer.ffn_post_norm) {
+-            cur = build_norm(cur, layer.ffn_post_norm, NULL, LLM_NORM_RMS, il);
++            cur = rms(cur, layer.ffn_post_norm, il);
+             cb(cur, "ffn_post_norm", il);
+         }
+ 
+         cur = ggml_add(ctx0, cur, ffn_inp);
+         if (layer.out_scale) {
+-            cur = ggml_mul(ctx0, cur, layer.out_scale);
++            cur = ggml_mul(ctx0, cur, dflash_coefficient(ctx0, layer.out_scale));
+         }
+         cb(cur, "l_out", il);
+ 
+         inpL = cur;
+     }
+ 
+-    ggml_tensor * cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
++    ggml_tensor * cur = rms(inpL, model.output_norm, -1);
+     cb(cur, "result_norm", -1);
+ 
+     res->t_embd = cur;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -494,6 +494,21 @@
+     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+     ggml_build_forward_expand(gf, res_hc);
+ 
++    // A DFlash2 target-layer ID names a completed layer. Capture the mixed
++    // attention input that is already in the graph at the next block boundary.
++    const size_t mixed_base = size_t(n_layer) + 1;
++    const auto & captures = cparams.embeddings_layer_inp;
++    if (res->t_layer_inp.size() < captures.size()) { res->t_layer_inp.resize(captures.size()); }
++    auto capture_mixed = [&](size_t entry, ggml_tensor * value) {
++        const size_t slot = mixed_base + entry;
++        if (slot < captures.size() && captures[slot]) {
++            res->t_layer_inp[slot] = value;
++            ggml_build_forward_expand(gf, value);
++        }
++    };
++    const size_t exit_slot = mixed_base + n_layer;
++    const bool capture_exit = exit_slot < captures.size() && captures[exit_slot];
++
+     wildllama_loop::recurrence loop{ctx0, static_cast<const llama_model_qwen4exp &>(model).loop_weights};
+     for (int il = 0; il < n_layer; ++il) {
+         if (loop.weights) res_hc = loop.before(il, res_hc);
+@@ -516,6 +531,7 @@
+                 model.layers[il].hc_attn_down_inject,
+                 &inject, il);
+ 
++        capture_mixed(il, cur);
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {
+@@ -524,7 +540,7 @@
+             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+         }
+ 
+-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
++        if (il == n_layer - 1 && !capture_exit && crop_before_nextn(inp_out_ids)) {
+             // everything below is per token, so drop the rows that produce no output
+             cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
+             inject = ggml_get_rows(ctx0, inject, inp_out_ids);
+@@ -558,7 +574,7 @@
+     cb(res->t_h_nextn, "h_nextn", -1);
+     ggml_build_forward_expand(gf, res->t_h_nextn);
+ 
+-    if (crop_after_nextn(inp_out_ids)) {
++    if (!capture_exit && crop_after_nextn(inp_out_ids)) {
+         res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+         res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+         res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+@@ -569,6 +585,10 @@
+             model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+             nullptr, nullptr, nullptr, -1);
+ 
++    if (capture_exit) {
++        capture_mixed(n_layer, cur);
++        if (inp_out_ids) { cur = ggml_get_rows(ctx0, cur, inp_out_ids); }
++    }
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+@@ -847,8 +867,19 @@
+     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+     cb(k_raw, "indexer_k_raw", il);
+ 
+-    ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
+-    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
++    ggml_tensor * packed = nullptr;
++    if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
++        // Padding the feature axis writes the raw key and its empty pool slot in one operation.
++        // Tensor-parallel layouts may split this axis; keep their original concatenation.
++        ggml_tensor * pad = ggml_pad(ctx0, k_raw, idx_dim, 0, 0, 0);
++        const auto dev = model.dev_layer(il);
++        if (dev && ggml_backend_dev_supports_op(dev, pad)) { packed = pad; }
++    }
++    if (!packed) {
++        ggml_tensor * zero = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
++        packed = ggml_concat(ctx0, k_raw, zero, 0);
++    }
++    packed = ggml_reshape_3d(ctx0, packed, 2*idx_dim, 1, n_tokens);
+     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
+ 
+     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
+diff --git a/tests/test-cuda-moe-route.cpp b/tests/test-cuda-moe-route.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test-cuda-moe-route.cpp
+@@ -0,0 +1,75 @@
++#include "ggml.h"
++#include "ggml-cpp.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <numeric>
++#include <vector>
++
++// Match the softmax, top-k, gather and normalization graph used by Qwen4.
++// Multiple experts deliberately tie across warp lanes and register slots.
++static bool check_route(ggml_backend_t gpu, int count, int rows, int selected) {
++    ggml_context_ptr ctx(ggml_init({1024 * 1024, nullptr, true}));
++    auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, count, rows);
++    auto * probs = ggml_soft_max(ctx.get(), input);
++    auto * bank = ggml_reshape_3d(ctx.get(), probs, 1, count, rows);
++    auto * ids = ggml_argsort_top_k(ctx.get(), probs, selected);
++    auto * weights = ggml_get_rows(ctx.get(), bank, ids);
++    weights = ggml_reshape_2d(ctx.get(), weights, selected, rows);
++    auto * sum = ggml_clamp(ctx.get(), ggml_sum_rows(ctx.get(), weights), 6.103515625e-5f, INFINITY);
++    weights = ggml_reshape_3d(ctx.get(), ggml_div(ctx.get(), weights, sum), 1, selected, rows);
++    if (rows == 8) { weights = ggml_scale(ctx.get(), weights, 1.0f); }
++    auto * graph = ggml_new_graph_custom(ctx.get(), 32, false);
++    ggml_build_forward_expand(graph, weights);
++    ggml_backend_buffer_ptr memory(ggml_backend_alloc_ctx_tensors(ctx.get(), gpu));
++    if (!memory) { return false; }
++    std::vector<float> logits(count * rows);
++    for (int r = 0; r < rows; ++r) {
++        for (int e = 0; e < count; ++e) {
++            logits[r * count + e] = r % 3 == 0 ? 0.f : float((29 * e + 13 * r) % 17) * .25f;
++        }
++    }
++    ggml_backend_tensor_set(input, logits.data(), 0, logits.size() * sizeof(float));
++    if (ggml_backend_graph_compute(gpu, graph) != GGML_STATUS_SUCCESS) { return false; }
++    std::vector<int> order(count);
++    std::vector<int32_t> actual(selected);
++    std::vector<float> values(selected);
++    for (int r = 0; r < rows; ++r) {
++        auto * scores = logits.data() + r * count;
++        std::iota(order.begin(), order.end(), 0);
++        std::stable_sort(order.begin(), order.end(), [scores](int a, int b) { return scores[a] > scores[b]; });
++        ggml_backend_tensor_get(ids, actual.data(), r * ids->nb[1], selected * sizeof(int32_t));
++        ggml_backend_tensor_get(weights, values.data(), r * weights->nb[2], selected * sizeof(float));
++        double total = 0;
++        for (int i = 0; i < selected; ++i) { total += std::exp(double(scores[order[i]])); }
++        for (int i = 0; i < selected; ++i) {
++            const double expected = std::exp(double(scores[order[i]])) / total;
++            if (actual[i] != order[i] || !std::isfinite(values[i]) || std::abs(values[i] - expected) > 1e-6) {
++                std::fprintf(stderr, "route mismatch experts=%d row=%d choice=%d expected=%d got=%d\n", count, r, i, order[i], actual[i]);
++                return false;
++            }
++        }
++    }
++    return true;
++}
++int main() {
++#ifdef GGML_TEST_CUDA_BACKEND_PATH
++    const char * path = GGML_TEST_CUDA_BACKEND_PATH;
++#else
++    const char * path = std::getenv("GGML_BACKEND_PATH");
++#endif
++    if (!path) { return 77; }
++    auto reg = ggml_backend_load(path);
++    if (!reg || !ggml_backend_reg_dev_count(reg)) { return 77; }
++    ggml_backend_ptr gpu(ggml_backend_dev_init(ggml_backend_reg_dev_get(reg, 0), nullptr));
++    if (!gpu) { return 1; }
++    for (int n : {32, 64, 128, 256, 288, 512, 576}) {
++        for (int rows : {1, 8, 17}) {
++            if (!check_route(gpu.get(), n, rows, 8)) { return 1; }
++        }
++    }
++    std::puts("PASS CUDA MoE routing: 21 graphs, stable expert IDs and normalized weights");
++    return 0;
++}
+diff --git a/tests/test-dflash-id-sidecar.py b/tests/test-dflash-id-sidecar.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test-dflash-id-sidecar.py
+@@ -0,0 +1,190 @@
++"""Exercise a tokenizer-less DFlash2 GGUF through llama-server on CPU.
++
++Usage: python tests/test-dflash-id-sidecar.py /path/to/llama-server /path/to/tiny-target.gguf
++The target fixture must expose layer input features, have at least two layers and
++a tokenizer with at least 128 IDs. The test never downloads a model.
++"""
++import argparse
++import json
++import os
++import re
++from pathlib import Path
++import socket
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++import time
++from urllib.request import Request, urlopen
++
++import numpy as np
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gguf-py"))
++from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, quantize
++
++
++def write_draft(path, width, vocab, mask, taps):
++    writer = GGUFWriter(path, "dflash")
++    writer.add_name("Synthetic DFlash2 ID-only sidecar")
++    writer.add_context_length(256)
++    writer.add_embedding_length(width)
++    writer.add_block_count(1)
++    writer.add_feed_forward_length(width * 2)
++    writer.add_head_count(width // 32)
++    writer.add_head_count_kv(1)
++    writer.add_key_length(32)
++    writer.add_value_length(32)
++    writer.add_layer_norm_rms_eps(1e-6)
++    writer.add_rope_dimension_count(32)
++    writer.add_rope_freq_base(10000.0)
++    writer.add_causal_attention(True)
++    writer.add_sliding_window(64)
++    writer.add_sliding_window_pattern([True])
++    writer.add_target_layers(taps)
++    writer.add_vocab_size(vocab)
++    writer.add_mask_token_id(mask)
++    for k, v in {"block_size": 4, "conv_kernel_size": 2, "conv_group_size": 16,
++                 "selector_rank": 8, "selector_top_k": 4}.items():
++        writer.add_uint32("dflash." + k, v)
++    rng = np.random.default_rng(120)
++    def tensor(name, *dims):
++        data = np.ones(dims, dtype=np.float32) if len(dims) == 1 else rng.normal(0, .01, dims).astype(np.float32)
++        bf16 = GGMLQuantizationType.BF16
++        writer.add_tensor(name, quantize(data, bf16), raw_dtype=bf16)
++    tensor("fc.weight", width, width * len(taps))
++    tensor("enc.output_norm.weight", width)
++    tensor("output_norm.weight", width)
++    tensor("selector_hidden.weight", 8, width)
++    tensor("selector_predecessor.weight", vocab, 8)
++    tensor("selector_successor.weight", vocab, 8)
++    for name, size in {"attn_norm": width, "ffn_norm": width, "attn_q_norm": 32, "attn_k_norm": 32}.items():
++        tensor("blk.0." + name + ".weight", size)
++    for name, dims in {
++        "attn_q": (width, width), "attn_k": (32, width), "attn_v": (32, width),
++        "attn_output": (width, width), "ffn_gate": (2 * width, width), "ffn_up": (2 * width, width),
++        "ffn_down": (width, 2 * width),
++    }.items():
++        tensor("blk.0." + name + ".weight", *dims)
++    for group in ("attn", "ffn"):
++        tensor("blk.0." + group + "_conv_base", 2, 2, width)
++        tensor("blk.0." + group + "_conv_proj.weight", 4 * width // 16, width)
++    writer.write_header_to_file()
++    writer.write_kv_data_to_file()
++    writer.write_tensors_to_file()
++    writer.close()
++
++
++def run(exe, target, draft, work, expected_error=None, fit=True, moe_limit=0):
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        port = sock.getsockname()[1]
++    args = [str(exe), "-m", str(target), "--host", "127.0.0.1", "--port", str(port),
++            "-ngl", "0", "-t", "2", "-np", "1", "-c", "128", "-b", "32", "-ub", "16",
++            "--fit", "on" if fit else "off", "--verbose", "--no-warmup", "--offline", "--no-webui", "--no-jinja", "--metrics"]
++    if moe_limit:
++        args.append("--cpu-moe")
++    if draft:
++        args += ["--spec-draft-model", str(draft), "--spec-draft-ngl", "0",
++                 "--spec-draft-n-max", "3", "--spec-draft-n-min", "1"]
++    name = draft.stem if draft else "plain"
++    log = work / (name + ".log")
++    def request(route, body=None):
++        data = None if body is None else json.dumps(body).encode()
++        req = Request("http://127.0.0.1:%d/%s" % (port, route), data, {"Content-Type": "application/json"})
++        with urlopen(req, timeout=20) as resp:
++            return resp.read()
++    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "-1", "LLAMA_ARG_MOE_RAM_LIMIT_MIB": str(moe_limit)}
++    with log.open("wb") as stream:
++        proc = subprocess.Popen(args, stdout=stream, stderr=stream, env=env,
++                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
++        try:
++            for _ in range(200):
++                if proc.poll() is not None:
++                    logs = log.read_text(encoding="utf-8", errors="replace")
++                    if expected_error and expected_error in logs:
++                        return None
++                    raise RuntimeError(logs[-4500:])
++                try:
++                    request("health")
++                    break
++                except OSError:
++                    time.sleep(.1)
++            else:
++                raise RuntimeError("server start timeout: " + log.read_text(errors="replace")[-4500:])
++            if expected_error:
++                raise AssertionError("incompatible sidecar unexpectedly loaded")
++            reply = json.loads(request("completion", {"prompt": [65, 66, 67, 68], "n_predict": 12,
++                "temperature": 0, "seed": 11, "return_tokens": True, "ignore_eos": True, "cache_prompt": False}))
++            if draft:
++                timings = reply["timings"]
++                if not (timings.get("draft_n", 0) > 0):
++                    raise AssertionError("No proposals verified: " + str(timings) + "\n" + log.read_text(errors="replace")[-3000:])
++            logs = log.read_text(encoding="utf-8", errors="replace")
++            if moe_limit and logs.count(f"host weight budget = {moe_limit * 1024 * 1024} bytes") != 1:
++                raise AssertionError("expected exactly one bounded host-weight cache for the MoE target")
++            if "failed to measure the memory of the extra model" in logs:
++                raise AssertionError("the fitter skipped accounting for the draft")
++            projection = re.search(r"projected to use (\d+) MiB of host memory", logs)
++            return reply["tokens"], int(projection[1]) if projection else None
++        finally:
++            if proc.poll() is None:
++                proc.terminate()
++            proc.wait(timeout=10)
++
++
++def main():
++    arguments = argparse.ArgumentParser(description=__doc__)
++    arguments.add_argument("server", type=Path)
++    arguments.add_argument("target", type=Path)
++    args = arguments.parse_args()
++    target = args.target.resolve()
++    header = GGUFReader(str(target))
++    arch = header.fields["general.architecture"].contents()
++    width = header.fields[arch + ".embedding_length"].contents()
++    layers = header.fields[arch + ".block_count"].contents()
++    vocab = len(header.fields["tokenizer.ggml.tokens"].data)
++    if width > 512 or width % 32 or vocab < 128 or vocab > 4096 or not 2 <= layers <= 8:
++        raise ValueError("expected a miniature target with 2–8 layers and width <= 512 divisible by 32")
++    experts = header.fields.get(arch + ".expert_count")
++    has_experts = experts is not None and experts.contents() > 0
++    mask_field = header.fields.get("tokenizer.ggml.mask_token_id")
++    mask = mask_field.contents() if mask_field else vocab - 1
++    del header
++    exe = args.server.resolve()
++    with TemporaryDirectory(prefix="dflash-id-sidecar-") as directory:
++        work = Path(directory)
++        plain, target_mib = run(exe, target, None, work)
++        if target_mib is None or target_mib <= 0:
++            raise AssertionError("the CPU target memory projection was not reported")
++        valid_cases = [("valid", vocab, mask, [0, layers - 1], None)]
++        if arch == "qwen4exp":
++            # The final completed block and the model-exit alias select the same feature.
++            valid_cases.append(("model-exit", vocab, mask, [0, layers], None))
++        for name, declared, mid, taps, error in (
++            *valid_cases,
++            ("invalid-mask", vocab, vocab, [0, layers - 1], "invalid vocabulary size or mask token ID"),
++            ("wrong-target", vocab + 1, mask, [0, layers - 1], "does not match target"),
++            ("invalid-tap", vocab, mask, [0, layers + 1], "layer outside the target"),
++        ):
++            draft = work / (name + ".gguf")
++            write_draft(draft, width, declared, mid, taps)
++            result = run(exe, target, draft, work, error)
++            if error is None:
++                tokens, joint_mib = result
++                if len(plain) != 12 or tokens != plain:
++                    raise AssertionError(f"different target tokens: {plain} vs {tokens}")
++                with_draft_weights_mib = target_mib + sum(t.n_bytes for t in GGUFReader(str(draft)).tensors) // (1024 * 1024)
++                if joint_mib is None or joint_mib < with_draft_weights_mib:
++                    raise AssertionError(f"invalid joint memory projection: {joint_mib} MiB for target {target_mib} MiB")
++                if run(exe, target, draft, work, fit=False)[0] != plain:
++                    raise AssertionError("different target tokens with the fitter disabled")
++                if has_experts and name == "valid":
++                    # The dense sidecar borrows managed embeddings/output while keeping its own dense weights.
++                    limited, _ = run(exe, target, None, work, moe_limit=16)
++                    for fit in (True, False):
++                        if run(exe, target, draft, work, fit=fit, moe_limit=16)[0] != limited or limited != plain:
++                            raise AssertionError("different target tokens with the MoE host-weight limit enabled")
++    print("PASS: ID-only DFlash2 verified on CPU, target tokens match, invalid mask/vocabulary/tap rejected")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -84,6 +84,99 @@
+     visit(2*1024, 3*1024+5);
+     require(ranges.size() == 1 && ranges[0] == std::make_pair(size_t(2*1024),size_t(3*1024)),
+         "first-use contiguous full experts did not form a single exact range");
++}
++
++void upload_ring_lifetime() {
++    int identity[2] {};
++    const auto a = reinterpret_cast<ggml_backend_t>(&identity[0]);
++    const auto b = reinterpret_cast<ggml_backend_t>(&identity[1]);
++    unsigned sequence = 0, finished = 0, events[2] = {}, waits = 0;
++    llama_moe_upload_ring ring;
++    auto wait = [&](unsigned slot) {
++        ++waits;
++        finished = std::max(finished, events[slot]);
++    };
++    auto post = [&](ggml_backend_t stream) {
++        const unsigned slot = ring.acquire(stream, wait);
++        require(events[slot] <= finished, "overwrote a slot still in flight");
++        events[slot] = ++sequence;
++        ring.recorded(stream);
++    };
++    // A normal decode obtains the actual route with a fence before each upload.
++    for (int i = 0; i < 64; ++i) {
++        finished = sequence;
++        ring.completed(a);
++        post(a);
++    }
++    require(!waits, "waited for DMA after its backend had already completed");
++    ring.completed(b); // an unrelated fence cannot release A's slot
++    post(a);
++    require(!waits, "unable to use both existing slots");
++    post(a);
++    require(waits == 1, "did not wait only for the slot being recycled");
++    post(b);
++    require(waits == 2 && finished == sequence-1, "cross-stream handoff missed prior writes");
++    ring.drain(wait);
++    ring.drain(wait);
++    require(waits == 3 && finished == sequence, "final drain missed a write or waited twice");
++    post(a);
++    ring.acquire(a, wait); // next staging operation fails before recording
++    finished = sequence;   // the error guard completes the owning backend
++    ring.completed(a);
++    ring.drain(wait);
++    require(waits == 3 && ring.next == 0, "failed batch retained a stale transfer");
++}
++
++void ready_upload_packets() {
++    struct page { bool resident; };
++    ggml_tensor banks[2] {}, src {};
++    static constexpr size_t count = 64, size = 13, capacity = 8*size;
++    llama_model_ram_copy copies[count] {};
++    page pages[count] {};
++    std::vector<llama_moe_upload_task<page>> tasks;
++    uint8_t raw[count*size], output[2][40*size] {}, expected[2][40*size] {};
++    for (size_t i = 0; i < sizeof(raw); ++i) { raw[i] = uint8_t(i*91 + i/17); }
++    auto setup = [&](bool warm) {
++        tasks.clear();
++        for (size_t i = 0; i < count; ++i) {
++            const size_t bank = i / 32, pos = i % 32;
++            // Deliberately mix the source order; each bank has a guard gap.
++            copies[i] = {&src, banks+bank, (i*19 % count)*size, (pos + (pos >= 16 ? 8 : 0))*size, size};
++            pages[i] = {warm || i%5 != 0};
++            tasks.push_back({copies+i, 0, size, {pages+i, pages+i+1}});
++            std::memcpy(expected[bank]+copies[i].dst_offset, raw+copies[i].src_offset, size);
++        }
++    };
++    auto dispatch = [&]() {
++        size_t submits = 0;
++        for (size_t i = 0; i < tasks.size();) {
++            if (tasks[i].sent || !tasks[i].ready.ready()) { ++i; continue; }
++            const size_t end = llama_moe_ready_packet_end(tasks, i, capacity);
++            uint8_t staged[capacity]; size_t bytes = 0;
++            for (size_t j = i; j < end; ++j) {
++                require(pages[j].resident && !tasks[j].sent && bytes + size <= capacity,
++                        "packed upload crossed an unread source, capacity or prior submission");
++                std::memcpy(staged+bytes, raw+copies[j].src_offset, size);
++                bytes += size; tasks[j].sent = true;
++            }
++            std::memcpy(output[copies[i].dst-banks]+copies[i].dst_offset, staged, bytes);
++            ++submits; i = end;
++        }
++        return submits;
++    };
++    setup(true);
++    require(dispatch() == 8 && !std::memcmp(output,expected,sizeof(expected)),
++            "warm ready uploads changed bytes or submitted extra DMA packets");
++    std::memset(output,0,sizeof(output));
++    setup(false);
++    dispatch();
++    for (size_t i = 0; i < count; ++i) {
++        require(tasks[i].sent == pages[i].resident, "late page blocked an available expert");
++        pages[i].resident = true;
++    }
++    dispatch();
++    require(!std::memcmp(output,expected,sizeof(expected)), "cold completion changed a destination or guard");
++    std::printf("ready expert uploads: %zu -> 8 packets with identical bytes; routed backend fences: 63 -> 0 redundant waits\n", count);
+ }
+ 
+ void staged_packets() {
+@@ -425,6 +518,8 @@
+             throw std::runtime_error("usage: test-moe-copy-plan DIRECTORY [--gpu]");
+         }
+         boundaries();
++        upload_ring_lifetime();
++        ready_upload_packets();
+         staged_packets();
+         first_demand_ranges();
+         std::filesystem::create_directories(argv[1]);
