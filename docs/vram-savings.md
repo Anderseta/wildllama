@@ -12,7 +12,7 @@ every model, backend, adapter, or graph can use its optimized path.
 
 | Runner environment | Memory behavior | Possible cost |
 | --- | --- | --- |
-| `WILDLLAMA_FP8_KV` | Defaults on in WildLlama. Stores attention keys and values in OCP FP8 E4M3 on supported layouts, including compatible draft contexts. One byte per value, half the FP16 storage and 16/17 of Q8_0. | Rounding can change logits. Lower-bit caches can grow. Set to 0 to use the configured K/V formats. Device support and context length determine throughput. |
+| `WILDLLAMA_FP8_KV` | Defaults on in WildLlama. Stores attention keys and values in OCP FP8 E4M3 on supported layouts, including compatible draft contexts. One byte per value, half the FP16 storage and 16/17 of Q8_0. | FP8 rounding can change logits compared with FP16. A configured K or V format smaller than one byte per value, including its scales, keeps its original precision and size. Set to 0 to use the configured K/V formats. Device support and context length determine throughput. |
 | `WILDLLAMA_COMPUTE_GROWTH` | Reserve attention-related compute graphs against a growing physical-row high-water mark instead of the complete logical context. | Synchronized scheduler/graph reconstruction at growth boundaries; long histories eventually need larger arenas. |
 | `WILDLLAMA_COMPACT_ATTN_MASK` | Compatible CUDA Flash Attention consumes compact causal/sequence metadata instead of a complete dense mask. | Additional visibility calculations inside attention; throughput depends on the kernel and shape. |
 | `WILDLLAMA_CUDA_POOL_TRIM` | Return eligible unused CUDA scratch allocations after a synchronized phase, retaining a warm allowance and release hysteresis. | Later allocations or graph captures may have to be rebuilt. |

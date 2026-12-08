@@ -1,0 +1,670 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu-impl.h b/ggml/src/ggml-cpu/ggml-cpu-impl.h
+--- a/ggml/src/ggml-cpu/ggml-cpu-impl.h
++++ b/ggml/src/ggml-cpu/ggml-cpu-impl.h
+@@ -40,6 +40,12 @@
+ #define m512bh(p) (__m512bh)(p)
+ #define m512i(p) (__m512i)(p)
+ 
++#endif
++
++// Share the same capability gate between scratch planning and both CPU kernels.
++// MSVC enables F16C with /arch:AVX2. Clang and GCC expose a separate ISA flag.
++#if defined(__AVX2__) && !defined(__AVX512F__) && (defined(__F16C__) || (defined(_MSC_VER) && !defined(__clang__)))
++#define GGML_CPU_DIRECT_E4M3 1
+ #endif
+ 
+ // __FMA__ and __F16C__ are not defined in MSVC, however they are implied with AVX2/AVX512
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3094,9 +3094,7 @@
+                     } break;
+                 case GGML_OP_FLASH_ATTN_PAGED:
+                     {
+-                        const size_t dk = node->src[0]->ne[0];
+-                        const size_t dv = node->src[2]->ne[0];
+-                        cur += sizeof(float) * (dk + 2 * dv + CACHE_LINE_SIZE_F32) * n_tasks;
++                        cur += sizeof(float) * ggml_cpu_paged_attn_stride(node) * n_tasks;
+                     } break;
+                 case GGML_OP_FLASH_ATTN_EXT:
+                     {
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -8,6 +8,7 @@
+ #include "ggml-paged-attn.h"
+ #include "unary-ops.h"
+ #include "vec.h"
++#include "quants.h"
+ 
+ #include <algorithm>
+ #include <cfloat>
+@@ -8947,6 +8948,23 @@
+     }
+ }
+ 
++#ifdef GGML_CPU_DIRECT_E4M3
++// Decode into a register and accumulate immediately, with the same FMA and
++// scalar tail as ggml_vec_mad_f32 on a separately expanded E4M3 row.
++static inline void ggml_vec_mad_e4m3(int n, float * accumulator, const char * row, float weight) {
++    const uint8_t * codes = reinterpret_cast<const uint8_t *>(row);
++    const GGML_F32_VEC weights = GGML_F32_VEC_SET1(weight);
++    const int np = n - n % GGML_F32_STEP;
++    int i = 0;
++    for (; i < np; i += GGML_F32_EPR) {
++        const auto values = ggml_load_e4m3x8(codes + i);
++        auto sum = GGML_F32_VEC_LOAD(accumulator + i);
++        GGML_F32_VEC_STORE(accumulator + i, GGML_F32_VEC_FMA(sum, values, weights));
++    }
++    for (; i < n; ++i) { accumulator[i] += ggml_table_f32_f8_e4m3[codes[i]] * weight; }
++}
++#endif
++
+ void ggml_compute_forward_flash_attn_paged(const ggml_compute_params * params, ggml_tensor * dst) {
+     GGML_ASSERT(ggml_paged_attn_valid(dst));
+     const ggml_tensor * q = dst->src[0];
+@@ -8960,11 +8978,10 @@
+     const int64_t dk = q->ne[0], dv = v->ne[0];
+     const int64_t rows = q->ne[1] * q->ne[2] * q->ne[3];
+     const int64_t logical_capacity = table->ne[0] * options.page_tokens;
+-    const size_t scratch_stride = size_t(dk + 2 * dv) + CACHE_LINE_SIZE_F32;
++    const size_t scratch_stride = ggml_cpu_paged_attn_stride(dst);
+     GGML_ASSERT(params->wdata && params->wsize >= scratch_stride * params->nth * sizeof(float));
+     float * accumulator = static_cast<float *>(params->wdata) + params->ith * scratch_stride;
+-    float * decoded_key = accumulator + dv;
+-    float * decoded_value = decoded_key + dk;
++    float * decoded = accumulator + dv;
+     const auto key_to_float = ggml_get_type_traits(k->type)->to_float;
+     const auto value_to_float = ggml_get_type_traits(v->type)->to_float;
+     const uint32_t head_power = 1u << uint32_t(std::floor(std::log2(double(q->ne[2]))));
+@@ -9010,20 +9027,35 @@
+                     physical * k->nb[1] + kv_head * k->nb[2] + kv_stream * k->nb[3];
+             const char * value_data = static_cast<const char *>(v->data) +
+                     physical * v->nb[1] + kv_head * v->nb[2] + kv_stream * v->nb[3];
+-            const float * key = reinterpret_cast<const float *>(key_data);
+-            const float * value = reinterpret_cast<const float *>(value_data);
+-            if (k->type != GGML_TYPE_F32) { key_to_float(key_data, decoded_key, dk); key = decoded_key; }
+-            if (v->type != GGML_TYPE_F32) { value_to_float(value_data, decoded_value, dv); value = decoded_value; }
+             float score;
+-            ggml_vec_dot_f32(int(dk), &score, 0, query_data, 0, key, 0, 1);
++#ifdef GGML_CPU_DIRECT_E4M3
++            if (k->type == GGML_TYPE_F8_E4M3) {
++                ggml_vec_dot_f8_e4m3_f32(int(dk), &score, 0, key_data, 0, query_data, 0, 1);
++            } else
++#endif
++            {
++                const float * key = reinterpret_cast<const float *>(key_data);
++                if (k->type != GGML_TYPE_F32) { key_to_float(key_data, decoded, dk); key = decoded; }
++                ggml_vec_dot_f32(int(dk), &score, 0, query_data, 0, key, 0, 1);
++            }
+             score *= options.logit_softcap != 0.f ? options.scale / options.logit_softcap : options.scale;
+             if (options.logit_softcap != 0.f) { score = options.logit_softcap * std::tanh(score); }
+             score += bias;
+             const float next_maximum = std::max(maximum, score);
+-            const float rescale = std::exp(maximum - next_maximum);
+-            const float probability = std::exp(score - next_maximum);
+-            ggml_vec_scale_f32(int(dv), accumulator, rescale);
+-            ggml_vec_mad_f32(int(dv), accumulator, value, probability);
++            // For finite, unchanged maxima exp(0) is exactly one.
++            const float rescale = next_maximum == maximum && std::isfinite(maximum) ? 1.f : std::exp(maximum - next_maximum);
++            const float probability = score == next_maximum && std::isfinite(score) ? 1.f : std::exp(score - next_maximum);
++            if (rescale != 1.f) { ggml_vec_scale_f32(int(dv), accumulator, rescale); }
++#ifdef GGML_CPU_DIRECT_E4M3
++            if (v->type == GGML_TYPE_F8_E4M3) {
++                ggml_vec_mad_e4m3(int(dv), accumulator, value_data, probability);
++            } else
++#endif
++            {
++                const float * value = reinterpret_cast<const float *>(value_data);
++                if (v->type != GGML_TYPE_F32) { value_to_float(value_data, decoded, dv); value = decoded; }
++                ggml_vec_mad_f32(int(dv), accumulator, value, probability);
++            }
+             sum = sum * rescale + probability;
+             maximum = next_maximum;
+         }
+@@ -9222,6 +9254,11 @@
+                 }
+ 
+                 // V += v*expf(s - M)
++#ifdef GGML_CPU_DIRECT_E4M3
++                if (v->type == GGML_TYPE_F8_E4M3) {
++                    ggml_vec_mad_e4m3(DV, VKQ32, v_data, vs);
++                } else
++#endif
+                 if (v_to_float) {
+                     v_to_float(v_data, V32, DV);
+                     ggml_vec_mad_f32(DV, VKQ32, V32, vs);
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-#include "ggml.h"
++#include "ggml-cpu-impl.h"
+ 
+ //
+ // cache line
+@@ -18,6 +18,21 @@
+ #endif
+ 
+ static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
++
++static inline size_t ggml_cpu_paged_decode_f32(const struct ggml_tensor * t) {
++    if (t->type == GGML_TYPE_F32) { return 0; }
++#ifdef GGML_CPU_DIRECT_E4M3
++    if (t->type == GGML_TYPE_F8_E4M3) { return 0; }
++#endif
++    return (size_t) t->ne[0];
++}
++
++static inline size_t ggml_cpu_paged_attn_stride(const struct ggml_tensor * node) {
++    const size_t key = ggml_cpu_paged_decode_f32(node->src[1]);
++    const size_t value = ggml_cpu_paged_decode_f32(node->src[2]);
++    // The dot product consumes the decoded key before the weighted value is needed.
++    return (size_t) node->src[2]->ne[0] + (key > value ? key : value) + CACHE_LINE_SIZE_F32;
++}
+ 
+ // Work buffer size for im2col operations in CONV2D
+ #define GGML_IM2COL_WORK_SIZE (16 * 1024 * 1024)
+diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
+--- a/ggml/src/ggml-cpu/quants.c
++++ b/ggml/src/ggml-cpu/quants.c
+@@ -389,6 +389,8 @@
+ #if defined(__AVX512F__) && defined(__AVX512BW__)
+             const __m128i codes = _mm_loadu_si128((const __m128i *) (x + offset));
+             ax = _mm512_i32gather_ps(_mm512_cvtepu8_epi32(codes), ggml_table_f32_f8_e4m3, sizeof(float));
++#elif defined(GGML_CPU_DIRECT_E4M3)
++            ax = ggml_load_e4m3x8(x + offset);
+ #elif defined(__AVX2__) && !defined(__AVX512F__)
+             const __m128i codes = _mm_loadl_epi64((const __m128i *) (x + offset));
+             ax = _mm256_i32gather_ps(ggml_table_f32_f8_e4m3, _mm256_cvtepu8_epi32(codes), sizeof(float));
+diff --git a/ggml/src/ggml-cpu/simd-mappings.h b/ggml/src/ggml-cpu/simd-mappings.h
+--- a/ggml/src/ggml-cpu/simd-mappings.h
++++ b/ggml/src/ggml-cpu/simd-mappings.h
+@@ -128,6 +128,21 @@
+ extern float ggml_table_f32_ue4m3[1 << 8];
+ 
+ extern float ggml_table_f32_f8_e4m3[1 << 8];
++
++#ifdef GGML_CPU_DIRECT_E4M3
++// Align E4M3 fraction bits in a binary16 lane. Before scaling, a finite
++// lane represents exactly x / 256, including E4M3 subnormals and signed zero.
++static inline __m256 ggml_load_e4m3x8(const void * src) {
++    const __m128i bytes = _mm_loadl_epi64((const __m128i *) src);
++    const __m128i lanes = _mm_cvtepu8_epi16(bytes);
++    const __m128i mag = _mm_and_si128(lanes, _mm_set1_epi16(0x7f));
++    const __m128i sign = _mm_slli_epi16(lanes, 8);
++    const __m128i half = _mm_or_si128(_mm_slli_epi16(mag, 7), _mm_and_si128(sign, _mm_set1_epi16((short)0x8000)));
++    const __m128i nan = _mm_cmpeq_epi16(mag, _mm_set1_epi16(0x7f));
++    const __m128i bits = _mm_blendv_epi8(half, _mm_set1_epi16(0x7e00), nan);
++    return _mm256_mul_ps(_mm256_cvtph_ps(bits), _mm256_set1_ps(256.0f));
++}
++#endif
+ 
+ // Use lookup table for E8M0 on x86 (faster than bit manipulation)
+ #if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -777,10 +777,21 @@
+             ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f) {
+         return false;
+     }
++    if (k->ne[2] <= 0 || q->ne[2] % k->ne[2] != 0) {
++        return false;
++    }
++    const int64_t gqa_ratio = q->ne[2] / k->ne[2];
++    if (gqa_ratio <= 4) { // The GQA dispatch selects a different kernel tile.
++        return false;
++    }
+     if (sparse) {
+-        if (q->ne[1] != 1 || k->ne[2] <= 0 || q->ne[2] % k->ne[2] || q->ne[2]/k->ne[2] <= 4 ||
+-            !ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8)) { return false; }
+-    } else if (q->ne[2] != 24 || k->ne[2] != 4 || k->ne[1] < 8192) { return false; }
++        if (q->ne[1] != 1 || !ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8)) {
++            return false;
++        }
++    } else if (gqa_ratio > 8 || k->ne[1] < 4096) {
++        // Each dense KV head is expanded in registers for at most one GQA tile.
++        return false;
++    }
+     for (const ggml_tensor * t : {q, k, v, mask}) {
+         if (ggml_attn_mask_is_compact(t)) {
+             continue;
+diff --git a/ggml/src/ggml-cuda/paged-attn.cu b/ggml/src/ggml-cuda/paged-attn.cu
+--- a/ggml/src/ggml-cuda/paged-attn.cu
++++ b/ggml/src/ggml-cuda/paged-attn.cu
+@@ -77,11 +77,15 @@
+     bool mask_f32;
+ };
+ 
+-template<ggml_type TypeK, ggml_type TypeV>
++template<ggml_type TypeK, ggml_type TypeV, int Width = 0>
+ static __global__ __launch_bounds__(128, 2) void paged_attention(paged_attention_args args) {
+     ggml_cuda_pdl_lc();
+     ggml_cuda_pdl_sync();
+     constexpr int warps = 4;
++    constexpr int parts = Width ? Width/WARP_SIZE : 8;
++    const int dk = Width ? Width : args.d_qk;
++    const int dv = Width ? Width : args.d_v;
++    [[maybe_unused]] int previous_page = -1, page_id = 0;
+     const int lane = threadIdx.x % WARP_SIZE;
+     const int warp = threadIdx.x / WARP_SIZE;
+     const int query = blockIdx.x % args.queries;
+@@ -98,15 +102,15 @@
+         (sequence % args.mask_sequences) * args.mask_stride[2] +
+         (head % args.mask_heads) * args.mask_stride[1] + query * args.mask_stride[0] : nullptr;
+     const float slope = get_alibi_slope(args.max_bias, head, args.head_power, args.m0, args.m1);
+-    float q_values[8] = {};
+-    float accumulator[8] = {};
++    float q_values[parts] = {};
++    float accumulator[parts] = {};
+     float maximum = -INFINITY;
+     float mass = 0.0f;
+     bool invalid = length < 0 || length > logical_capacity;
+ #pragma unroll
+-    for (int part = 0; part < 8; ++part) {
++    for (int part = 0; part < parts; ++part) {
+         const int column = lane + part * WARP_SIZE;
+-        if (column < args.d_qk) { q_values[part] = reinterpret_cast<const float *>(q_row)[column]; }
++        if (column < dk) { q_values[part] = reinterpret_cast<const float *>(q_row)[column]; }
+     }
+     for (int64_t logical = warp; !invalid && logical < length; logical += warps) {
+         float mask_value = 0.0f;
+@@ -115,17 +119,29 @@
+                 __half2float(reinterpret_cast<const half *>(mask_row)[logical]);
+             if (mask_value == -INFINITY) { continue; }
+         }
+-        const auto page = fast_div_modulo(uint32_t(logical), args.page_divisor);
+-        const int block = args.table[int64_t(sequence) * args.logical_blocks + page.x];
+-        const int64_t physical = int64_t(block) * args.page_tokens + page.y;
++        int block;
++        int64_t physical;
++        if constexpr (Width != 0) {
++            const int page = uint32_t(logical) / 32;
++            if (page != previous_page) {
++                page_id = args.table[int64_t(sequence) * args.logical_blocks + page];
++                previous_page = page;
++            }
++            block = page_id;
++            physical = int64_t(block)*32 + (uint32_t(logical) % 32);
++        } else {
++            const auto page = fast_div_modulo(uint32_t(logical), args.page_divisor);
++            block = args.table[int64_t(sequence) * args.logical_blocks + page.x];
++            physical = int64_t(block)*args.page_tokens + page.y;
++        }
+         if (block < 0 || physical < 0 || physical >= args.physical_rows) { invalid = true; break; }
+         const char * k_row = k_base + physical * args.k_stride[0];
+         const char * v_row = v_base + physical * args.v_stride[0];
+         float dot = 0.0f;
+ #pragma unroll
+-        for (int part = 0; part < 8; ++part) {
++        for (int part = 0; part < parts; ++part) {
+             const int column = lane + part * WARP_SIZE;
+-            if (column < args.d_qk) { dot += q_values[part] * paged_component<TypeK>(k_row, column); }
++            if (column < dk) { dot += q_values[part] * paged_component<TypeK>(k_row, column); }
+         }
+         dot = warp_reduce_sum(dot);
+         float score = dot * args.scale;
+@@ -134,25 +150,34 @@
+         if (score == -INFINITY) { continue; }
+         if (!isfinite(score)) { invalid = true; break; }
+         const float next_maximum = fmaxf(maximum, score);
+-        const float previous_scale = mass == 0.0f ? 0.0f : expf(maximum - next_maximum);
+-        const float weight = expf(score - next_maximum);
++        float previous_scale, weight;
++        if constexpr (Width != 0) {
++            // The larger score has unit weight. Compute only the other
++            // exponential. On the first row maximum is -inf and the scale is zero.
++            const float factor = expf(-fabsf(score - maximum));
++            previous_scale = score > maximum ? factor : 1.0f;
++            weight = score > maximum ? 1.0f : factor;
++        } else {
++            previous_scale = mass == 0.0f ? 0.0f : expf(maximum - next_maximum);
++            weight = expf(score - next_maximum);
++        }
+         maximum = next_maximum;
+         mass = mass * previous_scale + weight;
+ #pragma unroll
+-        for (int part = 0; part < 8; ++part) {
++        for (int part = 0; part < parts; ++part) {
+             const int column = lane + part * WARP_SIZE;
+-            if (column < args.d_v) {
++            if (column < dv) {
+                 accumulator[part] = accumulator[part] * previous_scale + weight * paged_component<TypeV>(v_row, column);
+             }
+         }
+     }
+-    __shared__ float partial[warps][256];
++    __shared__ float partial[warps][Width ? Width : 256];
+     __shared__ float maxima[warps], masses[warps];
+     __shared__ int failures[warps];
+ #pragma unroll
+-    for (int part = 0; part < 8; ++part) {
++    for (int part = 0; part < parts; ++part) {
+         const int column = lane + part * WARP_SIZE;
+-        if (column < args.d_v) { partial[warp][column] = accumulator[part]; }
++        if (column < dv) { partial[warp][column] = accumulator[part]; }
+     }
+     if (lane == 0) { maxima[warp] = maximum; masses[warp] = mass; failures[warp] = invalid; }
+     __syncthreads();
+@@ -174,7 +199,7 @@
+     }
+     if (sink != -INFINITY) { normalizer += expf(sink - global_maximum); }
+     const int64_t output_row = (int64_t(sequence) * args.queries + query) * args.query_heads + head;
+-    for (int column = threadIdx.x; column < args.d_v; column += blockDim.x) {
++    for (int column = threadIdx.x; column < dv; column += blockDim.x) {
+         float value = 0.0f;
+ #pragma unroll
+         for (int i = 0; i < warps; ++i) { value += partial[i][column] * scales[i]; }
+@@ -186,6 +211,17 @@
+ static void paged_attention_launch_v(ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
+         const paged_attention_args & args, dim3 blocks) {
+     const ggml_cuda_kernel_launch_params launch{blocks, dim3(128), 0, ctx.stream()};
++    // Native cache pages have 32 rows. Specialize symmetric FP8 heads so
++    // the compiler can eliminate column bounds and keep one page ID per warp.
++    if constexpr (TypeK == GGML_TYPE_F8_E4M3) {
++        if (dst->src[2]->type == GGML_TYPE_F8_E4M3 && args.page_tokens == 32 && args.d_qk == args.d_v) {
++            switch (args.d_v) {
++                case 64:  ggml_cuda_kernel_launch(paged_attention<TypeK, GGML_TYPE_F8_E4M3,  64>, launch, args); return;
++                case 128: ggml_cuda_kernel_launch(paged_attention<TypeK, GGML_TYPE_F8_E4M3, 128>, launch, args); return;
++                case 256: ggml_cuda_kernel_launch(paged_attention<TypeK, GGML_TYPE_F8_E4M3, 256>, launch, args); return;
++            }
++        }
++    }
+     switch (dst->src[2]->type) {
+         case GGML_TYPE_F32: ggml_cuda_kernel_launch(paged_attention<TypeK, GGML_TYPE_F32>, launch, args); break;
+         case GGML_TYPE_F16: ggml_cuda_kernel_launch(paged_attention<TypeK, GGML_TYPE_F16>, launch, args); break;
+diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
+--- a/ggml/src/ggml-cuda/set-rows.cu
++++ b/ggml/src/ggml-cuda/set-rows.cu
+@@ -176,6 +176,28 @@
+     GGML_UNUSED(ne13);
+ }
+ 
++#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// K and V are scattered one row per token. Aligned rows can be converted
++// directly from float4 to four E4M3 bytes with two paired conversions.
++template<typename idx_t>
++static __global__ void k_set_rows_f8_e4m3_packed(
++        const float4 * src, const idx_t * indices, uint32_t * dst,
++        uint32_t width4, size_t src_stride4, size_t idx_stride, size_t dst_stride4) {
++    const uint32_t col4 = blockIdx.y * blockDim.x + threadIdx.x;
++    if (col4 >= width4) {
++        return;
++    }
++    const uint32_t row = blockIdx.x;
++    ggml_cuda_pdl_sync();
++    const int64_t dst_row = indices[row * idx_stride];
++    ggml_cuda_pdl_lc();
++    const float4 x = src[row * src_stride4 + col4];
++    const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(x.x, x.y), __NV_SATFINITE, __NV_E4M3);
++    const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(x.z, x.w), __NV_SATFINITE, __NV_E4M3);
++    dst[dst_row * dst_stride4 + col4] = lo | (hi << 16);
++}
++#endif
++
+ template<typename src_t, typename idx_t, typename dst_t>
+ static void set_rows_cuda(
+         const src_t * src0_d, const idx_t * src1_d, dst_t * dst_d,
+@@ -258,6 +280,22 @@
+             stream
+         );
+     } else if (dst->type == GGML_TYPE_F8_E4M3) {
++#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        constexpr int threads = 128;
++        if (ne02 == 1 && ne03 == 1 && ne00 >= 128 && ne00 <= 65535LL * threads * 4 &&
++            ne00 % 4 == 0 && ne01 > 0 && ne01 <= INT32_MAX && ne00 * ne01 >= 8192 &&
++            uintptr_t(src0_d) % alignof(float4) == 0 && nb01 % sizeof(float4) == 0 &&
++            uintptr_t(dst->data) % alignof(uint32_t) == 0 && nb1 % sizeof(uint32_t) == 0 &&
++            ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_ADA_LOVELACE) {
++            const uint32_t width4 = uint32_t(ne00 / 4);
++            const dim3 grid(uint32_t(ne01), (width4 + threads - 1) / threads);
++            const ggml_cuda_kernel_launch_params launch(grid, dim3(threads), 0, stream);
++            ggml_cuda_kernel_launch(k_set_rows_f8_e4m3_packed<idx_t>, launch,
++                (const float4 *) src0_d, src1_d, (uint32_t *) dst->data, width4,
++                nb01 / sizeof(float4), nb10 / sizeof(idx_t), nb1 / sizeof(uint32_t));
++            return;
++        }
++#endif
+         set_rows_cuda(
+             src0_d, src1_d, (ggml_fp8_e4m3_t *) dst->data,
+             ne00, ne01, ne02, ne03,
+diff --git a/tests/test-cuda-paged-attn.cpp b/tests/test-cuda-paged-attn.cpp
+--- a/tests/test-cuda-paged-attn.cpp
++++ b/tests/test-cuda-paged-attn.cpp
+@@ -145,6 +145,47 @@
+     }
+ }
+ 
++// Small real paged graphs, including non-contiguous physical pages and ragged lengths.
++static void symmetric_fp8_pages(ggml_backend_t backend, bool measure) {
++    for (int width : {64, 128, 256}) {
++        for (int queries : {1, 4}) {
++            paged_case options;
++            options.key_type = options.value_type = GGML_TYPE_F8_E4M3;
++            options.key_width = options.value_width = width;
++            options.queries = queries;
++            options.blocks = measure ? 48 : 3;
++            options.softcap = queries == 1 ? 0.f : 2.5f;
++            options.mask_type = queries == 1 ? GGML_TYPE_F16 : GGML_TYPE_F32;
++            paged_fixture fixture(backend, options);
++            fixture.check(backend, "symmetric FP8");
++            if (!measure) { continue; }
++            std::vector<float> result(ggml_nelements(fixture.output));
++            ggml_backend_tensor_get(fixture.output, result.data(), 0, ggml_nbytes(fixture.output));
++            uint64_t hash = 14695981039346656037ull;
++            const auto * bytes = reinterpret_cast<const uint8_t *>(result.data());
++            for (size_t i = 0; i < ggml_nbytes(fixture.output); ++i) { hash = (hash ^ bytes[i]) * 1099511628211ull; }
++            std::vector<double> samples;
++            for (int batch = 0; batch < 8; ++batch) {
++                auto start = std::chrono::steady_clock::now();
++                for (int i = 0; i < 12; ++i) {
++                    require(ggml_backend_graph_compute(backend, fixture.graph) == GGML_STATUS_SUCCESS, "FP8 page compute failed");
++                }
++                if (batch) { samples.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-start).count()/12); }
++            }
++            std::sort(samples.begin(), samples.end());
++            std::printf("FP8_PAGES width=%d queries=%d hash=%016llx median_us=%.2f\n", width, queries, (unsigned long long)hash, samples[3]);
++        }
++        paged_case invalid;
++        invalid.key_type = invalid.value_type = GGML_TYPE_F8_E4M3;
++        invalid.key_width = invalid.value_width = width;
++        invalid.invalid_page = true;
++        paged_fixture(backend, invalid).check(backend, "invalid FP8 page");
++        invalid.invalid_page = false;
++        invalid.all_masked = true;
++        paged_fixture(backend, invalid).check(backend, "fully masked FP8 page");
++    }
++}
++
+ int main(int argc, char ** argv) {
+     try {
+         host_metadata_contracts();
+@@ -153,7 +194,8 @@
+             return 0;
+         }
+         const bool sparse_only = std::string(argv[1]) == "--sparse-cache";
+-        require(sparse_only || std::string(argv[1]) == "--cuda", "use --host-only, --cuda or --sparse-cache");
++        const bool pages_only = std::string(argv[1]) == "--fp8-pages";
++        require(sparse_only || pages_only || std::string(argv[1]) == "--cuda", "use --host-only, --cuda, --fp8-pages or --sparse-cache");
+ #ifdef GGML_TEST_CUDA_BACKEND_PATH
+         require(ggml_backend_load(GGML_TEST_CUDA_BACKEND_PATH), "explicit CUDA backend unavailable");
+ #else
+@@ -178,6 +220,8 @@
+             sparse_cache_decode(backend.get(), GGML_TYPE_Q8_0);
+             return 0;
+         }
++        if (pages_only) { symmetric_fp8_pages(backend.get(), true); return 0; }
++        symmetric_fp8_pages(backend.get(), false);
+         cuda_capability_contracts(backend.get());
+         const auto before = submissions();
+         run_cases(backend.get());
+@@ -186,7 +230,7 @@
+         ggml_backend_cuda_memory_stats memory{};
+         require(get_stats(device, &memory) && memory.enabled && memory.managed_peak_bytes <= memory.limit_bytes,
+             "paged CUDA fixture exceeded its managed memory limit");
+-        std::printf("PAGED_CUDA submissions=%llu tracked_peak_bytes=%llu limit_bytes=%llu global_scratch_bytes=0 shared_bytes_per_block=4144 PASS\n",
++        std::printf("PAGED_CUDA submissions=%llu tracked_peak_bytes=%llu limit_bytes=%llu global_scratch_bytes=0 max_shared_bytes_per_block=4144 PASS\n",
+             (unsigned long long) (submissions() - before), (unsigned long long) memory.managed_peak_bytes,
+             (unsigned long long) memory.limit_bytes);
+         return 0;
+diff --git a/tests/test-fp8-kv.cpp b/tests/test-fp8-kv.cpp
+--- a/tests/test-fp8-kv.cpp
++++ b/tests/test-fp8-kv.cpp
+@@ -24,8 +24,9 @@
+ 
+ // Build the same strided K/V views used during grouped-query attention.
+ // Populate both banks through SET_ROWS and measure only repeated attention.
+-static measurement run(ggml_backend_t backend, ggml_type type, int length, int tokens, bool cuda, bool round_kv = false) {
+-    constexpr int d = 256, heads = 24, kv_heads = 4;
++static measurement run(ggml_backend_t backend, ggml_type type, int length, int tokens, bool cuda, bool round_kv = false,
++                       int heads = 24, int kv_heads = 4) {
++    constexpr int d = 256;
+     ggml_context_ptr ctx(ggml_init({64 * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(64, false), nullptr, true}));
+     auto * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, length);
+     auto * writes = ggml_new_graph_custom(ctx.get(), 64, false);
+@@ -87,6 +88,59 @@
+     return result;
+ }
+ 
++template<typename Index>
++static void check_cuda_scatter(ggml_backend_t backend, const float * values) {
++    constexpr int width = 384, rows = 23, src_stride = width + 4, dst_stride = width + 8;
++    ggml_context_ptr ctx(ggml_init({32 * ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false), nullptr, true}));
++    auto * inputs = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, src_stride, rows);
++    auto * src = ggml_view_2d(ctx.get(), inputs, width, rows, src_stride * sizeof(float), 0);
++    auto * ids = ggml_new_tensor_1d(ctx.get(), sizeof(Index) == 8 ? GGML_TYPE_I64 : GGML_TYPE_I32, rows);
++    auto * graph = ggml_new_graph_custom(ctx.get(), 32, false);
++    ggml_tensor * storage[2];
++    for (size_t offset = 0; offset < 2; ++offset) {
++        storage[offset] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F8_E4M3, dst_stride, rows + 1);
++        auto * view = ggml_view_2d(ctx.get(), storage[offset], width, rows, dst_stride, offset);
++        ggml_build_forward_expand(graph, ggml_set_rows(ctx.get(), view, src, ids));
++    }
++    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
++    check(bool(buffer), "CUDA scatter allocation");
++    std::vector<float> cases{0.0f, -0.0f, INFINITY, -INFINITY, NAN, -NAN};
++    for (int mag = 0; mag < 126; ++mag) {
++        const float mid = (values[mag] + values[mag + 1]) * 0.5f;
++        for (float x : {values[mag], std::nextafter(mid, 0.f), mid, std::nextafter(mid, INFINITY)}) {
++            cases.push_back(x);
++            cases.push_back(-x);
++        }
++    }
++    Index indices[rows];
++    std::vector<float> input(src_stride * rows);
++    for (int r = 0; r < rows; ++r) indices[r] = rows - 1 - r;
++    for (size_t i = 0; i < input.size(); ++i) input[i] = cases[i % cases.size()];
++    ggml_backend_tensor_set(inputs, input.data(), 0, input.size() * sizeof(float));
++    ggml_backend_tensor_set(ids, indices, 0, sizeof(indices));
++    constexpr uint8_t guard = 0x5a;
++    for (auto * t : storage) ggml_backend_tensor_memset(t, guard, 0, ggml_nbytes(t));
++    check(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "CUDA FP8 scatter");
++    std::vector<uint8_t> result[2];
++    for (size_t offset = 0; offset < 2; ++offset) {
++        result[offset].resize(ggml_nbytes(storage[offset]));
++        ggml_backend_tensor_get(storage[offset], result[offset].data(), 0, result[offset].size());
++        for (size_t i = 0; i < result[offset].size(); ++i) {
++            const size_t row = i / dst_stride, col = i % dst_stride;
++            if (row >= rows || col < offset || col - offset >= width) {
++                check(result[offset][i] == guard, "CUDA FP8 scatter row guard");
++                continue;
++            }
++            const float x = input[indices[row] * src_stride + col - offset];
++            uint8_t expected;
++            ggml_get_type_traits(GGML_TYPE_F8_E4M3)->from_float_ref(&x, &expected, 1);
++            const uint8_t got = result[offset][i];
++            check(std::isnan(x) ? (got & 127) == 127 : got == expected, "CUDA FP8 scatter rounding");
++            check(got == result[0][i - offset], "aligned vs unaligned CUDA FP8 scatter");
++        }
++    }
++}
++
+ int main(int argc, char ** argv) {
+     try {
+         uint8_t codes[256]; float values[256];
+@@ -142,15 +196,21 @@
+             check(std::isfinite(nrmse) && nrmse < 0.07, "FP8 attention accuracy");
+         }
+         if (cuda) {
+-            // Strided, six-to-one GQA at the long-decode dispatch boundary.
+-            // Give both runs exactly the same representable K and V values.
+-            auto widened = run(backend.get(), GGML_TYPE_F16, 8192, 3, true, true);
+-            auto packed = run(backend.get(), GGML_TYPE_F8_E4M3, 8192, 3, true);
+-            check(widened.output.size() == packed.output.size(), "long E4M3 output shape");
+-            for (size_t i = 0; i < packed.output.size(); ++i) {
+-                check(std::isfinite(packed.output[i]) &&
+-                      std::abs(widened.output[i] - packed.output[i]) < 0.0001f, "long E4M3 tile decode");
+-            }
++            check_cuda_scatter<int32_t>(backend.get(), values);
++            check_cuda_scatter<int64_t>(backend.get(), values);
++            // Compare strided six-to-one and eight-to-one GQA with the same
++            // exactly representable K/V values on both sides.
++            auto check_decode = [&](int rows, int tokens, int heads, int kv_heads) {
++                auto widened = run(backend.get(), GGML_TYPE_F16, rows, tokens, true, true, heads, kv_heads);
++                auto packed = run(backend.get(), GGML_TYPE_F8_E4M3, rows, tokens, true, false, heads, kv_heads);
++                check(widened.output.size() == packed.output.size(), "E4M3 output shape");
++                for (size_t i = 0; i < packed.output.size(); ++i) {
++                    check(std::isfinite(packed.output[i]) &&
++                          std::abs(widened.output[i] - packed.output[i]) < 0.0001f, "E4M3 tile decode");
++                }
++            };
++            check_decode(8192, 3, 24, 4);
++            check_decode(4096, 8, 16, 2);
+         }
+         return 0;
+     } catch (const std::exception & err) { std::fprintf(stderr, "%s\n", err.what()); return 1; }
+diff --git a/tests/test-paged-attn.cpp b/tests/test-paged-attn.cpp
+--- a/tests/test-paged-attn.cpp
++++ b/tests/test-paged-attn.cpp
+@@ -263,6 +263,40 @@
+ }
+ 
+ #ifndef GGML_TEST_PAGED_NO_MAIN
++static void check_cpu_e4m3_rows(ggml_backend_t backend) {
++    paged_case options;
++    options.key_width = 97;
++    options.value_width = 103;
++    options.key_type = options.value_type = GGML_TYPE_F8_E4M3;
++    paged_fixture packed(backend, options);
++    options.key_type = options.value_type = GGML_TYPE_F32;
++    paged_fixture expanded(backend, options);
++
++    auto fill = [](ggml_tensor * bytes, ggml_tensor * floats) {
++        std::vector<uint8_t> codes(ggml_nelements(bytes));
++        for (size_t i = 0; i < codes.size(); ++i) {
++            // Exercise all finite encodings, including both zeros and the scalar tail.
++            codes[i] = (i & 127) == 127 ? 0 : uint8_t(i);
++        }
++        std::vector<float> decoded(codes.size());
++        ggml_get_type_traits(GGML_TYPE_F8_E4M3)->to_float(codes.data(), decoded.data(), codes.size());
++        ggml_backend_tensor_set(bytes, codes.data(), 0, codes.size());
++        ggml_backend_tensor_set(floats, decoded.data(), 0, decoded.size() * sizeof(float));
++    };
++    fill(packed.key_storage, expanded.key_storage);
++    fill(packed.value_storage, expanded.value_storage);
++    auto compute = [backend](paged_fixture & fixture) {
++        require(ggml_backend_graph_compute(backend, fixture.graph) == GGML_STATUS_SUCCESS, "E4M3 row comparison failed");
++        std::vector<float> output(ggml_nelements(fixture.output));
++        ggml_backend_tensor_get(fixture.output, output.data(), 0, output.size() * sizeof(float));
++        return output;
++    };
++    const auto expected = compute(expanded);
++    const auto actual = compute(packed);
++    require(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0,
++            "CPU E4M3 paged attention differs from explicitly expanded rows");
++}
++
+ int main() {
+     try {
+         require(ggml_backend_load(GGML_TEST_CPU_BACKEND_PATH), "explicit CPU backend unavailable");
+@@ -273,6 +307,7 @@
+                 ggml_backend_dev_backend_reg(device), "ggml_backend_set_n_threads"));
+         if (set_threads) { set_threads(backend.get(), 2); }
+         run_cases(backend.get());
++        check_cpu_e4m3_rows(backend.get());
+         return 0;
+     } catch (const std::exception & error) {
+         std::fprintf(stderr, "FAIL paged attention: %s\n", error.what()); return 1;
