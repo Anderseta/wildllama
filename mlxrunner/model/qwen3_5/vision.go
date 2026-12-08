@@ -475,7 +475,7 @@ func (m *Model) scatterMedia(h *mlx.Array, b *batch.Batch, delta int) *mlx.Array
 			continue
 		}
 		feat := item.Features.Slice(mlx.Slice(qLo-start, qHi-start), mlx.Slice())
-		feat = mlx.Reshape(feat.AsType(h.DType()), 1, int32(qHi-qLo), m.HiddenSize)
+		feat = mlx.Reshape(feat.AsType(h.DType()), 1, int32(qHi-qLo), m.Config.HiddenSize)
 		h = h.SliceUpdate(feat, mlx.Slice(item.Seq, item.Seq+1), mlx.Slice(qLo-base, qHi-base), mlx.Slice())
 	}
 	return h

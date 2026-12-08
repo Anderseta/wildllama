@@ -130,8 +130,8 @@ func newAssistantModel(root *model.Root, target model.Model) (model.DraftModel, 
 	if !ok {
 		return nil, fmt.Errorf("gemma4 assistant requires gemma4 target, got %T", target)
 	}
-	if cfg.BackboneHiddenSize != 0 && cfg.BackboneHiddenSize != targetGemma.HiddenSize {
-		return nil, fmt.Errorf("assistant backbone hidden size %d does not match target hidden size %d", cfg.BackboneHiddenSize, targetGemma.HiddenSize)
+	if cfg.BackboneHiddenSize != 0 && cfg.BackboneHiddenSize != targetGemma.TextConfig.HiddenSize {
+		return nil, fmt.Errorf("assistant backbone hidden size %d does not match target hidden size %d", cfg.BackboneHiddenSize, targetGemma.TextConfig.HiddenSize)
 	}
 	if cfg.TextConfig.VocabSize != targetGemma.VocabSize {
 		return nil, fmt.Errorf("assistant vocab size %d does not match target vocab size %d", cfg.TextConfig.VocabSize, targetGemma.VocabSize)

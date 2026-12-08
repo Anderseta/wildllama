@@ -863,6 +863,9 @@ func (m *Model) NewCaches() []cache.Cache {
 // MaxContextLength returns the maximum context length
 func (m *Model) MaxContextLength() int { return int(m.MaxPositionEmbeddings) }
 
+// HiddenSize reports the model's hidden width for pipeline chunk sizing.
+func (m *Model) HiddenSize() int { return int(m.Config.HiddenSize) }
+
 // VocabSize returns the vocabulary size
 func (m *Model) VocabSize() int32 { return m.Config.VocabSize }
 

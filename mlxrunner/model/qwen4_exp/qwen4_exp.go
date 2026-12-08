@@ -117,7 +117,7 @@ func (m *Model) newEngramCache() *engramCache {
 	return newEngramCache(
 		int(m.NGramSize-1),
 		int((m.PLEConvKernelSize-1)*m.NGramSize),
-		int(m.HCCount*m.HiddenSize),
+		int(m.HCCount*m.Config.HiddenSize),
 		m.EOSTokenID,
 	)
 }
@@ -193,6 +193,9 @@ func (m *Model) EncodeMedia(item *model.PreparedItem, data *mlx.Array) *mlx.Arra
 func (m *Model) MaxContextLength() int {
 	return int(m.MaxPositionEmbeddings)
 }
+
+// HiddenSize reports the model's hidden width for pipeline chunk sizing.
+func (m *Model) HiddenSize() int { return int(m.Config.HiddenSize) }
 
 // mtpDraft views the checkpoint's inline predictor through DraftModel.
 type mtpDraft Model

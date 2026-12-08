@@ -617,7 +617,7 @@ func (m *Model) NewCaches() []cache.Cache {
 func (m *Model) EmbeddingDim() int { return int(m.Cfg.TextConfig.EmbeddingDim) }
 
 // HiddenSize reports the text stack's hidden width for allocation estimates.
-func (m *Model) HiddenSize() int32 { return m.Cfg.TextConfig.HiddenSize }
+func (m *Model) HiddenSize() int { return int(m.Cfg.TextConfig.HiddenSize) }
 
 // MediaTokenStrings returns the special-token spellings the runner expands
 // in user content when media is present.

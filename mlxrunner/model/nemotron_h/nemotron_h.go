@@ -1702,6 +1702,9 @@ func (m *Model) MaxContextLength() int {
 	return int(m.MaxPositionEmbeddings)
 }
 
+// HiddenSize reports the model's hidden width for pipeline chunk sizing.
+func (m *Model) HiddenSize() int { return int(m.Config.HiddenSize) }
+
 func (m *Model) NewCaches() []cache.Cache {
 	caches := make([]cache.Cache, len(m.Layers))
 	for i, layer := range m.Layers {

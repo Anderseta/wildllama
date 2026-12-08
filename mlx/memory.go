@@ -58,6 +58,19 @@ func CacheMemory() int {
 	return int(cache)
 }
 
+func MemoryLimit() (int, error) {
+	var limit C.size_t
+	err := mlxError(C.mlx_get_memory_limit(&limit))
+	return int(limit), err
+}
+
+// SetCacheLimit caps the allocator's unused buffers and returns the previous limit.
+func SetCacheLimit(limit int) (int, error) {
+	var previous C.size_t
+	err := mlxError(C.mlx_set_cache_limit(&previous, C.size_t(limit)))
+	return int(previous), err
+}
+
 func PeakMemory() int {
 	var peak C.size_t
 	mlxCheck(C.mlx_get_peak_memory(&peak))

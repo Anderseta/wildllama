@@ -94,6 +94,9 @@ type Model struct {
 	sample mlx.CompileFunc
 }
 
+// HiddenSize is the flow-LM width, exposed for prefill chunk sizing.
+func (m *Model) HiddenSize() int { return m.cfg.FlowLM.DModel }
+
 // Voice is a speaker prompt already run through the flow LM: per-layer keys
 // and values [1, heads, frames, head_dim].
 type Voice struct {

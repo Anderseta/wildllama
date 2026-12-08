@@ -29,6 +29,10 @@ type Model interface {
 
 	Tokenizer() *tokenizer.Tokenizer
 	MaxContextLength() int
+
+	// HiddenSize reports the model's hidden width, used to size pipeline
+	// work such as the prefill chunk.
+	HiddenSize() int
 }
 
 // DraftModel is an auxiliary model alongside a target that proposes speculative
