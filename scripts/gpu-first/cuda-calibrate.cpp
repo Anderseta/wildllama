@@ -32,6 +32,7 @@ static void require(bool value, const char * text) { if (!value) { throw std::ru
 
 struct options {
     std::string backend, fingerprint, output, type = "q8_0";
+    std::string weights_gguf, tensor;
     int64_t k = 2048, m = 2048, n = 1;
     uint32_t pairs = 5, time_ms = 1500;
     size_t max_mib = 64, scratch_mib = 8, device = 0;
@@ -78,7 +79,8 @@ static options parse(int argc, char ** argv) {
             std::puts("Explicit synthetic CUDA calibration (no model loaded).\n"
                 "Required: --backend <absolute ggml-cuda.dll/.so> --fingerprint <64 lowercase hex> --output <absolute NEW cache file>\n"
                 "Optional: --type q8_0 --k 2048 --m 2048 --n 1 --pairs 5 --time-ms 1500 --max-mib 64 --scratch-mib 8 --device 0 --no-warmup\n"
-                "Three finite deterministic fixtures; bitwise equality and >=5% improvement in every timed pair.\n"
+                "Optional: --weights-gguf <absolute local GGUF> --tensor <name> uses one matching matrix verbatim.\n"
+                "Three finite deterministic activation fixtures; bitwise equality and >=5% improvement in every timed pair.\n"
                 "--no-warmup reports fallback before loading CUDA. Ctrl+C cancels between launches.\n"
                 "--max-mib bounds owned fixture/host/scratch bytes, excluding driver/library/context overhead.\n"
                 "Time limits stop new work; cleanup cannot preempt an already submitted CUDA kernel.\n"
@@ -93,6 +95,8 @@ static options parse(int argc, char ** argv) {
         else if (arg == "--fingerprint") { o.fingerprint = value; }
         else if (arg == "--output") { o.output = value; }
         else if (arg == "--type") { o.type = value; }
+        else if (arg == "--weights-gguf") { o.weights_gguf = value; }
+        else if (arg == "--tensor") { o.tensor = value; }
         else if (arg == "--k") { o.k = int64_t(number(value)); }
         else if (arg == "--m") { o.m = int64_t(number(value)); }
         else if (arg == "--n") { o.n = int64_t(number(value)); }
@@ -105,6 +109,8 @@ static options parse(int argc, char ** argv) {
     }
     require(!o.backend.empty() && fs::u8path(o.backend).is_absolute(), "backend must be an absolute path");
     require(!o.output.empty() && fs::u8path(o.output).is_absolute(), "output must be an absolute path");
+    require(o.weights_gguf.empty() == o.tensor.empty(), "provide --weights-gguf and --tensor together");
+    require(o.weights_gguf.empty() || fs::u8path(o.weights_gguf).is_absolute(), "weights must use an absolute path");
     require(tuning::fingerprint_valid(o.fingerprint), "fingerprint must be 64 lowercase hexadecimal characters");
     require(tuning::supported_shape(o.k, o.m, o.n),
         "unsupported shape: k multiple256, m multiple128, dimensions<=16384 or exactly17408, n1..8 or 16..512");
@@ -119,6 +125,30 @@ static ggml_type quant_type(const std::string & name) {
         if (name == ggml_type_name(type)) { return type; }
     }
     throw std::runtime_error("unsupported quantization type");
+}
+
+static std::ifstream open_weight_tensor(const options & o, ggml_type type, size_t bytes) {
+    ggml_context * tensor_context = nullptr;
+    gguf_context_ptr metadata(gguf_init_from_file(o.weights_gguf.c_str(), {true, &tensor_context}));
+    ggml_context_ptr tensors(tensor_context);
+    require(metadata && tensors, "could not read GGUF metadata");
+    const auto index = gguf_find_tensor(metadata.get(), o.tensor.c_str());
+    const auto * tensor = ggml_get_tensor(tensors.get(), o.tensor.c_str());
+    require(index >= 0 && tensor && ggml_n_dims(tensor) == 2 && tensor->type == type &&
+        tensor->ne[0] == o.k && tensor->ne[1] == o.m && gguf_get_tensor_size(metadata.get(), index) == bytes,
+        "GGUF tensor does not match the requested dense shape and type");
+    const uintmax_t data_offset = gguf_get_data_offset(metadata.get());
+    const uintmax_t tensor_offset = gguf_get_tensor_offset(metadata.get(), index);
+    const auto path = fs::u8path(o.weights_gguf);
+    const auto file_size = fs::file_size(path);
+    require(data_offset <= file_size && tensor_offset <= file_size - data_offset &&
+        bytes <= file_size - data_offset - tensor_offset &&
+        data_offset + tensor_offset <= uintmax_t(std::numeric_limits<std::streamoff>::max()),
+        "GGUF tensor is outside the readable file");
+    std::ifstream file(path, std::ios::binary);
+    file.seekg(std::streamoff(data_offset + tensor_offset));
+    require(bool(file), "could not seek to GGUF tensor data");
+    return file;
 }
 
 // Write a private temporary file exclusively, flush it, then publish by hard
@@ -181,13 +211,19 @@ int main(int argc, char ** argv) {
         require(!fs::exists(fs::u8path(o.output)), "output already exists; choose a new cache filename");
         require(fs::is_directory(fs::u8path(o.output).parent_path()), "cache parent directory must exist");
         const size_t max_bytes = o.max_mib * 1024 * 1024, scratch_bytes = o.scratch_mib * 1024 * 1024;
-        const size_t weight_floats = size_t(o.k) * size_t(o.m), input_floats = size_t(o.k) * size_t(o.n);
-        const size_t importance_floats = type == GGML_TYPE_IQ3_S ? size_t(o.k) : 0;
-        const size_t quant_bytes = ggml_row_size(type, o.k) * size_t(o.m);
-        const size_t fixture_gpu = quant_bytes + (input_floats + size_t(o.m) * size_t(o.n)) * sizeof(float) + 1024;
-        const size_t owned_bytes = (weight_floats + importance_floats) * sizeof(float) + quant_bytes +
+        const size_t width = size_t(o.k), rows = size_t(o.m), input_floats = width * size_t(o.n);
+        const bool use_gguf = !o.weights_gguf.empty();
+        const size_t importance_floats = !use_gguf && type == GGML_TYPE_IQ3_S ? width : 0;
+        constexpr size_t pattern_period = 104729;
+        const size_t pattern_size = use_gguf ? 0 : std::min(pattern_period, width * rows);
+        const size_t staging_rows = std::min(rows, size_t(1024 * 1024) / (width * sizeof(float)));
+        const size_t quant_row = ggml_row_size(type, o.k);
+        const size_t fixture_gpu = quant_row * rows + (input_floats + rows * size_t(o.n)) * sizeof(float) + 1024;
+        const size_t staging_floats = use_gguf ? 0 : staging_rows * width;
+        const size_t owned_bytes = (staging_floats + pattern_size + importance_floats) * sizeof(float) +
+            staging_rows * quant_row +
             input_floats * sizeof(float) + fixture_gpu + scratch_bytes;
-        require(owned_bytes <= max_bytes, "fixture exceeds --max-mib (host + device fixture + scratch)");
+        if (owned_bytes > max_bytes) { report(GGML_CUDA_TUNING_BUDGET, {}, o.n); return 0; }
         std::signal(SIGINT, interrupt);
         std::signal(SIGTERM, interrupt);
         // No registry autodetection or fallback to another backend/vendor.
@@ -216,29 +252,58 @@ int main(int argc, char ** argv) {
         require(buffer != nullptr, "fixture allocation denied");
         ggml_backend_buffer_clear(buffer.get(), 0);
         ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        std::vector<float> floats(weight_floats), activations(input_floats);
+        std::vector<float> pattern(pattern_size), floats(staging_floats), activations(input_floats);
         std::vector<float> importance(importance_floats, 1.0f);
-        std::vector<uint8_t> quantized(quant_bytes);
+        std::vector<uint8_t> quantized(staging_rows * quant_row);
         tuning::entry selected;
         selected.shape = {int(type), o.k, o.m, o.n};
         selected.minimum_speedup = std::numeric_limits<double>::infinity();
         ggml_cuda_tuning_result result{};
         const auto start = std::chrono::steady_clock::now();
+        const auto expired = [&] { return std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(o.time_ms); };
+        if (use_gguf) {
+            auto file = open_weight_tensor(o, type, rows * quant_row);
+            for (size_t row = 0; row < rows; row += staging_rows) {
+                if (interrupted || expired()) {
+                    report(interrupted ? GGML_CUDA_TUNING_CANCELLED : GGML_CUDA_TUNING_BUDGET, result, o.n);
+                    return 0;
+                }
+                const size_t bytes = std::min(staging_rows, rows - row) * quant_row;
+                require(bool(file.read(reinterpret_cast<char *>(quantized.data()), std::streamsize(bytes))),
+                        "incomplete GGUF tensor read");
+                ggml_backend_tensor_set(weights, quantized.data(), row * quant_row, bytes);
+            }
+        }
         for (unsigned fixture = 0; fixture < 3; ++fixture) {
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-            if (elapsed >= o.time_ms || interrupted) {
+            if (interrupted || expired()) {
                 report(interrupted ? GGML_CUDA_TUNING_CANCELLED : GGML_CUDA_TUNING_BUDGET, result, o.n);
                 return 0;
             }
-            for (size_t i = 0; i < floats.size(); ++i) { floats[i] = std::sin(float(i % 104729) * 0.017f + float(fixture) * 0.41f) * (fixture + 1); }
+            for (size_t i = 0; i < pattern.size(); ++i) { pattern[i] = std::sin(float(i) * 0.017f + float(fixture) * 0.41f) * (fixture + 1); }
             for (size_t i = 0; i < activations.size(); ++i) { activations[i] = std::cos(float(i) * 0.013f + float(fixture) * 0.37f) / (fixture + 1); }
-            require(ggml_quantize_chunk(type, floats.data(), quantized.data(), 0, o.m, o.k,
-                importance.empty() ? nullptr : importance.data()) == quant_bytes,
-                "weight quantization failed");
-            if (interrupted || std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(o.time_ms)) {
-                report(interrupted ? GGML_CUDA_TUNING_CANCELLED : GGML_CUDA_TUNING_BUDGET, result, o.n); return 0;
+            // Generate the same flattened pattern with bounded whole-row staging.
+            for (size_t row = 0; !use_gguf && row < rows; row += staging_rows) {
+                const size_t nrows = std::min(staging_rows, rows - row);
+                const size_t count = nrows * width;
+                for (size_t written = 0; written < count;) {
+                    const size_t offset = (row * width + written) % pattern_size;
+                    const size_t part = std::min(pattern_size - offset, count - written);
+                    std::copy_n(pattern.data() + offset, part, floats.data() + written);
+                    written += part;
+                }
+                if (interrupted || expired()) {
+                    report(interrupted ? GGML_CUDA_TUNING_CANCELLED : GGML_CUDA_TUNING_BUDGET, result, o.n);
+                    return 0;
+                }
+                const size_t bytes = nrows * quant_row;
+                require(ggml_quantize_chunk(type, floats.data(), quantized.data(), 0, nrows, o.k,
+                    importance.empty() ? nullptr : importance.data()) == bytes, "weight quantization failed");
+                ggml_backend_tensor_set(weights, quantized.data(), row * quant_row, bytes);
             }
-            ggml_backend_tensor_set(weights, quantized.data(), 0, quant_bytes);
+            if (interrupted || expired()) {
+                report(interrupted ? GGML_CUDA_TUNING_CANCELLED : GGML_CUDA_TUNING_BUDGET, result, o.n);
+                return 0;
+            }
             ggml_backend_tensor_set(input, activations.data(), 0, activations.size() * sizeof(float));
             const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
             if (used >= o.time_ms) { report(GGML_CUDA_TUNING_BUDGET, result, o.n); return 0; }
@@ -253,7 +318,7 @@ int main(int argc, char ** argv) {
             selected.pairs = result.pairs;
             selected.minimum_speedup = std::min(selected.minimum_speedup, result.minimum_speedup);
             selected.workspace_bytes = std::max(selected.workspace_bytes, result.workspace_bytes);
-            std::fprintf(stderr, "validated synthetic fixture %u/3 (finite, bitwise, repeatable)\n", fixture + 1);
+            std::fprintf(stderr, "validated fixture %u/3 (finite, bitwise, repeatable)\n", fixture + 1);
         }
         tuning::policy policy;
         policy.entries[0] = selected; policy.count = 1;

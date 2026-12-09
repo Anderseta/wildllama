@@ -103,8 +103,15 @@ cancellation between launches. Time limits prevent submission of more work;
 safe cleanup drains work already submitted, so they cannot preempt a running
 kernel.
 
+To calibrate with an installed model's actual quantized weights, add
+`--weights-gguf <absolute local GGUF path> --tensor <tensor name>`. Match
+`--type`, `--k` and `--m` to the dense matrix. The tool reads GGUF metadata and
+uploads only the selected tensor in bounded row ranges, then compares the
+kernels with three distinct deterministic activation fixtures. This mode
+skips requantization and rejects three-dimensional expert banks.
+
 `--max-mib` bounds owned host/device fixture and scratch bytes, excluding
-driver/library/context overhead. `--scratch-mib` bounds a fixed quota-accounted
+driver/library/context overhead and optional GGUF metadata. `--scratch-mib` bounds a fixed quota-accounted
 GPU arena plus host output copies. The API does not retain calibration storage
 in the inference context. No unified-memory or SSD substitute is introduced.
 

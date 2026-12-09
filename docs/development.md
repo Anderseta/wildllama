@@ -65,6 +65,12 @@ cmake -B build . -DOLLAMA_LLAMA_BACKENDS=cuda_v12 -DGGML_CUDA_FA=OFF
 
 ### CUDA host waits
 
+Small contiguous FP32 expert products can use indexed matvec when floating
+matmul cannot tile their shape. Expert IDs stay on the GPU and are read again
+on CUDA graph replay. Set `GGML_CUDA_MOE_F32_VEC=0` for an A/B control with the
+synchronized fallback. With `GGML_CUDA_GRAPH_DEBUG=1`, the CUDA backend reports
+the type, token count and expert count when a synchronized product prevents capture.
+
 Start a runner with `WILDLLAMA_CUDA_SYNC_TRACE=1` to print counts and wall time
 for ordinary and large-batch host waits when its CUDA backends shut down. The
 trace measures the scheduler's CUDA stream fences and includes no prompt data.

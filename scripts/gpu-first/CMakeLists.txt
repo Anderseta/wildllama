@@ -450,6 +450,17 @@ add_test(NAME cuda-graph-reuse COMMAND test-cuda-graph-reuse)
 add_test(NAME cuda-graph-reuse-disabled COMMAND test-cuda-graph-reuse --no-graphs)
 set_tests_properties(cuda-graph-reuse cuda-graph-reuse-disabled PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
+add_executable(test-cuda-moe-f32-graph "${CMAKE_CURRENT_LIST_DIR}/tests/test-cuda-moe-f32-graph.cpp")
+target_compile_features(test-cuda-moe-f32-graph PRIVATE cxx_std_17)
+target_include_directories(test-cuda-moe-f32-graph PRIVATE "${WILDLLAMA_NATIVE}/ggml/src")
+target_link_libraries(test-cuda-moe-f32-graph PRIVATE ggml)
+if(TARGET ggml-cuda)
+    add_dependencies(test-cuda-moe-f32-graph ggml-cuda)
+endif()
+add_test(NAME cuda-moe-f32-graph COMMAND test-cuda-moe-f32-graph)
+add_test(NAME cuda-moe-f32-fallback COMMAND test-cuda-moe-f32-graph --fallback)
+set_tests_properties(cuda-moe-f32-graph cuda-moe-f32-fallback PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
 # These policy checks are backend-independent and allocate no device storage.
 foreach(portable_policy IN ITEMS test-execution-plan test-prefill-batch-contract)
     add_executable(${portable_policy} "${WILDLLAMA_NATIVE}/tests/${portable_policy}.cpp")

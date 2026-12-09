@@ -1,0 +1,108 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index cf01d2e0c..620138c77 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2883,6 +2883,28 @@ static const ggml_backend_cuda_tuning_api ggml_cuda_resident_tuning_api {
+     1, ggml_cuda_tuning_configure, ggml_cuda_tuning_get_stats, ggml_cuda_tuning_calibrate,
+ };
+ 
++// Use indexed FP32 matvec when floating matmul cannot tile this shape.
++// Dispatch and the capture check must make the same decision.
++static bool ggml_cuda_mul_mat_id_use_f32_vec(const ggml_tensor * dst, int cc, int warp_size) {
++#if defined(GGML_CUDA_FORCE_CUBLAS)
++    GGML_UNUSED(dst);
++    GGML_UNUSED(cc);
++    GGML_UNUSED(warp_size);
++    return false;
++#else
++    static const bool enabled = [] {
++        const char * setting = std::getenv("GGML_CUDA_MOE_F32_VEC");
++        return !setting || std::strcmp(setting, "0") != 0;
++    }();
++    const ggml_tensor * weights = dst->src[0];
++    return enabled && GGML_CUDA_CC_IS_NVIDIA(cc) && weights->type == GGML_TYPE_F32 &&
++        dst->ne[2] > 0 && dst->ne[2] <= MMVF_MAX_BATCH_SIZE &&
++        ggml_is_contiguous(weights) && ggml_is_contiguous(dst->src[1]) &&
++        ggml_is_contiguous(dst->src[2]) && ggml_is_contiguous(dst) &&
++        ggml_cuda_should_use_mmvf(weights, cc, warp_size, dst->ne[2]);
++#endif
++}
++
+ // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+ // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+@@ -2915,7 +2937,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+         return false;
+     }
+ 
+-    return true;
++    return !ggml_cuda_mul_mat_id_use_f32_vec(dst, cc, warp_size);
+ }
+ 
+ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -2962,6 +2984,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
+             return;
+         }
++        if (ggml_cuda_mul_mat_id_use_f32_vec(dst, cc, warp_size)) {
++            ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
++            return;
++        }
+     }
+ 
+     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
+@@ -3901,7 +3927,8 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
+                 use_cuda_graph = false;
+                 if (ggml_cuda_graph_debug_enabled()) {
+-                    GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
++                    GGML_LOG_DEBUG("%s: CUDA graph disabled by synchronized MUL_MAT_ID: %s, %d tokens, %d experts\n",
++                            __func__, ggml_type_name(node->src[0]->type), int(node->ne[2]), int(node->src[0]->ne[2]));
+                 }
+             }
+         }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e0b1954d9..a98cd8669 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -789,7 +789,6 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
+         }
+ 
+-        bool device_mismatch = false;
+         for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+             if (node.op != probe.op) {
+                 continue;
+@@ -805,24 +804,17 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
+ 
+             if (device_fused != device_layer) {
+-                LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
+-                        "is assigned to device %s (usually due to missing support)\n",
+-                        func, node.il,
+-                        device_layer ? ggml_backend_dev_name(device_layer) : "none",
+-                        probe.name,
+-                        device_fused ? ggml_backend_dev_name(device_fused) : "none");
+-                device_mismatch = true;
+-                break;
++                enabled = false;
++                LLAMA_LOG_WARN("%s: auto disabled %s at layer %d: operation assigned to %s, layer assigned to %s\n",
++                        func, probe.name, node.il,
++                        device_fused ? ggml_backend_dev_name(device_fused) : "none",
++                        device_layer ? ggml_backend_dev_name(device_layer) : "none");
++                return;
+             }
+         }
+ 
+-        if (device_mismatch) {
+-            enabled = false;
+-            LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
+-        } else {
+-            enabled = true;
+-            LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
+-        }
++        enabled = true;
++        LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
+     };
+ 
+     if (cparams.auto_fa) {
