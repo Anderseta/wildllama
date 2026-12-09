@@ -1,0 +1,98 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index 96e7649f1..550fc09d3 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1416,6 +1416,11 @@ common_init_result::common_init_result(common_params & params, bool model_only,
+     }
+ 
+     llama_context * lctx = llama_init_from_model(model, cparams);
++    if (lctx == nullptr && cparams.n_ubatch > params.n_ubatch) {
++        COM_WRN("retrying context creation at configured microbatch %u\n", params.n_ubatch);
++        cparams.n_ubatch = params.n_ubatch;
++        lctx = llama_init_from_model(model, cparams);
++    }
+     if (lctx == NULL) {
+         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
+         return;
+diff --git a/common/fit.cpp b/common/fit.cpp
+index c22fb6c41..66f2a8305 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -358,6 +358,59 @@ static void common_params_fit_impl(
+         }
+     }
+ 
++    const auto try_wider_resident_prefill = [&](const dmds_t & baseline) {
++#if defined(_WIN32) && defined(_MSC_VER)
++        constexpr size_t max_extra_workspace = 128u << 20;
++        const char * enabled = std::getenv("WILDLLAMA_MOE_PREFILL_AUTO");
++        const char * mode = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
++        const char * legacy = std::getenv("WILDLLAMA_MOE_RESIDENT_WEIGHTS");
++        const bool resident = mode && *mode ? std::strcmp(mode, "resident") == 0 :
++                legacy && std::strcmp(legacy, "1") == 0;
++        if ((enabled && std::strcmp(enabled, "0") == 0) || !resident || nd != 1 || !hp_nex ||
++                !causal_generation || fixed_placement || mparams->gpu_exclusive || !extra_measured ||
++                !mparams->moe_ram_limit || !cparams->moe_cache_size || auto_bank ||
++                mparams->n_gpu_layers != default_mparams.n_gpu_layers || cparams->n_seq_max != 1 ||
++                !cparams->offload_kqv || cparams->n_ubatch != 64 || cparams->n_batch < 128) {
++            return;
++        }
++        const auto reg = ggml_backend_dev_backend_reg(devs.front());
++        if (!reg || std::strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
++            return;
++        }
++        const size_t cap = mparams->gpu_vram_limit_mib < (SIZE_MAX >> 20) ?
++                mparams->gpu_vram_limit_mib * size_t(MiB) : SIZE_MAX;
++        const size_t reserved = (vision ? vision->bytes_on(devs.front()) : 0) + kv_workspace;
++        for (const uint32_t width : {256u, 128u}) {
++            if (width > cparams->n_batch) {
++                continue;
++            }
++            auto trial = *cparams;
++            trial.n_ubatch = width;
++            try {
++                const auto measured = common_get_device_memory_data_impl(path_model, mparams, &trial, devs,
++                        hp_ngl, hp_nct, hp_nex, log_level, projection);
++                const auto & gpu = measured.front();
++                const size_t room = llama_moe_budget::available_bank(gpu.free, margins_s[0], cap, reserved, 0, SIZE_MAX);
++                const size_t extra_gpu = gpu.mb.total() > baseline.front().mb.total() ?
++                        gpu.mb.total() - baseline.front().mb.total() : 0;
++                const size_t extra_host = measured.back().mb.total() > baseline.back().mb.total() ?
++                        measured.back().mb.total() - baseline.back().mb.total() : 0;
++                if (extra_measured && gpu.mb.total() <= room && extra_gpu <= max_extra_workspace &&
++                        extra_host <= max_extra_workspace) {
++                    LOG_INF("%s: resident MoE prompt microbatch %u -> %u (+%.1f MiB device projection)\n",
++                            __func__, cparams->n_ubatch, width, double(extra_gpu) / MiB);
++                    cparams->n_ubatch = width;
++                    return;
++                }
++            } catch (const std::runtime_error & error) {
++                LOG_DBG("%s: optional MoE prompt width %u: %s\n", __func__, width, error.what());
++            }
++        }
++#else
++        (void) baseline;
++#endif
++    };
++
+     // Verify the selected expert-bank graph before committing it. Its tensor maps,
+     // alignment and workspace differ from the no-cache graph. No weights are read.
+     auto try_bank = [&](const dmds_t & baseline, size_t expert_bytes) {
+@@ -458,6 +511,7 @@ static void common_params_fit_impl(
+                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
+                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
+                 try_bank(dmds_full, cacheable_experts);
++                try_wider_resident_prefill(dmds_full);
+                 return;
+             }
+             const char * loop = std::getenv("WILDLLAMA_QWEN4_LOOP");
+@@ -503,6 +557,9 @@ static void common_params_fit_impl(
+                             cparams->moe_cache_size = trial.moe_cache_size;
+                             LOG_INF("%s: %s fitted expert bank to %zu MiB, retaining GPU layers\n",
+                                     __func__, policy, trial.moe_cache_size / MiB);
++                            if (resident_bank) {
++                                try_wider_resident_prefill(measured);
++                            }
+                             return;
+                         }
+                     } catch (const std::exception & e) {

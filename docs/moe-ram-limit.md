@@ -191,3 +191,18 @@ other than CUDA, multimodal projectors, adapters, training, speculative decoding
 and every architecture/quantization combination are not covered by this matrix.
 Projectors/adapters are separate allocations outside this cache. Passing these
 tests does not establish universal MoE support or a total process-RAM cap.
+
+## Prompt microbatch for resident experts
+
+On Windows with one CUDA device, the memory fitter can widen a single-session
+resident MoE's 64-token prompt microbatch to 256 or 128. The logical batch is
+the upper bound. The fitter dry-runs the graph with the existing expert bank,
+context and placement, including the draft, projector and reserved KV workspace.
+It accepts at most 128 MiB of additional projected device or host memory and
+respects the profile's VRAM cap and free-memory margin. The other widths retain
+their configured value. The native context retries the configured width if
+initialization at the wider width fails.
+
+Set `WILDLLAMA_MOE_PREFILL_AUTO=0` in the native process for a comparison using
+the configured width. Measure cold and repeated prompts separately because the
+expert bank can reuse a different set of weights on each pass.
