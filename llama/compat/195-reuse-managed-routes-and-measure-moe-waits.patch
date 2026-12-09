@@ -1,0 +1,694 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a836ca4a0..8698c52f8 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3,6 +3,7 @@
+ #include "llama-context.h"
+ #include "llama-draft-head.h"
+ #include "llama-model-ram.h"
++#include "llama-moe-wait-trace.h"
+ #include "llama-gpu-layer-diagnostics.h"
+ #include "llama-runtime-activity.h"
+ #include <algorithm>
+@@ -721,6 +722,9 @@ llama_context::llama_context(
+ }
+ 
+ llama_context::~llama_context() {
++    if (moe_wait_trace) {
++        moe_wait_trace->log(cparams.ctx_other ? "draft" : "target");
++    }
+     if (trace_readback) {
+         LLAMA_LOG_INFO("raw score readback bytes: eager=%llu deferred=%llu materialized=%llu\n",
+             (unsigned long long) raw_bytes, (unsigned long long) deferred_exact_bytes, (unsigned long long) fallback_exact_bytes);
+@@ -3050,7 +3054,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
+-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+@@ -4530,7 +4534,8 @@ static llama_model_ram_cache * borrowed_weight_cache(const llama_model & model,
+ 
+ ggml_status llama_context::graph_compute(
+             ggml_cgraph * gf,
+-                   bool   batched) {
++               uint32_t   tokens) {
++    const bool batched = tokens > 1;
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+ 
+@@ -4548,10 +4553,23 @@ ggml_status llama_context::graph_compute(
+     }
+ 
+     copy_experts.reset();
+-    if (moe_cache) { moe_cache->begin_evaluation(); }
+     auto * own_cache = model.ram_cache.get();
+     auto * borrowed = borrowed_weight_cache(model, cparams.ctx_other);
+     auto * weights = own_cache ? own_cache : borrowed;
++    if ((weights || moe_cache) && llama_moe_wait_trace::enabled()) {
++        if (!moe_wait_trace) { moe_wait_trace = std::make_unique<llama_moe_wait_trace>(); }
++        moe_wait_current = &moe_wait_trace->begin(tokens);
++    }
++    struct route_lifetime {
++        llama_context & ctx;
++        ~route_lifetime() {
++            ctx.managed_route_tensor = nullptr;
++            ctx.reuse_managed_routes = false;
++            ctx.moe_wait_current = nullptr;
++            if (ctx.moe_cache) { ctx.moe_cache->end_evaluation(); }
++        }
++    } route_scope{*this};
++    if (moe_cache) { moe_cache->begin_evaluation(moe_wait_current); }
+     std::unique_lock<std::mutex> parent_guard, weight_guard;
+     if (own_cache && borrowed) {
+         // The parent never acquires the child's cache. Keep this lock order across linked contexts.
+@@ -4574,6 +4592,27 @@ ggml_status llama_context::graph_compute(
+             }, weights);
+         }
+     }
++    static const bool reuse_routes = [] {
++        const char * flag = std::getenv("WILDLLAMA_MOE_REUSE_MANAGED_ROUTES");
++        return !flag || std::strcmp(flag, "0") != 0;
++    }();
++    reuse_managed_routes = weights && reuse_routes && !cparams.cb_eval && !cparams.training && !model.gpu_diagnostics();
++    struct weight_evaluation {
++        llama_model_ram_cache * weights;
++        llama_model_ram_cache * parent;
++        weight_evaluation(llama_model_ram_cache * weights, llama_model_ram_cache * parent,
++                llama_moe_wait_sample * wait, bool reuse) : weights(weights), parent(parent) {
++            if (weights) { weights->begin_evaluation(wait, reuse); }
++            if (parent) { parent->begin_evaluation(wait, reuse); }
++        }
++        ~weight_evaluation() {
++            if (weights) { weights->end_evaluation(); }
++            if (parent) { parent->end_evaluation(); }
++        }
++    } evaluation(weights, own_cache ? borrowed : nullptr, moe_wait_current, reuse_managed_routes);
++    const auto before = weights && moe_wait_current ? weights->stats(weight_guard) : llama_model_ram_stats{};
++    const auto before_parent = own_cache && borrowed && moe_wait_current ?
++            borrowed->stats(parent_guard) : llama_model_ram_stats{};
+     llama_runtime_activity::scope activity("compute");
+     if (llama_runtime_activity::cuda_snapshot_due()) {
+         llama_gpu_memory_stats memory {};
+@@ -4609,7 +4648,16 @@ ggml_status llama_context::graph_compute(
+         status = GGML_STATUS_ABORTED;
+     }
+     if (weights) {
+-        ggml_backend_sched_synchronize(sched.get());
++        {
++            llama_moe_wait_sample::scope wait(moe_wait_current, llama_moe_wait::stage_fence);
++            ggml_backend_sched_synchronize(sched.get());
++        }
++        if (moe_wait_current) {
++            moe_wait_current->add_io(llama_model_ram_stats_delta(before, weights->stats(weight_guard)));
++            if (own_cache && borrowed) {
++                moe_wait_current->add_io(llama_model_ram_stats_delta(before_parent, borrowed->stats(parent_guard)));
++            }
++        }
+         weights->report(/*periodic=*/ true);
+         if (llama_runtime_activity::enabled()) {
+             const auto stats = weights->stats(weight_guard);
+@@ -4643,23 +4691,40 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+             if (first && first->op == GGML_OP_MUL_MAT_ID && first->src[0] == dst) {
+                 const ggml_tensor * ids = first->src[2];
+                 if (ids->type != GGML_TYPE_I32 || ids->ne[3] != 1) { throw std::runtime_error("unsupported expert-copy indices"); }
+-                std::vector<uint8_t> routing(ggml_nbytes(ids));
+-                ggml_backend_tensor_get(ids, routing.data(), 0, routing.size());
+-                std::vector<int32_t> selected;
+-                selected.reserve(ggml_nelements(ids));
+-                for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
+-                    for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+-                        for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+-                            int32_t id;
+-                            memcpy(&id, routing.data() + i0*ids->nb[0] + i1*ids->nb[1] + i2*ids->nb[2], sizeof(id));
+-                            selected.push_back(id);
++                const size_t bytes = ggml_nbytes(ids);
++                const bool reuse = lctx->reuse_managed_routes && bytes <= llama_moe_runtime::route_snapshot_limit;
++                std::vector<int32_t> temporary_ids;
++                auto & selected = reuse ? lctx->managed_route_experts : temporary_ids;
++                if (!reuse || lctx->managed_route_tensor != ids || lctx->managed_route_backend != backend) {
++                    std::vector<uint8_t> temporary;
++                    auto & routing = reuse ? lctx->managed_route_bytes : temporary;
++                    routing.resize(bytes);
++                    {
++                        llama_moe_wait_sample::scope wait(lctx->moe_wait_current, llama_moe_wait::managed_route, routing.size());
++                        ggml_backend_tensor_get(ids, routing.data(), 0, routing.size());
++                    }
++                    selected.clear();
++                    selected.reserve(ggml_nelements(ids));
++                    for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
++                        for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
++                            for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
++                                int32_t id;
++                                memcpy(&id, routing.data() + i0*ids->nb[0] + i1*ids->nb[1] + i2*ids->nb[2], sizeof(id));
++                                selected.push_back(id);
++                            }
+                         }
+                     }
++                    std::sort(selected.begin(), selected.end());
++                    selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
++                    if (reuse) {
++                        lctx->managed_route_tensor = ids;
++                        lctx->managed_route_backend = backend;
++                    }
++                } else if (lctx->moe_wait_current) {
++                    ++lctx->moe_wait_current->route_reuses;
+                 }
+-                std::sort(selected.begin(), selected.end());
+-                selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+-                for (int32_t id : selected) {
+-                    if (id < 0 || id >= src->ne[2]) { throw std::runtime_error("invalid expert-copy index"); }
++                if (!selected.empty() && (selected.front() < 0 || selected.back() >= src->ne[2])) {
++                    throw std::runtime_error("invalid expert-copy index");
+                 }
+                 const size_t expert_size = src->nb[2];
+                 std::vector<llama_model_ram_range> ranges;
+@@ -4684,6 +4749,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+                         ranges.push_back({ src, next*expert_size, size });
+                     }
+                 }
++                // Includes host preparation and any wait for pinned upload slots.
++                llama_moe_wait_sample::scope transfer(lctx->moe_wait_current, llama_moe_wait::managed_fill);
+                 // Pinned staging helps prompt batches; keep the smaller-copy path for generation.
+                 const bool batch_upload = ids->ne[1] > 32 / std::max<int64_t>(1, ids->ne[2]);
+                 if (batch_upload) {
+@@ -4727,8 +4794,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+ 
+     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+-        ggml_backend_synchronize(backend);
++        {
++            llama_moe_wait_sample::scope wait(lctx->moe_wait_current, llama_moe_wait::ordinary_route, ggml_nbytes(ids));
++            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
++            ggml_backend_synchronize(backend);
++        }
+ 
+         st.used.assign(n_expert, false);
+         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+@@ -4740,6 +4810,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         }
+ 
+         st.ids = ids;
++    } else if (lctx->moe_wait_current) {
++        ++lctx->moe_wait_current->route_reuses;
+     }
+ 
+     // group consecutive experts and copy them together
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 4bd878aa7..e4fb0b267 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -29,6 +29,7 @@ class llama_batch_allocr;
+ class llama_moe_cache;
+ class llama_kv_cache;
+ struct llama_gpu_layer_diagnostics;
++struct llama_moe_wait_trace;
+ struct llama_device_verification_owner;
+ 
+ class llama_io_read_i;
+@@ -412,7 +413,7 @@ public:
+     llm_graph_result * get_gf_res_reserve() const;
+ 
+     // returns the result of ggml_backend_sched_graph_compute_async execution
+-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
++    ggml_status graph_compute(ggml_cgraph * gf, uint32_t tokens);
+ 
+     // reserve a graph with a dummy ubatch of the specified size
+     ggml_cgraph * graph_reserve(
+@@ -621,6 +622,15 @@ private:
+ 
+     copy_experts_info copy_experts;
+ 
++    // Only valid within a single scheduler evaluation.
++    const ggml_tensor * managed_route_tensor = nullptr;
++    ggml_backend_t managed_route_backend = nullptr;
++    bool reuse_managed_routes = false;
++    std::vector<uint8_t> managed_route_bytes;
++    std::vector<int32_t> managed_route_experts;
++    std::unique_ptr<llama_moe_wait_trace> moe_wait_trace;
++    llama_moe_wait_sample * moe_wait_current = nullptr;
++
+     // graph reallocations during inference where the backend assignments did not change, split by whether the
+     // graph size is the same as the previously scheduled one (unexpected) or different
+     int32_t n_reallocs_same = 0;
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index f962d7451..917476d4e 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-model-ram.h"
++#include "llama-moe-wait-trace.h"
+ #include "llama-moe-copy-plan.h"
+ #include "llama-model-ram-ready.h"
+ #include "llama-model-ram-pipeline.h"
+@@ -466,7 +467,13 @@ struct llama_model_ram_cache::impl {
+     llama_ram_lock_allowance windows_locks;
+ #endif
+ 
+-    int64_t clock() const { return diagnostics ? ggml_time_us() : 0; }
++    const bool trace_wait = llama_moe_wait_trace::enabled();
++    llama_moe_wait_sample * wait_sample = nullptr;
++    bool reuse_routes = false;
++    const ggml_tensor * route_indices = nullptr;
++    std::vector<uint8_t> route_snapshot;
++
++    int64_t clock() const { return diagnostics || trace_wait ? ggml_time_us() : 0; }
+     void elapsed(int64_t start, int64_t & total) {
+         if (start) { total += std::max<int64_t>(0, ggml_time_us() - start); }
+     }
+@@ -880,7 +887,7 @@ struct llama_model_ram_cache::impl {
+                 ++misses;
+                 if (r.sparse_commit) { needed_bytes = r.commit_span(p->index, r.request_span(p->index)).size; }
+                 missing += needed_bytes;
+-                if (diagnostics && !prefetch) {
++                if ((diagnostics || trace_wait) && !prefetch) {
+                     expert_page_misses += p->owner->kind == weight_kind::expert;
+                     engram_page_misses += p->owner->kind == weight_kind::engram;
+                 }
+@@ -1496,6 +1503,8 @@ llama_model_ram_stats llama_model_ram_cache::stats(const std::unique_lock<std::m
+     result.mapped_expert_demand = p.mapped_demand;
+     result.limit = p.limit + p.mapped_charge; result.resident = p.resident; result.peak = p.peak;
+     result.hits = p.hits; result.misses = p.misses; result.bytes_read = p.bytes_read;
++    result.expert_page_misses = p.expert_page_misses;
++    result.engram_page_misses = p.engram_page_misses;
+     result.read_calls = p.read_calls; result.evicted_pages = p.evicted_pages; result.eviction_calls = p.eviction_calls;
+     result.h2d_bytes = p.h2d_bytes; result.h2d_calls = p.h2d_calls;
+     result.h2d_sync_calls = p.h2d_sync_calls; result.h2d_slot_waits = p.h2d_slot_waits;
+@@ -1503,7 +1512,7 @@ llama_model_ram_stats llama_model_ram_cache::stats(const std::unique_lock<std::m
+     result.io_submit_us = p.io_submit_us; result.io_wait_us = p.io_wait_us; result.host_copy_us = p.host_copy_us;
+     result.commit_us = p.commit_us; result.release_us = p.release_us;
+     result.h2d_us = p.h2d_us; result.h2d_wait_us = p.h2d_wait_us;
+-    result.timings_enabled = p.diagnostics;
++    result.timings_enabled = p.diagnostics || p.trace_wait;
+     return result;
+ }
+ 
+@@ -1511,6 +1520,7 @@ llama_model_ram_stats llama_model_ram_stats_delta(const llama_model_ram_stats &
+     llama_model_ram_stats result = after;
+ #define RAM_DELTA(field) result.field = after.field >= before.field ? after.field - before.field : 0
+     RAM_DELTA(mapped_expert_demand);
++    RAM_DELTA(expert_page_misses); RAM_DELTA(engram_page_misses);
+     RAM_DELTA(hits); RAM_DELTA(misses); RAM_DELTA(bytes_read); RAM_DELTA(read_calls);
+     RAM_DELTA(evicted_pages); RAM_DELTA(eviction_calls); RAM_DELTA(h2d_bytes); RAM_DELTA(h2d_calls);
+     RAM_DELTA(h2d_sync_calls); RAM_DELTA(h2d_slot_waits);
+@@ -1581,6 +1591,18 @@ bool llama_model_ram_cache::needs_prepare(const ggml_tensor * node) const {
+     for (const auto * src : node->src) { if (contains(src)) { return true; } }
+     return false;
+ }
++void llama_model_ram_cache::begin_evaluation(llama_moe_wait_sample * wait, bool reuse_routes) {
++    pimpl->wait_sample = wait;
++    pimpl->reuse_routes = reuse_routes;
++    pimpl->route_indices = nullptr;
++}
++
++void llama_model_ram_cache::end_evaluation() {
++    pimpl->wait_sample = nullptr;
++    pimpl->reuse_routes = false;
++    pimpl->route_indices = nullptr;
++}
++
+ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+     auto & p = *pimpl;
+     try {
+@@ -1600,8 +1622,21 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                     p.range(needed, ids, 0, ggml_nbytes(ids));
+                     p.ensure(needed, false, {}, true);
+                 }
+-                std::vector<uint8_t> data(ggml_nbytes(ids));
+-                ggml_backend_tensor_get(ids, data.data(), 0, data.size());
++                const size_t bytes = ggml_nbytes(ids);
++                const bool reuse = p.reuse_routes && bytes <= llama_moe_runtime::route_snapshot_limit;
++                std::vector<uint8_t> temporary;
++                auto & data = reuse ? p.route_snapshot : temporary;
++                if (!reuse || p.route_indices != ids) {
++                    data.resize(bytes);
++                    const auto phase = node->op == GGML_OP_GET_ROWS ? llama_moe_wait::row_indices : llama_moe_wait::managed_route;
++                    {
++                        llama_moe_wait_sample::scope wait(p.wait_sample, phase, data.size());
++                        ggml_backend_tensor_get(ids, data.data(), 0, data.size());
++                    }
++                    if (reuse) { p.route_indices = ids; }
++                } else if (p.wait_sample) {
++                    ++p.wait_sample->route_reuses;
++                }
+                 for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
+                     for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+                         for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+index b92b8bdc1..65719d20c 100644
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -8,6 +8,8 @@
+ #include <mutex>
+ #include <vector>
+ 
++struct llama_moe_wait_sample;
++
+ struct llama_model_ram_range {
+     const ggml_tensor * tensor;
+     size_t offset, size;
+@@ -23,6 +25,7 @@ struct llama_model_ram_copy {
+ struct llama_model_ram_stats {
+     size_t limit = 0, resident = 0, peak = 0;
+     uint64_t hits = 0, misses = 0, bytes_read = 0, read_calls = 0, evicted_pages = 0, eviction_calls = 0;
++    uint64_t expert_page_misses = 0, engram_page_misses = 0;
+     uint64_t h2d_bytes = 0, h2d_calls = 0, h2d_sync_calls = 0, h2d_slot_waits = 0;
+     size_t io_buffer_bytes = 0, upload_buffer_bytes = 0;
+     // Maximum model working-set charge of read-only file views, not measured resident RAM.
+@@ -53,6 +56,9 @@ public:
+     bool contains(const ggml_tensor * tensor) const;
+     bool needs_prepare(const ggml_tensor * node) const;
+     bool prepare(ggml_tensor * node);
++    // Hold acquire() across the evaluation, including both of these calls.
++    void begin_evaluation(llama_moe_wait_sample * wait, bool reuse_routes);
++    void end_evaluation();
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, size_t src_offset, size_t dst_offset, size_t size);
+     // Call under acquire() after the backend has completed its previous work.
+     void backend_synchronized(ggml_backend_t backend);
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 8eaf12bde..6e78658c5 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -4,6 +4,7 @@
+ #include "llama-ext.h"
+ #include "llama-runtime-activity.h"
+ #include "llama-moe-runtime.h"
++#include "llama-moe-wait-trace.h"
+ #include "llama-moe-lookahead.h"
+ #include "llama-moe-admission.h"
+ #include "llama-expert-trace.h"
+@@ -357,6 +358,7 @@ struct llama_moe_cache::impl {
+     std::unordered_map<const ggml_tensor *,route_snapshot> route_snapshots;
+     std::deque<std::vector<int32_t>> map_snapshots;
+     uint64_t evaluation = 0;
++    llama_moe_wait_sample * wait_sample = nullptr;
+     struct lookahead_layers { llama_moe_lookahead layer[256]{}; };
+     std::unique_ptr<lookahead_layers> lookahead;
+     static bool warm_enabled() {
+@@ -868,6 +870,7 @@ struct llama_moe_cache::impl {
+         }
+         stream_stats.hits += hits;
+         stream_stats.misses += fills.size();
++        if (wait_sample) { wait_sample->add_cache_routes(hits, fills.size()); }
+         stream_stats.h2d_bytes += fills.size() * bytes;
+         stream_stats.tiles++;
+         if (g.adaptive && model.ram_cache) {
+@@ -942,7 +945,10 @@ struct llama_moe_cache::impl {
+         }
+         const auto before_wait = prediction ? ggml_time_us() : 0;
+         // Also protects bank slots and host maps from reuse before the previous tile completes.
+-        ggml_backend_synchronize(backend);
++        {
++            llama_moe_wait_sample::scope wait(wait_sample, llama_moe_wait::streamed_route, ggml_nbytes(sel));
++            ggml_backend_synchronize(backend);
++        }
+         if (prediction) {
+             const auto wait = ggml_time_us() - before_wait;
+             size_t timely = 0;
+@@ -967,9 +973,13 @@ struct llama_moe_cache::impl {
+             llama_expert_trace::record_route(evaluation,il,actual.data(),actual.size(),uint32_t(actual.size()/k),k,bytes);
+         }
+         }
++        else if (wait_sample) { ++wait_sample->route_reuses; }
+         const auto transfer_start = prediction ? ggml_time_us() : 0;
+         const auto before_read = prediction ? model.ram_cache->read_bytes_locked() : 0;
+-        prepare_stream_binding(backend,b,shared ? found->second.ids : ids);
++        {
++            llama_moe_wait_sample::scope transfer(wait_sample, llama_moe_wait::cache_fill);
++            prepare_stream_binding(backend,b,shared ? found->second.ids : ids);
++        }
+         if (prediction) prediction->transfer(model.ram_cache->read_bytes_locked() - before_read, ggml_time_us() - transfer_start);
+         const void * mapping=root->data;
+         if (llama_moe_runtime::enabled()) {
+@@ -1047,6 +1057,7 @@ struct llama_moe_cache::impl {
+ 
+         stats_copy.hits  += n;
+         stats_copy.bytes += ggml_nbytes(src_view);
++        if (wait_sample) { wait_sample->gpu_copied += n; }
+ 
+         return n;
+     }
+@@ -1070,9 +1081,11 @@ struct llama_moe_cache::impl {
+                 const ggml_tensor * owner=tokens;
+                 while (owner->view_src) { owner=owner->view_src; }
+                 if (owner->buffer && !ggml_backend_buffer_is_host(owner->buffer)) {
++                    llama_moe_wait_sample::scope wait(wait_sample, llama_moe_wait::row_indices, token_ids.size()*sizeof(int32_t));
+                     ggml_backend_tensor_get_async(backend,tokens,token_ids.data(),0,token_ids.size()*sizeof(int32_t));
+                     ggml_backend_synchronize(backend);
+                 } else { ggml_backend_tensor_get(tokens,token_ids.data(),0,token_ids.size()*sizeof(int32_t)); }
++                llama_moe_wait_sample::scope transfer(wait_sample, llama_moe_wait::row_copy, token_ids.size()*w->nb[1]);
+                 bool copied = model.ram_cache && model.ram_cache->contains(w) &&
+                     model.ram_cache->copy_rows(backend,w,dst,token_ids.data(),token_ids.size());
+                 if (!copied) {
+@@ -1132,8 +1145,11 @@ struct llama_moe_cache::impl {
+         GGML_ASSERT(ggml_is_contiguous(sel));
+ 
+         ids.resize(ggml_nelements(sel));
+-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+-        ggml_backend_synchronize(backend);
++        {
++            llama_moe_wait_sample::scope wait(wait_sample, llama_moe_wait::cache_route, ggml_nbytes(sel));
++            ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
++            ggml_backend_synchronize(backend);
++        }
+ 
+         if (llama_expert_trace::enabled() && sel->op == GGML_OP_RESHAPE && sel->src[0]) {
+             uint64_t bytes = 0;
+@@ -1178,8 +1194,13 @@ struct llama_moe_cache::impl {
+             }
+             ggml_backend_tensor_set_async(backend, lookup, device.packed_slots.data(), 0, ggml_nbytes(lookup));
+         }
+-        const size_t bytes = llama_moe_upload_normal_cache(
+-            backend, model.ram_cache.get(), device.batch_uploads, l.experts, g.banks, fills, upload_plan);
++        size_t bytes;
++        {
++            llama_moe_wait_sample::scope transfer(wait_sample, llama_moe_wait::cache_fill);
++            bytes = llama_moe_upload_normal_cache(
++                backend, model.ram_cache.get(), device.batch_uploads, l.experts, g.banks, fills, upload_plan);
++        }
++        if (wait_sample) { wait_sample->add_cache_routes(n_hit, fills.size()); }
+ 
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+         st.hits   += n_hit;
+@@ -1275,7 +1296,8 @@ llama_moe_cache::statistics llama_moe_cache::get_stats() const {
+     for (const auto & g : pimpl->stream_groups) { res.evictions += g.adaptive ? g.admission.evictions : g.slru.evictions; }
+     return res;
+ }
+-void llama_moe_cache::begin_evaluation() {
++void llama_moe_cache::begin_evaluation(llama_moe_wait_sample * wait_sample) {
++    pimpl->wait_sample = wait_sample;
+     if (!pimpl->map_snapshots.empty()) {
+         for (const auto & device:pimpl->devices) { ggml_backend_synchronize(device.backend); }
+         pimpl->map_snapshots.clear();
+@@ -1284,6 +1306,10 @@ void llama_moe_cache::begin_evaluation() {
+     pimpl->route_snapshots.clear();
+     pimpl->executor_begin();
+ }
++void llama_moe_cache::end_evaluation() {
++    pimpl->wait_sample = nullptr;
++}
++
+ ggml_tensor * llama_moe_cache::streamed_matmul(ggml_context * ctx,const ggml_tensor * weight,ggml_tensor * input,ggml_tensor * ids) const {
+     return pimpl->make_streamed_matmul(ctx,weight,input,ids);
+ }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index b88479ee7..c4fd12c21 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -7,6 +7,7 @@
+ #include <vector>
+ 
+ struct llama_model;
++struct llama_moe_wait_sample;
+ 
+ // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
+ // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
+@@ -42,7 +43,8 @@ public:
+     const std::vector<tile> * get_tiles(const ggml_tensor * w) const;
+     size_t graph_nodes(uint32_t tokens) const;
+     statistics get_stats() const;
+-    void begin_evaluation();
++    void begin_evaluation(llama_moe_wait_sample * wait_sample = nullptr);
++    void end_evaluation();
+     int64_t token_batch(const ggml_tensor * weight) const;
+     int64_t slot_capacity(const ggml_tensor * weight) const;
+     ggml_tensor * streamed_matmul(ggml_context * ctx, const ggml_tensor * weight, ggml_tensor * input, ggml_tensor * ids) const;
+diff --git a/src/llama-moe-executor.inl b/src/llama-moe-executor.inl
+index 247a20e7c..fe39f6178 100644
+--- a/src/llama-moe-executor.inl
++++ b/src/llama-moe-executor.inl
+@@ -332,8 +332,11 @@
+         auto route = executor_routes.find(selected);
+         if (route == executor_routes.end()) {
+             std::vector<int32_t> actual(count);
+-            ggml_backend_tensor_get_2d(selected, actual.data(), 0, k * sizeof(int32_t), tokens,
+-                                      selected->nb[1], k * sizeof(int32_t));
++            {
++                llama_moe_wait_sample::scope wait(wait_sample, llama_moe_wait::dynamic_route, count*sizeof(int32_t));
++                ggml_backend_tensor_get_2d(selected, actual.data(), 0, k * sizeof(int32_t), tokens,
++                                          selected->nb[1], k * sizeof(int32_t));
++            }
+             route = executor_routes.emplace(selected, executor_route{std::move(actual), {}, 0, 0, {}, false}).first;
+             if (llama_expert_trace::enabled()) {
+                 uint64_t bytes = 0;
+@@ -343,6 +346,8 @@
+                 llama_expert_trace::record_route(evaluation, layer, route->second.ids.data(), count,
+                     uint32_t(tokens), uint32_t(k), bytes);
+             }
++        } else if (wait_sample) {
++            ++wait_sample->route_reuses;
+         }
+         auto & route_plan = route->second;
+         if (route_plan.capacity != capacity || route_plan.expert_count != size_t(weight->ne[2])) {
+diff --git a/src/llama-moe-runtime.h b/src/llama-moe-runtime.h
+index 948a31beb..35ba9f348 100644
+--- a/src/llama-moe-runtime.h
++++ b/src/llama-moe-runtime.h
+@@ -1,9 +1,14 @@
+ #pragma once
+ 
++#include <cstddef>
+ #include <cstdlib>
+ #include <cstring>
+ 
+ namespace llama_moe_runtime {
++// Retain only small ID snapshots between callbacks. Oversized prompts use
++// the original per-copy temporary and never grow the retained workspace.
++inline constexpr size_t route_snapshot_limit = 1024 * 1024;
++
+ inline bool enabled() {
+     static const bool value = [] {
+         const char * env = std::getenv("WILDLLAMA_MOE_RUNTIME");
+diff --git a/src/llama-moe-wait-trace.h b/src/llama-moe-wait-trace.h
+new file mode 100644
+index 000000000..ee4111a3e
+--- /dev/null
++++ b/src/llama-moe-wait-trace.h
+@@ -0,0 +1,124 @@
++#pragma once
++
++#include "llama-impl.h"
++#include "llama-model-ram.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <cstring>
++
++enum class llama_moe_wait {
++    cache_route, streamed_route, managed_route, ordinary_route, dynamic_route,
++    row_indices, row_copy, cache_fill, managed_fill, stage_fence, count,
++};
++
++struct llama_moe_wait_sample {
++    struct interval { uint64_t calls = 0, us = 0, max_us = 0, bytes = 0; };
++
++    std::array<interval, size_t(llama_moe_wait::count)> times{};
++    uint64_t graphs = 0, rows = 0, route_reuses = 0;
++    uint64_t gpu_hits = 0, gpu_fills = 0, gpu_copied = 0;
++    uint64_t all_hit = 0, mixed = 0, all_miss = 0;
++    uint64_t ram_hits = 0, ram_misses = 0, mapped_bytes = 0;
++    uint64_t expert_page_misses = 0, engram_page_misses = 0;
++    uint64_t file_bytes = 0, file_reads = 0, h2d_bytes = 0, h2d_syncs = 0, slot_waits = 0;
++    int64_t file_wait_us = 0, h2d_wait_us = 0;
++
++    void add_cache_routes(size_t hits, size_t fills) {
++        gpu_hits += hits;
++        gpu_fills += fills;
++        if (!fills) { ++all_hit; }
++        else if (hits) { ++mixed; }
++        else { ++all_miss; }
++    }
++
++    void add_io(const llama_model_ram_stats & io) {
++        ram_hits += io.hits;
++        ram_misses += io.misses;
++        expert_page_misses += io.expert_page_misses;
++        engram_page_misses += io.engram_page_misses;
++        mapped_bytes += io.mapped_expert_demand;
++        file_bytes += io.bytes_read;
++        file_reads += io.read_calls;
++        h2d_bytes += io.h2d_bytes;
++        h2d_syncs += io.h2d_sync_calls;
++        slot_waits += io.h2d_slot_waits;
++        file_wait_us += io.io_wait_us;
++        h2d_wait_us += io.h2d_wait_us;
++    }
++
++    struct scope {
++        interval * entry;
++        int64_t start;
++        uint64_t bytes;
++
++        scope(llama_moe_wait_sample * sample, llama_moe_wait phase, uint64_t bytes = 0) :
++            entry(sample ? &sample->times[size_t(phase)] : nullptr),
++            start(entry ? ggml_time_us() : 0), bytes(bytes) {}
++        scope(const scope &) = delete;
++        scope & operator=(const scope &) = delete;
++        ~scope() {
++            if (!entry) { return; }
++            const auto elapsed = uint64_t(std::max<int64_t>(0, ggml_time_us() - start));
++            ++entry->calls;
++            entry->us += elapsed;
++            entry->max_us = std::max(entry->max_us, elapsed);
++            entry->bytes += bytes;
++        }
++    };
++};
++
++struct llama_moe_wait_trace {
++    std::array<llama_moe_wait_sample, 3> buckets{};
++
++    static bool enabled() {
++        static const bool active = [] {
++            const char * value = std::getenv("WILDLLAMA_MOE_WAIT_TRACE");
++            return value && std::strcmp(value, "1") == 0;
++        }();
++        return active;
++    }
++
++    llama_moe_wait_sample & begin(uint32_t tokens) {
++        auto & batch = buckets[tokens == 1 ? 0 : tokens <= 8 ? 1 : 2];
++        ++batch.graphs;
++        batch.rows += tokens;
++        return batch;
++    }
++
++    void log(const char * context) const {
++        constexpr const char * labels[] = {"1", "2-8", "9+"};
++        constexpr const char * phases[] = {
++            "cache_route", "streamed_route", "managed_route", "ordinary_route", "dynamic_route",
++            "row_indices", "row_copy", "cache_fill", "managed_fill", "stage_fence",
++        };
++        static_assert(sizeof(phases) / sizeof(*phases) == size_t(llama_moe_wait::count));
++        for (size_t i = 0; i < buckets.size(); ++i) {
++            const auto & b = buckets[i];
++            if (!b.graphs) { continue; }
++            LLAMA_LOG_INFO("moe_wait: context=%s batch=%s graphs=%llu rows=%llu route_reuses=%llu "
++                    "gpu_hits=%llu gpu_fills=%llu gpu_copied=%llu all_hit=%llu mixed=%llu all_miss=%llu "
++                    "ram_hits=%llu ram_misses=%llu "
++                    "expert_page_misses=%llu engram_page_misses=%llu file_reads=%llu file_bytes=%llu "
++                    "file_wait_us=%lld mapped_bytes=%llu h2d_bytes=%llu h2d_syncs=%llu slot_waits=%llu h2d_wait_us=%lld\n",
++                    context, labels[i], (unsigned long long) b.graphs, (unsigned long long) b.rows,
++                    (unsigned long long) b.route_reuses, (unsigned long long) b.gpu_hits,
++                    (unsigned long long) b.gpu_fills, (unsigned long long) b.gpu_copied,
++                    (unsigned long long) b.all_hit, (unsigned long long) b.mixed, (unsigned long long) b.all_miss,
++                    (unsigned long long) b.ram_hits, (unsigned long long) b.ram_misses,
++                    (unsigned long long) b.expert_page_misses, (unsigned long long) b.engram_page_misses,
++                    (unsigned long long) b.file_reads,
++                    (unsigned long long) b.file_bytes, (long long) b.file_wait_us,
++                    (unsigned long long) b.mapped_bytes, (unsigned long long) b.h2d_bytes,
++                    (unsigned long long) b.h2d_syncs, (unsigned long long) b.slot_waits, (long long) b.h2d_wait_us);
++            for (size_t j = 0; j < b.times.size(); ++j) {
++                const auto & phase = b.times[j];
++                if (!phase.calls) { continue; }
++                LLAMA_LOG_INFO("moe_wait: context=%s batch=%s phase=%s calls=%llu wall_us=%llu max_us=%llu bytes=%llu\n",
++                        context, labels[i], phases[j], (unsigned long long) phase.calls,
++                        (unsigned long long) phase.us, (unsigned long long) phase.max_us, (unsigned long long) phase.bytes);
++            }
++        }
++    }
++};
