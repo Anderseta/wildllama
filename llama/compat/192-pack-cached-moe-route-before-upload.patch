@@ -1,0 +1,318 @@
+diff --git a/ggml/include/ggml-moe-cache-route.h b/ggml/include/ggml-moe-cache-route.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/include/ggml-moe-cache-route.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include "ggml.h"
++
++#include <array>
++#include <cstddef>
++
++namespace ggml_moe_cache_route {
++
++constexpr size_t capacity = 32;
++using packed_slots = std::array<int32_t, capacity>;
++
++// Marks a GET_ROWS result produced by the scheduler's host slot-map copy.
++// Keep a graph node so the original router IDs and result retain their normal
++// liveness, dependency and allocation order.
++constexpr int32_t scheduled = 0x574D5254;
++inline bool materialized(const ggml_tensor * node) {
++    return node->op == GGML_OP_GET_ROWS && node->op_params[0] == scheduled;
++}
++
++inline bool pack(const int32_t * ids, size_t count, const int32_t * mapping,
++                 size_t expert_count, size_t slot_count, packed_slots & result) {
++    if (!count || count > result.size()) { return false; }
++    for (size_t i = 0; i < count; ++i) {
++        const int32_t expert = ids[i];
++        if (expert < 0 || size_t(expert) >= expert_count) { return false; }
++        const int32_t slot = mapping[expert];
++        if (slot < 0 || size_t(slot) >= slot_count) { return false; }
++        result[i] = slot;
++    }
++    return true;
++}
++
++} // namespace ggml_moe_cache_route
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -12,6 +12,7 @@
+ #include "ggml-backend-impl.h"
+ #include "ggml-alloc.h"
+ #include "ggml-impl.h"
++#include "ggml-moe-cache-route.h"
+ 
+ #include <assert.h>
+ #include <limits.h>
+@@ -1585,11 +1586,12 @@
+ 
+             // check if we should start a new split based on the sources of the current node
+             bool need_new_split = false;
+-            // Exclusive cache callbacks may read router outputs before uploading
+-            // weights. They need a producer boundary even when all earlier
+-            // inputs were already resident on CUDA and the split has no copies.
++            // Cache callbacks can read device-produced router IDs before
++            // copying weights. Packed routes also write the first split output
++            // directly, so put them at the boundary even without prior copies.
++            const bool route_boundary = sched->gpu_exclusive || ggml_moe_cache_route::materialized(node);
+             if (node_backend_id == cur_backend_id &&
+-                (split->n_inputs > 0 || (sched->gpu_exclusive && i > split->i_start))) {
++                (split->n_inputs > 0 || (route_boundary && i > split->i_start))) {
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     struct ggml_tensor * src = node->src[j];
+                     if (src == NULL) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3,6 +3,7 @@
+ #include "ggml-cuda-upload.h"
+ #include "ggml-cuda-host-op.h"
+ #include "ggml-cuda-moe.h"
++#include "ggml-moe-cache-route.h"
+ #include "ggml-cuda-kv-growth.h"
+ #include "ggml-cuda-tuning.h"
+ #include "ggml-impl.h"
+@@ -6162,7 +6163,7 @@
+ 
+                 prev_i = i;
+ 
+-                if (ggml_cuda_is_view_or_noop(node)) {
++                if (ggml_cuda_is_view_or_noop(node) || ggml_moe_cache_route::materialized(node)) {
+                     continue;
+                 }
+ 
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -32,6 +32,7 @@
+ 
+     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
+     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, uint32_t n_ubatch) const;
++    bool packs_slots(int32_t il, const ggml_tensor * ids) const;
+ 
+     // the experts of w in the cache, nullptr if w is not cached
+     ggml_tensor * get_experts(const ggml_tensor * w) const;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -8,6 +8,7 @@
+ #include "llama-impl.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
++#include "ggml-moe-cache-route.h"
+ #include "llama-moe-runtime.h"
+ #include "llama-batch.h"
+ #include "llama-cparams.h"
+@@ -3117,6 +3118,7 @@
+     if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
+         return nullptr;
+     }
++    if (moe_cache->packs_slots(il, ids)) { slots->op_params[0] = ggml_moe_cache_route::scheduled; }
+     ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+     cb(slots, "ffn_moe_slots", il);
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -15,6 +15,7 @@
+ #include "llama-moe-expert-graph.h"
+ #include "llama-moe-prepare.h"
+ #include "ggml-cuda-host-op.h"
++#include "ggml-moe-cache-route.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-model.h"
+@@ -263,6 +264,8 @@
+         size_t host_bytes = 0; // host experts of the layers it caches
+         double split = 0.0;    // share of the budget
+         bool batch_uploads = false;
++        bool packed_route = false;
++        ggml_moe_cache_route::packed_slots packed_slots{};
+ 
+         // banks and their views
+         ggml_context_ptr ctx;
+@@ -390,6 +393,10 @@
+                 ggml_backend_dev_props props = {};
+                 ggml_backend_dev_get_props(ggml_backend_get_device(d.backend), &props);
+                 d.batch_uploads = props.caps.async && props.caps.host_buffer;
++                const char * pack_route = std::getenv("WILDLLAMA_MOE_PACKED_ROUTE");
++                d.packed_route = pack_route && std::strcmp(pack_route, "1") == 0 && props.caps.async &&
++                    std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(
++                        ggml_backend_get_device(d.backend))), "CUDA") == 0;
+             }
+         }
+         if (devices.empty()) {
+@@ -1102,14 +1109,16 @@
+ 
+         // the get_rows that looks up the slots of the selected experts
+         const int n_nodes = ggml_graph_n_nodes(graph);
+-        const ggml_tensor * lookup = nullptr;
++        ggml_tensor * lookup = nullptr;
+         for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
+-            const ggml_tensor * node = ggml_graph_node(graph, i);
++            ggml_tensor * node = ggml_graph_node(graph, i);
+             if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+                 lookup = node;
+             }
+         }
+         GGML_ASSERT(lookup != nullptr);
++        const bool packed = ggml_moe_cache_route::materialized(lookup);
++        GGML_ASSERT(!packed || lookup == ggml_graph_node(graph, 0));
+ 
+         // the selected experts must be computed in an earlier split
+         // the scheduler starts a new split at the lookup because it reads a host weight, but only if the split already has inputs
+@@ -1157,8 +1166,20 @@
+         // The router fence above also completed this stream's previous DMA.
+         // Leave other streams' staging events intact.
+         if (!fills.empty() && model.ram_cache) { model.ram_cache->backend_synchronized(backend); }
++        auto & device = devices[g.id];
++        if (packed) {
++            // Publish only the resolved routes, while the device is still free
++            // of this layer's cold-weight copies. The next router fence on this
++            // backend protects these host bytes from reuse. Computation still
++            // follows every bank write, and slot choices retain SLRU ordering.
++            if (!ggml_moe_cache_route::pack(ids.data(), ids.size(), g.slru.slot_map[il],
++                    size_t(g.slru.n_expert), size_t(g.n_slots), device.packed_slots)) {
++                throw std::runtime_error("MoE cache: invalid packed slot map");
++            }
++            ggml_backend_tensor_set_async(backend, lookup, device.packed_slots.data(), 0, ggml_nbytes(lookup));
++        }
+         const size_t bytes = llama_moe_upload_normal_cache(
+-            backend, model.ram_cache.get(), devices[g.id].batch_uploads, l.experts, g.banks, fills, upload_plan);
++            backend, model.ram_cache.get(), device.batch_uploads, l.experts, g.banks, fills, upload_plan);
+ 
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+         st.hits   += n_hit;
+@@ -1166,7 +1187,7 @@
+         st.bytes  += bytes;
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
+-        ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(src));
++        if (!packed) { ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(src)); }
+         guard.complete = true;
+ 
+         return true;
+@@ -1211,6 +1232,14 @@
+ 
+ ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, uint32_t n_ubatch) const {
+     return pimpl->get_slot_map(il, n_tokens, n_expert_used, n_ubatch);
++}
++
++bool llama_moe_cache::packs_slots(int32_t il, const ggml_tensor * ids) const {
++    const auto & layer = pimpl->layers[il];
++    const auto & device = pimpl->devices[pimpl->groups[layer.ig].id];
++    const int64_t count = ggml_nelements(ids);
++    return device.packed_route && count > 0 && count <= int64_t(ggml_moe_cache_route::capacity) &&
++        count < ggml_nelements(layer.slot_map);
+ }
+ 
+ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
+diff --git a/tests/test-moe-normal-upload.cpp b/tests/test-moe-normal-upload.cpp
+--- a/tests/test-moe-normal-upload.cpp
++++ b/tests/test-moe-normal-upload.cpp
+@@ -1,12 +1,14 @@
+ #include "../src/llama-moe-cache-upload.h"
+ #include "llama.h"
+ #include "ggml-cpp.h"
++#include "ggml-moe-cache-route.h"
+ #include "llama-cpp.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
+@@ -27,6 +29,22 @@
+ const std::vector<fill> selection {{0,1},{1,2},{4,4},{7,6}};
+ void require(bool value, const char * message) {
+     if (!value) { throw std::runtime_error(message); }
++}
++
++void check_packed_slots() {
++    using namespace ggml_moe_cache_route;
++    const int32_t slots[] = { 4, -1, 2, 0, 1, 3 };
++    const int32_t ids[] = { 3, 5, 2, 3, 0 }; // preserve order and repeats
++    const int32_t expected[] = { 0, 3, 2, 0, 4 };
++    packed_slots result{};
++    require(pack(ids, 5, slots, 6, 5, result) && std::equal(expected, expected + 5, result.begin()),
++        "packed route differs from the device gather");
++    for (const int32_t invalid : { -1, 6, 1 }) {
++        require(!pack(&invalid, 1, slots, 6, 5, result), "invalid or nonresident expert packed");
++    }
++    require(!pack(ids, 5, slots, 6, 4, result), "out-of-bank slot packed");
++    require(!pack(ids, 0, slots, 6, 5, result), "empty route packed");
++    require(!pack(ids, capacity + 1, slots, 6, 5, result), "oversized route packed");
+ }
+ #ifdef _WIN32
+ void check_shared_lock_allowance() {
+@@ -226,8 +244,24 @@
+     transfer(backend,file,true,gpu);
+ }
+ 
+-struct model_result { std::vector<float> logits; llama_gpu_execution_stats cache {}; llama_moe_io_stats io {}; };
+-model_result evaluate(const char * path,bool bounded) {
++struct model_result {
++    std::vector<float> logits;
++    llama_gpu_execution_stats cache {};
++    llama_moe_io_stats io {};
++    bool packed_route = false;
++};
++
++bool observe_packed_route(ggml_tensor * node, bool ask, void * data) {
++    if (ask && ggml_moe_cache_route::materialized(node)) { *static_cast<bool *>(data) = true; }
++    return false; // No additional graph partition or result synchronization.
++}
++
++model_result evaluate(const char * path,bool bounded, bool packed = false) {
++#ifdef _WIN32
++    require(_putenv_s("WILDLLAMA_MOE_PACKED_ROUTE", packed ? "1" : "0") == 0, "could not select route test mode");
++#else
++    require(setenv("WILDLLAMA_MOE_PACKED_ROUTE", packed ? "1" : "0", 1) == 0, "could not select route test mode");
++#endif
+     require(std::filesystem::file_size(path)<=32*1024*1024,"only small synthetic MoE fixtures are allowed");
+     auto mp=llama_model_default_params();
+     mp.n_gpu_layers=99; mp.load_mode=LLAMA_LOAD_MODE_MMAP;
+@@ -243,9 +277,11 @@
+     auto cp=llama_context_default_params();
+     cp.n_ctx=128; cp.n_batch=8; cp.n_ubatch=8; cp.n_seq_max=1;
+     cp.n_threads=2; cp.n_threads_batch=2; cp.moe_cache_size=1024*1024;
++    model_result result;
++    cp.cb_eval = observe_packed_route;
++    cp.cb_eval_user_data = &result.packed_route;
+     llama_context_ptr ctx(llama_init_from_model(model.get(),cp));
+     require(ctx!=nullptr,"cannot create tiny normal-cache MoE context");
+-    model_result result;
+     const int vocab=llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+     for (int step=0; step<24; ++step) {
+         llama_token token=50+(step*17)%150;
+@@ -266,7 +302,14 @@
+ }
+ void model_check(const char * path) {
+     const auto resident=evaluate(path,false),bounded=evaluate(path,true);
+-    require(resident.logits.size()==bounded.logits.size(),"normal-cache output count differs");
++    const auto packed=evaluate(path,true,true);
++    require(!bounded.packed_route && packed.packed_route, "tiny CUDA model did not exercise both slot gather paths");
++    require(resident.logits.size()==bounded.logits.size() && packed.logits.size()==bounded.logits.size(),
++        "normal-cache output count differs");
++    require(packed.logits == bounded.logits, "packing the CUDA slots changed the model logits");
++    require(packed.cache.vram_cache_misses == bounded.cache.vram_cache_misses &&
++        packed.io.h2d_bytes == bounded.io.h2d_bytes && packed.io.ram_peak_bytes == bounded.io.ram_peak_bytes,
++        "packing changed bank admission or expert-memory accounting");
+     float maximum=0;
+     for (size_t i=0; i<resident.logits.size(); ++i) {
+         const float a=resident.logits[i],b=bounded.logits[i],error=std::abs(a-b);
+@@ -282,6 +325,7 @@
+ int main(int argc,char ** argv) {
+     try {
+         require(argc>=2,"usage: test-moe-normal-upload DIRECTORY [--gpu] [--model tiny.gguf]");
++        check_packed_slots();
+ #ifdef _WIN32
+         check_shared_lock_allowance();
+ #endif

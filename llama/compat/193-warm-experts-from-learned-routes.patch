@@ -1,0 +1,352 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 71d7874..f962d74 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -6,6 +6,7 @@
+ #include "llama-model-ram-expert-hints.h"
+ #include "llama-model-ram-admission.h"
+ #include "llama-model-ram-queue-nodes.h"
++#include "llama-moe-warm-profile.h"
+ #include "llama-impl.h"
+ #include "llama-runtime-activity.h"
+ #include "llama-moe-runtime.h"
+@@ -33,6 +34,8 @@
+ #include <windows.h>
+ #include "llama-model-ram-headroom.h"
+ #include "llama-model-ram-working-set.h"
++#include <filesystem>
++#include <fstream>
+ #include <io.h>
+ #else
+ #include <fcntl.h>
+@@ -1371,33 +1374,95 @@ bool llama_model_ram_cache::lock_all_weights(bool (*progress)(float, void *), vo
+ #endif
+ }
+ 
+-bool llama_model_ram_cache::prime_mapped_experts(bool (*progress)(float, void *), void * user) {
++bool llama_model_ram_cache::prime_mapped_experts(bool (*progress)(float, void *), void * user,
++        const wchar_t * profile_path, size_t n_experts, const std::vector<expert_layer> & layers) {
+ #if defined(_WIN32) && defined(_MSC_VER) && _WIN32_WINNT >= 0x0602
+     auto & p = *pimpl;
+     if (!p.mapped_charge) { return true; }
+     const auto advise = reinterpret_cast<decltype(&PrefetchVirtualMemory)>(
+         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
+     if (!advise) { return true; }
+-    std::vector<impl::region *> ordered;
++    struct range {
++        const impl::region * region;
++        size_t offset, size;
++    };
++    std::vector<range> ordered;
++    const bool learned = profile_path && *profile_path;
+     size_t total = 0;
+-    for (const auto & r : p.regions) {
+-        if (r->mapped_expert()) { ordered.push_back(r.get()); total += r->size; }
++    if (learned) {
++        llama_moe_warm::profile profile;
++        try {
++            const std::filesystem::path path(profile_path);
++            std::error_code error;
++            if (path.is_absolute() && GetDriveTypeW(path.root_path().c_str()) == DRIVE_FIXED &&
++                    std::filesystem::is_regular_file(path, error)) {
++                std::ifstream file(path, std::ios::binary);
++                std::string data(llama_moe_warm::max_profile_bytes + 1, '\0');
++                file.read(data.data(), std::streamsize(data.size()));
++                data.resize(size_t(file.gcount()));
++                if (file.eof() && !file.bad()) { profile = llama_moe_warm::parse(data, layers.size(), n_experts); }
++            }
++        } catch (const std::filesystem::filesystem_error &) {
++            // An optional file should never prevent the runner from loading.
++        }
++        if (profile.ranked.empty()) {
++            LLAMA_LOG_WARN("moe_ram: learned expert warmup profile unavailable or invalid; experts will load on demand\n");
++            return true;
++        }
++        SYSTEM_INFO info = {};
++        GetSystemInfo(&info);
++        std::vector<llama_moe_warm::layer> banks(layers.size());
++        std::vector<std::array<const impl::region *, 3>> backing(layers.size());
++        for (size_t il = 0; il < layers.size(); ++il) {
++            auto & bank = banks[il];
++            const size_t projections = layers[il][2] ? 3 : 2;
++            for (size_t i = 0; i < projections; ++i) {
++                const auto * tensor = layers[il][i];
++                const auto * region = p.find(tensor);
++                if (!region || !region->mapped_expert() || tensor->data != region->data ||
++                        !region->expert_stride || region->size / region->expert_stride != n_experts ||
++                        region->size % region->expert_stride ||
++                        std::find(backing[il].begin(), backing[il].begin() + i, region) != backing[il].begin() + i) {
++                    bank = {};
++                    break;
++                }
++                bank[i] = {region->file, region->offset, region->size, region->expert_stride};
++                backing[il][i] = region;
++            }
++        }
++        const auto plan = llama_moe_warm::make_plan(profile, banks, p.mapped_charge, info.dwPageSize);
++        if (plan.reads.empty()) {
++            LLAMA_LOG_WARN("moe_ram: no complete mapped expert bundles match the learned profile and its budget; experts will load on demand\n");
++            return true;
++        }
++        ordered.reserve(plan.reads.size());
++        for (const auto & read : plan.reads) {
++            ordered.push_back({backing[read.layer][read.part], read.offset, read.bytes});
++        }
++        total = plan.bytes;
++        LLAMA_LOG_INFO("moe_ram: learned expert warmup selected %zu mapped bundles, %.2f MiB page charge\n",
++            plan.bundles, plan.charge / 1048576.0);
++    } else {
++        for (const auto & r : p.regions) {
++            if (r->mapped_expert()) { ordered.push_back({r.get(), 0, r->size}); total += r->size; }
++        }
++        // Read sequentially in GGUF order.
++        std::sort(ordered.begin(), ordered.end(), [](const range & a, const range & b) {
++            return a.region->file == b.region->file ? a.region->offset < b.region->offset : a.region->file < b.region->file;
++        });
+     }
+-    // Read in GGUF order. Keep the wait between cancellation and pressure
+-    // checks bounded; the system may always reclaim these clean file pages.
+-    std::sort(ordered.begin(), ordered.end(), [](const auto * a, const auto * b) {
+-        return a->file == b->file ? a->offset < b->offset : a->file < b->file;
+-    });
++    // Keep the wait between cancellation and pressure checks bounded; the
++    // system may always reclaim these clean file pages.
+     size_t done = 0;
+-    for (const auto * r : ordered) {
+-        for (size_t at = 0; at < r->size;) {
++    for (const auto & r : ordered) {
++        for (size_t at = 0; at < r.size;) {
+             if (progress && !progress(float(double(done) / total), user)) { return false; }
+-            const size_t n = std::min<size_t>(r->size - at, 16u << 20);
++            const size_t n = std::min<size_t>(r.size - at, 16u << 20);
+             if (!p.allow_mapped_demand() || p.sampled_physical < llama_model_ram_headroom::reserve + n) {
+                 LLAMA_LOG_INFO("moe_ram: stopped expert warmup at %.2f MiB under physical memory pressure\n", done / 1048576.0);
+                 return true;
+             }
+-            WIN32_MEMORY_RANGE_ENTRY entry{const_cast<uint8_t *>(r->expert_view->data + at), n};
++            WIN32_MEMORY_RANGE_ENTRY entry{const_cast<uint8_t *>(r.region->expert_view->data + r.offset + at), n};
+             if (!advise(GetCurrentProcess(), 1, &entry, 0)) {
+                 LLAMA_LOG_WARN("moe_ram: Windows declined expert warmup; remaining weights will load on demand\n");
+                 return true;
+@@ -1406,9 +1471,10 @@ bool llama_model_ram_cache::prime_mapped_experts(bool (*progress)(float, void *)
+             done += n;
+         }
+     }
+-    LLAMA_LOG_INFO("moe_ram: finished sequential warmup of %.2f MiB of mapped experts\n", done / 1048576.0);
++    LLAMA_LOG_INFO("moe_ram: finished %s warmup of %.2f MiB of mapped experts\n",
++        learned ? "learned" : "sequential", done / 1048576.0);
+ #else
+-    GGML_UNUSED(progress); GGML_UNUSED(user);
++    GGML_UNUSED(progress); GGML_UNUSED(user); GGML_UNUSED(profile_path); GGML_UNUSED(n_experts); GGML_UNUSED(layers);
+ #endif
+     return true;
+ }
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+index 8822dd8..b92b8bd 100644
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -3,6 +3,7 @@
+ #include "ggml-backend.h"
+ #include "llama-mmap.h"
+ 
++#include <array>
+ #include <memory>
+ #include <mutex>
+ #include <vector>
+@@ -37,13 +38,17 @@ llama_model_ram_stats llama_model_ram_stats_delta(const llama_model_ram_stats &
+ 
+ class llama_model_ram_cache {
+ public:
++    // Three separate projections, or packed gate/up and down followed by null.
++    using expert_layer = std::array<const ggml_tensor *, 3>;
+     llama_model_ram_cache(size_t limit, const llama_files & files);
+     llama_model_ram_cache(size_t limit, const llama_files & files, bool streaming);
+     ~llama_model_ram_cache();
+     // Optional only after all host regions are bound, and before the first evaluation.
+     bool enable_mapped_experts(const llama_files & files);
+     bool lock_all_weights(bool (*progress)(float, void *), void * user);
+-    bool prime_mapped_experts(bool (*progress)(float, void *), void * user);
++    bool prime_mapped_experts(bool (*progress)(float, void *), void * user,
++                             const wchar_t * profile_path = nullptr, size_t n_experts = 0,
++                             const std::vector<expert_layer> & layers = {});
+     void bind(ggml_tensor * tensor, uint16_t file, size_t offset);
+     bool contains(const ggml_tensor * tensor) const;
+     bool needs_prepare(const ggml_tensor * node) const;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index e0d0bb1..51c7e2d 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2153,11 +2153,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         throw std::runtime_error("Resident MoE weights require a positive host-weight RAM limit and the non-exclusive runner");
+     }
+     bool file_experts = false, warm_experts = false;
++    const wchar_t * warm_profile = nullptr;
+ #if defined(_WIN32) && defined(_MSC_VER)
+     file_experts = mode && ram_cache && arch == LLM_ARCH_QWEN4EXP && !params.gpu_exclusive &&
+         n_gpu_layers >= n_layer_all && devices.size() == 1 &&
+         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0;
+     warm_experts = file_experts && std::strcmp(mode, "warm") == 0;
++    if (warm_experts) { warm_profile = _wgetenv(L"WILDLLAMA_MOE_WARM_PROFILE"); }
+ #endif
+     struct load_stage {
+         llama_progress_callback callback;
+@@ -2180,10 +2182,30 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         stage.begin = stage.end;
+         stage.end = 1.0f;
+         if (!ram_cache->lock_all_weights(callback, callback_data)) { return false; }
+-    } else if (file_experts && ram_cache->enable_mapped_experts(ml.files) && warm_experts) {
++    } else if (file_experts && !ram_cache->enable_mapped_experts(ml.files)) {
++        if (warm_profile && *warm_profile) {
++            LLAMA_LOG_INFO("moe_ram: mapped experts were not admitted; using the existing demand cache instead of learned warmup\n");
++        }
++    } else if (warm_experts) {
+         stage.begin = stage.end;
+         stage.end = 1.0f;
+-        if (!ram_cache->prime_mapped_experts(callback, callback_data)) { return false; }
++        std::vector<llama_model_ram_cache::expert_layer> banks;
++        if (warm_profile && *warm_profile) {
++            banks.reserve(hparams.n_layer());
++            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++                const auto & bank = layers[il];
++                if (bank.ffn_gate_up_exps && bank.ffn_down_exps) {
++                    banks.push_back({bank.ffn_gate_up_exps, bank.ffn_down_exps, nullptr});
++                } else if (bank.ffn_gate_exps && bank.ffn_up_exps && bank.ffn_down_exps) {
++                    banks.push_back({bank.ffn_gate_exps, bank.ffn_up_exps, bank.ffn_down_exps});
++                } else {
++                    banks.push_back({});
++                }
++            }
++        }
++        if (!ram_cache->prime_mapped_experts(callback, callback_data, warm_profile, hparams.n_expert, banks)) {
++            return false;
++        }
+     }
+     if (staged_progress && !stage.callback(1.0f, stage.user)) { return false; }
+     if (use_mmap_buffer) {
+diff --git a/src/llama-moe-warm-profile.h b/src/llama-moe-warm-profile.h
+new file mode 100644
+index 0000000..8de7ae1
+--- /dev/null
++++ b/src/llama-moe-warm-profile.h
+@@ -0,0 +1,121 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <set>
++#include <sstream>
++#include <string>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++namespace llama_moe_warm {
++constexpr size_t max_entries = 4096;
++constexpr size_t max_profile_bytes = 256u << 10;
++constexpr uint64_t max_warm_bytes = 1ull << 40;
++
++struct expert {
++    size_t layer, id, bytes;
++};
++struct profile {
++    size_t budget = 0;
++    std::vector<expert> ranked;
++};
++
++inline bool read_uint(std::istream & in, size_t & value) {
++    std::string word;
++    if (!(in >> word)) { return false; }
++    const auto result = std::from_chars(word.data(), word.data() + word.size(), value);
++    return result.ec == std::errc{} && result.ptr == word.data() + word.size();
++}
++
++inline profile parse(const std::string & data, size_t layers, size_t experts) {
++    if (data.size() > max_profile_bytes || layers == 0 || experts == 0) { return {}; }
++    std::istringstream in(data);
++    std::string signature;
++    size_t profile_layers, profile_experts, budget, count;
++    if (!(in >> signature) || signature != "wildllama-expert-warm-v1" ||
++            !read_uint(in, profile_layers) || profile_layers != layers ||
++            !read_uint(in, profile_experts) || profile_experts != experts ||
++            !read_uint(in, budget) || budget == 0 || budget > max_warm_bytes ||
++            !read_uint(in, count) || count == 0 || count > max_entries) {
++        return {};
++    }
++    profile result;
++    result.budget = budget;
++    result.ranked.reserve(count);
++    std::set<std::pair<size_t, size_t>> seen;
++    for (size_t i = 0; i < count; ++i) {
++        expert item{};
++        if (!read_uint(in, item.layer) || item.layer >= layers ||
++                !read_uint(in, item.id) || item.id >= experts ||
++                !read_uint(in, item.bytes) || !item.bytes ||
++                !seen.emplace(item.layer, item.id).second) {
++            return {};
++        }
++        result.ranked.push_back(item);
++    }
++    std::string extra;
++    return in >> extra ? profile{} : std::move(result);
++}
++
++struct tensor {
++    size_t file = 0, offset = 0, size = 0, stride = 0;
++};
++using layer = std::array<tensor, 3>;
++
++struct extent {
++    size_t layer, part, offset, bytes;
++};
++struct plan {
++    size_t bundles = 0, bytes = 0, charge = 0;
++    std::vector<extent> reads;
++};
++
++// Read only complete gate/up/down or packed-gate-up/down bundles. Charge
++// every possible OS page touched, even when adjacent experts share a page.
++inline plan make_plan(const profile & profile, const std::vector<layer> & banks,
++        size_t mapped_budget, size_t vm_page) {
++    plan result;
++    const size_t budget = std::min(profile.budget, mapped_budget);
++    if (vm_page == 0 || budget == 0) { return result; }
++    for (const auto & e : profile.ranked) {
++        if (e.layer >= banks.size()) { continue; }
++        const auto & bank = banks[e.layer];
++        std::array<extent, 3> reads{};
++        size_t count = 0, bytes = 0, charge = 0;
++        for (size_t i = 0; i < bank.size(); ++i) {
++            const auto & t = bank[i];
++            if (t.stride == 0 && i == 2) { break; }
++            if (!t.stride || e.id >= t.size / t.stride ||
++                    t.offset > std::numeric_limits<size_t>::max() - t.size ||
++                    t.stride > e.bytes - bytes) { break; }
++            const size_t begin = e.id * t.stride;
++            const size_t file_begin = t.offset + begin;
++            const size_t file_end = file_begin + t.stride - 1;
++            const size_t pages = 1 + file_end / vm_page - file_begin / vm_page;
++            const size_t room = budget - result.charge - charge;
++            if (pages > room / vm_page) { break; }
++            reads[count++] = {e.layer, i, begin, t.stride};
++            bytes += t.stride;
++            charge += pages * vm_page;
++        }
++        const size_t expected_parts = bank[2].stride ? 3 : 2;
++        if (count != expected_parts || bytes != e.bytes) { continue; }
++        result.reads.insert(result.reads.end(), reads.begin(), reads.begin() + count);
++        ++result.bundles;
++        result.bytes += bytes;
++        result.charge += charge;
++    }
++    std::sort(result.reads.begin(), result.reads.end(), [&](const extent & a, const extent & b) {
++        const auto & ta = banks[a.layer][a.part], & tb = banks[b.layer][b.part];
++        return std::make_tuple(ta.file, ta.offset + a.offset, a.layer, a.part) <
++               std::make_tuple(tb.file, tb.offset + b.offset, b.layer, b.part);
++    });
++    return result;
++}
++}

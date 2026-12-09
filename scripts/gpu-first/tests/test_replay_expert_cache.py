@@ -76,6 +76,30 @@ class CacheReplayTests(unittest.TestCase):
         self.trace([a, b])
         self.assertEqual(replay.plan_placement(self.path, 2, 1, 4, 4)["host_layers"], [0])
 
+    def test_warm_profile_ranks_per_expert_and_excludes_prefill_and_large_bundles(self):
+        self.trace([route(1, 0, [1, 1], size=4096, tokens=2),
+                    route(2, 0, [0, 0, 2], size=4096),
+                    route(3, 0, [0], size=4096),
+                    route(4, 1, [2], size=8192),
+                    route(5, 2, [1], size=2 * 1024**2)])
+        encoded = replay.learn_warm_profile(self.path, 3, 4, 1)
+        self.assertEqual(encoded, "wildllama-expert-warm-v1 3 4 1048576 3\n0 0 4096\n0 2 4096\n1 2 8192\n")
+
+    def test_warm_profile_rejects_invalid_and_incomplete_traces(self):
+        good = route(1, 0, [0], size=4096)
+        self.trace([good], end=False)
+        with self.assertRaisesRegex(ValueError, "no end record"):
+            replay.learn_warm_profile(self.path, 2, 4, 1)
+        for other, message in [(route(2, 1, [0], model=1), "one model"),
+                               (route(2, 0, [4]), "expert counts"),
+                               (route(2, 0, [1], size=8192), "byte size changed")]:
+            self.trace([good, other])
+            with self.assertRaisesRegex(ValueError, message):
+                replay.learn_warm_profile(self.path, 2, 4, 1)
+        self.trace([route(1, 0, [0, 1], tokens=2)])
+        with self.assertRaisesRegex(ValueError, "no single-token"):
+            replay.learn_warm_profile(self.path, 2, 4, 1)
+
     def test_read_rejects_missing_or_truncated_end_unless_explicit(self):
         records = [route(1, 0, [3])]
         self.trace(records, end=False)

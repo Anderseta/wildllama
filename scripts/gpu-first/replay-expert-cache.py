@@ -448,6 +448,53 @@ def placement_main(argv):
     print(json.dumps(report, indent=2))
 
 
+def learn_warm_profile(path, layers, experts_per_layer, warm_mib):
+    """Rank individual experts for bounded startup warming from complete decode traces."""
+    integer(layers, "layer count", 1, 4096)
+    integer(experts_per_layer, "expert count", 1, 65536)
+    integer(layers * experts_per_layer, "model expert count", 1, 262144)
+    integer(warm_mib, "warmup MiB", 1, 1 << 20)
+    model = None
+    sizes = {}
+    hits = Counter()
+    for route in read_trace(path):
+        if model is None:
+            model = route["model"]
+        layer = route["layer"]
+        if route["model"] != model or layer >= layers or max(route["experts"]) >= experts_per_layer:
+            raise ValueError("Expected one model with the specified layer and expert counts")
+        if sizes.setdefault(layer, route["bytes"]) != route["bytes"]:
+            raise ValueError("Expert byte size changed within a layer")
+        if route["tokens"] == 1:
+            hits.update((layer, expert) for expert in set(route["experts"]))
+    if not hits:
+        raise ValueError("Trace contains no single-token decode routes")
+    budget = warm_mib * 1024**2
+    candidates = (key for key in hits if sizes[key[0]] <= budget)
+    ranked = sorted(candidates, key=lambda key: (-hits[key], key))[:4096]
+    if not ranked:
+        raise ValueError("Warmup budget is too small for one expert bundle")
+    rows = [f"wildllama-expert-warm-v1 {layers} {experts_per_layer} {budget} {len(ranked)}"]
+    rows.extend(f"{layer} {expert} {sizes[layer]}" for layer, expert in ranked)
+    return "\n".join(rows) + "\n"
+
+
+def warm_profile_main(argv):
+    parser = argparse.ArgumentParser(description="Export a per-expert startup warmup profile from a complete trace.")
+    parser.add_argument("trace", type=Path)
+    parser.add_argument("--layers", type=int, required=True)
+    parser.add_argument("--experts-per-layer", type=int, required=True)
+    parser.add_argument("--warm-mib", type=int, required=True, help="Upper bound for mapped host pages advised at startup")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        encoded = learn_warm_profile(args.trace, args.layers, args.experts_per_layer, args.warm_mib)
+        with args.output.open("x", encoding="ascii", newline="\n") as stream:
+            stream.write(encoded)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Warm profile export failed: {error}\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
@@ -484,5 +531,7 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["placement"]:
         placement_main(sys.argv[2:])
+    elif sys.argv[1:2] == ["warm-profile"]:
+        warm_profile_main(sys.argv[2:])
     else:
         main()

@@ -100,6 +100,10 @@ add_executable(test-expert-trace "${CMAKE_CURRENT_LIST_DIR}/tests/test-expert-tr
 target_link_libraries(test-expert-trace PRIVATE Threads::Threads)
 target_compile_features(test-expert-trace PRIVATE cxx_std_17)
 target_include_directories(test-expert-trace PRIVATE "${WILDLLAMA_NATIVE}/src")
+add_executable(test-moe-warm-profile "${CMAKE_CURRENT_LIST_DIR}/tests/test-moe-warm-profile.cpp")
+target_compile_features(test-moe-warm-profile PRIVATE cxx_std_17)
+target_include_directories(test-moe-warm-profile PRIVATE "${WILDLLAMA_NATIVE}/src")
+add_test(NAME moe-warm-profile COMMAND test-moe-warm-profile)
 validation_target(test-server-component server-context)
 target_include_directories(test-server-component PRIVATE
     "${WILDLLAMA_NATIVE}/tools/server" "${WILDLLAMA_NATIVE}/tests")
