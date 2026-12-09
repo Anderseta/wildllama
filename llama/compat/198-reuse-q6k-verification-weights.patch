@@ -1,0 +1,113 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 9fd353e87..47547519d 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1028,13 +1028,18 @@ static __global__ void mul_mat_vec_q(
+                         }
+                     }
+                 }
+-            } else if constexpr (token_reuse && type == GGML_TYPE_Q4_K && !has_fusion) {
++            } else if constexpr (token_reuse && !has_fusion && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K)) {
+ #pragma unroll
+                 for (int i = 0; i < rows_per_cuda_block; ++i) {
+                     if constexpr (check_tail) { if (uint32_t(row0 + i) >= nrows_x) { continue; } }
+                     float dots[ncols_dst];
+-                    vec_dot_q4_K_q8_1_columns((const block_q4_K *)vx + kbx_offset + i*stride_row_x + kbx,
+-                                             y+kby, stride_col_y, kqs, dots);
++                    if constexpr (type == GGML_TYPE_Q6_K) {
++                        vec_dot_q6_K_q8_1_columns(static_cast<const block_q6_K *>(vx) + kbx_offset + i*stride_row_x + kbx,
++                                                 y + kby, stride_col_y, kqs, dots);
++                    } else {
++                        vec_dot_q4_K_q8_1_columns(static_cast<const block_q4_K *>(vx) + kbx_offset + i*stride_row_x + kbx,
++                                                 y + kby, stride_col_y, kqs, dots);
++                    }
+ #pragma unroll
+                     for (int j = 0; j < ncols_dst; ++j) { tmp[j][i] += dots[j]; }
+                 }
+@@ -1461,8 +1466,28 @@ static void mul_mat_vec_q_switch_fusion(
+     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+ 
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+-    if constexpr (type == GGML_TYPE_Q4_K && c_ncols_dst >= 2) {
+-        if (mmvq_token_reuse_enabled()) {
++    constexpr bool q4_reuse = type == GGML_TYPE_Q4_K && c_ncols_dst >= 2;
++    constexpr bool q6_reuse = type == GGML_TYPE_Q6_K && c_ncols_dst >= 2 && c_ncols_dst <= 5;
++    if constexpr (q4_reuse || q6_reuse) {
++        bool use_reuse;
++        if constexpr (q6_reuse) {
++            static const bool enabled = mmvq_feature("WILDLLAMA_CUDA_Q6K_HEAD_REUSE");
++            // Vocabulary shapes only. A four-proposal MTP round can include a
++            // fifth position for the already sampled token.
++            use_reuse = enabled && !ids && ncols_x == 2048 && nrows_x >= 65536 &&
++                block_nums.y == 1 && block_nums.z == 1 &&
++                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL;
++            if (use_reuse) {
++                static const bool trace = mmvq_feature("WILDLLAMA_CUDA_Q6K_HEAD_REUSE_TRACE");
++                static std::atomic<bool> reported{false};
++                if (trace && !reported.exchange(true, std::memory_order_relaxed)) {
++                    GGML_LOG_INFO("cuda_q6k_head_reuse: rows=%u positions=%d\n", nrows_x, c_ncols_dst);
++                }
++            }
++        } else {
++            use_reuse = mmvq_token_reuse_enabled();
++        }
++        if (use_reuse) {
+             mmvq_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters,
+                                false, false, mmvq_iq3_layout::canonical, true>, launch_params,
+                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+diff --git a/ggml/src/ggml-cuda/token-reuse.cuh b/ggml/src/ggml-cuda/token-reuse.cuh
+index 8b61a0e2e..4392dae08 100644
+--- a/ggml/src/ggml-cuda/token-reuse.cuh
++++ b/ggml/src/ggml-cuda/token-reuse.cuh
+@@ -30,3 +30,51 @@ static __device__ __forceinline__ void vec_dot_q4_K_q8_1_columns(
+         dots[c] = vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, sc+2, weight->dm, d8);
+     }
+ }
++
++// Share the Q6_K unpack across short vocabulary projections. Each Q8_1
++// column retains the scalar kernel's integer products and FP32 sum order.
++template<int columns>
++static __device__ __forceinline__ void vec_dot_q6_K_q8_1_columns(
++        const block_q6_K * weight, const block_q8_1 * input, uint32_t stride,
++        int iqs, float (&dots)[columns]) {
++    const int half = iqs / (QI6_K/2);
++    const int quarter = (iqs % (QI6_K/2)) / (QI6_K/4);
++    const int offset = 2*QR6_K*half + quarter;
++    const int scale_offset = (QI6_K/4)*half + (iqs % (QI6_K/2)) / (QI6_K/8);
++
++    int vl[VDR_Q6_K_Q8_1_MMVQ];
++    int vh[VDR_Q6_K_Q8_1_MMVQ];
++#pragma unroll
++    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
++        vl[j] = get_int_b2(weight->ql, iqs + j);
++        vh[j] = get_int_b2(weight->qh, (QI6_K/4)*half + iqs % (QI6_K/4) + j) >> (2*quarter);
++    }
++
++    float sums[columns] = {};
++#pragma unroll
++    for (int i = 0; i < QR6_K; ++i) {
++        int packed[VDR_Q6_K_Q8_1_MMVQ];
++#pragma unroll
++        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
++            packed[j] = ((vl[j] >> (4*i)) & 0x0F0F0F0F) | (((vh[j] >> (4*i)) << 4) & 0x30303030);
++        }
++        const int scale = weight->scales[scale_offset + 4*i];
++#pragma unroll
++        for (int c = 0; c < columns; ++c) {
++            const block_q8_1 & activation = input[c*stride + offset + 2*i];
++            int sum = 0;
++#pragma unroll
++            for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
++                const int quant = get_int_b4(activation.qs, iqs % QI8_1 + j);
++                sum = ggml_cuda_dp4a(packed[j], quant, sum);
++                sum = ggml_cuda_dp4a(0xE0E0E0E0, quant, sum);
++            }
++            sums[c] += __low2float(activation.ds) * (sum * scale);
++        }
++    }
++    const float d = weight->d;
++#pragma unroll
++    for (int c = 0; c < columns; ++c) {
++        dots[c] = d*sums[c];
++    }
++}

@@ -1,0 +1,628 @@
+diff --git a/ggml/include/ggml-moe-cache-route.h b/ggml/include/ggml-moe-cache-route.h
+index 8897e002f..b2e10c582 100644
+--- a/ggml/include/ggml-moe-cache-route.h
++++ b/ggml/include/ggml-moe-cache-route.h
+@@ -1,10 +1,15 @@
+ #pragma once
+ 
+-#include "ggml.h"
++#include "ggml-backend.h"
+ 
+ #include <array>
+ #include <cstddef>
+ 
++// Prepare the deferred MoE upload immediately before the first consumer.
++// The callback orders GPU dependencies without a scheduler-side host wait.
++extern "C" GGML_API void ggml_backend_sched_set_deferred_copy_callback(
++    ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
++
+ namespace ggml_moe_cache_route {
+ 
+ constexpr size_t capacity = 32;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index a8bb78878..8f8b007f4 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -966,6 +966,8 @@ struct ggml_backend_sched {
+ 
+     ggml_backend_sched_eval_callback callback_prepare;
+     void * callback_prepare_user_data;
++    ggml_backend_sched_eval_callback callback_deferred_copy;
++    void * callback_deferred_copy_user_data;
+     ggml_backend_sched_eval_callback callback_eval;
+     void * callback_eval_user_data;
+ 
+@@ -2045,13 +2047,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
+-        if (!sched->callback_eval && !sched->callback_prepare) {
++        if (!sched->callback_eval && !sched->callback_prepare && !sched->callback_deferred_copy) {
+             if (!ggml_backend_sched_gpu_submit(sched, split_backend, &split->graph)) { return GGML_STATUS_FAILED; }
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
+         } else {
++            const auto needs_deferred_copy = [&](ggml_tensor * node) {
++                return sched->callback_deferred_copy &&
++                    sched->callback_deferred_copy(node, true, sched->callback_deferred_copy_user_data);
++            };
+             // similar to ggml_backend_compare_graph_backend
+             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
+                 struct ggml_tensor * t = split->graph.nodes[j0];
+@@ -2062,6 +2068,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                     ggml_backend_sched_synchronize(sched);
+                     if (!sched->callback_prepare(t, false, sched->callback_prepare_user_data)) { return GGML_STATUS_ABORTED; }
+                 }
++                if (needs_deferred_copy(t) &&
++                        !sched->callback_deferred_copy(t, false, sched->callback_deferred_copy_user_data)) {
++                    return GGML_STATUS_ABORTED;
++                }
+                 bool need = sched->callback_eval && sched->callback_eval(t, true, sched->callback_eval_user_data);
+ 
+                 int j1 = j0;
+@@ -2069,6 +2079,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                 // determine the range [j0, j1] of nodes that can be computed together
+                 while (!prepare && !need && j1 < split->graph.n_nodes - 1) {
+                     struct ggml_tensor * next = split->graph.nodes[j1 + 1];
++                    if (needs_deferred_copy(next)) { break; }
+                     if (sched->callback_prepare && sched->callback_prepare(next, true, sched->callback_prepare_user_data)) { break; }
+                     t = split->graph.nodes[++j1];
+                     need = sched->callback_eval && sched->callback_eval(t, true, sched->callback_eval_user_data);
+@@ -2097,7 +2108,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                 const bool stays_on_cuda = async_cuda && split_backend_id == 0 &&
+                     (j1 + 1 < split->graph.n_nodes || split_id + 1 == sched->n_splits ||
+                      splits[split_id + 1].backend_id == split_backend_id);
+-                if ((!async_prepare && !stays_on_cuda) || need) {
++                const bool overlaps_next = j1 + 1 < split->graph.n_nodes &&
++                    needs_deferred_copy(split->graph.nodes[j1 + 1]);
++                if ((!async_prepare && !stays_on_cuda && !overlaps_next) || need) {
+                     ggml_backend_synchronize(split_backend);
+                 }
+ 
+@@ -2383,6 +2396,13 @@ void ggml_backend_sched_set_prepare_callback(ggml_backend_sched_t sched, ggml_ba
+     sched->callback_prepare_user_data = user_data;
+ }
+ 
++void ggml_backend_sched_set_deferred_copy_callback(
++        ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {
++    GGML_ASSERT(sched);
++    sched->callback_deferred_copy = callback;
++    sched->callback_deferred_copy_user_data = user_data;
++}
++
+ void ggml_backend_sched_set_gpu_exclusive(ggml_backend_sched_t sched, bool enabled) {
+     GGML_ASSERT(!sched->is_alloc);
+     sched->gpu_exclusive = enabled;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8ed861dba..e0a00a247 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3623,7 +3623,7 @@ static void ggml_cuda_upload_free(void * data) {
+     delete static_cast<ggml_cuda_upload_queue *>(data);
+ }
+ 
+-static bool ggml_cuda_upload_begin(void * data, ggml_backend_t backend) {
++static bool ggml_cuda_upload_begin_impl(void * data, ggml_backend_t backend, bool independent) {
+     auto * queue = static_cast<ggml_cuda_upload_queue *>(data);
+     if (!queue || queue->failed || queue->active || !backend || !ggml_backend_is_cuda(backend)) { return false; }
+     auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+@@ -3631,12 +3631,22 @@ static bool ggml_cuda_upload_begin(void * data, ggml_backend_t backend) {
+     ggml_cuda_set_device(queue->device);
+     cudaStreamCaptureStatus capture;
+     if (!queue->result(cudaStreamIsCapturing(ctx->stream(), &capture)) || capture != cudaStreamCaptureStatusNone) { return false; }
+-    if (!queue->result(cudaEventRecord(queue->reusable, ctx->stream())) ||
+-        !queue->result(cudaStreamWaitEvent(queue->stream, queue->reusable, 0))) { return false; }
++    if (!independent && (!queue->result(cudaEventRecord(queue->reusable, ctx->stream())) ||
++            !queue->result(cudaStreamWaitEvent(queue->stream, queue->reusable, 0)))) { return false; }
+     queue->active = true;
+     return true;
+ }
+ 
++static bool ggml_cuda_upload_begin(void * data, ggml_backend_t backend) {
++    return ggml_cuda_upload_begin_impl(data, backend, false);
++}
++
++static bool ggml_cuda_upload_begin_independent(void * data, ggml_backend_t backend) {
++    // The cache fenced prior consumers before submitting this window's
++    // independent GPU operations. Waiting on those operations defeats overlap.
++    return ggml_cuda_upload_begin_impl(data, backend, true);
++}
++
+ static bool ggml_cuda_upload_copy(void * data, ggml_tensor * tensor, const void * source, size_t offset, size_t size) {
+     auto * queue = static_cast<ggml_cuda_upload_queue *>(data);
+     if (!queue || queue->failed || !queue->active || !tensor || !tensor->data || (!source && size)) { return false; }
+@@ -8141,6 +8151,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_cuda_upload_api") == 0) {
+         return const_cast<ggml_backend_cuda_upload_api *>(&ggml_cuda_upload_api);
+     }
++    if (strcmp(name, "ggml_backend_cuda_upload_begin_independent") == 0) {
++        return (void *) ggml_cuda_upload_begin_independent;
++    }
+ #endif
+     if (strcmp(name, "ggml_backend_alloc_compute_buffer") == 0) { return (void *) ggml_cuda_alloc_compute_buffer; }
+     if (strcmp(name, "ggml_cuda_kv_host_committed") == 0) { return (void *) ggml_cuda_kv_host_committed; }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8698c52f8..a35716281 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -11,6 +11,7 @@
+ #include "ggml.h"
+ #include "ggml-cuda.h"
+ #include "ggml-cuda-output.h"
++#include "ggml-moe-cache-route.h"
+ #include "llama-output-permutation.h"
+ #include "llama-arch.h"
+ #include "llama-graph.h"
+@@ -4569,7 +4570,15 @@ ggml_status llama_context::graph_compute(
+             if (ctx.moe_cache) { ctx.moe_cache->end_evaluation(); }
+         }
+     } route_scope{*this};
+-    if (moe_cache) { moe_cache->begin_evaluation(moe_wait_current); }
++    const bool overlap_down = moe_cache && own_cache && !borrowed && llama_moe_cache::overlap_requested() &&
++        !cparams.cb_eval && !cparams.pipeline_parallel && !cparams.training &&
++        !model.gpu_exclusive() && !model.gpu_diagnostics() && model.n_devices() == 1;
++    if (moe_cache) { moe_cache->begin_evaluation(moe_wait_current, overlap_down); }
++    const ggml_backend_sched_eval_callback deferred_copy = overlap_down
++        ? +[](ggml_tensor * node, bool ask, void * data) {
++            return static_cast<llama_moe_cache *>(data)->deferred_copy(node, ask);
++        } : nullptr;
++    ggml_backend_sched_set_deferred_copy_callback(sched.get(), deferred_copy, moe_cache.get());
+     std::unique_lock<std::mutex> parent_guard, weight_guard;
+     if (own_cache && borrowed) {
+         // The parent never acquires the child's cache. Keep this lock order across linked contexts.
+diff --git a/src/llama-moe-cache-upload.h b/src/llama-moe-cache-upload.h
+index b0ca699f5..07e2c53eb 100644
+--- a/src/llama-moe-cache-upload.h
++++ b/src/llama-moe-cache-upload.h
+@@ -6,6 +6,8 @@
+ #include <stdexcept>
+ #include <vector>
+ 
++enum class llama_moe_upload_part { all, before_down, down };
++
+ // Normal (whole-expert) GPU cache upload path. The caller owns the RAM-cache
+ // compute lock and the slot-map rollback guard until every upload is scheduled.
+ // A successful batch hands off to the backend compute stream before publishing
+@@ -17,12 +19,17 @@ size_t llama_moe_upload_normal_cache(
+         ggml_backend_t backend, llama_model_ram_cache * ram, bool allow_batch,
+         const std::vector<ggml_tensor *> & weights,
+         const std::vector<ggml_tensor *> & banks,
+-        const std::vector<Fill> & fills, std::vector<llama_model_ram_copy> & copies) {
++        const std::vector<Fill> & fills, std::vector<llama_model_ram_copy> & copies,
++        llama_moe_upload_part part = llama_moe_upload_part::all, size_t down = 0) {
+     if (weights.size() != banks.size()) {
+         throw std::runtime_error("MoE cache: mismatched expert banks");
+     }
++    const auto include = [&](size_t projection) {
++        return part == llama_moe_upload_part::all || (projection == down) == (part == llama_moe_upload_part::down);
++    };
+     auto each_copy = [&](const auto & upload) {
+         for (size_t ip = 0; ip < weights.size(); ++ip) {
++            if (!include(ip)) { continue; }
+             const auto * weight = weights[ip];
+             const size_t expert_size = weight->nb[2];
+             for (size_t i = 0; i < fills.size();) {
+@@ -52,7 +59,8 @@ size_t llama_moe_upload_normal_cache(
+                 llama_moe_append_copy(copies, copy);
+                 bytes += copy.size;
+             });
+-            if (ram->copy_batch(backend, copies, true)) {
++            if ((part == llama_moe_upload_part::down && ram->copy_batch(backend, copies, true, true)) ||
++                    ram->copy_batch(backend, copies, true)) {
+                 return bytes;
+             }
+             bytes = 0;
+@@ -63,7 +71,9 @@ size_t llama_moe_upload_normal_cache(
+         // let each managed copy process its own bounded chunks.
+         std::vector<llama_model_ram_range> ranges;
+         ranges.reserve(weights.size()*fills.size());
+-        for (const auto * weight : weights) {
++        for (size_t ip = 0; ip < weights.size(); ++ip) {
++            if (!include(ip)) { continue; }
++            const auto * weight = weights[ip];
+             for (const auto & fill : fills) {
+                 ranges.push_back({weight, fill.expert*weight->nb[2], weight->nb[2]});
+             }
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index dbf69e5c0..c2ac1142a 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -278,6 +278,7 @@ struct llama_moe_cache::impl {
+         size_t host_bytes = 0; // host experts of the layers it caches
+         double split = 0.0;    // share of the budget
+         bool batch_uploads = false;
++        bool independent_upload = false;
+         bool packed_route = false;
+         ggml_moe_cache_route::packed_slots packed_slots{};
+ 
+@@ -337,6 +338,11 @@ struct llama_moe_cache::impl {
+     std::vector<int32_t> ids;
+     std::vector<moe_cache_slru::fill> fills;
+     std::vector<llama_model_ram_copy> upload_plan; // reused alongside fills under the same execution lock
++    bool overlap_down = false;
++    ggml_tensor * next_down = nullptr;
++    int32_t next_layer = -1;
++    size_t next_projection = 0;
++    size_t overlapped_down_batches = 0;
+ 
+     struct stream_group {
+         std::vector<ggml_tensor *> weights;
+@@ -411,10 +417,12 @@ struct llama_moe_cache::impl {
+                 ggml_backend_dev_props props = {};
+                 ggml_backend_dev_get_props(ggml_backend_get_device(d.backend), &props);
+                 d.batch_uploads = props.caps.async && props.caps.host_buffer;
++                const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
++                d.independent_upload = reg && d.batch_uploads && props.caps.events &&
++                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_begin_independent") != nullptr;
+                 const char * pack_route = std::getenv("WILDLLAMA_MOE_PACKED_ROUTE");
+-                d.packed_route = pack_route && std::strcmp(pack_route, "1") == 0 && props.caps.async &&
+-                    std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(
+-                        ggml_backend_get_device(d.backend))), "CUDA") == 0;
++                d.packed_route = reg && pack_route && std::strcmp(pack_route, "1") == 0 && props.caps.async &&
++                    std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+             }
+         }
+         if (devices.empty()) {
+@@ -1085,6 +1093,59 @@ struct llama_moe_cache::impl {
+         return n;
+     }
+ 
++    // A short normal-cache graph keeps the gate/up and down projections in one
++    // CUDA split. Find the first direct consumer of the down bank and require
++    // an earlier routed projection in that same split.
++    ggml_tensor * find_overlap_point(const layer & l, int32_t il, const ggml_tensor * lookup,
++            ggml_cgraph * graph, size_t & projection) const {
++        const auto it = std::find(l.experts.begin(), l.experts.end(), model.layers[il].ffn_down_exps);
++        if (it == l.experts.end()) { return nullptr; }
++        projection = size_t(it - l.experts.begin());
++        const auto * down = get_experts(*it);
++        if (!down) { return nullptr; }
++        bool past_lookup = false, issued_routed_work = false;
++        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
++            auto * node = ggml_graph_node(graph, i);
++            if (node == lookup) { past_lookup = true; }
++            for (const auto * src : node->src) {
++                if (src != down) { continue; }
++                return past_lookup && issued_routed_work && (node->flags & GGML_TENSOR_FLAG_COMPUTE) &&
++                    node->op == GGML_OP_MUL_MAT_ID &&
++                    node->src[0] == down ? node : nullptr;
++            }
++            if (past_lookup && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && node->op == GGML_OP_MUL_MAT_ID) {
++                for (const auto * weight : l.experts) {
++                    issued_routed_work |= node->src[0] == get_experts(weight);
++                }
++            }
++        }
++        return nullptr;
++    }
++
++    bool deferred_copy(ggml_tensor * node, bool ask) {
++        if (node != next_down || !next_down) { return false; }
++        if (ask) { return true; }
++        const layer & l = layers[next_layer];
++        auto & g = groups[l.ig];
++        auto & d = devices[g.id];
++        llama_moe_wait_sample::scope transfer(wait_sample, llama_moe_wait::cache_fill);
++        stats_small.bytes += llama_moe_upload_normal_cache(d.backend, model.ram_cache.get(), d.batch_uploads,
++            l.experts, g.banks, fills, upload_plan, llama_moe_upload_part::down, next_projection);
++        ++overlapped_down_batches;
++        next_down = nullptr;
++        return true;
++    }
++
++    void abandon_deferred_copy() {
++        if (!next_down) { return; }
++        auto & slru = groups[layers[next_layer].ig].slru;
++        for (const auto & fill : fills) {
++            slru.slot_map[next_layer][fill.expert] = -1;
++            slru.key_of[fill.slot] = -1;
++        }
++        next_down = nullptr;
++    }
++
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+         if (model.gpu_exclusive()) {
+             if (src->op == GGML_OP_NONE && src->src[0] && src->src[1] &&
+@@ -1140,6 +1201,7 @@ struct llama_moe_cache::impl {
+         const int32_t il = it->second;
+         const layer & l = layers[il];
+         group & g = groups[l.ig];
++        if (next_down) { throw std::runtime_error("MoE cache: unconsumed deferred upload"); }
+ 
+         GGML_ASSERT(backend == devices[g.id].backend);
+ 
+@@ -1218,11 +1280,15 @@ struct llama_moe_cache::impl {
+             }
+             ggml_backend_tensor_set_async(backend, lookup, device.packed_slots.data(), 0, ggml_nbytes(lookup));
+         }
++        size_t projection = 0;
++        auto * down = overlap_down && shape && shape->ne[1] <= 8 && n_hit && !fills.empty() &&
++            device.independent_upload && model.ram_cache ? find_overlap_point(l, il, lookup, graph, projection) : nullptr;
+         size_t bytes;
+         {
+             llama_moe_wait_sample::scope transfer(wait_sample, llama_moe_wait::cache_fill);
+             bytes = llama_moe_upload_normal_cache(
+-                backend, model.ram_cache.get(), device.batch_uploads, l.experts, g.banks, fills, upload_plan);
++                backend, model.ram_cache.get(), device.batch_uploads, l.experts, g.banks, fills, upload_plan,
++                down ? llama_moe_upload_part::before_down : llama_moe_upload_part::all, projection);
+         }
+         if (wait_sample) { wait_sample->add_cache_routes(n_hit, fills.size()); }
+ 
+@@ -1239,6 +1305,11 @@ struct llama_moe_cache::impl {
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
+         if (!packed) { ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(src)); }
++        if (down) {
++            next_layer = il;
++            next_projection = projection;
++            next_down = down;
++        }
+         guard.complete = true;
+ 
+         return true;
+@@ -1254,6 +1325,9 @@ struct llama_moe_cache::impl {
+                 name, st.hits, st.misses, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
+         };
+         log("ubatch <= 8", stats_small);
++        if (overlapped_down_batches) {
++            LLAMA_LOG_INFO("llama_moe_cache: deferred down-bank batches = %zu\n", overlapped_down_batches);
++        }
+         log("ubatch  > 8", stats_large);
+         if (direct_prefill_batches) {
+             LLAMA_LOG_INFO("llama_moe_cache: direct prefill in %zu layer batches\n", direct_prefill_batches);
+@@ -1330,8 +1404,17 @@ llama_moe_cache::statistics llama_moe_cache::get_stats() const {
+     for (const auto & g : pimpl->stream_groups) { res.evictions += g.adaptive ? g.admission.evictions : g.slru.evictions; }
+     return res;
+ }
+-void llama_moe_cache::begin_evaluation(llama_moe_wait_sample * wait_sample) {
++bool llama_moe_cache::overlap_requested() {
++    static const bool requested = [] {
++        const char * flag = std::getenv("WILDLLAMA_MOE_OVERLAP_DOWN");
++        return flag && std::strcmp(flag, "1") == 0;
++    }();
++    return requested;
++}
++
++void llama_moe_cache::begin_evaluation(llama_moe_wait_sample * wait_sample, bool overlap) {
+     pimpl->wait_sample = wait_sample;
++    pimpl->overlap_down = overlap;
+     if (!pimpl->map_snapshots.empty()) {
+         for (const auto & device:pimpl->devices) { ggml_backend_synchronize(device.backend); }
+         pimpl->map_snapshots.clear();
+@@ -1341,9 +1424,13 @@ void llama_moe_cache::begin_evaluation(llama_moe_wait_sample * wait_sample) {
+     pimpl->executor_begin();
+ }
+ void llama_moe_cache::end_evaluation() {
++    pimpl->abandon_deferred_copy();
+     pimpl->wait_sample = nullptr;
+ }
+ 
++bool llama_moe_cache::deferred_copy(ggml_tensor * node, bool ask) {
++    return pimpl->deferred_copy(node, ask);
++}
+ ggml_tensor * llama_moe_cache::streamed_matmul(ggml_context * ctx,const ggml_tensor * weight,ggml_tensor * input,ggml_tensor * ids) const {
+     return pimpl->make_streamed_matmul(ctx,weight,input,ids);
+ }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index c4fd12c21..cc2bceca8 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -43,8 +43,10 @@ public:
+     const std::vector<tile> * get_tiles(const ggml_tensor * w) const;
+     size_t graph_nodes(uint32_t tokens) const;
+     statistics get_stats() const;
+-    void begin_evaluation(llama_moe_wait_sample * wait_sample = nullptr);
++    static bool overlap_requested();
++    void begin_evaluation(llama_moe_wait_sample * wait_sample = nullptr, bool overlap = false);
+     void end_evaluation();
++    bool deferred_copy(ggml_tensor * node, bool ask);
+     int64_t token_batch(const ggml_tensor * weight) const;
+     int64_t slot_capacity(const ggml_tensor * weight) const;
+     ggml_tensor * streamed_matmul(ggml_context * ctx, const ggml_tensor * weight, ggml_tensor * input, ggml_tensor * ids) const;
+diff --git a/tests/test-prepare-async.cpp b/tests/test-prepare-async.cpp
+index 2c770e653..c1b241be1 100644
+--- a/tests/test-prepare-async.cpp
++++ b/tests/test-prepare-async.cpp
+@@ -1,6 +1,7 @@
+ #include "ggml-backend-impl.h"
+ #include "ggml-cpp.h"
+ #include "ggml-impl.h"
++#include "ggml-moe-cache-route.h"
+ 
+ #include <cstdio>
+ #include <cstdlib>
+@@ -54,6 +55,7 @@ struct observation {
+     bool evaluate;
+     bool prepared = false;
+     bool evaluated = false;
++    bool copied = false;
+ };
+ 
+ static bool prepare(ggml_tensor * tensor, bool ask, void * data) {
+@@ -80,7 +82,17 @@ static bool evaluate(ggml_tensor * tensor, bool ask, void * data) {
+     return true;
+ }
+ 
+-static void run_case(ggml_backend_t cpu, bool enabled, bool prepare_output, bool evaluate_output) {
++static bool deferred_copy(ggml_tensor * tensor, bool ask, void * data) {
++    auto & test = *static_cast<observation *>(data);
++    if (ask) { return tensor == test.output; }
++    require(test.state->queued.size() == 1, "deferred copy did not start alongside independent work");
++    require(test.state->queued.front().n_nodes == 1 &&
++        test.state->queued.front().nodes[0] == test.sum, "deferred copy ran after its own consumer");
++    test.copied = true;
++    return true;
++}
++
++static void run_case(ggml_backend_t cpu, bool enabled, bool prepare_output, bool evaluate_output, bool overlap = false) {
+     set_runtime(enabled ? "1" : "0");
+     deferred_backend deferred { cpu, {} };
+     ggml_backend_i iface = {};
+@@ -118,11 +130,13 @@ static void run_case(ggml_backend_t cpu, bool enabled, bool prepare_output, bool
+     observation test { &deferred, sum, output, b, prepare_output, evaluate_output };
+     ggml_backend_sched_set_prepare_callback(scheduler.get(), prepare, &test);
+     if (evaluate_output) { ggml_backend_sched_set_eval_callback(scheduler.get(), evaluate, &test); }
++    if (overlap) { ggml_backend_sched_set_deferred_copy_callback(scheduler.get(), deferred_copy, &test); }
+     deferred.synchronizations = 0;
+     require(ggml_backend_sched_graph_compute_async(scheduler.get(), graph) == GGML_STATUS_SUCCESS, "async test graph failed");
+     const unsigned expected = !enabled || prepare_output || evaluate_output ? 1 : 0;
+     require(deferred.synchronizations == expected, "unexpected graph-view synchronization count");
+     require(test.prepared == prepare_output && test.evaluated == evaluate_output, "callbacks were omitted");
++    require(test.copied == overlap, "deferred copy callback was omitted");
+     if (enabled && !evaluate_output) {
+         require(!deferred.queued.empty(), "preparation-only callback forced synchronous graph completion");
+     }
+@@ -160,6 +174,7 @@ int main() {
+         run_case(cpu.get(), true, false, false);
+         run_case(cpu.get(), true, false, true);
+         run_case(cpu.get(), true, true, false);
++        run_case(cpu.get(), false, false, false, true);
+         printf("PASS: async preparation preserves explicit host barriers and deferred outputs\n");
+     } catch (const std::exception & error) {
+         fprintf(stderr, "FAIL: %s\n", error.what());
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 917476d4e..f8e4e0eb4 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -455,9 +496,18 @@ struct llama_model_ram_cache::impl {
+         size_t next_slot = 0;
+         bool cuda_ordered = false;
+         llama_moe_upload_ring ring;
++        const ggml_backend_cuda_upload_api * overlap_api = nullptr;
++        bool (*overlap_begin)(void *, ggml_backend_t) = nullptr;
++        void * overlap_queue = nullptr;
++        size_t overlap_batches = 0;
++        bool overlap_attempted = false;
+         ~upload_staging() {
+             ring.drain([&](unsigned slot) { ggml_backend_event_synchronize(events[slot]); });
+             if (queue) { api->free(queue); }
++            if (overlap_queue) { overlap_api->free(overlap_queue); }
++            if (overlap_batches) {
++                LLAMA_LOG_INFO("moe_ram: independent CUDA upload batches = %zu\n", overlap_batches);
++            }
+             for (auto event : events) { if (event) { ggml_backend_event_free(event); } }
+         }
+     };
+@@ -1855,7 +2014,7 @@ void llama_model_ram_cache::backend_synchronized(ggml_backend_t backend) {
+ }
+ 
+ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector<llama_model_ram_copy> & copies,
+-                                      bool stream_ordered) {
++                                      bool stream_ordered, bool independent_upload) {
+     if (!backend) { throw std::runtime_error("MoE RAM cache: missing upload backend"); }
+     auto & p = *pimpl;
+     ++p.epoch;
+@@ -1881,12 +2040,29 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+     if (copies.empty() || (needed.empty() && !has_mapped && !p.fully_resident)) { return true; }
+     auto * upload = p.upload_buffer(backend);
+     if (!upload) {
++        if (independent_upload) { return false; }
+         if (!p.try_ensure(needed, true)) { return false; }
+         for (const auto & item : copies) {
+             copy(backend, item.src, item.dst, item.src_offset, item.dst_offset, item.size);
+         }
+         return true;
+     }
++    if (independent_upload) {
++        if (!upload->cuda_ordered || !upload->events[0] || !upload->events[1] || upload->queue) { return false; }
++        if (!upload->overlap_attempted) {
++            upload->overlap_attempted = true;
++            const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
++            const auto * api = reinterpret_cast<const ggml_backend_cuda_upload_api *>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_api"));
++            upload->overlap_begin = reinterpret_cast<decltype(upload->overlap_begin)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_begin_independent"));
++            if (api && api->version == 1 && upload->overlap_begin) {
++                upload->overlap_queue = api->create(backend);
++                upload->overlap_api = api;
++            }
++        }
++        if (!upload->overlap_queue) { return false; }
++    }
+     // The overlapping queue's readiness tracker expects private pages. If a
+     // future backend exposes it in this mode, decline before issuing any DMA.
+     if (has_mapped && upload->queue) { return false; }
+@@ -1979,6 +2155,19 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+         ggml_backend_event_synchronize(upload->events[slot]);
+         if (device) { ++p.h2d_slot_waits; p.elapsed(begin, p.h2d_wait_us); }
+     };
++    const auto * overlap_api = upload->overlap_api;
++    void * overlap_queue = independent_upload ? upload->overlap_queue : nullptr;
++    if (overlap_queue) {
++        // On this stream the last staging event precedes all independent
++        // gate/up work, so reclaiming the pinned slots does not wait for it.
++        upload->ring.drain(wait);
++        if (!upload->overlap_begin(overlap_queue, backend)) { return false; }
++    }
++    struct independent_guard {
++        const ggml_backend_cuda_upload_api * api;
++        void * queue;
++        ~independent_guard() { if (queue) { api->synchronize(queue); } }
++    } overlap_guard { overlap_api, overlap_queue };
+     unsigned slot = use_events ? upload->ring.acquire(backend, wait) : 0;
+     // During physical pressure use the existing direct reader/staging instead
+     // of faulting additional clean file pages into the system working set.
+@@ -1993,10 +2182,24 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+         p.elapsed(start, p.host_copy_us);
+     };
+     auto submit = [&](ggml_tensor * dst, size_t dest, size_t offset, size_t bytes) {
+-        ggml_backend_tensor_set_async(backend, dst, data_upload + slot*capacity + offset, dest, bytes);
++        const void * source = data_upload + slot*capacity + offset;
++        if (overlap_queue) {
++            if (!overlap_api->copy(overlap_queue, dst, source, dest, bytes)) {
++                throw std::runtime_error("MoE upload: independent transfer failed");
++            }
++        } else {
++            ggml_backend_tensor_set_async(backend, dst, source, dest, bytes);
++        }
+         p.uploaded(device_tensor(dst), bytes);
+     };
+     auto rotate = [&]() {
++        if (overlap_queue) {
++            if (!overlap_api->record(overlap_queue, slot) || !overlap_api->wait_host(overlap_queue, slot ^ 1)) {
++                throw std::runtime_error("MoE upload: independent source-slot wait failed");
++            }
++            slot ^= 1;
++            return;
++        }
+         if (!use_events) {
+             p.synchronize(backend, device);
+             return;
+@@ -2006,7 +2209,18 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+         slot = upload->ring.acquire(backend, wait);
+     };
+     llama_moe_stage_uploads(copies, capacity, chunk, stage, submit, rotate);
+-    if (stream_ordered && device && use_events && upload->cuda_ordered) {
++    if (overlap_queue) {
++        if (!overlap_api->end(overlap_queue, backend)) {
++            throw std::runtime_error("MoE upload: independent handoff failed");
++        }
++        // The recorded compute event now covers both pinned halves behind the
++        // copy-stream join. The normal staging path waits it before reuse.
++        const unsigned end_slot = upload->ring.acquire(backend, wait);
++        ggml_backend_event_record(upload->events[end_slot], backend);
++        upload->ring.recorded(backend);
++        overlap_guard.queue = nullptr;
++        ++upload->overlap_batches;
++    } else if (stream_ordered && device && use_events && upload->cuda_ordered) {
+         // CUDA enqueues the bank writes, slot map and dependent kernels on the
+         // same compute stream. Only reusing/freeing the pinned source needs a
+         // host wait. The final event covers every earlier packet in this batch.
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+index 65719d20c..111bb6548 100644
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -64,8 +64,10 @@ public:
+     void backend_synchronized(ggml_backend_t backend);
+     // With stream_ordered, a CUDA bank can be consumed immediately on the same
+     // stream. Other consumers retain the original completion contract.
++    // independent_upload requires the caller to have fenced all previous
++    // readers of the destination. It may return false on unsupported backends.
+     bool copy_batch(ggml_backend_t backend, const std::vector<llama_model_ram_copy> & copies,
+-                    bool stream_ordered = false);
++                    bool stream_ordered = false, bool independent_upload = false);
+     // Gather original quantized rows in caller order into the existing upload
+     // ring. Source pages may be processed in quota-bounded groups. Caller holds
+     // acquire(); unsupported backends/layouts return false before any upload.

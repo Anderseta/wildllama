@@ -16,6 +16,14 @@ These experiments are opt-in until representative Qwen4 runs establish a reprodu
 
 On the full Qwen4 Q4_K_M with MTP and a 5.5 GiB GPU expert bank, enabling bounded prefill and asynchronous preparation together exercised 1,152 direct layer batches. The run avoided 123 GiB of device-to-device expert copies and issued more expert uploads. All measured outputs matched. The warmed prompt with 768 tokens decoded at 45.94 tok/s with both changes enabled and 48.65 tok/s with the standard path. The 32-token prompt decoded at 43.68 and 44.45 tok/s, respectively. These figures exclude startup and prompt processing. Both options remain experimental.
 
+## Decode experiments
+
+- `WILDLLAMA_CUDA_Q6K_HEAD_REUSE=1` shares the unpacking of Q6_K weights across short output projections on SM120. It uses the current weights, output buffers, and per-position accumulation order. The dispatch covers vocabulary-sized projections with input width 2,048 and two to five positions, including an MTP anchor and up to four proposals. Set `WILDLLAMA_CUDA_Q6K_HEAD_REUSE_TRACE=1` to confirm dispatch for each position count.
+- `WILDLLAMA_MOE_OVERLAP_DOWN=1` can start gate/up projections for a short mixed-cache window and transfer missing down-projection weights on a separate CUDA stream. An event orders the first consumer of the down bank. It reuses the original pinned staging storage and applies only when all graph and placement requirements are met. `deferred down-bank batches` accounts for scheduler dispatch and `independent CUDA upload batches` confirms the side stream was used.
+- `WILDLLAMA_ENGRAM_EARLY_READ=1` submits exact direct reads before the preceding layer runs on eligible Qwen4 text windows. It uses a spare slot in the existing host I/O ring, up to 128 KiB per window. Page admission and validation remain at the demand site. `engram_prefetch` reports reads submitted, reused and ready when needed.
+
+For MTP depth comparisons, hold GPU layer placement fixed. If reserving space for a deeper window moves a layer to the CPU, that run measures a different placement. Compare within the largest common expert bank that keeps all layers on the GPU and record the original-profile fit separately.
+
 ## Route reuse and wait measurements
 
 The managed weight path now reuses the latest exact ID snapshot between projections that use the same tensor within one graph evaluation. Snapshots are bounded and discarded before another graph can use them. Turn reuse off with `WILDLLAMA_MOE_REUSE_MANAGED_ROUTES=0` for an A/B comparison. In the synthetic Qwen4 run this cut reads of managed route IDs from 414 to 138, with identical tokens, top-eight log probabilities and private-cache I/O volumes.

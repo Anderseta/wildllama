@@ -1,0 +1,433 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 917476d4e1b754b95c8a7d9d3dea014782fe09ff..551aaed2362b1b425684ef577c51c27a1621f9af 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -408,8 +408,49 @@ struct llama_model_ram_cache::impl {
+     uint64_t completed_warm_bytes = 0;
+     region * warm_region = nullptr;
+     size_t warm_first = 0, warm_count = 0, warm_prefix = 0;
+-    size_t demand_depth() const { return io_depth - (warm_region != nullptr); }
+     static constexpr size_t warm_slot = io_depth - 1;
++    // Engram shares the last existing locked staging slot with expert
++    // lookahead. Pending operations own only bytes in this slot, not pages.
++    static constexpr size_t max_early_rows = 16;
++    static constexpr size_t max_early_bytes = 128 * 1024;
++    struct early_row_read {
++        read_request request;
++        llama_model_ram_read_plan plan;
++        size_t staging_offset = 0;
++        bool claimed = false;
++    };
++    std::unique_ptr<std::array<early_row_read, max_early_rows>> early_rows;
++    size_t active_early_rows = 0;
++    uint64_t early_rows_issued = 0, early_rows_reused = 0, early_rows_ready = 0;
++    bool early_rows_failed = false;
++
++    bool spare_busy() const { return warm_region || active_early_rows; }
++    size_t demand_depth() const { return io_depth - spare_busy(); }
++
++    early_row_read * matching_early_row(const llama_model_ram_read_plan & plan) {
++        if (!active_early_rows) { return nullptr; }
++        for (auto & read : *early_rows) {
++            if (!read.claimed && read.plan.bytes == plan.bytes && read.plan.offset == plan.offset && read.plan.file == plan.file) {
++                read.claimed = true;
++                early_rows_ready += read.request.ready();
++                return &read;
++            }
++        }
++        return nullptr;
++    }
++
++    void clear_early_rows() noexcept {
++        if (!active_early_rows) { return; }
++        for (auto & read : *early_rows) {
++            if (!read.plan.bytes) { continue; }
++            try {
++                if (read.request.ready()) { bytes_read += read.request.finish(); }
++                else { read.request.drain(); }
++            } catch (...) { /* A demand read retains its own error handling. */ }
++            read.plan = {};
++        }
++        active_early_rows = 0;
++    }
+ 
+     size_t poll_warm(bool adopt) {
+         if (!warm_region || !requests[warm_slot].ready()) return 0;
+@@ -535,6 +576,7 @@ struct llama_model_ram_cache::impl {
+         }
+     }
+     ~impl() {
++        clear_early_rows();
+         for (auto & request : requests) { request.drain(); }
+         upload_buffers.clear();
+         // Releasing each reservation also releases its locked pages.
+@@ -606,8 +648,10 @@ struct llama_model_ram_cache::impl {
+         if (size > io_size) { throw std::runtime_error("MoE RAM cache: I/O request exceeds staging capacity"); }
+         size_t base = offset / alignment * alignment;
+         size_t prefix = offset - base;
++        const size_t bytes = round_up(prefix + size, alignment);
++        if (active_early_rows && bytes > warm_slot * (io_chunk + alignment)) { clear_early_rows(); }
+         const int64_t start = clock();
+-        size_t got = readers[file]->read_at(staging, round_up(prefix + size, alignment), base);
++        size_t got = readers[file]->read_at(staging, bytes, base);
+         elapsed(start, io_wait_us);
+         ++read_calls;
+         bytes_read += got;
+@@ -978,9 +1022,20 @@ struct llama_model_ram_cache::impl {
+             bool committed = false;
+             size_t window_start = 0, window_bytes = 0;
+             byte_span locked = {};
++            early_row_read * early = nullptr;
+         };
+         std::array<load_job, io_depth> jobs;
+         const bool coalesce = pooled && llama_moe_runtime::option("WILDLLAMA_MOE_READ_COALESCE");
++        const size_t depth = demand_depth();
++        auto start_read = [&](size_t slot, const llama_model_ram_read_plan & plan) {
++            const int64_t start = clock();
++            requests[slot].start(*readers[plan.file], staging + slot*(io_chunk + alignment), plan.bytes, plan.offset);
++            elapsed(start, io_submit_us);
++            ++read_calls;
++        };
++        auto request_for = [&](size_t slot) -> read_request & {
++            return jobs[slot].early ? jobs[slot].early->request : requests[slot];
++        };
+         size_t i = 0;
+         auto submit = [&] {
+             while (i < needed.size()) {
+@@ -1050,11 +1105,8 @@ struct llama_model_ram_cache::impl {
+                 if (!pooled) { elapsed(start, commit_us); }
+                 job.committed = true;
+                 if (!pooled) { resident += job.locked.size; peak = std::max(peak, resident); }
+-                start = clock();
+-                requests[slot].start(*readers[r.file], staging + slot*(io_chunk + alignment),
+-                                     job.read.bytes, job.read.offset);
+-                elapsed(start, io_submit_us);
+-                ++read_calls;
++                job.early = r.kind == weight_kind::engram ? matching_early_row(job.read) : nullptr;
++                if (!job.early) { start_read(slot, job.read); }
+                 i = end;
+                 return true;
+             }
+@@ -1065,25 +1117,40 @@ struct llama_model_ram_cache::impl {
+             size_t slot = io_depth;
+             while (slot == io_depth) {
+                 for (size_t j = 0; j < io_depth; ++j) {
+-                    if (jobs[j].committed && requests[j].ready()) { slot = j; break; }
++                    if (jobs[j].committed && request_for(j).ready()) { slot = j; break; }
+                 }
+ #ifdef _WIN32
+                 if (slot == io_depth) {
+                     HANDLE events[io_depth]; DWORD count = 0;
+-                    for (size_t j = 0; j < io_depth; ++j) { if (jobs[j].committed) { events[count++] = requests[j].ov.hEvent; } }
++                    for (size_t j = 0; j < io_depth; ++j) { if (jobs[j].committed) { events[count++] = request_for(j).ov.hEvent; } }
+                     const DWORD result = WaitForMultipleObjects(count,events,FALSE,INFINITE);
+                     if (result == WAIT_FAILED) { throw std::runtime_error("MoE RAM cache: completion wait failed"); }
+                 }
+ #endif
+             }
+             auto & job = jobs[slot];
+-            const size_t got = requests[slot].finish();
++            size_t got = 0;
++            const uint8_t * input = staging + slot*(io_chunk + alignment);
++            if (job.early) {
++                try { got = job.early->request.finish(); } catch (...) { /* Retry through demand. */ }
++                job.early->plan = {};
++                --active_early_rows;
++                if (got >= job.read.required) {
++                    input = staging + warm_slot*(io_chunk + alignment) + job.early->staging_offset;
++                    ++early_rows_reused;
++                } else {
++                    bytes_read += got;
++                    start_read(slot, job.read);
++                    got = requests[slot].finish();
++                }
++            } else {
++                got = requests[slot].finish();
++            }
+             elapsed(start, io_wait_us);
+             bytes_read += got;
+             llama_runtime_activity::ram(resident, limit + mapped_charge, bytes_read, h2d_bytes);
+             if (got < job.read.required) { throw std::runtime_error("MoE RAM cache: truncated queued GGUF read"); }
+             start = clock();
+-            const uint8_t * input = staging + slot*(io_chunk+alignment);
+             if (pooled) {
+                 for (page * p : job.ready) {
+                     const size_t offset = p->index*page_size;
+@@ -1110,19 +1177,21 @@ struct llama_model_ram_cache::impl {
+                 p->position = it;
+             }
+             probation.splice(probation.end(), job.ready);
++            job.early = nullptr;
+             job.committed = false;
+         };
+         try {
+             const auto ready = [&] { if (on_ready) { on_ready(); } };
+             if constexpr (io_depth > 1) {
+-                if (warm_region) llama_model_ram_run_io<io_depth - 1>(submit, complete, ready);
++                if (depth < io_depth) llama_model_ram_run_io<io_depth - 1>(submit, complete, ready);
+                 else llama_model_ram_run_io<io_depth>(submit, complete, ready);
+             } else {
+                 llama_model_ram_run_io<io_depth>(submit, complete, ready);
+             }
+         } catch (...) {
+             // I/O must finish before its buffers or destination pages can be released.
+-            for (size_t j = 0; j < demand_depth(); ++j) { requests[j].drain(); }
++            for (size_t j = 0; j < depth; ++j) { requests[j].drain(); }
++            clear_early_rows();
+             for (auto & job : jobs) {
+                 if (job.committed) {
+                     try {
+@@ -1181,6 +1250,11 @@ void llama_model_ram_cache::report(bool periodic) const {
+     LLAMA_LOG_INFO("moe_ram: limit = %.2f MiB, resident = %.2f MiB, peak = %.2f MiB, hits = %llu, misses = %llu, SSD reads = %.2f MiB\n",
+         (p.limit + p.mapped_charge) / 1048576.0, p.resident / 1048576.0, p.peak / 1048576.0,
+         (unsigned long long) p.hits, (unsigned long long) p.misses, p.bytes_read / 1048576.0);
++    if (p.early_rows_issued && (!periodic || p.diagnostics)) {
++        LLAMA_LOG_INFO("engram_prefetch: issued = %llu, reused = %llu, ready at demand = %llu\n",
++                       (unsigned long long) p.early_rows_issued, (unsigned long long) p.early_rows_reused,
++                       (unsigned long long) p.early_rows_ready);
++    }
+     if (p.diagnostics) {
+         LLAMA_LOG_INFO("moe_ram: demand page misses while diagnostics enabled: experts = %llu, per-layer embeddings = %llu (%zu-byte pages)\n",
+             (unsigned long long) p.expert_page_misses, (unsigned long long) p.engram_page_misses, page_size);
+@@ -1598,6 +1672,7 @@ void llama_model_ram_cache::begin_evaluation(llama_moe_wait_sample * wait, bool
+ }
+ 
+ void llama_model_ram_cache::end_evaluation() {
++    pimpl->clear_early_rows();
+     pimpl->wait_sample = nullptr;
+     pimpl->reuse_routes = false;
+     pimpl->route_indices = nullptr;
+@@ -1778,7 +1853,7 @@ size_t llama_model_ram_cache::warm_spare(const llama_model_ram_range & range, si
+     if constexpr (io_depth == 1) return 0;
+     auto & p = *pimpl;
+     if (p.warm_region) p.discard_completed_warm();
+-    if (p.warm_region || !p.pooled || p.poisoned || budget < page_size + alignment || !range.tensor || !range.size) return 0;
++    if (p.spare_busy() || !p.pooled || p.poisoned || budget < page_size + alignment || !range.tensor || !range.size) return 0;
+     auto * r = p.find(range.tensor);
+     if (!r || range.offset > ggml_nbytes(range.tensor) || range.size > ggml_nbytes(range.tensor) - range.offset) return 0;
+     const size_t start = checked_add(uintptr_t(range.tensor->data) - uintptr_t(r->data), range.offset);
+@@ -1813,6 +1888,81 @@ size_t llama_model_ram_cache::finish_warm_spare(bool wanted) {
+     return pimpl->poll_warm(wanted);
+ }
+ 
++bool llama_model_ram_cache::can_prefetch_engram_rows(const ggml_tensor * tensor) const {
++    if constexpr (io_depth == 1) { return false; }
++    if (!tensor || pimpl->pooled || !tensor->nb[1] || !ggml_is_matrix(tensor) || !ggml_is_contiguous(tensor)) { return false; }
++    const auto * r = pimpl->find(tensor);
++    return r && tensor->data == r->data && r->kind == impl::weight_kind::engram && !r->windows.empty() &&
++        r->size / tensor->nb[1] == size_t(tensor->ne[1]) && r->size % tensor->nb[1] == 0;
++}
++
++void llama_model_ram_cache::prefetch_engram_rows(const ggml_tensor * tensor, const int32_t * rows, size_t count) {
++    if constexpr (io_depth == 1) { return; }
++    if (!rows || !count || count > 320) { return; } // five rows with at most 64 PLE heads per row
++    const auto guard = acquire();
++    auto & p = *pimpl;
++    if (p.early_rows_failed || p.poisoned || p.fully_resident || p.spare_busy() ||
++            !can_prefetch_engram_rows(tensor)) { return; }
++
++    const auto & r = *p.find(tensor);
++    const size_t row_bytes = tensor->nb[1];
++    struct fragment { size_t pos; uint16_t first, last; };
++    std::vector<fragment> fragments;
++    try {
++        fragments.reserve(count);
++        for (size_t i = 0; i < count; ++i) {
++            if (rows[i] < 0 || rows[i] >= tensor->ne[1]) { return; }
++            const size_t from = size_t(rows[i]) * row_bytes;
++            const size_t last = from + row_bytes - 1;
++            for (size_t pos = from / page_size; pos <= last / page_size; ++pos) {
++                if (r.pages[pos].resident) { continue; }
++                const size_t base = pos * page_size;
++                fragments.push_back({pos, uint16_t(std::max(from, base) - base),
++                    uint16_t(std::min(last, base + page_size - 1) - base)});
++            }
++        }
++        if (fragments.empty()) { return; }
++        std::sort(fragments.begin(), fragments.end(), [](const fragment & a, const fragment & b) { return a.pos < b.pos; });
++
++        size_t used = 0;
++        for (size_t i = 0; i < fragments.size() && p.active_early_rows < p.max_early_rows;) {
++            const auto first = fragments[i++];
++            impl::row_window window{first.first, first.last, 0, 0};
++            while (i < fragments.size() && fragments[i].pos == first.pos) {
++                window.first = std::min(window.first, fragments[i].first);
++                window.last = std::max(window.last, fragments[i].last);
++                ++i;
++            }
++            const size_t file_offset = r.offset + first.pos * page_size;
++            const auto span = window.requested_sectors(file_offset, r.bytes_at(first.pos));
++            llama_model_ram_read_plan plan;
++            if (!plan.append(r.file, file_offset + span.offset, span.size, alignment, p.max_early_bytes - used, 0)) { continue; }
++            if (!p.early_rows) { p.early_rows = std::make_unique<std::array<impl::early_row_read, impl::max_early_rows>>(); }
++            bool duplicate = false;
++            for (size_t j = 0; j < p.active_early_rows; ++j) {
++                const auto & prior = (*p.early_rows)[j].plan;
++                duplicate |= prior.offset == plan.offset && prior.bytes == plan.bytes;
++            }
++            if (duplicate) { continue; }
++            auto & read = (*p.early_rows)[p.active_early_rows];
++            const int64_t start = p.clock();
++            read.request.start(*p.readers[r.file], p.staging + p.warm_slot*(io_chunk + alignment) + used, plan.bytes, plan.offset);
++            p.elapsed(start, p.io_submit_us);
++            read.plan = plan;
++            read.staging_offset = used;
++            read.claimed = false;
++            used += plan.bytes;
++            ++p.active_early_rows;
++            ++p.early_rows_issued;
++            ++p.read_calls;
++        }
++    } catch (...) {
++        // Unavailable overlapped I/O or resources must leave ordinary demand usable.
++        p.early_rows_failed = true;
++        p.clear_early_rows();
++    }
++}
++
+ bool llama_model_ram_cache::prefetch(const std::vector<llama_model_ram_range> & ranges) {
+     auto & p = *pimpl;
+     ++p.epoch;
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+index 65719d20c716f39aad58b39e5367ede1da10d299..158140aa896d8195ca985e7232c2eee5793dd077 100644
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -74,6 +74,10 @@ public:
+     // pages from a validated weight range and may not evict a demand page.
+     size_t warm_spare(const llama_model_ram_range & range, size_t max_read);
+     size_t finish_warm_spare(bool wanted);
++    // Submit exact Engram sectors into the spare I/O staging slot. Demand
++    // still owns page admission, validation and the synchronous fallback.
++    bool can_prefetch_engram_rows(const ggml_tensor * tensor) const;
++    void prefetch_engram_rows(const ggml_tensor * tensor, const int32_t * rows, size_t count);
+     uint64_t read_bytes_locked() const;
+     bool prefetch(const std::vector<llama_model_ram_range> & ranges);
+     void device_residency(const ggml_tensor * tensor, size_t offset, size_t size, bool resident);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 7c55f23df56ed43754c079283f59b5a8db1f0c8a..40b2425ff68c714e4cfefbe19e8a027ce14de456 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cstdlib>
+ #include <cstring>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+@@ -16,6 +17,15 @@ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid,
+     }
+ }
+ 
++static bool qwen4exp_early_engram(const llama_model & model, const llama_ubatch & ubatch) {
++    static const bool enabled = [] {
++        const char * option = std::getenv("WILDLLAMA_ENGRAM_EARLY_READ");
++        return option && std::strcmp(option, "1") == 0;
++    }();
++    return enabled && ubatch.n_tokens <= 5 && ubatch.n_seqs_unq == 1 && ubatch.token && !ubatch.is_mixed() &&
++        !model.hparams.is_ple(0) && model.ram_cache && model.ram_cache->can_prefetch_engram_rows(model.per_layer_tok_embd);
++}
++
+ // get_arr() copies a short array as-is, leaving a zero tail the n-gram hash silently drops
+ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32_t n_min) {
+     uint32_t n_arr = 0;
+@@ -465,11 +475,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+                 "the indexer cache must track the attention cache cell for cell");
+     }
+ 
++    const bool early_engram = qwen4exp_early_engram(model, ubatch);
+     ggml_tensor * ple_emb = nullptr;
+     if (hparams.ple_n_heads > 0) {
+         ple_emb = build_inp_ple(mctx_hyb);
+         // make sure ple_emb and build_inp_embd are in the same graph split
+-        ggml_build_forward_expand(gf, ple_emb);
++        if (!early_engram) { ggml_build_forward_expand(gf, ple_emb); }
+     }
+ 
+     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+@@ -519,6 +530,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+         }
+ 
+         if (hparams.is_ple(il)) {
++            if (early_engram) {
++                // Schedule the preceding layer before demanding the exact
++                // rows that set_input() sent to the direct I/O queue.
++                ggml_build_forward_expand(gf, res_hc);
++                ggml_build_forward_expand(gf, ple_emb);
++            }
+             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+         }
+ 
+@@ -1373,15 +1390,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+ 
+ class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
+ public:
+-    llm_graph_input_qwen4exp_ple(const llama_model & model,
+-                        const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
++    llm_graph_input_qwen4exp_ple(const llama_model & model, const llama_kv_cache_context * mctx, bool early)
++        : model(model), mctx(mctx), early(early) {}
+     virtual ~llm_graph_input_qwen4exp_ple() = default;
+ 
+     void set_input(const llama_ubatch * ubatch) override;
+ 
+     bool can_reuse(const llm_graph_params & params) override {
+         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
++        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens &&
++            early == qwen4exp_early_engram(model, params.ubatch);
+     }
+ 
+     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+@@ -1390,6 +1408,7 @@ public:
+ 
+     // the predecessor tokens live in the attention KV cells (ext.tok)
+     const llama_kv_cache_context * mctx;
++    const bool early;
+ 
+     // scratch, reused across set_input() calls
+     std::vector<llama_token> prev;
+@@ -1453,7 +1472,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+         ggml_tensor * ple = model.per_layer_tok_embd;
+ 
+         const bool prefetch = model.can_prefetch.count(ple);
+-        if (prefetch) {
++        if (early) {
++            model.ram_cache->prefetch_engram_rows(ple, idx.data(), idx.size());
++        } else if (prefetch) {
+             llama_prefetch_rows(ple, idx.data(), idx.size());
+         }
+     }
+@@ -1522,7 +1543,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+     const int64_t n_heads = hparams.ple_n_heads;
+ 
+     // the attention cells see every ubatch regardless of the layer types
+-    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
++    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn(), qwen4exp_early_engram(model, ubatch));
+ 
+     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+     ggml_set_input(ple_inp->rows);
+diff --git a/tests/test-moe-ram.cpp b/tests/test-moe-ram.cpp
+index bbc24b774d334daa47a46ccc678e6b06616f45c2..f5783f0a61c148288d24df378c50a9c067f757bf 100644
+--- a/tests/test-moe-ram.cpp
++++ b/tests/test-moe-ram.cpp
+@@ -155,7 +155,20 @@ static void test_engram_rows(const llama_files & files, ggml_context * ctx, cons
+                 "Engram gather differs from GGUF bytes");
+     };
+     const size_t row = table->nb[1];
++    const bool early = cache.can_prefetch_engram_rows(table);
++    const int32_t first_row = 3;
++    if (early) {
++        const auto before = cache.stats();
++        cache.prefetch_engram_rows(table, &first_row, 1);
++        const auto issued = cache.stats();
++        require(issued.read_calls == before.read_calls + 1 && issued.resident == before.resident,
++                "early Engram read did not share staging without admitting a page");
++    }
+     check(3 * row, row);
++    if (early) {
++        require(cache.stats().read_calls == 1, "demand reread the Engram sector already in flight");
++        cache.end_evaluation();
++    }
+     const uint64_t first = cache.stats().bytes_read;
+     const bool enabled = !std::getenv("WILDLLAMA_ENGRAM_SECTOR_READS") ||
+                          std::strcmp(std::getenv("WILDLLAMA_ENGRAM_SECTOR_READS"), "0") != 0;
