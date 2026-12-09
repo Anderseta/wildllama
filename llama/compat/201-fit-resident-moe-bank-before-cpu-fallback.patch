@@ -1,0 +1,96 @@
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 3b1c6b46e..c22fb6c41 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -13,6 +13,8 @@
+ #include <cassert>
+ #include <stdexcept>
+ #include <cinttypes>
++#include <cstdlib>
++#include <cstring>
+ #include <functional>
+ #include <set>
+ #include <string>
+@@ -236,6 +238,7 @@ static void common_params_fit_impl(
+ 
+     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
+     uint32_t n_ctx_extra = 0;  // context that memory was measured at
++    bool extra_measured = extra == nullptr;
+ 
+     // the extra model competes for the same memory as the main model, add it to every measurement
+     // its memory is measured again whenever the context it follows changes
+@@ -265,6 +268,7 @@ static void common_params_fit_impl(
+                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
+                 dmds_extra = dmds_t(target_devs.size() + 1);
+                 n_ctx_extra = n_ctx_target;
++                extra_measured = false;
+                 return;
+             }
+ 
+@@ -287,6 +291,7 @@ static void common_params_fit_impl(
+             }
+ 
+             n_ctx_extra = n_ctx_target;
++            extra_measured = true;
+         }
+ 
+         for (size_t id = 0; id < dmds.size(); id++) {
+@@ -455,11 +460,26 @@ static void common_params_fit_impl(
+                 try_bank(dmds_full, cacheable_experts);
+                 return;
+             }
+-            // Independent loop states consume more context memory. Try a smaller
+-            // expert bank before moving computation off the GPU. Measure the graph
+-            // with the draft/projector and never exceed the specified bank budget.
+             const char * loop = std::getenv("WILDLLAMA_QWEN4_LOOP");
+-            if (!fixed_placement && loop && std::strcmp(loop, "t3") == 0 && hp_ngl == 72 && mparams->moe_ram_limit && cparams->moe_cache_size > 0) {
++            const bool looped_bank = loop && std::strcmp(loop, "t3") == 0 && hp_ngl == 72;
++            bool resident_bank = false;
++#if defined(_WIN32) && defined(_MSC_VER)
++            if (!looped_bank && !fixed_placement && !mparams->gpu_exclusive && extra_measured && hp_nex &&
++                    mparams->moe_ram_limit && mparams->n_gpu_layers == default_mparams.n_gpu_layers) {
++                // Match the resident-weight loader's precedence over the legacy switch.
++                const char * mode = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
++                const char * legacy = std::getenv("WILDLLAMA_MOE_RESIDENT_WEIGHTS");
++                const bool resident = mode && *mode ? std::strcmp(mode, "resident") == 0 :
++                        legacy && std::strcmp(legacy, "1") == 0;
++                const auto reg = ggml_backend_dev_backend_reg(devs[0]);
++                resident_bank = resident && reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
++            }
++#endif
++            // Bound the expert bank before moving computation off the GPU.
++            // Re-probe the graph, including the draft, and reserve projector and KV workspace separately.
++            if (!fixed_placement && (looped_bank || resident_bank) && mparams->moe_ram_limit &&
++                    cparams->moe_cache_size > 0 && cparams->moe_cache_size <= uint64_t(INT64_MAX)) {
++                const char * policy = looped_bank ? "Looped T3" : "Resident MoE";
+                 const int64_t deficit = margins[0] - projected_free_per_device[0] + int64_t(kv_workspace);
+                 const int64_t bank = int64_t(cparams->moe_cache_size) - deficit - 64*MiB;
+                 if (bank >= 256*MiB) {
+@@ -469,13 +489,24 @@ static void common_params_fit_impl(
+                         auto measured = common_get_device_memory_data_impl(path_model, mparams, &trial, devs,
+                                 hp_ngl, hp_nct, hp_nex, log_level, projection);
+ 
+-                        if (int64_t(measured[0].free) - int64_t(measured[0].mb.total()) - int64_t(kv_workspace) >= margins[0]) {
++                        const auto & gpu = measured.front();
++                        bool fits = int64_t(gpu.free) - int64_t(gpu.mb.total()) - int64_t(kv_workspace) >= margins[0];
++                        if (resident_bank) {
++                            // Recompute the cap from the new free-memory reading as other processes may have changed it.
++                            const size_t cap = mparams->gpu_vram_limit_mib < (SIZE_MAX >> 20) ?
++                                    mparams->gpu_vram_limit_mib * size_t(MiB) : SIZE_MAX;
++                            const size_t reserved = (vision ? vision->bytes_on(devs[0]) : 0) + kv_workspace;
++                            const size_t room = llama_moe_budget::available_bank(gpu.free, margins_s[0], cap, reserved, 0, SIZE_MAX);
++                            fits = extra_measured && gpu.mb.total() <= room;
++                        }
++                        if (fits) {
+                             cparams->moe_cache_size = trial.moe_cache_size;
+-                            LOG_INF("%s: Looped T3 fitted expert bank to %zu MiB, retaining GPU layers\n", __func__, trial.moe_cache_size / MiB);
++                            LOG_INF("%s: %s fitted expert bank to %zu MiB, retaining GPU layers\n",
++                                    __func__, policy, trial.moe_cache_size / MiB);
+                             return;
+                         }
+                     } catch (const std::exception & e) {
+-                        LOG_WRN("%s: Looped expert-bank fit: %s\n", __func__, e.what());
++                        LOG_WRN("%s: %s expert-bank fit: %s\n", __func__, policy, e.what());
+                     }
+                 }
+             }

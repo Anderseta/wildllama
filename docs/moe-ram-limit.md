@@ -27,6 +27,20 @@ Units are MiB; 10240 MiB = 10 GiB. Zero restores ordinary loading. Fractions,
 negative values, invalid units, and values above 2097151 MiB are rejected.
 The native runner accepts `--moe-ram-limit-mib` too.
 
+### Resident host weights on Windows
+
+`WILDLLAMA_MOE_FILE_EXPERTS=resident` loads all managed host weights into locked
+RAM, including file-backed per-layer embeddings. The loader checks the weight
+quota and current physical RAM and commit before it locks the pages. The weight
+quota caps this region. CUDA working memory, other runner allocations and other
+applications also count against system headroom.
+
+With automatic placement on a single CUDA device, fitting can reduce the
+requested expert bank before moving a compute layer to the CPU. The fit checks
+the resulting model, draft and projector projections and the KV workspace
+reserve. The configured bank is the upper bound. Explicit layer placement
+retains its existing behavior.
+
 `LLAMA_ARG_NO_WARMUP=1` forwards the native `--no-warmup` flag. The native
 warmup argument has no environment binding, so merely passing that environment
 variable to an unmodified runner has no effect. Skipping the optional dummy run
