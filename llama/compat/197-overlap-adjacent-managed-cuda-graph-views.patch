@@ -1,0 +1,92 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index bc9a9d1af..a8bb78878 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1940,7 +1940,8 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
+         ggml_backend_buffer_is_host(t->buffer);
+ }
+ 
+-static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
++static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
++        struct ggml_tensor * input, bool cuda_route_fence = false) {
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+@@ -1957,6 +1958,18 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         return;
+     }
+ 
++    const bool host_weight = sched->callback_copy && ggml_backend_sched_is_host_weight(input);
++    const auto * first = split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
++    const bool route_callback = cuda_route_fence && host_weight && first &&
++        ggml_moe_cache_route::is_normal_lookup(first) && first->src[0] == input_cpy;
++    if (route_callback &&
++            sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
++        // The normal route callback reads its IDs on this stream and fences
++        // before planning or overwriting the bank. A separate pre-copy wait
++        // serializes the same work twice. A declined callback falls through.
++        return;
++    }
++
+     // wait for the split backend to finish using the input before overwriting it
+     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+@@ -1964,7 +1977,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         ggml_backend_synchronize(split_backend);
+     }
+ 
+-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
++    if (host_weight && !route_callback &&
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+         return;
+     }
+@@ -1987,6 +2000,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     struct ggml_backend_sched_split * splits = sched->splits;
+     const char * runtime = getenv("WILDLLAMA_MOE_RUNTIME");
+     const bool async_prepare = runtime && strcmp(runtime, "1") == 0;
++    // Allow adjacent views on one CUDA stream to keep their normal stream
++    // ordering. The host callbacks and boundaries between devices retain the
++    // existing barriers. Exclude parallel copies and custom eval callbacks.
++    static const bool async_cuda_requested = [] {
++        const char * value = getenv("WILDLLAMA_MOE_ASYNC_PREPARE");
++        return value && strcmp(value, "1") == 0;
++    }();
++    bool async_cuda = false;
++    if (async_cuda_requested && !async_prepare && !sched->gpu_exclusive && sched->callback_prepare &&
++            !sched->callback_eval && sched->n_backends == 2 && sched->n_copies == 1) {
++        const auto device = ggml_backend_get_device(sched->backends[0]);
++        const auto reg = ggml_backend_dev_backend_reg(device);
++        async_cuda = reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
++    }
+ 
+     int prev_backend_id = -1;
+ 
+@@ -2014,7 +2041,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         }
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id], async_cuda && split_backend_id == 0);
+             }
+         }
+ 
+@@ -2064,12 +2091,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                 }
+ 
+                 // A real preparation synchronizes before it mutates host data.
+-                // Only an evaluation callback requesting results needs the
+-                // post-view host barrier; otherwise retain backend stream order.
+-                if (!async_prepare || need) {
++                // CUDA views can continue on the same stream or return to the
++                // caller asynchronously. Keep the old fence before a backend
++                // change, including work backed by pinned CPU buffers.
++                const bool stays_on_cuda = async_cuda && split_backend_id == 0 &&
++                    (j1 + 1 < split->graph.n_nodes || split_id + 1 == sched->n_splits ||
++                     splits[split_id + 1].backend_id == split_backend_id);
++                if ((!async_prepare && !stays_on_cuda) || need) {
+                     ggml_backend_synchronize(split_backend);
+                 }
+ 
+                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+                     break;
+                 }
