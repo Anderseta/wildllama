@@ -22,6 +22,12 @@ When a pooled copy spans adjacent resident slots, staging copies that span in
 one operation. Scattered slots remain separate, and the amount of pinned
 staging memory and the RAM pool quota are unchanged.
 
+For fully resident host weights with CUDA events, large transfer batches can
+use two 4 MiB staging slots. Smaller batches still use 2 MiB per slot. Allocation
+failure falls back to the standard buffer. The added 4 MiB is pinned host
+staging, outside the expert-weight cache and the VRAM budget. Set
+`WILDLLAMA_MOE_WIDE_UPLOAD_SLOTS=0` to use the standard size for comparison.
+
 If the selected page union exceeds the existing RAM budget or contains an
 unmanaged source, batch admission performs no uploads. The normal cache then
 uses its established prefetch and per-run managed/direct-copy fallback. Failed

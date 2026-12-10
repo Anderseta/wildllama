@@ -1,0 +1,89 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 4b8872236..1863a3bea 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -490,6 +490,7 @@ struct llama_model_ram_cache::impl {
+ 
+     struct upload_staging {
+         ggml_backend_buffer_ptr buffer;
++        size_t slot_stride = io_size / 2;
+         ggml_backend_event_t events[2] = { nullptr, nullptr };
+         const ggml_backend_cuda_upload_api * api = nullptr;
+         void * queue = nullptr;
+@@ -617,13 +618,27 @@ struct llama_model_ram_cache::impl {
+             if (props.caps.host_buffer && props.caps.async) {
+                 const auto type = ggml_backend_dev_host_buffer_type(device);
+                 if (type && ggml_backend_buft_is_host(type)) {
+-                    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(type, io_size));
++                    const auto reg = ggml_backend_dev_backend_reg(device);
++                    const bool cuda_ordered = props.caps.events && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
++                    ggml_backend_buffer_ptr buffer;
++                    const char * wide_slots = std::getenv("WILDLLAMA_MOE_WIDE_UPLOAD_SLOTS");
++                    // Keep two event-protected slots. Wider packets amortize
++                    // slot waits when large batches gather already-resident weights.
++                    // Mapped, paged and independent queues retain their staging policy.
++                    if (fully_resident && cuda_ordered && (!wide_slots || std::strcmp(wide_slots, "0") != 0)) {
++                        buffer.reset(ggml_backend_buft_alloc_buffer(type, 2*io_size));
++                        if (buffer && ggml_backend_buffer_get_type(buffer.get()) == type) {
++                            it->second.slot_stride = io_size;
++                        } else {
++                            buffer.reset();
++                        }
++                    }
++                    if (!buffer) { buffer.reset(ggml_backend_buft_alloc_buffer(type, io_size)); }
+                     // A backend may silently fall back to pageable CPU memory.
+                     if (buffer && ggml_backend_buffer_get_type(buffer.get()) == type) {
+                         upload_buffer_bytes += ggml_backend_buffer_get_size(buffer.get());
+                         it->second.buffer = std::move(buffer);
+                         if (pooled && llama_moe_runtime::option("WILDLLAMA_MOE_UPLOAD_OVERLAP")) {
+-                            auto reg = ggml_backend_dev_backend_reg(device);
+                             auto get = reinterpret_cast<const ggml_backend_cuda_upload_api *>(
+                                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_api"));
+                             if (get && get->version == 1) {
+@@ -636,8 +651,7 @@ struct llama_model_ram_cache::impl {
+                             }
+                         }
+                         if (props.caps.events) {
+-                            const auto reg = ggml_backend_dev_backend_reg(device);
+-                            it->second.cuda_ordered = std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
++                            it->second.cuda_ordered = cuda_ordered;
+                             for (auto & event : it->second.events) { event = ggml_backend_event_new(device); }
+                             if (!it->second.events[0] || !it->second.events[1]) {
+                                 for (auto & event : it->second.events) {
+@@ -645,7 +659,8 @@ struct llama_model_ram_cache::impl {
+                                 }
+                             }
+                         }
+-                        LLAMA_LOG_INFO("moe_ram: %s pinned upload buffer = %zu bytes\n", ggml_backend_dev_name(device), io_size);
++                        LLAMA_LOG_INFO("moe_ram: %s pinned upload buffer = %zu bytes\n",
++                            ggml_backend_dev_name(device), ggml_backend_buffer_get_size(it->second.buffer.get()));
+                     }
+                 }
+             }
+@@ -2163,7 +2178,8 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+     } guard { backend, p, device, upload->ring };
+     uint8_t * data_upload = (uint8_t *) ggml_backend_buffer_get_base(upload->buffer.get());
+     const bool use_events = upload->events[0] && upload->events[1];
+-    const size_t capacity = use_events ? io_size/2 : io_size;
++    const size_t capacity = !use_events ? io_size :
++        (copies.size() >= 16 && !independent_upload ? upload->slot_stride : io_size / 2);
+     const size_t chunk = use_events ? capacity : io_chunk;
+     const auto wait = [&](unsigned slot) {
+         const int64_t begin = device ? p.clock() : 0;
+@@ -2190,14 +2206,14 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+     if (allow_mapped) { p.hint_mapped_demand(copies); }
+     auto stage = [&](const llama_model_ram_copy & copy, size_t done, size_t offset, size_t bytes) {
+         const int64_t start = p.clock();
+-        auto * target = data_upload + slot*capacity + offset;
++        auto * target = data_upload + slot*upload->slot_stride + offset;
+         auto * mapped = has_mapped ? p.find(copy.src) : nullptr;
+         if (mapped && mapped->mapped_expert()) { p.copy_mapped(*mapped, copy.src, copy.src_offset + done, target, bytes, allow_mapped); }
+         else { p.copy_out(copy.src, copy.src_offset + done, target, bytes); }
+         p.elapsed(start, p.host_copy_us);
+     };
+     auto submit = [&](ggml_tensor * dst, size_t dest, size_t offset, size_t bytes) {
+-        const void * source = data_upload + slot*capacity + offset;
++        const void * source = data_upload + slot*upload->slot_stride + offset;
+         if (overlap_queue) {
+             if (!overlap_api->copy(overlap_queue, dst, source, dest, bytes)) {
+                 throw std::runtime_error("MoE upload: independent transfer failed");
