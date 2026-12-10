@@ -1,0 +1,108 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index de8ab5ee8..fe83847bf 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4703,15 +4703,44 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+                 if (ids->type != GGML_TYPE_I32 || ids->ne[3] != 1) { throw std::runtime_error("unsupported expert-copy indices"); }
+                 const size_t bytes = ggml_nbytes(ids);
+                 const bool reuse = lctx->reuse_managed_routes && bytes <= llama_moe_runtime::route_snapshot_limit;
++                // Pinned staging helps prompt batches; keep the smaller-copy path for generation.
++                const bool batch_upload = ids->ne[1] > 32 / std::max<int64_t>(1, ids->ne[2]);
++                bool resident_cuda = false;
++                if (batch_upload && lctx->reuse_managed_routes && !lctx->model.gpu_exclusive() &&
++                        !lctx->cparams.pipeline_parallel && lctx->model.n_devices() == 1 &&
++                        cache == lctx->model.ram_cache.get() && cache->fully_resident()) {
++                    const auto dev = ggml_backend_get_device(backend);
++                    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++                    resident_cuda = reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
++                }
+                 std::vector<int32_t> temporary_ids;
+                 auto & selected = reuse ? lctx->managed_route_experts : temporary_ids;
+                 if (!reuse || lctx->managed_route_tensor != ids || lctx->managed_route_backend != backend) {
++                    static const bool compact_routes = [] {
++                        const char * value = std::getenv("WILDLLAMA_MOE_COMPACT_PREFILL_IDS");
++                        return !value || std::strcmp(value, "0") != 0;
++                    }();
++                    auto buffer = ids->view_src ? ids->view_src->buffer : ids->buffer;
++                    const size_t row_bytes = size_t(ids->ne[0]) * sizeof(int32_t);
++                    const bool compact = compact_routes && resident_cuda && ids->ne[1] > 1 && ids->ne[2] == 1 &&
++                        ids->nb[0] == sizeof(int32_t) && ids->nb[1] / 2 >= row_bytes &&
++                        buffer && !ggml_backend_buffer_is_host(buffer) &&
++                        ggml_backend_buffer_get_type(buffer) == ggml_backend_get_default_buffer_type(backend);
++                    const size_t stride = compact ? row_bytes : ids->nb[1];
+                     std::vector<uint8_t> temporary;
+                     auto & routing = reuse ? lctx->managed_route_bytes : temporary;
+-                    routing.resize(bytes);
++                    routing.resize(compact ? stride * size_t(ids->ne[1]) : bytes);
+                     {
+                         llama_moe_wait_sample::scope wait(lctx->moe_wait_current, llama_moe_wait::managed_route, routing.size());
+-                        ggml_backend_tensor_get(ids, routing.data(), 0, routing.size());
++                        if (compact) {
++                            // A router view can keep the full argsort pitch even
++                            // though only its selected experts are meaningful.
++                            ggml_backend_tensor_get_2d_async(backend, ids, routing.data(), 0, row_bytes,
++                                ids->ne[1], ids->nb[1], stride);
++                            ggml_backend_synchronize(backend);
++                        } else {
++                            ggml_backend_tensor_get(ids, routing.data(), 0, routing.size());
++                        }
+                     }
+                     selected.clear();
+                     selected.reserve(ggml_nelements(ids));
+@@ -4719,7 +4748,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+                         for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+                             for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+                                 int32_t id;
+-                                memcpy(&id, routing.data() + i0*ids->nb[0] + i1*ids->nb[1] + i2*ids->nb[2], sizeof(id));
++                                memcpy(&id, routing.data() + i0*ids->nb[0] + i1*stride + i2*ids->nb[2], sizeof(id));
+                                 selected.push_back(id);
+                             }
+                         }
+@@ -4761,15 +4790,20 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+                 }
+                 // Includes host preparation and any wait for pinned upload slots.
+                 llama_moe_wait_sample::scope transfer(lctx->moe_wait_current, llama_moe_wait::managed_fill);
+-                // Pinned staging helps prompt batches; keep the smaller-copy path for generation.
+-                const bool batch_upload = ids->ne[1] > 32 / std::max<int64_t>(1, ids->ne[2]);
+                 if (batch_upload) {
++                    static const bool stream_uploads = [] {
++                        const char * value = std::getenv("WILDLLAMA_MOE_MANAGED_STREAM_UPLOAD");
++                        return !value || std::strcmp(value, "0") != 0;
++                    }();
+                     std::vector<llama_model_ram_copy> copies;
+                     copies.reserve(ranges.size());
+                     for (const auto & range : ranges) {
+                         copies.push_back({ src, dst, range.offset, range.offset, range.size });
+                     }
+-                    if (cache->copy_batch(backend, copies)) { return true; }
++                    // The consuming split is submitted on the same backend.
++                    // CUDA orders its reads behind the copies, and the cache
++                    // keeps pinned source slots owned until their events finish.
++                    if (cache->copy_batch(backend, copies, stream_uploads && resident_cuda)) { return true; }
+                 } else {
+                     cache->prefetch(ranges);
+                 }
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 1863a3bea..f0465a211 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -1696,6 +1696,7 @@ void llama_model_ram_cache::bind(ggml_tensor * t, uint16_t file, size_t offset)
+     t->data = bound->data;
+ }
+ bool llama_model_ram_cache::contains(const ggml_tensor * t) const { return pimpl->find(t) != nullptr; }
++bool llama_model_ram_cache::fully_resident() const { return pimpl->fully_resident; }
+ bool llama_model_ram_cache::needs_prepare(const ggml_tensor * node) const {
+     // SELECT branches retain inactive nodes and their inputs may alias live intermediates.
+     if (ggml_is_empty(node) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) { return false; }
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+index 111bb6548..ef8637c58 100644
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -54,6 +54,7 @@ public:
+                              const std::vector<expert_layer> & layers = {});
+     void bind(ggml_tensor * tensor, uint16_t file, size_t offset);
+     bool contains(const ggml_tensor * tensor) const;
++    bool fully_resident() const;
+     bool needs_prepare(const ggml_tensor * node) const;
+     bool prepare(ggml_tensor * node);
+     // Hold acquire() across the evaluation, including both of these calls.

@@ -34,6 +34,18 @@ uses its established prefetch and per-run managed/direct-copy fallback. Failed
 reads or transfers propagate through the existing slot-map rollback guard, so
 new cache mappings are not published against incomplete weight uploads.
 
+## Managed prefill
+
+The managed prompt path for fully resident weights on one CUDA device copies
+only the selected ranks from eligible strided router views. It preserves their
+order and leaves other layouts on the existing tensor-read path. The selected
+weights use the owning compute stream's ordering and the existing staging
+events. The graph's final fence covers outstanding transfers on both
+successful and aborted evaluations.
+
+Set `WILDLLAMA_MOE_COMPACT_PREFILL_IDS=0` to compare the router reads or
+`WILDLLAMA_MOE_MANAGED_STREAM_UPLOAD=0` to compare transfer ordering.
+
 ## Router lookup
 
 When the slot lookup is the first operation in a prepared scheduler split, the
