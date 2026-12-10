@@ -1,0 +1,111 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index f8e4e0eb4..4b8872236 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -780,7 +780,11 @@ struct llama_model_ram_cache::impl {
+             const int64_t start = clock();
+             commit_lock(arena + arena_committed, bytes);
+             elapsed(start, commit_us);
+-            for (size_t offset = 0; offset < bytes; offset += page_size) { free_slots.push_back(arena + arena_committed + offset); }
++            // The free list is a stack. Allocate a fresh group in ascending
++            // address order so neighboring source pages can share a memcpy.
++            for (size_t offset = bytes; offset > 0; offset -= page_size) {
++                free_slots.push_back(arena + arena_committed + offset - page_size);
++            }
+             arena_committed += bytes;
+             resident = arena_committed; peak = std::max(peak, resident);
+         }
+@@ -878,34 +882,45 @@ struct llama_model_ram_cache::impl {
+         const size_t first = checked_add((uintptr_t)tensor->data-(uintptr_t)r->data, offset);
+         for (size_t done = 0; done < bytes;) {
+             const size_t at = first+done;
+-            const page & p = r->pages[at/page_size];
++            size_t index = at / page_size;
++            const page & p = r->pages[index];
+             if (!p.resident || !p.storage) { throw std::runtime_error("MoE RAM pool: unready source"); }
+-            const size_t n = std::min(bytes-done,page_size-at%page_size);
+-            memcpy(static_cast<uint8_t *>(dst)+done,p.storage+at%page_size,n);
++            const auto * source = p.storage + at % page_size;
++            size_t n = std::min(bytes - done, page_size - at % page_size);
++            // Pool slots share one reservation. Evictions may scatter logical
++            // neighbors, so merge only slots that are both ready and adjacent.
++            while (n < bytes - done) {
++                const page & next = r->pages[++index];
++                if (!next.resident || next.storage != source + n) { break; }
++                n += std::min(page_size, bytes - done - n);
++            }
++            memcpy(static_cast<uint8_t *>(dst) + done, source, n);
+             done += n;
+         }
+     }
+-    void range(std::vector<page *> & needed, const ggml_tensor * t, size_t offset, size_t size) {
+-        region * r = find(t);
+-        if (!r || !size) { return; }
+-        size_t start = checked_add((uintptr_t) t->data - (uintptr_t) r->data, offset);
++    void range(std::vector<page *> & needed, region & r, const ggml_tensor * t, size_t offset, size_t size) {
++        if (!size) { return; }
++        size_t start = checked_add((uintptr_t) t->data - (uintptr_t) r.data, offset);
+         size_t end = checked_add(start, size);
+-        if (end > r->size) { throw std::runtime_error("MoE RAM cache: weight read exceeds GGUF tensor bounds"); }
++        if (end > r.size) { throw std::runtime_error("MoE RAM cache: weight read exceeds GGUF tensor bounds"); }
+         if (fully_resident) { return; } // Bounds still apply to tensor aliases.
+-        for (size_t i = start / page_size; i < round_up(end, page_size) / page_size; ++i) {
+-            page & p = r->pages[i];
++        for (size_t i = start / page_size, last_page = round_up(end, page_size) / page_size; i < last_page; ++i) {
++            page & p = r.pages[i];
+             const bool fresh = p.epoch != epoch;
+             if (fresh) { p.epoch = epoch; needed.push_back(&p); }
+-            if (!r->windows.empty()) {
++            if (!r.windows.empty()) {
+                 const size_t base = i * page_size;
+                 const uint16_t first = uint16_t(std::max(start, base) - base);
+                 const uint16_t last  = uint16_t(std::min(end - 1, base + page_size - 1) - base);
+-                auto & window = r->windows[i];
++                auto & window = r.windows[i];
+                 window.first = fresh ? first : std::min(window.first, first);
+                 window.last  = fresh ? last  : std::max(window.last, last);
+             }
+         }
+     }
++    void range(std::vector<page *> & needed, const ggml_tensor * t, size_t offset, size_t size) {
++        if (auto * r = find(t)) { range(needed, *r, t, offset, size); }
++    }
+     void ensure(std::vector<page *> & needed, bool prefetch = false,
+                 const std::function<void()> & on_ready = {}, bool cpu_prepare = false) {
+         if (poisoned) { throw std::runtime_error("MoE RAM cache: unusable after failed page release"); }
+@@ -1980,7 +1995,7 @@ bool llama_model_ram_cache::prefetch(const std::vector<llama_model_ram_range> &
+         if (!range.tensor || checked_add(range.offset, range.size) > ggml_nbytes(range.tensor)) {
+             throw std::runtime_error("MoE RAM cache: invalid prefetch range");
+         }
+-        const auto * r = p.find(range.tensor);
++        auto * r = p.find(range.tensor);
+         if (!r || !range.size) { continue; }
+         const size_t start = checked_add((uintptr_t) range.tensor->data - (uintptr_t) r->data, range.offset);
+         const size_t end = checked_add(start, range.size);
+@@ -1988,7 +2003,7 @@ bool llama_model_ram_cache::prefetch(const std::vector<llama_model_ram_range> &
+         if (r->mapped_expert()) { continue; } // The OS supplies these ranges on actual demand.
+         // An oversized batch uses the existing bounded streaming path.
+         if (round_up(end, page_size)/page_size - start/page_size > p.limit/page_size) { return false; }
+-        p.range(needed, range.tensor, range.offset, range.size);
++        p.range(needed, *r, range.tensor, range.offset, range.size);
+         if (needed.size() > p.limit/page_size) { return false; }
+     }
+     return p.try_ensure(needed, true);
+@@ -2026,7 +2041,7 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+             checked_add(copy.dst_offset, copy.size) > ggml_nbytes(copy.dst)) {
+             throw std::runtime_error("MoE RAM cache: invalid batched device-copy range");
+         }
+-        const auto * r = p.find(copy.src);
++        auto * r = p.find(copy.src);
+         if (!r) { return false; }
+         if (r->mapped_expert() && copy.size) {
+             const size_t start = checked_add((uintptr_t) copy.src->data - (uintptr_t) r->data, copy.src_offset);
+@@ -2034,7 +2049,7 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+             has_mapped = true;
+             continue;
+         }
+-        p.range(needed, copy.src, copy.src_offset, copy.size);
++        p.range(needed, *r, copy.src, copy.src_offset, copy.size);
+         if (needed.size() > p.limit/page_size) { return false; }
+     }
+     if (copies.empty() || (needed.empty() && !has_mapped && !p.fully_resident)) { return true; }

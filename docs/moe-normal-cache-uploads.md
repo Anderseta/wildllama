@@ -18,12 +18,36 @@ backends without those capabilities use the original prefetch/per-run path
 directly, without constructing a batch descriptor list.
 The pooled upload queue retains its existing overlap behavior where supported;
 this change does not introduce that queue into conventional nonpooled models.
+When a pooled copy spans adjacent resident slots, staging copies that span in
+one operation. Scattered slots remain separate, and the amount of pinned
+staging memory and the RAM pool quota are unchanged.
 
 If the selected page union exceeds the existing RAM budget or contains an
 unmanaged source, batch admission performs no uploads. The normal cache then
 uses its established prefetch and per-run managed/direct-copy fallback. Failed
 reads or transfers propagate through the existing slot-map rollback guard, so
 new cache mappings are not published against incomplete weight uploads.
+
+## Router lookup
+
+When the slot lookup is the first operation in a prepared scheduler split, the
+scheduler can validate its router dependency once and pass the lookup directly
+to each expert upload. The lookup belongs to the split and is rebuilt with it.
+Other layouts keep the original discovery and dependency check. This also
+applies to eligible tile lookups in GPU-exclusive mode.
+
+On the single-CUDA normal-cache path, the synchronous wait inside a validated
+route callback already covers earlier work on the CUDA stream. The scheduler
+can use that wait for slot-map and staging safety. Requests with an evaluation
+callback, parallel copy slots, or other backend layouts retain their usual
+ordering. Set `WILDLLAMA_MOE_INDEXED_ROUTE_FENCE=0` to compare the waits with
+route indexing still enabled.
+
+Set `WILDLLAMA_MOE_INDEX_SPLIT_LOOKUP=0` before starting the runner for an A/B
+control. With `WILDLLAMA_MOE_WAIT_TRACE=1`, the MoE wait summary records
+`indexed_lookups` and the remaining `lookup_scan` calls. It also reports
+`h2d_wait_us` to help distinguish blocked staging time from the number of slot
+checks. These counters do not replace prompt and generation throughput tests.
 
 ## Small regression tests
 

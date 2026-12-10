@@ -1,0 +1,58 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index fee70b3f5..17801e06c 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -978,6 +978,7 @@ struct ggml_backend_sched {
+     ggml_backend_sched_route_copy_callback callback_route_copy;
+     void * callback_copy_user_data;
+     bool index_copy_route;
++    bool index_copy_route_cuda;
+ 
+     ggml_backend_sched_realloc_callback callback_realloc;
+     void * callback_realloc_user_data;
+@@ -2050,6 +2051,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         const auto reg = ggml_backend_dev_backend_reg(device);
+         async_cuda = reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+     }
++    static const bool indexed_route_fence = [] {
++        const char * value = std::getenv("WILDLLAMA_MOE_INDEXED_ROUTE_FENCE");
++        return !value || std::strcmp(value, "0") != 0;
++    }();
++    // The normal slot callback fences its own CUDA router read before touching
++    // the bank. A validated split can use that fence without changing how other
++    // callbacks or the experimental asynchronous preparation are scheduled.
++    const bool use_indexed_route_fence = indexed_route_fence && sched->index_copy_route_cuda &&
++        !sched->gpu_exclusive && !sched->callback_eval;
+ 
+     int prev_backend_id = -1;
+ 
+@@ -2075,9 +2085,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                 ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+             }
+         }
++        const bool cuda_route_fence = split_backend_id == 0 &&
++            (async_cuda || (use_indexed_route_fence && split->copy_route));
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id], async_cuda && split_backend_id == 0);
++                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id], cuda_route_fence);
+             }
+         }
+ 
+@@ -2463,6 +2475,7 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
+     sched->callback_route_copy = nullptr;
+     sched->callback_copy_user_data = user_data;
+     sched->index_copy_route = false;
++    sched->index_copy_route_cuda = false;
+ }
+ 
+ void ggml_backend_sched_set_route_copy_callback(
+@@ -2476,6 +2489,8 @@ void ggml_backend_sched_set_route_copy_callback(
+     sched->callback_route_copy = callback;
+     sched->callback_copy_user_data = user_data;
+     sched->index_copy_route = callback && index_routes;
++    sched->index_copy_route_cuda = sched->index_copy_route && sched->n_backends == 2 &&
++        sched->n_copies == 1 && ggml_backend_sched_is_cuda(sched->backends[0]);
+ }
+ 
+ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {

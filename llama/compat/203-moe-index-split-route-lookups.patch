@@ -1,0 +1,365 @@
+diff --git a/ggml/include/ggml-moe-cache-route.h b/ggml/include/ggml-moe-cache-route.h
+index b2e10c582..23b9e99bb 100644
+--- a/ggml/include/ggml-moe-cache-route.h
++++ b/ggml/include/ggml-moe-cache-route.h
+@@ -10,6 +10,13 @@
+ extern "C" GGML_API void ggml_backend_sched_set_deferred_copy_callback(
+     ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+ 
++// The optional lookup belongs to the current split and has no router producer
++// in that split. A null lookup leaves discovery and validation to the caller.
++using ggml_backend_sched_route_copy_callback = bool (*)(
++    ggml_backend_t, const ggml_tensor *, ggml_tensor *, ggml_cgraph *, ggml_tensor *, void *);
++extern "C" GGML_API void ggml_backend_sched_set_route_copy_callback(
++    ggml_backend_sched_t sched, ggml_backend_sched_route_copy_callback callback, void * user_data);
++
+ namespace ggml_moe_cache_route {
+ 
+ constexpr size_t capacity = 32;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 8f8b007f4..fee70b3f5 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -21,6 +21,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -922,6 +924,7 @@ struct ggml_backend_sched_split {
+     int inputs_capacity;
+     // graph view of this split
+     struct ggml_cgraph graph;
++    ggml_tensor * copy_route;
+ };
+ 
+ struct ggml_backend_sched {
+@@ -972,7 +975,9 @@ struct ggml_backend_sched {
+     void * callback_eval_user_data;
+ 
+     ggml_backend_sched_copy_callback callback_copy;
++    ggml_backend_sched_route_copy_callback callback_route_copy;
+     void * callback_copy_user_data;
++    bool index_copy_route;
+ 
+     ggml_backend_sched_realloc_callback callback_realloc;
+     void * callback_realloc_user_data;
+@@ -1746,6 +1751,26 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
+ 
+         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
++
++        split->copy_route = nullptr;
++        if (!sched->index_copy_route || split->n_inputs == 0 || split->graph.n_nodes == 0) {
++            continue;
++        }
++        auto * first = split->graph.nodes[0];
++        if (!ggml_moe_cache_route::is_normal_lookup(first) &&
++                !(sched->gpu_exclusive && first->op == GGML_OP_GET_ROWS)) {
++            continue;
++        }
++        // Check the optimized graph once per split allocation. The callback
++        // can read the router synchronously before submitting this split only
++        // if neither the IDs nor their view source are produced here.
++        const auto * sel = first->src[1];
++        auto * end = split->graph.nodes + split->graph.n_nodes;
++        if (sel && std::none_of(split->graph.nodes, end, [sel](const ggml_tensor * node) {
++            return node == sel || node == sel->view_src;
++        })) {
++            split->copy_route = first;
++        }
+     }
+ 
+     // each dep is added to graph_copy as a GGML_OP_NONE node with the kept tensors as srcs
+@@ -1960,12 +1985,22 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         return;
+     }
+ 
+-    const bool host_weight = sched->callback_copy && ggml_backend_sched_is_host_weight(input);
++    const bool host_weight = (sched->callback_copy || sched->callback_route_copy) && ggml_backend_sched_is_host_weight(input);
++    const auto copy_weight = [&] {
++        if (sched->callback_route_copy) {
++            auto * lookup = split->copy_route;
++            if (lookup && lookup->src[0] != input_cpy) {
++                lookup = nullptr;
++            }
++            return sched->callback_route_copy(split_backend, input, input_cpy, &split->graph, lookup,
++                                              sched->callback_copy_user_data);
++        }
++        return sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data);
++    };
+     const auto * first = split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
+     const bool route_callback = cuda_route_fence && host_weight && first &&
+         ggml_moe_cache_route::is_normal_lookup(first) && first->src[0] == input_cpy;
+-    if (route_callback &&
+-            sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
++    if (route_callback && copy_weight()) {
+         // The normal route callback reads its IDs on this stream and fences
+         // before planning or overwriting the bank. A separate pre-copy wait
+         // serializes the same work twice. A declined callback falls through.
+@@ -1979,8 +2014,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         ggml_backend_synchronize(split_backend);
+     }
+ 
+-    if (host_weight && !route_callback &&
+-        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
++    if (host_weight && !route_callback && copy_weight()) {
+         return;
+     }
+ 
+@@ -2426,7 +2460,22 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
+ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
+     GGML_ASSERT(sched);
+     sched->callback_copy = callback;
++    sched->callback_route_copy = nullptr;
++    sched->callback_copy_user_data = user_data;
++    sched->index_copy_route = false;
++}
++
++void ggml_backend_sched_set_route_copy_callback(
++        ggml_backend_sched_t sched, ggml_backend_sched_route_copy_callback callback, void * user_data) {
++    static const bool index_routes = [] {
++        const char * env = std::getenv("WILDLLAMA_MOE_INDEX_SPLIT_LOOKUP");
++        return !env || std::strcmp(env, "0") != 0;
++    }();
++    GGML_ASSERT(sched);
++    sched->callback_copy = nullptr;
++    sched->callback_route_copy = callback;
+     sched->callback_copy_user_data = user_data;
++    sched->index_copy_route = callback && index_routes;
+ }
+ 
+ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a35716281..de8ab5ee8 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -902,7 +902,7 @@ void llama_context::sched_new(size_t max_nodes, bool parallel) {
+ 
+     ggml_backend_sched_set_gpu_exclusive(sched.get(), model.gpu_exclusive());
+ 
+-    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
++    ggml_backend_sched_set_route_copy_callback(sched.get(), sched_copy_experts, this);
+     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+ }
+ 
+@@ -2815,7 +2815,7 @@ llama_context::graph_variant_selection llama_context::graph_variant_select(
+                     backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+             if (!sched) { return nullptr; }
+             ggml_backend_sched_set_gpu_exclusive(sched.get(), model.gpu_exclusive());
+-            ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
++            ggml_backend_sched_set_route_copy_callback(sched.get(), sched_copy_experts, this);
+             ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+             auto & result = gf_res_prev[n_outputs > 0];
+             if (!result || result->get_max_nodes() < int64_t(max_nodes)) {
+@@ -4682,11 +4682,12 @@ ggml_status llama_context::graph_compute(
+     return status;
+ }
+ 
+-bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
++bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
++                                      ggml_cgraph * graph, ggml_tensor * lookup, void * user_data) {
+     auto * lctx = static_cast<llama_context *>(user_data);
+ 
+     // the slot maps of the MoE cache
+-    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
++    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph, lookup)) {
+         return true;
+     }
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e4fb0b267..3006e81dc 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -451,7 +451,8 @@ private:
+     bool graph_sampler_bindings_enabled() const;
+ 
+     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
+-    static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
++    static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
++                                   ggml_cgraph * graph, ggml_tensor * lookup, void * user_data);
+ 
+     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
+     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index c2ac1142a..e6725972b 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -918,27 +918,40 @@ struct llama_moe_cache::impl {
+         prepare_stream_binding(backend, b, ids);
+     }
+ 
+-    bool copy_stream(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
++    ggml_tensor * find_slot_lookup(ggml_cgraph * graph, const ggml_tensor * dst) const {
++        llama_moe_wait_sample::scope trace(wait_sample, llama_moe_wait::lookup_scan);
++        for (int i = 0, n = ggml_graph_n_nodes(graph); i < n; ++i) {
++            auto * node = ggml_graph_node(graph, i);
++            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) { return node; }
++        }
++        return nullptr;
++    }
++
++    bool router_in_split(ggml_cgraph * graph, const ggml_tensor * sel) const {
++        llama_moe_wait_sample::scope trace(wait_sample, llama_moe_wait::lookup_scan);
++        for (int i = 0, n = ggml_graph_n_nodes(graph); i < n; ++i) {
++            const auto * node = ggml_graph_node(graph, i);
++            if (node == sel || node == sel->view_src) { return true; }
++        }
++        return false;
++    }
++
++    bool copy_stream(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
++                     ggml_cgraph * graph, ggml_tensor * indexed_lookup) {
+         const ggml_tensor * root = src->view_src ? src->view_src : src;
+         const auto it = stream_maps.find(root);
+         if (it == stream_maps.end()) { return false; }
+         const stream_binding & b = it->second;
+-        const ggml_tensor * lookup = nullptr;
+-        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+-            const auto * node = ggml_graph_node(graph, i);
+-            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) { lookup = node; break; }
+-        }
++        const ggml_tensor * lookup = indexed_lookup ? indexed_lookup : find_slot_lookup(graph, dst);
+         if (!lookup || lookup->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(lookup->src[1])) {
+             throw std::runtime_error("gpu-exclusive: invalid expert tile dependency");
+         }
+         if (!(lookup->flags & GGML_TENSOR_FLAG_COMPUTE)) { return true; }
+         const ggml_tensor * sel = lookup->src[1];
+-        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+-            const auto * node = ggml_graph_node(graph, i);
+-            if (node == sel || node == sel->view_src) {
+-                throw std::runtime_error("gpu-exclusive: router selection must complete before expert tile upload");
+-            }
++        if (!indexed_lookup && router_in_split(graph, sel)) {
++            throw std::runtime_error("gpu-exclusive: router selection must complete before expert tile upload");
+         }
++        if (indexed_lookup && wait_sample) { ++wait_sample->indexed_lookups; }
+         const ggml_tensor * canonical=sel->view_src ? sel->view_src : sel;
+         auto found=route_snapshots.find(canonical);
+         const bool shared=llama_moe_runtime::option("WILDLLAMA_MOE_ROUTE_PLAN") || llama_expert_trace::enabled();
+@@ -1146,7 +1159,8 @@ struct llama_moe_cache::impl {
+         next_down = nullptr;
+     }
+ 
+-    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
++    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
++              ggml_cgraph * graph, ggml_tensor * indexed_lookup) {
+         if (model.gpu_exclusive()) {
+             if (src->op == GGML_OP_NONE && src->src[0] && src->src[1] &&
+                 strcmp(src->name, "moe_stream.token_rows") == 0) {
+@@ -1192,7 +1206,7 @@ struct llama_moe_cache::impl {
+                 stream_stats.h2d_bytes += token_ids.size() * w->nb[1];
+                 return true;
+             }
+-            return copy_stream(backend, src, dst, graph);
++            return copy_stream(backend, src, dst, graph, indexed_lookup);
+         }
+         const auto it = layer_of.find(src);
+         if (it == layer_of.end()) {
+@@ -1205,28 +1219,17 @@ struct llama_moe_cache::impl {
+ 
+         GGML_ASSERT(backend == devices[g.id].backend);
+ 
+-        // the get_rows that looks up the slots of the selected experts
+-        const int n_nodes = ggml_graph_n_nodes(graph);
+-        ggml_tensor * lookup = nullptr;
+-        for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
+-            ggml_tensor * node = ggml_graph_node(graph, i);
+-            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+-                lookup = node;
+-            }
+-        }
++        ggml_tensor * lookup = indexed_lookup ? indexed_lookup : find_slot_lookup(graph, dst);
+         GGML_ASSERT(lookup != nullptr);
+         const bool packed = ggml_moe_cache_route::materialized(lookup);
+         GGML_ASSERT(!packed || lookup == ggml_graph_node(graph, 0));
+ 
+-        // the selected experts must be computed in an earlier split
+-        // the scheduler starts a new split at the lookup because it reads a host weight, but only if the split already has inputs
++        // The router must have been submitted before the host copies the slot map.
+         const ggml_tensor * sel = lookup->src[1];
+-        for (int i = 0; i < n_nodes; ++i) {
+-            const ggml_tensor * node = ggml_graph_node(graph, i);
+-            if (node == sel || node == sel->view_src) {
+-                GGML_ABORT("the experts of layer %d are selected in the same split as their MoE cache lookup", il);
+-            }
++        if (!indexed_lookup && router_in_split(graph, sel)) {
++            GGML_ABORT("the experts of layer %d are selected in the same split as their MoE cache lookup", il);
+         }
++        if (indexed_lookup && wait_sample) { ++wait_sample->indexed_lookups; }
+         GGML_ASSERT(ggml_is_contiguous(sel));
+ 
+         ids.resize(ggml_nelements(sel));
+@@ -1452,8 +1455,9 @@ int64_t llama_moe_cache::slot_capacity(const ggml_tensor * weight) const {
+     return found == pimpl->stream_slot_capacities.end() ? 0 : found->second;
+ }
+ 
+-bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+-    return pimpl->copy(backend, src, dst, graph);
++bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
++                          ggml_cgraph * graph, ggml_tensor * lookup) {
++    return pimpl->copy(backend, src, dst, graph, lookup);
+ }
+ 
+ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index cc2bceca8..0070c14ed 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -54,7 +54,8 @@ public:
+     ggml_tensor * selected_route(ggml_context * ctx, ggml_tensor * ids, int64_t token, int64_t count) const;
+ 
+     // ggml_backend_sched copy callback, returns false if src is not a slot map
+-    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
++    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
++              ggml_cgraph * graph, ggml_tensor * lookup);
+ 
+     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
+     // returns the number of experts copied, 0 if expert e is not in the cache
+diff --git a/src/llama-moe-wait-trace.h b/src/llama-moe-wait-trace.h
+index ee4111a3e..c15809513 100644
+--- a/src/llama-moe-wait-trace.h
++++ b/src/llama-moe-wait-trace.h
+@@ -10,14 +10,14 @@
+ 
+ enum class llama_moe_wait {
+     cache_route, streamed_route, managed_route, ordinary_route, dynamic_route,
+-    row_indices, row_copy, cache_fill, managed_fill, stage_fence, count,
++    row_indices, row_copy, cache_fill, managed_fill, stage_fence, lookup_scan, count,
+ };
+ 
+ struct llama_moe_wait_sample {
+     struct interval { uint64_t calls = 0, us = 0, max_us = 0, bytes = 0; };
+ 
+     std::array<interval, size_t(llama_moe_wait::count)> times{};
+-    uint64_t graphs = 0, rows = 0, route_reuses = 0;
++    uint64_t graphs = 0, rows = 0, route_reuses = 0, indexed_lookups = 0;
+     uint64_t gpu_hits = 0, gpu_fills = 0, gpu_copied = 0;
+     uint64_t all_hit = 0, mixed = 0, all_miss = 0;
+     uint64_t ram_hits = 0, ram_misses = 0, mapped_bytes = 0;
+@@ -91,19 +91,19 @@ struct llama_moe_wait_trace {
+         constexpr const char * labels[] = {"1", "2-8", "9+"};
+         constexpr const char * phases[] = {
+             "cache_route", "streamed_route", "managed_route", "ordinary_route", "dynamic_route",
+-            "row_indices", "row_copy", "cache_fill", "managed_fill", "stage_fence",
++            "row_indices", "row_copy", "cache_fill", "managed_fill", "stage_fence", "lookup_scan",
+         };
+         static_assert(sizeof(phases) / sizeof(*phases) == size_t(llama_moe_wait::count));
+         for (size_t i = 0; i < buckets.size(); ++i) {
+             const auto & b = buckets[i];
+             if (!b.graphs) { continue; }
+-            LLAMA_LOG_INFO("moe_wait: context=%s batch=%s graphs=%llu rows=%llu route_reuses=%llu "
++            LLAMA_LOG_INFO("moe_wait: context=%s batch=%s graphs=%llu rows=%llu route_reuses=%llu indexed_lookups=%llu "
+                     "gpu_hits=%llu gpu_fills=%llu gpu_copied=%llu all_hit=%llu mixed=%llu all_miss=%llu "
+                     "ram_hits=%llu ram_misses=%llu "
+                     "expert_page_misses=%llu engram_page_misses=%llu file_reads=%llu file_bytes=%llu "
+                     "file_wait_us=%lld mapped_bytes=%llu h2d_bytes=%llu h2d_syncs=%llu slot_waits=%llu h2d_wait_us=%lld\n",
+                     context, labels[i], (unsigned long long) b.graphs, (unsigned long long) b.rows,
+-                    (unsigned long long) b.route_reuses, (unsigned long long) b.gpu_hits,
++                    (unsigned long long) b.route_reuses, (unsigned long long) b.indexed_lookups, (unsigned long long) b.gpu_hits,
+                     (unsigned long long) b.gpu_fills, (unsigned long long) b.gpu_copied,
+                     (unsigned long long) b.all_hit, (unsigned long long) b.mixed, (unsigned long long) b.all_miss,
+                     (unsigned long long) b.ram_hits, (unsigned long long) b.ram_misses,
