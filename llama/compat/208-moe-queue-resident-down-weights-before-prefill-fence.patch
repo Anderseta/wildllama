@@ -1,0 +1,221 @@
+diff --git a/ggml/include/ggml-moe-cache-route.h b/ggml/include/ggml-moe-cache-route.h
+index 23b9e99bb..c6a0a4a84 100644
+--- a/ggml/include/ggml-moe-cache-route.h
++++ b/ggml/include/ggml-moe-cache-route.h
+@@ -17,6 +17,13 @@ using ggml_backend_sched_route_copy_callback = bool (*)(
+ extern "C" GGML_API void ggml_backend_sched_set_route_copy_callback(
+     ggml_backend_sched_t sched, ggml_backend_sched_route_copy_callback callback, void * user_data);
+ 
++// A prefill callback can stage a resident weight before the preceding split
++// completes. An accepted copy orders its writes on that same CUDA stream.
++using ggml_backend_sched_prefill_upload_callback = bool (*)(
++    ggml_backend_t, const ggml_tensor *, ggml_tensor *, ggml_cgraph *, bool, void *);
++extern "C" GGML_API void ggml_backend_sched_set_prefill_upload_callback(
++    ggml_backend_sched_t sched, ggml_backend_sched_prefill_upload_callback callback, void * user_data);
++
+ namespace ggml_moe_cache_route {
+ 
+ constexpr size_t capacity = 32;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 17801e06c..30037dfd0 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -977,6 +977,8 @@ struct ggml_backend_sched {
+     ggml_backend_sched_copy_callback callback_copy;
+     ggml_backend_sched_route_copy_callback callback_route_copy;
+     void * callback_copy_user_data;
++    ggml_backend_sched_prefill_upload_callback callback_prefill_upload;
++    void * callback_prefill_upload_user_data;
+     bool index_copy_route;
+     bool index_copy_route_cuda;
+ 
+@@ -1968,6 +1970,35 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
+         ggml_backend_buffer_is_host(t->buffer);
+ }
+ 
++static ggml_tensor * ggml_backend_sched_find_prefill_upload(
++        ggml_backend_sched_t sched, const ggml_backend_sched_split & prior, ggml_backend_sched_split & next) {
++    if (prior.backend_id != 0 || next.backend_id != prior.backend_id || next.n_inputs != 1 ||
++            prior.graph.n_nodes == 0 || next.graph.n_nodes == 0) {
++        return nullptr;
++    }
++    auto * input = next.inputs[0];
++    if (!ggml_backend_sched_is_host_weight(input) || (input->flags & GGML_TENSOR_FLAG_INPUT)) {
++        return nullptr;
++    }
++    auto * dest = tensor_copy(input, next.backend_id, sched->cur_copy);
++    const auto * first = next.graph.nodes[0];
++    if (first->op != GGML_OP_MUL_MAT_ID || first->src[0] != dest || !dest->buffer || !dest->data || !first->src[2]) {
++        return nullptr;
++    }
++
++    // Staging must use the earlier router snapshot. Do not defer the fence
++    // for custom operations or a split that can still modify those IDs.
++    const auto * ids = first->src[2];
++    for (int index = 0; index < prior.graph.n_nodes; ++index) {
++        const auto * node = prior.graph.nodes[index];
++        if (node->op == GGML_OP_CUSTOM || node == ids || node == ids->view_src) {
++            return nullptr;
++        }
++    }
++    return sched->callback_prefill_upload(sched->backends[0], input, dest, &next.graph, true,
++                                          sched->callback_prefill_upload_user_data) ? input : nullptr;
++}
++
+ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+         struct ggml_tensor * input, bool cuda_route_fence = false) {
+     const int split_backend_id = split->backend_id;
+@@ -2060,8 +2091,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     // callbacks or the experimental asynchronous preparation are scheduled.
+     const bool use_indexed_route_fence = indexed_route_fence && sched->index_copy_route_cuda &&
+         !sched->gpu_exclusive && !sched->callback_eval;
++    const bool prefill_overlap = sched->callback_prefill_upload && sched->callback_prepare &&
++        sched->n_backends == 2 && sched->n_copies == 1 && ggml_backend_sched_is_cuda(sched->backends[0]) &&
++        !async_prepare && !async_cuda && !sched->gpu_exclusive && !sched->callback_eval &&
++        !sched->callback_deferred_copy;
+ 
+     int prev_backend_id = -1;
++    ggml_tensor * upcoming_upload = nullptr;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+@@ -2085,13 +2121,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                 ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+             }
+         }
++        const bool follows_overlap = upcoming_upload != nullptr;
+         const bool cuda_route_fence = split_backend_id == 0 &&
+             (async_cuda || (use_indexed_route_fence && split->copy_route));
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
++                if (split->inputs[input_id] == upcoming_upload) {
++                    auto * input = split->inputs[input_id];
++                    auto * dest = tensor_copy(input, split_backend_id, sched->cur_copy);
++                    if (sched->callback_prefill_upload(split_backend, input, dest, &split->graph, false,
++                                                     sched->callback_prefill_upload_user_data)) {
++                        continue;
++                    }
++                }
+                 ggml_backend_sched_copy_input(sched, split, split->inputs[input_id], cuda_route_fence);
+             }
+         }
++        // Keep the existing fence after the consumer split.
++        upcoming_upload = prefill_overlap && !follows_overlap && split_id + 1 < sched->n_splits ?
++            ggml_backend_sched_find_prefill_upload(sched, *split, splits[split_id + 1]) : nullptr;
+ 
+         if (!sched->callback_eval && !sched->callback_prepare && !sched->callback_deferred_copy) {
+             if (!ggml_backend_sched_gpu_submit(sched, split_backend, &split->graph)) { return GGML_STATUS_FAILED; }
+@@ -2156,7 +2204,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                      splits[split_id + 1].backend_id == split_backend_id);
+                 const bool overlaps_next = j1 + 1 < split->graph.n_nodes &&
+                     needs_deferred_copy(split->graph.nodes[j1 + 1]);
+-                if ((!async_prepare && !stays_on_cuda && !overlaps_next) || need) {
++                const bool overlaps_upload = upcoming_upload && j1 + 1 == split->graph.n_nodes;
++                if ((!async_prepare && !stays_on_cuda && !overlaps_next && !overlaps_upload) || need) {
+                     ggml_backend_synchronize(split_backend);
+                 }
+ 
+@@ -2449,6 +2498,13 @@ void ggml_backend_sched_set_deferred_copy_callback(
+     sched->callback_deferred_copy_user_data = user_data;
+ }
+ 
++void ggml_backend_sched_set_prefill_upload_callback(
++        ggml_backend_sched_t sched, ggml_backend_sched_prefill_upload_callback callback, void * user_data) {
++    GGML_ASSERT(sched);
++    sched->callback_prefill_upload = callback;
++    sched->callback_prefill_upload_user_data = user_data;
++}
++
+ void ggml_backend_sched_set_gpu_exclusive(ggml_backend_sched_t sched, bool enabled) {
+     GGML_ASSERT(!sched->is_alloc);
+     sched->gpu_exclusive = enabled;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index fe83847bf..edfa55841 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4579,6 +4579,16 @@ ggml_status llama_context::graph_compute(
+             return static_cast<llama_moe_cache *>(data)->deferred_copy(node, ask);
+         } : nullptr;
+     ggml_backend_sched_set_deferred_copy_callback(sched.get(), deferred_copy, moe_cache.get());
++    static const bool prefill_overlap_requested = [] {
++        const char * flag = std::getenv("WILDLLAMA_MOE_PREFILL_OVERLAP_DOWN");
++        const char * ordered = std::getenv("WILDLLAMA_MOE_MANAGED_STREAM_UPLOAD");
++        return (!flag || std::strcmp(flag, "0") != 0) && (!ordered || std::strcmp(ordered, "0") != 0);
++    }();
++    const bool prefill_overlap = prefill_overlap_requested && tokens > 32 && own_cache && !borrowed &&
++        own_cache->fully_resident() && !cparams.cb_eval && !cparams.pipeline_parallel && !cparams.training &&
++        !model.gpu_exclusive() && !model.gpu_diagnostics() && model.n_devices() == 1;
++    ggml_backend_sched_set_prefill_upload_callback(
++        sched.get(), prefill_overlap ? sched_prefill_upload : nullptr, this);
+     std::unique_lock<std::mutex> parent_guard, weight_guard;
+     if (own_cache && borrowed) {
+         // The parent never acquires the child's cache. Keep this lock order across linked contexts.
+@@ -4682,6 +4692,31 @@ ggml_status llama_context::graph_compute(
+     return status;
+ }
+ 
++bool llama_context::sched_prefill_upload(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
++                                        ggml_cgraph * graph, bool ask, void * user_data) {
++    auto * ctx = static_cast<llama_context *>(user_data);
++    const int layer = llama_runtime_activity::layer(src->name);
++    if (layer < 0 || size_t(layer) >= ctx->model.layers.size() ||
++            ctx->model.layers[layer].ffn_down_exps != src || !ctx->model.ram_cache->contains(src)) {
++        return false;
++    }
++    const auto * first = ggml_graph_node(graph, 0);
++    const auto * ids = first->src[2];
++    if (!ctx->reuse_managed_routes || ctx->managed_route_tensor != ids || ctx->managed_route_backend != backend ||
++            ids->ne[1] <= 32 / std::max<int64_t>(1, ids->ne[2])) {
++        return false;
++    }
++    // The matching gate/up copy has already read the exact route. Do not
++    // fetch device data or wait for compute while admitting this upload.
++    if (ask) {
++        if (ctx->moe_wait_current) { ++ctx->moe_wait_current->prefill_down_candidates; }
++        return true;
++    }
++    const bool copied = sched_copy_experts(backend, src, dst, graph, nullptr, user_data);
++    if (copied && ctx->moe_wait_current) { ++ctx->moe_wait_current->prefill_down_submissions; }
++    return copied;
++}
++
+ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
+                                       ggml_cgraph * graph, ggml_tensor * lookup, void * user_data) {
+     auto * lctx = static_cast<llama_context *>(user_data);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3006e81dc..0c0cf9c57 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -453,6 +453,8 @@ private:
+     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
+     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
+                                    ggml_cgraph * graph, ggml_tensor * lookup, void * user_data);
++    static bool sched_prefill_upload(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
++                                     ggml_cgraph * graph, bool ask, void * user_data);
+ 
+     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
+     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
+diff --git a/src/llama-moe-wait-trace.h b/src/llama-moe-wait-trace.h
+index c15809513..746e172ba 100644
+--- a/src/llama-moe-wait-trace.h
++++ b/src/llama-moe-wait-trace.h
+@@ -18,6 +18,7 @@ struct llama_moe_wait_sample {
+ 
+     std::array<interval, size_t(llama_moe_wait::count)> times{};
+     uint64_t graphs = 0, rows = 0, route_reuses = 0, indexed_lookups = 0;
++    uint64_t prefill_down_candidates = 0, prefill_down_submissions = 0;
+     uint64_t gpu_hits = 0, gpu_fills = 0, gpu_copied = 0;
+     uint64_t all_hit = 0, mixed = 0, all_miss = 0;
+     uint64_t ram_hits = 0, ram_misses = 0, mapped_bytes = 0;
+@@ -119,6 +120,11 @@ struct llama_moe_wait_trace {
+                         context, labels[i], phases[j], (unsigned long long) phase.calls,
+                         (unsigned long long) phase.us, (unsigned long long) phase.max_us, (unsigned long long) phase.bytes);
+             }
++            if (b.prefill_down_candidates) {
++                LLAMA_LOG_INFO("moe_wait: context=%s batch=%s prefill_down_candidates=%llu prefill_down_submissions=%llu\n",
++                        context, labels[i], (unsigned long long) b.prefill_down_candidates,
++                        (unsigned long long) b.prefill_down_submissions);
++            }
+         }
+     }
+ };

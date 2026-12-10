@@ -43,6 +43,14 @@ weights use the owning compute stream's ordering and the existing staging
 events. The graph's final fence covers outstanding transfers on both
 successful and aborted evaluations.
 
+When two adjacent splits use the same CUDA stream and the down projection
+already has a host snapshot of its router IDs, the host can prepare its
+weights while the preceding split computes. The CUDA stream still orders
+the destination writes after the earlier kernels. The scheduler keeps the
+consumer's final fence and declines custom operations or a split that
+produces the router IDs. Set `WILDLLAMA_MOE_PREFILL_OVERLAP_DOWN=0` for the
+synchronous staging control.
+
 Set `WILDLLAMA_MOE_COMPACT_PREFILL_IDS=0` to compare the router reads or
 `WILDLLAMA_MOE_MANAGED_STREAM_UPLOAD=0` to compare transfer ordering.
 
