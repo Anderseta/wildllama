@@ -82,6 +82,19 @@ The normal single-GPU Windows fitter now accounts for late CUDA workspaces when 
 
 The transfer and replacement experiments are opt-in. Leave them unset for standard SLRU. The combined frequency, distance and layer policies reduced transfer volume in two real Qwen4 comparisons, but throughput varied with competing GPU work. Use a separate process per variant. GPU paths require a compatible CUDA module, a resident Qwen4 target and a supported placement. A complete bank already uses direct lookup.
 
+For a local per-model preset, create an empty file at
+`<OLLAMA_MODELS>/optimizations/sha256-<64 hex digits>.blackwell-moe`.
+Use the base model blob filename, including its `sha256-` prefix, followed by
+`.blackwell-moe`. Remove or rename the file to disable the preset. Both changes
+take effect on the next runner load. Aliases of the same weights share the marker.
+
+On one CUDA SM 12.0 GPU, the launcher selects Blackwell transport with frequency,
+reuse distance and layer rebalancing for marked `qwen4exp` weights in `resident`
+mode. Looped, GPU-exclusive, diagnostics and host KV recovery skip the preset.
+An explicit transport overrides the entire preset. Individual policy overrides
+are preserved. The launcher logs selection and the native runner reports
+`device_route=3` when it actually uses the specialized route.
+
 | Setting | Scope and limits |
 | --- | --- |
 | `WILDLLAMA_MOE_TRANSPORT=direct` | Register up to 512 MiB of whole, immutable expert projections for direct asynchronous transfers. Partial registration rolls back. |

@@ -47,6 +47,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -641,6 +642,24 @@ func (launch llamaServerLaunchConfig) cacheStorageTypes() (string, string) {
 	return k, v
 }
 
+// A local opt-in follows the base weights across profile edits, but never a
+// different quantization or a new download with the same model name.
+func blackwellMoESelected(launch llamaServerLaunchConfig) bool {
+	opts := launch.opts
+	if launch.modelArch != "qwen4exp" || gpuNativeEnvironment(opts, "WILDLLAMA_MOE_FILE_EXPERTS") != "resident" ||
+		opts.HostKVRecovery || (opts.GPUExclusive != nil && *opts.GPUExclusive) ||
+		(opts.GPUDiagnostics != nil && *opts.GPUDiagnostics) || opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] != "" {
+		return false
+	}
+	root := envconfig.Models()
+	blob := filepath.Base(launch.modelPath)
+	if manifest.ValidateDigest(blob) != nil || filepath.Dir(launch.modelPath) != filepath.Join(root, "blobs") {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(root, "optimizations", blob+".blackwell-moe"))
+	return err == nil && info.Mode().IsRegular()
+}
+
 // The backend checks the actual weight, cache and graph layouts for these SM120 kernels.
 func setCUDAKernelDefaults(environment map[string]string, launch llamaServerLaunchConfig) {
 	if launch.opts.NumGPU == 0 || len(launch.gpus) != 1 {
@@ -650,7 +669,23 @@ func setCUDAKernelDefaults(environment map[string]string, launch llamaServerLaun
 	if !strings.EqualFold(gpu.Library, "cuda") || gpu.ComputeMajor != 12 || gpu.ComputeMinor != 0 {
 		return
 	}
+	configured := func(name string) bool {
+		if _, ok := os.LookupEnv(name); ok {
+			return true
+		}
+		for key := range environment {
+			if strings.EqualFold(key, name) {
+				return true
+			}
+		}
+		return false
+	}
 	defaults := []string{"WILDLLAMA_CUDA_IQ3_FAST_SIGN"}
+	if blackwellMoESelected(launch) && !configured("WILDLLAMA_MOE_TRANSPORT") {
+		environment["WILDLLAMA_MOE_TRANSPORT"] = "blackwell"
+		defaults = append(defaults, "WILDLLAMA_MOE_DECODE_HEAT", "WILDLLAMA_MOE_REUSE_DISTANCE", "WILDLLAMA_MOE_REBALANCE")
+		slog.Info("selected local Blackwell MoE preset", "model", filepath.Base(launch.modelPath))
+	}
 	draftType := launch.draftType
 	if launch.opts.SpeculativeType != "" && launch.opts.SpeculativeType != "auto" {
 		draftType = launch.opts.SpeculativeType
@@ -669,14 +704,7 @@ func setCUDAKernelDefaults(environment map[string]string, launch llamaServerLaun
 		}
 	}
 	for _, name := range defaults {
-		_, configured := os.LookupEnv(name)
-		for key := range environment {
-			if strings.EqualFold(key, name) {
-				configured = true
-				break
-			}
-		}
-		if !configured {
+		if !configured(name) {
 			environment[name] = "1"
 		}
 	}

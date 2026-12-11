@@ -1399,6 +1399,80 @@ func TestLlamaServerPreservedTokens(t *testing.T) {
 	}
 }
 
+func TestBlackwellMoEPreset(t *testing.T) {
+	const transport = "WILDLLAMA_MOE_TRANSPORT"
+	keys := []string{transport, "WILDLLAMA_MOE_DECODE_HEAT", "WILDLLAMA_MOE_REUSE_DISTANCE", "WILDLLAMA_MOE_REBALANCE"}
+	for _, k := range keys {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := t.TempDir()
+	t.Setenv("OLLAMA_MODELS", root)
+	blob := "sha256-" + strings.Repeat("a", 64)
+	opts := api.DefaultOptions()
+	opts.NumGPU = -1
+	opts.RunnerEnv = map[string]string{"WILDLLAMA_MOE_FILE_EXPERTS": "resident"}
+	launch := llamaServerLaunchConfig{
+		modelArch: "qwen4exp", modelPath: filepath.Join(root, "blobs", blob), opts: opts,
+		gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, ComputeMajor: 12}},
+	}
+	checkOff := func(l llamaServerLaunchConfig) {
+		t.Helper()
+		env := map[string]string{}
+		setCUDAKernelDefaults(env, l)
+		for _, k := range keys {
+			if _, ok := env[k]; ok {
+				t.Fatalf("unexpected preset %s for %s", k, l.modelPath)
+			}
+		}
+	}
+	checkOff(launch)
+	marker := filepath.Join(root, "optimizations", blob+".blackwell-moe")
+	if err := os.Mkdir(filepath.Dir(marker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	setCUDAKernelDefaults(env, launch)
+	cmd := &exec.Cmd{}
+	SetupLlamaServerCommandEnv(cmd, "llama-server", nil, env)
+	want := []string{"blackwell", "1", "1", "1"}
+	for i, key := range keys {
+		if !slices.Contains(cmd.Env, key+"="+want[i]) {
+			t.Fatalf("missing preset option %s in %v", key, env)
+		}
+	}
+	other := launch
+	other.modelPath = filepath.Join(root, "blobs", "sha256-"+strings.Repeat("b", 64))
+	checkOff(other)
+	other = launch
+	other.modelArch = "qwen35"
+	checkOff(other)
+	other = launch
+	other.opts.RunnerEnv = map[string]string{"WILDLLAMA_MOE_FILE_EXPERTS": "warm"}
+	checkOff(other)
+	other = launch
+	other.gpus = []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, ComputeMajor: 8}}
+	checkOff(other)
+	other = launch
+	other.opts.HostKVRecovery = true
+	checkOff(other)
+	other = launch
+	other.opts.RunnerEnv = map[string]string{"WILDLLAMA_MOE_FILE_EXPERTS": "resident", "WILDLLAMA_QWEN4_LOOP": "t3"}
+	checkOff(other)
+	override := map[string]string{keys[1]: "0"}
+	setCUDAKernelDefaults(override, launch)
+	if override[keys[1]] != "0" || override[transport] != "blackwell" {
+		t.Fatalf("lost policy override: %v", override)
+	}
+	t.Setenv(transport, "direct")
+	checkOff(launch)
+}
+
 func TestCUDAKernelDefaults(t *testing.T) {
 	const fastSign = "WILDLLAMA_CUDA_IQ3_FAST_SIGN"
 	const replay = "WILDLLAMA_GDN_REUSE_REPLAY"
