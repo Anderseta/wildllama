@@ -52,3 +52,26 @@ Basalt references for this sequence include [WDDM route readbacks](https://githu
 - Run isolated A/B and B/A tests on the same model digest, context limits, prompt, sampler, seed and hardware. Use cold and warm runs and occupied histories around 2K, 16K and 64K. Include conversation, prose, repetitive code and structured output.
 - Record emitted tokens/s, TTFT, p50/p95 inter-token latency and acceptance by speculative window. Record RAM commit and working set, peak VRAM, SSD bytes, PCIe transfer and time spent on drafting, verifying and committing.
 - Enable a path by default once a representative run shows a repeatable improvement and preserves the memory limits. Evaluate NVFP4 conversion, more aggressive KV quantization, reduced attention coverage and alternate draft checkpoints separately because they can change model behavior.
+
+## Resident Qwen4 MTP decode
+
+For a managed Qwen4 MoE target with all host weights resident, an external single-layer MTP draft can borrow two immutable tensors. The loader checks shape, representation, location and every byte independently. It uses the target's RAM cache for token rows and the same device allocation for an identical output head. A mismatch keeps the draft allocation. The target must outlive its draft.
+
+A separate draft defaults to at most 128 tokens per physical microbatch when the common parameters select Qwen4 MoE MTP. Both the fit probe and execution use that size. The explicit draft microbatch takes precedence. The target's batch, context, experts, sampling and KV format stay unchanged. The fitter may reuse the resulting workspace savings for experts within its original budget. It makes no advance assumption about whether the weights will match.
+
+A fully covered resident bank can use the selected expert IDs as device indices. Partial banks still resolve misses through the normal scheduler. No predictor can remove an expert from the route.
+
+| Runner environment option | Behavior |
+| --- | --- |
+| `WILDLLAMA_MTP_SHARE_WEIGHTS=0` | Keep separate buffers. |
+| `WILDLLAMA_MTP_COMPACT_WORKSPACE=0` | Inherit the original draft microbatch. |
+| `WILDLLAMA_MOE_DIRECT_BANK=0` | Disable the full-bank shortcut. Setting 1 also reserves one fixed layer per eligible partial bank for experiments. |
+| `WILDLLAMA_MOE_DECODE_HEAT=1` | Rank a bounded set of eviction candidates by decayed use, giving the committed row higher weight. |
+| `WILDLLAMA_MOE_COST_DEPTH=1` | Enable short adaptive MTP when rollback is supported. Use measured transfer bytes per committed token to break close timing decisions. Different proposal depths can change a seeded sample. |
+| `WILDLLAMA_MOE_SHARED_OVERLAP=1` | Submit the independent shared FFN before a deferred upload fence, only on supported splits. |
+| `WILDLLAMA_MOE_ROUTE_PREFETCH=1` | Try one learned next-layer transfer on the independent queue. Back off on denials or low accuracy. |
+| `WILDLLAMA_MOE_DEVICE_VERIFY=1` | Permit the existing GPU verifier on eligible resident, indexed hybrid contexts. Requires compatible samplers, GPU verification and a verifier budget. |
+| `WILDLLAMA_MOE_GRAPH_VARIANTS=1` | Permit small retained graph variants within the existing graph budget. A build attempt alone does not establish reuse. |
+| `WILDLLAMA_MOE_STATS=1` | Emit cumulative traffic, scheduling, graph and verification counters for diagnostics. |
+
+The experimental options above default to off. To reproduce the small regression checks, generate synthetic GGUF files with `python scripts/make-moe-ram-fixtures.py --native-source <llama.cpp> --output <temp> --qwen4-mtp`. Use the base and draft files with `-ngl 99 -c 1024 -np 1 -b 512 -ub 512 --n-cpu-moe 4 --moe-ram-limit-mib 64 --moe-cache-mib 6 --fit off --spec-type draft-mtp --spec-draft-model <draft> --spec-draft-n-max 2 --spec-draft-backend-sampling` and `WILDLLAMA_MOE_FILE_EXPERTS=resident`. The different draft has a change in the last output element and should share only token embeddings. A 13 MiB bank covers all fixture experts. Check generated token IDs, not just detokenized text.
