@@ -85,15 +85,17 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner st
 	}
 
 	displayName := name.DisplayShortest()
+	origin := manifest.ReadModelOrigin(name)
 	summary := api.ListModelResponse{
-		Source:      manifest.ModelOrigin(name),
-		Model:       displayName,
-		Name:        displayName,
-		RemoteModel: cfg.RemoteModel,
-		RemoteHost:  cfg.RemoteHost,
-		Size:        mf.Size(),
-		Digest:      strings.TrimPrefix(mf.SelectedDigest(), "sha256:"),
-		ModifiedAt:  modified,
+		Source:       origin.Source,
+		DownloadedAt: origin.DownloadedAt,
+		Model:        displayName,
+		Name:         displayName,
+		RemoteModel:  cfg.RemoteModel,
+		RemoteHost:   cfg.RemoteHost,
+		Size:         mf.Size(),
+		Digest:       strings.TrimPrefix(mf.SelectedDigest(), "sha256:"),
+		ModifiedAt:   modified,
 		Details: api.ModelDetails{
 			Format:            cfg.ModelFormat,
 			Family:            cfg.ModelFamily,

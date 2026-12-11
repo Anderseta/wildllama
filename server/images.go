@@ -913,7 +913,7 @@ func CopyModel(src, dst model.Name) (string, error) {
 	if err := manifest.WriteManifestData(dst, data); err != nil {
 		return "", err
 	}
-	if origin := manifest.ModelOrigin(src); origin != "" && src.LocalName().EqualFold(dst.LocalName()) {
+	if origin := manifest.ReadModelOrigin(src); origin.Source != "" && src.LocalName().EqualFold(dst.LocalName()) {
 		return warning, manifest.SetModelOrigin(dst, origin)
 	}
 	return warning, manifest.ReleaseModelOrigin(dst)
@@ -1346,7 +1346,9 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 		slog.Info(fmt.Sprintf("couldn't write manifest for %s", n.DisplayShortest()))
 		return err
 	}
-	if err := manifest.SetModelOrigin(n.LocalName(), n.DisplayShortest()); err != nil {
+	if err := manifest.SetModelOrigin(n.LocalName(), manifest.ModelOriginRecord{
+		Source: n.DisplayShortest(), DownloadedAt: time.Now().UTC(),
+	}); err != nil {
 		return err
 	}
 
@@ -1624,7 +1626,9 @@ func pullWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer
 	if err := manifest.WriteManifestData(n.LocalName(), manifestData); err != nil {
 		return err
 	}
-	if err := manifest.SetModelOrigin(n.LocalName(), n.DisplayShortest()); err != nil {
+	if err := manifest.SetModelOrigin(n.LocalName(), manifest.ModelOriginRecord{
+		Source: n.DisplayShortest(), DownloadedAt: time.Now().UTC(),
+	}); err != nil {
 		return err
 	}
 

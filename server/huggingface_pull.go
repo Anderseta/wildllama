@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
@@ -268,7 +269,9 @@ func pullHuggingFaceGGUF(ctx context.Context, name model.Name, runner string, op
 	if err := createModel(ctx, api.CreateRequest{Model: target.DisplayShortest(), Files: local}, target, layers, new(model.ConfigV2), finishedDownload); err != nil {
 		return err
 	}
-	if err := manifest.SetModelOrigin(target, name.DisplayShortest()); err != nil {
+	if err := manifest.SetModelOrigin(target, manifest.ModelOriginRecord{
+		Source: name.DisplayShortest(), DownloadedAt: time.Now().UTC(),
+	}); err != nil {
 		return err
 	}
 	if err := manifest.ReleaseDownloadPin(name); err != nil {

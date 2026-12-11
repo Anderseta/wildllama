@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/types/model"
@@ -20,34 +21,43 @@ func modelOriginPath(name model.Name) string {
 	return filepath.Join(envconfig.Models(), "metadata", fmt.Sprintf("model-origin-%x.json", key))
 }
 
-// ModelOrigin is download provenance, never the local model's name.
-func ModelOrigin(name model.Name) string {
+type ModelOriginRecord struct {
+	Source       string    `json:"source"`
+	DownloadedAt time.Time `json:"downloaded_at,omitzero"`
+}
+
+// ReadModelOrigin returns the provenance associated with the local model name.
+func ReadModelOrigin(name model.Name) ModelOriginRecord {
 	file, err := os.Open(modelOriginPath(name))
 	if err != nil {
-		return ""
+		return ModelOriginRecord{}
 	}
 	defer file.Close()
-	var record struct {
-		Source string `json:"source"`
-	}
+	var record ModelOriginRecord
 	if json.NewDecoder(io.LimitReader(file, 8192)).Decode(&record) != nil {
-		return ""
+		return ModelOriginRecord{}
 	}
 	source := model.ParseName(record.Source)
 	if !source.IsValid() || !source.LocalName().EqualFold(name.LocalName()) {
-		return ""
+		return ModelOriginRecord{}
 	}
-	return record.Source
+	return record
 }
 
-func SetModelOrigin(name model.Name, source string) error {
-	origin := model.ParseName(source)
+// ModelOrigin is download provenance, never the local model's name.
+func ModelOrigin(name model.Name) string {
+	return ReadModelOrigin(name).Source
+}
+
+func SetModelOrigin(name model.Name, record ModelOriginRecord) error {
+	origin := model.ParseName(record.Source)
 	if !name.IsValid() || !origin.IsValid() || !origin.LocalName().EqualFold(name.LocalName()) {
 		return errors.New("invalid model origin")
 	}
-	data, _ := json.Marshal(struct {
-		Source string `json:"source"`
-	}{source})
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
 	path := modelOriginPath(name)
@@ -103,7 +113,9 @@ func LocalizeModelNames() (int, error) {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return count, err
 		}
-		if err := SetModelOrigin(target, source.DisplayShortest()); err != nil {
+		record := ReadModelOrigin(source)
+		record.Source = source.DisplayShortest()
+		if err := SetModelOrigin(target, record); err != nil {
 			return count, err
 		}
 		if err := WriteManifestData(target, data); err != nil {

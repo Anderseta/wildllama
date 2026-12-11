@@ -5,6 +5,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -37,6 +38,19 @@ func TestListModelsDescribesModel(t *testing.T) {
 	}, "{{ .prompt }}{{ if .tools }}{{ .tools }}{{ end }}{{ if .suffix }}{{ .suffix }}{{ end }}")
 
 	got := listedModel(t, "list-describe:latest")
+	if !got.DownloadedAt.IsZero() {
+		t.Fatalf("a locally created model had a download date: %v", got.DownloadedAt)
+	}
+	downloaded := time.Now().UTC().Add(-24 * time.Hour)
+	if err := manifest.SetModelOrigin(model.ParseName(got.Name), manifest.ModelOriginRecord{
+		Source: "huggingface.co/library/list-describe:latest", DownloadedAt: downloaded,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got = listedModel(t, got.Name)
+	if !got.DownloadedAt.Equal(downloaded) || !got.ModifiedAt.After(got.DownloadedAt) {
+		t.Fatalf("download date was lost or replaced by manifest modification time: %+v", got)
+	}
 
 	if got.Model != "list-describe:latest" {
 		t.Errorf("model = %q", got.Model)

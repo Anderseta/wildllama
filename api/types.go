@@ -661,17 +661,17 @@ type PromptCacheReuse struct {
 type Metrics struct {
 	// GPUFirst contains optional native diagnostics. Shared counters can include
 	// concurrent requests; the payload reports its scope and lifetime peaks.
-	GPUFirst                  json.RawMessage `json:"gpu_first,omitempty"`
-	SpeculativeDraftTokens    *int            `json:"speculative_draft_tokens,omitempty"`
-	SpeculativeAcceptedTokens *int            `json:"speculative_accepted_tokens,omitempty"`
-	TotalDuration             time.Duration   `json:"total_duration,omitempty"`
-	LoadDuration              time.Duration   `json:"load_duration,omitempty"`
-	PromptEvalCount           int             `json:"prompt_eval_count,omitempty"`
-	PromptEvalCachedCount     *int            `json:"prompt_eval_cached_count,omitempty"`
+	GPUFirst                  json.RawMessage   `json:"gpu_first,omitempty"`
+	SpeculativeDraftTokens    *int              `json:"speculative_draft_tokens,omitempty"`
+	SpeculativeAcceptedTokens *int              `json:"speculative_accepted_tokens,omitempty"`
+	TotalDuration             time.Duration     `json:"total_duration,omitempty"`
+	LoadDuration              time.Duration     `json:"load_duration,omitempty"`
+	PromptEvalCount           int               `json:"prompt_eval_count,omitempty"`
+	PromptEvalCachedCount     *int              `json:"prompt_eval_cached_count,omitempty"`
 	PromptCacheReuse          *PromptCacheReuse `json:"prompt_cache_reuse,omitempty"`
-	PromptEvalDuration        time.Duration   `json:"prompt_eval_duration,omitempty"`
-	EvalCount                 int             `json:"eval_count,omitempty"`
-	EvalDuration              time.Duration   `json:"eval_duration,omitempty"`
+	PromptEvalDuration        time.Duration     `json:"prompt_eval_duration,omitempty"`
+	EvalCount                 int               `json:"eval_count,omitempty"`
+	EvalDuration              time.Duration     `json:"eval_duration,omitempty"`
 }
 
 // Options specified in [GenerateRequest].  If you add a new option here, also
@@ -1080,6 +1080,7 @@ type ProcessResponse struct {
 // ListModelResponse is a single model description in [ListResponse].
 type ListModelResponse struct {
 	Source       string             `json:"source,omitempty"`
+	DownloadedAt time.Time          `json:"downloaded_at,omitzero"`
 	Name         string             `json:"name"`
 	Model        string             `json:"model"`
 	RemoteModel  string             `json:"remote_model,omitempty"`
