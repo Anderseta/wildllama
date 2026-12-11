@@ -1,0 +1,1283 @@
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 3808e91c8..e1b07617e 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -507,13 +507,6 @@ static void common_params_fit_impl(
+         LOG_TRC("%s: projected to use %" PRId64 " MiB of device memory vs. %" PRId64 " MiB of free device memory\n",
+             __func__, sum_projected_used/MiB, sum_free/MiB);
+         if (nd == 1) {
+-            if (projected_free_per_device[0] - int64_t(kv_workspace) >= margins[0]) {
+-                LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
+-                    __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
+-                try_bank(dmds_full, cacheable_experts);
+-                try_wider_resident_prefill(dmds_full);
+-                return;
+-            }
+             const char * loop = std::getenv("WILDLLAMA_QWEN4_LOOP");
+             const bool looped_bank = loop && std::strcmp(loop, "t3") == 0 && hp_ngl == 72;
+             bool resident_bank = false;
+@@ -529,12 +522,33 @@ static void common_params_fit_impl(
+                 resident_bank = resident && reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+             }
+ #endif
++            // The target, MTP and projector create independent CUDA handles
++            // after fitting. The first real prompt can need a BLAS workspace
++            // that single-token warmup never allocated. Absorb a tight WDDM
++            // margin in the replaceable bank before authorizing the full size.
++            size_t startup = kv_workspace;
++            if (resident_bank && vision && vision->bytes_on(devs[0]) && extra && !extra->shares_model &&
++                    extra->cparams->ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams->moe_cache_size >= 1024*MiB &&
++                    !auto_bank && margins_s[0] < 384*MiB) {
++                startup = std::max(startup, size_t(384*MiB) - margins_s[0]);
++                if (projected_free_per_device[0] - int64_t(startup) < margins[0]) {
++                    LOG_TRC("%s: including %zu MiB for lazy CUDA workspaces and driver variation\n",
++                            __func__, startup / MiB);
++                }
++            }
++            if (projected_free_per_device[0] - int64_t(startup) >= margins[0]) {
++                LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
++                    __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
++                try_bank(dmds_full, cacheable_experts);
++                try_wider_resident_prefill(dmds_full);
++                return;
++            }
+             // Bound the expert bank before moving computation off the GPU.
+             // Re-probe the graph, including the draft, and reserve projector and KV workspace separately.
+             if (!fixed_placement && (looped_bank || resident_bank) && mparams->moe_ram_limit &&
+                     cparams->moe_cache_size > 0 && cparams->moe_cache_size <= uint64_t(INT64_MAX)) {
+                 const char * policy = looped_bank ? "Looped T3" : "Resident MoE";
+-                const int64_t deficit = margins[0] - projected_free_per_device[0] + int64_t(kv_workspace);
++                const int64_t deficit = margins[0] - projected_free_per_device[0] + int64_t(startup);
+                 const int64_t bank = int64_t(cparams->moe_cache_size) - deficit - 64*MiB;
+                 if (bank >= 256*MiB) {
+                     auto trial = *cparams;
+@@ -544,12 +558,12 @@ static void common_params_fit_impl(
+                                 hp_ngl, hp_nct, hp_nex, log_level, projection);
+ 
+                         const auto & gpu = measured.front();
+-                        bool fits = int64_t(gpu.free) - int64_t(gpu.mb.total()) - int64_t(kv_workspace) >= margins[0];
++                        bool fits = int64_t(gpu.free) - int64_t(gpu.mb.total()) - int64_t(startup) >= margins[0];
+                         if (resident_bank) {
+                             // Recompute the cap from the new free-memory reading as other processes may have changed it.
+                             const size_t cap = mparams->gpu_vram_limit_mib < (SIZE_MAX >> 20) ?
+                                     mparams->gpu_vram_limit_mib * size_t(MiB) : SIZE_MAX;
+-                            const size_t reserved = (vision ? vision->bytes_on(devs[0]) : 0) + kv_workspace;
++                            const size_t reserved = (vision ? vision->bytes_on(devs[0]) : 0) + startup;
+                             const size_t room = llama_moe_budget::available_bank(gpu.free, margins_s[0], cap, reserved, 0, SIZE_MAX);
+                             fits = extra_measured && gpu.mb.total() <= room;
+                         }
+diff --git a/ggml/include/ggml-moe-resident.h b/ggml/include/ggml-moe-resident.h
+new file mode 100644
+index 000000000..ec73b4eb4
+--- /dev/null
++++ b/ggml/include/ggml-moe-resident.h
+@@ -0,0 +1,30 @@
++#pragma once
++#include "ggml-backend.h"
++
++// Optional CUDA extension. All buffers and streams belong to the calling
++// backend. A rejected registration or batch has submitted no transfers.
++struct ggml_moe_projection {
++    const void * host;
++    const void * mapped;
++    void * bank;
++    size_t stride;
++};
++struct ggml_moe_bundle {
++    ggml_moe_projection p[3];
++    int projections, experts;
++};
++struct ggml_moe_fill { int expert, slot; };
++struct ggml_moe_exchanges {
++    struct command { int slot; void * save; const void * load; };
++    command moves[32];
++    int count;
++};
++struct ggml_moe_resident_api {
++    unsigned version;
++    bool (*map)(ggml_backend_t, void *, size_t, const void **);
++    void (*unmap)(void *);
++    int (*upload)(ggml_backend_t, const ggml_moe_bundle &, const ggml_moe_fill *, size_t, bool);
++    void (*exchange)(ggml_backend_t, const ggml_moe_bundle &, const ggml_moe_exchanges &);
++    bool (*route)(ggml_backend_t, const ggml_moe_bundle &, const ggml_tensor *, ggml_tensor *,
++                  void *, int, int, int);
++};
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e0a00a247..246feb8e6 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -8067,6 +8067,10 @@ static bool ggml_backend_cuda_copy_feature_columns(ggml_backend_t backend, const
+ }
+ #endif
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "ggml-cuda/moe-resident.cuh"
++#endif
++
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     if (strcmp(name, "ggml_backend_cuda_host_wait_snapshot") == 0) {
+         return (void *) +[](uint64_t * calls, uint64_t * elapsed_us) {
+@@ -8148,6 +8152,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_cuda_verify_block_api") == 0) {
+         return const_cast<ggml_backend_cuda_verify_block_api *>(&wildllama_cuda_verify::block_api);
+     }
++    if (strcmp(name, "ggml_moe_resident_api_v1") == 0) {
++        return const_cast<ggml_moe_resident_api *>(&resident_moe::api);
++    }
+     if (strcmp(name, "ggml_backend_cuda_upload_api") == 0) {
+         return const_cast<ggml_backend_cuda_upload_api *>(&ggml_cuda_upload_api);
+     }
+diff --git a/ggml/src/ggml-cuda/moe-resident.cuh b/ggml/src/ggml-cuda/moe-resident.cuh
+new file mode 100644
+index 000000000..87aeb6e34
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-resident.cuh
+@@ -0,0 +1,203 @@
++#pragma once
++#include "ggml-moe-resident.h"
++
++// Included by the CUDA registry after the backend context is defined.
++namespace resident_moe {
++static bool map(ggml_backend_t b, void * data, size_t size, const void ** out) {
++    if (!ggml_backend_is_cuda(b) || !data || !out || !size) { return false; }
++    auto * ctx = static_cast<ggml_backend_cuda_context *>(b->context);
++    ggml_cuda_set_device(ctx->device);
++    if (cudaHostRegister(data, size, cudaHostRegisterMapped) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    void * mapped = nullptr;
++    if (cudaHostGetDevicePointer(&mapped, data, 0) != cudaSuccess) {
++        (void) cudaGetLastError();
++        CUDA_CHECK(cudaHostUnregister(data));
++        return false;
++    }
++    *out = mapped;
++    return true;
++}
++
++static void unmap(void * ptr) {
++    // Context teardown has drained the stream. Never dereference a backend
++    // here: the scheduler and its CUDA backend may have been freed already.
++    CUDA_CHECK(cudaHostUnregister(ptr));
++}
++
++// Return the path actually used. Only independent, non-overlapping writes
++// from immutable registered sources are eligible for the driver batch.
++static int upload(ggml_backend_t b, const ggml_moe_bundle & group, const ggml_moe_fill * fill,
++                  size_t count, bool batch) {
++    if (!count || count > 32 || !ggml_backend_is_cuda(b)) { return 0; }
++    auto * ctx = static_cast<ggml_backend_cuda_context *>(b->context);
++    ggml_cuda_set_device(ctx->device);
++    void * dst[96];
++    const void * src[96];
++    size_t sizes[96];
++    size_t n = 0;
++    for (size_t i = 0; i < count; ++i) {
++        for (int j = 0; j < group.projections; ++j) {
++            const auto & p = group.p[j];
++            src[n] = static_cast<const char *>(p.host) + fill[i].expert * p.stride;
++            dst[n] = static_cast<char *>(p.bank) + fill[i].slot * p.stride;
++            sizes[n++] = p.stride;
++        }
++    }
++#if CUDART_VERSION >= 13000
++    if (batch && n > 1) {
++        cudaMemcpyAttributes attributes = {};
++        attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
++        size_t first = 0;
++        const auto status = cudaMemcpyBatchAsync(dst, src, sizes, n, &attributes, &first, 1, ctx->stream());
++        if (status == cudaSuccess) { return 2; }
++        if (status != cudaErrorNotSupported) { CUDA_CHECK(status); }
++        (void) cudaGetLastError();
++    }
++#else
++    GGML_UNUSED(batch);
++#endif
++    for (size_t i = 0; i < n; ++i) {
++        CUDA_CHECK(cudaMemcpyAsync(dst[i], src[i], sizes[i], cudaMemcpyHostToDevice, ctx->stream()));
++    }
++    return 1;
++}
++
++struct plan {
++    int tag[128]; // expert+1, zero means empty
++    int cursor;
++    int count;
++    ggml_moe_fill fill[32];
++};
++static_assert(sizeof(plan) <= 1024, "resident route plan exceeds reserved row");
++
++// One planner per layer. The first pass pins *all* hits, including later
++// proposal rows, before a miss can evict anything. The backend stream orders
++// independent evaluations and consumers. There is no CPU readback.
++static __global__ void resolve(const int * ids, int * output, plan * state, int n, int base,
++                               int capacity, int experts) {
++    const int i = threadIdx.x;
++    __shared__ int hit[32];
++    __shared__ int used[128];
++    for (int k = i; k < capacity; k += 32) { used[k] = 0; }
++    __syncwarp();
++    if (i < n) {
++        int s = -1;
++        const int id = ids[i];
++        if (id < 0 || id >= experts) { asm volatile("trap;"); return; }
++        for (int k = 0; k < capacity; ++k) {
++            if (state->tag[k] == id + 1) { s = k; break; }
++        }
++        hit[i] = s;
++        if (s >= 0) { atomicExch(&used[s], 1); }
++    }
++    __syncwarp();
++    if (i != 0) { return; }
++    state->count = 0;
++    for (int k = 0; k < n; ++k) {
++        int s = hit[k];
++        if (s < 0) {
++            for (int j = 0; j < k; ++j) {
++                if (ids[j] == ids[k]) { s = hit[j]; break; }
++            }
++        }
++        if (s < 0) {
++            s = state->cursor;
++            while (used[s]) { if (++s == capacity) { s = 0; } }
++            used[s] = 1;
++            state->cursor = s + 1 == capacity ? 0 : s + 1;
++            state->tag[s] = ids[k] + 1;
++            state->fill[state->count++] = {ids[k], base + s};
++        }
++        hit[k] = s;
++        output[k] = base + s;
++    }
++}
++
++// One grid for gate/up/down. Persistent mode keeps a bounded set of CTAs
++// taking successive tiles until this route is complete. No spin-wait or
++// cross-stream polling, so cancellation is bounded by the current dispatch.
++template<int threads, int vectors>
++static __global__ void gather(ggml_moe_bundle group, const plan * state) {
++    int width = 0;
++    for (int j = 0; j < group.projections; ++j) { width += int(group.p[j].stride / 16); }
++    const int tile = threads * vectors;
++    const int tiles = (width + tile - 1) / tile;
++    const int end = tiles * state->count;
++    for (int t = blockIdx.x; t < end; t += gridDim.x) {
++        const auto f = state->fill[t / tiles];
++        int start = (t % tiles) * tile + threadIdx.x;
++#pragma unroll
++        for (int u = 0; u < vectors; ++u) {
++            int at = start + u * threads;
++            for (int j = 0; j < group.projections; ++j) {
++                const auto & p = group.p[j];
++                const int span = int(p.stride / 16);
++                if (at < span) {
++                    const auto * src = static_cast<const uint4 *>(p.mapped) + size_t(f.expert) * span;
++                    auto * dst = static_cast<uint4 *>(p.bank) + size_t(f.slot) * span;
++                    dst[at] = src[at];
++                    break;
++                }
++                at -= span;
++            }
++        }
++    }
++}
++
++static bool route(ggml_backend_t b, const ggml_moe_bundle & g, const ggml_tensor * ids, ggml_tensor * out,
++                   void * scratch, int base, int slots, int mode) {
++    const auto n = ggml_nelements(ids);
++    if (!ggml_backend_is_cuda(b) || n < 1 || n > 32 || slots < n || slots > 128 ||
++            ids->type != GGML_TYPE_I32 || out->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) ||
++            !ggml_is_contiguous(out) || ggml_nelements(out) != n || !ids->data || !out->data ||
++            !scratch || g.projections < 1 || g.projections > 3) { return false; }
++    auto * ctx = static_cast<ggml_backend_cuda_context *>(b->context);
++    ggml_cuda_set_device(ctx->device);
++    const auto stream = ctx->stream();
++    auto * state = static_cast<plan *>(scratch);
++    resolve<<<1, 32, 0, stream>>>(static_cast<const int *>(ids->data), static_cast<int *>(out->data),
++                                  state, int(n), base, slots, g.experts);
++    const auto & props = ggml_cuda_info().devices[ctx->device];
++    if (mode == 3 && props.cc >= 1200 && props.cc < 1300) {
++        gather<128, 4><<<props.nsm * 3, 128, 0, stream>>>(g, state);
++    } else if (mode >= 2) {
++        gather<256, 1><<<props.nsm * 2, 256, 0, stream>>>(g, state);
++    } else {
++        int width = 0;
++        for (int j = 0; j < g.projections; ++j) { width += int(g.p[j].stride / 16); }
++        gather<256, 1><<<int(n)*((width + 255)/256), 256, 0, stream>>>(g, state);
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
++// Move independent cache rows in one launch. A tile reads the displaced
++// vector before writing the replacement at the same address. Different
++// commands never share a source or destination, including the victim rows.
++static __global__ void swap_rows(ggml_moe_bundle g, ggml_moe_exchanges batch) {
++    const auto & op = batch.moves[blockIdx.y];
++    const int j = blockIdx.z;
++    const auto & p = g.p[j];
++    size_t offset = 0;
++    for (int k = 0; k < j; ++k) { offset += g.p[k].stride; }
++    auto * bank = reinterpret_cast<uint4 *>(static_cast<char *>(p.bank) + op.slot * p.stride);
++    const auto * src = static_cast<const uint4 *>(op.load);
++    auto * dst = static_cast<uint4 *>(op.save);
++    for (int at = blockIdx.x * blockDim.x + threadIdx.x; at < int(p.stride / 16); at += blockDim.x * gridDim.x) {
++        if (dst) { dst[offset/16 + at] = bank[at]; }
++        if (src) { bank[at] = src[offset/16 + at]; }
++    }
++}
++
++static void exchange(ggml_backend_t b, const ggml_moe_bundle & g, const ggml_moe_exchanges & batch) {
++    auto * ctx = static_cast<ggml_backend_cuda_context *>(b->context);
++    ggml_cuda_set_device(ctx->device);
++    swap_rows<<<dim3(64, batch.count, g.projections), 256, 0, ctx->stream()>>>(g, batch);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++static const ggml_moe_resident_api api = {1, map, unmap, upload, exchange, route};
++} // namespace resident_moe
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a13fdd9d6..8acf85f2d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -734,6 +734,7 @@ llama_context::~llama_context() {
+         LLAMA_LOG_INFO("DFlash2 device feature bytes: %llu\n", (unsigned long long) dflash_features.device_bytes);
+         dflash_features.host_stale = false;
+     }
++    if (loan_owner) { loan_owner->context = nullptr; }
+     if (device_verify_owner) { device_verify_owner->context = nullptr; }
+     if (auto parent = device_verify_parent.lock()) {
+         if (parent->context && parent->child.lock() == device_verify_owner) {
+@@ -1657,6 +1658,41 @@ static bool resident_moe_decode(const llama_model & model, const llama_cparams &
+         params.n_seq_max == 1 && !params.cb_eval && !params.pipeline_parallel && !params.training;
+ }
+ 
++// Optional, single-slot experiment. Only use capacity that the fitter
++// removed from the explicit bank request. A draft's metadata never qualifies
++// as proof of savings: the loader must actually have aliased the GPU tensor.
++void llama_context::lend_moe_capacity(llama_context * draft, size_t requested, size_t margin) {
++    if (!moe_cache || !resident_moe_decode(model, cparams) || requested <= cparams.moe_cache_size ||
++            !memory || model.hparams.no_alloc || loan_owner || moe_loan) { return; }
++    const auto * share = std::getenv("WILDLLAMA_MOE_SHARED_CREDIT");
++    const auto * loan = std::getenv("WILDLLAMA_MOE_KV_LOAN");
++    size_t saved = 0, unused = 0;
++    if (share && !std::strcmp(share, "1") && draft && &model != &draft->model &&
++            model.output && model.output == draft->model.output && model.output->buffer &&
++            !ggml_backend_buffer_is_host(model.output->buffer)) {
++        saved = ggml_nbytes(model.output);
++    }
++    if (loan && !std::strcmp(loan, "1") && typeid(*memory) == typeid(llama_memory_hybrid_idx)) {
++        auto * hybrid = static_cast<llama_memory_hybrid_idx *>(memory.get());
++        unused = hybrid->get_mem_attn()->uncommitted_device_bytes();
++        if (auto * index = hybrid->get_mem_idx()) { unused += index->uncommitted_device_bytes(); }
++    }
++    if (!saved && !unused) { return; }
++    const size_t budget = std::min(requested - cparams.moe_cache_size, saved + unused / 2);
++    const bool elastic = std::min(budget, size_t(256) << 20) > saved;
++    try {
++        auto owner = elastic ? std::make_shared<llama_device_verification_owner>() : nullptr;
++        if (moe_cache->lend(budget, margin, elastic) && elastic) {
++            moe_loan = true;
++            loan_owner = std::move(owner);
++            loan_owner->context = this;
++            if (draft) { draft->loan_parent = loan_owner; draft->moe_loan = true; }
++        }
++    } catch (const std::bad_alloc &) {
++        LLAMA_LOG_WARN("moe_flow: additional cache unavailable, keeping primary bank\n");
++    }
++}
++
+ static bool resident_moe_verify() {
+     static const bool enabled = [] {
+         const auto * flag = std::getenv("WILDLLAMA_MOE_DEVICE_VERIFY");
+@@ -2925,6 +2961,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     if (mtp_draft_vocab_enabled && ubatch.token) {
+         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) { mtp_draft_vocab.observe(ubatch.token[i]); }
+     }
++    if (moe_loan && (!mctx || mctx->allocation_requirement() != llama_memory_allocation::stable)) {
++        // Release before applying *either* context. The primary bank, routes
++        // and scheduled tensor addresses are unchanged. Never churn on growth.
++        auto owner = loan_owner ? loan_owner : loan_parent.lock();
++        if (owner && owner->context) {
++            owner->context->moe_cache->reclaim();
++            owner->context->moe_loan = false;
++            owner->context->loan_owner.reset();
++        }
++        moe_loan = false;
++    }
+     preflight_device_verifier(mctx);
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index ab8841ca9..bfd77899a 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -163,6 +163,7 @@ struct llama_context {
+         return stats;
+     }
+     LLAMA_API llama_moe_cache::statistics get_moe_cache_stats() const;
++    LLAMA_API void lend_moe_capacity(llama_context * draft, size_t requested, size_t margin);
+     const llama_gpu_layer_diagnostics * get_layer_diagnostics() const;
+ 
+     uint32_t n_ctx()     const;
+@@ -485,6 +486,9 @@ private:
+ 
+     llama_memory_ptr memory;
+     llama_moe_cache_ptr moe_cache;
++    bool moe_loan = false;
++    std::shared_ptr<llama_device_verification_owner> loan_owner;
++    std::weak_ptr<llama_device_verification_owner> loan_parent;
+     std::unique_ptr<llama_gpu_layer_diagnostics> layer_diagnostics;
+ 
+     // decode output (2-dimensional array: [n_outputs][n_vocab])
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 8a12782d0..96af22e50 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1691,6 +1691,21 @@ uint32_t llama_kv_cache::growth_tokens_for(const slot_info & sinfo) const {
+     return std::min(get_size(),uint32_t(GGML_PAD(needed,padding)));
+ }
+ 
++size_t llama_kv_cache::uncommitted_device_bytes() const {
++    size_t bytes = 0;
++    if (!growth_initial_tokens) { return 0; }
++    for (const auto & item : ctxs_bufs) {
++        auto * buf = item.second.get();
++        if (!buf || ggml_backend_buffer_is_host(buf)) { continue; }
++        const auto * api = llama_kv_growth_api(ggml_backend_buffer_get_type(buf));
++        if (!api) { continue; }
++        const size_t logical = ggml_backend_buffer_get_size(buf);
++        const size_t physical = api->committed(buf);
++        if (physical && physical < logical) { bytes += logical - physical; }
++    }
++    return bytes;
++}
++
+ bool llama_kv_cache::growth_needed_for(const slot_info & sinfo) const {
+     if (other) {
+         const auto * owner = other;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 8e3d8e1b5..7e7142a8a 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -250,6 +250,7 @@ public:
+     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+     LLAMA_API bool grow_for(const slot_info & sinfo);
+     bool growth_needed_for(const slot_info & sinfo) const;
++    size_t uncommitted_device_bytes() const;
+     bool allocation_preflight_safe() const { return !other && v_cells_impl.use_count() == 1; }
+ 
+     //
+diff --git a/src/llama-moe-cache-upload.h b/src/llama-moe-cache-upload.h
+index b41c8cd33..4388d09be 100644
+--- a/src/llama-moe-cache-upload.h
++++ b/src/llama-moe-cache-upload.h
+@@ -20,7 +20,7 @@ size_t llama_moe_upload_normal_cache(
+         const std::vector<ggml_tensor *> & weights,
+         const std::vector<ggml_tensor *> & banks,
+         const std::vector<Fill> & fills, std::vector<llama_model_ram_copy> & copies,
+-        llama_moe_upload_part part = llama_moe_upload_part::all, size_t down = 0) {
++        llama_moe_upload_part part = llama_moe_upload_part::all, size_t down = 0, bool pending_moves = false) {
+     if (weights.size() != banks.size()) {
+         throw std::runtime_error("MoE cache: mismatched expert banks");
+     }
+@@ -68,6 +68,9 @@ size_t llama_moe_upload_normal_cache(
+             bytes = 0;
+         }
+ 
++        // A rejected batch falls back to a synchronous write, potentially
++        // outside the compute stream. Finish any outstanding row exchanges.
++        if (pending_moves) { ggml_backend_synchronize(backend); }
+         // Admission may reject a union larger than the existing RAM budget or
+         // containing an unmanaged source. Preserve the original fallback and
+         // let each managed copy process its own bounded chunks.
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 678c09557..2b0202d9f 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -17,6 +17,7 @@
+ #include "llama-moe-prepare.h"
+ #include "ggml-cuda-host-op.h"
+ #include "ggml-moe-cache-route.h"
++#include "ggml-moe-resident.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-model.h"
+@@ -52,6 +53,8 @@ struct moe_cache_slru {
+     int32_t tail[2] = { -1, -1 };
+     std::vector<bool> is_protected;
+     int32_t n_protected = 0;
++    int32_t protected_limit = 0;
++    int32_t scan_limit = 16;
+ 
+     // Frequency is kept for evicted keys too. Lazy decay limits the influence
+     // of old requests without scanning a whole expert bank during decode.
+@@ -70,6 +73,7 @@ struct moe_cache_slru {
+         period = uint32_t(std::max<size_t>(1, group_layers) * 128);
+     }
+     void observe(int32_t layer, int32_t expert, bool anchor) {
++        record(layer, expert);
+         if (history.empty()) { return; }
+         auto & h = history[size_t(layer)*n_expert + expert];
+         const uint32_t epoch = seen_gen / period;
+@@ -79,6 +83,72 @@ struct moe_cache_slru {
+         h.epoch = epoch;
+     }
+ 
++    // Decode-only metadata survives eviction. Bound the comparison to a few
++    // old slots so the router never scans the entire resident bank.
++    struct recurrence {
++        uint32_t last = 0;
++        uint32_t gap = 0;
++        uint32_t removed = 0;
++    };
++    struct pressure {
++        uint32_t touches = 0;
++        uint32_t regrets = 0;
++        uint32_t value = 0;
++    };
++    std::vector<recurrence> timing;
++    std::vector<pressure> demand;
++    uint32_t horizon = 0;
++    bool distance = false;
++
++    void enable_policy(size_t layers, size_t group_layers, bool reuse, bool balance) {
++        if ((!reuse && !balance) || !group_layers || n_expert <= 0 ||
++                layers > (1u << 20) / size_t(n_expert)) { return; }
++        distance = reuse;
++        timing.resize(layers * n_expert);
++        if (balance) { demand.resize(layers); }
++        horizon = uint32_t(group_layers) * 16;
++        // Scan metadata only on misses. With a larger bank increase the
++        // protected share, always retaining an entire layer for prefill.
++        scan_limit = 64;
++        if (uint64_t(n_slots) * 8 >= uint64_t(group_layers) * n_expert * 3) {
++            protected_limit = std::max(protected_limit,
++                std::min(n_slots - n_expert, int32_t(int64_t(n_slots)*65/100)));
++        }
++    }
++
++    void record(int32_t layer, int32_t expert) {
++        if (timing.empty()) { return; }
++        auto & r = timing[size_t(layer) * n_expert + expert];
++        if (!demand.empty()) {
++            // A short refault is evidence that one extra slot could have
++            // prevented a transfer. Reward it more than a compulsory miss.
++            auto & d = demand[layer];
++            if (r.removed && seen_gen - r.removed <= horizon) { ++d.regrets; }
++            if (++d.touches == 64) {
++                d.value = (d.value * 3 + d.regrets * 16) / 4;
++                d.touches = d.regrets = 0;
++            }
++        }
++        r.removed = 0;
++        if (distance && r.last) {
++            const auto gap = std::min(seen_gen - r.last, horizon * 8);
++            r.gap = r.gap ? (3*r.gap + gap) / 4 : gap;
++        }
++        r.last = seen_gen;
++    }
++
++    uint32_t retention(uint32_t key) const {
++        uint32_t value = history.empty() ? 0 : uint32_t(history[key].value(seen_gen / period)) * 16;
++        if (timing.empty()) { return value; }
++        const auto & r = timing[key];
++        if (distance && r.gap) {
++            const auto age = std::min(seen_gen - r.last, horizon * 8);
++            value += std::min(1024u, 128 * horizon / (1 + std::max(age, r.gap)));
++        }
++        if (!demand.empty()) { value += demand[key / n_expert].value; }
++        return value;
++    }
++
+     std::vector<uint32_t> seen; // [n_expert]
+     uint32_t seen_gen = 0;
+     std::vector<int32_t> uniq;
+@@ -86,6 +156,7 @@ struct moe_cache_slru {
+     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+         this->n_expert = n_expert;
+         this->n_slots  = n_slots;
++        protected_limit = n_slots / 2;
+         slot_map.assign(n_layer, nullptr);
+         key_of.assign(n_slots, -1);
+         prev.resize(n_slots);
+@@ -131,7 +202,7 @@ struct moe_cache_slru {
+ 
+     void touch(int32_t s) {
+         move(s, true);
+-        if (n_protected > n_slots/2) {
++        if (n_protected > protected_limit) {
+             move(head[1], false);
+         }
+     }
+@@ -149,16 +220,19 @@ struct moe_cache_slru {
+                 const uint32_t expert = uint32_t(key) - base;
+                 if (key < 0) { return s; }
+                 if (expert < uint32_t(n_expert) && seen[expert] == seen_gen) { continue; }
+-                if (history.empty() || probation_only) { return s; }
+-                const uint32_t cost = history[key].value(seen_gen / period);
++                if ((history.empty() && timing.empty()) || probation_only) { return s; }
++                const uint32_t cost = retention(key);
+                 if (cost < minimum) { minimum = cost; chosen = s; }
+-                if (!cost || ++candidates == 16) { break; }
++                if (!cost || ++candidates == scan_limit) { break; }
+             }
+             if (chosen >= 0) { return chosen; }
+         }
+         GGML_ABORT("no SLRU victim");
+     }
+ 
++    // Only populated when an optional victim buffer is active.
++    std::vector<int32_t> displaced;
++    bool capture_displaced = false;
+     struct fill {
+         int32_t expert;
+         int32_t slot;
+@@ -171,7 +245,7 @@ struct moe_cache_slru {
+         // At most n_expert distinct slots are needed per layer. Reserving at
+         // least that many probationary slots makes every victim available
+         // without taking slots protected by earlier decode traffic.
+-        GGML_ASSERT(!probation_only || n_slots / 2 >= n_expert);
++        GGML_ASSERT(!probation_only || n_slots - protected_limit >= n_expert);
+         fills.clear();
+         n_hit = 0;
+         auto touch_hit = [&](int32_t slot) {
+@@ -217,6 +291,7 @@ struct moe_cache_slru {
+         }
+         // Reserve before changing slot mappings so allocation failure leaves them valid.
+         fills.reserve(uniq.size());
++        if (capture_displaced) { displaced.clear(); displaced.reserve(uniq.size()); }
+ 
+         // Refresh hits before choosing victims for misses.
+         size_t misses = 0;
+@@ -233,8 +308,10 @@ struct moe_cache_slru {
+         std::sort(uniq.begin(), uniq.end());
+         for (int32_t e : uniq) {
+             const int32_t s = victim(il, probation_only);
++            if (capture_displaced) { displaced.push_back(key_of[s]); }
+             if (key_of[s] >= 0) {
+                 evictions++;
++                if (!timing.empty() && anchors) { timing[key_of[s]].removed = seen_gen; }
+                 slot_map[key_of[s] / n_expert][key_of[s] % n_expert] = -1;
+             }
+             key_of[s] = il*n_expert + e;
+@@ -336,13 +413,104 @@ struct llama_moe_cache::impl {
+         moe_cache_slru slru;
+     };
+ 
++    struct registered_layer {
++        const ggml_moe_resident_api * api = nullptr;
++        ggml_moe_bundle bundle{};
++        int mode = 0, base = 0, count = 0;
++        bool batch = false;
++        int reported = -1;
++        ~registered_layer() {
++            for (int j = 0; j < bundle.projections; ++j) {
++                api->unmap(const_cast<void *>(bundle.p[j].host));
++            }
++        }
++
++        void bind(const group & g) {
++            for (int j = 0; j < bundle.projections; ++j) { bundle.p[j].bank = g.banks[j]->data; }
++        }
++
++        void report(int il, int method) {
++            if (method > reported) {
++                LLAMA_LOG_INFO("resident_transport: layer=%d upload=%d device_route=%d slots=%d\n", il, method, mode, count);
++                reported = method;
++            }
++        }
++    };
++
+     struct layer {
++        std::unique_ptr<registered_layer> transfer;
+         int32_t ig = -1;                    // -1 if the layer is not cached
+         int32_t fixed_offset = -1;
+         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
+         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
+     };
+ 
++    // A second chance for evictions. There are no references to these
++    // allocations in a graph, and the primary bank never changes shape.
++    struct victim_bank {
++        ggml_backend_buffer_ptr storage;
++        const ggml_moe_resident_api * api = nullptr;
++        std::vector<int32_t> keys, locations;
++        std::vector<moe_cache_slru::fill> pending;
++        size_t cursor = 0, stride = 0;
++        uint64_t restored = 0;
++
++        char * address(size_t id) const {
++            return static_cast<char *>(ggml_backend_buffer_get_base(storage.get())) + id * stride;
++        }
++
++        const std::vector<moe_cache_slru::fill> & resolve(ggml_backend_t backend, int il, const group & g,
++                const std::vector<moe_cache_slru::fill> & fills) {
++            ggml_moe_bundle b{};
++            for (auto * w : g.banks) { b.p[b.projections++] = {nullptr, nullptr, w->data, w->nb[2]}; }
++            pending.clear();
++            pending.reserve(fills.size());
++            const auto & slru = g.slru;
++            ggml_moe_exchanges batch{};
++            // Consume at most one lap, skipping *every* hit in this dispatch.
++            // Leave hit tags intact until all destinations have been chosen.
++            size_t left = keys.size();
++            for (size_t i = 0; i < fills.size(); ++i) {
++                const auto & f = fills[i];
++                const int key = il * slru.n_expert + f.expert;
++                const int victim = slru.displaced[i];
++                const int hit = locations[key];
++                char * save = nullptr;
++                if (victim >= 0 && locations[victim] < 0) {
++                    while (left) {
++                        --left;
++                        const auto index = cursor;
++                        cursor = (cursor + 1) % keys.size();
++                        const int old = keys[index];
++                        if (old >= 0 && old / slru.n_expert == il &&
++                                slru.seen[old % slru.n_expert] == slru.seen_gen) { continue; }
++                        if (old >= 0) { locations[old] = -1; }
++                        save = address(index);
++                        locations[victim] = int(index);
++                        keys[index] = victim;
++                        break;
++                    }
++                }
++                if (save || hit >= 0) {
++                    batch.moves[batch.count++] = {f.slot, save, hit < 0 ? nullptr : address(hit)};
++                }
++                if (hit < 0) { pending.push_back(f); }
++            }
++            if (batch.count) { api->exchange(backend, b, batch); }
++            if (pending.size() < fills.size()) {
++                if (!restored) { LLAMA_LOG_INFO("moe_flow: restored first expert from victim bank\n"); }
++                restored += fills.size() - pending.size();
++                for (const auto & f : fills) {
++                    const int key = il * slru.n_expert + f.expert;
++                    if (locations[key] >= 0) { keys[locations[key]] = -1; locations[key] = -1; }
++                }
++            }
++            return pending;
++        }
++    };
++    std::unique_ptr<victim_bank> victims;
++    bool releasable = false;
++
+     struct binding {
+         int32_t il;
+         int32_t ip;           // index of the bank
+@@ -639,6 +807,10 @@ struct llama_moe_cache::impl {
+         const bool bounded_prefill = prefill && std::strcmp(prefill, "bounded") == 0;
+         const bool try_prefill = (!prefill || !*prefill || std::strcmp(prefill, "1") == 0 || bounded_prefill) &&
+             model.has_managed_host_weights();
++        // Keep registrations bounded even on very large host-resident models.
++        // Each projection must be a whole, immutable, permanently locked range.
++        size_t register_left = size_t(512) << 20;
++        const auto * transport = std::getenv("WILDLLAMA_MOE_TRANSPORT");
+         for (group & g : groups) {
+             const device & d = devices[g.id];
+             const int32_t n_expert  = g.ref[0]->ne[2];
+@@ -692,6 +864,51 @@ struct llama_moe_cache::impl {
+                     if (!complete) { break; }
+                 }
+             }
++            if (transport && register_left && !model.hparams.no_alloc && model.ram_cache &&
++                    model.ram_cache->fully_resident() && model.arch == LLM_ARCH_QWEN4EXP &&
++                    !model.gpu_exclusive() && !model.gpu_diagnostics() && model.n_devices() == 1 &&
++                    repeated.empty() && dynamic == g.n_slots && dynamic < group_slots && d.batch_uploads) {
++                const int mode = !strcmp(transport, "route") ? 1 : !strcmp(transport, "persistent") ? 2 :
++                                 !strcmp(transport, "blackwell") ? 3 : 0;
++                const bool batch = !strcmp(transport, "batch");
++                const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
++                const auto * api = static_cast<const ggml_moe_resident_api *>(
++                    ggml_backend_reg_get_proc_address(reg, "ggml_moe_resident_api_v1"));
++                const int slots = std::min({128, n_expert / 2, std::max(32, dynamic / int(g.layers.size()))});
++                for (int il : g.layers) {
++                    if (!api || api->version != 1 || (!mode && !batch && strcmp(transport, "direct"))) { break; }
++                    if (mode && (slots < n_expert_used || dynamic - slots - 1 < std::min(n_expert, 32*n_expert_used))) { break; }
++                    auto weights = llama_moe_cache_layer_experts(model.layers[il]);
++                    if (weights.empty() || weights.size() > 3 || weights.size() != g.ref.size()) { break; }
++                    auto item = std::make_unique<registered_layer>();
++                    item->api = api;
++                    item->batch = batch;
++                    item->mode = mode;
++                    item->bundle.experts = n_expert;
++                    size_t left = register_left;
++                    for (auto * w : weights) {
++                        const size_t bytes = ggml_nbytes(w);
++                        const void * mapped = nullptr;
++                        if (!model.ram_cache->contains(w) || !w->data || w->view_src || !ggml_is_contiguous(w) ||
++                            w->ne[2] != n_expert || w->nb[2] < 1024 || w->nb[2] % 16 || uintptr_t(w->data) % 16 ||
++                            bytes > left || bytes != w->nb[2]*n_expert ||
++                            !api->map(d.backend, w->data, bytes, &mapped)) { break; }
++                        left -= bytes;
++                        item->bundle.p[item->bundle.projections++] = {w->data, mapped, nullptr, w->nb[2]};
++                    }
++                    if (size_t(item->bundle.projections) != weights.size()) { break; }
++                    register_left = left;
++                    if (mode) {
++                        // Dedicated suffix + one zero-initialized row for GPU metadata.
++                        // The CPU SLRU can never evict or issue a DMA into these rows.
++                        dynamic -= slots + 1;
++                        item->base = dynamic;
++                        item->count = slots;
++                    }
++                    layers[il].transfer = std::move(item);
++                    if (mode) { break; }
++                }
++            }
+             g.prompt_cache_probation = g.prompt_cache_probation && dynamic / 2 >= n_expert;
+             if (dynamic > 0) { g.slru.init(model.layers.size(), n_expert, dynamic); }
+             else { g.slru.slot_map.assign(model.layers.size(), nullptr); }
+@@ -699,6 +916,13 @@ struct llama_moe_cache::impl {
+             if (policy && !std::strcmp(policy, "1") && model.ram_cache && model.ram_cache->fully_resident()) {
+                 g.slru.enable_history(model.layers.size(), g.layers.size());
+             }
++            const auto * reuse = std::getenv("WILDLLAMA_MOE_REUSE_DISTANCE");
++            const auto * balance = std::getenv("WILDLLAMA_MOE_REBALANCE");
++            if (dynamic > 0 && (reuse || balance) && !model.hparams.no_alloc && model.ram_cache && model.ram_cache->fully_resident()) {
++                g.slru.enable_policy(model.layers.size(), g.layers.size(),
++                    reuse && !strcmp(reuse, "1"), balance && !strcmp(balance, "1"));
++                LLAMA_LOG_INFO("moe_predict: distance=%d balance=%d\n", g.slru.distance, !g.slru.demand.empty());
++            }
+             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
+             n_tensors_host  += g.layers.size();
+         }
+@@ -749,7 +973,8 @@ struct llama_moe_cache::impl {
+                     ggml_tensor * bank   = g.banks[ip];
+                     const bool fixed = l.fixed_offset >= 0;
+                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1],
+-                            fixed ? l.experts[ip]->ne[2] : g.slru.n_slots, bank->nb[1], bank->nb[2],
++                            fixed ? l.experts[ip]->ne[2] : (l.transfer && l.transfer->mode ? g.n_slots : g.slru.n_slots),
++                            bank->nb[1], bank->nb[2],
+                             fixed ? l.fixed_offset * bank->nb[2] : 0);
+                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
+@@ -1415,6 +1640,23 @@ struct llama_moe_cache::impl {
+         if (indexed_lookup && wait_sample) { ++wait_sample->indexed_lookups; }
+         GGML_ASSERT(ggml_is_contiguous(sel));
+ 
++        auto * transfer = l.transfer.get();
++        if (packed && transfer && transfer->mode && !llama_expert_trace::enabled() && !wait_sample) {
++            const auto local = [backend](const ggml_tensor * t) {
++                auto * buf = t->view_src ? t->view_src->buffer : t->buffer;
++                return buf && !ggml_backend_buffer_is_host(buf) &&
++                    ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) == ggml_backend_get_device(backend);
++            };
++            transfer->bind(g);
++            auto * scratch = static_cast<char *>(g.banks[0]->data) +
++                (transfer->base + transfer->count) * g.banks[0]->nb[2];
++            if (local(sel) && local(lookup) && transfer->api->route(backend, transfer->bundle, sel, lookup,
++                    scratch, transfer->base, transfer->count, transfer->mode)) {
++                previous_layer = -1;
++                transfer->report(il, 0);
++                return true;
++            }
++        }
+         ids.resize(ggml_nelements(sel));
+         const bool can_predict = predict_route && !ids.empty() && ids.size() <= size_t(4*n_expert_used) &&
+             !g.slru.key_of.empty();
+@@ -1485,11 +1727,23 @@ struct llama_moe_cache::impl {
+         next_all = down != nullptr;
+         if (!down && allow && n_hit && !shared) { down = find_overlap_point(l, il, lookup, graph, projection); }
+         size_t bytes = 0;
+-        if (!next_all) {
++        const auto & uploads = victims && !down && !fills.empty() && fills.size() <= 32
++            ? victims->resolve(backend, il, g, fills) : fills;
++        if (!down && transfer && !transfer->mode && !uploads.empty() && uploads.size() <= 32) {
++            ggml_moe_fill plan[32];
++            for (size_t j = 0; j < uploads.size(); ++j) { plan[j] = {uploads[j].expert, uploads[j].slot}; }
++            transfer->bind(g);
++            const int sent = transfer->api->upload(backend, transfer->bundle, plan, uploads.size(), transfer->batch);
++            if (sent) {
++                transfer->report(il, sent);
++                for (auto * w : l.experts) { bytes += w->nb[2] * uploads.size(); }
++            }
++        }
++        if (!next_all && !bytes && (!uploads.empty() || &uploads == &fills)) {
+             llama_moe_wait_sample::scope transfer(wait_sample, llama_moe_wait::cache_fill);
+             bytes = llama_moe_upload_normal_cache(
+-                backend, model.ram_cache.get(), device.batch_uploads, l.experts, g.banks, fills, upload_plan,
+-                down ? llama_moe_upload_part::before_down : llama_moe_upload_part::all, projection);
++                backend, model.ram_cache.get(), device.batch_uploads, l.experts, g.banks, uploads, upload_plan,
++                down ? llama_moe_upload_part::before_down : llama_moe_upload_part::all, projection, &uploads != &fills);
+         }
+         if (wait_sample) { wait_sample->add_cache_routes(n_hit, fills.size()); }
+ 
+@@ -1564,6 +1818,59 @@ ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_
+     return pimpl->get_slot_map(il, n_tokens, n_expert_used, n_ubatch);
+ }
+ 
++bool llama_moe_cache::lend(size_t budget, size_t floor, bool elastic) {
++    auto & p = *pimpl;
++    if (!budget || p.victims || p.devices.size() != 1 || p.groups.empty() || p.predict_route || p.model.gpu_vram_limit_mib()) { return false; }
++    const auto & d = p.devices.front();
++    const auto dev = ggml_backend_get_device(d.backend);
++    const auto * api = static_cast<const ggml_moe_resident_api *>(
++        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_moe_resident_api_v1"));
++    const auto experts = p.groups.front().slru.n_expert;
++    if (!api || api->version != 1 || !d.batch_uploads || !d.buf || experts <= 0 ||
++            p.layers.size() > (1u << 20) / size_t(experts)) { return false; }
++    size_t stride = 0;
++    for (const auto & g : p.groups) {
++        if (g.banks.empty() || g.banks.size() > 3 || g.slru.n_expert != experts ||
++                g.slru.n_slots != g.n_slots) { return false; }
++        size_t row = 0;
++        for (auto * w : g.banks) {
++            if (w->nb[2] % 16 || w->nb[2] > (size_t(256) << 20) || uintptr_t(w->data) % 16) { return false; }
++            row += w->nb[2];
++        }
++        stride = std::max(stride, row);
++    }
++    size_t available = 0, total = 0;
++    ggml_backend_dev_memory(dev, &available, &total);
++    // Never spend the startup allowance that caused the fitter to shrink us.
++    const size_t guard = std::max(floor, size_t(384) << 20);
++    if (!stride || available <= guard) { return false; }
++    budget = std::min({budget, available - guard, size_t(256) << 20});
++    const size_t slots = std::min<size_t>(4096, budget / stride);
++    if (slots < 2) { return false; }
++    auto v = std::make_unique<impl::victim_bank>();
++    v->api = api;
++    v->stride = stride;
++    v->locations.assign(p.layers.size() * experts, -1);
++    v->keys.assign(slots, -1);
++    v->storage.reset(ggml_backend_buft_alloc_buffer(d.buft, slots * stride));
++    if (!v->storage || ggml_backend_buffer_get_size(v->storage.get()) > budget) { return false; }
++    p.victims = std::move(v);
++    p.releasable = elastic;
++    for (auto & g : p.groups) { g.slru.capture_displaced = true; }
++    LLAMA_LOG_INFO("moe_flow: %zu victim rows, %.2f MiB, elastic=%d\n", slots, slots * stride / 1048576., elastic);
++    return true;
++}
++
++void llama_moe_cache::reclaim() {
++    auto & p = *pimpl;
++    if (!p.victims || !p.releasable) { return; }
++    ggml_backend_synchronize(p.devices.front().backend);
++    LLAMA_LOG_INFO("moe_flow: returning victim bank before KV growth, restored=%llu\n",
++                   (unsigned long long) p.victims->restored);
++    p.victims.reset();
++    for (auto & g : p.groups) { g.slru.capture_displaced = false; }
++}
++
+ bool llama_moe_cache::direct_layer(int32_t il) const {
+     return il >= 0 && size_t(il) < pimpl->layers.size() && pimpl->layers[il].fixed_offset >= 0;
+ }
+@@ -1572,6 +1879,8 @@ bool llama_moe_cache::packs_slots(int32_t il, const ggml_tensor * ids) const {
+     const auto & layer = pimpl->layers[il];
+     const auto & device = pimpl->devices[pimpl->groups[layer.ig].id];
+     const int64_t count = ggml_nelements(ids);
++    if (layer.transfer && layer.transfer->mode && count > 0 &&
++            count <= layer.transfer->count && count <= int64_t(ggml_moe_cache_route::capacity)) { return true; }
+     return device.packed_route && count > 0 && count <= int64_t(ggml_moe_cache_route::capacity) &&
+         count < ggml_nelements(layer.slot_map);
+ }
+@@ -1681,6 +1990,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+             res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
+         }
+     }
++    if (pimpl->victims) {
++        auto * buf = pimpl->victims->storage.get();
++        res[ggml_backend_buffer_get_type(buf)] += ggml_backend_buffer_get_size(buf);
++    }
+     if (pimpl->buf_host) {
+         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
+     }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 70fbc8011..d8b4cfd04 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -44,6 +44,8 @@ public:
+     const std::vector<tile> * get_tiles(const ggml_tensor * w) const;
+     size_t graph_nodes(uint32_t tokens) const;
+     statistics get_stats() const;
++    bool lend(size_t budget, size_t floor, bool elastic);
++    void reclaim();
+     static bool overlap_requested();
+     void begin_evaluation(llama_moe_wait_sample * wait_sample = nullptr, bool overlap = false);
+     void end_evaluation();
+diff --git a/tests/test-resident-flow.cpp b/tests/test-resident-flow.cpp
+new file mode 100644
+index 000000000..d29e65edc
+--- /dev/null
++++ b/tests/test-resident-flow.cpp
+@@ -0,0 +1,63 @@
++// Small Windows + CUDA integration test. Use the Qwen4 base from
++// scripts/make-moe-ram-fixtures.py --qwen4-mtp and one CUDA device.
++// Set WILDLLAMA_MOE_FILE_EXPERTS=resident, WILDLLAMA_KV_CACHE_INITIAL_TOKENS=1024
++// and WILDLLAMA_MOE_KV_LOAN=1. Compare the same model with three fresh contexts.
++#include "llama-context.h"
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++int main(int argc, char ** argv) {
++    if (argc != 2) { return 2; }
++    ggml_backend_load_all();
++    llama_backend_init();
++    llama_model_params params = llama_model_default_params();
++    llama_model_tensor_buft_override overrides[] = {
++        {"\\.ffn_.*_exps\\.weight", ggml_backend_cpu_buffer_type()}, {nullptr, nullptr}};
++    params.n_gpu_layers = 99;
++    params.moe_ram_limit = 64 << 20;
++    params.load_mode = LLAMA_LOAD_MODE_MMAP;
++    params.lazy_mode = LLAMA_LAZY_MODE_ON;
++    params.use_extra_bufts = false;
++    params.no_host = true;
++    params.tensor_buft_overrides = overrides;
++    auto * model = llama_model_load_from_file(argv[1], params);
++    if (!model) { return 3; }
++    auto c = llama_context_default_params();
++    c.n_ctx = 65536;
++    c.n_batch = c.n_ubatch = 256;
++    c.n_threads = c.n_threads_batch = 2;
++    c.n_seq_max = 1;
++    c.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++    c.moe_cache_size = 6 << 20;
++    const auto n = llama_vocab_n_tokens(llama_model_get_vocab(model));
++    std::vector<float> expected;
++    uint64_t bytes[3] = {};
++    for (int run = 0; run < 3; ++run) {
++        auto * ctx = llama_init_from_model(model, c);
++        if (!ctx) { return 4; }
++        if (run) { ctx->lend_moe_capacity(nullptr, 10 << 20, run == 1 ? SIZE_MAX : 0); }
++        for (int i = 0; i < 120; ++i) {
++            const int len = i >= 96 && i < 102 ? 256 : (i % 3 + 1);
++            std::vector<llama_token> tokens(len);
++            for (int j = 0; j < len; ++j) { tokens[j] = (i*7+j*29)%191+4; }
++            if (llama_decode(ctx, llama_batch_get_one(tokens.data(), len))) { return 5; }
++            const auto * data = llama_get_logits_ith(ctx, -1);
++            if (!data) { return 6; }
++            if (!run) { expected.insert(expected.end(), data, data+n); }
++            else if (std::memcmp(data, &expected[i*n], sizeof(float)*n)) {
++                std::fprintf(stderr, "mismatch run=%d row=%d\n",run,i);
++                return 7;
++            }
++        }
++        auto stats = ctx->get_moe_cache_stats();
++        std::fprintf(stderr, "probe run=%d transferred=%llu\n", run, (unsigned long long) stats.h2d_bytes);
++        bytes[run] = stats.h2d_bytes;
++        llama_free(ctx);
++    }
++    llama_model_free(model);
++    llama_backend_free();
++    if (!bytes[0] || bytes[1] != bytes[0] || bytes[2] >= bytes[0]) { return 8; }
++    std::printf("PASS %zu logits match bit for bit\n", expected.size());
++}
+diff --git a/tests/test-server-mtp-depth.cpp b/tests/test-server-mtp-depth.cpp
+index 44ebcca9e..fe9e19632 100644
+--- a/tests/test-server-mtp-depth.cpp
++++ b/tests/test-server-mtp-depth.cpp
+@@ -14,6 +14,26 @@ static void check(bool condition, const char * message) {
+ }
+ 
+ int main() {
++    for (int ceiling = 2; ceiling <= 4; ++ceiling) {
++        server_mtp_depth flow;
++        for (int i = 0; i < 160; ++i) {
++            const int d = flow.choose(100, ceiling, false, true);
++            check(d >= 1 && d <= ceiling, "flow violated profile");
++            flow.observe(100 * d, 1, 64 * d);
++        }
++        check(flow.changes() == unsigned(ceiling - 1), "missed expensive depth");
++        check(flow.choose(30000, ceiling, false, true) == ceiling, "unrelated history leaked");
++        check(flow.choose(30000, 2, false, true) == 2, "cap change ignored");
++
++        server_mtp_depth steady;
++        for (int i = 0; i < 240; ++i) {
++            const int d = steady.choose(800, ceiling, false, true);
++            const int n = d + 1;
++            steady.observe(n * (d == ceiling ? 10.0 : 10.1), n, d == ceiling ? 9999 : 1);
++        }
++        check(steady.changes() == 0, "flow exchanged speed for lower traffic");
++    }
++
+     // A traffic reduction can break a tie. It must never buy a slower
+     // token, exceed the profile, or change choices without traffic data.
+     for (int mode = 0; mode < 3; ++mode) {
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 28de3ad80..6df6f1aa8 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -415,6 +415,7 @@ struct server_speculation_control {
+     bool coordinate_strategy = false;
+     server_mtp_depth mtp_depth;
+     bool moe_cost = false;
++    bool moe_flow = false;
+     uint64_t start_bytes = 0;
+     int cap = 0;
+     int ceiling = 8;
+@@ -436,7 +437,7 @@ struct server_speculation_control {
+     void begin(int64_t now, uint64_t context_tokens = 0, uint64_t bytes = 0) {
+         if (enabled && started == 0) {
+             if (short_mtp) {
+-                cap = mtp_depth.choose(context_tokens, ceiling, coordinate_strategy);
++                cap = mtp_depth.choose(context_tokens, ceiling, coordinate_strategy, moe_flow);
+                 start_bytes = bytes;
+             }
+             started = now;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 36e5fac4f..ef4e1d298 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -874,6 +874,10 @@ struct server_slot {
+ 
+     void print_timings() const {
+         if (std::getenv("WILDLLAMA_MOE_STATS")) {
++            if (spec_control.moe_flow) {
++                LOG_INF("depth_flow: final=%d changes=%llu\n", spec_control.cap,
++                        (unsigned long long) spec_control.mtp_depth.changes());
++            }
+             const auto traffic = ctx_tgt->get_moe_cache_stats();
+             const auto graphs = ctx_tgt->get_graph_variant_stats();
+             const auto verify = llama_get_device_verification_stats(ctx_tgt);
+@@ -1656,6 +1660,11 @@ private:
+             }
+         }
+ 
++        if (params_base.fit_params && !params_base.auto_moe_cache() && !params_base.fit_params_target.empty() &&
++                (std::getenv("WILDLLAMA_MOE_SHARED_CREDIT") || std::getenv("WILDLLAMA_MOE_KV_LOAN"))) {
++            ctx_tgt->lend_moe_capacity(ctx_dft, params_base.moe_cache_size, params_base.fit_params_target.front());
++        }
++
+         slots.clear();
+ 
+         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+@@ -2244,8 +2253,12 @@ private:
+             const char * flag = std::getenv("WILDLLAMA_MOE_COST_DEPTH");
+             return flag && std::string(flag) == "1";
+         }();
++        static const bool flow = [] {
++            const auto * option = std::getenv("WILDLLAMA_MOE_FLOW_DEPTH");
++            return option && std::string(option) == "1";
++        }();
+         slot.spec_control.enabled = task.params.speculative_adaptive;
+-        if ((slot.spec_control.enabled || measure_moe) && slot.can_speculate()) {
++        if ((slot.spec_control.enabled || measure_moe || flow) && slot.can_speculate()) {
+             // Short probes can lose solely to fixed recurrent-checkpoint costs.
+             slot.spec_control.ceiling = std::max(1, common_speculative_n_max(slot.spec));
+             const auto depth = slot.spec_control.ceiling;
+@@ -2259,7 +2272,9 @@ private:
+                 params_base.speculative.draft.n_min <= 1 && !decode_overlap_enabled &&
+                 common_speculative_get_synth_probs(slot.spec).empty() &&
+                 can_rollback(ctx_tgt, ctx_tgt_seq_rm_type) && can_rollback(ctx_dft, ctx_dft_seq_rm_type);
+-            if (measure_moe && slot.spec_control.short_mtp && depth > 1 && ctx_tgt->get_moe_cache_stats().h2d_bytes) {
++            const bool probe = flow && !slot.spec_control.coordinate_strategy;
++            if ((measure_moe || probe) && slot.spec_control.short_mtp && depth > 1 && ctx_tgt->get_moe_cache_stats().h2d_bytes) {
++                slot.spec_control.moe_flow = probe;
+                 slot.spec_control.enabled = slot.spec_control.moe_cost = true;
+             } else if (!slot.spec_control.enabled) {
+                 slot.spec_control = {};
+diff --git a/tools/server/server-mtp-depth.h b/tools/server/server-mtp-depth.h
+index 835c33eef..8706e1a34 100644
+--- a/tools/server/server-mtp-depth.h
++++ b/tools/server/server-mtp-depth.h
+@@ -13,10 +13,12 @@ class server_mtp_depth {
+         double time = 0;
+         double tokens = 0;
+         double traffic = 0;
++        double weight = 0;
+         int samples = 0;
+ 
+         void add(double us, uint64_t committed, uint64_t bytes) {
+             traffic = traffic * 0.8 + double(bytes);
++            weight = weight * 0.8 + 1.0;
+             time = time * 0.8 + us;
+             tokens = tokens * 0.8 + double(committed);
+             if (samples < minimum_samples) {
+@@ -36,6 +38,38 @@ class server_mtp_depth {
+     };
+ 
+     struct history {
++        // Optional MoE controller. Do not probe zero or change the sampler.
++        // Short requests start at the profile ceiling. Only compare completed
++        // rounds in the same context bucket, with one transition discarded.
++        int best = 0, candidate = 0, remaining = 0, rounds = 0;
++        bool ascending = false;
++        void reset_flow(int ceiling) {
++            best = ceiling; rounds = 0; remaining = 0; candidate = 0;
++        }
++
++        void account(int ceiling) {
++            const auto & winner = depths[best];
++            if (remaining) {
++                if (--remaining > 0) { return; }
++                const auto & probe = depths[candidate];
++                // A small difference is inconclusive. Require a timing win,
++                // even if the alternative transferred fewer bytes.
++                if (probe.us_per_token() < winner.us_per_token() *
++                        (winner.traffic > 0 && probe.traffic / probe.tokens <
++                         0.85 * winner.traffic / winner.tokens ? 0.965 : 0.93)) {
++                    best = candidate;
++                }
++                rounds = 0;
++                return;
++            }
++            const bool rejects = winner.tokens < (1.0 + 0.40 * best) * winner.weight;
++            if (++rounds < (rejects && best > 1 ? 12 : 40)) { return; }
++            ascending = best == 1 || (best < ceiling && !ascending && !rejects);
++            candidate = best + (ascending ? 1 : -1);
++            depths[candidate] = {};
++            remaining = 8;
++        }
++
+         std::array<cost, 5> depths{};
+         // Keep the two-vs-four experiment independent of the general controller.
+         unsigned coordinated_rounds = 0;
+@@ -48,6 +82,8 @@ class server_mtp_depth {
+         int refresh_samples = 0;
+     };
+ 
++    int flow_ceiling = 0;
++    uint64_t flow_changes = 0;
+     std::array<history, 4> histories{};
+     int active_history = -1;
+     int active_depth = -1;
+@@ -62,7 +98,9 @@ public:
+ 
+     bool strategy_turn() const { return strategy_window; }
+ 
+-    int choose(uint64_t context_tokens, int ceiling, bool coordinate = false) {
++    uint64_t changes() const { return flow_changes; }
++
++    int choose(uint64_t context_tokens, int ceiling, bool coordinate = false, bool flow = false) {
+         coordinated = coordinate;
+         strategy_window = false;
+         if (ceiling < 1 || ceiling > 4) {
+@@ -72,6 +110,21 @@ public:
+         const int bucket = int(context_tokens >= 2048) + int(context_tokens >= 8192) +
+                            int(context_tokens >= 24576);
+         auto & h = histories[bucket];
++        if (flow && !coordinate && ceiling > 1) {
++            if (flow_ceiling != ceiling) {
++                histories = {};
++                flow_ceiling = ceiling;
++                warmup = true;
++            }
++            if (!h.best) { h.reset_flow(ceiling); }
++            const int selected = h.remaining ? h.candidate : h.best;
++            warmup = warmup || active_history != bucket || active_depth != selected;
++            active_history = bucket;
++            active_depth = selected;
++            pair_mode = false;
++            return selected;
++        }
++        if (flow_ceiling) { histories = {}; flow_ceiling = 0; warmup = true; }
+         // Start with the configured depth before probing alternatives.
+         int selected = ceiling;
+         if (ceiling == 4) {
+@@ -120,6 +173,12 @@ public:
+             return;
+         }
+         h.depths[active_depth].add(us, committed, bytes);
++        if (flow_ceiling) {
++            const int previous = h.best;
++            h.account(flow_ceiling);
++            flow_changes += previous != h.best;
++            return;
++        }
+         if (pair_mode) {
+             ++measured_pair_rounds[active_depth == 4];
+             // Compare complete rounds, including graph transitions for four.

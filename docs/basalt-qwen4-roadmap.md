@@ -75,3 +75,26 @@ A fully covered resident bank can use the selected expert IDs as device indices.
 | `WILDLLAMA_MOE_STATS=1` | Emit cumulative traffic, scheduling, graph and verification counters for diagnostics. |
 
 The experimental options above default to off. To reproduce the small regression checks, generate synthetic GGUF files with `python scripts/make-moe-ram-fixtures.py --native-source <llama.cpp> --output <temp> --qwen4-mtp`. Use the base and draft files with `-ngl 99 -c 1024 -np 1 -b 512 -ub 512 --n-cpu-moe 4 --moe-ram-limit-mib 64 --moe-cache-mib 6 --fit off --spec-type draft-mtp --spec-draft-model <draft> --spec-draft-n-max 2 --spec-draft-backend-sampling` and `WILDLLAMA_MOE_FILE_EXPERTS=resident`. The different draft has a change in the last output element and should share only token embeddings. A 13 MiB bank covers all fixture experts. Check generated token IDs, not just detokenized text.
+
+## Resident expert experiments
+
+The normal single-GPU Windows fitter now accounts for late CUDA workspaces when a resident MoE model uses an external MTP draft and a vision projector. With a tight requested margin it budgets up to 384 MiB including that margin, in addition to the projector estimate. It can trim the replaceable expert bank. It keeps the configured context, KV precision and GPU layers. Other applications can still consume VRAM after fitting.
+
+The transfer and replacement experiments are opt-in. Leave them unset for standard SLRU. The combined frequency, distance and layer policies reduced transfer volume in two real Qwen4 comparisons, but throughput varied with competing GPU work. Use a separate process per variant. GPU paths require a compatible CUDA module, a resident Qwen4 target and a supported placement. A complete bank already uses direct lookup.
+
+| Setting | Scope and limits |
+| --- | --- |
+| `WILDLLAMA_MOE_TRANSPORT=direct` | Register up to 512 MiB of whole, immutable expert projections for direct asynchronous transfers. Partial registration rolls back. |
+| `WILDLLAMA_MOE_TRANSPORT=batch` | Try one CUDA 13 batch of independent gate, up and down copies. Fall back to direct transfers on unsupported drivers. |
+| `WILDLLAMA_MOE_TRANSPORT=route` | Dedicate part of a partial bank to GPU lookup and mapped weight gathers. One layer per eligible group, up to 32 route entries, at most 128 slots. Large prompts and tracing keep host routing. |
+| `WILDLLAMA_MOE_TRANSPORT=persistent` | Reuse a limited grid of thread blocks across gather tiles within each dispatch. No idle polling between layers. |
+| `WILDLLAMA_MOE_TRANSPORT=blackwell` | On SM 12.x use 128 threads and four vectors per thread for the gather. Other devices use the bounded grid. Quantized weights are copied verbatim. |
+| `WILDLLAMA_MOE_REUSE_DISTANCE=1` | Track interarrival time for decode routes. Compare up to 64 probation candidates. Large banks can protect up to 65% of slots while preserving prefill capacity. |
+| `WILDLLAMA_MOE_REBALANCE=1` | Count recently evicted experts requested again by each layer. Give layers with high short-term demand more opportunities to retain slots in the same weight layout. Can combine with reuse distance and `WILDLLAMA_MOE_DECODE_HEAT=1`. |
+| `WILDLLAMA_MOE_SHARED_CREDIT=1` | After actual sharing of an identical GPU output head, use part of the verified saving for a shared victim buffer. |
+| `WILDLLAMA_MOE_KV_LOAN=1` | Use up to half of uncommitted target KV space for a temporary victim buffer. Synchronize and discard it before KV growth or uncertain allocation in either context. One loan per load. |
+| `WILDLLAMA_MOE_FLOW_DEPTH=1` | Probe neighboring MTP depths with a cost per committed token, accepted length, transfer volume and hysteresis. Requires one slot with rollback support and a ceiling of 2–4. Proposal counts can change seeded output. |
+
+The two victim-buffer options share one limit of 256 MiB. They require room inside the original explicit bank request after fitting, a free-memory check and no separate GPU allocation cap. One CUDA launch exchanges displaced and restored rows across the three projections. A live buffer can absorb evictions across compatible layers and groups. It is independent of graph addresses. CPU route counters omit GPU-only gathers, so compare traffic only between like paths.
+
+For a small numerical check, build `tests/test-resident-flow.cpp` in the patched native tree against the same llama and ggml libraries. Use the fixture above and the environment listed in the test. It checks a denied loan, an admitted loan and growth through the initial KV boundary. Run `tests/test-server-mtp-depth.cpp` separately to verify depth ceilings, request isolation and rejection of slower choices.
