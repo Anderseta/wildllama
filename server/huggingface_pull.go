@@ -192,6 +192,14 @@ func pullHuggingFaceGGUF(ctx context.Context, name model.Name, runner string, op
 	}
 	files, err := selectHuggingFaceGGUF(repository.Files, name.Tag, options.HuggingFace)
 	if err != nil {
+		hasSafetensors := slices.ContainsFunc(repository.Files, func(file huggingFaceFile) bool {
+			return isHuggingFaceSafetensors(normalizeHuggingFaceFile(file).Filename)
+		})
+		if hasSafetensors && !slices.ContainsFunc(repository.Files, func(file huggingFaceFile) bool {
+			return strings.HasSuffix(strings.ToLower(normalizeHuggingFaceFile(file).Filename), ".gguf")
+		}) {
+			return errors.New("this Hugging Face repository publishes Safetensors weights; choose a GGUF release for the llama.cpp runner")
+		}
 		return err
 	}
 	target := name.LocalName()

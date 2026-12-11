@@ -149,7 +149,7 @@ func TestHuggingFaceCatalogEndpointsBoundQueriesAndPreserveRevision(t *testing.T
 			t.Fatalf("unexpected metadata host: %v", r.URL)
 		}
 		if r.URL.Path == "/api/models" {
-			if r.URL.Query().Get("search") != "Qwen GGUF" || r.URL.Query().Get("filter") != "gguf" || r.URL.Query().Get("limit") != "20" {
+			if r.URL.Query().Get("search") != "Qwen GGUF" || r.URL.Query().Has("filter") || r.URL.Query().Get("limit") != "40" {
 				t.Fatalf("unbounded/wrong search: %v", r.URL)
 			}
 			_, _ = io.WriteString(w, `[{"id":"owner/model","downloads":123,"likes":4,"private":false,"gated":"manual"}]`)
@@ -186,6 +186,75 @@ func TestHuggingFaceCatalogEndpointsBoundQueriesAndPreserveRevision(t *testing.T
 	}
 	if requests != 2 {
 		t.Fatalf("invalid queries reached network: %d requests", requests)
+	}
+}
+
+func TestHuggingFaceExactFP8SearchAndOfficialGGUFCatalogue(t *testing.T) {
+	const source = "Nanbeige/Nanbeige4.3-3B-FP8"
+	const base = "Nanbeige/Nanbeige4.3-3B"
+	const gguf = base + "-GGUF"
+	gin.SetMode(gin.TestMode)
+	mockHuggingFaceHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/models":
+			if r.URL.Query().Get("search") == source {
+				if r.URL.Query().Has("filter") {
+					t.Errorf("FP8 search still filters by format: %s", r.URL)
+				}
+				_, _ = io.WriteString(w, `[{"id":"`+gguf+`","downloads":100,"tags":["gguf"]},{"id":"`+source+`","downloads":5,"tags":["safetensors","fp8"]}]`)
+				return
+			}
+			query := r.URL.Query()
+			if query.Get("author") != "Nanbeige" || strings.Join(query["filter"], ",") != "gguf,base_model:quantized:"+base {
+				t.Errorf("wrong official GGUF lookup: %s", r.URL)
+			}
+			_, _ = io.WriteString(w, `[{"id":"thirdparty/copy","tags":["gguf"]},{"id":"`+gguf+`","tags":["gguf"]}]`)
+		case "/api/models/" + source:
+			_, _ = io.WriteString(w, `{"siblings":[{"rfilename":"model.safetensors"}],"config":{"quantization_config":{"quant_method":"fp8"}},"cardData":{"base_model":"`+base+`"}}`)
+		case "/api/models/" + gguf:
+			_ = json.NewEncoder(w).Encode(huggingFaceRepository{
+				SHA: strings.Repeat("a", 40), Files: []huggingFaceFile{huggingFaceTestFile("Nanbeige4.3-3B-Q8_0.gguf")},
+			})
+		default:
+			t.Errorf("unexpected request: %s", r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	s := &Server{}
+	router := gin.New()
+	router.GET("/search", s.HuggingFaceSearchHandler)
+	router.GET("/files", s.HuggingFaceFilesHandler)
+	get := func(route string, result any) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, route, nil))
+		if err := json.Unmarshal(recorder.Body.Bytes(), result); recorder.Code != http.StatusOK || err != nil {
+			t.Fatalf("%s => %d %s (%v)", route, recorder.Code, recorder.Body, err)
+		}
+	}
+	var search struct {
+		Models []struct {
+			ID      string
+			Formats []string
+		}
+	}
+	get("/search?q="+url.QueryEscape(source), &search)
+	if len(search.Models) != 2 || search.Models[0].ID != source || strings.Join(search.Models[0].Formats, ",") != "safetensors" {
+		t.Fatalf("exact FP8 model missing: %+v", search)
+	}
+	var catalog huggingFaceCatalog
+	get("/files?repository="+url.QueryEscape(source), &catalog)
+	if !catalog.Safetensors || catalog.QuantMethod != "fp8" || catalog.RelatedGGUF != gguf || len(catalog.Variants) != 0 {
+		t.Fatalf("unexpected FP8 catalogue: %+v", catalog)
+	}
+	var alternative huggingFaceCatalog
+	get("/files?repository="+url.QueryEscape(gguf), &alternative)
+	if len(alternative.Variants) != 1 || !alternative.Variants[0].Complete || alternative.Variants[0].Quantization != "Q8_0" {
+		t.Fatalf("official GGUF was not offered for installation: %+v", alternative)
+	}
+	if err := pullHuggingFaceGGUF(t.Context(), model.ParseName("huggingface.co/"+source), "", &registryOptions{}, func(api.ProgressResponse) {}); err == nil ||
+		!strings.Contains(err.Error(), "publishes Safetensors weights") {
+		t.Fatalf("direct FP8 pull didn't return a format error: %v", err)
 	}
 }
 

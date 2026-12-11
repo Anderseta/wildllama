@@ -60,8 +60,21 @@ func valueOrEmpty(value *string) string {
 }
 
 type huggingFaceRepository struct {
-	SHA   string            `json:"sha"`
-	Files []huggingFaceFile `json:"siblings"`
+	SHA    string            `json:"sha"`
+	Files  []huggingFaceFile `json:"siblings"`
+	Config struct {
+		Quantization struct {
+			Method string `json:"quant_method"`
+		} `json:"quantization_config"`
+	} `json:"config"`
+	CardData struct {
+		BaseModel json.RawMessage `json:"base_model"`
+	} `json:"cardData"`
+}
+
+func isHuggingFaceSafetensors(filename string) bool {
+	return strings.HasSuffix(strings.ToLower(filename), ".safetensors") &&
+		!strings.Contains(filename, "\\") && validateCreateFilePath(filename) == nil
 }
 
 func readHuggingFaceJSON(ctx context.Context, target *url.URL, options *registryOptions, value any) error {
@@ -125,6 +138,9 @@ type huggingFaceCatalog struct {
 	Variants         []huggingFaceVariant     `json:"variants"`
 	Projectors       []huggingFaceCatalogFile `json:"projectors"`
 	UnsupportedFiles int                      `json:"unsupported_files"`
+	Safetensors      bool                     `json:"safetensors,omitempty"`
+	QuantMethod      string                   `json:"quant_method,omitempty"`
+	RelatedGGUF      string                   `json:"related_gguf,omitempty"`
 }
 
 func huggingFaceVariants(repository string, source huggingFaceRepository) huggingFaceCatalog {
@@ -135,6 +151,7 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 		file = normalizeHuggingFaceFile(file)
 		if !strings.HasSuffix(strings.ToLower(file.Filename), ".gguf") {
 			result.UnsupportedFiles++
+			result.Safetensors = result.Safetensors || isHuggingFaceSafetensors(file.Filename)
 			continue
 		}
 		if err := validateCreateFilePath(file.Filename); err != nil || strings.Contains(file.Filename, "\\") {
@@ -186,7 +203,59 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 	}
 	slices.SortFunc(result.Variants, func(a, b huggingFaceVariant) int { return strings.Compare(a.Filename, b.Filename) })
 	slices.SortFunc(result.Projectors, func(a, b huggingFaceCatalogFile) int { return strings.Compare(a.Filename, b.Filename) })
+	if result.Safetensors {
+		result.QuantMethod = source.Config.Quantization.Method
+	}
 	return result
+}
+
+type huggingFaceSearchModel struct {
+	ID        string          `json:"id"`
+	Downloads int64           `json:"downloads"`
+	Likes     int64           `json:"likes"`
+	Private   bool            `json:"private"`
+	Gated     json.RawMessage `json:"gated"`
+	Tags      []string        `json:"tags"`
+}
+
+func searchHuggingFaceModels(ctx context.Context, params url.Values) ([]huggingFaceSearchModel, error) {
+	target := &url.URL{Scheme: "https", Host: "huggingface.co", Path: "/api/models", RawQuery: params.Encode()}
+	var models []huggingFaceSearchModel
+	err := readHuggingFaceJSON(ctx, target, &registryOptions{}, &models)
+	return models, err
+}
+
+func relatedHuggingFaceGGUF(ctx context.Context, repository string, rawBaseModel json.RawMessage) string {
+	var baseModel string
+	if json.Unmarshal(rawBaseModel, &baseModel) != nil {
+		var baseModels []string
+		if json.Unmarshal(rawBaseModel, &baseModels) != nil || len(baseModels) != 1 {
+			return ""
+		}
+		baseModel = baseModels[0]
+	}
+	if !huggingFaceRepositoryID.MatchString(baseModel) || strings.Contains(baseModel, "..") {
+		return ""
+	}
+	owner, _, _ := strings.Cut(baseModel, "/")
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	models, err := searchHuggingFaceModels(ctx, url.Values{
+		"author": {owner}, "filter": {"gguf", "base_model:quantized:" + baseModel},
+		"sort": {"downloads"}, "direction": {"-1"}, "limit": {"5"},
+	})
+	if err != nil {
+		return ""
+	}
+	for _, item := range models {
+		itemOwner, _, _ := strings.Cut(item.ID, "/")
+		if strings.EqualFold(owner, itemOwner) && !strings.EqualFold(repository, item.ID) &&
+			huggingFaceRepositoryID.MatchString(item.ID) && !strings.Contains(item.ID, "..") &&
+			slices.Contains(item.Tags, "gguf") {
+			return item.ID
+		}
+	}
+	return ""
 }
 
 func huggingFaceCatalogError(c *gin.Context, err error) {
@@ -229,7 +298,13 @@ func (s *Server) HuggingFaceFilesHandler(c *gin.Context) {
 		if err != nil {
 			return nil, err
 		}
-		return json.Marshal(huggingFaceVariants(repository, source))
+		catalogue := huggingFaceVariants(repository, source)
+		if catalogue.Safetensors && !slices.ContainsFunc(catalogue.Variants, func(variant huggingFaceVariant) bool {
+			return variant.Complete
+		}) {
+			catalogue.RelatedGGUF = relatedHuggingFaceGGUF(ctx, repository, source.CardData.BaseModel)
+		}
+		return json.Marshal(catalogue)
 	})
 	if err != nil {
 		huggingFaceCatalogError(c, err)
@@ -244,29 +319,42 @@ func (s *Server) HuggingFaceSearchHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Hugging Face search requires 2 to 200 characters"})
 		return
 	}
-	target, _ := url.Parse("https://huggingface.co/api/models")
-	target.RawQuery = url.Values{"search": {query}, "filter": {"gguf"}, "sort": {"downloads"}, "direction": {"-1"}, "limit": {"20"}}.Encode()
-	type searchResult struct {
-		ID        string          `json:"id"`
-		Downloads int64           `json:"downloads"`
-		Likes     int64           `json:"likes"`
-		Private   bool            `json:"private"`
-		Gated     json.RawMessage `json:"gated"`
-	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
 	data, err := huggingFaceMetadata.get(ctx, "search:"+query, 45*time.Second, func(ctx context.Context) ([]byte, error) {
-		var source []searchResult
-		if err := readHuggingFaceJSON(ctx, target, &registryOptions{}, &source); err != nil {
+		params := url.Values{"search": {query}, "sort": {"downloads"}, "direction": {"-1"}, "limit": {"40"}}
+		source, err := searchHuggingFaceModels(ctx, params)
+		if err != nil {
 			return nil, err
 		}
-		models := []gin.H{}
+		// Exact repository IDs always precede approximate matches. For broad
+		// queries keep directly installable formats easy to find.
+		rank := func(item huggingFaceSearchModel) int {
+			if strings.EqualFold(item.ID, query) {
+				return 0
+			}
+			if slices.Contains(item.Tags, "gguf") {
+				return 1
+			}
+			return 2
+		}
+		slices.SortStableFunc(source, func(a, b huggingFaceSearchModel) int { return rank(a) - rank(b) })
+		models := make([]gin.H, 0, min(len(source), 20))
 		for _, item := range source {
-			if !huggingFaceRepositoryID.MatchString(item.ID) {
+			if !huggingFaceRepositoryID.MatchString(item.ID) || strings.Contains(item.ID, "..") {
 				continue
 			}
+			formats := make([]string, 0, 2)
+			for _, format := range []string{"gguf", "safetensors"} {
+				if slices.Contains(item.Tags, format) {
+					formats = append(formats, format)
+				}
+			}
 			gated := string(item.Gated)
-			models = append(models, gin.H{"id": item.ID, "downloads": item.Downloads, "likes": item.Likes, "private": item.Private, "gated": gated != "" && gated != "false" && gated != "null"})
+			models = append(models, gin.H{"id": item.ID, "downloads": item.Downloads, "likes": item.Likes, "private": item.Private, "gated": gated != "" && gated != "false" && gated != "null", "formats": formats})
+			if len(models) == 20 {
+				break
+			}
 		}
 		return json.Marshal(gin.H{"models": models, "source": "huggingface"})
 	})
