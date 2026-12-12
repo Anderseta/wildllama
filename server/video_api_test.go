@@ -249,6 +249,90 @@ func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	require.Nil(t, queued.checkpoint)
 }
 
+func TestVideoProfileRevisionProtectsWritesAndStartsButAllowsReplay(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	svc.workerStarted = true // Keep the accepted request queued, without inference.
+	const config = "/api/videos/config?mode=t2v"
+	const start = "/api/videos/jobs?mode=t2v"
+	do := func(method, path string, body []byte, revisions ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for _, revision := range revisions {
+			req.Header.Add("X-Wildgoose-Video-Revision", revision)
+		}
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		return res
+	}
+	revision := func(res *httptest.ResponseRecorder) string {
+		t.Helper()
+		require.Equal(t, 200, res.Code, res.Body.String())
+		var result struct {
+			Profile  videoProfile
+			Revision string `json:"profile_revision"`
+		}
+		require.NoError(t, json.Unmarshal(res.Body.Bytes(), &result))
+		require.Equal(t, imageFingerprint(result.Profile), result.Revision)
+		return result.Revision
+	}
+	conflict := func(res *httptest.ResponseRecorder) {
+		t.Helper()
+		require.Equal(t, 409, res.Code, res.Body.String())
+		require.Contains(t, res.Body.String(), `"code":"video_profile_changed"`)
+		require.Contains(t, res.Body.String(), "O perfil de vídeo mudou")
+	}
+	initial := revision(do("GET", config, nil))
+	p := defaultVideoProfile()
+	p.Diffusion = svc.config.Profiles[0].DiffusionModel
+	p.Encoder, p.VAE = p.Diffusion, p.Diffusion
+	p.Width, p.Height, p.Frames = 64, 64, 5
+	body, err := json.Marshal(p)
+	require.NoError(t, err)
+	current := revision(do("PUT", config, body, initial))
+	require.NotEqual(t, initial, current)
+	require.Equal(t, current, revision(do("GET", config, nil)))
+	conflict(do("PUT", config, body, ""))
+	conflict(do("PUT", config, body, current, current))
+	request := []byte(`{"request_id":"checked-video","prompt":"a forest","seed":123}`)
+	conflict(do("POST", start, request, initial))
+	require.Empty(t, svc.jobs)
+	accepted := do("POST", start, request, current)
+	require.Equal(t, 202, accepted.Code, accepted.Body.String())
+	require.Len(t, svc.jobs, 1)
+	id := svc.jobs[0].ID
+
+	// Two independent windows save different edits based on the same revision.
+	begin := make(chan struct{})
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for _, steps := range []int{6, 8} {
+		edited := p
+		edited.Steps = steps
+		payload, err := json.Marshal(edited)
+		require.NoError(t, err)
+		go func() {
+			<-begin
+			responses <- do("PUT", config, payload, current)
+		}()
+	}
+	close(begin)
+	winner, loser := <-responses, <-responses
+	if winner.Code == 409 {
+		winner, loser = loser, winner
+	}
+	updated := revision(winner)
+	conflict(loser)
+	conflict(do("PUT", config, body, current))
+	require.Equal(t, updated, revision(do("GET", config, nil)))
+	require.NotEqual(t, current, updated)
+	conflict(do("POST", start, []byte(`{"request_id":"new-video","prompt":"a forest"}`), current))
+	replay := do("POST", start, request, current)
+	require.Equal(t, 202, replay.Code, replay.Body.String())
+	require.Contains(t, replay.Body.String(), id)
+	require.Len(t, svc.jobs, 1)
+	require.Equal(t, p.Steps, svc.jobs[0].Profile.Steps)
+	require.Equal(t, p.Frames, svc.jobs[0].Video.Frames)
+}
+
 func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	_, svc, router, _, _ := newImageTestService(t)
 	svc.transferStarted = true // inspect real enqueue without initiating downloads
@@ -295,6 +379,15 @@ func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	require.NoError(t, svc.applyVideoPackage(job, files))
 	installed, err := svc.loadVideoRecipe("i2v", recipe)
 	require.NoError(t, err)
+	// Installation updates the shared profile, invalidating open T2V drafts.
+	check := imageTestHTTP(router, "GET", url, nil, "")
+	require.Contains(t, check.Body.String(), `"profile_revision":"`+imageFingerprint(installed)+`"`)
+	req := httptest.NewRequest("PUT", url, bytes.NewReader(body))
+	req.Header.Set(videoRevisionHeader, imageFingerprint(p))
+	stale := httptest.NewRecorder()
+	router.ServeHTTP(stale, req)
+	require.Equal(t, 409, stale.Code, stale.Body.String())
+	require.Contains(t, stale.Body.String(), "video_profile_changed")
 	require.Equal(t, files["audio_vae"], installed.AudioVAE)
 	require.Equal(t, p.Frames, installed.Frames)
 	require.Equal(t, imagegen.MiniMaxAttentionSage, installed.AttentionBackend)

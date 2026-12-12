@@ -264,14 +264,51 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, result)
 }
+
+const videoRevisionHeader = "X-Wildgoose-Video-Revision"
+
+var errVideoProfileChanged = errors.New("O perfil de vídeo mudou no Wildllama. Recarregue e confira as configurações antes de continuar.")
+
+// Serialize the comparison and optional write with applyVideoPackage. Start
+// takes the same checked snapshot by value, never reloading after admission.
+// Don't hold videoProfileMu during request parsing, network I/O or queue work.
+func (v *imageService) videoProfileSnapshot(mode, recipe string, expected []string, update *videoProfile) (videoProfile, error) {
+	v.videoProfileMu.Lock()
+	defer v.videoProfileMu.Unlock()
+	if update == nil || len(expected) != 0 {
+		current, err := v.loadVideoRecipe(mode, recipe)
+		if err != nil {
+			return videoProfile{}, err
+		}
+		if len(expected) != 0 && (len(expected) != 1 || expected[0] != imageFingerprint(current)) {
+			return videoProfile{}, errVideoProfileChanged
+		}
+		if update == nil {
+			return current, nil
+		}
+	}
+	if err := writeImageJSON(v.videoProfilePath(mode, recipe), *update); err != nil {
+		return videoProfile{}, err
+	}
+	return v.loadVideoRecipe(mode, recipe)
+}
+
+func videoProfileError(c *gin.Context, err error) {
+	if errors.Is(err, errVideoProfileChanged) {
+		c.JSON(http.StatusConflict, gin.H{"code": "video_profile_changed", "error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+}
+
 func (s *Server) videoConfigHandler(c *gin.Context) {
 	mode, recipe, ok := videoSelection(c)
 	if !ok {
 		return
 	}
 	v := s.imageService()
-	v.videoProfileMu.Lock()
-	defer v.videoProfileMu.Unlock()
+	var update *videoProfile
+	var expected []string
 	if c.Request.Method == http.MethodPut {
 		var p videoProfile
 		if !imageBind(c, &p) {
@@ -290,20 +327,18 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		} else {
 			p.AttentionBackend = p.MiniMaxAttentionPreference()
 		}
-		if err := writeImageJSON(v.videoProfilePath(mode, recipe), p); err != nil {
-			c.JSON(500, gin.H{"error": err.Error()})
-			return
-		}
+		update = &p
+		expected = c.Request.Header.Values(videoRevisionHeader)
 	}
-	profile, err := v.loadVideoRecipe(mode, recipe)
+	profile, err := v.videoProfileSnapshot(mode, recipe, expected, update)
 	if err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		videoProfileError(c, err)
 		return
 	}
 	v.mu.Lock()
 	out, modelsDir := v.config.OutputDir, v.config.ModelsDir
 	v.mu.Unlock()
-	response := gin.H{"profile": profile, "output_dir": filepath.Join(out, "videos"), "limits": profile.runtimeProfile(mode).VideoLimits()}
+	response := gin.H{"profile": profile, "profile_revision": imageFingerprint(profile), "output_dir": filepath.Join(out, "videos"), "limits": profile.runtimeProfile(mode).VideoLimits()}
 	if recipe == imagegen.MiniMaxVideoPackageID {
 		files := imagegen.MiniMaxVideoComponents()
 		response["attention_backends"] = []string{imagegen.MiniMaxAttentionFlash, imagegen.MiniMaxAttentionSage}
@@ -440,9 +475,10 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		}
 	}
 	v.mu.Unlock()
-	p, err := v.loadVideoRecipe(mode, recipe)
+	// Replaying an accepted request above is independent of subsequent profile edits.
+	p, err := v.videoProfileSnapshot(mode, recipe, c.Request.Header.Values(videoRevisionHeader), nil)
 	if err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		videoProfileError(c, err)
 		return
 	}
 	if err = p.validate(mode); err != nil {
