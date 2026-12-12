@@ -19,7 +19,7 @@ import time
 import urllib.request
 
 
-def fixture(path, source):
+def fixture(path, source, gdn_width=16):
     # Four 256-expert layers, eight active experts. Tiny dense projections keep
     # the test small while exercising the production router width and strides.
     sys.path.insert(0, str(source / "gguf-py"))
@@ -42,8 +42,8 @@ def fixture(path, source):
         "attention.key_length": 32, "attention.value_length": 32,
         "expert_count": 256, "expert_used_count": 8,
         "expert_feed_forward_length": 64, "expert_shared_feed_forward_length": 64,
-        "ssm.conv_kernel": 4, "ssm.state_size": 16, "ssm.group_count": 16,
-        "ssm.time_step_rank": 32, "ssm.inner_size": 512, "full_attention_interval": 4,
+        "ssm.conv_kernel": 4, "ssm.state_size": gdn_width, "ssm.group_count": 16,
+        "ssm.time_step_rank": 32, "ssm.inner_size": 32*gdn_width, "full_attention_interval": 4,
         "rope.dimension_count": 8, "hyper_connection.count": 4, "hyper_connection.low_rank": 32,
         "attention.indexer.head_count": 4, "attention.indexer.key_length": 16,
         "attention.indexer.top_k": 8, "ple.ngram_size": 3, "ple.heads_per_ngram": 8,
@@ -105,13 +105,13 @@ def fixture(path, source):
             for part in ("conv", "query", "key"):
                 tensor(prefix + f"ple_norm_{part}.weight", 1024)
         if i < 3:
-            tensor(prefix + "attn_qkv_gate.weight", 1536, 256)
+            tensor(prefix + "attn_qkv_gate.weight", 96*gdn_width, 256)
             tensor(prefix + "ssm_a", 32)
             tensor(prefix + "ssm_beta_alpha.weight", 64, 256)
-            tensor(prefix + "ssm_conv1d.weight", 1024, 4)
+            tensor(prefix + "ssm_conv1d.weight", 64*gdn_width, 4)
             tensor(prefix + "ssm_dt.bias", 32)
-            tensor(prefix + "ssm_norm.weight", 16)
-            tensor(prefix + "ssm_out.weight", 256, 512)
+            tensor(prefix + "ssm_norm.weight", gdn_width)
+            tensor(prefix + "ssm_out.weight", 256, 32*gdn_width)
         else:
             for part, width in (("q", 1024), ("k", 64), ("v", 64)):
                 tensor(prefix + f"attn_{part}.weight", width, 256)
@@ -137,6 +137,8 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
                WILDLLAMA_MOE_DEVICE_LRU=str(lru), WILDLLAMA_MOE_CAPTURE=str(graph),
                WILDLLAMA_MOE_PRECOPY=str(ahead), WILDLLAMA_QSA_OVERLAP=str(ahead),
                WILDLLAMA_MOE_COMPACT_BANK=str(compact))
+    if args.require_qk_pair:
+        env["WILDLLAMA_CUDA_GDN_GATHER_TRACE"] = "1"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -188,6 +190,8 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
                     process.kill()
                     process.wait()
     logs = path.read_text(errors="replace")
+    if args.require_qk_pair and "CUDA_GDN_QK paired RMSNorm" not in logs:
+        raise RuntimeError(f"Missing Q/K normalization pair. See {path}")
     bank = re.search(r"CUDA0 MoE cache size =\s*([\d.]+) MiB", logs)
     if not bank or not 0 < float(bank[1]) <= budget or "moe_ram: locked all" not in logs:
         raise RuntimeError(f"Missing resident weights or exceeded GPU bank budget. See {path}")
@@ -222,11 +226,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("native-source", "output", "server", "backend"):
         parser.add_argument("--" + option, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--gdn-width", type=int, choices=(16, 128), default=16,
+                        help="Use 128 to exercise the full-width recurrent attention heads")
+    parser.add_argument("--require-qk-pair", action="store_true",
+                        help="Check paired CUDA normalization in the full-width fixture")
     args = parser.parse_args()
+    if args.require_qk_pair and args.gdn_width != 128:
+        parser.error("--require-qk-pair needs --gdn-width 128")
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as scratch:
         model = Path(scratch) / "fixture.gguf"
-        fixture(model, args.native_source)
+        fixture(model, args.native_source, args.gdn_width)
         report = {}
         for variant in (("shared", 0, 0, 0, 0), ("partial", 16384, 1, 0, 0, 17, 1), ("lru", 16384, 1, 0, 0),
                         ("capture", 16384, 1, 1, 0), ("lookahead", 16384, 1, 1, 1, 25, 1),
