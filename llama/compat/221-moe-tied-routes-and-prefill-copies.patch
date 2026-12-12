@@ -1,0 +1,782 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8acf85f..dfc266b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4,6 +4,7 @@
+ #include "llama-draft-head.h"
+ #include "llama-model-ram.h"
+ #include "llama-moe-wait-trace.h"
++#include "llama-moe-route-plan.h"
+ #include "llama-gpu-layer-diagnostics.h"
+ #include "llama-runtime-activity.h"
+ #include <algorithm>
+@@ -4736,6 +4737,10 @@ ggml_status llama_context::graph_compute(
+     } restore { sched.get(), cparams, bool(diagnostic_frame) };
+     try {
+         status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
++    } catch (const llama_moe_route_plan::error & e) {
++        LLAMA_LOG_ERROR("MoE route aborted: %s\n", e.what());
++        if (!weights) { ggml_backend_sched_synchronize(sched.get()); }
++        status = GGML_STATUS_ABORTED;
+     } catch (const std::exception & e) {
+         if (!weights && !model.gpu_exclusive()) { throw; }
+         // A weight-copy callback cannot return false on failure: that would trigger
+@@ -4803,6 +4808,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         return true;
+     }
+ 
++    const auto cached = [&](int64_t e, int64_t last) {
++        return lctx->moe_cache->copy_experts(backend, src, dst, e, last);
++    };
+     auto * cache = lctx->model.ram_cache.get();
+     if (lctx->cparams.ctx_other && (!cache || !cache->contains(src))) {
+         cache = borrowed_weight_cache(lctx->model, lctx->cparams.ctx_other);
+@@ -4812,9 +4820,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+             const ggml_tensor * first = ggml_graph_n_nodes(graph) ? ggml_graph_node(graph, 0) : nullptr;
+             if (first && first->op == GGML_OP_MUL_MAT_ID && first->src[0] == dst) {
+                 const ggml_tensor * ids = first->src[2];
+-                if (ids->type != GGML_TYPE_I32 || ids->ne[3] != 1) { throw std::runtime_error("unsupported expert-copy indices"); }
++                if (ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1) {
++                    throw llama_moe_route_plan::error("unsupported expert-copy indices");
++                }
+                 const size_t bytes = ggml_nbytes(ids);
+-                const bool reuse = lctx->reuse_managed_routes && bytes <= llama_moe_runtime::route_snapshot_limit;
+                 // Pinned staging helps prompt batches; keep the smaller-copy path for generation.
+                 const bool batch_upload = ids->ne[1] > 32 / std::max<int64_t>(1, ids->ne[2]);
+                 bool resident_cuda = false;
+@@ -4825,23 +4834,27 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+                     const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                     resident_cuda = reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+                 }
++                static const bool compact_routes = [] {
++                    const char * value = std::getenv("WILDLLAMA_MOE_COMPACT_PREFILL_IDS");
++                    return !value || std::strcmp(value, "0") != 0;
++                }();
++                auto buffer = ids->view_src ? ids->view_src->buffer : ids->buffer;
++                const size_t row_bytes = size_t(ids->ne[0]) * sizeof(int32_t);
++                const bool compact = compact_routes && resident_cuda && ids->ne[1] > 1 && ids->ne[2] == 1 &&
++                    ids->nb[0] == sizeof(int32_t) && ids->nb[1] / 2 >= row_bytes &&
++                    buffer && !ggml_backend_buffer_is_host(buffer) &&
++                    ggml_backend_buffer_get_type(buffer) == ggml_backend_get_default_buffer_type(backend);
++                const size_t stride = compact ? row_bytes : ids->nb[1];
++                // A wide argsort view can be much larger than the actual
++                // selection. Charge the bytes retained after packing.
++                const size_t route_bytes = compact ? stride * size_t(ids->ne[1]) : bytes;
++                const bool reuse = lctx->reuse_managed_routes && route_bytes <= llama_moe_runtime::route_snapshot_limit;
+                 std::vector<int32_t> temporary_ids;
+                 auto & selected = reuse ? lctx->managed_route_experts : temporary_ids;
+                 if (!reuse || lctx->managed_route_tensor != ids || lctx->managed_route_backend != backend) {
+-                    static const bool compact_routes = [] {
+-                        const char * value = std::getenv("WILDLLAMA_MOE_COMPACT_PREFILL_IDS");
+-                        return !value || std::strcmp(value, "0") != 0;
+-                    }();
+-                    auto buffer = ids->view_src ? ids->view_src->buffer : ids->buffer;
+-                    const size_t row_bytes = size_t(ids->ne[0]) * sizeof(int32_t);
+-                    const bool compact = compact_routes && resident_cuda && ids->ne[1] > 1 && ids->ne[2] == 1 &&
+-                        ids->nb[0] == sizeof(int32_t) && ids->nb[1] / 2 >= row_bytes &&
+-                        buffer && !ggml_backend_buffer_is_host(buffer) &&
+-                        ggml_backend_buffer_get_type(buffer) == ggml_backend_get_default_buffer_type(backend);
+-                    const size_t stride = compact ? row_bytes : ids->nb[1];
+                     std::vector<uint8_t> temporary;
+                     auto & routing = reuse ? lctx->managed_route_bytes : temporary;
+-                    routing.resize(compact ? stride * size_t(ids->ne[1]) : bytes);
++                    routing.resize(route_bytes);
+                     {
+                         llama_moe_wait_sample::scope wait(lctx->moe_wait_current, llama_moe_wait::managed_route, routing.size());
+                         if (compact) {
+@@ -4854,19 +4867,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+                             ggml_backend_tensor_get(ids, routing.data(), 0, routing.size());
+                         }
+                     }
+-                    selected.clear();
+-                    selected.reserve(ggml_nelements(ids));
+-                    for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
+-                        for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+-                            for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+-                                int32_t id;
+-                                memcpy(&id, routing.data() + i0*ids->nb[0] + i1*stride + i2*ids->nb[2], sizeof(id));
+-                                selected.push_back(id);
+-                            }
+-                        }
+-                    }
+-                    std::sort(selected.begin(), selected.end());
+-                    selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
++                    llama_moe_route_plan::select(routing.data(), ids->ne[0], ids->ne[1],
++                        ids->nb[0], stride, src->ne[2], selected);
+                     if (reuse) {
+                         lctx->managed_route_tensor = ids;
+                         lctx->managed_route_backend = backend;
+@@ -4874,32 +4876,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+                 } else if (lctx->moe_wait_current) {
+                     ++lctx->moe_wait_current->route_reuses;
+                 }
+-                if (!selected.empty() && (selected.front() < 0 || selected.back() >= src->ne[2])) {
+-                    throw std::runtime_error("invalid expert-copy index");
+-                }
+-                const size_t expert_size = src->nb[2];
+                 std::vector<llama_model_ram_range> ranges;
+-                for (size_t i = 0; i < selected.size();) {
+-                    const int64_t first_id = selected[i++];
+-                    int64_t last = first_id;
+-                    while (i < selected.size() && selected[i] == last + 1) { last = selected[i++]; }
+-                    int64_t next = first_id;
+-                    // Reuse device-resident experts during prompt batches as in the ordinary copy path.
+-                    for (int64_t e = first_id; e <= last && lctx->moe_cache;) {
+-                        const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+-                        if (!n) { ++e; continue; }
+-                        if (next < e) {
+-                            ranges.push_back({ src, next*expert_size, (e - next)*expert_size });
+-                        }
+-                        e += n; next = e;
+-                    }
+-                    // MMQ needs finite padding even when the last selected expert came from the GPU cache.
+-                    const size_t padding = last + 1 < src->ne[2] ? std::min<size_t>(expert_size, 512) : 0;
+-                    const size_t size = (last + 1 - next)*expert_size + padding;
+-                    if (size) {
+-                        ranges.push_back({ src, next*expert_size, size });
+-                    }
+-                }
++                llama_moe_route_plan::runs(selected, src->ne[2], src->nb[2], ggml_nbytes(src),
++                    lctx->moe_cache != nullptr, cached, [&](size_t offset, size_t size) {
++                        ranges.push_back({ src, offset, size });
++                    });
+                 // Includes host preparation and any wait for pinned upload slots.
+                 llama_moe_wait_sample::scope transfer(lctx->moe_wait_current, llama_moe_wait::managed_fill);
+                 if (batch_upload) {
+@@ -4945,68 +4926,27 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         return true;
+     }
+ 
+-    const int64_t n_expert    = src->ne[2];
+-    const size_t  expert_size = src->nb[2];
+-
+-    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
++    if (ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1) {
++        throw llama_moe_route_plan::error("unsupported expert-copy indices");
++    }
++    if (ids != st.ids) {
++        st.ids_data.resize(ggml_nbytes(ids));
+         {
+-            llama_moe_wait_sample::scope wait(lctx->moe_wait_current, llama_moe_wait::ordinary_route, ggml_nbytes(ids));
+-            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
++            llama_moe_wait_sample::scope wait(lctx->moe_wait_current, llama_moe_wait::ordinary_route, st.ids_data.size());
++            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, st.ids_data.size());
+             ggml_backend_synchronize(backend);
+         }
+-
+-        st.used.assign(n_expert, false);
+-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+-                GGML_ASSERT(id >= 0 && id < n_expert);
+-                st.used[id] = true;
+-            }
+-        }
+-
++        llama_moe_route_plan::select(st.ids_data.data(), ids->ne[0], ids->ne[1],
++            ids->nb[0], ids->nb[1], src->ne[2], st.selected);
+         st.ids = ids;
+     } else if (lctx->moe_wait_current) {
+         ++lctx->moe_wait_current->route_reuses;
+     }
+ 
+-    // group consecutive experts and copy them together
+-    for (int64_t first = 0; first < n_expert; ) {
+-        if (!st.used[first]) {
+-            first++;
+-            continue;
+-        }
+-        int64_t last = first;
+-        while (last + 1 < n_expert && st.used[last + 1]) {
+-            last++;
+-        }
+-
+-        // the experts in the MoE cache are copied from device memory, the others are uploaded
+-        int64_t next = first;
+-        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
+-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+-            if (n == 0) {
+-                e++;
+-                continue;
+-            }
+-            if (next < e) {
+-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+-            }
+-            e   += n;
+-            next = e;
+-        }
+-
+-        // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
+-        const size_t offset  = next*expert_size;
+-        const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+-        const size_t size    = (last + 1 - next)*expert_size + padding;
+-        if (size > 0) {
+-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+-        }
+-
+-        first = last + 1;
+-    }
+-
++    llama_moe_route_plan::runs(st.selected, src->ne[2], src->nb[2], ggml_nbytes(src),
++        lctx->moe_cache != nullptr, cached, [&](size_t offset, size_t size) {
++            ggml_backend_tensor_set_async(backend, dst, static_cast<const uint8_t *>(src->data) + offset, offset, size);
++        });
+     return true;
+ }
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index bfd7789..61addad 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -617,13 +617,13 @@ private:
+     // state of sched_copy_experts, reset before each graph compute
+     struct copy_experts_info {
+         const ggml_tensor *  ids = nullptr;
+-        std::vector<int32_t> ids_data;
+-        std::vector<bool>    used;
++        std::vector<uint8_t> ids_data;
++        std::vector<int32_t> selected;
+ 
+         void reset() {
+             ids = nullptr;
+             ids_data.clear();
+-            used.clear();
++            selected.clear();
+         }
+     };
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index a41e619..d98e573 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2160,6 +2160,27 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+             if (precision != prec_policy->prec_src1.end()) { ggml_prec_set_src(op, precision->second, 1); }
+         }
+     };
++    // GGML deduplicates cross-backend input copies by tensor identity. A
++    // later visit to tied host weights (e.g. Looped T3) can select different
++    // experts. Give it an independent copy edge without duplicating storage.
++    const auto routed = [&](ggml_tensor * weight) {
++        if (!weight->buffer || !ggml_backend_buffer_is_host(weight->buffer) ||
++                ggml_backend_buffer_get_usage(weight->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++            return weight;
++        }
++        const auto first = host_expert_routes.emplace(weight, ids);
++        if (first.second || first.first->second == ids) { return weight; }
++        auto * alias = ggml_view_tensor(ctx0, weight);
++        if (weight->data) {
++            if (ggml_backend_view_init(alias) != GGML_STATUS_SUCCESS) {
++                throw std::runtime_error("MoE: cannot bind repeated host weights");
++            }
++        } else {
++            alias->buffer = weight->buffer; // allocation-only graph
++        }
++        ggml_set_name(alias, weight->name);
++        return alias;
++    };
+     // the experts in the MoE cache are selected by their slots
+     ggml_tensor * res = nullptr;
+     const auto * tiles = moe_cache ? moe_cache->get_tiles(w) : nullptr;
+@@ -2214,7 +2235,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+         }
+         res = join(std::move(token_parts), 2);
+     } else {
+-        res = slots == nullptr ? ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
++        res = slots == nullptr ? ggml_mul_mat_id(ctx0, routed(w), cur_mm, ids) :
+             ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
+     }
+ 
+@@ -2243,8 +2264,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+         const float scale = alpha ? lora.second * alpha / rank : lora.second;
+ 
+         ggml_tensor * ab_cur = ggml_mul_mat_id(
+-                ctx0, lw->b,
+-                ggml_mul_mat_id(ctx0, lw->a, cur, ids),
++                ctx0, routed(lw->b),
++                ggml_mul_mat_id(ctx0, routed(lw->a), cur, ids),
+                 ids
+                 );
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index fe71115..6c67600 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -15,6 +15,7 @@ struct llama_packed_draft_head;
+ #include <set>
+ #include <functional>
+ #include <map>
++#include <unordered_map>
+ 
+ struct ggml_cgraph;
+ struct ggml_context;
+@@ -1180,6 +1181,9 @@ struct llm_graph_context {
+               ggml_tensor * cur,
+               ggml_tensor * w_s = nullptr) const;
+ 
++    // A scheduler upload can contain just the experts selected for one use.
++    mutable std::unordered_map<ggml_tensor *, ggml_tensor *> host_expert_routes;
++
+     // do mat_mul_id, while optionally apply lora and per-expert scale
+     // if slots is set, the experts are read from the MoE cache at these slots (see build_moe_cache_slots)
+     ggml_tensor * build_lora_mm_id(
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index c80ca5f..364cd06 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-model-ram.h"
++#include "llama-moe-route-plan.h"
+ #include "llama-moe-wait-trace.h"
+ #include "llama-moe-copy-plan.h"
+ #include "llama-model-ram-ready.h"
+@@ -1767,6 +1768,7 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                 } else if (p.wait_sample) {
+                     ++p.wait_sample->route_reuses;
+                 }
++                const size_t expert_bytes = node->op == GGML_OP_MUL_MAT_ID ? ggml_nbytes(t) : 0;
+                 for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
+                     for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+                         for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+@@ -1774,7 +1776,9 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                             memcpy(&id, data.data() + i0*ids->nb[0] + i1*ids->nb[1] + i2*ids->nb[2], sizeof(id));
+                             if (node->op == GGML_OP_MUL_MAT_ID) {
+                                 if (id < 0 || id >= t->ne[2]) { throw std::runtime_error("MoE RAM cache: invalid expert index"); }
+-                                p.range(needed, t, id*t->nb[2], t->nb[2]);
++                                const size_t offset = id*t->nb[2];
++                                p.range(needed, t, offset,
++                                    llama_moe_route_plan::span(expert_bytes, t->nb[2], offset, 1, false));
+                             } else if (expert_bias) {
+                                 if (id < 0 || id >= t->ne[1]) { throw std::runtime_error("MoE RAM cache: invalid expert bias index"); }
+                                 p.range(needed, t, id*t->nb[1], ggml_row_size(t->type, t->ne[0]));
+@@ -2239,8 +2243,10 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+         }
+         p.uploaded(device_tensor(dst), bytes);
+     };
++    bool overlap_rotated = false;
+     auto rotate = [&]() {
+         if (overlap_queue) {
++            overlap_rotated = true;
+             if (!overlap_api->record(overlap_queue, slot) || !overlap_api->wait_host(overlap_queue, slot ^ 1)) {
+                 throw std::runtime_error("MoE upload: independent source-slot wait failed");
+             }
+@@ -2264,7 +2270,9 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+         // copy-stream join. The normal staging path waits it before reuse.
+         const unsigned end_slot = upload->ring.acquire(backend, wait);
+         ggml_backend_event_record(upload->events[end_slot], backend);
+-        upload->ring.recorded(backend);
++        // The independent stream rotates outside the main ring. Once
++        // rotated, either half can still be read until the join completes.
++        upload->ring.recorded(backend, overlap_rotated);
+         overlap_guard.queue = nullptr;
+         ++upload->overlap_batches;
+     } else if (stream_ordered && device && use_events && upload->cuda_ordered) {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 943bc9b..dcde760 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1416,9 +1416,13 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+         hparams.act_cls = it->second;
+     }
+     ml.get_key(LLM_KV_BLOCK_COUNT,             hparams.n_layer_all);
+-    GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
++    if (!hparams.n_layer_all || hparams.n_layer_all > LLAMA_MAX_LAYERS) {
++        throw std::runtime_error("invalid GGUF block count: " + std::to_string(hparams.n_layer_all));
++    }
+     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
+-    GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
++    if (hparams.n_layer_nextn > hparams.n_layer_all) {
++        throw std::runtime_error("invalid GGUF NextN layer count");
++    }
+     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
+     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
+     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
+@@ -1447,21 +1451,17 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+     }
+ 
+     // models may route a different number of experts per layer, so validate the maximum
+-    uint32_t n_expert_used_max = hparams.n_expert_used_max();
+-
+-    GGML_ASSERT(hparams.n_expert <= LLAMA_MAX_EXPERTS);
+-    GGML_ASSERT(n_expert_used_max <= hparams.n_expert);
+-    if (hparams.n_expert > 0) {
+-        GGML_ASSERT(n_expert_used_max > 0);
+-        GGML_ASSERT(hparams.n_expert_groups < hparams.n_expert);
+-        if (hparams.n_expert_groups > 1) {
+-            GGML_ASSERT(hparams.n_expert % hparams.n_expert_groups == 0);
+-            GGML_ASSERT(hparams.n_group_used > 0);
+-            GGML_ASSERT(hparams.n_group_used < hparams.n_expert_groups);
+-        }
+-    } else {
+-        GGML_ASSERT(n_expert_used_max == 0);
+-        GGML_ASSERT(hparams.n_expert_groups == 0);
++    const uint32_t used = hparams.n_expert_used_max();
++    const uint32_t experts = hparams.n_expert;
++    const uint32_t groups = hparams.n_expert_groups;
++    if (experts > LLAMA_MAX_EXPERTS || used > experts || (experts && !used)) {
++        throw std::runtime_error("invalid GGUF expert counts: " + std::to_string(used) +
++            " active, " + std::to_string(experts) + " available, maximum " + std::to_string(LLAMA_MAX_EXPERTS));
++    }
++    if ((groups && groups >= experts) || (groups > 1 &&
++            (experts % groups != 0 || !hparams.n_group_used || hparams.n_group_used >= groups))) {
++        throw std::runtime_error("invalid GGUF expert groups: " + std::to_string(hparams.n_group_used) +
++            " active, " + std::to_string(groups) + " groups for " + std::to_string(experts) + " experts");
+     }
+ 
+     std::fill(hparams.n_head_arr.begin(),       hparams.n_head_arr.end(),       0);
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 86bca0e..9fa0fa9 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-moe-cache.h"
++#include "llama-moe-route-plan.h"
+ #include "models/models.h"
+ #include "wildllama-qwen4-loop.h"
+ #include "llama-ext.h"
+@@ -281,7 +282,9 @@ struct moe_cache_slru {
+         }
+         uniq.clear();
+         for (size_t i = 0; i < n_ids; ++i) {
+-            GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
++            if (uint32_t(ids[i]) >= uint32_t(n_expert)) {
++                throw llama_moe_route_plan::error("MoE cache: invalid expert index");
++            }
+             if (seen[ids[i]] != seen_gen) {
+                 seen[ids[i]] = seen_gen;
+                 if (anchors) { observe(il, ids[i], i < anchors); }
+@@ -1460,7 +1463,11 @@ struct llama_moe_cache::impl {
+             throw std::runtime_error("gpu-exclusive: router selection must complete before expert tile upload");
+         }
+         if (indexed_lookup && wait_sample) { ++wait_sample->indexed_lookups; }
+-        const ggml_tensor * canonical=sel->view_src ? sel->view_src : sel;
++        // Only a whole contiguous reshape has the same sequence of IDs.
++        // Two slices of one router result can select disjoint expert sets.
++        const ggml_tensor * canonical = sel->view_src && !sel->view_offs &&
++                ggml_is_contiguous(sel->view_src) && ggml_nelements(sel->view_src) == ggml_nelements(sel)
++                ? sel->view_src : sel;
+         auto found=route_snapshots.find(canonical);
+         const bool shared=llama_moe_runtime::option("WILDLLAMA_MOE_ROUTE_PLAN") || llama_expert_trace::enabled();
+         llama_moe_lookahead * prediction = nullptr;
+@@ -1579,7 +1586,14 @@ struct llama_moe_cache::impl {
+     }
+ 
+     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+-        const auto it = bindings.find(w);
++        auto it = bindings.find(w);
++        // A repeated pass can still read the original device bank. Only
++        // accept a full, zero-offset alias with exactly the same layout.
++        if (it == bindings.end() && w->view_src && w->view_offs == 0 &&
++                w->type == w->view_src->type && ggml_are_same_shape(w, w->view_src) &&
++                ggml_are_same_stride(w, w->view_src)) {
++            it = bindings.find(w->view_src);
++        }
+         if (it == bindings.end()) {
+             return 0;
+         }
+@@ -1781,7 +1795,9 @@ struct llama_moe_cache::impl {
+             GGML_ABORT("the experts of layer %d are selected in the same split as their MoE cache lookup", il);
+         }
+         if (indexed_lookup && wait_sample) { ++wait_sample->indexed_lookups; }
+-        GGML_ASSERT(ggml_is_contiguous(sel));
++        if (sel->type != GGML_TYPE_I32 || !ggml_is_contiguous(sel)) {
++            throw llama_moe_route_plan::error("MoE cache: invalid router layout");
++        }
+ 
+         auto * transfer = l.transfer.get();
+         if (packed && transfer && transfer->mode && !llama_expert_trace::enabled() && !wait_sample) {
+@@ -1794,6 +1810,8 @@ struct llama_moe_cache::impl {
+             auto * scratch = transfer->header(g);
+             if (local(sel) && local(lookup) && transfer->api->route(backend, transfer->bundle, sel, lookup,
+                     scratch, transfer->base, transfer->count, transfer->mode)) {
++                // A device callback may replace any tag in this layer.
++                g.snapshot_eval = 0;
+                 previous_layer = -1;
+                 transfer->report(il, 0);
+                 return true;
+@@ -1828,7 +1846,9 @@ struct llama_moe_cache::impl {
+             auto * map = g.slru.slot_map[il];
+             std::bitset<256> selected, pinned;
+             for (int e : ids) {
+-                GGML_ASSERT(uint32_t(e) < selected.size());
++                if (uint32_t(e) >= selected.size()) {
++                    throw llama_moe_route_plan::error("MoE compact cache: invalid expert index");
++                }
+                 selected.set(e);
+                 if (uint32_t(map[e]) < pinned.size()) { pinned.set(map[e]); }
+             }
+@@ -1859,7 +1879,7 @@ struct llama_moe_cache::impl {
+             }
+         } else if (!g.slru.plan(il, ids.data(), ids.size(), fills, n_hit, direct_prefill && g.prompt_cache_probation,
+                 ids.size() <= size_t(4*n_expert_used) ? n_expert_used : 0)) {
+-            GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
++            throw llama_moe_route_plan::error("MoE cache: too few slots for layer " + std::to_string(il));
+         }
+         struct fill_guard {
+             moe_cache_slru & slru;
+diff --git a/src/llama-moe-copy-plan.h b/src/llama-moe-copy-plan.h
+index fd5c6fc..61c0916 100644
+--- a/src/llama-moe-copy-plan.h
++++ b/src/llama-moe-copy-plan.h
+@@ -35,10 +35,12 @@ struct llama_moe_upload_ring {
+     ggml_backend_t owner = nullptr;
+     unsigned next = 0;
+     bool pending[2] = {};
++    bool joined = false; // one completion event protects both halves
+ 
+     void completed(ggml_backend_t backend) {
+         if (owner == backend) {
+             pending[0] = pending[1] = false;
++            joined = false;
+             next = 0; // the entire ring is reusable after the fence
+             owner = nullptr;
+         }
+@@ -54,7 +56,7 @@ struct llama_moe_upload_ring {
+ 
+     template<class Wait>
+     unsigned acquire(ggml_backend_t backend, Wait wait) {
+-        if (owner && owner != backend) { drain(wait); }
++        if (owner && (owner != backend || joined)) { drain(wait); }
+         if (pending[next]) {
+             wait(next);
+             pending[next] = false;
+@@ -62,7 +64,8 @@ struct llama_moe_upload_ring {
+         return next;
+     }
+ 
+-    void recorded(ggml_backend_t backend) {
++    void recorded(ggml_backend_t backend, bool both = false) {
++        joined = both;
+         owner = backend;
+         pending[next] = true;
+         next ^= 1;
+diff --git a/src/llama-moe-route-plan.h b/src/llama-moe-route-plan.h
+new file mode 100644
+index 0000000..7859083
+--- /dev/null
++++ b/src/llama-moe-route-plan.h
+@@ -0,0 +1,83 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <stdexcept>
++#include <vector>
++
++namespace llama_moe_route_plan {
++
++struct error : std::runtime_error { using std::runtime_error::runtime_error; };
++
++// Only the transport needs the sorted union. Never reorder the router
++// tensor, its probabilities, or the original expert reduction.
++inline void select(const uint8_t * data, size_t k, size_t tokens, size_t step, size_t pitch,
++                   int64_t experts, std::vector<int32_t> & out) {
++    out.clear();
++    if (experts <= 0) { throw error("MoE: empty expert bank"); }
++    constexpr size_t capacity = 1024;
++    const size_t count = k * tokens;
++    const bool dense = count >= 64 && size_t(experts) <= capacity;
++    std::array<uint8_t, capacity> used;
++    if (dense) { std::fill_n(used.data(), size_t(experts), uint8_t(0)); }
++    out.reserve(dense ? std::min(count, size_t(experts)) : count);
++    for (size_t t = 0; t < tokens; ++t) {
++        for (size_t i = 0; i < k; ++i) {
++            int32_t id;
++            std::memcpy(&id, data + t*pitch + i*step, sizeof(id));
++            if (id < 0 || id >= experts) { throw error("MoE: invalid expert-copy index"); }
++            if (dense) { used[id] = 1; }
++            else { out.push_back(id); }
++        }
++    }
++    if (dense) {
++        for (int32_t id = 0; id < experts; ++id) {
++            if (used[id]) { out.push_back(id); }
++        }
++    } else {
++        std::sort(out.begin(), out.end());
++        out.erase(std::unique(out.begin(), out.end()), out.end());
++    }
++}
++
++// The final plane of a strided view ends at the last row, potentially
++// before the next stride. Never read padding outside that tensor.
++inline size_t span(size_t total, size_t stride, size_t offset, size_t count, bool pad) {
++    if (!stride || offset > total) { throw error("MoE: invalid expert-copy range"); }
++    const size_t left = total - offset;
++    if (count > left / stride) { return left; }
++    const size_t bytes = count * stride;
++    return bytes + (pad ? std::min({stride, size_t(512), left - bytes}) : 0);
++}
++
++template<typename Cached, typename Upload>
++void runs(const std::vector<int32_t> & ids, int64_t experts, size_t stride, size_t total,
++          bool has_cache, Cached cached, Upload upload) {
++    // Recheck the limits even when another projection shared the route.
++    if (!ids.empty() && (ids.front() < 0 || ids.back() >= experts)) {
++        throw error("MoE: invalid shared expert-copy index");
++    }
++    for (size_t i = 0; i < ids.size();) {
++        const int64_t first = ids[i++];
++        int64_t last = first;
++        while (i < ids.size() && ids[i] == last + 1) { last = ids[i++]; }
++        int64_t next = first;
++        for (int64_t e = first; has_cache && e <= last;) {
++            const int64_t n = cached(e, last);
++            if (!n) { ++e; continue; }
++            if (next < e) { upload(next * stride, (e - next) * stride); }
++            e += n;
++            next = e;
++        }
++        // MMQ needs finite lookahead bytes even after a device-cache hit.
++        if (next >= experts) { continue; }
++        const size_t offset = next * stride;
++        const size_t size = span(total, stride, offset, last + 1 - next, last + 1 < experts);
++        if (size) { upload(offset, size); }
++    }
++}
++
++} // namespace llama_moe_route_plan
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+index 2e2b0f0..10cdfca 100644
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -1,5 +1,6 @@
+ #include "../src/llama-model-ram-expert-hints.h"
+ #include "../src/llama-moe-copy-plan.h"
++#include "../src/llama-moe-route-plan.h"
+ #include "ggml-cpp.h"
+ 
+ #if defined(_WIN32) && defined(_MSC_VER)
+@@ -125,6 +126,81 @@ void upload_ring_lifetime() {
+     ring.completed(a);
+     ring.drain(wait);
+     require(waits == 3 && ring.next == 0, "failed batch retained a stale transfer");
++
++    // The independent stream used both halves. There is only one event
++    // on A after the join, and the next ordinary packet can run on A too.
++    for (auto stream : {a, b}) {
++        const auto slot = ring.acquire(a, wait);
++        events[slot] = ++sequence;
++        ring.recorded(a, true);
++        ring.completed(b);
++        const auto before = waits;
++        post(stream);
++        require(waits == before + 1 && finished == sequence - 1, "join released the other half early");
++        post(stream);
++        require(waits == before + 1, "join serialized unrelated ordinary packets");
++        ring.drain(wait);
++    }
++    ring.recorded(a, true);
++    ring.completed(a);
++    const auto before = waits;
++    post(a);
++    require(waits == before, "synchronized join waited twice");
++}
++
++void route_plans() {
++    std::mt19937 rng(31337);
++    std::vector<int32_t> selected;
++    for (int count : {1, 32, 256, 1024, 1025}) {
++        for (int rows : {1, 7, 8, 9, 512}) {
++            for (size_t step : {4, 7}) {
++                const size_t pitch = step * 8 + 3;
++                std::vector<uint8_t> bytes(rows * pitch, 0xff);
++                std::vector<int32_t> expected;
++                for (int i = 0; i < rows * 8; ++i) {
++                    int32_t id = int32_t(rng() % count);
++                    if (i == 0) { id = count - 1; }
++                    std::memcpy(bytes.data() + (i/8)*pitch + (i%8)*step, &id, sizeof(id));
++                    expected.push_back(id);
++                }
++                std::sort(expected.begin(), expected.end());
++                expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
++                llama_moe_route_plan::select(bytes.data(), 8, rows, step, pitch, count, selected);
++                require(selected == expected, "strided route differs from sorted unique IDs");
++                for (bool cache : {false, true}) {
++                    constexpr size_t stride = 1024;
++                    const size_t total = (count - 1)*stride + 113;
++                    std::vector<bool> covered(count, false);
++                    llama_moe_route_plan::runs(selected, count, stride, total, cache,
++                        [&](int64_t e, int64_t last) {
++                            const int64_t n = e % 3 == 1 ? std::min<int64_t>(2, last - e + 1) : 0;
++                            for (int64_t i = 0; i < n; ++i) { covered.at(e+i) = true; }
++                            return n;
++                        }, [&](size_t off, size_t n) {
++                            require(off < total && n <= total - off && off % stride == 0, "upload crossed view");
++                            for (auto pos = off; pos < off+n; pos += stride) {
++                                if (off + n - pos >= std::min(stride, total - pos)) { covered.at(pos/stride) = true; }
++                            }
++                        });
++                    for (int id : selected) { require(covered.at(id), "missing expert or short final plane"); }
++                }
++                for (int32_t id : {-1, count}) {
++                    std::memcpy(bytes.data() + (rows-1)*pitch + 7*step, &id, sizeof(id));
++                    bool rejected = false;
++                    try { llama_moe_route_plan::select(bytes.data(), 8, rows, step, pitch, count, selected); }
++                    catch (const llama_moe_route_plan::error &) { rejected = true; }
++                    require(rejected, "bad final route escaped validation");
++                }
++            }
++        }
++    }
++    size_t pads = 0;
++    llama_moe_route_plan::runs({0,2}, 4, 1024, 3072 + 113, true,
++        [](int64_t, int64_t) { return 1; }, [&](size_t offset, size_t n) {
++            require((offset == 1024 && n == 512) || (offset == 3072 && n == 113), "wrong MMQ lookahead");
++            ++pads;
++        });
++    require(pads == 2, "cache hit lost MMQ padding");
+ }
+ 
+ void ready_upload_packets() {
+@@ -519,6 +595,7 @@ int main(int argc, char ** argv) {
+         }
+         boundaries();
+         upload_ring_lifetime();
++        route_plans();
+         ready_upload_packets();
+         staged_packets();
+         first_demand_ranges();
+diff --git a/tests/test-moe-lookahead.cpp b/tests/test-moe-lookahead.cpp
+index 8922dfd..8e95ca4 100644
+--- a/tests/test-moe-lookahead.cpp
++++ b/tests/test-moe-lookahead.cpp
+@@ -10,6 +10,7 @@
+ #include <fstream>
+ #include <random>
+ #include <stdexcept>
++#include <string>
+ #include <thread>
+ #include <vector>
+ 
+diff --git a/tests/test-moe-packed-rows.cpp b/tests/test-moe-packed-rows.cpp
+index f3c6d9a..3b44b27 100644
+--- a/tests/test-moe-packed-rows.cpp
++++ b/tests/test-moe-packed-rows.cpp
+@@ -72,7 +72,11 @@ result run(ggml_backend_t backend, fixture & file, size_t count, size_t quota, b
+     }
+     auto guard=cache.acquire();
+     auto transfer=[&] {
+-        if (packed && cache.copy_rows(backend,source,destination,ids.data(),count)) { return; }
++        if (packed) {
++            const bool gathered = cache.copy_rows(backend,source,destination,ids.data(),count);
++            require(gathered == gpu, "unexpected packed-row path");
++            if (gathered) { return; }
++        }
+         std::vector<llama_model_ram_copy> copies;
+         copies.reserve(count);
+         for (size_t i=0; i<count; ++i) { copies.push_back({source,destination,size_t(ids[i])*row_bytes,i*row_bytes,row_bytes}); }
+@@ -142,7 +146,9 @@ int main(int argc, char ** argv) {
+         const auto packed=run(backend.get(),file,8192,2*1024*1024,true,gpu);
+         require(baseline.peak==packed.peak,"packed gather changed the source working set");
+         if (gpu) {
+-            require(baseline.calls==8192 && packed.calls==1,"sparse-row upload reduction absent");
++            // The ordinary queue now coalesces adjacent destinations too.
++            // Both warm paths must deliver the entire 8192-row packet at once.
++            require(baseline.calls==1 && packed.calls==1,"warm sparse rows were not coalesced");
+             const auto tiny=run(backend.get(),file,1024,page,true,gpu,true);
+             require(tiny.peak==page && tiny.calls==1,"single-page quota gather changed");
+             const auto multiple=run(backend.get(),file,40000,2*1024*1024,true,gpu);

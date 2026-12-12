@@ -19,9 +19,10 @@ import time
 import urllib.request
 
 
-def fixture(path, source, gdn_width=16):
-    # Four 256-expert layers, eight active experts. Tiny dense projections keep
-    # the test small while exercising the production router width and strides.
+def fixture(path, source, gdn_width=16, looped=False):
+    # Looped requires 40 physical layers. Shrink its expert banks to keep
+    # the fixture small and leave different experts cold on each visit.
+    layers, experts, active = (40, 32, 2) if looped else (4, 256, 8)
     sys.path.insert(0, str(source / "gguf-py"))
     import gguf
     import numpy as np
@@ -37,10 +38,10 @@ def fixture(path, source, gdn_width=16):
     writer.add_token_merges(["a a"])
     writer.add_eos_token_id(257)
     for key, val in {
-        "block_count": 4, "context_length": 256, "embedding_length": 256,
+        "block_count": layers, "context_length": 256, "embedding_length": 256,
         "attention.head_count": 16, "attention.head_count_kv": 2,
         "attention.key_length": 32, "attention.value_length": 32,
-        "expert_count": 256, "expert_used_count": 8,
+        "expert_count": experts, "expert_used_count": active,
         "expert_feed_forward_length": 64, "expert_shared_feed_forward_length": 64,
         "ssm.conv_kernel": 4, "ssm.state_size": gdn_width, "ssm.group_count": 16,
         "ssm.time_step_rank": 32, "ssm.inner_size": 32*gdn_width, "full_attention_interval": 4,
@@ -56,8 +57,8 @@ def fixture(path, source, gdn_width=16):
     types = gguf.GGUFValueType
     for key, typ, values in (
         ("rope.dimension_sections", types.UINT32, [2, 1, 1, 0]),
-        ("attention.recurrent_layers", types.BOOL, [True, True, True, False]),
-        ("attention.compress_ratios", types.UINT32, [0, 0, 0, 4]),
+        ("attention.recurrent_layers", types.BOOL, [True, True, True, False] * (layers // 4)),
+        ("attention.compress_ratios", types.UINT32, [0, 0, 0, 4] * (layers // 4)),
         ("ple.layers", types.UINT32, [1]),
         ("ple.layer_multipliers", types.UINT64, [23703573157769, 20109073645365, 8052911324071]),
         ("ple.head_offsets", types.UINT64, [i * 97 for i in range(16)]),
@@ -85,13 +86,13 @@ def fixture(path, source, gdn_width=16):
     tensor("output_hc_norm.weight", 1024)
     tensor("output_hc_up.weight", 1024, 32)
     tensor("per_layer_token_embd.weight", 1552, 16)
-    for i in range(4):
+    for i in range(layers):
         prefix = f"blk.{i}."
         for op in ("gate", "up", "down"):
             dims = (256, 64) if op == "down" else (64, 256)
-            tensor(prefix + f"ffn_{op}_exps.weight", 256, *dims)
+            tensor(prefix + f"ffn_{op}_exps.weight", experts, *dims)
             tensor(prefix + f"ffn_{op}_shexp.weight", *dims)
-        tensor(prefix + "ffn_gate_inp.weight", 256, 256)
+        tensor(prefix + "ffn_gate_inp.weight", experts, 256)
         tensor(prefix + "ffn_gate_inp_shexp.weight", 256)
         for block in ("attn", "ffn"):
             hc = prefix + f"hc_{block}_"
@@ -104,7 +105,7 @@ def fixture(path, source, gdn_width=16):
             tensor(prefix + "ple_value.weight", 256, 256)
             for part in ("conv", "query", "key"):
                 tensor(prefix + f"ple_norm_{part}.weight", 1024)
-        if i < 3:
+        if i % 4 < 3:
             tensor(prefix + "attn_qkv_gate.weight", 96*gdn_width, 256)
             tensor(prefix + "ssm_a", 32)
             tensor(prefix + "ssm_beta_alpha.weight", 64, 256)
@@ -120,6 +121,36 @@ def fixture(path, source, gdn_width=16):
                 tensor(prefix + f"attn_{part}_norm.weight", 32)
                 tensor(prefix + f"indexer.{part}_norm.weight", 16)
                 tensor(prefix + f"indexer.{part}_proj.weight", width, 256)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def loop_fixture(path):
+    import gguf
+    import numpy as np
+
+    writer = gguf.GGUFWriter(path, "wildllama.qwen4.loop.t3.v1")
+    rng = np.random.default_rng(12122026)
+
+    def add(name, rows=4, cols=256, bias=0.0):
+        writer.add_tensor(name, rng.standard_normal((rows, cols), dtype=np.float32) * np.float32(.02) + np.float32(bias))
+
+    add("workspace_entry.norm_a.weight", bias=1)
+    add("workspace_entry.norm_s.weight", bias=1)
+    add("workspace_entry.entry_a_t", 128, 2048)
+    add("workspace_entry.entry_b_t", 1024, 128)
+    for i in range(15, 28, 4):
+        add(f"mixer.{i}.norm.weight", bias=1)
+        add(f"mixer.{i}.mix_a_t", 128, 1024)
+        add(f"mixer.{i}.mix_b_t", 1024, 128)
+    for i in (1, 2):
+        add(f"pass.{i}.workspace_entry.gs_tanh", bias=.75)
+        add(f"pass.{i}.workspace_entry.gm_tanh", bias=.35)
+        for j in range(15, 28, 4):
+            add(f"pass.{i}.mixer.{j}.gamma_tanh", bias=.2)
+            add(f"pass.{i}.mixer.{j}.one_plus_dkappa_tanh", bias=1)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
@@ -144,8 +175,21 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
         port = sock.getsockname()[1]
     command = [str(args.server), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
                "--offline", "--no-webui", "--no-warmup", "--fit", "off", "-ngl", "99",
-               "-np", "1", "-c", "256", "-b", "64", "-ub", "64", "-lv", "4",
-               "--n-cpu-moe", "4", "--moe-ram-limit-mib", "128", "--moe-cache-mib", str(budget)]
+               "-np", "1", "-c", "256", "-b", "64", "-ub", "64", "-lv", "4"]
+    if args.looped:
+        env.update(WILDLLAMA_QWEN4_LOOP="t3", WILDLLAMA_QWEN4_LOOP_FILE=str(model.with_name("loop.gguf")))
+        if name != "device":
+            command += ["--n-cpu-moe", "40"]
+        if name in ("resident", "bank"):
+            command += ["--moe-ram-limit-mib", "256"]
+        else:
+            env.pop("WILDLLAMA_MOE_FILE_EXPERTS")
+        if name == "paged":
+            command += ["--moe-ram-limit-mib", "24"]
+        if name == "bank":
+            command += ["--moe-cache-mib", str(budget)]
+    else:
+        command += ["--n-cpu-moe", "4", "--moe-ram-limit-mib", "128", "--moe-cache-mib", str(budget)]
     base = f"http://127.0.0.1:{port}"
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     path = args.output / (name + ".log")
@@ -169,15 +213,17 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
                 raise TimeoutError(f"Server did not start. See {path}")
             # Three/four rows exercise MTP-shaped dispatch. Five cross the 32-entry
             # route limit. Long prefill followed by repeated decode stresses eviction.
-            for length in (3, 4, 5, 32, 33, 64, 5, 3):
+            lengths = (3, 5, 33, 64) if args.looped else (3, 4, 5, 32, 33, 64, 5, 3)
+            predictions = 4 if args.looped else 24
+            for length in lengths:
                 body = dict(prompt=[33 + i % 80 for i in range(length)], temperature=0,
-                            seed=17, ignore_eos=True, n_predict=24, return_tokens=True, cache_prompt=False)
+                            seed=17, ignore_eos=True, n_predict=predictions, return_tokens=True, cache_prompt=False)
                 request = urllib.request.Request(base + "/completion", json.dumps(body).encode(),
                                                  {"Content-Type": "application/json"})
                 with client.open(request, timeout=60) as response:
                     reply = json.load(response)
                 times = reply["timings"]
-                if len(reply["tokens"]) != 24 or times["prompt_n"] != length or times["cache_n"]:
+                if len(reply["tokens"]) != predictions or times["prompt_n"] != length or times["cache_n"]:
                     raise RuntimeError(f"Invalid fixture workload for {name}: {times}")
                 results.append(dict(tokens=reply["tokens"], prefill_ms=times["prompt_ms"],
                                     decode_ms=times["predicted_ms"]))
@@ -193,6 +239,17 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
     if args.require_qk_pair and "CUDA_GDN_QK paired RMSNorm" not in logs:
         raise RuntimeError(f"Missing Q/K normalization pair. See {path}")
     bank = re.search(r"CUDA0 MoE cache size =\s*([\d.]+) MiB", logs)
+    if args.looped:
+        compute = re.search(r"CUDA0 compute buffer size =\s*([\d.]+) MiB", logs)
+        if "72 logical layers, 40 shared weight layers" not in logs or not compute:
+            raise RuntimeError(f"Missing Looped T3 execution on CUDA. See {path}")
+        if (name in ("resident", "bank")) != ("moe_ram: locked all" in logs):
+            raise RuntimeError(f"Unexpected host weight mode. See {path}")
+        if name == "paged" and "moe_ram: host weight budget = 25165824 bytes" not in logs:
+            raise RuntimeError(f"Missing paged host budget. See {path}")
+        if name == "bank" and (not bank or not 0 < float(bank[1]) <= budget):
+            raise RuntimeError(f"Missing or oversized expert cache. See {path}")
+        return dict(requests=results, compute_mib=float(compute[1]))
     if not bank or not 0 < float(bank[1]) <= budget or "moe_ram: locked all" not in logs:
         raise RuntimeError(f"Missing resident weights or exceeded GPU bank budget. See {path}")
     # 17 MiB fits 340 slots plus the guard. After the 256-slot reserve only two
@@ -230,14 +287,27 @@ def main():
                         help="Use 128 to exercise the full-width recurrent attention heads")
     parser.add_argument("--require-qk-pair", action="store_true",
                         help="Check paired CUDA normalization in the full-width fixture")
+    parser.add_argument("--looped", action="store_true", help="Compare tied Qwen4 T3 routes to GPU-only execution")
     args = parser.parse_args()
+    if args.looped and args.gdn_width != 16:
+        parser.error("--looped requires the small recurrent fixture")
     if args.require_qk_pair and args.gdn_width != 128:
         parser.error("--require-qk-pair needs --gdn-width 128")
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as scratch:
         model = Path(scratch) / "fixture.gguf"
-        fixture(model, args.native_source, args.gdn_width)
+        fixture(model, args.native_source, args.gdn_width, args.looped)
         report = {}
+        if args.looped:
+            loop_fixture(model.with_name("loop.gguf"))
+            for name in ("device", "host", "resident", "bank", "paged"):
+                report[name] = run(args, model, name, 0, 0, 0, 0, budget=2)
+                (args.output / "looped-qwen4.json").write_text(json.dumps(report, indent=2))
+                for index, row in enumerate(report[name]["requests"]):
+                    if row["tokens"] != report["device"]["requests"][index]["tokens"]:
+                        raise RuntimeError(f"{name} reused a different route at request {index}")
+                print(f"{name}: exact tokens, {report[name]['compute_mib']} MiB compute buffer")
+            return
         for variant in (("shared", 0, 0, 0, 0), ("partial", 16384, 1, 0, 0, 17, 1), ("lru", 16384, 1, 0, 0),
                         ("capture", 16384, 1, 1, 0), ("lookahead", 16384, 1, 1, 1, 25, 1),
                         ("compact", 16384, 1, 1, 0, 25, 1),
