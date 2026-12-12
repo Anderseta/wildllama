@@ -102,6 +102,11 @@ are preserved. The launcher logs selection and the native runner reports
 | `WILDLLAMA_MOE_TRANSPORT=route` | Dedicate part of a partial bank to GPU lookup and mapped weight gathers. One layer per eligible group, up to 32 route entries, at most 128 slots. Large prompts and tracing keep host routing. |
 | `WILDLLAMA_MOE_TRANSPORT=persistent` | Reuse a limited grid of thread blocks across gather tiles within each dispatch. No idle polling between layers. |
 | `WILDLLAMA_MOE_TRANSPORT=blackwell` | On SM 12.x use 128 threads and four vectors per thread for the gather. Other devices use the bounded grid. Quantized weights are copied verbatim. |
+| `WILDLLAMA_MOE_PAGED_MIB` | Bound the amount of already resident host memory that CUDA may map. The legacy cap is 512 MiB. Setting 0 disables registrations. Values above 512 and up to 16384 enable multiple layers per bank for the Blackwell transport. |
+| `WILDLLAMA_MOE_DEVICE_LRU=1` | Enable parallel slot lookup and recency-based eviction on the Blackwell transport. Duplicate MTP routes share a fill. All rows protect their hits before any eviction. |
+| `WILDLLAMA_MOE_CAPTURE=1` | Emit a device routing operation inside eligible CUDA graphs. Works with the circular and LRU planners. Host tracing, larger batches and unmapped layers retain the existing scheduler path. |
+| `WILDLLAMA_MOE_PRECOPY=1` | With captured LRU routing, speculatively load up to this many missing experts from the next layer (0–3). Only the actual router chooses weights for computation. Requires the 256-expert, top-eight layout and compatible device gates. |
+| `WILDLLAMA_QSA_OVERLAP=1` | In Qwen4 sparse attention, schedule independent quantized projections beside the indexer on eligible single-GPU captures. The all-pools shortcut still takes precedence. |
 | `WILDLLAMA_MOE_REUSE_DISTANCE=1` | Track interarrival time for decode routes. Compare up to 64 probation candidates. Large banks can protect up to 65% of slots while preserving prefill capacity. |
 | `WILDLLAMA_MOE_REBALANCE=1` | Count recently evicted experts requested again by each layer. Give layers with high short-term demand more opportunities to retain slots in the same weight layout. Can combine with reuse distance and `WILDLLAMA_MOE_DECODE_HEAT=1`. |
 | `WILDLLAMA_MOE_SHARED_CREDIT=1` | After actual sharing of an identical GPU output head, use part of the verified saving for a shared victim buffer. |
@@ -111,3 +116,19 @@ are preserved. The launcher logs selection and the native runner reports
 The two victim-buffer options share one limit of 256 MiB. They require room inside the original explicit bank request after fitting, a free-memory check and no separate GPU allocation cap. One CUDA launch exchanges displaced and restored rows across the three projections. A live buffer can absorb evictions across compatible layers and groups. It is independent of graph addresses. CPU route counters omit GPU-only gathers, so compare traffic only between like paths.
 
 For a small numerical check, build `tests/test-resident-flow.cpp` in the patched native tree against the same llama and ggml libraries. Use the fixture above and the environment listed in the test. It checks a denied loan, an admitted loan and growth through the initial KV boundary. Run `tests/test-server-mtp-depth.cpp` separately to verify depth ceilings, request isolation and rejection of slower choices.
+
+### Qwen4 device routing checks
+
+The device planner borrows the current VRAM bank. Each mapped layer has private slots and one metadata row. The shared region keeps enough space for the largest ordinary decode lookup. The CUDA mapping cap counts immutable projections already resident under the model's RAM limit. A failed registration leaves the layer on the shared path. Increasing the cap can still cost host page tables and driver memory.
+
+The graph operation handles at most 32 routed positions per layer, including the starting token and all proposed tokens. At eight experts per token this covers two or three proposals. Other widths retain ordinary scheduling. Pre-copy predicts from the first activation only and never supplies logits to the sampler. The next actual lookup has to confirm every entry before evaluating the experts.
+
+Run the integration check with an otherwise idle CUDA device and the pinned native tree.
+
+```sh
+python -B scripts/gpu-first/tests/test-paged-qwen4.py \
+  --native-source <patched-source> --output <scratch> \
+  --server <llama-server> --backend <ggml-cuda-library>
+```
+
+The test checks identical token IDs with full and partial mapping, the cache budget, graph capture, pre-copy, and QSA overlap. For performance measurements keep the model digest, draft depth, effective bank size and prompts fixed. Report generated tokens per second separately from load time and prompt processing. Use a context exceeding the model's indexer threshold when evaluating QSA.

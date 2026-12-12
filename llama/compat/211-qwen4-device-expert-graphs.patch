@@ -1,0 +1,913 @@
+diff --git a/ggml/include/ggml-moe-resident.h b/ggml/include/ggml-moe-resident.h
+index ec73b4e..e9d9642 100644
+--- a/ggml/include/ggml-moe-resident.h
++++ b/ggml/include/ggml-moe-resident.h
+@@ -28,3 +28,18 @@ struct ggml_moe_resident_api {
+     bool (*route)(ggml_backend_t, const ggml_moe_bundle &, const ggml_tensor *, ggml_tensor *,
+                   void *, int, int, int);
+ };
++
++// In-process graph binding. Owned by the cache for the lifetime of its graphs.
++// The registered backend supplies the tag, so old plugins never receive this op.
++struct ggml_moe_device_route {
++    ggml_backend_t backend;
++    ggml_moe_bundle bundle;
++    void * scratch;
++    int base, slots, mode;
++    const ggml_moe_device_route * next;
++    int precopy;
++};
++struct ggml_moe_graph_api {
++    unsigned version;
++    ggml_custom_op_t tag;
++};
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 246feb8..63c7edb 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4,6 +4,7 @@
+ #include "ggml-cuda-host-op.h"
+ #include "ggml-cuda-moe.h"
+ #include "ggml-moe-cache-route.h"
++#include "ggml-moe-resident.h"
+ #include "ggml-cuda-kv-growth.h"
+ #include "ggml-cuda-tuning.h"
+ #include "ggml-impl.h"
+@@ -3109,6 +3110,27 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+ }
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// Only this backend's identity tag denotes device-only work. In particular,
++// do not capture an arbitrary custom callback just because it has CUDA inputs.
++static void ggml_cuda_route_tag(ggml_tensor *, int, int, void *) {
++    GGML_ABORT("device expert routing scheduled on CPU");
++}
++
++static const ggml_moe_device_route * ggml_cuda_get_route(const ggml_tensor * op) {
++    if (!op || op->op != GGML_OP_CUSTOM) { return nullptr; }
++    ggml_custom_op_params params;
++    memcpy(&params, op->op_params, sizeof(params));
++    return params.fun == ggml_cuda_route_tag ?
++        static_cast<const ggml_moe_device_route *>(params.userdata) : nullptr;
++}
++
++namespace resident_moe {
++static bool route(ggml_backend_t, const ggml_moe_bundle &, const ggml_tensor *, ggml_tensor *, void *, int, int, int);
++#ifdef USE_CUDA_GRAPH
++static void precopy(cudaStream_t, const ggml_moe_bundle &, void *, int, int, const ggml_tensor *, const ggml_tensor *, int);
++#endif
++}
++
+ struct ggml_cuda_host_op_params {
+     uint64_t magic;
+     ggml_backend_cuda_host_op_callback callback;
+@@ -3167,10 +3189,23 @@ static const ggml_backend_cuda_host_op_api ggml_cuda_host_op_api = {
+ };
+ #endif
+ 
++static bool ggml_cuda_host_custom(const ggml_tensor * node) {
++    if (node->op != GGML_OP_CUSTOM) { return false; }
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    return !ggml_cuda_get_route(node);
++#else
++    return true;
++#endif
++}
++
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+     switch (dst->op) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+         case GGML_OP_CUSTOM:
++            if (const auto * r = ggml_cuda_get_route(dst)) {
++                GGML_ASSERT(r->backend->context == &ctx);
++                return resident_moe::route(r->backend, r->bundle, dst->src[0], dst, r->scratch, r->base, r->slots, r->mode);
++            }
+             if (!ggml_cuda_host_op_compute(ctx, dst)) { return false; }
+             break;
+ #endif
+@@ -3924,7 +3959,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+ 
+-        if (node->op == GGML_OP_CUSTOM) { return false; }
++        if (ggml_cuda_host_custom(node)) { return false; }
+ 
+         if (ggml_cuda_is_view_or_noop(node)) {
+             continue;
+@@ -6023,6 +6058,59 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+     return 0;
+ }
+ 
++#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// Qwen4 emits Q,K,V followed by the independent sparse selector. Use a single
++// additional stream only for small MMVQs (no second cuBLAS workspace). Check
++// actual ranges after placement, including writes that may recycle the input
++// once the indexer has consumed it. Reject incomplete scheduler splits.
++static int ggml_cuda_qsa_join(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int first) {
++    const auto nodes = graph->nodes + first;
++    const int limit = std::min(96, graph->n_nodes - first);
++    if (limit < 6 || strncmp(nodes[0]->name, "Qcur_full-", 10) != 0 ||
++        strncmp(nodes[3]->name, "indexer_k_raw-", 14) != 0 || ctx.curr_stream_no != 0) {
++        return -1;
++    }
++    const auto * input = nodes[0]->src[1];
++    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
++    const auto local = [buft](const ggml_tensor * t) {
++        return t && t->buffer && t->buffer->buft == buft && ggml_is_contiguous(t);
++    };
++    if (!local(input) || input->type != GGML_TYPE_F32 || ggml_nrows(input) > 5 ||
++            nodes[3]->op != GGML_OP_MUL_MAT || nodes[3]->src[1] != input) {
++        return -1;
++    }
++    for (int j = 0; j < 3; ++j) {
++        const auto * p = nodes[j];
++        if (p->op != GGML_OP_MUL_MAT || p->src[1] != input || !local(p) || !local(p->src[0]) ||
++            !(p->flags & GGML_TENSOR_FLAG_COMPUTE) || !ggml_is_quantized(p->src[0]->type) ||
++            ggml_backend_buffer_get_usage(p->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++            !ggml_cuda_should_use_mmvq(p->src[0]->type, ggml_cuda_info().devices[ctx.device].cc, input->ne[1])) {
++            return -1;
++        }
++    }
++    int query = -1;
++    for (int i = 3; i < limit; ++i) {
++        const auto * n = nodes[i];
++        if (ggml_cuda_dense_no_write(n)) { continue; }
++        if (n->op == GGML_OP_CUSTOM) { return -1; }
++        if (i > 3 && n->op == GGML_OP_MUL_MAT && n->src[1] == input) { query = first + i; }
++        // Fall back to joining before the second indexer projection if a later
++        // operation uses the shared input's storage as scratch.
++        if (ggml_cuda_dense_overlap(n, input)) { return query; }
++        for (int j = 0; j < 3; ++j) {
++            if (ggml_cuda_dense_overlap(n, nodes[j]) || ggml_cuda_dense_overlap(n, nodes[j]->src[0])) { return -1; }
++            for (const auto * src : n->src) {
++                if (src && ggml_cuda_dense_overlap(src, nodes[j])) { return -1; }
++            }
++        }
++        if (n->op == GGML_OP_TOP_K_MASK && query >= 0 && first + i + 1 < graph->n_nodes) {
++            return first + i + 1;
++        }
++    }
++    return -1;
++}
++#endif
++
+ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph * cuda_graph) {
+     bool graph_evaluated_or_captured = false;
+ 
+@@ -6033,6 +6121,19 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+     bool                         is_concurrent_event_active = false;
+     ggml_cuda_concurrent_event * concurrent_event           = nullptr;
+     bool                         should_launch_concurrent_events = false;
++#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    std::unique_ptr<ggml_cuda_concurrent_event> moe_events;
++    bool moe_pending = false;
++    auto finish_precopy = [&] {
++        if (moe_pending) {
++            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(cuda_ctx->device, 0), moe_events->join_events[0]));
++            moe_pending = false;
++        }
++    };
++    std::unique_ptr<ggml_cuda_concurrent_event> qsa_events;
++    int qsa_main = -1;
++#endif
++    [[maybe_unused]] int qsa_join = -1;
+ 
+ #ifdef USE_CUDA_GRAPH
+     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_graph : nullptr;
+@@ -6132,10 +6233,25 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
++#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                if (qsa_join >= 0) {
++                    if (i == qsa_main) {
++                        CUDA_CHECK(cudaEventRecord(qsa_events->join_events[0], cuda_ctx->stream()));
++                        cuda_ctx->curr_stream_no = 0;
++                    }
++                    if (i >= qsa_join) {
++                        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), qsa_events->join_events[0]));
++                        qsa_join = -1;
++                    }
++                }
++#endif
+ #ifdef USE_CUDA_GRAPH
+                 // fused nodes are skipped together, so a cut never splits a fusion
+                 // a concurrent region must join before its capture can end
+-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
++                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && qsa_join < 0) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                    finish_precopy();
++#endif
+                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                     chunk_end = i + chunk_size;
+@@ -6173,6 +6289,26 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+                 prev_i = i;
+ 
++#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                if (use_cuda_graph && !should_launch_concurrent_events && qsa_join < 0 && node->op == GGML_OP_MUL_MAT) {
++                    static const bool qsa_enabled = [] {
++                        const char * option = getenv("WILDLLAMA_QSA_OVERLAP");
++                        return option && strcmp(option, "1") == 0;
++                    }();
++                    if (qsa_enabled && (qsa_join = ggml_cuda_qsa_join(*cuda_ctx, cgraph, i)) >= 0) {
++                        if (!qsa_events) { qsa_events = std::make_unique<ggml_cuda_concurrent_event>(1); }
++                        CUDA_CHECK(cudaEventRecord(qsa_events->fork_event, cuda_ctx->stream()));
++                        cuda_ctx->curr_stream_no = 1;
++                        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), qsa_events->fork_event));
++                        qsa_main = i + 3;
++                        static std::atomic<bool> reported{false};
++                        if (!reported.exchange(true)) {
++                            GGML_LOG_INFO("QSA: captured QKV overlap at %s (%d indexer nodes)\n", node->name, qsa_join - qsa_main);
++                        }
++                    }
++                }
++#endif
++
+                 if (ggml_cuda_is_view_or_noop(node) || ggml_moe_cache_route::materialized(node)) {
+                     continue;
+                 }
+@@ -6211,7 +6347,43 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
++#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                const auto * route = ggml_cuda_get_route(node);
++                if (route) { finish_precopy(); }
++#endif
+                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                if (ok && route && use_cuda_graph && !should_launch_concurrent_events &&
++                        cuda_ctx->curr_stream_no == 0 && route->next && node->src[1] && node->src[2]) {
++                    // The allocator may reuse the activation as soon as this op
++                    // completes. Snapshot just its first row in the *next* cache
++                    // header. The gate is an immutable, device-resident weight.
++                    const auto & next = *route->next;
++                    ggml_tensor input = *node->src[1];
++                    input.data = static_cast<char *>(next.scratch) + 8192;
++                    CUDA_CHECK(cudaMemcpyAsync(input.data, node->src[1]->data, input.ne[0]*sizeof(float),
++                                               cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
++                    if (!moe_events) { moe_events = std::make_unique<ggml_cuda_concurrent_event>(1); }
++                    auto side = cuda_ctx->stream(cuda_ctx->device, 2);
++                    CUDA_CHECK(cudaEventRecord(moe_events->fork_event, cuda_ctx->stream()));
++                    CUDA_CHECK(cudaStreamWaitEvent(side, moe_events->fork_event));
++                    resident_moe::precopy(side, next.bundle, next.scratch, next.base, next.slots,
++                                          node->src[2], &input, route->precopy);
++                    CUDA_CHECK(cudaEventRecord(moe_events->join_events[0], side));
++                    moe_pending = true;
++                    static std::atomic<bool> reported{false};
++                    if (!reported.exchange(true)) {
++                        GGML_LOG_INFO("resident_moe: captured next-router pre-copy (limit %d)\n", route->precopy);
++                    }
++                }
++                if (ok && route && use_cuda_graph) {
++                    static std::atomic<uint32_t> reported{0};
++                    const uint32_t bit = 1u << (ggml_nelements(node) - 1);
++                    if (!(reported.load(std::memory_order_relaxed) & bit) && !(reported.fetch_or(bit) & bit)) {
++                        GGML_LOG_INFO("resident_moe: CUDA capture with %lld routed entries\n", (long long) ggml_nelements(node));
++                    }
++                }
++#endif
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                     if (node->op == GGML_OP_CUSTOM) { return false; }
+@@ -6227,6 +6399,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        finish_precopy();
++#endif
+         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
+             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+ 
+@@ -6381,7 +6556,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     ggml_cuda_set_device(cuda_ctx->device);
+     const auto scan_custom = [&] {
+         for (int i = 0; i < cgraph->n_nodes; ++i) {
+-            if (cgraph->nodes[i]->op == GGML_OP_CUSTOM) {
++            if (ggml_cuda_host_custom(cgraph->nodes[i])) {
+                 cuda_ctx->curr_stream_no = 0;
+                 cuda_ctx->stream_context().reset();
+                 return true;
+@@ -6452,6 +6627,22 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     }
+ 
+     const bool success = ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph);
++#ifdef USE_CUDA_GRAPH
++    if (!success && use_cuda_graph && cuda_graph_update_required) {
++        // Dropping a failed device route must not leave the context in
++        // capture mode or block backend destruction. Discard partial chunks.
++        cudaGraph_t cancelled = nullptr;
++        CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cancelled));
++        if (cancelled) { CUDA_CHECK(cudaGraphDestroy(cancelled)); }
++        for (auto exec : graph->instances) { CUDA_CHECK(cudaGraphExecDestroy(exec)); }
++        graph->instances.clear();
++        graph->warmup_complete = false;
++        std::lock_guard<std::mutex> lock(ggml_cuda_lock);
++        if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
++            ggml_cuda_lock_cv.notify_all();
++        }
++    }
++#endif
+     if (timing) { timing->end(timing_slot, cuda_ctx->stream()); }
+ 
+     return success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+@@ -6487,7 +6678,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+ 
+     bool has_host_provider = false;
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+-        if (cgraph->nodes[i]->op == GGML_OP_CUSTOM) {
++        if (ggml_cuda_host_custom(cgraph->nodes[i])) {
+             cuda_ctx->stream_context().reset();
+             has_host_provider = true;
+             break;
+@@ -7286,7 +7477,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+     switch (op->op) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+         case GGML_OP_CUSTOM:
+-            return ggml_cuda_host_op_supports(op);
++            return ggml_cuda_get_route(op) || ggml_cuda_host_op_supports(op);
+ #endif
+         case GGML_OP_UNARY:
+             switch (ggml_get_unary_op(op)) {
+@@ -8152,6 +8343,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_cuda_verify_block_api") == 0) {
+         return const_cast<ggml_backend_cuda_verify_block_api *>(&wildllama_cuda_verify::block_api);
+     }
++    if (strcmp(name, "ggml_moe_graph_v1") == 0) {
++        static const ggml_moe_graph_api api = {1, ggml_cuda_route_tag};
++        return const_cast<ggml_moe_graph_api *>(&api);
++    }
+     if (strcmp(name, "ggml_moe_resident_api_v1") == 0) {
+         return const_cast<ggml_moe_resident_api *>(&resident_moe::api);
+     }
+diff --git a/ggml/src/ggml-cuda/moe-precopy.cuh b/ggml/src/ggml-cuda/moe-precopy.cuh
+new file mode 100644
+index 0000000..9f971b1
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-precopy.cuh
+@@ -0,0 +1,133 @@
++#pragma once
++
++// Included inside resident_moe. These scores are hints for moving immutable
++// weights only. The real router still evaluates all rows of the next layer.
++template<class T>
++static __global__ void predict_router(const T * weight, const float * input, int width, float * logits) {
++    const int lane = threadIdx.x & 31;
++    const int expert = blockIdx.x * 4 + threadIdx.x / 32;
++    const T * row = weight + size_t(expert) * width;
++    float sum[4] = {};
++    for (int i = lane; i < width; i += 128) {
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int at = i + 32 * k;
++            if (at < width) { sum[k] = fmaf(float(row[at]), input[at], sum[k]); }
++        }
++    }
++    const float score = warp_reduce_sum<32>((sum[0] + sum[1]) + (sum[2] + sum[3]));
++    if (!lane) { logits[expert] = score; }
++}
++
++static __device__ __forceinline__ unsigned precopy_max(unsigned value) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    return __reduce_max_sync(0xffffffffu, value);
++#else
++    for (int d = 16; d; d >>= 1) { value = max(value, __shfl_xor_sync(0xffffffffu, value, d)); }
++    return value;
++#endif
++}
++
++static __global__ void predict_fills(const float * logits, lru_plan * state, int base, int slots, int limit) {
++    constexpr unsigned all = 0xffffffffu;
++    const int lane = threadIdx.x;
++    // Softmax preserves the ordering of logits. Keep all eight winners for
++    // victim protection, and skip predictions tied with the ninth score.
++    unsigned keys[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const float value = logits[8 * lane + j];
++        const unsigned bits = __float_as_uint(value == 0.0f ? 0.0f : value);
++        keys[j] = !isfinite(value) ? 0 : (bits >> 31 ? ~bits : bits ^ 0x80000000u);
++    }
++    int id = -1;
++    unsigned score = 0, cutoff = 0;
++    for (int rank = 0; rank < 9; ++rank) {
++        unsigned best = 0;
++        int index = 8 * lane;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            if (keys[j] > best) { best = keys[j]; index = 8 * lane + j; }
++        }
++        cutoff = precopy_max(best);
++        if (!cutoff || rank == 8) { break; }
++        const int owner = __ffs(__ballot_sync(all, best == cutoff)) - 1;
++        const int chosen = __shfl_sync(all, index, owner);
++        if (lane == rank) { id = chosen; score = cutoff; }
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            if (chosen == 8 * lane + j) { keys[j] = 0; }
++        }
++    }
++    const int hit = id >= 0 ? int(state->slot[id]) - 1 : -1;
++    unsigned todo = __ballot_sync(all, hit < 0 && score > cutoff);
++    const int count = min(limit, __popc(todo));
++    if (!lane) { state->copies.count = count; }
++    if (!count) { return; }
++
++    unsigned priority[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        unsigned pins = hit >= 0 && hit / 32 == j ? 1u << (hit & 31) : 0;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++        pins = __reduce_or_sync(all, pins);
++#else
++        for (int d = 16; d; d >>= 1) { pins |= __shfl_xor_sync(all, pins, d); }
++#endif
++        const int s = j * 32 + lane;
++        const unsigned age = state->age[s];
++        priority[j] = s >= slots || (pins & (1u << lane)) ? 0 :
++            ((age ? age : 0x00ffffffu) << 7) | (127 - s);
++    }
++    // Each winner may overwrite age and slot data read by another lane.
++    __syncwarp();
++    // At least eight slots and at most eight distinct predictions guarantee
++    // a victim outside the hits for every chosen miss. Age only real steps.
++    for (int i = 0; i < count; ++i, todo &= todo - 1) {
++        const unsigned key = precopy_max(max(max(priority[0], priority[1]), max(priority[2], priority[3])));
++        const int s = 127 - int(key & 127);
++        if (lane == __ffs(todo) - 1) {
++            const int old = state->copies.tag[s] - 1;
++            if (old >= 0) { state->slot[old] = 0; }
++            state->slot[id] = static_cast<unsigned char>(s + 1);
++            state->copies.tag[s] = id + 1;
++            state->age[s] = 1;
++            state->copies.fill[i] = {id, base + s};
++        }
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            if (priority[j] == key) { priority[j] = 0; }
++        }
++    }
++}
++
++static void precopy(cudaStream_t stream, const ggml_moe_bundle & g, void * scratch, int base, int slots,
++                    const ggml_tensor * router, const ggml_tensor * input, int limit) {
++    if (!scratch || g.projections < 1 || g.projections > 3 || g.p[0].stride < 8192 || g.experts != 256 ||
++            slots < 8 || slots > 128 || limit < 1 || limit > 3 || !router || !router->data || !input ||
++            !input->data || !ggml_is_contiguous(router) || !ggml_is_contiguous(input) ||
++            input->type != GGML_TYPE_F32 || input->ne[0] != router->ne[0] || input->ne[0] < 1 ||
++            input->ne[0] > 65536 || ggml_nrows(input) < 1 || router->ne[1] != 256 || ggml_nrows(router) != 256) {
++        return;
++    }
++    auto * state = static_cast<lru_plan *>(scratch);
++    auto * logits = reinterpret_cast<float *>(static_cast<char *>(scratch) + 4096);
++    const auto * x = static_cast<const float *>(input->data);
++    const int width = int(input->ne[0]);
++    switch (router->type) {
++        case GGML_TYPE_F32:
++            predict_router<<<64, 128, 0, stream>>>(static_cast<const float *>(router->data), x, width, logits);
++            break;
++        case GGML_TYPE_F16:
++            predict_router<<<64, 128, 0, stream>>>(static_cast<const half *>(router->data), x, width, logits);
++            break;
++        case GGML_TYPE_BF16:
++            predict_router<<<64, 128, 0, stream>>>(static_cast<const nv_bfloat16 *>(router->data), x, width, logits);
++            break;
++        default:
++            return;
++    }
++    predict_fills<<<1, 32, 0, stream>>>(logits, state, base, slots, limit);
++    gather<128, 4><<<16, 128, 0, stream>>>(g, &state->copies);
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/moe-resident.cuh b/ggml/src/ggml-cuda/moe-resident.cuh
+index 87aeb6e..3f2a167 100644
+--- a/ggml/src/ggml-cuda/moe-resident.cuh
++++ b/ggml/src/ggml-cuda/moe-resident.cuh
+@@ -116,6 +116,88 @@ static __global__ void resolve(const int * ids, int * output, plan * state, int
+     }
+ }
+ 
++// Dedicated to the layer, in the same reserved row as the circular planner.
++// A zeroed row starts empty. Slot IDs are encoded as index + 1, up to 128.
++struct lru_plan {
++    plan copies;
++    unsigned char slot[512];
++    unsigned age[128];
++};
++static_assert(sizeof(lru_plan) <= 4096, "resident LRU exceeds reserved row");
++
++// All rows of a verification step share the hit mask. Only the first lane
++// requesting each missing expert issues a copy. Victims are selected jointly
++// by the warp, preferring empty slots, then the oldest age and lowest index.
++static __global__ void resolve_lru(const int * ids, int * output, lru_plan * state, int n,
++                                   int base, int capacity, int experts) {
++    constexpr unsigned all = 0xffffffffu;
++    constexpr unsigned vacant = 0x00ffffffu;
++    const int lane = threadIdx.x;
++    const int id = lane < n ? ids[lane] : -1;
++    if (__any_sync(all, lane < n && (id < 0 || id >= experts))) {
++        asm volatile("trap;");
++        return;
++    }
++    int slot = lane < n ? int(state->slot[id]) - 1 : -1;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    const int leader = __ffs(__match_any_sync(all, id)) - 1;
++#else
++    int leader = lane;
++    for (int j = 0; j < n; ++j) {
++        if (__shfl_sync(all, id, j) == id) { leader = min(leader, j); }
++    }
++#endif
++    const bool fill = lane < n && slot < 0 && lane == leader;
++    const unsigned pending = __ballot_sync(all, fill);
++    if (lane == 0) { state->copies.count = __popc(pending); }
++
++    unsigned keys[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int s = i * 32 + lane;
++        unsigned hits = slot >= 0 && slot / 32 == i ? 1u << (slot & 31) : 0;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++        hits = __reduce_or_sync(all, hits);
++#else
++        for (int d = 16; d; d >>= 1) { hits |= __shfl_xor_sync(all, hits, d); }
++#endif
++        const unsigned age = state->age[s];
++        keys[i] = s >= capacity || (hits & (1u << lane)) ? 0 :
++            ((age ? age : vacant) << 7) | (127 - s);
++    }
++    for (unsigned todo = pending; todo; todo &= todo - 1) {
++        unsigned winner = max(max(keys[0], keys[1]), max(keys[2], keys[3]));
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++        winner = __reduce_max_sync(all, winner);
++#else
++        for (int d = 16; d; d >>= 1) { winner = max(winner, __shfl_xor_sync(all, winner, d)); }
++#endif
++        if (leader == __ffs(todo) - 1) { slot = 127 - int(winner & 127); }
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            if (keys[i] == winner) { keys[i] = 0; }
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int s = i * 32 + lane;
++        // A zero key means this slot is used now. Saturate instead of
++        // wrapping ancient entries into recently used ones on a long run.
++        const unsigned age = keys[i] >> 7;
++        if (s < capacity) { state->age[s] = age == vacant ? 0 : min(age + 1, vacant - 1); }
++    }
++    __syncwarp();
++    if (fill) {
++        const int old = state->copies.tag[slot] - 1;
++        if (old >= 0) { state->slot[old] = 0; }
++        state->slot[id] = static_cast<unsigned char>(slot + 1);
++        state->copies.tag[slot] = id + 1;
++        const int index = __popc(pending & ((1u << lane) - 1));
++        state->copies.fill[index] = {id, base + slot};
++    }
++    if (lane < n) { output[lane] = base + slot; }
++}
++
+ // One grid for gate/up/down. Persistent mode keeps a bounded set of CTAs
+ // taking successive tiles until this route is complete. No spin-wait or
+ // cross-stream polling, so cancellation is bounded by the current dispatch.
+@@ -158,10 +240,15 @@ static bool route(ggml_backend_t b, const ggml_moe_bundle & g, const ggml_tensor
+     ggml_cuda_set_device(ctx->device);
+     const auto stream = ctx->stream();
+     auto * state = static_cast<plan *>(scratch);
+-    resolve<<<1, 32, 0, stream>>>(static_cast<const int *>(ids->data), static_cast<int *>(out->data),
+-                                  state, int(n), base, slots, g.experts);
++    if (mode == 4 && g.experts > 0 && g.experts <= 512 && g.p[0].stride >= 4096) {
++        resolve_lru<<<1, 32, 0, stream>>>(static_cast<const int *>(ids->data), static_cast<int *>(out->data),
++                                         static_cast<lru_plan *>(scratch), int(n), base, slots, g.experts);
++    } else {
++        resolve<<<1, 32, 0, stream>>>(static_cast<const int *>(ids->data), static_cast<int *>(out->data),
++                                      state, int(n), base, slots, g.experts);
++    }
+     const auto & props = ggml_cuda_info().devices[ctx->device];
+-    if (mode == 3 && props.cc >= 1200 && props.cc < 1300) {
++    if (mode >= 3 && props.cc >= 1200 && props.cc < 1300) {
+         gather<128, 4><<<props.nsm * 3, 128, 0, stream>>>(g, state);
+     } else if (mode >= 2) {
+         gather<256, 1><<<props.nsm * 2, 256, 0, stream>>>(g, state);
+@@ -199,5 +286,9 @@ static void exchange(ggml_backend_t b, const ggml_moe_bundle & g, const ggml_moe
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++#ifdef USE_CUDA_GRAPH
++#include "moe-precopy.cuh"
++#endif
++
+ static const ggml_moe_resident_api api = {1, map, unmap, upload, exchange, route};
+ } // namespace resident_moe
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 28c6afc..a41e619 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2860,7 +2860,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     ggml_build_forward_expand(gf, weights);
+ 
+     // the experts of host-resident layers may be read from the MoE cache
+-    ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
++    ggml_tensor * slots = build_moe_cache_slots(cur, selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
+     if (slots && independent_ffn && !moe_cache->direct_layer(il)) {
+         ggml_build_forward_expand(gf, independent_ffn);
+     }
+@@ -3090,6 +3090,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ }
+ 
+ ggml_tensor * llm_graph_context::build_moe_cache_slots(
++         ggml_tensor * input,
+          ggml_tensor * selected_experts,
+          ggml_tensor * up_exps,
+          ggml_tensor * gate_exps,
+@@ -3124,6 +3125,15 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
+     }
+     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+ 
++    // A device route is a real graph dependency on every MTP row. Do not
++    // introduce a host weight copy or split the graph for these layers.
++    if (auto * device = moe_cache->device_slots(ctx0, il, ids, input)) {
++        ggml_backend_sched_set_tensor_backend(sched, device, moe_cache->backend(il));
++        cb(device, "ffn_moe_device_slots", il);
++        ggml_build_forward_expand(gf, device);
++        return ggml_reshape_2d(ctx0, device, selected_experts->ne[0], selected_experts->ne[1]);
++    }
++
+     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
+     // the callback reads the selected experts, uploads the missing ones and updates the slot map
+     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index b483dfc..fe71115 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1300,6 +1300,7 @@ struct llm_graph_context {
+ 
+     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
+     ggml_tensor * build_moe_cache_slots(
++             ggml_tensor * input,
+              ggml_tensor * selected_experts,
+              ggml_tensor * up_exps,
+              ggml_tensor * gate_exps,
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index f0465a2..c80ca5f 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -1697,6 +1697,21 @@ void llama_model_ram_cache::bind(ggml_tensor * t, uint16_t file, size_t offset)
+ }
+ bool llama_model_ram_cache::contains(const ggml_tensor * t) const { return pimpl->find(t) != nullptr; }
+ bool llama_model_ram_cache::fully_resident() const { return pimpl->fully_resident; }
++
++bool llama_model_ram_cache::can_register(size_t bytes) const {
++    if (!fully_resident() || !bytes) { return false; }
++#ifdef _WIN32
++    // Registration borrows locked weights. Leave headroom for a driver that
++    // charges the entire range against available commit while mapping it.
++    MEMORYSTATUSEX m = {};
++    m.dwLength = sizeof(m);
++    if (!GlobalMemoryStatusEx(&m)) { return false; }
++    const auto free = std::min(m.ullAvailPhys, m.ullAvailPageFile);
++    return free >= bytes && free - bytes >= llama_model_ram_headroom::reserve;
++#else
++    return true;
++#endif
++}
+ bool llama_model_ram_cache::needs_prepare(const ggml_tensor * node) const {
+     // SELECT branches retain inactive nodes and their inputs may alias live intermediates.
+     if (ggml_is_empty(node) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) { return false; }
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+index ef8637c..7f29b3a 100644
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -55,6 +55,7 @@ public:
+     void bind(ggml_tensor * tensor, uint16_t file, size_t offset);
+     bool contains(const ggml_tensor * tensor) const;
+     bool fully_resident() const;
++    bool can_register(size_t bytes) const;
+     bool needs_prepare(const ggml_tensor * node) const;
+     bool prepare(ggml_tensor * node);
+     // Hold acquire() across the evaluation, including both of these calls.
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 2b0202d..7422482 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -416,6 +416,8 @@ struct llama_moe_cache::impl {
+     struct registered_layer {
+         const ggml_moe_resident_api * api = nullptr;
+         ggml_moe_bundle bundle{};
++        const ggml_moe_graph_api * graph_api = nullptr;
++        ggml_moe_device_route graph{};
+         int mode = 0, base = 0, count = 0;
+         bool batch = false;
+         int reported = -1;
+@@ -807,9 +809,21 @@ struct llama_moe_cache::impl {
+         const bool bounded_prefill = prefill && std::strcmp(prefill, "bounded") == 0;
+         const bool try_prefill = (!prefill || !*prefill || std::strcmp(prefill, "1") == 0 || bounded_prefill) &&
+             model.has_managed_host_weights();
+-        // Keep registrations bounded even on very large host-resident models.
+-        // Each projection must be a whole, immutable, permanently locked range.
+-        size_t register_left = size_t(512) << 20;
++        // Map existing, immutable, fully locked ranges only. A failed mapping
++        // stays on the ordinary shared bank. Never increase the VRAM budget.
++        const auto bounded = [](const char * key, int def, int limit) {
++            const char * value = std::getenv(key);
++            if (!value || !*value) { return def; }
++            char * end = nullptr;
++            const long n = std::strtol(value, &end, 10);
++            return *end || n < 0 || n > limit ? def : int(n);
++        };
++        const int map_mib = bounded("WILDLLAMA_MOE_PAGED_MIB", 512, 16384);
++        const bool multi = map_mib > 512;
++        const bool lru = bounded("WILDLLAMA_MOE_DEVICE_LRU", 0, 1);
++        const bool capture = bounded("WILDLLAMA_MOE_CAPTURE", 0, 1);
++        const int ahead = bounded("WILDLLAMA_MOE_PRECOPY", 0, 3);
++        size_t register_left = size_t(map_mib) << 20;
+         const auto * transport = std::getenv("WILDLLAMA_MOE_TRANSPORT");
+         for (group & g : groups) {
+             const device & d = devices[g.id];
+@@ -868,13 +882,22 @@ struct llama_moe_cache::impl {
+                     model.ram_cache->fully_resident() && model.arch == LLM_ARCH_QWEN4EXP &&
+                     !model.gpu_exclusive() && !model.gpu_diagnostics() && model.n_devices() == 1 &&
+                     repeated.empty() && dynamic == g.n_slots && dynamic < group_slots && d.batch_uploads) {
+-                const int mode = !strcmp(transport, "route") ? 1 : !strcmp(transport, "persistent") ? 2 :
+-                                 !strcmp(transport, "blackwell") ? 3 : 0;
++                const bool blackwell = !strcmp(transport, "blackwell");
+                 const bool batch = !strcmp(transport, "batch");
+                 const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
+                 const auto * api = static_cast<const ggml_moe_resident_api *>(
+                     ggml_backend_reg_get_proc_address(reg, "ggml_moe_resident_api_v1"));
+-                const int slots = std::min({128, n_expert / 2, std::max(32, dynamic / int(g.layers.size()))});
++                const auto * graph_api = blackwell && (capture || lru) && api && api->version == 1 ?
++                    static_cast<const ggml_moe_graph_api *>(ggml_backend_reg_get_proc_address(reg, "ggml_moe_graph_v1")) : nullptr;
++                const bool extended = graph_api && graph_api->version == 1 && graph_api->tag;
++                const int mode = !strcmp(transport, "route") ? 1 : !strcmp(transport, "persistent") ? 2 :
++                                 blackwell ? (lru && extended ? 4 : 3) : 0;
++                // Keep a shared region for prefill, tracing and larger verification
++                // widths, even when every layer gets a dedicated decode region.
++                const int reserve = std::min(n_expert, 32*n_expert_used);
++                const int per_layer = multi && mode >= 3 ? (dynamic - reserve) / int(g.layers.size()) - 1 :
++                                                          dynamic / int(g.layers.size());
++                const int slots = std::min({128, n_expert / 2, std::max(32, per_layer)});
+                 for (int il : g.layers) {
+                     if (!api || api->version != 1 || (!mode && !batch && strcmp(transport, "direct"))) { break; }
+                     if (mode && (slots < n_expert_used || dynamic - slots - 1 < std::min(n_expert, 32*n_expert_used))) { break; }
+@@ -884,6 +907,10 @@ struct llama_moe_cache::impl {
+                     item->api = api;
+                     item->batch = batch;
+                     item->mode = mode;
++                    if (capture && extended &&
++                            !llama_expert_trace::enabled() && !llama_moe_wait_trace::enabled()) {
++                        item->graph_api = graph_api;
++                    }
+                     item->bundle.experts = n_expert;
+                     size_t left = register_left;
+                     for (auto * w : weights) {
+@@ -892,6 +919,7 @@ struct llama_moe_cache::impl {
+                         if (!model.ram_cache->contains(w) || !w->data || w->view_src || !ggml_is_contiguous(w) ||
+                             w->ne[2] != n_expert || w->nb[2] < 1024 || w->nb[2] % 16 || uintptr_t(w->data) % 16 ||
+                             bytes > left || bytes != w->nb[2]*n_expert ||
++                            (multi && !model.ram_cache->can_register(bytes)) ||
+                             !api->map(d.backend, w->data, bytes, &mapped)) { break; }
+                         left -= bytes;
+                         item->bundle.p[item->bundle.projections++] = {w->data, mapped, nullptr, w->nb[2]};
+@@ -906,7 +934,7 @@ struct llama_moe_cache::impl {
+                         item->count = slots;
+                     }
+                     layers[il].transfer = std::move(item);
+-                    if (mode) { break; }
++                    if (mode && (!multi || mode < 3)) { break; }
+                 }
+             }
+             g.prompt_cache_probation = g.prompt_cache_probation && dynamic / 2 >= n_expert;
+@@ -1058,6 +1086,40 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
++        // Bind only after allocation, never during graph execution or replay.
++        int mapped_layers = 0, graph_layers = 0, lru_layers = 0, precopy_pairs = 0;
++        for (int il = int(layers.size()) - 1; il >= 0; --il) {
++            auto * item = layers[il].transfer.get();
++            if (!item || !item->mode) { continue; }
++            ++mapped_layers;
++            lru_layers += item->mode == 4;
++            graph_layers += item->graph_api != nullptr;
++            if (!item->graph_api) { continue; }
++            auto & g = groups[layers[il].ig];
++            item->bind(g);
++            auto & graph = item->graph;
++            graph.backend = devices[g.id].backend;
++            graph.bundle = item->bundle;
++            graph.scratch = static_cast<char *>(g.banks[0]->data) + (item->base + item->count)*g.banks[0]->nb[2];
++            graph.base = item->base;
++            graph.slots = item->count;
++            graph.mode = item->mode;
++            if (ahead && n_expert_used == 8 && size_t(il+1) < layers.size()) {
++                auto * next = layers[il+1].transfer.get();
++                if (next && next->graph.backend == graph.backend && next->graph.mode == 4 &&
++                        next->graph.bundle.experts == 256 && next->graph.bundle.p[0].stride >= 8192) {
++                    graph.next = &next->graph;
++                    graph.precopy = ahead;
++                    ++precopy_pairs;
++                }
++            }
++        }
++        if (mapped_layers && (multi || capture || lru)) {
++            LLAMA_LOG_INFO("resident_moe: layers=%d registered=%.2f MiB lru=%d capture=%d precopy=%d graph_layers=%d pairs=%d\n",
++                mapped_layers, map_mib - register_left / 1048576.0, int(lru_layers > 0), int(graph_layers > 0),
++                precopy_pairs ? ahead : 0, graph_layers, precopy_pairs);
++        }
++
+         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
+         for (device & d : devices) {
+             if (d.buf) {
+@@ -1875,6 +1937,30 @@ bool llama_moe_cache::direct_layer(int32_t il) const {
+     return il >= 0 && size_t(il) < pimpl->layers.size() && pimpl->layers[il].fixed_offset >= 0;
+ }
+ 
++ggml_tensor * llama_moe_cache::device_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids, ggml_tensor * input) const {
++    auto * item = pimpl->layers[il].transfer.get();
++    if (!item || !item->graph_api || !item->graph.backend || ids->type != GGML_TYPE_I32 ||
++            !ggml_is_contiguous(ids) || ggml_nelements(ids) < 1 ||
++            ggml_nelements(ids) > std::min(item->count, 32)) { return nullptr; }
++    ggml_tensor * args[3] = { ids, nullptr, nullptr };
++    int count = 1;
++    if (item->graph.next && input && input->type == GGML_TYPE_F32 && ggml_is_contiguous(input)) {
++        auto * gate = pimpl->model.layers[il+1].ffn_gate_inp;
++        const auto & dev = pimpl->devices[pimpl->groups[pimpl->layers[il].ig].id];
++        if (gate && gate->buffer && ggml_backend_buffer_get_type(gate->buffer) == dev.buft &&
++                ggml_is_contiguous(gate) && gate->ne[0] == input->ne[0] && gate->ne[1] == 256 &&
++                (gate->type == GGML_TYPE_F32 || gate->type == GGML_TYPE_F16 || gate->type == GGML_TYPE_BF16) &&
++                ggml_row_size(input->type, input->ne[0]) <= item->graph.next->bundle.p[0].stride - 8192) {
++            args[count++] = input;
++            args[count++] = gate;
++        }
++    }
++    auto * result = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, ggml_nelements(ids), 1, 1, args, count,
++                                   item->graph_api->tag, 1, &item->graph);
++    if (!ggml_backend_supports_op(item->graph.backend, result)) { return nullptr; }
++    return result;
++}
++
+ bool llama_moe_cache::packs_slots(int32_t il, const ggml_tensor * ids) const {
+     const auto & layer = pimpl->layers[il];
+     const auto & device = pimpl->devices[pimpl->groups[layer.ig].id];
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index d8b4cfd..7f734c6 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -34,6 +34,7 @@ public:
+     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
+     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, uint32_t n_ubatch) const;
+     bool direct_layer(int32_t il) const;
++    ggml_tensor * device_slots(ggml_context * ctx, int32_t il, ggml_tensor * ids, ggml_tensor * input) const;
+     bool packs_slots(int32_t il, const ggml_tensor * ids) const;
+ 
+     // the experts of w in the cache, nullptr if w is not cached
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 8e92ea9..38868b0 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1123,7 +1123,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
+     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+ 
+-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
++    static const bool qsa_parallel = [] {
++        const char * opt = std::getenv("WILDLLAMA_QSA_OVERLAP");
++        return opt && std::strcmp(opt, "1") == 0;
++    }();
++    const bool overlap = qsa_parallel && qsa && cparams.fused_top_k_mask && n_tokens <= 5 &&
++            inp_kpool->pool_cells->ne[0] > hparams.indexer_top_k / inp_kpool->kpool &&
++            model.n_devices() == 1 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && model.dev_layer(il) &&
++            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(model.dev_layer(il))), "CUDA") == 0;
++    auto select = [&] {
++        return build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il);
++    };
++    ggml_tensor * sel = qsa && !overlap ? select() : nullptr;
+ 
+     // Qwen3Next uses a single Q projection that outputs query + gate
+     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
+@@ -1143,6 +1154,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
+     cb(Vcur, "Vcur", il);
+ 
++    if (overlap) {
++        // Keep the three raw projections live across the indexer so ggml cannot reuse
++        // their buffers as indexer scratch. The CUDA backend revalidates the final
++        // split after allocation; a serial execution of this order is also correct.
++        if (Qcur_full->op == GGML_OP_MUL_MAT && Kcur->op == GGML_OP_MUL_MAT && Vcur->op == GGML_OP_MUL_MAT) {
++            ggml_build_forward_expand(gf, Qcur_full);
++            ggml_build_forward_expand(gf, Kcur);
++            ggml_build_forward_expand(gf, Vcur);
++        }
++        sel = select();
++        ggml_build_forward_expand(gf, sel);
++    }
++
+     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+     cb(Kcur, "Kcur_normed", il);

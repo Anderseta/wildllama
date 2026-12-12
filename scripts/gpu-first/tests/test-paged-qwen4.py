@@ -1,0 +1,239 @@
+"""Run the same small random Qwen4 MoE on the shared, paged and graph CUDA paths.
+
+python -B test-paged-qwen4.py --native-source <patched llama.cpp> --output <scratch> \
+    --server <llama-server> --backend <ggml-cuda.dll or libggml-cuda.so>
+
+Requires NumPy and the pinned gguf-py. No existing weights or services are used.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+
+def fixture(path, source):
+    # Four 256-expert layers, eight active experts. Tiny dense projections keep
+    # the test small while exercising the production router width and strides.
+    sys.path.insert(0, str(source / "gguf-py"))
+    import gguf
+    import numpy as np
+
+    writer = gguf.GGUFWriter(path, "qwen4exp")
+    writer.add_name("synthetic-paged-qwen4")
+    writer.add_tokenizer_model("gpt2")
+    writer.add_tokenizer_pre("qwen4")
+    printable = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+    extra = iter(range(256, 512))
+    vocab = [chr(i if i in printable else next(extra)) for i in range(256)]
+    writer.add_token_list(vocab + ["aa", "<|endoftext|>"])
+    writer.add_token_merges(["a a"])
+    writer.add_eos_token_id(257)
+    for key, val in {
+        "block_count": 4, "context_length": 256, "embedding_length": 256,
+        "attention.head_count": 16, "attention.head_count_kv": 2,
+        "attention.key_length": 32, "attention.value_length": 32,
+        "expert_count": 256, "expert_used_count": 8,
+        "expert_feed_forward_length": 64, "expert_shared_feed_forward_length": 64,
+        "ssm.conv_kernel": 4, "ssm.state_size": 16, "ssm.group_count": 16,
+        "ssm.time_step_rank": 32, "ssm.inner_size": 512, "full_attention_interval": 4,
+        "rope.dimension_count": 8, "hyper_connection.count": 4, "hyper_connection.low_rank": 32,
+        "attention.indexer.head_count": 4, "attention.indexer.key_length": 16,
+        "attention.indexer.top_k": 8, "ple.ngram_size": 3, "ple.heads_per_ngram": 8,
+        "ple.conv_kernel": 4, "ple.eos_token_id": 257, "ple.image_token_id": 256,
+        "embedding_length_per_layer_input": 16,
+    }.items():
+        writer.add_uint32("qwen4exp." + key, val)
+    writer.add_float32("qwen4exp.rope.freq_base", 1e7)
+    writer.add_float32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6)
+    types = gguf.GGUFValueType
+    for key, typ, values in (
+        ("rope.dimension_sections", types.UINT32, [2, 1, 1, 0]),
+        ("attention.recurrent_layers", types.BOOL, [True, True, True, False]),
+        ("attention.compress_ratios", types.UINT32, [0, 0, 0, 4]),
+        ("ple.layers", types.UINT32, [1]),
+        ("ple.layer_multipliers", types.UINT64, [23703573157769, 20109073645365, 8052911324071]),
+        ("ple.head_offsets", types.UINT64, [i * 97 for i in range(16)]),
+        ("ple.head_vocab_sizes", types.UINT64, [97] * 16),
+    ):
+        writer.add_key_value("qwen4exp." + key, values, types.ARRAY, sub_type=typ)
+
+    rng = np.random.default_rng(20261211)
+
+    def tensor(name, *shape):
+        values = rng.standard_normal(shape, dtype=np.float32) * np.float32(0.025)
+        if "norm" in name:
+            values += 1
+        if name.endswith(".ssm_a"):
+            values = -abs(values)
+        if "_exps." in name or name.endswith(("attn_q.weight", "attn_k.weight", "attn_v.weight")):
+            q = gguf.GGMLQuantizationType.Q8_0
+            writer.add_tensor(name, gguf.quants.quantize(values, q), raw_dtype=q)
+        else:
+            writer.add_tensor(name, values)
+
+    tensor("output.weight", 258, 256)
+    tensor("token_embd.weight", 258, 256)
+    tensor("output_hc_down.weight", 32, 1024)
+    tensor("output_hc_norm.weight", 1024)
+    tensor("output_hc_up.weight", 1024, 32)
+    tensor("per_layer_token_embd.weight", 1552, 16)
+    for i in range(4):
+        prefix = f"blk.{i}."
+        for op in ("gate", "up", "down"):
+            dims = (256, 64) if op == "down" else (64, 256)
+            tensor(prefix + f"ffn_{op}_exps.weight", 256, *dims)
+            tensor(prefix + f"ffn_{op}_shexp.weight", *dims)
+        tensor(prefix + "ffn_gate_inp.weight", 256, 256)
+        tensor(prefix + "ffn_gate_inp_shexp.weight", 256)
+        for block in ("attn", "ffn"):
+            hc = prefix + f"hc_{block}_"
+            tensor(hc + "down_inject.weight", 36, 1024)
+            tensor(hc + "norm.weight", 1024)
+            tensor(hc + "up.weight", 1024, 32)
+        if i == 1:
+            tensor(prefix + "ple_conv1d.weight", 1024, 4)
+            tensor(prefix + "ple_key.weight", 1024, 256)
+            tensor(prefix + "ple_value.weight", 256, 256)
+            for part in ("conv", "query", "key"):
+                tensor(prefix + f"ple_norm_{part}.weight", 1024)
+        if i < 3:
+            tensor(prefix + "attn_qkv_gate.weight", 1536, 256)
+            tensor(prefix + "ssm_a", 32)
+            tensor(prefix + "ssm_beta_alpha.weight", 64, 256)
+            tensor(prefix + "ssm_conv1d.weight", 1024, 4)
+            tensor(prefix + "ssm_dt.bias", 32)
+            tensor(prefix + "ssm_norm.weight", 16)
+            tensor(prefix + "ssm_out.weight", 256, 512)
+        else:
+            for part, width in (("q", 1024), ("k", 64), ("v", 64)):
+                tensor(prefix + f"attn_{part}.weight", width, 256)
+            tensor(prefix + "attn_output.weight", 256, 512)
+            for part, width in (("q", 64), ("k", 16)):
+                tensor(prefix + f"attn_{part}_norm.weight", 32)
+                tensor(prefix + f"indexer.{part}_norm.weight", 16)
+                tensor(prefix + f"indexer.{part}_proj.weight", width, 256)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def run(args, model, name, mapping, lru, graph, ahead, budget=26):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("OLLAMA_", "LLAMA_", "WILDLLAMA_", "GGML_"))}
+    env.update(GGML_BACKEND_PATH=str(args.backend), CUDA_VISIBLE_DEVICES="0",
+               PATH=str(args.backend.parent) + os.pathsep + env["PATH"],
+               TMP=str(model.parent), TEMP=str(model.parent), TMPDIR=str(model.parent),
+               CUDA_CACHE_PATH=str(model.parent), WILDLLAMA_MOE_FILE_EXPERTS="resident",
+               WILDLLAMA_MOE_TRANSPORT="blackwell", WILDLLAMA_MOE_PAGED_MIB=str(mapping),
+               WILDLLAMA_MOE_DEVICE_LRU=str(lru), WILDLLAMA_MOE_CAPTURE=str(graph),
+               WILDLLAMA_MOE_PRECOPY=str(ahead), WILDLLAMA_QSA_OVERLAP=str(ahead))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    command = [str(args.server), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
+               "--offline", "--no-webui", "--no-warmup", "--fit", "off", "-ngl", "99",
+               "-np", "1", "-c", "256", "-b", "64", "-ub", "64", "-lv", "4",
+               "--n-cpu-moe", "4", "--moe-ram-limit-mib", "128", "--moe-cache-mib", str(budget)]
+    base = f"http://127.0.0.1:{port}"
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    path = args.output / (name + ".log")
+    results = []
+    with path.open("wb") as log:
+        process = subprocess.Popen(command, env=env, cwd=model.parent, stdout=log,
+                                   stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise RuntimeError(f"Server exited during startup. See {path}")
+                try:
+                    with client.open(base + "/health", timeout=1) as response:
+                        if json.load(response).get("status") == "ok":
+                            break
+                except OSError:
+                    pass
+                time.sleep(.1)
+            else:
+                raise TimeoutError(f"Server did not start. See {path}")
+            # Three/four rows exercise MTP-shaped dispatch. Five cross the 32-entry
+            # route limit. Long prefill followed by repeated decode stresses eviction.
+            for length in (3, 4, 5, 64, 3):
+                body = dict(prompt=[33 + i % 80 for i in range(length)], temperature=0,
+                            seed=17, ignore_eos=True, n_predict=24, return_tokens=True, cache_prompt=False)
+                request = urllib.request.Request(base + "/completion", json.dumps(body).encode(),
+                                                 {"Content-Type": "application/json"})
+                with client.open(request, timeout=60) as response:
+                    reply = json.load(response)
+                times = reply["timings"]
+                if len(reply["tokens"]) != 24 or times["prompt_n"] != length or times["cache_n"]:
+                    raise RuntimeError(f"Invalid fixture workload for {name}: {times}")
+                results.append(dict(tokens=reply["tokens"], prefill_ms=times["prompt_ms"],
+                                    decode_ms=times["predicted_ms"]))
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+    logs = path.read_text(errors="replace")
+    bank = re.search(r"CUDA0 MoE cache size =\s*([\d.]+) MiB", logs)
+    if not bank or not 0 < float(bank[1]) <= budget or "moe_ram: locked all" not in logs:
+        raise RuntimeError(f"Missing resident weights or exceeded GPU bank budget. See {path}")
+    # 17 MiB fits 340 slots plus the guard. After the 256-slot reserve only two
+    # layers can keep 32 private slots and their metadata rows.
+    mapped = 2 if budget == 17 else 4
+    if mapping and not re.search(fr"resident_moe: layers={mapped} .*lru={lru} capture={graph} precopy={ahead}", logs):
+        raise RuntimeError(f"Expected {mapped} mapped layers. See {path}")
+    # Graph nodes bypass the route callback entirely. Fail if capture silently
+    # falls back to per-layer callbacks on the one-token decode path.
+    layers = set(re.findall(r"resident_transport: layer=(\d+) .*device_route=4 ", logs))
+    expected = {str(i) for i in range(mapped)} if lru and not graph else set()
+    if layers != expected:
+        raise RuntimeError(f"Unexpected CUDA route callbacks: {layers}. See {path}")
+    if graph and "resident_moe: CUDA capture" not in logs:
+        raise RuntimeError(f"CUDA graph did not capture any routes. See {path}")
+    if ahead and ("captured next-router pre-copy" not in logs or "QSA: captured QKV overlap" not in logs):
+        raise RuntimeError(f"Missing next-router or QSA overlap. See {path}")
+    return dict(bank_mib=float(bank[1]), requests=results,
+                captured="resident_moe: CUDA capture" in logs,
+                precopy="captured next-router pre-copy" in logs,
+                qsa="QSA: captured QKV overlap" in logs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("native-source", "output", "server", "backend"):
+        parser.add_argument("--" + option, type=lambda s: Path(s).resolve(), required=True)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.output) as scratch:
+        model = Path(scratch) / "fixture.gguf"
+        fixture(model, args.native_source)
+        report = {}
+        for variant in (("shared", 0, 0, 0, 0), ("partial", 16384, 1, 0, 0, 17), ("lru", 16384, 1, 0, 0),
+                        ("capture", 16384, 1, 1, 0), ("lookahead", 16384, 1, 1, 1)):
+            name = variant[0]
+            report[name] = run(args, model, *variant)
+            (args.output / "paged-qwen4.json").write_text(json.dumps(report, indent=2))
+            if name != "partial" and report[name]["bank_mib"] != report["shared"]["bank_mib"]:
+                raise RuntimeError(f"{name} changed the GPU expert bank size")
+            for index, row in enumerate(report[name]["requests"]):
+                if row["tokens"] != report["shared"]["requests"][index]["tokens"]:
+                    raise RuntimeError(f"{name} token mismatch at request {index}")
+            executed = [k for k in ("captured", "precopy", "qsa") if report[name][k]]
+            print(f"{name}: exact tokens, {report[name]['bank_mib']} MiB expert bank, {executed}")
+
+
+if __name__ == "__main__":
+    main()
