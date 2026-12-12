@@ -1,0 +1,448 @@
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index ca77f13..e112dd9 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -5,7 +5,7 @@
+ 
+ #define CUDA_Q8_0_NE_ALIGN 2048
+ 
+-template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
++template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t, bool byte_strides = false>
+ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ y,
+         const int64_t ne00, const int64_t ne01,
+         const int64_t ne0203, const uint3 ne02,
+@@ -24,14 +24,15 @@ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __
+ 
+             const int64_t ibx0 = i03*s03 + i02*s02 + i01*s01;
+ 
+-            const int64_t ib = ibx0 + i00/qk; // block index
++            const int64_t ib = (byte_strides ? 0 : ibx0) + i00/qk;
+             const int64_t iqs = (i00%qk)/qr; // quant index
+             const int64_t iybs = i00 - i00%qk; // y block start index
+             const int64_t y_offset = qr == 1 ? 1 : qk/2;
+ 
+             // dequantize
+             float2 v;
+-            dequantize_kernel(vx, ib, iqs, v);
++            const void * row = byte_strides ? static_cast<const char *>(vx) + ibx0 : vx;
++            dequantize_kernel(row, ib, iqs, v);
+ 
+             const int64_t iy0 = (i0203*ne01 + i01)*ne00 + iybs + iqs;
+             y[iy0 + 0]        = ggml_cuda_cast<dst_t>(v.x);
+@@ -794,3 +795,105 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
+             return nullptr;
+     }
+ }
++
++// KV views may have a byte pitch that is not a whole number of packed
++// blocks. Rounding the pitch down would read the previous row's padding.
++template<int qr, dequantize_kernel_t unpack>
++static void fattn_unpack_pitched(const ggml_tensor * src, half * dst, cudaStream_t stream) {
++    constexpr int threads = 128;
++    const int64_t rows = src->ne[1], planes = src->ne[2]*src->ne[3];
++    const dim3 grid((src->ne[0]+2*threads-1)/(2*threads),
++                    std::min<int64_t>(rows, 65535), std::min<int64_t>(planes, 65535));
++    dequantize_block<32, qr, unpack, half, true><<<grid, threads, 0, stream>>>(
++        src->data, dst, src->ne[0], rows, planes, init_fastdiv_values(src->ne[2]),
++        src->nb[1], src->nb[2], src->nb[3]);
++}
++
++void ggml_cuda_fattn_unpack_view(const ggml_tensor * src, half * dst, cudaStream_t stream) {
++    const size_t ts = ggml_type_size(src->type);
++    GGML_ASSERT(src->nb[0] == ts);
++    if ((src->nb[1] % ts) || (src->nb[2] % ts) || (src->nb[3] % ts)) {
++        switch (src->type) {
++            case GGML_TYPE_Q4_0: return fattn_unpack_pitched<QR4_0, dequantize_q4_0>(src, dst, stream);
++            case GGML_TYPE_Q4_1: return fattn_unpack_pitched<QR4_1, dequantize_q4_1>(src, dst, stream);
++            case GGML_TYPE_Q5_0: return fattn_unpack_pitched<QR5_0, dequantize_q5_0>(src, dst, stream);
++            case GGML_TYPE_Q5_1: return fattn_unpack_pitched<QR5_1, dequantize_q5_1>(src, dst, stream);
++            case GGML_TYPE_Q8_0: return fattn_unpack_pitched<QR8_0, dequantize_q8_0>(src, dst, stream);
++            default: GGML_ABORT("invalid KV element pitch");
++        }
++    }
++    const auto convert = ggml_get_to_fp16_nc_cuda(src->type);
++    GGML_ASSERT(convert);
++    convert(src->data, dst, src->ne[0], src->ne[1], src->ne[2], src->ne[3],
++            src->nb[1]/ts, src->nb[2]/ts, src->nb[3]/ts, stream);
++}
++
++#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++struct fattn_f8_view {
++    const char * src;
++    half * dst;
++    size_t row, head, seq;
++};
++
++// Both destinations are already reserved by FlashAttention. Convert four
++// exact E4M3 values per thread in a single launch without a repack buffer.
++template<bool flat>
++static __global__ void fattn_unpack_fp8_pair(fattn_f8_view k, fattn_f8_view v,
++        int64_t groups, uint3 width, uint3 rows) {
++    const auto & x = blockIdx.y == 0 ? k : v;
++    const int64_t i = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
++    if (i >= groups) { return; }
++    size_t offset = 4*i;
++    if constexpr (!flat) {
++        const uint2 cell = fast_div_modulo(uint32_t(i), width);
++        const uint2 plane = fast_div_modulo(cell.x, rows);
++        offset = blockIdx.z*x.seq + plane.x*x.head + plane.y*x.row + cell.y*4;
++    }
++    uint32_t bits;
++    ggml_cuda_memcpy_1<4>(&bits, x.src + offset);
++    alignas(8) half2 h[2] = { __nv_cvt_fp8x2_to_halfraw2(uint16_t(bits), __NV_E4M3),
++                              __nv_cvt_fp8x2_to_halfraw2(uint16_t(bits >> 16), __NV_E4M3) };
++    ggml_cuda_memcpy_1<8>(x.dst + 4*(blockIdx.z*groups + i), h);
++}
++#endif
++
++bool ggml_cuda_fattn_fp8_pair(const ggml_tensor * k, const ggml_tensor * v, half * keys, half * values,
++        int cc, cudaStream_t stream) {
++#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (cc < GGML_CUDA_CC_ADA_LOVELACE || !ggml_are_same_shape(k, v) ||
++        k->ne[0] % 4 || k->ne[1] <= 0 || k->ne[3] > 65535 || !keys || !values ||
++        (uintptr_t(keys) | uintptr_t(values)) % 8) {
++        return false;
++    }
++    const bool flat = ggml_is_contiguously_allocated(k);
++    if (flat != ggml_is_contiguously_allocated(v)) { return false; }
++    // Flat buffers already have a four-wide converter. Only pair them for
++    // the long 128-wide Blackwell path that benefited from one fewer launch.
++    if (flat && (cc != GGML_CUDA_CC_BLACKWELL || k->ne[0] != 128 || k->ne[1] < 4096)) {
++        return false;
++    }
++    for (const auto * t : {k, v}) {
++        if ((uintptr_t(t->data) | t->nb[1] | t->nb[2] | t->nb[3]) % 4) { return false; }
++    }
++    const auto view = [](const ggml_tensor * t, half * dst) {
++        return fattn_f8_view{static_cast<const char *>(t->data), dst, t->nb[1], t->nb[2], t->nb[3]};
++    };
++    constexpr int threads = 128;
++    const int64_t sequences = flat ? 1 : k->ne[3];
++    const int64_t groups = ggml_nelements(k)/(4*sequences);
++    if (groups <= 0 || groups > UINT32_MAX) { return false; }
++    const dim3 grid((groups + threads - 1)/threads, 2, sequences);
++    if (flat) {
++        fattn_unpack_fp8_pair<true><<<grid, threads, 0, stream>>>(
++            view(k, keys), view(v, values), groups, uint3{}, uint3{});
++    } else {
++        fattn_unpack_fp8_pair<false><<<grid, threads, 0, stream>>>(
++            view(k, keys), view(v, values), groups, init_fastdiv_values(k->ne[0]/4), init_fastdiv_values(k->ne[1]));
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++#else
++    GGML_UNUSED_VARS(k, v, keys, values, cc, stream);
++    return false;
++#endif
++}
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 3df6d27..feb83e8 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -31,6 +31,13 @@ inline bool ggml_cuda_fattn_q8_verify_enabled() {
+ // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
+ #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
+ 
++// A padding row can have no visible keys. Like CPU attention, return
++// zero in that case. Partial sums must remain untouched until the final
++// reduction: another partition can still contain valid keys or sinks.
++static __device__ __forceinline__ float fattn_normalize(float value, float sum) {
++    return sum == 0.0f ? 0.0f : value / sum;
++}
++
+ // Negative mask stride is an internal compact-metadata contract. Ordinary
+ // positive-stride masks retain their original loading and arithmetic paths.
+ static __device__ __forceinline__ half fattn_mask_value(
+@@ -73,6 +80,27 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
+     uintptr_t end;
+ };
+ 
++// The 576-wide MLA kernel reads V as a prefix of K. Other kernels can
++// also share the converted buffer, but only for the exact same row map.
++// Use view metadata here: allocation planning runs before data is bound.
++static inline bool ggml_cuda_fattn_shared_rows(const ggml_tensor * k, const ggml_tensor * v) {
++    if (k == v) { return true; }
++    if (k->type != v->type || v->ne[0] > k->ne[0] || k->nb[0] != v->nb[0]) {
++        return false;
++    }
++    const auto * k_base = k->view_src ? k->view_src : k;
++    const auto * v_base = v->view_src ? v->view_src : v;
++    if (k_base != v_base || k->view_offs != v->view_offs) { return false; }
++    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
++        if (k->ne[d] != v->ne[d] || (k->ne[d] > 1 && k->nb[d] != v->nb[d])) { return false; }
++    }
++    return true;
++}
++
++bool ggml_cuda_fattn_fp8_pair(const ggml_tensor * k, const ggml_tensor * v, half * keys, half * values,
++        int cc, cudaStream_t stream);
++void ggml_cuda_fattn_unpack_view(const ggml_tensor * src, half * dst, cudaStream_t stream);
++
+ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
+         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
+     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+@@ -83,7 +111,7 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
+     GGML_ASSERT(K != nullptr);
+     GGML_ASSERT(V != nullptr);
+ 
+-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
++    const bool V_is_K_view = need_f16_K && need_f16_V && ggml_cuda_fattn_shared_rows(K, V);
+ 
+     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
+     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
+@@ -905,7 +933,7 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
+         return;
+     }
+ 
+-    dst += sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
++    dst += int64_t(sequence)*ne02*ne01*D + int64_t(jt)*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
+ 
+     ggml_cuda_pdl_sync();
+     // Load the partial result that needs a fixup
+@@ -939,7 +967,7 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
+     }
+ 
+     // Write back final result:
+-    *dst = dst_val / rowsum;
++    *dst = fattn_normalize(dst_val, rowsum);
+ }
+ 
+ // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
+@@ -995,7 +1023,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
+         return;
+     }
+ 
+-    dst += sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
++    dst += int64_t(sequence)*ne02*ne01*D + int64_t(jt)*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
+ 
+     // Load the partial result that needs a fixup:
+     float dst_val = 0.0f;
+@@ -1050,7 +1078,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
+     }
+ 
+     // Write back final result:
+-    *dst = dst_val / rowsum;
++    *dst = fattn_normalize(dst_val, rowsum);
+ }
+ 
+ template<int D> // D == head size
+@@ -1077,7 +1105,7 @@ static __global__ void flash_attn_combine_results(
+     const int head     = blockIdx.y;
+     const int sequence = blockIdx.z;
+ 
+-    const int j_dst_unrolled = (sequence*ne01 + col)*ne02 + head;
++    const int64_t j_dst_unrolled = (int64_t(sequence)*ne01 + col)*ne02 + head;
+ 
+     VKQ_parts += j_dst_unrolled * parallel_blocks*D;
+     VKQ_meta  += j_dst_unrolled * parallel_blocks;
+@@ -1108,7 +1136,7 @@ static __global__ void flash_attn_combine_results(
+         VKQ_denominator += KQ_max_scale * meta[l].y;
+     }
+ 
+-    dst[tid] = VKQ_numerator / VKQ_denominator;
++    dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
+ }
+ 
+ // Preserve the established non-stream-K split policy in one host-only helper.
+@@ -1151,7 +1179,7 @@ void launch_fattn(
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+ 
+-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
++    const bool V_is_K_view = need_f16_K && need_f16_V && ggml_cuda_fattn_shared_rows(K, V);
+ 
+     const ggml_tensor * mask  = dst->src[3];
+     const ggml_tensor * sinks = dst->src[4];
+@@ -1191,7 +1219,11 @@ void launch_fattn(
+     size_t nb22 = V->nb[2];
+     size_t nb23 = V->nb[3];
+ 
+-    const bool converted_pair = need_f16_K && need_f16_V && !V_is_K_view &&
++    const bool independent = need_f16_K && need_f16_V && !V_is_K_view;
++    const bool fp8_pair = independent && K->type == GGML_TYPE_F8_E4M3 && V->type == GGML_TYPE_F8_E4M3 &&
++        ggml_cuda_fattn_fp8_pair(K, V, reinterpret_cast<half *>(f16_extra.K),
++            reinterpret_cast<half *>(f16_extra.V), cc, main_stream);
++    const bool q8_pair = independent &&
+         K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+         Q->ne[1] == 3 && Q->ne[2] == 24 && Q->ne[3] == 1 &&
+         K->ne[0] == 256 && K->ne[1] > 0 && K->ne[1] <= 131072 && K->ne[2] == 4 && K->ne[3] == 1 &&
+@@ -1201,15 +1233,19 @@ void launch_fattn(
+         cc == GGML_CUDA_CC_BLACKWELL &&
+         ggml_cuda_fattn_q8_verify_enabled() &&
+         ggml_is_contiguously_allocated(K) == ggml_is_contiguously_allocated(V);
++    const bool converted_pair = q8_pair || fp8_pair;
+     if (converted_pair) {
+         GGML_ASSERT(f16_extra.K && f16_extra.V);
+-        ggml_cuda_fattn_q8_pair_to_f16(K, V, reinterpret_cast<half *>(f16_extra.K),
+-            reinterpret_cast<half *>(f16_extra.V), main_stream);
++        if (q8_pair) {
++            ggml_cuda_fattn_q8_pair_to_f16(K, V, reinterpret_cast<half *>(f16_extra.K),
++                reinterpret_cast<half *>(f16_extra.V), main_stream);
++        }
+         const auto converted_stride = [](const ggml_tensor * src, size_t & row, size_t & head, size_t & seq) {
+             if (ggml_is_contiguously_allocated(src)) {
+-                row = row*QK8_0*sizeof(half)/sizeof(block_q8_0);
+-                head = head*QK8_0*sizeof(half)/sizeof(block_q8_0);
+-                seq = seq*QK8_0*sizeof(half)/sizeof(block_q8_0);
++                const size_t bs = ggml_blck_size(src->type), ts = ggml_type_size(src->type);
++                row = row*bs*sizeof(half)/ts;
++                head = head*bs*sizeof(half)/ts;
++                seq = seq*bs*sizeof(half)/ts;
+             } else {
+                 row = src->ne[0]*sizeof(half);
+                 head = src->ne[1]*row;
+@@ -1236,12 +1272,7 @@ void launch_fattn(
+             nb12 = nb12*bs*sizeof(half)/ts;
+             nb13 = nb13*bs*sizeof(half)/ts;
+         } else {
+-            GGML_ASSERT(K->nb[0] == ts);
+-            to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
+-            const int64_t s01 = nb11 / ts;
+-            const int64_t s02 = nb12 / ts;
+-            const int64_t s03 = nb13 / ts;
+-            to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
++            ggml_cuda_fattn_unpack_view(K, K_f16, main_stream);
+ 
+             nb11 = K->ne[0] * sizeof(half);
+             nb12 = K->ne[1] * nb11;
+@@ -1271,12 +1302,7 @@ void launch_fattn(
+                 nb22 = nb22*bs*sizeof(half)/ts;
+                 nb23 = nb23*bs*sizeof(half)/ts;
+             } else {
+-                GGML_ASSERT(V->nb[0] == ts);
+-                to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
+-                const int64_t s01 = nb21 / ts;
+-                const int64_t s02 = nb22 / ts;
+-                const int64_t s03 = nb23 / ts;
+-                to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
++                ggml_cuda_fattn_unpack_view(V, V_f16, main_stream);
+ 
+                 nb21 = V->ne[0] * sizeof(half);
+                 nb22 = V->ne[1] * nb21;
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 8650f47..cddfbed 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -1834,8 +1834,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+ 
+                         if (!needs_fixup && !is_fixup) {
+                             const float KQ_rowsum_j = meta_j[1];
+-                            dstk_val.x /= KQ_rowsum_j;
+-                            dstk_val.y /= KQ_rowsum_j;
++                            dstk_val.x = fattn_normalize(dstk_val.x, KQ_rowsum_j);
++                            dstk_val.y = fattn_normalize(dstk_val.y, KQ_rowsum_j);
+                         }
+ 
+                         if (is_fixup) {
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 56de9aa..a0e45b8 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -1091,9 +1091,9 @@ static __global__ void flash_attn_tile(
+             return;
+         }
+ 
+-        const float scale = gridDim.y == 1 ? 1.0f/KQ_sum[jc0] : 1.0f;
++        const float scale = gridDim.y == 1 ? fattn_normalize(1.0f, KQ_sum[jc0]) : 1.0f;
+ 
+-        const int j_dst_unrolled = ((sequence*int(ne01.z) + col_Q_0 + j)*ne02 + head0 + c)*gridDim.y + blockIdx.y;
++        const int64_t j_dst_unrolled = ((int64_t(sequence)*ne01.z + col_Q_0 + j)*ne02 + head0 + c)*gridDim.y + blockIdx.y;
+ 
+ #ifdef FAST_FP16_AVAILABLE
+         constexpr int cpy_ne_D = cpy_ne/2 < (DVp/2)/warp_size ? cpy_ne/2 : (DVp/2)/warp_size;
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index d25c6ef..69646f1 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -590,9 +590,9 @@ static __global__ void flash_attn_ext_vec(
+                     }
+                 }
+                 if (gridDim.y == 1) {
+-                    dst_val /= KQ_sum[j_VKQ];
++                    dst_val = fattn_normalize(dst_val, KQ_sum[j_VKQ]);
+                 }
+-                dst[(((sequence*int(ne01.z) + ic0 + j_VKQ/ncols2)*ne02 + head + j_VKQ%ncols2)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
++                dst[(((int64_t(sequence)*ne01.z + ic0 + j_VKQ/ncols2)*ne02 + head + j_VKQ%ncols2)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
+             }
+         }
+ 
+@@ -603,7 +603,7 @@ static __global__ void flash_attn_ext_vec(
+     }
+ 
+     if (gridDim.y != 1 && tid < ncols && (ncols1 == 1 || ic0 + tid/ncols2 < int(ne01.z))) {
+-        dst_meta[((sequence*int(ne01.z) + ic0 + tid/ncols2)*ne02 + head + tid%ncols2)*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
++        dst_meta[((int64_t(sequence)*ne01.z + ic0 + tid/ncols2)*ne02 + head + tid%ncols2)*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
+     }
+ #else
+     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 1218eb0..02cbe9b 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -529,12 +529,11 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
+ 
+     fattn_vec_case_t vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type);
+     if (vec_case == nullptr) {
+-        static bool warned = false;
+-        if (!warned) {
++        static std::atomic<bool> warned{false};
++        if (!warned.exchange(true, std::memory_order_relaxed)) {
+             GGML_LOG_WARN("%s: no FlashAttention vector kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
+                 "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
+                 __func__, ggml_type_name(K->type), ggml_type_name(V->type), ggml_type_name(K->type), ggml_type_name(V->type));
+-            warned = true;
+         }
+         vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], GGML_TYPE_F16, GGML_TYPE_F16);
+     }
+@@ -580,6 +579,26 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     const ggml_tensor * V     = dst->src[2];
+     const ggml_tensor * mask  = dst->src[3];
+ 
++    // Allocation and dispatch use this same predicate, including when
++    // the scheduler has not yet assigned addresses to the views.
++    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++        Q->ne[0] != K->ne[0] || K->ne[2] <= 0 || Q->ne[2] % K->ne[2] ||
++        Q->ne[3] != K->ne[3] || K->ne[1] != V->ne[1] ||
++        K->ne[2] != V->ne[2] || K->ne[3] != V->ne[3] ||
++        !ggml_is_contiguous_rows(Q) || !ggml_is_contiguous_rows(K) || !ggml_is_contiguous_rows(V)) {
++        return BEST_FATTN_KERNEL_NONE;
++    }
++    for (const ggml_tensor * t : {K, V}) {
++        const size_t alignment = t->type == GGML_TYPE_F8_E4M3 ? 1 :
++            (t->type == GGML_TYPE_Q4_1 || t->type == GGML_TYPE_Q5_1 || t->type == GGML_TYPE_F32 ? 4 : 2);
++        if ((t->view_offs | t->nb[1] | t->nb[2] | t->nb[3]) % alignment) {
++            return BEST_FATTN_KERNEL_NONE;
++        }
++    }
++    if (mask && (mask->ne[3] <= 0 || Q->ne[3] % mask->ne[3] ||
++            (!ggml_attn_mask_is_compact(mask) && (mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1])))) {
++        return BEST_FATTN_KERNEL_NONE;
++    }
+     if (ggml_attn_mask_is_compact(mask) &&
+             (!ggml_attn_mask_compact_valid(mask) || mask->src[0]->ne[0]!=K->ne[1] ||
+              mask->src[1]->ne[0]<Q->ne[1] || Q->ne[3]%mask->ne[3]!=0)) {
+@@ -647,7 +666,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+             }
+             break;
+         case 576:
+-            if (V->ne[0] != 512) {
++            // This specialization omits V loads and reads the prefix of K.
++            if (V->ne[0] != 512 || !ggml_cuda_fattn_shared_rows(K, V)) {
+                 return BEST_FATTN_KERNEL_NONE;
+             }
+             if (!gqa_opt_applies) {
+@@ -668,7 +688,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
+     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
+-    const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
++    // FP8 vector loads read whole words. Unaligned views can still use
++    // the normal F16 conversion path without issuing unaligned loads.
++    const auto vec_aligned = [](const ggml_tensor * t) {
++        return t->type != GGML_TYPE_F8_E4M3 || (t->view_offs | t->nb[1] | t->nb[2] | t->nb[3]) % 4 == 0;
++    };
++    const bool can_use_vector_kernel = vec_aligned(K) && vec_aligned(V) &&
++        Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+ 
+     // On SM120 direct FP8 reads avoid conversion launches for short histories.
+     // At longer lengths the grouped MMA path wins back its conversion cost.
