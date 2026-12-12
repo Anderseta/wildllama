@@ -8,7 +8,63 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/model"
 )
+
+func TestResidentDrafterDoesNotBecomeManifestDefault(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("OLLAMA_MODELS", root)
+	digest := strings.Repeat("3", 64)
+	dir := filepath.Join(root, "drafts", "bindings", digest)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "draft-dflash.gguf")
+	if err := os.WriteFile(path, []byte("draft"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := &Model{Name: "qwen-profile", ModelPath: filepath.Join(root, "blobs", "sha256-"+digest), DraftPath: "original.gguf", DraftShardPaths: []string{"second-shard.gguf"}}
+	opts := api.DefaultOptions()
+	opts.SpeculativeType = "draft-dflash"
+	bound, err := resolveProfileDrafter(base, opts)
+	if err != nil || bound.DraftPath != path {
+		t.Fatal("missing DFlash binding", err)
+	}
+	r := withModel(&runnerRef{Options: &opts, llama: &kvTestRunner{}, contextShift: true}, bound)
+	s := InitScheduler(t.Context())
+	s.loaded[base.ModelPath] = r
+	s.publishLoadedSnapshotLocked()
+	loaded := s.loadedModelsForName(model.ParseName(base.Name), "")
+	if len(loaded) != 1 || loaded[0] != base {
+		t.Error("profile draft leaked into warm manifest lookup")
+	}
+	for _, mode := range []string{"auto", "none", "draft-mtp", "ngram-simple"} {
+		other := opts
+		other.SpeculativeType = mode
+		resolved, err := resolveProfileDrafter(bound, other)
+		if err != nil || resolved != base || len(resolved.DraftShardPaths) != 1 {
+			t.Errorf("mode %s inherited the previous sidecar: %s (%v)", mode, resolved.DraftPath, err)
+		}
+	}
+	same, err := resolveProfileDrafter(bound, opts)
+	if err != nil || !r.matchesRequestLocked(&LlmRequest{model: same, opts: opts}) {
+		t.Fatal("unchanged binding should be reused", err)
+	}
+	if err := os.WriteFile(path, []byte("updated-sidecar"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := resolveProfileDrafter(bound, opts)
+	if err != nil || r.matchesRequestLocked(&LlmRequest{model: changed, opts: opts}) {
+		t.Error("reused weights after draft was updated in place", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := resolveProfileDrafter(bound, opts)
+	if err != nil || removed != base {
+		t.Error("removed binding remained active", err)
+	}
+}
 
 func TestSpeculativeProfilesResolveConcurrentRequestsIndependently(t *testing.T) {
 	root := t.TempDir()

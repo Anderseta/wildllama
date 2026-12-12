@@ -74,8 +74,8 @@ func (s *llamaServerRunner) rememberPlacement() {
 	if s.launch.numParallel != 1 || s.launch.modelExperts != 0 || len(s.launch.projectors) != 0 || s.launch.draftType != "" || s.launch.forceNoMMProjOffload || s.launch.opts.HostKVRecovery {
 		return
 	}
-	managed, _ := s.status.managedVRAM()
 	s.memoryMu.RLock()
+	managed, _ := s.status.managedVRAM()
 	bytes := max(s.memGPU, managed)
 	_, host := s.hostContextMemoryLocked()
 	full := s.totalLayers > 0 && s.gpuLayers >= s.totalLayers && s.gpuLayerOverflow == 0 && s.moeRAMWeightLimit == 0 && host == 0

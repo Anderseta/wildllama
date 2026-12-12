@@ -41,6 +41,42 @@ func cudaRetryTestRunner() *llamaServerRunner {
 	return runner
 }
 
+func TestRuntimeMemoryDuringStartupRetries(t *testing.T) {
+	t.Setenv(cudaModuleLoadingEnv, "")
+	s := cudaRetryTestRunner()
+	s.launch.opts.NumGPU = -1
+	s.launch.projectors = []string{"test-projector"}
+	s.launch.gpus[0].FreeMemory = 16 << 30
+	started, stop, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		close(started)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				s.RuntimeMemory()
+				s.MemorySize()
+			}
+		}
+	}()
+	<-started
+	defer func() { close(stop); <-done }()
+	restart := func() error { runtime.Gosched(); return nil }
+	if runtime.GOOS == "windows" {
+		if retried, err := s.retryWithCUDAEagerModuleLoading(t.Context(), errors.New(cuda303TestLog), restart); err != nil || !retried {
+			t.Fatalf("CUDA retry=%t err=%v", retried, err)
+		}
+	}
+	if retried, err := s.retryWithMMProjCPUOffload(t.Context(), errors.New("CUDA error: out of memory"), restart); err != nil || !retried {
+		t.Fatalf("projector retry=%t err=%v", retried, err)
+	}
+	if !s.RuntimeMemory().ProjectorOffloadCPU {
+		t.Fatal("lost projector placement after restart")
+	}
+}
+
 func TestShouldRetryCUDAEagerModuleLoading(t *testing.T) {
 	t.Setenv(cudaModuleLoadingEnv, "")
 	tests := []struct {

@@ -1206,6 +1206,42 @@ func HasEmbeddedMTP(kv *gguf.Metadata, tensors gguf.Tensors) bool {
 	}
 }
 
+// Only open draft files that the selected algorithm can actually use.
+// A disabled or self-speculative profile must still work when a sidecar
+// has been removed. Never pass DFlash weights to the MTP backend.
+func resolveDraftConfig(f *gguf.Model, opts api.Options, config *LlamaServerConfig) (string, error) {
+	mode := opts.SpeculativeType
+	clearExternal := func() {
+		config.DraftModelPath, config.DraftModelShardPaths, config.DraftRevision = "", nil, ""
+	}
+	if opts.DraftNumPredict <= 0 || mode == "none" || strings.HasPrefix(mode, "ngram-") {
+		clearExternal()
+		config.EnableMTP = false
+		return "", nil
+	}
+	draftType := ""
+	if config.DraftModelPath != "" {
+		var err error
+		draftType, err = ExternalDraftType(config.DraftModelPath, config.DraftModelShardPaths...)
+		if err != nil {
+			return "", err
+		}
+		if mode == draftTypeMTP && draftType != draftTypeMTP && hasMTPDraft(f) {
+			clearExternal()
+		} else if (mode == draftTypeMTP || mode == draftTypeEagle3) && draftType != "" && mode != draftType {
+			return "", fmt.Errorf("%s cannot use a %s draft model", mode, draftType)
+		}
+	}
+	if config.DraftModelPath == "" && (config.EnableMTP || hasMTPDraft(f)) {
+		config.EnableMTP = true
+		draftType = draftTypeMTP
+	}
+	if mode == draftTypeDFlash && draftType != draftTypeDFlash {
+		return "", fmt.Errorf("draft-dflash requires a separate DRAFT GGUF with DFlash architecture")
+	}
+	return draftType, nil
+}
+
 // NewLlamaServerRunner creates a new llama-server runner that wraps the upstream llama-server binary.
 func NewLlamaServerRunner(
 	gpus []ml.DeviceInfo,
@@ -1278,27 +1314,9 @@ func NewLlamaServerRunner(
 	if err != nil {
 		return nil, err
 	}
-	if config.DraftModelPath == "" && hasMTPDraft(f) {
-		config.EnableMTP = true
-	}
-
-	draftType := ""
-	if config.EnableMTP {
-		draftType = draftTypeMTP
-	}
-	if config.DraftModelPath != "" {
-		draftType, err = ExternalDraftType(config.DraftModelPath, config.DraftModelShardPaths...)
-		if err != nil {
-			return nil, err
-		}
-		if opts.SpeculativeType == draftTypeMTP && draftType != draftTypeMTP && hasMTPDraft(f) {
-			config.DraftModelPath, config.DraftModelShardPaths = "", nil
-			config.EnableMTP = true
-			draftType = draftTypeMTP
-		}
-	}
-	if opts.SpeculativeType == draftTypeDFlash && opts.DraftNumPredict > 0 && draftType != draftTypeDFlash {
-		return nil, fmt.Errorf("draft-dflash requires a separate DRAFT GGUF with DFlash architecture")
+	draftType, err := resolveDraftConfig(f, opts, &config)
+	if err != nil {
+		return nil, err
 	}
 	splitModel, err := materializeSplitModels(f.Files(), projectors, config)
 	if err != nil {
@@ -1528,7 +1546,9 @@ func (s *llamaServerRunner) retryWithMMProjCPUOffload(ctx context.Context, loadE
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("projector CPU offload startup retry cancelled before restart: %w", err)
 	}
+	s.memoryMu.Lock()
 	s.launch.forceNoMMProjOffload = true
+	s.memoryMu.Unlock()
 	if err := restart(); err != nil {
 		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error starting retry: %v", loadErr, err)
 	}
@@ -3680,9 +3700,9 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	if len(s.gpus) == 0 {
 		return nil
 	}
-	managed, observed := s.status.managedVRAM()
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
+	managed, observed := s.status.managedVRAM()
 
 	infos := make([]ml.DeviceInfo, len(s.gpus))
 	for i, gpu := range s.gpus {
@@ -3717,8 +3737,8 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 // post-load buffer logs. CUDA accounting includes graph pools and the current
 // expert cache, but not driver allocations or other processes.
 func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
-	managed, observed := s.status.managedVRAM()
 	s.memoryMu.RLock()
+	managed, observed := s.status.managedVRAM()
 	memTotal := s.memTotal
 	memGPU := s.memGPU
 	host := memTotal - min(memTotal, memGPU)
@@ -4105,9 +4125,9 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 // Otherwise per-device buffer log accounting is retained: an aggregate native
 // snapshot cannot safely be distributed among multiple GPUs.
 func (s *llamaServerRunner) VRAMByGPU(id ml.DeviceID) uint64 {
-	managed, observed := s.status.managedVRAM()
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
+	managed, observed := s.status.managedVRAM()
 
 	// Map DeviceID to the log device name used by llama-server.
 	// Discovery stores the device name (e.g., "CUDA0", "ROCm0", "MTL0") from

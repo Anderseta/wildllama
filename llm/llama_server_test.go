@@ -3236,6 +3236,33 @@ func TestExternalDraftType(t *testing.T) {
 	})
 }
 
+func TestResolveDraftConfigForProfileSwitch(t *testing.T) {
+	target := loadTestGGUF(t, gguftest.KV{"general.architecture": "llama"})
+	embedded := loadTestGGUF(t, gguftest.KV{"general.architecture": "qwen35", "qwen35.nextn_predict_layers": uint32(1)})
+	path, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "dflash"}, nil)
+	opts := api.DefaultOptions()
+	opts.DraftNumPredict = 3
+	for _, mode := range []string{"none", "ngram-simple", "ngram-mod", "ngram-cache"} {
+		cfg := LlamaServerConfig{DraftModelPath: path + ".missing", DraftModelShardPaths: []string{"invalid"}, DraftRevision: "stale", EnableMTP: true}
+		opts.SpeculativeType = mode
+		if kind, err := resolveDraftConfig(target, opts, &cfg); err != nil || kind != "" || cfg.EnableMTP || cfg.DraftModelPath != "" || cfg.DraftModelShardPaths != nil || cfg.DraftRevision != "" {
+			t.Fatalf("%s retained unused model: %+v %v", mode, cfg, err)
+		}
+	}
+	cfg := LlamaServerConfig{DraftModelPath: path, DraftRevision: "revision"}
+	opts.SpeculativeType = "draft-dflash"
+	if kind, err := resolveDraftConfig(target, opts, &cfg); err != nil || kind != draftTypeDFlash || cfg.DraftModelPath != path {
+		t.Fatal("lost DFlash profile", kind, err)
+	}
+	opts.SpeculativeType = "draft-mtp"
+	if _, err := resolveDraftConfig(target, opts, &cfg); err == nil {
+		t.Fatal("MTP accepted incompatible DFlash weights")
+	}
+	if kind, err := resolveDraftConfig(embedded, opts, &cfg); err != nil || kind != draftTypeMTP || !cfg.EnableMTP || cfg.DraftModelPath != "" || cfg.DraftRevision != "" {
+		t.Fatal("embedded MTP fallback", kind, err)
+	}
+}
+
 func TestHasLegacyQwenMTPDraft(t *testing.T) {
 	tests := []struct {
 		name    string

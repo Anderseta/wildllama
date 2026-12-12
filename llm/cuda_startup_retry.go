@@ -59,13 +59,17 @@ func (s *llamaServerRunner) retryWithCUDAEagerModuleLoading(ctx context.Context,
 	}
 	// Child-local only. Preserve model, context, sampling, layer/fit settings,
 	// GPU selection and all other environment entries; never mutate the parent.
-	s.launch.extraEnvs = cloneStringMap(s.launch.extraEnvs)
-	for key := range s.launch.extraEnvs {
+	env := cloneStringMap(s.launch.extraEnvs)
+	for key := range env {
 		if strings.EqualFold(key, cudaModuleLoadingEnv) {
-			delete(s.launch.extraEnvs, key)
+			delete(env, key)
 		}
 	}
-	s.launch.extraEnvs[cudaModuleLoadingEnv] = "EAGER"
+	env[cudaModuleLoadingEnv] = "EAGER"
+	// RuntimeMemory reads the launch configuration while loading.
+	s.memoryMu.Lock()
+	s.launch.extraEnvs = env
+	s.memoryMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("CUDA_MODULE_LOADING=EAGER startup retry cancelled before restart: %w", err)
 	}

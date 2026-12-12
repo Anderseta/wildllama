@@ -84,6 +84,7 @@ type LlamaServerConfig struct {
 	ManifestDigest       string
 	DraftModelPath       string
 	DraftModelShardPaths []string
+	DraftRevision        string `json:",omitempty"`
 }
 
 type EmbeddingBatchRunner interface {

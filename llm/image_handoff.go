@@ -90,6 +90,20 @@ type imageReceipt struct {
 	size          int64
 	lock          *os.File
 	timer         *time.Timer
+	// Remember which live chat this slot represents. The durable checkpoint
+	// may be several turns older and must not overwrite a newer handoff.
+	resident         string
+	checkpointTime   time.Time
+	checkpointTokens int
+}
+
+func (r *imageReceipt) revoked() bool {
+	owner, _, ok := strings.Cut(r.resident, ".")
+	if !ok {
+		return false
+	}
+	c := chatCheckpoint{owner: owner, directory: filepath.Join(filepath.Dir(filepath.Dir(r.path)), ".chat-checkpoints")}
+	return c.revoked()
 }
 
 var suspendedImagePrefix struct {
@@ -222,6 +236,14 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 	if cfg == nil || s.cmd == nil || ctx.Err() != nil {
 		return
 	}
+	// A cancelled HTTP lease may end before the native request finishes.
+	// Only take a snapshot of an idle slot, including its checkpoint metadata.
+	if s.sem != nil {
+		if !s.sem.TryAcquire(1) {
+			return
+		}
+		defer s.sem.Release(1)
+	}
 	key, id, err := s.imageKey()
 	if err != nil {
 		return
@@ -230,7 +252,12 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	receipt := &imageReceipt{key: key, identity: id, path: filepath.Join(cfg.directory, handoffFile), lock: lock}
+	receipt := &imageReceipt{key: key, identity: id, path: filepath.Join(cfg.directory, handoffFile), lock: lock,
+		resident: s.checkpointResident, checkpointTime: s.checkpointTime, checkpointTokens: s.checkpointTokens}
+	if receipt.revoked() {
+		lock.Close()
+		return
+	}
 	// An interrupted restore can leave this path hard-linked to a durable
 	// chat slot. Give the native writer its own inode under the shared lock.
 	if err := os.Remove(receipt.path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -278,7 +305,7 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 	case out = <-result:
 	}
 	n := out.size
-	if out.err != nil || n <= 0 || n > cfg.budget || ctx.Err() != nil {
+	if out.err != nil || n <= 0 || n > cfg.budget || ctx.Err() != nil || receipt.revoked() {
 		cleanup(out)
 		return
 	}
@@ -326,16 +353,29 @@ func (s *llamaServerRunner) restoreImageHandoff(ctx context.Context) error {
 	receipt.timer.Stop()
 	suspendedImagePrefix.Unlock()
 	defer receipt.discard()
+	if receipt.revoked() || receipt.size > s.launch.handoff.budget {
+		return nil
+	}
+	if receipt.resident != "" {
+		runtime, err := s.checkpointRuntimeKey()
+		if err != nil || !strings.HasSuffix(receipt.resident, "."+runtime+".") {
+			return nil
+		}
+		s.checkpointRuntime = runtime
+	}
 	sum, err := handoffChecksum(ctx, receipt.path, receipt.size)
-	if err != nil || sum != receipt.checksum {
+	if err != nil || sum != receipt.checksum || receipt.revoked() {
 		return ctx.Err()
 	}
 	n, err := s.handoffAction(ctx, "restore")
-	if err != nil || n != receipt.size {
+	if err != nil || n != receipt.size || receipt.revoked() || ctx.Err() != nil {
 		// Discard partially restored native state before publishing this runner.
 		_, clearErr := s.handoffAction(ctx, "erase")
 		return clearErr
 	}
+	s.checkpointResident = receipt.resident
+	s.checkpointTime = receipt.checkpointTime
+	s.checkpointTokens = receipt.checkpointTokens
 	slog.Info("restored text prefix after image handoff", "bytes", n)
 	return nil
 }

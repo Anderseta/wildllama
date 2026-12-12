@@ -12,7 +12,92 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
+
+func TestImageHandoffPreservesLatestChatPrefix(t *testing.T) {
+	t.Setenv(checkpointBudgetEnv, "2")
+	root := t.TempDir()
+	cfg := &imageHandoffConfig{auth: "private", directory: filepath.Join(root, "handoff"), budget: 256}
+	if err := os.Mkdir(cfg.directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfg.directory, handoffFile)
+	exe := filepath.Join(root, "runner")
+	if err := os.WriteFile(exe, []byte("identity"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	values := make(chan string, 3)
+	values <- "older-slot"
+	values <- "newer-slot"
+	values <- "deleted!!!"
+	close(values)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("action") {
+		case "save":
+			if err := os.WriteFile(path, []byte(<-values), 0600); err != nil {
+				t.Error(err)
+			}
+			w.Write([]byte(`{"n_written":10}`))
+		case "restore":
+			b, err := os.ReadFile(path)
+			if err != nil || string(b) != "newer-slot" {
+				t.Errorf("restored stale state %q (%v)", b, err)
+			}
+			w.Write([]byte(`{"n_read":10}`))
+		default:
+			t.Error("unexpected action")
+		}
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	runner := func() *llamaServerRunner {
+		return &llamaServerRunner{sem: semaphore.NewWeighted(1), cmd: exec.Command(exe), port: port, launch: llamaServerLaunchConfig{handoff: cfg, config: LlamaServerConfig{ManifestDigest: "test"}}}
+	}
+	t.Cleanup(func() {
+		suspendedImagePrefix.Lock()
+		defer suspendedImagePrefix.Unlock()
+		if r := suspendedImagePrefix.receipt; r != nil {
+			r.discard()
+			suspendedImagePrefix.receipt = nil
+		}
+	})
+	first := runner()
+	c := first.checkpoint("chat")
+	first.finishChatCheckpoint(t.Context(), c, 4096, nil)
+	if !first.sem.TryAcquire(1) {
+		t.Fatal("test slot unavailable")
+	}
+	first.SaveImageHandoff(t.Context())
+	first.sem.Release(1)
+	if len(values) != 2 {
+		t.Fatal("handoff read an active chat slot")
+	}
+	first.SaveImageHandoff(t.Context())
+	next := runner()
+	if err := next.restoreImageHandoff(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := next.beginChatCheckpoint(t.Context(), "chat", nil)
+	if err != nil || resumed == nil || resumed.restored || next.checkpointTokens != 4096 || next.checkpointTime != first.checkpointTime {
+		t.Fatalf("first turn reloaded an older checkpoint or lost save throttling: %+v %v", resumed, err)
+	}
+	next.SaveImageHandoff(t.Context())
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.directory, c.owner+".deleted"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fresh := runner()
+	if err := fresh.restoreImageHandoff(t.Context()); err != nil || fresh.checkpointResident != "" {
+		t.Fatalf("deleted chat reused after handoff: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("revoked handoff remains: %v", err)
+	}
+}
 
 func TestImageHandoffLifecycle(t *testing.T) {
 	for _, test := range []string{"restore", "corrupt", "incompatible", "failed-clear", "abandoned-chat-restore"} {

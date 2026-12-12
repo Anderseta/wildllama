@@ -78,6 +78,9 @@ type Scheduler struct {
 	pendingOwned   atomic.Int64
 	pendingBacklog atomic.Int64
 
+	// Shutdown must not close a backend while Load is restarting its process
+	// or cleaning up split weights. Never held by the resident request path.
+	loadMu sync.Mutex
 	// loadedMu protects loaded and activeLoading
 	loadedMu sync.Mutex
 
@@ -159,7 +162,7 @@ func (s *Scheduler) loadedModelsForName(name model.Name, requestedRunner string)
 		} else if m.Runner != requestedRunner && m.runnerSelection != requestedRunner {
 			continue
 		}
-		models = append(models, m)
+		models = append(models, m.manifestModel())
 	}
 	return models
 }
@@ -868,6 +871,12 @@ func (s *Scheduler) expireIdleRunner(ctx, requestCtx context.Context, runner *ru
 // load creates a new model based on req and loads it. If requireFull is true then the model must be loaded fully onto GPUs
 // (if any). Returns whether the scheduler needs to evict a model to make this one fit.
 func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
+	if s.stopped() {
+		req.errCh <- context.Canceled
+		return false
+	}
 	now := time.Now().UnixMilli()
 	s.preparingActivity.Store(&runnerActivityEntry{model: req.model.ShortName, context: req.opts.NumCtx,
 		reporter: fixedRuntimeActivity{Phase: "starting", Stage: "preparing_model", PhaseStartedAt: now, UpdatedAt: now, RequestID: api.RequestID(req.ctx)}})
@@ -1996,7 +2005,8 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 		loaded.IsMLX() != req.model.IsMLX() ||
 		!reflect.DeepEqual(loaded.AdapterPaths, req.model.AdapterPaths) || // have the adapters changed?
 		!reflect.DeepEqual(loaded.ProjectorPaths, req.model.ProjectorPaths) || // have the projectors changed?
-		loaded.DraftPath != req.model.DraftPath || !slices.Equal(loaded.DraftShardPaths, req.model.DraftShardPaths) {
+		loaded.DraftPath != req.model.DraftPath || !slices.Equal(loaded.DraftShardPaths, req.model.DraftShardPaths) ||
+		!sameProfileDraft(loaded.profileDraft, req.model.profileDraft) {
 		return false
 	}
 	if loaded.IsMLX() {
@@ -2026,11 +2036,34 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 		return finished
 	}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), s.waitForRecovery)
+	parent := s.lifetime
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, s.waitForRecovery)
 	devices := runner.gpus
+	// KV growth, projector unloads and expert caches change the footprint
+	// after startup. Read it once, before the backend can be closed.
+	expected := runner.vramSize
+	var perDevice []uint64
+	if runner.llama != nil {
+		if _, live := runner.llama.MemorySize(); live > 0 {
+			expected = live
+		}
+		if len(devices) > 1 {
+			perDevice = make([]uint64, len(devices))
+			for i, device := range devices {
+				perDevice[i] = runner.llama.VRAMByGPU(device)
+			}
+		}
+	}
 
 	// Establish a baseline before we unload
 	gpusBefore := s.getGpuFn(ctx, runners)
+	if len(perDevice) > 0 {
+		// Discovery may refresh its returned slice in place.
+		gpusBefore = slices.Clone(gpusBefore)
+	}
 	freeMemoryBefore, baselineComplete := gpuFreeMemoryForDevices(gpusBefore, devices)
 	freeMemoryNow := freeMemoryBefore
 
@@ -2047,13 +2080,10 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 				var complete bool
 				freeMemoryNow, complete = gpuFreeMemoryForDevices(gpusNow, devices)
 				increased := baselineComplete && complete && freeMemoryNow > freeMemoryBefore
-				if increased {
-					logutil.Trace("gpu VRAM convergence", "percent", int(float32(freeMemoryNow-freeMemoryBefore)/float32(runner.vramSize)*100))
-				} else {
-					logutil.Trace("gpu VRAM convergence", "percent", 0)
-				}
-				// If we're within ~75% of the estimated memory usage recovered, bail out
-				if increased && float32(freeMemoryNow-freeMemoryBefore) > float32(runner.vramSize)*0.75 {
+				recovered := freeMemoryNow - min(freeMemoryBefore, freeMemoryNow)
+				logutil.Trace("gpu VRAM convergence", "recovered_bytes", recovered, "expected_bytes", expected)
+				if increased && recovered > memoryPercent(expected, 75) &&
+					recoveredOnEachDevice(gpusBefore, gpusNow, devices, perDevice) {
 					slog.Debug(fmt.Sprintf("gpu VRAM free memory converged after %0.2f seconds", time.Since(start).Seconds()), "free_before", format.HumanBytes2(freeMemoryBefore), "free_now", format.HumanBytes2(freeMemoryNow), "runner", runner)
 					finished <- struct{}{}
 					return
@@ -2066,6 +2096,22 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 		}
 	}()
 	return finished
+}
+
+// Aggregate progress can hide an unreleased allocation on a different
+// card. Only impose individual thresholds where the backend has a split.
+func recoveredOnEachDevice(before, now []ml.DeviceInfo, devices []ml.DeviceID, expected []uint64) bool {
+	for i, bytes := range expected {
+		if bytes == 0 {
+			continue
+		}
+		old, ok := gpuFreeMemoryForDevices(before, devices[i:i+1])
+		free, found := gpuFreeMemoryForDevices(now, devices[i:i+1])
+		if !ok || !found || free <= old || free-old <= memoryPercent(bytes, 75) {
+			return false
+		}
+	}
+	return true
 }
 
 // An unrelated GPU gaining free memory is not evidence that this runner's
@@ -2324,23 +2370,30 @@ func (s *Scheduler) findRunnerToUnload(ctx, requestCtx context.Context) *runnerR
 }
 
 func (s *Scheduler) unloadAllRunners() {
+	// The scheduler lifetime has been cancelled. Let any in-flight Load
+	// finish its own cancellation before taking ownership of what remains.
+	s.loadMu.Lock()
 	s.loadedMu.Lock()
-	defer s.loadedMu.Unlock()
+	loading := s.activeLoading
+	s.activeLoading, s.activeActivity, s.activeStatus = nil, nil, nil
+	retiring := s.loaded
+	s.loaded = make(map[string]*runnerRef)
+	s.publishLoadedSnapshotLocked()
+	s.loadedMu.Unlock()
+	s.loadMu.Unlock()
 
-	if s.activeLoading != nil {
+	if loading != nil {
 		slog.Debug("shutting down currently loading runner")
-		s.activeLoading.Close()
-		s.activeLoading = nil
-		s.activeActivity = nil
-		s.activeStatus = nil
-		s.publishLoadedSnapshotLocked()
+		loading.Close()
 	}
 
-	for model, runner := range s.loaded {
-		if runner.llama != nil {
-			slog.Debug("shutting down runner", "model", model)
-			runner.llama.Close()
-		}
+	// Expiration takes refMu before loadedMu. Retire outside the registry
+	// lock, stopping timers and notifying waiters even for busy runners.
+	for model, runner := range retiring {
+		slog.Debug("shutting down runner", "model", model)
+		runner.refMu.Lock()
+		runner.unload()
+		runner.refMu.Unlock()
 	}
 }
 

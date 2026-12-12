@@ -16,6 +16,55 @@ type cancellingImageHandoff struct {
 
 func (r *cancellingImageHandoff) SaveImageHandoff(context.Context) { r.cancel() }
 
+func TestSuspendPreservesRecoveredProfile(t *testing.T) {
+	for _, tc := range []string{"host cache", "smaller microbatch", "reused PID", "zero keepalive"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			s, runner, _ := acquireTestRunner(t)
+			runner.sessionDuration = time.Hour
+			runner.Options.RunnerEnv = map[string]string{"WILDLLAMA_KV_HOST_MIB": "512"}
+			switch tc {
+			case "host cache":
+				runner.Options.HostKVRecovery = true
+			case "smaller microbatch":
+				original := 512
+				runner.Options.OriginalUbatch = &original
+				runner.Options.NumUbatch = 64
+			case "zero keepalive":
+				runner.sessionDuration = 0
+				runner.llama = &cancellingImageHandoff{cancel: cancel}
+			}
+			m := runner.model.Load()
+			key := schedulerModelKey(m)
+			runner.modelKey = key
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				select {
+				case <-s.expiredCh:
+					s.loadedMu.Lock()
+					delete(s.loaded, key)
+					if tc == "reused PID" {
+						s.loaded[key] = withModel(&runnerRef{modelKey: key, pid: runner.pid, llama: &mockLlm{}}, m)
+					}
+					s.publishLoadedSnapshotLocked()
+					s.loadedMu.Unlock()
+				case <-ctx.Done():
+				}
+			}()
+			backend := &schedulerImageText{server: &Server{sched: s}}
+			states, err := backend.Suspend(ctx)
+			<-done
+			require.NoError(t, err)
+			require.Len(t, states, 1)
+			require.Equal(t, *runner.Options, states[0].options)
+			runner.Options.RunnerEnv["WILDLLAMA_KV_HOST_MIB"] = "0"
+			require.Equal(t, "512", states[0].options.RunnerEnv["WILDLLAMA_KV_HOST_MIB"])
+		})
+	}
+}
+
 func TestCancelledImageHandoffKeepsResidentExpiration(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

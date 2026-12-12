@@ -9,9 +9,11 @@ type RuntimeMemoryReporter interface {
 }
 
 func (s *llamaServerRunner) RuntimeMemory() api.RuntimeMemory {
-	managed, observed := s.status.managedVRAM()
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
+	// Use the same order as resetLoadAccounting so a restart cannot mix
+	// the previous child's allocation with this child's layer placement.
+	managed, observed := s.status.managedVRAM()
 	initial, _ := api.ResolveKVCacheInitialTokens(s.options)
 	projectorCPU := false
 	if len(s.launch.projectors) > 0 {

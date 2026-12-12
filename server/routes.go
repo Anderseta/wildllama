@@ -3170,12 +3170,18 @@ func chatModeForModel(m *Model) chatExecutionMode {
 }
 
 func llamaServerConfigForModel(m *Model) llm.LlamaServerConfig {
-	return llm.LlamaServerConfig{
+	cfg := llm.LlamaServerConfig{
 		DisableJinja:         usesOllamaRenderedChat(m),
 		ManifestDigest:       m.Digest,
 		DraftModelPath:       m.DraftPath,
 		DraftModelShardPaths: slices.Clone(m.DraftShardPaths),
 	}
+	if d := m.profileDraft; d != nil {
+		// Mutable profile bindings are outside the manifest digest. Include
+		// the revision in the checkpoint and placement fingerprints.
+		cfg.DraftRevision = fmt.Sprintf("%d:%d", d.file.Size(), d.file.ModTime().UnixNano())
+	}
+	return cfg
 }
 
 func usesOllamaRenderedChat(m *Model) bool {

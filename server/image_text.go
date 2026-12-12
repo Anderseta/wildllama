@@ -2,9 +2,10 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,8 +22,33 @@ type imageTextState struct {
 	numCtxAuto, numBatchAuto bool
 	useMMapAuto              bool
 	shift                    bool
-	key                      string
-	pid                      int
+}
+
+func imageOptionCopy[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	return new(*p)
+}
+
+// This is an internal resume, not a new API request. A JSON round-trip
+// drops the host KV placement and original microbatch after OOM recovery.
+func snapshotImageOptions(o api.Options) api.Options {
+	o.RunnerEnv = maps.Clone(o.RunnerEnv)
+	o.Stop = slices.Clone(o.Stop)
+	o.OriginalUbatch = imageOptionCopy(o.OriginalUbatch)
+	o.KVCacheInitialTokens = imageOptionCopy(o.KVCacheInitialTokens)
+	o.MOERuntime = imageOptionCopy(o.MOERuntime)
+	o.GPUExclusive = imageOptionCopy(o.GPUExclusive)
+	o.GPUDiagnostics = imageOptionCopy(o.GPUDiagnostics)
+	o.GPUVRAMLimitMiB = imageOptionCopy(o.GPUVRAMLimitMiB)
+	o.MoeRAMLimitMiB = imageOptionCopy(o.MoeRAMLimitMiB)
+	o.MainGPU = imageOptionCopy(o.MainGPU)
+	o.UseMMap = imageOptionCopy(o.UseMMap)
+	o.BackendSampling = imageOptionCopy(o.BackendSampling)
+	o.SpeculativeAdaptive = imageOptionCopy(o.SpeculativeAdaptive)
+	o.ReasoningBudget = imageOptionCopy(o.ReasoningBudget)
+	return o
 }
 
 type imageTextBackend interface {
@@ -38,6 +64,8 @@ func (b *schedulerImageText) Suspend(ctx context.Context) ([]imageTextState, err
 		return nil, nil
 	}
 	scheduler := b.server.sched
+	ctx, cancel := scheduler.operationContext(ctx)
+	defer cancel()
 	// Cancellation releases the HTTP reader before native Load/Close necessarily
 	// finishes. Wait for construction, unpublished loaders and cleanup as well.
 	if err := waitForImageTextLoaders(ctx, scheduler); err != nil {
@@ -48,6 +76,7 @@ func (b *schedulerImageText) Suspend(ctx context.Context) ([]imageTextState, err
 		return nil, nil
 	}
 	var saved []imageTextState
+	var retiring []*runnerRef
 	for _, runner := range registry.runners {
 		if !runner.waitForIdle(ctx, ctx) {
 			return saved, ctx.Err()
@@ -59,18 +88,9 @@ func (b *schedulerImageText) Suspend(ctx context.Context) ([]imageTextState, err
 			runner.refMu.Unlock()
 			continue
 		}
-		var options api.Options
-		data, err := json.Marshal(runner.Options)
-		if err == nil {
-			err = json.Unmarshal(data, &options)
-		}
-		if err != nil {
-			runner.refMu.Unlock()
-			return saved, err
-		}
-		state := imageTextState{model: runner.model.Load(), options: options, duration: runner.sessionDuration,
-			numCtxAuto: runner.numCtxAuto, numBatchAuto: runner.numBatchAuto, useMMapAuto: runner.useMMapAuto, shift: runner.contextShift, key: runner.modelKey, pid: runner.pid}
-		if native, ok := runner.llama.(interface{ SaveImageHandoff(context.Context) }); ok {
+		state := imageTextState{model: runner.model.Load(), options: snapshotImageOptions(*runner.Options), duration: runner.sessionDuration,
+			numCtxAuto: runner.numCtxAuto, numBatchAuto: runner.numBatchAuto, useMMapAuto: runner.useMMapAuto, shift: runner.contextShift}
+		if native, ok := runner.llama.(interface{ SaveImageHandoff(context.Context) }); ok && state.duration != 0 && !runner.evicting {
 			native.SaveImageHandoff(ctx)
 		}
 		runner.refMu.Unlock()
@@ -80,17 +100,18 @@ func (b *schedulerImageText) Suspend(ctx context.Context) ([]imageTextState, err
 		}
 		if enqueued {
 			saved = append(saved, state)
+			retiring = append(retiring, runner)
 		}
 	}
-	// Ownership is the original runner's key+PID, never an arbitrary new process.
+	// A PID can be reused or unavailable. Only wait for the original instance.
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		remaining := false
 		current := scheduler.loadedSnapshot.Load()
 		if current != nil {
-			for _, state := range saved {
-				if runner := current.byKey[state.key]; runner != nil && runner.pid == state.pid {
+			for _, runner := range retiring {
+				if current.byKey[runner.modelKey] == runner {
 					remaining = true
 					break
 				}
@@ -136,6 +157,8 @@ func (b *schedulerImageText) Restore(ctx context.Context, states []imageTextStat
 	if b.server.sched == nil {
 		return nil
 	}
+	ctx, stop := b.server.sched.operationContext(ctx)
+	defer stop()
 	var failures []string
 	for _, state := range states {
 		// An explicit keep_alive=0 means the original caller wanted no idle
@@ -143,10 +166,16 @@ func (b *schedulerImageText) Restore(ctx context.Context, states []imageTextStat
 		if state.duration == 0 {
 			continue
 		}
+		// A local draft may have been updated or removed while text was idle.
+		model, err := resolveProfileDrafter(state.model, state.options)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", state.model.Name, err))
+			continue
+		}
 		loadCtx, cancel := context.WithCancel(ctx)
 		keep := &api.Duration{Duration: state.duration}
 		shift := state.shift
-		success, failed := b.server.sched.getRunnerWithMmapOrigin(loadCtx, state.model, state.options, keep, state.numCtxAuto, state.numBatchAuto, &shift, state.useMMapAuto)
+		success, failed := b.server.sched.getRunnerWithMmapOrigin(loadCtx, model, state.options, keep, state.numCtxAuto, state.numBatchAuto, &shift, state.useMMapAuto)
 		select {
 		case <-success:
 		case err := <-failed:

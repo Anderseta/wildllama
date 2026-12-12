@@ -73,6 +73,7 @@ type Model struct {
 	ModelShardPaths    []string
 	DraftPath          string
 	DraftShardPaths    []string
+	profileDraft       *profileDraftBinding
 	ParentModel        string
 	HasChatTemplate    bool
 	HasGoTemplate      bool

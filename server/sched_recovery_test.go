@@ -157,3 +157,77 @@ func TestVRAMRecoveryBaselineUsesTimeout(t *testing.T) {
 		t.Fatal("baseline discovery exceeded the recovery timeout")
 	}
 }
+
+func TestRecoveryWaitsForLiveGPUAllocation(t *testing.T) {
+	a, b := ml.DeviceID{Library: "CUDA", ID: "0"}, ml.DeviceID{Library: "CUDA", ID: "1"}
+	for _, tc := range []struct {
+		name               string
+		devices            []ml.DeviceID
+		loaded, live       uint64
+		perGPU             map[ml.DeviceID]uint64
+		partialA, partialB uint64
+	}{
+		{"cache grew", []ml.DeviceID{a}, 100, 1000, nil, 120, 0},
+		{"other card freed memory", []ml.DeviceID{a, b}, 1000, 1000, map[ml.DeviceID]uint64{a: 800, b: 200}, 100, 900},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := InitScheduler(ctx)
+			s.waitForRecovery = 4 * time.Second
+			probes := 0
+			s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+				probes++
+				x, y := uint64(100), uint64(100)
+				if probes == 2 {
+					x += tc.partialA
+					y += tc.partialB
+				} else if probes > 2 {
+					x, y = 1100, 1100
+				}
+				return []ml.DeviceInfo{{DeviceID: a, FreeMemory: x}, {DeviceID: b, FreeMemory: y}}
+			}
+			r := &runnerRef{llama: &mockLlm{vramSize: tc.live, vramByGPU: tc.perGPU}, vramSize: tc.loaded, discreteGPUs: true, gpus: tc.devices}
+			<-s.waitForVRAMRecovery(r, nil)
+			if probes != 3 {
+				t.Fatalf("expected full release on third sample, got %d samples", probes)
+			}
+		})
+	}
+}
+
+func TestVRAMRecoveryStopsAtShutdown(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	s := InitScheduler(ctx)
+	s.waitForRecovery = 2 * time.Second
+	s.getGpuFn = func(ctx context.Context, _ []ml.FilteredRunnerDiscovery) []ml.DeviceInfo { return nil }
+	finished := s.waitForVRAMRecovery(&runnerRef{gpus: []ml.DeviceID{{ID: "0", Library: "CUDA"}}, discreteGPUs: true, vramSize: 10}, nil)
+	stop()
+	select {
+	case <-finished:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("shutdown left a VRAM recovery probe running")
+	}
+}
+
+func TestUnloadAllRetiresRunnerState(t *testing.T) {
+	s, r, req := acquireTestRunner(t)
+	r.idleCh = make(chan struct{})
+	idle := r.idleCh
+	r.expireTimer = time.AfterFunc(time.Hour, func() {})
+	defer r.expireTimer.Stop()
+	r.publishStatusLocked()
+	s.unloadAllRunners()
+	if len(s.loadedModels()) != 0 || len(s.loaded) != 0 || r.model.Load() != nil || r.Options != nil || r.status.Load() != nil || r.expireTimer != nil || !r.unloaded {
+		t.Error("shutdown retained a live runner or its timer")
+	}
+	if !r.needsReload(t.Context(), req) {
+		t.Error("closed runner remained reusable")
+	}
+	select {
+	case <-idle:
+	default:
+		t.Error("idle waiter was not released")
+	}
+}
