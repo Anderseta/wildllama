@@ -347,6 +347,20 @@ func validateImageInputs(p Profile, r Request) error {
 	if err := ValidateImagePrompts(r.Prompt, r.NegativePrompt); err != nil {
 		return err
 	}
+	// A varied series replaces both prompt files and the sampling settings
+	// in the child. Check the entire plan before publishing its first PNG.
+	if r.Series != nil {
+		for i, item := range r.Series.Prompts {
+			if err := ValidateImagePrompts(item.Prompt, item.NegativePrompt); err != nil {
+				return fmt.Errorf("image %d: %w", i+1, err)
+			}
+			profile := p
+			profile.Steps, profile.CFGScale = item.Steps, item.CFGScale
+			if err := ValidateProfile(profile); err != nil {
+				return fmt.Errorf("image %d: %w", i+1, err)
+			}
+		}
+	}
 	for role, path := range map[string]string{"diffusion model": p.DiffusionModel, "text encoder": p.TextEncoder, "VAE": p.VAE} {
 		if err := validateModelFile(path); err != nil {
 			return fmt.Errorf("%s: %w", role, err)
@@ -533,7 +547,7 @@ func within(root, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Progress)) (Result, error) {
+func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Progress)) (result Result, runErr error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -698,7 +712,30 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	seed = ResolveSeed(seed)
 	start := time.Now()
-	log := &progressLog{callback: progress, start: start, expectedSteps: p.Steps, video: r.Video != nil}
+	log := &progressLog{start: start, expectedSteps: p.Steps, video: r.Video != nil}
+	if progress != nil {
+		// Native output is read on an os/exec goroutine. A caller's recover
+		// around Run cannot catch a panic there. Stop the child, drain its
+		// output and return any completed asset together with the error.
+		var callbackErr error
+		log.callback = func(v Progress) {
+			if callbackErr != nil {
+				return
+			}
+			defer func() {
+				if cause := recover(); cause != nil {
+					callbackErr = fmt.Errorf("image progress callback failed: %v", cause)
+					cancel()
+				}
+			}()
+			progress(v)
+		}
+		defer func() {
+			if callbackErr != nil {
+				runErr = errors.Join(callbackErr, runErr)
+			}
+		}()
+	}
 	if r.Series != nil {
 		series := &imageSeriesRun{plan: r.Series, staging: staging, destination: filepath.Dir(finalPath), started: start,
 			width: p.Width, height: p.Height, group: seriesGroupSize(p, r), revision: runnerStatus.Revision}
@@ -767,7 +804,6 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			}
 		}()
 	}
-	var runErr error
 	var decoded image.Image
 	pngValidated := false
 	eagerCUDA := false
@@ -844,10 +880,11 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			exit.ExitCode() == GPUOutOfMemoryExitCode && (log.counterPhase == "decoding" || len(r.ReferenceImages) > 0)) {
 			// Reduce resident latents on the current backend before changing placement.
 			// The decoder phase survives tensor-load messages and requires no UI listener.
-			// A streaming writer can publish all but the last edit before the
-			// failure. Reopen that final seed once without grouped state.
-			remaining := min(s.group, len(s.plan.Outputs)-s.next)
-			if remaining > 1 || (remaining == 1 && s.group > 1 && len(r.ReferenceImages) > 0) {
+			// A streaming writer can publish all but the final image, with
+			// or without references. If this attempt could group seeds,
+			// retry the remaining work once at each smaller group size.
+			if min(s.group, len(s.plan.Outputs)-firstPending) > 1 {
+				remaining := min(s.group, len(s.plan.Outputs)-s.next)
 				s.group = max(1, remaining/2)
 				log.emit(Progress{Phase: "preparing", Message: "Reduzindo o grupo de imagens para respeitar a memória disponível."}, true)
 				continue
@@ -964,7 +1001,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if err := publishOutput(output, finalPath); err != nil {
 		return Result{}, errors.Join(runErr, err)
 	}
-	result := Result{Path: finalPath, MIMEType: "image/png", Width: p.Width, Height: p.Height, Seed: seed, DurationSeconds: time.Since(start).Seconds(), RunnerRevision: runnerStatus.Revision}
+	result = Result{Path: finalPath, MIMEType: "image/png", Width: p.Width, Height: p.Height, Seed: seed, DurationSeconds: time.Since(start).Seconds(), RunnerRevision: runnerStatus.Revision}
 	// A process can fail, or cancellation can arrive, immediately after it saves
 	// the complete image. Return both facts so the caller can preserve the asset
 	// while still reporting cancellation/failure and restoring the chat model.

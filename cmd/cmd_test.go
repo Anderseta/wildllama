@@ -520,6 +520,10 @@ func TestShowRunnerSummaries(t *testing.T) {
 func TestDeleteHandler(t *testing.T) {
 	stopped := false
 	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/show" && r.Method == http.MethodPost {
+			_ = json.NewEncoder(w).Encode(api.ShowResponse{})
+			return
+		}
 		if r.URL.Path == "/api/delete" && r.Method == http.MethodDelete {
 			var req api.DeleteRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1474,6 +1478,7 @@ func TestPushHandler(t *testing.T) {
 					if r.Method != http.MethodPost {
 						t.Errorf("expected POST request, got %s", r.Method)
 					}
+					_ = json.NewEncoder(w).Encode(api.UserResponse{})
 				},
 			},
 			expectedOutput: "\nYou can find your model at:\n\n\thttps://ollama.com/test-model\n",
@@ -1517,6 +1522,7 @@ func TestPushHandler(t *testing.T) {
 					if r.Method != http.MethodPost {
 						t.Errorf("expected POST request, got %s", r.Method)
 					}
+					_ = json.NewEncoder(w).Encode(api.UserResponse{})
 				},
 			},
 			expectedError: "you are not authorized to push to this namespace, create the model under a namespace you own",
@@ -1569,6 +1575,24 @@ func TestPushHandler(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestListShortDigests(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(api.ListResponse{Models: []api.ListModelResponse{
+			{Name: "pending", Digest: "abc"}, {Name: "remote", RemoteModel: "remote"},
+		}})
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	if err := ListHandler(cmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := transferProgressMessage("pulling", api.ProgressResponse{Digest: "abc"}); got != "pulling abc..." {
+		t.Fatalf("short progress digest: %s", got)
 	}
 }
 
@@ -2928,14 +2952,7 @@ func TestPushProgressMessage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			msg := tt.status
-			if msg == "" {
-				if len(tt.digest) >= 19 {
-					msg = fmt.Sprintf("pushing %s...", tt.digest[7:19])
-				} else {
-					msg = fmt.Sprintf("pushing %s...", tt.digest)
-				}
-			}
+			msg := transferProgressMessage("pushing", api.ProgressResponse{Status: tt.status, Digest: tt.digest})
 			if msg != tt.wantMsg {
 				t.Errorf("got %q, want %q", msg, tt.wantMsg)
 			}

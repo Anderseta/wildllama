@@ -208,6 +208,24 @@ func TestSchedulerShutdownRejectsBacklogAndIncomingWithoutLeakingQueueSlots(t *t
 	require.Empty(t, scheduler.pendingReqCh)
 }
 
+func TestSchedulerShutdownBlocksLateAdmission(t *testing.T) {
+	s, runner, req := acquireTestRunner(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	s.stopping = ctx.Done()
+	cancel()
+	s.processPending(ctx) // the last queue drain has already run
+
+	for _, model := range []*Model{req.model, {ModelPath: "cold"}} {
+		ready, failed := s.getRunner(t.Context(), model, req.opts, nil, false, false, nil)
+		require.Empty(t, ready)
+		require.Len(t, failed, 1, "late request would have no scheduler left to serve it")
+		require.ErrorIs(t, <-failed, context.Canceled)
+	}
+	require.Zero(t, runner.refCount)
+	require.Zero(t, s.pendingOwned.Load())
+	require.Empty(t, s.pendingReqCh)
+}
+
 func TestInferencePriorityReachesSchedulerThroughRequestContext(t *testing.T) {
 	for _, test := range []struct {
 		path, header string

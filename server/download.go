@@ -514,13 +514,33 @@ func (b *blobDownload) release() {
 }
 
 func (b *blobDownload) Wait(ctx context.Context, fn func(api.ProgressResponse)) error {
+	// Small and resumed downloads can finish before the first timer tick.
+	last := int64(-1)
+	report := func() {
+		if fn != nil {
+			last = b.Completed.Load()
+			fn(api.ProgressResponse{
+				Status: fmt.Sprintf("pulling %s", b.Digest[7:19]),
+				Digest: b.Digest, Total: b.Total, Completed: last,
+			})
+		}
+	}
+	finish := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if b.err == nil && last != b.Completed.Load() {
+			report()
+		}
+		return b.err
+	}
 	// Prepare mutates Total and Parts. Do not read progress until it has
 	// published its result; preparation errors complete done for every waiter.
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-b.done:
-		return b.err
+		return finish()
 	case <-b.ready:
 	}
 
@@ -529,14 +549,12 @@ func (b *blobDownload) Wait(ctx context.Context, fn func(api.ProgressResponse)) 
 	for {
 		select {
 		case <-b.done:
-			return b.err
+			return finish()
 		case <-ticker.C:
-			fn(api.ProgressResponse{
-				Status:    fmt.Sprintf("pulling %s", b.Digest[7:19]),
-				Digest:    b.Digest,
-				Total:     b.Total,
-				Completed: b.Completed.Load(),
-			})
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			report()
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -586,8 +604,10 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 			if err != nil {
 				return false, err
 			}
-			opts.fn(api.ProgressResponse{Status: fmt.Sprintf("pulling %s", opts.digest[7:19]),
-				Digest: opts.digest, Total: fi.Size(), Completed: fi.Size()})
+			if opts.fn != nil {
+				opts.fn(api.ProgressResponse{Status: fmt.Sprintf("pulling %s", opts.digest[7:19]),
+					Digest: opts.digest, Total: fi.Size(), Completed: fi.Size()})
+			}
 			return !pending, nil
 		}
 		shared, cancel := context.WithCancel(context.Background())

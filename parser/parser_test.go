@@ -1021,6 +1021,45 @@ func TestCreateRequestFileGlobNoMatchUsesModelName(t *testing.T) {
 	}
 }
 
+func TestLiteralModelFolderWithBrackets(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "models[1]")
+	for _, base := range []string{dir, filepath.Join(parent, "models1")} {
+		require.NoError(t, os.Mkdir(base, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(base, "model.safetensors"), []byte(base), 0o600))
+	}
+	want := []string{filepath.Join(dir, "model.safetensors")}
+	got, err := expandPaths("models[1]", parent)
+	require.NoError(t, err)
+	require.Equal(t, []string{dir}, got)
+	got, err = expandPaths("*.safetensors", dir)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	got, err = filesForModel(dir)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestDraftRequiresMatchingFile(t *testing.T) {
+	modelfile, err := ParseFile(strings.NewReader("FROM base\nDRAFT ./missing-*.gguf\n"))
+	require.NoError(t, err)
+	_, err = modelfile.CreateRequest(t.TempDir())
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestDraftCannotAliasModelWithHardLink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "model.gguf")
+	require.NoError(t, os.WriteFile(target, []byte("fixture"), 0o600))
+	if err := os.Link(target, filepath.Join(dir, "draft.gguf")); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	modelfile, err := ParseFile(strings.NewReader("FROM ./model.gguf\nDRAFT ./draft.gguf\n"))
+	require.NoError(t, err)
+	_, err = modelfile.CreateRequest(dir)
+	require.ErrorContains(t, err, "same local path")
+}
+
 func TestCreateRequestFileGlobRejectsBadPattern(t *testing.T) {
 	modelfile, err := ParseFile(strings.NewReader("FROM [\n"))
 	if err != nil {

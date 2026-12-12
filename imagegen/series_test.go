@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -20,7 +21,7 @@ func fakeSeriesExit(mode string, args map[string]string) {
 	code := uint32(0xc0000005)
 	var first, count, group int
 	total := 10
-	if mode == "series-exit-omni-final" {
+	if strings.HasSuffix(mode, "-final") {
 		total = 2
 	}
 	if mode == "series-exit-handoff" {
@@ -53,8 +54,14 @@ func fakeSeriesExit(mode string, args map[string]string) {
 		if _, err := fmt.Fscan(os.Stdin, &seed); err != nil || seed != 57+int64(i) {
 			os.Exit(8)
 		}
-		if mode == "series-exit-omni-final" && first == 0 && i == 1 {
-			os.Exit(RAMBudgetExitCode)
+		if first == 0 && i == 1 {
+			switch mode {
+			case "series-exit-omni-final", "series-exit-ram-final":
+				os.Exit(RAMBudgetExitCode)
+			case "series-exit-decode-final":
+				fmt.Fprintln(os.Stderr, "decoding 2 latents")
+				os.Exit(GPUOutOfMemoryExitCode)
+			}
 		}
 		if mode == "series-exit-omni-group" && first == 0 && i == 1 {
 			fmt.Fprintln(os.Stderr, "sampling 1/8")
@@ -90,7 +97,7 @@ func fakeSeriesExit(mode string, args map[string]string) {
 }
 
 func TestSeriesBudgetRecoveryWithoutProgressObserver(t *testing.T) {
-	for _, mode := range []string{"series-exit-decode-group", "series-exit-ram-group", "series-exit-omni-group", "series-exit-omni-final"} {
+	for _, mode := range []string{"series-exit-decode-group", "series-exit-ram-group", "series-exit-omni-group", "series-exit-omni-final", "series-exit-ram-final", "series-exit-decode-final"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			p := testProfile(t, dir)
@@ -122,10 +129,11 @@ func TestSeriesBudgetRecoveryWithoutProgressObserver(t *testing.T) {
 			req := Request{Prompt: "literal --prompt ; &", Seed: 57,
 				OutputPath: filepath.Join(cfg.OutputDir, "out0.png"), Series: series, CPUOnly: cpu}
 			wantAttempts := 4
+			if strings.HasSuffix(mode, "-final") {
+				series.Outputs = series.Outputs[:2]
+				wantAttempts = 2
+			}
 			if strings.HasPrefix(mode, "series-exit-omni-") {
-				if mode == "series-exit-omni-final" {
-					series.Outputs = series.Outputs[:2]
-				}
 				wantAttempts = 2
 				t.Setenv("WILDIMAGE_QWEN_REFERENCE_GROUP", "2")
 				t.Setenv("WILDIMAGE_QWEN_SERIES_GROUP", "32")
@@ -412,6 +420,29 @@ func BenchmarkFirstImagePromptSeriesRead(b *testing.B) {
 		if _, err := io.ReadFull(run.seedInput(), buf); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestValidateRequestChecksEverySeriesPrompt(t *testing.T) {
+	p := testProfile(t, t.TempDir())
+	valid := SeriesPrompt{Prompt: "first", Steps: p.Steps, CFGScale: p.CFGScale}
+	plan := &ImageSeries{Outputs: []SeriesOutput{{"a.png", 1}, {"b.png", 2}}, Prompts: []SeriesPrompt{valid, valid}}
+	req := Request{Prompt: valid.Prompt, Series: plan, Seed: 1}
+	for _, item := range []SeriesPrompt{
+		{Prompt: " ", Steps: p.Steps},
+		{Prompt: "second", NegativePrompt: "bad\x00text", Steps: p.Steps},
+		{Prompt: "second", Steps: p.Steps, CFGScale: math.NaN()},
+		{Prompt: "second", Steps: 101},
+		{Prompt: "second", Steps: p.Steps + 1}, // incompatible shared sigma schedule
+	} {
+		plan.Prompts[1] = item
+		if err := ValidateRequest(p, req); err == nil || !strings.Contains(err.Error(), "image 2") {
+			t.Fatalf("second item %+v: %v", item, err)
+		}
+	}
+	p.Sigmas = ""
+	if err := ValidateRequest(p, req); err != nil {
+		t.Fatalf("independent steps should work without fixed sigmas: %v", err)
 	}
 }
 

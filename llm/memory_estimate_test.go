@@ -172,6 +172,29 @@ func TestEstimateServerVRAMCachePrecedenceAndContext(t *testing.T) {
 	}
 }
 
+func TestEstimateServerVRAMInklingCacheOverrides(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	f := loadTestGGUF(t, gguftest.KV{
+		"general.architecture": inkling2Architecture, "inkling2_loop.block_count": uint32(1),
+		"inkling2_loop.embedding_length": uint32(256), "inkling2_loop.attention.head_count": uint32(4),
+		"inkling2_loop.attention.head_count_kv": uint32(1),
+	})
+	opts := api.DefaultOptions()
+	opts.NumCtx = 4096
+	opts.RunnerEnv = map[string]string{
+		"OLLAMA_KV_CACHE_TYPE": "q4_0", "LLAMA_ARG_CACHE_TYPE_K": "f16", "WILDLLAMA_FP8_KV": "0",
+	}
+	// The alternate runner gives each explicit bank precedence over the
+	// common format. At 64 values per head that is 128 + 36 bytes per row.
+	if e := EstimateServerVRAM("", f, opts, 1); !e.Valid || e.KV != (128+36)*4096 {
+		t.Fatalf("estimate ignored Inkling K override: %+v", e)
+	}
+	opts.RunnerEnv["LLAMA_ARG_CACHE_TYPE_V"] = "bf16"
+	if e := EstimateServerVRAM("", f, opts, 1); !e.Valid || e.KV != (128+128)*4096 {
+		t.Fatalf("estimate ignored Inkling V override: %+v", e)
+	}
+}
+
 func TestEstimateServerVRAMInvalidAndOverflow(t *testing.T) {
 	clearEstimateCacheEnvironment(t)
 	opts := api.DefaultOptions()

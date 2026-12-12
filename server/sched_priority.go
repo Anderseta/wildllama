@@ -94,6 +94,8 @@ func (s *Scheduler) discardPendingQueue(queue *pendingModelQueue) {
 	}
 	queue.requests = nil
 	s.pendingBacklog.Store(0)
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
 	// The listener/request contexts shut down with the scheduler. Release any
 	// arrivals already accepted while the active request was being cancelled.
 	for {

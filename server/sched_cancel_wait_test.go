@@ -35,6 +35,62 @@ func TestSchedulerCancelledEvictionDoesNotBlockNextLoad(t *testing.T) {
 	testSchedulerCancelledEviction(t, false)
 }
 
+func TestSchedulerShutdownRejectsDequeuedRequest(t *testing.T) {
+	for _, stage := range []string{"ping", "busy", "unload"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Setenv("OLLAMA_MAX_QUEUE", "2")
+			s, runner, req := acquireTestRunner(t)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			s.stopping = ctx.Done()
+			req.successCh = make(chan *runnerRef, 1)
+			req.errCh = make(chan error, 1)
+			ping := &acquireBlockingPing{started: make(chan struct{}), finish: make(chan struct{})}
+			defer close(ping.finish)
+			runner.llama = ping
+			if stage != "ping" {
+				req.opts.NumCtx++ // force a reload of the same model
+			}
+			if stage == "busy" {
+				runner.refCount = 1
+			}
+			before := runner.refCount
+			require.True(t, s.reservePendingSlot(req))
+			s.pendingReqCh <- req
+			done := make(chan struct{})
+			go func() { defer close(done); s.processPending(ctx) }()
+			switch stage {
+			case "ping":
+				select {
+				case <-ping.started:
+				case <-time.After(time.Second):
+					t.Fatal("pending health check never started")
+				}
+			case "busy":
+				idleWaitStarted(t, runner)
+			case "unload":
+				select {
+				case <-s.expiredCh:
+				case <-time.After(time.Second):
+					t.Fatal("pending unload never started")
+				}
+			}
+			stop()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("pending loop did not stop")
+			}
+			require.NoError(t, req.ctx.Err(), "the HTTP request is still live")
+			require.Len(t, req.errCh, 1)
+			require.ErrorIs(t, <-req.errCh, context.Canceled)
+			require.Empty(t, req.successCh)
+			require.Zero(t, s.pendingOwned.Load())
+			require.Equal(t, before, runner.refCount)
+		})
+	}
+}
+
 func TestSchedulerCancelledOOMEvictionDoesNotBlockNextLoad(t *testing.T) {
 	testSchedulerCancelledEviction(t, true)
 }

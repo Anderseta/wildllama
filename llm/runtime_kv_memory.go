@@ -8,6 +8,31 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+// Caller holds memoryMu. A measured target commitment replaces the startup
+// KV buffer size, including when all of its host pages have been reclaimed.
+func (s *llamaServerRunner) hostContextMemoryLocked() (initial, current uint64) {
+	if s.output == nil {
+		return 0, 0
+	}
+	var kv, recurrent uint64
+	for key, buffer := range s.output.buffers {
+		if isGPUBuffer(key.backend) {
+			continue
+		}
+		switch key.kind {
+		case "KV":
+			kv = vramAdd(kv, buffer.bytes)
+		case "RS":
+			recurrent = vramAdd(recurrent, buffer.bytes)
+		}
+	}
+	initial = vramAdd(kv, recurrent)
+	if committed := s.output.kvCommitted; committed != nil {
+		kv = committed.HostBytes
+	}
+	return initial, vramAdd(kv, recurrent)
+}
+
 // observeKVCommitmentLocked accepts only the framed native target-context
 // event. Explicit zero counters are valid; absent counters are not observations.
 // The caller holds runner.memoryMu, including during reset and snapshot reads.

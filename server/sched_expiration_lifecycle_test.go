@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/ollama/ollama/api"
 	"github.com/stretchr/testify/require"
@@ -141,6 +143,100 @@ func TestSchedulerExplicitBusyExpirationStillUnloads(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSchedulerExpirationDuringPingBlocksReuse(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		busy     bool
+		shutdown bool
+	}{
+		{name: "idle unload"},
+		{name: "busy OOM", busy: true},
+		{name: "shutdown", shutdown: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, runner, req := acquireTestRunner(t)
+			server, stop := context.WithCancel(t.Context())
+			defer stop()
+			s.stopping = server.Done()
+			runner.modelKey = schedulerModelKey(req.model)
+			ping := &acquireBlockingPing{started: make(chan struct{}), finish: make(chan struct{})}
+			runner.llama = ping
+			if test.busy {
+				runner.refCount = 1
+			}
+			before := runner.refCount
+			done := make(chan struct{})
+			var ready chan *runnerRef
+			var failed chan error
+			go func() {
+				defer close(done)
+				ready, failed = s.getRunner(t.Context(), req.model, req.opts, &api.Duration{Duration: time.Hour}, false, false, nil)
+			}()
+			select {
+			case <-ping.started:
+			case <-time.After(time.Second):
+				t.Fatal("health check did not start")
+			}
+			if test.shutdown {
+				stop()
+				s.processPending(server)
+			} else if test.busy {
+				s.expireRunnersForRuntimeOOM(req.model, errors.New("out of memory"))
+			} else {
+				s.expireRunner(req.model)
+			}
+			close(ping.finish)
+			<-done
+			require.Empty(t, ready, "a new keep-alive overrode the pending unload")
+			require.Equal(t, before, runner.refCount)
+			if test.shutdown {
+				require.Len(t, failed, 1)
+				require.ErrorIs(t, <-failed, context.Canceled)
+				require.Empty(t, s.pendingReqCh)
+				return
+			}
+			require.Empty(t, failed)
+			require.Len(t, s.pendingReqCh, 1)
+			require.Zero(t, runner.sessionDuration)
+			if test.busy {
+				require.Empty(t, s.expiredCh, "existing work must finish first")
+			} else {
+				require.Len(t, s.expiredCh, 1)
+			}
+		})
+	}
+}
+
+func TestSchedulerResidentRunnerReleasesFirstRequest(t *testing.T) {
+	s := InitScheduler(t.Context())
+	previous := func() weak.Pointer[LlmRequest] {
+		scenario := newScenarioRequest(t, t.Context(), "resident", 1, &api.Duration{Duration: time.Hour}, nil)
+		defer scenario.ctxDone()
+		s.newServerFn = scenario.newServer
+		require.False(t, s.load(scenario.req, getSystemInfoFn(), nil, false))
+		s.newServerFn = nil // release the fixture's bound receiver
+		select {
+		case <-scenario.req.successCh:
+		case err := <-scenario.req.errCh:
+			t.Fatal(err)
+		case <-time.After(time.Second):
+			t.Fatal("mock load did not complete")
+		}
+		scenario.ctxDone()
+		select {
+		case <-s.finishedReqCh:
+		case <-time.After(time.Second):
+			t.Fatal("request did not finish")
+		}
+		return weak.Make(scenario.req)
+	}()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return previous.Value() == nil
+	}, time.Second, 20*time.Millisecond, "a resident model retained the first request and its context")
+	require.Len(t, s.loadedModels(), 1)
 }
 
 func TestSchedulerObsoleteTimerPreservesReplacement(t *testing.T) {

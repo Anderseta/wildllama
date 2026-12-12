@@ -67,6 +67,7 @@ type LlmRequest struct {
 
 type Scheduler struct {
 	stopping       <-chan struct{}
+	admissionMu    sync.Mutex // serializes enqueue with the final queue drain
 	pendingReqCh   chan *LlmRequest
 	finishedReqCh  chan *LlmRequest
 	expiredCh      chan *runnerRef
@@ -95,6 +96,15 @@ type Scheduler struct {
 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
 	getSystemInfoFn func() ml.SystemInfo
 	waitForRecovery time.Duration
+}
+
+func (s *Scheduler) stopped() bool {
+	select {
+	case <-s.stopping:
+		return true
+	default:
+		return false
+	}
 }
 
 // loadedModelsForName returns models still owned by loaded runners. The models
@@ -297,6 +307,10 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 	}
 	req.background = !interactive
 
+	if s.stopped() {
+		req.errCh <- context.Canceled
+		return req.successCh, req.errCh
+	}
 	key := schedulerModelKey(req.model)
 	var runner *runnerRef
 	if snapshot := s.loadedSnapshot.Load(); snapshot != nil {
@@ -311,7 +325,13 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 		req.errCh <- errImageResidentOnly
 		return req.successCh, req.errCh
 	}
-	if err := c.Err(); err != nil {
+	// Shutdown may start during the health check. Never enqueue after the
+	// pending loop has drained the queue, even if the HTTP context is live.
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	if s.stopped() {
+		req.errCh <- context.Canceled
+	} else if err := c.Err(); err != nil {
 		req.errCh <- err
 	} else {
 		if !s.reservePendingSlot(req) {
@@ -352,6 +372,14 @@ func (s *Scheduler) processPending(ctx context.Context) {
 	queue := &pendingModelQueue{}
 	defer s.discardPendingQueue(queue)
 
+	// Once dequeued, a request is no longer covered by the final queue
+	// drain. Its caller may still be waiting when scheduler shutdown
+	// interrupts a health check, placement or eviction.
+	abandon := func(req *LlmRequest) {
+		s.rejectPendingRequest(req, context.Canceled)
+		s.discardPendingLoading(req)
+	}
+
 	for {
 		pending := s.nextPendingRequest(ctx, queue)
 		if pending == nil {
@@ -370,12 +398,8 @@ func (s *Scheduler) processPending(ctx context.Context) {
 
 	pendingLoop:
 		for {
-			if ctx.Err() != nil {
-				s.discardPendingLoading(pending)
-				return
-			}
-			if pending.ctx.Err() != nil {
-				s.discardPendingLoading(pending)
+			if ctx.Err() != nil || pending.ctx.Err() != nil {
+				abandon(pending)
 				break
 			}
 			var runnerToExpire *runnerRef
@@ -393,10 +417,16 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			s.loadedMu.Unlock()
 
 			if runner != nil {
-				if runner.needsReload(pending.ctx, pending) {
-					if pending.ctx.Err() != nil {
-						break
-					}
+				probeCtx, cancelProbe := context.WithCancel(pending.ctx)
+				stop := context.AfterFunc(ctx, cancelProbe)
+				reload := runner.needsReload(probeCtx, pending)
+				stop()
+				cancelProbe()
+				if ctx.Err() != nil || pending.ctx.Err() != nil {
+					abandon(pending)
+					break
+				}
+				if reload {
 					slog.Debug("reloading", "runner", runner)
 					runnerToExpire = runner
 				} else {
@@ -441,10 +471,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				logutil.Trace("updating free space", "gpu_count", len(gpus), "model", pending.model.ModelPath)
 				s.updateFreeSpace(ctx, pending.ctx, gpus)
 				if ctx.Err() != nil || pending.ctx.Err() != nil {
-					s.discardPendingLoading(pending)
-					if ctx.Err() != nil {
-						return
-					}
+					abandon(pending)
 					break
 				}
 
@@ -474,10 +501,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				// crash falls through to the fail-fast path.
 				if pending.oomRetryAttempted {
 					if !s.evictAllAndWait(ctx, pending.ctx, pendingKey) {
-						s.discardPendingLoading(pending)
-						if ctx.Err() != nil {
-							return
-						}
+						abandon(pending)
 						break
 					}
 					continue
@@ -494,7 +518,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			}
 			enqueued, ok := s.expireIdleRunner(ctx, pending.ctx, runnerToExpire)
 			if !ok {
-				s.discardPendingLoading(pending)
+				abandon(pending)
 				break
 			}
 			if !enqueued {
@@ -503,7 +527,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			// Wait for the unload to happen
 			slog.Debug("waiting for pending requests to complete and unload to occur", "runner", runnerToExpire)
 			if !s.waitForUnload(ctx, pending.ctx, runnerToExpire) {
-				s.discardPendingLoading(pending)
+				abandon(pending)
 				break pendingLoop
 			}
 		}
@@ -664,7 +688,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, s *Scheduler) bool
 		return false
 	}
 	defer runner.refMu.Unlock()
-	if !runner.matchesRequestLocked(pending) {
+	if s.stopped() || !runner.matchesRequestLocked(pending) {
 		return false
 	}
 	runner.refCount++
@@ -1098,11 +1122,14 @@ iGPUScan:
 		req.contextShift = launchContextShift(req.shift, req.model)
 	}
 	runnerName := loadedRunnerName(req.model, llama)
+	// A pointer into req would retain the original request, its HTTP context
+	// and its channels for the entire lifetime of a resident model.
+	runnerOptions := req.opts
 	runner := &runnerRef{
 		modelPath:       req.model.ModelPath,
 		modelKey:        schedulerModelKey(req.model),
 		llama:           llama,
-		Options:         &req.opts,
+		Options:         &runnerOptions,
 		sessionDuration: sessionDuration,
 		gpus:            gpuIDs,
 		discreteGPUs:    discreteGPUs,
@@ -2278,10 +2305,13 @@ func (s *Scheduler) expireRunner(model *Model) {
 
 func (s *Scheduler) requestExpiration(runner *runnerRef) {
 	runner.refMu.Lock()
-	if runner.unloaded {
+	if runner.unloaded || runner.evicting {
 		runner.refMu.Unlock()
 		return
 	}
+	// Explicit unload and OOM recovery must drain existing references.
+	// A concurrent health check must not renew the runner's keep-alive.
+	runner.evicting = true
 	runner.expiresAt = time.Now()
 	if runner.expireTimer != nil {
 		runner.expireTimer.Stop()

@@ -68,6 +68,10 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 		switch c.Name {
 		case "model":
 			paths, err := expandPaths(c.Args, relativeDir)
+			if errors.Is(err, os.ErrNotExist) {
+				req.From = c.Args
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -193,15 +197,36 @@ func expandPaths(path, relativeDir string) ([]string, error) {
 		return nil, err
 	}
 
-	matches, err := filepath.Glob(path)
+	// Prefer a literal path containing brackets, even when a sibling also
+	// matches the pattern (for example, "models[1]" and "models1").
+	if strings.Contains(path, "[") {
+		if _, statErr := os.Stat(path); statErr == nil {
+			return []string{path}, nil
+		}
+	}
+	pattern := path
+	dir, base := filepath.Split(path)
+	if strings.ContainsAny(dir, "*?[") {
+		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+			pattern = globDirEscaper.Replace(dir) + base
+		}
+	}
+	matches, err := filepath.Glob(pattern)
 	if err != nil {
 		return nil, err
 	}
 	if len(matches) == 0 {
+		// Windows rejects wildcard characters even in a Stat call. Treat an
+		// unmatched FROM as a model name, but keep DRAFT strictly file-based.
+		if runtime.GOOS == "windows" && strings.ContainsAny(path, "*?") {
+			return nil, &os.PathError{Op: "glob", Path: path, Err: os.ErrNotExist}
+		}
 		return []string{path}, nil
 	}
 	return matches, nil
 }
+
+var globDirEscaper = strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]")
 
 func fileDigestMapForPaths(paths []string) (map[string]string, error) {
 	files := make(map[string]string)
@@ -229,23 +254,15 @@ func rejectMatchingLocalPath(name, path string, existing []string) error {
 }
 
 func sameLocalPath(a, b string) (bool, error) {
-	aa, err := canonicalLocalPath(a)
+	aa, err := os.Stat(a)
 	if err != nil {
 		return false, err
 	}
-	bb, err := canonicalLocalPath(b)
+	bb, err := os.Stat(b)
 	if err != nil {
 		return false, err
 	}
-	return aa == bb, nil
-}
-
-func canonicalLocalPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(abs)
+	return os.SameFile(aa, bb), nil
 }
 
 func fileDigestMap(path string) (map[string]string, error) {
@@ -331,6 +348,7 @@ func digestForFile(filename string) (string, error) {
 }
 
 func filesForModel(path string) ([]string, error) {
+	path = globDirEscaper.Replace(path)
 	detectContentType := func(path string) (string, error) {
 		f, err := os.Open(path)
 		if err != nil {

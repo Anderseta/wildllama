@@ -34,6 +34,26 @@ func TestRuntimeMemoryErrorsAreFramedAndRequestScoped(t *testing.T) {
 	}
 }
 
+func TestRuntimeLoadResetClearsFailedChildDiagnostics(t *testing.T) {
+	for _, old := range []string{"KV growth: keeping 128 MiB", "host spill denied: old process"} {
+		s := cudaRetryTestRunner()
+		s.launch.modelLayers = 33
+		_, _ = io.WriteString(s.output, "load_tensors: offloaded 1/2 layers to GPU\n"+old+"\n")
+		s.resetLoadAccounting()
+		if got := s.RuntimeMemory(); got.LayersObserved || got.TotalLayers != 33 {
+			t.Fatalf("replacement inherited old layer count: %+v", got)
+		}
+		start := s.status.memoryFailureVersion()
+		if strings.HasPrefix(old, "KV growth: keeping ") {
+			_, _ = io.WriteString(s.output, "ggml_cuda_memory_reservation: GPU 0 allocation denied: request 1 MiB\n")
+		}
+		_, _ = io.WriteString(s.output, "KV growth: cannot commit 42 cells\n")
+		if msg := s.status.memoryFailureSince(start); strings.Contains(msg, old) || !strings.Contains(msg, "42 cells") {
+			t.Fatalf("replacement mixed memory diagnostics: %q", msg)
+		}
+	}
+}
+
 func TestKVReserveDenialIncludesOnlyAdjacentMargin(t *testing.T) {
 	const margin = "KV growth: keeping 0.00 MiB for measured transient allocations and 128.00 MiB of device headroom"
 	const denial = "ggml_cuda_memory_reservation: GPU 0 allocation denied: request 2.00 MiB, driver free 128.00 MiB, headroom 64.00 MiB"

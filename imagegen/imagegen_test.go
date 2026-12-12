@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -570,6 +571,61 @@ func TestIsolatedProcessSuccessAndCancellation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestProgressPanicStopsRunnerAndCleansStaging(t *testing.T) {
+	dir := t.TempDir()
+	p := testProfile(t, dir)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{RunnerPath: exe, WorkDir: filepath.Join(dir, "work"), ModelsDir: filepath.Join(dir, "models"), OutputDir: filepath.Join(dir, "outputs")}
+	engine, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	t.Setenv("WILDIMAGE_FAKE_CHILD", "progress-wait")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := Request{Prompt: "literal --prompt ; &", Seed: 42, OutputPath: filepath.Join(cfg.OutputDir, "result.png")}
+	failed := false
+	_, err = engine.Run(ctx, p, req, func(v Progress) {
+		if failed {
+			t.Error("called the failed observer again")
+		}
+		if v.Phase == "sampling" && v.Current == 1 {
+			failed = true
+			panic("observer error")
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "image progress callback failed") || ctx.Err() != nil || engine.Status().Running {
+		t.Fatalf("observer failure did not stop the child: %v", err)
+	}
+	for _, pattern := range []string{filepath.Join(cfg.WorkDir, "job-*"), filepath.Join(cfg.OutputDir, "*")} {
+		if files, err := filepath.Glob(pattern); err != nil || len(files) != 0 {
+			t.Fatalf("leftovers %v, error %v", files, err)
+		}
+	}
+	t.Setenv("WILDIMAGE_FAKE_CHILD", "generate")
+	if _, err := engine.Run(t.Context(), p, req, nil); err != nil {
+		t.Fatalf("engine did not recover: %v", err)
+	}
+
+	// If the observer fails after a native error, preserve both the exit
+	// status and the validated image that was saved before teardown.
+	t.Setenv("WILDIMAGE_FAKE_CHILD", "late-failure")
+	req.OutputPath = filepath.Join(cfg.OutputDir, "late.png")
+	result, err := engine.Run(t.Context(), p, req, func(v Progress) {
+		if v.Phase == "validating_output" {
+			panic("observer error")
+		}
+	})
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 7 || !strings.Contains(err.Error(), "image progress callback failed") || result.Path != req.OutputPath {
+		t.Fatalf("lost child error or completed asset: %+v, %v", result, err)
 	}
 }
 

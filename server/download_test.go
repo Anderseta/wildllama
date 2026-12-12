@@ -523,3 +523,25 @@ func TestDownloadChunkDetectsStallBeforeFirstByte(t *testing.T) {
 		t.Fatalf("downloadChunk() detected the stall after %v, want less than %v", elapsed, 5*downloadStallTimeout)
 	}
 }
+
+func TestDownloadImmediateProgress(t *testing.T) {
+	b := &blobDownload{Digest: "sha256:" + strings.Repeat("a", 64), Total: 47, done: make(chan struct{}), ready: make(chan struct{})}
+	b.Completed.Store(b.Total)
+	close(b.ready)
+	close(b.done)
+	var got []api.ProgressResponse
+	fn := func(p api.ProgressResponse) { got = append(got, p) }
+	if err := b.Wait(t.Context(), fn); err != nil || len(got) != 1 || got[0].Completed != b.Total || got[0].Total != b.Total || got[0].Digest != b.Digest {
+		t.Fatalf("completed download: err=%v events=%v", err, got)
+	}
+	got = nil
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := b.Wait(ctx, fn); !errors.Is(err, context.Canceled) || len(got) != 0 {
+		t.Fatalf("cancelled download: err=%v events=%v", err, got)
+	}
+	b.err = errors.New("publish failed")
+	if err := b.Wait(t.Context(), fn); !errors.Is(err, b.err) || len(got) != 0 {
+		t.Fatalf("failed download: err=%v events=%v", err, got)
+	}
+}

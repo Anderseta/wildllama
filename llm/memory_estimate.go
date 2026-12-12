@@ -74,7 +74,7 @@ func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, paral
 	if context == math.MaxUint64 {
 		return e
 	}
-	kindK, kindV := resolvedKVCacheTypes(opts)
+	kindK, kindV := resolvedKVCacheTypes(opts, kv.Architecture())
 	swaPattern, swaContext, ok := estimatedSwaContext(kv, layers, context, parallel, opts)
 	if !ok {
 		return e
@@ -247,21 +247,29 @@ func estimateMemoryLayers(kv *gguf.Metadata, layers uint64, opts api.Options) (u
 	}
 }
 
-func resolvedKVCacheTypes(opts api.Options) (string, string) {
-	// A nonempty OLLAMA_KV_CACHE_TYPE becomes explicit CLI flags and therefore
-	// overrides LLAMA_ARG_CACHE_TYPE_K/V. A present empty runner override clears
-	// inheritance, matching NewLlamaServerRunner's environment construction.
-	if common := gpuNativeEnvironment(opts, "OLLAMA_KV_CACHE_TYPE"); common != "" {
+func separateKVCacheTypes(opts api.Options, fallback string) (string, string) {
+	k, v := gpuNativeEnvironment(opts, "LLAMA_ARG_CACHE_TYPE_K"), gpuNativeEnvironment(opts, "LLAMA_ARG_CACHE_TYPE_V")
+	if k == "" {
+		k = fallback
+	}
+	if v == "" {
+		v = fallback
+	}
+	return k, v
+}
+
+func resolvedKVCacheTypes(opts api.Options, architecture string) (string, string) {
+	// The primary runner's common CLI flags override separate native types.
+	// Inkling resolves each bank first, before any optional FP8 preference.
+	common := gpuNativeEnvironment(opts, "OLLAMA_KV_CACHE_TYPE")
+	if common != "" && architecture != inkling2Architecture {
 		common = strings.ToLower(common)
 		return common, common
 	}
-	k, v := gpuNativeEnvironment(opts, "LLAMA_ARG_CACHE_TYPE_K"), gpuNativeEnvironment(opts, "LLAMA_ARG_CACHE_TYPE_V")
-	if k == "" {
-		k = "f16"
+	if common == "" {
+		common = "f16"
 	}
-	if v == "" {
-		v = "f16"
-	}
+	k, v := separateKVCacheTypes(opts, common)
 	return strings.ToLower(k), strings.ToLower(v)
 }
 

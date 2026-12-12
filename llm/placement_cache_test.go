@@ -1,11 +1,44 @@
 package llm
 
 import (
+	"fmt"
+	"io"
 	"testing"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/ml"
 )
+
+func TestObservedPlacementExcludesHostContextAndIncludesAllocator(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_INITIAL_TOKENS", "0")
+	model := loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
+	opts := api.DefaultOptions()
+	devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA", ID: "fixture"}, TotalMemory: 16 << 30}}
+	for index, log := range []string{
+		"llama_kv_cache: CPU KV buffer size = 100.00 MiB\n",
+		"llama_memory_recurrent: CPU RS buffer size = 100.00 MiB\n",
+		"wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":0,\"host_bytes\":1234,\"capacity_bytes\":1234}\n",
+		"",
+	} {
+		runner, writer := kvRuntimeFixture()
+		runner.status = NewStatusWriter(io.Discard)
+		writer.inner = runner.status
+		runner.metadata = model
+		runner.modelPath = fmt.Sprintf("fixture-host-context-%d", index)
+		runner.launch = llamaServerLaunchConfig{numParallel: 1, opts: opts, gpus: devices}
+		_, _ = io.WriteString(writer, "load_tensors: offloaded 33/33 layers to GPU\n"+
+			"load_tensors: CUDA0 model buffer size = 1000.00 MiB\n"+
+			"wildllama_activity {\"kind\":\"memory\",\"stage\":\"cuda\",\"memory\":{\"vram_bytes\":2147483648}}\n"+log)
+		runner.rememberPlacement()
+		bytes, ok := ObservedServerVRAM(runner.modelPath, model, opts, devices, 1, LlamaServerConfig{})
+		if log != "" && ok {
+			t.Fatalf("host context became a full GPU placement: %q", log)
+		}
+		if log == "" && (!ok || bytes <= 2<<30) {
+			t.Fatalf("placement missed observed allocator usage and headroom: %d", bytes)
+		}
+	}
+}
 
 func TestObservedPlacementUsesExactRunnerAndDeviceSignature(t *testing.T) {
 	model := loadTestGGUF(t, map[string]any{"general.architecture": "llama"})

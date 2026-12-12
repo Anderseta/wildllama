@@ -71,18 +71,20 @@ func (s *llamaServerRunner) rememberPlacement() {
 	if initial, err := api.ResolveKVCacheInitialTokens(s.launch.opts); err != nil || initial > 0 {
 		return
 	}
-	if s.launch.numParallel != 1 || s.launch.modelExperts != 0 || len(s.launch.projectors) != 0 || s.launch.draftType != "" || s.launch.forceNoMMProjOffload {
+	if s.launch.numParallel != 1 || s.launch.modelExperts != 0 || len(s.launch.projectors) != 0 || s.launch.draftType != "" || s.launch.forceNoMMProjOffload || s.launch.opts.HostKVRecovery {
 		return
 	}
+	managed, _ := s.status.managedVRAM()
 	s.memoryMu.RLock()
-	bytes := s.memGPU
-	full := s.totalLayers > 0 && s.gpuLayers >= s.totalLayers && s.gpuLayerOverflow == 0 && s.moeRAMWeightLimit == 0
+	bytes := max(s.memGPU, managed)
+	_, host := s.hostContextMemoryLocked()
+	full := s.totalLayers > 0 && s.gpuLayers >= s.totalLayers && s.gpuLayerOverflow == 0 && s.moeRAMWeightLimit == 0 && host == 0
 	s.memoryMu.RUnlock()
 	if !full || bytes == 0 || len(s.launch.gpus) == 0 {
 		return
 	}
 	// Keep allocator headroom; uncertain and partial placements use the old estimate.
-	bytes += max(uint64(64<<20), bytes/10)
+	bytes = vramAdd(bytes, max(uint64(64<<20), bytes/10))
 	key := placementKey(s.modelPath, s.metadata, s.launch.opts, s.launch.gpus, s.launch.numParallel, s.launch.config)
 	placements.Lock()
 	defer placements.Unlock()

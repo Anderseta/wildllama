@@ -618,13 +618,7 @@ func (launch llamaServerLaunchConfig) cacheStorageTypes() (string, string) {
 	if launch.modelArch != inkling2Architecture {
 		return base, base
 	}
-	k, v := gpuNativeEnvironment(launch.opts, "LLAMA_ARG_CACHE_TYPE_K"), gpuNativeEnvironment(launch.opts, "LLAMA_ARG_CACHE_TYPE_V")
-	if k == "" {
-		k = base
-	}
-	if v == "" {
-		v = base
-	}
+	k, v := separateKVCacheTypes(launch.opts, base)
 	if launch.opts.NumGPU != 0 && len(launch.gpus) == 1 &&
 		strings.EqualFold(launch.gpus[0].Library, "cuda") && launch.gpus[0].ComputeMajor == 12 &&
 		gpuNativeEnvironment(launch.opts, "WILDLLAMA_FP8_KV") != "0" &&
@@ -1569,6 +1563,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memCPUMappedModel = 0
 	s.moeRAMWeightLimit = 0
 	s.gpuLayers = 0
+	s.totalLayers = s.launch.modelLayers
 	s.layerPlacementObserved = false
 	s.gpuLayerOverflow = 0
 	for k := range s.vramByDevice {
@@ -1599,6 +1594,8 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 		s.status.activityMu.Lock()
 		s.status.activityTail = nil
 		s.status.activityDiscardingLine = false
+		s.status.lastCUDAReservation = ""
+		s.status.kvReserveDiagnostic = ""
 		s.status.activity = RuntimeActivity{}
 		s.status.activity.setPhase("starting", time.Now().UnixMilli())
 		s.status.activityMu.Unlock()
@@ -1735,7 +1732,11 @@ func (s *llamaServerRunner) getServerStatusRetry(ctx context.Context) (ServerSta
 			if retries >= 10 {
 				return status, fmt.Errorf("no slots available after %d retries", retries)
 			}
-			time.Sleep(5 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return status, ctx.Err()
+			case <-time.After(5 * time.Millisecond):
+			}
 			retries++
 			continue
 		}
@@ -1827,6 +1828,9 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 		pollCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		status, statusErr := s.getServerStatus(pollCtx)
 		cancel()
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("llama-server startup cancelled: %w", err)
+		}
 
 		statusChanged := lastStatus != status
 		if statusChanged && status != ServerStatusReady {
@@ -1847,22 +1851,20 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 			return nil
 		case ServerStatusError:
 			msg := s.lastErrMsg()
-			if isRecoverableOutOfMemoryMessage(msg) || isRecoverableOutOfMemory(statusErr) {
-				lastStatus = status
-				time.Sleep(time.Millisecond * 250)
-				continue
+			if !isRecoverableOutOfMemoryMessage(msg) && !isRecoverableOutOfMemory(statusErr) {
+				if IsOutOfMemoryMessage(msg) {
+					return fmt.Errorf("llama-server reported out-of-memory during startup: %s", msg)
+				}
+				if IsOutOfMemory(statusErr) {
+					return fmt.Errorf("llama-server reported out-of-memory during startup: %w", statusErr)
+				}
 			}
-			if IsOutOfMemoryMessage(msg) {
-				return fmt.Errorf("llama-server reported out-of-memory during startup: %s", msg)
-			}
-			if IsOutOfMemory(statusErr) {
-				return fmt.Errorf("llama-server reported out-of-memory during startup: %w", statusErr)
-			}
-			lastStatus = status
-			time.Sleep(time.Millisecond * 250)
-		default:
-			lastStatus = status
-			time.Sleep(time.Millisecond * 250)
+		}
+		lastStatus = status
+		select {
+		case <-ctx.Done():
+		case <-s.done:
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 }
@@ -1933,7 +1935,7 @@ func (s *llamaServerRunner) convertSchemaGrammar(ctx context.Context, schema jso
 	}
 	res, err := s.httpClient().Do(serverReq)
 	if err != nil {
-		return "", fmt.Errorf("llama-server grammar request failed: %v", err)
+		return "", fmt.Errorf("llama-server grammar request failed: %w", err)
 	}
 	defer res.Body.Close()
 	resBody, err := readNativeReply(res.Body, res.ContentLength)
@@ -2306,6 +2308,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			if !lsResp.Stop {
 				if p := progress.next(lsResp.PromptProgress); p != nil {
 					fn(CompletionResponse{PromptProgress: p})
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
 			}
 
@@ -2367,7 +2372,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		// runner slot forever when a backend keeps the SSE connection alive.
 		// Close before callbacks, which may make a tokenization request.
 		if err := closeTerminalStream(ctx, res.Body, scanner); err != nil {
-			return fmt.Errorf("error closing llama-server response: %v", err)
+			return fmt.Errorf("error closing llama-server response: %w", err)
 		}
 
 		s.status.observeSpeculativeGeneration(speculativeGeneration, finalResp.SpeculativeDraftTokens, finalResp.SpeculativeAcceptedTokens)
@@ -2752,6 +2757,9 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			if len(lsResp.Choices) == 0 || lsResp.Choices[0].FinishReason == nil {
 				if p := progress.next(lsResp.PromptProgress); p != nil {
 					fn(ChatResponse{Message: api.Message{Role: "assistant"}, PromptProgress: p})
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
 			}
 			if len(lsResp.Choices) == 0 {
@@ -2834,7 +2842,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		// End the HTTP body before publishing tools/Done; the backend need not
 		// close the TCP stream for an already completed generation to finish.
 		if err := closeTerminalStream(ctx, res.Body, scanner); err != nil {
-			return fmt.Errorf("error closing llama-server chat response: %v", err)
+			return fmt.Errorf("error closing llama-server chat response: %w", err)
 		}
 
 		s.status.observeSpeculativeGeneration(speculativeGeneration, finalResp.SpeculativeDraftTokens, finalResp.SpeculativeAcceptedTokens)
@@ -3703,21 +3711,23 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	s.memoryMu.RLock()
 	memTotal := s.memTotal
 	memGPU := s.memGPU
+	host := memTotal - min(memTotal, memGPU)
 	memModelFileBacked := s.memModelFileBacked
 	memCPUMappedModel := s.memCPUMappedModel
 	moeRAMWeightLimit := s.moeRAMWeightLimit
 	totalLayers := s.totalLayers
 	gpuLayers := s.gpuLayers
 	gpuLayerOverflow := s.gpuLayerOverflow
+	initialHost, currentHost := s.hostContextMemoryLocked()
 	s.memoryMu.RUnlock()
 
 	managed, observed := s.status.managedVRAM()
 	if observed {
-		memTotal = memTotal - min(memTotal, memGPU) + managed
 		memGPU = managed
 	}
 	if memTotal > 0 || observed {
-		total, vram = memTotal, memGPU
+		host -= min(host, initialHost)
+		vram = memGPU
 		// With mmap, llama-server reports each CPU_Mapped model buffer as the
 		// file-offset span of its CPU-resident tensors. During partial offload
 		// that span covers nearly the whole file (the first and last tensors
@@ -3729,25 +3739,24 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 		if moeRAMWeightLimit > 0 && memCPUMappedModel > 0 {
 			// Managed host tensors reserve addresses across the GGUF files, but only
 			// the locked cache consumes weight RAM. KV and other allocations stay counted.
-			total -= min(total, memCPUMappedModel)
-			total += min(memCPUMappedModel, moeRAMWeightLimit)
+			host -= min(host, memCPUMappedModel)
+			host = vramAdd(host, min(memCPUMappedModel, moeRAMWeightLimit))
 		} else if memCPUMappedModel > 0 {
 			if modelSize := modelFileSize(s.modelPath, s.metadata); modelSize > 0 && memModelFileBacked > modelSize {
-				total -= min(memCPUMappedModel, memModelFileBacked-modelSize)
+				host -= min(host, memCPUMappedModel, memModelFileBacked-modelSize)
 			}
 		}
 		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 && moeRAMWeightLimit == 0 {
-			total = vram
+			// Full layer offload can still use host KV pages or recurrent state.
+			host = 0
 		}
-		return total, vram
+		return vramAdd(host, currentHost, vram), vram
 	}
-	// Fallback: use model file size as a rough proxy
+	// A host KV measurement alone says nothing about the weights. Keep the
+	// file-size estimate until buffer or allocator measurements are available.
 	slog.Debug("llama-server buffer sizes not available, falling back to file size estimate", "model", s.modelPath)
-	if modelSize := modelFileSize(s.modelPath, s.metadata); modelSize > 0 {
-		total = modelSize
-		vram = total
-	}
-	return total, vram
+	vram = modelFileSize(s.modelPath, s.metadata)
+	return vramAdd(vram, currentHost), vram
 }
 
 // memoryParsingWriter wraps an io.Writer and parses llama-server log output

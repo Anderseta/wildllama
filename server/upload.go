@@ -433,6 +433,12 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := manifest.ValidateDigest(layer.Digest); err != nil {
+		return err
+	}
+	if layer.Size < 0 {
+		return errors.New("invalid negative blob size")
+	}
 	requestURL := n.BaseURL()
 	requestURL = requestURL.JoinPath("v2", n.DisplayNamespaceModel(), "blobs", layer.Digest)
 

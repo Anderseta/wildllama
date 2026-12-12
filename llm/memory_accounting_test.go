@@ -132,6 +132,65 @@ func TestMemoryAccountingManagedAggregateDoesNotInventDeviceSplit(t *testing.T) 
 	}
 }
 
+func TestMemoryAccountingHostContextWithAllLayersOnGPU(t *testing.T) {
+	const mib = uint64(1 << 20)
+	runner, writer := kvRuntimeFixture()
+	_, _ = io.WriteString(writer, "load_tensors: offloaded 33/33 layers to GPU\n"+
+		"load_tensors: CUDA0 model buffer size = 500.00 MiB\n"+
+		"llama_kv_cache: CPU KV buffer size = 100.00 MiB\n"+
+		"llama_memory_recurrent: CPU RS buffer size = 20.00 MiB\n")
+	check := func(want uint64) {
+		t.Helper()
+		if total, gpu := runner.MemorySize(); total != want*mib || gpu != 500*mib {
+			t.Fatalf("memory = %d/%d MiB, want %d/500", total/mib, gpu/mib, want)
+		}
+	}
+	check(620)
+	// A later native counter includes the initial bytes, and can grow as
+	// pages spill to host RAM. Do not charge the initial buffer twice.
+	_, _ = io.WriteString(writer, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":0,\"host_bytes\":157286400,\"capacity_bytes\":209715200}\n")
+	check(670)
+	_, _ = io.WriteString(writer, "load_tensors: offloaded 20/33 layers to GPU\n")
+	check(670)
+	_, _ = io.WriteString(writer, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":0,\"host_bytes\":0,\"capacity_bytes\":209715200}\n")
+	check(520)
+	_, _ = io.WriteString(writer, "llama_context: constructing llama_context\n")
+	check(500)
+}
+
+func TestMemoryAccountingKVOnlyPreservesWeightEstimate(t *testing.T) {
+	runner, writer := kvRuntimeFixture()
+	runner.metadata = loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
+	weights := runner.metadata.FileSize()
+	if weights == 0 {
+		t.Fatal("fixture must have a known weight estimate")
+	}
+	// A KV counter can arrive without any parseable buffer or allocator logs.
+	// Growing and reclaiming host pages should leave the weight estimate intact.
+	for _, host := range []uint64{16, 32, 0} {
+		fmt.Fprintf(writer, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":0,\"host_bytes\":%d,\"capacity_bytes\":64}\n", host)
+		if total, gpu := runner.MemorySize(); total != weights+host || gpu != weights {
+			t.Fatalf("KV-only memory = %d/%d, want %d/%d", total, gpu, weights+host, weights)
+		}
+	}
+}
+
+func TestMemoryAccountingRejectsIncompleteAllocatorSamples(t *testing.T) {
+	status := NewStatusWriter(io.Discard)
+	runner := &llamaServerRunner{status: status, memTotal: 200, memGPU: 100}
+	for _, fields := range []string{`{}`, `{"vram_limit_bytes":200}`, `{"vram_bytes":null}`} {
+		fmt.Fprintf(status, "wildllama_activity {\"kind\":\"memory\",\"stage\":\"cuda\",\"memory\":%s}\n", fields)
+		if total, gpu := runner.MemorySize(); total != 200 || gpu != 100 {
+			t.Fatalf("incomplete GPU record %s replaced log accounting: %d/%d", fields, total, gpu)
+		}
+	}
+	_, _ = io.WriteString(status, "wildllama_activity {\"kind\":\"memory\",\"stage\":\"cuda\",\"memory\":{\"vram_bytes\":55}}\n"+
+		"wildllama_activity {\"kind\":\"memory\",\"stage\":\"cuda\",\"memory\":{\"ram_bytes\":9}}\n")
+	if total, gpu := runner.MemorySize(); total != 155 || gpu != 55 {
+		t.Fatalf("incomplete sample erased last allocator reading: %d/%d", total, gpu)
+	}
+}
+
 func TestMemoryAccountingIgnoresOversizedPartialLine(t *testing.T) {
 	runner := &llamaServerRunner{}
 	w := &memoryParsingWriter{runner: runner, inner: io.Discard}

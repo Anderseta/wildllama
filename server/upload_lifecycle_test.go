@@ -327,3 +327,21 @@ func TestBlobUploadCancellationInterruptsRetryBackoff(t *testing.T) {
 	}
 	waitUploadGone(t, uploadKey(n, layer.Digest))
 }
+
+func TestUploadRejectsInvalidLayerBeforeNetwork(t *testing.T) {
+	var calls atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer registry.Close()
+	n, layer, _ := uploadFixture(t, registry.URL)
+	for _, bad := range []manifest.Layer{{Digest: "bad", Size: layer.Size}, {Digest: layer.Digest, Size: -1}} {
+		if err := uploadBlob(t.Context(), n, bad, &registryOptions{Insecure: true}, func(api.ProgressResponse) {}); err == nil {
+			t.Errorf("accepted invalid layer %+v", bad)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Errorf("invalid layers generated %d requests", calls.Load())
+	}
+}

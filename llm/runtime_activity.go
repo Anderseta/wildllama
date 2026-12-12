@@ -80,18 +80,27 @@ type RuntimeMemory struct {
 	cudaObserved   bool
 }
 
+type runtimeMemoryEvent struct {
+	RAMBytes       *uint64 `json:"ram_bytes"`
+	RAMLimitBytes  uint64  `json:"ram_limit_bytes"`
+	VRAMBytes      *uint64 `json:"vram_bytes"`
+	VRAMLimitBytes uint64  `json:"vram_limit_bytes"`
+	SSDBytes       uint64  `json:"ssd_bytes"`
+	H2DBytes       uint64  `json:"h2d_bytes"`
+}
+
 type runtimeEvent struct {
-	Kind            string         `json:"kind"`
-	Phase           string         `json:"phase"`
-	Stage           string         `json:"stage"`
-	Progress        *float64       `json:"progress"`
-	PromptProcessed *uint64        `json:"prompt_processed"`
-	PromptTotal     *uint64        `json:"prompt_total"`
-	GeneratedTokens *uint64        `json:"generated_tokens"`
-	TokensPerSecond *float64       `json:"tokens_per_second"`
-	Name            string         `json:"name"`
-	Layer           *int32         `json:"layer"`
-	Memory          *RuntimeMemory `json:"memory"`
+	Kind            string              `json:"kind"`
+	Phase           string              `json:"phase"`
+	Stage           string              `json:"stage"`
+	Progress        *float64            `json:"progress"`
+	PromptProcessed *uint64             `json:"prompt_processed"`
+	PromptTotal     *uint64             `json:"prompt_total"`
+	GeneratedTokens *uint64             `json:"generated_tokens"`
+	TokensPerSecond *float64            `json:"tokens_per_second"`
+	Name            string              `json:"name"`
+	Layer           *int32              `json:"layer"`
+	Memory          *runtimeMemoryEvent `json:"memory"`
 }
 
 func runtimePhaseAllowed(phase string) bool {
@@ -264,19 +273,22 @@ func (w *StatusWriter) observeActivityLine(line []byte, now int64) {
 			if event.Memory == nil {
 				return
 			}
-			event.Memory.UpdatedAt = now
 			// RAM/SSD counters and CUDA accounting are emitted independently.
+			// Only an explicit zero is evidence of an empty allocator.
+			ram := event.Stage == "ram" && event.Memory.RAMBytes != nil
+			cuda := event.Stage == "cuda" && event.Memory.VRAMBytes != nil
+			if !ram && !cuda {
+				return
+			}
 			if a.Memory == nil {
 				a.Memory = &RuntimeMemory{}
 			}
-			if event.Stage == "ram" {
-				a.Memory.RAMBytes, a.Memory.RAMLimitBytes = event.Memory.RAMBytes, event.Memory.RAMLimitBytes
+			if ram {
+				a.Memory.RAMBytes, a.Memory.RAMLimitBytes = *event.Memory.RAMBytes, event.Memory.RAMLimitBytes
 				a.Memory.SSDBytes, a.Memory.H2DBytes = event.Memory.SSDBytes, event.Memory.H2DBytes
-			} else if event.Stage == "cuda" {
-				a.Memory.VRAMBytes, a.Memory.VRAMLimitBytes = event.Memory.VRAMBytes, event.Memory.VRAMLimitBytes
-				a.Memory.cudaObserved = true
 			} else {
-				return
+				a.Memory.VRAMBytes, a.Memory.VRAMLimitBytes = *event.Memory.VRAMBytes, event.Memory.VRAMLimitBytes
+				a.Memory.cudaObserved = true
 			}
 			a.Memory.UpdatedAt = now
 		default:

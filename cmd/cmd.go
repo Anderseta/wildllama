@@ -453,10 +453,7 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 		if resp.Digest != "" {
 			bar, ok := bars[resp.Digest]
 			if !ok {
-				msg := resp.Status
-				if msg == "" {
-					msg = fmt.Sprintf("pulling %s...", resp.Digest[7:19])
-				}
+				msg := transferProgressMessage("pulling", resp)
 				bar = progress.NewBar(msg, resp.Total, resp.Completed)
 				bars[resp.Digest] = bar
 				p.Add(resp.Digest, bar)
@@ -1112,6 +1109,19 @@ func SignoutHandler(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+func transferProgressMessage(action string, resp api.ProgressResponse) string {
+	if resp.Status != "" {
+		return resp.Status
+	}
+	digest := resp.Digest
+	if value, ok := strings.CutPrefix(digest, "sha256:"); ok && len(value) >= 12 {
+		digest = value[:12]
+	} else if len(digest) > 12 {
+		digest = digest[:12]
+	}
+	return fmt.Sprintf("%s %s...", action, digest)
+}
+
 func PushHandler(cmd *cobra.Command, args []string) error {
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
@@ -1157,10 +1167,7 @@ func PushHandler(cmd *cobra.Command, args []string) error {
 
 			bar, ok := bars[resp.Digest]
 			if !ok {
-				msg := resp.Status
-				if msg == "" {
-					msg = fmt.Sprintf("pushing %s...", resp.Digest[7:19])
-				}
+				msg := transferProgressMessage("pushing", resp)
 				bar = progress.NewBar(msg, resp.Total, resp.Completed)
 				bars[resp.Digest] = bar
 				p.Add(resp.Digest, bar)
@@ -1228,7 +1235,7 @@ func ListHandler(cmd *cobra.Command, args []string) error {
 				size = format.HumanBytes(m.Size)
 			}
 
-			data = append(data, []string{m.Name, m.Digest[:12], size, format.HumanTime(m.ModifiedAt, "Never")})
+			data = append(data, []string{m.Name, m.Digest[:min(12, len(m.Digest))], size, format.HumanTime(m.ModifiedAt, "Never")})
 		}
 	}
 
