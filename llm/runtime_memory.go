@@ -27,6 +27,8 @@ func (s *llamaServerRunner) RuntimeMemory() api.RuntimeMemory {
 	}
 	if observed {
 		result.AllocatedVRAMBytes, result.AllocationSource = managed, "cuda_allocator"
+	} else {
+		result.AllocatedVRAMBytes = s.currentGPUBytesLocked(s.memGPU)
 	}
 	if s.output != nil {
 		result.ProjectorState = s.output.projectorState

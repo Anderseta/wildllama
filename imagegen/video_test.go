@@ -77,6 +77,20 @@ func TestVideoFrameMemoryLimits(t *testing.T) {
 	require.ErrorContains(t, clip.CheckFrameMemory(h3, 32<<30), "perfil permite 512 MiB")
 }
 
+func TestWanVideoChecksLatentLimitAtEffectiveDimensions(t *testing.T) {
+	p := testProfile(t, t.TempDir())
+	p.ModelID, p.MaxRAMMiB = WanRapidT2V, 0
+	r := Request{Prompt: "test", Width: 4096, Height: 4096, Video: &VideoOptions{Frames: 4093, FPS: 16}}
+	require.ErrorContains(t, ValidateRequest(p, r), "tensor de ruído")
+	p.Width, p.Height, r.Width, r.Height = r.Width, r.Height, p.Width, p.Height
+	require.NoError(t, ValidateRequest(p, r))
+	p.ModelID, p.PreserveReferenceSize, p.VisionEncoder = WanRapidI2V, true, p.DiffusionModel
+	p.Width, p.Height = 64, 64
+	r.ReferenceImages = []string{filepath.Join(t.TempDir(), "source.png")}
+	referenceSizeHeader(t, r.ReferenceImages[0], 4096, 4096)
+	require.ErrorContains(t, ValidateRequest(p, r), "tensor de ruído")
+}
+
 func TestWanVideoLateFailurePreservesCompletedFile(t *testing.T) {
 	dir := t.TempDir()
 	exe, err := os.Executable()
@@ -338,6 +352,35 @@ func TestWanRestoresOnlyPublishedSamplerSteps(t *testing.T) {
 	_, _ = w.observe("wildvideo saved step 3/12 in ram", 4)
 	require.Equal(t, 1, w.savedStep)
 }
+
+func TestWanVideoRejectsInvalidFrameBeforePublication(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "wan-five-frames.webm"))
+	require.NoError(t, err)
+	// Damage a non-middle frame while preserving the EBML sizes and count.
+	offset := bytes.LastIndex(data, []byte{0x9d, 0x01, 0x2a}) - 3
+	require.Positive(t, offset)
+	for _, test := range []struct {
+		name string
+		at   int
+		mask byte
+	}{
+		{"laced block", -1, 2},
+		{"broken keyframe", 3, 1},
+		{"frame size disagrees with track", 6, 1},
+		{"truncated first partition", 2, 128},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bad := bytes.Clone(data)
+			bad[offset+test.at] ^= test.mask
+			dir := t.TempDir()
+			partial, target := filepath.Join(dir, "part.webm"), filepath.Join(dir, "video.webm")
+			require.NoError(t, os.WriteFile(partial, bad, 0600))
+			require.Error(t, publishWebM(partial, target, 5, 64, 64, false))
+			require.NoFileExists(t, target)
+		})
+	}
+}
+
 func TestWanVideoOnlyPublishesCompleteOutput(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("testdata", "wan-five-frames.webm"))
 	require.NoError(t, err)

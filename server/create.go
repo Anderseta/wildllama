@@ -129,6 +129,20 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		return
 	}
 
+	// API clients can create a model from existing digests without a HEAD
+	// or upload first. Pending files still need validation on this path.
+	for _, files := range []map[string]string{r.Files, r.DraftFiles} {
+		for file, digest := range files {
+			if err := verifyPendingBlob(c.Request.Context(), digest); err != nil {
+				status := http.StatusInternalServerError
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, errDigestMismatch) {
+					status = http.StatusBadRequest
+				}
+				c.AbortWithStatusJSON(status, gin.H{"error": fmt.Sprintf("verify %s: %v", file, err)})
+				return
+			}
+		}
+	}
 	fileType, err := detectModelTypeFromFiles(r.Files)
 	if err != nil {
 		// Mixed types and blobs the client never uploaded are request errors;

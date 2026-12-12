@@ -72,6 +72,20 @@ func TestStatusWriterAccumulatesErrorLines(t *testing.T) {
 	}
 }
 
+func TestExpertCacheStartupOOMRetryAndFailure(t *testing.T) {
+	w := NewStatusWriter(io.Discard)
+	_, _ = io.WriteString(w, "ggml_backend_sched_reserve: compute buffer allocation failed\n")
+	_, _ = io.WriteString(w, "gpu-exclusive: retrying with 512.00 MiB expert cache after allocation failure; context unchanged\n")
+	if !isRecoverableOutOfMemoryMessage(w.LastError()) {
+		t.Errorf("native expert-cache retry was treated as terminal: %q", w.LastError())
+	}
+	const final = "gpu-exclusive: insufficient VRAM after bounded expert-cache retry; context and model are unchanged: buffer unavailable"
+	_, _ = io.WriteString(w, final+"\n")
+	if !IsOutOfMemoryMessage(final) || isRecoverableOutOfMemoryMessage(w.LastError()) || lastNonEmptyLine(w.LastError()) != final {
+		t.Errorf("final native expert-cache failure was missed: %q", w.LastError())
+	}
+}
+
 func TestIsOutOfMemoryMessage(t *testing.T) {
 	tests := []struct {
 		msg  string

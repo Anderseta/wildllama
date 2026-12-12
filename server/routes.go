@@ -2303,6 +2303,8 @@ func (s *Server) CopyHandler(c *gin.Context) {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("model %q not found", r.Source)})
+	case errors.Is(err, manifest.ErrCopySourceChanged):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, manifest.ErrNoCompatibleManifest):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case err != nil:
@@ -2313,14 +2315,15 @@ func (s *Server) CopyHandler(c *gin.Context) {
 }
 
 func (s *Server) HeadBlobHandler(c *gin.Context) {
-	path, err := manifest.BlobsPath(c.Param("digest"))
+	digest := manifest.NormalizeDigest(c.Param("digest"))
+	path, err := manifest.BlobsPath(digest)
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("blob %q not found", c.Param("digest"))})
+	if err := checkImportBlob(c.Request.Context(), path, digest, -1); errors.Is(err, os.ErrNotExist) || errors.Is(err, errDigestMismatch) {
+		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("blob %q not found", digest)})
 		return
 	} else if err != nil {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -2333,16 +2336,18 @@ func (s *Server) HeadBlobHandler(c *gin.Context) {
 func (s *Server) CreateBlobHandler(c *gin.Context) {
 	downloadCleanupGate.RLock()
 	defer downloadCleanupGate.RUnlock()
-	path, err := manifest.BlobsPath(c.Param("digest"))
+	digest := manifest.NormalizeDigest(c.Param("digest"))
+	path, err := manifest.BlobsPath(digest)
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	_, err = os.Stat(path)
+	size := c.Request.ContentLength
+	err = checkImportBlob(c.Request.Context(), path, digest, size)
 	switch {
-	case errors.Is(err, os.ErrNotExist):
-		// noop
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, errDigestMismatch):
+		// Replace a damaged file only after validating the new payload.
 	case err != nil:
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -2351,16 +2356,18 @@ func (s *Server) CreateBlobHandler(c *gin.Context) {
 		return
 	}
 
-	size := c.Request.ContentLength
 	reservation, err := modelTransfersDisk.reserve(c.Request.Context(), path, max(0, size))
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusInsufficientStorage, gin.H{"error": err.Error(), "code": "insufficient_disk_space", "retryable": false})
 		return
 	}
 	defer reservation.close()
-	reader := &modelDiskReader{source: c.Request.Body, reservation: reservation, unknown: size < 0}
-	layer, err := manifest.NewLayer(reader, "")
-	if err != nil {
+	reader := &modelDiskReader{source: modelBlobReader{context: c.Request.Context(), source: c.Request.Body}, reservation: reservation, unknown: size < 0}
+	if _, err := manifest.ImportLayer(reader, "", digest); err != nil {
+		if errors.Is(err, manifest.ErrLayerDigestMismatch) {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		if imagegen.IsDiskSpaceError(err) {
 			c.AbortWithStatusJSON(http.StatusInsufficientStorage, gin.H{"error": err.Error(), "code": "insufficient_disk_space", "retryable": false})
 			return
@@ -2369,11 +2376,9 @@ func (s *Server) CreateBlobHandler(c *gin.Context) {
 		return
 	}
 
-	if layer.Digest != c.Param("digest") {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("digest mismatch, expected %q, got %q", c.Param("digest"), layer.Digest)})
-		return
-	}
-
+	// An earlier interrupted transfer may have left a verification marker
+	// and metadata belonging to the damaged file.
+	removeGGUFMetadata(digest)
 	c.Status(http.StatusCreated)
 }
 

@@ -108,6 +108,7 @@ func TestSchedulerGroupingNeverChangesMemoryDraftOrAdapterRequirements(t *testin
 		{"draft", func(r *LlmRequest) { r.model.DraftPath = "different" }},
 		{"adapter", func(r *LlmRequest) { r.model.AdapterPaths = []string{"different"} }},
 		{"shift", func(r *LlmRequest) { r.contextShift = false }},
+		{"template", func(r *LlmRequest) { r.disableJinja = true }},
 	} {
 		t.Run(change.name, func(t *testing.T) {
 			next := priorityFixture(t.Context(), "A", false, now)

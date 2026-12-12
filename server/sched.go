@@ -62,10 +62,12 @@ type LlmRequest struct {
 	// contextShift is a llama-server launch attribute resolved from the
 	// request-level shift option before scheduling.
 	contextShift bool
+	disableJinja bool
 	shift        *bool
 }
 
 type Scheduler struct {
+	lifetime       context.Context //nolint:containedctx // tied to scheduler shutdown, independent of HTTP requests
 	stopping       <-chan struct{}
 	admissionMu    sync.Mutex // serializes enqueue with the final queue drain
 	pendingReqCh   chan *LlmRequest
@@ -104,6 +106,23 @@ func (s *Scheduler) stopped() bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// A request can outlive scheduler shutdown. Interrupt in-flight backend
+// operations on either cancellation, without shortening the HTTP lifetime.
+func (s *Scheduler) operationContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if s.lifetime == nil || s.lifetime.Done() == nil {
+		return parent, func() {}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(s.lifetime, cancel)
+	if s.stopped() {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
 	}
 }
 
@@ -154,6 +173,7 @@ var ErrMaxQueue = errors.New("server busy, please try again.  maximum pending re
 func InitScheduler(ctx context.Context) *Scheduler {
 	maxQueue := envconfig.MaxQueue()
 	sched := &Scheduler{
+		lifetime:        ctx,
 		stopping:        ctx.Done(),
 		pendingReqCh:    make(chan *LlmRequest, maxQueue),
 		finishedReqCh:   make(chan *LlmRequest, maxQueue),
@@ -297,6 +317,7 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 		numCtxAuto:      numCtxAuto,
 		numBatchAuto:    numBatchAuto,
 		contextShift:    contextShift,
+		disableJinja:    m.ModelPath != "" && usesOllamaRenderedChat(m),
 		shift:           shift,
 		useMMapAuto:     useMMapAuto && opts.UseMMap != nil,
 		queuedAt:        time.Now(),
@@ -316,8 +337,13 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 	if snapshot := s.loadedSnapshot.Load(); snapshot != nil {
 		runner = snapshot.byKey[key]
 	}
-	if c.Err() == nil && runner != nil && !runner.needsReload(c, req) && req.useLoadedRunner(runner, s) {
-		return req.successCh, req.errCh
+	if c.Err() == nil && runner != nil {
+		probeCtx, cancel := s.operationContext(c)
+		reload := runner.needsReload(probeCtx, req)
+		cancel()
+		if !reload && req.useLoadedRunner(runner, s) {
+			return req.successCh, req.errCh
+		}
 	}
 	// A simultaneous image job permits only the existing healthy reservation
 	// above, never a new model load, profile reload or memory-changing context.
@@ -684,7 +710,11 @@ func (s *Scheduler) expirationTimerFired(ctx context.Context, runner *runnerRef,
 // Wires up a finished event after the request context is completed
 // Updates session duration, and resets expiration timer
 func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, s *Scheduler) bool {
-	if !runner.refMu.lockContext(pending.ctx, pending.ctx) {
+	lifetime := s.lifetime
+	if lifetime == nil {
+		lifetime = pending.ctx
+	}
+	if !runner.refMu.lockContext(pending.ctx, lifetime) {
 		return false
 	}
 	defer runner.refMu.Unlock()
@@ -699,6 +729,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, s *Scheduler) bool
 		runner.expireTimer.Stop()
 		runner.expireTimer = nil
 	}
+	runner.expiresAt = time.Time{}
 	if pending.sessionDuration != nil {
 		runner.sessionDuration = pending.sessionDuration.Duration
 	}
@@ -925,6 +956,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			predicted := estimate.Total()
 			req.contextShift = launchContextShift(req.shift, req.model)
 			config := llamaServerConfigForModel(req.model)
+			req.disableJinja = config.DisableJinja
 			config.ContextShift = req.contextShift
 			// An exact prior signature is useful before placement as well as
 			// preflight. Never borrow observations from a different context,
@@ -1049,7 +1081,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			"overhead", format.HumanBytes2(gpuReserve))
 	}
 
-	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
+	loadCtx, cancelLoad := s.operationContext(req.ctx)
+	gpuIDs, err := llama.Load(loadCtx, systemInfo, loadGpus, requireFull)
+	cancelLoad()
+	if s.stopped() {
+		s.discardPendingLoading(req)
+		req.errCh <- context.Canceled
+		return false
+	}
 	if err != nil {
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			if !requireFull {
@@ -1143,6 +1182,7 @@ iGPUScan:
 		numBatchAuto:    req.numBatchAuto,
 		useMMapAuto:     req.useMMapAuto,
 		contextShift:    req.contextShift,
+		disableJinja:    req.disableJinja,
 		trainContext:    trainContext,
 	}
 	runner.model.Store(req.model)
@@ -1154,6 +1194,13 @@ iGPUScan:
 	runner.refMu.Lock() // hold lock until running or aborted
 
 	s.loadedMu.Lock()
+	if s.stopped() {
+		s.loadedMu.Unlock()
+		runner.refMu.Unlock()
+		s.discardPendingLoading(req)
+		req.errCh <- context.Canceled
+		return false
+	}
 	oldRunner := s.loaded[runner.modelKey]
 	s.activeLoading = nil
 	s.activeActivity = nil
@@ -1171,9 +1218,14 @@ iGPUScan:
 	}
 
 	go func() {
-		err = llama.WaitUntilRunning(req.ctx)
+		waitCtx, cancelWait := s.operationContext(req.ctx)
+		err := llama.WaitUntilRunning(waitCtx)
 		if err == nil {
-			err = req.ctx.Err()
+			err = waitCtx.Err()
+		}
+		cancelWait()
+		if s.stopped() {
+			err = context.Canceled
 		}
 		if err != nil {
 			runner.evicting = true
@@ -1840,6 +1892,7 @@ type runnerRef struct {
 	numBatchAuto bool
 	useMMapAuto  bool
 	contextShift bool
+	disableJinja bool
 	trainContext int
 	*api.Options
 }
@@ -1929,20 +1982,24 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 	if req.model.ModelPath != "" {
 		contextShift = resolveContextShift(req.shift, req.model)
 	}
-	if contextShift && !runner.contextShift {
+	if contextShift && !runner.contextShift || runner.disableJinja != req.disableJinja {
 		return false
 	}
 
 	loaded := runner.model.Load()
 	if loaded == nil ||
+		loaded.IsMLX() != req.model.IsMLX() ||
 		!reflect.DeepEqual(loaded.AdapterPaths, req.model.AdapterPaths) || // have the adapters changed?
 		!reflect.DeepEqual(loaded.ProjectorPaths, req.model.ProjectorPaths) || // have the projectors changed?
-		loaded.DraftPath != req.model.DraftPath || !slices.Equal(loaded.DraftShardPaths, req.model.DraftShardPaths) ||
-		(!loaded.IsMLX() && !reflect.DeepEqual(optsExisting, optsNew)) { // have the runner options changed?
+		loaded.DraftPath != req.model.DraftPath || !slices.Equal(loaded.DraftShardPaths, req.model.DraftShardPaths) {
 		return false
 	}
-
-	return true
+	if loaded.IsMLX() {
+		// MLX captures a soft context limit and CPU mode at client creation.
+		// Use the original values before the GGUF auto-placement adjustments.
+		return runner.Options.NumCtx == req.opts.NumCtx && (runner.Options.NumGPU == 0) == (req.opts.NumGPU == 0)
+	}
+	return reflect.DeepEqual(optsExisting, optsNew)
 }
 
 // Free memory reporting on GPUs can lag for a while even after the runner

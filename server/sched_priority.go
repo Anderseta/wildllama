@@ -31,6 +31,7 @@ type pendingModelAffinity struct {
 	adapterPaths, projectorPaths, draftShardPaths       []string
 	options                                             api.Runner
 	numCtxAuto, numBatchAuto, useMMapAuto, contextShift bool
+	disableJinja                                        bool
 }
 
 func modelAffinity(req *LlmRequest) pendingModelAffinity {
@@ -42,7 +43,7 @@ func modelAffinity(req *LlmRequest) pendingModelAffinity {
 		key: schedulerModelKey(m), runner: m.Runner, draftPath: m.DraftPath,
 		adapterPaths: m.AdapterPaths, projectorPaths: m.ProjectorPaths, draftShardPaths: m.DraftShardPaths,
 		options: req.opts.Runner, numCtxAuto: req.numCtxAuto, numBatchAuto: req.numBatchAuto,
-		useMMapAuto: req.useMMapAuto, contextShift: req.contextShift,
+		useMMapAuto: req.useMMapAuto, contextShift: req.contextShift, disableJinja: req.disableJinja,
 	}
 }
 
@@ -242,6 +243,7 @@ func (first *pendingModelAffinity) compatibleOptions(next *LlmRequest) bool {
 		b.NumGPU = -1
 	}
 	return first.contextShift == next.contextShift &&
+		first.disableJinja == next.disableJinja &&
 		first.runner == next.model.Runner &&
 		reflect.DeepEqual(a, b) &&
 		slices.Equal(first.adapterPaths, next.model.AdapterPaths) &&

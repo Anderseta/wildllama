@@ -8,6 +8,34 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+// currentGPUBytesLocked updates a buffer-log estimate when the native allocator
+// total is unavailable. The target counter replaces all its KV banks together,
+// including the indexer. Recurrent state, weights and expert caches stay live.
+func (s *llamaServerRunner) currentGPUBytesLocked(initial uint64) uint64 {
+	if s.output == nil || s.output.kvCommitted == nil {
+		return initial
+	}
+	for key, buffer := range s.output.buffers {
+		if key.kind == "KV" && isGPUBuffer(key.backend) {
+			initial -= min(initial, buffer.bytes)
+		}
+	}
+	return vramAdd(initial, s.output.kvCommitted.GPUBytes)
+}
+
+// Both native counters are aggregates. Only a single GPU can be assigned
+// the entire observation without guessing how its pages are distributed.
+func (s *llamaServerRunner) deviceBytesLocked(name string, managed uint64, observed bool) uint64 {
+	if len(s.gpus) != 1 {
+		return s.vramByDevice[name]
+	}
+	if observed {
+		return managed
+	}
+	// A single selected GPU can be renumbered as CUDA0 in the child.
+	return s.currentGPUBytesLocked(max(s.memGPU, s.vramByDevice[name]))
+}
+
 // Caller holds memoryMu. A measured target commitment replaces the startup
 // KV buffer size, including when all of its host pages have been reclaimed.
 func (s *llamaServerRunner) hostContextMemoryLocked() (initial, current uint64) {

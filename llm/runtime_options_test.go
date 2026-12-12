@@ -209,6 +209,30 @@ func TestVRAMSavingsAreIndependentRunnerOverrides(t *testing.T) {
 	}
 }
 
+func TestLlamaServerBatchAccountsForNativePhysicalBatch(t *testing.T) {
+	f := loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
+	opts := api.DefaultOptions()
+	opts.NumBatch = 0 // The logical batch is supplied by the native environment.
+	opts.RunnerEnv = map[string]string{"LLAMA_ARG_BATCH": "4096", "LLAMA_ARG_UBATCH": "2048"}
+	for _, tc := range []struct {
+		ubatch int
+		want   uint64
+	}{
+		{0, 2 << 30}, {1024, 768 << 20}, {128, 0},
+	} {
+		opts.NumUbatch = tc.ubatch
+		batch, allowance := LlamaServerBatch(f, opts, true)
+		if batch != 0 || allowance != tc.want {
+			t.Errorf("ubatch %d: batch=%d allowance=%d, want 0/%d", tc.ubatch, batch, allowance, tc.want)
+		}
+	}
+	opts.RunnerEnv["LLAMA_ARG_BATCH"] = "512"
+	opts.NumUbatch = 2048
+	if _, allowance := LlamaServerBatch(f, opts, true); allowance != 0 {
+		t.Fatalf("physical batch exceeded logical batch: %d", allowance)
+	}
+}
+
 func TestLogicalAndPhysicalBatchAreIndependent(t *testing.T) {
 	opts := api.DefaultOptions()
 	opts.NumBatch = 2048

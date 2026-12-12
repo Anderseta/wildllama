@@ -37,6 +37,22 @@ const (
 )
 
 func NewLayer(r io.Reader, mediatype string) (Layer, error) {
+	return newLayer(r, mediatype, "")
+}
+
+var ErrLayerDigestMismatch = errors.New("digest mismatch")
+
+// ImportLayer publishes a missing or damaged blob only after the new bytes
+// match the requested digest. Never remove a mismatched upload by digest:
+// that name may already be shared by unrelated models.
+func ImportLayer(r io.Reader, mediatype, expected string) (Layer, error) {
+	if err := ValidateDigest(expected); err != nil {
+		return Layer{}, err
+	}
+	return newLayer(r, mediatype, NormalizeDigest(expected))
+}
+
+func newLayer(r io.Reader, mediatype, expected string) (Layer, error) {
 	blobs, err := BlobsPath("")
 	if err != nil {
 		return Layer{}, err
@@ -60,7 +76,10 @@ func NewLayer(r io.Reader, mediatype string) (Layer, error) {
 	}
 
 	digest := fmt.Sprintf("sha256:%x", sha256sum.Sum(nil))
-	return publishLayer(temp.Name(), mediatype, digest, n)
+	if expected != "" && digest != expected {
+		return Layer{}, fmt.Errorf("%w, expected %q, got %q", ErrLayerDigestMismatch, expected, digest)
+	}
+	return publishLayer(temp.Name(), mediatype, digest, n, expected != "")
 }
 
 func NewLayerFromFile(path, mediatype string) (Layer, error) {
@@ -80,10 +99,10 @@ func NewLayerFromFile(path, mediatype string) (Layer, error) {
 	}
 
 	digest := fmt.Sprintf("sha256:%x", sha256sum.Sum(nil))
-	return publishLayer(path, mediatype, digest, n)
+	return publishLayer(path, mediatype, digest, n, false)
 }
 
-func publishLayer(path, mediatype, digest string, size int64) (Layer, error) {
+func publishLayer(path, mediatype, digest string, size int64, replace bool) (Layer, error) {
 	blob, err := BlobsPath(digest)
 	if err != nil {
 		return Layer{}, err
@@ -96,7 +115,7 @@ func publishLayer(path, mediatype, digest string, size int64) (Layer, error) {
 		return Layer{}, err
 	case err == nil && !fi.Mode().IsRegular():
 		return Layer{}, fmt.Errorf("layer %s is not a regular file", digest)
-	case err != nil || fi.Size() != size:
+	case err != nil || fi.Size() != size || replace:
 		status = "creating new layer"
 		if err := os.Rename(path, blob); err != nil {
 			return Layer{}, err

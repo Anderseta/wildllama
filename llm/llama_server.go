@@ -106,8 +106,8 @@ func LlamaServerBatch(f *gguf.Model, opts api.Options, completion bool) (int, ui
 		return batch, 0
 	}
 	physical := batch
-	if opts.NumUbatch > 0 && !wholePrompt {
-		physical = min(physical, opts.NumUbatch)
+	if !wholePrompt {
+		physical = physicalGenerationBatch(opts)
 	}
 	return batch, LlamaServerBatchMemory(physical)
 }
@@ -871,10 +871,7 @@ func appendBatchArgs(params []string, opts api.Options, embedding bool, numParal
 	}
 
 	if opts.NumBatch > 0 {
-		ubatch := opts.NumBatch
-		if opts.NumUbatch > 0 {
-			ubatch = min(ubatch, opts.NumUbatch)
-		}
+		ubatch := physicalGenerationBatch(opts)
 		params = append(params, "-b", strconv.Itoa(opts.NumBatch), "-ub", strconv.Itoa(ubatch))
 	} else if opts.NumUbatch > 0 {
 		params = append(params, "-ub", strconv.Itoa(opts.NumUbatch))
@@ -3687,10 +3684,7 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	infos := make([]ml.DeviceInfo, len(s.gpus))
 	for i, gpu := range s.gpus {
 		infos[i] = gpu
-		used := s.vramByDevice[gpu.Name]
-		if observed && len(s.gpus) == 1 {
-			used = managed
-		}
+		used := s.deviceBytesLocked(gpu.Name, managed, observed)
 
 		// Our accounting: total minus what we allocated
 		var accountedFree uint64
@@ -3720,10 +3714,16 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 // post-load buffer logs. CUDA accounting includes graph pools and the current
 // expert cache, but not driver allocations or other processes.
 func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
+	managed, observed := s.status.managedVRAM()
 	s.memoryMu.RLock()
 	memTotal := s.memTotal
 	memGPU := s.memGPU
 	host := memTotal - min(memTotal, memGPU)
+	if observed {
+		memGPU = managed
+	} else {
+		memGPU = s.currentGPUBytesLocked(memGPU)
+	}
 	memModelFileBacked := s.memModelFileBacked
 	memCPUMappedModel := s.memCPUMappedModel
 	moeRAMWeightLimit := s.moeRAMWeightLimit
@@ -3733,10 +3733,6 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	initialHost, currentHost := s.hostContextMemoryLocked()
 	s.memoryMu.RUnlock()
 
-	managed, observed := s.status.managedVRAM()
-	if observed {
-		memGPU = managed
-	}
 	if memTotal > 0 || observed {
 		host -= min(host, initialHost)
 		vram = memGPU
@@ -3764,10 +3760,10 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 		}
 		return vramAdd(host, currentHost, vram), vram
 	}
-	// A host KV measurement alone says nothing about the weights. Keep the
+	// A KV measurement alone says nothing about the weights. Keep the
 	// file-size estimate until buffer or allocator measurements are available.
 	slog.Debug("llama-server buffer sizes not available, falling back to file size estimate", "model", s.modelPath)
-	vram = modelFileSize(s.modelPath, s.metadata)
+	vram = vramAdd(modelFileSize(s.modelPath, s.metadata), memGPU)
 	return vramAdd(vram, currentHost), vram
 }
 
@@ -4052,10 +4048,7 @@ func (s *llamaServerRunner) VRAMByGPU(id ml.DeviceID) uint64 {
 	// --list-devices stdout, which matches the buffer log prefix.
 	for _, gpu := range s.gpus {
 		if gpu.DeviceID == id {
-			if observed && len(s.gpus) == 1 {
-				return managed
-			}
-			return s.vramByDevice[gpu.Name]
+			return s.deviceBytesLocked(gpu.Name, managed, observed)
 		}
 	}
 	return 0

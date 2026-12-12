@@ -226,7 +226,7 @@ func TestOutputPNGRejectsTruncationAndCorruption(t *testing.T) {
 }
 
 func TestIsolatedProcessPreservesCompleteOutputOnLateFailure(t *testing.T) {
-	for _, mode := range []string{"late-failure", "saved-wait", "truncated-output"} {
+	for _, mode := range []string{"late-failure", "saved-wait", "cancel-validating", "truncated-output"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			profile := testProfile(t, dir)
@@ -245,7 +245,8 @@ func TestIsolatedProcessPreservesCompleteOutputOnLateFailure(t *testing.T) {
 			output := filepath.Join(dir, "outputs", "result.png")
 			request := Request{Prompt: "literal --prompt ; & $(do not execute)", Seed: 42, OutputPath: output}
 			result, err := engine.Run(ctx, profile, request, func(progress Progress) {
-				if mode == "saved-wait" && progress.Phase == "saving" {
+				if (mode == "saved-wait" && progress.Phase == "saving") ||
+					(mode == "cancel-validating" && progress.Phase == "validating_output") {
 					cancel()
 				}
 			})
@@ -261,7 +262,7 @@ func TestIsolatedProcessPreservesCompleteOutputOnLateFailure(t *testing.T) {
 				}
 				return
 			}
-			if mode == "saved-wait" && !errors.Is(err, context.Canceled) {
+			if (mode == "saved-wait" || mode == "cancel-validating") && !errors.Is(err, context.Canceled) {
 				t.Fatal("cancellation error was lost", err)
 			}
 			if result.Path != output || result.Width != 64 || result.Height != 64 {

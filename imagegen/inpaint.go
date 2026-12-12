@@ -130,7 +130,15 @@ func writeInpaintMask(mask *image.Gray, dir string, w, h int, crop image.Rectang
 	var scaled *image.Gray
 	if crop.Empty() {
 		scaled = scaleInpaintMask(mask, w, h)
-	} else {
+		// A thin stroke can fall between every nearest-neighbor sample.
+		// Only when the work mask vanished, project its marked cells using
+		// the same coverage rule as a crop. Keep the final mask unchanged.
+		if (mask.Rect.Dx() > w || mask.Rect.Dy() > h) && bytes.Count(scaled.Pix, []byte{0}) == len(scaled.Pix) {
+			original = mask.Rect.Size()
+			crop = image.Rectangle{Max: original}
+		}
+	}
+	if !crop.Empty() {
 		scaled = image.NewGray(image.Rect(0, 0, w, h))
 		// Cover even a one-pixel mark when reducing the work canvas. Final
 		// compositing still uses the original mask at original resolution.

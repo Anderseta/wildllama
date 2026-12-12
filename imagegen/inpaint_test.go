@@ -136,6 +136,27 @@ func encodedInpaintPNG(t *testing.T, img image.Image) []byte {
 	return buf.Bytes()
 }
 
+func TestUncroppedInpaintReductionPreservesTinySelection(t *testing.T) {
+	// Neither mark is a nearest-neighbor sample on the reduced work canvas.
+	mask := image.NewGray(image.Rect(0, 0, 128, 128))
+	mask.SetGray(0, 0, color.Gray{Y: 255})
+	mask.SetGray(126, 126, color.Gray{Y: 255})
+	dir := t.TempDir()
+	if err := writeInpaintMask(mask, dir, 64, 64, image.Rectangle{}, image.Point{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "mask.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := image.NewGray(image.Rect(0, 0, 64, 64))
+	work.SetGray(0, 0, color.Gray{Y: 255})
+	work.SetGray(63, 63, color.Gray{Y: 255})
+	if !bytes.Equal(got, encodedInpaintPNG(t, work)) {
+		t.Fatal("the reduced work mask lost selected cells or exposed unselected cells")
+	}
+}
+
 func TestUncroppedInpaintMaskPNG(t *testing.T) {
 	// The subimage has a nonzero origin and a stride larger than its width.
 	raw := image.NewGray(image.Rect(0, 0, 24, 18))

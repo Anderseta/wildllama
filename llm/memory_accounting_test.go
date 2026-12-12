@@ -132,6 +132,47 @@ func TestMemoryAccountingManagedAggregateDoesNotInventDeviceSplit(t *testing.T) 
 	}
 }
 
+func TestMemoryAccountingLiveGPUContextWithoutAllocator(t *testing.T) {
+	const mib = uint64(1 << 20)
+	runner, writer := kvRuntimeFixture()
+	id := ml.DeviceID{ID: "0", Library: "CUDA"}
+	runner.gpus = []ml.DeviceInfo{{DeviceID: id, Name: "CUDA0", TotalMemory: 8192 * mib}}
+	_, _ = io.WriteString(writer, "using device CUDA0 (GPU) (0000:01:00.0) - 8000 MiB free\n"+
+		"load_tensors: CUDA0 model buffer size = 2000.00 MiB\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 320.00 MiB\n"+
+		"operator (): creating indexer KV cache, size = 131072 cells\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 80.00 MiB\n"+
+		"llama_memory_recurrent: CUDA0 RS buffer size = 50.00 MiB\n"+
+		"gpu-exclusive: 500.00 MiB bounded expert cache\n")
+	check := func(gpuMiB, hostMiB uint64) {
+		t.Helper()
+		want := gpuMiB * mib
+		total, gpu := runner.MemorySize()
+		device := runner.VRAMByGPU(id)
+		free := runner.GetDeviceInfos(t.Context())[0].FreeMemory
+		report := runner.RuntimeMemory()
+		if gpu != want || total != want+hostMiB*mib || device != want || free != 8000*mib-want ||
+			report.AllocatedVRAMBytes != want || report.GPU.KVBytes != 400*mib {
+			t.Fatalf("want %d MiB GPU + %d MiB host; total=%d gpu=%d device=%d free=%d report=%+v",
+				gpuMiB, hostMiB, total/mib, gpu/mib, device/mib, free/mib, report)
+		}
+	}
+	check(2950, 0)
+	for _, kv := range []uint64{1200, 200, 0} {
+		fmt.Fprintf(writer, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":%d,\"host_bytes\":%d,\"capacity_bytes\":%d}\n", kv*mib, 128*mib, 2048*mib)
+		check(2550+kv, 128)
+	}
+	runner.gpus[0].Name = "CUDA1"
+	if got := runner.VRAMByGPU(id); got != 2550*mib {
+		t.Fatalf("single device renumbered by the child lost non-KV allocations: %d MiB", got/mib)
+	}
+	runner.gpus[0].Name = "CUDA0"
+	// An aggregate allocator counter already includes all cache pages.
+	runner.status = NewStatusWriter(io.Discard)
+	fmt.Fprintf(runner.status, "wildllama_activity {\"kind\":\"memory\",\"stage\":\"cuda\",\"memory\":{\"vram_bytes\":%d}}\n", 3333*mib)
+	check(3333, 128)
+}
+
 func TestMemoryAccountingHostContextWithAllLayersOnGPU(t *testing.T) {
 	const mib = uint64(1 << 20)
 	runner, writer := kvRuntimeFixture()
@@ -167,10 +208,10 @@ func TestMemoryAccountingKVOnlyPreservesWeightEstimate(t *testing.T) {
 	}
 	// A KV counter can arrive without any parseable buffer or allocator logs.
 	// Growing and reclaiming host pages should leave the weight estimate intact.
-	for _, host := range []uint64{16, 32, 0} {
-		fmt.Fprintf(writer, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":0,\"host_bytes\":%d,\"capacity_bytes\":64}\n", host)
-		if total, gpu := runner.MemorySize(); total != weights+host || gpu != weights {
-			t.Fatalf("KV-only memory = %d/%d, want %d/%d", total, gpu, weights+host, weights)
+	for _, kv := range []struct{ gpu, host uint64 }{{0, 16}, {0, 32}, {16, 16}, {32, 0}, {0, 0}} {
+		fmt.Fprintf(writer, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":%d,\"host_bytes\":%d,\"capacity_bytes\":64}\n", kv.gpu, kv.host)
+		if total, gpu := runner.MemorySize(); total != weights+kv.host+kv.gpu || gpu != weights+kv.gpu {
+			t.Fatalf("KV-only memory = %d/%d, want %d/%d", total, gpu, weights+kv.host+kv.gpu, weights+kv.gpu)
 		}
 	}
 }

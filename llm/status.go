@@ -94,6 +94,10 @@ var errorPrefixes = []string{
 	"llama_init_from_model:",
 }
 
+// The native MoE runner can recover a failed allocation by shrinking only
+// its expert cache. Keep that retry distinct from a failed final attempt.
+const expertCacheRetry = "mib expert cache after allocation failure; context unchanged"
+
 var outOfMemorySubstrings = []string{
 	"out of memory",
 	"out of device memory",
@@ -113,10 +117,13 @@ var outOfMemorySubstrings = []string{
 	"memory budget exhausted",
 	"kv growth: cannot commit ",
 	"cuda compute pool exhausted",
+	expertCacheRetry,
+	"insufficient vram after bounded expert-cache retry",
 }
 
 var recoverableOutOfMemorySubstrings = []string{
 	"retrying without pipeline parallelism",
+	expertCacheRetry,
 }
 
 func IsOutOfMemory(err error) bool {

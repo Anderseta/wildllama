@@ -1005,7 +1005,7 @@ func readManifestBlob(digest string) ([]byte, error) {
 		return nil, err
 	}
 
-	data, err := os.ReadFile(blobPath)
+	data, err := ReadMetadataFile(blobPath)
 	if err != nil {
 		return nil, err
 	}
@@ -1155,6 +1155,34 @@ func writeManifestList(name model.Name, refs []Manifest, preserveLegacy bool) (s
 	return digest, WriteManifestData(name, data)
 }
 
+var ErrCopySourceChanged = errors.New("source model changed during copy")
+
+// WriteManifestCopy rechecks the source under the same lock that serializes
+// publication and pruning. Preparing a local subset of a list may take time,
+// during which its old layers could have lost their last reference.
+func WriteManifestCopy(src, dst model.Name, snapshot, prepared []byte) error {
+	if !src.IsFullyQualified() {
+		return model.Unqualified(src)
+	}
+	if !dst.IsFullyQualified() {
+		return model.Unqualified(dst)
+	}
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	path, root, err := resolveManifestPath(src)
+	if err != nil {
+		return err
+	}
+	current, _, _, err := readVerifiedManifestLocked(path, root)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, snapshot) {
+		return ErrCopySourceChanged
+	}
+	return writeManifestDataLocked(dst, prepared, true)
+}
+
 func writeManifestData(name model.Name, data []byte, removeLegacy bool) error {
 	if !name.IsFullyQualified() {
 		return model.Unqualified(name)
@@ -1162,7 +1190,10 @@ func writeManifestData(name model.Name, data []byte, removeLegacy bool) error {
 
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
+	return writeManifestDataLocked(name, data, removeLegacy)
+}
 
+func writeManifestDataLocked(name model.Name, data []byte, removeLegacy bool) error {
 	digest, err := writeManifestBlob(data)
 	if err != nil {
 		return err
@@ -1304,6 +1335,9 @@ func linkManifest(name model.Name, digest string) error {
 }
 
 func writeManifestBlob(data []byte) (string, error) {
+	if len(data) > MaxMetadataBytes {
+		return "", ErrMetadataTooLarge
+	}
 	sum := sha256.Sum256(data)
 	digest := fmt.Sprintf("sha256:%x", sum)
 
@@ -1311,7 +1345,7 @@ func writeManifestBlob(data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if existing, err := os.ReadFile(blobPath); err == nil && bytes.Equal(existing, data) {
+	if existing, err := ReadMetadataFile(blobPath); err == nil && bytes.Equal(existing, data) {
 		return digest, nil
 	}
 
@@ -1338,7 +1372,7 @@ func writeManifestBlob(data []byte) (string, error) {
 	}
 	if err := os.Rename(tempName, blobPath); err != nil {
 		// Accept a racing identical blob; otherwise leave it untouched.
-		if existing, readErr := os.ReadFile(blobPath); readErr == nil && bytes.Equal(existing, data) {
+		if existing, readErr := ReadMetadataFile(blobPath); readErr == nil && bytes.Equal(existing, data) {
 			return digest, nil
 		}
 		return "", err
@@ -1486,7 +1520,7 @@ func (m *unverifiedManifestFile) verifiedFile() (*os.File, string, error) {
 // verifiedData reads and checks the file in one pass, then closes it.
 func (m *unverifiedManifestFile) verifiedData() ([]byte, string, error) {
 	defer m.file.Close()
-	data, err := io.ReadAll(m.file)
+	data, err := ReadMetadata(m.file, -1)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1535,7 +1569,7 @@ func openManifestFileLocked(path, root string) (*unverifiedManifestFile, error) 
 		if runtime.GOOS == "windows" {
 			readPath = blobPath
 		}
-		f, err := os.Open(readPath)
+		f, err := openMetadataFile(readPath)
 		if err != nil {
 			return nil, err
 		}
@@ -1560,12 +1594,18 @@ func openManifestFileLocked(path, root string) (*unverifiedManifestFile, error) 
 		return nil, fmt.Errorf("manifest path %q resolves outside manifest directory", path)
 	}
 
-	f, err := os.Open(path)
+	f, err := openMetadataFile(path)
 	if err != nil {
 		return nil, err
 	}
 
-	return &unverifiedManifestFile{file: f}, nil
+	// A direct digest or prefix lookup resolves to a regular blob. Check
+	// its original name just as we check a manifest symlink's target.
+	var expected string
+	if filepath.Dir(path) == root && blobFilenamePattern.MatchString(filepath.Base(path)) {
+		expected = strings.ToLower(strings.TrimPrefix(filepath.Base(path), "sha256-"))
+	}
+	return &unverifiedManifestFile{file: f, expectedDigest: expected}, nil
 }
 
 // MigrateManifestLinks moves legacy named manifests into manifests-v2. This is currently unwired but

@@ -1717,3 +1717,63 @@ func TestCancelledTensorPullSurvivesPruneUntilPublication(t *testing.T) {
 		t.Fatalf("pins after success: %v %v", pins, err)
 	}
 }
+
+func TestCopyMissingModelOntoItself(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	name := model.ParseName("missing-model")
+	if _, err := CopyModel(name, name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing copy returned %v", err)
+	}
+}
+
+func TestRequiresRejectsModelWeightsAsConfig(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	layer, err := manifest.NewLayer(strings.NewReader("{}"), manifest.MediaTypeImageConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer.Size = 36 << 30
+	err = checkModelRequires(t.Context(), model.ParseName("test"), &manifest.Manifest{Config: layer}, &registryOptions{})
+	if err == nil || !strings.Contains(err.Error(), "metadata") {
+		t.Fatalf("oversized config: %v", err)
+	}
+}
+
+func TestCopyModelSnapshotCannotOutliveSource(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	src, dst := model.ParseName("src"), model.ParseName("dst")
+	makeModel := func(n model.Name, text string) []byte {
+		cfg, err := manifest.NewLayer(strings.NewReader("{}"), manifest.MediaTypeImageConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layer, err := manifest.NewLayer(strings.NewReader(text), manifest.MediaTypeImageModel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := manifest.WriteManifest(n, cfg, []manifest.Layer{layer}); err != nil {
+			t.Fatal(err)
+		}
+		data, err := manifest.ReadManifestData(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	original := makeModel(src, "source weights")
+	existing := makeModel(dst, "destination weights")
+	if _, err := manifest.RemoveNamed(src); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"deleted", "updated"} {
+		if mode == "updated" {
+			makeModel(src, "replacement weights")
+		}
+		if _, err := publishModelCopy(src, dst, original); err == nil {
+			t.Errorf("copied a snapshot with removed weights after source %s", mode)
+		}
+		if got, err := manifest.ReadManifestData(dst); err != nil || !bytes.Equal(got, existing) {
+			t.Errorf("destination changed after source %s: %v", mode, err)
+		}
+	}
+}

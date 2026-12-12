@@ -309,6 +309,31 @@ func EmbeddedVideoParameters(file *os.File, frames int) ([]byte, error) {
 	return data, err
 }
 
+// Native output uses independently decodable VP8 keyframes. Check the fixed
+// header and the declared partition extent without decoding the whole clip.
+func checkVideoKeyframe(r io.Reader, size int64, width, height int) error {
+	var header [10]byte
+	if size < int64(len(header)) {
+		return io.ErrUnexpectedEOF
+	}
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return err
+	}
+	if header[0]&1 != 0 || string(header[3:6]) != "\x9d\x01\x2a" {
+		return errors.New("invalid VP8 keyframe")
+	}
+	w := int(binary.LittleEndian.Uint16(header[6:]) & 0x3fff)
+	h := int(binary.LittleEndian.Uint16(header[8:]) & 0x3fff)
+	if w != width || h != height {
+		return fmt.Errorf("invalid VP8 frame: expected %dx%d, found %dx%d", width, height, w, h)
+	}
+	partition := int64(binary.LittleEndian.Uint32(header[:])&0xffffff) >> 5
+	if partition == 0 || partition > size-int64(len(header)) {
+		return errors.New("invalid VP8 first partition size")
+	}
+	return nil
+}
+
 func scanVideoWebM(file *os.File, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte) error {
 	info, err := file.Stat()
 	if err != nil {
@@ -398,10 +423,16 @@ func scanVideoWebM(file *os.File, frames, width, height int, requireAudio bool, 
 				if err := walk(pos, pos+size, id); err != nil {
 					return err
 				}
-			case (parent == 0x1f43b675 && id == 0xa3 || parent == 0xa0 && id == 0xa1) && size > 4:
+			case parent == 0x1f43b675 && id == 0xa3 || parent == 0xa0 && id == 0xa1:
+				if size <= 4 {
+					return io.ErrUnexpectedEOF
+				}
 				track, _, err := webmVint(r, false)
 				if err != nil {
 					return err
+				}
+				if position()+3 >= pos+size {
+					return io.ErrUnexpectedEOF
 				}
 				if track != 1 {
 					// The native muxer writes video on track 1 and H3 PCM on track 2.
@@ -409,19 +440,25 @@ func scanVideoWebM(file *os.File, frames, width, height int, requireAudio bool, 
 					start = pos + size
 					continue
 				}
-				if middle != nil && count == frames/2 {
+				extract := middle != nil && count == frames/2
+				if width > 0 || extract {
 					var h [3]byte
 					if _, err = io.ReadFull(r, h[:]); err != nil {
 						return err
 					}
 					offset := position()
-					if h[2]&6 != 0 || offset > pos+size {
+					if h[2]&6 != 0 {
 						return errors.New("unsupported laced video frame")
 					}
-					if err := middle(offset, pos+size-offset); err != nil {
-						return err
+					if extract {
+						if err := middle(offset, pos+size-offset); err != nil {
+							return err
+						}
+						return found
 					}
-					return found
+					if err := checkVideoKeyframe(r, pos+size-offset, width, height); err != nil {
+						return fmt.Errorf("video frame %d: %w", count+1, err)
+					}
 				}
 				count++
 			}

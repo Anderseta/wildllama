@@ -1676,3 +1676,35 @@ func TestReadConfig(t *testing.T) {
 		t.Fatal("ReadConfig(missing.json) returned nil error")
 	}
 }
+
+func TestManifestDigestLookupRejectsSubstitutedContent(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	digest := writeManifestBlobForTest(t, []byte(`{"schemaVersion":2,"layers":[]}`))
+	path, err := BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"schemaVersion":2,"layers":[],"runner":"other"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{strings.Replace(digest, ":", "-", 1), digest[7:23]} {
+		if _, err := ReadManifestData(model.ParseName(ref)); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+			t.Errorf("substituted %s: %v", ref, err)
+		}
+	}
+}
+
+func TestBoundedMetadataRead(t *testing.T) {
+	for _, tc := range []struct {
+		size  int64
+		input string
+		read  int
+		ok    bool
+	}{{4, "abcd", 4, true}, {3, "abcde!", 5, false}, {-1, "abcdef", 5, false}, {5, "abcde", 0, false}} {
+		r := strings.NewReader(tc.input)
+		got, err := readMetadataLimit(r, tc.size, 4)
+		if tc.ok && (err != nil || string(got) != tc.input) || !tc.ok && (!errors.Is(err, ErrMetadataTooLarge) || got != nil) || len(tc.input)-r.Len() != tc.read {
+			t.Errorf("size %d read %d data %q err %v", tc.size, len(tc.input)-r.Len(), got, err)
+		}
+	}
+}

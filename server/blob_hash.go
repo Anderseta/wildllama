@@ -86,3 +86,31 @@ func hashModelBlob(ctx context.Context, source io.Reader) (string, int64, error)
 	}
 	return fmt.Sprintf("sha256:%x", h.Sum(nil)), n, nil
 }
+
+func verifyPendingBlob(ctx context.Context, digest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pending, err := blobVerificationPending(digest)
+	if err != nil || !pending {
+		return err
+	}
+	return verifyBlobContext(ctx, digest)
+}
+
+// A known digest is normally a cheap metadata lookup. Only hash existing
+// weights for a pending verification or when a client reports a different
+// size. A stale size alone must never authorize replacing healthy weights.
+func checkImportBlob(ctx context.Context, path, digest string, size int64) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("blob %q is not a regular file", digest)
+	}
+	if size >= 0 && info.Size() != size {
+		return verifyBlobContext(ctx, digest)
+	}
+	return verifyPendingBlob(ctx, digest)
+}

@@ -297,11 +297,16 @@ func ValidateRequest(p Profile, r Request) error {
 }
 
 func prepareImageRequest(p Profile, r Request) (Profile, *image.Gray, error) {
+	// Wan's native noise tensor limit depends on the final canvas, including
+	// request overrides and reference-size selection.
+	p, err := ResolveProfileDimensions(p, r)
+	if err != nil {
+		return p, nil, err
+	}
 	if err := validateVideoMode(p, r); err != nil {
 		return p, nil, err
 	}
 	var mask *image.Gray
-	var err error
 	if r.Inpaint != nil {
 		if len(r.ReferenceImages) == 0 {
 			return p, nil, errors.New("inpaint requires a reference")
@@ -313,10 +318,6 @@ func prepareImageRequest(p Profile, r Request) (Profile, *image.Gray, error) {
 	}
 	if r.CPUOnly && !p.OffloadToCPU {
 		return p, nil, errors.New("CPU image admission requires enabled RAM offload")
-	}
-	p, err = ResolveProfileDimensions(p, r)
-	if err != nil {
-		return p, nil, err
 	}
 	p = p.WithLoRASampling()
 	return p, mask, validateImageInputs(p, r)
@@ -973,6 +974,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		if mode == imageRAMCPU {
 			attentionUsed = "cpu"
 		}
+		if runErr == nil {
+			runErr = ctx.Err()
+		}
 		return Result{Path: finalPath, MIMEType: "video/webm", VideoAttentionUsed: attentionUsed, Width: p.Width, Height: p.Height, Seed: seed, DurationSeconds: time.Since(start).Seconds(), RunnerRevision: runnerStatus.Revision}, runErr
 	}
 	if !pngValidated {
@@ -1007,6 +1011,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	// while still reporting cancellation/failure and restoring the chat model.
 	if runErr != nil {
 		return result, runErr
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
 	if mode == imageRAMGPU {
 		result.GPUResidentFailedAtMiB = residentFailedAt

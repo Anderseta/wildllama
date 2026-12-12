@@ -197,37 +197,46 @@ func estimatedSwaContext(kv *gguf.Metadata, layers, context uint64, parallel int
 	if !ok {
 		return nil, 0, false
 	}
-	envSize := func(key string, fallback uint64) uint64 {
-		if raw := gpuNativeEnvironment(opts, key); raw != "" {
-			value, err := strconv.ParseUint(raw, 10, 64)
-			if err != nil || value == 0 {
-				return math.MaxUint64
-			}
-			return value
-		}
-		return fallback
-	}
-	batch := envSize("LLAMA_ARG_BATCH", 2048)
-	if opts.NumBatch > 0 {
-		batch = uint64(opts.NumBatch)
-	}
-	physical := envSize("LLAMA_ARG_UBATCH", 512)
-	if opts.NumBatch > 0 {
-		physical = batch
-	}
-	if opts.NumUbatch > 0 {
-		physical = uint64(opts.NumUbatch)
-	}
-	if batch == math.MaxUint64 || physical == math.MaxUint64 {
+	batch := physicalGenerationBatch(opts)
+	if batch <= 0 {
 		return nil, 0, false
 	}
-	physical = min(context, batch, physical)
+	physical := min(context, uint64(batch))
 	streams, sequences := uint64(parallel), uint64(1)
 	if unified {
 		streams, sequences = 1, uint64(parallel)
 	}
 	cells := vramMul(vramRoundUp(min(context/streams, vramAdd(vramMul(window, sequences), physical)), 256), streams)
 	return pattern, cells, cells != math.MaxUint64
+}
+
+// Match appendBatchArgs without changing the flags sent to the child. An
+// explicit logical batch also supplies -ub. Otherwise the native environment
+// and defaults supply each missing value independently.
+func physicalGenerationBatch(opts api.Options) int {
+	envSize := func(key string, fallback int) int {
+		raw := gpuNativeEnvironment(opts, key)
+		if raw == "" {
+			return fallback
+		}
+		n, err := strconv.ParseUint(raw, 10, 31)
+		if err != nil {
+			return 0
+		}
+		return int(n)
+	}
+	logical, physical := opts.NumBatch, opts.NumUbatch
+	if logical > 0 {
+		if physical <= 0 {
+			physical = logical
+		}
+	} else {
+		logical = envSize("LLAMA_ARG_BATCH", 2048)
+		if physical <= 0 {
+			physical = envSize("LLAMA_ARG_UBATCH", 512)
+		}
+	}
+	return min(logical, physical)
 }
 
 func estimateMemoryLayers(kv *gguf.Metadata, layers uint64, opts api.Options) (uint64, uint64, bool) {

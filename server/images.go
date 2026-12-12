@@ -896,21 +896,23 @@ func CopyModel(src, dst model.Name) (string, error) {
 		return "", model.Unqualified(src)
 	}
 
-	if src.Filepath() == dst.Filepath() {
-		return "", nil
-	}
-
 	data, err := manifest.ReadManifestData(src)
 	if err != nil {
 		return "", err
 	}
+	if src.Filepath() == dst.Filepath() {
+		return "", nil
+	}
+	return publishModelCopy(src, dst, data)
+}
 
-	data, warning, err := narrowManifestListToLocal(data)
+func publishModelCopy(src, dst model.Name, snapshot []byte) (string, error) {
+	data, warning, err := narrowManifestListToLocal(snapshot)
 	if err != nil {
 		return "", err
 	}
 
-	if err := manifest.WriteManifestData(dst, data); err != nil {
+	if err := manifest.WriteManifestCopy(src, dst, snapshot, data); err != nil {
 		return "", err
 	}
 	if origin := manifest.ReadModelOrigin(src); origin.Source != "" && src.LocalName().EqualFold(dst.LocalName()) {
@@ -1395,6 +1397,9 @@ func checkModelRequires(ctx context.Context, n model.Name, mf *manifest.Manifest
 		return nil
 	}
 
+	if mf.Config.Size > manifest.MaxMetadataBytes {
+		return manifest.ErrMetadataTooLarge
+	}
 	if err := verifyBlobContext(ctx, mf.Config.Digest); err != nil {
 		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errDigestMismatch) {
 			return err
@@ -1423,7 +1428,7 @@ func checkModelRequires(ctx context.Context, n model.Name, mf *manifest.Manifest
 	if err != nil {
 		return err
 	}
-	data, err := os.ReadFile(blobPath)
+	data, err := manifest.ReadMetadataFile(blobPath)
 	if err != nil {
 		return err
 	}
@@ -1474,6 +1479,9 @@ func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Ma
 		return nil, "", err
 	}
 
+	if layer.Size > manifest.MaxMetadataBytes {
+		return nil, "", manifest.ErrMetadataTooLarge
+	}
 	// The child manifest is metadata; model progress starts with its layers.
 	if err := verifyBlobContext(ctx, childDigest); err != nil {
 		corrupt := errors.Is(err, errDigestMismatch)
@@ -1491,7 +1499,7 @@ func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Ma
 	if err != nil {
 		return nil, "", err
 	}
-	data, err := os.ReadFile(blobPath)
+	data, err := manifest.ReadMetadataFile(blobPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1736,7 +1744,7 @@ func pullModelManifest(ctx context.Context, n model.Name, regOpts *registryOptio
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := manifest.ReadMetadata(resp.Body, resp.ContentLength)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1789,7 +1797,7 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 			return nil, os.ErrNotExist
 		case resp.StatusCode >= http.StatusBadRequest:
 			defer resp.Body.Close()
-			responseBody, err := io.ReadAll(resp.Body)
+			responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			if err != nil {
 				return nil, fmt.Errorf("%d: %s", resp.StatusCode, err)
 			}
