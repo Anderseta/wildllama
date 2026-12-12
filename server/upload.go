@@ -159,11 +159,14 @@ func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 				for try := range maxRetries {
 					err = b.uploadPart(inner, http.MethodPatch, requestURL, part, &partOpts)
 					switch {
-					case errors.Is(err, context.Canceled):
+					case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, errMaxRedirectsExceeded):
 						return err
 					case errors.Is(err, errMaxRetriesExceeded):
 						return err
 					case err != nil:
+						if try+1 == maxRetries {
+							return fmt.Errorf("%w: %w", errMaxRetriesExceeded, err)
+						}
 						sleep := time.Second * time.Duration(math.Pow(2, float64(try)))
 						slog.Info(fmt.Sprintf("%s part %d attempt %d failed: %v, retrying in %s", b.Digest[7:19], part.N, try, err, sleep))
 						if err := waitUploadRetry(inner, sleep); err != nil {
@@ -209,7 +212,7 @@ func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 	for try := range maxRetries {
 		var resp *http.Response
 		resp, err = makeRequestWithRetry(ctx, http.MethodPut, requestURL, headers, nil, opts)
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || try+1 == maxRetries && err != nil {
 			break
 		} else if err != nil {
 			sleep := time.Second * time.Duration(math.Pow(2, float64(try)))
@@ -238,6 +241,10 @@ func waitUploadRetry(ctx context.Context, delay time.Duration) error {
 }
 
 func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *url.URL, part *blobUploadPart, opts *registryOptions) error {
+	return b.sendPart(ctx, method, requestURL, part, opts, opts.Insecure, 0)
+}
+
+func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *url.URL, part *blobUploadPart, opts *registryOptions, allowPrivate bool, redirects int) error {
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/octet-stream")
 	headers.Set("Content-Length", strconv.FormatInt(part.Size, 10))
@@ -253,7 +260,11 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 	w := &progressWriter{blobUpload: b}
 
 	body := transfer.NewUploadBody(io.TeeReader(sr, io.MultiWriter(w, md5sum)))
-	resp, err := makeRequest(ctx, method, requestURL, headers, body, opts)
+	// Handle body redirects here so a POST-style redirect cannot silently
+	// turn a part upload into a successful GET.
+	partOpts := *opts
+	partOpts.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := makeRequest(ctx, method, requestURL, headers, body, &partOpts)
 	body.Close()
 	if err != nil {
 		w.Rollback()
@@ -274,12 +285,23 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 	nextURL = requestURL.ResolveReference(nextURL)
 
 	switch {
-	case resp.StatusCode == http.StatusTemporaryRedirect:
+	case resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect:
 		resp.Body.Close()
 		w.Rollback()
+		if redirects >= 10 {
+			return errMaxRedirectsExceeded
+		}
 		redirectURL, err := resp.Location()
 		if err != nil {
 			return err
+		}
+		if err := transfer.ValidateRedirectTarget(ctx, redirectURL, requestURL.String(), allowPrivate); err != nil {
+			return err
+		}
+		// Only the registry PATCH advances the session. A redirected PUT
+		// must never enqueue a second commit URL or start a nested retry loop.
+		if method == http.MethodPut {
+			return b.sendPart(ctx, http.MethodPut, redirectURL, part, &registryOptions{}, allowPrivate, redirects+1)
 		}
 		select {
 		case b.nextURL <- nextURL:
@@ -289,13 +311,16 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 
 		// retry uploading to the redirect URL
 		for try := range maxRetries {
-			err = b.uploadPart(ctx, http.MethodPut, redirectURL, part, &registryOptions{})
+			err = b.sendPart(ctx, http.MethodPut, redirectURL, part, &registryOptions{}, allowPrivate, redirects+1)
 			switch {
-			case errors.Is(err, context.Canceled):
+			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, errMaxRedirectsExceeded):
 				return err
 			case errors.Is(err, errMaxRetriesExceeded):
 				return err
 			case err != nil:
+				if try+1 == maxRetries {
+					return fmt.Errorf("%w: %w", errMaxRetriesExceeded, err)
+				}
 				sleep := time.Second * time.Duration(math.Pow(2, float64(try)))
 				slog.Info(fmt.Sprintf("%s part %d attempt %d failed: %v, retrying in %s", b.Digest[7:19], part.N, try, err, sleep))
 				if err := waitUploadRetry(ctx, sleep); err != nil {
@@ -320,7 +345,7 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 
 		opts.Token = token
 		return fmt.Errorf("http status %s", resp.Status)
-	case resp.StatusCode >= http.StatusBadRequest:
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		w.Rollback()
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 512))
 		if err != nil {

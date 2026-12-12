@@ -2,7 +2,6 @@ package tools
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
 	"text/template"
 
@@ -118,8 +117,9 @@ func (p *Parser) Add(s string) (calls []api.ToolCall, content string) {
 
 	if p.done() {
 		p.state = toolsState_Done
-		content = string(p.buffer)
+		content += string(p.buffer)
 		p.buffer = []byte{}
+		p.object = jsonSpan{}
 	} else if !p.bufferExposed && len(calls) != 0 && buffered >= 64<<10 && len(p.buffer) <= 4096 {
 		// A trailing delimiter must not keep a large, consumed argument alive.
 		p.buffer = bytes.Clone(p.buffer)
@@ -152,23 +152,25 @@ func (p *Parser) findTag() (int, bool) {
 func (p *Parser) parseToolCall() *api.ToolCall {
 	// Every supported argument form requires a complete JSON object. Wait for
 	// it before looking up tool names in a potentially long, partial argument.
-	if !p.object.advance(p.buffer, '{', '}', true) {
+	data := p.object.decodeObject(p.buffer)
+	if data == nil {
 		return nil
 	}
-	tool, end := findTool(p.tools, p.buffer)
+	tool, end := p.selectTool(data)
 	if tool == nil {
 		return nil
 	}
 
-	var argsMap map[string]any
-	if found, i := p.object.findArguments(tool, p.buffer); found == nil {
-		return nil
-	} else {
-		argsMap = found
-		if i > end {
-			end = i
+	// For a name outside JSON the whole object is the argument list,
+	// including any field that happens to be called "name".
+	argsMap := data
+	if end == 0 {
+		argsMap, _ = p.object.findArguments(tool, p.buffer)
+		if argsMap == nil {
+			return nil
 		}
 	}
+	end = max(end, p.object.next-1)
 
 	args := api.NewToolCallFunctionArguments()
 	for k, v := range argsMap {
@@ -187,6 +189,49 @@ func (p *Parser) parseToolCall() *api.ToolCall {
 	p.buffer = p.buffer[end:]
 	p.object, p.ending = jsonSpan{}, jsonSpan{}
 	return tc
+}
+
+// A tool mentioned in an argument or in the next call must not override
+// the explicit function name, regardless of field or chunk order.
+func (p *Parser) selectTool(data map[string]any) (*api.Tool, int) {
+	if p.tag != "{" && p.tag != "[" && data["arguments"] == nil && data["parameters"] == nil && data["function"] == nil {
+		// Legacy templates can put a function name before a bare object.
+		prefix := p.buffer[:p.object.start]
+		if bytes.HasPrefix(prefix, []byte(p.tag)) {
+			prefix = prefix[len(p.tag):]
+		}
+		if tool, end := findTool(p.tools, prefix); tool != nil {
+			return tool, end
+		}
+	}
+	obj := data
+	if inner, ok := data["function"].(map[string]any); ok && data["name"] == nil {
+		obj = inner
+	}
+	if name, present := obj["name"]; present {
+		for i := range p.tools {
+			if name == p.tools[i].Function.Name && name != "" {
+				return &p.tools[i], 0
+			}
+		}
+		return nil, 0
+	}
+	// Some templates use the tool name itself as the JSON key.
+	for i := range p.tools {
+		if _, ok := data[p.tools[i].Function.Name]; ok {
+			return &p.tools[i], 0
+		}
+	}
+	if p.tag == "{" || p.tag == "[" {
+		return nil, 0
+	}
+	// Accept a name after the object, but never search into the next one.
+	suffix := p.buffer[p.object.next:]
+	if i := bytes.IndexAny(suffix, "<{["); i >= 0 {
+		suffix = suffix[:i]
+	}
+	tool, end := findTool(p.tools, suffix)
+	return tool, p.object.next + end
 }
 
 // findTool finds the first tool name in the list that matches the
@@ -262,18 +307,35 @@ func findTool(tools []api.Tool, buf []byte) (*api.Tool, int) {
 // e.g. `{"name": "get_conditions", "arguments": {}}` will work but
 // `{"name": "get_conditions"}` will not currently work
 func (span *jsonSpan) findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
+	data := span.decodeObject(buffer)
+	if data == nil {
+		return nil, 0
+	}
+	if inner, ok := data["function"].(map[string]any); ok && data["name"] == nil {
+		data = inner
+	}
+	if args, found := toolArgumentObject(tool, data); found {
+		return args, span.next - 1
+	}
+	return data, span.next - 1
+}
+
+// Decode once even if the name arrives after the object. Use the same
+// integer-preserving decoder as native tool calls and history replay.
+func (span *jsonSpan) decodeObject(buffer []byte) map[string]any {
+	if span.data != nil {
+		return span.data
+	}
 	for span.advance(buffer, '{', '}', true) {
-		var data map[string]any
-		if err := json.Unmarshal(buffer[span.start:span.next], &data); err != nil {
+		var data api.ToolCallFunctionArguments
+		if err := data.UnmarshalJSON(buffer[span.start:span.next]); err != nil {
 			span.complete = false
 			continue
 		}
-		if args, found := toolArgumentObject(tool, data); found {
-			return args, span.next - 1
-		}
-		return data, span.next - 1
+		span.data = data.ToMap()
+		return span.data
 	}
-	return nil, 0
+	return nil
 }
 
 func toolArgumentObject(tool *api.Tool, obj map[string]any) (map[string]any, bool) {
@@ -282,9 +344,9 @@ func toolArgumentObject(tool *api.Tool, obj map[string]any) (map[string]any, boo
 			return args, true
 		}
 		if argsStr, ok := obj[name].(string); ok {
-			var argsData map[string]interface{}
-			if err := json.Unmarshal([]byte(argsStr), &argsData); err == nil {
-				return argsData, ok
+			var argsData api.ToolCallFunctionArguments
+			if err := argsData.UnmarshalJSON([]byte(argsStr)); err == nil {
+				return argsData.ToMap(), true
 			}
 		}
 		return nil, false
@@ -300,6 +362,9 @@ func toolArgumentObject(tool *api.Tool, obj map[string]any) (map[string]any, boo
 	}
 	if args, ok := findMap(tool.Function.Name, obj); ok {
 		return args, true
+	}
+	if _, keyed := obj[tool.Function.Name]; keyed && tool.Function.Name != "" {
+		return nil, true
 	}
 
 	for _, v := range obj {
@@ -342,6 +407,7 @@ func (p *Parser) done() bool {
 type jsonSpan struct {
 	start, next, depth        int
 	quoted, escaped, complete bool
+	data                      map[string]any
 }
 
 func (span *jsonSpan) advance(buf []byte, open, close byte, ignoreStrayClose bool) bool {
@@ -380,15 +446,13 @@ func (span *jsonSpan) advance(buf []byte, open, close byte, ignoreStrayClose boo
 	return false
 }
 
-// Content returns any remaining content that
-// should be sent to the user. This should be the empty string
-// string unless the tag is { or [ and a tool call was not found
+// Content returns text held back for an ambiguous delimiter at end of stream.
 func (p *Parser) Content() string {
 	if p.n > 0 {
 		return ""
 	}
 
-	if p.tag == "{" || p.tag == "[" {
+	if p.tag == "{" || p.tag == "[" || len(p.buffer) < len(p.tag) && bytes.HasPrefix([]byte(p.tag), p.buffer) {
 		return string(p.buffer)
 	}
 

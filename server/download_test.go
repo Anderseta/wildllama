@@ -98,6 +98,21 @@ func TestDownloadChunkRedirects(t *testing.T) {
 	}
 }
 
+func TestDownloadAliasesShareOneWriter(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	opts := sharedDownloadOptions("http://127.0.0.1:1")
+	// An already active transfer owns the same partial file on disk.
+	current := &blobDownload{Digest: opts.digest, Total: 1, done: make(chan struct{})}
+	current.Completed.Store(1)
+	close(current.done)
+	blobDownloadManager.Store(opts.digest, current)
+	defer blobDownloadManager.Delete(opts.digest)
+	opts.digest = strings.Replace(opts.digest, ":", "-", 1)
+	if _, err := downloadBlob(t.Context(), opts); err != nil {
+		t.Fatalf("alias did not join the active writer: %v", err)
+	}
+}
+
 func TestSharedBlobPreparationFailureReachesEveryWaiter(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	started, release := make(chan struct{}), make(chan struct{})

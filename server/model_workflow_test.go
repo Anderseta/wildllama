@@ -67,6 +67,73 @@ func (ctx *cancelDuringBlobHash) Err() error {
 	return ctx.Context.Err()
 }
 
+func TestTensorPullDoesNotTrustFailedVerificationWithMatchingSize(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	digest, size, err := GetSHA256Digest(strings.NewReader("good"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("oops"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := markBlobVerificationPending(digest); err != nil {
+		t.Fatal(err)
+	}
+	layers := []manifest.Layer{{Digest: digest, Size: size}}
+	n := model.ParseName("example.test/owner/model")
+	err = downloadWithTransfer(t.Context(), n, layers, &registryOptions{}, false, func(api.ProgressResponse) {})
+	if !errors.Is(err, errDigestMismatch) {
+		t.Fatalf("accepted unverified, same-sized tensor: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed tensor must be re-downloadable: %v", err)
+	}
+}
+
+func TestFailedCorruptBlobRemovalKeepsMarker(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	digest, _, _ := GetSHA256Digest(strings.NewReader("good"))
+	path, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("oops"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := markBlobVerificationPending(digest); err != nil {
+		t.Fatal(err)
+	}
+	err = verifyStoredBlob(t.Context(), digest, func(string) error { return os.ErrPermission })
+	if !errors.Is(err, errDigestMismatch) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("lost deletion or checksum failure: %v", err)
+	}
+	if pending, err := blobVerificationPending(digest); err != nil || !pending {
+		t.Fatalf("failed removal lost pending marker: %v, %v", pending, err)
+	}
+}
+
+func TestKnownMismatchNeedsReverification(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	digest, _, _ := GetSHA256Digest(strings.NewReader("good"))
+	path, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("oops"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyBlobContext(t.Context(), digest); !errors.Is(err, errDigestMismatch) {
+		t.Fatal(err)
+	}
+	if err := checkImportBlob(t.Context(), path, digest, 4); !errors.Is(err, errDigestMismatch) {
+		t.Fatalf("a known mismatch became a cache hit: %v", err)
+	}
+}
+
 func TestCancelledBlobVerificationRemainsUntrustedAcrossResume(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	data := bytes.Repeat([]byte("source model bytes"), 128*1024)

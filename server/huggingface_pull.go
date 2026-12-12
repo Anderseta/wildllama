@@ -246,11 +246,7 @@ func pullHuggingFaceGGUF(ctx context.Context, name model.Name, runner string, op
 		}
 		if !cached {
 			report(api.ProgressResponse{Status: "verifying sha256 digest", Digest: digest, Total: file.Size, Completed: file.Size})
-			if err := verifyBlobContext(ctx, digest); err != nil {
-				if errors.Is(err, errDigestMismatch) {
-					_ = os.Remove(blob)
-					removeGGUFMetadata(digest)
-				}
+			if err := verifyDownloadedBlob(ctx, digest); err != nil {
 				return err
 			}
 		}

@@ -507,8 +507,7 @@ func (u *uploader) streamPutBody(ctx context.Context, ep uploadEndpoint, f *os.F
 	maps.Copy(req.Header, ep.signedHeaders)
 	// No Authorization — the direct-upload URL carries its own credential.
 
-	resp, err := u.client.Do(req)
-	body.Close()
+	resp, err := u.sendUploadBody(req)
 	if err != nil {
 		return pr, fmt.Errorf("direct put: %w", err)
 	}
@@ -696,8 +695,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		}
 	}
 
-	resp, err := u.client.Do(req)
-	body.Close()
+	resp, err := u.sendUploadBody(req)
 	if err != nil {
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: %w", part.n, err)
 	}
@@ -731,11 +729,11 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	}
 
 	switch {
-	case resp.StatusCode == http.StatusTemporaryRedirect:
+	case resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect:
 		resp.Body.Close() // release the connection before issuing a nested PUT
 		redirectURL, _ := resp.Location()
 		if redirectURL == nil {
-			return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: 307 without Location", part.n)
+			return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: %d without Location", part.n, resp.StatusCode)
 		}
 		if err := ValidateRedirectTarget(ctx, redirectURL, u.baseURL, u.allowPrivate); err != nil {
 			return nil, nil, pr.bytes(), err
@@ -759,7 +757,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		}
 		return nil, nil, pr.bytes(), errUploadTokenRefreshed
 
-	case resp.StatusCode >= http.StatusBadRequest:
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: status %d: %s", part.n, resp.StatusCode, body)
 	}
@@ -773,31 +771,61 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	return next, partHash.Sum(nil), pr.bytes(), nil
 }
 
+// A body redirect needs a fresh reader and checksum. In particular, never
+// let the HTTP client convert a write into a GET and count it as stored.
+func (u *uploader) sendUploadBody(req *http.Request) (*http.Response, error) {
+	client := *u.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	defer req.Body.Close()
+	return client.Do(req)
+}
+
 // putPartToCDN re-uploads a part's data to a CDN redirect URL via PUT.
 // Returns the md5 sum of bytes actually streamed to the CDN, the byte count,
 // and any error. The hash is fed inline so the composite etag we eventually
 // send to the registry reflects what the storage backend stored, not what the
 // client tried to PATCH.
 func (u *uploader) putPartToCDN(ctx context.Context, cdnURL *url.URL, part *uploadPart, f *os.File) ([]byte, int64, error) {
-	sr := io.NewSectionReader(f, part.offset, part.size)
-	br := bufio.NewReaderSize(sr, 256*1024)
-	pr := &progressReader{reader: br, tracker: u.progress}
+	br := bufio.NewReaderSize(nil, 256*1024)
 	partHash := md5.New()
-	body := NewUploadBody(io.TeeReader(pr, partHash))
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, cdnURL.String(), body)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.ContentLength = part.size
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("User-Agent", u.userAgent)
-	// No Authorization — the redirect URL carries its own credential.
-
-	resp, err := u.client.Do(req)
-	body.Close()
-	if err != nil {
-		return nil, pr.bytes(), fmt.Errorf("cdn put part %d: %w", part.n, err)
+	var resp *http.Response
+	var pr *progressReader
+	for redirects := 0; ; redirects++ {
+		br.Reset(io.NewSectionReader(f, part.offset, part.size))
+		pr = &progressReader{reader: br, tracker: u.progress}
+		partHash.Reset()
+		body := NewUploadBody(io.TeeReader(pr, partHash))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, cdnURL.String(), body)
+		if err != nil {
+			return nil, 0, err
+		}
+		req.ContentLength = part.size
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("User-Agent", u.userAgent)
+		// The storage URL carries its own credential.
+		resp, err = u.sendUploadBody(req)
+		if err != nil {
+			return nil, pr.bytes(), fmt.Errorf("cdn put part %d: %w", part.n, err)
+		}
+		if resp.StatusCode != http.StatusTemporaryRedirect && resp.StatusCode != http.StatusPermanentRedirect {
+			break
+		}
+		resp.Body.Close()
+		if redirects >= 10 {
+			return nil, pr.bytes(), fmt.Errorf("cdn put part %d: too many redirects", part.n)
+		}
+		next, err := resp.Location()
+		if err != nil {
+			return nil, pr.bytes(), err
+		}
+		if err := ValidateRedirectScheme(next, cdnURL.String()); err != nil {
+			return nil, pr.bytes(), err
+		}
+		if err := ValidateRedirectTarget(ctx, next, u.baseURL, u.allowPrivate); err != nil {
+			return nil, pr.bytes(), err
+		}
+		u.progress.add(-pr.bytes())
+		cdnURL = next
 	}
 	defer func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
 

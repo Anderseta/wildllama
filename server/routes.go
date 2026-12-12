@@ -3683,6 +3683,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 			if len(req.Tools) > 0 {
 				toolCalls, content := toolParser.Add(res.Message.Content)
+				if r.Done {
+					content += toolParser.Content()
+				}
 				res.Message.Content = content
 				for i := range toolCalls {
 					toolCalls[i].ID = toolCallId()
@@ -3700,7 +3703,6 @@ func (s *Server) ChatHandler(c *gin.Context) {
 					}
 
 					if r.Done {
-						res.Message.Content = toolParser.Content()
 						sendResponse(streamCtx, ch, res)
 					}
 					return

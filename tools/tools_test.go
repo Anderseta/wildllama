@@ -787,6 +787,65 @@ func TestParser(t *testing.T) {
 	}
 }
 
+func TestToolDispatchHonorsStructuredName(t *testing.T) {
+	catalog := []api.Tool{{Function: api.ToolFunction{Name: "read"}}, {Function: api.ToolFunction{Name: "write"}}}
+	for _, tc := range []struct{ json, name string }{
+		{`{"arguments":{"text":"read"},"name":"write"}`, "write"},
+		{`{"name":"read_more","arguments":{}}`, ""},
+		{`{"name":"unknown","arguments":{"text":"read"}}`, ""},
+		{`{"function":{"arguments":{"text":"read"},"name":"write"}}`, "write"},
+		{`{"explanation":"read"}`, ""},
+		{`{"read":false}`, ""},
+		{`{"read":{"file":"one.txt"}}`, "read"},
+		{`{"name":"wr\u0069te","parameters":{"text":"ok"}}`, "write"},
+	} {
+		for split := 0; split <= len(tc.json); split++ {
+			p := NewParserWithTag(catalog, "{")
+			a, s := p.Add(tc.json[:split])
+			b, rest := p.Add(tc.json[split:])
+			calls := append(a, b...)
+			if tc.name == "" {
+				if len(calls) != 0 || s+rest+p.Content() != tc.json {
+					t.Fatalf("unexpected tool or lost text for %s: %+v", tc.json, calls)
+				}
+			} else if len(calls) != 1 || calls[0].Function.Name != tc.name {
+				t.Fatalf("split %d of %s: wanted %s, got %+v", split, tc.json, tc.name, calls)
+			}
+		}
+	}
+}
+
+func TestToolPrefixAndTrailingText(t *testing.T) {
+	catalog := []api.Tool{{Function: api.ToolFunction{Name: "read"}}}
+	p := NewParserWithTag(catalog, "<tool_call>")
+	calls, _ := p.Add(`<tool_call>read({"name":"file.txt"})`)
+	if len(calls) != 1 || calls[0].Function.Arguments.String() != `{"name":"file.txt"}` {
+		t.Fatalf("lost bare argument name: %v", calls)
+	}
+	const input = "literal <tool_"
+	for i := range len(input) + 1 {
+		p = NewParserWithTag(catalog, "<tool_call>")
+		_, left := p.Add(input[:i])
+		_, right := p.Add(input[i:])
+		if got := left + right + p.Content(); got != input {
+			t.Fatalf("split %d: %q", i, got)
+		}
+	}
+}
+
+func TestToolIntegerPrecision(t *testing.T) {
+	catalog := []api.Tool{{Function: api.ToolFunction{Name: "lookup"}}}
+	for _, data := range []string{
+		`{"name":"lookup","arguments":{"id":9007199254740993}}`,
+		`{"name":"lookup","arguments":"{\"id\":9007199254740993}"}`,
+	} {
+		calls, _ := NewParserWithTag(catalog, "{").Add(data)
+		if len(calls) != 1 || calls[0].Function.Arguments.String() != `{"id":9007199254740993}` {
+			t.Fatalf("changed tool ID: %+v", calls)
+		}
+	}
+}
+
 func TestStreamToolBoundaries(t *testing.T) {
 	catalog := []api.Tool{{Function: api.ToolFunction{Name: "write_file"}}}
 	for _, tag := range []string{"{", "[", "<tool_call>"} {

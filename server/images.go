@@ -1308,17 +1308,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 		if skipVerify[layer.Digest] {
 			continue
 		}
-		if err := verifyBlobContext(ctx, layer.Digest); err != nil {
-			if errors.Is(err, errDigestMismatch) {
-				fp, err := manifest.BlobsPath(layer.Digest)
-				if err != nil {
-					return err
-				}
-				if err := os.Remove(fp); err != nil {
-					slog.Info(fmt.Sprintf("couldn't remove file with digest mismatch '%s': %v", fp, err))
-				}
-				removeGGUFMetadata(layer.Digest)
-			}
+		if err := verifyDownloadedBlob(ctx, layer.Digest); err != nil {
 			return err
 		}
 		// A configuration and a layer may share a large blob.
@@ -1604,7 +1594,7 @@ func downloadWithTransfer(ctx context.Context, n model.Name, layers []manifest.L
 		return err
 	}
 
-	return nil
+	return verifyPendingTransfer(ctx, layers)
 }
 
 // writePullDowngradeAnchor writes a legacy manifest at the pulled name so a
@@ -1947,6 +1937,14 @@ func verifyBlob(digest string) error {
 }
 
 func verifyBlobContext(ctx context.Context, digest string) error {
+	return verifyStoredBlob(ctx, digest, nil)
+}
+
+func verifyDownloadedBlob(ctx context.Context, digest string) error {
+	return verifyStoredBlob(ctx, digest, os.Remove)
+}
+
+func verifyStoredBlob(ctx context.Context, digest string, discard func(string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1959,14 +1957,40 @@ func verifyBlobContext(ctx context.Context, digest string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
-	fileDigest, _, err := hashModelBlob(ctx, f)
+	before, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	fileDigest, size, err := hashModelBlob(ctx, f)
+	f.Close() // Windows must release this reader before removing a corrupt file.
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := os.Stat(fp)
+	if err != nil {
+		return err
+	}
+	// Never apply the verdict for an old open handle to a replacement.
+	if !os.SameFile(before, current) || before.Size() != size || current.Size() != size || !before.ModTime().Equal(current.ModTime()) {
+		return errors.New("model blob changed during verification")
+	}
 	if !manifest.SameDigest(digest, fileDigest) {
-		return fmt.Errorf("%w: want %s, got %s", errDigestMismatch, digest, fileDigest)
+		mismatch := fmt.Errorf("%w: want %s, got %s", errDigestMismatch, digest, fileDigest)
+		// A failed delete (e.g. Windows sharing violation) must not make
+		// the corrupt bytes a trusted, same-size cache hit on retry.
+		if discard != nil {
+			if err := discard(fp); err == nil || errors.Is(err, os.ErrNotExist) {
+				removeGGUFMetadata(digest)
+				return mismatch
+			} else {
+				mismatch = errors.Join(mismatch, fmt.Errorf("remove invalid model blob: %w", err))
+			}
+		}
+		return errors.Join(mismatch, markBlobVerificationPending(digest))
 	}
 	return clearBlobVerificationPending(digest)
 }

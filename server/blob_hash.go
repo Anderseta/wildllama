@@ -8,7 +8,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+
+	"github.com/ollama/ollama/manifest"
 )
 
 var modelHashBuffers = sync.Pool{New: func() any { buffer := make([]byte, 1024*1024); return &buffer }}
@@ -96,6 +99,41 @@ func verifyPendingBlob(ctx context.Context, digest string) error {
 		return err
 	}
 	return verifyBlobContext(ctx, digest)
+}
+
+// Tensor and GGUF transfers share the blob store. The tensor downloader
+// validates new data, but can reuse an interrupted GGUF download by size.
+// Scan the small marker directory once instead of statting every tensor.
+func verifyPendingTransfer(ctx context.Context, layers []manifest.Layer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(ggufMetadataDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	pending := make(map[string]bool)
+	for _, entry := range entries {
+		if digest, ok := strings.CutSuffix(entry.Name(), ".json.verify-pending"); ok {
+			pending[manifest.NormalizeDigest(digest)] = true
+		}
+	}
+	for _, layer := range layers {
+		if len(pending) == 0 {
+			break
+		}
+		key := manifest.NormalizeDigest(layer.Digest)
+		if pending[key] {
+			if err := verifyDownloadedBlob(ctx, layer.Digest); err != nil {
+				return err
+			}
+			delete(pending, key)
+		}
+	}
+	return ctx.Err()
 }
 
 // A known digest is normally a cheap metadata lookup. Only hash existing

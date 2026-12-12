@@ -69,7 +69,8 @@ type LlmRequest struct {
 type Scheduler struct {
 	lifetime       context.Context //nolint:containedctx // tied to scheduler shutdown, independent of HTTP requests
 	stopping       <-chan struct{}
-	admissionMu    sync.Mutex // serializes enqueue with the final queue drain
+	admissionMu    sync.Mutex         // serializes enqueue with the final queue drain
+	pendingWindow  *pendingModelQueue // available to admission only while the consumer is busy
 	pendingReqCh   chan *LlmRequest
 	finishedReqCh  chan *LlmRequest
 	expiredCh      chan *runnerRef
@@ -360,7 +361,9 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 	} else if err := c.Err(); err != nil {
 		req.errCh <- err
 	} else {
-		if !s.reservePendingSlot(req) {
+		// The pending loop may be waiting on a slow model load or eviction.
+		// Only scan for cancelled callers under actual queue pressure.
+		if !s.reservePendingSlot(req) && !s.reclaimPendingSlotLocked(req) {
 			if err := c.Err(); err != nil {
 				req.errCh <- err
 			} else {

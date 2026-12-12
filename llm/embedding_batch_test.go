@@ -26,6 +26,20 @@ func (reply tokenBatchReply) RoundTrip(r *http.Request) (*http.Response, error) 
 	return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(reply)), Body: io.NopCloser(strings.NewReader(string(reply)))}, nil
 }
 
+func TestNativeTokenizeBatchInvalidFrame(t *testing.T) {
+	for _, body := range []string{
+		`{"tokens_batch":[[1]]}{"error":"late"}`,
+		`{"tokens_batch":[[1]]}junk`,
+		`{"tokens_batch":[[1, null]]}`,
+		`{"tokens_batch":[[` + strings.Repeat("1,", 2048) + `2]]}{}`,
+	} {
+		r := &http.Response{Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}
+		if _, err := decodeBatchTokenIDs(r, 1); err == nil {
+			t.Errorf("accepted invalid token reply %.50s", body)
+		}
+	}
+}
+
 func TestNativeTokenizeBatchLargeReplies(t *testing.T) {
 	row := "[" + strings.Repeat("1234,", 1024) + "9]"
 	for _, tc := range []struct {

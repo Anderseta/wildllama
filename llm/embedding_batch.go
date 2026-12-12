@@ -66,6 +66,21 @@ func (s *llamaServerRunner) TokenizeBatch(ctx context.Context, inputs []string) 
 	return result, err
 }
 
+// Read one complete HTTP frame, including any late transport error.
+func decodeNativeBatch(reader io.Reader, dst any, kind string) error {
+	decoder := json.NewDecoder(reader)
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("unexpected data after %s batch", kind)
+	}
+	return nil
+}
+
 func decodeBatchTokenIDs(r *http.Response, count int) ([][]int, error) {
 	var reader io.Reader = r.Body
 	// Native replies have a compact envelope and a known length. For large
@@ -83,7 +98,7 @@ func decodeBatchTokenIDs(r *http.Response, count int) ([][]int, error) {
 	var response struct {
 		Tokens []nativeTokenIDs `json:"tokens_batch"`
 	}
-	if err := json.NewDecoder(reader).Decode(&response); err != nil {
+	if err := decodeNativeBatch(reader, &response, "tokenization"); err != nil {
 		return nil, err
 	}
 	if len(response.Tokens) != count {
@@ -149,18 +164,7 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 		} `json:"usage"`
 	}
 	if err := s.batchJSON(ctx, "/v1/embeddings", request, func(r *http.Response) error {
-		decoder := json.NewDecoder(r.Body)
-		if err := decoder.Decode(&response); err != nil {
-			return err
-		}
-		// Read through the HTTP frame, including any late transport error.
-		if _, err := decoder.Token(); err != io.EOF {
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("unexpected data after embedding batch")
-		}
-		return nil
+		return decodeNativeBatch(r.Body, &response, "embedding")
 	}); err != nil {
 		return nil, 0, err
 	}

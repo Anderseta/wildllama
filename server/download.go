@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -586,6 +587,13 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 		return false, err
 	}
 
+	// Manifest and filename spellings share a partial file. On Windows
+	// differing hex case also refers to the same file. Keep the original
+	// registry URL and progress digest while sharing exactly one writer.
+	key := strings.Replace(opts.digest, "-", ":", 1)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -626,7 +634,7 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 		// Own the first reference before publishing, so cancellation cannot
 		// race startup and leave a background transfer without any consumers.
 		candidate.acquire()
-		data, loaded := blobDownloadManager.LoadOrStore(opts.digest, candidate)
+		data, loaded := blobDownloadManager.LoadOrStore(key, candidate)
 		download := data.(*blobDownload)
 		if loaded {
 			cancel()
@@ -644,8 +652,15 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 			}
 			go func() {
 				defer close(download.done)
-				defer blobDownloadManager.CompareAndDelete(opts.digest, download)
+				defer blobDownloadManager.CompareAndDelete(key, download)
 				defer download.CancelFunc()
+				// A previous owner can publish between Stat and LoadOrStore.
+				// Let the caller verify that file instead of replacing it.
+				if fi, err := os.Stat(fp); err == nil && fi.Mode().IsRegular() && (opts.size == 0 || fi.Size() == opts.size) {
+					download.Total = fi.Size()
+					download.Completed.Store(fi.Size())
+					return
+				}
 				if download.err = markBlobVerificationPending(opts.digest); download.err != nil {
 					return
 				}

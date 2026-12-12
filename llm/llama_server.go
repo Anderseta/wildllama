@@ -3400,6 +3400,11 @@ func (ids *nativeTokenIDs) UnmarshalJSON(data []byte) error {
 		*ids = values
 		return nil
 	}
+	// A null row can represent empty input. A null item is never a token
+	// and encoding/json would silently substitute zero or reuse an old ID.
+	if len(data) > 0 && data[0] == '[' && bytes.Contains(data, []byte("null")) {
+		return fmt.Errorf("null token ID in native response")
+	}
 	return json.Unmarshal(data, (*[]int)(ids))
 }
 

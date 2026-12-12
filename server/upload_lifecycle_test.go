@@ -238,6 +238,48 @@ func TestSharedUploadTargetsAreIndependent(t *testing.T) {
 	}
 }
 
+func TestUploadRedirectChainKeepsRegistryCommitURL(t *testing.T) {
+	for _, second := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(second), func(t *testing.T) {
+			var put, commits atomic.Int32
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				switch {
+				case r.Method == http.MethodHead:
+					w.WriteHeader(http.StatusNotFound)
+				case r.Method == http.MethodPost:
+					w.Header().Set("Location", "/patch")
+					w.WriteHeader(http.StatusAccepted)
+				case r.Method == http.MethodPatch && r.URL.Path == "/patch":
+					w.Header().Set("Docker-Upload-Location", "/commit")
+					w.Header().Set("Location", "/redirect")
+					w.WriteHeader(http.StatusTemporaryRedirect)
+				case r.Method == http.MethodPut && r.URL.Path == "/redirect":
+					w.Header().Set("Location", "/final")
+					w.WriteHeader(second)
+				case r.Method == http.MethodPut && r.URL.Path == "/final" && string(data) == "small model blob":
+					put.Add(1)
+					w.WriteHeader(http.StatusOK)
+				case r.Method == http.MethodPut && r.URL.Path == "/commit" && r.URL.Query().Has("digest"):
+					commits.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer registry.Close()
+			n, layer, _ := uploadFixture(t, registry.URL)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err := uploadBlob(ctx, n, layer, &registryOptions{Insecure: true}, func(api.ProgressResponse) {})
+			if err != nil || put.Load() != 1 || commits.Load() != 1 {
+				t.Fatalf("stored=%d committed=%d err=%v", put.Load(), commits.Load(), err)
+			}
+		})
+	}
+}
+
 func TestBlobUploadRelativeLocationsPreserveBytesAndCommit(t *testing.T) {
 	var uploaded atomic.Value
 	var committed atomic.Bool

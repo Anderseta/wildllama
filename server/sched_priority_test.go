@@ -119,6 +119,42 @@ func TestSchedulerGroupingNeverChangesMemoryDraftOrAdapterRequirements(t *testin
 	}
 }
 
+func TestSchedulerReusesCancelledSlotsDuringSlowLoad(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_QUEUE", "3")
+	s := InitScheduler(t.Context())
+	opts := api.DefaultOptions()
+	opts.NumGPU = 0
+	add := func(ctx context.Context, name string) {
+		t.Helper()
+		_, failed := s.getRunner(ctx, &Model{ModelPath: name}, opts, nil, false, false, nil)
+		require.Empty(t, failed, "slot unavailable for %s", name)
+	}
+	queue := &pendingModelQueue{}
+	defer s.discardPendingQueue(queue)
+	waiting, cancelWindow := context.WithCancel(t.Context())
+	defer cancelWindow()
+	incoming, cancelChannel := context.WithCancel(t.Context())
+	defer cancelChannel()
+	add(t.Context(), "loading")
+	add(waiting, "cancelled-in-window")
+	add(t.Context(), "first")
+	require.Equal(t, "loading", s.nextPendingRequest(t.Context(), queue).model.ModelPath)
+	add(incoming, "cancelled-in-channel")
+	cancelWindow()
+	cancelChannel()
+	add(t.Context(), "second")
+	add(t.Context(), "third")
+	_, full := s.getRunner(t.Context(), &Model{ModelPath: "fourth"}, opts, nil, false, false, nil)
+	require.Len(t, full, 1)
+	require.ErrorIs(t, <-full, ErrMaxQueue)
+	require.Equal(t, int64(3), s.pendingOwned.Load())
+	for _, name := range []string{"first", "second", "third"} {
+		require.Equal(t, name, s.nextPendingRequest(t.Context(), queue).model.ModelPath)
+	}
+	require.Zero(t, s.pendingOwned.Load())
+	require.Zero(t, s.pendingBacklog.Load())
+}
+
 func TestSchedulerReorderWindowRetainsOriginalAdmissionBoundAndCancellation(t *testing.T) {
 	t.Setenv("OLLAMA_MAX_QUEUE", "2")
 	scheduler := InitScheduler(t.Context())

@@ -16,13 +16,14 @@ import (
 )
 
 func TestPartReleasesConnectionBeforeFollowup(t *testing.T) {
-	for _, status := range []int{http.StatusUnauthorized, http.StatusTemporaryRedirect} {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			client := &http.Client{
 				Transport:     &http.Transport{MaxConnsPerHost: 1},
 				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			}
 			defer client.CloseIdleConnections()
+			var stores atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.Copy(io.Discard, r.Body)
 				if r.URL.Path == "/session" {
@@ -30,6 +31,14 @@ func TestPartReleasesConnectionBeforeFollowup(t *testing.T) {
 					w.Header().Set("Location", "/store")
 					http.Error(w, "body occupies this connection until closed", status)
 					return
+				}
+				if r.URL.Path == "/store" {
+					w.Header().Set("Location", "/storage")
+					w.WriteHeader(http.StatusPermanentRedirect)
+					return
+				}
+				if r.URL.Path == "/storage" && r.Method == http.MethodPut {
+					stores.Add(1)
 				}
 				w.WriteHeader(http.StatusOK)
 			}))
@@ -58,8 +67,8 @@ func TestPartReleasesConnectionBeforeFollowup(t *testing.T) {
 				if !errors.Is(err, errUploadTokenRefreshed) {
 					t.Fatalf("token renewal failed: %v", err)
 				}
-			} else if err != nil || n != blob.Size || len(sum) == 0 || next == nil || next.Path != "/next" {
-				t.Fatalf("next=%v bytes=%d hash=%x err=%v", next, n, sum, err)
+			} else if err != nil || n != blob.Size || len(sum) == 0 || next == nil || next.Path != "/next" || stores.Load() != 1 {
+				t.Fatalf("next=%v bytes=%d hash=%x stores=%d err=%v", next, n, sum, stores.Load(), err)
 			}
 		})
 	}

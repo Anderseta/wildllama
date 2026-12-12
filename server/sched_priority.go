@@ -90,13 +90,14 @@ func (s *Scheduler) rejectPendingRequest(req *LlmRequest, err error) {
 }
 
 func (s *Scheduler) discardPendingQueue(queue *pendingModelQueue) {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	s.pendingWindow = nil
 	for _, req := range queue.requests {
 		s.rejectPendingRequest(req, context.Canceled)
 	}
 	queue.requests = nil
 	s.pendingBacklog.Store(0)
-	s.admissionMu.Lock()
-	defer s.admissionMu.Unlock()
 	// The listener/request contexts shut down with the scheduler. Release any
 	// arrivals already accepted while the active request was being cancelled.
 	for {
@@ -112,7 +113,51 @@ func (s *Scheduler) discardPendingQueue(queue *pendingModelQueue) {
 	}
 }
 
+// Between selections the scheduler is working on the selected request.
+// Admission may then compact the backlog under admissionMu. It never
+// competes with a blocked receiver, puts live requests back on the channel
+// or changes the queue's scheduling history.
+func (s *Scheduler) reclaimPendingSlotLocked(req *LlmRequest) bool {
+	if s.pendingWindow == nil {
+		return false
+	}
+	if !s.collectPending(s.pendingWindow) {
+		return false
+	}
+	return s.reservePendingSlot(req)
+}
+
+// Called by the sole queue owner. Drain only a snapshot of arrivals so a
+// busy producer cannot indefinitely postpone scheduling.
+func (s *Scheduler) collectPending(queue *pendingModelQueue) bool {
+	for range len(s.pendingReqCh) {
+		select {
+		case req, open := <-s.pendingReqCh:
+			if !open {
+				return false
+			}
+			queue.add(req, time.Now())
+		default:
+		}
+	}
+	kept := queue.requests[:0]
+	for _, req := range queue.requests {
+		if req.ctx.Err() != nil {
+			s.releasePendingSlot(req)
+		} else {
+			kept = append(kept, req)
+		}
+	}
+	clear(queue.requests[len(kept):])
+	queue.requests = kept
+	s.pendingBacklog.Store(int64(len(kept)))
+	return true
+}
+
 func (s *Scheduler) nextPendingRequest(ctx context.Context, queue *pendingModelQueue) *LlmRequest {
+	s.admissionMu.Lock()
+	s.pendingWindow = nil
+	s.admissionMu.Unlock()
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -130,38 +175,18 @@ func (s *Scheduler) nextPendingRequest(ctx context.Context, queue *pendingModelQ
 				continue
 			}
 		}
-		// Snapshot the available arrivals; a busy producer must not hold this
-		// loop indefinitely. Production admission bounds window+channel together.
-		arrivals := len(s.pendingReqCh)
-		for range arrivals {
-			select {
-			case req, open := <-s.pendingReqCh:
-				if !open {
-					return nil
-				}
-				queue.add(req, time.Now())
-			default:
-			}
+		if !s.collectPending(queue) {
+			return nil
 		}
-		kept := queue.requests[:0]
-		for _, req := range queue.requests {
-			if req.ctx.Err() != nil {
-				s.releasePendingSlot(req)
-			} else {
-				kept = append(kept, req)
-			}
-		}
-		for i := len(kept); i < len(queue.requests); i++ {
-			queue.requests[i] = nil
-		}
-		queue.requests = kept
-		if len(kept) == 0 {
-			s.pendingBacklog.Store(0)
+		if len(queue.requests) == 0 {
 			continue
 		}
 		pending := queue.take(time.Now(), s.loadedSnapshot.Load())
 		s.pendingBacklog.Store(int64(len(queue.requests)))
 		s.releasePendingSlot(pending)
+		s.admissionMu.Lock()
+		s.pendingWindow = queue
+		s.admissionMu.Unlock()
 		return pending
 	}
 }
