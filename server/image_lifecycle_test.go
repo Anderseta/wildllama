@@ -249,6 +249,37 @@ func (b *imageRecoveryText) Restore(ctx context.Context, states []imageTextState
 	return b.imageTestText.Restore(ctx, states)
 }
 
+type imageCancelOnRecheck struct {
+	*imageTestText
+	cancel context.CancelFunc
+	checks int
+}
+
+func (b *imageCancelOnRecheck) FreeVRAM(ctx context.Context) (uint64, error) {
+	b.checks++
+	if b.checks == 2 {
+		b.cancel() // A driver query may return a valid measurement after cancellation.
+		return 0, nil
+	}
+	return b.imageTestText.FreeVRAM(ctx)
+}
+
+func TestImageBatchCancelDuringMemoryRecheck(t *testing.T) {
+	_, service, _, events, runner := newImageBatchTestService(t)
+	job := imageLifecycleJob(service, "cancel-second")
+	ctx, cancel := context.WithCancel(service.ctx)
+	defer cancel()
+	job.ctx, job.Request.Count, job.Profile.OffloadToCPU = ctx, 2, true
+	service.text = &imageCancelOnRecheck{imageTestText: &imageTestText{events: events}, cancel: cancel}
+	err := service.generate(job)
+	require.Len(t, runner.calls, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, job.Results, 1)
+	require.Equal(t, "cuda0", job.ComputeBackend)
+	require.False(t, job.RAMOffload)
+	require.Equal(t, 1, countImageEvent(events, "restore_text"))
+}
+
 func TestImageRestoreWaitsForReleasedDriverMemory(t *testing.T) {
 	_, service, _, events, _ := newImageTestService(t)
 	text := &imageRecoveryText{imageTestText: &imageTestText{events: events}, free: []uint64{16 << 30, 8 << 30, 16 << 30}}

@@ -8,6 +8,134 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestQwenLiteralToolDelimiters(t *testing.T) {
+	for _, name := range []string{"qwen3", "qwen3-vl-instruct", "qwen3-coder", "qwen3.5"} {
+		t.Run(name, func(t *testing.T) {
+			value := `print("</tool_call>", "<x=abc>", "<function=f></function>")\`
+			call := `<tool_call>{"name":"write","arguments":{"value":"print(\"</tool_call>\", \"<x=abc>\", \"<function=f></function>\")\\"}}</tool_call>`
+			if name == "qwen3-coder" || name == "qwen3.5" {
+				value += `"<parameter=x>literal</parameter>" "<function="`
+				call = "<tool_call><function=write><parameter=value>" + value + "</parameter></function></tool_call>"
+			}
+			input := "before" + call + call + "after"
+			for _, step := range []int{len(input), 1, 3, 11, 17} {
+				p := ParserForName(name)
+				p.Init(nil, nil, &api.ThinkValue{Value: false})
+				var text strings.Builder
+				var calls []api.ToolCall
+				for i := 0; i < len(input); i += step {
+					end := min(len(input), i+step)
+					c, th, got, err := p.Add(input[i:end], end == len(input))
+					if err != nil || th != "" {
+						t.Fatalf("step %d, byte %d: thinking=%q, err=%v", step, i, th, err)
+					}
+					text.WriteString(c)
+					calls = append(calls, got...)
+				}
+				if text.String() != "beforeafter" || len(calls) != 2 {
+					t.Fatalf("step %d: text=%q, calls=%v", step, text.String(), calls)
+				}
+				for i, call := range calls {
+					got, _ := call.Function.Arguments.Get("value")
+					if got != value || call.Function.Index != i || call.Function.Name != "write" {
+						t.Fatalf("step %d, call %d: got %q, want %q", step, i, got, value)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestQwenMalformedToolDelimiterAndReuse(t *testing.T) {
+	for _, test := range []struct{ name, bad, good string }{
+		{"qwen3", `{"name":"read","arguments":{"value":"unclosed`, `{"name":"ok","arguments":{}}`},
+		{"qwen3-vl-instruct", `{"name":"read","arguments":{"value":"unclosed`, `{"name":"ok","arguments":{}}`},
+		{"qwen3-coder", "<function=read><parameter=value>unclosed", "<function=ok></function>"},
+		{"qwen3.5", "<function=read></function><function=extra></function>", "<function=ok></function>"},
+		{"qwen3-coder", "<function=read><function=extra></function></function>", "<function=ok></function>"},
+		{"qwen3.5", "<function=read>unexpected text</function>", "<function=ok></function>"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := ParserForName(test.name)
+			off := &api.ThinkValue{Value: false}
+			p.Init(nil, nil, off)
+			if _, _, calls, err := p.Add(toolOpenTag+test.bad+toolCloseTag, true); err == nil || len(calls) != 0 {
+				t.Fatalf("malformed tool: calls=%v, err=%v", calls, err)
+			}
+			p.Init(nil, nil, off)
+			_, _, calls, err := p.Add(toolOpenTag+test.good+toolCloseTag, true)
+			if err != nil || len(calls) != 1 || calls[0].Function.Index != 0 || calls[0].Function.Name != "ok" {
+				t.Fatalf("parser reuse: calls=%v, err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestQwenWhitespaceAfterToolCall(t *testing.T) {
+	for _, name := range []string{"qwen3", "qwen3-vl-instruct", "qwen3-coder", "qwen3.5"} {
+		t.Run(name, func(t *testing.T) {
+			call := `<tool_call>{"name":"f","arguments":{}}</tool_call>`
+			if name == "qwen3-coder" || name == "qwen3.5" {
+				call = "<tool_call><function=f></function></tool_call>"
+			}
+			for _, tail := range []string{"", "after  "} {
+				for _, chunks := range [][]string{{call + " \n\t" + tail}, {call, " ", "\n", "\t" + tail}, {call, " \n\t" + tail, ""}} {
+					p := ParserForName(name)
+					p.Init(nil, nil, &api.ThinkValue{Value: false})
+					var text string
+					var count int
+					for i, chunk := range chunks {
+						c, th, calls, err := p.Add(chunk, i == len(chunks)-1)
+						if err != nil || th != "" {
+							t.Fatalf("chunks %q: %q, %v", chunks, th, err)
+						}
+						count += len(calls)
+						text += c
+					}
+					if text != tail || count != 1 {
+						t.Fatalf("chunks %q: text=%q, calls=%d", chunks, text, count)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestQwenJSONFinalText(t *testing.T) {
+	for _, name := range []string{"qwen3", "qwen3-thinking", "qwen3-vl-instruct", "qwen3-vl-thinking"} {
+		t.Run(name, func(t *testing.T) {
+			for _, input := range []string{"answer <tool_", "answer \n", "code: x <"} {
+				for split := 0; split <= len(input); split++ {
+					p := ParserForName(name)
+					p.Init(nil, nil, nil)
+					var c, th string
+					for i, chunk := range []string{input[:split], input[split:], ""} {
+						text, thoughts, calls, err := p.Add(chunk, i > 0)
+						if err != nil || len(calls) != 0 || i == 2 && text+thoughts != "" {
+							t.Fatalf("split %d, terminal chunk %d: %q/%q %v %v", split, i, text, thoughts, calls, err)
+						}
+						c += text
+						th += thoughts
+					}
+					if c+th != input || (th != "") != strings.HasSuffix(name, "-thinking") {
+						t.Fatalf("split %d, input=%q: content=%q, thinking=%q", split, input, c, th)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestQwen3SplitOpeningWhitespace(t *testing.T) {
+	p := ParserForName("qwen3-thinking")
+	p.Init(nil, nil, nil)
+	p.Add("<think>", false)
+	c, th, _, err := p.Add("\n  reason</think>answer", true)
+	if err != nil || c != "answer" || th != "reason" {
+		t.Fatalf("content=%q, thinking=%q, err=%v", c, th, err)
+	}
+}
+
 func TestQwenLongToolCallChunkBoundaries(t *testing.T) {
 	payload := strings.Repeat("ação 🙂 </tool_callx> </tool_ ", 512)
 	input := "before<tool_call><function=write><parameter=content>" + payload +
@@ -107,5 +235,22 @@ func BenchmarkQwenStreamedToolCall(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func TestQwenJSONMissingToolClose(t *testing.T) {
+	for _, name := range []string{"qwen3", "qwen3-vl-instruct"} {
+		t.Run(name, func(t *testing.T) {
+			for _, suffix := range []string{"", `{"name":"lookup"`, `{"name":"lookup","arguments":{}}`} {
+				p := ParserForName(name)
+				p.Init(nil, nil, nil)
+				if _, _, calls, err := p.Add(toolOpenTag+suffix, false); err != nil || len(calls) != 0 {
+					t.Fatalf("early dispatch: %v %v", calls, err)
+				}
+				if _, _, calls, err := p.Add("", true); err == nil || len(calls) != 0 {
+					t.Errorf("incomplete call %q: %v %v", suffix, calls, err)
+				}
+			}
+		})
 	}
 }

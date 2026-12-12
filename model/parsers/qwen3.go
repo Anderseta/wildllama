@@ -3,6 +3,7 @@ package parsers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -18,7 +19,7 @@ const (
 	qwen3ParserStateLookingForThinkingOpen qwen3ParserState = iota
 	qwen3ParserStateThinkingStartedEatingWhitespace
 	qwen3ParserStateCollectingThinking
-	qwen3ParserStateThinkingDoneEatingWhitespace
+	qwen3ParserStateBeforeContent
 	qwen3ParserStateCollectingContent
 	qwen3ParserStateToolStartedEatingWhitespace
 	qwen3ParserStateCollectingToolContent
@@ -37,6 +38,7 @@ const (
 type Qwen3Parser struct {
 	state                  qwen3ParserState
 	buffer                 strings.Builder
+	toolScan               qwenJSONToolScan
 	tools                  []api.Tool
 	callIndex              int
 	hasThinkingSupport     bool
@@ -71,6 +73,7 @@ func (p *Qwen3Parser) PreservedTokens() []string {
 func (p *Qwen3Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
 	p.buffer.Reset()
+	p.toolScan = qwenJSONToolScan{}
 	p.callIndex = 0
 
 	thinkingEnabled := thinkValue != nil && thinkValue.Bool()
@@ -123,6 +126,20 @@ func (p *Qwen3Parser) Add(s string, done bool) (content string, thinking string,
 		return "", "", nil, nil
 	}
 	events := p.parseDelta(s)
+	if done && (p.state == qwen3ParserStateCollectingToolContent || p.state == qwen3ParserStateToolStartedEatingWhitespace) {
+		return "", "", nil, errQwenUnclosedJSONTool
+	}
+	if done && p.buffer.Len() > 0 {
+		// A partial marker or trailing whitespace is ordinary text at EOF.
+		switch p.state {
+		case qwen3ParserStateCollectingContent:
+			events = append(events, qwen3EventContent{content: p.buffer.String()})
+		case qwen3ParserStateCollectingThinking:
+			events = append(events, qwen3EventThinkingContent{content: p.buffer.String()})
+		}
+		p.buffer.Reset()
+		p.toolScan = qwenJSONToolScan{}
+	}
 
 	var contentSb strings.Builder
 	var thinkingSb strings.Builder
@@ -237,10 +254,11 @@ func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 				after = strings.TrimLeftFunc(after, unicode.IsSpace)
 				p.buffer.Reset()
 				p.buffer.WriteString(after)
+				p.maybeThinkingOpenAtBOL = false
 				if after == "" {
+					p.state = qwen3ParserStateThinkingStartedEatingWhitespace
 					return events, false
 				}
-				p.maybeThinkingOpenAtBOL = false
 				return events, true
 			}
 			if strings.HasPrefix(qwen3ThinkingOpenTag, trimmed) {
@@ -273,7 +291,7 @@ func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 				events = append(events, qwen3EventThinkingContent{content: thinking})
 			}
 			if remaining == "" {
-				p.state = qwen3ParserStateThinkingDoneEatingWhitespace
+				p.state = qwen3ParserStateBeforeContent
 			} else {
 				p.state = qwen3ParserStateCollectingContent
 			}
@@ -304,7 +322,7 @@ func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 		}
 		return events, false
 
-	case qwen3ParserStateThinkingDoneEatingWhitespace:
+	case qwen3ParserStateBeforeContent:
 		return p.eatLeadingWhitespaceAndTransitionTo(qwen3ParserStateCollectingContent)
 
 	case qwen3ParserStateCollectingContent:
@@ -351,19 +369,56 @@ func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 
 	case qwen3ParserStateCollectingToolContent:
 		acc := p.buffer.String()
-		if strings.Contains(acc, qwen3ToolCloseTag) {
-			toolContent, _ := p.splitAtTag(qwen3ToolCloseTag, true)
+		if index := p.toolScan.closeIndex(acc); index >= 0 {
+			toolContent := strings.TrimRightFunc(acc[:index], unicode.IsSpace)
+			p.buffer.Reset()
+			p.buffer.WriteString(acc[index+len(qwen3ToolCloseTag):])
 			if len(toolContent) == 0 {
 				slog.Warn("qwen3 tool call closing tag found but no content before it")
 			}
 			events = append(events, qwen3EventRawToolCall{raw: toolContent})
-			p.state = qwen3ParserStateCollectingContent
+			p.state = qwen3ParserStateBeforeContent
 			return events, true
 		}
 		return events, false
 
 	default:
 		panic("unreachable")
+	}
+}
+
+var errQwenUnclosedJSONTool = errors.New("qwen tool call ended without a closing marker outside its JSON strings")
+
+// A closing marker in a JSON string is part of the argument. Keep the
+// quote state at the last such marker so repeated examples in a long tool
+// payload do not require rescanning its entire prefix.
+type qwenJSONToolScan struct {
+	offset int
+	quoted bool
+}
+
+func (s *qwenJSONToolScan) closeIndex(raw string) int {
+	for {
+		next := strings.Index(raw[s.offset:], qwen3ToolCloseTag)
+		if next < 0 {
+			return -1
+		}
+		next += s.offset
+		for i := s.offset; i < next; i++ {
+			switch raw[i] {
+			case '\\':
+				if s.quoted {
+					i++
+				}
+			case '"':
+				s.quoted = !s.quoted
+			}
+		}
+		if !s.quoted {
+			*s = qwenJSONToolScan{}
+			return next
+		}
+		s.offset = next + len(qwen3ToolCloseTag)
 	}
 }
 

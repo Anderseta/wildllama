@@ -240,6 +240,11 @@ func (v *imageService) recoverImageJobStates() {
 		data, err := os.ReadFile(filepath.Join(v.root, "job-state", job.ID+".json"))
 		var recovered imageJob
 		valid := err == nil && json.Unmarshal(data, &recovered) == nil && recovered.ID == job.ID
+		// A resume keeps the job ID. The previous attempt's recovery file
+		// can survive a crash between updating jobs.json and removing it.
+		if valid && job.RequeuedAt != nil {
+			valid = recovered.RequeuedAt != nil && recovered.RequeuedAt.Equal(*job.RequeuedAt)
+		}
 		if valid && imageTerminal(recovered.Status) && recovered.FinishedAt != nil && (job.Status == "interrupted" || job.FinishedAt == nil || !recovered.FinishedAt.Before(*job.FinishedAt)) {
 			*job = recovered
 		}

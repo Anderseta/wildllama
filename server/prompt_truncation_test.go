@@ -53,6 +53,46 @@ func TestPromptHistorySelectionAcrossCuts(t *testing.T) {
 	}
 }
 
+func TestPromptTruncationKeepsRequiredQwenQueryWithFinalToolGroup(t *testing.T) {
+	history := []api.Message{
+		{Role: "system", Content: "rules"},
+		{Role: "user", Content: "old"},
+		{Role: "assistant", Content: "previous answer"},
+		{Role: "user", Content: "latest question"},
+		{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "id", Function: api.ToolCallFunction{Name: "lookup"}}}},
+		{Role: "tool", ToolCallID: "id", Content: "result"},
+	}
+	opts := &api.Options{Runner: api.Runner{NumCtx: 1}}
+	m := &Model{Config: testConfigWithRenderer("qwen3.8")}
+	want := promptMessagesFrom(history, 3)
+	rendered, err := renderPrompt(m, want, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("renderer", func(t *testing.T) {
+		got, _, err := chatPrompt(t.Context(), m, promptTokenCounter(&mockRunner{}), opts, history, nil, nil, true)
+		if err != nil || got != rendered {
+			t.Fatalf("oversized final tool group: prompt %q, error %v", got, err)
+		}
+	})
+	for _, path := range []string{"testdata/qwen35_chat_template.jinja", "../model/renderers/testdata/qwen38_chat_template.jinja"} {
+		t.Run(path, func(t *testing.T) {
+			source, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			native := &Model{metadata: ggufMetadata{KV: map[string]any{"general.architecture": "qwen35", "tokenizer.chat_template": string(source)}}}
+			runner := &mockRunner{TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
+				return renderPrompt(m, req.Messages, nil, nil)
+			}}
+			got, _, err := truncateNativeChatMessages(t.Context(), native, runner, opts, &llm.ChatRequest{Messages: history}, true, "")
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("oversized final tool group: history %+v, error %v", got, err)
+			}
+		})
+	}
+}
+
 func TestFittingPromptStartMatchesLinearWithFewerCounts(t *testing.T) {
 	messages := longTruncationHistory()
 	for _, budget := range []int{1, 4, 15, 100, 900, 2000} {

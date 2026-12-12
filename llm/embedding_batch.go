@@ -142,14 +142,25 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 	var response struct {
 		Data []struct {
 			Embedding nativeEmbeddingVector `json:"embedding"`
-			Index     int                   `json:"index"`
+			Index     *int                  `json:"index"`
 		} `json:"data"`
 		Usage struct {
 			Tokens int `json:"prompt_tokens"`
 		} `json:"usage"`
 	}
 	if err := s.batchJSON(ctx, "/v1/embeddings", request, func(r *http.Response) error {
-		return json.NewDecoder(r.Body).Decode(&response)
+		decoder := json.NewDecoder(r.Body)
+		if err := decoder.Decode(&response); err != nil {
+			return err
+		}
+		// Read through the HTTP frame, including any late transport error.
+		if _, err := decoder.Token(); err != io.EOF {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("unexpected data after embedding batch")
+		}
+		return nil
 	}); err != nil {
 		return nil, 0, err
 	}
@@ -157,11 +168,22 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 		return nil, 0, fmt.Errorf("invalid embedding batch length")
 	}
 	result := make([][]float32, len(inputs))
+	width := len(response.Data[0].Embedding)
 	for _, item := range response.Data {
-		if item.Index < 0 || item.Index >= len(result) || result[item.Index] != nil || len(item.Embedding) == 0 {
+		// A single legacy result is unambiguous even without an index.
+		index := 0
+		if item.Index != nil {
+			index = *item.Index
+		} else if len(result) > 1 {
+			return nil, 0, fmt.Errorf("missing embedding batch index")
+		}
+		if index < 0 || index >= len(result) || result[index] != nil {
 			return nil, 0, fmt.Errorf("invalid embedding batch index")
 		}
-		result[item.Index] = item.Embedding
+		if width == 0 || len(item.Embedding) != width {
+			return nil, 0, fmt.Errorf("invalid embedding batch dimensions")
+		}
+		result[index] = item.Embedding
 	}
 	return result, response.Usage.Tokens, nil
 }

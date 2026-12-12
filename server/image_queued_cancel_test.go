@@ -11,6 +11,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestImageQueuedCancelRecoversAfterHistoryWriteFailure(t *testing.T) {
+	_, service, router, _, _ := newImageTestService(t)
+	service.workerStarted = true // Hold the job in the queue.
+	job, err := service.enqueue(imageLifecycleJob(service, ""))
+	require.NoError(t, err)
+	history := filepath.Join(service.root, "jobs.json")
+	original := filepath.Join(service.root, "queued.json")
+	require.NoError(t, os.Rename(history, original))
+	require.NoError(t, os.Mkdir(history, 0700))
+	url := "/api/images/jobs/" + job.ID + "/cancel"
+	response := imageTestHTTP(router, "POST", url, nil, "")
+	require.Equal(t, 500, response.Code, response.Body.String())
+	require.Empty(t, service.queue)
+	require.Equal(t, "cancelled", job.Status)
+	require.NotNil(t, job.FinishedAt)
+	finished := *job.FinishedAt
+	require.NoError(t, os.Remove(history))
+	require.NoError(t, os.Rename(original, history))
+
+	// A restart sees the old queued history and the independent cancellation.
+	t.Setenv("WILDLLAMA_IMAGES_DIR", service.root)
+	restarted := &Server{}
+	t.Cleanup(restarted.stopImageJobs)
+	recovered := restarted.imageService()
+	require.Len(t, recovered.jobs, 1)
+	require.Equal(t, "cancelled", recovered.jobs[0].Status)
+	require.Equal(t, &finished, recovered.jobs[0].FinishedAt)
+
+	// A retry in the original process must repair the main history as well.
+	response = imageTestHTTP(router, "POST", url, nil, "")
+	require.Equal(t, 200, response.Code, response.Body.String())
+	require.Empty(t, job.PersistenceError)
+	require.NoFileExists(t, filepath.Join(service.root, "job-state", job.ID+".json"))
+	data, err := os.ReadFile(history)
+	require.NoError(t, err)
+	var saved []imageJob
+	require.NoError(t, json.Unmarshal(data, &saved))
+	require.Len(t, saved, 1)
+	require.Equal(t, "cancelled", saved[0].Status)
+	require.Equal(t, &finished, saved[0].FinishedAt)
+}
+
 func TestImageQueuedCancelPublishesTerminalBeforeActiveJobFinishes(t *testing.T) {
 	for _, byRequest := range []bool{false, true} {
 		t.Run(map[bool]string{false: "job-id", true: "request-id"}[byRequest], func(t *testing.T) {

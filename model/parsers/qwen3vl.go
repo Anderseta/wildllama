@@ -27,6 +27,7 @@ const (
 type Qwen3VLParser struct {
 	state              qwenParserState
 	buffer             strings.Builder
+	toolScan           qwenJSONToolScan
 	tools              []api.Tool
 	callIndex          int
 	hasThinkingSupport bool
@@ -72,6 +73,7 @@ func (p *Qwen3VLParser) setInitialState(lastMessage *api.Message) {
 
 func (p *Qwen3VLParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.buffer.Reset()
+	p.toolScan = qwenJSONToolScan{}
 	p.tools = tools
 	p.callIndex = 0
 	p.setInitialState(lastMessage)
@@ -97,6 +99,19 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 		return "", "", nil, nil
 	}
 	events := p.parseDelta(s)
+	if done && p.state == CollectingToolContent {
+		return "", "", nil, errQwenUnclosedJSONTool
+	}
+	if done && p.buffer.Len() > 0 {
+		switch p.state {
+		case CollectingContent:
+			events = append(events, qwenEventContent{content: p.buffer.String()})
+		case CollectingThinkingContent:
+			events = append(events, qwenEventThinkingContent{content: p.buffer.String()})
+		}
+		p.buffer.Reset()
+		p.toolScan = qwenJSONToolScan{}
+	}
 
 	var contentSb strings.Builder
 	var thinkingSb strings.Builder
@@ -211,14 +226,14 @@ func (p *Qwen3VLParser) eat() ([]qwenEvent, bool) {
 			return events, false
 		}
 	case CollectingToolContent:
-		if strings.Contains(p.buffer.String(), toolCloseTag) {
-			split := strings.SplitN(p.buffer.String(), toolCloseTag, 2)
-			before := split[0] // do we also need to do it to tool calls?
+		acc := p.buffer.String()
+		if index := p.toolScan.closeIndex(acc); index >= 0 {
+			before := acc[:index]
 			if len(before) == 0 {
 				slog.Warn("qwen tool call closing tag found but no content before it")
 			}
 
-			after := split[1]
+			after := acc[index+len(toolCloseTag):]
 			events = append(events, qwenEventRawToolCall{raw: before})
 			p.buffer.Reset()
 			p.buffer.WriteString(after)

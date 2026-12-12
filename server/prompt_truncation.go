@@ -11,35 +11,57 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-// Only these reviewed ChatML renderers remove whole, independently delimited
-// message blocks. Arbitrary Jinja/Go templates need the exact linear fallback:
-// their output can grow, or change entirely, when an old message is removed.
+// Exclude starts rejected by the template, then report the last boundary
+// eligible for binary search. Only reviewed ChatML renderers remove whole,
+// independently delimited message blocks. Others need the linear fallback.
 func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts []bool) int {
-	if m == nil || len(messages) < 32 {
+	if m == nil {
 		return -1
 	}
+	var source string
+	var requireQuery bool
 	if native {
 		if !strings.HasPrefix(m.metadata.String("general.architecture"), "qwen") {
 			return -1
 		}
-		source := strings.ReplaceAll(m.metadata.String("tokenizer.chat_template"), "\r\n", "\n")
+		source = m.metadata.String("tokenizer.chat_template")
+		requireQuery = strings.Contains(source, "raise_exception('No user query found in messages.')")
+	} else {
+		switch resolveRendererName(m) {
+		case "qwen3.8", "d3":
+			requireQuery = true
+		case "qwen3.5", "tev1":
+		default:
+			return -1
+		}
+	}
+	lastQuery := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" {
+			content := strings.TrimSpace(messages[i].Content)
+			if !(strings.HasPrefix(content, "<tool_response>") && strings.HasSuffix(content, "</tool_response>")) {
+				lastQuery = i
+				break
+			}
+		}
+	}
+	if requireQuery && lastQuery >= 0 {
+		// A final tool exchange can exceed the window on its own. Keep the
+		// question it answers instead of submitting an invalid query-less turn.
+		clear(starts[lastQuery+1:])
+	}
+	if len(messages) < 32 {
+		return -1
+	}
+	if native {
+		source = strings.ReplaceAll(source, "\r\n", "\n")
 		switch fmt.Sprintf("%x", sha256.Sum256([]byte(source))) {
 		case "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715", // Qwen3.5
 			"514d5304fcac63bda60e6faf860d5657010cf43cbc4c633c8bf678ee184e7a37": // Qwen3.8
 		default:
 			return -1
 		}
-	} else {
-		switch resolveRendererName(m) {
-		case "qwen3.5", "qwen3.8", "tev1", "d3":
-		default:
-			return -1
-		}
-		if m.Config.Renderer == "" {
-			return -1
-		}
 	}
-	lastQuery := -1
 	for i, message := range messages {
 		if len(message.Images) > 0 {
 			return -1
@@ -49,12 +71,7 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 			if i != 0 {
 				return -1
 			}
-		case "user":
-			content := strings.TrimSpace(message.Content)
-			if !(strings.HasPrefix(content, "<tool_response>") && strings.HasSuffix(content, "</tool_response>")) {
-				lastQuery = i
-			}
-		case "assistant", "tool":
+		case "user", "assistant", "tool":
 		default:
 			return -1
 		}
@@ -117,6 +134,7 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 		return 0, ctx.Err()
 	}
 	valid := promptTruncationStarts(messages)
+	monotonicLimit := limit(valid)
 	starts := make([]int, 0, len(messages))
 	changed := true
 	for i := range messages {
@@ -140,7 +158,6 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 	}
 	next := 1
 	if len(starts) >= 32 {
-		monotonicLimit := limit(valid)
 		high := sort.Search(len(starts), func(i int) bool { return starts[i] > monotonicLimit }) - 1
 		if high > 1 {
 			highTokens, err := countAt(high)

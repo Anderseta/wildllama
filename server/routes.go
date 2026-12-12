@@ -3909,6 +3909,9 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 				return 0, err
 			}
 		}
+		if ctxLen < 0 || mediaTokens < 0 {
+			return 0, errors.New("runner returned a negative chat token count")
+		}
 		if mediaTokens > math.MaxInt-ctxLen {
 			return math.MaxInt, nil
 		}

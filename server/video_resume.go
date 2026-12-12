@@ -183,8 +183,10 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 			next.PriorVideoSeconds += job.Timings.RunSeconds
 		}
 		queued := time.Now().UTC()
-		next.queuedAgain = &queued
+		next.RequeuedAt = &queued
 		next.StartedAt, next.FinishedAt, next.Timings = nil, nil, nil
+		next.EffectiveMode, next.ComputeBackend, next.RAMOffload = "", "", false
+		next.Memory = nil
 		next.Progress = imageProgress{}
 		next.isResume = true
 		next.ctx, next.cancel = context.WithCancel(v.ctx)
@@ -195,6 +197,9 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 			v.jobs[i] = job
 			return 500, gin.H{"error": err.Error()}
 		}
+		// Resumes reuse the same ID. The old terminal record must not
+		// override this attempt if the server restarts while it is queued.
+		_ = os.Remove(filepath.Join(v.root, "job-state", next.ID+".json"))
 		if !v.workerStarted {
 			v.workerStarted = true
 			v.workers.Add(1)

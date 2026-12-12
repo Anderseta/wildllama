@@ -27,6 +27,7 @@ const (
 const (
 	qwenParserState_LookingForToolStart qwenParserState = iota
 	qwenParserState_CollectingToolContent
+	qwenParserState_AfterTool
 )
 
 type Qwen3CoderParser struct {
@@ -35,6 +36,8 @@ type Qwen3CoderParser struct {
 	tools                []api.Tool
 	callIndex            int
 	toolCloseSearchStart int
+	parameterScanStart   int
+	parameterDepth       int
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -60,6 +63,7 @@ func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thin
 	p.acc.Reset()
 	p.state = qwenParserState_LookingForToolStart
 	p.toolCloseSearchStart = 0
+	p.parameterScanStart, p.parameterDepth = 0, 0
 	p.tools = tools
 	p.callIndex = 0
 	return tools // Qwen doesn't modify tools
@@ -114,6 +118,9 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 				events = append(events, qwenEventContent{content: p.acc.String()})
 			}
 		case qwenParserState_CollectingToolContent:
+			if p.parameterDepth > 0 {
+				return "", "", nil, fmt.Errorf("qwen tool call ended with an unclosed parameter")
+			}
 			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
 		}
 		p.acc.Reset()
@@ -251,27 +258,45 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			}
 			return events, false
 		}
+	case qwenParserState_AfterTool:
+		after := strings.TrimLeftFunc(p.acc.String(), unicode.IsSpace)
+		p.acc.Reset()
+		if after == "" {
+			return events, false
+		}
+		p.acc.WriteString(after)
+		p.state = qwenParserState_LookingForToolStart
+		return events, true
 	case qwenParserState_CollectingToolContent:
 		acc := p.acc.String()
-		if index := strings.Index(acc[p.toolCloseSearchStart:], toolCloseTag); index >= 0 {
+		for {
+			index := strings.Index(acc[p.toolCloseSearchStart:], toolCloseTag)
+			if index < 0 {
+				p.toolCloseSearchStart = max(0, len(acc)-len(toolCloseTag)+1)
+				return events, false
+			}
 			index += p.toolCloseSearchStart
+			// Parameters can contain source code mentioning the closing tag.
+			// Only inspect newly completed spans when a candidate is present.
+			for _, tag := range qwenXMLTagRegex.FindAllString(acc[p.parameterScanStart:index], -1) {
+				p.parameterDepth = qwenParameterDepth(p.parameterDepth, tag)
+			}
+			if p.parameterDepth > 0 {
+				p.parameterScanStart = index + len(toolCloseTag)
+				p.toolCloseSearchStart = p.parameterScanStart
+				continue
+			}
+			p.parameterScanStart = 0
 			before := acc[:index]
 			if len(before) == 0 {
 				slog.Warn("qwen tool call closing tag found but no content before it")
 			}
-			// remove any whitespace between the tool call and any content after it
-			after := strings.TrimLeftFunc(acc[index+len(toolCloseTag):], unicode.IsSpace)
 			p.acc.Reset()
-			p.acc.WriteString(after)
+			p.acc.WriteString(acc[index+len(toolCloseTag):])
 			events = append(events, qwenEventRawToolCall{raw: before})
-			p.state = qwenParserState_LookingForToolStart
+			p.state = qwenParserState_AfterTool
 			p.toolCloseSearchStart = 0
 			return events, true
-		} else {
-			// Tool content is append-only until the closing tag. Revisit just the
-			// possible split-tag suffix instead of rescanning the entire call.
-			p.toolCloseSearchStart = max(0, len(acc)-len(toolCloseTag)+1)
-			return events, false
 		}
 	default:
 		panic("unreachable")
@@ -282,6 +307,8 @@ type XMLFunctionCall struct {
 	XMLName    xml.Name       `xml:"function"`
 	Name       string         `xml:"name,attr"`
 	Parameters []XMLParameter `xml:"parameter"`
+	Unexpected []struct{}     `xml:",any"`
+	Text       string         `xml:",chardata"`
 }
 
 type XMLParameter struct {
@@ -303,12 +330,20 @@ type XMLParameter struct {
 func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
 	toolCall := api.ToolCall{}
 
-	xmlString := transformToXML(raw.raw)
+	xmlString := strings.TrimSpace(transformToXML(raw.raw))
 
 	var functionCall XMLFunctionCall
-	err := xml.Unmarshal([]byte(xmlString), &functionCall)
-	if err != nil {
+	decoder := xml.NewDecoder(strings.NewReader(xmlString))
+	if err := decoder.Decode(&functionCall); err != nil {
 		return api.ToolCall{}, err
+	}
+	// Decode stops after the first element. Never dispatch a partial call
+	// when multiple functions or stray text share a single tool envelope.
+	if !strings.HasPrefix(xmlString, "<function") || decoder.InputOffset() != int64(len(xmlString)) || strings.TrimSpace(functionCall.Name) == "" {
+		return api.ToolCall{}, fmt.Errorf("expected one named function in qwen tool call")
+	}
+	if len(functionCall.Unexpected) != 0 || strings.TrimSpace(functionCall.Text) != "" {
+		return api.ToolCall{}, fmt.Errorf("expected only parameters in qwen function")
 	}
 
 	toolCall.Function = api.ToolCallFunction{
@@ -485,53 +520,39 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	return raw
 }
 
-var (
-	qwenTagRegex    = regexp.MustCompile(`<(\w+)=([^>]+)>`)
-	qwenXMLTagRegex = regexp.MustCompile(`</?(?:function|parameter)(?:\s+name="[^"]*")?>`)
-)
+var qwenXMLTagRegex = regexp.MustCompile(`</?(?:function|parameter)(?:\s+name="[^"<]*"|=[^<>]+)?>`)
 
-// transformToXML transforms a raw qwen tool call with xml-like tags into valid
-// xml so that it can be parsed by any xml parser
+func qwenParameterDepth(depth int, tag string) int {
+	switch {
+	case strings.HasPrefix(tag, "<parameter"):
+		return depth + 1
+	case tag == "</parameter>" && depth > 0:
+		return depth - 1
+	}
+	return depth
+}
+
+// Only structural Qwen tags become XML. Code inside a parameter can include
+// literal tag examples and expressions such as <x=value>.
 func transformToXML(raw string) string {
-	// take the form `<tag=abc>` and transform it to `<tag name="abc">`, taking
-	// care to properly escape the string that becomes the attribute value
-	transformed := qwenTagRegex.ReplaceAllStringFunc(raw, func(match string) string {
-		groups := qwenTagRegex.FindStringSubmatch(match)
-		tag := groups[1]
-		var escapedValue strings.Builder
-		_ = xml.EscapeText(&escapedValue, []byte(groups[2])) // error is always nil for strings.Builder
-		return fmt.Sprintf(`<%s name="%s">`, tag, escapedValue.String())
-	})
-
-	// Walk the resulting string, escaping any character data that sits between the
-	// xml tags we just emitted
 	var out strings.Builder
-	lastIdx := 0
-	parameterDepth := 0
-	for _, loc := range qwenXMLTagRegex.FindAllStringIndex(transformed, -1) {
-		if loc[0] > lastIdx {
-			escapeTextNode(&out, transformed[lastIdx:loc[0]])
-		}
-		tag := transformed[loc[0]:loc[1]]
-		switch {
-		case strings.HasPrefix(tag, "<parameter"):
-			parameterDepth++
-		case tag == "</parameter>" && parameterDepth > 0:
-			parameterDepth--
-		}
-		// Only a function-level close ends the call. A parameter can contain
-		// this literal text, but still needs its own closing tag.
-		if tag == "</function>" && parameterDepth > 0 {
+	last, depth := 0, 0
+	for _, loc := range qwenXMLTagRegex.FindAllStringIndex(raw, -1) {
+		escapeTextNode(&out, raw[last:loc[0]])
+		tag := raw[loc[0]:loc[1]]
+		next := qwenParameterDepth(depth, tag)
+		if depth > 0 && next > 0 {
 			escapeTextNode(&out, tag)
+		} else if kind, name, ok := strings.Cut(tag[1:len(tag)-1], "="); ok && (kind == "function" || kind == "parameter") {
+			out.WriteString("<" + kind + ` name="`)
+			_ = xml.EscapeText(&out, []byte(name))
+			out.WriteString(`">`)
 		} else {
 			out.WriteString(tag)
 		}
-		lastIdx = loc[1]
+		last, depth = loc[1], next
 	}
-	if lastIdx < len(transformed) {
-		escapeTextNode(&out, transformed[lastIdx:])
-	}
-
+	escapeTextNode(&out, raw[last:])
 	return out.String()
 }
 

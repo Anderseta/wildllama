@@ -28,7 +28,9 @@ func TestTruncationRetainsInstructionsAndTheirMedia(t *testing.T) {
 		{Role: "user", Content: "old request", Images: []api.ImageData{[]byte("outdated")}},
 		{Role: "user", Content: "current", Images: []api.ImageData{[]byte("current picture")}},
 	}
+	var counted string
 	count := func(_ context.Context, p string) (int, error) {
+		counted = p
 		if strings.Contains(p, "old request") {
 			return 8193, nil
 		}
@@ -37,6 +39,9 @@ func TestTruncationRetainsInstructionsAndTheirMedia(t *testing.T) {
 	p, media, err := chatPrompt(t.Context(), &Model{Template: tmpl, ProjectorPaths: []string{"vision"}}, count, &api.Options{Runner: api.Runner{NumCtx: 8192}}, history, nil, nil, true)
 	if err != nil || p != "system:[img-0]guide;developer:keep this rule;user:[img-1]current;" || len(media) != 2 || string(media[0].Data) != "guide picture" || string(media[1].Data) != "current picture" {
 		t.Fatalf("prompt=%q media=%v err=%v", p, media, err)
+	}
+	if counted != p {
+		t.Fatalf("after removing old image, counted %q but sent %q", counted, p)
 	}
 }
 

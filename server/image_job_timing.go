@@ -62,8 +62,8 @@ func (job *imageJob) imageTimingSnapshot(now time.Time) *imageJobTimings {
 
 func (job *imageJob) startImageTiming(now time.Time) {
 	queued := job.CreatedAt
-	if job.queuedAgain != nil {
-		queued = *job.queuedAgain
+	if job.RequeuedAt != nil {
+		queued = *job.RequeuedAt
 	}
 	job.Timings = &imageJobTimings{
 		QueueSeconds: max(0, now.Sub(queued).Seconds()),

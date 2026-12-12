@@ -215,3 +215,37 @@ func BenchmarkPackedEmbeddingDecode(b *testing.B) {
 		})
 	}
 }
+
+func TestNativeEmbeddingBatchRejectsAmbiguousResults(t *testing.T) {
+	for name, reply := range map[string]string{
+		"missing index":  `{"data":[{"embedding":[1]},{"index":1,"embedding":[2]}]}`,
+		"null index":     `{"data":[{"index":null,"embedding":[1]},{"index":1,"embedding":[2]}]}`,
+		"mixed widths":   `{"data":[{"index":1,"embedding":[1,2]},{"index":0,"embedding":[2]}]}`,
+		"null component": `{"data":[{"index":0,"embedding":[null]},{"index":1,"embedding":[2]}]}`,
+		"trailing data":  `{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[2]}]}{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, reply) }))
+			defer server.Close()
+			address, _ := url.Parse(server.URL)
+			port, _ := strconv.Atoi(address.Port())
+			runner := &llamaServerRunner{port: port, sem: semaphore.NewWeighted(2), launch: llamaServerLaunchConfig{embedding: true, numParallel: 2}}
+			if rows, count, err := runner.EmbeddingBatch(t.Context(), []string{"a", "b"}); err == nil || rows != nil || count != 0 {
+				t.Fatalf("rows=%v count=%d err=%v", rows, count, err)
+			}
+		})
+	}
+}
+
+func TestEmbeddingResponseRequiresOneCompleteVector(t *testing.T) {
+	for _, body := range []string{`[{"embedding":[1,null]}]`, `[{"embedding":[[1,null]]}]`, `[{"embedding":[[1],[2]]}]`, `{"data":[{"index":1,"embedding":[1]}]}`, `{"data":[{"embedding":[1,null]}]}`} {
+		if _, _, err := decodeEmbeddingResponse([]byte(body)); err == nil {
+			t.Errorf("accepted %s", body)
+		}
+	}
+	for _, body := range []string{`[{"embedding":[1,2]}]`, `[{"embedding":[[1,2]]}]`, `{"data":[{"embedding":[1,2]}]}`} {
+		if v, _, err := decodeEmbeddingResponse([]byte(body)); err != nil || len(v) != 2 || v[0] != 1 || v[1] != 2 {
+			t.Errorf("vector=%v err=%v", v, err)
+		}
+	}
+}

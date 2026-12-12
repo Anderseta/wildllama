@@ -243,3 +243,28 @@ func TestFinalizeEmbeddingPrefixStorageAndBits(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddingDimensionsMustMatchAcrossGroups(t *testing.T) {
+	f := &batchFixture{}
+	cache := map[string][]int{}
+	input := []embeddingInput{{text: "one"}, {text: "two"}, {text: "three"}, {text: "four"}}
+	// The runner returns two dimensions for the first three inputs. The
+	// single-item tail reports only one, even though both calls succeeded.
+	single := func(item embeddingInput) ([]float32, int, error) { return []float32{1}, 1, nil }
+	rows, n, used, err := prepareEmbeddingBatch(t.Context(), f, input,
+		func(text string, tokens []int) { cache[text] = tokens }, func() { clear(cache) },
+		func(text string) ([]int, error) { return cache[text], nil },
+		func(text string) (string, bool, error) { return text, false, nil }, single, rawEmbedding)
+	if !used || err == nil || n != 0 || rows != nil {
+		t.Errorf("batch rows=%v count=%d used=%v err=%v", rows, n, used, err)
+	}
+	rows, n, err = embedIndividualInputs(t.Context(), input, func(_ context.Context, item embeddingInput) ([]float32, int, error) {
+		if item.text == "four" {
+			return single(item)
+		}
+		return []float32{1, 2}, 1, nil
+	})
+	if err == nil || n != 0 || rows != nil {
+		t.Errorf("individual rows=%v count=%d err=%v", rows, n, err)
+	}
+}

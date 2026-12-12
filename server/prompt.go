@@ -35,10 +35,11 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 	currMsgIdx := 0
 	countedStart := -1
 	var countedPrompt string
+	var textOnly bool
 	history := promptHistory{messages: msgs}
 
 	if truncate {
-		textOnly := !slices.ContainsFunc(msgs, func(message api.Message) bool { return len(message.Images) > 0 })
+		textOnly = !slices.ContainsFunc(msgs, func(message api.Message) bool { return len(message.Images) > 0 })
 		var budget chatMediaBudget
 		var err error
 		if !textOnly {
@@ -54,18 +55,19 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 			// Retain only the latest candidate, never every truncation attempt.
 			countedPrompt, countedStart = "", -1
 			candidate := msgs
-			// Go templates read the original history. Isolate custom renderers.
-			if i > 0 || m.Config.Renderer != "" {
+			// Isolate custom renderers and number media on the selected copy.
+			if i > 0 || !textOnly || m.Config.Renderer != "" {
 				scratch = history.selectInto(scratch, i)
 				candidate = scratch
+			}
+			if !textOnly && m.Config.Renderer == "" {
+				numberPromptImages(candidate)
 			}
 			p, err := renderPrompt(m, candidate, tools, think)
 			if err != nil {
 				return 0, err
 			}
-			if textOnly {
-				countedPrompt, countedStart = p, i
-			}
+			countedPrompt, countedStart = p, i
 			textTokens, err := countTokens(ctx, p)
 			if err != nil {
 				return 0, err
@@ -84,16 +86,22 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 	if currMsgIdx > 0 {
 		slog.Debug("truncating input messages which exceed context length", "start", currMsgIdx)
 	}
-	if countedStart == currMsgIdx {
-		// Text-only preparation need not tag media or render the same history
-		// a second time. Submit exactly the prompt whose tokens were counted.
+	if countedStart == currMsgIdx && textOnly {
 		return countedPrompt, nil, nil
 	}
-	countedPrompt = ""
 
 	selected := msgs
 	if currMsgIdx > 0 {
 		selected = history.selectInto(nil, currMsgIdx)
+	}
+	if countedStart == currMsgIdx {
+		// Classify attachments only for the winning history. The counted
+		// prompt already has the corresponding IDs, including pinned media.
+		media, err := promptMedia(m, selected)
+		if err != nil {
+			return "", nil, err
+		}
+		return countedPrompt, media, nil
 	}
 	renderMsgs, media, err := imageTaggedMessages(m, selected, false)
 	if err != nil {
@@ -147,24 +155,43 @@ func promptTruncationStarts(messages []api.Message) []bool {
 	return result
 }
 
-func imageTaggedMessages(m *Model, msgs []api.Message, clearImages bool) ([]api.Message, []llm.MediaData, error) {
-	renderMsgs := slices.Clone(msgs)
-	var media []llm.MediaData
-
-	for cnt, msg := range renderMsgs {
-		if slices.Contains(m.Config.ModelFamilies, "mllama") && len(msg.Images) > 1 {
-			return nil, nil, errors.New("this model only supports one image while more than one image requested")
+// Number placeholders on a private copy. Each cut restarts the attachment IDs.
+func numberPromptImages(msgs []api.Message) {
+	next := 0
+	for i, msg := range msgs {
+		if len(msg.Images) > 0 {
+			msgs[i].Content = renderers.NumberImagePlaceholders(msg.Content, next, len(msg.Images), false)
+			next += len(msg.Images)
 		}
+	}
+}
 
-		firstID := len(media)
+func promptMedia(m *Model, msgs []api.Message) ([]llm.MediaData, error) {
+	var media []llm.MediaData
+	singleImage := slices.Contains(m.Config.ModelFamilies, "mllama")
+	for _, msg := range msgs {
+		if singleImage && len(msg.Images) > 1 {
+			return nil, errors.New("this model only supports one image while more than one image requested")
+		}
 		for _, data := range msg.Images {
 			media = append(media, llm.NewMediaData(len(media), data))
 		}
-		if m.Config.Renderer == "" && len(msg.Images) > 0 {
-			renderMsgs[cnt].Content = renderers.NumberImagePlaceholders(msg.Content, firstID, len(msg.Images), false)
-		}
-		if clearImages {
-			renderMsgs[cnt].Images = nil
+	}
+	return media, nil
+}
+
+func imageTaggedMessages(m *Model, msgs []api.Message, clearImages bool) ([]api.Message, []llm.MediaData, error) {
+	media, err := promptMedia(m, msgs)
+	if err != nil {
+		return nil, nil, err
+	}
+	renderMsgs := slices.Clone(msgs)
+	if m.Config.Renderer == "" {
+		numberPromptImages(renderMsgs)
+	}
+	if clearImages {
+		for i := range renderMsgs {
+			renderMsgs[i].Images = nil
 		}
 	}
 

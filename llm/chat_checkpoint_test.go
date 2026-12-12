@@ -199,3 +199,95 @@ func TestChatCheckpointRestartIsolationAndDeletion(t *testing.T) {
 		t.Fatal("deleted checkpoint republished")
 	}
 }
+
+func TestChatCheckpointRetryAfterFailedPublication(t *testing.T) {
+	t.Setenv(checkpointBudgetEnv, "1")
+	for _, failure := range []string{"native failure", "short write"} {
+		t.Run(failure, func(t *testing.T) {
+			cfg := &imageHandoffConfig{directory: filepath.Join(t.TempDir(), ".image-handoff"), auth: "test", budget: 64}
+			if err := os.Mkdir(cfg.directory, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var saves atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := saves.Add(1)
+				if n == 1 && failure == "native failure" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				data := []byte("draft+kv")
+				if n == 1 {
+					data = data[:2]
+				}
+				if err := os.WriteFile(filepath.Join(cfg.directory, handoffFile), data, 0600); err != nil {
+					t.Error(err)
+				}
+				fmt.Fprint(w, `{"n_written":8}`)
+			}))
+			defer srv.Close()
+			runner := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, launch: llamaServerLaunchConfig{handoff: cfg}, cmd: exec.Command("unused"), checkpointRuntime: fmt.Sprintf("%x", sha256.Sum256([]byte("synthetic")))}
+			c := runner.checkpoint("session")
+			runner.finishChatCheckpoint(t.Context(), c, 6000, nil)
+			if files, _, err := c.files(); err != nil || len(files) != 0 {
+				t.Fatalf("unexpected published files %v: %v", files, err)
+			}
+			runner.finishChatCheckpoint(t.Context(), c, 6005, nil)
+			runner.finishChatCheckpoint(t.Context(), c, 6010, nil)
+			files, _, err := c.files()
+			if err != nil || saves.Load() != 2 || len(files) != 1 || runner.checkpointTokens != 6005 {
+				t.Fatalf("saves=%d published=%d tokens=%d err=%v", saves.Load(), len(files), runner.checkpointTokens, err)
+			}
+		})
+	}
+}
+
+func TestChatCheckpointRestoreLostOwner(t *testing.T) {
+	t.Setenv(checkpointBudgetEnv, "1")
+	for _, reason := range []string{"cancelled", "deleted"} {
+		t.Run(reason, func(t *testing.T) {
+			root := t.TempDir()
+			cfg := &imageHandoffConfig{directory: filepath.Join(root, "handoff"), auth: "test", budget: 64}
+			if err := os.Mkdir(cfg.directory, 0700); err != nil {
+				t.Fatal(err)
+			}
+			runner := &llamaServerRunner{launch: llamaServerLaunchConfig{handoff: cfg}, cmd: exec.Command("unused"), checkpointRuntime: fmt.Sprintf("%x", sha256.Sum256([]byte("synthetic")))}
+			session := runner.checkpoint("session")
+			if err := os.Mkdir(session.directory, 0700); err != nil {
+				t.Fatal(err)
+			}
+			data := []byte("draft+kv")
+			path := filepath.Join(session.directory, fmt.Sprintf("%s%x.slot", session.prefix(), sha256.Sum256(data)))
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var erases atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("action") {
+				case "restore":
+					if reason == "cancelled" {
+						cancel()
+					} else if err := os.WriteFile(filepath.Join(session.directory, session.owner+".deleted"), nil, 0600); err != nil {
+						t.Error(err)
+					}
+					fmt.Fprint(w, `{"n_read":8}`)
+				case "erase":
+					erases.Add(1)
+					fmt.Fprint(w, "{}")
+				}
+			}))
+			defer srv.Close()
+			runner.port = srv.Listener.Addr().(*net.TCPAddr).Port
+			c, err := runner.beginChatCheckpoint(ctx, "session", nil)
+			if c != nil || err != ctx.Err() || erases.Load() != 1 {
+				t.Fatalf("restored=%v err=%v erase=%d", c != nil, err, erases.Load())
+			}
+			if reason == "cancelled" {
+				if _, err := os.Stat(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}

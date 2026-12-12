@@ -3289,6 +3289,7 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 	if body[0] == '[' {
 		// Legacy runners return either a flat vector or one pooled row.
 		var items []struct {
+			Index     int             `json:"index"`
 			Embedding json.RawMessage `json:"embedding"`
 		}
 		if err := json.Unmarshal(body, &items); err != nil {
@@ -3297,19 +3298,27 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 		if len(items) != 1 {
 			return nil, 0, fmt.Errorf("expected one embedding result, got %d", len(items))
 		}
+		if items[0].Index != 0 {
+			return nil, 0, errors.New("invalid single embedding index")
+		}
 		raw := items[0].Embedding
+		if bytes.Contains(raw, []byte("null")) {
+			return nil, 0, errors.New("null value in embedding")
+		}
 		if err := json.Unmarshal(raw, &vector); err != nil {
 			var nested [][]float32
 			if nestedErr := json.Unmarshal(raw, &nested); nestedErr != nil {
 				return nil, 0, fmt.Errorf("unmarshal embedding values: %w", err)
 			}
-			if len(nested) > 0 {
-				vector = nested[0]
+			if len(nested) != 1 {
+				return nil, 0, fmt.Errorf("expected one pooled embedding row, got %d", len(nested))
 			}
+			vector = nested[0]
 		}
 	} else {
 		var response struct {
 			Data []struct {
+				Index           int                   `json:"index"`
 				Embedding       nativeEmbeddingVector `json:"embedding"`
 				TokensEvaluated int                   `json:"tokens_evaluated"`
 			} `json:"data"`
@@ -3322,6 +3331,9 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 		}
 		if len(response.Data) != 1 {
 			return nil, 0, fmt.Errorf("expected one embedding result, got %d", len(response.Data))
+		}
+		if response.Data[0].Index != 0 {
+			return nil, 0, errors.New("invalid single embedding index")
 		}
 		vector = response.Data[0].Embedding
 		tokens = response.Usage.PromptTokens

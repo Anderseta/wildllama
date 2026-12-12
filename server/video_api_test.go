@@ -223,6 +223,7 @@ func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	profile := defaultVideoProfile()
 	job := &imageJob{
 		ID: "resume-from-disk", RequestID: "resume-from-disk", Kind: "video", Status: "failed",
+		ComputeBackend: "cpu", RAMOffload: true, EffectiveMode: "exclusive", Memory: &imageJobMemory{PeakRSSBytes: 8192},
 		Video: &profile.VideoOptions, VideoWorkDir: service.root, ParentAssetID: "fixture/image.png",
 		Generation: &imageGenerationSummary{Profile: profile.runtimeProfile("i2v")},
 	}
@@ -235,13 +236,40 @@ func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	}
 	require.Equal(t, 409, resume().Code)
 	job.diskStep = 1
+	finished := time.Now().UTC()
+	job.FinishedAt = &finished
+	recovery := filepath.Join(service.root, "job-state", job.ID+".json")
+	require.NoError(t, writeImageJSON(recovery, job))
 	// The checkpoint was discovered at startup but has since become unavailable.
 	response := resume()
 	require.Equal(t, 202, response.Code, response.Body.String())
+	require.NoFileExists(t, recovery)
 	require.Equal(t, 202, resume().Code)
 	require.Len(t, service.queue, 1)
 	queued := service.jobs[0]
 	require.Nil(t, queued.checkpoint)
+	require.Empty(t, queued.ComputeBackend)
+	require.False(t, queued.RAMOffload)
+	require.Empty(t, queued.EffectiveMode)
+	require.Nil(t, queued.Memory)
+	require.Equal(t, job.Generation.Profile, queued.Profile)
+
+	// Simulate a crash after jobs.json was committed but before the old
+	// recovery file could be unlinked. Recovery must match the same attempt.
+	raw, err := json.Marshal(queued)
+	require.NoError(t, err)
+	var afterRestart imageJob
+	require.NoError(t, json.Unmarshal(raw, &afterRestart))
+	afterRestart.Status = "interrupted"
+	restarted := &imageService{root: service.root, jobs: []*imageJob{&afterRestart}}
+	require.NoError(t, writeImageJSON(recovery, job))
+	restarted.recoverImageJobStates()
+	require.Equal(t, "interrupted", afterRestart.Status)
+	current := *queued
+	current.Status, current.FinishedAt = "cancelled", &finished
+	require.NoError(t, writeImageJSON(recovery, &current))
+	restarted.recoverImageJobStates()
+	require.Equal(t, "cancelled", afterRestart.Status)
 	cancelled := imageTestHTTP(router, "POST", base+"/cancel", nil, "")
 	require.Equal(t, 200, cancelled.Code)
 	require.Equal(t, "cancelled", queued.Status)

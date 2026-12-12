@@ -143,7 +143,7 @@ type imageJob struct {
 	checkpoint          *imagegen.VideoCheckpoint
 	diskStep            int
 	isResume            bool
-	queuedAgain         *time.Time
+	RequeuedAt          *time.Time              `json:"requeued_at,omitempty"`
 	Video               *imagegen.VideoOptions  `json:"video,omitempty"`
 	VideoFile           *videoRecord            `json:"video_file,omitempty"`
 	ID                  string                  `json:"id"`

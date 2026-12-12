@@ -79,14 +79,23 @@ func projectorImageTokens(m *Model, width, height int) int {
 	if merge <= 0 {
 		merge = 1
 	}
+	// Even the largest implicit merge (Gemma's 4) must leave room to
+	// square the resulting step in int64. Ignore unusable geometry.
+	if patch > math.MaxInt32/max(merge, 4) {
+		patch, merge = 14, 1
+	}
+	const maxGrid = 2_097_152
 	size := int(metadata.Int("vision.image_size"))
-	ceil := func(value, divisor int) int { return int(math.Ceil(float64(value) / float64(divisor))) }
+	ceil := func(value, divisor int) int { return 1 + (value-1)/divisor }
 	grid := func(w, h, step int) int {
 		if w <= 0 || h <= 0 || step <= 0 {
 			return 4096
 		}
-		value := math.Ceil(float64(w)/float64(step)) * math.Ceil(float64(h)/float64(step))
-		return int(min(value, 2_097_152))
+		cols, rows := ceil(w, step), ceil(h, step)
+		if cols > maxGrid/rows {
+			return maxGrid
+		}
+		return cols * rows
 	}
 	switch {
 	case strings.Contains(projector, "qwen") && strings.Contains(projector, "vl"), projector == "ling3vl":
@@ -94,12 +103,13 @@ func projectorImageTokens(m *Model, width, height int) int {
 			merge = 2
 		}
 		step := patch * merge
+		area := int64(step) * int64(step)
 		minimum, maximum := 8, 4096 // Native mtmd Qwen-VL defaults.
 		if pixels := metadata.Int("vision.image_min_pixels"); pixels > 0 {
-			minimum = int((pixels + int64(step*step) - 1) / int64(step*step))
+			minimum = int(min(1+(pixels-1)/area, maxGrid))
 		}
 		if pixels := metadata.Int("vision.image_max_pixels"); pixels > 0 {
-			maximum = int((pixels + int64(step*step) - 1) / int64(step*step))
+			maximum = int(min(1+(pixels-1)/area, maxGrid))
 		}
 		return max(minimum, min(maximum, grid(width, height, step))) + 2
 	case projector == "gemma3n", projector == "gemma3nv":
@@ -125,14 +135,16 @@ func projectorImageTokens(m *Model, width, height int) int {
 		if edge <= 0 {
 			edge = 1024
 		}
+		step := patch * merge
 		if width <= 0 || height <= 0 {
-			return grid(edge, edge, patch) + ceil(edge, patch) + 2
+			width, height, step = edge, edge, patch
+		} else if longest := max(width, height); longest > edge {
+			scale := func(dim int) int {
+				return max(1, int(math.Ceil(float64(dim)*float64(edge)/float64(longest))))
+			}
+			width, height = scale(width), scale(height)
 		}
-		if longest := max(width, height); longest > edge {
-			width = ceil(width*edge, longest)
-			height = ceil(height*edge, longest)
-		}
-		return grid(width, height, patch*merge) + ceil(height, patch*merge) + 2
+		return grid(width, height, step) + min(ceil(height, step), maxGrid) + 2
 	case size > 0:
 		cost := grid(size, size, patch*merge)
 		tiles := int(metadata.Int("vision.preproc_max_tiles"))
@@ -140,12 +152,13 @@ func projectorImageTokens(m *Model, width, height int) int {
 			tiles = 12
 		}
 		if tiles > 1 {
+			tiles = min(tiles, 256)
 			if width > 0 && height > 0 {
-				tiles = min(tiles, max(1, ceil(width, size)*ceil(height, size)))
+				tiles = min(tiles, min(tiles, ceil(width, size))*min(tiles, ceil(height, size)))
 			}
-			cost *= min(tiles+1, 257) // Include the overview image.
+			cost *= tiles + 1 // Include the overview image.
 		}
-		return min(cost+32, 2_097_152)
+		return min(cost+32, maxGrid)
 	default:
 		// Unknown projectors get a dimension-aware conservative estimate, never
 		// the old model-independent 768-token constant.

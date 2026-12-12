@@ -15,6 +15,10 @@ type nativeEmbeddingVector []float32
 
 func (v *nativeEmbeddingVector) UnmarshalJSON(data []byte) error {
 	if len(data) < 2 || data[0] != '"' || data[len(data)-1] != '"' {
+		// encoding/json silently maps null to zero in a float slice.
+		if bytes.Contains(data, []byte("null")) {
+			return errors.New("null value in embedding")
+		}
 		return json.Unmarshal(data, (*[]float32)(v))
 	}
 	encoded := data[1 : len(data)-1]

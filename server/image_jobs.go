@@ -709,6 +709,11 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			if err != nil {
 				return err
 			}
+			// A driver probe can finish after a cancellation. Preserve the
+			// backend of the last image and skip dispatching another one.
+			if err := job.ctx.Err(); err != nil {
+				return err
+			}
 			beforeImageFree = free
 		}
 		if cpuOnly {
@@ -1135,15 +1140,21 @@ func (s *Server) imageCancelHandler(c *gin.Context) {
 				job.Progress.Current, job.Progress.Total = 0, 0
 			}
 		}
-		if job.Status == "queued" {
+		wasQueued := job.Status == "queued"
+		if wasQueued {
 			now := time.Now().UTC()
 			job.Status, job.Phase = "cancelled", "cancelled"
 			job.FinishedAt = &now
 			v.compactImageQueueLocked()
-			if err := v.persistJobsLocked(); err != nil {
+		}
+		// No worker will save a job removed from the queue. Use the same
+		// recovery record as a running job, and retry a failed history write.
+		if wasQueued || (job.Status == "cancelled" && job.StartedAt == nil && job.PersistenceError != "") {
+			v.persistImageJobStateLocked(job)
+			if job.PersistenceError != "" {
 				response := cloneImageJobLocked(job)
 				v.mu.Unlock()
-				c.JSON(500, gin.H{"error": "image request was cancelled but its status could not be persisted: " + err.Error(), "job": response})
+				c.JSON(500, gin.H{"error": "image request was cancelled but its status could not be persisted: " + response.PersistenceError, "job": response})
 				return
 			}
 		}

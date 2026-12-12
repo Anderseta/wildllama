@@ -16,6 +16,34 @@ func (p promptRenderProbe) MarshalJSON() ([]byte, error) {
 	return []byte(`"tracked"`), nil
 }
 
+func TestChatPromptCountsNumberedImageTagsBeforeChoosingHistory(t *testing.T) {
+	tmpl, err := template.Parse(`{{range .Messages}}{{.Content}};{{end}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &Model{Template: tmpl, ProjectorPaths: []string{"vision"}}
+	msgs := []api.Message{
+		{Role: "user", Content: "old"},
+		{Role: "assistant", Content: "ok"},
+		{Role: "user", Content: "see [img]", Images: []api.ImageData{[]byte("new")}},
+	}
+	const want = "ok;see [img-0];"
+	var counted string
+	count := func(_ context.Context, p string) (int, error) {
+		counted = p
+		return len(p), nil
+	}
+	// The full unnumbered prompt fits, but the actual numbered input does not.
+	opts := &api.Options{Runner: api.Runner{NumCtx: 768 + len("old;ok;see [img];")}}
+	got, media, err := chatPrompt(t.Context(), model, count, opts, msgs, nil, nil, true)
+	if err != nil || got != want || counted != got || len(media) != 1 || media[0].ID != 0 || string(media[0].Data) != "new" {
+		t.Fatalf("submitted %q, counted %q, media %v, error %v", got, counted, media, err)
+	}
+	if msgs[2].Content != "see [img]" {
+		t.Fatalf("numbering modified the original history: %q", msgs[2].Content)
+	}
+}
+
 func TestChatPromptReusesExactlyCountedText(t *testing.T) {
 	tmpl, err := template.Parse(`{{range .Messages}}{{.Role}}:{{.Content}}{{json .ToolCalls}};{{end}}`)
 	if err != nil {

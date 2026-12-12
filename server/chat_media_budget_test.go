@@ -61,6 +61,14 @@ func TestNativeMediaBudgetPrefersBackendCounter(t *testing.T) {
 	}
 }
 
+func TestNativeMediaRejectsNegativeTokenCount(t *testing.T) {
+	runner := &mediaCounterRunner{LlamaServer: &mockRunner{TemplateFn: func(context.Context, llm.ChatRequest) (string, error) { return "text", nil }}, count: -1}
+	req := llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "prior"}, {Role: "user", Content: "hello", Images: []api.ImageData{{1}}}}}
+	if _, _, err := truncateNativeChatMessages(t.Context(), projectorModel("qwen2vl", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 2000}}, &req, true, ""); err == nil || runner.calls != 1 {
+		t.Fatalf("negative media count: calls=%d err=%v", runner.calls, err)
+	}
+}
+
 func TestNativeMediaBudgetReadsImageHeadersAndHonorsCancellation(t *testing.T) {
 	var buffer bytes.Buffer
 	if err := png.Encode(&buffer, image.NewRGBA(image.Rect(0, 0, 224, 224))); err != nil {
@@ -78,5 +86,21 @@ func TestNativeMediaBudgetReadsImageHeadersAndHonorsCancellation(t *testing.T) {
 	cancel()
 	if _, err := estimateChatMedia(ctx, m, msgs, false); err != context.Canceled {
 		t.Fatal(err)
+	}
+}
+
+func TestProjectorBudgetsWithLargeMetadata(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	m := projectorModel("internvl", map[string]int{"image_size": 224, "patch_size": 14, "preproc_max_tiles": maxInt})
+	if got := projectorImageTokens(m, 0, 0); got != 256*257+32 {
+		t.Errorf("tile budget=%d", got)
+	}
+	m = projectorModel("qwen2vl", map[string]int{"image_max_pixels": maxInt})
+	if got := projectorImageTokens(m, 224, 224); got != 66 {
+		t.Errorf("maximum pixel budget=%d", got)
+	}
+	m = projectorModel("qwen2vl", map[string]int{"patch_size": 1 << 30, "spatial_merge_size": 4, "image_max_pixels": 4096})
+	if got := projectorImageTokens(m, 224, 224); got < 10 || got > 4098 {
+		t.Errorf("invalid patch budget=%d", got)
 	}
 }

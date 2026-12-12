@@ -73,7 +73,10 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, single 
 		vectors[d.to], counts[d.to] = slices.Clone(vectors[d.from]), counts[d.from]
 	}
 	var total int
-	for _, n := range counts {
+	for i, n := range counts {
+		if len(vectors[i]) != len(vectors[0]) {
+			return nil, 0, fmt.Errorf("inconsistent embedding dimensions in response")
+		}
 		total += n
 	}
 	return vectors, total, nil
@@ -166,7 +169,7 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 	}
 	slices.SortStableFunc(jobs, func(a, b job) int { return a.cost - b.cost })
 	result := make([][]float32, len(inputs))
-	total := 0
+	total, width := 0, 0
 	for offset := 0; offset < len(jobs); {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, true, err
@@ -221,6 +224,13 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		for i, job := range group {
 			if err := ctx.Err(); err != nil {
 				return nil, 0, true, err
+			}
+			// The tail of a packed batch may use the single-input path.
+			// Check native dimensions before user-requested prefix truncation.
+			if offset == 0 && i == 0 {
+				width = len(vectors[i])
+			} else if len(vectors[i]) != width {
+				return nil, 0, true, fmt.Errorf("inconsistent embedding dimensions in response")
 			}
 			vector, err := finish(vectors[i])
 			if err != nil {

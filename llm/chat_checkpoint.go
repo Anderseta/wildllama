@@ -188,6 +188,9 @@ var errCheckpointWriterActive = errors.New("checkpoint operation is still finish
 var errCheckpointDeltaSave = errors.New("native incremental save did not complete")
 
 func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, prompt func() ([]int, error)) (*chatCheckpoint, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.launch.handoff == nil {
 		return nil, nil
 	}
@@ -274,10 +277,14 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 			release = false
 			return nil, err
 		}
-		if err != nil || n <= 0 || n > c.maxFile || (!direct && n != logical) {
+		// Native I/O outlives a cancelled HTTP request. Even a complete
+		// restore must relinquish the slot if its owner has gone away.
+		invalidSize := n <= 0 || n > c.maxFile || (!direct && n != logical)
+		revoked := c.revoked()
+		if err != nil || invalidSize || revoked || ctx.Err() != nil {
 			// A busy native runner or failed HTTP exchange says nothing
 			// about the already verified on-disk state.
-			if err == nil {
+			if err == nil && invalidSize {
 				os.Remove(source)
 			}
 			// Reset the native slot before it can serve the next chat, even
@@ -290,6 +297,9 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			if revoked {
+				return nil, nil
 			}
 			continue
 		}
@@ -353,8 +363,6 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 		return
 	}
 	f.Close()
-	s.checkpointTime = time.Now()
-	s.checkpointTokens = tokens
 	n, err := s.checkpointIO(ctx, "save", c.maxFile, lock, scratch, base)
 	if errors.Is(err, errCheckpointDeltaSave) && !c.revoked() {
 		// Encoded literals and record headers can exceed the cap even when the raw slot fits.
@@ -390,6 +398,10 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 		os.Remove(dest)
 		return
 	}
+	// Only a published checkpoint can suppress the next turn's save. A
+	// transient native error or a short write leaves the old baseline intact.
+	s.checkpointTime = time.Now()
+	s.checkpointTokens = tokens
 	// Retain one independent previous turn for edited branches, within the
 	// existing family quota. A delta already keeps its own full keyframe.
 	if baseName == "" {
