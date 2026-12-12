@@ -111,8 +111,9 @@ int main(int argc, char ** argv) {
     CHECK(argc == 2 || argc == 3);
     const bool reference = argc == 3 && !std::strcmp(argv[2], "--reference");
     const bool padded = argc == 3 && !std::strcmp(argv[2], "--padded");
+    const bool broadcast = argc == 3 && !std::strcmp(argv[2], "--broadcast");
     const bool benchmark = argc == 3 && !std::strcmp(argv[2], "--benchmark");
-    CHECK(argc == 2 || reference || padded || benchmark);
+    CHECK(argc == 2 || reference || padded || broadcast || benchmark);
     auto reg = ggml_backend_load(argv[1]);
     CHECK(reg);
     if (ggml_backend_reg_dev_count(reg) == 0) { return 77; }
@@ -123,6 +124,16 @@ int main(int argc, char ** argv) {
     ggml_backend_ptr b(ggml_backend_dev_init(dev, nullptr));
     CHECK(b);
     if (padded) { return run(b.get(), GGML_TYPE_F32, 4, 17, 4, 2, false); }
+    if (broadcast) {
+        // Fill unused rows with a sentinel. Slots map modulo the number of
+        // activation channels even when the selected experts are all distinct.
+        for (int channels : {2, 4}) {
+            for (int tokens : {4, 16, 17}) {
+                CHECK(!run(b.get(), GGML_TYPE_F32, 8, tokens, channels, 8-channels, false, true, true));
+            }
+        }
+        return 0;
+    }
     if (benchmark) {
         for (int channels : {1, 8}) {
             CHECK(!run(b.get(), GGML_TYPE_Q4_K, 8, 512, channels, 0, false, true, true, true));
