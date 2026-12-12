@@ -104,6 +104,7 @@ are preserved. The launcher logs selection and the native runner reports
 | `WILDLLAMA_MOE_TRANSPORT=blackwell` | On SM 12.x use 128 threads and four vectors per thread for the gather. Other devices use the bounded grid. Quantized weights are copied verbatim. |
 | `WILDLLAMA_MOE_PAGED_MIB` | Bound the amount of already resident host memory that CUDA may map. The legacy cap is 512 MiB. Setting 0 disables registrations. Values above 512 and up to 16384 enable multiple layers per bank for the Blackwell transport. |
 | `WILDLLAMA_MOE_DEVICE_LRU=1` | Enable parallel slot lookup and recency-based eviction on the Blackwell transport. Duplicate MTP routes share a fill. All rows protect their hits before any eviction. |
+| `WILDLLAMA_MOE_COMPACT_BANK=1` | Let device decode reuse short-prompt rows after all layers of a Qwen4 expert bank are mapped. Requires device LRU, 256 experts with eight selected, and space for the route headers. See the compatibility conditions below. |
 | `WILDLLAMA_MOE_CAPTURE=1` | Emit a device routing operation inside eligible CUDA graphs. Works with the circular and LRU planners. Host tracing, larger batches and unmapped layers retain the existing scheduler path. |
 | `WILDLLAMA_MOE_PRECOPY=1` | With captured LRU routing, speculatively load up to this many missing experts from the next layer (0–3). Only the actual router chooses weights for computation. Requires the 256-expert, top-eight layout and compatible device gates. |
 | `WILDLLAMA_QSA_OVERLAP=1` | In Qwen4 sparse attention, schedule independent quantized projections beside the indexer on eligible single-GPU captures. The all-pools shortcut still takes precedence. |
@@ -123,6 +124,10 @@ The device planner borrows the current VRAM bank. Each mapped layer has private 
 
 The graph operation handles at most 32 routed positions per layer, including the starting token and all proposed tokens. At eight experts per token this covers two or three proposals. Other widths retain ordinary scheduling. Pre-copy predicts from the first activation only and never supplies logits to the sampler. The next actual lookup has to confirm every entry before evaluating the experts.
 
+With compact banks, the GPU keeps up to 128 slots per layer. One row at the end of the bank holds the routing headers. Short prompts temporarily borrow the beginning of the same bank. Before overwriting expert weights, the host invalidates the affected headers on the compute stream. The host reads current device tags together with the route for short prompts. Larger prompts take one strided snapshot per bank and evaluation for all layers and projections. Neither path trusts a map left by a previous evaluation. The prompt and decode computations, sampling and weight formats are unchanged.
+
+The compact layout applies independently to fully mapped groups that fit the header and slot limits. Partial registration, route tracing, next-router pre-copy, host route prediction and the dedicated prompt cache retain their usual layout. CUDA mapping can increase host memory pressure even though the GPU bank size stays fixed. Compare prompt and generation times separately, especially for repeated short requests.
+
 Run the integration check with an otherwise idle CUDA device and the pinned native tree.
 
 ```sh
@@ -131,4 +136,4 @@ python -B scripts/gpu-first/tests/test-paged-qwen4.py \
   --server <llama-server> --backend <ggml-cuda-library>
 ```
 
-The test checks identical token IDs with full and partial mapping, the cache budget, graph capture, pre-copy, and QSA overlap. For performance measurements keep the model digest, draft depth, effective bank size and prompts fixed. Report generated tokens per second separately from load time and prompt processing. Use a context exceeding the model's indexer threshold when evaluating QSA.
+The test checks identical token IDs with full and partial mapping, the cache budget, graph capture, pre-copy, QSA overlap and compact bank transitions on both graph and callback paths. For performance measurements keep the model digest, draft depth, effective bank size and prompts fixed. Report generated tokens per second separately from load time and prompt processing. Use a context exceeding the model's indexer threshold when evaluating QSA.

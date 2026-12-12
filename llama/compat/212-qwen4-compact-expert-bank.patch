@@ -1,0 +1,217 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 7422482..86bca0e 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -26,6 +26,8 @@
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <bitset>
+ #include <cstring>
+ #include <deque>
+ #include <limits>
+@@ -410,6 +412,12 @@ struct llama_moe_cache::impl {
+         int32_t n_slots = 0;
+         bool prompt_cache = false;
+         bool prompt_cache_probation = false;
++        // The CUDA v1 LRU header fits in 4 KiB with pre-copy disabled.
++        static constexpr size_t header_bytes = 4096;
++        bool compact = false;
++        using tags = std::array<int32_t, 128>;
++        std::vector<tags> snapshots;
++        uint64_t snapshot_eval = 0;
+         moe_cache_slru slru;
+     };
+ 
+@@ -419,6 +427,26 @@ struct llama_moe_cache::impl {
+         const ggml_moe_graph_api * graph_api = nullptr;
+         ggml_moe_device_route graph{};
+         int mode = 0, base = 0, count = 0;
++        size_t header_offset = 0;
++        void * header(const group & g) const {
++            return static_cast<char *>(g.banks[0]->data) +
++                (g.compact ? header_offset : (base + count)*g.banks[0]->nb[2]);
++        }
++        // CUDA resident v1 starts both routing headers with 128 int32
++        // tags (expert + 1). Snapshot only valid slots, never GPU pointers.
++        using tags = group::tags;
++        void fetch(ggml_backend_t backend, const group & g, tags & data) const {
++            ggml_backend_tensor_get_async(backend, g.banks[0], data.data(), header_offset, count*sizeof(int32_t));
++        }
++        void unpack(const group & g, int il, const tags & data) const {
++            auto * map = g.slru.slot_map[il];
++            std::fill_n(map, g.slru.n_expert, -1);
++            for (int i = 0; i < count; ++i) {
++                if (!data[i]) { continue; }
++                GGML_ASSERT(data[i] > 0 && data[i] <= g.slru.n_expert && map[data[i]-1] == -1);
++                map[data[i]-1] = base + i;
++            }
++        }
+         bool batch = false;
+         int reported = -1;
+         ~registered_layer() {
+@@ -821,6 +849,8 @@ struct llama_moe_cache::impl {
+         const int map_mib = bounded("WILDLLAMA_MOE_PAGED_MIB", 512, 16384);
+         const bool multi = map_mib > 512;
+         const bool lru = bounded("WILDLLAMA_MOE_DEVICE_LRU", 0, 1);
++        const bool compact = bounded("WILDLLAMA_MOE_COMPACT_BANK", 0, 1) &&
++            !llama_expert_trace::enabled() && !llama_moe_wait_trace::enabled();
+         const bool capture = bounded("WILDLLAMA_MOE_CAPTURE", 0, 1);
+         const int ahead = bounded("WILDLLAMA_MOE_PRECOPY", 0, 3);
+         size_t register_left = size_t(map_mib) << 20;
+@@ -936,6 +966,38 @@ struct llama_moe_cache::impl {
+                     layers[il].transfer = std::move(item);
+                     if (mode && (!multi || mode < 3)) { break; }
+                 }
++                // Alternate ownership of the prompt rows and the decode bank.
++                // Commit only after all mappings succeeded and before graph
++                // capture. Never overlap the headers with any projection writes.
++                const int count = int(g.layers.size());
++                if (compact && multi && mode == 4 && extended && !ahead && !predict_route &&
++                        !g.prompt_cache && count > 0 && n_expert == 256 && n_expert_used == 8 &&
++                        size_t(count) <= g.ref[0]->nb[2] / group::header_bytes &&
++                        (g.n_slots - 1) / count >= int(ggml_moe_cache_route::capacity) &&
++                        (g.n_slots - 1) / count < 128 &&
++                        std::all_of(g.layers.begin(), g.layers.end(), [&](int il) {
++                            return layers[il].transfer != nullptr;
++                        })) {
++                    // One existing row holds all route headers. The others
++                    // remain available during decode, including prompt storage.
++                    g.compact = true;
++                    g.snapshots.resize(count);
++                    int cursor = 0;
++                    int reclaimed = 0;
++                    for (int i = 0; i < count; ++i) {
++                        auto & item = *layers[g.layers[i]].transfer;
++                        const int rows = (g.n_slots - 1) / count + int(i < (g.n_slots - 1) % count);
++                        reclaimed += rows - item.count;
++                        item.count = rows;
++                        item.base = cursor;
++                        item.header_offset = (g.n_slots - 1)*g.ref[0]->nb[2] + i*group::header_bytes;
++                        cursor += rows;
++                    }
++                    GGML_ASSERT(cursor == g.n_slots - 1 && reserve < g.n_slots);
++                    dynamic = reserve;
++                    LLAMA_LOG_INFO("resident_moe: compact layers=%d shared=%d reclaimed=%d total=%d\n",
++                                   count, dynamic, reclaimed, g.n_slots);
++                }
+             }
+             g.prompt_cache_probation = g.prompt_cache_probation && dynamic / 2 >= n_expert;
+             if (dynamic > 0) { g.slru.init(model.layers.size(), n_expert, dynamic); }
+@@ -1100,7 +1162,7 @@ struct llama_moe_cache::impl {
+             auto & graph = item->graph;
+             graph.backend = devices[g.id].backend;
+             graph.bundle = item->bundle;
+-            graph.scratch = static_cast<char *>(g.banks[0]->data) + (item->base + item->count)*g.banks[0]->nb[2];
++            graph.scratch = item->header(g);
+             graph.base = item->base;
+             graph.slots = item->count;
+             graph.mode = item->mode;
+@@ -1522,10 +1584,29 @@ struct llama_moe_cache::impl {
+             return 0;
+         }
+         const binding & b = it->second;
+-        const group & g = groups[layers[b.il].ig];
++        group & g = groups[layers[b.il].ig];
+         if (backend != devices[g.id].backend) {
+             return 0;
+         }
++        if (g.compact) {
++            // This ordinary prefill graph only reads cached weights. Collect
++            // the live device tags once for all runs of the three projections.
++            // No looped layers or host prediction are admitted to this layout.
++            if (!evaluation) { return 0; }
++            if (g.snapshot_eval != evaluation) {
++                // The headers form one strided table. Pay one fence per bank,
++                // independent of the number of layers or selected experts.
++                ggml_backend_tensor_get_2d_async(backend, g.banks[0], g.snapshots.data(),
++                    (g.n_slots - 1)*g.banks[0]->nb[2], sizeof(group::tags), g.layers.size(),
++                    group::header_bytes, sizeof(group::tags));
++                ggml_backend_synchronize(backend);
++                for (size_t i = 0; i < g.layers.size(); ++i) {
++                    const int il = g.layers[i];
++                    layers[il].transfer->unpack(g, il, g.snapshots[i]);
++                }
++                g.snapshot_eval = evaluation;
++            }
++        }
+ 
+         // large batches only read the cache, so the experts used in generation stay in it
+         const int32_t * slots = g.slru.slot_map[b.il];
+@@ -1710,8 +1791,7 @@ struct llama_moe_cache::impl {
+                     ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) == ggml_backend_get_device(backend);
+             };
+             transfer->bind(g);
+-            auto * scratch = static_cast<char *>(g.banks[0]->data) +
+-                (transfer->base + transfer->count) * g.banks[0]->nb[2];
++            auto * scratch = transfer->header(g);
+             if (local(sel) && local(lookup) && transfer->api->route(backend, transfer->bundle, sel, lookup,
+                     scratch, transfer->base, transfer->count, transfer->mode)) {
+                 previous_layer = -1;
+@@ -1723,8 +1803,10 @@ struct llama_moe_cache::impl {
+         const bool can_predict = predict_route && !ids.empty() && ids.size() <= size_t(4*n_expert_used) &&
+             !g.slru.key_of.empty();
+         int32_t predicted = -1;
++        registered_layer::tags data;
+         {
+             llama_moe_wait_sample::scope wait(wait_sample, llama_moe_wait::cache_route, ggml_nbytes(sel));
++            if (g.compact) { transfer->fetch(backend, g, data); }
+             ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+             if (can_predict) { predicted = forecast(backend, il, l, g); }
+             ggml_backend_synchronize(backend);
+@@ -1738,7 +1820,44 @@ struct llama_moe_cache::impl {
+             llama_expert_trace::record_route(evaluation, il, ids.data(), ids.size(), uint32_t(shape->ne[1]), uint32_t(shape->ne[0]), bytes);
+         }
+         size_t n_hit = 0;
+-        if (!g.slru.plan(il, ids.data(), ids.size(), fills, n_hit, direct_prefill && g.prompt_cache_probation,
++        if (g.compact) {
++            // The router fence covers both the IDs and the device tags.
++            // Pin all hits before assigning borrowed rows to missing experts.
++            transfer->unpack(g, il, data);
++            g.snapshot_eval = 0;
++            auto * map = g.slru.slot_map[il];
++            std::bitset<256> selected, pinned;
++            for (int e : ids) {
++                GGML_ASSERT(uint32_t(e) < selected.size());
++                selected.set(e);
++                if (uint32_t(map[e]) < pinned.size()) { pinned.set(map[e]); }
++            }
++            fills.clear();
++            int next = 0;
++            for (int e = 0; e < g.slru.n_expert; ++e) {
++                if (!selected[e]) { continue; }
++                if (map[e] >= 0) { ++n_hit; continue; }
++                while (next < g.slru.n_slots && pinned[next]) { ++next; }
++                GGML_ASSERT(next < g.slru.n_slots);
++                map[e] = next++;
++                fills.push_back({e, map[e]});
++            }
++            // Invalidate only the GPU headers whose weights will be replaced.
++            // This write is ordered on the backend stream before reuse, even
++            // if the subsequent weight upload is cancelled or fails.
++            static constexpr unsigned char empty[8 * group::header_bytes] = {};
++            size_t bytes = 0;
++            for (int layer_id : g.layers) {
++                auto & owner = *layers[layer_id].transfer;
++                if (owner.base >= next) { break; }
++                bytes += group::header_bytes;
++            }
++            GGML_ASSERT(bytes <= sizeof(empty));
++            if (bytes) {
++                ggml_backend_tensor_set_async(backend, g.banks[0], empty,
++                    (g.n_slots - 1)*g.banks[0]->nb[2], bytes);
++            }
++        } else if (!g.slru.plan(il, ids.data(), ids.size(), fills, n_hit, direct_prefill && g.prompt_cache_probation,
+                 ids.size() <= size_t(4*n_expert_used) ? n_expert_used : 0)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
+@@ -1772,7 +1891,7 @@ struct llama_moe_cache::impl {
+             // backend protects these host bytes from reuse. Computation still
+             // follows every bank write, and slot choices retain SLRU ordering.
+             if (!ggml_moe_cache_route::pack(ids.data(), ids.size(), g.slru.slot_map[il],
+-                    size_t(g.slru.n_expert), size_t(g.slru.n_slots), device.packed_slots)) {
++                    size_t(g.slru.n_expert), size_t(g.compact ? g.n_slots - 1 : g.slru.n_slots), device.packed_slots)) {
+                 throw std::runtime_error("MoE cache: invalid packed slot map");
+             }
+             ggml_backend_tensor_set_async(backend, lookup, device.packed_slots.data(), 0, ggml_nbytes(lookup));

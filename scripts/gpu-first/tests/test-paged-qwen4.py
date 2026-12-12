@@ -126,7 +126,7 @@ def fixture(path, source):
     writer.close()
 
 
-def run(args, model, name, mapping, lru, graph, ahead, budget=26):
+def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("OLLAMA_", "LLAMA_", "WILDLLAMA_", "GGML_"))}
     env.update(GGML_BACKEND_PATH=str(args.backend), CUDA_VISIBLE_DEVICES="0",
@@ -135,7 +135,8 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=26):
                CUDA_CACHE_PATH=str(model.parent), WILDLLAMA_MOE_FILE_EXPERTS="resident",
                WILDLLAMA_MOE_TRANSPORT="blackwell", WILDLLAMA_MOE_PAGED_MIB=str(mapping),
                WILDLLAMA_MOE_DEVICE_LRU=str(lru), WILDLLAMA_MOE_CAPTURE=str(graph),
-               WILDLLAMA_MOE_PRECOPY=str(ahead), WILDLLAMA_QSA_OVERLAP=str(ahead))
+               WILDLLAMA_MOE_PRECOPY=str(ahead), WILDLLAMA_QSA_OVERLAP=str(ahead),
+               WILDLLAMA_MOE_COMPACT_BANK=str(compact))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -166,7 +167,7 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=26):
                 raise TimeoutError(f"Server did not start. See {path}")
             # Three/four rows exercise MTP-shaped dispatch. Five cross the 32-entry
             # route limit. Long prefill followed by repeated decode stresses eviction.
-            for length in (3, 4, 5, 64, 3):
+            for length in (3, 4, 5, 32, 33, 64, 5, 3):
                 body = dict(prompt=[33 + i % 80 for i in range(length)], temperature=0,
                             seed=17, ignore_eos=True, n_predict=24, return_tokens=True, cache_prompt=False)
                 request = urllib.request.Request(base + "/completion", json.dumps(body).encode(),
@@ -195,6 +196,12 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=26):
     mapped = 2 if budget == 17 else 4
     if mapping and not re.search(fr"resident_moe: layers={mapped} .*lru={lru} capture={graph} precopy={ahead}", logs):
         raise RuntimeError(f"Expected {mapped} mapped layers. See {path}")
+    repacked = re.findall(r"resident_moe: compact layers=(\d+) shared=(\d+) reclaimed=(\d+) total=(\d+)", logs)
+    if compact and mapped == 4 and not ahead:
+        if len(repacked) != 1 or repacked[0][:2] != ("4", "256") or int(repacked[0][2]) < 224:
+            raise RuntimeError(f"Expected compact bank. See {path}")
+    elif repacked:
+        raise RuntimeError(f"Unexpected resize of a partial or baseline bank. See {path}")
     # Graph nodes bypass the route callback entirely. Fail if capture silently
     # falls back to per-layer callbacks on the one-token decode path.
     layers = set(re.findall(r"resident_transport: layer=(\d+) .*device_route=4 ", logs))
@@ -221,8 +228,10 @@ def main():
         model = Path(scratch) / "fixture.gguf"
         fixture(model, args.native_source)
         report = {}
-        for variant in (("shared", 0, 0, 0, 0), ("partial", 16384, 1, 0, 0, 17), ("lru", 16384, 1, 0, 0),
-                        ("capture", 16384, 1, 1, 0), ("lookahead", 16384, 1, 1, 1)):
+        for variant in (("shared", 0, 0, 0, 0), ("partial", 16384, 1, 0, 0, 17, 1), ("lru", 16384, 1, 0, 0),
+                        ("capture", 16384, 1, 1, 0), ("lookahead", 16384, 1, 1, 1, 25, 1),
+                        ("compact", 16384, 1, 1, 0, 25, 1),
+                        ("compact-callback", 16384, 1, 0, 0, 25, 1)):
             name = variant[0]
             report[name] = run(args, model, *variant)
             (args.output / "paged-qwen4.json").write_text(json.dumps(report, indent=2))
