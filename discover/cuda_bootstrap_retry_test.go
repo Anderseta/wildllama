@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -137,23 +138,104 @@ func TestEmptyCUDABootstrapCancelledAtWaitBoundary(t *testing.T) {
 }
 
 func TestCancelledGPUDiscoveryDoesNotCacheEmptyResult(t *testing.T) {
-	deviceMu.Lock()
+	if err := deviceMu.Acquire(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
 	previousBootstrapped, previousDevices, previousDirs := bootstrapped, devices, libDirs
 	bootstrapped, devices, libDirs = false, nil, nil
-	deviceMu.Unlock()
+	deviceMu.Release(1)
 	t.Cleanup(func() {
-		deviceMu.Lock()
+		if err := deviceMu.Acquire(context.Background(), 1); err != nil {
+			t.Fatal(err)
+		}
 		bootstrapped, devices, libDirs = previousBootstrapped, previousDevices, previousDirs
-		deviceMu.Unlock()
+		deviceMu.Release(1)
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if result := GPUDevices(ctx, nil); len(result) != 0 {
 		t.Fatalf("cancelled discovery returned %v", result)
 	}
-	deviceMu.Lock()
-	defer deviceMu.Unlock()
+	if err := deviceMu.Acquire(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	defer deviceMu.Release(1)
 	if bootstrapped {
 		t.Fatal("cancelled request permanently cached empty GPU discovery")
+	}
+}
+
+type refreshSampleRunner struct {
+	ml.FilteredRunnerDiscovery
+	active []ml.DeviceID
+	sample func() []ml.DeviceInfo
+}
+
+func (r refreshSampleRunner) GetActiveDeviceIDs() []ml.DeviceID              { return r.active }
+func (r refreshSampleRunner) GetDeviceInfos(context.Context) []ml.DeviceInfo { return r.sample() }
+
+func TestGPUDiscoveryCancelledWaiter(t *testing.T) {
+	if err := deviceMu.Acquire(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	defer deviceMu.Release(1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		GPUDevices(ctx, nil)
+	}()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled refresh still waiting for another discovery")
+	}
+}
+
+func TestGPURefreshPreservesMatchingDevice(t *testing.T) {
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		t.Skip("Apple Silicon does not refresh discrete GPU memory")
+	}
+	if err := deviceMu.Acquire(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	prevBoot, prev, dirs := bootstrapped, devices, libDirs
+	a := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, PhysicalUUID: "GPU-A", TotalMemory: 1600, FreeMemory: 600}
+	b := a
+	b.ID, b.PhysicalUUID = "1", "GPU-B"
+	bootstrapped, devices, libDirs = true, []ml.DeviceInfo{a, b}, nil
+	deviceMu.Release(1)
+	defer func() {
+		if err := deviceMu.Acquire(context.Background(), 1); err != nil {
+			t.Fatal(err)
+		}
+		bootstrapped, devices, libDirs = prevBoot, prev, dirs
+		deviceMu.Release(1)
+	}()
+	wrong := a
+	wrong.PhysicalUUID, wrong.FreeMemory = "GPU-C", 1500
+	impossible := b
+	impossible.FreeMemory = 2500
+	inactive := b
+	inactive.FreeMemory = 1550
+	freshA, freshB := a, b
+	freshA.FreeMemory, freshB.FreeMemory = 300, 450
+	got := GPUDevices(t.Context(), []ml.FilteredRunnerDiscovery{
+		refreshSampleRunner{active: []ml.DeviceID{a.DeviceID}, sample: func() []ml.DeviceInfo { return []ml.DeviceInfo{wrong, inactive} }},
+		refreshSampleRunner{active: []ml.DeviceID{b.DeviceID}, sample: func() []ml.DeviceInfo { return []ml.DeviceInfo{impossible} }},
+		refreshSampleRunner{active: []ml.DeviceID{a.DeviceID, b.DeviceID}, sample: func() []ml.DeviceInfo { return []ml.DeviceInfo{freshA, freshB} }},
+	})
+	if len(got) != 2 || got[0].FreeMemory != 300 || got[1].FreeMemory != 450 {
+		t.Fatalf("invalid device samples masked live measurements: %+v", got)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	got = GPUDevices(ctx, []ml.FilteredRunnerDiscovery{
+		refreshSampleRunner{active: []ml.DeviceID{a.DeviceID, b.DeviceID}, sample: func() []ml.DeviceInfo { cancel(); return []ml.DeviceInfo{a, b} }},
+	})
+	if len(got) != 0 || devices[0].FreeMemory != 300 || devices[1].FreeMemory != 450 {
+		t.Fatal("cancelled probe published a stale observation")
 	}
 }

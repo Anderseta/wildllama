@@ -355,3 +355,56 @@ func TestDownloadPartFailureCancelsSiblingBackoff(t *testing.T) {
 		t.Fatalf("fatal part error waited for sibling backoff: %v after %v", err, time.Since(start))
 	}
 }
+
+func TestDownloadKeepsValidWeightsWhenManifestSizeIsWrong(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	var hits atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, "wrong")
+	}))
+	defer registry.Close()
+	opts := sharedDownloadOptions(registry.URL)
+	data := []byte("verified shared model")
+	digest, _, err := GetSHA256Digest(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.digest = digest
+	opts.size = 5
+	path, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = downloadBlob(t.Context(), opts)
+	if err == nil || hits.Load() != 0 {
+		t.Errorf("inconsistent manifest caused %d requests, err=%v", hits.Load(), err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("valid weights replaced: %q, %v", got, err)
+	}
+}
+
+func TestDownloadVerificationNormalizesDigest(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	data := []byte("verified")
+	digest, _, err := GetSHA256Digest(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest = "sha256-" + digest[7:]
+	path, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyBlobContext(t.Context(), digest); err != nil {
+		t.Fatal(err)
+	}
+}

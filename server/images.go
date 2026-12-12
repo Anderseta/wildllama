@@ -989,13 +989,12 @@ func PruneLayers() error {
 		if blob.IsDir() {
 			continue
 		}
-		name := blob.Name()
-		if len(name) >= 71 && strings.HasPrefix(name, "sha256-") {
-			digest := "sha256:" + name[7:71]
-			suffix := name[71:]
-			if _, ok := pinned[digest]; ok && (suffix == "" || suffix == "-partial" || strings.HasPrefix(suffix, "-partial-")) {
-				continue
-			}
+		digest, partial := manifest.BlobArtifact(blob.Name())
+		if digest == "" {
+			continue
+		}
+		if _, ok := pinned[digest]; ok {
+			continue
 		}
 
 		info, err := blob.Info()
@@ -1007,22 +1006,16 @@ func PruneLayers() error {
 			continue
 		}
 
-		name = blob.Name()
-		name = strings.ReplaceAll(name, "-", ":")
-
-		_, err = manifest.BlobsPath(name)
-		if err != nil {
-			if errors.Is(err, manifest.ErrInvalidDigestFormat) {
-				// remove invalid blobs (e.g. partial downloads)
-				if err := os.Remove(filepath.Join(p, blob.Name())); err != nil {
-					slog.Error("couldn't remove blob", "blob", blob.Name(), "error", err)
-				}
-			}
-
+		if !info.Mode().IsRegular() {
 			continue
 		}
-
-		candidates = append(candidates, name)
+		if partial {
+			if err := os.Remove(filepath.Join(p, blob.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Error("couldn't remove partial blob", "blob", blob.Name(), "error", err)
+			}
+			continue
+		}
+		candidates = append(candidates, digest)
 	}
 
 	slog.Info(fmt.Sprintf("total blobs: %d", len(candidates)))
@@ -1280,11 +1273,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 		return nil
 	}
 
-	digests := make([]string, 0, len(layers))
-	for _, layer := range layers {
-		digests = append(digests, layer.Digest)
-	}
-	if err := manifest.PinDownload(n, digests); err != nil {
+	if err := pinPullLayers(n, layers); err != nil {
 		return err
 	}
 	skipVerify := make(map[string]bool)
@@ -1330,11 +1319,10 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 			}
 			return err
 		}
+		// A configuration and a layer may share a large blob.
+		skipVerify[layer.Digest] = true
 	}
 
-	for _, layer := range layers {
-		delete(deleteMap, layer.Digest)
-	}
 	delete(deleteMap, mf.Config.Digest)
 
 	fn(api.ProgressResponse{Status: "writing manifest"})
@@ -1411,13 +1399,23 @@ func checkModelRequires(ctx context.Context, n model.Name, mf *manifest.Manifest
 		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errDigestMismatch) {
 			return err
 		}
-		if err := downloadWithTransfer(ctx, n, []manifest.Layer{mf.Config}, regOpts, func(api.ProgressResponse) {}); err != nil {
+		// The ordinary size shortcut would keep a corrupt config forever.
+		// Keep the old file until its replacement has passed the hash check.
+		corrupt := errors.Is(err, errDigestMismatch)
+		if err := downloadWithTransfer(ctx, n, []manifest.Layer{mf.Config}, regOpts, corrupt, func(api.ProgressResponse) {}); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if corrupt {
+				return fmt.Errorf("repair model configuration: %w", err)
+			}
+			// Some legacy registries can fetch this layer only through the
+			// regular download path. Do not waive a known hash mismatch.
 			slog.Debug("skipping requires check: config fetch failed", "model", n.DisplayShortest(), "error", err)
 			return nil
 		}
 		if err := verifyBlobContext(ctx, mf.Config.Digest); err != nil {
-			slog.Debug("skipping requires check: config verify failed", "model", n.DisplayShortest(), "error", err)
-			return nil
+			return err
 		}
 	}
 
@@ -1477,12 +1475,17 @@ func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Ma
 	}
 
 	// The child manifest is metadata; model progress starts with its layers.
-	if err := downloadWithTransfer(ctx, n, []manifest.Layer{layer}, regOpts, func(api.ProgressResponse) {}); err != nil {
-		return nil, "", err
-	}
-
 	if err := verifyBlobContext(ctx, childDigest); err != nil {
-		return nil, "", err
+		corrupt := errors.Is(err, errDigestMismatch)
+		if !corrupt && !errors.Is(err, os.ErrNotExist) {
+			return nil, "", err
+		}
+		if err := downloadWithTransfer(ctx, n, []manifest.Layer{layer}, regOpts, corrupt, func(api.ProgressResponse) {}); err != nil {
+			return nil, "", err
+		}
+		if err := verifyBlobContext(ctx, childDigest); err != nil {
+			return nil, "", err
+		}
 	}
 	blobPath, err := manifest.BlobsPath(childDigest)
 	if err != nil {
@@ -1530,7 +1533,7 @@ func remoteBlobLayer(ctx context.Context, n model.Name, digest, mediaType string
 	}, nil
 }
 
-func downloadWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
+func downloadWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer, regOpts *registryOptions, forceDownload bool, fn func(api.ProgressResponse)) error {
 	blobs := make([]transfer.Blob, len(layers))
 	for i, layer := range layers {
 		blobs[i] = transfer.Blob{
@@ -1568,6 +1571,7 @@ func downloadWithTransfer(ctx context.Context, n model.Name, layers []manifest.L
 	}
 
 	if err := transfer.Download(ctx, transfer.DownloadOptions{
+		ForceDownload: forceDownload,
 		CheckSpace: func(ctx context.Context, path string, size int64) error {
 			guard, err := modelTransfersDisk.reserve(ctx, path, size)
 			if err != nil {
@@ -1611,9 +1615,28 @@ func writePullDowngradeAnchor(n model.Name, mf *manifest.Manifest, manifestData 
 	}
 }
 
+func pinPullLayers(n model.Name, layers []manifest.Layer) error {
+	digests := make([]string, len(layers))
+	for i, layer := range layers {
+		digests[i] = layer.Digest
+	}
+	return manifest.PinDownload(n, digests)
+}
+
 // pullWithTransfer uses the simplified x/transfer package for downloading blobs.
 func pullWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer, manifestData []byte, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
-	if err := downloadWithTransfer(ctx, n, layers, regOpts, fn); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Save the same resume metadata as a GGUF pull. Keep the existing
+	// fast path available for tensor sets larger than the pin format.
+	pinErr := pinPullLayers(n, layers)
+	if errors.Is(pinErr, manifest.ErrDownloadPinTooLarge) {
+		slog.Warn("tensor download exceeds resume metadata limit", "model", n.DisplayShortest())
+	} else if pinErr != nil {
+		return pinErr
+	}
+	if err := downloadWithTransfer(ctx, n, layers, regOpts, false, fn); err != nil {
 		return err
 	}
 
@@ -1632,6 +1655,11 @@ func pullWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer
 		return err
 	}
 
+	if pinErr == nil {
+		if err := manifest.ReleaseDownloadPin(n); err != nil {
+			slog.Warn("could not release completed tensor download", "model", n.DisplayShortest(), "error", err)
+		}
+	}
 	slog.Debug("manifest written", "name", n.DisplayShortest(), "sha256", fmt.Sprintf("%x", sha256.Sum256(manifestData)), "size", len(manifestData))
 	return nil
 }
@@ -1929,7 +1957,7 @@ func verifyBlobContext(ctx context.Context, digest string) error {
 	if err != nil {
 		return err
 	}
-	if digest != fileDigest {
+	if !manifest.SameDigest(digest, fileDigest) {
 		return fmt.Errorf("%w: want %s, got %s", errDigestMismatch, digest, fileDigest)
 	}
 	return clearBlobVerificationPending(digest)

@@ -16,6 +16,8 @@ import (
 
 const maxDownloadPinBytes = 256 * 1024
 
+var ErrDownloadPinTooLarge = errors.New("model download pin is too large")
+
 type downloadPin struct {
 	Model   string   `json:"model"`
 	Digests []string `json:"digests"`
@@ -27,8 +29,11 @@ func downloadPinPath(name model.Name) string {
 }
 
 func PinDownload(name model.Name, digests []string) error {
-	if !name.IsFullyQualified() || !name.IsValid() || len(digests) > 4096 {
+	if !name.IsFullyQualified() || !name.IsValid() {
 		return errors.New("invalid model download pin")
+	}
+	if len(digests) > 4096 {
+		return ErrDownloadPinTooLarge
 	}
 	seen := map[string]struct{}{}
 	pin := downloadPin{Model: name.String(), Digests: []string{}}
@@ -46,7 +51,7 @@ func PinDownload(name model.Name, digests []string) error {
 		return err
 	}
 	if len(data) > maxDownloadPinBytes {
-		return errors.New("model download pin is too large")
+		return ErrDownloadPinTooLarge
 	}
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()

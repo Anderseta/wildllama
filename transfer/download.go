@@ -21,6 +21,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
+
+	"github.com/ollama/ollama/manifest"
 )
 
 var (
@@ -32,6 +34,7 @@ type downloader struct {
 	client         *http.Client
 	baseURL        string
 	destDir        string
+	forceDownload  bool
 	repository     string // Repository path for blob URLs (e.g., "library/model")
 	tokenMu        sync.RWMutex
 	token          string
@@ -106,17 +109,18 @@ func download(ctx context.Context, opts DownloadOptions, total int64) error {
 			return err
 		}
 		path := filepath.Join(opts.DestDir, digestToPath(blob.Digest))
-		if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && fi.Size() == blob.Size {
-			alreadyCompleted += blob.Size
-			continue
+		if !opts.ForceDownload {
+			if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && fi.Size() == blob.Size {
+				alreadyCompleted += blob.Size
+				continue
+			}
 		}
 		blobs = append(blobs, blob)
 		if opts.CheckSpace != nil {
 			remaining += blob.Size
-			if blob.Size >= resumeThreshold {
-				if fi, err := os.Stat(path + ".tmp"); err == nil && fi.Mode().IsRegular() && fi.Size() <= blob.Size {
-					remaining -= fi.Size()
-				}
+			if fi, err := os.Lstat(path + ".tmp"); err == nil && fi.Mode().IsRegular() && fi.Size() <= blob.Size &&
+				(fi.Size() == blob.Size || blob.Size >= resumeThreshold) {
+				remaining -= fi.Size()
 			}
 		}
 	}
@@ -140,6 +144,7 @@ func download(ctx context.Context, opts DownloadOptions, total int64) error {
 		client:         client,
 		baseURL:        opts.BaseURL,
 		destDir:        opts.DestDir,
+		forceDownload:  opts.ForceDownload,
 		repository:     cmp.Or(opts.Repository, "library/_"),
 		token:          opts.Token,
 		getToken:       opts.GetToken,
@@ -213,7 +218,7 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 		close(done)
 	}()
 	// Another caller may have published between preflight and acquisition.
-	if fi, err := os.Stat(dest); err == nil && fi.Mode().IsRegular() && fi.Size() == blob.Size {
+	if fi, err := os.Stat(dest); err == nil && !d.forceDownload && fi.Mode().IsRegular() && fi.Size() == blob.Size {
 		d.progress.add(blob.Size)
 		return nil
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -255,10 +260,11 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 			return err
 		}
 
-		// Preserve partial .tmp files for large blobs to enable resume
+		// A complete file may only need verification and a rename on retry.
 		if blob.Size < resumeThreshold {
-			dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
-			os.Remove(dest + ".tmp")
+			if fi, err := os.Lstat(dest + ".tmp"); err == nil && fi.Mode().IsRegular() && fi.Size() != blob.Size {
+				os.Remove(dest + ".tmp")
+			}
 		}
 
 		retries++
@@ -298,33 +304,33 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error)
 	defer release()
 
 	var existingSize int64
-	if blob.Size >= resumeThreshold {
-		dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
-		tmp := dest + ".tmp"
-		fi, err := os.Stat(tmp)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-		case err != nil:
+	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
+	tmp := dest + ".tmp"
+	fi, err := os.Lstat(tmp)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return 0, err
+	case !fi.Mode().IsRegular():
+		return 0, fmt.Errorf("partial blob is not a regular file: %s", tmp)
+	case fi.Size() == blob.Size:
+		// A previous process may have finished writing just before publication.
+		valid, err := verifyCompletePartial(ctx, tmp, blob)
+		if err != nil {
 			return 0, err
-		case fi.Size() == blob.Size:
-			// A previous process may have finished writing just before publication.
-			valid, err := verifyCompletePartial(ctx, tmp, blob)
-			if err != nil {
-				return 0, err
-			}
-			if valid {
-				if err := os.Rename(tmp, dest); err != nil {
-					return 0, err
-				}
-				d.progress.add(blob.Size)
-				return 0, nil // no network bytes for the speed estimate
-			}
-			if err := os.Remove(tmp); err != nil {
-				return 0, err
-			}
-		case fi.Size() < blob.Size:
-			existingSize = fi.Size()
 		}
+		if valid {
+			if err := os.Rename(tmp, dest); err != nil {
+				return 0, err
+			}
+			d.progress.add(blob.Size)
+			return 0, nil // no network bytes for the speed estimate
+		}
+		if err := os.Remove(tmp); err != nil {
+			return 0, err
+		}
+	case blob.Size >= resumeThreshold && fi.Size() < blob.Size:
+		existingSize = fi.Size()
 	}
 
 	baseURL, _ := url.Parse(d.baseURL)
@@ -355,19 +361,19 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error)
 	}
 	defer resp.Body.Close()
 
+	responseOffset := existingSize
 	if resp.StatusCode == http.StatusOK {
-		// Full response — reset any partial state
-		existingSize = 0
+		responseOffset = 0
 	}
-	if err := ValidateDownloadResponse(resp, existingSize, blob.Size-existingSize, blob.Size); err != nil {
+	if err := ValidateDownloadResponse(resp, responseOffset, blob.Size-responseOffset, blob.Size); err != nil {
 		return 0, err
 	}
 
-	n, err := d.save(ctx, cancel, blob, resp.Body, existingSize)
+	n, err := d.save(ctx, cancel, blob, resp.Body, existingSize, responseOffset)
 	if err != nil {
 		return n, err // bytes credited to progress, to roll back on failure
 	}
-	return n - existingSize, nil
+	return n - responseOffset, nil
 }
 
 // The body watchdog begins after the response opens. Bound the preceding
@@ -416,10 +422,10 @@ func verifyCompletePartial(ctx context.Context, path string, blob Blob) (bool, e
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return n == blob.Size && fmt.Sprintf("sha256:%x", h.Sum(nil)) == blob.Digest, nil
+	return n == blob.Size && manifest.SameDigest(fmt.Sprintf("sha256:%x", h.Sum(nil)), blob.Digest), nil
 }
 
-func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, blob Blob, r io.Reader, existingSize int64) (int64, error) {
+func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, blob Blob, r io.Reader, existingSize, responseOffset int64) (int64, error) {
 	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
 	tmp := dest + ".tmp"
 	var reservation DiskReservation
@@ -450,7 +456,13 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 			f.Close()
 			return 0, err // a range response cannot replace a missing prefix
 		}
-		d.progress.add(existingSize)
+		if fi, err := f.Stat(); err != nil || fi.Size() != existingSize {
+			f.Close()
+			if err != nil {
+				return 0, err
+			}
+			return 0, errors.New("partial blob size changed during resume")
+		}
 	} else {
 		f, err = os.Create(tmp)
 		if err != nil {
@@ -460,6 +472,18 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 	}
 	defer f.Close()
 
+	if responseOffset > 0 {
+		d.progress.add(responseOffset)
+	}
+	if replay := existingSize - responseOffset; replay > 0 {
+		// The registry ignored Range. Drain the repeated bytes under the same
+		// stall policy, preserving the local prefix even on a short response.
+		// The final digest still covers exactly the bytes kept on disk.
+		n, err := d.copy(ctx, cancel, io.Discard, io.LimitReader(r, replay), io.Discard, replay)
+		if err != nil {
+			return responseOffset + n, err
+		}
+	}
 	var destination io.Writer = f
 	if reservation != nil {
 		destination = reservedDiskWriter{writer: f, reservation: reservation}
@@ -478,7 +502,21 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 		return existingSize + n, err
 	}
 
-	if got := fmt.Sprintf("sha256:%x", h.Sum(nil)); got != blob.Digest {
+	if err := ctx.Err(); err != nil {
+		return existingSize + n, err
+	}
+	if existingSize > 0 {
+		// A second process may have extended the partial during the body read.
+		// The streaming digest does not cover bytes beyond our own writes.
+		fi, err := os.Lstat(tmp)
+		if err != nil {
+			return existingSize + n, err
+		}
+		if !fi.Mode().IsRegular() || fi.Size() != blob.Size {
+			return existingSize + n, errors.New("partial blob size changed during resume")
+		}
+	}
+	if got := fmt.Sprintf("sha256:%x", h.Sum(nil)); !manifest.SameDigest(got, blob.Digest) {
 		os.Remove(tmp)
 		return existingSize + n, fmt.Errorf("digest mismatch")
 	}

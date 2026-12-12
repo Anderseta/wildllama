@@ -544,6 +544,35 @@ func TestFromMessagesRequest_WithToolResultImage(t *testing.T) {
 	}
 }
 
+func TestFromMessagesRequest_ReplaySearchesInOrder(t *testing.T) {
+	var req MessagesRequest
+	err := json.Unmarshal([]byte(`{"messages":[{"role":"assistant","content":[
+		{"type":"text","text":"before"},
+		{"type":"server_tool_use","id":"s1","name":"web_search","input":{"query":"first"}},
+		{"type":"web_search_tool_result","tool_use_id":"s1","content":"one"},
+		{"type":"thinking","thinking":"after one"},
+		{"type":"server_tool_use","id":"s2","name":"web_search","input":{"query":"second"}},
+		{"type":"web_search_tool_result","tool_use_id":"s2","content":"two"},
+		{"type":"text","text":"final"}
+	]}]}`), &req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromMessagesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := chat.Messages
+	if len(m) != 5 ||
+		m[0].Role != "assistant" || m[0].Content != "before" || len(m[0].ToolCalls) != 1 || m[0].ToolCalls[0].ID != "s1" ||
+		m[1].Role != "tool" || m[1].ToolCallID != "s1" || m[1].Content != "one" ||
+		m[2].Role != "assistant" || m[2].Thinking != "after one" || len(m[2].ToolCalls) != 1 || m[2].ToolCalls[0].ID != "s2" ||
+		m[3].Role != "tool" || m[3].ToolCallID != "s2" || m[3].Content != "two" ||
+		m[4].Role != "assistant" || m[4].Content != "final" || len(m[4].ToolCalls) != 0 {
+		t.Fatalf("out-of-order search history: %+v", m)
+	}
+}
+
 func TestFromMessagesRequest_WithToolResultFollowedByUserText(t *testing.T) {
 	req := MessagesRequest{
 		Model:     "test-model",
@@ -1052,6 +1081,38 @@ func TestToMessagesResponse_PreservesClaudeAutoClassifierOutput(t *testing.T) {
 				t.Fatalf("usage = %+v", result.Usage)
 			}
 		})
+	}
+}
+
+func TestToMessagesResponse_AnonymousToolCalls(t *testing.T) {
+	resp := api.ChatResponse{Done: true, Message: api.Message{ToolCalls: []api.ToolCall{
+		{Function: api.ToolCallFunction{Name: "first"}},
+		{Function: api.ToolCallFunction{Name: "second"}},
+	}}}
+	check := func(blocks []ContentBlock) {
+		t.Helper()
+		if len(blocks) != 2 || blocks[0].ID == "" || blocks[1].ID == "" || blocks[0].ID == blocks[1].ID ||
+			blocks[0].Name != "first" || blocks[1].Name != "second" {
+			t.Errorf("expected two individually identifiable tools, got %+v", blocks)
+		}
+		for _, b := range blocks {
+			data, err := json.Marshal(b)
+			if err != nil || !strings.Contains(string(data), `"input":{}`) {
+				t.Errorf("expected an empty input object, got %s (%v)", data, err)
+			}
+		}
+	}
+	check(ToMessagesResponse("msg", resp).Content)
+	c := NewStreamConverter("msg", "model", 0)
+	var blocks []ContentBlock
+	for _, event := range c.Process(resp) {
+		if start, ok := event.Data.(ContentBlockStartEvent); ok {
+			blocks = append(blocks, start.ContentBlock)
+		}
+	}
+	check(blocks)
+	if late := c.Process(resp); len(late) != 0 {
+		t.Errorf("received %d events after message_stop", len(late))
 	}
 }
 

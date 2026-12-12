@@ -1598,3 +1598,122 @@ func TestCheckPullRequiresUsesRunningVersion(t *testing.T) {
 		t.Fatal("expected stamped client below requires to fail")
 	}
 }
+
+func TestPullRepairsCorruptedMetadataOfSameSize(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	data := []byte("{ }")
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	path, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write(data)
+	}))
+	defer server.Close()
+	n := sharedDownloadOptions(server.URL).n
+	mf := &manifest.Manifest{Config: manifest.Layer{Digest: digest, Size: int64(len(data))}}
+	for i := 0; i < 2; i++ {
+		before := hits.Load()
+		if err := checkModelRequires(t.Context(), n, mf, &registryOptions{Insecure: true}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("invalid config accepted: %q (%v)", got, err)
+		}
+		if i > 0 && hits.Load() != before {
+			t.Fatal("valid config downloaded twice")
+		}
+	}
+}
+
+func TestPruneLayersOnlyRecognizedArtifacts(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	pin := "sha256:" + strings.Repeat("a", 64)
+	if err := manifest.PinDownload(model.ParseName("pending"), []string{pin}); err != nil {
+		t.Fatal(err)
+	}
+	held, err := manifest.BlobsPath(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := manifest.BlobsPath("sha256:" + strings.Repeat("b", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := []string{held + ".tmp", held + "-partial-1", other + "-partial-not-a-number", other + ".notes", other[:len(other)-7] + ".other"}
+	prune := []string{other + ".tmp", other + "-partial-2"}
+	old := time.Now().Add(-layerPruneGracePeriod - time.Hour)
+	for _, p := range append(save, prune...) {
+		if err := os.WriteFile(p, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := PruneLayers(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range save {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("unexpected removal: %v", err)
+		}
+	}
+	for _, p := range prune {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("orphan still present %s (%v)", p, err)
+		}
+	}
+}
+
+func TestCancelledTensorPullSurvivesPruneUntilPublication(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	n := model.ParseName("example/test")
+	data := []byte("tensor")
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	layers := []manifest.Layer{{Digest: digest, Size: int64(len(data)), MediaType: manifest.MediaTypeImageTensor}}
+	payload, err := json.Marshal(manifest.Manifest{SchemaVersion: 2, Layers: layers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-layerPruneGracePeriod - time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = pullWithTransfer(ctx, n, layers, payload, &registryOptions{}, func(p api.ProgressResponse) {
+		if p.Status == "writing manifest" {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := PruneLayers(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("cleanup removed reusable tensor: %v", err)
+	}
+	if err := pullWithTransfer(t.Context(), n, layers, payload, &registryOptions{}, func(api.ProgressResponse) {}); err != nil {
+		t.Fatal(err)
+	}
+	if pins, err := manifest.DownloadPinnedBlobs(); err != nil || len(pins) != 0 {
+		t.Fatalf("pins after success: %v %v", pins, err)
+	}
+}

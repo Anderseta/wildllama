@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,6 +135,109 @@ func TestImageLibraryPipelinePreservesSharedComponentsAndUnrecognizedFiles(t *te
 			require.False(t, component.CanDelete)
 		}
 	}
+}
+
+func TestImageLibraryProtectsSavedVideoProfilesAndResumableJobs(t *testing.T) {
+	service, router := imageLibraryFixture(t)
+	bundle := imageLibraryAddPipeline(t, service, "shared", "")
+	managed := func(name string) string {
+		path := filepath.Join(service.config.ModelsDir, "videos", name+".gguf")
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+		require.NoError(t, os.WriteFile(path, []byte("fixture"), 0600))
+		return path
+	}
+	wan, text, mini := defaultVideoProfile(), defaultVideoProfile(), defaultMiniMaxVideoProfile()
+	wan.Vision = managed("vision")
+	text.Encoder = bundle.Profile.TextEncoder
+	mini.AudioVAE = managed("audio")
+	previous := defaultVideoProfile()
+	previous.Diffusion = managed("previous")
+	job := &imageJob{ID: "retry", Kind: "video", Status: "failed", Video: &previous.VideoOptions,
+		Generation: &imageGenerationSummary{Profile: previous.runtimeProfile("i2v")}, diskStep: 2}
+	service.jobs = []*imageJob{job}
+	// The profile can change after the client obtains an image revision.
+	revision := imageLibraryRead(t, router).Revision
+	for query, profile := range map[string]videoProfile{"mode=i2v": wan, "mode=t2v": text, "recipe=" + mini.Recipe: mini} {
+		body, err := json.Marshal(profile)
+		require.NoError(t, err)
+		res := imageTestHTTP(router, "PUT", "/api/videos/config?"+query, body, "application/json")
+		require.Equal(t, 200, res.Code, res.Body.String())
+	}
+	require.Equal(t, 200, imageLibraryDelete(t, router, map[string]any{"kind": "pipeline", "id": bundle.ID, "revision": revision, "delete_files": true, "confirm_profiles": true}))
+	require.NoFileExists(t, bundle.Profile.DiffusionModel)
+	for _, path := range []string{text.Encoder, wan.Vision, mini.AudioVAE, previous.Diffusion} {
+		require.FileExists(t, path)
+		require.Equal(t, 409, imageLibraryDelete(t, router, map[string]any{"kind": "component", "id": imageLibraryID(path), "revision": service.config.Revision, "delete_files": true}))
+		require.FileExists(t, path)
+	}
+	job.diskStep = 0
+	require.Equal(t, 200, imageLibraryDelete(t, router, map[string]any{"kind": "component", "id": imageLibraryID(previous.Diffusion), "revision": service.config.Revision, "delete_files": true}))
+}
+
+func TestImageLibraryCannotReplaceUnreadableImageConfig(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("WILDLLAMA_IMAGES_DIR", root)
+	config := filepath.Join(root, "config.json")
+	before := []byte(`{"profiles":[`)
+	require.NoError(t, os.WriteFile(config, before, 0600))
+	server := &Server{}
+	t.Cleanup(server.stopImageJobs)
+	router := gin.New()
+	server.registerImageRoutes(router)
+	service := server.imageService()
+	bundle := imageLibraryAddPipeline(t, service, "managed", "")
+	service.config = defaultImageConfig(root)
+	require.ErrorContains(t, service.recordBundle(bundle), "Invalid saved image configuration")
+	patch := imageTestHTTP(router, "PATCH", "/api/images/config", []byte("{}"), "application/json")
+	require.Equal(t, 409, patch.Code, patch.Body.String())
+	require.True(t, service.configLoadFailed)
+	require.Equal(t, 409, imageLibraryDelete(t, router, map[string]any{"kind": "pipeline", "id": bundle.ID, "revision": service.config.Revision, "confirm_profiles": true}))
+	require.FileExists(t, filepath.Join(bundle.Directory, imagegen.ManifestName))
+	after, err := os.ReadFile(config)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
+func TestImageLibraryDoesNotBlockVideoOrQueueDuringHTTPWrite(t *testing.T) {
+	service, router := imageLibraryFixture(t)
+	for _, method := range []string{"GET", "POST", "PATCH"} {
+		path := "/api/images/library"
+		if method == "PATCH" {
+			path = "/api/images/config"
+		}
+		if method == "POST" {
+			path += "/delete"
+		}
+		writer := videoGalleryTestWriter{httptest.NewRecorder(), func() {
+			require.True(t, service.mu.TryLock())
+			service.mu.Unlock()
+			require.True(t, service.videoProfileMu.TryLock())
+			service.videoProfileMu.Unlock()
+			require.True(t, service.libraryMu.TryLock())
+			service.libraryMu.Unlock()
+		}}
+		req := httptest.NewRequest(method, path, strings.NewReader(`{"kind":"component","id":"absent","revision":1}`))
+		router.ServeHTTP(writer, req)
+		if method == "GET" {
+			require.Equal(t, 200, writer.Code)
+		} else if method == "PATCH" {
+			require.Equal(t, 400, writer.Code)
+		} else {
+			require.Equal(t, 404, writer.Code)
+		}
+	}
+}
+
+func TestImageLibraryUnreadableVideoProfilePreventsFileRemoval(t *testing.T) {
+	service, router := imageLibraryFixture(t)
+	orphan := filepath.Join(service.config.ModelsDir, "maybe-shared.gguf")
+	require.NoError(t, os.WriteFile(orphan, []byte("fixture"), 0600))
+	require.NoError(t, os.WriteFile(service.videoProfilePath("i2v", ""), []byte("{"), 0600))
+	library := imageLibraryRead(t, router)
+	require.True(t, library.Truncated)
+	require.False(t, library.Components[0].CanDelete)
+	require.Equal(t, 409, imageLibraryDelete(t, router, map[string]any{"kind": "component", "id": imageLibraryID(orphan), "revision": library.Revision, "delete_files": true}))
+	require.FileExists(t, orphan)
 }
 
 func TestImageLibraryRemoveOnlyRetainsWeightsForExplicitLaterDeletion(t *testing.T) {

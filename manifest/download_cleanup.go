@@ -19,7 +19,20 @@ type DownloadCleanup struct {
 	DiscardedDigests []string `json:"-"`
 }
 
-var downloadPartSuffix = regexp.MustCompile(`^-(?:partial|partial-[0-9]+)$`)
+var downloadPartSuffix = regexp.MustCompile(`^(?:-partial(?:-[0-9]+)?|\.tmp)$`)
+
+// BlobArtifact identifies only files owned by a model download. An empty
+// digest means the file is unrelated and must be left alone by cleanup.
+func BlobArtifact(filename string) (digest string, partial bool) {
+	const n = len("sha256-") + 64
+	if len(filename) < n || !blobFilenamePattern.MatchString(filename[:n]) {
+		return "", false
+	}
+	if len(filename) > n && !downloadPartSuffix.MatchString(filename[n:]) {
+		return "", false
+	}
+	return NormalizeDigest(filename[:n]), len(filename) > n
+}
 
 // DiscardDownload removes only files recorded by this download's pin. The caller
 // must exclude active downloads/imports until this operation returns.
@@ -94,13 +107,8 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 			return result, err
 		}
 		for _, entry := range entries {
-			base, _, hasSuffix := strings.Cut(entry.Name(), "-partial")
-			hex, ok := strings.CutPrefix(base, "sha256-")
-			digest := "sha256:" + hex
-			if _, owned := files[digest]; !ok || !owned {
-				continue
-			}
-			if hasSuffix && !downloadPartSuffix.MatchString(entry.Name()[len(base):]) {
+			digest, _ := BlobArtifact(entry.Name())
+			if _, owned := files[digest]; !owned {
 				continue
 			}
 			info, err := entry.Info()

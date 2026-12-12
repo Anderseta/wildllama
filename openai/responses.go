@@ -1790,6 +1790,9 @@ func (c *ResponsesStreamConverter) finishReasoning(status string) []ResponsesStr
 
 // EmitFunctionCallItems closes any active item and emits client tool calls in order.
 func (c *ResponsesStreamConverter) EmitFunctionCallItems(toolCalls []api.ToolCall) []ResponsesStreamEvent {
+	if c.terminated {
+		return nil
+	}
 	events := c.finishReasoning("completed")
 	// A preceding text item must close before a tool uses the next output index.
 	events = append(events, c.FinishMessageItem()...)
@@ -1891,18 +1894,21 @@ func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCa
 // StartWebSearchCall emits the events that precede a server-side search and
 // reserves its position in the response output.
 func (c *ResponsesStreamConverter) StartWebSearchCall(call ResponsesWebSearchCall) (int, []ResponsesStreamEvent) {
+	if c.terminated {
+		return -1, nil
+	}
 	events := c.finishReasoning("completed")
+	events = append(events, c.FinishMessageItem()...)
 	outputIndex := c.outputIndex
 	c.outputIndex++
 	c.webSearchCall = &call
 	c.webSearchOutputIndex = outputIndex
+	item := webSearchCallMap(call)
+	item["status"] = "in_progress"
 	events = append(events,
 		c.newEvent("response.output_item.added", map[string]any{
 			"output_index": outputIndex,
-			"item": map[string]any{
-				"id": call.ID, "type": "web_search_call", "status": "in_progress",
-				"action": map[string]any{"type": call.Action.Type, "query": call.Action.Query},
-			},
+			"item":         item,
 		}),
 		c.newEvent("response.web_search_call.in_progress", map[string]any{
 			"item_id": call.ID, "output_index": outputIndex,
@@ -1916,6 +1922,9 @@ func (c *ResponsesStreamConverter) StartWebSearchCall(call ResponsesWebSearchCal
 
 // FinishWebSearchCall emits the events that follow a successful server-side search.
 func (c *ResponsesStreamConverter) FinishWebSearchCall(call ResponsesWebSearchCall, outputIndex int) []ResponsesStreamEvent {
+	if c.terminated || c.webSearchCall == nil || c.webSearchCall.ID != call.ID || c.webSearchOutputIndex != outputIndex {
+		return nil
+	}
 	c.webSearchCall = nil
 	item := webSearchCallMap(call)
 	c.completedItems = append(c.completedItems, item)

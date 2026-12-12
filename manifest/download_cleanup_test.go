@@ -37,7 +37,7 @@ func TestDiscardDownloadKeepsInstalledAndOtherPendingWeights(t *testing.T) {
 	}
 	weightPath, _ := BlobsPath(weights.Digest)
 	var deleted []string
-	for _, suffix := range []string{"", "-partial", "-partial-0", "-partial-15"} {
+	for _, suffix := range []string{"", "-partial", "-partial-0", "-partial-15", ".tmp"} {
 		file := weightPath + suffix
 		if err := os.WriteFile(file, []byte("partial"), 0644); err != nil {
 			t.Fatal(err)
@@ -49,7 +49,7 @@ func TestDiscardDownloadKeepsInstalledAndOtherPendingWeights(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := DiscardDownload(name)
-	if err != nil || result.RemovedFiles != 4 || result.RetainedBlobs != 2 {
+	if err != nil || result.RemovedFiles != 5 || result.RetainedBlobs != 2 {
 		t.Fatalf("cleanup: %+v, %v", result, err)
 	}
 	for _, file := range deleted {

@@ -61,6 +61,7 @@ type Blob struct {
 
 // DownloadOptions configures a parallel download operation.
 type DownloadOptions struct {
+	ForceDownload     bool                                                               // Replace even same-sized cached blobs after verifying the replacement
 	CheckSpace        func(context.Context, string, int64) error                         // Optional preflight for all remaining download bytes
 	ReserveSpace      func(context.Context, string, int64) (DiskReservation, error)      // optional destination-space admission
 	PermanentError    func(error) bool                                                   // optional non-retryable local failure classifier

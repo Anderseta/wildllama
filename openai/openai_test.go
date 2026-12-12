@@ -553,6 +553,13 @@ func TestToToolCallsPreservesIDs(t *testing.T) {
 	if diff := cmp.Diff(original, toolCalls, argsComparer); diff != "" {
 		t.Errorf("input tool calls mutated (-want +got):\n%s", diff)
 	}
+	replayed, err := FromCompletionToolCall(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(original, replayed, argsComparer); diff != "" {
+		t.Errorf("tool call round trip (-want +got):\n%s", diff)
+	}
 }
 
 func TestFromChatRequest_WithLogprobs(t *testing.T) {

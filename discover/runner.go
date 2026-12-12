@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,10 +20,11 @@ import (
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/ml"
+	"golang.org/x/sync/semaphore"
 )
 
 var (
-	deviceMu     sync.Mutex
+	deviceMu     = semaphore.NewWeighted(1)
 	devices      []ml.DeviceInfo
 	libDirs      map[string]struct{}
 	bootstrapped bool
@@ -34,8 +36,11 @@ var defaultIntegratedROCmGFXTargets = map[string]struct{}{
 }
 
 func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
-	deviceMu.Lock()
-	defer deviceMu.Unlock()
+	// A slow driver probe must not keep cancelled requests in its queue.
+	if err := deviceMu.Acquire(ctx, 1); err != nil {
+		return nil
+	}
+	defer deviceMu.Release(1)
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -280,6 +285,9 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 		}
 
 		slog.Debug("refreshing free memory")
+		// Publish only after a live refresh. A cancelled caller may have
+		// sampled only a subset of the adapters.
+		next := slices.Clone(devices)
 		updated := make([]bool, len(devices))
 		allDone := func() bool {
 			allDone := true
@@ -323,18 +331,22 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 
 			// Typical refresh on existing runner is ~500ms but allow longer if the system
 			// is under stress before giving up and using stale data.
-			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
+			probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			start := time.Now()
-			updatedDevices := runner.GetDeviceInfos(ctx)
+			updatedDevices := runner.GetDeviceInfos(probeCtx)
+			expired := probeCtx.Err() != nil
+			cancel()
+			if ctx.Err() != nil {
+				return nil
+			}
+			if expired {
+				continue
+			}
 			slog.Debug("existing runner discovery took", "duration", time.Since(start))
 			for _, u := range updatedDevices {
-				for i := range devices {
-					if u.DeviceID == devices[i].DeviceID {
-						updated[i] = true
-						devices[i].FreeMemory = u.FreeMemory
-						break
-					}
+				// Runners may enumerate more GPUs than the ones they use.
+				if slices.Contains(deviceIDs, u.DeviceID) {
+					applyRefreshSample(next, updated, u, true)
 				}
 			}
 			// Short circuit if we've updated all the devices
@@ -352,33 +364,51 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 			// and keep remapped IDs aligned.
 			devFilter := ml.GetDevicesEnv(devices)
 
-			if refreshCUDAMemory(rctx, devices, updated, devFilter) {
-				return append([]ml.DeviceInfo{}, devices...)
-			}
-			slog.Debug("refreshing outstanding GPU memory with full device discovery")
-			for dir := range libDirs {
-				updatedDevices := bootstrapDevicesWithMetalRetry(rctx, ctx, 3*time.Second, []string{ml.LibOllamaPath, dir}, devFilter)
-				for _, u := range updatedDevices {
-					for i := range devices {
-						if sameRefreshDevice(u, devices[i]) {
-							updated[i] = true
-							devices[i].FreeMemory = u.FreeMemory
-							break
-						}
+			if !refreshCUDAMemory(rctx, next, updated, devFilter) {
+				slog.Debug("refreshing outstanding GPU memory with full device discovery")
+				for dir := range libDirs {
+					if rctx.Err() != nil {
+						break
 					}
-					// TODO - consider evaluating if new devices have appeared (e.g. hotplug)
-				}
-				if allDone() {
-					break
+					updatedDevices := bootstrapDevicesWithMetalRetry(rctx, ctx, 3*time.Second, []string{ml.LibOllamaPath, dir}, devFilter)
+					for _, u := range updatedDevices {
+						applyRefreshSample(next, updated, u, false)
+					}
+					if allDone() {
+						break
+					}
 				}
 			}
-			if !allDone() {
+			if !allDone() && ctx.Err() == nil {
 				slog.Warn("unable to refresh free memory, using old values")
 			}
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		devices = next
 	}
 
 	return append([]ml.DeviceInfo{}, devices...)
+}
+
+// Active runners use the original device IDs. A fresh bootstrap can remap
+// those IDs, so match its samples by physical identity when available.
+func applyRefreshSample(known []ml.DeviceInfo, updated []bool, sample ml.DeviceInfo, fromRunner bool) {
+	if sample.TotalMemory != 0 && sample.FreeMemory > sample.TotalMemory {
+		return
+	}
+	for i, gpu := range known {
+		if updated[i] || (fromRunner && sample.DeviceID != gpu.DeviceID) || !sameRefreshDevice(sample, gpu) {
+			continue
+		}
+		if gpu.TotalMemory != 0 && sample.FreeMemory > gpu.TotalMemory {
+			continue
+		}
+		known[i].FreeMemory = sample.FreeMemory
+		updated[i] = true
+		return
+	}
 }
 
 func sameRefreshDevice(updated, existing ml.DeviceInfo) bool {

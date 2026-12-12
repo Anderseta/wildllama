@@ -200,6 +200,7 @@ type imageService struct {
 	root              string
 	config            imageConfig
 	configError       string
+	configLoadFailed  bool  // Defaults are not a trustworthy snapshot of saved model references.
 	jobHistoryError   error // Set at startup if the shared image/video history could not be loaded.
 	jobs              []*imageJob
 	assets            map[string]imageAssetRecord
@@ -273,8 +274,11 @@ func (s *Server) imageService() *imageService {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			service.configError = err.Error()
 		}
-		if err := service.recoverImageLibraryDeletionLocked(); err != nil {
-			service.configError = "Image library cleanup requires attention: " + err.Error()
+		service.configLoadFailed = service.configError != ""
+		if !service.configLoadFailed {
+			if err := service.recoverImageLibraryDeletionLocked(); err != nil {
+				service.configError = "Image library cleanup requires attention: " + err.Error()
+			}
 		}
 		if data, err := os.ReadFile(filepath.Join(service.root, "jobs.json")); err == nil {
 			if err := json.Unmarshal(data, &service.jobs); err != nil {
@@ -546,64 +550,79 @@ func (s *Server) registerImageRoutes(r *gin.Engine) {
 
 func (s *Server) imageConfigHandler(c *gin.Context) {
 	v := s.imageService()
+	var config imageConfig
 	if c.Request.Method == http.MethodPatch {
-		v.libraryMu.Lock()
-		defer v.libraryMu.Unlock()
 		var patch map[string]json.RawMessage
 		if !imageBind(c, &patch) {
 			return
 		}
-		v.mu.Lock()
-		for _, job := range v.jobs {
-			if !imageTerminal(job.Status) {
-				v.mu.Unlock()
-				c.JSON(409, gin.H{"error": "image jobs must finish or be cancelled before changing configuration"})
-				return
-			}
-		}
-		data, _ := json.Marshal(v.config)
-		var values map[string]json.RawMessage
-		_ = json.Unmarshal(data, &values)
-		if revision, ok := patch["revision"]; ok {
-			var expected uint64
-			if json.Unmarshal(revision, &expected) != nil || expected != v.config.Revision {
-				v.mu.Unlock()
-				c.JSON(409, gin.H{"error": "image configuration changed; refresh before saving"})
-				return
-			}
-		}
-		for key, value := range patch {
-			if _, ok := values[key]; !ok {
-				v.mu.Unlock()
-				c.JSON(400, gin.H{"error": "unknown image configuration field: " + key})
-				return
-			}
-			values[key] = value
-		}
-		data, _ = json.Marshal(values)
-		var next imageConfig
-		err := json.Unmarshal(data, &next)
-		if err == nil {
-			next.Version = 1
-			next.Revision = v.config.Revision + 1
-			err = validateImageConfig(next)
-		}
-		if err == nil {
-			err = writeImageJSON(filepath.Join(v.root, "config.json"), next)
-		}
+		next, status, err := v.patchImageConfig(patch)
 		if err != nil {
-			v.mu.Unlock()
-			c.JSON(400, gin.H{"error": err.Error()})
+			c.JSON(status, gin.H{"error": err.Error()})
 			return
 		}
-		v.config = next
-		v.configError = ""
+		config = next
+	} else {
+		v.mu.Lock()
+		config = cloneImageConfig(v.config)
 		v.mu.Unlock()
 	}
-	v.mu.Lock()
-	config := cloneImageConfig(v.config)
-	v.mu.Unlock()
 	c.JSON(200, gin.H{"config": config, "config_path": filepath.Join(v.root, "config.json"), "runtime": v.runtime()})
+}
+
+// Hold the library and configuration locks only during the read-modify-write.
+// Neither reading a slow request body nor writing a response should stall jobs.
+func (v *imageService) patchImageConfig(patch map[string]json.RawMessage) (imageConfig, int, error) {
+	v.libraryMu.Lock()
+	defer v.libraryMu.Unlock()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.configLoadFailed {
+		return imageConfig{}, 409, fmt.Errorf("restore the saved image configuration and restart before saving: %s", v.configError)
+	}
+	for _, job := range v.jobs {
+		if !imageTerminal(job.Status) {
+			return imageConfig{}, 409, errors.New("image jobs must finish or be cancelled before changing configuration")
+		}
+	}
+	if revision, ok := patch["revision"]; ok {
+		var expected uint64
+		if json.Unmarshal(revision, &expected) != nil || expected != v.config.Revision {
+			return imageConfig{}, 409, errors.New("image configuration changed; refresh before saving")
+		}
+	}
+	data, err := json.Marshal(v.config)
+	if err != nil {
+		return imageConfig{}, 500, err
+	}
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(data, &values); err != nil {
+		return imageConfig{}, 500, err
+	}
+	for key, value := range patch {
+		if _, ok := values[key]; !ok {
+			return imageConfig{}, 400, errors.New("unknown image configuration field: " + key)
+		}
+		values[key] = value
+	}
+	data, err = json.Marshal(values)
+	if err != nil {
+		return imageConfig{}, 400, err
+	}
+	var next imageConfig
+	if err := json.Unmarshal(data, &next); err != nil {
+		return imageConfig{}, 400, err
+	}
+	next.Version = 1
+	next.Revision = v.config.Revision + 1
+	if err := validateImageConfig(next); err != nil {
+		return imageConfig{}, 400, err
+	}
+	if err := writeImageJSON(filepath.Join(v.root, "config.json"), next); err != nil {
+		return imageConfig{}, 400, err
+	}
+	v.config = next
+	return cloneImageConfig(next), 200, nil
 }
 
 func (s *Server) imageModelsHandler(c *gin.Context) {

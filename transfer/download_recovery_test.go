@@ -17,6 +17,163 @@ import (
 	"time"
 )
 
+func TestForceDownloadPreservesDestinationUntilDigestVerified(t *testing.T) {
+	for _, format := range []string{"sha256:%x", "sha256:%X", "sha256-%x", "sha256-%X"} {
+		t.Run(format, func(t *testing.T) {
+			testForceDownloadReplacement(t, fmt.Sprintf(format, sha256.Sum256([]byte("new"))))
+		})
+	}
+}
+
+func testForceDownloadReplacement(t *testing.T, digest string) {
+	dir := t.TempDir()
+	blob := Blob{Digest: digest, Size: 3}
+	dest := filepath.Join(dir, digestToPath(blob.Digest))
+	if err := os.WriteFile(dest, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, replacement := range []string{"bad", "new"} {
+		var preflight, progress int64
+		opts := DownloadOptions{
+			Blobs: []Blob{blob}, DestDir: dir, BaseURL: "https://fixture.invalid", ForceDownload: true,
+			CheckSpace:     func(_ context.Context, _ string, n int64) error { preflight = n; return nil },
+			PermanentError: func(error) bool { return true },
+			Progress: func(n, total int64) {
+				progress = n
+				if data, err := os.ReadFile(dest); err != nil || string(data) != "old" {
+					t.Errorf("destination changed during transfer: %q, %v", data, err)
+				}
+			},
+			Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, ContentLength: blob.Size, Body: io.NopCloser(bytes.NewBufferString(replacement))}, nil
+			})},
+		}
+		err := Download(t.Context(), opts)
+		got, readErr := os.ReadFile(dest)
+		if preflight != blob.Size || readErr != nil {
+			t.Fatalf("preflight=%d, read error=%v", preflight, readErr)
+		}
+		if replacement == "bad" {
+			if err == nil || string(got) != "old" || progress != 0 {
+				t.Fatalf("bad replacement: dest=%q, progress=%d, err=%v", got, progress, err)
+			}
+		} else if err != nil || string(got) != "new" || progress != blob.Size {
+			t.Fatalf("good replacement: dest=%q, progress=%d, err=%v", got, progress, err)
+		}
+	}
+}
+
+func TestRecoverCompleteSmallBlobOffline(t *testing.T) {
+	data := []byte("small tensor")
+	for _, format := range []string{"sha256:%x", "sha256:%X", "sha256-%x", "sha256-%X"} {
+		t.Run(format, func(t *testing.T) {
+			testRecoverCompleteSmallBlob(t, fmt.Sprintf(format, sha256.Sum256(data)), data)
+		})
+	}
+}
+
+func testRecoverCompleteSmallBlob(t *testing.T, digest string, data []byte) {
+	dir := t.TempDir()
+	blob := Blob{Digest: digest, Size: int64(len(data))}
+	dest := filepath.Join(dir, digestToPath(blob.Digest))
+	if err := os.WriteFile(dest+".tmp", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var progress int64
+	err := Download(t.Context(), DownloadOptions{
+		Blobs: []Blob{blob}, DestDir: dir, BaseURL: "https://fixture.invalid",
+		CheckSpace: func(context.Context, string, int64) error { return errors.New("no room for another copy") },
+		Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Error("complete partial should require no network")
+			return nil, context.Canceled
+		})},
+		Progress: func(done, total int64) { progress = done },
+	})
+	if err != nil || progress != blob.Size {
+		t.Fatalf("offline recovery: progress=%d err=%v", progress, err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("recovered blob = %q: %v", got, err)
+	}
+}
+
+func TestIgnoredRangePreservesPartialOnInterruptedBody(t *testing.T) {
+	for _, wire := range []string{"ab", "abcdef"} {
+		t.Run(wire, func(t *testing.T) {
+			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("fixture"))), Size: resumeThreshold}
+			dir := t.TempDir()
+			tmp := filepath.Join(dir, digestToPath(blob.Digest)+".tmp")
+			if err := os.WriteFile(tmp, []byte("abcd"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var reserved int64
+			d := &downloader{destDir: dir, baseURL: "https://fixture.invalid", progress: newProgressTracker(blob.Size, nil),
+				stallTimeout: time.Second, speeds: &speedTracker{},
+				reserveSpace: func(_ context.Context, _ string, n int64) (DiskReservation, error) {
+					reserved = n
+					return nil, nil
+				},
+				client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(bytes.NewBufferString(wire))}, nil
+				})},
+			}
+			n, err := d.downloadOnce(t.Context(), blob)
+			if !errors.Is(err, io.ErrUnexpectedEOF) || d.progress.completed.Load() != n {
+				t.Fatalf("interrupted response: n=%d err=%v", n, err)
+			}
+			got, err := os.ReadFile(tmp)
+			if err != nil || string(got) != "abcdef"[:max(4, len(wire))] || reserved != blob.Size-4 {
+				t.Fatalf("partial = %q (reserved %d): %v", got, reserved, err)
+			}
+		})
+	}
+}
+
+func TestIgnoredRangeHashesRetainedBytes(t *testing.T) {
+	for _, prefix := range []string{"abc", "bad"} {
+		t.Run(prefix, func(t *testing.T) {
+			d := &downloader{destDir: t.TempDir(), stallTimeout: time.Second, progress: newProgressTracker(6, nil)}
+			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
+			dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
+			if err := os.WriteFile(dest+".tmp", []byte(prefix), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			n, err := d.save(ctx, cancel, blob, bytes.NewBufferString("abcdef"), 3, 0)
+			if n != 6 || d.progress.completed.Load() != 6 {
+				t.Fatalf("counted replayed bytes twice: %d/%d", n, d.progress.completed.Load())
+			}
+			got, readErr := os.ReadFile(dest)
+			if prefix == "bad" {
+				if err == nil || !errors.Is(readErr, os.ErrNotExist) {
+					t.Fatalf("published a corrupt prefix: %q, %v", got, err)
+				}
+			} else if err != nil || readErr != nil || string(got) != "abcdef" {
+				t.Fatalf("resumed content = %q: %v, %v", got, err, readErr)
+			}
+		})
+	}
+}
+
+func TestRangeResumeRejectsChangedPartialLength(t *testing.T) {
+	d := &downloader{destDir: t.TempDir(), stallTimeout: time.Second, progress: newProgressTracker(6, nil)}
+	blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
+	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
+	if err := os.WriteFile(dest+".tmp", []byte("abc-extension"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	if _, err := d.save(ctx, cancel, blob, bytes.NewBufferString("def"), 3, 3); err == nil {
+		t.Fatal("published bytes beyond the verified range")
+	}
+	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected destination: %v", err)
+	}
+}
+
 func TestDownloadPlanReservesUniqueMissingBytes(t *testing.T) {
 	dir := t.TempDir()
 	a := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("partial"))), Size: resumeThreshold}
@@ -114,7 +271,7 @@ func TestChunkedDownloadSizeEnforcedWhileCopying(t *testing.T) {
 			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
-			n, err := d.save(ctx, cancel, blob, bytes.NewReader([]byte(tc.wire)), 0)
+			n, err := d.save(ctx, cancel, blob, bytes.NewReader([]byte(tc.wire)), 0, 0)
 			if !errors.Is(err, tc.want) || n != tc.wantBytes || d.progress.completed.Load() != tc.wantBytes {
 				t.Fatalf("saved %d, progress=%d err=%v", n, d.progress.completed.Load(), err)
 			}
@@ -127,7 +284,7 @@ func TestChunkedDownloadSizeEnforcedWhileCopying(t *testing.T) {
 				if err != nil || string(buf) != "ab" {
 					t.Fatalf("resume prefix = %q: %v", buf, err)
 				}
-				n, err = d.save(ctx, cancel, blob, bytes.NewReader([]byte("cdef")), 2)
+				n, err = d.save(ctx, cancel, blob, bytes.NewReader([]byte("cdef")), 2, 2)
 				if n != 6 || err != nil {
 					t.Fatalf("retry: %d %v", n, err)
 				}
@@ -163,7 +320,7 @@ func TestRangeResumePreservesPrefixOnFailure(t *testing.T) {
 				d.reserveSpace = func(context.Context, string, int64) (DiskReservation, error) { return nil, denied }
 			}
 			body := bytes.NewReader([]byte("def"))
-			n, err := d.save(ctx, cancel, b, body, 3)
+			n, err := d.save(ctx, cancel, b, body, 3, 3)
 			data, readErr := os.ReadFile(tmp)
 			if !errors.Is(err, tc.want) || n != 0 || d.progress.completed.Load() != 0 || body.Len() != 3 || readErr != nil || string(data) != tc.data {
 				t.Fatalf("resume: err=%v n=%d progress=%d remaining=%d prefix=%q read error=%v", err, n, d.progress.completed.Load(), body.Len(), data, readErr)

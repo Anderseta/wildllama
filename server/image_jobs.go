@@ -410,6 +410,9 @@ func (v *imageService) updateDownload(job *imageJob, progress imagegen.DownloadP
 func (v *imageService) recordBundle(bundle imagegen.Bundle) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.configLoadFailed {
+		return errors.New(v.configError)
+	}
 	next := cloneImageConfig(v.config)
 	matched := false
 	for i := range next.Profiles {

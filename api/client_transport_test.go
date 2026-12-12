@@ -191,6 +191,17 @@ func TestClientSuccessfulNoResultDrainsBody(t *testing.T) {
 	}
 }
 
+func TestClientStreamCancelledBeforeEncoding(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// This request would fail encoding if a canceled call reached the encoder.
+	req := &ChatRequest{Options: map[string]any{"bad": func() {}}}
+	err := transportTestClient(200, &transportTestBody{}).Chat(ctx, req, func(ChatResponse) error { return nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected cancellation before encoding, got %v", err)
+	}
+}
+
 func TestClientStreamCancellationAndCallbackFailureClose(t *testing.T) {
 	t.Run("callback", func(t *testing.T) {
 		body := &transportTestBody{reader: strings.NewReader("{}\n{}\n")}
@@ -249,6 +260,34 @@ func BenchmarkClientTransport(b *testing.B) {
 		})
 	}
 	b.Run("discard-8MiB", func(b *testing.B) { benchmarkClientTransport(b, strings.Repeat("x", 8<<20), false) })
+}
+
+func TestOperationStreamInterruptedTail(t *testing.T) {
+	for _, tc := range []struct {
+		tail    string
+		end     error
+		wantErr error
+	}{
+		{`{"done":tr`, io.ErrUnexpectedEOF, io.ErrUnexpectedEOF},
+		{`{"done":true}`, io.ErrUnexpectedEOF, io.ErrUnexpectedEOF},
+		{`{"done":true}`, io.EOF, nil},
+		{`{"done":true}` + "\n", io.ErrUnexpectedEOF, nil},
+	} {
+		data := `{"message":{"content":"ok"}}` + "\n" + tc.tail
+		body := &transportTestBody{reader: &failingReader{data: []byte(data), err: tc.end}}
+		var frames []ChatResponse
+		err := transportTestClient(200, body).Chat(t.Context(), &ChatRequest{}, func(frame ChatResponse) error {
+			frames = append(frames, frame)
+			return nil
+		})
+		wantFrames := 1
+		if tc.wantErr == nil {
+			wantFrames++
+		}
+		if !errors.Is(err, tc.wantErr) || len(frames) != wantFrames || frames[0].Message.Content != "ok" || !body.closed {
+			t.Errorf("tail %q ending in %v: error %v, frames %+v, closed %v", tc.tail, tc.end, err, frames, body.closed)
+		}
+	}
 }
 
 func TestOperationStreamRequiresTerminalFrame(t *testing.T) {

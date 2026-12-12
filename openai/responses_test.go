@@ -3374,6 +3374,26 @@ func TestResponsesStreamConverter_FunctionCallStatus(t *testing.T) {
 	}
 }
 
+func TestResponsesStreamSearchLifecycle(t *testing.T) {
+	c := NewResponsesStreamConverter("resp", "msg", "model", ResponsesRequest{})
+	c.Process(api.ChatResponse{Message: api.Message{Content: "checking"}})
+	call := ResponsesWebSearchCall{ID: "ws", Type: "web_search_call"}
+	index, events := c.StartWebSearchCall(call)
+	if index != 1 || len(events) < 4 || events[len(events)-4].Event != "response.output_item.done" {
+		t.Fatalf("search did not close the preceding text item: index %d events %+v", index, events)
+	}
+	failed := c.ResponseFailed(nil)
+	if len(failed) != 2 || failed[1].Event != "response.failed" {
+		t.Fatalf("unexpected search failure: %+v", failed)
+	}
+	_, late := c.StartWebSearchCall(call)
+	late = append(late, c.FinishWebSearchCall(call, index)...)
+	late = append(late, c.EmitFunctionCallItems([]api.ToolCall{{ID: "extra"}})...)
+	if len(late) != 0 {
+		t.Errorf("received %d events after response.failed", len(late))
+	}
+}
+
 func TestResponsesStreamConverter_WebSearchCall(t *testing.T) {
 	converter := NewResponsesStreamConverter("resp_123", "msg_456", "gpt-oss:20b", ResponsesRequest{})
 	call := ResponsesWebSearchCall{

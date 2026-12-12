@@ -35,6 +35,8 @@ type imageLibraryComponent struct {
 	PipelineIDs  []string `json:"pipeline_ids"`
 	CanDelete    bool     `json:"can_delete"`
 	DeleteReason string   `json:"delete_reason,omitempty"`
+
+	videoReference bool
 }
 
 type imageLibraryPipeline struct {
@@ -92,6 +94,7 @@ func imageProfileComponents(profile imagegen.Profile, visit func(string, string)
 	visit(profile.DiffusionModel, "diffusion_model")
 	visit(profile.TextEncoder, "text_encoder")
 	visit(profile.VAE, "vae")
+	visit(profile.AudioVAE, "audio_vae")
 	visit(profile.VisionEncoder, "vision_encoder")
 	visit(profile.Tokenizer, "tokenizer")
 	for _, lora := range profile.LoRAs {
@@ -142,16 +145,18 @@ func imageLibrarySource(component imagegen.Component) string {
 	return "https://huggingface.co/" + component.Repo + "/blob/" + component.Revision + "/" + strings.Join(parts, "/")
 }
 
-// Caller holds mu, stabilizing configuration and job admission during the small
+// Caller holds mu and videoProfileMu, stabilizing configuration and job admission during the
 // metadata-only scan. No model hashes, tensor payloads, network or GPU are read.
 func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 	config := v.config
 	result := imageLibrary{ModelsDir: config.ModelsDir, Revision: config.Revision,
 		Components: []*imageLibraryComponent{}, Pipelines: []*imageLibraryPipeline{}}
-	if err := v.recoverImageLibraryDeletionLocked(); err != nil {
+	if v.configLoadFailed {
+		result.Truncated = true
+	} else if err := v.recoverImageLibraryDeletionLocked(); err != nil {
 		return result, err
 	}
-	busy := v.closed
+	busy := v.closed || v.configLoadFailed
 	for _, job := range v.jobs {
 		busy = busy || job.executing || !imageTerminal(job.Status)
 	}
@@ -302,6 +307,37 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 	if err != nil {
 		return result, err
 	}
+	// Video packages live inside the same model tree. Their independently
+	// saved profiles can also reuse an image pipeline's encoder. Keep those
+	// references separate from the image profiles removed with a pipeline.
+	protectVideo := func(path, role string) {
+		if path != "" {
+			if component := components[imageLibraryReferenceKey(path)]; component != nil {
+				component.videoReference = true
+				component.Roles = appendImageUnique(component.Roles, role)
+			}
+		}
+	}
+	// MiniMax shares one file across both modes. Wan saves them separately.
+	for _, selection := range []struct{ mode, recipe string }{
+		{"i2v", ""}, {"t2v", ""}, {"i2v", imagegen.MiniMaxVideoPackageID},
+	} {
+		p, err := v.loadVideoRecipe(selection.mode, selection.recipe)
+		if err != nil || p.Recipe != selection.recipe {
+			result.Truncated = true
+			continue
+		}
+		imageProfileComponents(p.runtimeProfile(selection.mode).Profile, protectVideo)
+	}
+	// Resumption uses the job's original profile even after configuration edits.
+	if v.jobHistoryError != nil {
+		result.Truncated = true
+	}
+	for _, job := range v.jobs {
+		if job.Generation != nil && job.resumableStep() > 0 {
+			imageProfileComponents(job.Generation.Profile.Profile, protectVideo)
+		}
+	}
 	for _, component := range result.Components {
 		if len(component.Roles) > 1 {
 			filtered := component.Roles[:0]
@@ -318,6 +354,8 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 			component.DeleteReason = "External files and linked paths are preserved."
 		case busy:
 			component.DeleteReason = "Finish or cancel image jobs before deleting components."
+		case component.videoReference:
+			component.DeleteReason = "Referenced by a video profile or a resumable video job."
 		case len(component.ProfileIDs) > 0 || len(component.PipelineIDs) > 0:
 			component.DeleteReason = "Referenced by a pipeline or profile; remove its references first."
 		case result.Truncated:
@@ -333,10 +371,12 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 func (s *Server) imageLibraryHandler(c *gin.Context) {
 	v := s.imageService()
 	v.libraryMu.Lock()
-	defer v.libraryMu.Unlock()
 	v.mu.Lock()
+	v.videoProfileMu.Lock()
 	library, err := v.imageLibraryLocked()
+	v.videoProfileMu.Unlock()
 	v.mu.Unlock()
+	v.libraryMu.Unlock()
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -344,14 +384,16 @@ func (s *Server) imageLibraryHandler(c *gin.Context) {
 	c.JSON(200, library)
 }
 
+type imageLibraryDeleteRequest struct {
+	Kind            string `json:"kind"`
+	ID              string `json:"id"`
+	DeleteFiles     bool   `json:"delete_files"`
+	Revision        uint64 `json:"revision"`
+	ConfirmProfiles bool   `json:"confirm_profiles"`
+}
+
 func (s *Server) imageLibraryDeleteHandler(c *gin.Context) {
-	var request struct {
-		Kind            string `json:"kind"`
-		ID              string `json:"id"`
-		DeleteFiles     bool   `json:"delete_files"`
-		Revision        uint64 `json:"revision"`
-		ConfirmProfiles bool   `json:"confirm_profiles"`
-	}
+	var request imageLibraryDeleteRequest
 	if !imageBind(c, &request) {
 		return
 	}
@@ -359,19 +401,27 @@ func (s *Server) imageLibraryDeleteHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "select an image library component or pipeline"})
 		return
 	}
-	v := s.imageService()
+	status, response := s.imageService().deleteImageLibraryEntry(request)
+	c.JSON(status, response)
+}
+
+func (v *imageService) deleteImageLibraryEntry(request imageLibraryDeleteRequest) (int, gin.H) {
 	v.libraryMu.Lock()
 	defer v.libraryMu.Unlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	// Keep video edits serialized with the last reference check and file removal.
+	v.videoProfileMu.Lock()
+	defer v.videoProfileMu.Unlock()
+	if v.configLoadFailed {
+		return 409, gin.H{"error": v.configError}
+	}
 	if request.Revision != v.config.Revision {
-		c.JSON(409, gin.H{"error": "image configuration changed; refresh before deleting"})
-		return
+		return 409, gin.H{"error": "image configuration changed; refresh before deleting"}
 	}
 	library, err := v.imageLibraryLocked()
 	if err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
+		return 500, gin.H{"error": err.Error()}
 	}
 	next := cloneImageConfig(v.config)
 	paths := []string{}
@@ -384,12 +434,10 @@ func (s *Server) imageLibraryDeleteHandler(c *gin.Context) {
 			}
 		}
 		if selected == nil {
-			c.JSON(404, gin.H{"error": "image component no longer exists"})
-			return
+			return 404, gin.H{"error": "image component no longer exists"}
 		}
 		if !request.DeleteFiles || !selected.CanDelete {
-			c.JSON(409, gin.H{"error": "only unreferenced managed component files can be deleted", "reason": selected.DeleteReason})
-			return
+			return 409, gin.H{"error": "only unreferenced managed component files can be deleted", "reason": selected.DeleteReason}
 		}
 		paths = append(paths, selected.Path)
 		deletedFiles = 1
@@ -405,16 +453,13 @@ func (s *Server) imageLibraryDeleteHandler(c *gin.Context) {
 			}
 		}
 		if selected == nil {
-			c.JSON(404, gin.H{"error": "image pipeline no longer exists"})
-			return
+			return 404, gin.H{"error": "image pipeline no longer exists"}
 		}
 		if !selected.CanRemove || library.Truncated && request.DeleteFiles {
-			c.JSON(409, gin.H{"error": "finish image jobs and refresh the complete library before removing a pipeline"})
-			return
+			return 409, gin.H{"error": "finish image jobs and refresh the complete library before removing a pipeline"}
 		}
 		if len(selected.ProfileIDs) > 0 && !request.ConfirmProfiles {
-			c.JSON(409, gin.H{"error": "confirm removal of this pipeline's image profiles", "profile_ids": selected.ProfileIDs})
-			return
+			return 409, gin.H{"error": "confirm removal of this pipeline's image profiles", "profile_ids": selected.ProfileIDs}
 		}
 		keptProfiles := make([]imageProfile, 0, len(next.Profiles))
 		removedProfiles := map[string]bool{}
@@ -437,7 +482,7 @@ func (s *Server) imageLibraryDeleteHandler(c *gin.Context) {
 			paths = append(paths, filepath.Join(selected.directory, "local-copy-verification.json"))
 		}
 		for _, component := range library.Components {
-			belongs, shared := false, false
+			belongs, shared := false, component.videoReference
 			for _, pipeline := range component.PipelineIDs {
 				belongs = belongs || pipeline == selected.ID
 				shared = shared || pipeline != selected.ID
@@ -458,19 +503,16 @@ func (s *Server) imageLibraryDeleteHandler(c *gin.Context) {
 	}
 	next.Revision++
 	if err := validateImageConfig(next); err != nil {
-		c.JSON(400, gin.H{"error": err.Error()})
-		return
+		return 400, gin.H{"error": err.Error()}
 	}
 	if err := v.removeImageLibraryPathsLocked(paths, next); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
+		return 500, gin.H{"error": err.Error()}
 	}
 	updated, err := v.imageLibraryLocked()
 	if err != nil {
-		c.JSON(200, gin.H{"removed": true, "deleted_files": deletedFiles, "retained_files": retainedFiles, "config": next, "refresh_error": err.Error()})
-		return
+		return 200, gin.H{"removed": true, "deleted_files": deletedFiles, "retained_files": retainedFiles, "config": next, "refresh_error": err.Error()}
 	}
-	c.JSON(200, gin.H{"removed": true, "deleted_files": deletedFiles, "retained_files": retainedFiles, "config": next, "library": updated})
+	return 200, gin.H{"removed": true, "deleted_files": deletedFiles, "retained_files": retainedFiles, "config": next, "library": updated}
 }
 
 type imageLibraryMovedFile struct {

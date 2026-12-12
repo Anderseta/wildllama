@@ -101,6 +101,9 @@ func getAuthorizationToken(ctx context.Context, challenge string) (string, error
 }
 
 func (c *Client) request(ctx context.Context, method, path string, reqData any, accept string) (*http.Response, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	var reqBody io.Reader
 	var data []byte
 	var err error
@@ -285,6 +288,11 @@ func readStreamFrames(body io.Reader, length int64, visit func([]byte) error) er
 			reader = bufio.NewReaderSize(io.MultiReader(bytes.NewReader(frame), reader), size)
 			continue
 		}
+		// Only a clean EOF can delimit an unterminated final record. On a
+		// transport error the tail may be partial, even if it parses as JSON.
+		if err != nil && err != io.EOF {
+			return err
+		}
 		if len(frame) > 0 {
 			frame = bytes.TrimSuffix(frame, []byte{'\n'})
 			frame = bytes.TrimSuffix(frame, []byte{'\r'})
@@ -294,9 +302,6 @@ func readStreamFrames(body io.Reader, length int64, visit func([]byte) error) er
 		}
 		if err == io.EOF {
 			return nil
-		}
-		if err != nil {
-			return err
 		}
 	}
 }

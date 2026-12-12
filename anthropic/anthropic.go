@@ -462,7 +462,31 @@ func appendConvertedMessage(messages []api.Message, msg MessageParam) ([]api.Mes
 	thinkingParts := make([]string, 0, 2)
 	var images []api.ImageData
 	var toolCalls []api.ToolCall
-	var toolResults []api.Message
+	var userResults []api.Message
+	flushMessage := func() {
+		if len(textParts) == 0 && len(images) == 0 && len(toolCalls) == 0 && len(thinkingParts) == 0 {
+			return
+		}
+		messages = append(messages, api.Message{
+			Role:      role,
+			Content:   strings.Join(textParts, ""),
+			Images:    images,
+			ToolCalls: toolCalls,
+			Thinking:  strings.Join(thinkingParts, ""),
+		})
+		textParts, thinkingParts = textParts[:0], thinkingParts[:0]
+		images, toolCalls = nil, nil
+	}
+	appendResult := func(result api.Message) {
+		if role == "user" {
+			// Client tool results precede any new user text.
+			userResults = append(userResults, result)
+			return
+		}
+		// An assistant turn can interleave searches, results and a final answer.
+		flushMessage()
+		messages = append(messages, result)
+	}
 	textBlocks := 0
 	imageBlocks := 0
 	toolUseBlocks := 0
@@ -520,7 +544,7 @@ func appendConvertedMessage(messages []api.Message, msg MessageParam) ([]api.Mes
 				return nil, err
 			}
 
-			toolResults = append(toolResults, api.Message{
+			appendResult(api.Message{
 				Role:       "tool",
 				Content:    resultContent,
 				Images:     resultImages,
@@ -545,7 +569,7 @@ func appendConvertedMessage(messages []api.Message, msg MessageParam) ([]api.Mes
 
 		case "web_search_tool_result":
 			webSearchToolResultBlocks++
-			toolResults = append(toolResults, api.Message{
+			appendResult(api.Message{
 				Role:       "tool",
 				Content:    formatWebSearchToolResultContent(block.Content),
 				ToolCallID: block.ToolUseID,
@@ -555,25 +579,8 @@ func appendConvertedMessage(messages []api.Message, msg MessageParam) ([]api.Mes
 		}
 	}
 
-	if role == "user" && len(toolResults) > 0 {
-		messages = append(messages, toolResults...)
-	}
-
-	if len(textParts) > 0 || len(images) > 0 || len(toolCalls) > 0 || len(thinkingParts) > 0 {
-		m := api.Message{
-			Role:      role,
-			Content:   strings.Join(textParts, ""),
-			Images:    images,
-			ToolCalls: toolCalls,
-			Thinking:  strings.Join(thinkingParts, ""),
-		}
-		messages = append(messages, m)
-	}
-
-	// Add tool results as separate messages.
-	if role != "user" {
-		messages = append(messages, toolResults...)
-	}
+	messages = append(messages, userResults...)
+	flushMessage()
 	if logutil.TraceEnabled(context.Background()) {
 		logutil.Trace("anthropic: converted block message",
 			"role", role,
@@ -694,9 +701,16 @@ func convertTool(t Tool) (api.Tool, bool, error) {
 	}, false, nil
 }
 
+func toolUseID(id string) string {
+	if id == "" {
+		return generateID("toolu")
+	}
+	return id
+}
+
 // ToMessagesResponse converts an Ollama api.ChatResponse to an Anthropic MessagesResponse
 func ToMessagesResponse(id string, r api.ChatResponse) MessagesResponse {
-	var content []ContentBlock
+	content := []ContentBlock{}
 
 	if r.Message.Thinking != "" {
 		content = append(content, ContentBlock{
@@ -713,11 +727,16 @@ func ToMessagesResponse(id string, r api.ChatResponse) MessagesResponse {
 	}
 
 	for _, tc := range r.Message.ToolCalls {
+		input := tc.Function.Arguments
+		if input.Len() == 0 {
+			// The tool_use input is required even for functions with no arguments.
+			input = api.NewToolCallFunctionArguments()
+		}
 		content = append(content, ContentBlock{
 			Type:  "tool_use",
-			ID:    tc.ID,
+			ID:    toolUseID(tc.ID),
 			Name:  tc.Function.Name,
-			Input: tc.Function.Arguments,
+			Input: input,
 		})
 	}
 
@@ -766,6 +785,7 @@ type StreamConverter struct {
 	estimatedInputTokens int    // Estimated tokens from request (used when actual metrics are 0)
 	openBlock            string // "text", "thinking", or empty; tool blocks are emitted atomically
 	toolCallsSent        map[string]bool
+	terminated           bool
 }
 
 func NewStreamConverter(id, model string, estimatedInputTokens int) *StreamConverter {
@@ -798,6 +818,9 @@ func (c *StreamConverter) closeBlock(events []StreamEvent) []StreamEvent {
 
 // Process converts an Ollama ChatResponse to Anthropic streaming events
 func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
+	if c.terminated {
+		return nil
+	}
 	var events []StreamEvent
 
 	if c.firstWrite {
@@ -891,7 +914,8 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 	}
 
 	for _, tc := range r.Message.ToolCalls {
-		if c.toolCallsSent[tc.ID] {
+		id := toolUseID(tc.ID)
+		if c.toolCallsSent[id] {
 			continue
 		}
 
@@ -908,7 +932,7 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 				Index: c.contentIndex,
 				ContentBlock: ContentBlock{
 					Type:  "tool_use",
-					ID:    tc.ID,
+					ID:    id,
 					Name:  tc.Function.Name,
 					Input: api.NewToolCallFunctionArguments(),
 				},
@@ -938,11 +962,12 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 		if c.toolCallsSent == nil {
 			c.toolCallsSent = make(map[string]bool)
 		}
-		c.toolCallsSent[tc.ID] = true
+		c.toolCallsSent[id] = true
 		c.contentIndex++
 	}
 
 	if r.Done {
+		c.terminated = true
 		events = c.closeBlock(events)
 
 		usage := UsageFromMetrics(r.Metrics)

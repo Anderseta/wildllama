@@ -609,6 +609,16 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 					Digest: opts.digest, Total: fi.Size(), Completed: fi.Size()})
 			}
 			return !pending, nil
+		default:
+			// A stale manifest can advertise a different length for a valid
+			// shared blob. Only replace it if its contents actually mismatch.
+			err := verifyBlobContext(ctx, opts.digest)
+			if err == nil {
+				return false, fmt.Errorf("manifest size %d conflicts with verified blob size %d for %s", opts.size, fi.Size(), opts.digest)
+			}
+			if !errors.Is(err, errDigestMismatch) && !errors.Is(err, os.ErrNotExist) {
+				return false, err
+			}
 		}
 		shared, cancel := context.WithCancel(context.Background())
 		candidate := &blobDownload{Name: fp, Digest: opts.digest, Total: opts.size, context: shared,
@@ -648,6 +658,13 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 			}()
 		}
 		defer download.release()
-		return false, download.Wait(ctx, opts.fn)
+		if err := download.Wait(ctx, opts.fn); err != nil {
+			return false, err
+		}
+		// Consumers of a shared transfer may have different manifests.
+		if opts.size > 0 && opts.size != download.Total {
+			return false, fmt.Errorf("manifest size %d conflicts with download size %d for %s", opts.size, download.Total, opts.digest)
+		}
+		return false, nil
 	}
 }
