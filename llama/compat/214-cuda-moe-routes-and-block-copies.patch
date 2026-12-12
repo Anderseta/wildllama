@@ -1,0 +1,460 @@
+diff --git a/ggml/src/ggml-cuda/cpy.cu b/ggml/src/ggml-cuda/cpy.cu
+index f1f1bf2..d7fdcf4 100644
+--- a/ggml/src/ggml-cuda/cpy.cu
++++ b/ggml/src/ggml-cuda/cpy.cu
+@@ -403,7 +403,8 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
+         if (src0->nb[d] != block_nb || src1->nb[d] != block_nb) {
+             break;
+         }
+-        block_nb *= src0->ne[d];
++        // ne[0] counts logical elements, but nb[0] is the size of one storage block.
++        block_nb = d == 0 ? ggml_row_size(src0->type, src0->ne[0]) : block_nb * src0->ne[d];
+     }
+ 
+     // d == 0: nothing contiguous; d == GGML_MAX_DIMS: fully contiguous (handled by memcpy)
+@@ -477,6 +478,14 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
+     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
+         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
+                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
++    } else if (ggml_blck_size(src0->type) > 1 && ggml_cuda_can_copy_blocks(src0, src1)) {
++        // Non-uniform pitches or reshaped rows. Flatten in packed bytes, preserving
++        // each block's scale and payload and never touching inter-row padding.
++        const int64_t row0 = ggml_row_size(src0->type, ne00);
++        const int64_t row1 = ggml_row_size(src1->type, ne10);
++        ggml_cpy_scalar_cuda<uint8_t, uint8_t>(
++            src0_ddc, src1_ddc, row0 * (ne / ne00), row0, ne01, ne02, 1, nb01, nb02, nb03,
++            row1, ne11, ne12, 1, nb11, nb12, nb13, main_stream);
+     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {
+         ggml_cpy_scalar_cuda<uint8_t, uint8_t>
+             (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+diff --git a/ggml/src/ggml-cuda/cpy.cuh b/ggml/src/ggml-cuda/cpy.cuh
+index a7a87d8..68d9124 100644
+--- a/ggml/src/ggml-cuda/cpy.cuh
++++ b/ggml/src/ggml-cuda/cpy.cuh
+@@ -1,3 +1,5 @@
++#pragma once
++
+ #include "common.cuh"
+ 
+ #define CUDA_CPY_BLOCK_SIZE 64
+@@ -5,3 +7,13 @@
+ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1);
+ 
+ void ggml_cuda_dup(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// Same-format copies can move whole packed rows without dequantizing weights.
++static inline bool ggml_cuda_can_copy_blocks(const ggml_tensor * src, const ggml_tensor * dst) {
++    if (src->type != dst->type) { return false; }
++    const int64_t block = ggml_blck_size(src->type);
++    return block > 1 && src->ne[0] > 0 && dst->ne[0] > 0 &&
++           src->ne[0] % block == 0 && dst->ne[0] % block == 0 &&
++           ggml_is_contiguous_rows(src) && ggml_is_contiguous_rows(dst) &&
++           ggml_nelements(src) == ggml_nelements(dst);
++}
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b4fd590..fa8897e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3042,16 +3042,17 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
+ 
+     const int64_t n_expert_used = ids->ne[0];
++    GGML_ASSERT(n_expert_used > 0 && ne12 > 0 && ne11 > 0 && ne12 <= INT32_MAX / n_expert_used);
+     const int64_t ne_get_rows = ne12 * n_expert_used;
++    // A view of a larger activation bank can have unused rows between tokens.
++    const size_t token_stride = nb12 / nb11;
++    GGML_ASSERT(ne11 <= INT32_MAX && (ne12 == 1 ||
++                token_stride <= (INT32_MAX - (ne11 - 1)) / (ne12 - 1)));
+ 
+-    std::vector<int32_t> ids_to_sorted_host;
+-    ids_to_sorted_host.reserve(2*ne_get_rows);
+-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows);
+-
++    std::vector<int32_t> permutation(2*ne_get_rows);
++    std::vector<int32_t> starts(ne02 + 1);
+     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
+ 
+-    std::vector<int32_t> tokens_per_expert(ne02);
+-
+     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
+     ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
+ 
+@@ -3059,25 +3060,31 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+ 
+-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
+-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
+-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+-                assert(expert_to_use >= 0 && expert_to_use < ne02);
+-                if (expert_to_use == i02) {
+-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
+-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
+-                    tokens_per_expert[i02]++;
+-                    break;
+-                }
+-            }
++    // Stable counting sort in two passes over the routes. A token may select
++    // the same expert more than once, with different input channels.
++    const auto expert_at = [&](int64_t token, int64_t lane) {
++        int32_t expert;
++        std::memcpy(&expert, ids_host.data() + token*ids->nb[1] + lane*ids->nb[0], sizeof(expert));
++        return expert;
++    };
++    for (int64_t token = 0; token < ne12; ++token) {
++        for (int64_t lane = 0; lane < n_expert_used; ++lane) {
++            const int32_t expert = expert_at(token, lane);
++            GGML_ASSERT(expert >= 0 && expert < ne02);
++            ++starts[expert];
++        }
++    }
++    for (int64_t i = 1; i <= ne02; ++i) { starts[i] += starts[i-1]; }
++    // Fill backwards so the exclusive ends become starts without a second array.
++    for (int64_t token = ne12; token-- > 0;) {
++        for (int64_t lane = n_expert_used; lane-- > 0;) {
++            const int32_t row = --starts[expert_at(token, lane)];
++            permutation[row] = int32_t(token * token_stride + lane % ne11);
++            permutation[ne_get_rows + token*n_expert_used + lane] = row;
+         }
+     }
+-    GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+-
+-    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
+ 
+-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
++    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, permutation.data(), permutation.size()*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+ 
+     const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
+@@ -3092,7 +3099,8 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     char * src1_data_cur = (char *) src1_sorted.ptr;
+     char *  dst_data_cur = (char *)  dst_sorted.ptr;
+     for (int64_t i02 = 0; i02 < ne02; ++i02) {
+-        if (tokens_per_expert[i02] == 0) {
++        const int32_t count = starts[i02 + 1] - starts[i02];
++        if (!count) {
+             continue;
+         }
+ 
+@@ -3108,7 +3116,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         src1_slice.buffer = src1->buffer;
+         src1_slice.type   = type_src1_sorted;
+         src1_slice.ne[0]  = ne10;
+-        src1_slice.ne[1]  = tokens_per_expert[i02];
++        src1_slice.ne[1]  = count;
+         src1_slice.ne[2]  = 1;
+         src1_slice.ne[3]  = 1;
+         src1_slice.nb[0]  = ts_src1_sorted;
+@@ -3123,7 +3131,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         dst_slice.buffer = dst->buffer;
+         dst_slice.type   = type_dst_sorted;
+         dst_slice.ne[0]  = ne0;
+-        dst_slice.ne[1]  = tokens_per_expert[i02];
++        dst_slice.ne[1]  = count;
+         dst_slice.ne[2]  = 1;
+         dst_slice.ne[3]  = 1;
+         dst_slice.nb[0]  = ts_dst_sorted;
+@@ -7761,13 +7769,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 if (src0_type == GGML_TYPE_I32 && src1_type == GGML_TYPE_I32) {
+                     return true;
+                 }
+-                if (src0_type == src1_type && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) {
+-                    return true;
+-                }
+-                return false;
++                return src0_type == src1_type &&
++                    ((ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) ||
++                     ggml_cuda_can_copy_blocks(op->src[0], op->src[1]));
+             }
+         case GGML_OP_DUP:
+-                return true;
++        case GGML_OP_CONT:
++            return ggml_blck_size(op->type) == 1 || ggml_cuda_can_copy_blocks(op->src[0], op);
+         case GGML_OP_ARGMAX:
+         case GGML_OP_COUNT_EQUAL:
+             return true;
+@@ -7922,8 +7930,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 w->nb[0] == sizeof(float) &&
+                 (kernel == 3 || kernel == 4 || kernel == 5 || kernel == 7 || kernel == 9 || kernel == 15);
+         }
+-        case GGML_OP_CONT:
+-            return true;
+         case GGML_OP_ATTN_MASK:
+             if (ggml_attn_mask_is_compact(op)) { return ggml_attn_mask_compact_valid(op); }
+             return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+diff --git a/ggml/src/ggml-cuda/mmf.cu b/ggml/src/ggml-cuda/mmf.cu
+index 646a589..f2cd424 100644
+--- a/ggml/src/ggml-cuda/mmf.cu
++++ b/ggml/src/ggml-cuda/mmf.cu
+@@ -69,7 +69,8 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
+         nchannels_y      = ids->ne[0];
+     }
+ 
+-    if (ids && ncols_dst > 16) {
++    const bool repeated_slots_possible = ids && !ggml_cuda_mmid_unique(ids);
++    if (ids && (ncols_dst > 16 || repeated_slots_possible)) {
+         const int64_t n_expert_used = ids->ne[0];
+         const int64_t n_experts     = ne02;
+         const int64_t n_tokens      = ne12;
+@@ -93,6 +94,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
+         ids_info.expert_bounds_dev = expert_bounds_dev.get();
+         ids_info.n_experts         = static_cast<int>(n_experts);
+         ids_info.sis1              = sis1;
++        ids_info.max_columns       = repeated_slots_possible ? ne_get_rows : n_tokens;
+         ids_info_ptr = &ids_info;
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/mmf.cuh b/ggml/src/ggml-cuda/mmf.cuh
+index 429c887..f4a54ac 100644
+--- a/ggml/src/ggml-cuda/mmf.cuh
++++ b/ggml/src/ggml-cuda/mmf.cuh
+@@ -39,6 +39,7 @@ struct mmf_ids_data {
+     const int32_t * expert_bounds_dev = nullptr;
+     int n_experts = 0;
+     int sis1 = 0;
++    int64_t max_columns = 0;
+ };
+ 
+ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+@@ -600,10 +601,10 @@ static inline void mul_mat_f_switch_ids(
+         const mmf_ids_data * ids_data) {
+     const bool has_ids_data = ids_data && ids_data->ids_src_compact;
+ 
+-    // Use the compact-ids kernel only for larger tiles; for small ncols_dst (< 16)
+-    // we prefer the normal mul_mat_f path with has_ids=true.
+-    if (has_ids_data && ncols_dst > 16) {
+-        const int max_tiles = (int) ((ncols_dst + cols_per_block - 1) / cols_per_block);
++    // Compact IDs also handle multiple slots for one expert in the same token.
++    // Keep the real token count for address checks inside the kernel.
++    if (has_ids_data) {
++        const int max_tiles = int((ids_data->max_columns + cols_per_block - 1) / cols_per_block);
+         if (max_tiles == 0) {
+             return;
+         }
+@@ -759,7 +760,7 @@ static void mul_mat_f_switch_cols_per_block(
+         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
+         cudaStream_t stream, const mmf_ids_data * ids_data) {
+ 
+-    const int ncols_case = (ids && ncols_dst > 16) ? 16 : ncols_dst;
++    const int ncols_case = ids_data ? 16 : ncols_dst;
+ 
+     GGML_ASSERT(ids || ncols_dst <= 16);
+ 
+diff --git a/ggml/src/ggml-cuda/mmid-warp.cuh b/ggml/src/ggml-cuda/mmid-warp.cuh
+new file mode 100644
+index 0000000..26a809d
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmid-warp.cuh
+@@ -0,0 +1,112 @@
++#pragma once
++
++// Compact all occurrences in token/slot order, including repeated routes.
++// Warps own ordered spans of the same expert. Bounded shared storage keeps long prompts from
++// requiring one word per token or an opt-in shared-memory configuration.
++template<int Top>
++static __device__ __forceinline__ void mm_ids_emit(int * src, int * dst, int position, int slot,
++        int used, int channels, int token_stride, bool inverse) {
++    dst[position] = slot;
++    if (inverse) {
++        src[slot] = position;
++    } else {
++        const int token = slot / (Top ? Top : used);
++        const int lane = slot - token * (Top ? Top : used);
++        const int channel = channels == 1 ? 0 : (channels == used ? lane : lane % channels);
++        src[position] = token * token_stride + channel;
++    }
++}
++
++template<int Top, int Warps = 1>
++__launch_bounds__(32 * Warps)
++static __global__ void mm_ids_warp(
++        const int * __restrict__ ids, int * __restrict__ src, int * __restrict__ dst, int * __restrict__ bounds,
++        int total, int used_var, int channels, int id_stride, int token_stride, bool inverse, int capacity) {
++    extern __shared__ int scratch[];
++    const int warp = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++    int * slots = scratch + warp*capacity;
++    const unsigned groups = ((unsigned(total) + 31) / 32 + Warps-1) / Warps;
++    const unsigned start = warp * groups * 32;
++    const unsigned end = min(unsigned(total), start + groups*32);
++    constexpr unsigned all = 0xffffffffu;
++    const unsigned lower = (1u << lane) - 1;
++    const int used = Top ? Top : used_var;
++    const int expert = blockIdx.x;
++    int before = 0, count = 0;
++    for (unsigned index = start + lane; index < ((end + 31) & ~31u); index += 32) {
++        int id = INT_MAX;
++        if (index < end) {
++            const size_t offset = id_stride == used ? index :
++                    size_t(index / used) * id_stride + index % used;
++            id = ids[offset];
++        }
++        before += id < expert;
++        const unsigned mask = __ballot_sync(all, id == expert);
++        if (id == expert) {
++            const int pos = count + __popc(mask & lower);
++            if (pos < capacity) { slots[pos] = index; }
++        }
++        count += __popc(mask);
++    }
++#if __CUDA_ARCH__ >= 800
++    before = __reduce_add_sync(all, before);
++#else
++#pragma unroll
++    for (int d = 16; d; d >>= 1) { before += __shfl_xor_sync(all, before, d); }
++#endif
++    if constexpr (Warps > 1) {
++        __shared__ int counts[Warps], prior[Warps];
++        if (lane == 0) { counts[warp] = count; prior[warp] = before; }
++        __syncthreads();
++        before = 0;
++#pragma unroll
++        for (int w = 0; w < Warps; ++w) {
++            before += prior[w] + (w < warp ? counts[w] : 0);
++        }
++    } else {
++        __syncwarp();
++    }
++    for (int i = lane; i < min(count, capacity); i += 32) {
++        mm_ids_emit<Top>(src, dst, before+i, slots[i], used, channels, token_stride, inverse);
++    }
++    if (lane == 0) {
++        if (warp == 0) { bounds[expert] = before; }
++        if (warp == Warps - 1 && blockIdx.x + 1 == gridDim.x) { bounds[gridDim.x] = before + count; }
++    }
++    // Only overfull experts revisit the suffix. Never drop a repeated slot
++    // or allow a long batch to overflow the local scratch array.
++    if (count > capacity) {
++        const unsigned first = slots[capacity - 1] + 1;
++        int written = capacity;
++        for (unsigned base = first; base < end; base += 32) {
++            const unsigned index = base + lane;
++            const bool match = index < end &&
++                ids[size_t(index / used) * id_stride + index % used] == expert;
++            const unsigned mask = __ballot_sync(all, match);
++            if (match) {
++                mm_ids_emit<Top>(src, dst, before + written + __popc(mask & lower), index,
++                                 used, channels, token_stride, inverse);
++            }
++            written += __popc(mask);
++        }
++    }
++}
++
++// Use fewer warps for small batches: each block serves exactly one expert.
++template<int Top, int Warps>
++static void mm_ids_launch(int experts, int tokens, int used, int channels, int id_stride, int token_stride,
++        bool inverse, const int * ids, int * src, int * dst, int * bounds, cudaStream_t stream) {
++    const int capacity = std::min(1024 / Warps, 1 + (tokens - 1) / Warps);
++    mm_ids_warp<Top, Warps><<<experts, 32*Warps, Warps*capacity*sizeof(int), stream>>>(
++            ids, src, dst, bounds, tokens*used, used, channels, id_stride, token_stride, inverse, capacity);
++}
++
++template<int Top>
++static void mm_ids_dispatch(int experts, int tokens, int used, int channels, int id_stride, int token_stride,
++        bool inverse, const int * ids, int * src, int * dst, int * bounds, cudaStream_t stream) {
++    const int total = tokens * used;
++    const auto launch = total < 128 ? mm_ids_launch<Top, 1> :
++                        total < 2048 ? mm_ids_launch<Top, 4> : mm_ids_launch<Top, 8>;
++    launch(experts, tokens, used, channels, id_stride, token_stride, inverse, ids, src, dst, bounds, stream);
++}
+diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
+index 12ae14c..3eedefc 100644
+--- a/ggml/src/ggml-cuda/mmid.cu
++++ b/ggml/src/ggml-cuda/mmid.cu
+@@ -1,6 +1,9 @@
+ #include "common.cuh"
+ #include "mmid.cuh"
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "mmid-warp.cuh"
++#else
+ // To reduce shared memory use, store "it" and "iex_used" with 22/10 bits each.
+ struct mm_ids_helper_store {
+     uint32_t data;
+@@ -127,10 +130,19 @@ static __global__ void mm_ids_helper(
+     expert_bounds[gridDim.x] = nex_prev + it_compact;
+ }
+ 
++#endif
++
+ template <int n_expert_used_template>
+ static void launch_mm_ids_helper(
+         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+         const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    GGML_ASSERT(n_tokens > 0 && n_expert_used_var > 0 && n_tokens <= INT_MAX/n_expert_used_var);
++    GGML_ASSERT(nchannels_y > 0 && si1 >= 0 && sis1 >= 0);
++    GGML_ASSERT(write_inverse || n_tokens == 1 || sis1 <= (INT_MAX - (nchannels_y - 1))/(n_tokens - 1));
++    mm_ids_dispatch<n_expert_used_template>(n_experts, n_tokens, n_expert_used_var, nchannels_y, si1, sis1,
++            write_inverse, ids, ids_src1, ids_dst, expert_bounds, stream);
++#else
+     GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
+     GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
+ 
+@@ -145,6 +157,7 @@ static void launch_mm_ids_helper(
+     GGML_ASSERT(nbytes_shared <= smpbo);
+     mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
+         (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
++#endif
+ }
+ 
+ void ggml_cuda_launch_mm_ids_helper(
+diff --git a/ggml/src/ggml-cuda/mmid.cuh b/ggml/src/ggml-cuda/mmid.cuh
+index 74c2db4..3a960fe 100644
+--- a/ggml/src/ggml-cuda/mmid.cuh
++++ b/ggml/src/ggml-cuda/mmid.cuh
+@@ -3,3 +3,39 @@
+ void ggml_cuda_launch_mm_ids_helper(
+         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
+         int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse, cudaStream_t stream);
++
++#include "ggml-moe-cache-route.h"
++
++// An argsort/top-k row is a permutation (or a prefix of one). Only these
++// producers guarantee at most one column per token for any given expert.
++// Arbitrary ID tensors and many-to-one remaps can send every slot to it.
++static inline bool ggml_cuda_mmid_permutation(const ggml_tensor * ids) {
++    if (ids->op == GGML_OP_CONT && ids->src[0] && ggml_are_same_shape(ids, ids->src[0])) {
++        ids = ids->src[0];
++    }
++    if (ids->op == GGML_OP_VIEW) {
++        const ggml_tensor * base = ids->view_src;
++        if (!base || ids->nb[0] != sizeof(int32_t) || ids->nb[1] != base->nb[1] ||
++            !base->nb[1] || ids->view_offs % base->nb[1] || ids->ne[0] > base->ne[0]) {
++            return false;
++        }
++        ids = base;
++    }
++    return ids->op == GGML_OP_ARGSORT || ids->op == GGML_OP_TOP_K;
++}
++
++static inline bool ggml_cuda_mmid_unique(const ggml_tensor * ids) {
++#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
++    GGML_UNUSED(ids);
++    return true; // keep the legacy non-CUDA launch geometry
++#else
++    if (ids->ne[0] == 1 || ggml_cuda_mmid_permutation(ids)) { return true; }
++    // The cache assigns distinct slots to distinct selected experts. Check
++    // the selection before flattening; a generic GET_ROWS has no such promise.
++    const ggml_tensor * lookup = ids->op == GGML_OP_RESHAPE ? ids->src[0] : nullptr;
++    if (!lookup || !ggml_moe_cache_route::is_normal_lookup(lookup)) { return false; }
++    const ggml_tensor * flat = lookup->src[1];
++    const ggml_tensor * original = flat && flat->op == GGML_OP_RESHAPE ? flat->src[0] : nullptr;
++    return original && ggml_are_same_shape(ids, original) && ggml_cuda_mmid_permutation(original);
++#endif
++}
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index db67412..869fea6 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -359,7 +359,7 @@ static bool ggml_cuda_mul_mat_q_impl(
+         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
+         ne02, ne02, s02, s12, s2,
+         ne03, ne13, s03, s13, s3,
+-        ne12, J_best};
++        ggml_cuda_mmid_unique(ids) ? ne12 : ne_get_rows, J_best};
+ 
+     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+     return true;
