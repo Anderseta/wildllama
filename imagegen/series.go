@@ -89,12 +89,51 @@ func seriesRasterBudget(p Profile) int64 {
 // Streamed groups hold one active decoder and PNG writer. Only the final
 // latents accumulate. Limit the time until the first gallery image as well.
 func qwenStreamGroupSize(p Profile, r Request, legacy int) int {
-	if p.ModelID != OmniFP8RecipeID || len(r.ReferenceImages) != 0 || r.Inpaint != nil {
+	if p.ModelID != OmniFP8RecipeID || r.Inpaint != nil {
 		return legacy
+	}
+	if len(r.ReferenceImages) != 0 {
+		return omniReferenceGroupSize(p, r)
 	}
 	pixels := int64(p.Width) * int64(p.Height)
 	room := seriesRasterBudget(p) - 48*pixels
 	return max(legacy, int(min(12, room/(2*pixels))))
+}
+
+// Omni's Wan VAE encodes references without sampling, and the runner resets
+// both RNGs before each trajectory. Share that work only for the Turbo edit
+// path. Keep the wire group at one so runners without Qwen support stay safe.
+func omniReferenceGroupSize(p Profile, r Request) int {
+	if len(r.ReferenceImages) > 2 || r.CPUOnly || !p.StageComponents || !p.OffloadToCPU ||
+		p.EncoderOnCPU || p.VAEOnCPU || p.VAETiling {
+		return 1
+	}
+	turbo := false
+	for _, adapter := range p.LoRAs {
+		if adapter.Scale == 0 {
+			continue
+		}
+		if turbo || adapter.Preset != omniTurboPreset || adapter.Scale != 1 {
+			return 1
+		}
+		turbo = true
+	}
+	if !turbo {
+		return 1
+	}
+	// Keep a conservative raster budget even with a streaming writer and
+	// bound how long users wait for the first edit.
+	limit := 2
+	switch strings.TrimSpace(os.Getenv("WILDIMAGE_QWEN_REFERENCE_GROUP")) {
+	case "", "2":
+	case "3":
+		limit = 3
+	default:
+		return 1
+	}
+	pixels := int64(p.Width) * int64(p.Height)
+	room := seriesRasterBudget(p) - 48*pixels
+	return max(1, min(limit, seriesGroupSize(p, Request{}), int(room/(2*pixels))))
 }
 
 type imageSeriesRun struct {

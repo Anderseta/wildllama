@@ -1,0 +1,97 @@
+diff --git a/src/core/runner_cache.h b/src/core/runner_cache.h
+--- a/src/core/runner_cache.h
++++ b/src/core/runner_cache.h
+@@ -44,6 +44,8 @@
+         void stage(const std::string& name, ggml_tensor* tensor);
+         const std::map<std::string, ggml_tensor*>& outputs() const { return outputs_; }
+         size_t pending_bytes(ggml_cgraph* graph) const;
++        std::unordered_set<const ggml_tensor*> direct_prefix_outputs(ggml_cgraph* graph) const;
++        bool bind_prefix_outputs(const std::unordered_set<const ggml_tensor*>& direct);
+         size_t resident_bytes(ggml_backend_dev_t device) const;
+         bool empty() const { return committed_.empty(); }
+         ggml_status capture(ggml_cgraph* graph);
+diff --git a/src/core/runner_cache.cpp b/src/core/runner_cache.cpp
+--- a/src/core/runner_cache.cpp
++++ b/src/core/runner_cache.cpp
+@@ -102,6 +102,45 @@
+             ggml_set_output(tensor);
+             outputs_[name] = tensor;
+         }
++    }
++
++    // Monolithic Qwen attention already emits contiguous F16 casts for each
++    // K/V prefix. Give those nodes their final storage instead of reserving a
++    // second copy of every layer in the scheduler workspace.
++    std::unordered_set<const ggml_tensor*> RunnerCache::direct_prefix_outputs(ggml_cgraph* graph) const {
++        if (outputs_.empty() || !pending_.empty() || !sd_backend_is(backend_, "CUDA")) return {};
++        const auto tensors = cache_graph_tensors(graph);
++        std::unordered_set<const ggml_tensor*> direct;
++        for (const auto& output : outputs_) {
++            auto* t = output.second;
++            if (output.first.rfind("qwen_image_2_1.prefix.", 0) != 0 || !tensors.count(t) ||
++                t->type != GGML_TYPE_F16 || t->op != GGML_OP_CPY || t->src[1] != t ||
++                t->data || t->buffer || !GraphCutTensorCache::can_bind_output(backend_, t) ||
++                !direct.insert(t).second) return {};
++        }
++        return direct;
++    }
++
++    bool RunnerCache::bind_prefix_outputs(const std::unordered_set<const ggml_tensor*>& direct) {
++        if (direct.empty()) return true;
++        // Allocate after admission. Keep the graph untouched on a partial
++        // allocation failure and publish only through graph_end(true).
++        CachedTensors next;
++        for (const auto& output : outputs_) {
++            if (!direct.count(output.second)) return false;
++            auto entry = CachedTensor::allocate(backend_, output.first, output.second);
++            if (!entry) return false;
++            next.emplace(output.first, std::move(entry));
++        }
++        pending_.swap(next);
++        for (const auto& output : outputs_) {
++            auto* target = pending_.at(output.first)->tensor;
++            output.second->data = target->data;
++            output.second->buffer = target->buffer;
++            output.second->extra = target->extra;
++        }
++        LOG_DEBUG("Qwen Image 2.1: %zu prefix tensors bound directly", direct.size());
++        return true;
+     }
+ 
+     size_t RunnerCache::pending_bytes(ggml_cgraph* graph) const {
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdlib>
+ #include <exception>
+ #include <thread>
+ #include <unordered_set>
+@@ -552,8 +553,13 @@
+         const bool weights_fit = !can_segment || fits(memory_requests({{session_.backend_, 0}}, 0), params);
+         const GraphCutPlan* split = weights_fit ? nullptr : find_split();
+         ComputeWorkspace::Measurement full_measurement;
++        std::unordered_set<const ggml_tensor*> direct_prefix;
+         if (!split) {
+-            full_measurement = measure(graph);
++            if (!is_multi_device() && task_.description == "qwen_image_2_1" && !session_.cache_.outputs().empty()) {
++                const char* opt = std::getenv("WILDIMAGE_QWEN_DIRECT_PREFIX");
++                if (!opt || *opt != '0') direct_prefix = session_.cache_.direct_prefix_outputs(graph);
++            }
++            full_measurement = measure(graph, direct_prefix.empty() ? nullptr : &direct_prefix);
+             if (full_measurement.buffers.empty()) {
+                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+                 return false;
+@@ -864,7 +870,8 @@
+             if (!ensure_capacity()) {
+                 return fail_segment("workspace capacity check");
+             }
+-            if (!session_.cut_cache_.bind_outputs(cache_outputs)) {
++            if ((!segmented && !session_.cache_.bind_prefix_outputs(direct_prefix)) ||
++                !session_.cut_cache_.bind_outputs(cache_outputs)) {
+                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+                 return fail_segment("output cache allocation");
+             }

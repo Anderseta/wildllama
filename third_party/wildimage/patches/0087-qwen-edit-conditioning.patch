@@ -1,0 +1,106 @@
+diff --git a/src/conditioning/conditioning_cache.h b/src/conditioning/conditioning_cache.h
+--- a/src/conditioning/conditioning_cache.h
++++ b/src/conditioning/conditioning_cache.h
+@@ -14,6 +14,12 @@
+         std::vector<sd::Tensor<float>> ref_images;
+         std::vector<MiniMaxH3PresentationItem> references;
+         SDCondition condition;
++        std::string edit_key;
++
++        // A group may outlive all input tensors. Retain the digest and the
++        // encoded features only, never the source reference images.
++        Entry(const std::string& key, const SDCondition& output)
++            : params{}, condition(output), edit_key(key) {}
+ 
+         Entry(const ConditionerParams& input, const SDCondition& output)
+             : params(input), condition(output) {
+@@ -35,20 +41,21 @@
+     size_t capacity_ = 4;
+     bool series_text_ = false;
+ 
+-    void remember_series_text(const ConditionerParams& params, const SDCondition& c) {
+-        // This cache serves plain Qwen 2.1 text only. Keep up to two prompt
+-        // encodings (positive and negative) and skip other tensor layouts.
++    void remember_series_text(const ConditionerParams& params, const SDCondition& c, const std::string& edit_key) {
++        // At most two Qwen 2.1 encodings (positive and negative). Vision
++        // features can be longer but must still fit the optional RAM budget.
+         if (c.empty() || !c.c_concat.empty() || !c.c_t5_ids.empty() || !c.c_t5_weights.empty() ||
+             !c.c_input_ids.empty() || !c.c_position_ids.empty() || !c.c_vinput_mask.empty() ||
+             !c.c_image_embeds.empty() || !c.c_ref_images.empty() || !c.c_ref_audios.empty() ||
+             !c.c_reference_blocks.empty() || params.text.size() > 32768) return;
+         uint64_t bytes = (c.c_crossattn.numel() + c.c_vector.numel() + c.c_token_types.numel()) * 4ULL;
+         for (const auto& t : c.extra_c_crossattns) bytes += t.numel() * 4ULL;
+-        if (bytes > (8ULL << 20) || bytes > wildimage_ram::budget().remaining() / 64) return;
++        if (bytes > ((edit_key.empty() ? 8ULL : 32ULL) << 20) || bytes > wildimage_ram::budget().remaining() / 64) return;
+         wildimage_ram::OptionalWork optional;
+         try {
+             if (entries_.size() >= 2) entries_.pop_back();
+-            entries_.emplace_front(params, c);
++            if (edit_key.empty()) entries_.emplace_front(params, c);
++            else entries_.emplace_front(edit_key, c);
+         } catch (const wildimage_ram::Exceeded&) {
+             entries_.clear();
+         } catch (const std::bad_alloc&) {
+@@ -109,11 +116,19 @@
+     }
+ 
+     SDCondition get(Conditioner& conditioner, int n_threads, const ConditionerParams& params) {
+-        const bool series = series_text_ && (!params.ref_images || params.ref_images->empty()) &&
+-                            (!params.minimax_h3_references || params.minimax_h3_references->empty());
++        wildimage_conditioning::Cache<SDCondition, ConditionerParams> disk_cache;
++        const auto clip = conditioner.resolve_clip_skip(params.clip_skip);
++        const auto disk_key = disk_cache.key(params, clip);
++        const bool edit = params.ref_images && !params.ref_images->empty();
++        const bool eligible = series_text_ && !capacity_ && !params.minimax_h3_references;
++        std::string edit_key;
++        if (eligible && edit && params.ref_images->size() <= 2) {
++            edit_key = disk_key.empty() ? disk_cache.key(params, clip, true) : disk_key;
++        }
++        const bool series = eligible && (!edit || !edit_key.empty());
+         if (series) {
+             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+-                if (!same_params(it->params, params)) continue;
++                if (it->edit_key != edit_key || (!edit && !same_params(it->params, params))) continue;
+                 // Cache copies are optional under memory pressure.
+                 try {
+                     wildimage_ram::OptionalWork optional;
+@@ -130,12 +145,10 @@
+                 }
+             }
+         }
+-        wildimage_conditioning::Cache<SDCondition, ConditionerParams> disk_cache;
+-        const auto disk_key = disk_cache.key(params, conditioner.resolve_clip_skip(params.clip_skip));
+         SDCondition cached;
+         if (disk_cache.load(disk_key, cached)) {
+             LOG_INFO("conditioning disk cache hit");
+-            if (series) remember_series_text(params, cached);
++            if (series) remember_series_text(params, cached, edit_key);
+             return cached;
+         }
+         if (!disk_key.empty()) {
+@@ -146,11 +159,11 @@
+             if (disk_cache.save(disk_key, condition)) {
+                 LOG_VERBOSE("conditioning disk cache stored");
+             }
+-            if (series) remember_series_text(params, condition);
++            if (series) remember_series_text(params, condition, edit_key);
+             return condition;
+         }
+         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+-            if (same_params(it->params, params)) {
++            if (it->edit_key.empty() && same_params(it->params, params)) {
+                 entries_.splice(entries_.begin(), entries_, it);
+                 LOG_INFO("conditioning cache hit");
+                 return entries_.front().condition;
+diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -885,7 +885,7 @@
+     StableDiffusionGGML::ExecutionScope execution(*ctx->sd);
+     if (!execution.ready) return false;
+     try {
+-        if (repeated && !params->init_image.data && params->ref_images_count == 0)
++        if (repeated && !params->init_image.data && params->ref_images_count <= 2)
+             ctx->sd->enable_qwen_series_text_cache();
+         return sd::pipeline::generate_image(ctx->sd, params, nullptr, nullptr, nullptr, seeds, sink, user);
+     } catch (const std::exception& e) {

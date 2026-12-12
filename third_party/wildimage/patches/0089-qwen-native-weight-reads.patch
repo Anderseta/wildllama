@@ -1,0 +1,112 @@
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1137,6 +1137,62 @@
+     return buffers;
+ }
+ 
++namespace {
++// One cursor per loader worker. Use the same bounded scratch buffers as
++// the stream reader, with no whole-file mapping or long-lived host copy.
++class BufferedTensorInput {
++    std::ifstream stream;
++#ifdef _WIN32
++    std::unique_ptr<void, decltype(&CloseHandle)> native{nullptr, &CloseHandle};
++#endif
++public:
++    bool open(const std::filesystem::path& path, bool prefer_native) {
++#ifdef _WIN32
++        if (prefer_native) {
++            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++            if (h != INVALID_HANDLE_VALUE) {
++                native.reset(h);
++                return true;
++            }
++        }
++#else
++        (void)prefer_native;
++#endif
++        stream.open(path, std::ios::binary);
++        return stream.is_open();
++    }
++
++    bool seek(uint64_t offset) {
++        if (offset > INT64_MAX) return false;
++#ifdef _WIN32
++        if (native) {
++            LARGE_INTEGER pos;
++            pos.QuadPart = static_cast<LONGLONG>(offset);
++            return SetFilePointerEx(native.get(), pos, nullptr, FILE_BEGIN) != 0;
++        }
++#endif
++        return static_cast<bool>(stream.seekg(static_cast<std::streamoff>(offset)));
++    }
++
++    bool read(char* dst, size_t bytes) {
++#ifdef _WIN32
++        if (native) {
++            while (bytes) {
++                const DWORD ask = static_cast<DWORD>(std::min<size_t>(bytes, 8u << 20));
++                DWORD got = 0;
++                if (!ReadFile(native.get(), dst, ask, &got, nullptr) || !got) return false;
++                bytes -= got;
++                dst += got;
++            }
++            return true;
++        }
++#endif
++        return static_cast<bool>(stream.read(dst, static_cast<std::streamsize>(bytes)));
++    }
++};
++}
++
+ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                bool enable_mmap,
+                                const std::set<std::string>* target_tensor_names,
+@@ -1250,7 +1306,7 @@
+         for (int i = 0; i < n_threads; ++i) {
+             workers.emplace_back([&, file_path, is_zip]() {
+                 worker_errors.run([&]() {
+-                std::ifstream file;
++                BufferedTensorInput file;
+                 zip_t* zip = nullptr;
+                 std::unique_ptr<zip_t,decltype(&zip_close)> zip_owner(nullptr,&zip_close);
+                 if (is_zip) {
+@@ -1262,8 +1318,10 @@
+                         return;
+                     }
+                 } else if (!mmapped) {
+-                    file.open(std::filesystem::u8path(file_path), std::ios::binary);
+-                    if (!file.is_open()) {
++                    const char* native = std::getenv("WILDIMAGE_QWEN_NATIVE_READS");
++                    const bool fast = target_tensor_names && imatrix_version == VERSION_QWEN_IMAGE_2_1 &&
++                                      (!native || native[0] != '0');
++                    if (!file.open(std::filesystem::u8path(file_path), fast)) {
+                         LOG_ERROR("failed to open '%s'", file_path.c_str());
+                         failed = true;
+                         return;
+@@ -1362,7 +1420,11 @@
+                         if (std::strncmp(name, "CUDA", 4) == 0 && name[4] >= '0' && name[4] <= '9' &&
+                             name[4 + std::strspn(name + 4, "0123456789")] == '\0') {
+                             grow_scratch(read_buffer, upload_window);
+-                            file.seekg(tensor_storage.offset);
++                            if (!file.seek(tensor_storage.offset)) {
++                                LOG_ERROR("cannot seek to tensor '%s'", tensor_storage.name.c_str());
++                                failed = true;
++                                break;
++                            }
+                             for (size_t at = 0; at < nbytes_to_read && !failed; at += upload_window) {
+                                 const size_t count = std::min(upload_window, nbytes_to_read - at);
+                                 t0 = ggml_time_ms();
+@@ -1430,9 +1492,7 @@
+                                 return false;
+                             }
+                         } else {
+-                            file.seekg(tensor_storage.offset);
+-                            file.read(buf, n);
+-                            if (!file) {
++                            if (!file.seek(tensor_storage.offset) || !file.read(buf, n)) {
+                                 LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
+                                 return false;
+                             }

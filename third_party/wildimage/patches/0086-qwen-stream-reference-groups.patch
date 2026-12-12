@@ -1,0 +1,46 @@
+diff --git a/examples/cli/main.cpp b/examples/cli/main.cpp
+--- a/examples/cli/main.cpp
++++ b/examples/cli/main.cpp
+@@ -567,6 +567,9 @@
+                               std::getenv("WILDIMAGE_SERIES_REOPEN") != nullptr;
+     for (int i = first; i < first + count;) {
+         params.batch_count = std::min(group, first + count - i);
++        // Publish the leftover edit first without adding a conditioning pass.
++        const bool grouped_edit = streaming && params.ref_images_count && group > 1 && !params.init_image.data;
++        if (grouped_edit && i == first && count > group && count % group == 1) params.batch_count = 1;
+         std::vector<int64_t> seeds(params.batch_count);
+         std::string prompt, negative;
+         if (varied) {
+@@ -591,13 +594,17 @@
+         }
+         params.seed = seeds.front();
+         std::cout << "WILDIMAGE_GROUP " << i << ' ' << params.batch_count << std::endl;
+-        // Reference edits decode one seed at a time. Complete their
+-        // PNG before reusing the context; plain text retains its prompt cache.
+-        if (streaming && !params.ref_images_count && !params.init_image.data) {
++        // The bounded writer owns at most one decoded raster while the VAE
++        // decodes the next latent. Finish it before reusing the context.
++        if (streaming && (!params.ref_images_count || grouped_edit) && !params.init_image.data) {
+             SeriesPNGWriter writer{directory, settings, gen, cli.compression_quality, i};
+             const bool ok = wildimage_stream_qwen_series(ctx, &params, seeds.data(), SeriesPNGWriter::submit, &writer, count > group);
+             if (!writer.finish() || !ok) return false;
+             i += params.batch_count;
++            if (allow_reopen && i < first + count && memory.should_reopen()) {
++                reopen = true;
++                return true;
++            }
+             continue;
+         }
+         sd_image_generation_result_t* generated = nullptr;
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -1072,7 +1072,7 @@
+         };
+         const char* reuse = std::getenv("WILDIMAGE_SERIES_DENOISER");
+         const bool shared = request.explicit_image_seeds && request.batch_count > 1 &&
+-                            sd->version == VERSION_QWEN_IMAGE_2_1 && !request.has_ref_images &&
++                            sd->version == VERSION_QWEN_IMAGE_2_1 && (!request.has_ref_images || sink) &&
+                             !request.hires.enabled && !sd_img_gen_params->init_image.data &&
+                             latents.control_image.empty() && sd_backend_is(sd->backend_for(SDBackendModule::DIFFUSION), "CUDA") &&
+                             !(reuse && reuse[0] == '0' && reuse[1] == '\0') &&

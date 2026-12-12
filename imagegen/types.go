@@ -153,24 +153,25 @@ type Result struct {
 }
 
 type RunnerStatus struct {
-	QwenStreamSeriesSupported  bool   `json:"qwen_stream_series_supported,omitempty"`
-	ImagePromptSeriesSupported bool   `json:"image_prompt_series_supported,omitempty"`
-	ImageSeriesSupported       bool   `json:"image_series_supported,omitempty"`
-	Ready                      bool   `json:"ready"`
-	Running                    bool   `json:"running"`
-	PID                        int    `json:"pid,omitempty"`
-	RunnerPath                 string `json:"runner_path"`
-	Revision                   string `json:"revision"`
-	Error                      string `json:"error,omitempty"`
-	ConditioningCacheSupported bool   `json:"conditioning_cache_supported"`
-	MiniMaxVideoStaging        bool   `json:"minimax_video_staging,omitempty"`
-	RAMBudgetSupported         bool   `json:"ram_budget_supported"`
-	WanExtendedUMT5Supported   bool   `json:"wan_extended_umt5_supported,omitempty"`
-	WanVideoStagingSupported   bool   `json:"wan_video_staging_supported,omitempty"`
-	WanSageFP8Supported        bool   `json:"wan_sage_fp8_supported,omitempty"`
-	MOSSEditSupported          bool   `json:"moss_edit_supported,omitempty"`
-	InpaintCropSupported       bool   `json:"inpaint_crop_supported,omitempty"`
-	LoRASamplingPresets        bool   `json:"lora_sampling_presets,omitempty"`
+	QwenStreamSeriesSupported    bool   `json:"qwen_stream_series_supported,omitempty"`
+	QwenReferenceGroupsSupported bool   `json:"qwen_reference_groups_supported,omitempty"`
+	ImagePromptSeriesSupported   bool   `json:"image_prompt_series_supported,omitempty"`
+	ImageSeriesSupported         bool   `json:"image_series_supported,omitempty"`
+	Ready                        bool   `json:"ready"`
+	Running                      bool   `json:"running"`
+	PID                          int    `json:"pid,omitempty"`
+	RunnerPath                   string `json:"runner_path"`
+	Revision                     string `json:"revision"`
+	Error                        string `json:"error,omitempty"`
+	ConditioningCacheSupported   bool   `json:"conditioning_cache_supported"`
+	MiniMaxVideoStaging          bool   `json:"minimax_video_staging,omitempty"`
+	RAMBudgetSupported           bool   `json:"ram_budget_supported"`
+	WanExtendedUMT5Supported     bool   `json:"wan_extended_umt5_supported,omitempty"`
+	WanVideoStagingSupported     bool   `json:"wan_video_staging_supported,omitempty"`
+	WanSageFP8Supported          bool   `json:"wan_sage_fp8_supported,omitempty"`
+	MOSSEditSupported            bool   `json:"moss_edit_supported,omitempty"`
+	InpaintCropSupported         bool   `json:"inpaint_crop_supported,omitempty"`
+	LoRASamplingPresets          bool   `json:"lora_sampling_presets,omitempty"`
 }
 
 type Component struct {

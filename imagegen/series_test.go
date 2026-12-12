@@ -20,6 +20,9 @@ func fakeSeriesExit(mode string, args map[string]string) {
 	code := uint32(0xc0000005)
 	var first, count, group int
 	total := 10
+	if mode == "series-exit-omni-final" {
+		total = 2
+	}
 	if mode == "series-exit-handoff" {
 		total = 1000
 	}
@@ -34,10 +37,28 @@ func fakeSeriesExit(mode string, args map[string]string) {
 	if mode == "series-exit-no-progress" {
 		os.Exit(seriesReopenExitCode)
 	}
+	if strings.HasPrefix(mode, "series-exit-omni-") {
+		// Only a capable runner may opt into the larger group. A failed
+		// trajectory must retry at the same seed without the group hint.
+		want := "2"
+		if first == 1 {
+			want = ""
+		}
+		if group != 1 || os.Getenv("WILDIMAGE_QWEN_SERIES_GROUP") != want || os.Getenv("WILDIMAGE_QWEN_REFERENCE_GROUP") != "" {
+			os.Exit(8)
+		}
+	}
 	for i := first; i < first+count; i++ {
 		var seed int64
 		if _, err := fmt.Fscan(os.Stdin, &seed); err != nil || seed != 57+int64(i) {
 			os.Exit(8)
+		}
+		if mode == "series-exit-omni-final" && first == 0 && i == 1 {
+			os.Exit(RAMBudgetExitCode)
+		}
+		if mode == "series-exit-omni-group" && first == 0 && i == 1 {
+			fmt.Fprintln(os.Stderr, "sampling 1/8")
+			os.Exit(GPUOutOfMemoryExitCode)
 		}
 		if i == 1 && group > 1 {
 			switch mode {
@@ -69,7 +90,7 @@ func fakeSeriesExit(mode string, args map[string]string) {
 }
 
 func TestSeriesBudgetRecoveryWithoutProgressObserver(t *testing.T) {
-	for _, mode := range []string{"series-exit-decode-group", "series-exit-ram-group"} {
+	for _, mode := range []string{"series-exit-decode-group", "series-exit-ram-group", "series-exit-omni-group", "series-exit-omni-final"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			p := testProfile(t, dir)
@@ -98,10 +119,31 @@ func TestSeriesBudgetRecoveryWithoutProgressObserver(t *testing.T) {
 				series.Outputs = append(series.Outputs, SeriesOutput{fmt.Sprintf("out%d.png", i), int64(57 + i)})
 			}
 			cpu := mode == "series-exit-ram-group"
-			_, err = engine.Run(t.Context(), p, Request{Prompt: "literal --prompt ; &", Seed: 57,
-				OutputPath: filepath.Join(cfg.OutputDir, "out0.png"), Series: series, CPUOnly: cpu}, nil)
+			req := Request{Prompt: "literal --prompt ; &", Seed: 57,
+				OutputPath: filepath.Join(cfg.OutputDir, "out0.png"), Series: series, CPUOnly: cpu}
+			wantAttempts := 4
+			if strings.HasPrefix(mode, "series-exit-omni-") {
+				if mode == "series-exit-omni-final" {
+					series.Outputs = series.Outputs[:2]
+				}
+				wantAttempts = 2
+				t.Setenv("WILDIMAGE_QWEN_REFERENCE_GROUP", "2")
+				t.Setenv("WILDIMAGE_QWEN_SERIES_GROUP", "32")
+				p.ModelID, p.VAETiling = OmniFP8RecipeID, false
+				p.VisionEncoder = filepath.Join(dir, "vision.gguf")
+				putModel(t, p.VisionEncoder, modelBytes())
+				path := filepath.Join(dir, "turbo.safetensors")
+				writeSafeFixture(t, path, []fixtureTensor{
+					{"transformer_blocks.0.attn.to_q.lora_A.default.weight", "BF16", []int64{2, 4}, make([]byte, 16)},
+					{"transformer_blocks.0.attn.to_q.lora_B.default.weight", "BF16", []int64{4, 2}, make([]byte, 16)},
+				})
+				p.LoRAs = []LoRA{{Path: path, Scale: 1, Preset: omniTurboPreset}}
+				req.ReferenceImages = []string{filepath.Join(dir, "ref.png")}
+				putModel(t, req.ReferenceImages[0], runnerPNGFixture(t, 64, 64, nil))
+			}
+			_, err = engine.Run(t.Context(), p, req, nil)
 			attempts := imageAttempts(t, trace)
-			if err != nil || count != 10 || len(attempts) != 4 {
+			if err != nil || count != len(series.Outputs) || len(attempts) != wantAttempts {
 				t.Fatalf("outputs %d, attempts %d: %v", count, len(attempts), err)
 			}
 			for _, args := range attempts[1:] {
@@ -314,6 +356,45 @@ func TestQwenStreamGroupBudget(t *testing.T) {
 	b, err = io.ReadAll(s.seedInput())
 	if err != nil || !strings.HasPrefix(string(b), "0 8 2\n") {
 		t.Fatal(string(b), err)
+	}
+}
+
+func TestOmniTurboReferenceSeriesBudget(t *testing.T) {
+	p := DefaultProfile(OmniFP8RecipeID)
+	p.Width, p.Height = 1536, 1024
+	turbo := LoRA{Scale: 1, Preset: omniTurboPreset}
+	p.LoRAs = []LoRA{turbo, {Scale: 0}}
+	r := Request{ReferenceImages: []string{"ref.png"}}
+	for env, want := range map[string]int{"": 2, "0": 1, "1": 1, "2": 2, "3": 3, "32": 1, "bad": 1} {
+		t.Setenv("WILDIMAGE_QWEN_REFERENCE_GROUP", env)
+		if got := qwenStreamGroupSize(p, r, 1); got != want {
+			t.Fatalf("group %q: got %d, want %d", env, got, want)
+		}
+	}
+	t.Setenv("WILDIMAGE_QWEN_REFERENCE_GROUP", "3")
+	r.ReferenceImages = append(r.ReferenceImages, "second.png")
+	p.MaxRAMMiB = 1280 // 80 MiB raster budget, 36 MiB per image
+	if qwenStreamGroupSize(p, r, 1) != 2 {
+		t.Fatal("two references should fit two trajectories")
+	}
+	for name, change := range map[string]func(*Profile, *Request){
+		"model":      func(p *Profile, _ *Request) { p.ModelID = MiniMaxH3RecipeID },
+		"base":       func(p *Profile, _ *Request) { p.LoRAs = nil },
+		"other":      func(p *Profile, _ *Request) { p.LoRAs = []LoRA{{Scale: 1}} },
+		"mixed":      func(p *Profile, _ *Request) { p.LoRAs = []LoRA{turbo, {Scale: .5}} },
+		"budget":     func(p *Profile, _ *Request) { p.MaxRAMMiB = 1024 },
+		"writer":     func(p *Profile, _ *Request) { p.MaxRAMMiB, p.Width, p.Height = 0, 2048, 2048 },
+		"unstaged":   func(p *Profile, _ *Request) { p.StageComponents = false },
+		"tiled":      func(p *Profile, _ *Request) { p.VAETiling = true },
+		"cpu":        func(_ *Profile, r *Request) { r.CPUOnly = true },
+		"mask":       func(_ *Profile, r *Request) { r.Inpaint = &InpaintMask{} },
+		"references": func(_ *Profile, r *Request) { r.ReferenceImages = []string{"a", "b", "c"} },
+	} {
+		pp, rr := p, r
+		change(&pp, &rr)
+		if qwenStreamGroupSize(pp, rr, 1) != 1 {
+			t.Errorf("unsafe reference grouping for %s", name)
+		}
 	}
 }
 

@@ -255,3 +255,32 @@ the projected values once and preserves the original FP32 operation order.
 Reference and target tokens can use separate residual gates during editing.
 `tests/qwen_scaled_projection_test.cpp` compares these kernels with the
 original GPU graph, including unaligned views and graph reuse.
+
+The CUDA LoRA path can combine scalar scaling, the adapter sum, RMS
+normalization and rotary encoding for private Q and K projections. The
+kernel rounds the product and sum separately. The cached K variant writes
+the final FP16 layout expected by Flash Attention. Unsupported shapes and
+backends retain the original graph. See `tests/qwen_lora_rope_test.cpp`.
+
+On a single CUDA device, a monolithic graph can write its FP16 prefix casts
+directly into cache storage. Admission includes the final cache, and entries
+become visible only after successful execution. A job that previously ran
+without caching may now fit. The two paths can produce slightly different
+pixels for the same seed. No sampling parameters or cache precision change.
+
+For repeated Omni Turbo edits with a single unit-strength preset, the runner
+can condition up to two seeds together by default. It samples one trajectory
+at a time, resets the diffusion prefix between seeds and streams each decoded
+raster to a bounded writer. A repeated group can reuse the prompt encoding
+keyed by the prompt, settings and reference contents. The optional in-memory
+cache retains at most two encodings, each limited to 32 MiB for edits. Masked
+edits, sequential requests, different prompts and older runners stay on the
+single-edit path. In an even group the first result waits for both trajectories.
+
+Qwen staged CUDA loads use 8 MiB transfer windows for large unchanged tensors.
+Windows uses a synchronous file handle per worker and falls back to the stream
+reader if opening the native handle fails. For comparisons set the relevant
+variable to `0` before starting the server. The switches are
+`WILDIMAGE_QWEN_LORA_ROPE`, `WILDIMAGE_QWEN_DIRECT_PREFIX`,
+`WILDIMAGE_QWEN_REFERENCE_GROUP`, `WILDIMAGE_QWEN_WINDOWED_READS`
+and `WILDIMAGE_QWEN_NATIVE_READS`.

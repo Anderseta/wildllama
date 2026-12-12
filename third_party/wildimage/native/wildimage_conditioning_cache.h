@@ -172,9 +172,9 @@ class Cache {
     Store store_;
 public:
     explicit Cache(Config config=Config::environment()):store_(std::move(config)){}
-    std::string key(const Params& params,int resolved_clip_skip) const noexcept {
+    std::string key(const Params& params,int resolved_clip_skip, bool memory_only=false) const noexcept {
         try {
-            if(!store_.config().enabled() || !supported_host() || params.minimax_h3_references!=nullptr) return {};
+            if((!memory_only && !store_.config().enabled()) || !supported_host() || params.minimax_h3_references!=nullptr) return {};
             HashWriter writer; writer.text("wildimage-conditioning-v1"); writer.text(store_.config().name_space);
             writer.text(params.text); writer.u32(uint32_t(params.clip_skip)); writer.u32(uint32_t(resolved_clip_skip));
             writer.u32(uint32_t(params.width)); writer.u32(uint32_t(params.height)); writer.u32(params.zero_out_masked);

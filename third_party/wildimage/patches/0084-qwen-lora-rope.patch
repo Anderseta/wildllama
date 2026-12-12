@@ -1,0 +1,262 @@
+diff --git a/src/core/wildimage_qwen_lora_rope.h b/src/core/wildimage_qwen_lora_rope.h
+new file mode 100644
+--- /dev/null
++++ b/src/core/wildimage_qwen_lora_rope.h
+@@ -0,0 +1,73 @@
++#pragma once
++
++#ifndef SD_USE_UPSTREAM_GGML
++#include "core/ggml_extensions.h"
++#include <climits>
++#include <cstdlib>
++#include <cstring>
++
++// A private Q/K projection is scaled, then adjusted by the LoRA, before
++// the existing RMS + affine + interleaved rotary kernel. Keep both rounds.
++namespace wildimage_qwen_lora_rope {
++inline bool shape(ggml_tensor* const* src, int count, const void* attrs, ggml_ext_tensor_desc* out) {
++    if (!attrs || (count != 5 && count != 6)) return false;
++    for (int i = 0; i < count; ++i) {
++        if (!src[i] || !ggml_is_contiguous(src[i]) ||
++            src[i]->type != (i == 5 ? GGML_TYPE_F16 : GGML_TYPE_F32)) return false;
++    }
++    const auto* raw = src[0];
++    const auto* pe = src[4];
++    const auto heads = raw->ne[0] / 128, tokens = raw->ne[1];
++    if (raw->ne[0] % 128 || heads < 1 || heads > 65535 || tokens < 1 || tokens > INT_MAX ||
++        raw->ne[2] != 1 || raw->ne[3] != 1 || !ggml_is_scalar(src[1]) ||
++        !ggml_are_same_shape(raw, src[2]) || src[3]->ne[0] != 128 || ggml_nelements(src[3]) != 128 ||
++        pe->ne[0] != 2 || pe->ne[1] != 2 || pe->ne[2] != 64 || pe->ne[3] != tokens) return false;
++    const int64_t prefix = count == 6 ? src[5]->ne[1] : 0;
++    if (count == 6 && (prefix <= 0 || prefix > INT_MAX - tokens || src[5]->ne[0] != raw->ne[0] ||
++                       src[5]->ne[2] != 1 || src[5]->ne[3] != 1)) return false;
++    if (((tokens + prefix) * heads + 3) / 4 > INT_MAX) return false;
++    *out = {prefix ? GGML_TYPE_F16 : GGML_TYPE_F32, {128, tokens + prefix, heads, 1}};
++    return true;
++}
++
++inline ggml_ext_op_t op() {
++    static const ggml_ext_op_desc desc{GGML_EXT_ABI_VERSION, "wildimage.qwen_lora_rope.v1", sizeof(float), shape};
++    static const auto id = ggml_ext_register_op(&desc);
++    return id;
++}
++
++inline ggml_tensor* fuse(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* rope) {
++    static const bool enabled = [] {
++        const char* v = std::getenv("WILDIMAGE_QWEN_LORA_ROPE");
++        const char* disabled = std::getenv("GGML_CUDA_DISABLE_FUSION");
++        return (!v || std::strcmp(v, "0")) && (!disabled || !std::atoi(disabled));
++    }();
++    if (!enabled || !backend || ggml_ext_op_get(rope) != sd_ggml_rope_op()) return rope;
++    int32_t interleaved;
++    std::memcpy(&interleaved, ggml_ext_op_attributes(rope), sizeof(interleaved));
++    auto* mul = rope->src[0];
++    if (!interleaved || mul->op != GGML_OP_MUL || mul->view_src || mul->src[0]->op != GGML_OP_RMS_NORM) return rope;
++    auto* norm = mul->src[0];
++    auto* view = norm->src[0];
++    if (view->op != GGML_OP_RESHAPE || view->ne[0] != 128 || view->ne[3] != 1 ||
++        !ggml_is_contiguous(view) || norm->view_src || !ggml_are_same_shape(norm, mul)) return rope;
++    auto* sum = view->src[0];
++    if (sum->op != GGML_OP_ADD || sum->view_src != sum->src[0] || !ggml_are_same_shape(sum, sum->src[1])) return rope;
++    auto* scaled = sum->src[0];
++    if (scaled->op != GGML_OP_MUL || scaled->view_src || scaled->ne[0] != 128 * view->ne[1] ||
++        scaled->ne[1] != view->ne[2] || !ggml_are_same_shape(scaled, scaled->src[0])) return rope;
++    ggml_tensor* inputs[] = {scaled->src[0], scaled->src[1], sum->src[1], mul->src[1], rope->src[1]};
++    auto* fused = ggml_ext_op_create(ctx, op(), inputs, 5, norm->op_params);
++    return fused && ggml_backend_supports_op(backend, fused) ? fused : rope;
++}
++
++// Only the cached flash path already expects half keys. Emit its final layout
++// directly, leaving the FP32 node available for all other attention paths.
++inline ggml_tensor* keys(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* k, ggml_tensor* prefix) {
++    if (!backend || ggml_ext_op_get(k) != op() || k->src[5]) return nullptr;
++    ggml_tensor* inputs[] = {k->src[0], k->src[1], k->src[2], k->src[3], k->src[4], prefix};
++    auto* fused = ggml_ext_op_create(ctx, op(), inputs, 6, ggml_ext_op_attributes(k));
++    return fused && ggml_backend_supports_op(backend, fused) ? fused : nullptr;
++}
++}
++#endif
+diff --git a/src/core/cuda/rope.cu b/src/core/cuda/rope.cu
+--- a/src/core/cuda/rope.cu
++++ b/src/core/cuda/rope.cu
+@@ -1,5 +1,8 @@
+ #include "core/cuda/rope.h"
+ #include "core/ggml_extensions.h"
++#if defined(SD_CUDA_VENDOR_CUDA)
++#include "core/wildimage_qwen_lora_rope.h"
++#endif
+ 
+ #include <climits>
+ #include <cstdlib>
+@@ -12,9 +15,15 @@
+             v = __fadd_rn(v, cuda_shuffle_xor(v, mask));
+         return v;
+     }
+-    template <int D, bool interleaved, typename T, bool affine = true>
++    struct QwenProjection {
++        const float *base, *scale, *delta;
++        const half* prefix;
++        int64_t prefix_length;
++    };
++
++    template <int D, bool interleaved, typename T, bool affine = true, typename Input = const float*>
+     static __global__ void rms_norm_mul_rope_apply_fused(
+-        const float* x,
++        Input x,
+         const float* weight,
+         const float* pe,
+         T* dst,
+@@ -29,17 +38,38 @@
+         float output_scale) {
+         const int lane    = threadIdx.x;
+         const int64_t row = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
++        constexpr bool lora = std::is_same<Input, QwenProjection>::value;
++        constexpr bool packed_k = lora && std::is_same<T, half>::value;
+         if (row >= rows) {
++            if constexpr (packed_k) {
++                // Prefix K was persisted in [head][token][128] order.
++                const int64_t r = row - rows;
++                if (r < heads * x.prefix_length) {
++                    const int64_t dest = r + (r / x.prefix_length) * tokens;
++#pragma unroll
++                    for (int j = 0; j < D; j += 32)
++                        dst[dest * D + j + lane] = x.prefix[r * D + j + lane];
++                }
++            }
+             return;
+         }
+         const int64_t head  = row % heads;
+         const int64_t token = (row / heads) % tokens;
+         const int64_t batch = row / (heads * tokens);
+-        const float* x_row  = x + head * nb1 + token * nb2 + batch * nb3;
++        const float* x_row;
++        if constexpr (lora) {
++            static_assert(interleaved && D == 128);
++            x_row = x.base + row * D;
++        } else {
++            x_row = x + head * nb1 + token * nb2 + batch * nb3;
++        }
+         float v[D / 32], sums[8] = {};
+ #pragma unroll
+         for (int j = 0; j < D / 32; ++j) {
+-            v[j]    = x_row[j * 32 + lane];
++            v[j] = x_row[j * 32 + lane];
++            if constexpr (lora) {
++                v[j] = __fadd_rn(__fmul_rn(v[j], *x.scale), x.delta[row * D + j * 32 + lane]);
++            }
+             sums[j] = sd_warp_sum(__fmul_rn(v[j], v[j]));
+         }
+         // Preserve the 256-thread RMSNorm kernel's reduction tree, including inactive warps.
+@@ -47,7 +77,8 @@
+             __fadd_rn(__fadd_rn(sums[0], sums[4]), __fadd_rn(sums[2], sums[6])),
+             __fadd_rn(__fadd_rn(sums[1], sums[5]), __fadd_rn(sums[3], sums[7])));
+         const float scale = rsqrtf(sum / float(D) + eps);
+-        T* out            = dst + ((batch * heads + head) * tokens + token) * D;
++        T* out = dst + ((batch * heads + head) * tokens + token) * D;
++        if constexpr (packed_k) out += (head + 1) * x.prefix_length * D;
+ #pragma unroll
+         for (int j = 0; j < D / 32; ++j) {
+             const int col     = j * 32 + lane;
+@@ -80,6 +111,38 @@
+             }
+         }
+     }
++
++#if defined(SD_CUDA_VENDOR_CUDA)
++    static bool qwen_lora_supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
++        ggml_ext_tensor_desc shape{};
++        return wildimage_qwen_lora_rope::shape(node->src, node->src[5] ? 6 : 5, ggml_ext_op_attributes(node), &shape) &&
++               node->type == shape.type && ggml_is_contiguous(node) && !node->view_src &&
++               !std::memcmp(node->ne, shape.ne, sizeof(shape.ne));
++    }
++
++    static ggml_status qwen_lora_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
++        ggml_ext_gpu_context context;
++        if (!cuda_context(execution->backend, &context)) return GGML_STATUS_FAILED;
++        auto* dst = nodes[0];
++        auto f32 = [&](int i) { return static_cast<const float*>(dst->src[i]->data); };
++        const int64_t tokens = dst->src[0]->ne[1], heads = dst->ne[2];
++        auto* prefix = dst->src[5];
++        const QwenProjection input{f32(0), f32(1), f32(2), prefix ? static_cast<const half*>(prefix->data) : nullptr,
++                                   prefix ? prefix->ne[1] : 0};
++        float eps;
++        std::memcpy(&eps, ggml_ext_op_attributes(dst), sizeof(eps));
++        const unsigned blocks = static_cast<unsigned>((ggml_nrows(dst) + 3) / 4);
++        auto stream = static_cast<CUDAStream>(context.stream);
++        auto launch = [&](auto* output) {
++            using T = std::remove_pointer_t<decltype(output)>;
++            rms_norm_mul_rope_apply_fused<128, true, T, true, QwenProjection><<<blocks, dim3(32, 4), 0, stream>>>(
++                input, f32(3), f32(4), output, heads, tokens, heads * tokens, 128, 128 * heads, 0, 64, eps, 1.f);
++        };
++        if (prefix) launch(static_cast<half*>(dst->data));
++        else launch(static_cast<float*>(dst->data));
++        return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++    }
++#endif
+ 
+     struct RopeApplyStrides {
+         int64_t x[4];
+@@ -389,6 +452,17 @@
+     }
+ 
+     void register_rope(ggml_backend_dev_t device) {
++#if defined(SD_CUDA_VENDOR_CUDA)
++        ggml_ext_kernel_desc qk{};
++        qk.abi_version = GGML_EXT_ABI_VERSION;
++        qk.name = "wildimage.qwen_lora_rope.cuda.v1";
++        qk.op = GGML_OP_CUSTOM;
++        qk.custom_op = wildimage_qwen_lora_rope::op();
++        qk.priority = 100;
++        qk.supports = qwen_lora_supports;
++        qk.execute = qwen_lora_execute;
++        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &qk, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++#endif
+         ggml_ext_kernel_desc desc = {};
+         desc.abi_version          = GGML_EXT_ABI_VERSION;
+         desc.name                 = "sd.rope_apply." SD_CUDA_NAME ".v1";
+diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
+--- a/src/model/diffusion/qwen_image_2_1.hpp
++++ b/src/model/diffusion/qwen_image_2_1.hpp
+@@ -8,6 +8,7 @@
+ #include "core/wildimage_qwen_rows.h"
+ #include "core/wildimage_qwen_norm.h"
+ #include "core/wildimage_flash_values.h"
++#include "core/wildimage_qwen_lora_rope.h"
+ #include "model/diffusion/qwen_image.hpp"
+ 
+ namespace Qwen {
+@@ -253,11 +254,17 @@
+                 q->ne[0] != 128 || v->ne[3] != 1 || !sd_backend_is(ctx->backend, "CUDA")) return nullptr;
+ 
+             auto arena = ctx->ggml_ctx;
+-            auto target_k = ggml_cast(arena, k, GGML_TYPE_F16);
+-            if (!ggml_backend_supports_op(ctx->backend, target_k)) return nullptr;
+             const auto width = q->ne[0], heads = q->ne[2], prefix = prefix_k->ne[1];
+-            auto pk = ggml_reshape_3d(arena, prefix_k, width, prefix, heads);
+-            auto keys = ggml_concat(arena, pk, target_k, 1);
++            ggml_tensor* keys = nullptr;
++#ifndef SD_USE_UPSTREAM_GGML
++            keys = wildimage_qwen_lora_rope::keys(arena, ctx->backend, k, prefix_k);
++#endif
++            if (!keys) {
++                auto target_k = ggml_cast(arena, k, GGML_TYPE_F16);
++                if (!ggml_backend_supports_op(ctx->backend, target_k)) return nullptr;
++                auto pk = ggml_reshape_3d(arena, prefix_k, width, prefix, heads);
++                keys = ggml_concat(arena, pk, target_k, 1);
++            }
+             ggml_tensor* values = nullptr;
+ #ifndef SD_USE_UPSTREAM_GGML
+             values = wildimage_flash_values::pack(arena, ctx->backend, prefix_v, v);
+@@ -288,6 +295,12 @@
+             k      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"])->forward(ctx, k);
+             q      = Rope::apply_rope(ctx, q, pe);
+             k      = Rope::apply_rope(ctx, k, pe);
++#ifndef SD_USE_UPSTREAM_GGML
++            if (ctx->weight_adapter && sd_backend_is(ctx->backend, "CUDA")) {
++                q = wildimage_qwen_lora_rope::fuse(ctx->ggml_ctx, ctx->backend, q);
++                k = wildimage_qwen_lora_rope::fuse(ctx->ggml_ctx, ctx->backend, k);
++            }
++#endif
+             if (cache.mode == QwenImage21PrefixCache::Mode::STORE) {
+                 // Preserve query-first attention evaluation while writing each layer's
+                 // prefix before its full-sequence K/V can accumulate across layers.

@@ -52,6 +52,20 @@ int main(int argc,char** argv) {
         check(hex(million.finish())=="cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0","NIST million-a SHA256");
         Config config{root/"exact",key("model/profile namespace"),1u<<20};
         Cache<Condition,Params> cache(config); Params params;
+        {
+            Cache<Condition,Params> memory(Config{});
+            Params edit;
+            std::vector<sd::Tensor<float>> images{sd::Tensor<float>({2},{1.f,2.f})};
+            edit.ref_images=&images;
+            const auto digest=memory.key(edit,1,true);
+            check(!digest.empty()&&memory.key(edit,1).empty(),"series key without enabling disk");
+            check(memory.key(edit,1,true)==digest&&memory.key(edit,2,true)!=digest,"stable series key and clip skip");
+            images[0]=sd::Tensor<float>({2},{1.f,3.f});
+            check(memory.key(edit,1,true)!=digest,"changed reference invalidates series key");
+            images[0]=sd::Tensor<float>({2},{1.f,2.f});
+            edit.ref_image_params.vlm_use_vae_input=true;
+            check(memory.key(edit,1,true)!=digest,"changed vision options invalidate series key");
+        }
         Condition expected;
         const std::vector<float> values={0.0f,-0.0f,1.25f,-17.0f,std::numeric_limits<float>::denorm_min(),std::numeric_limits<float>::max()};
         auto tensor=sd::Tensor<float>({2,3},values);

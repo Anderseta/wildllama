@@ -92,6 +92,7 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 			Revision string `json:"revision"`
 			Features struct {
 				QwenStreamSeries    bool `json:"qwen_stream_series"`
+				QwenReferenceGroups bool `json:"qwen_reference_groups"`
 				ImageSeries         bool `json:"image_series"`
 				ImagePromptSeries   bool `json:"image_prompt_series"`
 				ConditioningCache   bool `json:"conditioning_cache"`
@@ -152,6 +153,7 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		status.ImageSeriesSupported = manifest.Features.ImageSeries
 		status.ImagePromptSeriesSupported = manifest.Features.ImagePromptSeries
 		status.QwenStreamSeriesSupported = manifest.Features.QwenStreamSeries
+		status.QwenReferenceGroupsSupported = manifest.Features.QwenReferenceGroups && status.QwenStreamSeriesSupported
 		status.ConditioningCacheSupported = manifest.Features.ConditioningCache
 		status.MiniMaxVideoStaging = manifest.Features.MiniMaxVideoStaging
 		status.RAMBudgetSupported = manifest.Features.RAMBudget
@@ -701,7 +703,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		series := &imageSeriesRun{plan: r.Series, staging: staging, destination: filepath.Dir(finalPath), started: start,
 			width: p.Width, height: p.Height, group: seriesGroupSize(p, r), revision: runnerStatus.Revision}
 		series.legacyGroup = series.group
-		if runnerStatus.QwenStreamSeriesSupported {
+		if runnerStatus.QwenStreamSeriesSupported && (len(r.ReferenceImages) == 0 || runnerStatus.QwenReferenceGroupsSupported) {
 			series.group = qwenStreamGroupSize(p, r, series.legacyGroup)
 		}
 		if r.Inpaint != nil {
@@ -838,11 +840,15 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			err = errors.Join(errors.New(reason), err)
 			break
 		}
-		if s := r.seriesRun; s != nil && (exit.ExitCode() == RAMBudgetExitCode || exit.ExitCode() == GPUOutOfMemoryExitCode && log.counterPhase == "decoding") {
+		if s := r.seriesRun; s != nil && (exit.ExitCode() == RAMBudgetExitCode ||
+			exit.ExitCode() == GPUOutOfMemoryExitCode && (log.counterPhase == "decoding" || len(r.ReferenceImages) > 0)) {
 			// Reduce resident latents on the current backend before changing placement.
 			// The decoder phase survives tensor-load messages and requires no UI listener.
-			if remaining := min(s.group, len(s.plan.Outputs)-s.next); remaining > 1 {
-				s.group = remaining / 2
+			// A streaming writer can publish all but the last edit before the
+			// failure. Reopen that final seed once without grouped state.
+			remaining := min(s.group, len(s.plan.Outputs)-s.next)
+			if remaining > 1 || (remaining == 1 && s.group > 1 && len(r.ReferenceImages) > 0) {
+				s.group = max(1, remaining/2)
 				log.emit(Progress{Phase: "preparing", Message: "Reduzindo o grupo de imagens para respeitar a memória disponível."}, true)
 				continue
 			}
@@ -984,6 +990,9 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	}
 	cmd := exec.CommandContext(ctx, e.config.RunnerPath, args...)
 	if s := r.seriesRun; s != nil {
+		if mode != imageGPUResident && len(r.ReferenceImages) > 0 {
+			s.group = 1
+		}
 		spaceForGroup := func(group int) error {
 			return CheckDiskSpace(ctx, output, int64(min(group, len(s.plan.Outputs)-s.next))*OutputSpaceBudget(p.Width, p.Height, nil))
 		}
@@ -1333,7 +1342,7 @@ func isolatedEnvironment(config Config, jobDir string) []string {
 	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("WILDIMAGE_CUDA_WAIT")) == "" {
 		overrides["WILDIMAGE_CUDA_WAIT"] = "blocking"
 	}
-	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
+	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
 		overrides[key] = ""
 	}
 	// Filter the inherited environment once. Only keys need case folding;

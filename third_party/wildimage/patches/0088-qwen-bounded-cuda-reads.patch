@@ -1,0 +1,37 @@
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1183,6 +1183,11 @@
+     const int64_t t_start          = start_time;
+     int last_n_threads             = 1;
+     SDVersion imatrix_version      = (version_ == VERSION_COUNT) ? get_sd_version() : version_;
++    // Read unchanged weights into a bounded transfer window on staged CUDA
++    // loads. Converted tensors still use their complete source and destination.
++    const char* window = std::getenv("WILDIMAGE_QWEN_WINDOWED_READS");
++    const bool staged_upload = staged_video || (target_tensor_names && imatrix_version == VERSION_QWEN_IMAGE_2_1 &&
++                                                (!window || window[0] != '0'));
+ 
+     for (size_t file_index = 0; file_index < file_data.size(); ++file_index) {
+         auto& fdata                  = file_data[file_index];
+@@ -1337,18 +1342,18 @@
+                     // Some staged components intentionally use buffered file I/O.
+                     // Each worker needs only one transfer window for unchanged weights.
+                     // Split CUDA buffers and tensors that require conversion keep their own loaders.
+-                    auto grow_scratch = [staged_video](auto& storage, size_t bytes) {
++                    auto grow_scratch = [staged_upload](auto& storage, size_t bytes) {
+                         if (bytes <= storage.size()) return;
+                         // Each read or conversion overwrites the scratch data. Release the old
+                         // allocation first so growth cannot temporarily consume two buffers.
+-                        if (staged_video && bytes > storage.capacity()) {
++                        if (staged_upload && bytes > storage.capacity()) {
+                             std::decay_t<decltype(storage)> empty;
+                             storage.swap(empty);
+                         }
+                         storage.resize(bytes);
+                     };
+                     constexpr size_t upload_window = staged_upload_window;
+-                    if (!mmapped && !is_zip && staged_video && nbytes_to_read > upload_window &&
++                    if (!mmapped && !is_zip && staged_upload && nbytes_to_read > upload_window &&
+                         dst_tensor->buffer && !ggml_backend_buffer_is_host(dst_tensor->buffer) &&
+                         tensor_storage.type == dst_tensor->type && nbytes_to_read == ggml_nbytes(dst_tensor) &&
+                         !tensor_storage.is_f64 && !tensor_storage.is_i64 &&
