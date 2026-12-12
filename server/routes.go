@@ -770,6 +770,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		// A raw prompt gives no way to tell where the response starts, so the
 		// format applies from its first token.
 		var thinkingClose []string
+		var parsedCalls []api.ToolCall
 		if !req.Raw {
 			thinkingClose = thinkingCloseForCompletion(builtinParser, thinkTagParser)
 		}
@@ -820,11 +821,14 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				}
 				res.Response = content
 				res.Thinking = thinking
-				if cr.Done && len(toolCalls) > 0 {
-					res.ToolCalls = toolCalls
+				// Generate returns calls on its terminal frame. A parser can
+				// finish several calls before the runner sends that frame.
+				parsedCalls = append(parsedCalls, toolCalls...)
+				if cr.Done {
+					res.ToolCalls = parsedCalls
 				}
 			} else if thinkTagParser != nil {
-				thinking, content := thinkTagParser.AddContent(cr.Content)
+				thinking, content := thinkTagParser.AddChunk(cr.Content, cr.Done)
 				res.Thinking = thinking
 				res.Response = content
 			}
@@ -3667,7 +3671,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			}
 
 			if thinkTagParser != nil {
-				thinkingContent, remainingContent := thinkTagParser.AddContent(res.Message.Content)
+				thinkingContent, remainingContent := thinkTagParser.AddChunk(res.Message.Content, r.Done)
 				if thinkingContent == "" && remainingContent == "" && !r.Done && len(res.Logprobs) == 0 {
 					// need to accumulate more to decide what to send
 					sendBufferedProgress("buffered_output")
@@ -4017,7 +4021,7 @@ func filterThinkTags(msgs []api.Message, m *Model) []api.Message {
 					OpeningTag: "<think>",
 					ClosingTag: "</think>",
 				}
-				_, content := thinkTagParser.AddContent(msg.Content)
+				_, content := thinkTagParser.AddChunk(msg.Content, true)
 				// A short answer can be a view into a long historical trace.
 				if len(msg.Content) > 4096 && len(content) < len(msg.Content)/2 {
 					content = strings.Clone(content)

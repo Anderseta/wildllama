@@ -1951,7 +1951,6 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 		return false
 	}
 
-	// Don't reload runner if num_gpu=-1 was provided
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
 	// A successful RAM recovery can serve the next turn without first repeating
@@ -1973,7 +1972,10 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 	if runner.useMMapAuto && optsNew.UseMMap == nil {
 		optsNew.UseMMap = optsExisting.UseMMap
 	}
-	if optsNew.NumGPU < 0 {
+	// The stored value is the requested placement, before native fitting.
+	// Returning to automatic placement must drop a previous explicit CPU
+	// or partial GPU limit. Treat only two auto selections as equivalent.
+	if optsExisting.NumGPU < 0 && optsNew.NumGPU < 0 {
 		optsExisting.NumGPU = -1
 		optsNew.NumGPU = -1
 	}

@@ -132,3 +132,45 @@ func TestLlamaServerMemoryErrorFramesAbortChatAndCompletion(t *testing.T) {
 		})
 	}
 }
+
+type failedRoundTrip struct {
+	status *StatusWriter
+	fresh  bool
+}
+
+func (tr failedRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		r.Body.Close()
+	}
+	if r.URL.Path == "/health" {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{\"status\":\"ok\"}"))}, nil
+	}
+	if tr.fresh {
+		_, _ = io.WriteString(tr.status, "CUDA error: out of memory on current request\n")
+	}
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestLlamaServerRequestFailureExcludesOldOOM(t *testing.T) {
+	for _, endpoint := range []string{"chat", "completion", "decision"} {
+		for _, fresh := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fresh=%t", endpoint, fresh), func(t *testing.T) {
+				status := NewStatusWriter(io.Discard)
+				_, _ = io.WriteString(status, "CUDA error: out of memory on prior request\n")
+				runner := &llamaServerRunner{status: status, client: &http.Client{Transport: failedRoundTrip{status, fresh}}, sem: semaphore.NewWeighted(1), options: api.DefaultOptions()}
+				var err error
+				switch endpoint {
+				case "chat":
+					err = runner.Chat(t.Context(), ChatRequest{}, func(ChatResponse) {})
+				case "completion":
+					err = runner.Completion(t.Context(), CompletionRequest{Prompt: "hello"}, func(CompletionResponse) {})
+				case "decision":
+					_, _, err = runner.SystemOne(t.Context(), []byte("{}"), []byte("{}"), nil)
+				}
+				if err == nil || IsOutOfMemory(err) != fresh || strings.Contains(err.Error(), "prior request") || !strings.Contains(err.Error(), "unexpected EOF") {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			})
+		}
+	}
+}

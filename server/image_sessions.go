@@ -344,8 +344,12 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 		v.ownedDirectories = map[string]imageOwnedDirectory{}
 	}
 	owners := map[string]string{}
+	stopping := map[string]bool{}
 	for _, job := range v.jobs {
 		owners[job.ID] = job.SessionID
+		if job.executing {
+			stopping[job.SessionID] = true
+		}
 	}
 	for key, asset := range v.assets {
 		if asset.SessionID == "" && owners[asset.JobID] != "" {
@@ -362,12 +366,14 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 	}
 	protected := map[string]bool{}
 	for key, asset := range v.assets {
-		if asset.SessionID == "" || !v.deletedSessions[asset.SessionID] {
+		// A separate deletion may have fenced its chat while the runner
+		// still owns files. Its own waiter will collect them after shutdown.
+		if asset.SessionID == "" || !v.deletedSessions[asset.SessionID] || stopping[asset.SessionID] {
 			protected[key] = true
 		}
 	}
 	for _, job := range v.jobs {
-		if !v.deletedSessions[job.SessionID] {
+		if !v.deletedSessions[job.SessionID] || stopping[job.SessionID] {
 			for _, ref := range imageJobReferences(job) {
 				protected[ref] = true
 			}
@@ -422,7 +428,7 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 		}
 	}
 	for jobID, dir := range v.ownedDirectories {
-		if v.deletedSessions[dir.SessionID] {
+		if v.deletedSessions[dir.SessionID] && !stopping[dir.SessionID] {
 			directories[directory{dir.Root, jobID}] = true
 			// Directory ownership survives pruning of the bounded job history.
 			if _, exists := owners[jobID]; !exists {

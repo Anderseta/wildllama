@@ -1043,12 +1043,16 @@ func TestLlamaServerCompletionLengthStop(t *testing.T) {
 
 func TestLlamaServerStatusErrorMessageIncludesOOMStatus(t *testing.T) {
 	status := &StatusWriter{}
-	status.SetLastError("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
+	start := status.memoryFailureVersion()
+	_, _ = status.Write([]byte("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)\n"))
 	runner := &llamaServerRunner{
 		status: status,
 	}
 
-	got := runner.statusErrorMessage([]byte(`{"error":{"message":"Compute error."}}`))
+	got := runner.statusErrorMessage([]byte(`{"error":{"message":"Compute error."}}`), start)
+	if stale := runner.statusErrorMessage([]byte("invalid grammar"), status.memoryFailureVersion()); stale != "invalid grammar" {
+		t.Fatalf("previous OOM leaked into a later error: %q", stale)
+	}
 	if !strings.HasPrefix(got, "Compute error.\n") {
 		t.Fatalf("expected llama-server's error message, got %q", got)
 	}

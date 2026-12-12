@@ -812,6 +812,76 @@ func TestCompactionPreservesToolSearchStateAndAcceptsWebSearchHistory(t *testing
 	}
 }
 
+func TestCompactionReplaysReasoningOnOriginalTurn(t *testing.T) {
+	plan, err := PrepareStandaloneCompaction([]byte(`{"model":"test","input":[
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"first"},{"type":"summary_text","text":"second"}]},
+		{"type":"message","role":"assistant","content":"answer"}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+		"summary": "Prior context", "retain_item_ids": []string{"item_000001", "item_000002"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := payloadToResponsesItems(decodeResultPayload(t, result))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{"model": "test", "input": items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request ResponsesRequest
+	if err := json.Unmarshal(body, &request); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The summary tool pair should be followed by one assistant turn.
+	if len(chat.Messages) != 3 || chat.Messages[2].Content != "answer" || chat.Messages[2].Thinking != "first\nsecond" {
+		t.Fatalf("unexpected replay: %+v", chat.Messages)
+	}
+}
+
+func TestCompactionRejectsUnfinishedSummary(t *testing.T) {
+	plan, err := PrepareStandaloneCompaction([]byte(`{"model":"test","input":"hello"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := compactionResponseBody(t, map[string]any{"summary": "partial"})
+	for _, tc := range []struct {
+		name   string
+		change func(*ResponsesResponse)
+	}{
+		{"incomplete response", func(r *ResponsesResponse) { r.Status = "incomplete" }},
+		{"unfinished tool call", func(r *ResponsesResponse) { r.Output[0].Status = "in_progress" }},
+		{"reported error", func(r *ResponsesResponse) { r.Error = &ResponsesError{Code: "server_error"} }},
+		{"truncation", func(r *ResponsesResponse) {
+			r.IncompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var response ResponsesResponse
+			if err := json.Unmarshal(body, &response); err != nil {
+				t.Fatal(err)
+			}
+			tc.change(&response)
+			modified, err := json.Marshal(response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := plan.Complete(modified); err == nil {
+				t.Fatal("accepted a partial summary")
+			}
+		})
+	}
+}
+
 func TestCompactionRejectsInvalidToolStateAndSelections(t *testing.T) {
 	t.Run("orphan result", func(t *testing.T) {
 		body := []byte(`{"model":"test","stream":true,"input":[{"type":"function_call_output","call_id":"missing","output":"x"},{"type":"compaction_trigger"}]}`)

@@ -100,18 +100,20 @@ func (m *MessageParam) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	m.Role = raw.Role
-
+	var blocks []ContentBlock
 	// A missing field is invalid. JSON null historically normalizes to empty text.
 	if len(raw.Content) != 0 && (raw.Content[0] == '"' || raw.Content[0] == 'n') {
 		var text string
 		if err := json.Unmarshal(raw.Content, &text); err != nil {
 			return err
 		}
-		m.Content = []ContentBlock{{Type: "text", Text: &text}}
-		return nil
+		blocks = []ContentBlock{{Type: "text", Text: &text}}
+	} else if err := json.Unmarshal(raw.Content, &blocks); err != nil {
+		return err
 	}
-	return json.Unmarshal(raw.Content, &m.Content)
+	// Unmarshalling into reused slice elements can carry a prior tool ID or input.
+	*m = MessageParam{Role: raw.Role, Content: blocks}
+	return nil
 }
 
 // ContentBlock represents a content block in a message.
@@ -1036,6 +1038,27 @@ func convertToolResultContent(content any) (string, []api.ImageData, error) {
 		return "", nil, nil
 	case string:
 		return c, nil, nil
+	case []ContentBlock:
+		var text strings.Builder
+		var images []api.ImageData
+		for _, block := range c {
+			switch block.Type {
+			case "text":
+				if block.Text != nil {
+					text.WriteString(*block.Text)
+				}
+			case "image":
+				if block.Source == nil {
+					return "", nil, errors.New("invalid tool_result image source")
+				}
+				img, err := resolveImageSource(block.Source)
+				if err != nil {
+					return "", nil, err
+				}
+				images = append(images, img)
+			}
+		}
+		return text.String(), images, nil
 	case []any:
 		var text strings.Builder
 		var images []api.ImageData

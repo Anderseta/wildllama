@@ -213,8 +213,15 @@ func (v *imageService) videoGallery(c *gin.Context, day, zone string, loc *time.
 		if len(clips) == 0 || c.Query("token") != videoDayToken(day, zone, clips) {
 			return 409, gin.H{"error": "Os vídeos do dia mudaram. Atualize e confirme novamente."}
 		}
+		// Publication can precede text restoration. Check the entire
+		// selection under the same lock before unlinking the first clip.
 		for _, r := range clips {
-			if err := v.deleteVideoLocked(r); err != nil {
+			if err := v.canDeleteVideoLocked(r); err != nil {
+				return 409, gin.H{"error": err.Error()}
+			}
+		}
+		for _, r := range clips {
+			if err := v.removeVideoLocked(r); err != nil {
 				return 409, gin.H{"error": err.Error()}
 			}
 		}
@@ -262,7 +269,7 @@ func openVideoRoot(r videoRecord) (*os.Root, error) {
 	}
 	return root, nil
 }
-func (v *imageService) deleteVideoLocked(r videoRecord) error {
+func (v *imageService) canDeleteVideoLocked(r videoRecord) error {
 	if v.jobHistoryError != nil {
 		return v.jobHistoryError
 	}
@@ -271,6 +278,10 @@ func (v *imageService) deleteVideoLocked(r videoRecord) error {
 			return errors.New("aguarde o encerramento da geração")
 		}
 	}
+	return nil
+}
+
+func (v *imageService) removeVideoLocked(r videoRecord) error {
 	record := v.videoRecordPath(r.ID)
 	pending := filepath.Join(v.root, "video-records", r.ID+".removing")
 	if err := os.Rename(record, pending); err != nil {
@@ -333,7 +344,10 @@ func (v *imageService) videoDetail(id string, remove bool) (int, any) {
 		return 500, gin.H{"error": err.Error()}
 	}
 	if remove {
-		if err := v.deleteVideoLocked(r.videoRecord); err != nil {
+		if err := v.canDeleteVideoLocked(r.videoRecord); err != nil {
+			return 409, gin.H{"error": err.Error()}
+		}
+		if err := v.removeVideoLocked(r.videoRecord); err != nil {
 			return 409, gin.H{"error": err.Error()}
 		}
 		if err := v.persistJobsLocked(); err != nil {

@@ -16,6 +16,7 @@ import (
 
 var (
 	errImageAssetInUse    = errors.New("Uma das imagens está em uso. Aguarde a geração terminar antes de excluir.")
+	errImageAssetResume   = errors.New("A imagem é necessária para retomar um vídeo. Conclua o vídeo ou descarte a tentativa salva antes de excluir a imagem.")
 	errImageAssetIdentity = errors.New("invalid managed image identity")
 )
 
@@ -23,6 +24,47 @@ func validImageDeletionAsset(asset imageAssetRecord) bool {
 	name := validImageAssetFilename(asset.Filename, asset.Input)
 	return imageSafeID(asset.JobID) && (asset.RequestID == "" || imageSafeID(asset.RequestID)) && name && asset.AssetID == asset.JobID+"/"+asset.Filename &&
 		filepath.IsAbs(asset.OutputRoot) && filepath.Clean(asset.Path) == filepath.Clean(filepath.Join(asset.OutputRoot, asset.relativePath()))
+}
+
+// Older receipts embedded a copy of the full prompt per output. A single
+// large series could exceed the old 16 MiB read cap. Decode one entry at a
+// time and validate the entire journal before exposing any deletion.
+func readImageDeletionJournal(r io.Reader) (map[string]imageAssetRecord, bool, error) {
+	invalid := errors.New("invalid image asset deletion journal")
+	decoder := json.NewDecoder(r)
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return nil, false, invalid
+	}
+	journal := make(map[string]imageAssetRecord)
+	legacy, pending := false, false
+	for decoder.More() {
+		key, err := decoder.Token()
+		id, ok := key.(string)
+		if err != nil || !ok {
+			return nil, false, invalid
+		}
+		var asset imageAssetRecord
+		if _, duplicate := journal[id]; duplicate || decoder.Decode(&asset) != nil {
+			return nil, false, invalid
+		}
+		if id != asset.AssetID || !validImageDeletionAsset(asset) {
+			return nil, false, errors.New("invalid image asset deletion identity")
+		}
+		if asset.Generation != nil {
+			asset.Generation = nil
+			legacy = true
+		}
+		pending = pending || !asset.DeletionCompleted
+		journal[id] = asset
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
+		return nil, false, invalid
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, false, invalid
+	}
+	// Recovery already rewrites the journal if any deletion was pending.
+	return journal, legacy && !pending, nil
 }
 
 // Keep a durable fence independently of the bounded task history. Cleanup can
@@ -37,23 +79,18 @@ func (v *imageService) loadImageAssetDeletions() {
 		v.assetDeleteErr = err
 		return
 	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, (16<<20)+1))
-	if err != nil || len(data) > 16<<20 || json.Unmarshal(data, &v.assetDeletions) != nil || v.assetDeletions == nil {
-		v.assetDeleteErr = errors.New("invalid image asset deletion journal")
+	journal, compact, err := readImageDeletionJournal(f)
+	f.Close()
+	if err != nil {
+		v.assetDeleteErr = err
 		return
 	}
-	for id, asset := range v.assetDeletions {
-		if id != asset.AssetID || !validImageDeletionAsset(asset) {
-			v.assetDeleteErr = errors.New("invalid image asset deletion identity")
-			return
-		}
+	v.assetDeletions = journal
+	if len(journal) > 0 && v.finishImageAssetDeletionLocked() != nil {
+		return
 	}
-	if len(v.assetDeletions) > 0 {
-		v.assetDeleteErr = v.fenceImageAssetRequestsLocked()
-		if v.assetDeleteErr == nil {
-			v.assetDeleteErr = v.cleanupImageAssetDeletionsLocked()
-		}
+	if compact {
+		v.assetDeleteErr = writeImageJSON(filepath.Join(v.root, "deleted-assets.json"), journal)
 	}
 }
 
@@ -212,7 +249,7 @@ func imageAssetDeletionResponse(c *gin.Context, removed []string, err error) {
 	}
 	status := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, errImageAssetInUse):
+	case errors.Is(err, errImageAssetInUse), errors.Is(err, errImageAssetResume):
 		status = http.StatusConflict
 	case errors.Is(err, errImageAssetIdentity):
 		status = http.StatusBadRequest
@@ -248,6 +285,7 @@ func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch 
 		}
 		if _, exists := journal[asset.AssetID]; !exists {
 			asset.DeletionBatch = batch
+			asset.Generation = nil
 			journal[asset.AssetID] = asset
 		}
 		removed[asset.AssetID] = true
@@ -282,6 +320,12 @@ func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch 
 					return nil, errImageAssetInUse
 				}
 			}
+		} else if job.resumableStep() > 0 {
+			for _, ref := range jobRefs {
+				if removed[ref] {
+					return nil, errImageAssetResume
+				}
+			}
 		}
 		if selectedJobs[job.ID] {
 			refs = append(refs, jobRefs...)
@@ -304,6 +348,7 @@ func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch 
 				return nil, errImageAssetIdentity
 			}
 			input.DeletionBatch = batch
+			input.Generation = nil
 			journal[ref] = input
 			removed[ref] = true
 		}

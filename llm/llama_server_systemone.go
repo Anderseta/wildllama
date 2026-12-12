@@ -49,12 +49,13 @@ func (s *llamaServerRunner) SystemOne(ctx context.Context, state, questions json
 		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	memoryVersion := s.status.memoryFailureVersion()
 	res, err := s.httpClient().Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
-		if msg := s.lastErrMsg(); msg != "" {
+		if msg := s.status.memoryFailureSince(memoryVersion); msg != "" {
 			return nil, nil, fmt.Errorf("decision failed: %s: %w", msg, err)
 		}
 		return nil, nil, err
@@ -65,7 +66,7 @@ func (s *llamaServerRunner) SystemOne(ctx context.Context, state, questions json
 		return nil, nil, err
 	}
 	if res.StatusCode != http.StatusOK {
-		msg := s.statusErrorMessage(body)
+		msg := s.statusErrorMessage(body, memoryVersion)
 		// Decision models that read a whole prompt in one batch run with a batch
 		// as large as the context, so outgrowing it means outgrowing the context.
 		if strings.Contains(msg, "physical batch size") {

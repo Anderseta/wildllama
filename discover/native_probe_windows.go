@@ -3,6 +3,7 @@
 package discover
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -477,12 +478,29 @@ func procAny(dll *windows.DLL, names ...string) (*windows.Proc, error) {
 	return nil, errors.New(strings.Join(errs, "; "))
 }
 
-//nolint:govet // Windows Proc.Call returns C string pointers as uintptr.
+// GGML returns borrowed pointers to short, NUL-terminated device strings.
+// Copy only from our own process and stop on unreadable or unterminated
+// input. Aligned chunks avoid reading into the next page past the NUL.
 func windowsCString(ptr uintptr) string {
-	if ptr == 0 {
+	const maxBytes = 4096
+	const chunk = 256
+	if ptr == 0 || ptr > ^uintptr(0)-(maxBytes-1) {
 		return ""
 	}
-	return windows.BytePtrToString((*byte)(unsafe.Pointer(ptr)))
+	var buf [maxBytes]byte
+	for pos := uintptr(0); pos < maxBytes; {
+		addr := ptr + pos
+		n := min(chunk-addr%chunk, maxBytes-pos)
+		var read uintptr
+		if err := windows.ReadProcessMemory(windows.CurrentProcess(), addr, &buf[pos], n, &read); err != nil || read != n {
+			return ""
+		}
+		if i := bytes.IndexByte(buf[pos:pos+n], 0); i >= 0 {
+			return string(buf[:int(pos)+i])
+		}
+		pos += n
+	}
+	return ""
 }
 
 func byteCString(data []byte) string {

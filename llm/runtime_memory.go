@@ -30,6 +30,7 @@ func (s *llamaServerRunner) RuntimeMemory() api.RuntimeMemory {
 	} else {
 		result.AllocatedVRAMBytes = s.currentGPUBytesLocked(s.memGPU)
 	}
+	var draftHostKV uint64
 	if s.output != nil {
 		result.ProjectorState = s.output.projectorState
 		if s.output.projectorProgress != nil {
@@ -44,6 +45,7 @@ func (s *llamaServerRunner) RuntimeMemory() api.RuntimeMemory {
 			result.KVCommitted = &committed
 		}
 		result.WeightStreaming = result.WeightStreaming || s.output.boundedExpertCache > 0
+		result.GPU.WeightsBytes = s.output.boundedExpertCache
 		for key, value := range s.output.buffers {
 			buffers := &result.Host
 			if isGPUBuffer(key.backend) {
@@ -52,8 +54,14 @@ func (s *llamaServerRunner) RuntimeMemory() api.RuntimeMemory {
 			switch key.kind {
 			case "model":
 				buffers.WeightsBytes += value.bytes
+			case "experts":
+				buffers.WeightsBytes += value.bytes
+				result.WeightStreaming = true
 			case "KV":
 				buffers.KVBytes += value.bytes
+				if key.draft && buffers == &result.Host {
+					draftHostKV += value.bytes
+				}
 				result.KVCapacityBytes += max(value.bytes, value.capacityBytes)
 				result.KVGrowthObserved = result.KVGrowthObserved || value.growing
 			case "RS":
@@ -69,7 +77,7 @@ func (s *llamaServerRunner) RuntimeMemory() api.RuntimeMemory {
 	// They are not evidence of layer offload, nor are they resident process RAM.
 	hostKV := result.Host.KVBytes
 	if result.KVCommitted != nil {
-		hostKV = result.KVCommitted.HostBytes
+		hostKV = vramAdd(result.KVCommitted.HostBytes, draftHostKV)
 	}
 	if result.LayersObserved && result.TotalLayers > 0 && result.GPULayers == 0 {
 		result.Placement = "cpu"

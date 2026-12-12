@@ -116,6 +116,22 @@ func (s *Parser) AddContent(content string) (string, string) {
 	return content[:len(content)-k], ""
 }
 
+// AddChunk finishes any pending delimiter when the stream ends. A partial
+// opening tag is visible text. A partial closing tag belongs to reasoning.
+func (s *Parser) AddChunk(content string, done bool) (string, string) {
+	thought, answer := s.AddContent(content)
+	if done && s.pending.Len() != 0 {
+		if s.state == thinkingState_LookingForOpening {
+			answer += s.pending.String()
+		} else {
+			thought += s.pending.String()
+		}
+		s.pending.Reset()
+		s.leadingSpaceBytes = 0
+	}
+	return thought, answer
+}
+
 // An empty separator historically splits on UTF-8 rune boundaries.
 func cutTag(content, tag string) (string, string, bool) {
 	if tag != "" {

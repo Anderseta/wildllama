@@ -16,6 +16,7 @@ func TestMemoryAccountingFlashCachesAndAutoGrowth(t *testing.T) {
 		t.Run(fmt.Sprintf("pipe_chunk_%d", step), func(t *testing.T) {
 			runner := &llamaServerRunner{gpus: []ml.DeviceInfo{{Name: "CUDA0"}}}
 			w := &memoryParsingWriter{runner: runner, inner: io.Discard}
+			runner.output = w
 			transcript := "load_tensors: CUDA0 model buffer size = 2000.00 MiB\n" +
 				"llama_context: constructing llama_context\n" +
 				"llama_kv_cache: CUDA0 KV buffer size = 1632.00 MiB\n" +
@@ -43,6 +44,9 @@ func TestMemoryAccountingFlashCachesAndAutoGrowth(t *testing.T) {
 			}
 			if runner.vramByDevice["CUDA0"] != wantGPU || runner.memModelFileBacked != 2000*mib {
 				t.Fatal("expert cache lost from device accounting or counted as mirrored model weights")
+			}
+			if got := runner.RuntimeMemory().GPU.WeightsBytes; got != (2000+6688)*mib {
+				t.Fatalf("bounded experts missing from GPU weights: %d MiB", got/mib)
 			}
 		})
 	}
@@ -240,5 +244,127 @@ func TestMemoryAccountingIgnoresOversizedPartialLine(t *testing.T) {
 	_, _ = w.Write([]byte("load_tensors: CUDA0 model buffer size = 10.00 MiB\n"))
 	if len(w.tail) > 32768 || runner.memGPU != 10*1024*1024 {
 		t.Fatal("oversized line consumed memory or its suffix was parsed as a fresh record")
+	}
+}
+
+func TestMemoryAccountingSpeculativeSidecarDoesNotReplaceTarget(t *testing.T) {
+	const mib = uint64(1024 * 1024)
+	id := ml.DeviceID{ID: "0", Library: "CUDA"}
+	runner, w := kvRuntimeFixture()
+	runner.gpus = []ml.DeviceInfo{{DeviceID: id, Name: "CUDA0", TotalMemory: 16384 * mib}}
+	transcript := "using device CUDA0 (RTX) (0000:09:00.0) - 15174 MiB free\n" +
+		"moe_ram: host weight budget = 48318382080 bytes\n" +
+		"load_tensors: offloaded 41/41 layers to GPU\n" +
+		"load_tensors: CPU_Mapped model buffer size = 144.00 MiB\n" +
+		"0.03.312.233 I load_tensors:   CPU_Mapped model buffer size = 13428.00 MiB\n" +
+		"load_tensors: CUDA0 model buffer size = 5880.00 MiB\n" +
+		"moe_ram: locked all 28448.00 MiB of managed host weights; no weight reads during inference\n" +
+		"llama_context: constructing llama_context\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 40.00 MiB\n" +
+		"KV growth: 1024 initial cells, 81920 logical cells, 800.00 MiB virtual capacity\n" +
+		"llama_memory_recurrent: CUDA0 RS buffer size = 189.00 MiB\n" +
+		"operator (): creating indexer KV cache, size = 81920 cells\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 20.00 MiB\n" +
+		"KV growth: 1024 initial cells, 81920 logical cells, 200.00 MiB virtual capacity\n" +
+		"impl: CUDA0 MoE cache size = 200.00 MiB for 14748.00 MiB of host experts\n" +
+		"1.51.326.485 I impl:      CUDA0 MoE cache size =  5658.00 MiB for 14748.00 MiB of host experts\n" +
+		"sched_reserve: CUDA0 compute buffer size = 463.00 MiB\n" +
+		"common_speculative_init_result: loading draft model 'sidecar'\n" +
+		"using device CUDA0 (RTX) (0000:09:00.0) - 2797 MiB free\n" +
+		"load_tensors: offloaded 42/42 layers to GPU\n" +
+		"load_tensors: CUDA0 model buffer size = 548.00 MiB\n" +
+		"moe_ram: locked all 0.00 MiB of managed host weights; no weight reads during inference\n" +
+		"llama_context: constructing llama_context\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 6.00 MiB\n" +
+		"KV growth: 1024 initial cells, 81920 logical cells, 100.00 MiB virtual capacity\n" +
+		"sched_reserve: CUDA0 compute buffer size = 221.00 MiB\n" +
+		"srv load_model: speculative decoding context initialized\n" +
+		"sched_reserve: CUDA0 compute buffer size = 463.00 MiB\n" +
+		"wildllama_activity " + `{"kind":"kv_memory","scope":"target","gpu_bytes":104857600,"host_bytes":0,"capacity_bytes":1048576000}` + "\n"
+	for range 2 {
+		for i := 0; i < len(transcript); i += 19 {
+			_, _ = io.WriteString(w, transcript[i:min(i+19, len(transcript))])
+		}
+		got := runner.RuntimeMemory()
+		want := uint64(5880+189+5658+463+548+6+221+100) * mib
+		if got.GPULayers != 41 || got.TotalLayers != 41 || got.GPU.KVBytes != 66*mib || got.KVCapacityBytes != 1100*mib || got.AllocatedVRAMBytes != want || got.Host.WeightsBytes != 28448*mib {
+			t.Fatalf("draft replaced target or expert cache missing: %+v", got)
+		}
+		if total, gpu := runner.MemorySize(); gpu != want || total != want+28448*mib {
+			t.Fatalf("memory=%d/%d MiB, want %d/%d", total/mib, gpu/mib, want/mib+28448, want/mib)
+		}
+		if free := runner.GetDeviceInfos(t.Context())[0].FreeMemory; free != 15174*mib-want {
+			t.Fatalf("target allocations subtracted twice: free=%d MiB", free/mib)
+		}
+	}
+	// With allocator telemetry, managed VRAM already includes both contexts
+	// and the expert bank. The scheduler must never add those a second time.
+	runner.status = NewStatusWriter(io.Discard)
+	_, _ = io.WriteString(runner.status, "wildllama_activity {\"kind\":\"memory\",\"stage\":\"cuda\",\"memory\":{\"vram_bytes\":13958643712}}\n")
+	if total, gpu := runner.MemorySize(); gpu != 13312*mib || total != (13312+28448)*mib ||
+		runner.GetDeviceInfos(t.Context())[0].FreeMemory != (15174-13312)*mib || runner.VRAMByGPU(id) != gpu {
+		t.Fatalf("allocator memory counted twice: %d/%d MiB", total/mib, gpu/mib)
+	}
+}
+
+func TestMemoryAccountingAuxiliaryWeightsAreNotTargetMirrors(t *testing.T) {
+	const mib = uint64(1 << 20)
+	runner, w := kvRuntimeFixture()
+	_, _ = io.WriteString(w, "load_tensors: offloaded 41/41 layers to GPU\n"+
+		"load_tensors: CUDA0 model buffer size = 8000.00 MiB\n"+
+		"common_speculative_init_result: loading draft model 'sidecar'\n"+
+		"load_tensors: CUDA0 model buffer size = 320.00 MiB\n"+
+		"load_tensors: CPU_Mapped model buffer size = 128.00 MiB\n"+
+		"llama_kv_cache: CPU KV buffer size = 15.00 MiB\n"+
+		"srv load_model: speculative decoding context initialized\n"+
+		"wildllama_mmproj state=loading progress=0.5\n"+
+		"clip_model_loader: CUDA0 model buffer size = 256.00 MiB\n"+
+		"reserve_compute_meta: CPU compute buffer size = 24.00 MiB\n"+
+		"wildllama_mmproj state=loaded\n")
+	if runner.memModelFileBacked != 8000*mib || runner.memCPUMappedModel != 0 {
+		t.Fatal("draft/projector buffers were charged against the target file")
+	}
+	if total, gpu := runner.MemorySize(); gpu != 8576*mib || total != gpu+(128+15+24)*mib {
+		t.Fatalf("target masked auxiliary host buffers: total=%d gpu=%d MiB", total/mib, gpu/mib)
+	}
+	_, _ = io.WriteString(w, "wildllama_mmproj state=unloaded\n")
+	if total, gpu := runner.MemorySize(); gpu != 8320*mib || total != gpu+(128+15)*mib {
+		t.Fatalf("unloading projector changed draft: total=%d gpu=%d MiB", total/mib, gpu/mib)
+	}
+}
+
+func TestMemoryAccountingExpertStreamingWithoutBudget(t *testing.T) {
+	const mib = uint64(1 << 20)
+	runner, w := kvRuntimeFixture()
+	_, _ = io.WriteString(w, "load_tensors: offloaded 41/41 layers to GPU\n"+
+		"load_tensors: CPU_Mapped model buffer size = 256.00 MiB\n"+
+		"impl: CUDA0 MoE cache size = 32.00 MiB for 256.00 MiB of host experts\n")
+	if total, gpu := runner.MemorySize(); gpu != 32*mib || total != gpu+256*mib {
+		t.Fatalf("host experts masked by layer count: total=%d gpu=%d MiB", total/mib, gpu/mib)
+	}
+}
+
+func TestMemoryAccountingEmbeddedMTPAndHostKV(t *testing.T) {
+	const mib = uint64(1024 * 1024)
+	runner, w := kvRuntimeFixture()
+	_, _ = io.WriteString(w, "load_tensors: offloaded 42/42 layers to GPU\n"+
+		"load_tensors: CUDA0 model buffer size = 8000.00 MiB\n"+
+		"llama_context: constructing llama_context\n"+
+		"llama_kv_cache: CPU KV buffer size = 25.00 MiB\n"+
+		"common_speculative_init_result: creating MTP draft context against the target model 'target'\n"+
+		"llama_context: constructing llama_context\n"+
+		"llama_kv_cache: CPU KV buffer size = 3.00 MiB\n"+
+		"srv llama_server: model loaded\n"+
+		"wildllama_activity "+`{"kind":"kv_memory","scope":"target","gpu_bytes":0,"host_bytes":52428800,"capacity_bytes":1048576000}`+"\n")
+	if total, gpu := runner.MemorySize(); gpu != 8000*mib || total != 8053*mib || runner.RuntimeMemory().Host.KVBytes != 28*mib {
+		t.Fatalf("target commitment replaced draft: %d/%d, %+v", total, gpu, runner.RuntimeMemory())
+	}
+	_, _ = io.WriteString(w, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":0,\"host_bytes\":0,\"capacity_bytes\":1048576000}\n")
+	if total, _ := runner.MemorySize(); total != 8003*mib || runner.RuntimeMemory().Placement != "offload" {
+		t.Fatal("target released its host KV, but draft host KV is still active")
+	}
+	_, _ = io.WriteString(w, "llama_context: constructing llama_context\n")
+	if total, _ := runner.MemorySize(); total != 8000*mib {
+		t.Fatal("replacement retained previous draft")
 	}
 }

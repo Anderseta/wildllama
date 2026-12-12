@@ -157,6 +157,8 @@ type llamaServerRunner struct {
 	memModelFileBacked     uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
 	memCPUMappedModel      uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	moeRAMWeightLimit      uint64 // bounded locked host-weight cache; zero preserves normal mmap accounting
+	memAuxiliaryHost       uint64 // non-context host buffers outside the target GGUF (draft and projector)
+	memHostExperts         bool   // a GPU expert cache can serve host weights even with all layers on GPU
 	gpuLayers              uint64 // model layers loaded on GPU, parsed from llama-server logs
 	layerPlacementObserved bool   // only a final native offload line confirms placement
 	gpuLayerOverflow       int    // number of GPU-selected layers partially overflowed to CPU
@@ -1558,6 +1560,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memGPU = 0
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
+	s.memAuxiliaryHost, s.memHostExperts = 0, false
 	s.moeRAMWeightLimit = 0
 	s.gpuLayers = 0
 	s.totalLayers = s.launch.modelLayers
@@ -1579,6 +1582,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 		s.output.discardingLine = false
 		s.output.kvCacheGroup = ""
 		s.output.hasContextBuffers = false
+		s.output.draftLoading = false
 		s.output.boundedExpertCache = 0
 		s.output.kvCommitted = nil
 		s.output.projectorState = ""
@@ -1930,6 +1934,7 @@ func (s *llamaServerRunner) convertSchemaGrammar(ctx context.Context, schema jso
 	if id := api.RequestID(ctx); id != "" {
 		serverReq.Header.Set("X-Request-ID", id)
 	}
+	memoryVersion := s.status.memoryFailureVersion()
 	res, err := s.httpClient().Do(serverReq)
 	if err != nil {
 		return "", fmt.Errorf("llama-server grammar request failed: %w", err)
@@ -1940,7 +1945,7 @@ func (s *llamaServerRunner) convertSchemaGrammar(ctx context.Context, schema jso
 		return "", fmt.Errorf("failed reading llama-server grammar response: %w", err)
 	}
 	if res.StatusCode >= 400 {
-		return "", api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(resBody)}
+		return "", api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(resBody, memoryVersion)}
 	}
 	var lsRes struct {
 		Grammar string `json:"generation_settings/grammar"`
@@ -2246,10 +2251,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return ctx.Err()
 		}
 		slog.Error("llama-server completion error", "error", err)
-		if msg := s.lastErrMsg(); msg != "" {
-			return fmt.Errorf("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details: %s", msg)
-		}
-		return errors.New("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details")
+		return s.incompleteStreamError(ctx, "completion", err, memoryVersion)
 	}
 	defer res.Body.Close()
 
@@ -2394,24 +2396,22 @@ func (s *llamaServerRunner) incompleteStreamError(ctx context.Context, kind stri
 		message += ": " + readErr.Error()
 	}
 	if s.HasExited() {
-		if detail := s.lastErrMsg(); detail != "" {
+		// LastError spans the lifetime of the runner. Only attach memory
+		// errors observed on this request, via runtimeStreamError below.
+		if detail := s.lastErrMsg(); detail != "" && !IsOutOfMemoryMessage(detail) {
 			message += ": " + detail
 		}
 	}
 	return s.runtimeStreamError(message, memoryVersion, http.StatusInternalServerError)
 }
 
-func (s *llamaServerRunner) statusErrorMessage(body []byte) string {
+func (s *llamaServerRunner) statusErrorMessage(body []byte, memoryVersion uint64) string {
 	errMsg := extractLlamaServerErrorMessage(body)
 	if errMsg == "" {
 		errMsg = strings.TrimSpace(string(body))
 	}
-	statusMsg := s.lastErrMsg()
-	if statusMsg == "" {
-		return errMsg
-	}
-
-	if IsOutOfMemoryMessage(statusMsg) && !strings.Contains(strings.ToLower(errMsg), strings.ToLower(statusMsg)) {
+	statusMsg := s.status.memoryFailureSince(memoryVersion)
+	if statusMsg != "" && !strings.Contains(strings.ToLower(errMsg), strings.ToLower(statusMsg)) {
 		return strings.TrimSpace(errMsg + "\n" + statusMsg)
 	}
 
@@ -2581,6 +2581,7 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 		serverReq.Header.Set("X-Request-ID", id)
 	}
 
+	memoryVersion := s.status.memoryFailureVersion()
 	res, err := s.httpClient().Do(serverReq)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -2595,7 +2596,7 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("failed reading llama-server template response: %w", err)
 	}
 	if res.StatusCode >= 400 {
-		return llamaServerApplyTemplateResponse{}, api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return llamaServerApplyTemplateResponse{}, api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes, memoryVersion)}
 	}
 
 	var lsResp llamaServerApplyTemplateResponse
@@ -2691,10 +2692,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			return ctx.Err()
 		}
 		slog.Error("llama-server chat error", "error", err)
-		if msg := s.lastErrMsg(); msg != "" {
-			return fmt.Errorf("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details: %s", msg)
-		}
-		return errors.New("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details")
+		return s.incompleteStreamError(ctx, "chat", err, memoryVersion)
 	}
 	defer res.Body.Close()
 
@@ -3726,6 +3724,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	}
 	memModelFileBacked := s.memModelFileBacked
 	memCPUMappedModel := s.memCPUMappedModel
+	auxiliaryHost, hostExperts := s.memAuxiliaryHost, s.memHostExperts
 	moeRAMWeightLimit := s.moeRAMWeightLimit
 	totalLayers := s.totalLayers
 	gpuLayers := s.gpuLayers
@@ -3754,9 +3753,10 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 				host -= min(host, memCPUMappedModel, memModelFileBacked-modelSize)
 			}
 		}
-		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 && moeRAMWeightLimit == 0 {
-			// Full layer offload can still use host KV pages or recurrent state.
-			host = 0
+		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 && moeRAMWeightLimit == 0 && !hostExperts {
+			// The layer count only describes the target. KV and recurrent
+			// state for both contexts are already tracked in currentHost.
+			host = auxiliaryHost
 		}
 		return vramAdd(host, currentHost, vram), vram
 	}
@@ -3787,6 +3787,7 @@ type memoryParsingWriter struct {
 	discardingLine     bool
 	kvCacheGroup       string
 	hasContextBuffers  bool
+	draftLoading       bool
 	boundedExpertCache uint64
 	lastKVBuffer       *memoryBufferKey
 	kvCommitted        *api.RuntimeKVCommitment
@@ -3799,6 +3800,7 @@ type memoryBufferKey struct {
 	backend    string
 	kind       string
 	cacheGroup string
+	draft      bool
 }
 
 type memoryBuffer struct {
@@ -3817,6 +3819,8 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
 // bufferSizeRegex matches llama-server buffer size lines and captures the
 // component so repeated fit/probe values can be replaced by the final load.
 var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
+var residentExpertCacheRegex = regexp.MustCompile(`impl:\s+(\S+)\s+MoE cache size =\s+([\d.]+) MiB for [\d.]+ MiB of host experts`)
+var residentHostWeightsRegex = regexp.MustCompile(`moe_ram: locked all ([\d.]+) MiB of managed host weights;`)
 var boundedExpertCacheRegex = regexp.MustCompile(`gpu-exclusive:\s+([\d.]+)\s+MiB bounded expert cache`)
 
 var (
@@ -3886,13 +3890,19 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 
 func (w *memoryParsingWriter) resetContextMemoryLocked() {
 	for key := range w.buffers {
-		if key.kind == "KV" || key.kind == "RS" {
+		// A replacement target invalidates both contexts. Constructing
+		// a draft only replaces the draft context, never the target.
+		contextBuffer := key.kind == "KV" || key.kind == "RS" || key.kind == "experts"
+		if (!w.draftLoading && key.draft) || (contextBuffer && key.draft == w.draftLoading) {
 			delete(w.buffers, key)
 		}
 	}
-	w.kvCacheGroup, w.hasContextBuffers, w.boundedExpertCache = "", false, 0
+	w.kvCacheGroup, w.hasContextBuffers = "", false
 	w.lastKVBuffer = nil
-	w.kvCommitted = nil
+	if !w.draftLoading {
+		w.boundedExpertCache = 0
+		w.kvCommitted = nil
+	}
 	w.updateRunnerMemoryLocked()
 }
 
@@ -3903,6 +3913,21 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	if w.observeProjectorMemoryLocked(b) {
 		return
 	}
+	// The server logs both embedded and external drafts through the same
+	// pipe. Each has its own context, but only the target describes model
+	// placement and the device headroom before the first allocation.
+	if bytes.Contains(b, []byte("common_speculative_init_result: loading draft model ")) ||
+		bytes.Contains(b, []byte("common_speculative_init_result: creating MTP draft context ")) {
+		w.draftLoading = true
+		w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
+		return
+	}
+	if w.draftLoading && (bytes.Contains(b, []byte("speculative decoding context initialized")) ||
+		bytes.Contains(b, []byte("llama_server: model loaded")) || bytes.Contains(b, []byte("load_model: loading model "))) {
+		w.draftLoading = false
+		w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
+		return
+	}
 	if bytes.Contains(b, []byte("llama_context: constructing llama_context")) {
 		w.resetContextMemoryLocked()
 	}
@@ -3911,33 +3936,57 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	if bytes.Contains(b, []byte("creating indexer KV cache")) {
 		w.kvCacheGroup = "indexer"
 	}
-	if match := moeRAMWeightLimitRegex.FindSubmatch(b); match != nil {
-		if limit, err := strconv.ParseUint(string(match[1]), 10, 64); err == nil {
-			w.runner.moeRAMWeightLimit = limit
-		}
-	}
-	if match := deviceFreeRegex.FindSubmatch(b); match != nil {
-		devName := string(match[1])
-		if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
-			if w.runner.systemFreeAtLoad == nil {
-				w.runner.systemFreeAtLoad = make(map[string]uint64)
+	if !w.draftLoading {
+		if match := moeRAMWeightLimitRegex.FindSubmatch(b); match != nil {
+			if limit, err := strconv.ParseUint(string(match[1]), 10, 64); err == nil {
+				w.runner.moeRAMWeightLimit = limit
 			}
-			w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
+		}
+		if match := deviceFreeRegex.FindSubmatch(b); match != nil {
+			devName := string(match[1])
+			if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
+				if w.runner.systemFreeAtLoad == nil {
+					w.runner.systemFreeAtLoad = make(map[string]uint64)
+				}
+				w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
+			}
+		}
+		for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
+			loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
+			total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
+			if loadedErr == nil && totalErr == nil {
+				w.runner.gpuLayers = loaded
+				w.runner.totalLayers = total
+				w.runner.layerPlacementObserved = true
+			}
+		}
+		for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
+			overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
+			if err == nil && overflowing > 0 {
+				w.runner.gpuLayerOverflow += int(overflowing)
+			}
 		}
 	}
-	for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
-		loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
-		total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-		if loadedErr == nil && totalErr == nil {
-			w.runner.gpuLayers = loaded
-			w.runner.totalLayers = total
-			w.runner.layerPlacementObserved = true
+	if match := residentHostWeightsRegex.FindSubmatch(b); match != nil {
+		// CPU_Mapped can occur once per managed tensor. The native loader
+		// reports the actual locked aggregate once all ranges are ready.
+		if mib, err := strconv.ParseFloat(string(match[1]), 64); err == nil && mib > 0 {
+			key := memoryBufferKey{component: "load_tensors", backend: "CPU_Mapped", kind: "model", draft: w.draftLoading}
+			if w.buffers == nil {
+				w.buffers = make(map[memoryBufferKey]memoryBuffer)
+			}
+			w.buffers[key] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+			w.updateRunnerMemoryLocked()
 		}
 	}
-	for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
-		overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
-		if err == nil && overflowing > 0 {
-			w.runner.gpuLayerOverflow += int(overflowing)
+	if match := residentExpertCacheRegex.FindSubmatch(b); match != nil {
+		if mib, err := strconv.ParseFloat(string(match[2]), 64); err == nil {
+			key := memoryBufferKey{component: "impl", backend: string(match[1]), kind: "experts", draft: w.draftLoading}
+			if w.buffers == nil {
+				w.buffers = make(map[memoryBufferKey]memoryBuffer)
+			}
+			w.buffers[key] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+			w.updateRunnerMemoryLocked()
 		}
 	}
 	for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
@@ -3961,6 +4010,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 				backend:    string(match[2]),
 				kind:       kind,
 				cacheGroup: group,
+				draft:      w.draftLoading && !projector,
 			}
 			if projector {
 				key.component = "mmproj:" + key.component
@@ -3979,7 +4029,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 			w.buffers[*w.lastKVBuffer] = buffer
 		}
 	}
-	if match := boundedExpertCacheRegex.FindSubmatch(b); match != nil {
+	if match := boundedExpertCacheRegex.FindSubmatch(b); !w.draftLoading && match != nil {
 		if mib, err := strconv.ParseFloat(string(match[1]), 64); err == nil {
 			// Auto sizing replaces the initial bank. Keep it separate from
 			// the scheduler's compute buffers, which remain live as well.
@@ -3990,13 +4040,22 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
-	var total, gpu, modelFileBacked, cpuMappedModel uint64
+	var total, gpu, modelFileBacked, cpuMappedModel, auxiliaryHost uint64
+	hostExperts := w.boundedExpertCache > 0
 	byDevice := make(map[string]uint64)
 
 	for key, buffer := range w.buffers {
 		total += buffer.bytes
-		if key.kind == "model" {
-			onGPU := isGPUBuffer(key.backend)
+		onGPU := isGPUBuffer(key.backend)
+		if key.draft || strings.HasPrefix(key.component, "mmproj:") {
+			// A separate file cannot overlap the target's mapped span or
+			// consume its locked weight budget.
+			if !onGPU && key.kind != "KV" && key.kind != "RS" {
+				auxiliaryHost += buffer.bytes
+			}
+		} else if key.kind == "experts" {
+			hostExperts = true
+		} else if key.kind == "model" {
 			mmapBacked := strings.HasSuffix(key.backend, "_Mapped")
 			// Device copies and mmap views mirror the on-disk weights, so their
 			// spans can overlap and double-count on partial offload. Repacked or
@@ -4009,7 +4068,7 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 				cpuMappedModel += buffer.bytes
 			}
 		}
-		if isGPUBuffer(key.backend) {
+		if onGPU {
 			gpu += buffer.bytes
 			byDevice[deviceName(key.backend)] += buffer.bytes
 		}
@@ -4031,6 +4090,8 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	w.runner.memGPU = gpu
 	w.runner.memModelFileBacked = modelFileBacked
 	w.runner.memCPUMappedModel = cpuMappedModel
+	w.runner.memAuxiliaryHost = auxiliaryHost
+	w.runner.memHostExperts = hostExperts
 	w.runner.vramByDevice = byDevice
 }
 

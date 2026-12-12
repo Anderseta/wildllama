@@ -1279,9 +1279,26 @@ var optionFields = func() map[string]reflect.StructField {
 	return fields
 }()
 
+// JSON numbers arrive as float64 while FormatParams emits int64. Check the
+// exclusive upper bound before conversion: float64(MaxInt64) rounds to 2^63.
+func optionInteger(value any) (int, bool) {
+	switch n := value.(type) {
+	case int64:
+		return int(n), n >= math.MinInt && n <= math.MaxInt
+	case float64:
+		if n >= math.MinInt && n < -float64(math.MinInt) && n == math.Trunc(n) {
+			return int(n), true
+		}
+	}
+	return 0, false
+}
+
 func (opts *Options) FromMap(m map[string]any) error {
 	valueOpts := reflect.ValueOf(opts).Elem()
 	for key, val := range m {
+		if n, ok := val.(int); ok {
+			val = int64(n)
+		}
 		if key == "reasoning_budget" && val != nil {
 			var n float64
 			switch value := val.(type) {
@@ -1363,15 +1380,11 @@ func (opts *Options) FromMap(m map[string]any) error {
 
 			switch field.Kind() {
 			case reflect.Int:
-				switch t := val.(type) {
-				case int64:
-					field.SetInt(t)
-				case float64:
-					// when JSON unmarshals numbers, it uses float64, not int
-					field.SetInt(int64(t))
-				default:
+				n, ok := optionInteger(val)
+				if !ok {
 					return fmt.Errorf("option %q must be of type integer", key)
 				}
+				field.SetInt(int64(n))
 			case reflect.Bool:
 				val, ok := val.(bool)
 				if !ok {
@@ -1379,12 +1392,14 @@ func (opts *Options) FromMap(m map[string]any) error {
 				}
 				field.SetBool(val)
 			case reflect.Float32:
-				// JSON unmarshals to float64
-				val, ok := val.(float64)
-				if !ok {
-					return fmt.Errorf("option %q must be of type float32", key)
+				n, ok := val.(float64)
+				if f, native := val.(float32); native {
+					n, ok = float64(f), true
 				}
-				field.SetFloat(val)
+				if !ok || math.IsNaN(n) || math.IsInf(float64(float32(n)), 0) {
+					return fmt.Errorf("option %q must be a finite float32", key)
+				}
+				field.SetFloat(n)
 			case reflect.String:
 				val, ok := val.(string)
 				if !ok {
@@ -1392,6 +1407,10 @@ func (opts *Options) FromMap(m map[string]any) error {
 				}
 				field.SetString(val)
 			case reflect.Slice:
+				if native, ok := val.([]string); ok {
+					field.Set(reflect.ValueOf(slices.Clone(native)))
+					continue
+				}
 				// JSON unmarshals to []any, not []string
 				val, ok := val.([]any)
 				if !ok {
@@ -1410,19 +1429,20 @@ func (opts *Options) FromMap(m map[string]any) error {
 			case reflect.Pointer:
 				switch field.Type().Elem().Kind() {
 				case reflect.Bool:
+					if native, ok := val.(*bool); ok {
+						if native == nil {
+							continue
+						}
+						val = *native
+					}
 					val, ok := val.(bool)
 					if !ok {
 						return fmt.Errorf("option %q must be of type boolean", key)
 					}
 					field.Set(reflect.ValueOf(&val))
 				case reflect.Int:
-					var i int
-					switch t := val.(type) {
-					case int64:
-						i = int(t)
-					case float64:
-						i = int(t)
-					default:
+					i, ok := optionInteger(val)
+					if !ok {
 						return fmt.Errorf("option %q must be of type integer", key)
 					}
 					field.Set(reflect.ValueOf(&i))
@@ -1510,7 +1530,11 @@ func (d *Duration) UnmarshalJSON(b []byte) (err error) {
 		if t < 0 {
 			d.Duration = time.Duration(math.MaxInt64)
 		} else {
-			d.Duration = time.Duration(t * float64(time.Second))
+			ns := t * float64(time.Second)
+			if ns >= -float64(math.MinInt64) {
+				return fmt.Errorf("duration exceeds the maximum supported length")
+			}
+			d.Duration = time.Duration(ns)
 		}
 	case string:
 		d.Duration, err = time.ParseDuration(t)
@@ -1541,7 +1565,7 @@ func FormatParams(params map[string][]string) (map[string]any, error) {
 		switch opt.Type.Kind() {
 		case reflect.Float32:
 			floatVal, err := strconv.ParseFloat(vals[0], 32)
-			if err != nil {
+			if err != nil || math.IsNaN(floatVal) || math.IsInf(floatVal, 0) {
 				return nil, fmt.Errorf("invalid float value %s", vals)
 			}
 

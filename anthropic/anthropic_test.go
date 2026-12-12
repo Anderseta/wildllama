@@ -487,6 +487,37 @@ func TestFromMessagesRequest_WithToolResult(t *testing.T) {
 	}
 }
 
+func TestMessageParamReusedForAnotherCall(t *testing.T) {
+	var msg MessageParam
+	for _, body := range []string{
+		`{"role":"assistant","content":[{"type":"tool_use","name":"a","id":"call_1","input":{"x":1}}]}`,
+		`{"role":"assistant","content":[{"type":"tool_use","name":"b"}]}`,
+	} {
+		if err := json.Unmarshal([]byte(body), &msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if msg.Content[0].ID != "" || msg.Content[0].Input.Len() != 0 {
+		t.Fatalf("reused call metadata: %+v", msg.Content[0])
+	}
+}
+
+func TestTypedToolResultContent(t *testing.T) {
+	blocks := []ContentBlock{
+		{Type: "text", Text: ptr("before")},
+		{Type: "image", Source: &ImageSource{Type: "base64", Data: testImage}},
+		{Type: "text", Text: ptr("after")},
+	}
+	text, images, err := convertToolResultContent(blocks)
+	if err != nil || text != "beforeafter" || len(images) != 1 || base64.StdEncoding.EncodeToString(images[0]) != testImage {
+		t.Fatalf("typed tool result: text=%q images=%d err=%v", text, len(images), err)
+	}
+	blocks[1].Source = nil
+	if _, _, err := convertToolResultContent(blocks); err == nil {
+		t.Fatal("accepted tool result without an image source")
+	}
+}
+
 func TestFromMessagesRequest_WithToolResultImage(t *testing.T) {
 	imgData, _ := base64.StdEncoding.DecodeString(testImage)
 

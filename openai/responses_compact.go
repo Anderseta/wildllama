@@ -486,7 +486,9 @@ func messageToResponsesItems(message api.Message, standaloneName compactionFunct
 				"type": "function_call_output", "call_id": message.ToolCallID, "output": output,
 			})
 		}
-	} else if message.Content != "" || len(message.Images) > 0 || len(message.ToolCalls) == 0 {
+	} else if message.Content != "" || len(message.Images) > 0 || (len(message.ToolCalls) == 0 && message.Thinking == "") {
+		// A reasoning-only item belongs to the following answer or tool call.
+		// Emitting an empty assistant turn here would detach it during replay.
 		content, err := responsesContentValue(message.Content, message.Images)
 		if err != nil {
 			return nil, err
@@ -652,7 +654,10 @@ func compactionMessage(item ResponsesInputItem) (api.Message, string, error) {
 		return api.Message{Role: "assistant", Content: content}, "web_search_call", nil
 	case ResponsesReasoningInput:
 		var summary strings.Builder
-		for _, part := range value.Summary {
+		for i, part := range value.Summary {
+			if i > 0 {
+				summary.WriteByte('\n')
+			}
 			summary.WriteString(part.Text)
 		}
 		thinking := summary.String()
@@ -951,6 +956,11 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 	if err := json.Unmarshal(body, &response); err != nil {
 		return ResponsesCompactionResult{}, fmt.Errorf("invalid summary response: %w", err)
 	}
+	// A well-formed tool call can still be part of a truncated response.
+	// Keep accepting legacy responses that omit status entirely.
+	if response.Error != nil || response.IncompleteDetails != nil || (response.Status != "" && response.Status != "completed") {
+		return ResponsesCompactionResult{}, errors.New("summary response did not complete successfully")
+	}
 
 	var calls []ResponsesOutputItem
 	for _, item := range response.Output {
@@ -960,6 +970,9 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 	}
 	if len(calls) != 1 {
 		return ResponsesCompactionResult{}, fmt.Errorf("expected one %s call, got %d", CreateSummaryToolName, len(calls))
+	}
+	if calls[0].Status != "" && calls[0].Status != "completed" {
+		return ResponsesCompactionResult{}, fmt.Errorf("%s call did not complete successfully", CreateSummaryToolName)
 	}
 
 	arguments, ok := calls[0].Arguments.(string)

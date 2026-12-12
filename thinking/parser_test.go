@@ -28,6 +28,27 @@ func TestThinkingChunkBoundaries(t *testing.T) {
 	}
 }
 
+func TestLastChunkKeepsAmbiguousTextInItsChannel(t *testing.T) {
+	for _, tc := range []struct{ input, thought, answer string }{
+		{"  <thi", "", "  <thi"},
+		{"  ", "", "  "},
+		{"<think>text</thin", "text</thin", ""},
+		{"<think>text</think> <th", "text", "<th"},
+	} {
+		for split := 0; split <= len(tc.input); split++ {
+			p := Parser{OpeningTag: "<think>", ClosingTag: "</think>"}
+			a, b := p.AddChunk(tc.input[:split], false)
+			c, d := p.AddChunk(tc.input[split:], true)
+			if a+c != tc.thought || b+d != tc.answer {
+				t.Errorf("input %q split at %d: got (%q, %q)", tc.input, split, a+c, b+d)
+			}
+			if a, b := p.AddChunk("", true); a != "" || b != "" {
+				t.Errorf("repeated end emitted (%q, %q)", a, b)
+			}
+		}
+	}
+}
+
 func BenchmarkReasoningStream(b *testing.B) {
 	chunks := []string{"<th", "ink>", "  "}
 	for range 256 {
