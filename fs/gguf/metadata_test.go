@@ -11,7 +11,7 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
 
-func writeMetadataFixture(t *testing.T, kv gguftest.KV, tensors []*gguftest.Tensor) string {
+func writeMetadataFixture(t testing.TB, kv gguftest.KV, tensors []*gguftest.Tensor) string {
 	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "*.gguf")
 	if err != nil {

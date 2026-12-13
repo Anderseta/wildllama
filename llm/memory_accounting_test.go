@@ -333,6 +333,32 @@ func TestMemoryAccountingAuxiliaryWeightsAreNotTargetMirrors(t *testing.T) {
 	}
 }
 
+func TestManagedExpertRangesAndTelemetry(t *testing.T) {
+	const mib = uint64(1 << 20)
+	runner, w := kvRuntimeFixture()
+	const budget = "moe_ram: host weight budget = 268435456 bytes\n"
+	const first = "load_tensors: CPU_Mapped model buffer size = 192.00 MiB\n"
+	const last = "load_tensors: CPU_Mapped model buffer size = 96.00 MiB\n"
+	const activity = "wildllama_activity {\"kind\":\"phase\",\"message\":\"load_tensors: CPU_Mapped model buffer size = 999.00 MiB\"}\n"
+	for _, part := range []string{budget, first[:6], first[6:] + last + activity, "load_tensors: CUDA0 model buffer size = 512.00 MiB\n"} {
+		_, _ = io.WriteString(w, part)
+	}
+	if total, gpu := runner.MemorySize(); total != 768*mib || gpu != 512*mib {
+		t.Fatalf("managed buffers should charge only the weight budget: %d/%d", total, gpu)
+	}
+	if got := runner.RuntimeMemory().Host.WeightsBytes; got != 288*mib {
+		t.Fatalf("mapped ranges = %d", got)
+	}
+	_, _ = io.WriteString(w, budget+last)
+	if total, _ := runner.MemorySize(); total != (512+96)*mib {
+		t.Fatalf("previous load leaked into new weight budget: %d", total)
+	}
+	_, _ = io.WriteString(w, first+"moe_ram: locked all 240.00 MiB of managed host weights; no weight reads during inference\n")
+	if total, _ := runner.MemorySize(); total != (512+240)*mib {
+		t.Fatalf("locked aggregate did not replace ranges: %d", total)
+	}
+}
+
 func TestMemoryAccountingExpertStreamingWithoutBudget(t *testing.T) {
 	const mib = uint64(1 << 20)
 	runner, w := kvRuntimeFixture()

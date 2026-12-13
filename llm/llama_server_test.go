@@ -1453,6 +1453,14 @@ func TestBlackwellMoEPreset(t *testing.T) {
 	other := launch
 	other.modelPath = filepath.Join(root, "blobs", "sha256-"+strings.Repeat("b", 64))
 	checkOff(other)
+	split := launch
+	split.modelBlobPath = launch.modelPath
+	split.modelPath = filepath.Join(root, "blobs", ".ollama-split-test", "model-00001-of-00002.gguf")
+	if !blackwellMoESelected(split) {
+		t.Fatal("split alias lost the original blob's opt-in")
+	}
+	split.modelBlobPath = other.modelPath
+	checkOff(split)
 	other = launch
 	other.modelArch = "qwen35"
 	checkOff(other)
@@ -4446,14 +4454,14 @@ func TestFindLlamaServer(t *testing.T) {
 	_ = err
 }
 
-func loadTestGGUF(t *testing.T, kv gguftest.KV) *gguf.Model {
+func loadTestGGUF(t testing.TB, kv gguftest.KV) *gguf.Model {
 	t.Helper()
 
 	_, model := writeTestGGUF(t, kv, nil)
 	return model
 }
 
-func writeTestGGUF(t *testing.T, kv gguftest.KV, tensors []*gguftest.Tensor) (string, *gguf.Model) {
+func writeTestGGUF(t testing.TB, kv gguftest.KV, tensors []*gguftest.Tensor) (string, *gguf.Model) {
 	t.Helper()
 
 	f, err := os.CreateTemp(t.TempDir(), "*.gguf")

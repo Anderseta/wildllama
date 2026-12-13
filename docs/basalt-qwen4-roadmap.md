@@ -85,7 +85,8 @@ The transfer and replacement experiments are opt-in. Leave them unset for standa
 For a local per-model preset, create an empty file at
 `<OLLAMA_MODELS>/optimizations/sha256-<64 hex digits>.blackwell-moe`.
 Use the base model blob filename, including its `sha256-` prefix, followed by
-`.blackwell-moe`. Remove or rename the file to disable the preset. Both changes
+`.blackwell-moe`. For a split GGUF, use the first shard's original blob filename.
+Remove or rename the file to disable the preset. Both changes
 take effect on the next runner load. Aliases of the same weights share the marker.
 
 On one CUDA SM 12.0 GPU, the launcher selects Blackwell transport with frequency,

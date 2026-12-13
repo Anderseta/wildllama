@@ -3,6 +3,7 @@ package gguf_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -11,6 +12,21 @@ import (
 	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
+
+func BenchmarkReadExpertMetadata(b *testing.B) {
+	var tensors []*gguftest.Tensor
+	for i := range 1024 {
+		tensors = append(tensors, &gguftest.Tensor{Name: fmt.Sprintf("blk.%d.ffn_down.%d.weight", i/32, i%32), Type: gguf.TensorTypeF32, Shape: []uint64{2, 2, 1}, WriterTo: bytes.NewReader(make([]byte, 16))})
+	}
+	path := writeMetadataFixture(b, gguftest.KV{"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(32)}, tensors)
+	b.ReportAllocs()
+	for b.Loop() {
+		model, err := gguf.ReadModel(path, 1)
+		if err != nil || model.KV().NumTensors() != len(tensors) {
+			b.Fatal(err)
+		}
+	}
+}
 
 func TestReadModelAggregatesFiles(t *testing.T) {
 	primary := writeMetadataFixture(t, gguftest.KV{
@@ -111,6 +127,64 @@ func TestModelFilesAreCopies(t *testing.T) {
 	files[0] = "changed"
 	if got := model.Files()[0]; got != path {
 		t.Fatalf("file after mutating result = %q, want %q", got, path)
+	}
+}
+
+func TestReadModelChecksDeclaredSplit(t *testing.T) {
+	shard := func(i, count, total uint32) string {
+		return writeMetadataFixture(t, gguftest.KV{"general.architecture": "qwen4exp", "split.no": i, "split.count": count, "split.tensors.count": total},
+			[]*gguftest.Tensor{{Name: fmt.Sprintf("expert.%d", i), Type: gguf.TensorTypeF32, Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))}})
+	}
+	a, b := shard(0, 2, 2), shard(1, 2, 2)
+	f, err := gguf.Open(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.KeyValue("split.no").Uint() != 1 || f.KeyValue("split.count").Uint() != 2 {
+		t.Fatal("lazy GGUF reader did not resolve unqualified split keys")
+	}
+	if m, err := gguf.ReadModel(a, 1, b); err != nil || m.KV().NumTensors() != 2 {
+		t.Fatal("valid split rejected", err)
+	}
+	for _, paths := range [][]string{{a}, {b, a}, {a, shard(1, 3, 2)}, {a, shard(1, 2, 3)}, {shard(0, 2, 3), shard(1, 2, 3)}} {
+		if _, err := gguf.ReadModel(paths[0], 1, paths[1:]...); !errors.Is(err, gguf.ErrUnsupported) {
+			t.Errorf("invalid split accepted: %v", err)
+		}
+	}
+}
+
+func TestUnknownPrimaryCannotMaskConflictingGGUFShards(t *testing.T) {
+	shard := func(arch string, kind gguf.FileType) string {
+		return writeMetadataFixture(t, gguftest.KV{"general.architecture": arch, "general.file_type": uint32(kind)}, nil)
+	}
+	primary := shard("unknown", gguf.FileTypeUnknown)
+	second := shard("qwen4exp", gguf.FileTypeQ4_K_M)
+	for _, third := range []string{shard("llama", gguf.FileTypeQ4_K_M), shard("qwen4exp", gguf.FileTypeF16)} {
+		if _, err := gguf.ReadModel(primary, 1, second, third); !errors.Is(err, gguf.ErrUnsupported) {
+			t.Fatalf("conflicting shards: %v", err)
+		}
+	}
+}
+
+func TestTensorShapeStorageIsIndependent(t *testing.T) {
+	var tensors []*gguftest.Tensor
+	for i := range 350 {
+		tensors = append(tensors, &gguftest.Tensor{Name: fmt.Sprintf("expert.%d", i), Type: gguf.TensorTypeF32, Shape: []uint64{2, 2, 1}, WriterTo: bytes.NewReader(make([]byte, 16))})
+	}
+	path := writeMetadataFixture(t, gguftest.KV{"general.architecture": "llama"}, tensors)
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for i, tensor := range f.TensorInfos() {
+		if !slices.Equal(tensor.Shape, []uint64{2, 2, 1}) || cap(tensor.Shape) != 3 {
+			t.Fatalf("tensor %d: %v cap=%d", i, tensor.Shape, cap(tensor.Shape))
+		}
+	}
+	if err := f.Err(); err != nil {
+		t.Fatal(err)
 	}
 }
 

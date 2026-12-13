@@ -27,6 +27,117 @@ func clearEstimateCacheEnvironment(t *testing.T) {
 	}
 }
 
+func qwen4MemoryMetadata() gguftest.KV {
+	recurrent, ratios := make([]bool, 41), make([]uint32, 41)
+	for i := range recurrent {
+		recurrent[i] = i < 40 && (i+1)%4 != 0
+		if !recurrent[i] {
+			ratios[i] = 4
+		}
+	}
+	return gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.block_count": uint32(41),
+		"qwen4exp.nextn_predict_layers": uint32(1), "qwen4exp.expert_count": uint32(256),
+		"qwen4exp.context_length": uint32(1048576), "qwen4exp.embedding_length": uint32(2048),
+		"qwen4exp.attention.head_count": uint32(16), "qwen4exp.attention.head_count_kv": uint32(2),
+		"qwen4exp.attention.key_length": uint32(256), "qwen4exp.attention.value_length": uint32(256),
+		"qwen4exp.attention.recurrent_layers": recurrent, "qwen4exp.attention.compress_ratios": ratios,
+		"qwen4exp.attention.indexer.key_length": uint32(128), "qwen4exp.attention.indexer.top_k": uint32(2048),
+		"qwen4exp.ssm.conv_kernel": uint32(4), "qwen4exp.ssm.inner_size": uint32(4096),
+		"qwen4exp.ssm.state_size": uint32(128), "qwen4exp.ssm.group_count": uint32(16),
+		"qwen4exp.ple.layers": []uint32{1}, "qwen4exp.ple.conv_kernel": uint32(4),
+		"qwen4exp.ple.ngram_size": uint32(3), "qwen4exp.hyper_connection.count": uint32(4),
+	}
+}
+
+func TestEstimateServerVRAMQwen4IndexAndLoop(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	kv := qwen4MemoryMetadata()
+	model := loadTestGGUF(t, kv)
+	opts := api.DefaultOptions()
+	initial := 4096
+	opts.NumCtx, opts.KVCacheInitialTokens, opts.DraftNumPredict = 81920, &initial, 0
+	opts.RunnerEnv = map[string]string{"OLLAMA_KV_CACHE_TYPE": "f8_e4m3", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K": "f16", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V": "f16"}
+	const layer = uint64((2*256*2 + 2*128) * 81920)
+	const rs = uint64((3*(4096+2*16*128) + 128*4096) * 4)
+	const ple = uint64(3 * 3 * 4 * 2048 * 4)
+	base := EstimateServerVRAM("", model, opts, 1)
+	if !base.Valid || base.KV != 1000<<20 || base.InitialKV != 50<<20 || base.Recurrent != 30*rs+ple {
+		t.Fatalf("Qwen4: %+v", base)
+	}
+	opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] = "t3"
+	loop := EstimateServerVRAM("", model, opts, 1)
+	if !loop.Valid || loop.Weights != base.Weights || loop.KV != 18*layer || loop.Recurrent != 54*rs+ple {
+		t.Fatalf("T3: %+v", loop)
+	}
+	delete(opts.RunnerEnv, "WILDLLAMA_QWEN4_LOOP")
+	opts.DraftNumPredict = 2
+	opts.SpeculativeType = "draft-mtp"
+	mtp := EstimateServerVRAM("", model, opts, 1)
+	if !mtp.Valid || mtp.KV != base.KV+2*layer || mtp.InitialKV != base.InitialKV+2*layer || mtp.Recurrent != 3*base.Recurrent {
+		t.Fatalf("MTP: %+v", mtp)
+	}
+	opts.SpeculativeType = "none"
+	delete(kv, "qwen4exp.attention.recurrent_layers")
+	delete(kv, "qwen4exp.attention.compress_ratios")
+	raw := EstimateServerVRAM("", loadTestGGUF(t, kv), opts, 2)
+	if !raw.Valid || raw.KV != 1800<<20 || raw.Recurrent != 2*base.Recurrent {
+		t.Fatalf("unpooled: %+v", raw)
+	}
+	for _, bad := range []any{uint32(1), uint32(3), []uint32{4}, []uint32{0, 4, 8}} {
+		kv["qwen4exp.attention.compress_ratios"] = bad
+		if EstimateServerVRAM("", loadTestGGUF(t, kv), opts, 1).Valid {
+			t.Fatalf("bad pool: %v", bad)
+		}
+	}
+}
+
+func TestEstimateServerVRAMQwen4UnalignedIndex(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	kv := qwen4MemoryMetadata()
+	kv["qwen4exp.attention.indexer.key_length"] = uint32(80)
+	opts := api.DefaultOptions()
+	opts.NumCtx, opts.DraftNumPredict = 4096, 0
+	for _, tc := range []struct {
+		kind string
+		row  uint64
+	}{
+		{"q8_0", 32*34 + 2*80*2}, // 80 values cannot form whole Q8 blocks
+		{"f8_e4m3", 1024 + 2*80},
+	} {
+		opts.RunnerEnv = map[string]string{"OLLAMA_KV_CACHE_TYPE": tc.kind}
+		estimate := EstimateServerVRAM("", loadTestGGUF(t, kv), opts, 1)
+		if !estimate.Valid || estimate.KV != tc.row*10*4096 {
+			t.Fatalf("%s: %+v", tc.kind, estimate)
+		}
+	}
+}
+
+func BenchmarkEstimateMoE(b *testing.B) {
+	opts := api.DefaultOptions()
+	opts.NumCtx = 65536
+	opts.RunnerEnv = map[string]string{"OLLAMA_KV_CACHE_TYPE": "q8_0"}
+	for _, name := range []string{"Qwen4", "LayerArrays"} {
+		b.Run(name, func(b *testing.B) {
+			kv := qwen4MemoryMetadata()
+			if name == "LayerArrays" {
+				heads := make([]uint32, 128)
+				for i := range heads {
+					heads[i] = uint32(2 + i%2)
+				}
+				kv = gguftest.KV{"general.architecture": "llama", "llama.block_count": uint32(len(heads)), "llama.embedding_length": uint32(2048), "llama.attention.head_count": uint32(16), "llama.attention.head_count_kv": heads}
+			}
+			model := loadTestGGUF(b, kv)
+			b.ReportAllocs()
+			for b.Loop() {
+				if !EstimateServerVRAM("", model, opts, 1).Valid {
+					b.Fatal("invalid estimate")
+				}
+			}
+		})
+	}
+}
+
 func TestEstimateServerVRAMSparkHybrid(t *testing.T) {
 	clearEstimateCacheEnvironment(t)
 	pattern := make([]bool, 36)

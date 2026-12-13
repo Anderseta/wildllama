@@ -220,10 +220,16 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 			return nil, fmt.Errorf("split GGUF %q has invalid shard index", layer.From)
 		}
 		layerArchitecture := layer.GGUF.Architecture()
+		if architecture == "unknown" {
+			architecture = layerArchitecture
+		}
 		if architecture != "unknown" && layerArchitecture != "unknown" && layerArchitecture != architecture {
 			return nil, fmt.Errorf("split GGUF %q architecture does not match %q", layer.From, layers[0].From)
 		}
 		layerFileType := layer.GGUF.FileType()
+		if fileType == gguf.FileTypeUnknown {
+			fileType = layerFileType
+		}
 		if fileType != gguf.FileTypeUnknown && layerFileType != gguf.FileTypeUnknown && layerFileType != fileType {
 			return nil, fmt.Errorf("split GGUF %q file type does not match %q", layer.From, layers[0].From)
 		}
@@ -248,7 +254,11 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 		if index == 0 {
 			primary = layer
 		}
-		if layerTensorCount, ok := layer.GGUF.UintOK("split.tensors.count"); ok {
+		if layer.GGUF.Has("split.tensors.count") {
+			layerTensorCount, ok := layer.GGUF.UintOK("split.tensors.count")
+			if !ok {
+				return nil, fmt.Errorf("split GGUF %q has invalid split.tensors.count", layer.From)
+			}
 			if !hasExpectedTensors {
 				expectedTensors = layerTensorCount
 				hasExpectedTensors = true
@@ -261,11 +271,11 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 			return nil, fmt.Errorf("split GGUF %q tensor count overflows", layer.From)
 		}
 		actualTensors += numTensors
-		for _, tensor := range layer.GGUF.TensorInfos() {
-			if _, ok := tensorNames[tensor.Name]; ok {
-				return nil, fmt.Errorf("split GGUF %q contains duplicate tensor %q", layer.From, tensor.Name)
+		for name := range layer.GGUF.TensorTypes() {
+			if _, ok := tensorNames[name]; ok {
+				return nil, fmt.Errorf("split GGUF %q contains duplicate tensor %q", layer.From, name)
 			}
-			tensorNames[tensor.Name] = struct{}{}
+			tensorNames[name] = struct{}{}
 		}
 		if layer.parameterCount > ^uint64(0)-parameterCount {
 			return nil, fmt.Errorf("split GGUF %q parameter count overflows", layer.From)

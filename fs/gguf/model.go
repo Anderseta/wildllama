@@ -3,7 +3,6 @@ package gguf
 import (
 	"fmt"
 	"math"
-	"os"
 	"slices"
 	"strings"
 )
@@ -28,29 +27,61 @@ func ReadModel(path string, maxArraySize int, shards ...string) (*Model, error) 
 	var kv *Metadata
 	var tensors []TensorInfo
 	var fileSize, parameterCount, tensorBytes uint64
-	tensorNames := make(map[string]struct{})
+	var tensorNames map[string]struct{}
 	var architecture string
 	var fileType FileType
+	var expectedTensors uint64
+	var split, hasTensorCount bool
 
 	for i, path := range paths {
 		metadata, err := ReadFileMetadata(path, maxArraySize)
 		if err != nil {
 			return nil, fmt.Errorf("read GGUF metadata %q: %w", path, err)
 		}
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil, fmt.Errorf("stat GGUF file %q: %w", path, err)
+		// The runner synthesizes numbered links in exactly this order. A
+		// missing or permuted shard must fail before estimating placement.
+		// Legacy callers can still aggregate files with no split metadata.
+		count, declared := metadata.UintOK("split.count")
+		if i == 0 {
+			split = count > 1
 		}
-		if info.Size() < 0 || uint64(info.Size()) > math.MaxUint64-fileSize {
+		if split || count > 1 {
+			if !split || !declared || count != uint64(len(paths)) {
+				return nil, fmt.Errorf("%w GGUF shard %q declares %d parts, received %d", ErrUnsupported, path, count, len(paths))
+			}
+			if index, ok := metadata.UintOK("split.no"); !ok || index != uint64(i) {
+				return nil, fmt.Errorf("%w GGUF shard %q has missing or unexpected split.no, expected %d", ErrUnsupported, path, i)
+			}
+			if metadata.Has("split.tensors.count") {
+				total, ok := metadata.UintOK("split.tensors.count")
+				if !ok || (hasTensorCount && total != expectedTensors) {
+					return nil, fmt.Errorf("%w GGUF shard %q has inconsistent tensor count", ErrUnsupported, path)
+				}
+				expectedTensors, hasTensorCount = total, true
+			}
+		}
+		// Keep the size from the same open handle used to validate ranges.
+		if metadata.fileSize > math.MaxUint64-fileSize {
 			return nil, fmt.Errorf("%w GGUF file sizes overflow", ErrUnsupported)
 		}
-		fileSize += uint64(info.Size())
+		fileSize += metadata.fileSize
+		if metadata.tensorBytes > math.MaxUint64-tensorBytes {
+			return nil, fmt.Errorf("%w GGUF tensor sizes overflow", ErrUnsupported)
+		}
+		tensorBytes += metadata.tensorBytes
 		if i == 0 {
+			tensorNames = make(map[string]struct{}, metadata.NumTensors())
 			kv = metadata
 			tensors = metadata.tensors
 			architecture = metadata.Architecture()
 			fileType = metadata.FileType()
 		} else {
+			if architecture == "unknown" {
+				architecture = metadata.Architecture()
+			}
+			if fileType == FileTypeUnknown {
+				fileType = metadata.FileType()
+			}
 			if arch := metadata.Architecture(); architecture != "unknown" && arch != "unknown" && arch != architecture {
 				return nil, fmt.Errorf("%w GGUF shard %q architecture %q does not match %q", ErrUnsupported, path, arch, architecture)
 			}
@@ -69,18 +100,15 @@ func ReadModel(path string, maxArraySize int, shards ...string) (*Model, error) 
 				return nil, fmt.Errorf("%w GGUF contains duplicate tensor %q", ErrUnsupported, tensor.Name)
 			}
 			tensorNames[tensor.Name] = struct{}{}
-
-			size := tensor.NumBytes()
-			if size < 0 || uint64(size) > math.MaxUint64-tensorBytes {
-				return nil, fmt.Errorf("%w GGUF tensor sizes overflow", ErrUnsupported)
-			}
-			tensorBytes += uint64(size)
 		}
 		if i > 0 {
 			tensors = append(tensors, metadata.tensors...)
 		}
 	}
 
+	if hasTensorCount && expectedTensors != uint64(len(tensors)) {
+		return nil, fmt.Errorf("%w split GGUF contains %d tensors, expected %d", ErrUnsupported, len(tensors), expectedTensors)
+	}
 	kv.parameterCount = parameterCount
 	kv.tensors = tensors
 	kv.values["general.parameter_count"] = Value{value: parameterCount}

@@ -24,6 +24,9 @@ func (v Value) Any() any {
 }
 
 func value[T any](v Value, kinds ...reflect.Kind) (t T) {
+	if exact, ok := v.value.(T); ok {
+		return exact
+	}
 	vv := reflect.ValueOf(v.value)
 	if slices.Contains(kinds, vv.Kind()) {
 		t = vv.Convert(reflect.TypeOf(t)).Interface().(T)
@@ -32,6 +35,9 @@ func value[T any](v Value, kinds ...reflect.Kind) (t T) {
 }
 
 func valueOK[T any](v Value, kinds ...reflect.Kind) (t T, ok bool) {
+	if exact, ok := v.value.(T); ok {
+		return exact, true
+	}
 	vv := reflect.ValueOf(v.value)
 	if !vv.IsValid() || !slices.Contains(kinds, vv.Kind()) {
 		return t, false
@@ -41,6 +47,9 @@ func valueOK[T any](v Value, kinds ...reflect.Kind) (t T, ok bool) {
 }
 
 func values[T any](v Value, kinds ...reflect.Kind) (ts []T) {
+	if exact, ok := v.value.([]T); ok {
+		return slices.Clone(exact)
+	}
 	switch vv := reflect.ValueOf(v.value); vv.Kind() {
 	case reflect.Slice:
 		if slices.Contains(kinds, vv.Type().Elem().Kind()) {
@@ -77,7 +86,39 @@ func (v Value) Uint() uint64 {
 // UintOK converts an unsigned integer value to uint64 and reports whether the
 // underlying type was unsigned.
 func (v Value) UintOK() (uint64, bool) {
+	switch n := v.value.(type) {
+	case uint32:
+		return uint64(n), true
+	case uint16:
+		return uint64(n), true
+	case uint8:
+		return uint64(n), true
+	}
 	return valueOK[uint64](v, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64)
+}
+
+// LayerUint reads one nonnegative GGUF scalar or one entry in a per-layer
+// table. Validate the complete shape without converting the whole table.
+func (v Value) LayerUint(layer, layers uint64) (uint64, bool) {
+	if layer >= layers {
+		return 0, false
+	}
+	r := reflect.ValueOf(v.value)
+	if r.Kind() == reflect.Slice {
+		if uint64(r.Len()) != layers {
+			return 0, false
+		}
+		r = r.Index(int(layer))
+	}
+	switch r.Kind() {
+	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uint:
+		return r.Uint(), true
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Int:
+		if n := r.Int(); n >= 0 {
+			return uint64(n), true
+		}
+	}
+	return 0, false
 }
 
 // Uints returns Value as a unsigned integer slice. If it is not a unsigned integer slice, it returns nil.

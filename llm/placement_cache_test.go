@@ -17,6 +17,7 @@ func TestObservedPlacementExcludesHostContextAndIncludesAllocator(t *testing.T) 
 	for index, log := range []string{
 		"llama_kv_cache: CPU KV buffer size = 100.00 MiB\n",
 		"llama_memory_recurrent: CPU RS buffer size = 100.00 MiB\n",
+		"impl: CUDA0 MoE cache size = 32.00 MiB for 256.00 MiB of host experts\n",
 		"wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":0,\"host_bytes\":1234,\"capacity_bytes\":1234}\n",
 		"",
 	} {

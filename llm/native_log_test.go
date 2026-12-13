@@ -75,6 +75,19 @@ func TestNativeLogFilterWriteError(t *testing.T) {
 	}
 }
 
+func BenchmarkMoEMemoryTelemetry(b *testing.B) {
+	// The status writer consumes the activity records independently. Measure
+	// only the incremental cost of maintaining the buffer ledger.
+	w := &memoryParsingWriter{inner: io.Discard, runner: &llamaServerRunner{}}
+	lines := []byte("wildllama_activity {\"kind\":\"phase\",\"phase\":\"decode\"}\n" +
+		"moe_ram: hits = 2048, misses = 128, staged = 4.00 MiB\n" +
+		"srv update_slots: processing task, n_tokens = 1024\n")
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = w.Write(lines)
+	}
+}
+
 func BenchmarkNativeLogFilter(b *testing.B) {
 	line := []byte(nativeGraphLogPrefix + " nodes = 70 (changed = 0), splits = 1\n")
 	for _, filtered := range []bool{false, true} {

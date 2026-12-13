@@ -204,6 +204,7 @@ type llamaServerRunner struct {
 type llamaServerLaunchConfig struct {
 	handoff              *imageHandoffConfig
 	modelPath            string
+	modelBlobPath        string // first GGUF before the runner's numbered split links
 	modelArch            string
 	draftType            string
 	projectors           []string
@@ -638,6 +639,13 @@ func (launch llamaServerLaunchConfig) cacheStorageTypes() (string, string) {
 	return k, v
 }
 
+func (launch *llamaServerLaunchConfig) baseWeightsPath() string {
+	if launch.modelBlobPath != "" {
+		return launch.modelBlobPath
+	}
+	return launch.modelPath
+}
+
 // A local opt-in follows the base weights across profile edits, but never a
 // different quantization or a new download with the same model name.
 func blackwellMoESelected(launch llamaServerLaunchConfig) bool {
@@ -648,8 +656,9 @@ func blackwellMoESelected(launch llamaServerLaunchConfig) bool {
 		return false
 	}
 	root := envconfig.Models()
-	blob := filepath.Base(launch.modelPath)
-	if manifest.ValidateDigest(blob) != nil || filepath.Dir(launch.modelPath) != filepath.Join(root, "blobs") {
+	path := launch.baseWeightsPath()
+	blob := filepath.Base(path)
+	if manifest.ValidateDigest(blob) != nil || filepath.Dir(path) != filepath.Join(root, "blobs") {
 		return false
 	}
 	info, err := os.Lstat(filepath.Join(root, "optimizations", blob+".blackwell-moe"))
@@ -680,7 +689,7 @@ func setCUDAKernelDefaults(environment map[string]string, launch llamaServerLaun
 	if blackwellMoESelected(launch) && !configured("WILDLLAMA_MOE_TRANSPORT") {
 		environment["WILDLLAMA_MOE_TRANSPORT"] = "blackwell"
 		defaults = append(defaults, "WILDLLAMA_MOE_DECODE_HEAT", "WILDLLAMA_MOE_REUSE_DISTANCE", "WILDLLAMA_MOE_REBALANCE")
-		slog.Info("selected local Blackwell MoE preset", "model", filepath.Base(launch.modelPath))
+		slog.Info("selected local Blackwell MoE preset", "model", filepath.Base(launch.baseWeightsPath()))
 	}
 	draftType := launch.draftType
 	if launch.opts.SpeculativeType != "" && launch.opts.SpeculativeType != "auto" {
@@ -1318,7 +1327,8 @@ func NewLlamaServerRunner(
 	if err != nil {
 		return nil, err
 	}
-	splitModel, err := materializeSplitModels(f.Files(), projectors, config)
+	modelFiles := f.Files()
+	splitModel, err := materializeSplitModels(modelFiles, projectors, config)
 	if err != nil {
 		return nil, err
 	}
@@ -1360,23 +1370,24 @@ func NewLlamaServerRunner(
 	}
 
 	launch := llamaServerLaunchConfig{
-		modelPath:    splitModel.modelPath,
-		modelArch:    arch,
-		modelExperts: f.KV().ExpertCount(),
-		draftType:    draftType,
-		projectors:   slices.Clone(splitModel.projectors),
-		mmprojMemory: mmprojMemory,
-		modelLayers:  f.KV().BlockCount() + 1,
-		adapters:     slices.Clone(adapters),
-		opts:         opts,
-		numParallel:  numParallel,
-		kvCacheType:  kvCacheType,
-		embedding:    isEmbedding,
-		decision:     decisionType != "",
-		config:       config,
-		gpus:         slices.Clone(gpus),
-		gpuLibs:      slices.Clone(gpuLibs),
-		extraEnvs:    cloneStringMap(serverEnvs),
+		modelPath:     splitModel.modelPath,
+		modelBlobPath: modelFiles[0],
+		modelArch:     arch,
+		modelExperts:  f.KV().ExpertCount(),
+		draftType:     draftType,
+		projectors:    slices.Clone(splitModel.projectors),
+		mmprojMemory:  mmprojMemory,
+		modelLayers:   f.KV().BlockCount() + 1,
+		adapters:      slices.Clone(adapters),
+		opts:          opts,
+		numParallel:   numParallel,
+		kvCacheType:   kvCacheType,
+		embedding:     isEmbedding,
+		decision:      decisionType != "",
+		config:        config,
+		gpus:          slices.Clone(gpus),
+		gpuLibs:       slices.Clone(gpuLibs),
+		extraEnvs:     cloneStringMap(serverEnvs),
 	}
 
 	launch.handoff = newImageHandoff(launch, len(splitModel.dirs) > 0)
@@ -1604,6 +1615,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 		s.output.hasContextBuffers = false
 		s.output.draftLoading = false
 		s.output.boundedExpertCache = 0
+		s.output.managedMappings = false
 		s.output.kvCommitted = nil
 		s.output.projectorState = ""
 		s.output.projectorProgress = nil
@@ -3814,6 +3826,7 @@ type memoryParsingWriter struct {
 	hasContextBuffers  bool
 	draftLoading       bool
 	boundedExpertCache uint64
+	managedMappings    bool
 	lastKVBuffer       *memoryBufferKey
 	kvCommitted        *api.RuntimeKVCommitment
 	projectorState     string
@@ -3902,8 +3915,11 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					break
 				}
 				if !w.discardingLine && len(w.tail)+i <= maxLine {
-					w.tail = append(w.tail, remaining[:i]...)
-					w.observeMemoryLineLocked(w.tail)
+					line := remaining[:i]
+					if len(w.tail) > 0 {
+						line = append(w.tail, line...)
+					}
+					w.observeMemoryLineLocked(line)
 				}
 				w.tail, w.discardingLine = nil, false
 				remaining = remaining[i+1:]
@@ -3932,7 +3948,12 @@ func (w *memoryParsingWriter) resetContextMemoryLocked() {
 }
 
 func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
-	if w.observeKVCommitmentLocked(b) {
+	// Activity is a separate framed protocol. Only target KV events can
+	// update this ledger. The status writer still receives every byte.
+	if bytes.HasPrefix(b, []byte("wildllama_activity ")) {
+		if bytes.Contains(b, []byte("kv_memory")) || bytes.Contains(b, []byte(`\u`)) {
+			w.observeKVCommitmentLocked(b)
+		}
 		return
 	}
 	if w.observeProjectorMemoryLocked(b) {
@@ -3943,6 +3964,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	// placement and the device headroom before the first allocation.
 	if bytes.Contains(b, []byte("common_speculative_init_result: loading draft model ")) ||
 		bytes.Contains(b, []byte("common_speculative_init_result: creating MTP draft context ")) {
+		w.managedMappings = false
 		w.draftLoading = true
 		w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
 		return
@@ -3954,6 +3976,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		return
 	}
 	if bytes.Contains(b, []byte("llama_context: constructing llama_context")) {
+		w.managedMappings = false
 		w.resetContextMemoryLocked()
 	}
 	// The indexer is another allocation from the same KV implementation. A
@@ -3961,10 +3984,22 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	if bytes.Contains(b, []byte("creating indexer KV cache")) {
 		w.kvCacheGroup = "indexer"
 	}
+	// Skip the regular expressions (in particular the general buffer
+	// expression) for ordinary inference and cache-hit diagnostics.
+	bufferLine := bytes.Contains(b, []byte("buffer"))
+	if !bufferLine && !bytes.Contains(b, []byte("MiB")) && !bytes.Contains(b, []byte("offloaded")) &&
+		!bytes.Contains(b, []byte("host weight budget")) && !bytes.Contains(b, []byte("common_params_fit_impl:")) {
+		return
+	}
 	if !w.draftLoading {
 		if match := moeRAMWeightLimitRegex.FindSubmatch(b); match != nil {
 			if limit, err := strconv.ParseUint(string(match[1]), 10, 64); err == nil {
 				w.runner.moeRAMWeightLimit = limit
+				// One managed load emits a separate CPU_Mapped buffer for
+				// each GGUF range. A fresh budget starts a new load.
+				w.managedMappings = limit > 0
+				delete(w.buffers, memoryBufferKey{component: "load_tensors", backend: "CPU_Mapped", kind: "model"})
+				w.updateRunnerMemoryLocked()
 			}
 		}
 		if match := deviceFreeRegex.FindSubmatch(b); match != nil {
@@ -3993,6 +4028,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		}
 	}
 	if match := residentHostWeightsRegex.FindSubmatch(b); match != nil {
+		w.managedMappings = false
 		// CPU_Mapped can occur once per managed tensor. The native loader
 		// reports the actual locked aggregate once all ranges are ready.
 		if mib, err := strconv.ParseFloat(string(match[1]), 64); err == nil && mib > 0 {
@@ -4014,37 +4050,44 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 			w.updateRunnerMemoryLocked()
 		}
 	}
-	for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
-		if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
-			kind := string(match[3])
-			projector := w.projectorState == "loading" || w.projectorState != "" && string(match[1]) == "reserve_compute_meta"
-			if kind == "model" && w.hasContextBuffers && !projector {
-				// The final model load also replaces fit/probe KV buffers when
-				// an older payload omits the context construction line.
-				w.resetContextMemoryLocked()
+	if bufferLine {
+		for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
+			if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
+				kind := string(match[3])
+				projector := w.projectorState == "loading" || w.projectorState != "" && string(match[1]) == "reserve_compute_meta"
+				if kind == "model" && w.hasContextBuffers && !projector {
+					// The final model load also replaces fit/probe KV buffers when
+					// an older payload omits the context construction line.
+					w.resetContextMemoryLocked()
+				}
+				group := ""
+				if kind == "KV" {
+					group, w.hasContextBuffers = w.kvCacheGroup, true
+				}
+				if w.buffers == nil {
+					w.buffers = make(map[memoryBufferKey]memoryBuffer)
+				}
+				key := memoryBufferKey{
+					component:  string(match[1]),
+					backend:    string(match[2]),
+					kind:       kind,
+					cacheGroup: group,
+					draft:      w.draftLoading && !projector,
+				}
+				if projector {
+					key.component = "mmproj:" + key.component
+				}
+				size := uint64(mib * 1024 * 1024)
+				if w.managedMappings && !key.draft && key.component == "load_tensors" && key.backend == "CPU_Mapped" && kind == "model" {
+					size = vramAdd(w.buffers[key].bytes, size)
+				}
+				w.buffers[key] = memoryBuffer{bytes: size}
+				if kind == "KV" {
+					w.managedMappings = false
+					w.lastKVBuffer = &key
+				}
+				w.updateRunnerMemoryLocked()
 			}
-			group := ""
-			if kind == "KV" {
-				group, w.hasContextBuffers = w.kvCacheGroup, true
-			}
-			if w.buffers == nil {
-				w.buffers = make(map[memoryBufferKey]memoryBuffer)
-			}
-			key := memoryBufferKey{
-				component:  string(match[1]),
-				backend:    string(match[2]),
-				kind:       kind,
-				cacheGroup: group,
-				draft:      w.draftLoading && !projector,
-			}
-			if projector {
-				key.component = "mmproj:" + key.component
-			}
-			w.buffers[key] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-			if kind == "KV" {
-				w.lastKVBuffer = &key
-			}
-			w.updateRunnerMemoryLocked()
 		}
 	}
 	if match := kvGrowthCapacityRegex.FindSubmatch(b); match != nil && w.lastKVBuffer != nil {

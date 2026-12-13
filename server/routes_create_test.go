@@ -667,6 +667,32 @@ func TestCreateModelGroupsSplitGGUFWithUnknownShardMetadata(t *testing.T) {
 	}
 }
 
+func TestCreateModelRejectsConflictingSplitGGUFAfterUnknown(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	files := make(map[string]string)
+	for i, arch := range []string{"unknown", "qwen4exp", "llama"} {
+		files[fmt.Sprintf("model-%05d-of-00003.gguf", i+1)] = createSplitGGUFShardWithKV(t, gguftest.KV{
+			"general.architecture": arch, "split.no": uint32(i), "split.count": uint32(3), "split.tensors.count": int32(3),
+		}, fmt.Sprintf("blk.%d.weight", i))
+	}
+	_, err := convertModelFromFiles(t.Context(), files, func(api.ProgressResponse) {})
+	if err == nil || !strings.Contains(err.Error(), "architecture") {
+		t.Fatalf("conflicting split accepted: %v", err)
+	}
+}
+
+func TestCreateModelRejectsMalformedSplitGGUFTotal(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	files := map[string]string{
+		"model-00001-of-00002.gguf": createSplitGGUFShard(t, 0, 2, 2, "blk.0.attn_q.weight"),
+		"model-00002-of-00002.gguf": createSplitGGUFShard(t, 1, 2, -1, "blk.1.attn_q.weight"),
+	}
+	_, err := convertModelFromFiles(t.Context(), files, func(api.ProgressResponse) {})
+	if err == nil || !strings.Contains(err.Error(), "split.tensors.count") {
+		t.Fatalf("invalid split total: %v", err)
+	}
+}
+
 func TestCreateModelRejectsMissingSplitGGUFShard(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	firstDigest := createSplitGGUFShard(t, 0, 2, 2, "blk.0.attn_q.weight")

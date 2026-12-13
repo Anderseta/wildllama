@@ -79,32 +79,56 @@ func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, paral
 	if !ok {
 		return e
 	}
+	// A single GGUF key can describe all layers or an entire vector. Look
+	// them up once per plan, including when the layer is repeated by Looped.
+	arch := kv.Architecture()
+	qwen4 := arch == "qwen4exp"
+	looped := qwen4 && opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] == "t3"
+	if looped && (trunkLayers != 40 || kv.Uint("hyper_connection.count") != 4) {
+		return e
+	}
+	var indexWidth, indexRows uint64
+	if qwen4 {
+		indexWidth, indexRows, ok = qwen4IndexLayout(kv, layers)
+		if !ok {
+			return e
+		}
+	}
+	recurrence := kv.KeyValue("attention.recurrent_layers")
+	interval := kv.Uint("full_attention_interval", 4)
+	headCount := kv.KeyValue("attention.head_count")
+	kvCount := kv.KeyValue("attention.head_count_kv")
+	keyLength := kv.KeyValue("attention.key_length")
+	valueLength := kv.KeyValue("attention.value_length")
+	embedding := kv.EmbeddingLength()
+	pooling := kv.Has("pooling_type") && !kv.Bool("attention.causal", true)
 	var recurrent uint64
 	for layer := uint64(0); layer < trunkLayers+mtpLayers; layer++ {
+		copies := layerStateCopies(layer, looped)
 		isMTP := layer >= trunkLayers
 		recr, ok := false, true
 		if !isMTP {
-			recr, ok = estimatedRecurrentLayer(kv, layer, layers)
+			recr, ok = estimatedRecurrentLayer(arch, recurrence, interval, layer, layers)
 		}
 		if !ok {
 			return e
 		}
 		if recr {
-			recurrent++
+			recurrent += copies
 			continue
 		}
 		// Noncausal pooling reads the complete input rather than retaining KV.
-		if kv.Has("pooling_type") && !kv.Bool("attention.causal", true) {
+		if pooling {
 			continue
 		}
-		heads, ok := estimateLayerUint(kv, "attention.head_count", layer, layers, 0)
+		heads, ok := estimateLayerUint(headCount, layer, layers, 0)
 		if !ok {
 			return e
 		}
-		if heads == 0 && !kv.Has("attention.head_count") {
+		if heads == 0 && !headCount.Valid() {
 			return e
 		}
-		kvHeads, ok := estimateLayerUint(kv, "attention.head_count_kv", layer, layers, heads)
+		kvHeads, ok := estimateLayerUint(kvCount, layer, layers, heads)
 		if !ok {
 			return e
 		}
@@ -114,12 +138,11 @@ func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, paral
 		if heads == 0 {
 			return e
 		}
-		dim := kv.EmbeddingLength() / heads
-		keyDim, okK := estimateLayerUint(kv, "attention.key_length", layer, layers, dim)
-		valueDim, okV := estimateLayerUint(kv, "attention.value_length", layer, layers, dim)
+		dim := embedding / heads
+		keyDim, okK := estimateLayerUint(keyLength, layer, layers, dim)
+		valueDim, okV := estimateLayerUint(valueLength, layer, layers, dim)
 		if !okK || !okV || keyDim == 0 || valueDim == 0 ||
-			(!kv.Has("attention.key_length") && kv.EmbeddingLength()%heads != 0) ||
-			(!kv.Has("attention.value_length") && kv.EmbeddingLength()%heads != 0) {
+			((!keyLength.Valid() || !valueLength.Valid()) && embedding%heads != 0) {
 			return e
 		}
 		layerK, layerV, committedContext := kindK, kindV, initialContext
@@ -137,6 +160,15 @@ func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, paral
 			committedContext = context
 		}
 		row := vramAdd(kvRowBytes(vramMul(kvHeads, keyDim), strings.ToLower(layerK)), kvRowBytes(vramMul(kvHeads, valueDim), strings.ToLower(layerV)))
+		if qwen4 {
+			// One indexer head, K only, on every full attention layer. As
+			// in llama-memory-hybrid-idx, unaligned subrows fall back to F16.
+			indexKind := strings.ToLower(layerK)
+			if block, _ := kvBlockLayout(indexKind); indexRows > 1 && block > 1 && indexWidth%block != 0 {
+				indexKind = "f16"
+			}
+			row = vramMul(copies, vramAdd(row, vramMul(indexRows, kvRowBytes(indexWidth, indexKind))))
+		}
 		// FP8 preference can only shrink a configured bank. Its original size
 		// covers both the preferred storage and a backend capability fallback.
 		layerContext := context
@@ -241,7 +273,7 @@ func physicalGenerationBatch(opts api.Options) int {
 
 func estimateMemoryLayers(kv *gguf.Metadata, layers uint64, opts api.Options) (uint64, uint64, bool) {
 	switch kv.Architecture() {
-	case "qwen35", "qwen35moe", "qwen3next":
+	case "qwen35", "qwen35moe", "qwen3next", "qwen4exp":
 		mtp := kv.Uint("nextn_predict_layers")
 		if mtp >= layers {
 			return 0, 0, false
@@ -282,28 +314,32 @@ func resolvedKVCacheTypes(opts api.Options, architecture string) (string, string
 	return strings.ToLower(k), strings.ToLower(v)
 }
 
-func kvRowBytes(values uint64, kind string) uint64 {
-	if values == math.MaxUint64 {
-		return math.MaxUint64
-	}
-	var block, size uint64 = 1, 2
+func kvBlockLayout(kind string) (block, size uint64) {
 	switch kind {
 	case "f16", "bf16", "":
+		return 1, 2
 	case "f8_e4m3":
-		size = 1
+		return 1, 1
 	case "f32":
-		size = 4
+		return 1, 4
 	case "q8_0":
-		block, size = 32, 34
+		return 32, 34
 	case "q4_0", "iq4_nl":
-		block, size = 32, 18
+		return 32, 18
 	case "q4_1":
-		block, size = 32, 20
+		return 32, 20
 	case "q5_0":
-		block, size = 32, 22
+		return 32, 22
 	case "q5_1":
-		block, size = 32, 24
+		return 32, 24
 	default:
+		return 0, 0
+	}
+}
+
+func kvRowBytes(values uint64, kind string) uint64 {
+	block, size := kvBlockLayout(kind)
+	if block == 0 || values == math.MaxUint64 {
 		return math.MaxUint64
 	}
 	values = vramRoundUp(values, block)
@@ -313,39 +349,65 @@ func kvRowBytes(values uint64, kind string) uint64 {
 	return vramMul(values/block, size)
 }
 
-func estimateLayerUint(kv *gguf.Metadata, key string, layer, layers, fallback uint64) (uint64, bool) {
-	v := kv.KeyValue(key)
+// llama/compat/wildllama-qwen4-loop.h shares weights across three
+// passes of [12,28), but creates independent KV and recurrent states.
+func layerStateCopies(layer uint64, looped bool) uint64 {
+	if looped && layer >= 12 && layer < 28 {
+		return 3
+	}
+	return 1
+}
+
+// Qwen4 uses one raw index row per token. Enabling QSA pooling anywhere
+// in the model adds a second row to every indexer (including MTP).
+func qwen4IndexLayout(kv *gguf.Metadata, layers uint64) (uint64, uint64, bool) {
+	width := kv.Uint("attention.indexer.key_length")
+	if width == 0 {
+		return 0, 0, false
+	}
+	ratios := kv.KeyValue("attention.compress_ratios")
+	if !ratios.Valid() {
+		return width, 1, true
+	}
+	var pool uint64
+	for layer := range layers {
+		r, ok := ratios.LayerUint(layer, layers)
+		if !ok || r == 1 || (r > 0 && pool > 0 && pool != r) {
+			return 0, 0, false
+		}
+		if r > 0 {
+			pool = r
+		}
+	}
+	if pool == 0 {
+		return width, 1, true
+	}
+	topK := kv.Uint("attention.indexer.top_k")
+	return width, 2, topK > 0 && topK%pool == 0
+}
+
+func estimateLayerUint(v gguf.KeyValue, layer, layers, fallback uint64) (uint64, bool) {
 	if !v.Valid() {
 		return fallback, true
 	}
-	if n, ok := kv.UintOK(key); ok {
-		return n, true
-	}
-	if values := v.Uints(); uint64(len(values)) == layers {
-		return values[layer], true
-	}
-	if values := v.Ints(); uint64(len(values)) == layers && values[layer] >= 0 {
-		return uint64(values[layer]), true
-	}
-	return 0, false
+	return v.LayerUint(layer, layers)
 }
 
-func estimatedRecurrentLayer(kv *gguf.Metadata, layer, layers uint64) (bool, bool) {
-	if v := kv.KeyValue("attention.recurrent_layers"); v.Valid() {
+func estimatedRecurrentLayer(arch string, v gguf.KeyValue, interval, layer, layers uint64) (bool, bool) {
+	if v.Valid() {
 		if scalar, ok := v.Any().(bool); ok {
 			return scalar, true
 		}
-		if values := v.Bools(); uint64(len(values)) == layers {
+		if values, ok := v.Any().([]bool); ok && uint64(len(values)) == layers {
 			return values[layer], true
 		}
-		if value, ok := estimateLayerUint(kv, "attention.recurrent_layers", layer, layers, 0); ok && value <= 1 {
+		if value, ok := v.LayerUint(layer, layers); ok && value <= 1 {
 			return value != 0, true
 		}
 		return false, false
 	}
-	switch kv.Architecture() {
-	case "qwen35", "qwen35moe", "qwen3next":
-		interval := kv.Uint("full_attention_interval", 4)
+	switch arch {
+	case "qwen35", "qwen35moe", "qwen3next", "qwen4exp":
 		if interval == 0 {
 			return false, false
 		}
@@ -375,6 +437,17 @@ func estimateRecurrentBytes(kv *gguf.Metadata, layers, parallel uint64, opts api
 		rows = vramMul(rows, vramAdd(1, uint64(opts.DraftNumPredict)))
 	}
 	bytes := vramMul(vramAdd(r, s), 4, rows, layers)
+	// Qwen4 stores the PLE convolution history separately, with one
+	// F32 row per sequence and rollback slot, only on the PLE layer.
+	if ple := kv.KeyValue("ple.layers"); kv.Architecture() == "qwen4exp" && ple.Valid() {
+		layer, ok := ple.LayerUint(0, 1)
+		kernel, ngram, hc := kv.Uint("ple.conv_kernel"), kv.Uint("ple.ngram_size"), kv.Uint("hyper_connection.count")
+		if !ok || layer >= kv.BlockCount() || kernel == 0 || ngram == 0 || hc == 0 {
+			return 0, false
+		}
+		copies := layerStateCopies(layer, opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] == "t3")
+		bytes = vramAdd(bytes, vramMul(kernel-1, ngram, hc, kv.EmbeddingLength(), 4, rows, copies))
+	}
 	return bytes, bytes != math.MaxUint64
 }
 

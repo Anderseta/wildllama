@@ -49,6 +49,11 @@ func placementKey(path string, model *gguf.Model, opts api.Options, devices []ml
 }
 
 func ObservedServerVRAM(path string, model *gguf.Model, opts api.Options, devices []ml.DeviceInfo, parallel int, config LlamaServerConfig) (uint64, bool) {
+	// Mirror rememberPlacement before enumerating the process environment,
+	// statting the file and serializing a key that can never be a hit.
+	if parallel != 1 || opts.HostKVRecovery || len(devices) == 0 || model.KV().ExpertCount() != 0 {
+		return 0, false
+	}
 	if initial, err := api.ResolveKVCacheInitialTokens(opts); err != nil || initial > 0 {
 		// A load-time observation of growing KV is not an upper bound on its
 		// later commitment. Keep admission nominal until native eligibility and
@@ -78,7 +83,7 @@ func (s *llamaServerRunner) rememberPlacement() {
 	managed, _ := s.status.managedVRAM()
 	bytes := max(s.memGPU, managed)
 	_, host := s.hostContextMemoryLocked()
-	full := s.totalLayers > 0 && s.gpuLayers >= s.totalLayers && s.gpuLayerOverflow == 0 && s.moeRAMWeightLimit == 0 && host == 0
+	full := s.totalLayers > 0 && s.gpuLayers >= s.totalLayers && s.gpuLayerOverflow == 0 && s.moeRAMWeightLimit == 0 && !s.memHostExperts && host == 0
 	s.memoryMu.RUnlock()
 	if !full || bytes == 0 || len(s.launch.gpus) == 0 {
 		return

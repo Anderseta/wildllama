@@ -18,6 +18,8 @@ type Metadata struct {
 	tensors        []TensorInfo
 	omitted        []string
 	parameterCount uint64
+	fileSize       uint64
+	tensorBytes    uint64
 }
 
 // TensorTypes iterates names and storage types in file order without exposing
@@ -69,13 +71,39 @@ func ReadMetadataFromFile(file *os.File, maxArraySize int) (*Metadata, error) {
 			m.omitted = append(m.omitted, kv.Key)
 		}
 	}
-	if err := f.validateTensorData(); err != nil {
+	if err := f.Err(); err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() < 0 {
+		return nil, fmt.Errorf("%w negative file size", ErrUnsupported)
+	}
+	m.fileSize = uint64(info.Size())
+	// Only reserve space when even the shortest possible descriptors
+	// (name length, rank, type and offset) can fit. Never trust an
+	// unbounded count from the header.
+	if remaining := info.Size() - f.reader.offset; remaining >= 0 && f.tensors.count <= uint64(remaining)/24 {
+		f.tensors.values = make([]TensorInfo, 0, min(f.NumTensors(), 4096))
+	}
+	f.tensors.rest()
+	if err := f.Err(); err != nil {
 		return nil, err
 	}
 	// The file is private to this call. Its fully parsed table remains valid
 	// after Close and can be owned directly by Metadata.
 	m.tensors = f.tensors.values
 	for _, tensor := range m.tensors {
+		_, size, err := f.tensorRange(tensor, info.Size())
+		if err != nil {
+			return nil, err
+		}
+		if uint64(size) > math.MaxUint64-m.tensorBytes {
+			return nil, fmt.Errorf("%w GGUF tensor sizes overflow", ErrUnsupported)
+		}
+		m.tensorBytes += uint64(size)
 		n := tensor.NumValues()
 		if n < 0 || uint64(n) > math.MaxUint64-m.parameterCount {
 			return nil, fmt.Errorf("%w parameter count overflows", ErrUnsupported)

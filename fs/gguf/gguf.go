@@ -45,9 +45,10 @@ type File struct {
 	tensors   *lazy[TensorInfo]
 	offset    int64
 
-	file   *os.File
-	reader *bufferedReader
-	bts    []byte
+	file     *os.File
+	reader   *bufferedReader
+	bts      []byte
+	shapeBuf []uint64
 
 	maxArraySize int
 	byteOrder    binary.ByteOrder
@@ -103,7 +104,11 @@ func (f *File) readHeader() (err error) {
 		if err != nil {
 			return err
 		}
-		f.offset = offset + (alignment-offset%alignment)%alignment
+		padding := (alignment - offset%alignment) % alignment
+		if offset < 0 || uint64(padding) > maxInt64()-uint64(offset) {
+			return fmt.Errorf("%w tensor data alignment overflows", ErrUnsupported)
+		}
+		f.offset = offset + padding
 		return nil
 	}
 
@@ -146,23 +151,25 @@ func (f *File) readTensor() (TensorInfo, error) {
 		return TensorInfo{}, fmt.Errorf("%w tensor dimensions %d exceeds maximum %d", ErrUnsupported, dims, MaxTensorDims)
 	}
 
-	shape := make([]uint64, dims)
+	// The remaining fields have a bounded length. Decode them together
+	// even when the record straddles a buffered read.
+	width := int(dims) * 8
+	fields := f.bts[:width+12]
+	if _, err := io.ReadFull(f.reader, fields); err != nil {
+		return TensorInfo{}, err
+	}
+	// Small, independent slabs avoid a heap object per expert tensor.
+	// Cap each slice so appending to a shape cannot change the next one.
+	if len(f.shapeBuf) < int(dims) {
+		f.shapeBuf = make([]uint64, min(f.tensors.count, 256)*MaxTensorDims)
+	}
+	shape := f.shapeBuf[:dims:dims]
+	f.shapeBuf = f.shapeBuf[dims:]
 	for i := range dims {
-		shape[i], err = f.reader.uint64(f.byteOrder)
-		if err != nil {
-			return TensorInfo{}, err
-		}
+		shape[i] = f.byteOrder.Uint64(fields[i*8:])
 	}
-
-	type_, err := f.reader.uint32(f.byteOrder)
-	if err != nil {
-		return TensorInfo{}, err
-	}
-
-	offset, err := f.reader.uint64(f.byteOrder)
-	if err != nil {
-		return TensorInfo{}, err
-	}
+	type_ := f.byteOrder.Uint32(fields[width:])
+	offset := f.byteOrder.Uint64(fields[width+4:])
 
 	ti := TensorInfo{
 		Name:   name,
@@ -493,10 +500,18 @@ func (f *File) Close() error {
 }
 
 func (f *File) KeyValue(key string) KeyValue {
+	if strings.HasPrefix(key, "split.") {
+		if v := f.exactKeyValue(key); v.Valid() {
+			return v
+		}
+	}
 	if !strings.HasPrefix(key, "general.") && !strings.HasPrefix(key, "tokenizer.") {
 		key = f.KeyValue("general.architecture").String() + "." + key
 	}
+	return f.exactKeyValue(key)
+}
 
+func (f *File) exactKeyValue(key string) KeyValue {
 	if index := slices.IndexFunc(f.keyValues.values, func(kv KeyValue) bool {
 		return kv.Key == key
 	}); index >= 0 {
@@ -595,24 +610,6 @@ func (f *File) TensorReader(name string) (TensorInfo, io.Reader, error) {
 	}
 
 	return t, io.NewSectionReader(f.file, offset, numBytes), nil
-}
-
-func (f *File) validateTensorData() error {
-	f.finishKeyValues()
-	f.tensors.rest()
-	if err := f.Err(); err != nil {
-		return err
-	}
-	fileInfo, err := f.file.Stat()
-	if err != nil {
-		return err
-	}
-	for _, tensor := range f.tensors.values {
-		if _, _, err := f.tensorRange(tensor, fileInfo.Size()); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (f *File) tensorRange(tensor TensorInfo, fileSize int64) (int64, int64, error) {

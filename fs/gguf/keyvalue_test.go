@@ -17,6 +17,23 @@ func split(name string, values map[string][]any) (matched []any, unmatched []any
 	return
 }
 
+func TestLayerUint(t *testing.T) {
+	for _, data := range []any{uint32(8), int16(8), []int8{-1, 8}, []uint64{1, 8}} {
+		v := Value{value: data}
+		if n, ok := v.LayerUint(1, 2); !ok || n != 8 {
+			t.Fatalf("%v: %d, %v", data, n, ok)
+		}
+		if _, ok := v.LayerUint(2, 2); ok {
+			t.Fatalf("out of bounds: %v", data)
+		}
+	}
+	for _, data := range []any{nil, int32(-1), []uint32{8}, []int8{-1, 0}, []float32{1, 2}, []bool{true, false}} {
+		if _, ok := (Value{value: data}).LayerUint(0, 2); ok {
+			t.Fatalf("invalid layer accepted: %v", data)
+		}
+	}
+}
+
 func TestValue(t *testing.T) {
 	values := map[string][]any{
 		"int64":   {int(42), int8(42), int16(42), int32(42), int64(42)},
