@@ -49,6 +49,54 @@ inline ggml_ext_op_t lora_gate_op() {
     return op;
 }
 
+// Store amax in the graph itself. The LoRA branch still reads the unmodified
+// FP32 activation, while the base FP8 projection can skip its reduction pass.
+inline bool gate_max_shape(ggml_tensor* const* src, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (!lora_gate_shape(src, count, nullptr, out)) return false;
+    const auto width = out->ne[0], rows = out->ne[1];
+    if (width % 1024 || width > INT32_MAX || width > (INT64_MAX / 8 - 8) / rows) return false;
+    *out = {GGML_TYPE_F32, {width * rows + 8, 1, 1, 1}};
+    return true;
+}
+inline ggml_ext_op_t gate_max_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc{GGML_EXT_ABI_VERSION, "wildimage.lora_swiglu_max.v1", 0, gate_max_shape};
+        return ggml_ext_register_op(&desc);
+    }();
+    return op;
+}
+inline bool gate_pack_shape(ggml_tensor* const* src, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 1 || !matrix(src[0]) || ggml_ext_op_get(src[0]) != gate_max_op() ||
+        src[0]->ne[1] != 1 || src[0]->ne[0] <= 8 || src[0]->ne[0] > INT64_MAX - 32 || (src[0]->ne[0] - 8) % 1024) return false;
+    *out = {GGML_TYPE_I8, {src[0]->ne[0] - 8 + 32, 1, 1, 1}};
+    return true;
+}
+inline ggml_ext_op_t gate_pack_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc{GGML_EXT_ABI_VERSION, "wildimage.lora_pack.v1", 0, gate_pack_shape};
+        return ggml_ext_register_op(&desc);
+    }();
+    return op;
+}
+template<class Context>
+inline ggml_tensor* pack_lora_gate(Context* ctx, ggml_tensor* gate) {
+    static const bool disabled = [] {
+        const char* v = std::getenv("WILDIMAGE_QWEN_GATE_MAX");
+        const char* p = std::getenv("WILDIMAGE_DISABLE_FP8_PACK");
+        return (v && *v == '0') || (p && std::atoi(p) != 0);
+    }();
+    ggml_ext_tensor_desc shape;
+    if (disabled || ggml_ext_op_get(gate) != lora_gate_op() ||
+        !gate_max_shape(gate->src, 4, nullptr, &shape) || gate->ne[1] < 64) return gate;
+    auto extended = ggml_ext_op_create(ctx->ggml_ctx, gate_max_op(), gate->src, 4, nullptr);
+    if (!extended || !ggml_backend_supports_op(ctx->backend, extended)) return gate;
+    auto packed = ggml_ext_op_create(ctx->ggml_ctx, gate_pack_op(), &extended, 1, nullptr);
+    if (!packed || !ggml_backend_supports_op(ctx->backend, packed)) return gate;
+    auto view = ggml_view_2d(ctx->ggml_ctx, extended, gate->ne[0], gate->ne[1], gate->nb[1], 0);
+    ctx->fp8_pack_cache.emplace(view, packed);
+    return view;
+}
+
 // Only the caller's private gate/up projection is eligible. Its adapter adds
 // a gate and an up projection concatenated along the feature dimension.
 inline ggml_tensor* fuse_lora_gate(ggml_context* arena, ggml_backend_t device, ggml_tensor* sum) {

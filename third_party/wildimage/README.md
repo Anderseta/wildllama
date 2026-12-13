@@ -277,10 +277,20 @@ cache retains at most two encodings, each limited to 32 MiB for edits. Masked
 edits, sequential requests, different prompts and older runners stay on the
 single-edit path. In an even group the first result waits for both trajectories.
 
-Qwen staged CUDA loads use 8 MiB transfer windows for large unchanged tensors.
+Qwen staged CUDA loads use 8 MiB transfer windows for large unchanged tensors,
+including native FP8. Up to eight workers can pin one window each while reading
+a file. This storage counts against the RAM budget and falls back to buffered
+reads if unavailable. BF16 weights destined for FP16 use an in-place table
+derived from GGML's conversion functions for all 65,536 input patterns.
+On FP8 CUDA devices the LoRA SwiGLU kernel computes the absolute maximum
+while writing the full FP32 result. The next projection reuses that maximum
+for FP8 packing. Both outputs belong to the graph and refresh on every step.
+
 Windows uses a synchronous file handle per worker and falls back to the stream
 reader if opening the native handle fails. For comparisons set the relevant
 variable to `0` before starting the server. The switches are
 `WILDIMAGE_QWEN_LORA_ROPE`, `WILDIMAGE_QWEN_DIRECT_PREFIX`,
-`WILDIMAGE_QWEN_REFERENCE_GROUP`, `WILDIMAGE_QWEN_WINDOWED_READS`
+`WILDIMAGE_QWEN_REFERENCE_GROUP`, `WILDIMAGE_QWEN_WINDOWED_READS`,
+`WILDIMAGE_QWEN_STREAM_WEIGHTS`, `WILDIMAGE_QWEN_PINNED`,
+`WILDIMAGE_QWEN_GATE_MAX`
 and `WILDIMAGE_QWEN_NATIVE_READS`.

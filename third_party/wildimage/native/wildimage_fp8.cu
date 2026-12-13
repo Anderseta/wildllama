@@ -33,13 +33,27 @@ __global__ void maximum(const float* x, float* out, int64_t count) {
         if (threadIdx.x == 0) atomicMax(reinterpret_cast<unsigned*>(out), __float_as_uint(value));
     }
 }
+template<bool SaveMax = false>
 __global__ void quantize(const float* x, uint32_t* out, const float* amax, float* scale, int64_t count) {
     const float a = *amax, inv = a > 0.f ? 448.f / a : 1.f;
-    if (blockIdx.x == 0 && threadIdx.x == 0) *scale = a > 0.f ? a / 448.f : 1.f;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        if constexpr (SaveMax) {
+            // Preserve the complete 32-byte packed activation trailer.
+            reinterpret_cast<float4*>(scale)[-1] = make_float4(a, 0.f, 0.f, 0.f);
+            *reinterpret_cast<float4*>(scale) = make_float4(a > 0.f ? a / 448.f : 1.f, 0.f, 0.f, 0.f);
+        } else {
+            *scale = a > 0.f ? a / 448.f : 1.f;
+        }
+    }
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(blockDim.x) * gridDim.x) {
         const auto v = load4(x, i);
-        const __nv_fp8_e4m3 a0(v.x * inv), a1(v.y * inv), a2(v.z * inv), a3(v.w * inv);
-        out[i] = uint32_t(a0.__x) | (uint32_t(a1.__x) << 8) | (uint32_t(a2.__x) << 16) | (uint32_t(a3.__x) << 24);
+        if constexpr (SaveMax) {
+            const __nv_fp8x2_e4m3 lo(make_float2(v.x * inv, v.y * inv)), hi(make_float2(v.z * inv, v.w * inv));
+            out[i] = uint32_t(lo.__x) | (uint32_t(hi.__x) << 16);
+        } else {
+            const __nv_fp8_e4m3 a0(v.x * inv), a1(v.y * inv), a2(v.z * inv), a3(v.w * inv);
+            out[i] = uint32_t(a0.__x) | (uint32_t(a1.__x) << 8) | (uint32_t(a2.__x) << 16) | (uint32_t(a3.__x) << 24);
+        }
     }
 }
 static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
@@ -123,22 +137,32 @@ __device__ __forceinline__ float lora_gate_value(float base_gate, float base_up,
     return __fmul_rn(gate / (1.f + expf(-gate)), up);
 }
 
-template<class T>
+template<class T, bool Max>
 __global__ void lora_gate_kernel(const T* base, const float* scale, const T* delta_gate,
                                  const T* delta_up, T* out, int64_t width, int64_t rows) {
     const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (col >= width) return;
     const float s = *scale;
+    [[maybe_unused]] float peak = 0.f;
     for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
         const int64_t index = row * width + col;
         const auto a = base[2 * row * width + col], b = base[(2 * row + 1) * width + col];
         const auto da = delta_gate[index], db = delta_up[index];
         if constexpr (sizeof(T) == sizeof(float)) {
-            out[index] = lora_gate_value(a, b, s, da, db);
+            const float v = lora_gate_value(a, b, s, da, db);
+            out[index] = v;
+            if constexpr (Max) peak = fmaxf(peak, fabsf(v));
         } else {
-            out[index] = make_float4(lora_gate_value(a.x, b.x, s, da.x, db.x), lora_gate_value(a.y, b.y, s, da.y, db.y),
+            const float4 v = make_float4(lora_gate_value(a.x, b.x, s, da.x, db.x), lora_gate_value(a.y, b.y, s, da.y, db.y),
                                      lora_gate_value(a.z, b.z, s, da.z, db.z), lora_gate_value(a.w, b.w, s, da.w, db.w));
+            out[index] = v;
+            if constexpr (Max) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
         }
+    }
+    if constexpr (Max) {
+        // gate_max_shape guarantees full warps, including the scalar path.
+        for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_down_sync(0xffffffff, peak, d));
+        if ((threadIdx.x & 31) == 0) atomicMax(reinterpret_cast<unsigned*>(out + width * rows), __float_as_uint(peak));
     }
 }
 
@@ -148,12 +172,34 @@ static bool lora_gate_supported(ggml_backend_dev_t, const ggml_tensor* node, voi
            node->ne[0] <= INT32_MAX && !std::memcmp(node->ne, shape.ne, sizeof(shape.ne));
 }
 
-template<class T>
+static bool gate_pack_supported(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+    const auto op = ggml_ext_op_get(node);
+    ggml_ext_tensor_desc shape;
+    const bool valid = op == gate_max_op() ? gate_max_shape(node->src, 4, nullptr, &shape)
+                                           : op == gate_pack_op() && gate_pack_shape(node->src, 1, nullptr, &shape);
+    return valid && node->type == shape.type && ggml_is_contiguous(node) && !std::memcmp(node->ne, shape.ne, sizeof(shape.ne));
+}
+
+static ggml_status execute_gate_pack(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+    ggml_ext_gpu_context context;
+    if (!sd_cuda::cuda_context(e->backend, &context)) return GGML_STATUS_FAILED;
+    const auto stream = static_cast<cudaStream_t>(context.stream);
+    auto node = nodes[0];
+    const auto elements = node->ne[0] - 32;
+    auto input = static_cast<const float*>(node->src[0]->data);
+    auto stats = reinterpret_cast<float*>(static_cast<char*>(node->data) + elements);
+    const int blocks = int(std::min<int64_t>(elements / 1024, 1024));
+    wildimage_fp8::quantize<true><<<blocks,256,0,stream>>>(input, static_cast<uint32_t*>(node->data), input + elements, stats + 4, elements / 4);
+    return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+}
+
+template<class T, bool Max = false>
 static void launch_lora_gate(ggml_tensor* node, cudaStream_t stream) {
-    const int64_t width = node->ne[0] / (sizeof(T) / sizeof(float));
-    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min<int64_t>(node->ne[1], 65535)));
-    lora_gate_kernel<<<grid, 256, 0, stream>>>(static_cast<const T*>(node->src[0]->data), static_cast<const float*>(node->src[1]->data),
-        static_cast<const T*>(node->src[2]->data), static_cast<const T*>(node->src[3]->data), static_cast<T*>(node->data), width, node->ne[1]);
+    const int64_t width = node->src[2]->ne[0] / (sizeof(T) / sizeof(float));
+    const int64_t rows = node->src[2]->ne[1];
+    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min<int64_t>(rows, Max ? 256 : 65535)));
+    lora_gate_kernel<T, Max><<<grid, 256, 0, stream>>>(static_cast<const T*>(node->src[0]->data), static_cast<const float*>(node->src[1]->data),
+        static_cast<const T*>(node->src[2]->data), static_cast<const T*>(node->src[3]->data), static_cast<T*>(node->data), width, rows);
 }
 
 static ggml_status execute_lora_gate(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
@@ -163,7 +209,12 @@ static ggml_status execute_lora_gate(const ggml_ext_execution_context* execution
     auto stream = static_cast<cudaStream_t>(context.stream);
     uintptr_t alignment = reinterpret_cast<uintptr_t>(node->data);
     for (int i : {0, 2, 3}) alignment |= reinterpret_cast<uintptr_t>(node->src[i]->data);
-    if (node->ne[0] % 4 == 0 && alignment % alignof(float4) == 0) launch_lora_gate<float4>(node, stream);
+    if (ggml_ext_op_get(node) == gate_max_op()) {
+        auto tail = static_cast<float*>(node->data) + node->ne[0] - 8;
+        if (cudaMemsetAsync(tail, 0, 32, stream) != cudaSuccess) return GGML_STATUS_FAILED;
+        if (alignment % alignof(float4) == 0) launch_lora_gate<float4, true>(node, stream);
+        else launch_lora_gate<float, true>(node, stream);
+    } else if (node->ne[0] % 4 == 0 && alignment % alignof(float4) == 0) launch_lora_gate<float4>(node, stream);
     else launch_lora_gate<float>(node, stream);
     return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
@@ -398,6 +449,14 @@ void wildimage_register_fp8(ggml_backend_dev_t device) {
     gate.name = "wildimage.lora_swiglu.cuda.v1";
     gate.supports = wildimage_projection::lora_gate_supported;
     gate.execute = wildimage_projection::execute_lora_gate;
+    GGML_ASSERT(ggml_ext_register_kernel_ex(device, &gate, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+    gate.custom_op = wildimage_projection::gate_max_op();
+    gate.name = "wildimage.lora_swiglu_max.cuda.v1";
+    gate.supports = wildimage_projection::gate_pack_supported;
+    GGML_ASSERT(ggml_ext_register_kernel_ex(device, &gate, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+    gate.custom_op = wildimage_projection::gate_pack_op();
+    gate.name = "wildimage.lora_pack.cuda.v1";
+    gate.execute = wildimage_projection::execute_gate_pack;
     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &gate, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
     values.abi_version = GGML_EXT_ABI_VERSION;
     values.op = GGML_OP_CUSTOM;

@@ -1,0 +1,161 @@
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1,6 +1,7 @@
+ #include <type_traits>
+ #include <algorithm>
+ #include <atomic>
++#include <array>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cinttypes>
+@@ -1138,6 +1139,49 @@
+ }
+ 
+ namespace {
++// Use the same GGML rounding as the full BF16 -> float -> half path, but
++// build the 16-bit mapping once and convert directly inside each read window.
++static void qwen_bf16_to_half(uint8_t* data, size_t bytes) {
++    struct Table {
++        std::array<ggml_fp16_t, 65536> values;
++        Table() {
++            ggml_bf16_t input[256];
++            float temp[256];
++            for (unsigned base = 0; base < values.size(); base += 256) {
++                for (unsigned j = 0; j < 256; ++j) input[j].bits = uint16_t(base + j);
++                ggml_bf16_to_fp32_row(input, temp, 256);
++                ggml_fp32_to_fp16_row(temp, values.data() + base, 256);
++            }
++        }
++    };
++    static const Table table;
++    for (size_t at = 0; at < bytes; at += 2) {
++        uint16_t x;
++        std::memcpy(&x, data + at, 2);
++        std::memcpy(data + at, &table.values[x], 2);
++    }
++}
++
++// One window per worker, replacing (not supplementing) the ordinary scratch
++// for staged, unmodified weights. Only CUDA's own host allocator may pin it.
++struct QwenWindow {
++    wildimage_ram::Reservation charge;
++    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> memory{nullptr, ggml_backend_buffer_free};
++    bool tried = false;
++
++    uint8_t* acquire(ggml_backend_buffer_t target, size_t bytes) {
++        if (!tried) {
++            tried = true;
++            const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(target));
++            const auto type = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
++            if (!type || !ggml_backend_buft_is_host(type) || !charge.try_reset(bytes)) return nullptr;
++            memory.reset(ggml_backend_buft_alloc_buffer(type, bytes));
++            if (!memory) charge.reset();
++        }
++        return memory ? static_cast<uint8_t*>(ggml_backend_buffer_get_base(memory.get())) : nullptr;
++    }
++};
++
+ // One cursor per loader worker. Use the same bounded scratch buffers as
+ // the stream reader, with no whole-file mapping or long-lived host copy.
+ class BufferedTensorInput {
+@@ -1245,6 +1289,10 @@
+     const bool staged_upload = staged_video || (target_tensor_names && imatrix_version == VERSION_QWEN_IMAGE_2_1 &&
+                                                 (!window || window[0] != '0'));
+ 
++    const char* stream_setting = std::getenv("WILDIMAGE_QWEN_STREAM_WEIGHTS");
++    const bool qwen_stream = staged_upload && !staged_video && (!stream_setting || stream_setting[0] != '0');
++    const char* pin_setting = std::getenv("WILDIMAGE_QWEN_PINNED");
++    const bool qwen_pin = qwen_stream && (!pin_setting || pin_setting[0] != '0');
+     for (size_t file_index = 0; file_index < file_data.size(); ++file_index) {
+         auto& fdata                  = file_data[file_index];
+         const std::string& file_path = fdata.path;
+@@ -1304,7 +1352,7 @@
+         wildimage_ram::JoinThreads<decltype(workers)> join_workers(workers);
+ 
+         for (int i = 0; i < n_threads; ++i) {
+-            workers.emplace_back([&, file_path, is_zip]() {
++            workers.emplace_back([&, file_path, is_zip, i]() {
+                 worker_errors.run([&]() {
+                 BufferedTensorInput file;
+                 zip_t* zip = nullptr;
+@@ -1328,6 +1376,7 @@
+                     }
+                 }
+ 
++                QwenWindow window_buffer;
+                 std::vector<uint8_t,wildimage_ram::Allocator<uint8_t>> read_buffer;
+                 std::vector<uint8_t,wildimage_ram::Allocator<uint8_t>> convert_buffer;
+                 std::vector<uint8_t,wildimage_ram::Allocator<uint8_t>> zip_entry_buffer;
+@@ -1411,15 +1460,32 @@
+                         storage.resize(bytes);
+                     };
+                     constexpr size_t upload_window = staged_upload_window;
+-                    if (!mmapped && !is_zip && staged_upload && nbytes_to_read > upload_window &&
++                    const bool half = qwen_stream && tensor_storage.type == GGML_TYPE_BF16 &&
++                                      dst_tensor->type == GGML_TYPE_F16 && nbytes_to_read % 2 == 0;
++                    // The custom GGML build stores E4M3/E5M2 natively. Upstream
++                    // expands these encodings and must still use its converter.
++                    bool direct = !tensor_storage.is_f8_e4m3 && !tensor_storage.is_f8_e5m2;
++#ifndef SD_USE_UPSTREAM_GGML
++                    direct |= qwen_stream && ((tensor_storage.is_f8_e4m3 && dst_tensor->type == GGML_TYPE_F8_E4M3) ||
++                                             (tensor_storage.is_f8_e5m2 && dst_tensor->type == GGML_TYPE_F8_E5M2));
++#endif
++                    if (!mmapped && !is_zip && staged_upload && (nbytes_to_read > upload_window ||
++                        (qwen_stream && nbytes_to_read >= 65536)) &&
+                         dst_tensor->buffer && !ggml_backend_buffer_is_host(dst_tensor->buffer) &&
+-                        tensor_storage.type == dst_tensor->type && nbytes_to_read == ggml_nbytes(dst_tensor) &&
+-                        !tensor_storage.is_f64 && !tensor_storage.is_i64 &&
+-                        !tensor_storage.is_f8_e4m3 && !tensor_storage.is_f8_e5m2) {
++                        ((direct && tensor_storage.type == dst_tensor->type) || (half && direct)) &&
++                        nbytes_to_read == ggml_nbytes(dst_tensor) && !tensor_storage.is_f64 && !tensor_storage.is_i64) {
+                         const char* name = ggml_backend_buffer_name(dst_tensor->buffer);
+                         if (std::strncmp(name, "CUDA", 4) == 0 && name[4] >= '0' && name[4] <= '9' &&
+                             name[4 + std::strspn(name + 4, "0123456789")] == '\0') {
+-                            grow_scratch(read_buffer, upload_window);
++                            uint8_t* part = nullptr;
++                            if (qwen_pin && i < 8 && (window_buffer.tried || nbytes_to_read >= upload_window)) {
++                                if (!window_buffer.tried) decltype(read_buffer){}.swap(read_buffer);
++                                part = window_buffer.acquire(dst_tensor->buffer, upload_window);
++                            }
++                            if (!part) {
++                                grow_scratch(read_buffer, std::min(upload_window, nbytes_to_read));
++                                part = read_buffer.data();
++                            }
+                             if (!file.seek(tensor_storage.offset)) {
+                                 LOG_ERROR("cannot seek to tensor '%s'", tensor_storage.name.c_str());
+                                 failed = true;
+@@ -1428,16 +1494,17 @@
+                             for (size_t at = 0; at < nbytes_to_read && !failed; at += upload_window) {
+                                 const size_t count = std::min(upload_window, nbytes_to_read - at);
+                                 t0 = ggml_time_ms();
+-                                if (!file.read(reinterpret_cast<char*>(read_buffer.data()), count)) {
++                                if (!file.read(reinterpret_cast<char*>(part), count)) {
+                                     LOG_ERROR("incomplete buffered CUDA upload: '%s'", tensor_storage.name.c_str());
+                                     failed = true;
+                                     break;
+                                 }
+                                 read_time_ms.fetch_add(ggml_time_ms() - t0);
++                                if (half) qwen_bf16_to_half(part, count);
+                                 t0 = ggml_time_ms();
+                                 {
+                                     std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
+-                                    ggml_backend_tensor_set(dst_tensor, read_buffer.data(), at, count);
++                                    ggml_backend_tensor_set(dst_tensor, part, at, count);
+                                 }
+                                 copy_to_backend_time_ms.fetch_add(ggml_time_ms() - t0);
+                                 bytes_processed.fetch_add(count);
+diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
+--- a/src/model/diffusion/qwen_image_2_1.hpp
++++ b/src/model/diffusion/qwen_image_2_1.hpp
+@@ -434,6 +434,10 @@
+                 auto gate_up = std::dynamic_pointer_cast<Linear>(fused->second)->forward(ctx, h);
+ #ifndef SD_USE_UPSTREAM_GGML
+                 h = wildimage_projection::fuse(ctx->ggml_ctx, ctx->backend, gate_up);
++                if (h && ggml_ext_op_get(h) == wildimage_projection::lora_gate_op() &&
++                    ggml_ext_op_get(h->src[0]) == wildimage_fp8::matmul_op()) {
++                    h = wildimage_projection::pack_lora_gate(ctx, h);
++                }
+                 if (h == nullptr)
+ #endif
+                 {

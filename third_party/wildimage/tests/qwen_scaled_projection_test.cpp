@@ -4,10 +4,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <vector>
 #include "core/wildimage_scaled_projection.h"
+#include "core/wildimage_fp8.h"
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
@@ -19,7 +21,7 @@ void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, bool unaligned, bool benchmark, bool lora = false) {
+void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, bool unaligned, bool benchmark, bool lora = false, bool pack = false) {
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({2 << 20, nullptr, true}), ggml_free);
     auto* arena = ctx.get();
     const int projected_width = residual ? width : 2 * width;
@@ -63,12 +65,34 @@ void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, b
         new_path = wildimage_projection::fuse(arena, gpu, scaled);
     }
     check(new_path && ggml_are_same_shape(old_path, new_path), "expected fused projection");
+    ggml_tensor *old_pack = nullptr, *new_pack = nullptr;
+    if (lora) {
+        struct Context {
+            ggml_context* ggml_ctx;
+            ggml_backend_t backend;
+            std::map<ggml_tensor*, ggml_tensor*> fp8_pack_cache;
+        } c{arena, gpu, {}};
+        auto view = wildimage_projection::pack_lora_gate(&c, new_path);
+        if (pack) {
+            old_path = new_path;
+            new_path = view;
+            old_pack = ggml_ext_op_create(arena, wildimage_fp8::pack_op(), &old_path, 1, nullptr);
+            new_pack = c.fp8_pack_cache.at(view);
+            check(ggml_are_same_shape(old_pack, new_pack), "wrong FP8 trailer length");
+        } else if (width % 1024 || rows < 64) {
+            check(view == new_path && c.fp8_pack_cache.empty(), "unsupported gate shape fused");
+        }
+    }
     check(!wildimage_projection::fuse(arena, gpu, proj), "accepted an unscaled input");
     auto channel = ggml_new_tensor_1d(arena, GGML_TYPE_F32, projected_width);
     check(!wildimage_projection::fuse(arena, gpu, ggml_mul(arena, proj, channel)), "accepted a channelwise scale");
     auto stock = ggml_new_graph(arena), fused = ggml_new_graph(arena);
     ggml_build_forward_expand(stock, old_path);
     ggml_build_forward_expand(fused, new_path);
+    if (pack) {
+        ggml_build_forward_expand(stock, old_pack);
+        ggml_build_forward_expand(fused, new_pack);
+    }
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> memory(ggml_backend_alloc_ctx_tensors(arena, gpu), ggml_backend_buffer_free);
     check(memory != nullptr, "GPU allocation failed");
     uint32_t rng = 47;
@@ -87,6 +111,12 @@ void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, b
         ggml_backend_tensor_get(old_path, before.data(), 0, ggml_nbytes(old_path));
         ggml_backend_tensor_get(new_path, after.data(), 0, ggml_nbytes(new_path));
         check(!std::memcmp(before.data(), after.data(), ggml_nbytes(old_path)), residual ? "residual differs" : "SwiGLU differs");
+        if (pack) {
+            std::vector<uint8_t> a(ggml_nbytes(old_pack)), b(a.size());
+            ggml_backend_tensor_get(old_pack, a.data(), 0, a.size());
+            ggml_backend_tensor_get(new_pack, b.data(), 0, b.size());
+            check(a == b, "FP8 activation, maximum or scale differs");
+        }
     }
     if (benchmark) {
         std::array<std::vector<double>, 2> sample;
@@ -101,7 +131,7 @@ void trial(ggml_backend_t gpu, int width, int rows, bool residual, int prefix, b
         }
         for (auto& times : sample) std::sort(times.begin(), times.end());
         std::printf("%s width=%d rows=%d prefix=%d: median %.4f -> %.4f ms\n",
-                    residual ? "residual" : (lora ? "LoRA SwiGLU" : "SwiGLU"), width, rows, prefix, sample[0][4], sample[1][4]);
+                    pack ? "LoRA SwiGLU + packing" : residual ? "residual" : (lora ? "LoRA SwiGLU" : "SwiGLU"), width, rows, prefix, sample[0][4], sample[1][4]);
     }
 }
 }
@@ -117,5 +147,7 @@ int main() {
     trial(gpu.get(), 4096, 1024, true, 41, false, true);
     trial(gpu.get(), 15, 3, false, 0, true, false, true);
     trial(gpu.get(), 12288, 257, false, 0, false, true, true);
+    trial(gpu.get(), 1024, 65, false, 0, true, false, true, true);
+    trial(gpu.get(), 12288, 1024, false, 0, false, true, true, true);
     std::puts("Qwen scaled projection CUDA parity: PASS");
 }
