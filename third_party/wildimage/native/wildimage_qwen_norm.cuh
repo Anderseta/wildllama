@@ -12,6 +12,7 @@ static __device__ __forceinline__ float2 warp_sum(float2 v) {
     return v;
 }
 
+template<bool Max>
 static __global__ void norm_scale(const float* input, const float* gate, float* output, float epsilon) {
     constexpr int threads = 1024;
     __shared__ float2 partial[32];
@@ -33,16 +34,34 @@ static __global__ void norm_scale(const float* input, const float* gate, float* 
     const float mean = sums.x / width;
     const float variance = sums.y / width - mean * mean;
     const float inv_std = rsqrtf(variance + epsilon);
+    [[maybe_unused]] float peak = 0.f;
 #pragma unroll
     for (int i = 0; i < width / threads; ++i) {
         const float normalized = __fmul_rn(values[i] - mean, inv_std);
-        output[base + i * threads] = __fmul_rn(normalized, gate[tid + i * threads]);
+        const float value = __fmul_rn(normalized, gate[tid + i * threads]);
+        output[base + i * threads] = value;
+        if constexpr (Max) peak = fmaxf(peak, fabsf(value));
+    }
+    if constexpr (Max) {
+        __shared__ float maxima[32];
+        for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_down_sync(0xffffffff, peak, d));
+        if (lane == 0) maxima[tid / 32] = peak;
+        __syncthreads();
+        if (tid < 32) {
+            peak = maxima[lane];
+            for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_down_sync(0xffffffff, peak, d));
+            if (tid == 0) atomicMax(reinterpret_cast<unsigned*>(output + int64_t(gridDim.x) * width), __float_as_uint(peak));
+        }
     }
 }
 
 static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
     ggml_ext_tensor_desc out{};
-    return shape(node->src, 2, ggml_ext_op_attributes(node), &out) &&
+    const auto type = ggml_ext_op_get(node);
+    const bool valid = type == op() ? shape(node->src, 2, ggml_ext_op_attributes(node), &out)
+        : type == max_op() ? max_shape(node->src, 2, ggml_ext_op_attributes(node), &out)
+        : type == pack_op() && pack_shape(node->src, 1, nullptr, &out);
+    return valid &&
            node->type == out.type && ggml_is_contiguous(node) && !std::memcmp(out.ne, node->ne, sizeof(out.ne));
 }
 
@@ -52,9 +71,17 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
     auto* node = nodes[0];
     float epsilon;
     std::memcpy(&epsilon, ggml_ext_op_attributes(node), sizeof(epsilon));
-    norm_scale<<<unsigned(node->ne[1]), 1024, 0, static_cast<cudaStream_t>(context.stream)>>>(
-        static_cast<const float*>(node->src[0]->data), static_cast<const float*>(node->src[1]->data),
-        static_cast<float*>(node->data), epsilon);
+    const auto stream = static_cast<cudaStream_t>(context.stream);
+    const auto rows = unsigned(node->src[0]->ne[1]);
+    auto* result = static_cast<float*>(node->data);
+    auto* input = static_cast<const float*>(node->src[0]->data);
+    auto* gate = static_cast<const float*>(node->src[1]->data);
+    if (ggml_ext_op_get(node) == max_op()) {
+        if (cudaMemsetAsync(result + int64_t(rows) * width, 0, 32, stream) != cudaSuccess) return GGML_STATUS_FAILED;
+        norm_scale<true><<<rows, 1024, 0, stream>>>(input, gate, result, epsilon);
+    } else {
+        norm_scale<false><<<rows, 1024, 0, stream>>>(input, gate, result, epsilon);
+    }
     return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
@@ -67,6 +94,13 @@ static void register_cuda(ggml_backend_dev_t device) {
     d.priority = 100;
     d.supports = supports;
     d.execute = execute;
+    GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+    d.custom_op = max_op();
+    d.name = "wildimage.qwen_norm_max.cuda.v1";
+    GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+    d.custom_op = pack_op();
+    d.name = "wildimage.qwen_norm_pack.cuda.v1";
+    d.execute = wildimage_projection::execute_gate_pack;
     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 }
 }

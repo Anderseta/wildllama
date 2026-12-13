@@ -50,6 +50,96 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
     return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
+// One warp covers 8 adjacent pixels and a 32-channel group. For each
+// pixel the logical lanes and both XOR trees follow ggml-cuda's
+// 256- or 1024-thread rms_norm_f32. Keep the original values live until the final store.
+template<int Channels>
+static __global__ void __launch_bounds__(Channels < 1024 ? 256 : 1024) planar_rms_silu(const float* __restrict__ x, const float* gain,
+                                      float* __restrict__ out, int area) {
+    constexpr int stride = Channels < 1024 ? 256 : 1024;
+    constexpr int passes = (Channels + stride - 1) / stride;
+    constexpr int groups = Channels < 256 ? (Channels + 31) / 32 : stride / 32;
+    __shared__ float partial[stride / 32][8];
+    const int pixel = int(threadIdx.x) % 8;
+    const int lane = (int(threadIdx.x) / 8) % 4;
+    const int group = int(threadIdx.x) / 32;
+    const int pos = int(blockIdx.x) * 8 + pixel;
+    const int first = group * 32 + lane;
+    float sums[8] = {};
+    float v[passes][8];
+#pragma unroll
+    for (int pass = 0; pass < passes; ++pass) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int ch = first + i * 4 + pass * stride;
+            const float a = ch < Channels ? x[ch * area + pos] : 0.f;
+            v[pass][i] = a;
+            sums[i] = __fmaf_rn(a, a, sums[i]);
+        }
+    }
+#pragma unroll
+    for (int distance = 4; distance; distance >>= 1) {
+#pragma unroll
+        for (int j = 0; j < distance; ++j) sums[j] += sums[j + distance];
+    }
+    float sum = sums[0];
+    sum += __shfl_xor_sync(0xffffffff, sum, 16);
+    sum += __shfl_xor_sync(0xffffffff, sum, 8);
+    if (lane == 0) partial[group][pixel] = sum;
+    __syncthreads();
+    float parts[stride / 32];
+#pragma unroll
+    for (int i = 0; i < stride / 32; ++i) parts[i] = i < groups ? partial[i][pixel] : 0.f;
+#pragma unroll
+    for (int distance = stride / 64; distance; distance >>= 1) {
+#pragma unroll
+        for (int j = 0; j < distance; ++j) parts[j] += parts[j + distance];
+    }
+    const float inv = rsqrtf(__fdividef(parts[0], float(Channels)) + 1e-12f);
+#pragma unroll
+    for (int pass = 0; pass < passes; ++pass) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int ch = first + i * 4 + pass * stride;
+            if (ch < Channels) {
+                float a = __fmul_rn(__fmul_rn(v[pass][i], inv), gain[ch]);
+                out[ch * area + pos] = a / (1.f + expf(-a));
+            }
+        }
+    }
+}
+
+static bool rms_supported(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+    ggml_ext_tensor_desc out{};
+    return rms_silu_shape(node->src, 2, nullptr, &out) && node->type == out.type &&
+           !std::memcmp(node->ne, out.ne, sizeof(out.ne)) && ggml_is_contiguous(node);
+}
+
+static ggml_status execute_rms(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+    ggml_ext_gpu_context context;
+    if (!sd_cuda::cuda_context(e->backend, &context)) return GGML_STATUS_FAILED;
+    auto* node = nodes[0];
+    const int area = int(node->ne[0] * node->ne[1]);
+    auto stream = static_cast<cudaStream_t>(context.stream);
+    const auto* x = static_cast<const float*>(node->src[0]->data);
+    const auto* gain = static_cast<const float*>(node->src[1]->data);
+    auto* out = static_cast<float*>(node->data);
+#define QWEN_RMS_CASE(C) case C: planar_rms_silu<C><<<area / 8, C < 256 ? ((C + 31) / 32) * 32 : C < 1024 ? 256 : 1024, 0, stream>>>(x, gain, out, area); break
+    switch (node->ne[3]) {
+        QWEN_RMS_CASE(96);
+        QWEN_RMS_CASE(144);
+        QWEN_RMS_CASE(192);
+        QWEN_RMS_CASE(288);
+        QWEN_RMS_CASE(384);
+        QWEN_RMS_CASE(576);
+        QWEN_RMS_CASE(768);
+        QWEN_RMS_CASE(1152);
+        default: return GGML_STATUS_FAILED;
+    }
+#undef QWEN_RMS_CASE
+    return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+}
+
 static void register_cuda(ggml_backend_dev_t device) {
     ggml_ext_kernel_desc d{};
     d.abi_version = GGML_EXT_ABI_VERSION;
@@ -60,6 +150,12 @@ static void register_cuda(ggml_backend_dev_t device) {
     d.supports = supports;
     d.match = match;
     d.execute = execute;
+    GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+    d.custom_op = rms_silu_op();
+    d.name = "wildimage.qwen_vae_rms_silu.cuda.v1";
+    d.match = nullptr;
+    d.supports = rms_supported;
+    d.execute = execute_rms;
     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 }
 }

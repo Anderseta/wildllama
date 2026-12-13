@@ -285,6 +285,16 @@ derived from GGML's conversion functions for all 65,536 input patterns.
 On FP8 CUDA devices the LoRA SwiGLU kernel computes the absolute maximum
 while writing the full FP32 result. The next projection reuses that maximum
 for FP8 packing. Both outputs belong to the graph and refresh on every step.
+Once a graph uses FP8, the 4096-channel normalization kernel can likewise
+provide the maximum to the shared packer for subsequent projections. The
+original activation and the packed data have separate consumers.
+
+For single-frame Qwen 2.1 VAE convolutions, a CUDA kernel reads eight
+adjacent spatial positions at a time. It performs channel RMS normalization,
+gain and SiLU in the original planar layout. It follows the channel summation
+order of GGML's 256- and 1024-thread kernels. Other layouts and unsupported
+widths use the existing graph. The exact comparisons are in
+`tests/qwen_vae_rms_test.cpp` and `tests/qwen_scaled_projection_test.cpp`.
 
 Windows uses a synchronous file handle per worker and falls back to the stream
 reader if opening the native handle fails. For comparisons set the relevant
@@ -292,5 +302,5 @@ variable to `0` before starting the server. The switches are
 `WILDIMAGE_QWEN_LORA_ROPE`, `WILDIMAGE_QWEN_DIRECT_PREFIX`,
 `WILDIMAGE_QWEN_REFERENCE_GROUP`, `WILDIMAGE_QWEN_WINDOWED_READS`,
 `WILDIMAGE_QWEN_STREAM_WEIGHTS`, `WILDIMAGE_QWEN_PINNED`,
-`WILDIMAGE_QWEN_GATE_MAX`
-and `WILDIMAGE_QWEN_NATIVE_READS`.
+`WILDIMAGE_QWEN_GATE_MAX`, `WILDIMAGE_QWEN_NORM_MAX`,
+`WILDIMAGE_QWEN_VAE_RMS` and `WILDIMAGE_QWEN_NATIVE_READS`.
