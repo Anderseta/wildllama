@@ -92,6 +92,13 @@ func TestGGUFMetadataExtraction(t *testing.T) {
 	}
 }
 
+func TestGGUFMetadataSplitLookup(t *testing.T) {
+	md, err := decodeGGUFMetadata([]byte(`{"kv":{"general.architecture":"qwen4exp","split.count":2,"qwen4exp.split.count":8,"qwen4exp.split.no":1}}  `))
+	if err != nil || md.Int("split.count") != 2 || md.Int("split.no") != 1 {
+		t.Fatalf("incorrect split metadata: %+v %v", md, err)
+	}
+}
+
 func TestGGUFMetadataFileRoundTrip(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
@@ -149,6 +156,7 @@ func TestGGUFMetadataUnusableFile(t *testing.T) {
 		content []byte
 	}{
 		{"truncated", []byte(`{"kv":{"general.arch`)},
+		{"trailing document", []byte(`{"kv":{}}{"kv":{}}`)},
 		{"not json", []byte("\x00\x01\x02")},
 		{"empty", []byte{}},
 		{"wrong shape", []byte(`[1,2,3]`)},

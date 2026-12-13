@@ -3,6 +3,7 @@ package gguf
 import (
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strings"
 )
@@ -23,7 +24,10 @@ func ReadModel(path string, maxArraySize int, shards ...string) (*Model, error) 
 	paths := make([]string, 1, len(shards)+1)
 	paths[0] = path
 	paths = append(paths, shards...)
+	return readModel(paths, maxArraySize, nil)
+}
 
+func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model, error) {
 	var kv *Metadata
 	var tensors []TensorInfo
 	var fileSize, parameterCount, tensorBytes uint64
@@ -61,10 +65,14 @@ func ReadModel(path string, maxArraySize int, shards ...string) (*Model, error) 
 			}
 		}
 		// Keep the size from the same open handle used to validate ranges.
-		if metadata.fileSize > math.MaxUint64-fileSize {
+		if sources != nil {
+			sources[i] = metadata.fileInfo
+		}
+		size := uint64(metadata.fileInfo.Size())
+		if size > math.MaxUint64-fileSize {
 			return nil, fmt.Errorf("%w GGUF file sizes overflow", ErrUnsupported)
 		}
-		fileSize += metadata.fileSize
+		fileSize += size
 		if metadata.tensorBytes > math.MaxUint64-tensorBytes {
 			return nil, fmt.Errorf("%w GGUF tensor sizes overflow", ErrUnsupported)
 		}

@@ -90,6 +90,11 @@ func (m ggufMetadata) Keys() []string {
 }
 
 func (m ggufMetadata) lookup(key string) (any, bool) {
+	if strings.HasPrefix(key, "split.") {
+		if v, ok := m.KV[key]; ok {
+			return v, true
+		}
+	}
 	if !strings.HasPrefix(key, "general.") && !strings.HasPrefix(key, "tokenizer.") {
 		arch, _ := m.KV["general.architecture"].(string)
 		key = arch + "." + key
@@ -266,6 +271,9 @@ func decodeGGUFMetadata(data []byte) (ggufMetadata, error) {
 	var md ggufMetadata
 	if err := dec.Decode(&md); err != nil {
 		return ggufMetadata{}, err
+	}
+	if len(bytes.TrimSpace(data[dec.InputOffset():])) != 0 {
+		return ggufMetadata{}, fmt.Errorf("unexpected data after GGUF metadata")
 	}
 	if md.KV == nil {
 		return ggufMetadata{}, fmt.Errorf("no metadata")

@@ -11,6 +11,45 @@ import (
 
 var moeRAMWeightLimitRegex = regexp.MustCompile(`moe_ram: host weight budget = (\d+) bytes`)
 
+const (
+	expertModeEnv     = "WILDLLAMA_MOE_FILE_EXPERTS"
+	legacyResidentEnv = "WILDLLAMA_MOE_RESIDENT_WEIGHTS"
+)
+
+// The native loader reads both environment names. Resolve once against the
+// actual model and budget so that clearing a profile cannot revive an old
+// process-wide resident setting. Explicit conflicting requests fail early.
+func resolveExpertReadMode(opts api.Options, experts uint64, budgeted bool) (string, error) {
+	if experts == 0 {
+		return "", nil
+	}
+	mode, explicit := opts.RunnerEnv[expertModeEnv]
+	if !explicit {
+		mode = envconfig.Var(expertModeEnv)
+		if mode == "" && envconfig.Var(legacyResidentEnv) == "1" {
+			mode = "resident"
+		}
+	}
+	exclusive := opts.GPUExclusive != nil && *opts.GPUExclusive
+	if !budgeted || exclusive {
+		if explicit && mode == "resident" {
+			return "", fmt.Errorf("resident MoE weights require a positive moe_ram_limit_mib and gpu_exclusive disabled")
+		}
+		return "", nil
+	}
+	return mode, nil
+}
+
+func setExpertReadEnvironment(env map[string]string, mode string) {
+	env[expertModeEnv] = mode
+	env[legacyResidentEnv] = ""
+	if mode == "resident" {
+		env[legacyResidentEnv] = "1"
+	}
+	// The resolved CLI value is authoritative, including explicit zero.
+	env["LLAMA_ARG_MOE_RAM_LIMIT_MIB"] = ""
+}
+
 func appendMoeRAMLimitArgs(args []string, opts api.Options, experts uint64) ([]string, error) {
 	raw := envconfig.Var("OLLAMA_MOE_RAM_LIMIT_MIB")
 	if raw == "" {

@@ -1,0 +1,209 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 364cd06..324177a 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -373,4 +373,5 @@ struct llama_model_ram_cache::impl {
+ #endif
+ #endif
++    bool resident_only = false;
+     bool fully_resident = false;
+     bool pooled = false;
+@@ -921,4 +922,5 @@ struct llama_model_ram_cache::impl {
+         if (end > r.size) { throw std::runtime_error("MoE RAM cache: weight read exceeds GGUF tensor bounds"); }
+         if (fully_resident) { return; } // Bounds still apply to tensor aliases.
++        if (resident_only) { throw std::logic_error("MoE RAM cache: weights are not locked yet"); }
+         for (size_t i = start / page_size, last_page = round_up(end, page_size) / page_size; i < last_page; ++i) {
+             page & p = r.pages[i];
+@@ -935,7 +937,4 @@ struct llama_model_ram_cache::impl {
+         }
+     }
+-    void range(std::vector<page *> & needed, const ggml_tensor * t, size_t offset, size_t size) {
+-        if (auto * r = find(t)) { range(needed, *r, t, offset, size); }
+-    }
+     void ensure(std::vector<page *> & needed, bool prefetch = false,
+                 const std::function<void()> & on_ready = {}, bool cpu_prepare = false) {
+@@ -1263,5 +1262,7 @@ struct llama_model_ram_cache::impl {
+ 
+ llama_model_ram_cache::llama_model_ram_cache(size_t limit, const llama_files & files) : llama_model_ram_cache(limit,files,false) {}
+-llama_model_ram_cache::llama_model_ram_cache(size_t limit, const llama_files & files, bool streaming) : pimpl(new impl(limit, files, streaming)) {
++llama_model_ram_cache::llama_model_ram_cache(size_t limit, const llama_files & files, bool streaming, bool resident_only) : pimpl(new impl(limit, files, streaming)) {
++    if (resident_only && streaming) { throw std::logic_error("MoE RAM cache: resident weights cannot use streaming"); }
++    pimpl->resident_only = resident_only;
+     LLAMA_LOG_INFO("moe_ram: host weight budget = %zu bytes\n", pimpl->limit);
+ }
+@@ -1309,5 +1310,5 @@ bool llama_model_ram_cache::enable_mapped_experts(const llama_files & files) {
+     auto & p = *pimpl;
+     const auto * flag = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
+-    if (!flag || (std::strcmp(flag, "1") && std::strcmp(flag, "warm")) || p.pooled || p.resident || p.mapped_charge) { return false; }
++    if (!flag || (std::strcmp(flag, "1") && std::strcmp(flag, "warm")) || p.pooled || p.resident_only || p.resident || p.mapped_charge) { return false; }
+     SYSTEM_INFO info = {};
+     GetSystemInfo(&info);
+@@ -1669,10 +1670,12 @@ void llama_model_ram_cache::bind(ggml_tensor * t, uint16_t file, size_t offset)
+     r->file = file; r->offset = offset; r->size = bytes; r->reserved = round_up(bytes, page_size);
+     r->data = (uint8_t *) reserve(r->reserved);
+-    r->pages.resize(r->reserved / page_size);
++    // The contiguous resident loader writes the final reservation directly.
++    // Building a page table here would only discard it after lock_all_weights.
++    if (!p.resident_only) { r->pages.resize(r->reserved / page_size); }
+     // Keep expert I/O sequential, and leave pooled GPU uploads unchanged.
+     // The directly addressable cache already reserves and bounds full pages;
+     // only reduce the bytes read for a cold sparse lookup.
+     const char * sector_reads = std::getenv("WILDLLAMA_ENGRAM_SECTOR_READS");
+-    if (!p.pooled && r->kind == impl::weight_kind::engram && bytes >= page_size &&
++    if (!p.resident_only && !p.pooled && r->kind == impl::weight_kind::engram && bytes >= page_size &&
+         ggml_is_matrix(t) && ggml_is_contiguous(t) && t->nb[1] <= alignment / 2 &&
+         (!sector_reads || std::strcmp(sector_reads, "0") != 0)) {
+@@ -1745,11 +1748,12 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+         for (int source = 0; source < GGML_MAX_SRC; ++source) {
+             const ggml_tensor * t = node->src[source];
+-            if (!contains(t)) { continue; }
++            auto * region = p.find(t);
++            if (!region) { continue; }
+             const bool expert_bias = source == 1 && node->op == GGML_OP_ADD_ID;
+             if (expert_bias || (source == 0 && (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_GET_ROWS))) {
+                 const ggml_tensor * ids = node->src[node->op == GGML_OP_GET_ROWS ? 1 : 2];
+                 if (!ids || ids->type != GGML_TYPE_I32 || ids->ne[3] != 1) { throw std::runtime_error("MoE RAM cache: unsupported routing index layout"); }
+-                if (contains(ids)) {
+-                    p.range(needed, ids, 0, ggml_nbytes(ids));
++                if (auto * indices = p.find(ids)) {
++                    p.range(needed, *indices, ids, 0, ggml_nbytes(ids));
+                     p.ensure(needed, false, {}, true);
+                 }
+@@ -1770,4 +1774,5 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                 }
+                 const size_t expert_bytes = node->op == GGML_OP_MUL_MAT_ID ? ggml_nbytes(t) : 0;
++                const size_t row_bytes = node->op == GGML_OP_MUL_MAT_ID ? 0 : ggml_row_size(t->type, t->ne[0]);
+                 for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
+                     for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+@@ -1778,17 +1783,17 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                                 if (id < 0 || id >= t->ne[2]) { throw std::runtime_error("MoE RAM cache: invalid expert index"); }
+                                 const size_t offset = id*t->nb[2];
+-                                p.range(needed, t, offset,
++                                p.range(needed, *region, t, offset,
+                                     llama_moe_route_plan::span(expert_bytes, t->nb[2], offset, 1, false));
+                             } else if (expert_bias) {
+                                 if (id < 0 || id >= t->ne[1]) { throw std::runtime_error("MoE RAM cache: invalid expert bias index"); }
+-                                p.range(needed, t, id*t->nb[1], ggml_row_size(t->type, t->ne[0]));
++                                p.range(needed, *region, t, id*t->nb[1], row_bytes);
+                             } else {
+                                 if (id < 0 || id >= t->ne[1] || i1 >= t->ne[2] || i2 >= t->ne[3]) { throw std::runtime_error(std::string("MoE RAM cache: invalid row index in ") + node->name + " reading " + t->name + " id=" + std::to_string(id) + " rows=" + std::to_string(t->ne[1]) + " i1=" + std::to_string(i1) + "/" + std::to_string(t->ne[2]) + " i2=" + std::to_string(i2) + "/" + std::to_string(t->ne[3])); }
+-                                p.range(needed, t, id*t->nb[1] + i1*t->nb[2] + i2*t->nb[3], ggml_row_size(t->type, t->ne[0]));
++                                p.range(needed, *region, t, id*t->nb[1] + i1*t->nb[2] + i2*t->nb[3], row_bytes);
+                             }
+                         }
+                     }
+                 }
+-            } else { p.range(needed, t, 0, ggml_nbytes(t)); }
++            } else { p.range(needed, *region, t, 0, ggml_nbytes(t)); }
+         }
+         p.ensure(needed, false, {}, true);
+@@ -1870,5 +1875,5 @@ void llama_model_ram_cache::read(const ggml_tensor * src, size_t offset, void *
+     if (p.fully_resident) {
+         std::vector<impl::page *> unused;
+-        p.range(unused, src, offset, size);
++        p.range(unused, *r, src, offset, size);
+         if (size) { p.copy_out(src, offset, dst, size); }
+         return;
+@@ -1880,5 +1885,5 @@ void llama_model_ram_cache::read(const ggml_tensor * src, size_t offset, void *
+         ++p.epoch;
+         std::vector<impl::page *> needed;
+-        p.range(needed, src, offset + done, n);
++        p.range(needed, *r, src, offset + done, n);
+         if (!stream_on_pressure) {
+             p.ensure(needed);
+@@ -2036,5 +2041,5 @@ bool llama_model_ram_cache::prefetch(const std::vector<llama_model_ram_range> &
+         const size_t end = checked_add(start, range.size);
+         if (end > r->size) { throw std::runtime_error("MoE RAM cache: prefetch exceeds GGUF tensor bounds"); }
+-        if (r->mapped_expert()) { continue; } // The OS supplies these ranges on actual demand.
++        if (p.fully_resident || r->mapped_expert()) { continue; } // No private pages to fetch.
+         // An oversized batch uses the existing bounded streaming path.
+         if (round_up(end, page_size)/page_size - start/page_size > p.limit/page_size) { return false; }
+@@ -2293,5 +2298,6 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+ bool llama_model_ram_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, size_t src_offset, size_t dst_offset, size_t size) {
+     auto & p = *pimpl;
+-    if (!contains(src)) { return false; }
++    auto * r = p.find(src);
++    if (!r) { return false; }
+     if (!backend || !dst || contains(dst) ||
+         checked_add(src_offset, size) > ggml_nbytes(src) || checked_add(dst_offset, size) > ggml_nbytes(dst)) {
+@@ -2301,8 +2307,7 @@ bool llama_model_ram_cache::copy(ggml_backend_t backend, const ggml_tensor * src
+     const bool device = device_tensor(dst);
+     if (device && llama_moe_runtime::enabled()) { p.synchronize(backend,true); }
+-    const auto * r = p.find(src);
+     if (p.fully_resident) {
+         std::vector<impl::page *> unused;
+-        p.range(unused, src, src_offset, size);
++        p.range(unused, *r, src, src_offset, size);
+         ggml_backend_tensor_set(dst, static_cast<const uint8_t *>(src->data) + src_offset, dst_offset, size);
+         p.uploaded(device, size);
+@@ -2344,5 +2349,5 @@ bool llama_model_ram_cache::copy(ggml_backend_t backend, const ggml_tensor * src
+         ++p.epoch;
+         std::vector<impl::page *> needed;
+-        p.range(needed, src, checked_add(src_offset, done), n);
++        p.range(needed, *r, src, checked_add(src_offset, done), n);
+         p.ensure(needed);
+         llama_runtime_activity::scope activity(device ? "uploading_weights" : "compute", llama_runtime_activity::layer(src->name));
+@@ -2368,5 +2373,6 @@ bool llama_model_ram_cache::copy_rows(ggml_backend_t backend, const ggml_tensor
+                                       ggml_tensor * dst, const int32_t * rows, size_t count) {
+     auto & p = *pimpl;
+-    if (!backend || !src || !dst || !p.pooled || !contains(src) || contains(dst) ||
++    auto * region = p.pooled ? p.find(src) : nullptr;
++    if (!backend || !region || !dst || contains(dst) ||
+         !device_tensor(dst) || !llama_moe_runtime::option("WILDLLAMA_MOE_PACK_ROWS")) { return false; }
+     if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || src->type != dst->type ||
+@@ -2413,5 +2419,5 @@ bool llama_model_ram_cache::copy_rows(ggml_backend_t backend, const ggml_tensor
+             while (at+group<packet) {
+                 const size_t before = needed.size();
+-                p.range(needed,src,size_t(rows[first+at+group])*row_bytes,row_bytes);
++                p.range(needed,*region,src,size_t(rows[first+at+group])*row_bytes,row_bytes);
+                 if (needed.size()>p.limit/page_size) {
+                     // Only this rejected row introduced these epoch marks.
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+index 7f29b3a..38ef91b 100644
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -45,5 +45,6 @@ public:
+     using expert_layer = std::array<const ggml_tensor *, 3>;
+     llama_model_ram_cache(size_t limit, const llama_files & files);
+-    llama_model_ram_cache(size_t limit, const llama_files & files, bool streaming);
++    // A resident-only cache must complete lock_all_weights before any access.
++    llama_model_ram_cache(size_t limit, const llama_files & files, bool streaming, bool resident_only = false);
+     ~llama_model_ram_cache();
+     // Optional only after all host regions are bound, and before the first evaluation.
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index dcde760..3889302 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1967,4 +1967,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     prec_policy.load(ml, *this);
+ 
++    // A dense drafter shares the process environment with the MoE target.
++    // It has no expert budget and must keep its ordinary GGUF loading path.
++    const char * resident_option = std::getenv("WILDLLAMA_MOE_RESIDENT_WEIGHTS");
++    const char * mode = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
++    const bool resident_weights = hparams.n_expert && (mode && *mode ? std::strcmp(mode, "resident") == 0
++        : resident_option && std::strcmp(resident_option, "1") == 0);
++    if (!ml.no_alloc && resident_weights && (!params.moe_ram_limit || params.gpu_exclusive)) {
++        throw std::runtime_error("Resident MoE weights require a positive host-weight RAM limit and the non-exclusive runner");
++    }
+     if (params.moe_ram_limit) {
+         if (!hparams.n_expert || (!ml.no_alloc && (!ml.use_mmap || use_mlock || params.use_extra_bufts || !params.no_host || params.check_tensors))) {
+@@ -1973,5 +1982,5 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         can_prefetch.clear();
+         if (!ml.no_alloc) {
+-            ram_cache.reset(new llama_model_ram_cache(params.moe_ram_limit, ml.files, params.gpu_exclusive));
++            ram_cache.reset(new llama_model_ram_cache(params.moe_ram_limit, ml.files, params.gpu_exclusive, resident_weights));
+             ram_cache->set_diagnostics(params.gpu_diagnostics);
+             ml.ram_cache = ram_cache.get();
+@@ -2156,11 +2165,4 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     }
+ 
+-    const char * resident_option = std::getenv("WILDLLAMA_MOE_RESIDENT_WEIGHTS");
+-    const char * mode = std::getenv("WILDLLAMA_MOE_FILE_EXPERTS");
+-    const bool resident_weights = mode && *mode ? std::strcmp(mode, "resident") == 0
+-        : resident_option && std::strcmp(resident_option, "1") == 0;
+-    if (resident_weights && (!ram_cache || params.gpu_exclusive)) {
+-        throw std::runtime_error("Resident MoE weights require a positive host-weight RAM limit and the non-exclusive runner");
+-    }
+     bool file_experts = false, warm_experts = false;
+     const wchar_t * warm_profile = nullptr;

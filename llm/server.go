@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -101,13 +103,23 @@ func IsLlamaCPP(s LlamaServer) bool {
 	return ok
 }
 
-// LoadModel loads GGUF model metadata from disk.
+var storedGGUFHeaders gguf.BlobCache
+
+// LoadModel loads GGUF model metadata from disk. Only immutable local store
+// blobs can reuse a validated header. Local imports always read fresh data.
 //
 // It collects array values for arrays with a size less than or equal to
 // maxArraySize. If maxArraySize is 0, the default value of 1024 is used. If
 // the maxArraySize is negative, all arrays are collected.
 func LoadModel(model string, maxArraySize int, shards ...string) (*gguf.Model, error) {
-	return gguf.ReadModel(model, maxArraySize, shards...)
+	dir := filepath.Join(envconfig.Models(), "blobs")
+	stored := func(path string) bool {
+		return filepath.Dir(path) == dir && manifest.ValidateDigest(filepath.Base(path)) == nil
+	}
+	if !stored(model) || slices.ContainsFunc(shards, func(p string) bool { return !stored(p) }) {
+		return gguf.ReadModel(model, maxArraySize, shards...)
+	}
+	return storedGGUFHeaders.ReadModel(model, maxArraySize, shards...)
 }
 
 // NewLlamaServer creates a new llama-server runner for the given model.

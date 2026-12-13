@@ -2,12 +2,63 @@ package llm
 
 import (
 	"io"
+	"os/exec"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
+
+func TestExpertReadPolicy(t *testing.T) {
+	t.Setenv(expertModeEnv, "")
+	t.Setenv(legacyResidentEnv, "1")
+	t.Setenv("LLAMA_ARG_MOE_RAM_LIMIT_MIB", "4096")
+	for _, tc := range []struct {
+		name, profile, want                 string
+		dense, noBudget, exclusive, invalid bool
+	}{
+		{name: "inherited", want: "resident"},
+		{name: "dense", dense: true},
+		{name: "zero budget", noBudget: true},
+		{name: "explicit clear", profile: "clear"},
+		{name: "switch to disk", profile: "warm", want: "warm"},
+		{name: "explicit off", profile: "0", want: "0"},
+		{name: "exclusive", exclusive: true},
+		{name: "invalid resident", profile: "resident", noBudget: true, invalid: true},
+		{name: "exclusive resident", profile: "resident", exclusive: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := api.DefaultOptions()
+			opts.GPUExclusive = &tc.exclusive
+			if tc.profile != "" {
+				opts.RunnerEnv = map[string]string{expertModeEnv: strings.TrimPrefix(tc.profile, "clear")}
+			}
+			experts := uint64(256)
+			if tc.dense {
+				experts = 0
+			}
+			mode, err := resolveExpertReadMode(opts, experts, !tc.noBudget)
+			if (err != nil) != tc.invalid || mode != tc.want {
+				t.Fatalf("mode=%q err=%v", mode, err)
+			}
+			if tc.invalid {
+				return
+			}
+			env := map[string]string{}
+			setExpertReadEnvironment(env, mode)
+			cmd := &exec.Cmd{}
+			SetupLlamaServerCommandEnv(cmd, "llama-server", nil, env)
+			for _, entry := range cmd.Env {
+				k, v, _ := strings.Cut(entry, "=")
+				if k == "LLAMA_ARG_MOE_RAM_LIMIT_MIB" || (k == legacyResidentEnv && mode != "resident") || (k == expertModeEnv && v != mode) {
+					t.Errorf("stale setting %q", entry)
+				}
+			}
+		})
+	}
+}
 
 func TestMoeRAMLimitArguments(t *testing.T) {
 	zero, override, invalid := 0, 2048, -1

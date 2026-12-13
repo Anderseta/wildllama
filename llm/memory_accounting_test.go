@@ -359,6 +359,35 @@ func TestManagedExpertRangesAndTelemetry(t *testing.T) {
 	}
 }
 
+func TestManagedExpertDraftRanges(t *testing.T) {
+	const mib = uint64(1 << 20)
+	runner, w := kvRuntimeFixture()
+	const start = "common_speculative_init_result: loading draft model 'sidecar'\n"
+	_, _ = io.WriteString(w, "moe_ram: host weight budget = 1073741824 bytes\n"+
+		"load_tensors: CPU_Mapped model buffer size = 300.00 MiB\n"+
+		"load_tensors: CPU_Mapped model buffer size = 200.00 MiB\n"+
+		"load_tensors: CUDA0 model buffer size = 512.00 MiB\n"+start+
+		"moe_ram: host weight budget = 268435456 bytes\n"+
+		"load_tensors: CPU_Mapped model buffer size = 144.00 MiB\n"+
+		"load_tensors: CPU_Mapped model buffer size = 192.00 MiB\n")
+	if got := runner.RuntimeMemory().Host.WeightsBytes; got != (500+144+192)*mib {
+		t.Fatalf("mapped ranges including draft = %d", got)
+	}
+	if total, gpu := runner.MemorySize(); total != (500+256+512)*mib || gpu != 512*mib {
+		t.Fatalf("draft and target have independent budgets: %d/%d", total, gpu)
+	}
+	_, _ = io.WriteString(w, "moe_ram: locked all 208.00 MiB of managed host weights; no weight reads during inference\n"+
+		"speculative decoding context initialized\n")
+	if total, _ := runner.MemorySize(); total != (500+208+512)*mib {
+		t.Fatalf("draft resident total = %d", total)
+	}
+	_, _ = io.WriteString(w, "llama_context: constructing llama_context\n"+start+
+		"load_tensors: CPU_Mapped model buffer size = 320.00 MiB\n")
+	if total, _ := runner.MemorySize(); total != (500+320+512)*mib {
+		t.Fatalf("replacement draft inherited a previous budget: %d", total)
+	}
+}
+
 func TestMemoryAccountingExpertStreamingWithoutBudget(t *testing.T) {
 	const mib = uint64(1 << 20)
 	runner, w := kvRuntimeFixture()

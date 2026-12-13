@@ -18,7 +18,7 @@ type Metadata struct {
 	tensors        []TensorInfo
 	omitted        []string
 	parameterCount uint64
-	fileSize       uint64
+	fileInfo       os.FileInfo
 	tensorBytes    uint64
 }
 
@@ -81,7 +81,7 @@ func ReadMetadataFromFile(file *os.File, maxArraySize int) (*Metadata, error) {
 	if info.Size() < 0 {
 		return nil, fmt.Errorf("%w negative file size", ErrUnsupported)
 	}
-	m.fileSize = uint64(info.Size())
+	m.fileInfo = info
 	// Only reserve space when even the shortest possible descriptors
 	// (name length, rank, type and offset) can fit. Never trust an
 	// unbounded count from the header.

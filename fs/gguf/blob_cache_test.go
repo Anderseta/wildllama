@@ -1,0 +1,99 @@
+package gguf_test
+
+import (
+	"bytes"
+	"os"
+	"sync"
+	"testing"
+
+	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
+)
+
+func TestBlobCacheShardIdentity(t *testing.T) {
+	var cache gguf.BlobCache
+	shard := func(i uint16, name string) string {
+		return writeMetadataFixture(t, gguftest.KV{
+			"general.architecture": "qwen4exp", "split.count": uint16(2), "split.no": i,
+			"split.tensors.count": int32(2),
+		}, []*gguftest.Tensor{{Name: name, Shape: []uint64{1}, Type: gguf.TensorTypeF32, WriterTo: bytes.NewReader(make([]byte, 4))}})
+	}
+	a, b := shard(0, "one"), shard(1, "two")
+	for _, limit := range []int{0, 1024} {
+		m, err := cache.ReadModel(a, limit, b)
+		if err != nil || !m.Tensors().HasPrefix("two") {
+			t.Fatal("missing second part", err)
+		}
+	}
+	if _, err := cache.ReadModel(a, 0); err == nil {
+		t.Fatal("cached a partial model")
+	}
+	if _, err := cache.ReadModel(b, 0, a); err == nil {
+		t.Fatal("cached a permuted model")
+	}
+	old, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := shard(1, "new")
+	if err := os.Chtimes(replacement, old.ModTime(), old.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, b); err != nil {
+		t.Fatal(err)
+	}
+	m, err := cache.ReadModel(a, 0, b)
+	if err != nil || !m.Tensors().HasPrefix("new") {
+		t.Fatal("reused same-size replacement", err)
+	}
+	if err := os.Truncate(b, 16); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.ReadModel(a, 0, b); err == nil {
+		t.Fatal("accepted truncated shard")
+	}
+	if err := os.Remove(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.ReadModel(a, 0, b); err == nil {
+		t.Fatal("accepted missing shard")
+	}
+}
+
+func TestBlobCacheConcurrentReaders(t *testing.T) {
+	var cache gguf.BlobCache
+	path := writeMetadataFixture(t, gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.expert_used_count": []uint32{4, 8},
+		"tokenizer.ggml.tokens": []string{"one", "two"},
+	}, nil)
+	var wg sync.WaitGroup
+	for range 24 {
+		wg.Go(func() {
+			m, err := cache.ReadModel(path, 0)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			used := m.KV().KeyValue("expert_used_count").Any().([]uint32)
+			tokens := m.KV().Values()["tokenizer.ggml.tokens"].([]string)
+			if used[0] != 4 || tokens[0] != "one" {
+				t.Error("mutated a shared header")
+			}
+			used[0], tokens[0] = 0, "changed"
+		})
+	}
+	wg.Wait()
+	for _, limit := range []int{1, -1, 0} {
+		m, err := cache.ReadModel(path, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit == 1 {
+			if len(m.KV().OmittedKeys()) != 2 {
+				t.Fatal("array limit ignored")
+			}
+		} else if n, ok := m.KV().KeyValue("expert_used_count").LayerUint(0, 2); !ok || n != 4 {
+			t.Fatal("wrong array data", limit, n)
+		}
+	}
+}

@@ -439,9 +439,15 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		return nil, 0, err
 	}
 
-	expertReadMode := gpuNativeEnvironment(launch.opts, "WILDLLAMA_MOE_FILE_EXPERTS")
-	if (expertReadMode == "resident" || (expertReadMode == "" && os.Getenv("WILDLLAMA_MOE_RESIDENT_WEIGHTS") == "1")) &&
-		!NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_MOE_RESIDENT_WEIGHTS") {
+	moeArgs, err := appendMoeRAMLimitArgs(nil, launch.opts, launch.modelExperts)
+	if err != nil {
+		return nil, 0, err
+	}
+	expertReadMode, err := resolveExpertReadMode(launch.opts, launch.modelExperts, len(moeArgs) != 0 && moeArgs[1] != "0")
+	if err != nil {
+		return nil, 0, err
+	}
+	if expertReadMode == "resident" && !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, legacyResidentEnv) {
 		return nil, 0, fmt.Errorf("the selected native runner does not support resident MoE host weights")
 	}
 
@@ -475,10 +481,6 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		params = append(params, "-np", "16", "--kv-unified", "--cache-ram", "0")
 	} else {
 		params = append(params, "-np", strconv.Itoa(launch.numParallel))
-	}
-	moeArgs, err := appendMoeRAMLimitArgs(nil, launch.opts, launch.modelExperts)
-	if err != nil {
-		return nil, 0, err
 	}
 	if launch.modelArch == inkling2Architecture {
 		// Upstream's runner cannot enforce the WildLlama SSD expert-weight limit.
@@ -569,6 +571,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	cmd.SysProcAttr = LlamaServerSysProcAttr
 	projectorLifecycleSupported := len(launch.projectors) > 0 && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment)
 	childEnvs := cloneStringMap(launch.extraEnvsForStart(projectorLifecycleSupported))
+	setExpertReadEnvironment(childEnvs, expertReadMode)
 	childEnvs["WILDLLAMA_QWEN4_LOOP"] = launch.opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"]
 	if childEnvs["WILDLLAMA_QWEN4_LOOP"] == "t3" {
 		if launch.modelArch != "qwen4exp" || !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_QWEN4_LOOP") {
@@ -686,7 +689,8 @@ func setCUDAKernelDefaults(environment map[string]string, launch llamaServerLaun
 		return false
 	}
 	defaults := []string{"WILDLLAMA_CUDA_IQ3_FAST_SIGN"}
-	if blackwellMoESelected(launch) && !configured("WILDLLAMA_MOE_TRANSPORT") {
+	mode, resolved := environment[expertModeEnv]
+	if (!resolved || mode == "resident") && blackwellMoESelected(launch) && !configured("WILDLLAMA_MOE_TRANSPORT") {
 		environment["WILDLLAMA_MOE_TRANSPORT"] = "blackwell"
 		defaults = append(defaults, "WILDLLAMA_MOE_DECODE_HEAT", "WILDLLAMA_MOE_REUSE_DISTANCE", "WILDLLAMA_MOE_REBALANCE")
 		slog.Info("selected local Blackwell MoE preset", "model", filepath.Base(launch.baseWeightsPath()))
@@ -1614,6 +1618,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 		s.output.kvCacheGroup = ""
 		s.output.hasContextBuffers = false
 		s.output.draftLoading = false
+		s.output.draftWeightLimit = 0
 		s.output.boundedExpertCache = 0
 		s.output.managedMappings = false
 		s.output.kvCommitted = nil
@@ -3825,6 +3830,7 @@ type memoryParsingWriter struct {
 	kvCacheGroup       string
 	hasContextBuffers  bool
 	draftLoading       bool
+	draftWeightLimit   uint64
 	boundedExpertCache uint64
 	managedMappings    bool
 	lastKVBuffer       *memoryBufferKey
@@ -3942,6 +3948,7 @@ func (w *memoryParsingWriter) resetContextMemoryLocked() {
 	w.lastKVBuffer = nil
 	if !w.draftLoading {
 		w.boundedExpertCache = 0
+		w.draftWeightLimit = 0
 		w.kvCommitted = nil
 	}
 	w.updateRunnerMemoryLocked()
@@ -3966,12 +3973,14 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		bytes.Contains(b, []byte("common_speculative_init_result: creating MTP draft context ")) {
 		w.managedMappings = false
 		w.draftLoading = true
+		w.draftWeightLimit = 0
 		w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
 		return
 	}
 	if w.draftLoading && (bytes.Contains(b, []byte("speculative decoding context initialized")) ||
 		bytes.Contains(b, []byte("llama_server: model loaded")) || bytes.Contains(b, []byte("load_model: loading model "))) {
 		w.draftLoading = false
+		w.managedMappings = false
 		w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
 		return
 	}
@@ -3991,17 +4000,21 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		!bytes.Contains(b, []byte("host weight budget")) && !bytes.Contains(b, []byte("common_params_fit_impl:")) {
 		return
 	}
-	if !w.draftLoading {
-		if match := moeRAMWeightLimitRegex.FindSubmatch(b); match != nil {
-			if limit, err := strconv.ParseUint(string(match[1]), 10, 64); err == nil {
+	if match := moeRAMWeightLimitRegex.FindSubmatch(b); match != nil {
+		if limit, err := strconv.ParseUint(string(match[1]), 10, 64); err == nil {
+			if w.draftLoading {
+				w.draftWeightLimit = limit
+			} else {
 				w.runner.moeRAMWeightLimit = limit
-				// One managed load emits a separate CPU_Mapped buffer for
-				// each GGUF range. A fresh budget starts a new load.
-				w.managedMappings = limit > 0
-				delete(w.buffers, memoryBufferKey{component: "load_tensors", backend: "CPU_Mapped", kind: "model"})
-				w.updateRunnerMemoryLocked()
 			}
+			// Target and draft each emit a buffer per managed GGUF range.
+			// A fresh budget replaces only that model's previous ranges.
+			w.managedMappings = limit > 0
+			delete(w.buffers, managedWeightKey(w.draftLoading))
+			w.updateRunnerMemoryLocked()
 		}
+	}
+	if !w.draftLoading {
 		if match := deviceFreeRegex.FindSubmatch(b); match != nil {
 			devName := string(match[1])
 			if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
@@ -4032,7 +4045,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		// CPU_Mapped can occur once per managed tensor. The native loader
 		// reports the actual locked aggregate once all ranges are ready.
 		if mib, err := strconv.ParseFloat(string(match[1]), 64); err == nil && mib > 0 {
-			key := memoryBufferKey{component: "load_tensors", backend: "CPU_Mapped", kind: "model", draft: w.draftLoading}
+			key := managedWeightKey(w.draftLoading)
 			if w.buffers == nil {
 				w.buffers = make(map[memoryBufferKey]memoryBuffer)
 			}
@@ -4078,7 +4091,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 					key.component = "mmproj:" + key.component
 				}
 				size := uint64(mib * 1024 * 1024)
-				if w.managedMappings && !key.draft && key.component == "load_tensors" && key.backend == "CPU_Mapped" && kind == "model" {
+				if w.managedMappings && key == managedWeightKey(w.draftLoading) {
 					size = vramAdd(w.buffers[key].bytes, size)
 				}
 				w.buffers[key] = memoryBuffer{bytes: size}
@@ -4107,12 +4120,21 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	}
 }
 
+func managedWeightKey(draft bool) memoryBufferKey {
+	return memoryBufferKey{component: "load_tensors", backend: "CPU_Mapped", kind: "model", draft: draft}
+}
+
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	var total, gpu, modelFileBacked, cpuMappedModel, auxiliaryHost uint64
 	hostExperts := w.boundedExpertCache > 0
 	byDevice := make(map[string]uint64)
 
 	for key, buffer := range w.buffers {
+		if w.draftWeightLimit > 0 && key == managedWeightKey(true) {
+			// MemorySize caps target weights separately. Keep the original
+			// mapped span in w.buffers for runtime diagnostics.
+			buffer.bytes = min(buffer.bytes, w.draftWeightLimit)
+		}
 		total += buffer.bytes
 		onGPU := isGPUBuffer(key.backend)
 		if key.draft || strings.HasPrefix(key.component, "mmproj:") {

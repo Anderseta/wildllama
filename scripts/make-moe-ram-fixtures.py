@@ -10,6 +10,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--native-source', type=Path, required=True, help='llama.cpp source tree containing gguf-py')
 parser.add_argument('--output', type=Path, required=True, help='Explicit directory for small test models')
 parser.add_argument('--qwen4-mtp', action='store_true', help='Create only a Qwen4 MoE trunk and two MTP sidecars')
+parser.add_argument('--dense-control', action='store_true', help='Create a small dense Llama to check isolation of MoE settings')
 args = parser.parse_args()
 sys.path.insert(0, str(args.native_source / 'gguf-py'))
 import numpy as np
@@ -132,8 +133,8 @@ if args.qwen4_mtp:
     make_qwen4_mtp()
     sys.exit(0)
 
-def make(arch, tied=False, dim=128):
-    label = arch + ('-tied' if tied else '') + ('-wide' if dim == 256 else '')
+def make(arch, tied=False, dim=128, dense=False):
+    label = arch + ('-tied' if tied else '') + ('-wide' if dim == 256 else '') + ('-dense' if dense else '')
     w = gguf.GGUFWriter(str(DEST / (label + '.gguf')), arch)
     w.add_name('cache-regression-' + label)
     w.add_context_length(256)
@@ -147,8 +148,9 @@ def make(arch, tied=False, dim=128):
     w.add_rope_freq_base(10000.0)
     w.add_rope_dimension_count(dim // 4)
     w.add_layer_norm_rms_eps(1e-6)
-    w.add_expert_count(8)
-    w.add_expert_used_count(2)
+    if not dense:
+        w.add_expert_count(8)
+        w.add_expert_used_count(2)
     if arch in ('qwen2moe', 'gpt-oss'):
         w.add_expert_feed_forward_length(dim)
     if arch == 'qwen2moe':
@@ -188,6 +190,10 @@ def make(arch, tied=False, dim=128):
             tensor(p + 'attn_q_norm.weight', dim)
             tensor(p + 'attn_k_norm.weight', dim)
         tensor(p + ('post_attention_norm.weight' if arch == 'gpt-oss' else 'ffn_norm.weight'), dim)
+        if dense:
+            for name in ('gate', 'up', 'down'):
+                tensor(p + 'ffn_' + name + '.weight', dim, dim)
+            continue
         tensor(p + 'ffn_gate_inp.weight', 8, dim)
         for name in ('gate', 'up', 'down'):
             tensor(p + 'ffn_' + name + '_exps.weight', 8, dim, dim)
@@ -206,6 +212,10 @@ def make(arch, tied=False, dim=128):
     w.write_tensors_to_file()
     w.close()
     print(label, flush=True)
+
+if args.dense_control:
+    make('llama', dense=True)
+    sys.exit(0)
 
 for architecture in ('llama', 'qwen2moe', 'olmoe', 'gpt-oss'):
     make(architecture)
