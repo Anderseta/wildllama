@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
 
@@ -171,6 +172,87 @@ func TestEstimateServerVRAMQwen4ExternalDraft(t *testing.T) {
 	}
 }
 
+func TestEstimateMoEWithAuxiliaryCache(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	kv := qwen4MemoryMetadata()
+	delete(kv, "qwen4exp.nextn_predict_layers")
+	kv["qwen4exp.expert_count"] = uint32(256)
+	kv["qwen4exp.expert_used_count"] = uint32(8)
+	target := loadTestGGUF(t, kv)
+	opts := api.DefaultOptions()
+	initial := 1024
+	opts.NumCtx, opts.NumBatch, opts.KVCacheInitialTokens = 8192, 512, &initial
+	opts.DraftNumPredict = 2
+	opts.RunnerEnv = map[string]string{"OLLAMA_KV_CACHE_TYPE": "q8_0", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K": "f16", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V": "f16"}
+	opts.SpeculativeType = "none"
+	base := EstimateServerVRAM("", target, opts, 2)
+	if !base.Valid || base.Recurrent == 0 {
+		t.Fatalf("invalid target: %+v", base)
+	}
+	for _, tt := range []struct {
+		arch, mode, detected string
+		markov               bool
+		rollback             uint64
+	}{
+		{"dflash", "auto", draftTypeDSpark, true, 3},
+		{"dflash", draftTypeDSpark, draftTypeDSpark, true, 3},
+		{"eagle3", "auto", draftTypeEagle3, false, 3},
+		{"llama", "draft-simple", draftTypeSimple, false, 1},
+		{"qwen35moe", "draft-simple", draftTypeSimple, false, 1},
+	} {
+		t.Run(tt.arch+"/"+tt.mode, func(t *testing.T) {
+			var tensors []*gguftest.Tensor
+			if tt.markov {
+				tensors = []*gguftest.Tensor{testGGUFTensor("markov_w1.weight", gguf.TensorTypeF32, []uint64{1})}
+			}
+			header := gguftest.KV{
+				"general.architecture": tt.arch, tt.arch + ".block_count": uint32(2),
+				tt.arch + ".embedding_length": uint32(1024), tt.arch + ".attention.head_count": uint32(8),
+				tt.arch + ".attention.head_count_kv": uint32(2),
+			}
+			if tt.arch == "qwen35moe" {
+				header["qwen35moe.block_count"] = uint32(3)
+				header["qwen35moe.nextn_predict_layers"] = uint32(1)
+				header["qwen35moe.full_attention_interval"] = uint32(1)
+			}
+			path, aux := writeTestGGUF(t, header, tensors)
+			cfg := LlamaServerConfig{DraftModelPath: path}
+			opts.SpeculativeType = tt.mode
+			plan, err := cfg.PrepareDraft(target, opts)
+			if err != nil || plan.kind != tt.detected {
+				t.Fatalf("kind=%q err=%v", plan.kind, err)
+			}
+			got := plan.EstimateServerVRAM("", target, opts, 2)
+			const cache = 2 * 8192 * 2 * 2 * 128 * 4 // streams, context, layers, heads, width, K+V
+			if !got.Valid || got.Weights != base.Weights+aux.FileSize() || got.KV != base.KV+cache ||
+				got.InitialKV != base.InitialKV+cache || got.Recurrent != tt.rollback*base.Recurrent {
+				t.Fatalf("base=%+v with draft=%+v", base, got)
+			}
+		})
+	}
+}
+
+func TestEstimateMoEPerLayerWidths(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	kv := gguftest.KV{
+		"general.architecture": "qwen3moe", "qwen3moe.block_count": uint32(4),
+		"qwen3moe.embedding_length": uint32(1024), "qwen3moe.attention.head_count": uint32(8),
+		"qwen3moe.attention.head_count_kv": []uint32{1, 0, 2, 1},
+		"qwen3moe.attention.key_length":    []uint32{128, 0, 64, 128},
+		"qwen3moe.attention.value_length":  []uint32{128, 0, 128, 64},
+	}
+	opts := api.DefaultOptions()
+	opts.NumCtx = 4096
+	got := EstimateServerVRAM("", loadTestGGUF(t, kv), opts, 1)
+	if !got.Valid || got.KV != (256+2*192+192)*2*4096 {
+		t.Fatalf("varying heads and dimensions: %+v", got)
+	}
+	kv["qwen3moe.attention.value_length"] = []int32{128, 0, 128, -1}
+	if EstimateServerVRAM("", loadTestGGUF(t, kv), opts, 1).Valid {
+		t.Fatal("invalid final layer hidden by cached row")
+	}
+}
+
 func TestCacheRowLayoutMixedPrecisionAndOverflow(t *testing.T) {
 	for _, tc := range []struct {
 		k, v             string
@@ -192,9 +274,12 @@ func BenchmarkEstimateMoE(b *testing.B) {
 	opts := api.DefaultOptions()
 	opts.NumCtx = 65536
 	opts.RunnerEnv = map[string]string{"OLLAMA_KV_CACHE_TYPE": "q8_0"}
-	for _, name := range []string{"Qwen4", "LayerArrays"} {
+	for _, name := range []string{"Qwen4", "Uniform", "LayerArrays"} {
 		b.Run(name, func(b *testing.B) {
 			kv := qwen4MemoryMetadata()
+			if name == "Uniform" {
+				kv = gguftest.KV{"general.architecture": "qwen3moe", "qwen3moe.block_count": uint32(128), "qwen3moe.embedding_length": uint32(4096), "qwen3moe.attention.head_count": uint32(32), "qwen3moe.attention.head_count_kv": uint32(4)}
+			}
 			if name == "LayerArrays" {
 				heads := make([]uint32, 128)
 				for i := range heads {

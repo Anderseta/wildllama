@@ -1142,6 +1142,8 @@ const (
 	draftTypeMTP    = "draft-mtp"
 	draftTypeEagle3 = "draft-eagle3"
 	draftTypeDFlash = "draft-dflash"
+	draftTypeDSpark = "draft-dspark"
+	draftTypeSimple = "draft-simple"
 )
 
 func appendDraftArgs(params []string, draftType, draftModelPath string, opts api.Options) []string {
@@ -1150,7 +1152,7 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
 		switch draftType {
 		case "none":
 			return append(params, "--spec-type", "none")
-		case "draft-simple", draftTypeMTP, draftTypeEagle3, draftTypeDFlash, "draft-dspark":
+		case draftTypeSimple, draftTypeMTP, draftTypeEagle3, draftTypeDFlash, draftTypeDSpark:
 			// An explicit draft algorithm still needs its configured sidecar.
 		default:
 			// Self-speculative algorithms use the target without a draft model.
@@ -1183,17 +1185,24 @@ func ExternalDraftType(path string, shards ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("load draft model metadata: %w", err)
 	}
-	return externalDraftType(f), nil
+	return draftLaunchType(externalDraftType(f)), nil
+}
+
+// Keep native auto-detection for DSpark, but retain the actual algorithm
+// internally for memory admission and explicit profile compatibility checks.
+func draftLaunchType(kind string) string {
+	if kind == draftTypeDSpark {
+		return ""
+	}
+	return kind
 }
 
 func externalDraftType(f *gguf.Model) string {
 	if f.KV().Architecture() == "dflash" {
 		// DFlash and DSpark share an architecture; a Markov head selects
 		// the separate DSpark algorithm in the native runner.
-		for _, tensor := range f.Tensors().Items("markov_w1.weight") {
-			if tensor.Name == "markov_w1.weight" {
-				return ""
-			}
+		if f.Tensors().Has("markov_w1.weight") {
+			return draftTypeDSpark
 		}
 		return draftTypeDFlash
 	}
@@ -1225,7 +1234,7 @@ func HasEmbeddedMTP(kv *gguf.Metadata, tensors gguf.Tensors) bool {
 
 func resolveDraftConfig(f *gguf.Model, opts api.Options, config *LlamaServerConfig) (string, error) {
 	plan, err := config.PrepareDraft(f, opts)
-	return plan.kind, err
+	return draftLaunchType(plan.kind), err
 }
 
 // DraftPlan holds the selected header for all admission passes of one load.
@@ -1257,18 +1266,31 @@ func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (
 			return DraftPlan{}, fmt.Errorf("load draft model metadata: %w", err)
 		}
 		plan = DraftPlan{kind: externalDraftType(model), model: model}
+		// An explicit simple draft uses its own trunk even if the GGUF
+		// also contains optional MTP layers.
+		if mode == draftTypeSimple {
+			plan.kind = draftTypeSimple
+		}
 		if mode == draftTypeMTP && plan.kind != draftTypeMTP && hasMTPDraft(f) {
 			clearExternal()
 		} else if (mode == draftTypeMTP || mode == draftTypeEagle3) && plan.kind != "" && mode != plan.kind {
 			return DraftPlan{}, fmt.Errorf("%s cannot use a %s draft model", mode, plan.kind)
 		}
 	}
-	if config.DraftModelPath == "" && (config.EnableMTP || hasMTPDraft(f)) {
-		config.EnableMTP = true
-		plan.kind = draftTypeMTP
-	}
 	if mode == draftTypeDFlash && plan.kind != draftTypeDFlash {
 		return DraftPlan{}, fmt.Errorf("draft-dflash requires a separate DRAFT GGUF with DFlash architecture")
+	}
+	if mode == draftTypeDSpark && plan.kind != draftTypeDSpark {
+		return DraftPlan{}, fmt.Errorf("draft-dspark requires a separate DFlash GGUF with a Markov head")
+	}
+	if config.DraftModelPath == "" {
+		if mode == draftTypeEagle3 || mode == draftTypeSimple {
+			return DraftPlan{}, fmt.Errorf("%s requires a separate DRAFT GGUF", mode)
+		}
+		if config.EnableMTP || hasMTPDraft(f) {
+			config.EnableMTP = true
+			plan.kind = draftTypeMTP
+		}
 	}
 	return plan, nil
 }

@@ -119,6 +119,27 @@ func benchmarkExpertLookup(b *testing.B, existsOnly bool) {
 	}
 }
 
+func BenchmarkMoEScalarHeader(b *testing.B) {
+	kv := gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(256),
+		"qwen4exp.expert_used_count": uint32(8),
+	}
+	for i := range 40 {
+		prefix := fmt.Sprintf("qwen4exp.block.%d.", i)
+		kv[prefix+"size"] = uint32(1024 + i)
+		kv[prefix+"scale"] = float32(i) + 0.125
+		kv[prefix+"label"] = prefix
+	}
+	path := writeMetadataFixture(b, kv, nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		md, err := gguf.ReadFileMetadata(path, 1)
+		if err != nil || md.ExpertCount() != 256 || md.Uint("block.39.size") != 1063 {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkMoEHeaderScan(b *testing.B) {
 	tokens := make([]string, 248320)
 	for i := range tokens {

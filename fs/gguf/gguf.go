@@ -48,13 +48,13 @@ type File struct {
 	dataAlignment uint64
 	tableChecked  bool
 
-	file        *os.File
-	reader      *bufferedReader
-	bts         []byte
-	shapeBuf    []uint64
-	nameBuf     strings.Builder
-	indexOnce   sync.Once
-	tensorIndex map[string]int
+	file         *os.File
+	reader       *bufferedReader
+	tensorFields [MaxTensorDims*8 + 12]byte
+	shapeBuf     []uint64
+	nameBuf      strings.Builder
+	indexOnce    sync.Once
+	tensorIndex  map[string]int
 
 	maxArraySize int
 	byteOrder    binary.ByteOrder
@@ -65,12 +65,15 @@ func Open(path string) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &File{file: file, bts: make([]byte, 4096), maxArraySize: -1}
+	f := &File{file: file, maxArraySize: -1}
 	if err := f.readHeader(); err != nil {
 		if closeErr := f.Close(); closeErr != nil {
 			return nil, errors.Join(err, closeErr)
 		}
 		return nil, err
+	}
+	f.tensors.successFunc = func() error {
+		return f.finishTensorData(f.KeyValue("general.alignment"))
 	}
 	return f, nil
 }
@@ -104,21 +107,6 @@ func (f *File) readHeader() (err error) {
 		return err
 	}
 
-	f.tensors.successFunc = func() error {
-		offset := f.reader.offset
-		alignment, err := f.alignment()
-		if err != nil {
-			return err
-		}
-		padding := (alignment - offset%alignment) % alignment
-		if offset < 0 || uint64(padding) > maxInt64()-uint64(offset) {
-			return fmt.Errorf("%w tensor data alignment overflows", ErrUnsupported)
-		}
-		f.offset = offset + padding
-		f.dataAlignment = uint64(alignment)
-		return nil
-	}
-
 	f.keyValues, err = newLazy(f, f.readKeyValue)
 	if err != nil {
 		return err
@@ -127,8 +115,22 @@ func (f *File) readHeader() (err error) {
 	return nil
 }
 
-func (f *File) alignment() (int64, error) {
-	value := f.KeyValue("general.alignment")
+func (f *File) finishTensorData(value KeyValue) error {
+	offset := f.reader.offset
+	alignment, err := tensorAlignment(value)
+	if err != nil {
+		return err
+	}
+	padding := (alignment - offset%alignment) % alignment
+	if offset < 0 || uint64(padding) > maxInt64()-uint64(offset) {
+		return fmt.Errorf("%w tensor data alignment overflows", ErrUnsupported)
+	}
+	f.offset = offset + padding
+	f.dataAlignment = uint64(alignment)
+	return nil
+}
+
+func tensorAlignment(value KeyValue) (int64, error) {
 	if !value.Valid() {
 		return 32, nil
 	}
@@ -177,7 +179,7 @@ func (f *File) readTensor() (TensorInfo, error) {
 
 	// The remaining fields have a bounded length. Decode them together
 	// even when the record straddles a buffered read.
-	fields := f.bts[:int(dims)*8+12]
+	fields := f.tensorFields[:int(dims)*8+12]
 	if _, err := io.ReadFull(f.reader, fields); err != nil {
 		return TensorInfo{}, err
 	}
@@ -209,17 +211,29 @@ func (f *File) decodeTensor(name string, dims uint32, fields []byte) (TensorInfo
 	}
 	shape := f.shapeBuf[:dims:dims]
 	f.shapeBuf = f.shapeBuf[dims:]
-	for i := range dims {
-		shape[i] = f.byteOrder.Uint64(fields[i*8:])
+	// Pick the wire order once for the complete descriptor. Direct loads
+	// avoid an interface dispatch for every axis of every expert.
+	var kind uint32
+	var offset uint64
+	if f.byteOrder == binary.LittleEndian {
+		for i := range dims {
+			shape[i] = binary.LittleEndian.Uint64(fields[i*8:])
+		}
+		kind = binary.LittleEndian.Uint32(fields[width:])
+		offset = binary.LittleEndian.Uint64(fields[width+4:])
+	} else {
+		for i := range dims {
+			shape[i] = binary.BigEndian.Uint64(fields[i*8:])
+		}
+		kind = binary.BigEndian.Uint32(fields[width:])
+		offset = binary.BigEndian.Uint64(fields[width+4:])
 	}
-	type_ := f.byteOrder.Uint32(fields[width:])
-	offset := f.byteOrder.Uint64(fields[width+4:])
 
 	ti := TensorInfo{
 		Name:   name,
 		Offset: offset,
 		Shape:  shape,
-		Type:   TensorType(type_),
+		Type:   TensorType(kind),
 	}
 	if _, ok := ti.numValues(); !ok {
 		return TensorInfo{}, fmt.Errorf("%w tensor %q element count overflows", ErrUnsupported, ti.Name)
@@ -239,7 +253,7 @@ func (f *File) readKeyValue() (KeyValue, error) {
 		return KeyValue{}, err
 	}
 
-	t, err := read[uint32](f)
+	t, err := f.reader.uint32(f.byteOrder)
 	if err != nil {
 		return KeyValue{}, err
 	}
@@ -255,11 +269,11 @@ func (f *File) readKeyValue() (KeyValue, error) {
 		case typeInt16:
 			return read[int16](f)
 		case typeUint32:
-			return read[uint32](f)
+			return f.reader.uint32(f.byteOrder)
 		case typeInt32:
 			return read[int32](f)
 		case typeUint64:
-			return read[uint64](f)
+			return f.reader.uint64(f.byteOrder)
 		case typeInt64:
 			return read[int64](f)
 		case typeFloat32:
@@ -286,8 +300,13 @@ func (f *File) readKeyValue() (KeyValue, error) {
 	}, nil
 }
 
-func read[T any](f *File) (t T, err error) {
-	err = binary.Read(f.reader, f.byteOrder, &t)
+func read[T uint8 | int8 | uint16 | int16 | int32 | int64 | float32 | float64 | bool](f *File) (t T, err error) {
+	// Use the same bounded scratch as the length and tag readers.
+	raw := f.reader.word[:binary.Size(t)]
+	if _, err = io.ReadFull(f.reader, raw); err != nil {
+		return t, err
+	}
+	_, err = binary.Decode(raw, f.byteOrder, &t)
 	return t, err
 }
 
@@ -302,34 +321,54 @@ func readString(f *File) (string, error) {
 		return "", err
 	}
 
-	if length > len(f.bts) {
-		f.bts = make([]byte, length)
-	}
-
 	if f.Version == 1 && length == 0 {
 		return "", fmt.Errorf("%w version 1 string has zero length", ErrUnsupported)
 	}
-	bts := f.bts[:length]
-	if _, err := io.ReadFull(f.reader, bts); err != nil {
-		return "", err
+	// Copy directly out of the input window. A long chat template should
+	// neither enlarge the file's scratch space nor need a second full copy.
+	var value string
+	var long strings.Builder
+	for left := length; left > 0; {
+		take := min(left, f.reader.Size())
+		raw, err := f.reader.Peek(take)
+		if err != nil {
+			_ = f.reader.discard(len(raw))
+			if err == io.EOF && (left < length || len(raw) > 0) {
+				err = io.ErrUnexpectedEOF
+			}
+			return "", err
+		}
+		if take == length {
+			value = string(raw)
+		} else {
+			if left == length && f.file != nil {
+				if info, err := f.file.Stat(); err == nil && int64(length) <= info.Size()-f.reader.offset {
+					long.Grow(length)
+				}
+			}
+			long.Write(raw)
+			value = long.String()
+		}
+		_ = f.reader.discard(take)
+		left -= take
 	}
 	if f.Version == 1 {
-		if bts[length-1] != 0 {
+		if value[length-1] != 0 {
 			return "", fmt.Errorf("%w version 1 string is not null terminated", ErrUnsupported)
 		}
-		bts = bts[:length-1]
+		value = value[:length-1]
 	}
 
-	return string(bts), nil
+	return value, nil
 }
 
 func readArray(f *File, key string) (any, error) {
-	t, err := read[uint32](f)
+	t, err := f.reader.uint32(f.byteOrder)
 	if err != nil {
 		return nil, err
 	}
 
-	n, err := read[uint64](f)
+	n, err := f.reader.uint64(f.byteOrder)
 	if err != nil {
 		return nil, err
 	}

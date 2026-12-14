@@ -2207,15 +2207,7 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 	}
 
 	if req.Verbose {
-		tensorItems := tensors.Items()
-		resp.Tensors = make([]api.Tensor, 0, len(tensorItems))
-		for _, tensor := range tensorItems {
-			tensorType := tensor.Type.String()
-			if tensorType != "unknown" {
-				tensorType = strings.ToUpper(tensorType)
-			}
-			resp.Tensors = append(resp.Tensors, api.Tensor{Name: tensor.Name, Type: tensorType, Shape: tensor.Shape})
-		}
+		resp.Tensors = describeGGUFTensors(tensors)
 	}
 
 	if len(m.ProjectorPaths) > 0 {
@@ -2228,6 +2220,23 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 	}
 
 	return resp, nil
+}
+
+func describeGGUFTensors(tensors gguf.Tensors) []api.Tensor {
+	items := make([]api.Tensor, tensors.Len())
+	names := make(map[gguf.TensorType]string)
+	for i, tensor := range tensors.All() {
+		tensorType, found := names[tensor.Type]
+		if !found {
+			tensorType = tensor.Type.String()
+			if tensorType != "unknown" {
+				tensorType = strings.ToUpper(tensorType)
+			}
+			names[tensor.Type] = tensorType
+		}
+		items[i] = api.Tensor{Name: tensor.Name, Type: tensorType, Shape: tensor.Shape}
+	}
+	return items
 }
 
 func getModelData(paths []string, verbose bool) (*gguf.Metadata, gguf.Tensors, error) {

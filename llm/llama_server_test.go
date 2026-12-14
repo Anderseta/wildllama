@@ -3244,6 +3244,39 @@ func TestExternalDraftType(t *testing.T) {
 	})
 }
 
+func TestDraftRequiresMatchingAuxiliary(t *testing.T) {
+	target := loadTestGGUF(t, gguftest.KV{"general.architecture": "llama"})
+	embedded := loadTestGGUF(t, qwen4MemoryMetadata())
+	header := gguftest.KV{"general.architecture": "dflash"}
+	df, _ := writeTestGGUF(t, header, []*gguftest.Tensor{testGGUFTensor("markov_w1.weight.extra", gguf.TensorTypeF32, []uint64{1})})
+	ds, _ := writeTestGGUF(t, header, []*gguftest.Tensor{testGGUFTensor("markov_w1.weight", gguf.TensorTypeF32, []uint64{1})})
+	opts := api.DefaultOptions()
+	opts.DraftNumPredict = 2
+	for _, tc := range []struct{ path, mode string }{
+		{ds, draftTypeMTP}, {ds, draftTypeDFlash}, {ds, draftTypeEagle3}, {df, draftTypeDSpark},
+		{"", draftTypeDSpark}, {"", draftTypeEagle3}, {"", "draft-simple"},
+	} {
+		cfg := LlamaServerConfig{DraftModelPath: tc.path}
+		opts.SpeculativeType = tc.mode
+		if _, err := cfg.PrepareDraft(target, opts); err == nil {
+			t.Errorf("unexpected compatibility with %q for %s", tc.path, tc.mode)
+		}
+		if tc.path == "" {
+			if _, err := cfg.PrepareDraft(embedded, opts); err == nil || cfg.EnableMTP {
+				t.Errorf("incorrect embedded MTP fallback for %s", tc.mode)
+			}
+		}
+	}
+	opts.SpeculativeType = "auto"
+	cfg := LlamaServerConfig{DraftModelPath: ds}
+	if kind, err := resolveDraftConfig(target, opts, &cfg); err != nil || kind != "" || cfg.DraftModelPath != ds {
+		t.Fatalf("DSpark native auto-detection lost: %q %v", kind, err)
+	}
+	if kind, err := ExternalDraftType(df); err != nil || kind != draftTypeDFlash {
+		t.Fatalf("prefix alone is not a Markov head: %q %v", kind, err)
+	}
+}
+
 func TestResolveDraftConfigForProfileSwitch(t *testing.T) {
 	target := loadTestGGUF(t, gguftest.KV{"general.architecture": "llama"})
 	embedded := loadTestGGUF(t, gguftest.KV{"general.architecture": "qwen35", "qwen35.nextn_predict_layers": uint32(1)})

@@ -150,7 +150,7 @@ func TestLargeStringTableAcrossBufferRefills(t *testing.T) {
 				t.Fatal(err)
 			}
 			clear(b.Bytes())
-			clear(f.bts)
+			clear(f.tensorFields[:])
 			if !slices.Equal(got.([]string), want) || f.reader.offset != int64(b.Len()) {
 				t.Fatalf("version %d, %v: vocabulary or reader position changed", version, order)
 			}
@@ -345,6 +345,90 @@ func TestBufferedMetadataAcrossBoundaries(t *testing.T) {
 		truncated.Version, truncated.byteOrder = 1, order
 		if err := skipString(truncated); !errors.Is(err, io.EOF) || truncated.reader.offset != 8+width-2 {
 			t.Fatalf("short discard: offset %d, err %v", truncated.reader.offset, err)
+		}
+	}
+}
+
+func TestGGUFStringShortPayload(t *testing.T) {
+	for _, size := range []int{0, 1, 32768, 32769, 65536} {
+		var b bytes.Buffer
+		writeInternalRaw(t, &b, uint64(MaxStringLength))
+		b.Write(make([]byte, size))
+		f := testFile(b.Bytes())
+		want := io.ErrUnexpectedEOF
+		if size == 0 {
+			want = io.EOF
+		}
+		if _, err := readString(f); !errors.Is(err, want) || f.reader.offset != int64(b.Len()) {
+			t.Fatalf("%d available: offset=%d err=%v", size, f.reader.offset, err)
+		}
+	}
+}
+
+func TestGGUFScalarAndAlignmentParity(t *testing.T) {
+	const version = 3
+	template := strings.Repeat("áĦ", 20000)
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		var b bytes.Buffer
+		if order == binary.LittleEndian {
+			b.WriteString("GGUF")
+		} else {
+			b.WriteString("FUGG")
+		}
+		write := func(v any) { writeEncodedValue(t, &b, order, v) }
+		str := func(s string) { writeEncodedString(t, &b, order, version, s) }
+		values := []struct {
+			key string
+			tag uint32
+			val any
+		}{
+			{"general.alignment", typeUint32, uint32(256)},
+			{"u8", typeUint8, uint8(251)}, {"i8", typeInt8, int8(-117)},
+			{"u16", typeUint16, uint16(61000)}, {"i16", typeInt16, int16(-11500)},
+			{"i32", typeInt32, int32(-1234567)}, {"i64", typeInt64, int64(-1 << 43)},
+			{"u64", typeUint64, uint64(1<<63 + 7)}, {"bool", typeBool, true},
+			{"f32", typeFloat32, float32(-1.125)}, {"f64", typeFloat64, math.Pi},
+			{"tokenizer.chat_template", typeString, template},
+		}
+		write(uint32(version))
+		write(uint64(1))
+		write(uint64(len(values)))
+		for _, kv := range values {
+			str(kv.key)
+			write(kv.tag)
+			if kv.tag == typeString {
+				str(kv.val.(string))
+			} else {
+				write(kv.val)
+			}
+		}
+		str("weight")
+		write(uint32(1))
+		write(uint64(1))
+		write(uint32(TensorTypeF32))
+		write(uint64(0))
+		for b.Len()%256 != 0 {
+			b.WriteByte(0)
+		}
+		offset := int64(b.Len())
+		write(float32(1))
+		path := writeTempFile(t, b.Bytes())
+		m, err := ReadFileMetadata(path, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		if got, err := f.CheckedTensorDataOffset(); err != nil || got != offset {
+			t.Fatalf("%v alignment: offset=%d err=%v", order, got, err)
+		}
+		for _, kv := range values {
+			if m.ExactKeyValue(kv.key).Any() != kv.val || f.exactKeyValue(kv.key).Any() != kv.val {
+				t.Errorf("%v key %q changed", order, kv.key)
+			}
 		}
 	}
 }
@@ -811,7 +895,6 @@ func TestTensorReaderRejectsMissingTensor(t *testing.T) {
 func testFile(data []byte) *File {
 	return &File{
 		reader:    newBufferedReader(bytes.NewReader(data), 32<<10),
-		bts:       make([]byte, 4096),
 		byteOrder: binary.LittleEndian,
 	}
 }

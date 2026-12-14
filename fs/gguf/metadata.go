@@ -67,13 +67,19 @@ func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]stru
 	if maxArraySize == 0 {
 		maxArraySize = defaultMetadataArraySize
 	}
-	f := &File{file: file, bts: make([]byte, 4096), maxArraySize: maxArraySize}
+	f := &File{file: file, maxArraySize: maxArraySize}
 	defer f.stopReading()
 	if err := f.readHeader(); err != nil {
 		return nil, err
 	}
-	m := &Metadata{values: make(map[string]Value)}
-	for _, kv := range f.KeyValues() {
+	// This path always consumes the whole header. Decode into the final
+	// map without also accumulating the lazy reader's replay slice.
+	m := &Metadata{values: make(map[string]Value, min(f.NumKeyValues(), 128))}
+	for i := range f.NumKeyValues() {
+		kv, err := f.readKeyValue()
+		if err != nil {
+			return nil, fmt.Errorf("error reading GGUF item %d: %w", i, err)
+		}
 		// Match the native reader. Silently taking the last value would
 		// disagree with lazy lookups, which return the first declaration.
 		if _, exists := m.values[kv.Key]; exists {
@@ -83,9 +89,6 @@ func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]stru
 		if _, ok := kv.Value.value.(skippedArray); ok {
 			m.omitted = append(m.omitted, kv.Key)
 		}
-	}
-	if err := f.Err(); err != nil {
-		return nil, err
 	}
 	// A single GGUF never passes through shard grouping. Apply the same
 	// routing checks before its expert counts can drive memory planning.
@@ -112,6 +115,9 @@ func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]stru
 	}
 	f.tensors.rest()
 	if err := f.Err(); err != nil {
+		return nil, err
+	}
+	if err := f.finishTensorData(m.KeyValue("general.alignment")); err != nil {
 		return nil, err
 	}
 	// The file is private to this call. Its fully parsed table remains valid

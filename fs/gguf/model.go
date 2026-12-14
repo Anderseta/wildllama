@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"iter"
 	"math"
 	"os"
 	"reflect"
@@ -295,6 +296,11 @@ type Tensors struct {
 	size  uint64
 }
 
+// Has checks the exact name across all shards without cloning descriptors.
+func (t Tensors) Has(name string) bool {
+	return slices.ContainsFunc(t.items, func(item TensorInfo) bool { return item.Name == name })
+}
+
 // HasPrefix reports whether a matching tensor exists without copying its shape.
 func (t Tensors) HasPrefix(prefix string) bool {
 	return slices.ContainsFunc(t.items, func(item TensorInfo) bool { return strings.HasPrefix(item.Name, prefix) })
@@ -334,24 +340,56 @@ func (t Tensors) Size(prefixes ...string) uint64 {
 	return size
 }
 
+func (t Tensors) Len() int { return len(t.items) }
+
+// Bound retention if a caller keeps just one expert descriptor.
+const tensorShapeGroup = 256
+
+type shapeSlab []uint64
+
+func newShapeSlab(group []TensorInfo) shapeSlab {
+	width := 0
+	for i := range group {
+		width += len(group[i].Shape)
+	}
+	return make(shapeSlab, width)
+}
+
+func (s *shapeSlab) clone(src []uint64) []uint64 {
+	if src == nil {
+		return nil
+	}
+	n := copy(*s, src)
+	dst := (*s)[:n:n] // isolate appends from the next shape
+	*s = (*s)[n:]
+	return dst
+}
+
+// All yields caller-owned descriptors in file order. Shapes never alias
+// model metadata, even when the consumer mutates or appends to one.
+func (t Tensors) All() iter.Seq2[int, TensorInfo] {
+	return func(yield func(int, TensorInfo) bool) {
+		tensors := t.items
+		for first := 0; first < len(tensors); first += tensorShapeGroup {
+			group := tensors[first:min(first+tensorShapeGroup, len(tensors))]
+			shapes := newShapeSlab(group)
+			for i, tensor := range group {
+				tensor.Shape = shapes.clone(tensor.Shape)
+				if !yield(first+i, tensor) {
+					return
+				}
+			}
+		}
+	}
+}
+
 func cloneTensorInfos(tensors []TensorInfo) []TensorInfo {
 	cloned := make([]TensorInfo, len(tensors))
-	// Bound retention if a caller keeps just one expert descriptor. The
-	// full slice expression also isolates appends from the next shape.
-	for first := 0; first < len(tensors); first += 256 {
-		group := tensors[first:min(first+256, len(tensors))]
-		width := 0
+	copy(cloned, tensors)
+	for group := range slices.Chunk(cloned, tensorShapeGroup) {
+		shapes := newShapeSlab(group)
 		for i := range group {
-			width += len(group[i].Shape)
-		}
-		shapes := make([]uint64, width)
-		for i, tensor := range group {
-			if tensor.Shape != nil {
-				n := copy(shapes, tensor.Shape)
-				tensor.Shape = shapes[:n:n]
-				shapes = shapes[n:]
-			}
-			cloned[first+i] = tensor
+			group[i].Shape = shapes.clone(group[i].Shape)
 		}
 	}
 	return cloned

@@ -95,7 +95,7 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 			if qwenMTPLayout(kv.Architecture()) && hasMTPDraftMetadata(kv) && !e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
 				return e
 			}
-		case draftTypeDFlash:
+		case draftTypeDFlash, draftTypeDSpark, draftTypeEagle3, draftTypeSimple:
 			if !e.addModelCache(d.model.KV(), opts, parallel, context, context, externalDraft) {
 				return e
 			}
@@ -167,11 +167,13 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 	}
 	recurrence := kv.KeyValue("attention.recurrent_layers")
 	interval := kv.Uint("full_attention_interval", 4)
-	headCount := kv.KeyValue("attention.head_count")
-	kvCount := kv.KeyValue("attention.head_count_kv")
-	keyLength := kv.KeyValue("attention.key_length")
-	valueLength := kv.KeyValue("attention.value_length")
-	embedding := kv.EmbeddingLength()
+	dims := attentionDimensions{
+		heads: kv.KeyValue("attention.head_count").Value, kvHeads: kv.KeyValue("attention.head_count_kv").Value,
+		key: kv.KeyValue("attention.key_length").Value, value: kv.KeyValue("attention.value_length").Value,
+		embedding: kv.EmbeddingLength(),
+	}
+	uniform := dims.uniform()
+	var cachedRow uint64
 	pooling := kv.Has("pooling_type") && !kv.Bool("attention.causal", true)
 	var recurrent uint64
 	var layout cacheRowLayout
@@ -186,6 +188,7 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 			k := strings.ToLower(gpuNativeEnvironment(opts, "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"))
 			v := strings.ToLower(gpuNativeEnvironment(opts, "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"))
 			layout = newCacheRowLayout(k, v, indexWidth, indexRows)
+			cachedRow = 0 // draft and target may use different storage formats
 			initialContext = context
 		}
 		copies := layerStateCopies(layer, looped)
@@ -205,31 +208,16 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 		if pooling {
 			continue
 		}
-		heads, ok := estimateLayerUint(headCount, layer, layers, 0)
-		if !ok {
-			return false
+		row := cachedRow
+		if row == 0 {
+			row, ok = dims.row(layout, layer, layers)
+			if !ok {
+				return false
+			}
+			if uniform {
+				cachedRow = row
+			}
 		}
-		if heads == 0 && !headCount.Valid() {
-			return false
-		}
-		kvHeads, ok := estimateLayerUint(kvCount, layer, layers, heads)
-		if !ok {
-			return false
-		}
-		if kvHeads == 0 {
-			continue
-		}
-		if heads == 0 {
-			return false
-		}
-		dim := embedding / heads
-		keyDim, okK := estimateLayerUint(keyLength, layer, layers, dim)
-		valueDim, okV := estimateLayerUint(valueLength, layer, layers, dim)
-		if !okK || !okV || keyDim == 0 || valueDim == 0 ||
-			((!keyLength.Valid() || !valueLength.Valid()) && embedding%heads != 0) {
-			return false
-		}
-		row := layout.bytes(kvHeads, keyDim, valueDim)
 		if copies != 1 {
 			row = vramMul(row, copies)
 		}
@@ -491,11 +479,60 @@ func qwen4IndexLayout(kv *gguf.Metadata, layers uint64) (uint64, uint64, bool) {
 	return width, 2, topK > 0 && topK%pool == 0
 }
 
-func estimateLayerUint(v gguf.KeyValue, layer, layers, fallback uint64) (uint64, bool) {
-	if !v.Valid() {
-		return fallback, true
+type attentionDimensions struct {
+	heads, kvHeads, key, value gguf.Value
+	embedding                  uint64
+}
+
+// Only reuse the unscaled row. Recurrence, SWA and Looped multiplicity
+// still apply per layer, even for a model with identical head dimensions.
+func (d *attentionDimensions) uniform() bool {
+	for _, field := range [...]gguf.Value{d.heads, d.kvHeads, d.key, d.value} {
+		switch field.Any().(type) {
+		case nil, uint32, int32, uint64, int64, uint16, int16, uint8, int8:
+		default:
+			return false
+		}
 	}
-	return v.LayerUint(layer, layers)
+	return true
+}
+
+func (d *attentionDimensions) row(layout cacheRowLayout, layer, layers uint64) (uint64, bool) {
+	heads, ok := d.heads.LayerUint(layer, layers)
+	if !ok {
+		return 0, false
+	}
+	kvHeads := heads
+	if d.kvHeads.Any() != nil {
+		kvHeads, ok = d.kvHeads.LayerUint(layer, layers)
+	}
+	if !ok || kvHeads == 0 {
+		return 0, ok
+	}
+	if heads == 0 {
+		return 0, false
+	}
+	var key, value uint64
+	if d.key.Any() == nil || d.value.Any() == nil {
+		if d.embedding%heads != 0 {
+			return 0, false
+		}
+		key, value = d.embedding/heads, d.embedding/heads
+	}
+	if d.key.Any() != nil {
+		if key, ok = d.key.LayerUint(layer, layers); !ok {
+			return 0, false
+		}
+	}
+	if d.value.Any() != nil {
+		if value, ok = d.value.LayerUint(layer, layers); !ok {
+			return 0, false
+		}
+	}
+	if key == 0 || value == 0 {
+		return 0, false
+	}
+	return layout.bytes(kvHeads, key, value), true
 }
 
 func estimatedRecurrentLayer(arch string, v gguf.KeyValue, interval, layer, layers uint64) (bool, bool) {
@@ -560,7 +597,7 @@ func needsRecurrentRollback(kv *gguf.Metadata, kind string) bool {
 	switch kind {
 	case "", "auto":
 		return hasMTPDraftMetadata(kv)
-	case "draft-mtp", "draft-eagle3", "draft-dflash", "draft-dspark":
+	case draftTypeMTP, draftTypeEagle3, draftTypeDFlash, draftTypeDSpark:
 		return true
 	default:
 		return false
