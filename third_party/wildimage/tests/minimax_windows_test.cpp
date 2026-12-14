@@ -4,8 +4,43 @@
 #define LOG_ERROR(...) ((void)0)
 #include "runtime/h3_windows.hpp"
 #include <cassert>
+#include <sstream>
 
 using namespace wild_h3;
+
+static void check_window_prompts() {
+    Plan plan;
+    assert(plan.setup("72,39,22,0", 73));
+    const std::string first = "light\nthrough trees";
+    const std::string fields = first + '\0' + "wind" + '\0' + first;
+    std::istringstream prompts(fields);
+    assert(plan.read_window_prompts(prompts));
+    assert(plan.story.size() == 2);
+    assert(plan.story[0] == first);
+    for (int i = 0; i < 3; ++i) {
+        plan.index = i;
+        assert(plan.chapter() == i % 2);
+    }
+    for (const auto& text : {first, first + '\0' + " " + '\0' + first, fields + '\0' + "extra"}) {
+        Plan bad;
+        assert(bad.setup("72,39,22,1", 73));
+        std::istringstream invalid(text);
+        assert(!bad.read_window_prompts(invalid));
+    }
+    Plan many;
+    assert(many.setup("7200,39,22,1", 7213));
+    assert(many.windows.size() == 423);
+    std::stringstream all;
+    for (int i = 0; i < 423; ++i) {
+        if (i) all << '\0';
+        all << i;
+    }
+    assert(many.read_window_prompts(all));
+    for (int i = 0; i < 423; ++i) {
+        many.index = i;
+        assert(many.story[many.chapter()] == std::to_string(i));
+    }
+}
 
 static Tensor timeline(const Plan& p) {
     const int n = 4 * p.full_t;
@@ -102,6 +137,7 @@ static void check_restore(int motion) {
 #endif
 
 int main() {
+    check_window_prompts();
     check_fades("72,39,22,0",73);
     check_fades("144,56,39,0",158);
     check_fades("1440,141,22,0",1450);

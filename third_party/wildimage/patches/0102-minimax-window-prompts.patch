@@ -1,0 +1,46 @@
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -25,7 +25,14 @@
+     std::vector<std::string> story;
+     std::vector<Tensor> prompts;
+     std::vector<sd::Tensor<int32_t>> tags;
+-    int chapter() const { return story.empty() ? 0 : int(index * story.size() / windows.size()); }
++    // New requests bind one instruction to each real window. Encode identical
++    // instructions only once, including non-adjacent repeats. Older queued jobs
++    // keep their proportional chapters and therefore their checkpoint layout.
++    std::vector<int> prompt_by_window;
++    int chapter() const {
++        if (!prompt_by_window.empty()) return prompt_by_window[index];
++        return story.empty() ? 0 : int(index * story.size() / windows.size());
++    }
+     // Compute running normalized weights once per time coordinate, not per
+     // pixel or solver step. Pairwise fades alone bias a three-way overlap.
+     void fades(bool audio) {
+@@ -79,7 +86,26 @@
+         }
+         return true;
+     }
++    bool read_window_prompts(std::istream& file) {
++        size_t bytes = 0;
++        // NUL separates fields so a line break inside one prompt cannot
++        // accidentally move the following instruction to a different window.
++        for (std::string text; std::getline(file, text, '\0'); ) {
++            bytes += text.size();
++            if (bytes > 256*1024 || prompt_by_window.size() >= windows.size() ||
++                text.find_first_not_of(" \t\r\n") == std::string::npos) return false;
++            const auto found = std::find(story.begin(), story.end(), text);
++            prompt_by_window.push_back(int(found - story.begin()));
++            if (found == story.end()) story.push_back(std::move(text));
++        }
++        return file.eof() && !file.bad() && prompt_by_window.size() == windows.size();
++    }
+     bool read_story() {
++        const char* per_window = std::getenv("WILDLLAMA_H3_WINDOW_PROMPTS");
++        if (per_window && *per_window) {
++            std::ifstream file(per_window, std::ios::binary);
++            return file && read_window_prompts(file);
++        }
+         const char* path = std::getenv("WILDLLAMA_H3_STORY");
+         if (!path || !*path) return true;
+         std::ifstream file(path, std::ios::binary);

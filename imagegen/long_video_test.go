@@ -2,6 +2,7 @@ package imagegen
 
 import (
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -43,6 +44,28 @@ func TestMiniMaxLongVideoTimeline(t *testing.T) {
 	v.Story = "one\n\nthree"
 	require.Error(t, v.ValidateFor(p))
 }
+
+func TestMiniMaxWindowPrompts(t *testing.T) {
+	p := Profile{ModelID: MiniMaxVideoI2V, Width: 320, Height: 256, Sampler: "euler"}
+	v := VideoOptions{Frames: 141, FPS: 24, Long: &LongVideoOptions{Enabled: true, Seconds: 3, Window: 39, Overlap: 22, Method: "context"}}
+	require.NoError(t, v.ValidateFor(p))
+	for _, prompts := range [][]string{{}, {"a", "b"}, {"a", "b", "c", "d"}, {"a", "\n ", "b"}, {"a", "b\x00c", "d"}, {strings.Repeat("a", 256<<10), "b", "c"}} {
+		v.WindowPrompts = prompts
+		require.Error(t, v.ValidateFor(p))
+	}
+	v.WindowPrompts = []string{"first\nscene", "next", "first\nscene"}
+	require.NoError(t, v.ValidateFor(p))
+	v.Story = "legacy"
+	require.Error(t, v.ValidateFor(p))
+	v.Story = ""
+	v.Long.Enabled = false
+	require.Error(t, v.ValidateFor(p))
+	v.Long.Enabled, v.Long.Seconds, v.Long.Method = true, 300, "motion"
+	require.Equal(t, 423, v.Windows())
+	v.WindowPrompts = strings.Fields(strings.Repeat("view ", 423))
+	require.NoError(t, v.ValidateFor(p))
+}
+
 func TestMiniMaxWindowProgress(t *testing.T) {
 	for _, test := range []struct {
 		line string

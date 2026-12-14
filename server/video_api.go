@@ -201,7 +201,7 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	if !imageBind(c, &p) {
 		return
 	}
-	if p.Story != "" {
+	if p.Story != "" || p.WindowPrompts != nil {
 		c.JSON(400, gin.H{"error": "envie o roteiro com o pedido de vídeo"})
 		return
 	}
@@ -326,7 +326,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		if !imageBind(c, &p) {
 			return
 		}
-		if p.Story != "" {
+		if p.Story != "" || p.WindowPrompts != nil {
 			c.JSON(400, gin.H{"error": "envie o roteiro com o pedido de vídeo"})
 			return
 		}
@@ -358,7 +358,9 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	if recipe == imagegen.MiniMaxVideoPackageID {
 		files := imagegen.MiniMaxVideoComponents()
 		response["voice_reference_supported"] = true
-		response["long_video_supported"] = v.runtime().MiniMaxVideoWindows
+		runtime := v.runtime()
+		response["long_video_supported"] = runtime.MiniMaxVideoWindows
+		response["window_prompts_supported"] = runtime.MiniMaxWindowPrompts
 		response["attention_backends"] = []string{imagegen.MiniMaxAttentionFlash, imagegen.MiniMaxAttentionSage}
 		response["components"] = files
 		configured := map[string]string{"diffusion": profile.Diffusion, "text_encoder": profile.Encoder, "vae": profile.VAE, "audio_vae": profile.AudioVAE}
@@ -405,6 +407,7 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 			snapshot := cloneImageJobLocked(&summary)
 			if queueOnly && snapshot.Video != nil {
 				snapshot.Video.Story = ""
+				snapshot.Video.WindowPrompts = nil
 			}
 			jobs = append(jobs, snapshot)
 		}
@@ -462,14 +465,15 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		return
 	}
 	var req struct {
-		RequestID      string `json:"request_id"`
-		Prompt         string `json:"prompt"`
-		Negative       string `json:"negative_prompt"`
-		Asset          string `json:"input_asset_id"`
-		Story          string `json:"story,omitempty"`
-		PreparedFrame  bool   `json:"prepared_frame,omitempty"`
-		VoiceReference []byte `json:"voice_reference_wav,omitempty"`
-		Seed           *int64 `json:"seed"`
+		RequestID      string   `json:"request_id"`
+		Prompt         string   `json:"prompt"`
+		Negative       string   `json:"negative_prompt"`
+		Asset          string   `json:"input_asset_id"`
+		Story          string   `json:"story,omitempty"`
+		WindowPrompts  []string `json:"window_prompts,omitempty"`
+		PreparedFrame  bool     `json:"prepared_frame,omitempty"`
+		VoiceReference []byte   `json:"voice_reference_wav,omitempty"`
+		Seed           *int64   `json:"seed"`
 	}
 	if !imageBind(c, &req) {
 		return
@@ -521,6 +525,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	}
 	request := imageJobRequest{RequestID: req.RequestID, Prompt: req.Prompt, NegativePrompt: req.Negative, Seed: req.Seed, InputAssetID: req.Asset}
 	p.Story = req.Story
+	p.WindowPrompts = req.WindowPrompts
 	if p.LongEnabled() {
 		// The stored job must describe what was actually sent. Ref2VA is
 		// always used for a picture accompanied by a private voice sample.

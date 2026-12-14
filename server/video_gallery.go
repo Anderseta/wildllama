@@ -18,6 +18,7 @@ import (
 )
 
 type videoDetails struct {
+	WindowPrompts       []string                   `json:"window_prompts,omitempty"`
 	Timeline            *imagegen.LongVideoOptions `json:"long_video,omitempty"`
 	Story               string                     `json:"story,omitempty"`
 	Windows             int                        `json:"window_count,omitempty"`
@@ -62,6 +63,7 @@ func (d *videoDetails) addTimeline(video *imagegen.VideoOptions) {
 	timeline := *video.Long
 	d.Timeline = &timeline
 	d.Story = video.Story
+	d.WindowPrompts = append([]string(nil), video.WindowPrompts...)
 	d.Windows = video.Windows()
 }
 

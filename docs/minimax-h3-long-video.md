@@ -35,9 +35,16 @@ duration longer than a window, up to 300 seconds, subject to memory limits.
 - For image input, the first window normally receives a keyframe.
   `keep_reference` uses the image as a shared reference in every window,
   relaxing the opening frame. Voice samples also use shared references.
-- A job may include `story`, one extra instruction per line. The main prompt
-  applies throughout. Each line covers a consecutive group of windows.
-  The limit is one line per window, at most 32 lines and 16 KiB total.
+- With `window_prompts_supported`, a job can include `window_prompts`, an
+  ordered array of one nonempty string per window. Newlines inside a string
+  stay in that window. The total UTF-8 text limit is 256 KiB. Use the
+  `window_count` from the memory endpoint. Repeated instructions share one
+  encoded prompt. The main prompt applies to every window.
+- Wildgoose enables scripting by default for long videos. Turn it off to
+  omit the array and use the main prompt alone. The draft keeps its text
+  locally, including fields hidden when shortening the clip.
+- Legacy jobs using `story` still distribute up to 32 lines across the clip.
+  Do not combine the two formats.
 
 The model runs once per window per step in a single process. The host holds
 the packed audio/video timeline. Window length controls diffusion attention

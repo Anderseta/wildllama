@@ -76,7 +76,7 @@ func (v VideoOptions) WindowsSpec() string {
 
 func (v VideoOptions) validateTimeline(p Profile) error {
 	if !v.LongEnabled() {
-		if v.Story != "" {
+		if v.Story != "" || v.WindowPrompts != nil {
 			return errors.New("o roteiro por janelas requer vídeo longo")
 		}
 		return nil
@@ -97,6 +97,25 @@ func (v VideoOptions) validateTimeline(p Profile) error {
 	if v.OutputFrames() <= o.Window {
 		return errors.New("a duração deve ultrapassar uma janela. Reduza a janela ou use Vídeo normal")
 	}
+	if v.WindowPrompts != nil {
+		if v.Story != "" {
+			return errors.New("escolha somente um formato de roteiro")
+		}
+		if len(v.WindowPrompts) != v.Windows() {
+			return fmt.Errorf("preencha as %d janelas do roteiro ou desative o roteiro", v.Windows())
+		}
+		bytes := 0
+		for i, text := range v.WindowPrompts {
+			if strings.TrimSpace(text) == "" || strings.ContainsRune(text, '\x00') {
+				return fmt.Errorf("preencha o roteiro da janela %d com texto válido", i+1)
+			}
+			bytes += len(text)
+		}
+		if bytes > 256<<10 {
+			return errors.New("o roteiro por janela ultrapassa 256 KiB")
+		}
+	}
+	// Keep the original format for existing jobs, retries and older clients.
 	if v.Story != "" {
 		lines := strings.Split(v.Story, "\n")
 		if len(lines) > min(32, v.Windows()) || len(v.Story) > 16384 || strings.ContainsAny(v.Story, "\x00\r") {

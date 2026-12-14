@@ -32,6 +32,7 @@ const MiniMaxAttentionSage = "sage"
 type VideoOptions struct {
 	Long             *LongVideoOptions `json:"long_video,omitempty"`
 	Story            string            `json:"story,omitempty"`
+	WindowPrompts    []string          `json:"window_prompts,omitempty"`
 	Frames           int               `json:"frames"`
 	FPS              int               `json:"fps"`
 	AllowCPUFallback bool              `json:"allow_cpu_fallback,omitempty"`

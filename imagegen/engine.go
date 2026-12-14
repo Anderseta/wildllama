@@ -91,19 +91,20 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		var manifest struct {
 			Revision string `json:"revision"`
 			Features struct {
-				QwenStreamSeries    bool `json:"qwen_stream_series"`
-				QwenReferenceGroups bool `json:"qwen_reference_groups"`
-				ImageSeries         bool `json:"image_series"`
-				ImagePromptSeries   bool `json:"image_prompt_series"`
-				ConditioningCache   bool `json:"conditioning_cache"`
-				MiniMaxVideoWindows bool `json:"minimax_video_windows"`
-				MiniMaxVideoStaging bool `json:"minimax_video_staging"`
-				RAMBudget           bool `json:"ram_budget"`
-				MOSSEdit            bool `json:"moss_edit"`
-				WanExtendedUMT5     bool `json:"wan_extended_umt5"`
-				WanVideoStaging     bool `json:"wan_video_staging"`
-				WanSageFP8          bool `json:"wan_diffusion_sage_fp8"`
-				InpaintCrop         bool `json:"inpaint_crop"`
+				QwenStreamSeries     bool `json:"qwen_stream_series"`
+				QwenReferenceGroups  bool `json:"qwen_reference_groups"`
+				ImageSeries          bool `json:"image_series"`
+				ImagePromptSeries    bool `json:"image_prompt_series"`
+				ConditioningCache    bool `json:"conditioning_cache"`
+				MiniMaxVideoWindows  bool `json:"minimax_video_windows"`
+				MiniMaxWindowPrompts bool `json:"minimax_window_prompts,omitempty"`
+				MiniMaxVideoStaging  bool `json:"minimax_video_staging"`
+				RAMBudget            bool `json:"ram_budget"`
+				MOSSEdit             bool `json:"moss_edit"`
+				WanExtendedUMT5      bool `json:"wan_extended_umt5"`
+				WanVideoStaging      bool `json:"wan_video_staging"`
+				WanSageFP8           bool `json:"wan_diffusion_sage_fp8"`
+				InpaintCrop          bool `json:"inpaint_crop"`
 			} `json:"features"`
 			Files []struct {
 				Name   string `json:"name"`
@@ -157,6 +158,7 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		status.QwenReferenceGroupsSupported = manifest.Features.QwenReferenceGroups && status.QwenStreamSeriesSupported
 		status.ConditioningCacheSupported = manifest.Features.ConditioningCache
 		status.MiniMaxVideoWindows = manifest.Features.MiniMaxVideoWindows
+		status.MiniMaxWindowPrompts = manifest.Features.MiniMaxWindowPrompts
 		status.MiniMaxVideoStaging = manifest.Features.MiniMaxVideoStaging
 		status.RAMBudgetSupported = manifest.Features.RAMBudget
 		status.MOSSEditSupported = manifest.Features.MOSSEdit
@@ -584,6 +586,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if r.Video != nil && p.Tokenizer != "" && !runnerStatus.WanExtendedUMT5Supported {
 		return Result{}, errors.New("update the Wildllama media runtime to use an extended Wan UMT5 vocabulary")
 	}
+	if r.Video.LongEnabled() && r.Video.WindowPrompts != nil && !runnerStatus.MiniMaxWindowPrompts {
+		return Result{}, errors.New("atualize o motor de mídia para usar o roteiro por janela")
+	}
 	if r.Video.LongEnabled() && !runnerStatus.MiniMaxVideoWindows {
 		return Result{}, errors.New("atualize o motor de mídia para usar vídeo longo do MiniMax")
 	}
@@ -711,8 +716,12 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		prompt, _ = formatReferencePrompts("<Picture %d>", 1, prompt, "")
 		prompt = "Use <Picture 1> as a consistent reference for subject identity, clothing, setting and lighting throughout the shot. Maintain continuous motion.\n" + prompt
 	}
-	if r.Video.LongEnabled() && r.Video.Story != "" {
-		if err := os.WriteFile(filepath.Join(jobDir, "timeline.txt"), []byte(r.Video.Story), 0600); err != nil {
+	if r.Video.LongEnabled() && (r.Video.Story != "" || r.Video.WindowPrompts != nil) {
+		text := r.Video.Story
+		if r.Video.WindowPrompts != nil {
+			text = strings.Join(r.Video.WindowPrompts, "\x00")
+		}
+		if err := os.WriteFile(filepath.Join(jobDir, "timeline.txt"), []byte(text), 0600); err != nil {
 			return Result{}, err
 		}
 	}
@@ -1088,7 +1097,9 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		cmd.Env = append(cmd.Env, "WILDLLAMA_VIDEO_PROGRESS=1")
 		if r.Video.LongEnabled() {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOWS="+r.Video.WindowsSpec())
-			if r.Video.Story != "" {
+			if r.Video.WindowPrompts != nil {
+				cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOW_PROMPTS="+filepath.Join(jobDir, "timeline.txt"))
+			} else if r.Video.Story != "" {
 				cmd.Env = append(cmd.Env, "WILDLLAMA_H3_STORY="+filepath.Join(jobDir, "timeline.txt"))
 			}
 			checkpoint.pass(cmd, "WILDLLAMA_H3_STEP")
@@ -1430,7 +1441,7 @@ func isolatedEnvironment(config Config, jobDir string) []string {
 	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("WILDIMAGE_CUDA_WAIT")) == "" {
 		overrides["WILDIMAGE_CUDA_WAIT"] = "blocking"
 	}
-	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_H3_WINDOWS", "WILDLLAMA_H3_STORY", "WILDLLAMA_H3_STEP", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
+	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_H3_WINDOWS", "WILDLLAMA_H3_STORY", "WILDLLAMA_H3_WINDOW_PROMPTS", "WILDLLAMA_H3_STEP", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
 		overrides[key] = ""
 	}
 	// Filter the inherited environment once. Only keys need case folding;

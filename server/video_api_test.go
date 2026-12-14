@@ -469,6 +469,63 @@ func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	require.Equal(t, imagegen.MiniMaxAttentionFlash, legacy.AttentionBackend)
 }
 
+func TestMiniMaxWindowPromptRequest(t *testing.T) {
+	_, svc, router, _, runner := newImageTestService(t)
+	svc.workerStarted = true
+	runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxVideoWindows: true, MiniMaxWindowPrompts: true}
+	p := defaultMiniMaxVideoProfile()
+	weights := svc.config.Profiles[0].DiffusionModel
+	p.Diffusion, p.VAE, p.Encoder, p.AudioVAE = weights, weights, weights, weights
+	p.Long = &imagegen.LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 39, Overlap: 22}
+	path := "?mode=t2v&recipe=" + p.Recipe
+	body, err := json.Marshal(p)
+	require.NoError(t, err)
+	saved := imageTestHTTP(router, "PUT", "/api/videos/config"+path, body, "application/json")
+	require.Equal(t, 200, saved.Code, saved.Body.String())
+	require.Contains(t, saved.Body.String(), "\"window_prompts_supported\":true")
+	start := func(id string, prompts []string) *httptest.ResponseRecorder {
+		req := map[string]any{"request_id": id, "prompt": "river"}
+		if prompts != nil {
+			req["window_prompts"] = prompts
+		}
+		data, e := json.Marshal(req)
+		require.NoError(t, e)
+		return imageTestHTTP(router, "POST", "/api/videos/jobs"+path, data, "application/json")
+	}
+	require.Equal(t, 400, start("by-window", []string{"a", "b"}).Code)
+	require.Equal(t, 400, start("by-window", []string{"a", " ", "c"}).Code)
+	prompts := []string{"first\nscene", "middle", "end"}
+	accepted := start("by-window", prompts)
+	require.Equal(t, 202, accepted.Code, accepted.Body.String())
+	require.Equal(t, 202, start("by-window", prompts).Code)
+	require.Equal(t, 409, start("by-window", nil).Code)
+	require.Len(t, svc.jobs, 1)
+	j := svc.jobs[0]
+	require.Equal(t, prompts, j.Video.WindowPrompts)
+	var record storedVideo
+	record.fromJob(j)
+	require.Equal(t, prompts, record.Details.WindowPrompts)
+	cloneImageJobLocked(j).Video.WindowPrompts[1] = "change"
+	record.Details.WindowPrompts[2] = "change"
+	require.Equal(t, prompts, j.Video.WindowPrompts)
+	queue := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true", nil, "")
+	require.Equal(t, 200, queue.Code)
+	require.NotContains(t, queue.Body.String(), "window_prompts")
+	require.Equal(t, prompts, j.Video.WindowPrompts)
+	p.WindowPrompts = prompts
+	body, err = json.Marshal(p)
+	require.NoError(t, err)
+	require.Equal(t, 400, imageTestHTTP(router, "PUT", "/api/videos/config"+path, body, "application/json").Code)
+	require.Equal(t, 202, start("without-steps", nil).Code)
+	for _, job := range svc.jobs {
+		if job.RequestID == "without-steps" {
+			require.Nil(t, job.Video.WindowPrompts)
+			require.Empty(t, job.Video.Story)
+			require.Equal(t, "river", job.Request.Prompt)
+		}
+	}
+}
+
 func TestMiniMaxLongVideoRequestAndProfile(t *testing.T) {
 	_, svc, router, _, runner := newImageTestService(t)
 	svc.workerStarted = true

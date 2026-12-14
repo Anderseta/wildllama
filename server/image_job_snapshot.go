@@ -8,6 +8,7 @@ func cloneImageJobLocked(job *imageJob) *imageJob {
 	copy := *job
 	if job.Video != nil {
 		video := *job.Video
+		video.WindowPrompts = append([]string(nil), job.Video.WindowPrompts...)
 		if video.Long != nil {
 			long := *video.Long
 			video.Long = &long

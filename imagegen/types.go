@@ -166,6 +166,7 @@ type RunnerStatus struct {
 	Error                        string `json:"error,omitempty"`
 	ConditioningCacheSupported   bool   `json:"conditioning_cache_supported"`
 	MiniMaxVideoWindows          bool   `json:"minimax_video_windows,omitempty"`
+	MiniMaxWindowPrompts         bool   `json:"minimax_window_prompts,omitempty"`
 	MiniMaxVideoStaging          bool   `json:"minimax_video_staging,omitempty"`
 	RAMBudgetSupported           bool   `json:"ram_budget_supported"`
 	WanExtendedUMT5Supported     bool   `json:"wan_extended_umt5_supported,omitempty"`
