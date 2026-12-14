@@ -1,0 +1,159 @@
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -267,6 +267,10 @@
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
++            return forward_batched(ctx, x, 0);
++        }
++
++        ggml_tensor* forward_batched(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t limit) {
+             auto fc1           = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc1"]);
+             auto fc2           = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc2"]);
+             auto forward_chunk = [&](ggml_tensor* input) {
+@@ -286,6 +290,8 @@
+                 size_t token_bytes = ggml_row_size(GGML_TYPE_F32, std::max(x->ne[0], 2 * ffn_hidden_size)) * x->ne[2] * x->ne[3];
+                 chunk_size         = static_cast<int64_t>(std::min<size_t>(chunk_size, std::max<size_t>(1, chunk_budget / token_bytes)));
+             }
++            if (limit > 0)
++                chunk_size = std::min(chunk_size, limit);
+             if (chunk_size == x->ne[1]) {
+                 return forward_chunk(x);
+             }
+@@ -626,6 +632,36 @@
+     struct TransformerBlock : public GGMLBlock {
+         Config config;
+ 
++        bool packed_video = false;
++
++        void init_params(ggml_context*, const String2TensorStorage& tensors, const std::string prefix) override {
++#ifndef SD_USE_UPSTREAM_GGML
++            packed_video = config.audio_latent_channels > 0;
++            for (const char* name : {"attn.qkv_proj.weight", "attn.out_proj.weight", "mlp.fc1.weight", "mlp.fc2.weight"}) {
++                const auto weight = tensors.find(prefix + name);
++                if (weight == tensors.end() || weight->second.w4_convrot_kind != static_cast<int>(SDW4Kind::W4A8)) {
++                    packed_video = false;
++                    break;
++                }
++            }
++#endif
++        }
++
++        bool can_batch(GGMLRunnerContext* ctx, const ggml_tensor* x, const std::vector<TokenModulationSpan>& segments) const {
++            if (!packed_video || !ctx->backend || !ctx->flash_attn_enabled || ctx->sage_attn_enabled ||
++                ctx->weight_adapter || segments.size() < 2 || segments.size() > 16 || !ggml_is_matrix(x) ||
++                segments.front().start != 0 || segments.back().end != x->ne[1] || !sd_backend_is(ctx->backend, "CUDA"))
++                return false;
++            // Keep the original split path for disjoint spans or a packed
++            // projection too large for the device's single allocation limit.
++            for (size_t i = 1; i < segments.size(); ++i)
++                if (segments[i].start != segments[i - 1].end) return false;
++            auto buft = ggml_backend_get_default_buffer_type(ctx->backend);
++            const auto limit = ggml_backend_buft_get_max_size(buft);
++            const auto row = ggml_row_size(GGML_TYPE_F32, 3 * config.num_attention_heads * config.attention_head_dim);
++            return row && size_t(x->ne[1]) <= limit / row;
++        }
++
+         TransformerBlock(const Config& config, const LowRankShape& ranks)
+             : config(config) {
+             blocks["norm1"]      = std::make_shared<RMSNorm>(config.hidden_size, config.norm_eps);
+@@ -671,9 +707,23 @@
+             auto modulate = [&](ggml_tensor* value, const std::vector<ggml_tensor*>& row, int shift, int scale) {
+                 return ggml_ext_modulate(ctx, value, row[shift], row[scale]);
+             };
+-            auto qkv      = attn->project_qkv(ctx, inputs, [&](ggml_tensor* input, size_t i) {
++            auto prepare = [&](ggml_tensor* input, size_t i) {
+                 return modulate(norm1->forward(ctx, input), rows[i], 0, 1);
+-            });
++            };
++            // W4A8 quantizes each row independently. Join only after applying
++            // its own timestep modulation; attention still sees every token.
++            const bool batch = can_batch(ctx, x, segments) && !attn->split_projections;
++            std::vector<ggml_tensor*> qkv;
++            if (batch) {
++                ggml_tensor* joined = nullptr;
++                for (size_t i = 0; i < inputs.size(); ++i) {
++                    auto part = prepare(inputs[i], i);
++                    joined = joined ? ggml_concat(ctx->ggml_ctx, joined, part, 1) : part;
++                }
++                qkv = attn->project_qkv(ctx, {joined});
++            } else {
++                qkv = attn->project_qkv(ctx, inputs, prepare);
++            }
+             // The image head reads only the final target. Preserve all keys, values
+             // and original RoPE positions, including when attention heads are grouped.
+             const int64_t query_start = target_queries ? segments[first_output].start : 0;
+@@ -686,10 +736,21 @@
+             }
+             auto attended = attn->attend(ctx, qkv, pe, query_pe);
+             std::vector<ggml_tensor*> projections;
++            ggml_tensor* projected = nullptr;
++            const auto start = segments[first_output].start;
++            const bool batch_output = batch && segments.size() - first_output > 1;
++            if (batch_output) {
++                auto part = ggml_ext_slice(ctx, attended, 1, start - query_start, segments.back().end - query_start, false);
++                projected = attn->project_output(ctx, part);
++            }
+             for (size_t i = first_output; i < segments.size(); ++i) {
+                 const auto& segment = segments[i];
+-                auto part = ggml_ext_slice(ctx, attended, 1, segment.start - query_start, segment.end - query_start, false);
+-                projections.push_back(attn->project_output(ctx, part));
++                if (projected) {
++                    projections.push_back(ggml_ext_slice(ctx, projected, 1, segment.start - start, segment.end - start, false));
++                } else {
++                    auto part = ggml_ext_slice(ctx, attended, 1, segment.start - query_start, segment.end - query_start, false);
++                    projections.push_back(attn->project_output(ctx, part));
++                }
+             }
+             auto gate_residual = [&](ggml_tensor* base, ggml_tensor* branch, ggml_tensor* row) {
+ #ifndef SD_USE_UPSTREAM_GGML
+@@ -701,6 +762,28 @@
+                 return ggml_add(ctx->ggml_ctx, base, ggml_mul(ctx->ggml_ctx,branch,row));
+             };
+             ggml_tensor* output = nullptr;
++            if (batch_output) {
++                std::vector<ggml_tensor*> residuals;
++                residuals.reserve(segments.size() - first_output);
++                ggml_tensor* joined = nullptr;
++                for (size_t i = first_output; i < segments.size(); ++i) {
++                    auto residual = gate_residual(inputs[i], projections[i - first_output], rows[i][2]);
++                    residuals.push_back(residual);
++                    auto part = modulate(norm2->forward(ctx, residual), rows[i], 3, 4);
++                    joined = joined ? ggml_concat(ctx->ggml_ctx, joined, part, 1) : part;
++                }
++                // Bound FC1 scratch without partitioning attention. Align
++                // to 16 W4A8 tiles and aim for at most four row groups.
++                constexpr int64_t stripe = 16 * 128;
++                const int64_t limit = (1 + (joined->ne[1] - 1) / (4 * stripe)) * stripe;
++                auto branches = mlp->forward_batched(ctx, joined, limit);
++                for (size_t i = first_output; i < segments.size(); ++i) {
++                    auto part = ggml_ext_slice(ctx, branches, 1, segments[i].start - start, segments[i].end - start, false);
++                    auto h = gate_residual(residuals[i - first_output], part, rows[i][5]);
++                    output = output ? ggml_concat(ctx->ggml_ctx, output, h, 1) : h;
++                }
++                return output;
++            }
+             for (size_t i = first_output; i < segments.size(); ++i) {
+                 auto residual = gate_residual(inputs[i], projections[i - first_output], rows[i][2]);
+                 auto h        = modulate(norm2->forward(ctx, residual), rows[i], 3, 4);
+diff --git a/src/core/cuda/w4_mma.h b/src/core/cuda/w4_mma.h
+--- a/src/core/cuda/w4_mma.h
++++ b/src/core/cuda/w4_mma.h
+@@ -62,6 +62,16 @@
+         const int wr = (warp / warp_cols) * 16 * row_tiles, wc = (warp % warp_cols) * 32;
+         float acc[row_tiles][4][4] = {};
+         for (int base = 0; base < k; base += K) {
++#if __CUDA_ARCH__ >= 1200
++            // Hint the next weight cache lines while the current tile is decoded.
++            // Each lane covers one column. Never read outside a partial tile.
++            if constexpr (striped || M == 64) {
++                if (tid < N && col_base + tid < n && k - base > 2 * K) {
++                    const auto* next = w + int64_t(col_base + tid) * (k / 2) + (base + 2 * K) / 2;
++                    asm volatile("prefetch.global.L2 [%0];" :: "l"(next));
++                }
++            }
++#endif
+             for (int i = tid; i < M * K / 16; i += 256) {
+                 const int r = i / (K / 16), t = (i % (K / 16)) * 16;
+                 const int4 value                       = row_base + r < rows && base + t < k ? *reinterpret_cast<const int4*>(x + int64_t(row_base + r) * k + base + t) : make_int4(0, 0, 0, 0);

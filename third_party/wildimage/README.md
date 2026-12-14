@@ -326,3 +326,21 @@ Compile `tests/minimax_w4a8_test.cu` with NVCC for the target GPU (SM80 or
 later), C++17, the patched source's `src` and `thirdparty/cutlass/include`
 directories. The test compares output bits with a scalar reference, including
 partial tiles, a partial stripe, signed scales and optional bias.
+
+Patch 0095 batches the four W4A8 projections across adjacent MiniMax video
+spans on CUDA with Flash Attention. Normalization, timestep modulation and
+residual gates stay specific to each span. The final block still reads every
+key and value and projects only the required output suffix. The feed-forward
+network processes independent rows in stripes to bound intermediate storage.
+This leaves attention global across the full sequence.
+
+The runner checks each block's weights before batching. Split projections,
+active weight adapters, noncontiguous spans, SageAttention and other
+backends retain the separate projections. On SM120 and newer the W4A8
+kernel also hints upcoming packed weights to L2 for the striped and short
+tiles. This uses no additional model storage.
+
+Run `minimax_target_queries_test --batch-w4a8` against the patched native
+objects and GGML CUDA backend. It compares the output bits with separate
+projections for full and suffix output, with and without reference spans,
+including inputs longer than one feed-forward stripe.

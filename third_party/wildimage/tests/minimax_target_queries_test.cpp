@@ -10,6 +10,7 @@
 using Clock = std::chrono::steady_clock;
 
 enum class Audiovisual { Off, AllSpans, OutputSpans };
+enum class Projection { Default, SeparateW4, BatchedW4 };
 
 struct Measurement {
     std::vector<float> output;
@@ -19,7 +20,8 @@ struct Measurement {
 
 static Measurement run(ggml_backend_t backend, int references, bool grouped, bool flash,
                        bool target_queries, bool split, int target_tokens, bool change_reference = false,
-                       Audiovisual av = Audiovisual::Off, bool sage = false) {
+                       Audiovisual av = Audiovisual::Off, bool sage = false,
+                       Projection projection = Projection::Default) {
     MiniMaxH3::Config config;
     config.hidden_size = 256;
     config.num_attention_heads = 4;
@@ -33,7 +35,21 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
     MiniMaxH3::TransformerBlock block(config, ranks);
     auto data = ggml_init({4 << 20, nullptr, true});
     String2TensorStorage types;
-    if (!split) {
+    if (projection != Projection::Default) {
+        auto w4 = [&](const char* name, int input, int output) {
+            auto& storage = types[name];
+            storage.type = GGML_TYPE_I8;
+            storage.w4_convrot_kind = static_cast<int>(SDW4Kind::W4A8);
+            storage.int8_convrot = true;
+            storage.int8_convrot_group_size = 256;
+            storage.ne[0] = input / 2;
+            storage.ne[1] = output;
+        };
+        w4("attn.qkv_proj.weight", 256, 3 * 512);
+        w4("attn.out_proj.weight", 512, 256);
+        w4("mlp.fc1.weight", 256, 1024);
+        w4("mlp.fc2.weight", 512, 256);
+    } else if (!split) {
         types["attn.qkv_proj.weight"].type = GGML_TYPE_Q5_K;
         types["attn.out_proj.weight"].type = GGML_TYPE_Q5_K;
     }
@@ -89,6 +105,13 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
         }
     };
     for (auto& [name, tensor] : params) {
+        if (tensor->type == GGML_TYPE_I8 || tensor->type == GGML_TYPE_F8_E4M3) {
+            std::vector<uint8_t> data(ggml_nbytes(tensor));
+            for (auto& value : data)
+                value = tensor->type == GGML_TYPE_I8 ? uint8_t(rng()) : uint8_t(40 + rng() % 16);
+            ggml_backend_tensor_set(tensor, data.data(), 0, data.size());
+            continue;
+        }
         bool norm = name.find("norm") != std::string::npos;
         fill(tensor, norm ? 1.f : 0.f, norm ? 0.2f : 0.06f);
     }
@@ -112,6 +135,16 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
     runner.flash_attn_enabled = flash;
     runner.graph = ggml_new_graph_custom(ctx, 4096, false);
     runner.sage_attn_enabled = sage;
+    if (projection != Projection::Default) {
+        GGML_ASSERT(block.can_batch(&runner, x, spans));
+        runner.sage_attn_enabled = true;
+        GGML_ASSERT(!block.can_batch(&runner, x, spans));
+        runner.sage_attn_enabled = false;
+        auto gap = spans;
+        ++gap.back().start;
+        GGML_ASSERT(!block.can_batch(&runner, x, gap));
+        if (projection == Projection::SeparateW4) block.packed_video = false;
+    }
     auto video = spans.back(), audio = spans[spans.size() - 2];
     size_t first = spans.size() - 1;
     if (av != Audiovisual::Off) {
@@ -139,7 +172,7 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
     auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, runner.graph));
     std::vector<double> times;
-    const bool timed_video_gpu = av != Audiovisual::Off && sd_backend_is(backend, "CUDA");
+    const bool timed_video_gpu = projection == Projection::Default && av != Audiovisual::Off && sd_backend_is(backend, "CUDA");
     for (int i = 0; i < (timed_video_gpu ? 64 : 12); ++i) {
         auto begin = Clock::now();
         GGML_ASSERT(ggml_backend_graph_compute(backend, runner.graph) == GGML_STATUS_SUCCESS);
@@ -161,11 +194,31 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
 
 int main(int argc, char** argv) {
     std::string mode = argc == 2 ? argv[1] : "";
-    if (argc > 2 || (!mode.empty() && mode != "--require-exact" && mode != "--baseline" && mode != "--target" && mode != "--video-outputs")) {
+    if (argc > 2 || (!mode.empty() && mode != "--require-exact" && mode != "--baseline" && mode != "--target" &&
+                     mode != "--video-outputs" && mode != "--batch-w4a8")) {
         return 2;
     }
     auto backend = ggml_backend_cuda_init(0);
     GGML_ASSERT(backend);
+    if (mode == "--batch-w4a8") {
+        sd_ggml_register_extensions(backend);
+        for (int refs : {0, 2}) {
+            for (auto av : {Audiovisual::AllSpans, Audiovisual::OutputSpans}) {
+                for (int tokens : {65, 2049}) {
+                    auto measure = [&](Projection mode) {
+                        return run(backend, refs, false, true, false, false, tokens, false, av, false, mode);
+                    };
+                    const auto a = measure(Projection::SeparateW4);
+                    const auto b = measure(Projection::BatchedW4);
+                    GGML_ASSERT(!a.output.empty() && a.output == b.output);
+                    GGML_ASSERT(!std::memcmp(a.output.data(), b.output.data(), a.output.size() * sizeof(float)));
+                    std::printf("W4A8 refs=%d suffix=%d tokens=%d bit-identical\n", refs, av == Audiovisual::OutputSpans, tokens);
+                }
+            }
+        }
+        ggml_backend_free(backend);
+        return 0;
+    }
     GGML_ASSERT(MiniMaxH3::target_queries_enabled(backend, nullptr));
     GGML_ASSERT(MiniMaxH3::target_queries_enabled(backend, ""));
     GGML_ASSERT(MiniMaxH3::target_queries_enabled(backend, "1"));
