@@ -381,8 +381,17 @@ func readArrayString(f *File, n uint64) (any, error) {
 	}
 	keep := f.maxArraySize < 0 || size <= f.maxArraySize
 	var values []string
+	var packed strings.Builder
 	if keep {
-		values = make([]string, 0, min(size, 4096))
+		capacity := min(size, 4096)
+		// A string needs at least its length prefix. Avoid repeatedly
+		// growing a vocabulary, but cap upfront storage even on large files.
+		if size > capacity && f.file != nil {
+			if info, err := f.file.Stat(); err == nil && int64(size)*8 <= info.Size()-f.reader.offset {
+				capacity = min(size, 256<<10)
+			}
+		}
+		values = make([]string, 0, capacity)
 	}
 
 	for left := size; left > 0; {
@@ -406,7 +415,21 @@ func readArrayString(f *File, n uint64) (any, error) {
 				valueEnd--
 			}
 			if keep {
-				values = append(values, string(buf[start:valueEnd]))
+				// Keep short vocabulary entries in bounded, immutable chunks.
+				// No returned string can reference the reusable reader buffer.
+				const chunk = 16 << 10
+				token := buf[start:valueEnd]
+				if size > 4096 && len(token) > 0 && len(token) <= chunk {
+					if packed.Cap()-packed.Len() < len(token) {
+						packed.Reset()
+						packed.Grow(chunk)
+					}
+					at := packed.Len()
+					packed.Write(token)
+					values = append(values, packed.String()[at:])
+				} else {
+					values = append(values, string(token))
+				}
 			}
 			used = end
 			left--

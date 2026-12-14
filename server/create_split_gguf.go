@@ -192,8 +192,7 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 
 	parts := make([]manifest.Layer, count)
 	seen := make([]bool, count)
-	architecture := layers[0].GGUF.Architecture()
-	fileType := layers[0].GGUF.FileType()
+	var layout gguf.SplitLayout
 	mediaType := layers[0].MediaType
 	if mediaType != "application/vnd.ollama.image.model" && mediaType != manifest.MediaTypeImageDraft {
 		return nil, fmt.Errorf("split GGUF %q has unsupported media type %q", layers[0].From, mediaType)
@@ -219,19 +218,8 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 		if !ok || indexValue >= uint64(count) {
 			return nil, fmt.Errorf("split GGUF %q has invalid shard index", layer.From)
 		}
-		layerArchitecture := layer.GGUF.Architecture()
-		if architecture == "unknown" {
-			architecture = layerArchitecture
-		}
-		if architecture != "unknown" && layerArchitecture != "unknown" && layerArchitecture != architecture {
-			return nil, fmt.Errorf("split GGUF %q architecture does not match %q", layer.From, layers[0].From)
-		}
-		layerFileType := layer.GGUF.FileType()
-		if fileType == gguf.FileTypeUnknown {
-			fileType = layerFileType
-		}
-		if fileType != gguf.FileTypeUnknown && layerFileType != gguf.FileTypeUnknown && layerFileType != fileType {
-			return nil, fmt.Errorf("split GGUF %q file type does not match %q", layer.From, layers[0].From)
+		if err := layout.Check(layer.GGUF); err != nil {
+			return nil, fmt.Errorf("split GGUF %q: %w", layer.From, err)
 		}
 
 		index := uint16(indexValue)

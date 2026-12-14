@@ -681,6 +681,21 @@ func TestCreateModelRejectsConflictingSplitGGUFAfterUnknown(t *testing.T) {
 	}
 }
 
+func TestCreateModelRejectsConflictingExpertCounts(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	files := make(map[string]string)
+	for i, count := range []uint32{256, 128} {
+		files[fmt.Sprintf("model-%05d-of-00002.gguf", i+1)] = createSplitGGUFShardWithKV(t, gguftest.KV{
+			"general.architecture": "qwen4exp", "split.no": uint16(i), "split.count": uint16(2),
+			"split.tensors.count": int32(2), "qwen4exp.expert_count": count,
+		}, fmt.Sprintf("blk.%d.weight", i))
+	}
+	_, err := convertModelFromFiles(t.Context(), files, func(api.ProgressResponse) {})
+	if err == nil || !strings.Contains(err.Error(), "expert_count") {
+		t.Fatalf("conflicting expert banks accepted: %v", err)
+	}
+}
+
 func TestCreateModelRejectsMalformedSplitGGUFTotal(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	files := map[string]string{

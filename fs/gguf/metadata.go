@@ -66,6 +66,11 @@ func ReadMetadataFromFile(file *os.File, maxArraySize int) (*Metadata, error) {
 	}
 	m := &Metadata{values: make(map[string]Value)}
 	for _, kv := range f.KeyValues() {
+		// Match the native reader. Silently taking the last value would
+		// disagree with lazy lookups, which return the first declaration.
+		if _, exists := m.values[kv.Key]; exists {
+			return nil, fmt.Errorf("%w duplicate GGUF metadata key %q", ErrUnsupported, kv.Key)
+		}
 		m.values[kv.Key] = kv.Value
 		if _, ok := kv.Value.value.(skippedArray); ok {
 			m.omitted = append(m.omitted, kv.Key)

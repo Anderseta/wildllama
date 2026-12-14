@@ -13,6 +13,52 @@ import (
 	"testing"
 )
 
+func TestLargeStringTableAcrossBufferRefills(t *testing.T) {
+	for _, version := range []uint32{1, 3} {
+		for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+			var b bytes.Buffer
+			want := make([]string, 8193)
+			for i := range want {
+				switch {
+				case i%2048 == 0:
+					want[i] = strings.Repeat("z", 32775)
+				case i%53 != 0:
+					want[i] = fmt.Sprintf("token_%d_á\x00b", i)
+				}
+				writeEncodedString(t, &b, order, version, want[i])
+			}
+			f := testFile(b.Bytes())
+			f.Version, f.byteOrder, f.maxArraySize = version, order, -1
+			got, err := readArrayString(f, uint64(len(want)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(b.Bytes())
+			clear(f.bts)
+			if !slices.Equal(got.([]string), want) || f.reader.offset != int64(b.Len()) {
+				t.Fatalf("version %d, %v: vocabulary or reader position changed", version, order)
+			}
+		}
+	}
+}
+
+func TestRejectDuplicateGGUFMetadata(t *testing.T) {
+	var data bytes.Buffer
+	data.WriteString("GGUF")
+	writeInternalRaw(t, &data, uint32(3))
+	writeInternalRaw(t, &data, uint64(0))
+	writeInternalRaw(t, &data, uint64(2))
+	for _, n := range []uint32{256, 128} {
+		writeInternalString(t, &data, "qwen4exp.expert_count")
+		writeInternalRaw(t, &data, typeUint32)
+		writeInternalRaw(t, &data, n)
+	}
+	_, err := ReadFileMetadata(writeTempFile(t, data.Bytes()), 0)
+	if !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "qwen4exp.expert_count") {
+		t.Fatalf("duplicate metadata accepted: %v", err)
+	}
+}
+
 func TestLazySectionResumesAfterPartialIteration(t *testing.T) {
 	var reads, finished int
 	section := lazy[int]{

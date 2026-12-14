@@ -28,6 +28,63 @@ func BenchmarkReadExpertMetadata(b *testing.B) {
 	}
 }
 
+func BenchmarkVerboseSplitGGUF(b *testing.B) {
+	// Some splitters repeat the tokenizer. Only the first copy is returned.
+	tokens := make([]string, 128<<10)
+	for i := range tokens {
+		tokens[i] = fmt.Sprintf("token%d", i)
+	}
+	part := func(index uint16) string {
+		return writeMetadataFixture(b, gguftest.KV{
+			"general.architecture": "qwen4exp", "split.no": index, "split.count": uint16(2),
+			"split.tensors.count": int32(0), "tokenizer.ggml.tokens": tokens,
+		}, nil)
+	}
+	first, second := part(0), part(1)
+	b.ReportAllocs()
+	for b.Loop() {
+		m, err := gguf.ReadModel(first, -1, second)
+		if err != nil || len(m.KV().KeyValue("tokenizer.ggml.tokens").Any().([]string)) != len(tokens) {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestSplitModelRejectsConflictingLayout(t *testing.T) {
+	for _, key := range []string{"expert_count", "expert_used_count", "block_count", "embedding_length"} {
+		t.Run(key, func(t *testing.T) {
+			part := func(index uint16, value uint32) string {
+				kv := gguftest.KV{"general.architecture": "qwen4exp", "split.no": index, "split.count": uint16(3), "split.tensors.count": int32(0)}
+				if value != 0 {
+					kv["qwen4exp."+key] = value
+				}
+				return writeMetadataFixture(t, kv, nil)
+			}
+			a, b := part(0, 0), part(1, 128)
+			if _, err := gguf.ReadModel(a, 0, b, part(2, 256)); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), key) {
+				t.Fatalf("accepted inconsistent layout: %v", err)
+			}
+			if _, err := gguf.ReadModel(a, 0, b, part(2, 128)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSplitSecondaryVocabulary(t *testing.T) {
+	part := func(index uint16, token string) string {
+		return writeMetadataFixture(t, gguftest.KV{"general.architecture": "qwen4exp", "split.no": index,
+			"split.count": uint16(2), "split.tensors.count": int32(0), "tokenizer.ggml.tokens": []string{token, "two"}}, nil)
+	}
+	m, err := gguf.ReadModel(part(0, "original"), -1, part(1, "secondary"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.KV().KeyValue("tokenizer.ggml.tokens").Strings(); !slices.Equal(got, []string{"original", "two"}) {
+		t.Fatalf("wrong tokens: %q", got)
+	}
+}
+
 func TestReadModelAggregatesFiles(t *testing.T) {
 	primary := writeMetadataFixture(t, gguftest.KV{
 		"general.architecture": "llama",

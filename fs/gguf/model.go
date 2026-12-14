@@ -17,6 +17,49 @@ type Model struct {
 	tensors  Tensors
 }
 
+// SplitLayout checks global model properties repeated by GGUF splitters.
+// Parts with no architecture or only split metadata are valid. Remember each
+// value independently, even when it first appears after the primary file.
+type SplitLayout struct {
+	architecture string
+	fileType     FileType
+	hasType      bool
+	fields       [len(splitFields)]struct {
+		value uint64
+		set   bool
+	}
+}
+
+var splitFields = [...]string{"block_count", "embedding_length", "expert_count", "expert_used_count"}
+
+func (s *SplitLayout) Check(m *Metadata) error {
+	if arch := m.Architecture(); arch != "unknown" && arch != "" {
+		if s.architecture != "" && arch != s.architecture {
+			return fmt.Errorf("architecture %q does not match %q", arch, s.architecture)
+		}
+		s.architecture = arch
+	}
+	if ft := m.FileType(); ft != FileTypeUnknown {
+		if s.hasType && ft != s.fileType {
+			return fmt.Errorf("file type %s does not match %s", ft, s.fileType)
+		}
+		s.fileType, s.hasType = ft, true
+	}
+	for i, key := range splitFields {
+		// Per-layer vectors are not interchangeable with scalar defaults.
+		value, ok := m.UintOK(key)
+		if !ok {
+			continue
+		}
+		f := &s.fields[i]
+		if f.set && f.value != value {
+			return fmt.Errorf("%s %d does not match %d", key, value, f.value)
+		}
+		f.value, f.set = value, true
+	}
+	return nil
+}
+
 // ReadModel reads a GGUF model and any additional shard files. The first file
 // supplies the model key-values; tensor metadata and derived counts are
 // aggregated across all files.
@@ -32,13 +75,18 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 	var tensors []TensorInfo
 	var fileSize, parameterCount, tensorBytes uint64
 	var tensorNames map[string]struct{}
-	var architecture string
-	var fileType FileType
+	var layout SplitLayout
 	var expectedTensors uint64
 	var split, hasTensorCount bool
 
 	for i, path := range paths {
-		metadata, err := ReadFileMetadata(path, maxArraySize)
+		limit := maxArraySize
+		if i > 0 {
+			// Only the primary supplies KV arrays. Still parse every record,
+			// scalar layout field and tensor descriptor in the other parts.
+			limit = 1
+		}
+		metadata, err := ReadFileMetadata(path, limit)
 		if err != nil {
 			return nil, fmt.Errorf("read GGUF metadata %q: %w", path, err)
 		}
@@ -77,25 +125,15 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 			return nil, fmt.Errorf("%w GGUF tensor sizes overflow", ErrUnsupported)
 		}
 		tensorBytes += metadata.tensorBytes
+		if len(paths) > 1 {
+			if err := layout.Check(metadata); err != nil {
+				return nil, fmt.Errorf("%w GGUF shard %q: %w", ErrUnsupported, path, err)
+			}
+		}
 		if i == 0 {
 			tensorNames = make(map[string]struct{}, metadata.NumTensors())
 			kv = metadata
 			tensors = metadata.tensors
-			architecture = metadata.Architecture()
-			fileType = metadata.FileType()
-		} else {
-			if architecture == "unknown" {
-				architecture = metadata.Architecture()
-			}
-			if fileType == FileTypeUnknown {
-				fileType = metadata.FileType()
-			}
-			if arch := metadata.Architecture(); architecture != "unknown" && arch != "unknown" && arch != architecture {
-				return nil, fmt.Errorf("%w GGUF shard %q architecture %q does not match %q", ErrUnsupported, path, arch, architecture)
-			}
-			if shardFileType := metadata.FileType(); fileType != FileTypeUnknown && shardFileType != FileTypeUnknown && shardFileType != fileType {
-				return nil, fmt.Errorf("%w GGUF shard %q file type %s does not match %s", ErrUnsupported, path, shardFileType, fileType)
-			}
 		}
 
 		if metadata.parameterCount > math.MaxUint64-parameterCount {

@@ -1,0 +1,186 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 324177a..36d6922 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -396,7 +396,12 @@ struct llama_model_ram_cache::impl {
+     size_t upload_buffer_bytes = 0;
+     std::vector<std::unique_ptr<reader>> readers;
+     std::vector<std::unique_ptr<region>> regions;
+-    std::map<uintptr_t, region *> addresses;
++    // Regions are bound once and queried for every node and source. Keep
++    // the keys contiguous, including gaps between virtual reservations.
++    std::vector<std::pair<uintptr_t, region *>> addresses;
++    static bool address_before(uintptr_t ptr, const std::pair<uintptr_t, region *> & entry) {
++        return ptr < entry.first;
++    }
+     std::list<page *> probation, protected_pages;
+     llama_model_ram_queue_nodes<page *> queue_nodes;
+     llama_model_ram_frequency frequency;
+@@ -525,6 +530,7 @@ struct llama_model_ram_cache::impl {
+     bool reuse_routes = false;
+     const ggml_tensor * route_indices = nullptr;
+     std::vector<uint8_t> route_snapshot;
++    std::vector<int32_t> route_first_touches;
+ 
+     int64_t clock() const { return diagnostics || trace_wait ? ggml_time_us() : 0; }
+     void elapsed(int64_t start, int64_t & total) {
+@@ -605,8 +611,10 @@ struct llama_model_ram_cache::impl {
+     region * find(const ggml_tensor * t) const {
+         if (!t || !t->data) { return nullptr; }
+         uintptr_t ptr = (uintptr_t) t->data;
+-        auto it = addresses.upper_bound(ptr);
+-        if (it == addresses.begin()) { return nullptr; }
++        if (addresses.empty() || ptr < addresses.front().first) { return nullptr; }
++        const auto & last = addresses.back();
++        if (ptr >= last.first) { return ptr - last.first < last.second->size ? last.second : nullptr; }
++        auto it = std::upper_bound(addresses.begin(), addresses.end(), ptr, address_before);
+         region * r = (--it)->second;
+         return ptr - (uintptr_t) r->data < r->size ? r : nullptr;
+     }
+@@ -1049,10 +1057,14 @@ struct llama_model_ram_cache::impl {
+             }
+         }
+         if (!missing) { return; }
+-        std::sort(needed.begin(), needed.end(), [](page * a, page * b) {
++        const auto file_order = [](const page * a, const page * b) {
+             if (a->owner->file != b->owner->file) { return a->owner->file < b->owner->file; }
+             return a->owner->offset + a->index*page_size < b->owner->offset + b->index*page_size;
+-        });
++        };
++        // Contiguous tensors and sorted expert runs already arrive in file order.
++        if (!std::is_sorted(needed.begin(), needed.end(), file_order)) {
++            std::sort(needed.begin(), needed.end(), file_order);
++        }
+         struct load_job {
+             std::list<page *> ready;
+             uint8_t * dst = nullptr;
+@@ -1690,9 +1702,12 @@ void llama_model_ram_cache::bind(ggml_tensor * t, uint16_t file, size_t offset)
+     auto * bound = r.get();
+     p.regions.push_back(std::move(r));
+     try {
+-        if (!p.addresses.emplace((uintptr_t) bound->data, bound).second) {
++        const auto address = (uintptr_t) bound->data;
++        auto it = std::upper_bound(p.addresses.begin(), p.addresses.end(), address, impl::address_before);
++        if (it != p.addresses.begin() && (it - 1)->first == address) {
+             throw std::runtime_error("MoE RAM cache: duplicate reservation address");
+         }
++        p.addresses.emplace(it, address, bound);
+     } catch (...) {
+         p.regions.pop_back();
+         throw;
+@@ -1768,12 +1783,36 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                         llama_moe_wait_sample::scope wait(p.wait_sample, phase, data.size());
+                         ggml_backend_tensor_get(ids, data.data(), 0, data.size());
+                     }
+-                    if (reuse) { p.route_indices = ids; }
++                    if (reuse) {
++                        p.route_indices = ids;
++                        p.route_first_touches.clear();
++                    }
+                 } else if (p.wait_sample) {
+                     ++p.wait_sample->route_reuses;
+                 }
+                 const size_t expert_bytes = node->op == GGML_OP_MUL_MAT_ID ? ggml_nbytes(t) : 0;
+                 const size_t row_bytes = node->op == GGML_OP_MUL_MAT_ID ? 0 : ggml_row_size(t->type, t->ne[0]);
++                // Only the set of host pages is shared. The actual graph still
++                // consumes the original, ordered per-token routing tensor.
++                const int64_t bank = expert_bias ? t->ne[1] : t->ne[2];
++                if (reuse && (expert_bias || node->op == GGML_OP_MUL_MAT_ID) &&
++                    ids->ne[2] == 1 && bank > 0 && bank <= int64_t(llama_moe_route_plan::compact_limit) &&
++                    ggml_nelements(ids) >= 64) {
++                    auto & order = p.route_first_touches;
++                    if (order.empty()) {
++                        llama_moe_route_plan::first_touches(data.data(), ids->ne[0], ids->ne[1],
++                            ids->nb[0], ids->nb[1], bank, order);
++                    }
++                    const size_t stride = t->nb[expert_bias ? 1 : 2];
++                    for (int32_t id : order) {
++                        // A second projection may have a different extent or stride.
++                        if (id >= bank) { throw std::runtime_error("MoE RAM cache: invalid shared expert index"); }
++                        const size_t offset = id * stride;
++                        p.range(needed, *region, t, offset, expert_bias ? row_bytes :
++                            llama_moe_route_plan::span(expert_bytes, stride, offset, 1, false));
++                    }
++                    continue;
++                }
+                 for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
+                     for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+                         for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+diff --git a/src/llama-moe-route-plan.h b/src/llama-moe-route-plan.h
+index 7859083..6f9cee8 100644
+--- a/src/llama-moe-route-plan.h
++++ b/src/llama-moe-route-plan.h
+@@ -12,13 +12,38 @@ namespace llama_moe_route_plan {
+ 
+ struct error : std::runtime_error { using std::runtime_error::runtime_error; };
+ 
++constexpr size_t compact_limit = 1024;
++
++// Managed host pages use first-touch order for admission. Repeated tokens
++// need the same plane, but every ID (including the final one) must be valid.
++inline void first_touches(const uint8_t * data, size_t k, size_t tokens, size_t step, size_t pitch,
++                          int64_t experts, std::vector<int32_t> & out) {
++    if (experts <= 0 || experts > int64_t(compact_limit)) { throw error("MoE: unsupported compact bank"); }
++    std::array<uint64_t, compact_limit / 64> seen{};
++    out.clear();
++    out.reserve(std::min(k * tokens, size_t(experts)));
++    for (size_t t = 0; t < tokens; ++t) {
++        for (size_t i = 0; i < k; ++i) {
++            int32_t id;
++            std::memcpy(&id, data + t*pitch + i*step, sizeof(id));
++            if (id < 0 || id >= experts) { throw error("MoE: invalid expert index"); }
++            const uint64_t mask = uint64_t(1) << (id & 63);
++            auto & word = seen[id >> 6];
++            if (!(word & mask)) {
++                word |= mask;
++                out.push_back(id);
++            }
++        }
++    }
++}
++
+ // Only the transport needs the sorted union. Never reorder the router
+ // tensor, its probabilities, or the original expert reduction.
+ inline void select(const uint8_t * data, size_t k, size_t tokens, size_t step, size_t pitch,
+                    int64_t experts, std::vector<int32_t> & out) {
+     out.clear();
+     if (experts <= 0) { throw error("MoE: empty expert bank"); }
+-    constexpr size_t capacity = 1024;
++    constexpr size_t capacity = compact_limit;
+     const size_t count = k * tokens;
+     const bool dense = count >= 64 && size_t(experts) <= capacity;
+     std::array<uint8_t, capacity> used;
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+index 10cdfca..e465f08 100644
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -163,6 +163,16 @@ void route_plans() {
+                     std::memcpy(bytes.data() + (i/8)*pitch + (i%8)*step, &id, sizeof(id));
+                     expected.push_back(id);
+                 }
++                if (count <= int(llama_moe_route_plan::compact_limit)) {
++                    std::vector<bool> seen(count);
++                    std::vector<int32_t> order;
++                    for (int32_t id : expected) {
++                        if (!seen.at(id)) { order.push_back(id); }
++                        seen.at(id) = true;
++                    }
++                    llama_moe_route_plan::first_touches(bytes.data(), 8, rows, step, pitch, count, selected);
++                    require(selected == order, "host page admission order changed");
++                }
+                 std::sort(expected.begin(), expected.end());
+                 expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+                 llama_moe_route_plan::select(bytes.data(), 8, rows, step, pitch, count, selected);
+@@ -190,6 +200,12 @@ void route_plans() {
+                     try { llama_moe_route_plan::select(bytes.data(), 8, rows, step, pitch, count, selected); }
+                     catch (const llama_moe_route_plan::error &) { rejected = true; }
+                     require(rejected, "bad final route escaped validation");
++                    if (count <= int(llama_moe_route_plan::compact_limit)) {
++                        rejected = false;
++                        try { llama_moe_route_plan::first_touches(bytes.data(), 8, rows, step, pitch, count, selected); }
++                        catch (const llama_moe_route_plan::error &) { rejected = true; }
++                        require(rejected, "bad final managed route escaped validation");
++                    }
+                 }
+             }
+         }
