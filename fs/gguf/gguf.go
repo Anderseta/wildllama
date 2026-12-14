@@ -398,7 +398,7 @@ func readArrayData[T any](f *File, n uint64) (any, error) {
 		return nil, fmt.Errorf("array byte size overflows")
 	}
 	if f.maxArraySize >= 0 && size > f.maxArraySize {
-		if err := f.reader.discard(size * width); err != nil {
+		if err := f.skipPayload(size * width); err != nil {
 			return nil, err
 		}
 		return skippedArray{size: size}, nil
@@ -443,6 +443,26 @@ func readArrayData[T any](f *File, n uint64) (any, error) {
 	return s, nil
 }
 
+// Omitted score/type arrays may span megabytes. A regular file can skip
+// them without pulling each page from storage. Seek is allowed past EOF,
+// so prove the whole range exists first, and keep the original read/EOF
+// behavior for short inputs. The OS file cursor includes bufio read-ahead.
+func (f *File) skipPayload(n int) error {
+	r := f.reader
+	if f.file != nil && n-r.Buffered() >= 2*r.Size() {
+		if info, err := f.file.Stat(); err == nil && info.Mode().IsRegular() && int64(n) <= info.Size()-r.offset {
+			end := r.offset + int64(n)
+			if _, err := f.file.Seek(end, io.SeekStart); err != nil {
+				return err
+			}
+			r.Reset(f.file)
+			r.offset = end
+			return nil
+		}
+	}
+	return r.discard(n)
+}
+
 func readArrayString(f *File, n uint64) (any, error) {
 	size, err := checkedLength(n, "array size", MaxArraySize)
 	if err != nil {
@@ -463,6 +483,7 @@ func readArrayString(f *File, n uint64) (any, error) {
 		values = make([]string, 0, capacity)
 	}
 
+	little := f.byteOrder == binary.LittleEndian
 	for left := size; left > 0; {
 		// Tokenizer vocabularies contain many short strings. Consume complete
 		// records from the existing buffer together, without reading ahead of
@@ -470,7 +491,10 @@ func readArrayString(f *File, n uint64) (any, error) {
 		buf, _ := f.reader.Peek(f.reader.Buffered())
 		used := 0
 		for left > 0 && len(buf)-used >= 8 {
-			length := f.byteOrder.Uint64(buf[used : used+8])
+			length := binary.LittleEndian.Uint64(buf[used : used+8])
+			if !little {
+				length = binary.BigEndian.Uint64(buf[used : used+8])
+			}
 			start := used + 8
 			if length > MaxStringLength || length > uint64(len(buf)-start) {
 				break
@@ -553,7 +577,7 @@ func skipString(f *File) error {
 		}
 		return nil
 	}
-	return f.reader.discard(n)
+	return f.skipPayload(n)
 }
 
 func checkedLength(n uint64, kind string, max uint64) (int, error) {

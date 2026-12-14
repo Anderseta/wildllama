@@ -75,6 +75,19 @@ func TestModelFromManifestReusesConfigReadForRunnerSelection(t *testing.T) {
 func TestPruneLayersSkipsRecentOrphans(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
+	// A reference just before the next touch is still protected for an hour.
+	edgePath, err := manifest.BlobsPath("sha256:" + strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(edgePath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	edge := time.Now().Add(-layerPruneGracePeriod - manifest.LayerTouchInterval/2)
+	if err := os.Chtimes(edgePath, edge, edge); err != nil {
+		t.Fatal(err)
+	}
+
 	recentDigest := "sha256:0000000000000000000000000000000000000000000000000000000000000001"
 	oldDigest := "sha256:0000000000000000000000000000000000000000000000000000000000000002"
 
@@ -107,6 +120,9 @@ func TestPruneLayersSkipsRecentOrphans(t *testing.T) {
 	}
 	if _, err := os.Stat(recentPath); err != nil {
 		t.Fatalf("recent orphan was pruned: %v", err)
+	}
+	if _, err := os.Stat(edgePath); err != nil {
+		t.Fatalf("coalesced reference was pruned early: %v", err)
 	}
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
 		t.Fatalf("old orphan still exists: %v", err)

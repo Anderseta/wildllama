@@ -15,11 +15,7 @@ func (s *llamaServerRunner) currentGPUBytesLocked(initial uint64) uint64 {
 	if s.output == nil || s.output.kvCommitted == nil {
 		return initial
 	}
-	for key, buffer := range s.output.buffers {
-		if key.kind == "KV" && !key.draft && isGPUBuffer(key.backend) {
-			initial -= min(initial, buffer.bytes)
-		}
-	}
+	initial -= min(initial, s.output.totals.targetGPUKV)
 	return vramAdd(initial, s.output.kvCommitted.GPUBytes)
 }
 
@@ -42,27 +38,12 @@ func (s *llamaServerRunner) hostContextMemoryLocked() (initial, current uint64) 
 	if s.output == nil {
 		return 0, 0
 	}
-	var kv, draftKV, recurrent uint64
-	for key, buffer := range s.output.buffers {
-		if isGPUBuffer(key.backend) {
-			continue
-		}
-		switch key.kind {
-		case "KV":
-			if key.draft {
-				draftKV = vramAdd(draftKV, buffer.bytes)
-			} else {
-				kv = vramAdd(kv, buffer.bytes)
-			}
-		case "RS":
-			recurrent = vramAdd(recurrent, buffer.bytes)
-		}
-	}
-	initial = vramAdd(kv, draftKV, recurrent)
+	totals := &s.output.totals
+	initial = vramAdd(totals.host.KVBytes, totals.host.RecurrentBytes)
 	if committed := s.output.kvCommitted; committed != nil {
-		kv = committed.HostBytes
+		return initial, vramAdd(committed.HostBytes, totals.draftHostKV, totals.host.RecurrentBytes)
 	}
-	return initial, vramAdd(kv, draftKV, recurrent)
+	return initial, initial
 }
 
 // observeKVCommitmentLocked accepts only the framed native target-context

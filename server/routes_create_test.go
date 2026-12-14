@@ -38,7 +38,7 @@ import (
 
 var stream bool = false
 
-func createBinFile(t *testing.T, kv map[string]any, ti []*gguftest.Tensor) (string, string) {
+func createBinFile(t testing.TB, kv map[string]any, ti []*gguftest.Tensor) (string, string) {
 	t.Helper()
 	t.Setenv("OLLAMA_MODELS", cmp.Or(os.Getenv("OLLAMA_MODELS"), t.TempDir()))
 
@@ -76,7 +76,7 @@ func createBinFile(t *testing.T, kv map[string]any, ti []*gguftest.Tensor) (stri
 	return f.Name(), digest
 }
 
-func linkOrCopyTestBlob(t *testing.T, src, dst string) {
+func linkOrCopyTestBlob(t testing.TB, src, dst string) {
 	t.Helper()
 	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
@@ -314,6 +314,25 @@ func readCreatedModelConfig(t *testing.T, name string) model.ConfigV2 {
 	}
 
 	return cfg
+}
+
+func BenchmarkGGUFProfileHeader(b *testing.B) {
+	b.Setenv("OLLAMA_MODELS", b.TempDir())
+	tokens := make([]string, 248320)
+	for i := range tokens {
+		tokens[i] = fmt.Sprintf("tok_%d", i)
+	}
+	_, digest := createBinFile(b, gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(256),
+		"qwen4exp.expert_used_count": uint32(8), "tokenizer.ggml.tokens": tokens,
+	}, []*gguftest.Tensor{{Name: "blk.0.ffn_up_exps.weight", Type: gguf.TensorTypeF32, Shape: []uint64{1, 1, 256}, WriterTo: bytes.NewReader(make([]byte, 1024))}})
+	b.ReportAllocs()
+	for b.Loop() {
+		layers, err := ggufLayersWithMediaType(digest, "profile.gguf", "", func(api.ProgressResponse) {})
+		if err != nil || len(layers) != 1 || layers[0].GGUF.ExpertCount() != 256 || layers[0].parameterCount != 256 {
+			b.Fatal(err)
+		}
+	}
 }
 
 func TestCreateModelPublishesCorrectedLlama3GGUF(t *testing.T) {
@@ -675,6 +694,57 @@ func TestCreateModelDoesNotGroupSplitGGUFsAcrossDirectories(t *testing.T) {
 	}, func(api.ProgressResponse) {})
 	if !errors.Is(err, errInvalidSplitGGUF) {
 		t.Fatalf("convertModelFromFiles() error = %v, want errInvalidSplitGGUF", err)
+	}
+}
+
+func TestSplitGGUFExpertOrderAndReuse(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	part := func(i uint32, used []uint32) *modelLayer {
+		meta := gguftest.KV{
+			"general.architecture": "qwen4exp", "split.count": uint32(2), "split.no": i,
+			"qwen4exp.expert_used_count": used,
+		}
+		if i == 0 {
+			meta["qwen4exp.expert_count"] = uint32(16)
+			meta["qwen4exp.block_count"] = uint32(2)
+		}
+		digest := createSplitGGUFShardWithKV(t, meta, fmt.Sprintf("blk.%d.ffn_up_exps.weight", i))
+		if i != 0 {
+			// The fixture writer requires an architecture. Omit only that key
+			// on the secondary, preserving the original qualified routing key.
+			path, err := manifest.BlobsPath(digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = bytes.Replace(data, []byte("general.architecture"), []byte("general.ignored_arch"), 1)
+			other, err := manifest.NewLayer(bytes.NewReader(data), manifest.MediaTypeImageModel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest = other.Digest
+		}
+		layers, err := ggufLayersWithMediaType(digest, fmt.Sprintf("q-0000%d-of-00002.gguf", i+1), "", func(api.ProgressResponse) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return layers[0]
+	}
+	primary, secondary := part(0, []uint32{4, 8}), part(1, []uint32{4, 8})
+	conflict := part(1, []uint32{8, 4})
+	for _, input := range [][]*modelLayer{{conflict, primary}, {primary, conflict}} {
+		if _, err := groupSplitGGUFLayers(input); err == nil || !strings.Contains(err.Error(), "expert_used_count") {
+			t.Errorf("accepted conflicting routes: %v", err)
+		}
+	}
+	for range 2 {
+		group, err := groupSplitGGUFLayers([]*modelLayer{secondary, primary})
+		if err != nil || group.parameterCount != 2 || group.splitLayers[0].Digest != primary.Digest || primary.parameterCount != 1 || len(primary.splitLayers) != 0 {
+			t.Fatalf("regrouping mutated the source or miscounted parameters: %v, primary=%d", err, primary.parameterCount)
+		}
 	}
 }
 

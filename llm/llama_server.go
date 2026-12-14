@@ -1630,6 +1630,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	// may become an observation of the replacement process.
 	if s.output != nil {
 		s.output.buffers = nil
+		s.output.totals = bufferTotals{}
 		s.output.buffersChanged = false
 		s.output.lastKVBuffer = nil
 		s.output.tail = nil
@@ -3844,6 +3845,7 @@ type memoryParsingWriter struct {
 	inner              io.Writer
 	runner             *llamaServerRunner
 	buffers            map[memoryBufferKey]memoryBuffer
+	totals             bufferTotals
 	buffersChanged     bool
 	tail               []byte
 	discardingLine     bool
@@ -4182,6 +4184,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 			buffer := w.buffers[*w.lastKVBuffer]
 			buffer.capacityBytes, buffer.growing = uint64(mib*1024*1024), true
 			w.buffers[*w.lastKVBuffer] = buffer
+			w.buffersChanged = true
 		}
 	}
 	if match := boundedExpertCacheRegex.FindSubmatch(b); !w.draftLoading && match != nil {
@@ -4201,6 +4204,8 @@ func managedWeightKey(draft bool) memoryBufferKey {
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	var total, gpu, modelFileBacked, cpuMappedModel, auxiliaryHost uint64
 	hostExperts := w.boundedExpertCache > 0
+	w.totals = bufferTotals{streaming: hostExperts}
+	w.totals.gpu.WeightsBytes = w.boundedExpertCache
 	byDevice := w.runner.vramByDevice
 	if byDevice == nil {
 		byDevice = make(map[string]uint64)
@@ -4209,18 +4214,19 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	}
 
 	for key, buffer := range w.buffers {
+		onGPU := isGPUBuffer(key.backend)
+		w.totals.add(key, buffer, onGPU)
 		if w.draftWeightLimit > 0 && key == managedWeightKey(true) {
 			// MemorySize caps target weights separately. Keep the original
 			// mapped span in w.buffers for runtime diagnostics.
 			buffer.bytes = min(buffer.bytes, w.draftWeightLimit)
 		}
-		total += buffer.bytes
-		onGPU := isGPUBuffer(key.backend)
+		total = vramAdd(total, buffer.bytes)
 		if key.draft || strings.HasPrefix(key.component, "mmproj:") {
 			// A separate file cannot overlap the target's mapped span or
 			// consume its locked weight budget.
 			if !onGPU && key.kind != "KV" && key.kind != "RS" {
-				auxiliaryHost += buffer.bytes
+				auxiliaryHost = vramAdd(auxiliaryHost, buffer.bytes)
 			}
 		} else if key.kind == "experts" {
 			hostExperts = true
@@ -4231,27 +4237,29 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 			// host-pinned CPU copies (e.g. CPU_REPACK) are separate real
 			// allocations that never overlap the file, so keep them out of the base.
 			if onGPU || mmapBacked {
-				modelFileBacked += buffer.bytes
+				modelFileBacked = vramAdd(modelFileBacked, buffer.bytes)
 			}
 			if !onGPU && mmapBacked {
-				cpuMappedModel += buffer.bytes
+				cpuMappedModel = vramAdd(cpuMappedModel, buffer.bytes)
 			}
 		}
 		if onGPU {
-			gpu += buffer.bytes
-			byDevice[deviceName(key.backend)] += buffer.bytes
+			gpu = vramAdd(gpu, buffer.bytes)
+			name := deviceName(key.backend)
+			byDevice[name] = vramAdd(byDevice[name], buffer.bytes)
 		}
 	}
 
-	total += w.boundedExpertCache
-	gpu += w.boundedExpertCache
+	total = vramAdd(total, w.boundedExpertCache)
+	gpu = vramAdd(gpu, w.boundedExpertCache)
 	if len(w.runner.gpus) == 1 {
-		byDevice[w.runner.gpus[0].Name] += w.boundedExpertCache
+		name := w.runner.gpus[0].Name
+		byDevice[name] = vramAdd(byDevice[name], w.boundedExpertCache)
 	} else if len(byDevice) == 1 {
 		// Bounded streaming is single-device. Without a unique device, do
 		// not invent a distribution for this older aggregate log format.
 		for name := range byDevice {
-			byDevice[name] += w.boundedExpertCache
+			byDevice[name] = vramAdd(byDevice[name], w.boundedExpertCache)
 		}
 	}
 

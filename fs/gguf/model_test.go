@@ -119,6 +119,24 @@ func benchmarkExpertLookup(b *testing.B, existsOnly bool) {
 	}
 }
 
+func BenchmarkMoEHeaderScan(b *testing.B) {
+	tokens := make([]string, 248320)
+	for i := range tokens {
+		tokens[i] = fmt.Sprintf("tok_%d", i)
+	}
+	path := writeMetadataFixture(b, gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(256),
+		"tokenizer.ggml.tokens": tokens, "tokenizer.ggml.token_type": make([]int32, len(tokens)),
+	}, nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		md, err := gguf.ReadFileMetadata(path, 1)
+		if err != nil || md.ExpertCount() != 256 {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkReadExpertMetadata(b *testing.B) {
 	var tensors []*gguftest.Tensor
 	for i := range 1024 {
@@ -152,6 +170,27 @@ func BenchmarkVerboseSplitGGUF(b *testing.B) {
 		m, err := gguf.ReadModel(first, -1, second)
 		if err != nil || len(m.KV().KeyValue("tokenizer.ggml.tokens").Any().([]string)) != len(tokens) {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestStandaloneExpertRouting(t *testing.T) {
+	for _, tc := range []struct {
+		used  any
+		valid bool
+	}{
+		{uint32(8), true}, {[]int16{0, 4, 8}, true}, {uint16(9), false},
+		{int32(-1), false}, {[]uint32{4, 4}, false}, {[]uint32{0, 8, 9}, false}, {[]int32{0, -1, 1}, false},
+	} {
+		p := writeMetadataFixture(t, gguftest.KV{
+			"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(8),
+			"qwen4exp.block_count": uint32(3), "qwen4exp.expert_used_count": tc.used,
+		}, nil)
+		for _, limit := range []int{1, 0, -1} {
+			_, err := gguf.ReadModel(p, limit)
+			if (tc.valid && err != nil) || (!tc.valid && (!errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "expert_used_count"))) {
+				t.Fatalf("routing %v limit %d: %v", tc.used, limit, err)
+			}
 		}
 	}
 }

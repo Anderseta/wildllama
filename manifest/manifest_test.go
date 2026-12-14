@@ -17,6 +17,41 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+func TestGGUFWeightReferenceTouchInterval(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	layer, err := NewLayer(strings.NewReader("fixture"), MediaTypeImageModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := BlobsPath(layer.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{MediaTypeImageModel, MediaTypeImageDraft, MediaTypeImageProjector, MediaTypeImageTemplate} {
+		for _, age := range []time.Duration{LayerTouchInterval / 2, 2 * LayerTouchInterval} {
+			when := time.Now().Add(-age)
+			if err := os.Chtimes(path, when, when); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewLayerFromLayer(layer.Digest, kind, "profile"); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantTouch := age >= LayerTouchInterval || kind == MediaTypeImageTemplate
+			if after.ModTime().After(before.ModTime()) != wantTouch {
+				t.Fatalf("kind %s age %v: unexpected refresh", kind, age)
+			}
+		}
+	}
+}
+
 func createManifestAtRoot(t *testing.T, path, root, name string) {
 	t.Helper()
 

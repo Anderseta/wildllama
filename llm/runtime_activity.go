@@ -179,10 +179,10 @@ func (w *StatusWriter) observeActivity(b []byte) {
 		}
 		if !w.activityDiscardingLine && len(w.activityTail)+i <= maxLine {
 			if len(w.activityTail) == 0 {
-				w.observeActivityLine(b[:i], time.Now().UnixMilli())
+				w.observeActivityLine(b[:i])
 			} else {
 				w.activityTail = append(w.activityTail, b[:i]...)
-				w.observeActivityLine(w.activityTail, time.Now().UnixMilli())
+				w.observeActivityLine(w.activityTail)
 			}
 		} else {
 			w.kvReserveDiagnostic = ""
@@ -194,7 +194,7 @@ func (w *StatusWriter) observeActivity(b []byte) {
 	}
 }
 
-func (w *StatusWriter) observeActivityLine(line []byte, now int64) {
+func (w *StatusWriter) observeActivityLine(line []byte) {
 	// This path already assembles full lines across pipe writes. Do not lose
 	// an allocation-denied diagnostic split between stdout/stderr chunks.
 	previousReserve, previousDenial := w.kvReserveDiagnostic, w.lastCUDAReservation
@@ -203,6 +203,7 @@ func (w *StatusWriter) observeActivityLine(line []byte, now int64) {
 	if plainMappedWeightLine(line) {
 		return
 	}
+	now := time.Now().UnixMilli()
 	if bytes.HasPrefix(line, []byte("KV growth: keeping ")) {
 		w.kvReserveDiagnostic = string(bytes.TrimSpace(line))
 	} else if bytes.HasPrefix(line, []byte("host spill denied")) {

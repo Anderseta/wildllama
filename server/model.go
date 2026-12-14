@@ -11,6 +11,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/template"
 	"github.com/ollama/ollama/types/model"
@@ -97,7 +98,7 @@ func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressRe
 				return nil, config, err
 			}
 
-			metadata, err := gguf.ReadFileMetadata(blobpath, 1)
+			metadata, err := llm.LoadImportHeader(blobpath)
 			if err != nil {
 				return nil, config, err
 			}

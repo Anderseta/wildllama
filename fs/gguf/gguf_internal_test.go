@@ -362,6 +362,38 @@ func TestReadStringRejectsOversizedLength(t *testing.T) {
 	}
 }
 
+func TestGGUFSkipPayloadReadAheadAndTruncation(t *testing.T) {
+	const count = 65537
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		data := make([]byte, 3+count*4+4)
+		order.PutUint32(data[3+count*4:], 0x12345678)
+		for _, n := range []int{len(data), len(data) - 5} {
+			file, err := os.Open(writeTempFile(t, data[:n]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { file.Close() })
+			f := &File{file: file, reader: newBufferedReader(file, 32<<10), byteOrder: order, maxArraySize: 1}
+			if err := f.reader.discard(3); err != nil {
+				t.Fatal(err)
+			}
+			v, err := readArrayData[float32](f, count)
+			if n < len(data) {
+				if !errors.Is(err, io.EOF) || f.reader.offset != int64(n) {
+					t.Fatalf("short range: %d, %v", f.reader.offset, err)
+				}
+				continue
+			}
+			if err != nil || v.(skippedArray).size != count || f.reader.offset != 3+count*4 {
+				t.Fatalf("skipped range: %d, %v", f.reader.offset, err)
+			}
+			if word, err := f.reader.uint32(order); err != nil || word != 0x12345678 {
+				t.Fatalf("following field: %#x, %v", word, err)
+			}
+		}
+	}
+}
+
 func TestNumericArrayShortReadConsumesAvailableBytes(t *testing.T) {
 	const count = 4100
 	for _, readerSize := range []int{32, 32 << 10} {

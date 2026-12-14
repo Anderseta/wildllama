@@ -87,6 +87,15 @@ func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]stru
 	if err := f.Err(); err != nil {
 		return nil, err
 	}
+	// A single GGUF never passes through shard grouping. Apply the same
+	// routing checks before its expert counts can drive memory planning.
+	// Split files need the primary's architecture and are checked together.
+	if (m.Has("expert_used_count") || m.Has("expert_count")) && m.Uint("split.count") <= 1 {
+		var layout SplitLayout
+		if err := layout.Check(m); err != nil {
+			return nil, fmt.Errorf("%w GGUF expert layout: %w", ErrUnsupported, err)
+		}
+	}
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
@@ -128,10 +137,13 @@ func (f *File) validateTensorTable(fileSize int64, names map[string]struct{}) (u
 		if tensor.Name == "" || strings.IndexByte(tensor.Name, 0) >= 0 {
 			return 0, 0, fmt.Errorf("%w invalid GGUF tensor name", ErrUnsupported)
 		}
-		if _, exists := names[tensor.Name]; exists {
+		// The set stores no payload. One insertion detects a duplicate
+		// without hashing each expert name twice, including across parts.
+		before := len(names)
+		names[tensor.Name] = struct{}{}
+		if len(names) == before {
 			return 0, 0, fmt.Errorf("%w GGUF contains duplicate tensor %q", ErrUnsupported, tensor.Name)
 		}
-		names[tensor.Name] = struct{}{}
 		if tensor.Offset != next {
 			return 0, 0, fmt.Errorf("%w GGUF tensor %q has offset %d, expected %d", ErrUnsupported, tensor.Name, tensor.Offset, next)
 		}

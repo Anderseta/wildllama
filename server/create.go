@@ -30,6 +30,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx/quant"
 	"github.com/ollama/ollama/mlxrunner"
@@ -1121,7 +1122,7 @@ func ggufLayersWithMediaType(digest, sourceName, mediaType string, fn func(resp 
 		return nil, err
 	}
 
-	metadata, err := gguf.ReadFileMetadata(blobPath, 1)
+	metadata, err := llm.LoadImportHeader(blobPath)
 	if err != nil {
 		return nil, err
 	}

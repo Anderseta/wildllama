@@ -197,8 +197,7 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 	}
 
 	parts := make([]manifest.Layer, count)
-	seen := make([]bool, count)
-	var layout gguf.SplitLayout
+	ordered := make([]*modelLayer, count)
 	mediaType := layers[0].MediaType
 	if mediaType != "application/vnd.ollama.image.model" && mediaType != manifest.MediaTypeImageDraft {
 		return nil, fmt.Errorf("split GGUF %q has unsupported media type %q", layers[0].From, mediaType)
@@ -206,7 +205,6 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 	var expectedTensors uint64
 	var hasExpectedTensors bool
 	var actualTensors, parameterCount uint64
-	var primary *modelLayer
 	tensorNames := make(map[string]struct{})
 
 	for _, layer := range layers {
@@ -224,10 +222,6 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 		if !ok || indexValue >= uint64(count) {
 			return nil, fmt.Errorf("split GGUF %q has invalid shard index", layer.From)
 		}
-		if err := layout.Check(layer.GGUF); err != nil {
-			return nil, fmt.Errorf("split GGUF %q: %w", layer.From, err)
-		}
-
 		index := uint16(indexValue)
 		if layer.splitFile != "" {
 			_, filenameIndex, filenameCount, ok := splitGGUFName(layer.splitFile)
@@ -241,13 +235,10 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 				return nil, fmt.Errorf("split GGUF %q filename index %d does not match metadata index %d", layer.splitFile, filenameIndex, index)
 			}
 		}
-		if seen[index] {
+		if ordered[index] != nil {
 			return nil, fmt.Errorf("split GGUF %q duplicate shard index %d", layer.From, index)
 		}
-		seen[index] = true
-		if index == 0 {
-			primary = layer
-		}
+		ordered[index] = layer
 		if layer.GGUF.Has("split.tensors.count") {
 			layerTensorCount, ok := layer.GGUF.UintOK("split.tensors.count")
 			if !ok {
@@ -266,10 +257,11 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 		}
 		actualTensors += numTensors
 		for name := range layer.GGUF.TensorTypes() {
-			if _, ok := tensorNames[name]; ok {
+			before := len(tensorNames)
+			tensorNames[name] = struct{}{}
+			if len(tensorNames) == before {
 				return nil, fmt.Errorf("split GGUF %q contains duplicate tensor %q", layer.From, name)
 			}
-			tensorNames[name] = struct{}{}
 		}
 		if layer.parameterCount > ^uint64(0)-parameterCount {
 			return nil, fmt.Errorf("split GGUF %q parameter count overflows", layer.From)
@@ -278,13 +270,20 @@ func groupSplitGGUFLayers(layers []*modelLayer) (*modelLayer, error) {
 		parts[index] = layer.Layer
 	}
 
-	if primary == nil {
-		return nil, fmt.Errorf("split GGUF %q is missing first shard", layers[0].From)
+	// All indices are unique and in range. Inspect the primary first so its
+	// architecture is available for shards containing only qualified fields.
+	var layout gguf.SplitLayout
+	for _, layer := range ordered {
+		if err := layout.Check(layer.GGUF); err != nil {
+			return nil, fmt.Errorf("split GGUF %q: %w", layer.From, err)
+		}
 	}
+	// The collector may be read again. Leave each physical layer intact.
+	primary := *ordered[0]
 	if hasExpectedTensors && expectedTensors != actualTensors {
 		return nil, fmt.Errorf("split GGUF %q has %d tensors, expected %d", primary.From, actualTensors, expectedTensors)
 	}
 	primary.parameterCount = parameterCount
 	primary.splitLayers = parts
-	return primary, nil
+	return &primary, nil
 }

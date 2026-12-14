@@ -8,6 +8,41 @@ type RuntimeMemoryReporter interface {
 	RuntimeMemory() api.RuntimeMemory
 }
 
+// Rebuild this summary only when native buffers change. Reading the live
+// target KV commitment must never overwrite the startup or draft banks.
+type bufferTotals struct {
+	gpu, host                            api.RuntimeMemoryBuffers
+	targetGPUKV, draftHostKV, kvCapacity uint64
+	growing, streaming                   bool
+}
+
+func (t *bufferTotals) add(key memoryBufferKey, value memoryBuffer, gpu bool) {
+	b := &t.host
+	if gpu {
+		b = &t.gpu
+	}
+	switch key.kind {
+	case "model", "experts":
+		b.WeightsBytes = vramAdd(b.WeightsBytes, value.bytes)
+		t.streaming = t.streaming || key.kind == "experts"
+	case "KV":
+		b.KVBytes = vramAdd(b.KVBytes, value.bytes)
+		if gpu && !key.draft {
+			t.targetGPUKV = vramAdd(t.targetGPUKV, value.bytes)
+		} else if !gpu && key.draft {
+			t.draftHostKV = vramAdd(t.draftHostKV, value.bytes)
+		}
+		t.kvCapacity = vramAdd(t.kvCapacity, max(value.bytes, value.capacityBytes))
+		t.growing = t.growing || value.growing
+	case "RS":
+		b.RecurrentBytes = vramAdd(b.RecurrentBytes, value.bytes)
+	case "compute":
+		b.ComputeBytes = vramAdd(b.ComputeBytes, value.bytes)
+	case "output":
+		b.OutputBytes = vramAdd(b.OutputBytes, value.bytes)
+	}
+}
+
 func (s *llamaServerRunner) RuntimeMemory() api.RuntimeMemory {
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
@@ -46,34 +81,11 @@ func (s *llamaServerRunner) RuntimeMemory() api.RuntimeMemory {
 			committed := *s.output.kvCommitted
 			result.KVCommitted = &committed
 		}
-		result.WeightStreaming = result.WeightStreaming || s.output.boundedExpertCache > 0
-		result.GPU.WeightsBytes = s.output.boundedExpertCache
-		for key, value := range s.output.buffers {
-			buffers := &result.Host
-			if isGPUBuffer(key.backend) {
-				buffers = &result.GPU
-			}
-			switch key.kind {
-			case "model":
-				buffers.WeightsBytes += value.bytes
-			case "experts":
-				buffers.WeightsBytes += value.bytes
-				result.WeightStreaming = true
-			case "KV":
-				buffers.KVBytes += value.bytes
-				if key.draft && buffers == &result.Host {
-					draftHostKV += value.bytes
-				}
-				result.KVCapacityBytes += max(value.bytes, value.capacityBytes)
-				result.KVGrowthObserved = result.KVGrowthObserved || value.growing
-			case "RS":
-				buffers.RecurrentBytes += value.bytes
-			case "compute":
-				buffers.ComputeBytes += value.bytes
-			case "output":
-				buffers.OutputBytes += value.bytes
-			}
-		}
+		totals := &s.output.totals
+		result.GPU, result.Host = totals.gpu, totals.host
+		result.WeightStreaming = result.WeightStreaming || totals.streaming
+		result.KVCapacityBytes, result.KVGrowthObserved = totals.kvCapacity, totals.growing
+		draftHostKV = totals.draftHostKV
 	}
 	// Host mappings for embeddings and pinned I/O exist with full GPU execution.
 	// They are not evidence of layer offload, nor are they resident process RAM.

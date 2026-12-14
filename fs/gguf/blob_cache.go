@@ -41,11 +41,45 @@ func (c *BlobCache) ReadModel(path string, limit int, shards ...string) (*Model,
 		}
 	}
 	key := strconv.Itoa(limit) + "\x00" + strings.Join(paths, "\x00")
+	return c.lookup(key, paths, func(sources []os.FileInfo) (*Model, error) {
+		return readModel(paths, limit, sources)
+	})
+}
+
+// ReadFileMetadata is the physical-file counterpart to ReadModel for
+// importers assembling arbitrary shard orders. A valid part is not a valid
+// standalone model, so never satisfy a logical model lookup with this entry.
+func (c *BlobCache) ReadFileMetadata(path string, limit int) (*Metadata, error) {
+	if limit == 0 {
+		limit = defaultMetadataArraySize
+	}
+	if limit < 0 || limit > defaultMetadataArraySize {
+		return ReadFileMetadata(path, limit)
+	}
+	if strings.IndexByte(path, 0) >= 0 {
+		return nil, os.ErrInvalid
+	}
+	key := "part\x00" + strconv.Itoa(limit) + "\x00" + path
+	m, err := c.lookup(key, []string{path}, func(sources []os.FileInfo) (*Model, error) {
+		md, err := ReadFileMetadata(path, limit)
+		if err != nil {
+			return nil, err
+		}
+		sources[0] = md.fileInfo
+		return &Model{files: []string{path}, kv: md, tensors: Tensors{items: md.tensors, size: md.tensorBytes}, fileSize: uint64(md.fileInfo.Size())}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return m.kv, nil
+}
+
+func (c *BlobCache) lookup(key string, paths []string, read func([]os.FileInfo) (*Model, error)) (*Model, error) {
 	result, err, _ := c.flights.Do(key, func() (any, error) {
 		entry := c.take(key)
 		if entry == nil || !entry.current() {
 			entry = &blobHeader{key: key, sources: make([]os.FileInfo, len(paths))}
-			m, err := readModel(paths, limit, entry.sources)
+			m, err := read(entry.sources)
 			if err != nil {
 				return nil, err
 			}

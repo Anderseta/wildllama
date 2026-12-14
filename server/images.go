@@ -1005,7 +1005,13 @@ func PruneLayers() error {
 			slog.Error("couldn't stat blob", "blob", blob.Name(), "error", err)
 			continue
 		}
-		if time.Since(info.ModTime()) < layerPruneGracePeriod {
+		// Reused weights can defer mtime updates. Preserve the full grace
+		// after the last reference even when it reused a recent timestamp.
+		grace := layerPruneGracePeriod
+		if !partial {
+			grace += manifest.LayerTouchInterval
+		}
+		if time.Since(info.ModTime()) < grace {
 			continue
 		}
 

@@ -10,6 +10,51 @@ import (
 	"github.com/ollama/ollama/ml"
 )
 
+func BenchmarkMoEPlacementSnapshot(b *testing.B) {
+	runner, w := kvRuntimeFixture()
+	_, _ = io.WriteString(w, "moe_ram: host weight budget = 48318382080 bytes\n"+
+		"load_tensors: CUDA0 model buffer size = 4612.00 MiB\n"+
+		"load_tensors: CPU_Mapped model buffer size = 27136.00 MiB\n"+
+		"llama_context: constructing llama_context\n"+
+		"impl: CUDA0 MoE cache size = 5376.00 MiB for 27136.00 MiB of host experts\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 512.00 MiB\n"+
+		"llama_kv_cache: CPU KV buffer size = 64.00 MiB\n"+
+		"llama_memory_recurrent: CUDA0 RS buffer size = 128.00 MiB\n"+
+		"operator (): creating indexer KV cache, size = 131072 cells\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 128.00 MiB\n"+
+		"sched_reserve: CUDA0 compute buffer size = 288.00 MiB\n"+
+		"common_speculative_init_result: loading draft model 'draft'\n"+
+		"load_tensors: CUDA0 model buffer size = 768.00 MiB\n"+
+		"llama_context: constructing llama_context\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 64.00 MiB\n"+
+		"srv llama_server: model loaded\n"+
+		"wildllama_activity "+`{"kind":"kv_memory","scope":"target","gpu_bytes":1073741824,"host_bytes":134217728,"capacity_bytes":2147483648}`+"\n")
+	b.ReportAllocs()
+	for b.Loop() {
+		total, gpu := runner.MemorySize()
+		snapshot := runner.RuntimeMemory()
+		if gpu != 12260<<20 || total != gpu+27264<<20 || snapshot.AllocatedVRAMBytes != gpu || snapshot.GPU.KVBytes != 704<<20 {
+			b.Fatalf("unexpected placement %d/%d %+v", total>>20, gpu>>20, snapshot)
+		}
+	}
+}
+
+func TestMemoryAccountingDelayedGrowthAndReset(t *testing.T) {
+	runner, w := kvRuntimeFixture()
+	_, _ = io.WriteString(w, "llama_kv_cache: CUDA0 KV buffer size = 32.00 MiB\n")
+	if got := runner.RuntimeMemory(); got.KVGrowthObserved || got.KVCapacityBytes != 32<<20 {
+		t.Fatalf("initial snapshot: %+v", got)
+	}
+	_, _ = io.WriteString(w, "KV growth: 2048 initial cells, 65536 logical cells, 1024.00 MiB virtual capacity\n")
+	if got := runner.RuntimeMemory(); !got.KVGrowthObserved || got.KVCapacityBytes != 1024<<20 || got.GPU.KVBytes != 32<<20 {
+		t.Fatalf("delayed capacity: %+v", got)
+	}
+	runner.resetLoadAccounting()
+	if got := runner.RuntimeMemory(); got.KVGrowthObserved || got.KVCapacityBytes != 0 || got.GPU.KVBytes != 0 {
+		t.Fatalf("stale snapshot after restart: %+v", got)
+	}
+}
+
 func TestMoESlidingWindowBanks(t *testing.T) {
 	const mib = 1 << 20
 	const full = "llama_kv_cache_iswa: creating non-SWA KV cache, size = 65536 cells\n"

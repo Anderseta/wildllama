@@ -136,6 +136,10 @@ func publishLayer(path, mediatype, digest string, size int64, replace bool) (Lay
 	}, nil
 }
 
+// LayerTouchInterval coalesces references to immutable GGUF weights.
+// Pruning must allow this interval in addition to its publication grace.
+const LayerTouchInterval = time.Minute
+
 func NewLayerFromLayer(digest, mediatype, from string) (Layer, error) {
 	if digest == "" {
 		return Layer{}, errors.New("creating new layer from layer with empty digest")
@@ -150,8 +154,13 @@ func NewLayerFromLayer(digest, mediatype, from string) (Layer, error) {
 	if err != nil {
 		return Layer{}, err
 	}
-	if err := touchLayer(blob); err != nil {
-		return Layer{}, err
+	// Changing mtime on every profile save invalidates the validated GGUF
+	// header and draft identity even though the content is unchanged.
+	weight := mediatype == MediaTypeImageModel || mediatype == MediaTypeImageDraft || mediatype == MediaTypeImageProjector
+	if age := time.Since(fi.ModTime()); !weight || age < 0 || age >= LayerTouchInterval {
+		if err := touchLayer(blob); err != nil {
+			return Layer{}, err
+		}
 	}
 
 	return Layer{

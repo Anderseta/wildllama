@@ -105,6 +105,19 @@ func IsLlamaCPP(s LlamaServer) bool {
 
 var storedGGUFHeaders gguf.BlobCache
 
+func storedGGUFBlob(dir, path string) bool {
+	return filepath.Dir(path) == dir && manifest.ValidateDigest(filepath.Base(path)) == nil
+}
+
+// LoadImportHeader reads one physical file. Profile changes may reference
+// the same immutable weights repeatedly, including individual MoE shards.
+func LoadImportHeader(path string) (*gguf.Metadata, error) {
+	if !storedGGUFBlob(filepath.Join(envconfig.Models(), "blobs"), path) {
+		return gguf.ReadFileMetadata(path, 1)
+	}
+	return storedGGUFHeaders.ReadFileMetadata(path, 1)
+}
+
 // LoadModel loads GGUF model metadata from disk. Only immutable local store
 // blobs can reuse a validated header. Local imports always read fresh data.
 //
@@ -113,10 +126,7 @@ var storedGGUFHeaders gguf.BlobCache
 // the maxArraySize is negative, all arrays are collected.
 func LoadModel(model string, maxArraySize int, shards ...string) (*gguf.Model, error) {
 	dir := filepath.Join(envconfig.Models(), "blobs")
-	stored := func(path string) bool {
-		return filepath.Dir(path) == dir && manifest.ValidateDigest(filepath.Base(path)) == nil
-	}
-	if !stored(model) || slices.ContainsFunc(shards, func(p string) bool { return !stored(p) }) {
+	if !storedGGUFBlob(dir, model) || slices.ContainsFunc(shards, func(p string) bool { return !storedGGUFBlob(dir, p) }) {
 		return gguf.ReadModel(model, maxArraySize, shards...)
 	}
 	return storedGGUFHeaders.ReadModel(model, maxArraySize, shards...)
