@@ -3,11 +3,27 @@ package imagegen
 import (
 	"math"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
+
+func TestOmniLoRATagsPreservePrompt(t *testing.T) {
+	loader := regexp.MustCompile(`<lora:([^:>]+):([^>]+)>`)
+	for _, prompt := range []string{"Uma placa com o texto “Café”", "linha 1\nlinha 2\n", "  A (B)  "} {
+		for _, tags := range []string{"", "\n<lora:adapter.safetensors:1>", "\n<lora:lora-0.safetensors:1>\n<lora:lora-1.gguf:-0.5>"} {
+			got := DefaultProfile(OmniFP8RecipeID).runnerLoRAPrompt(prompt, tags)
+			if loader.ReplaceAllString(got, "") != prompt || !slices.Equal(loader.FindAllString(got, -1), loader.FindAllString(tags, -1)) {
+				t.Fatalf("changed text or adapters: %q", got)
+			}
+			if DefaultProfile(MiniMaxH3RecipeID).runnerLoRAPrompt(prompt, tags) != prompt+tags {
+				t.Fatal("changed a non-Omni prompt")
+			}
+		}
+	}
+}
 
 func TestOmniTurboLoRASampling(t *testing.T) {
 	standard := DefaultProfile(OmniFP8RecipeID)

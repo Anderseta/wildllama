@@ -8,6 +8,16 @@ import (
 
 const omniTurboPreset = "omni-turbo"
 
+func (p Profile) runnerLoRAPrompt(prompt, tags string) string {
+	// The native loader removes just the tags, leaving any separators for
+	// the tokenizer. Keep the exact user text, including intentional newlines,
+	// consistent with the tag-free prompts sent via the series protocol.
+	if p.ModelID == OmniFP8RecipeID {
+		tags = strings.ReplaceAll(tags, "\n<lora:", "<lora:")
+	}
+	return prompt + tags
+}
+
 // WithLoRASampling resolves the preset on a request copy. The profile's
 // regular sampling settings are kept on disk so switching back restores them.
 func (p Profile) WithLoRASampling() Profile {

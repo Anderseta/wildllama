@@ -1,0 +1,64 @@
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -7,6 +7,7 @@
+ #include <optional>
+ 
+ #include "core/rng.hpp"
++#include "core/wildimage_qwen_reference.h"
+ #include "diffusion_engine.h"
+ #include "extensions/generation_extension.h"
+ #include "model/vae/vae.hpp"
+@@ -340,11 +341,14 @@
+         }
+ 
+         const bool h3_image = sd->version == VERSION_MINIMAX_H3_IMAGE;
++        const bool qwen21_shared_grid = sd->version == VERSION_QWEN_IMAGE_2_1 &&
++                                        ref_image_params.vlm_use_vae_input && ref_image_params.resize_before_vae &&
++                                        !ref_image_params.vae_center_crop;
+         std::vector<sd::Tensor<float>> ref_images(sd_img_gen_params->ref_images_count);
+         auto load_reference = [&](size_t i) {
+             return ensure_image_tensor_channels(sd_image_to_tensor(sd_img_gen_params->ref_images[i]), image_channels);
+         };
+-        if (!h3_image) {
++        if (!h3_image && !qwen21_shared_grid) {
+             for (size_t i = 0; i < ref_images.size(); ++i) {
+                 ref_images[i] = load_reference(i);
+             }
+@@ -367,9 +371,9 @@
+ 
+         std::vector<sd::Tensor<float>> ref_latents;
+         for (size_t i = 0; i < ref_images.size(); i++) {
+-            // Materialize one full-resolution H3 reference at a time. Both
+-            // encoder resizes must sample the original, in attachment order.
+-            if (h3_image) {
++            // Hold only one full-size raster at a time. H3 samples the
++            // original twice, while Qwen 2.1 shares one filtered grid.
++            if (h3_image || qwen21_shared_grid) {
+                 ref_images[i] = load_reference(i);
+             }
+             auto prepare_h3_vision_input = [&] {
+@@ -441,7 +445,11 @@
+                 vae_height = std::max(double(factor), vae_height);
+                 vae_width  = std::max(double(factor), vae_width);
+ 
+-                auto resized_ref_img = ref_image_params.vae_center_crop
++                const auto original_width  = ref_images[i].shape()[0];
++                const auto original_height = ref_images[i].shape()[1];
++                auto resized_ref_img = qwen21_shared_grid
++                                           ? sd::qwen21_resize_reference(std::move(ref_images[i]), static_cast<int64_t>(vae_width), static_cast<int64_t>(vae_height))
++                                       : ref_image_params.vae_center_crop
+                                            ? sd::resize_and_center_crop(ref_images[i], static_cast<int>(vae_width), static_cast<int>(vae_height))
+                                            : sd::ops::interpolate(ref_images[i],
+                                                                   {static_cast<int>(vae_width),
+@@ -451,8 +459,8 @@
+ 
+                 LOG_VERBOSE("resize vae ref image %d from %" PRId64 "x%" PRId64 " to %" PRId64 "x%" PRId64,
+                             static_cast<int>(i),
+-                            ref_images[i].shape()[1],
+-                            ref_images[i].shape()[0],
++                            original_height,
++                            original_width,
+                             resized_ref_img.shape()[1],
+                             resized_ref_img.shape()[0]);
+ 

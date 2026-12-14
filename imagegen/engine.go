@@ -698,7 +698,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		}
 		prompt, negativePrompt = p.runnerReferencePrompts(len(r.ReferenceImages), prompt, negativePrompt)
 	}
-	if err := os.WriteFile(filepath.Join(jobDir, "prompt.txt"), []byte(prompt+loraTags), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(jobDir, "prompt.txt"), []byte(p.runnerLoRAPrompt(prompt, loraTags)), 0600); err != nil {
 		return Result{}, err
 	}
 	if err := os.WriteFile(filepath.Join(jobDir, "negative.txt"), []byte(negativePrompt), 0600); err != nil {

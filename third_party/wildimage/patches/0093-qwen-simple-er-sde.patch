@@ -1,0 +1,23 @@
+diff --git a/src/pipeline/request.cpp b/src/pipeline/request.cpp
+--- a/src/pipeline/request.cpp
++++ b/src/pipeline/request.cpp
+@@ -1,5 +1,6 @@
+ #include "request.h"
+ #include "conditioning/conditioner.hpp"
++#include "core/wildimage_qwen_sampling.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -446,6 +447,12 @@
+                     LOG_WARN("total_steps != custom_sigmas_count - 1, set high_noise_sample_steps to %d", high_noise_sample_steps);
+                 }
+             }
++        } else if (sd->version == VERSION_QWEN_IMAGE_2_1 &&
++                   sample_method == ER_SDE_SAMPLE_METHOD && sample_params->scheduler == SIMPLE_SCHEDULER &&
++                   sample_params->flow_shift == INFINITY && total_steps > 0 && total_steps <= 10000) {
++            scheduler = SIMPLE_SCHEDULER;
++            sigmas    = sd::qwen21_simple_er_sde(total_steps);
++            LOG_INFO("Qwen Image 2.1 Simple ER-SDE schedule (%d steps)", total_steps);
+         } else {
+             scheduler          = resolve_scheduler(sd,
+                                                    sample_params->scheduler,

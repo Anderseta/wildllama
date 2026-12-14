@@ -150,6 +150,27 @@ with FP32 accumulation and the original LoRA/scaling order. This is exact
 intermediate computation sharing, not an image cache or skipped denoising steps.
 See `third_party/wildimage/README.md` for native tests and kernel fallback rules.
 
+## Qwen Image 2.1 Omni
+
+The [Omni FP8 recipe](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized)
+uses 35 steps, CFG 5 and ER-SDE with Simple. WildImage follows the
+[ComfyUI Qwen Image 2.1](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/supported_models.py)
+time grid for this combination. Simple selects from 10,000 shifted times
+with mu 0.69. ER-SDE starts slightly below sigma 1 to keep the signal-to-noise
+calculation finite. Explicit sigmas and flow shifts keep their own schedules.
+
+The 8-step Turbo LoRA preset uses Euler, CFG 1 and a resolution-dependent
+schedule. Negative guidance is inactive at CFG 1. Switching off the preset
+restores the saved sampling settings. LoRA loading tags leave no extra
+line breaks in the Omni prompt.
+
+Qwen Image 2.1 edits share the same working pixels between the vision encoder
+and the VAE. When the reference grid changes, WildImage filters premultiplied
+colors with Lanczos before converting back to straight alpha. Matching grids
+bypass filtering. The runner processes full-size references one at a time.
+These changes can affect pixels at a fixed seed. Keep the runner revision
+with the generation settings for comparisons.
+
 ## Qwen Image 2.1 Turbo
 
 The supported download recipes assemble a complete pipeline:
