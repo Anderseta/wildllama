@@ -13,6 +13,30 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
 
+func TestReadModelRejectsInvalidStandaloneSplitMetadata(t *testing.T) {
+	for name, kv := range map[string]gguftest.KV{
+		"negative":       {"split.count": int32(-1)},
+		"not an integer": {"split.count": "2"},
+		"orphan":         {"split.no": uint16(1)},
+		"invalid single": {"split.count": uint16(1), "split.no": int32(-1)},
+		"oversized":      {"split.count": uint32(65536)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kv["general.architecture"] = "qwen4exp"
+			path := writeMetadataFixture(t, kv, nil)
+			if _, err := gguf.ReadModel(path, 1); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "split.") {
+				t.Fatalf("invalid split descriptor: %v", err)
+			}
+		})
+	}
+	for _, count := range []uint16{0, 1} {
+		path := writeMetadataFixture(t, gguftest.KV{"general.architecture": "llama", "split.count": count, "split.no": uint16(0)}, nil)
+		if _, err := gguf.ReadModel(path, 1); err != nil {
+			t.Fatalf("single file with count %d: %v", count, err)
+		}
+	}
+}
+
 func BenchmarkReadExpertMetadata(b *testing.B) {
 	var tensors []*gguftest.Tensor
 	for i := range 1024 {

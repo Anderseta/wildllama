@@ -22,6 +22,14 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+func extractGGUFMetadata(path string) (ggufMetadata, error) {
+	data, err := encodeGGUFMetadata(path)
+	if err != nil {
+		return ggufMetadata{}, err
+	}
+	return decodeGGUFMetadata(data)
+}
+
 func TestGGUFMetadataExtraction(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
@@ -614,9 +622,7 @@ func TestGGUFMetadataNotPublishedAfterDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeGGUFMetadata(path, blob, ggufMetadata{KV: map[string]any{
-		"general.architecture": "llama",
-	}})
+	writeGGUFMetadata(path, blob, []byte(`{"kv":{"general.architecture":"llama"}}`))
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("metadata published after model deletion: %v", err)
 	}

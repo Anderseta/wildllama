@@ -1,0 +1,267 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 36d6922..2c21fe7 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -70,12 +70,11 @@ struct reader {
+     HANDLE handle = INVALID_HANDLE_VALUE;
+     HANDLE async_handle = INVALID_HANDLE_VALUE;
+     explicit reader(const llama_file & file) : size(file.size()) {
+-        HANDLE old = (HANDLE) _get_osfhandle(file.file_id());
+-        std::vector<wchar_t> path(32768);
+-        DWORD n = GetFinalPathNameByHandleW(old, path.data(), (DWORD) path.size(), FILE_NAME_NORMALIZED);
+-        if (!n || n >= path.size()) { throw std::runtime_error("MoE RAM cache: cannot resolve GGUF file"); }
+-        handle = CreateFileW(path.data(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+-                             nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
++        // Keep synchronous and overlapped reads on the exact shard whose
++        // descriptors were validated, even if the split alias is replaced.
++        const HANDLE old = (HANDLE) _get_osfhandle(file.file_id());
++        handle = ReOpenFile(old, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                            FILE_FLAG_NO_BUFFERING);
+         if (handle == INVALID_HANDLE_VALUE) { throw std::runtime_error("MoE RAM cache: cannot open unbuffered GGUF reader"); }
+     }
+     ~reader() {
+@@ -388,6 +387,7 @@ struct llama_model_ram_cache::impl {
+     uint64_t direct_available_physical = 0;
+     uint64_t direct_available_commit = 0;
+     bool reported_staged_rows = false;
++    bool reported_staged_copy = false;
+ #endif
+     uint64_t expert_page_misses = 0, engram_page_misses = 0;
+     int64_t io_submit_us = 0, io_wait_us = 0, host_copy_us = 0;
+@@ -580,7 +580,6 @@ struct llama_model_ram_cache::impl {
+         }
+         if (pooled) {
+             try {
+-                free_slots.reserve(limit/page_size);
+                 arena = static_cast<uint8_t *>(reserve(limit));
+             }
+             catch (...) {
+@@ -745,7 +744,10 @@ struct llama_model_ram_cache::impl {
+                 }
+                 const int64_t start = clock();
+                 if (pooled) {
+-                    for (auto cur = it; cur != end; ++cur) {
++                    // Slots are popped from the back. Preserve ascending
++                    // address runs so the next upload can coalesce them.
++                    for (auto cur = end; cur != it;) {
++                        --cur;
+                         free_slots.push_back((*cur)->storage);
+                         (*cur)->storage = nullptr;
+                     }
+@@ -774,8 +776,8 @@ struct llama_model_ram_cache::impl {
+                       "(physical available %.2f MiB, commit available %.2f MiB, required cache %.2f MiB, allowed %.2f MiB)",
+                       physical / 1048576.0, commit / 1048576.0, needed / 1048576.0, cap / 1048576.0)) {}
+     };
+-    void reserve_direct_pages(size_t required, size_t pending) {
+-        const size_t cap = headroom.update(limit, resident, page_size, ggml_time_us(), [this]() -> uint64_t {
++    size_t weight_ceiling() {
++        return headroom.update(limit, resident, page_size, ggml_time_us(), [this]() -> uint64_t {
+             MEMORYSTATUSEX memory = {};
+             memory.dwLength = sizeof(memory);
+             if (!GlobalMemoryStatusEx(&memory)) {
+@@ -785,6 +787,9 @@ struct llama_model_ram_cache::impl {
+             direct_available_commit = memory.ullAvailPageFile;
+             return std::min(direct_available_physical, direct_available_commit);
+         });
++    }
++    void reserve_direct_pages(size_t required, size_t pending) {
++        const size_t cap = weight_ceiling();
+         // required includes every hit and miss pinned by this operation. Reject a batch
+         // that cannot fit before evicting anything; copies may retry in smaller chunks.
+         if (required > cap) {
+@@ -795,12 +800,20 @@ struct llama_model_ram_cache::impl {
+         }
+     }
+ #endif
+-    size_t available() const { return pooled ? free_slots.size()*page_size + limit-arena_committed : limit-resident; }
+-    uint8_t * allocate_slot() {
++    uint8_t * allocate_slot(size_t ceiling, size_t required) {
+         if (free_slots.empty()) {
+-            const size_t bytes = std::min<size_t>(64*1024*1024, limit-arena_committed);
++            // A single row or short decode should not immediately pin a
++            // full 64 MiB slab. Keep the wide allocation for large unions.
++            constexpr size_t wide = size_t(64) << 20;
++            const size_t slab = !arena_committed && required <= io_size ? io_size : wide - arena_committed % wide;
++            const size_t bytes = ceiling > arena_committed ? std::min(slab, ceiling-arena_committed) : 0;
+             if (!bytes) { throw std::runtime_error("MoE RAM pool: no free slot"); }
+-            free_slots.reserve(free_slots.size() + bytes/page_size);
++            // Rollback and eviction must never allocate. Cover every slot
++            // committed so far, not the entire virtual address reservation.
++            const size_t slots = (arena_committed + bytes)/page_size;
++            if (slots > free_slots.capacity()) {
++                free_slots.reserve(std::max(slots, std::min(limit/page_size, 2*free_slots.capacity())));
++            }
+             allowance(arena_committed + bytes);
+             const int64_t start = clock();
+             commit_lock(arena + arena_committed, bytes);
+@@ -901,28 +914,35 @@ struct llama_model_ram_cache::impl {
+         throw std::logic_error("mapped experts unavailable on this backend");
+ #endif
+     }
+-    void copy_out(const ggml_tensor * tensor, size_t offset, void * dst, size_t bytes) const {
+-        if (!pooled) { memcpy(dst, static_cast<const uint8_t *>(tensor->data)+offset, bytes); return; }
+-        const region * r = find(tensor);
+-        const size_t first = checked_add((uintptr_t)tensor->data-(uintptr_t)r->data, offset);
++    template<class Copy>
++    void visit_pool(const region & r, size_t first, size_t bytes, Copy copy) const {
+         for (size_t done = 0; done < bytes;) {
+             const size_t at = first+done;
+             size_t index = at / page_size;
+-            const page & p = r->pages[index];
++            const page & p = r.pages[index];
+             if (!p.resident || !p.storage) { throw std::runtime_error("MoE RAM pool: unready source"); }
+             const auto * source = p.storage + at % page_size;
+             size_t n = std::min(bytes - done, page_size - at % page_size);
+             // Pool slots share one reservation. Evictions may scatter logical
+             // neighbors, so merge only slots that are both ready and adjacent.
+             while (n < bytes - done) {
+-                const page & next = r->pages[++index];
++                const page & next = r.pages[++index];
+                 if (!next.resident || next.storage != source + n) { break; }
+                 n += std::min(page_size, bytes - done - n);
+             }
+-            memcpy(static_cast<uint8_t *>(dst) + done, source, n);
++            copy(source, done, n);
+             done += n;
+         }
+     }
++    void copy_out(const ggml_tensor * tensor, size_t offset, void * dst, size_t bytes, const region * r = nullptr) const {
++        if (!pooled) { memcpy(dst, static_cast<const uint8_t *>(tensor->data)+offset, bytes); return; }
++        if (!r) { r = find(tensor); }
++        if (!r) { throw std::runtime_error("MoE RAM pool: unmanaged source"); }
++        const size_t first = checked_add((uintptr_t)tensor->data-(uintptr_t)r->data, offset);
++        visit_pool(*r, first, bytes, [&](const uint8_t * data, size_t at, size_t n) {
++            memcpy(static_cast<uint8_t *>(dst) + at, data, n);
++        });
++    }
+     void range(std::vector<page *> & needed, region & r, const ggml_tensor * t, size_t offset, size_t size) {
+         if (!size) { return; }
+         size_t start = checked_add((uintptr_t) t->data - (uintptr_t) r.data, offset);
+@@ -1010,13 +1030,29 @@ struct llama_model_ram_cache::impl {
+ #ifdef _WIN32
+         size_t pending = missing;
+ #endif
++        size_t pool_ceiling = limit;
+         if (missing) {
++            if (pooled) {
+ #ifdef _WIN32
+-            if (!pooled) { reserve_direct_pages(required, pending); }
+-            else
++                // Reuse committed slots before growing into the Windows
++                // margin. Do not cut below the current operation's working
++                // set or treat advisory headroom as an extra user quota.
++                if (arena_committed < limit && missing > free_slots.size()*page_size) {
++                    pool_ceiling = std::max({arena_committed, required, weight_ceiling()});
++                }
+ #endif
+-            { while (missing > available()) { evict(missing - available()); } }
+-            if (!pooled) { allowance(resident + missing); }
++                const size_t growth = pool_ceiling - arena_committed;
++                while (missing > growth + free_slots.size()*page_size) {
++                    evict(missing - growth - free_slots.size()*page_size);
++                }
++            } else {
++#ifdef _WIN32
++                reserve_direct_pages(required, pending);
++#else
++                while (missing > limit-resident) { evict(missing - (limit-resident)); }
++#endif
++                allowance(resident + missing);
++            }
+         }
+         if (promote) {
+             for (page * p : needed) {
+@@ -1140,7 +1176,7 @@ struct llama_model_ram_cache::impl {
+                 int64_t start = clock();
+                 if (pooled) {
+                     job.committed = true;
+-                    for (page * p : job.ready) { p->storage = allocate_slot(); }
++                    for (page * p : job.ready) { p->storage = allocate_slot(pool_ceiling, required); }
+                 } else {
+ #ifdef _WIN32
+                     // Large prefills can take long enough for the GPU driver or another process
+@@ -1942,7 +1978,7 @@ void llama_model_ram_cache::read(const ggml_tensor * src, size_t offset, void *
+             std::memcpy(out, p.staged_read(r->file, checked_add(r->offset, at), n), n);
+         } else {
+             const int64_t start = p.clock();
+-            p.copy_out(src, offset + done, out, n);
++            p.copy_out(src, offset + done, out, n, r);
+             p.elapsed(start, p.host_copy_us);
+         }
+         done += n;
+@@ -2388,20 +2424,31 @@ bool llama_model_ram_cache::copy(ggml_backend_t backend, const ggml_tensor * src
+         ++p.epoch;
+         std::vector<impl::page *> needed;
+         p.range(needed, *r, src, checked_add(src_offset, done), n);
+-        p.ensure(needed);
++        const uint8_t * staged = nullptr;
++        if (!p.try_ensure(needed, false)) {
++            // This is a synchronous byte transfer, not CPU arithmetic on
++            // weights. The validated range can use the already locked I/O
++            // buffer until tensor_set completes. Never mask an I/O error.
++#ifdef _WIN32
++            if (!p.reported_staged_copy) {
++                LLAMA_LOG_INFO("moe_ram: using locked I/O staging for weight copies under memory pressure\n");
++                p.reported_staged_copy = true;
++            }
++#endif
++            staged = p.staged_read(r->file, checked_add(r->offset, at), n);
++        }
+         llama_runtime_activity::scope activity(device ? "uploading_weights" : "compute", llama_runtime_activity::layer(src->name));
+         const int64_t start = device ? p.clock() : 0;
+         if (p.pooled) {
+-            size_t copied=0;
+-            while (copied<n) {
+-                const size_t position=at+copied;
+-                const size_t bytes=std::min(n-copied,page_size-position%page_size);
+-                const auto & page=r->pages[position/page_size];
+-                ggml_backend_tensor_set(dst,page.storage+position%page_size,dst_offset+done+copied,bytes);
+-                copied+=bytes;
+-            }
+-        } else { ggml_backend_tensor_set(dst, (const uint8_t *) src->data + src_offset + done, dst_offset + done, n); }
+-        p.uploaded(device, n);
++            p.visit_pool(*r, at, n, [&](const uint8_t * data, size_t copied, size_t bytes) {
++                ggml_backend_tensor_set(dst, data, dst_offset+done+copied, bytes);
++                p.uploaded(device, bytes);
++            });
++        } else {
++            const auto * data = staged ? staged : static_cast<const uint8_t *>(src->data) + src_offset + done;
++            ggml_backend_tensor_set(dst, data, dst_offset + done, n);
++            p.uploaded(device, n);
++        }
+         p.synchronize(backend, device);
+         p.elapsed(start, p.h2d_us);
+         done += n;
+@@ -2477,7 +2524,7 @@ bool llama_model_ram_cache::copy_rows(ggml_backend_t backend, const ggml_tensor
+                 p.ensure(needed);
+                 const int64_t copied = p.clock();
+                 for (size_t i=0; i<group; ++i) {
+-                    p.copy_out(src,size_t(rows[first+at+i])*row_bytes,target+(at+i)*row_bytes,row_bytes);
++                    p.copy_out(src,size_t(rows[first+at+i])*row_bytes,target+(at+i)*row_bytes,row_bytes,region);
+                 }
+                 p.elapsed(copied,p.host_copy_us);
+             }
+diff --git a/tests/test-moe-ram-pool.cpp b/tests/test-moe-ram-pool.cpp
+index 50ede0a..6a76934 100644
+--- a/tests/test-moe-ram-pool.cpp
++++ b/tests/test-moe-ram-pool.cpp
+@@ -250,6 +250,19 @@ int main(int argc, char ** argv) {
+         auto * destination = ggml_new_tensor_1d(target.get(), GGML_TYPE_I8, size);
+         ggml_backend_buffer_ptr output(ggml_backend_alloc_ctx_tensors(target.get(), backend.get()));
+         require(output != nullptr, "cannot allocate test destination");
++        {
++            // A large configured ceiling must not force a large first commit.
++            auto * cold = ggml_dup_tensor(source.get(), weights);
++            llama_model_ram_cache tiny(64u << 20, files, true);
++            tiny.bind(cold, 0, prefix);
++            std::vector<uint8_t> sample(page);
++            auto lock = tiny.acquire();
++            tiny.read(cold, 0, sample.data(), sample.size());
++            const auto state = tiny.stats(lock);
++            std::printf("cold pool: %zu bytes locked for first 64 KiB read\n", size_t(state.resident));
++            require(state.resident >= page && state.resident <= (4u << 20), "oversized first pool commitment");
++            require(!std::memcmp(sample.data(), raw.data()+prefix, page), "cold read changed bytes");
++        }
+         llama_model_ram_cache cache(budget, files, true);
+         cache.bind(weights, 0, prefix);
+         cache.bind(alias, 0, prefix);

@@ -129,12 +129,18 @@ func readGGUFMetadata(digest string) (ggufMetadata, error) {
 	if err != nil {
 		return ggufMetadata{}, err
 	}
-	md, err := extractGGUFMetadata(blob)
+	data, err := encodeGGUFMetadata(blob)
+	if err != nil {
+		return ggufMetadata{}, err
+	}
+	// Normalize new values exactly as on a cache hit. Publish the same
+	// validated bytes without sorting and encoding the entire map again.
+	md, err := decodeGGUFMetadata(data)
 	if err != nil {
 		return ggufMetadata{}, err
 	}
 
-	writeGGUFMetadata(path, blob, md)
+	writeGGUFMetadata(path, blob, data)
 	return md, nil
 }
 
@@ -155,12 +161,7 @@ func loadGGUFMetadata(path string) (ggufMetadata, bool) {
 	return md, true
 }
 
-func writeGGUFMetadata(path, blob string, md ggufMetadata) {
-	data, err := json.Marshal(md)
-	if err != nil {
-		slog.Debug("could not encode gguf metadata", "path", path, "error", err)
-		return
-	}
+func writeGGUFMetadata(path, blob string, data []byte) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		slog.Debug("could not create gguf metadata dir", "path", path, "error", err)
 		return
@@ -247,21 +248,14 @@ func pruneGGUFMetadata() {
 	}
 }
 
-// extractGGUFMetadata reads the whole block; proving a key absent means reaching
-// the end. Normalized through JSON so extracted and loaded metadata hold the
-// same value types.
-func extractGGUFMetadata(path string) (ggufMetadata, error) {
+// encodeGGUFMetadata reads the whole block to distinguish missing and omitted keys.
+func encodeGGUFMetadata(path string) ([]byte, error) {
 	md, err := scanGGUFMetadata(path)
 	if err != nil {
-		return ggufMetadata{}, err
+		return nil, err
 	}
 	md.OllamaVersion = version.Version
-
-	data, err := json.Marshal(md)
-	if err != nil {
-		return ggufMetadata{}, err
-	}
-	return decodeGGUFMetadata(data)
+	return json.Marshal(md)
 }
 
 func decodeGGUFMetadata(data []byte) (ggufMetadata, error) {
@@ -287,21 +281,21 @@ func scanGGUFMetadata(path string) (ggufMetadata, error) {
 		return ggufMetadata{}, err
 	}
 
-	md := ggufMetadata{KV: make(map[string]any)}
+	// Values returns a fresh map. Remove skipped array placeholders once
+	// instead of scanning the entire omitted list for every remaining key.
+	values := metadata.Values()
 	omitted := metadata.OmittedKeys()
-	for key, value := range metadata.Values() {
-		if slices.Contains(omitted, key) {
-			continue
-		}
+	for _, key := range omitted {
+		delete(values, key)
+	}
+	for key, value := range values {
 		if omitValue(value) {
 			omitted = append(omitted, key)
-			continue
+			delete(values, key)
 		}
-		md.KV[key] = value
 	}
 	slices.Sort(omitted)
-	md.Omitted = omitted
-	return md, nil
+	return ggufMetadata{KV: values, Omitted: omitted}, nil
 }
 
 // omitValue reports values left out of the metadata file: long arrays, which are the

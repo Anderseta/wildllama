@@ -60,6 +60,22 @@ func (s *SplitLayout) Check(m *Metadata) error {
 	return nil
 }
 
+// SplitCount distinguishes an absent split declaration from a malformed one.
+// A standalone file may omit the split fields or declare zero or one part.
+// Multi-part callers also check the index against the order of their files.
+func (m *Metadata) SplitCount() (uint64, error) {
+	count, ok := m.UintOK("split.count")
+	if (!ok && m.Has("split.count")) || count > math.MaxUint16 {
+		return 0, fmt.Errorf("invalid split.count, expected an integer from 0 through %d", math.MaxUint16)
+	}
+	if count <= 1 && m.Has("split.no") {
+		if index, ok := m.UintOK("split.no"); !ok || index != 0 {
+			return 0, fmt.Errorf("invalid split.no for a standalone file")
+		}
+	}
+	return count, nil
+}
+
 // ReadModel reads a GGUF model and any additional shard files. The first file
 // supplies the model key-values; tensor metadata and derived counts are
 // aggregated across all files.
@@ -93,12 +109,15 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 		// The runner synthesizes numbered links in exactly this order. A
 		// missing or permuted shard must fail before estimating placement.
 		// Legacy callers can still aggregate files with no split metadata.
-		count, declared := metadata.UintOK("split.count")
+		count, err := metadata.SplitCount()
+		if err != nil {
+			return nil, fmt.Errorf("%w GGUF shard %q: %w", ErrUnsupported, path, err)
+		}
 		if i == 0 {
 			split = count > 1
 		}
 		if split || count > 1 {
-			if !split || !declared || count != uint64(len(paths)) {
+			if !split || count != uint64(len(paths)) {
 				return nil, fmt.Errorf("%w GGUF shard %q declares %d parts, received %d", ErrUnsupported, path, count, len(paths))
 			}
 			if index, ok := metadata.UintOK("split.no"); !ok || index != uint64(i) {

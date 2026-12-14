@@ -667,6 +667,19 @@ func TestCreateModelGroupsSplitGGUFWithUnknownShardMetadata(t *testing.T) {
 	}
 }
 
+func TestCreateModelRejectsMalformedStandaloneSplitGGUF(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	files := map[string]string{
+		"model.gguf": createSplitGGUFShardWithKV(t, gguftest.KV{
+			"general.architecture": "qwen4exp", "split.count": int32(-1),
+		}, "blk.0.weight"),
+	}
+	_, err := convertModelFromFiles(t.Context(), files, func(api.ProgressResponse) {})
+	if !errors.Is(err, errInvalidSplitGGUF) || !strings.Contains(err.Error(), "split.count") {
+		t.Fatalf("invalid shard count: %v", err)
+	}
+}
+
 func TestCreateModelRejectsConflictingSplitGGUFAfterUnknown(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	files := make(map[string]string)

@@ -103,8 +103,11 @@ func splitGGUFGroupKey(layer *modelLayer) (splitGGUFKey, bool, error) {
 	if layer == nil || layer.GGUF == nil {
 		return splitGGUFKey{}, false, nil
 	}
-	count, ok := layer.GGUF.UintOK("split.count")
-	if !ok || count <= 1 {
+	count, err := layer.GGUF.SplitCount()
+	if err != nil {
+		return splitGGUFKey{}, false, fmt.Errorf("split GGUF %q: %w", layer.From, err)
+	}
+	if count <= 1 {
 		return splitGGUFKey{}, false, nil
 	}
 	if count > maxSplitGGUFParts {
@@ -151,8 +154,11 @@ func groupManifestSplitGGUFLayers(layers []*modelLayer) ([]*modelLayer, error) {
 			continue
 		}
 
-		count, ok := layer.GGUF.UintOK("split.count")
-		if !ok || count <= 1 {
+		count, err := layer.GGUF.SplitCount()
+		if err != nil {
+			return nil, invalidSplitGGUF(fmt.Errorf("split GGUF %q: %w", layer.From, err))
+		}
+		if count <= 1 {
 			grouped = append(grouped, layer)
 			i++
 			continue
