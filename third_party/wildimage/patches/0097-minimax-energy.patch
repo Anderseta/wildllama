@@ -1,0 +1,183 @@
+diff --git a/src/core/cuda/w4_mma.h b/src/core/cuda/w4_mma.h
+--- a/src/core/cuda/w4_mma.h
++++ b/src/core/cuda/w4_mma.h
+@@ -2,6 +2,9 @@
+ #define __SD_CORE_CUDA_W4_MMA_H__
+
+ #include <cuda_runtime.h>
++#if CUDART_VERSION >= 12000
++#include <cuda_fp8.h>
++#endif
+ #include <cutlass/arch/mma_sm80.h>
+ #include <cstdint>
+
+@@ -47,13 +50,17 @@
+         }
+         __syncthreads();
+ #if __CUDA_ARCH__ >= 800
++#if __CUDA_ARCH__ >= 1200 && CUDART_VERSION >= 12000
++        constexpr bool tiled = M == 128 && N == 64 && K == 128;
++#else
++        constexpr bool tiled = false;
++#endif
+         constexpr int stride = K / 4 + 4;
+         __shared__ __align__(16) uint32_t a[M][stride], b[N][stride];
+         __shared__ uint32_t lut[256];
+-        // Decode each E4M3 value once per block. The table shares the
+-        // codebook barrier and preserves the original conversion exactly.
+-        __shared__ float relative_scale[256];
+-        relative_scale[tid] = fp8_e4m3(uint8_t(tid));
++        // Small tiles and earlier devices share one E4M3 lookup table per block.
++        __shared__ float relative_scale[tiled ? 1 : 256];
++        if constexpr (!tiled) relative_scale[tid] = fp8_e4m3(uint8_t(tid));
+         __shared__ __align__(8) float scales[K / 16][N];
+         lut[tid] = (cb[tid & 15] & 255) | ((cb[tid >> 4] & 255) << 8);
+         __syncthreads();
+@@ -74,9 +81,18 @@
+ #endif
+             for (int i = tid; i < M * K / 16; i += 256) {
+                 const int r = i / (K / 16), t = (i % (K / 16)) * 16;
+-                const int4 value                       = row_base + r < rows && base + t < k ? *reinterpret_cast<const int4*>(x + int64_t(row_base + r) * k + base + t) : make_int4(0, 0, 0, 0);
+-                *reinterpret_cast<int4*>(&a[r][t / 4]) = value;
+-            }
++                const bool valid = row_base + r < rows && base + t < k;
++                const int8_t* p = valid ? x + int64_t(row_base + r) * k + base + t : x;
++                if constexpr (tiled) {
++                    // B unpacking overlaps this copy. Zero-fill partial tiles without
++                    // computing a pointer past the activation buffer.
++                    const unsigned addr = unsigned(__cvta_generic_to_shared(&a[r][t / 4]));
++                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(addr), "l"(p), "r"(valid ? 16 : 0) : "memory");
++                } else {
++                    *reinterpret_cast<int4*>(&a[r][t / 4]) = valid ? *reinterpret_cast<const int4*>(p) : make_int4(0, 0, 0, 0);
++                }
++            }
++            if constexpr (tiled) asm volatile("cp.async.commit_group;" ::: "memory");
+             for (int i = tid; i < N * K / 8; i += 256) {
+                 const int c = i / (K / 8), t = i % (K / 8);
+                 const uint32_t value = col_base + c < n && base + t * 8 < k ? *reinterpret_cast<const uint32_t*>(w + int64_t(col_base + c) * (k / 2) + base / 2 + t * 4) : 0;
+@@ -94,22 +110,50 @@
+                 const bool valid = col < n && base + g * 16 < k;
+                 const uint32_t bits = valid ? *reinterpret_cast<const uint32_t*>(relative + int64_t(col) * (k / 16) + base / 16 + g) : 0;
+                 const float ch = valid ? channel[col] : 0.f;
+-#pragma unroll
+-                for (int j = 0; j < 4; ++j)
+-                    scales[g + j][c] = cbscale * (ch * relative_scale[uint8_t(bits >> (8 * j))]);
+-            }
++#if CUDART_VERSION >= 12000
++                if constexpr (tiled) {
++                    // All finite E4M3 values are exact in half. Convert pairs in
++                    // registers, keeping both scaling operations in float.
++#pragma unroll
++                    for (int j = 0; j < 4; j += 2) {
++                        const __half2 p = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(bits >> (8 * j)), __NV_E4M3);
++                        const float2 sc = __half22float2(p);
++                        scales[g + j][c] = cbscale * (ch * sc.x);
++                        scales[g + j + 1][c] = cbscale * (ch * sc.y);
++                    }
++                } else
++#endif
++                {
++#pragma unroll
++                    for (int j = 0; j < 4; ++j)
++                        scales[g + j][c] = cbscale * (ch * relative_scale[uint8_t(bits >> (8 * j))]);
++                }
++            }
++            if constexpr (tiled) asm volatile("cp.async.wait_group 0;" ::: "memory");
+             __syncthreads();
+             // Full unrolling spills accumulator state for the large tile on SM120.
+             constexpr int unroll_groups = M == 64 ? K / 16 : 1;
+ #pragma unroll unroll_groups
+             for (int g = 0; g < K / 16; ++g) {
++                uint32_t afrag[4], bfrag[4];
++                if constexpr (tiled) {
++                    // A warp covers 32 rows and 32 columns. Load their four
++                    // 8-row fragments directly in the order used by MMA.
++                    const unsigned ax = unsigned(__cvta_generic_to_shared(&a[wr + lane][g * 4]));
++                    const unsigned bx = unsigned(__cvta_generic_to_shared(&b[wc + lane][g * 4]));
++                    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++                        : "=r"(afrag[0]), "=r"(afrag[1]), "=r"(afrag[2]), "=r"(afrag[3]) : "r"(ax) : "memory");
++                    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++                        : "=r"(bfrag[0]), "=r"(bfrag[1]), "=r"(bfrag[2]), "=r"(bfrag[3]) : "r"(bx) : "memory");
++                }
+ #pragma unroll
+                 for (int r = 0; r < row_tiles; ++r) {
+                     const int ar = wr + r * 16 + lane / 4, ac = g * 4 + lane % 4;
+-                    const uint32_t a0 = a[ar][ac], a1 = a[ar + 8][ac];
++                    const uint32_t a0 = tiled ? afrag[2 * r] : a[ar][ac];
++                    const uint32_t a1 = tiled ? afrag[2 * r + 1] : a[ar + 8][ac];
+ #pragma unroll
+                     for (int j = 0; j < 4; ++j) {
+-                        const uint32_t b0 = b[wc + j * 8 + lane / 4][ac];
++                        const uint32_t b0 = tiled ? bfrag[j] : b[wc + j * 8 + lane / 4][ac];
+                         using Mma         = cutlass::arch::Mma<cutlass::gemm::GemmShape<16, 8, 16>, 32,
+                                                                int8_t, cutlass::layout::RowMajor, int8_t, cutlass::layout::ColumnMajor,
+                                                                int, cutlass::layout::RowMajor, cutlass::arch::OpMultiplyAddSaturate>;
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -1482,6 +1482,43 @@
+         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors,
+                                const std::string& prefix) override {
+             model.get_param_tensors(tensors, prefix);
++        }
++
++        // Only the text projection and token refiner are independent of
++        // the evolving AV latents, time and reference layout. End this runner
++        // session before sampling so their weights do not occupy denoiser VRAM.
++        bool prepare_video_context(sd::Tensor<float>& context, int n_threads) {
++            if (runner_started() || !flash_attn_enabled || sage_attn_enabled || weight_adapter ||
++                !sd_backend_is(runtime_backend, "CUDA") || config.audio_latent_channels <= 0 ||
++                config.hidden_size == config.text_dim || context.empty() || context.dim() < 2 ||
++                context.shape()[0] != config.text_dim) {
++                return true;
++            }
++            auto build = [&]() {
++                auto graph = new_graph_custom(H3_GRAPH_SIZE);
++                auto ctx   = get_context(graph);
++                ggml_build_forward_expand(graph, model.refine_context(&ctx, make_input(context)));
++                return graph;
++            };
++            auto result = restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, true), context.dim());
++            if (result.empty()) {
++                if (last_compute_status() == GGML_STATUS_ABORTED) {
++                    return false;
++                }
++                LOG_WARN("MiniMax-H3 video context unavailable, using inline refinement");
++                return true;
++            }
++            auto expected = context.shape();
++            expected[0]   = config.hidden_size;
++            if (result.shape() != expected) {
++                LOG_WARN("MiniMax-H3 video context shape mismatch, using inline refinement");
++                return true;
++            }
++            // The regular forward already accepts hidden-width text. Replace
++            // only this request's copy, never the conditioner's prompt cache.
++            context = std::move(result);
++            LOG_VERBOSE("MiniMax-H3 video context prepared once for %lld tokens", (long long)context.shape()[1]);
++            return true;
+         }
+
+         ggml_tensor* merge_av_latents(GGMLRunnerContext* runner_ctx, ggml_tensor* video, ggml_tensor* audio) const {
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -2127,6 +2127,18 @@
+             LOG_ERROR("cancelling generation before sampling");
+             return false;
+         }
++        // Splitting out text saves ~1.5 GiB of denoiser weights on H3.
++        // Amortize the extra upload session on 8+ steps with at least
++        // 4096 video tokens (H3 packs 2x2 spatial cells per token).
++        // CFG, LoRAs and hires passes keep their original graphs.
++        if (stage_h3 && !request.use_uncond && !latent_upscale_enabled && plan.high_noise_sample_steps <= 0 &&
++            plan.sigmas.size() >= 9 && int64_t(W) * H * T >= 4 * 4096 && sd_vid_gen_params->lora_count == 0) {
++            auto h3 = std::dynamic_pointer_cast<MiniMaxH3::MiniMaxH3Runner>(sd->diffusion_model);
++            if (h3 && (!h3->prepare_video_context(embeds.cond.c_crossattn, sd->n_threads) ||
++                       sd->get_cancel_flag() == SD_CANCEL_ALL)) {
++                return false;
++            }
++        }
+         LOG_VERBOSE("sample %dx%dx%d", W, H, T);
+         int64_t sampling_start         = ggml_time_ms();
+         const SDCondition no_condition;

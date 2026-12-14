@@ -94,5 +94,9 @@ int main() {
     compare(128, 64, 128, false);
     compare(129, 160, 320, true);
     compare(257, 160, 192, true, true);
+    // Reuse the same shared staging area across complete and partial copies.
+    compare(129, 128, 512, false);
+    compare(511, 128, 384, true, true);
+    compare(385, 96, 448, false, true);
     std::puts("W4A8 CUDA vs scalar reference: bit-exact");
 }

@@ -354,7 +354,27 @@ Small transfers, low memory, fewer than three configured threads, writable
 model mappings and disabled prefetch keep the original transfer path.
 Attention, projection kernels, sampling and VRAM admission stay unchanged.
 
+Patch 0097 reduces repeated work in MiniMax H3. On SM120+ with CUDA 12+
+the 128-row W4A8 kernel overlaps activation copies with weight unpacking,
+loads warp fragments directly from shared memory and converts pairs of
+finite E4M3 scales exactly through half. Scaling and accumulation stay
+in float, with one scale per group of 16. Short tiles and earlier devices
+keep the scalar loads and scale table. Run `minimax_w4a8_test.cu` against
+the scalar reference to check both paths and partially filled tiles.
+
+For staged H3 video with CUDA Flash Attention, a single fixed prompt can
+run its projection and text refiner once before denoising. The session
+ends before loading the remaining weights. Only the request's own text
+tensor changes. This saves about 1.49 GiB of simultaneous weight storage
+on Sulphur3. The second upload session costs time, so this path requires
+at least 4096 video tokens and eight sampling intervals. CFG, LoRAs,
+hires, SageAttention and multi-stage sampling keep inline refinement.
+
 To compare video builds, use identical model files, prompts, references,
 seed, attention backend and memory limits. Report process time separately
 from staging and sampling. Compare both decoded streams with FFmpeg
 `framemd5`, and repeat with a smaller VRAM budget to cover segmented runs.
+For thermal comparisons, record the change in the GPU energy counter per
+clip, initial and peak temperature, fan speed and time above a fixed
+temperature. Lower energy per clip can coexist with full power during
+denoising.
