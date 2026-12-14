@@ -117,6 +117,10 @@ func TestGGUFExpertTableLayout(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.Close()
+			if _, err := f.CheckedTensorDataOffset(); (tc.want == "" && err != nil) ||
+				(tc.want != "" && (!errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), tc.want))) {
+				t.Fatalf("direct reader: want %q, got %v", tc.want, err)
+			}
 			_, _, err = f.TensorReader("blk.0.ffn_gate_exps.weight")
 			if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("lazy reader: want %q, got %v", tc.want, err)
@@ -168,6 +172,17 @@ func TestRejectDuplicateGGUFMetadata(t *testing.T) {
 	_, err := ReadFileMetadata(writeTempFile(t, data.Bytes()), 0)
 	if !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "qwen4exp.expert_count") {
 		t.Fatalf("duplicate metadata accepted: %v", err)
+	}
+}
+
+func TestGGUFFutureVersion(t *testing.T) {
+	var b bytes.Buffer
+	b.WriteString("GGUF")
+	writeInternalRaw(t, &b, uint32(4))
+	writeInternalRaw(t, &b, uint64(0))
+	writeInternalRaw(t, &b, uint64(0))
+	if _, err := ReadFileMetadata(writeTempFile(t, b.Bytes()), 1); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("future layout accepted: %v", err)
 	}
 }
 

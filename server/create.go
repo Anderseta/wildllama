@@ -853,7 +853,20 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 
 	var layers []manifest.Layer
 	hasSplitGGUF := false
+	var primaryArch string
 	for _, layer := range baseLayers {
+		// Publish the corrected layer, not the stale digest from before
+		// rewriting. Never rewrite an individual part of a split GGUF.
+		if layer.GGUF != nil && len(layer.splitLayers) == 0 && layer.GGUF.Architecture() == "llama" &&
+			(layer.MediaType == manifest.MediaTypeImageModel || layer.MediaType == manifest.MediaTypeImageDraft) {
+			rewritten, changed, err := compatmigrate.RewriteLlama3MetadataLayer(layer.Layer)
+			if err != nil {
+				return err
+			}
+			if changed {
+				layer.Layer = rewritten
+			}
+		}
 		if len(layer.splitLayers) > 0 {
 			hasSplitGGUF = true
 			layers = append(layers, layer.splitLayers...)
@@ -863,23 +876,13 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 
 		if layer.GGUF != nil {
 			switch layer.MediaType {
-			case "application/vnd.ollama.image.model", manifest.MediaTypeImageDraft:
-				rewritten, changed, err := compatmigrate.RewriteLlama3MetadataLayer(layer.Layer)
-				if err != nil {
-					return err
-				}
-				if changed {
-					layer.Layer = rewritten
-				}
-			}
-
-			switch layer.MediaType {
 			case "application/vnd.ollama.image.model":
 				config.ModelFormat = cmp.Or(config.ModelFormat, "gguf")
 				config.ModelFamily = cmp.Or(config.ModelFamily, layer.GGUF.Architecture())
 				config.ModelType = cmp.Or(config.ModelType, format.HumanNumber(layer.parameterCount))
 				config.FileType = cmp.Or(config.FileType, layer.GGUF.FileType().String())
 				architecture := layer.GGUF.Architecture()
+				primaryArch = architecture
 				if !slices.Contains(config.ModelFamilies, architecture) {
 					config.ModelFamilies = append(config.ModelFamilies, architecture)
 				}
@@ -946,7 +949,11 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 	if format == manifest.FormatGGUF {
 		// On failure the conservative ggml default stands: it flags the model
 		// for inspection rather than failing the create.
-		if detected, err := compatmigrate.RunnerForManifest(name, &manifest.Manifest{Config: *configLayer, Layers: layers}); err != nil {
+		if !compatmigrate.NeedsRunnerInspection(primaryArch) {
+			// The primary was already validated. Avoid materializing its full
+			// tokenizer again when no conversion exists for this architecture.
+			runner = manifest.RunnerLlamaCPP
+		} else if detected, err := compatmigrate.RunnerForManifest(name, &manifest.Manifest{Config: *configLayer, Layers: layers}); err != nil {
 			slog.Warn("couldn't detect runner for created model", "model", name.DisplayShortest(), "error", err)
 		} else {
 			runner = detected

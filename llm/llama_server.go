@@ -4007,6 +4007,20 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	if w.observeProjectorMemoryLocked(b) {
 		return
 	}
+	// One mapping per expert tensor. Process plain native records before
+	// scanning for context and draft markers. Decorated lines still go
+	// through the full parser below.
+	if w.managedMappings && !w.hasContextBuffers && w.projectorState != "loading" {
+		if size, ok := managedRangeBytes(b); ok {
+			if w.buffers == nil {
+				w.buffers = make(map[memoryBufferKey]memoryBuffer)
+			}
+			key := managedWeightKey(w.draftLoading)
+			w.buffers[key] = memoryBuffer{bytes: vramAdd(w.buffers[key].bytes, size)}
+			w.buffersChanged = true
+			return
+		}
+	}
 	// The server logs both embedded and external drafts through the same
 	// pipe. Each has its own context, but only the target describes model
 	// placement and the device headroom before the first allocation.
@@ -4035,23 +4049,18 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		w.managedMappings = false
 		w.resetContextMemoryLocked()
 	}
-	// The indexer is another allocation from the same KV implementation. A
-	// stable group distinguishes even equal-sized caches without adding repeats.
-	if bytes.Contains(b, []byte("creating indexer KV cache")) {
-		w.kvCacheGroup = "indexer"
-	}
-	// The managed loader logs a separate CPU mapping per weight. Consume
-	// the common format without allocating regex captures for every range.
-	// Keep the generic parser for probes, projectors and other log formats.
-	if w.managedMappings && !w.hasContextBuffers && w.projectorState != "loading" {
-		if size, ok := managedRangeBytes(b); ok {
-			if w.buffers == nil {
-				w.buffers = make(map[memoryBufferKey]memoryBuffer)
+	// Full, sliding-window and indexer banks all use the same native
+	// component and backend. A repeated snapshot only replaces its own bank.
+	if bytes.Contains(b, []byte("KV cache")) {
+		if _, rest, ok := bytes.Cut(b, []byte("creating ")); ok {
+			switch {
+			case bytes.HasPrefix(rest, []byte("indexer KV cache")):
+				w.kvCacheGroup, w.lastKVBuffer = "indexer", nil
+			case bytes.HasPrefix(rest, []byte("non-SWA KV cache")):
+				w.kvCacheGroup, w.lastKVBuffer = "", nil
+			case bytes.HasPrefix(bytes.TrimLeft(rest, " \t"), []byte("SWA KV cache")):
+				w.kvCacheGroup, w.lastKVBuffer = "swa", nil
 			}
-			key := managedWeightKey(w.draftLoading)
-			w.buffers[key] = memoryBuffer{bytes: vramAdd(w.buffers[key].bytes, size)}
-			w.buffersChanged = true
-			return
 		}
 	}
 	// Skip the regular expressions (in particular the general buffer

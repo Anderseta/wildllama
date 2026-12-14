@@ -101,8 +101,8 @@ const expertCacheRetry = "mib expert cache after allocation failure; context unc
 var outOfMemorySubstrings = []string{
 	"out of memory",
 	"out of device memory",
-	"cudaMalloc failed",
-	"hipMalloc failed",
+	"cudamalloc failed",
+	"hipmalloc failed",
 	"failed to allocate",
 	"allocation failed",
 	"not enough memory",
@@ -143,7 +143,7 @@ func isRecoverableOutOfMemory(err error) bool {
 func IsOutOfMemoryMessage(msg string) bool {
 	msg = strings.ToLower(msg)
 	for _, needle := range outOfMemorySubstrings {
-		if strings.Contains(msg, strings.ToLower(needle)) {
+		if strings.Contains(msg, needle) {
 			return true
 		}
 	}
@@ -158,7 +158,7 @@ func isRecoverableOutOfMemoryMessage(msg string) bool {
 
 	lastLine = strings.ToLower(lastLine)
 	for _, needle := range recoverableOutOfMemorySubstrings {
-		if strings.Contains(lastLine, strings.ToLower(needle)) {
+		if strings.Contains(lastLine, needle) {
 			return true
 		}
 	}
@@ -177,7 +177,10 @@ func lastNonEmptyLine(msg string) string {
 
 func (w *StatusWriter) Write(b []byte) (int, error) {
 	w.observeActivity(b)
-	for _, raw := range bytes.Split(b, []byte{'\n'}) {
+	for raw := range bytes.SplitSeq(b, []byte{'\n'}) {
+		if len(raw) == 0 || plainMappedWeightLine(raw) {
+			continue
+		}
 		line := strings.TrimRight(string(raw), " \t\r")
 		if line == "" {
 			continue

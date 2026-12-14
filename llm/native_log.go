@@ -28,31 +28,49 @@ func newNativeLogFilter(out io.Writer) io.Writer {
 }
 
 func (w *nativeLogFilter) Write(b []byte) (int, error) {
-	total := len(b)
-	for len(b) > 0 {
-		n := len(b)
-		complete := false
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			n, complete = i+1, true
+	// Pass contiguous ranges through in one write. Splitting every line
+	// forces the memory ledger to lock and rebuild after every MoE tensor.
+	start := 0
+	continuing := w.continuation
+	flush := func(end int) (int, error) {
+		if end == start {
+			return end, nil
 		}
-		line := b[:n]
-		if !w.continuation {
-			w.discard = bytes.HasPrefix(line, []byte(nativeGraphLogPrefix))
+		n, err := w.inner.Write(b[start:end])
+		if err == nil && n != end-start {
+			err = io.ErrShortWrite
 		}
-		if !w.discard {
-			written, err := w.inner.Write(line)
-			if err == nil && written != len(line) {
-				err = io.ErrShortWrite
+		if err != nil {
+			// Only bytes actually consumed can affect the next line boundary.
+			if n == 0 {
+				w.continuation = start == 0 && continuing
+			} else {
+				w.continuation = b[start+n-1] != '\n'
 			}
-			if err != nil {
-				return total - len(b) + written, err
-			}
-		}
-		b = b[n:]
-		w.continuation = !complete
-		if complete {
 			w.discard = false
 		}
+		return start + n, err
 	}
-	return total, nil
+	for at := 0; at < len(b); {
+		if !w.continuation && bytes.HasPrefix(b[at:], []byte(nativeGraphLogPrefix)) {
+			if n, err := flush(at); err != nil {
+				return n, err
+			}
+			w.discard = true
+		}
+		i := bytes.IndexByte(b[at:], '\n')
+		if i < 0 {
+			w.continuation = true
+			if w.discard {
+				return len(b), nil
+			}
+			break
+		}
+		at += i + 1
+		if w.discard {
+			start = at
+		}
+		w.continuation, w.discard = false, false
+	}
+	return flush(len(b))
 }

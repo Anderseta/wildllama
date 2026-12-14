@@ -316,6 +316,42 @@ func readCreatedModelConfig(t *testing.T, name string) model.ConfigV2 {
 	return cfg
 }
 
+func TestCreateModelPublishesCorrectedLlama3GGUF(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	tokens := make([]string, 128010)
+	tokens[128006], tokens[128009] = "<|start_header_id|>", "<|eot_id|>"
+	_, old := createBinFile(t, gguftest.KV{
+		"general.architecture": "llama", "tokenizer.ggml.tokens": tokens,
+		"tokenizer.ggml.eos_token_id": uint32(128001),
+	}, []*gguftest.Tensor{{Name: "token_embd.weight", Type: gguf.TensorTypeF32, Shape: []uint64{1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))}})
+	layers, err := ggufLayersWithMediaType(old, "test.gguf", "", func(api.ProgressResponse) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := model.ParseName("test-create-llama3-fix:latest")
+	if err := createModel(t.Context(), api.CreateRequest{Model: name.String()}, name, layers, new(model.ConfigV2), func(api.ProgressResponse) {}); err != nil {
+		t.Fatal(err)
+	}
+	mf, err := manifest.ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mf.Layers) == 0 || mf.Layers[0].Digest == old {
+		t.Fatal("published the uncorrected model")
+	}
+	path, err := manifest.BlobsPath(mf.Layers[0].Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := gguf.ReadFileMetadata(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if md.Uint("tokenizer.ggml.eos_token_id") != 128009 || md.String("tokenizer.ggml.pre") != "llama-bpe" || md.NumTensors() != 1 {
+		t.Fatalf("unexpected corrected GGUF: eos=%d pre=%q tensors=%d", md.Uint("tokenizer.ggml.eos_token_id"), md.String("tokenizer.ggml.pre"), md.NumTensors())
+	}
+}
+
 func TestCreateModelInfersGGUFFileTypesWithoutRewrite(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 

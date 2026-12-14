@@ -200,6 +200,9 @@ func (w *StatusWriter) observeActivityLine(line []byte, now int64) {
 	previousReserve, previousDenial := w.kvReserveDiagnostic, w.lastCUDAReservation
 	w.lastCUDAReservation = ""
 	w.kvReserveDiagnostic = ""
+	if plainMappedWeightLine(line) {
+		return
+	}
 	if bytes.HasPrefix(line, []byte("KV growth: keeping ")) {
 		w.kvReserveDiagnostic = string(bytes.TrimSpace(line))
 	} else if bytes.HasPrefix(line, []byte("host spill denied")) {

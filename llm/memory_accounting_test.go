@@ -10,6 +10,44 @@ import (
 	"github.com/ollama/ollama/ml"
 )
 
+func TestMoESlidingWindowBanks(t *testing.T) {
+	const mib = 1 << 20
+	const full = "llama_kv_cache_iswa: creating non-SWA KV cache, size = 65536 cells\n"
+	const window = "llama_kv_cache_iswa: creating     SWA KV cache, size = 2560 cells\n"
+	const begin = "llama_context: constructing llama_context\n"
+	const draft = "common_speculative_init_result: loading draft model 'dflash'\n"
+	const ready = "srv load_model: speculative decoding context initialized\n"
+	const snapshot = "llama_kv_cache: CUDA0 KV buffer size = 20.00 MiB\n"
+	const transcript = "load_tensors: CUDA0 model buffer size = 200.00 MiB\n" + begin +
+		"impl: CUDA0 MoE cache size = 32.00 MiB for 8192.00 MiB of host experts\n" +
+		full + snapshot + "KV growth: 2048 initial cells, 65536 logical cells, 80.00 MiB virtual capacity\n" +
+		window + snapshot + snapshot + "llama_kv_cache: CPU KV buffer size = 10.00 MiB\n" +
+		draft + begin + full + snapshot + window + snapshot + ready
+	for _, step := range []int{1, 21, len(transcript)} {
+		runner, w := kvRuntimeFixture()
+		for range 2 {
+			for at := 0; at < len(transcript); at += step {
+				_, _ = io.WriteString(w, transcript[at:min(at+step, len(transcript))])
+			}
+			got := runner.RuntimeMemory()
+			if got.GPU.KVBytes != 80*mib || got.Host.KVBytes != 10*mib || got.KVCapacityBytes != 150*mib {
+				t.Fatalf("width %d: %+v", step, got)
+			}
+			if total, gpu := runner.MemorySize(); total != 322*mib || gpu != 312*mib {
+				t.Fatalf("width %d: %d/%d", step, total/mib, gpu/mib)
+			}
+		}
+		_, _ = io.WriteString(w, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":10485760,\"host_bytes\":0,\"capacity_bytes\":104857600}\n")
+		if total, gpu := runner.MemorySize(); gpu != 282*mib || total != gpu {
+			t.Fatalf("target commitment lost draft or counted SWA twice: %d/%d", total/mib, gpu/mib)
+		}
+		_, _ = io.WriteString(w, begin+snapshot)
+		if total, gpu := runner.MemorySize(); gpu != 220*mib || total != gpu {
+			t.Fatalf("old banks survived replacement: %d/%d", total/mib, gpu/mib)
+		}
+	}
+}
+
 func TestManagedExpertReplaceDraft(t *testing.T) {
 	const mib = 1 << 20
 	runner, w := kvRuntimeFixture()

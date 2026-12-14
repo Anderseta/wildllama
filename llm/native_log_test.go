@@ -8,6 +8,56 @@ import (
 	"testing"
 )
 
+type logRangeWriter struct {
+	bytes.Buffer
+	calls int
+	limit int
+}
+
+func (w *logRangeWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.limit > 0 {
+		p = p[:min(len(p), w.limit)]
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestMoELogRanges(t *testing.T) {
+	kept := strings.Repeat("load_tensors: CPU_Mapped model buffer size = 25.00 MiB\n", 50)
+	filtered := nativeGraphLogPrefix + " hidden\n"
+	out := &logRangeWriter{}
+	w := nativeLogFilter{inner: out}
+	data := []byte(kept + filtered + filtered + kept)
+	if n, err := w.Write(data); err != nil || n != len(data) || out.calls != 2 || out.String() != kept+kept {
+		t.Fatalf("contiguous writes %d, bytes %d, err %v", out.calls, n, err)
+	}
+	out.Reset()
+	out.limit = 4
+	data = []byte(filtered + "err " + filtered)
+	n, err := w.Write(data)
+	if !errors.Is(err, io.ErrShortWrite) || n != len(filtered)+4 {
+		t.Fatalf("consumed %d: %v", n, err)
+	}
+	out.limit = 0
+	if _, err := w.Write(data[n:]); err != nil || out.String() != "err "+filtered {
+		t.Fatalf("retry changed partial line: %q", out.String())
+	}
+}
+
+func TestMoELogPreservesMixedErrors(t *testing.T) {
+	for _, line := range []string{
+		"out of memory load_tensors: CPU_Mapped model buffer size = 10.00 MiB",
+		"CUDA error: out of memory load_tensors: CPU_Mapped model buffer size = 10.00 MiB",
+		"load_tensors: CPU_Mapped model buffer size = 10.00 MiB CUDA error: out of memory",
+	} {
+		status := NewStatusWriter(io.Discard)
+		_, _ = io.WriteString(status, line+"\n")
+		if !IsOutOfMemoryMessage(status.LastError()) || !IsOutOfMemoryMessage(status.memoryFailureSince(0)) {
+			t.Fatalf("missed error on buffer line %q", line)
+		}
+	}
+}
+
 func TestNativeLogFilterChunks(t *testing.T) {
 	graph := nativeGraphLogPrefix + " nodes = 70 (changed = 0), splits = 1\n"
 	before := "load_tensors: offloaded 66/66 layers to GPU\n"
@@ -72,6 +122,24 @@ func TestNativeLogFilterWriteError(t *testing.T) {
 		if n, err := w.Write([]byte("CUDA error: failure\n")); n != 0 || !errors.Is(err, want) {
 			t.Fatalf("Write = %d, %v, want 0, %v", n, err, want)
 		}
+	}
+}
+
+func BenchmarkExpertLoadLog(b *testing.B) {
+	runner, writer := kvRuntimeFixture()
+	writer.inner = NewStatusWriter(io.Discard)
+	filter := &nativeLogFilter{inner: writer}
+	data := []byte("moe_ram: host weight budget = 48318382080 bytes\n" +
+		"load_tensors: CUDA0 model buffer size = 5880.00 MiB\n" +
+		strings.Repeat("0.03.312.233 I load_tensors:   CPU_Mapped model buffer size = 128.00 MiB\n", 256))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := filter.Write(data); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if total, gpu := runner.MemorySize(); total != (32768+5880)<<20 || gpu != 5880<<20 {
+		b.Fatal("incorrect totals")
 	}
 }
 

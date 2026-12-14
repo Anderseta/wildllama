@@ -243,6 +243,11 @@ func EnsureLocalCompatibilityMigration(name model.Name) (bool, error) {
 // unsupportedSourceLayer reports a source layer type the conversion would
 // silently drop from the converted child (see copyAncillaryLayers).
 func unsupportedSourceLayer(source *manifest.Manifest) (string, bool) {
+	if hasModelShards(source) {
+		// Conversion writes a single weight file. Reading just the last part
+		// would silently omit all tensors from the preceding shards.
+		return manifest.MediaTypeImageModel, true
+	}
 	for _, layer := range source.Layers {
 		switch layer.MediaType {
 		case manifest.MediaTypeImageAdapter, manifest.MediaTypeImageEmbed:
@@ -250,6 +255,19 @@ func unsupportedSourceLayer(source *manifest.Manifest) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func hasModelShards(source *manifest.Manifest) bool {
+	seen := false
+	for _, layer := range source.Layers {
+		if layer.MediaType == manifest.MediaTypeImageModel {
+			if seen {
+				return true
+			}
+			seen = true
+		}
+	}
+	return false
 }
 
 func lockCompatibilityMigration(name model.Name) func() {
@@ -330,10 +348,20 @@ func migrationSourceFromManifest(parent *manifest.Manifest) (*manifest.Manifest,
 	return source, refs, false, nil
 }
 
+// NeedsRunnerInspection lets the importer reuse an already validated primary
+// GGUF header. Unknown architectures retain the complete inspection path.
+func NeedsRunnerInspection(architecture string) bool {
+	arch := strings.ToLower(strings.TrimSpace(architecture))
+	return arch == "" || arch == "unknown" || len(migratorsByArchitecture[arch]) > 0
+}
+
 // RunnerForManifest reports the runner a GGUF manifest should carry: ggml when
 // a compatibility detector fires, llamacpp otherwise. It reads GGUF headers
 // only, so it is cheap enough to run whenever a manifest is written.
 func RunnerForManifest(source model.Name, mf *manifest.Manifest) (string, error) {
+	if hasModelShards(mf) {
+		return manifest.RunnerLlamaCPP, nil
+	}
 	src, err := loadSourceModelFromManifest(source, mf)
 	if err != nil {
 		return "", err
@@ -361,16 +389,11 @@ func compatibilityMigratorForSource(src *SourceModel) Migrator {
 }
 
 func sourceTensorHasPrefix(src *SourceModel, prefix string) bool {
-	for _, tensor := range src.GGUF.TensorInfos() {
-		if strings.HasPrefix(tensor.Name, prefix) {
-			return true
-		}
-	}
-	return false
+	return src.GGUF.HasTensorPrefix(prefix)
 }
 
 func sourceTensorExists(src *SourceModel, name string) bool {
-	return src.GGUF.TensorInfo(name).Valid()
+	return src.GGUF.HasTensor(name)
 }
 
 func sourceTensorShape(src *SourceModel, name string) ([]uint64, bool) {

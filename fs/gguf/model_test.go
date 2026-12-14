@@ -37,6 +37,88 @@ func TestReadModelRejectsInvalidStandaloneSplitMetadata(t *testing.T) {
 	}
 }
 
+func TestExpertIndexPartialIterationAndIsolation(t *testing.T) {
+	const count = 520
+	tensors := make([]*gguftest.Tensor, count)
+	for i := range tensors {
+		tensors[i] = &gguftest.Tensor{Name: fmt.Sprintf("blk.%d.ffn_down_exps.weight", i), Type: gguf.TensorTypeF32, Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))}
+	}
+	f, err := gguf.Open(writeMetadataFixture(t, gguftest.KV{"general.architecture": "qwen4exp"}, tensors))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for i, ti := range f.TensorInfos() {
+		ti.Shape[0] = 7
+		if i == 127 {
+			break
+		}
+	}
+	if !f.HasTensor(tensors[0].Name) || !f.HasTensor(tensors[count-1].Name) || f.HasTensor("absent") {
+		t.Fatal("lookups after a partial read failed")
+	}
+	if !f.HasTensorPrefix("blk.412.ffn_down") || f.HasTensorPrefix("blk.520.") {
+		t.Fatal("incorrect expert prefix match")
+	}
+	if _, err := f.CheckedTensorDataOffset(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range tensors {
+		ti := f.TensorInfo(want.Name)
+		if ti.Name != want.Name || !slices.Equal(ti.Shape, []uint64{1}) {
+			t.Fatalf("unexpected descriptor for %s: %+v", want.Name, ti)
+		}
+		ti.Shape[0] = 5
+	}
+	got, r, err := f.TensorReader(tensors[0].Name)
+	if err != nil || got.NumBytes() != 4 || r == nil {
+		t.Fatalf("validated shape changed: %+v, %v", got, err)
+	}
+}
+
+func BenchmarkExpertLookup(b *testing.B) {
+	benchmarkExpertLookup(b, false)
+}
+
+func BenchmarkExpertExists(b *testing.B) {
+	benchmarkExpertLookup(b, true)
+}
+
+func benchmarkExpertLookup(b *testing.B, existsOnly bool) {
+	const count = 1024
+	names := make([]string, count)
+	tensors := make([]*gguftest.Tensor, count)
+	for i := range names {
+		names[i] = fmt.Sprintf("blk.%d.ffn_down.%d.weight", i/32, i%32)
+		tensors[i] = &gguftest.Tensor{Name: names[i], Type: gguf.TensorTypeF32, Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))}
+	}
+	path := writeMetadataFixture(b, gguftest.KV{"general.architecture": "qwen4exp"}, tensors)
+	f, err := gguf.Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	f.TensorDataOffset()
+	b.ReportAllocs()
+	if existsOnly {
+		for b.Loop() {
+			for _, name := range names {
+				if !f.HasTensor(name) {
+					b.Fatal(name)
+				}
+			}
+		}
+		return
+	}
+	for b.Loop() {
+		for _, name := range names {
+			if !f.TensorInfo(name).Valid() {
+				b.Fatal(name)
+			}
+		}
+	}
+}
+
 func BenchmarkReadExpertMetadata(b *testing.B) {
 	var tensors []*gguftest.Tensor
 	for i := range 1024 {

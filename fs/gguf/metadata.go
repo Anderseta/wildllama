@@ -135,7 +135,11 @@ func (f *File) validateTensorTable(fileSize int64, names map[string]struct{}) (u
 		if tensor.Offset != next {
 			return 0, 0, fmt.Errorf("%w GGUF tensor %q has offset %d, expected %d", ErrUnsupported, tensor.Name, tensor.Offset, next)
 		}
-		_, size, err := f.tensorRange(tensor, fileSize)
+		n, ok := tensor.numValues()
+		if !ok || uint64(n) > math.MaxUint64-parameterCount {
+			return 0, 0, fmt.Errorf("%w parameter count overflows", ErrUnsupported)
+		}
+		_, size, err := f.tensorRange(tensor, n, fileSize)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -143,10 +147,6 @@ func (f *File) validateTensorTable(fileSize int64, names map[string]struct{}) (u
 		// a uint32 alignment mask and summing disjoint sizes fit in uint64.
 		next = (next + uint64(size) + mask) &^ mask
 		tensorBytes += uint64(size)
-		n := tensor.NumValues()
-		if n < 0 || uint64(n) > math.MaxUint64-parameterCount {
-			return 0, 0, fmt.Errorf("%w parameter count overflows", ErrUnsupported)
-		}
 		parameterCount += uint64(n)
 	}
 	return tensorBytes, parameterCount, nil

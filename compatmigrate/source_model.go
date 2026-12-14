@@ -54,6 +54,11 @@ func loadSourceModelFromManifest(source model.Name, mf *manifest.Manifest) (*Sou
 	if err != nil {
 		return nil, err
 	}
+	offset, err := g.CheckedTensorDataOffset()
+	if err != nil {
+		g.Close()
+		return nil, fmt.Errorf("validate GGUF source model: %w", err)
+	}
 
 	src := &SourceModel{
 		Source:         source,
@@ -62,7 +67,7 @@ func loadSourceModelFromManifest(source model.Name, mf *manifest.Manifest) (*Sou
 		GGUFPath:       modelPath,
 		GGUF:           g,
 		GGUFData:       g.ReaderAt(),
-		GGUFDataOffset: g.TensorDataOffset(),
+		GGUFDataOffset: offset,
 	}
 
 	if projectorDigest != "" {
@@ -81,7 +86,11 @@ func loadSourceModelFromManifest(source model.Name, mf *manifest.Manifest) (*Sou
 		src.ProjectorPath = projectorPath
 		src.ProjectorGGUF = projector
 		src.ProjectorData = projector.ReaderAt()
-		src.ProjectorDataOffset = projector.TensorDataOffset()
+		src.ProjectorDataOffset, err = projector.CheckedTensorDataOffset()
+		if err != nil {
+			src.Close()
+			return nil, fmt.Errorf("validate GGUF source projector: %w", err)
+		}
 	}
 
 	return src, nil

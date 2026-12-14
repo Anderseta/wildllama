@@ -29,11 +29,11 @@ func readAllProjectorTensors(src *SourceModel) ([]*sourceTensor, error) {
 }
 
 func readSourceTensors(path string, g *gguf.File, readerAt io.ReaderAt, dataOffset int64) ([]*sourceTensor, error) {
-	var tensors []*sourceTensor
+	if _, err := g.CheckedTensorDataOffset(); err != nil {
+		return nil, err
+	}
+	tensors := make([]*sourceTensor, 0, g.NumTensors())
 	for _, info := range g.TensorInfos() {
-		if !info.Valid() {
-			continue
-		}
 		tensors = append(tensors, &sourceTensor{
 			path:       path,
 			readerAt:   readerAt,

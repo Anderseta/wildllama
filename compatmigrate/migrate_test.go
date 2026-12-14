@@ -25,6 +25,58 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+func TestSplitGGUFRunnerSelection(t *testing.T) {
+	mf := &manifest.Manifest{Layers: []manifest.Layer{
+		{MediaType: manifest.MediaTypeImageModel},
+		{MediaType: manifest.MediaTypeImageModel},
+	}}
+	if _, skip := unsupportedSourceLayer(mf); !skip {
+		t.Fatal("single-file migration would omit model shards")
+	}
+	if runner, err := RunnerForManifest(model.ParseName("split:latest"), mf); err != nil || runner != manifest.RunnerLlamaCPP {
+		t.Fatalf("split model runner: %q, %v", runner, err)
+	}
+	mf.Layers[1].MediaType = manifest.MediaTypeImageDraft
+	if _, skip := unsupportedSourceLayer(mf); skip {
+		t.Fatal("draft counted as a primary shard")
+	}
+	for _, arch := range []string{"llama", "  QWEN35MOE  ", "", "unknown"} {
+		if !NeedsRunnerInspection(arch) {
+			t.Fatalf("skipped inspection for %q", arch)
+		}
+	}
+	if NeedsRunnerInspection("fixture-no-migration") {
+		t.Fatal("requested a second read for an architecture without a migrator")
+	}
+}
+
+func TestGGUFMigrationRejectsTruncatedSources(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	layer := writeFixtureGGUFLayer(t, outKV{"general.architecture": "qwen35moe"}, []*outTensor{fixtureTensor("blk.0.ffn_up_exps.weight", gguf.TensorTypeF32, []uint64{4, 2, 2})})
+	path, err := manifest.BlobsPath(layer.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep every descriptor readable and truncate only the weight data.
+	bad, err := manifest.NewLayer(bytes.NewReader(data[:len(data)-64]), manifest.MediaTypeImageModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projector := bad
+	projector.MediaType = manifest.MediaTypeImageProjector
+	for _, layers := range [][]manifest.Layer{{bad}, {layer, projector}} {
+		src, err := loadSourceModelFromManifest(model.ParseName("broken:latest"), &manifest.Manifest{Layers: layers})
+		if err == nil {
+			src.Close()
+			t.Fatal("accepted truncated input")
+		}
+	}
+}
+
 func TestEnsureLocalCompatibilityMigrationAppendsToExistingManifestList(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	registerTestCompatMigrator(t)

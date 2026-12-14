@@ -61,7 +61,10 @@ func (r *sourceTensorRow) WriteTo(w io.Writer) (int64, error) {
 		}
 		defer g.Close()
 		readerAt = g.ReaderAt()
-		dataOffset = g.TensorDataOffset()
+		dataOffset, err = g.CheckedTensorDataOffset()
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	b := make([]byte, rowBytes)

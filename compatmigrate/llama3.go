@@ -81,11 +81,15 @@ func RewriteLlama3MetadataLayer(layer manifest.Layer) (manifest.Layer, bool, err
 	}
 	defer g.Close()
 
+	offset, err := g.CheckedTensorDataOffset()
+	if err != nil {
+		return manifest.Layer{}, false, err
+	}
 	src := &SourceModel{
 		GGUFPath:       path,
 		GGUF:           g,
 		GGUFData:       g.ReaderAt(),
-		GGUFDataOffset: g.TensorDataOffset(),
+		GGUFDataOffset: offset,
 	}
 	if !llama3NeedsMetadataFix(src) {
 		return layer, false, nil
@@ -122,7 +126,7 @@ func llama3NeedsMetadataFix(src *SourceModel) bool {
 }
 
 func llama3TokenAt(src *SourceModel, index int, want string) bool {
-	tokens := src.GGUF.KeyValue("tokenizer.ggml.tokens").Strings()
+	tokens, _ := src.GGUF.KeyValue("tokenizer.ggml.tokens").Any().([]string)
 	return index >= 0 && index < len(tokens) && tokens[index] == want
 }
 

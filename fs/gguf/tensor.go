@@ -2,6 +2,7 @@ package gguf
 
 import (
 	"log/slog"
+	"math/bits"
 	"strings"
 )
 
@@ -25,18 +26,15 @@ func (ti TensorInfo) NumValues() int64 {
 }
 
 func (ti TensorInfo) numValues() (int64, bool) {
-	var numItems int64 = 1
+	var numItems uint64 = 1
 	for _, dim := range ti.Shape {
-		if dim > maxInt64() {
+		hi, lo := bits.Mul64(numItems, dim)
+		if dim > maxInt64() || hi != 0 || lo > maxInt64() {
 			return 0, false
 		}
-		n := int64(dim)
-		if n != 0 && numItems > int64(maxInt64())/n {
-			return 0, false
-		}
-		numItems *= n
+		numItems = lo
 	}
-	return numItems, true
+	return int64(numItems), true
 }
 
 // NumBytes returns the number of bytes in the tensor.
@@ -53,7 +51,10 @@ func (ti TensorInfo) numBytes() (int64, bool) {
 	if !ok {
 		return 0, false
 	}
+	return ti.bytesForValues(numValues)
+}
 
+func (ti TensorInfo) bytesForValues(numValues int64) (int64, bool) {
 	typeSize := ti.Type.typeSize()
 	blockSize := ti.Type.blockSize()
 	if typeSize == 0 || blockSize == 0 {
@@ -67,16 +68,17 @@ func (ti TensorInfo) numBytes() (int64, bool) {
 		}
 		rowSize = int64(ti.Shape[0])
 	}
-	if rowSize%blockSize != 0 {
+	// All supported GGML block sizes are powers of two.
+	if rowSize&(blockSize-1) != 0 {
 		return 0, false
 	}
 
-	blocks := numValues / blockSize
-	if blocks > int64(maxInt64())/typeSize {
+	blocks := uint64(numValues) >> bits.TrailingZeros64(uint64(blockSize))
+	hi, lo := bits.Mul64(blocks, uint64(typeSize))
+	if hi != 0 || lo > maxInt64() {
 		return 0, false
 	}
-
-	return blocks * typeSize, true
+	return int64(lo), true
 }
 
 func (ti TensorInfo) LogValue() slog.Value {

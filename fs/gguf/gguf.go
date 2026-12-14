@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 )
 
 const (
@@ -47,10 +48,13 @@ type File struct {
 	dataAlignment uint64
 	tableChecked  bool
 
-	file     *os.File
-	reader   *bufferedReader
-	bts      []byte
-	shapeBuf []uint64
+	file        *os.File
+	reader      *bufferedReader
+	bts         []byte
+	shapeBuf    []uint64
+	nameBuf     strings.Builder
+	indexOnce   sync.Once
+	tensorIndex map[string]int
 
 	maxArraySize int
 	byteOrder    binary.ByteOrder
@@ -91,7 +95,7 @@ func (f *File) readHeader() (err error) {
 		return err
 	}
 
-	if f.Version < 1 {
+	if f.Version < 1 || f.Version > 3 {
 		return fmt.Errorf("%w version %v", ErrUnsupported, f.Version)
 	}
 
@@ -151,7 +155,7 @@ func (f *File) readTensor() (TensorInfo, error) {
 			if dims <= MaxTensorDims {
 				end := start + 8*int(dims) + 12
 				if end <= len(buf) {
-					tensor, err := f.decodeTensor(string(buf[8:start-4]), dims, buf[start:end])
+					tensor, err := f.decodeTensor(f.tensorName(buf[8:start-4]), dims, buf[start:end])
 					_ = f.reader.discard(end)
 					return tensor, err
 				}
@@ -180,6 +184,22 @@ func (f *File) readTensor() (TensorInfo, error) {
 	return f.decodeTensor(name, dims, fields)
 }
 
+// Pack the common short names in bounded, immutable chunks. A single
+// returned expert name can keep at most one chunk alive after Close.
+func (f *File) tensorName(raw []byte) string {
+	const chunk = 4096
+	if f.tensors.count < 128 || len(raw) == 0 || len(raw) > chunk {
+		return string(raw)
+	}
+	if f.nameBuf.Cap()-f.nameBuf.Len() < len(raw) {
+		f.nameBuf.Reset()
+		f.nameBuf.Grow(chunk)
+	}
+	first := f.nameBuf.Len()
+	f.nameBuf.Write(raw)
+	return f.nameBuf.String()[first:]
+}
+
 func (f *File) decodeTensor(name string, dims uint32, fields []byte) (TensorInfo, error) {
 	width := int(dims) * 8
 	// Small, independent slabs avoid a heap object per expert tensor.
@@ -203,6 +223,12 @@ func (f *File) decodeTensor(name string, dims uint32, fields []byte) (TensorInfo
 	}
 	if _, ok := ti.numValues(); !ok {
 		return TensorInfo{}, fmt.Errorf("%w tensor %q element count overflows", ErrUnsupported, ti.Name)
+	}
+	if f.tensorIndex != nil {
+		// The lazy reader appends this descriptor immediately after return.
+		if _, found := f.tensorIndex[name]; !found {
+			f.tensorIndex[name] = len(f.tensors.values)
+		}
 	}
 	return ti, nil
 }
@@ -611,7 +637,41 @@ func (f *File) finishKeyValues() {
 }
 
 func (f *File) TensorInfo(name string) TensorInfo {
-	if index := slices.IndexFunc(f.tensors.values, func(t TensorInfo) bool {
+	return cloneTensorInfo(f.tensorInfo(name))
+}
+
+// HasTensor avoids copying the shape for migration capability checks.
+func (f *File) HasTensor(name string) bool {
+	return f.tensorInfo(name).Valid()
+}
+
+// HasTensorPrefix scans only names, without copying descriptor shapes.
+func (f *File) HasTensorPrefix(prefix string) bool {
+	f.finishKeyValues()
+	for _, t := range f.tensors.All() {
+		if strings.HasPrefix(t.Name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *File) tensorInfo(name string) TensorInfo {
+	// Build an index only on named lookups in larger tables. Sequential
+	// metadata reads and small auxiliary heads need no additional map.
+	if len(f.tensors.values) >= 128 {
+		f.indexOnce.Do(func() {
+			f.tensorIndex = make(map[string]int, len(f.tensors.values))
+			for i, t := range f.tensors.values {
+				if _, found := f.tensorIndex[t.Name]; !found {
+					f.tensorIndex[t.Name] = i
+				}
+			}
+		})
+		if i, ok := f.tensorIndex[name]; ok {
+			return f.tensors.values[i]
+		}
+	} else if index := slices.IndexFunc(f.tensors.values, func(t TensorInfo) bool {
 		return t.Name == name
 	}); index >= 0 {
 		return f.tensors.values[index]
@@ -649,7 +709,60 @@ func (f *File) ReaderAt() io.ReaderAt {
 
 func (f *File) TensorInfos() iter.Seq2[int, TensorInfo] {
 	f.finishKeyValues()
-	return f.tensors.All()
+	return func(yield func(int, TensorInfo) bool) {
+		// Do not let a caller mutate the validated table through Shape.
+		var shapes []uint64
+		for i, t := range f.tensors.All() {
+			if n := len(t.Shape); n > 0 {
+				if len(shapes) < n {
+					shapes = make([]uint64, min(64, f.tensors.count)*MaxTensorDims)
+				}
+				copy(shapes, t.Shape)
+				t.Shape, shapes = shapes[:n:n], shapes[n:]
+			}
+			if !yield(i, t) {
+				return
+			}
+		}
+	}
+}
+
+// CheckedTensorDataOffset validates all descriptor ranges for clients that
+// stream weight data through ReaderAt instead of calling TensorReader.
+func (f *File) CheckedTensorDataOffset() (int64, error) {
+	offset := f.TensorDataOffset()
+	if err := f.Err(); err != nil {
+		return 0, err
+	}
+	if f.tableChecked {
+		return offset, nil
+	}
+	stat, err := f.file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if err := f.checkTable(stat.Size()); err != nil {
+		return 0, err
+	}
+	return offset, nil
+}
+
+func (f *File) checkTable(size int64) error {
+	if f.tableChecked {
+		return nil
+	}
+	keys := make(map[string]struct{}, len(f.keyValues.values))
+	for _, kv := range f.keyValues.values {
+		if _, found := keys[kv.Key]; found {
+			return fmt.Errorf("%w duplicate GGUF metadata key %q", ErrUnsupported, kv.Key)
+		}
+		keys[kv.Key] = struct{}{}
+	}
+	if _, _, err := f.validateTensorTable(size, nil); err != nil {
+		return err
+	}
+	f.tableChecked = true
+	return nil
 }
 
 func (f *File) TensorReader(name string) (TensorInfo, io.Reader, error) {
@@ -670,13 +783,10 @@ func (f *File) TensorReader(name string) (TensorInfo, io.Reader, error) {
 	if err != nil {
 		return TensorInfo{}, nil, err
 	}
-	if !f.tableChecked {
-		if _, _, err := f.validateTensorTable(fileInfo.Size(), nil); err != nil {
-			return TensorInfo{}, nil, err
-		}
-		f.tableChecked = true
+	if err := f.checkTable(fileInfo.Size()); err != nil {
+		return TensorInfo{}, nil, err
 	}
-	offset, numBytes, err := f.tensorRange(t, fileInfo.Size())
+	offset, numBytes, err := f.tensorRange(t, t.NumValues(), fileInfo.Size())
 	if err != nil {
 		return TensorInfo{}, nil, err
 	}
@@ -684,9 +794,9 @@ func (f *File) TensorReader(name string) (TensorInfo, io.Reader, error) {
 	return t, io.NewSectionReader(f.file, offset, numBytes), nil
 }
 
-func (f *File) tensorRange(tensor TensorInfo, fileSize int64) (int64, int64, error) {
-	numBytes, ok := tensor.numBytes()
-	if !ok || numBytes == 0 {
+func (f *File) tensorRange(tensor TensorInfo, values, fileSize int64) (int64, int64, error) {
+	numBytes, ok := tensor.bytesForValues(values)
+	if values <= 0 || !ok || numBytes == 0 {
 		return 0, 0, fmt.Errorf("%w tensor %q size overflows", ErrUnsupported, tensor.Name)
 	}
 	if tensor.Offset > maxInt64() {
