@@ -667,6 +667,21 @@ func TestCreateModelGroupsSplitGGUFWithUnknownShardMetadata(t *testing.T) {
 	}
 }
 
+func TestCreateRejectsUnsupportedGGUFLayout(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var s Server
+	_, digest := createBinFile(t, gguftest.KV{"general.alignment": uint32(24)}, nil)
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{
+		Model:  "misaligned-model",
+		Files:  map[string]string{"model.gguf": digest},
+		Stream: &stream,
+	})
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "alignment") {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestCreateModelRejectsMalformedStandaloneSplitGGUF(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	files := map[string]string{
