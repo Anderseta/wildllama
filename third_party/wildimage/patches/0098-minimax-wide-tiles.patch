@@ -1,0 +1,249 @@
+diff --git a/src/core/cuda/w4_mma.h b/src/core/cuda/w4_mma.h
+--- a/src/core/cuda/w4_mma.h
++++ b/src/core/cuda/w4_mma.h
+@@ -17,7 +17,7 @@
+     }
+
+     template <int M, int N, int K, bool striped = false>
+-    static __global__ void __launch_bounds__(256, 3) w4a8(
++    static __global__ void __launch_bounds__(256, (N == 128 ? 2 : 3)) w4a8(
+         const uint8_t* __restrict__ w,
+         const int8_t* __restrict__ x,
+         const float* __restrict__ xs,
+@@ -36,7 +36,21 @@
+         const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+         __shared__ int cb[16];
+         __shared__ float cbscale;
+-        if (tid == 0) {
++        if constexpr (N == 128 && !striped) {
++            // Smaller weight matrices use the first half warp for the
++            // codebook instead of a serial reduction in a single lane.
++            if (tid < 16) {
++                const float v = codebook[tid];
++                float peak = fabsf(v);
++#pragma unroll
++                for (int shift = 8; shift; shift >>= 1)
++                    peak = fmaxf(peak, __shfl_xor_sync(0xffffu, peak, shift, 16));
++                const float scale = peak / 127.f;
++                if (tid == 0) cbscale = scale;
++                const int value = scale == 0.f ? 0 : __float2int_rn(v / scale);
++                cb[tid] = max(-127, min(127, value));
++            }
++        } else if (tid == 0) {
+             float amax = 0.f;
+ #pragma unroll
+             for (int i = 0; i < 16; ++i)
+@@ -51,7 +65,7 @@
+         __syncthreads();
+ #if __CUDA_ARCH__ >= 800
+ #if __CUDA_ARCH__ >= 1200 && CUDART_VERSION >= 12000
+-        constexpr bool tiled = M == 128 && N == 64 && K == 128;
++        constexpr bool tiled = M == 128 && (N == 64 || N == 128) && K == 128;
+ #else
+         constexpr bool tiled = false;
+ #endif
+@@ -67,6 +81,10 @@
+         constexpr int warp_cols = N / 32;
+         constexpr int row_tiles = M / (16 * (8 / warp_cols));
+         const int wr = (warp / warp_cols) * 16 * row_tiles, wc = (warp % warp_cols) * 32;
++        // The channel factor is invariant across the K loop. Keep it
++        // live for striped wide tiles instead of fetching it per group.
++        constexpr bool keep_channel = N == 128 && striped;
++        const float ch_scale = keep_channel && col_base + tid % N < n ? channel[col_base + tid % N] : 0.f;
+         float acc[row_tiles][4][4] = {};
+         for (int base = 0; base < k; base += K) {
+ #if __CUDA_ARCH__ >= 1200
+@@ -93,12 +111,34 @@
+                 }
+             }
+             if constexpr (tiled) asm volatile("cp.async.commit_group;" ::: "memory");
+-            for (int i = tid; i < N * K / 8; i += 256) {
+-                const int c = i / (K / 8), t = i % (K / 8);
+-                const uint32_t value = col_base + c < n && base + t * 8 < k ? *reinterpret_cast<const uint32_t*>(w + int64_t(col_base + c) * (k / 2) + base / 2 + t * 4) : 0;
+-                *reinterpret_cast<uint2*>(&b[c][2 * t]) = make_uint2(
+-                    lut[value & 255] | (lut[(value >> 8) & 255] << 16),
+-                    lut[(value >> 16) & 255] | (lut[value >> 24] << 16));
++            if constexpr (N == 128) {
++                // Wide tiles reuse A across twice as many outputs. A lane loads
++                // 16 packed bytes per transaction and unpacks 32 INT8 weights.
++                // use_mma() checks both pointers for 16-byte alignment.
++                static_assert(K == 128 && M == 128, "unexpected wide tile");
++#pragma unroll
++                for (int i = tid; i < N * K / 32; i += 256) {
++                    const int c = i / (K / 32), t = (i % (K / 32)) * 16;
++                    const bool valid = col_base + c < n && base + 2 * t < k;
++                    const uint4 packed = valid ? *reinterpret_cast<const uint4*>(w + int64_t(col_base + c) * (k / 2) + base / 2 + t)
++                                               : make_uint4(0, 0, 0, 0);
++                    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const uint32_t value = words[j];
++                        *reinterpret_cast<uint2*>(&b[c][t / 2 + j * 2]) = make_uint2(
++                            lut[value & 255] | (lut[(value >> 8) & 255] << 16),
++                            lut[(value >> 16) & 255] | (lut[value >> 24] << 16));
++                    }
++                }
++            } else {
++                for (int i = tid; i < N * K / 8; i += 256) {
++                    const int c = i / (K / 8), t = i % (K / 8);
++                    const uint32_t value = col_base + c < n && base + t * 8 < k ? *reinterpret_cast<const uint32_t*>(w + int64_t(col_base + c) * (k / 2) + base / 2 + t * 4) : 0;
++                    *reinterpret_cast<uint2*>(&b[c][2 * t]) = make_uint2(
++                        lut[value & 255] | (lut[(value >> 8) & 255] << 16),
++                        lut[(value >> 16) & 255] | (lut[value >> 24] << 16));
++                }
+             }
+             // supports() checks k % 64 == 0 and 4-byte alignment. Even
+             // the last partial tile therefore has whole packs of four.
+@@ -109,7 +149,7 @@
+                 const int col = col_base + c;
+                 const bool valid = col < n && base + g * 16 < k;
+                 const uint32_t bits = valid ? *reinterpret_cast<const uint32_t*>(relative + int64_t(col) * (k / 16) + base / 16 + g) : 0;
+-                const float ch = valid ? channel[col] : 0.f;
++                const float ch = keep_channel ? ch_scale : (valid ? channel[col] : 0.f);
+ #if CUDART_VERSION >= 12000
+                 if constexpr (tiled) {
+                     // All finite E4M3 values are exact in half. Convert pairs in
+@@ -135,14 +175,17 @@
+             constexpr int unroll_groups = M == 64 ? K / 16 : 1;
+ #pragma unroll unroll_groups
+             for (int g = 0; g < K / 16; ++g) {
+-                uint32_t afrag[4], bfrag[4];
++                uint32_t afrag[2 * row_tiles], bfrag[4];
+                 if constexpr (tiled) {
+-                    // A warp covers 32 rows and 32 columns. Load their four
+-                    // 8-row fragments directly in the order used by MMA.
+-                    const unsigned ax = unsigned(__cvta_generic_to_shared(&a[wr + lane][g * 4]));
++                    // Each warp covers 32 columns and 32 or 64 rows. Each
++                    // ldmatrix supplies four consecutive eight-row fragments.
++#pragma unroll
++                    for (int i = 0; i < 2 * row_tiles; i += 4) {
++                        const unsigned ax = unsigned(__cvta_generic_to_shared(&a[wr + lane + i * 8][g * 4]));
++                        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
++                            : "=r"(afrag[i]), "=r"(afrag[i + 1]), "=r"(afrag[i + 2]), "=r"(afrag[i + 3]) : "r"(ax) : "memory");
++                    }
+                     const unsigned bx = unsigned(__cvta_generic_to_shared(&b[wc + lane][g * 4]));
+-                    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+-                        : "=r"(afrag[0]), "=r"(afrag[1]), "=r"(afrag[2]), "=r"(afrag[3]) : "r"(ax) : "memory");
+                     asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(bfrag[0]), "=r"(bfrag[1]), "=r"(bfrag[2]), "=r"(bfrag[3]) : "r"(bx) : "memory");
+                 }
+@@ -208,14 +251,9 @@
+ #endif
+     }
+
+-    template <typename... Buffers>
+-    static inline void launch_w4a8(cudaStream_t stream, int rows, int n, int k, Buffers... buffers) {
+-        const unsigned cols = (n + 63) / 64;
+-        // Audio and short prompts often fill at most half a video tile.
+-        if (rows <= 64) {
+-            w4a8<64, 64, 128><<<dim3(cols, 1), 256, 0, stream>>>(buffers..., rows, n, k);
+-            return;
+-        }
++    template <int N, typename... Buffers>
++    static inline void launch_tiles(cudaStream_t stream, int rows, int n, int k, Buffers... buffers) {
++        const unsigned cols = 1 + (n - 1) / N;
+         const unsigned tiles = (rows + 127) / 128;
+         // For large weight matrices, schedule neighboring token tiles together
+         // to reuse the same packed weights in L2. Limit the activation working
+@@ -224,11 +262,28 @@
+             const unsigned limit = k <= 8192 ? 16 : 8;
+             const unsigned span = tiles < limit ? tiles : limit;
+             const dim3 grid(span, cols, (tiles + span - 1) / span);
+-            w4a8<128, 64, 128, true><<<grid, 256, 0, stream>>>(buffers..., rows, n, k);
++            w4a8<128, N, 128, true><<<grid, 256, 0, stream>>>(buffers..., rows, n, k);
+         } else {
+-            w4a8<128, 64, 128><<<dim3(cols, tiles), 256, 0, stream>>>(buffers..., rows, n, k);
+-        }
+-    }
+-
++            w4a8<128, N, 128><<<dim3(cols, tiles), 256, 0, stream>>>(buffers..., rows, n, k);
++        }
++    }
++
++    inline bool use_wide(bool supported, int rows, int n, int k) {
++        // Only large dense projections amortize the lower block occupancy.
++        return supported && rows >= 1024 && n >= 4096 && k >= 4096 &&
++               n % 128 == 0 && k % 128 == 0;
++    }
++
++    template <typename... Buffers>
++    static inline void launch_w4a8(cudaStream_t stream, int rows, int n, int k, bool wide, Buffers... buffers) {
++        if (use_wide(wide, rows, n, k)) {
++            launch_tiles<128>(stream, rows, n, k, buffers...);
++        } else if (rows <= 64) {
++            // Audio and short prompts often fill at most half a video tile.
++            w4a8<64, 64, 128><<<dim3((n + 63) / 64, 1), 256, 0, stream>>>(buffers..., rows, n, k);
++        } else {
++            launch_tiles<64>(stream, rows, n, k, buffers...);
++        }
++    }
+ }
+ #endif
+diff --git a/src/core/cuda/w4.cu b/src/core/cuda/w4.cu
+--- a/src/core/cuda/w4.cu
++++ b/src/core/cuda/w4.cu
+@@ -798,13 +798,14 @@
+         }
+         struct Plan {
+             bool mma           = false;
++            bool wide          = false;
+             size_t gemm_offset = 0;
+ #ifdef SD_CUDA_W4_CUTLASS
+             SDI8CudaGemmPlan* gemm = nullptr;
+             ~Plan() { sd_cuda_i8_gemm_free(gemm); }
+ #endif
+         };
+-        static bool use_mma(ggml_backend_t backend, const SDW4Operation& op) {
++        static bool use_mma(ggml_backend_t backend, const SDW4Operation& op, bool& wide) {
+ #ifdef SD_CUDA_W4_CUTLASS
+             if (!aligned(op.input, 16) || !aligned(op.weight, 16))
+                 return false;
+@@ -812,16 +813,23 @@
+             if (disabled)
+                 return false;
+             static std::mutex mutex;
+-            static std::unordered_map<int, bool> devices;
++            struct Capabilities { bool mma, wide; };
++            static std::unordered_map<int, Capabilities> devices;
+             const auto device = cuda_device_info(ggml_backend_get_device(backend)).device;
+             std::lock_guard<std::mutex> lock(mutex);
+             auto found = devices.find(device);
+-            if (found != devices.end())
+-                return found->second;
+-            cudaDeviceProp prop  = {};
+-            const bool available = cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.major >= 8;
+-            devices.emplace(device, available);
+-            return available;
++            if (found == devices.end()) {
++                cudaDeviceProp prop = {};
++                if (cudaGetDeviceProperties(&prop, device) != cudaSuccess)
++                    return false;
++                // The 128-column kernel needs 42 KiB per CTA and was tuned
++                // for two resident blocks on SM120. Keep other devices unchanged.
++                const bool large = prop.major == 12 && prop.minor == 0 &&
++                                   prop.sharedMemPerBlock >= 42 * 1024 && prop.sharedMemPerMultiprocessor >= 84 * 1024;
++                found = devices.emplace(device, Capabilities{prop.major >= 8, large}).first;
++            }
++            wide = found->second.wide;
++            return found->second.mma;
+ #else
+             return false;
+ #endif
+@@ -850,7 +858,7 @@
+                 }
+             }
+             auto* plan        = new Plan;
+-            plan->mma         = use_mma(backend, op);
++            plan->mma         = use_mma(backend, op, plan->wide);
+             *state            = plan;
+             size_t gemm_bytes = 0;
+ #ifdef SD_CUDA_W4_CUTLASS
+@@ -900,7 +908,7 @@
+                     if (sd_cuda_i8_gemm_execute(plan->gemm, reinterpret_cast<const int8_t*>(x), reinterpret_cast<const int8_t*>(w), xs, ws, output, workspace, stream) != GGML_STATUS_SUCCESS)
+                         return GGML_STATUS_FAILED;
+                 } else {
+-                    sd_w4_mma::launch_w4a8(stream, int(rows), int(n), int(k),
++                    sd_w4_mma::launch_w4a8(stream, int(rows), int(n), int(k), plan->wide,
+                                            reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int8_t*>(x), xs, ws,
+                                            static_cast<const float*>(op.s_channel->data), static_cast<const uint8_t*>(op.s_rel->data),
+                                            bias, output);

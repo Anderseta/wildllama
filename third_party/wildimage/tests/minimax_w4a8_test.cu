@@ -30,7 +30,7 @@ static float scale(uint8_t value) {
     return value & 128 ? -f : f;
 }
 
-static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = false) {
+static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = false, bool wide = false) {
     // Integer codebook with absolute max 127 makes the codebook scale exactly one.
     std::vector<float> cb{-127, -91, -63, -45, -31, -17, -9, -1, 0, 3, 12, 21, 37, 51, 68, 111};
     std::vector<uint8_t> w(n * k / 2), rel(n * k / 16);
@@ -48,16 +48,29 @@ static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = 
     auto dw = upload(w), dr = upload(rel);
     auto dx = upload(x);
     auto dc = upload(channel), db = upload(bias), dcb = upload(cb), ds = upload(xs), dy = upload(output);
-    if (force_stripe) {
-        // Exercise a partial final stripe with a small scalar reference.
-        const dim3 grid(2, (n + 63) / 64, (rows + 255) / 256);
-        sd_w4_mma::w4a8<128, 64, 128, true><<<grid, 256>>>(
-            dw, dx, ds, dcb, dc, dr, with_bias ? db : nullptr, dy, rows, n, k);
-    } else {
-        sd_w4_mma::launch_w4a8(nullptr, rows, n, k, dw, dx, ds, dcb, dc, dr, with_bias ? db : nullptr, dy);
-    }
-    check(cudaGetLastError());
-    check(cudaMemcpy(output.data(), dy, output.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const float* b = with_bias ? db : nullptr;
+    auto launch = [&](bool use_wide, std::vector<float>& result) {
+        check(cudaMemset(dy, 0xff, result.size() * sizeof(float)));
+        if (force_stripe) {
+            // Exercise a partial final stripe with a small scalar reference.
+            const int cols = use_wide ? 128 : 64;
+            const dim3 grid(2, (n + cols - 1) / cols, (rows + 255) / 256);
+            if (use_wide) {
+                sd_w4_mma::w4a8<128, 128, 128, true><<<grid, 256>>>(
+                    dw, dx, ds, dcb, dc, dr, b, dy, rows, n, k);
+            } else {
+                sd_w4_mma::w4a8<128, 64, 128, true><<<grid, 256>>>(
+                    dw, dx, ds, dcb, dc, dr, b, dy, rows, n, k);
+            }
+        } else if (use_wide) {
+            sd_w4_mma::launch_tiles<128>(nullptr, rows, n, k, dw, dx, ds, dcb, dc, dr, b, dy);
+        } else {
+            sd_w4_mma::launch_w4a8(nullptr, rows, n, k, false, dw, dx, ds, dcb, dc, dr, b, dy);
+        }
+        check(cudaGetLastError());
+        check(cudaMemcpy(result.data(), dy, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    };
+    launch(wide, output);
     for (int row = 0; row < rows; ++row) {
         for (int col = 0; col < n; ++col) {
             float acc = 0;
@@ -80,6 +93,23 @@ static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = 
             }
         }
     }
+    // Exercise both production codebook reductions with an uneven, non-unit
+    // scale and a zero codebook. The earlier 64-column path is the oracle
+    // for device rounding at the INT8 conversion boundary.
+    if (wide) {
+        std::vector<float> reference(output.size());
+        for (float factor : {0.017f, 0.f}) {
+            for (size_t i = 0; i < cb.size(); ++i)
+                cb[i] = factor * (cb[i] + float(i) * 0.107f);
+            check(cudaMemcpy(dcb, cb.data(), cb.size() * sizeof(float), cudaMemcpyHostToDevice));
+            launch(false, reference);
+            launch(true, output);
+            if (std::memcmp(reference.data(), output.data(), output.size() * sizeof(float))) {
+                std::fprintf(stderr, "W4A8 codebook mismatch for %d x %d x %d, factor=%g\n", rows, n, k, factor);
+                std::exit(1);
+            }
+        }
+    }
     check(cudaFree(dw));
     check(cudaFree(dr));
     check(cudaFree(dx));
@@ -87,6 +117,12 @@ static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = 
 }
 
 int main() {
+    using sd_w4_mma::use_wide;
+    if (!use_wide(true, 1024, 5376, 14336) || use_wide(false, 1024, 5376, 14336) ||
+        use_wide(true, 1023, 5376, 14336) || use_wide(true, 1024, 5376, 4160) ||
+        use_wide(true, 1024, 4128, 5376) || use_wide(true, 1024, 2048, 5376)) {
+        return 1;
+    }
     compare(1, 32, 64, false);
     compare(31, 160, 192, true);
     compare(64, 128, 256, false);
@@ -98,5 +134,11 @@ int main() {
     compare(129, 128, 512, false);
     compare(511, 128, 384, true, true);
     compare(385, 96, 448, false, true);
+    // Force both wide layouts on small tensors, including row, column
+    // and K tails to check all four groups of fragments in each warp.
+    compare(128, 256, 256, false, false, true);
+    compare(129, 160, 320, true, false, true);
+    compare(385, 256, 512, true, true, true);
+    compare(257, 160, 192, false, true, true);
     std::puts("W4A8 CUDA vs scalar reference: bit-exact");
 }

@@ -370,6 +370,19 @@ on Sulphur3. The second upload session costs time, so this path requires
 at least 4096 video tokens and eight sampling intervals. CFG, LoRAs,
 hires, SageAttention and multi-stage sampling keep inline refinement.
 
+Patch 0098 reuses activations across 128 W4A8 output columns on SM120.
+The wide tile loads 16 packed bytes per lane at a time. Striped projections
+keep the channel scale in a register across K tiles. Unstriped projections
+build their codebook with a half warp. The kernel keeps the original
+16-element scaling groups and FP32 accumulation order. It needs no new
+global workspace or persistent weight copy.
+
+This path requires at least 1024 rows, both matrix dimensions of at least
+4096 and multiples of 128, and enough shared memory for two wide blocks
+per SM. The previous dispatch handles smaller projections, incompatible
+shapes and other devices. The W4A8 scalar test also forces the wide
+kernel on partial tiles to cover padding and the final stripe.
+
 To compare video builds, use identical model files, prompts, references,
 seed, attention backend and memory limits. Report process time separately
 from staging and sampling. Compare both decoded streams with FFmpeg
