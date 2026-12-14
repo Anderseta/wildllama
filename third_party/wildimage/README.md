@@ -344,3 +344,17 @@ Run `minimax_target_queries_test --batch-w4a8` against the patched native
 objects and GGML CUDA backend. It compares the output bits with separate
 projections for full and suffix output, with and without reference spans,
 including inputs longer than one feed-forward stripe.
+
+Patch 0096 lets MiniMax H3 video on Windows prepare pages of mapped weights
+while the CUDA uploader copies earlier tensors. Up to four readers share
+one 128 MiB look-ahead window and leave a thread for the uploader. They
+read only existing host mappings and join before the staging group exits.
+The window limits speculative reads, not the total Windows file cache.
+Small transfers, low memory, fewer than three configured threads, writable
+model mappings and disabled prefetch keep the original transfer path.
+Attention, projection kernels, sampling and VRAM admission stay unchanged.
+
+To compare video builds, use identical model files, prompts, references,
+seed, attention backend and memory limits. Report process time separately
+from staging and sampling. Compare both decoded streams with FFmpeg
+`framemd5`, and repeat with a smaller VRAM budget to cover segmented runs.

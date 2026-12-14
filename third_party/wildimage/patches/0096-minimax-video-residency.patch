@@ -1,0 +1,152 @@
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -3,6 +3,8 @@
+
+ #include <algorithm>
+ #include <array>
++#include <condition_variable>
++#include <system_error>
+ #include <cstdint>
+ #include <iterator>
+ #include <fstream>
+@@ -537,6 +539,103 @@
+     return true;
+ }
+
++#if defined(_WIN32) && defined(_MSC_VER)
++namespace {
++    // Warm pages of the existing mapping while CUDA transfers the preceding
++    // tensors. Never retain a tensor descriptor across the staging swap.
++    class MiniMaxMappedReadAhead {
++        struct Range {
++            const unsigned char* ptr;
++            size_t size;
++            size_t offset;
++        };
++
++        static constexpr size_t window = 128u << 20;
++        std::vector<Range> ranges;
++        size_t length = 0, cursor = 0;
++        std::mutex mutex;
++        std::condition_variable cv;
++        bool finished = false;
++        std::array<std::future<void>, 4> workers;
++        size_t readers = 0;
++
++        static void touch(const unsigned char* ptr, size_t length) {
++            __try {
++                for (size_t pos = 0; pos < length; pos += 4096) {
++                    (void)*reinterpret_cast<const volatile unsigned char*>(ptr + pos);
++                }
++            } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
++                // Speculative reads are optional. The normal transfer owns error reporting.
++            }
++        }
++
++        void run(size_t worker) {
++            for (size_t i = worker; i < ranges.size(); i += readers) {
++                const Range& r = ranges[i];
++                std::unique_lock<std::mutex> lock(mutex);
++                cv.wait(lock, [&] { return finished || r.offset + r.size <= cursor + window; });
++                if (finished) return;
++                if (r.offset < cursor) continue;
++                lock.unlock();
++                touch(r.ptr, r.size);
++            }
++        }
++
++    public:
++        void add(const ggml_tensor* tensor) {
++            const size_t bytes = ggml_nbytes(tensor);
++            if (bytes >= (4u << 20) && ggml_is_contiguous(tensor) && tensor->buffer &&
++                ggml_backend_buffer_is_host(tensor->buffer)) {
++                MEMORY_BASIC_INFORMATION view{};
++                auto ptr = static_cast<const unsigned char*>(tensor->data);
++                if (VirtualQuery(ptr, &view, sizeof(view)) && view.Type == MEM_MAPPED && view.State == MEM_COMMIT &&
++                    (view.Protect == PAGE_READONLY || view.Protect == PAGE_WRITECOPY || view.Protect == PAGE_READWRITE) &&
++                    bytes <= view.RegionSize - (uintptr_t(ptr) - uintptr_t(view.BaseAddress))) {
++                    constexpr size_t chunk = 16u << 20;
++                    for (size_t i = 0; i < bytes; i += chunk)
++                        ranges.push_back({ptr + i, std::min(chunk, bytes - i), length + i});
++                }
++            }
++            length += bytes;
++        }
++
++        void start(int threads) {
++            if (length < window || ranges.size() < 4) return;
++            readers = std::min(workers.size(), size_t(threads - 1));
++            try {
++                for (size_t i = 0; i < readers; ++i)
++                    workers[i] = std::async(std::launch::async, [this, i] { run(i); });
++                LOG_VERBOSE("MiniMax H3 mapped read-ahead: %zu readers, %zu ranges, %zu MiB window",
++                            readers, ranges.size(), window >> 20);
++            } catch (const std::system_error&) {
++                // The synchronous uploader also works without either worker.
++            }
++        }
++
++        void advance(size_t bytes) {
++            if (!workers[0].valid()) return;
++            {
++                std::lock_guard<std::mutex> lock(mutex);
++                cursor += bytes;
++            }
++            cv.notify_all();
++        }
++
++        ~MiniMaxMappedReadAhead() {
++            if (!workers[0].valid()) return;
++            {
++                std::lock_guard<std::mutex> lock(mutex);
++                finished = true;
++            }
++            cv.notify_all();
++            for (auto& worker : workers)
++                if (worker.valid()) worker.wait();
++        }
++    };
++}
++#endif
++
++
+ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorState*>& states) {
+     std::map<std::tuple<ggml_backend_t, ggml_backend_buffer_type_t, ModelLoader::FileId>, std::vector<TensorState*>> states_by_staging_target;
+     for (TensorState* state : states) {
+@@ -585,6 +684,25 @@
+         const int64_t t0     = ggml_time_ms();
+         size_t staged_bytes  = 0;
+         size_t staged_blocks = 0;
++#if defined(_WIN32) && defined(_MSC_VER)
++        MiniMaxMappedReadAhead ahead;
++        if (enable_mmap_ && !writable_mmap_ && !prefetch_disabled_ && n_threads_ >= 3 &&
++            sd_backend_is(compute_backend, "CUDA") && target_states.size() >= 4 &&
++            wildimage_ram::budget().remaining() >= (512u << 20) &&
++            std::any_of(target_states.begin(), target_states.end(), [](const TensorState* state) {
++                return ggml_nbytes(state->tensor) >= (32u << 20);
++            }) && model_loader_.get_sd_version() == VERSION_MINIMAX_H3) {
++            const auto memory = wildimage_ram::system_memory();
++            if (memory.available > std::max<uint64_t>(memory.total / 10, 5 * wildimage_ram::GiB)) {
++                try {
++                    for (auto* state : target_states) ahead.add(state->tensor);
++                    ahead.start(n_threads_);
++                } catch (const std::bad_alloc&) {
++                    // The normal upload path needs no read-ahead metadata.
++                }
++            }
++        }
++#endif
+         auto stage_chunk     = [&](const std::vector<TensorState*>& chunk) -> bool {
+             if (chunk.empty()) {
+                 return true;
+@@ -625,6 +743,9 @@
+                 ggml_tensor* managed_tensor = state->tensor;
+                 ggml_tensor* staging_tensor = staged_tensor.second;
+                 ggml_backend_tensor_copy(managed_tensor, staging_tensor);
++#if defined(_WIN32) && defined(_MSC_VER)
++                ahead.advance(ggml_nbytes(managed_tensor));
++#endif
+                 std::swap(managed_tensor->buffer, staging_tensor->buffer);
+                 std::swap(managed_tensor->data, staging_tensor->data);
+                 std::swap(managed_tensor->extra, staging_tensor->extra);
