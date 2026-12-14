@@ -697,6 +697,11 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			p = p.withReferenceProbe()
 		}
 		prompt, negativePrompt = p.runnerReferencePrompts(len(r.ReferenceImages), prompt, negativePrompt)
+	} else if r.VoiceReference != nil {
+		if err := os.WriteFile(filepath.Join(jobDir, "voice.wav"), r.VoiceReference, 0600); err != nil {
+			return Result{}, err
+		}
+		prompt = miniMaxVoicePrompt(prompt, len(r.ReferenceImages) == 1)
 	}
 	if err := os.WriteFile(filepath.Join(jobDir, "prompt.txt"), []byte(p.runnerLoRAPrompt(prompt, loraTags)), 0600); err != nil {
 		return Result{}, err
@@ -1078,7 +1083,8 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	if eagerCUDA && mode != imageRAMCPU {
 		cmd.Env = append(cmd.Env, cudaload.ModuleLoadingEnv+"=EAGER")
 	}
-	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && status.MiniMaxVideoStaging)
+	// Ref2VA presentation items cannot reuse ordinary keyframe conditioning.
+	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && status.MiniMaxVideoStaging && r.VoiceReference == nil)
 	if cacheable && status.ConditioningCacheSupported && e.config.ConditioningCacheMiB > 0 {
 		cacheEnv, cacheErr := conditioningCacheEnvironment(ctx, e.config, p, r, status.Revision, log.callback)
 		if ctx.Err() != nil {
@@ -1270,7 +1276,12 @@ func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int
 		if p.IsMiniMaxVideo() {
 			args = append(args, "--audio-vae", p.AudioVAE, "--flow-shift", "12")
 		}
-		if len(r.ReferenceImages) == 1 {
+		if p.IsMiniMaxVideo() && r.VoiceReference != nil {
+			args = append(args, "--ref-audio", filepath.Join(jobDir, "voice.wav"))
+			if len(r.ReferenceImages) == 1 {
+				args = append(args, "--ref-image", r.ReferenceImages[0])
+			}
+		} else if len(r.ReferenceImages) == 1 {
 			args = append(args, "--init-img", r.ReferenceImages[0])
 			if p.IsWanRapid() {
 				args = append(args, "--clip_vision", p.VisionEncoder)

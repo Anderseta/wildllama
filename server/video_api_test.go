@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -359,6 +360,44 @@ func TestVideoProfileRevisionProtectsWritesAndStartsButAllowsReplay(t *testing.T
 	require.Len(t, svc.jobs, 1)
 	require.Equal(t, p.Steps, svc.jobs[0].Profile.Steps)
 	require.Equal(t, p.Frames, svc.jobs[0].Video.Frames)
+}
+
+func TestMiniMaxVideoVoicePrivateAndIdempotent(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	svc.workerStarted = true // Hold in the real queue until cancellation.
+	profile := defaultMiniMaxVideoProfile()
+	weights := svc.config.Profiles[0].DiffusionModel
+	profile.Diffusion, profile.VAE, profile.Encoder, profile.AudioVAE = weights, weights, weights, weights
+	path := "?mode=t2v&recipe=" + profile.Recipe
+	body, err := json.Marshal(profile)
+	require.NoError(t, err)
+	saved := imageTestHTTP(router, "PUT", "/api/videos/config"+path, body, "application/json")
+	require.Equal(t, 200, saved.Code, saved.Body.String())
+	require.Contains(t, saved.Body.String(), `"voice_reference_supported":true`)
+	start := func(sample []byte) *httptest.ResponseRecorder {
+		data, err := json.Marshal(map[string]any{"request_id": "h3-voice", "prompt": "Olá", "voice_reference_wav": sample})
+		require.NoError(t, err)
+		return imageTestHTTP(router, "POST", "/api/videos/jobs"+path, data, "application/json")
+	}
+	require.Equal(t, 400, start([]byte("not audio")).Code)
+	wav := make([]byte, 44+640000)
+	copy(wav, "RIFF....WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x00\x7d\x00\x00\x00\xfa\x00\x00\x02\x00\x10\x00data")
+	binary.LittleEndian.PutUint32(wav[4:], uint32(len(wav)-8))
+	binary.LittleEndian.PutUint32(wav[40:], uint32(len(wav)-44))
+	out := start(wav)
+	require.Equal(t, 202, out.Code, out.Body.String())
+	require.NotContains(t, out.Body.String(), "UklGR")
+	require.NotContains(t, out.Body.String(), "voice_reference_wav")
+	require.Equal(t, 202, start(wav).Code)
+	require.Len(t, svc.jobs, 1)
+	job := svc.jobs[0]
+	require.True(t, bytes.Equal(wav, job.voiceReference))
+	require.Nil(t, cloneImageJobLocked(job).voiceReference)
+	wav[64]++
+	require.Equal(t, 409, start(wav).Code)
+	cancelled := imageTestHTTP(router, "POST", "/api/videos/jobs/"+job.ID+"/cancel", nil, "")
+	require.Equal(t, 200, cancelled.Code, cancelled.Body.String())
+	require.Nil(t, job.voiceReference)
 }
 
 func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {

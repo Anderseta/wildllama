@@ -341,6 +341,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	response := gin.H{"profile": profile, "profile_revision": imageFingerprint(profile), "output_dir": filepath.Join(out, "videos"), "limits": profile.runtimeProfile(mode).VideoLimits()}
 	if recipe == imagegen.MiniMaxVideoPackageID {
 		files := imagegen.MiniMaxVideoComponents()
+		response["voice_reference_supported"] = true
 		response["attention_backends"] = []string{imagegen.MiniMaxAttentionFlash, imagegen.MiniMaxAttentionSage}
 		response["components"] = files
 		configured := map[string]string{"diffusion": profile.Diffusion, "text_encoder": profile.Encoder, "vae": profile.VAE, "audio_vae": profile.AudioVAE}
@@ -440,12 +441,13 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		return
 	}
 	var req struct {
-		RequestID     string `json:"request_id"`
-		Prompt        string `json:"prompt"`
-		Negative      string `json:"negative_prompt"`
-		Asset         string `json:"input_asset_id"`
-		PreparedFrame bool   `json:"prepared_frame,omitempty"`
-		Seed          *int64 `json:"seed"`
+		RequestID      string `json:"request_id"`
+		Prompt         string `json:"prompt"`
+		Negative       string `json:"negative_prompt"`
+		Asset          string `json:"input_asset_id"`
+		PreparedFrame  bool   `json:"prepared_frame,omitempty"`
+		VoiceReference []byte `json:"voice_reference_wav,omitempty"`
+		Seed           *int64 `json:"seed"`
 	}
 	if !imageBind(c, &req) {
 		return
@@ -496,7 +498,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		return
 	}
 	request := imageJobRequest{RequestID: req.RequestID, Prompt: req.Prompt, NegativePrompt: req.Negative, Seed: req.Seed, InputAssetID: req.Asset}
-	probe := imagegen.Request{Video: &p.VideoOptions, Prompt: req.Prompt, NegativePrompt: req.Negative}
+	probe := imagegen.Request{Video: &p.VideoOptions, Prompt: req.Prompt, NegativePrompt: req.Negative, VoiceReference: req.VoiceReference}
 	if req.Asset != "" {
 		if !exists {
 			c.JSON(400, gin.H{"error": "reference image not found"})
@@ -521,7 +523,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	}
 	config.OutputDir = filepath.Join(config.OutputDir, "videos")
 	job, err := v.enqueue(&imageJob{Kind: "video", VideoWorkDir: config.WorkDir, RequestID: req.RequestID, ProfileID: profile.ID, ModelID: profile.ModelID,
-		Request: request, Config: config, Profile: profile, Fingerprint: fingerprint, Generation: generation, Video: &p.VideoOptions, ParentAssetID: req.Asset})
+		Request: request, Config: config, Profile: profile, Fingerprint: fingerprint, Generation: generation, Video: &p.VideoOptions, ParentAssetID: req.Asset, voiceReference: req.VoiceReference})
 	if err != nil {
 		c.JSON(409, gin.H{"error": err.Error()})
 		return

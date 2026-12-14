@@ -218,6 +218,14 @@ func OutputSpaceBudget(width, height int, video *VideoOptions) int64 {
 }
 
 func validateVideoMode(p Profile, r Request) error {
+	if r.VoiceReference != nil {
+		if r.Video == nil || !p.IsMiniMaxVideo() {
+			return errors.New("a voz de referência requer um vídeo MiniMax H3")
+		}
+		if err := validateVoiceReference(r.VoiceReference); err != nil {
+			return err
+		}
+	}
 	if r.Video == nil && !p.IsWanRapid() && !p.IsMiniMaxVideo() {
 		return nil
 	}

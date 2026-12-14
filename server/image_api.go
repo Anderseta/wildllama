@@ -141,6 +141,7 @@ type imageJob struct {
 	VideoWorkDir        string  `json:"video_work_dir,omitempty"`
 	PriorVideoSeconds   float64 `json:"prior_video_seconds,omitempty"`
 	checkpoint          *imagegen.VideoCheckpoint
+	voiceReference      []byte // In memory only, never part of job snapshots or history.
 	diskStep            int
 	isResume            bool
 	RequeuedAt          *time.Time              `json:"requeued_at,omitempty"`

@@ -437,6 +437,39 @@ func TestMiniMaxVideoNativeProfileAndAudio(t *testing.T) {
 	require.NoError(t, checkWebM(path, 2, 0, 0, true))
 }
 
+func TestMiniMaxVideoVoiceReference(t *testing.T) {
+	p := Profile{ModelID: MiniMaxVideoI2V}
+	wav := make([]byte, 44+64000)
+	copy(wav, "RIFF....WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x00\x7d\x00\x00\x00\xfa\x00\x00\x02\x00\x10\x00data")
+	binary.LittleEndian.PutUint32(wav[4:], uint32(len(wav)-8))
+	binary.LittleEndian.PutUint32(wav[40:], uint32(len(wav)-44))
+	r := Request{Video: &VideoOptions{Frames: 56, FPS: 24}, ReferenceImages: []string{"prepared.png"}, VoiceReference: wav}
+	require.NoError(t, validateVideoMode(p, r))
+	for _, bad := range [][]byte{{}, wav[:43], wav[:len(wav)-1], append(wav, 0, 0), make([]byte, 640045)} {
+		require.Error(t, validateVoiceReference(bad))
+	}
+	for _, mode := range []imageMemoryMode{imageGPUResident, imageRAMCPU} {
+		args := buildArgumentsForMode(p, r, "dir", "out.webm", 17, mode)
+		require.Equal(t, "prepared.png", imageArgument(t, args, "--ref-image"))
+		require.Equal(t, filepath.Join("dir", "voice.wav"), imageArgument(t, args, "--ref-audio"))
+		require.NotContains(t, args, "--init-img")
+	}
+	prompt := miniMaxVoicePrompt("From <image1> say \"Olá!\"", true)
+	require.Contains(t, prompt, "<Picture 1> as the exact opening frame")
+	require.Contains(t, prompt, "<Audio 1>: reference")
+	require.True(t, strings.HasSuffix(prompt, "From <Picture 1> say \"Olá!\""))
+	r.ReferenceImages = nil
+	p.ModelID = MiniMaxVideoT2V
+	require.NoError(t, validateVideoMode(p, r))
+	args := buildArguments(p, r, "dir", "out.webm", 17)
+	require.Contains(t, args, "--ref-audio")
+	require.NotContains(t, args, "--ref-image")
+	require.NotContains(t, miniMaxVoicePrompt("hello", false), "<Picture")
+	require.Error(t, validateVideoMode(Profile{ModelID: WanRapidT2V}, r))
+	r.Video = nil
+	require.Error(t, validateVideoMode(Profile{}, r))
+}
+
 func TestMiniMaxVideoAttentionModes(t *testing.T) {
 	for _, id := range []string{MiniMaxVideoI2V, MiniMaxVideoT2V} {
 		p := Profile{ModelID: id}

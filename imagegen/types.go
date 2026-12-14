@@ -109,6 +109,7 @@ type Request struct {
 	seriesRun       *imageSeriesRun
 	loraDir         string
 	Video           *VideoOptions    `json:"-"`
+	VoiceReference  []byte           `json:"-"` // Private, normalized WAV for a MiniMax video job.
 	VideoCheckpoint *VideoCheckpoint `json:"-"`
 	crop            image.Rectangle
 	Inpaint         *InpaintMask `json:"inpaint,omitempty"`
