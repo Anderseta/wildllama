@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -10,6 +11,34 @@ import (
 )
 
 var moeRAMWeightLimitRegex = regexp.MustCompile(`moe_ram: host weight budget = (\d+) bytes`)
+
+// Match only a complete native mapping line. Any other spelling is left
+// to bufferSizeRegex, including unusual spacing and decorated diagnostics.
+func managedRangeBytes(line []byte) (uint64, bool) {
+	prefix, rest, ok := bytes.Cut(line, []byte("load_tensors:"))
+	if !ok || (len(prefix) > 0 && (prefix[len(prefix)-1] != ' ' || bytes.IndexByte(prefix, ':') >= 0)) {
+		return 0, false
+	}
+	raw, ok := bytes.CutPrefix(bytes.TrimSpace(rest), []byte("CPU_Mapped model buffer size ="))
+	if !ok {
+		return 0, false
+	}
+	raw, ok = bytes.CutSuffix(raw, []byte(" MiB"))
+	if !ok {
+		return 0, false
+	}
+	raw = bytes.TrimLeft(raw, " \t")
+	for _, ch := range raw {
+		if (ch < '0' || ch > '9') && ch != '.' {
+			return 0, false
+		}
+	}
+	mib, err := strconv.ParseFloat(string(raw), 64)
+	if err != nil {
+		return 0, false
+	}
+	return uint64(mib * 1024 * 1024), true
+}
 
 const (
 	expertModeEnv     = "WILDLLAMA_MOE_FILE_EXPERTS"

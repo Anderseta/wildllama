@@ -91,6 +91,9 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 	var tensors []TensorInfo
 	var fileSize, parameterCount, tensorBytes uint64
 	var tensorNames map[string]struct{}
+	if len(paths) > 1 {
+		tensorNames = make(map[string]struct{})
+	}
 	var layout SplitLayout
 	var expectedTensors uint64
 	var split, hasTensorCount bool
@@ -102,7 +105,7 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 			// scalar layout field and tensor descriptor in the other parts.
 			limit = 1
 		}
-		metadata, err := ReadFileMetadata(path, limit)
+		metadata, err := readFileMetadata(path, limit, tensorNames)
 		if err != nil {
 			return nil, fmt.Errorf("read GGUF metadata %q: %w", path, err)
 		}
@@ -150,7 +153,6 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 			}
 		}
 		if i == 0 {
-			tensorNames = make(map[string]struct{}, metadata.NumTensors())
 			kv = metadata
 			tensors = metadata.tensors
 		}
@@ -160,12 +162,6 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 		}
 		parameterCount += metadata.parameterCount
 
-		for _, tensor := range metadata.tensors {
-			if _, ok := tensorNames[tensor.Name]; ok {
-				return nil, fmt.Errorf("%w GGUF contains duplicate tensor %q", ErrUnsupported, tensor.Name)
-			}
-			tensorNames[tensor.Name] = struct{}{}
-		}
 		if i > 0 {
 			tensors = append(tensors, metadata.tensors...)
 		}
@@ -264,8 +260,23 @@ func (t Tensors) Size(prefixes ...string) uint64 {
 
 func cloneTensorInfos(tensors []TensorInfo) []TensorInfo {
 	cloned := make([]TensorInfo, len(tensors))
-	for i, tensor := range tensors {
-		cloned[i] = cloneTensorInfo(tensor)
+	// Bound retention if a caller keeps just one expert descriptor. The
+	// full slice expression also isolates appends from the next shape.
+	for first := 0; first < len(tensors); first += 256 {
+		group := tensors[first:min(first+256, len(tensors))]
+		width := 0
+		for i := range group {
+			width += len(group[i].Shape)
+		}
+		shapes := make([]uint64, width)
+		for i, tensor := range group {
+			if tensor.Shape != nil {
+				n := copy(shapes, tensor.Shape)
+				tensor.Shape = shapes[:n:n]
+				shapes = shapes[n:]
+			}
+			cloned[first+i] = tensor
+		}
 	}
 	return cloned
 }

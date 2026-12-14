@@ -1612,6 +1612,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	// may become an observation of the replacement process.
 	if s.output != nil {
 		s.output.buffers = nil
+		s.output.buffersChanged = false
 		s.output.lastKVBuffer = nil
 		s.output.tail = nil
 		s.output.discardingLine = false
@@ -3825,6 +3826,7 @@ type memoryParsingWriter struct {
 	inner              io.Writer
 	runner             *llamaServerRunner
 	buffers            map[memoryBufferKey]memoryBuffer
+	buffersChanged     bool
 	tail               []byte
 	discardingLine     bool
 	kvCacheGroup       string
@@ -3927,8 +3929,17 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					}
 					w.observeMemoryLineLocked(line)
 				}
-				w.tail, w.discardingLine = nil, false
+				if cap(w.tail) > 1024 {
+					w.tail = nil
+				}
+				w.tail, w.discardingLine = w.tail[:0], false
 				remaining = remaining[i+1:]
+			}
+			// No reader can see intermediate totals while memoryMu is held.
+			// A pipe write can contain hundreds of mapped expert ranges.
+			if w.buffersChanged {
+				w.updateRunnerMemoryLocked()
+				w.buffersChanged = false
 			}
 		}()
 	}
@@ -3951,7 +3962,19 @@ func (w *memoryParsingWriter) resetContextMemoryLocked() {
 		w.draftWeightLimit = 0
 		w.kvCommitted = nil
 	}
-	w.updateRunnerMemoryLocked()
+	w.buffersChanged = true
+}
+
+func (w *memoryParsingWriter) clearDraftMemoryLocked() {
+	for key := range w.buffers {
+		if key.draft {
+			delete(w.buffers, key)
+			w.buffersChanged = true
+		}
+	}
+	w.draftWeightLimit = 0
+	w.managedMappings = false
+	w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
 }
 
 func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
@@ -3971,10 +3994,16 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	// placement and the device headroom before the first allocation.
 	if bytes.Contains(b, []byte("common_speculative_init_result: loading draft model ")) ||
 		bytes.Contains(b, []byte("common_speculative_init_result: creating MTP draft context ")) {
-		w.managedMappings = false
+		// A new external draft may use a different backend, or be replaced
+		// by an embedded MTP head with no model buffer of its own.
+		w.clearDraftMemoryLocked()
 		w.draftLoading = true
-		w.draftWeightLimit = 0
-		w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
+		return
+	}
+	if w.draftLoading && bytes.Contains(b, []byte("common_speculative_init_result: failed to load draft model,")) {
+		// The native load returned no model. Drop its partial mappings.
+		w.clearDraftMemoryLocked()
+		w.draftLoading = false
 		return
 	}
 	if w.draftLoading && (bytes.Contains(b, []byte("speculative decoding context initialized")) ||
@@ -3993,10 +4022,26 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	if bytes.Contains(b, []byte("creating indexer KV cache")) {
 		w.kvCacheGroup = "indexer"
 	}
+	// The managed loader logs a separate CPU mapping per weight. Consume
+	// the common format without allocating regex captures for every range.
+	// Keep the generic parser for probes, projectors and other log formats.
+	if w.managedMappings && !w.hasContextBuffers && w.projectorState != "loading" {
+		if size, ok := managedRangeBytes(b); ok {
+			if w.buffers == nil {
+				w.buffers = make(map[memoryBufferKey]memoryBuffer)
+			}
+			key := managedWeightKey(w.draftLoading)
+			w.buffers[key] = memoryBuffer{bytes: vramAdd(w.buffers[key].bytes, size)}
+			w.buffersChanged = true
+			return
+		}
+	}
 	// Skip the regular expressions (in particular the general buffer
 	// expression) for ordinary inference and cache-hit diagnostics.
-	bufferLine := bytes.Contains(b, []byte("buffer"))
-	if !bufferLine && !bytes.Contains(b, []byte("MiB")) && !bytes.Contains(b, []byte("offloaded")) &&
+	bufferLine := bytes.Contains(b, []byte("buffer size"))
+	if !bufferLine && !bytes.Contains(b, []byte("offloaded")) && !bytes.Contains(b, []byte("using device ")) &&
+		!bytes.Contains(b, []byte("KV growth:")) && !bytes.Contains(b, []byte("MoE cache size")) &&
+		!bytes.Contains(b, []byte("bounded expert cache")) && !bytes.Contains(b, []byte("moe_ram: locked all ")) &&
 		!bytes.Contains(b, []byte("host weight budget")) && !bytes.Contains(b, []byte("common_params_fit_impl:")) {
 		return
 	}
@@ -4011,7 +4056,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 			// A fresh budget replaces only that model's previous ranges.
 			w.managedMappings = limit > 0
 			delete(w.buffers, managedWeightKey(w.draftLoading))
-			w.updateRunnerMemoryLocked()
+			w.buffersChanged = true
 		}
 	}
 	if !w.draftLoading {
@@ -4050,7 +4095,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 				w.buffers = make(map[memoryBufferKey]memoryBuffer)
 			}
 			w.buffers[key] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-			w.updateRunnerMemoryLocked()
+			w.buffersChanged = true
 		}
 	}
 	if match := residentExpertCacheRegex.FindSubmatch(b); match != nil {
@@ -4060,11 +4105,13 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 				w.buffers = make(map[memoryBufferKey]memoryBuffer)
 			}
 			w.buffers[key] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-			w.updateRunnerMemoryLocked()
+			w.buffersChanged = true
 		}
 	}
 	if bufferLine {
-		for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
+		// The expression is anchored to a line boundary and Write has
+		// already framed a single line.
+		if match := bufferSizeRegex.FindSubmatch(b); match != nil {
 			if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
 				kind := string(match[3])
 				projector := w.projectorState == "loading" || w.projectorState != "" && string(match[1]) == "reserve_compute_meta"
@@ -4099,7 +4146,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 					w.managedMappings = false
 					w.lastKVBuffer = &key
 				}
-				w.updateRunnerMemoryLocked()
+				w.buffersChanged = true
 			}
 		}
 	}
@@ -4115,7 +4162,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 			// Auto sizing replaces the initial bank. Keep it separate from
 			// the scheduler's compute buffers, which remain live as well.
 			w.boundedExpertCache = uint64(mib * 1024 * 1024)
-			w.updateRunnerMemoryLocked()
+			w.buffersChanged = true
 		}
 	}
 }
@@ -4127,7 +4174,12 @@ func managedWeightKey(draft bool) memoryBufferKey {
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	var total, gpu, modelFileBacked, cpuMappedModel, auxiliaryHost uint64
 	hostExperts := w.boundedExpertCache > 0
-	byDevice := make(map[string]uint64)
+	byDevice := w.runner.vramByDevice
+	if byDevice == nil {
+		byDevice = make(map[string]uint64)
+	} else {
+		clear(byDevice)
+	}
 
 	for key, buffer := range w.buffers {
 		if w.draftWeightLimit > 0 && key == managedWeightKey(true) {

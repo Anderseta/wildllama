@@ -13,6 +13,118 @@ import (
 	"testing"
 )
 
+func TestExpertTensorSnapshotIsolation(t *testing.T) {
+	src := make([]TensorInfo, 513)
+	for i := range src {
+		src[i].Shape = []uint64{uint64(i + 1), 64, 128}
+	}
+	dst := cloneTensorInfos(src)
+	for i := range dst {
+		if dst[i].Shape[0] != uint64(i+1) || cap(dst[i].Shape) != 3 {
+			t.Fatalf("neighbor touched at %d", i)
+		}
+		dst[i].Shape[1] = 0
+		dst[i].Shape = append(dst[i].Shape, 99)
+		if src[i].Shape[1] != 64 {
+			t.Fatalf("source mutated at %d", i)
+		}
+	}
+}
+
+func BenchmarkExpertTensorSnapshot(b *testing.B) {
+	tensors := Tensors{items: make([]TensorInfo, 1024)}
+	for i := range tensors.items {
+		tensors.items[i] = TensorInfo{Name: fmt.Sprintf("blk.%d.ffn_gate_exps.weight", i), Shape: []uint64{256, 256, 128}, Type: TensorTypeQ4_K}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		items := tensors.Items()
+		if items[1023].Shape[2] != 128 {
+			b.Fatal("bad expert shape")
+		}
+	}
+}
+
+func TestGGUFExpertDescriptorBoundaries(t *testing.T) {
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		var b bytes.Buffer
+		const name = "blk.0.ffn_down_exps.weight"
+		writeEncodedString(t, &b, order, 3, name)
+		writeEncodedValue(t, &b, order, uint32(3))
+		writeEncodedValue(t, &b, order, []uint64{256, 512, 128})
+		writeEncodedValue(t, &b, order, uint32(TensorTypeQ6_K))
+		writeEncodedValue(t, &b, order, uint64(1<<34))
+		data := b.Bytes()
+		for width := 16; width <= len(data)+1; width++ {
+			f := testFile(data)
+			f.Version, f.byteOrder = 3, order
+			f.tensors = &lazy[TensorInfo]{count: 1}
+			f.reader = newBufferedReader(bytes.NewReader(data), width)
+			_, _ = f.reader.Peek(1)
+			got, err := f.readTensor()
+			if err != nil || got.Name != name || !slices.Equal(got.Shape, []uint64{256, 512, 128}) || got.Offset != 1<<34 || got.Type != TensorTypeQ6_K || f.reader.offset != int64(len(data)) {
+				t.Fatalf("%v width %d: %+v offset %d err %v", order, width, got, f.reader.offset, err)
+			}
+		}
+	}
+}
+
+func TestGGUFExpertTableLayout(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		alignment uint32
+		offset    uint64
+		second    string
+		want      string
+	}{
+		{"quantized rows", 64, 320, "up", ""},
+		{"overlap", 64, 0, "up", "offset"},
+		{"gap", 64, 384, "up", "offset"},
+		{"missing padding", 64, 288, "up", "offset"},
+		{"invalid alignment", 24, 288, "up", "alignment"},
+		{"duplicate", 64, 320, "gate", "duplicate tensor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b bytes.Buffer
+			b.WriteString("GGUF")
+			writeInternalRaw(t, &b, uint32(3))
+			writeInternalRaw(t, &b, uint64(2))
+			writeInternalRaw(t, &b, uint64(1))
+			writeInternalString(t, &b, "general.alignment")
+			writeInternalRaw(t, &b, typeUint32)
+			writeInternalRaw(t, &b, tc.alignment)
+			for i, part := range []string{"gate", tc.second} {
+				writeInternalString(t, &b, "blk.0.ffn_"+part+"_exps.weight")
+				writeInternalRaw(t, &b, uint32(3))
+				writeInternalRaw(t, &b, []uint64{256, 1, 2})
+				writeInternalRaw(t, &b, uint32(TensorTypeQ4_K))
+				writeInternalRaw(t, &b, uint64(i)*tc.offset)
+			}
+			// Include enough payload even for an invalid gap. Checking that
+			// each range fits in the file would accept all these cases.
+			b.Write(make([]byte, 1024))
+			path := writeTempFile(t, b.Bytes())
+			m, err := ReadFileMetadata(path, 0)
+			if tc.want == "" {
+				if err != nil || m.NumTensors() != 2 || m.tensorBytes != 576 {
+					t.Fatalf("valid table: %v", err)
+				}
+			} else if !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("metadata: want %q, got %v", tc.want, err)
+			}
+			f, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			_, _, err = f.TensorReader("blk.0.ffn_gate_exps.weight")
+			if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("lazy reader: want %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
 func TestLargeStringTableAcrossBufferRefills(t *testing.T) {
 	for _, version := range []uint32{1, 3} {
 		for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {

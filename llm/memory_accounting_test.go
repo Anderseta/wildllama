@@ -10,6 +10,80 @@ import (
 	"github.com/ollama/ollama/ml"
 )
 
+func TestManagedExpertReplaceDraft(t *testing.T) {
+	const mib = 1 << 20
+	runner, w := kvRuntimeFixture()
+	const start = "common_speculative_init_result: loading draft model 'external'\n"
+	const ready = "srv load_model: speculative decoding context initialized\n"
+	_, _ = io.WriteString(w, "load_tensors: CUDA0 model buffer size = 4096.00 MiB\n"+
+		"llama_context: constructing llama_context\n"+
+		"impl: CUDA0 MoE cache size = 2048.00 MiB for 8192.00 MiB of host experts\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 128.00 MiB\n"+
+		start+"moe_ram: host weight budget = 268435456 bytes\n"+
+		"load_tensors: CPU_Mapped model buffer size = 512.00 MiB\n"+
+		"llama_context: constructing llama_context\n"+
+		"llama_kv_cache: CPU KV buffer size = 48.00 MiB\n"+
+		"sched_reserve: CPU compute buffer size = 32.00 MiB\n"+ready)
+	if total, gpu := runner.MemorySize(); gpu != 6272*mib || total != gpu+336*mib {
+		t.Fatalf("initial draft: %d/%d", total/mib, gpu/mib)
+	}
+	_, _ = io.WriteString(w, start+"load_tensors: CUDA0 model buffer size = 320.00 MiB\n"+
+		"llama_context: constructing llama_context\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 8.00 MiB\n"+ready)
+	if total, gpu := runner.MemorySize(); gpu != 6600*mib || total != gpu {
+		t.Fatalf("replacement retained old buffers: %d/%d", total/mib, gpu/mib)
+	}
+	if got := runner.RuntimeMemory(); got.Host.WeightsBytes != 0 || got.Host.ComputeBytes != 0 || got.GPU.KVBytes != 136*mib {
+		t.Fatalf("wrong replacement: %+v", got)
+	}
+}
+
+func TestManagedExpertFailedDraft(t *testing.T) {
+	runner, w := kvRuntimeFixture()
+	_, _ = io.WriteString(w, "load_tensors: CUDA0 model buffer size = 256.00 MiB\n"+
+		"common_speculative_init_result: loading draft model 'aux'\n"+
+		"moe_ram: host weight budget = 67108864 bytes\n"+
+		"load_tensors: CPU_Mapped model buffer size = 128.00 MiB\n"+
+		"common_speculative_init_result: failed to load draft model, 'aux'\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 8.00 MiB\n")
+	if total, gpu := runner.MemorySize(); total != 264<<20 || gpu != total || w.draftLoading || w.draftWeightLimit != 0 {
+		t.Fatalf("failed draft retained: %d/%d", total, gpu)
+	}
+}
+
+func TestManagedExpertRangeFraming(t *testing.T) {
+	input := "moe_ram: host weight budget = 48318382080 bytes\n" +
+		"0.03.312.233 I load_tensors:   CPU_Mapped model buffer size =   128.50 MiB\r\n" +
+		"load_tensors: CPU_Mapped  model buffer size  = 0.25 MiB\n" +
+		"load_tensors: CPU_Mapped model buffer size = 3.00 MiB\n" +
+		"other: load_tensors: CPU_Mapped model buffer size = 200.00 MiB\n" +
+		"load_tensors: CPU_Mapped model buffer size = NaN MiB\n" +
+		"load_tensors: CUDA0 model buffer size = 256.00 MiB\n"
+	for _, width := range []int{1, 7, 63, len(input)} {
+		runner, w := kvRuntimeFixture()
+		for start := 0; start < len(input); start += width {
+			_, _ = io.WriteString(w, input[start:min(len(input), start+width)])
+		}
+		if total, gpu := runner.MemorySize(); gpu != 256<<20 || total != gpu+131<<20+768<<10 {
+			t.Fatalf("width %d, got %d/%d", width, total, gpu)
+		}
+	}
+}
+
+func BenchmarkMoEManagedRanges(b *testing.B) {
+	runner, w := kvRuntimeFixture()
+	lines := []byte("moe_ram: host weight budget = 48318382080 bytes\n" +
+		"load_tensors: CUDA0 model buffer size = 5880.00 MiB\n" +
+		strings.Repeat("0.03.312.233 I load_tensors:   CPU_Mapped model buffer size = 128.00 MiB\n", 256))
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = w.Write(lines)
+	}
+	if total, gpu := runner.MemorySize(); total != (32768+5880)<<20 || gpu != 5880<<20 {
+		b.Fatal("incorrect totals")
+	}
+}
+
 func TestMemoryAccountingFlashCachesAndAutoGrowth(t *testing.T) {
 	const mib = uint64(1024 * 1024)
 	for _, step := range []int{1, 37, 32768} {

@@ -41,9 +41,11 @@ type File struct {
 	Magic   [4]byte
 	Version uint32
 
-	keyValues *lazy[KeyValue]
-	tensors   *lazy[TensorInfo]
-	offset    int64
+	keyValues     *lazy[KeyValue]
+	tensors       *lazy[TensorInfo]
+	offset        int64
+	dataAlignment uint64
+	tableChecked  bool
 
 	file     *os.File
 	reader   *bufferedReader
@@ -109,6 +111,7 @@ func (f *File) readHeader() (err error) {
 			return fmt.Errorf("%w tensor data alignment overflows", ErrUnsupported)
 		}
 		f.offset = offset + padding
+		f.dataAlignment = uint64(alignment)
 		return nil
 	}
 
@@ -125,19 +128,36 @@ func (f *File) alignment() (int64, error) {
 	if !value.Valid() {
 		return 32, nil
 	}
-	if n, ok := value.UintOK(); ok {
-		if n == 0 || n > maxInt64() {
-			return 0, fmt.Errorf("%w alignment %d", ErrUnsupported, n)
-		}
-		return int64(n), nil
+	// Native GGUF offsets use power-of-two padding and a uint32 field.
+	n, ok := value.Any().(uint32)
+	if !ok {
+		return 0, fmt.Errorf("%w general.alignment must be uint32", ErrUnsupported)
 	}
-	if n, ok := value.IntOK(); ok && n > 0 {
-		return n, nil
+	if n == 0 || n&(n-1) != 0 {
+		return 0, fmt.Errorf("%w alignment %d is not a power of two", ErrUnsupported, n)
 	}
-	return 0, fmt.Errorf("%w alignment %v", ErrUnsupported, value.Any())
+	return int64(n), nil
 }
 
 func (f *File) readTensor() (TensorInfo, error) {
+	// Most expert descriptors fit entirely in the current input window.
+	// Keep the scalar reader for refill boundaries and legacy terminators.
+	if f.Version > 1 && f.reader.Buffered() >= 24 {
+		buf, _ := f.reader.Peek(f.reader.Buffered())
+		n := f.byteOrder.Uint64(buf)
+		if n <= MaxStringLength && n <= uint64(len(buf)-24) {
+			start := 12 + int(n)
+			dims := f.byteOrder.Uint32(buf[start-4:])
+			if dims <= MaxTensorDims {
+				end := start + 8*int(dims) + 12
+				if end <= len(buf) {
+					tensor, err := f.decodeTensor(string(buf[8:start-4]), dims, buf[start:end])
+					_ = f.reader.discard(end)
+					return tensor, err
+				}
+			}
+		}
+	}
 	name, err := readString(f)
 	if err != nil {
 		return TensorInfo{}, err
@@ -153,11 +173,15 @@ func (f *File) readTensor() (TensorInfo, error) {
 
 	// The remaining fields have a bounded length. Decode them together
 	// even when the record straddles a buffered read.
-	width := int(dims) * 8
-	fields := f.bts[:width+12]
+	fields := f.bts[:int(dims)*8+12]
 	if _, err := io.ReadFull(f.reader, fields); err != nil {
 		return TensorInfo{}, err
 	}
+	return f.decodeTensor(name, dims, fields)
+}
+
+func (f *File) decodeTensor(name string, dims uint32, fields []byte) (TensorInfo, error) {
+	width := int(dims) * 8
 	// Small, independent slabs avoid a heap object per expert tensor.
 	// Cap each slice so appending to a shape cannot change the next one.
 	if len(f.shapeBuf) < int(dims) {
@@ -626,6 +650,12 @@ func (f *File) TensorReader(name string) (TensorInfo, io.Reader, error) {
 	fileInfo, err := f.file.Stat()
 	if err != nil {
 		return TensorInfo{}, nil, err
+	}
+	if !f.tableChecked {
+		if _, _, err := f.validateTensorTable(fileInfo.Size(), nil); err != nil {
+			return TensorInfo{}, nil, err
+		}
+		f.tableChecked = true
 	}
 	offset, numBytes, err := f.tensorRange(t, fileInfo.Size())
 	if err != nil {

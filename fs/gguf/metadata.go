@@ -39,7 +39,11 @@ func (m *Metadata) TensorTypes() iter.Seq2[string, TensorType] {
 // ReadFileMetadata reads one GGUF file without retaining array values larger
 // than maxArraySize. Zero uses the runtime default and a negative value retains
 // all arrays.
-func ReadFileMetadata(path string, maxArraySize int) (_ *Metadata, err error) {
+func ReadFileMetadata(path string, maxArraySize int) (*Metadata, error) {
+	return readFileMetadata(path, maxArraySize, nil)
+}
+
+func readFileMetadata(path string, maxArraySize int, names map[string]struct{}) (_ *Metadata, err error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -50,12 +54,16 @@ func ReadFileMetadata(path string, maxArraySize int) (_ *Metadata, err error) {
 		}
 	}()
 
-	return ReadMetadataFromFile(file, maxArraySize)
+	return readMetadataFromFile(file, maxArraySize, names)
 }
 
 // ReadMetadataFromFile consumes the GGUF header from a regular file positioned
 // at its start. The caller retains ownership of the file.
 func ReadMetadataFromFile(file *os.File, maxArraySize int) (*Metadata, error) {
+	return readMetadataFromFile(file, maxArraySize, nil)
+}
+
+func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]struct{}) (*Metadata, error) {
 	if maxArraySize == 0 {
 		maxArraySize = defaultMetadataArraySize
 	}
@@ -100,22 +108,48 @@ func ReadMetadataFromFile(file *os.File, maxArraySize int) (*Metadata, error) {
 	// The file is private to this call. Its fully parsed table remains valid
 	// after Close and can be owned directly by Metadata.
 	m.tensors = f.tensors.values
-	for _, tensor := range m.tensors {
-		_, size, err := f.tensorRange(tensor, info.Size())
-		if err != nil {
-			return nil, err
-		}
-		if uint64(size) > math.MaxUint64-m.tensorBytes {
-			return nil, fmt.Errorf("%w GGUF tensor sizes overflow", ErrUnsupported)
-		}
-		m.tensorBytes += uint64(size)
-		n := tensor.NumValues()
-		if n < 0 || uint64(n) > math.MaxUint64-m.parameterCount {
-			return nil, fmt.Errorf("%w parameter count overflows", ErrUnsupported)
-		}
-		m.parameterCount += uint64(n)
+	m.tensorBytes, m.parameterCount, err = f.validateTensorTable(info.Size(), names)
+	if err != nil {
+		return nil, err
 	}
 	return m, nil
+}
+
+// Native GGUF requires each tensor to start immediately after the previous
+// aligned payload. Names are unique across shards, offsets restart per file.
+// Padding after the last tensor is optional and never counts as weight data.
+func (f *File) validateTensorTable(fileSize int64, names map[string]struct{}) (uint64, uint64, error) {
+	if names == nil {
+		names = make(map[string]struct{}, len(f.tensors.values))
+	}
+	var next, tensorBytes, parameterCount uint64
+	mask := f.dataAlignment - 1
+	for _, tensor := range f.tensors.values {
+		if tensor.Name == "" || strings.IndexByte(tensor.Name, 0) >= 0 {
+			return 0, 0, fmt.Errorf("%w invalid GGUF tensor name", ErrUnsupported)
+		}
+		if _, exists := names[tensor.Name]; exists {
+			return 0, 0, fmt.Errorf("%w GGUF contains duplicate tensor %q", ErrUnsupported, tensor.Name)
+		}
+		names[tensor.Name] = struct{}{}
+		if tensor.Offset != next {
+			return 0, 0, fmt.Errorf("%w GGUF tensor %q has offset %d, expected %d", ErrUnsupported, tensor.Name, tensor.Offset, next)
+		}
+		_, size, err := f.tensorRange(tensor, fileSize)
+		if err != nil {
+			return 0, 0, err
+		}
+		// tensorRange has bounded the end by the signed file size. Adding
+		// a uint32 alignment mask and summing disjoint sizes fit in uint64.
+		next = (next + uint64(size) + mask) &^ mask
+		tensorBytes += uint64(size)
+		n := tensor.NumValues()
+		if n < 0 || uint64(n) > math.MaxUint64-parameterCount {
+			return 0, 0, fmt.Errorf("%w parameter count overflows", ErrUnsupported)
+		}
+		parameterCount += uint64(n)
+	}
+	return tensorBytes, parameterCount, nil
 }
 
 // ExactKeyValue returns a key without architecture qualification.

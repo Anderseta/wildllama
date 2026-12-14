@@ -39,7 +39,7 @@ func (w *memoryParsingWriter) observeProjectorMemoryLocked(line []byte) bool {
 				delete(w.buffers, key)
 			}
 		}
-		w.updateRunnerMemoryLocked()
+		w.buffersChanged = true
 	}
 	return true
 }
