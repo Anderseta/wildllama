@@ -34,6 +34,28 @@ func TestLayerUint(t *testing.T) {
 	}
 }
 
+func TestLayerUintRange(t *testing.T) {
+	type named int16
+	for _, tc := range []struct {
+		value  any
+		lo, hi uint64
+	}{
+		{[]uint32{8, 0, 4}, 0, 8},
+		{[]int32{2, 8, 1}, 1, 8},
+		{[]uint64{0, ^uint64(0)}, 0, ^uint64(0)},
+		{[]named{0, 2}, 0, 2},
+		{int32(8), 8, 8},
+		{[]int32{2, -1, 8}, 9, 9},
+		{[]int32{}, 9, 9},
+		{nil, 9, 9},
+		{[]float32{1, 2}, 9, 9},
+	} {
+		if lo, hi := (Value{value: tc.value}).uintRange(9); lo != tc.lo || hi != tc.hi {
+			t.Errorf("%v: got %d..%d, want %d..%d", tc.value, lo, hi, tc.lo, tc.hi)
+		}
+	}
+}
+
 func TestValue(t *testing.T) {
 	values := map[string][]any{
 		"int64":   {int(42), int8(42), int16(42), int32(42), int64(42)},

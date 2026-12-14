@@ -2,6 +2,7 @@ package llm
 
 import (
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 
@@ -13,13 +14,14 @@ import (
 // the CUDA allocator. Graph/allocator uncertainty is explicit; larger physical
 // batches retain their separate LlamaServerBatchMemory allowance.
 type ServerVRAMEstimate struct {
-	Weights     uint64
-	KV          uint64
-	WorstCaseKV uint64
-	InitialKV   uint64
-	Recurrent   uint64
-	Auxiliary   uint64
-	Valid       bool
+	Weights        uint64
+	KV             uint64
+	WorstCaseKV    uint64
+	InitialKV      uint64
+	Recurrent      uint64
+	Auxiliary      uint64
+	BatchDependent bool // sliding-window cells depend on the final physical batch
+	Valid          bool
 }
 
 func (e ServerVRAMEstimate) Total() uint64 {
@@ -42,6 +44,12 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
 // It never reduces the requested context. A zero context means the model's
 // training context, as with native -c 0; invalid/unknown sizes cannot fit.
 func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, parallel int) ServerVRAMEstimate {
+	return (DraftPlan{}).EstimateServerVRAM(modelPath, f, opts, parallel)
+}
+
+// EstimateServerVRAM plans target and selected auxiliary together. An auto
+// draft resolved from a sidecar also requires target recurrent rollback.
+func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, parallel int) ServerVRAMEstimate {
 	e := ServerVRAMEstimate{Weights: modelFileSize(modelPath, f)}
 	if f == nil || opts.NumCtx < 0 || parallel < 1 {
 		return e
@@ -51,14 +59,7 @@ func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, paral
 	if trained := kv.ContextLength(); context == 0 || (trained > 0 && context > trained) {
 		context = trained
 	}
-	layers := kv.BlockCount()
-	// The native model has bounded layer tables. Do not loop over malicious or
-	// unsupported metadata, and never turn an arithmetic overflow into a fit.
-	if context == 0 || layers == 0 || layers > 4096 {
-		return e
-	}
-	trunkLayers, mtpLayers, ok := estimateMemoryLayers(kv, layers, opts)
-	if !ok {
+	if context == 0 {
 		return e
 	}
 	initial, err := api.ResolveKVCacheInitialTokens(opts)
@@ -74,115 +75,30 @@ func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, paral
 	if context == math.MaxUint64 {
 		return e
 	}
-	kindK, kindV := resolvedKVCacheTypes(opts, kv.Architecture())
-	swaPattern, swaContext, ok := estimatedSwaContext(kv, layers, context, parallel, opts)
-	if !ok {
+	role := targetOnly
+	if d.model != nil {
+		role = targetWithSidecar
+		e.Weights = vramAdd(e.Weights, d.model.FileSize())
+	}
+	if d.kind != "" && (opts.SpeculativeType == "" || opts.SpeculativeType == "auto") {
+		opts.SpeculativeType = d.kind
+	}
+	if !e.addModelCache(kv, opts, parallel, context, initialContext, role) {
 		return e
 	}
-	// A single GGUF key can describe all layers or an entire vector. Look
-	// them up once per plan, including when the layer is repeated by Looped.
-	arch := kv.Architecture()
-	qwen4 := arch == "qwen4exp"
-	looped := qwen4 && opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] == "t3"
-	if looped && (trunkLayers != 40 || kv.Uint("hyper_connection.count") != 4) {
-		return e
-	}
-	var indexWidth, indexRows uint64
-	if qwen4 {
-		indexWidth, indexRows, ok = qwen4IndexLayout(kv, layers)
-		if !ok {
-			return e
-		}
-	}
-	recurrence := kv.KeyValue("attention.recurrent_layers")
-	interval := kv.Uint("full_attention_interval", 4)
-	headCount := kv.KeyValue("attention.head_count")
-	kvCount := kv.KeyValue("attention.head_count_kv")
-	keyLength := kv.KeyValue("attention.key_length")
-	valueLength := kv.KeyValue("attention.value_length")
-	embedding := kv.EmbeddingLength()
-	pooling := kv.Has("pooling_type") && !kv.Bool("attention.causal", true)
-	var recurrent uint64
-	for layer := uint64(0); layer < trunkLayers+mtpLayers; layer++ {
-		copies := layerStateCopies(layer, looped)
-		isMTP := layer >= trunkLayers
-		recr, ok := false, true
-		if !isMTP {
-			recr, ok = estimatedRecurrentLayer(arch, recurrence, interval, layer, layers)
-		}
-		if !ok {
-			return e
-		}
-		if recr {
-			recurrent += copies
-			continue
-		}
-		// Noncausal pooling reads the complete input rather than retaining KV.
-		if pooling {
-			continue
-		}
-		heads, ok := estimateLayerUint(headCount, layer, layers, 0)
-		if !ok {
-			return e
-		}
-		if heads == 0 && !headCount.Valid() {
-			return e
-		}
-		kvHeads, ok := estimateLayerUint(kvCount, layer, layers, heads)
-		if !ok {
-			return e
-		}
-		if kvHeads == 0 {
-			continue
-		}
-		if heads == 0 {
-			return e
-		}
-		dim := embedding / heads
-		keyDim, okK := estimateLayerUint(keyLength, layer, layers, dim)
-		valueDim, okV := estimateLayerUint(valueLength, layer, layers, dim)
-		if !okK || !okV || keyDim == 0 || valueDim == 0 ||
-			((!keyLength.Valid() || !valueLength.Valid()) && embedding%heads != 0) {
-			return e
-		}
-		layerK, layerV, committedContext := kindK, kindV, initialContext
-		if isMTP {
-			// A Qwen MTP head has its own full-attention cache. The draft's
-			// default is F16, and shared-other contexts do not use KV growth.
-			layerK = gpuNativeEnvironment(opts, "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K")
-			layerV = gpuNativeEnvironment(opts, "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V")
-			if layerK == "" {
-				layerK = "f16"
+	if d.model != nil {
+		// Unknown auxiliary layouts still contribute their file size.
+		// Native fit measures shared weights and the final allocation.
+		switch d.kind {
+		case draftTypeMTP:
+			kv := d.model.KV()
+			if qwenMTPLayout(kv.Architecture()) && hasMTPDraftMetadata(kv) && !e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
+				return e
 			}
-			if layerV == "" {
-				layerV = "f16"
+		case draftTypeDFlash:
+			if !e.addModelCache(d.model.KV(), opts, parallel, context, context, externalDraft) {
+				return e
 			}
-			committedContext = context
-		}
-		row := vramAdd(kvRowBytes(vramMul(kvHeads, keyDim), strings.ToLower(layerK)), kvRowBytes(vramMul(kvHeads, valueDim), strings.ToLower(layerV)))
-		if qwen4 {
-			// One indexer head, K only, on every full attention layer. As
-			// in llama-memory-hybrid-idx, unaligned subrows fall back to F16.
-			indexKind := strings.ToLower(layerK)
-			if block, _ := kvBlockLayout(indexKind); indexRows > 1 && block > 1 && indexWidth%block != 0 {
-				indexKind = "f16"
-			}
-			row = vramMul(copies, vramAdd(row, vramMul(indexRows, kvRowBytes(indexWidth, indexKind))))
-		}
-		// FP8 preference can only shrink a configured bank. Its original size
-		// covers both the preferred storage and a backend capability fallback.
-		layerContext := context
-		if swaPattern != nil && swaPattern[layer] {
-			layerContext, committedContext = swaContext, swaContext
-		}
-		e.WorstCaseKV = vramAdd(e.WorstCaseKV, vramMul(row, layerContext))
-		e.InitialKV = vramAdd(e.InitialKV, vramMul(row, committedContext))
-	}
-	if recurrent > 0 {
-		var ok bool
-		e.Recurrent, ok = estimateRecurrentBytes(kv, recurrent, uint64(parallel), opts)
-		if !ok {
-			return e
 		}
 	}
 	// InitialKV is only a candidate commitment for eligible native CUDA VMM
@@ -197,14 +113,159 @@ func EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.Options, paral
 	return e
 }
 
+type cacheRole uint8
+
+const (
+	targetOnly cacheRole = iota
+	targetWithSidecar
+	externalMTP
+	externalDraft
+)
+
+func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, parallel int, context, initialContext uint64, role cacheRole) bool {
+	layers := kv.BlockCount()
+	if layers == 0 || layers > 4096 {
+		return false
+	}
+	if role == externalMTP {
+		opts.SpeculativeType = draftTypeMTP
+	}
+	trunkLayers, mtpLayers, ok := estimateMemoryLayers(kv, layers, opts)
+	if !ok {
+		return false
+	}
+	var firstLayer uint64
+	switch role {
+	case targetWithSidecar:
+		mtpLayers = 0 // a selected external draft replaces the embedded head
+	case externalMTP:
+		// The sidecar describes the trunk too, but only contains the heads.
+		if mtpLayers == 0 {
+			return false
+		}
+		firstLayer = trunkLayers
+	}
+	swaPattern, swaContext, ok := estimatedSwaContext(kv, layers, context, parallel, opts)
+	if !ok {
+		return false
+	}
+	e.BatchDependent = e.BatchDependent || swaPattern != nil
+	// A single GGUF key can describe all layers or an entire vector. Look
+	// them up once per plan, including when the layer is repeated by Looped.
+	arch := kv.Architecture()
+	qwen4 := arch == "qwen4exp"
+	looped := role != externalMTP && qwen4 && opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] == "t3"
+	if looped && (trunkLayers != 40 || kv.Uint("hyper_connection.count") != 4) {
+		return false
+	}
+	var indexWidth, indexRows uint64
+	if qwen4 {
+		indexWidth, indexRows, ok = qwen4IndexLayout(kv, layers)
+		if !ok {
+			return false
+		}
+	}
+	recurrence := kv.KeyValue("attention.recurrent_layers")
+	interval := kv.Uint("full_attention_interval", 4)
+	headCount := kv.KeyValue("attention.head_count")
+	kvCount := kv.KeyValue("attention.head_count_kv")
+	keyLength := kv.KeyValue("attention.key_length")
+	valueLength := kv.KeyValue("attention.value_length")
+	embedding := kv.EmbeddingLength()
+	pooling := kv.Has("pooling_type") && !kv.Bool("attention.causal", true)
+	var recurrent uint64
+	var layout cacheRowLayout
+	if role != externalMTP && role != externalDraft {
+		k, v := resolvedKVCacheTypes(opts, arch)
+		layout = newCacheRowLayout(k, v, indexWidth, indexRows)
+	}
+	for layer := firstLayer; layer < trunkLayers+mtpLayers; layer++ {
+		if layer == trunkLayers || (role == externalDraft && layer == 0) {
+			// Native draft caches have independent types (F16 by default),
+			// share the target context length, and do not support KV growth.
+			k := strings.ToLower(gpuNativeEnvironment(opts, "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"))
+			v := strings.ToLower(gpuNativeEnvironment(opts, "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"))
+			layout = newCacheRowLayout(k, v, indexWidth, indexRows)
+			initialContext = context
+		}
+		copies := layerStateCopies(layer, looped)
+		isMTP := layer >= trunkLayers
+		recr, ok := false, true
+		if !isMTP {
+			recr, ok = estimatedRecurrentLayer(arch, recurrence, interval, layer, layers)
+		}
+		if !ok {
+			return false
+		}
+		if recr {
+			recurrent += copies
+			continue
+		}
+		// Noncausal pooling reads the complete input rather than retaining KV.
+		if pooling {
+			continue
+		}
+		heads, ok := estimateLayerUint(headCount, layer, layers, 0)
+		if !ok {
+			return false
+		}
+		if heads == 0 && !headCount.Valid() {
+			return false
+		}
+		kvHeads, ok := estimateLayerUint(kvCount, layer, layers, heads)
+		if !ok {
+			return false
+		}
+		if kvHeads == 0 {
+			continue
+		}
+		if heads == 0 {
+			return false
+		}
+		dim := embedding / heads
+		keyDim, okK := estimateLayerUint(keyLength, layer, layers, dim)
+		valueDim, okV := estimateLayerUint(valueLength, layer, layers, dim)
+		if !okK || !okV || keyDim == 0 || valueDim == 0 ||
+			((!keyLength.Valid() || !valueLength.Valid()) && embedding%heads != 0) {
+			return false
+		}
+		row := layout.bytes(kvHeads, keyDim, valueDim)
+		if copies != 1 {
+			row = vramMul(row, copies)
+		}
+		committedContext := initialContext
+		// FP8 preference can only shrink a configured bank. Its original size
+		// covers both the preferred storage and a backend capability fallback.
+		layerContext := context
+		if swaPattern != nil && swaPattern[layer] {
+			layerContext, committedContext = swaContext, swaContext
+		}
+		full := vramMul(row, layerContext)
+		committed := full
+		if committedContext != layerContext {
+			committed = vramMul(row, committedContext)
+		}
+		e.WorstCaseKV = vramAdd(e.WorstCaseKV, full)
+		e.InitialKV = vramAdd(e.InitialKV, committed)
+	}
+	if recurrent > 0 {
+		bytes, ok := estimateRecurrentBytes(kv, recurrent, uint64(parallel), opts)
+		if !ok {
+			return false
+		}
+		e.Recurrent = vramAdd(e.Recurrent, bytes)
+	}
+	return true
+}
+
 // Matches llama_kv_cache_iswa: only the full-attention layers retain the entire
 // context. Window caches include a physical batch and 256-cell padding per stream.
 func estimatedSwaContext(kv *gguf.Metadata, layers, context uint64, parallel int, opts api.Options) ([]bool, uint64, bool) {
-	if kv.Architecture() != "spark2_5" {
+	if arch := kv.Architecture(); arch != "spark2_5" && (arch != "dflash" || kv.Uint("attention.sliding_window") == 0) {
 		return nil, context, true
 	}
 	window, ok := kv.UintOK("attention.sliding_window")
-	pattern := kv.KeyValue("attention.sliding_window_pattern").Bools()
+	pattern, _ := kv.KeyValue("attention.sliding_window_pattern").Any().([]bool)
 	if !ok || window == 0 || uint64(len(pattern)) != layers {
 		return nil, 0, false
 	}
@@ -271,21 +332,27 @@ func physicalGenerationBatch(opts api.Options) int {
 	return min(logical, physical)
 }
 
-func estimateMemoryLayers(kv *gguf.Metadata, layers uint64, opts api.Options) (uint64, uint64, bool) {
-	switch kv.Architecture() {
+func qwenMTPLayout(arch string) bool {
+	switch arch {
 	case "qwen35", "qwen35moe", "qwen3next", "qwen4exp":
-		mtp := kv.Uint("nextn_predict_layers")
-		if mtp >= layers {
-			return 0, 0, false
-		}
-		trunk := layers - mtp
-		if opts.DraftNumPredict > 0 && (opts.SpeculativeType == "" || opts.SpeculativeType == "auto" || opts.SpeculativeType == "draft-mtp") {
-			return trunk, mtp, true
-		}
-		return trunk, 0, true
-	default:
+		return true
+	}
+	return false
+}
+
+func estimateMemoryLayers(kv *gguf.Metadata, layers uint64, opts api.Options) (uint64, uint64, bool) {
+	if !qwenMTPLayout(kv.Architecture()) {
 		return layers, 0, true
 	}
+	mtp := kv.Uint("nextn_predict_layers")
+	if mtp >= layers {
+		return 0, 0, false
+	}
+	trunk := layers - mtp
+	if opts.DraftNumPredict > 0 && (opts.SpeculativeType == "" || opts.SpeculativeType == "auto" || opts.SpeculativeType == draftTypeMTP) {
+		return trunk, mtp, true
+	}
+	return trunk, 0, true
 }
 
 func separateKVCacheTypes(opts api.Options, fallback string) (string, string) {
@@ -337,16 +404,54 @@ func kvBlockLayout(kind string) (block, size uint64) {
 	}
 }
 
-func kvRowBytes(values uint64, kind string) uint64 {
-	block, size := kvBlockLayout(kind)
+// Resolve formats and Qwen4 index padding once per bank, even when
+// the per-layer head widths differ. Unknown formats remain invalid.
+type cacheRowLayout struct {
+	kBlock, kSize, vBlock, vSize, indexBytes uint64
+}
+
+func newCacheRowLayout(k, v string, indexWidth, indexRows uint64) cacheRowLayout {
+	var l cacheRowLayout
+	l.kBlock, l.kSize = kvBlockLayout(k)
+	l.vBlock, l.vSize = kvBlockLayout(v)
+	if indexRows > 0 {
+		block, size := l.kBlock, l.kSize
+		if indexRows > 1 && block > 1 && indexWidth%block != 0 {
+			block, size = kvBlockLayout("f16")
+		}
+		l.indexBytes = vramMul(indexRows, kvRowBytes(indexWidth, block, size))
+	}
+	return l
+}
+
+func (l cacheRowLayout) bytes(heads, k, v uint64) uint64 {
+	key := kvRowBytes(vramMul(heads, k), l.kBlock, l.kSize)
+	value := key
+	if k != v || l.kBlock != l.vBlock || l.kSize != l.vSize {
+		value = kvRowBytes(vramMul(heads, v), l.vBlock, l.vSize)
+	}
+	return vramAdd(key, value, l.indexBytes)
+}
+
+func kvRowBytes(values, block, size uint64) uint64 {
 	if block == 0 || values == math.MaxUint64 {
 		return math.MaxUint64
 	}
-	values = vramRoundUp(values, block)
-	if values == math.MaxUint64 {
-		return math.MaxUint64
+	switch block {
+	case 1:
+		return vramMul(values, size)
+	case 32:
+		if values > math.MaxUint64-31 {
+			return math.MaxUint64
+		}
+		return vramMul((values+31)/32, size)
+	default:
+		rounded := vramRoundUp(values, block)
+		if rounded == math.MaxUint64 {
+			return math.MaxUint64
+		}
+		return vramMul(rounded/block, size)
 	}
-	return vramMul(values/block, size)
 }
 
 // llama/compat/wildllama-qwen4-loop.h shares weights across three
@@ -478,13 +583,11 @@ func vramAdd(values ...uint64) uint64 {
 func vramMul(values ...uint64) uint64 {
 	result := uint64(1)
 	for _, value := range values {
-		if value == 0 {
-			return 0
-		}
-		if result > math.MaxUint64/value {
+		high, low := bits.Mul64(result, value)
+		if high != 0 {
 			return math.MaxUint64
 		}
-		result *= value
+		result = low
 	}
 	return result
 }

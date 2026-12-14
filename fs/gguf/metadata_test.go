@@ -27,6 +27,28 @@ func writeMetadataFixture(t testing.TB, kv gguftest.KV, tensors []*gguftest.Tens
 	return f.Name()
 }
 
+func BenchmarkMoEHeadCounts(b *testing.B) {
+	heads, kv := make([]uint32, 128), make([]int32, 128)
+	for i := range heads {
+		heads[i], kv[i] = uint32(16+i%2), int32(2+i%2)
+	}
+	path := writeMetadataFixture(b, gguftest.KV{
+		"general.architecture":             "qwen4exp",
+		"qwen4exp.attention.head_count":    heads,
+		"qwen4exp.attention.head_count_kv": kv,
+	}, nil)
+	m, err := gguf.ReadFileMetadata(path, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if m.HeadCountMax() != 17 || m.HeadCountKVMin() != 2 {
+			b.Fatal("incorrect head counts")
+		}
+	}
+}
+
 func TestReadFileMetadataSkipsLargeArrays(t *testing.T) {
 	path := writeMetadataFixture(t, gguftest.KV{
 		"general.architecture":          "llama",

@@ -1183,23 +1183,27 @@ func ExternalDraftType(path string, shards ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("load draft model metadata: %w", err)
 	}
+	return externalDraftType(f), nil
+}
+
+func externalDraftType(f *gguf.Model) string {
 	if f.KV().Architecture() == "dflash" {
 		// DFlash and DSpark share an architecture; a Markov head selects
 		// the separate DSpark algorithm in the native runner.
 		for _, tensor := range f.Tensors().Items("markov_w1.weight") {
 			if tensor.Name == "markov_w1.weight" {
-				return "", nil
+				return ""
 			}
 		}
-		return draftTypeDFlash, nil
+		return draftTypeDFlash
 	}
 	if hasMTPDraft(f) {
-		return draftTypeMTP, nil
+		return draftTypeMTP
 	}
 	if f.KV().Architecture() == "eagle3" {
-		return draftTypeEagle3, nil
+		return draftTypeEagle3
 	}
-	return "", nil
+	return ""
 }
 
 func hasMTPDraft(f *gguf.Model) bool {
@@ -1219,40 +1223,54 @@ func HasEmbeddedMTP(kv *gguf.Metadata, tensors gguf.Tensors) bool {
 	}
 }
 
-// Only open draft files that the selected algorithm can actually use.
-// A disabled or self-speculative profile must still work when a sidecar
-// has been removed. Never pass DFlash weights to the MTP backend.
 func resolveDraftConfig(f *gguf.Model, opts api.Options, config *LlamaServerConfig) (string, error) {
+	plan, err := config.PrepareDraft(f, opts)
+	return plan.kind, err
+}
+
+// DraftPlan holds the selected header for all admission passes of one load.
+// It contains no weights and is never persisted in a placement fingerprint.
+type DraftPlan struct {
+	kind  string
+	model *gguf.Model
+}
+
+// PrepareDraft resolves the same sidecar for admission and launch. Disabled
+// and self-speculative profiles must work even after the file was removed.
+func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (DraftPlan, error) {
 	mode := opts.SpeculativeType
+	var plan DraftPlan
 	clearExternal := func() {
 		config.DraftModelPath, config.DraftModelShardPaths, config.DraftRevision = "", nil, ""
+		plan = DraftPlan{}
 	}
 	if opts.DraftNumPredict <= 0 || mode == "none" || strings.HasPrefix(mode, "ngram-") {
 		clearExternal()
 		config.EnableMTP = false
-		return "", nil
+		return plan, nil
 	}
-	draftType := ""
 	if config.DraftModelPath != "" {
-		var err error
-		draftType, err = ExternalDraftType(config.DraftModelPath, config.DraftModelShardPaths...)
+		// Keep layer arrays for the memory plan. Immutable blobs reuse the
+		// parsed header on launch; mutable profile paths are revalidated.
+		model, err := LoadModel(config.DraftModelPath, 1024, config.DraftModelShardPaths...)
 		if err != nil {
-			return "", err
+			return DraftPlan{}, fmt.Errorf("load draft model metadata: %w", err)
 		}
-		if mode == draftTypeMTP && draftType != draftTypeMTP && hasMTPDraft(f) {
+		plan = DraftPlan{kind: externalDraftType(model), model: model}
+		if mode == draftTypeMTP && plan.kind != draftTypeMTP && hasMTPDraft(f) {
 			clearExternal()
-		} else if (mode == draftTypeMTP || mode == draftTypeEagle3) && draftType != "" && mode != draftType {
-			return "", fmt.Errorf("%s cannot use a %s draft model", mode, draftType)
+		} else if (mode == draftTypeMTP || mode == draftTypeEagle3) && plan.kind != "" && mode != plan.kind {
+			return DraftPlan{}, fmt.Errorf("%s cannot use a %s draft model", mode, plan.kind)
 		}
 	}
 	if config.DraftModelPath == "" && (config.EnableMTP || hasMTPDraft(f)) {
 		config.EnableMTP = true
-		draftType = draftTypeMTP
+		plan.kind = draftTypeMTP
 	}
-	if mode == draftTypeDFlash && draftType != draftTypeDFlash {
-		return "", fmt.Errorf("draft-dflash requires a separate DRAFT GGUF with DFlash architecture")
+	if mode == draftTypeDFlash && plan.kind != draftTypeDFlash {
+		return DraftPlan{}, fmt.Errorf("draft-dflash requires a separate DRAFT GGUF with DFlash architecture")
 	}
-	return draftType, nil
+	return plan, nil
 }
 
 // NewLlamaServerRunner creates a new llama-server runner that wraps the upstream llama-server binary.

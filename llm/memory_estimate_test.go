@@ -113,6 +113,81 @@ func TestEstimateServerVRAMQwen4UnalignedIndex(t *testing.T) {
 	}
 }
 
+func TestEstimateServerVRAMQwen4ExternalDraft(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	kv := qwen4MemoryMetadata()
+	delete(kv, "qwen4exp.nextn_predict_layers")
+	kv["qwen4exp.block_count"] = uint32(40)
+	kv["qwen4exp.attention.recurrent_layers"] = kv["qwen4exp.attention.recurrent_layers"].([]bool)[:40]
+	kv["qwen4exp.attention.compress_ratios"] = kv["qwen4exp.attention.compress_ratios"].([]uint32)[:40]
+	target := loadTestGGUF(t, kv)
+	path, mtp := writeTestGGUF(t, qwen4MemoryMetadata(), nil)
+	opts := api.DefaultOptions()
+	initial := 2048
+	opts.NumCtx, opts.NumBatch, opts.KVCacheInitialTokens = 65536, 512, &initial
+	opts.SpeculativeType, opts.DraftNumPredict = "auto", 3
+	opts.RunnerEnv = map[string]string{"OLLAMA_KV_CACHE_TYPE": "q8_0", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K": "F16", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V": "f16"}
+	base := EstimateServerVRAM("", target, opts, 1)
+	embedded := EstimateServerVRAM("", mtp, opts, 1)
+	cfg := LlamaServerConfig{DraftModelPath: path}
+	plan, err := cfg.PrepareDraft(target, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := plan.EstimateServerVRAM("", target, opts, 1)
+	if !base.Valid || !got.Valid || got.BatchDependent || got.Weights != base.Weights+mtp.FileSize() ||
+		got.KV != base.KV+160<<20 || got.InitialKV != base.InitialKV+160<<20 || got.Recurrent != 4*base.Recurrent ||
+		got.KV != embedded.KV || got.InitialKV != embedded.InitialKV || got.Recurrent != embedded.Recurrent {
+		t.Fatalf("base %+v, embedded %+v, external %+v", base, embedded, got)
+	}
+	// A target with a bundled MTP head must not also allocate its cache
+	// when another draft was selected. DFlash reads its own layer pattern.
+	dfPath, df := writeTestGGUF(t, gguftest.KV{
+		"general.architecture": "dflash", "dflash.block_count": uint32(5),
+		"dflash.attention.head_count": uint32(16), "dflash.attention.head_count_kv": uint32(2),
+		"dflash.attention.key_length": uint32(128), "dflash.attention.value_length": uint32(128),
+		"dflash.attention.sliding_window":         uint32(2048),
+		"dflash.attention.sliding_window_pattern": []bool{true, true, true, true, true},
+	}, nil)
+	cfg = LlamaServerConfig{DraftModelPath: dfPath}
+	plan, err = cfg.PrepareDraft(mtp, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range []int{256, 512} {
+		opts.NumBatch = batch
+		got := plan.EstimateServerVRAM("", mtp, opts, 1)
+		cache := uint64(2048+batch) * 1024 * 5
+		if !got.Valid || !got.BatchDependent || got.Weights != mtp.FileSize()+df.FileSize() ||
+			got.KV != base.KV+cache || got.InitialKV != base.InitialKV+cache || got.Recurrent != embedded.Recurrent {
+			t.Fatalf("DFlash batch %d: %+v", batch, got)
+		}
+	}
+	opts.SpeculativeType = "none"
+	cfg.DraftModelPath = "unused-missing.gguf"
+	plan, err = cfg.PrepareDraft(target, opts)
+	if err != nil || plan.EstimateServerVRAM("", target, opts, 1) != base {
+		t.Fatalf("disabled draft changed the estimate: %v", err)
+	}
+}
+
+func TestCacheRowLayoutMixedPrecisionAndOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		k, v             string
+		key, value, want uint64
+	}{
+		{"q8_0", "q4_0", 33, 64, 2*34 + 2*18},
+		{"f16", "f16", 128, 64, 384},
+		{"q8_0", "f16", math.MaxUint64 - 1, 1, math.MaxUint64},
+		{"f32", "f16", math.MaxUint64 / 2, 8, math.MaxUint64},
+		{"f16", "unknown", 32, 32, math.MaxUint64},
+	} {
+		if got := newCacheRowLayout(tc.k, tc.v, 0, 0).bytes(1, tc.key, tc.value); got != tc.want {
+			t.Errorf("%+v: got %d", tc, got)
+		}
+	}
+}
+
 func BenchmarkEstimateMoE(b *testing.B) {
 	opts := api.DefaultOptions()
 	opts.NumCtx = 65536

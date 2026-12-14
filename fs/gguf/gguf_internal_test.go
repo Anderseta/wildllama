@@ -443,12 +443,27 @@ func TestReadFileMetadataRejectsMalformedValues(t *testing.T) {
 	}
 }
 
+func TestSplitRoutingWithoutRepeatedArchitecture(t *testing.T) {
+	var layout SplitLayout
+	if err := layout.Check(&Metadata{values: map[string]Value{
+		"general.architecture":       {value: "qwen4exp"},
+		"qwen4exp.expert_used_count": {value: uint32(8)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := layout.Check(&Metadata{values: map[string]Value{
+		"qwen4exp.expert_used_count": {value: []uint32{4, 8}},
+	}}); err == nil {
+		t.Fatal("architecture-qualified conflict was ignored")
+	}
+}
+
 func TestReadArrayRejectsOversizedCollectedArray(t *testing.T) {
 	var b bytes.Buffer
 	writeInternalRaw(t, &b, typeString)
 	writeInternalRaw(t, &b, uint64(MaxArraySize+1))
 
-	_, err := readArray(testFile(b.Bytes()))
+	_, err := readArray(testFile(b.Bytes()), "test")
 	if err == nil {
 		t.Fatal("readArray unexpectedly succeeded")
 	}

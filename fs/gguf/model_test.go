@@ -74,6 +74,45 @@ func BenchmarkVerboseSplitGGUF(b *testing.B) {
 	}
 }
 
+func TestSplitModelExpertRouting(t *testing.T) {
+	const key = "qwen4exp.expert_used_count"
+	part := func(index uint16, used any) string {
+		kv := gguftest.KV{"general.architecture": "qwen4exp", "split.no": index, "split.count": uint16(2)}
+		if index == 0 {
+			kv["qwen4exp.block_count"] = uint32(4)
+			kv["qwen4exp.expert_count"] = uint32(32)
+		}
+		if used != nil {
+			kv[key] = used
+		}
+		return writeMetadataFixture(t, kv, nil)
+	}
+	a := part(0, []uint32{0, 4, 8, 4})
+	b := part(1, []int32{0, 4, 8, 4})
+	for _, limit := range []int{1, 0, -1} {
+		m, err := gguf.ReadModel(a, limit, b)
+		if err != nil {
+			t.Fatalf("matching routing, array limit %d: %v", limit, err)
+		}
+		if slices.Contains(m.KV().OmittedKeys(), key) != (limit == 1) {
+			t.Fatal("routing comparison changed the requested array limit")
+		}
+		for _, mismatch := range []any{[]uint32{0, 8, 4, 4}, []int16{0, 4, -1, 4}, uint32(8), []uint32{0, 4, 8}} {
+			if _, err := gguf.ReadModel(a, limit, part(1, mismatch)); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "expert_used_count") {
+				t.Fatalf("limit %d, inconsistent routing %v: %v", limit, mismatch, err)
+			}
+		}
+	}
+	if _, err := gguf.ReadModel(part(0, uint32(4)), 1, part(1, []uint32{4, 4, 4, 4})); err != nil {
+		t.Fatalf("constant table and matching scalar: %v", err)
+	}
+	for _, late := range []any{[]uint32{8, 8}, []uint32{4, 8, 33, 8}} {
+		if _, err := gguf.ReadModel(part(0, nil), 1, part(1, late)); !errors.Is(err, gguf.ErrUnsupported) {
+			t.Fatalf("missing cross-shard bound check for %v: %v", late, err)
+		}
+	}
+}
+
 func TestSplitModelRejectsConflictingLayout(t *testing.T) {
 	for _, key := range []string{"expert_count", "expert_used_count", "block_count", "embedding_length"} {
 		t.Run(key, func(t *testing.T) {

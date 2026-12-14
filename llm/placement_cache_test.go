@@ -63,3 +63,22 @@ func TestObservedPlacementUsesExactRunnerAndDeviceSignature(t *testing.T) {
 		t.Fatal("driver changed without invalidating observation")
 	}
 }
+
+func TestObservedPlacementSkipsNativeDraftDetection(t *testing.T) {
+	model := loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
+	opts := api.DefaultOptions()
+	devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA", ID: "draft-fixture"}, TotalMemory: 16 << 30}}
+	cfg := LlamaServerConfig{DraftModelPath: "native-detection.gguf"}
+	runner := &llamaServerRunner{modelPath: "fixture-native-draft", metadata: model, memGPU: 4 << 30, totalLayers: 8, gpuLayers: 8,
+		launch: llamaServerLaunchConfig{numParallel: 1, opts: opts, gpus: devices, config: cfg}}
+	runner.rememberPlacement()
+	if _, ok := ObservedServerVRAM(runner.modelPath, model, opts, devices, 1, cfg); ok {
+		t.Fatal("sidecar with native algorithm detection reused a placement")
+	}
+	key := placementKey(runner.modelPath, model, opts, devices, 1, cfg)
+	placements.Lock()
+	defer placements.Unlock()
+	if _, ok := placements.entries[key]; ok {
+		t.Fatal("sidecar with native algorithm detection saved a placement")
+	}
+}

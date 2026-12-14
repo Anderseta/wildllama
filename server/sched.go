@@ -927,6 +927,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	s.loadedMu.Lock()
 	llama := s.activeLoading
 	var f *gguf.Model
+	var draft llm.DraftPlan
 	loadGpus := gpus
 	var launchOpts api.Options
 
@@ -962,12 +963,18 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				}
 			}
 
+			config := llamaServerConfigForModel(req.model)
+			draft, err = config.PrepareDraft(f, req.opts)
+			if err != nil {
+				req.errCh <- err
+				s.loadedMu.Unlock()
+				return false
+			}
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 			estimatedBatch := req.opts.NumBatch
-			estimate := llm.EstimateServerVRAM(req.model.ModelPath, f, req.opts, numParallel)
+			estimate := draft.EstimateServerVRAM(req.model.ModelPath, f, req.opts, numParallel)
 			predicted := estimate.Total()
 			req.contextShift = launchContextShift(req.shift, req.model)
-			config := llamaServerConfigForModel(req.model)
 			req.disableJinja = config.DisableJinja
 			config.ContextShift = req.contextShift
 			// An exact prior signature is useful before placement as well as
@@ -986,8 +993,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
 			// Sliding-window caches can depend on the physical batch. Use the
 			// final estimate for both memory mapping and admission.
-			if launchOpts.NumBatch != estimatedBatch {
-				estimate = llm.EstimateServerVRAM(req.model.ModelPath, f, launchOpts, numParallel)
+			if launchOpts.NumBatch != estimatedBatch && (estimate.BatchDependent || !estimate.Valid) {
+				estimate = draft.EstimateServerVRAM(req.model.ModelPath, f, launchOpts, numParallel)
 				predicted = estimate.Total()
 			}
 			predictedForLoad := saturatingMemorySum(predicted, batchMemory)
@@ -1126,7 +1133,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		s.loadedMu.Unlock()
 		otherLoaded := loadedCount > 0
 		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
-			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, numParallel, completion, systemInfo, loadGpus, launchOpts); ok {
+			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, draft, numParallel, completion, systemInfo, loadGpus, launchOpts); ok {
 				req.oomRetryAttempted = true
 				slog.Warn("llama-server load failed; reducing automatic context and retrying once",
 					"model", req.model.ModelPath,
@@ -1267,7 +1274,7 @@ iGPUScan:
 	return false
 }
 
-func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int, completion bool, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, launchOpts api.Options) (oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch int, ok bool) {
+func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, draft llm.DraftPlan, numParallel int, completion bool, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, launchOpts api.Options) (oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch int, ok bool) {
 	if policy, err := api.ResolveGPUExecution(req.opts); err != nil || policy.Exclusive {
 		return 0, 0, 0, 0, 0, false
 	}
@@ -1293,7 +1300,7 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 	predictionOpts := launchOpts
 	predictionOpts.NumCtx = req.opts.NumCtx
-	predictedVRAM := llm.EstimateServerVRAM(req.model.ModelPath, f, predictionOpts, numParallel).Total()
+	predictedVRAM := draft.EstimateServerVRAM(req.model.ModelPath, f, predictionOpts, numParallel).Total()
 	available, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttentionForOptions(gpus, req.opts), gpus)
 	newNumBatch = req.opts.NumBatch

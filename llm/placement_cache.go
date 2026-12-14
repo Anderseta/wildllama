@@ -51,7 +51,7 @@ func placementKey(path string, model *gguf.Model, opts api.Options, devices []ml
 func ObservedServerVRAM(path string, model *gguf.Model, opts api.Options, devices []ml.DeviceInfo, parallel int, config LlamaServerConfig) (uint64, bool) {
 	// Mirror rememberPlacement before enumerating the process environment,
 	// statting the file and serializing a key that can never be a hit.
-	if parallel != 1 || opts.HostKVRecovery || len(devices) == 0 || model.KV().ExpertCount() != 0 {
+	if parallel != 1 || opts.HostKVRecovery || len(devices) == 0 || config.DraftModelPath != "" || config.EnableMTP || model.KV().ExpertCount() != 0 {
 		return 0, false
 	}
 	if initial, err := api.ResolveKVCacheInitialTokens(opts); err != nil || initial > 0 {
@@ -76,7 +76,8 @@ func (s *llamaServerRunner) rememberPlacement() {
 	if initial, err := api.ResolveKVCacheInitialTokens(s.launch.opts); err != nil || initial > 0 {
 		return
 	}
-	if s.launch.numParallel != 1 || s.launch.modelExperts != 0 || len(s.launch.projectors) != 0 || s.launch.draftType != "" || s.launch.forceNoMMProjOffload || s.launch.opts.HostKVRecovery {
+	if s.launch.numParallel != 1 || s.launch.modelExperts != 0 || len(s.launch.projectors) != 0 || s.launch.draftType != "" ||
+		s.launch.config.DraftModelPath != "" || s.launch.config.EnableMTP || s.launch.forceNoMMProjOffload || s.launch.opts.HostKVRecovery {
 		return
 	}
 	s.memoryMu.RLock()

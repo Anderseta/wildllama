@@ -245,7 +245,7 @@ func (f *File) readKeyValue() (KeyValue, error) {
 		case typeString:
 			return readString(f)
 		case typeArray:
-			return readArray(f)
+			return readArray(f, key)
 		default:
 			return nil, fmt.Errorf("%w type %d", ErrUnsupported, t)
 		}
@@ -297,7 +297,7 @@ func readString(f *File) (string, error) {
 	return string(bts), nil
 }
 
-func readArray(f *File) (any, error) {
+func readArray(f *File, key string) (any, error) {
 	t, err := read[uint32](f)
 	if err != nil {
 		return nil, err
@@ -308,6 +308,24 @@ func readArray(f *File) (any, error) {
 		return nil, err
 	}
 
+	// Metadata-only imports and secondary shards normally skip all tables
+	// longer than one element. Keep a bounded signature of the routing
+	// table so SplitLayout can still compare it without retaining the array.
+	if f.maxArraySize >= 0 && n > uint64(f.maxArraySize) && n <= maxRoutingLayers &&
+		(t <= typeInt32 || t == typeUint64 || t == typeInt64) && strings.HasSuffix(key, ".expert_used_count") {
+		limit := f.maxArraySize
+		f.maxArraySize = int(n)
+		raw, err := readArrayElements(f, t, n)
+		f.maxArraySize = limit
+		if err != nil {
+			return nil, err
+		}
+		return skippedArray{size: int(n), routing: routingTable(Value{raw})}, nil
+	}
+	return readArrayElements(f, t, n)
+}
+
+func readArrayElements(f *File, t uint32, n uint64) (any, error) {
 	switch t {
 	case typeUint8:
 		return readArrayData[uint8](f, n)
@@ -339,7 +357,8 @@ func readArray(f *File) (any, error) {
 }
 
 type skippedArray struct {
-	size int
+	size    int
+	routing *expertRouting
 }
 
 func readArrayData[T any](f *File, n uint64) (any, error) {

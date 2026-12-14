@@ -214,7 +214,10 @@ func (m *Metadata) Uint(key string, defaultValue ...uint64) uint64 {
 
 // UintOK returns a non-negative integer value as uint64.
 func (m *Metadata) UintOK(key string) (uint64, bool) {
-	value := m.KeyValue(key)
+	return m.KeyValue(key).nonnegativeUint()
+}
+
+func (value Value) nonnegativeUint() (uint64, bool) {
 	if n, ok := value.UintOK(); ok {
 		return n, true
 	}
@@ -282,21 +285,7 @@ func (m *Metadata) HeadCountKVMin() uint64 {
 }
 
 func (m *Metadata) uintRange(key string, defaultValue uint64) (uint64, uint64) {
-	value := m.KeyValue(key)
-	values := value.Uints()
-	if len(values) == 0 {
-		for _, n := range value.Ints() {
-			if n < 0 {
-				return defaultValue, defaultValue
-			}
-			values = append(values, uint64(n))
-		}
-	}
-	if len(values) == 0 {
-		n := m.Uint(key, defaultValue)
-		return n, n
-	}
-	return slices.Min(values), slices.Max(values)
+	return m.KeyValue(key).uintRange(defaultValue)
 }
 
 func (m *Metadata) ParameterCount() uint64 {

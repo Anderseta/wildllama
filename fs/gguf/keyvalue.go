@@ -103,6 +103,29 @@ func (v Value) LayerUint(layer, layers uint64) (uint64, bool) {
 	if layer >= layers {
 		return 0, false
 	}
+	// Most layer tables use 32-bit GGUF integers. Keep the reflective
+	// fallback for the other widths and named integer types.
+	switch n := v.value.(type) {
+	case uint32:
+		return uint64(n), true
+	case uint64:
+		return n, true
+	case int32:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case []uint32:
+		if uint64(len(n)) != layers {
+			return 0, false
+		}
+		return uint64(n[layer]), true
+	case []int32:
+		if uint64(len(n)) != layers || n[layer] < 0 {
+			return 0, false
+		}
+		return uint64(n[layer]), true
+	}
 	r := reflect.ValueOf(v.value)
 	if r.Kind() == reflect.Slice {
 		if uint64(r.Len()) != layers {
@@ -119,6 +142,28 @@ func (v Value) LayerUint(layer, layers uint64) (uint64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// uintRange visits the original table once. Values returned by Uints and
+// Ints must otherwise be independently owned, even for read-only queries.
+func (v Value) uintRange(fallback uint64) (uint64, uint64) {
+	layers := uint64(1)
+	if r := reflect.ValueOf(v.value); r.Kind() == reflect.Slice {
+		layers = uint64(r.Len())
+	}
+	lo, ok := v.LayerUint(0, layers)
+	if !ok {
+		return fallback, fallback
+	}
+	hi := lo
+	for i := uint64(1); i < layers; i++ {
+		n, ok := v.LayerUint(i, layers)
+		if !ok {
+			return fallback, fallback
+		}
+		lo, hi = min(lo, n), max(hi, n)
+	}
+	return lo, hi
 }
 
 // Uints returns Value as a unsigned integer slice. If it is not a unsigned integer slice, it returns nil.

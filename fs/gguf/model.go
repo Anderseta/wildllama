@@ -1,9 +1,12 @@
 package gguf
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -24,13 +27,55 @@ type SplitLayout struct {
 	architecture string
 	fileType     FileType
 	hasType      bool
+	routing      *expertRouting
 	fields       [len(splitFields)]struct {
 		value uint64
 		set   bool
 	}
 }
 
-var splitFields = [...]string{"block_count", "embedding_length", "expert_count", "expert_used_count"}
+var splitFields = [...]string{"block_count", "embedding_length", "expert_count"}
+
+const maxRoutingLayers = 4096
+
+// A scalar applies to every layer. Normalize integer widths and signedness
+// so an equivalent constant table can match it, while preserving order for
+// heterogeneous MoE layers. No tokenizer or tensor payload is hashed.
+type expertRouting struct {
+	layers    uint64 // zero for scalar declarations
+	low, high uint64
+	digest    [sha256.Size]byte
+}
+
+func routingTable(v Value) *expertRouting {
+	if skipped, ok := v.Any().(skippedArray); ok {
+		return skipped.routing
+	}
+	r := reflect.ValueOf(v.Any())
+	if r.Kind() != reflect.Slice {
+		n, ok := v.LayerUint(0, 1)
+		if !ok {
+			return nil
+		}
+		return &expertRouting{low: n, high: n}
+	}
+	n := uint64(r.Len())
+	if n == 0 || n > maxRoutingLayers {
+		return nil
+	}
+	table := &expertRouting{layers: n, low: math.MaxUint64}
+	data := make([]byte, 0, n*8)
+	for i := range n {
+		used, ok := v.LayerUint(i, n)
+		if !ok {
+			return nil
+		}
+		table.low, table.high = min(table.low, used), max(table.high, used)
+		data = binary.LittleEndian.AppendUint64(data, used)
+	}
+	table.digest = sha256.Sum256(data)
+	return table
+}
 
 func (s *SplitLayout) Check(m *Metadata) error {
 	if arch := m.Architecture(); arch != "unknown" && arch != "" {
@@ -45,17 +90,48 @@ func (s *SplitLayout) Check(m *Metadata) error {
 		}
 		s.fileType, s.hasType = ft, true
 	}
+	// A secondary file may repeat architecture-qualified keys without
+	// repeating general.architecture. Use the known model prefix in that case.
+	field := func(key string) KeyValue {
+		if s.architecture != "" {
+			return m.ExactKeyValue(s.architecture + "." + key)
+		}
+		return m.KeyValue(key)
+	}
+	if used := field("expert_used_count"); used.Valid() {
+		table := routingTable(used.Value)
+		if table == nil {
+			return fmt.Errorf("invalid expert_used_count")
+		}
+		if old := s.routing; old != nil && (old.low != table.low || old.high != table.high ||
+			(old.layers > 0 && table.layers > 0 && *old != *table)) {
+			return fmt.Errorf("expert_used_count differs between shards")
+		}
+		if s.routing == nil || table.layers > 0 {
+			s.routing = table
+		}
+	}
 	for i, key := range splitFields {
-		// Per-layer vectors are not interchangeable with scalar defaults.
-		value, ok := m.UintOK(key)
-		if !ok {
-			continue
-		}
+		declaration := field(key)
 		f := &s.fields[i]
-		if f.set && f.value != value {
-			return fmt.Errorf("%s %d does not match %d", key, value, f.value)
+		if declaration.Valid() {
+			value, ok := declaration.nonnegativeUint()
+			if !ok {
+				return fmt.Errorf("invalid %s", key)
+			}
+			if f.set && f.value != value {
+				return fmt.Errorf("%s %d does not match %d", key, value, f.value)
+			}
+			f.value, f.set = value, true
 		}
-		f.value, f.set = value, true
+		if r := s.routing; r != nil && f.set {
+			if key == "block_count" && r.layers != 0 && r.layers != f.value {
+				return fmt.Errorf("expert_used_count has %d entries for %d layers", r.layers, f.value)
+			}
+			if key == "expert_count" && r.high > f.value {
+				return fmt.Errorf("expert_used_count %d exceeds expert_count %d", r.high, f.value)
+			}
+		}
 	}
 	return nil
 }

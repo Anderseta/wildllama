@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -13,7 +14,7 @@ func TestGPUExclusiveSchedulingPreservesContextAndMmap(t *testing.T) {
 	opts.GPUExclusive = &enabled
 	opts.NumCtx = 131072
 	req := &LlmRequest{opts: opts, numCtxAuto: true}
-	if _, _, _, _, _, retry := req.reduceAutoNumCtxForLoadOOM(nil, 1, true, ml.SystemInfo{}, nil, opts); retry {
+	if _, _, _, _, _, retry := req.reduceAutoNumCtxForLoadOOM(nil, llm.DraftPlan{}, 1, true, ml.SystemInfo{}, nil, opts); retry {
 		t.Fatal("GPU-exclusive OOM reduced context")
 	}
 	if req.opts.NumCtx != 131072 {
