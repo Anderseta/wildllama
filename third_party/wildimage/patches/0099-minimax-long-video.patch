@@ -1,0 +1,96 @@
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -268,8 +268,9 @@
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+-            return forward_batched(ctx, x, 0);
+-        }
+-
+-        ggml_tensor* forward_batched(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t limit) {
++            auto chunks = forward_chunks(ctx, x, 0);
++            return ggml_ext_vec_concat(ctx, chunks, 1);
++        }
++
++        std::vector<ggml_tensor*> forward_chunks(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t limit) {
+             auto fc1           = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc1"]);
+             auto fc2           = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc2"]);
+@@ -294,5 +295,5 @@
+                 chunk_size = std::min(chunk_size, limit);
+             if (chunk_size == x->ne[1]) {
+-                return forward_chunk(x);
++                return {forward_chunk(x)};
+             }
+ 
+@@ -305,5 +306,5 @@
+                 chunks.push_back(forward_chunk(input));
+             }
+-            return ggml_ext_vec_concat(ctx, chunks, 1);
++            return chunks;
+         }
+     };
+@@ -777,6 +778,26 @@
+                 constexpr int64_t stripe = 16 * 128;
+                 const int64_t limit = (1 + (joined->ne[1] - 1) / (4 * stripe)) * stripe;
+-                auto branches = mlp->forward_batched(ctx, joined, limit);
++                auto chunks = mlp->forward_chunks(ctx, joined, limit);
++                // Keep small text, reference and audio spans in the first stripe.
++                // The video residual can then consume FC2 in place, without a
++                // tree of full-size concatenations or a second full output copy.
++                ggml_tensor* branches = nullptr;
++#ifndef SD_USE_UPSTREAM_GGML
++                const auto prefix = segments.back().start - start;
++                if (chunks.size() > 1 && chunks.size() <= 4 && prefix < chunks.front()->ne[1] &&
++                    ggml_nelements(residuals.back()) >= wildimage_h3_epilogue::min_gate_values)
++                    branches = chunks.front();
++#endif
++                const bool direct = branches != nullptr;
++                if (!direct) branches = ggml_ext_vec_concat(ctx, chunks, 1);
+                 for (size_t i = first_output; i < segments.size(); ++i) {
++#ifndef SD_USE_UPSTREAM_GGML
++                    if (direct && i + 1 == segments.size()) {
++                        if (auto* result = wildimage_h3_epilogue::tail(ctx->ggml_ctx, ctx->backend, output,
++                                                                      residuals.back(), rows[i][5], chunks))
++                            return result;
++                        branches = ggml_ext_vec_concat(ctx, chunks, 1);
++                    }
++#endif
+                     auto part = ggml_ext_slice(ctx, branches, 1, segments[i].start - start, segments[i].end - start, false);
+                     auto h = gate_residual(residuals[i - first_output], part, rows[i][5]);
+diff --git a/src/core/cuda/w4_mma.h b/src/core/cuda/w4_mma.h
+--- a/src/core/cuda/w4_mma.h
++++ b/src/core/cuda/w4_mma.h
+@@ -225,9 +225,18 @@
+             for (int j = 0; j < 4; ++j) {
+ #pragma unroll
+-                for (int v = 0; v < 4; ++v) {
++                for (int v = 0; v < 4; v += N == 128 ? 2 : 1) {
+                     const int row = row_base + wr + r * 16 + lane / 4 + (v / 2) * 8;
+                     const int col = col_base + wc + j * 8 + (lane % 4) * 2 + v % 2;
+-                    if (row < rows && col < n)
+-                        dst[int64_t(row) * n + col] = __fmul_rn(acc[r][j][v], xs[row]) + (bias ? bias[col] : 0.f);
++                    if (row < rows && col < n) {
++                        // A wide MMA fragment owns two consecutive FP32 values.
++                        // Keep both rounding points and issue one aligned store.
++                        const float x0 = __fmul_rn(acc[r][j][v], xs[row]) + (bias ? bias[col] : 0.f);
++                        if constexpr (N == 128) {
++                            const float x1 = __fmul_rn(acc[r][j][v + 1], xs[row]) + (bias ? bias[col + 1] : 0.f);
++                            *reinterpret_cast<float2*>(dst + int64_t(row) * n + col) = make_float2(x0, x1);
++                        } else {
++                            dst[int64_t(row) * n + col] = x0;
++                        }
++                    }
+                 }
+             }
+diff --git a/src/core/cuda/w4.cu b/src/core/cuda/w4.cu
+--- a/src/core/cuda/w4.cu
++++ b/src/core/cuda/w4.cu
+@@ -909,5 +909,7 @@
+                         return GGML_STATUS_FAILED;
+                 } else {
+-                    sd_w4_mma::launch_w4a8(stream, int(rows), int(n), int(k), plan->wide,
++                    // GGML also accepts FP32 views with only four-byte alignment.
++                    const bool wide = plan->wide && uintptr_t(output) % alignof(float2) == 0;
++                    sd_w4_mma::launch_w4a8(stream, int(rows), int(n), int(k), wide,
+                                            reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int8_t*>(x), xs, ws,
+                                            static_cast<const float*>(op.s_channel->data), static_cast<const uint8_t*>(op.s_rel->data),

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 #include "core/ggml_extensions.h"
 #include "ggml-ext.h"
 
@@ -46,6 +47,45 @@ namespace wildimage_h3_epilogue {
             return nullptr;
         ggml_tensor* in[] = {base, branch, row};
         auto* node        = ggml_ext_op_create(ctx, gate_op(), in, 3, nullptr);
+        return node && ggml_backend_supports_op(backend, node) ? node : nullptr;
+    }
+
+    // The prefix is already gated. The last modality owns the remainder
+    // of stripe zero and all following stripes, in sequence order.
+    inline bool tail_shape(ggml_tensor* const* in, int n, const void*, ggml_ext_tensor_desc* out) {
+        if (n < 5 || n > 7) return false;
+        const int64_t width = in[0]->ne[0];
+        if (width <= 0 || width > INT32_MAX) return false;
+        for (int i = 0; i < n; ++i) {
+            if (in[i]->type != GGML_TYPE_F32 || !ggml_is_matrix(in[i]) || !ggml_is_contiguous(in[i]) ||
+                in[i]->ne[0] != width || in[i]->ne[1] <= 0 || in[i]->ne[1] > INT32_MAX)
+                return false;
+        }
+        const int64_t prefix = in[0]->ne[1];
+        const int64_t rows = prefix + in[1]->ne[1];
+        if (rows > INT32_MAX || rows > INT64_MAX / width / 4 ||
+            in[2]->ne[1] != 1 || prefix >= in[3]->ne[1]) return false;
+        int64_t total = 0;
+        for (int i = 3; i < n; ++i) total += in[i]->ne[1];
+        if (total != rows) return false;
+        *out = {GGML_TYPE_F32, {width, rows, 1, 1}};
+        return true;
+    }
+
+    inline ggml_ext_op_t tail_op() {
+        static const auto op = [] {
+            const ggml_ext_op_desc d{GGML_EXT_ABI_VERSION, "wildimage.h3_video_tail.v1", 0, tail_shape};
+            return ggml_ext_register_op(&d);
+        }();
+        return op;
+    }
+
+    inline ggml_tensor* tail(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* prefix, ggml_tensor* base,
+                             ggml_tensor* gain, const std::vector<ggml_tensor*>& parts) {
+        if (parts.size() < 2 || parts.size() > 4) return nullptr;
+        ggml_tensor* in[7] = {prefix, base, gain};
+        std::copy(parts.begin(), parts.end(), in + 3);
+        auto* node = ggml_ext_op_create(ctx, tail_op(), in, int(parts.size()) + 3, nullptr);
         return node && ggml_backend_supports_op(backend, node) ? node : nullptr;
     }
 

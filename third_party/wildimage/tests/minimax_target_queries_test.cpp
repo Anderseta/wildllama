@@ -162,12 +162,19 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
     ggml_build_forward_expand(runner.graph, output);
     if (av != Audiovisual::Off && sd_backend_is(backend, "CUDA")) {
         bool used_backend = false;
+        bool direct_tail = false;
         for (int i = 0; i < ggml_graph_n_nodes(runner.graph); ++i) {
             const auto* node = ggml_graph_node(runner.graph, i);
             used_backend |= sage ? (node->op == GGML_OP_CUSTOM && ggml_ext_op_get(node) == sd_ggml_sage_attn_op())
                                  : node->op == GGML_OP_FLASH_ATTN_EXT;
+            direct_tail |= ggml_ext_op_get(node) == wildimage_h3_epilogue::tail_op();
         }
         GGML_ASSERT(used_backend);
+        if (projection != Projection::Default) {
+            const bool expect_tail = projection == Projection::BatchedW4 &&
+                                     int64_t(target_tokens) * config.hidden_size >= wildimage_h3_epilogue::min_gate_values;
+            GGML_ASSERT(direct_tail == expect_tail);
+        }
     }
     auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, runner.graph));
@@ -204,7 +211,7 @@ int main(int argc, char** argv) {
         sd_ggml_register_extensions(backend);
         for (int refs : {0, 2}) {
             for (auto av : {Audiovisual::AllSpans, Audiovisual::OutputSpans}) {
-                for (int tokens : {65, 2049}) {
+                for (int tokens : {65, 2049, 16385}) {
                     auto measure = [&](Projection mode) {
                         return run(backend, refs, false, true, false, false, tokens, false, av, false, mode);
                     };

@@ -57,6 +57,12 @@ namespace wildimage_h3_epilogue {
     static bool supported(ggml_backend_dev_t, const ggml_tensor* node, void*) {
         ggml_ext_tensor_desc out{};
         const auto op = ggml_ext_op_get(node);
+        if (op == tail_op()) {
+            int n = 0;
+            while (n < GGML_MAX_SRC && node->src[n]) ++n;
+            return tail_shape(node->src, n, nullptr, &out) && node->type == out.type &&
+                   ggml_is_contiguous(node) && !std::memcmp(out.ne, node->ne, sizeof(out.ne));
+        }
         const bool ok = op == gate_op() ? gate_shape(node->src, 3, nullptr, &out) : op == pixels_op() ? pixels_shape(node->src, 3, nullptr, &out)
                                                                                                       : rgb_shape(node->src, node->src[1] ? 2 : 1, ggml_ext_op_attributes(node), &out);
         return ok && node->type == out.type && ggml_is_contiguous(node) && !std::memcmp(out.ne, node->ne, sizeof(out.ne));
@@ -74,6 +80,25 @@ namespace wildimage_h3_epilogue {
             gate_kernel<<<grid, 256, 0, stream>>>(static_cast<const float*>(a->data),
                                                   static_cast<const float*>(node->src[1]->data), static_cast<const float*>(node->src[2]->data),
                                                   static_cast<float*>(node->data), int(a->ne[0]), a->ne[1]);
+        } else if (ggml_ext_op_get(node) == tail_op()) {
+            auto* out = static_cast<float*>(node->data);
+            const auto* base = static_cast<const float*>(node->src[1]->data);
+            const auto* gain = static_cast<const float*>(node->src[2]->data);
+            if (cudaMemcpyAsync(out, a->data, ggml_nbytes(a), cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+                return GGML_STATUS_FAILED;
+            const int width = int(a->ne[0]);
+            out += ggml_nelements(a);
+            for (int i = 3; i < 7 && node->src[i]; ++i) {
+                const auto* part = node->src[i];
+                const int64_t skip = i == 3 ? a->ne[1] : 0;
+                const int64_t rows = part->ne[1] - skip;
+                const auto* values = static_cast<const float*>(part->data) + skip * width;
+                dim3 grid(unsigned((width + 255u) / 256), unsigned(std::min<int64_t>(rows, 65535)));
+                gate_kernel<<<grid, 256, 0, stream>>>(base, values, gain, out, width, rows);
+                if (cudaGetLastError() != cudaSuccess) return GGML_STATUS_FAILED;
+                base += rows * width;
+                out += rows * width;
+            }
         } else if (ggml_ext_op_get(node) == pixels_op()) {
             const int64_t size = ggml_nelements(a) / 3;
             dim3 grid(unsigned(std::min<int64_t>((size + 255) / 256, 65535)), 3);
@@ -107,10 +132,11 @@ namespace wildimage_h3_epilogue {
         d.priority    = 100;
         d.supports    = supported;
         d.execute     = execute;
-        for (auto op : {gate_op(), pixels_op(), rgb_op()}) {
+        for (auto op : {gate_op(), pixels_op(), rgb_op(), tail_op()}) {
             d.custom_op = op;
             d.name      = op == gate_op() ? "wildimage.h3_gate_residual.cuda.v1" : op == pixels_op() ? "wildimage.h3_pixel_denorm.cuda.v1"
                                                                                                      : "wildimage.h3_rgb_tile.cuda.v1";
+            if (op == tail_op()) d.name = "wildimage.h3_video_tail.cuda.v1";
             GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
         }
     }

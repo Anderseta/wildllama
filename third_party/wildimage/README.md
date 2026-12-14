@@ -383,6 +383,22 @@ per SM. The previous dispatch handles smaller projections, incompatible
 shapes and other devices. The W4A8 scalar test also forces the wide
 kernel on partial tiles to cover padding and the final stripe.
 
+Patch 0099 lets MiniMax H3 video write the final modality directly from
+the feed-forward stripes. With CUDA Flash Attention and batched W4A8
+projections, the short prefix keeps its original per-span gates. The
+remaining rows use the same FP32 multiply and add as the existing residual
+kernel. This skips the full projection concatenation tree and a second
+copy of the video output. The original graph handles small outputs, more
+than four stripes, a prefix reaching the first stripe boundary and
+unsupported layouts. The wide W4A8 kernel also stores adjacent FP32
+results as one aligned pair. Four-byte-only destinations keep scalar stores.
+
+Run `minimax_device_epilogues_test --striped-tail` for the stripe boundaries,
+`minimax_target_queries_test --batch-w4a8` for the complete block and
+`minimax_w4a8_test.cu` for the projection reference. Include a long I2V
+clip at the configured geometry so the energy comparison covers the
+segmented transformer and the full video decoder.
+
 To compare video builds, use identical model files, prompts, references,
 seed, attention backend and memory limits. Report process time separately
 from staging and sampling. Compare both decoded streams with FFmpeg

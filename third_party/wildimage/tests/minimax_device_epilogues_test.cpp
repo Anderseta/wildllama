@@ -215,7 +215,57 @@ static void output_timings(ggml_backend_t backend, int w, int h) {
     ggml_free(ctx);
 }
 
-int main() {
+static void striped_tail(ggml_backend_t backend, int count, int prefix_rows) {
+    auto ctx = ggml_init({8 << 20, nullptr, true});
+    constexpr int width = 2048, stripe = 2048;
+    const int total = stripe * (count - 1) + 17;
+    auto* prefix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, prefix_rows);
+    auto* base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, total - prefix_rows);
+    auto* bank = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * width);
+    auto* gain = ggml_view_1d(ctx, bank, width, width * sizeof(float));
+    std::vector<ggml_tensor*> parts;
+    for (int i = 0; i < count; ++i)
+        parts.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, i + 1 == count ? 17 : stripe));
+    auto inputs = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(inputs);
+    auto* direct = tail(ctx, backend, prefix, base, gain, parts);
+    if (prefix_rows >= stripe) {
+        GGML_ASSERT(!direct);
+    } else {
+        GGML_ASSERT(direct && ggml_ext_op_get(direct) == tail_op());
+        auto fill = parts;
+        fill.insert(fill.end(), {prefix, base, bank});
+        size_t seed = 71;
+        for (auto* t : fill) {
+            std::vector<float> data(ggml_nelements(t));
+            for (auto& x : data) {
+                seed = (seed * 317 + 41) % 65521;
+                x = float(seed) / 9109.f - 3.f;
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+        auto* joined = ggml_concat(ctx, parts[0], parts[1], 1);
+        if (count == 3)
+            joined = ggml_concat(ctx, joined, parts[2], 1);
+        if (count == 4)
+            joined = ggml_concat(ctx, joined, ggml_concat(ctx, parts[2], parts[3], 1), 1);
+        auto* branch = ggml_view_2d(ctx, joined, width, total - prefix_rows, joined->nb[1], prefix_rows * joined->nb[1]);
+        auto* reference = gate(ctx, backend, base, branch, gain);
+        GGML_ASSERT(reference);
+        auto* ref = ggml_concat(ctx, prefix, reference, 1);
+        std::vector<uint8_t> a, b;
+        const auto before = run(backend, ctx, ref, a);
+        const auto after = run(backend, ctx, direct, b);
+        GGML_ASSERT(a == b && !a.empty());
+        std::printf("H3 stripes %d prefix %d, bit-exact, %.1f -> %.1f us\n", count, prefix_rows, before, after);
+        parts.pop_back();
+        GGML_ASSERT(!tail(ctx, backend, prefix, base, gain, parts));
+    }
+    ggml_backend_buffer_free(inputs);
+    ggml_free(ctx);
+}
+
+int main(int argc, char** argv) {
     if (!ggml_backend_reg_by_name("CPU"))
         ggml_backend_register(ggml_backend_cpu_reg());
     if (!ggml_backend_reg_by_name("CUDA"))
@@ -223,6 +273,14 @@ int main() {
     auto backend = ggml_backend_cuda_init(0);
     GGML_ASSERT(backend);
     sd_ggml_register_extensions(backend);
+    striped_tail(backend, 2, 1);
+    striped_tail(backend, 3, 2047);
+    striped_tail(backend, 4, 1027);
+    striped_tail(backend, 4, 2048);
+    if (argc == 2 && !std::strcmp(argv[1], "--striped-tail")) {
+        ggml_backend_free(backend);
+        return 0;
+    }
     gate_or_pixels(backend, true, 512, 96);
     gate_or_pixels(backend, true, 5376, 192);
     gate_or_pixels(backend, true, 5376, 384);
