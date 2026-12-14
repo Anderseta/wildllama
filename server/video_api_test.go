@@ -468,3 +468,42 @@ func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, imagegen.MiniMaxAttentionFlash, legacy.AttentionBackend)
 }
+
+func TestMiniMaxLongVideoRequestAndProfile(t *testing.T) {
+	_, svc, router, _, runner := newImageTestService(t)
+	svc.workerStarted = true
+	runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxVideoWindows: true}
+	p := defaultMiniMaxVideoProfile()
+	weights := svc.config.Profiles[0].DiffusionModel
+	p.Diffusion, p.VAE, p.Encoder, p.AudioVAE = weights, weights, weights, weights
+	p.Long = &imagegen.LongVideoOptions{Enabled: true, Method: "context", Seconds: 60, Window: 141, Overlap: 22, Resume: true}
+	path := "?mode=t2v&recipe=" + p.Recipe
+	body, err := json.Marshal(p)
+	require.NoError(t, err)
+	saved := imageTestHTTP(router, "PUT", "/api/videos/config"+path, body, "application/json")
+	require.Equal(t, 200, saved.Code, saved.Body.String())
+	require.Contains(t, saved.Body.String(), "\x22long_video_supported\x22:true")
+	start := func(story string) *httptest.ResponseRecorder {
+		data, err := json.Marshal(map[string]any{"request_id": "h3-timeline", "story": story, "prompt": "sunrise"})
+		require.NoError(t, err)
+		return imageTestHTTP(router, "POST", "/api/videos/jobs"+path, data, "application/json")
+	}
+	require.Equal(t, 400, start("day\n\nnight").Code)
+	result := start("day\nnight")
+	require.Equal(t, 202, result.Code, result.Body.String())
+	require.Equal(t, 409, start("other").Code)
+	require.Equal(t, 202, start("day\nnight").Code)
+	require.Len(t, svc.jobs, 1)
+	job := svc.jobs[0]
+	require.Equal(t, 1440, job.Video.OutputFrames())
+	require.Equal(t, "day\nnight", job.Video.Story)
+	copy := cloneImageJobLocked(job)
+	copy.Video.Long.Seconds = 12
+	require.Equal(t, 60, job.Video.Long.Seconds)
+	stored, err := svc.loadVideoRecipe("t2v", p.Recipe)
+	require.NoError(t, err)
+	require.Empty(t, stored.Story)
+	require.Equal(t, 56, stored.Frames)
+	require.NotEmpty(t, job.videoCheckpointPath())
+	require.Equal(t, 200, imageTestHTTP(router, "POST", "/api/videos/jobs/"+job.ID+"/cancel", nil, "").Code)
+}

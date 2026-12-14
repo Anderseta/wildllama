@@ -637,7 +637,10 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		if job.Video.AttentionPreference() == imagegen.WanAttentionSageFP8 && !status.WanSageFP8Supported {
 			return errors.New("atualize o runtime de vídeo do WildLlama para usar SageAttention FP8, ou selecione CuTe")
 		}
-		if profile.ModelID == imagegen.WanRapidI2V {
+		if job.Video.LongEnabled() && !status.MiniMaxVideoWindows {
+			return errors.New("atualize o motor de mídia para habilitar vídeo longo no MiniMax")
+		}
+		if profile.ModelID == imagegen.WanRapidI2V || job.Video.LongResume() {
 			input.VideoCheckpoint, err = v.prepareVideoCheckpoint(job)
 			if err != nil {
 				return err

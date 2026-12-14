@@ -30,10 +30,12 @@ const MiniMaxAttentionFlash = "flash"
 const MiniMaxAttentionSage = "sage"
 
 type VideoOptions struct {
-	Frames           int    `json:"frames"`
-	FPS              int    `json:"fps"`
-	AllowCPUFallback bool   `json:"allow_cpu_fallback,omitempty"`
-	AttentionBackend string `json:"attention_backend,omitempty"`
+	Long             *LongVideoOptions `json:"long_video,omitempty"`
+	Story            string            `json:"story,omitempty"`
+	Frames           int               `json:"frames"`
+	FPS              int               `json:"fps"`
+	AllowCPUFallback bool              `json:"allow_cpu_fallback,omitempty"`
+	AttentionBackend string            `json:"attention_backend,omitempty"`
 }
 
 type VideoLimits struct {
@@ -142,7 +144,7 @@ func (p Profile) IsWanRapid() bool { return p.ModelID == WanRapidI2V || p.ModelI
 // The Wan pipeline holds an RGB float32 clip on the host for VAE conditioning
 // or decode. Weights, spatial tiles, latents and device buffers are additional.
 func (v VideoOptions) RGBFloatBytes(width, height int) int64 {
-	return int64(width) * int64(height) * int64(v.Frames) * 3 * 4
+	return int64(width) * int64(height) * int64(v.OutputFrames()) * 3 * 4
 }
 
 // H3 packs the decoded chunks directly into RGB8 output frames. Wan decodes
@@ -157,6 +159,16 @@ func (v VideoOptions) FrameBufferBytes(p Profile) int64 {
 
 func (v VideoOptions) CheckFrameMemory(p Profile, totalPhysical uint64) error {
 	required := v.FrameBufferBytes(p)
+	label := "o tensor RGB do vídeo"
+	if v.LongEnabled() {
+		// Keep the decoded output, latent timeline and optional double-buffered
+		// checkpoint within the host budget even with a tiny device window.
+		label = "o vídeo longo com seu estado temporal"
+		required += v.LongLatentBytes(p.Width, p.Height)
+		if v.LongResume() {
+			required += 16 + 2*v.LongLatentBytes(p.Width, p.Height)
+		}
+	}
 	var limitMiB uint64
 	var source string
 	if totalPhysical > 0 && uint64(required) > totalPhysical {
@@ -166,13 +178,16 @@ func (v VideoOptions) CheckFrameMemory(p Profile, totalPhysical uint64) error {
 		limitMiB, source = uint64(p.MaxRAMMiB), "o perfil permite"
 	}
 	if source != "" {
-		return fmt.Errorf("o tensor RGB do vídeo exige pelo menos %d MiB de RAM para %d quadros em %d × %d. %s %d MiB. Reduza os quadros ou a resolução",
-			(required+(1<<20)-1)>>20, v.Frames, p.Width, p.Height, source, limitMiB)
+		return fmt.Errorf("%s exige pelo menos %d MiB de RAM para %d quadros em %d × %d. %s %d MiB. Reduza os quadros ou a resolução",
+			label, (required+(1<<20)-1)>>20, v.OutputFrames(), p.Width, p.Height, source, limitMiB)
 	}
 	return nil
 }
 
 func (v VideoOptions) ValidateFor(p Profile) error {
+	if err := v.validateTimeline(p); err != nil {
+		return err
+	}
 	limits := p.VideoLimits()
 	if v.Frames < limits.MinFrames || v.Frames > limits.MaxFrames || (v.Frames-limits.MinFrames)%limits.FrameStep != 0 {
 		return fmt.Errorf("selecione de %d a %d quadros, em incrementos de %d", limits.MinFrames, limits.MaxFrames, limits.FrameStep)
@@ -212,13 +227,16 @@ func (v VideoOptions) Validate() error {
 func OutputSpaceBudget(width, height int, video *VideoOptions) int64 {
 	frames := 1
 	if video != nil {
-		frames = video.Frames
+		frames = video.OutputFrames()
 	}
 	return int64(width)*int64(height)*4*int64(frames) + (16 << 20)
 }
 
 func validateVideoMode(p Profile, r Request) error {
 	if r.VoiceReference != nil {
+		if r.Video.LongResume() {
+			return errors.New("desative a retomada para usar a amostra de voz privada")
+		}
 		if r.Video == nil || !p.IsMiniMaxVideo() {
 			return errors.New("a voz de referência requer um vídeo MiniMax H3")
 		}

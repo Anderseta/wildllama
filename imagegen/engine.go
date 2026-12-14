@@ -96,6 +96,7 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 				ImageSeries         bool `json:"image_series"`
 				ImagePromptSeries   bool `json:"image_prompt_series"`
 				ConditioningCache   bool `json:"conditioning_cache"`
+				MiniMaxVideoWindows bool `json:"minimax_video_windows"`
 				MiniMaxVideoStaging bool `json:"minimax_video_staging"`
 				RAMBudget           bool `json:"ram_budget"`
 				MOSSEdit            bool `json:"moss_edit"`
@@ -155,6 +156,7 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		status.QwenStreamSeriesSupported = manifest.Features.QwenStreamSeries
 		status.QwenReferenceGroupsSupported = manifest.Features.QwenReferenceGroups && status.QwenStreamSeriesSupported
 		status.ConditioningCacheSupported = manifest.Features.ConditioningCache
+		status.MiniMaxVideoWindows = manifest.Features.MiniMaxVideoWindows
 		status.MiniMaxVideoStaging = manifest.Features.MiniMaxVideoStaging
 		status.RAMBudgetSupported = manifest.Features.RAMBudget
 		status.MOSSEditSupported = manifest.Features.MOSSEdit
@@ -582,6 +584,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if r.Video != nil && p.Tokenizer != "" && !runnerStatus.WanExtendedUMT5Supported {
 		return Result{}, errors.New("update the Wildllama media runtime to use an extended Wan UMT5 vocabulary")
 	}
+	if r.Video.LongEnabled() && !runnerStatus.MiniMaxVideoWindows {
+		return Result{}, errors.New("atualize o motor de mídia para usar vídeo longo do MiniMax")
+	}
 	if p.IsWanRapid() && !runnerStatus.WanVideoStagingSupported {
 		return Result{}, errors.New("update the Wildllama media runtime to enable staged Wan video generation")
 	}
@@ -702,6 +707,14 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			return Result{}, err
 		}
 		prompt = miniMaxVoicePrompt(prompt, len(r.ReferenceImages) == 1)
+	} else if r.Video.LongEnabled() && r.Video.Long.KeepReference && len(r.ReferenceImages) == 1 {
+		prompt, _ = formatReferencePrompts("<Picture %d>", 1, prompt, "")
+		prompt = "Use <Picture 1> as a consistent reference for subject identity, clothing, setting and lighting throughout the shot. Maintain continuous motion.\n" + prompt
+	}
+	if r.Video.LongEnabled() && r.Video.Story != "" {
+		if err := os.WriteFile(filepath.Join(jobDir, "timeline.txt"), []byte(r.Video.Story), 0600); err != nil {
+			return Result{}, err
+		}
 	}
 	if err := os.WriteFile(filepath.Join(jobDir, "prompt.txt"), []byte(p.runnerLoRAPrompt(prompt, loraTags)), 0600); err != nil {
 		return Result{}, err
@@ -800,7 +813,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if checkpoint.close != nil {
 		log.wan.savedStep = r.VideoCheckpoint.Step()
 		defer func() {
-			if step := checkpoint.publishedStep(p.Steps); r.VideoCheckpoint != nil && step > 0 {
+			if step := checkpoint.publishedStep(r.Video.CheckpointUnits(p.Steps)); r.VideoCheckpoint != nil && step > 0 {
 				*r.VideoCheckpoint = VideoCheckpoint{memory: checkpoint, step: step, size: checkpoint.size, seed: seed}
 			} else {
 				checkpoint.release()
@@ -848,7 +861,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			}
 		}
 		if err != nil && checkpoint.view != nil {
-			log.wan.savedStep = checkpoint.publishedStep(p.Steps)
+			log.wan.savedStep = checkpoint.publishedStep(r.Video.CheckpointUnits(p.Steps))
 		}
 		select {
 		case diskErr := <-diskGuard:
@@ -909,7 +922,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			break
 		}
 		if r.Video != nil {
-			if checkWebM(output, r.Video.Frames, p.Width, p.Height, p.IsMiniMaxVideo()) == nil {
+			if checkWebM(output, r.Video.OutputFrames(), p.Width, p.Height, p.IsMiniMaxVideo()) == nil {
 				break
 			}
 		} else if r.seriesRun == nil {
@@ -969,7 +982,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		return r.seriesRun.last, runErr
 	}
 	if r.Video != nil {
-		if err := publishWebM(output, finalPath, r.Video.Frames, p.Width, p.Height, p.IsMiniMaxVideo()); err != nil {
+		if err := publishWebM(output, finalPath, r.Video.OutputFrames(), p.Width, p.Height, p.IsMiniMaxVideo()); err != nil {
 			if runErr != nil {
 				return Result{}, runErr
 			}
@@ -1069,6 +1082,13 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	}
 	if r.Video != nil {
 		cmd.Env = append(cmd.Env, "WILDLLAMA_VIDEO_PROGRESS=1")
+		if r.Video.LongEnabled() {
+			cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOWS="+r.Video.WindowsSpec())
+			if r.Video.Story != "" {
+				cmd.Env = append(cmd.Env, "WILDLLAMA_H3_STORY="+filepath.Join(jobDir, "timeline.txt"))
+			}
+			checkpoint.pass(cmd, "WILDLLAMA_H3_STEP")
+		}
 		if p.IsWanRapid() && mode != imageRAMCPU && r.Video.AttentionPreference() == WanAttentionSageFP8 {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_WAN_ATTENTION="+WanAttentionSageFP8)
 		}
@@ -1077,14 +1097,16 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		}
 		if mode != imageRAMCPU {
 			reference.pass(cmd, "WILDLLAMA_WAN_REFERENCE")
-			checkpoint.pass(cmd, "WILDLLAMA_WAN_STEP")
+			if !r.Video.LongEnabled() {
+				checkpoint.pass(cmd, "WILDLLAMA_WAN_STEP")
+			}
 		}
 	}
 	if eagerCUDA && mode != imageRAMCPU {
 		cmd.Env = append(cmd.Env, cudaload.ModuleLoadingEnv+"=EAGER")
 	}
 	// Ref2VA presentation items cannot reuse ordinary keyframe conditioning.
-	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && status.MiniMaxVideoStaging && r.VoiceReference == nil)
+	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && status.MiniMaxVideoStaging && r.VoiceReference == nil && !r.Video.LongEnabled())
 	if cacheable && status.ConditioningCacheSupported && e.config.ConditioningCacheMiB > 0 {
 		cacheEnv, cacheErr := conditioningCacheEnvironment(ctx, e.config, p, r, status.Revision, log.callback)
 		if ctx.Err() != nil {
@@ -1123,6 +1145,11 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	log.counterPhase, log.loadPhase = "", ""
 	if r.Video != nil {
 		log.wan.restart(p.CFGScale)
+		if r.Video.LongEnabled() {
+			// H3 decodes each 17-frame temporal block in its own spatial pass.
+			log.wan.h3Blocks = (r.Video.NativeFrames() - 5) / 17
+			log.wan.motion = r.Video.Long.Method == "motion"
+		}
 	}
 	log.lines = log.lines[:0]
 	log.emit(Progress{Phase: "starting", Message: message}, true)
@@ -1272,7 +1299,7 @@ func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int
 		args = append(args, "--vae-tiling")
 	}
 	if r.Video != nil {
-		args = append(args, "-M", "vid_gen", "--video-frames", strconv.Itoa(r.Video.Frames), "--fps", strconv.Itoa(r.Video.FPS), "--mmap", "--temporal-tiling")
+		args = append(args, "-M", "vid_gen", "--video-frames", strconv.Itoa(r.Video.NativeFrames()), "--fps", strconv.Itoa(r.Video.FPS), "--mmap", "--temporal-tiling")
 		if p.IsMiniMaxVideo() {
 			args = append(args, "--audio-vae", p.AudioVAE, "--flow-shift", "12")
 		}
@@ -1281,6 +1308,8 @@ func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int
 			if len(r.ReferenceImages) == 1 {
 				args = append(args, "--ref-image", r.ReferenceImages[0])
 			}
+		} else if len(r.ReferenceImages) == 1 && r.Video.LongEnabled() && r.Video.Long.KeepReference {
+			args = append(args, "--ref-image", r.ReferenceImages[0])
 		} else if len(r.ReferenceImages) == 1 {
 			args = append(args, "--init-img", r.ReferenceImages[0])
 			if p.IsWanRapid() {
@@ -1397,7 +1426,7 @@ func isolatedEnvironment(config Config, jobDir string) []string {
 	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("WILDIMAGE_CUDA_WAIT")) == "" {
 		overrides["WILDIMAGE_CUDA_WAIT"] = "blocking"
 	}
-	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
+	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_H3_WINDOWS", "WILDLLAMA_H3_STORY", "WILDLLAMA_H3_STEP", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
 		overrides[key] = ""
 	}
 	// Filter the inherited environment once. Only keys need case folding;

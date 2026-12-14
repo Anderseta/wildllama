@@ -1,0 +1,50 @@
+# MiniMax H3 long video
+
+Normal generation keeps its existing settings and native sampler. When the media
+runtime reports `minimax_video_windows`, the MiniMax video config endpoint
+advertises `long_video_supported`. To opt in, add the following to that profile.
+Keep `frames` set to the normal clip length.
+
+```json
+{
+  "long_video": {
+    "enabled": true,
+    "seconds": 60,
+    "window_frames": 141,
+    "overlap_frames": 22,
+    "method": "context",
+    "keep_reference": false,
+    "resume": true
+  }
+}
+```
+
+At 24 FPS, 60 seconds produce 1,440 frames. H3 works on a grid of 5 + 17n
+frames. The runner pads the timeline to 1,450, distributes the 12 windows
+across it, then trims video and audio to the requested duration. Windows
+can span 39 to 362 frames. Minimum overlap starts at 5 frames and must be
+smaller than the window. Both settings use the H3 grid. Choose an integer
+duration longer than a window, up to 300 seconds, subject to memory limits.
+
+- `context` evaluates all windows from the same host state at each Euler step
+  and blends their overlapping updates into the next state.
+- `motion` finishes each window in turn. It conditions the next window on
+  the previous tail at the current noise level and retains the finished
+  overlap. Earlier windows cannot adapt to later ones.
+- For image input, the first window normally receives a keyframe.
+  `keep_reference` uses the image as a shared reference in every window,
+  relaxing the opening frame. Voice samples also use shared references.
+- A job may include `story`, one extra instruction per line. The main prompt
+  applies throughout. Each line covers a consecutive group of windows.
+  The limit is one line per window, at most 32 lines and 16 KiB total.
+
+The model runs once per window per step in a single process. The host holds
+the packed audio/video timeline. Window length controls diffusion attention
+memory. Longer clips still need more host RAM for output, and audio decode
+memory grows with duration. The overlap does not give the model global
+attention. Identity, motion and sound may drift.
+
+Optional recovery alternates two shared-memory slots after each complete step
+or motion window. One state must fit in 128 MiB. Interrupted jobs can persist
+one committed state on orderly server shutdown. Private voice input cannot be
+resumed. Retry the same job to keep its seed, prompt and profile.

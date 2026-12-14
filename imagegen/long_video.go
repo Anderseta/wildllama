@@ -1,0 +1,136 @@
+package imagegen
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// The original short-clip frame count stays intact when the user switches modes.
+type LongVideoOptions struct {
+	Enabled       bool   `json:"enabled"`
+	Seconds       int    `json:"seconds"`
+	Window        int    `json:"window_frames"`
+	Overlap       int    `json:"overlap_frames"`
+	Method        string `json:"method"`
+	KeepReference bool   `json:"keep_reference"`
+	Resume        bool   `json:"resume"`
+}
+
+func (v *VideoOptions) LongEnabled() bool { return v != nil && v.Long != nil && v.Long.Enabled }
+func (v VideoOptions) OutputFrames() int {
+	if v.LongEnabled() {
+		return v.Long.Seconds * 24
+	}
+	return v.Frames
+}
+
+func (v VideoOptions) NativeFrames() int {
+	if !v.LongEnabled() {
+		return v.Frames
+	}
+	return 5 + 17*((v.OutputFrames()-5+16)/17)
+}
+
+func (v VideoOptions) Windows() int {
+	if !v.LongEnabled() || v.Long.Window <= v.Long.Overlap {
+		return 1
+	}
+	stride := v.Long.Window - v.Long.Overlap
+	return 1 + (v.NativeFrames()-v.Long.Window+stride-1)/stride
+}
+
+func (v *VideoOptions) CheckpointUnits(steps int) int {
+	if v.LongEnabled() && v.Long.Method == "motion" {
+		return v.Windows()
+	}
+	return steps
+}
+
+func (v VideoOptions) LongLatentBytes(width, height int) int64 {
+	frames := v.NativeFrames()
+	volume := int64(width/16) * int64(height/16) * int64(2+5*((frames-5)/17))
+	if volume <= 0 {
+		return 0
+	}
+	audio := int64((frames*5+1)/3) * 64
+	return 4 * volume * (24 + (audio+volume-1)/volume)
+}
+
+func (v VideoOptions) WindowsSpec() string {
+	how := 0
+	if v.Long.Method == "motion" {
+		how = 1
+	}
+	return fmt.Sprintf("%d,%d,%d,%d", v.OutputFrames(), v.Long.Window, v.Long.Overlap, how)
+}
+
+func (v VideoOptions) validateTimeline(p Profile) error {
+	if !v.LongEnabled() {
+		if v.Story != "" {
+			return errors.New("o roteiro por janelas requer vídeo longo")
+		}
+		return nil
+	}
+	o := v.Long
+	if !p.IsMiniMaxVideo() || v.FPS != 24 {
+		return errors.New("vídeo longo requer MiniMax H3 a 24 FPS")
+	}
+	if o.Method != "context" && o.Method != "motion" {
+		return errors.New("método de continuidade desconhecido")
+	}
+	if o.Seconds < 1 || o.Seconds > 300 {
+		return errors.New("use uma duração de 1 a 300 segundos")
+	}
+	if o.Window < 39 || o.Window > 362 || o.Window%17 != 5 || o.Overlap < 5 || o.Overlap >= o.Window || o.Overlap%17 != 5 {
+		return errors.New("use janelas de 39 a 362 quadros e sobreposição menor que a janela, em incrementos de 17 a partir de 5")
+	}
+	if v.OutputFrames() <= o.Window {
+		return errors.New("a duração deve ultrapassar uma janela. Reduza a janela ou use Vídeo normal")
+	}
+	if v.Story != "" {
+		lines := strings.Split(v.Story, "\n")
+		if len(lines) > min(32, v.Windows()) || len(v.Story) > 16384 || strings.ContainsAny(v.Story, "\x00\r") {
+			return errors.New("o roteiro deve ter até uma etapa por janela, no máximo 32 etapas e 16 KiB")
+		}
+		for _, line := range lines {
+			if strings.TrimSpace(line) == "" {
+				return errors.New("remova as etapas vazias do roteiro")
+			}
+		}
+	}
+	if p.Width > 0 && p.Height > 0 {
+		latent := v.LongLatentBytes(p.Width, p.Height)
+		if latent <= 0 || latent/4 > 1<<32-1 {
+			return errors.New("o vídeo ultrapassa o limite de latentes. Reduza a duração ou a resolução")
+		}
+		if o.Resume && latent > 128<<20 {
+			return errors.New("a retomada comporta até 128 MiB por estado. Desmarque a retomada ou diminua a duração")
+		}
+	}
+	return nil
+}
+
+func (v *VideoOptions) LongResume() bool { return v.LongEnabled() && v.Long.Resume }
+
+func prepareLongRecovery(p Profile, r Request) (wanReference, wanReference, error) {
+	var empty wanReference
+	bytes := 16 + 2*r.Video.LongLatentBytes(p.Width, p.Height)
+	if p.Sampler != "euler" || r.CPUOnly || r.VoiceReference != nil || bytes <= 16 || bytes > 16+2*(128<<20) {
+		return empty, empty, errors.New("a retomada de vídeo longo exige GPU, Euler e nenhuma amostra de voz privada")
+	}
+	if p.MaxRAMMiB > 0 && (bytes+r.Video.FrameBufferBytes(p)+(1<<20)-1)>>20 > int64(p.MaxRAMMiB) {
+		return empty, empty, errors.New("o limite de RAM não comporta o vídeo e a retomada")
+	}
+	if r.VideoCheckpoint.Step() > 0 {
+		if r.VideoCheckpoint.size != bytes || r.VideoCheckpoint.memory.size != bytes {
+			return empty, empty, errors.New("o vídeo salvo não corresponde ao tamanho solicitado")
+		}
+		return empty, r.VideoCheckpoint.memory, nil
+	}
+	mem := newWanReference(bytes)
+	if mem.close == nil {
+		return empty, empty, errors.New("sem memória para habilitar a retomada do vídeo longo")
+	}
+	return empty, mem, nil
+}

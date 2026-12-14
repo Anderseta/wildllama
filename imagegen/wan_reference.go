@@ -26,6 +26,9 @@ func (m *wanReference) release() {
 // Prioritize a resumable step over caching the VAE reference. Optional recovery
 // buffers must leave room for the native RGB clip within an explicit job cap.
 func prepareWanRecovery(p Profile, r Request) (reference, checkpoint wanReference, err error) {
+	if r.Video.LongResume() {
+		return prepareLongRecovery(p, r)
+	}
 	resuming := r.VideoCheckpoint.Step() > 0
 	if r.Video == nil || r.CPUOnly || !p.OffloadToCPU || p.ModelID != WanRapidI2V {
 		if resuming {

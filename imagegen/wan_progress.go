@@ -11,14 +11,17 @@ import (
 // The percentage estimates overall work. It advances on native events, never on a timer.
 // The step counter comes from the sampler; segment counters subdivide an evaluation.
 type wanProgress struct {
-	attentionUsed                                     string
-	vramShortfall, ramShortfall                       string
-	savedStep, resumedStep                            int
-	stage                                             string
-	attempt, high, evaluations, evaluation, stepsDone int
-	tile, tiles, chunk, chunks, segment, segments     int
-	samplingSince                                     time.Time
-	hostWeights                                       bool
+	attentionUsed                                          string
+	vramShortfall, ramShortfall                            string
+	window, windows, windowStep, windowSteps, resumedUnits int
+	h3Block, h3Blocks                                      int
+	motion                                                 bool
+	savedStep, resumedStep                                 int
+	stage                                                  string
+	attempt, high, evaluations, evaluation, stepsDone      int
+	tile, tiles, chunk, chunks, segment, segments          int
+	samplingSince                                          time.Time
+	hostWeights                                            bool
 }
 
 func (w *wanProgress) restart(cfg float64) {
@@ -63,10 +66,27 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		}
 	}
 	switch {
-	case total == steps && n > 0 && strings.Contains(line, "wildvideo saved step "):
+	case strings.Contains(line, "wildvideo h3 window "):
+		var i, count, j, size, method int
+		k, _ := fmt.Sscanf(line[strings.Index(line, "wildvideo h3 window "):], "wildvideo h3 window %d/%d step %d/%d motion %d", &i, &count, &j, &size, &method)
+		if k != 5 || i <= 0 || i > count || j <= 0 || j > size || size != steps || count > 500 || (method != 0 && method != 1) {
+			return Progress{}, false
+		}
+		if w.windows == 0 {
+			w.samplingSince = time.Now()
+		}
+		w.stage, w.window, w.windows, w.windowStep, w.windowSteps, w.motion = "sample", i, count, j, size, method == 1
+		w.segment, w.segments, w.evaluation = 0, 0, 0
+	case n > 0 && strings.Contains(line, "wildvideo saved step ") && (total == steps || w.motion && total == w.windows):
 		w.savedStep = max(w.savedStep, n)
 		return Progress{}, false
-	case total == steps && n > 0 && strings.Contains(line, "wildvideo resumed step "):
+	case n > 0 && (total == steps || w.motion) && strings.Contains(line, "wildvideo resumed step "):
+		w.resumedUnits = total
+		if w.motion {
+			w.resumedStep, w.samplingSince = n, time.Now()
+			w.high = max(w.high, 30+56*n/total)
+			return Progress{Phase: "sampling", Message: fmt.Sprintf("Retomado · %d/%d janelas já concluídas", n, total), Current: n, Total: total, VideoPercent: w.high, VideoAttempt: w.attempt}, true
+		}
 		w.stepsDone, w.resumedStep, w.stage, w.samplingSince = n, n, "sample", time.Now()
 		w.high = max(w.high, 30+56*n/steps)
 		return Progress{Phase: "sampling", Message: fmt.Sprintf("Retomado da RAM · %d/%d passos já concluídos", n, steps), Current: n, Total: steps, VideoPercent: w.high, VideoAttempt: w.attempt}, true
@@ -96,6 +116,12 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		return Progress{Phase: "encoding", Message: "Codificação do prompt recuperada do cache", VideoPercent: w.high, VideoAttempt: w.attempt}, true
 	case strings.Contains(line, "generate_video ") && !strings.Contains(line, "completed"):
 		w.stage, w.samplingSince = "sample", time.Now()
+	case w.h3Blocks > 0 && strings.Contains(line, "generating latent video completed"):
+		w.stage = "audio"
+		w.high = max(w.high, 86)
+		return Progress{Phase: "decoding", Message: "Decodificando o áudio do vídeo", VideoPercent: w.high, VideoAttempt: w.attempt}, true
+	case w.h3Blocks > 0 && strings.Contains(line, "decoding audio latent completed"):
+		w.stage, w.tile, w.tiles, w.h3Block = "decode", 0, 1, 0
 	case strings.Contains(line, "generating latent video completed"):
 		w.stage, w.tile, w.tiles, w.chunk, w.chunks = "decode", 0, 1, 0, 0
 	case strings.Contains(line, "decode_first_stage completed"), strings.Contains(line, "save result video to"):
@@ -105,11 +131,15 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 			w.evaluation++
 		}
 		w.segment, w.segments = n, total
-	case total > 0 && strings.Contains(line, "wildvideo tile ") && (w.stage == "reference" || w.stage == "decode"):
+	case total > 0 && strings.Contains(line, "wildvideo tile ") && (w.stage == "reference" || w.stage == "decode" || w.stage == "audio"):
+		if w.h3Blocks > 0 && n == 0 && w.stage != "reference" {
+			w.stage = "decode"
+			w.h3Block = min(w.h3Blocks, w.h3Block+1)
+		}
 		w.tile, w.tiles, w.chunk, w.chunks = n, total, 0, 0
 	case total > 0 && strings.Contains(line, "wildvideo chunk ") && (w.stage == "reference" || w.stage == "decode"):
 		w.chunk, w.chunks = n, total
-	case rawBar && total > 0 && w.stage == "sample" && total == steps:
+	case rawBar && total > 0 && w.stage == "sample" && w.windows == 0 && total == steps:
 		w.stepsDone, w.evaluation, w.segment, w.segments = n, 0, 0, 0
 	case rawBar && total > 0 && (w.stage == "reference" || w.stage == "decode"):
 		w.tile, w.tiles, w.chunk, w.chunks = n, total, 0, 0
@@ -135,6 +165,11 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		if w.stage == "decode" {
 			p.Phase, p.Message, local = "decoding", "Convertendo o vídeo em quadros com o VAE", 86+12*f/float64(w.tiles)
 		}
+		if w.stage == "decode" && w.h3Blocks > 0 {
+			fraction := (float64(max(0, w.h3Block-1)) + f/float64(w.tiles)) / float64(w.h3Blocks)
+			local = 87 + 11*fraction
+			p.Message += fmt.Sprintf(" · bloco temporal %d/%d", max(1, w.h3Block), w.h3Blocks)
+		}
 		p.Message += fmt.Sprintf(" · área %d/%d", min(w.tile+1, w.tiles), w.tiles)
 		if w.chunks > 1 {
 			p.Message += fmt.Sprintf(" · bloco temporal %d/%d", min(w.chunk+1, w.chunks), w.chunks)
@@ -144,11 +179,19 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		f := min(1., (float64(w.stepsDone)+eval/float64(w.evaluations))/float64(steps))
 		p.Phase, p.Current, p.Total = "sampling", w.stepsDone, steps
 		p.Message = fmt.Sprintf("Difusão · passo %d/%d", min(steps, w.stepsDone+1), steps)
-		if w.segments > 0 {
+		if w.windows > 0 {
+			completed := (w.windowStep-1)*w.windows + w.window - 1
+			if w.motion {
+				completed = (w.window-1)*w.windowSteps + w.windowStep - 1
+			}
+			p.Current, p.Total = completed, w.windowSteps*w.windows
+			f = (float64(completed) + eval/float64(w.evaluations)) / float64(p.Total)
+			p.Message = fmt.Sprintf("Janela %d/%d · passo %d/%d", w.window, w.windows, w.windowStep, w.windowSteps)
+		} else if w.segments > 0 {
 			p.Message += fmt.Sprintf(" · segmentos concluídos %d/%d", w.segment, w.segments)
 		}
 		local = 30 + 56*f
-		newWork := f - float64(w.resumedStep)/float64(steps)
+		newWork := f - float64(w.resumedStep)/float64(max(1, w.resumedUnits))
 		if elapsed := time.Since(w.samplingSince).Seconds(); newWork >= 0.05 && elapsed >= 4 {
 			p.VideoETASeconds = int(math.Ceil(elapsed / newWork * ((1 - f) + 12./56)))
 		}

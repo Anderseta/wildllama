@@ -1,0 +1,307 @@
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -18,6 +18,7 @@
+ #include "core/rng.hpp"
+ #include "core/rng_philox.hpp"
+ #include "core/wan_shared_memory.h"
++#include "runtime/h3_windows.hpp"
+ #include "core/wan_conditioning.h"
+ #include "diffusion_engine.h"
+ #include "model/diffusion/minimax_h3.hpp"
+@@ -1309,7 +1310,20 @@
+         int64_t prepare_start_ms = ggml_time_ms();
+         LOG_INFO("wildvideo stage text");
+         sd->generation_progress.report("conditioning", "positive_prompt");
++        auto* timeline = wild_h3::active;
++        if (timeline && !timeline->story.empty())
++            condition_params.text = request.prompt + "\n" + timeline->story.front();
+         embeds.cond = sd->get_learned_condition(condition_params);
++        if (timeline && !timeline->story.empty()) {
++            for (size_t i = 1; i < timeline->story.size(); ++i) {
++                if (sd->get_cancel_flag() == SD_CANCEL_ALL) return std::nullopt;
++                condition_params.text = request.prompt + "\n" + timeline->story[i];
++                auto part = sd->get_learned_condition(condition_params);
++                if (part.empty()) return std::nullopt;
++                timeline->prompts.push_back(std::move(part.c_crossattn));
++                timeline->tags.push_back(std::move(part.c_token_types));
++            }
++        }
+         if (embeds.cond.empty()) {
+             LOG_ERROR("failed to encode video prompt");
+             return std::nullopt;
+@@ -1941,6 +1955,14 @@
+         if (info_out)
+             *info_out = nlohmann::json();
+         GenerationRequest request(sd, sd_vid_gen_params);
++        wild_h3::Plan windows;
++        const char* spec = std::getenv("WILDLLAMA_H3_WINDOWS");
++        if (spec && (sd->version != VERSION_MINIMAX_H3 || request.hires.enabled ||
++                     !windows.setup(spec, request.frames) || !windows.read_story())) {
++            LOG_ERROR("invalid H3 temporal windows or storyboard");
++            return false;
++        }
++        wild_h3::Scope use_windows(spec ? &windows : nullptr);
+         const auto info = sd::generation_info(request, *sd_vid_gen_params);
+         if (sd->config_->animatediff_loaded && sd_version_supports_animatediff(sd->version)) {
+             LOG_INFO("AnimateDiff dispatch: %d frames, %dx%d",
+@@ -2137,6 +2159,13 @@
+             if (h3 && (!h3->prepare_video_context(embeds.cond.c_crossattn, sd->n_threads) ||
+                        sd->get_cancel_flag() == SD_CANCEL_ALL)) {
+                 return false;
++            }
++        }
++        if (spec && !request.use_uncond && stage_h3 && !windows.prompts.empty()) {
++            auto h3 = std::dynamic_pointer_cast<MiniMaxH3::MiniMaxH3Runner>(sd->diffusion_model);
++            for (auto& text : windows.prompts) {
++                if (h3 && (!h3->prepare_video_context(text, sd->n_threads) ||
++                           sd->get_cancel_flag() == SD_CANCEL_ALL)) return false;
+             }
+         }
+         LOG_VERBOSE("sample %dx%dx%d", W, H, T);
+@@ -2442,6 +2471,15 @@
+             sd->model_manager->evict_inactive_components({ModelComponent::AudioVAE}, true);
+             latents = {};
+         }
++        // Decode the aligned latent in temporal tiles, retaining only the
++        // requested RGB frames. Trim audio at the exact same sample boundary.
++        if (spec) {
++            request.frames = windows.requested;
++            if (generated_audio && generated_audio->data) {
++                uint64_t keep = uint64_t(request.frames)*generated_audio->sample_rate / 24;
++                if (keep < generated_audio->sample_count) generated_audio->sample_count = keep;
++            }
++        }
+         auto result = decode_video_outputs(sd, latent_upscale_enabled ? hires_request : request, std::move(final_latent), num_frames_out);
+         LOG_DEBUG("decode_video_outputs returned %s", result == nullptr ? "nullptr (failed)" : "frames");
+         if (result == nullptr) {
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -49,6 +49,7 @@
+ #include "model/vae/vae.hpp"
+ #include "runtime/audio_processing.h"
+ #include "runtime/denoiser.hpp"
++#include "runtime/h3_windows.hpp"
+ #include "runtime/guidance.h"
+ #include "runtime/preview_interval.h"
+ #include "runtime/sample-cache.h"
+@@ -2633,12 +2634,23 @@
+                     condition.extra_c_crossattns.empty() ? nullptr : &condition.extra_c_crossattns[0]};
+             } else if (sd_version_is_minimax_h3(version)) {
+                 const size_t target_index = static_cast<size_t>(std::abs(step));
++                auto* timeline = wild_h3::active;
++                const auto* tags = &condition.c_token_types;
++                if (timeline && &condition == &cond && timeline->chapter() > 0) {
++                    const auto chapter = timeline->chapter() - 1;
++                    diffusion_params.context = &timeline->prompts[chapter];
++                    tags = &timeline->tags[chapter];
++                }
++                // Only the opening window owns a first-frame keyframe.
++                // Global Ref2VA assets intentionally reach all windows.
++                const bool skip_key = timeline && timeline->index && !condition.c_position_ids.empty();
++                if (skip_key) diffusion_params.ref_latents = nullptr;
+                 diffusion_params.extra    = MiniMaxH3DiffusionExtra{
+-                    condition.c_token_types.empty() ? nullptr : &condition.c_token_types,
+-                    condition.c_position_ids.empty() ? nullptr : &condition.c_position_ids,
++                    tags->empty() ? nullptr : tags,
++                    skip_key || condition.c_position_ids.empty() ? nullptr : &condition.c_position_ids,
+                     condition.c_ref_audios.empty() ? nullptr : &condition.c_ref_audios,
+                     condition.c_reference_blocks.empty() ? nullptr : &condition.c_reference_blocks,
+-                    version == VERSION_MINIMAX_H3_IMAGE ? 0 : (version == VERSION_P_H3_IMAGE ? 2 : audio_length),
++                    version == VERSION_MINIMAX_H3_IMAGE ? 0 : (version == VERSION_P_H3_IMAGE ? 2 : (timeline ? timeline->local_a : audio_length)),
+                     std::isfinite(active_flow_shift) ? active_flow_shift : 12.f,
+                     version == VERSION_P_H3_IMAGE ? 1.f : 3.f,
+                     target_index > 0 && target_index < sigmas.size() ? sigmas[target_index] : NAN};
+@@ -2938,7 +2950,14 @@
+                             (!cache_params || cache_params->mode == SD_CACHE_DISABLED) && !use_apg_guidance &&
+                             !has_skiplayer && std::none_of(generation_extensions.begin(), generation_extensions.end(),
+                                                           [](const auto& extension) { return extension->is_enabled(); });
+-    auto x0_opt = sample_k_diffusion(method, denoise, x_t, sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser, wan_resume);
++    auto* timeline = wild_h3::active;
++    if (timeline && (version != VERSION_MINIMAX_H3 || method != EULER_SAMPLE_METHOD ||
++                     !denoise_mask.empty() || (cache_params && cache_params->mode != SD_CACHE_DISABLED))) {
++        LOG_ERROR("H3 windows require Euler without a denoising mask or step caches");
++        return {};
++    }
++    auto x0_opt = timeline ? wild_h3::sample(*timeline, denoise, std::move(x_t), sigmas, audio_length)
++                           : sample_k_diffusion(method, denoise, x_t, sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser, wan_resume);
+     if (x0_opt.empty()) {
+         LOG_ERROR("Diffusion model sampling failed");
+         if (control_net) {
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/runtime/h3_windows.hpp
+@@ -0,0 +1,171 @@
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++#include <vector>
++#include "runtime/wan_step_checkpoint.hpp"
++
++// The packed host tensor is [width, height, time, 24 video planes + padding].
++// Its tail contains 64 planar audio tracks sampled at 40 Hz. A model call sees
++// only one native temporal window and the same text/refiner and weight cache.
++namespace wild_h3 {
++using Tensor = sd::Tensor<float>;
++struct Span {
++    int v, a, left, audio_left;
++};
++struct Plan {
++    int requested = 0, frames = 0, width = 0, overlap = 0, motion = 0;
++    int full_t = 0, local_t = 0, full_a = 0, local_a = 0, index = 0;
++    std::vector<Span> windows;
++    std::vector<std::string> story;
++    std::vector<Tensor> prompts;
++    std::vector<sd::Tensor<int32_t>> tags;
++    int chapter() const { return story.empty() ? 0 : int(index * story.size() / windows.size()); }
++    bool setup(const char* spec, int aligned) {
++        char end;
++        if (std::sscanf(spec, "%d,%d,%d,%d%c", &requested, &width, &overlap, &motion, &end) != 4 ||
++            requested < 24 || requested > 7200 || aligned < requested || aligned - requested >= 17 ||
++            aligned % 17 != 5 || width < 39 || width > 362 || width >= aligned ||
++            overlap < 5 || overlap >= width || width % 17 != 5 || overlap % 17 != 5 ||
++            (motion != 0 && motion != 1)) return false;
++        frames = aligned;
++        full_t = 2 + 5 * ((frames - 5) / 17);
++        local_t = 2 + 5 * ((width - 5) / 17);
++        full_a = (frames * 5 + 1) / 3;
++        local_a = (width * 5 + 1) / 3;
++        const int blocks = (frames - width) / 17;
++        const int stride = (width - overlap) / 17;
++        const int advances = (blocks + stride - 1) / stride;
++        for (int i = 0; i <= advances; ++i) {
++            // Spread the rounding remainder: no tiny final graph or gap.
++            const int block = (i * blocks + advances / 2) / advances;
++            const int v = 5 * block;
++            const int a = i == advances ? full_a - local_a : (block * 85 + 1) / 3;
++            windows.push_back({v, a, i ? windows.back().v + local_t - v : 0,
++                                     i ? windows.back().a + local_a - a : 0});
++        }
++        return true;
++    }
++    bool read_story() {
++        const char* path = std::getenv("WILDLLAMA_H3_STORY");
++        if (!path || !*path) return true;
++        std::ifstream file(path, std::ios::binary);
++        if (!file) return false;
++        size_t bytes = 0;
++        for (std::string line; std::getline(file, line); ) {
++            if (!line.empty() && line.back() == '\r') line.pop_back();
++            bytes += line.size();
++            if (line.empty() || bytes > 16384 || story.size() >= std::min<size_t>(32, windows.size())) return false;
++            story.push_back(std::move(line));
++        }
++        return file.eof() && !story.empty();
++    }
++};
++
++// Scoped to this CLI call, including short-circuit exits. All graph builds and
++// sampling callbacks happen synchronously on its calling thread.
++inline thread_local Plan* active = nullptr;
++struct Scope {
++    Plan* previous = active;
++    explicit Scope(Plan* plan) { active = plan; }
++    ~Scope() { active = previous; }
++};
++
++struct Layout {
++    const Plan& plan;
++    int64_t plane;
++    int64_t whole, part;
++    Layout(const Plan& p, int64_t area)
++        : plan(p), plane(area), whole(area * p.full_t), part(area * p.local_t) {}
++
++    // Each range is contiguous in the packed CPU tensor. No RGB round trip,
++    // device staging of inactive windows or per-channel device transfers.
++    template<class Fn> void ranges(const Span& s, Fn fn) const {
++        for (int c = 0; c < 24; ++c)
++            fn(whole*c + plane*s.v, part*c, plan.local_t, s.left, plane);
++        for (int c = 0; c < 64; ++c)
++            fn(whole*24 + c*plan.full_a + s.a, part*24 + c*plan.local_a, plan.local_a, s.audio_left, int64_t(1));
++    }
++    void gather(const Span& s, const Tensor& src, Tensor& dst) const {
++        ranges(s, [&](int64_t from, int64_t to, int n, int, int64_t axis) {
++            std::memcpy(dst.data() + to, src.data() + from, n*axis*sizeof(float));
++        });
++    }
++    void scatter(const Span& s, const Tensor& src, Tensor& dst, bool locked) const {
++        ranges(s, [&](int64_t to, int64_t from, int n, int common, int64_t axis) {
++            auto* out = dst.data() + to;
++            const auto* in = src.data() + from;
++            if (!locked) {
++                for (int i = 0; i < common; ++i) {
++                    const float alpha = float(i + 1) / (common + 1);
++                    for (int64_t k = axis*i; k < axis*(i+1); ++k)
++                        out[k] += alpha * (in[k] - out[k]);
++                }
++            }
++            std::memcpy(out + common*axis, in + common*axis, (n-common)*axis*sizeof(float));
++        });
++    }
++    void pin(const Span& s, const Tensor& clean, const Tensor& noise, Tensor& local, float sigma) const {
++        ranges(s, [&](int64_t from, int64_t to, int, int common, int64_t axis) {
++            for (int64_t i = 0; i < common*axis; ++i)
++                local.data()[to+i] = (1.f-sigma)*clean.data()[from+i] + sigma*noise.data()[from+i];
++        });
++    }
++};
++
++template<class F>
++Tensor sample(Plan& p, F& model, Tensor x, const std::vector<float>& sigmas, int audio_length) {
++    const auto& sh = x.shape();
++    if (sigmas.size() < 2 || sh.size() != 5 || sh[4] != 1 || sh[2] != p.full_t ||
++        sh[0] <= 0 || sh[1] <= 0 || p.full_a != audio_length) return {};
++    const Layout layout(p, sh[0]*sh[1]);
++    const int64_t channels = 24 + (p.local_a*64 + layout.part-1) / layout.part;
++    if (sh[3] != 24 + (p.full_a*64 + layout.whole-1) / layout.whole) return {};
++    const int steps = int(sigmas.size()) - 1;
++    const int count = int(p.windows.size());
++    const int units = p.motion ? count : steps;
++    const auto* name = std::getenv("WILDLLAMA_H3_STEP");
++    WanStepCheckpoint saved(name, x, sigmas, 0.f);
++    Tensor local({sh[0],sh[1],p.local_t,channels,1});
++    Tensor next(x.shape());
++    // Euler flow has no solver history. Resume only after a completed sweep,
++    // or a committed motion window. Original seeded noise stays immutable.
++    if (p.motion) next = x;
++    int done = saved.restore(p.motion ? next : x, units);
++    auto advance = [&](int w, int step) {
++        p.index = w;
++        LOG_INFO("wildvideo h3 window %d/%d step %d/%d motion %d", w+1, count, step+1, steps, p.motion);
++        const float sigma = sigmas[step];
++        if (sigma == sigmas[step+1]) return true;
++        if (p.motion && w) layout.pin(p.windows[w], next, x, local, sigma);
++        auto result = model(local, sigma, step+1);
++        if (result.pred.empty() || result.pred.numel() != local.numel()) return false;
++        const auto* pred = result.pred.data();
++        auto* a = local.data();
++        const float delta = sigmas[step+1] - sigma;
++        for (int64_t i = 0; i < local.numel(); ++i) a[i] += ((a[i]-pred[i])/sigma)*delta;
++        return true;
++    };
++    for (int u = done; u < units; ++u) {
++        if (p.motion) {
++            layout.gather(p.windows[u], x, local);
++            for (int step = 0; step < steps; ++step) if (!advance(u, step)) return {};
++            layout.scatter(p.windows[u], local, next, true);
++        } else {
++            for (int w = 0; w < count; ++w) {
++                layout.gather(p.windows[w], x, local);
++                if (!advance(w, u)) return {};
++                layout.scatter(p.windows[w], local, next, false);
++            }
++            std::swap(x, next);
++        }
++        saved.save(p.motion ? next : x, u+1, units);
++    }
++    return p.motion ? std::move(next) : std::move(x);
++}
++} // namespace wild_h3
++

@@ -15,7 +15,7 @@ import (
 )
 
 func (j *imageJob) videoCheckpointPath() string {
-	if j.Video == nil || j.Generation == nil || j.Generation.Profile.ModelID != imagegen.WanRapidI2V || !imageSafeID(j.ID) || !filepath.IsAbs(j.VideoWorkDir) {
+	if j.Video == nil || j.Generation == nil || (j.Generation.Profile.ModelID != imagegen.WanRapidI2V && !(j.Generation.Profile.IsMiniMaxVideo() && j.Video.LongResume())) || !imageSafeID(j.ID) || !filepath.IsAbs(j.VideoWorkDir) {
 		return ""
 	}
 	return filepath.Join(j.VideoWorkDir, "video-checkpoints", j.ID+".wanstep")
@@ -23,6 +23,9 @@ func (j *imageJob) videoCheckpointPath() string {
 
 func (j *imageJob) latentSize() int64 {
 	p := j.Generation.Profile
+	if j.Video.LongEnabled() {
+		return j.Video.LongLatentBytes(p.Width, p.Height)
+	}
 	return imagegen.WanLatentBytes(p.Width, p.Height, j.Video.Frames)
 }
 
@@ -46,7 +49,7 @@ func (j *imageJob) discoverSavedStep() {
 		}
 		return
 	}
-	n, err := imagegen.SavedVideoStep(path, j.latentSize(), j.Generation.Profile.Steps)
+	n, err := imagegen.SavedVideoStep(path, j.latentSize(), j.Video.CheckpointUnits(j.Generation.Profile.Steps))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		j.PersistenceError = err.Error()
 	}
@@ -81,7 +84,7 @@ func (v *imageService) prepareVideoCheckpoint(job *imageJob) (*imagegen.VideoChe
 		v.mu.Unlock()
 		return checkpoint, nil
 	}
-	path, size, steps := job.videoCheckpointPath(), job.latentSize(), job.Generation.Profile.Steps
+	path, size, steps := job.videoCheckpointPath(), job.latentSize(), job.Video.CheckpointUnits(job.Generation.Profile.Steps)
 	v.mu.Unlock()
 
 	loaded, loadErr := imagegen.LoadVideoCheckpoint(path, size, steps)
@@ -167,7 +170,7 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 		if len(v.queue) == cap(v.queue) {
 			return 409, gin.H{"error": errImageGPUQueueFull.Error()}
 		}
-		if _, ok := v.assets[job.ParentAssetID]; !ok {
+		if _, ok := v.assets[job.ParentAssetID]; !ok && job.Generation.Profile.ModelID != imagegen.MiniMaxVideoT2V {
 			return 409, gin.H{"error": "A imagem de referência original está indisponível."}
 		}
 		next := *job

@@ -6,6 +6,14 @@ import "time"
 // can then run without holding the service mutex or racing live progress.
 func cloneImageJobLocked(job *imageJob) *imageJob {
 	copy := *job
+	if job.Video != nil {
+		video := *job.Video
+		if video.Long != nil {
+			long := *video.Long
+			video.Long = &long
+		}
+		copy.Video = &video
+	}
 	copy.voiceReference = nil
 	copy.ResumeStep = job.resumableStep()
 	copy.Results = append([]imageAsset(nil), job.Results...)

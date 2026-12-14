@@ -110,7 +110,7 @@ func (j *imageJob) repairWanMemoryDiagnostic() {
 }
 
 func (v *imageService) registerVideoResult(job *imageJob, result imagegen.Result) error {
-	r := videoRecord{AttentionUsed: result.VideoAttentionUsed, GenerationSeconds: job.PriorVideoSeconds + result.DurationSeconds, ID: job.ID, Path: result.Path, Seed: result.Seed, Created: time.Now().UTC(), Frames: job.Video.Frames, FPS: job.Video.FPS}
+	r := videoRecord{AttentionUsed: result.VideoAttentionUsed, GenerationSeconds: job.PriorVideoSeconds + result.DurationSeconds, ID: job.ID, Path: result.Path, Seed: result.Seed, Created: time.Now().UTC(), Frames: job.Video.OutputFrames(), FPS: job.Video.FPS}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	stored := storedVideo{videoRecord: r}
@@ -201,6 +201,10 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	if !imageBind(c, &p) {
 		return
 	}
+	if p.Story != "" {
+		c.JSON(400, gin.H{"error": "envie o roteiro com o pedido de vídeo"})
+		return
+	}
 	if p.Recipe != recipe {
 		c.JSON(400, gin.H{"error": "video profile selection mismatch"})
 		return
@@ -219,7 +223,11 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 		"wan14b_qkv_bytes": tokens * 5120 * 3 * 4}
 	if profile.IsMiniMaxVideo() {
 		delete(result, "wan14b_qkv_bytes")
-		result["latent_frames"] = 2 + 5*((p.Frames-5)/17)
+		result["latent_frames"] = 2 + 5*((p.NativeFrames()-5)/17)
+		if p.LongEnabled() {
+			result["window_count"] = p.Windows()
+			result["window_latent_bytes"] = p.LongLatentBytes(p.Width, p.Height)
+		}
 	}
 	var totalPhysical uint64
 	if mem, err := discover.GetCPUMem(); err == nil {
@@ -239,6 +247,9 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 		if job.Status != "completed" || job.Video == nil || job.Generation == nil || job.Memory == nil || job.Memory.PeakRSSBytes == 0 {
 			continue
 		}
+		if job.Video.LongEnabled() != p.LongEnabled() || (p.LongEnabled() && *job.Video.Long != *p.Long) {
+			continue
+		}
 		previous := job.Generation.Profile
 		if previous.ModelID != profile.ModelID || previous.Width != p.Width || previous.Height != p.Height ||
 			previous.DiffusionModel != p.Diffusion || previous.TextEncoder != p.Encoder || previous.VAE != p.VAE ||
@@ -246,10 +257,10 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 			previous.VRAMReserveMiB != p.Reserve || previous.CFGScale != p.CFG || job.Video.AttentionPreferenceFor(profile.Profile) != p.AttentionPreferenceFor(profile.Profile) {
 			continue
 		}
-		distance := max(job.Video.Frames-p.Frames, p.Frames-job.Video.Frames)
+		distance := max(job.Video.OutputFrames()-p.OutputFrames(), p.OutputFrames()-job.Video.OutputFrames())
 		if distance < nearest {
 			nearest = distance
-			result["previous_run"] = gin.H{"frames": job.Video.Frames, "peak_rss_bytes": job.Memory.PeakRSSBytes, "backend": job.ComputeBackend}
+			result["previous_run"] = gin.H{"frames": job.Video.OutputFrames(), "peak_rss_bytes": job.Memory.PeakRSSBytes, "backend": job.ComputeBackend}
 			if distance == 0 {
 				break
 			}
@@ -314,6 +325,10 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		if !imageBind(c, &p) {
 			return
 		}
+		if p.Story != "" {
+			c.JSON(400, gin.H{"error": "envie o roteiro com o pedido de vídeo"})
+			return
+		}
 		if p.Recipe != recipe {
 			c.JSON(400, gin.H{"error": "video profile selection mismatch"})
 			return
@@ -342,6 +357,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	if recipe == imagegen.MiniMaxVideoPackageID {
 		files := imagegen.MiniMaxVideoComponents()
 		response["voice_reference_supported"] = true
+		response["long_video_supported"] = v.runtime().MiniMaxVideoWindows
 		response["attention_backends"] = []string{imagegen.MiniMaxAttentionFlash, imagegen.MiniMaxAttentionSage}
 		response["components"] = files
 		configured := map[string]string{"diffusion": profile.Diffusion, "text_encoder": profile.Encoder, "vae": profile.VAE, "audio_vae": profile.AudioVAE}
@@ -445,6 +461,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		Prompt         string `json:"prompt"`
 		Negative       string `json:"negative_prompt"`
 		Asset          string `json:"input_asset_id"`
+		Story          string `json:"story,omitempty"`
 		PreparedFrame  bool   `json:"prepared_frame,omitempty"`
 		VoiceReference []byte `json:"voice_reference_wav,omitempty"`
 		Seed           *int64 `json:"seed"`
@@ -498,6 +515,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		return
 	}
 	request := imageJobRequest{RequestID: req.RequestID, Prompt: req.Prompt, NegativePrompt: req.Negative, Seed: req.Seed, InputAssetID: req.Asset}
+	p.Story = req.Story
 	probe := imagegen.Request{Video: &p.VideoOptions, Prompt: req.Prompt, NegativePrompt: req.Negative, VoiceReference: req.VoiceReference}
 	if req.Asset != "" {
 		if !exists {
