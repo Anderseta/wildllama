@@ -1,8 +1,10 @@
 package imagegen
 
 import (
-	"github.com/stretchr/testify/require"
+	"runtime"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestMiniMaxLongVideoTimeline(t *testing.T) {
@@ -82,4 +84,44 @@ func TestMiniMaxWindowDecodeProgress(t *testing.T) {
 	}
 	require.Contains(t, p.Message, "85/85")
 	require.Equal(t, 98, p.VideoPercent)
+}
+
+func TestMiniMaxLongExplicitBlocksAndRetries(t *testing.T) {
+	var w wanProgress
+	w.restart(1)
+	w.h3Blocks = 85
+	w.observe("generating latent video completed", 8)
+	w.observe("decoding audio latent completed", 8)
+	for _, block := range []string{"wildvideo h3 block 1/85", "wildvideo tile 0/1", "wildvideo tile 0/4", "wildvideo tile 2/4"} {
+		p, ok := w.observe(block, 8)
+		require.True(t, ok)
+		require.Contains(t, p.Message, "bloco temporal 1/85")
+		require.Less(t, p.VideoPercent, 89)
+	}
+	p, ok := w.observe("|=======| 4/4 [i] wildvideo h3 block 2/85", 8)
+	require.True(t, ok)
+	require.Contains(t, p.Message, "bloco temporal 2/85")
+}
+
+func TestMiniMaxLongRecoveryOnAllowedCPU(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("shared video mappings")
+	}
+	p := Profile{ModelID: MiniMaxVideoT2V, Width: 320, Height: 256, Sampler: "euler", MaxRAMMiB: 64}
+	v := VideoOptions{Frames: 141, FPS: 24, Long: &LongVideoOptions{Enabled: true, Seconds: 3, Window: 39, Overlap: 22, Method: "context", Resume: true}}
+	r := Request{Video: &v, CPUOnly: true}
+	require.Error(t, v.CPUFallbackError())
+	v.AllowCPUFallback = true
+	require.NoError(t, v.CPUFallbackError())
+	_, cp, err := prepareWanRecovery(p, r)
+	require.NoError(t, err)
+	defer cp.release()
+	require.Equal(t, int64(16+2*20*16*22*26*4), cp.size)
+	v.AttentionBackend = MiniMaxAttentionSage
+	require.Error(t, v.CPUFallbackError())
+	p.MaxRAMMiB = 18
+	require.Error(t, v.CheckFrameMemory(p, 0))
+	v.Long.Resume = false
+	require.Zero(t, v.RecoveryBytes(320, 256))
+	require.NoError(t, v.CheckFrameMemory(p, 0))
 }

@@ -227,6 +227,7 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 		if p.LongEnabled() {
 			result["window_count"] = p.Windows()
 			result["window_latent_bytes"] = p.LongLatentBytes(p.Width, p.Height)
+			result["recovery_bytes"] = p.RecoveryBytes(p.Width, p.Height)
 		}
 	}
 	var totalPhysical uint64
@@ -401,7 +402,11 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 			}
 			summary := *job
 			summary.Generation = nil
-			jobs = append(jobs, cloneImageJobLocked(&summary))
+			snapshot := cloneImageJobLocked(&summary)
+			if queueOnly && snapshot.Video != nil {
+				snapshot.Video.Story = ""
+			}
+			jobs = append(jobs, snapshot)
 		}
 	}
 	revision := v.videoRevision
@@ -516,6 +521,13 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	}
 	request := imageJobRequest{RequestID: req.RequestID, Prompt: req.Prompt, NegativePrompt: req.Negative, Seed: req.Seed, InputAssetID: req.Asset}
 	p.Story = req.Story
+	if p.LongEnabled() {
+		// The stored job must describe what was actually sent. Ref2VA is
+		// always used for a picture accompanied by a private voice sample.
+		effective := *p.Long
+		effective.KeepReference = mode == "i2v" && (effective.KeepReference || req.VoiceReference != nil)
+		p.Long = &effective
+	}
 	probe := imagegen.Request{Video: &p.VideoOptions, Prompt: req.Prompt, NegativePrompt: req.Negative, VoiceReference: req.VoiceReference}
 	if req.Asset != "" {
 		if !exists {

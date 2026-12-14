@@ -15,6 +15,7 @@ type wanProgress struct {
 	vramShortfall, ramShortfall                            string
 	window, windows, windowStep, windowSteps, resumedUnits int
 	h3Block, h3Blocks                                      int
+	h3ExplicitBlocks                                       bool
 	motion                                                 bool
 	savedStep, resumedStep                                 int
 	stage                                                  string
@@ -45,6 +46,12 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		}
 		return Progress{}, false
 	}
+	// A progress bar may share a log line with a native progress event.
+	// Parse the event's counters, never a stale fraction from the bar.
+	event := strings.Index(line, "wildvideo ")
+	if event > 0 {
+		line = line[event:]
+	}
 	switch line {
 	case "wildvideo attention sage_fp8":
 		w.attentionUsed = WanAttentionSageFP8
@@ -56,7 +63,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	steps = max(1, steps)
 	rawBar := strings.HasPrefix(line, "|") && !byteRatePattern.MatchString(line)
 	var n, total int
-	if rawBar || strings.Contains(line, "wildvideo ") {
+	if rawBar || event >= 0 {
 		if match := stepPattern.FindStringSubmatch(line); match != nil {
 			n, _ = strconv.Atoi(match[1])
 			total, _ = strconv.Atoi(match[2])
@@ -131,8 +138,14 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 			w.evaluation++
 		}
 		w.segment, w.segments = n, total
+	case w.h3Blocks > 0 && total > 0 && n > 0 && strings.Contains(line, "wildvideo h3 block ") && (w.stage == "decode" || w.stage == "audio"):
+		// Spatial tiling can restart when a block needs smaller tiles. Only
+		// the decoder knows the temporal block, including during retries.
+		w.h3ExplicitBlocks = true
+		w.stage, w.h3Block, w.h3Blocks = "decode", n, total
+		w.tile, w.tiles, w.chunk, w.chunks = 0, 1, 0, 0
 	case total > 0 && strings.Contains(line, "wildvideo tile ") && (w.stage == "reference" || w.stage == "decode" || w.stage == "audio"):
-		if w.h3Blocks > 0 && n == 0 && w.stage != "reference" {
+		if w.h3Blocks > 0 && !w.h3ExplicitBlocks && n == 0 && w.stage != "reference" {
 			w.stage = "decode"
 			w.h3Block = min(w.h3Blocks, w.h3Block+1)
 		}

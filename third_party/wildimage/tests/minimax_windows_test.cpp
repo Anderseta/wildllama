@@ -1,0 +1,114 @@
+// Standalone C++17 test with the patched WildImage src include directory.
+// No CUDA kernels or model files are needed.
+#define LOG_INFO(...) ((void)0)
+#define LOG_ERROR(...) ((void)0)
+#include "runtime/h3_windows.hpp"
+#include <cassert>
+
+using namespace wild_h3;
+
+static Tensor timeline(const Plan& p) {
+    const int n = 4 * p.full_t;
+    return Tensor({2,2,p.full_t,24+(64*p.full_a+n-1)/n,1});
+}
+
+static void check_fades(const char* spec, int aligned) {
+    Plan p;
+    assert(p.setup(spec, aligned));
+    Layout layout(p, 4);
+    Tensor result = timeline(p);
+    const auto c = 24 + (64*p.local_a+layout.part-1)/layout.part;
+    Tensor local({2,2,p.local_t,c,1});
+    std::vector<double> weights(result.numel()), sum(result.numel());
+    for (size_t w = 0; w < p.windows.size(); ++w) {
+        const Span& span = p.windows[w];
+        std::fill(local.data(), local.data()+local.numel(), float(w+1));
+        layout.scatter(span, local, result, false);
+        layout.ranges(span, [&](int64_t to, int64_t from, int n, int left, int64_t axis) {
+            assert(left >= 0 && left < n);
+            assert(to >= 0 && to+n*axis <= result.numel());
+            assert(from >= 0 && from+n*axis <= local.numel());
+            const int right = w+1 == p.windows.size() ? 0 :
+                (axis==1 ? p.windows[w+1].audio_left : p.windows[w+1].left);
+            for (int i=0; i<n; ++i) {
+                const double f = std::min({1., double(i+1)/(left+1), double(n-i)/(right+1)});
+                for (int k=0; k<axis; ++k) {
+                    weights[to+i*axis+k] += f;
+                    sum[to+i*axis+k] += f*(w+1);
+                }
+            }
+        });
+    }
+    for (int i=0; i<24*layout.whole+64*p.full_a; ++i) {
+        assert(weights[i]>0);
+        assert(std::abs(result.data()[i]-sum[i]/weights[i])<0.0002);
+    }
+}
+
+#ifdef _WIN32
+static void check_restore(int motion) {
+    Plan p;
+    assert(p.setup(motion ? "144,56,39,1" : "144,56,39,0",158));
+    const int count = int(p.windows.size());
+    assert(count == 7);
+    Tensor x = timeline(p);
+    for (int i=0; i<x.numel(); ++i) x.data()[i] = float(i%71)/71;
+    const std::vector<float> sigmas{1.f,0.75f,0.5f,0.25f,0.f};
+    int calls=0, stop=-1;
+    auto model = [&](const Tensor& in, float, int step) {
+        struct Result { Tensor pred; };
+        if (++calls == stop) return Result{};
+        Tensor y(in);
+        for (int i=0; i<y.numel(); ++i)
+            y.data()[i] = 0.3f*in.data()[i] + float(p.index*4+step) + in.data()[0];
+        return Result{std::move(y)};
+    };
+    _putenv_s("WILDLLAMA_H3_STEP","");
+    const Tensor expected = sample(p, model, x, sigmas, p.full_a);
+    assert(!expected.empty());
+    const size_t bytes = expected.numel()*sizeof(float);
+    const auto name = std::string("Local\\wildllama-wan-") + std::to_string(GetCurrentProcessId());
+    HANDLE mapping = CreateFileMappingA(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,DWORD(16+2*bytes),name.c_str());
+    assert(mapping && GetLastError()!=ERROR_ALREADY_EXISTS);
+    auto* view = static_cast<unsigned char*>(MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,0));
+    assert(view);
+    _putenv_s("WILDLLAMA_H3_STEP",name.c_str());
+    const int units = motion ? count : 4;
+    const int per = motion ? 4 : count;
+    // Recreate a disk reload by poisoning the inactive slot, then advance
+    // three units before cancelling again to exercise both slot parities.
+    for (int saved = 1; saved <= units; ++saved) {
+        std::memset(view,0,16+2*bytes);
+        calls=0;
+        stop=saved*per+1;
+        auto first=sample(p,model,x,sigmas,p.full_a);
+        assert(first.empty()==(saved<units));
+        assert(*reinterpret_cast<uint32_t*>(view)==uint32_t(saved));
+        std::memset(view+16+bytes*((saved+1)%2),0xff,bytes);
+        if (saved+3 < units) {
+            calls=0; stop=3*per+1;
+            assert(sample(p,model,x,sigmas,p.full_a).empty());
+            assert(*reinterpret_cast<uint32_t*>(view)==uint32_t(saved+3));
+        }
+        calls=0; stop=-1;
+        auto actual=sample(p,model,x,sigmas,p.full_a);
+        assert(actual.numel()==expected.numel());
+        assert(!std::memcmp(actual.data(),expected.data(),bytes));
+    }
+    _putenv_s("WILDLLAMA_H3_STEP","");
+    UnmapViewOfFile(view);
+    CloseHandle(mapping);
+}
+#endif
+
+int main() {
+    check_fades("72,39,22,0",73);
+    check_fades("144,56,39,0",158);
+    check_fades("1440,141,22,0",1450);
+    check_fades("7200,362,345,0",7213);
+#ifdef _WIN32
+    check_restore(0);
+    check_restore(1);
+#endif
+    std::puts("H3 temporal windows PASS");
+}

@@ -497,6 +497,16 @@ func TestMiniMaxLongVideoRequestAndProfile(t *testing.T) {
 	job := svc.jobs[0]
 	require.Equal(t, 1440, job.Video.OutputFrames())
 	require.Equal(t, "day\nnight", job.Video.Story)
+	queue := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true", nil, "")
+	require.Equal(t, 200, queue.Code)
+	require.NotContains(t, queue.Body.String(), "\"story\"")
+	var record storedVideo
+	record.fromJob(job)
+	require.Equal(t, 12, record.Details.Windows)
+	require.Equal(t, "day\nnight", record.Details.Story)
+	require.True(t, record.Details.Timeline.Resume)
+	record.Details.Timeline.Seconds = 7
+	require.Equal(t, 60, job.Video.Long.Seconds)
 	copy := cloneImageJobLocked(job)
 	copy.Video.Long.Seconds = 12
 	require.Equal(t, 60, job.Video.Long.Seconds)

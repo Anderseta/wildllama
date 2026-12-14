@@ -57,6 +57,15 @@ func (v VideoOptions) LongLatentBytes(width, height int) int64 {
 	return 4 * volume * (24 + (audio+volume-1)/volume)
 }
 
+// The two recovery slots belong to the parent process. Do not forget to
+// charge them to the same host cap as the renderer.
+func (v VideoOptions) RecoveryBytes(width, height int) int64 {
+	if !v.LongResume() {
+		return 0
+	}
+	return 16 + 2*v.LongLatentBytes(width, height)
+}
+
 func (v VideoOptions) WindowsSpec() string {
 	how := 0
 	if v.Long.Method == "motion" {
@@ -115,11 +124,11 @@ func (v *VideoOptions) LongResume() bool { return v.LongEnabled() && v.Long.Resu
 
 func prepareLongRecovery(p Profile, r Request) (wanReference, wanReference, error) {
 	var empty wanReference
-	bytes := 16 + 2*r.Video.LongLatentBytes(p.Width, p.Height)
-	if p.Sampler != "euler" || r.CPUOnly || r.VoiceReference != nil || bytes <= 16 || bytes > 16+2*(128<<20) {
-		return empty, empty, errors.New("a retomada de vídeo longo exige GPU, Euler e nenhuma amostra de voz privada")
+	bytes := r.Video.RecoveryBytes(p.Width, p.Height)
+	if p.Sampler != "euler" || r.VoiceReference != nil || bytes <= 16 || bytes > 16+2*(128<<20) {
+		return empty, empty, errors.New("a retomada de vídeo longo exige Euler, estado de até 128 MiB e nenhuma amostra de voz privada")
 	}
-	if p.MaxRAMMiB > 0 && (bytes+r.Video.FrameBufferBytes(p)+(1<<20)-1)>>20 > int64(p.MaxRAMMiB) {
+	if r.Video.CheckFrameMemory(p, 0) != nil {
 		return empty, empty, errors.New("o limite de RAM não comporta o vídeo e a retomada")
 	}
 	if r.VideoCheckpoint.Step() > 0 {

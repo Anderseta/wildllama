@@ -947,7 +947,11 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		if resume {
 			retriedStep = true
 			mode = imageRAMGPU
-			log.emit(Progress{Phase: "ram_offload", Message: fmt.Sprintf("Reabrindo o gerador na GPU com o passo %d salvo na RAM.", log.wan.savedStep)}, true)
+			msg := fmt.Sprintf("Reabrindo o gerador na GPU com o passo %d salvo na RAM.", log.wan.savedStep)
+			if log.wan.motion {
+				msg = fmt.Sprintf("Reabrindo o gerador na GPU com a janela %d salva na RAM.", log.wan.savedStep)
+			}
+			log.emit(Progress{Phase: "ram_offload", Message: msg}, true)
 			continue
 		}
 		if mode == imageGPUResident {
@@ -965,7 +969,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			}
 			mode = imageRAMCPU
 			reference.release()
-			if log.wan.savedStep == 0 {
+			if log.wan.savedStep == 0 && !r.Video.LongResume() {
 				checkpoint.release()
 			}
 			log.emit(Progress{Phase: "cpu_fallback", Message: "A GPU não comportou o cálculo com offload; tentando na CPU dentro do orçamento de RAM."}, true)

@@ -26,8 +26,9 @@ can span 39 to 362 frames. Minimum overlap starts at 5 frames and must be
 smaller than the window. Both settings use the H3 grid. Choose an integer
 duration longer than a window, up to 300 seconds, subject to memory limits.
 
-- `context` evaluates all windows from the same host state at each Euler step
-  and blends their overlapping updates into the next state.
+- `context` evaluates all windows from the same host state at each Euler step.
+  It normalizes the overlapping updates at each time coordinate, including
+  where three or more windows meet. Audio has its own time grid.
 - `motion` finishes each window in turn. It conditions the next window on
   the previous tail at the current noise level and retains the finished
   overlap. Earlier windows cannot adapt to later ones.
@@ -48,3 +49,8 @@ Optional recovery alternates two shared-memory slots after each complete step
 or motion window. One state must fit in 128 MiB. Interrupted jobs can persist
 one committed state on orderly server shutdown. Private voice input cannot be
 resumed. Retry the same job to keep its seed, prompt and profile.
+Motion recovery writes only the newly completed ranges for each slot,
+except for the first save after restoring a previous job. The RAM figure
+in the editor covers decoded RGB frames, temporal buffers and recovery
+slots. Leave additional space for the model, audio and decoder workspace.
+The gallery keeps the timeline and optional storyboard with the output.

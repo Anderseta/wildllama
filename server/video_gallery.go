@@ -18,18 +18,21 @@ import (
 )
 
 type videoDetails struct {
-	Prompt              string           `json:"prompt"`
-	Negative            string           `json:"negative_prompt"`
-	Model               string           `json:"model"`
-	Width               int              `json:"width"`
-	Height              int              `json:"height"`
-	Steps               int              `json:"steps"`
-	CFG                 float64          `json:"cfg_scale"`
-	Sampler             string           `json:"sampler"`
-	Scheduler           string           `json:"scheduler"`
-	Backend             string           `json:"backend,omitempty"`
-	AttentionPreference string           `json:"attention_preference,omitempty"`
-	Timings             *imageJobTimings `json:"timings,omitempty"`
+	Timeline            *imagegen.LongVideoOptions `json:"long_video,omitempty"`
+	Story               string                     `json:"story,omitempty"`
+	Windows             int                        `json:"window_count,omitempty"`
+	Prompt              string                     `json:"prompt"`
+	Negative            string                     `json:"negative_prompt"`
+	Model               string                     `json:"model"`
+	Width               int                        `json:"width"`
+	Height              int                        `json:"height"`
+	Steps               int                        `json:"steps"`
+	CFG                 float64                    `json:"cfg_scale"`
+	Sampler             string                     `json:"sampler"`
+	Scheduler           string                     `json:"scheduler"`
+	Backend             string                     `json:"backend,omitempty"`
+	AttentionPreference string                     `json:"attention_preference,omitempty"`
+	Timings             *imageJobTimings           `json:"timings,omitempty"`
 }
 type storedVideo struct {
 	videoRecord
@@ -45,10 +48,21 @@ func (r *storedVideo) fromJob(j *imageJob) {
 	r.Details = &videoDetails{Prompt: g.Prompt, Negative: g.NegativePrompt, Model: filepath.Base(p.DiffusionModel), Width: p.Width, Height: p.Height, Steps: p.Steps, CFG: p.CFGScale, Sampler: p.Sampler, Scheduler: p.Scheduler, Backend: j.ComputeBackend, Timings: j.imageTimingSnapshot(time.Now())}
 	if j.Video != nil {
 		r.Details.AttentionPreference = j.Video.AttentionPreferenceFor(p.Profile)
+		r.Details.addTimeline(j.Video)
 	}
 	if r.GenerationSeconds <= 0 && r.Details.Timings != nil {
 		r.GenerationSeconds = r.Details.Timings.RunSeconds
 	}
+}
+
+func (d *videoDetails) addTimeline(video *imagegen.VideoOptions) {
+	if !video.LongEnabled() {
+		return
+	}
+	timeline := *video.Long
+	d.Timeline = &timeline
+	d.Story = video.Story
+	d.Windows = video.Windows()
 }
 
 func (v *imageService) videoRecordPath(id string) string {
@@ -101,8 +115,12 @@ func (v *imageService) preserveVideoDetails() {
 		if recoverOutput {
 			j.VideoFile = &r.videoRecord
 		}
-		if r.Details == nil && j.Generation != nil {
-			r.fromJob(j)
+		if (r.Details == nil && j.Generation != nil) || (r.Details != nil && r.Details.Timeline == nil && j.Video.LongEnabled()) {
+			if r.Details == nil {
+				r.fromJob(j)
+			} else {
+				r.Details.addTimeline(j.Video)
+			}
 			if err := writeImageJSON(v.videoRecordPath(j.ID), r); err != nil {
 				j.PersistenceError = err.Error()
 			}

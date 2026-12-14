@@ -84,6 +84,15 @@ func (v *VideoOptions) CPUFallbackError() error {
 	if v == nil {
 		return nil
 	}
+	if v.LongEnabled() {
+		if v.AttentionBackend == MiniMaxAttentionSage {
+			return errors.New("SageAttention do MiniMax requer CUDA. Diminua a janela ou a resolução, ou use Flash Attention para permitir a tentativa na CPU.")
+		}
+		if !v.AllowCPUFallback {
+			return errors.New("VRAM insuficiente para o vídeo longo. Diminua a janela ou a resolução, libere VRAM ou habilite a tentativa na CPU.")
+		}
+		return nil
+	}
 	if v.AttentionPreference() == WanAttentionSageFP8 {
 		return errors.New("VRAM insuficiente para o vídeo. SageAttention FP8 executa na GPU. Reduza o número de quadros ou a resolução.")
 	}
@@ -165,9 +174,7 @@ func (v VideoOptions) CheckFrameMemory(p Profile, totalPhysical uint64) error {
 		// checkpoint within the host budget even with a tiny device window.
 		label = "o vídeo longo com seu estado temporal"
 		required += v.LongLatentBytes(p.Width, p.Height)
-		if v.LongResume() {
-			required += 16 + 2*v.LongLatentBytes(p.Width, p.Height)
-		}
+		required += v.RecoveryBytes(p.Width, p.Height)
 	}
 	var limitMiB uint64
 	var source string

@@ -1,0 +1,184 @@
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -16,6 +16,7 @@
+ using Tensor = sd::Tensor<float>;
+ struct Span {
+     int v, a, left, audio_left;
++    std::vector<float> blend, audio_blend;
+ };
+ struct Plan {
+     int requested = 0, frames = 0, width = 0, overlap = 0, motion = 0;
+@@ -25,6 +26,29 @@
+     std::vector<Tensor> prompts;
+     std::vector<sd::Tensor<int32_t>> tags;
+     int chapter() const { return story.empty() ? 0 : int(index * story.size() / windows.size()); }
++    // Compute running normalized weights once per time coordinate, not per
++    // pixel or solver step. Pairwise fades alone bias a three-way overlap.
++    void fades(bool audio) {
++        const int length = audio ? local_a : local_t;
++        std::vector<double> accumulated(audio ? full_a : full_t);
++        for (size_t w = 0; w < windows.size(); ++w) {
++            Span& span = windows[w];
++            const int start = audio ? span.a : span.v;
++            const int left = audio ? span.audio_left : span.left;
++            const int right = w+1 == windows.size() ? 0 :
++                (audio ? windows[w+1].audio_left : windows[w+1].left);
++            auto& weights = audio ? span.audio_blend : span.blend;
++            weights.resize(left);
++            for (int i = 0; i < length; ++i) {
++                const double fade_in = i < left ? double(i+1)/(left+1) : 1.;
++                const double fade_out = i >= length-right ? double(length-i)/(right+1) : 1.;
++                const double weight = std::min(fade_in, fade_out);
++                double& total = accumulated[start+i];
++                total += weight;
++                if (i < left) weights[i] = float(weight/total);
++            }
++        }
++    }
+     bool setup(const char* spec, int aligned) {
+         char end;
+         if (std::sscanf(spec, "%d,%d,%d,%d%c", &requested, &width, &overlap, &motion, &end) != 4 ||
+@@ -32,6 +56,7 @@
+             aligned % 17 != 5 || width < 39 || width > 362 || width >= aligned ||
+             overlap < 5 || overlap >= width || width % 17 != 5 || overlap % 17 != 5 ||
+             (motion != 0 && motion != 1)) return false;
++        windows.clear();
+         frames = aligned;
+         full_t = 2 + 5 * ((frames - 5) / 17);
+         local_t = 2 + 5 * ((width - 5) / 17);
+@@ -46,7 +71,11 @@
+             const int v = 5 * block;
+             const int a = i == advances ? full_a - local_a : (block * 85 + 1) / 3;
+             windows.push_back({v, a, i ? windows.back().v + local_t - v : 0,
+-                                     i ? windows.back().a + local_a - a : 0});
++                                     i ? windows.back().a + local_a - a : 0, {}, {}});
++        }
++        if (!motion) {
++            fades(false);
++            fades(true);
+         }
+         return true;
+     }
+@@ -101,12 +130,30 @@
+             const auto* in = src.data() + from;
+             if (!locked) {
+                 for (int i = 0; i < common; ++i) {
+-                    const float alpha = float(i + 1) / (common + 1);
++                    const float alpha = from < part*24 ? s.blend[i] : s.audio_blend[i];
+                     for (int64_t k = axis*i; k < axis*(i+1); ++k)
+                         out[k] += alpha * (in[k] - out[k]);
+                 }
+             }
+             std::memcpy(out + common*axis, in + common*axis, (n-common)*axis*sizeof(float));
++        });
++    }
++    // Motion windows never change the committed prefix. Each checkpoint
++    // slot trails by two windows. After a restore the inactive slot may be
++    // empty, so seed that slot with a full snapshot before using deltas.
++    void save_motion(WanStepCheckpoint& saved, const Tensor& clean, int w, int restored) const {
++        const int total = int(plan.windows.size());
++        if (restored && w == restored) {
++            saved.save(clean, w+1, total);
++            return;
++        }
++        saved.write_slot(w+1, total, [&](unsigned char* slot) {
++            for (int i = std::max(0, w-1); i <= w; ++i) {
++                ranges(plan.windows[i], [&](int64_t at, int64_t, int n, int common, int64_t axis) {
++                    at += common*axis;
++                    std::memcpy(slot + at*sizeof(float), clean.data()+at, (n-common)*axis*sizeof(float));
++                });
++            }
+         });
+     }
+     void pin(const Span& s, const Tensor& clean, const Tensor& noise, Tensor& local, float sigma) const {
+@@ -132,9 +179,17 @@
+     WanStepCheckpoint saved(name, x, sigmas, 0.f);
+     Tensor local({sh[0],sh[1],p.local_t,channels,1});
+     Tensor next(x.shape());
++    // The packed tail rounds the audio channels up to a video plane. A
++    // restored sweep can swap the scratch tensors in either order. Never
++    // carry random, unused padding across that swap into a checkpoint.
++    std::fill(x.data()+layout.whole*24+int64_t(p.full_a)*64, x.data()+x.numel(), 0.f);
+     // Euler flow has no solver history. Resume only after a completed sweep,
+     // or a committed motion window. Original seeded noise stays immutable.
+-    if (p.motion) next = x;
++    // Future windows gather noise from x, never from uncommitted next.
++    if (name && *name && !saved.available()) {
++        LOG_ERROR("could not open H3 recovery memory");
++        return {};
++    }
+     int done = saved.restore(p.motion ? next : x, units);
+     auto advance = [&](int w, int step) {
+         p.index = w;
+@@ -163,7 +218,8 @@
+             }
+             std::swap(x, next);
+         }
+-        saved.save(p.motion ? next : x, u+1, units);
++        if (p.motion) layout.save_motion(saved, next, u, done);
++        else saved.save(x, u+1, units);
+     }
+     return p.motion ? std::move(next) : std::move(x);
+ }
+diff --git a/src/runtime/wan_step_checkpoint.hpp b/src/runtime/wan_step_checkpoint.hpp
+--- a/src/runtime/wan_step_checkpoint.hpp
++++ b/src/runtime/wan_step_checkpoint.hpp
+@@ -53,10 +53,16 @@
+         LOG_INFO("wildvideo resumed step %u/%d", n, steps);
+         return static_cast<int>(n);
+     }
+-    void save(const sd::Tensor<float>& x, int n, int total) {
+-        if (!memory_.data || x.numel() * sizeof(float) != bytes_) return;
+-        std::memcpy(memory_.data + 16 + (n % 2) * bytes_, x.data(), bytes_);
++    bool available() const { return memory_.data != nullptr; }
++    template<class Write>
++    void write_slot(int n, int total, Write write) {
++        if (!memory_.data || n < 1 || n > total) return;
++        write(memory_.data + 16 + (n % 2) * bytes_);
+         publish(static_cast<uint32_t>(n));
+         LOG_INFO("wildvideo saved step %d/%d in RAM", n, total);
+     }
++    void save(const sd::Tensor<float>& x, int n, int total) {
++        if (x.numel() * sizeof(float) != bytes_) return;
++        write_slot(n, total, [&](unsigned char* slot) { std::memcpy(slot, x.data(), bytes_); });
++    }
+ };
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -2154,15 +2154,15 @@
+         // 4096 video tokens (H3 packs 2x2 spatial cells per token).
+         // CFG, LoRAs and hires passes keep their original graphs.
+         if (stage_h3 && !request.use_uncond && !latent_upscale_enabled && plan.high_noise_sample_steps <= 0 &&
+-            plan.sigmas.size() >= 9 && int64_t(W) * H * T >= 4 * 4096 && sd_vid_gen_params->lora_count == 0) {
++            (spec || (plan.sigmas.size() >= 9 && int64_t(W) * H * T >= 4 * 4096)) &&
++            sd_vid_gen_params->lora_count == 0) {
+             auto h3 = std::dynamic_pointer_cast<MiniMaxH3::MiniMaxH3Runner>(sd->diffusion_model);
+             if (h3 && (!h3->prepare_video_context(embeds.cond.c_crossattn, sd->n_threads) ||
+                        sd->get_cancel_flag() == SD_CANCEL_ALL)) {
+                 return false;
+             }
+-        }
+-        if (spec && !request.use_uncond && stage_h3 && !windows.prompts.empty()) {
+-            auto h3 = std::dynamic_pointer_cast<MiniMaxH3::MiniMaxH3Runner>(sd->diffusion_model);
++            // A long run reuses every chapter across windows. Prepare the
++            // first prompt and the other chapters with the same policy.
+             for (auto& text : windows.prompts) {
+                 if (h3 && (!h3->prepare_video_context(text, sd->n_threads) ||
+                            sd->get_cancel_flag() == SD_CANCEL_ALL)) return false;
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -949,7 +949,11 @@
+                               w >= x.shape()[0] && h >= x.shape()[1]);
+             }
+ #endif
++            const bool report_blocks = packed && std::getenv("WILDLLAMA_H3_WINDOWS") &&
++                                       std::getenv("WILDLLAMA_VIDEO_PROGRESS");
++            int block_number = 0;
+             for (const auto& tile : plan.tiles) {
++                if (report_blocks) LOG_INFO("wildvideo h3 block %d/%d", ++block_number, int(plan.tiles.size()));
+                 auto run = [&](const sd::Tensor<float>& chunk) {
+                     if (device_tiles) {
+                         if (std::getenv("WILDLLAMA_VIDEO_PROGRESS")) LOG_INFO("wildvideo tile 0/1");
