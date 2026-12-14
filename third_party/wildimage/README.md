@@ -268,7 +268,11 @@ become visible only after successful execution. A job that previously ran
 without caching may now fit. The two paths can produce slightly different
 pixels for the same seed. No sampling parameters or cache precision change.
 
-For repeated Omni Turbo edits with a single unit-strength preset, the runner
+The server requests sequential publication for both gallery and chat batches.
+Each seed is sampled, decoded and saved before the next one starts, within
+the same native series. This keeps progress and cancellation at image boundaries.
+
+For nonsequential Omni Turbo edits with a single unit-strength preset, the runner
 can condition up to two seeds together by default. It samples one trajectory
 at a time, resets the diffusion prefix between seeds and streams each decoded
 raster to a bounded writer. A repeated group can reuse the prompt encoding

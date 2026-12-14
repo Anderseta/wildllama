@@ -123,6 +123,9 @@ func (b *imageBatchTestRunner) Run(ctx context.Context, profile imagegen.Profile
 			if err := plan.Publish(i, result); err != nil {
 				return last, err
 			}
+			if b.afterSave != nil {
+				b.afterSave(i + 1)
+			}
 			last = result
 			progress(imagegen.Progress{Phase: "sampling", BatchIndex: i + 1, Current: 8, Total: 8})
 		}
@@ -454,13 +457,25 @@ func TestImageVariationLineageDoesNotSilentlyAddReferenceConditioning(t *testing
 
 func TestImageBatchNativeSeries(t *testing.T) {
 	for _, seed := range []int64{-1, 41} {
-		_, service, _, events, runner := newImageBatchTestService(t)
+		_, service, router, events, runner := newImageBatchTestService(t)
 		runner.base.status = &imagegen.RunnerStatus{Ready: true, Revision: "test", RAMBudgetSupported: true, ImageSeriesSupported: true}
 		job := imageLifecycleJob(service, "")
-		job.Request.Count, job.Request.Seed = 5, &seed
+		job.Request.Count, job.Request.Seed = 3, &seed
 		if seed >= 0 {
 			job.SessionID = "chat"
 			job.Request.ExecutionMode = "simultaneous"
+		}
+		// Observe the API while the same runner is still active, before it
+		// starts the next seed. The final job snapshot alone can hide batching.
+		var visible []int
+		runner.afterSave = func(_ int) {
+			response := imageTestHTTP(router, "GET", "/api/images/jobs", nil, "")
+			var listed struct {
+				Jobs []imageJob `json:"jobs"`
+			}
+			if response.Code == 200 && json.Unmarshal(response.Body.Bytes(), &listed) == nil && len(listed.Jobs) == 1 {
+				visible = append(visible, len(listed.Jobs[0].Results))
+			}
 		}
 		job, err := service.enqueue(job)
 		require.NoError(t, err)
@@ -470,8 +485,9 @@ func TestImageBatchNativeSeries(t *testing.T) {
 		status, problem, index := job.Status, job.Error, job.Progress.BatchIndex
 		service.mu.Unlock()
 		require.Equal(t, "completed", status, problem)
-		require.Len(t, results, 5)
-		require.Equal(t, 5, index)
+		require.Len(t, results, 3)
+		require.Equal(t, 3, index)
+		require.Equal(t, []int{1, 2, 3}, visible)
 		used := map[int64]bool{}
 		for i, r := range results {
 			require.False(t, used[r.Seed])
@@ -482,7 +498,7 @@ func TestImageBatchNativeSeries(t *testing.T) {
 			require.FileExists(t, r.Path)
 		}
 		require.Len(t, runner.calls, 1)
-		require.Equal(t, job.SessionID != "", runner.calls[0].Series.Sequential)
+		require.True(t, runner.calls[0].Series.Sequential)
 		require.Equal(t, "exclusive", job.EffectiveMode)
 		require.Equal(t, 1, countImageEvent(events, "suspend_text"))
 		require.Equal(t, 1, countImageEvent(events, "restore_text"))

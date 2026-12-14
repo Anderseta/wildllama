@@ -737,7 +737,9 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 				items[offset] = imagegen.SeriesOutput{Filename: imageOutputFilename(profile, itemSeed), Seed: itemSeed}
 			}
 			published := 0
-			input.Series = &imagegen.ImageSeries{Sequential: chatSeries, Outputs: items, Prompts: generation.items, Publish: func(offset int, result imagegen.Result) error {
+			// Both the gallery and chat display each PNG as it finishes. Keep one
+			// runner for the whole batch, but never defer decoding to a later seed.
+			input.Series = &imagegen.ImageSeries{Sequential: true, Outputs: items, Prompts: generation.items, Publish: func(offset int, result imagegen.Result) error {
 				if offset != published || offset >= len(items) {
 					return errors.New("unexpected native image series order")
 				}
