@@ -308,3 +308,21 @@ variable to `0` before starting the server. The switches are
 `WILDIMAGE_QWEN_STREAM_WEIGHTS`, `WILDIMAGE_QWEN_PINNED`,
 `WILDIMAGE_QWEN_GATE_MAX`, `WILDIMAGE_QWEN_NORM_MAX`,
 `WILDIMAGE_QWEN_VAE_RMS` and `WILDIMAGE_QWEN_NATIVE_READS`.
+
+### MiniMax H3 W4A8 on CUDA
+
+Patch 0094 accelerates the W4A8 projections surrounding attention and the
+feed-forward layers. It leaves the selected attention backend, video length,
+sampling schedule and precision unchanged. Each CUDA block decodes the 256
+possible E4M3 scales once. Four scales share one aligned read. The kernel
+still applies each scale to its own 16-element dot product in the same order.
+
+Up to 64 rows use a smaller tile. Large projections group token tiles that
+read the same weights so they can reuse L2 without a persistent allocation.
+Smaller matrices retain the original traversal. The existing CUDA capability,
+layout and alignment checks and the DP4A fallback still apply.
+
+Compile `tests/minimax_w4a8_test.cu` with NVCC for the target GPU (SM80 or
+later), C++17, the patched source's `src` and `thirdparty/cutlass/include`
+directories. The test compares output bits with a scalar reference, including
+partial tiles, a partial stripe, signed scales and optional bias.

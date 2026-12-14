@@ -1,0 +1,132 @@
+diff --git a/src/core/cuda/w4_mma.h b/src/core/cuda/w4_mma.h
+--- a/src/core/cuda/w4_mma.h
++++ b/src/core/cuda/w4_mma.h
+@@ -13,8 +13,8 @@
+         return v & 128 ? -result : result;
+     }
+ 
+-    template <int M, int N, int K>
+-    static __global__ void __launch_bounds__(256) w4a8(
++    template <int M, int N, int K, bool striped = false>
++    static __global__ void __launch_bounds__(256, 3) w4a8(
+         const uint8_t* __restrict__ w,
+         const int8_t* __restrict__ x,
+         const float* __restrict__ xs,
+@@ -26,7 +26,10 @@
+         int rows,
+         int n,
+         int k) {
+-        const int row_base = blockIdx.y * M, col_base = blockIdx.x * N;
++        const int row_base = (striped ? blockIdx.z * gridDim.x + blockIdx.x : blockIdx.y) * M;
++        const int col_base = (striped ? blockIdx.y : blockIdx.x) * N;
++        if (striped && row_base >= rows)
++            return;
+         const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+         __shared__ int cb[16];
+         __shared__ float cbscale;
+@@ -47,7 +50,11 @@
+         constexpr int stride = K / 4 + 4;
+         __shared__ __align__(16) uint32_t a[M][stride], b[N][stride];
+         __shared__ uint32_t lut[256];
+-        __shared__ float scales[K / 16][N];
++        // Decode each E4M3 value once per block. The table shares the
++        // codebook barrier and preserves the original conversion exactly.
++        __shared__ float relative_scale[256];
++        relative_scale[tid] = fp8_e4m3(uint8_t(tid));
++        __shared__ __align__(8) float scales[K / 16][N];
+         lut[tid] = (cb[tid & 15] & 255) | ((cb[tid >> 4] & 255) << 8);
+         __syncthreads();
+         constexpr int warp_cols = N / 32;
+@@ -63,15 +70,28 @@
+             for (int i = tid; i < N * K / 8; i += 256) {
+                 const int c = i / (K / 8), t = i % (K / 8);
+                 const uint32_t value = col_base + c < n && base + t * 8 < k ? *reinterpret_cast<const uint32_t*>(w + int64_t(col_base + c) * (k / 2) + base / 2 + t * 4) : 0;
+-                b[c][2 * t]          = lut[value & 255] | (lut[(value >> 8) & 255] << 16);
+-                b[c][2 * t + 1]      = lut[(value >> 16) & 255] | (lut[value >> 24] << 16);
++                *reinterpret_cast<uint2*>(&b[c][2 * t]) = make_uint2(
++                    lut[value & 255] | (lut[(value >> 8) & 255] << 16),
++                    lut[(value >> 16) & 255] | (lut[value >> 24] << 16));
+             }
+-            for (int i = tid; i < N * K / 16; i += 256) {
+-                const int c = i % N, g = i / N;
+-                scales[g][c] = col_base + c < n && base + g * 16 < k ? cbscale * (channel[col_base + c] * fp8_e4m3(relative[int64_t(col_base + c) * (k / 16) + base / 16 + g])) : 0.f;
++            // supports() checks k % 64 == 0 and 4-byte alignment. Even
++            // the last partial tile therefore has whole packs of four.
++            static_assert(K % 64 == 0 && N % 2 == 0, "invalid W4A8 tile");
++            constexpr int groups = K / 16;
++            for (int i = tid; i < N * groups / 4; i += 256) {
++                const int c = i % N, g = (i / N) * 4;
++                const int col = col_base + c;
++                const bool valid = col < n && base + g * 16 < k;
++                const uint32_t bits = valid ? *reinterpret_cast<const uint32_t*>(relative + int64_t(col) * (k / 16) + base / 16 + g) : 0;
++                const float ch = valid ? channel[col] : 0.f;
++#pragma unroll
++                for (int j = 0; j < 4; ++j)
++                    scales[g + j][c] = cbscale * (ch * relative_scale[uint8_t(bits >> (8 * j))]);
+             }
+             __syncthreads();
+-#pragma unroll
++            // Full unrolling spills accumulator state for the large tile on SM120.
++            constexpr int unroll_groups = M == 64 ? K / 16 : 1;
++#pragma unroll unroll_groups
+             for (int g = 0; g < K / 16; ++g) {
+ #pragma unroll
+                 for (int r = 0; r < row_tiles; ++r) {
+@@ -93,10 +113,10 @@
+                         // Each K=16 MMA has its own scale; combining groups before
+                         // dequantization would change the W4A8 representation.
+                         Mma{}(d, af, bf, d);
+-                        const float s0 = scales[g][wc + j * 8 + (lane % 4) * 2], s1 = scales[g][wc + j * 8 + (lane % 4) * 2 + 1];
++                        const float2 pair = *reinterpret_cast<const float2*>(&scales[g][wc + j * 8 + (lane % 4) * 2]);
+ #pragma unroll
+                         for (int v = 0; v < 4; ++v)
+-                            acc[r][j][v] = fmaf(float(d[v]), v % 2 ? s1 : s0, acc[r][j][v]);
++                            acc[r][j][v] = fmaf(float(d[v]), v % 2 ? pair.y : pair.x, acc[r][j][v]);
+                     }
+                 }
+             }
+@@ -134,5 +154,27 @@
+ #endif
+     }
+ 
++    template <typename... Buffers>
++    static inline void launch_w4a8(cudaStream_t stream, int rows, int n, int k, Buffers... buffers) {
++        const unsigned cols = (n + 63) / 64;
++        // Audio and short prompts often fill at most half a video tile.
++        if (rows <= 64) {
++            w4a8<64, 64, 128><<<dim3(cols, 1), 256, 0, stream>>>(buffers..., rows, n, k);
++            return;
++        }
++        const unsigned tiles = (rows + 127) / 128;
++        // For large weight matrices, schedule neighboring token tiles together
++        // to reuse the same packed weights in L2. Limit the activation working
++        // set to 16 MiB per stripe. The transposed grid must fit CUDA's Y limit.
++        if (tiles > 1 && cols <= 65535 && int64_t(n) * k / 2 >= (32 << 20) && k <= 16384) {
++            const unsigned limit = k <= 8192 ? 16 : 8;
++            const unsigned span = tiles < limit ? tiles : limit;
++            const dim3 grid(span, cols, (tiles + span - 1) / span);
++            w4a8<128, 64, 128, true><<<grid, 256, 0, stream>>>(buffers..., rows, n, k);
++        } else {
++            w4a8<128, 64, 128><<<dim3(cols, tiles), 256, 0, stream>>>(buffers..., rows, n, k);
++        }
++    }
++
+ }
+ #endif
+diff --git a/src/core/cuda/w4.cu b/src/core/cuda/w4.cu
+--- a/src/core/cuda/w4.cu
++++ b/src/core/cuda/w4.cu
+@@ -900,9 +900,10 @@
+                     if (sd_cuda_i8_gemm_execute(plan->gemm, reinterpret_cast<const int8_t*>(x), reinterpret_cast<const int8_t*>(w), xs, ws, output, workspace, stream) != GGML_STATUS_SUCCESS)
+                         return GGML_STATUS_FAILED;
+                 } else {
+-                    const dim3 tiles(unsigned((n + 63) / 64), unsigned((rows + 127) / 128));
+-                    sd_w4_mma::w4a8<128, 64, 128><<<tiles, 256, 0, stream>>>(reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int8_t*>(x), xs, ws,
+-                                                                             static_cast<const float*>(op.s_channel->data), static_cast<const uint8_t*>(op.s_rel->data), bias, output, int(rows), int(n), int(k));
++                    sd_w4_mma::launch_w4a8(stream, int(rows), int(n), int(k),
++                                           reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int8_t*>(x), xs, ws,
++                                           static_cast<const float*>(op.s_channel->data), static_cast<const uint8_t*>(op.s_rel->data),
++                                           bias, output);
+                 }
+             } else
+ #endif
