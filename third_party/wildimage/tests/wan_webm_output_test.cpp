@@ -21,10 +21,18 @@ static void staged_video(bool enabled) {
 #endif
 }
 
+static void h3_windows(bool enabled) {
+#ifdef _WIN32
+    check(_putenv_s("WILDLLAMA_H3_WINDOWS", enabled ? "144,56,22,1" : "") == 0);
+#else
+    check((enabled ? setenv("WILDLLAMA_H3_WINDOWS", "144,56,22,1", 1) : unsetenv("WILDLLAMA_H3_WINDOWS")) == 0);
+#endif
+}
+
 int main(int argc, char**) {
     const bool bench = argc > 1;
     const uint32_t w = bench ? 640 : 176, h = bench ? 480 : 112;
-    const int count = bench ? 25 : 7, fps = 16, quality = 90;
+    const int count = bench ? 25 : 19, fps = 16, quality = 90;
     std::vector<std::vector<uint8_t>> inputs(count), packets(count);
     std::vector<sd_image_t> frames;
     for (int f = 0; f < count; ++f) {
@@ -49,9 +57,11 @@ int main(int argc, char**) {
     }
     std::vector<float> samples(8000 * count / fps, 0.125f);
     sd_audio_t audio{8000, 1, samples.size(), samples.data()};
-    std::vector<double> times[2];
+    std::vector<double> times[3];
     for (int pass = 0; pass < (bench ? 3 : 1); ++pass) {
-        for (int parallel : {pass % 2, 1 - pass % 2}) {
+        for (int j = 0; j < 3; ++j) {
+            const int parallel = (j + pass) % 3;
+            h3_windows(parallel == 2);
             staged_video(parallel != 0);
             const auto start = std::chrono::steady_clock::now();
             const auto clip = create_webm_from_sd_images_to_vector(frames.data(), count, fps, quality, &audio, "metadata");
@@ -65,8 +75,14 @@ int main(int argc, char**) {
         }
     }
     for (auto& v : times) std::sort(v.begin(), v.end());
-    std::printf("Serial and bounded encode, %d frames (s): %.4f -> %.4f\n", count, times[0][times[0].size()/2], times[1][times[1].size()/2]);
+    std::printf("Serial / regular / H3 long, %d frames (s) %.4f / %.4f / %.4f\n", count,
+                times[0][times[0].size()/2], times[1][times[1].size()/2], times[2][times[2].size()/2]);
+    h3_windows(true);
     staged_video(true);
+    // Fail both the main frame and an asynchronous packet.
+    --frames[4].width;
+    check(create_webm_from_sd_images_to_vector(frames.data(), count, fps, quality).empty());
+    ++frames[4].width;
     --frames[1].width;
     check(create_webm_from_sd_images_to_vector(frames.data(), count, fps, quality).empty());
     ++frames[1].width;

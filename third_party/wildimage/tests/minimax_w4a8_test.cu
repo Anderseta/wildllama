@@ -55,13 +55,18 @@ static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = 
             // Exercise a partial final stripe with a small scalar reference.
             const int cols = use_wide ? 128 : 64;
             const dim3 grid(2, (n + cols - 1) / cols, (rows + 255) / 256);
-            if (use_wide) {
+            if (use_wide && n % 128 == 0 && k % 128 == 0) {
+                sd_w4_mma::w4a8<128, 128, 128, true, true><<<grid, 256>>>(
+                    dw, dx, ds, dcb, dc, dr, b, dy, rows, n, k);
+            } else if (use_wide) {
                 sd_w4_mma::w4a8<128, 128, 128, true><<<grid, 256>>>(
                     dw, dx, ds, dcb, dc, dr, b, dy, rows, n, k);
             } else {
                 sd_w4_mma::w4a8<128, 64, 128, true><<<grid, 256>>>(
                     dw, dx, ds, dcb, dc, dr, b, dy, rows, n, k);
             }
+        } else if (use_wide && n % 128 == 0 && k % 128 == 0) {
+            sd_w4_mma::launch_tiles<128, true>(nullptr, rows, n, k, dw, dx, ds, dcb, dc, dr, b, dy);
         } else if (use_wide) {
             sd_w4_mma::launch_tiles<128>(nullptr, rows, n, k, dw, dx, ds, dcb, dc, dr, b, dy);
         } else {
@@ -136,7 +141,11 @@ int main() {
     compare(385, 96, 448, false, true);
     // Force both wide layouts on small tensors, including row, column
     // and K tails to check all four groups of fragments in each warp.
+    // Aligned projections retain the row tail guard and may use the
+    // register codebook even when a stripe ends in a single valid row.
     compare(128, 256, 256, false, false, true);
+    compare(129, 256, 384, true, false, true);
+    compare(257, 128, 256, false, true, true);
     compare(129, 160, 320, true, false, true);
     compare(385, 256, 512, true, true, true);
     compare(257, 160, 192, false, true, true);

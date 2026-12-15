@@ -76,6 +76,18 @@ existing graph. Packed H3 input and output reuse the noise and result
 buffers. The application reports distinct prompt preparation counts
 and estimates decode time after the initial decoder upload.
 
+For aligned W4A8 projections on SM120, the runner decodes packed weights
+with byte permutations from a register codebook. Token rows can still end
+in a partial tile. Other devices and unaligned shapes retain the previous
+path. The CUDA video decoder reads the 64-channel query, key and value
+heads as views and rotates the 48-channel prefix during normalization.
+
+Long H3 WebM exports can encode up to four independent VP8 packets at a
+time. The muxer writes them in frame order with the original audio timing.
+Auxiliary encoders share a reservation capped at 128 MiB of host memory.
+Under pressure the writer tries fewer workers and can encode serially.
+The encoder settings and frame quality are the same in each case.
+
 Optional recovery alternates two shared-memory slots after each complete step
 or motion window. One state must fit in 128 MiB. Interrupted jobs can persist
 one committed state on orderly server shutdown. Private voice input cannot be

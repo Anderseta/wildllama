@@ -1,0 +1,41 @@
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -307,6 +307,23 @@
+             blocks["to_out"] = std::make_shared<Linear>(dim, dim, true);
+         }
+ 
++#ifndef SD_USE_UPSTREAM_GGML
++        static bool can_project_video_views(GGMLRunnerContext* ctx, const ggml_tensor* qkv, const ggml_tensor* pe) {
++            return ctx->backend && qkv->type == GGML_TYPE_F32 && qkv->ne[0] == 3 * head_dim &&
++                   qkv->ne[3] == 1 && pe->type == GGML_TYPE_F32 && pe->ne[0] == 2 && pe->ne[1] == 2 &&
++                   pe->ne[2] == 24 && pe->ne[3] == qkv->ne[2] && ggml_is_contiguous(pe) &&
++                   ggml_is_contiguous(qkv) && sd_backend_is(ctx->backend, "CUDA");
++        }
++
++        static std::array<ggml_tensor*, 3> project_video_views(GGMLRunnerContext* ctx, ggml_tensor* packed, ggml_tensor* pe) {
++            auto qkv = ggml_ext_chunk(ctx, packed, 3, 0, false);
++            auto rotate = [&](ggml_tensor* view) {
++                return Rope::apply_rope(ctx, ggml_rms_norm(ctx->ggml_ctx, view, 1e-5f), pe, false);
++            };
++            return {rotate(qkv[0]), rotate(qkv[1]), qkv[2]};
++        }
++#endif
++
+         std::array<ggml_tensor*, 3> project(GGMLRunnerContext* ctx,
+                                             ggml_tensor* x,
+                                             ggml_tensor* pe) {
+@@ -320,6 +337,13 @@
+                                                   num_head,
+                                                   sequence,
+                                                   batch_size);
++#ifndef SD_USE_UPSTREAM_GGML
++            // The video decoder rotates 48 channels of each 64-channel head.
++            // CUDA's norm + RoPE path consumes strided heads and copies the
++            // remaining channels directly into the attention layout.
++            if (can_project_video_views(ctx, qkv_projection, pe))
++                return project_video_views(ctx, qkv_projection, pe);
++#endif
+             auto qkv            = ggml_ext_chunk(ctx, qkv_projection, 3, 0);
+             auto q              = ggml_reshape_4d(ctx->ggml_ctx,
+                                                   qkv[0],

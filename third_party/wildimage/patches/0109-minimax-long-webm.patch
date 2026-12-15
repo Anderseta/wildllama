@@ -1,0 +1,83 @@
+diff --git a/examples/common/media_io.cpp b/examples/common/media_io.cpp
+--- a/examples/common/media_io.cpp
++++ b/examples/common/media_io.cpp
+@@ -5,6 +5,7 @@
+ #include "resource_owners.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cctype>
+ #include <cmath>
+ #include <cstdio>
+@@ -1311,19 +1312,30 @@
+         1, static_cast<uint64_t>(std::llround(1000000000.0 / static_cast<double>(fps))));
+     uint64_t timestamp_ns = 0;
+ 
+-    // At most one frame is encoded ahead. The muxer remains single-threaded,
+-    // preserving order, timestamps, audio interleaving and the middle keyframe.
++    // Encode independent VP8 packets in a bounded group. The calling
++    // thread owns its first frame and is the only writer to the muxer.
+     struct Workspace {
+         size_t bytes = 0;
+         ~Workspace() { if (bytes) sd_host_release(bytes); }
+     } workspace;
+     const uint64_t pixels = uint64_t(width) * height;
+-    if (std::getenv("WILDLLAMA_VIDEO_PROGRESS") && num_images >= 5 && pixels <= 2U * 1024 * 1024 &&
+-        sd_get_num_physical_cores() >= 2) {
++    int ahead = 0;
++    if (std::getenv("WILDLLAMA_VIDEO_PROGRESS") && num_images >= 5 && pixels <= 2U * 1024 * 1024) {
+         const size_t extra = static_cast<size_t>(pixels) * 48 + (4U << 20);
+-        if (sd_try_host_workspace(extra)) workspace.bytes = extra;
+-    }
+-    std::future<VideoPacket> next;
++        const int cores = sd_get_num_physical_cores();
++        // Keep one helper for regular videos. Longer H3 exports can use
++        // up to three while leaving CPU capacity for the application.
++        const bool windows = std::getenv("WILDLLAMA_H3_WINDOWS") && num_images >= 16;
++        const int limit = windows ? std::min(3, std::max(1, cores - 2)) : 1;
++        for (int count = cores >= 2 ? limit : 0; count > 0; --count) {
++            const size_t bytes = extra * count;
++            if (bytes <= (128U << 20) && sd_try_host_workspace(bytes)) {
++                workspace.bytes = bytes;
++                ahead = count;
++                break;
++            }
++        }
++    }
+     const auto encode = [&](int index) {
+         VideoPacket packet;
+         const auto& image = images[index];
+@@ -1331,15 +1343,26 @@
+             encode_sd_image_to_vp8_frame(image, quality, packet);
+         return packet;
+     };
+-    bool overlap = workspace.bytes != 0;
++    // Future destruction waits for outstanding readers before releasing
++    // the workspace, including on an early encode or mux failure.
++    std::array<std::future<VideoPacket>, 3> pending;
++    const int stride = ahead + 1;
+     for (int i = 0; i < num_images; ++i) {
+         VideoPacket frame;
+-        if (next.valid()) {
+-            try { frame = next.get(); } catch (const std::exception&) { overlap = false; }
+-        } else if (overlap && i + 1 < num_images) {
+-            try { next = std::async(std::launch::async, encode, i + 1); }
+-            catch (const std::system_error&) { overlap = false; }
+-            catch (const std::bad_alloc&) { overlap = false; }
++        const int slot = i % stride;
++        if (slot == 0) {
++            for (int offset = 1; offset <= ahead && offset < num_images - i; ++offset) {
++                try {
++                    pending[offset - 1] = std::async(std::launch::async, encode, i + offset);
++                } catch (const std::exception&) {
++                    // Drain previously submitted slots in order. Missing
++                    // slots in this group and later groups run inline.
++                    ahead = 0;
++                }
++            }
++        } else if (pending[slot - 1].valid()) {
++            try { frame = pending[slot - 1].get(); }
++            catch (const std::exception&) { ahead = 0; }
+         }
+         if (!frame.payload) frame = encode(i);
+         if (!frame.payload) {

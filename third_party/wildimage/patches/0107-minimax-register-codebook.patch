@@ -1,0 +1,144 @@
+diff --git a/src/core/cuda/w4_mma.h b/src/core/cuda/w4_mma.h
+--- a/src/core/cuda/w4_mma.h
++++ b/src/core/cuda/w4_mma.h
+@@ -16,7 +16,7 @@
+         return v & 128 ? -result : result;
+     }
+ 
+-    template <int M, int N, int K, bool striped = false>
++    template <int M, int N, int K, bool striped = false, bool full_columns = false>
+     static __global__ void __launch_bounds__(256, (N == 128 ? 2 : 3)) w4a8(
+         const uint8_t* __restrict__ w,
+         const int8_t* __restrict__ x,
+@@ -34,11 +34,13 @@
+         if (striped && row_base >= rows)
+             return;
+         const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
++        // The aligned SM120 path unpacks the codebook directly in registers.
++        // Only N and K are full tiles. Rows still require predication.
++        static_assert(!full_columns || (M == 128 && N == 128 && K == 128));
+         __shared__ int cb[16];
+         __shared__ float cbscale;
+-        if constexpr (N == 128 && !striped) {
+-            // Smaller weight matrices use the first half warp for the
+-            // codebook instead of a serial reduction in a single lane.
++        if constexpr (N == 128 && (!striped || full_columns)) {
++            // Reduce the codebook peak across the first half warp.
+             if (tid < 16) {
+                 const float v = codebook[tid];
+                 float peak = fabsf(v);
+@@ -71,20 +73,37 @@
+ #endif
+         constexpr int stride = K / 4 + 4;
+         __shared__ __align__(16) uint32_t a[M][stride], b[N][stride];
+-        __shared__ uint32_t lut[256];
++        __shared__ uint32_t lut[full_columns ? 8 : 256];
+         // Small tiles and earlier devices share one E4M3 lookup table per block.
+         __shared__ float relative_scale[tiled ? 1 : 256];
+         if constexpr (!tiled) relative_scale[tid] = fp8_e4m3(uint8_t(tid));
+         __shared__ __align__(8) float scales[K / 16][N];
+-        lut[tid] = (cb[tid & 15] & 255) | ((cb[tid >> 4] & 255) << 8);
++        if constexpr (full_columns) {
++            if (tid < 8) lut[tid] = (cb[2 * tid] & 255) | ((cb[2 * tid + 1] & 255) << 8);
++        } else {
++            lut[tid] = (cb[tid & 15] & 255) | ((cb[tid >> 4] & 255) << 8);
++        }
+         __syncthreads();
+         constexpr int warp_cols = N / 32;
+         constexpr int row_tiles = M / (16 * (8 / warp_cols));
+         const int wr = (warp / warp_cols) * 16 * row_tiles, wc = (warp % warp_cols) * 32;
+         // The channel factor is invariant across the K loop. Keep it
+         // live for striped wide tiles instead of fetching it per group.
+-        constexpr bool keep_channel = N == 128 && striped;
++        constexpr bool keep_channel = N == 128 && (striped || full_columns);
+         const float ch_scale = keep_channel && col_base + tid % N < n ? channel[col_base + tid % N] : 0.f;
++        uint32_t book[4] = {};
++        if constexpr (full_columns) {
++#pragma unroll
++            for (int j = 0; j < 4; ++j)
++                book[j] = lut[2 * j] | (lut[2 * j + 1] << 16);
++        }
++        // The low three bits of each nibble select a byte from both
++        // halves. Bit three then selects the correct half for that lane.
++        auto unpack = [&](uint32_t s) {
++            const uint32_t lo = __byte_perm(book[0], book[1], s);
++            const uint32_t hi = __byte_perm(book[2], book[3], s);
++            return __byte_perm(lo, hi, 0x3210u | ((s >> 1) & 0x4444u));
++        };
+         float acc[row_tiles][4][4] = {};
+         for (int base = 0; base < k; base += K) {
+ #if __CUDA_ARCH__ >= 1200
+@@ -99,7 +118,7 @@
+ #endif
+             for (int i = tid; i < M * K / 16; i += 256) {
+                 const int r = i / (K / 16), t = (i % (K / 16)) * 16;
+-                const bool valid = row_base + r < rows && base + t < k;
++                const bool valid = row_base + r < rows && (full_columns || base + t < k);
+                 const int8_t* p = valid ? x + int64_t(row_base + r) * k + base + t : x;
+                 if constexpr (tiled) {
+                     // B unpacking overlaps this copy. Zero-fill partial tiles without
+@@ -119,16 +138,20 @@
+ #pragma unroll
+                 for (int i = tid; i < N * K / 32; i += 256) {
+                     const int c = i / (K / 32), t = (i % (K / 32)) * 16;
+-                    const bool valid = col_base + c < n && base + 2 * t < k;
++                    const bool valid = full_columns || (col_base + c < n && base + 2 * t < k);
+                     const uint4 packed = valid ? *reinterpret_cast<const uint4*>(w + int64_t(col_base + c) * (k / 2) + base / 2 + t)
+                                                : make_uint4(0, 0, 0, 0);
+                     const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+ #pragma unroll
+                     for (int j = 0; j < 4; ++j) {
+                         const uint32_t value = words[j];
+-                        *reinterpret_cast<uint2*>(&b[c][t / 2 + j * 2]) = make_uint2(
+-                            lut[value & 255] | (lut[(value >> 8) & 255] << 16),
+-                            lut[(value >> 16) & 255] | (lut[value >> 24] << 16));
++                        auto* dst_pair = reinterpret_cast<uint2*>(&b[c][t / 2 + j * 2]);
++                        if constexpr (full_columns) {
++                            *dst_pair = make_uint2(unpack(value), unpack(value >> 16));
++                        } else {
++                            *dst_pair = make_uint2(lut[value & 255] | (lut[(value >> 8) & 255] << 16),
++                                                   lut[(value >> 16) & 255] | (lut[value >> 24] << 16));
++                        }
+                     }
+                 }
+             } else {
+@@ -147,7 +170,7 @@
+             for (int i = tid; i < N * groups / 4; i += 256) {
+                 const int c = i % N, g = (i / N) * 4;
+                 const int col = col_base + c;
+-                const bool valid = col < n && base + g * 16 < k;
++                const bool valid = full_columns || (col < n && base + g * 16 < k);
+                 const uint32_t bits = valid ? *reinterpret_cast<const uint32_t*>(relative + int64_t(col) * (k / 16) + base / 16 + g) : 0;
+                 const float ch = keep_channel ? ch_scale : (valid ? channel[col] : 0.f);
+ #if CUDART_VERSION >= 12000
+@@ -260,7 +283,7 @@
+ #endif
+     }
+ 
+-    template <int N, typename... Buffers>
++    template <int N, bool full_columns = false, typename... Buffers>
+     static inline void launch_tiles(cudaStream_t stream, int rows, int n, int k, Buffers... buffers) {
+         const unsigned cols = 1 + (n - 1) / N;
+         const unsigned tiles = (rows + 127) / 128;
+@@ -271,9 +294,9 @@
+             const unsigned limit = k <= 8192 ? 16 : 8;
+             const unsigned span = tiles < limit ? tiles : limit;
+             const dim3 grid(span, cols, (tiles + span - 1) / span);
+-            w4a8<128, N, 128, true><<<grid, 256, 0, stream>>>(buffers..., rows, n, k);
++            w4a8<128, N, 128, true, full_columns><<<grid, 256, 0, stream>>>(buffers..., rows, n, k);
+         } else {
+-            w4a8<128, N, 128><<<dim3(cols, tiles), 256, 0, stream>>>(buffers..., rows, n, k);
++            w4a8<128, N, 128, false, full_columns><<<dim3(cols, tiles), 256, 0, stream>>>(buffers..., rows, n, k);
+         }
+     }
+ 
+@@ -286,7 +309,8 @@
+     template <typename... Buffers>
+     static inline void launch_w4a8(cudaStream_t stream, int rows, int n, int k, bool wide, Buffers... buffers) {
+         if (use_wide(wide, rows, n, k)) {
+-            launch_tiles<128>(stream, rows, n, k, buffers...);
++            // use_wide checks both projection dimensions for 128-element alignment.
++            launch_tiles<128, true>(stream, rows, n, k, buffers...);
+         } else if (rows <= 64) {
+             // Audio and short prompts often fill at most half a video tile.
+             w4a8<64, 64, 128><<<dim3((n + 63) / 64, 1), 256, 0, stream>>>(buffers..., rows, n, k);
