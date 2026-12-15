@@ -76,18 +76,75 @@ static void check_motion_history() {
             }
             assert(in.data()[24*layout.part] == -1.f);
         }
+        if (w) {
+            // Denoised history is discarded. Preserve exactly the visual
+            // conditioning amount while audio continues to change each step.
+            const float amount = std::min(sigma, 1.f-visual_t);
+            const float expected = (1.f-amount)*w - amount;
+            for (int c=0; c<24; ++c)
+                for (int i=0; i<span.left*4; ++i)
+                    assert(std::abs(in.data()[layout.part*c+i] - expected) < 1e-5f);
+            assert(std::abs(in.data()[24*layout.part] - ((1.f-sigma)*w-sigma)) < 1e-5f);
+        }
         Tensor out(in.shape());
         std::fill_n(out.data(), out.numel(), float(w+1));
         return Result{std::move(out)};
     };
     const auto result = sample(p, model, noise, {1.f, 0.5f, 0.f}, p.full_a, visual_t);
     assert(calls == 4 && !result.empty());
+    calls = 0;
+    auto slow = sample(p, model, noise, {1.f, 0.7f, 0.0004f, 0.f}, p.full_a, visual_t);
+    assert(calls == 4 && !slow.empty());
     for (int w=0; w<4; ++w) {
         layout.ranges(p.windows[w], [&](int64_t to, int64_t, int n, int common, int64_t axis) {
             for (int64_t i=common*axis; i<n*axis; ++i)
                 assert(result.data()[to+i] == float(w+1));
         });
     }
+}
+
+static void check_packed_noise() {
+    Plan p;
+    assert(p.setup("480,141,22,1",481));
+    Tensor init = timeline(p), noise = timeline(p);
+    for (int i=0; i<init.numel(); ++i) {
+        init.data()[i] = float(i % 89 - 51) / 79.f;
+        noise.data()[i] = float(i % 53 - 31) / 47.f;
+    }
+    const auto count = 24*4*p.full_t;
+    for (float sigma : {1.f, 0.91f, 0.5f, 0.01f}) {
+        for (float scale : {1.f, 4.f, 1.47f}) {
+            auto ref = init;
+            for (auto i=count; i<init.numel(); ++i) ref.data()[i] *= scale;
+            auto expected = ref*(1.f-sigma) + noise*sigma;
+            auto copy = noise;
+            auto* data = copy.data();
+            auto actual = initialize(init, std::move(copy), sigma, scale);
+            assert(actual.data()==data && !std::memcmp(data,expected.data(),actual.numel()*sizeof(float)));
+            finish_audio(actual, 1.f/scale);
+            for (auto i=count; i<init.numel(); ++i) expected.data()[i] *= 1.f/scale;
+            assert(actual.data()==data && !std::memcmp(data,expected.data(),actual.numel()*sizeof(float)));
+        }
+    }
+}
+
+static void check_prompt_selection() {
+    Plan p;
+    assert(p.setup("480,141,22,1",481));
+    p.story = {"open", "walk", "return"};
+    p.prompt_by_window = {0, 1, 2, 1};
+    p.select_remaining(2);
+    assert(p.story.size()==2 && p.story[0]=="return" && p.story[1]=="walk");
+    p.index = 3;
+    assert(p.chapter()==1);
+    assert(p.setup("480,141,22,1",481) && p.prepared_from==0 && p.prompt_by_window.empty());
+    p.story = {"first", "second"};
+    p.select_remaining(2);
+    assert(p.story.size()==1 && p.story[0]=="second");
+    assert(p.setup("480,141,22,0",481));
+    p.story = {"first", "second"};
+    p.select_remaining(2);
+    assert(p.story.size()==2 && p.prompt_by_window.empty());
 }
 
 static void check_fades(const char* spec, int aligned) {
@@ -169,7 +226,14 @@ static void check_restore(int motion) {
             assert(*reinterpret_cast<uint32_t*>(view)==uint32_t(saved+3));
         }
         calls=0; stop=-1;
+        const int committed = int(*reinterpret_cast<uint32_t*>(view));
+        p.prepared_from = committed;
+        calls = 0;
         auto actual=sample(p,model,x,sigmas,p.full_a,visual_t);
+        assert(calls == (units-committed)*per);
+        p.prepared_from = committed + 1;
+        assert(sample(p,model,x,sigmas,p.full_a,visual_t).empty() == (committed+1 != units));
+        p.prepared_from = 0;
         assert(actual.numel()==expected.numel());
         assert(!std::memcmp(actual.data(),expected.data(),bytes));
     }
@@ -180,6 +244,8 @@ static void check_restore(int motion) {
 #endif
 
 int main() {
+    check_packed_noise();
+    check_prompt_selection();
     check_motion_history();
     check_window_prompts();
     check_fades("72,39,22,0",73);

@@ -52,8 +52,10 @@ namespace wildimage_h3_epilogue {
 
     // The prefix is already gated. The last modality owns the remainder
     // of stripe zero and all following stripes, in sequence order.
-    inline bool tail_shape(ggml_tensor* const* in, int n, const void*, ggml_ext_tensor_desc* out) {
-        if (n < 5 || n > 7) return false;
+    template<int Parts>
+    inline bool video_tail_shape(ggml_tensor* const* in, int n, const void*, ggml_ext_tensor_desc* out) {
+        static_assert(Parts == 3 || Parts == 5, "one or two video spans");
+        if (n < Parts+2 || n > Parts+4) return false;
         const int64_t width = in[0]->ne[0];
         if (width <= 0 || width > INT32_MAX) return false;
         for (int i = 0; i < n; ++i) {
@@ -62,11 +64,14 @@ namespace wildimage_h3_epilogue {
                 return false;
         }
         const int64_t prefix = in[0]->ne[1];
-        const int64_t rows = prefix + in[1]->ne[1];
-        if (rows > INT32_MAX || rows > INT64_MAX / width / 4 ||
-            in[2]->ne[1] != 1 || prefix >= in[3]->ne[1]) return false;
+        int64_t rows = prefix;
+        for (int i = 1; i < Parts; i += 2) {
+            if (in[i+1]->ne[1] != 1) return false;
+            rows += in[i]->ne[1];
+        }
+        if (rows > INT32_MAX || rows > INT64_MAX / width / 4 || prefix >= in[Parts]->ne[1]) return false;
         int64_t total = 0;
-        for (int i = 3; i < n; ++i) total += in[i]->ne[1];
+        for (int i = Parts; i < n; ++i) total += in[i]->ne[1];
         if (total != rows) return false;
         *out = {GGML_TYPE_F32, {width, rows, 1, 1}};
         return true;
@@ -74,7 +79,7 @@ namespace wildimage_h3_epilogue {
 
     inline ggml_ext_op_t tail_op() {
         static const auto op = [] {
-            const ggml_ext_op_desc d{GGML_EXT_ABI_VERSION, "wildimage.h3_video_tail.v1", 0, tail_shape};
+            const ggml_ext_op_desc d{GGML_EXT_ABI_VERSION, "wildimage.h3_video_tail.v1", 0, video_tail_shape<3>};
             return ggml_ext_register_op(&d);
         }();
         return op;
@@ -86,6 +91,26 @@ namespace wildimage_h3_epilogue {
         ggml_tensor* in[7] = {prefix, base, gain};
         std::copy(parts.begin(), parts.end(), in + 3);
         auto* node = ggml_ext_op_create(ctx, tail_op(), in, int(parts.size()) + 3, nullptr);
+        return node && ggml_backend_supports_op(backend, node) ? node : nullptr;
+    }
+
+    // Prefix + history/gain + new video/gain + up to four FFN stripes.
+    // A distinct op keeps the single-span layout unambiguous on every backend.
+    inline ggml_ext_op_t motion_tail_op() {
+        static const auto op = [] {
+            const ggml_ext_op_desc d{GGML_EXT_ABI_VERSION, "wildimage.h3_motion_tail.v1", 0, video_tail_shape<5>};
+            return ggml_ext_register_op(&d);
+        }();
+        return op;
+    }
+
+    inline ggml_tensor* motion_tail(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* prefix,
+                                    ggml_tensor* history, ggml_tensor* history_gain, ggml_tensor* base,
+                                    ggml_tensor* gain, const std::vector<ggml_tensor*>& parts) {
+        if (!prefix || parts.size() < 2 || parts.size() > 4 || parts.size() + 5 > GGML_MAX_SRC) return nullptr;
+        ggml_tensor* in[9] = {prefix, history, history_gain, base, gain};
+        std::copy(parts.begin(), parts.end(), in + 5);
+        auto* node = ggml_ext_op_create(ctx, motion_tail_op(), in, int(parts.size()) + 5, nullptr);
         return node && ggml_backend_supports_op(backend, node) ? node : nullptr;
     }
 

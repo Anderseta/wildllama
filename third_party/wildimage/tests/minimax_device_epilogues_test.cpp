@@ -265,6 +265,57 @@ static void striped_tail(ggml_backend_t backend, int count, int prefix_rows) {
     ggml_free(ctx);
 }
 
+// Feed two different modulation rows to a motion window. Exercise a
+// boundary inside a stripe, exactly on the edge and in the last stripe.
+static void motion_stripes(ggml_backend_t backend, int count, int split) {
+    auto ctx = ggml_init({8 << 20, nullptr, true});
+    constexpr int width = 2048, stripe = 1024, prefix_rows = 224;
+    const int total = stripe * count - 17;
+    auto matrix = [&](int rows) { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows); };
+    auto* prefix = matrix(prefix_rows);
+    auto* history = matrix(split - prefix_rows);
+    auto* fresh = matrix(total - split);
+    auto* bank = matrix(3);
+    auto* left = ggml_view_1d(ctx, bank, width, width * sizeof(float));
+    auto* right = ggml_view_1d(ctx, bank, width, 2 * width * sizeof(float));
+    std::vector<ggml_tensor*> parts;
+    for (int i = 0; i < count; ++i) parts.push_back(matrix(i+1 == count ? stripe-17 : stripe));
+    auto buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buf);
+    auto data = parts;
+    data.insert(data.end(), {prefix, history, fresh, bank});
+    unsigned seed = 89;
+    for (auto* t : data) {
+        std::vector<float> values(ggml_nelements(t));
+        for (auto& v : values) {
+            seed = (seed * 317 + 41) % 65521;
+            v = float(seed) / 11113.f - 2.f;
+        }
+        ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+    }
+    auto* joined = ggml_concat(ctx, parts[0], parts[1], 1);
+    if (count == 3) joined = ggml_concat(ctx, joined, parts[2], 1);
+    if (count == 4) joined = ggml_concat(ctx, joined, ggml_concat(ctx, parts[2], parts[3], 1), 1);
+    auto compose = [&](ggml_tensor* x, ggml_tensor* gain, int start) {
+        auto* part = ggml_view_2d(ctx, joined, width, x->ne[1], joined->nb[1], start*joined->nb[1]);
+        auto* g = gate(ctx, backend, x, part, gain);
+        return g ? g : ggml_add(ctx, x, ggml_mul(ctx, part, gain));
+    };
+    auto* old = ggml_concat(ctx, ggml_concat(ctx, prefix, compose(history, left, prefix_rows), 1),
+                            compose(fresh, right, split), 1);
+    auto* candidate = motion_tail(ctx, backend, prefix, history, left, fresh, right, parts);
+    GGML_ASSERT(candidate && ggml_ext_op_get(candidate) == motion_tail_op());
+    std::vector<uint8_t> a, b;
+    const auto before = run(backend, ctx, old, a);
+    const auto after = run(backend, ctx, candidate, b);
+    GGML_ASSERT(a == b && !a.empty());
+    std::printf("H3 motion stripes %d split %d, bit-exact, %.1f -> %.1f us\n", count, split, before, after);
+    parts.pop_back();
+    GGML_ASSERT(!motion_tail(ctx, backend, prefix, history, left, fresh, right, parts));
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
 int main(int argc, char** argv) {
     if (!ggml_backend_reg_by_name("CPU"))
         ggml_backend_register(ggml_backend_cpu_reg());
@@ -273,6 +324,10 @@ int main(int argc, char** argv) {
     auto backend = ggml_backend_cuda_init(0);
     GGML_ASSERT(backend);
     sd_ggml_register_extensions(backend);
+    motion_stripes(backend, 2, 449);
+    motion_stripes(backend, 3, 1024);
+    motion_stripes(backend, 4, 2095);
+    motion_stripes(backend, 4, 4078);
     striped_tail(backend, 2, 1);
     striped_tail(backend, 3, 2047);
     striped_tail(backend, 4, 1027);

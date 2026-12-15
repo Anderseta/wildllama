@@ -4,6 +4,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -204,4 +205,41 @@ func TestMiniMaxLongRecoveryOnAllowedCPU(t *testing.T) {
 	v.Long.Resume = false
 	require.Zero(t, v.RecoveryBytes(320, 256))
 	require.NoError(t, v.CheckFrameMemory(p, 0))
+}
+
+func TestMiniMaxLongPreparationAndDecodeETA(t *testing.T) {
+	var w wanProgress
+	w.restart(1)
+	w.h3Blocks = 10
+	w.observe("wildvideo stage text", 8)
+	for _, invalid := range []string{"0/4", "3/2", "1/501"} {
+		_, ok := w.observe("wildvideo h3 prompt "+invalid, 8)
+		require.False(t, ok)
+	}
+	p, ok := w.observe("| 22/50 [i] wildvideo h3 prompt 3/4 --- video.cpp", 8)
+	require.True(t, ok)
+	require.Contains(t, p.Message, "trecho 3/4")
+	require.Equal(t, 2, p.Current)
+	require.Equal(t, 27, p.VideoPercent)
+	w.observe("wildvideo h3 window 1/4 step 1/8 motion 1", 8)
+	_, ok = w.observe("wildvideo h3 prompt 1/4", 8)
+	require.False(t, ok)
+	w.restart(1)
+	w.h3Blocks = 10
+	p, ok = w.observe("wildvideo h3 resume decode", 8)
+	require.True(t, ok)
+	require.Contains(t, p.Message, "retomando")
+	w.observe("generating latent video completed", 8)
+	w.observe("decoding audio latent completed", 8)
+	w.observe("wildvideo h3 block 1/10", 8)
+	w.observe("wildvideo h3 block 2/10", 8)
+	require.False(t, w.decodeSince.IsZero())
+	w.decodeSince = time.Now().Add(-6 * time.Second)
+	p, ok = w.observe("wildvideo h3 block 4/10", 8)
+	require.True(t, ok)
+	require.InDelta(t, 21, p.VideoETASeconds, 2)
+	p, ok = w.observe("wildvideo h3 block 1/10", 8)
+	require.True(t, ok)
+	require.Zero(t, p.VideoETASeconds)
+	require.True(t, w.decodeSince.IsZero())
 }

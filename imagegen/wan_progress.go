@@ -21,7 +21,7 @@ type wanProgress struct {
 	stage                                                  string
 	attempt, high, evaluations, evaluation, stepsDone      int
 	tile, tiles, chunk, chunks, segment, segments          int
-	samplingSince                                          time.Time
+	samplingSince, decodeSince                             time.Time
 	hostWeights                                            bool
 }
 
@@ -73,6 +73,18 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		}
 	}
 	switch {
+	case strings.HasPrefix(line, "wildvideo h3 prompt "):
+		if n < 1 || total > 500 || w.stage != "text" {
+			return Progress{}, false
+		}
+		// Native events count unique prompt encodings, not timeline windows.
+		w.high = max(w.high, 25+4*(n-1)/total)
+		return Progress{Phase: "encoding", Message: fmt.Sprintf("Preparando roteiro · trecho %d/%d", n, total),
+			Current: n - 1, Total: total, VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
+	case strings.HasPrefix(line, "wildvideo h3 resume decode"):
+		w.stage = "resume"
+		return Progress{Phase: "preparing", Message: "Geração já concluída · retomando a decodificação do vídeo",
+			VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
 	case strings.Contains(line, "wildvideo h3 window "):
 		var i, count, j, size, method int
 		k, _ := fmt.Sscanf(line[strings.Index(line, "wildvideo h3 window "):], "wildvideo h3 window %d/%d step %d/%d motion %d", &i, &count, &j, &size, &method)
@@ -141,6 +153,14 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	case w.h3Blocks > 0 && total > 0 && n > 0 && strings.Contains(line, "wildvideo h3 block ") && (w.stage == "decode" || w.stage == "audio"):
 		// Spatial tiling can restart when a block needs smaller tiles. Only
 		// the decoder knows the temporal block, including during retries.
+		// Exclude decoder startup, which includes the VAE upload. Relearn
+		// timing when the native decoder restarts with a smaller tile size.
+		if n == 1 || n <= w.h3Block || total != w.h3Blocks {
+			w.decodeSince = time.Time{}
+		}
+		if n == 2 {
+			w.decodeSince = time.Now()
+		}
 		w.h3ExplicitBlocks = true
 		w.stage, w.h3Block, w.h3Blocks = "decode", n, total
 		w.tile, w.tiles, w.chunk, w.chunks = 0, 1, 0, 0
@@ -181,6 +201,13 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		if w.stage == "decode" && w.h3Blocks > 0 {
 			fraction := (float64(max(0, w.h3Block-1)) + f/float64(w.tiles)) / float64(w.h3Blocks)
 			local = 87 + 11*fraction
+			if !w.decodeSince.IsZero() {
+				elapsed := time.Since(w.decodeSince).Seconds()
+				done := float64(w.h3Block-2) + f/float64(w.tiles)
+				if remaining := float64(w.h3Blocks-1) - done; done >= 1 && remaining > 0 && elapsed >= 2 {
+					p.VideoETASeconds = int(math.Ceil(elapsed / done * remaining))
+				}
+			}
 			p.Message += fmt.Sprintf(" · bloco temporal %d/%d", max(1, w.h3Block), w.h3Blocks)
 		}
 		p.Message += fmt.Sprintf(" · área %d/%d", min(w.tile+1, w.tiles), w.tiles)

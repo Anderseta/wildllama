@@ -1,0 +1,149 @@
+diff --git a/src/runtime/wan_step_checkpoint.hpp b/src/runtime/wan_step_checkpoint.hpp
+--- a/src/runtime/wan_step_checkpoint.hpp
++++ b/src/runtime/wan_step_checkpoint.hpp
+@@ -45,10 +45,14 @@
+             std::memcpy(memory_.data + 4, &signature_, sizeof(signature_));
+         }
+     }
++    int completed(int steps) const {
++        if (!memory_.data || steps < 1) return 0;
++        const uint32_t n = step();
++        return n <= static_cast<uint32_t>(steps) ? static_cast<int>(n) : 0;
++    }
+     int restore(sd::Tensor<float>& x, int steps) const {
+-        if (!memory_.data) return 0;
+-        const uint32_t n = step();
+-        if (n == 0 || n > static_cast<uint32_t>(steps)) return 0;
++        const uint32_t n = completed(steps);
++        if (!n || x.numel()*sizeof(float) != bytes_) return 0;
+         std::memcpy(x.data(), memory_.data + 16 + (n % 2) * bytes_, bytes_);
+         LOG_INFO("wildvideo resumed step %u/%d", n, steps);
+         return static_cast<int>(n);
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -36,6 +36,26 @@
+         if (!prompt_by_window.empty()) return prompt_by_window[index];
+         return story.empty() ? 0 : int(index * story.size() / windows.size());
+     }
++    int prepared_from = 0;
++    // Keep only distinct prompts still needed by uncommitted motion windows.
++    // Context sweeps revisit every window, so only a complete sweep series
++    // can bypass their conditioning. Keep the original time/seed layout.
++    void select_remaining(int completed) {
++        prepared_from = completed;
++        if (!motion || completed <= 0 || completed >= int(windows.size()) || story.empty()) return;
++        std::vector<int> mapping(windows.size(), -1), compact(story.size(), -1);
++        std::vector<std::string> needed;
++        for (size_t w = completed; w < windows.size(); ++w) {
++            const int id = prompt_by_window.empty() ? int(w*story.size()/windows.size()) : prompt_by_window[w];
++            if (compact[id] < 0) {
++                compact[id] = int(needed.size());
++                needed.push_back(std::move(story[id]));
++            }
++            mapping[w] = compact[id];
++        }
++        story = std::move(needed);
++        prompt_by_window = std::move(mapping);
++    }
+     // Compute running normalized weights once per time coordinate, not per
+     // pixel or solver step. Pairwise fades alone bias a three-way overlap.
+     void fades(bool audio) {
+@@ -67,6 +87,11 @@
+             overlap < 5 || overlap >= width || width % 17 != 5 || overlap % 17 != 5 ||
+             (motion != 0 && motion != 1)) return false;
+         windows.clear();
++        story.clear();
++        prompts.clear();
++        tags.clear();
++        prompt_by_window.clear();
++        index = prepared_from = 0;
+         frames = aligned;
+         full_t = 2 + 5 * ((frames - 5) / 17);
+         local_t = 2 + 5 * ((width - 5) / 17);
+@@ -214,8 +239,6 @@
+     const int units = p.motion ? count : steps;
+     const auto* name = std::getenv("WILDLLAMA_H3_STEP");
+     WanStepCheckpoint saved(name, x, sigmas, 0.f);
+-    Tensor local({sh[0],sh[1],p.local_t,channels,1});
+-    Tensor next(x.shape());
+     // The packed tail rounds the audio channels up to a video plane. A
+     // restored sweep can swap the scratch tensors in either order. Never
+     // carry random, unused padding across that swap into a checkpoint.
+@@ -227,7 +250,20 @@
+         LOG_ERROR("could not open H3 recovery memory");
+         return {};
+     }
++    if (p.prepared_from && saved.completed(units) != p.prepared_from) {
++        LOG_ERROR("H3 checkpoint changed after prompt selection");
++        return {};
++    }
++    // All denoising was committed: restore straight into the caller's full
++    // tensor and avoid a second timeline and the local sampling workspace.
++    if (saved.completed(units) == units) {
++        if (saved.restore(x, units) != units) return {};
++        return x;
++    }
++    Tensor local({sh[0],sh[1],p.local_t,channels,1});
++    Tensor next(x.shape());
+     int done = saved.restore(p.motion ? next : x, units);
++    if (done < p.prepared_from) return {};
+     int pinned_window = -1;
+     float pinned_amount = 0.f;
+     auto advance = [&](int w, int step) {
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -2072,7 +2072,22 @@
+         if (stage_h3 && !latents.reference_audio_latents.empty()) {
+             sd->model_manager->evict_inactive_components({ModelComponent::AudioVAE}, true);
+         }
+-        auto embeds_opt = prepare_video_generation_embeds(sd,
++        // The parent only reuses a mapping for the same immutable job. Inspect
++        // its validated shape and sigma signature before loading the large VLM.
++        bool decode_resume = false;
++        if (spec && plan.high_noise_sample_steps <= 0 && plan.sigmas.size() >= 2) {
++            const auto* name = std::getenv("WILDLLAMA_H3_STEP");
++            if (name && *name) {
++                WanStepCheckpoint saved(name, latents.init_latent, plan.sigmas, 0.f);
++                const int units = windows.motion ? int(windows.windows.size()) : int(plan.sigmas.size())-1;
++                const int completed = saved.completed(units);
++                windows.select_remaining(completed);
++                decode_resume = completed == units;
++                if (decode_resume) LOG_INFO("wildvideo h3 resume decode");
++            }
++        }
++        auto embeds_opt = decode_resume ? std::optional<ImageGenerationEmbeds>(std::in_place)
++                                         : prepare_video_generation_embeds(sd,
+                                                           sd_vid_gen_params,
+                                                           request,
+                                                           latents,
+@@ -2103,7 +2118,7 @@
+         int T                = static_cast<int>(latents.init_latent.shape()[2]);
+ 
+         sd::Tensor<float> x_t   = std::move(latents.init_latent);
+-        sd::Tensor<float> noise = sd::Tensor<float>::randn_like(x_t, sd->rng);
++        sd::Tensor<float> noise = decode_resume ? sd::Tensor<float>() : sd::Tensor<float>::randn_like(x_t, sd->rng);
+ 
+         if (plan.high_noise_sample_steps > 0) {
+             if (sd->get_cancel_flag() == SD_CANCEL_ALL) {
+@@ -2165,7 +2180,7 @@
+         // Amortize the extra upload session on 8+ steps with at least
+         // 4096 video tokens (H3 packs 2x2 spatial cells per token).
+         // CFG, LoRAs and hires passes keep their original graphs.
+-        if (stage_h3 && !request.use_uncond && !latent_upscale_enabled && plan.high_noise_sample_steps <= 0 &&
++        if (stage_h3 && !decode_resume && !request.use_uncond && !latent_upscale_enabled && plan.high_noise_sample_steps <= 0 &&
+             (spec || (plan.sigmas.size() >= 9 && int64_t(W) * H * T >= 4 * 4096)) &&
+             sd_vid_gen_params->lora_count == 0) {
+             auto h3 = std::dynamic_pointer_cast<MiniMaxH3::MiniMaxH3Runner>(sd->diffusion_model);
+@@ -2384,6 +2399,10 @@
+                      (sampling_end - sampling_start) * 1.0f / 1000);
+         }
+ 
++        // Window-specific text and vision tags can be large. Release them
++        // before audio or RGB output grows, even when staging is disabled.
++        windows.prompts.clear();
++        windows.tags.clear();
+         // Audio decode runs before video decode and can itself consume GiBs.
+         // The sampled latent is host-owned and no later stage uses the DiT.
+         if (stage_h3) {

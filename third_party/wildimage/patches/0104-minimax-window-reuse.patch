@@ -1,0 +1,211 @@
+diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
+--- a/src/conditioning/conditioner.hpp
++++ b/src/conditioning/conditioner.hpp
+@@ -130,6 +130,16 @@
+     return hidden_states;
+ }
+ 
++// The presentation precedes the changing text. Its marker indices, image
++// grids and four vision taps therefore remain valid for this one clip.
++// No pixel hashes, disk writes or cross-request state.
++struct MiniMaxVisionPrefix {
++    std::string markers;
++    LLM::ImageEmbeds embeds;
++    LLM::DeepStackImageEmbeds deepstack;
++    std::vector<LLM::ImageGrid> grids;
++};
++
+ struct ConditionerParams {
+     std::string text;
+     int clip_skip                                                       = -1;
+@@ -139,6 +149,7 @@
+     const std::vector<sd::Tensor<float>>* ref_images                    = nullptr;  // for qwen image edit
+     const std::vector<MiniMaxH3PresentationItem>* minimax_h3_references = nullptr;
+     RefImageParams ref_image_params;
++    MiniMaxVisionPrefix* minimax_window_prefix = nullptr;
+ };
+ 
+ struct Conditioner {
+@@ -2492,9 +2503,11 @@
+         std::pair<int, int> prompt_attn_range;
+         std::vector<std::string> extra_prompts;
+         std::vector<std::pair<int, int>> extra_prompts_attn_range;
+-        std::vector<std::pair<int, sd::Tensor<float>>> image_embeds;
+-        LLM::DeepStackImageEmbeds deepstack_image_embeds;
+-        std::vector<LLM::ImageGrid> image_grids;
++        MiniMaxVisionPrefix local_vision;
++        auto& vision = conditioner_params.minimax_window_prefix ? *conditioner_params.minimax_window_prefix : local_vision;
++        auto& image_embeds = vision.embeds;
++        auto& deepstack_image_embeds = vision.deepstack;
++        auto& image_grids = vision.grids;
+         int prompt_template_encode_start_idx = 34;
+         int min_length                       = 0;  // pad tokens
+         int max_length                       = 100000000;
+@@ -2513,7 +2526,10 @@
+             out_layers        = ph3_connector ? std::set<int>{13, 19, 25, 31, 37} : std::set<int>{50};
+             prompt_attn_range = {0, 0};
+ 
+-            if (llm->enable_vision) {
++            if (llm->enable_vision && !vision.markers.empty()) {
++                prompt = vision.markers;
++                LOG_VERBOSE("MiniMax-H3 reused window vision prefix");
++            } else if (llm->enable_vision) {
+                 const int patch_size = llm->config.vision.patch_size;
+                 const int factor     = patch_size * llm->config.vision.spatial_merge_size;
+ 
+@@ -2618,6 +2634,7 @@
+                         }
+                     }
+                 }
++                if (conditioner_params.minimax_window_prefix) vision.markers = prompt;
+             }
+             auto text = conditioner_params.text;
+             if (version == VERSION_P_H3_IMAGE && !image_embeds.empty()) {
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -1311,18 +1311,30 @@
+         LOG_INFO("wildvideo stage text");
+         sd->generation_progress.report("conditioning", "positive_prompt");
+         auto* timeline = wild_h3::active;
+-        if (timeline && !timeline->story.empty())
++        MiniMaxVisionPrefix shared_vision;
++        if (timeline && !timeline->story.empty()) {
+             condition_params.text = request.prompt + "\n" + timeline->story.front();
++            if (timeline->story.size() > 1) {
++                if (!latents.minimax_presentation_refs.empty() || !latents.ref_images.empty())
++                    condition_params.minimax_window_prefix = &shared_vision;
++                LOG_INFO("wildvideo h3 prompt 1/%d", int(timeline->story.size()));
++            }
++        }
+         embeds.cond = sd->get_learned_condition(condition_params);
+         if (timeline && !timeline->story.empty()) {
++            if (embeds.cond.empty()) return std::nullopt;
+             for (size_t i = 1; i < timeline->story.size(); ++i) {
+                 if (sd->get_cancel_flag() == SD_CANCEL_ALL) return std::nullopt;
++                LOG_INFO("wildvideo h3 prompt %d/%d", int(i+1), int(timeline->story.size()));
+                 condition_params.text = request.prompt + "\n" + timeline->story[i];
+                 auto part = sd->get_learned_condition(condition_params);
+                 if (part.empty()) return std::nullopt;
+                 timeline->prompts.push_back(std::move(part.c_crossattn));
+                 timeline->tags.push_back(std::move(part.c_token_types));
+             }
++            // Release the prompt-independent prefix before negative conditioning or diffusion.
++            condition_params.minimax_window_prefix = nullptr;
++            shared_vision = {};
+         }
+         if (embeds.cond.empty()) {
+             LOG_ERROR("failed to encode video prompt");
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -186,8 +186,9 @@
+         });
+     }
+     void pin(const Span& s, const Tensor& clean, const Tensor& noise, Tensor& local,
+-             float sigma, float visual_t) const {
++             float sigma, float visual_t, bool keep_video = false) const {
+         ranges(s, [&](int64_t from, int64_t to, int, int common, int64_t axis) {
++            if (keep_video && to < part*24) return;
+             // At sigma=1 a normal inpainting blend erases the entire previous
+             // window. Carry video at H3's visual conditioning time instead,
+             // with the matching modulation row in the transformer. Preserve
+@@ -227,6 +228,8 @@
+         return {};
+     }
+     int done = saved.restore(p.motion ? next : x, units);
++    int pinned_window = -1;
++    float pinned_amount = 0.f;
+     auto advance = [&](int w, int step) {
+         p.index = w;
+         LOG_INFO("wildvideo h3 window %d/%d step %d/%d motion %d", w+1, count, step+1, steps, p.motion);
+@@ -235,14 +238,30 @@
+         if (p.video_prefix()) {
+             if (step == 0) LOG_INFO("wildvideo h3 motion history %d latent frames at visual conditioning time",
+                                     p.video_prefix());
+-            layout.pin(p.windows[w], next, x, local, sigma, visual_t);
++            // Keep already committed video rows untouched while their
++            // conditioning time stays constant. Audio has its own schedule.
++            const float amount = std::min(sigma, 1.f-visual_t);
++            layout.pin(p.windows[w], next, x, local, sigma, visual_t,
++                       pinned_window == w && pinned_amount == amount);
++            pinned_window = w;
++            pinned_amount = amount;
+         }
+         auto result = model(local, sigma, step+1);
+         if (result.pred.empty() || result.pred.numel() != local.numel()) return false;
+         const auto* pred = result.pred.data();
+         auto* a = local.data();
+         const float delta = sigmas[step+1] - sigma;
+-        for (int64_t i = 0; i < local.numel(); ++i) a[i] += ((a[i]-pred[i])/sigma)*delta;
++        auto update = [&](int64_t start, int64_t end) {
++            for (int64_t i = start; i < end; ++i) a[i] += ((a[i]-pred[i])/sigma)*delta;
++        };
++        if (p.video_prefix()) {
++            // scatter never publishes history, and the model only reads it.
++            layout.ranges(p.windows[w], [&](int64_t, int64_t to, int n, int common, int64_t axis) {
++                update(to + common*axis, to + n*axis);
++            });
++        } else {
++            update(0, layout.part*24 + int64_t(p.local_a)*64);
++        }
+         return true;
+     };
+     for (int u = done; u < units; ++u) {
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -698,7 +698,8 @@
+                              const std::vector<TokenModulationSpan>& segments,
+                              ggml_tensor* pe,
+                              size_t first_output,
+-                             bool target_queries) {
++                             bool target_queries,
++                             bool split_video) {
+             auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
+             auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
+             auto attn  = std::dynamic_pointer_cast<Attention>(blocks["attn"]);
+@@ -791,19 +792,26 @@
+                 // tree of full-size concatenations or a second full output copy.
+                 ggml_tensor* branches = nullptr;
+ #ifndef SD_USE_UPSTREAM_GGML
+-                const auto prefix = segments.back().start - start;
++                // A continuation has two independent video gates. Only the
++                // text, references and audio have to fit in the first stripe.
++                const bool paired = split_video && residuals.size() > 2;
++                const size_t tail_start = segments.size() - (paired ? 2 : 1);
++                const auto prefix = segments[tail_start].start - start;
+                 if (chunks.size() > 1 && chunks.size() <= 4 && prefix < chunks.front()->ne[1] &&
+-                    ggml_nelements(residuals.back()) >= wildimage_h3_epilogue::min_gate_values)
++                    (joined->ne[1] - prefix) * joined->ne[0] >= wildimage_h3_epilogue::min_gate_values)
+                     branches = chunks.front();
+ #endif
+                 const bool direct = branches != nullptr;
+                 if (!direct) branches = ggml_ext_vec_concat(ctx, chunks, 1);
+                 for (size_t i = first_output; i < segments.size(); ++i) {
+ #ifndef SD_USE_UPSTREAM_GGML
+-                    if (direct && i + 1 == segments.size()) {
+-                        if (auto* result = wildimage_h3_epilogue::tail(ctx->ggml_ctx, ctx->backend, output,
+-                                                                      residuals.back(), rows[i][5], chunks))
+-                            return result;
++                    if (direct && i == tail_start) {
++                        auto* result = paired
++                            ? wildimage_h3_epilogue::motion_tail(ctx->ggml_ctx, ctx->backend, output,
++                                  residuals[i-first_output], rows[i][5], residuals.back(), rows.back()[5], chunks)
++                            : wildimage_h3_epilogue::tail(ctx->ggml_ctx, ctx->backend, output,
++                                  residuals.back(), rows[i][5], chunks);
++                        if (result) return result;
+                         branches = ggml_ext_vec_concat(ctx, chunks, 1);
+                     }
+ #endif
+@@ -1151,7 +1159,9 @@
+                 // Keep the original audiovisual Q/K/V shapes for both attention backends.
+                 const bool trim_queries = config.audio_latent_channels == 0 && first_output > 0 &&
+                                           target_only_queries && !ctx->sage_attn_enabled;
+-                h = block->forward(ctx, h, t_emb, segments, pe, first_output, trim_queries);
++                const bool split_video = segments.size() >= 3 &&
++                                         segments[segments.size()-2].start == video_segment.start;
++                h = block->forward(ctx, h, t_emb, segments, pe, first_output, trim_queries, split_video);
+                 sd::ggml_graph_cut::mark_graph_cut(h,
+                                                    "minimax_h3.blocks." + std::to_string(i),
+                                                    "hidden_states");

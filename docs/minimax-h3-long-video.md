@@ -51,6 +51,10 @@ duration longer than a window, up to 300 seconds, subject to memory limits.
   stay in that window. The total UTF-8 text limit is 256 KiB. Use the
   `window_count` from the memory endpoint. Repeated instructions share one
   encoded prompt. The main prompt applies to every window.
+  With different instructions, H3 also reuses the fixed vision markers,
+  image grids and visual features within the current request. Each prompt
+  still goes through the language model and sees the original reference.
+  These features are released before diffusion. No disk cache is created.
 - Wildgoose enables scripting by default for long videos. Turn it off to
   omit the array and use the main prompt alone. The draft keeps its text
   locally, including fields hidden when shortening the clip.
@@ -63,6 +67,15 @@ memory. Longer clips still need more host RAM for output, and audio decode
 memory grows with duration. The overlap does not give the model global
 attention. Identity, motion and sound may drift.
 
+The sequential solver leaves the committed overlap out of the Euler
+updates. It refreshes visual history only when its noise level changes.
+All queries, keys and values still participate in attention. Compatible
+CUDA W4A8 blocks can write both video spans straight from the feed-forward
+stripes with their respective modulation rows. Other layouts use the
+existing graph. Packed H3 input and output reuse the noise and result
+buffers. The application reports distinct prompt preparation counts
+and estimates decode time after the initial decoder upload.
+
 Optional recovery alternates two shared-memory slots after each complete step
 or motion window. One state must fit in 128 MiB. Interrupted jobs can persist
 one committed state on orderly server shutdown. Private voice input cannot be
@@ -71,4 +84,10 @@ Motion recovery writes only the newly completed ranges for each slot,
 except for the first save after restoring a previous job. The RAM figure
 in the editor covers decoded RGB frames, temporal buffers and recovery
 slots. Leave additional space for the model, audio and decoder workspace.
+The runner checks the checkpoint before encoding the storyboard. Motion
+recovery encodes only prompts still in use, including any earlier prompt
+that occurs again. A partial context checkpoint requires every prompt.
+When diffusion is complete, both modes skip text conditioning and restore
+the finished latent for decoding. The runner checks that the committed
+unit still matches the prepared prompt set before resuming.
 The gallery keeps the timeline and optional storyboard with the output.

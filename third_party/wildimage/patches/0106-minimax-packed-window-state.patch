@@ -1,0 +1,78 @@
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -225,6 +225,26 @@
+     }
+ };
+ 
++// H3 packs the audio planes after all 24 video planes. The long-video
++// sampler owns the noise tensor, so it can become the initial state without
++// allocating scaled video, scaled audio or an extra full-clip sum.
++inline Tensor initialize(const Tensor& input, Tensor noise, float sigma, float audio_scale) {
++    const int64_t video = input.shape()[0] * input.shape()[1] * input.shape()[2] * 24;
++    const float weight = 1.f - sigma;
++    const auto* latent = input.data();
++    auto* dst = noise.data();
++    for (int64_t i = 0; i < video; ++i)
++        dst[i] = latent[i]*weight + dst[i]*sigma;
++    for (int64_t i = video; i < noise.numel(); ++i)
++        dst[i] = (latent[i]*audio_scale)*weight + dst[i]*sigma;
++    return noise;
++}
++
++inline void finish_audio(Tensor& output, float audio_scale) {
++    const int64_t video = output.shape()[0] * output.shape()[1] * output.shape()[2] * 24;
++    for (int64_t i = video; i < output.numel(); ++i) output.data()[i] *= audio_scale;
++}
++
+ template<class F>
+ Tensor sample(Plan& p, F& model, Tensor x, const std::vector<float>& sigmas,
+               int audio_length, float visual_t) {
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2453,13 +2453,21 @@
+                                                                                                                                                : "");
+     SamplePreviewContext preview = prepare_sample_preview_context();
+ 
+-    sd::Tensor<float> processed_init_latent       = denoiser->process_latent_in(init_latent);
++    auto* h3 = wild_h3::active && version == VERSION_MINIMAX_H3
++                   ? dynamic_cast<H3AVFlowDenoiser*>(denoiser.get()) : nullptr;
++    const bool packed_h3 = h3 && h3->video_channels == 24 && denoise_mask.empty() &&
++                           init_latent.dim() == 5 && init_latent.shape()[3] > 24 && init_latent.shape()[4] == 1 &&
++                           !noise.empty() && noise.shape() == init_latent.shape();
++    sd::Tensor<float> processed_init_latent = packed_h3 ? sd::Tensor<float>() : denoiser->process_latent_in(init_latent);
+     const sd::Tensor<float>& sampling_init_latent = processed_init_latent.empty()
+                                                         ? init_latent
+                                                         : processed_init_latent;
+-    sd::Tensor<float> x_t                         = !noise.empty()
+-                                                        ? denoiser->noise_scaling(sigmas[0], noise, sampling_init_latent)
+-                                                        : sampling_init_latent;
++    sd::Tensor<float> x_t;
++    if (packed_h3) {
++        x_t = wild_h3::initialize(init_latent, std::move(noise), sigmas[0], h3->shift / h3->audio_shift);
++    } else {
++        x_t = !noise.empty() ? denoiser->noise_scaling(sigmas[0], noise, sampling_init_latent) : sampling_init_latent;
++    }
+     sd::Tensor<float> denoised;
+ 
+ #ifdef SD_USE_UPSTREAM_GGML
+@@ -2970,10 +2978,14 @@
+ 
+     auto x0 = std::move(x0_opt);
+     sd_sample::log_sample_cache_summary(cache_runtime, steps);
+-    if (inverse_noise_scaling) {
+-        x0 = denoiser->inverse_noise_scaling(sigmas[sigmas.size() - 1], x0);
+-    }
+-    x0 = denoiser->process_latent_out(std::move(x0));
++    if (packed_h3 && (!inverse_noise_scaling || terminal_sigma_is_zero)) {
++        // At terminal sigma zero the inverse scale is exactly one.
++        wild_h3::finish_audio(x0, h3->audio_shift / h3->shift);
++    } else {
++        if (inverse_noise_scaling)
++            x0 = denoiser->inverse_noise_scaling(sigmas.back(), x0);
++        x0 = denoiser->process_latent_out(std::move(x0));
++    }
+ 
+     if (control_net) {
+         control_net->free_control_ctx();
