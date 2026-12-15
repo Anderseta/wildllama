@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -36,6 +38,121 @@ func (j *imageJob) resumableStep() int {
 	return max(j.diskStep, j.checkpoint.Step())
 }
 
+func (j *imageJob) canResumeVideo() bool {
+	return j.resumableStep() > 0 || (j.Status == "paused" && !j.executing && !j.HistoryCleared && j.VideoFile == nil && j.videoCheckpointPath() != "")
+}
+
+func (j *imageJob) finishVideoInterruption(shutdown bool) {
+	j.Status, j.Phase = "cancelled", "cancelled"
+	if (j.pauseRequested || shutdown) && j.VideoFile == nil && j.videoCheckpointPath() != "" {
+		// Before the first commit there is still a valid original request,
+		// including its resolved seed. Never invent a completed step.
+		j.Status, j.Phase = "paused", "paused"
+		j.Error = ""
+	}
+}
+
+func (s *Server) videoPauseHandler(c *gin.Context) {
+	v := s.imageService()
+	v.mu.Lock()
+	for _, job := range v.jobs {
+		if job.ID != c.Param("id") || job.Kind != "video" || job.HistoryCleared {
+			continue
+		}
+		if (job.Status == "running" || job.Status == "queued") && job.cancel != nil && job.VideoFile == nil && job.videoCheckpointPath() != "" && !job.pauseRequested && job.ctx.Err() == nil {
+			job.pauseRequested = true
+			job.cancel()
+			if job.Status == "queued" {
+				now := time.Now().UTC()
+				job.FinishedAt = &now
+				job.finishVideoInterruption(false)
+				v.compactImageQueueLocked()
+				v.persistImageJobStateLocked(job)
+			}
+		} else if !job.pauseRequested && job.Status != "paused" {
+			v.mu.Unlock()
+			c.JSON(409, gin.H{"error": "Este vídeo não está em geração com retomada habilitada."})
+			return
+		}
+		result := cloneImageJobLocked(job)
+		v.mu.Unlock()
+		c.JSON(202, gin.H{"job": result})
+		return
+	}
+	v.mu.Unlock()
+	c.JSON(404, gin.H{"error": "Vídeo não encontrado."})
+}
+
+// A draft is mutable. Bind each resumable video to its own validated sample,
+// never to whichever audio is currently selected in the desktop editor.
+func videoVoiceDigest(wav []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(wav))
+}
+
+func (j *imageJob) resumeVoice() ([]byte, error) {
+	if j.VoiceDigest == "" {
+		return nil, nil
+	}
+	sample := j.voiceReference
+	if sample == nil {
+		path := j.videoCheckpointPath()
+		if path == "" {
+			return nil, errors.New("local de retomada indisponível")
+		}
+		f, err := os.Open(path + ".voice")
+		if err != nil {
+			return nil, errors.New("amostra de voz original indisponível")
+		}
+		defer f.Close()
+		// Ten seconds of mono PCM16 at 32 kHz, WAV header and one extra byte.
+		sample, err = io.ReadAll(io.LimitReader(f, 640045))
+		if err != nil || len(sample) > 640044 {
+			return nil, errors.New("falha ao ler a amostra de voz original")
+		}
+	}
+	if videoVoiceDigest(sample) != j.VoiceDigest {
+		return nil, errors.New("a amostra de voz salva não corresponde a este vídeo")
+	}
+	return sample, nil
+}
+
+func (j *imageJob) saveResumeVoice() error {
+	if j.VoiceDigest == "" || j.voiceReference == nil {
+		return nil
+	}
+	path := j.videoCheckpointPath()
+	if path == "" || videoVoiceDigest(j.voiceReference) != j.VoiceDigest {
+		return errors.New("amostra de voz de retomada inconsistente")
+	}
+	stored := *j
+	stored.voiceReference = nil
+	if _, err := stored.resumeVoice(); err == nil {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := imageWriteAllowed(dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".video-voice-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(j.voiceReference); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path+".voice")
+}
+
 func (j *imageJob) discoverSavedStep() {
 	path := j.videoCheckpointPath()
 	if path == "" {
@@ -44,7 +161,7 @@ func (j *imageJob) discoverSavedStep() {
 	if j.HistoryCleared || j.VideoFile != nil || j.Status == "completed" {
 		// Finish an explicit discard or publication interrupted just after the
 		// history was committed. This job ID uniquely owns its file.
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := j.dropVideoCheckpoint(); err != nil {
 			j.PersistenceError = err.Error()
 		}
 		return
@@ -59,13 +176,17 @@ func (j *imageJob) discoverSavedStep() {
 func (j *imageJob) dropVideoCheckpoint() error {
 	j.checkpoint.Close()
 	j.checkpoint = nil
-	if j.diskStep > 0 {
-		if err := os.Remove(j.videoCheckpointPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+	j.voiceReference, j.VoiceDigest = nil, ""
+	j.diskStep = 0
+	var failures error
+	if path := j.videoCheckpointPath(); path != "" {
+		for _, file := range []string{path + ".voice", path} {
+			if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+				failures = errors.Join(failures, err)
+			}
 		}
-		j.diskStep = 0
 	}
-	return nil
+	return failures
 }
 
 // Only the GPU worker loads saved steps, so queued or duplicate requests do not
@@ -112,7 +233,11 @@ func (v *imageService) saveVideoCheckpoints() error {
 	defer v.mu.Unlock()
 	var failures error
 	for _, job := range v.jobs {
-		if job.checkpoint.Step() == 0 || job.executing || job.HistoryCleared || job.VideoFile != nil {
+		if !job.canResumeVideo() {
+			continue
+		}
+		if err := job.saveResumeVoice(); err != nil {
+			failures = errors.Join(failures, fmt.Errorf("salvar a voz de retomada: %w", err))
 			continue
 		}
 		n := job.checkpoint.Step()
@@ -163,7 +288,7 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 		if !imageTerminal(job.Status) && job.isResume {
 			return 202, gin.H{"job": cloneImageJobLocked(job)}
 		}
-		if job.resumableStep() == 0 {
+		if !job.canResumeVideo() {
 			return 409, gin.H{"error": "Nenhum passo completo disponível para retomar."}
 		}
 		v.compactImageQueueLocked()
@@ -174,6 +299,11 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 			return 409, gin.H{"error": "A imagem de referência original está indisponível."}
 		}
 		next := *job
+		sample, err := job.resumeVoice()
+		if err != nil {
+			return 409, gin.H{"error": err.Error()}
+		}
+		next.voiceReference, next.pauseRequested = sample, false
 		next.Config = cloneImageConfig(v.config)
 		next.Config.WorkDir = job.VideoWorkDir
 		next.Config.OutputDir = filepath.Join(next.Config.OutputDir, "videos")

@@ -16,6 +16,11 @@ func cloneImageJobLocked(job *imageJob) *imageJob {
 		copy.Video = &video
 	}
 	copy.voiceReference = nil
+	copy.VoiceDigest = ""
+	copy.CanPause = (job.Status == "running" || job.Status == "queued") && job.videoCheckpointPath() != "" && !job.pauseRequested && job.VideoFile == nil
+	if job.pauseRequested && !imageTerminal(job.Status) {
+		copy.Phase = "pausing"
+	}
 	copy.ResumeStep = job.resumableStep()
 	copy.Results = append([]imageAsset(nil), job.Results...)
 	copy.RestoreErrors = append([]string(nil), job.RestoreErrors...)

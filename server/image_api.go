@@ -137,11 +137,14 @@ type imageAsset struct {
 }
 
 type imageJob struct {
+	CanPause            bool   `json:"can_pause,omitempty"`
+	VoiceDigest         string `json:"voice_digest,omitempty"`
+	pauseRequested      bool
 	ResumeStep          int     `json:"resume_step,omitempty"`
 	VideoWorkDir        string  `json:"video_work_dir,omitempty"`
 	PriorVideoSeconds   float64 `json:"prior_video_seconds,omitempty"`
 	checkpoint          *imagegen.VideoCheckpoint
-	voiceReference      []byte // In memory only, never part of job snapshots or history.
+	voiceReference      []byte // Never part of job snapshots or JSON history.
 	diskStep            int
 	isResume            bool
 	RequeuedAt          *time.Time              `json:"requeued_at,omitempty"`
@@ -332,7 +335,7 @@ func (s *Server) imageService() *imageService {
 }
 
 func imageTerminal(status string) bool {
-	return status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted"
+	return status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted" || status == "paused"
 }
 
 func cloneImageConfig(config imageConfig) imageConfig {
@@ -470,7 +473,11 @@ func writeImageJSON(path string, value any) error {
 }
 
 func imageBind(c *gin.Context, value any) bool {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+	return imageBindLimit(c, value, 1<<20)
+}
+
+func imageBindLimit(c *gin.Context, value any, limit int64) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {

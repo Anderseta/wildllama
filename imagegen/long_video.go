@@ -144,8 +144,8 @@ func (v *VideoOptions) LongResume() bool { return v.LongEnabled() && v.Long.Resu
 func prepareLongRecovery(p Profile, r Request) (wanReference, wanReference, error) {
 	var empty wanReference
 	bytes := r.Video.RecoveryBytes(p.Width, p.Height)
-	if p.Sampler != "euler" || r.VoiceReference != nil || bytes <= 16 || bytes > 16+2*(128<<20) {
-		return empty, empty, errors.New("a retomada de vídeo longo exige Euler, estado de até 128 MiB e nenhuma amostra de voz privada")
+	if p.Sampler != "euler" || bytes <= 16 || bytes > 16+2*(128<<20) {
+		return empty, empty, errors.New("a retomada de vídeo longo exige Euler e estado de até 128 MiB")
 	}
 	if r.Video.CheckFrameMemory(p, 0) != nil {
 		return empty, empty, errors.New("o limite de RAM não comporta o vídeo e a retomada")

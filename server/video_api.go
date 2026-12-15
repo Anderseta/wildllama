@@ -184,6 +184,7 @@ func (s *Server) registerVideoRoutes(r *gin.Engine) {
 	r.HEAD("/api/videos/posters/:id", s.videoPosterHandler)
 	jobs.POST("", s.videoStartHandler)
 	jobs.POST("/:id/cancel", s.videoCancelHandler)
+	jobs.POST("/:id/pause", s.videoPauseHandler)
 	jobs.POST("/:id/resume", s.videoResumeHandler)
 	r.POST("/api/videos/prepare-shutdown", s.videoShutdownHandler)
 	jobs.DELETE("/:id/history", s.videoClearHandler)
@@ -402,9 +403,8 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 			if queueOnly && job.VideoFile != nil && (job.Status == "completed" || job.HistoryCleared) {
 				continue
 			}
-			summary := *job
-			summary.Generation = nil
-			snapshot := cloneImageJobLocked(&summary)
+			snapshot := cloneImageJobLocked(job)
+			snapshot.Generation = nil
 			if queueOnly && snapshot.Video != nil {
 				snapshot.Video.Story = ""
 				snapshot.Video.WindowPrompts = nil
@@ -475,7 +475,8 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		VoiceReference []byte   `json:"voice_reference_wav,omitempty"`
 		Seed           *int64   `json:"seed"`
 	}
-	if !imageBind(c, &req) {
+	// A 10s voice sample plus a 256 KiB window script exceeds 1 MiB in JSON.
+	if !imageBindLimit(c, &req, 2<<20) {
 		return
 	}
 	if !imageSafeID(req.RequestID) {
@@ -556,9 +557,22 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
+	var digest string
+	if profile.ModelID == imagegen.WanRapidI2V || p.LongResume() {
+		seed, seedErr := imageBatchSeed(request, profile, 1)
+		if seedErr != nil {
+			c.JSON(400, gin.H{"error": seedErr.Error()})
+			return
+		}
+		seed = imagegen.ResolveSeed(seed)
+		request.Seed, profile.Seed, generation.Profile.Seed = &seed, &seed, &seed
+		if req.VoiceReference != nil {
+			digest = videoVoiceDigest(req.VoiceReference)
+		}
+	}
 	config.OutputDir = filepath.Join(config.OutputDir, "videos")
 	job, err := v.enqueue(&imageJob{Kind: "video", VideoWorkDir: config.WorkDir, RequestID: req.RequestID, ProfileID: profile.ID, ModelID: profile.ModelID,
-		Request: request, Config: config, Profile: profile, Fingerprint: fingerprint, Generation: generation, Video: &p.VideoOptions, ParentAssetID: req.Asset, voiceReference: req.VoiceReference})
+		Request: request, Config: config, Profile: profile, Fingerprint: fingerprint, Generation: generation, Video: &p.VideoOptions, ParentAssetID: req.Asset, VoiceDigest: digest, voiceReference: req.VoiceReference})
 	if err != nil {
 		c.JSON(409, gin.H{"error": err.Error()})
 		return

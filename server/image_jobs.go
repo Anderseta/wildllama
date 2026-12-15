@@ -44,7 +44,7 @@ func (v *imageService) persistJobsLocked() error {
 		remove := len(v.jobs) - 200
 		kept := make([]*imageJob, 0, len(v.jobs))
 		for _, job := range v.jobs {
-			if remove > 0 && imageTerminal(job.Status) && !job.executing && job.resumableStep() == 0 {
+			if remove > 0 && imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() {
 				remove--
 				continue
 			}
@@ -305,8 +305,7 @@ func (v *imageService) workQueue(transfer bool) {
 		closed := v.closed
 		if job.ctx.Err() != nil || closed {
 			now := time.Now().UTC()
-			job.Status = "cancelled"
-			job.Phase = "cancelled"
+			job.finishVideoInterruption(closed)
 			job.FinishedAt = &now
 			v.persistImageJobStateLocked(job)
 			v.mu.Unlock()
@@ -357,9 +356,14 @@ func (v *imageService) workQueue(transfer bool) {
 		job.FinishedAt = &finished
 		job.finishImageTiming(finished)
 		switch {
+		case job.VideoFile != nil && job.ctx.Err() != nil:
+			job.Status, job.Phase = "completed", "completed"
+			err = nil
 		case job.ctx.Err() != nil:
-			job.Status = "cancelled"
-			job.Phase = "cancelled"
+			job.finishVideoInterruption(v.closed)
+			if job.Status == "paused" {
+				err = nil
+			}
 		case err != nil:
 			job.Status = "failed"
 			job.Phase = "failed"
@@ -591,7 +595,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		}
 		v.mu.Unlock()
 		restoreParent := v.ctx
-		if job.Kind == "generate" && job.SessionID != "" {
+		if (job.Kind == "generate" && job.SessionID != "") || (job.Kind == "video" && job.ctx.Err() != nil) {
 			// The next chat turn can load text on demand. Do not hold the
 			// GPU lease preloading it after the user has stopped this job.
 			restoreParent = job.ctx

@@ -215,8 +215,9 @@ func (v *imageService) commitImageAssetsLocked(db *sql.DB, changed map[string]im
 }
 
 func (v *imageService) persistImageJobStateLocked(job *imageJob) {
-	if imageTerminal(job.Status) {
+	if imageTerminal(job.Status) && !job.canResumeVideo() {
 		job.voiceReference = nil
+		job.VoiceDigest = ""
 	}
 	job.PersistenceError = ""
 	path := filepath.Join(v.root, "job-state", job.ID+".json")

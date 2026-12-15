@@ -334,7 +334,7 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 		result.Truncated = true
 	}
 	for _, job := range v.jobs {
-		if job.Generation != nil && job.resumableStep() > 0 {
+		if job.Generation != nil && job.canResumeVideo() {
 			imageProfileComponents(job.Generation.Profile.Profile, protectVideo)
 		}
 	}

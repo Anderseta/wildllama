@@ -320,7 +320,7 @@ func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch 
 					return nil, errImageAssetInUse
 				}
 			}
-		} else if job.resumableStep() > 0 {
+		} else if job.canResumeVideo() {
 			for _, ref := range jobRefs {
 				if removed[ref] {
 					return nil, errImageAssetResume

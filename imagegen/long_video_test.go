@@ -190,7 +190,7 @@ func TestMiniMaxLongRecoveryOnAllowedCPU(t *testing.T) {
 	}
 	p := Profile{ModelID: MiniMaxVideoT2V, Width: 320, Height: 256, Sampler: "euler", MaxRAMMiB: 64}
 	v := VideoOptions{Frames: 141, FPS: 24, Long: &LongVideoOptions{Enabled: true, Seconds: 3, Window: 39, Overlap: 22, Method: "context", Resume: true}}
-	r := Request{Video: &v, CPUOnly: true}
+	r := Request{Video: &v, CPUOnly: true, VoiceReference: []byte("validated sample")}
 	require.Error(t, v.CPUFallbackError())
 	v.AllowCPUFallback = true
 	require.NoError(t, v.CPUFallbackError())

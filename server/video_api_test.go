@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/png"
 	"net/http/httptest"
@@ -360,6 +361,113 @@ func TestVideoProfileRevisionProtectsWritesAndStartsButAllowsReplay(t *testing.T
 	require.Len(t, svc.jobs, 1)
 	require.Equal(t, p.Steps, svc.jobs[0].Profile.Steps)
 	require.Equal(t, p.Frames, svc.jobs[0].Video.Frames)
+}
+
+func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
+	for _, name := range []string{"pause-then-close", "close-running", "before-first-window"} {
+		t.Run(name, func(t *testing.T) {
+			pause, committed := name == "pause-then-close", name != "before-first-window"
+			server, svc, router, _, runner := newImageTestService(t)
+			t.Setenv("WILDLLAMA_IMAGES_DIR", svc.root)
+			runner.wait, runner.entered = true, make(chan struct{})
+			runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxVideoWindows: true}
+			p := defaultMiniMaxVideoProfile()
+			weights := svc.config.Profiles[0].DiffusionModel
+			p.Diffusion, p.VAE, p.Encoder, p.AudioVAE = weights, weights, weights, weights
+			p.Long = &imagegen.LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 39, Overlap: 22, Resume: true}
+			path := "?mode=t2v&recipe=" + p.Recipe
+			body, err := json.Marshal(p)
+			require.NoError(t, err)
+			res := imageTestHTTP(router, "PUT", "/api/videos/config"+path, body, "application/json")
+			require.Equal(t, 200, res.Code, res.Body.String())
+			wav := make([]byte, 44+64000)
+			copy(wav, "RIFF....WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x00\x7d\x00\x00\x00\xfa\x00\x00\x02\x00\x10\x00data")
+			binary.LittleEndian.PutUint32(wav[4:], uint32(len(wav)-8))
+			binary.LittleEndian.PutUint32(wav[40:], uint32(len(wav)-44))
+			body, err = json.Marshal(map[string]any{"request_id": "voice-pause", "prompt": "sunrise", "voice_reference_wav": wav})
+			require.NoError(t, err)
+			res = imageTestHTTP(router, "POST", "/api/videos/jobs"+path, body, "application/json")
+			require.Equal(t, 202, res.Code, res.Body.String())
+			select {
+			case <-runner.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal(imageTestHTTP(router, "GET", "/api/videos/jobs", nil, "").Body.String())
+			}
+			job := svc.jobs[0]
+			require.True(t, bytes.Equal(wav, runner.request.VoiceReference))
+			seed := runner.request.Seed
+			require.NotNil(t, runner.request.VideoCheckpoint)
+			target := job.videoCheckpointPath()
+			require.NotEmpty(t, target)
+			base := "/api/videos/jobs/" + job.ID
+			queue := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true", nil, "")
+			require.Contains(t, queue.Body.String(), `"can_pause":true`)
+			require.NotContains(t, queue.Body.String(), "voice_digest")
+			if committed {
+				// Simulate a complete first window published by the native worker.
+				size := job.latentSize()
+				buf := make([]byte, 32+size)
+				copy(buf, "WANSTEP1")
+				binary.LittleEndian.PutUint64(buf[8:], uint64(seed))
+				binary.LittleEndian.PutUint32(buf[16:], 1)
+				binary.LittleEndian.PutUint32(buf[24:], uint32(size))
+				binary.LittleEndian.PutUint32(buf[28:], crc32.ChecksumIEEE(buf))
+				fixture := filepath.Join(svc.root, "fixture.step")
+				require.NoError(t, os.WriteFile(fixture, buf, 0600))
+				cp, err := imagegen.LoadVideoCheckpoint(fixture, size, job.Video.Windows())
+				require.NoError(t, err)
+				*runner.request.VideoCheckpoint = *cp
+			}
+			if pause {
+				for range 2 {
+					res = imageTestHTTP(router, "POST", base+"/pause", nil, "")
+					require.Equal(t, 202, res.Code, res.Body.String())
+				}
+				require.Eventually(t, func() bool {
+					svc.mu.Lock()
+					defer svc.mu.Unlock()
+					return job.Status == "paused" && job.resumableStep() == 1
+				}, 3*time.Second, 10*time.Millisecond)
+				require.NoFileExists(t, target)
+				require.NoFileExists(t, target+".voice")
+			}
+			require.NoError(t, server.shutdownMedia())
+			require.Equal(t, "paused", job.Status)
+			require.Empty(t, job.Error)
+			require.FileExists(t, target+".voice")
+			history, err := os.ReadFile(filepath.Join(svc.root, "jobs.json"))
+			require.NoError(t, err)
+			require.NotContains(t, string(history), "UklGR")
+			restarted := (&Server{}).imageService()
+			defer restarted.shutdownCancel()
+			restarted.workerStarted = true
+			require.Len(t, restarted.jobs, 1)
+			loaded := restarted.jobs[0]
+			require.Equal(t, "paused", loaded.Status)
+			require.Equal(t, committed, job.diskStep == 1)
+			require.Equal(t, job.diskStep, loaded.resumableStep())
+			require.Nil(t, loaded.voiceReference)
+			require.NoError(t, os.WriteFile(target+".voice", []byte("wrong"), 0600))
+			status, _ := restarted.resumeVideo(job.ID)
+			require.Equal(t, 409, status)
+			require.NoError(t, os.WriteFile(target+".voice", wav, 0600))
+			status, data := restarted.resumeVideo(job.ID)
+			require.Equal(t, 202, status, data)
+			current := <-restarted.queue
+			require.True(t, bytes.Equal(wav, current.voiceReference))
+			require.NotNil(t, current.Profile.Seed)
+			require.Equal(t, seed, *current.Profile.Seed)
+			checkpoint, err := restarted.prepareVideoCheckpoint(current)
+			require.NoError(t, err)
+			require.Equal(t, loaded.diskStep, checkpoint.Step())
+			current.cancel()
+			current.finishVideoInterruption(true)
+			status, _ = restarted.clearVideoHistory(current.ID)
+			require.Equal(t, 200, status)
+			require.NoFileExists(t, target)
+			require.NoFileExists(t, target+".voice")
+		})
+	}
 }
 
 func TestMiniMaxVideoVoicePrivateAndIdempotent(t *testing.T) {
