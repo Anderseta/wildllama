@@ -707,22 +707,21 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			p = p.withReferenceProbe()
 		}
 		prompt, negativePrompt = p.runnerReferencePrompts(len(r.ReferenceImages), prompt, negativePrompt)
-	} else if r.VoiceReference != nil {
-		if err := os.WriteFile(filepath.Join(jobDir, "voice.wav"), r.VoiceReference, 0600); err != nil {
+	} else if p.IsMiniMaxVideo() {
+		var timeline string
+		prompt, timeline, err = r.miniMaxVideoPrompts()
+		if err != nil {
 			return Result{}, err
 		}
-		prompt = miniMaxVoicePrompt(prompt, len(r.ReferenceImages) == 1)
-	} else if r.Video.LongEnabled() && r.Video.Long.KeepReference && len(r.ReferenceImages) == 1 {
-		prompt, _ = formatReferencePrompts("<Picture %d>", 1, prompt, "")
-		prompt = "Use <Picture 1> as a consistent reference for subject identity, clothing, setting and lighting throughout the shot. Maintain continuous motion.\n" + prompt
-	}
-	if r.Video.LongEnabled() && (r.Video.Story != "" || r.Video.WindowPrompts != nil) {
-		text := r.Video.Story
-		if r.Video.WindowPrompts != nil {
-			text = strings.Join(r.Video.WindowPrompts, "\x00")
+		if r.VoiceReference != nil {
+			if err := os.WriteFile(filepath.Join(jobDir, "voice.wav"), r.VoiceReference, 0600); err != nil {
+				return Result{}, err
+			}
 		}
-		if err := os.WriteFile(filepath.Join(jobDir, "timeline.txt"), []byte(text), 0600); err != nil {
-			return Result{}, err
+		if timeline != "" {
+			if err := os.WriteFile(filepath.Join(jobDir, "timeline.txt"), []byte(timeline), 0600); err != nil {
+				return Result{}, err
+			}
 		}
 	}
 	if err := os.WriteFile(filepath.Join(jobDir, "prompt.txt"), []byte(p.runnerLoRAPrompt(prompt, loraTags)), 0600); err != nil {

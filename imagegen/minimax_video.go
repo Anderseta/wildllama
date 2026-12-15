@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"path/filepath"
+	"strings"
 )
 
 // Accept only the canonical format produced by the desktop importer. Keeping
@@ -35,6 +36,40 @@ func miniMaxVoicePrompt(prompt string, withPicture bool) string {
 		return picture + voice + prompt
 	}
 	return voice + prompt
+}
+
+// The main prompt is prepended to every H3 window. An instruction to restore
+// the opening pose would fight the committed tail on each continuation.
+// Only the runner copy is adapted. Keep the original text for history/retry.
+func (r Request) miniMaxVideoPrompts() (string, string, error) {
+	prompt := r.Prompt
+	voiced, picture := r.VoiceReference != nil, len(r.ReferenceImages) == 1
+	if !r.Video.LongEnabled() {
+		if voiced {
+			prompt = miniMaxVoicePrompt(prompt, picture)
+		}
+		return prompt, "", nil
+	}
+	timeline := r.Video.Story
+	if r.Video.WindowPrompts != nil {
+		timeline = strings.Join(r.Video.WindowPrompts, "\x00")
+	}
+	if picture && (voiced || r.Video.Long.KeepReference) {
+		prompt, timeline = formatReferencePrompts("<Picture %d>", 1, prompt, timeline)
+		// The native limits count UTF-8 bytes, excluding NUL separators.
+		if r.Video.WindowPrompts != nil {
+			if len(timeline)-len(r.Video.WindowPrompts)+1 > 256<<10 {
+				return "", "", errors.New("o roteiro com as referências de imagem ultrapassa 256 KiB")
+			}
+		} else if len(timeline) > 16384 {
+			return "", "", errors.New("o roteiro com as referências de imagem ultrapassa 16 KiB")
+		}
+		prompt = "Use <Picture 1> as a consistent reference for subject identity, clothing, setting and lighting throughout the shot. Maintain continuous motion.\n" + prompt
+	}
+	if voiced {
+		prompt = "<Audio 1>: keep the same speaker's timbre, accent and delivery throughout the continuous shot. Continue the scene's speech and pauses naturally. Speak the current dialogue verbatim in its original language, synchronized with lip movement. Do not replay the sample or previous lines.\n" + prompt
+	}
+	return prompt, timeline, nil
 }
 
 // Both modes share the same transformer, encoder and decoders.

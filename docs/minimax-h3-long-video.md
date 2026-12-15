@@ -42,6 +42,10 @@ duration longer than a window, up to 300 seconds, subject to memory limits.
   The storyboard intervals in this mode cover new action only. For example,
   at 20 seconds with a 141-frame window and a minimum 22-frame overlap,
   the three actual overlaps are 22, 39 and 22 frames.
+  A private voice sample keeps the same speaker across windows without
+  asking the model to repeat the initial pose. Put dialogue in the relevant
+  window only. The shared image marker `<image1>` works in the main prompt
+  and in individual windows.
 - With `window_prompts_supported`, a job can include `window_prompts`, an
   ordered array of one nonempty string per window. Newlines inside a string
   stay in that window. The total UTF-8 text limit is 256 KiB. Use the

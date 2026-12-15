@@ -8,6 +8,63 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMiniMaxContinuationReference(t *testing.T) {
+	long := &LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 39, Overlap: 22}
+	v := &VideoOptions{Long: long, WindowPrompts: []string{"From <image1>", "Turn\nslowly", "Back to <image1>"}}
+	r := Request{Prompt: "Person in <image1>", ReferenceImages: []string{"still.png"}, Video: v}
+	for _, method := range []string{"motion", "context"} {
+		long.Method = method
+		for _, voiced := range []bool{true, false} {
+			long.KeepReference = !voiced // Voice forces the shared picture path.
+			r.VoiceReference = nil
+			if voiced {
+				r.VoiceReference = []byte("voice")
+			}
+			main, text, err := r.miniMaxVideoPrompts()
+			require.NoError(t, err)
+			require.Contains(t, main, "subject identity")
+			require.Contains(t, main, "Person in <Picture 1>")
+			require.NotContains(t, main, "exact opening frame")
+			require.NotContains(t, main, "improvise")
+			require.Equal(t, voiced, strings.Contains(main, "<Audio 1>"))
+			require.Equal(t, "From <Picture 1>\x00Turn\nslowly\x00Back to <Picture 1>", text)
+			require.Equal(t, "Back to <image1>", v.WindowPrompts[2])
+			require.Equal(t, "Person in <image1>", r.Prompt)
+		}
+	}
+	r.VoiceReference = []byte("voice")
+	r.ReferenceImages = nil
+	r.Prompt = "A speaker"
+	v.WindowPrompts = []string{"First", "Second", "Third"}
+	main, text, err := r.miniMaxVideoPrompts()
+	require.NoError(t, err)
+	require.NotContains(t, main, "<Picture")
+	require.Contains(t, main, "<Audio 1>")
+	require.Equal(t, "First\x00Second\x00Third", text)
+	long.Enabled = false
+	r.ReferenceImages = []string{"still.png"}
+	main, text, err = r.miniMaxVideoPrompts()
+	require.NoError(t, err)
+	require.Equal(t, miniMaxVoicePrompt(r.Prompt, true), main)
+	require.Empty(t, text)
+}
+
+func TestMiniMaxWindowReferenceLimits(t *testing.T) {
+	v := &VideoOptions{Long: &LongVideoOptions{Enabled: true, KeepReference: true}}
+	r := Request{ReferenceImages: []string{"still.png"}, Video: v}
+	v.WindowPrompts = []string{strings.Repeat("a", (256<<10)-len("<Picture 1>")), "<image1>"}
+	_, text, err := r.miniMaxVideoPrompts()
+	require.NoError(t, err)
+	require.Len(t, text, (256<<10)+1)
+	v.WindowPrompts[0] += "a"
+	_, _, err = r.miniMaxVideoPrompts()
+	require.Error(t, err)
+	v.WindowPrompts = nil
+	v.Story = strings.Repeat("a", 16384-len("<image1>")) + "<image1>"
+	_, _, err = r.miniMaxVideoPrompts()
+	require.Error(t, err)
+}
+
 func TestMiniMaxLongVideoTimeline(t *testing.T) {
 	p := Profile{ModelID: MiniMaxVideoI2V, Width: 768, Height: 1024, Sampler: "euler"}
 	v := VideoOptions{Frames: 141, FPS: 24, Long: &LongVideoOptions{Seconds: 60, Window: 141, Overlap: 22, Method: "context", KeepReference: true, Resume: true}}
