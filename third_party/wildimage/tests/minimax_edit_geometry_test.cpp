@@ -31,6 +31,24 @@ static void test_video_geometry() {
         return position_key(text, w, h, frames, audio, videos, audios, keyframes, blocks);
     };
     auto original = key();
+    // Motion history has its own time modulation, with no extra attention
+    // tokens, coordinate changes or loss of final-layer suffix trimming.
+    const auto full = build_layout(192,17,48,64,51,videos,audios,keyframes,blocks,tags,0,0,0.2f,0.1f);
+    for (const int prefix : {2,7,12}) {
+        auto split = build_layout(192,17,48,64,51,videos,audios,keyframes,blocks,tags,
+                                  0,0,0.2f,0.1f,true,prefix);
+        GGML_ASSERT(full.positions == split.positions && split.segments.size() == full.segments.size()+1);
+        const auto& past = split.segments[split.segments.size()-2];
+        const auto& future = split.segments.back();
+        GGML_ASSERT(past.start == full.video_segment.start && past.end == future.start &&
+                    past.end-past.start == prefix*24*32 && future.end == full.video_segment.end);
+        GGML_ASSERT(split.timesteps[past.modulation_row/3] == VISUAL_COND_TIMESTEP &&
+                    split.endpoints[past.modulation_row/3] == VISUAL_COND_TIMESTEP &&
+                    future.modulation_row == full.segments.back().modulation_row);
+        auto video = split.video_segment, audio = split.audio_segment;
+        GGML_ASSERT(final_output_suffix(split.segments,true,video,audio) == split.segments.size()-3);
+        GGML_ASSERT(audio.start == 0 && audio.end == video.start && video.end-video.start == 17*24*32);
+    }
     GGML_ASSERT(key(191) != original && key(192, 48, 64) != original &&
                 key(192, 64, 48, 18) != original && key(192, 64, 48, 17, 52) != original);
     keyframes[0] = 1;

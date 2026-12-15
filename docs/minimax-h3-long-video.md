@@ -12,8 +12,8 @@ Keep `frames` set to the normal clip length.
     "seconds": 60,
     "window_frames": 141,
     "overlap_frames": 22,
-    "method": "context",
-    "keep_reference": false,
+    "method": "motion",
+    "keep_reference": true,
     "resume": true
   }
 }
@@ -29,12 +29,19 @@ duration longer than a window, up to 300 seconds, subject to memory limits.
 - `context` evaluates all windows from the same host state at each Euler step.
   It normalizes the overlapping updates at each time coordinate, including
   where three or more windows meet. Audio has its own time grid.
-- `motion` finishes each window in turn. It conditions the next window on
-  the previous tail at the current noise level and retains the finished
-  overlap. Earlier windows cannot adapt to later ones.
+- `motion` finishes each window in turn. The next window sees the committed
+  video tail from its first step, at H3's visual conditioning time. Its
+  transformer uses the matching time modulation on those positions. This
+  reuses the existing temporal grid without additional attention tokens or
+  RGB conversions. Audio retains its own noise schedule. Only newly generated
+  ranges are written back. Earlier windows cannot adapt to later ones.
 - For image input, the first window normally receives a keyframe.
   `keep_reference` uses the image as a shared reference in every window,
   relaxing the opening frame. Voice samples also use shared references.
+  Wildgoose defaults new long-video settings to motion with shared reference.
+  The storyboard intervals in this mode cover new action only. For example,
+  at 20 seconds with a 141-frame window and a minimum 22-frame overlap,
+  the three actual overlaps are 22, 39 and 22 frames.
 - With `window_prompts_supported`, a job can include `window_prompts`, an
   ordered array of one nonempty string per window. Newlines inside a string
   stay in that window. The total UTF-8 text limit is 256 KiB. Use the

@@ -1,0 +1,168 @@
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -29,6 +29,9 @@
+     // instructions only once, including non-adjacent repeats. Older queued jobs
+     // keep their proportional chapters and therefore their checkpoint layout.
+     std::vector<int> prompt_by_window;
++    // The distributed stride can differ by a block between consecutive
++    // windows. Always use the actual overlap, not the configured minimum.
++    int video_prefix() const { return motion && index > 0 ? windows[index].left : 0; }
+     int chapter() const {
+         if (!prompt_by_window.empty()) return prompt_by_window[index];
+         return story.empty() ? 0 : int(index * story.size() / windows.size());
+@@ -182,16 +185,23 @@
+             }
+         });
+     }
+-    void pin(const Span& s, const Tensor& clean, const Tensor& noise, Tensor& local, float sigma) const {
++    void pin(const Span& s, const Tensor& clean, const Tensor& noise, Tensor& local,
++             float sigma, float visual_t) const {
+         ranges(s, [&](int64_t from, int64_t to, int, int common, int64_t axis) {
++            // At sigma=1 a normal inpainting blend erases the entire previous
++            // window. Carry video at H3's visual conditioning time instead,
++            // with the matching modulation row in the transformer. Preserve
++            // the shifted audio carrier on its own schedule.
++            const float amount = to < part*24 ? std::min(sigma, 1.f-visual_t) : sigma;
+             for (int64_t i = 0; i < common*axis; ++i)
+-                local.data()[to+i] = (1.f-sigma)*clean.data()[from+i] + sigma*noise.data()[from+i];
++                local.data()[to+i] = (1.f-amount)*clean.data()[from+i] + amount*noise.data()[from+i];
+         });
+     }
+ };
+ 
+ template<class F>
+-Tensor sample(Plan& p, F& model, Tensor x, const std::vector<float>& sigmas, int audio_length) {
++Tensor sample(Plan& p, F& model, Tensor x, const std::vector<float>& sigmas,
++              int audio_length, float visual_t) {
+     const auto& sh = x.shape();
+     if (sigmas.size() < 2 || sh.size() != 5 || sh[4] != 1 || sh[2] != p.full_t ||
+         sh[0] <= 0 || sh[1] <= 0 || p.full_a != audio_length) return {};
+@@ -222,7 +232,11 @@
+         LOG_INFO("wildvideo h3 window %d/%d step %d/%d motion %d", w+1, count, step+1, steps, p.motion);
+         const float sigma = sigmas[step];
+         if (sigma == sigmas[step+1]) return true;
+-        if (p.motion && w) layout.pin(p.windows[w], next, x, local, sigma);
++        if (p.video_prefix()) {
++            if (step == 0) LOG_INFO("wildvideo h3 motion history %d latent frames at visual conditioning time",
++                                    p.video_prefix());
++            layout.pin(p.windows[w], next, x, local, sigma, visual_t);
++        }
+         auto result = model(local, sigma, step+1);
+         if (result.pred.empty() || result.pred.numel() != local.numel()) return false;
+         const auto* pred = result.pred.data();
+diff --git a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
+--- a/src/model/diffusion/model.hpp
++++ b/src/model/diffusion/model.hpp
+@@ -160,6 +160,7 @@
+     float video_sigma_shift                                       = 12.f;
+     float audio_sigma_shift                                       = 3.f;
+     float video_sigma_next                                        = NAN;
++    int video_prefix                                              = 0;
+ };
+ 
+ struct MiniT2IDiffusionExtra {
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2653,7 +2653,8 @@
+                     version == VERSION_MINIMAX_H3_IMAGE ? 0 : (version == VERSION_P_H3_IMAGE ? 2 : (timeline ? timeline->local_a : audio_length)),
+                     std::isfinite(active_flow_shift) ? active_flow_shift : 12.f,
+                     version == VERSION_P_H3_IMAGE ? 1.f : 3.f,
+-                    target_index > 0 && target_index < sigmas.size() ? sigmas[target_index] : NAN};
++                    target_index > 0 && target_index < sigmas.size() ? sigmas[target_index] : NAN,
++                    timeline ? timeline->video_prefix() : 0};
+             } else if (sd_version_is_ltxav(version)) {
+                 diffusion_params.extra = LTXAVDiffusionExtra{
+                     nullptr,
+@@ -2956,7 +2957,8 @@
+         LOG_ERROR("H3 windows require Euler without a denoising mask or step caches");
+         return {};
+     }
+-    auto x0_opt = timeline ? wild_h3::sample(*timeline, denoise, std::move(x_t), sigmas, audio_length)
++    auto x0_opt = timeline ? wild_h3::sample(*timeline, denoise, std::move(x_t), sigmas, audio_length,
++                                              MiniMaxH3::VISUAL_COND_TIMESTEP)
+                            : sample_k_diffusion(method, denoise, x_t, sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser, wan_resume);
+     if (x0_opt.empty()) {
+         LOG_ERROR("Diffusion model sampling failed");
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -572,9 +572,17 @@
+     // still consume the entire sequence, including text and reference modalities.
+     static size_t final_output_suffix(const std::vector<TokenModulationSpan>& segments, bool audiovisual,
+                                       TokenModulationSpan& video, TokenModulationSpan& audio) {
+-        if (segments.empty() || segments.back().start != video.start || segments.back().end != video.end)
+-            return 0;
+-        size_t first = segments.size() - 1;
++        // A motion window can split the target video into history and
++        // generated spans. Both remain in the contiguous output tensor.
++        size_t first = segments.size();
++        int64_t cursor = video.end;
++        if (cursor <= video.start) return 0;
++        while (cursor > video.start) {
++            if (!first || segments[first - 1].end != cursor || segments[first - 1].start >= cursor)
++                return 0;
++            cursor = segments[--first].start;
++        }
++        if (cursor != video.start) return 0;
+         if (audiovisual) {
+             if (first == 0 || audio.end != video.start ||
+                 segments[first - 1].start != audio.start || segments[first - 1].end != audio.end)
+@@ -1245,7 +1253,8 @@
+                                              float audio_timestep,
+                                              float video_r,
+                                              float audio_r,
+-                                             bool emit_positions = true) {
++                                             bool emit_positions = true,
++                                             int video_prefix = 0) {
+         PackedSequenceLayout layout;
+         float sqrt_area    = std::sqrt(static_cast<float>(latent_h * latent_w));
+         auto h_axis        = spatial_axis(latent_h, sqrt_area);
+@@ -1434,9 +1443,14 @@
+         layout.sequence_segments.push_back({video_start,
+                                             video_start + video_rows,
+                                             SequenceKind::TARGET_VIDEO});
+-        layout.segments.push_back({video_start,
+-                                   video_start + video_rows,
+-                                   video_time_row * 3});
++        // The completed tail is already in the target grid at the correct
++        // positions. Reuse it in place, without extra K/V tokens or another
++        // VAE pass. Only the new suffix uses the solver's video timestep.
++        GGML_ASSERT(video_prefix >= 0 && video_prefix < latent_t);
++        const int64_t split = video_start + video_prefix * frame_rows;
++        if (video_prefix)
++            layout.segments.push_back({video_start, split, condition_time_row * 3});
++        layout.segments.push_back({split, video_start + video_rows, video_time_row * 3});
+         return layout;
+     }
+ 
+@@ -1571,7 +1585,8 @@
+                                  int audio_length,
+                                  float video_shift,
+                                  float audio_shift,
+-                                 float video_sigma_next) {
++                                 float video_sigma_next,
++                                 int video_prefix) {
+             GGML_ASSERT(packed.dim() == 4 || packed.dim() == 5);
+             GGML_ASSERT(audio_length > 0 || config.audio_latent_channels == 0);
+             GGML_ASSERT(!context_tensor.empty());
+@@ -1643,7 +1658,7 @@
+                                           t_v,
+                                           t_a,
+                                           r_v,
+-                                          r_a, !reuse_positions);
++                                          r_a, !reuse_positions, video_prefix);
+ 
+             if (!reuse_positions) {
+                 const auto count = static_cast<int64_t>(layout.positions.size() / 3);
+@@ -1761,7 +1776,8 @@
+                                    extra->audio_length,
+                                    extra->video_sigma_shift,
+                                    extra->audio_sigma_shift,
+-                                   extra->video_sigma_next);
++                                   extra->video_sigma_next,
++                                   extra->video_prefix);
+             };
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph,
+                                                                        n_threads,
