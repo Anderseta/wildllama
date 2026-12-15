@@ -76,11 +76,26 @@ existing graph. Packed H3 input and output reuse the noise and result
 buffers. The application reports distinct prompt preparation counts
 and estimates decode time after the initial decoder upload.
 
+On the CUDA W4A8 batched path, the final video spans can write their
+normalized and modulated rows directly after the prefix for both attention
+and feed-forward inputs. History and new motion use their own scale and
+shift. The optimization requires a shared normalization weight and epsilon.
+Mismatched or disjoint spans keep the original graph.
+
 For aligned W4A8 projections on SM120, the runner decodes packed weights
 with byte permutations from a register codebook. Token rows can still end
 in a partial tile. Other devices and unaligned shapes retain the previous
 path. The CUDA video decoder reads the 64-channel query, key and value
 heads as views and rotates the 48-channel prefix during normalization.
+Large aligned feed-forward projections can also use wide tiles for
+remainders that occupy at least four token tiles.
+
+For large dense H3 decoder projections, CUDA combines the projection bias
+with SwiGLU or the scaled residual update. With standard Flash Attention
+the 64-channel decoder writes queries in FP32 and keys and values directly
+in the FP16 layout already consumed by the attention kernel. It retains
+FP32 accumulation, the 48-channel rotation, the original spatial tiles
+and the temporal blend. Small or unsupported shapes keep the prior path.
 
 Long H3 WebM exports can encode up to four independent VP8 packets at a
 time. The muxer writes them in frame order with the original audio timing.

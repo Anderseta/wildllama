@@ -1,0 +1,105 @@
+diff --git a/src/core/cuda/rms_affine.cu b/src/core/cuda/rms_affine.cu
+--- a/src/core/cuda/rms_affine.cu
++++ b/src/core/cuda/rms_affine.cu
+@@ -4,6 +4,7 @@
+ #include "bf16.h"
+ #include "core/ggml_extensions.h"
+ #include "rms_affine.h"
++#include "core/wildimage_h3_join.h"
+ 
+ namespace SD_CUDA_NAMESPACE {
+     namespace sd_rms_affine {
+@@ -221,6 +222,44 @@
+                 op.shift ? static_cast<const float*>(op.shift->data) : nullptr, output, int(op.input->ne[0]), op.eps);
+             return cuda_last_error();
+         }
++
++#if defined(SD_CUDA_VENDOR_CUDA)
++        static bool join_supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
++            int count = 0;
++            while (count < GGML_MAX_SRC && node->src[count]) ++count;
++            ggml_ext_tensor_desc out{};
++            return !disabled() && wildimage_h3_join::shape(node->src, count, ggml_ext_op_attributes(node), &out) &&
++                   node->type == out.type && ggml_is_contiguous(node) && !node->view_src &&
++                   !std::memcmp(out.ne, node->ne, sizeof(out.ne));
++        }
++
++        static ggml_status join_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
++            ggml_ext_gpu_context context;
++            if (!cuda_context(e->backend, &context)) return GGML_STATUS_FAILED;
++            const auto stream = static_cast<CUDAStream>(context.stream);
++            auto* node = nodes[0];
++            auto* out = static_cast<float*>(node->data);
++            const auto* prefix = node->src[0];
++            if (cuda_copy_async(out, prefix->data, ggml_nbytes(prefix), stream) != cuda_success)
++                return GGML_STATUS_FAILED;
++            out += ggml_nelements(prefix);
++            Operation op{};
++            op.kind = Kind::Modulate;
++            op.output = node;
++            op.weight = node->src[1];
++            std::memcpy(&op.eps, ggml_ext_op_attributes(node), sizeof(float));
++            for (int i = 2; i + 2 < GGML_MAX_SRC && i <= 5 && node->src[i]; i += 3) {
++                op.input = node->src[i];
++                op.gate = node->src[i+1];
++                op.shift = node->src[i+2];
++                // Reuse the exact normalizer and modulation order of the original graph.
++                if (launch<float, Kind::Modulate>(stream, op, out) != cuda_success)
++                    return GGML_STATUS_FAILED;
++                out += ggml_nelements(op.input);
++            }
++            return GGML_STATUS_SUCCESS;
++        }
++#endif
+ 
+         static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void*) {
+             ggml_ext_gpu_context context;
+@@ -265,6 +304,17 @@
+     }
+ 
+     void register_rms_affine(ggml_backend_dev_t device) {
++#if defined(SD_CUDA_VENDOR_CUDA)
++        ggml_ext_kernel_desc join{};
++        join.abi_version = GGML_EXT_ABI_VERSION;
++        join.op = GGML_OP_CUSTOM;
++        join.custom_op = wildimage_h3_join::op();
++        join.priority = 100;
++        join.name = "wildimage.h3_join.cuda.v1";
++        join.supports = sd_rms_affine::join_supports;
++        join.execute = sd_rms_affine::join_execute;
++        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &join, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++#endif
+         ggml_ext_kernel_desc desc = {};
+         desc.abi_version          = GGML_EXT_ABI_VERSION;
+         desc.name                 = "sd.rms_affine_residual." SD_CUDA_NAME ".v1";
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -16,6 +16,7 @@
+ #include <vector>
+ #include "core/ggml_tensor_utils.h"
+ #include "core/wildimage_h3_epilogue.h"
++#include "core/wildimage_h3_join.h"
+ #include "core/wildimage_h3_rotary.h"
+ 
+ #include "core/ggml_extend_backend.h"
+@@ -730,6 +731,9 @@
+                     auto part = prepare(inputs[i], i);
+                     joined = joined ? ggml_concat(ctx->ggml_ctx, joined, part, 1) : part;
+                 }
++#ifndef SD_USE_UPSTREAM_GGML
++                joined = wildimage_h3_join::pack(ctx->ggml_ctx, ctx->backend, joined, split_video);
++#endif
+                 qkv = attn->project_qkv(ctx, {joined});
+             } else {
+                 qkv = attn->project_qkv(ctx, inputs, prepare);
+@@ -782,6 +786,9 @@
+                     auto part = modulate(norm2->forward(ctx, residual), rows[i], 3, 4);
+                     joined = joined ? ggml_concat(ctx->ggml_ctx, joined, part, 1) : part;
+                 }
++#ifndef SD_USE_UPSTREAM_GGML
++                joined = wildimage_h3_join::pack(ctx->ggml_ctx, ctx->backend, joined, split_video && residuals.size() > 2);
++#endif
+                 // Bound FC1 scratch without partitioning attention. Align
+                 // to 16 W4A8 tiles and aim for at most four row groups.
+                 constexpr int64_t stripe = 16 * 128;

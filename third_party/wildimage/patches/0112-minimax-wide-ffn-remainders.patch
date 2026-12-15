@@ -1,0 +1,18 @@
+diff --git a/src/core/cuda/w4_mma.h b/src/core/cuda/w4_mma.h
+--- a/src/core/cuda/w4_mma.h
++++ b/src/core/cuda/w4_mma.h
+@@ -303,8 +303,11 @@
+     inline bool use_wide(bool supported, int rows, int n, int k) {
+-        // Only large dense projections amortize the lower block occupancy.
+-        return supported && rows >= 1024 && n >= 4096 && k >= 4096 &&
+-               n % 128 == 0 && k % 128 == 0;
++        if (!supported || n < 4096 || k < 4096 || n % 128 != 0 || k % 128 != 0)
++            return false;
++        // Even the last stripe of a large H3 FFN can fill SM120 with
++        // four token tiles. Keep smaller matrices on the narrow kernel.
++        return rows >= 1024 ||
++               (rows > 384 && n >= 5376 && k >= 5376 && int64_t(n) * k / 2 >= (32 << 20));
+     }
+ 
+     template <typename... Buffers>
+     static inline void launch_w4a8(cudaStream_t stream, int rows, int n, int k, bool wide, Buffers... buffers) {

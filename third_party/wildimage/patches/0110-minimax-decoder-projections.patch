@@ -1,0 +1,88 @@
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -15,6 +15,7 @@
+ #include "model/diffusion/dit.hpp"
+ #include "core/wildimage_h3_frames.h"
+ #include "core/wildimage_h3_epilogue.h"
++#include "core/wildimage_h3_decoder.h"
+ #include "core/wildimage_h3_rope.h"
+ #include "model/vae/minimax_h3_sol_attention.hpp"
+ #include "model/vae/vae.hpp"
+@@ -325,12 +326,10 @@
+ #endif
+ 
+         std::array<ggml_tensor*, 3> project(GGMLRunnerContext* ctx,
+-                                            ggml_tensor* x,
++                                            ggml_tensor* qkv_projection,
+                                             ggml_tensor* pe) {
+-            auto to_qkv         = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
+-            auto qkv_projection = to_qkv->forward(ctx, x);
+-            int64_t sequence    = x->ne[1];
+-            int64_t batch_size  = x->ne[2] * x->ne[3];
++            int64_t sequence    = qkv_projection->ne[1];
++            int64_t batch_size  = qkv_projection->ne[2] * qkv_projection->ne[3];
+             qkv_projection      = ggml_reshape_4d(ctx->ggml_ctx,
+                                                   qkv_projection,
+                                                   3 * head_dim,
+@@ -401,7 +400,17 @@
+                 };
+                 return to_out->forward(ctx, sol->forward(ctx, x, pe, num_head, project_rows));
+             }
+-            auto [q, k, v] = project(ctx, norm.forward(ctx, x), pe);
++            auto to_qkv = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
++            auto packed = to_qkv->forward(ctx, norm.forward(ctx, x));
++#ifndef SD_USE_UPSTREAM_GGML
++            if (ctx->flash_attn_enabled && !ctx->sage_attn_enabled && !(ctx->attn_scale > 0.f) &&
++                packed->ne[0] == 192 * num_head && wildimage_h3_decoder::eligible(ctx->backend, packed) &&
++                sd_backend_is(ctx->backend, "CUDA")) {
++                if (auto* out = wildimage_h3_decoder::flash(ctx->ggml_ctx, ctx->backend, packed, pe))
++                    return to_out->forward(ctx, out);
++            }
++#endif
++            auto [q, k, v] = project(ctx, packed, pe);
+             auto out       = ggml_ext_attention_ext(ctx,
+                                                     q,
+                                                     k,
+@@ -423,7 +432,13 @@
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+             auto w1   = std::dynamic_pointer_cast<Linear>(blocks["w1"]);
+             auto w2   = std::dynamic_pointer_cast<Linear>(blocks["w2"]);
+-            auto gate = ggml_swiglu(ctx->ggml_ctx, w1->forward(ctx, x));
++            auto projected = w1->forward(ctx, x);
++            ggml_tensor* gate = nullptr;
++#ifndef SD_USE_UPSTREAM_GGML
++            if (wildimage_h3_decoder::eligible(ctx->backend, projected) && sd_backend_is(ctx->backend, "CUDA"))
++                gate = wildimage_h3_decoder::make(ctx->ggml_ctx, ctx->backend, wildimage_h3_decoder::swiglu, projected);
++#endif
++            if (!gate) gate = ggml_swiglu(ctx->ggml_ctx, projected);
+             return w2->forward(ctx, gate);
+         }
+     };
+@@ -457,14 +472,20 @@
+             auto attn   = std::dynamic_pointer_cast<DecoderAttention>(blocks["attn"]);
+             auto norm2  = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
+             auto ff     = std::dynamic_pointer_cast<DecoderFeedForward>(blocks["ff"]);
+-            x           = ggml_add(ctx->ggml_ctx,
+-                                   x,
+-                                   ggml_mul(ctx->ggml_ctx,
+-                                            attn->forward(ctx, x, pe, *norm1, sol),
+-                                            params["scale1"]));
++            auto merge = [&](ggml_tensor* base, ggml_tensor* branch, ggml_tensor* gain) {
++#ifndef SD_USE_UPSTREAM_GGML
++                if (wildimage_h3_decoder::eligible(ctx->backend, branch) && sd_backend_is(ctx->backend, "CUDA")) {
++                    if (auto* out = wildimage_h3_decoder::make(ctx->ggml_ctx, ctx->backend,
++                                                             wildimage_h3_decoder::residual, branch, base, gain))
++                        return out;
++                }
++#endif
++                return ggml_add(ctx->ggml_ctx, base, ggml_mul(ctx->ggml_ctx, branch, gain));
++            };
++            x = merge(x, attn->forward(ctx, x, pe, *norm1, sol), params["scale1"]);
+             auto finish = [&](ggml_tensor* rows) {
+                 auto update = ff->forward(ctx, norm2->forward(ctx, rows));
+-                return ggml_add(ctx->ggml_ctx, rows, ggml_mul(ctx->ggml_ctx, update, params["scale2"]));
++                return merge(rows, update, params["scale2"]);
+             };
+             if (rows_per_chunk == 0 || x->ne[1] <= rows_per_chunk) {
+                 return finish(x);

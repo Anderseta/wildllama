@@ -124,7 +124,10 @@ static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = 
 int main() {
     using sd_w4_mma::use_wide;
     if (!use_wide(true, 1024, 5376, 14336) || use_wide(false, 1024, 5376, 14336) ||
-        use_wide(true, 1023, 5376, 14336) || use_wide(true, 1024, 5376, 4160) ||
+        use_wide(true, 384, 5376, 14336) || !use_wide(true, 385, 5376, 14336) ||
+        !use_wide(true, 513, 28672, 5376) || use_wide(true, 1023, 5376, 7168) ||
+        use_wide(true, 1023, 4096, 28672) || use_wide(false, 768, 28672, 5376) ||
+        use_wide(true, 1024, 5376, 4160) ||
         use_wide(true, 1024, 4128, 5376) || use_wide(true, 1024, 2048, 5376)) {
         return 1;
     }
