@@ -46,6 +46,11 @@ func TestWanPackageResumesAndReusesExactLocalComponents(t *testing.T) {
 		require.NoError(t, validateWanVocabulary(paths["wan_vocabulary"]))
 	}
 	require.Equal(t, 1, requests)
+	file := InstalledComponent{Component: components[1], Path: filepath.Join(dir, "words.json")}
+	require.True(t, file.RecordedDownload())
+	file.SHA256 = "another-source"
+	require.False(t, file.RecordedDownload())
+	require.Len(t, VideoPackageFiles(root), len(wanComponents())+len(MiniMaxVideoComponents()))
 	published := wanComponents()
 	require.Len(t, published, 5)
 	for _, c := range published {

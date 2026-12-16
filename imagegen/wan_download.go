@@ -13,6 +13,38 @@ import (
 
 const WanI2VPackageID = "wan-rapid-v10-i2v-fp8"
 
+// VideoPackageFiles lists the managed targets without touching model weights.
+// A configured profile may point elsewhere (e.g. a shared image encoder).
+func VideoPackageFiles(modelsDir string) []InstalledComponent {
+	var files []InstalledComponent
+	for _, pkg := range []struct {
+		id    string
+		parts []Component
+	}{{WanI2VPackageID, wanComponents()}, {MiniMaxVideoPackageID, MiniMaxVideoComponents()}} {
+		for _, part := range pkg.parts {
+			path := filepath.Join(modelsDir, "videos", pkg.id, filepath.Base(part.Filename))
+			files = append(files, InstalledComponent{Component: part, Path: path})
+		}
+	}
+	return files
+}
+
+// RecordedDownload checks only the small local download receipt. A filename
+// alone is insufficient evidence for an origin link on a user-supplied file.
+func (c InstalledComponent) RecordedDownload() bool {
+	info, err := os.Lstat(c.Path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != c.Size {
+		return false
+	}
+	meta, err := os.Lstat(c.Path + ".verified.json")
+	if err != nil || !meta.Mode().IsRegular() || meta.Size() > 4096 {
+		return false
+	}
+	data, err := os.ReadFile(c.Path + ".verified.json")
+	var r receipt
+	return err == nil && json.Unmarshal(data, &r) == nil && r.SHA256 == c.SHA256 && r.Size == c.Size && r.Modified == info.ModTime().UnixNano()
+}
+
 func wanComponents() []Component {
 	const comfy = "Comfy-Org/Wan-2.1"
 	const comfyRev = "d6258323e18f14c60d37899da97ca555f3118259"

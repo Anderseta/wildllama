@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -36,6 +37,10 @@ type imageLibraryComponent struct {
 	CanDelete    bool     `json:"can_delete"`
 	DeleteReason string   `json:"delete_reason,omitempty"`
 
+	// Display metadata only. The path and ID remain the sole file identity.
+	OriginalName   string   `json:"original_name,omitempty"`
+	VideoPackage   string   `json:"video_package,omitempty"`
+	VideoProfiles  []string `json:"video_profiles,omitempty"`
 	videoReference bool
 }
 
@@ -244,6 +249,10 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 	// Include unused components as well as registered pipelines. Bounded traversal
 	// skips incoming downloads, links, and opaque directories; it never recurses
 	// outside the configured model root.
+	videoFiles := map[string]imagegen.InstalledComponent{}
+	for _, part := range imagegen.VideoPackageFiles(config.ModelsDir) {
+		videoFiles[imageLibraryPathKey(part.Path)] = part
+	}
 	visited := 0
 	err = filepath.WalkDir(config.ModelsDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -277,6 +286,22 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 			}
 			return nil
 		}
+		if part, ok := videoFiles[imageLibraryPathKey(path)]; ok {
+			role := part.Role
+			switch role {
+			case "diffusion":
+				role = "diffusion_model"
+			case "wan_vocabulary":
+				role = "tokenizer"
+			}
+			if component := add(path, role); component != nil {
+				component.VideoPackage = filepath.Base(filepath.Dir(part.Path))
+				if part.RecordedDownload() {
+					component.SourceURL = imageLibrarySource(part.Component)
+				}
+			}
+			return nil
+		}
 		extension := strings.ToLower(filepath.Ext(path))
 		if entry.Name() == "wildimage-lora.json" {
 			file, err := os.Open(path)
@@ -289,6 +314,9 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 			if err == nil && filepath.Clean(asset.Path) == filepath.Join(filepath.Dir(path), "adapter"+strings.ToLower(filepath.Ext(asset.Filename))) {
 				if component := add(asset.Path, "lora"); component != nil {
 					component.SourceURL = imageLibrarySource(imagegen.Component{Repo: asset.Repo, Revision: asset.Revision, Filename: asset.Filename})
+					if asset.ID == filepath.Base(filepath.Dir(path)) {
+						component.OriginalName = filepath.Base(asset.Filename)
+					}
 				}
 			}
 		}
@@ -310,13 +338,15 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 	// Video packages live inside the same model tree. Their independently
 	// saved profiles can also reuse an image pipeline's encoder. Keep those
 	// references separate from the image profiles removed with a pipeline.
-	protectVideo := func(path, role string) {
-		if path != "" {
-			if component := components[imageLibraryReferenceKey(path)]; component != nil {
+	protectVideo := func(profile imagegen.Profile, label string) {
+		imageProfileComponents(profile, func(path, role string) {
+			// Include custom paths, missing files and JSON vocabularies too.
+			// Video dependencies never become removable image profile IDs.
+			if component := add(path, role); component != nil {
 				component.videoReference = true
-				component.Roles = appendImageUnique(component.Roles, role)
+				component.VideoProfiles = appendImageUnique(component.VideoProfiles, label)
 			}
-		}
+		})
 	}
 	// MiniMax shares one file across both modes. Wan saves them separately.
 	for _, selection := range []struct{ mode, recipe string }{
@@ -327,7 +357,12 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 			result.Truncated = true
 			continue
 		}
-		imageProfileComponents(p.runtimeProfile(selection.mode).Profile, protectVideo)
+		runtimeProfile := p.runtimeProfile(selection.mode)
+		label := runtimeProfile.Name
+		if selection.recipe == "" {
+			label += " · " + strings.ToUpper(selection.mode)
+		}
+		protectVideo(runtimeProfile.Profile, label)
 	}
 	// Resumption uses the job's original profile even after configuration edits.
 	if v.jobHistoryError != nil {
@@ -335,14 +370,14 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 	}
 	for _, job := range v.jobs {
 		if job.Generation != nil && job.canResumeVideo() {
-			imageProfileComponents(job.Generation.Profile.Profile, protectVideo)
+			protectVideo(job.Generation.Profile.Profile, "Retomada de vídeo")
 		}
 	}
 	for _, component := range result.Components {
 		if len(component.Roles) > 1 {
 			filtered := component.Roles[:0]
 			for _, role := range component.Roles {
-				if role != "unknown" {
+				if role != "unknown" && !(role == "vae" && slices.Contains(component.Roles, "audio_vae")) {
 					filtered = append(filtered, role)
 				}
 			}

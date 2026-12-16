@@ -137,6 +137,42 @@ func TestImageLibraryPipelinePreservesSharedComponentsAndUnrecognizedFiles(t *te
 	}
 }
 
+func TestImageLibraryMediaNamesAndPackages(t *testing.T) {
+	svc, router := imageLibraryFixture(t)
+	root := svc.config.ModelsDir
+	id := strings.Repeat("a", 64)
+	adapter := filepath.Join(root, "loras", id, "adapter.safetensors")
+	require.NoError(t, os.MkdirAll(filepath.Dir(adapter), 0700))
+	require.NoError(t, os.WriteFile(adapter, []byte("fixture"), 0600))
+	meta, err := json.Marshal(imagegen.LoRAAsset{ID: id, Path: adapter, Filename: "files/omni-turbo-8step-fp32.safetensors"})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(adapter), "wildimage-lora.json"), meta, 0600))
+	for _, part := range imagegen.VideoPackageFiles(root) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(part.Path), 0700))
+		require.NoError(t, os.WriteFile(part.Path, []byte("fixture"), 0600))
+	}
+	lib := imageLibraryRead(t, router)
+	require.Len(t, lib.Components, 1+len(imagegen.VideoPackageFiles(root)))
+	for _, item := range lib.Components {
+		require.Equal(t, imageLibraryID(item.Path), item.ID)
+		if item.Path == adapter {
+			require.Equal(t, "adapter.safetensors", item.Name)
+			require.Equal(t, "omni-turbo-8step-fp32.safetensors", item.OriginalName)
+			require.Equal(t, []string{"lora"}, item.Roles)
+			continue
+		}
+		require.Equal(t, filepath.Base(filepath.Dir(item.Path)), item.VideoPackage)
+		require.NotContains(t, item.Roles, "unknown")
+		require.Empty(t, item.SourceURL, "a matching filename alone is not a download receipt")
+		if filepath.Ext(item.Path) == ".json" {
+			require.Equal(t, []string{"tokenizer"}, item.Roles)
+		}
+		if strings.Contains(item.Name, "audio_vae") {
+			require.Equal(t, []string{"audio_vae"}, item.Roles)
+		}
+	}
+}
+
 func TestImageLibraryProtectsSavedVideoProfilesAndResumableJobs(t *testing.T) {
 	service, router := imageLibraryFixture(t)
 	bundle := imageLibraryAddPipeline(t, service, "shared", "")
@@ -163,6 +199,15 @@ func TestImageLibraryProtectsSavedVideoProfilesAndResumableJobs(t *testing.T) {
 		res := imageTestHTTP(router, "PUT", "/api/videos/config?"+query, body, "application/json")
 		require.Equal(t, 200, res.Code, res.Body.String())
 	}
+	before := imageLibraryRead(t, router)
+	byPath := map[string]*imageLibraryComponent{}
+	for _, part := range before.Components {
+		byPath[part.Path] = part
+	}
+	require.NotEmpty(t, byPath[text.Encoder].ProfileIDs)
+	require.Contains(t, byPath[text.Encoder].VideoProfiles, "Wan Rapid v10 · T2V")
+	require.Contains(t, byPath[previous.Diffusion].VideoProfiles, "Retomada de vídeo")
+	require.False(t, byPath[mini.AudioVAE].CanDelete)
 	require.Equal(t, 200, imageLibraryDelete(t, router, map[string]any{"kind": "pipeline", "id": bundle.ID, "revision": revision, "delete_files": true, "confirm_profiles": true}))
 	require.NoFileExists(t, bundle.Profile.DiffusionModel)
 	for _, path := range []string{text.Encoder, wan.Vision, mini.AudioVAE, previous.Diffusion} {
