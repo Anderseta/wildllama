@@ -1,0 +1,31 @@
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -57,2 +57,3 @@
+ #include "name_conversion.h"
++#include "core/wildimage_h3_preview.h"
+ #include "runtime/latent-preview.h"
+@@ -2456,4 +2457,5 @@
+     auto* h3 = wild_h3::active && version == VERSION_MINIMAX_H3
+                    ? dynamic_cast<H3AVFlowDenoiser*>(denoiser.get()) : nullptr;
++    WildH3Preview live_preview(h3 ? std::getenv("WILDLLAMA_H3_PREVIEW") : nullptr);
+     const bool packed_h3 = h3 && h3->video_channels == 24 && denoise_mask.empty() &&
+                            init_latent.dim() == 5 && init_latent.shape()[3] > 24 && init_latent.shape()[4] == 1 &&
+@@ -2938,4 +2940,17 @@
+         // Spectrum writes its next extrapolation into the previous prediction's storage.
+         output.pred = cache_runtime.spectrum_enabled ? denoised : std::move(denoised);
++        if (live_preview.requested() && !output.pred.empty() && output.pred.dim() == 5) {
++            const auto& shape = output.pred.shape();
++            const auto& plan = *wild_h3::active;
++            const int w = plan.index;
++            if (shape[3] >= 24 && shape[2] == plan.local_t && w >= 0 && w < int(plan.windows.size())) {
++                const int start = plan.windows[w].v / 5 * 17;
++                const int from = plan.motion && w ? plan.windows[w-1].v / 5 * 17 + plan.width : start;
++                live_preview.publish(output.pred.data(), int(shape[0]), int(shape[1]), plan.local_t,
++                                     plan.video_prefix(), w + 1, step, int(steps), from,
++                                     std::min(plan.requested, start + plan.width),
++                                     minimax_latent_rgb_proj, minimax_latent_rgb_bias);
++            }
++        }
+         return output;
+     };

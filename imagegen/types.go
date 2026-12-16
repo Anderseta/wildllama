@@ -111,6 +111,7 @@ type Request struct {
 	Video           *VideoOptions    `json:"-"`
 	VoiceReference  []byte           `json:"-"` // Private, normalized WAV for a MiniMax video job.
 	VideoCheckpoint *VideoCheckpoint `json:"-"`
+	VideoProjection *VideoProjection `json:"-"`
 	crop            image.Rectangle
 	Inpaint         *InpaintMask `json:"inpaint,omitempty"`
 	Prompt          string       `json:"prompt"`
@@ -166,6 +167,7 @@ type RunnerStatus struct {
 	Error                        string `json:"error,omitempty"`
 	ConditioningCacheSupported   bool   `json:"conditioning_cache_supported"`
 	MiniMaxVideoWindows          bool   `json:"minimax_video_windows,omitempty"`
+	MiniMaxLiveProjection        bool   `json:"minimax_live_projection,omitempty"`
 	MiniMaxWindowPrompts         bool   `json:"minimax_window_prompts,omitempty"`
 	MiniMaxVideoStaging          bool   `json:"minimax_video_staging,omitempty"`
 	RAMBudgetSupported           bool   `json:"ram_budget_supported"`

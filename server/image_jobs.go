@@ -647,6 +647,22 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		if job.Video.LongEnabled() && !status.MiniMaxVideoWindows {
 			return errors.New("atualize o motor de mídia para habilitar vídeo longo no MiniMax")
 		}
+		if job.Video.LongEnabled() && profile.IsMiniMaxVideo() && status.MiniMaxLiveProjection {
+			// Optional, independent from the checkpoint. If shared memory is
+			// unavailable keep running the original generation without a viewer.
+			if preview := imagegen.NewVideoProjection(); preview != nil {
+				input.VideoProjection = preview
+				v.mu.Lock()
+				job.projection = preview
+				v.mu.Unlock()
+				defer func() {
+					v.mu.Lock()
+					job.projection = nil
+					v.mu.Unlock()
+					preview.Close()
+				}()
+			}
+		}
 		if profile.ModelID == imagegen.WanRapidI2V || job.Video.LongResume() {
 			input.VideoCheckpoint, err = v.prepareVideoCheckpoint(job)
 			if err != nil {

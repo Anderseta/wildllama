@@ -397,6 +397,8 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 	v := s.imageService()
 	jobs := make([]*imageJob, 0)
 	queueOnly := c.Query("queue") == "true"
+	requested := c.Query("projection")
+	var preview *imagegen.VideoProjection
 	v.mu.Lock()
 	for i := len(v.jobs) - 1; i >= 0; i-- {
 		if job := v.jobs[i]; isVideoJob(job) && (!job.HistoryCleared || job.VideoFile != nil) {
@@ -405,6 +407,9 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 			}
 			snapshot := cloneImageJobLocked(job)
 			snapshot.Generation = nil
+			if queueOnly && snapshot.CanProject && job.ID == requested {
+				preview = job.projection
+			}
 			if queueOnly && snapshot.Video != nil {
 				snapshot.Video.Story = ""
 				snapshot.Video.WindowPrompts = nil
@@ -414,7 +419,15 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 	}
 	revision := v.videoRevision
 	v.mu.Unlock()
-	c.JSON(200, gin.H{"jobs": jobs, "gallery_revision": revision})
+	response := gin.H{"jobs": jobs, "gallery_revision": revision}
+	if preview != nil {
+		c.Header("Cache-Control", "no-store")
+		if strip := preview.Next(); strip != nil {
+			response["projection"] = strip
+			response["projection_id"] = requested
+		}
+	}
+	c.JSON(200, response)
 }
 
 // Retain the request identity for retries and any already published video.

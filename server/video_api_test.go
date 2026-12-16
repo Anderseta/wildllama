@@ -370,7 +370,7 @@ func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 			server, svc, router, _, runner := newImageTestService(t)
 			t.Setenv("WILDLLAMA_IMAGES_DIR", svc.root)
 			runner.wait, runner.entered = true, make(chan struct{})
-			runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxVideoWindows: true}
+			runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxVideoWindows: true, MiniMaxLiveProjection: true}
 			p := defaultMiniMaxVideoProfile()
 			weights := svc.config.Profiles[0].DiffusionModel
 			p.Diffusion, p.VAE, p.Encoder, p.AudioVAE = weights, weights, weights, weights
@@ -403,6 +403,12 @@ func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 			queue := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true", nil, "")
 			require.Contains(t, queue.Body.String(), `"can_pause":true`)
 			require.NotContains(t, queue.Body.String(), "voice_digest")
+			require.Contains(t, queue.Body.String(), `"can_project":true`)
+			require.NotNil(t, runner.request.VideoProjection)
+			watch := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true&projection="+job.ID, nil, "")
+			require.Equal(t, 200, watch.Code)
+			require.Equal(t, "no-store", watch.Header().Get("Cache-Control"))
+			require.NotContains(t, watch.Body.String(), `"projection":`)
 			if committed {
 				// Simulate a complete first window published by the native worker.
 				size := job.latentSize()

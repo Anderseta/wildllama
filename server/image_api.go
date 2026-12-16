@@ -139,6 +139,8 @@ type imageAsset struct {
 type imageJob struct {
 	CanPause            bool   `json:"can_pause,omitempty"`
 	VoiceDigest         string `json:"voice_digest,omitempty"`
+	projection          *imagegen.VideoProjection
+	CanProject          bool `json:"can_project,omitempty"`
 	pauseRequested      bool
 	ResumeStep          int     `json:"resume_step,omitempty"`
 	VideoWorkDir        string  `json:"video_work_dir,omitempty"`

@@ -91,20 +91,21 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		var manifest struct {
 			Revision string `json:"revision"`
 			Features struct {
-				QwenStreamSeries     bool `json:"qwen_stream_series"`
-				QwenReferenceGroups  bool `json:"qwen_reference_groups"`
-				ImageSeries          bool `json:"image_series"`
-				ImagePromptSeries    bool `json:"image_prompt_series"`
-				ConditioningCache    bool `json:"conditioning_cache"`
-				MiniMaxVideoWindows  bool `json:"minimax_video_windows"`
-				MiniMaxWindowPrompts bool `json:"minimax_window_prompts,omitempty"`
-				MiniMaxVideoStaging  bool `json:"minimax_video_staging"`
-				RAMBudget            bool `json:"ram_budget"`
-				MOSSEdit             bool `json:"moss_edit"`
-				WanExtendedUMT5      bool `json:"wan_extended_umt5"`
-				WanVideoStaging      bool `json:"wan_video_staging"`
-				WanSageFP8           bool `json:"wan_diffusion_sage_fp8"`
-				InpaintCrop          bool `json:"inpaint_crop"`
+				QwenStreamSeries      bool `json:"qwen_stream_series"`
+				QwenReferenceGroups   bool `json:"qwen_reference_groups"`
+				ImageSeries           bool `json:"image_series"`
+				ImagePromptSeries     bool `json:"image_prompt_series"`
+				ConditioningCache     bool `json:"conditioning_cache"`
+				MiniMaxVideoWindows   bool `json:"minimax_video_windows"`
+				MiniMaxLiveProjection bool `json:"minimax_live_projection"`
+				MiniMaxWindowPrompts  bool `json:"minimax_window_prompts,omitempty"`
+				MiniMaxVideoStaging   bool `json:"minimax_video_staging"`
+				RAMBudget             bool `json:"ram_budget"`
+				MOSSEdit              bool `json:"moss_edit"`
+				WanExtendedUMT5       bool `json:"wan_extended_umt5"`
+				WanVideoStaging       bool `json:"wan_video_staging"`
+				WanSageFP8            bool `json:"wan_diffusion_sage_fp8"`
+				InpaintCrop           bool `json:"inpaint_crop"`
 			} `json:"features"`
 			Files []struct {
 				Name   string `json:"name"`
@@ -158,6 +159,7 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		status.QwenReferenceGroupsSupported = manifest.Features.QwenReferenceGroups && status.QwenStreamSeriesSupported
 		status.ConditioningCacheSupported = manifest.Features.ConditioningCache
 		status.MiniMaxVideoWindows = manifest.Features.MiniMaxVideoWindows
+		status.MiniMaxLiveProjection = manifest.Features.MiniMaxLiveProjection
 		status.MiniMaxWindowPrompts = manifest.Features.MiniMaxWindowPrompts
 		status.MiniMaxVideoStaging = manifest.Features.MiniMaxVideoStaging
 		status.RAMBudgetSupported = manifest.Features.RAMBudget
@@ -1102,6 +1104,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 				cmd.Env = append(cmd.Env, "WILDLLAMA_H3_STORY="+filepath.Join(jobDir, "timeline.txt"))
 			}
 			checkpoint.pass(cmd, "WILDLLAMA_H3_STEP")
+			r.VideoProjection.pass(cmd)
 		}
 		if p.IsWanRapid() && mode != imageRAMCPU && r.Video.AttentionPreference() == WanAttentionSageFP8 {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_WAN_ATTENTION="+WanAttentionSageFP8)
@@ -1440,7 +1443,7 @@ func isolatedEnvironment(config Config, jobDir string) []string {
 	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("WILDIMAGE_CUDA_WAIT")) == "" {
 		overrides["WILDIMAGE_CUDA_WAIT"] = "blocking"
 	}
-	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_H3_WINDOWS", "WILDLLAMA_H3_STORY", "WILDLLAMA_H3_WINDOW_PROMPTS", "WILDLLAMA_H3_STEP", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
+	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_H3_WINDOWS", "WILDLLAMA_H3_STORY", "WILDLLAMA_H3_WINDOW_PROMPTS", "WILDLLAMA_H3_STEP", "WILDLLAMA_H3_PREVIEW", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
 		overrides[key] = ""
 	}
 	// Filter the inherited environment once. Only keys need case folding;

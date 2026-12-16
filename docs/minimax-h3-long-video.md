@@ -105,8 +105,10 @@ The encoder settings and frame quality are the same in each case.
 
 Optional recovery alternates two shared-memory slots after each complete step
 or motion window. One state must fit in 128 MiB. Interrupted jobs can persist
-one committed state on orderly server shutdown. Private voice input cannot be
-resumed. Retry the same job to keep its seed, prompt and profile.
+one committed state on orderly server shutdown. A resumable voice job saves
+its validated sample next to this state and verifies it before resuming.
+Completion or discard removes both. Retry the same job to keep its seed,
+prompt and profile.
 Motion recovery writes only the newly completed ranges for each slot,
 except for the first save after restoring a previous job. The RAM figure
 in the editor covers decoded RGB frames, temporal buffers and recovery
@@ -118,3 +120,19 @@ When diffusion is complete, both modes skip text conditioning and restore
 the finished latent for decoding. The runner checks that the committed
 unit still matches the prepared prompt set before resuming.
 The gallery keeps the timeline and optional storyboard with the output.
+
+## Optional live projection
+
+A running long H3 job with `can_project` supports a viewer through
+`GET /api/videos/jobs?queue=true&projection=<job-id>`. The first request asks
+for a sample. Subsequent polls can return `projection_id` and `projection`
+with RGB8 frames in base64, the native window and step, and the displayed
+frame interval at 24 fps. Missing samples are normal. The queue remains
+usable on older runtimes and when a shared mapping cannot be allocated.
+
+The worker copies selected host predictions into a single 2 MiB anonymous
+mapping only on demand. The HTTP reader uses the runner's MiniMax 24-channel
+RGB coefficients. A slow or absent reader can leave at most one outstanding
+sample. The preview uses no VAE, audio, additional GPU readback, disk cache
+or recovery slot. It works with recovery enabled or disabled. Motion skips
+the pinned prefix. Context shows individual predictions before blending.
