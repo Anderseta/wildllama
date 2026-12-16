@@ -54,11 +54,29 @@ func (p *VideoProjection) Close() {
 	}
 }
 
+// A retry reuses the mapping, but never the previous attempt's predictions.
+// Only call between children, when no native writer can still be publishing.
+func (p *VideoProjection) resetAttempt() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.memory.view != nil {
+		_ = p.memory.view(4, func(data []byte) error {
+			atomic.StoreUint32((*uint32)(unsafe.Pointer(&data[0])), 0)
+			return nil
+		})
+	}
+}
+
 // Next runs on the queue HTTP reader, only when a viewer is open. The
 // page-aligned publication word synchronizes with the native worker. State
 // 0 is idle, 1 gives the worker exclusive write access and 2 gives us a
 // stable sample until we request another. Never return shared slices.
-func (p *VideoProjection) Next() *ProjectionStrip {
+// On opening or resuming a view, discard an already published sample. Leave
+// an in-flight write alone, even when the viewer has been hidden for a while.
+func (p *VideoProjection) Next(fresh bool) *ProjectionStrip {
 	if p == nil || !p.mu.TryLock() {
 		return nil
 	}
@@ -71,7 +89,9 @@ func (p *VideoProjection) Next() *ProjectionStrip {
 		state := (*uint32)(unsafe.Pointer(&data[0]))
 		switch atomic.LoadUint32(state) {
 		case 2:
-			result = projectVideoStrip(data)
+			if !fresh {
+				result = projectVideoStrip(data)
+			}
 			atomic.StoreUint32(state, 1)
 		case 0:
 			atomic.StoreUint32(state, 1)
@@ -108,18 +128,45 @@ func projectVideoStrip(data []byte) *ProjectionStrip {
 		}
 	}
 	bias := [3]float32{f32(352), f32(356), f32(360)}
-	frame.RGB = make([]byte, n*3)
-	for i := range n {
-		var r, g, b float32
-		for c := range weights {
-			v := f32(projectionHeader + 4*(c*n+i))
-			r += v * weights[c][0]
-			g += v * weights[c][1]
-			b += v * weights[c][2]
+	// Every native window ends at 5 + 17*k except the last, whose reported
+	// end is clipped to the requested duration. Drop sampled tail padding
+	// without changing the original plane stride or removing the last view.
+	if pad := (5 - frame.End%17 + 17) % 17; pad > 0 {
+		duration := frame.End - frame.Start
+		span := duration + pad
+		frame.Frames = max(1, (duration*frame.Frames+span/2)/span)
+	}
+	count := frame.Width * frame.Height * frame.Frames
+	frame.RGB = make([]byte, count*3)
+	// Adjacent pixels share weights and the plane stride per channel.
+	// Accumulate in the original channel order, also for an odd last pixel.
+	for i := 0; i < count; i += 2 {
+		var r0, g0, b0, r1, g1, b1 float32
+		pos := projectionHeader + 4*i
+		delta := 4
+		if i+1 == count {
+			delta = 0
 		}
-		frame.RGB[3*i] = projectionByte(r + bias[0])
-		frame.RGB[3*i+1] = projectionByte(g + bias[1])
-		frame.RGB[3*i+2] = projectionByte(b + bias[2])
+		for c := range weights {
+			a := f32(pos)
+			b := f32(pos + delta)
+			r0 += a * weights[c][0]
+			g0 += a * weights[c][1]
+			b0 += a * weights[c][2]
+			r1 += b * weights[c][0]
+			g1 += b * weights[c][1]
+			b1 += b * weights[c][2]
+			pos += 4 * n
+		}
+		dst := 3 * i
+		frame.RGB[dst] = projectionByte(r0 + bias[0])
+		frame.RGB[dst+1] = projectionByte(g0 + bias[1])
+		frame.RGB[dst+2] = projectionByte(b0 + bias[2])
+		if i+1 < count {
+			frame.RGB[dst+3] = projectionByte(r1 + bias[0])
+			frame.RGB[dst+4] = projectionByte(g1 + bias[1])
+			frame.RGB[dst+5] = projectionByte(b1 + bias[2])
+		}
 	}
 	return frame
 }

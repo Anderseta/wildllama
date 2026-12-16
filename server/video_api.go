@@ -422,7 +422,7 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 	response := gin.H{"jobs": jobs, "gallery_revision": revision}
 	if preview != nil {
 		c.Header("Cache-Control", "no-store")
-		if strip := preview.Next(); strip != nil {
+		if strip := preview.Next(c.Query("projection_start") == "1"); strip != nil {
 			response["projection"] = strip
 			response["projection_id"] = requested
 		}

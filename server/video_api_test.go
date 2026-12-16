@@ -405,7 +405,7 @@ func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 			require.NotContains(t, queue.Body.String(), "voice_digest")
 			require.Contains(t, queue.Body.String(), `"can_project":true`)
 			require.NotNil(t, runner.request.VideoProjection)
-			watch := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true&projection="+job.ID, nil, "")
+			watch := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true&projection="+job.ID+"&projection_start=1", nil, "")
 			require.Equal(t, 200, watch.Code)
 			require.Equal(t, "no-store", watch.Header().Get("Cache-Control"))
 			require.NotContains(t, watch.Body.String(), `"projection":`)

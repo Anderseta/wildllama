@@ -9,7 +9,7 @@ import (
 )
 
 func projectionFixture(data []byte, w, h, n int) {
-	for i, value := range []uint32{2, uint32(w), uint32(h), uint32(n), 3, 5, 8, 260, 380} {
+	for i, value := range []uint32{2, uint32(w), uint32(h), uint32(n), 3, 5, 8, 255, 379} {
 		binary.LittleEndian.PutUint32(data[i*4:], value)
 	}
 	put := func(offset int, v float32) { binary.LittleEndian.PutUint32(data[offset:], math.Float32bits(v)) }
@@ -27,26 +27,26 @@ func TestLiveVideoProjectionMailbox(t *testing.T) {
 		t.Skip("anonymous mapping unavailable")
 	}
 	defer p.Close()
-	require.Nil(t, p.Next())
+	require.Nil(t, p.Next(false))
 	require.NoError(t, p.memory.view(projectionBytes, func(data []byte) error {
 		require.Equal(t, uint32(1), binary.LittleEndian.Uint32(data))
 		projectionFixture(data, 1, 1, 2)
 		return nil
 	}))
-	strip := p.Next()
+	strip := p.Next(false)
 	require.NotNil(t, strip)
 	require.Equal(t, []byte{255, 191, 127, 0, 191, 255}, strip.RGB)
 	require.Equal(t, 3, strip.Window)
-	require.Nil(t, p.Next())
+	require.Nil(t, p.Next(false))
 	require.NoError(t, p.memory.view(projectionBytes, func(data []byte) error {
 		require.Equal(t, uint32(1), binary.LittleEndian.Uint32(data))
 		binary.LittleEndian.PutUint32(data, 2)
 		binary.LittleEndian.PutUint32(data[4:], 0xffffffff)
 		return nil
 	}))
-	require.Nil(t, p.Next())
+	require.Nil(t, p.Next(false))
 	p.Close()
-	require.Nil(t, p.Next())
+	require.Nil(t, p.Next(false))
 	require.Equal(t, []byte{255, 191, 127, 0, 191, 255}, strip.RGB)
 }
 
@@ -57,6 +57,69 @@ func TestLiveProjectionRejectsOversizedOrTruncatedSamples(t *testing.T) {
 	require.Nil(t, projectVideoStrip(data[:projectionHeader+1]))
 	binary.LittleEndian.PutUint32(data[12:], 24)
 	require.Nil(t, projectVideoStrip(data))
+}
+
+func TestLiveProjectionReopenAndRetry(t *testing.T) {
+	p := NewVideoProjection()
+	if p == nil {
+		t.Skip("anonymous mapping unavailable")
+	}
+	defer p.Close()
+	publish := func() {
+		require.NoError(t, p.memory.view(projectionBytes, func(data []byte) error {
+			require.Equal(t, uint32(1), binary.LittleEndian.Uint32(data))
+			projectionFixture(data, 1, 1, 2)
+			return nil
+		}))
+	}
+	require.Nil(t, p.Next(true))
+	publish()
+	require.Nil(t, p.Next(true), "reopening must skip a stale publication")
+	publish()
+	require.NotNil(t, p.Next(false))
+	publish()
+	p.resetAttempt()
+	require.NoError(t, p.memory.view(4, func(data []byte) error {
+		require.Zero(t, binary.LittleEndian.Uint32(data))
+		return nil
+	}))
+	require.Nil(t, p.Next(false))
+	publish()
+	require.NotNil(t, p.Next(false))
+}
+
+func TestLiveProjectionPlanarRGBWithTrimmedTail(t *testing.T) {
+	// 48 requested frames align to 56 in the native worker. The last
+	// motion window contains only 9 new frames and 8 frames of padding.
+	const n = 13 * 11 * 3
+	data := make([]byte, projectionHeader+24*n*4)
+	projectionFixture(data, 13, 11, 3)
+	binary.LittleEndian.PutUint32(data[28:], 39)
+	binary.LittleEndian.PutUint32(data[32:], 48)
+	for off := 64; off < len(data); off += 4 {
+		binary.LittleEndian.PutUint32(data[off:], math.Float32bits(float32((off%97)-48)/96))
+	}
+	strip := projectVideoStrip(data)
+	require.NotNil(t, strip)
+	require.Equal(t, 2, strip.Frames)
+	// Scalar reference uses the original, untrimmed spacing for every channel.
+	f := func(off int) float32 { return math.Float32frombits(binary.LittleEndian.Uint32(data[off:])) }
+	want := make([]byte, 13*11*2*3)
+	for i := range want {
+		var sum float32
+		for c := range 24 {
+			sum += f(projectionHeader+4*(c*n+i/3)) * f(64+4*(3*c+i%3))
+		}
+		want[i] = projectionByte(sum + f(352+4*(i%3)))
+	}
+	require.Equal(t, want, strip.RGB)
+	// Just one useful frame left. A single odd plane must not read past
+	// the end or use a truncated input stride.
+	binary.LittleEndian.PutUint32(data[32:], 40)
+	last := projectVideoStrip(data)
+	require.NotNil(t, last)
+	require.Equal(t, 1, last.Frames)
+	require.Equal(t, want[:13*11*3], last.RGB)
 }
 
 func BenchmarkLiveProjection(b *testing.B) {

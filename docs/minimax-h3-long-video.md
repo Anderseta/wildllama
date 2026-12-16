@@ -125,7 +125,9 @@ The gallery keeps the timeline and optional storyboard with the output.
 
 A running long H3 job with `can_project` supports a viewer through
 `GET /api/videos/jobs?queue=true&projection=<job-id>`. The first request asks
-for a sample. Subsequent polls can return `projection_id` and `projection`
+for a sample. Include `&projection_start=1` only on opening or resuming a
+viewer to discard a stale publication. Each new runner attempt also resets
+the mailbox before startup. Subsequent polls can return `projection_id` and `projection`
 with RGB8 frames in base64, the native window and step, and the displayed
 frame interval at 24 fps. Missing samples are normal. The queue remains
 usable on older runtimes and when a shared mapping cannot be allocated.
@@ -136,3 +138,4 @@ RGB coefficients. A slow or absent reader can leave at most one outstanding
 sample. The preview uses no VAE, audio, additional GPU readback, disk cache
 or recovery slot. It works with recovery enabled or disabled. Motion skips
 the pinned prefix. Context shows individual predictions before blending.
+The reader trims sampled padding at the requested end of the final window.

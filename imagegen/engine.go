@@ -1159,6 +1159,9 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		message = "Reiniciando o gerador com carregamento antecipado dos kernels CUDA."
 	}
 	log.mu.Lock()
+	if r.VideoProjection != nil && log.wan.attempt > 0 {
+		r.VideoProjection.resetAttempt()
+	}
 	log.counterPhase, log.loadPhase = "", ""
 	if r.Video != nil {
 		log.wan.restart(p.CFGScale)
@@ -1169,7 +1172,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		}
 	}
 	log.lines = log.lines[:0]
-	log.emit(Progress{Phase: "starting", Message: message}, true)
+	log.emit(Progress{Phase: "starting", Message: message, VideoAttempt: log.wan.attempt}, true)
 	log.mu.Unlock()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start image runner: %w", err)
