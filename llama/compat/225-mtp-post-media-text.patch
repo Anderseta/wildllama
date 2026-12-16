@@ -1,0 +1,172 @@
+diff --git a/common/mtp-state.h b/common/mtp-state.h
+index 7856f7a..ea77bc7 100644
+--- a/common/mtp-state.h
++++ b/common/mtp-state.h
+@@ -8,6 +8,23 @@
+ #include <limits>
+ #include <vector>
+ 
++// Visual M-RoPE rows are not addressable by linear text position. Only
++// re-anchor after a completed text batch followed by its exact successor.
++// Never infer a predecessor from the last (possibly repeated) visual index.
++struct common_mtp_visual_tail {
++    bool after_media = false;
++    bool previous_text = false;
++
++    bool advance(bool media, bool linear_text, int64_t first, int64_t pending) {
++        if (media) { after_media = true; }
++        const bool resume = after_media && previous_text && linear_text && !media &&
++                            first > 0 && pending == first - 1;
++        previous_text = after_media && linear_text && !media;
++        if (resume) { *this = {}; }
++        return resume;
++    }
++};
++
+ // Host carryover used to feed the MTP head. This is separate from the target
+ // SSM/KV and from the draft KV, and must follow a conversation checkpoint too.
+ struct common_mtp_state {
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index babe11f..ba758ea 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1669,6 +1669,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+     std::vector<float> zero_h; // immutable start row, allocated once
+     std::vector<bool> position_tracking;
++    std::vector<common_mtp_visual_tail> visual_tail;
+     std::vector<bool> start_zero;
+ 
+     std::vector<int32_t> i_batch_beg;
+@@ -1809,6 +1810,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             n_seq == 1 && !chain_heads && !is_mem_shared && llama_model_n_swa(llama_get_model(ctx_dft)) == 0;
+         zero_h.assign(n_embd, 0.0f);
+         position_tracking.assign(n_seq, true);
++        visual_tail.resize(n_seq);
+         start_zero.assign(n_seq, false);
+ 
+         i_last.assign(n_seq, -1);
+@@ -1988,6 +1990,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             // reusable prefix whose h provenance cannot be established.
+             position_tracking[seq_id] = position_tracking[seq_id] && unitary &&
+                 (start_zero[seq_id] || (first_pos > 0 && state_can_resume(seq_id, first_pos)));
++            if (position_tracking[seq_id]) {
++                visual_tail[seq_id] = {};
++            } else if (!device_state_enabled) {
++                bool media = false, text = unitary && first_pos > 0;
++                for (int i = first; i <= last; ++i) {
++                    const auto & token = batch_in.tokens[i];
++                    media |= token.embd.data != nullptr;
++                    text &= token.id >= 0 && !token.embd.data && !token.state.data && token.seq_ids_extra.empty();
++                }
++                // On success at(first_pos-1) is exactly pending_row(), so
++                // catch-up inputs do not change. begin_record then replaces
++                // all untracked rows, retaining only that text predecessor.
++                const auto & saved = state[seq_id];
++                if (visual_tail[seq_id].advance(media, text, first_pos, saved.pending_pos) &&
++                    !saved.positions.empty() && saved.positions.back() == saved.pending_pos) {
++                    position_tracking[seq_id] = true;
++                }
++            }
+         }
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+         // The constructor configures unmasked nextn output: all raw target
+@@ -2407,6 +2427,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         } else if (!state[seq_id].load(data, uint32_t(n_embd), llama_n_batch(params.ctx_tgt))) { return false; }
+         position_tracking[seq_id] = true;
++        visual_tail[seq_id] = {};
+         start_zero[seq_id] = false;
+         i_last[seq_id] = -1;
+         // Single-head Qwen MTP does not allocate chain_h. Only chained-head
+diff --git a/tests/test-mtp-carry-state.cpp b/tests/test-mtp-carry-state.cpp
+index 1ab3d90..59b80ae 100644
+--- a/tests/test-mtp-carry-state.cpp
++++ b/tests/test-mtp-carry-state.cpp
+@@ -33,6 +33,26 @@ static void require(bool value, const char * message) { if (!value) { throw std:
+ 
+ int main() {
+     try {
++        common_mtp_visual_tail tail;
++        require(!tail.advance(false, true, 12, 11), "unrelated gap accepted");
++        require(!tail.advance(true, false, 12, 11), "image accepted");
++        require(!tail.advance(false, true, 15, 14), "visual predecessor accepted");
++        require(!tail.advance(false, true, 20, 18), "skipped text predecessor accepted");
++        require(!tail.advance(true, false, 24, 23), "second image accepted");
++        require(!tail.advance(false, true, 27, 26), "second image did not reset continuity");
++        common_mtp_state carry(2);
++        carry.positions = {27, 28};
++        carry.verify = {1, 2, 3, 4};
++        carry.finish_record();
++        require(tail.advance(false, true, 29, carry.pending_pos), "post-media text not recovered");
++        require(carry.begin_record(29, 1), "verified predecessor unavailable");
++        carry.positions[0] = 29; carry.verify = {5, 6}; carry.finish_record();
++        std::vector<uint8_t> checkpoint;
++        common_mtp_state restored(2);
++        require(carry.save(checkpoint, 8) && restored.load(checkpoint, 2, 8) &&
++                restored.can_resume(30) && restored.at(29)[0] == 5 && restored.at(28)[0] == 3 &&
++                !restored.can_resume(28), "invalid post-image checkpoint");
++        require(!tail.advance(false, true, 30, 29), "reused stale reanchor flag");
+         common_mtp_state state(4);
+         require(state.begin_record(0, 3), "start record rejected");
+         for (int i = 0; i < 3; ++i) {
+diff --git a/tests/test-mtp-state.cpp b/tests/test-mtp-state.cpp
+index edf0652..f58f571 100644
+--- a/tests/test-mtp-state.cpp
++++ b/tests/test-mtp-state.cpp
+@@ -536,6 +536,38 @@ int main(int argc, char ** argv) {
+             return 0;
+         }
+         auto model = tiny_model();
++        {
++            session visual(model.get());
++            visual.prefill({11,12});
++            common_batch media(visual.target.get());
++            std::vector<float> image(2*dim, 0.1f);
++            llama_pos pos[4] = {2, 2, 2, 0};
++            media.add_embd({image.data(), 1, dim}, pos, 0, false);
++            pos[2] = 3;
++            media.add_embd({image.data()+dim, 1, dim}, pos, 0, false);
++            auto submit = [&](common_batch & batch) {
++                require(llama_process(visual.target.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
++                        "visual target failed");
++                require(common_speculative_process(visual.spec.get(), batch), "visual draft failed");
++            };
++            submit(media);
++            require(!common_speculative_can_resume(visual.spec.get(), 0, 3), "ambiguous visual prefix reused");
++            for (int i = 3; i <= 4; ++i) {
++                common_batch text(visual.target.get());
++                text.add(13+i, i, 0, true);
++                submit(text);
++            }
++            require(common_speculative_can_resume(visual.spec.get(), 0, 5), "text tail not recovered");
++            auto saved = visual.save();
++            visual.process(19, 5);
++            const auto expected = visual.logits();
++            const auto expected_state = visual.save();
++            visual.clear();
++            require(visual.restore(saved), "post-image restore failed");
++            visual.process(19, 5);
++            require(visual.logits() == expected, "post-image logits changed");
++            equal(visual.save(), expected_state, "post-image draft or target changed");
++        }
+         test_cache_only_catchup(model.get(), 32, false, 3);
+         test_cache_only_catchup(model.get(), 32, false, 64);
+         require(llama_model_size(model.get()) < 4*1024*1024, "fixture exceeds 4 MiB");
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index ef4e1d2..c91b04f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3143,6 +3143,12 @@ private:
+             // Capture the small auxiliary state first, then recheck physical RAM
+             // before the large target/draft vectors. It is already resident and
+             // must not be charged as another pending allocation by the check.
++            // Do not displace a usable pre-image checkpoint with an
++            // unresumable one or copy the large KV buffers just to discard them.
++            if (slot.can_speculate() && slot.prompt.tokens.has_media() &&
++                !common_speculative_can_resume(spec.get(), slot.id, slot.prompt.tokens.pos_next(prefix_tokens))) {
++                return;
++            }
+             common_speculative_get_state(spec.get(), slot.id, cur.data_spec.mutable_buffer());
+             if (!checkpoint_ram_admit(state_bytes)) { return; }
+             // Memory admission and capture refer to the same unevaluated batch.
