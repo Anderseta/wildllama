@@ -55,8 +55,10 @@ those cycles. They do not establish trained-model tokens/s or SGLang parity.
 
 ## Incremental local chat checkpoints
 
-Set `WILDLLAMA_CHAT_CHECKPOINT_INCREMENTAL=1` on the WildLlama daemon to enable
-incremental saves for eligible local chat sessions. The default is 0. The first
+Native runners with both streaming restore and checkpoint sizing support
+enable incremental writes automatically. Set
+`WILDLLAMA_CHAT_CHECKPOINT_INCREMENTAL=0` to opt out, or `1` to opt in on
+older compatible runners. The first
 save writes a regular keyframe. Later saves stream the target, recurrent
 checkpoints, draft and speculative state to a bounded encoder. Each record
 contains either original bytes or an exactly compared span of the keyframe.
@@ -64,10 +66,30 @@ A changing header or tensor length can move a reusable span within the file.
 The encoder uses about 640 KiB of host buffers and index storage.
 
 Each published delta references one immutable SHA-256-named keyframe for that
-session and runtime. The existing disk and per-snapshot limits apply. Restore
-validates both files, expands into a temporary ordinary slot within the disk
-budget, and calls the same native restore used for full snapshots. A large
+session and runtime. The encoded file is limited by free pool space, and the
+decoded state has its own cap. Current readers stream from the verified pair.
+Older readers expand into a temporary slot within the disk budget. A large
 delta triggers rotation to a full keyframe on the next eligible save.
 Disabling incremental writes still allows existing deltas to be restored.
 Incremental saving trades CPU comparisons and keyframe reads for fewer bytes
-written. Restoration needs temporary disk space and a complete slot write.
+written. The disk pool still defaults to 2 GiB. The streaming reader can use
+up to two thirds of the pool for one logical snapshot, subject to any explicit
+handoff limit. Target state and draft state take precedence over optional
+edit checkpoints. The server checks native eligibility and reserves only the
+estimated bytes before reclaiming any other session. Split GGUF snapshots
+use the ordered shard digests instead of temporary load aliases.
+
+## Resident MoE experiments
+
+Compare the same warm prompts and sampling settings in isolated runners.
+The following switches are opt-in. They leave the configured cache size intact.
+
+- `WILDLLAMA_MOE_ROUTE_TIMING=1` samples CPU wait, missing experts and
+  upload bytes per layer. Wait time includes outstanding work on that stream.
+- `WILDLLAMA_MOE_ROUTE_LAYER=N` selects one layer for the existing Blackwell
+  single-bank path. Unsupported layouts use the shared bank.
+- `WILDLLAMA_MOE_PACK_UPLOADS=1` groups destination slots for resident expert
+  transfers without changing the routing decisions.
+- `WILDLLAMA_MOE_FLOW_DEPTH=1` compares proposal depths using elapsed time
+  per committed token and transfer volume. It backs off after losing probes.
+  Changing the proposal count can change a sampled sequence even at fixed seed.

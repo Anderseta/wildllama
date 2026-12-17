@@ -29,10 +29,11 @@ type imageHandoffConfig struct {
 	directory, auth string
 	budget          int64
 	directRestore   bool
+	checkpointProbe bool
 }
 
-func newImageHandoff(launch llamaServerLaunchConfig, split bool) *imageHandoffConfig {
-	if split || launch.embedding || launch.decision || launch.numParallel != 1 || launch.config.ManifestDigest == "" ||
+func newImageHandoff(launch llamaServerLaunchConfig, unstableSplit bool) *imageHandoffConfig {
+	if unstableSplit || launch.embedding || launch.decision || launch.numParallel != 1 || launch.config.ManifestDigest == "" ||
 		gpuNativeEnvironment(launch.opts, "LLAMA_ARG_SLOT_SAVE_PATH") != "" || launch.extraEnvs["LLAMA_ARG_SLOT_SAVE_PATH"] != "" {
 		return nil
 	}
@@ -60,7 +61,8 @@ func newImageHandoff(launch llamaServerLaunchConfig, split bool) *imageHandoffCo
 		}
 	}
 	cfg := &imageHandoffConfig{directory: dir, auth: rand.Text(), budget: mib << 20,
-		directRestore: os.Getenv("WILDLLAMA_CHECKPOINT_DIRECT_READ") != "0" && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_CHECKPOINT_DIRECT_READ")}
+		checkpointProbe: NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_CHECKPOINT_PROBE"),
+		directRestore:   os.Getenv("WILDLLAMA_CHECKPOINT_DIRECT_READ") != "0" && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_CHECKPOINT_DIRECT_READ")}
 	// A service that crashed cannot restore its in-memory receipt. Only the
 	// lock owner can remove a stale checkpoint, including across processes.
 	if lock, err := cfg.lock(); err == nil {
@@ -127,8 +129,15 @@ func (s *llamaServerRunner) imageKey() ([32]byte, nativeRuntimeFeatureIdentity, 
 	if err != nil {
 		return zero, id, err
 	}
+	config := s.launch.config
 	args := append([]string(nil), s.cmd.Args...)
+	if key, ok := s.launch.splitIdentity[config.DraftModelPath]; ok {
+		config.DraftModelPath = key
+	}
 	for i := 1; i < len(args); i++ {
+		if key, ok := s.launch.splitIdentity[args[i]]; ok {
+			args[i] = key
+		}
 		if args[i-1] == "--port" {
 			args[i] = ""
 		}
@@ -145,7 +154,7 @@ func (s *llamaServerRunner) imageKey() ([32]byte, nativeRuntimeFeatureIdentity, 
 	for _, gpu := range s.launch.gpus {
 		devices = append(devices, gpu.Library+"/"+gpu.ID)
 	}
-	data, err := json.Marshal([]any{s.launch.config, s.launch.opts.Runner, args, env, devices})
+	data, err := json.Marshal([]any{config, s.launch.opts.Runner, args, env, devices})
 	return sha256.Sum256(data), id, err
 }
 
@@ -154,14 +163,27 @@ func (s *llamaServerRunner) handoffAction(ctx context.Context, action string) (i
 }
 
 func (s *llamaServerRunner) handoffActionBudget(ctx context.Context, action string, budget int64) (int64, error) {
-	return s.handoffActionWithBase(ctx, action, budget, "")
+	return s.handoffActionWithBase(ctx, action, budget, "", 0)
 }
 
-func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action string, budget int64, base string) (int64, error) {
+func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action string, budget int64, base string, encoded int64) (int64, error) {
 	cfg := s.launch.handoff
 	fields := map[string]any{"filename": handoffFile, "handoff_auth": cfg.auth, "image_budget": budget}
+	if action == "probe" {
+		if !cfg.checkpointProbe {
+			return 0, errors.New("checkpoint sizing unavailable")
+		}
+		action = "save"
+		fields["checkpoint_probe"] = true
+	}
 	if base != "" {
 		fields["checkpoint_base"] = base
+		if encoded > 0 {
+			if !cfg.checkpointProbe || encoded > budget || action != "save" {
+				return 0, errors.New("unsupported incremental checkpoint limit")
+			}
+			fields["checkpoint_bytes"] = encoded
+		}
 	}
 	body, _ := json.Marshal(fields)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/slots/0?action=%s", s.port, action), bytes.NewReader(body))

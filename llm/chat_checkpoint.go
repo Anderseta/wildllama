@@ -22,6 +22,7 @@ const checkpointBudgetEnv = "WILDLLAMA_CHAT_CHECKPOINT_MIB"
 type chatCheckpoint struct {
 	directory, owner, runtime string
 	budget, maxFile           int64
+	incremental               bool
 	restored                  bool
 }
 
@@ -64,9 +65,18 @@ func (s *llamaServerRunner) checkpoint(id string) *chatCheckpoint {
 		}
 		s.checkpointRuntime = runtime
 	}
+	capBytes := min(cfg.budget, limit/3)
+	// Older readers need a third slot to materialize a delta. The streaming
+	// reader does not. Preserve an explicit handoff ceiling, including opt-out.
+	if cfg.directRestore && cfg.checkpointProbe {
+		capBytes = min(cfg.budget, limit/2)
+		if _, explicit := os.LookupEnv(handoffBudgetEnv); !explicit && cfg.budget == 1024<<20 {
+			capBytes = limit * 2 / 3
+		}
+	}
 	return &chatCheckpoint{directory: filepath.Join(filepath.Dir(cfg.directory), ".chat-checkpoints"),
 		owner: fmt.Sprintf("%x", sha256.Sum256([]byte(id))), runtime: s.checkpointRuntime,
-		budget: limit, maxFile: min(cfg.budget, limit/3)}
+		budget: limit, maxFile: capBytes, incremental: cfg.directRestore && cfg.checkpointProbe}
 }
 
 // A runner's loaded weights, libraries and launch configuration are immutable.
@@ -173,10 +183,10 @@ func (c *chatCheckpoint) files() ([]checkpointFile, int64, error) {
 // The runner semaphore protects the single native slot. The interprocess handoff
 // lock protects its fixed scratch filename across daemon and image transitions.
 // A timeout may leave the native writer running until the process exits.
-func (s *llamaServerRunner) checkpointIO(ctx context.Context, action string, maxFile int64, lock *os.File, scratch, base string) (int64, error) {
+func (s *llamaServerRunner) checkpointIO(ctx context.Context, action string, maxFile int64, lock *os.File, scratch, base string, encoded int64) (int64, error) {
 	child, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
-	n, err := s.handoffActionWithBase(child, action, maxFile, base)
+	n, err := s.handoffActionWithBase(child, action, maxFile, base, encoded)
 	if err != nil && child.Err() != nil && s.done != nil {
 		go func() { <-s.done; os.Remove(scratch); os.Remove(scratch + ".base"); lock.Close() }()
 		return 0, errCheckpointWriterActive
@@ -272,7 +282,7 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 		if c.revoked() {
 			return nil, nil
 		}
-		n, err := s.checkpointIO(ctx, "restore", c.maxFile, lock, scratch, digest)
+		n, err := s.checkpointIO(ctx, "restore", c.maxFile, lock, scratch, digest, 0)
 		if errors.Is(err, errCheckpointWriterActive) {
 			release = false
 			return nil, err
@@ -289,7 +299,7 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 			}
 			// Reset the native slot before it can serve the next chat, even
 			// when the requesting client disconnected during the restore.
-			if _, clearErr := s.checkpointIO(ctx, "erase", c.maxFile, lock, scratch, ""); clearErr != nil {
+			if _, clearErr := s.checkpointIO(ctx, "erase", c.maxFile, lock, scratch, "", 0); clearErr != nil {
 				if errors.Is(clearErr, errCheckpointWriterActive) {
 					release = false
 				}
@@ -349,9 +359,6 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 	if err != nil {
 		return
 	}
-	if !c.reserveSaveSpace(files, used) {
-		return
-	}
 	os.Remove(scratch + ".base")
 	// The client can close its stream after receiving the final token. A
 	// completed turn with a native save in flight still needs publication.
@@ -363,17 +370,54 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 		return
 	}
 	f.Close()
-	n, err := s.checkpointIO(ctx, "save", c.maxFile, lock, scratch, base)
-	if errors.Is(err, errCheckpointDeltaSave) && !c.revoked() {
-		// Encoded literals and record headers can exceed the cap even when the raw slot fits.
+	saveLimit := min(c.maxFile, c.budget-used)
+	var n int64
+	// Try a bounded delta in free space first. Its decoded size can exceed
+	// free disk space because the new reader reconstructs it as a stream.
+	if base != "" && saveLimit > 0 && (saveLimit == c.maxFile || c.incremental) {
+		var encoded int64
+		if saveLimit < c.maxFile {
+			encoded = saveLimit
+		}
+		n, err = s.checkpointIO(ctx, "save", c.maxFile, lock, scratch, base, encoded)
+	} else {
 		base = ""
-		n, err = s.checkpointIO(ctx, "save", c.maxFile, lock, scratch, base)
+	}
+	if (base == "" || errors.Is(err, errCheckpointDeltaSave)) && !c.revoked() {
+		base = ""
+		// Remove any incomplete delta before budgeting the full retry.
+		if err != nil && os.Truncate(scratch, 0) != nil {
+			return
+		}
+		if saveLimit < c.maxFile && cfg.checkpointProbe {
+			_, _, retained := c.protectedCheckpoint(files)
+			limit := min(c.maxFile, c.budget-retained)
+			if limit <= 0 {
+				return
+			}
+			needed, probeErr := s.checkpointIO(ctx, "probe", limit, lock, scratch, "", 0)
+			if errors.Is(probeErr, errCheckpointWriterActive) {
+				release = false
+				return
+			}
+			if probeErr != nil || needed <= 0 || needed > limit || c.revoked() {
+				return
+			}
+			saveLimit = needed
+			if !c.reserveSaveSpace(files, used, needed) {
+				return
+			}
+		}
+		if saveLimit <= 0 {
+			return
+		}
+		n, err = s.checkpointIO(ctx, "save", saveLimit, lock, scratch, "", 0)
 	}
 	if errors.Is(err, errCheckpointWriterActive) {
 		release = false
 		return
 	}
-	if err != nil || n <= 0 || n > c.maxFile || c.revoked() {
+	if err != nil || n <= 0 || n > saveLimit || c.revoked() {
 		return
 	}
 	sum, err := handoffChecksum(saveCtx, scratch, n)

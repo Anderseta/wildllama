@@ -20,6 +20,7 @@ type StatusWriter struct {
 	lastCUDAReservation    string // previous CUDA denial, protected by activityMu
 	kvReserveDiagnostic    string // previous complete runner line, protected by activityMu
 	activity               RuntimeActivity
+	weightSamples          map[uint64]weightSample // protected by activityMu
 	activeRuntimeRequests  int
 	activeRuntimeRequestID string
 	memoryErrorMu          sync.Mutex

@@ -1,0 +1,600 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 3b7bd40..521f496 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1492,7 +1492,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+ #else
+                    "",
+ #endif
+-                   R"json("WILDLLAMA_KV_HOST_MIB","WILDLLAMA_QWEN4_LOOP","WILDLLAMA_FP8_KV","WILDLLAMA_GRAPH_VARIANTS_MIB","WILDLLAMA_DRY_BACKEND","WILDLLAMA_DECODE_OVERLAP","WILDLLAMA_MTP_DEVICE_STATE","WILDLLAMA_MTP_DEVICE_STATE_MIB","GGML_CUDA_DENSE_OPT","WILDLLAMA_KV_CACHE_PAGING","WILDLLAMA_VERIFY_DEVICE_MIB","WILDLLAMA_PREFIX_DISK_PAGE_CACHE_MIB","WILDLLAMA_PAGED_ATTENTION","WILDLLAMA_COMPUTE_GROWTH","WILDLLAMA_COMPACT_ATTN_MASK","WILDLLAMA_CUDA_POOL_TRIM","WILDLLAMA_PAGED_DRAFT","WILDLLAMA_MMPROJ_ON_DEMAND","WILDLLAMA_PREFIX_RAM_ADAPTIVE","WILDLLAMA_GDN_COMPACT_ROLLBACK","WILDLLAMA_MTP_SELECTIVE_CATCHUP","WILDLLAMA_GPU_THINKING_SAMPLE","WILDLLAMA_CUDA_IQ3_COLUMN_REUSE","WILDLLAMA_MTP_BLOCK_VERIFY","WILDLLAMA_MTP_BLOCK_PREVIEW","WILDLLAMA_CUDA_Q4_HEAD_SINGLE","WILDLLAMA_MTP_PROPOSAL_TUNE","WILDLLAMA_MTP_DYNAMIC_VOCAB","WILDLLAMA_MTP_GPU_DISTRIBUTION","WILDLLAMA_GDN_COMPACT_EXTENDED","WILDLLAMA_CUDA_IQ3_FAST_SIGN","WILDLLAMA_MTP_GPU_VERIFY","WILDLLAMA_MTP_PACKED_HEAD","WILDLLAMA_GDN_REUSE_REPLAY","WILDLLAMA_NGRAM_FEEDBACK","WILDLLAMA_CUDA_TOKEN_REUSE","WILDLLAMA_CUDA_L2_REUSE","WILDLLAMA_IMAGE_HANDOFF_MIB","WILDLLAMA_EXACT_GPU_TOP_K","WILDLLAMA_MTP_EDIT_LOOKUP","WILDLLAMA_MTP_REUSE_TARGET_FENCE","WILDLLAMA_MTP_RESPONSE_LOOKUP","WILDLLAMA_MTP_AUTO_STRATEGY","WILDLLAMA_MTP_EARLY_STOP","WILDLLAMA_SINGLE_PREFILL_TUNE","WILDLLAMA_CHECKPOINT_DIRECT_READ"]})json");
++                   R"json("WILDLLAMA_CHECKPOINT_PROBE","WILDLLAMA_KV_HOST_MIB","WILDLLAMA_QWEN4_LOOP","WILDLLAMA_FP8_KV","WILDLLAMA_GRAPH_VARIANTS_MIB","WILDLLAMA_DRY_BACKEND","WILDLLAMA_DECODE_OVERLAP","WILDLLAMA_MTP_DEVICE_STATE","WILDLLAMA_MTP_DEVICE_STATE_MIB","GGML_CUDA_DENSE_OPT","WILDLLAMA_KV_CACHE_PAGING","WILDLLAMA_VERIFY_DEVICE_MIB","WILDLLAMA_PREFIX_DISK_PAGE_CACHE_MIB","WILDLLAMA_PAGED_ATTENTION","WILDLLAMA_COMPUTE_GROWTH","WILDLLAMA_COMPACT_ATTN_MASK","WILDLLAMA_CUDA_POOL_TRIM","WILDLLAMA_PAGED_DRAFT","WILDLLAMA_MMPROJ_ON_DEMAND","WILDLLAMA_PREFIX_RAM_ADAPTIVE","WILDLLAMA_GDN_COMPACT_ROLLBACK","WILDLLAMA_MTP_SELECTIVE_CATCHUP","WILDLLAMA_GPU_THINKING_SAMPLE","WILDLLAMA_CUDA_IQ3_COLUMN_REUSE","WILDLLAMA_MTP_BLOCK_VERIFY","WILDLLAMA_MTP_BLOCK_PREVIEW","WILDLLAMA_CUDA_Q4_HEAD_SINGLE","WILDLLAMA_MTP_PROPOSAL_TUNE","WILDLLAMA_MTP_DYNAMIC_VOCAB","WILDLLAMA_MTP_GPU_DISTRIBUTION","WILDLLAMA_GDN_COMPACT_EXTENDED","WILDLLAMA_CUDA_IQ3_FAST_SIGN","WILDLLAMA_MTP_GPU_VERIFY","WILDLLAMA_MTP_PACKED_HEAD","WILDLLAMA_GDN_REUSE_REPLAY","WILDLLAMA_NGRAM_FEEDBACK","WILDLLAMA_CUDA_TOKEN_REUSE","WILDLLAMA_CUDA_L2_REUSE","WILDLLAMA_IMAGE_HANDOFF_MIB","WILDLLAMA_EXACT_GPU_TOP_K","WILDLLAMA_MTP_EDIT_LOOKUP","WILDLLAMA_MTP_REUSE_TARGET_FENCE","WILDLLAMA_MTP_RESPONSE_LOOKUP","WILDLLAMA_MTP_AUTO_STRATEGY","WILDLLAMA_MTP_EARLY_STOP","WILDLLAMA_SINGLE_PREFILL_TUNE","WILDLLAMA_CHECKPOINT_DIRECT_READ"]})json");
+             exit(0);
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index dfc266b..94caf1b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4762,7 +4762,7 @@ ggml_status llama_context::graph_compute(
+         weights->report(/*periodic=*/ true);
+         if (llama_runtime_activity::enabled()) {
+             const auto stats = weights->stats(weight_guard);
+-            llama_runtime_activity::ram(stats.resident, stats.limit, stats.bytes_read, stats.h2d_bytes);
++            llama_runtime_activity::ram(stats.activity_id, stats.resident, stats.limit, stats.bytes_read, stats.h2d_bytes);
+         }
+     }
+     if (status != GGML_STATUS_SUCCESS) {
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 2c21fe7..39764c8 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cerrno>
+ #include <cstdlib>
+ #include <cstring>
+@@ -285,6 +286,10 @@ bool device_tensor(const ggml_tensor * tensor) {
+ }
+ 
+ struct llama_model_ram_cache::impl {
++    const uint64_t activity_id = [] {
++        static std::atomic<uint64_t> next{1};
++        return next.fetch_add(1, std::memory_order_relaxed);
++    }();
+     struct region;
+     struct page {
+         region * owner;
+@@ -1026,7 +1031,7 @@ struct llama_model_ram_cache::impl {
+         if (required > limit) { throw std::runtime_error("MoE RAM cache: this operation needs more weight pages than the limit"); }
+         if (!missing && !promote) { return; }
+         llama_runtime_activity::scope activity("reading_weights");
+-        llama_runtime_activity::ram(resident, limit + mapped_charge, bytes_read, h2d_bytes);
++        llama_runtime_activity::ram(activity_id, resident, limit + mapped_charge, bytes_read, h2d_bytes);
+ #ifdef _WIN32
+         size_t pending = missing;
+ #endif
+@@ -1235,7 +1240,7 @@ struct llama_model_ram_cache::impl {
+             }
+             elapsed(start, io_wait_us);
+             bytes_read += got;
+-            llama_runtime_activity::ram(resident, limit + mapped_charge, bytes_read, h2d_bytes);
++            llama_runtime_activity::ram(activity_id, resident, limit + mapped_charge, bytes_read, h2d_bytes);
+             if (got < job.read.required) { throw std::runtime_error("MoE RAM cache: truncated queued GGUF read"); }
+             start = clock();
+             if (pooled) {
+@@ -1536,7 +1541,7 @@ bool llama_model_ram_cache::lock_all_weights(bool (*progress)(float, void *), vo
+         std::vector<impl::row_window>().swap(entry.r->windows);
+     }
+     LLAMA_LOG_INFO("moe_ram: locked all %.2f MiB of managed host weights; no weight reads during inference\n", done / 1048576.0);
+-    llama_runtime_activity::ram(done, p.limit, p.bytes_read, p.h2d_bytes);
++    llama_runtime_activity::ram(p.activity_id, done, p.limit, p.bytes_read, p.h2d_bytes);
+     return true;
+ #else
+     GGML_UNUSED(progress); GGML_UNUSED(user);
+@@ -1664,6 +1669,7 @@ llama_model_ram_stats llama_model_ram_cache::stats(const std::unique_lock<std::m
+     llama_model_ram_stats result;
+     result.mapped_expert_charge = p.mapped_charge;
+     result.mapped_expert_demand = p.mapped_demand;
++    result.activity_id = p.activity_id;
+     result.limit = p.limit + p.mapped_charge; result.resident = p.resident; result.peak = p.peak;
+     result.hits = p.hits; result.misses = p.misses; result.bytes_read = p.bytes_read;
+     result.expert_page_misses = p.expert_page_misses;
+@@ -2367,7 +2373,7 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+     }
+     guard.backend = nullptr;
+     p.elapsed(start, p.h2d_us);
+-    llama_runtime_activity::ram(p.resident, p.limit + p.mapped_charge, p.bytes_read, p.h2d_bytes);
++    llama_runtime_activity::ram(p.activity_id, p.resident, p.limit + p.mapped_charge, p.bytes_read, p.h2d_bytes);
+     return true;
+ }
+ bool llama_model_ram_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, size_t src_offset, size_t dst_offset, size_t size) {
+@@ -2539,7 +2545,7 @@ bool llama_model_ram_cache::copy_rows(ggml_backend_t backend, const ggml_tensor
+     if (!api->end(upload->queue,backend)) { throw std::runtime_error("MoE row upload: incomplete batch"); }
+     guard.complete = true;
+     p.elapsed(started,p.h2d_us);
+-    llama_runtime_activity::ram(p.resident,p.limit + p.mapped_charge,p.bytes_read,p.h2d_bytes);
++    llama_runtime_activity::ram(p.activity_id, p.resident,p.limit + p.mapped_charge,p.bytes_read,p.h2d_bytes);
+     return true;
+ }
+ std::unique_lock<std::mutex> llama_model_ram_cache::acquire() { return std::unique_lock<std::mutex>(pimpl->compute_mutex); }
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+index 38ef91b..719c0d3 100644
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -23,6 +23,7 @@ struct llama_model_ram_copy {
+ 
+ // A model-owned, locked host-weight cache. KV and compute buffers are not charged.
+ struct llama_model_ram_stats {
++    uint64_t activity_id = 0;
+     size_t limit = 0, resident = 0, peak = 0;
+     uint64_t hits = 0, misses = 0, bytes_read = 0, read_calls = 0, evicted_pages = 0, eviction_calls = 0;
+     uint64_t expert_page_misses = 0, engram_page_misses = 0;
+diff --git a/src/llama-moe-cache-upload.h b/src/llama-moe-cache-upload.h
+index 4388d09..7e91585 100644
+--- a/src/llama-moe-cache-upload.h
++++ b/src/llama-moe-cache-upload.h
+@@ -2,6 +2,8 @@
+ 
+ #include "llama-moe-copy-plan.h"
+ 
++#include <algorithm>
++#include <cstdlib>
+ #include <limits>
+ #include <stdexcept>
+ #include <vector>
+@@ -60,6 +62,24 @@ size_t llama_moe_upload_normal_cache(
+                 llama_moe_append_copy(copies, copy);
+                 bytes += copy.size;
+             });
++            // Whole-expert fills have distinct destination slots. Reorder
++            // only the descriptors within each bank, never the route IDs,
++            // victim selection or slot map. Adjacent slots then share DMA
++            // even when their source experts are not adjacent.
++            static const bool pack = [] {
++                const char * v = std::getenv("WILDLLAMA_MOE_PACK_UPLOADS");
++                return v && v[0] == '1' && !v[1];
++            }();
++            if (pack && !pending_moves && fills.size() >= 2 && ram->fully_resident()) {
++                for (auto first = copies.begin(); first != copies.end();) {
++                    auto last = first + 1;
++                    while (last != copies.end() && first->dst == last->dst) { ++last; }
++                    std::sort(first, last, [](const auto & a, const auto & b) {
++                        return a.dst_offset < b.dst_offset;
++                    });
++                    first = last;
++                }
++            }
+             if (((part == llama_moe_upload_part::down || part == llama_moe_upload_part::independent) &&
+                     ram->copy_batch(backend, copies, true, true)) ||
+                     ram->copy_batch(backend, copies, true)) {
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 9fa0fa9..12ee038 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -472,6 +472,7 @@ struct llama_moe_cache::impl {
+ 
+     struct layer {
+         std::unique_ptr<registered_layer> transfer;
++        uint64_t route_us = 0, calls = 0, misses = 0, bytes = 0;
+         int32_t ig = -1;                    // -1 if the layer is not cached
+         int32_t fixed_offset = -1;
+         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
+@@ -858,6 +859,9 @@ struct llama_moe_cache::impl {
+         const int ahead = bounded("WILDLLAMA_MOE_PRECOPY", 0, 3);
+         size_t register_left = size_t(map_mib) << 20;
+         const auto * transport = std::getenv("WILDLLAMA_MOE_TRANSPORT");
++        // Select a profiled layer within the normal single-bank budget.
++        // Invalid or unavailable choices fall back to the shared SLRU.
++        const int preferred_layer = bounded("WILDLLAMA_MOE_ROUTE_LAYER", -1, int(layers.size()) - 1);
+         for (group & g : groups) {
+             const device & d = devices[g.id];
+             const int32_t n_expert  = g.ref[0]->ne[2];
+@@ -932,6 +936,7 @@ struct llama_moe_cache::impl {
+                                                           dynamic / int(g.layers.size());
+                 const int slots = std::min({128, n_expert / 2, std::max(32, per_layer)});
+                 for (int il : g.layers) {
++                    if (blackwell && !multi && preferred_layer >= 0 && il != preferred_layer) { continue; }
+                     if (!api || api->version != 1 || (!mode && !batch && strcmp(transport, "direct"))) { break; }
+                     if (mode && (slots < n_expert_used || dynamic - slots - 1 < std::min(n_expert, 32*n_expert_used))) { break; }
+                     auto weights = llama_moe_cache_layer_experts(model.layers[il]);
+@@ -1778,7 +1783,7 @@ struct llama_moe_cache::impl {
+             return false;
+         }
+         const int32_t il = it->second;
+-        const layer & l = layers[il];
++        layer & l = layers[il];
+         group & g = groups[l.ig];
+         if (next_down) { throw std::runtime_error("MoE cache: unconsumed deferred upload"); }
+ 
+@@ -1822,6 +1827,12 @@ struct llama_moe_cache::impl {
+             !g.slru.key_of.empty();
+         int32_t predicted = -1;
+         registered_layer::tags data;
++        static const bool profile_routes = [] {
++            const char * option = std::getenv("WILDLLAMA_MOE_ROUTE_TIMING");
++            return option && !std::strcmp(option, "1");
++        }();
++        const bool measure = profile_routes && ids.size() <= size_t(4*n_expert_used);
++        const int64_t start_route = measure ? ggml_time_us() : 0;
+         {
+             llama_moe_wait_sample::scope wait(wait_sample, llama_moe_wait::cache_route, ggml_nbytes(sel));
+             if (g.compact) { transfer->fetch(backend, g, data); }
+@@ -1830,6 +1841,7 @@ struct llama_moe_cache::impl {
+             ggml_backend_synchronize(backend);
+         }
+ 
++        if (measure) { l.route_us += ggml_time_us() - start_route; }
+         const auto * shape = sel->op == GGML_OP_RESHAPE ? sel->src[0] : nullptr;
+         const bool direct_prefill = shape && shape->ne[1] > max_batch;
+         if (llama_expert_trace::enabled() && shape) {
+@@ -1946,6 +1958,16 @@ struct llama_moe_cache::impl {
+                 backend, model.ram_cache.get(), device.batch_uploads, l.experts, g.banks, uploads, upload_plan,
+                 down ? llama_moe_upload_part::before_down : llama_moe_upload_part::all, projection, &uploads != &fills);
+         }
++        if (measure) {
++            ++l.calls;
++            l.misses += fills.size();
++            l.bytes += bytes;
++            if ((l.calls & (l.calls - 1)) == 0 && l.calls >= 64) {
++                LLAMA_LOG_INFO("moe_route: layer=%d calls=%llu wait_us=%llu misses=%llu h2d=%llu\n", il,
++                    (unsigned long long) l.calls, (unsigned long long) l.route_us,
++                    (unsigned long long) l.misses, (unsigned long long) l.bytes);
++            }
++        }
+         if (wait_sample) { wait_sample->add_cache_routes(n_hit, fills.size()); }
+ 
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+diff --git a/src/llama-runtime-activity.h b/src/llama-runtime-activity.h
+index 11548c4..a31aee0 100644
+--- a/src/llama-runtime-activity.h
++++ b/src/llama-runtime-activity.h
+@@ -79,12 +79,14 @@ inline int layer(const char * tensor_name) {
+     return std::sscanf(tensor_name,"blk.%d.",&result) == 1 ? result : -1;
+ }
+ 
+-inline void ram(uint64_t used, uint64_t limit, uint64_t ssd, uint64_t h2d) {
++inline void ram(uint64_t id, uint64_t used, uint64_t limit, uint64_t ssd, uint64_t h2d) {
+     if (!enabled()) { return; }
+-    static thread_local int64_t last = 0;
++    // Throttle independently even when target and draft run on the same thread.
++    static thread_local int64_t tick[16] = {};
++    auto & last = tick[id % 16];
+     const int64_t now = ggml_time_us(); if (now - last < 250000) { return; } last = now;
+-    std::fprintf(stderr,"wildllama_activity {\"kind\":\"memory\",\"stage\":\"ram\",\"memory\":{\"ram_bytes\":%llu,\"ram_limit_bytes\":%llu,\"ssd_bytes\":%llu,\"h2d_bytes\":%llu}}\n",
+-                 (unsigned long long) used,(unsigned long long) limit,(unsigned long long) ssd,(unsigned long long) h2d);
++    std::fprintf(stderr,"wildllama_activity {\"kind\":\"memory\",\"stage\":\"ram\",\"memory\":{\"cache_id\":%llu,\"ram_bytes\":%llu,\"ram_limit_bytes\":%llu,\"ssd_bytes\":%llu,\"h2d_bytes\":%llu}}\n",
++                 (unsigned long long) id,(unsigned long long) used,(unsigned long long) limit,(unsigned long long) ssd,(unsigned long long) h2d);
+ }
+ inline bool cuda_snapshot_due() {
+     if (!enabled()) { return false; }
+diff --git a/tests/test-server-mtp-depth.cpp b/tests/test-server-mtp-depth.cpp
+index fe9e196..4e27677 100644
+--- a/tests/test-server-mtp-depth.cpp
++++ b/tests/test-server-mtp-depth.cpp
+@@ -14,6 +14,13 @@ static void check(bool condition, const char * message) {
+ }
+ 
+ int main() {
++    {
++        server_mtp_depth flow;
++        for (int i = 0; i < 80; ++i) {
++            check(flow.choose(2000, 2, false, true) == 2, "premature depth probe");
++            flow.observe(100, 3, 4096);
++        }
++    }
+     for (int ceiling = 2; ceiling <= 4; ++ceiling) {
+         server_mtp_depth flow;
+         for (int i = 0; i < 160; ++i) {
+diff --git a/tests/test-slot-encoded-limit.cpp b/tests/test-slot-encoded-limit.cpp
+new file mode 100644
+index 0000000..22d9b21
+--- /dev/null
++++ b/tests/test-slot-encoded-limit.cpp
+@@ -0,0 +1,38 @@
++#include "../tools/server/server-slot-delta.h"
++
++#include <iostream>
++#include <string>
++
++// Run in a private temporary directory.
++int main(int argc, char ** argv) {
++    if (argc != 2) { return 2; }
++    const auto path = std::filesystem::path(argv[1]) / "delta-fixture.bin";
++    const std::string digest(64, 'a');
++    const std::string state(131072, 'x');
++    {
++        std::ofstream base(std::filesystem::path(path).concat(".base"), std::ios::binary);
++        base.write(state.data(), state.size());
++        if (!base) { return 3; }
++    }
++    {
++        server_slot_delta writer(path, digest, state.size(), 128);
++        std::ostream wire(&writer);
++        if (!wire.write(state.data(), state.size()) || writer.finish() > 128) { return 4; }
++    }
++    {
++        server_slot_delta_input reader(path, digest, state.size());
++        std::istream wire(&reader);
++        std::string output(state.size(), ' ');
++        if (!wire.read(output.data(), output.size()) || output != state) { return 5; }
++    }
++    {
++        server_slot_delta writer(path, digest, state.size(), 128);
++        std::ostream wire(&writer);
++        const std::string other(state.size(), 'y');
++        if (wire.write(other.data(), other.size())) { return 6; }
++    }
++    if (std::filesystem::file_size(path) > 128) { return 7; }
++    std::filesystem::remove(path);
++    std::filesystem::remove(std::filesystem::path(path).concat(".base"));
++    std::puts("PASS bounded streaming delta, exact recovery and oversized literals");
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index c91b04f..da6abe9 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3062,6 +3062,12 @@ private:
+         const size_t draft_bytes = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0;
+         const size_t state_bytes = server_checkpoint_add_bytes(target_bytes, draft_bytes);
+         const int64_t prefix_tokens = slot.prompt.n_tokens() - n_tokens_cur;
++        // Test the auxiliary state before compacting, admitting or superseding
++        // checkpoints. A rejected candidate must never displace a usable prefix.
++        if (slot.can_speculate() &&
++            !common_speculative_can_resume(spec.get(), slot.id, slot.prompt.tokens.pos_next(prefix_tokens))) {
++            return;
++        }
+         const bool adaptive = checkpoint_ram_adaptive();
+         if (adaptive && server_checkpoint_prefer_replay(prefix_tokens, state_bytes, params_base.checkpoint_min_step,
+                 slot.task->tokens.has_media() || slot.prompt.tokens.has_media())) {
+@@ -3143,12 +3149,6 @@ private:
+             // Capture the small auxiliary state first, then recheck physical RAM
+             // before the large target/draft vectors. It is already resident and
+             // must not be charged as another pending allocation by the check.
+-            // Do not displace a usable pre-image checkpoint with an
+-            // unresumable one or copy the large KV buffers just to discard them.
+-            if (slot.can_speculate() && slot.prompt.tokens.has_media() &&
+-                !common_speculative_can_resume(spec.get(), slot.id, slot.prompt.tokens.pos_next(prefix_tokens))) {
+-                return;
+-            }
+             common_speculative_get_state(spec.get(), slot.id, cur.data_spec.mutable_buffer());
+             if (!checkpoint_ram_admit(state_bytes)) { return; }
+             // Memory admission and capture refer to the same unevaluated batch.
+@@ -3214,9 +3214,9 @@ private:
+     }
+ 
+     // returns false if the appendix could not be written completely
+-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written, std::ostream * sink = nullptr) const {
++    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written, std::ostream * sink, size_t skip) const {
+         n_written = 0;
+-        if (slot.prompt.checkpoints.empty()) {
++        if (skip >= slot.prompt.checkpoints.size()) {
+             return true;
+         }
+         std::ofstream file;
+@@ -3228,11 +3228,12 @@ private:
+         }
+         const uint32_t magic   = SLOT_CKPT_MAGIC;
+         const uint32_t version = SLOT_CKPT_VERSION;
+-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
++        const uint32_t count   = (uint32_t) (slot.prompt.checkpoints.size() - skip);
+         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+         ckpt_write(ofs, &version, sizeof(version), n_written);
+         ckpt_write(ofs, &count,   sizeof(count),   n_written);
+         for (const auto & cur : slot.prompt.checkpoints) {
++            if (skip) { --skip; continue; }
+             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+@@ -3641,6 +3642,7 @@ private:
+ 
+                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+                     std::vector<uint8_t> draft_state;
++                    size_t skip_checkpoints = 0;
+                     if (const uint64_t budget = task.slot_action.image_budget) {
+                         // Bound every component before opening the destination. Header
+                         // allowances cover the length prefixes of the on-disk format.
+@@ -3655,13 +3657,23 @@ private:
+                         if (ok && ctx_dft) {
+                             ok = fits(llama_state_seq_get_size_ext(ctx_dft, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE));
+                         }
+-                        for (const auto & ck : slot->prompt.checkpoints) {
+-                            if (!(ok = ok && fits(64) && fits(ck.data_tgt.size()) && fits(ck.data_dft.size()) && fits(ck.data_spec.size()))) { break; }
+-                        }
+                         if (ok) {
+                             common_speculative_get_state(spec.get(), slot->id, draft_state);
+                             ok = fits(draft_state.size());
+                         }
++                        // Preserve the complete target, draft and carry. Only include a
++                        // suffix of optional edit checkpoints within the remaining budget.
++                        skip_checkpoints = slot->prompt.checkpoints.size();
++                        for (auto it = slot->prompt.checkpoints.rbegin(); ok && it != slot->prompt.checkpoints.rend(); ++it) {
++                            const auto before = left;
++                            if (!fits(64) || !fits(it->data_tgt.size()) || !fits(it->data_dft.size()) ||
++                                !fits(it->data_spec.size()) || 50.0 + (budget - left) * (2000.0 / (256u << 20)) >=
++                                    slot->image_prefill_ms_per_token * slot->prompt.tokens.size()) {
++                                left = before;
++                                break;
++                            }
++                            --skip_checkpoints;
++                        }
+                         // Estimate the round-trip I/O at 256 MiB/s and add a small
+                         // fixed cost. Keep short/cheap prompts on the normal path.
+                         const double io_ms = 50.0 + (budget - left) * (2000.0 / (256u << 20));
+@@ -3670,13 +3682,26 @@ private:
+                             send_error(task, "Image handoff skipped: prefix too small, cheap or over budget", ERROR_TYPE_INVALID_REQUEST);
+                             break;
+                         }
++                        if (task.slot_action.checkpoint_probe) {
++                            auto res = std::make_unique<server_task_result_slot_save_load>();
++                            res->id = task.id;
++                            res->id_slot = id_slot;
++                            res->filename = filename;
++                            res->is_save = true;
++                            res->n_tokens = slot->prompt.tokens.size();
++                            res->n_bytes = budget - left;
++                            res->t_ms = (ggml_time_us() - t_start) / 1000.0;
++                            queue_results.send(std::move(res));
++                            break;
++                        }
+                     }
+                     size_t stored = 0;
+                     try {
+                         std::unique_ptr<server_slot_delta> delta;
+                         if (!task.slot_action.checkpoint_base.empty()) {
+                             delta = std::make_unique<server_slot_delta>(std::filesystem::u8path(filepath),
+-                                    task.slot_action.checkpoint_base, task.slot_action.image_budget);
++                                    task.slot_action.checkpoint_base, task.slot_action.image_budget,
++                                    task.slot_action.checkpoint_bytes);
+                         }
+                         std::ostream stream(delta.get());
+                         auto * sink = delta ? &stream : nullptr;
+@@ -3687,7 +3712,7 @@ private:
+                                 return bool(static_cast<std::ostream *>(user)->write(static_cast<const char *>(data),n));
+                             }, sink) : llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot->id, ids, count);
+                         size_t checkpoints = 0, draft = 0;
+-                        if (!nwrite || !save_slot_checkpoints(filepath,*slot,checkpoints,sink) ||
++                        if (!nwrite || !save_slot_checkpoints(filepath,*slot,checkpoints,sink,skip_checkpoints) ||
+                             !save_slot_draft(filepath,*slot,draft,std::move(draft_state),task.slot_action.image_budget != 0,sink)) {
+                             throw std::runtime_error("Incomplete slot checkpoint");
+                         }
+@@ -5107,8 +5132,12 @@ private:
+                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
+                                 }
+ 
+-                                if (pos_min >= pos_min_thold) {
+-                                    // search for a context checkpoint
++                                const bool need_carry = slot.can_speculate() &&
++                                    !common_speculative_can_resume(spec.get(), slot.id,
++                                        slot.prompt.tokens.pos_next(has_new_tokens ? n_past : n_past - 1));
++                                if (pos_min >= pos_min_thold || need_carry) {
++                                    // A successful probe installs the selected carry just once.
++                                    const bool check_carry = slot.can_speculate();
+                                     const auto it = std::find_if(
+                                         slot.prompt.checkpoints.rbegin(),
+                                         slot.prompt.checkpoints.rend(),
+@@ -5119,7 +5148,22 @@ private:
+                                             if (cur.pos_max > pos_next) {
+                                                 return false;
+                                             }
+-                                            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
++                                            if (!(cur.pos_min < pos_min_thold || cur.pos_min == 0)) { return false; }
++                                            if (!check_carry) { return true; }
++                                            if (cur.n_tokens <= 0 || cur.n_tokens > n_prefix || !cur.data_tgt.size() ||
++                                                (ctx_dft && !cur.data_dft.size())) { return false; }
++                                            // Probe the small carry newest first, before touching either KV.
++                                            // Native restore failures must still reset both sides transactionally.
++                                            const auto end = std::min(pos_next, std::max(cur.pos_min + 1, cur.pos_max));
++                                            const size_t past = std::min(slot.prompt.tokens.size_up_to_pos(end), (size_t) cur.n_tokens);
++                                            if (!past || past > size_t(n_prefix) || past >= slot.task->n_tokens()) { return false; }
++                                            const common_state_view candidate{cur.data_tgt, cur.data_dft, cur.data_spec};
++                                            try {
++                                                return common_speculative_set_state(spec.get(), slot.id, candidate.spec) &&
++                                                    common_speculative_can_resume(spec.get(), slot.id, slot.prompt.tokens.pos_next(past));
++                                            } catch (const std::exception &) {
++                                                return false;
++                                            }
+                                         }
+                                     );
+ 
+@@ -5138,7 +5182,7 @@ private:
+                                                     return ctx_dft ? llama_state_seq_set_data_ext(ctx_dft, src, size, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : size_t(0);
+                                                 },
+                                                 [&](const std::vector<uint8_t> & data) {
+-                                                    if (!common_speculative_set_state(spec.get(), slot.id, data)) {
++                                                    if (!check_carry && !common_speculative_set_state(spec.get(), slot.id, data)) {
+                                                         throw std::runtime_error("invalid speculative checkpoint state");
+                                                     }
+                                                 },
+@@ -8081,6 +8125,8 @@ void server_routes::init_routes() {
+ 
+ static bool parse_checkpoint_options(const json & data, server_task & task) {
+     task.slot_action.image_budget = data.value("image_budget", uint64_t(0));
++    task.slot_action.checkpoint_probe = data.value("checkpoint_probe", false);
++    if (task.slot_action.checkpoint_probe && !task.slot_action.image_budget) { return false; }
+     if (data.contains("checkpoint_base")) {
+         const auto digest = data.value("checkpoint_base", std::string());
+         if (!std::getenv("WILDLLAMA_IMAGE_HANDOFF_AUTH") || !task.slot_action.image_budget ||
+@@ -8088,6 +8134,8 @@ static bool parse_checkpoint_options(const json & data, server_task & task) {
+             return false;
+         }
+         task.slot_action.checkpoint_base = digest;
++        task.slot_action.checkpoint_bytes = data.value("checkpoint_bytes", uint64_t(0));
++        if (task.slot_action.checkpoint_bytes > task.slot_action.image_budget) { return false; }
+     }
+     return true;
+ }
+diff --git a/tools/server/server-mtp-depth.h b/tools/server/server-mtp-depth.h
+index 8706e1a..62d0c2f 100644
+--- a/tools/server/server-mtp-depth.h
++++ b/tools/server/server-mtp-depth.h
+@@ -43,6 +43,7 @@ class server_mtp_depth {
+         // rounds in the same context bucket, with one transition discarded.
+         int best = 0, candidate = 0, remaining = 0, rounds = 0;
+         bool ascending = false;
++        int holds = 0;
+         void reset_flow(int ceiling) {
+             best = ceiling; rounds = 0; remaining = 0; candidate = 0;
+         }
+@@ -56,18 +57,28 @@ class server_mtp_depth {
+                 // even if the alternative transferred fewer bytes.
+                 if (probe.us_per_token() < winner.us_per_token() *
+                         (winner.traffic > 0 && probe.traffic / probe.tokens <
+-                         0.85 * winner.traffic / winner.tokens ? 0.965 : 0.93)) {
++                         0.85 * winner.traffic / winner.tokens ? 0.93 : 0.90)) {
+                     best = candidate;
++                    holds = 0;
++                } else {
++                    holds = holds < 2 ? holds + 1 : 2;
+                 }
+                 rounds = 0;
+                 return;
+             }
+             const bool rejects = winner.tokens < (1.0 + 0.40 * best) * winner.weight;
+-            if (++rounds < (rejects && best > 1 ? 12 : 40)) { return; }
++            // If the second proposal is rarely confirmed, measure the
++            // cheaper arm early. Avoid recurring probes on a clear winner.
++            // Decisions still compare elapsed time per committed token.
++            const bool weak_second = best == 2 && winner.tokens < 1.9 * winner.weight;
++            const bool strong = best == ceiling && (ceiling == 2 ? !weak_second :
++                winner.tokens >= (1.0 + .78 * best) * winner.weight);
++            const int interval = rejects && best > 1 ? 12 : weak_second ? 24 : strong ? 96 : 40;
++            if (++rounds < interval * (1 << (rejects ? 0 : holds))) { return; }
+             ascending = best == 1 || (best < ceiling && !ascending && !rejects);
+             candidate = best + (ascending ? 1 : -1);
+             depths[candidate] = {};
+-            remaining = 8;
++            remaining = 12;
+         }
+ 
+         std::array<cost, 5> depths{};
+diff --git a/tools/server/server-slot-delta.h b/tools/server/server-slot-delta.h
+index d842954..089c854 100644
+--- a/tools/server/server-slot-delta.h
++++ b/tools/server/server-slot-delta.h
+@@ -23,7 +23,7 @@ class server_slot_delta final : public std::streambuf {
+     static constexpr size_t stride = block / 4;
+     std::vector<anchor> anchors = std::vector<anchor>(32768);
+     std::vector<char> buffer = std::vector<char>(block), reference = std::vector<char>(block);
+-    uint64_t predicted = 0, base_size = 0, logical = 0, physical = 0, limit;
++    uint64_t predicted = 0, base_size = 0, logical = 0, physical = 0, limit, encoded_limit;
+     size_t used = 0;
+ 
+     static uint64_t signature(const char *bytes) {
+@@ -36,7 +36,7 @@ class server_slot_delta final : public std::streambuf {
+         return anchors[(value * UINT64_C(11400714819323198485)) >> 49];
+     }
+     void emit(const char *data, size_t size) {
+-        if (size > limit - physical) {
++        if (size > encoded_limit - physical) {
+             throw std::runtime_error("checkpoint delta exceeds budget");
+         }
+         out.write(data, size);
+@@ -120,9 +120,10 @@ class server_slot_delta final : public std::streambuf {
+     }
+ 
+   public:
+-    server_slot_delta(const std::filesystem::path &path, const std::string &digest, uint64_t max_bytes)
++    server_slot_delta(const std::filesystem::path &path, const std::string &digest, uint64_t max_bytes, uint64_t max_encoded = 0)
+         : base(std::filesystem::path(path).concat(".base"), std::ios::binary),
+-          out(path, std::ios::binary | std::ios::trunc), limit(max_bytes) {
++          out(path, std::ios::binary | std::ios::trunc), limit(max_bytes),
++          encoded_limit(max_encoded ? std::min(max_bytes, max_encoded) : max_bytes) {
+         if (!base || !out || digest.size() != 64) {
+             throw std::runtime_error("checkpoint delta files unavailable");
+         }
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index ce3a88e..72f4452 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -204,6 +204,8 @@ struct server_task {
+         std::string filename;
+         std::string filepath;
+         uint64_t image_budget = 0;
++        bool checkpoint_probe = false;
++        uint64_t checkpoint_bytes = 0;
+         std::string checkpoint_base;
+     };
+     slot_action slot_action;

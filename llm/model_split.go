@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -208,4 +209,36 @@ func linkSplitModelFile(src, dst string) error {
 
 	removeDst = false
 	return nil
+}
+
+// Split aliases are randomized per launch. Only content-addressed shards may
+// share state across launches; preserve file order and include the draft.
+func splitIdentities(split splitModelLaunch, files []string, config LlamaServerConfig) (map[string]string, bool) {
+	if len(split.dirs) == 0 {
+		return nil, true
+	}
+	keys := make(map[string]string, len(split.dirs))
+	bind := func(alias string, parts []string) bool {
+		if len(parts) < 2 {
+			return true
+		}
+		h := sha256.New()
+		for _, p := range parts {
+			digest, ok := strings.CutPrefix(filepath.Base(p), "sha256-")
+			if !ok || len(digest) != 64 {
+				return false
+			}
+			raw, err := hex.DecodeString(digest)
+			if err != nil {
+				return false
+			}
+			h.Write(raw)
+		}
+		keys[alias] = fmt.Sprintf("split-sha256:%x", h.Sum(nil))
+		return true
+	}
+	if !bind(split.modelPath, files) || !bind(split.draftModelPath, append([]string{config.DraftModelPath}, config.DraftModelShardPaths...)) || len(keys) != len(split.dirs) {
+		return nil, false
+	}
+	return keys, true
 }

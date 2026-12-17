@@ -183,3 +183,18 @@ func TestLlamaServerRunnerRemovesSplitDirs(t *testing.T) {
 		t.Fatalf("runner retained %d cleaned split directories", len(runner.splitDirs))
 	}
 }
+
+func TestSplitCheckpointIdentity(t *testing.T) {
+	a, b := "sha256-"+strings.Repeat("a", 64), "sha256-"+strings.Repeat("b", 64)
+	key := func(alias string, files ...string) string {
+		keys, ok := splitIdentities(splitModelLaunch{modelPath: alias, dirs: []string{"tmp"}}, files, LlamaServerConfig{})
+		if !ok {
+			return ""
+		}
+		return keys[alias]
+	}
+	first := key("random1", a, b)
+	if first == "" || first != key("random2", a, b) || first == key("random1", b, a) || key("random1", a, "mutable.gguf") != "" {
+		t.Fatal("invalid split checkpoint identity")
+	}
+}

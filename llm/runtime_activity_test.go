@@ -86,3 +86,18 @@ func TestRuntimeActivityConcurrentPollingAndBoundedHistory(t *testing.T) {
 		t.Fatal("history is not bounded")
 	}
 }
+
+func TestTargetDraftMemorySnapshots(t *testing.T) {
+	w := &StatusWriter{}
+	for _, line := range []string{
+		`{"cache_id":1,"ram_bytes":100,"ram_limit_bytes":200,"ssd_bytes":500,"h2d_bytes":600}`,
+		`{"cache_id":2,"ram_bytes":0,"ram_limit_bytes":8,"ssd_bytes":20,"h2d_bytes":30}`,
+		`{"cache_id":1,"ram_bytes":90,"ram_limit_bytes":200,"ssd_bytes":500,"h2d_bytes":800}`,
+	} {
+		w.observeActivity([]byte(`wildllama_activity {"kind":"memory","stage":"ram","memory":` + line + "}\n"))
+	}
+	m := w.ActivitySnapshot().Memory
+	if m == nil || m.RAMBytes != 90 || m.RAMLimitBytes != 200 || m.SSDBytes != 520 || m.H2DBytes != 830 {
+		t.Fatalf("memory=%+v", m)
+	}
+}

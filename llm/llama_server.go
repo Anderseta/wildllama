@@ -204,7 +204,8 @@ type llamaServerRunner struct {
 type llamaServerLaunchConfig struct {
 	handoff              *imageHandoffConfig
 	modelPath            string
-	modelBlobPath        string // first GGUF before the runner's numbered split links
+	splitIdentity        map[string]string // load-specific hard link -> ordered immutable shard set
+	modelBlobPath        string            // first GGUF before the runner's numbered split links
 	modelArch            string
 	draftType            string
 	projectors           []string
@@ -1376,6 +1377,7 @@ func NewLlamaServerRunner(
 	if err != nil {
 		return nil, err
 	}
+	identity, stableSplits := splitIdentities(splitModel, modelFiles, config)
 	config.DraftModelPath = splitModel.draftModelPath
 
 	gpuLibs := ml.LibraryPaths(gpus)
@@ -1416,6 +1418,7 @@ func NewLlamaServerRunner(
 	launch := llamaServerLaunchConfig{
 		modelPath:     splitModel.modelPath,
 		modelBlobPath: modelFiles[0],
+		splitIdentity: identity,
 		modelArch:     arch,
 		modelExperts:  f.KV().ExpertCount(),
 		draftType:     draftType,
@@ -1434,7 +1437,7 @@ func NewLlamaServerRunner(
 		extraEnvs:     cloneStringMap(serverEnvs),
 	}
 
-	launch.handoff = newImageHandoff(launch, len(splitModel.dirs) > 0)
+	launch.handoff = newImageHandoff(launch, !stableSplits)
 	s := &llamaServerRunner{
 		client:           newLlamaServerHTTPClient(),
 		status:           status,
@@ -2543,6 +2546,46 @@ func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
 func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatRequest) (string, error) {
 	response, err := s.applyChatTemplate(ctx, req, false, "", 0)
 	return response.Prompt, err
+}
+
+// CountChatInput uses the same multimodal parser as generation. Its result
+// already includes template, media and markers. An older backend can decline.
+func (s *llamaServerRunner) CountChatInput(ctx context.Context, req ChatRequest) (int, bool, error) {
+	data, err := s.llamaServerChatRequest(req, false)
+	if err != nil {
+		return 0, false, err
+	}
+	wire, err := encodeLlamaServerChatRequest(data)
+	if err != nil {
+		return 0, false, err
+	}
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions/input_tokens", s.port)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, wire)
+	if err != nil {
+		return 0, false, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	res, err := s.httpClient().Do(httpReq)
+	if err != nil {
+		return 0, false, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed || res.StatusCode == http.StatusNotImplemented {
+		return 0, false, nil
+	}
+	if res.StatusCode != http.StatusOK {
+		return 0, false, fmt.Errorf("native input token count returned HTTP %d", res.StatusCode)
+	}
+	var reply struct {
+		Tokens *int `json:"input_tokens"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(&reply); err != nil {
+		return 0, false, err
+	}
+	if reply.Tokens == nil || *reply.Tokens <= 0 {
+		return 0, false, errors.New("missing or invalid native input token count")
+	}
+	return *reply.Tokens, true, nil
 }
 
 // ApplyChatTemplateWithTokenCount sizes the entire rendered text with generation's

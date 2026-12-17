@@ -104,3 +104,34 @@ func TestProjectorBudgetsWithLargeMetadata(t *testing.T) {
 		t.Errorf("invalid patch budget=%d", got)
 	}
 }
+
+func TestQwen4InstalledProjectorBudget(t *testing.T) {
+	m := projectorModel("", map[string]int{"image_size": 768, "patch_size": 16, "spatial_merge_size": 2})
+	delete(m.projectorMetadata[0].KV, "clip.vision.projector_type")
+	m.projectorMetadata[0].KV["clip.projector_type"] = "qwen3vl_merger"
+	for size, want := range map[int]int{256: 66, 512: 258, 1024: 1026, 2048: 4098, 3072: 4098} {
+		if got := projectorImageTokens(m, size, size); got != want {
+			t.Errorf("%d: got %d want %d", size, got, want)
+		}
+	}
+}
+
+type exactMediaCounter struct {
+	llm.LlamaServer
+	calls int
+}
+
+func (c *exactMediaCounter) CountChatInput(context.Context, llm.ChatRequest) (int, bool, error) {
+	c.calls++
+	return 64, true, nil
+}
+
+func TestStrictMediaBudgetCountsRenderedInputOnce(t *testing.T) {
+	runner := &exactMediaCounter{LlamaServer: &mockRunner{}}
+	req := llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "describe", Images: []api.ImageData{{1}}}}}
+	ctx := context.WithValue(t.Context(), strictBudgetKey{}, 64)
+	msgs, _, err := truncateNativeChatMessages(ctx, projectorModel("qwen3vl_merger", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 512}}, &req, true, "")
+	if err != nil || len(msgs) != 1 || runner.calls != 1 {
+		t.Fatalf("calls=%d len=%d err=%v", runner.calls, len(msgs), err)
+	}
+}

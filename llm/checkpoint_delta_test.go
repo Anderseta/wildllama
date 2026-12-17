@@ -179,6 +179,9 @@ func TestChatCheckpointIncrementalPublishing(t *testing.T) {
 		}
 		data := base
 		if saves > 0 {
+			if body["checkpoint_bytes"] != float64(128) || body["image_budget"] != float64(4096) {
+				t.Errorf("incorrect physical or logical limits: %v", body)
+			}
 			input, _ := os.ReadFile(scratch + ".base")
 			if !bytes.Equal(input, base) || body["checkpoint_base"] != digest {
 				t.Error("wrong base")
@@ -206,6 +209,11 @@ func TestChatCheckpointIncrementalPublishing(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.finishChatCheckpoint(ctx, c, 2000, nil)
+	// The result is 801 bytes, but there are only 128 free bytes. A
+	// streaming reader can recover the result without another full file.
+	cfg.checkpointProbe = true
+	c.incremental = true
+	c.budget = int64(len(base) + 128)
 	r.finishChatCheckpoint(ctx, c, 5000, nil)
 	files, _, err := c.files()
 	if err != nil || len(files) != 2 || saves != 2 {
@@ -239,7 +247,7 @@ func TestCheckpointQuotaRecoversAfterReduction(t *testing.T) {
 	old := write(280)
 	good := write(80)
 	list, used, err := c.files()
-	if err != nil || !c.reserveSaveSpace(list, used) {
+	if err != nil || !c.reserveSaveSpace(list, used, c.maxFile) {
 		t.Fatal("reservation failed", err)
 	}
 	if _, err := os.Stat(filepath.Join(c.directory, old)); !os.IsNotExist(err) {
@@ -264,7 +272,7 @@ func TestCheckpointQuotaDoesNotKeepUnusableDeltaOverFullSlot(t *testing.T) {
 	delta := save(append(append([]byte(deltaMagic+oversizedBase.name[130:194]), copyRecord(30, 0)...), 0))
 	full := save(bytes.Repeat([]byte("b"), 50))
 	files := []checkpointFile{delta, full, oversizedBase}
-	if !c.reserveSaveSpace(files, delta.size+full.size+oversizedBase.size) {
+	if !c.reserveSaveSpace(files, delta.size+full.size+oversizedBase.size, c.maxFile) {
 		t.Fatal("could not reserve enough space")
 	}
 	if _, err := os.Stat(filepath.Join(c.directory, full.name)); err != nil {

@@ -206,7 +206,7 @@ func (c *chatCheckpoint) linkRestore(ctx context.Context, source, scratch, diges
 // Rotate the keyframe when its last delta grows large. Hard links pin the
 // immutable input until the native writer exits, including across chat deletion.
 func (c *chatCheckpoint) linkDeltaBase(ctx context.Context, files []checkpointFile, scratch string) string {
-	if os.Getenv(checkpointDeltaEnv) != "1" {
+	if option, explicit := os.LookupEnv(checkpointDeltaEnv); option != "1" && (explicit || !c.incremental) {
 		return ""
 	}
 	var lastDelta int64
@@ -241,13 +241,13 @@ func (c *chatCheckpoint) linkDeltaBase(ctx context.Context, files []checkpointFi
 // files is newest first. Evict by the newest member of each snapshot family.
 // Within the current family keep the last usable slot and its keyframe. This
 // also reclaims superseded files after a crash or a reduction in the quota.
-func (c *chatCheckpoint) reserveSaveSpace(files []checkpointFile, used int64) bool {
-	target := c.budget - c.maxFile
+func (c *chatCheckpoint) reserveSaveSpace(files []checkpointFile, used, needed int64) bool {
+	target := c.budget - needed
 	if used <= target {
 		return true
 	}
 	own := c.prefix()
-	keep, base := "", ""
+	keep, base, _ := c.protectedCheckpoint(files)
 	groups := make(map[string][]checkpointFile)
 	var order []string
 	remove := func(f checkpointFile) bool {
@@ -266,20 +266,6 @@ func (c *chatCheckpoint) reserveSaveSpace(files []checkpointFile, used int64) bo
 			groups[family] = append(groups[family], f)
 			continue
 		}
-		if keep == "" && f.size > 0 && f.size <= c.maxFile {
-			digest, err := checkpointBase(filepath.Join(c.directory, f.name))
-			if err == nil && digest != "" {
-				// After quota reduction or interrupted cleanup, a small delta may
-				// depend on a missing or oversized base and cannot protect it.
-				candidate := own + digest + ".slot"
-				if _, err = c.keyframeSize(filepath.Join(c.directory, candidate)); err == nil {
-					base = candidate
-				}
-			}
-			if err == nil {
-				keep = f.name
-			}
-		}
 		if f.name != keep && f.name != base && !remove(f) {
 			return false
 		}
@@ -292,4 +278,24 @@ func (c *chatCheckpoint) reserveSaveSpace(files []checkpointFile, used int64) bo
 		}
 	}
 	return used <= target
+}
+
+// Only complete, restorable families need protection. files is newest first.
+func (c *chatCheckpoint) protectedCheckpoint(files []checkpointFile) (string, string, int64) {
+	for _, f := range files {
+		if !strings.HasPrefix(f.name, c.prefix()) || f.size <= 0 || f.size > c.maxFile {
+			continue
+		}
+		digest, err := checkpointBase(filepath.Join(c.directory, f.name))
+		if err != nil {
+			continue
+		}
+		if digest == "" {
+			return f.name, "", f.size
+		}
+		if size, err := c.keyframeSize(filepath.Join(c.directory, c.prefix()+digest+".slot")); err == nil {
+			return f.name, c.prefix() + digest + ".slot", size + f.size
+		}
+	}
+	return "", "", 0
 }

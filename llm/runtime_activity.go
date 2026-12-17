@@ -80,7 +80,10 @@ type RuntimeMemory struct {
 	cudaObserved   bool
 }
 
+type weightSample struct{ ram, limit, ssd, h2d uint64 }
+
 type runtimeMemoryEvent struct {
+	CacheID        uint64  `json:"cache_id"`
 	RAMBytes       *uint64 `json:"ram_bytes"`
 	RAMLimitBytes  uint64  `json:"ram_limit_bytes"`
 	VRAMBytes      *uint64 `json:"vram_bytes"`
@@ -288,8 +291,27 @@ func (w *StatusWriter) observeActivityLine(line []byte) {
 				a.Memory = &RuntimeMemory{}
 			}
 			if ram {
-				a.Memory.RAMBytes, a.Memory.RAMLimitBytes = *event.Memory.RAMBytes, event.Memory.RAMLimitBytes
-				a.Memory.SSDBytes, a.Memory.H2DBytes = event.Memory.SSDBytes, event.Memory.H2DBytes
+				// A process can own independent caches for the target and draft.
+				// Replace one allocator's gauges and cumulative counters, never add
+				// the same cumulative sample twice. Legacy runners use ID zero.
+				m := event.Memory
+				if w.weightSamples == nil {
+					w.weightSamples = make(map[uint64]weightSample)
+				}
+				if _, ok := w.weightSamples[m.CacheID]; !ok && len(w.weightSamples) >= 32 {
+					return
+				}
+				w.weightSamples[m.CacheID] = weightSample{*m.RAMBytes, m.RAMLimitBytes, m.SSDBytes, m.H2DBytes}
+				var total weightSample
+				for _, v := range w.weightSamples {
+					total.ram += v.ram
+					// Target and draft report the same configured cap.
+					total.limit = max(total.limit, v.limit)
+					total.ssd += v.ssd
+					total.h2d += v.h2d
+				}
+				a.Memory.RAMBytes, a.Memory.RAMLimitBytes = total.ram, total.limit
+				a.Memory.SSDBytes, a.Memory.H2DBytes = total.ssd, total.h2d
 			} else {
 				a.Memory.VRAMBytes, a.Memory.VRAMLimitBytes = *event.Memory.VRAMBytes, event.Memory.VRAMLimitBytes
 				a.Memory.cudaObserved = true

@@ -62,12 +62,15 @@ func (budget chatMediaBudget) at(start int) int {
 func projectorImageTokens(m *Model, width, height int) int {
 	var metadata ggufMetadata
 	for _, candidate := range m.projectorMetadata {
-		if candidate.Valid("vision.image_size") || candidate.Valid("vision.patch_size") || candidate.Valid("vision.projector_type") {
+		if candidate.Valid("vision.image_size") || candidate.Valid("vision.patch_size") || candidate.Valid("projector_type") || candidate.Valid("vision.projector_type") {
 			metadata = candidate
 			break
 		}
 	}
-	projector := strings.ToLower(metadata.String("vision.projector_type"))
+	projector := strings.ToLower(metadata.String("projector_type"))
+	if projector == "" {
+		projector = strings.ToLower(metadata.String("vision.projector_type"))
+	}
 	patch := int(metadata.Int("vision.patch_size"))
 	if patch <= 0 {
 		patch = 14

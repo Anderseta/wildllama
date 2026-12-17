@@ -291,3 +291,38 @@ func TestChatCheckpointRestoreLostOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckpointRejectedProbePreservesOtherSessions(t *testing.T) {
+	root := t.TempDir()
+	cfg := &imageHandoffConfig{directory: filepath.Join(root, "handoff"), budget: 128, auth: "local", checkpointProbe: true, directRestore: true}
+	if err := os.Mkdir(cfg.directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var fields struct {
+			Probe bool `json:"checkpoint_probe"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || !fields.Probe {
+			t.Errorf("expected sizing only, got %+v: %v", fields, err)
+		}
+		calls.Add(1)
+		http.Error(w, "too expensive", 400)
+	}))
+	defer srv.Close()
+	c := &chatCheckpoint{directory: filepath.Join(root, "slots"), owner: fmt.Sprintf("%064x", 1), runtime: fmt.Sprintf("%064x", 2), budget: 300, maxFile: 128}
+	if err := os.Mkdir(c.directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := os.WriteFile(filepath.Join(c.directory, fmt.Sprintf("%064x.%064x.%064x.slot", 10+i, 2, 3)), make([]byte, 100), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, launch: llamaServerLaunchConfig{handoff: cfg}}
+	runner.finishChatCheckpoint(t.Context(), c, 4096, nil)
+	files, used, err := c.files()
+	if err != nil || len(files) != 2 || used != 200 || calls.Load() != 1 {
+		t.Fatalf("files %d used %d calls %d err %v", len(files), used, calls.Load(), err)
+	}
+}

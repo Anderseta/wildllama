@@ -3892,6 +3892,9 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	mediaCounter, hasMediaCounter := r.(interface {
 		ChatMediaTokenCount(context.Context, llm.ChatRequest) (int, error)
 	})
+	fullCounter, hasFullCounter := r.(interface {
+		CountChatInput(context.Context, llm.ChatRequest) (int, bool, error)
+	})
 	var mediaBudget chatMediaBudget
 	if !hasMediaCounter {
 		var err error
@@ -3907,6 +3910,21 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		if i > 0 {
 			scratch = history.selectInto(scratch, i)
 			renderReq.Messages = scratch
+		}
+		// Strict budgets need the complete native count. The estimator still
+		// covers older runners and inexpensive non-strict truncation searches.
+		if hasFullCounter && strictInputBudget(ctx) > 0 && mediaBudget.at(i) > 0 {
+			count, ok, err := fullCounter.CountChatInput(ctx, renderReq)
+			if err != nil {
+				return 0, err
+			}
+			if ok {
+				if count <= 0 {
+					return 0, errors.New("invalid native input token count")
+				}
+				return count, nil
+			}
+			hasFullCounter = false
 		}
 		var ctxLen int
 		if canPrepare && prepareKey != "" {

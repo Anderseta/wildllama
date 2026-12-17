@@ -403,3 +403,30 @@ func BenchmarkPreparedNativeChatRoundTrip(b *testing.B) {
 		}
 	}
 }
+
+func TestNativeChatInputCounter(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		body     string
+		ok, fail bool
+	}{
+		{200, `{"input_tokens":1026}`, true, false},
+		{404, "", false, false},
+		{200, `{"input_tokens":-1}`, false, true},
+		{500, "", false, true},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions/input_tokens" {
+				t.Error(r.URL)
+			}
+			w.WriteHeader(tc.status)
+			io.WriteString(w, tc.body)
+		}))
+		runner := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port}
+		n, ok, err := runner.CountChatInput(t.Context(), ChatRequest{Messages: []api.Message{{Role: "user", Content: "describe"}}})
+		srv.Close()
+		if ok != tc.ok || (err != nil) != tc.fail || ok && n != 1026 {
+			t.Fatalf("got %d %v %v", n, ok, err)
+		}
+	}
+}
