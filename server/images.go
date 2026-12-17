@@ -1197,6 +1197,9 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 	if origin := manifest.ModelOrigin(n); origin != "" && n.EqualFold(n.LocalName()) {
 		n = model.ParseName(origin)
 	}
+	if isBitcos(n) {
+		return pullBitcos(ctx, n, runner, regOpts, fn)
+	}
 	if regOpts.HuggingFace.explicit() {
 		if !isHuggingFaceName(n) {
 			return errors.New("Hugging Face file selection requires a huggingface.co model")

@@ -563,11 +563,12 @@ func (b *blobDownload) Wait(ctx context.Context, fn func(api.ProgressResponse)) 
 }
 
 type downloadOpts struct {
-	n       model.Name
-	digest  string
-	size    int64
-	regOpts *registryOptions
-	fn      func(api.ProgressResponse)
+	pinnedSource *url.URL
+	n            model.Name
+	digest       string
+	size         int64
+	regOpts      *registryOptions
+	fn           func(api.ProgressResponse)
 }
 
 // downloadBlob downloads a blob from the registry and stores it in the blobs directory
@@ -665,6 +666,9 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 					return
 				}
 				requestURL := opts.n.BaseURL().JoinPath("v2", opts.n.DisplayNamespaceModel(), "blobs", opts.digest)
+				if opts.pinnedSource != nil {
+					requestURL = opts.pinnedSource
+				}
 				if download.err = download.Prepare(shared, requestURL, opts.regOpts); download.err != nil {
 					return
 				}

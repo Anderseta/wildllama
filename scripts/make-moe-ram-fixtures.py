@@ -10,6 +10,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--native-source', type=Path, required=True, help='llama.cpp source tree containing gguf-py')
 parser.add_argument('--output', type=Path, required=True, help='Explicit directory for small test models')
 parser.add_argument('--qwen4-mtp', action='store_true', help='Create only a Qwen4 MoE trunk and two MTP sidecars')
+parser.add_argument('--bitcos', action='store_true', help='Write a packed Qwen4 with embedded MTP and its F32 oracle')
 parser.add_argument('--dense-control', action='store_true', help='Create a small dense Llama to check isolation of MoE settings')
 args = parser.parse_args()
 sys.path.insert(0, str(args.native_source / 'gguf-py'))
@@ -19,25 +20,66 @@ import gguf
 DEST = args.output
 DEST.mkdir(parents=True, exist_ok=True)
 
+def bitcos_expert(w, rng, key, rows, layer, oracle):
+    # Alternate affine and signed blocks. Materialize the mathematical reference
+    # independently, folding the orthogonal transform into the F32 weights.
+    affine = layer in (0, 3)
+    shape = (16, rows, 256)
+    scales = rng.uniform(.001, .006, size=(*shape[:2], 4)).astype('<f2')
+    if affine:
+        vals = rng.integers(0, 16, size=shape, dtype=np.uint8)
+        mins = (-7 * scales).astype('<f2')
+        packed = np.concatenate([vals[..., ::2] | (vals[..., 1::2] << 4),
+                                 scales.view('u1'), mins.view('u1')], axis=-1)
+        kind = gguf.GGMLQuantizationType.BITCOS4
+    else:
+        vals = rng.integers(-1, 2, size=shape, dtype=np.int8)
+        codes = vals.astype('u1') & 3
+        packed = np.concatenate([sum(codes[..., i::4] << (2*i) for i in range(4)),
+                                 scales.view('u1')], axis=-1)
+        kind = gguf.GGMLQuantizationType.BITCOS2
+        size = 64 if layer == 4 else 128
+        signs = [1]*256 if layer == 4 else rng.choice([-1, 1], 256).tolist()
+        if not oracle:
+            w.add_array('bitcos.rotation.' + key, [size, *signs])
+    if not oracle:
+        w.add_tensor(key, packed, raw_dtype=kind)
+        return
+    weights = vals.astype('f4') * scales.repeat(64, axis=-1)
+    if affine:
+        weights += mins.repeat(64, axis=-1)
+    else:
+        stride = 1
+        while stride < size:
+            pair = weights.reshape(-1, 2, stride)
+            left, right = pair[:, 0].copy(), pair[:, 1].copy()
+            pair[:, 0], pair[:, 1] = left + right, left - right
+            stride *= 2
+        weights *= np.array(signs, dtype='f4') / np.sqrt(float(size))
+    w.add_tensor(key, weights)
+
+
 # The two drafts differ only at the last element of the output head.
 # Their token embeddings are identical to the trunk in both cases.
 def make_qwen4_mtp():
-    for mode in ('base', 'draft', 'different'):
+    for mode in (('bitcos', 'oracle') if args.bitcos else ('base', 'draft', 'different')):
         draft = mode != 'base'
+        width = 256 if args.bitcos else 128
+        hc = 2 * width
         w = gguf.GGUFWriter(str(DEST / ('qwen4-' + mode + '.gguf')), 'qwen4exp')
         w.add_name('test-qwen4')
         for k, v in [
             ('block_count', 4 + draft),
             ('context_length', 2048),
-            ('embedding_length', 128),
+            ('embedding_length', width),
             ('attention.head_count', 2),
             ('attention.head_count_kv', 1),
             ('attention.key_length', 64),
             ('attention.value_length', 64),
             ('expert_count', 16),
             ('expert_used_count', 2),
-            ('expert_feed_forward_length', 128),
-            ('expert_shared_feed_forward_length', 128),
+            ('expert_feed_forward_length', width),
+            ('expert_shared_feed_forward_length', width),
             ('ssm.conv_kernel', 4),
             ('ssm.state_size', 128),
             ('ssm.group_count', 1),
@@ -81,55 +123,60 @@ def make_qwen4_mtp():
             if mode == 'different' and name == 'output':
                 v[-1, -1] += 1.0
             w.add_tensor(p + name + ('' if name in ['ssm_a', 'ssm_dt.bias'] else '.weight'), v)
-        add('token_embd', 259, 128)
-        add('output', 259, 128)
-        if not draft:
-            add('output_hc_norm', 256)
-            add('output_hc_down', 32, 256)
-            add('output_hc_up', 256, 32)
-        for i in [4] if draft else range(4):
+        add('token_embd', 259, width)
+        add('output', 259, width)
+        if not draft or args.bitcos:
+            add('output_hc_norm', hc)
+            add('output_hc_down', 32, hc)
+            add('output_hc_up', hc, 32)
+        for i in range(5) if args.bitcos else ([4] if draft else range(4)):
+            draft = i == 4
             p = 'blk.%s.' % i
             for n in ('hc_attn', 'hc_ffn'):
-                add(n + '_down_inject', 34, 256)
-                add(n + '_up', 256, 32)
-                add(n + '_norm', 256)
+                add(n + '_down_inject', 34, hc)
+                add(n + '_up', hc, 32)
+                add(n + '_norm', hc)
             if i % 2 or draft:
-                add('attn_q', 256, 128)
-                add('attn_k', 64, 128)
-                add('attn_v', 64, 128)
-                add('attn_output', 128, 128)
+                add('attn_q', 256, width)
+                add('attn_k', 64, width)
+                add('attn_v', 64, width)
+                add('attn_output', width, 128)
                 add('attn_q_norm', 64)
                 add('attn_k_norm', 64)
-                add('indexer.q_proj', 128, 128)
-                add('indexer.k_proj', 64, 128)
+                add('indexer.q_proj', 128, width)
+                add('indexer.k_proj', 64, width)
                 add('indexer.q_norm', 64)
                 add('indexer.k_norm', 64)
             else:
-                add('attn_qkv_gate', 768, 128)
+                add('attn_qkv_gate', 768, width)
                 add('ssm_conv1d', 512, 4)
                 add('ssm_a', 2)
                 add('ssm_dt.bias', 2)
-                add('ssm_beta_alpha', 4, 128)
+                add('ssm_beta_alpha', 4, width)
                 add('ssm_norm', 128)
-                add('ssm_out', 128, 256)
-            add('ffn_gate_inp', 16, 128)
-            add('ffn_gate_inp_shexp', 128)
+                add('ssm_out', width, 256)
+            add('ffn_gate_inp', 16, width)
+            add('ffn_gate_inp_shexp', width)
             for n in ('gate', 'up', 'down'):
-                add('ffn_' + n + '_exps', 16, 128, 128)
-                add('ffn_' + n + '_shexp', 128, 128)
+                if not args.bitcos:
+                    add('ffn_' + n + '_exps', 16, 128, width)
+                add('ffn_' + n + '_shexp', width, width)
+            if args.bitcos:
+                for name, rows in [('gate_up', 512), ('down', 256)]:
+                    bitcos_expert(w, rng, p + 'ffn_' + name + '_exps.weight', rows, i, mode == 'oracle')
             if draft:
-                add('nextn.eh_proj', 128, 256)
-                add('nextn.enorm', 128)
-                add('nextn.hnorm', 256)
-                add('nextn.hc_head_norm', 256)
-                add('nextn.hc_head_down', 32, 256)
-                add('nextn.hc_head_up', 256, 32)
+                add('nextn.eh_proj', width, hc)
+                add('nextn.enorm', width)
+                add('nextn.hnorm', hc)
+                add('nextn.hc_head_norm', hc)
+                add('nextn.hc_head_down', 32, hc)
+                add('nextn.hc_head_up', hc, 32)
         w.write_header_to_file()
         w.write_kv_data_to_file()
         w.write_tensors_to_file()
         w.close()
 
-if args.qwen4_mtp:
+if args.qwen4_mtp or args.bitcos:
     make_qwen4_mtp()
     sys.exit(0)
 

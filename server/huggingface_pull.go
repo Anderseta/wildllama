@@ -203,6 +203,10 @@ func pullHuggingFaceGGUF(ctx context.Context, name model.Name, runner string, op
 		}
 		return err
 	}
+	return importHuggingFaceFiles(ctx, name, files, nil, options, fn)
+}
+
+func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggingFaceFile, tokenizer []byte, options *registryOptions, fn func(api.ProgressResponse)) error {
 	target := name.LocalName()
 	oldDigests, _ := manifest.ReferencedBlobDigestsForName(target)
 	local := make(map[string]string, len(files))
@@ -229,7 +233,11 @@ func pullHuggingFaceGGUF(ctx context.Context, name model.Name, runner string, op
 		}
 		report(api.ProgressResponse{Status: fmt.Sprintf("downloading Hugging Face file %d/%d: %s", index+1, len(files), file.Filename)})
 		digest := "sha256:" + file.LFS.SHA256
-		cached, err := downloadBlob(ctx, downloadOpts{n: name, digest: digest, size: file.Size, regOpts: options, fn: report})
+		opts := downloadOpts{n: name, digest: digest, size: file.Size, regOpts: options, fn: report}
+		if tokenizer != nil {
+			opts.pinnedSource = bitcosURL(file.Filename)
+		}
+		cached, err := downloadBlob(ctx, opts)
 		if err != nil {
 			return err
 		}
@@ -244,10 +252,16 @@ func pullHuggingFaceGGUF(ctx context.Context, name model.Name, runner string, op
 		if info.Size() != file.Size {
 			return fmt.Errorf("unexpected size for Hugging Face GGUF %q", file.Filename)
 		}
-		if !cached {
+		if !cached || tokenizer != nil {
 			report(api.ProgressResponse{Status: "verifying sha256 digest", Digest: digest, Total: file.Size, Completed: file.Size})
-			if err := verifyDownloadedBlob(ctx, digest); err != nil {
-				return err
+			var verifyErr error
+			if cached {
+				verifyErr = verifyBlobContext(ctx, digest)
+			} else {
+				verifyErr = verifyDownloadedBlob(ctx, digest)
+			}
+			if verifyErr != nil {
+				return verifyErr
 			}
 		}
 		local[file.Filename] = digest
@@ -257,12 +271,26 @@ func pullHuggingFaceGGUF(ctx context.Context, name model.Name, runner string, op
 		progress.OverallTotal, progress.OverallCompleted = total, completed
 		fn(progress)
 	}
+	config := new(model.ConfigV2)
+	if tokenizer != nil {
+		digest, err := convertBitcos(ctx, local, tokenizer, fn)
+		if err != nil {
+			return err
+		}
+		if err := manifest.PinDownload(name, append(digests, digest)); err != nil {
+			return err
+		}
+		local = map[string]string{"bitcos-v1.gguf": digest}
+		config.FileType = "BITCOS-V1"
+		config.ModelType = "35B-A3B"
+		oldDigests = append(oldDigests, digests...)
+	}
 	finishedDownload(api.ProgressResponse{Status: "importing downloaded Hugging Face model"})
 	layers, err := convertModelFromFiles(ctx, local, finishedDownload)
 	if err != nil {
 		return err
 	}
-	if err := createModel(ctx, api.CreateRequest{Model: target.DisplayShortest(), Files: local}, target, layers, new(model.ConfigV2), finishedDownload); err != nil {
+	if err := createModel(ctx, api.CreateRequest{Model: target.DisplayShortest(), Files: local}, target, layers, config, finishedDownload); err != nil {
 		return err
 	}
 	if err := manifest.SetModelOrigin(target, manifest.ModelOriginRecord{

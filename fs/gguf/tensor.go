@@ -155,6 +155,8 @@ const (
 	TensorTypeQ1_0
 	TensorTypeQ2_0
 	TensorTypeF8E4M3
+	TensorTypeBitcos2
+	TensorTypeBitcos4
 )
 
 func (tt TensorType) NumBytes() float64 {
@@ -207,6 +209,10 @@ func (tt TensorType) typeSize() int64 {
 		return 2 + tt.blockSize()/4 + tt.blockSize()/16
 	case tensorTypeIQ4_XS:
 		return 2 + 2 + tt.blockSize()/2 + tt.blockSize()/64
+	case TensorTypeBitcos2:
+		return 72
+	case TensorTypeBitcos4:
+		return 144
 	case TensorTypeI8, TensorTypeF8E4M3:
 		return 1
 	case TensorTypeI16:
@@ -356,6 +362,10 @@ func (tt TensorType) String() string {
 		return "q1_0"
 	case TensorTypeQ2_0:
 		return "q2_0"
+	case TensorTypeBitcos2:
+		return "bitcos2"
+	case TensorTypeBitcos4:
+		return "bitcos4"
 	case TensorTypeF8E4M3:
 		return "f8_e4m3"
 	default:
