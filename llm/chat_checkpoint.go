@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -173,6 +174,9 @@ func (c *chatCheckpoint) files() ([]checkpointFile, int64, error) {
 		if err != nil {
 			return nil, 0, err
 		}
+		if info.Size() < 0 || info.Size() > math.MaxInt64-total {
+			return nil, 0, fmt.Errorf("invalid checkpoint directory size")
+		}
 		total += info.Size()
 		files = append(files, checkpointFile{entry.Name(), info.Size(), info.ModTime()})
 	}
@@ -184,17 +188,30 @@ func (c *chatCheckpoint) files() ([]checkpointFile, int64, error) {
 // lock protects its fixed scratch filename across daemon and image transitions.
 // A timeout may leave the native writer running until the process exits.
 func (s *llamaServerRunner) checkpointIO(ctx context.Context, action string, maxFile int64, lock *os.File, scratch, base string, encoded int64) (int64, error) {
+	return s.checkpointAction(ctx, action, maxFile, lock, scratch, base, encoded, nil)
+}
+
+func (s *llamaServerRunner) checkpointAction(ctx context.Context, action string, maxFile int64, lock *os.File, scratch, base string, encoded int64, save *checkpointWrite) (int64, error) {
+	// Tie timeout cleanup to the process that accepted this operation.
+	// A restart can replace s.done while the old writer is unwinding.
+	done := s.done
 	child, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
-	n, err := s.handoffActionWithBase(child, action, maxFile, base, encoded)
-	if err != nil && child.Err() != nil && s.done != nil {
-		go func() { <-s.done; os.Remove(scratch); os.Remove(scratch + ".base"); lock.Close() }()
+	n, err := s.handoffActionWithBase(child, action, maxFile, base, encoded, save)
+	if err != nil && child.Err() != nil && done != nil {
+		go func() {
+			<-done
+			os.Remove(scratch)
+			os.Remove(scratch + ".base")
+			lock.Close()
+		}()
 		return 0, errCheckpointWriterActive
 	}
 	return n, err
 }
 
 var errCheckpointWriterActive = errors.New("checkpoint operation is still finishing")
+var errCheckpointBudget = errors.New("checkpoint does not fit its save budget")
 var errCheckpointDeltaSave = errors.New("native incremental save did not complete")
 
 func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, prompt func() ([]int, error)) (*chatCheckpoint, error) {
@@ -204,6 +221,7 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 	if s.launch.handoff == nil {
 		return nil, nil
 	}
+	s.collectChatCheckpoint(ctx, 0)
 	c := s.checkpoint(id)
 	previous := s.checkpointResident
 	s.checkpointResident = ""
@@ -220,7 +238,24 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 	cfg := s.launch.handoff
 	lock, err := cfg.lock()
 	if err != nil {
-		return c, nil
+		// Switching back during a detached save can miss a whole prefix
+		// just because the writer still owns the scratch file. Only wait
+		// for this process and a family that has something to restore.
+		save := s.checkpointWriting.Load()
+		if save == nil || !save.mayRestore(c) {
+			return c, nil
+		}
+		s.collectChatCheckpoint(ctx, 2*time.Second)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if c.revoked() {
+			return nil, nil
+		}
+		lock, err = cfg.lock()
+		if err != nil {
+			return c, nil
+		}
 	}
 	scratch := filepath.Join(cfg.directory, handoffFile)
 	release := true
@@ -322,8 +357,76 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 	return c, nil
 }
 
+// The worker exclusively owns one immutable snapshot and the filesystem
+// lock. Only the slot owner updates the live prefix and throttling fields.
+type checkpointWrite struct {
+	prefix                   string
+	tokens                   int
+	target                   int64 // soft limit for optional rewind states, never for model state
+	captured, done           chan struct{}
+	fullOnly, attemptedDelta bool
+	published                time.Time // read only after done
+}
+
+func (save *checkpointWrite) mayRestore(c *chatCheckpoint) bool {
+	prefix := c.prefix()
+	if save.prefix == prefix {
+		return true
+	}
+	files, _, err := c.files()
+	if err == nil {
+		for _, f := range files {
+			if f.size > 0 && f.size <= c.maxFile && strings.HasPrefix(f.name, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (save *checkpointWrite) wait(ctx context.Context, timeout time.Duration) bool {
+	select {
+	case <-save.done:
+		return true
+	default:
+	}
+	if timeout <= 0 {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-save.done:
+		return true
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	return false
+}
+
+// Caller owns the single slot. Same-session chat polls without blocking.
+func (s *llamaServerRunner) collectChatCheckpoint(ctx context.Context, timeout time.Duration) {
+	save := s.checkpointWriting.Load()
+	if save == nil || !save.wait(ctx, timeout) {
+		return
+	}
+	s.checkpointWriting.Store(nil)
+	if !save.published.IsZero() && s.checkpointRebase == save.prefix {
+		s.checkpointRebase = ""
+	} else if save.published.IsZero() && save.attemptedDelta {
+		s.checkpointRebase = save.prefix
+	}
+	if !save.published.IsZero() && s.checkpointResident == save.prefix && save.published.After(s.checkpointTime) {
+		s.checkpointTime, s.checkpointTokens = save.published, save.tokens
+	}
+}
+
 func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatCheckpoint, tokens int, cached *int) {
 	s.checkpointResident = c.prefix()
+	s.collectChatCheckpoint(ctx, 0)
+	if s.checkpointWriting.Load() != nil {
+		return
+	}
 	if tokens < 1024 || c.maxFile <= 0 || c.revoked() {
 		return
 	}
@@ -338,6 +441,33 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 	if !changedBranch && !s.checkpointTime.IsZero() && time.Since(s.checkpointTime) < 5*time.Minute && tokens < s.checkpointTokens+2048 {
 		return
 	}
+	// Leave rotation room for a keyframe, a delta and a replacement. Native
+	// may exceed this soft target for mandatory state, never the hard cap.
+	save := &checkpointWrite{prefix: c.prefix(), tokens: tokens, target: min(c.maxFile, c.budget/3)}
+	if !s.launch.handoff.checkpointAsync {
+		s.writeChatCheckpoint(ctx, c, save)
+		if !save.published.IsZero() {
+			s.checkpointTime, s.checkpointTokens = save.published, save.tokens
+		}
+		return
+	}
+	save.fullOnly = s.checkpointRebase == save.prefix
+	save.captured, save.done = make(chan struct{}), make(chan struct{})
+	s.checkpointWriting.Store(save)
+	go func() {
+		defer close(save.done)
+		s.writeChatCheckpoint(context.WithoutCancel(ctx), c, save)
+	}()
+	// Keep the native slot exclusively until it either detaches from live
+	// state or finishes synchronously (including older/low-memory servers).
+	select {
+	case <-save.captured:
+	case <-save.done:
+		s.collectChatCheckpoint(ctx, 0)
+	}
+}
+
+func (s *llamaServerRunner) writeChatCheckpoint(ctx context.Context, c *chatCheckpoint, save *checkpointWrite) {
 	cfg := s.launch.handoff
 	lock, err := cfg.lock()
 	if err != nil {
@@ -363,7 +493,10 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 	// The client can close its stream after receiving the final token. A
 	// completed turn with a native save in flight still needs publication.
 	saveCtx := context.WithoutCancel(ctx)
-	base := c.linkDeltaBase(saveCtx, files, scratch)
+	base := ""
+	if !save.fullOnly && used < c.budget {
+		base = c.linkDeltaBase(saveCtx, files, scratch, save.captured != nil, c.budget-used)
+	}
 	os.Remove(scratch)
 	f, err := os.OpenFile(scratch, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -379,7 +512,11 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 		if saveLimit < c.maxFile {
 			encoded = saveLimit
 		}
-		n, err = s.checkpointIO(ctx, "save", c.maxFile, lock, scratch, base, encoded)
+		save.attemptedDelta = true
+		if encoded > 0 {
+			save.target = min(save.target, encoded)
+		}
+		n, err = s.checkpointAction(ctx, "save", c.maxFile, lock, scratch, base, encoded, save)
 	} else {
 		base = ""
 	}
@@ -390,28 +527,46 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 			return
 		}
 		if saveLimit < c.maxFile && cfg.checkpointProbe {
-			_, _, retained := c.protectedCheckpoint(files)
+			keep, key, retained := c.protectedCheckpoint(files)
 			limit := min(c.maxFile, c.budget-retained)
-			if limit <= 0 {
-				return
+			var needed int64
+			var probeErr error
+			probe := func() bool {
+				if limit <= 0 {
+					return false
+				}
+				needed, probeErr = s.checkpointAction(ctx, "probe", limit, lock, scratch, "", 0, save)
+				if errors.Is(probeErr, errCheckpointWriterActive) {
+					release = false
+				}
+				return release && probeErr == nil && needed > 0 && needed <= limit
 			}
-			needed, probeErr := s.checkpointIO(ctx, "probe", limit, lock, scratch, "", 0)
-			if errors.Is(probeErr, errCheckpointWriterActive) {
-				release = false
-				return
+			if !probe() && release && key != "" && (limit <= 0 || errors.Is(probeErr, errCheckpointBudget)) {
+				// A large delta plus its base can otherwise stop rotation forever.
+				// Probe again with only the verified independent keyframe protected.
+				// Never evict the delta on a failed probe or a transport error.
+				baseSize, e := c.keyframeSize(filepath.Join(c.directory, key))
+				if e != nil || c.revoked() || c.budget-baseSize <= limit {
+					return
+				}
+				keep, key = key, ""
+				limit = min(c.maxFile, c.budget-baseSize)
+				if !probe() {
+					return
+				}
 			}
-			if probeErr != nil || needed <= 0 || needed > limit || c.revoked() {
+			if !release || probeErr != nil || needed <= 0 || needed > limit || c.revoked() {
 				return
 			}
 			saveLimit = needed
-			if !c.reserveSaveSpace(files, used, needed) {
+			if !c.reserveProtectedSpace(files, used, needed, keep, key) {
 				return
 			}
 		}
 		if saveLimit <= 0 {
 			return
 		}
-		n, err = s.checkpointIO(ctx, "save", saveLimit, lock, scratch, "", 0)
+		n, err = s.checkpointAction(ctx, "save", saveLimit, lock, scratch, "", 0, save)
 	}
 	if errors.Is(err, errCheckpointWriterActive) {
 		release = false
@@ -430,6 +585,13 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 	}
 	baseName := ""
 	if storedBase != "" {
+		// A detached delta only read the base as opaque bytes. Verify its
+		// content before publication, off the live inference path.
+		if save.captured != nil {
+			if _, _, err = c.verifiedBase(saveCtx, storedBase); err != nil {
+				return
+			}
+		}
 		baseName = c.prefix() + storedBase + ".slot"
 	}
 	name := c.prefix() + hex.EncodeToString(sum[:]) + ".slot"
@@ -444,8 +606,7 @@ func (s *llamaServerRunner) finishChatCheckpoint(ctx context.Context, c *chatChe
 	}
 	// Only a published checkpoint can suppress the next turn's save. A
 	// transient native error or a short write leaves the old baseline intact.
-	s.checkpointTime = time.Now()
-	s.checkpointTokens = tokens
+	save.published = time.Now()
 	// Retain one independent previous turn for edited branches, within the
 	// existing family quota. A delta already keeps its own full keyframe.
 	if baseName == "" {

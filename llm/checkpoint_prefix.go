@@ -53,7 +53,7 @@ func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire []b
 // Inspect only the serialized token prefix. Comparing token IDs directly avoids
 // collisions and needs no persistent index or additional user data on disk.
 // The native loader still validates and restores every selected state.
-func checkpointMatch(input io.Reader, prompt []int) (int, bool, error) {
+func checkpointMatch(input io.Reader, prompt []int, saved *uint32) (int, bool, error) {
 	r := bufio.NewReaderSize(input, 4096)
 	word := func() (uint32, error) {
 		b, err := r.Peek(4)
@@ -102,6 +102,9 @@ func checkpointMatch(input io.Reader, prompt []int) (int, bool, error) {
 		}
 		matched = 1
 	}
+	if saved != nil {
+		*saved = count
+	}
 	limit := int(min(uint64(count), uint64(len(prompt))))
 	for matched < limit {
 		_, err := r.Peek(4)
@@ -127,7 +130,7 @@ func checkpointMatch(input io.Reader, prompt []int) (int, bool, error) {
 
 var errUnknownCheckpointLayout = errors.New("unknown checkpoint token layout")
 
-func (c *chatCheckpoint) match(f checkpointFile, tokens []int) (int, bool, error) {
+func (c *chatCheckpoint) match(f checkpointFile, tokens []int, saved *uint32) (int, bool, error) {
 	path := filepath.Join(c.directory, f.name)
 	src, err := os.Open(path)
 	if err != nil {
@@ -144,7 +147,7 @@ func (c *chatCheckpoint) match(f checkpointFile, tokens []int) (int, bool, error
 		return 0, false, err
 	}
 	if digest == "" {
-		return checkpointMatch(r, tokens)
+		return checkpointMatch(r, tokens, saved)
 	}
 	basePath := filepath.Join(c.directory, c.prefix()+digest+".slot")
 	info, err := os.Lstat(basePath)
@@ -160,7 +163,7 @@ func (c *chatCheckpoint) match(f checkpointFile, tokens []int) (int, bool, error
 	}
 	defer base.Close()
 	_, _ = r.Discard(72) // a delta digest requires the complete header
-	return checkpointMatch(readCheckpointRecords(r, base, info.Size(), c.maxFile), tokens)
+	return checkpointMatch(readCheckpointRecords(r, base, info.Size(), c.maxFile), tokens, saved)
 }
 
 func (c *chatCheckpoint) restoreCandidates(all []checkpointFile, prompt func() ([]int, error)) []checkpointFile {
@@ -182,21 +185,29 @@ func (c *chatCheckpoint) restoreCandidates(all []checkpointFile, prompt func() (
 		file     checkpointFile
 		matched  int
 		complete bool
+		saved    uint32
 	}
 	ranked := make([]candidate, 0, len(files))
 	// A few shared template tokens rarely justify loading an entire state.
 	const minReusableTokens = 256
 	for _, f := range files {
-		matched, complete, err := c.match(f, tokens)
+		var saved uint32
+		matched, complete, err := c.match(f, tokens, &saved)
 		if errors.Is(err, errUnknownCheckpointLayout) || (err == nil && matched >= minReusableTokens) {
-			ranked = append(ranked, candidate{f, matched, complete})
+			ranked = append(ranked, candidate{f, matched, complete, saved})
 		}
 	}
 	sort.SliceStable(ranked, func(i, j int) bool {
 		if ranked[i].matched != ranked[j].matched {
 			return ranked[i].matched > ranked[j].matched
 		}
-		return ranked[i].complete && !ranked[j].complete
+		if ranked[i].complete != ranked[j].complete {
+			return ranked[i].complete
+		}
+		// A closer branch is cheaper to read and more likely to have its
+		// tail rewind point just before the edit. Compare decoded token counts,
+		// not file sizes: a long delta may be smaller than a short full slot.
+		return ranked[i].saved < ranked[j].saved
 	})
 	files = files[:0]
 	for _, r := range ranked {

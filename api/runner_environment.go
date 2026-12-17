@@ -33,6 +33,20 @@ func ParseRunnerEnvironment(value any) (map[string]string, error) {
 		switch key {
 		case "WILDLLAMA_QWEN4_LOOP":
 			choices = "|t3"
+		case "WILDLLAMA_MOE_ROUTE_LAYERS":
+			// The native planner checks layer membership and available
+			// mappings once the GGUF and its expert layout are known.
+			if value != "" {
+				seen := make(map[uint64]bool)
+				for _, part := range strings.Split(value, ",") {
+					id, err := strconv.ParseUint(part, 10, 31)
+					if err != nil || seen[id] {
+						return nil, fmt.Errorf("runner_env %s requires distinct nonnegative layer numbers", key)
+					}
+					seen[id] = true
+				}
+			}
+			continue
 		case "WILDLLAMA_MOE_FILE_EXPERTS":
 			choices = "|0|1|warm|resident"
 		case "LLAMA_ARG_LOAD_MODE":
@@ -42,6 +56,7 @@ func ParseRunnerEnvironment(value any) (map[string]string, error) {
 		case "LLAMA_ARG_CPU_MOE", "LLAMA_ARG_NO_WARMUP", "OLLAMA_FLASH_ATTENTION", "LLAMA_ARG_GPU_EXCLUSIVE", "LLAMA_ARG_GPU_DIAGNOSTICS", "WILDLLAMA_MOE_RUNTIME", "GGML_CUDA_DENSE_OPT", "GGML_CUDA_IQ3_INPUT_REUSE", "WILDLLAMA_CUDA_GQA_Q8", "GGML_CUDA_IQ3_ROW_PAIR":
 			choices = "|0|1"
 		case "WILDLLAMA_MOE_SSD_LOOKAHEAD", "WILDLLAMA_DRY_BACKEND", "WILDLLAMA_DECODE_OVERLAP", "WILDLLAMA_MTP_DEVICE_STATE", "WILDLLAMA_KV_CACHE_PAGING", "WILDLLAMA_PAGED_ATTENTION",
+			"WILDLLAMA_QWEN4_VISION_DETAIL", "WILDLLAMA_MOE_PINNED_ROUTE", "WILDLLAMA_MOE_ROUTE_AUTO", "WILDLLAMA_MOE_RESIDENT_QUEUE",
 			"WILDLLAMA_FP8_KV", "WILDLLAMA_COMPUTE_GROWTH", "WILDLLAMA_COMPACT_ATTN_MASK", "WILDLLAMA_CUDA_POOL_TRIM",
 			"WILDLLAMA_PAGED_DRAFT", "WILDLLAMA_GDN_COMPACT_ROLLBACK",
 			"WILDLLAMA_MTP_SELECTIVE_CATCHUP", "WILDLLAMA_GPU_THINKING_SAMPLE", "WILDLLAMA_EXACT_GPU_TOP_K",

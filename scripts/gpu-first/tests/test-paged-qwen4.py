@@ -167,7 +167,13 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
                WILDLLAMA_MOE_TRANSPORT="blackwell", WILDLLAMA_MOE_PAGED_MIB=str(mapping),
                WILDLLAMA_MOE_DEVICE_LRU=str(lru), WILDLLAMA_MOE_CAPTURE=str(graph),
                WILDLLAMA_MOE_PRECOPY=str(ahead), WILDLLAMA_QSA_OVERLAP=str(ahead),
-               WILDLLAMA_MOE_COMPACT_BANK=str(compact))
+               WILDLLAMA_MOE_COMPACT_BANK=str(compact), WILDLLAMA_MOE_STATS="0" if name == "quiet" else "1")
+    if name == "selected":
+        env["WILDLLAMA_MOE_ROUTE_LAYERS"] = "3,1"
+    if name == "adaptive":
+        env["WILDLLAMA_MOE_ROUTE_AUTO"] = "1"
+    if name == "pinned":
+        env["WILDLLAMA_MOE_PINNED_ROUTE"] = "1"
     if args.require_qk_pair:
         env["WILDLLAMA_CUDA_GDN_GATHER_TRACE"] = "1"
     with socket.socket() as sock:
@@ -255,7 +261,13 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
     # 17 MiB fits 340 slots plus the guard. After the 256-slot reserve only two
     # layers can keep 32 private slots and their metadata rows.
     mapped = 2 if budget == 17 else 4
-    if mapping and not re.search(fr"resident_moe: layers={mapped} .*lru={lru} capture={graph} precopy={ahead}", logs):
+    if name == "selected":
+        mapped = 2
+    if name == "adaptive":
+        mapped = 1
+        if not re.search(r"resident_moe: selected layer=[0-3] host_misses=\d+ shadow_misses=\d+", logs):
+            raise RuntimeError(f"Automatic route selection did not complete. See {path}")
+    if mapping and name != "adaptive" and not re.search(fr"resident_moe: layers={mapped} .*lru={lru} capture={graph} precopy={ahead}", logs):
         raise RuntimeError(f"Expected {mapped} mapped layers. See {path}")
     repacked = re.findall(r"resident_moe: compact layers=(\d+) shared=(\d+) reclaimed=(\d+) total=(\d+)", logs)
     if compact and mapped == 4 and not ahead:
@@ -267,13 +279,29 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
     # falls back to per-layer callbacks on the one-token decode path.
     layers = set(re.findall(r"resident_transport: layer=(\d+) .*device_route=4 ", logs))
     expected = {str(i) for i in range(mapped)} if lru and not graph else set()
+    if name == "selected":
+        expected = {"1", "3"}
+    traffic = [tuple(map(int, row)) for row in re.findall(
+        r"device_moe: calls=(\d+) hits=(\d+) misses=(\d+) h2d=(\d+)", logs)]
+    if name == "pinned" and "resident_moe: pinned route readback enabled" not in logs:
+        raise RuntimeError(f"Missing page-locked route destination. See {path}")
+    if name == "quiet" and ("resident_moe: hits=" in logs or "moe_scheduling: eval=" in logs):
+        raise RuntimeError(f"Disabled MoE diagnostics still active. See {path}")
+    if bool(traffic) != (bool(mapping) and name != "quiet"):
+        raise RuntimeError(f"Unexpected device metrics for {name}: {traffic}")
+    for index, counters in enumerate(traffic):
+        calls, hits, misses, uploaded = counters
+        if not (calls and misses and 8*calls <= hits + misses <= 32*calls and uploaded >= misses*1024):
+            raise RuntimeError(f"Inconsistent device counters: {counters}. See {path}")
+        if index and any(a > b for a, b in zip(traffic[index-1], counters)):
+            raise RuntimeError(f"Lost device counters across prefill and decode. See {path}")
     if layers != expected:
         raise RuntimeError(f"Unexpected CUDA route callbacks: {layers}. See {path}")
     if graph and "resident_moe: CUDA capture" not in logs:
         raise RuntimeError(f"CUDA graph did not capture any routes. See {path}")
     if ahead and ("captured next-router pre-copy" not in logs or "QSA: captured QKV overlap" not in logs):
         raise RuntimeError(f"Missing next-router or QSA overlap. See {path}")
-    return dict(bank_mib=float(bank[1]), requests=results,
+    return dict(bank_mib=float(bank[1]), requests=results, device_traffic=traffic,
                 captured="resident_moe: CUDA capture" in logs,
                 precopy="captured next-router pre-copy" in logs,
                 qsa="QSA: captured QKV overlap" in logs)
@@ -308,7 +336,9 @@ def main():
                         raise RuntimeError(f"{name} reused a different route at request {index}")
                 print(f"{name}: exact tokens, {report[name]['compute_mib']} MiB compute buffer")
             return
-        for variant in (("shared", 0, 0, 0, 0), ("partial", 16384, 1, 0, 0, 17, 1), ("lru", 16384, 1, 0, 0),
+        for variant in (("shared", 0, 0, 0, 0), ("pinned", 0, 0, 0, 0), ("selected", 16384, 1, 0, 0),
+                        ("adaptive", 512, 0, 0, 0), ("partial", 16384, 1, 0, 0, 17, 1),
+                        ("lru", 16384, 1, 0, 0), ("quiet", 16384, 1, 0, 0),
                         ("capture", 16384, 1, 1, 0), ("lookahead", 16384, 1, 1, 1, 25, 1),
                         ("compact", 16384, 1, 1, 0, 25, 1),
                         ("compact-callback", 16384, 1, 0, 0, 25, 1)):

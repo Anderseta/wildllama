@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func copyRecord(n uint32, offset uint64) []byte {
@@ -282,5 +283,101 @@ func TestCheckpointQuotaDoesNotKeepUnusableDeltaOverFullSlot(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(c.directory, removed.name)); !os.IsNotExist(err) {
 			t.Fatalf("unusable file %s still consumes quota: %v", removed.name, err)
 		}
+	}
+}
+
+func TestCheckpointRotationUnderTightQuota(t *testing.T) {
+	t.Setenv(checkpointDeltaEnv, "0")
+	for _, status := range []int{http.StatusOK, http.StatusBadRequest, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			root := t.TempDir()
+			c := &chatCheckpoint{directory: filepath.Join(root, "checkpoints"), owner: strings.Repeat("a", 64), runtime: strings.Repeat("b", 64), maxFile: 150, budget: 300}
+			cfg := &imageHandoffConfig{directory: filepath.Join(root, "handoff"), auth: "test", budget: 150, checkpointProbe: true}
+			for _, dir := range []string{cfg.directory, c.directory} {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := func(data []byte, age time.Duration) string {
+				name := fmt.Sprintf("%s%x.slot", c.prefix(), sha256.Sum256(data))
+				path := filepath.Join(c.directory, name)
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				then := time.Now().Add(-age)
+				if err := os.Chtimes(path, then, then); err != nil {
+					t.Fatal(err)
+				}
+				return name
+			}
+			base := store(bytes.Repeat([]byte("x"), 130), time.Minute)
+			delta := store(append(append([]byte(deltaMagic+base[130:194]), copyRecord(40, 0)...), 0), 0)
+			// 84 remaining bytes cannot fit a new 140-byte mandatory state.
+			// Protect the independent 130-byte base and never lose a turn
+			// for an unsuccessful preflight or a transient native error.
+			probes, saves := 0, 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var fields map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&fields); err != nil {
+					t.Error(err)
+					return
+				}
+				if fields["checkpoint_probe"] == true {
+					probes++
+					if status == 500 {
+						w.WriteHeader(500)
+						return
+					}
+					if status != 200 || fields["image_budget"].(float64) < 140 {
+						w.WriteHeader(400)
+						return
+					}
+				} else {
+					saves++
+					if _, err := os.Stat(filepath.Join(c.directory, base)); err != nil {
+						t.Error(err)
+					}
+					if err := os.WriteFile(filepath.Join(cfg.directory, handoffFile), bytes.Repeat([]byte("y"), 140), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+				fmt.Fprint(w, "{\"n_written\":140}")
+			}))
+			defer srv.Close()
+			r := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, launch: llamaServerLaunchConfig{handoff: cfg}}
+			r.finishChatCheckpoint(t.Context(), c, 5000, nil)
+			files, used, err := c.files()
+			if err != nil || len(files) != 2 || used > c.budget || (saves == 1) != (status == 200) || (probes == 1) != (status == 500) {
+				t.Fatal(files, used, err, saves, probes)
+			}
+			if _, err := os.Stat(filepath.Join(c.directory, base)); err != nil {
+				t.Fatal("base deleted")
+			}
+			if _, err := os.Stat(filepath.Join(c.directory, delta)); os.IsNotExist(err) != (status == 200) {
+				t.Fatal("incorrect eviction", err)
+			}
+		})
+	}
+}
+
+func TestCheckpointQuotaPrefersIntactBase(t *testing.T) {
+	c := &chatCheckpoint{directory: t.TempDir(), owner: strings.Repeat("a", 64), runtime: strings.Repeat("b", 64), maxFile: 140, budget: 300}
+	write := func(b []byte, corrupt bool) checkpointFile {
+		f := checkpointFile{name: fmt.Sprintf("%s%x.slot", c.prefix(), sha256.Sum256(b)), size: int64(len(b))}
+		if corrupt {
+			b[len(b)-1] ^= 1
+		}
+		if err := os.WriteFile(filepath.Join(c.directory, f.name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	invalid := write(bytes.Repeat([]byte("z"), 120), true)
+	valid := write(bytes.Repeat([]byte("x"), 100), false)
+	if !c.reserveSaveSpace([]checkpointFile{invalid, valid}, 220, 130) {
+		t.Fatal("failed to recover space")
+	}
+	if _, err := os.Stat(filepath.Join(c.directory, valid.name)); err != nil {
+		t.Fatal("lost intact turn")
 	}
 }

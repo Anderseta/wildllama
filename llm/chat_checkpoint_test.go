@@ -13,8 +13,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCheckpointSurvivesTransientRestoreFailure(t *testing.T) {
@@ -324,5 +326,215 @@ func TestCheckpointRejectedProbePreservesOtherSessions(t *testing.T) {
 	files, used, err := c.files()
 	if err != nil || len(files) != 2 || used != 200 || calls.Load() != 1 {
 		t.Fatalf("files %d used %d calls %d err %v", len(files), used, calls.Load(), err)
+	}
+}
+
+func TestCheckpointDetachedPublication(t *testing.T) {
+	for _, mode := range []string{"success", "revoked", "write failure", "other session"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(checkpointBudgetEnv, "1")
+			root := t.TempDir()
+			cfg := &imageHandoffConfig{directory: filepath.Join(root, "handoff"), auth: "test", budget: 4096, checkpointAsync: true}
+			if err := os.Mkdir(cfg.directory, 0700); err != nil {
+				t.Fatal(err)
+			}
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var fields map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || fields["checkpoint_async"] != true ||
+					fields["checkpoint_target"] != float64(cfg.budget) {
+					t.Error("missing capture or budget", fields, err)
+				}
+				w.Header().Set("X-WildLlama-Checkpoint-Captured", "1")
+				fmt.Fprint(w, " ")
+				w.(http.Flusher).Flush()
+				<-release
+				if mode == "write failure" {
+					fmt.Fprint(w, "{\"n_written\":0}")
+					return
+				}
+				if err := os.WriteFile(filepath.Join(cfg.directory, handoffFile), []byte("draft+kv"), 0600); err != nil {
+					t.Error(err)
+				}
+				fmt.Fprint(w, "{\"n_written\":8}")
+			}))
+			defer srv.Close()
+			defer unblock()
+			s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port,
+				launch: llamaServerLaunchConfig{handoff: cfg}, cmd: exec.Command("unused"),
+				checkpointRuntime: fmt.Sprintf("%x", sha256.Sum256([]byte("synthetic")))}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c := s.checkpoint("one")
+			returned := make(chan struct{})
+			go func() {
+				s.finishChatCheckpoint(ctx, c, 4096, nil)
+				close(returned)
+			}()
+			select {
+			case <-returned:
+			case <-time.After(5 * time.Second):
+				unblock()
+				<-returned
+				t.Fatal("disk write held the slot")
+			}
+			cancel()
+			if s.checkpointTokens != 0 || !s.checkpointTime.IsZero() {
+				t.Fatal("unpublished turn advanced the throttle")
+			}
+			if l, err := cfg.lock(); err == nil {
+				l.Close()
+				t.Fatal("scratch lock released before publication")
+			}
+			// No second writer, even with enough new tokens.
+			s.finishChatCheckpoint(t.Context(), c, 8192, nil)
+			if mode == "revoked" {
+				if err := os.WriteFile(filepath.Join(c.directory, c.owner+".deleted"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "other session" {
+				s.checkpointResident = s.checkpoint("two").prefix()
+			}
+			unblock()
+			s.collectChatCheckpoint(t.Context(), 5*time.Second)
+			if calls.Load() != 1 || s.checkpointWriting.Load() != nil || (s.checkpointTokens == 4096) != (mode == "success") {
+				t.Fatalf("calls %d, tokens %d, pending %t", calls.Load(), s.checkpointTokens, s.checkpointWriting.Load() != nil)
+			}
+			files, _, err := c.files()
+			if err != nil || (len(files) == 1) != (mode == "success" || mode == "other session") {
+				t.Fatal(files, err)
+			}
+			if _, err := os.Stat(filepath.Join(cfg.directory, handoffFile)); !os.IsNotExist(err) {
+				t.Fatal("scratch leaked", err)
+			}
+		})
+	}
+}
+
+func TestCheckpointCaptureFallbackWaitsForSynchronousResult(t *testing.T) {
+	t.Setenv(checkpointBudgetEnv, "1")
+	cfg := &imageHandoffConfig{directory: filepath.Join(t.TempDir(), "handoff"), auth: "test", budget: 2048, checkpointAsync: true}
+	if err := os.Mkdir(cfg.directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := os.WriteFile(filepath.Join(cfg.directory, handoffFile), []byte("fallback"), 0600); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprint(w, "{\"n_written\":8}")
+	}))
+	defer srv.Close()
+	s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, launch: llamaServerLaunchConfig{handoff: cfg}, cmd: exec.Command("unused"),
+		checkpointRuntime: fmt.Sprintf("%x", sha256.Sum256([]byte("synthetic")))}
+	s.finishChatCheckpoint(t.Context(), s.checkpoint("session"), 3300, nil)
+	if s.checkpointWriting.Load() != nil || s.checkpointTokens != 3300 {
+		t.Fatal("synchronous fallback lost")
+	}
+}
+
+// Signal the point when the blocked restore actually starts waiting. Avoid
+// timers as the trigger for releasing a simulated writer on slower machines.
+type checkpointJoinContext struct {
+	context.Context
+	joined func()
+}
+
+func (c checkpointJoinContext) Done() <-chan struct{} {
+	c.joined()
+	return c.Context.Done()
+}
+
+func TestCheckpointSwitchWhilePublishing(t *testing.T) {
+	for _, mode := range []string{"returning", "previously saved", "new chat", "same live", "cancel", "revoked"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(checkpointBudgetEnv, "1")
+			cfg := &imageHandoffConfig{directory: filepath.Join(t.TempDir(), "handoff"), auth: "unit", budget: 4096, checkpointAsync: true}
+			if err := os.Mkdir(cfg.directory, 0700); err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("action") != "restore" {
+					t.Error("unexpected action")
+				}
+				fmt.Fprint(w, "{\"n_read\":8}")
+			}))
+			defer server.Close()
+			runner := &llamaServerRunner{port: server.Listener.Addr().(*net.TCPAddr).Port,
+				launch: llamaServerLaunchConfig{handoff: cfg}, cmd: exec.Command("unused"),
+				checkpointRuntime: fmt.Sprintf("%x", sha256.Sum256([]byte("synthetic")))}
+			session := runner.checkpoint("return")
+			other := runner.checkpoint("other")
+			if err := os.MkdirAll(session.directory, 0700); err != nil {
+				t.Fatal(err)
+			}
+			payload := []byte("12345678")
+			target := filepath.Join(session.directory, fmt.Sprintf("%s%x.slot", session.prefix(), sha256.Sum256(payload)))
+			pending := &checkpointWrite{prefix: session.prefix(), done: make(chan struct{})}
+			if mode == "new chat" || mode == "previously saved" {
+				pending.prefix = other.prefix()
+			}
+			if mode == "previously saved" {
+				if err := os.WriteFile(target, payload, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runner.checkpointResident = other.prefix()
+			if mode == "same live" {
+				runner.checkpointResident = session.prefix()
+			}
+			lock, err := cfg.lock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			release := sync.OnceFunc(func() {
+				lock.Close()
+				close(pending.done)
+			})
+			defer release()
+			runner.checkpointWriting.Store(pending)
+			base, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var joined bool
+			ctx := checkpointJoinContext{base, sync.OnceFunc(func() {
+				joined = true
+				switch mode {
+				case "cancel":
+					cancel()
+					return
+				case "revoked":
+					if err := os.WriteFile(filepath.Join(session.directory, session.owner+".deleted"), nil, 0600); err != nil {
+						t.Error(err)
+					}
+				case "returning":
+					if err := os.WriteFile(target, payload, 0600); err != nil {
+						t.Error(err)
+					}
+				}
+				release()
+			})}
+			c, err := runner.beginChatCheckpoint(ctx, "return", nil)
+			switch mode {
+			case "new chat", "same live":
+				if err != nil || c == nil || c.restored || joined {
+					t.Fatal("unnecessary wait or restore", joined, c, err)
+				}
+			case "cancel":
+				if !joined || c != nil || !errors.Is(err, context.Canceled) {
+					t.Fatal("cancelled restore", joined, c, err)
+				}
+			case "revoked":
+				if !joined || c != nil || err != nil {
+					t.Fatal("restored revoked chat", joined, c, err)
+				}
+			default:
+				if !joined || err != nil || c == nil || !c.restored || runner.checkpointWriting.Load() != nil {
+					t.Fatal("missed published checkpoint", joined, c, err)
+				}
+			}
+		})
 	}
 }

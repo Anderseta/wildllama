@@ -23,20 +23,20 @@ func projectorModel(kind string, values map[string]int) *Model {
 
 func TestProjectorImageBudgetUsesDimensionsAndModel(t *testing.T) {
 	qwen := projectorModel("qwen2vl", map[string]int{"patch_size": 14, "spatial_merge_size": 2})
-	small, large := projectorImageTokens(qwen, 224, 224), projectorImageTokens(qwen, 2048, 2048)
+	small, large := projectorImageTokens(qwen, 224, 224, 0), projectorImageTokens(qwen, 2048, 2048, 0)
 	if small != 66 || large != 4098 {
 		t.Fatalf("Qwen budgets small=%d large=%d", small, large)
 	}
 	gemma := projectorModel("gemma3", map[string]int{"image_size": 896, "patch_size": 14})
-	if value := projectorImageTokens(gemma, 2048, 2048); value != 256 {
+	if value := projectorImageTokens(gemma, 2048, 2048, 0); value != 256 {
 		t.Fatalf("Gemma budget = %d", value)
 	}
 	pixtral := projectorModel("pixtral", map[string]int{"patch_size": 16, "preproc_image_size": 1024})
-	if value := projectorImageTokens(pixtral, 1024, 768); value != 3122 {
+	if value := projectorImageTokens(pixtral, 1024, 768, 0); value != 3122 {
 		t.Fatalf("Pixtral budget = %d", value)
 	}
 	unknown := projectorModel("future", nil)
-	if value := projectorImageTokens(unknown, 0, 0); value < 4096 {
+	if value := projectorImageTokens(unknown, 0, 0, 0); value < 4096 {
 		t.Fatalf("unknown budget = %d", value)
 	}
 }
@@ -77,14 +77,14 @@ func TestNativeMediaBudgetReadsImageHeadersAndHonorsCancellation(t *testing.T) {
 	msgs := []api.Message{{Role: "developer", Images: []api.ImageData{buffer.Bytes()}}, {Role: "user", Images: []api.ImageData{buffer.Bytes()}}, {Role: "user", Content: "continue"}}
 	m := projectorModel("qwen2vl", map[string]int{"patch_size": 14})
 	for _, legacy := range []bool{true, false} {
-		budget, err := estimateChatMedia(t.Context(), m, msgs, legacy)
+		budget, err := estimateChatMedia(t.Context(), m, msgs, legacy, nil)
 		if err != nil || budget.at(0) != 132 || budget.at(1) != 132 || budget.at(2) != 66 {
 			t.Fatalf("legacy=%v budget=%+v err=%v", legacy, budget, err)
 		}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := estimateChatMedia(ctx, m, msgs, false); err != context.Canceled {
+	if _, err := estimateChatMedia(ctx, m, msgs, false, nil); err != context.Canceled {
 		t.Fatal(err)
 	}
 }
@@ -92,15 +92,15 @@ func TestNativeMediaBudgetReadsImageHeadersAndHonorsCancellation(t *testing.T) {
 func TestProjectorBudgetsWithLargeMetadata(t *testing.T) {
 	maxInt := int(^uint(0) >> 1)
 	m := projectorModel("internvl", map[string]int{"image_size": 224, "patch_size": 14, "preproc_max_tiles": maxInt})
-	if got := projectorImageTokens(m, 0, 0); got != 256*257+32 {
+	if got := projectorImageTokens(m, 0, 0, 0); got != 256*257+32 {
 		t.Errorf("tile budget=%d", got)
 	}
 	m = projectorModel("qwen2vl", map[string]int{"image_max_pixels": maxInt})
-	if got := projectorImageTokens(m, 224, 224); got != 66 {
+	if got := projectorImageTokens(m, 224, 224, 0); got != 66 {
 		t.Errorf("maximum pixel budget=%d", got)
 	}
 	m = projectorModel("qwen2vl", map[string]int{"patch_size": 1 << 30, "spatial_merge_size": 4, "image_max_pixels": 4096})
-	if got := projectorImageTokens(m, 224, 224); got < 10 || got > 4098 {
+	if got := projectorImageTokens(m, 224, 224, 0); got < 10 || got > 4098 {
 		t.Errorf("invalid patch budget=%d", got)
 	}
 }
@@ -110,7 +110,7 @@ func TestQwen4InstalledProjectorBudget(t *testing.T) {
 	delete(m.projectorMetadata[0].KV, "clip.vision.projector_type")
 	m.projectorMetadata[0].KV["clip.projector_type"] = "qwen3vl_merger"
 	for size, want := range map[int]int{256: 66, 512: 258, 1024: 1026, 2048: 4098, 3072: 4098} {
-		if got := projectorImageTokens(m, size, size); got != want {
+		if got := projectorImageTokens(m, size, size, 0); got != want {
 			t.Errorf("%d: got %d want %d", size, got, want)
 		}
 	}
@@ -133,5 +133,28 @@ func TestStrictMediaBudgetCountsRenderedInputOnce(t *testing.T) {
 	msgs, _, err := truncateNativeChatMessages(ctx, projectorModel("qwen3vl_merger", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 512}}, &req, true, "")
 	if err != nil || len(msgs) != 1 || runner.calls != 1 {
 		t.Fatalf("calls=%d len=%d err=%v", runner.calls, len(msgs), err)
+	}
+}
+
+func TestQwen4VisionGridMatchesNativeResize(t *testing.T) {
+	m := projectorModel("qwen3vl_merger", map[string]int{"patch_size": 16, "spatial_merge_size": 2})
+	for _, tc := range []struct{ w, h, minimum, want int }{
+		{256, 256, 1024, 1026}, {256, 256, 0, 66}, {272, 304, 0, 82},
+		{320, 160, 1024, 46*23 + 2}, {4096, 2048, 0, 90*45 + 2}, {32, 32, 0, 11},
+	} {
+		if n := projectorImageTokens(m, tc.w, tc.h, tc.minimum); n != tc.want {
+			t.Errorf("%+v got %d", tc, n)
+		}
+	}
+	m.metadata.KV = map[string]any{"general.architecture": "qwen4exp"}
+	var imageBytes bytes.Buffer
+	if err := png.Encode(&imageBytes, image.NewRGBA(image.Rect(0, 0, 256, 256))); err != nil {
+		t.Fatal(err)
+	}
+	opts := &api.Options{}
+	opts.RunnerEnv = map[string]string{"WILDLLAMA_QWEN4_VISION_DETAIL": "1"}
+	budget, err := estimateChatMedia(t.Context(), m, []api.Message{{Role: "user", Images: []api.ImageData{imageBytes.Bytes()}}}, false, opts)
+	if err != nil || budget.at(0) != 1026 {
+		t.Fatal(budget, err)
 	}
 }

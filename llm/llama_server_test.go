@@ -1861,7 +1861,7 @@ func TestQwenVLServerArgs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := qwenVLServerArgs(tt.arch); !slices.Equal(got, tt.want) {
+			if got := qwenVLServerArgs(tt.arch, nil); !slices.Equal(got, tt.want) {
 				t.Fatalf("qwenVLServerArgs(%q) = %v, want %v", tt.arch, got, tt.want)
 			}
 		})
@@ -4803,5 +4803,26 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestQwen4OptionalGroundingDetail(t *testing.T) {
+	const key = "WILDLLAMA_QWEN4_VISION_DETAIL"
+	t.Setenv(key, "")
+	var opts api.Options
+	if got := qwenVLServerArgs("qwen4exp", &opts); len(got) != 0 {
+		t.Fatal(got)
+	}
+	opts.RunnerEnv = map[string]string{key: "1"}
+	if got := qwenVLServerArgs("qwen4exp", &opts); !slices.Equal(got, []string{"--image-min-tokens", "1024"}) {
+		t.Fatal(got)
+	}
+	if got := qwenVLServerArgs("llama", &opts); len(got) != 0 {
+		t.Fatal(got)
+	}
+	t.Setenv(key, "1")
+	opts.RunnerEnv[key] = "0"
+	if got := qwenVLServerArgs("qwen4exp", &opts); len(got) != 0 {
+		t.Fatal(got)
 	}
 }

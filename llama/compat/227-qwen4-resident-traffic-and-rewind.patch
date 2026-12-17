@@ -1,0 +1,2351 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1492,7 +1492,7 @@
+ #else
+                    "",
+ #endif
+-                   R"json("WILDLLAMA_CHECKPOINT_PROBE","WILDLLAMA_KV_HOST_MIB","WILDLLAMA_QWEN4_LOOP","WILDLLAMA_FP8_KV","WILDLLAMA_GRAPH_VARIANTS_MIB","WILDLLAMA_DRY_BACKEND","WILDLLAMA_DECODE_OVERLAP","WILDLLAMA_MTP_DEVICE_STATE","WILDLLAMA_MTP_DEVICE_STATE_MIB","GGML_CUDA_DENSE_OPT","WILDLLAMA_KV_CACHE_PAGING","WILDLLAMA_VERIFY_DEVICE_MIB","WILDLLAMA_PREFIX_DISK_PAGE_CACHE_MIB","WILDLLAMA_PAGED_ATTENTION","WILDLLAMA_COMPUTE_GROWTH","WILDLLAMA_COMPACT_ATTN_MASK","WILDLLAMA_CUDA_POOL_TRIM","WILDLLAMA_PAGED_DRAFT","WILDLLAMA_MMPROJ_ON_DEMAND","WILDLLAMA_PREFIX_RAM_ADAPTIVE","WILDLLAMA_GDN_COMPACT_ROLLBACK","WILDLLAMA_MTP_SELECTIVE_CATCHUP","WILDLLAMA_GPU_THINKING_SAMPLE","WILDLLAMA_CUDA_IQ3_COLUMN_REUSE","WILDLLAMA_MTP_BLOCK_VERIFY","WILDLLAMA_MTP_BLOCK_PREVIEW","WILDLLAMA_CUDA_Q4_HEAD_SINGLE","WILDLLAMA_MTP_PROPOSAL_TUNE","WILDLLAMA_MTP_DYNAMIC_VOCAB","WILDLLAMA_MTP_GPU_DISTRIBUTION","WILDLLAMA_GDN_COMPACT_EXTENDED","WILDLLAMA_CUDA_IQ3_FAST_SIGN","WILDLLAMA_MTP_GPU_VERIFY","WILDLLAMA_MTP_PACKED_HEAD","WILDLLAMA_GDN_REUSE_REPLAY","WILDLLAMA_NGRAM_FEEDBACK","WILDLLAMA_CUDA_TOKEN_REUSE","WILDLLAMA_CUDA_L2_REUSE","WILDLLAMA_IMAGE_HANDOFF_MIB","WILDLLAMA_EXACT_GPU_TOP_K","WILDLLAMA_MTP_EDIT_LOOKUP","WILDLLAMA_MTP_REUSE_TARGET_FENCE","WILDLLAMA_MTP_RESPONSE_LOOKUP","WILDLLAMA_MTP_AUTO_STRATEGY","WILDLLAMA_MTP_EARLY_STOP","WILDLLAMA_SINGLE_PREFILL_TUNE","WILDLLAMA_CHECKPOINT_DIRECT_READ"]})json");
++                   R"json("WILDLLAMA_CHECKPOINT_ASYNC","WILDLLAMA_SLOT_RAM_ADAPTIVE","WILDLLAMA_CHECKPOINT_PROBE","WILDLLAMA_KV_HOST_MIB","WILDLLAMA_QWEN4_LOOP","WILDLLAMA_FP8_KV","WILDLLAMA_GRAPH_VARIANTS_MIB","WILDLLAMA_DRY_BACKEND","WILDLLAMA_DECODE_OVERLAP","WILDLLAMA_MTP_DEVICE_STATE","WILDLLAMA_MTP_DEVICE_STATE_MIB","GGML_CUDA_DENSE_OPT","WILDLLAMA_KV_CACHE_PAGING","WILDLLAMA_VERIFY_DEVICE_MIB","WILDLLAMA_PREFIX_DISK_PAGE_CACHE_MIB","WILDLLAMA_PAGED_ATTENTION","WILDLLAMA_COMPUTE_GROWTH","WILDLLAMA_COMPACT_ATTN_MASK","WILDLLAMA_CUDA_POOL_TRIM","WILDLLAMA_PAGED_DRAFT","WILDLLAMA_MMPROJ_ON_DEMAND","WILDLLAMA_PREFIX_RAM_ADAPTIVE","WILDLLAMA_GDN_COMPACT_ROLLBACK","WILDLLAMA_MTP_SELECTIVE_CATCHUP","WILDLLAMA_GPU_THINKING_SAMPLE","WILDLLAMA_CUDA_IQ3_COLUMN_REUSE","WILDLLAMA_MTP_BLOCK_VERIFY","WILDLLAMA_MTP_BLOCK_PREVIEW","WILDLLAMA_CUDA_Q4_HEAD_SINGLE","WILDLLAMA_MTP_PROPOSAL_TUNE","WILDLLAMA_MTP_DYNAMIC_VOCAB","WILDLLAMA_MTP_GPU_DISTRIBUTION","WILDLLAMA_GDN_COMPACT_EXTENDED","WILDLLAMA_CUDA_IQ3_FAST_SIGN","WILDLLAMA_MTP_GPU_VERIFY","WILDLLAMA_MTP_PACKED_HEAD","WILDLLAMA_GDN_REUSE_REPLAY","WILDLLAMA_NGRAM_FEEDBACK","WILDLLAMA_CUDA_TOKEN_REUSE","WILDLLAMA_CUDA_L2_REUSE","WILDLLAMA_IMAGE_HANDOFF_MIB","WILDLLAMA_EXACT_GPU_TOP_K","WILDLLAMA_MTP_EDIT_LOOKUP","WILDLLAMA_MTP_REUSE_TARGET_FENCE","WILDLLAMA_MTP_RESPONSE_LOOKUP","WILDLLAMA_MTP_AUTO_STRATEGY","WILDLLAMA_MTP_EARLY_STOP","WILDLLAMA_SINGLE_PREFILL_TUNE","WILDLLAMA_CHECKPOINT_DIRECT_READ"]})json");
+             exit(0);
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -8,6 +8,7 @@
+ #include "../src/llama-ext.h"
+ 
+ #include "fit.h"
++#include "../src/llama-moe-budget.h"
+ #include "log.h"
+ #include "llama.h"
+ #include "sampling.h"
+@@ -1261,6 +1262,7 @@
+             if (floors) { floors(previous_floors); }
+         }
+     } kv_budget;
++    common_fit_moe_guard moe_guard;
+     const auto cuda_reg = ggml_backend_reg_by_name("CUDA");
+     const auto supports_host = cuda_reg ? reinterpret_cast<bool (*)(ggml_backend_buffer_type_t)>(
+             ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_kv_host_supported")) : nullptr;
+@@ -1308,7 +1310,7 @@
+             has_draft || spec_mtp ? &extra : nullptr,
+             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+             !model_only && !params.embedding, params.mmproj.path.empty(), vision,
+-            params.fit_params && params.auto_moe_cache(), params.moe_cache_size == common_params::moe_cache_auto_keep_placement, &kv_gpu_room, fixed_kv_budget);
++            params.fit_params && params.auto_moe_cache(), params.moe_cache_size == common_params::moe_cache_auto_keep_placement, &kv_gpu_room, fixed_kv_budget, &moe_guard);
+         const auto reg = ggml_backend_reg_by_name("CUDA");
+         kv_budget.floors = reg ? reinterpret_cast<initial_kv_budget::floors_fn>(
+                 ggml_backend_reg_get_proc_address(reg, "ggml_cuda_swap_kv_fit_floors")) : nullptr;
+@@ -1415,10 +1417,28 @@
+         cparams.n_samplers = pimpl->samplers_seq_config.size();
+     }
+ 
++    const auto recheck_resident = [&](size_t pending, const char * stage) {
++        if (!moe_guard.device || !pending || !cparams.moe_cache_size) { return false; }
++        size_t free = 0, total = 0;
++        ggml_backend_dev_memory(moe_guard.device, &free, &total);
++        const size_t bank = llama_moe_budget::startup_bank(cparams.moe_cache_size, free, total, pending);
++        if (bank >= cparams.moe_cache_size) { return false; }
++        COM_WRN("resident MoE cache before %s: %zu -> %zu MiB (%zu free, %zu pending); keeping loaded weights\n",
++                stage, cparams.moe_cache_size >> 20, bank >> 20, free >> 20, pending >> 20);
++        cparams.moe_cache_size = bank;
++        return true;
++    };
++    recheck_resident(moe_guard.before_context, "context");
+     llama_context * lctx = llama_init_from_model(model, cparams);
+     if (lctx == nullptr && cparams.n_ubatch > params.n_ubatch) {
+         COM_WRN("retrying context creation at configured microbatch %u\n", params.n_ubatch);
+         cparams.n_ubatch = params.n_ubatch;
++        lctx = llama_init_from_model(model, cparams);
++    }
++    // No prompt, warmup or thread pool is attached yet. Rebuild the
++    // empty context at most once if the live draft would no longer fit.
++    if (lctx && !cparams.n_samplers && recheck_resident(moe_guard.before_draft, "draft")) {
++        llama_free(lctx);
+         lctx = llama_init_from_model(model, cparams);
+     }
+     if (lctx == NULL) {
+diff --git a/common/fit.cpp b/common/fit.cpp
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -218,7 +218,8 @@
+         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
+         size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level,
+         bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
+-        bool moe_cache_auto, bool moe_cache_keep_placement, size_t * kv_gpu_room, bool fixed_placement) {
++        bool moe_cache_auto, bool moe_cache_keep_placement, size_t * kv_gpu_room, bool fixed_placement,
++        common_fit_moe_guard * guard) {
+     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
+     }
+@@ -357,6 +358,24 @@
+             if (extra && !dmds_extra.empty() && dmds_extra[0].mb.total()) { kv_workspace *= 2; }
+         }
+     }
++
++    size_t startup = kv_workspace;
++    bool monitor_resident = false;
++    // Save the projection that was actually accepted, including a resized
++    // bank or widened microbatch. Target weights are loaded at the recheck.
++    // The measured target already includes draft context and compute bytes.
++    const auto remember_resident = [&](const dmds_t & measured) {
++        if (!monitor_resident || !guard) { return; }
++        *guard = {};
++        if (!extra_measured || !cparams->moe_cache_size || measured[0].total <= 0 ||
++                (extra && (extra->shares_model || dmds_extra.empty()))) { return; }
++        const auto & mb = measured[0].mb;
++        const auto & draft = extra ? dmds_extra[0].mb : llama_memory_breakdown_data{};
++        const auto needed = llama_moe_budget::startup_projection(measured[0].total, margins_s[0], startup,
++                vision ? vision->bytes_on(devs[0]) : 0, mb.context, mb.compute,
++                draft.model, draft.context, draft.compute);
++        if (needed.context) { *guard = {devs[0], size_t(needed.context), size_t(needed.draft)}; }
++    };
+ 
+     const auto try_wider_resident_prefill = [&](const dmds_t & baseline) {
+ #if defined(_WIN32) && defined(_MSC_VER)
+@@ -379,7 +398,7 @@
+         }
+         const size_t cap = mparams->gpu_vram_limit_mib < (SIZE_MAX >> 20) ?
+                 mparams->gpu_vram_limit_mib * size_t(MiB) : SIZE_MAX;
+-        const size_t reserved = (vision ? vision->bytes_on(devs.front()) : 0) + kv_workspace;
++        const size_t reserved = (vision ? vision->bytes_on(devs.front()) : 0) + (monitor_resident ? startup : kv_workspace);
+         for (const uint32_t width : {256u, 128u}) {
+             if (width > cparams->n_batch) {
+                 continue;
+@@ -400,6 +419,7 @@
+                     LOG_INF("%s: resident MoE prompt microbatch %u -> %u (+%.1f MiB device projection)\n",
+                             __func__, cparams->n_ubatch, width, double(extra_gpu) / MiB);
+                     cparams->n_ubatch = width;
++                remember_resident(measured);
+                     return;
+                 }
+             } catch (const std::runtime_error & error) {
+@@ -433,6 +453,7 @@
+                 const size_t used = checked[0].mb.total();
+                 if (used <= room) {
+                     cparams->moe_cache_size = bank;
++                    remember_resident(checked);
+                     LOG_INF("%s: auto expert cache %.2f MiB, verified %.2f MiB device projection\n",
+                             __func__, double(bank)/MiB, double(used)/MiB);
+                     return true;
+@@ -526,7 +547,6 @@
+             // after fitting. The first real prompt can need a BLAS workspace
+             // that single-token warmup never allocated. Absorb a tight WDDM
+             // margin in the replaceable bank before authorizing the full size.
+-            size_t startup = kv_workspace;
+             if (resident_bank && vision && vision->bytes_on(devs[0]) && extra && !extra->shares_model &&
+                     extra->cparams->ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams->moe_cache_size >= 1024*MiB &&
+                     !auto_bank && margins_s[0] < 384*MiB) {
+@@ -539,7 +559,8 @@
+             if (projected_free_per_device[0] - int64_t(startup) >= margins[0]) {
+                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
+                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
+-                try_bank(dmds_full, cacheable_experts);
++                monitor_resident = resident_bank && causal_generation;
++                if (!try_bank(dmds_full, cacheable_experts)) { remember_resident(dmds_full); }
+                 try_wider_resident_prefill(dmds_full);
+                 return;
+             }
+@@ -572,6 +593,8 @@
+                             LOG_INF("%s: %s fitted expert bank to %zu MiB, retaining GPU layers\n",
+                                     __func__, policy, trial.moe_cache_size / MiB);
+                             if (resident_bank) {
++                                monitor_resident = causal_generation;
++                        remember_resident(measured);
+                                 try_wider_resident_prefill(measured);
+                             }
+                             return;
+@@ -1299,10 +1322,28 @@
+         const common_fit_extra_model * extra,
+         ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
+         bool moe_cache_auto, bool moe_cache_keep_placement, size_t * kv_gpu_room, bool fixed_placement) {
++    return common_fit_tiered(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min,
++        extra, log_level, generation, allow_smaller_ubatch, vision, moe_cache_auto, moe_cache_keep_placement,
++        kv_gpu_room, fixed_placement, nullptr);
++}
++
++enum common_params_fit_status common_fit_tiered(
++        const char * path_model,
++        llama_model_params * mparams,
++        llama_context_params * cparams,
++        float * tensor_split,
++        llama_model_tensor_buft_override * tensor_buft_overrides,
++        size_t * margins,
++        uint32_t n_ctx_min,
++        const common_fit_extra_model * extra,
++        ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
++        bool moe_cache_auto, bool moe_cache_keep_placement, size_t * kv_gpu_room, bool fixed_placement,
++        common_fit_moe_guard * guard) {
++    if (guard) { *guard = {}; }
+     const int64_t t0_us = llama_time_us();
+     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
+     try {
+-        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, generation, allow_smaller_ubatch, vision, moe_cache_auto, moe_cache_keep_placement, kv_gpu_room, fixed_placement);
++        common_params_fit_impl(path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, generation, allow_smaller_ubatch, vision, moe_cache_auto, moe_cache_keep_placement, kv_gpu_room, fixed_placement, guard);
+         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
+     } catch (const common_params_fit_exception & e) {
+         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
+diff --git a/common/fit.h b/common/fit.h
+--- a/common/fit.h
++++ b/common/fit.h
+@@ -11,6 +11,14 @@
+     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
+     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit
+     COMMON_PARAMS_FIT_STATUS_ERROR   = 2, // a hard error occurred, e.g. because no model could be found at the specified path
++};
++
++// The resident MoE fitter can recheck the remaining allocations against
++// live memory after loading the weights, without another projection or read.
++struct common_fit_moe_guard {
++    ggml_backend_dev_t device = nullptr;
++    size_t before_context = 0;
++    size_t before_draft = 0;
+ };
+ 
+ // a second model that shares the devices of the main model, e.g. a draft model
+@@ -71,6 +79,14 @@
+         ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
+         bool moe_cache_auto, bool moe_cache_keep_placement, size_t * kv_gpu_room, bool fixed_placement = false);
+ 
++common_params_fit_status common_fit_tiered(
++        const char * path_model, llama_model_params * mparams, llama_context_params * cparams,
++        float * tensor_split, llama_model_tensor_buft_override * tensor_buft_overrides,
++        size_t * margins, uint32_t n_ctx_min, const common_fit_extra_model * extra,
++        ggml_log_level log_level, bool generation, bool allow_smaller_ubatch, common_fit_projector * vision,
++        bool moe_cache_auto, bool moe_cache_keep_placement, size_t * kv_gpu_room, bool fixed_placement,
++        common_fit_moe_guard * guard);
++
+ // print estimated memory to stdout
+ void common_fit_print(
+                          const char * path_model,
+diff --git a/ggml/include/ggml-moe-resident.h b/ggml/include/ggml-moe-resident.h
+--- a/ggml/include/ggml-moe-resident.h
++++ b/ggml/include/ggml-moe-resident.h
+@@ -43,3 +43,14 @@
+     unsigned version;
+     ggml_custom_op_t tag;
+ };
++
++// Optional, versioned observation of the existing GPU routing scratch.
++// Reads are only needed when a client requests statistics. Keep the counters
++// outside the planner so borrowing a compact bank never resets accumulated I/O.
++struct ggml_moe_traffic {
++    uint64_t calls, hits, misses, prefetched, evictions;
++};
++constexpr size_t ggml_moe_traffic_offset(size_t stride) {
++    return stride >= 4096 ? 2048 : 896;
++}
++static_assert(ggml_moe_traffic_offset(1024) + sizeof(ggml_moe_traffic) <= 1024, "route metrics exceed minimum stride");
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -46,6 +46,7 @@
+ cudaError_t ggml_cuda_device_free(void * ptr, int device);
+ // Track the primary BLAS workspace until it is allocated, so KV cannot spend it first.
+ size_t ggml_cuda_blas_workspace_bytes(int device);
++size_t ggml_cuda_acquire_blas_workspace(int device, void ** ptr);
+ bool ggml_cuda_expect_blas_workspace(int device);
+ void ggml_cuda_resolve_blas_workspace(int device, bool & expected);
+ 
+@@ -1572,7 +1573,6 @@
+     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+-    size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+     cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES] = {};
+ #endif
+@@ -1662,12 +1662,12 @@
+             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
+             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2))
+-            if (cublas_workspace_sizes[device] == 0) {
+-                cublas_workspace_sizes[device] = ggml_cuda_blas_workspace_bytes(device);
++            void ** workspace = &cublas_workspaces[device][curr_stream_no];
++            const size_t bytes = ggml_cuda_acquire_blas_workspace(device, workspace);
++            if (curr_stream_no == 0) { ggml_cuda_resolve_blas_workspace(device, primary_blas_expected); }
++            if (bytes) {
++                CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], *workspace, bytes));
+             }
+-            CUDA_CHECK(ggml_cuda_device_malloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device], device));
+-            if (curr_stream_no == 0) { ggml_cuda_resolve_blas_workspace(device, primary_blas_expected); }
+-            CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
+ #endif
+         }
+         return cublas_handles[device][curr_stream_no];
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -280,7 +280,7 @@
+     bool valid = false;
+     bool committed = false;
+ 
+-    ggml_cuda_memory_reservation(int device, size_t size, bool kv_pages = false, bool try_host = false, size_t kv_floor = GGML_CUDA_DRIVER_HEADROOM) :
++    ggml_cuda_memory_reservation(int device, size_t size, bool kv_pages = false, bool try_host = false, size_t kv_floor = GGML_CUDA_DRIVER_HEADROOM, bool optional = false) :
+         physical_device(ggml_cuda_get_physical_device(device)), size(size) {
+         auto & policy = state.devices[physical_device];
+         if (!state.activated.load(std::memory_order_acquire)) {
+@@ -319,7 +319,7 @@
+         }
+         if (overflow || (policy.limit && requested > policy.limit) || no_headroom || blas_denied || kv_reserve_denied) {
+             ++policy.denied;
+-            if (try_host) { return; }
++            if (try_host || optional) { return; }
+             GGML_LOG_ERROR("%s: GPU %d allocation denied: request %.2f MiB, managed %.2f MiB, pending %.2f MiB, "
+                            "limit %.2f MiB, driver free %.2f MiB, headroom %.2f MiB\n", __func__, physical_device,
+                            size/1048576.0, policy.used/1048576.0, policy.pending/1048576.0,
+@@ -409,11 +409,11 @@
+     return err;
+ }
+ 
+-static cudaError_t ggml_cuda_device_malloc_with_floor(void ** ptr, size_t size, int device, size_t floor, bool can_spill) {
++static cudaError_t ggml_cuda_device_malloc_with_floor(void ** ptr, size_t size, int device, size_t floor, bool can_spill, bool optional = false) {
+     *ptr = nullptr;
+     ggml_cuda_set_device(device);
+     if (size == 0) { return cudaSuccess; }
+-    ggml_cuda_memory_reservation reservation(device, size, false, can_spill, floor);
++    ggml_cuda_memory_reservation reservation(device, size, false, can_spill, floor, optional);
+     if (!reservation.valid) { return cudaErrorMemoryAllocation; }
+     if (can_spill && !reservation.tracked) {
+         size_t free = 0, total = 0;
+@@ -434,6 +434,34 @@
+ 
+ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+     return ggml_cuda_device_malloc_with_floor(ptr, size, device, GGML_CUDA_DRIVER_HEADROOM, false);
++}
++
++// A custom cuBLAS workspace is an optimization, not a prerequisite.
++// Keep the preferred size on healthy devices. Retry only allocation errors,
++// once per stream, always going through the normal CUDA quota accounting.
++// cuBLAS recommends at least 16 KiB. If even that is unavailable, leave
++// the handle on its default pool (do not set a zero-sized user workspace).
++size_t ggml_cuda_acquire_blas_workspace(int device, void ** ptr) {
++    const size_t preferred = ggml_cuda_blas_workspace_bytes(device);
++    size_t previous = SIZE_MAX;
++    for (size_t size : {preferred, size_t(4) << 20, size_t(256) << 10, size_t(16) << 10}) {
++        if (!size || size > preferred || size >= previous) { continue; }
++        previous = size;
++        const cudaError_t err = ggml_cuda_device_malloc_with_floor(ptr, size, device, GGML_CUDA_DRIVER_HEADROOM, false, true);
++        if (err == cudaSuccess) {
++            if (size < preferred) {
++                GGML_LOG_WARN("CUDA%d: reduced cuBLAS workspace from %zu to %zu KiB under memory pressure\n",
++                              device, preferred >> 10, size >> 10);
++            }
++            return size;
++        }
++        if (err != cudaErrorMemoryAllocation) { CUDA_CHECK(err); }
++        const cudaError_t last = cudaGetLastError();
++        if (last != cudaErrorMemoryAllocation) { CUDA_CHECK(last); }
++        *ptr = nullptr;
++    }
++    GGML_LOG_WARN("CUDA%d: retaining the cuBLAS default pool under memory pressure\n", device);
++    return 0;
+ }
+ 
+ cudaError_t ggml_cuda_device_free(void * ptr, int device) {
+@@ -8658,6 +8686,10 @@
+     if (strcmp(name, "ggml_backend_cuda_verify_block_api") == 0) {
+         return const_cast<ggml_backend_cuda_verify_block_api *>(&wildllama_cuda_verify::block_api);
+     }
++    if (strcmp(name, "ggml_moe_traffic_v1") == 0) {
++        static unsigned version = 1;
++        return &version;
++    }
+     if (strcmp(name, "ggml_moe_graph_v1") == 0) {
+         static const ggml_moe_graph_api api = {1, ggml_cuda_route_tag};
+         return const_cast<ggml_moe_graph_api *>(&api);
+diff --git a/ggml/src/ggml-cuda/moe-precopy.cuh b/ggml/src/ggml-cuda/moe-precopy.cuh
+--- a/ggml/src/ggml-cuda/moe-precopy.cuh
++++ b/ggml/src/ggml-cuda/moe-precopy.cuh
+@@ -62,7 +62,12 @@
+     const int hit = id >= 0 ? int(state->slot[id]) - 1 : -1;
+     unsigned todo = __ballot_sync(all, hit < 0 && score > cutoff);
+     const int count = min(limit, __popc(todo));
+-    if (!lane) { state->copies.count = count; }
++    auto * traffic = reinterpret_cast<ggml_moe_traffic *>(
++        reinterpret_cast<char *>(state) + lru_traffic_offset);
++    if (!lane) {
++        state->copies.count = count;
++        traffic->prefetched += count;
++    }
+     if (!count) { return; }
+ 
+     unsigned priority[4];
+@@ -86,6 +91,8 @@
+     for (int i = 0; i < count; ++i, todo &= todo - 1) {
+         const unsigned key = precopy_max(max(max(priority[0], priority[1]), max(priority[2], priority[3])));
+         const int s = 127 - int(key & 127);
++        if (!lane) { traffic->evictions += state->copies.tag[s] != 0; }
++        __syncwarp();
+         if (lane == __ffs(todo) - 1) {
+             const int old = state->copies.tag[s] - 1;
+             if (old >= 0) { state->slot[old] = 0; }
+diff --git a/ggml/src/ggml-cuda/moe-resident.cuh b/ggml/src/ggml-cuda/moe-resident.cuh
+--- a/ggml/src/ggml-cuda/moe-resident.cuh
++++ b/ggml/src/ggml-cuda/moe-resident.cuh
+@@ -97,31 +97,44 @@
+     int count;
+     ggml_moe_fill fill[32];
+ };
+-static_assert(sizeof(plan) <= 1024, "resident route plan exceeds reserved row");
++static_assert(sizeof(plan) <= ggml_moe_traffic_offset(1024), "resident route plan exceeds reserved row");
+ 
+ // One planner per layer. The first pass pins *all* hits, including later
+ // proposal rows, before a miss can evict anything. The backend stream orders
+ // independent evaluations and consumers. There is no CPU readback.
+ static __global__ void resolve(const int * ids, int * output, plan * state, int n, int base,
+-                               int capacity, int experts) {
+-    const int i = threadIdx.x;
++                               int capacity, int experts, ggml_moe_traffic * traffic) {
++    constexpr unsigned all = 0xffffffffu;
++    const int lane = threadIdx.x;
+     __shared__ int hit[32];
++    __shared__ int tags[128];
+     __shared__ int used[128];
+-    for (int k = i; k < capacity; k += 32) { used[k] = 0; }
++    for (int k = lane; k < capacity; k += 32) {
++        tags[k] = state->tag[k];
++        used[k] = 0;
++    }
++    const int id = lane < n ? ids[lane] : -1;
++    if (__any_sync(all, lane < n && (id < 0 || id >= experts))) {
++        asm volatile("trap;");
++        return;
++    }
+     __syncwarp();
+-    if (i < n) {
++    if (lane < n) {
+         int s = -1;
+-        const int id = ids[i];
+-        if (id < 0 || id >= experts) { asm volatile("trap;"); return; }
+         for (int k = 0; k < capacity; ++k) {
+-            if (state->tag[k] == id + 1) { s = k; break; }
+-        }
+-        hit[i] = s;
++            if (tags[k] == id + 1) { s = k; break; }
++        }
++        hit[lane] = s;
+         if (s >= 0) { atomicExch(&used[s], 1); }
+     }
+     __syncwarp();
+-    if (i != 0) { return; }
+-    state->count = 0;
++    // Count each expert once, matching the host SLRU for duplicate proposals.
++    int hits = 0;
++    for (int k = 0; k < capacity; k += 32) {
++        hits += __popc(__ballot_sync(all, k + lane < capacity && used[k + lane]));
++    }
++    if (lane != 0) { return; }
++    int cursor = state->cursor, fills = 0, evictions = 0;
+     for (int k = 0; k < n; ++k) {
+         int s = hit[k];
+         if (s < 0) {
+@@ -130,32 +143,40 @@
+             }
+         }
+         if (s < 0) {
+-            s = state->cursor;
++            s = cursor;
+             while (used[s]) { if (++s == capacity) { s = 0; } }
+             used[s] = 1;
+-            state->cursor = s + 1 == capacity ? 0 : s + 1;
++            cursor = s + 1 == capacity ? 0 : s + 1;
++            evictions += tags[s] != 0;
+             state->tag[s] = ids[k] + 1;
+-            state->fill[state->count++] = {ids[k], base + s};
++            state->fill[fills++] = {ids[k], base + s};
+         }
+         hit[k] = s;
+         output[k] = base + s;
+     }
++    state->count = fills;
++    state->cursor = cursor;
++    ++traffic->calls;
++    traffic->hits += hits;
++    traffic->misses += fills;
++    traffic->evictions += evictions;
+ }
+ 
+ // Dedicated to the layer, in the same reserved row as the circular planner.
+ // A zeroed row starts empty. Slot IDs are encoded as index + 1, up to 128.
++constexpr size_t lru_traffic_offset = ggml_moe_traffic_offset(4096);
+ struct lru_plan {
+     plan copies;
+     unsigned char slot[512];
+     unsigned age[128];
+ };
+-static_assert(sizeof(lru_plan) <= 4096, "resident LRU exceeds reserved row");
++static_assert(sizeof(lru_plan) <= ggml_moe_traffic_offset(4096), "resident LRU exceeds reserved row");
+ 
+ // All rows of a verification step share the hit mask. Only the first lane
+ // requesting each missing expert issues a copy. Victims are selected jointly
+ // by the warp, preferring empty slots, then the oldest age and lowest index.
+ static __global__ void resolve_lru(const int * ids, int * output, lru_plan * state, int n,
+-                                   int base, int capacity, int experts) {
++                                   int base, int capacity, int experts, ggml_moe_traffic * traffic) {
+     constexpr unsigned all = 0xffffffffu;
+     constexpr unsigned vacant = 0x00ffffffu;
+     const int lane = threadIdx.x;
+@@ -175,7 +196,13 @@
+ #endif
+     const bool fill = lane < n && slot < 0 && lane == leader;
+     const unsigned pending = __ballot_sync(all, fill);
+-    if (lane == 0) { state->copies.count = __popc(pending); }
++    const unsigned hits_now = __ballot_sync(all, slot >= 0 && lane == leader);
++    if (lane == 0) {
++        state->copies.count = __popc(pending);
++        ++traffic->calls;
++        traffic->hits += __popc(hits_now);
++        traffic->misses += __popc(pending);
++    }
+ 
+     unsigned keys[4];
+ #pragma unroll
+@@ -213,8 +240,10 @@
+         if (s < capacity) { state->age[s] = age == vacant ? 0 : min(age + 1, vacant - 1); }
+     }
+     __syncwarp();
++    const int old = fill ? state->copies.tag[slot] - 1 : -1;
++    const unsigned evicted = __ballot_sync(all, old >= 0);
++    if (lane == 0) { traffic->evictions += __popc(evicted); }
+     if (fill) {
+-        const int old = state->copies.tag[slot] - 1;
+         if (old >= 0) { state->slot[old] = 0; }
+         state->slot[id] = static_cast<unsigned char>(slot + 1);
+         state->copies.tag[slot] = id + 1;
+@@ -265,13 +294,16 @@
+     auto * ctx = static_cast<ggml_backend_cuda_context *>(b->context);
+     ggml_cuda_set_device(ctx->device);
+     const auto stream = ctx->stream();
++    if (g.p[0].stride < 1024 || uintptr_t(scratch) % alignof(ggml_moe_traffic)) { return false; }
++    auto * traffic = reinterpret_cast<ggml_moe_traffic *>(
++        static_cast<char *>(scratch) + ggml_moe_traffic_offset(g.p[0].stride));
+     auto * state = static_cast<plan *>(scratch);
+     if (mode == 4 && g.experts > 0 && g.experts <= 512 && g.p[0].stride >= 4096) {
+         resolve_lru<<<1, 32, 0, stream>>>(static_cast<const int *>(ids->data), static_cast<int *>(out->data),
+-                                         static_cast<lru_plan *>(scratch), int(n), base, slots, g.experts);
++                                         static_cast<lru_plan *>(scratch), int(n), base, slots, g.experts, traffic);
+     } else {
+         resolve<<<1, 32, 0, stream>>>(static_cast<const int *>(ids->data), static_cast<int *>(out->data),
+-                                      state, int(n), base, slots, g.experts);
++                                      state, int(n), base, slots, g.experts, traffic);
+     }
+     const auto & props = ggml_cuda_info().devices[ctx->device];
+     if (mode >= 3 && props.cc >= 1200 && props.cc < 1300) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1391,6 +1391,10 @@
+ 
+ const llama_cparams & llama_context::get_cparams() const {
+     return cparams;
++}
++
++uint64_t llama_context::get_moe_host_upload_bytes() const {
++    return moe_cache ? moe_cache->host_upload_bytes() : 0;
+ }
+ 
+ llama_moe_cache::statistics llama_context::get_moe_cache_stats() const {
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -163,6 +163,7 @@
+         return stats;
+     }
+     LLAMA_API llama_moe_cache::statistics get_moe_cache_stats() const;
++    LLAMA_API uint64_t get_moe_host_upload_bytes() const;
+     LLAMA_API void lend_moe_capacity(llama_context * draft, size_t requested, size_t margin);
+     const llama_gpu_layer_diagnostics * get_layer_diagnostics() const;
+ 
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -942,7 +942,10 @@
+                 if (npos != nullptr) {
+                     // a pooled key is rotated to the M-RoPE position of its first member
+                     const uint32_t c = sq.cells[j].second;
+-                    const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
++                    // The two caches share cell indices. The attention cache owns
++                    // M-RoPE coordinates even after a slot restore. The indexer
++                    // uses ROPE_NONE and may omit ext entirely on disk (no PLE).
++                    const auto &   e = mem->get_mem_attn()->get_cells(s).ext_get(c);
+                     npos[0*n_new_g + i_new] = sq.cells[j].first;
+                     npos[1*n_new_g + i_new] = e.y;
+                     npos[2*n_new_g + i_new] = e.x;
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -1492,38 +1492,103 @@
+         }
+     };
+     size_t done = 0, next_check = 0;
++    // Pipeline the cold load using the same four locked I/O slots used on demand.
++    // Unaligned GGUF tensors keep their aligned, immutable compute address. Skip
++    // each sector prefix only once instead of re-reading it on every chunk.
++    const char * serial = std::getenv("WILDLLAMA_MOE_RESIDENT_QUEUE");
++    bool queued = total >= io_size && (!serial || std::strcmp(serial, "0") != 0);
++    const char * report = std::getenv("WILDLLAMA_MOE_STATS");
++    const int64_t started = total && report && *report && std::strcmp(report, "0") ? ggml_time_us() : 0;
++    const uint64_t first_read = p.read_calls;
++    struct pending_read {
++        uint8_t * dst;
++        uint8_t * input;
++        size_t n, prefix;
++
++        void deliver(size_t got) const {
++            if (got < n + prefix) { throw std::runtime_error("Truncated GGUF during resident weight load"); }
++            if (input + prefix != dst) { std::memmove(dst, input + prefix, n); }
++        }
++    };
++    std::array<pending_read, io_depth> pending{};
++    size_t head = 0, count = 0;
++    auto finish_read = [&]() {
++        const auto & job = pending[head];
++        const size_t got = p.requests[head].finish();
++        ++p.read_calls;
++        p.bytes_read += got;
++        job.deliver(got);
++        head = (head + 1) % io_depth;
++        --count;
++    };
+     auto fill = [&]() {
+         for (auto & entry : ordered) {
+             auto & r = *entry.r;
+-            while (entry.committed < r.size) {
+-                if (progress && !progress(float(double(done) / total), user)) { return false; }
+-                if (done >= next_check) {
+-                    check_headroom(total - done);
+-                    next_check = checked_add(done, llama_model_ram_headroom::growth_interval);
+-                }
+-                const size_t at = entry.committed, n = std::min(io_size, r.size - at);
+-                const size_t charge = round_up(n, page_size);
+-                p.allowance(done + charge);
++            for (size_t at = 0; at < r.size;) {
++                if (count == io_depth) { finish_read(); }
++                const size_t offset = r.offset + at, prefix = offset % alignment;
++                const size_t remain = r.size - at;
+                 auto * dst = r.data + at;
+-                commit_lock(dst, charge);
+-                entry.committed += charge;
+-                done += charge;
+-                const size_t offset = r.offset + at;
+-                if (offset % alignment == 0 && n % alignment == 0) {
+-                    // Both ends are aligned: unbuffered disk I/O can fill the
+-                    // final locked destination without an intermediate copy.
+-                    const auto got = p.readers[r.file]->read_at(dst, n, offset);
++                // Read full aligned sectors straight into distinct final pages,
++                // even when a GGUF tensor starts inside a sector. The first
++                // completion discards the sector prefix. Each subsequent one
++                // moves down by that many bytes, into the *previous* completed
++                // block only. FIFO delivery protects the boundary. A tail that
++                // might extend past the reservation uses the original staging.
++                const size_t raw = at + (r.offset % alignment) - prefix;
++                const bool block = queued && remain >= io_size - prefix && raw <= r.reserved &&
++                        r.reserved - raw >= io_size;
++                const bool direct = !prefix && !(uintptr_t(dst) % alignment) && remain >= alignment;
++                const size_t n = block ? io_size - prefix :
++                    direct ? std::min(io_size, remain / alignment * alignment) :
++                    std::min(queued ? io_chunk + (prefix ? alignment - prefix : 0) : io_size, remain);
++                if (at + n > entry.committed) {
++                    if (progress && !progress(float(double(done) / total), user)) { return false; }
++                    if (done >= next_check) {
++                        check_headroom(total - done);
++                        next_check = checked_add(done, llama_model_ram_headroom::growth_interval);
++                    }
++                    const size_t charge = std::min(io_size, r.reserved - entry.committed);
++                    p.allowance(done + charge);
++                    commit_lock(r.data + entry.committed, charge);
++                    entry.committed += charge;
++                    done += charge;
++                }
++                const size_t slot = (head + count) % io_depth;
++                auto * input = block ? r.data + raw : direct ? dst : p.staging + slot * (io_chunk + alignment);
++                GGML_ASSERT(!block || raw + io_size <= entry.committed);
++                const pending_read job{dst, input, n, prefix};
++                auto & source = *p.readers[r.file];
++                const size_t request = round_up(n + prefix, alignment);
++                if (queued) {
++                    pending[slot] = job;
++                    try {
++                        p.requests[slot].start(source, input, request, offset - prefix);
++                        ++count;
++                    } catch (const std::runtime_error &) {
++                        // Some volumes cannot reopen a shard for overlapped I/O.
++                        // Drain earlier reads and reuse the ordinary direct reader.
++                        // Completion/truncation errors still fail the entire load.
++                        while (count) { finish_read(); }
++                        head = 0;
++                        queued = false;
++                    }
++                }
++                if (!queued) {
++                    const auto got = source.read_at(input, request, offset - prefix);
+                     ++p.read_calls;
+                     p.bytes_read += got;
+-                    if (got != n) { throw std::runtime_error("Truncated GGUF during resident weight load"); }
+-                } else {
+-                    std::memcpy(dst, p.staged_read(r.file, offset, n), n);
+-                }
+-            }
+-        }
++                    job.deliver(got);
++                }
++                at += n;
++            }
++        }
++        while (count) { finish_read(); }
+         return !progress || progress(1.0f, user);
+     };
+     auto undo = [&]() {
++        // A pending direct read can still own the destination after cancellation.
++        for (auto & request : p.requests) { request.drain(); }
+         for (auto & entry : ordered) {
+             if (entry.committed && !VirtualFree(entry.r->data, entry.committed, MEM_DECOMMIT)) {
+                 p.poisoned = true;
+@@ -1535,6 +1600,12 @@
+     if (!complete) { undo(); return false; }
+     p.fully_resident = true;
+     p.resident = p.peak = done;
++    if (started) {
++        const double seconds = std::max<int64_t>(1, ggml_time_us() - started) * 1e-6;
++        LLAMA_LOG_INFO("moe_ram: resident load %.3f s, %llu reads, queue depth %zu, %.2f MiB/s of locked weights\n",
++                seconds, (unsigned long long) (p.read_calls - first_read), queued ? io_depth : size_t(1),
++                done / 1048576.0 / seconds);
++    }
+     // Permanent contiguous residency needs neither sparse-row nor replacement metadata.
+     for (auto & entry : ordered) {
+         std::vector<impl::page>().swap(entry.r->pages);
+diff --git a/src/llama-moe-budget.h b/src/llama-moe-budget.h
+--- a/src/llama-moe-budget.h
++++ b/src/llama-moe-budget.h
+@@ -15,6 +15,45 @@
+     const uint64_t target = cap ? std::min(device_free - margin, cap) : device_free - margin;
+     if (projector >= target || fixed >= target - projector) { return 0; }
+     return std::min(experts, target - projector - fixed);
++}
++
++struct startup_requirements {
++    uint64_t context = 0;
++    uint64_t draft = 0;
++};
++
++// The first check covers the fitted graph including any external draft,
++// the second covers pending draft allocations only. Do not double-count
++// target weights, which are already charged in the live CUDA reading.
++inline startup_requirements startup_projection(uint64_t total, uint64_t margin, uint64_t workspace,
++        uint64_t projector, uint64_t context, uint64_t compute,
++        uint64_t draft_model, uint64_t draft_context, uint64_t draft_compute) noexcept {
++    if (!total || draft_context > context || draft_compute > compute) { return {}; }
++    uint64_t required = 0;
++    auto include = [&](uint64_t bytes) {
++        if (bytes > total - required) { return false; }
++        required += bytes;
++        return true;
++    };
++    if (!include(margin) || !include(workspace) || !include(draft_model) ||
++            !include(draft_context) || !include(draft_compute)) { return {}; }
++    const uint64_t pending = draft_model || draft_context || draft_compute ? required : 0;
++    if (!include(context - draft_context) || !include(compute - draft_compute) || !include(projector)) { return {}; }
++    return {required, pending};
++}
++
++// The long resident load gives other applications time to consume VRAM.
++// Reclaim only the shortfall from the optional bank, with one 64 MiB
++// allocation cushion. Unknown device readings do not justify any change.
++inline uint64_t startup_bank(uint64_t bank, uint64_t free, uint64_t total, uint64_t pending) noexcept {
++    constexpr uint64_t floor = 256 * mib;
++    if (bank <= floor || !total || free > total || pending > total || free >= pending) {
++        return bank;
++    }
++    const uint64_t shortfall = pending - free;
++    const uint64_t spare = bank - floor;
++    if (shortfall >= spare || spare - shortfall <= 64*mib) { return floor; }
++    return ((bank - shortfall - 64*mib) / mib) * mib;
+ }
+ 
+ // managed_used includes the current cache. Only the extra allocation is charged
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-moe-cache.h"
+ #include "llama-moe-route-plan.h"
++#include "llama-moe-route-selection.h"
+ #include "models/models.h"
+ #include "wildllama-qwen4-loop.h"
+ #include "llama-ext.h"
+@@ -397,6 +398,9 @@
+         bool batch_uploads = false;
+         bool independent_upload = false;
+         bool packed_route = false;
++        bool route_metrics = false;
++        ggml_backend_buffer_ptr route_readback;
++        int32_t * pinned_ids = nullptr;
+         ggml_moe_cache_route::packed_slots packed_slots{};
+ 
+         // banks and their views
+@@ -418,6 +422,7 @@
+         // The CUDA v1 LRU header fits in 4 KiB with pre-copy disabled.
+         static constexpr size_t header_bytes = 4096;
+         bool compact = false;
++        bool calibrating = false;
+         using tags = std::array<int32_t, 128>;
+         std::vector<tags> snapshots;
+         uint64_t snapshot_eval = 0;
+@@ -431,6 +436,7 @@
+         ggml_moe_device_route graph{};
+         int mode = 0, base = 0, count = 0;
+         size_t header_offset = 0;
++        ggml_moe_traffic traffic{};
+         void * header(const group & g) const {
+             return static_cast<char *>(g.banks[0]->data) +
+                 (g.compact ? header_offset : (base + count)*g.banks[0]->nb[2]);
+@@ -469,6 +475,34 @@
+             }
+         }
+     };
++
++    std::unique_ptr<registered_layer> map_experts(device & d, const ggml_moe_resident_api * api,
++            const std::vector<ggml_tensor *> & weights, size_t & register_left, int32_t n_expert) {
++        if (!api || api->version != 1 || weights.empty() || weights.size() > 3) { return nullptr; }
++        size_t left = register_left;
++        for (auto * w : weights) {
++            const size_t bytes = ggml_nbytes(w);
++            if (!model.ram_cache->contains(w) || !w->data || w->view_src || !ggml_is_contiguous(w) ||
++                    w->ne[2] != n_expert || w->nb[2] < 1024 || w->nb[2] % 16 || uintptr_t(w->data) % 16 ||
++                    bytes > left || w->nb[2] > SIZE_MAX / size_t(n_expert) || bytes != w->nb[2]*n_expert) {
++                return nullptr;
++            }
++            left -= bytes;
++        }
++        // Check the whole layer before touching its first projection, including
++        // single-layer mode. An incomplete mapping owns no reserved rows.
++        if (!model.ram_cache->can_register(register_left - left)) { return nullptr; }
++        auto item = std::make_unique<registered_layer>();
++        item->api = api;
++        item->bundle.experts = n_expert;
++        for (auto * w : weights) {
++            const void * mapped = nullptr;
++            if (!api->map(d.backend, w->data, ggml_nbytes(w), &mapped)) { return nullptr; }
++            item->bundle.p[item->bundle.projections++] = {w->data, mapped, nullptr, w->nb[2]};
++        }
++        register_left = left;
++        return item;
++    }
+ 
+     struct layer {
+         std::unique_ptr<registered_layer> transfer;
+@@ -570,6 +604,44 @@
+     std::vector<device> devices;
+     std::vector<group> groups;
+     std::vector<layer> layers;
++    struct selection {
++        const ggml_moe_resident_api * api;
++        int base, slots;
++        size_t budget;
++        std::vector<llama_moe_route_selection::trial> samples;
++        size_t ready = 0;
++    };
++    std::unique_ptr<selection> select_route;
++
++    // Run once between evaluations; a live graph never holds the mapping.
++    // All candidates have the same immutable bank view and packed lookup.
++    // No unregistration or slot ownership changes during graph execution.
++    void finish_selection() {
++        if (!select_route) { return; }
++        for (auto & g : groups) {
++            if (!g.calibrating || select_route->ready != g.layers.size()) { continue; }
++            auto p = std::move(select_route);
++            int best = g.layers.front();
++            for (int il : g.layers) {
++                if (p->samples[il].better(p->samples[best])) { best = il; }
++            }
++            const auto & score = p->samples[best];
++            try {
++                auto item = map_experts(devices[g.id], p->api, layers[best].experts, p->budget, g.slru.n_expert);
++                if (item) {
++                    item->mode = 3;
++                    item->base = p->base;
++                    item->count = p->slots;
++                    layers[best].transfer = std::move(item);
++                    LLAMA_LOG_INFO("resident_moe: selected layer=%d host_misses=%d shadow_misses=%d slots=%d\n",
++                            best, score.host_misses, score.device_misses, p->slots);
++                    return;
++                }
++            } catch (const std::bad_alloc &) {}
++            LLAMA_LOG_WARN("%s: optional route mapping unavailable, retaining host routing\n", __func__);
++            return;
++        }
++    }
+     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
+     std::unordered_map<const ggml_tensor *, int32_t> layer_of; // slot map -> layer
+ 
+@@ -580,7 +652,7 @@
+     ggml_tensor * next_down = nullptr;
+     int32_t next_layer = -1;
+     size_t next_projection = 0;
+-    bool next_all = false;
++    bool next_all = false, next_measured = false;
+     uint64_t all_overlaps = 0, predictions_issued = 0, predictions_used = 0;
+     size_t overlapped_down_batches = 0;
+ 
+@@ -862,8 +934,13 @@
+         // Select a profiled layer within the normal single-bank budget.
+         // Invalid or unavailable choices fall back to the shared SLRU.
+         const int preferred_layer = bounded("WILDLLAMA_MOE_ROUTE_LAYER", -1, int(layers.size()) - 1);
++        const char * requested = std::getenv("WILDLLAMA_MOE_ROUTE_LAYERS");
++        std::vector<int32_t> shortlist;
++        if (requested && !llama_moe_route_selection::parse(requested, layers.size(), shortlist)) {
++            LLAMA_LOG_WARN("%s: invalid route layer list, retaining the existing policy\n", __func__);
++        }
+         for (group & g : groups) {
+-            const device & d = devices[g.id];
++            device & d = devices[g.id];
+             const int32_t n_expert  = g.ref[0]->ne[2];
+             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+             const int64_t group_slots = int64_t(g.layers.size()) * n_expert;
+@@ -915,11 +992,25 @@
+                     if (!complete) { break; }
+                 }
+             }
+-            if (transport && register_left && !model.hparams.no_alloc && model.ram_cache &&
++            if (transport && !model.hparams.no_alloc && model.ram_cache &&
+                     model.ram_cache->fully_resident() && model.arch == LLM_ARCH_QWEN4EXP &&
+                     !model.gpu_exclusive() && !model.gpu_diagnostics() && model.n_devices() == 1 &&
+                     repeated.empty() && dynamic == g.n_slots && dynamic < group_slots && d.batch_uploads) {
+                 const bool blackwell = !strcmp(transport, "blackwell");
++                const auto registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
++                d.route_metrics = ggml_backend_reg_get_proc_address(registry, "ggml_moe_traffic_v1") != nullptr;
++                // A small page-locked destination lets CUDA enqueue the read
++                // without an implicit pageable-host fence before the router fence.
++                if (blackwell && !d.route_readback && bounded("WILDLLAMA_MOE_PINNED_ROUTE", 0, 1)) {
++                    const auto host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
++                    if (host) {
++                        d.route_readback.reset(ggml_backend_buft_alloc_buffer(host, 32 * sizeof(int32_t)));
++                        if (d.route_readback) {
++                            d.pinned_ids = (int32_t *) ggml_backend_buffer_get_base(d.route_readback.get());
++                            if (d.pinned_ids) { LLAMA_LOG_INFO("resident_moe: pinned route readback enabled\n"); }
++                        }
++                    }
++                }
+                 const bool batch = !strcmp(transport, "batch");
+                 const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
+                 const auto * api = static_cast<const ggml_moe_resident_api *>(
+@@ -935,35 +1026,44 @@
+                 const int per_layer = multi && mode >= 3 ? (dynamic - reserve) / int(g.layers.size()) - 1 :
+                                                           dynamic / int(g.layers.size());
+                 const int slots = std::min({128, n_expert / 2, std::max(32, per_layer)});
+-                for (int il : g.layers) {
+-                    if (blackwell && !multi && preferred_layer >= 0 && il != preferred_layer) { continue; }
++                const bool automatic = blackwell && mode == 3 && !capture && !lru && !compact && !ahead &&
++                    !predict_route && !multi && !select_route && shortlist.empty() && preferred_layer < 0 &&
++                    !llama_expert_trace::enabled() && !llama_moe_wait_trace::enabled() &&
++                    bounded("WILDLLAMA_MOE_ROUTE_AUTO", 0, 1) && api && api->version == 1 &&
++                    n_expert == 256 && n_expert_used == 8 && g.layers.size() > 1 &&
++                    g.host_bytes / g.layers.size() <= register_left && dynamic - slots - 1 >= reserve &&
++                    model.ram_cache->can_register(g.host_bytes / g.layers.size());
++                if (automatic) {
++                    try {
++                        auto p = std::make_unique<selection>();
++                        p->samples.resize(layers.size());
++                        p->api = api;
++                        p->slots = slots;
++                        p->base = dynamic - slots - 1;
++                        p->budget = register_left;
++                        select_route = std::move(p);
++                        dynamic -= slots + 1;
++                        g.calibrating = true;
++                        register_left = 0;
++                    } catch (const std::bad_alloc &) {} // use the already supported default layer
++                }
++                const bool explicit_list = blackwell && !shortlist.empty();
++                for (int il : explicit_list ? shortlist : g.layers) {
++                    if (!register_left) { break; }
++                    if (explicit_list && std::find(g.layers.begin(), g.layers.end(), il) == g.layers.end()) { continue; }
++                    if (!explicit_list && blackwell && !multi && preferred_layer >= 0 && il != preferred_layer) { continue; }
+                     if (!api || api->version != 1 || (!mode && !batch && strcmp(transport, "direct"))) { break; }
+-                    if (mode && (slots < n_expert_used || dynamic - slots - 1 < std::min(n_expert, 32*n_expert_used))) { break; }
+-                    auto weights = llama_moe_cache_layer_experts(model.layers[il]);
+-                    if (weights.empty() || weights.size() > 3 || weights.size() != g.ref.size()) { break; }
+-                    auto item = std::make_unique<registered_layer>();
+-                    item->api = api;
++                    if (mode && (slots < n_expert_used || dynamic - slots - 1 < reserve)) { break; }
++                    const auto weights = llama_moe_cache_layer_experts(model.layers[il]);
++                    if (weights.size() != g.ref.size()) { break; }
++                    auto item = map_experts(d, api, weights, register_left, n_expert);
++                    if (!item) { break; }
+                     item->batch = batch;
+                     item->mode = mode;
+                     if (capture && extended &&
+                             !llama_expert_trace::enabled() && !llama_moe_wait_trace::enabled()) {
+                         item->graph_api = graph_api;
+                     }
+-                    item->bundle.experts = n_expert;
+-                    size_t left = register_left;
+-                    for (auto * w : weights) {
+-                        const size_t bytes = ggml_nbytes(w);
+-                        const void * mapped = nullptr;
+-                        if (!model.ram_cache->contains(w) || !w->data || w->view_src || !ggml_is_contiguous(w) ||
+-                            w->ne[2] != n_expert || w->nb[2] < 1024 || w->nb[2] % 16 || uintptr_t(w->data) % 16 ||
+-                            bytes > left || bytes != w->nb[2]*n_expert ||
+-                            (multi && !model.ram_cache->can_register(bytes)) ||
+-                            !api->map(d.backend, w->data, bytes, &mapped)) { break; }
+-                        left -= bytes;
+-                        item->bundle.p[item->bundle.projections++] = {w->data, mapped, nullptr, w->nb[2]};
+-                    }
+-                    if (size_t(item->bundle.projections) != weights.size()) { break; }
+-                    register_left = left;
+                     if (mode) {
+                         // Dedicated suffix + one zero-initialized row for GPU metadata.
+                         // The CPU SLRU can never evict or issue a DMA into these rows.
+@@ -1071,7 +1171,7 @@
+                     ggml_tensor * bank   = g.banks[ip];
+                     const bool fixed = l.fixed_offset >= 0;
+                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1],
+-                            fixed ? l.experts[ip]->ne[2] : (l.transfer && l.transfer->mode ? g.n_slots : g.slru.n_slots),
++                            fixed ? l.experts[ip]->ne[2] : (g.calibrating || (l.transfer && l.transfer->mode) ? g.n_slots : g.slru.n_slots),
+                             bank->nb[1], bank->nb[2],
+                             fixed ? l.fixed_offset * bank->nb[2] : 0);
+                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+@@ -1703,16 +1803,26 @@
+         return nullptr;
+     }
+ 
++    static void report_route(int32_t il, const layer & l) {
++        if ((l.calls & (l.calls - 1)) == 0 && l.calls >= 64) {
++            LLAMA_LOG_INFO("moe_route: layer=%d calls=%llu wait_us=%llu misses=%llu h2d=%llu\n", il,
++                (unsigned long long) l.calls, (unsigned long long) l.route_us,
++                (unsigned long long) l.misses, (unsigned long long) l.bytes);
++        }
++    }
++
+     bool deferred_copy(ggml_tensor * node, bool ask) {
+         if (node != next_down || !next_down) { return false; }
+         if (ask) { return true; }
+-        const layer & l = layers[next_layer];
++        layer & l = layers[next_layer];
+         auto & g = groups[l.ig];
+         auto & d = devices[g.id];
+         llama_moe_wait_sample::scope transfer(wait_sample, llama_moe_wait::cache_fill);
+-        stats_small.bytes += llama_moe_upload_normal_cache(d.backend, model.ram_cache.get(), d.batch_uploads,
++        const size_t bytes = llama_moe_upload_normal_cache(d.backend, model.ram_cache.get(), d.batch_uploads,
+             l.experts, g.banks, fills, upload_plan,
+             next_all ? llama_moe_upload_part::independent : llama_moe_upload_part::down, next_projection);
++        stats_small.bytes += bytes;
++        if (next_measured) { l.bytes += bytes; report_route(next_layer, l); }
+         ++overlapped_down_batches;
+         all_overlaps += next_all;
+         next_down = nullptr;
+@@ -1831,17 +1941,21 @@
+             const char * option = std::getenv("WILDLLAMA_MOE_ROUTE_TIMING");
+             return option && !std::strcmp(option, "1");
+         }();
++        const bool calibrate = g.calibrating && select_route && packed && !ids.empty() && ids.size() <= 32;
+         const bool measure = profile_routes && ids.size() <= size_t(4*n_expert_used);
+-        const int64_t start_route = measure ? ggml_time_us() : 0;
++        const int64_t start_route = (measure || calibrate) ? ggml_time_us() : 0;
+         {
+             llama_moe_wait_sample::scope wait(wait_sample, llama_moe_wait::cache_route, ggml_nbytes(sel));
+             if (g.compact) { transfer->fetch(backend, g, data); }
+-            ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
++            auto * pinned = ids.size() <= 32 ? devices[g.id].pinned_ids : nullptr;
++            ggml_backend_tensor_get_async(backend, sel, pinned ? pinned : ids.data(), 0, ggml_nbytes(sel));
+             if (can_predict) { predicted = forecast(backend, il, l, g); }
+             ggml_backend_synchronize(backend);
+-        }
+-
+-        if (measure) { l.route_us += ggml_time_us() - start_route; }
++            if (pinned) { std::copy_n(pinned, ids.size(), ids.begin()); }
++        }
++
++        const int64_t waited = (measure || calibrate) ? ggml_time_us() - start_route : 0;
++        if (measure) { l.route_us += waited; }
+         const auto * shape = sel->op == GGML_OP_RESHAPE ? sel->src[0] : nullptr;
+         const bool direct_prefill = shape && shape->ne[1] > max_batch;
+         if (llama_expert_trace::enabled() && shape) {
+@@ -1886,8 +2000,13 @@
+             }
+             GGML_ASSERT(bytes <= sizeof(empty));
+             if (bytes) {
+-                ggml_backend_tensor_set_async(backend, g.banks[0], empty,
+-                    (g.n_slots - 1)*g.banks[0]->nb[2], bytes);
++                // Preserve cumulative telemetry in the unused half of each
++                // route header across switches between prefill and decode.
++                const size_t clear = devices[g.id].route_metrics ?
++                    ggml_moe_traffic_offset(group::header_bytes) : group::header_bytes;
++                ggml_backend_tensor_set_2d_async(backend, g.banks[0], empty,
++                    (g.n_slots - 1)*g.banks[0]->nb[2], clear, bytes / group::header_bytes,
++                    group::header_bytes, clear);
+             }
+         } else if (!g.slru.plan(il, ids.data(), ids.size(), fills, n_hit, direct_prefill && g.prompt_cache_probation,
+                 ids.size() <= size_t(4*n_expert_used) ? n_expert_used : 0)) {
+@@ -1958,15 +2077,15 @@
+                 backend, model.ram_cache.get(), device.batch_uploads, l.experts, g.banks, uploads, upload_plan,
+                 down ? llama_moe_upload_part::before_down : llama_moe_upload_part::all, projection, &uploads != &fills);
+         }
++        if (calibrate && select_route->samples[il].observe(ids.data(), ids.size(), select_route->slots,
++                int(fills.size()), waited)) {
++            ++select_route->ready;
++        }
+         if (measure) {
+             ++l.calls;
+             l.misses += fills.size();
+             l.bytes += bytes;
+-            if ((l.calls & (l.calls - 1)) == 0 && l.calls >= 64) {
+-                LLAMA_LOG_INFO("moe_route: layer=%d calls=%llu wait_us=%llu misses=%llu h2d=%llu\n", il,
+-                    (unsigned long long) l.calls, (unsigned long long) l.route_us,
+-                    (unsigned long long) l.misses, (unsigned long long) l.bytes);
+-            }
++            if (!down) { report_route(il, l); }
+         }
+         if (wait_sample) { wait_sample->add_cache_routes(n_hit, fills.size()); }
+ 
+@@ -1985,6 +2104,7 @@
+         if (!packed) { ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(src)); }
+         if (down) {
+             next_layer = il;
++            next_measured = measure;
+             next_projection = projection;
+             next_down = down;
+         }
+@@ -2128,7 +2248,7 @@
+     const int64_t count = ggml_nelements(ids);
+     if (layer.transfer && layer.transfer->mode && count > 0 &&
+             count <= layer.transfer->count && count <= int64_t(ggml_moe_cache_route::capacity)) { return true; }
+-    return device.packed_route && count > 0 && count <= int64_t(ggml_moe_cache_route::capacity) &&
++    return (device.packed_route || pimpl->groups[layer.ig].calibrating) && count > 0 && count <= int64_t(ggml_moe_cache_route::capacity) &&
+         count < ggml_nelements(layer.slot_map);
+ }
+ 
+@@ -2156,8 +2276,52 @@
+     return nodes;
+ }
+ 
++// Called by the MTP controller multiple times per token. Only compare bytes
++// submitted by host schedulers within a round; do not fence device routing
++// for telemetry or attribute a previous round's delayed counters to this one.
++uint64_t llama_moe_cache::host_upload_bytes() const {
++    return pimpl->stream_stats.h2d_bytes + pimpl->stats_small.bytes + pimpl->stats_large.bytes;
++}
++
+ llama_moe_cache::statistics llama_moe_cache::get_stats() const {
+     auto res = pimpl->stream_stats;
++    // Only an explicit statistics query reads the per-layer counters. The
++    // ordinary decode path never waits on telemetry, including graph replay.
++    bool registered = false;
++    for (const auto & d : pimpl->devices) {
++        if (!d.route_metrics) { continue; }
++        bool pending = false;
++        for (const auto & g : pimpl->groups) {
++            if (pimpl->devices[g.id].backend != d.backend) { continue; }
++            for (int il : g.layers) {
++                auto * t = pimpl->layers[il].transfer.get();
++                if (!t || !t->mode) { continue; }
++                const size_t stride = g.banks[0]->nb[2];
++                const size_t header = g.compact ? t->header_offset : (t->base + t->count) * stride;
++                ggml_backend_tensor_get_async(d.backend, g.banks[0], &t->traffic,
++                    header + ggml_moe_traffic_offset(stride), sizeof(t->traffic));
++                pending = true;
++            }
++        }
++        if (pending) { ggml_backend_synchronize(d.backend); registered = true; }
++    }
++    if (registered) {
++        for (const auto & l : pimpl->layers) {
++            const auto * t = l.transfer.get();
++            if (!t || !t->mode) { continue; }
++            const auto & f = t->traffic;
++            size_t stride = 0;
++            for (const auto * w : l.experts) { stride += w->nb[2]; }
++            res.device_calls += f.calls;
++            res.device_hits += f.hits;
++            res.device_misses += f.misses;
++            res.device_bytes += (f.misses + f.prefetched) * stride;
++            res.evictions += f.evictions;
++        }
++    }
++    res.hits += res.device_hits;
++    res.misses += res.device_misses;
++    res.h2d_bytes += res.device_bytes;
+     res.hits += pimpl->stats_small.hits + pimpl->stats_large.hits;
+     res.misses += pimpl->stats_small.misses + pimpl->stats_large.misses;
+     res.h2d_bytes += pimpl->stats_small.bytes + pimpl->stats_large.bytes;
+@@ -2175,6 +2339,7 @@
+ }
+ 
+ void llama_moe_cache::begin_evaluation(llama_moe_wait_sample * wait_sample, bool overlap) {
++    if (pimpl->select_route) { pimpl->finish_selection(); }
+     pimpl->wait_sample = wait_sample;
+     pimpl->overlap_down = overlap;
+     if (!pimpl->map_snapshots.empty()) {
+@@ -2188,7 +2353,10 @@
+ }
+ void llama_moe_cache::end_evaluation() {
+     pimpl->abandon_deferred_copy();
+-    static const bool report = std::getenv("WILDLLAMA_MOE_STATS") != nullptr;
++    static const bool report = [] {
++        const char * value = std::getenv("WILDLLAMA_MOE_STATS");
++        return value && *value && std::strcmp(value, "0") != 0;
++    }();
+     if (report && pimpl->evaluation % 128 == 0) {
+         LLAMA_LOG_INFO("moe_scheduling: eval=%llu shared=%llu predicted=%llu useful=%llu\n",
+                 (unsigned long long) pimpl->evaluation, (unsigned long long) pimpl->all_overlaps,
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -23,6 +23,7 @@
+     };
+     struct statistics {
+         uint64_t hits = 0, misses = 0, evictions = 0, h2d_bytes = 0, tiles = 0;
++        uint64_t device_calls = 0, device_hits = 0, device_misses = 0, device_bytes = 0;
+     };
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size);
+@@ -45,6 +46,7 @@
+     const std::vector<tile> * get_tiles(const ggml_tensor * w) const;
+     size_t graph_nodes(uint32_t tokens) const;
+     statistics get_stats() const;
++    uint64_t host_upload_bytes() const;
+     bool lend(size_t budget, size_t floor, bool elastic);
+     void reclaim();
+     static bool overlap_requested();
+diff --git a/src/llama-moe-route-selection.h b/src/llama-moe-route-selection.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-moe-route-selection.h
+@@ -0,0 +1,86 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <bitset>
++#include <cstddef>
++#include <cstdint>
++#include <string_view>
++#include <vector>
++
++namespace llama_moe_route_selection {
++
++// Empty means unspecified. Reject the entire list on a typo or a repeated
++// layer: allocating two suffixes for the same layer would strand one of them.
++inline bool parse(std::string_view value, size_t layers, std::vector<int32_t> & result) {
++    result.clear();
++    if (value.empty()) { return true; }
++    std::vector<int32_t> ids;
++    int64_t id = -1;
++    for (size_t i = 0; i <= value.size(); ++i) {
++        const char ch = i == value.size() ? ',' : value[i];
++        if (ch == ',') {
++            if (id < 0 || std::find(ids.begin(), ids.end(), id) != ids.end()) { return false; }
++            ids.push_back(int32_t(id));
++            id = -1;
++        } else if (ch >= '0' && ch <= '9') {
++            id = std::max<int64_t>(0, id)*10 + (ch - '0');
++            if (id > INT32_MAX || uint64_t(id) >= layers) { return false; }
++        } else {
++            return false;
++        }
++    }
++    result.swap(ids);
++    return true;
++}
++
++// Shadow only the already selected expert IDs for a short calibration. This
++// never changes router weights, model choices, or copies an expert. Simulate
++// the device FIFO exactly, pinning all hits before resolving unique misses.
++struct trial {
++    static constexpr int warm = 16;
++    static constexpr int samples = 64;
++    std::array<uint16_t,128> tag{};
++    std::array<uint8_t,256> location{}; // slot + 1
++    int cursor = 0, calls = 0;
++    int host_misses = 0, device_misses = 0;
++    uint64_t wait_us = 0;
++
++    bool observe(const int32_t * ids, size_t n, int capacity, int misses, int64_t wait) {
++        if (calls >= samples || n == 0 || n > 32 || int(n) > capacity || capacity > 128) { return false; }
++        std::bitset<128> used;
++        for (size_t k = 0; k < n; ++k) {
++            if (uint32_t(ids[k]) >= location.size()) { return false; }
++            const int pos = location[ids[k]];
++            if (pos) { used.set(pos - 1); }
++        }
++        int fills = 0;
++        for (size_t k = 0; k < n; ++k) {
++            if (location[ids[k]]) { continue; }
++            while (used.test(cursor)) { if (++cursor == capacity) { cursor = 0; } }
++            if (tag[cursor]) { location[tag[cursor] - 1] = 0; }
++            used.set(cursor);
++            location[ids[k]] = uint8_t(cursor + 1);
++            tag[cursor] = uint16_t(ids[k] + 1);
++            if (++cursor == capacity) { cursor = 0; }
++            ++fills;
++        }
++        if (++calls > warm) {
++            host_misses += misses;
++            device_misses += fills;
++            // A router fence includes preceding GPU work. Use only as a
++            // bounded tie breaker, never assume the full wait disappears.
++            wait_us += uint64_t(std::clamp<int64_t>(wait, 0, 250));
++        }
++        return calls == samples;
++    }
++
++    bool better(const trial & other) const {
++        const int saved = host_misses - device_misses;
++        const int competing = other.host_misses - other.device_misses;
++        if (saved != competing) { return saved > competing; }
++        if (device_misses != other.device_misses) { return device_misses < other.device_misses; }
++        return wait_us > other.wait_us;
++    }
++};
++} // namespace llama_moe_route_selection
+diff --git a/tests/test-cuda-blas-workspace.cpp b/tests/test-cuda-blas-workspace.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test-cuda-blas-workspace.cpp
+@@ -0,0 +1,84 @@
++#include "ggml-cpp.h"
++#include "ggml-cuda.h"
++
++#include <cstdio>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++static void require(bool ok, const char * why) {
++    if (!ok) { throw std::runtime_error(why); }
++}
++
++// Force pressure with the backend's managed quota, never by exhausting a GPU.
++// The input is small, but wide enough to select cuBLAS on an actual float GEMM.
++int main(int argc, char ** argv) {
++    try {
++        ggml_backend_load_all();
++        auto * reg = ggml_backend_reg_by_name("CUDA");
++        if (!reg || !ggml_backend_reg_dev_count(reg)) { return 77; }
++        auto * dev = ggml_backend_reg_dev_get(reg, 0);
++        const auto limit = reinterpret_cast<decltype(&ggml_backend_cuda_set_memory_limit)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_memory_limit"));
++        const auto stats = reinterpret_cast<decltype(&ggml_backend_cuda_get_memory_stats)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_memory_stats"));
++        const std::string mode = argc > 1 ? argv[1] : "";
++        const size_t budget = mode == "--medium"   ? 8u << 20 :
++                              mode == "--pressure" ? 2u << 20 :
++                              mode == "--tight"    ? 800u << 10 :
++                              mode == "--pool"     ? 768u << 10 : 64u << 20;
++        require(limit && stats && limit(dev, budget, true), "CUDA quota unavailable");
++        ggml_backend_cuda_memory_stats usage {};
++        {
++            ggml_backend_ptr gpu(ggml_backend_dev_init(dev, nullptr));
++            require(bool(gpu), "CUDA initialization failed");
++            ggml_context_ptr ctx(ggml_init({2u << 20, nullptr, true}));
++            constexpr int width = 256;
++            auto * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, width);
++            auto * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, width);
++            auto * c = ggml_mul_mat(ctx.get(), a, b);
++            ggml_mul_mat_set_prec(c, GGML_PREC_F32);
++            auto * graph = ggml_new_graph(ctx.get());
++            ggml_build_forward_expand(graph, c);
++            ggml_backend_buffer_ptr data(ggml_backend_alloc_ctx_tensors(ctx.get(), gpu.get()));
++            require(bool(data), "tensor allocation failed");
++            std::vector<float> lhs(width * width), rhs(width * width), got(width * width);
++            for (int i = 0; i < width * width; ++i) {
++                lhs[i] = float(i % 11 - 5);
++                rhs[i] = i % (width + 1) == 0 ? 1.f : 0.f;
++            }
++            ggml_backend_tensor_set(a, lhs.data(), 0, ggml_nbytes(a));
++            ggml_backend_tensor_set(b, rhs.data(), 0, ggml_nbytes(b));
++            for (int step = 0; step < 3; ++step) {
++                require(ggml_backend_graph_compute(gpu.get(), graph) == GGML_STATUS_SUCCESS, "GEMM failed");
++                ggml_backend_tensor_get(c, got.data(), 0, ggml_nbytes(c));
++                for (int i = 0; i < width; ++i) {
++                    for (int j = 0; j < width; ++j) {
++                        require(got[i * width + j] == lhs[j * width + i], "GEMM output changed");
++                    }
++                }
++                require(stats(dev, &usage) && usage.managed_peak_bytes <= budget, "managed quota exceeded");
++                const size_t tensors = ggml_backend_buffer_get_size(data.get());
++                require(usage.managed_used_bytes >= tensors, "tensor charge lost");
++                const size_t workspace = usage.managed_used_bytes - tensors;
++                if (mode == "--medium") {
++                    require(workspace == (4u << 20), "expected medium workspace");
++                } else if (mode == "--pressure" || mode == "--tight" || mode == "--pool") {
++                    require(usage.denied_allocations > 0, "workspace fallback not exercised");
++                    const size_t expected = mode == "--pool" ? 0 : (mode == "--tight" ? 16u : 256u) << 10;
++                    require(workspace == expected, "unexpected pressure workspace");
++                } else {
++                    require(!usage.denied_allocations && workspace >= (4u << 20), "unexpected workspace fallback");
++                }
++            }
++        }
++        require(stats(dev, &usage) && !usage.managed_used_bytes, "CUDA workspace leaked");
++        require(limit(dev, 0, false), "quota release failed");
++        std::printf("PASS: cuBLAS budget=%zu peak=%llu denied=%llu\n", budget,
++                    (unsigned long long) usage.managed_peak_bytes, (unsigned long long) usage.denied_allocations);
++        return 0;
++    } catch (const std::exception & e) {
++        std::fprintf(stderr, "FAIL: %s\n", e.what());
++        return 1;
++    }
++}
+diff --git a/tests/test-moe-budget.cpp b/tests/test-moe-budget.cpp
+--- a/tests/test-moe-budget.cpp
++++ b/tests/test-moe-budget.cpp
+@@ -11,6 +11,25 @@
+ void require(bool value, const char * message) { if (!value) { throw std::runtime_error(message); } }
+ 
+ void examples() {
++    using llama_moe_budget::startup_projection;
++    const auto no_draft = startup_projection(16000, 64, 32, 100, 7000, 350, 0, 0, 0);
++    require(no_draft.context == 7546 && no_draft.draft == 0, "target without a draft");
++    const auto full = startup_projection(16000, 64, 320, 100, 7000, 350, 548, 500, 125);
++    require(full.context == 8382 && full.draft == 1557, "draft counted twice");
++    const auto wider = startup_projection(16000, 64, 320, 100, 7000, 478, 548, 500, 125);
++    require(wider.context == full.context + 128 && wider.draft == full.draft, "wider prefill");
++    require(!startup_projection(16000, 64, 320, 0, 1, 100, 1, 10, 1).context, "invalid draft");
++    require(!startup_projection(UINT64_MAX, 64, 320, UINT64_MAX, 1, 1, 0, 0, 0).context, "overflow");
++    using llama_moe_budget::startup_bank;
++    require(startup_bank(5751*mib, 1611*mib, 16*gib, 1237*mib) == 5751*mib, "healthy startup changed");
++    require(startup_bank(5751*mib, 812*mib, 16*gib, 1557*mib) == 4942*mib, "pending BLAS workspace");
++    require(startup_bank(5751*mib, 1611*mib, 16*gib, 1557*mib) == 5751*mib, "do not reserve twice");
++    require(startup_bank(5751*mib, 536*mib, 16*gib, 1237*mib) == 4986*mib, "late draft headroom");
++    require(startup_bank(5751*mib, 8*gib, 16*gib, 9*gib) == 4663*mib, "late context headroom");
++    require(startup_bank(512*mib, 0, 16*gib, 4*gib) == 256*mib, "startup cache floor");
++    require(startup_bank(128*mib, 0, 16*gib, 4*gib) == 128*mib, "small bank grew");
++    require(startup_bank(2*gib, 0, 0, mib) == 2*gib, "unknown startup budget");
++    require(startup_bank(2*gib, 0, 16*gib, UINT64_MAX) == 2*gib, "invalid projection");
+     using llama_moe_budget::available_bank;
+     require(available_bank(15*gib, gib, 12*gib, gib, 3*gib, 20*gib) == 8*gib, "cap includes projector and fixed buffers");
+     require(available_bank(11*gib, 2*gib, 12*gib, gib, 3*gib, 20*gib) == 5*gib, "physical headroom is tighter");
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -1,6 +1,7 @@
+ #include "../src/llama-model-ram-expert-hints.h"
+ #include "../src/llama-moe-copy-plan.h"
+ #include "../src/llama-moe-route-plan.h"
++#include "../src/llama-moe-route-selection.h"
+ #include "ggml-cpp.h"
+ 
+ #if defined(_WIN32) && defined(_MSC_VER)
+@@ -27,6 +28,31 @@
+ namespace {
+ void require(bool value, const char * message) {
+     if (!value) { throw std::runtime_error(message); }
++}
++
++void selection() {
++    using namespace llama_moe_route_selection;
++    std::vector<int32_t> ids;
++    require(parse("3,39,0", 40, ids) && ids == std::vector<int32_t>({3,39,0}), "explicit route order");
++    for (const auto * bad : {"3,", ",3", "1,3,1", "1,,2", "40", "-4", "r", "999999999999999"}) {
++        require(!parse(bad, 40, ids) && ids.empty(), "invalid route list");
++    }
++    trial hot, cold;
++    for (int i = 0; i < trial::samples; ++i) {
++        const int32_t repeat[] = {2,2,3,3}, other[] = {i, i+1, i+2, i+3};
++        const bool last = i + 1 == trial::samples;
++        require(hot.observe(repeat,4,4,1,0) == last, "stable sample");
++        require(cold.observe(other,4,4,0,1000000) == last, "churn sample");
++    }
++    require(hot.device_misses == 0 && hot.better(cold), "select based on misses, not noisy host fences");
++    trial t;
++    const int32_t first[] = {0,1,2,3}, later[] = {4,4,0,1};
++    t.observe(first,4,4,4,1);
++    t.observe(later,4,4,1,1);
++    require(t.location[0] == 1 && t.location[1] == 2 && t.location[4] == 3 &&
++            t.location[2] == 0 && t.location[3] == 4, "pin hits before resolving duplicate misses");
++    const int32_t invalid[] = {256};
++    require(!t.observe(invalid,1,4,0,1) && t.calls == 2, "invalid expert calibration");
+ }
+ 
+ void boundaries() {
+@@ -373,6 +399,43 @@
+     require(value == block[146] && cache.stats(guard).peak <= quota, "post-fallback expert bytes/limit changed");
+ }
+ 
++void queued_resident_fixture(const std::filesystem::path & path, const std::vector<uint8_t> & raw) {
++    constexpr size_t mib = 1024*1024;
++    constexpr size_t bytes = 12*mib + 77;
++    llama_files files;
++    files.emplace_back(new llama_file(path.string().c_str(), "rb"));
++    for (size_t offset : {0, 1, 31, 4095}) {
++        ggml_context_ptr ctx(ggml_init({2*ggml_tensor_overhead(), nullptr, true}));
++        auto * weights = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, bytes);
++        ggml_set_name(weights, "blk.0.ffn_down_exps.weight");
++        llama_model_ram_cache cache(13*mib, files);
++        cache.bind(weights, 0, offset);
++        auto cancel = [](float progress, void *) { return progress < 0.5f; };
++        require(!cache.lock_all_weights(cancel, nullptr) && cache.stats().resident == 0,
++                "cancel did not drain outstanding reads");
++        require(cache.lock_all_weights(nullptr, nullptr), "queued reload failed");
++        require(raw.size() >= offset + bytes && std::memcmp(weights->data, raw.data() + offset, bytes) == 0,
++                "queued reload changed GGUF bytes");
++        require(cache.stats().resident >= bytes && cache.stats().resident <= 13*mib, "resident quota");
++    }
++    // Interleave direct blocks and short staged tails from separate reservations.
++    // The last block can fill the quota exactly, with no padding past its end.
++    for (const size_t extra : {size_t(0), size_t(32), size_t(4095)}) {
++        ggml_context_ptr ctx(ggml_init({4*ggml_tensor_overhead(), nullptr, true}));
++        auto * a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, 8*mib);
++        auto * b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, 4*mib);
++        auto * alias = ggml_dup_tensor(ctx.get(), a);
++        llama_model_ram_cache cache(12*mib, files, false, true);
++        cache.bind(b, 0, 8*mib + extra);
++        cache.bind(a, 0, extra);
++        cache.bind(alias, 0, extra);
++        require(cache.lock_all_weights(nullptr, nullptr), "multi-reservation load");
++        require(cache.stats().resident == 12*mib && a->data == alias->data, "alias or quota changed");
++        require(std::memcmp(a->data, raw.data()+extra, 8*mib) == 0 &&
++                std::memcmp(b->data, raw.data()+8*mib+extra, 4*mib) == 0, "crossed queued region boundary");
++    }
++}
++
+ void resident_fixture(const std::filesystem::path & path, const std::vector<uint8_t> & raw, ggml_backend_t backend) {
+     constexpr size_t page = 64*1024;
+     llama_files files;
+@@ -609,6 +672,7 @@
+         if (argc<2 || argc>3 || (argc==3 && std::string(argv[2])!="--gpu")) {
+             throw std::runtime_error("usage: test-moe-copy-plan DIRECTORY [--gpu]");
+         }
++        selection();
+         boundaries();
+         upload_ring_lifetime();
+         route_plans();
+@@ -626,10 +690,14 @@
+             ~fixture() { std::error_code ec; std::filesystem::remove(path,ec); }
+         } file {std::filesystem::path(argv[1])/("moe-copy-plan-"+std::to_string(std::random_device{}())+".bin")};
+         std::vector<uint8_t> raw(31+3*(64*4096+17));
++#if defined(_WIN32) && defined(_MSC_VER)
++        raw.resize(12*1024*1024+77+4095);
++#endif
+         for (size_t i=0; i<raw.size(); ++i) { raw[i]=uint8_t(i*29+i/127); }
+         { std::ofstream stream(file.path,std::ios::binary); stream.write((const char *)raw.data(),raw.size());
+           require(stream.good(),"cannot write test expert fixture"); }
+ #if defined(_WIN32) && defined(_MSC_VER)
++        queued_resident_fixture(file.path, raw);
+         resident_fixture(file.path, raw, backend.get());
+         mapped_expert_fixture(file.path, raw, backend.get());
+ #endif
+diff --git a/tests/test-server-checkpoint-budget.cpp b/tests/test-server-checkpoint-budget.cpp
+--- a/tests/test-server-checkpoint-budget.cpp
++++ b/tests/test-server-checkpoint-budget.cpp
+@@ -6,7 +6,10 @@
+ #include <vector>
+ 
+ #define CHECK(x) do { if (!(x)) { std::abort(); } } while (0)
+-struct snapshot { int64_t n_tokens; };
++struct snapshot { int64_t n_tokens; int id_task = 0; };
++struct reject_list : std::list<snapshot> {
++    void emplace_back(snapshot &&) { throw std::bad_alloc(); }
++};
+ static std::vector<int64_t> positions(const std::list<snapshot> & items) {
+     std::vector<int64_t> result;
+     for (const auto & item : items) { result.push_back(item.n_tokens); }
+@@ -26,6 +29,49 @@
+     CHECK(!server_checkpoint_prefer_replay(16, 64 * mib - 1, 8192, false));
+     CHECK(!server_checkpoint_prefer_replay(16, 150 * mib, 32, false));
+     CHECK(!server_checkpoint_prefer_replay(16, 150 * mib, 8192, true));
++    CHECK(server_checkpoint_prefer_replay(14, 63 * mib, 8192, false, 1532));
++    CHECK(!server_checkpoint_prefer_replay(14, 63 * mib, 8192, false, 31));
++    CHECK(!server_checkpoint_prefer_replay(14, 63 * mib, 8192, true, 1532));
++    CHECK(server_checkpoint_tail_offset(1532, 512, 0, true) == 8);
++    CHECK(server_checkpoint_tail_offset(1532, 512, 10, true) == 12);
++    CHECK(server_checkpoint_tail_offset(1532, 512, SIZE_MAX, true) == 32);
++    CHECK(server_checkpoint_tail_offset(1532, 16, SIZE_MAX, true) == 16);
++    CHECK(server_checkpoint_tail_offset(1532, 512, 7, false) == 4);
++    CHECK(server_checkpoint_tail_offset(256, 512, 4, true) == 4);
++    CHECK(server_checkpoint_useful_anchor(1524, 0, 8192, 79*mib, 1.4));
++    CHECK(!server_checkpoint_useful_anchor(1020, 1524, 8192, 63*mib, 1.4));
++    CHECK(!server_checkpoint_useful_anchor(14, 1524, 8192, 63*mib, 1.4));
++    CHECK(server_checkpoint_useful_anchor(4096, 8192, 8192, 96*mib, 1.4));
++    CHECK(!server_checkpoint_useful_anchor(1, 0, 0, 63*mib, 0.01));
++    reject_list pending;
++    pending.push_back({10,1});
++    pending.push_back({14,1});
++    try {
++        server_checkpoint_publish(pending, snapshot{14,2}, 2, 8192);
++        CHECK(false);
++    } catch (const std::bad_alloc &) {}
++    CHECK(positions(pending) == std::vector<int64_t>({10,14}));
++    CHECK(pending.back().id_task == 1);
++    std::list<snapshot> completed = pending;
++    server_checkpoint_publish(completed, snapshot{14,2}, 2, 8192);
++    CHECK(positions(completed) == std::vector<int64_t>({10,14}));
++    CHECK(completed.back().id_task == 2);
++    server_checkpoint_publish(completed, snapshot{20,2}, 2, 8192);
++    CHECK(positions(completed) == std::vector<int64_t>({14,20}));
++    // Replacing the tail of a nearly full list must not evict a different
++    // exact point. The replacement is the only new allocation.
++    std::list<snapshot> replace{{1020,1},{1524,1},{3340,1}};
++    server_checkpoint_publish(replace, snapshot{3340,2}, 4, 8192);
++    CHECK(positions(replace) == std::vector<int64_t>({1020,1524,3340}));
++    CHECK(replace.back().id_task == 2);
++    server_checkpoint_publish(replace, snapshot{3844,3}, 3, 8192, 1524);
++    CHECK(positions(replace) == std::vector<int64_t>({1524,3340,3844}));
++    server_checkpoint_publish(replace, snapshot{4356,4}, 2, 8192, 1524);
++    CHECK(positions(replace) == std::vector<int64_t>({1524,4356}));
++    server_checkpoint_publish(replace, snapshot{4870,4}, 1, 8192, 1524);
++    CHECK(positions(replace) == std::vector<int64_t>({4870}));
++    server_checkpoint_publish(replace, snapshot{4871,5}, 0, 8192);
++    CHECK(positions(replace) == std::vector<int64_t>({4870}));
+     const auto no_log = [](const snapshot &) {};
+     std::list<snapshot> short_chat;
+     for (int n : {22,89,92,122,134,136,158,168,170,203}) { short_chat.push_back({n}); }
+@@ -47,6 +93,11 @@
+     CHECK(server_checkpoint_compact(long_chat,8192,no_log) == 1);
+     CHECK(positions(long_chat) == std::vector<int64_t>({1,8194,16387,16500,17000}));
+     CHECK(server_checkpoint_compact(long_chat,0,no_log) == 0);
++    std::list<snapshot> branch{{1020},{1524},{3340},{3844}};
++    CHECK(server_checkpoint_compact(branch,8192,no_log,1524) == 0);
++    CHECK(positions(branch) == std::vector<int64_t>({1020,1524,3340,3844}));
++    CHECK(server_checkpoint_compact(branch,8192,no_log,3340) == 1);
++    CHECK(positions(branch) == std::vector<int64_t>({1020,3340,3844}));
+     std::list<snapshot> three{{1},{2},{3}};
+     CHECK(server_checkpoint_compact(three,8192,no_log) == 0);
+ 
+diff --git a/tests/test-slot-encoded-limit.cpp b/tests/test-slot-encoded-limit.cpp
+--- a/tests/test-slot-encoded-limit.cpp
++++ b/tests/test-slot-encoded-limit.cpp
+@@ -1,4 +1,4 @@
+-#include "../tools/server/server-slot-delta.h"
++#include "../tools/server/server-slot-capture.h"
+ 
+ #include <iostream>
+ #include <string>
+@@ -32,6 +32,36 @@
+         if (wire.write(other.data(), other.size())) { return 6; }
+     }
+     if (std::filesystem::file_size(path) > 128) { return 7; }
++    constexpr size_t mib = 1u << 20;
++    constexpr server_prefix_ram_info plenty{4096*mib, 8192*mib, true};
++    if (!server_slot_capture::admit(64*mib, 160*mib, plenty) ||
++        server_slot_capture::admit(64*mib, 160*mib, {}) ||
++        server_slot_capture::admit(64*mib, 160*mib, {520*mib, 8192*mib, true}) ||
++        server_slot_capture::admit(257*mib, 280*mib, plenty) ||
++        server_slot_capture::admit(200*mib, 513*mib, plenty)) { return 8; }
++    server_slot_capture capture(65536);
++    std::ostream frozen(&capture);
++    if (!frozen.write(state.data(), 65536) || capture.size() != 65536 ||
++            frozen.put('x') || capture.size() != 65536) { return 9; }
++    auto appendix = [&](std::ostream & out) {
++        out.write(state.data(),65536);
++        return size_t(65536);
++    };
++    if (capture.publish(path, digest, state.size(), 128, 30000, appendix) > 128) { return 10; }
++    {
++        server_slot_delta_input reader(path, digest, state.size());
++        std::istream wire(&reader);
++        std::string output(state.size(), ' ');
++        if (!wire.read(output.data(), output.size()) || output != state) { return 11; }
++    }
++    server_slot_capture other(12);
++    std::ostream(&other).write("targetdraft!",12);
++    if (other.publish(path,"",19,0,6,[](std::ostream & out) { out << "rewind!"; return size_t(7); }) != 19) { return 12; }
++    {
++        std::ifstream file(path,std::ios::binary);
++        std::string recovered(19,' ');
++        if (!file.read(recovered.data(),19) || recovered != "targetrewind!draft!") { return 13; }
++    }
+     std::filesystem::remove(path);
+     std::filesystem::remove(std::filesystem::path(path).concat(".base"));
+     std::puts("PASS bounded streaming delta, exact recovery and oversized literals");
+diff --git a/tools/server/server-checkpoint-budget.h b/tools/server/server-checkpoint-budget.h
+--- a/tools/server/server-checkpoint-budget.h
++++ b/tools/server/server-checkpoint-budget.h
+@@ -4,6 +4,7 @@
+ #include <cstdint>
+ #include <iterator>
+ #include <limits>
++#include <utility>
+ 
+ inline size_t server_checkpoint_add_bytes(size_t a, size_t b) {
+     return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+@@ -21,14 +22,36 @@
+     return usual;
+ }
+ 
++// A generation suffix may contain a role delimiter, a reasoning marker
++// and a line break. A four-token snapshot would be past the common prefix
++// if the next request extends the last user message. Move (don't add) the
++// last anchor; keep short prompts, dense non-rewind slots and media unchanged.
++inline int32_t server_checkpoint_tail_offset(int64_t tokens, int32_t batch, size_t assistant,
++        bool reusable_text) {
++    if (!reusable_text || tokens < 1024 || batch <= 8) { return 4; }
++    const int32_t suffix = int32_t(std::min<size_t>(assistant, 30)) + 2;
++    return std::min(batch, std::max(8, suffix));
++}
++
+ // A large recurrent snapshot can cost more to copy than replaying a tiny text
+ // prefix. Respect explicitly close checkpoint spacing and expensive media prefixes.
+ inline bool server_checkpoint_prefer_replay(int64_t tokens, size_t state_bytes,
+-        int64_t min_step, bool has_media) {
++        int64_t min_step, bool has_media, int64_t prompt_tokens = 0) {
+     constexpr int64_t max_replay_tokens = 32;
+-    constexpr size_t large_state = 64u * 1024 * 1024;
++    const size_t large_state = (prompt_tokens >= 1024 ? 48u : 64u) * 1024 * 1024;
+     return !has_media && tokens > 0 && tokens <= max_replay_tokens &&
+         min_step > max_replay_tokens && state_bytes >= large_state;
++}
++
++// Optional disk anchors must earn their own round trip, not only fit the
++// total cost of replaying the entire prompt. Always consider the newest one
++// first, then require useful separation from the last selected boundary.
++inline bool server_checkpoint_useful_anchor(int64_t position, int64_t newer, int64_t min_step,
++        uint64_t bytes, double ms_per_token) {
++    if (position <= 0 || (newer && position >= newer)) { return false; }
++    const int64_t span = newer ? newer - position : position;
++    if (newer && span < std::min<int64_t>(2048, min_step)) { return false; }
++    return ms_per_token * std::min(span, position) > bytes * (2000.0 / (256u << 20));
+ }
+ 
+ // Already allocated snapshots are held, not a second pending allocation. The
+@@ -39,11 +62,11 @@
+     return held <= budget && candidate <= budget - held;
+ }
+ 
+-// Keep interval anchors and the two newest exact rewind points. Removing an
++// Keep interval anchors, one reused branch and the two latest points. Removing an
+ // intermediate optional checkpoint only extends replay from the prior anchor;
+ // it never changes prompt tokens or the mandatory speculative rollback state.
+ template <class List, class Erased>
+-size_t server_checkpoint_compact(List & snapshots, int64_t min_step, Erased erased) {
++size_t server_checkpoint_compact(List & snapshots, int64_t min_step, Erased erased, int64_t reused = -1) {
+     if (min_step <= 0 || snapshots.size() <= 3) { return 0; }
+     auto anchor = snapshots.begin();
+     auto it = std::next(anchor);
+@@ -51,7 +74,7 @@
+     size_t removed = 0;
+     while (it != snapshots.end() && remaining > 2) {
+         const auto position = it->n_tokens;
+-        if (position >= anchor->n_tokens &&
++        if (position != reused && position >= anchor->n_tokens &&
+                 uint64_t(position) - uint64_t(anchor->n_tokens) < uint64_t(min_step)) {
+             erased(*it);
+             it = snapshots.erase(it);
+@@ -63,3 +86,38 @@
+     }
+     return removed;
+ }
++
++// The list owns only complete checkpoints. Allocate the new list node before
++// replacing a duplicate or trimming anything. Even a last-moment allocation
++// failure leaves the previous exact boundary usable.
++template <class List, class Item>
++void server_checkpoint_publish(List & snapshots, Item && cur, size_t limit, int64_t min_step,
++        int64_t reused = -1) {
++    if (!limit) { return; }
++    snapshots.emplace_back(std::forward<Item>(cur));
++    const auto last = std::prev(snapshots.end());
++    // Resolve duplicates first. Replacing a tail point does not require a
++    // second eviction, even when emplace_back temporarily exceeded the cap.
++    for (auto it = snapshots.begin(); it != last; ) {
++        if (it->n_tokens == last->n_tokens) { it = snapshots.erase(it); }
++        else { ++it; }
++    }
++    if (snapshots.size() <= limit) { return; }
++    // Coalesce only when space is actually needed. Match compaction's
++    // preference for the latest pair and a recently reused branch.
++    int64_t anchor = -1;
++    for (auto it = snapshots.begin(); snapshots.size() > limit && it != last && std::next(it) != last; ) {
++        if (it->n_tokens != reused && it->id_task != last->id_task && anchor >= 0 &&
++                it->n_tokens >= anchor && it->n_tokens - anchor <= min_step) {
++            it = snapshots.erase(it);
++        } else {
++            anchor = it->n_tokens;
++            ++it;
++        }
++    }
++    while (snapshots.size() > limit) {
++        auto victim = snapshots.begin();
++        if (limit > 1 && victim->n_tokens == reused) { ++victim; }
++        snapshots.erase(victim);
++    }
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,4 +1,4 @@
+-#include "server-slot-delta.h"
++#include "server-slot-capture.h"
+ #include "server-single-prefill.h"
+ #include "server-context.h"
+ #include "server-admission.h"
+@@ -361,6 +361,9 @@
+ 
+ struct server_slot {
+     int id;
++    // One exact, recently reused branch may survive spacing compaction
++    // across subsequent physical batches of the same prompt.
++    int64_t rewind_anchor = -1;
+ 
+     llama_context * ctx_tgt = nullptr;
+     llama_context * ctx_dft = nullptr;
+@@ -873,12 +876,18 @@
+     }
+ 
+     void print_timings() const {
+-        if (std::getenv("WILDLLAMA_MOE_STATS")) {
++        if (const char * enabled = std::getenv("WILDLLAMA_MOE_STATS");
++                enabled && *enabled && std::strcmp(enabled, "0") != 0) {
+             if (spec_control.moe_flow) {
+                 LOG_INF("depth_flow: final=%d changes=%llu\n", spec_control.cap,
+                         (unsigned long long) spec_control.mtp_depth.changes());
+             }
+             const auto traffic = ctx_tgt->get_moe_cache_stats();
++            if (traffic.device_calls) {
++                LOG_INF("device_moe: calls=%llu hits=%llu misses=%llu h2d=%llu\n",
++                    (unsigned long long) traffic.device_calls, (unsigned long long) traffic.device_hits,
++                    (unsigned long long) traffic.device_misses, (unsigned long long) traffic.device_bytes);
++            }
+             const auto graphs = ctx_tgt->get_graph_variant_stats();
+             const auto verify = llama_get_device_verification_stats(ctx_tgt);
+             LOG_INF("resident_moe: hits=%llu misses=%llu h2d=%llu variants=%llu/%llu verified=%llu depth_cost=%d\n",
+@@ -2273,7 +2282,7 @@
+                 common_speculative_get_synth_probs(slot.spec).empty() &&
+                 can_rollback(ctx_tgt, ctx_tgt_seq_rm_type) && can_rollback(ctx_dft, ctx_dft_seq_rm_type);
+             const bool probe = flow && !slot.spec_control.coordinate_strategy;
+-            if ((measure_moe || probe) && slot.spec_control.short_mtp && depth > 1 && ctx_tgt->get_moe_cache_stats().h2d_bytes) {
++            if ((measure_moe || probe) && slot.spec_control.short_mtp && depth > 1 && ctx_tgt->get_moe_host_upload_bytes()) {
+                 slot.spec_control.moe_flow = probe;
+                 slot.spec_control.enabled = slot.spec_control.moe_cost = true;
+             } else if (!slot.spec_control.enabled) {
+@@ -2981,7 +2990,8 @@
+ 
+     bool checkpoint_ram_adaptive() const {
+         const char * value = std::getenv("WILDLLAMA_PREFIX_RAM_ADAPTIVE");
+-        return value && std::strcmp(value, "1") == 0;
++        const char * local = std::getenv("WILDLLAMA_SLOT_RAM_ADAPTIVE");
++        return (value && std::strcmp(value, "1") == 0) || (local && std::strcmp(local, "1") == 0);
+     }
+ 
+     size_t checkpoint_ram_held() const {
+@@ -3002,7 +3012,7 @@
+                 [&](const common_prompt_checkpoint & checkpoint) {
+             SLT_TRC(slot, "coalescing optional checkpoint (n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                     checkpoint.n_tokens, double(checkpoint.size()) / 1024 / 1024);
+-        });
++        }, slot.rewind_anchor);
+     }
+ 
+     void release_checkpoints_for_prefill() {
+@@ -3038,25 +3048,14 @@
+         // Optional global snapshots can also open physical headroom; this uses
+         // the existing configured disk tier when available, never a new path.
+         if (prompt_cache) { prompt_cache->make_room(bytes); }
+-        while (!fits()) {
+-            server_slot * victim = nullptr;
+-            for (auto & other : slots) {
+-                // Prefer replaying older history, retain each slot's two newest.
+-                if (other.prompt.checkpoints.size() <= 2) { continue; }
+-                if (!victim || other.prompt.checkpoints.front().id_task < victim->prompt.checkpoints.front().id_task) {
+-                    victim = &other;
+-                }
+-            }
+-            if (!victim) { return false; }
+-            SLT_TRC(*victim, "evicting optional checkpoint under RAM pressure (size = %.3f MiB)\n",
+-                    double(victim->prompt.checkpoints.front().size()) / 1024 / 1024);
+-            victim->prompt.checkpoints.pop_front();
+-        }
+-        return true;
++        // Keep existing rewind points intact until capture succeeds. Emergency
++        // pressure relief for active inference runs independently in prefill.
++        return fits();
+     }
+ 
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, int64_t restored_prefix) {
++        if (params_base.n_ctx_checkpoints <= 0) { return; }
+         const int id_task = slot.task->id;
+         const size_t target_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         const size_t draft_bytes = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0;
+@@ -3070,63 +3069,20 @@
+         }
+         const bool adaptive = checkpoint_ram_adaptive();
+         if (adaptive && server_checkpoint_prefer_replay(prefix_tokens, state_bytes, params_base.checkpoint_min_step,
+-                slot.task->tokens.has_media() || slot.prompt.tokens.has_media())) {
++                slot.task->tokens.has_media() || slot.prompt.tokens.has_media(), slot.task->n_tokens())) {
+             SLT_DBG(slot, "skipping large optional checkpoint for a %" PRId64 "-token text prefix (%.2f MiB)\n",
+                     prefix_tokens, double(state_bytes) / (1024 * 1024));
+             return;
+         }
+-        if (adaptive) { compact_checkpoints(slot); }
+-
+-        // evict checkpoints within min-step of a previous checkpoint, unless they were
+-        // created by the current task
+-        // only when the list is full, otherwise short prompts keep just the oldest checkpoint
+-        int64_t last = -1;
+-        for (auto it = slot.prompt.checkpoints.begin();
+-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
+-                it != slot.prompt.checkpoints.end(); ) {
+-            if (it->id_task != id_task && last >= 0 && it->n_tokens <= last + params_base.checkpoint_min_step) {
+-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+-                        it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
+-
+-                it = slot.prompt.checkpoints.erase(it);
+-                continue;
+-            }
+-
+-            last = it->n_tokens;
+-            ++it;
+-        }
+-
+-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+-            // make room for the new checkpoint, if needed
+-            const auto & cur = slot.prompt.checkpoints.front();
+-
+-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+-
+-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+-        }
+-
+-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+-        {
+-            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+-                if (it->n_tokens == prefix_tokens) {
+-                    // A full restore at this boundary is already a usable snapshot.
+-                    // Keep it only after normal eviction and with enough headroom to
+-                    // admit a fresh one. Older duplicates still pass through erase.
+-                    if (restored_prefix == prefix_tokens && prefix_tokens > 0 && pos_min == prefix_tokens - 1 &&
+-                            pos_max == pos_min && it->pos_min == pos_min && it->pos_max == pos_max &&
+-                            std::next(it) == slot.prompt.checkpoints.end() && it->data_tgt.size() == target_bytes &&
+-                            it->data_dft.size() == draft_bytes && (!adaptive ||
+-                            server_checkpoint_can_allocate(checkpoint_ram_held(), state_bytes, server_prefix_system_ram()))) {
+-                        it->id_task = id_task;
+-                        SLT_TRC(slot, "reused restored context checkpoint (n_tokens = %" PRId64 ")\n", restored_prefix);
+-                        return;
+-                    }
+-                    SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
+-                    it = slot.prompt.checkpoints.erase(it);
+-                } else {
+-                    ++it;
+-                }
++        // No additional headroom is needed for a just-restored exact state.
++        if (restored_prefix == prefix_tokens && prefix_tokens > 0 && pos_min == prefix_tokens - 1 &&
++                pos_max == pos_min && !slot.prompt.checkpoints.empty()) {
++            auto & previous = slot.prompt.checkpoints.back();
++            if (previous.n_tokens == prefix_tokens && previous.pos_min == pos_min && previous.pos_max == pos_max &&
++                    previous.data_tgt.size() == target_bytes && previous.data_dft.size() == draft_bytes) {
++                previous.id_task = id_task;
++                SLT_TRC(slot, "reused restored context checkpoint (n_tokens = %" PRId64 ")\n", restored_prefix);
++                return;
+             }
+         }
+ 
+@@ -3159,12 +3115,25 @@
+                 SLT_WRN(slot, "%s", "incomplete optional checkpoint; leaving prompt replay available\n");
+                 return;
+             }
+-            slot.prompt.checkpoints.emplace_back(std::move(cur));
++            server_checkpoint_publish(slot.prompt.checkpoints, std::move(cur), size_t(params_base.n_ctx_checkpoints),
++                    params_base.checkpoint_min_step, slot.rewind_anchor);
+         } catch (const std::bad_alloc &) {
+             SLT_WRN(slot, "%s", "optional checkpoint allocation failed; continuing with prompt replay available\n");
+             return;
+         }
+-        if (adaptive) { compact_checkpoints(slot); }
++        if (adaptive) {
++            // A short first turn can leave a large early anchor behind.
++            // Retire it only once the longer text state is safe.
++            auto & saved = slot.prompt.checkpoints;
++            if (slot.task->n_tokens() >= 1024 && prefix_tokens > 32) {
++                const bool media = slot.task->tokens.has_media() || slot.prompt.tokens.has_media();
++                while (saved.size() > 1 && server_checkpoint_prefer_replay(saved.front().n_tokens,
++                        saved.front().size(), params_base.checkpoint_min_step, media, slot.task->n_tokens())) {
++                    saved.pop_front();
++                }
++            }
++            compact_checkpoints(slot);
++        }
+         const auto & saved = slot.prompt.checkpoints.back();
+ 
+         SLT_TRC(slot,
+@@ -3213,27 +3182,18 @@
+         }
+     }
+ 
+-    // returns false if the appendix could not be written completely
+-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written, std::ostream * sink, size_t skip) const {
+-        n_written = 0;
+-        if (skip >= slot.prompt.checkpoints.size()) {
+-            return true;
+-        }
+-        std::ofstream file;
+-        if (!sink) { file.open(std::filesystem::u8path(filepath), std::ios::binary | std::ios::app); }
+-        std::ostream & ofs = sink ? *sink : file;
+-        if (!ofs) {
+-            SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+-            return false;
+-        }
++    using rewind_views = std::vector<common_prompt_checkpoint>;
++
++    static size_t write_slot_checkpoints(std::ostream & ofs, const rewind_views & views) {
++        if (views.empty()) { return 0; }
++        size_t n_written = 0;
+         const uint32_t magic   = SLOT_CKPT_MAGIC;
+         const uint32_t version = SLOT_CKPT_VERSION;
+-        const uint32_t count   = (uint32_t) (slot.prompt.checkpoints.size() - skip);
++        const uint32_t count   = (uint32_t) views.size();
+         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+         ckpt_write(ofs, &version, sizeof(version), n_written);
+         ckpt_write(ofs, &count,   sizeof(count),   n_written);
+-        for (const auto & cur : slot.prompt.checkpoints) {
+-            if (skip) { --skip; continue; }
++        for (const auto & cur : views) {
+             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+@@ -3241,14 +3201,8 @@
+             ckpt_write_buf(ofs, cur.data_dft,  n_written);
+             ckpt_write_buf(ofs, cur.data_spec, n_written);
+         }
+-        ofs.flush();
+-        if (!ofs) {
+-            SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
+-            return false;
+-        }
+-        SLT_INF(slot, "appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
+-                count, (float) n_written / 1024 / 1024, filepath.c_str());
+-        return true;
++        if (!ofs) { throw std::runtime_error("Incomplete checkpoint appendix"); }
++        return n_written;
+     }
+ 
+     // returns the number of bytes consumed, 0 if there is no usable appendix
+@@ -3642,7 +3596,17 @@
+ 
+                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+                     std::vector<uint8_t> draft_state;
+-                    size_t skip_checkpoints = 0;
++                    rewind_views views;
++                    uint64_t mutable_bytes = 0, total_bytes = 0;
++                    try {
++                        views.reserve(slot->prompt.checkpoints.size());
++                        if (!task.slot_action.image_budget) {
++                            for (const auto & cur : slot->prompt.checkpoints) { views.push_back(cur); }
++                        }
++                    } catch (const std::bad_alloc &) {
++                        send_error(task, "Checkpoint metadata allocation failed", ERROR_TYPE_SERVER);
++                        break;
++                    }
+                     if (const uint64_t budget = task.slot_action.image_budget) {
+                         // Bound every component before opening the destination. Header
+                         // allowances cover the length prefixes of the on-disk format.
+@@ -3661,19 +3625,27 @@
+                             common_speculative_get_state(spec.get(), slot->id, draft_state);
+                             ok = fits(draft_state.size());
+                         }
+-                        // Preserve the complete target, draft and carry. Only include a
+-                        // suffix of optional edit checkpoints within the remaining budget.
+-                        skip_checkpoints = slot->prompt.checkpoints.size();
++                        // Preserve the complete target, draft and carry. The soft
++                        // rotation target only limits optional rewind points.
++                        mutable_bytes = budget - left;
++                        const auto soft = task.slot_action.checkpoint_target;
++                        int64_t newer = 0;
+                         for (auto it = slot->prompt.checkpoints.rbegin(); ok && it != slot->prompt.checkpoints.rend(); ++it) {
+                             const auto before = left;
+                             if (!fits(64) || !fits(it->data_tgt.size()) || !fits(it->data_dft.size()) ||
+-                                !fits(it->data_spec.size()) || 50.0 + (budget - left) * (2000.0 / (256u << 20)) >=
++                                !fits(it->data_spec.size()) || (soft && budget - left > soft) ||
++                                !server_checkpoint_useful_anchor(it->n_tokens, newer, params_base.checkpoint_min_step,
++                                        before - left, slot->image_prefill_ms_per_token) ||
++                                50.0 + (budget - left) * (2000.0 / (256u << 20)) >=
+                                     slot->image_prefill_ms_per_token * slot->prompt.tokens.size()) {
+                                 left = before;
+-                                break;
++                                continue;
+                             }
+-                            --skip_checkpoints;
++                            views.push_back(*it);
++                            newer = it->n_tokens;
+                         }
++                        std::reverse(views.begin(), views.end());
++                        total_bytes = budget - left;
+                         // Estimate the round-trip I/O at 256 MiB/s and add a small
+                         // fixed cost. Keep short/cheap prompts on the normal path.
+                         const double io_ms = 50.0 + (budget - left) * (2000.0 / (256u << 20));
+@@ -3696,15 +3668,22 @@
+                         }
+                     }
+                     size_t stored = 0;
++                    std::function<uint64_t()> publish;
+                     try {
++                        std::shared_ptr<server_slot_capture> frozen;
++                        if (task.slot_action.checkpoint_async &&
++                                server_slot_capture::admit(mutable_bytes, total_bytes, server_prefix_system_ram())) {
++                            try { frozen = std::make_shared<server_slot_capture>(size_t(mutable_bytes)); }
++                            catch (const std::bad_alloc &) {} // stream synchronously under pressure
++                        }
+                         std::unique_ptr<server_slot_delta> delta;
+-                        if (!task.slot_action.checkpoint_base.empty()) {
++                        if (!frozen && !task.slot_action.checkpoint_base.empty()) {
+                             delta = std::make_unique<server_slot_delta>(std::filesystem::u8path(filepath),
+                                     task.slot_action.checkpoint_base, task.slot_action.image_budget,
+                                     task.slot_action.checkpoint_bytes);
+                         }
+-                        std::ostream stream(delta.get());
+-                        auto * sink = delta ? &stream : nullptr;
++                        std::ostream stream(frozen ? static_cast<std::streambuf *>(frozen.get()) : delta.get());
++                        auto * sink = frozen || delta ? &stream : nullptr;
+                         const auto * ids = reinterpret_cast<const llama_token *>(packed.data());
+                         const auto count = packed.size() / sizeof(llama_token);
+                         const size_t nwrite = sink ? llama_state_seq_write_stream(ctx_tgt, slot->id, ids, count,
+@@ -3712,11 +3691,33 @@
+                                 return bool(static_cast<std::ostream *>(user)->write(static_cast<const char *>(data),n));
+                             }, sink) : llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot->id, ids, count);
+                         size_t checkpoints = 0, draft = 0;
+-                        if (!nwrite || !save_slot_checkpoints(filepath,*slot,checkpoints,sink,skip_checkpoints) ||
+-                            !save_slot_draft(filepath,*slot,draft,std::move(draft_state),task.slot_action.image_budget != 0,sink)) {
++                        if (!nwrite) { throw std::runtime_error("Incomplete target checkpoint"); }
++                        if (!frozen && !views.empty()) {
++                            if (sink) {
++                                checkpoints = write_slot_checkpoints(*sink, views);
++                            } else {
++                                std::ofstream out(std::filesystem::u8path(filepath), std::ios::binary | std::ios::app);
++                                checkpoints = write_slot_checkpoints(out, views);
++                                out.close();
++                                if (!out) { throw std::runtime_error("Incomplete checkpoint appendix"); }
++                            }
++                        }
++                        if (!save_slot_draft(filepath, *slot, draft, std::move(draft_state), task.slot_action.image_budget != 0, sink)) {
+                             throw std::runtime_error("Incomplete slot checkpoint");
+                         }
+-                        stored = delta ? delta->finish() : nwrite + checkpoints + draft;
++                        if (frozen) {
++                            if (frozen->size() != nwrite + draft) { throw std::runtime_error("Incomplete capture"); }
++                            SLT_DBG(*slot, "frozen checkpoint: %zu mutable bytes, %zu shared rewind points\n",
++                                    frozen->size(), views.size());
++                            publish = [frozen, views = std::move(views), path = std::filesystem::u8path(filepath),
++                                    base = task.slot_action.checkpoint_base, limit = task.slot_action.image_budget,
++                                    encoded = task.slot_action.checkpoint_bytes, nwrite]() {
++                                return frozen->publish(path, base, limit, encoded, nwrite,
++                                    [&](std::ostream & out) { return write_slot_checkpoints(out, views); });
++                            };
++                        } else {
++                            stored = delta ? delta->finish() : nwrite + checkpoints + draft;
++                        }
+                     } catch (const std::exception & e) {
+                         send_error(task,e.what(),ERROR_TYPE_SERVER);
+                         break;
+@@ -3732,6 +3733,7 @@
+                     res->is_save  = true;
+                     res->n_tokens = slot->prompt.tokens.size();
+                     res->n_bytes  = stored;
++                    res->publish  = std::move(publish);
+                     res->t_ms     = t_save_ms;
+                     queue_results.send(std::move(res));
+                 } break;
+@@ -4512,7 +4514,7 @@
+             if (!early && slot.spec_prepared.consume(slot.task->id, slot.prompt.tokens.pos_next(), slot.sampled)) { continue; }
+             if (early && slot.spec_control.enabled) {
+                 slot.spec_control.begin(ggml_time_us(), slot.prompt.n_tokens(),
+-                        slot.spec_control.moe_cost ? ctx_tgt->get_moe_cache_stats().h2d_bytes : 0);
++                        slot.spec_control.moe_cost ? ctx_tgt->get_moe_host_upload_bytes() : 0);
+             }
+             if (spec) {
+                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+@@ -4762,7 +4764,7 @@
+             generating.push_back(&slot);
+             if (slot.spec_control.enabled && !slot.spec_prepared.matches(slot.task->id,slot.prompt.tokens.pos_next(),slot.sampled)) {
+                 slot.spec_control.begin(ggml_time_us(), slot.prompt.n_tokens(),
+-                        slot.spec_control.moe_cost ? ctx_tgt->get_moe_cache_stats().h2d_bytes : 0);
++                        slot.spec_control.moe_cost ? ctx_tgt->get_moe_host_upload_bytes() : 0);
+             }
+ 
+         });
+@@ -4886,6 +4888,7 @@
+ 
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
++                        slot.rewind_anchor = -1;
+                         slot.stats.update_prompt_start();
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+@@ -5205,6 +5208,7 @@
+                                             !input_tokens.has_media() && !slot.prompt.tokens.has_media() &&
+                                             slot.task->n_tokens_shared == 0) {
+                                             restored_prefix = n_past;
++                                            if (n_past >= 1024) { slot.rewind_anchor = n_past; }
+                                         }
+                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
+                                     }
+@@ -5338,9 +5342,10 @@
+                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                             n_swa > 0);
+ 
++                    const bool rewind_text = do_checkpoint && slot.task->params.cache_prompt &&
++                            !input_tokens.has_media() && !slot.prompt.tokens.has_media() && checkpoint_ram_adaptive();
+                     const int early_checkpoint_offset = do_checkpoint ? server_checkpoint_early_offset(
+-                            slot.task->n_tokens(), n_batch, n_ubatch, slot.task->params.cache_prompt &&
+-                            !input_tokens.has_media() && !slot.prompt.tokens.has_media() && checkpoint_ram_adaptive()) : 0;
++                            slot.task->n_tokens(), n_batch, n_ubatch, rewind_text) : 0;
+ 
+                     // TODO: do the same for all models, then remove process_mtmd_chunk()
+                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+@@ -5396,6 +5401,10 @@
+ 
+                     const auto & spans = slot.task->params.message_spans;
+                     const auto last_user_pos = spans.last_user_message_pos();
++                    const size_t assistant_suffix = !spans.spans.empty() &&
++                            spans.spans.back().role == COMMON_CHAT_ROLE_ASSISTANT ? spans.spans.back().len : 0;
++                    const int tail_checkpoint_offset = server_checkpoint_tail_offset(slot.task->n_tokens(), n_batch,
++                            assistant_suffix, rewind_text);
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
+@@ -5462,12 +5471,10 @@
+                         }
+ 
+                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
+-                        // create checkpoints that many tokens before the end of the prompt:
+-                        //  - 4 + n_ubatch
+-                        //  - 4
++                        // Keep at most two end anchors, accounting for the chat template's suffix.
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                         if (do_checkpoint) {
+-                            const int checkpoint_offsets[] = {early_checkpoint_offset, 4};
++                            const int checkpoint_offsets[] = {early_checkpoint_offset, tail_checkpoint_offset};
+ 
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {
+@@ -5965,7 +5972,7 @@
+ 
+             if (slot.stats.n_gen > 1) {
+                 slot.spec_control.observe(t_now, 1,
+-                        slot.spec_control.moe_cost ? ctx_tgt->get_moe_cache_stats().h2d_bytes : 0);
++                        slot.spec_control.moe_cost ? ctx_tgt->get_moe_host_upload_bytes() : 0);
+             } else {
+                 slot.spec_control.discard_timing();
+             }
+@@ -6163,7 +6170,7 @@
+             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+             if (slot.spec_control.enabled) {
+                 slot.spec_control.observe(ggml_time_us(), ids.size(),
+-                        slot.spec_control.moe_cost ? ctx_tgt->get_moe_cache_stats().h2d_bytes : 0);
++                        slot.spec_control.moe_cost ? ctx_tgt->get_moe_host_upload_bytes() : 0);
+             }
+ 
+             // Keep stop detection, UTF-8 and probability metadata per token.
+@@ -8126,6 +8133,10 @@
+ static bool parse_checkpoint_options(const json & data, server_task & task) {
+     task.slot_action.image_budget = data.value("image_budget", uint64_t(0));
+     task.slot_action.checkpoint_probe = data.value("checkpoint_probe", false);
++    task.slot_action.checkpoint_async = data.value("checkpoint_async", false);
++    task.slot_action.checkpoint_target = data.value("checkpoint_target", uint64_t(0));
++    if (task.slot_action.checkpoint_async && (task.slot_action.checkpoint_probe || !task.slot_action.image_budget ||
++            !std::getenv("WILDLLAMA_IMAGE_HANDOFF_AUTH"))) { return false; }
+     if (task.slot_action.checkpoint_probe && !task.slot_action.image_budget) { return false; }
+     if (data.contains("checkpoint_base")) {
+         const auto digest = data.value("checkpoint_base", std::string());
+@@ -8176,7 +8187,25 @@
+         return res;
+     }
+ 
+-    res->ok(result->to_json());
++    auto & saved = static_cast<server_task_result_slot_save_load &>(*result);
++    if (saved.publish) {
++        // Headers + a whitespace chunk acknowledge a complete, independent
++        // capture. Only the final JSON acknowledges a successfully closed file.
++        res->headers["X-WildLlama-Checkpoint-Captured"] = "1";
++        res->next = [publish = std::move(saved.publish), first = true](std::string & out) mutable {
++            if (first) { first = false; out = " "; return true; }
++            try {
++                out = json{{"n_written", publish()}}.dump();
++            } catch (const std::exception & e) {
++                SRV_WRN("deferred checkpoint write failed: %s\n", e.what());
++                out = R"({"n_written":0})";
++            }
++            publish = nullptr;
++            return false;
++        };
++    } else {
++        res->ok(result->to_json());
++    }
+     return res;
+ }
+ 
+diff --git a/tools/server/server-slot-capture.h b/tools/server/server-slot-capture.h
+new file mode 100644
+--- /dev/null
++++ b/tools/server/server-slot-capture.h
+@@ -0,0 +1,55 @@
++#pragma once
++
++#include "server-checkpoint-budget.h"
++#include "server-slot-delta.h"
++
++#include <memory>
++#include <ostream>
++
++// The compute thread captures only mutable target/draft/carry bytes. Optional
++// rewind buffers are ref-counted immutable views. The HTTP worker owns the
++// resulting payload and never accesses the slot or either model context.
++class server_slot_capture final : public std::streambuf {
++    std::unique_ptr<char[]> bytes;
++
++public:
++    static bool admit(uint64_t mutable_bytes, uint64_t retained, server_prefix_ram_info memory) {
++        // Count optional references too: once a slot is reused they may be
++        // the last owners. Unknown or tight headroom uses direct streaming.
++        return mutable_bytes && mutable_bytes <= (256ull << 20) && mutable_bytes <= retained &&
++                retained <= (512ull << 20) && memory.known && memory.total &&
++                memory.available <= memory.total && server_checkpoint_can_allocate(0, size_t(retained), memory);
++    }
++
++    explicit server_slot_capture(size_t capacity) : bytes(new char[capacity]) {
++        setp(bytes.get(), bytes.get() + capacity);
++    }
++    size_t size() const { return size_t(pptr() - pbase()); }
++
++    template<class Appendix>
++    uint64_t publish(const std::filesystem::path & path, const std::string & base,
++            uint64_t limit, uint64_t encoded, size_t prefix, Appendix append) const {
++        if (!prefix || prefix > size() || size() > limit) {
++            throw std::runtime_error("Invalid frozen checkpoint");
++        }
++        auto write = [&](std::ostream & out) {
++            out.write(bytes.get(), prefix);
++            const size_t appendix = append(out);
++            if (appendix > limit - size()) { throw std::runtime_error("Checkpoint exceeds budget"); }
++            out.write(bytes.get() + prefix, size() - prefix);
++            if (!out) { throw std::runtime_error("Incomplete frozen checkpoint"); }
++            return size() + appendix;
++        };
++        if (!base.empty()) {
++            server_slot_delta delta(path, base, limit, encoded);
++            std::ostream stream(&delta);
++            write(stream);
++            return delta.finish();
++        }
++        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
++        const uint64_t written = write(stream);
++        stream.close();
++        if (!stream) { throw std::runtime_error("Checkpoint close failed"); }
++        return written;
++    }
++};
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -205,6 +205,8 @@
+         std::string filepath;
+         uint64_t image_budget = 0;
+         bool checkpoint_probe = false;
++        bool checkpoint_async = false;
++        uint64_t checkpoint_target = 0;
+         uint64_t checkpoint_bytes = 0;
+         std::string checkpoint_base;
+     };
+@@ -635,6 +637,7 @@
+ struct server_task_result_slot_save_load : server_task_result {
+     std::string filename;
+     bool is_save; // true = save, false = load
++    std::function<uint64_t()> publish; // empty for synchronous saves, probes and restores
+ 
+     size_t n_tokens;
+     size_t n_bytes;

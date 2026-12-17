@@ -205,7 +205,7 @@ func (c *chatCheckpoint) linkRestore(ctx context.Context, source, scratch, diges
 
 // Rotate the keyframe when its last delta grows large. Hard links pin the
 // immutable input until the native writer exits, including across chat deletion.
-func (c *chatCheckpoint) linkDeltaBase(ctx context.Context, files []checkpointFile, scratch string) string {
+func (c *chatCheckpoint) linkDeltaBase(ctx context.Context, files []checkpointFile, scratch string, deferred bool, free int64) string {
 	if option, explicit := os.LookupEnv(checkpointDeltaEnv); option != "1" && (explicit || !c.incremental) {
 		return ""
 	}
@@ -223,12 +223,14 @@ func (c *chatCheckpoint) linkDeltaBase(ctx context.Context, files []checkpointFi
 			lastDelta = f.size
 			continue
 		}
-		if lastDelta > f.size/2 || f.size > c.maxFile {
+		if lastDelta > f.size/2 || lastDelta >= free || f.size > c.maxFile || free < 73 {
 			return ""
 		}
-		sum, err := handoffChecksum(ctx, path, f.size)
-		if err != nil || hex.EncodeToString(sum[:]) != f.name[130:194] {
-			return ""
+		if !deferred {
+			sum, err := handoffChecksum(ctx, path, f.size)
+			if err != nil || hex.EncodeToString(sum[:]) != f.name[130:194] {
+				return ""
+			}
 		}
 		if err = os.Link(path, scratch+".base"); err != nil {
 			return ""
@@ -242,12 +244,19 @@ func (c *chatCheckpoint) linkDeltaBase(ctx context.Context, files []checkpointFi
 // Within the current family keep the last usable slot and its keyframe. This
 // also reclaims superseded files after a crash or a reduction in the quota.
 func (c *chatCheckpoint) reserveSaveSpace(files []checkpointFile, used, needed int64) bool {
+	keep, base, _ := c.protectedCheckpoint(files)
+	return c.reserveProtectedSpace(files, used, needed, keep, base)
+}
+
+func (c *chatCheckpoint) reserveProtectedSpace(files []checkpointFile, used, needed int64, keep, base string) bool {
+	if needed <= 0 || needed > c.budget {
+		return false
+	}
 	target := c.budget - needed
 	if used <= target {
 		return true
 	}
 	own := c.prefix()
-	keep, base, _ := c.protectedCheckpoint(files)
 	groups := make(map[string][]checkpointFile)
 	var order []string
 	remove := func(f checkpointFile) bool {
@@ -290,10 +299,16 @@ func (c *chatCheckpoint) protectedCheckpoint(files []checkpointFile) (string, st
 		if err != nil {
 			continue
 		}
+		// The latest header alone is not proof of a usable checkpoint. Verify
+		// before allowing eviction of an earlier independent turn.
+		sum, err := handoffChecksum(context.Background(), filepath.Join(c.directory, f.name), f.size)
+		if err != nil || hex.EncodeToString(sum[:]) != f.name[130:194] {
+			continue
+		}
 		if digest == "" {
 			return f.name, "", f.size
 		}
-		if size, err := c.keyframeSize(filepath.Join(c.directory, c.prefix()+digest+".slot")); err == nil {
+		if _, size, err := c.verifiedBase(context.Background(), digest); err == nil {
 			return f.name, c.prefix() + digest + ".slot", size + f.size
 		}
 	}

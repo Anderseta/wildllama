@@ -79,6 +79,54 @@ edit checkpoints. The server checks native eligibility and reserves only the
 estimated bytes before reclaiming any other session. Split GGUF snapshots
 use the ordered shard digests instead of temporary load aliases.
 
+## Restoring an edited turn
+
+With a single live slot the server can keep rewind points even when the
+shared prefix cache is off. For long text, the last boundary now covers the
+assistant delimiter. A recently reused branch survives ordinary compaction
+when space allows. Very short text prefixes can be replayed to avoid copying
+a large recurrent state. A new point replaces an old one only after capture.
+Optional on-disk rewind points share a soft target of one third of the pool.
+Keyframes and drafts still have priority within the hard limits.
+
+A compatible runner can acknowledge a frozen slot before writing it. This
+releases the live slot for inference. One writer owns up to 256 MiB of
+mutable bytes and up to 512 MiB total including shared rewind buffers. Low
+headroom, larger snapshots and older runners use the synchronous path.
+Set `WILDLLAMA_CHECKPOINT_ASYNC=0` on the server to force that path. A
+successful save requires a closed file and verified contents. A failed
+detached delta requests a full snapshot on the next eligible turn. Under
+quota pressure the size probe can protect just the verified independent
+keyframe before replacing a large delta. A failed probe preserves the pair.
+When switching back to an eligible session, a busy writer gets up to two
+seconds to publish before prompt replay. New chats and same-slot follow-ups
+skip the wait.
+
+Use `scripts/gpu-first/tests/test-qwen4-checkpoint.py` with the small
+`--qwen4-mtp` fixtures to compare a restored and uninterrupted suffix,
+including the sparse indexer and MTP state. The script works on CPU
+by default. Add `--gpu` with the CUDA backend for a device check.
+
+## Resident MoE loading
+
+On Windows, compatible resident mode reads up to four GGUF ranges at once.
+Whole blocks go to the locked model allocation. A tensor starting partway
+through a disk sector is realigned in place in completion order. Short
+tails share the existing staging area. Set `WILDLLAMA_MOE_RESIDENT_QUEUE=0`
+to compare the serial reader. Cancellation drains outstanding reads before
+the model releases its pages.
+
+For single-device CUDA automatic placement on Windows, the resident fitter
+rechecks free memory after the weights load. It can shrink the optional
+expert bank to preserve the selected context, layers and draft. If the
+external draft no longer fits after context creation, the runner can rebuild
+the empty context once with a smaller bank. Explicit placement and fixed
+context sizes keep their original semantics. This cannot guarantee admission
+if another application continues allocating GPU memory. The cuBLAS handle
+also tries smaller workspaces under pressure before retaining its default
+pool. Driver and library allocations outside managed buffers can still use
+VRAM.
+
 ## Resident MoE experiments
 
 Compare the same warm prompts and sampling settings in isolated runners.
@@ -93,3 +141,24 @@ The following switches are opt-in. They leave the configured cache size intact.
 - `WILDLLAMA_MOE_FLOW_DEPTH=1` compares proposal depths using elapsed time
   per committed token and transfer volume. It backs off after losing probes.
   Changing the proposal count can change a sampled sequence even at fixed seed.
+- `WILDLLAMA_MOE_PINNED_ROUTE=1` uses a small pinned host destination
+  for eligible Blackwell route IDs. Larger selections use the normal path.
+- `WILDLLAMA_MOE_ROUTE_LAYERS=3,1` sets the order of device candidates in
+  the server environment or `runner_env`. The existing mapping budget applies.
+  A single-bank configuration maps at most one layer.
+- `WILDLLAMA_MOE_ROUTE_AUTO=1` samples up to 64 eligible decode calls per
+  layer and compares FIFO misses against the shared bank. The selection
+  requires single-bank Blackwell routing with 256 experts, eight selected,
+  and no explicit layer list or competing cache experiment.
+- `WILDLLAMA_MOE_STATS=1` reports aggregate expert traffic. On supported
+  CUDA backends, `device_moe` is the GPU-managed subset of `resident_moe`.
+  Do not sum those two lines. The request-end query synchronizes the backend.
+  The adaptive proposal heuristic still uses only host-observed transfers.
+
+## Qwen4 visual detail
+
+Set `WILDLLAMA_QWEN4_VISION_DETAIL=1` for small images that need grounding.
+A `qwen4exp` model with a projector then requests a minimum of 1024 image
+tokens from the native processor. This can increase prefill time and input
+budget usage. Ordinary chat uses the projector defaults. The estimator
+follows the model's resize rules when exact native tokenization is unavailable.

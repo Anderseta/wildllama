@@ -43,7 +43,7 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 		var budget chatMediaBudget
 		var err error
 		if !textOnly {
-			budget, err = estimateChatMedia(ctx, m, msgs, true)
+			budget, err = estimateChatMedia(ctx, m, msgs, true, opts)
 			if err != nil {
 				return "", nil, err
 			}

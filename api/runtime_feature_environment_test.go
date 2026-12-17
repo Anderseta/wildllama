@@ -6,6 +6,7 @@ func TestRuntimeFeatureRunnerEnvironment(t *testing.T) {
 	keys := []string{
 		"WILDLLAMA_MOE_SSD_LOOKAHEAD",
 		"WILDLLAMA_DRY_BACKEND", "WILDLLAMA_DECODE_OVERLAP", "WILDLLAMA_MTP_DEVICE_STATE", "WILDLLAMA_KV_CACHE_PAGING", "WILDLLAMA_PAGED_ATTENTION",
+		"WILDLLAMA_QWEN4_VISION_DETAIL", "WILDLLAMA_MOE_PINNED_ROUTE", "WILDLLAMA_MOE_ROUTE_AUTO", "WILDLLAMA_MOE_RESIDENT_QUEUE",
 		"WILDLLAMA_FP8_KV", "WILDLLAMA_COMPUTE_GROWTH", "WILDLLAMA_COMPACT_ATTN_MASK", "WILDLLAMA_CUDA_POOL_TRIM", "WILDLLAMA_PAGED_DRAFT",
 		"WILDLLAMA_GDN_COMPACT_ROLLBACK",
 		"WILDLLAMA_MTP_SELECTIVE_CATCHUP", "WILDLLAMA_GPU_THINKING_SAMPLE", "WILDLLAMA_EXACT_GPU_TOP_K",
@@ -84,6 +85,21 @@ func TestHostKVBudgetEnvironment(t *testing.T) {
 		valid := value == "" || value == "0" || value == "10240" || value == "2097152"
 		if (err == nil) != valid {
 			t.Errorf("host KV budget %q: %v", value, err)
+		}
+	}
+}
+
+func TestRunnerEnvironmentMoERouteOrder(t *testing.T) {
+	const key = "WILDLLAMA_MOE_ROUTE_LAYERS"
+	for _, value := range []string{"", "0", "38,3,0", "03,2"} {
+		got, err := ParseRunnerEnvironment(map[string]any{key: value})
+		if err != nil || got[key] != value {
+			t.Errorf("order %q = %q, %v", value, got[key], err)
+		}
+	}
+	for _, value := range []string{"1,", ",1", "1,,2", "1,01", "3,2,3", "-1", "0x1", " 1", "3, 1", "+1", "2147483648"} {
+		if _, err := ParseRunnerEnvironment(map[string]string{key: value}); err == nil {
+			t.Errorf("accepted invalid layer order %q", value)
 		}
 	}
 }

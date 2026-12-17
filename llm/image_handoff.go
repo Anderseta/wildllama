@@ -30,6 +30,7 @@ type imageHandoffConfig struct {
 	budget          int64
 	directRestore   bool
 	checkpointProbe bool
+	checkpointAsync bool
 }
 
 func newImageHandoff(launch llamaServerLaunchConfig, unstableSplit bool) *imageHandoffConfig {
@@ -61,6 +62,7 @@ func newImageHandoff(launch llamaServerLaunchConfig, unstableSplit bool) *imageH
 		}
 	}
 	cfg := &imageHandoffConfig{directory: dir, auth: rand.Text(), budget: mib << 20,
+		checkpointAsync: os.Getenv("WILDLLAMA_CHECKPOINT_ASYNC") != "0" && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_CHECKPOINT_ASYNC"),
 		checkpointProbe: NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_CHECKPOINT_PROBE"),
 		directRestore:   os.Getenv("WILDLLAMA_CHECKPOINT_DIRECT_READ") != "0" && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_CHECKPOINT_DIRECT_READ")}
 	// A service that crashed cannot restore its in-memory receipt. Only the
@@ -163,12 +165,18 @@ func (s *llamaServerRunner) handoffAction(ctx context.Context, action string) (i
 }
 
 func (s *llamaServerRunner) handoffActionBudget(ctx context.Context, action string, budget int64) (int64, error) {
-	return s.handoffActionWithBase(ctx, action, budget, "", 0)
+	return s.handoffActionWithBase(ctx, action, budget, "", 0, nil)
 }
 
-func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action string, budget int64, base string, encoded int64) (int64, error) {
+func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action string, budget int64, base string, encoded int64, save *checkpointWrite) (int64, error) {
 	cfg := s.launch.handoff
 	fields := map[string]any{"filename": handoffFile, "handoff_auth": cfg.auth, "image_budget": budget}
+	if save != nil {
+		fields["checkpoint_target"] = min(budget, save.target)
+		if action == "save" && save.captured != nil {
+			fields["checkpoint_async"] = true
+		}
+	}
 	if action == "probe" {
 		if !cfg.checkpointProbe {
 			return 0, errors.New("checkpoint sizing unavailable")
@@ -197,10 +205,19 @@ func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action st
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
+		if res.StatusCode == http.StatusBadRequest && fields["checkpoint_probe"] == true {
+			return 0, errCheckpointBudget
+		}
 		if action == "save" && base != "" && res.StatusCode == http.StatusInternalServerError {
 			return 0, errCheckpointDeltaSave
 		}
 		return 0, fmt.Errorf("slot %s returned %d", action, res.StatusCode)
+	}
+	if save != nil && save.captured != nil && fields["checkpoint_async"] == true &&
+		res.Header.Get("X-WildLlama-Checkpoint-Captured") == "1" {
+		// This is the last possible operation on the live slot. Never retry a
+		// capture after this point, even if the independent write fails.
+		close(save.captured)
 	}
 	var out struct {
 		Written int64 `json:"n_written"`
@@ -266,6 +283,7 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 		}
 		defer s.sem.Release(1)
 	}
+	s.collectChatCheckpoint(ctx, 2*time.Second)
 	key, id, err := s.imageKey()
 	if err != nil {
 		return

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/llm"
 )
 
 // Each candidate retains every instruction and a suffix of the conversation.
@@ -18,11 +19,12 @@ type chatMediaBudget struct {
 	removedBefore []int64
 }
 
-func estimateChatMedia(ctx context.Context, m *Model, messages []api.Message, legacy bool) (chatMediaBudget, error) {
+func estimateChatMedia(ctx context.Context, m *Model, messages []api.Message, legacy bool, opts *api.Options) (chatMediaBudget, error) {
 	var budget chatMediaBudget
 	if m == nil || len(m.ProjectorPaths) == 0 {
 		return budget, nil
 	}
+	minimum := llm.QwenVisionMinTokens(m.metadata.String("general.architecture"), opts)
 	var removable int64
 	for i, message := range messages {
 		if len(message.Images) > 0 && budget.removedBefore == nil {
@@ -41,7 +43,7 @@ func estimateChatMedia(ctx context.Context, m *Model, messages []api.Message, le
 				if err != nil {
 					config = image.Config{}
 				}
-				cost = projectorImageTokens(m, config.Width, config.Height)
+				cost = projectorImageTokens(m, config.Width, config.Height, minimum)
 			}
 			budget.total += int64(cost)
 			if !promptInstruction(message.Role) {
@@ -59,7 +61,7 @@ func (budget chatMediaBudget) at(start int) int {
 	return int(min(budget.total-budget.removedBefore[start], int64(math.MaxInt)))
 }
 
-func projectorImageTokens(m *Model, width, height int) int {
+func projectorImageTokens(m *Model, width, height, minTokens int) int {
 	var metadata ggufMetadata
 	for _, candidate := range m.projectorMetadata {
 		if candidate.Valid("vision.image_size") || candidate.Valid("vision.patch_size") || candidate.Valid("projector_type") || candidate.Valid("vision.projector_type") {
@@ -107,14 +109,21 @@ func projectorImageTokens(m *Model, width, height int) int {
 		}
 		step := patch * merge
 		area := int64(step) * int64(step)
-		minimum, maximum := 8, 4096 // Native mtmd Qwen-VL defaults.
-		if pixels := metadata.Int("vision.image_min_pixels"); pixels > 0 {
-			minimum = int(min(1+(pixels-1)/area, maxGrid))
+		minPixels, maxPixels := metadata.Int("vision.image_min_pixels"), metadata.Int("vision.image_max_pixels")
+		if area > math.MaxInt32/4096 {
+			return 4098
 		}
-		if pixels := metadata.Int("vision.image_max_pixels"); pixels > 0 {
-			maximum = int(min(1+(pixels-1)/area, maxGrid))
+		if minTokens > 0 {
+			minPixels = int64(minTokens) * area
+		} else if minPixels <= 0 {
+			minPixels = 8 * area
 		}
-		return max(minimum, min(maximum, grid(width, height, step))) + 2
+		// A malformed maximum below the minimum must not shrink a
+		// fallback budget below the guaranteed visual prefix.
+		if maxPixels <= 0 || maxPixels < minPixels {
+			maxPixels = max(4096*area, minPixels)
+		}
+		return qwenImageGrid(width, height, step, minPixels, maxPixels) + 2
 	case projector == "gemma3n", projector == "gemma3nv":
 		return 256
 	case projector == "gemma3":
@@ -167,4 +176,27 @@ func projectorImageTokens(m *Model, width, height int) int {
 		// the old model-independent 768-token constant.
 		return min(max(768, grid(width, height, patch)), 16384) + 32
 	}
+}
+
+// Match mtmd's dynamic-size processor. It rounds both dimensions to the
+// nearest merged patch (ties to even), then resizes the original aspect
+// ratio if the rounded area falls outside the pixel bounds. Rounding each
+// axis after scaling can yield more than minTokens for panoramic images.
+func qwenImageGrid(width, height, step int, minPixels, maxPixels int64) int {
+	const limit = 2_097_152
+	if width <= 0 || height <= 0 || step <= 0 {
+		return 4096
+	}
+	w, h, f := float32(width), float32(height), float32(step)
+	x, y := math.Max(1, math.RoundToEven(float64(w/f))), math.Max(1, math.RoundToEven(float64(h/f)))
+	area := x * y * float64(step) * float64(step)
+	switch {
+	case maxPixels > 0 && area > float64(maxPixels):
+		ratio := float32(math.Sqrt(float64(h * w / float32(maxPixels))))
+		x, y = math.Max(1, math.Floor(float64(w/ratio/f))), math.Max(1, math.Floor(float64(h/ratio/f)))
+	case minPixels > 0 && area < float64(minPixels):
+		ratio := float32(math.Sqrt(float64(float32(minPixels) / (h * w))))
+		x, y = math.Ceil(float64(w*ratio/f)), math.Ceil(float64(h*ratio/f))
+	}
+	return int(min(x*y, limit))
 }

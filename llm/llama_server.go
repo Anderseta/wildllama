@@ -146,6 +146,8 @@ type llamaServerRunner struct {
 	checkpointResident     string // single-slot runners only; protected by sem
 	checkpointTime         time.Time
 	checkpointTokens       int
+	checkpointWriting      atomic.Pointer[checkpointWrite]
+	checkpointRebase       string // prefix requiring an independent save after a failed detached delta
 	port                   int
 	cmd                    *exec.Cmd
 	done                   chan struct{}
@@ -501,7 +503,9 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	params = appendMMProjArgs(params, launch)
 	params = appendDraftArgs(params, launch.draftType, launch.config.DraftModelPath, launch.opts)
 
-	params = append(params, qwenVLServerArgs(launch.modelArch)...)
+	if len(launch.projectors) > 0 || launch.modelArch != "qwen4exp" {
+		params = append(params, qwenVLServerArgs(launch.modelArch, &launch.opts)...)
+	}
 
 	for _, adapter := range launch.adapters {
 		slog.Warn("LoRA adapters are deprecated and will be removed in a future release", "adapter", adapter)
@@ -596,6 +600,12 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	adaptivePrefixRequested := adaptivePrefixCacheRequested(launch.opts, launch.decision)
 	adaptivePrefixSupported := adaptivePrefixRequested && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, adaptivePrefixCacheEnvironment)
 	setAdaptivePrefixCacheEnvironment(childEnvs, adaptivePrefixRequested, adaptivePrefixSupported)
+	// Live rewind states also exist with --cache-ram 0. Protect them without
+	// enabling the cross-request prefix cache or changing its configured size.
+	childEnvs["WILDLLAMA_SLOT_RAM_ADAPTIVE"] = ""
+	if !launch.decision {
+		childEnvs["WILDLLAMA_SLOT_RAM_ADAPTIVE"] = "1"
+	}
 	setCUDATuningEnvironment(childEnvs, exe, launch.gpus, launch.gpuLibs)
 	// Older runners ignore this preference. The current runner checks K/V writes
 	// and attention kernels against the actual placement for target and draft.
@@ -1524,15 +1534,29 @@ func (s *llamaServerRunner) startProcess() error {
 	return nil
 }
 
-func qwenVLServerArgs(modelArch string) []string {
+// QwenVisionMinTokens is shared with the fallback history budget. The exact
+// native counter remains authoritative, including for mixed media prompts.
+func QwenVisionMinTokens(modelArch string, opts *api.Options) int {
 	switch modelArch {
 	case "qwen2vl", "qwen25vl", "qwen3vl", "qwen3vlmoe":
 		// Upstream mtmd warns that Qwen-VL needs at least 1024 image tokens for
 		// correct grounding/counting behavior; the GGUF metadata default is too low.
-		return []string{"--image-min-tokens", "1024"}
-	default:
-		return nil
+		return 1024
+	case "qwen4exp":
+		// Grounding is opt-in. Ordinary chat retains the projector's own
+		// minimum, especially with small source images and tight input budgets.
+		if opts != nil && gpuNativeEnvironment(*opts, "WILDLLAMA_QWEN4_VISION_DETAIL") == "1" {
+			return 1024
+		}
 	}
+	return 0
+}
+
+func qwenVLServerArgs(modelArch string, opts *api.Options) []string {
+	if n := QwenVisionMinTokens(modelArch, opts); n > 0 {
+		return []string{"--image-min-tokens", strconv.Itoa(n)}
+	}
+	return nil
 }
 
 // Load waits for llama-server to finish loading the model. llama-server loads
@@ -3770,6 +3794,15 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 }
 
 func (s *llamaServerRunner) Close() error {
+	// Give an already frozen snapshot a bounded chance to finish. A stuck
+	// native capture must never prevent process termination.
+	if save := s.checkpointWriting.Load(); save != nil {
+		select {
+		case <-save.captured:
+			save.wait(context.Background(), 2*time.Second)
+		default:
+		}
+	}
 	return errors.Join(s.stopProcess(), s.removeSplitDirs())
 }
 

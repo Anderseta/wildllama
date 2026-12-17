@@ -3898,7 +3898,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	var mediaBudget chatMediaBudget
 	if !hasMediaCounter {
 		var err error
-		mediaBudget, err = estimateChatMedia(ctx, m, req.Messages, false)
+		mediaBudget, err = estimateChatMedia(ctx, m, req.Messages, false, opts)
 		if err != nil {
 			return nil, nil, err
 		}

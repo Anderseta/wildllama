@@ -59,12 +59,23 @@ func TestCheckpointSelectsEditedBranchBeforeReadingState(t *testing.T) {
 			t.Fatalf("wrong branch: %v", candidates)
 		}
 	}
+	// A third edit shares the same prefix with both branches. Prefer
+	// the shorter state regardless of encoded size or modification order.
+	short := save(encode(first[:340]))
+	edited := append([]int{}, first...)
+	edited[330] = 88
+	for _, order := range [][]checkpointFile{{recent, old, short}, {old, short, recent}} {
+		got := c.restoreCandidates(order, func() ([]int, error) { return edited, nil })
+		if len(got) != 3 || got[0].name != short.name || got[1].name != order[0].name {
+			t.Fatalf("unstable suffix preference: %v", got)
+		}
+	}
 	other := c
 	other.owner = strings.Repeat("3", 64)
 	if files := other.restoreCandidates([]checkpointFile{old}, func() ([]int, error) { t.Fatal("tokenized unrelated chat"); return nil, nil }); len(files) != 0 {
 		t.Fatal(files)
 	}
-	matched, full, err := checkpointMatch(bytes.NewReader(encode(first)[:100]), first)
+	matched, full, err := checkpointMatch(bytes.NewReader(encode(first)[:100]), first, nil)
 	if err == nil || full || matched != 0 {
 		t.Fatal("accepted truncated token list")
 	}
@@ -88,7 +99,7 @@ func TestCheckpointPrefixAtBufferBoundary(t *testing.T) {
 		for _, i := range []int{0, firstAfterRefill - 1, firstAfterRefill, count - 1} {
 			// A mismatch is decidable even if later bytes are missing.
 			binary.LittleEndian.PutUint32(data[start+4*i:], 0xfffffffe)
-			matched, full, err := checkpointMatch(bytes.NewReader(data[:start+4*(i+1)]), prompt)
+			matched, full, err := checkpointMatch(bytes.NewReader(data[:start+4*(i+1)]), prompt, nil)
 			if err != nil || full || matched != i {
 				t.Fatalf("extended=%v, token %d: got %d, %v, %v", extended, i, matched, full, err)
 			}
@@ -111,7 +122,7 @@ func BenchmarkCheckpointTokenPrefix(b *testing.B) {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				n, full, err := checkpointMatch(bytes.NewReader(data), prompt)
+				n, full, err := checkpointMatch(bytes.NewReader(data), prompt, nil)
 				if err != nil || !full || n != count {
 					b.Fatal(n, full, err)
 				}
