@@ -16,6 +16,27 @@ import (
 	"github.com/ollama/ollama/llm"
 )
 
+func TestStrictInputBudgetNeverDropsTurns(t *testing.T) {
+	for _, test := range []struct {
+		context, budget, tokens int
+		fail                    bool
+	}{{100, 75, 75, false}, {100, 75, 76, true}, {60, 80, 61, true}} {
+		ctx := context.WithValue(context.Background(), strictBudgetKey{}, test.budget)
+		counts := 0
+		start, err := fittingPromptStart(ctx, longTruncationHistory(), test.context, nil, func(i int) (int, error) {
+			counts++
+			if i != 0 {
+				t.Fatal("unexpected history cut")
+			}
+			return test.tokens, nil
+		})
+		var status api.StatusError
+		if start != 0 || counts != 1 || (err != nil) != test.fail || (test.fail && (!errors.As(err, &status) || status.StatusCode != 400)) {
+			t.Fatalf("%+v: start %d, counts %d, error %v", test, start, counts, err)
+		}
+	}
+}
+
 func longTruncationHistory() []api.Message {
 	messages := []api.Message{{Role: "system", Content: "Keep these instructions."}}
 	for i := 0; i < 512; i++ {

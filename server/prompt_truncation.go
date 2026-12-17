@@ -120,6 +120,13 @@ func (h *promptHistory) selectInto(dst []api.Message, start int) []api.Message {
 	return append(dst, h.messages[start:]...)
 }
 
+type strictBudgetKey struct{}
+
+func strictInputBudget(ctx context.Context) int {
+	n, _ := ctx.Value(strictBudgetKey{}).(int)
+	return n
+}
+
 func fittingPromptStart(ctx context.Context, messages []api.Message, budget int, limit func([]bool) int, count func(int) (int, error)) (int, error) {
 	if len(messages) == 0 || ctx.Err() != nil {
 		return 0, ctx.Err()
@@ -129,6 +136,15 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 	size, err := count(0)
 	if err != nil {
 		return 0, err
+	}
+	if strict := strictInputBudget(ctx); strict > 0 {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		if maxInput := min(budget, strict); size > maxInput {
+			return 0, api.StatusError{StatusCode: 400, ErrorMessage: fmt.Sprintf("context length exceeded: rendered prompt requires %d tokens, input budget %d", size, maxInput)}
+		}
+		return 0, nil
 	}
 	if size <= budget || ctx.Err() != nil {
 		return 0, ctx.Err()

@@ -440,6 +440,40 @@ func TestChatHandlerChatTemplateRoute(t *testing.T) {
 	}
 }
 
+func TestChatHandlerStrictBudgetPreservesHistoryOrRejects(t *testing.T) {
+	t.Setenv("OLLAMA_GO_TEMPLATE", "")
+	gin.SetMode(gin.TestMode)
+	generated := make(chan bool, 2)
+	mock := mockRunner{
+		contextLength: 128,
+		TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
+			var b strings.Builder
+			for _, msg := range req.Messages {
+				b.WriteString(msg.Content + " ")
+			}
+			return b.String(), nil
+		},
+		ChatFn: func(_ context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {
+			generated <- true
+			fn(llm.ChatResponse{Message: api.Message{Role: "assistant", Content: "ok"}, Done: true, DoneReason: llm.DoneReasonStop})
+			return nil
+		},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createMinimalGGUFModel(t, s, "strict-budget", gguftest.KV{"tokenizer.chat_template": "{{ messages[0]['content'] }}"}, "", nil)
+	messages := []api.Message{{Role: "user", Content: "remember the first constraint"}, {Role: "assistant", Content: "ok"}, {Role: "user", Content: "continue"}}
+	for _, budget := range []int{2, 64} {
+		w := createRequest(t, s.ChatHandler, map[string]any{"model": "strict-budget", "messages": messages, "input_budget": budget, "truncate": false, "stream": false, "options": map[string]any{"num_ctx": 128}})
+		if budget == 2 {
+			if w.Code != 400 || !strings.Contains(w.Body.String(), "context length exceeded") || len(generated) > 0 {
+				t.Fatalf("overflow: %d %s", w.Code, w.Body.String())
+			}
+		} else if w.Code != 200 || len(generated) != 1 || !cmp.Equal(mock.ChatRequest.Messages, messages) {
+			t.Fatalf("request changed: %d %s", w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestChatHandlerChatTemplateRouteTruncatesMessages(t *testing.T) {
 	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
 	t.Setenv("OLLAMA_GO_TEMPLATE", "")

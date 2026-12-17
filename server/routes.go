@@ -3281,12 +3281,22 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	var req api.ChatRequest
 	body := struct {
 		*api.ChatRequest
-		Think json.RawMessage `json:"think"`
+		InputBudget *int            `json:"input_budget"`
+		Think       json.RawMessage `json:"think"`
 	}{ChatRequest: &req}
 	if !bindInferenceJSON(c, &body) {
 		return
 	}
 
+	if body.InputBudget != nil {
+		if *body.InputBudget < 1 {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "input_budget must be positive"})
+			return
+		}
+		disabled := false
+		req.Truncate, req.Shift = &disabled, &disabled
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), strictBudgetKey{}, *body.InputBudget))
+	}
 	if len(body.Think) > 0 {
 		if err := json.Unmarshal(body.Think, &req.Think); err != nil {
 			err = s.thinkingInputError(c.Request.Context(), req.Model, err)
@@ -3550,8 +3560,13 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, err := chatPrompt(c.Request.Context(), m, promptTokenCounter(r), promptOpts, msgs, processedTools, req.Think, truncate)
+	prompt, media, err := chatPrompt(c.Request.Context(), m, promptTokenCounter(r), promptOpts, msgs, processedTools, req.Think, truncate || strictInputBudget(c.Request.Context()) > 0)
 	if err != nil {
+		var status api.StatusError
+		if errors.As(err, &status) {
+			c.JSON(status.StatusCode, gin.H{"error": status.ErrorMessage})
+			return
+		}
 		slog.Error("chat prompt error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -3746,6 +3761,9 @@ func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, 
 	}
 	nativeReq.Messages = messages
 	key := ""
+	// Reuse the normal render/tokenization and prepared submission. For a strict
+	// budget fittingPromptStart rejects overflow before selecting any suffix.
+	truncate = truncate || strictInputBudget(ctx) > 0
 	if allowPrepared && truncate && len(nativeReq.Messages) > 1 && countChatImages(nativeReq.Messages) == 0 {
 		key = crand.Text()
 	}
@@ -3853,7 +3871,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 }
 
 func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req *llm.ChatRequest, truncate bool, prepareKey string) ([]api.Message, llm.PreparedChat, error) {
-	if !truncate || opts == nil || opts.NumCtx <= 0 || len(req.Messages) <= 1 {
+	if !truncate || opts == nil || opts.NumCtx <= 0 || (len(req.Messages) <= 1 && strictInputBudget(ctx) == 0) {
 		return req.Messages, nil, nil
 	}
 
@@ -3892,7 +3910,11 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		}
 		var ctxLen int
 		if canPrepare && prepareKey != "" {
-			count, prepared, err := preparer.PrepareChatSnapshot(ctx, renderReq, prepareKey, opts.NumCtx)
+			budget := opts.NumCtx
+			if strict := strictInputBudget(ctx); strict > 0 {
+				budget = min(budget, strict)
+			}
+			count, prepared, err := preparer.PrepareChatSnapshot(ctx, renderReq, prepareKey, budget)
 			if err != nil {
 				return 0, err
 			}
