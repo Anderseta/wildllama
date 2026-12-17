@@ -162,3 +162,30 @@ A `qwen4exp` model with a projector then requests a minimum of 1024 image
 tokens from the native processor. This can increase prefill time and input
 budget usage. Ordinary chat uses the projector defaults. The estimator
 follows the model's resize rules when exact native tokenization is unavailable.
+
+## On-demand vision under pressure
+
+Model sizing reads tensor metadata without faulting in the full text model.
+Projector sizing includes aligned weight and graph storage even with startup
+warmup disabled. It does not charge live CUDA buffers for the estimate.
+
+For a single image, the on-demand Qwen3-VL encoder sizes the graph from the
+first input before placing weights. The CUDA pool reuses the conversion space.
+A larger image can grow the graph normally. On supported single-device CUDA
+systems, temporary projector weights may use the remaining host spill budget.
+The GPU still computes the projection. Explicit placement, GPU-exclusive
+mode, permanent weights and audio retain their original placement policies.
+
+A mixed projection can stage one FP16 or BF16 matrix at a time in up to
+48 MiB of the existing GPU budget. The area belongs to one stream and is
+freed with the encoder. If space is tight, placement can fall back to the
+original addresses. Leave the preferred cuBLAS workspace available where
+possible. Reducing it can change numerical results on small images.
+
+Build the native tests with CUDA and run `test-cuda-blas-workspace --recover`
+with a visible CUDA backend to check pool exhaustion and recovery on the same
+graph. Run `test-mtmd-pressure <cuda-backend> <text.gguf> <mmproj.gguf> [side]`
+with the Qwen4 35B BF16 projector to compare the full embedding under
+different quotas. For its 860.98 MiB projector and a 2 MiB VMM page, set
+`WILDLLAMA_TEST_QWEN4_PROJECTOR_BUDGETS=1` with a side of 1024 on the
+RTX 5060 Ti to exercise both sides of the strict GPU-only allocation limit.

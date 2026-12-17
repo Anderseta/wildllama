@@ -1,0 +1,799 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -736,6 +736,18 @@
+ #include "ggml-cuda/vmm-backing.cuh"
+ 
+ // buffer pool for cuda (legacy)
++// A failed VMM mapping has not advanced the allocation stack. Allow
++// graph evaluation to unwind its temporary tensors and stop the request.
++// Other users of the raw pool have no status channel across the C ABI.
++struct ggml_cuda_pool_oom { size_t bytes; };
++struct ggml_cuda_pool_scope {
++    static thread_local bool recoverable;
++    bool previous = recoverable;
++    ggml_cuda_pool_scope() { recoverable = true; }
++    ~ggml_cuda_pool_scope() { recoverable = previous; }
++};
++thread_local bool ggml_cuda_pool_scope::recoverable = false;
++
+ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+     static const int MAX_BUFFERS = 256;
+ 
+@@ -1036,6 +1048,9 @@
+             const bool can_spill = location.enabled && ggml_cuda_info().device_count == 1;
+             const CUresult status = ggml_cuda_map_backing(device, physical_device, start_ptr, granularity,
+                     location, can_spill, false, SIZE_MAX, access_descs, access_count, reserve_size, tracked, host);
++            if (status == CUDA_ERROR_OUT_OF_MEMORY && ggml_cuda_pool_scope::recoverable) {
++                throw ggml_cuda_pool_oom{reserve_size};
++            }
+             CU_CHECK(status);
+             if (host) {
+                 GGML_LOG_INFO("CUDA compute pool: %.2f MiB overflow in host RAM\n", reserve_size/1048576.0);
+@@ -1169,6 +1184,32 @@
+ 
+ #include "ggml-cuda/kv-growth.cuh"
+ 
++// A mixed projector can map read-only tensors on the host. Move each reused
++// matrix across the bus once, instead of letting each GEMM tile read it.
++// Bind the scratch to its first stream. Other streams use the original data.
++struct ggml_cuda_weight_stage {
++    int device;
++    void * data = nullptr;
++    size_t bytes = 0;
++    std::atomic<cudaStream_t> owner{nullptr};
++
++    ggml_cuda_weight_stage(int d, size_t floor, size_t largest) : device(d) {
++        size_t previous = 0;
++        for (size_t n : {largest, std::min<size_t>(largest, 10u << 20)}) {
++            if (!n || n == previous) { break; }
++            previous = n;
++            const cudaError_t result = ggml_cuda_device_malloc_with_floor(&data, n, device, floor, true, true);
++            if (result == cudaSuccess) { bytes = n; break; }
++            if (result != cudaErrorMemoryAllocation) { CUDA_CHECK(result); }
++            const auto last = cudaGetLastError();
++            if (last != cudaErrorMemoryAllocation) { CUDA_CHECK(last); }
++        }
++    }
++    ~ggml_cuda_weight_stage() {
++        if (data) { CUDA_CHECK(ggml_cuda_device_free(data, device)); }
++    }
++};
++
+ struct ggml_backend_cuda_buffer_context {
+     int device;
+     void * dev_ptr = nullptr;
+@@ -1177,6 +1218,7 @@
+     // Workspace pages are fully mapped before submission. Kernels and copies
+     // use normal device pointers without lazy KV commit checks.
+     std::unique_ptr<ggml_cuda_kv_vmm> workspace_vmm;
++    std::unique_ptr<ggml_cuda_weight_stage> weight_stage;
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+         device(device), dev_ptr(dev_ptr),
+@@ -1397,7 +1439,7 @@
+ static ggml_backend_buffer_t ggml_cuda_workspace_overflow(ggml_backend_buffer_type_t buft, size_t size);
+ static size_t ggml_cuda_kv_granularity(ggml_backend_buffer_type_t buft);
+ 
+-static ggml_backend_buffer_t ggml_cuda_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size, bool workspace) {
++static ggml_backend_buffer_t ggml_cuda_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size, bool workspace, size_t stage_bytes = 0) {
+     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
+ 
+     ggml_cuda_set_device(buft_ctx->device);
+@@ -1418,7 +1460,18 @@
+         // clear the error
+         (void)cudaGetLastError();
+         if (can_spill && err == cudaErrorMemoryAllocation) {
+-            if (auto * mixed = ggml_cuda_workspace_overflow(buft, size)) { return mixed; }
++            std::unique_ptr<ggml_cuda_weight_stage> stage;
++            if (stage_bytes) {
++                stage.reset(new ggml_cuda_weight_stage(buft_ctx->device, floor, stage_bytes));
++                if (!stage->bytes) { stage.reset(); }
++            }
++            if (auto * mixed = ggml_cuda_workspace_overflow(buft, size)) {
++                if (stage) {
++                    GGML_LOG_INFO("CUDA projector: %.2f MiB weight staging area\n", stage->bytes/1048576.0);
++                    static_cast<ggml_backend_cuda_buffer_context *>(mixed->context)->weight_stage = std::move(stage);
++                }
++                return mixed;
++            }
+         }
+         GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
+         return nullptr;
+@@ -1435,6 +1488,35 @@
+ 
+ static ggml_backend_buffer_t ggml_cuda_alloc_compute_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+     return ggml_backend_buft_is_cuda(buft) ? ggml_cuda_alloc_buffer(buft, size, true) : ggml_backend_buft_alloc_buffer(buft, size);
++}
++
++// The projector graph is known at load time. Prime its ordinary stream pool
++// with the largest activation conversion before allocating the weights.
++// The pool immediately reuses those pages and can still grow for later inputs.
++static ggml_backend_buffer_t ggml_cuda_alloc_transient_weights(ggml_backend_t backend, ggml_backend_buffer_type_t buft,
++                                                               size_t size, size_t scratch, size_t largest) {
++#ifdef GGML_CUDA_KV_HOST_NUMA
++    if (scratch && ggml_backend_is_cuda(backend) && ggml_backend_buft_is_cuda(buft) &&
++            ggml_cuda_info().device_count == 1 && ggml_cuda_kv_granularity(buft)) {
++        auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++        try {
++            ggml_cuda_pool_scope scope;
++            ggml_cuda_pool_alloc<char> prime(ctx->pool(), std::min<size_t>(scratch, 64u << 20));
++        } catch (const ggml_cuda_pool_oom &) {
++            // A hint never rejects a smaller actual workload.
++        }
++        // Preserve the preferred cuBLAS allowance. A smaller workspace
++        // can select different algorithms on small images.
++        const size_t stage = std::min<size_t>(largest, 48u << 20);
++        auto * buffer = ggml_cuda_alloc_buffer(buft, size, true, stage);
++        if (buffer || !stage || !ggml_kv_host_limit()) { return buffer; }
++        // Host RAM may fit only without the optional staging buffer.
++        return ggml_cuda_alloc_buffer(buft, size, true);
++    }
++#else
++    GGML_UNUSED(backend); GGML_UNUSED(scratch); GGML_UNUSED(largest);
++#endif
++    return ggml_cuda_alloc_compute_buffer(buft, size);
+ }
+ 
+ static size_t ggml_cuda_kv_granularity(ggml_backend_buffer_type_t buft) {
+@@ -3378,6 +3460,37 @@
+             ggml_cuda_cpy(ctx, &op, &to);
+         }
+     }
++}
++
++static bool ggml_cuda_stage_projector(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const auto * w = dst->src[0];
++    if (!w->buffer || !ggml_backend_buffer_is_cuda(w->buffer) ||
++            ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) { return false; }
++    auto * storage = static_cast<ggml_backend_cuda_buffer_context *>(w->buffer->context);
++    if (!storage || !storage->weight_stage || storage->device != ctx.device ||
++            !ggml_is_matrix(w) || !ggml_is_contiguous(w) || w->view_src) { return false; }
++    const auto & vmm = *storage->workspace_vmm;
++    auto & stage = *storage->weight_stage;
++    const size_t bytes = ggml_nbytes(w);
++    const size_t offset = reinterpret_cast<uintptr_t>(w->data) - vmm.address;
++    if (!vmm.host_bytes || bytes > stage.bytes || offset > vmm.capacity || bytes > vmm.capacity - offset) { return false; }
++    // Workspace mappings are immutable for the lifetime of this buffer.
++    for (const auto & m : vmm.mappings) {
++        if (!m.host || m.offset + m.size <= offset || m.offset >= offset + bytes) { continue; }
++        const auto stream = ctx.stream();
++        cudaStream_t idle = nullptr;
++        if (!stream || (!stage.owner.compare_exchange_strong(idle, stream, std::memory_order_relaxed) && idle != stream)) {
++            return false;
++        }
++        ggml_tensor staged = *w;
++        staged.data = stage.data;
++        ggml_tensor op = *dst;
++        op.src[0] = &staged;
++        CUDA_CHECK(cudaMemcpyAsync(staged.data, w->data, bytes, cudaMemcpyDeviceToDevice, stream));
++        ggml_cuda_mul_mat(ctx, &staged, op.src[1], &op);
++        return true;
++    }
++    return false;
+ }
+ 
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+@@ -3588,7 +3701,9 @@
+                 ggml_cuda_mm_views(ctx, dst, pack);
+             } else if (dst->op == GGML_OP_MUL_MAT_ID) {
+                 ggml_cuda_mul_mat_id(ctx, dst);
+-            } else {
++            } else if (dst->src[1]->ne[1] < 64 ||
++                    (dst->src[0]->type != GGML_TYPE_BF16 && dst->src[0]->type != GGML_TYPE_F16) ||
++                    !ggml_cuda_stage_projector(ctx, dst)) {
+                 ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
+             }
+         } break;
+@@ -6934,13 +7049,30 @@
+         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+     }
+ 
+-    const bool success = ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph);
++    bool success = false;
++    bool out_of_memory = false;
++    try {
++        ggml_cuda_pool_scope scope;
++        success = ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph);
++    } catch (const ggml_cuda_pool_oom & e) {
++        GGML_LOG_ERROR("CUDA%d: out of memory growing compute pool by %.2f MiB\n", cuda_ctx->device, e.bytes/1048576.0);
++        cuda_ctx->curr_stream_no = 0;
++        out_of_memory = true;
++    }
+ #ifdef USE_CUDA_GRAPH
+     if (!success && use_cuda_graph && cuda_graph_update_required) {
+         // Dropping a failed device route must not leave the context in
+         // capture mode or block backend destruction. Discard partial chunks.
+         cudaGraph_t cancelled = nullptr;
+-        CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cancelled));
++        const auto status = cudaStreamEndCapture(cuda_ctx->stream(), &cancelled);
++#ifdef GGML_CUDA_KV_HOST_NUMA
++        if (out_of_memory && (status == cudaErrorStreamCaptureUnjoined || status == cudaErrorStreamCaptureInvalidated)) {
++            (void) cudaGetLastError();
++        } else
++#endif
++        {
++            CUDA_CHECK(status);
++        }
+         if (cancelled) { CUDA_CHECK(cudaGraphDestroy(cancelled)); }
+         for (auto exec : graph->instances) { CUDA_CHECK(cudaGraphExecDestroy(exec)); }
+         graph->instances.clear();
+@@ -6951,8 +7083,17 @@
+         }
+     }
+ #endif
++    if (out_of_memory) {
++        // An interrupted fork can have queued copies on an auxiliary stream.
++        // Drain this backend before the scheduler releases or reuses storage.
++        for (auto stream : cuda_ctx->streams[cuda_ctx->device]) {
++            if (stream) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
++        }
++        cuda_ctx->stream_context().reset();
++    }
+     if (timing) { timing->end(timing_slot, cuda_ctx->stream()); }
+ 
++    if (out_of_memory) { return GGML_STATUS_ALLOC_FAILED; }
+     return success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+ }
+ 
+@@ -8705,6 +8846,7 @@
+     }
+ #endif
+     if (strcmp(name, "ggml_backend_alloc_compute_buffer") == 0) { return (void *) ggml_cuda_alloc_compute_buffer; }
++    if (strcmp(name, "ggml_backend_alloc_transient_weights") == 0) { return (void *) ggml_cuda_alloc_transient_weights; }
+     if (strcmp(name, "ggml_cuda_kv_host_committed") == 0) { return (void *) ggml_cuda_kv_host_committed; }
+     if (strcmp(name, "ggml_cuda_kv_try_full_device") == 0) { return (void *) ggml_cuda_kv_try_full_device; }
+     if (strcmp(name, "ggml_cuda_kv_startup_workspace") == 0) { return (void *) ggml_cuda_kv_startup_workspace; }
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1476,7 +1476,9 @@
+ 
+ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
+-    if (use_mmap || lazy.any()) {
++    // Metadata probes need the tensor sizes, never mappings or read-ahead.
++    // Keep use_mmap for placement decisions made while building tensor metadata.
++    if (!no_alloc && (use_mmap || lazy.any())) {
+         mappings.reserve(files.size());
+         mmaps_used.reserve(files.size());
+         for (uint32_t idx = 0; idx < files.size(); idx++) {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2026,8 +2026,7 @@
+         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
+         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
+ 
+-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+-            GGML_ASSERT(!ml.no_alloc);
++        if (!ml.no_alloc && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+             const size_t max_size = ggml_get_max_tensor_size(ctx);
+ 
+             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -400,6 +400,17 @@
+ 
+ llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd)
+ 
++if (TARGET ggml-cuda)
++    # Optional real-model probe. Input paths are supplied by the operator.
++    llama_build(test-mtmd-pressure.cpp LINK mtmd llama)
++    add_dependencies(test-mtmd-pressure ggml-cuda)
++    llama_build(test-cuda-blas-workspace.cpp LINK llama)
++    add_dependencies(test-cuda-blas-workspace ggml-cuda)
++    llama_test(test-cuda-blas-workspace NAME test-cuda-pool-recover ARGS --recover LABEL "backend cuda")
++    set_tests_properties(test-cuda-pool-recover PROPERTIES RUN_SERIAL TRUE SKIP_RETURN_CODE 77
++        ENVIRONMENT "GGML_BACKEND_PATH=$<TARGET_FILE:ggml-cuda>;WILDLLAMA_KV_HOST_MIB=1024")
++endif()
++
+ # GGUF model data fetcher library for tests that need real model metadata
+ # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
+ if (TARGET cpp-httplib)
+diff --git a/tests/test-cuda-blas-workspace.cpp b/tests/test-cuda-blas-workspace.cpp
+--- a/tests/test-cuda-blas-workspace.cpp
++++ b/tests/test-cuda-blas-workspace.cpp
+@@ -2,6 +2,7 @@
+ #include "ggml-cuda.h"
+ 
+ #include <cstdio>
++#include <cstdlib>
+ #include <stdexcept>
+ #include <string>
+ #include <vector>
+@@ -23,7 +24,19 @@
+         const auto stats = reinterpret_cast<decltype(&ggml_backend_cuda_get_memory_stats)>(
+                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_memory_stats"));
+         const std::string mode = argc > 1 ? argv[1] : "";
+-        const size_t budget = mode == "--medium"   ? 8u << 20 :
++        const bool recover = mode == "--recover";
++        if (recover) {
++            auto vmm = reinterpret_cast<bool (*)(ggml_backend_buffer_type_t)>(
++                    ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_host_supported"));
++            if (!vmm || !vmm(ggml_backend_dev_buffer_type(dev))) { return 77; }
++#ifdef _WIN32
++            require(_putenv_s("WILDLLAMA_KV_HOST_MIB", "0") == 0, "cannot set host limit");
++#else
++            require(setenv("WILDLLAMA_KV_HOST_MIB", "0", 1) == 0, "cannot set host limit");
++#endif
++        }
++        const size_t budget = recover ? 16u << 20 :
++                              mode == "--medium"   ? 8u << 20 :
+                               mode == "--pressure" ? 2u << 20 :
+                               mode == "--tight"    ? 800u << 10 :
+                               mode == "--pool"     ? 768u << 10 : 64u << 20;
+@@ -34,10 +47,10 @@
+             require(bool(gpu), "CUDA initialization failed");
+             ggml_context_ptr ctx(ggml_init({2u << 20, nullptr, true}));
+             constexpr int width = 256;
+-            auto * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, width);
++            auto * a = ggml_new_tensor_2d(ctx.get(), recover ? GGML_TYPE_BF16 : GGML_TYPE_F32, width, width);
+             auto * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, width);
+             auto * c = ggml_mul_mat(ctx.get(), a, b);
+-            ggml_mul_mat_set_prec(c, GGML_PREC_F32);
++            if (!recover) { ggml_mul_mat_set_prec(c, GGML_PREC_F32); }
+             auto * graph = ggml_new_graph(ctx.get());
+             ggml_build_forward_expand(graph, c);
+             ggml_backend_buffer_ptr data(ggml_backend_alloc_ctx_tensors(ctx.get(), gpu.get()));
+@@ -47,8 +60,24 @@
+                 lhs[i] = float(i % 11 - 5);
+                 rhs[i] = i % (width + 1) == 0 ? 1.f : 0.f;
+             }
+-            ggml_backend_tensor_set(a, lhs.data(), 0, ggml_nbytes(a));
++            if (recover) {
++                std::vector<ggml_bf16_t> bf16(lhs.size());
++                ggml_fp32_to_bf16_row(lhs.data(), bf16.data(), int64_t(lhs.size()));
++                ggml_backend_tensor_set(a, bf16.data(), 0, ggml_nbytes(a));
++            } else {
++                ggml_backend_tensor_set(a, lhs.data(), 0, ggml_nbytes(a));
++            }
+             ggml_backend_tensor_set(b, rhs.data(), 0, ggml_nbytes(b));
++            if (recover) {
++                // Force a device pool failure, release only the artificial
++                // pressure and reuse this exact backend and graph three times.
++                require(stats(dev, &usage) && usage.managed_used_bytes < budget, "initial quota exceeded");
++                ggml_backend_buffer_ptr pressure(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev),
++                        budget - usage.managed_used_bytes));
++                require(bool(pressure), "pressure fixture failed");
++                require(ggml_backend_graph_compute(gpu.get(), graph) == GGML_STATUS_ALLOC_FAILED,
++                        "expected recoverable pool exhaustion");
++            }
+             for (int step = 0; step < 3; ++step) {
+                 require(ggml_backend_graph_compute(gpu.get(), graph) == GGML_STATUS_SUCCESS, "GEMM failed");
+                 ggml_backend_tensor_get(c, got.data(), 0, ggml_nbytes(c));
+@@ -61,7 +90,9 @@
+                 const size_t tensors = ggml_backend_buffer_get_size(data.get());
+                 require(usage.managed_used_bytes >= tensors, "tensor charge lost");
+                 const size_t workspace = usage.managed_used_bytes - tensors;
+-                if (mode == "--medium") {
++                if (recover) {
++                    require(usage.denied_allocations > 0, "pool failure not exercised");
++                } else if (mode == "--medium") {
+                     require(workspace == (4u << 20), "expected medium workspace");
+                 } else if (mode == "--pressure" || mode == "--tight" || mode == "--pool") {
+                     require(usage.denied_allocations > 0, "workspace fallback not exercised");
+diff --git a/tests/test-mtmd-pressure.cpp b/tests/test-mtmd-pressure.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test-mtmd-pressure.cpp
+@@ -0,0 +1,159 @@
++// Optional integration test with a matching Qwen GGUF and vision projector.
++// Only read text metadata. Constrain the backend allocator, not the desktop.
++#include "ggml-backend.h"
++#include "ggml-cuda.h"
++#include "llama-cpp.h"
++#include "mtmd.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <vector>
++
++static void check(bool ok, const char * message) {
++    if (!ok) { throw std::runtime_error(message); }
++}
++
++static void set_option(const char * name, const char * value) {
++#ifdef _WIN32
++    check(_putenv_s(name, value) == 0, "putenv failed");
++#else
++    check(setenv(name, value, 1) == 0, "setenv failed");
++#endif
++}
++
++int main(int argc, char ** argv) {
++    if (argc < 4 || argc > 5) {
++        std::fprintf(stderr, "usage: %s cuda-backend text.gguf mmproj.gguf [side]\n", argv[0]);
++        return 2;
++    }
++    try {
++        set_option("WILDLLAMA_MMPROJ_ON_DEMAND", "1");
++        set_option("WILDLLAMA_KV_HOST_MIB", "2048");
++        auto * reg = ggml_backend_load(argv[1]);
++        check(reg != nullptr, "cannot load CUDA");
++        ggml_backend_load_all();
++        auto * dev = ggml_backend_reg_dev_get(reg, 0);
++        auto limit = reinterpret_cast<decltype(&ggml_backend_cuda_set_memory_limit)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_memory_limit"));
++        auto usage = reinterpret_cast<decltype(&ggml_backend_cuda_get_memory_stats)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_memory_stats"));
++        auto supported = reinterpret_cast<bool (*)(ggml_backend_buffer_type_t)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_cuda_kv_host_supported"));
++        check(dev && limit && usage, "missing CUDA memory limits");
++        if (!supported || !supported(ggml_backend_dev_buffer_type(dev))) { return 77; }
++        llama_backend_init();
++
++        auto mp = llama_model_default_params();
++        mp.n_gpu_layers = 0;
++        mp.no_alloc = true;
++        const auto start = std::chrono::steady_clock::now();
++        llama_model_ptr model(llama_model_load_from_file(argv[2], mp));
++        check(bool(model), "metadata failed");
++        std::printf("metadata %.3f s\n", std::chrono::duration<double>(
++                std::chrono::steady_clock::now() - start).count());
++        std::fflush(stdout);
++        const int width = llama_model_n_embd_inp(model.get());
++        check(width > 0, "invalid vision projection width");
++
++        auto cp = mtmd_context_params_default();
++        cp.use_gpu = true;
++        cp.n_threads = 4;
++        cp.warmup = true;
++        // Projector sizing must succeed even before VRAM is available.
++        set_option("WILDLLAMA_KV_HOST_MIB", "0");
++        check(limit(dev, 2048u << 20, true), "cannot observe measurement");
++        const auto baseline = mtmd_get_memory_usage(argv[3], cp);
++        ggml_backend_cuda_memory_stats measured{};
++        check(usage(dev, &measured) && !measured.managed_used_bytes, "measurement leaked");
++        check(limit(dev, 0, false), "measurement quota release failed");
++        check(baseline.backend_mem_usage.count(dev) && baseline.backend_mem_usage.at(dev) > 0,
++                "projector measurement missing");
++        std::printf("estimate=%zu, peak=%zu\n", baseline.backend_mem_usage.at(dev), measured.managed_peak_bytes);
++        std::fflush(stdout);
++        check(limit(dev, 64u << 20, true), "cannot constrain measurement");
++        const auto small = mtmd_get_memory_usage(argv[3], cp);
++        auto cold = cp;
++        cold.warmup = false;
++        check(mtmd_get_memory_usage(argv[3], cold).backend_mem_usage == baseline.backend_mem_usage,
++                "cold start omitted compute buffers");
++        cold.use_gpu = false;
++        auto cpu = mtmd_get_memory_usage(argv[3], cold);
++        check(cpu.backend_mem_usage.size() == 1 && !cpu.backend_mem_usage.count(dev) &&
++                cpu.backend_mem_usage.begin()->second > 0, "CPU measurement failed");
++        check(usage(dev, &measured) && !measured.managed_peak_bytes, "measurement allocated GPU buffers");
++        check(limit(dev, 0, false), "measurement limit release failed");
++        check(!measured.managed_peak_bytes && baseline.backend_mem_usage == small.backend_mem_usage,
++                "projection measurement depended on available VRAM");
++        mtmd::context_ptr ctx(mtmd_init_from_file(argv[3], model.get(), cp));
++        check(bool(ctx), "projector metadata failed");
++        const int side = argc == 5 ? std::atoi(argv[4]) : 256;
++        check(side >= 64 && side <= 1024, "unsupported resolution");
++        std::vector<unsigned char> rgb(side * side * 3);
++        for (size_t i = 0; i < rgb.size(); ++i) { rgb[i] = (37*i + i/113) & 255; }
++        mtmd::bitmap_ptr image(mtmd_bitmap_init(side, side, rgb.data()));
++        const mtmd_bitmap * pictures[] = {image.get()};
++        const char * marker = mtmd_default_marker();
++        mtmd_input_text text{marker, std::strlen(marker), true, true};
++        mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
++        check(mtmd_tokenize(ctx.get(), chunks.get(), &text, pictures, 1) == 0, "tokenization failed");
++        const mtmd_input_chunk * chunk = nullptr;
++        for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
++            auto * part = mtmd_input_chunks_get(chunks.get(), i);
++            if (mtmd_input_chunk_get_type(part) == MTMD_INPUT_CHUNK_TYPE_IMAGE) { chunk = part; break; }
++        }
++        check(chunk != nullptr, "no visual input");
++        const size_t count = mtmd_input_chunk_get_n_tokens(chunk) * size_t(width);
++        check(count && count < (64u << 20), "unexpected embedding size");
++        std::vector<float> expected;
++        auto run = [&](size_t quota, const char * host, bool success) {
++            set_option("WILDLLAMA_KV_HOST_MIB", host);
++            check(limit(dev, quota, true), "quota setup failed");
++            mtmd::batch_ptr batch(mtmd_batch_init(ctx.get()));
++            check(mtmd_batch_add_chunk(batch.get(), chunk) == 0, "cannot batch image");
++            const auto before = std::chrono::steady_clock::now();
++            const int status = mtmd_batch_encode(batch.get());
++            const double elapsed = std::chrono::duration<double>(
++                    std::chrono::steady_clock::now() - before).count();
++            check((status == 0) == success, "unexpected projector result under quota");
++            ggml_backend_cuda_memory_stats stats{};
++            check(usage(dev, &stats) && stats.managed_used_bytes <= quota, "device quota exceeded");
++            if (success) {
++                const float * data = mtmd_batch_get_output_embd(batch.get(), chunk);
++                check(data && std::all_of(data, data + count, [](float x) { return std::isfinite(x); }),
++                        "invalid embedding");
++                if (expected.empty()) { expected.assign(data, data + count); }
++                else { check(!std::memcmp(expected.data(), data, count * sizeof(float)), "projection differs"); }
++            }
++            mtmd_unload_projector(ctx.get());
++            check(usage(dev, &stats) && !stats.managed_used_bytes, "unload retained GPU storage");
++            check(limit(dev, quota, false), "cannot release quota");
++            std::printf("PASS projector: GPU quota %zu MiB, host quota %s MiB, success=%d, values=%zu, seconds=%.3f\n",
++                        quota >> 20, host, success, count, elapsed);
++            std::fflush(stdout);
++        };
++        run(2048u << 20, "0", true);
++        run(256u << 20, "0", false);
++        run(256u << 20, "32", false);
++        // Optional exact budgets for the 860.98 MiB Qwen4 BF16 projector
++        // on a 2 MiB VMM device. The first one runs out of pool space during
++        // compute. The same context must then accept the next request.
++        if (side == 1024 && std::getenv("WILDLLAMA_TEST_QWEN4_PROJECTOR_BUDGETS")) {
++            run(1016u << 20, "0", false);
++            run(1024u << 20, "0", true);
++        }
++        run(1024u << 20, "2048", true);
++        run(640u << 20, "2048", true);
++        run(256u << 20, "2048", true);
++        run(64u << 20, "2048", true);
++        run(2048u << 20, "0", true);
++        return 0;
++    } catch (const std::exception & e) {
++        std::fprintf(stderr, "test-mtmd-pressure: %s\n", e.what());
++        return 1;
++    }
++}
+diff --git a/tools/mtmd/clip.cpp b/tools/mtmd/clip.cpp
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -171,6 +171,9 @@
+ 
+     // for measuring memory usage
+     bool metadata_only = false;
++    bool transient_weights = false;
++    size_t conversion_bytes = 0;
++    size_t stage_bytes = 0;
+     bool no_alloc = false;
+     bool gpu_exclusive = false;
+     std::map<ggml_backend_dev_t, size_t> mem_usage;
+@@ -183,6 +186,7 @@
+             throw std::runtime_error("gpu-exclusive: a multimodal projector requires CUDA");
+         }
+         metadata_only = ctx_params.metadata_only;
++        transient_weights = ctx_params.transient_weights;
+         if (metadata_only) {
+             flash_attn_type = ctx_params.flash_attn_type;
+             model.hparams.custom_image_min_tokens = ctx_params.image_min_tokens;
+@@ -1230,6 +1234,50 @@
+ //
+ // clip_model_loader
+ //
++
++// The on-demand projector is short-lived. The CUDA compute allocator first
++// tries a regular device buffer, then maps only the deficit from the shared
++// host budget on supported hardware. The weights remain CUDA tensors. Leave
++// permanent projectors, explicit placement and other backends unchanged.
++static ggml_backend_reg_t clip_cuda_registry(ggml_backend_buffer_type_t buft) {
++    auto * dev = ggml_backend_buft_get_device(buft);
++    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++    return reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 ? reg : nullptr;
++}
++
++static ggml_backend_buffer_ptr clip_weight_buffer(clip_ctx & ctx, ggml_backend_buffer_type_t buft) {
++    auto * tensors = ctx.ctx_data.get();
++    auto regular = [&]() {
++        return ggml_backend_buffer_ptr(ggml_backend_alloc_ctx_tensors_from_buft(tensors, buft));
++    };
++    if (!ctx.transient_weights || ggml_backend_buft_is_host(buft)) { return regular(); }
++    auto * reg = clip_cuda_registry(buft);
++    if (!reg) { return regular(); }
++    using alloc_fn = ggml_backend_buffer_t (*)(ggml_backend_t, ggml_backend_buffer_type_t, size_t, size_t, size_t);
++    auto alloc = reinterpret_cast<alloc_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_alloc_transient_weights"));
++    if (!alloc) { return regular(); }
++
++    // The loader duplicates plain weight tensors. Fall back to the generic
++    // GGML planner if future encoders introduce views or split buffers.
++    for (auto * t = ggml_get_first_tensor(tensors); t; t = ggml_get_next_tensor(tensors, t)) {
++        if (t->view_src || t->data || t->buffer) { return regular(); }
++    }
++    const auto size = ggml_backend_alloc_ctx_tensors_from_buft_size(tensors, buft);
++    if (!size || size > ggml_backend_buft_get_max_size(buft)) { return regular(); }
++    ggml_backend_buffer_ptr buffer(alloc(ctx.backend, buft, size, ctx.conversion_bytes, ctx.stage_bytes));
++    if (!buffer) { return nullptr; }
++    auto allocator = ggml_tallocr_new(buffer.get());
++    if (allocator.offset || ggml_backend_buffer_get_size(buffer.get()) < size ||
++            ggml_backend_buffer_get_type(buffer.get()) != buft) {
++        throw std::runtime_error("invalid CUDA projector buffer");
++    }
++    for (auto * t = ggml_get_first_tensor(tensors); t; t = ggml_get_next_tensor(tensors, t)) {
++        if (ggml_tallocr_alloc(&allocator, t) != GGML_STATUS_SUCCESS) {
++            throw std::runtime_error("cannot assign CUDA projector tensor");
++        }
++    }
++    return buffer;
++}
+ 
+ struct clip_model_loader {
+     ggml_context_ptr ctx_meta;
+@@ -2344,7 +2392,7 @@
+         }
+     }
+ 
+-    void load_tensors(clip_ctx & ctx_clip) {
++    void load_tensors(clip_ctx & ctx_clip, const clip_image_f32_batch * input = nullptr) {
+         auto & model = ctx_clip.model;
+         auto & hparams = model.hparams;
+         std::map<std::string, size_t> tensor_offset;
+@@ -3926,7 +3974,37 @@
+ 
+             // alloc memory and offload data
+             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+-            ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
++            // The actual image is known before loading a lazy Qwen projector.
++            // Keep the repeatedly accessed graph in VRAM ahead of the read-only
++            // weights. Later shapes may still grow through the normal scheduler.
++            const bool graph_first = input && input->entries.size() == 1 && !ctx_clip.no_alloc &&
++                    ctx_clip.transient_weights && ctx_clip.backend != ctx_clip.backend_cpu &&
++                    ctx_clip.proj_type() == PROJECTOR_TYPE_QWEN3VL && clip_cuda_registry(buft);
++            if (ctx_clip.no_alloc || graph_first) {
++                // Fit runs before the real allocation. Mark weights with their
++                // intended backend, as the text model does, without allocating
++                // them or consuming the shared spill quota just to measure them.
++                auto * tensors = ctx_clip.ctx_data.get();
++                const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(tensors, buft);
++                ctx_clip.buf.reset(ggml_backend_buft_alloc_buffer(buft, 0));
++                if (!ctx_clip.buf || (!bytes && !tensors_to_load.empty())) {
++                    throw std::runtime_error("cannot size multimodal projector weights");
++                }
++                for (auto * t = ggml_get_first_tensor(tensors); t; t = ggml_get_next_tensor(tensors, t)) {
++                    t->buffer = ctx_clip.buf.get();
++                }
++                ctx_clip.mem_usage[ggml_backend_get_device(ctx_clip.backend)] = bytes;
++                if (graph_first) {
++                    ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                    init_ctx(ctx_clip);
++                    warmup(ctx_clip, *input);
++                    for (auto * t = ggml_get_first_tensor(tensors); t; t = ggml_get_next_tensor(tensors, t)) {
++                        t->buffer = nullptr;
++                    }
++                    ctx_clip.buf.reset();
++                }
++            }
++            if (!ctx_clip.no_alloc) { ctx_clip.buf = clip_weight_buffer(ctx_clip, buft); }
+             if (!ctx_clip.buf) {
+                 throw std::runtime_error("insufficient memory for multimodal projector weights");
+             }
+@@ -4094,7 +4172,16 @@
+     // only initialize backend buffers, but do not allocate them yet
+     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
+         ggml_cgraph * gf = clip_get_graph_builder(&ctx_clip, batch)->build();
+-        if (!ggml_backend_sched_reserve(ctx_clip.sched.get(), gf)) {
++        std::vector<size_t> measured;
++        if (ctx_clip.no_alloc) {
++            measured.resize(ctx_clip.backend_ptrs.size());
++            ggml_backend_sched_reserve_size(ctx_clip.sched.get(), gf, measured.data());
++            const char * reason = ggml_backend_sched_get_error(ctx_clip.sched.get());
++            if (reason && *reason) {
++                throw std::runtime_error(std::string("cannot measure multimodal graph: ") + reason);
++            }
++            ggml_backend_sched_reset(ctx_clip.sched.get());
++        } else if (!ggml_backend_sched_reserve(ctx_clip.sched.get(), gf)) {
+             const char * reason = ggml_backend_sched_get_error(ctx_clip.sched.get());
+             throw std::runtime_error(std::string("cannot reserve multimodal graph: ") +
+                     (reason && reason[0] ? reason : "insufficient CUDA memory"));
+@@ -4104,7 +4191,8 @@
+         for (size_t i = 0; i < ctx_clip.backend_ptrs.size(); ++i) {
+             ggml_backend_t backend = ctx_clip.backend_ptrs[i];
+             ggml_backend_buffer_type_t buft = ctx_clip.backend_buft[i];
+-            size_t size = ggml_backend_sched_get_buffer_size(ctx_clip.sched.get(), backend);
++            const size_t size = ctx_clip.no_alloc ? measured[i] :
++                    ggml_backend_sched_get_buffer_size(ctx_clip.sched.get(), backend);
+             if (size > 1) {
+                 LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+                         ggml_backend_buft_name(buft),
+@@ -4125,6 +4213,8 @@
+         };
+ 
+         // check op support
++        ctx_clip.conversion_bytes = 0;
++        ctx_clip.stage_bytes = 0;
+         for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+             ggml_tensor * node = ggml_graph_node(gf, i);
+             res.ops.push_back({node, true});
+@@ -4133,6 +4223,14 @@
+                 if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+                     res.fattn    = false;
+                     res.fattn_op = node;
++                }
++            } else if (ctx_clip.transient_weights && ctx_clip.proj_type() == PROJECTOR_TYPE_QWEN3VL &&
++                    node->op == GGML_OP_MUL_MAT && node->src[1]->type == GGML_TYPE_F32 &&
++                    (node->src[0]->type == GGML_TYPE_BF16 || node->src[0]->type == GGML_TYPE_F16)) {
++                ctx_clip.conversion_bytes = std::max(ctx_clip.conversion_bytes, size_t(ggml_nelements(node->src[1])) * 2);
++                if (ggml_is_matrix(node->src[0]) && ggml_is_contiguous(node->src[0]) &&
++                        node->src[1]->ne[1] >= 64 && ggml_nbytes(node->src[0]) <= (48u << 20)) {
++                    ctx_clip.stage_bytes = std::max(ctx_clip.stage_bytes, ggml_nbytes(node->src[0]));
+                 }
+             }
+         }
+@@ -4305,10 +4403,12 @@
+         if (loader.has_vision) {
+             ctx_vision = new clip_ctx(ctx_params);
+             loader.load_hparams(ctx_vision->model, CLIP_MODALITY_VISION);
+-            loader.load_tensors(*ctx_vision);
+-            loader.init_ctx(*ctx_vision);
+-            if (ctx_params.warmup && !ctx_params.metadata_only) {
+-                loader.warmup(*ctx_vision);
++            loader.load_tensors(*ctx_vision, ctx_params.first_batch);
++            if (!ctx_vision->is_allocated) {
++                loader.init_ctx(*ctx_vision);
++                if (ctx_params.warmup && !ctx_params.metadata_only) {
++                    loader.warmup(*ctx_vision);
++                }
+             }
+ 
+             // TODO: we don't support audio for Gemma 3N, but GGUF contains audio tensors
+diff --git a/tools/mtmd/clip.h b/tools/mtmd/clip.h
+--- a/tools/mtmd/clip.h
++++ b/tools/mtmd/clip.h
+@@ -62,6 +62,8 @@
+     void * progress_callback_user_data;
+     bool gpu_exclusive;
+     bool metadata_only = false; // preprocessing without encoder weights or device buffers
++    bool transient_weights = false; // temporary encoder for on-demand image input
++    const clip_image_f32_batch * first_batch = nullptr; // borrowed only during clip_init
+ };
+ 
+ struct clip_init_result {
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -580,7 +580,8 @@
+                    const llama_model * text_model,
+                    const mtmd_context_params & ctx_params,
+                    bool no_alloc = false,
+-                   bool allow_on_demand = true) :
++                   bool allow_on_demand = true,
++                   const clip_image_f32_batch * first_batch = nullptr) :
+         print_timings   (ctx_params.print_timings),
+         n_threads       (ctx_params.n_threads),
+         media_marker    (ctx_params.media_marker),
+@@ -650,6 +651,8 @@
+             /* progress_callback_user_data */ ctx_params.progress_callback_user_data,
+             /* gpu_exclusive */ ctx_params.gpu_exclusive,
+             /* metadata_only */ on_demand,
++            /* transient_weights */ !allow_on_demand && !no_alloc && !ctx_params.gpu_exclusive && !ctx_params.device,
++            /* first_batch */ first_batch,
+         };
+ 
+         auto res = clip_init(mmproj_fname, ctx_clip_params);
+@@ -701,13 +704,13 @@
+         }
+     }
+ 
+-    std::shared_ptr<mtmd_context> acquire_encoder() {
+-        return encoder.acquire([this] {
++    std::shared_ptr<mtmd_context> acquire_encoder(const clip_image_f32_batch & input) {
++        return encoder.acquire([this, &input] {
+             fprintf(stderr, "wildllama_mmproj state=loading progress=0\n");
+             fflush(stderr);
+             try {
+                 auto result = std::make_shared<mtmd_context>(projector_path.c_str(), text_model,
+-                                                            encoder_params, false, false);
++                                                            encoder_params, false, false, &input);
+                 fprintf(stderr, "wildllama_mmproj state=loaded\n");
+                 fflush(stderr);
+                 return result;
+@@ -2006,7 +2009,7 @@
+ 
+ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
+     if (ctx->on_demand) {
+-        auto encoder = ctx->acquire_encoder();
++        auto encoder = ctx->acquire_encoder(image_tokens->batch_f32);
+         return mtmd_encode_impl(encoder.get(), image_tokens, out_embd);
+     }
+     clip_ctx * ctx_clip = ctx->ctx_v;
+@@ -3094,6 +3097,9 @@
+     auto saved_log_user_data = g_logger_state.log_callback_user_data;
+ 
+     ctx_params.progress_callback = nullptr;
++    // The inference graph is required even with startup warmup disabled.
++    // no_alloc only measures it, without running the graph or allocating weights.
++    ctx_params.warmup = true;
+ 
+     try {
+         mtmd_log_set(stub_log_callback, nullptr); // suppress logging
