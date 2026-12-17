@@ -224,6 +224,7 @@ func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggin
 	if err := manifest.PinDownload(name, digests); err != nil {
 		return err
 	}
+	var temporaryInputs []string
 	for index, file := range files {
 		report := func(progress api.ProgressResponse) {
 			progress.OverallTotal = total
@@ -264,6 +265,9 @@ func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggin
 				return verifyErr
 			}
 		}
+		if tokenizer != nil && !cached {
+			temporaryInputs = append(temporaryInputs, digest)
+		}
 		local[file.Filename] = digest
 		completed += file.Size
 	}
@@ -283,7 +287,6 @@ func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggin
 		local = map[string]string{"bitcos-v1.gguf": digest}
 		config.FileType = "BITCOS-V1"
 		config.ModelType = "35B-A3B"
-		oldDigests = append(oldDigests, digests...)
 	}
 	finishedDownload(api.ProgressResponse{Status: "importing downloaded Hugging Face model"})
 	layers, err := convertModelFromFiles(ctx, local, finishedDownload)
@@ -301,8 +304,16 @@ func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggin
 	if err := manifest.ReleaseDownloadPin(name); err != nil {
 		slog.Warn("could not release completed Hugging Face download", "model", name.String(), "error", err)
 	}
-	if !envconfig.NoPrune() && len(oldDigests) > 0 {
-		removed, err := manifest.RemoveUnreferencedBlobs(oldDigests...)
+	// With NOPRUNE only clean up newly downloaded, transient conversion
+	// inputs. Preserve pre-existing cached blobs and prior model layers.
+	candidates := oldDigests
+	if envconfig.NoPrune() {
+		candidates = temporaryInputs
+	} else if tokenizer != nil {
+		candidates = append(candidates, digests...)
+	}
+	if len(candidates) > 0 {
+		removed, err := manifest.RemoveUnreferencedBlobs(candidates...)
 		removeGGUFMetadata(removed...)
 		if err != nil {
 			return err

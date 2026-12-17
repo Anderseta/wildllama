@@ -16,8 +16,9 @@ run independently and needs no external draft.
 Allow 52 GiB on the model drive for the 85 input files and the streamed
 26.4 GiB output. Transfers use the ordinary resumable blob store. The server
 checks each input against the pinned size and hash and executes no remote
-code. Successful imports release the input pins and prune unreferenced
-sources when pruning is enabled. A repeat pull verifies the installed GGUF.
+code. After publication the importer removes newly downloaded temporary
+inputs only if unreferenced. With NOPRUNE, pre-existing cached inputs
+remain untouched. A repeat pull verifies the installed GGUF.
 
 The output uses WildLlama-specific GGUF types 44 and 45. Use the matching
 text backend. Ternary experts retain their bitmap signs, per-group FP16
