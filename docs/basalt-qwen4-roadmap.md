@@ -119,6 +119,35 @@ The two victim-buffer options share one limit of 256 MiB. They require room insi
 
 For a small numerical check, build `tests/test-resident-flow.cpp` in the patched native tree against the same llama and ggml libraries. Use the fixture above and the environment listed in the test. It checks a denied loan, an admitted loan and growth through the initial KV boundary. Run `tests/test-server-mtp-depth.cpp` separately to verify depth ceilings, request isolation and rejection of slower choices.
 
+### Resident prompt transfers on Windows
+
+When WildLlama selects the single-bank Blackwell preset for a fully resident
+Qwen4 MoE, it can also use already locked expert weights as CUDA DMA sources.
+The device router keeps its original slots. Other eligible layers still use
+the shared bank and its existing eviction policy. The runner batches
+independent misses when the CUDA backend supports it. It preserves transfer
+order for dependent writes. Long prompts can copy missed ranges directly
+from a registered projection on the consuming stream, including the MMQ
+lookahead bytes.
+
+The automatic path requires a single device and at most 16 GiB of host expert
+projections. It checks available physical memory and Windows commit before
+registering them. This does not allocate a second copy of the weights or
+raise the model or VRAM budget. The driver may charge additional memory
+for registrations. Unregistered layers keep their staging path.
+
+For comparisons, set these in the server environment before loading the model.
+
+- `WILDLLAMA_MOE_RESIDENT_DMA=0` disables the extra shared-bank registrations.
+- `WILDLLAMA_MOE_DIRECT_PREFILL=0` retains the prompt staging path.
+- An explicit `WILDLLAMA_MOE_PAGED_MIB` keeps control of the mapping budget
+  and disables automatic expansion. Existing GPU routing experiments keep
+  their own placement rules.
+
+With `WILDLLAMA_MOE_STATS=1`, look for `shared DMA sources` during loading
+and `direct prompt DMA` on an eligible prompt. The normal CUDA bank size
+and generation settings should match the staged control.
+
 ### Qwen4 device routing checks
 
 The device planner borrows the current VRAM bank. Each mapped layer has private slots and one metadata row. The shared region keeps enough space for the largest ordinary decode lookup. The CUDA mapping cap counts immutable projections already resident under the model's RAM limit. A failed registration leaves the layer on the shared path. Increasing the cap can still cost host page tables and driver memory.

@@ -1,0 +1,158 @@
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -63,6 +63,9 @@
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
+               ggml_cgraph * graph, ggml_tensor * lookup);
+ 
++    // Only the exact immutable source registered on this backend may skip staging.
++    bool registered_projection(ggml_backend_t backend, const ggml_tensor * w) const;
++
+     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
+     // returns the number of experts copied, 0 if expert e is not in the cache
+     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -930,6 +930,17 @@
+         const bool capture = bounded("WILDLLAMA_MOE_CAPTURE", 0, 1);
+         const int ahead = bounded("WILDLLAMA_MOE_PRECOPY", 0, 3);
+         size_t register_left = size_t(map_mib) << 20;
++        // The device router still owns its usual 512 MiB allowance. Additional
++        // mappings are DMA sources only, never private rows in the VRAM bank.
++        size_t dma_left = 0;
++#ifdef _WIN32
++        constexpr size_t dma_cap = size_t(16384) << 20;
++        if (!std::getenv("WILDLLAMA_MOE_PAGED_MIB") && !capture && !ahead && !lru && !compact &&
++                !predict_route && !llama_expert_trace::enabled() && !llama_moe_wait_trace::enabled() &&
++                bounded("WILDLLAMA_MOE_RESIDENT_DMA", 1, 1)) {
++            dma_left = dma_cap - register_left;
++        }
++#endif
+         const auto * transport = std::getenv("WILDLLAMA_MOE_TRANSPORT");
+         // Select a profiled layer within the normal single-bank budget.
+         // Invalid or unavailable choices fall back to the shared SLRU.
+@@ -1074,6 +1085,26 @@
+                     layers[il].transfer = std::move(item);
+                     if (mode && (!multi || mode < 3)) { break; }
+                 }
++                // Do not repartition the cache or change its replacement policy.
++                // All of these weights are already locked and count against the
++                // resident model budget. Keep the staging path under pressure.
++                if (dma_left && blackwell && mode == 3 && !requested && preferred_layer < 0 && !automatic &&
++                        api && api->version == 1 && d.host_bytes <= (size_t(16384) << 20) &&
++                        model.ram_cache->can_register(d.host_bytes)) {
++                    const size_t before = dma_left;
++                    for (const int il : g.layers) {
++                        if (layers[il].transfer) { continue; }
++                        const auto weights = llama_moe_cache_layer_experts(model.layers[il]);
++                        if (weights.size() != g.ref.size()) { break; }
++                        auto item = map_experts(d, api, weights, dma_left, n_expert);
++                        if (!item) { dma_left = 0; break; }
++                        item->batch = true;
++                        layers[il].transfer = std::move(item);
++                    }
++                    if (dma_left && before != dma_left) {
++                        LLAMA_LOG_INFO("resident_moe: shared DMA sources %.2f MiB\n", (before - dma_left) / 1048576.);
++                    }
++                }
+                 // Alternate ownership of the prompt rows and the decode bank.
+                 // Commit only after all mappings succeeded and before graph
+                 // capture. Never overlap the headers with any projection writes.
+@@ -2394,6 +2425,20 @@
+     return pimpl->copy(backend, src, dst, graph, lookup);
+ }
+ 
++bool llama_moe_cache::registered_projection(ggml_backend_t backend, const ggml_tensor * w) const {
++    const auto & p = *pimpl;
++    const auto it = p.bindings.find(w);
++    if (it == p.bindings.end()) { return false; }
++    const auto & binding = it->second;
++    const auto & layer = p.layers[binding.il];
++    const auto * transfer = layer.transfer.get();
++    if (!transfer || binding.ip < 0 || binding.ip >= transfer->bundle.projections ||
++            p.devices[p.groups[layer.ig].id].backend != backend) { return false; }
++    const auto & projection = transfer->bundle.p[binding.ip];
++    return w->data == projection.host && w->nb[2] == projection.stride &&
++        w->ne[2] == transfer->bundle.experts && ggml_is_contiguous(w) && !w->view_src;
++}
++
+ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+     return pimpl->copy_experts(backend, w, dst, e, last);
+ }
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -71,7 +71,8 @@
+     // independent_upload requires the caller to have fenced all previous
+     // readers of the destination. It may return false on unsupported backends.
+     bool copy_batch(ggml_backend_t backend, const std::vector<llama_model_ram_copy> & copies,
+-                    bool stream_ordered = false, bool independent_upload = false);
++                    bool stream_ordered = false, bool independent_upload = false,
++                    const ggml_tensor * registered_projection = nullptr);
+     // Gather original quantized rows in caller order into the existing upload
+     // ring. Source pages may be processed in quota-bounded groups. Caller holds
+     // acquire(); unsupported backends/layouts return false before any upload.
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -2221,7 +2221,8 @@
+ }
+ 
+ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector<llama_model_ram_copy> & copies,
+-                                      bool stream_ordered, bool independent_upload) {
++                                      bool stream_ordered, bool independent_upload,
++                                      const ggml_tensor * registered_projection) {
+     if (!backend) { throw std::runtime_error("MoE RAM cache: missing upload backend"); }
+     auto & p = *pimpl;
+     ++p.epoch;
+@@ -2252,6 +2253,30 @@
+         for (const auto & item : copies) {
+             copy(backend, item.src, item.dst, item.src_offset, item.dst_offset, item.size);
+         }
++        return true;
++    }
++    // Prompt misses read disjoint ranges of one immutable, CUDA-registered
++    // projection. The model owns its pages until this backend is drained.
++    // Keep cached device hits, lookahead padding and the original stream order.
++    if (registered_projection && stream_ordered && !independent_upload && upload->cuda_ordered &&
++            p.fully_resident && !has_mapped && std::all_of(copies.begin(), copies.end(), [&](const auto & c) {
++                return c.src == registered_projection && device_tensor(c.dst);
++            })) {
++        static const bool reported = [] {
++            const char * stats = std::getenv("WILDLLAMA_MOE_STATS");
++            if (stats && !std::strcmp(stats, "1")) { LLAMA_LOG_INFO("resident_moe: direct prompt DMA\n"); }
++            return true;
++        }();
++        (void) reported;
++        llama_runtime_activity::scope activity("uploading_weights", llama_runtime_activity::layer(registered_projection->name));
++        const int64_t start = p.clock();
++        for (const auto & c : copies) {
++            ggml_backend_tensor_set_async(backend, c.dst, static_cast<const uint8_t *>(c.src->data) + c.src_offset,
++                                          c.dst_offset, c.size);
++            p.uploaded(true, c.size);
++        }
++        p.elapsed(start, p.h2d_us);
++        llama_runtime_activity::ram(p.activity_id, p.resident, p.limit + p.mapped_charge, p.bytes_read, p.h2d_bytes);
+         return true;
+     }
+     if (independent_upload) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4900,7 +4900,14 @@
+                     // The consuming split is submitted on the same backend.
+                     // CUDA orders its reads behind the copies, and the cache
+                     // keeps pinned source slots owned until their events finish.
+-                    if (cache->copy_batch(backend, copies, stream_uploads && resident_cuda)) { return true; }
++                    static const bool direct_prefill = [] {
++                        const char * value = std::getenv("WILDLLAMA_MOE_DIRECT_PREFILL");
++                        return !value || std::strcmp(value, "0") != 0;
++                    }();
++                    const bool ordered = stream_uploads && resident_cuda;
++                    const auto * registered = ordered && direct_prefill && lctx->moe_cache && !copies.empty() &&
++                            lctx->moe_cache->registered_projection(backend, src) ? src : nullptr;
++                    if (cache->copy_batch(backend, copies, ordered, false, registered)) { return true; }
+                 } else {
+                     cache->prefetch(ranges);
+                 }

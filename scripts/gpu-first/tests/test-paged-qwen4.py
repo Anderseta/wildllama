@@ -168,6 +168,11 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
                WILDLLAMA_MOE_DEVICE_LRU=str(lru), WILDLLAMA_MOE_CAPTURE=str(graph),
                WILDLLAMA_MOE_PRECOPY=str(ahead), WILDLLAMA_QSA_OVERLAP=str(ahead),
                WILDLLAMA_MOE_COMPACT_BANK=str(compact), WILDLLAMA_MOE_STATS="0" if name == "quiet" else "1")
+    if name in ("hybrid", "staged"):
+        # Exercise automatic resident DMA with the ordinary single GPU bank.
+        env.pop("WILDLLAMA_MOE_PAGED_MIB")
+        env["WILDLLAMA_MOE_RESIDENT_DMA"] = "1" if name == "hybrid" else "0"
+        env["WILDLLAMA_MOE_DIRECT_PREFILL"] = env["WILDLLAMA_MOE_RESIDENT_DMA"]
     if name == "selected":
         env["WILDLLAMA_MOE_ROUTE_LAYERS"] = "3,1"
     if name == "adaptive":
@@ -267,7 +272,14 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
         mapped = 1
         if not re.search(r"resident_moe: selected layer=[0-3] host_misses=\d+ shadow_misses=\d+", logs):
             raise RuntimeError(f"Automatic route selection did not complete. See {path}")
-    if mapping and name != "adaptive" and not re.search(fr"resident_moe: layers={mapped} .*lru={lru} capture={graph} precopy={ahead}", logs):
+    if name in ("hybrid", "staged"):
+        accelerated = name == "hybrid"
+        for marker in ("resident_moe: shared DMA sources", "resident_moe: direct prompt DMA"):
+            if (marker in logs) != accelerated:
+                raise RuntimeError(f"Unexpected {marker} in {name}. See {path}")
+        if accelerated and not re.search(r"resident_transport: layer=\d+ upload=[12] device_route=0", logs):
+            raise RuntimeError(f"Missing shared-bank uploads. See {path}")
+    elif mapping and name != "adaptive" and not re.search(fr"resident_moe: layers={mapped} .*lru={lru} capture={graph} precopy={ahead}", logs):
         raise RuntimeError(f"Expected {mapped} mapped layers. See {path}")
     repacked = re.findall(r"resident_moe: compact layers=(\d+) shared=(\d+) reclaimed=(\d+) total=(\d+)", logs)
     if compact and mapped == 4 and not ahead:
@@ -336,7 +348,8 @@ def main():
                         raise RuntimeError(f"{name} reused a different route at request {index}")
                 print(f"{name}: exact tokens, {report[name]['compute_mib']} MiB compute buffer")
             return
-        for variant in (("shared", 0, 0, 0, 0), ("pinned", 0, 0, 0, 0), ("selected", 16384, 1, 0, 0),
+        dma = (("staged", 512, 0, 0, 0), ("hybrid", 512, 0, 0, 0)) if os.name == "nt" else ()
+        for variant in (("shared", 0, 0, 0, 0), *dma, ("pinned", 0, 0, 0, 0), ("selected", 16384, 1, 0, 0),
                         ("adaptive", 512, 0, 0, 0), ("partial", 16384, 1, 0, 0, 17, 1),
                         ("lru", 16384, 1, 0, 0), ("quiet", 16384, 1, 0, 0),
                         ("capture", 16384, 1, 1, 0), ("lookahead", 16384, 1, 1, 1, 25, 1),
