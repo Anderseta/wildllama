@@ -71,26 +71,27 @@ type imagePromptItem struct {
 }
 
 type imageJobRequest struct {
-	DesktopLaunchMS  int64                 `json:"wildgoose_launch_ms,omitempty"`
-	Items            []imagePromptItem     `json:"items,omitempty"`
-	RequestID        string                `json:"request_id,omitempty"`
-	SessionID        string                `json:"session_id,omitempty"`
-	ProfileID        string                `json:"profile_id,omitempty"`
-	Prompt           string                `json:"prompt"`
-	NegativePrompt   string                `json:"negative_prompt,omitempty"`
-	Width            int                   `json:"width,omitempty"`
-	Height           int                   `json:"height,omitempty"`
-	Seed             *int64                `json:"seed"`
-	Steps            int                   `json:"steps,omitempty"`
-	CFGScale         *float64              `json:"cfg_scale,omitempty"`
-	Sampler          string                `json:"sampler,omitempty"`
-	ExecutionMode    string                `json:"execution_mode,omitempty"`
-	Inpaint          *imagegen.InpaintMask `json:"inpaint,omitempty"`
-	ReferenceImages  []string              `json:"reference_images,omitempty"`
-	InputAssetID     string                `json:"input_asset_id,omitempty"`
-	Count            int                   `json:"count,omitempty"`
-	DeferTextRestore bool                  `json:"defer_text_restore,omitempty"`
-	ParentAssetID    string                `json:"parent_asset_id,omitempty"`
+	DesktopLaunchMS  int64                     `json:"wildgoose_launch_ms,omitempty"`
+	Items            []imagePromptItem         `json:"items,omitempty"`
+	RequestID        string                    `json:"request_id,omitempty"`
+	SessionID        string                    `json:"session_id,omitempty"`
+	ProfileID        string                    `json:"profile_id,omitempty"`
+	Prompt           string                    `json:"prompt"`
+	NegativePrompt   string                    `json:"negative_prompt,omitempty"`
+	Width            int                       `json:"width,omitempty"`
+	Height           int                       `json:"height,omitempty"`
+	Seed             *int64                    `json:"seed"`
+	Steps            int                       `json:"steps,omitempty"`
+	CFGScale         *float64                  `json:"cfg_scale,omitempty"`
+	Sampler          string                    `json:"sampler,omitempty"`
+	ExecutionMode    string                    `json:"execution_mode,omitempty"`
+	Inpaint          *imagegen.InpaintMask     `json:"inpaint,omitempty"`
+	ReferenceImages  []string                  `json:"reference_images,omitempty"`
+	ReferenceFocus   []imagegen.ReferenceFocus `json:"reference_focus,omitempty"`
+	InputAssetID     string                    `json:"input_asset_id,omitempty"`
+	Count            int                       `json:"count,omitempty"`
+	DeferTextRestore bool                      `json:"defer_text_restore,omitempty"`
+	ParentAssetID    string                    `json:"parent_asset_id,omitempty"`
 }
 
 type imageProgress struct {

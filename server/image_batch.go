@@ -14,14 +14,15 @@ import (
 
 type imageGenerationSummary struct {
 	items              []imagegen.SeriesPrompt
-	UserPrompt         string       `json:"user_prompt"`
-	UserNegativePrompt string       `json:"user_negative_prompt"`
-	Prompt             string       `json:"prompt"`
-	NegativePrompt     string       `json:"negative_prompt"`
-	ProfileID          string       `json:"profile_id"`
-	Profile            imageProfile `json:"profile"`
-	ReferenceAssetIDs  []string     `json:"reference_asset_ids"`
-	Count              int          `json:"count"`
+	UserPrompt         string                    `json:"user_prompt"`
+	UserNegativePrompt string                    `json:"user_negative_prompt"`
+	Prompt             string                    `json:"prompt"`
+	NegativePrompt     string                    `json:"negative_prompt"`
+	ProfileID          string                    `json:"profile_id"`
+	Profile            imageProfile              `json:"profile"`
+	ReferenceAssetIDs  []string                  `json:"reference_asset_ids"`
+	ReferenceFocus     []imagegen.ReferenceFocus `json:"reference_focus,omitempty"`
+	Count              int                       `json:"count"`
 }
 
 func imageBatchCount(request imageJobRequest) (int, error) {
@@ -126,6 +127,9 @@ func imageGenerationFor(request imageJobRequest, profile imageProfile) (*imageGe
 	if len(refs) > 4 {
 		return nil, errors.New("at most four reference images are supported per job")
 	}
+	if err := imagegen.ValidateReferenceFocus(profile.ModelID, len(refs), request.ReferenceFocus, request.Inpaint != nil); err != nil {
+		return nil, err
+	}
 	if request.Inpaint != nil {
 		if err := request.Inpaint.Validate(); err != nil {
 			return nil, err
@@ -160,8 +164,18 @@ func imageGenerationFor(request imageJobRequest, profile imageProfile) (*imageGe
 		// Match the author's empty negative conditioning for the Omni preset.
 		negativePrompt = " "
 	}
+	prompt := strings.TrimSpace(strings.TrimSpace(profile.PromptPrefix) + "\n" + request.Prompt)
+	if profile.ModelID == imagegen.OmniFP8RecipeID && len(refs) > 1 {
+		prompt, err = imagegen.OmniPrompt(prompt, len(refs))
+		if err != nil {
+			return nil, err
+		}
+		if err = imagegen.ValidateImagePrompts(prompt, negativePrompt); err != nil {
+			return nil, err
+		}
+	}
 	return &imageGenerationSummary{UserPrompt: request.Prompt, UserNegativePrompt: request.NegativePrompt,
-		Prompt: strings.TrimSpace(strings.TrimSpace(profile.PromptPrefix) + "\n" + request.Prompt), NegativePrompt: negativePrompt,
+		Prompt: prompt, NegativePrompt: negativePrompt, ReferenceFocus: request.ReferenceFocus,
 		ProfileID: profile.ID, Profile: profile, ReferenceAssetIDs: refs, Count: count}, nil
 }
 

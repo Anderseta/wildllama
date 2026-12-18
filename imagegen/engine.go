@@ -71,6 +71,7 @@ func (e *Engine) Status() RunnerStatus {
 func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 	e.mu.Lock()
 	status := RunnerStatus{RunnerPath: e.config.RunnerPath, Revision: "unknown", Running: e.done != nil, PID: e.pid, LoRASamplingPresets: true}
+	status.ReferenceFocusSupported = true
 	closed := e.closed
 	e.mu.Unlock()
 	if closed {
@@ -422,9 +423,16 @@ func validateImageInputs(p Profile, r Request) error {
 			return errors.New("the MOSS edit adapter must carry moss-edit-lora metadata")
 		}
 	}
-	for _, path := range r.ReferenceImages {
-		if _, err := referenceImageConfig(path); err != nil {
+	if err := ValidateReferenceFocus(p.ModelID, len(r.ReferenceImages), r.ReferenceFocus, r.Inpaint != nil); err != nil {
+		return err
+	}
+	for i, path := range r.ReferenceImages {
+		cfg, err := referenceImageConfig(path)
+		if err != nil {
 			return err
+		}
+		if len(r.ReferenceFocus) > 0 && !r.ReferenceFocus[i].valid(cfg.Width, cfg.Height) {
+			return fmt.Errorf("Área de foco fora dos limites da imagem %d.", i+1)
 		}
 	}
 	return nil
@@ -681,6 +689,10 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		return Result{}, err
 	}
 	defer os.RemoveAll(jobDir)
+	r.ReferenceImages, err = focusedReferences(ctx, jobDir, r.ReferenceImages, r.ReferenceFocus)
+	if err != nil {
+		return Result{}, err
+	}
 	finalPath := output
 	// A second engine or exporter may claim the destination during inference.
 	// Keep all native writes and retry cleanup private until validation succeeds.

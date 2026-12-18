@@ -113,14 +113,15 @@ type Request struct {
 	VideoCheckpoint *VideoCheckpoint `json:"-"`
 	VideoProjection *VideoProjection `json:"-"`
 	crop            image.Rectangle
-	Inpaint         *InpaintMask `json:"inpaint,omitempty"`
-	Prompt          string       `json:"prompt"`
-	NegativePrompt  string       `json:"negative_prompt,omitempty"`
-	Width           int          `json:"width,omitempty"`
-	Height          int          `json:"height,omitempty"`
-	Seed            int64        `json:"seed"`
-	ReferenceImages []string     `json:"reference_images,omitempty"`
-	OutputPath      string       `json:"output_path"`
+	Inpaint         *InpaintMask     `json:"inpaint,omitempty"`
+	Prompt          string           `json:"prompt"`
+	NegativePrompt  string           `json:"negative_prompt,omitempty"`
+	Width           int              `json:"width,omitempty"`
+	Height          int              `json:"height,omitempty"`
+	Seed            int64            `json:"seed"`
+	ReferenceImages []string         `json:"reference_images,omitempty"`
+	ReferenceFocus  []ReferenceFocus `json:"reference_focus,omitempty"`
+	OutputPath      string           `json:"output_path"`
 	// CPUOnly is an internal admission decision, never a client override.
 	CPUOnly bool `json:"-"`
 	// GPUResidentFailedAtMiB is a confirmed failure for the same batch inputs.
@@ -176,6 +177,7 @@ type RunnerStatus struct {
 	WanSageFP8Supported          bool   `json:"wan_sage_fp8_supported,omitempty"`
 	MOSSEditSupported            bool   `json:"moss_edit_supported,omitempty"`
 	InpaintCropSupported         bool   `json:"inpaint_crop_supported,omitempty"`
+	ReferenceFocusSupported      bool   `json:"reference_focus_supported,omitempty"`
 	LoRASamplingPresets          bool   `json:"lora_sampling_presets,omitempty"`
 }
 

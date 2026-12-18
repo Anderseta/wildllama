@@ -489,6 +489,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	}
 	input := imagegen.Request{Video: job.Video, Inpaint: request.Inpaint, Prompt: generation.Prompt, NegativePrompt: generation.NegativePrompt, Width: profile.Width, Height: profile.Height, Seed: seed}
 	input.VoiceReference = job.voiceReference
+	input.ReferenceFocus = generation.ReferenceFocus
 	refs := generation.ReferenceAssetIDs
 	parent := request.ParentAssetID
 	if parent == "" && len(refs) > 0 {

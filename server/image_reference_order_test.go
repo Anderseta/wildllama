@@ -10,11 +10,37 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ollama/ollama/imagegen"
 	"github.com/stretchr/testify/require"
 )
 
-func TestImageReferencesAPIToRunnerPreservesOneAndFour(t *testing.T) {
-	for _, count := range []int{1, 4} {
+func TestOmniReferenceBatch(t *testing.T) {
+	profile := imageProfile{Profile: imagegen.DefaultProfile(imagegen.OmniFP8RecipeID)}
+	request := imageJobRequest{
+		Prompt: "Retrato", NegativePrompt: "imagem 2", ReferenceImages: []string{"z", "a"},
+		ReferenceFocus: []imagegen.ReferenceFocus{{}, {X: 20, Y: 10, Width: 40, Height: 60}},
+		Items:          []imagePromptItem{{Prompt: "Cabeça da primeira foto, pé da imagem 2."}, {Prompt: "Rosto da imagem 2, sapato de <image1>."}},
+	}
+	g, err := imageGenerationFor(request, profile)
+	require.NoError(t, err)
+	require.Equal(t, request.ReferenceImages, g.ReferenceAssetIDs)
+	require.Equal(t, request.ReferenceFocus, g.ReferenceFocus)
+	require.Equal(t, "Retrato\nCabeça da primeira foto, pé da imagem 2.", g.UserPrompt)
+	require.Equal(t, "Retrato\nCabeça da <image1>, pé da <image2>.", g.Prompt)
+	require.Equal(t, g.Prompt, g.items[0].Prompt)
+	require.Equal(t, "Retrato\nRosto da <image2>, sapato de <image1>.", g.items[1].Prompt)
+	require.Equal(t, "imagem 2", g.items[1].NegativePrompt)
+	request.Items[1].Prompt = "Use <image3>"
+	_, err = imageGenerationFor(request, profile)
+	require.ErrorContains(t, err, "image 2")
+	request.ReferenceFocus = nil
+	g, err = imageGenerationFor(request, imageProfile{Profile: imagegen.DefaultProfile(imagegen.MiniMaxH3RecipeID)})
+	require.NoError(t, err)
+	require.Equal(t, g.UserPrompt, g.Prompt)
+}
+
+func TestImageReferencesAPIToRunnerInOrder(t *testing.T) {
+	for _, count := range []int{1, 2, 4} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			_, service, router, _, runner := newImageBatchTestService(t)
 			vision := filepath.Join(service.root, "vision.gguf")
@@ -33,6 +59,11 @@ func TestImageReferencesAPIToRunnerPreservesOneAndFour(t *testing.T) {
 				service.assets[ids[i]] = asset
 			}
 			request := imageJobRequest{RequestID: "reference-order", Prompt: "Compose the references in the supplied order", ReferenceImages: ids}
+			if count == 2 {
+				service.config.Profiles[0].ModelID = imagegen.OmniFP8RecipeID
+				request.Prompt = "Cabeça da imagem 1 e pés da imagem 2"
+				request.ReferenceFocus = []imagegen.ReferenceFocus{{X: 10, Y: 12, Width: 25, Height: 20}, {}}
+			}
 			body, err := json.Marshal(request)
 			require.NoError(t, err)
 			response := imageTestHTTP(router, "POST", "/api/images/jobs", body, "application/json")
@@ -59,6 +90,11 @@ func TestImageReferencesAPIToRunnerPreservesOneAndFour(t *testing.T) {
 			runner.mu.Unlock()
 			require.Equal(t, 1, callCount)
 			require.Equal(t, paths, calls)
+			if count == 2 {
+				require.Equal(t, request.Prompt, generation.UserPrompt)
+				require.Contains(t, runner.calls[0].Prompt, "Cabeça da <image1> e pés da <image2>")
+				require.Equal(t, request.ReferenceFocus, runner.calls[0].ReferenceFocus)
+			}
 			for _, path := range paths {
 				data, err := os.ReadFile(path)
 				require.NoError(t, err)

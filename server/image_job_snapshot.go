@@ -40,6 +40,7 @@ func cloneImageJobLocked(job *imageJob) *imageJob {
 		value.items = nil
 		value.Profile = cloneImageProfile(value.Profile)
 		value.ReferenceAssetIDs = append([]string(nil), value.ReferenceAssetIDs...)
+		value.ReferenceFocus = append(value.ReferenceFocus[:0:0], value.ReferenceFocus...)
 		copy.Generation = &value
 	}
 	copy.cancel, copy.ctx = nil, nil

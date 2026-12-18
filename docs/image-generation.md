@@ -152,6 +152,17 @@ See `third_party/wildimage/README.md` for native tests and kernel fallback rules
 
 ## Qwen Image 2.1 Omni
 
+For two to four inputs, the server links numbered Portuguese and English
+references such as `imagem 1` or `second photo` to Qwen's `<image1>` and
+`<image2>` visual slots in every positive prompt. The original request,
+quoted text and negative prompt stay intact. The optional `reference_focus`
+array follows `reference_images` order. Each entry is either `{}` for the
+whole image or an original-pixel rectangle with `x`, `y`, `width` and
+`height` (minimum 8 × 8). The runner receives one lossless temporary crop
+per selected input for both encoders, reused across a series. The original
+first image still determines the canvas when preserving reference size, and
+must be whole when it is also the inpaint base.
+
 The [Omni FP8 recipe](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized)
 uses 35 steps, CFG 5 and ER-SDE with Simple. WildImage follows the
 [ComfyUI Qwen Image 2.1](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/supported_models.py)
