@@ -1,0 +1,111 @@
+diff --git a/src/core/cuda/rope.cu b/src/core/cuda/rope.cu
+--- a/src/core/cuda/rope.cu
++++ b/src/core/cuda/rope.cu
+@@ -2,6 +2,7 @@
+ #include "core/ggml_extensions.h"
+ #if defined(SD_CUDA_VENDOR_CUDA)
+ #include "core/wildimage_qwen_lora_rope.h"
++#include "core/wildimage_h3_key.h"
+ #endif
+ 
+ #include <climits>
+@@ -21,7 +22,7 @@
+         int64_t prefix_length;
+     };
+ 
+-    template <int D, bool interleaved, typename T, bool affine = true, typename Input = const float*>
++    template <int D, bool interleaved, typename T, bool affine = true, typename Input = const float*, bool scale_bias = false>
+     static __global__ void rms_norm_mul_rope_apply_fused(
+         Input x,
+         const float* weight,
+@@ -105,7 +106,9 @@
+                 }
+             }
+             if constexpr (std::is_same<T, half>::value) {
+-                out[col] = __float2half_rn(__fmul_rn(rotated, output_scale));
++                // GGML scale includes a +0 bias, including for negative zero.
++                const float scaled = __fmul_rn(rotated, output_scale);
++                out[col] = __float2half_rn(scale_bias ? __fadd_rn(scaled, 0.f) : scaled);
+             } else {
+                 out[col] = rotated;
+             }
+@@ -113,6 +116,30 @@
+     }
+ 
+ #if defined(SD_CUDA_VENDOR_CUDA)
++    static bool h3_key_supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
++        ggml_ext_tensor_desc shape{};
++        return wildimage_h3_key::shape(node->src, 3, ggml_ext_op_attributes(node), &shape) &&
++               node->type == shape.type && ggml_is_contiguous(node) && !node->view_src &&
++               !std::memcmp(node->ne, shape.ne, sizeof(shape.ne));
++    }
++
++    static ggml_status h3_key_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
++        ggml_ext_gpu_context context;
++        if (!cuda_context(e->backend, &context)) return GGML_STATUS_FAILED;
++        auto* dst = nodes[0];
++        const auto* x = dst->src[0];
++        const auto* pe = dst->src[2];
++        wildimage_h3_key::Params p;
++        std::memcpy(&p, ggml_ext_op_attributes(dst), sizeof(p));
++        const auto rows = ggml_nrows(x);
++        rms_norm_mul_rope_apply_fused<128, false, half, true, const float*, true>
++            <<<unsigned((rows + 3) / 4), dim3(32, 4), 0, static_cast<CUDAStream>(context.stream)>>>(
++                static_cast<const float*>(x->data), static_cast<const float*>(dst->src[1]->data),
++                static_cast<const float*>(pe->data), static_cast<half*>(dst->data), x->ne[1], x->ne[2], rows,
++                x->nb[1] / 4, x->nb[2] / 4, 0, int(pe->ne[2]), p.eps, 1.f / 128.f);
++        return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++    }
++
+     static bool qwen_lora_supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+         ggml_ext_tensor_desc shape{};
+         return wildimage_qwen_lora_rope::shape(node->src, node->src[5] ? 6 : 5, ggml_ext_op_attributes(node), &shape) &&
+@@ -455,6 +482,13 @@
+ #if defined(SD_CUDA_VENDOR_CUDA)
+         ggml_ext_kernel_desc qk{};
+         qk.abi_version = GGML_EXT_ABI_VERSION;
++        qk.name = "wildimage.h3_key.cuda.v1";
++        qk.op = GGML_OP_CUSTOM;
++        qk.custom_op = wildimage_h3_key::op();
++        qk.priority = 100;
++        qk.supports = h3_key_supports;
++        qk.execute = h3_key_execute;
++        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &qk, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+         qk.name = "wildimage.qwen_lora_rope.cuda.v1";
+         qk.op = GGML_OP_CUSTOM;
+         qk.custom_op = wildimage_qwen_lora_rope::op();
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -9,6 +9,7 @@
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_runner.h"
+ #include "core/wildimage_h3_values.h"
++#include "core/wildimage_h3_key.h"
+ 
+ ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
+     auto ctx = runner_ctx->ggml_ctx;
+@@ -688,10 +689,19 @@
+             k_in = ggml_pad(ctx, k_in, static_cast<int>(64 - d_head), 0, 0, 0);
+             v_in = ggml_pad(ctx, v_in, static_cast<int>(64 - d_head), 0, 0, 0);
+         }
+-        if (kv_scale != 1.0f) {
+-            k_in = ggml_ext_scale(runner_ctx, k_in, kv_scale);
+-        }
+-        k_in = ggml_ext_attention_key_f16(runner_ctx, k_in);
++        ggml_tensor* packed_k = nullptr;
++#ifndef SD_USE_UPSTREAM_GGML
++        if (h3_video_values && d_head == 128 && kv_scale == 1.f / 128.f && sd_backend_is(backend, "CUDA")) {
++            // Keep queries available for the CuTe RMS/RoPE-to-half fusion.
++            packed_k = wildimage_h3_key::pack(ctx, backend, k_in);
++        }
++#endif
++        if (packed_k) {
++            k_in = packed_k;
++        } else {
++            if (kv_scale != 1.0f) k_in = ggml_ext_scale(runner_ctx, k_in, kv_scale);
++            k_in = ggml_ext_attention_key_f16(runner_ctx, k_in);
++        }
+ 
+         if (packed_v) {
+             v_in = packed_v;

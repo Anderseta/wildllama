@@ -1,0 +1,101 @@
+diff --git a/src/core/cuda/cute_attention.cu b/src/core/cuda/cute_attention.cu
+--- a/src/core/cuda/cute_attention.cu
++++ b/src/core/cuda/cute_attention.cu
+@@ -243,8 +243,9 @@
+         bool scaled_output = false;
+     };
+ 
+-    template <int BM, int BN, int D = 128, bool FullDim = true, int Warps = 4>
+-    __global__ __launch_bounds__(Warps * 32) void kernel(Params p) {
++    template <int BM, int BN, int D, bool FullDim, int Warps, bool KeepQ>
++    __device__ __forceinline__ void attention_body(Params p) {
++        static_assert(!KeepQ || (BM == BN && D == 128 && FullDim && Warps == 4));
+         using T       = Traits<BM, BN, D, Warps>;
+         using Element = typename T::Element;
+         extern __shared__ char storage[];
+@@ -259,7 +260,7 @@
+         auto gV                 = local_tile(mV, Shape<Int<BN>, Int<D>>{}, make_coord(_, 0));
+         auto sQ                 = make_tensor(make_smem_ptr(reinterpret_cast<Element*>(storage)), typename T::QLayout{});
+         auto sK                 = make_tensor(sQ.data() + size(sQ), typename T::KVLayout{});
+-        auto sV                 = make_tensor(sK.data() + size(sK), typename T::KVLayout{});
++        auto sV                 = make_tensor(KeepQ ? sQ.data() : sK.data() + size(sK), typename T::KVLayout{});
+         auto sVt                = make_tensor(sV.data(), typename T::VtLayout{});
+         auto sVplain            = make_tensor(sV.data().get(), get_nonswizzle_portion(typename T::VtLayout{}));
+         typename T::GlobalCopy global_copy;
+@@ -302,10 +303,16 @@
+             clear(acc_s);
+             cute::cp_async_wait<0>();
+             __syncthreads();
++            if constexpr (KeepQ && First) {
++                // Finish reading Q in every warp before V reuses those same 16 KiB.
++                auto reg_q = threadQ.retile_D(rQ);
++                cute::copy(copyQ, tSsQ, reg_q);
++                __syncthreads();
++            }
+             auto v_tile = tVgV(_, _, _, n);
+             copy_rows<!First, First, FullDim>(global_copy, v_tile, tVsV, tKVcKV, p.nk - n * BN, p.dim);
+             cute::cp_async_fence();
+-            gemm(acc_s, rQ, rK, tSsQ, tSsK, mma, copyQ, copyK, threadQ, threadK);
++            gemm<KeepQ>(acc_s, rQ, rK, tSsQ, tSsK, mma, copyQ, copyK, threadQ, threadK);
+             if constexpr (First) {
+ #pragma unroll
+                 for (int i = 0; i < size(acc_s); ++i) {
+@@ -331,7 +338,8 @@
+             step(std::false_type{}, block);
+         softmax.normalize(acc_o);
+         auto rO      = to_half(acc_o);
+-        auto sO      = make_tensor(sQ.data(), typename T::QLayout{});
++        // The final K read is followed by a block barrier, while V may still be live.
++        auto sO      = make_tensor(KeepQ ? sK.data() : sQ.data(), typename T::QLayout{});
+         auto copyO   = make_tiled_copy_C(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, Element>{}, mma);
+         auto threadO = copyO.get_thread_slice(tid);
+         auto tOrO    = threadO.retile_S(rO);
+@@ -365,6 +373,16 @@
+             auto to_gO = global_threadO.partition_D(gO);
+             copy_rows<false, false, FullDim>(output_copy, output_regs, to_gO, output_id, p.nq - m_block * BM, p.dim);
+         }
++    }
++
++    template <int BM, int BN, int D = 128, bool FullDim = true, int Warps = 4>
++    __global__ __launch_bounds__(Warps * 32) void kernel(Params p) {
++        attention_body<BM, BN, D, FullDim, Warps, false>(p);
++    }
++
++    // SM 12.0 can admit three of these blocks per SM with 32 KiB of shared memory each.
++    __global__ __launch_bounds__(128, 3) void h3_register_q(Params p) {
++        attention_body<64, 64, 128, true, 4, true>(p);
+     }
+ }
+ 
+@@ -790,6 +808,19 @@
+             error = attention_launch<112, true>(context, p, q->ne[3]);
+             break;
+         case 128:
++            if (p.dim == 128 && p.nq >= 4096 && p.nk >= 4096 && std::strcmp(attn->name, "h3.video.flash") == 0) {
++                static const bool enabled = [] {
++                    const auto* value = std::getenv("WILDIMAGE_H3_FLASH_REG_Q");
++                    return fusion_enabled() && (!value || std::strcmp(value, "0"));
++                }();
++                const auto* gpu = cuda_device(device);
++                if (enabled && gpu && gpu->properties.major == 12 && gpu->properties.minor == 0) {
++                    constexpr int shared = 2 * 64 * 128 * sizeof(half);
++                    sd_fattn_cute::h3_register_q<<<dim3((p.nq + 63) / 64, q->ne[3], p.heads), 128, shared, stream>>>(p);
++                    error = cudaGetLastError();
++                    break;
++                }
++            }
+             error = attention_launch<128>(context, p, q->ne[3]);
+             break;
+         case 192:
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -739,6 +739,8 @@
+             return nullptr;
+         }
+         ggml_prec_set_acc(out, GGML_PREC_F32);
++        if (h3_video_values && d_head == 128 && !mask_in && kv_scale == 1.f / 128.f)
++            ggml_set_name(out, "h3.video.flash");
+         if (kv_scale != 1.0f) {
+             out = ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale);
+         }
