@@ -148,6 +148,64 @@ With `WILDLLAMA_MOE_STATS=1`, look for `shared DMA sources` during loading
 and `direct prompt DMA` on an eligible prompt. The normal CUDA bank size
 and generation settings should match the staged control.
 
+### Reusing resident experts while reading a prompt
+
+On the automatic Windows Blackwell path above, a long prompt can use the
+shared bank before the first generated token. The runner counts the actual
+expert IDs from a fresh route. The counts decide which rows to keep in
+VRAM. Every expert selected by the model still runs with its original bytes,
+weight and position in the reduction.
+
+For 256 experts with eight selected per token, chunks of 128 to 512 tokens
+can fill unused slots up to a per-layer share. The shared bank must have at
+least 512 slots. At 256 tokens or more, the same layer may also replace
+inactive rows with frequently selected ones. Protected rows must have been
+absent from two consecutive large chunks. The device router retains its
+private slots. Each group of fills is published only after the backend
+accepts it on the consumer stream.
+
+The CUDA 13 plugin combines cached GPU rows, registered RAM misses and the
+matrix kernel's lookahead bytes in one batch per eligible projection. All
+destinations are disjoint. A missing extension or a declined batch uses the
+original copy path. Both optimizations use the current memory budgets.
+
+To isolate each change, set a variable before starting the runner.
+
+- `WILDLLAMA_MOE_PROMPT_ADMISSION=0` disables populating the shared bank from prompts.
+- `WILDLLAMA_MOE_PROMPT_BATCH=0` disables mixed GPU and host transfers.
+- `WILDLLAMA_MOE_STATS=1` prints `prompt admission active` and `batched prompt DMA`
+  on first use. Leave statistics off for ordinary inference.
+
+Compare a cold bank and a second, different long prompt in the same process.
+Measure prompt ingestion and generation separately from model loading. Test
+the same prompts, seeds, draft depth and effective bank size across builds.
+Run the `moe-prompt-admission` and `moe-prompt-cuda` CTest cases in the GPU
+fixture build. Pass `--require-prompt-batch` to the Windows routing test
+below to require the CUDA 13 path and compare each token and its top eight
+log probabilities with both previous copy modes.
+
+### Stable selection of Qwen4 sparse attention blocks
+
+Several history blocks can receive the same score at the selection cutoff.
+In the generic CUDA path, blocks can win the last place in thread execution
+order. Even a greedy reply can then vary between identical requests.
+
+On CUDA devices from Volta onwards with CUB support, the four-head indexer
+can select 512 of 513 to 24,576 pools in one thread block per query. It uses
+the original 32-bit scores and selects earlier pool indices first on ties.
+The mask still applies the same visibility and tail rules. The kernel keeps
+the radix counters in shared memory and adds no persistent cache. Other
+shapes use the existing selector. The width limit bounds register pressure
+on single-token queries.
+
+Run the `qsa-select-cuda` CTest case to check masks, exact cutoff scores,
+unique IDs, tied blocks, repeated execution and fallback shapes.
+`test-cuda-qsa-select <plugin> --benchmark` times the selector alone.
+Use `--reference` with an older plugin to allow arbitrary cutoff ties.
+For end-to-end comparisons, repeat a long prompt from a fresh prefix,
+then ask different questions about the shared history. Compare retrieved
+facts as well as token and probability digests.
+
 ### Qwen4 device routing checks
 
 The device planner borrows the current VRAM bank. Each mapped layer has private slots and one metadata row. The shared region keeps enough space for the largest ordinary decode lookup. The CUDA mapping cap counts immutable projections already resident under the model's RAM limit. A failed registration leaves the layer on the shared path. Increasing the cap can still cost host page tables and driver memory.

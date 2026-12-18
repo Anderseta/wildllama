@@ -7,6 +7,7 @@ Requires NumPy and the pinned gguf-py. No existing weights or services are used.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,7 @@ def fixture(path, source, gdn_width=16, looped=False):
     writer.add_token_merges(["a a"])
     writer.add_eos_token_id(257)
     for key, val in {
-        "block_count": layers, "context_length": 256, "embedding_length": 256,
+        "block_count": layers, "context_length": 1024, "embedding_length": 256,
         "attention.head_count": 16, "attention.head_count_kv": 2,
         "attention.key_length": 32, "attention.value_length": 32,
         "expert_count": experts, "expert_used_count": active,
@@ -158,6 +159,7 @@ def loop_fixture(path):
 
 
 def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
+    prompt_test = name in ("prompt-control", "prompt-legacy", "prompt-cache")
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("OLLAMA_", "LLAMA_", "WILDLLAMA_", "GGML_"))}
     env.update(GGML_BACKEND_PATH=str(args.backend), CUDA_VISIBLE_DEVICES="0",
@@ -168,11 +170,15 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
                WILDLLAMA_MOE_DEVICE_LRU=str(lru), WILDLLAMA_MOE_CAPTURE=str(graph),
                WILDLLAMA_MOE_PRECOPY=str(ahead), WILDLLAMA_QSA_OVERLAP=str(ahead),
                WILDLLAMA_MOE_COMPACT_BANK=str(compact), WILDLLAMA_MOE_STATS="0" if name == "quiet" else "1")
-    if name in ("hybrid", "staged"):
+    if name in ("hybrid", "staged") or prompt_test:
         # Exercise automatic resident DMA with the ordinary single GPU bank.
         env.pop("WILDLLAMA_MOE_PAGED_MIB")
-        env["WILDLLAMA_MOE_RESIDENT_DMA"] = "1" if name == "hybrid" else "0"
+        env["WILDLLAMA_MOE_RESIDENT_DMA"] = "0" if name == "staged" else "1"
         env["WILDLLAMA_MOE_DIRECT_PREFILL"] = env["WILDLLAMA_MOE_RESIDENT_DMA"]
+    if name == "prompt-control":
+        env["WILDLLAMA_MOE_PROMPT_ADMISSION"] = "0"
+    if name in ("hybrid", "prompt-control", "prompt-legacy"):
+        env["WILDLLAMA_MOE_PROMPT_BATCH"] = "0"
     if name == "selected":
         env["WILDLLAMA_MOE_ROUTE_LAYERS"] = "3,1"
     if name == "adaptive":
@@ -184,9 +190,10 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    context, batch = ("1024", "512") if prompt_test else ("256", "64")
     command = [str(args.server), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
                "--offline", "--no-webui", "--no-warmup", "--fit", "off", "-ngl", "99",
-               "-np", "1", "-c", "256", "-b", "64", "-ub", "64", "-lv", "4"]
+               "-np", "1", "-c", context, "-b", batch, "-ub", batch, "-lv", "4"]
     if args.looped:
         env.update(WILDLLAMA_QWEN4_LOOP="t3", WILDLLAMA_QWEN4_LOOP_FILE=str(model.with_name("loop.gguf")))
         if name != "device":
@@ -225,10 +232,14 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
             # Three/four rows exercise MTP-shaped dispatch. Five cross the 32-entry
             # route limit. Long prefill followed by repeated decode stresses eviction.
             lengths = (3, 5, 33, 64) if args.looped else (3, 4, 5, 32, 33, 64, 5, 3)
+            if prompt_test:
+                lengths = (3, 4, 5, 32, 33, 64, 127, 128, 255, 256, 512, 530, 991, 5, 3)
             predictions = 4 if args.looped else 24
             for length in lengths:
                 body = dict(prompt=[33 + i % 80 for i in range(length)], temperature=0,
                             seed=17, ignore_eos=True, n_predict=predictions, return_tokens=True, cache_prompt=False)
+                if prompt_test:
+                    body["n_probs"] = 8
                 request = urllib.request.Request(base + "/completion", json.dumps(body).encode(),
                                                  {"Content-Type": "application/json"})
                 with client.open(request, timeout=60) as response:
@@ -238,6 +249,12 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
                     raise RuntimeError(f"Invalid fixture workload for {name}: {times}")
                 results.append(dict(tokens=reply["tokens"], prefill_ms=times["prompt_ms"],
                                     decode_ms=times["predicted_ms"]))
+                if prompt_test:
+                    probabilities = reply["completion_probabilities"]
+                    if len(probabilities) != predictions or any(len(row["top_logprobs"]) != 8 for row in probabilities):
+                        raise RuntimeError(f"Incomplete top-eight probabilities for {name}")
+                    payload = json.dumps(probabilities, sort_keys=True).encode()
+                    results[-1]["probabilities"] = hashlib.sha256(payload).hexdigest()
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -272,7 +289,13 @@ def run(args, model, name, mapping, lru, graph, ahead, budget=25, compact=0):
         mapped = 1
         if not re.search(r"resident_moe: selected layer=[0-3] host_misses=\d+ shadow_misses=\d+", logs):
             raise RuntimeError(f"Automatic route selection did not complete. See {path}")
-    if name in ("hybrid", "staged"):
+    if prompt_test:
+        if ("resident_moe: prompt admission active" in logs) != (name != "prompt-control"):
+            raise RuntimeError(f"Unexpected prompt admission state. See {path}")
+        batch = "resident_moe: batched prompt DMA" in logs
+        if (batch and name != "prompt-cache") or (args.require_prompt_batch and name == "prompt-cache" and not batch):
+            raise RuntimeError(f"Unexpected CUDA prompt transfer mode. See {path}")
+    elif name in ("hybrid", "staged"):
         accelerated = name == "hybrid"
         for marker in ("resident_moe: shared DMA sources", "resident_moe: direct prompt DMA"):
             if (marker in logs) != accelerated:
@@ -328,7 +351,11 @@ def main():
     parser.add_argument("--require-qk-pair", action="store_true",
                         help="Check paired CUDA normalization in the full-width fixture")
     parser.add_argument("--looped", action="store_true", help="Compare tied Qwen4 T3 routes to GPU-only execution")
+    parser.add_argument("--require-prompt-batch", action="store_true",
+                        help="Require the CUDA 13 mixed prompt transfer on the Windows resident fixture")
     args = parser.parse_args()
+    if args.require_prompt_batch and (os.name != "nt" or args.looped or args.gdn_width != 16):
+        parser.error("--require-prompt-batch needs the regular Windows fixture")
     if args.looped and args.gdn_width != 16:
         parser.error("--looped requires the small recurrent fixture")
     if args.require_qk_pair and args.gdn_width != 128:
@@ -348,6 +375,19 @@ def main():
                         raise RuntimeError(f"{name} reused a different route at request {index}")
                 print(f"{name}: exact tokens, {report[name]['compute_mib']} MiB compute buffer")
             return
+        if os.name == "nt" and args.gdn_width == 16:
+            for name in ("prompt-control", "prompt-legacy", "prompt-cache"):
+                report[name] = run(args, model, name, 512, 0, 0, 0, budget=38)
+                if name == "prompt-control":
+                    continue
+                control, candidate = report["prompt-control"], report[name]
+                if control["bank_mib"] != candidate["bank_mib"]:
+                    raise RuntimeError("Prompt admission changed the expert budget")
+                for index, row in enumerate(candidate["requests"]):
+                    baseline = control["requests"][index]
+                    if row["tokens"] != baseline["tokens"] or row["probabilities"] != baseline["probabilities"]:
+                        raise RuntimeError(f"{name} changed request {index}")
+                print(f"{name}: exact tokens and top-eight probabilities")
         dma = (("staged", 512, 0, 0, 0), ("hybrid", 512, 0, 0, 0)) if os.name == "nt" else ()
         for variant in (("shared", 0, 0, 0, 0), *dma, ("pinned", 0, 0, 0, 0), ("selected", 16384, 1, 0, 0),
                         ("adaptive", 512, 0, 0, 0), ("partial", 16384, 1, 0, 0, 17, 1),

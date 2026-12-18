@@ -1,0 +1,635 @@
+diff --git a/src/llama-moe-prompt-admission.h b/src/llama-moe-prompt-admission.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-moe-prompt-admission.h
+@@ -0,0 +1,117 @@
++#pragma once
++
++#include "ggml-moe-resident.h"
++
++#include <algorithm>
++#include <array>
++#include <bitset>
++#include <cstdint>
++#include <cstring>
++
++// Bounded, per-layer admission for an already selected route. Nothing here
++// changes the router tensor, its probabilities, or the expert reduction order.
++namespace llama_moe_prompt {
++
++constexpr int experts = 256;
++constexpr int top_k = 8;
++constexpr size_t min_tokens = 128;
++using plan = std::array<ggml_moe_fill, experts>;
++
++// Keep hot decode slots through short prompts and the first long chunk.
++// Only consecutive long chunks can retire a protected, repeatedly unused row.
++struct recent {
++    uint64_t evaluation = 0;
++    std::bitset<experts> absent;
++};
++
++template<class Cache>
++int prepare(const Cache & cache, int layer, size_t layers, const uint8_t * ids,
++            size_t tokens, size_t pitch, plan & out, recent & previous, uint64_t evaluation) {
++    if (!ids || tokens < min_tokens || tokens > 512 || pitch < top_k*sizeof(int32_t) ||
++            pitch > SIZE_MAX/tokens ||
++            !layers || cache.n_expert != experts || cache.n_slots < 2*experts) {
++        return 0;
++    }
++    const auto * slots = cache.slot_map[layer];
++    if (!slots) { return 0; }
++    int count[experts] = {};
++    for (size_t t = 0; t < tokens; ++t) {
++        for (int i = 0; i < top_k; ++i) {
++            int32_t e;
++            std::memcpy(&e, ids + t*pitch + i*sizeof(e), sizeof(e));
++            if (uint32_t(e) >= experts) { return 0; }
++            ++count[e];
++        }
++    }
++
++    // Free slots are shared fairly. On full chunks we may also exchange an
++    // inactive row in THIS layer. Never evict an expert needed by this batch
++    // or touch the private suffix owned by the device router.
++    const bool sustained = tokens >= 256 && previous.evaluation && previous.evaluation + 1 == evaluation;
++    std::bitset<experts> absent;
++    int room = int(cache.n_slots / layers);
++    int missing[experts], spare[experts], candidates = 0, available = 0;
++    for (int e = 0; e < experts; ++e) {
++        const int slot = slots[e];
++        if (slot < 0) {
++            if (count[e]) { missing[candidates++] = e; }
++            continue;
++        }
++        if (slot >= cache.n_slots || cache.key_of[slot] != layer*experts + e) { return 0; }
++        --room;
++        if (tokens >= 256 && !count[e]) {
++            absent.set(e);
++            if (!cache.is_protected[slot]) { spare[available++] = slot; }
++        }
++    }
++
++    if (sustained) {
++        const auto cold = absent & previous.absent;
++        for (int e = 0; e < experts; ++e) {
++            if (cold[e] && cache.is_protected[slots[e]]) { spare[available++] = slots[e]; }
++        }
++    }
++    previous = { evaluation, absent };
++
++    int n = 0;
++    for (int s = cache.head[0]; n < candidates && n < room && s >= 0 && cache.key_of[s] < 0; s = cache.next[s]) {
++        out[n++].slot = s;
++    }
++    const int fresh = n;
++    for (int i = 0; n < candidates && i < available; ++i) { out[n++].slot = spare[i]; }
++    if (!n) { return 0; }
++    std::partial_sort(missing, missing + n, missing + candidates, [&](int a, int b) {
++        return count[a] > count[b] || (count[a] == count[b] && a < b);
++    });
++    // Avoid replacing a useful decode row for a one-off prompt outlier.
++    while (n > fresh && count[missing[n-1]] < 3) { --n; }
++    std::sort(missing, missing + fresh);
++    std::sort(missing + fresh, missing + n);
++    for (int i = 0; i < n; ++i) { out[i].expert = missing[i]; }
++    return n;
++}
++
++template<class Cache, class Upload>
++int submit(Cache & cache, int layer, const plan & rows, int n, Upload upload) {
++    int accepted = 0;
++    while (accepted < n) {
++        const int size = std::min(n - accepted, 32);
++        // A declined v1 upload queues nothing. Publish only successful groups.
++        // The following reads of the bank are ordered on this same stream.
++        if (!upload(rows.data() + accepted, size)) { break; }
++        for (int end = accepted + size; accepted < end; ++accepted) {
++            const auto & row = rows[accepted];
++            auto & key = cache.key_of[row.slot];
++            if (key >= 0) {
++                cache.slot_map[layer][key % experts] = -1;
++                ++cache.evictions;
++            }
++            cache.slot_map[layer][row.expert] = row.slot;
++            key = layer*experts + row.expert;
++            cache.move(row.slot, false);
++        }
++    }
++    return accepted;
++}
++
++} // namespace llama_moe_prompt
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -66,6 +66,13 @@
+     // Only the exact immutable source registered on this backend may skip staging.
+     bool registered_projection(ggml_backend_t backend, const ggml_tensor * w) const;
+ 
++    // Prime complete expert triplets on the stream about to consume them.
++    void prime_prompt(ggml_backend_t backend, const ggml_tensor * w, const uint8_t * ids, size_t tokens, size_t pitch);
++
++    // Copy disjoint device hits, registered host misses and MMQ lookahead as one submission.
++    bool copy_prompt(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst,
++                     const std::vector<int32_t> & selected);
++
+     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
+     // returns the number of experts copied, 0 if expert e is not in the cache
+     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-moe-cache.h"
+ #include "llama-moe-route-plan.h"
++#include "llama-moe-prompt-admission.h"
+ #include "llama-moe-route-selection.h"
+ #include "models/models.h"
+ #include "wildllama-qwen4-loop.h"
+@@ -20,6 +21,7 @@
+ #include "ggml-cuda-host-op.h"
+ #include "ggml-moe-cache-route.h"
+ #include "ggml-moe-resident.h"
++#include "ggml-moe-prompt.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-model.h"
+@@ -399,6 +401,7 @@
+         bool independent_upload = false;
+         bool packed_route = false;
+         bool route_metrics = false;
++        const ggml_moe_prompt_api * prompt_api = nullptr;
+         ggml_backend_buffer_ptr route_readback;
+         int32_t * pinned_ids = nullptr;
+         ggml_moe_cache_route::packed_slots packed_slots{};
+@@ -457,6 +460,8 @@
+             }
+         }
+         bool batch = false;
++        bool prompt_admission = false;
++        llama_moe_prompt::recent recent;
+         int reported = -1;
+         ~registered_layer() {
+             for (int j = 0; j < bundle.projections; ++j) {
+@@ -1091,6 +1096,11 @@
+                 if (dma_left && blackwell && mode == 3 && !requested && preferred_layer < 0 && !automatic &&
+                         api && api->version == 1 && d.host_bytes <= (size_t(16384) << 20) &&
+                         model.ram_cache->can_register(d.host_bytes)) {
++                    if (!d.prompt_api && bounded("WILDLLAMA_MOE_PROMPT_BATCH", 1, 1)) {
++                        const auto * ext = static_cast<const ggml_moe_prompt_api *>(
++                            ggml_backend_reg_get_proc_address(registry, "ggml_moe_prompt_api_v1"));
++                        if (ext && ext->version == 1 && ext->copy) { d.prompt_api = ext; }
++                    }
+                     const size_t before = dma_left;
+                     for (const int il : g.layers) {
+                         if (layers[il].transfer) { continue; }
+@@ -1099,6 +1109,8 @@
+                         auto item = map_experts(d, api, weights, dma_left, n_expert);
+                         if (!item) { dma_left = 0; break; }
+                         item->batch = true;
++                        item->prompt_admission = try_prefill && n_expert == 256 && n_expert_used == 8 &&
++                            bounded("WILDLLAMA_MOE_PROMPT_ADMISSION", 1, 1);
+                         layers[il].transfer = std::move(item);
+                     }
+                     if (dma_left && before != dma_left) {
+@@ -2439,6 +2451,68 @@
+         w->ne[2] == transfer->bundle.experts && ggml_is_contiguous(w) && !w->view_src;
+ }
+ 
++void llama_moe_cache::prime_prompt(ggml_backend_t backend, const ggml_tensor * w, const uint8_t * ids,
++                                   size_t tokens, size_t pitch) {
++    auto & p = *pimpl;
++    const auto it = p.bindings.find(w);
++    if (it == p.bindings.end() || it->second.ip != 0 || p.victims || p.predict_route || p.next_down) { return; }
++    const int il = it->second.il;
++    auto & l = p.layers[il];
++    auto & g = p.groups[l.ig];
++    auto * transfer = l.transfer.get();
++    if (!transfer || !transfer->prompt_admission || transfer->mode || g.compact || g.calibrating ||
++            p.devices[g.id].backend != backend) { return; }
++
++    // Only the first projection of a fresh route can submit fills. The backend
++    // fence that made the IDs readable also completed the previous bank use.
++    llama_moe_prompt::plan rows;
++    const int n = llama_moe_prompt::prepare(g.slru, il, g.layers.size(), ids, tokens, pitch, rows,
++                                               transfer->recent, p.evaluation);
++    if (!n) { return; }
++    transfer->bind(g);
++    const int sent = llama_moe_prompt::submit(g.slru, il, rows, n, [&](const ggml_moe_fill * entries, int count) {
++        return transfer->api->upload(backend, transfer->bundle, entries, count, true);
++    });
++    if (sent) {
++        for (const auto * weight : l.experts) { p.stats_large.bytes += weight->nb[2] * sent; }
++        p.stats_large.misses += sent;
++        static const bool reported = [] {
++            const char * stats = std::getenv("WILDLLAMA_MOE_STATS");
++            if (stats && !std::strcmp(stats, "1")) { LLAMA_LOG_INFO("resident_moe: prompt admission active\n"); }
++            return true;
++        }();
++        (void) reported;
++    }
++}
++
++bool llama_moe_cache::copy_prompt(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst,
++                                  const std::vector<int32_t> & selected) {
++    auto & p = *pimpl;
++    const auto it = p.bindings.find(w);
++    if (selected.size() < 8 || it == p.bindings.end()) { return false; }
++    const auto & b = it->second;
++    const auto & l = p.layers[b.il];
++    const auto & g = p.groups[l.ig];
++    const auto & d = p.devices[g.id];
++    if (g.compact || g.calibrating || !d.prompt_api || !l.transfer || l.transfer->mode ||
++            d.backend != backend || !g.slru.slot_map[b.il]) { return false; }
++
++    size_t hits, bytes;
++    llama_runtime_activity::scope activity("uploading_weights", b.il);
++    if (!d.prompt_api->copy(backend, w, g.banks[b.ip], dst, g.slru.slot_map[b.il],
++                            selected.data(), selected.size(), &hits, &bytes)) { return false; }
++    p.stats_copy.hits += hits;
++    p.stats_copy.bytes += hits * w->nb[2];
++    p.model.ram_cache->note_prompt_upload(bytes);
++    static const bool reported = [] {
++        const char * stats = std::getenv("WILDLLAMA_MOE_STATS");
++        if (stats && !std::strcmp(stats, "1")) { LLAMA_LOG_INFO("resident_moe: batched prompt DMA\n"); }
++        return true;
++    }();
++    (void) reported;
++    return true;
++}
++
+ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+     return pimpl->copy_experts(backend, w, dst, e, last);
+ }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4844,6 +4844,17 @@
+                 }();
+                 auto buffer = ids->view_src ? ids->view_src->buffer : ids->buffer;
+                 const size_t row_bytes = size_t(ids->ne[0]) * sizeof(int32_t);
++                static const bool stream_uploads = [] {
++                    const char * value = std::getenv("WILDLLAMA_MOE_MANAGED_STREAM_UPLOAD");
++                    return !value || std::strcmp(value, "0") != 0;
++                }();
++                static const bool direct_prefill = [] {
++                    const char * value = std::getenv("WILDLLAMA_MOE_DIRECT_PREFILL");
++                    return !value || std::strcmp(value, "0") != 0;
++                }();
++                const bool ordered = stream_uploads && resident_cuda;
++                const auto * registered = ordered && direct_prefill && lctx->moe_cache &&
++                        lctx->moe_cache->registered_projection(backend, src) ? src : nullptr;
+                 const bool compact = compact_routes && resident_cuda && ids->ne[1] > 1 && ids->ne[2] == 1 &&
+                     ids->nb[0] == sizeof(int32_t) && ids->nb[1] / 2 >= row_bytes &&
+                     buffer && !ggml_backend_buffer_is_host(buffer) &&
+@@ -4873,12 +4884,18 @@
+                     }
+                     llama_moe_route_plan::select(routing.data(), ids->ne[0], ids->ne[1],
+                         ids->nb[0], stride, src->ne[2], selected);
++                    if (registered && reuse && ids->ne[0] == 8 && ids->ne[1] >= 128 && ids->nb[0] == sizeof(int32_t)) {
++                        lctx->moe_cache->prime_prompt(backend, src, routing.data(), ids->ne[1], stride);
++                    }
+                     if (reuse) {
+                         lctx->managed_route_tensor = ids;
+                         lctx->managed_route_backend = backend;
+                     }
+                 } else if (lctx->moe_wait_current) {
+                     ++lctx->moe_wait_current->route_reuses;
++                }
++                if (registered && lctx->moe_cache->copy_prompt(backend, src, dst, selected)) {
++                    return true;
+                 }
+                 std::vector<llama_model_ram_range> ranges;
+                 llama_moe_route_plan::runs(selected, src->ne[2], src->nb[2], ggml_nbytes(src),
+@@ -4888,10 +4905,6 @@
+                 // Includes host preparation and any wait for pinned upload slots.
+                 llama_moe_wait_sample::scope transfer(lctx->moe_wait_current, llama_moe_wait::managed_fill);
+                 if (batch_upload) {
+-                    static const bool stream_uploads = [] {
+-                        const char * value = std::getenv("WILDLLAMA_MOE_MANAGED_STREAM_UPLOAD");
+-                        return !value || std::strcmp(value, "0") != 0;
+-                    }();
+                     std::vector<llama_model_ram_copy> copies;
+                     copies.reserve(ranges.size());
+                     for (const auto & range : ranges) {
+@@ -4900,13 +4913,6 @@
+                     // The consuming split is submitted on the same backend.
+                     // CUDA orders its reads behind the copies, and the cache
+                     // keeps pinned source slots owned until their events finish.
+-                    static const bool direct_prefill = [] {
+-                        const char * value = std::getenv("WILDLLAMA_MOE_DIRECT_PREFILL");
+-                        return !value || std::strcmp(value, "0") != 0;
+-                    }();
+-                    const bool ordered = stream_uploads && resident_cuda;
+-                    const auto * registered = ordered && direct_prefill && lctx->moe_cache && !copies.empty() &&
+-                            lctx->moe_cache->registered_projection(backend, src) ? src : nullptr;
+                     if (cache->copy_batch(backend, copies, ordered, false, registered)) { return true; }
+                 } else {
+                     cache->prefetch(ranges);
+diff --git a/src/llama-model-ram.h b/src/llama-model-ram.h
+--- a/src/llama-model-ram.h
++++ b/src/llama-model-ram.h
+@@ -73,6 +73,8 @@
+     bool copy_batch(ggml_backend_t backend, const std::vector<llama_model_ram_copy> & copies,
+                     bool stream_ordered = false, bool independent_upload = false,
+                     const ggml_tensor * registered_projection = nullptr);
++    // The cache execution lock is held while a backend submits registered prompt copies.
++    void note_prompt_upload(size_t bytes);
+     // Gather original quantized rows in caller order into the existing upload
+     // ring. Source pages may be processed in quota-bounded groups. Caller holds
+     // acquire(); unsupported backends/layouts return false before any upload.
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -2220,6 +2220,13 @@
+     if (it != pimpl->upload_buffers.end()) { it->second.ring.completed(backend); }
+ }
+ 
++void llama_model_ram_cache::note_prompt_upload(size_t bytes) {
++    if (!bytes) { return; }
++    auto & p = *pimpl;
++    p.uploaded(true, bytes);
++    llama_runtime_activity::ram(p.activity_id, p.resident, p.limit + p.mapped_charge, p.bytes_read, p.h2d_bytes);
++}
++
+ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector<llama_model_ram_copy> & copies,
+                                       bool stream_ordered, bool independent_upload,
+                                       const ggml_tensor * registered_projection) {
+diff --git a/ggml/include/ggml-moe-prompt.h b/ggml/include/ggml-moe-prompt.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/include/ggml-moe-prompt.h
+@@ -0,0 +1,12 @@
++#pragma once
++#include "ggml-backend.h"
++
++// The host tensor is immutable and already CUDA registered. The slot table and
++// the ordered selection are read only during the call. Success queues all rows
++// on the consumer stream. A decline leaves the destination untouched.
++struct ggml_moe_prompt_api {
++    unsigned version;
++    bool (*copy)(ggml_backend_t backend, const ggml_tensor * host, const ggml_tensor * bank,
++                 ggml_tensor * dst, const int32_t * slots, const int32_t * ids, size_t count,
++                 size_t * device_rows, size_t * upload_bytes);
++};
+diff --git a/ggml/src/ggml-cuda/moe-resident.cuh b/ggml/src/ggml-cuda/moe-resident.cuh
+--- a/ggml/src/ggml-cuda/moe-resident.cuh
++++ b/ggml/src/ggml-cuda/moe-resident.cuh
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "ggml-moe-resident.h"
++#include "ggml-moe-prompt.h"
+ 
+ // Included by the CUDA registry after the backend context is defined.
+ namespace resident_moe {
+@@ -348,5 +349,78 @@
+ #include "moe-precopy.cuh"
+ #endif
+ 
++
++#if CUDART_VERSION >= 13000
++// The model has already registered the host projection. Issue a single driver
++// batch for the disjoint hits, misses and final MMQ lookahead of each run.
++static bool copy_prompt(ggml_backend_t backend, const ggml_tensor * host, const ggml_tensor * bank,
++                        ggml_tensor * dst, const int32_t * slots, const int32_t * ids, size_t count,
++                        size_t * device_rows, size_t * upload_bytes) {
++    if (!backend || !ggml_backend_is_cuda(backend) || !host || !bank || !dst || !slots || !ids ||
++            !device_rows || !upload_bytes || count < 2 || count > 256 || host->ne[2] != 256 ||
++            !ggml_are_same_shape(host, dst) || !ggml_are_same_stride(host, dst) || host->ne[3] != 1 ||
++            host->type != dst->type || host->type != bank->type || !ggml_is_contiguous(host) ||
++            !ggml_is_contiguous(bank) || bank->ne[2] <= 0 || bank->ne[3] != 1 || bank->nb[2] != host->nb[2] ||
++            !host->data || !dst->data || !bank->data || !host->nb[2]) { return false; }
++    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    const auto local = [&](const ggml_tensor * t) {
++        const auto buf = t->view_src ? t->view_src->buffer : t->buffer;
++        return buf && buf->buft == ggml_backend_cuda_buffer_type(ctx->device) &&
++            !static_cast<ggml_backend_cuda_buffer_context *>(buf->context)->kv_vmm;
++    };
++    if (!local(dst) || !local(bank)) { return false; }
++    const auto a = uintptr_t(bank->data), b = uintptr_t(dst->data);
++    if (b >= a ? b-a < ggml_nbytes(bank) : a-b < ggml_nbytes(dst)) { return false; }
++    constexpr int capacity = 256;
++    const void * srcs[capacity];
++    void * dsts[capacity];
++    size_t sizes[capacity];
++    const size_t stride = host->nb[2];
++    if (stride > SIZE_MAX/256 || stride > SIZE_MAX/size_t(bank->ne[2])) { return false; }
++    size_t hits = 0, bytes = 0, n = 0;
++    int previous = -1;
++    for (size_t i = 0; i < count; ++i) {
++        const int e = ids[i];
++        if (e <= previous || e >= 256) { return false; }
++        const int slot = slots[e];
++        const bool hit = slot >= 0;
++        if (slot >= bank->ne[2]) { return false; }
++        const bool extend = previous >= 0 && previous == e-1 &&
++            (hit ? slots[previous] == slot-1 && slot > 0 : slots[previous] < 0);
++        if (!extend) {
++            if (n == capacity) { return false; }
++            dsts[n] = static_cast<char *>(dst->data) + e*stride;
++            srcs[n] = hit ? static_cast<const char *>(bank->data) + slot*stride :
++                            static_cast<const char *>(host->data) + e*stride;
++            sizes[n++] = 0;
++        }
++        sizes[n-1] += stride;
++        hits += hit;
++        if (!hit) { bytes += stride; }
++        if (e < 255 && (i+1 == count || ids[i+1] != e+1)) {
++            const size_t pad = std::min(stride, size_t(512));
++            if (hit) {
++                if (n == capacity) { return false; }
++                dsts[n] = static_cast<char *>(dst->data) + (e+1)*stride;
++                srcs[n] = static_cast<const char *>(host->data) + (e+1)*stride;
++                sizes[n++] = pad;
++            } else { sizes[n-1] += pad; }
++            bytes += pad;
++        }
++        previous = e;
++    }
++    ggml_cuda_set_device(ctx->device);
++    cudaMemcpyAttributes attrs = {};
++    attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
++    size_t first = 0;
++    const auto status = cudaMemcpyBatchAsync(dsts, srcs, sizes, n, &attrs, &first, 1, ctx->stream());
++    if (status == cudaErrorNotSupported) { (void) cudaGetLastError(); return false; }
++    CUDA_CHECK(status);
++    *device_rows = hits;
++    *upload_bytes = bytes;
++    return true;
++}
++#endif
++
+ static const ggml_moe_resident_api api = {1, map, unmap, upload, exchange, route};
+ } // namespace resident_moe
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -8845,6 +8845,12 @@
+         static const ggml_moe_graph_api api = {1, ggml_cuda_route_tag};
+         return const_cast<ggml_moe_graph_api *>(&api);
+     }
++#if CUDART_VERSION >= 13000
++    if (strcmp(name, "ggml_moe_prompt_api_v1") == 0) {
++        static ggml_moe_prompt_api api = {1, resident_moe::copy_prompt};
++        return &api;
++    }
++#endif
+     if (strcmp(name, "ggml_moe_resident_api_v1") == 0) {
+         return const_cast<ggml_moe_resident_api *>(&resident_moe::api);
+     }
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -87,6 +87,117 @@
+     const uint32_t mask = (uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000U;
+     return bits ^ mask;
+ }
++
++#if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_MUSA)
++// A pooled QSA score can be exactly zero for many visible blocks. Letting
++// unrelated CTAs race for the last slot changes which history is visible.
++// One CTA per query can do all four radix passes and break ties by column
++// without allocating a global histogram or synchronizing between launches.
++template<int ITEMS, int THREADS = 256>
++static __global__ void __launch_bounds__(THREADS) top_k_qsa(
++        const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
++    static_assert(THREADS >= 256 && THREADS <= 1024 && ITEMS <= 32);
++    constexpr int warps = THREADS / 32;
++    constexpr unsigned strict_flag = 1u << 7, equal_flag = 1u << 6;
++    using scan = cub::BlockScan<unsigned, THREADS, cub::BLOCK_SCAN_WARP_SCANS>;
++    __shared__ typename scan::TempStorage scratch;
++    __shared__ unsigned bins[THREADS];
++    __shared__ unsigned selected;
++    const unsigned tid  = threadIdx.x;
++    const unsigned lane = tid & 31;
++    src += (size_t) blockIdx.x*ncols;
++    dst += (size_t) blockIdx.x*k;
++
++    // Keep the keys in registers. Only live columns participate in the scans.
++    unsigned keys[ITEMS];
++#pragma unroll
++    for (int i = 0; i < ITEMS; ++i) {
++        const int col = i*THREADS + tid;
++        keys[i] = col < ncols ? top_k_float_to_ordered(src[col]) : 0;
++    }
++
++    unsigned prefix = 0, mask = 0, need = k;
++#pragma unroll 1
++    for (int shift = 24; shift >= 0; shift -= 8) {
++        if (tid < 256) { bins[tid] = 0; }
++        __syncthreads();
++#pragma unroll
++        for (int i = 0; i < ITEMS; ++i) {
++            const unsigned key = keys[i];
++            const bool live = i*THREADS + tid < (unsigned) ncols && (key & mask) == prefix;
++            const unsigned bin = (key >> shift) & 255;
++#if __CUDA_ARCH__ >= 700
++            // Most rectified scores share the first byte. Only combine
++            // warp updates there, where the reduced contention pays off.
++            if (shift == 24) {
++                const unsigned peers = __match_any_sync(0xffffffffu, live ? bin : 256u);
++                if (live && lane == (unsigned) __ffs(peers) - 1) {
++                    atomicAdd(&bins[bin], __popc(peers));
++                }
++            } else if (live) {
++                atomicAdd(&bins[bin], 1);
++            }
++#else
++            if (live) {
++                atomicAdd(&bins[bin], 1);
++            }
++#endif
++        }
++        __syncthreads();
++        const unsigned count = tid < 256 ? bins[255 - tid] : 0;
++        unsigned before;
++        scan(scratch).ExclusiveSum(count, before);
++        if (before < need && need <= before + count) {
++            // Pack the winning digit and how many entries we still need
++            // from it. If we need the entire bin, lower digits are irrelevant.
++            selected = ((255 - tid) << 16) | (need - before) | (need == before + count ? 1u << 31 : 0);
++        }
++        __syncthreads();
++        const unsigned bin = (selected >> 16) & 255;
++        prefix |= bin << shift;
++        mask |= 255u << shift;
++        need = selected & 65535u;
++        if (selected >> 31) {
++            break;
++        }
++    }
++
++    // Count strict winners and cutoff ties in one scan. At most 32768
++    // columns fit this kernel, so neither field carries into the other.
++    // Pack the winner class and lane rank back into each consumed key.
++    const unsigned prior = (1u << lane) - 1;
++#pragma unroll
++    for (int i = 0; i < ITEMS; ++i) {
++        const bool live = i*THREADS + tid < (unsigned) ncols;
++        const unsigned key = keys[i] & mask;
++        const unsigned above = __ballot_sync(0xffffffffu, live && key > prefix);
++        const unsigned equal = __ballot_sync(0xffffffffu, live && key == prefix);
++        keys[i] = (live && key > prefix) ? (strict_flag | __popc(above & prior)) :
++                  (live && key == prefix) ? (equal_flag | __popc(equal & prior)) : 0;
++        if (lane == 0) {
++            bins[i*warps + tid/32] = __popc(above) | (__popc(equal) << 16);
++        }
++    }
++    __syncthreads();
++    unsigned base;
++    scan(scratch).ExclusiveSum(tid < ITEMS*warps ? bins[tid] : 0, base);
++    bins[tid] = base;
++    __syncthreads();
++#pragma unroll
++    for (int i = 0; i < ITEMS; ++i) {
++        const int col = i*THREADS + tid;
++        const unsigned offset = bins[i*warps + tid/32];
++        if (keys[i] & strict_flag) {
++            dst[(offset & 65535u) + (keys[i] & 31u)] = col;
++        } else if (keys[i] & equal_flag) {
++            const unsigned pos = (offset >> 16) + (keys[i] & 31u);
++            if (pos < need) {
++                dst[k - need + pos] = col;
++            }
++        }
++    }
++}
++#endif
+ 
+ struct top_k_radix_state {
+     uint32_t prefix;
+@@ -295,6 +406,33 @@
+     ggml_cuda_pool & pool  = ctx.pool();
+ 
+     const int device = ggml_cuda_get_device();
++#if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_MUSA)
++    // Pooled QSA uses unordered indices only to construct the mask. Bound
++    // the per-thread key tile on wide rows and leave other top-k users alone.
++    if (src0->op == GGML_OP_LIGHTNING_INDEXER && src0->src[0] && src0->src[0]->ne[1] == 4 &&
++            ncols > k && k == 512 && ncols <= 24576 && nrows > 0 && nrows <= INT_MAX &&
++            ggml_cuda_info().devices[device].cc >= GGML_CUDA_CC_VOLTA) {
++        if (ncols <= 1024) {
++            top_k_qsa<4><<<(int) nrows, 256, 0, stream>>>(src0_d, dst_d, ncols, k);
++        } else if (ncols <= 2048) {
++            top_k_qsa<8><<<(int) nrows, 256, 0, stream>>>(src0_d, dst_d, ncols, k);
++        } else if (ncols <= 4096) {
++            top_k_qsa<16><<<(int) nrows, 256, 0, stream>>>(src0_d, dst_d, ncols, k);
++        } else if (ncols <= 6144) {
++            top_k_qsa<24><<<(int) nrows, 256, 0, stream>>>(src0_d, dst_d, ncols, k);
++        } else if (ncols <= 8192) {
++            top_k_qsa<32><<<(int) nrows, 256, 0, stream>>>(src0_d, dst_d, ncols, k);
++        } else if (ncols <= 12288) {
++            top_k_qsa<24, 512><<<(int) nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
++        } else if (ncols <= 16384) {
++            top_k_qsa<32, 512><<<(int) nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
++        } else {
++            top_k_qsa<24, 1024><<<(int) nrows, 1024, 0, stream>>>(src0_d, dst_d, ncols, k);
++        }
++        return;
++    }
++#endif
++
+ 
+ #ifdef CUB_TOP_K_AVAILABLE
+     // a single row always uses DeviceTopK if available
