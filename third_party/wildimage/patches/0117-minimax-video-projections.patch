@@ -1,0 +1,321 @@
+diff --git a/src/core/cuda/w4.cu b/src/core/cuda/w4.cu
+--- a/src/core/cuda/w4.cu
++++ b/src/core/cuda/w4.cu
+@@ -7,6 +7,10 @@
+ #include <unordered_map>
+ #include "i8_gemm.h"
+ #include "w4_mma.h"
++#if CUDART_VERSION >= 12000
++#include "core/wildimage_h3_w4.cuh"
++#include <cstring>
++#endif
+ #endif
+ 
+ namespace SD_CUDA_NAMESPACE {
+@@ -799,6 +803,7 @@
+         struct Plan {
+             bool mma           = false;
+             bool wide          = false;
++            bool panels        = false;
+             size_t gemm_offset = 0;
+ #ifdef SD_CUDA_W4_CUTLASS
+             SDI8CudaGemmPlan* gemm = nullptr;
+@@ -868,6 +873,22 @@
+                 plan->mma = plan->gemm != nullptr;
+                 if (plan->gemm && gemm_bytes == 0)
+                     gemm_bytes = 256;
++            }
++#endif
++#if defined(SD_CUDA_W4_CUTLASS) && CUDART_VERSION >= 12000
++            // Use the same transient workspace as attention. Never put expanded
++            // weights in the global cache or allocate outside GGML's accounting.
++            static const bool panels = [] {
++                const auto* opt = std::getenv("WILDIMAGE_H3_W4_PANELS");
++                return opt ? std::strcmp(opt, "1") == 0 : std::getenv("WILDLLAMA_VIDEO_PROGRESS") != nullptr;
++            }();
++            if (panels && plan->mma && plan->wide && op.kind == SDW4Kind::W4A8 && !may_alias &&
++                aligned(dst, alignof(float2))) {
++                const auto size = wildimage_h3_w4::scratch_bytes(int(ggml_nrows(dst)), int(dst->ne[0]), int(op.input->ne[0]));
++                if (size && wildimage_h3_w4::available()) {
++                    gemm_bytes = size;
++                    plan->panels = true;
++                }
+             }
+ #endif
+             const size_t tensor_bytes = ggml_nbytes(dst) * ((op.kind == SDW4Kind::W4A4 && !plan->mma ? 1 : 0) + (may_alias ? 1 : 0));
+@@ -910,10 +931,22 @@
+                 } else {
+                     // GGML also accepts FP32 views with only four-byte alignment.
+                     const bool wide = plan->wide && uintptr_t(output) % alignof(float2) == 0;
+-                    sd_w4_mma::launch_w4a8(stream, int(rows), int(n), int(k), wide,
+-                                           reinterpret_cast<const uint8_t*>(w), reinterpret_cast<const int8_t*>(x), xs, ws,
+-                                           static_cast<const float*>(op.s_channel->data), static_cast<const uint8_t*>(op.s_rel->data),
+-                                           bias, output);
++                    const auto* weights = reinterpret_cast<const uint8_t*>(w);
++                    const auto* activations = reinterpret_cast<const int8_t*>(x);
++                    const auto* channel = static_cast<const float*>(op.s_channel->data);
++                    const auto* relative = static_cast<const uint8_t*>(op.s_rel->data);
++#if CUDART_VERSION >= 12000
++                    const auto required = plan->panels ? wildimage_h3_w4::scratch_bytes(int(rows), int(n), int(k)) : 0;
++                    if (required && wide && !alias && scratch && uintptr_t(scratch) % 16 == 0 &&
++                        ggml_backend_buffer_get_size(e->workspace) >= required) {
++                        const auto error = wildimage_h3_w4::launch(stream, int(rows), int(n), int(k),
++                                                                  scratch, weights, activations, xs, ws,
++                                                                  channel, relative, bias, output);
++                        return error == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++                    }
++#endif
++                    sd_w4_mma::launch_w4a8(stream, int(rows), int(n), int(k), wide, weights, activations,
++                                           xs, ws, channel, relative, bias, output);
+                 }
+             } else
+ #endif
+diff --git a/src/core/cuda/convrot.cu b/src/core/cuda/convrot.cu
+--- a/src/core/cuda/convrot.cu
++++ b/src/core/cuda/convrot.cu
+@@ -4,6 +4,7 @@
+ #include <cstring>
+ #include <string>
+ #include "convrot_kernel.h"
++#include "core/wildimage_h3_quantized.h"
+ #include "core/ggml_extensions.h"
+ #include "runtime.h"
+ 
+@@ -284,9 +285,74 @@
+                 return GGML_STATUS_FAILED;
+             return GGML_STATUS_SUCCESS;
+         }
++
++#if defined(SD_CUDA_VENDOR_CUDA)
++        static bool supports_join(ggml_backend_dev_t dev, const ggml_tensor* node, void*) {
++            int n = 0;
++            while (n < GGML_MAX_SRC && node->src[n]) ++n;
++            ggml_ext_tensor_desc out{};
++            return !fusion_disabled() && !node->view_src && ggml_is_contiguous(node) &&
++                   wildimage_h3_join::packed_shape(node->src, n, ggml_ext_op_attributes(node), &out) &&
++                   node->type == out.type && !std::memcmp(node->ne, out.ne, sizeof(out.ne)) &&
++                   cuda_device_info(dev).shared_memory >= size_t(out.ne[0]) * sizeof(float) + 256;
++        }
++
++        static ggml_status execute_join(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes,
++                                        int, void*, void*) {
++            ggml_ext_gpu_context context;
++            if (!cuda_context(execution->backend, &context)) return GGML_STATUS_FAILED;
++            const auto stream = static_cast<CUDAStream>(context.stream);
++            auto* dst = nodes[0];
++            wildimage_h3_join::Span span{};
++            std::memcpy(&span, ggml_ext_op_attributes(dst), sizeof(span));
++            const int64_t k = dst->ne[0], rows = span.rows, padded = (rows + 3) / 4 * 4;
++            auto* output = static_cast<int8_t*>(dst->data);
++            auto* scales = reinterpret_cast<float*>(output + k * padded);
++            if (padded > rows && cuda_memset_async(output + k * rows, 0, size_t(k) * (padded - rows), stream) != cuda_success)
++                return GGML_STATUS_FAILED;
++            // Prefix rows have already been modulated. For the two video
++            // intervals, use the existing 1024-lane virtual reduction and
++            // rotation, writing each row and scale into its final stripe.
++            const auto src = [&](int i) { return static_cast<const float*>(dst->src[i]->data); };
++            int64_t start = 0;
++            for (int i : {0, 2, 5}) {
++                if (i >= GGML_MAX_SRC || !dst->src[i]) break;
++                const int64_t end = start + dst->src[i]->ne[1];
++                const int64_t lo = std::max<int64_t>(start, span.begin);
++                const int64_t hi = std::min<int64_t>(end, span.begin + rows);
++                if (hi > lo) {
++                    const auto* in = src(i) + (lo - start) * k;
++                    auto* y = output + (lo - span.begin) * k;
++                    auto* s = scales + (lo - span.begin);
++                    if (i == 0) {
++                        quantize<false, false, false, false, true><<<unsigned(hi - lo), 256, size_t(k) * sizeof(float), stream>>>(
++                            in, y, s, k, hi - lo, k, nullptr, k, k);
++                    } else {
++                        quantize<false, false, false, false, true, float, false, true><<<unsigned(hi - lo), 256, size_t(k) * sizeof(float), stream>>>(
++                            in, y, s, k, hi - lo, k, nullptr, k, k, nullptr, nullptr, src(i + 1), span.eps, 1.f, 0.f,
++                            src(1), src(i + 2));
++                    }
++                    if (cuda_last_error() != cuda_success) return GGML_STATUS_FAILED;
++                }
++                start = end;
++            }
++            return GGML_STATUS_SUCCESS;
++        }
++#endif
+     }
+ 
+     void register_convrot(ggml_backend_dev_t device) {
++#if defined(SD_CUDA_VENDOR_CUDA)
++        ggml_ext_kernel_desc join{};
++        join.abi_version = GGML_EXT_ABI_VERSION;
++        join.name = "wildimage.h3_join_convrot.cuda.v1";
++        join.op = GGML_OP_CUSTOM;
++        join.custom_op = wildimage_h3_join::packed_op();
++        join.priority = 100;
++        join.supports = sd_convrot::supports_join;
++        join.execute = sd_convrot::execute_join;
++        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &join, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++#endif
+         for (auto op : {GGML_OP_SCALE, GGML_OP_NORM, GGML_OP_RMS_NORM, GGML_OP_GLU, GGML_OP_UNARY, GGML_OP_CUSTOM}) {
+             ggml_ext_kernel_desc desc = {};
+             desc.abi_version          = GGML_EXT_ABI_VERSION;
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -9,6 +9,7 @@
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_runner.h"
+ #include "core/wildimage_h3_values.h"
++#include "core/wildimage_h3_quantized.h"
+ #include "core/wildimage_h3_key.h"
+ 
+ ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
+@@ -741,6 +742,14 @@
+         ggml_prec_set_acc(out, GGML_PREC_F32);
+         if (h3_video_values && d_head == 128 && !mask_in && kv_scale == 1.f / 128.f)
+             ggml_set_name(out, "h3.video.flash");
++#ifndef SD_USE_UPSTREAM_GGML
++        // Put a separate W4 query next to the Flash kernel. Let the packed
++        // key and value reuse one F32 projection buffer before forming Q.
++        if (packed_k && packed_v && v->view_src && ggml_ext_op_get(v->view_src) == sd_ggml_w4_op()) {
++            runner_ctx->expand_graph(k_in);
++            runner_ctx->expand_graph(v_in);
++        }
++#endif
+         if (kv_scale != 1.0f) {
+             out = ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale);
+         }
+@@ -968,6 +977,8 @@
+         return nullptr;
+     const auto* logical    = x->src[0];
+     SDW4Attributes attr    = {{logical->ne[1], logical->ne[2], logical->ne[3]}, kind, bias ? 1 : 0};
++    if (kind == SDW4Kind::W4A8 && quant_group == 256 && runner_ctx->backend)
++        x = wildimage_h3_join::compact(ctx, runner_ctx->backend, x->src[0], x);
+     ggml_tensor* inputs[6] = {w, x, ws};
+     int count              = 3;
+     if (kind == SDW4Kind::W4A8) {
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -31,6 +31,15 @@
+     constexpr float DEFAULT_ATTN_CHUNK_BUDGET_GIB = 2.f;
+     constexpr float FRAME_RESCALE                 = 5.f / 3.f;
+     constexpr float VISUAL_COND_TIMESTEP          = 0.999f;
++
++    static bool compact_video_workspace() {
++        static const bool enabled = [] {
++            const auto* v = std::getenv("WILDIMAGE_H3_VIDEO_WORKSPACE");
++            const auto* off = std::getenv("GGML_CUDA_DISABLE_FUSION");
++            return (!v || std::strcmp(v, "0")) && (!off || !std::atoi(off));
++        }();
++        return enabled;
++    }
+ 
+     inline constexpr std::array<float, 7> pdd_sigmas = {
+         1.f, 0.9675236940383911f, 0.8875485062599182f, 0.75f,
+@@ -277,6 +286,19 @@
+             auto fc2           = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc2"]);
+             auto forward_chunk = [&](ggml_tensor* input) {
+                 auto projected = fc1->forward(ctx, input);
++#ifndef SD_USE_UPSTREAM_GGML
++                // Only batched video passes a stripe limit. Prepare each small
++                // ConvRot input before FC1 so the shared F32 modulation can be
++                // retired first. Keep each projection next to its SwiGLU.
++                if (limit && x->ne[1] > limit && compact_video_workspace()) {
++                    SDW4Operation op{};
++                    int group;
++                    if (sd_ggml_w4_describe(projected, &op) && op.kind == SDW4Kind::W4A8 &&
++                        projected->ne[0] == 28672 && op.input->ne[0] == 5376 &&
++                        sd_ggml_convrot_describe(projected->src[1], &group) && group == 256)
++                        ctx->expand_graph(projected->src[1]);
++                }
++#endif
+                 auto activated = ggml_swiglu(ctx->ggml_ctx, projected);
+                 return fc2->forward(ctx, activated);
+             };
+@@ -355,6 +377,43 @@
+             return ggml_concat(ctx->ggml_ctx, ggml_concat(ctx->ggml_ctx, q, k, 0), v, 0);
+         }
+ 
++#ifndef SD_USE_UPSTREAM_GGML
++        // Keep a single quantized activation and the original per-group reduction.
++        // A packed QKV output otherwise stays live through all three preparations.
++        std::vector<ggml_tensor*> separate_video_qkv(GGMLRunnerContext* ctx, ggml_tensor* projected) {
++            static const bool enabled = [] {
++                const auto* v = std::getenv("WILDIMAGE_H3_SPLIT_QKV");
++                const auto* off = std::getenv("GGML_CUDA_DISABLE_FUSION");
++                return (!v || std::strcmp(v, "0")) && (!off || !std::atoi(off));
++            }();
++            SDW4Operation op{};
++            const int64_t width = heads * head_dim;
++            if (!enabled || !pack_video_values || !projected || !ctx->backend || ctx->weight_adapter ||
++                !ctx->flash_attn_enabled || ctx->sage_attn_enabled || head_dim != 128 || heads != 56 ||
++                !ggml_is_matrix(projected) || projected->ne[0] != 3 * width || projected->ne[1] < 4096 ||
++                !sd_ggml_w4_describe(projected, &op) || op.kind != SDW4Kind::W4A8 || op.bias ||
++                op.input->ne[0] != 5376 || !sd_backend_is(ctx->backend, "CUDA")) return {};
++
++            auto* gc = ctx->ggml_ctx;
++            const auto* attr = ggml_ext_op_attributes(projected);
++            std::vector<ggml_tensor*> parts;
++            parts.reserve(3);
++            for (int i = 0; i < 3; ++i) {
++                auto view_rows = [&](int index) {
++                    auto* m = projected->src[index];
++                    return ggml_view_2d(gc, m, m->ne[0], width, m->nb[1], i * width * m->nb[1]);
++                };
++                auto* scales = ggml_view_1d(gc, projected->src[3], width, i * width * sizeof(float));
++                ggml_tensor* inputs[] = {view_rows(0), projected->src[1], projected->src[2], scales, view_rows(4)};
++                auto* part = ggml_ext_op_create(gc, sd_ggml_w4_op(), inputs, 5, attr);
++                if (!part || !ggml_backend_supports_op(ctx->backend, part)) return {};
++                parts.push_back(ggml_reshape_3d(gc, part, head_dim, heads, part->ne[1]));
++            }
++            return parts;
++        }
++#endif
++
++
+         std::vector<ggml_tensor*> split_qkv(GGMLRunnerContext* ctx, ggml_tensor* projected) {
+             std::vector<ggml_tensor*> result;
+             for (int i = 0; i < 3; ++i) {
+@@ -390,6 +449,12 @@
+                     auto part  = project_packed_qkv(ctx, input);
+                     projected  = projected == nullptr ? part : ggml_concat(ctx->ggml_ctx, projected, part, 1);
+                 }
++#ifndef SD_USE_UPSTREAM_GGML
++                if (inputs.size() == 1) {
++                    auto split = separate_video_qkv(ctx, projected);
++                    if (!split.empty()) return split;
++                }
++#endif
+                 return split_qkv(ctx, projected);
+             }
+ 
+@@ -1115,6 +1180,16 @@
+             }
+             context = refine_context(ctx, context);
+ 
++            // A contiguous sequence slice already has the layout CONCAT needs.
++            // Put the embedding at a segment boundary so the first attention
++            // block can reuse the same workspace as all subsequent blocks.
++            const auto block0 = blocks.find("blocks.0");
++            auto first = block0 != blocks.end() ? std::dynamic_pointer_cast<TransformerBlock>(block0->second) : nullptr;
++            const bool compact = first && first->packed_video && config.hidden_size == 5376 &&
++                                 config.num_attention_heads == 56 && config.attention_head_dim == 128 &&
++                                 ctx->backend && ctx->flash_attn_enabled && !ctx->sage_attn_enabled &&
++                                 !ctx->weight_adapter && ggml_is_matrix(video_embeds) && ggml_is_contiguous(video_embeds) &&
++                                 video_embeds->ne[1] >= 4096 && compact_video_workspace() && sd_backend_is(ctx->backend, "CUDA");
+             ggml_tensor* h = nullptr;
+             auto append    = [&](ggml_tensor* value) {
+                 h = h == nullptr ? value : ggml_concat(ctx->ggml_ctx, h, value, 1);
+@@ -1143,10 +1218,13 @@
+                                           video_embeds,
+                                           1,
+                                           target_video_range.first,
+-                                          target_video_range.second));
++                                          target_video_range.second,
++                                          !compact));
+                 }
+             }
+             GGML_ASSERT(h != nullptr);
++            if (compact && h->op == GGML_OP_CONCAT && first->can_batch(ctx, h, segments))
++                sd::ggml_graph_cut::mark_graph_cut(h, "minimax_h3.embeddings", "hidden_states");
+ 
+             auto t_emb = time_embedding(ctx,
+                                         timestep_features,

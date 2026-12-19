@@ -1,0 +1,114 @@
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -29,6 +29,13 @@
+ #include "request.h"
+ #include "runtime/denoiser.hpp"
+ #include "runtime/image_preprocess.h"
++
++#include "core/wildimage_h3_export.h"
++
++static thread_local wildimage_h3_frame_cb h3_observer;
++extern "C" SD_API void wildimage_h3_observe_frames(wildimage_h3_frame_cb cb) noexcept {
++    h3_observer = cb;
++}
+ 
+ namespace sd::pipeline {
+ 
+@@ -1425,7 +1432,8 @@
+                     (int)video_latent.shape()[3]);
+         // auto z = sd::load_tensor_from_file_as_tensor<float>("ltx_vae_z.bin");
+         int64_t t4            = ggml_time_ms();
+-        PackedVideoOutput packed(request.frames, [&] { return sd->get_cancel_flag() == SD_CANCEL_ALL; });
++        PackedVideoOutput packed(request.frames, [&] { return sd->get_cancel_flag() == SD_CANCEL_ALL; },
++                                 sd->version == VERSION_MINIMAX_H3 ? h3_observer : nullptr);
+         sd::Tensor<float> vid = sd->decode_first_stage(video_latent, true, sd->version == VERSION_MINIMAX_H3 ? &packed : nullptr);
+         video_latent = {};
+         int64_t t5            = ggml_time_ms();
+diff --git a/examples/common/media_io.cpp b/examples/common/media_io.cpp
+--- a/examples/common/media_io.cpp
++++ b/examples/common/media_io.cpp
+@@ -1,4 +1,6 @@
+ #include "media_io.h"
++#include "../../src/core/wildimage_h3_export.h"
++#include "../../src/core/wildimage_h3_packets.h"
+ #include "generation_metadata.h"
+ #include "log.h"
+ #include "media_metadata.h"
+@@ -478,6 +480,30 @@
+     }
+     return false;
+ }
++
++namespace {
++using H3WebM = H3PacketPrefix<VideoPacket, encode_sd_image_to_vp8_frame>;
++thread_local std::unique_ptr<H3WebM> h3_packets;
++} // namespace
++
++WildImageEarlyWebM::WildImageEarlyWebM(bool enable, int quality) noexcept {
++    const auto* opt = std::getenv("WILDIMAGE_H3_EARLY_WEBM");
++    if (!enable || h3_packets || !std::getenv("WILDLLAMA_VIDEO_PROGRESS") ||
++        (opt && !std::strcmp(opt, "0"))) return;
++    try { h3_packets = std::make_unique<H3WebM>(quality); }
++    catch (...) { return; }
++    wildimage_h3_observe_frames([](const sd_image_t* frames, int written, int total) noexcept {
++        if (h3_packets) h3_packets->observe(frames, written, total);
++    });
++    active = true;
++}
++
++WildImageEarlyWebM::~WildImageEarlyWebM() {
++    if (active) {
++        wildimage_h3_observe_frames(nullptr);
++        h3_packets.reset();
++    }
++}
+ #endif
+ #endif
+ 
+@@ -1345,12 +1371,18 @@
+     };
+     // Future destruction waits for outstanding readers before releasing
+     // the workspace, including on an early encode or mux failure.
++    const int prefix = h3_packets ? h3_packets->matching(images, num_images, quality) : 0;
++    if (prefix) LOG_VERBOSE("MiniMax H3 prepared %d/%d VP8 packets during VAE decode", prefix, num_images);
+     std::array<std::future<VideoPacket>, 3> pending;
+     const int stride = ahead + 1;
+     for (int i = 0; i < num_images; ++i) {
+         VideoPacket frame;
+-        const int slot = i % stride;
+-        if (slot == 0) {
++        const int slot = (i - prefix) % stride;
++        if (i < prefix) {
++            const auto& entry = h3_packets->packets[i];
++            frame.payload = h3_packets->bytes.get() + entry.offset;
++            frame.size = entry.size;
++        } else if (slot == 0) {
+             for (int offset = 1; offset <= ahead && offset < num_images - i; ++offset) {
+                 try {
+                     pending[offset - 1] = std::async(std::launch::async, encode, i + offset);
+diff --git a/examples/cli/main.cpp b/examples/cli/main.cpp
+--- a/examples/cli/main.cpp
++++ b/examples/cli/main.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include "common/common.h"
+ #include "common/media_io.h"
++#include "core/wildimage_h3_export.h"
+ #include "common/resource_owners.hpp"
+ #include "image_metadata.h"
+ #include "../../thirdparty/json.hpp"
+@@ -1169,6 +1170,13 @@
+ 
+     sd_ctx_params_t sd_ctx_params = ctx_params.to_sd_ctx_params_t();
+ 
++#ifdef SD_USE_WEBM
++    WildImageEarlyWebM early_webm(cli_params.mode == VID_GEN &&
++                                 fs::u8path(cli_params.output_path).extension().u8string() == ".webm" &&
++                                 cli_params.output_path.find('%') == std::string::npos &&
++                                 (ctx_params.esrgan_path.empty() || gen_params.upscale_repeats <= 0),
++                                 cli_params.compression_quality);
++#endif
+     SDImageVec results;
+     int num_results             = 0;
+     sd_audio_t* generated_audio = nullptr;

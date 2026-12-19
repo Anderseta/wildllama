@@ -153,6 +153,67 @@ static void attention(ggml_backend_t gpu, int nq, int nk) {
     ggml_free(ctx);
 }
 
+// The H3 register kernel may overwrite its own Q tile only when its
+// consumer is the packed ConvRot projection. Compare the live INT8 rows,
+// padding and row scales to the standard out-of-place CuTe graph.
+static void projected_attention(ggml_backend_t gpu, int nq, int nk, int heads, int skip = 0, int trim_end = 0) {
+    constexpr int dim = 128;
+    auto* ctx = ggml_init({4 << 20, nullptr, true});
+    GGMLRunnerContext runner{};
+    runner.ggml_ctx = ctx;
+    runner.backend = gpu;
+    auto* q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, nq, heads);
+    auto* k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dim, nk, heads);
+    auto* v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dim, nk, heads);
+    auto* inputs = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+    GGML_ASSERT(inputs);
+    uint32_t seed = 64893;
+    for (auto* t : {q, k, v}) {
+        std::vector<float> values(ggml_nelements(t));
+        for (auto& f : values) {
+            seed = 1664525u * seed + 1013904223u;
+            f = (int(seed >> 16) - 32768) / 16384.f;
+        }
+        if (t == q) {
+            ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+        } else {
+            std::vector<ggml_fp16_t> half(values.size());
+            ggml_fp32_to_fp16_row(values.data(), half.data(), values.size());
+            ggml_backend_tensor_set(t, half.data(), 0, ggml_nbytes(t));
+        }
+    }
+    const int rows = nq - skip - trim_end;
+    const auto bytes = size_t((rows + 3) / 4 * 4) * heads * dim + size_t(rows) * sizeof(float);
+    std::vector<uint8_t> ref;
+    for (bool h3 : {false, true}) {
+        auto* a = ggml_flash_attn_ext(ctx, q, k, v, nullptr, 1.f / std::sqrt(float(dim)), 0.f, 0.f);
+        ggml_set_name(a, h3 ? "h3.video.flash" : "wan.bench.cute");
+        auto* scaled = ggml_reshape_2d(ctx, ggml_scale(ctx, a, 128.f), dim * heads, nq);
+        if (skip || trim_end)
+            scaled = ggml_view_2d(ctx, scaled, dim * heads, rows, scaled->nb[1], skip * scaled->nb[1]);
+        auto* result = ggml_ext_quantize_i8_convrot(&runner, scaled, 256);
+        GGML_ASSERT(result && ggml_nbytes(result) >= bytes);
+        auto* graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, result);
+        auto* pool = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(pool, graph));
+        for (int n = 0; n < 3; ++n) {
+            GGML_ASSERT(ggml_backend_graph_compute(gpu, graph) == GGML_STATUS_SUCCESS);
+            std::vector<uint8_t> actual(bytes);
+            ggml_backend_tensor_get(result, actual.data(), 0, bytes);
+            if (ref.empty()) {
+                GGML_ASSERT(std::any_of(actual.begin(), actual.end(), [](auto i) { return i != 0; }));
+                ref = actual;
+            }
+            GGML_ASSERT(actual == ref);
+        }
+        ggml_gallocr_free(pool);
+    }
+    ggml_backend_buffer_free(inputs);
+    ggml_free(ctx);
+    std::printf("H3 Flash and ConvRot %dx%dx%d rows [%d,%d) bit-exact\n", nq, nk, heads, skip, nq - trim_end);
+}
+
 int main() {
     if (!ggml_backend_reg_by_name("CPU")) ggml_backend_register(ggml_backend_cpu_reg());
     if (!ggml_backend_reg_by_name("CUDA")) ggml_backend_register(ggml_backend_cuda_reg());
@@ -166,5 +227,11 @@ int main() {
     attention(gpu, 2048, 4096);
     attention(gpu, 4096, 4096);
     attention(gpu, 4159, 4113);
+    projected_attention(gpu, 4096, 4096, 4);
+    projected_attention(gpu, 4159, 4113, 6);
+    projected_attention(gpu, 4097, 4160, 56);
+    projected_attention(gpu, 4159, 4159, 6, 24);
+    projected_attention(gpu, 4097, 4160, 4, 257);
+    projected_attention(gpu, 4096, 4096, 4, 21, 2); // A middle view must not use the suffix path.
     ggml_backend_free(gpu);
 }

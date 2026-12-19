@@ -402,6 +402,7 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
 }
 
 #include "core/wildimage_h3_epilogue.cuh"
+#include "core/wildimage_h3_border.cuh"
 #include "core/wildimage_h3_decoder.cuh"
 #include "core/wildimage_h3_rotary.cuh"
 #include "core/wildimage_qwen_rows.cuh"
@@ -410,6 +411,7 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
 
 void wildimage_register_fp8(ggml_backend_dev_t device) {
     wildimage_h3_epilogue::register_cuda(device);
+    wildimage_h3_border::register_cuda(device);
     wildimage_h3_decoder::register_cuda(device);
     wildimage_h3_rotary::register_cuda(device);
     wildimage_qwen_rows::register_cuda<false>(device);

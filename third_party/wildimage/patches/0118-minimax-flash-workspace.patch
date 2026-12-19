@@ -1,0 +1,178 @@
+diff --git a/src/core/cuda/cute_attention.cu b/src/core/cuda/cute_attention.cu
+--- a/src/core/cuda/cute_attention.cu
++++ b/src/core/cuda/cute_attention.cu
+@@ -368,7 +368,13 @@
+             }
+             copy_rows<false, false, FullDim>(float_copy, values, to_gO, output_id, p.nq - m_block * BM, p.dim);
+         } else {
+-            auto mO    = make_tensor(make_gmem_ptr(p.o + output_offset), make_shape(p.nq, p.dim), make_stride(p.heads * p.dim, _1{}));
++            // The register-Q grid assigns exactly one block per head/row
++            // tile. Its Q reads (including cp.async) are complete before the
++            // store. Preserve that same head-major layout when reusing Q.
++            const bool reuse = KeepQ && p.q == p.o;
++            const auto offset = reuse ? q_offset : output_offset;
++            const int stride = reuse ? p.dim : p.heads * p.dim;
++            auto mO    = make_tensor(make_gmem_ptr(p.o + offset), make_shape(p.nq, p.dim), make_stride(stride, _1{}));
+             auto gO    = local_tile(mO, Shape<Int<BM>, Int<D>>{}, make_coord(m_block, 0));
+             auto to_gO = global_threadO.partition_D(gO);
+             copy_rows<false, false, FullDim>(output_copy, output_regs, to_gO, output_id, p.nq - m_block * BM, p.dim);
+@@ -394,6 +400,7 @@
+     return __fadd_rn(__fadd_rn(__fadd_rn(a, b), c), d);
+ }
+ 
++template<bool HeadMajor>
+ static __global__ void quantize_attention(const half* src, int8_t* dst, float* scales, int64_t k, int64_t rows, float input_scale, float input_bias) {
+     const int64_t row = blockIdx.x;
+     const int tid     = threadIdx.x;
+@@ -401,7 +408,7 @@
+         return;
+     extern __shared__ float values[];
+     __shared__ float maxima[32];
+-    const half* src_row = src + row * k;
++    const half* src_row = src + row * (HeadMajor ? 128 : k);
+     int8_t* dst_row     = dst + row * k;
+     const int lane_id   = tid % 32;
+     {
+@@ -411,7 +418,10 @@
+             float v[8];
+ #pragma unroll
+             for (int j = 0; j < 8; ++j) {
+-                const float value = __fmaf_rn(__half2float(src_row[group * group_size + j * 32 + lane]), input_scale, input_bias);
++                // The same logical group of 256 spans two consecutive D128 heads.
++                const int64_t at = HeadMajor ? (group * 2 + j / 4) * rows * 128 + (j % 4) * 32 + lane
++                                             : group * group_size + j * 32 + lane;
++                const float value = __fmaf_rn(__half2float(src_row[at]), input_scale, input_bias);
+                 v[j]              = value * (1.0f / 16.0f);
+             }
+             // One logical warp owns H256, keeping every butterfly in registers.
+@@ -597,6 +607,18 @@
+     return ggml_graph_node(const_cast<ggml_cgraph*>(graph), index);
+ }
+ 
++static bool h3_register_queries(ggml_backend_dev_t device, const ggml_tensor* attn) {
++    const auto* q = attn->src[0];
++    if (q->ne[0] != 128 || q->ne[1] < 4096 || attn->src[1]->ne[1] < 4096 ||
++        std::strcmp(attn->name, "h3.video.flash") != 0) return false;
++    static const bool enabled = [] {
++        const auto* value = std::getenv("WILDIMAGE_H3_FLASH_REG_Q");
++        return fusion_enabled() && (!value || std::strcmp(value, "0"));
++    }();
++    const auto* gpu = cuda_device(device);
++    return enabled && gpu && gpu->properties.major == 12 && gpu->properties.minor == 0;
++}
++
+ static int output_fusion(ggml_backend_dev_t device, const ggml_cgraph* graph, int first) {
+     const auto* attn     = graph_node(graph, first);
+     const auto* previous = attn;
+@@ -608,8 +630,23 @@
+         if (node->src[0] != previous)
+             break;
+         if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE) {
+-            if (node->view_offs || !ggml_is_contiguous(node) || ggml_nelements(node) != ggml_nelements(attn))
++            if (!ggml_is_contiguous(node))
+                 break;
++            if (node->view_offs || ggml_nelements(node) != ggml_nelements(attn)) {
++                // After the last audiovisual block, only a suffix feeds ConvRot.
++                // Keep every Q, K and V, but avoid materializing the full F32
++                // tensor for a single contiguous view of complete output rows.
++                const auto* q = attn->src[0];
++                if (node->op != GGML_OP_VIEW || !h3_register_queries(device, attn) ||
++                    q->ne[3] != 1 || previous->view_offs || !ggml_is_matrix(previous) ||
++                    previous->ne[0] != q->ne[0] * q->ne[2] || previous->ne[1] != q->ne[1] ||
++                    !ggml_is_matrix(node) || node->ne[0] != previous->ne[0] ||
++                    node->ne[1] < 1 || node->ne[1] >= q->ne[1] ||
++                    node->view_offs != size_t(q->ne[1] - node->ne[1]) * previous->nb[1] ||
++                    first + count + 1 >= total ||
++                    !sd_ggml_convrot_describe(graph_node(graph, first + count + 1), &convrot_group))
++                    break;
++            }
+         } else if (node->op == GGML_OP_SCALE && !scaled) {
+             if (!ggml_is_contiguous(node) || !ggml_are_same_shape(previous, node))
+                 break;
+@@ -679,6 +716,8 @@
+     int index;
+     size_t offsets[4];
+     bool direct_output;
++    bool register_q;
++    bool reuse_q;
+ };
+ 
+ static bool attention_direct_input(const ggml_tensor* src) {
+@@ -691,7 +730,7 @@
+     return src->type == GGML_TYPE_F16 && ggml_is_contiguous(src) && (uintptr_t(owner->data) + offset) % 16 == 0;
+ }
+ 
+-static ggml_status attention_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void** state, size_t* workspace_size, void*) {
++static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace_size, void*) {
+     auto* plan  = new AttentionPlan{};
+     *state      = plan;
+     plan->index = ggml_ext_op_get(nodes[0]) == sd_ggml_i8_op() ? 5 : nodes[0]->op == GGML_OP_RMS_NORM ? 3
+@@ -700,8 +739,24 @@
+     const auto* attn    = nodes[plan->index];
+     const auto* dst     = nodes[count - 1];
+     plan->direct_output = dst->type == GGML_TYPE_F32 && !dst->data && !dst->buffer && !dst->view_src;
+-    size_t size         = 0;
++    plan->register_q = h3_register_queries(ggml_backend_get_device(backend), attn);
++    const auto* q = attn->src[0];
++    int group;
++    static const bool reuse = [] {
++        const auto* opt = std::getenv("WILDIMAGE_H3_REUSE_Q");
++        return !opt || std::strcmp(opt, "0");
++    }();
++    // Both slots are internal scratch. Never alias user inputs, K/V or a
++    // public F32 output. The following ConvRot kernel consumes this layout.
++    plan->reuse_q = reuse && plan->register_q && q->ne[3] == 1 &&
++                    sd_ggml_convrot_describe(dst, &group) && group == 256 &&
++                    dst->src[0]->ne[0] == q->ne[0] * q->ne[2] && ggml_nrows(dst->src[0]) <= q->ne[1];
++    size_t size = 0;
+     for (int i = 0; i < 4; ++i) {
++        if (i == 3 && plan->reuse_q) {
++            plan->offsets[i] = plan->offsets[0];
++            continue;
++        }
+         if ((i > 0 && i < 3 && attention_direct_input(attn->src[i])) || (i == 3 && plan->direct_output)) {
+             plan->offsets[i] = SIZE_MAX;
+             continue;
+@@ -808,18 +863,11 @@
+             error = attention_launch<112, true>(context, p, q->ne[3]);
+             break;
+         case 128:
+-            if (p.dim == 128 && p.nq >= 4096 && p.nk >= 4096 && std::strcmp(attn->name, "h3.video.flash") == 0) {
+-                static const bool enabled = [] {
+-                    const auto* value = std::getenv("WILDIMAGE_H3_FLASH_REG_Q");
+-                    return fusion_enabled() && (!value || std::strcmp(value, "0"));
+-                }();
+-                const auto* gpu = cuda_device(device);
+-                if (enabled && gpu && gpu->properties.major == 12 && gpu->properties.minor == 0) {
+-                    constexpr int shared = 2 * 64 * 128 * sizeof(half);
+-                    sd_fattn_cute::h3_register_q<<<dim3((p.nq + 63) / 64, q->ne[3], p.heads), 128, shared, stream>>>(p);
+-                    error = cudaGetLastError();
+-                    break;
+-                }
++            if (plan.register_q) {
++                constexpr int shared = 2 * 64 * 128 * sizeof(half);
++                sd_fattn_cute::h3_register_q<<<dim3((p.nq + 63) / 64, q->ne[3], p.heads), 128, shared, stream>>>(p);
++                error = cudaGetLastError();
++                break;
+             }
+             error = attention_launch<128>(context, p, q->ne[3]);
+             break;
+@@ -844,11 +892,15 @@
+         auto* packed = static_cast<int8_t*>(dst->data);
+         if (rows != padded_rows && cudaMemsetAsync(packed + width * rows, 0, width * (padded_rows - rows), stream) != cudaSuccess)
+             return GGML_STATUS_FAILED;
+-        if (cudaFuncSetAttribute(quantize_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
++        auto kernel = plan.reuse_q ? quantize_attention<true> : quantize_attention<false>;
++        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  int(cuda_device(device)->properties.sharedMemPerBlockOptin - 128)) != cudaSuccess)
+             return GGML_STATUS_FAILED;
+-        quantize_attention<<<rows, 256, width * sizeof(float), stream>>>(work[3], packed,
+-                                                                         reinterpret_cast<float*>(packed + width * padded_rows), width, rows, scale, bias);
++        // A suffix still has the original head stride in the aliased Q workspace.
++        const int64_t input_rows = ggml_nelements(attn) / width;
++        const int64_t first = (input_rows - rows) * (plan.reuse_q ? 128 : width);
++        kernel<<<rows, 256, width * sizeof(float), stream>>>(work[3] + first, packed,
++            reinterpret_cast<float*>(packed + width * padded_rows), width, input_rows, scale, bias);
+     } else {
+         copy_from_half<<<(ggml_nelements(attn) + 255) / 256, 256, 0, stream>>>(work[3], static_cast<float*>(dst->data), ggml_nelements(attn), scale, bias, dst->op == GGML_OP_SCALE);
+     }

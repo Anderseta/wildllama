@@ -1,0 +1,47 @@
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -14,6 +14,7 @@
+ #include "model/common/rope.hpp"
+ #include "model/diffusion/dit.hpp"
+ #include "core/wildimage_h3_frames.h"
++#include "core/wildimage_h3_border.h"
+ #include "core/wildimage_h3_epilogue.h"
+ #include "core/wildimage_h3_decoder.h"
+ #include "core/wildimage_h3_rope.h"
+@@ -87,6 +88,12 @@
+               temporal_padding(padding) {}
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
++#ifndef SD_USE_UPSTREAM_GGML
++            if (temporal_padding == std::tuple{1, 1, 1} && ctx->backend && sd_backend_is(ctx->backend, "CUDA")) {
++                if (auto* padded = wildimage_h3_border::make(ctx->ggml_ctx, ctx->backend, x, 1))
++                    return Conv3d::forward(ctx, padded);
++            }
++#endif
+             auto reflect_pad = [&](ggml_tensor* value, int dim, int amount) {
+                 for (int i = 0; i < amount; ++i) {
+                     GGML_ASSERT(value->ne[dim] > 1);
+@@ -167,14 +174,21 @@
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            auto conv = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv"]);
+             if (spatial_stride == 2) {
++#ifndef SD_USE_UPSTREAM_GGML
++                if (conv->temporal_padding == std::tuple{1, 0, 0} && ctx->backend && sd_backend_is(ctx->backend, "CUDA")) {
++                    if (auto* padded = wildimage_h3_border::make(ctx->ggml_ctx, ctx->backend, x, 0))
++                        return conv->Conv3d::forward(ctx, padded);
++                }
++#endif
+                 GGML_ASSERT(x->ne[0] > 1 && x->ne[1] > 1);
+                 auto right  = ggml_ext_slice(ctx, x, 0, x->ne[0] - 2, x->ne[0] - 1);
+                 x           = ggml_concat(ctx->ggml_ctx, x, right, 0);
+                 auto bottom = ggml_ext_slice(ctx, x, 1, x->ne[1] - 2, x->ne[1] - 1);
+                 x           = ggml_concat(ctx->ggml_ctx, x, bottom, 1);
+             }
+-            return std::dynamic_pointer_cast<CausalConv3d>(blocks["conv"])->forward(ctx, x);
++            return conv->forward(ctx, x);
+         }
+     };
+ 

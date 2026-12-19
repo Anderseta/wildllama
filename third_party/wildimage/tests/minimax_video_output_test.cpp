@@ -11,6 +11,40 @@ using Clock = std::chrono::steady_clock;
 
 static void require(bool condition) { if (!condition) std::abort(); }
 
+static void observer_lifetime() {
+    static int ready, aborted, completed;
+    auto observe = [](const sd_image_t* frames, int written, int total) noexcept {
+        if (!frames) {
+            if (written == 0) {
+                require(total == 0);
+                ++aborted;
+            } else {
+                require(written == total && total == ready);
+                ++completed;
+            }
+            ready = 0;
+            return;
+        }
+        require(written == ++ready && written <= total);
+        for (int i = 0; i < written; ++i) require(frames[i].data && frames[i].data[0] == i + 1);
+    };
+    {
+        PackedVideoOutput out(3, [] { return false; }, observe);
+        auto publish = [&](int value) {
+            require(out.append_rgb(8, 8, 6, [=](uint8_t* dst, size_t size) { std::memset(dst, value, size); }));
+        };
+        publish(1);
+        require(!out.take(nullptr));
+        out.reset();
+        for (int i = 1; i <= 4; ++i) publish(i);
+        auto* frames = out.take(nullptr);
+        require(frames && ready == 0 && completed == 1);
+        free_sd_images(frames, 3);
+        publish(1);
+    }
+    require(ready == 0 && aborted == 2 && completed == 1);
+}
+
 static void rotations(int w, int h, int t, bool image, bool benchmark = false) {
     auto time = [=](int64_t i) { return ((i + 0.5f) / t * 2.f - 1.f) * 6.28318530717958647692f; };
     auto space = [](int64_t i, int64_t n) { return ((i + 0.5f) / n * 2.f - 1.f) * 6.28318530717958647692f; };
@@ -60,6 +94,7 @@ static sd_image_t* decode(bool pack, int w, int h, int count, int tail, int limi
 }
 
 int main(int argc, char** argv) {
+    observer_lifetime();
     if (argc == 2) {
         if (!std::strcmp(argv[1], "rope")) {
             for (int i = 0; i < 5; ++i) rotations(32,24,7,false,true);

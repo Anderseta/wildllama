@@ -150,7 +150,7 @@ static Measurement run(ggml_backend_t backend, int references, bool grouped, boo
     if (av != Audiovisual::Off) {
         first = av == Audiovisual::OutputSpans ? MiniMaxH3::final_output_suffix(spans, true, video, audio) : 0;
     }
-    auto output = block.forward(&runner, x, t, spans, pe, first, target_queries);
+    auto output = block.forward(&runner, x, t, spans, pe, first, target_queries, /*split_video=*/false);
     if (av != Audiovisual::Off) {
         // Read the audio and video through the same remapped ranges as the two heads.
         auto a = ggml_ext_slice(&runner, output, 1, audio.start, audio.end);

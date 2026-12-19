@@ -1,5 +1,8 @@
 // Build with NVCC for SM80+ using the patched WildImage src and CUTLASS include paths.
 #include "core/cuda/w4_mma.h"
+#if CUDART_VERSION >= 12000
+#include "core/wildimage_h3_w4.cuh"
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -75,7 +78,28 @@ static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = 
         check(cudaGetLastError());
         check(cudaMemcpy(result.data(), dy, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
     };
+    // Force panel tails with a small K, including non-power-of-two strides,
+    // a partial row group, the largest finite scales and a zero codebook.
+    auto panels = [&](const std::vector<float>& expected) {
+#if CUDART_VERSION >= 12000
+        if (!wide || n % 128 || !wildimage_h3_w4::available()) return;
+        using namespace wildimage_h3_w4;
+        void* scratch = nullptr;
+        check(cudaMalloc(&scratch, size_t(panel_width(k) / 128) * (k / 64) * sizeof(Slice)));
+        const size_t bytes = expected.size() * sizeof(float);
+        check(cudaMemset(dy, 0xff, bytes));
+        check(wildimage_h3_w4::launch(nullptr, rows, n, k, scratch, dw, dx, ds, dcb, dc, dr, b, dy));
+        std::vector<float> actual(expected.size());
+        check(cudaMemcpy(actual.data(), dy, bytes, cudaMemcpyDeviceToHost));
+        check(cudaFree(scratch));
+        if (std::memcmp(actual.data(), expected.data(), bytes)) {
+            std::fprintf(stderr, "H3 panel mismatch for %d x %d x %d\n", rows, n, k);
+            std::exit(1);
+        }
+#endif
+    };
     launch(wide, output);
+    panels(output);
     for (int row = 0; row < rows; ++row) {
         for (int col = 0; col < n; ++col) {
             float acc = 0;
@@ -109,6 +133,7 @@ static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = 
             check(cudaMemcpy(dcb, cb.data(), cb.size() * sizeof(float), cudaMemcpyHostToDevice));
             launch(false, reference);
             launch(true, output);
+            panels(reference);
             if (std::memcmp(reference.data(), output.data(), output.size() * sizeof(float))) {
                 std::fprintf(stderr, "W4A8 codebook mismatch for %d x %d x %d, factor=%g\n", rows, n, k, factor);
                 std::exit(1);
@@ -122,6 +147,13 @@ static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = 
 }
 
 int main() {
+#if CUDART_VERSION >= 12000
+    using wildimage_h3_w4::scratch_bytes;
+    if (scratch_bytes(4095, 7168, 5376) || scratch_bytes(4096, 5376, 4096) ||
+        scratch_bytes(4096, 7167, 5376) || !scratch_bytes(4096, 7168, 5376) ||
+        !scratch_bytes(32750, 5376, 7168) || !scratch_bytes(8192, 28672, 5376) ||
+        scratch_bytes(8192, 5376, 14336) != 53760U * 1024) return 1;
+#endif
     using sd_w4_mma::use_wide;
     if (!use_wide(true, 1024, 5376, 14336) || use_wide(false, 1024, 5376, 14336) ||
         use_wide(true, 384, 5376, 14336) || !use_wide(true, 385, 5376, 14336) ||
@@ -152,5 +184,6 @@ int main() {
     compare(129, 160, 320, true, false, true);
     compare(385, 256, 512, true, true, true);
     compare(257, 160, 192, false, true, true);
+    compare(17, 4096 + 128, 192, true, false, true);
     std::puts("W4A8 CUDA vs scalar reference: bit-exact");
 }

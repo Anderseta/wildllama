@@ -2,12 +2,17 @@
 
 #ifndef SD_USE_UPSTREAM_GGML
 #include "ggml-ext.h"
+#include "core/ggml_extensions.h"
 
 namespace wildimage_h3_values {
 // Small inputs are cheaper on the original graph. Contiguous Flash inputs
 // also retain the backend's existing attention fusion.
 inline bool worth_packing(const ggml_tensor* v, bool sage) {
-    return ggml_nelements(v) >= (1 << 20) && (sage || !ggml_is_contiguous(v));
+    if (ggml_nelements(v) < (1 << 20)) return false;
+    // A separate W4 projection is contiguous but isn't adjacent to Flash.
+    // Pack once rather than materializing an additional scaled F32 matrix.
+    return sage || !ggml_is_contiguous(v) ||
+           (v->view_src && ggml_ext_op_get(v->view_src) == sd_ggml_w4_op());
 }
 
 // H3 audiovisual V is [128, heads, tokens]. Both attention backends consume

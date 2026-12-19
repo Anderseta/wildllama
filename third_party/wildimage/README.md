@@ -399,10 +399,60 @@ Run `minimax_device_epilogues_test --striped-tail` for the stripe boundaries,
 clip at the configured geometry so the energy comparison covers the
 segmented transformer and the full video decoder.
 
+### MiniMax H3 video in revision 79
+
+Patches 0117–0120 keep the sampling schedule, attention span, precision
+and output format. Each switch below accepts `0` to isolate the previous
+path. Leave it unset for automatic selection.
+
+* `WILDIMAGE_H3_SPLIT_QKV` lets large W4A8 Flash Attention blocks read
+  three views of the original projection and share one quantized input.
+  `WILDIMAGE_H3_VIDEO_WORKSPACE` separates the embedding from the first
+  block and prepares ordinary feed-forward inputs before their projections.
+* `WILDIMAGE_H3_JOIN_CONVROT` writes eligible video activations and row
+  scales directly into ConvRot storage. It preserves the normalization
+  reduction order and handles stripes that cross a prefix or timestep
+  boundary. Other shapes keep the two-stage graph.
+* `WILDIMAGE_H3_W4_PANELS` expands a bounded panel of weights once for
+  many rows on the wide CUDA path. The extra workspace is at most
+  52.5 MiB and can be reused by other operations. The codebook, group
+  scales and FP32 accumulation order stay the same.
+* `WILDIMAGE_H3_REUSE_Q` lets the SM120 register kernel overwrite its
+  private query tile after the last read. ConvRot consumes the head-major
+  result directly. The register kernel can also compute the requested
+  suffix without a full FP32 output. It retains every key and value.
+  Set `WILDIMAGE_H3_FLASH_REG_Q=0` to disable the register kernel.
+* `WILDIMAGE_H3_DECODER_COMPACT` lets the SM120 video decoder consume
+  the original FP16 GEMM results directly. Fused epilogues widen values
+  in registers. Residuals remain FP32. An explicit cuBLAS compute type
+  keeps the standard projection path.
+* `WILDIMAGE_H3_EARLY_WEBM` uses one CPU worker to encode completed RGB
+  frames during decoding. It reserves host budget before starting and
+  keeps up to 32 MiB of VP8 data. The muxer writes packets and audio in
+  order and encodes any remaining frames. Cancellation, retry and teardown
+  join the worker before releasing the frames.
+* `WILDIMAGE_H3_ENCODER_BORDER` prepares spatial reflection and causal
+  zero frames together for the H3 video encoder. This avoids separate
+  concatenations for each channel. Run `minimax_encoder_border_test` to
+  compare both border layouts with the original graph.
+
+Run `minimax_flash_key_test` with and without query reuse. Check partial
+tiles with `minimax_w4a8_test`, compare packed rows and decoder outputs
+with `minimax_join_convrot_test` and `minimax_compact_decoder_test`,
+and exercise packet and frame lifetimes
+with `minimax_early_webm_test` and `minimax_video_output_test`.
+
 To compare video builds, use identical model files, prompts, references,
 seed, attention backend and memory limits. Report process time separately
-from staging and sampling. Compare both decoded streams with FFmpeg
-`framemd5`, and repeat with a smaller VRAM budget to cover segmented runs.
+from staging and sampling. Run the following check from this directory
+with FFmpeg on PATH. It compares both compressed packets and decoded
+frames, including audio and timestamps. Pass the final frame count after
+trimming. Repeat with a smaller VRAM budget to cover segmented runs.
+
+```sh
+python tests/minimax_video_parity.py before.webm after.webm --frames 141
+```
+
 For thermal comparisons, record the change in the GPU energy counter per
 clip, initial and peak temperature, fan speed and time above a fixed
 temperature. Lower energy per clip can coexist with full power during
