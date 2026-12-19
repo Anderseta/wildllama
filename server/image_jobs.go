@@ -408,6 +408,9 @@ func (v *imageService) install(job *imageJob) error {
 func (v *imageService) updateDownload(job *imageJob, progress imagegen.DownloadProgress) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if job.Phase == "cancelling" {
+		return
+	}
 	job.Phase = progress.Phase
 	job.Progress = imageProgress{Current: progress.Completed, Total: progress.Total, Message: progress.Message,
 		Role: progress.Role, Filename: progress.Filename, FileIndex: progress.FileIndex, FileCount: progress.FileCount}
@@ -1004,23 +1007,41 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 		sessionID := c.Query("session_id")
 		queueSummary := summary && requestID == "" && sessionID == ""
 		compact := queueSummary && c.Query("compact") == "true"
+		historyLimit := 0
+		if raw := c.Query("history_limit"); raw != "" {
+			var err error
+			historyLimit, err = strconv.Atoi(raw)
+			if !compact || err != nil || historyLimit < 1 || historyLimit > 200 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "history_limit requires a compact queue and must be between 1 and 200"})
+				return
+			}
+		}
 		v.mu.Lock()
 		capacity := len(v.jobs)
 		if limit > 0 && limit < capacity {
 			capacity = limit
 		}
 		jobs := make([]*imageJob, 0, capacity)
-		more, units := false, 0
+		more, units, finished := false, 0, 0
 		for i := len(v.jobs) - 1; i >= 0; i-- {
 			if isVideoJob(v.jobs[i]) || queueSummary && v.jobs[i].HistoryCleared {
 				continue
 			}
 			if (requestID == "" || v.jobs[i].RequestID == requestID) && (sessionID == "" || v.jobs[i].SessionID == sessionID) {
 				source := v.jobs[i]
+				// The history budget applies across pages. Never hide an active
+				// generation behind a burst of newer imports or cancellations.
+				terminal := historyLimit > 0 && imageTerminal(source.Status)
+				if terminal {
+					finished++
+				}
 				if paged && before != "" {
 					if source.ID == before {
 						before = ""
 					}
+					continue
+				}
+				if terminal && finished > historyLimit {
 					continue
 				}
 				// Cap snapshot work under the mutex. Enforce the actual encoded
@@ -1209,6 +1230,16 @@ func (v *imageService) writeJob(c *gin.Context, status int, job *imageJob) {
 	c.JSON(status, gin.H{"job": response})
 }
 
+func imageJobResponseLocked(job *imageJob, metadataOnly bool) *imageJob {
+	if !metadataOnly || len(job.Results) == 0 {
+		return cloneImageJobLocked(job)
+	}
+	meta := *job
+	meta.ResultCount = len(meta.Results)
+	meta.Result, meta.Results = nil, nil
+	return cloneImageJobLocked(&meta)
+}
+
 func (s *Server) imageJobHandler(c *gin.Context) {
 	v := s.imageService()
 	start, err := strconv.Atoi(c.Query("results_from"))
@@ -1233,12 +1264,8 @@ func (s *Server) imageJobHandler(c *gin.Context) {
 				c.JSON(http.StatusOK, gin.H{"images": assets, "session_id": owner, "count": count})
 				return
 			}
-			response := cloneImageJobLocked(job)
+			response := imageJobResponseLocked(job, c.Query("metadata_only") == "true")
 			v.mu.Unlock()
-			if c.Query("metadata_only") == "true" && len(response.Results) > 0 {
-				response.ResultCount = len(response.Results)
-				response.Result, response.Results = nil, nil
-			}
 			c.JSON(200, gin.H{"job": response})
 			return
 		}
@@ -1256,7 +1283,7 @@ func (s *Server) imageCancelHandler(c *gin.Context) {
 		}
 		if job.cancel != nil && !imageTerminal(job.Status) {
 			job.cancel()
-			if job.Status == "running" && job.Kind == "generate" && job.SessionID != "" && job.Phase != "cancelling" {
+			if job.Status == "running" && !isVideoJob(job) && job.Phase != "cancelling" {
 				job.trackImagePhase("cancelling", time.Now())
 				job.Phase = "cancelling"
 				job.Progress.Message = ""
@@ -1282,7 +1309,11 @@ func (s *Server) imageCancelHandler(c *gin.Context) {
 				return
 			}
 		}
-		response := cloneImageJobLocked(job)
+		// A cancellation ACK must fit the polling budget even for a nearly
+		// finished 1000-image batch. Chat can still ingest up to one page of
+		// outputs immediately; later polls reconcile the complete list.
+		compact := c.Query("compact") == "true" && (job.SessionID == "" || len(job.Results) > 32)
+		response := imageJobResponseLocked(job, compact)
 		v.mu.Unlock()
 		c.JSON(200, gin.H{"job": response})
 		return

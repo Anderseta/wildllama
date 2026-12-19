@@ -1,13 +1,74 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/ollama/ollama/imagegen"
 	"github.com/stretchr/testify/require"
 )
+
+func TestImageQueueActiveOutsideHistoryBudget(t *testing.T) {
+	_, service, router, _, _ := newImageBatchTestService(t)
+	service.jobs = []*imageJob{
+		{ID: "running", Kind: "generate", Status: "running"},
+		{ID: "waiting", Kind: "generate", Status: "queued"},
+	}
+	for n := range 25 {
+		service.jobs = append(service.jobs, &imageJob{ID: fmt.Sprint(n), Kind: "import", Status: "completed"})
+	}
+	service.jobs = append(service.jobs, &imageJob{ID: "cleared", Status: "completed", HistoryCleared: true}, &imageJob{ID: "video", Kind: "video", Status: "running"})
+	const path = "/api/images/jobs?summary=true&compact=true&paged=true&history_limit="
+	get := func(query string) []imageJob {
+		t.Helper()
+		r := imageTestHTTP(router, "GET", path+query, nil, "")
+		require.Equal(t, 200, r.Code)
+		var result struct{ Jobs []imageJob }
+		require.NoError(t, json.Unmarshal(r.Body.Bytes(), &result))
+		return result.Jobs
+	}
+	page := get("20")
+	require.Len(t, page, 22)
+	require.Equal(t, "24", page[0].ID)
+	require.Equal(t, "5", page[19].ID)
+	require.Equal(t, "waiting", page[20].ID)
+	require.Equal(t, "running", page[21].ID)
+	require.Equal(t, page[20:], get("20&before=5"))
+	require.Equal(t, 400, imageTestHTTP(router, "GET", path+"0", nil, "").Code)
+}
+
+func TestImageQueueCancelWithoutSessionIsCompactAndSticky(t *testing.T) {
+	_, service, router, _, _ := newImageBatchTestService(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	job := &imageJob{ID: "batch", Kind: "generate", Status: "running", Phase: "sampling", cancel: cancel,
+		Progress: imageProgress{Current: 3, Total: 8, SamplingCurrent: 3, SamplingTotal: 8}}
+	for i := range 998 {
+		job.Results = append(job.Results, imageAsset{JobID: job.ID, BatchIndex: i + 1, Path: strings.Repeat("x", 2400)})
+	}
+	job.Result = &job.Results[0]
+	service.jobs = []*imageJob{job}
+	reply := imageTestHTTP(router, "POST", "/api/images/jobs/batch/cancel?compact=true", nil, "")
+	require.Equal(t, 200, reply.Code)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Less(t, reply.Body.Len(), 4096)
+	var ack struct{ Job imageJob }
+	require.NoError(t, json.Unmarshal(reply.Body.Bytes(), &ack))
+	require.Equal(t, "cancelling", ack.Job.Phase)
+	require.Equal(t, 998, ack.Job.ResultCount)
+	require.Empty(t, ack.Job.Results)
+	require.Nil(t, ack.Job.Result)
+	require.Len(t, job.Results, 998)
+	require.NotNil(t, job.Result)
+	service.update(job, "sampling", "late", 4, 8)
+	service.updateDownload(job, imagegen.DownloadProgress{Phase: "late"})
+	require.Equal(t, "cancelling", job.Phase)
+	require.Zero(t, job.Progress.SamplingCurrent)
+	require.Zero(t, job.Progress.Total)
+}
 
 func TestImageQueueCompactAndChatPagination(t *testing.T) {
 	_, v, router, _, _ := newImageBatchTestService(t)
