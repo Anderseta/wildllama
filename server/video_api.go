@@ -84,6 +84,7 @@ func (p videoProfile) validate(mode string) error {
 }
 
 type videoRecord struct {
+	FrameAssetID      string    `json:"frame_asset_id,omitempty"`
 	AttentionUsed     string    `json:"attention_used,omitempty"`
 	GenerationSeconds float64   `json:"generation_seconds,omitempty"`
 	ID                string    `json:"id"`
@@ -114,6 +115,10 @@ func (v *imageService) registerVideoResult(job *imageJob, result imagegen.Result
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	stored := storedVideo{videoRecord: r}
+	if v.assets[job.ParentAssetID].VideoFrame {
+		r.FrameAssetID = job.ParentAssetID
+		stored.FrameAssetID = r.FrameAssetID
+	}
 	stored.fromJob(job)
 	if err := writeImageJSON(v.videoRecordPath(job.ID), stored); err != nil {
 		return err
@@ -495,6 +500,9 @@ func (v *imageService) clearVideoHistory(id string) (int, gin.H) {
 				}
 			}
 		}
+		if job.Kind == "video" && job.VideoFile == nil {
+			v.releaseVideoFramesLocked(job.ParentAssetID)
+		}
 		return 200, gin.H{"cleared": true}
 	}
 	return 404, gin.H{"error": "Tentativa de vídeo não encontrada."}
@@ -546,6 +554,10 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	}
 	v.mu.Unlock()
 	// Replaying an accepted request above is independent of subsequent profile edits.
+	if req.PreparedFrame && req.Asset != "" && !exists {
+		c.JSON(http.StatusGone, gin.H{"error": "video_frame_missing", "message": "Envie novamente o primeiro quadro."})
+		return
+	}
 	p, err := v.videoProfileSnapshot(mode, recipe, c.Request.Header.Values(videoRevisionHeader), nil)
 	if err != nil {
 		videoProfileError(c, err)

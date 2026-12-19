@@ -794,8 +794,10 @@ type EmbedRequest struct {
 
 // EmbedResponse is the response from [Client.Embed].
 type EmbedResponse struct {
-	Model      string      `json:"model"`
-	Embeddings [][]float32 `json:"embeddings"`
+	Model string `json:"model"`
+	// Digest of the selected local manifest, in the same form as /api/tags.
+	ModelDigest string      `json:"model_digest,omitempty"`
+	Embeddings  [][]float32 `json:"embeddings"`
 
 	TotalDuration   time.Duration `json:"total_duration,omitempty"`
 	LoadDuration    time.Duration `json:"load_duration,omitempty"`
@@ -1313,7 +1315,13 @@ func (opts *Options) FromMap(m map[string]any) error {
 				return fmt.Errorf("reasoning_budget must be an integer between -1 and 2097152")
 			}
 		}
-		if key == "kv_cache_initial_tokens" && val != nil {
+		if key == "kv_cache_initial_tokens" {
+			// A request may opt out of the manifest override. Zero is an
+			// explicit full allocation and cannot represent automatic KV.
+			if val == nil {
+				opts.KVCacheInitialTokens = nil
+				continue
+			}
 			n, err := parseKVCacheInitialTokensOption(val)
 			if err != nil {
 				return err

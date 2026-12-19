@@ -2,10 +2,71 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestImageQueueCompactAndChatPagination(t *testing.T) {
+	_, v, router, _, _ := newImageBatchTestService(t)
+	for i := 0; i < 6; i++ {
+		job := &imageJob{ID: fmt.Sprint(i), SessionID: "chat", Status: "completed", Generation: &imageGenerationSummary{Count: 1000}}
+		for j := 0; j < 1000; j++ {
+			job.Results = append(job.Results, imageAsset{JobID: job.ID, BatchIndex: j + 1, Path: strings.Repeat("x", 300)})
+		}
+		job.Result = &job.Results[0]
+		v.jobs = append(v.jobs, job)
+	}
+	type response struct {
+		Jobs   []imageJob
+		Before string `json:"next_before"`
+	}
+	get := func(url string) response {
+		t.Helper()
+		reply := imageTestHTTP(router, "GET", "/api/images/jobs?paged=true&"+url, nil, "")
+		require.Equal(t, 200, reply.Code)
+		require.Less(t, reply.Body.Len(), 2<<20)
+		var page response
+		require.NoError(t, json.Unmarshal(reply.Body.Bytes(), &page))
+		return page
+	}
+	summary := get("summary=true&compact=true&limit=20")
+	require.Len(t, summary.Jobs, 6)
+	require.Empty(t, summary.Jobs[0].Results)
+	require.Equal(t, 1000, summary.Jobs[0].Result.BatchIndex)
+	require.Equal(t, 1000, summary.Jobs[0].ResultCount)
+	require.Equal(t, 1000, summary.Jobs[0].BatchCount)
+	require.Equal(t, 1, v.jobs[5].Result.BatchIndex)
+	for cursor, index := "", 5; index >= 0; {
+		page := get("session_id=chat&before=" + cursor)
+		require.NotEmpty(t, page.Jobs)
+		for _, job := range page.Jobs {
+			require.Equal(t, fmt.Sprint(index), job.ID)
+			require.Len(t, job.Results, 1000)
+			index--
+		}
+		cursor = page.Before
+		require.Equal(t, index >= 0, cursor != "")
+	}
+	for i := range v.jobs[5].Results {
+		v.jobs[5].Results[i].Path = strings.Repeat("y", 2600)
+	}
+	oversize := get("session_id=chat&limit=1")
+	require.Equal(t, 1000, oversize.Jobs[0].ResultCount)
+	require.Nil(t, oversize.Jobs[0].Result)
+	meta := imageTestHTTP(router, "GET", "/api/images/jobs/5?metadata_only=true", nil, "")
+	require.Equal(t, 200, meta.Code)
+	require.Contains(t, meta.Body.String(), `"result_count":1000`)
+	require.NotContains(t, meta.Body.String(), `"results"`)
+	reply := imageTestHTTP(router, "GET", "/api/images/jobs/5?results_from=992", nil, "")
+	var tail struct{ Images []imageAsset }
+	require.NoError(t, json.Unmarshal(reply.Body.Bytes(), &tail))
+	require.Len(t, tail.Images, 8)
+	require.Equal(t, 1000, tail.Images[7].BatchIndex)
+	require.Equal(t, 409, imageTestHTTP(router, "GET", "/api/images/jobs?paged=true&session_id=chat&before=missing", nil, "").Code)
+}
 
 func TestImageSamplingCountersSurviveComponentTransitions(t *testing.T) {
 	v := &imageService{}

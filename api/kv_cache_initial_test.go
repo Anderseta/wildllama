@@ -8,6 +8,22 @@ import (
 	"testing"
 )
 
+func TestKVCacheInitialTokensResetInheritedValue(t *testing.T) {
+	opts := DefaultOptions()
+	for _, value := range []any{8192, 0, nil} {
+		if err := opts.FromMap(map[string]any{"kv_cache_initial_tokens": value}); err != nil {
+			t.Fatal(err)
+		}
+		if value == nil {
+			if opts.KVCacheInitialTokens != nil {
+				t.Fatal("explicit null failed to restore automatic KV")
+			}
+		} else if opts.KVCacheInitialTokens == nil || *opts.KVCacheInitialTokens != value {
+			t.Fatalf("lost explicit KV %v", value)
+		}
+	}
+}
+
 func TestKVCacheInitialTokensPrecedenceAndIdentity(t *testing.T) {
 	clearGPUExecutionEnvironment(t)
 	t.Setenv("OLLAMA_KV_CACHE_INITIAL_TOKENS", "")

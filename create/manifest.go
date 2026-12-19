@@ -236,6 +236,11 @@ func ApplyModelfileLayers(layers []manifest.Layer, opts ModelfileLayerOptions) (
 			}
 		}
 		maps.Copy(parameters, opts.Parameters)
+		// Wildllama profiles use an explicit null to remove just this inherited
+		// override. Omission preserves it and numeric zero forces full KV.
+		if value, reset := opts.Parameters["kv_cache_initial_tokens"]; reset && value == nil {
+			delete(parameters, "kv_cache_initial_tokens")
+		}
 		layers = removeLayersByMediaType(layers, "application/vnd.ollama.image.params")
 
 		var b bytes.Buffer

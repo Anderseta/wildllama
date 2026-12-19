@@ -343,7 +343,9 @@ func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch 
 			continue
 		}
 		input, ok := v.assets[ref]
-		if ok && input.Input && !used[ref] {
+		// A dedicated video frame may belong to a clip older than v.jobs.
+		// Only releaseVideoFramesLocked checks the complete archive.
+		if ok && input.Input && !input.VideoFrame && !used[ref] {
 			if !validImageDeletionAsset(input) {
 				return nil, errImageAssetIdentity
 			}

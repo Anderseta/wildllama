@@ -177,6 +177,9 @@ type imageJob struct {
 	PersistenceError    string                  `json:"persistence_error,omitempty"`
 	Result              *imageAsset             `json:"result,omitempty"`
 	Results             []imageAsset            `json:"results,omitempty"`
+	ResultCount         int                     `json:"result_count,omitempty"`
+	PublishedCount      int                     `json:"published_count,omitempty"`
+	BatchCount          int                     `json:"count,omitempty"`
 	DeletedAssetIDs     []string                `json:"deleted_asset_ids,omitempty"`
 	Generation          *imageGenerationSummary `json:"generation,omitempty"`
 	ParentAssetID       string                  `json:"parent_asset_id,omitempty"`
@@ -199,6 +202,7 @@ type imageJob struct {
 
 type imageService struct {
 	videoArchive      map[string]videoRecord
+	badVideoRecords   bool
 	videoRevision     uint64
 	videoDeleteOpen   bool
 	shutdownMu        sync.Mutex
@@ -338,6 +342,7 @@ func (s *Server) imageService() *imageService {
 		service.scrubDeletedVideoHistory()
 		service.loadDeletedImageSessions()
 		service.loadImageAssetDeletions()
+		service.releaseVideoFramesLocked()
 		if err := service.backfillImageMetadata(); err != nil {
 			service.configError = "Cannot preserve image generation metadata: " + err.Error()
 		}

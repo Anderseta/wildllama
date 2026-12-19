@@ -25,6 +25,7 @@ func cloneImageJobLocked(job *imageJob) *imageJob {
 	}
 	copy.ResumeStep = job.resumableStep()
 	copy.Results = append([]imageAsset(nil), job.Results...)
+	copy.DeletedAssetIDs = append([]string(nil), job.DeletedAssetIDs...)
 	copy.RestoreErrors = append([]string(nil), job.RestoreErrors...)
 	copy.Timings = job.imageTimingSnapshot(time.Now())
 	if job.Memory != nil {

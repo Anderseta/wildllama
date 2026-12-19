@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,6 +22,7 @@ type imageAssetRecord struct {
 	imageAsset
 	OutputRoot        string                   `json:"output_root"`
 	Input             bool                     `json:"input,omitempty"`
+	VideoFrame        bool                     `json:"video_frame,omitempty"`
 	UploadFingerprint string                   `json:"upload_fingerprint,omitempty"`
 	ReferenceAssetIDs []string                 `json:"reference_asset_ids,omitempty"`
 	DeletionCompleted bool                     `json:"deletion_completed,omitempty"`
@@ -996,28 +998,58 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 			}
 		}
 		summary := c.Query("summary") == "true"
+		paged := c.Query("paged") == "true"
+		before := c.Query("before")
+		requestID := c.Query("request_id")
+		sessionID := c.Query("session_id")
+		queueSummary := summary && requestID == "" && sessionID == ""
+		compact := queueSummary && c.Query("compact") == "true"
 		v.mu.Lock()
 		capacity := len(v.jobs)
 		if limit > 0 && limit < capacity {
 			capacity = limit
 		}
 		jobs := make([]*imageJob, 0, capacity)
-		requestID := c.Query("request_id")
-		sessionID := c.Query("session_id")
-		queueSummary := summary && requestID == "" && sessionID == ""
+		more, units := false, 0
 		for i := len(v.jobs) - 1; i >= 0; i-- {
 			if isVideoJob(v.jobs[i]) || queueSummary && v.jobs[i].HistoryCleared {
 				continue
 			}
 			if (requestID == "" || v.jobs[i].RequestID == requestID) && (sessionID == "" || v.jobs[i].SessionID == sessionID) {
 				source := v.jobs[i]
+				if paged && before != "" {
+					if source.ID == before {
+						before = ""
+					}
+					continue
+				}
+				// Cap snapshot work under the mutex. Enforce the actual encoded
+				// byte budget after unlocking, including variable-length prompts.
+				if paged && units >= 1500 {
+					more = true
+					break
+				}
 				if summary {
 					// Do not copy profile/prompt metadata only to discard it.
 					value := *source
 					value.Generation = nil
+					if compact {
+						value.ResultCount = len(source.Results)
+						if value.ResultCount > 0 {
+							value.Result = &source.Results[value.ResultCount-1]
+						} else if source.Result != nil {
+							value.ResultCount = 1
+						}
+						value.PublishedCount = value.ResultCount + len(source.DeletedAssetIDs)
+						if source.Generation != nil {
+							value.BatchCount = source.Generation.Count
+						}
+						value.Results, value.DeletedAssetIDs = nil, nil
+					}
 					source = &value
 				}
 				job := cloneImageJobLocked(source)
+				units += 12 + len(job.Results) + len(job.DeletedAssetIDs)
 				jobs = append(jobs, job)
 				if limit > 0 && len(jobs) >= limit {
 					break
@@ -1026,6 +1058,44 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 		}
 		revision := v.galleryRevision
 		v.mu.Unlock()
+		if paged {
+			if before != "" {
+				c.JSON(http.StatusConflict, gin.H{"error": "image job cursor expired"})
+				return
+			}
+			page := make([]json.RawMessage, 0, len(jobs))
+			remaining := (2 << 20) - 1024
+			for _, job := range jobs {
+				data, err := json.Marshal(job)
+				if err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+					return
+				}
+				if len(page) > 0 && len(data)+1 > remaining {
+					more = true
+					break
+				}
+				// Very long paths can make even one 1000-output job too big.
+				// Preserve its metadata and let the caller page just its assets.
+				if len(data)+1 > remaining && len(job.Results) > 0 {
+					job.ResultCount = len(job.Results)
+					job.Results, job.Result = nil, nil
+					data, err = json.Marshal(job)
+					if err != nil || len(data)+1 > remaining {
+						c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "image job metadata exceeds the page budget"})
+						return
+					}
+				}
+				page = append(page, data)
+				remaining -= len(data) + 1
+			}
+			result := gin.H{"jobs": page, "gallery_revision": revision, "history_clear_supported": true}
+			if more {
+				result["next_before"] = jobs[len(page)-1].ID
+			}
+			c.JSON(http.StatusOK, result)
+			return
+		}
 		c.JSON(200, gin.H{"jobs": jobs, "gallery_revision": revision, "history_clear_supported": true})
 		return
 	}
@@ -1141,11 +1211,34 @@ func (v *imageService) writeJob(c *gin.Context, status int, job *imageJob) {
 
 func (s *Server) imageJobHandler(c *gin.Context) {
 	v := s.imageService()
+	start, err := strconv.Atoi(c.Query("results_from"))
+	paged := c.Query("results_from") != ""
+	if paged && (err != nil || start < 0) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid image result offset"})
+		return
+	}
 	v.mu.Lock()
 	for _, job := range v.jobs {
 		if job.ID == c.Param("id") {
+			if paged {
+				if start >= len(job.Results) {
+					v.mu.Unlock()
+					c.JSON(http.StatusConflict, gin.H{"error": "image results changed"})
+					return
+				}
+				count := len(job.Results)
+				assets := append([]imageAsset(nil), job.Results[start:min(start+32, count)]...)
+				owner := job.SessionID
+				v.mu.Unlock()
+				c.JSON(http.StatusOK, gin.H{"images": assets, "session_id": owner, "count": count})
+				return
+			}
 			response := cloneImageJobLocked(job)
 			v.mu.Unlock()
+			if c.Query("metadata_only") == "true" && len(response.Results) > 0 {
+				response.ResultCount = len(response.Results)
+				response.Result, response.Results = nil, nil
+			}
 			c.JSON(200, gin.H{"job": response})
 			return
 		}

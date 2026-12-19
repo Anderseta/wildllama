@@ -53,6 +53,36 @@ func TestApplyModelfileLayersIncludesParameters(t *testing.T) {
 	}
 }
 
+func TestApplyModelfileLayersKVReset(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	layers, err := ApplyModelfileLayers(nil, ModelfileLayerOptions{
+		Parameters: map[string]any{"kv_cache_initial_tokens": 8192, "num_ctx": 131072},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		override map[string]any
+		want     any
+	}{
+		{map[string]any{"num_ctx": 131072}, float64(8192)},
+		{map[string]any{"kv_cache_initial_tokens": 0}, float64(0)},
+		{map[string]any{"kv_cache_initial_tokens": nil}, nil},
+	} {
+		layers, err = ApplyModelfileLayers(layers, ModelfileLayerOptions{Parameters: tc.override})
+		if err != nil || len(layers) != 1 {
+			t.Fatalf("unexpected layers: %v, %v", layers, err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(readManifestLayerString(t, layers[0])), &got); err != nil {
+			t.Fatal(err)
+		}
+		if kv, ok := got["kv_cache_initial_tokens"]; ok != (tc.want != nil) || kv != tc.want || got["num_ctx"] != float64(131072) {
+			t.Fatalf("unexpected effective parameters: %v", got)
+		}
+	}
+}
+
 func TestApplyModelfileLayersOverlaysInheritedValues(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 

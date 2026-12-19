@@ -119,6 +119,11 @@ func imageBatchOutputName(filename string) bool {
 
 func (s *Server) imageUploadHandler(c *gin.Context) {
 	requestID, sessionID := c.Query("request_id"), c.Query("session_id")
+	videoFrame := c.Query("video_frame") == "true"
+	if videoFrame && (requestID == "" || sessionID != "") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "video frames require an upload request_id and no chat session"})
+		return
+	}
 	if requestID != "" && !imageSafeID(requestID) || len(sessionID) > 256 || !utf8.ValidString(sessionID) || strings.ContainsAny(sessionID, "\x00\r\n") || len(c.Request.URL.Query()["request_id"]) > 1 || len(c.Request.URL.Query()["session_id"]) > 1 {
 		c.JSON(400, gin.H{"error": "invalid image upload request_id or session_id"})
 		return
@@ -285,6 +290,10 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 	}
 	if requestID != "" {
 		asset.UploadFingerprint = fingerprint
+	}
+	if videoFrame {
+		asset.VideoFrame = true
+		asset.GeneratedAtMS = time.Now().UnixMilli()
 	}
 	v.mu.Lock()
 	if err := ctx.Err(); err != nil {

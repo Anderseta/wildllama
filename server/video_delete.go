@@ -48,7 +48,15 @@ func (v *imageService) deleteVideosLocked(clips []videoRecord) error {
 	if err := writeImageJSON(v.videoDeletionPath(), tx); err != nil {
 		return rollback(err)
 	}
-	return v.finishVideoDeletionLocked(tx)
+	if err := v.finishVideoDeletionLocked(tx); err != nil {
+		return err
+	}
+	frames := make([]string, 0, len(clips))
+	for _, clip := range clips {
+		frames = append(frames, clip.FrameAssetID)
+	}
+	v.releaseVideoFramesLocked(frames...)
+	return nil
 }
 
 func (tx videoDeletion) moveOutput(clip videoRecord, stage bool) error {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -28,11 +29,11 @@ func (s *Server) versionHandler(c *gin.Context) {
 		if len(requested) > 1024 || !name.IsValid() || !name.IsFullyQualified() {
 			check["error"] = "invalid_model"
 		} else if mf, err := manifest.ParseNamedManifest(name); err == nil {
-			check["digest"] = mf.Digest()
+			check["digest"] = strings.TrimPrefix(mf.SelectedDigest(), "sha256:")
 		} else {
 			check["error"] = "model_unavailable"
 		}
 		protocol["profile_check"] = check
 	}
-	c.JSON(http.StatusOK, gin.H{"version": version.Version, "capabilities": []string{"runner_env", "num_ubatch", "embedding_batch", "gpu_exclusive", "gpu_vram_limit_mib", "gpu_diagnostics", "live_activity", "moe_runtime", "kv_cache_initial_tokens", "reasoning_budget", "huggingface_catalog", "download_cleanup", "model_disk_headroom"}, "wildllama": protocol})
+	c.JSON(http.StatusOK, gin.H{"version": version.Version, "capabilities": []string{"runner_env", "num_ubatch", "embedding_batch", "embedding_model_digest", "gpu_exclusive", "gpu_vram_limit_mib", "gpu_diagnostics", "live_activity", "moe_runtime", "kv_cache_initial_tokens", "kv_cache_reset", "reasoning_budget", "huggingface_catalog", "download_cleanup", "model_disk_headroom"}, "wildllama": protocol})
 }

@@ -125,6 +125,15 @@ func (s *Server) imageBatchOutputsHandler(c *gin.Context) {
 	// for archived jobs. Equal legacy indices keep their existing ID order.
 	slices.SortStableFunc(outputs, func(a, b imageAsset) int { return cmp.Compare(a.BatchIndex, b.BatchIndex) })
 	c.Header("Cache-Control", "no-store")
+	if raw := c.Query("results_from"); raw != "" {
+		start, err := strconv.Atoi(raw)
+		if err != nil || start < 0 || start > len(outputs) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid image result offset"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"images": outputs[start:min(start+32, len(outputs))], "count": len(outputs)})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"images": outputs})
 }
 

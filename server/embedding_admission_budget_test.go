@@ -80,13 +80,23 @@ func TestLowMemoryEmbeddingAdmissionUsesActualOutput(t *testing.T) {
 					}
 					if !large {
 						var result struct {
-							Embeddings [][]float32 `json:"embeddings"`
-							Data       []struct {
+							ModelDigest string      `json:"model_digest"`
+							Embeddings  [][]float32 `json:"embeddings"`
+							Data        []struct {
 								Embedding []float32 `json:"embedding"`
 							} `json:"data"`
 						}
 						if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 							t.Fatal(err)
+						}
+						if endpoint == "/api/embed" {
+							mf, err := manifest.ParseNamedManifest(model.ParseName("embedding-budget"))
+							if err != nil {
+								t.Fatal(err)
+							}
+							if result.ModelDigest == "" || result.ModelDigest != strings.TrimPrefix(mf.SelectedDigest(), "sha256:") {
+								t.Fatalf("wrong embedding identity: %q", result.ModelDigest)
+							}
 						}
 						if endpoint == "/v1/embeddings" {
 							for _, item := range result.Data {

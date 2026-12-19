@@ -1225,8 +1225,15 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 
 	checkpointLoaded := time.Now()
 
+	// Bind the receipt to the manifest used for this request. A download can
+	// replace the named tag while the runner is still processing the batch.
+	modelDigest := m.ManifestDigest
+	if modelDigest == "" {
+		modelDigest = m.Digest
+	}
+	modelDigest = strings.TrimPrefix(modelDigest, "sha256:")
 	if len(input) == 0 {
-		writeModelResponse(c, api.EmbedResponse{Model: req.Model, Embeddings: [][]float32{}})
+		writeModelResponse(c, api.EmbedResponse{Model: req.Model, ModelDigest: modelDigest, Embeddings: [][]float32{}})
 		return
 	}
 
@@ -1410,6 +1417,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 
 	resp := api.EmbedResponse{
 		Model:           req.Model,
+		ModelDigest:     modelDigest,
 		Embeddings:      embeddings,
 		TotalDuration:   time.Since(checkpointStart),
 		LoadDuration:    checkpointLoaded.Sub(checkpointStart),

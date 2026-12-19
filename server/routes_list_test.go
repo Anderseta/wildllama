@@ -322,6 +322,10 @@ func TestListShowsPreferredManifestListChild(t *testing.T) {
 	if listed[0].Digest != selected.SelectedDigest() {
 		t.Fatalf("listed digest = %s, want selected digest %s", listed[0].Digest, selected.SelectedDigest())
 	}
+	probe := versionProbe(t, &s, "", "test-list:latest")["profile_check"].(map[string]any)
+	if probe["digest"] != listed[0].Digest {
+		t.Fatalf("profile probe disagrees with the selected model in /api/tags: %v", probe)
+	}
 
 	wantSizes := map[string]int64{
 		strings.TrimPrefix(ggufManifest.BlobDigest(), "sha256:"): ggufConfig.Size + sharedBlob.Size + ggufBlob.Size,

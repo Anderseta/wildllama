@@ -145,6 +145,7 @@ func (v *imageService) loadVideoGalleryLocked() error {
 		return err
 	}
 	archive := make(map[string]videoRecord, len(entries))
+	v.badVideoRecords = false
 	for _, e := range entries {
 		if id, pending := strings.CutSuffix(e.Name(), ".removing"); pending && imageSafeID(id) && !e.IsDir() {
 			path := filepath.Join(v.root, "video-records", e.Name())
@@ -167,6 +168,7 @@ func (v *imageService) loadVideoGalleryLocked() error {
 		r, err := v.readVideo(id)
 		if err != nil {
 			slog.Warn("unreadable video gallery entry", "id", id, "error", err)
+			v.badVideoRecords = true
 			continue
 		}
 		archive[id] = r.videoRecord
