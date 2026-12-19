@@ -363,6 +363,54 @@ func TestVideoProfileRevisionProtectsWritesAndStartsButAllowsReplay(t *testing.T
 	require.Equal(t, p.Frames, svc.jobs[0].Video.Frames)
 }
 
+func TestMiniMaxVideoNormalProjectionAndPromptEdits(t *testing.T) {
+	for _, normal := range []bool{false, true} {
+		name := "windows-only"
+		if normal {
+			name = "normal-and-windows"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, svc, router, _, runner := newImageTestService(t)
+			runner.wait = true
+			runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxLiveProjection: true, MiniMaxNormalProjection: normal}
+			p := defaultMiniMaxVideoProfile()
+			weights := svc.config.Profiles[0].DiffusionModel
+			p.Diffusion, p.VAE, p.Encoder, p.AudioVAE = weights, weights, weights, weights
+			path := "?mode=t2v&recipe=" + p.Recipe
+			body, err := json.Marshal(p)
+			require.NoError(t, err)
+			saved := imageTestHTTP(router, "PUT", "/api/videos/config"+path, body, "application/json")
+			require.Equal(t, 200, saved.Code, saved.Body.String())
+			for _, id := range []string{"left", "right"} {
+				runner.entered = make(chan struct{})
+				prompt := "Pássaro no céu\nFly " + id
+				body, err := json.Marshal(map[string]string{"request_id": id, "prompt": prompt})
+				require.NoError(t, err)
+				res := imageTestHTTP(router, "POST", "/api/videos/jobs"+path, body, "application/json")
+				require.Equal(t, 202, res.Code, res.Body.String())
+				select {
+				case <-runner.entered:
+				case <-time.After(3 * time.Second):
+					t.Fatal(imageTestHTTP(router, "GET", "/api/videos/jobs", nil, "").Body.String())
+				}
+				job := svc.jobs[len(svc.jobs)-1]
+				require.Equal(t, prompt, runner.request.Prompt)
+				require.False(t, runner.request.Video.LongEnabled())
+				require.Equal(t, normal, runner.request.VideoProjection != nil)
+				q := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true&projection="+job.ID, nil, "")
+				require.Equal(t, normal, bytes.Contains(q.Body.Bytes(), []byte(`"can_project":true`)))
+				require.NotContains(t, q.Body.String(), "Pássaro")
+				imageTestHTTP(router, "POST", "/api/videos/jobs/"+job.ID+"/cancel", nil, "")
+				require.Eventually(t, func() bool {
+					svc.mu.Lock()
+					defer svc.mu.Unlock()
+					return imageTerminal(job.Status) && job.projection == nil
+				}, 3*time.Second, 10*time.Millisecond)
+			}
+		})
+	}
+}
+
 func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 	for _, name := range []string{"pause-then-close", "close-running", "before-first-window"} {
 		t.Run(name, func(t *testing.T) {

@@ -235,9 +235,12 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	conditioningProfile.ID = ""
 	conditioningProfile.ModelID = ""
 	if request.Video != nil {
-		// The video encoder uses its own prompt template. I2V pixels are
-		// fingerprinted above and again by the native conditioning key.
+		// Keep separate sessions for edits to a clip even when the opening
+		// frame is reused. Only the namespace digest reaches the runner.
+		// Native code still checks the final templated text and pixels.
 		conditioningProfile.ModelID = profile.ModelID
+		components["video-prompt"] = request.Prompt
+		components["video-negative"] = request.NegativePrompt
 	}
 	encoded, err := json.Marshal(struct {
 		Schema     int               `json:"schema"`

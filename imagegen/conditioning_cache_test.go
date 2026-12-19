@@ -43,7 +43,18 @@ func TestMiniMaxVideoPromptNamespace(t *testing.T) {
 	ref := filepath.Join(dir, "frame.png")
 	req.ReferenceImages = []string{ref}
 	putModel(t, ref, []byte("frame A"))
+	req.Prompt = "Scene\nVento à esquerda."
 	first := cacheKey(req)
+	edited := req
+	edited.Prompt = "Scene\nVento à direita."
+	if cacheKey(edited) == first {
+		t.Fatal("changing the second line with the same first frame must isolate video conditioning")
+	}
+	edited = req
+	edited.NegativePrompt = "rain"
+	if cacheKey(edited) == first || cacheKey(req) != first {
+		t.Fatal("negative prompt edits must be isolated without invalidating exact retries")
+	}
 	putModel(t, ref, []byte("frame B"))
 	if first == key || cacheKey(req) == first {
 		t.Fatal("a changed video reference must miss the previous conditioning namespace")

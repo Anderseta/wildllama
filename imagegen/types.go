@@ -169,6 +169,7 @@ type RunnerStatus struct {
 	ConditioningCacheSupported   bool   `json:"conditioning_cache_supported"`
 	MiniMaxVideoWindows          bool   `json:"minimax_video_windows,omitempty"`
 	MiniMaxLiveProjection        bool   `json:"minimax_live_projection,omitempty"`
+	MiniMaxNormalProjection      bool   `json:"minimax_normal_projection,omitempty"`
 	MiniMaxWindowPrompts         bool   `json:"minimax_window_prompts,omitempty"`
 	MiniMaxVideoStaging          bool   `json:"minimax_video_staging,omitempty"`
 	RAMBudgetSupported           bool   `json:"ram_budget_supported"`

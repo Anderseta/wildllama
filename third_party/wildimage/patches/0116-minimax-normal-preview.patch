@@ -1,0 +1,48 @@
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2457,6 +2457,6 @@
+     auto* h3 = wild_h3::active && version == VERSION_MINIMAX_H3
+                    ? dynamic_cast<H3AVFlowDenoiser*>(denoiser.get()) : nullptr;
+-    WildH3Preview live_preview(h3 ? std::getenv("WILDLLAMA_H3_PREVIEW") : nullptr);
++    WildH3Preview live_preview(version == VERSION_MINIMAX_H3 ? std::getenv("WILDLLAMA_H3_PREVIEW") : nullptr);
+     const bool packed_h3 = h3 && h3->video_channels == 24 && denoise_mask.empty() &&
+                            init_latent.dim() == 5 && init_latent.shape()[3] > 24 && init_latent.shape()[4] == 1 &&
+                            !noise.empty() && noise.shape() == init_latent.shape();
+@@ -2941,16 +2941,27 @@
+         output.pred = cache_runtime.spectrum_enabled ? denoised : std::move(denoised);
+         if (live_preview.requested() && !output.pred.empty() && output.pred.dim() == 5) {
+             const auto& shape = output.pred.shape();
+-            const auto& plan = *wild_h3::active;
+-            const int w = plan.index;
+-            if (shape[3] >= 24 && shape[2] == plan.local_t && w >= 0 && w < int(plan.windows.size())) {
+-                const int start = plan.windows[w].v / 5 * 17;
+-                const int from = plan.motion && w ? plan.windows[w-1].v / 5 * 17 + plan.width : start;
+-                live_preview.publish(output.pred.data(), int(shape[0]), int(shape[1]), plan.local_t,
+-                                     plan.video_prefix(), w + 1, step, int(steps), from,
+-                                     std::min(plan.requested, start + plan.width),
+-                                     minimax_latent_rgb_proj, minimax_latent_rgb_bias);
++            if (!wild_h3::active) {
++                // A normal clip has no window plan or locked motion prefix. Its first
++                // 24 planes contain the whole video, before any packed audio.
++                if (shape[3] >= 24 && shape[4] == 1 && shape[2] >= 2 && shape[2] <= 107 && (shape[2] - 2) % 5 == 0) {
++                    const int time = int(shape[2]);
++                    live_preview.publish(output.pred.data(), int(shape[0]), int(shape[1]), time, 0,
++                                         1, step, int(steps), 0, latent_frames_to_video_frames(time),
++                                         minimax_latent_rgb_proj, minimax_latent_rgb_bias);
++                }
++            } else if (h3) {
++                const auto& plan = *wild_h3::active;
++                const int w = plan.index;
++                if (shape[3] >= 24 && shape[2] == plan.local_t && w >= 0 && w < int(plan.windows.size())) {
++                    const int start = plan.windows[w].v / 5 * 17;
++                    const int from = plan.motion && w ? plan.windows[w-1].v / 5 * 17 + plan.width : start;
++                    live_preview.publish(output.pred.data(), int(shape[0]), int(shape[1]), plan.local_t,
++                                         plan.video_prefix(), w + 1, step, int(steps), from,
++                                         std::min(plan.requested, start + plan.width),
++                                         minimax_latent_rgb_proj, minimax_latent_rgb_bias);
++                }
+             }
+         }
+         return output;
+     };

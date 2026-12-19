@@ -37,6 +37,14 @@ int main() {
     // Only the 24 video planes, every second pixel and no locked history.
     for(int c=0;c<24;++c) for(int f=0;f<15;++f) for(int y=0;y<24;++y) for(int x=0;x<32;++x)
         assert(*pixels++ == latent[((c*t+13+2*f)*h+2*y)*w+2*x]);
+    // Normal I2V and T2V use all 42 time slices for a 141-frame clip.
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(view),1);
+    tap.publish(latent.data(),w,h,t,0,1,3,8,0,141,weights,bias);
+    assert(words[0]==2 && words[3]==21 && words[4]==1 && words[5]==3);
+    assert(words[6]==8 && words[7]==0 && words[8]==141);
+    pixels=reinterpret_cast<const float*>(view+384);
+    for(int c=0;c<24;++c) for(int f=0;f<21;++f) for(int y=0;y<24;++y) for(int x=0;x<32;++x)
+        assert(*pixels++ == latent[((c*t+1+2*f)*h+2*y)*w+2*x]);
     constexpr int trials=300;
     const auto start=std::chrono::steady_clock::now();
     for (int i=0;i<trials;++i) send(0);

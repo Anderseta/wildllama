@@ -648,7 +648,8 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		if job.Video.LongEnabled() && !status.MiniMaxVideoWindows {
 			return errors.New("atualize o motor de mídia para habilitar vídeo longo no MiniMax")
 		}
-		if job.Video.LongEnabled() && profile.IsMiniMaxVideo() && status.MiniMaxLiveProjection {
+		if profile.IsMiniMaxVideo() && status.MiniMaxLiveProjection &&
+			(job.Video.LongEnabled() || status.MiniMaxNormalProjection) {
 			// Optional, independent from the checkpoint. If shared memory is
 			// unavailable keep running the original generation without a viewer.
 			if preview := imagegen.NewVideoProjection(); preview != nil {
