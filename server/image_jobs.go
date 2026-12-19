@@ -1258,13 +1258,41 @@ func (s *Server) stopImageJobs() {
 }
 
 func (s *Server) shutdownMedia() error {
+	return s.prepareMediaShutdown(false, "")
+}
+
+var errMediaBusy = errors.New("Há uma geração, transferência ou inferência em andamento. Aguarde a conclusão antes de reiniciar o Wildllama.")
+
+func (v *imageService) mediaBusyLocked() bool {
+	for _, j := range v.jobs {
+		if j.executing || !imageTerminal(j.Status) {
+			return true
+		}
+	}
+	return false
+}
+
+// shutdownMu serializes the entire transition, including recovery. A desktop
+// ticket expires if the caller disappears between checkpointing and exit.
+func (s *Server) prepareMediaShutdown(idleOnly bool, ticket string) error {
 	v := s.imageService()
 	v.shutdownMu.Lock()
 	defer v.shutdownMu.Unlock()
 	v.mu.Lock()
 	if v.closed {
 		v.mu.Unlock()
-		return v.saveVideoCheckpoints()
+		if ticket != "" && ticket != v.shutdownTicket {
+			return errMediaBusy
+		}
+		v.clearShutdownTicket()
+		return v.completeMediaShutdown(ticket)
+	}
+	if idleOnly {
+		// Reserve admission while the job mutex still excludes enqueue/resume.
+		if v.mediaBusyLocked() || !v.gate.closeIfIdle() {
+			v.mu.Unlock()
+			return errMediaBusy
+		}
 	}
 	v.closed = true
 	v.shutdownCancel()
@@ -1288,5 +1316,49 @@ func (s *Server) shutdownMedia() error {
 	}
 	v.mu.Unlock()
 	v.workers.Wait()
-	return v.saveVideoCheckpoints()
+	return v.completeMediaShutdown(ticket)
+}
+
+func (v *imageService) completeMediaShutdown(ticket string) error {
+	if err := v.saveVideoCheckpoints(); err != nil {
+		v.reopenMedia()
+		return err
+	}
+	if ticket != "" {
+		v.shutdownTicket = ticket
+		v.shutdownTimer = time.AfterFunc(2*time.Minute, func() { v.abortMediaShutdown(ticket) })
+	}
+	return nil
+}
+
+func (v *imageService) clearShutdownTicket() {
+	if v.shutdownTimer != nil {
+		v.shutdownTimer.Stop()
+		v.shutdownTimer = nil
+	}
+	v.shutdownTicket = ""
+}
+
+func (v *imageService) abortMediaShutdown(ticket string) bool {
+	v.shutdownMu.Lock()
+	defer v.shutdownMu.Unlock()
+	if ticket == "" || ticket != v.shutdownTicket {
+		return false
+	}
+	v.clearShutdownTicket()
+	v.reopenMedia()
+	return true
+}
+
+// Workers have drained the closed channels. Recreate only the dispatch
+// state, preserving saved steps and any checkpoint still held in memory.
+func (v *imageService) reopenMedia() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.ctx, v.shutdownCancel = context.WithCancel(context.Background())
+	v.queue = make(chan *imageJob, cap(v.queue))
+	v.transferQueue = nil
+	v.workerStarted, v.transferStarted = false, false
+	v.gate.reopen()
+	v.closed = false
 }

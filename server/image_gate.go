@@ -156,12 +156,36 @@ func (g *imageGPUGate) exclusive(ctx context.Context, owner string) (func(), err
 
 func (g *imageGPUGate) shutdown() {
 	g.mu.Lock()
+	g.shutdownLocked()
+	g.mu.Unlock()
+}
+
+func (g *imageGPUGate) shutdownLocked() {
 	g.closed = true
 	g.writer = ""
 	g.sharedOwner = ""
 	g.shared.Store(false)
 	g.notifyLocked()
-	g.mu.Unlock()
+}
+
+func (g *imageGPUGate) closeIfIdle() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.readers != 0 || g.waitingReaders != 0 || len(g.writers) > 0 || g.writer != "" || g.sharedOwner != "" {
+		return false
+	}
+	g.shutdownLocked()
+	return true
+}
+
+func (g *imageGPUGate) reopen() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	// All media workers have joined. Outstanding HTTP readers still own
+	// their original leases and must be counted until they release them.
+	g.writers = nil
+	g.closed = false
+	g.notifyLocked()
 }
 
 func (g *imageGPUGate) coexist(owner string) error {

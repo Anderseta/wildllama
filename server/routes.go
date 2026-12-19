@@ -3105,7 +3105,9 @@ func (s *Server) PsHandler(c *gin.Context) {
 		return cmp.Compare(j.ExpiresAt.Unix(), i.ExpiresAt.Unix())
 	})
 
-	c.JSON(http.StatusOK, api.ProcessResponse{Models: models})
+	// Preserve the /api/ps model schema. Automatic limits are known only
+	// after the first device discovery in the scheduler.
+	c.JSON(http.StatusOK, gin.H{"models": models, "max_loaded_models": s.sched.runnerLimit.Load()})
 }
 
 func toolCallId() string {

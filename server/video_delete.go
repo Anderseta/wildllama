@@ -1,0 +1,221 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+)
+
+// One writer under imageService.mu. Journal only IDs. Stage each file by
+// renaming it on its own volume, then publish a single durable commit.
+type videoDeletion struct {
+	Token     string
+	IDs       []string
+	Committed bool
+}
+
+func (v *imageService) videoDeletionPath() string {
+	return filepath.Join(v.root, "video-delete.json")
+}
+
+func (v *imageService) deleteVideosLocked(clips []videoRecord) error {
+	tx := videoDeletion{Token: newImageID()}
+	for _, clip := range clips {
+		tx.IDs = append(tx.IDs, clip.ID)
+	}
+	if err := writeImageJSON(v.videoDeletionPath(), tx); err != nil {
+		return err
+	}
+	v.videoDeleteOpen = true
+	rollback := func(err error) error {
+		tx.Committed = false
+		return errors.Join(fmt.Errorf("não foi possível preparar a exclusão dos vídeos: %w", err), v.finishVideoDeletionLocked(tx))
+	}
+	for _, clip := range clips {
+		record := v.videoRecordPath(clip.ID)
+		if err := os.Rename(record, record+"."+tx.Token); err != nil {
+			return rollback(err)
+		}
+		if err := tx.moveOutput(clip, true); err != nil {
+			return rollback(err)
+		}
+	}
+	tx.Committed = true
+	if err := writeImageJSON(v.videoDeletionPath(), tx); err != nil {
+		return rollback(err)
+	}
+	return v.finishVideoDeletionLocked(tx)
+}
+
+func (tx videoDeletion) moveOutput(clip videoRecord, stage bool) error {
+	root, err := openVideoRoot(clip)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	name := filepath.Join(clip.ID, "video.webm")
+	staged := name + "." + tx.Token
+	if tx.Committed {
+		if err := root.Remove(staged); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		_ = root.Remove(clip.ID) // only if empty
+		return nil
+	}
+	if !stage {
+		name, staged = staged, name
+	}
+	info, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("arquivo de vídeo inválido: %s", clip.ID)
+	}
+	if _, err := root.Lstat(staged); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("destino já existe ou está inacessível: %s", clip.ID)
+	}
+	return root.Rename(name, staged)
+}
+
+func (v *imageService) recoverVideoDeletionLocked() error {
+	if !v.videoDeleteOpen {
+		return nil
+	}
+	data, err := os.ReadFile(v.videoDeletionPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		v.videoDeleteOpen = false
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var tx videoDeletion
+	if err := json.Unmarshal(data, &tx); err != nil {
+		return err
+	}
+	if !imageSafeID(tx.Token) || len(tx.IDs) == 0 {
+		return errors.New("registro de exclusão inválido")
+	}
+	for _, id := range tx.IDs {
+		if !imageSafeID(id) {
+			return errors.New("identificador de vídeo inválido")
+		}
+	}
+	return v.finishVideoDeletionLocked(tx)
+}
+
+func (v *imageService) finishVideoDeletionLocked(tx videoDeletion) error {
+	if tx.Committed {
+		ids := make(map[string]bool, len(tx.IDs))
+		for _, id := range tx.IDs {
+			ids[id] = true
+			delete(v.videoArchive, id)
+		}
+		v.videoRevision++
+		for i, j := range v.jobs {
+			if ids[j.ID] && j.Kind == "video" {
+				if err := j.dropVideoCheckpoint(); err != nil {
+					return err
+				}
+				v.jobs[i] = videoTombstone(j)
+			}
+		}
+		if err := v.persistJobsLocked(); err != nil {
+			return err
+		}
+	}
+	var failures error
+	for _, id := range tx.IDs {
+		if err := v.finishVideoFile(tx, id); err != nil {
+			failures = errors.Join(failures, err)
+		}
+	}
+	if failures != nil {
+		if tx.Committed {
+			return fmt.Errorf("vídeos excluídos, limpeza de arquivos pendente: %w", failures)
+		}
+		return fmt.Errorf("restauração de vídeos pendente: %w", failures)
+	}
+	if err := os.Remove(v.videoDeletionPath()); err != nil {
+		return err
+	}
+	v.videoDeleteOpen = false
+	return nil
+}
+
+func (v *imageService) finishVideoFile(tx videoDeletion, id string) error {
+	record := v.videoRecordPath(id)
+	pending := record + "." + tx.Token
+	clip, err := v.readVideoFile(id, pending)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = tx.moveOutput(clip.videoRecord, false); err != nil {
+		return err
+	}
+	if tx.Committed {
+		if err = removeVideoState(v.root, id); err != nil {
+			return err
+		}
+		return os.Remove(pending)
+	}
+	if _, err = os.Lstat(record); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("registro já existe ou está inacessível: %s", id)
+	}
+	return os.Rename(pending, record)
+}
+
+func removeVideoState(root, id string) error {
+	err := os.Remove(filepath.Join(root, "job-state", id+".json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// Keep only enough to recognize a previously accepted request on replay.
+func videoTombstone(j *imageJob) *imageJob {
+	return &imageJob{ID: j.ID, Kind: j.Kind, RequestID: j.RequestID, Fingerprint: j.Fingerprint,
+		Status: j.Status, Phase: j.Status, HistoryCleared: true}
+}
+
+func (v *imageService) scrubDeletedVideoHistory() {
+	if v.videoDeleteOpen || v.jobHistoryError != nil {
+		return
+	}
+	changed := false
+	for i, j := range v.jobs {
+		if j.Kind != "video" || !j.HistoryCleared || j.VideoFile != nil || (j.Generation == nil && j.Video == nil) {
+			continue
+		}
+		if err := j.dropVideoCheckpoint(); err != nil {
+			slog.Warn("video checkpoint cleanup", "error", err)
+			continue
+		}
+		if err := removeVideoState(v.root, j.ID); err != nil {
+			slog.Warn("video state cleanup", "error", err)
+			continue
+		}
+		v.jobs[i] = videoTombstone(j)
+		changed = true
+	}
+	if changed {
+		if err := v.persistJobsLocked(); err != nil {
+			slog.Warn("video history cleanup", "error", err)
+		}
+	}
+}

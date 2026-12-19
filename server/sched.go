@@ -95,6 +95,7 @@ type Scheduler struct {
 	loadedSnapshot    atomic.Pointer[loadedRunnerSnapshot]
 	preparingActivity atomic.Pointer[runnerActivityEntry]
 	imageGate         atomic.Pointer[imageGPUGate]
+	runnerLimit       atomic.Uint64
 	imageLoads        atomic.Int32 // construction/cleanup may outlive a cancelled HTTP reader
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
@@ -401,6 +402,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 
 func (s *Scheduler) processPending(ctx context.Context) {
 	maxRunners := envconfig.MaxRunners()
+	s.runnerLimit.Store(uint64(maxRunners))
 	queue := &pendingModelQueue{}
 	defer s.discardPendingQueue(queue)
 
@@ -490,6 +492,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					}
 					if maxRunners == 0 {
 						maxRunners = uint(defaultModelsPerGPU * max(len(gpus), 1))
+						s.runnerLimit.Store(uint64(maxRunners))
 						slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", maxRunners, "gpu_count", len(gpus))
 					}
 				}

@@ -260,8 +260,25 @@ func (s *Server) videoShutdownHandler(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "somente encerramento local"})
 		return
 	}
-	if err := s.shutdownMedia(); err != nil {
+	ticket := c.GetHeader("X-Wildgoose-Shutdown")
+	if ticket != "" && !imageSafeID(ticket) {
+		c.JSON(400, gin.H{"error": "identificador de encerramento inválido"})
+		return
+	}
+	if c.Request.URL.Path == "/api/videos/abort-shutdown" {
+		c.JSON(200, gin.H{"reopened": s.imageService().abortMediaShutdown(ticket)})
+		return
+	}
+	if err := s.prepareMediaShutdown(c.GetHeader("X-Wildgoose-Idle-Only") == "1", ticket); err != nil {
+		if errors.Is(err, errMediaBusy) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "media_busy"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if ticket != "" && c.Request.Context().Err() != nil {
+		s.imageService().abortMediaShutdown(ticket)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"saved": true})

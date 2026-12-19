@@ -96,6 +96,9 @@ func (v *imageService) readVideoFile(id, path string) (storedVideo, error) {
 // A clip's record is committed before the job history. On restart, reconnect
 // published clips and copy details that older records kept only in the job.
 func (v *imageService) preserveVideoDetails() {
+	if v.videoDeleteOpen {
+		return
+	}
 	for _, j := range v.jobs {
 		recoverOutput := j.VideoFile == nil && j.Status == "interrupted" && j.Kind == "video" && j.Video != nil && !j.HistoryCleared
 		preserveDetails := j.VideoFile != nil && j.Generation != nil
@@ -131,6 +134,9 @@ func (v *imageService) preserveVideoDetails() {
 }
 
 func (v *imageService) loadVideoGalleryLocked() error {
+	if err := v.recoverVideoDeletionLocked(); err != nil {
+		return err
+	}
 	if v.videoArchive != nil {
 		return nil
 	}
@@ -240,13 +246,8 @@ func (v *imageService) videoGallery(c *gin.Context, day, zone string, loc *time.
 				return 409, gin.H{"error": err.Error()}
 			}
 		}
-		for _, r := range clips {
-			if err := v.removeVideoLocked(r); err != nil {
-				return 409, gin.H{"error": err.Error()}
-			}
-		}
-		if err := v.persistJobsLocked(); err != nil {
-			return 500, gin.H{"error": err.Error()}
+		if err := v.deleteVideosLocked(clips); err != nil {
+			return 409, gin.H{"error": err.Error()}
 		}
 		return 200, gin.H{"deleted": len(clips)}
 	}
@@ -301,30 +302,6 @@ func (v *imageService) canDeleteVideoLocked(r videoRecord) error {
 	return nil
 }
 
-func (v *imageService) removeVideoLocked(r videoRecord) error {
-	record := v.videoRecordPath(r.ID)
-	pending := filepath.Join(v.root, "video-records", r.ID+".removing")
-	if err := os.Rename(record, pending); err != nil {
-		return err
-	}
-	if err := removeVideoOutput(r); err != nil {
-		return errors.Join(err, os.Rename(pending, record))
-	}
-	// The rename records the confirmed deletion even if the server stops
-	// between removing its WebM and committing the queue history.
-	cleanup := os.Remove(pending)
-	delete(v.videoArchive, r.ID)
-	v.videoRevision++
-	for _, j := range v.jobs {
-		if j.ID == r.ID {
-			j.VideoFile = nil
-			j.HistoryCleared = true
-			break
-		}
-	}
-	return cleanup
-}
-
 func removeVideoOutput(r videoRecord) error {
 	root, err := openVideoRoot(r)
 	if err == nil {
@@ -355,6 +332,9 @@ func (v *imageService) videoDetail(id string, remove bool) (int, any) {
 	if remove {
 		v.mu.Lock()
 		defer v.mu.Unlock()
+		if err := v.recoverVideoDeletionLocked(); err != nil {
+			return 500, gin.H{"error": err.Error()}
+		}
 	}
 	r, err := v.readVideo(id)
 	if err != nil {
@@ -367,11 +347,8 @@ func (v *imageService) videoDetail(id string, remove bool) (int, any) {
 		if err := v.canDeleteVideoLocked(r.videoRecord); err != nil {
 			return 409, gin.H{"error": err.Error()}
 		}
-		if err := v.removeVideoLocked(r.videoRecord); err != nil {
+		if err := v.deleteVideosLocked([]videoRecord{r.videoRecord}); err != nil {
 			return 409, gin.H{"error": err.Error()}
-		}
-		if err := v.persistJobsLocked(); err != nil {
-			return 500, gin.H{"error": err.Error()}
 		}
 		return 200, gin.H{"deleted": true}
 	}

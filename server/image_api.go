@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -199,7 +200,10 @@ type imageJob struct {
 type imageService struct {
 	videoArchive      map[string]videoRecord
 	videoRevision     uint64
+	videoDeleteOpen   bool
 	shutdownMu        sync.Mutex
+	shutdownTimer     *time.Timer
+	shutdownTicket    string
 	videoProfileMu    sync.Mutex
 	mu                sync.Mutex
 	libraryMu         sync.Mutex
@@ -323,10 +327,15 @@ func (s *Server) imageService() *imageService {
 			service.configError = "Cannot load image asset catalog: " + err.Error()
 		}
 		service.recoverImageJobStates()
+		service.videoDeleteOpen = true
+		if err := service.recoverVideoDeletionLocked(); err != nil {
+			slog.Warn("pending video deletion", "error", err)
+		}
 		service.preserveVideoDetails()
 		for _, job := range service.jobs {
 			job.discoverSavedStep()
 		}
+		service.scrubDeletedVideoHistory()
 		service.loadDeletedImageSessions()
 		service.loadImageAssetDeletions()
 		if err := service.backfillImageMetadata(); err != nil {

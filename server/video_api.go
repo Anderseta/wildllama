@@ -187,6 +187,7 @@ func (s *Server) registerVideoRoutes(r *gin.Engine) {
 	jobs.POST("/:id/pause", s.videoPauseHandler)
 	jobs.POST("/:id/resume", s.videoResumeHandler)
 	r.POST("/api/videos/prepare-shutdown", s.videoShutdownHandler)
+	r.POST("/api/videos/abort-shutdown", s.videoShutdownHandler)
 	jobs.DELETE("/:id/history", s.videoClearHandler)
 	r.GET("/api/videos/files/:id", s.videoFileHandler)
 	r.HEAD("/api/videos/files/:id", s.videoFileHandler)
@@ -397,16 +398,22 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 	v := s.imageService()
 	jobs := make([]*imageJob, 0)
 	queueOnly := c.Query("queue") == "true"
+	requestID := c.Query("request_id")
 	requested := c.Query("projection")
 	var preview *imagegen.VideoProjection
 	v.mu.Lock()
 	for i := len(v.jobs) - 1; i >= 0; i-- {
 		if job := v.jobs[i]; isVideoJob(job) && (!job.HistoryCleared || job.VideoFile != nil) {
+			if requestID != "" && job.RequestID != requestID {
+				continue
+			}
 			if queueOnly && job.VideoFile != nil && (job.Status == "completed" || job.HistoryCleared) {
 				continue
 			}
 			snapshot := cloneImageJobLocked(job)
-			snapshot.Generation = nil
+			if requestID == "" || queueOnly {
+				snapshot.Generation = nil
+			}
 			if queueOnly && snapshot.CanProject && job.ID == requested {
 				preview = job.projection
 			}
@@ -418,8 +425,13 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 		}
 	}
 	revision := v.videoRevision
+	busy := v.mediaBusyLocked()
 	v.mu.Unlock()
 	response := gin.H{"jobs": jobs, "gallery_revision": revision}
+	if queueOnly {
+		response["queue_complete"] = requestID == ""
+		response["media_busy"] = busy
+	}
 	if preview != nil {
 		c.Header("Cache-Control", "no-store")
 		if strip := preview.Next(c.Query("projection_start") == "1"); strip != nil {
@@ -466,6 +478,22 @@ func (v *imageService) clearVideoHistory(id string) (int, gin.H) {
 		// The durable clear must succeed before discarding the only live step.
 		if err := job.dropVideoCheckpoint(); err != nil {
 			return 500, gin.H{"error": err.Error()}
+		}
+		if job.Kind == "video" && job.VideoFile == nil && (job.Video != nil || job.Generation != nil) {
+			if err := removeVideoState(v.root, job.ID); err != nil {
+				return 500, gin.H{"error": err.Error()}
+			}
+			// A history write may prune older terminal jobs, shifting the index.
+			for k, candidate := range v.jobs {
+				if candidate == job {
+					v.jobs[k] = videoTombstone(job)
+					if err := v.persistJobsLocked(); err != nil {
+						v.jobs[k] = job
+						return 500, gin.H{"error": err.Error()}
+					}
+					break
+				}
+			}
 		}
 		return 200, gin.H{"cleared": true}
 	}
