@@ -76,7 +76,7 @@ func setMOERuntimeEnvironment(environment map[string]string, enabled bool) {
 
 func useAutomaticCUDAKV(opts api.Options, gpus []ml.DeviceInfo, architecture string, embedding bool) bool {
 	if opts.KVCacheInitialTokens != nil || envconfig.Var("OLLAMA_KV_CACHE_INITIAL_TOKENS") != "" ||
-		embedding || opts.HostKVRecovery || architecture == inkling2Architecture || opts.NumGPU == 0 ||
+		embedding || opts.HostKVRecovery || nativeEngineDirectory(architecture) != "" || opts.NumGPU == 0 ||
 		len(gpus) != 1 || !strings.EqualFold(gpus[0].Library, "CUDA") {
 		return false
 	}

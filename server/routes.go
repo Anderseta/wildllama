@@ -2266,7 +2266,7 @@ func getModelData(paths []string, verbose bool) (*gguf.Metadata, gguf.Tensors, e
 
 func selectedModelTemplate(m *Model, kv *gguf.Metadata) string {
 	if m.HasChatTemplate && chatModeForModel(m) == chatExecutionModeNative {
-		if chatTemplate := kv.ChatTemplate(); chatTemplate != "" {
+		if chatTemplate := llm.NativeChatTemplate(kv.String("general.architecture"), kv.ChatTemplate()); chatTemplate != "" {
 			return chatTemplate
 		}
 	}

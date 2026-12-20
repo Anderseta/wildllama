@@ -1,0 +1,74 @@
+# Build the optional NemoChonk runner into an isolated *staging* tree.
+# Use a dedicated source directory. Existing changes must match our patch exactly.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$SourceDir,
+    [Parameter(Mandatory)][string]$BuildDir,
+    [Parameter(Mandatory)][string]$StageDir,
+    [ValidateRange(1,128)][int]$Jobs = 4
+)
+
+$ErrorActionPreference = 'Stop'
+$tag = 'b13558'
+$revision = 'f8437be4f0ae6876793ad85440acee0e4cdc2bf0'
+$repo = Split-Path -Parent $PSScriptRoot
+$patch = Join-Path $repo 'llama/nemochonk/runtime.patch'
+$resources = Join-Path $repo 'llm/nemochonk'
+if (!$env:WILDLLAMA_CMAKE -or !$env:WILDLLAMA_NINJA -or !$env:WILDLLAMA_CUDA_ARCHITECTURES) {
+    throw 'Load scripts/enter-windows-build-env.ps1 -Mode Native in this shell first.'
+}
+if (!(Test-Path -LiteralPath $SourceDir)) {
+    & git clone --branch $tag --depth 1 --single-branch https://github.com/ggml-org/llama.cpp.git $SourceDir
+    if ($LASTEXITCODE) { throw 'Cannot retrieve llama.cpp.' }
+}
+$head = & git -C $SourceDir rev-parse HEAD
+if ($LASTEXITCODE -or $head -ne $revision) { throw "Expected llama.cpp $tag ($revision)." }
+$extra = & git -C $SourceDir ls-files --others --exclude-standard
+if ($LASTEXITCODE -or $extra) { throw 'Use a dedicated source tree without untracked files.' }
+& git -C $SourceDir diff --cached --quiet
+if ($LASTEXITCODE) { throw 'Use a dedicated source tree without staged changes.' }
+& git -C $SourceDir diff --quiet
+if (!$LASTEXITCODE) {
+    & git -C $SourceDir apply --check $patch
+    if ($LASTEXITCODE) { throw 'Cannot apply NemoChonk patch.' }
+    & git -C $SourceDir apply $patch
+    if ($LASTEXITCODE) { throw 'Patch failed.' }
+}
+$diff = Join-Path $BuildDir 'native-source.patch'
+New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
+& git -C $SourceDir -c core.abbrev=12 diff --no-ext-diff --no-color --output=$diff
+if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $diff).Hash -ne (Get-FileHash -LiteralPath $patch).Hash) {
+    throw 'Source changes do not match the reviewed patch.'
+}
+$dest = Join-Path $StageDir 'lib/ollama/nemochonk'
+if (Test-Path -LiteralPath $dest) { throw 'Choose an empty staging destination.' }
+
+& $env:WILDLLAMA_CMAKE -G Ninja -S $SourceDir -B $BuildDir @(
+    "-DCMAKE_MAKE_PROGRAM=$env:WILDLLAMA_NINJA", '-DCMAKE_BUILD_TYPE=Release',
+    "-DCMAKE_CUDA_ARCHITECTURES=$env:WILDLLAMA_CUDA_ARCHITECTURES",
+    '-DBUILD_SHARED_LIBS=ON', '-DGGML_BACKEND_DL=ON', '-DGGML_CUDA=ON',
+    '-DGGML_NATIVE=OFF', '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_BMI2=ON',
+    '-DGGML_CUDA_GRAPHS=ON', '-DGGML_CUDA_FA=ON', '-DLLAMA_BUILD_NUMBER=13558',
+    '-DLLAMA_BUILD_UI=OFF', '-DLLAMA_BUILD_APP=OFF', '-DLLAMA_BUILD_SERVER=ON',
+    '-DLLAMA_BUILD_TESTS=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_OPENSSL=OFF'
+)
+if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
+& $env:WILDLLAMA_CMAKE --build $BuildDir --target llama-server --parallel $Jobs
+if ($LASTEXITCODE) { throw 'Native build failed.' }
+
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+$receipt = [ordered]@{release=$tag; revision=$head; patch_sha256=(Get-FileHash -LiteralPath $patch).Hash.ToLowerInvariant()
+    cuda_architectures=$env:WILDLLAMA_CUDA_ARCHITECTURES; files=[ordered]@{}
+    environment=@('LLAMA_ARG_MOE_CACHE_CPU_SHARE')}
+foreach ($file in @('ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll','ggml.dll','llama.dll','mtmd.dll',
+                    'llama-common.dll','llama-server-impl.dll','llama-server.exe')) {
+    Copy-Item -LiteralPath (Join-Path $BuildDir "bin/$file") -Destination $dest
+}
+foreach ($file in @('mistralai-NemoChonk.jinja','LICENSE')) {
+    Copy-Item -LiteralPath (Join-Path $resources $file) -Destination $dest
+}
+foreach ($file in (Get-ChildItem -LiteralPath $dest -File | Sort-Object Name)) {
+    $receipt.files[$file.Name] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+}
+$receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dest 'engine.json') -Encoding UTF8
+Write-Output "Staged $tag for NemoChonk at $dest"

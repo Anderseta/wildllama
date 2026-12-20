@@ -112,6 +112,14 @@ func ParseRunnerEnvironment(value any) (map[string]string, error) {
 			continue
 		case "LLAMA_ARG_OVERRIDE_TENSOR":
 			continue
+		case "LLAMA_ARG_MOE_CACHE_CPU_SHARE":
+			if value != "" {
+				share, err := strconv.ParseFloat(value, 64)
+				if err != nil || strings.Trim(value, "0123456789.") != "" || share < 0 || share > 1 {
+					return nil, fmt.Errorf("runner_env %s requires a fraction between 0 and 1", key)
+				}
+			}
+			continue
 		case "LLAMA_ARG_MOE_CACHE_MIB":
 			if value == "auto" {
 				continue

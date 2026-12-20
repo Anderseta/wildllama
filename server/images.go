@@ -25,6 +25,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/model/parsers"
@@ -212,13 +213,12 @@ func (m *Model) ggufCapabilities(capabilities []model.Capability, source templat
 		return capabilities, ""
 	}
 
-	switch source {
-	case templateCapabilitySelected:
-		if !usesOllamaRenderedChat(m) {
-			capabilities = chatTemplateCapabilities(capabilities, m.metadata.String("tokenizer.chat_template"))
+	arch := m.metadata.String("general.architecture")
+	if source == templateCapabilityChat || (source == templateCapabilitySelected && !usesOllamaRenderedChat(m)) {
+		capabilities = chatTemplateCapabilities(capabilities, llm.NativeChatTemplate(arch, m.metadata.String("tokenizer.chat_template")))
+		if arch == llm.NemoChonkArchitecture {
+			capabilities = appendCapability(capabilities, model.CapabilityThinking)
 		}
-	case templateCapabilityChat:
-		capabilities = chatTemplateCapabilities(capabilities, m.metadata.String("tokenizer.chat_template"))
 	}
 	switch {
 	case m.metadata.String("decision.type") != "":
@@ -236,7 +236,7 @@ func (m *Model) ggufCapabilities(capabilities []model.Capability, source templat
 		capabilities = appendCapability(capabilities, model.CapabilityAudio)
 	}
 
-	return capabilities, m.metadata.String("general.architecture")
+	return capabilities, arch
 }
 
 func chatTemplateCapabilities(capabilities []model.Capability, chatTemplate string) []model.Capability {
@@ -799,7 +799,7 @@ func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
 					break
 				}
 				m.metadata = md
-				ggufChatTemplate = md.String("tokenizer.chat_template")
+				ggufChatTemplate = llm.NativeChatTemplate(md.String("general.architecture"), md.String("tokenizer.chat_template"))
 				m.HasChatTemplate = ggufChatTemplate != ""
 				modelHasPooling = md.Valid("pooling_type")
 				m.GenerationDefaults = generationDefaultsFromMetadata(md)

@@ -158,8 +158,17 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 	if looped && (trunkLayers != 40 || kv.Uint("hyper_connection.count") != 4) {
 		return false
 	}
+	nemo := arch == NemoChonkArchitecture
 	var indexWidth, indexRows uint64
-	if qwen4 {
+	if nemo {
+		// This runner reserves all rows on load, including one extra key
+		// per token for sparse attention, regardless of KV growth settings.
+		initialContext = context
+		indexWidth, indexRows = kv.Uint("attention.indexer.key_length"), 1
+		if indexWidth == 0 {
+			return false
+		}
+	} else if qwen4 {
 		indexWidth, indexRows, ok = qwen4IndexLayout(kv, layers)
 		if !ok {
 			return false
@@ -194,7 +203,10 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 		copies := layerStateCopies(layer, looped)
 		isMTP := layer >= trunkLayers
 		recr, ok := false, true
-		if !isMTP {
+		if nemo && !isMTP {
+			heads, present := dims.kvHeads.LayerUint(layer, layers)
+			recr, ok = heads == 0, present && heads <= 1
+		} else if !isMTP {
 			recr, ok = estimatedRecurrentLayer(arch, recurrence, interval, layer, layers)
 		}
 		if !ok {
@@ -356,9 +368,9 @@ func separateKVCacheTypes(opts api.Options, fallback string) (string, string) {
 
 func resolvedKVCacheTypes(opts api.Options, architecture string) (string, string) {
 	// The primary runner's common CLI flags override separate native types.
-	// Inkling resolves each bank first, before any optional FP8 preference.
+	// Companion engines resolve each bank first, before the optional FP8 preference.
 	common := gpuNativeEnvironment(opts, "OLLAMA_KV_CACHE_TYPE")
-	if common != "" && architecture != inkling2Architecture {
+	if common != "" && nativeEngineDirectory(architecture) == "" {
 		common = strings.ToLower(common)
 		return common, common
 	}
@@ -572,6 +584,15 @@ func estimateRecurrentBytes(kv *gguf.Metadata, layers, parallel uint64, opts api
 	}
 	r := vramMul(conv, vramAdd(inner, vramMul(2, kv.Uint("ssm.group_count"), state)))
 	s := vramMul(state, inner)
+	if kv.Architecture() == NemoChonkArchitecture {
+		// llama_hparams::n_embd_r/s with three Householder updates.
+		q := vramMul(kv.Uint("ssm.group_count"), state)
+		if q == 0 || conv == 0 {
+			return 0, false
+		}
+		r = vramMul(conv, vramAdd(q, vramMul(3, vramAdd(q, inner))))
+		s = vramMul(state, q)
+	}
 	rows := parallel
 	// Enabled target-model speculation can keep recurrent rollback rows. The
 	// native implementation decides the exact span; reserve the requested bound.

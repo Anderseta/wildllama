@@ -450,7 +450,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	if err != nil {
 		return nil, 0, err
 	}
-	if expertReadMode == "resident" && !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, legacyResidentEnv) {
+	if expertReadMode == "resident" && launch.modelArch != NemoChonkArchitecture && !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, legacyResidentEnv) {
 		return nil, 0, fmt.Errorf("the selected native runner does not support resident MoE host weights")
 	}
 
@@ -485,7 +485,12 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	} else {
 		params = append(params, "-np", strconv.Itoa(launch.numParallel))
 	}
-	if launch.modelArch == inkling2Architecture {
+	if launch.modelArch == NemoChonkArchitecture {
+		params, err = launch.appendNemoChonkArgs(params, exe)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else if launch.modelArch == inkling2Architecture {
 		// Upstream's runner cannot enforce the WildLlama SSD expert-weight limit.
 		if len(moeArgs) != 0 && moeArgs[1] != "0" {
 			return nil, 0, fmt.Errorf("Inkling's native runner cannot enforce moe_ram_limit_mib; clear the MoE weight limit in this model's profile")
@@ -574,9 +579,12 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		cmd.Stderr = out
 	}
 	cmd.SysProcAttr = LlamaServerSysProcAttr
-	projectorLifecycleSupported := len(launch.projectors) > 0 && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment)
+	projectorLifecycleSupported := len(launch.projectors) > 0 && (launch.modelArch == NemoChonkArchitecture || NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment))
 	childEnvs := cloneStringMap(launch.extraEnvsForStart(projectorLifecycleSupported))
 	setExpertReadEnvironment(childEnvs, expertReadMode)
+	if launch.modelArch == NemoChonkArchitecture {
+		launch.setNemoChonkEnvironment(childEnvs, moeArgs)
+	}
 	childEnvs["WILDLLAMA_QWEN4_LOOP"] = launch.opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"]
 	if childEnvs["WILDLLAMA_QWEN4_LOOP"] == "t3" {
 		if launch.modelArch != "qwen4exp" || !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_QWEN4_LOOP") {
@@ -588,7 +596,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		}
 		childEnvs["WILDLLAMA_QWEN4_LOOP_FILE"] = adapter
 	}
-	if launch.modelArch == inkling2Architecture {
+	if nativeEngineDirectory(launch.modelArch) != "" {
 		// CUDA runtime dependencies may be shared; ggml backend plugins must match
 		// the engine that loads them. Empty means native discovery beside the exe.
 		childEnvs["GGML_BACKEND_PATH"] = ""
@@ -632,7 +640,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 func (launch llamaServerLaunchConfig) cacheStorageTypes() (string, string) {
 	base := launch.kvCacheType
-	if launch.modelArch != inkling2Architecture {
+	if nativeEngineDirectory(launch.modelArch) == "" {
 		return base, base
 	}
 	k, v := separateKVCacheTypes(launch.opts, base)
@@ -1079,9 +1087,9 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart(nativeProjectorFit bool)
 }
 
 func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
-	// Inkling's separate engine measures the projector graph and includes it
+	// The separate engine measures the projector graph and includes it
 	// in fit automatically. Padding twice can spill otherwise resident experts.
-	if launch.modelArch == inkling2Architecture {
+	if nativeEngineDirectory(launch.modelArch) != "" {
 		return 0, false
 	}
 	if len(launch.projectors) == 0 || launch.mmprojMemory == 0 {
@@ -3174,7 +3182,17 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 		body.Logprobs = true
 		body.TopLogprobs = max(req.TopLogprobs, 1)
 	}
-	if kwargs := llamaServerChatTemplateKwargs(req.Think); kwargs != nil {
+	if s.launch.modelArch == NemoChonkArchitecture {
+		effort := "max"
+		if req.Think != nil {
+			if req.Think.IsString() {
+				effort = req.Think.String()
+			} else if !req.Think.Bool() {
+				effort = "low"
+			}
+		}
+		body.ChatTemplateKwargs = map[string]any{"reasoning_effort": effort}
+	} else if kwargs := llamaServerChatTemplateKwargs(req.Think); kwargs != nil {
 		if s.launch.modelArch == inkling2Architecture && req.Think.IsBool() {
 			if req.Think.Bool() {
 				kwargs["reasoning_effort"] = "high"

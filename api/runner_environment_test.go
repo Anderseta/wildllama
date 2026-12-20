@@ -39,3 +39,18 @@ func TestRunnerEnvironmentValidation(t *testing.T) {
 		t.Fatal("options alias input or lost physical batch")
 	}
 }
+
+func TestRunnerEnvironmentNemoChonkCPUShare(t *testing.T) {
+	const key = "LLAMA_ARG_MOE_CACHE_CPU_SHARE"
+	for _, value := range []string{"", "0", "0.8", "1"} {
+		m, err := ParseRunnerEnvironment(map[string]string{key: value})
+		if err != nil || m[key] != value {
+			t.Fatalf("failed to parse %q: %v %v", value, m, err)
+		}
+	}
+	for _, value := range []string{"0,7", "-0.1", "1.01", "NaN", "0.8tail", "Inf", "80", "1e-1", "0.1.2"} {
+		if _, err := ParseRunnerEnvironment(map[string]string{key: value}); err == nil {
+			t.Fatalf("accepted invalid share %q", value)
+		}
+	}
+}

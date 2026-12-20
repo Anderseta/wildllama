@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/thinking"
 	"github.com/ollama/ollama/types/model"
@@ -93,6 +94,9 @@ func (m *Model) thinkingWithCapabilities(capabilities []model.Capability) *model
 		return thinking
 	}
 	if m.HasChatTemplate && !usesOllamaRenderedChat(m) {
+		if m.metadata.String("general.architecture") == llm.NemoChonkArchitecture {
+			return &model.Thinking{Values: []any{"low", "high", "max"}, Default: "max"}
+		}
 		source := m.metadata.String("tokenizer.chat_template")
 		static := thinking.TemplateControls(source)
 		if !hasNamedThinking(static) && canProbeThinking(source) {

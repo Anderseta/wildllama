@@ -1,0 +1,279 @@
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4daa9c39c5d4..cc045331420f 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2044,6 +2044,37 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_prec_policy(ml);
+ 
++    // WildLlama's optional NemoChonk engine keeps host weights resident. Do not
++    // silently substitute disk streaming or let a fit probe consume the budget.
++    const char * limit = getenv("WILDLLAMA_NEMO_HOST_WEIGHT_MIB");
++    if (arch == LLM_ARCH_NEMOCHONK && !ml.no_alloc && limit && *limit && strcmp(limit, "0") != 0) {
++        if (strspn(limit, "0123456789") != strlen(limit) || std::stoull(limit) > 2097151) {
++            throw std::runtime_error("invalid NemoChonk host weight budget");
++        }
++        const uint64_t budget = std::stoull(limit) * 1024 * 1024;
++        uint64_t required = 0;
++        for (auto & [key, ctx] : ml.ctx_map) {
++            auto dev = ggml_backend_buft_get_device(key.buft);
++            if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(key.buft)) {
++                continue;
++            }
++            if (!ggml_get_first_tensor(ctx.get())) {
++                continue;
++            }
++            const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), key.buft);
++            if (!size || size > UINT64_MAX - required) {
++                throw std::runtime_error("cannot size NemoChonk host weights");
++            }
++            required += size;
++        }
++        LLAMA_LOG_INFO("moe_ram: host weight budget = %llu bytes, resident weights = %llu bytes\n",
++                (unsigned long long) budget, (unsigned long long) required);
++        if (required > budget) {
++            throw std::runtime_error(format("NemoChonk host weights need %llu MiB, profile allows %s MiB; increase moe_ram_limit_mib",
++                    (unsigned long long) ((required - 1) / (1024 * 1024) + 1), limit));
++        }
++    }
++
+     // simple heuristic to disable prefetch when it is (probably) not helpful
+     // if the model (without the lazy tensors, which are never prefetched) is larger than host RAM, then the first shards may be evicted before they are uploaded,
+     // defeating the purpose of prefetching in the first place
+@@ -2053,7 +2084,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         ggml_backend_dev_memory(cpu_dev, &free, &total);
+         prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
+     }
+-    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
++    // A sizing pass reads metadata only. Windows otherwise prefetches the
++    // entire sharded GGUF before the actual (possibly direct I/O) load.
++    if (!ml.no_alloc) {
++        ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
++    }
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+     // create the backend buffers
+@@ -2097,8 +2132,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
+         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
+ 
+-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+-            GGML_ASSERT(!ml.no_alloc);
++        if (!ml.no_alloc && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+             const size_t max_size = ggml_get_max_tensor_size(ctx);
+ 
+             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index d770d249528b..4b30c9fd9652 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -1584,7 +1584,7 @@ struct mtmd_model_loader {
+         }
+     }
+ 
+-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
++    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool metadata_only) {
+         auto & hparams = model.hparams;
+         std::map<std::string, size_t> tensor_offset;
+         std::vector<ggml_tensor *> tensors_to_load;
+@@ -4738,8 +4738,16 @@ struct mtmd_model_loader {
+                 total_data_size += ggml_nbytes(t);
+             }
+ 
++            if (metadata_only) {
++                fin.close();
++                return;
++            }
++
+             // alloc memory and offload data
+             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
++            if (!model.buf) {
++                throw std::runtime_error("unable to allocate projector weights");
++            }
+             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+             // read the weight from file
+             if (!no_alloc) {
+@@ -4946,7 +4954,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
+         model->hparams.custom_image_min_tokens = params.image_min_tokens;
+         model->hparams.custom_image_max_tokens = params.image_max_tokens;
+         loader.load_hparams(*model, modality);
+-        loader.load_tensors(*model, buft, params.no_alloc);
++        loader.load_tensors(*model, buft, params.no_alloc, params.metadata_only);
+         const std::string & def = model->hparams.gen_default_voice;
+         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
+             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
+diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
+index 7dcec8577180..a3274562f9eb 100644
+--- a/tools/mtmd/mtmd-model.h
++++ b/tools/mtmd/mtmd-model.h
+@@ -1727,6 +1727,7 @@ struct mtmd_model_params {
+     int32_t image_min_tokens = -1;
+     int32_t image_max_tokens = -1;
+     bool no_alloc = false; // only create the tensors, do not read their data
++    bool metadata_only = false; // preprocess images without reserving weight buffers
+     mtmd_progress_callback progress_callback = nullptr;
+     void * progress_callback_user_data = nullptr;
+ };
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 29ab39e1192f..a50cfc50904f 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -1,4 +1,5 @@
+ #include "mtmd-subcontext.h"
++#include "mtmd-graph.h"
+ #include "models/models.h"
+ #include "mtmd-impl.h"
+ #include "mtmd.h"
+@@ -620,6 +621,7 @@ mtmd_context_params mtmd_context_params_default() {
+         /* batch_max_tokens  */ 1024,
+         /* progress_callback */ nullptr,
+         /* progress_callback_user_data */ nullptr,
++        /* defer_vision      */ false,
+     };
+     return params;
+ }
+@@ -908,6 +910,10 @@ struct mtmd_context {
+ 
+     // TODO @ngxson : add timings
+ 
++    std::string deferred_path;
++    mtmd_context_params deferred_params = {};
++    mtmd_models deferred_weights;
++
+     mtmd_context(const char * mmproj_fname,
+                    const llama_model * text_model,
+                    const mtmd_context_params & ctx_params,
+@@ -947,12 +953,20 @@ struct mtmd_context {
+             }
+         }
+ 
+-        ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
++        if (ctx_params.defer_vision) {
++            deferred_path = mmproj_fname;
++            deferred_params = ctx_params;
++            deferred_params.media_marker = media_marker.c_str();
++            deferred_params.progress_callback = nullptr;
++            deferred_params.progress_callback_user_data = nullptr;
++        }
++        ggml_backend_dev_t device = deferred_path.empty() ? mtmd_select_device(ctx_params.use_gpu, ctx_params.device) : nullptr;
+ 
+         mtmd_model_params model_params;
+         model_params.image_min_tokens            = ctx_params.image_min_tokens;
+         model_params.image_max_tokens            = ctx_params.image_max_tokens;
+         model_params.no_alloc                    = no_alloc;
++        model_params.metadata_only               = !deferred_path.empty();
+         model_params.progress_callback           = ctx_params.progress_callback;
+         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
+ 
+@@ -980,7 +994,7 @@ struct mtmd_context {
+         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
+         mtmd_subctx_params sctx_params {
+             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
+-            /* warmup            */ ctx_params.warmup,
++            /* warmup            */ ctx_params.warmup && deferred_path.empty(),
+         };
+         if (models.v) {
+             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
+@@ -2693,6 +2707,57 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
+         return 1;
+     }
+ 
++    if (!ctx->deferred_path.empty()) {
++        // Serialize with the context's compute mutex. Keep a single copy of
++        // the encoder in system RAM after first use, never displace the MoE
++        // cache. The ggml scheduler stages the offloaded layers in splits.
++        const auto & params = ctx->deferred_params;
++        if (!ctx->deferred_weights.v) {
++            mtmd_model_params mp;
++            mp.image_min_tokens = params.image_min_tokens;
++            mp.image_max_tokens = params.image_max_tokens;
++            auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++            auto weights = mtmd_model_load(ctx->deferred_path.c_str(), mp, ggml_backend_dev_buffer_type(cpu));
++            if (!weights.v || weights.v->n_mmproj_embd() != sctx->model.n_mmproj_embd() ||
++                    weights.v->proj_type != sctx->model.proj_type) {
++                throw std::runtime_error("projector changed since model load");
++            }
++            ctx->deferred_weights = std::move(weights);
++        }
++        const auto & model = *ctx->deferred_weights.v;
++        output.release_buffer();
++        out_embd.resize(output.n_elements);
++        auto encode = [&](ggml_backend_dev_t dev) {
++            // Encoder workspaces last only until the output has reached RAM.
++            mtmd_backends backends(dev, params.n_threads, model.max_nodes, params.cb_eval, params.cb_eval_user_data);
++            mtmd_subcontext encoder(model, backends, {mtmd_to_flash_attn_type(params.flash_attn_type), false});
++            if (dev) {
++                // Size the exact image first, including the scheduled weight
++                // copies. Never make an allocation attempt that cannot fit.
++                auto graph = mtmd_get_graph_builder(&encoder, image_tokens->batch_f32);
++                std::vector<size_t> bytes(backends.ptrs.size());
++                ggml_backend_sched_reserve_size(backends.sched.get(), graph->build(), bytes.data());
++                ggml_backend_sched_reset(backends.sched.get());
++                size_t free = 0, total = 0;
++                ggml_backend_dev_memory(dev, &free, &total);
++                LOG_INF("NemoChonk: vision workspace %.2f MiB on %s, %.2f MiB free\n",
++                        bytes[0] / 1048576., ggml_backend_dev_name(dev), free / 1048576.);
++                if (!bytes[0] || bytes[0] >= free || free - bytes[0] < 192U * 1024 * 1024) {
++                    return false;
++                }
++            }
++            LOG_INF("NemoChonk: encoding vision batch on %s (deferred projector)\n",
++                    dev ? ggml_backend_dev_name(dev) : "CPU");
++            return encoder.encode_batch(ctx->n_threads, &image_tokens->batch_f32, out_embd);
++        };
++        if (auto dev = mtmd_select_device(params.use_gpu, params.device)) {
++            if (encode(dev)) {
++                return 0;
++            }
++        }
++        return encode(nullptr) ? 0 : 1;
++    }
++
+     if (image_tokens->pos == MTMD_POS_TYPE_CANVAS) {
+         // the tiles differ in size, encode them one by one
+         out_embd.resize(output.n_elements);
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index 52c694553dd8..f79319441c5b 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -134,6 +134,9 @@ struct mtmd_context_params {
+     // If it returns false, model loading is immediately aborted.
+     mtmd_progress_callback progress_callback;
+     void * progress_callback_user_data;
++
++    // Keep vision preprocessing metadata only until the first image batch.
++    bool defer_vision;
+ };
+ 
+ MTMD_API const char * mtmd_default_marker(void);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794b1519..fcf8ed06cf64 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1381,6 +1381,17 @@ private:
+             mparams.progress_callback_user_data = &load_progress_mmproj;
+         }
+ 
++        // A deferred vision encoder has no permanent device allocation. Keep
++        // the normal metadata checks for image tokens and non-causal attention.
++        const char * defer_vision = getenv("WILDLLAMA_MMPROJ_ON_DEMAND");
++        if (has_mmproj && defer_vision && std::string(defer_vision) == "1") {
++            const auto caps = mtmd_get_cap_from_file(mmproj_path.c_str());
++            mparams.defer_vision = caps.inp_vision && !caps.inp_audio && !caps.gen_audio;
++            if (mparams.defer_vision) {
++                SRV_INF("%s\n", "NemoChonk: deferring projector weights until image input");
++            }
++        }
++
+         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
+         mtmd_memory_usage mmproj_usage = {{}, -1, false};
+         int64_t mmproj_usage_t_us = 0;
+@@ -1392,7 +1403,7 @@ private:
+ 
+         // optionally fit mmproj memory usage
+         // on resume params_base already holds the margin from the first load
+-        if (has_mmproj && params_base.fit_params && !is_resume) {
++        if (has_mmproj && !mparams.defer_vision && params_base.fit_params && !is_resume) {
+             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
+             const int64_t t_elapsed = mmproj_usage_t_us;
+             if (!mmproj_mem.empty()) {

@@ -189,6 +189,38 @@ The engine accounts for the vision graph during GPU fitting. Leave the custom
 WildLlama MoE SSD weight budget unset for this engine. An explicit positive
 budget prevents loading because upstream cannot enforce it.
 
+## NemoChonk Nano (optional)
+
+The GGUF architecture key `nemochonk` selects the companion runner in
+`lib/ollama/nemochonk/`. Build it in Native mode alongside the primary
+server. Use an empty stage and dedicated source and build directories.
+The script pins llama.cpp and verifies the patch before compiling.
+
+```powershell
+. ./scripts/enter-windows-build-env.ps1 -Mode Native
+$root = Join-Path $env:WILDLLAMA_BUILD_ROOT 'nemo'
+./scripts/build-nemochonk.ps1 -SourceDir "$root/src" -BuildDir "$root/build" -StageDir "$root/stage"
+```
+
+Deploy the staged companion directory as a unit with a matching WildLlama
+executable. The companion uses its own GGML libraries, a pinned Mistral
+chat template and the installation's CUDA dependencies. The template handles
+tools, images and `low`, `high` or `max` reasoning. Import all GGUF shards
+and the compatible projector together, keeping their original names.
+
+For large MoEs, use `LLAMA_ARG_CPU_MOE=1`, `LLAMA_ARG_MOE_CACHE_MIB=auto`
+and a positive fit target. The companion sizes the expert cache after
+accounting for context and compute buffers. The host weight limit covers
+all text weights outside VRAM. Leave additional RAM for the OS, runtime,
+checkpoints and optional projector. In resident mode, allow enough RAM
+for every host expert. The companion does not implement the primary engine's
+bounded SSD paging, GPU-exclusive mode or managed VRAM cap.
+`LLAMA_ARG_MOE_CACHE_CPU_SHARE` sets the fraction of cache misses computed
+on the CPU after the GPU cache fills. Measure this per system.
+With on-demand vision, the first image loads one host copy of the projector.
+Encoder workspaces are released after each batch. Insufficient device scratch
+space selects CPU encoding. The model retains its full context allocation.
+
 ## MLX Engine (Optional)
 
 The MLX engine enables running safetensor based models. On macOS arm64, MLX is enabled by default. On other platforms, MLX backends are selected with `OLLAMA_MLX_BACKENDS`.

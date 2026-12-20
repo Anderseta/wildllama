@@ -11,18 +11,35 @@ import (
 	"github.com/ollama/ollama/ml"
 )
 
-const inkling2Architecture = "inkling2_loop"
+const (
+	inkling2Architecture  = "inkling2_loop"
+	NemoChonkArchitecture = "nemochonk"
+)
+
+// These engines have a different GGML ABI and must load their own plugins.
+func nativeEngineDirectory(arch string) string {
+	switch arch {
+	case inkling2Architecture:
+		return "inkling2"
+	case NemoChonkArchitecture:
+		return "nemochonk"
+	}
+	return ""
+}
 
 func (launch llamaServerLaunchConfig) nativeExecutable() (string, error) {
 	primary, err := FindLlamaServer()
-	if err != nil || launch.modelArch != inkling2Architecture {
+	dir := nativeEngineDirectory(launch.modelArch)
+	if err != nil || dir == "" {
 		return primary, err
 	}
-	// The main patched engine predates looped Inkling. Its GGML ABI is
-	// different; the optional engine has its own executable and libraries.
-	exe := filepath.Join(filepath.Dir(primary), "inkling2", filepath.Base(primary))
+	exe := filepath.Join(filepath.Dir(primary), dir, filepath.Base(primary))
 	if info, err := os.Stat(exe); err != nil || !info.Mode().IsRegular() {
-		return "", fmt.Errorf("Inkling 2 engine missing at %s (see docs/development.md)", exe)
+		name := "Inkling 2"
+		if launch.modelArch == NemoChonkArchitecture {
+			name = "NemoChonk"
+		}
+		return "", fmt.Errorf("%s engine missing at %s (see docs/development.md)", name, exe)
 	}
 	return exe, nil
 }

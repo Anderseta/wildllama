@@ -502,3 +502,32 @@ func TestEstimateServerVRAMInvalidAndOverflow(t *testing.T) {
 		t.Fatal("budget arithmetic did not saturate")
 	}
 }
+
+func TestEstimateServerVRAMNemoChonk(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	heads := make([]uint32, 40)
+	for _, layer := range []int{3, 7, 12, 17, 22, 26, 31, 36} {
+		heads[layer] = 1
+	}
+	kv := gguftest.KV{
+		"general.architecture": "nemochonk", "nemochonk.block_count": uint32(40),
+		"nemochonk.context_length": uint32(1048576), "nemochonk.embedding_length": uint32(3072),
+		"nemochonk.attention.head_count": uint32(16), "nemochonk.attention.head_count_kv": heads,
+		"nemochonk.attention.key_length": uint32(256), "nemochonk.attention.value_length": uint32(256),
+		"nemochonk.attention.indexer.key_length": uint32(128), "nemochonk.ssm.conv_kernel": uint32(4),
+		"nemochonk.ssm.inner_size": uint32(1536), "nemochonk.ssm.state_size": uint32(128),
+		"nemochonk.ssm.group_count": uint32(24),
+	}
+	opts := api.DefaultOptions()
+	initial := 1024
+	opts.NumCtx, opts.KVCacheInitialTokens = 81920, &initial
+	opts.RunnerEnv = map[string]string{"OLLAMA_KV_CACHE_TYPE": "f8_e4m3"}
+	e := EstimateServerVRAM("", loadTestGGUF(t, kv), opts, 1)
+	if !e.Valid || e.KV != 400<<20 || e.InitialKV != e.KV || e.Recurrent != 56819712 {
+		t.Fatalf("NemoChonk cache: %+v", e)
+	}
+	delete(kv, "nemochonk.attention.indexer.key_length")
+	if EstimateServerVRAM("", loadTestGGUF(t, kv), opts, 1).Valid {
+		t.Fatal("accepted missing sparse index width")
+	}
+}
