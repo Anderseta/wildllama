@@ -1,8 +1,62 @@
 #pragma once
 
 #include "core/tensor.hpp"
+#include <cstring>
+#include <istream>
+#include <vector>
 
 namespace MiniMaxH3VAE {
+
+// Read contiguous groups in temporal order. The H3 encoder pads a short
+// final group with its last frame. Keep only this group and one RGB strip.
+inline sd::Tensor<float> read_history(std::istream& file, int w, int h, int64_t valid, int64_t count) {
+    if (!file || w < 1 || h < 1 || valid < 1 || count < valid || count > 56) return {};
+    const int64_t plane = int64_t(w) * h;
+    sd::Tensor<float> pixels({w,h,count,3,1});
+    const int64_t strip = std::min<int64_t>(plane, 65536);
+    std::vector<unsigned char> rgb(3 * strip);
+    for (int64_t t = 0; t < valid; ++t) {
+        auto* red = pixels.data() + t * plane;
+        auto* green = red + count * plane;
+        auto* blue = green + count * plane;
+        for (int64_t offset = 0; offset < plane; offset += strip) {
+            const auto n = std::min(plane - offset, strip);
+            if (!file.read(reinterpret_cast<char*>(rgb.data()), n * 3)) return {};
+            for (int i = 0; i < n; ++i) {
+                red[offset+i]   = rgb[3*i]   / 255.f;
+                green[offset+i] = rgb[3*i+1] / 255.f;
+                blue[offset+i]  = rgb[3*i+2] / 255.f;
+            }
+        }
+    }
+    for (int c = 0; c < 3; ++c) {
+        auto* dst = pixels.data() + c * count * plane;
+        for (int64_t i = valid; i < count; ++i)
+            std::copy_n(dst + (valid - 1) * plane, plane, dst + i * plane);
+    }
+    return pixels;
+}
+
+// Audio has already been decoded. Remove only complete temporal groups
+// that are outside the published continuation. Each group advances by
+// five latent rows. The following group still sees its two context rows.
+inline bool trim_history(sd::Tensor<float>& video, int frames) {
+    auto shape = video.shape();
+    if (frames <= 0 || frames > 51 || frames % 17 || shape.size() != 5 ||
+        shape[4] != 1 || shape[3] != 24 || video.empty()) return false;
+    const int64_t remove = frames / 17 * 5;
+    if (shape[2] < remove + 7 || (shape[2] - 2) % 5 != 0) return false;
+    const int64_t plane = shape[0] * shape[1];
+    const int64_t src_stride = plane * shape[2];
+    shape[2] -= remove;
+    const int64_t dst_stride = plane * shape[2];
+    for (int64_t c = 0; c < shape[3]; ++c)
+        std::memmove(video.data() + c * dst_stride,
+                     video.data() + c * src_stride + remove * plane,
+                     size_t(dst_stride) * sizeof(float));
+    video.resize(std::move(shape));
+    return true;
+}
 
 // Each H3 tile supplies up to 17 body frames following three leading frames,
 // then a tail starting at 23. Only the final five tail frames can overlap.

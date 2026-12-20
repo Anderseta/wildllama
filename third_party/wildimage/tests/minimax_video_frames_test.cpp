@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <sstream>
 
 using FrameTensor = sd::Tensor<float>;
 
@@ -57,6 +58,40 @@ static FrameTensor fixture(int w, int h, int t, int batches) {
 }
 
 int main(int argc, char**) {
+    for (int frames : {5,22,39,56}) {
+        // Cross a strip boundary, with different bytes per RGB plane and frame.
+        const int w = frames == 5 ? 515 : 13, h = frames == 5 ? 128 : 5;
+        std::string raw(w * h * frames * 3, '\0');
+        FrameTensor expected({w,h,frames,3,1});
+        for (int i = 0; i < int(raw.size()); ++i) raw[i] = char((13*i+i/128)%256);
+        for (int c = 0; c < 3; ++c) {
+            for (int i = 0; i < w*h*frames; ++i) {
+                expected.data()[c*w*h*frames+i] = static_cast<unsigned char>(raw[3*i+c]) / 255.f;
+            }
+        }
+        std::istringstream file(raw);
+        for (int start = 0; start < frames; start += 17) {
+            auto chunk = MiniMaxH3VAE::read_history(file,w,h,std::min(17,frames-start),17);
+            equal(MiniMaxH3VAE::temporal_window(expected,start,start+17),chunk);
+        }
+        if (!MiniMaxH3VAE::read_history(file,w,h,1,17).empty()) std::abort();
+        std::istringstream bad(raw.substr(0, 3*w*h-1));
+        if (!MiniMaxH3VAE::read_history(bad,w,h,1,17).empty()) std::abort();
+    }
+    FrameTensor history({8, 5, 27, 24, 1});
+    for (int i = 0; i < history.numel(); ++i) history.data()[i] = float(i);
+    for (int k : {1, 2, 3}) {
+        auto input = history;
+        if (!MiniMaxH3VAE::trim_history(input, k * 17)) std::abort();
+        equal(sd::ops::slice(history, 2, 5*k, 27), input);
+    }
+    for (int invalid : {-17, 0, 16, 18, 52, 68}) {
+        auto input = history;
+        if (MiniMaxH3VAE::trim_history(input, invalid)) std::abort();
+        equal(history, input);
+    }
+    FrameTensor short_video({2, 2, 7, 24, 1});
+    if (MiniMaxH3VAE::trim_history(short_video, 17)) std::abort();
     for (int frames : {1, 2, 7, 8, 12, 31}) {
         const auto input = fixture(13, 7, frames, 2);
         auto padded = input;
@@ -74,6 +109,13 @@ int main(int argc, char**) {
             const int chunks = std::max(1, (frames-5)/17);
             const int expected = std::min(frames, chunks*17+tail);
             equal(reference(tile,chunks,expected,&alternate), assemble(tile,chunks,expected,&alternate));
+        }
+        for (int k : {1,2,3}) {
+            const int total = 5*17 + std::min(5,tail);
+            const auto all = reference(tile, 5, total, &alternate);
+            const auto trimmed = k % 2 ? assemble(alternate, 5-k, total-17*k, &tile)
+                                       : assemble(tile, 5-k, total-17*k, &alternate);
+            equal(sd::ops::slice(all, 2, 17*k+5, total), sd::ops::slice(trimmed, 2, 5, total-17*k));
         }
         auto input = sd::ops::slice(tile,2,0,3);
         const auto last = sd::ops::slice(input,2,2,3);

@@ -23,6 +23,51 @@ type videoTestRunner struct {
 	payload []byte
 }
 
+func TestVideoSnapshotViews(t *testing.T) {
+	job := &imageJob{
+		Kind: "video", ID: "job-1", Status: "running", VideoWorkDir: t.TempDir(),
+		Video: &imagegen.VideoOptions{Story: "dawn", WindowPrompts: []string{"a", "b"},
+			History: &imagegen.VideoHistory{ID: "source-1"}, Long: &imagegen.LongVideoOptions{Enabled: true, Resume: true}},
+		Generation: &imageGenerationSummary{},
+	}
+	job.Generation.Profile.ModelID = imagegen.WanRapidI2V
+	full := cloneImageJobLocked(job)
+	require.True(t, full.CanPause)
+	for _, view := range []imageJobView{videoHistoryView, videoQueueView} {
+		snapshot := cloneImageJobViewLocked(job, view)
+		expected := cloneImageJobLocked(job)
+		expected.Generation = nil
+		if view == videoQueueView {
+			expected.Video.Story, expected.Video.WindowPrompts = "", nil
+		}
+		require.Equal(t, expected, snapshot)
+		snapshot.Video.History.ID = "modified"
+		require.Equal(t, "source-1", job.Video.History.ID)
+	}
+	job.VideoFile = &videoRecord{Frames: 24}
+	snapshot := cloneImageJobLocked(job)
+	snapshot.VideoFile.Frames = 0
+	require.Equal(t, 24, job.VideoFile.Frames)
+}
+
+func BenchmarkVideoQueueSnapshot(b *testing.B) {
+	job := &imageJob{Kind: "video", Video: &imagegen.VideoOptions{WindowPrompts: make([]string, 256)},
+		Generation: &imageGenerationSummary{ReferenceAssetIDs: []string{"frame"}}}
+	for _, view := range []struct {
+		name string
+		mode imageJobView
+	}{{"cloneThenTrim", jobDetail}, {"queue", videoQueueView}} {
+		b.Run(view.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				snapshot := cloneImageJobViewLocked(job, view.mode)
+				snapshot.Generation = nil
+				snapshot.Video.WindowPrompts = nil
+			}
+		})
+	}
+}
+
 func TestWanVideoRepairsMeasuredHistoricalFailure(t *testing.T) {
 	const old = "SageAttention FP8 exige uma GPU CUDA compatível. Libere VRAM ou escolha CuTe para permitir a tentativa na CPU."
 	const measured = "execution engine cannot make enough memory available on CUDA0: need 25867.16 MB device / 29478.31 MB budget, available 11261.82 MB device / 15027.73 MB budget"

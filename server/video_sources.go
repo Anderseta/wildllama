@@ -72,7 +72,9 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 		err = writeImageJSON(dest+".json", meta)
 	}
 	if err != nil {
-		os.Remove(dest)
+		if !errors.Is(err, os.ErrExist) {
+			os.Remove(dest)
+		}
 		_ = enc.Encode(gin.H{"error": err.Error()})
 		return
 	}
@@ -114,6 +116,7 @@ func (v *imageService) releaseVideoSourceLocked(id string) {
 	if _, err := os.Stat(f + ".detached"); err != nil {
 		return
 	}
+	v.videoHistoryCache.Forget(id)
 	if err := os.Remove(f); err == nil || os.IsNotExist(err) {
 		os.Remove(f + ".json")
 		os.Remove(f + ".detached")

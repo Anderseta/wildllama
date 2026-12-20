@@ -13,12 +13,18 @@ struct RefParams {
     bool resize_vae_to_target=false, resize_single_ref_to_target=false, vae_size_buckets=false, vae_center_crop=false, vlm_use_vae_input=false;
     int ref_image_size=0;
 };
+struct Presentation {
+    enum class Kind {IMAGE, VIDEO, AUDIO};
+    Kind kind = Kind::IMAGE;
+    std::vector<sd::Tensor<float>> frames;
+    std::vector<float> timestamps;
+};
 struct Params {
     std::string text="an exact prompt";
     int clip_skip=-1, width=512, height=768;
     bool zero_out_masked=false;
     const std::vector<sd::Tensor<float>>* ref_images=nullptr;
-    const std::vector<int>* minimax_h3_references=nullptr;
+    const std::vector<Presentation>* minimax_h3_references=nullptr;
     RefParams ref_image_params;
 };
 struct Condition {
@@ -100,7 +106,19 @@ int main(int argc,char** argv) {
         check(ref_key!=original_key,"actual references hashed"); refs[0].values()[0]=-0.0f;
         check(cache.key(p,1)!=ref_key,"reference tensor bits hashed");
         refs[0].values()[0]=std::numeric_limits<float>::quiet_NaN();check(cache.key(p,1).empty(),"NaN reference bypass");
-        std::vector<int> minimax;p=params;p.minimax_h3_references=&minimax;check(cache.key(p,1).empty(),"unsupported MiniMax input bypass");
+        std::vector<Presentation> minimax;p=params;p.minimax_h3_references=&minimax;check(cache.key(p,1).empty(),"empty presentation bypass");
+        minimax.push_back({Presentation::Kind::IMAGE,{tensor},{}});
+        const auto still=cache.key(p,1);
+        check(!still.empty()&&still!=original_key&&still!=ref_key,"H3 presentation distinct from keyframes");
+        check(cache.key(p,1,true).empty(),"H3 presentations never join an ordinary image series");
+        p.text+=" chapter";check(cache.key(p,1)!=still,"H3 chapter text hashed");p.text=params.text;
+        minimax[0].frames[0].values()[0]+=1.f;
+        check(cache.key(p,1)!=still,"H3 changed pixels invalidate prompt cache");
+        minimax[0].timestamps.push_back(1.f);check(cache.key(p,1).empty(),"timeline unsupported");
+        minimax[0].timestamps.clear();minimax[0].kind=Presentation::Kind::VIDEO;
+        check(cache.key(p,1).empty(),"video presentation bypass");
+        minimax[0].kind=Presentation::Kind::AUDIO;
+        check(cache.key(p,1).empty(),"voice presentation bypass");
         expected.c_reference_blocks={1};check(!cache.save(key("h3"),expected),"unsupported H3 output bypass");expected.c_reference_blocks.clear();
         expected.c_crossattn.values()[0]=std::numeric_limits<float>::infinity();check(!cache.save(key("nonfinite"),expected),"nonfinite output bypass");
 

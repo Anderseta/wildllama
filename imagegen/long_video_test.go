@@ -2,12 +2,89 @@ package imagegen
 
 import (
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestMiniMaxHistoryProgress(t *testing.T) {
+	var w wanProgress
+	w.restart(1)
+	w.startH3(VideoOptions{Frames: 90}, RunnerStatus{})
+	p, ok := w.observe("wildvideo h3 input 1/4", 8)
+	if !ok || p.VideoPercent != 4 || !strings.Contains(p.Message, "1/4") {
+		t.Fatal(p)
+	}
+	p, ok = w.observe("wildvideo tile 6/12", 8)
+	if !ok || p.VideoPercent != 6 || !strings.Contains(p.Message, "7/12") {
+		t.Fatal(p)
+	}
+	if _, ok := w.observe("wildvideo h3 input 3/5", 8); ok {
+		t.Fatal("invalid history")
+	}
+	p, ok = w.observe("wildvideo h3 input 4/4", 8)
+	if !ok || p.VideoPercent != 19 || strings.Contains(p.Message, "área") {
+		t.Fatal(p)
+	}
+	p, ok = w.observe("wildvideo h3 history audio", 8)
+	if !ok || p.VideoPercent != 24 || !strings.Contains(p.Message, "áudio") {
+		t.Fatal(p)
+	}
+	p, ok = w.observe("wildvideo stage text", 8)
+	if !ok || p.VideoPercent != 25 || w.h3Block != 0 {
+		t.Fatal(p)
+	}
+}
+
+func TestMiniMaxTrimmedHistoryDecodeProgress(t *testing.T) {
+	v := VideoOptions{Frames: 141, Long: &LongVideoOptions{Enabled: true, Seconds: 3, Window: 141, Overlap: 56, Method: "motion"},
+		History: &VideoHistory{Frames: 141, Prefix: 56}}
+	var w wanProgress
+	for _, trim := range []bool{true, false} {
+		w.restart(1)
+		w.startH3(v, RunnerStatus{MiniMaxVideoHistory: true, MiniMaxHistoryTrim: trim})
+		p, ok := w.observe("decoding audio latent completed", 8)
+		require.True(t, ok)
+		if trim {
+			require.Contains(t, p.Message, "1/5")
+		} else {
+			require.Contains(t, p.Message, "1/8")
+		}
+	}
+}
+
+func TestMiniMaxNormalTemporalProgress(t *testing.T) {
+	var w wanProgress
+	w.restart(1)
+	w.startH3(VideoOptions{Frames: 141}, RunnerStatus{})
+	require.Equal(t, 8, w.h3Blocks)
+	p, ok := w.observe("generating latent video completed", 8)
+	require.True(t, ok)
+	require.Contains(t, p.Message, "áudio")
+	w.observe("decoding audio latent completed", 8)
+	for i := 1; i <= 8; i++ {
+		before := w.high
+		p, ok = w.observe("wildvideo h3 block "+strconv.Itoa(i)+"/8", 8)
+		require.True(t, ok)
+		require.Contains(t, p.Message, "bloco temporal "+strconv.Itoa(i)+"/8")
+		require.NotContains(t, p.Message, "área")
+		require.GreaterOrEqual(t, p.VideoPercent, before)
+		p, ok = w.observe("wildvideo tile 0/36", 8)
+		require.True(t, ok)
+		require.Contains(t, p.Message, "área 1/36")
+		p, ok = w.observe("wildvideo tile 36/36", 8)
+		require.True(t, ok)
+		require.LessOrEqual(t, p.VideoPercent, 87+11*i/8)
+	}
+	w.restart(1)
+	w.startH3(VideoOptions{Frames: 5}, RunnerStatus{})
+	require.Equal(t, 1, w.h3Blocks)
+	w.restart(1)
+	require.Zero(t, w.h3Blocks)
+}
 
 func TestMiniMaxContinuationReference(t *testing.T) {
 	long := &LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 39, Overlap: 22}
@@ -229,6 +306,25 @@ func TestMiniMaxLongPreparationAndDecodeETA(t *testing.T) {
 	p, ok = w.observe("wildvideo h3 resume decode", 8)
 	require.True(t, ok)
 	require.Contains(t, p.Message, "retomando")
+	require.Equal(t, 86, p.VideoPercent)
+	_, ok = w.observe("generate_video 960x960x141", 8)
+	require.False(t, ok)
+	p, ok = w.observe("wildvideo resumed step 8/8", 8)
+	require.True(t, ok)
+	require.Equal(t, 8, p.Current)
+	require.Equal(t, "decoding", p.Phase)
+	require.Equal(t, "resume", w.stage)
+	require.Equal(t, 8, w.stepsDone)
+	require.True(t, w.samplingSince.IsZero())
+	require.Equal(t, 86, p.VideoPercent)
+	motion := wanProgress{attempt: 1, h3Blocks: 10, motion: true}
+	motion.observe("wildvideo h3 resume decode", 8)
+	reused, ok := motion.observe("wildvideo resumed step 5/5", 8)
+	require.True(t, ok)
+	require.Equal(t, "decoding", reused.Phase)
+	require.Equal(t, 5, motion.resumedStep)
+	require.Zero(t, motion.stepsDone)
+	require.True(t, motion.samplingSince.IsZero())
 	w.observe("generating latent video completed", 8)
 	w.observe("decoding audio latent completed", 8)
 	w.observe("wildvideo h3 block 1/10", 8)

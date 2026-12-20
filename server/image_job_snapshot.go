@@ -2,18 +2,44 @@ package server
 
 import "time"
 
+type imageJobView uint8
+
+const (
+	jobDetail imageJobView = iota
+	videoHistoryView
+	videoQueueView
+)
+
 // cloneImageJobLocked detaches every public mutable reference. Network writes
 // can then run without holding the service mutex or racing live progress.
 func cloneImageJobLocked(job *imageJob) *imageJob {
+	return cloneImageJobViewLocked(job, jobDetail)
+}
+
+// Build only the fields a poll returns. Compute pause and recovery flags
+// from the original job even when the response omits its profile.
+func cloneImageJobViewLocked(job *imageJob, view imageJobView) *imageJob {
 	copy := *job
 	if job.Video != nil {
 		video := *job.Video
-		video.WindowPrompts = append([]string(nil), job.Video.WindowPrompts...)
+		if view == videoQueueView {
+			video.Story, video.WindowPrompts = "", nil
+		} else {
+			video.WindowPrompts = append([]string(nil), job.Video.WindowPrompts...)
+		}
+		if video.History != nil {
+			history := *video.History
+			video.History = &history
+		}
 		if video.Long != nil {
 			long := *video.Long
 			video.Long = &long
 		}
 		copy.Video = &video
+	}
+	if job.VideoFile != nil {
+		file := *job.VideoFile
+		copy.VideoFile = &file
 	}
 	copy.voiceReference = nil
 	copy.projection = nil
@@ -39,7 +65,8 @@ func cloneImageJobLocked(job *imageJob) *imageJob {
 		value := *job.Result
 		copy.Result = &value
 	}
-	if job.Generation != nil {
+	copy.Generation = nil
+	if view == jobDetail && job.Generation != nil {
 		value := *job.Generation
 		value.items = nil
 		value.Profile = cloneImageProfile(value.Profile)

@@ -2,6 +2,7 @@ package imagegen
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -370,11 +371,18 @@ func checkVideoKeyframe(r io.Reader, size int64, width, height int) error {
 }
 
 func scanVideoWebM(file *os.File, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte) error {
+	return inspectVideoWebM(file, frames, width, height, requireAudio, middle, comment, nil)
+}
+
+// With a non-nil import context, also require a regular 24 fps timeline
+// in a container previously probed as having millisecond ticks.
+func inspectVideoWebM(file *os.File, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte, importing context.Context) error {
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
 	var header, audioPacket bool
+	var clusterMS, firstMS int64
 	var pixelWidth, pixelHeight int
 	count := 0
 	found := errors.New("requested WebM data found")
@@ -387,6 +395,9 @@ func scanVideoWebM(file *os.File, frames, width, height int, requireAudio bool, 
 		var tagName string
 		var tagText []byte
 		for start < end {
+			if importing != nil && importing.Err() != nil {
+				return importing.Err()
+			}
 			delta := start - position()
 			if delta >= 0 && delta <= int64(r.Buffered()) {
 				_, _ = r.Discard(int(delta))
@@ -420,9 +431,21 @@ func scanVideoWebM(file *os.File, frames, width, height int, requireAudio bool, 
 			case parent == 0 && id == 0x18538067 && header,
 				parent == 0x18538067 && (id == 0x1f43b675 || id == 0x1654ae6b),
 				parent == 0x1654ae6b && id == 0xae, parent == 0xae && id == 0xe0:
+				if importing != nil && id == 0x1f43b675 {
+					clusterMS = -1
+				}
 				if err := walk(pos, pos+size, id); err != nil {
 					return err
 				}
+			case importing != nil && parent == 0x1f43b675 && id == 0xe7:
+				if size < 1 || size > 8 {
+					return errors.New("invalid WebM cluster time")
+				}
+				var clock [8]byte
+				if _, err := io.ReadFull(r, clock[8-size:]); err != nil {
+					return err
+				}
+				clusterMS = int64(binary.BigEndian.Uint64(clock[:]))
 			case comment != nil && (parent == 0x18538067 && id == 0x1254c367 || parent == 0x1254c367 && id == 0x7373 || parent == 0x7373 && id == 0x67c8):
 				if err := walk(pos, pos+size, id); err != nil {
 					return err
@@ -484,6 +507,18 @@ func scanVideoWebM(file *os.File, frames, width, height int, requireAudio bool, 
 					offset := position()
 					if h[2]&6 != 0 {
 						return errors.New("unsupported laced video frame")
+					}
+					if importing != nil {
+						// Opus preroll can offset the first video packet by a
+						// few ms. The remaining offsets must match every frame.
+						ms := clusterMS + int64(int16(binary.BigEndian.Uint16(h[:2])))
+						if count == 0 {
+							firstMS = ms
+						}
+						delta := (ms-firstMS)*24 - int64(count)*1000
+						if clusterMS < 0 || clusterMS > 86400000 || firstMS < 0 || firstMS > 10 || delta < -24 || delta > 24 {
+							return errors.New("WebM video requires timestamp conversion")
+						}
 					}
 					if extract {
 						if err := middle(offset, pos+size-offset); err != nil {

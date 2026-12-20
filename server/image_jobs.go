@@ -498,6 +498,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			return errors.New("invalid video source")
 		}
 		input.HistoryFile = v.sourcePath(job.Video.History.ID)
+		input.VideoHistoryCache = &v.videoHistoryCache
 	}
 	input.VoiceReference = job.voiceReference
 	input.ReferenceFocus = generation.ReferenceFocus
@@ -1449,6 +1450,7 @@ func (s *Server) prepareMediaShutdown(idleOnly bool, ticket string) error {
 	}
 	v.mu.Unlock()
 	v.workers.Wait()
+	v.videoHistoryCache.Forget("")
 	return v.completeMediaShutdown(ticket)
 }
 

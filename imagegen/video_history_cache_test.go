@@ -1,0 +1,153 @@
+package imagegen
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestHistoryCacheLeaseLifecycle(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("no anonymous video mapping")
+	}
+	var c VideoHistoryCache
+	defer c.Forget("")
+	var key [32]byte
+	a := c.lease("river", key, 257)
+	if a == nil || c.lease("other", key, 257) != nil {
+		t.Fatal("overlapping history mappings")
+	}
+	c.done(a)
+	if c.entry != nil || a.memory.size != 0 {
+		t.Fatal("incomplete mapping retained")
+	}
+	a = c.lease("river", key, 257)
+	if a == nil {
+		t.Fatal("no memory")
+	}
+	if err := a.memory.view(1, func(b []byte) error { b[0] = 5; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	c.done(a)
+	c.Forget("unrelated")
+	if c.lease("river", key, 257) != a {
+		t.Fatal("missed ready entry")
+	}
+	c.Forget("river")
+	if a.memory.size == 0 || c.lease("other", key, 257) != nil {
+		t.Fatal("evicted live mapping")
+	}
+	c.done(a)
+	if c.entry != nil || a.memory.size != 0 {
+		t.Fatal("detached mapping not released after child")
+	}
+}
+
+func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("no anonymous video mapping")
+	}
+	dir := t.TempDir()
+	put := func(name, text string) string {
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	put("history.rgb", "abcd")
+	put("wildimage-runtime.json", "manifest")
+	p := Profile{ModelID: MiniMaxVideoI2V, VAE: put("vae", "vae"), Width: 960, Height: 960, VAETiling: true}
+	cfg := Config{RunnerPath: filepath.Join(dir, "sd-cli"), ConditioningCacheMiB: 8}
+	v := &VideoOptions{Frames: 90, Long: &LongVideoOptions{Enabled: true, Seconds: 3, Window: 90, Overlap: 56, Method: "motion"}, History: &VideoHistory{ID: "a", Frames: 100, Prefix: 56}}
+	r := Request{Video: v}
+	var c VideoHistoryCache
+	defer c.Forget("")
+	run := func(hit bool) {
+		t.Helper()
+		cmd := &exec.Cmd{Dir: dir}
+		done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident)
+		if done == nil {
+			t.Fatal("expected a mapping")
+		}
+		defer done()
+		m := c.entry.memory
+		if len(cmd.Env) != 1 || !strings.HasPrefix(cmd.Env[0], "WILDLLAMA_H3_HISTORY_CACHE=") || m.size != 1+int64(p.Width/16*p.Height/16*(2+5*((v.History.Prefix-5)/17))*24*4) {
+			t.Fatal("incorrect mapping", m.size)
+		}
+		err := m.view(1, func(data []byte) error {
+			if (data[0] == 5) != hit {
+				t.Errorf("expected hit=%t, flag=%v", hit, data[0])
+			}
+			data[0] = 5
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(false)
+	r.Seed, r.Prompt = 42, "A new shot"
+	run(true)
+	put("history.rgb", "dcba")
+	run(false)
+	run(true)
+	v.History.Prefix = 22
+	run(false)
+	p.VAE = put("other.vae", "another")
+	run(false)
+	p.VAETiling = false
+	run(false)
+	put("wildimage-runtime.json", "another manifest")
+	run(false)
+	v.History.ID = "b"
+	run(false)
+	c.Forget("b")
+	run(false)
+	bypass := func() {
+		t.Helper()
+		cmd := &exec.Cmd{Dir: dir}
+		if done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident); done != nil {
+			done()
+			t.Fatal("unexpected mapping")
+		}
+	}
+	cfg.ConditioningCacheMiB = 0
+	bypass()
+	cfg.ConditioningCacheMiB = 1
+	bypass()
+	cfg.ConditioningCacheMiB = 256
+	p.MaxRAMMiB = 128
+	bypass()
+	p.MaxRAMMiB = 0
+	r.VoiceReference = []byte{1}
+	bypass()
+	r.VoiceReference = nil
+	p.VAEOnCPU = true
+	bypass()
+	p.VAEOnCPU = false
+	r.VideoCheckpoint = &VideoCheckpoint{step: 1}
+	bypass()
+	r.VideoCheckpoint = nil
+	run(true)
+	r.Video = nil
+	bypass()
+}
+
+func TestHistoryCacheProgress(t *testing.T) {
+	var w wanProgress
+	w.restart(1)
+	w.startH3(VideoOptions{Frames: 90}, RunnerStatus{})
+	p, ok := w.observe("wildvideo h3 history reused", 8)
+	if !ok || p.VideoPercent != 23 || !strings.Contains(p.Message, "RAM") {
+		t.Fatal(p)
+	}
+	p, ok = w.observe("wildvideo h3 history audio", 8)
+	if !ok || p.VideoPercent != 24 || !strings.Contains(p.Message, "áudio") {
+		t.Fatal(p)
+	}
+}

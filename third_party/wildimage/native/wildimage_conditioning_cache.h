@@ -174,7 +174,7 @@ public:
     explicit Cache(Config config=Config::environment()):store_(std::move(config)){}
     std::string key(const Params& params,int resolved_clip_skip, bool memory_only=false) const noexcept {
         try {
-            if((!memory_only && !store_.config().enabled()) || !supported_host() || params.minimax_h3_references!=nullptr) return {};
+            if((!memory_only && !store_.config().enabled()) || !supported_host()) return {};
             HashWriter writer; writer.text("wildimage-conditioning-v1"); writer.text(store_.config().name_space);
             writer.text(params.text); writer.u32(uint32_t(params.clip_skip)); writer.u32(uint32_t(resolved_clip_skip));
             writer.u32(uint32_t(params.width)); writer.u32(uint32_t(params.height)); writer.u32(params.zero_out_masked);
@@ -188,6 +188,20 @@ public:
             if(params.ref_images!=nullptr) {
                 require(params.ref_images->size()<=64); writer.u32(uint32_t(params.ref_images->size()));
                 for(const auto& tensor:*params.ref_images) write_tensor(writer,tensor);
+            }
+            // An H3 still-image presentation has different markers from a
+            // keyframe. The encoder returns text features and token types
+            // before the caller attaches the seed-dependent VAE latents.
+            // Reject other media rather than persist a partial identity.
+            if (const auto* refs=params.minimax_h3_references) {
+                if (memory_only || refs->empty() || refs->size()>64) return {};
+                writer.text("h3-still-presentation-v1");
+                writer.u32(uint32_t(refs->size()));
+                for (const auto& item:*refs) {
+                    if (item.kind!=decltype(item.kind)::IMAGE || item.frames.size()!=1 ||
+                        !item.timestamps.empty() || item.frames.front().empty()) return {};
+                    write_tensor(writer,item.frames.front());
+                }
             }
             return writer.finish();
         } catch(...) {return {};}

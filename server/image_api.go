@@ -212,6 +212,7 @@ type imageService struct {
 	shutdownTicket    string
 	videoProfileMu    sync.Mutex
 	videoSourceMu     sync.Mutex
+	videoHistoryCache imagegen.VideoHistoryCache
 	mu                sync.Mutex
 	libraryMu         sync.Mutex
 	server            *Server
@@ -648,6 +649,9 @@ func (v *imageService) patchImageConfig(patch map[string]json.RawMessage) (image
 	}
 	if err := writeImageJSON(filepath.Join(v.root, "config.json"), next); err != nil {
 		return imageConfig{}, 400, err
+	}
+	if next.ConditioningCacheMiB != v.config.ConditioningCacheMiB || next.ModelsDir != v.config.ModelsDir || next.RunnerPath != v.config.RunnerPath {
+		v.videoHistoryCache.Forget("")
 	}
 	v.config = next
 	return cloneImageConfig(next), 200, nil

@@ -98,6 +98,10 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 				ImagePromptSeries       bool `json:"image_prompt_series"`
 				ConditioningCache       bool `json:"conditioning_cache"`
 				MiniMaxVideoHistory     bool `json:"minimax_video_history"`
+				MiniMaxWindowCache      bool `json:"minimax_window_cache"`
+				MiniMaxHistoryTrim      bool `json:"minimax_history_trim"`
+				MiniMaxHistoryCache     bool `json:"minimax_history_cache"`
+				MiniMaxHistoryResume    bool `json:"minimax_history_resume"`
 				MiniMaxVideoWindows     bool `json:"minimax_video_windows"`
 				MiniMaxLiveProjection   bool `json:"minimax_live_projection"`
 				MiniMaxNormalProjection bool `json:"minimax_normal_projection"`
@@ -162,6 +166,10 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		status.QwenReferenceGroupsSupported = manifest.Features.QwenReferenceGroups && status.QwenStreamSeriesSupported
 		status.ConditioningCacheSupported = manifest.Features.ConditioningCache
 		status.MiniMaxVideoHistory = manifest.Features.MiniMaxVideoHistory
+		status.MiniMaxWindowCache = manifest.Features.MiniMaxWindowCache
+		status.MiniMaxHistoryTrim = manifest.Features.MiniMaxHistoryTrim
+		status.MiniMaxHistoryCache = manifest.Features.MiniMaxHistoryCache
+		status.MiniMaxHistoryResume = manifest.Features.MiniMaxHistoryResume
 		status.MiniMaxVideoWindows = manifest.Features.MiniMaxVideoWindows
 		status.MiniMaxLiveProjection = manifest.Features.MiniMaxLiveProjection
 		status.MiniMaxNormalProjection = manifest.Features.MiniMaxNormalProjection
@@ -737,7 +745,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		}
 		prompt, negativePrompt = p.runnerReferencePrompts(len(r.ReferenceImages), prompt, negativePrompt)
 	} else if p.IsMiniMaxVideo() {
-		if r.Video.History != nil {
+		if r.Video.History != nil && !r.resumeHasHistory(runnerStatus) {
 			if err := prepareHistory(ctx, jobDir, r.HistoryFile, r.Video.History, p.Width, p.Height); err != nil {
 				return Result{}, err
 			}
@@ -964,7 +972,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			break
 		}
 		if r.Video != nil {
-			if checkWebM(output, r.Video.OutputFrames(), p.Width, p.Height, p.IsMiniMaxVideo()) == nil {
+			if checkWebM(output, r.Video.OutputFrames()-r.Video.omittedHistory(runnerStatus), p.Width, p.Height, p.IsMiniMaxVideo()) == nil {
 				break
 			}
 		} else if r.seriesRun == nil {
@@ -1033,7 +1041,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				return Result{}, runErr
 			}
 			log.emit(Progress{Phase: "saving", Message: "Unindo vídeo e áudio sem repetir a sobreposição"}, true)
-			output, err = finishHistory(ctx, r.HistoryFile, output, *r.Video, p.Width, p.Height)
+			output, err = finishHistory(ctx, r.HistoryFile, output, *r.Video, p.Width, p.Height, r.Video.omittedHistory(runnerStatus))
 			if err != nil {
 				return Result{}, err
 			}
@@ -1144,7 +1152,12 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		if r.Video.LongEnabled() {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOWS="+r.Video.WindowsSpec())
 			if r.Video.History != nil {
-				cmd.Env = append(cmd.Env, "WILDLLAMA_H3_HISTORY_RGB=history.rgb", "WILDLLAMA_H3_HISTORY_PCM=history.pcm")
+				if !r.resumeHasHistory(status) {
+					cmd.Env = append(cmd.Env, "WILDLLAMA_H3_HISTORY_RGB=history.rgb", "WILDLLAMA_H3_HISTORY_PCM=history.pcm")
+				}
+				if omit := r.Video.omittedHistory(status); omit > 0 {
+					cmd.Env = append(cmd.Env, "WILDLLAMA_H3_SKIP_RGB="+strconv.Itoa(omit))
+				}
 			}
 			if r.Video.WindowPrompts != nil {
 				cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOW_PROMPTS="+filepath.Join(jobDir, "timeline.txt"))
@@ -1169,8 +1182,10 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	if eagerCUDA && mode != imageRAMCPU {
 		cmd.Env = append(cmd.Env, cudaload.ModuleLoadingEnv+"=EAGER")
 	}
-	// Ref2VA presentation items cannot reuse ordinary keyframe conditioning.
-	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && status.MiniMaxVideoStaging && r.VoiceReference == nil && !r.Video.LongEnabled())
+	// Each H3 window is keyed by the final chapter text and the exact input
+	// tensors in the runner. Do not persist conditioning for voice jobs.
+	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && status.MiniMaxVideoStaging && r.VoiceReference == nil &&
+		(!r.Video.LongEnabled() || status.MiniMaxWindowCache))
 	if cacheable && status.ConditioningCacheSupported && e.config.ConditioningCacheMiB > 0 {
 		cacheEnv, cacheErr := conditioningCacheEnvironment(ctx, e.config, p, r, status.Revision, log.callback)
 		if ctx.Err() != nil {
@@ -1178,6 +1193,11 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		}
 		if cacheErr == nil {
 			cmd.Env = append(cmd.Env, cacheEnv...)
+			if status.MiniMaxHistoryCache && len(cacheEnv) > 0 && r.VideoHistoryCache != nil {
+				if release := r.VideoHistoryCache.bind(ctx, cmd, p, r, e.config, mode); release != nil {
+					defer release()
+				}
+			}
 		}
 	}
 	prepareCommand(cmd)
@@ -1212,10 +1232,8 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	log.counterPhase, log.loadPhase = "", ""
 	if r.Video != nil {
 		log.wan.restart(p.CFGScale)
-		if r.Video.LongEnabled() {
-			// H3 decodes each 17-frame temporal block in its own spatial pass.
-			log.wan.h3Blocks = (r.Video.NativeFrames() - 5) / 17
-			log.wan.motion = r.Video.Long.Method == "motion"
+		if p.IsMiniMaxVideo() {
+			log.wan.startH3(*r.Video, status)
 		}
 	}
 	log.lines = log.lines[:0]
@@ -1501,7 +1519,7 @@ func isolatedEnvironment(config Config, jobDir string) []string {
 	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("WILDIMAGE_CUDA_WAIT")) == "" {
 		overrides["WILDIMAGE_CUDA_WAIT"] = "blocking"
 	}
-	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_H3_WINDOWS", "WILDLLAMA_H3_STORY", "WILDLLAMA_H3_WINDOW_PROMPTS", "WILDLLAMA_H3_STEP", "WILDLLAMA_H3_PREVIEW", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
+	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_H3_WINDOWS", "WILDLLAMA_H3_HISTORY_RGB", "WILDLLAMA_H3_HISTORY_PCM", "WILDLLAMA_H3_HISTORY_CACHE", "WILDLLAMA_H3_SKIP_RGB", "WILDLLAMA_H3_STORY", "WILDLLAMA_H3_WINDOW_PROMPTS", "WILDLLAMA_H3_STEP", "WILDLLAMA_H3_PREVIEW", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
 		overrides[key] = ""
 	}
 	// Filter the inherited environment once. Only keys need case folding;

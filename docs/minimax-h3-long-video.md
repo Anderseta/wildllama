@@ -54,7 +54,16 @@ duration longer than a window, up to 300 seconds, subject to memory limits.
   With different instructions, H3 also reuses the fixed vision markers,
   image grids and visual features within the current request. Each prompt
   still goes through the language model and sees the original reference.
-  These features are released before diffusion. No disk cache is created.
+  The temporary vision features are released before diffusion. When the
+  shared prompt cache is enabled and the runtime advertises
+  `minimax_window_cache`, it can reuse the final conditioning of matching
+  chapters across jobs. The key includes the final prompt, negative prompt,
+  model components, runtime and actual reference tensors. A still in a
+  shared presentation has a separate key from a first frame. Changing one
+  chapter does not invalidate the others. Voice jobs and non-image
+  presentations bypass this cache. Motion history, seeds and sampled
+  latents are never stored in it. Setting the cache budget to zero disables
+  persistence.
 - Wildgoose enables scripting by default for long videos. Turn it off to
   omit the array and use the main prompt alone. The draft keeps its text
   locally, including fields hidden when shortening the clip.
@@ -102,6 +111,85 @@ time. The muxer writes them in frame order with the original audio timing.
 Auxiliary encoders share a reservation capped at 128 MiB of host memory.
 Under pressure the writer tries fewer workers and can encode serially.
 The encoder settings and frame quality are the same in each case.
+During a single WebM export the CLI may also encode already finished frames
+while the VAE works on later blocks. It releases the RGB allocation only
+after reserving and committing its smaller VP8 packet. It retains the first
+frame to identify the list. If the packet budget runs out, remaining frames
+follow the normal writer. This is private to the CLI's single WebM consumer.
+Other consumers retain full access to the decoded images.
+
+## Continuing an imported clip
+
+Import verifies the timestamps, pixel format, dimensions and independent
+VP8 frames before copying a compatible 24 FPS WebM video stream. The
+Opus track covers exactly 2,000 samples per channel per frame at 48 kHz.
+Other clips use the standard crop, scale, cadence and encoding pass.
+The importer compares the predicted length with the actual number of
+frames. If they disagree or duration is missing, it remuxes the same
+picture packets with audio aligned from the original track. This prevents
+short Opus tails and trailing silence on very short recordings.
+
+The first motion window takes a tail of 5, 22, 39 or 56 frames and the
+corresponding stereo audio. Sampling sees the entire overlap. The host
+uses the original prepared video for the old portion of the result.
+The native encoder reads one group of 17 frames at a time, repeating the
+final frame only for padding. With `minimax_history_trim`, an imported
+prefix of 5 + 17n frames lets the decoder skip n complete temporal groups.
+Only the next five pictures can depend on the discarded tail blend. They
+still fall inside the prefix and are removed at assembly. This optimization
+keeps the entire audio track with its original packet boundaries for the
+30 ms transition. Older runtimes decode the prefix and the host removes it
+in full. Duration and script intervals always refer to new content.
+
+The CUDA encoder normalizes each frame and channel group independently.
+It can run all frames of the temporal tile together, avoiding repeated
+slices and concatenations. For contiguous FP32 blocks it also combines the
+affine transform, SiLU and causal padding. The statistics take at most
+4,352 bytes of workspace. Set `WILDIMAGE_H3_FRAME_FUSION=0` to use the
+batched GGML path or `WILDIMAGE_H3_FRAME_GROUPS=0` to use the original
+per-frame path. The decoder and the temporal overlap are unchanged.
+
+On SM120, two large 3D residual stages can write the rounded F16 inputs
+of the direct convolution straight into aligned rows. The kernel reads
+adjacent positions together and overlaps the next weight loads with
+the current products. It keeps the direct path's 16-product order,
+FP32 accumulators and separate float bias addition. It only handles
+full row tiles with 17 frames, matching channel counts and no runtime
+weight patching. Set `WILDIMAGE_H3_FRAME_CONV=0` to compare against the
+regular GGML direct convolution. All other layouts keep that path.
+
+With prompt caching enabled, the service can keep the last imported
+clip's exact visual latents in an anonymous RAM mapping for up to 15
+minutes after use. The maximum is 8 MiB, further limited by the configured
+cache size and available host budget. Changing the RGB tail, model
+components, relevant settings or runner invalidates reuse. Removing the
+reference releases the mapping once the current job is done. The audio
+encoder always reads the current waveform. Voice reference and CPU
+fallback jobs bypass this cache. No visual latents are written to the
+prompt cache directory.
+
+## CUDA and media diagnostics
+
+On SM120 builds with suitable PTX, the H3 video Flash Attention kernel
+uses tensor maps for its key and value tiles. Wide W4A8 projections can
+transfer activation tiles and pre-arranged weight panels together.
+Unavailable drivers, unsupported shapes and other devices use the original
+loads. The MMA order and accumulator precision are unchanged. To compare
+the two paths on a test job, set `WILDIMAGE_H3_FLASH_TMA=0` or
+`WILDIMAGE_H3_W4_TMA=0` in its runner environment.
+
+A smaller intermediate does not guarantee an equal reduction in peak
+VRAM. The planner can retain additional model weights when space becomes
+available. Measure the GPU high-water mark separately from the weights
+released at the transition to VAE decoding.
+
+Windows H3 loading can stage mapped weights in up to eight 2 MiB
+pinned strips. The spatial decoder pipelines the previous CPU blend
+with the next GPU tile, using one reusable readback. For diagnostics
+`WILDIMAGE_H3_PINNED_UPLOAD=0`, `WILDIMAGE_H3_TILE_PIPELINE=0`
+and `WILDIMAGE_H3_COMPACT_WEBM=0` disable the respective optimizations.
+Use the same seed and conditioning cache state for timing comparisons.
+Compare decoded video and audio separately. Container metadata can vary.
 
 Optional recovery alternates two shared-memory slots after each complete step
 or motion window. One state must fit in 128 MiB. Interrupted jobs can persist
@@ -113,12 +201,16 @@ Motion recovery writes only the newly completed ranges for each slot,
 except for the first save after restoring a previous job. The RAM figure
 in the editor covers decoded RGB frames, temporal buffers and recovery
 slots. Leave additional space for the model, audio and decoder workspace.
-The runner checks the checkpoint before encoding the storyboard. Motion
-recovery encodes only prompts still in use, including any earlier prompt
-that occurs again. A partial context checkpoint requires every prompt.
-When diffusion is complete, both modes skip text conditioning and restore
-the finished latent for decoding. The runner checks that the committed
-unit still matches the prepared prompt set before resuming.
+The runner checks the committed shape and sampling schedule before encoding
+references or the storyboard. Motion recovery encodes only prompts still
+in use, including any earlier prompt that occurs again. With
+`minimax_history_resume`, a committed first motion window includes
+the imported history, so the service can skip extracting raw video and
+audio on resume. A partial context checkpoint requires every prompt.
+When diffusion is complete, both modes skip reference encoding and text
+conditioning and restore the finished latent for decoding. The runner
+checks that the committed unit still matches the prepared prompt set
+before resuming.
 The gallery keeps the timeline and optional storyboard with the output.
 
 ## Optional live projection

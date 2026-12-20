@@ -282,7 +282,11 @@ Use the MiniMax `i2v` job endpoint with `source_id`, `include_source` and an
 The server reads dimensions and duration from the prepared copy. Seconds and
 window prompts describe new material only. Only the last 5, 22, 39 or 56 frames
 and corresponding stereo audio enter the first sampling window. The final mux
-removes those duplicate frames and blends 30 ms of sound at the seam.
+removes duplicate frames and blends 30 ms of sound at the seam.
+A compatible 24 fps VP8 input can keep its video packets after a full
+keyframe and timestamp check. The normal crop, scale and transcode path
+handles other inputs. See [MiniMax long video](minimax-h3-long-video.md)
+for continuation, recovery and hardware-specific controls.
 
 ## Image model library
 

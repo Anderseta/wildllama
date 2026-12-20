@@ -1,0 +1,1139 @@
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -86,6 +86,16 @@
+                      stride,
+                      {0, 0, 0}),
+               temporal_padding(padding) {}
++
++#ifndef SD_USE_UPSTREAM_GGML
++        ggml_tensor* from_normalized(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* scale, ggml_tensor* offset) {
++            if (!ctx->conv3d_direct_enabled || force_prec_f32 || !bias || kernel_size != std::tuple{3, 3, 3} ||
++                stride != std::tuple{1, 1, 1} || dilation != std::tuple{1, 1, 1} || padding != std::tuple{0, 0, 0} ||
++                x->ne[3] != in_channels) return nullptr;
++            return wildimage_h3_border::convolve(ctx->ggml_ctx, ctx->backend, x, scale, offset,
++                                                  params["weight"], params["bias"]);
++        }
++#endif
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+ #ifndef SD_USE_UPSTREAM_GGML
+@@ -132,7 +142,42 @@
+         explicit TemporalGroupNorm(int64_t channels)
+             : GroupNorm(32, channels, 1e-6f, true) {}
+ 
++        bool use_frame_groups(GGMLRunnerContext* ctx, ggml_tensor* x) const {
++            static const bool batch = [] {
++                const auto* s = std::getenv("WILDIMAGE_H3_FRAME_GROUPS");
++                return !s || s[0] != '0';
++            }();
++            return batch && ctx->backend && x->type == GGML_TYPE_F32 &&
++                   x->ne[2] > 1 && x->ne[2] <= 17 && x->ne[3] == num_channels &&
++                   num_channels % num_groups == 0 && ggml_nelements(x) <= INT32_MAX &&
++                   sd_backend_is(ctx->backend, "CUDA");
++        }
++
++        ggml_tensor* convolve(GGMLRunnerContext* ctx, ggml_tensor* x, CausalConv3d& conv) {
++#ifndef SD_USE_UPSTREAM_GGML
++            if (use_frame_groups(ctx, x) && affine && !ctx->weight_adapter && num_groups == 32 &&
++                eps == 1e-6f && conv.temporal_padding == std::tuple{1, 1, 1}) {
++                if (auto* y = conv.from_normalized(ctx, x, params["weight"], params["bias"])) return y;
++                if (auto* padded = wildimage_h3_border::norm_silu_pad(ctx->ggml_ctx, ctx->backend, x,
++                                                                      params["weight"], params["bias"])) {
++                    return conv.Conv3d::forward(ctx, padded);
++                }
++            }
++#endif
++            return conv.forward(ctx, ggml_silu(ctx->ggml_ctx, forward(ctx, x)));
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            // For a single clip, W,H,T,C can become W,H,C,T with one
++            // permutation. T acts as the batch axis. Each GroupNorm block
++            // still reads one frame and one group, in the original order.
++            // Avoid T separate subgraphs and quadratic concatenations.
++            if (use_frame_groups(ctx, x)) {
++                auto swap = [&](ggml_tensor* value) {
++                    return ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, value, 0, 1, 3, 2));
++                };
++                return swap(GroupNorm::forward(ctx, swap(x)));
++            }
+             ggml_tensor* result = nullptr;
+             for (int64_t t = 0; t < x->ne[2]; ++t) {
+                 auto frame = ggml_ext_slice(ctx, x, 2, t, t + 1);
+@@ -223,8 +268,8 @@
+             auto norm2 = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm2"]);
+             auto conv1 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv1"]);
+             auto conv2 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv2"]);
+-            auto h     = conv1->forward(ctx, ggml_silu(ctx->ggml_ctx, norm1->forward(ctx, x)));
+-            h          = conv2->forward(ctx, ggml_silu(ctx->ggml_ctx, norm2->forward(ctx, h)));
++            auto h     = norm1->convolve(ctx, x, *conv1);
++            h          = norm2->convolve(ctx, h, *conv2);
+             if (in_channels != out_channels) {
+                 x = std::dynamic_pointer_cast<CausalConv3d>(blocks["nin_shortcut"])->forward(ctx, x);
+             }
+@@ -285,7 +330,7 @@
+             }
+             auto norm = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm_out"]);
+             auto conv = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv_out"]);
+-            return conv->forward(ctx, ggml_silu(ctx->ggml_ctx, norm->forward(ctx, x)));
++            return norm->convolve(ctx, x, *conv);
+         }
+     };
+ 
+@@ -813,7 +858,8 @@
+                                  sd_tiling_params_t tiling_params,
+                                  bool circular_x = false,
+                                  bool circular_y = false) override {
+-            auto input  = ensure_video_shape(x);
++            const auto reshaped = x.dim() == 5 ? sd::Tensor<float>() : ensure_video_shape(x);
++            const auto& input = x.dim() == 5 ? x : reshaped;
+             auto tiling = resolve_original_tiling_params(tiling_params);
+             if (config.patch_size_t == 1 && input.shape()[2] != 1) {
+                 LOG_ERROR("H3 image VAE encodes single-frame images only");
+@@ -830,20 +876,23 @@
+                 return encoded;
+             }
+ 
+-            int64_t pad = (-input.shape()[2]) % 17;
+-            if (pad < 0) {
+-                pad += 17;
+-            }
+-            if (pad > 0) {
+-                input = pad_last_frame(input, pad);
+-            }
+-            auto plan   = make_vae_temporal_tile_plan(input.shape()[2], {17, 0});
+-            auto result = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
+-                SD_UNUSED(tile);
+-                // keep the runner alive across chunks; ending it here would
+-                // evict and reload the encoder weights every chunk
+-                return VAE::encode(n_threads, chunk, tiling, circular_x, circular_y, false);
+-            });
++            return encode_video_frames(n_threads, input.shape()[2], tiling, circular_x, circular_y,
++                                       [&](int64_t start, int64_t end) { return temporal_window(input, start, end); });
++        }
++
++        sd::Tensor<float> encode_video_frames(int threads, int64_t frames, sd_tiling_params_t params,
++                                              bool circular_x, bool circular_y, const VideoReader& read) override {
++            if (config.patch_size_t == 1 || frames < 2) return {};
++            const auto tiling = resolve_original_tiling_params(params);
++            const auto plan = make_vae_temporal_tile_plan(((frames + 16) / 17) * 17, {17, 0});
++            auto result = assemble_vae_temporal_tiles(plan, [&](const VAETemporalTile& tile) {
++                auto chunk = read(tile.start, tile.end);
++                if (chunk.empty() || chunk.dim() != 5 || chunk.shape()[2] != tile.end - tile.start)
++                    return sd::Tensor<float>();
++                // Move the owned group into the VAE. Keep the same encoder
++                // resident for all groups, with the original spatial tiling.
++                return VAE::encode(threads, std::move(chunk), tiling, circular_x, circular_y, false);
++            }, 0);
+             runner_end();
+             if (result.empty()) {
+                 return {};
+@@ -1008,8 +1057,7 @@
+                               w >= x.shape()[0] && h >= x.shape()[1]);
+             }
+ #endif
+-            const bool report_blocks = packed && std::getenv("WILDLLAMA_H3_WINDOWS") &&
+-                                       std::getenv("WILDLLAMA_VIDEO_PROGRESS");
++            const bool report_blocks = packed && std::getenv("WILDLLAMA_VIDEO_PROGRESS");
+             int block_number = 0;
+             for (const auto& tile : plan.tiles) {
+                 if (report_blocks) LOG_INFO("wildvideo h3 block %d/%d", ++block_number, int(plan.tiles.size()));
+@@ -1069,7 +1117,22 @@
+             return compute_chunk(n_threads,z,decode_graph,nullptr);
+         }
+ 
+-        sd::Tensor<float> compute_chunk(int n_threads, const sd::Tensor<float>& z, bool decode_graph, DeviceTile* dst) {
++        TileReader spatial_tile_reader(int n_threads) override {
++#ifndef SD_USE_UPSTREAM_GGML
++            const char* opt = std::getenv("WILDIMAGE_H3_TILE_PIPELINE");
++            if (!config.sol && config.patch_size_t == 4 && sd_backend_is(runtime_backend, "CUDA") &&
++                (!opt || opt[0] != '0')) {
++                return [this, n_threads](const sd::Tensor<float>& input, TileReadback& transfer) {
++                    compute_chunk(n_threads, input, true, nullptr, &transfer);
++                    return last_compute_status() == GGML_STATUS_SUCCESS;
++                };
++            }
++#endif
++            return {};
++        }
++
++        sd::Tensor<float> compute_chunk(int n_threads, const sd::Tensor<float>& z, bool decode_graph,
++                                        DeviceTile* dst, TileReadback* transfer = nullptr) {
+             const auto reshaped = z.dim() == 5 ? sd::Tensor<float>() : ensure_video_shape(z);
+             const auto& input = z.dim() == 5 ? z : reshaped;
+             std::unique_ptr<SolAttentionPlan> sol_plan;
+@@ -1095,6 +1158,7 @@
+                     }
+                 }
+             }
++            ggml_tensor* spatial = nullptr;
+             ggml_tensor* packed = nullptr;
+             int width = 0, height = 0;
+             DecodedTileLayout layout{};
+@@ -1117,6 +1181,10 @@
+                         sol_inputs[1].row_ids = row_ids;
+                     }
+                     out = model.decode(&runner_ctx, value, pe, shifted_pe, sol_inputs, mean, std);
++                    if (transfer) {
++                        spatial = out;
++                        ggml_set_output(out);
++                    }
+ #ifndef SD_USE_UPSTREAM_GGML
+                     if (dst) {
+                         const int64_t previous = dst->previous.empty() ? 0 : dst->previous.shape()[2];
+@@ -1138,6 +1206,18 @@
+                 ggml_build_forward_expand(graph, out);
+                 return graph;
+             };
++            if (transfer) {
++                GGMLRunner::compute(get_graph, n_threads, false, true, [&] {
++                    if (!spatial || !spatial->buffer || spatial->type != GGML_TYPE_F32 || !ggml_is_contiguous(spatial))
++                        return false;
++                    transfer->wait();
++                    auto& pixels = transfer->pixels;
++                    pixels.resize({spatial->ne[0], spatial->ne[1], spatial->ne[2], spatial->ne[3], 1});
++                    ggml_backend_tensor_get(spatial, pixels.data(), 0, ggml_nbytes(spatial));
++                    return true;
++                });
++                return {};
++            }
+             if (dst) {
+                 const auto read = [&]() {
+                     dst->read_started = true;
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1162,9 +1162,9 @@
+     }
+ }
+ 
+-// One window per worker, replacing (not supplementing) the ordinary scratch
+-// for staged, unmodified weights. Only CUDA's own host allocator may pin it.
+-struct QwenWindow {
++// One reusable window per participating worker, charged to the host budget.
++// Only the CUDA backend's own host allocator may pin it.
++struct UploadWindow {
+     wildimage_ram::Reservation charge;
+     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> memory{nullptr, ggml_backend_buffer_free};
+     bool tried = false;
+@@ -1340,6 +1340,18 @@
+         if (n_threads < 1) {
+             n_threads = 1;
+         }
++        // On Windows, DMA from a mapped file otherwise serializes page faults and
++        // driver staging under the upload lock. Let readers prepare bounded strips
++        // in parallel. Keep the direct path for small components and other models.
++        constexpr size_t video_strip = size_t{2} << 20;
++#ifdef _WIN32
++        const char* video_pin_setting = std::getenv("WILDIMAGE_H3_PINNED_UPLOAD");
++        const bool pinned_video = wan_upload && imatrix_version == VERSION_MINIMAX_H3 &&
++                                  tensors_to_process.size() >= 128 && n_threads > 1 &&
++                                  (!video_pin_setting || video_pin_setting[0] != '0');
++#else
++        constexpr bool pinned_video = false;
++#endif
+         last_n_threads = n_threads;
+ 
+         std::atomic<size_t> tensor_idx(0);
+@@ -1376,7 +1388,7 @@
+                     }
+                 }
+ 
+-                QwenWindow window_buffer;
++                UploadWindow window_buffer;
+                 std::vector<uint8_t,wildimage_ram::Allocator<uint8_t>> read_buffer;
+                 std::vector<uint8_t,wildimage_ram::Allocator<uint8_t>> convert_buffer;
+                 std::vector<uint8_t,wildimage_ram::Allocator<uint8_t>> zip_entry_buffer;
+@@ -1437,9 +1449,23 @@
+                             break;
+                         }
+                         t0 = ggml_time_ms();
+-                        {
++                        const auto* mapped = mmapped->data() + tensor_storage.offset;
++                        uint8_t* pinned = nullptr;
++                        // At most 16 MiB in total. If the budget or allocator refuses,
++                        // upload the original mapping exactly as before.
++                        if (pinned_video && i < 8 && nbytes_to_read >= (128u << 10)) {
++                            pinned = window_buffer.acquire(dst_tensor->buffer, video_strip);
++                        }
++                        for (size_t pos = 0; pos < nbytes_to_read;) {
++                            const auto chunk = pinned ? std::min(nbytes_to_read - pos, video_strip) : nbytes_to_read;
++                            const void* data = mapped + pos;
++                            if (pinned) {
++                                std::memcpy(pinned, data, chunk);
++                                data = pinned;
++                            }
+                             std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
+-                            ggml_backend_tensor_set(dst_tensor, mmapped->data() + tensor_storage.offset, 0, nbytes_to_read);
++                            ggml_backend_tensor_set(dst_tensor, data, pos, chunk);
++                            pos += chunk;
+                         }
+                         copy_to_backend_time_ms.fetch_add(ggml_time_ms() - t0);
+                         bytes_processed.fetch_add(nbytes_to_read);
+diff --git a/src/core/cuda/cute_attention.cu b/src/core/cuda/cute_attention.cu
+--- a/src/core/cuda/cute_attention.cu
++++ b/src/core/cuda/cute_attention.cu
+@@ -45,6 +45,7 @@
+ #include <mutex>
+ #include <type_traits>
+ #include <unordered_map>
++#include "core/wildimage_h3_tma.cuh"
+ #include "core/cuda/i8_projection.h"
+ #include "core/cuda/rope.h"
+ #include "core/ggml_extensions.h"
+@@ -243,12 +244,17 @@
+         bool scaled_output = false;
+     };
+ 
+-    template <int BM, int BN, int D, bool FullDim, int Warps, bool KeepQ>
+-    __device__ __forceinline__ void attention_body(Params p) {
++    namespace tma = wildimage_h3_tma;
++
++    template <int BM, int BN, int D, bool FullDim, int Warps, bool KeepQ, bool Bulk = false>
++    __device__ __forceinline__ void attention_body(Params p, const tma::Map* km = nullptr, const tma::Map* vm = nullptr,
++                                                   char* bulk_storage = nullptr) {
++        static_assert(!Bulk || KeepQ);
+         static_assert(!KeepQ || (BM == BN && D == 128 && FullDim && Warps == 4));
+         using T       = Traits<BM, BN, D, Warps>;
+         using Element = typename T::Element;
+-        extern __shared__ char storage[];
++        extern __shared__ char dynamic_storage[];
++        char* storage = Bulk ? bulk_storage : dynamic_storage;
+         const int tid = threadIdx.x, m_block = blockIdx.x, batch = blockIdx.y, head = blockIdx.z;
+         const int64_t q_offset  = (int64_t(batch) * p.heads + head) * p.nq * p.dim;
+         const int64_t kv_offset = (int64_t(batch) * p.kv_heads + head / (p.heads / p.kv_heads)) * p.nk * p.dim;
+@@ -292,26 +298,50 @@
+         // Process the partial K/V tile first; subsequent tiles need no score masking.
+         int block = (p.nk - 1) / BN;
+         copy_rows<false, true, FullDim>(global_copy, tQgQ, tQsQ, tQcQ, p.nq - m_block * BM, p.dim);
+-        auto last_k = tKgK(_, _, _, block);
+-        copy_rows<false, true, FullDim>(global_copy, last_k, tKsK, tKVcKV, p.nk - block * BN, p.dim);
+-        cute::cp_async_fence();
++        [[maybe_unused]] const int top = block;
++        tma::Tiles tiles(storage, batch * p.kv_heads + head / (p.heads / p.kv_heads));
++        if constexpr (Bulk) {
++            cute::cp_async_fence(); // Q only
++            if (tid == 0) {
++                tiles.init();
++                tiles.load(tiles.kb, tiles.k, *km, block * BN);
++            }
++        } else {
++            auto last_k = tKgK(_, _, _, block);
++            copy_rows<false, true, FullDim>(global_copy, last_k, tKsK, tKVcKV, p.nk - block * BN, p.dim);
++            cute::cp_async_fence();
++        }
+         clear(acc_o);
+         Softmax<2 * size<1>(acc_o)> softmax;
+         auto step = [&](auto first_flag, int n) {
+             constexpr bool First = decltype(first_flag)::value;
+             auto acc_s           = partition_fragment_C(mma, Shape<Int<BM>, Int<BN>>{});
+             clear(acc_s);
+-            cute::cp_async_wait<0>();
+-            __syncthreads();
+-            if constexpr (KeepQ && First) {
+-                // Finish reading Q in every warp before V reuses those same 16 KiB.
+-                auto reg_q = threadQ.retile_D(rQ);
+-                cute::copy(copyQ, tSsQ, reg_q);
++            if constexpr (Bulk) {
++                if constexpr (First) {
++                    cute::cp_async_wait<0>();
++                    __syncthreads();
++                    auto reg_q = threadQ.retile_D(rQ);
++                    cute::copy(copyQ, tSsQ, reg_q);
++                }
++                // V aliases Q on entry and the preceding V on later tiles.
++                // Start fetching V before waiting for this iteration's K.
+                 __syncthreads();
+-            }
+-            auto v_tile = tVgV(_, _, _, n);
+-            copy_rows<!First, First, FullDim>(global_copy, v_tile, tVsV, tKVcKV, p.nk - n * BN, p.dim);
+-            cute::cp_async_fence();
++                if (tid == 0) tiles.load(tiles.vb, tiles.v, *vm, n * BN);
++                tiles.wait(tiles.kb, (top - n) & 1);
++            } else {
++                cute::cp_async_wait<0>();
++                __syncthreads();
++                if constexpr (KeepQ && First) {
++                    // Finish reading Q in every warp before V reuses those same 16 KiB.
++                    auto reg_q = threadQ.retile_D(rQ);
++                    cute::copy(copyQ, tSsQ, reg_q);
++                    __syncthreads();
++                }
++                auto v_tile = tVgV(_, _, _, n);
++                copy_rows<!First, First, FullDim>(global_copy, v_tile, tVsV, tKVcKV, p.nk - n * BN, p.dim);
++                cute::cp_async_fence();
++            }
+             gemm<KeepQ>(acc_s, rQ, rK, tSsQ, tSsK, mma, copyQ, copyK, threadQ, threadK);
+             if constexpr (First) {
+ #pragma unroll
+@@ -320,13 +350,20 @@
+                         acc_s(i) = -INFINITY;
+                 }
+             }
+-            cute::cp_async_wait<0>();
+-            __syncthreads();
+-            // Do not commit an empty async group: the next iteration waits for this K tile.
+-            if (n > 0) {
+-                auto next_k = tKgK(_, _, _, n - 1);
+-                copy_rows<true, false, FullDim>(global_copy, next_k, tKsK, tKVcKV, 0, p.dim);
+-                cute::cp_async_fence();
++            if constexpr (Bulk) {
++                // All warps have consumed K before the next tile overwrites it.
++                __syncthreads();
++                if (tid == 0 && n > 0) tiles.load(tiles.kb, tiles.k, *km, (n - 1) * BN);
++                tiles.wait(tiles.vb, (top - n) & 1);
++            } else {
++                cute::cp_async_wait<0>();
++                __syncthreads();
++                // Do not commit an empty async group: the next iteration waits for this K tile.
++                if (n > 0) {
++                    auto next_k = tKgK(_, _, _, n - 1);
++                    copy_rows<true, false, FullDim>(global_copy, next_k, tKsK, tKVcKV, 0, p.dim);
++                    cute::cp_async_fence();
++                }
+             }
+             softmax.template update<First>(acc_s, acc_o);
+             auto rP   = to_half(acc_s);
+@@ -390,8 +427,23 @@
+     __global__ __launch_bounds__(128, 3) void h3_register_q(Params p) {
+         attention_body<64, 64, 128, true, 4, true>(p);
+     }
+-}
+-
++
++#if CUDART_VERSION >= 12080
++    __global__ __launch_bounds__(128, 3) void h3_bulk_q(const __grid_constant__ tma::Map km,
++                                                        const __grid_constant__ tma::Map vm, Params p) {
++#if __CUDA_ARCH__ >= 1200
++        // Keep TMA alignment local to this kernel. Raising the alignment of
++        // extern shared storage also pads unrelated kernels in this CUDA unit.
++        __shared__ __align__(1024) char tile_storage[tma::shared_bytes];
++        attention_body<64, 64, 128, true, 4, true, true>(p, &km, &vm, tile_storage);
++#else
++        // Older PTX is never launched for bulk loads (see the target check).
++#endif
++    }
++#endif
++}
++
++#ifndef WILDIMAGE_H3_FLASH_TEST_ONLY
+ static __device__ __forceinline__ float convrot_h4_cuda(float a, float b, float c, float d, int index) {
+     a = index == 3 ? -a : a;
+     b = index == 2 ? -b : b;
+@@ -865,7 +917,20 @@
+         case 128:
+             if (plan.register_q) {
+                 constexpr int shared = 2 * 64 * 128 * sizeof(half);
+-                sd_fattn_cute::h3_register_q<<<dim3((p.nq + 63) / 64, q->ne[3], p.heads), 128, shared, stream>>>(p);
++                const dim3 grid((p.nq + 63) / 64, q->ne[3], p.heads);
++#if CUDART_VERSION >= 12080
++                wildimage_h3_tma::Map km, vm;
++                const int64_t planes = q->ne[3] * p.kv_heads;
++                cudaFuncAttributes info{};
++                if (cudaFuncGetAttributes(&info, sd_fattn_cute::h3_bulk_q) == cudaSuccess &&
++                    info.ptxVersion >= 120 && wildimage_h3_tma::encode(km, p.k, p.nk, planes) &&
++                    wildimage_h3_tma::encode(vm, p.v, p.nk, planes)) {
++                    sd_fattn_cute::h3_bulk_q<<<grid, 128, 0, stream>>>(km, vm, p);
++                } else
++#endif
++                {
++                    sd_fattn_cute::h3_register_q<<<grid, 128, shared, stream>>>(p);
++                }
+                 error = cudaGetLastError();
+                 break;
+             }
+@@ -893,8 +958,11 @@
+         if (rows != padded_rows && cudaMemsetAsync(packed + width * rows, 0, width * (padded_rows - rows), stream) != cudaSuccess)
+             return GGML_STATUS_FAILED;
+         auto kernel = plan.reuse_q ? quantize_attention<true> : quantize_attention<false>;
+-        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+-                                 int(cuda_device(device)->properties.sharedMemPerBlockOptin - 128)) != cudaSuccess)
++        // Standard H3 rows fit the regular limit. Only request opt-in memory
++        // for a wider projection, leaving the static reduction scratch intact.
++        const size_t bytes = width * sizeof(float);
++        if (bytes + 128 > cuda_device(device)->properties.sharedMemPerBlock &&
++            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)) != cudaSuccess)
+             return GGML_STATUS_FAILED;
+         // A suffix still has the original head stride in the aliased Q workspace.
+         const int64_t input_rows = ggml_nelements(attn) / width;
+@@ -942,3 +1010,4 @@
+ }
+ 
+ #include "window_attention.cuh"
++#endif // WILDIMAGE_H3_FLASH_TEST_ONLY
+diff --git a/src/runtime/tiling.cpp b/src/runtime/tiling.cpp
+--- a/src/runtime/tiling.cpp
++++ b/src/runtime/tiling.cpp
+@@ -185,7 +185,8 @@
+                                    bool circular_y,
+                                    const TileProcessCallback& on_processing,
+                                    bool silent,
+-                                   const TileChunkProducer& chunks) {
++                                   const TileChunkProducer& chunks,
++                                   const TileReader& read_tile) {
+     sd::Tensor<float> output;
+     int input_width  = static_cast<int>(input.shape()[0]);
+     int input_height = static_cast<int>(input.shape()[1]);
+@@ -231,6 +232,10 @@
+         }
+         return result;
+     }
++    // Destroy the future before either tensor on every early return. A
++    // single worker preserves the exact spatial accumulation order.
++    TileReadback transfer;
++    bool pipeline = bool(read_tile) && !chunks;
+     for (const auto& y : tiles_y) {
+         for (const auto& x : tiles_x) {
+             int64_t t1       = ggml_time_ms();
+@@ -251,14 +256,30 @@
+                 } else if (output.shape() != shape) {
+                     return false;
+                 }
+-                sd_tensor_merge_2d(tile, &output, x.offset * scale_out, y.offset * scale_out,
+-                                   x.overlap_before * scale_out, x.overlap_after * scale_out,
+-                                   y.overlap_before * scale_out, y.overlap_after * scale_out, first_frame);
++                auto blend = [&output, &tile, x, y, scale_out, first_frame] {
++                    sd_tensor_merge_2d(tile, &output, x.offset * scale_out, y.offset * scale_out,
++                                       x.overlap_before * scale_out, x.overlap_after * scale_out,
++                                       y.overlap_before * scale_out, y.overlap_after * scale_out, first_frame);
++                };
++                if (pipeline && tile_count + 1 < num_tiles) {
++                    try {
++                        transfer.pending = std::async(std::launch::async, blend);
++                    } catch (const std::system_error&) {
++                        pipeline = false;
++                    } catch (const std::bad_alloc&) {
++                        pipeline = false;
++                    }
++                }
++                if (!transfer.pending.valid()) blend();
+                 written += frames;
+                 return true;
+             };
+             if (chunks) {
+                 if (!chunks(input_tile, merge) || output.empty() || written != output.shape()[2]) return {};
++            } else if (read_tile) {
++                if (!read_tile(input_tile, transfer)) return {};
++                transfer.wait();
++                if (transfer.pixels.empty() || transfer.pixels.dim() < 3 || !merge(transfer.pixels, 0, transfer.pixels.shape()[2])) return {};
+             } else {
+                 auto tile = on_processing(input_tile);
+                 if (tile.empty() || !merge(tile, 0, tile.dim() > 2 ? tile.shape()[2] : 1)) return {};
+diff --git a/src/runtime/tiling.h b/src/runtime/tiling.h
+--- a/src/runtime/tiling.h
++++ b/src/runtime/tiling.h
+@@ -2,6 +2,7 @@
+ #define __SD_RUNTIME_TILING_H__
+ 
+ #include <functional>
++#include <future>
+ 
+ #include "stable-diffusion.h"
+ 
+@@ -18,6 +19,17 @@
+ using TileChunkSink = std::function<bool(const sd::Tensor<float>&, int64_t first_frame, int64_t total_frames)>;
+ using TileChunkProducer = std::function<bool(const sd::Tensor<float>&, const TileChunkSink&)>;
+ 
++// A pipelined decoder can submit the next graph while the preceding tile
++// blends on the CPU. Wait just before reusing the single host buffer.
++struct TileReadback {
++    sd::Tensor<float> pixels;
++    std::future<void> pending;
++    void wait() {
++        if (pending.valid()) pending.get();
++    }
++};
++using TileReader = std::function<bool(const sd::Tensor<float>&, TileReadback&)>;
++
+ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
+                                    int output_width,
+                                    int output_height,
+@@ -29,6 +41,7 @@
+                                    bool circular_y,
+                                    const TileProcessCallback& on_processing,
+                                    bool silent = false,
+-                                   const TileChunkProducer& chunks = {});
++                                   const TileChunkProducer& chunks = {},
++                                   const TileReader& read_tile = {});
+ 
+ #endif  // __SD_RUNTIME_TILING_H__
+diff --git a/src/model/vae/vae.hpp b/src/model/vae/vae.hpp
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -121,6 +121,8 @@
+             (*tensor)[i] = std::max(0.0f, std::min(1.0f, value));
+         }
+     }
++
++    virtual TileReader spatial_tile_reader(int) { return {}; }
+ 
+     virtual TileChunkProducer decode_tile_chunks(int, const sd_tiling_params_t&) { return {}; }
+ 
+@@ -172,7 +174,9 @@
+                                          on_processing,
+                                          silent,
+                                          decode_graph && input.dim() == 5 && input.shape()[2] > 1 && tiling_params.temporal_tiling
+-                                             ? decode_tile_chunks(n_threads, tiling_params) : TileChunkProducer{});
++                                             ? decode_tile_chunks(n_threads, tiling_params) : TileChunkProducer{},
++                                         decode_graph && input.dim() == 5 && input.shape()[2] > 1 && !tiling_params.temporal_tiling
++                                             ? spatial_tile_reader(n_threads) : TileReader{});
+         set_circular_axes(original_circular_x, original_circular_y);
+         return output;
+     }
+@@ -264,6 +268,15 @@
+                                      bool circular_x = false,
+                                      bool circular_y = false) {
+         return encode(n_threads, x, tiling_params, circular_x, circular_y, true);
++    }
++
++    // A temporal encoder can request contiguous, padded groups without
++    // materializing the complete RGB sequence. Other VAEs read it once.
++    using VideoReader = std::function<sd::Tensor<float>(int64_t, int64_t)>;
++    virtual sd::Tensor<float> encode_video_frames(int threads, int64_t frames, sd_tiling_params_t tiling,
++                                                  bool circular_x, bool circular_y, const VideoReader& read) {
++        auto input = read(0, frames);
++        return input.empty() ? sd::Tensor<float>() : encode(threads, input, tiling, circular_x, circular_y);
+     }
+ 
+     bool scales_input_pixels() const { return scale_input; }
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -31,6 +31,7 @@
+ #include "runtime/image_preprocess.h"
+ 
+ #include "core/wildimage_h3_export.h"
++#include "core/wildimage_h3_frames.h"
+ 
+ static thread_local wildimage_h3_frame_cb h3_observer;
+ extern "C" SD_API void wildimage_h3_observe_frames(wildimage_h3_frame_cb cb) noexcept {
+@@ -422,13 +423,6 @@
+         return std::max(1,
+                         static_cast<int>(std::lround(
+                             static_cast<double>(frames) * 40.0 / fps)));
+-    }
+-
+-    static sd::Tensor<float> make_minimax_h3_empty_audio_latent(int audio_length) {
+-        if (audio_length <= 0) {
+-            return {};
+-        }
+-        return sd::zeros<float>({audio_length, 2, 32, 1});
+     }
+ 
+     static sd::Tensor<float> prepare_minimax_h3_reference_waveform(const sd_audio_t& audio,
+@@ -549,7 +543,10 @@
+     static std::optional<ImageGenerationLatents> prepare_video_generation_latents(StableDiffusionGGML* sd,
+                                                                                   const sd_vid_gen_params_t* sd_vid_gen_params,
+                                                                                   GenerationRequest* request,
+-                                                                                  const RefImageParams& ref_image_params) {
++                                                                                  const RefImageParams& ref_image_params,
++                                                                                  const SamplePlan& plan,
++                                                                                  bool& decode_resume) {
++        decode_resume = false;
+         ImageGenerationLatents latents;
+         int64_t prepare_start_ms = ggml_time_ms();
+ 
+@@ -580,7 +577,6 @@
+ 
+             latents.audio_length = get_minimax_h3_num_audio_latents(request->frames,
+                                                                     request->fps);
+-            latents.audio_latent = make_minimax_h3_empty_audio_latent(latents.audio_length);
+ 
+             bool has_references = sd_vid_gen_params->ref_images_count > 0 ||
+                                   sd_vid_gen_params->ref_videos_count > 0 ||
+@@ -593,6 +589,37 @@
+             if (sd_vid_gen_params->control_frames_size > 0) {
+                 LOG_ERROR("MiniMax-H3 control_frames are not implemented");
+                 return std::nullopt;
++            }
++
++            // H3 starts from zero video + zero stereo latents. Construct the
++            // final packed layout once, after encoding, without a full-size copy.
++            const int64_t w = request->width / sd->get_vae_scale_factor();
++            const int64_t h = request->height / sd->get_vae_scale_factor();
++            const int64_t t = sd->video_frames_to_latent_frames(request->frames);
++            if (w < 1 || h < 1 || t < 1 || w > INT64_MAX / h / t || latents.audio_length < 0) return std::nullopt;
++            const int64_t plane = w * h * t;
++            const int64_t audio_values = 64LL * latents.audio_length;
++            const int64_t audio_planes = audio_values / plane + (audio_values % plane != 0);
++            if (sd->get_latent_channel() + audio_planes > INT64_MAX / int64_t(sizeof(float)) / plane) return std::nullopt;
++            const std::vector<int64_t> shape{w, h, t, sd->get_latent_channel() + audio_planes, 1};
++            auto* timeline = wild_h3::active;
++            if (timeline && plan.high_noise_sample_steps <= 0 && plan.sigmas.size() >= 2) {
++                const auto* name = std::getenv("WILDLLAMA_H3_STEP");
++                if (name && *name) {
++                    WanStepCheckpoint saved(name, shape, plan.sigmas, 0.f);
++                    const int units = timeline->motion ? int(timeline->windows.size()) : int(plan.sigmas.size()) - 1;
++                    const int completed = saved.completed(units);
++                    timeline->select_remaining(completed);
++                    // sample() verifies the same signature and publication again
++                    // before consuming the checkpoint. Partial jobs still encode
++                    // their references for the remaining windows.
++                    if (units > 0 && completed == units) {
++                        decode_resume = true;
++                        LOG_INFO("wildvideo h3 resume decode");
++                        latents.init_latent = sd::Tensor<float>(shape);
++                        return latents;
++                    }
++                }
+             }
+ 
+             auto add_visual_noise = [&](sd::Tensor<float> latent) {
+@@ -658,27 +685,48 @@
+ 
+             // The prefix belongs to the first motion window, not to Ref2VA's
+             // extra attention tokens. Only the scaled tail is decoded by the host.
+-            if (auto* history = wild_h3::active; history && history->history) {
++            if (auto* history = timeline; history && history->history && !history->prepared_from) {
+                 const int n = history->history, w = request->width, h = request->height;
+                 const int na = history->audio_prefix();
+                 const char* rgb = std::getenv("WILDLLAMA_H3_HISTORY_RGB");
+                 const char* pcm = std::getenv("WILDLLAMA_H3_HISTORY_PCM");
+                 if (!rgb || !pcm || !sd->audio_vae_model || !start_image.empty() || !end_image.empty()) return std::nullopt;
+-                {
++                // Only the deterministic video VAE output is reusable. The
++                // host lends an anonymous, exact-size mapping for this RGB
++                // digest, VAE and runtime. Never reuse an audio waveform,
++                // a prompt, the starting noise or any denoised samples here.
++                const std::vector<int64_t> layout{w/16, h/16, history->video_prefix(), 24, 1};
++                const size_t cache_bytes = 1 + size_t(w/16)*(h/16)*layout[2]*24*sizeof(float);
++                const char* name = std::getenv("WILDLLAMA_H3_HISTORY_CACHE");
++                wildimage_ram::Reservation cache_budget;
++                const bool enabled = name && sd->first_stage_model->get_desc() == "minimax_h3_video_vae" &&
++                                     cache_bytes <= 8*1024*1024 && cache_budget.try_reset(cache_bytes);
++                WanSharedMemory memo(enabled ? name : nullptr, cache_bytes);
++                if (memo.data && memo.data[0] == 5) {
++                    std::atomic_thread_fence(std::memory_order_acquire);
++                    history->history_video = sd::Tensor<float>(layout);
++                    std::memcpy(history->history_video.data(), memo.data + 1, cache_bytes - 1);
++                    LOG_INFO("wildvideo h3 history reused");
++                } else {
+                     std::ifstream file(rgb, std::ios::binary);
+-                    std::vector<unsigned char> frame(size_t(w)*h*3);
+-                    sd::Tensor<float> pixels({w,h,n,3,1});
+-                    for (int t = 0; t < n; ++t) {
+-                        if (!file.read(reinterpret_cast<char*>(frame.data()), frame.size())) {
+-                            LOG_ERROR("incomplete MiniMax continuation video");
+-                            return std::nullopt;
+-                        }
+-                        for (int c = 0; c < 3; ++c) {
+-                            auto* dst = pixels.data() + int64_t(c*n+t)*w*h;
+-                            for (int j = 0; j < w*h; ++j) dst[j] = frame[3*j+c]/255.f;
+-                        }
++                    auto& vae = *sd->first_stage_model;
++                    sd->generation_progress.report("vae_encode");
++                    int64_t next = 0;
++                    auto encoded = vae.encode_video_frames(sd->n_threads, n, sd->vae_tiling_params,
++                        sd->circular_x, sd->circular_y, [&](int64_t start, int64_t end) {
++                            if (start != next || sd->get_cancel_flag() == SD_CANCEL_ALL) return sd::Tensor<float>();
++                            if (std::getenv("WILDLLAMA_VIDEO_PROGRESS"))
++                                LOG_INFO("wildvideo h3 input %d/%d", int(start/17+1), int((n+16)/17));
++                            next = std::min<int64_t>(end, n);
++                            return MiniMaxH3VAE::read_history(file, w, h, next - start, end - start);
++                        });
++                    if (encoded.empty() || next != n) {
++                        LOG_ERROR("could not encode MiniMax continuation video");
++                        return std::nullopt;
+                     }
+-                    history->history_video = sd->encode_first_stage(pixels);
++                    history->history_video = vae.vae_to_diffusion_latents(vae.vae_output_to_latents(encoded, sd->rng));
++                    if (memo.data && history->history_video.dim() == 5)
++                        save_wan_reference(memo, history->history_video, layout);
+                 }
+                 const auto& hv = history->history_video;
+                 if (hv.empty() || hv.dim() != 5 || hv.shape()[0] != w/16 || hv.shape()[1] != h/16 ||
+@@ -687,6 +735,7 @@
+                     return std::nullopt;
+                 }
+                 // Audio starts and ends on its own 40 Hz grid, in stereo.
++                if (std::getenv("WILDLLAMA_VIDEO_PROGRESS")) LOG_INFO("wildvideo h3 history audio");
+                 const int samples = na*800;
+                 std::ifstream file(pcm, std::ios::binary);
+                 std::vector<float> audio(samples*2);
+@@ -879,6 +928,7 @@
+                  !add_keyframe(std::move(end_image), request->frames - 1, "end"))) {
+                 return std::nullopt;
+             }
++            latents.init_latent = sd::Tensor<float>(shape);
+         }
+ 
+         if (sd_version_is_ltxav(sd->version)) {
+@@ -1333,8 +1383,7 @@
+             latents.init_latent = sd->generate_init_latent(request->width, request->height, request->frames, true);
+         }
+ 
+-        if ((sd_version_is_ltxav(sd->version) || sd_version_is_minimax_h3(sd->version)) &&
+-            !latents.audio_latent.empty()) {
++        if (sd_version_is_ltxav(sd->version) && !latents.audio_latent.empty()) {
+             if (!latents.denoise_mask.empty()) {
+                 latents.denoise_mask = pack_ltxav_audio_and_video_denoise_mask(latents.denoise_mask,
+                                                                                latents.init_latent,
+@@ -1359,8 +1408,8 @@
+         condition_params.text                  = request.prompt;
+         condition_params.zero_out_masked       = true;
+         condition_params.ref_images            = &latents.ref_images;
+-        // The cache hashes ordinary keyframe pixels. Only Ref2VA presentation
+-        // items are encoder inputs, and must bypass the plain prompt cache.
++        // Still references are keyed by their actual encoder input. Sound
++        // and video presentation bypass the persistent prompt cache.
+         condition_params.minimax_h3_references = sd->version == VERSION_MINIMAX_H3 && latents.minimax_presentation_refs.empty()
+                                                      ? nullptr : &latents.minimax_presentation_refs;
+         condition_params.ref_image_params      = ref_image_params;
+@@ -1476,6 +1525,18 @@
+                 video_latent = sd::ops::slice(video_latent, 3, 0, sd->get_latent_channel());
+             }
+         }
++        // Original RGB is kept by the host. Neither the omitted groups
++        // nor their five blended tail frames can reach the final picture.
++        const int omit = sd->version == VERSION_MINIMAX_H3 ? wildimage_h3_skip_rgb() : 0;
++        if (omit) {
++            if (!wild_h3::active || omit < 0 || omit + 5 != wild_h3::active->history ||
++                !MiniMaxH3VAE::trim_history(video_latent, omit)) {
++                LOG_ERROR("invalid H3 continuation decode prefix");
++                return nullptr;
++            }
++            LOG_INFO("MiniMax H3 omitted %d imported frames from VAE decode", omit);
++        }
++        const int requested = request.frames - omit;
+         LOG_VERBOSE("decode_video_outputs latent %dx%dx%dx%d",
+                     (int)video_latent.shape()[0],
+                     (int)video_latent.shape()[1],
+@@ -1483,7 +1544,7 @@
+                     (int)video_latent.shape()[3]);
+         // auto z = sd::load_tensor_from_file_as_tensor<float>("ltx_vae_z.bin");
+         int64_t t4            = ggml_time_ms();
+-        PackedVideoOutput packed(request.frames, [&] { return sd->get_cancel_flag() == SD_CANCEL_ALL; },
++        PackedVideoOutput packed(requested, [&] { return sd->get_cancel_flag() == SD_CANCEL_ALL; },
+                                  sd->version == VERSION_MINIMAX_H3 ? h3_observer : nullptr);
+         sd::Tensor<float> vid = sd->decode_first_stage(video_latent, true, sd->version == VERSION_MINIMAX_H3 ? &packed : nullptr);
+         video_latent = {};
+@@ -1501,7 +1562,7 @@
+                     (int)vid.shape()[1],
+                     (int)vid.shape()[2],
+                     (int)vid.shape()[3]);
+-        const int64_t frame_count = request.frames > 0 ? std::min<int64_t>(request.frames, vid.shape()[2]) : vid.shape()[2];
++        const int64_t frame_count = requested > 0 ? std::min<int64_t>(requested, vid.shape()[2]) : vid.shape()[2];
+         sd_image_t* result_images = (sd_image_t*)calloc(frame_count, sizeof(sd_image_t));
+         if (result_images == nullptr) {
+             return nullptr;
+@@ -2114,7 +2175,9 @@
+ 
+         SamplePlan plan(sd, sd_vid_gen_params, request);
+         sd->generation_progress.report("preparing", "inputs");
+-        auto latent_inputs_opt = prepare_video_generation_latents(sd, sd_vid_gen_params, &request, ref_image_params);
++        bool decode_resume = false;
++        auto latent_inputs_opt = prepare_video_generation_latents(sd, sd_vid_gen_params, &request, ref_image_params,
++                                                                    plan, decode_resume);
+         if (!latent_inputs_opt.has_value()) {
+             return false;
+         }
+@@ -2130,20 +2193,6 @@
+         }
+         if (stage_h3 && (windows.history || !latents.reference_audio_latents.empty())) {
+             sd->model_manager->evict_inactive_components({ModelComponent::AudioVAE}, true);
+-        }
+-        // The parent only reuses a mapping for the same immutable job. Inspect
+-        // its validated shape and sigma signature before loading the large VLM.
+-        bool decode_resume = false;
+-        if (spec && plan.high_noise_sample_steps <= 0 && plan.sigmas.size() >= 2) {
+-            const auto* name = std::getenv("WILDLLAMA_H3_STEP");
+-            if (name && *name) {
+-                WanStepCheckpoint saved(name, latents.init_latent, plan.sigmas, 0.f);
+-                const int units = windows.motion ? int(windows.windows.size()) : int(plan.sigmas.size())-1;
+-                const int completed = saved.completed(units);
+-                windows.select_remaining(completed);
+-                decode_resume = completed == units;
+-                if (decode_resume) LOG_INFO("wildvideo h3 resume decode");
+-            }
+         }
+         auto embeds_opt = decode_resume ? std::optional<ImageGenerationEmbeds>(std::in_place)
+                                          : prepare_video_generation_embeds(sd,
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2454,7 +2454,7 @@
+                                                                                                                                                : "");
+     SamplePreviewContext preview = prepare_sample_preview_context();
+ 
+-    auto* h3 = wild_h3::active && version == VERSION_MINIMAX_H3
++    auto* h3 = version == VERSION_MINIMAX_H3
+                    ? dynamic_cast<H3AVFlowDenoiser*>(denoiser.get()) : nullptr;
+     WildH3Preview live_preview(version == VERSION_MINIMAX_H3 ? std::getenv("WILDLLAMA_H3_PREVIEW") : nullptr);
+     const bool packed_h3 = h3 && h3->video_channels == 24 && denoise_mask.empty() &&
+diff --git a/src/runtime/wan_step_checkpoint.hpp b/src/runtime/wan_step_checkpoint.hpp
+--- a/src/runtime/wan_step_checkpoint.hpp
++++ b/src/runtime/wan_step_checkpoint.hpp
+@@ -13,6 +13,18 @@
+     WanSharedMemory memory_;
+     uint32_t signature_ = 2166136261u;
+ 
++    // Ignore shapes outside the same per-slot bound enforced by the parent.
++    // Preflight may inspect dimensions before a tensor exists.
++    static size_t slot_bytes(const std::vector<int64_t>& shape) {
++        constexpr size_t max_bytes = size_t{128} << 20;
++        if (shape.empty()) return 0;
++        size_t bytes = sizeof(float);
++        for (auto count : shape) {
++            if (count < 1 || uint64_t(count) > max_bytes / bytes) return 0;
++            bytes *= size_t(count);
++        }
++        return bytes;
++    }
+     uint32_t step() const {
+         uint32_t n = 0;
+         std::memcpy(&n, memory_.data, sizeof(n));
+@@ -32,9 +44,11 @@
+ 
+ public:
+     WanStepCheckpoint(const char* name, const sd::Tensor<float>& x, const std::vector<float>& sigmas, float eta)
+-        : bytes_(x.numel() * sizeof(float)), memory_(name, bytes_ <= (size_t{128} << 20) ? 16 + 2 * bytes_ : 0) {
++        : WanStepCheckpoint(name, x.shape(), sigmas, eta) {}
++    // Inspect the committed step before creating the full timeline or encoding references.
++    WanStepCheckpoint(const char* name, const std::vector<int64_t>& shape, const std::vector<float>& sigmas, float eta)
++        : bytes_(slot_bytes(shape)), memory_(name, bytes_ ? 16 + 2 * bytes_ : 0) {
+         if (!memory_.data) return;
+-        const auto& shape = x.shape();
+         sign(shape.data(), shape.size() * sizeof(shape[0]));
+         sign(sigmas.data(), sigmas.size() * sizeof(float));
+         sign(&eta, sizeof(eta));
+diff --git a/examples/common/media_io.cpp b/examples/common/media_io.cpp
+--- a/examples/common/media_io.cpp
++++ b/examples/common/media_io.cpp
+@@ -490,9 +490,10 @@
+     const auto* opt = std::getenv("WILDIMAGE_H3_EARLY_WEBM");
+     if (!enable || h3_packets || !std::getenv("WILDLLAMA_VIDEO_PROGRESS") ||
+         (opt && !std::strcmp(opt, "0"))) return;
+-    try { h3_packets = std::make_unique<H3WebM>(quality); }
++    const auto* compact = std::getenv("WILDIMAGE_H3_COMPACT_WEBM");
++    try { h3_packets = std::make_unique<H3WebM>(quality, !compact || compact[0] != '0'); }
+     catch (...) { return; }
+-    wildimage_h3_observe_frames([](const sd_image_t* frames, int written, int total) noexcept {
++    wildimage_h3_observe_frames([](sd_image_t* frames, int written, int total) noexcept {
+         if (h3_packets) h3_packets->observe(frames, written, total);
+     });
+     active = true;
+@@ -719,18 +720,22 @@
+     data.insert(data.end(), fourcc, fourcc + 4);
+ }
+ 
++static bool has_pcm(const sd_audio_t* audio) {
++    return audio && audio->data && audio->sample_count && audio->channels && audio->sample_rate;
++}
++
++static void write_pcm16(int16_t* pcm, const float* data, size_t count) {
++    for (size_t i = 0; i < count; ++i) {
++        const float sample = std::clamp(data[i], -1.0f, 1.0f);
++        pcm[i]             = static_cast<int16_t>(std::lrint(sample * 32767.0f));
++    }
++}
++
+ static std::vector<uint8_t> audio_to_pcm16_bytes(const sd_audio_t* audio) {
+-    if (audio == nullptr || audio->data == nullptr || audio->sample_count == 0 || audio->channels == 0 || audio->sample_rate == 0) {
+-        return {};
+-    }
+-
++    if (!has_pcm(audio)) return {};
+     const size_t pcm_samples = static_cast<size_t>(audio->sample_count) * static_cast<size_t>(audio->channels);
+     std::vector<uint8_t> bytes(pcm_samples * sizeof(int16_t));
+-    auto* pcm = reinterpret_cast<int16_t*>(bytes.data());
+-    for (size_t i = 0; i < pcm_samples; ++i) {
+-        const float sample = std::clamp(audio->data[i], -1.0f, 1.0f);
+-        pcm[i]             = static_cast<int16_t>(std::lrint(sample * 32767.0f));
+-    }
++    write_pcm16(reinterpret_cast<int16_t*>(bytes.data()), audio->data, pcm_samples);
+     return bytes;
+ }
+ 
+@@ -1299,8 +1304,10 @@
+     }
+ 
+     uint64_t audio_track_number    = 0;
+-    std::vector<uint8_t> audio_pcm = audio_to_pcm16_bytes(audio);
+-    if (audio != nullptr && !audio_pcm.empty()) {
++    // The muxer consumes one audio packet per frame. Reuse one PCM
++    // conversion buffer instead of materializing another complete track.
++    std::vector<int16_t> audio_pcm;
++    if (has_pcm(audio)) {
+         audio_track_number = segment.AddAudioTrack(static_cast<int32_t>(audio->sample_rate), static_cast<int32_t>(audio->channels), 0);
+         if (audio_track_number == 0) {
+             fprintf(stderr, "Error: Failed to add audio track.\n");
+@@ -1349,10 +1356,11 @@
+     if (std::getenv("WILDLLAMA_VIDEO_PROGRESS") && num_images >= 5 && pixels <= 2U * 1024 * 1024) {
+         const size_t extra = static_cast<size_t>(pixels) * 48 + (4U << 20);
+         const int cores = sd_get_num_physical_cores();
+-        // Keep one helper for regular videos. Longer H3 exports can use
+-        // up to three while leaving CPU capacity for the application.
+-        const bool windows = std::getenv("WILDLLAMA_H3_WINDOWS") && num_images >= 16;
+-        const int limit = windows ? std::min(3, std::max(1, cores - 2)) : 1;
++        // H3 exports have already retired most RGB buffers. Share the same
++        // capped workspace for their final packets and leave CPU headroom.
++        const bool parallel = num_images >= 16 && (std::getenv("WILDLLAMA_H3_WINDOWS") ||
++                                                   (h3_packets && h3_packets->done));
++        const int limit = parallel ? std::min(3, std::max(1, cores - 2)) : 1;
+         for (int count = cores >= 2 ? limit : 0; count > 0; --count) {
+             const size_t bytes = extra * count;
+             if (bytes <= (128U << 20) && sd_try_host_workspace(bytes)) {
+@@ -1372,7 +1380,40 @@
+     // Future destruction waits for outstanding readers before releasing
+     // the workspace, including on an early encode or mux failure.
+     const int prefix = h3_packets ? h3_packets->matching(images, num_images, quality) : 0;
+-    if (prefix) LOG_VERBOSE("MiniMax H3 prepared %d/%d VP8 packets during VAE decode", prefix, num_images);
++    if (prefix) LOG_INFO("MiniMax H3 prepared %d/%d VP8 packets during VAE decode (%zu bytes, %d RGB buffers retired)",
++                         prefix, num_images, h3_packets->used, h3_packets->consume ? prefix - 1 : 0);
++    // Input history need not be decoded again. Preserve the exact PCM
++    // chunks and timestamps of the original longer stream, including the
++    // audio-only lead-in used by the host's transition.
++    const int omitted = wildimage_h3_skip_rgb();
++    if (omitted < 0 || (omitted && (!audio_track_number || fps != 24 || num_images > 7205))) return -1;
++    auto mux_audio = [&](int i) {
++        if (audio_track_number != 0) {
++            auto [audio_begin, audio_end] = audio_sample_range_for_video_frame(audio, i, num_images + omitted, fps);
++            const uint64_t frame_samples  = audio_end - audio_begin;
++            if (frame_samples > 0) {
++                if (frame_samples > audio_pcm.max_size() / audio->channels ||
++                    audio_begin > SIZE_MAX / audio->channels - frame_samples) return false;
++                audio_pcm.resize(size_t(frame_samples) * audio->channels);
++                write_pcm16(audio_pcm.data(), audio->data + audio_begin * audio->channels, audio_pcm.size());
++                const uint64_t frame_bytes = audio_pcm.size() * sizeof(int16_t);
++                const uint8_t* frame_ptr   = reinterpret_cast<const uint8_t*>(audio_pcm.data());
++                if (!segment.AddFrame(frame_ptr,
++                                      frame_bytes,
++                                      audio_track_number,
++                                      timestamp_ns,
++                                      true)) {
++                    fprintf(stderr, "Error: Failed to mux audio chunk %d into WebM.\n", i);
++                    return false;
++                }
++            }
++        }
++        return true;
++    };
++    for (int i = 0; i < omitted; ++i) {
++        if (!mux_audio(i)) return -1;
++        timestamp_ns += frame_duration_ns;
++    }
+     std::array<std::future<VideoPacket>, 3> pending;
+     const int stride = ahead + 1;
+     for (int i = 0; i < num_images; ++i) {
+@@ -1380,7 +1421,7 @@
+         const int slot = (i - prefix) % stride;
+         if (i < prefix) {
+             const auto& entry = h3_packets->packets[i];
+-            frame.payload = h3_packets->bytes.get() + entry.offset;
++            frame.payload = entry.payload.get();
+             frame.size = entry.size;
+         } else if (slot == 0) {
+             for (int offset = 1; offset <= ahead && offset < num_images - i; ++offset) {
+@@ -1411,23 +1452,7 @@
+             return -1;
+         }
+ 
+-        if (audio_track_number != 0) {
+-            auto [audio_begin, audio_end] = audio_sample_range_for_video_frame(audio, i, num_images, fps);
+-            const uint64_t frame_samples  = audio_end - audio_begin;
+-            if (frame_samples > 0) {
+-                const uint64_t frame_bytes = frame_samples * audio->channels * sizeof(int16_t);
+-                const uint8_t* frame_ptr   = audio_pcm.data() + audio_begin * audio->channels * sizeof(int16_t);
+-                if (!segment.AddFrame(frame_ptr,
+-                                      frame_bytes,
+-                                      audio_track_number,
+-                                      timestamp_ns,
+-                                      true)) {
+-                    fprintf(stderr, "Error: Failed to mux audio chunk %d into WebM.\n", i);
+-                    return -1;
+-                }
+-            }
+-        }
+-
++        if (!mux_audio(i + omitted)) return -1;
+         timestamp_ns += frame_duration_ns;
+     }
+ 
+diff --git a/examples/common/resource_owners.hpp b/examples/common/resource_owners.hpp
+--- a/examples/common/resource_owners.hpp
++++ b/examples/common/resource_owners.hpp
+@@ -187,6 +187,7 @@
+ private:
+     std::vector<sd_image_t> images_;
+     std::vector<std::string> generation_infos_;
++    size_t shared_video_frames_ = 0;
+ 
+ public:
+     SDImageVec() = default;
+@@ -195,7 +196,8 @@
+     SDImageVec& operator=(const SDImageVec&) = delete;
+ 
+     SDImageVec(SDImageVec&& other) noexcept
+-        : images_(std::move(other.images_)), generation_infos_(std::move(other.generation_infos_)) {
++        : images_(std::move(other.images_)), generation_infos_(std::move(other.generation_infos_)),
++          shared_video_frames_(std::exchange(other.shared_video_frames_, 0)) {
+     }
+ 
+     SDImageVec& operator=(SDImageVec&& other) noexcept {
+@@ -203,6 +205,7 @@
+             clear();
+             images_           = std::move(other.images_);
+             generation_infos_ = std::move(other.generation_infos_);
++            shared_video_frames_ = std::exchange(other.shared_video_frames_, 0);
+         }
+         return *this;
+     }
+@@ -225,10 +228,16 @@
+ 
+     const std::string& generation_info(size_t index) const {
+         static const std::string empty;
++        if (index < shared_video_frames_) return generation_infos_.front();
+         return index < generation_infos_.size() ? generation_infos_[index] : empty;
+     }
+ 
+     void append_generation_info(size_t index, const std::string& info, const std::string& lora_model_dir = {}) {
++        if (shared_video_frames_) {
++            // Only per-frame operations, such as an upscaler, need separate copies.
++            generation_infos_.resize(shared_video_frames_, generation_infos_.front());
++            shared_video_frames_ = 0;
++        }
+         generation_infos_.resize(images_.size());
+         generation_infos_.at(index) = merge_generation_info(generation_infos_.at(index), generation_info_with_relative_lora_paths(info, lora_model_dir));
+     }
+@@ -249,13 +258,15 @@
+         clear();
+         if (!result)
+             return;
+-        const auto info = generation_info_with_relative_lora_paths(result->generation_info, lora_model_dir);
++        std::unique_ptr<sd_video_generation_result_t, decltype(&free_sd_video_generation_result)> owner(result, free_sd_video_generation_result);
++        if (result->frame_count <= 0) return;
++        images_.reserve(result->frame_count);
++        generation_infos_.push_back(generation_info_with_relative_lora_paths(result->generation_info, lora_model_dir));
++        shared_video_frames_ = size_t(result->frame_count);
+         for (int i = 0; i < result->frame_count; ++i) {
+             images_.push_back(result->frames[i]);
+             result->frames[i] = {};
+-            generation_infos_.push_back(info);
+-        }
+-        free_sd_video_generation_result(result);
++        }
+     }
+ 
+     void adopt(sd_image_t* images, int count) {
+@@ -319,6 +330,7 @@
+         }
+         images_.clear();
+         generation_infos_.clear();
++        shared_video_frames_ = 0;
+     }
+ };
+ 
+diff --git a/src/core/wan_shared_memory.h b/src/core/wan_shared_memory.h
+--- a/src/core/wan_shared_memory.h
++++ b/src/core/wan_shared_memory.h
+@@ -24,7 +24,8 @@
+         }
+ #elif defined(__linux__)
+         struct stat info{};
+-        int fd = std::strcmp(name, "fd:3") == 0 ? 3 : std::strcmp(name, "fd:4") == 0 ? 4 : -1;
++        int fd = std::strcmp(name, "fd:3") == 0 ? 3 : std::strcmp(name, "fd:4") == 0 ? 4 :
++                 std::strcmp(name, "fd:5") == 0 ? 5 : -1;
+         if (fd < 0 || fstat(fd, &info) || info.st_size != static_cast<off_t>(size)) return;
+         void* view = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+         if (view != MAP_FAILED) data = static_cast<unsigned char*>(view);

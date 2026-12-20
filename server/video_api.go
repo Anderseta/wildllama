@@ -422,6 +422,12 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 	requestID := c.Query("request_id")
 	requested := c.Query("projection")
 	var preview *imagegen.VideoProjection
+	view := videoHistoryView
+	if queueOnly {
+		view = videoQueueView
+	} else if requestID != "" {
+		view = jobDetail
+	}
 	v.mu.Lock()
 	for i := len(v.jobs) - 1; i >= 0; i-- {
 		if job := v.jobs[i]; isVideoJob(job) && (!job.HistoryCleared || job.VideoFile != nil) {
@@ -431,16 +437,9 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 			if queueOnly && job.VideoFile != nil && (job.Status == "completed" || job.HistoryCleared) {
 				continue
 			}
-			snapshot := cloneImageJobLocked(job)
-			if requestID == "" || queueOnly {
-				snapshot.Generation = nil
-			}
+			snapshot := cloneImageJobViewLocked(job, view)
 			if queueOnly && snapshot.CanProject && job.ID == requested {
 				preview = job.projection
-			}
-			if queueOnly && snapshot.Video != nil {
-				snapshot.Video.Story = ""
-				snapshot.Video.WindowPrompts = nil
 			}
 			jobs = append(jobs, snapshot)
 		}

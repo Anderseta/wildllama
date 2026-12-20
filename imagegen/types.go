@@ -105,24 +105,25 @@ type LocalInspection struct {
 }
 
 type Request struct {
-	HistoryFile     string       `json:"-"`
-	Series          *ImageSeries `json:"-"`
-	seriesRun       *imageSeriesRun
-	loraDir         string
-	Video           *VideoOptions    `json:"-"`
-	VoiceReference  []byte           `json:"-"` // Private, normalized WAV for a MiniMax video job.
-	VideoCheckpoint *VideoCheckpoint `json:"-"`
-	VideoProjection *VideoProjection `json:"-"`
-	crop            image.Rectangle
-	Inpaint         *InpaintMask     `json:"inpaint,omitempty"`
-	Prompt          string           `json:"prompt"`
-	NegativePrompt  string           `json:"negative_prompt,omitempty"`
-	Width           int              `json:"width,omitempty"`
-	Height          int              `json:"height,omitempty"`
-	Seed            int64            `json:"seed"`
-	ReferenceImages []string         `json:"reference_images,omitempty"`
-	ReferenceFocus  []ReferenceFocus `json:"reference_focus,omitempty"`
-	OutputPath      string           `json:"output_path"`
+	HistoryFile       string       `json:"-"`
+	Series            *ImageSeries `json:"-"`
+	seriesRun         *imageSeriesRun
+	loraDir           string
+	Video             *VideoOptions      `json:"-"`
+	VoiceReference    []byte             `json:"-"` // Private, normalized WAV for a MiniMax video job.
+	VideoCheckpoint   *VideoCheckpoint   `json:"-"`
+	VideoProjection   *VideoProjection   `json:"-"`
+	VideoHistoryCache *VideoHistoryCache `json:"-"`
+	crop              image.Rectangle
+	Inpaint           *InpaintMask     `json:"inpaint,omitempty"`
+	Prompt            string           `json:"prompt"`
+	NegativePrompt    string           `json:"negative_prompt,omitempty"`
+	Width             int              `json:"width,omitempty"`
+	Height            int              `json:"height,omitempty"`
+	Seed              int64            `json:"seed"`
+	ReferenceImages   []string         `json:"reference_images,omitempty"`
+	ReferenceFocus    []ReferenceFocus `json:"reference_focus,omitempty"`
+	OutputPath        string           `json:"output_path"`
 	// CPUOnly is an internal admission decision, never a client override.
 	CPUOnly bool `json:"-"`
 	// GPUResidentFailedAtMiB is a confirmed failure for the same batch inputs.
@@ -172,6 +173,10 @@ type RunnerStatus struct {
 	Error                        string `json:"error,omitempty"`
 	ConditioningCacheSupported   bool   `json:"conditioning_cache_supported"`
 	MiniMaxVideoHistory          bool   `json:"minimax_video_history,omitempty"`
+	MiniMaxWindowCache           bool   `json:"minimax_window_cache,omitempty"`
+	MiniMaxHistoryTrim           bool   `json:"minimax_history_trim,omitempty"`
+	MiniMaxHistoryCache          bool   `json:"minimax_history_cache,omitempty"`
+	MiniMaxHistoryResume         bool   `json:"minimax_history_resume,omitempty"`
 	MiniMaxVideoWindows          bool   `json:"minimax_video_windows,omitempty"`
 	MiniMaxLiveProjection        bool   `json:"minimax_live_projection,omitempty"`
 	MiniMaxNormalProjection      bool   `json:"minimax_normal_projection,omitempty"`

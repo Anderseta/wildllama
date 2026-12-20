@@ -139,6 +139,30 @@ static void check_streamed_spatial_decode() {
         return true;
     };
     const auto expected = run({});
+    // Simulate the MiniMax spatial decoder. The same readback is reused
+    // once the previous blend has completed, including wrapped edges.
+    int submitted = 0;
+    const float* first_readback = nullptr;
+    auto pipeline = [&](bool cancel) {
+        submitted = 0;
+        first_readback = nullptr;
+        TileReader read = [&](const Tensor& tile, TileReadback& transfer) {
+            if (cancel && submitted == 2) return false; // previous blend still pending
+            const auto decoded = dense(tile);
+            transfer.wait();
+            transfer.pixels.resize(decoded.shape());
+            if (!submitted) first_readback = transfer.pixels.data();
+            assert(first_readback == transfer.pixels.data());
+            std::copy(decoded.values().begin(), decoded.values().end(), transfer.pixels.data());
+            ++submitted;
+            return true;
+        };
+        return process_tiles_2d(input, 38, 30, 2, 9, 8, .25f, true, true, dense, true, {}, read);
+    };
+    const auto pipelined = pipeline(false);
+    assert(submitted > 2 && pipelined.shape() == expected.shape());
+    assert(!std::memcmp(expected.data(), pipelined.data(), expected.numel() * sizeof(float)));
+    assert(pipeline(true).empty() && submitted == 2);
     const auto actual = run(stream);
     assert(!actual.empty() && actual.shape() == expected.shape());
     assert(std::memcmp(expected.data(), actual.data(), actual.numel() * sizeof(float)) == 0);

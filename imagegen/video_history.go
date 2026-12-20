@@ -35,6 +35,17 @@ type VideoHistory struct {
 	Include bool   `json:"include"`
 }
 
+// An H3 temporal group emits 17 frames and only affects the following
+// five. With an imported tail of 5+17n frames none of the first n groups
+// contribute a visible pixel. Audio still spans the full timeline.
+func (v VideoOptions) omittedHistory(status RunnerStatus) int {
+	if h := v.History; h != nil && status.MiniMaxHistoryTrim && status.MiniMaxVideoHistory &&
+		v.LongEnabled() && v.Long.Method == "motion" && h.Prefix >= 22 && h.Prefix <= 56 && h.Prefix%17 == 5 {
+		return h.Prefix - 5
+	}
+	return 0
+}
+
 func (v VideoOptions) PublishedFrames() int {
 	n := v.OutputFrames()
 	if h := v.History; h != nil {
@@ -96,24 +107,40 @@ func videoCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 
 type mediaProbe struct {
 	Streams []struct {
-		Type   string `json:"codec_type"`
+		Type     string `json:"codec_type"`
+		Codec    string `json:"codec_name"`
+		Pixel    string `json:"pix_fmt"`
+		SAR      string `json:"sample_aspect_ratio"`
+		Rate     string `json:"avg_frame_rate"`
+		TimeBase string `json:"time_base"`
+		Duration string `json:"duration"`
+		Tags     struct {
+			Alpha string `json:"alpha_mode"`
+		}
 		Width  int
 		Height int
 		Side   []struct{ Rotation int } `json:"side_data_list"`
 	} `json:"streams"`
-	Format struct{ Duration string }
+	Format struct {
+		Duration string
+		Kind     string `json:"format_name"`
+	}
 }
 
-func probeSource(ctx context.Context, path string) (VideoSource, float64, error) {
+func probeSource(ctx context.Context, path string) (VideoSource, float64, bool, error) {
 	var data mediaProbe
-	c := videoCommand(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,avi,flv,mpeg,mpegts,asf", "-show_entries", "format=duration:stream=codec_type,width,height:stream_side_data=rotation", "-of", "json", path)
+	c := videoCommand(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", videoInputFormats, "-show_entries", "format=duration,format_name:stream=codec_type,codec_name,width,height,pix_fmt,sample_aspect_ratio,avg_frame_rate,time_base,duration:stream_side_data=rotation:stream_tags=alpha_mode", "-of", "json", path)
 	b, err := c.Output()
 	if err != nil || json.Unmarshal(b, &data) != nil {
-		return VideoSource{}, 0, errors.New("não foi possível ler o vídeo com FFprobe")
+		if ctx.Err() != nil {
+			return VideoSource{}, 0, false, ctx.Err()
+		}
+		return VideoSource{}, 0, false, errors.New("não foi possível ler o vídeo com FFprobe")
 	}
 	w, h := 0, 0
-	audio := false
-	for _, stream := range data.Streams {
+	duration, _ := strconv.ParseFloat(data.Format.Duration, 64)
+	audio, direct := false, false
+	for i, stream := range data.Streams {
 		if stream.Type == "audio" {
 			audio = true
 		}
@@ -121,16 +148,36 @@ func probeSource(ctx context.Context, path string) (VideoSource, float64, error)
 			continue
 		}
 		w, h = stream.Width, stream.Height
+		if videoSeconds, _ := strconv.ParseFloat(stream.Duration, 64); videoSeconds > 0 && videoSeconds <= 86400 {
+			duration = videoSeconds
+		}
+		direct = i == 0 && data.Format.Kind == "matroska,webm" && stream.Codec == "vp8" &&
+			stream.Pixel == "yuv420p" && stream.SAR == "1:1" && stream.Rate == "24/1" &&
+			stream.TimeBase == "1/1000" && stream.Tags.Alpha == "" && len(stream.Side) == 0
 		for _, side := range stream.Side {
 			if side.Rotation%180 != 0 {
 				w, h = h, w
 			}
 		}
 	}
-	duration, _ := strconv.ParseFloat(data.Format.Duration, 64)
+	if math.IsInf(duration, 0) || math.IsNaN(duration) || duration < 0 {
+		duration = 0
+	}
 	s, err := sourceDimensions(w, h)
 	s.Audio = audio
-	return s, duration, err
+	if err != nil || !direct || s.Width != w || s.Height != h || !(duration > 0 && duration <= 86400) {
+		return s, duration, false, err
+	}
+	// Average fps alone also matches variable-rate clips. Check the actual
+	// millisecond timestamps and every VP8 keyframe before copying packets.
+	file, openErr := os.Open(path)
+	if openErr != nil {
+		return s, duration, false, openErr
+	}
+	defer file.Close()
+	frames := int(math.Round(duration * 24))
+	direct = frames >= 5 && inspectVideoWebM(file, frames, w, h, audio, nil, nil, ctx) == nil
+	return s, duration, direct, ctx.Err()
 }
 
 // Avoid an unbounded error log for a damaged input stream.
@@ -159,6 +206,11 @@ func mediaConvert(ctx context.Context, progress func(string), args ...string) er
 			progress(scan.Text())
 		}
 	}
+	// If a malformed progress line exceeded the scanner limit, unblock
+	// the writer before waiting for the child to exit.
+	if scan.Err() != nil {
+		_ = pipe.Close()
+	}
 	if err = c.Wait(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -179,37 +231,131 @@ func PrepareVideoSource(ctx context.Context, input, output string, update func(i
 	if _, err := exec.LookPath("ffprobe"); err != nil {
 		return VideoSource{}, errors.New("FFprobe não encontrado no WildLlama")
 	}
-	s, duration, err := probeSource(ctx, input)
+	// Some builds of FFmpeg may exit successfully with -n and an existing
+	// output. Do not mistakenly accept a previous clip of the same size.
+	if _, err := os.Lstat(output); err == nil {
+		return VideoSource{}, fmt.Errorf("o destino do vídeo já existe: %w", os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return VideoSource{}, err
+	}
+	s, duration, direct, err := probeSource(ctx, input)
 	if err != nil {
 		return s, err
 	}
-	filter := fmt.Sprintf("fps=24:start_time=0,crop=%d:%d:exact=1,scale=%d:%d:flags=lanczos,setsar=1,format=yuv420p", s.CropWidth, s.CropHeight, s.Width, s.Height)
-	args := []string{"-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,avi,flv,mpeg,mpegts,asf", "-i", input}
+	// Minimal FFmpeg distributions may lack the timestamp filter. Keep the
+	// general encoder available if packet copy fails before creating a file.
+	last := 0
+	progress := func(percent int) {
+		if update != nil && percent > last {
+			last = percent
+			update(percent)
+		}
+	}
+	result, err := convertSource(ctx, input, output, s, duration, direct, progress)
+	if err != nil && direct && ctx.Err() == nil {
+		var processErr *exec.ExitError
+		if errors.As(err, &processErr) {
+			if _, statErr := os.Lstat(output); errors.Is(statErr, os.ErrNotExist) {
+				return convertSource(ctx, input, output, s, duration, false, progress)
+			}
+		}
+	}
+	return result, err
+}
+
+const (
+	videoInputFormats = "mov,matroska,webm,avi,flv,mpeg,mpegts,asf"
+	copyAt24FPS       = "setts=pts=round(N*1000/24):dts=round(N*1000/24):time_base=1/1000"
+)
+
+func preparedAudio(args []string, frames int) []string {
+	// -shortest can drop part of the last Opus packet or pad past the
+	// picture on very short clips. At 24 fps each frame spans 2000 samples.
+	filter := fmt.Sprintf("aresample=48000:async=1:first_pts=0,apad,atrim=end_sample=%d", int64(frames)*2000)
+	return append(args, "-af", filter, "-c:a", "libopus", "-b:a", "160k", "-ac", "2", "-ar", "48000")
+}
+
+// A missing duration, VFR timestamps or an extra-long audio track may
+// invalidate the estimate. In that case only, copy the already encoded
+// pictures and regenerate the audio once from the original source.
+func alignPreparedAudio(ctx context.Context, input, output string, s VideoSource) error {
+	dir := filepath.Dir(output)
+	info, err := os.Stat(output)
+	if err != nil {
+		return err
+	}
+	if err := CheckDiskSpace(ctx, dir, info.Size()+int64(s.Frames)*1000+(2<<20)); err != nil {
+		return err
+	}
+	work, err := os.MkdirTemp(dir, ".align-video-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(work)
+	frames := filepath.Join(work, "frames.webm")
+	if err := os.Rename(output, frames); err != nil {
+		return err
+	}
+	defer os.Remove(frames)
+	args := []string{"-n", "-protocol_whitelist", "file", "-f", "matroska", "-i", frames}
+	if s.Audio {
+		args = append(args, "-vn", "-protocol_whitelist", "file", "-format_whitelist", videoInputFormats, "-i", input)
+	} else {
+		args = append(args, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo")
+	}
+	args = append(args, "-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "-1", "-c:v", "copy", "-bsf:v", copyAt24FPS)
+	args = append(preparedAudio(args, s.Frames), "-f", "webm", output)
+	return mediaConvert(ctx, nil, args...)
+}
+
+func convertSource(ctx context.Context, input, output string, s VideoSource, duration float64, direct bool, progress func(int)) (VideoSource, error) {
+	args := []string{"-n", "-protocol_whitelist", "file", "-format_whitelist", videoInputFormats, "-i", input}
+	predicted := 0
+	if duration > 0 && duration <= 86400 {
+		predicted = int(math.Round(duration * 24))
+	}
 	audio := "0:a:0"
-	if !s.Audio {
+	if predicted > 0 && !s.Audio {
 		args = append(args, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo")
 		audio = "1:a:0"
 	}
-	// Intra VP8 also lets the gallery extract the exact middle frame without
-	// decoding the whole clip. Keep the last packet even for fractional seconds.
-	args = append(args, "-map", "0:v:0", "-map", audio, "-map_metadata", "-1", "-vf", filter, "-af", "aresample=48000:async=1:first_pts=0,apad", "-shortest",
-		"-c:v", "libvpx", "-threads", "4", "-g", "1", "-deadline", "good", "-cpu-used", "4", "-crf", "10", "-b:v", "32M", "-c:a", "libopus", "-b:a", "160k", "-ac", "2", "-ar", "48000", "-f", "webm", output)
-	last := 0
+	args = append(args, "-map", "0:v:0")
+	if predicted > 0 {
+		args = append(args, "-map", audio)
+		args = preparedAudio(args, predicted)
+	}
+	args = append(args, "-map_metadata", "-1")
+	if direct {
+		// Packet copy does not report a frame counter. The scan verified
+		// both the frame count and cadence, including fractional seconds.
+		s.Frames = predicted
+		args = append(args, "-c:v", "copy", "-bsf:v", copyAt24FPS)
+	} else {
+		filter := fmt.Sprintf("fps=24:start_time=0,crop=%d:%d:exact=1,scale=%d:%d:flags=lanczos,setsar=1,format=yuv420p", s.CropWidth, s.CropHeight, s.Width, s.Height)
+		args = append(args, "-vf", filter, "-c:v", "libvpx", "-threads:v", "4", "-g", "1", "-deadline", "good", "-cpu-used", "4", "-crf", "10", "-b:v", "32M")
+	}
+	args = append(args, "-f", "webm", output)
 	convert, cancel := context.WithCancel(ctx)
 	defer cancel()
 	guard := monitorImageDisks(convert, cancel, []string{output})
-	err = mediaConvert(convert, func(line string) {
-		if n, ok := strings.CutPrefix(line, "frame="); ok {
-			s.Frames, _ = strconv.Atoi(strings.TrimSpace(n))
-			if duration > 0 && update != nil {
-				percent := min(99, int(float64(s.Frames)*100/(duration*24)))
-				if percent > last {
-					last = percent
-					update(percent)
-				}
+	err := mediaConvert(convert, func(line string) {
+		var seconds float64
+		if us, ok := strings.CutPrefix(line, "out_time_us="); direct && ok {
+			n, _ := strconv.ParseInt(strings.TrimSpace(us), 10, 64)
+			seconds = float64(n) / 1e6
+		} else if n, ok := strings.CutPrefix(line, "frame="); !direct && ok {
+			if frames, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+				s.Frames = frames
+				seconds = float64(frames) / 24
 			}
 		}
+		if duration > 0 && seconds > 0 {
+			progress(min(99, int(seconds*100/duration)))
+		}
 	}, args...)
+	if err == nil && s.Frames >= 5 && predicted != s.Frames {
+		err = alignPreparedAudio(convert, input, output, s)
+	}
 	cancel()
 	if diskErr := <-guard; diskErr != nil {
 		return s, diskErr
@@ -217,10 +363,25 @@ func PrepareVideoSource(ctx context.Context, input, output string, update func(i
 	if err != nil {
 		return s, err
 	}
+	if ctx.Err() != nil {
+		return s, ctx.Err()
+	}
 	if s.Frames < 5 {
 		return s, errors.New("o vídeo precisa de pelo menos 5 quadros a 24 FPS")
 	}
-	return s, checkWebM(output, s.Frames, s.Width, s.Height, true)
+	if err := checkWebM(output, s.Frames, s.Width, s.Height, true); err != nil {
+		return s, err
+	}
+	progress(99)
+	return s, nil
+}
+
+// A completed motion window commits its input history to both recovery
+// slots. A compatible runner validates the saved layout and schedule before
+// using those latents. Earlier versions still read the raw files on resume.
+func (r Request) resumeHasHistory(status RunnerStatus) bool {
+	return r.Video != nil && r.Video.History != nil && status.MiniMaxVideoHistory && status.MiniMaxHistoryResume &&
+		r.Video.LongResume() && r.Video.Long.Method == "motion" && r.VideoCheckpoint.Step() > 0
 }
 
 // Only a bounded prefix is converted to RGB and planarized inside the VAE.
@@ -240,7 +401,13 @@ func prepareHistory(ctx context.Context, dir, file string, h *VideoHistory, w, h
 	// Audio VAE uses the nearest 40 Hz boundary. End at the same sample as
 	// the last input frame, rather than dropping the final syllable.
 	end := (h.Frames - start) * 32000 / 24
-	sound := fmt.Sprintf("aresample=32000:async=1:first_pts=0,apad,atrim=end_sample=%d,areverse,apad,atrim=end_sample=%d,areverse", end, samples)
+	const resample = "aresample=32000:async=1:first_pts=0,apad,"
+	// Usually the tail is a simple sample interval. A very short source
+	// can need leading silence when rounded to the nearest 40 Hz boundary.
+	sound := fmt.Sprintf("%satrim=start_sample=%d:end_sample=%d", resample, end-samples, end)
+	if samples > end {
+		sound = fmt.Sprintf("%satrim=end_sample=%d,areverse,apad,atrim=end_sample=%d,areverse", resample, end, samples)
+	}
 	if err := mediaConvert(ctx, nil, "-ss", fmt.Sprintf("%.9f", float64(start)/24), "-protocol_whitelist", "file", "-f", "matroska", "-i", file,
 		"-map", "0:v:0", "-vf", fmt.Sprintf("fps=24:start_time=0,trim=start_frame=%d:end_frame=%d,setpts=PTS-STARTPTS", offset, offset+frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "-threads", "1", rgb,
 		"-map", "0:a:0", "-af", sound, "-ar", "32000", "-ac", "2", "-f", "f32le", pcm); err != nil {
@@ -259,9 +426,12 @@ func prepareHistory(ctx context.Context, dir, file string, h *VideoHistory, w, h
 // re-encoding either picture stream or relying on millisecond seek rounding.
 // The short equal-gain audio blend occupies the *end* of the original,
 // using the decoded history immediately before the new section.
-func finishHistory(ctx context.Context, file, generated string, v VideoOptions, w, height int) (string, error) {
+func finishHistory(ctx context.Context, file, generated string, v VideoOptions, w, height, omitted int) (string, error) {
 	h := v.History
-	if err := checkWebM(generated, v.OutputFrames(), w, height, true); err != nil {
+	if h == nil || (omitted != 0 && (omitted != h.Prefix-5 || omitted < 17 || omitted > 51 || omitted%17 != 0)) {
+		return "", errors.New("sobreposição de vídeo inconsistente")
+	}
+	if err := checkWebM(generated, v.OutputFrames()-omitted, w, height, true); err != nil {
 		return "", err
 	}
 	dir := filepath.Dir(generated)
@@ -277,7 +447,9 @@ func finishHistory(ctx context.Context, file, generated string, v VideoOptions, 
 		args = append(args, "-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-an", "-i", list)
 		keep = h.Frames
 	} else {
-		args = append(args, "-an", "-i", generated)
+		// The generated stream already contains the overlap. With the source
+		// excluded, one input provides both tracks, including its audio.
+		args = append(args, "-i", generated)
 	}
 	// 48 kHz is exactly 2000 samples/frame at 24 fps. Avoid time-base drift.
 	fade := 0
@@ -285,13 +457,18 @@ func finishHistory(ctx context.Context, file, generated string, v VideoOptions, 
 		fade = 1440
 	}
 	cut := h.Prefix*2000 - fade
-	filter := fmt.Sprintf("[2:a]aresample=48000,apad,atrim=start_sample=%d:end_sample=%d,asetpts=N/SR/TB", cut, v.OutputFrames()*2000)
+	stream := 0
+	if h.Include {
+		args = append(args, "-vn", "-i", file, "-vn", "-i", generated)
+		stream = 2
+	}
+	filter := fmt.Sprintf("[%d:a]aresample=48000,apad,atrim=start_sample=%d:end_sample=%d,asetpts=N/SR/TB", stream, cut, v.OutputFrames()*2000)
 	if h.Include {
 		filter += fmt.Sprintf("[new];[1:a]aresample=48000,apad,atrim=end_sample=%d,asetpts=N/SR/TB[old];[old][new]acrossfade=ns=%d", keep*2000, fade)
 	}
 	filter += "[sound]"
-	bsf := fmt.Sprintf("noise=drop=between(n\\,%d\\,%d),setts=pts=round(N*1000/24):dts=round(N*1000/24):time_base=1/1000", keep, keep+h.Prefix-1)
-	args = append(args, "-vn", "-i", file, "-vn", "-i", generated, "-filter_complex", filter, "-map", "0:v:0", "-map", "[sound]", "-map_metadata", "-1", "-c:v", "copy", "-bsf:v", bsf, "-c:a", "libopus", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-f", "webm", out)
+	bsf := fmt.Sprintf("noise=drop=between(n\\,%d\\,%d),setts=pts=round(N*1000/24):dts=round(N*1000/24):time_base=1/1000", keep, keep+h.Prefix-omitted-1)
+	args = append(args, "-filter_complex", filter, "-map", "0:v:0", "-map", "[sound]", "-map_metadata", "-1", "-c:v", "copy", "-bsf:v", bsf, "-c:a", "libopus", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-f", "webm", out)
 	if err := mediaConvert(ctx, nil, args...); err != nil {
 		return "", err
 	}
