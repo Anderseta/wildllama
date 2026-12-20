@@ -56,10 +56,34 @@ if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
 & $env:WILDLLAMA_CMAKE --build $BuildDir --target llama-server --parallel $Jobs
 if ($LASTEXITCODE) { throw 'Native build failed.' }
 
+# The two runs use separate processes because GGML reads this switch once.
+$check = Join-Path $BuildDir 'bin/test-nemochonk.exe'
+$test = Join-Path $repo 'llama/nemochonk/test-mxfp4.cpp'
+$ggml = Join-Path $BuildDir 'ggml/src'
+& $env:WILDLLAMA_CL /nologo /O2 /EHsc /std:c++17 /MD "/I$SourceDir/ggml/include" $test `
+    "/Fo$BuildDir/test-nemochonk.obj" "/Fe:$check" /link "/libpath:$ggml" ggml-cpu.lib ggml-base.lib ggml.lib
+if ($LASTEXITCODE) { throw 'Cannot build NemoChonk CPU verification.' }
+$old = $env:GGML_CPU_DISABLE_FUSION
+try {
+    $dump = Join-Path $BuildDir 'test-nemochonk.bin'
+    $env:GGML_CPU_DISABLE_FUSION = '1'
+    & $check $dump
+    if ($LASTEXITCODE) { throw 'Reference MoE test failed.' }
+    $reference = (Get-FileHash -LiteralPath $dump).Hash
+    $env:GGML_CPU_DISABLE_FUSION = '0'
+    & $check $dump
+    if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $dump).Hash -ne $reference) {
+        throw 'Fused CPU expert results differ from reference.'
+    }
+    Write-Output "Verified MXFP4 split expert outputs ($reference)"
+} finally {
+    $env:GGML_CPU_DISABLE_FUSION = $old
+}
+
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 $receipt = [ordered]@{release=$tag; revision=$head; patch_sha256=(Get-FileHash -LiteralPath $patch).Hash.ToLowerInvariant()
     cuda_architectures=$env:WILDLLAMA_CUDA_ARCHITECTURES; files=[ordered]@{}
-    environment=@('LLAMA_ARG_MOE_CACHE_CPU_SHARE')}
+    environment=@('LLAMA_ARG_MOE_CACHE_CPU_SHARE','WILDLLAMA_NEMO_THREADS','WILDLLAMA_NEMO_LOOKUP')}
 foreach ($file in @('ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll','ggml.dll','llama.dll','mtmd.dll',
                     'llama-common.dll','llama-server-impl.dll','llama-server.exe')) {
     Copy-Item -LiteralPath (Join-Path $BuildDir "bin/$file") -Destination $dest

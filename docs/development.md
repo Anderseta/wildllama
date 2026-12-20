@@ -217,6 +217,20 @@ for every host expert. The companion does not implement the primary engine's
 bounded SSD paging, GPU-exclusive mode or managed VRAM cap.
 `LLAMA_ARG_MOE_CACHE_CPU_SHARE` sets the fraction of cache misses computed
 on the CPU after the GPU cache fills. Measure this per system.
+`WILDLLAMA_NEMO_THREADS` sets the CPU thread count (1–256) for the
+prompt and generation unless the request sets `num_thread`.
+`WILDLLAMA_NEMO_LOOKUP` selects the expert cache lookup location
+(`host` or `device`). Leave either setting empty for automatic selection.
+Host lookup still computes resident experts on the GPU.
+
+For an external NemoChonk MTP head, start with one proposal. On a single
+CUDA device with automatic placement, the companion compares the two Q8_0
+vocabulary tensors byte for byte at load time. It reuses matching tensors
+for the lifetime of the pair and returns saved device space to the automatic
+expert cache. Different weights are loaded separately. Explicit cache sizes
+and fit margins still apply. Compare generation time on your workload
+after loading and check how often the target accepts a proposal.
+
 With on-demand vision, the first image loads one host copy of the projector.
 Encoder workspaces are released after each batch. Insufficient device scratch
 space selects CPU encoding. The model retains its full context allocation.

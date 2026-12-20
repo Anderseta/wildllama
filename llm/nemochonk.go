@@ -61,4 +61,43 @@ func (launch llamaServerLaunchConfig) setNemoChonkEnvironment(env map[string]str
 	} else {
 		env["LLAMA_ARG_MOE_CACHE_FIT"] = ""
 	}
+	// These options belong to this native engine only. A per-request
+	// num_thread still takes precedence over the profile's default.
+	if threads := launch.opts.RunnerEnv["WILDLLAMA_NEMO_THREADS"]; threads != "" && launch.opts.NumThread <= 0 {
+		env["LLAMA_ARG_THREADS"] = threads
+		env["LLAMA_ARG_THREADS_BATCH"] = threads
+	}
+	switch launch.opts.RunnerEnv["WILDLLAMA_NEMO_LOOKUP"] {
+	case "host":
+		env["LLAMA_MOE_CACHE_IN_GRAPH"] = "0"
+	case "device":
+		env["LLAMA_MOE_CACHE_IN_GRAPH"] = "1"
+	}
+	if launch.draftType != draftTypeMTP || launch.config.DraftModelPath == "" || launch.opts.DraftNumPredict <= 0 ||
+		launch.opts.NumGPU == 0 || len(launch.gpus) != 1 || !strings.EqualFold(launch.gpus[0].Library, "cuda") {
+		return
+	}
+	switch launch.opts.SpeculativeType {
+	case "", "auto", draftTypeMTP:
+	default:
+		return
+	}
+	// Fit the paired MTP head before sizing the automatic expert cache.
+	// The small draft microbatch bounds its prefill workspace independently
+	// of the large microbatch used for the target model.
+	setDefault := func(name, value string) {
+		if env[name] == "" && gpuNativeEnvironment(launch.opts, name) == "" {
+			env[name] = value
+		}
+	}
+	setDefault("LLAMA_ARG_SPEC_DRAFT_N_UBATCH", "512")
+	setDefault("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+	if gpuNativeEnvironment(launch.opts, "LLAMA_ARG_MOE_CACHE_MIB") == "auto" && launch.opts.NumGPU < 0 {
+		setDefault("LLAMA_ARG_N_GPU_LAYERS_DRAFT", "all")
+	}
+	k, v := launch.cacheStorageTypes()
+	if k == "f8_e4m3" && v == k {
+		setDefault("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K", k)
+		setDefault("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V", v)
+	}
 }

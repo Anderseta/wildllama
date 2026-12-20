@@ -54,3 +54,19 @@ func TestRunnerEnvironmentNemoChonkCPUShare(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerEnvironmentNemoChonkScheduling(t *testing.T) {
+	for key, valid := range map[string]string{"WILDLLAMA_NEMO_LOOKUP": "host", "WILDLLAMA_NEMO_THREADS": "10"} {
+		for _, v := range []string{"", valid} {
+			env, err := ParseRunnerEnvironment(map[string]string{key: v})
+			if err != nil || env[key] != v {
+				t.Fatalf("runner_env %s=%q: %v %v", key, v, env, err)
+			}
+		}
+		for _, v := range []string{"-1", "0", "257", "unknown", "1.5"} {
+			if _, err := ParseRunnerEnvironment(map[string]string{key: v}); err == nil {
+				t.Fatalf("accepted %s=%q", key, v)
+			}
+		}
+	}
+}

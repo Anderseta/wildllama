@@ -112,6 +112,15 @@ func ParseRunnerEnvironment(value any) (map[string]string, error) {
 			continue
 		case "LLAMA_ARG_OVERRIDE_TENSOR":
 			continue
+		case "WILDLLAMA_NEMO_LOOKUP":
+			choices = "|host|device"
+		case "WILDLLAMA_NEMO_THREADS":
+			if value != "" {
+				if err := runnerInteger(key, value, 1, 256); err != nil {
+					return nil, err
+				}
+			}
+			continue
 		case "LLAMA_ARG_MOE_CACHE_CPU_SHARE":
 			if value != "" {
 				share, err := strconv.ParseFloat(value, 64)
