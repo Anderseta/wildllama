@@ -1,0 +1,154 @@
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -21,6 +21,8 @@
+ struct Plan {
+     int requested = 0, frames = 0, width = 0, overlap = 0, motion = 0;
+     int full_t = 0, local_t = 0, full_a = 0, local_a = 0, index = 0;
++    int history = 0;
++    Tensor history_video, history_audio;
+     std::vector<Span> windows;
+     std::vector<std::string> story;
+     std::vector<Tensor> prompts;
+@@ -31,8 +33,8 @@
+     std::vector<int> prompt_by_window;
+     // The distributed stride can differ by a block between consecutive
+     // windows. Always use the actual overlap, not the configured minimum.
+-    int video_prefix() const { return motion && index > 0 ? windows[index].left : 0; }
+-    int audio_prefix() const { return motion && index > 0 ? windows[index].audio_left : 0; }
++    int video_prefix() const { return motion ? windows[index].left : 0; }
++    int audio_prefix() const { return motion ? windows[index].audio_left : 0; }
+     int chapter() const {
+         if (!prompt_by_window.empty()) return prompt_by_window[index];
+         return story.empty() ? 0 : int(index * story.size() / windows.size());
+@@ -82,9 +84,12 @@
+     }
+     bool setup(const char* spec, int aligned) {
+         char end;
+-        if (std::sscanf(spec, "%d,%d,%d,%d%c", &requested, &width, &overlap, &motion, &end) != 4 ||
+-            requested < 24 || requested > 7200 || aligned < requested || aligned - requested >= 17 ||
+-            aligned % 17 != 5 || width < 39 || width > 362 || width >= aligned ||
++        history = 0;
++        if (std::sscanf(spec, "%d,%d,%d,%d%c", &requested, &width, &overlap, &motion, &end) != 4 &&
++            std::sscanf(spec, "%d,%d,%d,%d,%d%c", &requested, &width, &overlap, &motion, &history, &end) != 5) return false;
++        if (history && (motion != 1 || history < 5 || history > 56 || history >= width || history%17 != 5)) return false;
++        if (requested < 24+history || requested > 7200+history || aligned < requested || aligned - requested >= 17 ||
++            aligned % 17 != 5 || width < 39 || width > 362 || width > aligned || (width == aligned && !history) ||
+             overlap < 5 || overlap >= width || width % 17 != 5 || overlap % 17 != 5 ||
+             (motion != 0 && motion != 1)) return false;
+         windows.clear();
+@@ -103,11 +108,15 @@
+         const int advances = (blocks + stride - 1) / stride;
+         for (int i = 0; i <= advances; ++i) {
+             // Spread the rounding remainder: no tiny final graph or gap.
+-            const int block = (i * blocks + advances / 2) / advances;
++            const int block = advances ? (i * blocks + advances / 2) / advances : 0;
+             const int v = 5 * block;
+             const int a = i == advances ? full_a - local_a : (block * 85 + 1) / 3;
+             windows.push_back({v, a, i ? windows.back().v + local_t - v : 0,
+                                      i ? windows.back().a + local_a - a : 0, {}, {}});
++        }
++        if (history) {
++            windows.front().left = 2 + 5*((history-5)/17);
++            windows.front().audio_left = (history*5+1)/3;
+         }
+         if (!motion) {
+             fades(false);
+@@ -205,6 +214,7 @@
+         saved.write_slot(w+1, total, [&](unsigned char* slot) {
+             for (int i = std::max(0, w-1); i <= w; ++i) {
+                 ranges(plan.windows[i], [&](int64_t at, int64_t, int n, int common, int64_t axis) {
++                    if (i == 0) common = 0; // seed the imported history in both recovery slots
+                     at += common*axis;
+                     std::memcpy(slot + at*sizeof(float), clean.data()+at, (n-common)*axis*sizeof(float));
+                 });
+@@ -288,6 +298,19 @@
+     Tensor next(x.shape());
+     int done = saved.restore(p.motion ? next : x, units);
+     if (done < p.prepared_from) return {};
++    if (!done && p.history) {
++        const int nv = p.video_prefix(), na = p.audio_prefix();
++        if (p.history_video.numel() != layout.plane*nv*24 || p.history_audio.numel() != na*64 ||
++            !(audio_shift_ratio > 0.f)) return {};
++        for (int c = 0; c < 24; ++c)
++            std::copy_n(p.history_video.data()+c*layout.plane*nv, layout.plane*nv, next.data()+c*layout.whole);
++        // The sampler holds clean PCM latents in shifted coordinates until finish_audio.
++        for (int c = 0; c < 64; ++c)
++            for (int a = 0; a < na; ++a)
++                next.data()[24*layout.whole+c*p.full_a+a] = p.history_audio.data()[c*na+a]/audio_shift_ratio;
++    }
++    p.history_video = {};
++    p.history_audio = {};
+     int pinned_window = -1;
+     float pinned_amount = 0.f;
+     auto advance = [&](int w, int step) {
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -655,6 +655,57 @@
+                 latents.reference_audio_latents.push_back(std::move(encoded));
+                 return true;
+             };
++
++            // The prefix belongs to the first motion window, not to Ref2VA's
++            // extra attention tokens. Only the scaled tail is decoded by the host.
++            if (auto* history = wild_h3::active; history && history->history) {
++                const int n = history->history, w = request->width, h = request->height;
++                const int na = history->audio_prefix();
++                const char* rgb = std::getenv("WILDLLAMA_H3_HISTORY_RGB");
++                const char* pcm = std::getenv("WILDLLAMA_H3_HISTORY_PCM");
++                if (!rgb || !pcm || !sd->audio_vae_model || !start_image.empty() || !end_image.empty()) return std::nullopt;
++                {
++                    std::ifstream file(rgb, std::ios::binary);
++                    std::vector<unsigned char> frame(size_t(w)*h*3);
++                    sd::Tensor<float> pixels({w,h,n,3,1});
++                    for (int t = 0; t < n; ++t) {
++                        if (!file.read(reinterpret_cast<char*>(frame.data()), frame.size())) {
++                            LOG_ERROR("incomplete MiniMax continuation video");
++                            return std::nullopt;
++                        }
++                        for (int c = 0; c < 3; ++c) {
++                            auto* dst = pixels.data() + int64_t(c*n+t)*w*h;
++                            for (int j = 0; j < w*h; ++j) dst[j] = frame[3*j+c]/255.f;
++                        }
++                    }
++                    history->history_video = sd->encode_first_stage(pixels);
++                }
++                const auto& hv = history->history_video;
++                if (hv.empty() || hv.dim() != 5 || hv.shape()[0] != w/16 || hv.shape()[1] != h/16 ||
++                    hv.shape()[2] != history->video_prefix() || hv.shape()[3] != 24) {
++                    LOG_ERROR("MiniMax continuation VAE returned an unexpected video layout");
++                    return std::nullopt;
++                }
++                // Audio starts and ends on its own 40 Hz grid, in stereo.
++                const int samples = na*800;
++                std::ifstream file(pcm, std::ios::binary);
++                std::vector<float> audio(samples*2);
++                if (!file.read(reinterpret_cast<char*>(audio.data()), samples*2*sizeof(float))) {
++                    LOG_ERROR("incomplete MiniMax continuation audio");
++                    return std::nullopt;
++                }
++                sd::Tensor<float> waveform({samples,1,2,1});
++                for (int i = 0; i < samples; ++i)
++                    for (int c = 0; c < 2; ++c)
++                        waveform.data()[c*samples+i] = std::clamp(audio[2*i+c], -1.f, 1.f);
++                history->history_audio = sd->audio_vae_model->encode(sd->n_threads, waveform);
++                const auto& ha = history->history_audio;
++                if (ha.empty() || ha.shape()[0] != na || ha.numel() != na*64) {
++                    LOG_ERROR("MiniMax continuation VAE returned an unexpected audio layout");
++                    return std::nullopt;
++                }
++                LOG_INFO("wildvideo h3 imported history %d frames / %d stereo samples", n, samples);
++            }
+ 
+             if (has_references) {
+                 LOG_INFO("MiniMax-H3 Ref2VA: %d image(s), %d video(s), %d audio clip(s)",
+@@ -2077,7 +2128,7 @@
+             sd->end_runners();
+             sd->model_manager->evict_inactive_components({ModelComponent::VAE, ModelComponent::CLIPVision}, true);
+         }
+-        if (stage_h3 && !latents.reference_audio_latents.empty()) {
++        if (stage_h3 && (windows.history || !latents.reference_audio_latents.empty())) {
+             sd->model_manager->evict_inactive_components({ModelComponent::AudioVAE}, true);
+         }
+         // The parent only reuses a mapping for the same immutable job. Inspect

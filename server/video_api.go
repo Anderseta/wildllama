@@ -111,7 +111,7 @@ func (j *imageJob) repairWanMemoryDiagnostic() {
 }
 
 func (v *imageService) registerVideoResult(job *imageJob, result imagegen.Result) error {
-	r := videoRecord{AttentionUsed: result.VideoAttentionUsed, GenerationSeconds: job.PriorVideoSeconds + result.DurationSeconds, ID: job.ID, Path: result.Path, Seed: result.Seed, Created: time.Now().UTC(), Frames: job.Video.OutputFrames(), FPS: job.Video.FPS}
+	r := videoRecord{AttentionUsed: result.VideoAttentionUsed, GenerationSeconds: job.PriorVideoSeconds + result.DurationSeconds, ID: job.ID, Path: result.Path, Seed: result.Seed, Created: time.Now().UTC(), Frames: job.Video.PublishedFrames(), FPS: job.Video.FPS}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	stored := storedVideo{videoRecord: r}
@@ -175,6 +175,10 @@ func videoSelection(c *gin.Context) (string, string, bool) {
 }
 
 func (s *Server) registerVideoRoutes(r *gin.Engine) {
+	r.POST("/api/videos/sources", s.videoPrepareHandler)
+	r.GET("/api/videos/sources/:id", s.videoSourceHandler)
+	r.HEAD("/api/videos/sources/:id", s.videoSourceHandler)
+	r.DELETE("/api/videos/sources/:id", s.videoSourceHandler)
 	r.GET("/api/videos/config", s.videoConfigHandler)
 	r.PUT("/api/videos/config", s.videoConfigHandler)
 	r.POST("/api/videos/memory", s.videoMemoryHandler)
@@ -215,6 +219,12 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	if p.Recipe != recipe {
 		c.JSON(400, gin.H{"error": "video profile selection mismatch"})
 		return
+	}
+	if h := p.History; h != nil {
+		if err := s.imageService().applyVideoSource(&p, mode, h.ID, h.Include); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
 	}
 	if err := p.validate(mode); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -333,6 +343,10 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		if !imageBind(c, &p) {
 			return
 		}
+		if p.History != nil {
+			c.JSON(400, gin.H{"error": "envie o vídeo com o pedido de geração"})
+			return
+		}
 		if p.Story != "" || p.WindowPrompts != nil {
 			c.JSON(400, gin.H{"error": "envie o roteiro com o pedido de vídeo"})
 			return
@@ -366,6 +380,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		files := imagegen.MiniMaxVideoComponents()
 		response["voice_reference_supported"] = true
 		runtime := v.runtime()
+		response["video_history_supported"] = runtime.MiniMaxVideoHistory && runtime.MiniMaxVideoWindows
 		response["long_video_supported"] = runtime.MiniMaxVideoWindows
 		response["long_video_autosave"] = runtime.MiniMaxVideoWindows
 		response["window_prompts_supported"] = runtime.MiniMaxWindowPrompts
@@ -515,15 +530,18 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		return
 	}
 	var req struct {
-		RequestID      string   `json:"request_id"`
-		Prompt         string   `json:"prompt"`
-		Negative       string   `json:"negative_prompt"`
-		Asset          string   `json:"input_asset_id"`
-		Story          string   `json:"story,omitempty"`
-		WindowPrompts  []string `json:"window_prompts,omitempty"`
-		PreparedFrame  bool     `json:"prepared_frame,omitempty"`
-		VoiceReference []byte   `json:"voice_reference_wav,omitempty"`
-		Seed           *int64   `json:"seed"`
+		RequestID      string                     `json:"request_id"`
+		Prompt         string                     `json:"prompt"`
+		Negative       string                     `json:"negative_prompt"`
+		Asset          string                     `json:"input_asset_id"`
+		Story          string                     `json:"story,omitempty"`
+		WindowPrompts  []string                   `json:"window_prompts,omitempty"`
+		SourceID       string                     `json:"source_id,omitempty"`
+		IncludeSource  bool                       `json:"include_source,omitempty"`
+		Extension      *imagegen.LongVideoOptions `json:"extension,omitempty"`
+		PreparedFrame  bool                       `json:"prepared_frame,omitempty"`
+		VoiceReference []byte                     `json:"voice_reference_wav,omitempty"`
+		Seed           *int64                     `json:"seed"`
 	}
 	// A 10s voice sample plus a 256 KiB window script exceeds 1 MiB in JSON.
 	if !imageBindLimit(c, &req, 2<<20) {
@@ -562,6 +580,24 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	p, err := v.videoProfileSnapshot(mode, recipe, c.Request.Header.Values(videoRevisionHeader), nil)
 	if err != nil {
 		videoProfileError(c, err)
+		return
+	}
+	if req.SourceID != "" {
+		if req.Asset != "" || req.PreparedFrame || req.Extension == nil {
+			c.JSON(400, gin.H{"error": "use apenas uma referência de imagem ou vídeo"})
+			return
+		}
+		v.videoSourceMu.Lock()
+		defer v.videoSourceMu.Unlock()
+		p.Long = req.Extension
+		if err = v.applyVideoSource(&p, mode, req.SourceID, req.IncludeSource); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		// H3 receives video/audio latents, with no separate first-frame image.
+		mode = "t2v"
+	} else if req.Extension != nil || req.IncludeSource {
+		c.JSON(400, gin.H{"error": "faltou o vídeo de referência"})
 		return
 	}
 	if err = p.validate(mode); err != nil {

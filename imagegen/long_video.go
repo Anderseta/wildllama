@@ -20,6 +20,9 @@ type LongVideoOptions struct {
 func (v *VideoOptions) LongEnabled() bool { return v != nil && v.Long != nil && v.Long.Enabled }
 func (v VideoOptions) OutputFrames() int {
 	if v.LongEnabled() {
+		if v.History != nil {
+			return v.Long.Seconds*24 + v.History.Prefix
+		}
 		return v.Long.Seconds * 24
 	}
 	return v.Frames
@@ -34,6 +37,9 @@ func (v VideoOptions) NativeFrames() int {
 
 func (v VideoOptions) Windows() int {
 	if !v.LongEnabled() || v.Long.Window <= v.Long.Overlap {
+		return 1
+	}
+	if v.NativeFrames() <= v.Long.Window {
 		return 1
 	}
 	stride := v.Long.Window - v.Long.Overlap
@@ -71,10 +77,17 @@ func (v VideoOptions) WindowsSpec() string {
 	if v.Long.Method == "motion" {
 		how = 1
 	}
+	if v.History != nil {
+		window := min(v.NativeFrames(), v.Long.Window)
+		return fmt.Sprintf("%d,%d,%d,%d,%d", v.OutputFrames(), window, min(window-17, v.Long.Overlap), how, v.History.Prefix)
+	}
 	return fmt.Sprintf("%d,%d,%d,%d", v.OutputFrames(), v.Long.Window, v.Long.Overlap, how)
 }
 
 func (v VideoOptions) validateTimeline(p Profile) error {
+	if h := v.History; h != nil && (!v.LongEnabled() || v.Long.Method != "motion" || v.Long.Window <= h.Prefix || h.Prefix < 5 || h.Prefix > 56 || h.Prefix%17 != 5 || h.Frames < h.Prefix || h.ID == "") {
+		return errors.New("sobreposição de vídeo inválida")
+	}
 	if !v.LongEnabled() {
 		if v.Story != "" || v.WindowPrompts != nil {
 			return errors.New("o roteiro por janelas requer vídeo longo")
@@ -94,7 +107,7 @@ func (v VideoOptions) validateTimeline(p Profile) error {
 	if o.Window < 39 || o.Window > 362 || o.Window%17 != 5 || o.Overlap < 5 || o.Overlap >= o.Window || o.Overlap%17 != 5 {
 		return errors.New("use janelas de 39 a 362 quadros e sobreposição menor que a janela, em incrementos de 17 a partir de 5")
 	}
-	if v.OutputFrames() <= o.Window {
+	if v.History == nil && v.OutputFrames() <= o.Window {
 		return errors.New("a duração deve ultrapassar uma janela. Reduza a janela ou use Vídeo normal")
 	}
 	if v.WindowPrompts != nil {

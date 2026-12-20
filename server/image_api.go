@@ -211,6 +211,7 @@ type imageService struct {
 	shutdownTimer     *time.Timer
 	shutdownTicket    string
 	videoProfileMu    sync.Mutex
+	videoSourceMu     sync.Mutex
 	mu                sync.Mutex
 	libraryMu         sync.Mutex
 	server            *Server

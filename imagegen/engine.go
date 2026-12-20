@@ -97,6 +97,7 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 				ImageSeries             bool `json:"image_series"`
 				ImagePromptSeries       bool `json:"image_prompt_series"`
 				ConditioningCache       bool `json:"conditioning_cache"`
+				MiniMaxVideoHistory     bool `json:"minimax_video_history"`
 				MiniMaxVideoWindows     bool `json:"minimax_video_windows"`
 				MiniMaxLiveProjection   bool `json:"minimax_live_projection"`
 				MiniMaxNormalProjection bool `json:"minimax_normal_projection"`
@@ -160,6 +161,7 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		status.QwenStreamSeriesSupported = manifest.Features.QwenStreamSeries
 		status.QwenReferenceGroupsSupported = manifest.Features.QwenReferenceGroups && status.QwenStreamSeriesSupported
 		status.ConditioningCacheSupported = manifest.Features.ConditioningCache
+		status.MiniMaxVideoHistory = manifest.Features.MiniMaxVideoHistory
 		status.MiniMaxVideoWindows = manifest.Features.MiniMaxVideoWindows
 		status.MiniMaxLiveProjection = manifest.Features.MiniMaxLiveProjection
 		status.MiniMaxNormalProjection = manifest.Features.MiniMaxNormalProjection
@@ -598,6 +600,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if r.Video != nil && p.Tokenizer != "" && !runnerStatus.WanExtendedUMT5Supported {
 		return Result{}, errors.New("update the Wildllama media runtime to use an extended Wan UMT5 vocabulary")
 	}
+	if r.Video != nil && r.Video.History != nil && !runnerStatus.MiniMaxVideoHistory {
+		return Result{}, errors.New("atualize o motor MiniMax para continuar um vídeo")
+	}
 	if r.Video.LongEnabled() && r.Video.WindowPrompts != nil && !runnerStatus.MiniMaxWindowPrompts {
 		return Result{}, errors.New("atualize o motor de mídia para usar o roteiro por janela")
 	}
@@ -666,7 +671,15 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			return Result{}, err
 		}
 	}
-	if err := CheckDiskSpace(ctx, output, OutputSpaceBudget(p.Width, p.Height, r.Video)); err != nil {
+	outputBytes := OutputSpaceBudget(p.Width, p.Height, r.Video)
+	if r.Video != nil && r.Video.History != nil && r.Video.History.Include {
+		src, err := os.Stat(r.HistoryFile)
+		if err != nil {
+			return Result{}, err
+		}
+		outputBytes += src.Size()
+	}
+	if err := CheckDiskSpace(ctx, output, outputBytes); err != nil {
 		return Result{}, err
 	}
 	if err := CheckDiskSpace(ctx, e.config.WorkDir, 16<<20); err != nil {
@@ -724,6 +737,11 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		}
 		prompt, negativePrompt = p.runnerReferencePrompts(len(r.ReferenceImages), prompt, negativePrompt)
 	} else if p.IsMiniMaxVideo() {
+		if r.Video.History != nil {
+			if err := prepareHistory(ctx, jobDir, r.HistoryFile, r.Video.History, p.Width, p.Height); err != nil {
+				return Result{}, err
+			}
+		}
 		var timeline string
 		prompt, timeline, err = r.miniMaxVideoPrompts()
 		if err != nil {
@@ -1010,7 +1028,17 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		return r.seriesRun.last, runErr
 	}
 	if r.Video != nil {
-		if err := publishWebM(output, finalPath, r.Video.OutputFrames(), p.Width, p.Height, p.IsMiniMaxVideo()); err != nil {
+		if r.Video.History != nil {
+			if runErr != nil {
+				return Result{}, runErr
+			}
+			log.emit(Progress{Phase: "saving", Message: "Unindo vídeo e áudio sem repetir a sobreposição"}, true)
+			output, err = finishHistory(ctx, r.HistoryFile, output, *r.Video, p.Width, p.Height)
+			if err != nil {
+				return Result{}, err
+			}
+		}
+		if err := publishWebM(output, finalPath, r.Video.PublishedFrames(), p.Width, p.Height, p.IsMiniMaxVideo()); err != nil {
 			if runErr != nil {
 				return Result{}, runErr
 			}
@@ -1115,6 +1143,9 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		}
 		if r.Video.LongEnabled() {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOWS="+r.Video.WindowsSpec())
+			if r.Video.History != nil {
+				cmd.Env = append(cmd.Env, "WILDLLAMA_H3_HISTORY_RGB=history.rgb", "WILDLLAMA_H3_HISTORY_PCM=history.pcm")
+			}
 			if r.Video.WindowPrompts != nil {
 				cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOW_PROMPTS="+filepath.Join(jobDir, "timeline.txt"))
 			} else if r.Video.Story != "" {

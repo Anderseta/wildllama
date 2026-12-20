@@ -216,6 +216,9 @@ func (v *imageService) commitImageAssetsLocked(db *sql.DB, changed map[string]im
 
 func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 	if imageTerminal(job.Status) && !job.canResumeVideo() {
+		if job.Video != nil && job.Video.History != nil {
+			v.releaseVideoSourceLocked(job.Video.History.ID)
+		}
 		job.voiceReference = nil
 		job.VoiceDigest = ""
 	}

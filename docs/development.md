@@ -267,6 +267,23 @@ through the existing resumable, SHA-256-verified blob downloader. Import keeps
 the original shards instead of merging or copying their weights. A single
 `mmproj` GGUF is included automatically when the repository provides one.
 
+## MiniMax H3 video continuation
+
+The local server needs FFmpeg and FFprobe on PATH, with libvpx and libopus.
+The media runner must advertise `minimax_video_history` and `minimax_video_windows`.
+Send the binary clip with a Content-Length of up to 16 GiB to
+`POST /api/videos/sources`. Consume newline-delimited JSON until `source` or
+`error`. Preview with `GET /api/videos/sources/:id` (range requests supported).
+Delete the temporary copy with `DELETE` on the same URL when detaching it.
+Queued jobs and resumable checkpoints retain their inputs.
+
+Use the MiniMax `i2v` job endpoint with `source_id`, `include_source` and an
+`extension` in the long-video format with motion enabled. Omit the image asset.
+The server reads dimensions and duration from the prepared copy. Seconds and
+window prompts describe new material only. Only the last 5, 22, 39 or 56 frames
+and corresponding stereo audio enter the first sampling window. The final mux
+removes those duplicate frames and blends 30 ms of sound at the seam.
+
 ## Image model library
 
 `GET /api/images/library` returns `models_dir`, numeric `revision`, `components`

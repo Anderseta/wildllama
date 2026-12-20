@@ -19,6 +19,9 @@ import (
 
 type videoDetails struct {
 	WindowPrompts       []string                   `json:"window_prompts,omitempty"`
+	ImportedFrames      int                        `json:"imported_frames,omitempty"`
+	PrefixFrames        int                        `json:"prefix_frames,omitempty"`
+	IncludeSource       bool                       `json:"include_source,omitempty"`
 	Timeline            *imagegen.LongVideoOptions `json:"long_video,omitempty"`
 	Story               string                     `json:"story,omitempty"`
 	Windows             int                        `json:"window_count,omitempty"`
@@ -59,6 +62,9 @@ func (r *storedVideo) fromJob(j *imageJob) {
 func (d *videoDetails) addTimeline(video *imagegen.VideoOptions) {
 	if !video.LongEnabled() {
 		return
+	}
+	if h := video.History; h != nil {
+		d.ImportedFrames, d.PrefixFrames, d.IncludeSource = h.Frames, h.Prefix, h.Include
 	}
 	timeline := *video.Long
 	d.Timeline = &timeline

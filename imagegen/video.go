@@ -30,6 +30,7 @@ const MiniMaxAttentionFlash = "flash"
 const MiniMaxAttentionSage = "sage"
 
 type VideoOptions struct {
+	History          *VideoHistory     `json:"history,omitempty"`
 	Long             *LongVideoOptions `json:"long_video,omitempty"`
 	Story            string            `json:"story,omitempty"`
 	WindowPrompts    []string          `json:"window_prompts,omitempty"`
@@ -174,6 +175,9 @@ func (v VideoOptions) CheckFrameMemory(p Profile, totalPhysical uint64) error {
 		// Keep the decoded output, latent timeline and optional double-buffered
 		// checkpoint within the host budget even with a tiny device window.
 		label = "o vídeo longo com seu estado temporal"
+		if v.History != nil {
+			required += int64(v.History.Prefix) * int64(p.Width*p.Height) * 12
+		}
 		required += v.LongLatentBytes(p.Width, p.Height)
 		required += v.RecoveryBytes(p.Width, p.Height)
 	}

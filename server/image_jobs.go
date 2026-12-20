@@ -493,6 +493,12 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		return err
 	}
 	input := imagegen.Request{Video: job.Video, Inpaint: request.Inpaint, Prompt: generation.Prompt, NegativePrompt: generation.NegativePrompt, Width: profile.Width, Height: profile.Height, Seed: seed}
+	if job.Video != nil && job.Video.History != nil {
+		if !imageSafeID(job.Video.History.ID) {
+			return errors.New("invalid video source")
+		}
+		input.HistoryFile = v.sourcePath(job.Video.History.ID)
+	}
 	input.VoiceReference = job.voiceReference
 	input.ReferenceFocus = generation.ReferenceFocus
 	refs := generation.ReferenceAssetIDs

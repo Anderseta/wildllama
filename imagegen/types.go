@@ -105,6 +105,7 @@ type LocalInspection struct {
 }
 
 type Request struct {
+	HistoryFile     string       `json:"-"`
 	Series          *ImageSeries `json:"-"`
 	seriesRun       *imageSeriesRun
 	loraDir         string
@@ -170,6 +171,7 @@ type RunnerStatus struct {
 	Revision                     string `json:"revision"`
 	Error                        string `json:"error,omitempty"`
 	ConditioningCacheSupported   bool   `json:"conditioning_cache_supported"`
+	MiniMaxVideoHistory          bool   `json:"minimax_video_history,omitempty"`
 	MiniMaxVideoWindows          bool   `json:"minimax_video_windows,omitempty"`
 	MiniMaxLiveProjection        bool   `json:"minimax_live_projection,omitempty"`
 	MiniMaxNormalProjection      bool   `json:"minimax_normal_projection,omitempty"`
