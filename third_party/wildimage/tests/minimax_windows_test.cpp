@@ -51,11 +51,17 @@ static Tensor timeline(const Plan& p) {
 // At the first Euler evaluation of a continuation window, even sigma=1
 // must expose the finished tail. Exercise both 22 and 39 frames of overlap
 // on the user's 20 second timeline, including every video plane.
-static void check_motion_history() {
+static void check_motion_history(float video_shift, float audio_shift) {
     Plan p;
     assert(p.setup("480,141,22,1",481));
     assert(p.windows.size() == 4);
     assert(p.windows[1].left == 7 && p.windows[2].left == 12 && p.windows[3].left == 7);
+    assert(p.windows[1].audio_left == 37 && p.windows[2].audio_left == 65 && p.windows[3].audio_left == 36);
+    const float ratio = audio_shift / video_shift;
+    // Distinguish both stereo channels, all latent planes, time and window.
+    auto packed = [](int w, int c, int t) {
+        return (c % 2 ? -1.f : 1.f) * (w+1 + c/64.f + (t%61)/4096.f);
+    };
     const Layout layout(p, 4);
     Tensor noise = timeline(p);
     std::fill_n(noise.data(), noise.numel(), -1.f);
@@ -65,6 +71,7 @@ static void check_motion_history() {
         const int w = p.index;
         const auto& span = p.windows[w];
         assert(p.video_prefix() == span.left);
+        assert(p.audio_prefix() == span.audio_left);
         if (step == 1) {
             ++calls;
             assert(sigma == 1.f);
@@ -74,31 +81,44 @@ static void check_motion_history() {
                     assert(std::abs(plane[i] - (visual_t*w - (1.f-visual_t))) < 1e-6f);
                 assert(plane[span.left*4] == -1.f);
             }
-            assert(in.data()[24*layout.part] == -1.f);
+        }
+        // Undo the sampler carrier exactly as the graph does. At every
+        // step the overlap must be clean, even at the first model call.
+        const float base = sigma / (video_shift + sigma*(1.f-video_shift));
+        const float sigma_a = audio_shift * base / (1.f + (audio_shift-1.f)*base);
+        for (int c=0; c<64; ++c) {
+            const auto* plane = in.data() + 24*layout.part + c*p.local_a;
+            for (int i=0; i<span.audio_left; ++i)
+                assert(std::abs(plane[i]*sigma_a/sigma - packed(w-1,c,span.a+i)*ratio) < 1e-5f);
+            if (step == 1) assert(plane[span.audio_left] == -1.f);
         }
         if (w) {
-            // Denoised history is discarded. Preserve exactly the visual
-            // conditioning amount while audio continues to change each step.
+            // Preserve the original visual conditioning schedule.
             const float amount = std::min(sigma, 1.f-visual_t);
             const float expected = (1.f-amount)*w - amount;
             for (int c=0; c<24; ++c)
                 for (int i=0; i<span.left*4; ++i)
                     assert(std::abs(in.data()[layout.part*c+i] - expected) < 1e-5f);
-            assert(std::abs(in.data()[24*layout.part] - ((1.f-sigma)*w-sigma)) < 1e-5f);
         }
         Tensor out(in.shape());
         std::fill_n(out.data(), out.numel(), float(w+1));
+        for (int c=0; c<64; ++c)
+            for (int i=0; i<p.local_a; ++i)
+                out.data()[24*layout.part+c*p.local_a+i] = packed(w,c,span.a+i);
         return Result{std::move(out)};
     };
-    const auto result = sample(p, model, noise, {1.f, 0.5f, 0.f}, p.full_a, visual_t);
+    const auto result = sample(p, model, noise, {1.f, 0.5f, 0.f}, p.full_a, visual_t, ratio);
     assert(calls == 4 && !result.empty());
     calls = 0;
-    auto slow = sample(p, model, noise, {1.f, 0.7f, 0.0004f, 0.f}, p.full_a, visual_t);
+    auto slow = sample(p, model, noise, {1.f, 0.7f, 0.0004f, 0.f}, p.full_a, visual_t, ratio);
     assert(calls == 4 && !slow.empty());
     for (int w=0; w<4; ++w) {
         layout.ranges(p.windows[w], [&](int64_t to, int64_t, int n, int common, int64_t axis) {
-            for (int64_t i=common*axis; i<n*axis; ++i)
-                assert(result.data()[to+i] == float(w+1));
+            for (int64_t i=common*axis; i<n*axis; ++i) {
+                const int64_t a = to+i-24*layout.whole;
+                const float expected = a < 0 ? float(w+1) : packed(w, int(a/p.full_a), int(a%p.full_a));
+                assert(result.data()[to+i] == expected);
+            }
         });
     }
 }
@@ -192,14 +212,15 @@ static void check_restore(int motion) {
     int calls=0, stop=-1;
     auto model = [&](const Tensor& in, float, int step) {
         struct Result { Tensor pred; };
+        if (!motion) assert(p.video_prefix() == 0 && p.audio_prefix() == 0);
         if (++calls == stop) return Result{};
         Tensor y(in);
         for (int i=0; i<y.numel(); ++i)
-            y.data()[i] = 0.3f*in.data()[i] + float(p.index*4+step) + in.data()[0];
+            y.data()[i] = 0.3f*in.data()[i] + float(p.index*4+step) + in.data()[0] + in.data()[24*4*p.local_t];
         return Result{std::move(y)};
     };
     _putenv_s("WILDLLAMA_H3_STEP","");
-    const Tensor expected = sample(p, model, x, sigmas, p.full_a, visual_t);
+    const Tensor expected = sample(p, model, x, sigmas, p.full_a, visual_t, 0.25f);
     assert(!expected.empty());
     const size_t bytes = expected.numel()*sizeof(float);
     const auto name = std::string("Local\\wildllama-wan-") + std::to_string(GetCurrentProcessId());
@@ -216,23 +237,23 @@ static void check_restore(int motion) {
         std::memset(view,0,16+2*bytes);
         calls=0;
         stop=saved*per+1;
-        auto first=sample(p,model,x,sigmas,p.full_a,visual_t);
+        auto first=sample(p,model,x,sigmas,p.full_a,visual_t,0.25f);
         assert(first.empty()==(saved<units));
         assert(*reinterpret_cast<uint32_t*>(view)==uint32_t(saved));
         std::memset(view+16+bytes*((saved+1)%2),0xff,bytes);
         if (saved+3 < units) {
             calls=0; stop=3*per+1;
-            assert(sample(p,model,x,sigmas,p.full_a,visual_t).empty());
+            assert(sample(p,model,x,sigmas,p.full_a,visual_t,0.25f).empty());
             assert(*reinterpret_cast<uint32_t*>(view)==uint32_t(saved+3));
         }
         calls=0; stop=-1;
         const int committed = int(*reinterpret_cast<uint32_t*>(view));
         p.prepared_from = committed;
         calls = 0;
-        auto actual=sample(p,model,x,sigmas,p.full_a,visual_t);
+        auto actual=sample(p,model,x,sigmas,p.full_a,visual_t,0.25f);
         assert(calls == (units-committed)*per);
         p.prepared_from = committed + 1;
-        assert(sample(p,model,x,sigmas,p.full_a,visual_t).empty() == (committed+1 != units));
+        assert(sample(p,model,x,sigmas,p.full_a,visual_t,0.25f).empty() == (committed+1 != units));
         p.prepared_from = 0;
         assert(actual.numel()==expected.numel());
         assert(!std::memcmp(actual.data(),expected.data(),bytes));
@@ -246,7 +267,8 @@ static void check_restore(int motion) {
 int main() {
     check_packed_noise();
     check_prompt_selection();
-    check_motion_history();
+    check_motion_history(12.f, 3.f);
+    check_motion_history(7.f, 3.f);
     check_window_prompts();
     check_fades("72,39,22,0",73);
     check_fades("144,56,39,0",158);

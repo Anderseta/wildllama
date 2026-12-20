@@ -1,0 +1,208 @@
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -32,6 +32,7 @@
+     // The distributed stride can differ by a block between consecutive
+     // windows. Always use the actual overlap, not the configured minimum.
+     int video_prefix() const { return motion && index > 0 ? windows[index].left : 0; }
++    int audio_prefix() const { return motion && index > 0 ? windows[index].audio_left : 0; }
+     int chapter() const {
+         if (!prompt_by_window.empty()) return prompt_by_window[index];
+         return story.empty() ? 0 : int(index * story.size() / windows.size());
+@@ -211,14 +212,17 @@
+         });
+     }
+     void pin(const Span& s, const Tensor& clean, const Tensor& noise, Tensor& local,
+-             float sigma, float visual_t, bool keep_video = false) const {
++             float video_amount, float audio_gain, bool keep_video) const {
+         ranges(s, [&](int64_t from, int64_t to, int, int common, int64_t axis) {
+-            if (keep_video && to < part*24) return;
+-            // At sigma=1 a normal inpainting blend erases the entire previous
+-            // window. Carry video at H3's visual conditioning time instead,
+-            // with the matching modulation row in the transformer. Preserve
+-            // the shifted audio carrier on its own schedule.
+-            const float amount = to < part*24 ? std::min(sigma, 1.f-visual_t) : sigma;
++            if (to >= part*24) {
++                // Clean history, including at sigma=1. Only transform the local
++                // carrier; the committed timeline stays in checkpoint units.
++                for (int i = 0; i < common; ++i)
++                    local.data()[to+i] = clean.data()[from+i] * audio_gain;
++                return;
++            }
++            if (keep_video) return;
++            const float amount = video_amount;
+             for (int64_t i = 0; i < common*axis; ++i)
+                 local.data()[to+i] = (1.f-amount)*clean.data()[from+i] + amount*noise.data()[from+i];
+         });
+@@ -247,7 +251,7 @@
+ 
+ template<class F>
+ Tensor sample(Plan& p, F& model, Tensor x, const std::vector<float>& sigmas,
+-              int audio_length, float visual_t) {
++              int audio_length, float visual_t, float audio_shift_ratio) {
+     const auto& sh = x.shape();
+     if (sigmas.size() < 2 || sh.size() != 5 || sh[4] != 1 || sh[2] != p.full_t ||
+         sh[0] <= 0 || sh[1] <= 0 || p.full_a != audio_length) return {};
+@@ -292,12 +296,15 @@
+         const float sigma = sigmas[step];
+         if (sigma == sigmas[step+1]) return true;
+         if (p.video_prefix()) {
+-            if (step == 0) LOG_INFO("wildvideo h3 motion history %d latent frames at visual conditioning time",
+-                                    p.video_prefix());
+-            // Keep already committed video rows untouched while their
+-            // conditioning time stays constant. Audio has its own schedule.
++            if (step == 0) LOG_INFO("wildvideo h3 motion history %d video / %d audio latents",
++                                    p.video_prefix(), p.audio_prefix());
+             const float amount = std::min(sigma, 1.f-visual_t);
+-            layout.pin(p.windows[w], next, x, local, sigma, visual_t,
++            // Committed audio is packed at video_shift / audio_shift. The
++            // graph multiplies all audio by sigma_a / sigma_v. Compensate
++            // only the prefix so the network always sees clean audio at t=1.
++            const float sigma_v = std::clamp(sigma, 1e-6f, 1.f);
++            const float gain = (1.f - sigma_v) + sigma_v * audio_shift_ratio;
++            layout.pin(p.windows[w], next, x, local, amount, gain,
+                        pinned_window == w && pinned_amount == amount);
+             pinned_window = w;
+             pinned_amount = amount;
+diff --git a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
+--- a/src/model/diffusion/model.hpp
++++ b/src/model/diffusion/model.hpp
+@@ -161,6 +161,7 @@
+     float audio_sigma_shift                                       = 3.f;
+     float video_sigma_next                                        = NAN;
+     int video_prefix                                              = 0;
++    int audio_prefix                                              = 0;
+ };
+ 
+ struct MiniT2IDiffusionExtra {
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2664,7 +2664,8 @@
+                     std::isfinite(active_flow_shift) ? active_flow_shift : 12.f,
+                     version == VERSION_P_H3_IMAGE ? 1.f : 3.f,
+                     target_index > 0 && target_index < sigmas.size() ? sigmas[target_index] : NAN,
+-                    timeline ? timeline->video_prefix() : 0};
++                    timeline ? timeline->video_prefix() : 0,
++                    timeline ? timeline->audio_prefix() : 0};
+             } else if (sd_version_is_ltxav(version)) {
+                 diffusion_params.extra = LTXAVDiffusionExtra{
+                     nullptr,
+@@ -2986,13 +2987,13 @@
+                             !has_skiplayer && std::none_of(generation_extensions.begin(), generation_extensions.end(),
+                                                           [](const auto& extension) { return extension->is_enabled(); });
+     auto* timeline = wild_h3::active;
+-    if (timeline && (version != VERSION_MINIMAX_H3 || method != EULER_SAMPLE_METHOD ||
++    if (timeline && (!h3 || method != EULER_SAMPLE_METHOD ||
+                      !denoise_mask.empty() || (cache_params && cache_params->mode != SD_CACHE_DISABLED))) {
+         LOG_ERROR("H3 windows require Euler without a denoising mask or step caches");
+         return {};
+     }
+     auto x0_opt = timeline ? wild_h3::sample(*timeline, denoise, std::move(x_t), sigmas, audio_length,
+-                                              MiniMaxH3::VISUAL_COND_TIMESTEP)
++                                              MiniMaxH3::VISUAL_COND_TIMESTEP, h3->audio_shift / h3->shift)
+                            : sample_k_diffusion(method, denoise, x_t, sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser, wan_resume);
+     if (x0_opt.empty()) {
+         LOG_ERROR("Diffusion model sampling failed");
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -573,23 +573,21 @@
+     // still consume the entire sequence, including text and reference modalities.
+     static size_t final_output_suffix(const std::vector<TokenModulationSpan>& segments, bool audiovisual,
+                                       TokenModulationSpan& video, TokenModulationSpan& audio) {
+-        // A motion window can split the target video into history and
+-        // generated spans. Both remain in the contiguous output tensor.
++        // Each head still reads a contiguous tensor even when history
++        // and new tokens have different modulation rows in both modalities.
+         size_t first = segments.size();
+-        int64_t cursor = video.end;
+-        if (cursor <= video.start) return 0;
+-        while (cursor > video.start) {
+-            if (!first || segments[first - 1].end != cursor || segments[first - 1].start >= cursor)
+-                return 0;
+-            cursor = segments[--first].start;
+-        }
+-        if (cursor != video.start) return 0;
+-        if (audiovisual) {
+-            if (first == 0 || audio.end != video.start ||
+-                segments[first - 1].start != audio.start || segments[first - 1].end != audio.end)
+-                return 0;
+-            --first;
+-        }
++        auto consume = [&](const TokenModulationSpan& target) {
++            int64_t cursor = target.end;
++            if (cursor <= target.start) return false;
++            while (cursor > target.start) {
++                if (!first || segments[first - 1].end != cursor || segments[first - 1].start >= cursor)
++                    return false;
++                cursor = segments[--first].start;
++            }
++            return cursor == target.start;
++        };
++        if (!consume(video) || (audiovisual && (audio.end != video.start || !consume(audio))))
++            return 0;
+         const auto offset = segments[first].start;
+         video.start -= offset;
+         video.end -= offset;
+@@ -1271,7 +1269,8 @@
+                                              float video_r,
+                                              float audio_r,
+                                              bool emit_positions = true,
+-                                             int video_prefix = 0) {
++                                             int video_prefix = 0,
++                                             int audio_prefix = 0) {
+         PackedSequenceLayout layout;
+         float sqrt_area    = std::sqrt(static_cast<float>(latent_h * latent_w));
+         auto h_axis        = spatial_axis(latent_h, sqrt_area);
+@@ -1438,9 +1437,18 @@
+             layout.sequence_segments.push_back({audio_start,
+                                                 row + audio_t * 2,
+                                                 SequenceKind::TARGET_AUDIO});
+-            layout.segments.push_back({audio_start,
+-                                       row + audio_t * 2,
+-                                       audio_time_row * 3 + 2});
++            // Stereo is planar: L[0..T), R[0..T). Reuse the existing
++            // positions and clean reference time on each channel's history.
++            GGML_ASSERT(audio_prefix >= 0 && audio_prefix < audio_t);
++            if (audio_prefix) {
++                for (int channel = 0; channel < 2; ++channel) {
++                    const int64_t start = audio_start + channel * audio_t;
++                    layout.segments.push_back({start, start + audio_prefix, audio_condition_time_row * 3 + 2});
++                    layout.segments.push_back({start + audio_prefix, start + audio_t, audio_time_row * 3 + 2});
++                }
++            } else {
++                layout.segments.push_back({audio_start, row + audio_t * 2, audio_time_row * 3 + 2});
++            }
+             row += audio_t * 2;
+         }
+ 
+@@ -1603,7 +1611,8 @@
+                                  float video_shift,
+                                  float audio_shift,
+                                  float video_sigma_next,
+-                                 int video_prefix) {
++                                 int video_prefix,
++                                 int audio_prefix) {
+             GGML_ASSERT(packed.dim() == 4 || packed.dim() == 5);
+             GGML_ASSERT(audio_length > 0 || config.audio_latent_channels == 0);
+             GGML_ASSERT(!context_tensor.empty());
+@@ -1675,7 +1684,7 @@
+                                           t_v,
+                                           t_a,
+                                           r_v,
+-                                          r_a, !reuse_positions, video_prefix);
++                                          r_a, !reuse_positions, video_prefix, audio_prefix);
+ 
+             if (!reuse_positions) {
+                 const auto count = static_cast<int64_t>(layout.positions.size() / 3);
+@@ -1794,7 +1803,8 @@
+                                    extra->video_sigma_shift,
+                                    extra->audio_sigma_shift,
+                                    extra->video_sigma_next,
+-                                   extra->video_prefix);
++                                   extra->video_prefix,
++                                   extra->audio_prefix);
+             };
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph,
+                                                                        n_threads,

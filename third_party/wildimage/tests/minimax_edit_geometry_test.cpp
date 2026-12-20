@@ -49,6 +49,37 @@ static void test_video_geometry() {
         GGML_ASSERT(final_output_suffix(split.segments,true,video,audio) == split.segments.size()-3);
         GGML_ASSERT(audio.start == 0 && audio.end == video.start && video.end-video.start == 17*24*32);
     }
+    // Audio history is inside the same stereo grid, also when RoPE is cached.
+    for (const int history : {1, 37, 50}) {
+        for (const bool emit : {true, false}) {
+            auto split = build_layout(192,17,48,64,51,videos,audios,keyframes,blocks,tags,
+                                      0,0,0.2f,0.1f,emit,7,history);
+            GGML_ASSERT(emit ? full.positions == split.positions : split.positions.empty());
+            GGML_ASSERT(split.sequence_segments.size() == full.sequence_segments.size());
+            GGML_ASSERT(split.segments.size() == full.segments.size()+4);
+            const auto first = split.segments.size()-6;
+            for (int c=0; c<2; ++c) {
+                const auto& past = split.segments[first+c*2];
+                const auto& next = split.segments[first+c*2+1];
+                const auto start = full.audio_segment.start + 51*c;
+                GGML_ASSERT(past.start == start && past.end == start+history &&
+                            next.start == past.end && next.end == start+51);
+                GGML_ASSERT(past.modulation_row%3 == 2 && split.timesteps[past.modulation_row/3] == 1.f &&
+                            split.endpoints[past.modulation_row/3] == 1.f);
+                GGML_ASSERT(next.modulation_row == full.segments[full.segments.size()-2].modulation_row);
+            }
+            auto video = split.video_segment, audio = split.audio_segment;
+            GGML_ASSERT(final_output_suffix(split.segments,true,video,audio) == first);
+            GGML_ASSERT(audio.start == 0 && audio.end == 102 && video.start == 102 &&
+                        video.end-video.start == 17*24*32);
+            // A gap must disable trimming without partially rebasing either head.
+            ++split.segments[first+1].start;
+            video = split.video_segment;
+            audio = split.audio_segment;
+            GGML_ASSERT(final_output_suffix(split.segments,true,video,audio) == 0);
+            GGML_ASSERT(audio.start == full.audio_segment.start && video.start == full.video_segment.start);
+        }
+    }
     GGML_ASSERT(key(191) != original && key(192, 48, 64) != original &&
                 key(192, 64, 48, 18) != original && key(192, 64, 48, 17, 52) != original);
     keyframes[0] = 1;

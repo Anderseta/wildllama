@@ -29,12 +29,12 @@ duration longer than a window, up to 300 seconds, subject to memory limits.
 - `context` evaluates all windows from the same host state at each Euler step.
   It normalizes the overlapping updates at each time coordinate, including
   where three or more windows meet. Audio has its own time grid.
-- `motion` finishes each window in turn. The next window sees the committed
-  video tail from its first step, at H3's visual conditioning time. Its
-  transformer uses the matching time modulation on those positions. This
-  reuses the existing temporal grid without additional attention tokens or
-  RGB conversions. Audio retains its own noise schedule. Only newly generated
-  ranges are written back. Earlier windows cannot adapt to later ones.
+- `motion` finishes each window in turn. From its first step the next window
+  sees the committed video at H3's visual conditioning time and clean stereo
+  audio at the audio reference time. Each channel uses the actual overlap
+  on its 40 Hz latent grid. New audio follows its usual noise schedule.
+  Both modalities keep their original positions without extra attention
+  tokens or decoding. Only newly generated ranges are written back.
 - For image input, the first window normally receives a keyframe.
   `keep_reference` uses the image as a shared reference in every window,
   relaxing the opening frame. Voice samples also use shared references.
