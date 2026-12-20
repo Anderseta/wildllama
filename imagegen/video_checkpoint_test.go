@@ -12,7 +12,103 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestLongVideoWriterCoalescesAndPreservesLastGoodFile(t *testing.T) {
+	const size = 4096
+	m := newWanReference(16 + 2*size)
+	if m.view == nil {
+		t.Fatal("mapping unavailable")
+	}
+	defer m.release()
+	publish := func(n int) {
+		t.Helper()
+		if err := m.view(int(m.size), func(data []byte) error {
+			copy(data[16+n%2*size:], bytes.Repeat([]byte{byte(n)}, size))
+			binary.LittleEndian.PutUint32(data, uint32(n))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "test.wanstep")
+	started, release := make(chan struct{}), make(chan struct{})
+	wake, join := m.startVideoWriter(123, 4, func(cp *VideoCheckpoint) {
+		if cp.Step() == 1 {
+			if err := cp.Save(path); err != nil {
+				t.Error(err)
+			}
+			close(started)
+			<-release
+			if err := cp.Save(path); err == nil {
+				t.Error("accepted stale publication")
+			}
+			if n, err := SavedVideoStep(path, size, 4); n != 1 || err != nil {
+				t.Errorf("lost previous commit: %d, %v", n, err)
+			}
+			return
+		}
+		if err := cp.Save(path); err != nil {
+			t.Error(err)
+		}
+	})
+	log := &progressLog{video: true, expectedSteps: 8, checkpointReady: wake}
+	publish(1)
+	log.Write([]byte("[I] wildvideo saved step 1/4 in RAM\n"))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		join()
+		t.Fatal("native notification did not save the first window")
+	}
+	// While the first save is stalled, queue only a single wakeup. The last
+	// publication has no log line, as can happen during a hard child exit.
+	publish(2)
+	log.Write([]byte("wildvideo saved step 2/4 in RAM\n"))
+	publish(3)
+	log.Write([]byte("wildvideo saved step 3/4 in RAM\n"))
+	publish(4)
+	close(release)
+	join()
+	cp, err := LoadVideoCheckpoint(path, size, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cp.Close()
+	if cp.Step() != 4 || cp.seed != 123 {
+		t.Fatal("wrong restored checkpoint")
+	}
+}
+
+func BenchmarkLongVideoDiskCheckpoint(b *testing.B) {
+	v := VideoOptions{Long: &LongVideoOptions{Enabled: true, Seconds: 15, Resume: true}}
+	size := v.LongLatentBytes(960, 960)
+	m := newWanReference(16 + 2*size)
+	if m.view == nil {
+		b.Fatal("mapping unavailable")
+	}
+	defer m.release()
+	if err := m.view(int(m.size), func(data []byte) error {
+		for i := 16; i < len(data); i++ {
+			data[i] = byte(i)
+		}
+		binary.LittleEndian.PutUint32(data, 1)
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	cp := &VideoCheckpoint{memory: m, step: 1, size: m.size, seed: 123}
+	path := filepath.Join(b.TempDir(), "bench.wanstep")
+	b.SetBytes(size)
+	b.ResetTimer()
+	for range b.N {
+		if err := cp.Save(path); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 
 func TestWanReferenceViewBounds(t *testing.T) {
 	for _, size := range []int64{-1, 0} {

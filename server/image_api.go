@@ -145,6 +145,8 @@ type imageJob struct {
 	CanProject          bool `json:"can_project,omitempty"`
 	pauseRequested      bool
 	ResumeStep          int     `json:"resume_step,omitempty"`
+	CheckpointStep      int     `json:"checkpoint_step,omitempty"`
+	CheckpointError     string  `json:"checkpoint_error,omitempty"`
 	VideoWorkDir        string  `json:"video_work_dir,omitempty"`
 	PriorVideoSeconds   float64 `json:"prior_video_seconds,omitempty"`
 	checkpoint          *imagegen.VideoCheckpoint

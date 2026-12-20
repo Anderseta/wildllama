@@ -136,7 +136,7 @@ func (j *imageJob) saveResumeVoice() error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".video-voice-*")
+	f, err := os.OpenFile(path+".voice.partial", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -158,6 +158,11 @@ func (j *imageJob) discoverSavedStep() {
 	if path == "" {
 		return
 	}
+	if j.Status == "interrupted" || j.Status == "paused" || j.Status == "failed" || j.Status == "cancelled" {
+		if err := removeCheckpointPartials(path); err != nil {
+			j.PersistenceError = err.Error()
+		}
+	}
 	if j.HistoryCleared || j.VideoFile != nil || j.Status == "completed" {
 		// Finish an explicit discard or publication interrupted just after the
 		// history was committed. This job ID uniquely owns its file.
@@ -171,6 +176,21 @@ func (j *imageJob) discoverSavedStep() {
 		j.PersistenceError = err.Error()
 	}
 	j.diskStep = n
+	if n > 0 && j.Status == "interrupted" && j.Video.LongResume() {
+		// The job was running at the time of the power loss. Its immutable
+		// request and committed unit are available, but never start it silently.
+		j.Status, j.Phase, j.Error = "paused", "paused", ""
+	}
+}
+
+func removeCheckpointPartials(path string) error {
+	var failures error
+	for _, file := range []string{path + ".partial", path + ".voice.partial"} {
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			failures = errors.Join(failures, err)
+		}
+	}
+	return failures
 }
 
 func (j *imageJob) dropVideoCheckpoint() error {
@@ -178,8 +198,10 @@ func (j *imageJob) dropVideoCheckpoint() error {
 	j.checkpoint = nil
 	j.voiceReference, j.VoiceDigest = nil, ""
 	j.diskStep = 0
+	j.CheckpointError = ""
 	var failures error
 	if path := j.videoCheckpointPath(); path != "" {
+		failures = removeCheckpointPartials(path)
 		for _, file := range []string{path + ".voice", path} {
 			if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 				failures = errors.Join(failures, err)
@@ -226,8 +248,54 @@ func (v *imageService) prepareVideoCheckpoint(job *imageJob) (*imagegen.VideoChe
 	return loaded, nil
 }
 
-// Called exclusively on shutdown, after all workers have joined. A checkpoint
-// from a previous normal close remains usable throughout a subsequent attempt.
+// One writer per running long video. No filesystem operations hold v.mu.
+// The engine joins this writer before completing, retrying or dropping the
+// mapping. Only successful replacements advance the public disk counter.
+func (v *imageService) longVideoSaver(job *imageJob) func(*imagegen.VideoCheckpoint) {
+	v.mu.Lock()
+	original := *job
+	v.mu.Unlock()
+	path := original.videoCheckpointPath()
+	ctx := context.WithoutCancel(original.ctx)
+	voiceReady := original.VoiceDigest == ""
+	last := original.diskStep
+	return func(cp *imagegen.VideoCheckpoint) {
+		if cp.Step() <= last {
+			return
+		}
+		var err error
+		if path == "" {
+			err = errors.New("local de retomada indisponível")
+		} else if err = imageWriteAllowed(filepath.Dir(path)); err == nil {
+			bytes := original.latentSize() + 32
+			if !voiceReady {
+				bytes += int64(len(original.voiceReference))
+			}
+			err = imagegen.CheckDiskSpace(ctx, path, bytes)
+		}
+		if err == nil && !voiceReady {
+			if original.voiceReference == nil {
+				err = errors.New("amostra de voz original indisponível")
+			} else {
+				err = original.saveResumeVoice()
+				voiceReady = err == nil
+			}
+		}
+		if err == nil {
+			err = cp.Save(path)
+		}
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if err != nil {
+			job.CheckpointError = "Não foi possível atualizar a retomada no disco. A geração continua. " + err.Error()
+			return
+		}
+		last, job.diskStep, job.CheckpointError = cp.Step(), cp.Step(), ""
+	}
+}
+
+// Called on shutdown after all workers join. Also covers short clips, pauses
+// before the first commit and any last long-video unit that failed to flush.
 func (v *imageService) saveVideoCheckpoints() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -247,6 +315,7 @@ func (v *imageService) saveVideoCheckpoints() error {
 				continue
 			}
 			job.diskStep = n
+			job.CheckpointError = ""
 		}
 		job.checkpoint.Close()
 		job.checkpoint = nil
@@ -328,6 +397,7 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 		next.Request = imageJobRequest{RequestID: job.RequestID, Prompt: job.Generation.UserPrompt, NegativePrompt: job.Generation.UserNegativePrompt, InputAssetID: job.ParentAssetID}
 		next.Status, next.Phase = "queued", "queued"
 		next.Error, next.PersistenceError, next.VideoMemoryIssue = "", "", ""
+		next.CheckpointError = ""
 		next.RestoreErrors = nil
 		if job.Timings != nil {
 			next.PriorVideoSeconds += job.Timings.RunSeconds

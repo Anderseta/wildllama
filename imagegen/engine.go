@@ -1190,6 +1190,14 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	log.lines = log.lines[:0]
 	log.emit(Progress{Phase: "starting", Message: message, VideoAttempt: log.wan.attempt}, true)
 	log.mu.Unlock()
+	if r.Video.LongResume() && r.SaveVideoCheckpoint != nil && checkpoint.view != nil {
+		wake, join := checkpoint.startVideoWriter(seed, r.Video.CheckpointUnits(p.Steps), r.SaveVideoCheckpoint)
+		log.checkpointReady = wake
+		defer func() {
+			log.checkpointReady = nil
+			join()
+		}()
+	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start image runner: %w", err)
 	}
@@ -1487,6 +1495,8 @@ var stepPattern = regexp.MustCompile(`(?:^|[^0-9])([0-9]{1,9})/([0-9]{1,9})(?:[^
 var byteRatePattern = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:[kmgt]i?)?b/s\b`)
 
 type progressLog struct {
+	checkpointReady chan<- struct{}
+
 	series         *imageSeriesRun
 	wan            wanProgress
 	mu             sync.Mutex
@@ -1563,7 +1573,14 @@ func (p *progressLog) line(line string) {
 		if line[0] == '|' && strings.HasSuffix(line, "B/s") {
 			return
 		}
-		if update, ok := p.wan.observe(strings.ToLower(line), p.expectedSteps); ok {
+		lower := strings.ToLower(line)
+		if p.checkpointReady != nil && strings.Contains(lower, "wildvideo saved step ") {
+			select {
+			case p.checkpointReady <- struct{}{}:
+			default:
+			}
+		}
+		if update, ok := p.wan.observe(lower, p.expectedSteps); ok {
 			p.emit(update, false)
 		}
 		return

@@ -367,6 +367,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		response["voice_reference_supported"] = true
 		runtime := v.runtime()
 		response["long_video_supported"] = runtime.MiniMaxVideoWindows
+		response["long_video_autosave"] = runtime.MiniMaxVideoWindows
 		response["window_prompts_supported"] = runtime.MiniMaxWindowPrompts
 		response["attention_backends"] = []string{imagegen.MiniMaxAttentionFlash, imagegen.MiniMaxAttentionSage}
 		response["components"] = files

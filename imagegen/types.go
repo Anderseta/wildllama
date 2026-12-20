@@ -126,6 +126,9 @@ type Request struct {
 	CPUOnly bool `json:"-"`
 	// GPUResidentFailedAtMiB is a confirmed failure for the same batch inputs.
 	GPUResidentFailedAtMiB int `json:"-"`
+	// Only for long videos. Called serially off the runner's output path.
+	// The callback may Save the borrowed state, never retain or close it.
+	SaveVideoCheckpoint func(*VideoCheckpoint) `json:"-"`
 }
 
 type Progress struct {

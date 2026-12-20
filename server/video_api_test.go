@@ -396,6 +396,7 @@ func TestMiniMaxVideoNormalProjectionAndPromptEdits(t *testing.T) {
 				job := svc.jobs[len(svc.jobs)-1]
 				require.Equal(t, prompt, runner.request.Prompt)
 				require.False(t, runner.request.Video.LongEnabled())
+				require.Nil(t, runner.request.SaveVideoCheckpoint)
 				require.Equal(t, normal, runner.request.VideoProjection != nil)
 				q := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true&projection="+job.ID, nil, "")
 				require.Equal(t, normal, bytes.Contains(q.Body.Bytes(), []byte(`"can_project":true`)))
@@ -412,7 +413,7 @@ func TestMiniMaxVideoNormalProjectionAndPromptEdits(t *testing.T) {
 }
 
 func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
-	for _, name := range []string{"pause-then-close", "close-running", "before-first-window"} {
+	for _, name := range []string{"pause-then-close", "close-running", "before-first-window", "power-loss"} {
 		t.Run(name, func(t *testing.T) {
 			pause, committed := name == "pause-then-close", name != "before-first-window"
 			server, svc, router, _, runner := newImageTestService(t)
@@ -445,6 +446,7 @@ func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 			require.True(t, bytes.Equal(wav, runner.request.VoiceReference))
 			seed := runner.request.Seed
 			require.NotNil(t, runner.request.VideoCheckpoint)
+			require.NotNil(t, runner.request.SaveVideoCheckpoint)
 			target := job.videoCheckpointPath()
 			require.NotEmpty(t, target)
 			base := "/api/videos/jobs/" + job.ID
@@ -472,6 +474,26 @@ func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 				require.NoError(t, err)
 				*runner.request.VideoCheckpoint = *cp
 			}
+			var restarted *imageService
+			if name == "power-loss" {
+				// Load only what was durable while the first server was still
+				// running. No pause, graceful shutdown or access to its RAM.
+				runner.request.SaveVideoCheckpoint(runner.request.VideoCheckpoint)
+				require.FileExists(t, target)
+				require.FileExists(t, target+".voice")
+				watch := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true", nil, "")
+				require.Contains(t, watch.Body.String(), `"checkpoint_step":1`)
+				require.NotContains(t, watch.Body.String(), `"resume_step"`)
+				// The machine stopped mid-replacement. Ignore an incomplete
+				// file and restore the previous confirmed checkpoint.
+				require.NoError(t, os.WriteFile(target+".partial", []byte("incomplete"), 0600))
+				restarted = (&Server{}).imageService()
+				require.NoFileExists(t, target+".partial")
+				require.Len(t, restarted.jobs, 1)
+				require.Equal(t, 1, restarted.jobs[0].resumableStep())
+				require.Empty(t, restarted.jobs[0].Error)
+				require.Empty(t, restarted.queue)
+			}
 			if pause {
 				for range 2 {
 					res = imageTestHTTP(router, "POST", base+"/pause", nil, "")
@@ -492,7 +514,9 @@ func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 			history, err := os.ReadFile(filepath.Join(svc.root, "jobs.json"))
 			require.NoError(t, err)
 			require.NotContains(t, string(history), "UklGR")
-			restarted := (&Server{}).imageService()
+			if restarted == nil {
+				restarted = (&Server{}).imageService()
+			}
 			defer restarted.shutdownCancel()
 			restarted.workerStarted = true
 			require.Len(t, restarted.jobs, 1)
@@ -702,6 +726,7 @@ func TestMiniMaxLongVideoRequestAndProfile(t *testing.T) {
 	saved := imageTestHTTP(router, "PUT", "/api/videos/config"+path, body, "application/json")
 	require.Equal(t, 200, saved.Code, saved.Body.String())
 	require.Contains(t, saved.Body.String(), "\x22long_video_supported\x22:true")
+	require.Contains(t, saved.Body.String(), `"long_video_autosave":true`)
 	start := func(story string) *httptest.ResponseRecorder {
 		data, err := json.Marshal(map[string]any{"request_id": "h3-timeline", "story": story, "prompt": "sunrise"})
 		require.NoError(t, err)

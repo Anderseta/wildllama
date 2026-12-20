@@ -24,6 +24,9 @@ func cloneImageJobLocked(job *imageJob) *imageJob {
 		copy.Phase = "pausing"
 	}
 	copy.ResumeStep = job.resumableStep()
+	if job.Video.LongResume() {
+		copy.CheckpointStep = job.diskStep
+	}
 	copy.Results = append([]imageAsset(nil), job.Results...)
 	copy.DeletedAssetIDs = append([]string(nil), job.DeletedAssetIDs...)
 	copy.RestoreErrors = append([]string(nil), job.RestoreErrors...)

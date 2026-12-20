@@ -8,10 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
+	"unsafe"
 )
 
-// VideoCheckpoint belongs to one immutable video job. Only its worker may use
-// it while running. Save and Close are called after the child has exited.
+// The job owns the mapping. Its asynchronous writer borrows a read-only
+// view of the published slot and joins before the mapping is reused or closed.
 type VideoCheckpoint struct {
 	memory wanReference
 	step   int
@@ -36,13 +38,17 @@ func WanLatentBytes(width, height, frames int) int64 {
 	return int64(width/8) * int64(height/8) * int64(1+(frames-1)/4) * 16 * 4
 }
 
-// Read only the publication word after a child exits. Its last log line can be
-// lost if it is terminated immediately after publishing a complete latent.
+// Paired with the native InterlockedExchange / release store. The mapping
+// starts at a page boundary. The producer always writes the other slot first.
+func publication(data []byte) uint32 {
+	return atomic.LoadUint32((*uint32)(unsafe.Pointer(&data[0])))
+}
+
 func (m wanReference) publishedStep(limit int) int {
 	var n int
 	if m.view != nil {
 		_ = m.view(4, func(data []byte) error {
-			step := binary.LittleEndian.Uint32(data)
+			step := publication(data)
 			if step > 0 && uint64(step) <= uint64(limit) {
 				n = int(step)
 			}
@@ -50,6 +56,27 @@ func (m wanReference) publishedStep(limit int) int {
 		})
 	}
 	return n
+}
+
+// Notices are hints, never the source of truth. If storage is slow, keep
+// just one pending wakeup and read the latest committed slot when ready.
+func (m wanReference) startVideoWriter(seed int64, limit int, save func(*VideoCheckpoint)) (chan<- struct{}, func()) {
+	wake := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			_, running := <-wake
+			if n := m.publishedStep(limit); n > 0 {
+				save(&VideoCheckpoint{memory: m, step: n, size: m.size, seed: seed})
+			}
+			// Recheck after child exit even if it died before logging its commit.
+			if !running {
+				return
+			}
+		}
+	}()
+	return wake, func() { close(wake); <-done }
 }
 
 const checkpointMagic = "WANSTEP1"
@@ -67,14 +94,16 @@ func (c *VideoCheckpoint) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".wan-step-*")
+	// One writer per job. A power failure may leave this file behind. Its
+	// exact name lets recovery remove only this job's unpublished payload.
+	f, err := os.OpenFile(path+".partial", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
 	err = c.memory.view(int(c.size), func(data []byte) error {
 		order := binary.LittleEndian
-		n := int(order.Uint32(data))
+		n := int(publication(data))
 		if n != c.step {
 			return errors.New("passo de vídeo inconsistente")
 		}
@@ -87,8 +116,16 @@ func (c *VideoCheckpoint) Save(path string) error {
 		if err := binary.Write(f, order, h); err != nil {
 			return err
 		}
-		_, err := f.Write(payload)
-		return err
+		if _, err := f.Write(payload); err != nil {
+			return err
+		}
+		// No third latent buffer and no blocking the GPU. If a newer unit
+		// was published during the read, this slot may already be recycled.
+		// Never replace the previous durable file with a mixed payload.
+		if publication(data) != uint32(n) {
+			return errors.New("o gerador publicou um estado mais recente durante a gravação")
+		}
+		return nil
 	})
 	if err == nil {
 		err = f.Sync()

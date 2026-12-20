@@ -675,6 +675,9 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			if err != nil {
 				return err
 			}
+			if job.Video.LongResume() {
+				input.SaveVideoCheckpoint = v.longVideoSaver(job)
+			}
 		}
 	}
 	v.mu.Lock()
