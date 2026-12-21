@@ -108,9 +108,15 @@ func (launch llamaServerLaunchConfig) validateMuseOptions(moeArgs []string) erro
 }
 
 func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) {
-	setDefault := func(name, value string) {
-		if env[name] == "" && gpuNativeEnvironment(launch.opts, name) == "" {
-			env[name] = value
+	value := func(name string) string {
+		if env[name] != "" {
+			return env[name]
+		}
+		return gpuNativeEnvironment(launch.opts, name)
+	}
+	setDefault := func(name, fallback string) {
+		if value(name) == "" {
+			env[name] = fallback
 		}
 	}
 	// appendBatchArgs already resolved these profile values. Duplicating
@@ -138,16 +144,22 @@ func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) 
 	// sliding cache in F16: the native DFlash context cannot use target FP8.
 	setDefault("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
 	setDefault("LLAMA_ARG_SPEC_DRAFT_N_UBATCH", "256")
+	// Only this GPU runner should give up idle host cycles during CUDA
+	// work. Do not change global thread policy or CPU-only inference.
+	if launch.numParallel <= 1 {
+		setDefault("OMP_WAIT_POLICY", "PASSIVE")
+		setDefault("WILDLLAMA_MUSE_BLOCKING", "1")
+		if launch.opts.DraftNumPredict == 15 {
+			setDefault("WILDLLAMA_MUSE_TREE", "1")
+		}
+	}
 	if launch.opts.NumGPU >= 0 || launch.museDraftBytes == 0 {
 		return
 	}
 	// Native fit probes an isolated assistant without ctx_other and omits
 	// its entire footprint. Reserve the GGUF plus its SWA, layer features
 	// and compute graph before fitting the target, retaining user headroom.
-	raw := env[llamaArgFitTargetEnv]
-	if raw == "" {
-		raw = gpuNativeEnvironment(launch.opts, llamaArgFitTargetEnv)
-	}
+	raw := value(llamaArgFitTargetEnv)
 	if raw == "" {
 		raw = "1024" // companion engine default in MiB
 	}
@@ -157,6 +169,16 @@ func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) 
 	}
 	reserve := vramRoundUp(launch.museDraftBytes, 1<<20) >> 20
 	reserve = vramAdd(reserve, 384, uint64(max(1, launch.numParallel))*64)
+	if launch.numParallel <= 1 && launch.opts.DraftNumPredict == 15 {
+		// Keep exact F32 logits on CUDA for ties and raw output readers.
+		// 16 rows of up to 256K tokens, accounted before layer placement.
+		if value("WILDLLAMA_MUSE_TOPK") == "1" {
+			setDefault("WILDLLAMA_MUSE_PACK", "1")
+			if value("WILDLLAMA_MUSE_PACK") == "1" {
+				reserve = vramAdd(reserve, 16)
+			}
+		}
+	}
 	env[llamaArgFitTargetEnv] = strconv.FormatUint(vramAdd(headroom, reserve), 10)
 	env["WILDLLAMA_MUSE_DRAFT_RESERVED"] = "1"
 	setDefault("LLAMA_ARG_N_GPU_LAYERS_DRAFT", "all")

@@ -170,3 +170,54 @@ func TestMuseGlimmerNativeControls(t *testing.T) {
 		t.Fatal("CPU path changed", env)
 	}
 }
+
+func TestMuseDFlashFastPath(t *testing.T) {
+	keys := []string{"OMP_WAIT_POLICY", "WILDLLAMA_MUSE_BLOCKING", "WILDLLAMA_MUSE_TREE", "WILDLLAMA_MUSE_PACK"}
+	for _, key := range append(keys, "WILDLLAMA_MUSE_TOPK") {
+		t.Setenv(key, "")
+	}
+	launch := llamaServerLaunchConfig{
+		opts: api.DefaultOptions(), draftType: draftTypeDFlash2, museDraftBytes: 1573620736,
+		gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}}, numParallel: 1,
+		config: LlamaServerConfig{DraftModelPath: "assistant"},
+	}
+	launch.opts.DraftNumPredict = 15
+	resolve := func() map[string]string {
+		env := map[string]string{"LLAMA_ARG_FIT_TARGET": "192"}
+		launch.setMuseEnvironment(env)
+		return env
+	}
+	env := resolve()
+	if env["OMP_WAIT_POLICY"] != "PASSIVE" || env["WILDLLAMA_MUSE_BLOCKING"] != "1" ||
+		env["WILDLLAMA_MUSE_TREE"] != "1" || env["WILDLLAMA_MUSE_PACK"] != "1" ||
+		env["LLAMA_ARG_FIT_TARGET"] != "2157" {
+		t.Fatal("missing accelerator or VRAM reservation", env)
+	}
+	launch.opts.RunnerEnv = map[string]string{"OMP_WAIT_POLICY": "ACTIVE", "WILDLLAMA_MUSE_TREE": "0",
+		"WILDLLAMA_MUSE_PACK": "0", "WILDLLAMA_MUSE_BLOCKING": "0"}
+	env = resolve()
+	for _, key := range keys {
+		if env[key] != "" {
+			t.Fatal("overrode explicit environment", env)
+		}
+	}
+	if env["LLAMA_ARG_FIT_TARGET"] != "2141" {
+		t.Fatal("unexpected logits reservation", env)
+	}
+	launch.opts.RunnerEnv = nil
+	launch.numParallel = 2
+	env = resolve()
+	for _, key := range keys {
+		if env[key] != "" {
+			t.Fatal("single-slot path enabled for parallel requests", env)
+		}
+	}
+	launch.numParallel = 1
+	launch.opts.NumGPU = 0
+	env = resolve()
+	for _, key := range keys {
+		if env[key] != "" {
+			t.Fatal("GPU path enabled for CPU", env)
+		}
+	}
+}

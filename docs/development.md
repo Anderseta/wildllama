@@ -220,7 +220,33 @@ Use `WILDLLAMA_MUSE_LOOKUP=0` to disable this path or
 For dense IQ3_S tiles of 9–16 tokens on SM 12.0, the Muse process also
 stages a 2 KiB codebook per thread block and unpacks high bits and scales
 from register words. Set `WILDLLAMA_MUSE_GRID=0` to use the ordinary
-kernel. These are process settings.
+kernel. The SM 12.0 prompt kernel also shares the IQ3_S codebook across
+the block on wider tiles. It keeps the original weights and arithmetic.
+
+For sampled Muse text, one CUDA slot with 15 DFlash-2 proposals can
+verify a tree in the same 16 rows as a linear draft. Each token sees
+only the prompt and its own ancestors. The verifier uses the actual
+proposal probabilities and the target sampler, then retains just the
+accepted path in both caches. Branch priorities affect the amount of
+work reused, never the target distribution. The extra random draws
+can change the output for a fixed seed. Greedy decoding, grammars,
+incompatible sampling modes and unsupported cache layouts keep the
+linear path. Set `WILDLLAMA_MUSE_TREE=0` to disable tree verification
+and its short prompt checkpoint optimizations. The tree code adapts
+[glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo/tree/c1aef6c98a207876c9cf0c3b61d26fbdb01f2e64)
+under the [MIT license](../llama/nemochonk/LICENSE.glimmer-turbo).
+
+When fitting layers automatically with this profile, reserve another
+16 MiB for the exact CUDA shortlist. It retains full FP32 scores on
+the GPU for ties and raw score requests. Ineligible batches use the
+ordinary transfer. Set `WILDLLAMA_MUSE_PACK=0` to disable it.
+The single-slot CUDA runner requests blocking host waits and passive
+OpenMP workers. Use `WILDLLAMA_MUSE_BLOCKING=0` and
+`OMP_WAIT_POLICY=ACTIVE` to override those settings for the runner.
+On a machine with an available CUDA GPU, pass `-TestCuda` to the
+companion build script to compare packed scores and their full backup
+with a CPU reference, including ties and non-finite scores.
+
 By default `LLAMA_ARG_CTX_CHECKPOINTS` retains
 up to eight sliding-window snapshots for prompt reuse.
 

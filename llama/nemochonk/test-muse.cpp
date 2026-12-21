@@ -1,11 +1,71 @@
-// Exercise the same header-only lookup used by the native DFlash-2 verifier.
+// Exercise the lookup and sampled branching used by the DFlash-2 verifier.
 #include "ngram-map.h"
+#include "speculative.h"
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 
+#include <cmath>
 #include <numeric>
 
+static bool check_drafts() {
+    constexpr int k = common_draft_tree::width;
+    constexpr int stride = k*(1 + k);
+    // The same selector output in two different GPU top-k orders,
+    // including the predecessor columns after the first position.
+    float a[k*stride] = {}, b[k*stride] = {};
+    for (int i = 0; i < k; ++i) {
+        for (int j = 0; j < k; ++j) {
+            a[i*stride + j] = b[i*stride + (k - 1 - j)] = float(i*k + j);
+            for (int p = 0; p < k; ++p) {
+                const int pp = i ? k - 1 - p : p;
+                a[i*stride + k + p*k + j] = b[i*stride + k + pp*k + (k - 1 - j)] =
+                    -float((i + j + 3*p) % k);
+            }
+        }
+    }
+    common_draft_tree first, second;
+    std::mt19937 ra(555), rb(555);
+    for (int depth = 1; depth < k; ++depth) {
+        if (!first.build(a, stride, depth, 17, 1.0f, ra) ||
+            !second.build(b, stride, depth, 17, 1.0f, rb) ||
+            first.nodes.size() != k || second.nodes.size() != k) {
+            return false;
+        }
+        for (int i = 0; i < k; ++i) {
+            const auto & x = first.nodes[i];
+            const auto & y = second.nodes[i];
+            if (x.id != y.id || x.parent != y.parent || x.drawn != y.drawn || x.depth != y.depth ||
+                x.depth > depth || (i && (x.parent < 0 || x.parent >= i ||
+                first.nodes[x.parent].depth + 1 != x.depth || first.find(x.parent, x.id) != i))) {
+                return false;
+            }
+            if (x.drawn < 0) {
+                if (!x.q.empty()) { return false; }
+                continue;
+            }
+            if (x.drawn <= i || x.drawn >= k || first.nodes[x.drawn].parent != i) {
+                return false;
+            }
+            float sum = 0.0f;
+            bool covered = false;
+            for (const auto & e : x.q) {
+                sum += e.p;
+                covered |= e.id == first.nodes[x.drawn].id && e.p > 0;
+            }
+            if (!covered || std::abs(sum - 1.0f) > 1e-5f) {
+                return false;
+            }
+        }
+    }
+    a[0] = a[1];
+    return !first.build(a, stride, 1, 17, 1.0f, ra) && first.empty() &&
+           !second.build(b, stride, 1, 17, 0.0f, rb) && second.empty();
+}
+
 int main() {
+    if (!check_drafts()) {
+        return 12;
+    }
     // Packed sign expansion is exact only for nonzero byte magnitudes.
     for (uint32_t grid : iq3s_grid) {
         for (uint32_t signs = 0; signs < 16; ++signs) {
