@@ -1,7 +1,9 @@
 package llm
 
 import (
+	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -111,6 +113,33 @@ func TestMuseGlimmerDraftAndWindowPlan(t *testing.T) {
 	opts.SpeculativeType = "none"
 	if p, err := cfg.PrepareDraft(target, opts); err != nil || p.model != nil || cfg.DraftModelPath != "" {
 		t.Fatal("disabled draft retained", err)
+	}
+}
+
+func TestMuseGlimmerIsolatesNativeDiscovery(t *testing.T) {
+	t.Setenv("GGML_BACKEND_PATH", "unrelated-backend")
+	t.Setenv("LLAMA_ARG_BATCH", "32")
+	t.Setenv("LLAMA_ARG_UBATCH", "16")
+	launch := llamaServerLaunchConfig{opts: api.Options{Runner: api.Runner{NumBatch: 512, NumUbatch: 256}}}
+	env := map[string]string{"GGML_BACKEND_PATH": "", "LLAMA_ARG_BATCH": "512", "LLAMA_ARG_UBATCH": "256"}
+	launch.setMuseEnvironment(env)
+	cmd := &exec.Cmd{}
+	SetupLlamaServerCommandEnv(cmd, "llama-server", nil, env)
+	for _, entry := range cmd.Env {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "GGML_BACKEND_PATH", "LLAMA_ARG_BATCH", "LLAMA_ARG_UBATCH":
+			t.Fatalf("unexpected override %q", entry)
+		}
+	}
+	if got := appendBatchArgs(nil, launch.opts, false, 1); !slices.Equal(got, []string{"-b", "512", "-ub", "256"}) {
+		t.Fatal(got)
+	}
+	launch.opts.NumBatch, launch.opts.NumUbatch = 0, 0
+	env = map[string]string{"LLAMA_ARG_BATCH": "128", "LLAMA_ARG_UBATCH": "64"}
+	launch.setMuseEnvironment(env)
+	if env["LLAMA_ARG_BATCH"] != "128" || env["LLAMA_ARG_UBATCH"] != "64" {
+		t.Fatal("lost profile fallback", env)
 	}
 }
 

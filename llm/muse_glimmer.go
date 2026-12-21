@@ -113,6 +113,16 @@ func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) 
 			env[name] = value
 		}
 	}
+	// appendBatchArgs already resolved these profile values. Duplicating
+	// them in the environment triggers ambiguous override warnings.
+	if !launch.embedding {
+		if launch.opts.NumBatch > 0 {
+			env["LLAMA_ARG_BATCH"] = ""
+		}
+		if launch.opts.NumBatch > 0 || launch.opts.NumUbatch > 0 {
+			env["LLAMA_ARG_UBATCH"] = ""
+		}
+	}
 	setDefault("LLAMA_ARG_IMAGE_MAX_TOKENS", "4096")
 	setDefault("WILDLLAMA_MUSE_TOPK", "1")
 	setDefault("WILDLLAMA_MUSE_GRID", "1")
