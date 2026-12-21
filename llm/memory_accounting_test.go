@@ -580,3 +580,60 @@ func TestMemoryAccountingEmbeddedMTPAndHostKV(t *testing.T) {
 		t.Fatal("replacement retained previous draft")
 	}
 }
+
+func TestNemoChonkPreloadedDraftMemory(t *testing.T) {
+	const mib = 1 << 20
+	const begin = "llama_context: constructing llama_context\n"
+	const target = "load_tensors: offloaded 41/41 layers to GPU\n" +
+		"load_tensors: CUDA0 model buffer size = 4379.00 MiB\n" +
+		"load_tensors: CUDA_Host model buffer size = 46512.00 MiB\n"
+	const preload = "MTP: preloading NemoChonk draft weights\n" +
+		"MTP: reusing verified output.weight (816.00 MiB on device)\n" +
+		"load_tensors: offloaded 42/42 layers to GPU\n" +
+		"load_tensors: CUDA0 model buffer size = 1717.00 MiB\n"
+	const success = "MTP: NemoChonk draft weights ready\n"
+	const idx = "operator (): creating indexer KV cache, size = 81920 cells\n"
+	const mainContext = begin + "llama_kv_cache: CUDA0 KV buffer size = 320.00 MiB\n" +
+		"llama_memory_recurrent: CUDA0 RS buffer size = 63.00 MiB\n" +
+		idx + "llama_kv_cache: CUDA0 KV buffer size = 80.00 MiB\n" +
+		"impl: CUDA0 MoE cache size = 3121.00 MiB for 45696.00 MiB of host experts\n" +
+		"sched_reserve: CUDA0 compute buffer size = 4030.00 MiB\n"
+	const auxiliary = "common_speculative_init_result: reusing draft model 'paired'\n" +
+		begin + "llama_kv_cache: CUDA0 KV buffer size = 40.00 MiB\n" +
+		idx + "llama_kv_cache: CUDA0 KV buffer size = 10.00 MiB\n" +
+		"sched_reserve: CUDA0 compute buffer size = 274.00 MiB\n" +
+		"h_nextn_dev_alloc: CUDA0 h_nextn buffer size = 72.00 MiB\n" +
+		"sched_reserve: CUDA0 compute buffer size = 274.00 MiB\n" +
+		"srv load_model: speculative decoding context initialized\n" +
+		"sched_reserve: CUDA0 compute buffer size = 4030.00 MiB\n"
+	runner, w := kvRuntimeFixture()
+	_, _ = io.WriteString(w, target+preload+success+mainContext+auxiliary)
+	const weights = (4379 + 1717 + 3121) * mib
+	const compute = (4030 + 274 + 72) * mib
+	const allocated = weights + compute + (450+63)*mib
+	got := runner.RuntimeMemory()
+	if got.TotalLayers != 41 || got.GPULayers != 41 || got.GPU.WeightsBytes != weights ||
+		got.GPU.ComputeBytes != compute || got.GPU.KVBytes != 450*mib || got.GPU.RecurrentBytes != 63*mib ||
+		got.AllocatedVRAMBytes != allocated || got.Host.WeightsBytes != 46512*mib {
+		t.Fatalf("lost target or draft buffers: %+v", got)
+	}
+	if total, gpu := runner.MemorySize(); gpu != allocated || total != gpu+46512*mib {
+		t.Fatalf("scheduler got %d/%d MiB", total/mib, gpu/mib)
+	}
+	_, _ = io.WriteString(w, mainContext)
+	got = runner.RuntimeMemory()
+	if got.GPU.KVBytes != 400*mib || got.GPU.WeightsBytes != (4379+3121)*mib || got.GPU.ComputeBytes != 4030*mib {
+		t.Fatalf("target replacement retained a stale draft: %+v", got)
+	}
+	runner.resetLoadAccounting()
+	_, _ = io.WriteString(w, target+preload+"common_init_result: failed to load NemoChonk MTP head\n"+mainContext)
+	got = runner.RuntimeMemory()
+	if got.GPU.WeightsBytes != (4379+3121)*mib || got.TotalLayers != 41 || w.draftLoading || w.draftPreloaded {
+		t.Fatalf("failed preload retained: %+v", got)
+	}
+	_, _ = io.WriteString(w, preload+success)
+	runner.resetLoadAccounting()
+	if w.draftPreloaded || w.draftLoading || runner.RuntimeMemory().AllocatedVRAMBytes != 0 {
+		t.Fatal("preloaded weights survived a runner restart")
+	}
+}

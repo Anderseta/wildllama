@@ -36,7 +36,7 @@ func (t *bufferTotals) add(key memoryBufferKey, value memoryBuffer, gpu bool) {
 		t.growing = t.growing || value.growing
 	case "RS":
 		b.RecurrentBytes = vramAdd(b.RecurrentBytes, value.bytes)
-	case "compute":
+	case "compute", "h_nextn":
 		b.ComputeBytes = vramAdd(b.ComputeBytes, value.bytes)
 	case "output":
 		b.OutputBytes = vramAdd(b.OutputBytes, value.bytes)

@@ -12,7 +12,7 @@ index 15c6fd6d93fe..81bb60725910 100644
          {"-C", "--cpu-mask"}, "M",
          "CPU affinity mask: arbitrarily long hex. Complements cpu-range (default: \"\")",
 diff --git a/common/common.cpp b/common/common.cpp
-index 7fd7cb119847..f015b7d3bffe 100644
+index 7fd7cb119847..669aaf0c8605 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1145,6 +1145,7 @@ struct common_init_result::impl {
@@ -31,7 +31,7 @@ index 7fd7cb119847..f015b7d3bffe 100644
      common_moe_cache_fit(params);
  
      auto mparams = common_model_params_to_llama(params);
-@@ -1754,6 +1756,34 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1754,6 +1756,36 @@ common_init_result::common_init_result(common_params & params, bool model_only)
          return;
      }
  
@@ -52,11 +52,13 @@ index 7fd7cb119847..f015b7d3bffe 100644
 +        size_t saved = 0;
 +        mp.progress_callback = nullptr;
 +        mp.progress_callback_user_data = nullptr;
++        LOG_INF("%s", "MTP: preloading NemoChonk draft weights\n");
 +        pimpl->preloaded.reset(llama_load_nemo_draft(draft.model.path.c_str(), mp, model, saved));
 +        if (!pimpl->preloaded) {
 +            COM_ERR("%s", "failed to load NemoChonk MTP head\n");
 +            return;
 +        }
++        LOG_INF("%s", "MTP: NemoChonk draft weights ready\n");
 +        if (auto_moe && saved && saved <= SIZE_MAX - cparams.moe_cache_size) {
 +            cparams.moe_cache_size += saved;
 +            LOG_INF("MTP: automatic MoE cache increased to %.2f MiB\n", (double) cparams.moe_cache_size/(1024*1024));
@@ -66,7 +68,7 @@ index 7fd7cb119847..f015b7d3bffe 100644
      const llama_vocab * vocab = llama_model_get_vocab(model);
  
      // these decision models return a score for each token via the embeddings output
-@@ -1865,6 +1895,10 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1865,6 +1897,10 @@ common_init_result::common_init_result(common_params & params, bool model_only)
      pimpl->threadpools.init(lctx, params);
  }
  

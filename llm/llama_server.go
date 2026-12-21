@@ -1695,6 +1695,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 		s.output.kvCacheGroup = ""
 		s.output.hasContextBuffers = false
 		s.output.draftLoading = false
+		s.output.draftPreloaded = false
 		s.output.draftWeightLimit = 0
 		s.output.boundedExpertCache = 0
 		s.output.managedMappings = false
@@ -3968,6 +3969,7 @@ type memoryParsingWriter struct {
 	kvCacheGroup       string
 	hasContextBuffers  bool
 	draftLoading       bool
+	draftPreloaded     bool // paired MTP weights precede the first target context
 	draftWeightLimit   uint64
 	boundedExpertCache uint64
 	managedMappings    bool
@@ -4000,7 +4002,7 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
 
 // bufferSizeRegex matches llama-server buffer size lines and captures the
 // component so repeated fit/probe values can be replaced by the final load.
-var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
+var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(model|KV|compute|output|RS|h_nextn)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
 var residentExpertCacheRegex = regexp.MustCompile(`impl:\s+(\S+)\s+MoE cache size =\s+([\d.]+) MiB for [\d.]+ MiB of host experts`)
 var residentHostWeightsRegex = regexp.MustCompile(`moe_ram: locked all ([\d.]+) MiB of managed host weights;`)
 var boundedExpertCacheRegex = regexp.MustCompile(`gpu-exclusive:\s+([\d.]+)\s+MiB bounded expert cache`)
@@ -4084,10 +4086,11 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 
 func (w *memoryParsingWriter) resetContextMemoryLocked() {
 	for key := range w.buffers {
-		// A replacement target invalidates both contexts. Constructing
-		// a draft only replaces the draft context, never the target.
-		contextBuffer := key.kind == "KV" || key.kind == "RS" || key.kind == "experts"
-		if (!w.draftLoading && key.draft) || (contextBuffer && key.draft == w.draftLoading) {
+		// A paired draft may already own weights when its target creates
+		// the first context. A later replacement must drop both contexts.
+		staleDraft := !w.draftLoading && key.draft && !(w.draftPreloaded && key.kind == "model")
+		contextBuffer := key.kind == "KV" || key.kind == "RS" || key.kind == "experts" || key.kind == "h_nextn"
+		if staleDraft || (contextBuffer && key.draft == w.draftLoading) {
 			delete(w.buffers, key)
 		}
 	}
@@ -4095,13 +4098,17 @@ func (w *memoryParsingWriter) resetContextMemoryLocked() {
 	w.lastKVBuffer = nil
 	if !w.draftLoading {
 		w.boundedExpertCache = 0
-		w.draftWeightLimit = 0
+		if !w.draftPreloaded {
+			w.draftWeightLimit = 0
+		}
+		w.draftPreloaded = false
 		w.kvCommitted = nil
 	}
 	w.buffersChanged = true
 }
 
 func (w *memoryParsingWriter) clearDraftMemoryLocked() {
+	w.draftPreloaded = false
 	for key := range w.buffers {
 		if key.draft {
 			delete(w.buffers, key)
@@ -4142,6 +4149,24 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	// The server logs both embedded and external drafts through the same
 	// pipe. Each has its own context, but only the target describes model
 	// placement and the device headroom before the first allocation.
+	// NemoChonk can load the auxiliary weights first, construct the target
+	// context and only then attach the draft context to those same weights.
+	if bytes.Contains(b, []byte("MTP: preloading NemoChonk draft weights")) {
+		w.clearDraftMemoryLocked()
+		w.draftLoading = true
+		return
+	}
+	if w.draftLoading && bytes.Contains(b, []byte("MTP: NemoChonk draft weights ready")) {
+		w.draftLoading, w.draftPreloaded = false, true
+		w.managedMappings = false
+		return
+	}
+	if bytes.Contains(b, []byte("common_speculative_init_result: reusing draft model ")) {
+		w.draftLoading = true
+		w.managedMappings = false
+		w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
+		return
+	}
 	if bytes.Contains(b, []byte("common_speculative_init_result: loading draft model ")) ||
 		bytes.Contains(b, []byte("common_speculative_init_result: creating MTP draft context ")) {
 		// A new external draft may use a different backend, or be replaced
@@ -4150,7 +4175,8 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		w.draftLoading = true
 		return
 	}
-	if w.draftLoading && bytes.Contains(b, []byte("common_speculative_init_result: failed to load draft model,")) {
+	if w.draftLoading && (bytes.Contains(b, []byte("common_speculative_init_result: failed to load draft model,")) ||
+		bytes.Contains(b, []byte("failed to load NemoChonk MTP head"))) {
 		// The native load returned no model. Drop its partial mappings.
 		w.clearDraftMemoryLocked()
 		w.draftLoading = false
