@@ -231,6 +231,12 @@ expert cache. Different weights are loaded separately. Explicit cache sizes
 and fit margins still apply. Compare generation time on your workload
 after loading and check how often the target accepts a proposal.
 
+To test cache-only MTP passes with a loaded model, set `WILDLLAMA_NEMO_TEST_PORT`
+to the loopback port of an isolated NemoChonk `llama-server` with an active
+draft head. Run `go test ./llm -run '^TestNemoChonkMTPTransition$' -count=1`.
+This check sends short synthetic prompts, including one larger than the draft
+microbatch. Without that port it skips the integration check.
+
 With on-demand vision, the first image loads one host copy of the projector.
 Encoder workspaces are released after each batch. Insufficient device scratch
 space selects CPU encoding. The model retains its full context allocation.

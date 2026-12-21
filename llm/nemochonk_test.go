@@ -1,10 +1,16 @@
 package llm
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/ml"
@@ -148,5 +154,49 @@ func TestNemoChonkScheduling(t *testing.T) {
 	launch.setNemoChonkEnvironment(env, nil)
 	if env["LLAMA_ARG_THREADS"] != "" || env["LLAMA_ARG_THREADS_BATCH"] != "" {
 		t.Fatal("overrode explicit thread count")
+	}
+}
+
+// The native server must already be running in isolation with a paired
+// NemoChonk head. Loading a large model is never part of a normal test run.
+func TestNemoChonkMTPTransition(t *testing.T) {
+	port := os.Getenv("WILDLLAMA_NEMO_TEST_PORT")
+	if port == "" {
+		t.Skip("requires an isolated NemoChonk llama-server with MTP")
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		t.Fatal("expected a local TCP port")
+	}
+	client := http.Client{Timeout: 2 * time.Minute}
+	defer client.CloseIdleConnections()
+	endpoint := "http://127.0.0.1:" + strconv.Itoa(int(n)) + "/completion"
+	// Cache-only passes must populate K, V and indexer state without
+	// binding output IDs. Alternate with verification and sampling, also
+	// crossing the default draft microbatch (512) during prefill.
+	for _, words := range []int{1, 29, 1025, 3} {
+		body, err := json.Marshal(map[string]any{
+			"prompt":    "Continue:" + strings.Repeat(" red", words),
+			"n_predict": 16, "cache_prompt": false, "temperature": 0,
+			"stream": false, "ignore_eos": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Post(endpoint, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("prompt of %d words: %v", words, err)
+		}
+		var out struct {
+			Timings struct {
+				Predicted int `json:"predicted_n"`
+				Drafted   int `json:"draft_n"`
+			} `json:"timings"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || out.Timings.Predicted != 16 || out.Timings.Drafted <= 0 {
+			t.Fatalf("prompt of %d words: %s, timings %+v, decode error %v", words, resp.Status, out.Timings, err)
+		}
 	}
 }
