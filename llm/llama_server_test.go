@@ -3089,7 +3089,7 @@ func TestAppendDraftArgs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := appendDraftArgs([]string{"base"}, tt.draftType, tt.draftPath, tt.opts)
+			got := appendDraftArgs([]string{"base"}, tt.draftType, tt.draftPath, tt.opts, 1)
 			if !slices.Equal(got, tt.want) {
 				t.Fatalf("appendDraftArgs = %v, want %v", got, tt.want)
 			}
@@ -3146,7 +3146,7 @@ func TestAppendDraftArgsExplicitMode(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.mode, func(t *testing.T) {
 			opts := api.Options{Runner: api.Runner{SpeculativeType: tt.mode, DraftNumPredict: 3}}
-			got := appendDraftArgs([]string{"base"}, draftTypeMTP, "sidecar.gguf", opts)
+			got := appendDraftArgs([]string{"base"}, draftTypeMTP, "sidecar.gguf", opts, 1)
 			if !slices.Equal(got, tt.want) {
 				t.Fatalf("appendDraftArgs = %v, want %v", got, tt.want)
 			}

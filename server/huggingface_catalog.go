@@ -22,11 +22,12 @@ import (
 type huggingFaceSelection struct {
 	File      string
 	Projector *string
+	Draft     string
 	Revision  string
 }
 
 func (s huggingFaceSelection) explicit() bool {
-	return s.File != "" || s.Projector != nil || s.Revision != ""
+	return s.File != "" || s.Projector != nil || s.Draft != "" || s.Revision != ""
 }
 
 var huggingFaceRevision = regexp.MustCompile(`^[0-9a-fA-F]{40,64}$`)
@@ -38,7 +39,7 @@ func isHuggingFaceName(name model.Name) bool {
 }
 
 func (s huggingFaceSelection) validate() error {
-	for _, filename := range []string{s.File, valueOrEmpty(s.Projector)} {
+	for _, filename := range []string{s.File, valueOrEmpty(s.Projector), s.Draft} {
 		if filename == "" || filename == "none" {
 			continue
 		}
@@ -137,6 +138,7 @@ type huggingFaceCatalog struct {
 	Revision         string                   `json:"revision"`
 	Variants         []huggingFaceVariant     `json:"variants"`
 	Projectors       []huggingFaceCatalogFile `json:"projectors"`
+	Drafts           []huggingFaceCatalogFile `json:"drafts,omitempty"`
 	UnsupportedFiles int                      `json:"unsupported_files"`
 	Safetensors      bool                     `json:"safetensors,omitempty"`
 	QuantMethod      string                   `json:"quant_method,omitempty"`
@@ -162,7 +164,11 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 			projectorGroups[key] = append(projectorGroups[key], file)
 			continue
 		}
-		if isHuggingFaceDraftHead(file.Filename) {
+		if isMuseAssistantFile(file.Filename) && validateHuggingFaceFile(file) == nil {
+			result.Drafts = append(result.Drafts, huggingFaceCatalogFile{Filename: file.Filename, Size: file.Size})
+			continue
+		}
+		if isHuggingFaceDraftHead(file.Filename) || isHuggingFaceLoRA(file.Filename) {
 			result.UnsupportedFiles++
 			continue
 		}
@@ -202,6 +208,7 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 		result.Variants = append(result.Variants, variant)
 	}
 	slices.SortFunc(result.Variants, func(a, b huggingFaceVariant) int { return strings.Compare(a.Filename, b.Filename) })
+	slices.SortFunc(result.Drafts, func(a, b huggingFaceCatalogFile) int { return strings.Compare(a.Filename, b.Filename) })
 	slices.SortFunc(result.Projectors, func(a, b huggingFaceCatalogFile) int { return strings.Compare(a.Filename, b.Filename) })
 	if result.Safetensors {
 		result.QuantMethod = source.Config.Quantization.Method

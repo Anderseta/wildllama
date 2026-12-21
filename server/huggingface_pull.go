@@ -15,6 +15,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 )
@@ -62,7 +63,20 @@ func isHuggingFaceProjector(filename string) bool {
 // each quantization. Main models with embedded MTP also use MTP in their name.
 func isHuggingFaceDraftHead(filename string) bool {
 	dir, base := path.Split(strings.ToLower(filename))
-	return strings.HasPrefix(base, "mtp-") || strings.Contains("/"+dir, "/mtp/")
+	return strings.HasPrefix(base, "mtp-") || strings.Contains("/"+dir, "/mtp/") ||
+		strings.HasPrefix(base, "dflash-") || strings.HasPrefix(base, "dflash2-") || strings.Contains("/"+dir, "/dflash/")
+}
+
+func isHuggingFaceLoRA(filename string) bool {
+	base := strings.ToLower(path.Base(filename))
+	return strings.HasSuffix(base, "-lora.gguf") || base == "lora.gguf"
+}
+
+func isMuseAssistantFile(filename string) bool {
+	base := strings.ToLower(path.Base(filename))
+	_, _, _, split := splitGGUFName(filename)
+	return !split && strings.HasSuffix(base, ".gguf") && (strings.HasPrefix(base, "dflash-muse-glimmer-") ||
+		strings.HasPrefix(base, "dflash2-muse-glimmer-"))
 }
 
 func validateHuggingFaceProjector(files []huggingFaceFile) error {
@@ -87,6 +101,7 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 	}
 	groups := make(map[string][]huggingFaceFile)
 	projectorGroups := map[string][]huggingFaceFile{}
+	var draft *huggingFaceFile
 	for _, file := range files {
 		file = normalizeHuggingFaceFile(file)
 		if !strings.HasSuffix(strings.ToLower(file.Filename), ".gguf") {
@@ -98,6 +113,18 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 		if isHuggingFaceProjector(file.Filename) {
 			key := huggingFaceFileGroup(file.Filename)
 			projectorGroups[key] = append(projectorGroups[key], file)
+			continue
+		}
+		if isMuseAssistantFile(file.Filename) {
+			if choice.Draft == file.Filename {
+				if draft != nil {
+					return nil, errors.New("duplicate Hugging Face DFlash-2 assistant")
+				}
+				draft = &file
+			}
+			continue
+		}
+		if isHuggingFaceLoRA(file.Filename) {
 			continue
 		}
 		// Keep explicit file imports available for pairing an external draft.
@@ -168,6 +195,12 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 		return nil, err
 	}
 	selected = append(selected, projectors...)
+	if choice.Draft != "" {
+		if draft == nil {
+			return nil, fmt.Errorf("Hugging Face Muse Glimmer DFlash-2 assistant not found: %q", choice.Draft)
+		}
+		selected = append(selected, *draft)
+	}
 	if len(selected) > maxCreateFiles {
 		return nil, errors.New("too many Hugging Face GGUF files")
 	}
@@ -289,11 +322,45 @@ func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggin
 		config.ModelType = "35B-A3B"
 	}
 	finishedDownload(api.ProgressResponse{Status: "importing downloaded Hugging Face model"})
+	var draftFiles map[string]string
+	if options != nil && options.HuggingFace.Draft != "" {
+		filename := options.HuggingFace.Draft
+		digest := local[filename]
+		if tokenizer != nil || digest == "" || !isMuseAssistantFile(filename) {
+			return errors.New("invalid DFlash-2 assistant selection")
+		}
+		draftFiles = map[string]string{filename: digest}
+		delete(local, filename)
+	}
 	layers, err := convertModelFromFiles(ctx, local, finishedDownload)
 	if err != nil {
 		return err
 	}
-	if err := createModel(ctx, api.CreateRequest{Model: target.DisplayShortest(), Files: local}, target, layers, config, finishedDownload); err != nil {
+	if len(draftFiles) > 0 {
+		// Verify the pair before replacing an existing manifest. A similarly
+		// named GGUF must not silently become another target model layer.
+		blob, err := manifest.BlobsPath(draftFiles[options.HuggingFace.Draft])
+		if err != nil {
+			return err
+		}
+		assistant, err := llm.LoadModel(blob, 1024)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(layers, func(l *modelLayer) bool { return l.MediaType == manifest.MediaTypeImageModel })
+		if i < 0 {
+			return errors.New("missing Muse Glimmer target")
+		}
+		if err := llm.ValidateMuseAssistant(layers[i].GGUF, assistant, 0); err != nil {
+			return err
+		}
+		draft, err := convertDraftModelFromFiles(ctx, draftFiles, finishedDownload)
+		if err != nil {
+			return err
+		}
+		layers = append(layers, draft...)
+	}
+	if err := createModel(ctx, api.CreateRequest{Model: target.DisplayShortest(), Files: local, DraftFiles: draftFiles}, target, layers, config, finishedDownload); err != nil {
 		return err
 	}
 	if err := manifest.SetModelOrigin(target, manifest.ModelOriginRecord{

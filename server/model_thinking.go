@@ -98,6 +98,9 @@ func (m *Model) thinkingWithCapabilities(capabilities []model.Capability) *model
 			return &model.Thinking{Values: []any{"low", "high", "max"}, Default: "max"}
 		}
 		source := m.metadata.String("tokenizer.chat_template")
+		if llm.MuseGlimmerEffort(m.metadata.String("general.architecture"), source) {
+			return &model.Thinking{Values: []any{"low", "medium", "high", "xhigh"}, Default: "high"}
+		}
 		static := thinking.TemplateControls(source)
 		if !hasNamedThinking(static) && canProbeThinking(source) {
 			if inferred, _ := loadThinkingProbe(thinkingProbePath(source)); inferred.Valid() {

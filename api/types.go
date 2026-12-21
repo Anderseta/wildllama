@@ -955,6 +955,8 @@ type ShowResponse struct {
 
 // SpeculativeModelInfo identifies the GGUF weights independently of mutable model tags.
 type SpeculativeModelInfo struct {
+	TargetBytes   int64    `json:"target_bytes,omitempty"`
+	DraftBytes    int64    `json:"draft_bytes,omitempty"`
 	TargetDigests []string `json:"target_digests"`
 	EmbeddedMTP   bool     `json:"embedded_mtp,omitempty"`
 	DraftType     string   `json:"draft_type,omitempty"`
@@ -992,6 +994,7 @@ type PullRequest struct {
 	Model                string  `json:"model"`
 	Runner               string  `json:"runner,omitempty"`
 	HuggingFaceFile      string  `json:"hf_file,omitempty"`
+	HuggingFaceDraft     string  `json:"hf_draft,omitempty"`
 	HuggingFaceProjector *string `json:"hf_projector,omitempty"`
 	HuggingFaceRevision  string  `json:"hf_revision,omitempty"`
 	Insecure             bool    `json:"insecure,omitempty"` // Deprecated: ignored
@@ -1331,7 +1334,7 @@ func (opts *Options) FromMap(m map[string]any) error {
 		}
 		if key == "speculative_type" && val != nil {
 			value, ok := val.(string)
-			if !ok || !slices.Contains([]string{"", "auto", "none", "draft-mtp", "draft-eagle3", "draft-dflash", "ngram-simple", "ngram-mod", "ngram-cache"}, value) {
+			if !ok || !slices.Contains([]string{"", "auto", "none", "draft-mtp", "draft-eagle3", "draft-dflash", "draft-dflash2", "ngram-simple", "ngram-mod", "ngram-cache"}, value) {
 				return fmt.Errorf("unsupported speculative_type")
 			}
 		}

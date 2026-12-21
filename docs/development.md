@@ -189,6 +189,37 @@ The engine accounts for the vision graph during GPU fitting. Leave the custom
 WildLlama MoE SSD weight budget unset for this engine. An explicit positive
 budget prevents loading because upstream cannot enforce it.
 
+## Muse Glimmer 1.5 and DFlash-2
+
+The GGUF architecture `muse-glimmer` uses the same pinned runner as
+NemoChonk. Build it with the command below. The Muse template comes from
+the target GGUF. The projector is optional and is initialized on demand.
+
+For `/api/pull`, pass the target in `hf_file` and the companion in `hf_draft`
+at the same `hf_revision`. The catalog lists assistants separately in
+`drafts`. Each assistant is bound to the manifest and checked against
+the target before use. The optional `hf_projector` is a separate layer.
+Set `speculative_type` to `draft-dflash2` with `draft_num_predict` at 15.
+The target verifies all proposals. The assistant uses a small FP16 sliding
+cache even when the target uses FP8. With automatic layer placement, the
+runner reserves room for the companion before fitting the target.
+
+For coding on a 16 GiB Blackwell GPU, the validated configuration uses an
+IQ3_S target, Q4_0 assistant, one slot, 131072 total context tokens, a
+512-token batch and a 256-token physical batch. Use Flash Attention and
+FP8 KV on supported GPUs. The recommended sampling values are temperature
+1, top-p 0.95, top-k 64, min-p 0 and repeat penalty 1. The supported effort
+levels for the 1.5 template are low, medium, high (default) and xhigh.
+
+At 15 proposals with one GPU-backed slot and a physical batch of at least
+128, a match of 12 input tokens can propose a verified copy of up to 31
+tokens, then up to 127 after a complete match. Misses use DFlash-2. An
+index uses up to 512 KiB per slot and contains only input offsets.
+Use `WILDLLAMA_MUSE_LOOKUP=0` to disable this path or
+`WILDLLAMA_MUSE_TOPK=0` to disable the exact top-k shortlist. Both
+are process settings. By default `LLAMA_ARG_CTX_CHECKPOINTS` retains
+up to eight sliding-window snapshots for prompt reuse.
+
 ## NemoChonk Nano (optional)
 
 The GGUF architecture key `nemochonk` selects the companion runner in

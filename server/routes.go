@@ -1590,7 +1590,7 @@ func (s *Server) PullHandler(c *gin.Context) {
 	}
 
 	name := modelRef.Name
-	selection := huggingFaceSelection{File: req.HuggingFaceFile, Projector: req.HuggingFaceProjector, Revision: req.HuggingFaceRevision}
+	selection := huggingFaceSelection{File: req.HuggingFaceFile, Draft: req.HuggingFaceDraft, Projector: req.HuggingFaceProjector, Revision: req.HuggingFaceRevision}
 	if err := selection.validate(); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -2201,8 +2201,10 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 			switch layer.MediaType {
 			case "application/vnd.ollama.image.model":
 				info.TargetDigests = append(info.TargetDigests, layer.Digest)
+				info.TargetBytes += layer.Size
 			case manifest.MediaTypeImageDraft:
 				info.DraftDigests = append(info.DraftDigests, layer.Digest)
+				info.DraftBytes += layer.Size
 			}
 		}
 		if m.DraftPath != "" {

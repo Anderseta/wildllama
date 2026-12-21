@@ -1,0 +1,152 @@
+package llm
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/fs/gguf"
+)
+
+// Older Muse checkpoints have different controls. Only advertise named efforts
+// when the installed chat template can actually consume them.
+func MuseGlimmerEffort(arch, template string) bool {
+	return arch == MuseGlimmerArchitecture && strings.Contains(template, "reasoning_effort") && strings.Contains(template, "xhigh")
+}
+
+// The primary engine accepts Qwen's selector head as draft-dflash. Do not
+// change that contract just because both files have architecture "dflash".
+func isMuseDFlash2(f *gguf.Model) bool {
+	if f.KV().Architecture() != "dflash" || !f.Tensors().Has("selector_hidden.weight") {
+		return false
+	}
+	for _, key := range []string{"general.base_model.0.name", "general.name", "general.base_model.0.repo_url"} {
+		name := strings.ToLower(f.KV().String(key))
+		if strings.Contains(strings.NewReplacer("-", "", "_", "", " ", "").Replace(name), "museglimmer") {
+			return true
+		}
+	}
+	return false
+}
+
+var museRevision = regexp.MustCompile("(?i)muse[ _-]*glimmer[ _-]*v?([0-9]+[.][0-9]+)\\b")
+
+func museVersion(m *gguf.Metadata) string {
+	for _, key := range []string{"general.name", "general.base_model.0.name", "general.base_model.0.repo_url"} {
+		if groups := museRevision.FindStringSubmatch(m.String(key)); len(groups) == 2 {
+			return groups[1]
+		}
+	}
+	return ""
+}
+
+// ValidateMuseAssistant checks the same metadata during import and before inference.
+func ValidateMuseAssistant(target *gguf.Metadata, draft *gguf.Model, n int) error {
+	if target == nil || draft == nil || target.Architecture() != MuseGlimmerArchitecture || !isMuseDFlash2(draft) {
+		return fmt.Errorf("Muse Glimmer DFlash-2 requires the corresponding Muse Glimmer target and assistant")
+	}
+	t, d := target, draft.KV()
+	if a, b := museVersion(t), museVersion(d); a != "" && b != "" && a != b {
+		return fmt.Errorf("Muse Glimmer %s cannot use a DFlash-2 assistant for Muse Glimmer %s", a, b)
+	}
+	rank := d.Uint("selector_rank")
+	if rank == 0 || d.EmbeddingLength() == 0 || d.EmbeddingLength() != t.EmbeddingLength() || d.Uint("selector_top_k") == 0 ||
+		d.Uint("block_size") < 2 || d.BlockCount() == 0 || d.BlockCount() > t.BlockCount() {
+		return fmt.Errorf("incompatible Muse Glimmer DFlash-2 assistant dimensions")
+	}
+	// Compare only GGUF headers, even for very large target vocabularies.
+	// The assistant borrows the target token embedding and output layer.
+	width := d.EmbeddingLength()
+	check := func(name string, rows, cols uint64) bool {
+		for _, tensor := range draft.Tensors().Items(name) {
+			if tensor.Name == name && len(tensor.Shape) >= 2 {
+				return tensor.Shape[0] == rows && tensor.Shape[1] == cols
+			}
+		}
+		return false
+	}
+	if !check("selector_hidden.weight", width, rank) || !check("fc.weight", d.BlockCount()*width, width) {
+		return fmt.Errorf("incompatible Muse Glimmer DFlash-2 feature projection")
+	}
+	for _, tensor := range t.TensorInfos("token_embd.weight") {
+		if tensor.Name == "token_embd.weight" && len(tensor.Shape) >= 2 {
+			vocab := tensor.Shape[1]
+			if !check("selector_predecessor.weight", rank, vocab) || !check("selector_successor.weight", rank, vocab) {
+				return fmt.Errorf("incompatible Muse Glimmer DFlash-2 vocabulary")
+			}
+		}
+	}
+	indices := d.KeyValue("target_layers")
+	var previous uint64
+	for i := uint64(0); i < d.BlockCount(); i++ {
+		layer, ok := indices.LayerUint(i, d.BlockCount())
+		if !ok || layer >= t.BlockCount() || (i > 0 && layer <= previous) {
+			return fmt.Errorf("invalid DFlash-2 target layer at index %d", i)
+		}
+		previous = layer
+	}
+	if n > 0 && uint64(n) >= d.Uint("block_size") {
+		return fmt.Errorf("this DFlash-2 assistant accepts at most %d draft tokens", d.Uint("block_size")-1)
+	}
+	return nil
+}
+
+func (launch llamaServerLaunchConfig) validateMuseOptions(moeArgs []string) error {
+	cfg, err := api.ResolveGPUExecution(launch.opts)
+	if err != nil {
+		return err
+	}
+	if cfg.Exclusive || cfg.VRAMLimitMiB > 0 || cfg.Diagnostics {
+		return fmt.Errorf("Muse Glimmer uses the native fit target; gpu_exclusive, gpu_vram_limit_mib and gpu_diagnostics require the primary engine")
+	}
+	if len(moeArgs) > 1 && moeArgs[1] != "0" {
+		return fmt.Errorf("Muse Glimmer is dense and cannot enforce a MoE weight limit")
+	}
+	return nil
+}
+
+func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) {
+	setDefault := func(name, value string) {
+		if env[name] == "" && gpuNativeEnvironment(launch.opts, name) == "" {
+			env[name] = value
+		}
+	}
+	setDefault("LLAMA_ARG_IMAGE_MAX_TOKENS", "4096")
+	setDefault("WILDLLAMA_MUSE_TOPK", "1")
+	// The partial SWA state costs ~79 MiB per snapshot at batch 256.
+	// Keep several recent prompt boundaries without growing to 2.5 GiB.
+	setDefault("LLAMA_ARG_CTX_CHECKPOINTS", "8")
+	if launch.draftType != draftTypeDFlash2 || launch.opts.DraftNumPredict <= 0 ||
+		launch.config.DraftModelPath == "" || launch.opts.NumGPU == 0 || len(launch.gpus) != 1 ||
+		!strings.EqualFold(launch.gpus[0].Library, "cuda") {
+		return
+	}
+	// The selector supplies q to the target verifier. Keep its own small
+	// sliding cache in F16: the native DFlash context cannot use target FP8.
+	setDefault("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+	setDefault("LLAMA_ARG_SPEC_DRAFT_N_UBATCH", "256")
+	if launch.opts.NumGPU >= 0 || launch.museDraftBytes == 0 {
+		return
+	}
+	// Native fit probes an isolated assistant without ctx_other and omits
+	// its entire footprint. Reserve the GGUF plus its SWA, layer features
+	// and compute graph before fitting the target, retaining user headroom.
+	raw := env[llamaArgFitTargetEnv]
+	if raw == "" {
+		raw = gpuNativeEnvironment(launch.opts, llamaArgFitTargetEnv)
+	}
+	if raw == "" {
+		raw = "1024" // companion engine default in MiB
+	}
+	headroom, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return // preserve multi-device lists and native validation
+	}
+	reserve := vramRoundUp(launch.museDraftBytes, 1<<20) >> 20
+	reserve = vramAdd(reserve, 384, uint64(max(1, launch.numParallel))*64)
+	env[llamaArgFitTargetEnv] = strconv.FormatUint(vramAdd(headroom, reserve), 10)
+	env["WILDLLAMA_MUSE_DRAFT_RESERVED"] = "1"
+	setDefault("LLAMA_ARG_N_GPU_LAYERS_DRAFT", "all")
+}

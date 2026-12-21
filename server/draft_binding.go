@@ -38,7 +38,7 @@ func sameProfileDraft(a, b *profileDraftBinding) bool {
 func resolveProfileDrafter(m *Model, opts api.Options) (*Model, error) {
 	m = m.manifestModel()
 	mode := opts.SpeculativeType
-	if (mode != "draft-mtp" && mode != "draft-dflash") || opts.DraftNumPredict <= 0 || len(m.ModelShardPaths) != 0 {
+	if (mode != "draft-mtp" && mode != "draft-dflash" && mode != "draft-dflash2") || opts.DraftNumPredict <= 0 || len(m.ModelShardPaths) != 0 {
 		return m, nil
 	}
 	root := envconfig.Models()

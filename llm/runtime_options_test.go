@@ -250,12 +250,12 @@ func TestLogicalAndPhysicalBatchAreIndependent(t *testing.T) {
 func TestExplicitSpeculationTypeOverridesDetectedDraft(t *testing.T) {
 	opts := api.DefaultOptions()
 	opts.SpeculativeType = "none"
-	got := appendDraftArgs(nil, draftTypeMTP, "draft.gguf", opts)
+	got := appendDraftArgs(nil, draftTypeMTP, "draft.gguf", opts, 1)
 	if !reflect.DeepEqual(got, []string{"--spec-type", "none"}) {
 		t.Fatalf("draft not disabled: %v", got)
 	}
 	opts.SpeculativeType = "ngram-simple"
-	got = appendDraftArgs(nil, draftTypeMTP, "draft.gguf", opts)
+	got = appendDraftArgs(nil, draftTypeMTP, "draft.gguf", opts, 1)
 	if !reflect.DeepEqual(got, []string{"--spec-type", "ngram-simple", "--spec-draft-n-max", "4"}) {
 		t.Fatalf("ngram should not load an extra model: %v", got)
 	}

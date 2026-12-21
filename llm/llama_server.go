@@ -210,6 +210,7 @@ type llamaServerLaunchConfig struct {
 	modelBlobPath        string            // first GGUF before the runner's numbered split links
 	modelArch            string
 	draftType            string
+	museDraftBytes       uint64
 	projectors           []string
 	mmprojMemory         uint64
 	modelExperts         uint64
@@ -490,6 +491,11 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		if err != nil {
 			return nil, 0, err
 		}
+	} else if launch.modelArch == MuseGlimmerArchitecture {
+		if err := launch.validateMuseOptions(moeArgs); err != nil {
+			return nil, 0, err
+		}
+		params = append(params, "--poll", "0")
 	} else if launch.modelArch == inkling2Architecture {
 		// Upstream's runner cannot enforce the WildLlama SSD expert-weight limit.
 		if len(moeArgs) != 0 && moeArgs[1] != "0" {
@@ -506,7 +512,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	params = appendJinjaArgs(params, launch.config)
 
 	params = appendMMProjArgs(params, launch)
-	params = appendDraftArgs(params, launch.draftType, launch.config.DraftModelPath, launch.opts)
+	params = appendDraftArgs(params, launch.draftType, launch.config.DraftModelPath, launch.opts, launch.numParallel)
 
 	if len(launch.projectors) > 0 || launch.modelArch != "qwen4exp" {
 		params = append(params, qwenVLServerArgs(launch.modelArch, &launch.opts)...)
@@ -579,11 +585,13 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		cmd.Stderr = out
 	}
 	cmd.SysProcAttr = LlamaServerSysProcAttr
-	projectorLifecycleSupported := len(launch.projectors) > 0 && (launch.modelArch == NemoChonkArchitecture || NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment))
+	projectorLifecycleSupported := len(launch.projectors) > 0 && (launch.modelArch == NemoChonkArchitecture || launch.modelArch == MuseGlimmerArchitecture || NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment))
 	childEnvs := cloneStringMap(launch.extraEnvsForStart(projectorLifecycleSupported))
 	setExpertReadEnvironment(childEnvs, expertReadMode)
 	if launch.modelArch == NemoChonkArchitecture {
 		launch.setNemoChonkEnvironment(childEnvs, moeArgs)
+	} else if launch.modelArch == MuseGlimmerArchitecture {
+		launch.setMuseEnvironment(childEnvs)
 	}
 	childEnvs["WILDLLAMA_QWEN4_LOOP"] = launch.opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"]
 	if childEnvs["WILDLLAMA_QWEN4_LOOP"] == "t3" {
@@ -1158,20 +1166,21 @@ func appendContextShiftArgs(params []string, opts api.Options, enabled bool) []s
 }
 
 const (
-	draftTypeMTP    = "draft-mtp"
-	draftTypeEagle3 = "draft-eagle3"
-	draftTypeDFlash = "draft-dflash"
-	draftTypeDSpark = "draft-dspark"
-	draftTypeSimple = "draft-simple"
+	draftTypeMTP     = "draft-mtp"
+	draftTypeEagle3  = "draft-eagle3"
+	draftTypeDFlash  = "draft-dflash"
+	draftTypeDFlash2 = "draft-dflash2"
+	draftTypeDSpark  = "draft-dspark"
+	draftTypeSimple  = "draft-simple"
 )
 
-func appendDraftArgs(params []string, draftType, draftModelPath string, opts api.Options) []string {
+func appendDraftArgs(params []string, draftType, draftModelPath string, opts api.Options, parallel int) []string {
 	if opts.SpeculativeType != "" && opts.SpeculativeType != "auto" {
 		draftType = opts.SpeculativeType
 		switch draftType {
 		case "none":
 			return append(params, "--spec-type", "none")
-		case draftTypeSimple, draftTypeMTP, draftTypeEagle3, draftTypeDFlash, draftTypeDSpark:
+		case draftTypeSimple, draftTypeMTP, draftTypeEagle3, draftTypeDFlash, draftTypeDFlash2, draftTypeDSpark:
 			// An explicit draft algorithm still needs its configured sidecar.
 		default:
 			// Self-speculative algorithms use the target without a draft model.
@@ -1185,7 +1194,14 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
 		return params
 	}
 
-	if draftType != "" {
+	if draftType == draftTypeDFlash2 && draftModelPath != "" && parallel == 1 && opts.NumGPU != 0 &&
+		opts.DraftNumPredict == 15 && physicalGenerationBatch(opts) >= 128 &&
+		gpuNativeEnvironment(opts, "WILDLLAMA_MUSE_LOOKUP") != "0" {
+		// This widens only verified copies of the prompt. DFlash-2 keeps its
+		// trained block size and ordinary generation still uses the assistant.
+		params = append(params, "--spec-type", "ngram-simple,draft-dflash2",
+			"--spec-ngram-simple-size-n", "12", "--spec-ngram-simple-size-m", "127")
+	} else if draftType != "" {
 		params = append(params, "--spec-type", draftType)
 	}
 	params = append(params, "--spec-draft-n-max", strconv.Itoa(opts.DraftNumPredict))
@@ -1222,6 +1238,9 @@ func externalDraftType(f *gguf.Model) string {
 		// the separate DSpark algorithm in the native runner.
 		if f.Tensors().Has("markov_w1.weight") {
 			return draftTypeDSpark
+		}
+		if isMuseDFlash2(f) {
+			return draftTypeDFlash2
 		}
 		return draftTypeDFlash
 	}
@@ -1294,6 +1313,17 @@ func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (
 			clearExternal()
 		} else if (mode == draftTypeMTP || mode == draftTypeEagle3) && plan.kind != "" && mode != plan.kind {
 			return DraftPlan{}, fmt.Errorf("%s cannot use a %s draft model", mode, plan.kind)
+		}
+	}
+	if plan.kind == draftTypeDFlash2 || mode == draftTypeDFlash2 || (plan.kind == draftTypeDFlash && f != nil && f.KV().Architecture() == MuseGlimmerArchitecture) {
+		if plan.kind != draftTypeDFlash2 {
+			return DraftPlan{}, fmt.Errorf("Muse Glimmer DFlash-2 requires its matching assistant GGUF with a selector head")
+		}
+		if f == nil {
+			return DraftPlan{}, fmt.Errorf("missing target for Muse Glimmer DFlash-2")
+		}
+		if err := ValidateMuseAssistant(f.KV(), plan.model, opts.DraftNumPredict); err != nil {
+			return DraftPlan{}, err
 		}
 	}
 	if mode == draftTypeDFlash && plan.kind != draftTypeDFlash {
@@ -1386,7 +1416,8 @@ func NewLlamaServerRunner(
 	if err != nil {
 		return nil, err
 	}
-	draftType, err := resolveDraftConfig(f, opts, &config)
+	draftPlan, err := config.PrepareDraft(f, opts)
+	draftType := draftLaunchType(draftPlan.kind)
 	if err != nil {
 		return nil, err
 	}
@@ -1455,6 +1486,9 @@ func NewLlamaServerRunner(
 		extraEnvs:     cloneStringMap(serverEnvs),
 	}
 
+	if arch == MuseGlimmerArchitecture && draftPlan.model != nil {
+		launch.museDraftBytes = draftPlan.model.FileSize()
+	}
 	launch.handoff = newImageHandoff(launch, !stableSplits)
 	s := &llamaServerRunner{
 		client:           newLlamaServerHTTPClient(),
@@ -3183,8 +3217,11 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 		body.Logprobs = true
 		body.TopLogprobs = max(req.TopLogprobs, 1)
 	}
-	if s.launch.modelArch == NemoChonkArchitecture {
+	if s.launch.modelArch == NemoChonkArchitecture || (s.launch.modelArch == MuseGlimmerArchitecture && s.metadata != nil && MuseGlimmerEffort(s.launch.modelArch, s.metadata.KV().String("tokenizer.chat_template"))) {
 		effort := "max"
+		if s.launch.modelArch == MuseGlimmerArchitecture {
+			effort = "high"
+		}
 		if req.Think != nil {
 			if req.Think.IsString() {
 				effort = req.Think.String()

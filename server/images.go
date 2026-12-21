@@ -216,7 +216,7 @@ func (m *Model) ggufCapabilities(capabilities []model.Capability, source templat
 	arch := m.metadata.String("general.architecture")
 	if source == templateCapabilityChat || (source == templateCapabilitySelected && !usesOllamaRenderedChat(m)) {
 		capabilities = chatTemplateCapabilities(capabilities, llm.NativeChatTemplate(arch, m.metadata.String("tokenizer.chat_template")))
-		if arch == llm.NemoChonkArchitecture {
+		if arch == llm.NemoChonkArchitecture || llm.MuseGlimmerEffort(arch, m.metadata.String("tokenizer.chat_template")) {
 			capabilities = appendCapability(capabilities, model.CapabilityThinking)
 		}
 	}

@@ -1,4 +1,4 @@
-# Build the optional NemoChonk runner into an isolated *staging* tree.
+# Build the optional NemoChonk and Muse Glimmer runner into an isolated *staging* tree.
 # Use a dedicated source directory. Existing changes must match our patch exactly.
 [CmdletBinding()]
 param(
@@ -84,14 +84,23 @@ $sampling = Join-Path $BuildDir 'bin/test-nemochonk-sampling.exe'
 $source = Join-Path $repo 'llama/nemochonk/test-sampling.cpp'
 & $env:WILDLLAMA_CL /nologo /O2 /EHsc /std:c++17 /MD "/I$SourceDir/include" "/I$SourceDir/ggml/include" $source `
     "/Fo$BuildDir/test-nemochonk-sampling.obj" "/Fe:$sampling" /link "/libpath:$BuildDir/src" llama.lib
-if ($LASTEXITCODE) { throw 'Cannot compile the min-p sampler test.' }
+if ($LASTEXITCODE) { throw 'Cannot compile the native sampler test.' }
 & $sampling
 if ($LASTEXITCODE) { throw "NemoChonk sampling changed (case $LASTEXITCODE)." }
+
+$lookup = Join-Path $BuildDir 'bin/test-muse.exe'
+$source = Join-Path $repo 'llama/nemochonk/test-muse.cpp'
+& $env:WILDLLAMA_CL /nologo /O2 /EHsc /std:c++17 /MD "/I$SourceDir/include" "/I$SourceDir/common" `
+    "/I$SourceDir/ggml/include" "/I$SourceDir/ggml/src" $source "/Fo$BuildDir/test-muse.obj" "/Fe:$lookup"
+if ($LASTEXITCODE) { throw 'Cannot compile the Muse lookup test.' }
+& $lookup
+if ($LASTEXITCODE) { throw "Muse lookup or IQ3_S sign test failed (case $LASTEXITCODE)." }
 
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 $receipt = [ordered]@{release=$tag; revision=$head; patch_sha256=(Get-FileHash -LiteralPath $patch).Hash.ToLowerInvariant()
     cuda_architectures=$env:WILDLLAMA_CUDA_ARCHITECTURES; files=[ordered]@{}
-    environment=@('LLAMA_ARG_MOE_CACHE_CPU_SHARE','WILDLLAMA_NEMO_THREADS','WILDLLAMA_NEMO_LOOKUP')}
+    environment=@('LLAMA_ARG_MOE_CACHE_CPU_SHARE','WILDLLAMA_NEMO_THREADS','WILDLLAMA_NEMO_LOOKUP','WILDLLAMA_MUSE_TOPK',
+        'WILDLLAMA_MUSE_DRAFT_RESERVED','LLAMA_ARG_CTX_CHECKPOINTS','LLAMA_ARG_SPEC_DRAFT_SAMPLING')}
 foreach ($file in @('ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll','ggml.dll','llama.dll','mtmd.dll',
                     'llama-common.dll','llama-server-impl.dll','llama-server.exe')) {
     Copy-Item -LiteralPath (Join-Path $BuildDir "bin/$file") -Destination $dest
@@ -103,4 +112,4 @@ foreach ($file in (Get-ChildItem -LiteralPath $dest -File | Sort-Object Name)) {
     $receipt.files[$file.Name] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
 }
 $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dest 'engine.json') -Encoding UTF8
-Write-Output "Staged $tag for NemoChonk at $dest"
+Write-Output "Staged $tag for NemoChonk and Muse Glimmer at $dest"

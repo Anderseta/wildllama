@@ -68,6 +68,32 @@ func TestHuggingFaceDraftHeadIsNotASecondModelQuant(t *testing.T) {
 	}
 }
 
+func TestHuggingFaceMuseGlimmerAssistant(t *testing.T) {
+	const main = "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf"
+	const head = "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf"
+	const proj = "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"
+	files := []huggingFaceFile{huggingFaceTestFile(main), huggingFaceTestFile("Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf"),
+		huggingFaceTestFile("dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"), huggingFaceTestFile(proj), huggingFaceTestFile(head)}
+	catalog := huggingFaceVariants("org/model", huggingFaceRepository{Files: files})
+	if len(catalog.Variants) != 1 || len(catalog.Drafts) != 2 || catalog.Drafts[0].Filename != head || len(catalog.Projectors) != 1 || catalog.UnsupportedFiles != 1 {
+		t.Fatalf("bad catalogue: %+v", catalog)
+	}
+	choice := huggingFaceSelection{File: main, Draft: head}
+	got, err := selectHuggingFaceGGUF(files, "iq3_s", choice)
+	if err != nil || len(got) != 3 || got[0].Filename != main || got[1].Filename != proj || got[2].Filename != head {
+		t.Fatalf("wrong set %v %v", got, err)
+	}
+	for _, bad := range []string{main, proj, "../" + head, "dflash-Muse-Glimmer-missing.gguf"} {
+		choice.Draft = bad
+		if _, err := selectHuggingFaceGGUF(files, "iq3_s", choice); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+	if got, err := selectHuggingFaceGGUF(files, "latest"); err != nil || len(got) != 2 {
+		t.Fatalf("unexpected implicit draft: %v %v", got, err)
+	}
+}
+
 func TestHuggingFaceSelectShardsAndVision(t *testing.T) {
 	files := []huggingFaceFile{
 		huggingFaceTestFile("model-IQ3_S-00002-of-00002.gguf"),

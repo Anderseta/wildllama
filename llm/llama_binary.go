@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	inkling2Architecture  = "inkling2_loop"
-	NemoChonkArchitecture = "nemochonk"
+	inkling2Architecture    = "inkling2_loop"
+	NemoChonkArchitecture   = "nemochonk"
+	MuseGlimmerArchitecture = "muse-glimmer"
 )
 
 // These engines have a different GGML ABI and must load their own plugins.
@@ -21,7 +22,8 @@ func nativeEngineDirectory(arch string) string {
 	switch arch {
 	case inkling2Architecture:
 		return "inkling2"
-	case NemoChonkArchitecture:
+	case NemoChonkArchitecture, MuseGlimmerArchitecture:
+		// The pinned companion build has the Glimmer kernels and DFlash-2 selector.
 		return "nemochonk"
 	}
 	return ""
@@ -38,6 +40,8 @@ func (launch llamaServerLaunchConfig) nativeExecutable() (string, error) {
 		name := "Inkling 2"
 		if launch.modelArch == NemoChonkArchitecture {
 			name = "NemoChonk"
+		} else if launch.modelArch == MuseGlimmerArchitecture {
+			name = "Muse Glimmer"
 		}
 		return "", fmt.Errorf("%s engine missing at %s (see docs/development.md)", name, exe)
 	}

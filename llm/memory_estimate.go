@@ -95,8 +95,24 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 			if qwenMTPLayout(kv.Architecture()) && hasMTPDraftMetadata(kv) && !e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
 				return e
 			}
-		case draftTypeDFlash, draftTypeDSpark, draftTypeEagle3, draftTypeSimple:
-			if !e.addModelCache(d.model.KV(), opts, parallel, context, context, externalDraft) {
+		case draftTypeDFlash, draftTypeDFlash2, draftTypeDSpark, draftTypeEagle3, draftTypeSimple:
+			draftOpts := opts
+			if d.kind == draftTypeDFlash2 {
+				// Mirror the separate physical batch selected for the assistant.
+				// The logical upper bound still comes from the target context.
+				draftOpts.NumUbatch = 256
+				if raw := gpuNativeEnvironment(opts, "LLAMA_ARG_SPEC_DRAFT_N_UBATCH"); raw != "" {
+					n, err := strconv.ParseUint(raw, 10, 31)
+					if err != nil {
+						return e
+					}
+					draftOpts.NumUbatch = int(n)
+					if n == 0 {
+						draftOpts.NumUbatch = opts.NumUbatch
+					}
+				}
+			}
+			if !e.addModelCache(d.model.KV(), draftOpts, parallel, context, context, externalDraft) {
 				return e
 			}
 		}
@@ -157,6 +173,10 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 	looped := role != externalMTP && qwen4 && opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] == "t3"
 	if looped && (trunkLayers != 40 || kv.Uint("hyper_connection.count") != 4) {
 		return false
+	}
+	if arch == MuseGlimmerArchitecture {
+		// The companion runtime allocates the global cache in full at startup.
+		initialContext = context
 	}
 	nemo := arch == NemoChonkArchitecture
 	var indexWidth, indexRows uint64
@@ -261,7 +281,7 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 // Matches llama_kv_cache_iswa: only the full-attention layers retain the entire
 // context. Window caches include a physical batch and 256-cell padding per stream.
 func estimatedSwaContext(kv *gguf.Metadata, layers, context uint64, parallel int, opts api.Options) ([]bool, uint64, bool) {
-	if arch := kv.Architecture(); arch != "spark2_5" && (arch != "dflash" || kv.Uint("attention.sliding_window") == 0) {
+	if arch := kv.Architecture(); arch != "spark2_5" && arch != MuseGlimmerArchitecture && (arch != "dflash" || kv.Uint("attention.sliding_window") == 0) {
 		return nil, context, true
 	}
 	window, ok := kv.UintOK("attention.sliding_window")
@@ -618,7 +638,7 @@ func needsRecurrentRollback(kv *gguf.Metadata, kind string) bool {
 	switch kind {
 	case "", "auto":
 		return hasMTPDraftMetadata(kv)
-	case draftTypeMTP, draftTypeEagle3, draftTypeDFlash, draftTypeDSpark:
+	case draftTypeMTP, draftTypeEagle3, draftTypeDFlash, draftTypeDFlash2, draftTypeDSpark:
 		return true
 	default:
 		return false
