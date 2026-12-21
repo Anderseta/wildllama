@@ -80,6 +80,14 @@ try {
     $env:GGML_CPU_DISABLE_FUSION = $old
 }
 
+$sampling = Join-Path $BuildDir 'bin/test-nemochonk-sampling.exe'
+$source = Join-Path $repo 'llama/nemochonk/test-sampling.cpp'
+& $env:WILDLLAMA_CL /nologo /O2 /EHsc /std:c++17 /MD "/I$SourceDir/include" "/I$SourceDir/ggml/include" $source `
+    "/Fo$BuildDir/test-nemochonk-sampling.obj" "/Fe:$sampling" /link "/libpath:$BuildDir/src" llama.lib
+if ($LASTEXITCODE) { throw 'Cannot compile the min-p sampler test.' }
+& $sampling
+if ($LASTEXITCODE) { throw "NemoChonk sampling changed (case $LASTEXITCODE)." }
+
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 $receipt = [ordered]@{release=$tag; revision=$head; patch_sha256=(Get-FileHash -LiteralPath $patch).Hash.ToLowerInvariant()
     cuda_architectures=$env:WILDLLAMA_CUDA_ARCHITECTURES; files=[ordered]@{}
