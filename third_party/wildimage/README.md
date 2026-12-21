@@ -457,3 +457,33 @@ For thermal comparisons, record the change in the GPU energy counter per
 clip, initial and peak temperature, fan speed and time above a fixed
 temperature. Lower energy per clip can coexist with full power during
 denoising.
+
+### MiniMax H3 video in revision 84
+
+Patch 0125 changes how staged video weights reach CUDA on Windows. Each
+reader opens a private cursor on the same read-only file handle and reads
+directly into its 2 MiB upload window. Up to four windows are charged to
+the host budget. GGML consumes each strip before its window is reused.
+Matching native FP8 storage is eligible. Conversion, writable mappings,
+archives and split buffers keep their existing loaders. A failed read
+falls back to the mapping before the staged tensors become visible.
+Set `WILDIMAGE_H3_BUFFERED_UPLOAD=0` to compare the original upload path.
+
+Near the end of diffusion, the runner may hint the file cache to prepare
+read-only decoder pages. It counts remaining calls in motion or shared
+context order. The hint is skipped under memory pressure, with prefetch
+disabled or with `WILDIMAGE_H3_DECODER_HINT=0`. It creates no disk cache
+and keeps the normal component eviction order. OS file cache and process
+working set are separate measurements.
+
+The W4A8 panel kernel now covers eligible stripes from 1024 rows. Tiny
+tails still use direct unpacking. For standard 1797-row decoder tiles on
+36-SM SM120 with cuBLASLt 13.11.0, the runner can reuse zero-workspace
+FP16 plans with a single K reduction. Other shapes and devices use
+the existing GEMM. Set `WILDIMAGE_H3_DECODER_LT=0` to disable the plans.
+
+Run `minimax_video_streaming_test` for scheduling, headroom and cursor
+checks, then `minimax_w4a8_test` and `minimax_compact_decoder_test` for
+numerical parity. Compare a complete video and a resume from the previous
+revision using `minimax_video_parity.py`. Keep checkpoint data, prompts
+and the seed fixed across runs.

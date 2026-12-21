@@ -14,15 +14,20 @@ struct alignas(16) Slice {
 };
 static_assert(sizeof(Slice) == 10240);
 
-inline int panel_width(int k) {
+inline int panel_width(int k, int rows = 0, int n = 0) {
+    // Avoid a partial wave on 36 SMs in the 8- and 16-tile FFN tails.
+    // Other stripes retain the wider panels to amortize expansion.
+    if (k == 5376 && n == 28672 && (rows == 1024 || rows == 2048)) return 18 * 128;
     return k > 8192 ? 3072 : 4096;
 }
 
 inline size_t scratch_bytes(int rows, int n, int k) {
-    if (rows < 4096 || rows > 65535 * 32 ||
+    // Short videos and the final FFN stripe can fill the SM120 panel
+    // kernel even with eight row tiles. Keep tiny spans on direct decode.
+    if (rows < 1024 || rows > 65535 * 32 ||
         !((k == 5376 && (n == 7168 || n == 21504 || n == 28672)) ||
           (n == 5376 && (k == 7168 || k == 14336)))) return 0;
-    return size_t(panel_width(k) / 128) * (k / 64) * sizeof(Slice);
+    return size_t(panel_width(k, rows, n) / 128) * (k / 64) * sizeof(Slice);
 }
 
 // Decode once per projection panel rather than once per 128 input rows.
@@ -254,7 +259,7 @@ inline cudaError_t launch(cudaStream_t stream, int rows, int n, int k, void* scr
     auto* tiles = static_cast<Slice*>(scratch);
     const int span = k <= 8192 ? 16 : 8;
     const int groups = (rows + 128 * span - 1) / (128 * span);
-    const int panel = panel_width(k);
+    const int panel = panel_width(k, rows, n);
 #if CUDART_VERSION >= 12080
     cudaFuncAttributes info{};
     tma::Map map;

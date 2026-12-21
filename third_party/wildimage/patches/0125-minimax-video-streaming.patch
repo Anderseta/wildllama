@@ -1,0 +1,350 @@
+diff --git a/src/core/util.cpp b/src/core/util.cpp
+--- a/src/core/util.cpp
++++ b/src/core/util.cpp
+@@ -137,6 +137,11 @@
+ public:
+     MmapWrapperImpl(void* data, size_t size, HANDLE hfile, HANDLE hmapping)
+         : MmapWrapper(data, size), hfile_(hfile), hmapping_(hmapping) {}
++
++    void* reopen_for_read() const noexcept override {
++        const HANDLE cursor = ReOpenFile(hfile_, GENERIC_READ, FILE_SHARE_READ, 0);
++        return cursor != INVALID_HANDLE_VALUE ? cursor : nullptr;
++    }
+ 
+     ~MmapWrapperImpl() override {
+         UnmapViewOfFile(data_);
+diff --git a/src/core/util.h b/src/core/util.h
+--- a/src/core/util.h
++++ b/src/core/util.h
+@@ -55,6 +55,10 @@
+     static std::unique_ptr<MmapWrapper> create(const std::string& filename, bool writable = false);
+ 
+     virtual ~MmapWrapper() = default;
++#ifdef _WIN32
++    // The caller owns this independent, synchronous cursor on the mapped file.
++    virtual void* reopen_for_read() const noexcept { return nullptr; }
++#endif
+ 
+     MmapWrapper(const MmapWrapper&)            = delete;
+     MmapWrapper& operator=(const MmapWrapper&) = delete;
+diff --git a/src/model_loader.h b/src/model_loader.h
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -164,6 +164,9 @@
+         return file && !file->is_zip && !file->mapping_writable ? file->path : std::string{};
+     }
+     void release_unused_readonly_maps();
++#ifdef _WIN32
++    bool stage_mapped_cuda(const std::vector<std::pair<ggml_tensor*, ggml_tensor*>>& transfers) const;
++#endif
+     void process_model_files(bool enable_mmap = false, bool writable_mmap = true);
+     std::vector<MmapTensorStore> mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
+                                               std::set<std::string> ignore_tensors = {},
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -26,6 +26,7 @@
+ #include "model_io/torch_legacy_io.h"
+ #include "model_io/torch_zip_io.h"
+ #include "model_loader.h"
++#include "core/wildimage_h3_io.h"
+ #include "runtime/imatrix.h"
+ #include "stable-diffusion.h"
+ 
+@@ -1237,6 +1238,96 @@
+ };
+ }
+ 
++#ifdef _WIN32
++bool ModelLoader::stage_mapped_cuda(const std::vector<std::pair<ggml_tensor*, ggml_tensor*>>& transfers) const {
++    struct Span {
++        const MmapWrapper* file;
++        size_t offset;
++        ggml_tensor* dst;
++        size_t bytes;
++    };
++    constexpr size_t strip = 2u << 20;
++    std::vector<Span> spans;
++    std::vector<std::pair<ggml_tensor*, ggml_tensor*>> other;
++    size_t total = 0;
++    try {
++        for (const auto& transfer : transfers) {
++            auto* host = transfer.first;
++            auto* gpu  = transfer.second;
++            if (!host || !gpu) return false;
++            const auto size = ggml_nbytes(host);
++            bool matched = false;
++            if (host->data && host->buffer && gpu->data && size >= (128u << 10) &&
++                ggml_is_contiguous(host) && ggml_is_contiguous(gpu) && host->type == gpu->type &&
++                ggml_are_same_shape(host, gpu) && wildimage_h3_io::device_buffer(gpu->buffer)) {
++                for (const auto& file : file_data) {
++                    if (file.is_zip || file.mapping_writable || !file.mmapped || file.mmbuffer.get() != host->buffer) continue;
++                    const uintptr_t pos = uintptr_t(host->data) - uintptr_t(file.mmapped->data());
++                    if (pos >= file.mmapped->size() || size > file.mmapped->size() - pos) break;
++                    spans.push_back({file.mmapped.get(), pos, gpu, size});
++                    matched = true;
++                    total += size;
++                    break;
++                }
++            }
++            if (!matched) other.push_back(transfer);
++        }
++        if (total < (32u << 20)) return false;
++        std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
++            return a.file == b.file ? a.offset < b.offset : std::less<const MmapWrapper*>{}(a.file, b.file);
++        });
++    } catch (const std::bad_alloc&) {
++        return false;
++    }
++
++    // Each position is written once. All participants exit before returning
++    // to the caller, including on a failed optional read or allocation.
++    std::mutex upload;
++    std::atomic<bool> failed{false};
++    std::atomic<size_t> next{0};
++    auto run = [&]() {
++        try {
++            UploadWindow window;
++            wildimage_h3_io::MappedCursor reader;
++            auto* buf = window.acquire(spans.front().dst->buffer, strip);
++            if (!buf) {
++                failed = true;
++                return;
++            }
++            while (!failed) {
++                const size_t i = next.fetch_add(1);
++                if (i >= spans.size()) break;
++                const auto& span = spans[i];
++                for (size_t pos = 0; pos < span.bytes && !failed;) {
++                    const size_t bytes = std::min(strip, span.bytes - pos);
++                    if (!reader.read(*span.file, span.offset + pos, buf, bytes)) {
++                        failed = true;
++                        return;
++                    }
++                    std::lock_guard<std::mutex> lock(upload);
++                    ggml_backend_tensor_set(span.dst, buf, pos, bytes);
++                    pos += bytes;
++                }
++            }
++        } catch (...) {
++            failed = true;
++        }
++    };
++    std::array<std::thread, 3> pool;
++    const size_t n = std::min({size_t(std::max(1, n_threads_)), spans.size(), pool.size() + 1});
++    try {
++        for (size_t i = 1; i < n; ++i) pool[i - 1] = std::thread(run);
++    } catch (...) {
++        // The calling thread participates even if no helper could start.
++    }
++    run();
++    for (auto& worker : pool) if (worker.joinable()) worker.join();
++    if (failed) return false;
++    for (const auto& pair : other) ggml_backend_tensor_copy(pair.first, pair.second);
++    return true;
++}
++#endif
++
+ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                bool enable_mmap,
+                                const std::set<std::string>* target_tensor_names,
+@@ -1346,12 +1437,19 @@
+         constexpr size_t video_strip = size_t{2} << 20;
+ #ifdef _WIN32
+         const char* video_pin_setting = std::getenv("WILDIMAGE_H3_PINNED_UPLOAD");
+-        const bool pinned_video = wan_upload && imatrix_version == VERSION_MINIMAX_H3 &&
+-                                  tensors_to_process.size() >= 128 && n_threads > 1 &&
+-                                  (!video_pin_setting || video_pin_setting[0] != '0');
++        const bool h3_pinned = wan_upload && imatrix_version == VERSION_MINIMAX_H3 && n_threads > 1 &&
++                               (!video_pin_setting || video_pin_setting[0] != '0');
++        const bool direct_video = h3_pinned && mmapped && !is_zip && !fdata.mapping_writable &&
++                                  wildimage_h3_io::buffered_upload();
++        const bool pinned_video = h3_pinned && (tensors_to_process.size() >= 128 ||
++            (direct_video && std::any_of(tensors_to_process.begin(), tensors_to_process.end(),
++                [](const TensorStorage* t) { return t->nbytes_to_read() >= (32u << 20); })));
+ #else
+         constexpr bool pinned_video = false;
++        constexpr bool direct_video = false;
+ #endif
++        // Four 2 MiB windows bound the additional pinned memory to 8 MiB.
++        if (direct_video && pinned_video) n_threads = std::min(n_threads, 4);
+         last_n_threads = n_threads;
+ 
+         std::atomic<size_t> tensor_idx(0);
+@@ -1389,6 +1487,9 @@
+                 }
+ 
+                 UploadWindow window_buffer;
++#ifdef _WIN32
++                wildimage_h3_io::MappedCursor cursor;
++#endif
+                 std::vector<uint8_t,wildimage_ram::Allocator<uint8_t>> read_buffer;
+                 std::vector<uint8_t,wildimage_ram::Allocator<uint8_t>> convert_buffer;
+                 std::vector<uint8_t,wildimage_ram::Allocator<uint8_t>> zip_entry_buffer;
+@@ -1435,12 +1536,24 @@
+ 
+                     size_t nbytes_to_read = tensor_storage.nbytes_to_read();
+ 
++                    // Raw FP8 bytes are compatible only with matching native GGML storage.
++                    const bool plain = !tensor_storage.is_f8_e4m3 && !tensor_storage.is_f8_e5m2;
++#ifndef SD_USE_UPSTREAM_GGML
++                    const bool native_fp8 = (tensor_storage.is_f8_e4m3 && dst_tensor->type == GGML_TYPE_F8_E4M3) ||
++                                            (tensor_storage.is_f8_e5m2 && dst_tensor->type == GGML_TYPE_F8_E5M2);
++#else
++                    constexpr bool native_fp8 = false;
++#endif
++#ifdef _WIN32
++                    const bool buffered = direct_video && wildimage_h3_io::device_buffer(dst_tensor->buffer);
++#else
++                    constexpr bool buffered = false;
++#endif
+                     if (wan_upload && mmapped && !is_zip && dst_tensor->buffer &&
+                         !ggml_backend_buffer_is_host(dst_tensor->buffer) &&
+                         std::strncmp(ggml_backend_buffer_name(dst_tensor->buffer), "CUDA", 4) == 0 &&
+                         tensor_storage.type == dst_tensor->type && !tensor_storage.is_f64 && !tensor_storage.is_i64 &&
+-                        !tensor_storage.is_f8_e4m3 && !tensor_storage.is_f8_e5m2 &&
+-                        nbytes_to_read == ggml_nbytes(dst_tensor)) {
++                        (plain || (buffered && native_fp8)) && nbytes_to_read == ggml_nbytes(dst_tensor)) {
+                         // The synchronous GGML upload consumes these immutable bytes before returning.
+                         // Do not materialize a second, tensor-sized host buffer for each worker.
+                         if (tensor_storage.offset >= mmapped->size() || nbytes_to_read > mmapped->size() - tensor_storage.offset) {
+@@ -1453,14 +1566,19 @@
+                         uint8_t* pinned = nullptr;
+                         // At most 16 MiB in total. If the budget or allocator refuses,
+                         // upload the original mapping exactly as before.
+-                        if (pinned_video && i < 8 && nbytes_to_read >= (128u << 10)) {
++                        if (pinned_video && (!direct_video || buffered) && i < 8 && nbytes_to_read >= (128u << 10)) {
+                             pinned = window_buffer.acquire(dst_tensor->buffer, video_strip);
+                         }
+                         for (size_t pos = 0; pos < nbytes_to_read;) {
+                             const auto chunk = pinned ? std::min(nbytes_to_read - pos, video_strip) : nbytes_to_read;
+                             const void* data = mapped + pos;
+                             if (pinned) {
+-                                std::memcpy(pinned, data, chunk);
++#ifdef _WIN32
++                                if (!buffered || !cursor.read(*mmapped, tensor_storage.offset + pos, pinned, chunk))
++#endif
++                                {
++                                    std::memcpy(pinned, data, chunk);
++                                }
+                                 data = pinned;
+                             }
+                             std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
+@@ -1488,13 +1606,7 @@
+                     constexpr size_t upload_window = staged_upload_window;
+                     const bool half = qwen_stream && tensor_storage.type == GGML_TYPE_BF16 &&
+                                       dst_tensor->type == GGML_TYPE_F16 && nbytes_to_read % 2 == 0;
+-                    // The custom GGML build stores E4M3/E5M2 natively. Upstream
+-                    // expands these encodings and must still use its converter.
+-                    bool direct = !tensor_storage.is_f8_e4m3 && !tensor_storage.is_f8_e5m2;
+-#ifndef SD_USE_UPSTREAM_GGML
+-                    direct |= qwen_stream && ((tensor_storage.is_f8_e4m3 && dst_tensor->type == GGML_TYPE_F8_E4M3) ||
+-                                             (tensor_storage.is_f8_e5m2 && dst_tensor->type == GGML_TYPE_F8_E5M2));
+-#endif
++                    const bool direct = plain || (qwen_stream && native_fp8);
+                     if (!mmapped && !is_zip && staged_upload && (nbytes_to_read > upload_window ||
+                         (qwen_stream && nbytes_to_read >= 65536)) &&
+                         dst_tensor->buffer && !ggml_backend_buffer_is_host(dst_tensor->buffer) &&
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -1,5 +1,6 @@
+ #include "core/wan_activation_spill.h"
+ #include "model_manager.h"
++#include "core/wildimage_h3_io.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -686,6 +687,7 @@
+         size_t staged_blocks = 0;
+ #if defined(_WIN32) && defined(_MSC_VER)
+         MiniMaxMappedReadAhead ahead;
++        bool buffered_upload = false;
+         if (enable_mmap_ && !writable_mmap_ && !prefetch_disabled_ && n_threads_ >= 3 &&
+             sd_backend_is(compute_backend, "CUDA") && target_states.size() >= 4 &&
+             wildimage_ram::budget().remaining() >= (512u << 20) &&
+@@ -695,8 +697,12 @@
+             const auto memory = wildimage_ram::system_memory();
+             if (memory.available > std::max<uint64_t>(memory.total / 10, 5 * wildimage_ram::GiB)) {
+                 try {
+-                    for (auto* state : target_states) ahead.add(state->tensor);
+-                    ahead.start(n_threads_);
++                    buffered_upload = staging_buft == ggml_backend_get_default_buffer_type(compute_backend) &&
++                                              wildimage_h3_io::buffered_upload();
++                    if (!buffered_upload) {
++                        for (auto* state : target_states) ahead.add(state->tensor);
++                        ahead.start(n_threads_);
++                    }
+                 } catch (const std::bad_alloc&) {
+                     // The normal upload path needs no read-ahead metadata.
+                 }
+@@ -738,11 +744,24 @@
+                 return false;
+             }
+             ggml_backend_buffer_set_usage(compute_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            bool streamed = false;
++#if defined(_WIN32) && defined(_MSC_VER)
++            if (buffered_upload) {
++                try {
++                    std::vector<std::pair<ggml_tensor*, ggml_tensor*>> transfers;
++                    transfers.reserve(staged_tensors.size());
++                    for (const auto& item : staged_tensors) transfers.emplace_back(item.first->tensor, item.second);
++                    streamed = model_loader_.stage_mapped_cuda(transfers);
++                } catch (const std::bad_alloc&) {
++                    // Optional transfer metadata was unavailable. Use the original mapping.
++                }
++            }
++#endif
+             for (auto& staged_tensor : staged_tensors) {
+                 TensorState* state          = staged_tensor.first;
+                 ggml_tensor* managed_tensor = state->tensor;
+                 ggml_tensor* staging_tensor = staged_tensor.second;
+-                ggml_backend_tensor_copy(managed_tensor, staging_tensor);
++                if (!streamed) ggml_backend_tensor_copy(managed_tensor, staging_tensor);
+ #if defined(_WIN32) && defined(_MSC_VER)
+                 ahead.advance(ggml_nbytes(managed_tensor));
+ #endif
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -56,6 +56,7 @@
+ 
+ #include "name_conversion.h"
+ #include "core/wildimage_h3_preview.h"
++#include "core/wildimage_h3_io.h"
+ #include "runtime/latent-preview.h"
+ 
+ #include <atomic>
+@@ -2481,7 +2482,17 @@
+     const bool batch_cfg_backend_ok = true;
+ #endif
+ 
++#ifdef _WIN32
++    wildimage_h3_io::DecoderHint decoder_hint;
++    const bool hint_decoder = packed_h3 && enable_mmap && !disable_prefetch && n_threads > 1 &&
++                              wildimage_ram::budget().stage_components && model_manager &&
++                              std::getenv("WILDLLAMA_VIDEO_PROGRESS") &&
++                              sd_backend_is(backend_for(SDBackendModule::DIFFUSION), "CUDA");
++#endif
+     auto denoise = [&](const sd::Tensor<float>& x, float sigma, int step) -> sd::guidance::GuiderOutput {
++#ifdef _WIN32
++        const int64_t hint_start = hint_decoder ? ggml_time_us() : 0;
++#endif
+         if (get_cancel_flag() == SD_CANCEL_ALL) {
+             LOG_VERBOSE("cancelling generation");
+             return {};
+@@ -2939,6 +2950,14 @@
+             preview_image(step, denoised, version, preview.mode, preview.callback, preview.data, false);
+         }
+         report_sample_progress(step, steps, terminal_sigma_is_zero, &last_progress_us);
++#ifdef _WIN32
++        if (hint_decoder && get_cancel_flag() != SD_CANCEL_ALL) {
++            const auto* plan = wild_h3::active;
++            const auto left = wildimage_h3_io::remaining_calls(steps, step, plan ? plan->windows.size() : 1,
++                                                              plan ? plan->index : 0, plan && plan->motion);
++            decoder_hint.offer(model_manager->loader(), left, ggml_time_us() - hint_start);
++        }
++#endif
+         // Spectrum writes its next extrapolation into the previous prediction's storage.
+         output.pred = cache_runtime.spectrum_enabled ? denoised : std::move(denoised);
+         if (live_preview.requested() && !output.pred.empty() && output.pred.dim() == 5) {

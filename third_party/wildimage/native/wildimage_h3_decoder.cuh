@@ -2,6 +2,10 @@
 #include "core/wildimage_h3_decoder.h"
 #include <cstring>
 #include <cublas_v2.h>
+#include <cublasLt.h>
+#include <cstdlib>
+#include <memory>
+#include <new>
 
 namespace wildimage_h3_decoder {
     // Keep the two separate 32-channel reductions and every original
@@ -100,6 +104,80 @@ namespace wildimage_h3_decoder {
                !node->view_src && ggml_is_contiguous(node) && !std::memcmp(node->ne, expected.ne, sizeof(expected.ne));
     }
 
+#if CUBLAS_VERSION == 131100
+    // Standard H3 video tiles carry 7 x 16 x 16 positions and 5 global
+    // tokens. Stay on the original half accumulator, with one K reduction
+    // and no workspace. The handle and descriptors never own tensor data.
+    struct TileGemm {
+        cublasLtMatmulDesc_t op = nullptr;
+        cublasLtMatrixLayout_t w = nullptr, x = nullptr, y = nullptr;
+        cublasLtMatmulAlgo_t algo{};
+        bool ready = false;
+        ~TileGemm() {
+            if (y) cublasLtMatrixLayoutDestroy(y);
+            if (x) cublasLtMatrixLayoutDestroy(x);
+            if (w) cublasLtMatrixLayoutDestroy(w);
+            if (op) cublasLtMatmulDescDestroy(op);
+        }
+
+        void choose(cublasLtHandle_t h, cublasLtMatmulPreference_t pref, int n, int k, int tile) {
+            const auto trans = CUBLAS_OP_T;
+            if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_16F, CUDA_R_16F) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatrixLayoutCreate(&w, CUDA_R_16F, k, n, k) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatrixLayoutCreate(&x, CUDA_R_16F, k, 1797, k) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatrixLayoutCreate(&y, CUDA_R_16F, n, 1797, n) != CUBLAS_STATUS_SUCCESS) return;
+            int count = 0;
+            cublasLtMatmulHeuristicResult_t options[12]{};
+            if (cublasLtMatmulAlgoGetHeuristic(h, op, w, x, y, y, pref, 12, options, &count) != CUBLAS_STATUS_SUCCESS) return;
+            for (int i = 0; i < count; ++i) {
+                const auto& option = options[i];
+                if (option.state != CUBLAS_STATUS_SUCCESS || option.workspaceSize) continue;
+                auto match = [&](cublasLtMatmulAlgoConfigAttributes_t field, int want) {
+                    int val = -1;
+                    size_t written = 0;
+                    return cublasLtMatmulAlgoConfigGetAttribute(&option.algo, field, &val, sizeof(val), &written) ==
+                           CUBLAS_STATUS_SUCCESS && written == sizeof(val) && val == want;
+                };
+                if (match(CUBLASLT_ALGO_CONFIG_TILE_ID, tile) && match(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, 1) &&
+                    match(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, CUBLASLT_REDUCTION_SCHEME_NONE)) {
+                    algo = option.algo;
+                    ready = true;
+                    break;
+                }
+            }
+        }
+    };
+    struct TilePlans {
+        cublasLtHandle_t h = nullptr;
+        int device = -1;
+        TileGemm in, out, attention;
+
+        explicit TilePlans(int id) : device(id) {
+            const char* opt = std::getenv("WILDIMAGE_H3_DECODER_LT");
+            int sms = 0;
+            if ((opt && opt[0] == '0') || cublasLtGetVersion() != 131100 ||
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, id) != cudaSuccess || sms != 36 ||
+                cublasLtCreate(&h) != CUBLAS_STATUS_SUCCESS) return;
+            cublasLtMatmulPreference_t pref = nullptr;
+            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return;
+            uint32_t align = 16;
+            for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                              CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
+                if (cublasLtMatmulPreferenceSetAttribute(pref, attr, &align, sizeof(align)) != CUBLAS_STATUS_SUCCESS) {
+                    cublasLtMatmulPreferenceDestroy(pref);
+                    return;
+                }
+            }
+            in.choose(h, pref, 16384, 2048, CUBLASLT_MATMUL_TILE_128x160);
+            out.choose(h, pref, 2048, 8192, CUBLASLT_MATMUL_TILE_128x208);
+            attention.choose(h, pref, 2048, 2048, CUBLASLT_MATMUL_TILE_128x144);
+            cublasLtMatmulPreferenceDestroy(pref);
+        }
+        ~TilePlans() { if (h) cublasLtDestroy(h); }
+    };
+#endif
+
     static ggml_status linear_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
         const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(e->backend));
         const auto query = reinterpret_cast<ggml_ext_gpu_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_gpu_blas_v1"));
@@ -110,6 +188,33 @@ namespace wildimage_h3_decoder {
         const auto* x = y->src[1];
         const half alpha = 1.f, beta = 0.f;
         const int k = int(w->ne[0]), n = int(w->ne[1]);
+#if CUBLAS_VERSION == 131100
+        if (x->ne[1] == 1797 && (n == 2048 || n == 16384) &&
+            ((uintptr_t(w->data) | uintptr_t(x->data) | uintptr_t(y->data)) & 15u) == 0) {
+            cudaStream_t stream = nullptr;
+            int id = -1;
+            if (cudaGetDevice(&id) == cudaSuccess &&
+                cublasGetStream(static_cast<cublasHandle_t>(handle), &stream) == CUBLAS_STATUS_SUCCESS) {
+                // Never allocate descriptors or ask the heuristics engine during graph capture.
+                static thread_local std::unique_ptr<TilePlans> plans;
+                if (!plans) {
+                    cudaStreamCaptureStatus capture{};
+                    if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone)
+                        plans.reset(new (std::nothrow) TilePlans(id));
+                }
+                if (plans && id == plans->device) {
+                    auto& p = n == 16384 ? plans->in : k == 8192 ? plans->out : plans->attention;
+                    if (p.ready) {
+                        const auto lt = cublasLtMatmul(plans->h, p.op, &alpha, w->data, p.w, x->data, p.x, &beta,
+                                                       y->data, p.y, y->data, p.y, &p.algo, nullptr, 0, stream);
+                        if (lt == CUBLAS_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+                        if (lt != CUBLAS_STATUS_NOT_SUPPORTED) return GGML_STATUS_FAILED;
+                        p.ready = false;
+                    }
+                }
+            }
+        }
+#endif
         const auto status = cublasGemmEx(static_cast<cublasHandle_t>(handle), CUBLAS_OP_T, CUBLAS_OP_N,
                                          n, int(x->ne[1]), k, &alpha, w->data, CUDA_R_16F, k,
                                          x->data, CUDA_R_16F, k, &beta, y->data, CUDA_R_16F, n,

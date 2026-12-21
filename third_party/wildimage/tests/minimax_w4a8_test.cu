@@ -149,7 +149,11 @@ static void compare(int rows, int n, int k, bool with_bias, bool force_stripe = 
 int main() {
 #if CUDART_VERSION >= 12000
     using wildimage_h3_w4::scratch_bytes;
-    if (scratch_bytes(4095, 7168, 5376) || scratch_bytes(4096, 5376, 4096) ||
+    if (scratch_bytes(1023, 7168, 5376) || scratch_bytes(4096, 5376, 4096) ||
+        !scratch_bytes(1024, 7168, 5376) || !scratch_bytes(2048, 28672, 5376) ||
+        scratch_bytes(1024, 28672, 5376) != 18u * 84 * sizeof(wildimage_h3_w4::Slice) ||
+        scratch_bytes(2049, 28672, 5376) != 32u * 84 * sizeof(wildimage_h3_w4::Slice) ||
+        !scratch_bytes(4095, 5376, 14336) || scratch_bytes(65535 * 32 + 1, 5376, 14336) ||
         scratch_bytes(4096, 7167, 5376) || !scratch_bytes(4096, 7168, 5376) ||
         !scratch_bytes(32750, 5376, 7168) || !scratch_bytes(8192, 28672, 5376) ||
         scratch_bytes(8192, 5376, 14336) != 53760U * 1024) return 1;
