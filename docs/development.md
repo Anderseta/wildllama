@@ -216,8 +216,12 @@ At 15 proposals with one GPU-backed slot and a physical batch of at least
 tokens, then up to 127 after a complete match. Misses use DFlash-2. An
 index uses up to 512 KiB per slot and contains only input offsets.
 Use `WILDLLAMA_MUSE_LOOKUP=0` to disable this path or
-`WILDLLAMA_MUSE_TOPK=0` to disable the exact top-k shortlist. Both
-are process settings. By default `LLAMA_ARG_CTX_CHECKPOINTS` retains
+`WILDLLAMA_MUSE_TOPK=0` to disable the exact top-k shortlist.
+For dense IQ3_S tiles of 9–16 tokens on SM 12.0, the Muse process also
+stages a 2 KiB codebook per thread block and unpacks high bits and scales
+from register words. Set `WILDLLAMA_MUSE_GRID=0` to use the ordinary
+kernel. These are process settings.
+By default `LLAMA_ARG_CTX_CHECKPOINTS` retains
 up to eight sliding-window snapshots for prompt reuse.
 
 ## NemoChonk Nano (optional)

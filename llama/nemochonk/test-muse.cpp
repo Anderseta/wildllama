@@ -21,6 +21,25 @@ int main() {
         }
     }
 
+    // The shared-grid kernel loads the high bits and local scales as words.
+    // Include nonzero neighbouring bytes to catch spills between fields.
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t word = (0xa56c59b3u & ~(255u << (8*i))) | (byte << (8*i));
+            for (int t = 0; t < 4; ++t) {
+                const unsigned high = (word >> t) >> (8*i);
+                if ((high & 1u) != ((byte >> t) & 1u) || ((high >> 4) & 1u) != ((byte >> (4+t)) & 1u)) {
+                    return 10;
+                }
+            }
+            for (int nibble = 0; nibble < 2; ++nibble) {
+                if (((word >> (4*(2*i+nibble))) & 15u) != ((byte >> (4*nibble)) & 15u)) {
+                    return 11;
+                }
+            }
+        }
+    }
+
     common_muse_lookup lookup;
     llama_tokens prompt(512);
     std::iota(prompt.begin(), prompt.end(), 11);

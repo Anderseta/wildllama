@@ -99,7 +99,7 @@ if ($LASTEXITCODE) { throw "Muse lookup or IQ3_S sign test failed (case $LASTEXI
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 $receipt = [ordered]@{release=$tag; revision=$head; patch_sha256=(Get-FileHash -LiteralPath $patch).Hash.ToLowerInvariant()
     cuda_architectures=$env:WILDLLAMA_CUDA_ARCHITECTURES; files=[ordered]@{}
-    environment=@('LLAMA_ARG_MOE_CACHE_CPU_SHARE','WILDLLAMA_NEMO_THREADS','WILDLLAMA_NEMO_LOOKUP','WILDLLAMA_MUSE_TOPK',
+    environment=@('LLAMA_ARG_MOE_CACHE_CPU_SHARE','WILDLLAMA_NEMO_THREADS','WILDLLAMA_NEMO_LOOKUP','WILDLLAMA_MUSE_TOPK','WILDLLAMA_MUSE_GRID',
         'WILDLLAMA_MUSE_DRAFT_RESERVED','LLAMA_ARG_CTX_CHECKPOINTS','LLAMA_ARG_SPEC_DRAFT_SAMPLING')}
 foreach ($file in @('ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll','ggml.dll','llama.dll','mtmd.dll',
                     'llama-common.dll','llama-server-impl.dll','llama-server.exe')) {

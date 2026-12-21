@@ -119,15 +119,20 @@ func TestMuseGlimmerNativeControls(t *testing.T) {
 		MuseGlimmerEffort("qwen4exp", "reasoning_effort xhigh") || MuseGlimmerEffort(MuseGlimmerArchitecture, "older template") {
 		t.Fatal("architecture or effort detection")
 	}
-	for _, key := range []string{"LLAMA_ARG_SPEC_DRAFT_SAMPLING", "LLAMA_ARG_N_GPU_LAYERS_DRAFT", "LLAMA_ARG_SPEC_DRAFT_N_UBATCH", "LLAMA_ARG_CTX_CHECKPOINTS", "WILDLLAMA_MUSE_TOPK"} {
+	for _, key := range []string{"LLAMA_ARG_SPEC_DRAFT_SAMPLING", "LLAMA_ARG_N_GPU_LAYERS_DRAFT", "LLAMA_ARG_SPEC_DRAFT_N_UBATCH", "LLAMA_ARG_CTX_CHECKPOINTS", "WILDLLAMA_MUSE_TOPK", "WILDLLAMA_MUSE_GRID"} {
 		t.Setenv(key, "")
 	}
 	launch := llamaServerLaunchConfig{opts: api.DefaultOptions(), modelArch: MuseGlimmerArchitecture, draftType: draftTypeDFlash2, museDraftBytes: 1573620736,
 		gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}}, config: LlamaServerConfig{DraftModelPath: "assistant"}}
 	env := map[string]string{"LLAMA_ARG_FIT_TARGET": "192"}
 	launch.setMuseEnvironment(env)
-	if env["WILDLLAMA_MUSE_DRAFT_RESERVED"] != "1" || env["WILDLLAMA_MUSE_TOPK"] != "1" || env["LLAMA_ARG_CTX_CHECKPOINTS"] != "8" || env["LLAMA_ARG_SPEC_DRAFT_SAMPLING"] != "probabilistic" || env["LLAMA_ARG_FIT_TARGET"] != "2141" || env["LLAMA_ARG_N_GPU_LAYERS_DRAFT"] != "all" || env["LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"] != "" {
+	if env["WILDLLAMA_MUSE_DRAFT_RESERVED"] != "1" || env["WILDLLAMA_MUSE_TOPK"] != "1" || env["WILDLLAMA_MUSE_GRID"] != "1" || env["LLAMA_ARG_CTX_CHECKPOINTS"] != "8" || env["LLAMA_ARG_SPEC_DRAFT_SAMPLING"] != "probabilistic" || env["LLAMA_ARG_FIT_TARGET"] != "2141" || env["LLAMA_ARG_N_GPU_LAYERS_DRAFT"] != "all" || env["LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"] != "" {
 		t.Fatalf("draft setup %v", env)
+	}
+	env = map[string]string{"WILDLLAMA_MUSE_GRID": "0"}
+	launch.setMuseEnvironment(env)
+	if env["WILDLLAMA_MUSE_GRID"] != "0" {
+		t.Fatal("explicit grid preference was overwritten")
 	}
 	launch.opts.NumGPU = 0
 	env = map[string]string{"LLAMA_ARG_FIT_TARGET": "192"}

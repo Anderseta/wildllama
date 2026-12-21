@@ -115,6 +115,7 @@ func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) 
 	}
 	setDefault("LLAMA_ARG_IMAGE_MAX_TOKENS", "4096")
 	setDefault("WILDLLAMA_MUSE_TOPK", "1")
+	setDefault("WILDLLAMA_MUSE_GRID", "1")
 	// The partial SWA state costs ~79 MiB per snapshot at batch 256.
 	// Keep several recent prompt boundaries without growing to 2.5 GiB.
 	setDefault("LLAMA_ARG_CTX_CHECKPOINTS", "8")
