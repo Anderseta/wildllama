@@ -1,0 +1,1167 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -365,7 +365,7 @@
+     find_package(CUDAToolkit REQUIRED)
+     # Keep the driver stub on downstream link lines when no driver is installed.
+     target_link_libraries(${SD_LIB} PUBLIC CUDA::cuda_driver)
+-    set_property(SOURCE src/core/ggml_extend_backend.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
++    set_property(SOURCE src/core/ggml_extend_backend.cpp src/model_loader.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
+     if (NOT SD_USE_UPSTREAM_GGML)
+         include(cmake/cutlass.cmake)
+         enable_language(CUDA)
+diff --git a/src/core/cuda/cute_attention.cu b/src/core/cuda/cute_attention.cu
+--- a/src/core/cuda/cute_attention.cu
++++ b/src/core/cuda/cute_attention.cu
+@@ -47,6 +47,8 @@
+ #include <unordered_map>
+ #include "core/wildimage_h3_tma.cuh"
+ #include "core/cuda/i8_projection.h"
++#include "core/wildimage_h3_qkv.h"
++#include "core/wildimage_h3_key.h"
+ #include "core/cuda/rope.h"
+ #include "core/ggml_extensions.h"
+ #include "ggml-ext.h"
+@@ -661,7 +663,7 @@
+ 
+ static bool h3_register_queries(ggml_backend_dev_t device, const ggml_tensor* attn) {
+     const auto* q = attn->src[0];
+-    if (q->ne[0] != 128 || q->ne[1] < 4096 || attn->src[1]->ne[1] < 4096 ||
++    if (q->ne[0] != 128 || q->ne[1] < 2048 || attn->src[1]->ne[1] < 2048 ||
+         std::strcmp(attn->name, "h3.video.flash") != 0) return false;
+     static const bool enabled = [] {
+         const auto* value = std::getenv("WILDIMAGE_H3_FLASH_REG_Q");
+@@ -724,6 +726,32 @@
+     if (!fusion_enabled())
+         return 0;
+     int offset = 0;
++#if CUDART_VERSION >= 12000
++    if (ggml_ext_op_get(graph_node(graph, first)) == sd_ggml_w4_op()) {
++        if (first + 5 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph))) return 0;
++        const auto* projection = graph_node(graph, first);
++        const auto* view = graph_node(graph, first + 1);
++        const auto* norm = graph_node(graph, first + 2);
++        const auto* mul = graph_node(graph, first + 3);
++        const auto* rope = graph_node(graph, first + 4);
++        const auto* attn = graph_node(graph, first + 5);
++        if (attn->op != GGML_OP_FLASH_ATTN_EXT || attn->src[0] != rope || norm->src[0] != view ||
++            !wildimage_h3_qkv::match(device, projection, view) || !h3_register_queries(device, attn) ||
++            !sd_cuda::rope_fusion_supports(norm, mul, rope) || !attention_selected(device, attn)) return 0;
++        const auto* reuse = std::getenv("WILDIMAGE_H3_REUSE_Q");
++        if (reuse && !std::strcmp(reuse, "0")) return 0;
++        int32_t interleaved;
++        std::memcpy(&interleaved, ggml_ext_op_attributes(rope), sizeof(interleaved));
++        ggml_tensor* inputs[] = {norm->src[0], mul->src[1], rope->src[1]};
++        ggml_ext_tensor_desc expected{};
++        if (interleaved || !wildimage_h3_key::shape(inputs, 3, norm->op_params, &expected) ||
++            std::memcmp(expected.ne, rope->ne, sizeof(expected.ne))) return 0;
++        const int tail = output_fusion(device, graph, first + 5);
++        int group;
++        if (!sd_ggml_convrot_describe(graph_node(graph, first + 4 + tail), &group) || group != 256) return 0;
++        return 5 + tail;
++    }
++#endif
+     if (ggml_ext_op_get(graph_node(graph, first)) == sd_ggml_i8_op()) {
+         if (first + 5 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)) ||
+             !sd_cuda_i8_rope_supports(device, graph_node(graph, first), graph_node(graph, first + 1),
+@@ -770,6 +798,7 @@
+     bool direct_output;
+     bool register_q;
+     bool reuse_q;
++    bool compact_q;
+ };
+ 
+ static bool attention_direct_input(const ggml_tensor* src) {
+@@ -785,7 +814,8 @@
+ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace_size, void*) {
+     auto* plan  = new AttentionPlan{};
+     *state      = plan;
+-    plan->index = ggml_ext_op_get(nodes[0]) == sd_ggml_i8_op() ? 5 : nodes[0]->op == GGML_OP_RMS_NORM ? 3
++    plan->compact_q = ggml_ext_op_get(nodes[0]) == sd_ggml_w4_op();
++    plan->index = plan->compact_q || ggml_ext_op_get(nodes[0]) == sd_ggml_i8_op() ? 5 : nodes[0]->op == GGML_OP_RMS_NORM ? 3
+                                                                                                       : 0;
+     GGML_ASSERT(plan->index < count);
+     const auto* attn    = nodes[plan->index];
+@@ -817,6 +847,10 @@
+         const size_t bytes = size_t(ggml_nelements(i < 3 ? attn->src[i] : attn)) * sizeof(half);
+         size += (bytes + 255) / 256 * 256;
+     }
++#if CUDART_VERSION >= 12000
++    if (plan->compact_q)
++        size = std::max(size, wildimage_h3_qkv::scratch(int(q->ne[1]), wildimage_h3_qkv::Kind::Query));
++#endif
+     *workspace_size = size;
+     return GGML_STATUS_SUCCESS;
+ }
+@@ -863,6 +897,14 @@
+     for (int i = 0; i < 3; ++i) {
+         const auto* src   = attn->src[i];
+         const float scale = i == 0 ? param_f32(attn, 0) : 1.0f;
++#if CUDART_VERSION >= 12000
++        if (i == 0 && plan.compact_q) {
++            if (wildimage_h3_qkv::project(stream, nodes, wildimage_h3_qkv::Kind::Query, base,
++                                          ggml_backend_buffer_get_size(execution->workspace), work[0], scale) != cudaSuccess)
++                return GGML_STATUS_FAILED;
++            continue;
++        }
++#endif
+         if (i == 0 && plan.index == 5) {
+             if (sd_cuda_i8_rope_launch(stream, nodes, work[0], scale) != cudaSuccess)
+                 return GGML_STATUS_FAILED;
+@@ -1007,6 +1049,12 @@
+     desc.custom_op = sd_ggml_i8_op();
+     desc.priority  = 400;
+     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++#if CUDART_VERSION >= 12000
++    desc.name      = "wildimage.h3_projection_attention.cuda.v1";
++    desc.custom_op = sd_ggml_w4_op();
++    desc.priority  = 480;
++    GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++#endif
+ }
+ 
+ #include "window_attention.cuh"
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -916,6 +916,19 @@
+                 if (read_outputs && !read_outputs()) {
+                     return fail_segment("output finalization");
+                 }
++                // Reuse a complete, already-resident graph only inside this
++                // execution. A segmented plan may have retired earlier weights
++                // or outputs. Never replay those plans or cache-producing tasks.
++                if (task_.next_inputs && no_return && read_outputs && !segmented && !is_multi_device() && !profile_diffusion &&
++                    session_.cache_.outputs().empty() && task_.debug_tensors.empty() && !sd_get_backend_eval_callback()) {
++                    while (task_.next_inputs()) {
++                        copy_data_to_backend_tensor(segment_graph);
++                        if (!execute_segment(segment_graph, n_threads, [] {}))
++                            return fail_segment("repeated execution");
++                        if (!read_outputs())
++                            return fail_segment("repeated readback");
++                    }
++                }
+                 if (!no_return) {
+                     output_ = read_graph_tensor(task_.output, "output");
+                     if (output_.empty()) {
+diff --git a/src/core/execution_engine.h b/src/core/execution_engine.h
+--- a/src/core/execution_engine.h
++++ b/src/core/execution_engine.h
+@@ -28,6 +28,10 @@
+         int n_threads  = 1;
+         bool no_return = false;
+         std::function<bool()> read_outputs;
++        // Optional for fixed-size inputs. After a successful read, refill
++        // the same host storage and return true to run the allocated graph
++        // again. If replay is unavailable the caller handles the next item.
++        std::function<bool()> next_inputs;
+     };
+ 
+     struct ComputeResult {
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -746,6 +746,10 @@
+         // Put a separate W4 query next to the Flash kernel. Let the packed
+         // key and value reuse one F32 projection buffer before forming Q.
+         if (packed_k && packed_v && v->view_src && ggml_ext_op_get(v->view_src) == sd_ggml_w4_op()) {
++            // Build the shared rotary table before K so even the first
++            // block can consume each long projection immediately.
++            if (v->ne[2] >= 12288 && packed_k->src[2])
++                runner_ctx->expand_graph(packed_k->src[2]);
+             runner_ctx->expand_graph(k_in);
+             runner_ctx->expand_graph(v_in);
+         }
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -264,7 +264,8 @@
+                                                      int n_threads,
+                                                      bool auto_runner_end,
+                                                      bool no_return,
+-                                                     const std::function<bool()>& read_outputs) {
++                                                     const std::function<bool()>& read_outputs,
++                                                     const std::function<bool()>& next_inputs) {
+     last_compute_status_ = GGML_STATUS_FAILED;
+     if (graph_active_) {
+         LOG_ERROR("%s does not support reentrant graph execution", get_desc().c_str());
+@@ -314,6 +315,7 @@
+         task.n_threads       = n_threads;
+         task.no_return       = no_return;
+         task.read_outputs    = read_outputs;
++        task.next_inputs     = next_inputs;
+         auto result          = execution_engine_->execute(execution_session_, task);
+         last_compute_status_ = result.status;
+         success              = result.status == GGML_STATUS_SUCCESS;
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -291,7 +291,8 @@
+                                              int n_threads,
+                                              bool auto_runner_end                      = true,
+                                              bool no_return                            = false,
+-                                             const std::function<bool()>& read_outputs = {});
++                                             const std::function<bool()>& read_outputs = {},
++                                             const std::function<bool()>& next_inputs  = {});
+ 
+     ggml_status last_compute_status() const { return last_compute_status_; }
+ 
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -829,11 +829,28 @@
+                     projections.push_back(attn->project_output(ctx, part));
+                 }
+             }
++            // can_batch verified that the slices partition the new projection
++            // in row order. It has no other consumer. Reuse only the individual
++            // slice that owns this residual, never x, a weight or an FC2 view.
++            bool compact_projection = false;
++#ifndef SD_USE_UPSTREAM_GGML
++            if (projected && !projected->view_src && !projected->data && !projected->buffer &&
++                config.audio_latent_channels > 0 && config.hidden_size == 5376 && compact_video_workspace()) {
++                SDW4Operation op{};
++                compact_projection = sd_ggml_w4_describe(projected, &op) && op.kind == SDW4Kind::W4A8;
++            }
++#endif
+             auto gate_residual = [&](ggml_tensor* base, ggml_tensor* branch, ggml_tensor* row) {
+ #ifndef SD_USE_UPSTREAM_GGML
+                 if (config.audio_latent_channels > 0 && sd_backend_is(ctx->backend, "CUDA")) {
+-                    if (auto* fused = wildimage_h3_epilogue::gate(ctx->ggml_ctx,ctx->backend,base,branch,row))
++                    if (auto* fused = wildimage_h3_epilogue::gate(ctx->ggml_ctx, ctx->backend, base, branch, row)) {
++                        if (compact_projection && projected->ne[1] >= 12288 && branch->view_src == projected) {
++                            // The original gate rounds the product before adding the base.
++                            auto* scaled = ggml_mul_inplace(ctx->ggml_ctx, branch, row);
++                            return ggml_add_inplace(ctx->ggml_ctx, scaled, base);
++                        }
+                         return fused;
++                    }
+                 }
+ #endif
+                 return ggml_add(ctx->ggml_ctx, base, ggml_mul(ctx->ggml_ctx,branch,row));
+@@ -852,10 +869,13 @@
+ #ifndef SD_USE_UPSTREAM_GGML
+                 joined = wildimage_h3_join::pack(ctx->ggml_ctx, ctx->backend, joined, split_video && residuals.size() > 2);
+ #endif
+-                // Bound FC1 scratch without partitioning attention. Align
+-                // to 16 W4A8 tiles and aim for at most four row groups.
+-                constexpr int64_t stripe = 16 * 128;
+-                const int64_t limit = (1 + (joined->ne[1] - 1) / (4 * stripe)) * stripe;
++                // Use up to four aligned stripes. Avoid a tiny second launch
++                // after 2048 rows. At large sizes a finer multiple reduces
++                // both the retained FC2 output and the final partial stripe.
++                const int64_t tokens = joined->ne[1];
++                const int64_t stripe = compact_projection && tokens >= 12288 ? 1024 : 2048;
++                const int64_t limit = compact_projection && tokens > 2048 && tokens <= 2560
++                    ? tokens : (1 + (tokens - 1) / (4 * stripe)) * stripe;
+                 auto chunks = mlp->forward_chunks(ctx, joined, limit);
+                 // Keep small text, reference and audio spans in the first stripe.
+                 // The video residual can then consume FC2 in place, without a
+diff --git a/src/model/vae/minimax_h3_audio_vae.hpp b/src/model/vae/minimax_h3_audio_vae.hpp
+--- a/src/model/vae/minimax_h3_audio_vae.hpp
++++ b/src/model/vae/minimax_h3_audio_vae.hpp
+@@ -7,6 +7,7 @@
+ 
+ #include "model/vae/audio_vae.hpp"
+ #include "model/vae/ltx_audio_vae.hpp"
++#include "core/wildimage_h3_audio.h"
+ 
+ namespace MiniMaxH3 {
+ 
+@@ -220,6 +221,37 @@
+         }
+     };
+ 
++    struct AudioActivation : public LTXV::Activation1D {
++        using LTXV::Activation1D::Activation1D;
++
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
++#ifndef SD_USE_UPSTREAM_GGML
++            static const bool enabled = [] {
++                const auto* v = std::getenv("WILDIMAGE_H3_AUDIO");
++                const auto* disabled = std::getenv("GGML_CUDA_DISABLE_FUSION");
++                return (!v || v[0] != '0') && (!disabled || !std::atoi(disabled)) &&
++                       !std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
++            }();
++            auto* filter = params["downsample.lowpass.filter"];
++            if (enabled && ctx->backend && sd_backend_is(ctx->backend, "CUDA") && !ctx->weight_adapter &&
++                up_ratio == 2 && down_ratio == 2 && up_kernel_size == 12 && down_kernel_size == 12 &&
++                filter && filter->type == GGML_TYPE_F32 && filter->ne[0] == 12 && ggml_is_vector(filter)) {
++                auto* gc = ctx->ggml_ctx;
++                if (auto* up = wildimage_h3_audio::filter(gc, ctx->backend, x, params["upsample.filter"])) {
++                    auto act = std::dynamic_pointer_cast<LTXV::SnakeBeta1D>(blocks["act"]);
++                    auto* z = act->forward(ctx, up);
++                    if (auto* cols = wildimage_h3_audio::filter(gc, ctx->backend, z)) {
++                        auto* weights = LTXV::tile_depthwise_filter_1d(ctx, filter, channels);
++                        auto* y = ggml_mul_mat(gc, cols, weights);
++                        return ggml_reshape_4d(gc, y, y->ne[0], y->ne[2], 1, 1);
++                    }
++                }
++            }
++#endif
++            return LTXV::Activation1D::forward(ctx, x);
++        }
++    };
++
+     struct AudioAMPBlock : public GGMLBlock {
+         int channels;
+ 
+@@ -229,9 +261,9 @@
+             : channels(channels) {
+             for (int i = 0; i < 3; ++i) {
+                 blocks["activations." + std::to_string(i * 2)] =
+-                    std::make_shared<LTXV::Activation1D>(channels);
++                    std::make_shared<AudioActivation>(channels);
+                 blocks["activations." + std::to_string(i * 2 + 1)] =
+-                    std::make_shared<LTXV::Activation1D>(channels);
++                    std::make_shared<AudioActivation>(channels);
+                 blocks["convs1." + std::to_string(i)] =
+                     std::make_shared<LTXV::Conv1D>(channels,
+                                                    channels,
+@@ -250,9 +282,9 @@
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+             for (int i = 0; i < 3; ++i) {
+-                auto act1 = std::dynamic_pointer_cast<LTXV::Activation1D>(
++                auto act1 = std::dynamic_pointer_cast<AudioActivation>(
+                     blocks["activations." + std::to_string(i * 2)]);
+-                auto act2 = std::dynamic_pointer_cast<LTXV::Activation1D>(
++                auto act2 = std::dynamic_pointer_cast<AudioActivation>(
+                     blocks["activations." + std::to_string(i * 2 + 1)]);
+                 auto conv1 = std::dynamic_pointer_cast<LTXV::Conv1D>(
+                     blocks["convs1." + std::to_string(i)]);
+@@ -298,7 +330,7 @@
+                 }
+                 channels = next_channels;
+             }
+-            blocks["activation_post"] = std::make_shared<LTXV::Activation1D>(channels);
++            blocks["activation_post"] = std::make_shared<AudioActivation>(channels);
+             blocks["conv_post"]       = std::make_shared<LTXV::Conv1D>(channels,
+                                                                        1,
+                                                                        7,
+@@ -325,7 +357,7 @@
+                 }
+                 x = ggml_ext_scale(ctx, sum, 1.f / num_kernels);
+             }
+-            auto activation = std::dynamic_pointer_cast<LTXV::Activation1D>(blocks["activation_post"]);
++            auto activation = std::dynamic_pointer_cast<AudioActivation>(blocks["activation_post"]);
+             auto conv_post  = std::dynamic_pointer_cast<LTXV::Conv1D>(blocks["conv_post"]);
+             return ggml_clamp(ctx->ggml_ctx,
+                               conv_post->forward(ctx, activation->forward(ctx, x)),
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -994,8 +994,8 @@
+ 
+             sd::Tensor<float> result;
+             const bool ok = decode_tiles(n_threads, input, tiling, circular_x, circular_y, silent,
+-                [&](sd::Tensor<float>& tile, bool last, int64_t total, int64_t& written, sd::Tensor<float>& overlap) {
+-                    return store_decoded_tile(tile, last, total, written, overlap, result);
++                [&](sd::Tensor<float>& tile, bool last, int64_t total, int64_t& written, sd::Tensor<float>& overlap, bool compact) {
++                    return store_decoded_tile(tile, last, total, written, overlap, result, compact);
+                 });
+             return ok ? std::move(result) : sd::Tensor<float>();
+         }
+@@ -1006,10 +1006,10 @@
+                 return std::nullopt;
+             }
+             return decode_tiles(n_threads, x, resolve_tiling_params(tiling), circular_x, circular_y, false,
+-                [&](sd::Tensor<float>& tile, bool last, int64_t total, int64_t& written, sd::Tensor<float>& overlap) {
++                [&](sd::Tensor<float>& tile, bool last, int64_t total, int64_t& written, sd::Tensor<float>& overlap, bool compact) {
+                     return emit_decoded_tile(tile, last, total, written, overlap, [&](int64_t frame) {
+                         return output.append(tile, frame, total);
+-                    });
++                    }, compact);
+                 }, &output);
+         }
+ 
+@@ -1079,7 +1079,12 @@
+                         device_tiles = false;
+                     }
+                     auto decoded = VAE::decode(n_threads, chunk, tiling, true, circular_x, circular_y, silent, false);
+-                    return store(decoded, tile.last, expected_frames, written, overlap);
++                    // A regular 4-frame patch decoder cannot return 22 frames.
++                    // Only the spatial reader packs that layout. Single-tile,
++                    // segmented and unsupported paths may still return 28.
++                    const bool compact = !decoded.empty() && decoded.dim() == 5 && config.patch_size_t == 4 &&
++                                         chunk.shape()[2] == 7 && decoded.shape()[2] == spatial_frames;
++                    return store(decoded, tile.last, expected_frames, written, overlap, compact);
+                 };
+                 const bool ok = (tile.start == 0 && tile.end == x.shape()[2])
+                     ? run(x) : run(temporal_window(x, tile.start, tile.end));
+@@ -1212,10 +1217,22 @@
+                         return false;
+                     transfer->wait();
+                     auto& pixels = transfer->pixels;
+-                    pixels.resize({spatial->ne[0], spatial->ne[1], spatial->ne[2], spatial->ne[3], 1});
+-                    ggml_backend_tensor_get(spatial, pixels.data(), 0, ggml_nbytes(spatial));
++                    static const bool compact = [] {
++                        const char* opt = std::getenv("WILDIMAGE_H3_SPATIAL_FRAMES");
++                        return !opt || opt[0] != '0';
++                    }();
++                    if (compact && input.shape()[2] == 7 && spatial->ne[2] == 28 && spatial->ne[3] == 3) {
++                        pixels.resize({spatial->ne[0], spatial->ne[1], spatial_frames, 3, 1});
++                        read_spatial_planes(pixels.data(), spatial->ne[0] * spatial->ne[1],
++                            [&](float* dst, int64_t offset, int64_t count) {
++                                ggml_backend_tensor_get(spatial, dst, offset * sizeof(float), count * sizeof(float));
++                            });
++                    } else {
++                        pixels.resize({spatial->ne[0], spatial->ne[1], spatial->ne[2], spatial->ne[3], 1});
++                        ggml_backend_tensor_get(spatial, pixels.data(), 0, ggml_nbytes(spatial));
++                    }
+                     return true;
+-                });
++                }, z.dim() == 5 ? transfer->next : std::function<bool()>{});
+                 return {};
+             }
+             if (dst) {
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -18,6 +18,10 @@
+ #include <thread>
+ #include <unordered_map>
+ #include <vector>
++
++#if defined(_WIN32) && defined(SD_USE_CUDA)
++#include <cuda_runtime_api.h>
++#endif
+ 
+ #include "core/util.h"
+ #include "core/wildimage_ram_budget.h"
+@@ -1183,6 +1187,73 @@
+     }
+ };
+ 
++#if defined(_WIN32) && defined(SD_USE_CUDA)
++// Each reader has a distinct CUDA per-thread stream, the same one used by
++// GGML for synchronous tensor writes. Read the next strip while the last one
++// is in flight. Complete all writes before the caller swaps or frees buffers.
++class VideoUpload {
++    UploadWindow extra_;
++    std::atomic<bool>& failed_;
++    uint8_t* second_ = nullptr;
++    bool tried_ = false, pending_ = false, flip_ = false;
++
++    bool drain() {
++        if (!pending_) return true;
++        pending_ = false;
++        const auto status = cudaStreamSynchronize(cudaStreamPerThread);
++        if (status == cudaSuccess) return true;
++        LOG_ERROR("H3 upload synchronization failed: %s", cudaGetErrorString(status));
++        failed_ = true;
++        return false;
++    }
++
++public:
++    explicit VideoUpload(std::atomic<bool>& failed) : failed_(failed) {}
++    ~VideoUpload() { drain(); }
++    VideoUpload(const VideoUpload&) = delete;
++    VideoUpload& operator=(const VideoUpload&) = delete;
++
++    // Only independent, ordinary CUDA tensors on a single device. The
++    // caller has checked storage type, size, layout and the destination.
++    uint8_t* next(ggml_tensor* dst, uint8_t* base, size_t capacity) {
++        if (!base || dst->view_src || !dst->data) {
++            drain();
++            return nullptr;
++        }
++        if (!tried_) {
++            tried_ = true;
++            const auto* opt = std::getenv("WILDIMAGE_H3_ASYNC_UPLOAD");
++            if (opt && opt[0] == '0') return nullptr;
++            int count = 0;
++            cudaPointerAttributes attr{};
++            if (cudaGetDeviceCount(&count) != cudaSuccess || count != 1) return nullptr;
++            // The destination already passed the ordinary CUDA buffer test.
++            if (cudaPointerGetAttributes(&attr, dst->data) != cudaSuccess) {
++                (void)cudaGetLastError();
++                return nullptr;
++            }
++            if (attr.type != cudaMemoryTypeDevice || attr.device != 0) return nullptr;
++            second_ = extra_.acquire(dst->buffer, capacity);
++        }
++        return second_ ? (flip_ ? second_ : base) : nullptr;
++    }
++
++    bool send(ggml_tensor* dst, size_t offset, const uint8_t* strip, size_t bytes) {
++        if (!drain()) return false;
++        auto* target = static_cast<uint8_t*>(dst->data) + offset;
++        const auto status = cudaMemcpyAsync(target, strip, bytes, cudaMemcpyHostToDevice, cudaStreamPerThread);
++        if (status != cudaSuccess) {
++            LOG_ERROR("H3 upload failed: %s", cudaGetErrorString(status));
++            failed_ = true;
++            return false;
++        }
++        pending_ = true;
++        flip_ = !flip_;
++        return true;
++    }
++};
++#endif
++
+ // One cursor per loader worker. Use the same bounded scratch buffers as
+ // the stream reader, with no whole-file mapping or long-lived host copy.
+ class BufferedTensorInput {
+@@ -1239,14 +1310,14 @@
+ }
+ 
+ #ifdef _WIN32
+-bool ModelLoader::stage_mapped_cuda(const std::vector<std::pair<ggml_tensor*, ggml_tensor*>>& transfers) const {
++bool ModelLoader::stage_mapped_cuda(const std::vector<std::pair<ggml_tensor*, ggml_tensor*>>& transfers,
++                                    std::future<bool>* completion) const {
+     struct Span {
+-        const MmapWrapper* file;
++        std::shared_ptr<MmapWrapper> file;
+         size_t offset;
+         ggml_tensor* dst;
+         size_t bytes;
+     };
+-    constexpr size_t strip = 2u << 20;
+     std::vector<Span> spans;
+     std::vector<std::pair<ggml_tensor*, ggml_tensor*>> other;
+     size_t total = 0;
+@@ -1264,7 +1335,7 @@
+                     if (file.is_zip || file.mapping_writable || !file.mmapped || file.mmbuffer.get() != host->buffer) continue;
+                     const uintptr_t pos = uintptr_t(host->data) - uintptr_t(file.mmapped->data());
+                     if (pos >= file.mmapped->size() || size > file.mmapped->size() - pos) break;
+-                    spans.push_back({file.mmapped.get(), pos, gpu, size});
++                    spans.push_back({file.mmapped, pos, gpu, size});
+                     matched = true;
+                     total += size;
+                     break;
+@@ -1274,55 +1345,90 @@
+         }
+         if (total < (32u << 20)) return false;
+         std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+-            return a.file == b.file ? a.offset < b.offset : std::less<const MmapWrapper*>{}(a.file, b.file);
++            return a.file == b.file ? a.offset < b.offset : std::less<const MmapWrapper*>{}(a.file.get(), b.file.get());
+         });
+     } catch (const std::bad_alloc&) {
+         return false;
+     }
+ 
+-    // Each position is written once. All participants exit before returning
+-    // to the caller, including on a failed optional read or allocation.
+-    std::mutex upload;
+-    std::atomic<bool> failed{false};
+-    std::atomic<size_t> next{0};
+-    auto run = [&]() {
++    // Retain only immutable file handles and the private staging destinations.
++    // A worker never touches the live tensor table or the loader after submission.
++    auto upload = [spans = std::move(spans), threads = n_threads_]() {
++        constexpr size_t strip = 1u << 20;
++        // Each position is written once. All participants exit before returning
++        // to the caller, including on a failed optional read or allocation.
++        std::mutex upload;
++        std::atomic<bool> failed{false};
++        std::atomic<size_t> next{0};
++        auto run = [&]() {
++            try {
++                UploadWindow window;
++#ifdef SD_USE_CUDA
++                VideoUpload transfer(failed);
++#endif
++                wildimage_h3_io::MappedCursor reader;
++                auto* buf = window.acquire(spans.front().dst->buffer, strip);
++                if (!buf) {
++                    failed = true;
++                    return;
++                }
++                while (!failed) {
++                    const size_t i = next.fetch_add(1);
++                    if (i >= spans.size()) break;
++                    const auto& span = spans[i];
++                    for (size_t pos = 0; pos < span.bytes && !failed;) {
++                        const size_t bytes = std::min(strip, span.bytes - pos);
++                        auto* dest = buf;
++#ifdef SD_USE_CUDA
++                        auto* next_strip = transfer.next(span.dst, buf, strip);
++                        if (next_strip) dest = next_strip;
++#endif
++                        if (!reader.read(*span.file, span.offset + pos, dest, bytes)) {
++                            failed = true;
++                            return;
++                        }
++#ifdef SD_USE_CUDA
++                        if (next_strip) {
++                            if (!transfer.send(span.dst, pos, next_strip, bytes)) return;
++                        } else
++#endif
++                        {
++                            std::lock_guard<std::mutex> lock(upload);
++                            ggml_backend_tensor_set(span.dst, buf, pos, bytes);
++                        }
++                        pos += bytes;
++                    }
++                }
++            } catch (...) {
++                failed = true;
++            }
++        };
++        std::array<std::thread, 3> pool;
++        const size_t n = std::min({size_t(std::max(1, threads)), spans.size(), pool.size() + 1});
+         try {
+-            UploadWindow window;
+-            wildimage_h3_io::MappedCursor reader;
+-            auto* buf = window.acquire(spans.front().dst->buffer, strip);
+-            if (!buf) {
+-                failed = true;
+-                return;
+-            }
+-            while (!failed) {
+-                const size_t i = next.fetch_add(1);
+-                if (i >= spans.size()) break;
+-                const auto& span = spans[i];
+-                for (size_t pos = 0; pos < span.bytes && !failed;) {
+-                    const size_t bytes = std::min(strip, span.bytes - pos);
+-                    if (!reader.read(*span.file, span.offset + pos, buf, bytes)) {
+-                        failed = true;
+-                        return;
+-                    }
+-                    std::lock_guard<std::mutex> lock(upload);
+-                    ggml_backend_tensor_set(span.dst, buf, pos, bytes);
+-                    pos += bytes;
+-                }
+-            }
++            for (size_t i = 1; i < n; ++i) pool[i - 1] = std::thread(run);
+         } catch (...) {
+-            failed = true;
+-        }
++            // The calling thread participates even if no helper could start.
++        }
++        run();
++        for (auto& worker : pool) if (worker.joinable()) worker.join();
++        return !failed;
+     };
+-    std::array<std::thread, 3> pool;
+-    const size_t n = std::min({size_t(std::max(1, n_threads_)), spans.size(), pool.size() + 1});
+-    try {
+-        for (size_t i = 1; i < n; ++i) pool[i - 1] = std::thread(run);
+-    } catch (...) {
+-        // The calling thread participates even if no helper could start.
+-    }
+-    run();
+-    for (auto& worker : pool) if (worker.joinable()) worker.join();
+-    if (failed) return false;
++    if (completion) {
++        if (completion->valid()) return false;
++        // Handle small tensors and converted weights on the submitting thread.
++        // No user tensor or mutable source may escape into the background job.
++        for (const auto& pair : other) ggml_backend_tensor_copy(pair.first, pair.second);
++        try {
++            *completion = std::async(std::launch::async, std::move(upload));
++            return true;
++        } catch (const std::system_error&) {
++            return false;
++        } catch (const std::bad_alloc&) {
++            return false;
++        }
++    }
++    if (!upload()) return false;
+     for (const auto& pair : other) ggml_backend_tensor_copy(pair.first, pair.second);
+     return true;
+ }
+@@ -1434,7 +1540,7 @@
+         // On Windows, DMA from a mapped file otherwise serializes page faults and
+         // driver staging under the upload lock. Let readers prepare bounded strips
+         // in parallel. Keep the direct path for small components and other models.
+-        constexpr size_t video_strip = size_t{2} << 20;
++        constexpr size_t video_strip = size_t{1} << 20;
+ #ifdef _WIN32
+         const char* video_pin_setting = std::getenv("WILDIMAGE_H3_PINNED_UPLOAD");
+         const bool h3_pinned = wan_upload && imatrix_version == VERSION_MINIMAX_H3 && n_threads > 1 &&
+@@ -1448,8 +1554,17 @@
+         constexpr bool pinned_video = false;
+         constexpr bool direct_video = false;
+ #endif
+-        // Four 2 MiB windows bound the additional pinned memory to 8 MiB.
+-        if (direct_video && pinned_video) n_threads = std::min(n_threads, 4);
++#if defined(_WIN32) && defined(SD_USE_CUDA)
++        // Under a small host budget H3 can use a buffered file instead of
++        // a mapping. Keep that policy and overlap reads with device writes
++        // without retaining a whole component or an extra copy of a tensor.
++        const bool stream_video = staged_video && imatrix_version == VERSION_MINIMAX_H3 &&
++                                  !mmapped && !is_zip && wildimage_h3_io::buffered_upload();
++#else
++        constexpr bool stream_video = false;
++#endif
++        // Up to four readers, each with at most two 1 MiB pinned windows.
++        if (stream_video || (direct_video && pinned_video)) n_threads = std::min(n_threads, 4);
+         last_n_threads = n_threads;
+ 
+         std::atomic<size_t> tensor_idx(0);
+@@ -1479,7 +1594,7 @@
+                     const char* native = std::getenv("WILDIMAGE_QWEN_NATIVE_READS");
+                     const bool fast = target_tensor_names && imatrix_version == VERSION_QWEN_IMAGE_2_1 &&
+                                       (!native || native[0] != '0');
+-                    if (!file.open(std::filesystem::u8path(file_path), fast)) {
++                    if (!file.open(std::filesystem::u8path(file_path), fast || stream_video)) {
+                         LOG_ERROR("failed to open '%s'", file_path.c_str());
+                         failed = true;
+                         return;
+@@ -1487,6 +1602,9 @@
+                 }
+ 
+                 UploadWindow window_buffer;
++#if defined(_WIN32) && defined(SD_USE_CUDA)
++                VideoUpload transfer(failed);
++#endif
+ #ifdef _WIN32
+                 wildimage_h3_io::MappedCursor cursor;
+ #endif
+@@ -1554,8 +1672,8 @@
+                         std::strncmp(ggml_backend_buffer_name(dst_tensor->buffer), "CUDA", 4) == 0 &&
+                         tensor_storage.type == dst_tensor->type && !tensor_storage.is_f64 && !tensor_storage.is_i64 &&
+                         (plain || (buffered && native_fp8)) && nbytes_to_read == ggml_nbytes(dst_tensor)) {
+-                        // The synchronous GGML upload consumes these immutable bytes before returning.
+-                        // Do not materialize a second, tensor-sized host buffer for each worker.
++                        // The destination belongs to this worker until it exits. Validate the
++                        // complete source span before starting even the first partial write.
+                         if (tensor_storage.offset >= mmapped->size() || nbytes_to_read > mmapped->size() - tensor_storage.offset) {
+                             LOG_ERROR("mapped tensor exceeds file bounds: '%s'", tensor_storage.name.c_str());
+                             failed = true;
+@@ -1572,6 +1690,17 @@
+                         for (size_t pos = 0; pos < nbytes_to_read;) {
+                             const auto chunk = pinned ? std::min(nbytes_to_read - pos, video_strip) : nbytes_to_read;
+                             const void* data = mapped + pos;
++#if defined(_WIN32) && defined(SD_USE_CUDA)
++                            if (buffered && pinned) {
++                                if (auto* next_strip = transfer.next(dst_tensor, pinned, video_strip)) {
++                                    if (!cursor.read(*mmapped, tensor_storage.offset + pos, next_strip, chunk))
++                                        std::memcpy(next_strip, data, chunk);
++                                    if (!transfer.send(dst_tensor, pos, next_strip, chunk)) return;
++                                    pos += chunk;
++                                    continue;
++                                }
++                            }
++#endif
+                             if (pinned) {
+ #ifdef _WIN32
+                                 if (!buffered || !cursor.read(*mmapped, tensor_storage.offset + pos, pinned, chunk))
+@@ -1591,7 +1720,7 @@
+                     }
+ 
+                     // Some staged components intentionally use buffered file I/O.
+-                    // Each worker needs only one transfer window for unchanged weights.
++                    // Reuse the transfer windows across all unchanged weights.
+                     // Split CUDA buffers and tensors that require conversion keep their own loaders.
+                     auto grow_scratch = [staged_upload](auto& storage, size_t bytes) {
+                         if (bytes <= storage.size()) return;
+@@ -1603,12 +1732,12 @@
+                         }
+                         storage.resize(bytes);
+                     };
+-                    constexpr size_t upload_window = staged_upload_window;
++                    const size_t upload_window = stream_video ? video_strip : staged_upload_window;
+                     const bool half = qwen_stream && tensor_storage.type == GGML_TYPE_BF16 &&
+                                       dst_tensor->type == GGML_TYPE_F16 && nbytes_to_read % 2 == 0;
+-                    const bool direct = plain || (qwen_stream && native_fp8);
++                    const bool direct = plain || ((qwen_stream || stream_video) && native_fp8);
+                     if (!mmapped && !is_zip && staged_upload && (nbytes_to_read > upload_window ||
+-                        (qwen_stream && nbytes_to_read >= 65536)) &&
++                        ((qwen_stream || stream_video) && nbytes_to_read >= 65536)) &&
+                         dst_tensor->buffer && !ggml_backend_buffer_is_host(dst_tensor->buffer) &&
+                         ((direct && tensor_storage.type == dst_tensor->type) || (half && direct)) &&
+                         nbytes_to_read == ggml_nbytes(dst_tensor) && !tensor_storage.is_f64 && !tensor_storage.is_i64) {
+@@ -1616,7 +1745,7 @@
+                         if (std::strncmp(name, "CUDA", 4) == 0 && name[4] >= '0' && name[4] <= '9' &&
+                             name[4 + std::strspn(name + 4, "0123456789")] == '\0') {
+                             uint8_t* part = nullptr;
+-                            if (qwen_pin && i < 8 && (window_buffer.tried || nbytes_to_read >= upload_window)) {
++                            if ((qwen_pin || stream_video) && i < 8 && (window_buffer.tried || nbytes_to_read >= upload_window)) {
+                                 if (!window_buffer.tried) decltype(read_buffer){}.swap(read_buffer);
+                                 part = window_buffer.acquire(dst_tensor->buffer, upload_window);
+                             }
+@@ -1632,17 +1761,28 @@
+                             for (size_t at = 0; at < nbytes_to_read && !failed; at += upload_window) {
+                                 const size_t count = std::min(upload_window, nbytes_to_read - at);
+                                 t0 = ggml_time_ms();
+-                                if (!file.read(reinterpret_cast<char*>(part), count)) {
++                                auto* dest = part;
++#if defined(_WIN32) && defined(SD_USE_CUDA)
++                                auto* pending = stream_video && window_buffer.memory && wildimage_h3_io::device_buffer(dst_tensor->buffer)
++                                    ? transfer.next(dst_tensor, part, upload_window) : nullptr;
++                                if (pending) dest = pending;
++#endif
++                                if (!file.read(reinterpret_cast<char*>(dest), count)) {
+                                     LOG_ERROR("incomplete buffered CUDA upload: '%s'", tensor_storage.name.c_str());
+                                     failed = true;
+                                     break;
+                                 }
+                                 read_time_ms.fetch_add(ggml_time_ms() - t0);
+-                                if (half) qwen_bf16_to_half(part, count);
++                                if (half) qwen_bf16_to_half(dest, count);
+                                 t0 = ggml_time_ms();
++#if defined(_WIN32) && defined(SD_USE_CUDA)
++                                if (pending) {
++                                    if (!transfer.send(dst_tensor, at, dest, count)) return;
++                                } else
++#endif
+                                 {
+                                     std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
+-                                    ggml_backend_tensor_set(dst_tensor, part, at, count);
++                                    ggml_backend_tensor_set(dst_tensor, dest, at, count);
+                                 }
+                                 copy_to_backend_time_ms.fetch_add(ggml_time_ms() - t0);
+                                 bytes_processed.fetch_add(count);
+diff --git a/src/model_loader.h b/src/model_loader.h
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -3,6 +3,7 @@
+ 
+ #include <cstdint>
+ #include <filesystem>
++#include <future>
+ #include <map>
+ #include <memory>
+ #include <set>
+@@ -165,7 +166,10 @@
+     }
+     void release_unused_readonly_maps();
+ #ifdef _WIN32
+-    bool stage_mapped_cuda(const std::vector<std::pair<ggml_tensor*, ggml_tensor*>>& transfers) const;
++    // If a completion is requested, success means every destination will be
++    // ready only after its future returns true. The caller owns these buffers.
++    bool stage_mapped_cuda(const std::vector<std::pair<ggml_tensor*, ggml_tensor*>>& transfers,
++                           std::future<bool>* completion = nullptr) const;
+ #endif
+     void process_model_files(bool enable_mmap = false, bool writable_mmap = true);
+     std::vector<MmapTensorStore> mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
+diff --git a/src/model_manager.h b/src/model_manager.h
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -90,6 +90,8 @@
+         ggml_backend_event_t event      = nullptr;
+         bool submitted                  = false;
+         std::vector<std::unique_ptr<ComputeStagingBlock>> staging_blocks;
++        // Construct last so a pending transfer cannot outlive its destinations.
++        std::future<bool> mapped_upload;
+     };
+ 
+     struct RuntimeResidency {
+@@ -138,7 +140,7 @@
+ 
+     ggml_backend_t prefetch_backend_for(ggml_backend_t compute_backend);
+     bool populate_prefetch_block(PrefetchBlock& block);
+-    void synchronize_prefetch_block(PrefetchBlock& block);
++    bool synchronize_prefetch_block(PrefetchBlock& block);
+     void free_prefetch_block(PrefetchBlock& block);
+     void clear_all_prefetched_params();
+     void release_prefetch();
+diff --git a/src/model_manager_prefetch.cpp b/src/model_manager_prefetch.cpp
+--- a/src/model_manager_prefetch.cpp
++++ b/src/model_manager_prefetch.cpp
+@@ -1,4 +1,6 @@
+ #include "model_manager.h"
++#include "core/wildimage_h3_io.h"
++#include <cstdlib>
+ 
+ #include <algorithm>
+ #include <utility>
+@@ -28,7 +30,15 @@
+     return transfer_backend;
+ }
+ 
+-void ModelManager::synchronize_prefetch_block(PrefetchBlock& block) {
++bool ModelManager::synchronize_prefetch_block(PrefetchBlock& block) {
++    if (block.mapped_upload.valid()) {
++        block.transfer_backend = nullptr;
++        try {
++            return block.mapped_upload.get();
++        } catch (...) {
++            return false;
++        }
++    }
+     if (block.event != nullptr) {
+         ggml_backend_event_synchronize(block.event);
+         ggml_backend_event_free(block.event);
+@@ -37,6 +47,7 @@
+         ggml_backend_synchronize(block.transfer_backend);
+     }
+     block.transfer_backend = nullptr;
++    return true;
+ }
+ 
+ void ModelManager::free_prefetch_block(PrefetchBlock& block) {
+@@ -167,6 +178,30 @@
+     }
+     auto& block     = *existing->second;
+     block.submitted = true;
++#if defined(_WIN32) && defined(_MSC_VER)
++    // A CUDA copy directly from a pageable mapping can stall the thread
++    // submitting the current graph. Prepare only the next segment, using
++    // the same bounded readers as a normal H3 upload.
++    const auto* opt = std::getenv("WILDIMAGE_H3_PREFETCH_UPLOAD");
++    if (enable_mmap_ && !writable_mmap_ && !prefetch_disabled_ && n_threads_ >= 3 &&
++        (!opt || opt[0] != '0') && wildimage_h3_io::buffered_upload() &&
++        sd_backend_is(block.compute_backend, "CUDA") && wildimage_ram::budget().remaining() >= (512u << 20) &&
++        model_loader_.get_sd_version() == VERSION_MINIMAX_H3 &&
++        std::all_of(block.states.begin(), block.states.end(), [](const TensorState* s) {
++            return ggml_backend_buffer_is_host(s->tensor->buffer);
++        })) {
++        try {
++            std::vector<std::pair<ggml_tensor*, ggml_tensor*>> transfers;
++            transfers.reserve(block.states.size());
++            for (const auto& staged : block.staging_blocks)
++                for (const auto& item : staged->staged_tensors)
++                    transfers.emplace_back(item.first->tensor, item.second);
++            if (model_loader_.stage_mapped_cuda(transfers, &block.mapped_upload)) return;
++        } catch (const std::bad_alloc&) {
++            // Use the backend upload when metadata for the optional job cannot fit.
++        }
++    }
++#endif
+     for (const auto& staging_block : block.staging_blocks) {
+         for (const auto& pair : staging_block->staged_tensors) {
+             TensorState* state          = pair.first;
+@@ -317,7 +352,12 @@
+     submit_prefetched_params(owner_id);
+     std::unique_ptr<PrefetchBlock> block = std::move(existing->second);
+     prefetch_blocks_.erase(existing);
+-    synchronize_prefetch_block(*block);
++    if (!synchronize_prefetch_block(*block)) {
++        // A partial upload must never replace resident weights. Declining
++        // activation makes the segment pipeline load normally instead.
++        free_prefetch_block(*block);
++        return false;
++    }
+ 
+     for (const auto& staging_block : block->staging_blocks) {
+         if (staging_block == nullptr) {
+diff --git a/src/core/cuda/rope.cu b/src/core/cuda/rope.cu
+--- a/src/core/cuda/rope.cu
++++ b/src/core/cuda/rope.cu
+@@ -522,3 +522,19 @@
+     }
+ 
+ }
++
++#if defined(SD_CUDA_VENDOR_CUDA) && CUDART_VERSION >= 12000
++#include "core/wildimage_h3_qkv.h"
++cudaError_t wildimage_h3_qkv::rotate(cudaStream_t stream, const float* x, const float* weight, const float* pe, half* output,
++                                    int heads, int tokens, int rot, float eps, float scale, bool key) {
++    const int rows = heads * tokens;
++    const dim3 grid(unsigned((rows + 3) / 4)), block(32, 4);
++    if (key)
++        sd_cuda::rms_norm_mul_rope_apply_fused<128, false, half, true, const float*, true><<<grid,block,0,stream>>>(
++            x, weight, pe, output, heads, tokens, rows, 128, 128 * heads, 0, rot, eps, scale);
++    else
++        sd_cuda::rms_norm_mul_rope_apply_fused<128, false, half><<<grid,block,0,stream>>>(
++            x, weight, pe, output, heads, tokens, rows, 128, 128 * heads, 0, rot, eps, scale);
++    return cudaGetLastError();
++}
++#endif
+diff --git a/src/runtime/tiling.cpp b/src/runtime/tiling.cpp
+--- a/src/runtime/tiling.cpp
++++ b/src/runtime/tiling.cpp
+@@ -4,6 +4,7 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <utility>
+ #include <vector>
+ 
+@@ -87,12 +88,14 @@
+     return tensor.shape()[0] * tensor.shape()[1];
+ }
+ 
+-static sd::Tensor<float> sd_tensor_split_2d(const sd::Tensor<float>& input, int width, int height, int x, int y) {
++static void sd_tensor_split_2d(sd::Tensor<float>& output, const sd::Tensor<float>& input,
++                               int width, int height, int x, int y) {
+     GGML_ASSERT(input.dim() >= 4);
+     std::vector<int64_t> output_shape = input.shape();
+     output_shape[0]                   = width;
+     output_shape[1]                   = height;
+-    sd::Tensor<float> output(std::move(output_shape));
++    if (output.empty()) output = sd::Tensor<float>(std::move(output_shape));
++    else GGML_ASSERT(output.shape() == output_shape);
+     int64_t input_width  = input.shape()[0];
+     int64_t input_height = input.shape()[1];
+     int64_t input_plane  = sd_tensor_plane_size(input);
+@@ -110,7 +113,6 @@
+             }
+         }
+     }
+-    return output;
+ }
+ 
+ static void sd_tensor_merge_2d(const sd::Tensor<float>& input,
+@@ -236,58 +238,88 @@
+     // single worker preserves the exact spatial accumulation order.
+     TileReadback transfer;
+     bool pipeline = bool(read_tile) && !chunks;
+-    for (const auto& y : tiles_y) {
+-        for (const auto& x : tiles_x) {
+-            int64_t t1       = ggml_time_ms();
+-            auto input_tile  = sd_tensor_split_2d(input, input_tile_width, input_tile_height, x.offset * scale_in, y.offset * scale_in);
+-            if (video && tile_count > 0) LOG_INFO("wildvideo tile %d/%d", tile_count, num_tiles);
+-            int64_t written = 0;
+-            auto merge = [&](const sd::Tensor<float>& tile, int64_t first_frame, int64_t total_frames) {
+-                const int64_t frames = tile.dim() > 2 ? tile.shape()[2] : 1;
+-                if (tile.dim() < (chunks ? 3 : 2) || tile.shape()[0] != output_tile_width || tile.shape()[1] != output_tile_height ||
+-                    first_frame != written || total_frames <= written || frames <= 0 ||
+-                    frames > total_frames - written) return false;
+-                auto shape = tile.shape();
+-                shape[0] = output_width;
+-                shape[1] = output_height;
+-                if (shape.size() > 2) shape[2] = total_frames;
+-                if (output.empty()) {
+-                    output = sd::Tensor<float>(std::move(shape));
+-                } else if (output.shape() != shape) {
+-                    return false;
++    while (tile_count < num_tiles) {
++        auto x = tiles_x[tile_count % tiles_x.size()];
++        auto y = tiles_y[tile_count / tiles_x.size()];
++        int64_t t1       = ggml_time_ms();
++        sd::Tensor<float> input_tile;
++        auto read_input = [&] {
++            sd_tensor_split_2d(input_tile, input, input_tile_width, input_tile_height, x.offset * scale_in, y.offset * scale_in);
++        };
++        read_input();
++        if (video && tile_count > 0) LOG_INFO("wildvideo tile %d/%d", tile_count, num_tiles);
++        int64_t written = 0;
++        auto merge = [&](const sd::Tensor<float>& tile, int64_t first_frame, int64_t total_frames) {
++            const int64_t frames = tile.dim() > 2 ? tile.shape()[2] : 1;
++            if (tile.dim() < (chunks ? 3 : 2) || tile.shape()[0] != output_tile_width || tile.shape()[1] != output_tile_height ||
++                first_frame != written || total_frames <= written || frames <= 0 ||
++                frames > total_frames - written) return false;
++            auto shape = tile.shape();
++            shape[0] = output_width;
++            shape[1] = output_height;
++            if (shape.size() > 2) shape[2] = total_frames;
++            if (output.empty()) {
++                output = sd::Tensor<float>(std::move(shape));
++            } else if (output.shape() != shape) {
++                return false;
++            }
++            auto blend = [&output, &tile, x, y, scale_out, first_frame] {
++                sd_tensor_merge_2d(tile, &output, x.offset * scale_out, y.offset * scale_out,
++                                   x.overlap_before * scale_out, x.overlap_after * scale_out,
++                                   y.overlap_before * scale_out, y.overlap_after * scale_out, first_frame);
++            };
++            if (pipeline && tile_count + 1 < num_tiles) {
++                try {
++                    transfer.pending = std::async(std::launch::async, blend);
++                } catch (const std::system_error&) {
++                    pipeline = false;
++                } catch (const std::bad_alloc&) {
++                    pipeline = false;
+                 }
+-                auto blend = [&output, &tile, x, y, scale_out, first_frame] {
+-                    sd_tensor_merge_2d(tile, &output, x.offset * scale_out, y.offset * scale_out,
+-                                       x.overlap_before * scale_out, x.overlap_after * scale_out,
+-                                       y.overlap_before * scale_out, y.overlap_after * scale_out, first_frame);
++            }
++            if (!transfer.pending.valid()) blend();
++            written += frames;
++            return true;
++        };
++        if (chunks) {
++            if (!chunks(input_tile, merge) || output.empty() || written != output.shape()[2]) return {};
++        } else if (read_tile) {
++            bool valid = true;
++            static const bool replay = [] {
++                const char* opt = std::getenv("WILDIMAGE_H3_TILE_REPLAY");
++                return !opt || opt[0] != '0';
++            }();
++            if (pipeline && replay) {
++                transfer.next = [&] {
++                    if (tile_count + 1 >= num_tiles) return false;
++                    const auto& tile = transfer.pixels;
++                    if (tile.empty() || tile.dim() < 3 || !merge(tile, 0, tile.shape()[2])) {
++                        valid = false;
++                        return false;
++                    }
++                    ++tile_count;
++                    if (!silent) pretty_progress(tile_count, num_tiles, (ggml_time_ms() - t1) / 1000.0f);
++                    t1 = ggml_time_ms();
++                    x = tiles_x[tile_count % tiles_x.size()];
++                    y = tiles_y[tile_count / tiles_x.size()];
++                    written = 0;
++                    read_input();
++                    if (video) LOG_INFO("wildvideo tile %d/%d", tile_count, num_tiles);
++                    return true;
+                 };
+-                if (pipeline && tile_count + 1 < num_tiles) {
+-                    try {
+-                        transfer.pending = std::async(std::launch::async, blend);
+-                    } catch (const std::system_error&) {
+-                        pipeline = false;
+-                    } catch (const std::bad_alloc&) {
+-                        pipeline = false;
+-                    }
+-                }
+-                if (!transfer.pending.valid()) blend();
+-                written += frames;
+-                return true;
+-            };
+-            if (chunks) {
+-                if (!chunks(input_tile, merge) || output.empty() || written != output.shape()[2]) return {};
+-            } else if (read_tile) {
+-                if (!read_tile(input_tile, transfer)) return {};
+-                transfer.wait();
+-                if (transfer.pixels.empty() || transfer.pixels.dim() < 3 || !merge(transfer.pixels, 0, transfer.pixels.shape()[2])) return {};
+-            } else {
+-                auto tile = on_processing(input_tile);
+-                if (tile.empty() || !merge(tile, 0, tile.dim() > 2 ? tile.shape()[2] : 1)) return {};
+-            }
+-            ++tile_count;
+-            if (!silent) {
+-                pretty_progress(tile_count, num_tiles, (ggml_time_ms() - t1) / 1000.0f);
+-            }
++            }
++            const bool success = read_tile(input_tile, transfer);
++            transfer.next = {};
++            if (!success || !valid) return {};
++            transfer.wait();
++            if (transfer.pixels.empty() || transfer.pixels.dim() < 3 || !merge(transfer.pixels, 0, transfer.pixels.shape()[2])) return {};
++        } else {
++            auto tile = on_processing(input_tile);
++            if (tile.empty() || !merge(tile, 0, tile.dim() > 2 ? tile.shape()[2] : 1)) return {};
++        }
++        ++tile_count;
++        if (!silent) {
++            pretty_progress(tile_count, num_tiles, (ggml_time_ms() - t1) / 1000.0f);
+         }
+     }
+     return output;
+diff --git a/src/runtime/tiling.h b/src/runtime/tiling.h
+--- a/src/runtime/tiling.h
++++ b/src/runtime/tiling.h
+@@ -24,6 +24,7 @@
+ struct TileReadback {
+     sd::Tensor<float> pixels;
+     std::future<void> pending;
++    std::function<bool()> next;
+     void wait() {
+         if (pending.valid()) pending.get();
+     }
+diff --git a/src/core/cuda/w4.cu b/src/core/cuda/w4.cu
+--- a/src/core/cuda/w4.cu
++++ b/src/core/cuda/w4.cu
+@@ -9,6 +9,8 @@
+ #include "w4_mma.h"
+ #if CUDART_VERSION >= 12000
+ #include "core/wildimage_h3_w4.cuh"
++#include "core/wildimage_h3_qkv.h"
++namespace wildimage_h3_ffn { void register_cuda(ggml_backend_dev_t device); }
+ #include <cstring>
+ #endif
+ #endif
+@@ -979,5 +981,14 @@
+         d.execute              = sd_w4_cuda::execute;
+         d.destroy              = [](void* state, void*) { delete static_cast<sd_w4_cuda::Plan*>(state); };
+         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
++#if defined(SD_CUDA_W4_CUTLASS) && CUDART_VERSION >= 12000
++        wildimage_h3_qkv::register_cuda(device);
++        wildimage_h3_ffn::register_cuda(device);
++#endif
+     }
+ }
++
++#if defined(SD_CUDA_W4_CUTLASS) && CUDART_VERSION >= 12000
++#include "core/wildimage_h3_qkv.cuh"
++#include "core/wildimage_h3_ffn.cuh"
++#endif

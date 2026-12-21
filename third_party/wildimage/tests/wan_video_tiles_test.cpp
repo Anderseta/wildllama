@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // This fixture runs the host-side assembly without a GPU or model weights.
@@ -141,28 +142,37 @@ static void check_streamed_spatial_decode() {
     const auto expected = run({});
     // Simulate the MiniMax spatial decoder. The same readback is reused
     // once the previous blend has completed, including wrapped edges.
-    int submitted = 0;
+    int submitted = 0, plans = 0;
     const float* first_readback = nullptr;
-    auto pipeline = [&](bool cancel) {
-        submitted = 0;
+    auto pipeline = [&](bool cancel, bool replay) {
+        submitted = plans = 0;
         first_readback = nullptr;
         TileReader read = [&](const Tensor& tile, TileReadback& transfer) {
-            if (cancel && submitted == 2) return false; // previous blend still pending
-            const auto decoded = dense(tile);
-            transfer.wait();
-            transfer.pixels.resize(decoded.shape());
-            if (!submitted) first_readback = transfer.pixels.data();
-            assert(first_readback == transfer.pixels.data());
-            std::copy(decoded.values().begin(), decoded.values().end(), transfer.pixels.data());
-            ++submitted;
+            ++plans;
+            const auto* input_ptr = tile.data();
+            do {
+                if (cancel && submitted == 2) return false; // previous blend still pending
+                assert(tile.data() == input_ptr);
+                const auto decoded = dense(tile);
+                transfer.wait();
+                transfer.pixels.resize(decoded.shape());
+                if (!submitted) first_readback = transfer.pixels.data();
+                assert(first_readback == transfer.pixels.data());
+                std::copy(decoded.values().begin(), decoded.values().end(), transfer.pixels.data());
+                ++submitted;
+            } while (replay && transfer.next && transfer.next());
             return true;
         };
         return process_tiles_2d(input, 38, 30, 2, 9, 8, .25f, true, true, dense, true, {}, read);
     };
-    const auto pipelined = pipeline(false);
-    assert(submitted > 2 && pipelined.shape() == expected.shape());
-    assert(!std::memcmp(expected.data(), pipelined.data(), expected.numel() * sizeof(float)));
-    assert(pipeline(true).empty() && submitted == 2);
+    const char* opt = std::getenv("WILDIMAGE_H3_TILE_REPLAY");
+    for (bool replay : {false, true}) {
+        const auto pipelined = pipeline(false, replay);
+        assert(submitted > 2 && pipelined.shape() == expected.shape());
+        assert(plans == (replay && (!opt || opt[0] != '0') ? 1 : submitted));
+        assert(!std::memcmp(expected.data(), pipelined.data(), expected.numel() * sizeof(float)));
+        assert(pipeline(true, replay).empty() && submitted == 2);
+    }
     const auto actual = run(stream);
     assert(!actual.empty() && actual.shape() == expected.shape());
     assert(std::memcmp(expected.data(), actual.data(), actual.numel() * sizeof(float)) == 0);

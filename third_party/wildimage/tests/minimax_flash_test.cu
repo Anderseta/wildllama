@@ -75,6 +75,8 @@ int main(int argc, char** argv) {
     check(cudaFuncGetAttributes(&info, sd_fattn_cute::h3_bulk_q));
     if (info.binaryVersion == 120 && info.ptxVersion >= 120) {
         const int reps = argc > 1 ? std::max(1, std::atoi(argv[1])) : 1;
+        compare(2048,2048,1,2,2,0,reps);
+        compare(2185,2185,1,2,2,1,reps);
         compare(4096,4096,1,2,2,0,reps);
         compare(4111,4161,2,4,2,1,reps);
         compare(5185,5208,1,3,3,2,reps);

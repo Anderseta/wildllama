@@ -125,6 +125,45 @@ int main(int argc, char**) {
             equal(padded, MiniMaxH3VAE::pad_last_frame(input,n));
         }
     }
+    // The spatial reader transfers 17 body frames and the complete
+    // five-frame carry in each channel. Compare both consumers, including
+    // mixed layouts after an ordinary (unpacked) first or last block.
+    const auto block = fixture(13, 7, 28, 1);
+    auto next = block;
+    for (float& value : next.values()) value += 2.f;
+    for (int mask : {1, 2, 3, 5, 6, 7}) {
+        for (int frames : {35, 40, 51, 52, 56}) {
+            auto expected = reference(block, 3, frames, &next);
+            FrameTensor output, overlap, carry;
+            int64_t written = 0, emitted = 0;
+            for (int i = 0; i < 3; ++i) {
+                const bool packed = (mask & (1 << i)) != 0;
+                const auto& full = i % 2 ? next : block;
+                FrameTensor tile = full;
+                if (packed) {
+                    tile = FrameTensor({13, 7, MiniMaxH3VAE::spatial_frames, 3, 1});
+                    int64_t copied = 0;
+                    MiniMaxH3VAE::read_spatial_planes(tile.data(), 13 * 7, [&](float* dst, int64_t offset, int64_t count) {
+                        if (offset < 0 || offset + count > full.numel()) std::abort();
+                        std::copy_n(full.data() + offset, count, dst);
+                        copied += count;
+                    });
+                    if (copied != tile.numel()) std::abort();
+                }
+                if (!MiniMaxH3VAE::store_decoded_tile(tile, i == 2, frames, written, overlap, output, packed))
+                    std::abort();
+                int64_t at = emitted;
+                if (!MiniMaxH3VAE::emit_decoded_tile(tile, i == 2, frames, emitted, carry, [&](int64_t f) {
+                        if (at >= frames || f >= tile.shape()[2]) return false;
+                        equal(sd::ops::slice(tile, 2, f, f+1), sd::ops::slice(expected, 2, at, at+1));
+                        ++at;
+                        return true;
+                    }, packed) || emitted != at) std::abort();
+            }
+            equal(expected, output);
+            if (written != frames || emitted != frames) std::abort();
+        }
+    }
     FrameTensor invalid, overlap, output;
     int64_t written = 0;
     assert(!MiniMaxH3VAE::store_decoded_tile(invalid,true,5,written,overlap,output));

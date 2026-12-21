@@ -153,6 +153,9 @@ int main() {
         !scratch_bytes(1024, 7168, 5376) || !scratch_bytes(2048, 28672, 5376) ||
         scratch_bytes(1024, 28672, 5376) != 18u * 84 * sizeof(wildimage_h3_w4::Slice) ||
         scratch_bytes(2049, 28672, 5376) != 32u * 84 * sizeof(wildimage_h3_w4::Slice) ||
+        scratch_bytes(3072, 28672, 5376) != 27u * 84 * sizeof(wildimage_h3_w4::Slice) ||
+        scratch_bytes(4096, 28672, 5376) != 28u * 84 * sizeof(wildimage_h3_w4::Slice) ||
+        scratch_bytes(8192, 5376, 7168) != 21u * 112 * sizeof(wildimage_h3_w4::Slice) ||
         !scratch_bytes(4095, 5376, 14336) || scratch_bytes(65535 * 32 + 1, 5376, 14336) ||
         scratch_bytes(4096, 7167, 5376) || !scratch_bytes(4096, 7168, 5376) ||
         !scratch_bytes(32750, 5376, 7168) || !scratch_bytes(8192, 28672, 5376) ||

@@ -487,3 +487,45 @@ checks, then `minimax_w4a8_test` and `minimax_compact_decoder_test` for
 numerical parity. Compare a complete video and a resume from the previous
 revision using `minimax_video_parity.py`. Keep checkpoint data, prompts
 and the seed fixed across runs.
+
+### MiniMax H3 video in revision 85
+
+Patch 0126 keeps the model, sampler, output precision and checkpoint
+format unchanged. The following switches are for comparing individual
+paths. Set a switch to `0` before starting the runner to disable that path.
+
+* `WILDIMAGE_H3_ASYNC_UPLOAD` overlaps file reads and uploads to a single
+  CUDA device on Windows. Each reader uses up to two budgeted 1 MiB
+  windows and drains its own stream before releasing them. If the second
+  window is unavailable, the reader uses the synchronous transfer.
+* `WILDIMAGE_H3_BUFFERED_UPLOAD` also covers unconverted video weights
+  when the host budget prevents mapping the file. At most four readers
+  feed the device. With read-only mappings, `WILDIMAGE_H3_PREFETCH_UPLOAD`
+  can stage a large upcoming segment in the background. Activation waits
+  for all readers. Failed transfers discard the private staging buffers
+  and use the ordinary segment loader.
+* `WILDIMAGE_H3_COMPACT_QKV` groups whole heads in large SM120 W4A8
+  projections. The last query groups use progressively less scratch so
+  that the output and the FP32 temporary fit in the attention workspace.
+  `WILDIMAGE_H3_FFN` bounds the first feed-forward projection to 3072
+  rows per batch and runs the same SwiGLU and ConvRot operations. Each
+  path checks the graph, tensor layout and device before matching.
+* `WILDIMAGE_H3_VIDEO_WORKSPACE` reuses disjoint slices of a fresh
+  projection for large residuals and adjusts feed-forward stripe sizes.
+  `WILDIMAGE_H3_FLASH_REG_Q` now covers eligible sequences from 2048
+  rows. Panel changes retain FP32 accumulation in its original order.
+* `WILDIMAGE_H3_AUDIO` runs the H3 audio resampling filters directly
+  on SM120. The upsampler preserves the half rounding and reduction
+  order without materializing a zero-interleaved waveform.
+* `WILDIMAGE_H3_TILE_REPLAY` reuses the same execution plan across
+  compatible unsegmented spatial tiles. Each tile still gets fresh
+  input, cancellation checks and its own result. With
+  `WILDIMAGE_H3_SPATIAL_FRAMES`, the reader copies the 17 body frames
+  and 5 tail frames of each eligible 28-frame tile. The decoder still
+  computes all frames. Blending and audio timing stay unchanged.
+
+Run `minimax_audio_filter_test`, `minimax_flash_test`,
+`minimax_w4a8_test`, `minimax_video_frames_test`,
+`minimax_video_streaming_test` and `wan_video_tiles_test`. Compare complete WebM streams at both
+small and large sizes, a multi-window run and a partial checkpoint from
+the preceding build. Include constrained-memory and cancellation checks.

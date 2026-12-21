@@ -404,6 +404,7 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
 #include "core/wildimage_h3_epilogue.cuh"
 #include "core/wildimage_h3_border.cuh"
 #include "core/wildimage_h3_decoder.cuh"
+#include "core/wildimage_h3_audio.cuh"
 #include "core/wildimage_h3_rotary.cuh"
 #include "core/wildimage_qwen_rows.cuh"
 #include "core/wildimage_qwen_norm.cuh"
@@ -413,6 +414,7 @@ void wildimage_register_fp8(ggml_backend_dev_t device) {
     wildimage_h3_epilogue::register_cuda(device);
     wildimage_h3_border::register_cuda(device);
     wildimage_h3_decoder::register_cuda(device);
+    wildimage_h3_audio::register_cuda(device);
     wildimage_h3_rotary::register_cuda(device);
     wildimage_qwen_rows::register_cuda<false>(device);
     wildimage_qwen_rows::register_cuda<true>(device);
@@ -476,3 +478,13 @@ void wildimage_register_fp8(ggml_backend_dev_t device) {
     values.execute = wildimage_h3_values::execute;
     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &values, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 }
+
+#if CUDART_VERSION >= 12000
+#include "core/wildimage_h3_qkv.h"
+cudaError_t wildimage_h3_qkv::pack_values(cudaStream_t stream, const float* x, half* output, int heads, int tokens) {
+    const dim3 block(32, 8), grid(unsigned((tokens + 7) / 8), unsigned(heads));
+    wildimage_h3_values::pack_values<<<grid, block, 0, stream>>>(
+        x, reinterpret_cast<half2*>(output), tokens, 128, 128 * heads);
+    return cudaGetLastError();
+}
+#endif

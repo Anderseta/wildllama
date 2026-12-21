@@ -18,6 +18,9 @@ inline int panel_width(int k, int rows = 0, int n = 0) {
     // Avoid a partial wave on 36 SMs in the 8- and 16-tile FFN tails.
     // Other stripes retain the wider panels to amortize expansion.
     if (k == 5376 && n == 28672 && (rows == 1024 || rows == 2048)) return 18 * 128;
+    if (k == 5376 && n == 28672 && rows == 3072) return 27 * 128;
+    if (k == 5376 && n == 28672 && rows == 4096) return 28 * 128;
+    if (k == 7168 && n == 5376 && rows >= 8192) return 21 * 128;
     return k > 8192 ? 3072 : 4096;
 }
 
@@ -103,7 +106,7 @@ static __device__ __forceinline__ void project_body(const tma::Map* map, const S
     const int tid = threadIdx.x, lane = tid % 32;
     const int wr = (tid / 128) * 64, wc = (tid / 32 % 4) * 32;
     __shared__ __align__(1024) uint32_t a[2][128][16];
-    __shared__ Slice b[2];
+    __shared__ __align__(64) Slice b[2];
     __shared__ uint64_t barrier[2];
     const auto* panel = weights + blockIdx.y * (k / 64);
     const unsigned ab = unsigned(__cvta_generic_to_shared(barrier));
@@ -152,6 +155,11 @@ static __device__ __forceinline__ void project_body(const tma::Map* map, const S
             }
         }
     };
+    // The row stride is 64 bytes. Precompute each lane's swizzled
+    // address once, then select one of the four vectors via bits 4..5.
+    const unsigned swizzle = (lane << 1) & 12;
+    const unsigned a0 = unsigned(__cvta_generic_to_shared(&a[0][wr + lane][swizzle]));
+    const unsigned b0 = unsigned(__cvta_generic_to_shared(&b[0].weights[wc + lane][swizzle]));
     float acc[4][4][4] = {};
     issue(0, 0);
     if constexpr (Bulk) __syncthreads();
@@ -161,16 +169,16 @@ static __device__ __forceinline__ void project_body(const tma::Map* map, const S
 #pragma unroll unroll
     for (int base = 0; base < k; base += 64) {
         const int stage = (base / 64) & 1;
+        const unsigned ap = a0 + stage * sizeof(a[0]), bp = b0 + stage * sizeof(b[0]);
         // Wait before the barrier: this makes the current tile visible and
         // ensures all warps have finished reading the one about to be reused.
         if constexpr (Bulk) tma::Tiles::wait(ab + stage * 8, (base / 128) & 1);
         else asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        if (base + 64 < k) issue(stage ^ 1, base + 64);
+        if (base + 64 < k && (!Bulk || !tid)) issue(stage ^ 1, base + 64);
         if constexpr (!Bulk) asm volatile("cp.async.commit_group;" ::: "memory");
 #pragma unroll 1
         for (int g = 0; g < 4; ++g) {
-            const int u = (g * 4) ^ ((lane << 1) & 12);
             float2 pair[4];
 #pragma unroll
             for (int j = 0; j < 4; j += 2) {
@@ -181,11 +189,11 @@ static __device__ __forceinline__ void project_body(const tma::Map* map, const S
             uint32_t af[8], bf[4];
 #pragma unroll
             for (int i = 0; i < 8; i += 4) {
-                const unsigned addr = unsigned(__cvta_generic_to_shared(&a[stage][wr + lane + i * 8][u]));
+                const unsigned addr = (ap ^ (16u * g)) + 512u * i;
                 asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                     : "=r"(af[i]), "=r"(af[i+1]), "=r"(af[i+2]), "=r"(af[i+3]) : "r"(addr) : "memory");
             }
-            const unsigned addr = unsigned(__cvta_generic_to_shared(&b[stage].weights[wc + lane][u]));
+            const unsigned addr = bp ^ (16u * g);
             asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                 : "=r"(bf[0]), "=r"(bf[1]), "=r"(bf[2]), "=r"(bf[3]) : "r"(addr) : "memory");
 #pragma unroll
