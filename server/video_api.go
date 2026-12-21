@@ -382,6 +382,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		runtime := v.runtime()
 		response["video_history_supported"] = runtime.MiniMaxVideoHistory && runtime.MiniMaxVideoWindows
 		response["long_video_supported"] = runtime.MiniMaxVideoWindows
+		response["window_count_supported"] = runtime.MiniMaxVideoWindows
 		response["long_video_autosave"] = runtime.MiniMaxVideoWindows
 		response["window_prompts_supported"] = runtime.MiniMaxWindowPrompts
 		response["attention_backends"] = []string{imagegen.MiniMaxAttentionFlash, imagegen.MiniMaxAttentionSage}

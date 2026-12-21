@@ -143,6 +143,40 @@ func TestMiniMaxWindowReferenceLimits(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestMiniMaxLongVideoWindowCount(t *testing.T) {
+	p := Profile{ModelID: MiniMaxVideoI2V, Width: 768, Height: 1024, Sampler: "euler"}
+	v := VideoOptions{Frames: 141, FPS: 24, Long: &LongVideoOptions{Enabled: true, WindowCount: 3, Window: 158, Overlap: 22, Method: "motion", Resume: true}}
+	v.WindowPrompts = []string{"one", "two", "three"}
+	require.NoError(t, v.ValidateFor(p))
+	require.Equal(t, "430,158,22,1", v.WindowsSpec())
+	require.Equal(t, 430, v.NativeFrames())
+	require.Equal(t, 430, v.PublishedFrames())
+	require.Equal(t, 3, v.CheckpointUnits(8))
+	v.Long.Seconds = 18
+	require.Error(t, v.ValidateFor(p))
+	v.Long.WindowCount = 0
+	require.Equal(t, 4, v.Windows())
+	require.Error(t, v.ValidateFor(p)) // four windows, three prompts
+	v.WindowPrompts = nil
+	v.Long.Seconds = 0
+	for _, n := range []int{-1, 0, 1, 53, 1 << 30} {
+		v.Long.WindowCount = n
+		require.Error(t, v.ValidateFor(p))
+	}
+	v.Long.WindowCount = 3
+	require.NoError(t, v.WithSource(VideoSource{ID: "previous", Frames: 300}, true))
+	require.NoError(t, v.ValidateFor(p))
+	require.Equal(t, "430,158,22,1,22", v.WindowsSpec())
+	require.Equal(t, 708, v.PublishedFrames())
+	v.History.Include = false
+	require.Equal(t, 408, v.PublishedFrames())
+	v.Long.WindowCount = 1
+	require.NoError(t, v.ValidateFor(p))
+	require.Equal(t, 136, v.PublishedFrames())
+	v.Long.Window = 39
+	require.Error(t, v.ValidateFor(p)) // 17 new frames is less than a second
+}
+
 func TestMiniMaxLongVideoTimeline(t *testing.T) {
 	p := Profile{ModelID: MiniMaxVideoI2V, Width: 768, Height: 1024, Sampler: "euler"}
 	v := VideoOptions{Frames: 141, FPS: 24, Long: &LongVideoOptions{Seconds: 60, Window: 141, Overlap: 22, Method: "context", KeepReference: true, Resume: true}}

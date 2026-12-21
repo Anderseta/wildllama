@@ -803,6 +803,7 @@ func TestMiniMaxLongVideoRequestAndProfile(t *testing.T) {
 	require.Equal(t, 200, saved.Code, saved.Body.String())
 	require.Contains(t, saved.Body.String(), "\x22long_video_supported\x22:true")
 	require.Contains(t, saved.Body.String(), `"long_video_autosave":true`)
+	require.Contains(t, saved.Body.String(), `"window_count_supported":true`)
 	start := func(story string) *httptest.ResponseRecorder {
 		data, err := json.Marshal(map[string]any{"request_id": "h3-timeline", "story": story, "prompt": "sunrise"})
 		require.NoError(t, err)
@@ -836,4 +837,13 @@ func TestMiniMaxLongVideoRequestAndProfile(t *testing.T) {
 	require.Equal(t, 56, stored.Frames)
 	require.NotEmpty(t, job.videoCheckpointPath())
 	require.Equal(t, 200, imageTestHTTP(router, "POST", "/api/videos/jobs/"+job.ID+"/cancel", nil, "").Code)
+	p.Long.Seconds, p.Long.WindowCount, p.Long.Window = 0, 3, 158
+	body, err = json.Marshal(p)
+	require.NoError(t, err)
+	saved = imageTestHTTP(router, "PUT", "/api/videos/config"+path, body, "application/json")
+	require.Equal(t, 200, saved.Code, saved.Body.String())
+	stored, err = svc.loadVideoRecipe("t2v", p.Recipe)
+	require.NoError(t, err)
+	require.Equal(t, 430, stored.OutputFrames())
+	require.Equal(t, 3, stored.Windows())
 }

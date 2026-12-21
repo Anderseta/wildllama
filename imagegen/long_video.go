@@ -10,6 +10,7 @@ import (
 type LongVideoOptions struct {
 	Enabled       bool   `json:"enabled"`
 	Seconds       int    `json:"seconds"`
+	WindowCount   int    `json:"window_count,omitempty"`
 	Window        int    `json:"window_frames"`
 	Overlap       int    `json:"overlap_frames"`
 	Method        string `json:"method"`
@@ -20,6 +21,11 @@ type LongVideoOptions struct {
 func (v *VideoOptions) LongEnabled() bool { return v != nil && v.Long != nil && v.Long.Enabled }
 func (v VideoOptions) OutputFrames() int {
 	if v.LongEnabled() {
+		// A full first window already includes the imported tail. Subsequent
+		// windows contribute one stride each, on the native 5+17n grid.
+		if o := v.Long; o.WindowCount > 0 {
+			return o.Window + (o.WindowCount-1)*(o.Window-o.Overlap)
+		}
 		if v.History != nil {
 			return v.Long.Seconds*24 + v.History.Prefix
 		}
@@ -101,11 +107,21 @@ func (v VideoOptions) validateTimeline(p Profile) error {
 	if o.Method != "context" && o.Method != "motion" {
 		return errors.New("método de continuidade desconhecido")
 	}
-	if o.Seconds < 1 || o.Seconds > 300 {
-		return errors.New("use uma duração de 1 a 300 segundos")
-	}
 	if o.Window < 39 || o.Window > 362 || o.Window%17 != 5 || o.Overlap < 5 || o.Overlap >= o.Window || o.Overlap%17 != 5 {
 		return errors.New("use janelas de 39 a 362 quadros e sobreposição menor que a janela, em incrementos de 17 a partir de 5")
+	}
+	if o.WindowCount != 0 {
+		prefix := 0
+		if v.History != nil {
+			prefix = v.History.Prefix
+		}
+		// Bound the untrusted count before multiplying by the stride.
+		maxWindows := 1 + (300*24+prefix-o.Window)/(o.Window-o.Overlap)
+		if o.Seconds != 0 || o.WindowCount < 1 || o.WindowCount > maxWindows || v.OutputFrames()-prefix < 24 {
+			return errors.New("escolha apenas a quantidade de janelas, com duração gerada de 1 a 300 segundos")
+		}
+	} else if o.Seconds < 1 || o.Seconds > 300 {
+		return errors.New("use uma duração de 1 a 300 segundos")
 	}
 	if v.History == nil && v.OutputFrames() <= o.Window {
 		return errors.New("a duração deve ultrapassar uma janela. Reduza a janela ou use Vídeo normal")
