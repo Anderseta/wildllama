@@ -1,0 +1,54 @@
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -36,4 +36,23 @@
+     int video_prefix() const { return motion ? windows[index].left : 0; }
+     int audio_prefix() const { return motion ? windows[index].audio_left : 0; }
++    // Keep the picture in the multimodal prompt for identity. After the
++    // opening, the actual motion prefix supplies visual latents. Replaying
++    // the still as a second clean visual condition can restart the pose.
++    // Audio remains at its own conditioning time and original audio index.
++    template<class Block>
++    bool use_motion_history(const std::vector<Block>& blocks, std::vector<Block>& retained) const {
++        if (!index || !video_prefix() || blocks.empty()) return false;
++        using Kind = decltype(Block::kind);
++        int pictures = 0;
++        for (const auto& block : blocks) {
++            if (block.kind == Kind::IMAGE) ++pictures;
++            else if (block.kind != Kind::AUDIO || block.video_index >= 0) return false;
++        }
++        if (pictures != 1) return false;
++        retained.clear();
++        for (const auto& block : blocks)
++            if (block.kind == Kind::AUDIO) retained.push_back(block);
++        return true;
++    }
+     int chapter() const {
+         if (!prompt_by_window.empty()) return prompt_by_window[index];
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2586,4 +2586,5 @@
+                                           sd_version_supports_ref_latent_img_cfg(version);
+ 
++        std::vector<MiniMaxH3ReferenceBlock> motion_references;
+         auto run_condition = [&](const SDCondition& condition,
+                                  const sd::Tensor<float>* c_concat_override                 = nullptr,
+@@ -2652,13 +2653,13 @@
+                     tags = &timeline->tags[chapter];
+                 }
+-                // Only the opening window owns a first-frame keyframe.
+-                // Global Ref2VA assets intentionally reach all windows.
+                 const bool skip_key = timeline && timeline->index && !condition.c_position_ids.empty();
+-                if (skip_key) diffusion_params.ref_latents = nullptr;
++                const bool history = timeline && timeline->use_motion_history(condition.c_reference_blocks, motion_references);
++                const auto& refs = history ? motion_references : condition.c_reference_blocks;
++                if (skip_key || history) diffusion_params.ref_latents = nullptr;
+                 diffusion_params.extra    = MiniMaxH3DiffusionExtra{
+                     tags->empty() ? nullptr : tags,
+                     skip_key || condition.c_position_ids.empty() ? nullptr : &condition.c_position_ids,
+                     condition.c_ref_audios.empty() ? nullptr : &condition.c_ref_audios,
+-                    condition.c_reference_blocks.empty() ? nullptr : &condition.c_reference_blocks,
++                    refs.empty() ? nullptr : &refs,
+                     version == VERSION_MINIMAX_H3_IMAGE ? 0 : (version == VERSION_P_H3_IMAGE ? 2 : (timeline ? timeline->local_a : audio_length)),
+                     std::isfinite(active_flow_shift) ? active_flow_shift : 12.f,

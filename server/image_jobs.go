@@ -576,6 +576,12 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		if closeErr := engine.Close(); closeErr != nil && runErr == nil {
 			runErr = closeErr
 		}
+		// Video drafts choose whether to warm text again. Retain the choice
+		// across a checkpoint resume, even when the global image setting changes.
+		restoreText := job.Config.RestoreTextModels
+		if job.Kind == "video" && job.VideoRestoreText != nil {
+			restoreText = *job.VideoRestoreText
+		}
 		needsRestore := false
 		for _, state := range saved {
 			if state.duration != 0 {
@@ -589,7 +595,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		}
 		shuttingDown := v.closed
 		restoreDeferred := false
-		if job.Config.RestoreTextModels && needsRestore && !shuttingDown && request.DeferTextRestore && runErr == nil && job.ctx.Err() == nil && len(job.Results) == generation.Count {
+		if restoreText && needsRestore && !shuttingDown && request.DeferTextRestore && runErr == nil && job.ctx.Err() == nil && len(job.Results) == generation.Count {
 			oldStatus, oldPhase, oldFinished := job.Status, job.Phase, job.FinishedAt
 			oldTimings, oldTimingPhase, oldTimingPhaseStarted := job.Timings, job.timingPhase, job.timingPhaseStarted
 			finished := time.Now().UTC()
@@ -608,12 +614,12 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		}
 		v.mu.Unlock()
 		restoreParent := v.ctx
-		if (job.Kind == "generate" && job.SessionID != "") || (job.Kind == "video" && job.ctx.Err() != nil) {
-			// The next chat turn can load text on demand. Do not hold the
-			// GPU lease preloading it after the user has stopped this job.
+		if (job.Kind == "generate" && job.SessionID != "") || job.Kind == "video" {
+			// Bind cancellation before Restore starts. A stop arriving while
+			// a large text runner is loading must also release the GPU lease.
 			restoreParent = job.ctx
 		}
-		if job.Config.RestoreTextModels && needsRestore && !shuttingDown && !restoreDeferred && restoreParent.Err() == nil {
+		if restoreText && needsRestore && !shuttingDown && !restoreDeferred && restoreParent.Err() == nil {
 			v.update(job, "restoring_text", "Restoring previously resident text models and profiles", 0, 0)
 			cleanup, cancel := context.WithTimeout(restoreParent, 10*time.Minute)
 			defer cancel()

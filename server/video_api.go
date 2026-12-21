@@ -540,6 +540,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		Extension      *imagegen.LongVideoOptions `json:"extension,omitempty"`
 		PreparedFrame  bool                       `json:"prepared_frame,omitempty"`
 		VoiceReference []byte                     `json:"voice_reference_wav,omitempty"`
+		RestoreText    *bool                      `json:"restore_text_models,omitempty"`
 		Seed           *int64                     `json:"seed"`
 	}
 	// A 10s voice sample plus a 256 KiB window script exceeds 1 MiB in JSON.
@@ -660,7 +661,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		}
 	}
 	config.OutputDir = filepath.Join(config.OutputDir, "videos")
-	job, err := v.enqueue(&imageJob{Kind: "video", VideoWorkDir: config.WorkDir, RequestID: req.RequestID, ProfileID: profile.ID, ModelID: profile.ModelID,
+	job, err := v.enqueue(&imageJob{Kind: "video", VideoWorkDir: config.WorkDir, VideoRestoreText: req.RestoreText, RequestID: req.RequestID, ProfileID: profile.ID, ModelID: profile.ModelID,
 		Request: request, Config: config, Profile: profile, Fingerprint: fingerprint, Generation: generation, Video: &p.VideoOptions, ParentAssetID: req.Asset, VoiceDigest: digest, voiceReference: req.VoiceReference})
 	if err != nil {
 		c.JSON(409, gin.H{"error": err.Error()})

@@ -185,6 +185,7 @@ type imageJob struct {
 	DeletedAssetIDs     []string                `json:"deleted_asset_ids,omitempty"`
 	Generation          *imageGenerationSummary `json:"generation,omitempty"`
 	ParentAssetID       string                  `json:"parent_asset_id,omitempty"`
+	VideoRestoreText    *bool                   `json:"video_restore_text,omitempty"`
 	TextRestoreDeferred bool                    `json:"text_restore_deferred,omitempty"`
 	RestoreErrors       []string                `json:"restore_errors,omitempty"`
 	Fingerprint         string                  `json:"fingerprint,omitempty"`

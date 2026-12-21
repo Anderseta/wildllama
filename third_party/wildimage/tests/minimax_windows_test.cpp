@@ -51,12 +51,14 @@ static Tensor timeline(const Plan& p) {
 // At the first Euler evaluation of a continuation window, even sigma=1
 // must expose the finished tail. Exercise both 22 and 39 frames of overlap
 // on the user's 20 second timeline, including every video plane.
-static void check_motion_history(float video_shift, float audio_shift) {
+static void check_motion_history(float video_shift, float audio_shift, bool three = false) {
     Plan p;
-    assert(p.setup("480,141,22,1",481));
-    assert(p.windows.size() == 4);
-    assert(p.windows[1].left == 7 && p.windows[2].left == 12 && p.windows[3].left == 7);
-    assert(p.windows[1].audio_left == 37 && p.windows[2].audio_left == 65 && p.windows[3].audio_left == 36);
+    const int count = three ? 3 : 4;
+    assert(three ? p.setup("408,158,22,1",413) : p.setup("480,141,22,1",481));
+    assert(int(p.windows.size()) == count);
+    assert(p.windows[1].left == 7 && p.windows[2].left == 12);
+    assert(p.windows[1].audio_left == (three ? 36 : 37) && p.windows[2].audio_left == 65);
+    if (!three) assert(p.windows[3].left == 7 && p.windows[3].audio_left == 36);
     const float ratio = audio_shift / video_shift;
     // Distinguish both stereo channels, all latent planes, time and window.
     auto packed = [](int w, int c, int t) {
@@ -108,11 +110,11 @@ static void check_motion_history(float video_shift, float audio_shift) {
         return Result{std::move(out)};
     };
     const auto result = sample(p, model, noise, {1.f, 0.5f, 0.f}, p.full_a, visual_t, ratio);
-    assert(calls == 4 && !result.empty());
+    assert(calls == count && !result.empty());
     calls = 0;
     auto slow = sample(p, model, noise, {1.f, 0.7f, 0.0004f, 0.f}, p.full_a, visual_t, ratio);
-    assert(calls == 4 && !slow.empty());
-    for (int w=0; w<4; ++w) {
+    assert(calls == count && !slow.empty());
+    for (int w=0; w<count; ++w) {
         layout.ranges(p.windows[w], [&](int64_t to, int64_t, int n, int common, int64_t axis) {
             for (int64_t i=common*axis; i<n*axis; ++i) {
                 const int64_t a = to+i-24*layout.whole;
@@ -264,7 +266,31 @@ static void check_restore(int motion) {
 }
 #endif
 
+static void check_motion_references() {
+    enum class Kind { IMAGE, AUDIO, VIDEO_AUDIO };
+    struct Ref { Kind kind; int video_index, audio_index; };
+    const std::vector<Ref> still{{Kind::IMAGE, 0, -1}}, voice{{Kind::AUDIO, -1, 1}};
+    const std::vector<Ref> both{still[0], voice[0]};
+    std::vector<Ref> keep;
+    Plan plan;
+    for (int motion : {0, 1}) {
+        assert(plan.setup(motion ? "408,158,22,1" : "408,158,22,0", 413));
+        for (int w=0; w<3; ++w) {
+            plan.index = w;
+            const bool continuation = motion && w;
+            assert(plan.use_motion_history(still, keep) == continuation);
+            if (continuation) assert(keep.empty());
+            assert(plan.use_motion_history(both, keep) == continuation);
+            if (continuation) assert(keep.size() == 1 && keep[0].audio_index == 1);
+            assert(!plan.use_motion_history(voice, keep));
+            assert(!plan.use_motion_history(std::vector<Ref>{{Kind::VIDEO_AUDIO,0,0}}, keep));
+        }
+    }
+}
+
 int main() {
+    check_motion_references();
+    check_motion_history(12.f, 3.f, true);
     check_packed_noise();
     check_prompt_selection();
     check_motion_history(12.f, 3.f);

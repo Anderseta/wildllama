@@ -39,6 +39,12 @@ duration longer than a window, up to 300 seconds, subject to memory limits.
   `keep_reference` uses the image as a shared reference in every window,
   relaxing the opening frame. Voice samples also use shared references.
   Wildgoose defaults new long-video settings to motion with shared reference.
+  With one still in motion mode, each window keeps its multimodal prompt
+  embedding for identity. Only the opening window also receives the still as
+  direct visual latents. Subsequent windows use the committed tail instead,
+  retaining any voice reference, original audio indices and timestamps.
+  This reduces competition with the starting pose but cannot guarantee that
+  the model never introduces a cut.
   The storyboard intervals in this mode cover new action only. For example,
   at 20 seconds with a 141-frame window and a minimum 22-frame overlap,
   the three actual overlaps are 22, 39 and 22 frames.
@@ -46,6 +52,10 @@ duration longer than a window, up to 300 seconds, subject to memory limits.
   asking the model to repeat the initial pose. Put dialogue in the relevant
   window only. The shared image marker `<image1>` works in the main prompt
   and in individual windows.
+- `POST /api/videos/jobs` accepts optional `restore_text_models`. If omitted,
+  the image service's setting applies. Wildgoose sends false by default so
+  text loads on demand. An explicit opt-in applies only to this video and
+  survives pause and resume. Cancelling during the reload keeps saved output.
 - With `window_prompts_supported`, a job can include `window_prompts`, an
   ordered array of one nonempty string per window. Newlines inside a string
   stay in that window. The total UTF-8 text limit is 256 KiB. Use the

@@ -150,10 +150,26 @@ func TestWanPackageInstallQueueIsSeparateAndIdempotent(t *testing.T) {
 }
 
 func TestWanVideoReferenceToStream(t *testing.T) {
+	for _, mode := range []string{"legacy", "on-demand", "immediate", "stop-restore"} {
+		t.Run(mode, func(t *testing.T) { testVideoReferenceToStream(t, mode) })
+	}
+}
+
+func testVideoReferenceToStream(t *testing.T, mode string) {
 	_, service, router, events, base := newImageTestService(t)
 	data, err := os.ReadFile(filepath.Join("..", "imagegen", "testdata", "wan-five-frames.webm"))
 	require.NoError(t, err)
 	runner := &videoTestRunner{base, data}
+	var blocked *imageBlockedRestore
+	if mode == "stop-restore" {
+		release := make(chan struct{})
+		defer close(release)
+		blocked = &imageBlockedRestore{imageTestText: &imageTestText{events: events}, entered: make(chan struct{}), release: release}
+		service.text = blocked
+	}
+	if mode == "immediate" {
+		service.config.RestoreTextModels = false
+	}
 	service.newEngine = func(imagegen.Config) (imagegen.Runner, error) { return runner, nil }
 	profile := defaultVideoProfile()
 	profile.Diffusion = service.config.Profiles[0].DiffusionModel
@@ -202,6 +218,9 @@ func TestWanVideoReferenceToStream(t *testing.T) {
 	require.Equal(t, profile, stored)
 	require.NotContains(t, call("GET", "/api/videos/config?mode=t2v", nil).Body.String(), "vision.gguf")
 	input := map[string]any{"request_id": "test-wan", "prompt": "tilt up", "seed": int64(5232021495785965240)}
+	if mode != "legacy" {
+		input["restore_text_models"] = mode != "on-demand"
+	}
 	require.Equal(t, 400, call("POST", "/api/videos/jobs", input).Code)
 	upload := imageTestHTTP(router, "POST", imageUploadURI("first-frame", ""), imageUploadFixture(t, 150), "image/png")
 	require.Equal(t, 201, upload.Code, upload.Body.String())
@@ -220,6 +239,14 @@ func TestWanVideoReferenceToStream(t *testing.T) {
 	var result struct{ Job imageJob }
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
 	id := result.Job.ID
+	if blocked != nil {
+		select {
+		case <-blocked.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("restore did not start")
+		}
+		require.Equal(t, 200, call("POST", "/api/videos/jobs/"+id+"/cancel", nil).Code)
+	}
 	require.Eventually(t, func() bool {
 		var value struct{ Jobs []imageJob }
 		resp := call("GET", "/api/videos/jobs", nil)
@@ -231,7 +258,11 @@ func TestWanVideoReferenceToStream(t *testing.T) {
 	require.Contains(t, call("GET", "/api/videos/records/"+id, nil).Body.String(), `"attention_preference":"sage_fp8"`)
 	require.Contains(t, call("GET", "/api/videos/records/"+id, nil).Body.String(), `"attention_used":"sage_fp8"`)
 	require.Len(t, runner.request.ReferenceImages, 1)
-	require.Contains(t, events.snapshot(), "restore_text")
+	if mode == "on-demand" {
+		require.NotContains(t, events.snapshot(), "restore_text")
+	} else if blocked == nil {
+		require.Contains(t, events.snapshot(), "restore_text")
+	}
 	require.Contains(t, call("GET", "/api/videos/jobs", nil).Body.String(), `"seed":"5232021495785965240"`)
 	require.NotContains(t, call("GET", "/api/images/jobs", nil).Body.String(), id)
 	idem := call("POST", "/api/videos/jobs", input)
