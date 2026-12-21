@@ -571,3 +571,97 @@ func withCloudProxyBaseURL(t *testing.T, url string) {
 		cloudProxyBaseURL = original
 	})
 }
+
+func TestModelShowCacheSpeculativeVariants(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+	const name = "show-cache-speculative"
+	createShowCacheModel(t, name, map[string]any{"test.context_length": uint32(81920)})
+	for _, first := range []bool{false, true} {
+		cache := newModelShowCache()
+		s := Server{modelCaches: &modelCaches{show: cache}}
+		for _, want := range []bool{first, !first, first, !first} {
+			req := api.ShowRequest{Model: name, SpeculativeInfo: want}
+			w := createRequest(t, s.ShowHandler, req)
+			var got api.ShowResponse
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || (got.SpeculativeInfo != nil) != want {
+				t.Fatalf("first=%v want=%v got=%v status=%d", first, want, got.SpeculativeInfo, w.Code)
+			}
+			if want && len(got.SpeculativeInfo.TargetDigests) == 0 {
+				t.Fatal("missing target digests")
+			}
+		}
+	}
+}
+
+func TestModelShowCacheSpeculativeCopies(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	const name = "show-cache-mtp"
+	createShowCacheModel(t, name, map[string]any{"test.context_length": uint32(81920)})
+	cache := newModelShowCache()
+	calls := 0
+	cache.getModelInfo = func(req api.ShowRequest) (*api.ShowResponse, error) {
+		calls++
+		return &api.ShowResponse{
+			ModelOptions:    map[string]any{"runner_env": map[string]any{"key": "original"}},
+			SpeculativeInfo: &api.SpeculativeModelInfo{TargetDigests: []string{"target"}, DraftDigests: []string{"draft"}, DraftType: "draft-mtp"},
+		}, nil
+	}
+	for range 3 {
+		r, err := cache.GetLocal(api.ShowRequest{Model: name, SpeculativeInfo: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := r.SpeculativeInfo
+		opt := r.ModelOptions["runner_env"].(map[string]any)
+		if info.DraftType != "draft-mtp" || info.TargetDigests[0] != "target" || info.DraftDigests[0] != "draft" || opt["key"] != "original" {
+			t.Fatalf("caller changed cached information: %+v %#v", info, opt)
+		}
+		info.DraftType, info.TargetDigests[0], info.DraftDigests[0] = "", "", ""
+		opt["key"] = "changed"
+	}
+	if calls != 1 {
+		t.Fatalf("unexpected %d metadata calls", calls)
+	}
+}
+
+func TestModelShowCacheSeparateSpeculativeFlights(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	const name = "show-cache-mtp-concurrent"
+	createShowCacheModel(t, name, map[string]any{"test.context_length": uint32(81920)})
+	cache := newModelShowCache()
+	started, release := make(chan struct{}), make(chan struct{})
+	cache.getModelInfo = func(req api.ShowRequest) (*api.ShowResponse, error) {
+		if req.SpeculativeInfo {
+			return &api.ShowResponse{SpeculativeInfo: &api.SpeculativeModelInfo{DraftType: "draft-mtp"}}, nil
+		}
+		close(started)
+		<-release
+		return &api.ShowResponse{}, nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := cache.GetLocal(api.ShowRequest{Model: name})
+		done <- err
+	}()
+	defer func() {
+		close(release)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("plain request did not start")
+	}
+	got, err := cache.GetLocalContext(ctx, api.ShowRequest{Model: name, SpeculativeInfo: true})
+	if err != nil {
+		t.Fatalf("speculative lookup blocked behind the plain request: %v", err)
+	}
+	if got.SpeculativeInfo == nil || got.SpeculativeInfo.DraftType != "draft-mtp" {
+		t.Fatal("speculative lookup received the plain response")
+	}
+}

@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -88,15 +88,21 @@ type modelShowCache struct {
 
 // modelShowLocalKey describes the local cache slot for a model response. The
 // manifest digest is stored in the entry instead of the key so a pulled or
-// recreated model overwrites the previous response for the same model/verbose
-// variant instead of leaving stale digest-keyed entries behind.
+// recreated model replaces the previous response for each request variant.
 //
 // Manifest resolution happens before local cache lookup, so stale entries are
 // not served. A shared byte/entry budget evicts old local and cloud responses.
 type modelShowLocalKey struct {
-	Model   string
-	Runner  string
-	Verbose bool
+	Model           string
+	Runner          string
+	Verbose         bool
+	SpeculativeInfo bool
+}
+
+func localShowVariant(name, runner string, req api.ShowRequest) modelShowLocalKey {
+	return modelShowLocalKey{
+		Model: name, Runner: runner, Verbose: req.Verbose, SpeculativeInfo: req.SpeculativeInfo,
+	}
 }
 
 type modelShowLocalEntry struct {
@@ -227,7 +233,7 @@ func (c *modelShowCache) localResponse(ctx context.Context, req api.ShowRequest,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	flightKey := key.Model + "\x00" + key.Runner + "\x00" + fmt.Sprint(key.Verbose) + "\x00" + digest
+	flightKey := key.Model + "\x00" + key.Runner + "\x00" + strconv.FormatBool(key.Verbose) + "\x00" + strconv.FormatBool(key.SpeculativeInfo) + "\x00" + digest
 	var loaded singleflight.Result
 	if ctx.Done() == nil {
 		// Internal callers without cancellation need no extra worker/channel.
@@ -660,7 +666,7 @@ func resolveShowLocalKey(req api.ShowRequest) (modelShowLocalKey, error) {
 		return modelShowLocalKey{}, err
 	}
 
-	return modelShowLocalKey{Model: name.String(), Runner: runner, Verbose: req.Verbose}, nil
+	return localShowVariant(name.String(), runner, req), nil
 }
 
 // The HTTP handler has already verified the spelling and selected the runner.
@@ -703,6 +709,13 @@ func cloneShowResponse(in *api.ShowResponse) *api.ShowResponse {
 
 	out := *in
 	out.Thinking = in.Thinking.Clone()
+	out.ModelOptions = cloneAnyMap(in.ModelOptions)
+	if in.SpeculativeInfo != nil {
+		info := *in.SpeculativeInfo
+		info.TargetDigests = slices.Clone(info.TargetDigests)
+		info.DraftDigests = slices.Clone(info.DraftDigests)
+		out.SpeculativeInfo = &info
+	}
 	out.Details.Families = slices.Clone(in.Details.Families)
 	out.Messages = cloneMessages(in.Messages)
 	out.Capabilities = slices.Clone(in.Capabilities)

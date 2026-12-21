@@ -1957,7 +1957,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	}
 
 	if modelShowCacheable(req) && s.modelCaches != nil && s.modelCaches.show != nil {
-		key := modelShowLocalKey{Model: name.String(), Runner: req.Runner, Verbose: req.Verbose}
+		key := localShowVariant(name.String(), req.Runner, req)
 		resp, err = s.modelCaches.show.localResponse(c.Request.Context(), req, key, sharedShowResponseFor(c.Writer))
 	} else {
 		resp, err = GetModelInfo(req)
