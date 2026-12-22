@@ -1404,6 +1404,9 @@ func (s *Server) shutdownMedia() error {
 var errMediaBusy = errors.New("Há uma geração, transferência ou inferência em andamento. Aguarde a conclusão antes de reiniciar o Wildllama.")
 
 func (v *imageService) mediaBusyLocked() bool {
+	if v.meshRunning {
+		return true
+	}
 	for _, j := range v.jobs {
 		if j.executing || !imageTerminal(j.Status) {
 			return true

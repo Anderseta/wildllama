@@ -225,6 +225,7 @@ type imageService struct {
 	jobs              []*imageJob
 	assets            map[string]imageAssetRecord
 	gate              *imageGPUGate
+	meshRunning       bool
 	queue             chan *imageJob
 	queueChanged      chan struct{}
 	transferQueue     chan *imageJob
@@ -544,6 +545,7 @@ func (s *Server) requireMediaJobHistory(c *gin.Context) {
 
 func (s *Server) registerImageRoutes(r *gin.Engine) {
 	s.registerVideoRoutes(r)
+	r.POST("/api/meshes/generate", s.meshGenerateHandler)
 	r.GET("/api/images/config", s.imageConfigHandler)
 	r.PATCH("/api/images/config", s.imageConfigHandler)
 	r.GET("/api/images/models", s.imageModelsHandler)

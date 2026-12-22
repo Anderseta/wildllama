@@ -443,3 +443,23 @@ headroom per stage in MiB. Commit headroom measures how much additional memory
 Windows can promise the process. Use page-out counters to diagnose actual
 paging. Under host pressure the native loader bounds advisory file prefetch;
 model mapping, context length and GPU layer placement keep their configured values.
+
+## FLiTo 4-Step DMD (research only)
+
+Read [the model license](../mesh/LICENSE_MODEL) and [component notices](../mesh/NOTICE.md).
+On Windows x64 the 3D worker reuses the local narration tts interpreter (Python 3.12, CUDA PyTorch,
+Pillow, scipy, numpy, safetensors and onnxruntime). No voice or audio weights are loaded.
+After building the Go server, run `./scripts/install-mesh.ps1 -WildllamaRoot F:\WildLlama` with the appropriate
+installation root and optionally `-ModelsDir`. Private FlexiCubes and simplification libraries go in
+`runtime/mesh`, scripts in `lib/mesh`, and the five original pinned assets in `<models>/3d/apple-FLiTo`.
+Model installation can also be repeated from Wildgoose. The generator needs a BF16-capable CUDA GPU.
+
+The desktop posts a local PNG, JPEG or WebP to `/api/meshes/generate` with JSON options in
+`X-Wildllama-Mesh`. NDJSON progress ends with an object ID or an error. Disconnecting cancels the
+process tree. The GPU lease starts after upload. The 256³ surface is always decoded before optional
+simplification. The target is approximate and never upsamples a smaller original. One folder per
+successful object in `<parent of models>/meshes` holds the original image, thumbnail, metadata and GLB.
+OBJ and PLY are converted offline on demand. No server uploads to third parties.
+
+Tests use `go test ./imagegen ./server -run 'TestMesh|TestImageGPUGate'` in the Windows Go
+environment and `<tts-python> -B mesh/test_mesh.py <installation>/runtime/mesh`.
