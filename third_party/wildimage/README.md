@@ -623,6 +623,11 @@ Build `tests/minimax_staged_split_test.cpp` with the patched headers and
   only plans with zero additional execution workspace. Library code and
   the CUDA context can still affect measured memory.
 
+During MiniMax sampling the device session survives the destruction of
+individual layer graphs. The sampler releases it before decoding, including
+on cancellation. The cache holds kernels and plans only. Activations,
+reference frames and model weights follow their existing lifetimes.
+
 To include both paths, create an isolated CPython 3.12 environment on a
 data drive and install `scripts/minimax-fa4-requirements.txt`. Pass its
 absolute interpreter path to `scripts/build-wildimage.ps1` using

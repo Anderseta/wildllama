@@ -1,6 +1,7 @@
 // Standalone SM120 regression. Link wildimage_h3_attention.cpp with the
 // generated include directory and place only the test DLLs beside this exe.
 #include "wildimage_h3_attention.h"
+#include "wildimage_h3_sampling.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -143,6 +144,26 @@ int main(int argc, char** argv) {
                 // Force the second FA4 tile and a non-aligned tail on both axes.
                 compare(cache, stream, backend, 1025, 16385);
             }
+            // A staged graph can disappear after each block. The session must
+            // outlive those graphs and expire before the decoder runs.
+            std::weak_ptr<h3::Session> lifetime;
+            {
+                h3::SamplingScope sampling;
+                for (int i = 0; i < 3; ++i) {
+                    h3::Cache layer;
+                    compare(layer, stream, backend, 19, 97);
+                    const auto& retained = *h3::SamplingScope::current();
+                    require(retained && !layer, "Layer retained the sampling session");
+                    if (i == 0) lifetime = retained;
+                    require(lifetime.lock() == retained, "Session recreated between layers");
+                    {
+                        h3::SamplingScope nested;
+                        require(!*h3::SamplingScope::current(), "Nested sampling inherited another session");
+                    }
+                    require(h3::SamplingScope::current() == &retained, "Outer sampling scope lost");
+                }
+            }
+            require(!h3::SamplingScope::current() && lifetime.expired(), "Session survived sampling");
         }
     }
     check(cuStreamDestroy(stream));

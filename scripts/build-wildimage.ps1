@@ -21,7 +21,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot 'cuda-toolkit.ps1')
 $repository = Split-Path -Parent $PSScriptRoot
 $sourceRevision = 'b9d7176bf88fe465576e0aafbe47ba253ffcfc2c'
-$runtimeRevision = 'b9d7176-wildllama-h3-87'
+$runtimeRevision = 'b9d7176-wildllama-h3-88'
 $originalOutputEncoding = [Console]::OutputEncoding
 $originalEnvironment = @{}
 Get-ChildItem Env: | ForEach-Object { $originalEnvironment[$_.Name] = $_.Value }
@@ -355,7 +355,7 @@ int main() {
         $sourceInputs += File-Record $header "third_party/wildimage/native/$name"
     }
     Copy-ReplacingFile (Join-Path $nativeDirectory 'wildimage_ram_budget.h') (Join-Path $SourceDirectory 'src/core/wildimage_ram_budget.h')
-    foreach ($name in @('wildimage_fp8.h', 'wildimage_scaled_projection.h', 'wildimage_flash_values.h', 'wildimage_fp8.cu', 'wildimage_cuda_wait.h','wildimage_edit_crop.h','wildimage_h3_frames.h', 'wildimage_h3_values.h', 'wildimage_h3_key.h', 'wildimage_h3_rope.h', 'wildimage_video_output.h', 'wildimage_h3_epilogue.h', 'wildimage_h3_epilogue.cuh', 'wildimage_h3_decoder.h', 'wildimage_h3_decoder.cuh', 'wildimage_h3_residual.h', 'wildimage_h3_residual.cuh', 'wildimage_h3_decoder_flash.cuh', 'wildimage_h3_decoder_mlp.cuh', 'wildimage_h3_w4.cuh', 'wildimage_h3_tma.cuh', 'wildimage_h3_quantized.h', 'wildimage_h3_export.h', 'wildimage_h3_packets.h', 'wildimage_h3_border.h', 'wildimage_h3_border.cuh','wildimage_h3_conv.cuh', 'wildimage_h3_join.h', 'wildimage_h3_preview.h', 'wildimage_h3_io.h', 'wildimage_h3_audio.h', 'wildimage_h3_audio.cuh', 'wildimage_h3_ffn.cuh', 'wildimage_h3_attention.h', 'wildimage_h3_attention.cpp', 'wildimage_h3_qkv.h', 'wildimage_h3_qkv.cuh', 'wildimage_h3_rotary.h', 'wildimage_h3_rotary.cuh', 'wildimage_qwen_rows.h', 'wildimage_qwen_rows.cuh', 'wildimage_qwen_norm.h', 'wildimage_qwen_norm.cuh', 'wildimage_qwen_vae.h', 'wildimage_qwen_vae.cuh', 'wildimage_qwen_reference.h', 'wildimage_qwen_sampling.h')) {
+    foreach ($name in @('wildimage_fp8.h', 'wildimage_scaled_projection.h', 'wildimage_flash_values.h', 'wildimage_fp8.cu', 'wildimage_cuda_wait.h','wildimage_edit_crop.h','wildimage_h3_frames.h', 'wildimage_h3_values.h', 'wildimage_h3_key.h', 'wildimage_h3_rope.h', 'wildimage_video_output.h', 'wildimage_h3_epilogue.h', 'wildimage_h3_epilogue.cuh', 'wildimage_h3_decoder.h', 'wildimage_h3_decoder.cuh', 'wildimage_h3_residual.h', 'wildimage_h3_residual.cuh', 'wildimage_h3_decoder_flash.cuh', 'wildimage_h3_decoder_mlp.cuh', 'wildimage_h3_w4.cuh', 'wildimage_h3_tma.cuh', 'wildimage_h3_quantized.h', 'wildimage_h3_export.h', 'wildimage_h3_packets.h', 'wildimage_h3_border.h', 'wildimage_h3_border.cuh','wildimage_h3_conv.cuh', 'wildimage_h3_join.h', 'wildimage_h3_preview.h', 'wildimage_h3_io.h', 'wildimage_h3_audio.h', 'wildimage_h3_audio.cuh', 'wildimage_h3_ffn.cuh', 'wildimage_h3_attention.h', 'wildimage_h3_attention.cpp', 'wildimage_h3_sampling.h', 'wildimage_h3_qkv.h', 'wildimage_h3_qkv.cuh', 'wildimage_h3_rotary.h', 'wildimage_h3_rotary.cuh', 'wildimage_qwen_rows.h', 'wildimage_qwen_rows.cuh', 'wildimage_qwen_norm.h', 'wildimage_qwen_norm.cuh', 'wildimage_qwen_vae.h', 'wildimage_qwen_vae.cuh', 'wildimage_qwen_reference.h', 'wildimage_qwen_sampling.h')) {
         $header = Join-Path $nativeDirectory $name
         $target = if ($name.EndsWith('.cu')) { "src/core/cuda/$name" } else { "src/core/$name" }
         Copy-ReplacingFile $header (Join-Path $SourceDirectory $target)

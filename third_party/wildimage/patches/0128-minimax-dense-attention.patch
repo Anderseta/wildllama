@@ -359,3 +359,33 @@ index cb682f1..ae8d251 100644
                  parts.push_back(ggml_reshape_3d(gc, part, head_dim, heads, part->ne[1]));
              }
              return parts;
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index 659f666..8e99c35 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -32,6 +32,8 @@
+ 
+ #include "core/wildimage_h3_export.h"
+ #include "core/wildimage_h3_frames.h"
++#include "core/wildimage_h3_sampling.h"
++#include <optional>
+ 
+ static thread_local wildimage_h3_frame_cb h3_observer;
+ extern "C" SD_API void wildimage_h3_observe_frames(wildimage_h3_frame_cb cb) noexcept {
+@@ -2306,6 +2308,8 @@ namespace sd::pipeline {
+         LOG_VERBOSE("sample %dx%dx%d", W, H, T);
+         int64_t sampling_start         = ggml_time_ms();
+         const SDCondition no_condition;
++        std::optional<wildimage_h3_attention::SamplingScope> h3_sampling;
++        if (sd->version == VERSION_MINIMAX_H3) h3_sampling.emplace();
+         sd::Tensor<float> final_latent = sd->sample(sd->diffusion_model,
+                                                     true,
+                                                     x_t,
+@@ -2333,6 +2337,7 @@ namespace sd::pipeline {
+                                                     plan.high_noise_sample_steps <= 0,
+                                                     latents.video_positions);
+ 
++        h3_sampling.reset();
+         int64_t sampling_end = ggml_time_ms();
+         if (final_latent.empty()) {
+             LOG_ERROR("sampling failed after %.2fs", (sampling_end - sampling_start) * 1.0f / 1000);

@@ -1,4 +1,5 @@
 #include "wildimage_h3_attention.h"
+#include "wildimage_h3_sampling.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -263,16 +264,19 @@ Backend requested() {
     return selected;
 }
 
-Result launch(Cache& cache, Backend backend, CUstream stream, const void* q, const void* k,
+Result launch(Cache& layer, Backend backend, CUstream stream, const void* q, const void* k,
               const void* v, void* out, int rows, int keys) {
     if (backend == Backend::classic || rows <= 0 || keys <= 0 || rows > keys ||
         keys > INT32_MAX / (heads * dim) || !q || !k || !v || !out || q == out || k == out || v == out ||
         ((uintptr_t(q) | uintptr_t(k) | uintptr_t(v) | uintptr_t(out)) & 15)) return Result::unavailable;
     CUcontext ctx = nullptr;
     if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) return Result::unavailable;
-    if (!cache || cache->context != ctx) {
-        // Share only across live layers on this device. A job's last graph
-        // releases its module, cuDNN handle and execution plans.
+    Cache* sampling = SamplingScope::current();
+    Cache& cache = sampling ? *sampling : layer;
+    if (sampling) {
+        if (!cache || cache->context != ctx) cache = std::make_shared<Session>(ctx);
+    } else if (!cache || cache->context != ctx) {
+        // Standalone graphs continue to share only while their layers live.
         static thread_local std::weak_ptr<Session> recent;
         auto session = recent.lock();
         if (!session || session->context != ctx) {
