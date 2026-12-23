@@ -46,16 +46,36 @@ def compile_forward(directory, m, n, registers, threads=128, stages=1):
         )
 
     forward = import_forward()
+    from flash_attn.cute.softmax import Softmax
+    from quack import layout_utils
+
+    @cute.jit
+    def rescale_output(self, acc_O: cute.Tensor, row_scale: cute.Tensor) -> None:
+        # Most K/V tiles do not change any running row maximum. Only skip
+        # an entire warp of identity multiplies. Keep the original scales,
+        # reduction order and final FP32 normalization, even for tails.
+        tile = layout_utils.reshape_acc_to_mn(acc_O)
+        assert cute.size(row_scale) == cute.size(tile, mode=[0])
+        changed = row_scale[0] != 1.0
+        for r in cutlass.range_constexpr(1, cute.size(row_scale)):
+            changed = changed | (row_scale[r] != 1.0)
+        if cute.arch.vote_any_sync(changed):
+            for r in cutlass.range_constexpr(cute.size(row_scale)):
+                tile[r, None].store(tile[r, None].load() * row_scale[r])
+
     if not forward.can_implement(cutlass.Float16, 128, 128, m, n, stages, threads, False, registers):
         raise ValueError("Unsupported FA4 tile")
     op = forward(cutlass.Float16, 128, 128, 1, is_causal=False, pack_gqa=False,
                  tile_m=m, tile_n=n, num_stages=stages, num_threads=threads, Q_in_regs=registers)
     cwd = Path.cwd()
+    original = Softmax.rescale_O
     try:
+        Softmax.rescale_O = rescale_output
         os.chdir(directory)
         cute.compile(op, tensor(), tensor(), tensor(), tensor(), None, cutlass.Float32(1.0),
                      stream=driver.CUstream(0), options=f'--keep-cubin --keep-ptx --dump-dir="{directory.as_posix()}"')
     finally:
+        Softmax.rescale_O = original
         os.chdir(cwd)
     ptx, = directory.glob("*.ptx")
     code = ptx.read_text(encoding="utf-8")

@@ -12,9 +12,58 @@ void check(bool value, int line) {
     }
 }
 #define CHECK(expr) check((expr), __LINE__)
+
+void check_residual_cut() {
+    namespace res = wildimage_h3_residual;
+    constexpr int rows = 1024;
+    auto* ctx = ggml_init({1 << 20, nullptr, true});
+    CHECK(ctx);
+    auto* input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, res::width, rows);
+    auto projection = [&](ggml_tensor* x, int k) {
+        ggml_tensor* args[] = {
+            ggml_new_tensor_2d(ctx, GGML_TYPE_I8, k / 2, res::width),
+            ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16),
+            ggml_new_tensor_1d(ctx, GGML_TYPE_F32, res::width),
+            ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, k / 16, res::width),
+            x,
+            ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 6 * res::width),
+            ggml_new_tensor_2d(ctx, GGML_TYPE_I8, k, rows + 1),
+        };
+        res::Layout layout{};
+        layout.stride = rows;
+        auto* result = ggml_ext_op_create(ctx, res::op(), args, 7, &layout);
+        CHECK(result);
+        return result;
+    };
+    auto* gate = projection(input, 7168);
+    auto* output = projection(gate, 14336);
+    CHECK(!res::consumed_input(output));
+    ggml_backend_buffer storage{};
+    alignas(16) char data[16]{};
+    input->buffer = &storage;
+    input->data = data;
+    CHECK(!res::consumed_input(gate));
+    CHECK(res::consumed_input(output) == input);
+    auto* view = ggml_view_tensor(ctx, input);
+    gate->src[4] = view;
+    CHECK(res::consumed_input(output) == input);
+    view->view_offs = 16;
+    CHECK(!res::consumed_input(output));
+    view->view_offs = 0;
+    view->ne[1]--;
+    CHECK(!res::consumed_input(output));
+    gate->src[4] = input;
+    output->src[6]->buffer = &storage;
+    CHECK(!res::consumed_input(output));
+    output->src[6]->buffer = nullptr;
+    output->data = data;
+    CHECK(!res::consumed_input(output));
+    ggml_free(ctx);
+}
 } // namespace
 
 int main() {
+    check_residual_cut();
     ggml_backend_device device{};
     ggml_backend backend{};
     ggml_backend_buffer_type gpu{}, host{};

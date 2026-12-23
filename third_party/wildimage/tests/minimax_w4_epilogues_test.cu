@@ -1,6 +1,8 @@
 // Compile with the same CUDA flags and include directories as minimax_w4a8_test.cu.
 // Compare bytes *before* the next layer gets a chance to round off a difference.
 #include "core/wildimage_h3_w4.cuh"
+#include "core/wildimage_h3_rotation.cuh"
+#include "core/cuda/convrot_kernel.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -60,8 +62,8 @@ __global__ void reference_swiglu(const float* x, float* y) {
     y[blockIdx.y * 14336 + i] = (row[i] / (1.f + expf(-row[i]))) * row[14336 + i];
 }
 
-static void compare(bool ffn, int rows) {
-    const int k = 5376, n = ffn ? 28672 : 28 * 128;
+static void compare(bool ffn, int rows, bool striped = false) {
+    const int k = 5376, n = ffn ? 28672 : striped ? 7168 : 28 * 128;
     uint32_t state = 8714231;
     auto next = [&]() { return state = (state * 1664525u + 1013904223u); };
     std::vector<uint8_t> w(n * k / 2), rel(n * k / 16);
@@ -84,19 +86,38 @@ static void compare(bool ffn, int rows) {
     auto* wp = upload(norm);
     auto* pp = upload(pe);
     void* scratch = nullptr;
-    check(cudaMalloc(&scratch, size_t(panel_width(k, rows, n) / 128) * (k / 64) * sizeof(Slice)));
+    check(cudaMalloc(&scratch, StripePanels::bytes(striped ? n : panel_width(k, rows, n), k)));
     const size_t bytes = size_t(n) * rows * sizeof(half);
     float *linear = nullptr, *expected = nullptr, *actual = nullptr;
     check(cudaMalloc(&linear, bytes * 2));
     check(cudaMalloc(&expected, bytes));
     check(cudaMalloc(&actual, bytes));
     auto project = [&](auto fn, float* dest, ProjectionParams params) {
-        check(fn(nullptr, rows, n, k, scratch, dw, dx, ds, dc, dg, dr, nullptr, dest, params));
+        check(fn(nullptr, rows, n, k, scratch, dw, dx, ds, dc, dg, dr, nullptr, dest, params, nullptr));
     };
     project(launch<Write::Linear>, linear, {});
-    for (int i = 0; i < (ffn ? 1 : 3); ++i) {
+    for (int i = 0; i < (ffn || striped ? 1 : 3); ++i) {
         check(cudaMemset(actual, 0xff, bytes));
-        if (ffn) {
+        if (striped) {
+            // Include a short last stripe and check each stripe's head-major
+            // layout, absolute RoPE positions, row scales and packed weights.
+            StripePanels panels{};
+            for (int first = 0; first < rows; first += 128) {
+                const int count = std::min(128, rows - first);
+                const int offset = n / 2 * first;
+                ProjectionParams p{wp, pp + first * 192, 1e-6f, 0.08838835f};
+                if (ffn) {
+                    reference_swiglu<<<dim3(14336 / 256, count), 256>>>(linear + first * n, expected + offset);
+                } else {
+                    reference_head<<<dim3(56, count), 32>>>(p, linear + first * n,
+                        reinterpret_cast<half*>(expected + offset), 56, count);
+                }
+                const auto fn = ffn ? launch<Write::SwiGLU> : launch<Write::Rotate>;
+                check(fn(nullptr, count, n, k, scratch, dw, dx + first * k, ds + first, dc, dg, dr,
+                         nullptr, actual + offset, p, &panels));
+                if (panels.layout == StripePanels::empty) std::exit(1);
+            }
+        } else if (ffn) {
             reference_swiglu<<<dim3(14336 / 256, rows), 256>>>(linear, expected);
             project(launch<Write::SwiGLU>, actual, {});
         } else {
@@ -117,8 +138,67 @@ static void compare(bool ffn, int rows) {
     std::puts(ffn ? "W4A8 SwiGLU bit-exact" : "W4A8 Q/K/V bit-exact");
 }
 
+template<bool Head>
+static void compare_rotation(int rows) {
+    namespace rot = wildimage_h3_rotation;
+    constexpr int k = rot::width<Head>;
+    using T = std::conditional_t<Head, half, float>;
+    const size_t n = size_t(k) * rows;
+    const size_t padded = size_t(k) * ((rows + 3) / 4 * 4);
+    const size_t length = padded + rows * sizeof(float);
+    std::vector<float> reference(n);
+    std::vector<T> packed(n);
+    uint32_t seed = 728169;
+    for (size_t i = 0; i < n; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        const float value = i < k ? 0.f : i < 2 * k ? -1.f : float(int(seed >> 12) - 524288) / 59017.f;
+        const int col = int(i % k);
+        const size_t at = Head ? ((col / 128) * rows + i / k) * 128 + col % 128 : i;
+        packed[at] = T(value);
+        reference[i] = float(packed[at]);
+    }
+    auto* source = upload(packed);
+    auto* baseline = upload(reference);
+    std::vector<int8_t> a(length, 77), b(length, 77);
+    auto* expected = upload(a);
+    auto* actual = upload(b);
+    constexpr float scale = 0.91735f, bias = -0.00032f;
+    check(cudaFuncSetAttribute(sd_cuda::sd_convrot::quantize<false, false, false, Head, true>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, k * sizeof(float)));
+    sd_cuda::sd_convrot::quantize<false, false, false, Head, true><<<rows, 256, k * sizeof(float)>>>(
+        baseline, expected, reinterpret_cast<float*>(expected + padded), k, rows, k,
+        nullptr, k, 0, nullptr, nullptr, nullptr, 0.f, scale, bias);
+    check(cudaGetLastError());
+    rot::quantize<Head><<<rows, (rot::threads<Head>)>>>(
+        source, actual, reinterpret_cast<float*>(actual + padded), rows, scale, bias);
+    check(cudaGetLastError());
+    check(cudaMemcpy(a.data(), expected, length, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(b.data(), actual, length, cudaMemcpyDeviceToHost));
+    if (a != b) {
+        std::fprintf(stderr, "ConvRot data, padding or scale mismatch head=%d rows=%d\n", int(Head), rows);
+        std::exit(1);
+    }
+    for (void* ptr : std::vector<void*>{source, baseline, expected, actual}) check(cudaFree(ptr));
+    std::printf("ConvRot head=%d rows=%d bit-exact\n", int(Head), rows);
+}
+
 int main() {
+    const size_t q_and_o = 2 * 3456 * 7168 * sizeof(half);
+    const size_t end = q_and_o + StripePanels::bytes(7168, 5376);
+    StripePanels panels{q_and_o};
+    const size_t ffn = StripePanels::bytes(28672, 5376) + 1024 * 14336 * sizeof(float);
+    if (!panels.fits(end, q_and_o, 7168, 5376) || panels.fits(end - 1, q_and_o, 7168, 5376) ||
+        panels.fits(end, q_and_o + 1, 7168, 5376) || panels.fits(0, 1, 7168, 5376) ||
+        StripePanels::ffn_rows(ffn - 1, 12288) != 0 || StripePanels::ffn_rows(ffn, 12288) != 1024 ||
+        StripePanels::ffn_rows(ffn, 2048) != 0 ||
+        StripePanels::ffn_rows(ffn + 512 * 14336 * sizeof(float), 13824) != 1536) return 1;
     if (!available()) return 77;
+    compare_rotation<false>(1);
+    compare_rotation<false>(1536);
+    compare_rotation<true>(3199);
+    compare_rotation<true>(3456);
+    compare(false, 259, true);
+    compare(true, 259, true);
     compare(false, 259);
     compare(false, 4097);  // alternate head grid and partial row tile
     compare(true, 259);

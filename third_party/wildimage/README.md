@@ -582,7 +582,7 @@ previous build with `tests/minimax_video_parity.py`, including encoded
 packet timing, decoded frames and audio. Use the same model, seed, inputs,
 steps and window plan. Report overall time separately from kernel timings.
 
-### MiniMax H3 video in revision 87
+### MiniMax H3 video attention
 
 The MiniMax video profile accepts `flash` (the default), `sage`, `flash4`
 and `cudnn`. Older profiles with an empty value or `auto` retain the original
@@ -617,7 +617,8 @@ Build `tests/minimax_staged_split_test.cpp` with the patched headers and
 * `flash4` embeds two forward kernels from FlashAttention-4's SM120
   implementation. The offline compiler checks the PTX architecture,
   parameter layout, block size and accumulator instructions. Long key
-  sequences use a larger tile when enough query rows remain.
+  sequences use a larger tile when enough query rows remain. A warp
+  skips output rescaling only when every row scale is exactly one.
 * `cudnn` loads cuDNN's graph API from the runner directory on demand.
   The runner retains up to six SDPA plans per live session. It accepts
   only plans with zero additional execution workspace. Library code and
@@ -627,6 +628,22 @@ During MiniMax sampling the device session survives the destruction of
 individual layer graphs. The sampler releases it before decoding, including
 on cancellation. The cache holds kernels and plans only. Activations,
 reference frames and model weights follow their existing lifetimes.
+
+Revision 89 also reuses temporary storage on eligible MiniMax video paths.
+Each switch below defaults to automatic selection. Set a switch to `0`
+to isolate a change during a comparison.
+
+| Switch | What the runner reuses |
+| --- | --- |
+| `WILDIMAGE_H3_W4_STRIPES` | Expanded W4 panels within a single Q or paired FFN projection when the full table fits after the live tensors in the existing workspace. |
+| `WILDIMAGE_H3_REGISTER_ROTATION` | Values in registers across ConvRot and row quantization on aligned head-major attention or paired SwiGLU results. |
+| `WILDIMAGE_H3_REUSE_CUT` | The preceding hidden state after the attention gate has read it, only for a full, single-output residual chain with no later consumer of the input. |
+| `WILDIMAGE_H3_UPLOAD_REUSE` | Two 1 MiB upload strips per reader on Windows CUDA, up to four readers. The sampler owns the RAM reservation. Each transfer retains its buffers until all readers have drained their streams. |
+
+Run `minimax_w4_epilogues_test` with and without TMA to check scaled
+attention, odd tails, byte padding, packed activations and row scales.
+The staged split test also checks that partial views, aliased sources
+and existing outputs cannot overwrite a cached hidden state.
 
 To include both paths, create an isolated CPython 3.12 environment on a
 data drive and install `scripts/minimax-fa4-requirements.txt`. Pass its

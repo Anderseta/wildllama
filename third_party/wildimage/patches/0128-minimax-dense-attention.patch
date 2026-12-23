@@ -66,18 +66,21 @@ index b26f23c..c36fc8d 100644
  #ifdef _WIN32
              // CUDA residency is also charged against Windows commit. Budget the
 diff --git a/src/core/cuda/cute_attention.cu b/src/core/cuda/cute_attention.cu
-index 181c0f7..fd14cca 100644
+index 181c0f7..2bf928d 100644
 --- a/src/core/cuda/cute_attention.cu
 +++ b/src/core/cuda/cute_attention.cu
-@@ -47,6 +47,7 @@
+@@ -47,8 +47,10 @@
  #include <type_traits>
  #include <unordered_map>
  #include "core/wildimage_h3_tma.cuh"
 +#include "core/wildimage_h3_attention.h"
  #include "core/cuda/i8_projection.h"
  #include "core/wildimage_h3_qkv.h"
++#include "core/wildimage_h3_rotation.cuh"
  #include "core/wildimage_h3_key.h"
-@@ -619,6 +620,23 @@ static bool attention_supports(ggml_backend_dev_t device, const ggml_tensor* nod
+ #include "core/cuda/rope.h"
+ #include "core/ggml_extensions.h"
+@@ -619,6 +621,23 @@ static bool attention_supports(ggml_backend_dev_t device, const ggml_tensor* nod
             q->ne[2] <= 65535 && q->ne[3] <= 65535 && ggml_nelements(q) <= INT_MAX && ggml_nelements(k) <= INT_MAX;
  }
  
@@ -101,7 +104,7 @@ index 181c0f7..fd14cca 100644
  static bool attention_preferred(ggml_backend_dev_t device, const ggml_tensor* node, void*) {
      const auto* q = node->src[0];
      const auto* k = node->src[1];
-@@ -641,6 +659,8 @@ static bool attention_preferred(ggml_backend_dev_t device, const ggml_tensor* no
+@@ -641,6 +660,8 @@ static bool attention_preferred(ggml_backend_dev_t device, const ggml_tensor* no
          return q->ne[1] >= 512 && k->ne[1] >= 512;
      if (q->ne[0] == 80 || q->ne[0] == 96 || q->ne[0] == 112)
          return false;
@@ -110,7 +113,7 @@ index 181c0f7..fd14cca 100644
      const int minimum = q->ne[0] == 128 ? 2048 : 4096;
      return q->ne[1] >= minimum && k->ne[1] >= minimum;
  }
-@@ -692,7 +712,8 @@ static int output_fusion(ggml_backend_dev_t device, const ggml_cgraph* graph, in
+@@ -692,7 +713,8 @@ static int output_fusion(ggml_backend_dev_t device, const ggml_cgraph* graph, in
                  // Keep every Q, K and V, but avoid materializing the full F32
                  // tensor for a single contiguous view of complete output rows.
                  const auto* q = attn->src[0];
@@ -120,7 +123,7 @@ index 181c0f7..fd14cca 100644
                      q->ne[3] != 1 || previous->view_offs || !ggml_is_matrix(previous) ||
                      previous->ne[0] != q->ne[0] * q->ne[2] || previous->ne[1] != q->ne[1] ||
                      !ggml_is_matrix(node) || node->ne[0] != previous->ne[0] ||
-@@ -801,6 +822,8 @@ struct AttentionPlan {
+@@ -801,6 +823,8 @@ struct AttentionPlan {
      bool reuse_q;
      bool compact_q;
      int query_batch;
@@ -129,7 +132,7 @@ index 181c0f7..fd14cca 100644
  };
  
  static bool attention_direct_input(const ggml_tensor* src) {
-@@ -825,6 +848,7 @@ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const*
+@@ -825,6 +849,7 @@ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const*
      plan->direct_output = dst->type == GGML_TYPE_F32 && !dst->data && !dst->buffer && !dst->view_src;
      plan->register_q = h3_register_queries(ggml_backend_get_device(backend), attn);
      const auto* q = attn->src[0];
@@ -137,7 +140,7 @@ index 181c0f7..fd14cca 100644
      int group;
      static const bool reuse = [] {
          const auto* opt = std::getenv("WILDIMAGE_H3_REUSE_Q");
-@@ -841,6 +865,22 @@ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const*
+@@ -841,6 +866,22 @@ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const*
          // Each query row reads every K/V row. Projection, attention and
          // ConvRot can hand off that row before starting the next stripe.
          plan->query_batch = wildimage_h3_qkv::query_batch(int(q->ne[1]), int(nodes[4]->src[1]->ne[2]));
@@ -160,7 +163,7 @@ index 181c0f7..fd14cca 100644
          if (plan->query_batch) {
              plan->offsets[0] = plan->offsets[3] = 0;
              plan->offsets[1] = plan->offsets[2] = SIZE_MAX;
-@@ -849,6 +889,11 @@ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const*
+@@ -849,6 +890,11 @@ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const*
          }
      }
  #endif
@@ -172,7 +175,7 @@ index 181c0f7..fd14cca 100644
      size_t size = 0;
      for (int i = 0; i < 4; ++i) {
          if (i == 3 && plan->reuse_q) {
-@@ -914,8 +959,38 @@ static cudaError_t launch_register_q(cudaStream_t stream, const sd_fattn_cute::P
+@@ -914,8 +960,38 @@ static cudaError_t launch_register_q(cudaStream_t stream, const sd_fattn_cute::P
      return cudaGetLastError();
  }
  
@@ -212,13 +215,27 @@ index 181c0f7..fd14cca 100644
      const auto* attn = nodes[plan.index];
      auto device      = ggml_backend_get_device(execution->backend);
      auto reg         = ggml_backend_dev_backend_reg(device);
-@@ -989,10 +1064,22 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+@@ -984,15 +1060,38 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+                 size_t(width) * (padded - rows), stream) != cudaSuccess) return GGML_STATUS_FAILED;
+         auto* scales = reinterpret_cast<float*>(packed + size_t(width) * padded);
+         const auto capacity = ggml_backend_buffer_get_size(execution->workspace);
++        // Preserve both Q and O, including the unused suffix of the last
++        // stripe. The expanded projection lives strictly after both views.
++        using wildimage_h3_w4::StripePanels;
++        StripePanels table{2 * plan.offsets[3]};
++        auto* reuse = plan.offsets[3] && rows > plan.query_batch && StripePanels::enabled() ? &table : nullptr;
++        static_assert(width == wildimage_h3_rotation::width<true>);
++        const bool registers = wildimage_h3_rotation::enabled() && !(uintptr_t(packed) & 3U);
+         // Only the final target suffix is consumed in the last block.
+         // Keep full K/V positions, absolute RoPE rows and packed scale offsets.
          for (int row = 0; row < rows; row += plan.query_batch) {
              p.nq = std::min(plan.query_batch, rows - row);
              if (wildimage_h3_qkv::project(stream, nodes, wildimage_h3_qkv::Kind::Query, base, capacity, work[0],
 -                                          param_f32(attn, 0), first + row, p.nq) != cudaSuccess ||
 -                launch_register_q(stream, p, 1) != cudaSuccess) return GGML_STATUS_FAILED;
-+                                          param_f32(attn, 0), first + row, p.nq) != cudaSuccess)
+-            quantize_attention<true><<<p.nq, 256, width * sizeof(float), stream>>>(
+-                work[3], packed + size_t(width) * row, scales + row, width, p.nq, scale, bias);
++                                          param_f32(attn, 0), first + row, p.nq, reuse) != cudaSuccess)
 +                return GGML_STATUS_FAILED;
 +            using namespace wildimage_h3_attention;
 +            auto* result = work[3];
@@ -232,13 +249,16 @@ index 181c0f7..fd14cca 100644
 +                h3_classic_report(classic);
 +                result = work[0];
 +            }
-             quantize_attention<true><<<p.nq, 256, width * sizeof(float), stream>>>(
--                work[3], packed + size_t(width) * row, scales + row, width, p.nq, scale, bias);
-+                result, packed + size_t(width) * row, scales + row, width, p.nq, scale, bias);
++            if (registers && !(uintptr_t(result) & 7U) && p.nq <= INT_MAX / width)
++                wildimage_h3_rotation::quantize<true><<<p.nq, wildimage_h3_rotation::threads<true>, 0, stream>>>(
++                    result, packed + size_t(width) * row, scales + row, p.nq, scale, bias);
++            else
++                quantize_attention<true><<<p.nq, 256, width * sizeof(float), stream>>>(
++                    result, packed + size_t(width) * row, scales + row, width, p.nq, scale, bias);
              if (cudaGetLastError() != cudaSuccess) return GGML_STATUS_FAILED;
          }
          return GGML_STATUS_SUCCESS;
-@@ -1004,8 +1091,11 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+@@ -1004,8 +1103,11 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
          p.output_bias   = bias;
          p.scaled_output = dst->op == GGML_OP_SCALE;
      }
@@ -252,7 +272,7 @@ index 181c0f7..fd14cca 100644
          case 64:
              error = attention_launch<64>(context, p, q->ne[3]);
              break;
-@@ -1034,6 +1124,7 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+@@ -1034,6 +1136,7 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
      }
      if (error != cudaSuccess)
          return GGML_STATUS_FAILED;
@@ -260,7 +280,7 @@ index 181c0f7..fd14cca 100644
      if (std::strcmp(attn->name, "wan.self.full") == 0) {
          static const bool reported = [] { std::fputs("wildvideo attention cute\n", stderr); return true; }();
          (void)reported;
-@@ -1046,7 +1137,8 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+@@ -1046,7 +1149,8 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
          auto* packed = static_cast<int8_t*>(dst->data);
          if (rows != padded_rows && cudaMemsetAsync(packed + width * rows, 0, width * (padded_rows - rows), stream) != cudaSuccess)
              return GGML_STATUS_FAILED;
@@ -270,7 +290,7 @@ index 181c0f7..fd14cca 100644
          // Standard H3 rows fit the regular limit. Only request opt-in memory
          // for a wider projection, leaving the static reduction scratch intact.
          const size_t bytes = width * sizeof(float);
-@@ -1055,7 +1147,7 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+@@ -1055,7 +1159,7 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
              return GGML_STATUS_FAILED;
          // A suffix still has the original head stride in the aliased Q workspace.
          const int64_t input_rows = ggml_nelements(attn) / width;

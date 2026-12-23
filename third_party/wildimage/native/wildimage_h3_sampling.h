@@ -2,18 +2,25 @@
 
 #include "wildimage_h3_attention.h"
 
+namespace wildimage_h3_io {
+struct UploadWindow;
+}
+
 namespace wildimage_h3_attention {
 // Staged inference can destroy every layer graph between two blocks.
-// Retain one device session for the sampling call, never for the thread.
+// Own the device session and the optional upload buffers only while sampling.
+// The thread-local pointer must not own CUDA resources at thread shutdown.
 class SamplingScope {
-    inline static thread_local Cache* active = nullptr;
+    inline static thread_local SamplingScope* active = nullptr;
     Cache session;
-    Cache* previous;
+    SamplingScope* previous;
 public:
-    SamplingScope() : previous(active) { active = &session; }
+    std::shared_ptr<wildimage_h3_io::UploadWindow> upload;
+    SamplingScope() : previous(active) { active = this; }
     ~SamplingScope() { active = previous; }
     SamplingScope(const SamplingScope&) = delete;
     SamplingScope& operator=(const SamplingScope&) = delete;
-    static Cache* current() { return active; }
+    static Cache* current() { return active ? &active->session : nullptr; }
+    static SamplingScope* scope() { return active; }
 };
 } // namespace wildimage_h3_attention

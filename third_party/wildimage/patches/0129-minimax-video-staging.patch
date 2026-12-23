@@ -1,0 +1,192 @@
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -31,6 +31,7 @@
+ #include "model_io/torch_zip_io.h"
+ #include "model_loader.h"
+ #include "core/wildimage_h3_io.h"
++#include "core/wildimage_h3_sampling.h"
+ #include "runtime/imatrix.h"
+ #include "stable-diffusion.h"
+ 
+@@ -1167,6 +1168,9 @@
+     }
+ }
+ 
++} // namespace
++
++namespace wildimage_h3_io {
+ // One reusable window per participating worker, charged to the host budget.
+ // Only the CUDA backend's own host allocator may pin it.
+ struct UploadWindow {
+@@ -1186,6 +1190,11 @@
+         return memory ? static_cast<uint8_t*>(ggml_backend_buffer_get_base(memory.get())) : nullptr;
+     }
+ };
++
++} // namespace wildimage_h3_io
++
++namespace {
++using wildimage_h3_io::UploadWindow;
+ 
+ #if defined(_WIN32) && defined(SD_USE_CUDA)
+ // Each reader has a distinct CUDA per-thread stream, the same one used by
+@@ -1215,7 +1224,7 @@
+ 
+     // Only independent, ordinary CUDA tensors on a single device. The
+     // caller has checked storage type, size, layout and the destination.
+-    uint8_t* next(ggml_tensor* dst, uint8_t* base, size_t capacity) {
++    uint8_t* next(ggml_tensor* dst, uint8_t* base, size_t capacity, uint8_t* spare = nullptr) {
+         if (!base || dst->view_src || !dst->data) {
+             drain();
+             return nullptr;
+@@ -1233,7 +1242,7 @@
+                 return nullptr;
+             }
+             if (attr.type != cudaMemoryTypeDevice || attr.device != 0) return nullptr;
+-            second_ = extra_.acquire(dst->buffer, capacity);
++            second_ = spare ? spare : extra_.acquire(dst->buffer, capacity);
+         }
+         return second_ ? (flip_ ? second_ : base) : nullptr;
+     }
+@@ -1353,21 +1362,46 @@
+ 
+     // Retain only immutable file handles and the private staging destinations.
+     // A worker never touches the live tensor table or the loader after submission.
+-    auto upload = [spans = std::move(spans), threads = n_threads_]() {
+-        constexpr size_t strip = 1u << 20;
++    static constexpr size_t strip = 1u << 20;
++    static constexpr size_t max_readers = 4;
++    const size_t n = std::min({size_t(std::max(1, n_threads_)), spans.size(), max_readers});
++    std::shared_ptr<UploadWindow> windows;
++#ifdef SD_USE_CUDA
++    // Pinning or unpinning memory while CUDA is executing a segment can
++    // serialize the next transfer. Recycle the existing two strips per
++    // reader only after every worker has joined and drained its stream.
++    auto* sampling = wildimage_h3_attention::SamplingScope::scope();
++    const auto* reuse = std::getenv("WILDIMAGE_H3_UPLOAD_REUSE");
++    const auto* async = std::getenv("WILDIMAGE_H3_ASYNC_UPLOAD");
++    if (completion && !completion->valid() && sampling && (!reuse || reuse[0] != '0') && (!async || async[0] != '0')) {
++        auto& slot = sampling->upload;
++        const size_t bytes = 2 * n * strip;
++        if (!slot || slot.use_count() == 1) {
++            if (slot && slot->charge.bytes() < bytes) slot.reset();
++            if (!slot) {
++                auto candidate = std::make_shared<UploadWindow>();
++                if (candidate->acquire(spans.front().dst->buffer, bytes)) slot = std::move(candidate);
++            }
++            windows = slot;
++        }
++    }
++#endif
++    auto upload = [spans = std::move(spans), n, windows = std::move(windows)]() {
+         // Each position is written once. All participants exit before returning
+         // to the caller, including on a failed optional read or allocation.
+         std::mutex upload;
+         std::atomic<bool> failed{false};
+         std::atomic<size_t> next{0};
+-        auto run = [&]() {
++        auto run = [&](size_t id) {
+             try {
+                 UploadWindow window;
+ #ifdef SD_USE_CUDA
+                 VideoUpload transfer(failed);
+ #endif
+                 wildimage_h3_io::MappedCursor reader;
+-                auto* buf = window.acquire(spans.front().dst->buffer, strip);
++                auto* buf = windows
++                                ? static_cast<uint8_t*>(ggml_backend_buffer_get_base(windows->memory.get())) + id * 2 * strip
++                                : window.acquire(spans.front().dst->buffer, strip);
+                 if (!buf) {
+                     failed = true;
+                     return;
+@@ -1380,7 +1414,7 @@
+                         const size_t bytes = std::min(strip, span.bytes - pos);
+                         auto* dest = buf;
+ #ifdef SD_USE_CUDA
+-                        auto* next_strip = transfer.next(span.dst, buf, strip);
++                        auto* next_strip = transfer.next(span.dst, buf, strip, windows ? buf + strip : nullptr);
+                         if (next_strip) dest = next_strip;
+ #endif
+                         if (!reader.read(*span.file, span.offset + pos, dest, bytes)) {
+@@ -1403,14 +1437,13 @@
+                 failed = true;
+             }
+         };
+-        std::array<std::thread, 3> pool;
+-        const size_t n = std::min({size_t(std::max(1, threads)), spans.size(), pool.size() + 1});
++        std::array<std::thread, max_readers - 1> pool;
+         try {
+-            for (size_t i = 1; i < n; ++i) pool[i - 1] = std::thread(run);
++            for (size_t i = 1; i < n; ++i) pool[i - 1] = std::thread(run, i);
+         } catch (...) {
+             // The calling thread participates even if no helper could start.
+         }
+-        run();
++        run(0);
+         for (auto& worker : pool) if (worker.joinable()) worker.join();
+         return !failed;
+     };
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -16,6 +16,7 @@
+ #include "core/util.h"
+ #include "core/wan_activation_spill.h"
+ #include "core/wan_activation_plan.h"
++#include "core/wildimage_h3_residual.h"
+ 
+ std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine() {
+     if (execution_engine_ == nullptr) {
+@@ -669,10 +670,20 @@
+             if (segmented) {
+                 for (int output_index : segment.output_node_indices) {
+                     auto tensor = ggml_graph_node(graph, output_index);
+-                    if (ggml_graph_cut::is_graph_cut_tensor(tensor) && segment.future_cut_names.count(tensor->name) &&
+-                        GraphCutTensorCache::can_bind_output(session_.backend_, tensor)) {
+-                        cache_outputs.insert(tensor);
+-                    }
++                    if (!ggml_graph_cut::is_graph_cut_tensor(tensor) || !segment.future_cut_names.count(tensor->name))
++                        continue;
++#ifndef SD_USE_UPSTREAM_GGML
++                    // The two gated projections form a dependency chain. By the
++                    // terminal write, the earlier gate has consumed the old cut.
++                    // Do this before measuring so the scheduler sees actual storage.
++                    if (!last && task_.description == "minimax_h3" && !is_multi_device() &&
++                        segment.output_node_indices.size() == 1 && sd_backend_is(session_.backend_, "CUDA") &&
++                        tensor == ggml_graph_node(segment_graph, ggml_graph_n_nodes(segment_graph) - 1)) {
++                        auto* previous = wildimage_h3_residual::consumed_input(tensor);
++                        if (previous && session_.cut_cache_.reuse_input(tensor, previous, segment)) continue;
++                    }
++#endif
++                    if (GraphCutTensorCache::can_bind_output(session_.backend_, tensor)) cache_outputs.insert(tensor);
+                 }
+             }
+             auto measurement = segmented ? measure(segment_graph, &cache_outputs) : full_measurement;
+diff --git a/src/core/runner_cache.cpp b/src/core/runner_cache.cpp
+--- a/src/core/runner_cache.cpp
++++ b/src/core/runner_cache.cpp
+@@ -222,7 +222,10 @@
+         // read of the old residual feeds that add and has therefore finished.
+         if (!output || output->op != GGML_OP_ADD || output->view_src || segment.output_node_indices.size() != 1)
+             return false;
+-        auto* input = output->src[0];
++        return reuse_input(output, output->src[0], segment);
++    }
++
++    bool GraphCutTensorCache::reuse_input(ggml_tensor* output, ggml_tensor* input, const ggml_graph_cut::Segment& segment) {
+         if (!input || input->op != GGML_OP_NONE || input->view_src || !input->buffer ||
+             output->type != GGML_TYPE_F32 || input->type != output->type ||
+             !ggml_are_same_shape(input, output) || !ggml_are_same_stride(input, output) ||
+diff --git a/src/core/runner_cache.h b/src/core/runner_cache.h
+--- a/src/core/runner_cache.h
++++ b/src/core/runner_cache.h
+@@ -66,6 +66,8 @@
+                                      const ggml_graph_cut::Segment& segment) const;
+         static bool can_bind_output(ggml_backend_t backend, const ggml_tensor* tensor);
+         bool reuse_residual(ggml_tensor* output, const ggml_graph_cut::Segment& segment);
++        // Caller must prove the terminal operation cannot read the old storage.
++        bool reuse_input(ggml_tensor* output, ggml_tensor* input, const ggml_graph_cut::Segment& segment);
+         bool bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs);
+         ggml_status capture(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment, const char* log_desc);
+         void prune(const std::unordered_set<std::string>& keep_names);

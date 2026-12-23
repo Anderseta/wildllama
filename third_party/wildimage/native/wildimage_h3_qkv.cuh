@@ -133,7 +133,8 @@ namespace wildimage_h3_qkv {
     }
 
     cudaError_t project(cudaStream_t stream, ggml_tensor* const* nodes, Kind kind, void* workspace, size_t capacity,
-                        half* output, float scale, int first_token, int row_count) {
+                        half* output, float scale, int first_token, int row_count,
+                        wildimage_h3_w4::StripePanels* reuse) {
         const int total = int(nodes[0]->ne[1]);
         const int tokens = row_count ? row_count : total;
         if (tokens <= 0 || total <= 0 || total > 65535 * 32 || tokens > total || first_token < 0 ||
@@ -174,6 +175,10 @@ namespace wildimage_h3_qkv {
                                                         pe ? static_cast<const float*>(pe->data) + int64_t(first_token) * 192 : nullptr,
                                                         eps, scale, kind == Kind::Key};
             const size_t plane = size_t(width) * tokens * sizeof(half);
+            if (kind == Kind::Query && reuse && reuse->fits(capacity, 2 * heads * plane, heads * width, k)) {
+                return launch(stream, tokens, heads * width, k, buf + reuse->offset, w, x, xs, book, ch, rel, nullptr,
+                              reinterpret_cast<float*>(output), params, reuse);
+            }
             if (kind != Kind::Query || capacity >= heads * plane + panel_bytes) {
                 for (int first = 0; first < heads;) {
                     const size_t used = kind == Kind::Query ? first * plane : 0;
@@ -184,7 +189,7 @@ namespace wildimage_h3_qkv {
                     const size_t c = size_t(first) * width;
                     auto err = launch(stream, tokens, count * width, k, buf + prefix, w + c * (k / 2), x, xs,
                                       book, ch + c, rel + c * (k / 16), nullptr,
-                                      reinterpret_cast<float*>(output + c * tokens), params);
+                                      reinterpret_cast<float*>(output + c * tokens), params, nullptr);
                     if (err != cudaSuccess) return err;
                     first += count;
                 }

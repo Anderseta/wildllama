@@ -70,6 +70,33 @@ namespace wildimage_h3_residual {
         return id;
     }
 
+    // Only the complete attention -> FFN residual chain consumes a full
+    // hidden-state cut. A suffix, detached gate or other projection cannot
+    // take ownership of the old buffer. GGML flattens nested view offsets.
+    inline ggml_tensor* consumed_input(ggml_tensor* output) {
+        static const bool reuse = [] {
+            const auto* opt = std::getenv("WILDIMAGE_H3_REUSE_CUT");
+            return !opt || opt[0] != '0';
+        }();
+        if (!reuse || !output || output->op != GGML_OP_CUSTOM || output->view_src ||
+            output->buffer || output->data || !ggml_is_contiguous(output) ||
+            !op() || ggml_ext_op_get(output) != op()) return nullptr;
+        auto* gate = output->src[4];
+        if (!gate || gate->view_src || gate->op != GGML_OP_CUSTOM || ggml_ext_op_get(gate) != op() ||
+            !ggml_are_same_shape(gate, output)) return nullptr;
+        auto* input = gate->src[4];
+        if (!input || !ggml_are_same_shape(input, output) || !ggml_are_same_stride(input, output)) return nullptr;
+        if (input->view_src) {
+            if (input->view_offs) return nullptr;
+            input = input->view_src;
+        }
+        if (!input->data || !input->buffer) return nullptr;
+        for (auto* src : output->src) {
+            if (src && (src == input || src->view_src == input || src->buffer == input->buffer)) return nullptr;
+        }
+        return input;
+    }
+
     // Accept plain W4A8 projections only. Everything from an adapter, bias,
     // different table, or a nonuniform sequence keeps the original graph.
     template<class Segments>

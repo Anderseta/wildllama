@@ -6,6 +6,7 @@
 #include <cstddef>
 #include "wildimage_h3_tma.cuh"
 #include "wildimage_h3_residual.h"
+#include "wildimage_h3_panels.h"
 
 namespace wildimage_h3_w4 {
 // A 128-column panel, K=64 per slice. One 16-byte vector per four
@@ -14,7 +15,7 @@ struct alignas(16) Slice {
     uint32_t weights[128][16];
     float scales[4][128];
 };
-static_assert(sizeof(Slice) == 10240);
+static_assert(sizeof(Slice) == StripePanels::bytes(128, 64));
 
 inline int panel_width(int k, int rows = 0, int n = 0) {
     // Balance the short FFN waves on 36 SMs. Each step expands a panel
@@ -467,7 +468,7 @@ template<Write Mode = Write::Linear>
 inline cudaError_t launch(cudaStream_t stream, int rows, int n, int k, void* scratch,
                           const uint8_t* w, const int8_t* x, const float* xs, const float* book,
                           const float* channel, const uint8_t* rel, const float* bias, float* output,
-                          ProjectionParams hp = {}) {
+                          ProjectionParams hp = {}, StripePanels* reuse = nullptr) {
     if (!scratch || !w || !x || !xs || !book || !channel || !rel || !output ||
         rows <= 0 || rows > 65535 * 32 || n <= 0 || n % 128 || k <= 0 || k % 64)
         return cudaErrorInvalidValue;
@@ -479,12 +480,15 @@ inline cudaError_t launch(cudaStream_t stream, int rows, int n, int k, void* scr
     if (paired && n != 28672) return cudaErrorInvalidValue;
     // A head launch is limited to a single panel. All head stores are
     // relative to this panel and have stride rows * 128 half values.
-    if (head && n > panel_width(k, rows, n)) return cudaErrorInvalidValue;
+    if (reuse && !((Mode == Write::Rotate && n == 7168) || paired)) return cudaErrorInvalidValue;
+    if (head && !reuse && n > panel_width(k, rows, n)) return cudaErrorInvalidValue;
     if (Mode == Write::Rotate && (!hp.weight || !hp.pe)) return cudaErrorInvalidValue;
     auto* tiles = static_cast<Slice*>(scratch);
-    const int span = head ? (rows >= 4096 ? 28 : 4) : (k <= 8192 ? 16 : 8);
+    // A reused table covers every column. Keep one complete row sweep
+    // together and avoid launching padding CTAs in a partial last stripe.
+    const int span = reuse ? (rows + 127) / 128 : head ? (rows >= 4096 ? 28 : 4) : (k <= 8192 ? 16 : 8);
     const int groups = (rows + 128 * span - 1) / (128 * span);
-    const int panel = panel_width(k, rows, n);
+    const int panel = reuse ? n : panel_width(k, rows, n);
 #if CUDART_VERSION >= 12080
     cudaFuncAttributes info{};
     tma::Map map;
@@ -503,18 +507,24 @@ inline cudaError_t launch(cudaStream_t stream, int rows, int n, int k, void* scr
         }
 #if CUDART_VERSION >= 12080
         if (bulk) {
-            expand<true, paired><<<dim3(k / 64, cols), 256, 0, stream>>>(
-                w + int64_t(offset) * k / 2, book, channel + offset, rel + int64_t(offset) * k / 16, tiles, k);
-            if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+            if (!reuse || reuse->layout != StripePanels::swizzled) {
+                expand<true, paired><<<dim3(k / 64, cols), 256, 0, stream>>>(
+                    w + int64_t(offset) * k / 2, book, channel + offset, rel + int64_t(offset) * k / 16, tiles, k);
+                if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+                if (reuse) reuse->layout = StripePanels::swizzled;
+            }
             project_bulk<Mode><<<dim3(span, cols, groups), 256, 0, stream>>>(
                 map, tiles, xs, bias ? bias + c : nullptr, output + offset, rows, n, k, params);
             if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
             continue;
         }
 #endif
-        expand<false, paired><<<dim3(k / 64, cols), 256, 0, stream>>>(
-            w + int64_t(offset) * k / 2, book, channel + offset, rel + int64_t(offset) * k / 16, tiles, k);
-        if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+        if (!reuse || reuse->layout != StripePanels::plain) {
+            expand<false, paired><<<dim3(k / 64, cols), 256, 0, stream>>>(
+                w + int64_t(offset) * k / 2, book, channel + offset, rel + int64_t(offset) * k / 16, tiles, k);
+            if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+            if (reuse) reuse->layout = StripePanels::plain;
+        }
         project<Mode><<<dim3(span, cols, groups), 256, 0, stream>>>(
             tiles, x, xs, bias ? bias + c : nullptr, output + offset, rows, n, k, params);
         if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;

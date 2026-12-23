@@ -3,6 +3,7 @@
 #include "core/cuda/convrot_kernel.h"
 #include "core/wildimage_h3_quantized.h"
 #include "core/wildimage_h3_residual.cuh"
+#include "core/wildimage_h3_rotation.cuh"
 
 // A complete 28,672-wide FC1 result can cost nearly a gigabyte. Quantize
 // independent rows straight from the same workspace used by attention.
@@ -75,8 +76,9 @@ namespace wildimage_h3_ffn {
         if (!sd_cuda::cuda_context(e->backend, &gpu) || !sd_ggml_w4_describe(nodes[0], &op) ||
             !e->workspace || !nodes[2]->data) return GGML_STATUS_FAILED;
         const auto stream = static_cast<cudaStream_t>(gpu.stream);
-        const int rows = int(nodes[0]->ne[1]), batch = rows_per_batch(rows), padded = (rows + 3) / 4 * 4;
-        if (ggml_backend_buffer_get_size(e->workspace) < scratch(rows)) return GGML_STATUS_FAILED;
+        const int rows = int(nodes[0]->ne[1]), padded = (rows + 3) / 4 * 4;
+        const size_t capacity = ggml_backend_buffer_get_size(e->workspace);
+        if (capacity < scratch(rows)) return GGML_STATUS_FAILED;
         auto* result = static_cast<int8_t*>(nodes[2]->data);
         auto* scales = reinterpret_cast<float*>(result + size_t(inner) * padded);
         if (padded > rows && cudaMemsetAsync(result + size_t(inner) * rows, 0, size_t(inner) * (padded - rows), stream) != cudaSuccess)
@@ -86,16 +88,23 @@ namespace wildimage_h3_ffn {
         auto* part = static_cast<float*>(ggml_backend_buffer_get_base(e->workspace));
         if (!part || (uintptr_t(part) & 15U) || (uintptr_t(result) & 3U)) return GGML_STATUS_FAILED;
         const bool direct = paired();
-        auto* panels = part + size_t(batch) * (direct ? inner : n);
+        using wildimage_h3_w4::StripePanels;
+        const int cached = direct && StripePanels::enabled() ? StripePanels::ffn_rows(capacity, rows) : 0;
+        const int batch = cached ? cached : rows_per_batch(rows);
+        StripePanels table{size_t(batch) * (direct ? inner : n) * sizeof(float)};
+        auto* panels = reinterpret_cast<uint8_t*>(part) + table.offset;
         // Match the regular ConvRot allowance. Never shrink a function's
         // dynamic shared memory limit underneath a wider graph on this GPU.
         const auto info = sd_cuda::cuda_device_info(ggml_backend_get_device(e->backend));
         auto rotate = sd_cuda::sd_convrot::quantize<false, false, false, false, true>;
-        if (info.shared_memory < inner * sizeof(float) + 128 ||
-            (direct ? sd_cuda::cuda_set_shared_memory(rotate, int(info.shared_memory - 128)) :
-                      sd_cuda::cuda_set_shared_memory(sd_cuda::sd_convrot::quantize<true>,
-                                                      int(info.shared_memory - 128))) != cudaSuccess)
-            return GGML_STATUS_FAILED;
+        static_assert(inner == wildimage_h3_rotation::width<false>);
+        const bool registers = direct && wildimage_h3_rotation::enabled();
+        if (!registers) {
+            const auto kernel = direct ? rotate : sd_cuda::sd_convrot::quantize<true>;
+            if (info.shared_memory < inner * sizeof(float) + 128 ||
+                sd_cuda::cuda_set_shared_memory(kernel, int(info.shared_memory - 128)) != cudaSuccess)
+                return GGML_STATUS_FAILED;
+        }
         for (int r = 0; r < rows; r += batch) {
             const int count = std::min(rows - r, batch);
             using wildimage_h3_w4::Write;
@@ -105,10 +114,13 @@ namespace wildimage_h3_ffn {
             if (project(stream, count, n, k, panels, static_cast<const uint8_t*>(op.weight->data),
                         x + size_t(k) * r, xs + r, static_cast<const float*>(op.weight_scale->data),
                         static_cast<const float*>(op.s_channel->data), static_cast<const uint8_t*>(op.s_rel->data),
-                        nullptr, part, {}) != cudaSuccess)
+                        nullptr, part, {}, cached ? &table : nullptr) != cudaSuccess)
                 return GGML_STATUS_FAILED;
             auto* dst = result + size_t(r) * inner;
-            if (direct)
+            if (registers)
+                wildimage_h3_rotation::quantize<false><<<count, wildimage_h3_rotation::threads<false>, 0, stream>>>(
+                    part, dst, scales + r, count, 1.f, 0.f);
+            else if (direct)
                 sd_cuda::sd_convrot::quantize<false, false, false, false, true>
                     <<<unsigned(count), 256, inner * sizeof(float), stream>>>
                         (part, dst, scales + r, inner, count, inner, nullptr, inner, 0);
