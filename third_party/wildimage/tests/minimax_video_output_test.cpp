@@ -13,7 +13,7 @@ static void require(bool condition) { if (!condition) std::abort(); }
 
 static void observer_lifetime() {
     static int ready, aborted, completed;
-    auto observe = [](const sd_image_t* frames, int written, int total) noexcept {
+    auto observe = [](sd_image_t* frames, int written, int total) noexcept {
         if (!frames) {
             if (written == 0) {
                 require(total == 0);

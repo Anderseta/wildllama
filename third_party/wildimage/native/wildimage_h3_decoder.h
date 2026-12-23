@@ -65,6 +65,75 @@ namespace wildimage_h3_decoder {
         return id;
     }
 
+    // Fixed 7 x 16 x 16 tile and five global tokens in the video decoder.
+    constexpr int tile_rows = 7 * 16 * 16 + 5, tile_width = 2048;
+    inline bool mlp_shape(ggml_tensor* const* in, int count, const void*, ggml_ext_tensor_desc* out) {
+        ggml_ext_tensor_desc linear{};
+        if (count != 3 || !linear_shape(in, 2, nullptr, &linear) ||
+            linear.ne[0] != 16384 || linear.ne[1] != tile_rows || !in[2] ||
+            in[2]->type != GGML_TYPE_F32 || !ggml_is_vector(in[2]) ||
+            in[2]->ne[0] != linear.ne[0] || !ggml_is_contiguous(in[2])) return false;
+        *out = {GGML_TYPE_F16, {8192, tile_rows, 1, 1}};
+        return true;
+    }
+
+    inline ggml_ext_op_t mlp_op() {
+        static const auto id = [] {
+            const ggml_ext_op_desc desc{GGML_EXT_ABI_VERSION, "wildimage.h3_decoder_swiglu.v1", 0, mlp_shape};
+            return ggml_ext_register_op(&desc);
+        }();
+        return id;
+    }
+
+    // Keep [Q/K/V][head][row][channel] only on backends which registered
+    // the matching stream-K schedule for this shape.
+    inline bool tile_shape(ggml_tensor* const* in, int count, const void*, ggml_ext_tensor_desc* out) {
+        if (count != 3 || !in[0] || !in[1] || !in[2] || in[0]->type != GGML_TYPE_F16 || in[0]->ne[0] != 3 * tile_width ||
+            in[0]->ne[1] != tile_rows)
+            return false;
+        const int32_t mode = query;
+        // The decoder also requires the normal projection, bias and RoPE layouts.
+        ggml_ext_tensor_desc d{};
+        if (!shape(in, count, &mode, &d)) return false;
+        *out = {GGML_TYPE_F16, {64, tile_rows, tile_width / 64, 3}};
+        return true;
+    }
+
+    inline ggml_ext_op_t tile_op() {
+        static const ggml_ext_op_desc desc{GGML_EXT_ABI_VERSION, "wildimage.h3_decoder_tile.v1", 0, tile_shape};
+        static const auto id = ggml_ext_register_op(&desc);
+        return id;
+    }
+
+    inline bool attention_shape(ggml_tensor* const* in, int count, const void* attrs, ggml_ext_tensor_desc* out) {
+        if (count != 1 || !in[0] || !attrs || in[0]->type != GGML_TYPE_F16 || !ggml_is_contiguous(in[0]) ||
+            in[0]->ne[0] != 64 || in[0]->ne[1] != tile_rows || in[0]->ne[2] != tile_width / 64 || in[0]->ne[3] != 3)
+            return false;
+        const int32_t type = *static_cast<const int32_t*>(attrs);
+        if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16) return false;
+        *out = {static_cast<ggml_type>(type), {tile_width, tile_rows, 1, 1}};
+        return true;
+    }
+
+    inline ggml_ext_op_t attention_op() {
+        static const ggml_ext_op_desc desc{GGML_EXT_ABI_VERSION, "wildimage.h3_decoder_flash.v1", sizeof(int32_t),
+                                           attention_shape};
+        static const auto id = ggml_ext_register_op(&desc);
+        return id;
+    }
+
+    inline ggml_tensor* tile_attention(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* mat, ggml_tensor* bias,
+                                       ggml_tensor* pe) {
+        ggml_tensor* in[] = {mat, bias, pe};
+        ggml_ext_tensor_desc d{};
+        if (!tile_shape(in, 3, nullptr, &d)) return nullptr;
+        auto* tile = ggml_ext_op_create(ctx, tile_op(), in, 3, nullptr);
+        if (!tile || !ggml_backend_supports_op(backend, tile)) return nullptr;
+        const int32_t type = GGML_TYPE_F32;
+        auto* node = ggml_ext_op_create(ctx, attention_op(), &tile, 1, &type);
+        return node && ggml_backend_supports_op(backend, node) ? node : nullptr;
+    }
+
     inline ggml_tensor* compact_projection(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* mat) {
         static const bool enabled = [] {
             const char* v = std::getenv("WILDIMAGE_H3_DECODER_COMPACT");
@@ -76,10 +145,21 @@ namespace wildimage_h3_decoder {
             !ggml_is_contiguous(mat->src[1]) || mat->ne[1] < 512) return mat;
         auto* x = mat->src[1];
         ggml_tensor* packed = nullptr;
-        if (x->op == GGML_OP_CUSTOM && ggml_ext_op_get(x) == op() &&
+        if (x->op == GGML_OP_CUSTOM && ggml_ext_op_get(x) == attention_op()) {
+            // Avoid expanding to F32 and casting right back before the output projection.
+            const int32_t type = GGML_TYPE_F16;
+            packed = ggml_ext_op_create(ctx, attention_op(), x->src, 1, &type);
+        } else if (x->op == GGML_OP_CUSTOM && ggml_ext_op_get(x) == op() &&
             *static_cast<const int32_t*>(ggml_ext_op_attributes(x)) == swiglu) {
+            auto* fc = x->src[0];
+            if (fc && fc->op == GGML_OP_CUSTOM && ggml_ext_op_get(fc) == linear_op() &&
+                fc->ne[0] == 16384 && fc->ne[1] == tile_rows && !fc->view_src && !fc->data && !fc->buffer) {
+                ggml_tensor* sources[] = {fc->src[0], fc->src[1], x->src[1]};
+                auto* fused = ggml_ext_op_create(ctx, mlp_op(), sources, 3, nullptr);
+                if (fused && ggml_backend_supports_op(backend, fused)) packed = fused;
+            }
             const int32_t mode = swiglu_half;
-            packed = ggml_ext_op_create(ctx, op(), x->src, 2, &mode);
+            if (!packed) packed = ggml_ext_op_create(ctx, op(), x->src, 2, &mode);
         } else if (x->op == GGML_OP_MUL && x->src[0] && x->src[0]->op == GGML_OP_RMS_NORM &&
                    x->src[0]->src[0] && ggml_are_same_shape(x, x->src[0]->src[0]) &&
                    x->ne[0] == 2048 && x->ne[1] <= 65535) {
@@ -126,6 +206,7 @@ namespace wildimage_h3_decoder {
 
     inline ggml_tensor* flash(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* add, ggml_tensor* pe) {
         auto* mat = compact_projection(ctx, backend, add->src[0]);
+        if (auto* tile = tile_attention(ctx, backend, mat, add->src[1], pe)) return tile;
         auto* q = make(ctx, backend, query, add, pe, nullptr, mat);
         if (!q) return nullptr;
         auto* k = make(ctx, backend, key, add, pe, nullptr, mat);

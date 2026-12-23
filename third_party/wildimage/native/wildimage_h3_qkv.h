@@ -10,8 +10,11 @@ namespace wildimage_h3_qkv {
     enum class Kind { Query, Key, Value };
     bool match(ggml_backend_dev_t device, const ggml_tensor* projection, const ggml_tensor* view);
     size_t scratch(int tokens, Kind kind);
+    // Each query stripe still attends to the complete K and V sequences.
+    int query_batch(int rows, int rotary);
+    size_t direct_scratch(int rows, Kind kind);
     cudaError_t project(cudaStream_t stream, ggml_tensor* const* nodes, Kind kind, void* workspace, size_t capacity,
-                        half* output, float scale);
+                        half* output, float scale, int first_token = 0, int row_count = 0);
 
     cudaError_t rotate(cudaStream_t stream, const float* x, const float* weight, const float* pe, half* output,
                        int heads, int tokens, int rot, float eps, float scale, bool key);

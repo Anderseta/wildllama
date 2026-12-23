@@ -3,7 +3,9 @@
 #include <cuda_fp8.h>
 #include <cutlass/arch/mma_sm80.h>
 #include <cstdint>
+#include <cstddef>
 #include "wildimage_h3_tma.cuh"
+#include "wildimage_h3_residual.h"
 
 namespace wildimage_h3_w4 {
 // A 128-column panel, K=64 per slice. One 16-byte vector per four
@@ -15,12 +17,15 @@ struct alignas(16) Slice {
 static_assert(sizeof(Slice) == 10240);
 
 inline int panel_width(int k, int rows = 0, int n = 0) {
-    // Avoid a partial wave on 36 SMs in the 8- and 16-tile FFN tails.
-    // Other stripes retain the wider panels to amortize expansion.
-    if (k == 5376 && n == 28672 && (rows == 1024 || rows == 2048)) return 18 * 128;
-    if (k == 5376 && n == 28672 && rows == 3072) return 27 * 128;
-    if (k == 5376 && n == 28672 && rows == 4096) return 28 * 128;
-    if (k == 7168 && n == 5376 && rows >= 8192) return 21 * 128;
+    // Balance the short FFN waves on 36 SMs. Each step expands a panel
+    // once for all row tiles, so other shapes amortize wider panels.
+    if (k == 5376 && n == 28672) {
+        const int tiles = (rows + 127) / 128;
+        if (tiles == 8 || tiles == 12 || tiles == 16 || tiles == 26) return 18 * 128;
+        if (tiles == 24) return 27 * 128;
+        if (tiles == 32) return 28 * 128;
+    }
+    if (k == 7168 && n == 5376) return (rows >= 8192 ? 21 : 24) * 128;
     return k > 8192 ? 3072 : 4096;
 }
 
@@ -33,14 +38,43 @@ inline size_t scratch_bytes(int rows, int n, int k) {
     return size_t(panel_width(k, rows, n) / 128) * (k / 64) * sizeof(Slice);
 }
 
+enum class Write { Linear, SwiGLU, Rotate, Value, Gated };
+struct ProjectionParams {
+    const float* weight = nullptr;
+    const float* pe = nullptr;
+    float eps = 0.f;
+    float factor = 1.f;
+    bool key = false;
+    const float* base = nullptr;
+    const float* table = nullptr;
+    wildimage_h3_residual::Layout layout{};
+    int begin = 0;
+};
+
+// Head epilogues use the final panel's shared memory only after all
+// eight warps have completed the reduction. Pad each row by eight floats
+// so the lane-pair stores visit separate banks.
+union alignas(64) Storage {
+    Slice weights[2];
+    float rows[32][136];
+};
+static_assert(sizeof(Storage) == 2 * sizeof(Slice));
+
+// A paired panel interleaves sixteen gate channels with their sixteen
+// up channels. One lane gets the matching pair of MMA fragments.
+template <bool Paired> __device__ __forceinline__ int source_column(int i) {
+    if constexpr (Paired) return (i / 32) * 16 + i % 16 + ((i & 16) ? 14336 : 0);
+    return i;
+}
+
 // Decode once per projection panel rather than once per 128 input rows.
-template<bool Bulk>
+template<bool Bulk, bool Paired = false>
 static __global__ void expand(const uint8_t* __restrict__ w, const float* __restrict__ codebook,
                               const float* __restrict__ channel, const uint8_t* __restrict__ relative,
                               Slice* __restrict__ dst, int k) {
 #if __CUDA_ARCH__ >= 800
     const int i = threadIdx.x;
-    const int c = blockIdx.y * 128 + i / 2;
+    const int c = source_column<Paired>(blockIdx.y * 128 + i / 2);
     const int t = blockIdx.x * 64;
     auto& tile = dst[blockIdx.y * gridDim.x + blockIdx.x];
     __shared__ float scale;
@@ -76,7 +110,7 @@ static __global__ void expand(const uint8_t* __restrict__ w, const float* __rest
         *pair = make_uint2(unpack(a[j]), unpack(a[j] >> 16));
     }
     if (i < 128) {
-        const int column = blockIdx.y * 128 + i;
+        const int column = source_column<Paired>(blockIdx.y * 128 + i);
         const uint32_t bits = *reinterpret_cast<const uint32_t*>(relative + (int64_t(column) * k + t) / 16);
         const float ch = channel[column];
 #pragma unroll
@@ -95,18 +129,145 @@ static __global__ void expand(const uint8_t* __restrict__ w, const float* __rest
 
 namespace tma = wildimage_h3_tma;
 
-template<bool Bulk>
+__device__ __forceinline__ float sum32(float v) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, d));
+    return v;
+}
+
+__device__ __forceinline__ void store_rotated(ProjectionParams p, half* dst, const float* input, int row, int rows,
+                                              int head) {
+    const int lane = threadIdx.x % 32;
+    // As in rms_norm_mul_rope_apply_fused<128>, reduce four
+    // independent 32-value sums before combining even and odd groups.
+    float x[4], ss[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[i] = input[i * 32 + lane];
+        ss[i] = sum32(__fmul_rn(x[i], x[i]));
+    }
+    const float sq = __fadd_rn(__fadd_rn(ss[0], ss[2]), __fadd_rn(ss[1], ss[3]));
+    const float inv = rsqrtf(sq / 128.f + p.eps);
+    auto norm = [&](float v, int col) { return __fmul_rn(__fmul_rn(v, inv), p.weight[col]); };
+#pragma unroll
+    for (int i = 0; i < 4; ++i) x[i] = norm(x[i], i * 32 + lane);
+    const float* pe = p.pe + row * 192;
+    half* output = dst + (int64_t(head) * rows + row) * 128;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int col = i * 32 + lane;
+        float rotated = x[i];
+        if (i < 3) {
+            const float* m = pe + 4 * (col < 48 ? col : col - 48);
+
+            // The first 96 channels are rotated by pairs separated by
+            // 48. Each partner lives 16 lanes away in another group.
+            const float provide = i == 0   ? (lane >= 16 ? x[1] : x[2])
+                                  : i == 1 ? (lane >= 16 ? x[2] : x[0])
+                                           : (lane >= 16 ? x[0] : x[1]);
+            const float other = __shfl_xor_sync(0xffffffffu, provide, 16);
+
+            const float a = __fmul_rn(x[i], m[0]);
+            const float b = __fmul_rn(other, m[2]);
+            rotated = col < 48 ? __fsub_rn(a, b) : __fadd_rn(b, a);
+        }
+        const float scaled = __fmul_rn(rotated, p.factor);
+        output[col] = __float2half_rn(p.key ? __fadd_rn(scaled, 0.f) : scaled);
+    }
+}
+__device__ __forceinline__ void pack_rotated(ProjectionParams p, half* dst, float (&tile)[32][136], float (&acc)[4][4][4],
+                                             const float* scales, int row, int rows, int head) {
+    // Read 16 rows from each 64-row half of the accumulator, then
+    // redistribute the 32 rows so that a warp owns a complete head.
+    const int tid = threadIdx.x, lane = tid % 32;
+    const int wr = (tid / 128) * 16, wc = (tid / 32 % 4) * 32;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; i += 2) {
+            const int local = wr + lane / 4 + i * 4;
+            const int ir = row + (tid / 128) * 64 + r * 16 + lane / 4 + i * 4;
+            const float scale = ir < rows ? scales[ir] : 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float a = __fadd_rn(__fmul_rn(acc[r][j][i], scale), 0.f);
+                const float b = __fadd_rn(__fmul_rn(acc[r][j][i + 1], scale), 0.f);
+                const int col = wc + j * 8 + (lane % 4) * 2;
+                *reinterpret_cast<float2*>(&tile[local][col]) = make_float2(a, b);
+            }
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int t = tid / 32; t < 32; t += 8) {
+            const int ir = row + r * 16 + (t % 16) + (t / 16) * 64;
+            if (ir < rows) store_rotated(p, dst, tile[t], ir, rows, head);
+        }
+    }
+}
+
+__device__ __forceinline__ void pack_value(float (&acc)[4][4][4], const float* xs, half* dst, int row, int rows,
+                                           int head, int wr, int wc, int lane) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int i = 0; i < 4; i += 2) {
+            const int ir = row + wr + r * 16 + lane / 4 + i * 4;
+            if (ir < rows) {
+                const float scale = xs[ir];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float a = __fmul_rn(acc[r][j][i], scale) + 0.f;
+                    const float b = __fmul_rn(acc[r][j][i + 1], scale) + 0.f;
+                    const auto off = (int64_t(head) * rows + ir) * 128 + wc + j * 8 + (lane % 4) * 2;
+                    *reinterpret_cast<half2*>(dst + off) =
+                        __floats2half2_rn(__fmaf_rn(a, 1.f / 128.f, 0.f), __fmaf_rn(b, 1.f / 128.f, 0.f));
+                }
+            }
+        }
+    }
+}
+
+// Match the existing F32 epilogue and the subsequent SwiGLU calculation
+// before ConvRot. No intermediate is narrowed or requantized.
+__device__ __forceinline__ void pack_swiglu(float (&acc)[4][4][4], const float* xs, float* dst, int row, int rows,
+                                            int col, int wr, int wc, int lane) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int v = 0; v < 4; v += 2) {
+            const int ir = row + wr + r * 16 + lane / 4 + (v / 2) * 8;
+            if (ir < rows) {
+                const float scale = xs[ir];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int ic = col / 2 + wc / 2 + j * 8 + (lane % 4) * 2;
+                    auto activate = [&](int i) {
+                        const float gate = __fadd_rn(__fmul_rn(acc[r][j][i], scale), 0.f);
+                        const float up = __fadd_rn(__fmul_rn(acc[r][j + 2][i], scale), 0.f);
+                        return (gate / (1.f + expf(-gate))) * up;
+                    };
+                    *reinterpret_cast<float2*>(dst + int64_t(ir) * 14336 + ic) =
+                        make_float2(activate(v), activate(v + 1));
+                }
+            }
+        }
+    }
+}
+
+template<bool Bulk, Write Mode>
 static __device__ __forceinline__ void project_body(const tma::Map* map, const Slice* __restrict__ weights,
         const int8_t* __restrict__ x, const float* __restrict__ xs, const float* __restrict__ bias,
-        float* __restrict__ dst, int rows, int n, int k) {
+        float* __restrict__ dst, int rows, int n, int k, ProjectionParams params) {
 #if __CUDA_ARCH__ >= 800
     const int row = (blockIdx.z * gridDim.x + blockIdx.x) * 128;
     if (row >= rows) return;
-    const int col = blockIdx.y * 128;
+    [[maybe_unused]] const int col = blockIdx.y * 128;
     const int tid = threadIdx.x, lane = tid % 32;
     const int wr = (tid / 128) * 64, wc = (tid / 32 % 4) * 32;
     __shared__ __align__(1024) uint32_t a[2][128][16];
-    __shared__ __align__(64) Slice b[2];
+    __shared__ __align__(64) Storage storage;
+    auto& b = storage.weights;
     __shared__ uint64_t barrier[2];
     const auto* panel = weights + blockIdx.y * (k / 64);
     const unsigned ab = unsigned(__cvta_generic_to_shared(barrier));
@@ -219,18 +380,59 @@ static __device__ __forceinline__ void project_body(const tma::Map* map, const S
             }
         }
     }
+    if constexpr (Mode == Write::SwiGLU) {
+        pack_swiglu(acc, xs, dst, row, rows, col, wr, wc, lane);
+    } else if constexpr (Mode == Write::Rotate) {
+        pack_rotated(params, reinterpret_cast<half*>(dst), storage.rows, acc, xs, row, rows, blockIdx.y);
+    } else if constexpr (Mode == Write::Value) {
+        pack_value(acc, xs, reinterpret_cast<half*>(dst), row, rows, blockIdx.y, wr, wc, lane);
+    } else if constexpr (Mode == Write::Gated) {
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int r = 0; r < 4; ++r) {
 #pragma unroll
             for (int v = 0; v < 4; v += 2) {
-                const int ir = row + wr + r*16 + lane/4 + (v/2)*8;
-                const int ic = col + wc + j*8 + (lane%4)*2;
+                const int ir = row + wr + r * 16 + lane / 4 + (v / 2) * 8;
                 if (ir < rows) {
-                    const float x0 = __fmul_rn(acc[r][j][v], xs[ir]) + (bias ? bias[ic] : 0.f);
-                    const float x1 = __fmul_rn(acc[r][j][v+1], xs[ir]) + (bias ? bias[ic+1] : 0.f);
-                    *reinterpret_cast<float2*>(dst + int64_t(ir) * n + ic) = make_float2(x0, x1);
+                    const int token = params.begin + ir;
+                    constexpr int last = wildimage_h3_residual::spans - 1;
+                    int index = params.layout.gate[last];
+                    // Most rows share the final video gate. Only the small
+                    // prefix can need the text, reference or audio entries.
+                    if (token < params.layout.end[last - 1]) {
+#pragma unroll
+                        for (int i = last - 1; i >= 0; --i)
+                            if (token < params.layout.end[i]) index = params.layout.gate[i];
+                    }
+                    const auto* g = params.table + index * 5376;
+                    const float scale = xs[ir];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int ic = col + wc + j * 8 + (lane % 4) * 2;
+                        const int64_t offset = int64_t(ir) * n + ic;
+                        const auto src = *reinterpret_cast<const float2*>(params.base + offset);
+                        const auto gain = *reinterpret_cast<const float2*>(g + ic);
+                        const float v0 = __fadd_rn(__fmul_rn(acc[r][j][v], scale), 0.f);
+                        const float v1 = __fadd_rn(__fmul_rn(acc[r][j][v + 1], scale), 0.f);
+                        *reinterpret_cast<float2*>(dst + offset) =
+                            make_float2(__fadd_rn(__fmul_rn(v0, gain.x), src.x), __fadd_rn(__fmul_rn(v1, gain.y), src.y));
+                    }
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                for (int v = 0; v < 4; v += 2) {
+                    const int ir = row + wr + r*16 + lane/4 + (v/2)*8;
+                    const int ic = col + wc + j*8 + (lane%4)*2;
+                    if (ir < rows) {
+                        const float x0 = __fmul_rn(acc[r][j][v], xs[ir]) + (bias ? bias[ic] : 0.f);
+                        const float x1 = __fmul_rn(acc[r][j][v+1], xs[ir]) + (bias ? bias[ic+1] : 0.f);
+                        *reinterpret_cast<float2*>(dst + int64_t(ir) * n + ic) = make_float2(x0, x1);
+                    }
                 }
             }
         }
@@ -238,16 +440,18 @@ static __device__ __forceinline__ void project_body(const tma::Map* map, const S
 #endif
 }
 
+template<Write Mode>
 static __global__ __launch_bounds__(256, 2) void project(const Slice* weights,
-        const int8_t* x, const float* xs, const float* bias, float* dst, int rows, int n, int k) {
-    project_body<false>(nullptr, weights, x, xs, bias, dst, rows, n, k);
+        const int8_t* x, const float* xs, const float* bias, float* dst, int rows, int n, int k, ProjectionParams params) {
+    project_body<false, Mode>(nullptr, weights, x, xs, bias, dst, rows, n, k, params);
 }
 
 #if CUDART_VERSION >= 12080
+template<Write Mode>
 static __global__ __launch_bounds__(256, 2) void project_bulk(const __grid_constant__ tma::Map map,
-        const Slice* weights, const float* xs, const float* bias, float* dst, int rows, int n, int k) {
+        const Slice* weights, const float* xs, const float* bias, float* dst, int rows, int n, int k, ProjectionParams params) {
 #if __CUDA_ARCH__ >= 1200
-    project_body<true>(&map, weights, nullptr, xs, bias, dst, rows, n, k);
+    project_body<true, Mode>(&map, weights, nullptr, xs, bias, dst, rows, n, k, params);
 #endif
 }
 #endif
@@ -256,16 +460,29 @@ static __global__ __launch_bounds__(256, 2) void project_bulk(const __grid_const
 // Require the actual image to have been compiled with cp.async support.
 inline bool available() {
     cudaFuncAttributes info{};
-    return cudaFuncGetAttributes(&info, project) == cudaSuccess && info.ptxVersion >= 80;
+    return cudaFuncGetAttributes(&info, project<Write::Linear>) == cudaSuccess && info.ptxVersion >= 80;
 }
 
+template<Write Mode = Write::Linear>
 inline cudaError_t launch(cudaStream_t stream, int rows, int n, int k, void* scratch,
                           const uint8_t* w, const int8_t* x, const float* xs, const float* book,
-                          const float* channel, const uint8_t* rel, const float* bias, float* output) {
-    if (!scratch || rows <= 0 || rows > 65535 * 32 || n <= 0 || n % 128 || k <= 0 || k % 64)
+                          const float* channel, const uint8_t* rel, const float* bias, float* output,
+                          ProjectionParams hp = {}) {
+    if (!scratch || !w || !x || !xs || !book || !channel || !rel || !output ||
+        rows <= 0 || rows > 65535 * 32 || n <= 0 || n % 128 || k <= 0 || k % 64)
         return cudaErrorInvalidValue;
+    constexpr bool paired = Mode == Write::SwiGLU;
+    constexpr bool head = Mode == Write::Rotate || Mode == Write::Value;
+    if (Mode == Write::Gated) {
+        if (n != 5376 || (k != 7168 && k != 14336) || bias || !hp.base || !hp.table) return cudaErrorInvalidValue;
+    } else if (Mode != Write::Linear && (bias || k != 5376)) return cudaErrorInvalidValue;
+    if (paired && n != 28672) return cudaErrorInvalidValue;
+    // A head launch is limited to a single panel. All head stores are
+    // relative to this panel and have stride rows * 128 half values.
+    if (head && n > panel_width(k, rows, n)) return cudaErrorInvalidValue;
+    if (Mode == Write::Rotate && (!hp.weight || !hp.pe)) return cudaErrorInvalidValue;
     auto* tiles = static_cast<Slice*>(scratch);
-    const int span = k <= 8192 ? 16 : 8;
+    const int span = head ? (rows >= 4096 ? 28 : 4) : (k <= 8192 ? 16 : 8);
     const int groups = (rows + 128 * span - 1) / (128 * span);
     const int panel = panel_width(k, rows, n);
 #if CUDART_VERSION >= 12080
@@ -273,27 +490,33 @@ inline cudaError_t launch(cudaStream_t stream, int rows, int n, int k, void* scr
     tma::Map map;
     // Check the actual compiled target. Older PTX on a new GPU still
     // needs the original layout, including for every panel expansion.
-    const bool bulk = cudaFuncGetAttributes(&info, project_bulk) == cudaSuccess &&
+    const bool bulk = cudaFuncGetAttributes(&info, project_bulk<Mode>) == cudaSuccess &&
                       info.binaryVersion == 120 && info.ptxVersion >= 120 && tma::activations(map, x, rows, k);
 #endif
     for (int c = 0; c < n; c += panel) {
         const int cols = (n - c < panel ? n - c : panel) / 128;
+        const int offset = paired ? c / 2 : c;
+        auto params = hp;
+        if constexpr (Mode == Write::Gated) {
+            params.base += offset;
+            params.table += offset;
+        }
 #if CUDART_VERSION >= 12080
         if (bulk) {
-            expand<true><<<dim3(k / 64, cols), 256, 0, stream>>>(
-                w + int64_t(c) * k / 2, book, channel + c, rel + int64_t(c) * k / 16, tiles, k);
+            expand<true, paired><<<dim3(k / 64, cols), 256, 0, stream>>>(
+                w + int64_t(offset) * k / 2, book, channel + offset, rel + int64_t(offset) * k / 16, tiles, k);
             if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
-            project_bulk<<<dim3(span, cols, groups), 256, 0, stream>>>(
-                map, tiles, xs, bias ? bias + c : nullptr, output + c, rows, n, k);
+            project_bulk<Mode><<<dim3(span, cols, groups), 256, 0, stream>>>(
+                map, tiles, xs, bias ? bias + c : nullptr, output + offset, rows, n, k, params);
             if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
             continue;
         }
 #endif
-        expand<false><<<dim3(k / 64, cols), 256, 0, stream>>>(
-            w + int64_t(c) * k / 2, book, channel + c, rel + int64_t(c) * k / 16, tiles, k);
+        expand<false, paired><<<dim3(k / 64, cols), 256, 0, stream>>>(
+            w + int64_t(offset) * k / 2, book, channel + offset, rel + int64_t(offset) * k / 16, tiles, k);
         if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
-        project<<<dim3(span, cols, groups), 256, 0, stream>>>(
-            tiles, x, xs, bias ? bias + c : nullptr, output + c, rows, n, k);
+        project<Mode><<<dim3(span, cols, groups), 256, 0, stream>>>(
+            tiles, x, xs, bias ? bias + c : nullptr, output + offset, rows, n, k, params);
         if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
     }
     return cudaSuccess;

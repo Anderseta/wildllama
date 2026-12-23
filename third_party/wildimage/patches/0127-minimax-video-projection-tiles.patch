@@ -1,0 +1,279 @@
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -194,7 +194,12 @@
+             if (external != nullptr && source->view_src == nullptr) {
+                 // Preserve distinct external allocations so overlap checks do not invent aliases.
+                 const auto* owner = source == alias.second ? alias.first : source;
+-                const void* storage = owner->buffer ? static_cast<const void*>(owner->buffer) : owner;
++                // Staging a host weight on CUDA assigns it a new, aligned
++                // allocation. The file offset can be unaligned, and a single
++                // mapping may hold many unrelated tensors.
++                const bool staged = owner->buffer && ggml_backend_buffer_is_host(owner->buffer) &&
++                                    sd_backend_is(external, "CUDA");
++                const void* storage = owner->buffer && !staged ? static_cast<const void*>(owner->buffer) : owner;
+                 auto& buffer        = external_buffers[{external, storage}];
+                 if (buffer == nullptr) {
+                     buffer = ggml_backend_alloc_buffer(external, 0);
+@@ -203,7 +208,7 @@
+                 }
+                 copy->buffer = buffer;
+                 // Capability checks inspect alignment even before weights are resident.
+-                copy->data  = source->data ? source->data : reinterpret_cast<void*>(ggml_backend_get_alignment(external));
++                copy->data  = source->data && !staged ? source->data : reinterpret_cast<void*>(ggml_backend_get_alignment(external));
+                 copy->extra = nullptr;
+             }
+         }
+@@ -211,11 +216,17 @@
+             const auto* source = entry.first;
+             if (source->view_src && source->buffer) {
+                 const auto* owner = source->view_src;
++                size_t offset = source->view_offs;
+                 while (owner->view_src) {
++                    offset += owner->view_offs;
+                     owner = owner->view_src;
+                 }
+                 if (external_backend(owner) != nullptr) {
+-                    entry.second->buffer = copies.at(owner)->buffer;
++                    const auto* base = copies.at(owner);
++                    entry.second->buffer = base->buffer;
++                    if (source->data && base->data != owner->data) {
++                        entry.second->data = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(base->data) + offset);
++                    }
+                 }
+             }
+         }
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -676,9 +676,18 @@
+                 }
+             }
+             auto measurement = segmented ? measure(segment_graph, &cache_outputs) : full_measurement;
++            const size_t previous = !segmented && task_.description == "minimax_h3" &&
++                                    std::getenv("WILDLLAMA_VIDEO_PROGRESS") ? session_.workspace_.bytes(session_.backend_) : 0;
+             if (!session_.workspace_.prepare(measurement)) {
+                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+                 return fail_segment("workspace preparation");
++            }
++            // CUDA reuses idle allocations only on exact size matches. When
++            // H3 changes shape, prepare can retire a large workspace even
++            // on a smaller GPU request if the host workspace grew.
++            if (previous >= (128ULL << 20) && session_.workspace_.bytes(session_.backend_) == 0 &&
++                measurement.buffers.front().bytes != previous && sd_backend_is(session_.backend_, "CUDA")) {
++                sd_backend_clear_buffer_cache(session_.backend_);
+             }
+             const size_t cut_bytes = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
+             size_t new_cache_bytes = add_bytes(cut_bytes, session_.cache_.pending_bytes(segment_graph));
+diff --git a/src/core/cuda/cute_attention.cu b/src/core/cuda/cute_attention.cu
+--- a/src/core/cuda/cute_attention.cu
++++ b/src/core/cuda/cute_attention.cu
+@@ -37,6 +37,7 @@
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+ #include <cutlass/numeric_conversion.h>
++#include <algorithm>
+ #include <climits>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -799,6 +800,7 @@
+     bool register_q;
+     bool reuse_q;
+     bool compact_q;
++    int query_batch;
+ };
+ 
+ static bool attention_direct_input(const ggml_tensor* src) {
+@@ -833,6 +835,20 @@
+     plan->reuse_q = reuse && plan->register_q && q->ne[3] == 1 &&
+                     sd_ggml_convrot_describe(dst, &group) && group == 256 &&
+                     dst->src[0]->ne[0] == q->ne[0] * q->ne[2] && ggml_nrows(dst->src[0]) <= q->ne[1];
++#if CUDART_VERSION >= 12000
++    if (plan->compact_q && plan->reuse_q && !plan->direct_output &&
++        attention_direct_input(attn->src[1]) && attention_direct_input(attn->src[2])) {
++        // Each query row reads every K/V row. Projection, attention and
++        // ConvRot can hand off that row before starting the next stripe.
++        plan->query_batch = wildimage_h3_qkv::query_batch(int(q->ne[1]), int(nodes[4]->src[1]->ne[2]));
++        if (plan->query_batch) {
++            plan->offsets[0] = plan->offsets[3] = 0;
++            plan->offsets[1] = plan->offsets[2] = SIZE_MAX;
++            *workspace_size = wildimage_h3_qkv::direct_scratch(plan->query_batch, wildimage_h3_qkv::Kind::Query);
++            return GGML_STATUS_SUCCESS;
++        }
++    }
++#endif
+     size_t size = 0;
+     for (int i = 0; i < 4; ++i) {
+         if (i == 3 && plan->reuse_q) {
+@@ -877,6 +893,25 @@
+ template <int D>
+ static cudaError_t attention_launch(const ggml_ext_cuda_context& context, const sd_fattn_cute::Params& p, int64_t batches) {
+     return p.dim == D ? attention_launch<D, true>(context, p, batches) : attention_launch<D, false>(context, p, batches);
++}
++
++static cudaError_t launch_register_q(cudaStream_t stream, const sd_fattn_cute::Params& p, int64_t batches) {
++    constexpr int shared = 2 * 64 * 128 * sizeof(half);
++    const dim3 grid((p.nq + 63) / 64, batches, p.heads);
++#if CUDART_VERSION >= 12080
++    wildimage_h3_tma::Map km, vm;
++    const int64_t planes = batches * p.kv_heads;
++    cudaFuncAttributes info{};
++    if (cudaFuncGetAttributes(&info, sd_fattn_cute::h3_bulk_q) == cudaSuccess &&
++        info.ptxVersion >= 120 && wildimage_h3_tma::encode(km, p.k, p.nk, planes) &&
++        wildimage_h3_tma::encode(vm, p.v, p.nk, planes)) {
++        sd_fattn_cute::h3_bulk_q<<<grid, 128, 0, stream>>>(km, vm, p);
++    } else
++#endif
++    {
++        sd_fattn_cute::h3_register_q<<<grid, 128, shared, stream>>>(p);
++    }
++    return cudaGetLastError();
+ }
+ 
+ static ggml_status attention_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*) {
+@@ -899,6 +934,7 @@
+         const float scale = i == 0 ? param_f32(attn, 0) : 1.0f;
+ #if CUDART_VERSION >= 12000
+         if (i == 0 && plan.compact_q) {
++            if (plan.query_batch) continue;
+             if (wildimage_h3_qkv::project(stream, nodes, wildimage_h3_qkv::Kind::Query, base,
+                                           ggml_backend_buffer_get_size(execution->workspace), work[0], scale) != cudaSuccess)
+                 return GGML_STATUS_FAILED;
+@@ -936,6 +972,32 @@
+     sd_fattn_cute::Params p = {reinterpret_cast<const cutlass::half_t*>(inputs[0]),
+                                reinterpret_cast<const cutlass::half_t*>(inputs[1]), reinterpret_cast<const cutlass::half_t*>(inputs[2]),
+                                reinterpret_cast<cutlass::half_t*>(work[3]), int(q->ne[1]), int(k->ne[1]), int(q->ne[2]), int(k->ne[2]), int(q->ne[0])};
++#if CUDART_VERSION >= 12000
++    if (plan.query_batch) {
++        constexpr int width = 56 * 128;
++        const int rows = int(ggml_nrows(dst->src[0]));
++        const int first = p.nq - rows;
++        auto* packed = static_cast<int8_t*>(dst->data);
++        const int padded = (rows + 3) / 4 * 4;
++        if (first < 0 || rows <= 0 || p.heads * p.dim != width || !packed) return GGML_STATUS_FAILED;
++        if (rows != padded && cudaMemsetAsync(packed + size_t(width) * rows, 0,
++                size_t(width) * (padded - rows), stream) != cudaSuccess) return GGML_STATUS_FAILED;
++        auto* scales = reinterpret_cast<float*>(packed + size_t(width) * padded);
++        const auto capacity = ggml_backend_buffer_get_size(execution->workspace);
++        // Only the final target suffix is consumed in the last block.
++        // Keep full K/V positions, absolute RoPE rows and packed scale offsets.
++        for (int row = 0; row < rows; row += plan.query_batch) {
++            p.nq = std::min(plan.query_batch, rows - row);
++            if (wildimage_h3_qkv::project(stream, nodes, wildimage_h3_qkv::Kind::Query, base, capacity, work[0],
++                                          param_f32(attn, 0), first + row, p.nq) != cudaSuccess ||
++                launch_register_q(stream, p, 1) != cudaSuccess) return GGML_STATUS_FAILED;
++            quantize_attention<true><<<p.nq, 256, width * sizeof(float), stream>>>(
++                work[3], packed + size_t(width) * row, scales + row, width, p.nq, scale, bias);
++            if (cudaGetLastError() != cudaSuccess) return GGML_STATUS_FAILED;
++        }
++        return GGML_STATUS_SUCCESS;
++    }
++#endif
+     if (plan.direct_output) {
+         p.output_f32    = static_cast<float*>(dst->data);
+         p.output_scale  = scale;
+@@ -958,22 +1020,7 @@
+             break;
+         case 128:
+             if (plan.register_q) {
+-                constexpr int shared = 2 * 64 * 128 * sizeof(half);
+-                const dim3 grid((p.nq + 63) / 64, q->ne[3], p.heads);
+-#if CUDART_VERSION >= 12080
+-                wildimage_h3_tma::Map km, vm;
+-                const int64_t planes = q->ne[3] * p.kv_heads;
+-                cudaFuncAttributes info{};
+-                if (cudaFuncGetAttributes(&info, sd_fattn_cute::h3_bulk_q) == cudaSuccess &&
+-                    info.ptxVersion >= 120 && wildimage_h3_tma::encode(km, p.k, p.nk, planes) &&
+-                    wildimage_h3_tma::encode(vm, p.v, p.nk, planes)) {
+-                    sd_fattn_cute::h3_bulk_q<<<grid, 128, 0, stream>>>(km, vm, p);
+-                } else
+-#endif
+-                {
+-                    sd_fattn_cute::h3_register_q<<<grid, 128, shared, stream>>>(p);
+-                }
+-                error = cudaGetLastError();
++                error = launch_register_q(stream, p, q->ne[3]);
+                 break;
+             }
+             error = attention_launch<128>(context, p, q->ne[3]);
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -16,7 +16,8 @@
+ #include <vector>
+ #include "core/ggml_tensor_utils.h"
+ #include "core/wildimage_h3_epilogue.h"
+-#include "core/wildimage_h3_join.h"
++#include "core/wildimage_h3_residual.h"
++#include "core/wildimage_h3_quantized.h"
+ #include "core/wildimage_h3_rotary.h"
+ 
+ #include "core/ggml_extend_backend.h"
+@@ -390,7 +391,7 @@
+             const int64_t width = heads * head_dim;
+             if (!enabled || !pack_video_values || !projected || !ctx->backend || ctx->weight_adapter ||
+                 !ctx->flash_attn_enabled || ctx->sage_attn_enabled || head_dim != 128 || heads != 56 ||
+-                !ggml_is_matrix(projected) || projected->ne[0] != 3 * width || projected->ne[1] < 4096 ||
++                !ggml_is_matrix(projected) || projected->ne[0] != 3 * width || projected->ne[1] < 2048 ||
+                 !sd_ggml_w4_describe(projected, &op) || op.kind != SDW4Kind::W4A8 || op.bias ||
+                 op.input->ne[0] != 5376 || !sd_backend_is(ctx->backend, "CUDA")) return {};
+ 
+@@ -840,6 +841,14 @@
+                 compact_projection = sd_ggml_w4_describe(projected, &op) && op.kind == SDW4Kind::W4A8;
+             }
+ #endif
++            ggml_tensor* gated = nullptr;
++#ifndef SD_USE_UPSTREAM_GGML
++            if (compact_projection) {
++                auto* base = ggml_ext_slice(ctx, x, 1, start, segments.back().end, false);
++                gated = wildimage_h3_residual::make(ctx->ggml_ctx, ctx->backend, {projected}, base, mods,
++                                                    segments, first_output, 2);
++            }
++#endif
+             auto gate_residual = [&](ggml_tensor* base, ggml_tensor* branch, ggml_tensor* row) {
+ #ifndef SD_USE_UPSTREAM_GGML
+                 if (config.audio_latent_channels > 0 && sd_backend_is(ctx->backend, "CUDA")) {
+@@ -861,7 +870,9 @@
+                 residuals.reserve(segments.size() - first_output);
+                 ggml_tensor* joined = nullptr;
+                 for (size_t i = first_output; i < segments.size(); ++i) {
+-                    auto residual = gate_residual(inputs[i], projections[i - first_output], rows[i][2]);
++                    auto residual = gated
++                        ? ggml_ext_slice(ctx, gated, 1, segments[i].start - start, segments[i].end - start, false)
++                        : gate_residual(inputs[i], projections[i - first_output], rows[i][2]);
+                     residuals.push_back(residual);
+                     auto part = modulate(norm2->forward(ctx, residual), rows[i], 3, 4);
+                     joined = joined ? ggml_concat(ctx->ggml_ctx, joined, part, 1) : part;
+@@ -869,14 +880,28 @@
+ #ifndef SD_USE_UPSTREAM_GGML
+                 joined = wildimage_h3_join::pack(ctx->ggml_ctx, ctx->backend, joined, split_video && residuals.size() > 2);
+ #endif
+-                // Use up to four aligned stripes. Avoid a tiny second launch
+-                // after 2048 rows. At large sizes a finer multiple reduces
+-                // both the retained FC2 output and the final partial stripe.
++                // Keep the original four-stripe budget for unfused layers.
+                 const int64_t tokens = joined->ne[1];
+                 const int64_t stripe = compact_projection && tokens >= 12288 ? 1024 : 2048;
+-                const int64_t limit = compact_projection && tokens > 2048 && tokens <= 2560
++                int64_t limit = compact_projection && tokens > 2048 && tokens <= 2560
+                     ? tokens : (1 + (tokens - 1) / (4 * stripe)) * stripe;
++#ifndef SD_USE_UPSTREAM_GGML
++                // Small sequences need only one packed activation. Require the
++                // compact input and bounded W4 path before removing the split.
++                if (gated && (tokens >= 12288 ||
++                    (joined->op == GGML_OP_CUSTOM && ggml_ext_op_get(joined) == wildimage_h3_join::op() &&
++                     wildimage_h3_join::compact_enabled() && wildimage_h3_ffn::enabled()))) {
++                    limit = wildimage_h3_residual::ffn_stride(tokens);
++                }
++#endif
+                 auto chunks = mlp->forward_chunks(ctx, joined, limit);
++#ifndef SD_USE_UPSTREAM_GGML
++                if (gated) {
++                    if (auto* output = wildimage_h3_residual::make(ctx->ggml_ctx, ctx->backend, chunks, gated, mods,
++                                                                  segments, first_output, 5))
++                        return output;
++                }
++#endif
+                 // Keep small text, reference and audio spans in the first stripe.
+                 // The video residual can then consume FC2 in place, without a
+                 // tree of full-size concatenations or a second full output copy.

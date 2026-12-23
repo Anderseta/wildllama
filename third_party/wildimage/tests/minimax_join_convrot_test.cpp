@@ -52,7 +52,7 @@ static void check(ggml_backend_t gpu, int first, int second, int begin, int leng
         GGML_ASSERT(y && join::compact(ctx, gpu, cat, y) == y);
         if (compact) {
             auto* packed = join::compact(ctx, gpu, x, y);
-            if (total < 4096) { GGML_ASSERT(packed == y); }
+            if (total < 1024) { GGML_ASSERT(packed == y); }
             else { GGML_ASSERT(ggml_ext_op_get(packed) == join::packed_op()); }
             y = packed;
         }
@@ -84,6 +84,9 @@ int main() {
     check(gpu, 2097, 2015, 5, 2107);     // both boundaries in one stripe
     check(gpu, 2097, 2015, 2129, 1996);  // only the second timestep
     check(gpu, 4096, 0, 1, 9);           // only prefix rows
-    check(gpu, 1024, 0, 0, 1037);        // small graph keeps ordinary ConvRot
+    check(gpu, 1010, 0, 0, 1023);        // below the panel threshold
+    check(gpu, 1011, 0, 0, 1024);        // exact panel threshold
+    check(gpu, 1024, 0, 0, 1037);        // padding in a short window
+    check(gpu, 1123, 1051, 0, 2187);     // short I2V, one complete stripe
     ggml_backend_free(gpu);
 }

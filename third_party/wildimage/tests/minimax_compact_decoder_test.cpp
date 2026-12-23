@@ -32,7 +32,7 @@ static void compare_norm(ggml_backend_t backend, ggml_context* ctx, ggml_tensor*
     }
 }
 
-static void compare(ggml_backend_t backend, bool ffn, int rows) {
+static void compare(ggml_backend_t backend, bool ffn, int rows, bool raw = false) {
     auto* ctx = ggml_init({8 << 20, nullptr, true});
     const int width = 2048, n1 = ffn ? width * 8 : width * 3, k2 = ffn ? width * 4 : width;
     auto* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
@@ -84,6 +84,11 @@ static void compare(ggml_backend_t backend, bool ffn, int rows) {
         ggml_tensor* h;
         if (ffn) {
             h = dec::make(ctx, backend, dec::swiglu, first, nullptr, nullptr, projection);
+        } else if (m) {
+            h = dec::flash(ctx, backend, first, pe);
+            if (h && rows != dec::tile_rows) GGML_ASSERT(ggml_ext_op_get(h) != dec::attention_op());
+            if (h && raw)
+                std::puts(ggml_ext_op_get(h) == dec::attention_op() ? "H3 tiled Flash Attention" : "H3 Flash Attention fallback");
         } else {
             auto* q = dec::make(ctx, backend, dec::query, first, pe, nullptr, projection);
             auto* k = dec::make(ctx, backend, dec::key, first, pe, nullptr, projection);
@@ -94,14 +99,24 @@ static void compare(ggml_backend_t backend, bool ffn, int rows) {
             h = ggml_reshape_2d(ctx, attn, width, rows);
         }
         GGML_ASSERT(h);
-        auto* y = proj(w2, h, b2);
-        auto* second = m ? dec::compact_projection(ctx, backend, y->src[0]) : y->src[0];
-        if (m) {
-            GGML_ASSERT(second->type == GGML_TYPE_F16);
-            if (ffn) GGML_ASSERT(ggml_ext_op_get(second->src[1]) == dec::op());
+        if (raw) {
+            // Check the F32 graph as well. Rounding to half before the
+            // output matrix could otherwise hide low-bit differences.
+            out[m] = h;
+        } else {
+            auto* y = proj(w2, h, b2);
+            auto* second = m ? dec::compact_projection(ctx, backend, y->src[0]) : y->src[0];
+            if (m) {
+                GGML_ASSERT(second->type == GGML_TYPE_F16);
+                if (ffn) {
+                    const auto kind = ggml_ext_op_get(second->src[1]);
+                    GGML_ASSERT(kind == dec::op() || (rows == dec::tile_rows && kind == dec::mlp_op()));
+                    if (kind == dec::mlp_op()) std::puts("H3 tiled SwiGLU");
+                }
+            }
+            out[m] = dec::make(ctx, backend, dec::residual, y, x, gain, second);
+            GGML_ASSERT(out[m] && out[m]->type == GGML_TYPE_F32);
         }
-        out[m] = dec::make(ctx, backend, dec::residual, y, x, gain, second);
-        GGML_ASSERT(out[m] && out[m]->type == GGML_TYPE_F32);
         graphs[m] = ggml_new_graph(ctx);
         ggml_build_forward_expand(graphs[m], out[m]);
         alloc[m] = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
@@ -127,7 +142,7 @@ static void compare(ggml_backend_t backend, bool ffn, int rows) {
     }
     GGML_ASSERT(bytes[0] == bytes[1]);
     std::printf("H3 decoder %s rows=%d bit-exact, %.2f -> %.2f us, %zu -> %zu bytes\n",
-                ffn ? "MLP" : "attention", rows, times[0][7], times[1][7],
+                ffn ? "MLP" : raw ? "attention F32" : "attention", rows, times[0][7], times[1][7],
                 ggml_gallocr_get_buffer_size(alloc[0], 0), ggml_gallocr_get_buffer_size(alloc[1], 0));
     for (auto pool : alloc) ggml_gallocr_free(pool);
     ggml_backend_buffer_free(inputs);
@@ -144,5 +159,6 @@ int main() {
         compare(backend, true, rows);
         compare(backend, false, rows);
     }
+    compare(backend, false, dec::tile_rows, true);
     ggml_backend_free(backend);
 }

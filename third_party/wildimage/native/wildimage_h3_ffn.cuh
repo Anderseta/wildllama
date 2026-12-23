@@ -2,13 +2,28 @@
 
 #include "core/cuda/convrot_kernel.h"
 #include "core/wildimage_h3_quantized.h"
+#include "core/wildimage_h3_residual.cuh"
 
 // A complete 28,672-wide FC1 result can cost nearly a gigabyte. Quantize
 // independent rows straight from the same workspace used by attention.
-// Every row uses the original W4, SwiGLU and ConvRot implementations.
+// The rounding order of W4, SwiGLU and ConvRot is unchanged.
 namespace wildimage_h3_ffn {
     constexpr int n = 28672, k = 5376, inner = n / 2;
+    static bool paired() {
+        static const bool enabled = [] {
+            const auto* value = std::getenv("WILDIMAGE_H3_PAIRED_FFN");
+            return !value || std::strcmp(value, "0");
+        }();
+        return enabled;
+    }
+
     static int rows_per_batch(int rows) {
+        // Pair large stripes into full waves without increasing the original
+        // 3072 x 28672 scratch limit. Avoid a small final batch.
+        if (paired() && rows >= 4096) {
+            const int count = (rows + 4607) / 4608;
+            return ((rows + count * 128 - 1) / (count * 128)) * 128;
+        }
         return std::min(rows, 3072);
     }
 
@@ -16,7 +31,7 @@ namespace wildimage_h3_ffn {
         auto* graph = const_cast<ggml_cgraph*>(g);
         if (i + 2 >= ggml_graph_n_nodes(graph)) return 0;
         const auto* w4 = ggml_graph_node(graph, i);
-        if (w4->ne[0] != n || !ggml_is_matrix(w4) || w4->view_src || w4->data || w4->buffer || w4->ne[1] < 1024) return 0;
+        if (w4->ne[1] > 65535 * 32 || w4->ne[0] != n || !ggml_is_matrix(w4) || w4->view_src || w4->data || w4->buffer || w4->ne[1] < 1024) return 0;
         const auto* act = ggml_graph_node(graph, i + 1);
         const auto* quant = ggml_graph_node(graph, i + 2);
         int group;
@@ -30,15 +45,7 @@ namespace wildimage_h3_ffn {
             op.input->ne[0] != k || ggml_ext_op_get(op.input) != wildimage_h3_join::packed_op() ||
             !sd_cuda::sd_w4_cuda::aligned(op.input, 16) || !sd_cuda::sd_w4_cuda::aligned(op.weight, 16) ||
             !sd_cuda::sd_w4_cuda::supports(device, w4, nullptr)) return 0;
-        static const bool enabled = [] {
-            const auto* v = std::getenv("WILDIMAGE_H3_FFN");
-            const auto* disabled = std::getenv("GGML_CUDA_DISABLE_FUSION");
-            const auto* panels = std::getenv("WILDIMAGE_H3_W4_PANELS");
-            const auto* dp = std::getenv("GGML_CUDA_W4_FORCE_DP4A");
-            return (!v || v[0] != '0') && (!disabled || !std::atoi(disabled)) && (!dp || !std::atoi(dp)) &&
-                   (panels ? !std::strcmp(panels, "1") : std::getenv("WILDLLAMA_VIDEO_PROGRESS") != nullptr);
-        }();
-        if (!enabled) return 0;
+        if (!enabled()) return 0;
         const auto info = sd_cuda::cuda_device_info(device);
         int major = 0, minor = 0;
         return info.device >= 0 && info.shared_memory >= inner * sizeof(float) + 128 &&
@@ -50,9 +57,10 @@ namespace wildimage_h3_ffn {
     static size_t scratch(int rows) {
         // The final short batch may use wider panels than the preceding rows.
         const int batch = rows_per_batch(rows);
+        const int last = 1 + (rows - 1) % batch;
         const int panel = std::max(wildimage_h3_w4::panel_width(k, batch, n),
-                                   wildimage_h3_w4::panel_width(k, rows % batch, n));
-        return size_t(batch) * n * sizeof(float) +
+                                   wildimage_h3_w4::panel_width(k, last, n));
+        return size_t(batch) * (paired() ? inner : n) * sizeof(float) +
                size_t(panel / 128) * (k / 64) * sizeof(wildimage_h3_w4::Slice);
     }
 
@@ -77,29 +85,43 @@ namespace wildimage_h3_ffn {
         const auto* xs = reinterpret_cast<const float*>(x + size_t(k) * padded);
         auto* part = static_cast<float*>(ggml_backend_buffer_get_base(e->workspace));
         if (!part || (uintptr_t(part) & 15U) || (uintptr_t(result) & 3U)) return GGML_STATUS_FAILED;
-        auto* panels = part + size_t(batch) * n;
+        const bool direct = paired();
+        auto* panels = part + size_t(batch) * (direct ? inner : n);
         // Match the regular ConvRot allowance. Never shrink a function's
         // dynamic shared memory limit underneath a wider graph on this GPU.
         const auto info = sd_cuda::cuda_device_info(ggml_backend_get_device(e->backend));
+        auto rotate = sd_cuda::sd_convrot::quantize<false, false, false, false, true>;
         if (info.shared_memory < inner * sizeof(float) + 128 ||
-            sd_cuda::cuda_set_shared_memory(sd_cuda::sd_convrot::quantize<true>,
-                                            int(info.shared_memory - 128)) != cudaSuccess)
+            (direct ? sd_cuda::cuda_set_shared_memory(rotate, int(info.shared_memory - 128)) :
+                      sd_cuda::cuda_set_shared_memory(sd_cuda::sd_convrot::quantize<true>,
+                                                      int(info.shared_memory - 128))) != cudaSuccess)
             return GGML_STATUS_FAILED;
         for (int r = 0; r < rows; r += batch) {
             const int count = std::min(rows - r, batch);
-            if (wildimage_h3_w4::launch(stream, count, n, k, panels, static_cast<const uint8_t*>(op.weight->data),
-                                         x + size_t(k) * r, xs + r, static_cast<const float*>(op.weight_scale->data),
-                                         static_cast<const float*>(op.s_channel->data),
-                                         static_cast<const uint8_t*>(op.s_rel->data), nullptr, part) != cudaSuccess)
+            using wildimage_h3_w4::Write;
+            // The paired projection writes the activated values directly.
+            // Keep the identical warp rotation and per-row quantizer.
+            const auto project = direct ? wildimage_h3_w4::launch<Write::SwiGLU> : wildimage_h3_w4::launch<Write::Linear>;
+            if (project(stream, count, n, k, panels, static_cast<const uint8_t*>(op.weight->data),
+                        x + size_t(k) * r, xs + r, static_cast<const float*>(op.weight_scale->data),
+                        static_cast<const float*>(op.s_channel->data), static_cast<const uint8_t*>(op.s_rel->data),
+                        nullptr, part, {}) != cudaSuccess)
                 return GGML_STATUS_FAILED;
-            sd_cuda::sd_convrot::quantize<true><<<unsigned(count), 256, inner * sizeof(float), stream>>>(
-                part, result + size_t(r) * inner, scales + r, inner, count, inner, part + inner, n, n);
+            auto* dst = result + size_t(r) * inner;
+            if (direct)
+                sd_cuda::sd_convrot::quantize<false, false, false, false, true>
+                    <<<unsigned(count), 256, inner * sizeof(float), stream>>>
+                        (part, dst, scales + r, inner, count, inner, nullptr, inner, 0);
+            else
+                sd_cuda::sd_convrot::quantize<true><<<unsigned(count), 256, inner * sizeof(float), stream>>>(
+                    part, dst, scales + r, inner, count, inner, part + inner, n, n);
             if (cudaGetLastError() != cudaSuccess) return GGML_STATUS_FAILED;
         }
         return GGML_STATUS_SUCCESS;
     }
 
     void register_cuda(ggml_backend_dev_t device) {
+        wildimage_h3_residual::register_cuda(device);
         ggml_ext_kernel_desc desc{};
         desc.abi_version = GGML_EXT_ABI_VERSION;
         desc.name = "wildimage.h3_ffn.cuda.v1";

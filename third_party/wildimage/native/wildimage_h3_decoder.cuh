@@ -1,11 +1,26 @@
 #pragma once
 #include "core/wildimage_h3_decoder.h"
+#include "core/wildimage_h3_decoder_flash.cuh"
+#include "core/wildimage_h3_tma.cuh"
 #include <cstring>
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cstdlib>
 #include <memory>
 #include <new>
+
+namespace wildimage_h3_decoder {
+    static bool decoder_aligned(const ggml_tensor* t, size_t bytes) {
+        size_t offset = 0;
+        while (!t->data && t->view_src) {
+            offset += t->view_offs;
+            t = t->view_src;
+        }
+        return ((uintptr_t(t->data) + offset) & (bytes - 1)) == 0;
+    }
+} // namespace wildimage_h3_decoder
+
+#include "core/wildimage_h3_decoder_mlp.cuh"
 
 namespace wildimage_h3_decoder {
     // Keep the two separate 32-channel reductions and every original
@@ -266,6 +281,85 @@ namespace wildimage_h3_decoder {
         return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
+    // Pack one row of all three decoder projections in a single warp.
+    // Q is rounded to half *before* multiplying by 1/8, as in ggml.
+    static __global__ void pack_tile(const half* x, const float* bias, const float* pe, half* out) {
+        const int row = blockIdx.x * blockDim.y + threadIdx.y;
+        if (row >= tile_rows) return;
+        const int head = blockIdx.y, lane = threadIdx.x;
+        const auto* from = x + row * (tile_width * 3) + head * 192;
+        bias += head * 192;
+        half* dst = out + (head * tile_rows + row) * 64;
+#pragma unroll
+        for (int group = 0; group < 2; group++) {
+            float values[2], sums[2];
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                const int c = group * 64 + j * 32 + lane;
+                const float u = __fadd_rn(__half2float(from[c]), bias[c]);
+                values[j] = u;
+                sums[j] = warp_sum(__fmul_rn(u, u));
+            }
+            float scale = rsqrtf(__fadd_rn(sums[0], sums[1]) / 64.f + 1e-5f);
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                const int c = lane + j * 32;
+                const float value = __fmul_rn(scale, values[j]);
+                float result = value;
+                if (c < 48) {
+                    const int pair = group * 64 + (c < 24 ? c + 24 : c - 24);
+                    const float second = __fmul_rn(scale, __fadd_rn(__half2float(from[pair]), bias[pair]));
+                    const float* m = pe + 4 * (row * 24 + c % 24);
+                    const float a = __fmul_rn(value, m[0]), b = __fmul_rn(second, m[2]);
+                    result = c < 24 ? __fsub_rn(a, b) : __fadd_rn(b, a);
+                }
+                const half y = __float2half_rn(result);
+                dst[group * tile_rows * tile_width + c] = group ? y : __hmul(y, __float2half_rn(.125f));
+            }
+        }
+        const int v = 128 + lane * 2;
+        reinterpret_cast<half2*>(dst + 2 * tile_rows * tile_width)[lane] =
+            __floats2half2_rn(__fadd_rn(__half2float(from[v]), bias[v]), __fadd_rn(__half2float(from[v + 1]), bias[v + 1]));
+    }
+
+    static bool tile_supported(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+        ggml_ext_tensor_desc shape{};
+        const bool packing = ggml_ext_op_get(node) == tile_op();
+        const bool valid = packing
+                               ? tile_shape(node->src, 3, nullptr, &shape)
+                               : attention_shape(node->src, 1, ggml_ext_op_attributes(node), &shape);
+        return valid && !node->view_src && ggml_is_contiguous(node) && node->type == shape.type &&
+               decoder_aligned(node->src[0], packing ? 4 : 16) && decoder_aligned(node, packing ? 16 : 8) &&
+               !std::memcmp(node->ne, shape.ne, sizeof(shape.ne));
+    }
+
+    static ggml_status execute_tile(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+        ggml_ext_gpu_context gpu{};
+        if (!sd_cuda::cuda_context(e->backend, &gpu)) return GGML_STATUS_FAILED;
+        const auto stream = static_cast<cudaStream_t>(gpu.stream);
+        const auto* dst = nodes[0];
+        const auto* x = static_cast<const half*>(dst->src[0]->data);
+        const bool packing = ggml_ext_op_get(dst) == tile_op();
+        if (!x || !dst->data || !decoder_aligned(dst->src[0], packing ? 4 : 16) ||
+            !decoder_aligned(dst, packing ? 16 : 8)) return GGML_STATUS_FAILED;
+        if (packing) {
+            pack_tile<<<dim3((tile_rows + 7) / 8, tile_width / 64), dim3(32, 8), 0, stream>>>(
+                x, static_cast<const float*>(dst->src[1]->data), static_cast<const float*>(dst->src[2]->data),
+                static_cast<half*>(dst->data));
+        } else {
+            static_assert(video_flash::rows == tile_rows && video_flash::heads * 64 == tile_width);
+            auto run = [&](auto* out) {
+                video_flash::flash<<<dim3(video_flash::blocks, video_flash::heads), 128, 0, stream>>>(
+                    x, x + tile_rows * tile_width, x + 2 * tile_rows * tile_width, out);
+            };
+            if (dst->type == GGML_TYPE_F16)
+                run(static_cast<half*>(dst->data));
+            else
+                run(static_cast<float*>(dst->data));
+        }
+        return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+
     static void register_cuda(ggml_backend_dev_t device) {
         ggml_ext_kernel_desc d{};
         d.abi_version = GGML_EXT_ABI_VERSION;
@@ -287,6 +381,28 @@ namespace wildimage_h3_decoder {
         d.custom_op = linear_op();
         d.supports = linear_supported;
         d.execute = linear_execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+#if CUDART_VERSION >= 12080 && CUBLAS_VERSION == 131100
+        video_mlp::register_cuda(device, info.device);
+#endif
+        // The reduction layout matches this pinned backend with two
+        // blocks per SM. Any other device or compiled target keeps ggml.
+        const auto* fast = std::getenv("WILDIMAGE_H3_DECODER_FLASH");
+        int sms = 0;
+        cudaFuncAttributes attr{};
+        if ((fast && !std::strcmp(fast, "0")) ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, info.device) != cudaSuccess ||
+            sms * 2 != video_flash::stream_blocks ||
+            cudaFuncGetAttributes(&attr, video_flash::flash<half>) != cudaSuccess ||
+            attr.binaryVersion != 120 || attr.ptxVersion < 120) return;
+        d.name = "wildimage.h3_decoder_tile.cuda.v1";
+        d.custom_op = tile_op();
+        d.supports = tile_supported;
+        d.execute = execute_tile;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        d.name = "wildimage.h3_decoder_flash.cuda.v1";
+        d.custom_op = attention_op();
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &d, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
     }
 }

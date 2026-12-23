@@ -49,8 +49,36 @@ namespace wildimage_h3_qkv {
         return size;
     }
 
+    static bool direct() {
+        static const bool enabled = [] {
+            const auto* v = std::getenv("WILDIMAGE_H3_DIRECT_QKV");
+            return !v || std::strcmp(v, "0");
+        }();
+        return enabled;
+    }
+
+    // Two successive panels of 28 heads. Only the expanded
+    // weights and, for Q, the attention input/output have to coexist.
+    size_t direct_scratch(int rows, Kind kind) {
+        return 28 * panel_bytes + (kind == Kind::Query ? size_t(rows) * heads * width * sizeof(half) : 0);
+    }
+
+    int query_batch(int rows, int rotary) {
+        static const bool enabled = [] {
+            const auto* flag = std::getenv("WILDIMAGE_H3_QUERY_STRIPES");
+            return !flag || std::strcmp(flag, "0");
+        }();
+        if (!enabled || !direct() || rotary != 48 || rows < 20480) return 0;
+        // An integral number of both 64-row attention and 128-row GEMM
+        // tiles, for balanced waves and no extra partial attention tiles.
+        constexpr int block = 1152, limit = 16 * block;
+        const int parts = 1 + (rows - 1) / limit;
+        return (1 + (rows - 1) / (parts * block)) * block;
+    }
+
     bool match(ggml_backend_dev_t device, const ggml_tensor* projection, const ggml_tensor* view) {
-        if (!projection || !view || projection->data || projection->buffer || projection->ne[0] != heads * width || projection->ne[1] < 12288 ||
+        if (!projection || !view || projection->data || projection->buffer || projection->ne[0] != heads * width ||
+            projection->ne[1] < (direct() ? 2048 : 12288) || projection->ne[1] > 65535 * 32 ||
             !ggml_is_matrix(projection) || projection->view_src || view->op != GGML_OP_RESHAPE ||
             view->src[0] != projection || view->view_src != projection || view->view_offs ||
             view->ne[0] != width || view->ne[1] != heads || view->ne[2] != projection->ne[1] ||
@@ -76,15 +104,21 @@ namespace wildimage_h3_qkv {
     }
 
     cudaError_t project(cudaStream_t stream, ggml_tensor* const* nodes, Kind kind, void* workspace, size_t capacity,
-                        half* output, float scale) {
-        const int tokens = int(nodes[0]->ne[1]);
+                        half* output, float scale, int first_token, int row_count) {
+        const int total = int(nodes[0]->ne[1]);
+        const int tokens = row_count ? row_count : total;
+        if (tokens <= 0 || total <= 0 || total > 65535 * 32 || tokens > total || first_token < 0 ||
+            first_token > total - tokens || (kind != Kind::Query && tokens != total))
+            return cudaErrorInvalidValue;
         SDW4Operation op{};
-        if (!sd_ggml_w4_describe(nodes[0], &op) || !workspace || !output || capacity < scratch(tokens, kind) ||
+        if (!sd_ggml_w4_describe(nodes[0], &op) || !workspace || !output ||
             (reinterpret_cast<uintptr_t>(workspace) & 15U) || (reinterpret_cast<uintptr_t>(output) & 3U))
             return cudaErrorInvalidValue;
         auto* buf = static_cast<uint8_t*>(workspace);
         const auto* x = static_cast<const int8_t*>(op.input->data);
-        const auto* xs = reinterpret_cast<const float*>(x + int64_t(k) * ((tokens + 3) / 4 * 4));
+        const auto* xs = reinterpret_cast<const float*>(x + int64_t(k) * ((total + 3) / 4 * 4));
+        x += int64_t(first_token) * k;
+        xs += first_token;
         const auto* w = static_cast<const uint8_t*>(op.weight->data);
         const auto* book = static_cast<const float*>(op.weight_scale->data);
         const auto* ch = static_cast<const float*>(op.s_channel->data);
@@ -100,6 +134,35 @@ namespace wildimage_h3_qkv {
             pe = nodes[4]->src[1];
             std::memcpy(&eps, nodes[2]->op_params, sizeof(eps));
         }
+        // Rotate and pack whole 128-channel heads in the projection CTA.
+        // Q can be the workspace itself. Protect even the current head
+        // group before allocating the expanded weights after it.
+        if (direct() && (kind == Kind::Value || (pe && norm && pe->ne[2] == 48))) {
+            using wildimage_h3_w4::Write;
+            const auto launch = kind == Kind::Value ? wildimage_h3_w4::launch<Write::Value>
+                                                     : wildimage_h3_w4::launch<Write::Rotate>;
+            const wildimage_h3_w4::ProjectionParams params{norm ? static_cast<const float*>(norm->data) : nullptr,
+                                                        pe ? static_cast<const float*>(pe->data) + int64_t(first_token) * 192 : nullptr,
+                                                        eps, scale, kind == Kind::Key};
+            const size_t plane = size_t(width) * tokens * sizeof(half);
+            if (kind != Kind::Query || capacity >= heads * plane + panel_bytes) {
+                for (int first = 0; first < heads;) {
+                    const size_t used = kind == Kind::Query ? first * plane : 0;
+                    const size_t per_head = panel_bytes + (kind == Kind::Query ? plane : 0);
+                    const int count = int(std::min<size_t>(std::min(28, heads - first), (capacity - used) / per_head));
+                    if (count < 1) return cudaErrorInvalidValue;
+                    const size_t prefix = kind == Kind::Query ? (first + count) * plane : 0;
+                    const size_t c = size_t(first) * width;
+                    auto err = launch(stream, tokens, count * width, k, buf + prefix, w + c * (k / 2), x, xs,
+                                      book, ch + c, rel + c * (k / 16), nullptr,
+                                      reinterpret_cast<float*>(output + c * tokens), params);
+                    if (err != cudaSuccess) return err;
+                    first += count;
+                }
+                return cudaSuccess;
+            }
+        }
+        if (tokens != total || capacity < scratch(tokens, kind)) return cudaErrorInvalidValue;
         cudaError_t status = cudaSuccess;
         groups(kind, tokens, [&](int first, int count, size_t prefix, size_t raw) {
             auto* part = reinterpret_cast<float*>(buf + prefix);
@@ -134,7 +197,10 @@ namespace wildimage_h3_qkv {
     }
 
     static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void*) {
-        *bytes = scratch(int(nodes[0]->ne[1]), Kind::Key);
+        const bool value = ggml_ext_op_get(nodes[2]) == wildimage_h3_values::operation();
+        const int tokens = int(nodes[0]->ne[1]);
+        *bytes = direct() && (value || nodes[2]->src[2]->ne[2] == 48)
+            ? direct_scratch(tokens, Kind::Key) : scratch(tokens, Kind::Key);
         return GGML_STATUS_SUCCESS;
     }
 

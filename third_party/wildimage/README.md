@@ -529,3 +529,55 @@ Run `minimax_audio_filter_test`, `minimax_flash_test`,
 `minimax_video_streaming_test` and `wan_video_tiles_test`. Compare complete WebM streams at both
 small and large sizes, a multi-window run and a partial checkpoint from
 the preceding build. Include constrained-memory and cancellation checks.
+
+### MiniMax H3 video in revision 86
+
+Patch 0127 keeps full temporal and spatial attention, including text,
+reference, audio and continuation tokens. The ordinary graph stays
+available for other layouts, devices and incompatible adapters. These
+paths do not change the sampler, number of steps or checkpoint format.
+
+* On SM120 the W4A8 projections can normalize, rotate and pack Q and K,
+  and pack V directly. For large eligible sequences, the Flash Attention
+  kernel consumes a stripe of queries at a time and still reads **all** K
+  and V positions. It preserves absolute RoPE positions and writes the
+  original per-row ConvRot scales. The last layer may omit query rows
+  that no downstream operation reads.
+* The first feed-forward projection interleaves gate and up channels in
+  the temporary weight panel. SwiGLU writes only the activated half, with
+  the same FP32 rounding as the separate operation. The maximum FP32
+  buffer drops from 336 to 252 MiB. Eligible output projections apply
+  each segment's own gain and residual directly, including spans that
+  cross a stripe boundary. For short packed sequences the fused FC1
+  kernel tiles the rows internally. Larger sequences use three aligned
+  stripes so FC2 can consume each activation without concatenation.
+* CUDA workspace planning accounts for the destination alignment of
+  staged host weights, retaining view offsets and separate allocations.
+  When H3 video transitions retire a large workspace of a different size,
+  the runner clears idle CUDA buffers. Weights and live tensors stay in
+  place. Unchanged workspace shapes keep the normal reuse path.
+* For the video decoder's 1,797-row tiles on the validated 36-SM SM120
+  configuration, a packed Flash Attention kernel reproduces the pinned
+  GGML stream-K reduction boundaries. A separate fused feed-forward kernel
+  requires the matching cuBLASLt build, SM120 tensor-map support and
+  contiguous operands. It keeps the half-precision projection boundary
+  before the FP32 bias and activation.
+
+For A/B checks, set the relevant switch to `0` before launching the native
+runner. The switches do not change the model file.
+
+| Switch | Path disabled |
+| --- | --- |
+| `WILDIMAGE_H3_DIRECT_QKV` | Projection directly into packed attention heads, including query stripes |
+| `WILDIMAGE_H3_QUERY_STRIPES` | Bounded query batches |
+| `WILDIMAGE_H3_PAIRED_FFN` | Paired feed-forward panels |
+| `WILDIMAGE_H3_W4_RESIDUAL` | Gated output projections |
+| `WILDIMAGE_H3_DECODER_FLASH` | Packed video decoder attention |
+| `WILDIMAGE_H3_DECODER_MLP` | Fused video decoder feed-forward projection |
+
+Run the revision 85 checks plus `minimax_compact_decoder_test`,
+`minimax_w4_epilogues_test` and `minimax_w4_residual_test`. Repeat the W4
+checks with `WILDIMAGE_H3_W4_TMA=0`. Verify complete outputs against the
+previous build with `tests/minimax_video_parity.py`, including encoded
+packet timing, decoded frames and audio. Use the same model, seed, inputs,
+steps and window plan. Report overall time separately from kernel timings.
