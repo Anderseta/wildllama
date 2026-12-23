@@ -606,6 +606,14 @@ budget and free memory minus that reserve wins. This is a planning limit.
 Driver allocations, library caches and other applications can change
 observed free VRAM during execution.
 
+On streamed W4A8 blocks the QKV planner also checks the layout after
+upload. A weight can start at an odd byte offset inside the mapped file
+and still land on an aligned CUDA address. The planner retries only for
+host weights that must be copied. Resident weights, the activation,
+strides and view offsets still have to pass the device checks.
+Build `tests/minimax_staged_split_test.cpp` with the patched headers and
+`ggml-base` to exercise this decision without a GPU.
+
 * `flash4` embeds two forward kernels from FlashAttention-4's SM120
   implementation. The offline compiler checks the PTX architecture,
   parameter layout, block size and accumulator instructions. Long key

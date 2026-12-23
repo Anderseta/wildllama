@@ -307,3 +307,55 @@ index 7a4e9fe..0189682 100644
          if (ggml_backend_supports_op(backend, out)) {
              kqv = kv_scale != 1.0f ? ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale) : out;
              if (padded_head != d_head) {
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+index cb682f1..ae8d251 100644
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -379,6 +379,38 @@ namespace MiniMaxH3 {
+         }
+ 
+ #ifndef SD_USE_UPSTREAM_GGML
++        static bool supported_split(ggml_backend_t backend, const ggml_tensor* part) {
++            if (ggml_backend_supports_op(backend, part)) return true;
++
++            // A streamed block can still point at unaligned offsets in the host
++            // checkpoint. Probe the layout after the aligned CUDA upload. Keep
++            // the activation, strides and resident weights exactly as supplied.
++            const auto alignment = ggml_backend_get_alignment(backend);
++            if (alignment < 16 || alignment % 16) return false;
++            auto probe = *part;
++            std::array<ggml_tensor, 5> weights;
++            bool staged = false;
++            for (int i : {0, 2, 3, 4}) {
++                const auto* source = part->src[i];
++                if (!source) return false;
++                const auto* owner = source->view_src ? source->view_src : source;
++                if (!owner->buffer || !ggml_backend_buffer_is_host(owner->buffer) ||
++                    ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(owner->buffer))) continue;
++                if (owner->view_src || owner->op != GGML_OP_NONE || source->view_offs % 16) return false;
++
++                auto& weight = weights[i];
++                weight = *source;
++                weight.view_src = nullptr;
++                weight.view_offs = 0;
++                weight.buffer = nullptr;
++                weight.data = nullptr;
++                weight.extra = nullptr;
++                probe.src[i] = &weight;
++                staged = true;
++            }
++            return staged && ggml_backend_supports_op(backend, &probe);
++        }
++
+         // Keep a single quantized activation and the original per-group reduction.
+         // A packed QKV output otherwise stays live through all three preparations.
+         std::vector<ggml_tensor*> separate_video_qkv(GGMLRunnerContext* ctx, ggml_tensor* projected) {
+@@ -407,7 +439,7 @@ namespace MiniMaxH3 {
+                 auto* scales = ggml_view_1d(gc, projected->src[3], width, i * width * sizeof(float));
+                 ggml_tensor* inputs[] = {view_rows(0), projected->src[1], projected->src[2], scales, view_rows(4)};
+                 auto* part = ggml_ext_op_create(gc, sd_ggml_w4_op(), inputs, 5, attr);
+-                if (!part || !ggml_backend_supports_op(ctx->backend, part)) return {};
++                if (!part || !supported_split(ctx->backend, part)) return {};
+                 parts.push_back(ggml_reshape_3d(gc, part, head_dim, heads, part->ne[1]));
+             }
+             return parts;
