@@ -1169,7 +1169,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		if p.IsMiniMaxVideo() {
 			if mode != imageRAMCPU {
 				switch choice := r.Video.MiniMaxAttentionPreference(); choice {
-				case MiniMaxAttentionFlash4, MiniMaxAttentionCuDNN:
+				case MiniMaxAttentionFlash, MiniMaxAttentionFlash4, MiniMaxAttentionCuDNN:
 					cmd.Env = append(cmd.Env, "WILDLLAMA_H3_ATTENTION="+choice)
 				}
 			}

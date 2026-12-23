@@ -1,0 +1,15 @@
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -83,2 +83,11 @@
+     add_subdirectory(libwebp EXCLUDE_FROM_ALL)
++    # Use an isolated translation unit so the pinned submodule stays clean.
++    if(MSVC AND WILDIMAGE_VP8_QUANT)
++        get_target_property(encoder_files webpencode SOURCES)
++        list(FILTER encoder_files EXCLUDE REGEX "(^|/)quant_enc[.]c$")
++        set_property(TARGET webpencode PROPERTY SOURCES ${encoder_files} "${WILDIMAGE_VP8_QUANT}")
++        foreach(t webpencode webpdsp webputils webpdecode)
++            target_compile_options(${t} PRIVATE "$<$<CONFIG:Release>:/GL;/Ob3;/Gy;/Gw>")
++        endforeach()
++    endif()
+ endif()

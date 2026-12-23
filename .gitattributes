@@ -15,5 +15,6 @@ llama/build-info.cpp linguist-generated
 *.go text eol=lf
 llama/compat/*.patch whitespace=-blank-at-eol
 third_party/wildimage/patches/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+third_party/wildimage/patches/libwebp/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
 llama/nemochonk/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
 llm/nemochonk/*.jinja text eol=lf

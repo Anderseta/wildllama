@@ -726,3 +726,28 @@ bytes against the host across one to three groups. Give the reference test
 a new temporary directory to check keys, budget, disabled mode and file
 cursors. Compare real clips with `minimax_video_parity.py` using identical
 seeds and settings, including a repeat with a different seed.
+
+### MiniMax H3 video in revision 92
+
+WildLlama CUDA requests for `flash` (including the default) can now use
+the tiled decoder transfers and fused projections previously reserved for
+`flash4`. This affects the VAE after sampling.
+The same device, shape, driver and cuBLASLt checks still apply. Set
+`WILDIMAGE_H3_DECODER_TILES=0` to compare the original classic Flash path.
+This switch leaves the existing FA4 path unchanged.
+
+The Windows build compiles the static WebP encoder with whole-program
+optimization. Patch 0132 selects a private copy of the pinned VP8 scorer.
+For non-DC 4×4 prediction, a flat block incurs a 140-unit penalty and a
+nonflat block has at least one AC level with a fixed cost of at least 256.
+The encoder can therefore skip a candidate when even its minimum score
+would tie or lose to the current winner. The selected prediction, quality
+setting and packet order stay the same. Recheck both cost constants before
+updating the submodule.
+
+Link `minimax_vp8_test.cpp` with the staged static WebP and SharpYUV
+libraries using MSVC and `/LTCG`. Pass the absolute path to the unmodified
+matching `libwebp.dll` to compare encoded bytes. Run
+`minimax_decoder_projections_test.cpp` with `WILDLLAMA_VIDEO_PROGRESS=1`
+and `WILDLLAMA_H3_ATTENTION=flash` both with and without tiled transfers.
+Verify both audio and video with `minimax_video_parity.py`.

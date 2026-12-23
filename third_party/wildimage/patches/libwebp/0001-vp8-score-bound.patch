@@ -1,0 +1,21 @@
+diff --git a/quant_enc.c b/quant_enc.c
+--- a/quant_enc.c
++++ b/quant_enc.c
+@@ -1084,4 +1084,10 @@
+       VP8ModeScore rd_tmp;
+       int16_t tmp_levels[16];
++      // A non-DC mode pays either the flat-block penalty or at least
++      // one non-zero AC level (fixed cost >= 256). Remaining rate and
++      // distortion terms are nonnegative. Ties keep the earlier mode.
++      const score_t floor_score =
++          ((score_t)mode_costs[mode] + FLATNESS_PENALTY) * lambda;
++      if (mode > 0 && floor_score >= rd_i4.score) continue;
+ 
+       // Reconstruct
+@@ -1091,4 +1097,6 @@
+       // Compute RD-score
+       rd_tmp.D = VP8SSE4x4(src, tmp_dst);
++      if (mode > 0 &&
++          floor_score + RD_DISTO_MULT * rd_tmp.D >= rd_i4.score) continue;
+       rd_tmp.SD =
+           tlambda ? MULT_8B(tlambda, VP8TDisto4x4(src, tmp_dst, kWeightY)) : 0;

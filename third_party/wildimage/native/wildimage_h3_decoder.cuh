@@ -11,6 +11,20 @@
 #include <new>
 
 namespace wildimage_h3_decoder {
+    // The VAE runs after denoising. Its tiled layout and the order of its
+    // reductions are independent of the chosen diffusion attention kernel.
+    // Limit the additional path to explicit H3 Flash video requests.
+    inline bool use_tiled_transfers() {
+        if (wildimage_h3_attention::requested() == wildimage_h3_attention::Backend::fa4) return true;
+        static const bool enabled = [] {
+            const auto* mode = std::getenv("WILDLLAMA_H3_ATTENTION");
+            const auto* opt = std::getenv("WILDIMAGE_H3_DECODER_TILES");
+            return mode && !std::strcmp(mode, "flash") && std::getenv("WILDLLAMA_VIDEO_PROGRESS") &&
+                   (!opt || opt[0] != '0');
+        }();
+        return enabled;
+    }
+
     static bool decoder_aligned(const ggml_tensor* t, size_t bytes) {
         size_t offset = 0;
         while (!t->data && t->view_src) {
@@ -357,7 +371,7 @@ namespace wildimage_h3_decoder {
                 // Registration already checked SM120 and the exact 36-SM
                 // reduction layout. Only change how K/V reach shared memory.
                 wildimage_h3_tma::Map km, vm;
-                if (wildimage_h3_attention::requested() == wildimage_h3_attention::Backend::fa4 &&
+                if (use_tiled_transfers() &&
                     wildimage_h3_tma::encode(km, k, tile_rows, video_flash::heads, 64) &&
                     wildimage_h3_tma::encode(vm, v, tile_rows, video_flash::heads, 64)) {
                     video_flash::flash_bulk<<<grid, 128, 0, stream>>>(km, vm, x, out);

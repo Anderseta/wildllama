@@ -220,7 +220,7 @@ static void register_cuda(ggml_backend_dev_t device) {
     const auto* disable = std::getenv("GGML_CUDA_DISABLE_FUSION");
     const auto* tma = std::getenv("WILDIMAGE_H3_FLASH_TMA");
     const auto* plans = std::getenv("WILDIMAGE_H3_DECODER_LT");
-    if (wildimage_h3_attention::requested() != wildimage_h3_attention::Backend::fa4 ||
+    if (!use_tiled_transfers() ||
         (disable && std::atoi(disable)) || (tma && tma[0] == '0') || (plans && plans[0] == '0') ||
         !wildimage_h3_tma::driver_encoder() || cublasLtGetVersion() != 131100)
         return;
