@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -29,6 +30,28 @@ const WanAttentionCuTe = "cute"
 const WanAttentionSageFP8 = "sage_fp8"
 const MiniMaxAttentionFlash = "flash"
 const MiniMaxAttentionSage = "sage"
+const MiniMaxAttentionFlash4 = "flash4"
+const MiniMaxAttentionCuDNN = "cudnn"
+
+// Keep the old "auto" value bound to classic Flash for saved requests and
+// continuation matching.
+func (s RunnerStatus) MiniMaxAttentionBackends() []string {
+	out := []string{MiniMaxAttentionFlash, MiniMaxAttentionSage}
+	if s.MiniMaxVideoFlash4 {
+		out = append(out, MiniMaxAttentionFlash4)
+	}
+	if s.MiniMaxVideoCuDNN {
+		out = append(out, MiniMaxAttentionCuDNN)
+	}
+	return out
+}
+
+func (v VideoOptions) ValidateMiniMaxAttention(s RunnerStatus) error {
+	if !slices.Contains(s.MiniMaxAttentionBackends(), v.MiniMaxAttentionPreference()) {
+		return errors.New("esta versão do motor de vídeo não oferece a atenção escolhida. Atualize o WildLlama ou selecione Flash Attention")
+	}
+	return nil
+}
 
 type VideoOptions struct {
 	History          *VideoHistory     `json:"history,omitempty"`
@@ -218,7 +241,7 @@ func (v VideoOptions) ValidateFor(p Profile) error {
 	}
 	if p.IsMiniMaxVideo() {
 		switch v.MiniMaxAttentionPreference() {
-		case MiniMaxAttentionFlash, MiniMaxAttentionSage:
+		case MiniMaxAttentionFlash, MiniMaxAttentionSage, MiniMaxAttentionFlash4, MiniMaxAttentionCuDNN:
 			return nil
 		default:
 			return errors.New("atenção inválida para o MiniMax H3")

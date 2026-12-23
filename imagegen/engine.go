@@ -107,6 +107,8 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 				MiniMaxNormalProjection bool `json:"minimax_normal_projection"`
 				MiniMaxWindowPrompts    bool `json:"minimax_window_prompts,omitempty"`
 				MiniMaxVideoStaging     bool `json:"minimax_video_staging"`
+				MiniMaxVideoFlash4      bool `json:"minimax_video_flash4"`
+				MiniMaxVideoCuDNN       bool `json:"minimax_video_cudnn"`
 				RAMBudget               bool `json:"ram_budget"`
 				MOSSEdit                bool `json:"moss_edit"`
 				WanExtendedUMT5         bool `json:"wan_extended_umt5"`
@@ -132,12 +134,23 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 			return status
 		}
 		var executableHash string
+		hasCuDNNGraph, incompleteCuDNN := false, false
 		for _, file := range manifest.Files {
 			if filepath.Base(file.Name) != file.Name {
 				status.Error = "invalid runtime library path"
 				return status
 			}
 			fileInfo, err := os.Stat(filepath.Join(filepath.Dir(e.config.RunnerPath), file.Name))
+			if manifest.Features.MiniMaxVideoCuDNN && strings.HasPrefix(file.Name, "cudnn") && strings.HasSuffix(file.Name, "64_9.dll") {
+				// Only the optional SDPA backend loads these libraries. A
+				// partial installation must not disable unrelated models.
+				if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() != file.Size {
+					incompleteCuDNN = true
+				} else if file.Name == "cudnn_graph64_9.dll" {
+					hasCuDNNGraph = true
+				}
+				continue
+			}
 			if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() != file.Size {
 				status.Error = "missing or changed isolated runtime file: " + file.Name
 				return status
@@ -175,6 +188,8 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		status.MiniMaxNormalProjection = manifest.Features.MiniMaxNormalProjection
 		status.MiniMaxWindowPrompts = manifest.Features.MiniMaxWindowPrompts
 		status.MiniMaxVideoStaging = manifest.Features.MiniMaxVideoStaging
+		status.MiniMaxVideoFlash4 = manifest.Features.MiniMaxVideoFlash4
+		status.MiniMaxVideoCuDNN = manifest.Features.MiniMaxVideoCuDNN && hasCuDNNGraph && !incompleteCuDNN
 		status.RAMBudgetSupported = manifest.Features.RAMBudget
 		status.MOSSEditSupported = manifest.Features.MOSSEdit
 		status.WanExtendedUMT5Supported = manifest.Features.WanExtendedUMT5
@@ -607,6 +622,11 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	if r.Video != nil && p.Tokenizer != "" && !runnerStatus.WanExtendedUMT5Supported {
 		return Result{}, errors.New("update the Wildllama media runtime to use an extended Wan UMT5 vocabulary")
+	}
+	if r.Video != nil && p.IsMiniMaxVideo() {
+		if err := r.Video.ValidateMiniMaxAttention(runnerStatus); err != nil {
+			return Result{}, err
+		}
 	}
 	if r.Video != nil && r.Video.History != nil && !runnerStatus.MiniMaxVideoHistory {
 		return Result{}, errors.New("atualize o motor MiniMax para continuar um vídeo")
@@ -1147,6 +1167,12 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	if r.Video != nil {
 		cmd.Env = append(cmd.Env, "WILDLLAMA_VIDEO_PROGRESS=1")
 		if p.IsMiniMaxVideo() {
+			if mode != imageRAMCPU {
+				switch choice := r.Video.MiniMaxAttentionPreference(); choice {
+				case MiniMaxAttentionFlash4, MiniMaxAttentionCuDNN:
+					cmd.Env = append(cmd.Env, "WILDLLAMA_H3_ATTENTION="+choice)
+				}
+			}
 			r.VideoProjection.pass(cmd)
 		}
 		if r.Video.LongEnabled() {
@@ -1519,7 +1545,7 @@ func isolatedEnvironment(config Config, jobDir string) []string {
 	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("WILDIMAGE_CUDA_WAIT")) == "" {
 		overrides["WILDIMAGE_CUDA_WAIT"] = "blocking"
 	}
-	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_H3_WINDOWS", "WILDLLAMA_H3_HISTORY_RGB", "WILDLLAMA_H3_HISTORY_PCM", "WILDLLAMA_H3_HISTORY_CACHE", "WILDLLAMA_H3_SKIP_RGB", "WILDLLAMA_H3_STORY", "WILDLLAMA_H3_WINDOW_PROMPTS", "WILDLLAMA_H3_STEP", "WILDLLAMA_H3_PREVIEW", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION"} {
+	for _, key := range []string{"WILDIMAGE_SERIES_ITEMS", "WILDIMAGE_SERIES_REOPEN", "WILDIMAGE_QWEN_SERIES_GROUP", "WILDIMAGE_QWEN_REFERENCE_GROUP", "WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES", "WILDLLAMA_VIDEO_PROGRESS", "WILDLLAMA_H3_WINDOWS", "WILDLLAMA_H3_HISTORY_RGB", "WILDLLAMA_H3_HISTORY_PCM", "WILDLLAMA_H3_HISTORY_CACHE", "WILDLLAMA_H3_SKIP_RGB", "WILDLLAMA_H3_STORY", "WILDLLAMA_H3_WINDOW_PROMPTS", "WILDLLAMA_H3_STEP", "WILDLLAMA_H3_PREVIEW", "WILDLLAMA_WAN_REFERENCE", "WILDLLAMA_WAN_STEP", "WILDLLAMA_WAN_WEIGHT_CACHE", "WILDLLAMA_WAN_ATTENTION", "WILDLLAMA_H3_ATTENTION"} {
 		overrides[key] = ""
 	}
 	// Filter the inherited environment once. Only keys need case folding;

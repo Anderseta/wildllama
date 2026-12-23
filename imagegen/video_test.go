@@ -473,7 +473,7 @@ func TestMiniMaxVideoVoiceReference(t *testing.T) {
 func TestMiniMaxVideoAttentionModes(t *testing.T) {
 	for _, id := range []string{MiniMaxVideoI2V, MiniMaxVideoT2V} {
 		p := Profile{ModelID: id}
-		for _, choice := range []string{"", "auto", MiniMaxAttentionFlash, MiniMaxAttentionSage} {
+		for _, choice := range []string{"", "auto", MiniMaxAttentionFlash, MiniMaxAttentionSage, MiniMaxAttentionFlash4, MiniMaxAttentionCuDNN} {
 			v := VideoOptions{Frames: 56, FPS: 24, AttentionBackend: choice, AllowCPUFallback: true}
 			require.NoError(t, v.ValidateFor(p))
 			if choice == "" || choice == "auto" {
@@ -489,7 +489,44 @@ func TestMiniMaxVideoAttentionModes(t *testing.T) {
 			require.Equal(t, choice == MiniMaxAttentionSage, v.CPUFallbackError() != nil)
 		}
 	}
-	for _, choice := range []string{MiniMaxAttentionFlash, MiniMaxAttentionSage} {
+	for _, choice := range []string{MiniMaxAttentionFlash, MiniMaxAttentionSage, MiniMaxAttentionFlash4, MiniMaxAttentionCuDNN} {
 		require.Error(t, (VideoOptions{Frames: 33, FPS: 16, AttentionBackend: choice}).ValidateFor(Profile{ModelID: WanRapidI2V}))
 	}
+}
+
+func TestMiniMaxVideoAttentionDispatch(t *testing.T) {
+	var w wanProgress
+	for _, tc := range []struct{ line, want string }{
+		{"wildvideo attention flash4 dense fp16 h3 rows=2560 keys=5091", "flash4"},
+		{"wildvideo attention flash4 dense fp16 h3 rows=13 keys=5091", "flash4"},
+		{"wildvideo attention fallback flash (unavailable H3 plan)", "mixed"},
+		{"wildvideo attention flash dense fp16 h3 rows=384 keys=5091", "mixed"},
+	} {
+		_, ok := w.observe("12% "+tc.line, 8)
+		require.False(t, ok)
+		require.Equal(t, tc.want, w.attentionUsed)
+	}
+	w.restart(2)
+	require.Empty(t, w.attentionUsed)
+	w.observe("wildvideo attention cudnn dense fp16 h3 rows=9216 keys=34733", 8)
+	require.Equal(t, MiniMaxAttentionCuDNN, w.attentionUsed)
+	w.restart(3)
+	w.observe("wildvideo attention sage h3", 8)
+	require.Equal(t, MiniMaxAttentionSage, w.attentionUsed)
+	w.restart(4)
+	w.observe("wildvideo attention flash dense fp16 h3 rows=2048 keys=2048", 8)
+	require.Equal(t, MiniMaxAttentionFlash, w.attentionUsed)
+}
+
+func TestMiniMaxVideoAttentionAvailability(t *testing.T) {
+	legacy := RunnerStatus{}
+	for _, choice := range []string{"", "auto", "flash", "sage"} {
+		require.NoError(t, (VideoOptions{AttentionBackend: choice}).ValidateMiniMaxAttention(legacy))
+	}
+	for _, choice := range []string{"flash4", "cudnn", "cute", "invalid"} {
+		require.Error(t, (VideoOptions{AttentionBackend: choice}).ValidateMiniMaxAttention(legacy))
+	}
+	fa := RunnerStatus{MiniMaxVideoFlash4: true}
+	require.Error(t, (VideoOptions{AttentionBackend: "cudnn"}).ValidateMiniMaxAttention(fa))
+	require.NoError(t, (VideoOptions{AttentionBackend: "flash4"}).ValidateMiniMaxAttention(fa))
 }

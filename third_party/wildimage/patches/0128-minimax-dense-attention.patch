@@ -1,0 +1,258 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7ca9ff7..bd82e27 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -365,6 +365,11 @@ if (SD_CUDA)
+     find_package(CUDAToolkit REQUIRED)
+     # Keep the driver stub on downstream link lines when no driver is installed.
+     target_link_libraries(${SD_LIB} PUBLIC CUDA::cuda_driver)
++    if (WILDIMAGE_H3_SDPA_DIR)
++        set_source_files_properties(src/core/wildimage_h3_attention.cpp PROPERTIES
++            INCLUDE_DIRECTORIES "${WILDIMAGE_H3_SDPA_DIR}"
++            COMPILE_DEFINITIONS "WILDIMAGE_H3_SDPA")
++    endif()
+     set_property(SOURCE src/core/ggml_extend_backend.cpp src/model_loader.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
+     if (NOT SD_USE_UPSTREAM_GGML)
+         include(cmake/cutlass.cmake)
+diff --git a/src/core/cuda/cute_attention.cu b/src/core/cuda/cute_attention.cu
+index 181c0f7..fd14cca 100644
+--- a/src/core/cuda/cute_attention.cu
++++ b/src/core/cuda/cute_attention.cu
+@@ -47,6 +47,7 @@
+ #include <type_traits>
+ #include <unordered_map>
+ #include "core/wildimage_h3_tma.cuh"
++#include "core/wildimage_h3_attention.h"
+ #include "core/cuda/i8_projection.h"
+ #include "core/wildimage_h3_qkv.h"
+ #include "core/wildimage_h3_key.h"
+@@ -619,6 +620,23 @@ static bool attention_supports(ggml_backend_dev_t device, const ggml_tensor* nod
+            q->ne[2] <= 65535 && q->ne[3] <= 65535 && ggml_nelements(q) <= INT_MAX && ggml_nelements(k) <= INT_MAX;
+ }
+ 
++static bool h3_diffusion(const ggml_tensor* attn) {
++    // H3 also uses attention for the prompt refiner. Only the audiovisual
++    // queries include rotary positions. Leave the refiner on its old path.
++    return std::strcmp(attn->name, "h3.video.flash") == 0 && ggml_ext_op_get(attn->src[0]) == sd_ggml_rope_op();
++}
++
++static wildimage_h3_attention::Backend h3_backend(ggml_backend_dev_t device, const ggml_tensor* attn) {
++    using namespace wildimage_h3_attention;
++    const auto* q = attn->src[0];
++    const auto* k = attn->src[1];
++    if (q->ne[0] != 128 || q->ne[2] != 56 || k->ne[2] != 56 || q->ne[3] != 1 ||
++        q->ne[1] > k->ne[1] || !h3_diffusion(attn) || requested() == Backend::classic) return Backend::classic;
++    const auto* gpu = cuda_device(device);
++    if (!gpu || gpu->properties.major != 12 || gpu->properties.minor != 0) return Backend::classic;
++    return requested();
++}
++
+ static bool attention_preferred(ggml_backend_dev_t device, const ggml_tensor* node, void*) {
+     const auto* q = node->src[0];
+     const auto* k = node->src[1];
+@@ -641,6 +659,8 @@ static bool attention_preferred(ggml_backend_dev_t device, const ggml_tensor* no
+         return q->ne[1] >= 512 && k->ne[1] >= 512;
+     if (q->ne[0] == 80 || q->ne[0] == 96 || q->ne[0] == 112)
+         return false;
++    if (q->ne[1] < 2048 && h3_backend(device, node) != wildimage_h3_attention::Backend::classic)
++        return true;
+     const int minimum = q->ne[0] == 128 ? 2048 : 4096;
+     return q->ne[1] >= minimum && k->ne[1] >= minimum;
+ }
+@@ -692,7 +712,8 @@ static int output_fusion(ggml_backend_dev_t device, const ggml_cgraph* graph, in
+                 // Keep every Q, K and V, but avoid materializing the full F32
+                 // tensor for a single contiguous view of complete output rows.
+                 const auto* q = attn->src[0];
+-                if (node->op != GGML_OP_VIEW || !h3_register_queries(device, attn) ||
++                if (node->op != GGML_OP_VIEW ||
++                    (!h3_register_queries(device, attn) && h3_backend(device, attn) == wildimage_h3_attention::Backend::classic) ||
+                     q->ne[3] != 1 || previous->view_offs || !ggml_is_matrix(previous) ||
+                     previous->ne[0] != q->ne[0] * q->ne[2] || previous->ne[1] != q->ne[1] ||
+                     !ggml_is_matrix(node) || node->ne[0] != previous->ne[0] ||
+@@ -801,6 +822,8 @@ struct AttentionPlan {
+     bool reuse_q;
+     bool compact_q;
+     int query_batch;
++    wildimage_h3_attention::Backend backend;
++    wildimage_h3_attention::Cache cache;
+ };
+ 
+ static bool attention_direct_input(const ggml_tensor* src) {
+@@ -825,6 +848,7 @@ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const*
+     plan->direct_output = dst->type == GGML_TYPE_F32 && !dst->data && !dst->buffer && !dst->view_src;
+     plan->register_q = h3_register_queries(ggml_backend_get_device(backend), attn);
+     const auto* q = attn->src[0];
++    const auto selected = h3_backend(ggml_backend_get_device(backend), attn);
+     int group;
+     static const bool reuse = [] {
+         const auto* opt = std::getenv("WILDIMAGE_H3_REUSE_Q");
+@@ -841,6 +865,22 @@ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const*
+         // Each query row reads every K/V row. Projection, attention and
+         // ConvRot can hand off that row before starting the next stripe.
+         plan->query_batch = wildimage_h3_qkv::query_batch(int(q->ne[1]), int(nodes[4]->src[1]->ne[2]));
++        if (selected != wildimage_h3_attention::Backend::classic && nodes[4]->src[1]->ne[2] == 48) {
++            const int batch = wildimage_h3_qkv::separate_batch(int(q->ne[1]), plan->query_batch);
++            if (batch) {
++                // External kernels cannot assume that Q may alias the result.
++                // Reuse the projection panels after Q completes, then release
++                // both views to the next stripe. Never shrink the K/V span.
++                plan->backend = selected;
++                plan->query_batch = batch;
++                plan->offsets[0] = 0;
++                plan->offsets[3] = size_t(batch) * 56 * 128 * sizeof(half);
++                plan->offsets[1] = plan->offsets[2] = SIZE_MAX;
++                *workspace_size = std::max(2 * plan->offsets[3],
++                    wildimage_h3_qkv::direct_scratch(batch, wildimage_h3_qkv::Kind::Query));
++                return GGML_STATUS_SUCCESS;
++            }
++        }
+         if (plan->query_batch) {
+             plan->offsets[0] = plan->offsets[3] = 0;
+             plan->offsets[1] = plan->offsets[2] = SIZE_MAX;
+@@ -849,6 +889,11 @@ static ggml_status attention_prepare(ggml_backend_t backend, ggml_tensor* const*
+         }
+     }
+ #endif
++    // Small clips can use the already disjoint Q and O buffers. Keep
++    // the original allocation and epilogue for a rejected plan.
++    if (selected != wildimage_h3_attention::Backend::classic && !plan->reuse_q && !plan->direct_output &&
++        sd_ggml_convrot_describe(dst, &group) && group == 256 && dst->src[0]->ne[0] == 56 * 128 &&
++        ggml_nrows(dst->src[0]) <= q->ne[1]) plan->backend = selected;
+     size_t size = 0;
+     for (int i = 0; i < 4; ++i) {
+         if (i == 3 && plan->reuse_q) {
+@@ -914,8 +959,38 @@ static cudaError_t launch_register_q(cudaStream_t stream, const sd_fattn_cute::P
+     return cudaGetLastError();
+ }
+ 
++static wildimage_h3_attention::Result h3_launch(AttentionPlan& plan, cudaStream_t stream,
++                                                const sd_fattn_cute::Params& p) {
++    using namespace wildimage_h3_attention;
++    if (plan.backend == Backend::classic) return Result::unavailable;
++    const auto result = launch(plan.cache, plan.backend, stream, p.q, p.k, p.v, p.o, p.nq, p.nk);
++    if (result == Result::complete) {
++        static const bool reported = [&] {
++            std::fprintf(stderr, "wildvideo attention %s dense fp16 h3 rows=%d keys=%d\n",
++                         plan.backend == Backend::fa4 ? "flash4" : "cudnn", p.nq, p.nk);
++            return true;
++        }();
++        (void)reported;
++    } else if (result == Result::unavailable) {
++        static const bool warned = [] {
++            std::fputs("wildvideo attention fallback flash (unavailable H3 plan)\n", stderr);
++            return true;
++        }();
++        (void)warned;
++    }
++    return result;
++}
++
++static void h3_classic_report(const sd_fattn_cute::Params& p) {
++    static const bool reported = [&] {
++        std::fprintf(stderr, "wildvideo attention flash dense fp16 h3 rows=%d keys=%d\n", p.nq, p.nk);
++        return true;
++    }();
++    (void)reported;
++}
++
+ static ggml_status attention_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*) {
+-    const auto& plan = *static_cast<AttentionPlan*>(state);
++    auto& plan = *static_cast<AttentionPlan*>(state);
+     const auto* attn = nodes[plan.index];
+     auto device      = ggml_backend_get_device(execution->backend);
+     auto reg         = ggml_backend_dev_backend_reg(device);
+@@ -989,10 +1064,22 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+         for (int row = 0; row < rows; row += plan.query_batch) {
+             p.nq = std::min(plan.query_batch, rows - row);
+             if (wildimage_h3_qkv::project(stream, nodes, wildimage_h3_qkv::Kind::Query, base, capacity, work[0],
+-                                          param_f32(attn, 0), first + row, p.nq) != cudaSuccess ||
+-                launch_register_q(stream, p, 1) != cudaSuccess) return GGML_STATUS_FAILED;
++                                          param_f32(attn, 0), first + row, p.nq) != cudaSuccess)
++                return GGML_STATUS_FAILED;
++            using namespace wildimage_h3_attention;
++            auto* result = work[3];
++            const auto status = h3_launch(plan, stream, p);
++            if (status == Result::failed) return GGML_STATUS_FAILED;
++            if (status != Result::complete) {
++                // The legacy kernel writes head-major data when Q == O.
++                auto classic = p;
++                classic.o = reinterpret_cast<cutlass::half_t*>(work[0]);
++                if (launch_register_q(stream, classic, 1) != cudaSuccess) return GGML_STATUS_FAILED;
++                h3_classic_report(classic);
++                result = work[0];
++            }
+             quantize_attention<true><<<p.nq, 256, width * sizeof(float), stream>>>(
+-                work[3], packed + size_t(width) * row, scales + row, width, p.nq, scale, bias);
++                result, packed + size_t(width) * row, scales + row, width, p.nq, scale, bias);
+             if (cudaGetLastError() != cudaSuccess) return GGML_STATUS_FAILED;
+         }
+         return GGML_STATUS_SUCCESS;
+@@ -1004,8 +1091,11 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+         p.output_bias   = bias;
+         p.scaled_output = dst->op == GGML_OP_SCALE;
+     }
+-    cudaError_t error = cudaErrorInvalidValue;
+-    switch (padded_dim(p.dim)) {
++    const auto status = h3_launch(plan, stream, p);
++    if (status == wildimage_h3_attention::Result::failed) return GGML_STATUS_FAILED;
++    const bool external = status == wildimage_h3_attention::Result::complete;
++    cudaError_t error = external ? cudaSuccess : cudaErrorInvalidValue;
++    if (!external) switch (padded_dim(p.dim)) {
+         case 64:
+             error = attention_launch<64>(context, p, q->ne[3]);
+             break;
+@@ -1034,6 +1124,7 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+     }
+     if (error != cudaSuccess)
+         return GGML_STATUS_FAILED;
++    if (!external && h3_diffusion(attn)) h3_classic_report(p);
+     if (std::strcmp(attn->name, "wan.self.full") == 0) {
+         static const bool reported = [] { std::fputs("wildvideo attention cute\n", stderr); return true; }();
+         (void)reported;
+@@ -1046,7 +1137,8 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+         auto* packed = static_cast<int8_t*>(dst->data);
+         if (rows != padded_rows && cudaMemsetAsync(packed + width * rows, 0, width * (padded_rows - rows), stream) != cudaSuccess)
+             return GGML_STATUS_FAILED;
+-        auto kernel = plan.reuse_q ? quantize_attention<true> : quantize_attention<false>;
++        const bool head_major = plan.reuse_q || external;
++        auto kernel = head_major ? quantize_attention<true> : quantize_attention<false>;
+         // Standard H3 rows fit the regular limit. Only request opt-in memory
+         // for a wider projection, leaving the static reduction scratch intact.
+         const size_t bytes = width * sizeof(float);
+@@ -1055,7 +1147,7 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
+             return GGML_STATUS_FAILED;
+         // A suffix still has the original head stride in the aliased Q workspace.
+         const int64_t input_rows = ggml_nelements(attn) / width;
+-        const int64_t first = (input_rows - rows) * (plan.reuse_q ? 128 : width);
++        const int64_t first = (input_rows - rows) * (head_major ? 128 : width);
+         kernel<<<rows, 256, width * sizeof(float), stream>>>(work[3] + first, packed,
+             reinterpret_cast<float*>(packed + width * padded_rows), width, input_rows, scale, bias);
+     } else {
+diff --git a/src/core/cuda/sage_attention.cu b/src/core/cuda/sage_attention.cu
+index d36de0d..c4914a6 100644
+--- a/src/core/cuda/sage_attention.cu
++++ b/src/core/cuda/sage_attention.cu
+@@ -522,6 +522,10 @@ namespace sd_cuda {
+         else
+             sage_attn<128>(stream, nodes[0], data, mode, params.scale);
+         if (cudaGetLastError() != cudaSuccess) return GGML_STATUS_FAILED;
++        if (std::strcmp(nodes[0]->name, "h3.video.sage") == 0) {
++            static const bool reported = [] { std::fputs("wildvideo attention sage h3\n", stderr); return true; }();
++            (void)reported;
++        }
+         if (mode == GGML_SAGE_ATTN_2 && std::strcmp(nodes[0]->name, "wan.sage_fp8") == 0) {
+             static const bool reported = [] { std::fputs("wildvideo attention sage_fp8\n", stderr); return true; }();
+             (void)reported;
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index 7a4e9fe..0189682 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -784,6 +784,8 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+         }
+         if (!packed_v) v_in = ggml_cast(ctx, v_in, GGML_TYPE_F16);
+         auto out = ggml_ext_sage_attn(runner_ctx, q_in, k_in, v_in, scale / kv_scale, GGML_SAGE_ATTN_AUTO);
++        if (out && h3_video_values && d_head == 128 && kv_scale == 1.f / 128.f && ggml_ext_op_get(q) == sd_ggml_rope_op())
++            ggml_set_name(out, "h3.video.sage");
+         if (ggml_backend_supports_op(backend, out)) {
+             kqv = kv_scale != 1.0f ? ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale) : out;
+             if (padded_head != d_head) {

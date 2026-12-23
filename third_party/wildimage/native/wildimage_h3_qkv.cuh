@@ -63,17 +63,43 @@ namespace wildimage_h3_qkv {
         return 28 * panel_bytes + (kind == Kind::Query ? size_t(rows) * heads * width * sizeof(half) : 0);
     }
 
-    int query_batch(int rows, int rotary) {
+    static bool stripes_enabled() {
         static const bool enabled = [] {
             const auto* flag = std::getenv("WILDIMAGE_H3_QUERY_STRIPES");
             return !flag || std::strcmp(flag, "0");
         }();
-        if (!enabled || !direct() || rotary != 48 || rows < 20480) return 0;
+        return enabled && direct();
+    }
+
+    int query_batch(int rows, int rotary) {
+        if (!stripes_enabled() || rotary != 48 || rows < 20480) return 0;
         // An integral number of both 64-row attention and 128-row GEMM
         // tiles, for balanced waves and no extra partial attention tiles.
         constexpr int block = 1152, limit = 16 * block;
         const int parts = 1 + (rows - 1) / limit;
         return (1 + (rows - 1) / (parts * block)) * block;
+    }
+
+    int separate_batch(int rows, int original_batch) {
+        if (!stripes_enabled() || rows < 2048) return 0;
+        // Reuse the same or less scratch as the regular in-place path.
+        // A full 128-channel FP16 row spans 56 heads. The expanded W4
+        // panels are dead before attention writes its separate output.
+        const size_t budget = original_batch ? direct_scratch(original_batch, Kind::Query) :
+            std::max(size_t(rows) * heads * width * sizeof(half), scratch(rows, Kind::Query));
+        // For short clips the fixed projection panel can be larger than O.
+        // Bound both lifetimes before balancing and rounding the stripes.
+        constexpr size_t row_bytes = heads * width * sizeof(half);
+        const size_t panel = direct_scratch(0, Kind::Query);
+        if (budget <= panel) return 0;
+        const size_t available = std::min(budget / 2, budget - panel);
+        const int max_rows = std::min(9216, int(available / row_bytes));
+        constexpr int block = 128;
+        const int limit = max_rows / block * block;
+        if (limit < block) return 0;
+        const int parts = 1 + (rows - 1) / limit;
+        const int count = std::min(rows, (1 + (rows - 1) / (parts * block)) * block);
+        return direct_scratch(count, Kind::Query) <= budget ? count : 0;
     }
 
     bool match(ggml_backend_dev_t device, const ggml_tensor* projection, const ggml_tensor* view) {

@@ -182,6 +182,8 @@ type RunnerStatus struct {
 	MiniMaxNormalProjection      bool   `json:"minimax_normal_projection,omitempty"`
 	MiniMaxWindowPrompts         bool   `json:"minimax_window_prompts,omitempty"`
 	MiniMaxVideoStaging          bool   `json:"minimax_video_staging,omitempty"`
+	MiniMaxVideoFlash4           bool   `json:"minimax_video_flash4,omitempty"`
+	MiniMaxVideoCuDNN            bool   `json:"minimax_video_cudnn,omitempty"`
 	RAMBudgetSupported           bool   `json:"ram_budget_supported"`
 	WanExtendedUMT5Supported     bool   `json:"wan_extended_umt5_supported,omitempty"`
 	WanVideoStagingSupported     bool   `json:"wan_video_staging_supported,omitempty"`

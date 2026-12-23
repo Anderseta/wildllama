@@ -27,6 +27,7 @@ func TestImageRunnerEnvironmentIsolation(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("Hf_HuB_CaChE", "replaced")
 	t.Setenv("WildLLAMA_WAN_Attention", "cleared")
+	t.Setenv("WildLLAMA_h3_Attention", "cleared")
 	t.Setenv("WILDIMAGE_SERIES_ITEMS", "1")
 	t.Setenv("WILDLLAMA_WAN_ATTENTION_EXTRA", "Retain=Mixed/Case")
 	env := isolatedEnvironment(Config{RunnerPath: filepath.Join(dir, "sd-cli"), WorkDir: dir}, dir)
@@ -39,7 +40,7 @@ func TestImageRunnerEnvironmentIsolation(t *testing.T) {
 			if key != "HF_HUB_CACHE" || value != filepath.Join(dir, "hf/hub") {
 				t.Fatalf("wrong isolated cache %q", entry)
 			}
-		case strings.EqualFold(key, "WILDLLAMA_WAN_ATTENTION"), strings.EqualFold(key, "WILDIMAGE_SERIES_ITEMS"):
+		case strings.EqualFold(key, "WILDLLAMA_H3_ATTENTION"), strings.EqualFold(key, "WILDLLAMA_WAN_ATTENTION"), strings.EqualFold(key, "WILDIMAGE_SERIES_ITEMS"):
 			t.Fatalf("inherited job override %s", key)
 		}
 	}

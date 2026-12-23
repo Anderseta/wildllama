@@ -362,6 +362,10 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		if recipe == "" {
 			p.AttentionBackend = p.AttentionPreference()
 		} else {
+			if err := p.ValidateMiniMaxAttention(v.runtime()); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
 			p.AttentionBackend = p.MiniMaxAttentionPreference()
 		}
 		update = &p
@@ -385,7 +389,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		response["window_count_supported"] = runtime.MiniMaxVideoWindows
 		response["long_video_autosave"] = runtime.MiniMaxVideoWindows
 		response["window_prompts_supported"] = runtime.MiniMaxWindowPrompts
-		response["attention_backends"] = []string{imagegen.MiniMaxAttentionFlash, imagegen.MiniMaxAttentionSage}
+		response["attention_backends"] = runtime.MiniMaxAttentionBackends()
 		response["components"] = files
 		configured := map[string]string{"diffusion": profile.Diffusion, "text_encoder": profile.Encoder, "vae": profile.VAE, "audio_vae": profile.AudioVAE}
 		if configured["text_encoder"] == "" {

@@ -581,3 +581,48 @@ checks with `WILDIMAGE_H3_W4_TMA=0`. Verify complete outputs against the
 previous build with `tests/minimax_video_parity.py`, including encoded
 packet timing, decoded frames and audio. Use the same model, seed, inputs,
 steps and window plan. Report overall time separately from kernel timings.
+
+### MiniMax H3 video in revision 87
+
+The MiniMax video profile accepts `flash` (the default), `sage`, `flash4`
+and `cudnn`. Older profiles with an empty value or `auto` retain the original
+Flash path. Read `attention_backends` on the video config response before
+offering an optional choice. The record's `attention_used` describes the
+observed diffusion kernels. It can be `mixed` if only some layers used the
+requested kernel. Older records may contain only a preference.
+
+The optional paths target the Windows CUDA 13 build for SM120 and the
+MiniMax H3 W4A8 audiovisual diffusion layout with 56 heads of width 128.
+They use half inputs and outputs with FP32 accumulation. All keys and
+values stay visible to every query. The direct projection splits queries
+into stripes so that separate input and output views fit the existing
+scratch budget. The prompt refiner, VAE, window history and Wan keep their
+own dispatch. The runner falls back to its regular Flash kernels when
+the layout or plan is unsupported. It propagates execution errors.
+
+* `flash4` embeds two forward kernels from FlashAttention-4's SM120
+  implementation. The offline compiler checks the PTX architecture,
+  parameter layout, block size and accumulator instructions. Long key
+  sequences use a larger tile when enough query rows remain.
+* `cudnn` loads cuDNN's graph API from the runner directory on demand.
+  The runner retains up to six SDPA plans per live session. It accepts
+  only plans with zero additional execution workspace. Library code and
+  the CUDA context can still affect measured memory.
+
+To include both paths, create an isolated CPython 3.12 environment on a
+data drive and install `scripts/minimax-fa4-requirements.txt`. Pass its
+absolute interpreter path to `scripts/build-wildimage.ps1` using
+`-MiniMaxAttentionPython` together with the usual build arguments. Use
+a clean destination when switching packages. The script adds the kernels,
+private cuDNN DLLs and notices to the runtime. Python and Torch are only
+needed at build time. Omit the option to build the standard package.
+
+Compile `tests/minimax_sdpa_test.cpp` and `native/wildimage_h3_attention.cpp`
+as C++17 with `WILDIMAGE_H3_SDPA`, the native, CUDA and generated
+`h3-sdpa` include directories and the CUDA driver import library.
+Run with `--large` beside the staged DLLs, then with `--missing-cudnn` in
+an empty test directory. The checks compare sampled rows of every head
+against a double-precision softmax and check the full output for nonfinite
+values and out-of-bounds writes. Repeat the revision 86 video parity test
+for `flash`. For new kernels compare complete videos, including motion and
+audio. Different floating-point reduction orders can change a seeded clip.

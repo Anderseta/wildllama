@@ -224,3 +224,36 @@ func TestImageRunnerStatusChecksPinnedDigestAfterChange(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestMiniMaxOptionalCuDNNRuntime(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "runner.exe")
+	data := []byte("test runner")
+	putModel(t, path, data)
+	manifest, err := json.Marshal(map[string]any{
+		"features": map[string]bool{"minimax_video_flash4": true, "minimax_video_cudnn": true, "ram_budget": true},
+		"files": []map[string]any{
+			{"name": "runner.exe", "size": len(data), "sha256": digest(data)},
+			{"name": "cudnn_graph64_9.dll", "size": len(data)},
+			{"name": "cudnn_ops64_9.dll", "size": len(data)},
+			{"name": "ggml.dll", "size": len(data)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putModel(t, filepath.Join(dir, "wildimage-runtime.json"), manifest)
+	engine := &Engine{config: Config{RunnerPath: path}}
+	if got := engine.Status(); got.Ready || !strings.Contains(got.Error, "ggml.dll") {
+		t.Fatal(got)
+	}
+	putModel(t, filepath.Join(dir, "ggml.dll"), data)
+	putModel(t, filepath.Join(dir, "cudnn_graph64_9.dll"), data)
+	if got := engine.Status(); !got.Ready || !got.MiniMaxVideoFlash4 || got.MiniMaxVideoCuDNN {
+		t.Fatal(got)
+	}
+	putModel(t, filepath.Join(dir, "cudnn_ops64_9.dll"), data)
+	if got := engine.Status(); !got.Ready || !got.MiniMaxVideoCuDNN {
+		t.Fatal(got)
+	}
+}

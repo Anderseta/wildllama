@@ -847,3 +847,40 @@ func TestMiniMaxLongVideoRequestAndProfile(t *testing.T) {
 	require.Equal(t, 430, stored.OutputFrames())
 	require.Equal(t, 3, stored.Windows())
 }
+
+func TestMiniMaxDenseAttentionConfig(t *testing.T) {
+	_, _, router, _, runner := newImageTestService(t)
+	const recipe = imagegen.MiniMaxVideoPackageID
+	url := "/api/videos/config?mode=t2v&recipe=" + recipe
+	var response struct {
+		Profile videoProfile
+		Options []string `json:"attention_backends"`
+	}
+	get := func(mode string) {
+		t.Helper()
+		r := imageTestHTTP(router, "GET", "/api/videos/config?mode="+mode+"&recipe="+recipe, nil, "")
+		require.Equal(t, 200, r.Code)
+		require.NoError(t, json.Unmarshal(r.Body.Bytes(), &response))
+	}
+	get("t2v")
+	save := func(choice string, want int) {
+		t.Helper()
+		p := response.Profile
+		p.AttentionBackend = choice
+		b, err := json.Marshal(p)
+		require.NoError(t, err)
+		r := imageTestHTTP(router, "PUT", url, b, "application/json")
+		require.Equal(t, want, r.Code, r.Body.String())
+	}
+	require.Equal(t, []string{"flash", "sage"}, response.Options)
+	save("cudnn", 400)
+	get("i2v")
+	require.Equal(t, "flash", response.Profile.AttentionBackend)
+	runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxVideoFlash4: true, MiniMaxVideoCuDNN: true}
+	for _, choice := range []string{"flash4", "cudnn", "flash", "sage"} {
+		save(choice, 200)
+		get("i2v")
+		require.Contains(t, response.Options, choice)
+		require.Equal(t, choice, response.Profile.AttentionBackend)
+	}
+}

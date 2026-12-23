@@ -11,6 +11,7 @@ namespace wildimage_h3_qkv {
     bool match(ggml_backend_dev_t device, const ggml_tensor* projection, const ggml_tensor* view);
     size_t scratch(int tokens, Kind kind);
     // Each query stripe still attends to the complete K and V sequences.
+    int separate_batch(int rows, int original_batch);
     int query_batch(int rows, int rotary);
     size_t direct_scratch(int rows, Kind kind);
     cudaError_t project(cudaStream_t stream, ggml_tensor* const* nodes, Kind kind, void* workspace, size_t capacity,

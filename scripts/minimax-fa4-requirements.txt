@@ -1,0 +1,9 @@
+# Build-only, Windows x64, CPython 3.12. Keep in sync with the ABI checks.
+flash-attn-4==4.0.0b44
+nvidia-cutlass-dsl[cu13]==4.9.0
+cuda-python==13.5.1
+nvidia-cudnn-cu13==9.29.0.40
+quack-kernels==0.6.5
+torch==2.16.0
+torch-c-dlpack-ext==0.1.5
+apache-tvm-ffi==0.1.16

@@ -60,6 +60,26 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	if event > 0 {
 		line = line[event:]
 	}
+	if strings.HasPrefix(line, "wildvideo attention ") {
+		var backend string
+		switch {
+		case line == "wildvideo attention sage h3":
+			backend = MiniMaxAttentionSage
+		case strings.HasPrefix(line, "wildvideo attention flash4 dense fp16 h3 "):
+			backend = MiniMaxAttentionFlash4
+		case strings.HasPrefix(line, "wildvideo attention cudnn dense fp16 h3 "):
+			backend = MiniMaxAttentionCuDNN
+		case strings.HasPrefix(line, "wildvideo attention flash dense fp16 h3 "), strings.HasPrefix(line, "wildvideo attention fallback flash "):
+			backend = MiniMaxAttentionFlash
+		}
+		if backend != "" {
+			if w.attentionUsed != "" && w.attentionUsed != backend {
+				backend = "mixed"
+			}
+			w.attentionUsed = backend
+			return Progress{}, false
+		}
+	}
 	switch line {
 	case "wildvideo attention sage_fp8":
 		w.attentionUsed = WanAttentionSageFP8
