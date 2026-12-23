@@ -14,6 +14,57 @@ index 7ca9ff7..bd82e27 100644
      set_property(SOURCE src/core/ggml_extend_backend.cpp src/model_loader.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
      if (NOT SD_USE_UPSTREAM_GGML)
          include(cmake/cutlass.cmake)
+diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
+index b26f23c..c36fc8d 100644
+--- a/src/core/backend_fit.cpp
++++ b/src/core/backend_fit.cpp
+@@ -446,6 +446,18 @@ namespace sd::backend_fit {
+         sd_backend_resolve_name("");
+         const auto components = estimate_components(loader, override_wtype);
+         auto devices          = enumerate_gpu_devices(budgets, !runtime_spec.empty());
++        const auto version    = loader.get_sd_version();
++        const bool staged_h3  = version == VERSION_MINIMAX_H3 && wildimage_ram::budget().stage_components;
++        if (staged_h3) {
++            // The runtime checks headroom again at each allocation. Account for
++            // it here as well so a segment can fit before the first allocation.
++            const auto reserve = wildimage_ram::budget().gpu_reserve_bytes.load();
++            for (auto& device : devices) {
++                if (device.type == GGML_BACKEND_DEVICE_TYPE_GPU) {
++                    device.budget_bytes = wildimage_ram::cap_gpu_plan(device.budget_bytes, device.free_bytes, reserve);
++                }
++            }
++        }
+         std::vector<Runtime> runtimes;
+         if (!runtime_spec.empty() && !resolve_runtimes(components, devices, runtime_spec, runtimes, error)) {
+             LOG_ERROR("%s", error.c_str());
+@@ -453,7 +465,6 @@ namespace sd::backend_fit {
+         }
+         const int64_t free_ram   = available_ram_bytes();
+         int64_t ram_budget = std::max<int64_t>(free_ram - std::max<int64_t>(2048 * MiB, free_ram / 10), 0);
+-        const auto version = loader.get_sd_version();
+         if (wildimage_ram::budget().stage_components && (version == VERSION_WAN2 || version == VERSION_WAN2_2_I2V)) {
+             ram_budget = std::min<int64_t>(ram_budget, wildimage_ram::budget().remaining());
+ #ifdef _WIN32
+@@ -483,7 +494,18 @@ namespace sd::backend_fit {
+             }
+ #endif
+         }
+-        if (version == VERSION_MINIMAX_H3 && wildimage_ram::budget().stage_components) {
++        if (staged_h3) {
++            // Zero denotes an unlimited graph downstream. An explicitly
++            // selected device with no usable budget must never reach it.
++            for (const auto& runtime : runtimes) {
++                for (const auto di : runtime.devices) {
++                    if (devices[di].type == GGML_BACKEND_DEVICE_TYPE_GPU && devices[di].budget_bytes <= 0) {
++                        wildimage_ram::gpu_failure();
++                        LOG_ERROR("MiniMax H3: insufficient VRAM on %s after reserve", devices[di].name.c_str());
++                        return false;
++                    }
++                }
++            }
+             ram_budget = std::min<int64_t>(ram_budget, wildimage_ram::budget().remaining());
+ #ifdef _WIN32
+             // CUDA residency is also charged against Windows commit. Budget the
 diff --git a/src/core/cuda/cute_attention.cu b/src/core/cuda/cute_attention.cu
 index 181c0f7..fd14cca 100644
 --- a/src/core/cuda/cute_attention.cu

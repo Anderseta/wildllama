@@ -5,6 +5,14 @@
 
 int main() {
     using namespace wildimage_ram;
+    assert(cap_gpu_plan(14*GiB, 15*GiB, 3*GiB) == 12*GiB);
+    assert(cap_gpu_plan(11*GiB, 15*GiB, 3*GiB) == 11*GiB);
+    assert(cap_gpu_plan(14*GiB, 15*GiB, 0) == 14*GiB);
+    assert(cap_gpu_plan(14*GiB, 15*GiB, GiB/16) == 14*GiB);
+    assert(cap_gpu_plan(14*GiB, 15*GiB, 15*GiB) == 0);
+    assert(cap_gpu_plan(14*GiB, 15*GiB, UINT64_MAX) == 0);
+    assert(cap_gpu_plan(0, 15*GiB, 1) == 0);
+    assert(cap_gpu_plan(14*GiB, -1, 1) == 0);
     uint64_t bytes=999;
     assert(parse_gib("0.25",bytes) && bytes==GiB/4);
     assert(parse_gib("0",bytes) && bytes==0);

@@ -600,6 +600,12 @@ scratch budget. The prompt refiner, VAE, window history and Wan keep their
 own dispatch. The runner falls back to its regular Flash kernels when
 the layout or plan is unsupported. It propagates execution errors.
 
+For staged H3 video, auto-fit also applies the configured VRAM reserve
+before placing weights and splitting the graph. The tighter of the original
+budget and free memory minus that reserve wins. This is a planning limit.
+Driver allocations, library caches and other applications can change
+observed free VRAM during execution.
+
 * `flash4` embeds two forward kernels from FlashAttention-4's SM120
   implementation. The offline compiler checks the PTX architecture,
   parameter layout, block size and accumulator instructions. Long key

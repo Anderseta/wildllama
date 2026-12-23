@@ -99,6 +99,6 @@ if __name__ == "__main__":
     # Narrow tiles for short sequences, larger tiles for full-size clips.
     # Both have a single K/V stage and accumulate both products in FP32.
     emit(parser.parse_args().output.resolve(), [
-        (64, 64, True, 128, 1),
+        (64, 80, True, 128, 1),
         (128, 96, True, 256, 1),
     ])

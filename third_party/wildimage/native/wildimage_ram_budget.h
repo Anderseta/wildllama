@@ -44,6 +44,12 @@
 namespace wildimage_ram {
 constexpr uint64_t GiB = uint64_t(1) << 30;
 struct Memory { uint64_t total = 0, available = 0; };
+// Both limits are measured from the same snapshot. Do not subtract a
+// headroom allowance twice when the caller already supplied --max-vram.
+inline int64_t cap_gpu_plan(int64_t planned, int64_t available, uint64_t headroom) {
+    if (planned <= 0 || available <= 0 || headroom >= uint64_t(available)) return 0;
+    return std::min(planned, available - int64_t(headroom));
+}
 inline uint64_t saturating_add(uint64_t a,uint64_t b) {return b>UINT64_MAX-a ? UINT64_MAX : a+b;}
 inline unsigned& optional_depth() {static thread_local unsigned value=0; return value;}
 inline bool optional_work() {return optional_depth()!=0;}

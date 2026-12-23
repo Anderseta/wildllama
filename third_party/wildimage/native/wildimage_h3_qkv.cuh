@@ -93,7 +93,10 @@ namespace wildimage_h3_qkv {
         const size_t panel = direct_scratch(0, Kind::Query);
         if (budget <= panel) return 0;
         const size_t available = std::min(budget / 2, budget - panel);
-        const int max_rows = std::min(9216, int(available / row_bytes));
+        // Bound the combined FP16 Q and O to 94.5 MiB. For 56 heads,
+        // 27 tiles of 128 rows give 42 full waves on a 36-SM GPU.
+        // Each stripe still attends to the entire K/V sequence.
+        const int max_rows = std::min(3456, int(available / row_bytes));
         constexpr int block = 128;
         const int limit = max_rows / block * block;
         if (limit < block) return 0;
