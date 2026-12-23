@@ -134,6 +134,15 @@ int main(int argc, char** argv) {
             compare(cache, stream, backend, 128, 128);
             compare(cache, stream, backend, 137, 391);
             compare(cache, stream, backend, 1, 2049);
+            if (backend == h3::Backend::fa4) {
+                // Cross the tensor-map threshold in both directions on one
+                // session. Check both parity bits, full tiles, and both tails.
+                compare(cache, stream, backend, 63, 2047);
+                compare(cache, stream, backend, 64, 2048);
+                compare(cache, stream, backend, 65, 2049, 9.f);
+                compare(cache, stream, backend, 130, 2111);
+                compare(cache, stream, backend, 127, 2112);
+            }
             compare(cache, stream, backend, 137, 391);
             // Nonuniform, sharply peaked logits, with a one-element tail.
             compare(cache, stream, backend, 65, 257, 9.f);
@@ -141,7 +150,8 @@ int main(int argc, char** argv) {
             for (int n : {95, 96, 97}) compare(cache, stream, backend, 19, n);
             compare(cache, stream, backend, 128, 128);
             if (argc == 2 && !std::strcmp(argv[1], "--large")) {
-                // Force the second FA4 tile and a non-aligned tail on both axes.
+                // Exercise a long sequence and both tails. Run again with
+                // WILDIMAGE_H3_FLASH_TMA=0 to cover the original large tile.
                 compare(cache, stream, backend, 1025, 16385);
             }
             // A staged graph can disappear after each block. The session must

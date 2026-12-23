@@ -9,7 +9,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <cuda.h>
+#include "wildimage_h3_tensor_map.h"
 #include <cudnn.h>
 #include <array>
 #include <cstddef>
@@ -28,10 +28,10 @@ constexpr int heads = 56, dim = 128;
 struct FaKernel {
     const unsigned char* image;
     const char* symbol;
-    unsigned int rows, threads, shared;
+    unsigned int rows, threads, shared, tma_columns;
 };
 #include "wildimage_fa4.inc"
-static_assert(std::size(variants) == 2);
+static_assert(std::size(variants) == 3 && variants[2].tma_columns == 64);
 
 struct Tensor {
     const void* pointer;
@@ -60,7 +60,16 @@ struct Flash {
         // FA4's host wrapper normally folds the softmax scale into log2(e).
         // H3 already scales Q by 128/sqrt(d) and K/V by 1/128.
         float scale = 1.4426950408889634f;
-        void* args[] = {t, t + 1, t + 2, t + 3, &scale};
+        // K carries the dynamic length for the FA4 mask. Pass the two
+        // tensor maps by value so no descriptor outlives its allocation.
+        CUtensorMap km, vm;
+        if (kernel.tma_columns &&
+            (!wildimage_h3_tma::tensor_map(km, cuTensorMapEncodeTiled, t[1].pointer, t[1].length, heads, dim) ||
+             !wildimage_h3_tma::tensor_map(vm, cuTensorMapEncodeTiled, t[2].pointer, t[2].length, heads, dim)))
+            return Result::unavailable;
+        void* plain[] = {t, t + 1, t + 2, t + 3, &scale};
+        void* bulk[] = {t, t + 1, t + 3, &scale, &km, &vm};
+        void** args = kernel.tma_columns ? bulk : plain;
         const unsigned int blocks = (t[0].length + kernel.rows - 1) / kernel.rows;
         return cuLaunchKernel(function, blocks, heads, 1, kernel.threads, 1, 1, kernel.shared, stream, args, nullptr)
                        == CUDA_SUCCESS ? Result::complete : Result::failed;
@@ -222,8 +231,12 @@ struct Session {
     Result run(CUstream stream, Backend backend, Tensor* t) {
         std::lock_guard<std::mutex> guard(mutex);
         if (backend == Backend::fa4) {
-            // Larger K/V spans amortize the 128x96 kernel's increased
-            // shared memory. Tail queries keep the smaller launch.
+            // Keep both original variants available if the driver cannot
+            // prepare a tensor map. Never retry a failed device launch.
+            if (t[1].length >= 2048 && flash[2].init(variants[2])) {
+                const auto result = flash[2].run(stream, t, variants[2]);
+                if (result != Result::unavailable) return result;
+            }
             int i = t[1].length >= 16384 && t[0].length >= 1024 ? 1 : 0;
             if (!flash[i].init(variants[i])) {
                 if (!i || !flash[0].init(variants[0])) return Result::unavailable;

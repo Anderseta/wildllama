@@ -1,4 +1,5 @@
 #pragma once
+#include "core/wildimage_h3_tma.cuh"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cfloat>
@@ -34,28 +35,58 @@ constexpr int heads = 32;
 constexpr int blocks = (rows + 63) / 64;
 constexpr int stream_blocks = 72;
 static_assert(rows % 64 == 5 && blocks * heads > stream_blocks);
-template <class Output>
-__global__ __launch_bounds__(Warps * 32, 4) void flash(const half* __restrict__ q, const half* __restrict__ k,
-                                                       const half* __restrict__ v, Output* __restrict__ out) {
+namespace tma = wildimage_h3_tma;
+template <bool Bulk, class Output>
+__device__ __forceinline__ void forward(const half* __restrict__ q, const half* __restrict__ k,
+                                        const half* __restrict__ v, Output* __restrict__ out,
+                                        const tma::Map* km, const tma::Map* vm) {
 #if __CUDA_ARCH__ >= 800
     constexpr int n = rows;
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, head = blockIdx.y;
     const int qrow = blockIdx.x * (16 * Warps) + warp * 16 + lane / 4;
-    __shared__ Shared sm;
+    // The last CTA has just five queries. TMA only needs warp zero to
+    // issue copies. Retire whole idle warps before initializing barriers.
+    if constexpr (Bulk) {
+        if (blockIdx.x == blocks - 1 && warp != 0) return;
+    }
+    constexpr int alignment = Bulk ? 1024 : 16;
+    __shared__ __align__(alignment) Shared sm;
+    [[maybe_unused]] unsigned bar = 0;
+    if constexpr (Bulk) {
+        __shared__ uint64_t barriers[2];
+        bar = unsigned(__cvta_generic_to_shared(barriers));
+        if (tid == 0) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n"
+                         "mbarrier.init.shared::cta.b64 [%1], 1;\n"
+                         "fence.proxy.async.shared::cta;" :: "r"(bar), "r"(bar + 8) : "memory");
+        }
+        __syncthreads();
+    }
     // Each CTA overlaps the next 8 KiB K/V transfer with computation
     // on the other buffer. Swizzle 16-byte chunks for the matrix loads.
     auto issue = [&](bool is_v, int off) {
+        if constexpr (Bulk) {
+            if (tid == 0) {
+                const unsigned dst = unsigned(__cvta_generic_to_shared(is_v ? sm.value : sm.key));
+                const unsigned mb = bar + (is_v ? 8 : 0);
+                asm volatile(
+                    "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {0, %2, %3}], [%4];\n"
+                    "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%4], 8192;"
+                    :: "r"(dst), "l"(is_v ? vm : km), "r"(off), "r"(head), "r"(mb) : "memory");
+            }
+        } else {
 #pragma unroll
-        for (int item = tid; item < 512; item += 32 * Warps) {
-            const int r = item / 8, c = item % 8;
-            auto dst = unsigned(__cvta_generic_to_shared(&(is_v ? sm.value : sm.key)[r][c ^ (r % 8)]));
-            const int i = off + r;
-            bool ok = i < n;
-            const half* src = (is_v ? v : k) + int64_t(head * n + (ok ? i : 0)) * 64 + c * 8;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(ok ? 16 : 0)
-                         : "memory");
+            for (int item = tid; item < 512; item += 32 * Warps) {
+                const int r = item / 8, c = item % 8;
+                auto dst = unsigned(__cvta_generic_to_shared(&(is_v ? sm.value : sm.key)[r][c ^ (r % 8)]));
+                const int i = off + r;
+                bool ok = i < n;
+                const half* src = (is_v ? v : k) + int64_t(head * n + (ok ? i : 0)) * 64 + c * 8;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(ok ? 16 : 0)
+                             : "memory");
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
     };
     issue(false, 0);
     U a[4][4];
@@ -76,9 +107,10 @@ __global__ __launch_bounds__(Warps * 32, 4) void flash(const half* __restrict__ 
         // Five valid keys in the last tile. One 8-column dot product
         // and one zero-padded 16-column update suffice for those rows.
         constexpr bool trim = decltype(Tail)::value;
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (!Bulk) asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
         issue(true, off);
+        if constexpr (Bulk) tma::Tiles::wait(bar, (off / 64) & 1);
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
 #pragma unroll
@@ -101,25 +133,30 @@ __global__ __launch_bounds__(Warps * 32, 4) void flash(const half* __restrict__ 
                 }
             }
         }
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (!Bulk) asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
         if constexpr (!decltype(Tail)::value) issue(false, off + 64);
+        if constexpr (Bulk) tma::Tiles::wait(bar + 8, (off / 64) & 1);
         U p[8][2] = {};
 #pragma unroll
         for (int row = 0; row < 2; row++) {
             // Match the offset and rescaling cutoff in ggml fattn-common.cuh.
-            float m = peak[row];
+            // A fixed offset preserves ordering. For TMA, apply it once
+            // to the reduced tile maximum before comparing with the peak.
+            float m = Bulk ? -CUDART_INF_F : peak[row];
 #pragma unroll
             for (int j = 0; j < (trim ? 1 : 8); j++) {
 #pragma unroll
                 for (int h = 0; h < 2; h++) {
                     if constexpr (decltype(Tail)::value)
                         if (off + j * 8 + (lane % 4) * 2 + h >= n) sc[j][2 * row + h] = -CUDART_INF_F;
-                    m = fmaxf(m, sc[j][2 * row + h] + 3.0f * 0.6931f);
+                    const float score = sc[j][2 * row + h];
+                    m = fmaxf(m, Bulk ? score : score + 3.0f * 0.6931f);
                 }
             }
             m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
             m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
+            if constexpr (Bulk) m = fmaxf(peak[row], m + 3.0f * 0.6931f);
             float diff = peak[row] - m;
             const float rescale = diff >= -20.f ? expf(diff) : 0.f;
             peak[row] = m;
@@ -229,4 +266,21 @@ __global__ __launch_bounds__(Warps * 32, 4) void flash(const half* __restrict__ 
     }
 #endif
 }
+
+template <class Output>
+__global__ __launch_bounds__(Warps * 32, 4) void flash(const half* __restrict__ q, const half* __restrict__ k,
+                                                       const half* __restrict__ v, Output* __restrict__ out) {
+    forward<false>(q, k, v, out, nullptr, nullptr);
+}
+
+#if CUDART_VERSION >= 12080
+template <class Output>
+__global__ __launch_bounds__(Warps * 32, 4) void flash_bulk(const __grid_constant__ tma::Map km,
+                                                           const __grid_constant__ tma::Map vm,
+                                                           const half* __restrict__ q, Output* __restrict__ out) {
+#if __CUDA_ARCH__ >= 1200
+    forward<true>(q, nullptr, nullptr, out, &km, &vm);
+#endif
+}
+#endif
 } // namespace wildimage_h3_decoder::video_flash

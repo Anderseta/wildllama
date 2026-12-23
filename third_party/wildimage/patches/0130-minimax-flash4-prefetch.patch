@@ -1,0 +1,166 @@
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdlib>
++#include <cstring>
+ #include <exception>
+ #include <thread>
+ #include <unordered_set>
+@@ -50,7 +51,8 @@
+                                               bool cache = true, ComputeWorkspace::StorageAlias alias = {});
+         std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes) const;
+         bool fits(const std::vector<DeviceMemoryRequest>& requests, const std::vector<ggml_tensor*>& params) const;
+-        bool execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute);
++        bool execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& prefetch,
++                             bool after_submit = false);
+         bool execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
+         bool is_multi_device() const { return !session_.extra_backends_.empty(); }
+         size_t retained_runtime_buffer_bytes(ggml_backend_t backend) const { return session_.resident_bytes(backend); }
+@@ -459,7 +461,8 @@
+         return true;
+     }
+ 
+-    bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute) {
++    bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& prefetch,
++                                         bool after_submit) {
+         if (sd_backend_is_cpu(session_.backend_)) {
+             sd_backend_cpu_set_n_threads(session_.backend_, n_threads);
+         }
+@@ -474,7 +477,7 @@
+             ggml_backend_t backend;
+             const std::function<void()>& callback;
+             bool invoked = false;
+-        } before_compute{session_.backend_, on_before_compute};
++        } before_compute{session_.backend_, prefetch, after_submit};
+         ggml_backend_sched_set_compute_callback(
+             scheduler, [](ggml_backend_t backend, void* data) {
+                 auto& hook = *static_cast<BeforeComputeCallback*>(data);
+@@ -487,9 +490,12 @@
+         const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
+         ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
+ #else
+-        on_before_compute();
++        if (!after_submit) prefetch();
+         const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
+ #endif
++        // Graph bindings, pinned weights and the workspace are live until
++        // synchronize(). Do not start another upload after a failed submit.
++        if (after_submit && status == GGML_STATUS_SUCCESS) prefetch();
+         session_.workspace_.synchronize();
+         if (status != GGML_STATUS_SUCCESS) {
+             last_compute_status_ = status;
+@@ -916,13 +922,32 @@
+             }
+             copy_data_to_backend_tensor(segment_graph);
+             auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes);
++            bool overlap = false;
++#if defined(_WIN32) && defined(_MSC_VER)
++            if (segmented && !last && manager && manager->prefetch_enabled() && !is_multi_device() &&
++                !prefetch_requests.empty() && prefetch_requests.front().compute_backend == session_.backend_ &&
++                task_.description == "minimax_h3" && !sd_get_backend_eval_callback() &&
++                segment.group_name.rfind("minimax_h3.blocks.", 0) == 0 &&
++                plan.segments[index + 1].group_name.rfind("minimax_h3.blocks.", 0) == 0 &&
++                !weights.params(index + 1).empty() && sd_backend_is(session_.backend_, "CUDA")) {
++                const auto* attention = std::getenv("WILDLLAMA_H3_ATTENTION");
++                const auto* opt = std::getenv("WILDIMAGE_H3_FLASH_PREFETCH");
++                overlap = attention && !std::strcmp(attention, "flash4") && (!opt || opt[0] != '0');
++            }
++#endif
+             if (!prefetch_requests.empty()) {
+-                weights.enqueue_next(index, prefetch_requests.front());
++                // Eviction can synchronize CUDA. Finish it now, but allow the
++                // next block's mapping and upload to overlap this graph.
++                weights.enqueue_next(index, prefetch_requests.front(), overlap);
+             }
+             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
+                       index + 1, plan.segments.size(), segment.group_name.c_str());
+             if (profile_diffusion) phase_start = ggml_time_us();
+-            if (!execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); })) {
++            auto prefetch = [&] {
++                if (overlap) weights.prepare_next();
++                weights.submit_next();
++            };
++            if (!execute_segment(segment_graph, n_threads, prefetch, overlap)) {
+                 return fail_segment("execution");
+             }
+             if (profile_diffusion) execute_us += ggml_time_us() - phase_start;
+diff --git a/src/core/segment_weight_pipeline.h b/src/core/segment_weight_pipeline.h
+--- a/src/core/segment_weight_pipeline.h
++++ b/src/core/segment_weight_pipeline.h
+@@ -56,7 +56,9 @@
+         void segment_end();
+         // Prefetch is best effort; segment_start falls back to synchronous loading.
+         void enqueue_next(size_t segment_index,
+-                          const DeviceMemoryRequest& request);
++                          const DeviceMemoryRequest& request, bool defer = false);
++        // For deferred prefetch only, after submitting the current graph.
++        void prepare_next();
+         void submit_next();
+     };
+ }
+diff --git a/src/core/segment_weight_pipeline.cpp b/src/core/segment_weight_pipeline.cpp
+--- a/src/core/segment_weight_pipeline.cpp
++++ b/src/core/segment_weight_pipeline.cpp
+@@ -150,7 +150,7 @@
+ 
+     void SegmentWeightPipeline::enqueue_next(
+         size_t segment_index,
+-        const DeviceMemoryRequest& request) {
++        const DeviceMemoryRequest& request, bool defer) {
+         wildimage_ram::OptionalWork optional;
+         try {
+         if (!enabled_ || queued_segment_ != SIZE_MAX) {
+@@ -206,23 +206,35 @@
+                 return;
+             }
+         }
+-        switch (manager->prepare_prefetch_params(owner_id_, params)) {
+-            case WeightPrefetchResult::Scheduled:
+-                queued_params_  = std::move(params);
+-                queued_segment_ = next_segment;
+-                return;
+-            case WeightPrefetchResult::AlreadyResident:
+-                return;
+-            case WeightPrefetchResult::Unsupported:
+-                if (!opportunistic_only_) disable();
+-                return;
+-            case WeightPrefetchResult::Failed:
+-                disable();
+-                return;
+-        }
+-        disable();
++        queued_params_  = std::move(params);
++        queued_segment_ = next_segment;
+         } catch(const wildimage_ram::Exceeded&) {disable();}
+           catch(const std::bad_alloc&) {disable();}
++        if (!defer) prepare_next();
++    }
++
++    void SegmentWeightPipeline::prepare_next() {
++        if (queued_segment_ == SIZE_MAX) return;
++        auto manager = residency_manager_.lock();
++        if (manager == nullptr) {
++            disable();
++            return;
++        }
++        wildimage_ram::OptionalWork optional;
++        try {
++            const auto result = manager->prepare_prefetch_params(owner_id_, queued_params_);
++            if (result == WeightPrefetchResult::Scheduled) return;
++            if (result == WeightPrefetchResult::AlreadyResident ||
++                (result == WeightPrefetchResult::Unsupported && opportunistic_only_)) {
++                queued_params_.clear();
++                queued_segment_ = SIZE_MAX;
++                return;
++            }
++        } catch (const wildimage_ram::Exceeded&) {
++            // Optional staging can always fall back to synchronous loading.
++        } catch (const std::bad_alloc&) {
++        }
++        disable();
+     }
+ 
+     void SegmentWeightPipeline::submit_next() {

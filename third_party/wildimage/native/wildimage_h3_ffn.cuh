@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/wildimage_h3_attention.h"
 #include "core/cuda/convrot_kernel.h"
 #include "core/wildimage_h3_quantized.h"
 #include "core/wildimage_h3_residual.cuh"
@@ -70,16 +71,16 @@ namespace wildimage_h3_ffn {
         return GGML_STATUS_SUCCESS;
     }
 
-    static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+    static ggml_status run(const ggml_ext_execution_context* e, const SDW4Operation& op, int rows, void* data, bool packed) {
         ggml_ext_gpu_context gpu{};
-        SDW4Operation op{};
-        if (!sd_cuda::cuda_context(e->backend, &gpu) || !sd_ggml_w4_describe(nodes[0], &op) ||
-            !e->workspace || !nodes[2]->data) return GGML_STATUS_FAILED;
+        if (!sd_cuda::cuda_context(e->backend, &gpu) || !e->workspace || !data ||
+            !op.input->data || !op.weight->data || !op.weight_scale->data || !op.s_channel->data || !op.s_rel->data)
+            return GGML_STATUS_FAILED;
         const auto stream = static_cast<cudaStream_t>(gpu.stream);
-        const int rows = int(nodes[0]->ne[1]), padded = (rows + 3) / 4 * 4;
+        const int padded = (rows + 3) / 4 * 4;
         const size_t capacity = ggml_backend_buffer_get_size(e->workspace);
-        if (capacity < scratch(rows)) return GGML_STATUS_FAILED;
-        auto* result = static_cast<int8_t*>(nodes[2]->data);
+        if (!packed && capacity < scratch(rows)) return GGML_STATUS_FAILED;
+        auto* result = static_cast<int8_t*>(data);
         auto* scales = reinterpret_cast<float*>(result + size_t(inner) * padded);
         if (padded > rows && cudaMemsetAsync(result + size_t(inner) * rows, 0, size_t(inner) * (padded - rows), stream) != cudaSuccess)
             return GGML_STATUS_FAILED;
@@ -90,6 +91,7 @@ namespace wildimage_h3_ffn {
         const bool direct = paired();
         using wildimage_h3_w4::StripePanels;
         const int cached = direct && StripePanels::enabled() ? StripePanels::ffn_rows(capacity, rows) : 0;
+        if (packed && !cached) return GGML_STATUS_FAILED;
         const int batch = cached ? cached : rows_per_batch(rows);
         StripePanels table{size_t(batch) * (direct ? inner : n) * sizeof(float)};
         auto* panels = reinterpret_cast<uint8_t*>(part) + table.offset;
@@ -132,6 +134,49 @@ namespace wildimage_h3_ffn {
         return GGML_STATUS_SUCCESS;
     }
 
+    static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+        SDW4Operation op{};
+        if (!sd_ggml_w4_describe(nodes[0], &op)) return GGML_STATUS_FAILED;
+        return run(e, op, int(nodes[0]->ne[1]), nodes[2]->data, false);
+    }
+
+    // The SFU and MMA kernels only require the live part of FC1. Reuse at
+    // most the workspace the original three stripes would already request.
+    static size_t packed_bytes(int rows) {
+        const int stride = int(wildimage_h3_residual::ffn_stride(rows));
+        const int tail = rows - 2 * stride;
+        if (tail < 1024) return 0;
+        const size_t budget = std::max(scratch(stride), scratch(tail));
+        using wildimage_h3_w4::StripePanels;
+        const auto batch = StripePanels::ffn_rows(budget, rows);
+        return batch ? StripePanels::bytes(n, k) + size_t(batch) * inner * sizeof(float) : 0;
+    }
+
+    static bool packed_supported(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+        ggml_ext_tensor_desc d{};
+        auto* attrs = ggml_ext_op_attributes(node);
+        return !node->view_src && ggml_is_contiguous(node) && packed_shape(node->src, 5, attrs, &d) &&
+               node->type == d.type && !std::memcmp(node->ne, d.ne, sizeof(d.ne)) &&
+               sd_cuda::sd_w4_cuda::aligned(node->src[0], 16) && sd_cuda::sd_w4_cuda::aligned(node->src[1], 16) &&
+               sd_cuda::sd_w4_cuda::aligned(node->src[2], 4) && sd_cuda::sd_w4_cuda::aligned(node->src[3], 4) &&
+               sd_cuda::sd_w4_cuda::aligned(node->src[4], 16) && sd_cuda::sd_w4_cuda::aligned(node, 4) &&
+               packed_bytes(*static_cast<const int32_t*>(attrs)) != 0;
+    }
+
+    static ggml_status packed_prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void*) {
+        *bytes = packed_bytes(*static_cast<const int32_t*>(ggml_ext_op_attributes(nodes[0])));
+        return *bytes ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+
+    static ggml_status packed_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+        auto* node = nodes[0];
+        const auto rows = *static_cast<const int32_t*>(ggml_ext_op_attributes(node));
+        auto** src = node->src;
+        const SDW4Operation op{src[0], src[1], src[2], src[3], src[4], nullptr, SDW4Kind::W4A8};
+        return run(e, op, rows, node->data, true);
+    }
+
+
     void register_cuda(ggml_backend_dev_t device) {
         wildimage_h3_residual::register_cuda(device);
         ggml_ext_kernel_desc desc{};
@@ -144,6 +189,22 @@ namespace wildimage_h3_ffn {
         desc.prepare = prepare;
         desc.destroy = [](void*, void*) {};
         desc.execute = execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+        if (wildimage_h3_attention::requested() != wildimage_h3_attention::Backend::fa4 ||
+            !enabled() || !paired() || !wildimage_h3_w4::StripePanels::enabled()) return;
+        const auto info = sd_cuda::cuda_device_info(device);
+        int major = 0, minor = 0;
+        if (info.device < 0 || info.shared_memory < inner * sizeof(float) + 128 ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, info.device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, info.device) != cudaSuccess ||
+            major != 12 || minor != 0 || !wildimage_h3_w4::available()) return;
+        desc.name = "wildimage.h3_ffn_packed.cuda.v1";
+        desc.custom_op = packed_op();
+        desc.supports = packed_supported;
+        desc.match = nullptr;
+        desc.prepare = packed_prepare;
+        desc.execute = packed_execute;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
     }
 }

@@ -163,6 +163,56 @@ static void check_staged_weights(ggml_backend_t gpu) {
     ggml_backend_free(cpu);
 }
 
+// Build the real three-stripe graph without allocating the model or the
+// activations. A shared panel is safe only when every input span agrees.
+static void check_packed_ffn(ggml_backend_t gpu) {
+    using namespace wildimage_h3_join;
+    constexpr int width = 5376, rows = 18722;
+    const int stride = int(res::ffn_stride(rows));
+    auto* ctx = ggml_init({8 << 20, nullptr, true});
+    auto* prefix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 33);
+    auto* video = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows - 33);
+    auto* weights = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+    auto* scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+    auto* shift = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+    auto* w = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, width / 2, 28672);
+    auto* code = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+    auto* gain = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 28672);
+    auto* rel = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, width / 16, 28672);
+    auto stripe = [&](int i, int delta, float eps, ggml_tensor* bias, ggml_tensor* channel) {
+        const int count = std::min(stride, rows - i * stride);
+        const wildimage_h3_join::Span span{i * stride + delta, count, eps};
+        ggml_tensor* branches[] = {prefix, weights, video, scale, bias};
+        auto* packed = ggml_ext_op_create(ctx, packed_op(), branches, 5, &span);
+        GGML_ASSERT(packed);
+        ggml_tensor* sources[] = {w, packed, code, channel, rel};
+        const SDW4Attributes attr{{count, 1, 1}, SDW4Kind::W4A8, 0};
+        auto* mat = ggml_ext_op_create(ctx, sd_ggml_w4_op(), sources, 5, &attr);
+        GGML_ASSERT(mat);
+        auto* act = ggml_swiglu(ctx, mat);
+        const int32_t group = 256;
+        auto* q = ggml_ext_op_create(ctx, sd_ggml_convrot_op(), &act, 1, &group);
+        GGML_ASSERT(q);
+        return q;
+    };
+    constexpr float eps = 1e-5f;
+    ggml_tensor* parts[] = {stripe(0, 0, eps, shift, gain), nullptr, stripe(2, 0, eps, shift, gain)};
+    auto merge = [&](ggml_tensor* middle) {
+        parts[1] = middle;
+        return wildimage_h3_ffn::merge(ctx, gpu, parts, 3, rows, stride);
+    };
+    auto* result = merge(stripe(1, 0, eps, shift, gain));
+    GGML_ASSERT(result && ggml_ext_op_get(result) == wildimage_h3_ffn::packed_op());
+    GGML_ASSERT(result->type == GGML_TYPE_I8 && result->ne[0] == 14336);
+    GGML_ASSERT(result->ne[1] == (rows + 3) / 4 * 4 + (rows * 4 + 14335) / 14336);
+    GGML_ASSERT(!merge(stripe(1, -1, eps, shift, gain)));
+    GGML_ASSERT(!merge(stripe(1, 1, eps, shift, gain)));
+    GGML_ASSERT(!merge(stripe(1, 0, 2 * eps, shift, gain)));
+    GGML_ASSERT(!merge(stripe(1, 0, eps, weights, gain)));
+    GGML_ASSERT(!merge(stripe(1, 0, eps, shift, ggml_dup_tensor(ctx, gain))));
+    ggml_free(ctx);
+}
+
 int main() {
     if (!ggml_backend_reg_by_name("CPU")) ggml_backend_register(ggml_backend_cpu_reg());
     if (!ggml_backend_reg_by_name("CUDA")) ggml_backend_register(ggml_backend_cuda_reg());
@@ -170,6 +220,8 @@ int main() {
     GGML_ASSERT(backend);
     sd_ggml_register_extensions(backend);
     check_staged_weights(backend);
+    const auto* mode = std::getenv("WILDLLAMA_H3_ATTENTION");
+    if (mode && !std::strcmp(mode, "flash4")) check_packed_ffn(backend);
     for (int rows = 1024; rows <= INT32_MAX / (4 * res::width); ++rows) {
         const auto stride = res::ffn_stride(rows);
         GGML_ASSERT(stride >= 1024 && stride <= rows);

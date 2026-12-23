@@ -1,5 +1,6 @@
 #pragma once
 #include "core/wildimage_h3_qkv.h"
+#include "core/wildimage_h3_attention.h"
 #include "core/wildimage_h3_values.h"
 #include "core/wildimage_h3_key.h"
 #include <algorithm>
@@ -100,6 +101,11 @@ namespace wildimage_h3_qkv {
         constexpr int block = 128;
         const int limit = max_rows / block * block;
         if (limit < block) return 0;
+        // 54 tiles of 64 x 56 heads fill 28 waves at three CTAs per SM.
+        // Avoid a tiny tail. The same bound covers both projection and O.
+        if (limit == 3456 && rows >= 16384 && (rows % limit == 0 || rows % limit >= 1024) &&
+            wildimage_h3_attention::requested() == wildimage_h3_attention::Backend::fa4 &&
+            direct_scratch(limit, Kind::Query) <= budget) return limit;
         const int parts = 1 + (rows - 1) / limit;
         const int count = std::min(rows, (1 + (rows - 1) / (parts * block)) * block);
         return direct_scratch(count, Kind::Query) <= budget ? count : 0;
@@ -169,8 +175,10 @@ namespace wildimage_h3_qkv {
         // group before allocating the expanded weights after it.
         if (direct() && (kind == Kind::Value || (pe && norm && pe->ne[2] == 48))) {
             using wildimage_h3_w4::Write;
+            const bool grouped = wildimage_h3_attention::requested() == wildimage_h3_attention::Backend::fa4;
             const auto launch = kind == Kind::Value ? wildimage_h3_w4::launch<Write::Value>
-                                                     : wildimage_h3_w4::launch<Write::Rotate>;
+                              : grouped             ? wildimage_h3_w4::launch<Write::Rotate, true>
+                                                    : wildimage_h3_w4::launch<Write::Rotate>;
             const wildimage_h3_w4::ProjectionParams params{norm ? static_cast<const float*>(norm->data) : nullptr,
                                                         pe ? static_cast<const float*>(pe->data) + int64_t(first_token) * 192 : nullptr,
                                                         eps, scale, kind == Kind::Key};

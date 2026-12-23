@@ -614,11 +614,13 @@ strides and view offsets still have to pass the device checks.
 Build `tests/minimax_staged_split_test.cpp` with the patched headers and
 `ggml-base` to exercise this decision without a GPU.
 
-* `flash4` embeds two forward kernels from FlashAttention-4's SM120
-  implementation. The offline compiler checks the PTX architecture,
-  parameter layout, block size and accumulator instructions. Long key
-  sequences use a larger tile when enough query rows remain. A warp
-  skips output rescaling only when every row scale is exactly one.
+* `flash4` embeds three forward kernels built from FlashAttention-4 for
+  SM120. The offline compiler checks the PTX architecture, parameter
+  layout, block size and accumulator instructions. Starting at 2048 keys
+  the runner tries a 64 × 64 TMA kernel. It keeps Q in registers, overlaps
+  K and V transfers with arithmetic, masks the last tile and matches the
+  original H3 softmax reduction order. Short sequences and unavailable
+  tensor maps use the original 64 × 80 or 128 × 96 FA4 kernels.
 * `cudnn` loads cuDNN's graph API from the runner directory on demand.
   The runner retains up to six SDPA plans per live session. It accepts
   only plans with zero additional execution workspace. Library code and
@@ -634,11 +636,29 @@ On a single CUDA device, a staged video also drops idle cached buffers when
 it retires a workspace of at least 128 MiB for a different size. Matching
 workspaces stay reusable. This leaves live weights and attention plans intact.
 
+Revision 90 optimizes the MiniMax `flash4` selection. Eight lanes share
+one W4 query or key head, keeping both sides of each rotary pair in the
+same lane. On long sequences the planner can join three adjacent feed-forward
+spans if they share weights, scales and modulation and fit the existing
+scratch budget. A staged model checks capacity and evicts weights before
+submitting a block. It then prepares the next block while that GPU work
+is running. A missing or cancelled prefetch retains the normal load path.
+
+The video decoder has a separate fast path for 1797-row, 32-head D64 tiles
+on 36-SM SM120 devices. It uses TMA, skips idle warps on the five-row tail
+and preserves the decoder's original accumulation and split reductions.
+Eligible projections fuse QKV packing and the residual write with their
+matrix products on the validated cuBLASLt version. Other shapes keep the
+existing decoder. None of these choices change the number of steps,
+the attention span, reference conditioning or audio generation.
+
 Each switch below defaults to automatic selection. Set a switch to `0`
 to isolate a change during a comparison.
 
 | Switch | What the runner reuses |
 | --- | --- |
+| `WILDIMAGE_H3_FLASH_TMA` | TMA for Flash and FA4 key and value tiles, and the FA4 decoder fast paths. W4 projection TMA has its own switch. |
+| `WILDIMAGE_H3_FLASH_PREFETCH` | Time during the current CUDA block to prepare the next MiniMax FA4 block on one device. |
 | `WILDIMAGE_H3_W4_STRIPES` | Expanded W4 panels within a single Q or paired FFN projection when the full table fits after the live tensors in the existing workspace. |
 | `WILDIMAGE_H3_REGISTER_ROTATION` | Values in registers across ConvRot and row quantization on aligned head-major attention or paired SwiGLU results. |
 | `WILDIMAGE_H3_REUSE_CUT` | The preceding hidden state after the attention gate has read it, only for a full, single-output residual chain with no later consumer of the input. |
@@ -648,6 +668,8 @@ Run `minimax_w4_epilogues_test` with and without TMA to check scaled
 attention, odd tails, byte padding, packed activations and row scales.
 The staged split test also checks that partial views, aliased sources
 and existing outputs cannot overwrite a cached hidden state.
+Run `minimax_prefetch_test` with the patched runtime objects to check
+admission, ordering, cancellation and low-memory fallback on CPU.
 
 To include both paths, create an isolated CPython 3.12 environment on a
 data drive and install `scripts/minimax-fa4-requirements.txt`. Pass its

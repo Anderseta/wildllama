@@ -96,7 +96,7 @@ static void compare(bool ffn, int rows, bool striped = false) {
         check(fn(nullptr, rows, n, k, scratch, dw, dx, ds, dc, dg, dr, nullptr, dest, params, nullptr));
     };
     project(launch<Write::Linear>, linear, {});
-    for (int i = 0; i < (ffn || striped ? 1 : 3); ++i) {
+    for (int i = 0; i < (ffn ? 1 : striped ? 2 : 5); ++i) {
         check(cudaMemset(actual, 0xff, bytes));
         if (striped) {
             // Include a short last stripe and check each stripe's head-major
@@ -112,7 +112,7 @@ static void compare(bool ffn, int rows, bool striped = false) {
                     reference_head<<<dim3(56, count), 32>>>(p, linear + first * n,
                         reinterpret_cast<half*>(expected + offset), 56, count);
                 }
-                const auto fn = ffn ? launch<Write::SwiGLU> : launch<Write::Rotate>;
+                const auto fn = ffn ? launch<Write::SwiGLU> : i ? launch<Write::Rotate, true> : launch<Write::Rotate>;
                 check(fn(nullptr, count, n, k, scratch, dw, dx + first * k, ds + first, dc, dg, dr,
                          nullptr, actual + offset, p, &panels));
                 if (panels.layout == StripePanels::empty) std::exit(1);
@@ -121,9 +121,10 @@ static void compare(bool ffn, int rows, bool striped = false) {
             reference_swiglu<<<dim3(14336 / 256, rows), 256>>>(linear, expected);
             project(launch<Write::SwiGLU>, actual, {});
         } else {
-            ProjectionParams p{i == 2 ? nullptr : wp, pp, 1e-6f, i == 0 ? 0.08838835f : 128.f, i == 1};
+            const bool key = i == 1 || i == 4;
+            ProjectionParams p{i == 2 ? nullptr : wp, pp, 1e-6f, key ? 128.f : 0.08838835f, key};
             reference_head<<<dim3(n / 128, rows), 32>>>(p, linear, reinterpret_cast<half*>(expected), n / 128, rows);
-            project(i == 2 ? launch<Write::Value> : launch<Write::Rotate>, actual, p);
+            project(i == 2 ? launch<Write::Value> : i >= 3 ? launch<Write::Rotate, true> : launch<Write::Rotate>, actual, p);
         }
         std::vector<uint8_t> a(bytes), b(bytes);
         check(cudaMemcpy(a.data(), expected, bytes, cudaMemcpyDeviceToHost));

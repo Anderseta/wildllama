@@ -1,6 +1,7 @@
 #pragma once
 #include "core/wildimage_h3_decoder.h"
 #include "core/wildimage_h3_decoder_flash.cuh"
+#include "core/wildimage_h3_attention.h"
 #include "core/wildimage_h3_tma.cuh"
 #include <cstring>
 #include <cublas_v2.h>
@@ -349,8 +350,21 @@ namespace wildimage_h3_decoder {
         } else {
             static_assert(video_flash::rows == tile_rows && video_flash::heads * 64 == tile_width);
             auto run = [&](auto* out) {
-                video_flash::flash<<<dim3(video_flash::blocks, video_flash::heads), 128, 0, stream>>>(
-                    x, x + tile_rows * tile_width, x + 2 * tile_rows * tile_width, out);
+                const dim3 grid(video_flash::blocks, video_flash::heads);
+                const half* k = x + tile_rows * tile_width;
+                const half* v = k + tile_rows * tile_width;
+#if CUDART_VERSION >= 12080
+                // Registration already checked SM120 and the exact 36-SM
+                // reduction layout. Only change how K/V reach shared memory.
+                wildimage_h3_tma::Map km, vm;
+                if (wildimage_h3_attention::requested() == wildimage_h3_attention::Backend::fa4 &&
+                    wildimage_h3_tma::encode(km, k, tile_rows, video_flash::heads, 64) &&
+                    wildimage_h3_tma::encode(vm, v, tile_rows, video_flash::heads, 64)) {
+                    video_flash::flash_bulk<<<grid, 128, 0, stream>>>(km, vm, x, out);
+                    return;
+                }
+#endif
+                video_flash::flash<<<grid, 128, 0, stream>>>(x, k, v, out);
             };
             if (dst->type == GGML_TYPE_F16)
                 run(static_cast<half*>(dst->data));
@@ -360,6 +374,11 @@ namespace wildimage_h3_decoder {
         return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
+} // namespace wildimage_h3_decoder
+
+#include "core/wildimage_h3_decoder_projection.cuh"
+
+namespace wildimage_h3_decoder {
     static void register_cuda(ggml_backend_dev_t device) {
         ggml_ext_kernel_desc d{};
         d.abi_version = GGML_EXT_ABI_VERSION;
@@ -396,6 +415,9 @@ namespace wildimage_h3_decoder {
             sms * 2 != video_flash::stream_blocks ||
             cudaFuncGetAttributes(&attr, video_flash::flash<half>) != cudaSuccess ||
             attr.binaryVersion != 120 || attr.ptxVersion < 120) return;
+#if CUDART_VERSION >= 12080 && CUBLAS_VERSION == 131100
+        video_projection::register_cuda(device);
+#endif
         d.name = "wildimage.h3_decoder_tile.cuda.v1";
         d.custom_op = tile_op();
         d.supports = tile_supported;

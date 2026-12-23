@@ -2,6 +2,7 @@
 
 #ifndef SD_USE_UPSTREAM_GGML
 #include "core/ggml_extensions.h"
+#include "core/wildimage_h3_quantized.h"
 #include "ggml-ext.h"
 #include <algorithm>
 #include <cstdint>
@@ -148,6 +149,16 @@ namespace wildimage_h3_residual {
         if (written != rows) return nullptr;
         ggml_ext_tensor_desc expected{};
         if (!shape(src, int(parts.size()) + 6, &l, &expected)) return nullptr;
+        if (channel == 5 && parts.size() == 3 && stride == ffn_stride(rows)) {
+            auto* packed = wildimage_h3_ffn::merge(ctx, backend, src + 6, 3, int(rows), int(stride));
+            if (packed) {
+                ggml_tensor* one[] = {src[0], src[1], src[2], src[3], base, mods, packed};
+                auto whole = l;
+                whole.stride = int32_t(rows);
+                auto* merged = ggml_ext_op_create(ctx, op(), one, 7, &whole);
+                if (merged && ggml_backend_supports_op(backend, merged)) return merged;
+            }
+        }
         auto* node = ggml_ext_op_create(ctx, op(), src, int(parts.size()) + 6, &l);
         return node && ggml_backend_supports_op(backend, node) ? node : nullptr;
     }

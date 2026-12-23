@@ -176,10 +176,55 @@ __device__ __forceinline__ void store_rotated(ProjectionParams p, half* dst, con
         output[col] = __float2half_rn(p.key ? __fadd_rn(scaled, 0.f) : scaled);
     }
 }
+
+// Each eight-lane group owns a whole D128 row. The XOR-16 and XOR-8
+// partners are local registers, as are both sides of every 48-wide RoPE
+// pair. Preserve the 32-lane reduction tree, including partially full CTAs.
+__device__ __forceinline__ void store_rotated_group(ProjectionParams p, half* dst, const float* input, int row,
+                                                    int rows, int head) {
+    const int lane = threadIdx.x % 8;
+    const unsigned mask = 0xffu << (threadIdx.x & 24);
+    float x[16], ss[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int col = 4 * j + i;
+            x[col] = input[col * 8 + lane];
+            v[i] = __fmul_rn(x[col], x[col]);
+        }
+        ss[j] = __fadd_rn(__fadd_rn(v[0], v[2]), __fadd_rn(v[1], v[3]));
+#pragma unroll
+        for (int d = 4; d; d >>= 1) ss[j] = __fadd_rn(ss[j], __shfl_xor_sync(mask, ss[j], d));
+    }
+    const float sq = __fadd_rn(__fadd_rn(ss[0], ss[2]), __fadd_rn(ss[1], ss[3]));
+    const float inv = rsqrtf(sq / 128.f + p.eps);
+    half* output = dst + (int64_t(head) * rows + row) * 128;
+    const auto* pe = p.pe + row * 192;
+    auto norm = [&](int j) { return __fmul_rn(__fmul_rn(x[j], inv), p.weight[j * 8 + lane]); };
+    auto put = [&](int j, float value) {
+        const float scaled = __fmul_rn(value, p.factor);
+        output[j * 8 + lane] = __float2half_rn(p.key ? __fadd_rn(scaled, 0.f) : scaled);
+    };
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        const float a = norm(j), b = norm(j + 6);
+        const float* m = pe + 4 * (j * 8 + lane);
+        const float c = m[0], s = m[2];
+        put(j, __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s)));
+        put(j + 6, __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c)));
+    }
+#pragma unroll
+    for (int j = 12; j < 16; ++j) put(j, norm(j));
+}
+
+template<bool Grouped>
 __device__ __forceinline__ void pack_rotated(ProjectionParams p, half* dst, float (&tile)[32][136], float (&acc)[4][4][4],
                                              const float* scales, int row, int rows, int head) {
     // Read 16 rows from each 64-row half of the accumulator, then
-    // redistribute the 32 rows so that a warp owns a complete head.
+    // redistribute complete heads to warps or eight-lane groups.
+    constexpr int lanes = Grouped ? 8 : 32;
     const int tid = threadIdx.x, lane = tid % 32;
     const int wr = (tid / 128) * 16, wc = (tid / 32 % 4) * 32;
 #pragma unroll
@@ -200,9 +245,12 @@ __device__ __forceinline__ void pack_rotated(ProjectionParams p, half* dst, floa
         }
         __syncthreads();
 #pragma unroll 1
-        for (int t = tid / 32; t < 32; t += 8) {
+        for (int t = tid / lanes; t < 32; t += 256 / lanes) {
             const int ir = row + r * 16 + (t % 16) + (t / 16) * 64;
-            if (ir < rows) store_rotated(p, dst, tile[t], ir, rows, head);
+            if (ir < rows) {
+                if constexpr (Grouped) store_rotated_group(p, dst, tile[t], ir, rows, head);
+                else store_rotated(p, dst, tile[t], ir, rows, head);
+            }
         }
     }
 }
@@ -256,7 +304,7 @@ __device__ __forceinline__ void pack_swiglu(float (&acc)[4][4][4], const float* 
     }
 }
 
-template<bool Bulk, Write Mode>
+template<bool Bulk, Write Mode, bool Grouped = false>
 static __device__ __forceinline__ void project_body(const tma::Map* map, const Slice* __restrict__ weights,
         const int8_t* __restrict__ x, const float* __restrict__ xs, const float* __restrict__ bias,
         float* __restrict__ dst, int rows, int n, int k, ProjectionParams params) {
@@ -384,7 +432,7 @@ static __device__ __forceinline__ void project_body(const tma::Map* map, const S
     if constexpr (Mode == Write::SwiGLU) {
         pack_swiglu(acc, xs, dst, row, rows, col, wr, wc, lane);
     } else if constexpr (Mode == Write::Rotate) {
-        pack_rotated(params, reinterpret_cast<half*>(dst), storage.rows, acc, xs, row, rows, blockIdx.y);
+        pack_rotated<Grouped>(params, reinterpret_cast<half*>(dst), storage.rows, acc, xs, row, rows, blockIdx.y);
     } else if constexpr (Mode == Write::Value) {
         pack_value(acc, xs, reinterpret_cast<half*>(dst), row, rows, blockIdx.y, wr, wc, lane);
     } else if constexpr (Mode == Write::Gated) {
@@ -448,11 +496,11 @@ static __global__ __launch_bounds__(256, 2) void project(const Slice* weights,
 }
 
 #if CUDART_VERSION >= 12080
-template<Write Mode>
+template<Write Mode, bool Grouped = false>
 static __global__ __launch_bounds__(256, 2) void project_bulk(const __grid_constant__ tma::Map map,
         const Slice* weights, const float* xs, const float* bias, float* dst, int rows, int n, int k, ProjectionParams params) {
 #if __CUDA_ARCH__ >= 1200
-    project_body<true, Mode>(&map, weights, nullptr, xs, bias, dst, rows, n, k, params);
+    project_body<true, Mode, Grouped>(&map, weights, nullptr, xs, bias, dst, rows, n, k, params);
 #endif
 }
 #endif
@@ -464,7 +512,7 @@ inline bool available() {
     return cudaFuncGetAttributes(&info, project<Write::Linear>) == cudaSuccess && info.ptxVersion >= 80;
 }
 
-template<Write Mode = Write::Linear>
+template<Write Mode = Write::Linear, bool Grouped = false>
 inline cudaError_t launch(cudaStream_t stream, int rows, int n, int k, void* scratch,
                           const uint8_t* w, const int8_t* x, const float* xs, const float* book,
                           const float* channel, const uint8_t* rel, const float* bias, float* output,
@@ -494,7 +542,7 @@ inline cudaError_t launch(cudaStream_t stream, int rows, int n, int k, void* scr
     tma::Map map;
     // Check the actual compiled target. Older PTX on a new GPU still
     // needs the original layout, including for every panel expansion.
-    const bool bulk = cudaFuncGetAttributes(&info, project_bulk<Mode>) == cudaSuccess &&
+    const bool bulk = cudaFuncGetAttributes(&info, project_bulk<Mode, Grouped>) == cudaSuccess &&
                       info.binaryVersion == 120 && info.ptxVersion >= 120 && tma::activations(map, x, rows, k);
 #endif
     for (int c = 0; c < n; c += panel) {
@@ -513,7 +561,7 @@ inline cudaError_t launch(cudaStream_t stream, int rows, int n, int k, void* scr
                 if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
                 if (reuse) reuse->layout = StripePanels::swizzled;
             }
-            project_bulk<Mode><<<dim3(span, cols, groups), 256, 0, stream>>>(
+            project_bulk<Mode, Grouped><<<dim3(span, cols, groups), 256, 0, stream>>>(
                 map, tiles, xs, bias ? bias + c : nullptr, output + offset, rows, n, k, params);
             if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
             continue;
