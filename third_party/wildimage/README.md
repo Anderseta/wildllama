@@ -630,6 +630,10 @@ on cancellation. The cache holds kernels and plans only. Activations,
 reference frames and model weights follow their existing lifetimes.
 
 Revision 89 also reuses temporary storage on eligible MiniMax video paths.
+On a single CUDA device, a staged video also drops idle cached buffers when
+it retires a workspace of at least 128 MiB for a different size. Matching
+workspaces stay reusable. This leaves live weights and attention plans intact.
+
 Each switch below defaults to automatic selection. Set a switch to `0`
 to isolate a change during a comparison.
 

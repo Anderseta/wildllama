@@ -138,7 +138,7 @@ diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
  
  std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine() {
      if (execution_engine_ == nullptr) {
-@@ -669,10 +670,20 @@
+@@ -669,14 +670,27 @@
              if (segmented) {
                  for (int output_index : segment.output_node_indices) {
                      auto tensor = ggml_graph_node(graph, output_index);
@@ -163,6 +163,14 @@ diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
                  }
              }
              auto measurement = segmented ? measure(segment_graph, &cache_outputs) : full_measurement;
+-            const size_t previous = !segmented && task_.description == "minimax_h3" &&
++            // Staged H3 video changes shape at the embedding and output cuts.
++            // A retired full workspace can otherwise coexist with its replacement
++            // in the idle CUDA pool for most of the next sampling step.
++            const size_t previous = task_.description == "minimax_h3" && (!segmented || !is_multi_device()) &&
+                                     std::getenv("WILDLLAMA_VIDEO_PROGRESS") ? session_.workspace_.bytes(session_.backend_) : 0;
+             if (!session_.workspace_.prepare(measurement)) {
+                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
 diff --git a/src/core/runner_cache.cpp b/src/core/runner_cache.cpp
 --- a/src/core/runner_cache.cpp
 +++ b/src/core/runner_cache.cpp
