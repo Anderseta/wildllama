@@ -28,6 +28,7 @@ namespace wildimage_h3_border::h3conv {
 
     // Four warps, each producing 32 channels at 64 consecutive positions.
     // The host admits only full tiles. All offsets fit in signed 32 bits.
+    template<bool Still>
     static __global__ __launch_bounds__(128, 2) void direct(
             const half* __restrict__ x, const half* __restrict__ w, const float* __restrict__ bias,
             float* __restrict__ out, int width, int height, int depth, int k) {
@@ -65,9 +66,13 @@ namespace wildimage_h3_border::h3conv {
             for (int i = 0; i < 2; ++i) {
                 const int p = k0 + tid / 8 + i * 16;
                 const int c = p / 27, z = p / 9 % 3, y = p / 3 % 3;
-                const int offset = ((c * (depth + 2) + z) * rows + y) * pitch + base + 8 * (tid % 8);
-                regs.data[i] = *reinterpret_cast<const uint4*>(x + offset);
-                regs.extra[i] = *reinterpret_cast<const unsigned*>(x + offset + 8);
+                // A still has no history. Synthesize its two zero taps in
+                // registers while preserving every MMA group and its order.
+                const int plane = Still ? c : c * (depth + 2) + z;
+                const int offset = (plane * rows + y) * pitch + base + 8 * (tid % 8);
+                const bool live = !Still || z == 2;
+                regs.data[i] = live ? *reinterpret_cast<const uint4*>(x + offset) : make_uint4(0, 0, 0, 0);
+                regs.extra[i] = live ? *reinterpret_cast<const unsigned*>(x + offset + 8) : 0;
                 regs.shift[i] = 16 * (p % 3);
             }
             return regs;
@@ -140,6 +145,7 @@ namespace wildimage_h3_border::h3conv {
     static void convolve(cudaStream_t stream, const half* x, const half* w, const float* bias, float* out,
                          int width, int height, int depth, int k, int oc) {
         const dim3 grid(width * height * depth / 64, oc / 128);
-        direct<<<grid, 128, 0, stream>>>(x, w, bias, out, width, height, depth, k);
+        if (depth == 1) direct<true><<<grid, 128, 0, stream>>>(x, w, bias, out, width, height, depth, k);
+        else direct<false><<<grid, 128, 0, stream>>>(x, w, bias, out, width, height, depth, k);
     }
 }

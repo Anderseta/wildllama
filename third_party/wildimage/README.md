@@ -688,3 +688,41 @@ against a double-precision softmax and check the full output for nonfinite
 values and out-of-bounds writes. Repeat the revision 86 video parity test
 for `flash`. For new kernels compare complete videos, including motion and
 audio. Different floating-point reduction orders can change a seeded clip.
+
+### MiniMax H3 video in revision 91
+
+Patch 0131 keeps the original sampler, attention kernels and full VAE tile
+grid. The CUDA reader blends tiles in their original order in one rolling
+FP32 strip. It converts a pixel to RGB only after the final contribution.
+Equal temporal groups replay one graph with the same position and
+normalization inputs, keeping five transition frames in FP32 on the GPU.
+
+The extra allocation is optional. It checks live device capacity and the
+configured reserve after graph placement, with a hard ceiling of 256 MiB.
+At 768 × 1024 with 256-pixel tiles it uses 99 MiB for one decoder group or
+144 MiB for multiple groups, independent of clip length. Segmented graphs,
+insufficient space and unsupported layouts keep the host reader.
+Set `WILDIMAGE_H3_SPATIAL_MERGE=0` to compare the two paths.
+
+With the conditioning cache enabled, staged CUDA generation can reuse a
+still reference before visual noise. Its key includes the runtime and model
+namespace, actual resized pixels, device and encoder tiling. WildLlama
+keeps the still key independent of chapter text. Editing a prompt still
+invalidates text conditioning. Older servers use the narrower prompt key. A new seed
+always produces its own noise. Each entry uses at most 2 MiB of the shared
+cache and cannot evict an existing prompt to make space. Set
+`WILDIMAGE_H3_REFERENCE_CACHE=0` to skip this reuse.
+
+On SM120 the first two encoder stages can also fuse normalization, padding
+and direct convolution for video stills. Only the current plane is stored.
+The two zero history planes are supplied in registers, with the same FP32
+accumulation order. Split-K shapes retain GGML. To disable this path, set
+`WILDIMAGE_H3_STILL_CONV=0`. Run `minimax_encoder_border_test.cpp` to check
+the original multi-frame and the single-frame convolutions against GGML.
+
+Link `minimax_spatial_test.cpp` and `minimax_reference_test.cpp` with the
+patched runner objects. The spatial test compares CUDA RGB and FP32 overlap
+bytes against the host across one to three groups. Give the reference test
+a new temporary directory to check keys, budget, disabled mode and file
+cursors. Compare real clips with `minimax_video_parity.py` using identical
+seeds and settings, including a repeat with a different seed.

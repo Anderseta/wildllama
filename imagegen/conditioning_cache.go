@@ -235,26 +235,44 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	conditioningProfile.ID = ""
 	conditioningProfile.ModelID = ""
 	if request.Video != nil {
-		// Keep separate sessions for edits to a clip even when the opening
-		// frame is reused. Only the namespace digest reaches the runner.
-		// Native code still checks the final templated text and pixels.
 		conditioningProfile.ModelID = profile.ModelID
+	}
+	// Hash the same validated model and reference identities for both caches.
+	// The VAE runs before prompt conditioning, so a chapter edit only needs
+	// to invalidate the text cache. No model or image is read a second time.
+	namespace := func() (string, error) {
+		encoded, err := json.Marshal(struct {
+			Schema     int               `json:"schema"`
+			Runtime    string            `json:"runtime"`
+			Profile    Profile           `json:"profile"`
+			Components map[string]string `json:"components"`
+		}{1, runtimeRevision, conditioningProfile, components})
+		if err != nil {
+			return "", err
+		}
+		digest := sha256.Sum256(encoded)
+		return hex.EncodeToString(digest[:]), nil
+	}
+	var env []string
+	if request.Video != nil {
+		if profile.IsMiniMaxVideo() && request.VoiceReference == nil && len(request.ReferenceImages) > 0 {
+			still, err := namespace()
+			if err != nil {
+				return nil, err
+			}
+			env = append(env, "WILDIMAGE_CONDITION_STILL_NAMESPACE="+still)
+		}
+		// Keep the full video conditioning specific to the final prompts.
 		components["video-prompt"] = request.Prompt
 		components["video-negative"] = request.NegativePrompt
 	}
-	encoded, err := json.Marshal(struct {
-		Schema     int               `json:"schema"`
-		Runtime    string            `json:"runtime"`
-		Profile    Profile           `json:"profile"`
-		Components map[string]string `json:"components"`
-	}{1, runtimeRevision, conditioningProfile, components})
+	stamp, err := namespace()
 	if err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256(encoded)
-	return []string{
-		"WILDIMAGE_CONDITION_CACHE_DIR=" + directory,
-		"WILDIMAGE_CONDITION_NAMESPACE=" + hex.EncodeToString(digest[:]),
+	return append(env,
+		"WILDIMAGE_CONDITION_CACHE_DIR="+directory,
+		"WILDIMAGE_CONDITION_NAMESPACE="+stamp,
 		fmt.Sprintf("WILDIMAGE_CONDITION_CACHE_BYTES=%d", int64(config.ConditioningCacheMiB)<<20),
-	}, nil
+	), nil
 }

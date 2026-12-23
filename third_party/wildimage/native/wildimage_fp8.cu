@@ -402,6 +402,9 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
 }
 
 #include "core/wildimage_h3_epilogue.cuh"
+#if CUDART_VERSION >= 12000
+#include "core/wildimage_h3_spatial.cuh"
+#endif
 #include "core/wildimage_h3_border.cuh"
 #include "core/wildimage_h3_decoder.cuh"
 #include "core/wildimage_h3_audio.cuh"
@@ -412,6 +415,9 @@ static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* con
 
 void wildimage_register_fp8(ggml_backend_dev_t device) {
     wildimage_h3_epilogue::register_cuda(device);
+#if CUDART_VERSION >= 12000
+    wildimage_h3_spatial::device.store(&wildimage_h3_spatial::cuda_device, std::memory_order_release);
+#endif
     wildimage_h3_border::register_cuda(device);
     wildimage_h3_decoder::register_cuda(device);
     wildimage_h3_audio::register_cuda(device);

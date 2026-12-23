@@ -23,19 +23,21 @@ func TestMiniMaxVideoPromptNamespace(t *testing.T) {
 	profile := testProfile(t, dir)
 	profile.ModelID = MiniMaxVideoT2V
 	config := Config{WorkDir: filepath.Join(dir, "work"), ConditioningCacheMiB: 256}
-	cacheKey := func(r Request) string {
+	namespaces := func(r Request) []string {
 		t.Helper()
 		env, err := conditioningCacheEnvironment(context.Background(), config, profile, r, "native")
 		if err != nil {
 			t.Fatal(err)
 		}
-		return envValue(env, "WILDIMAGE_CONDITION_NAMESPACE")
+		return env
 	}
+	cacheKey := func(r Request) string { return envValue(namespaces(r), "WILDIMAGE_CONDITION_NAMESPACE") }
+	stillKey := func(r Request) string { return envValue(namespaces(r), "WILDIMAGE_CONDITION_STILL_NAMESPACE") }
 	req := Request{Video: &VideoOptions{Frames: 56, FPS: 24}}
 	key := cacheKey(req)
 	req.Video.Frames = 22
 	req.Seed++
-	if key == "" || cacheKey(req) != key || cacheKey(Request{}) == key {
+	if key == "" || stillKey(req) != "" || cacheKey(req) != key || cacheKey(Request{}) == key {
 		t.Fatal("identical video conditioning should be reusable and isolated from image templates")
 	}
 	profile.ModelID = MiniMaxVideoI2V
@@ -45,18 +47,29 @@ func TestMiniMaxVideoPromptNamespace(t *testing.T) {
 	putModel(t, ref, []byte("frame A"))
 	req.Prompt = "Scene\nVento à esquerda."
 	first := cacheKey(req)
+	still := stillKey(req)
+	if len(still) != 64 || still == first || stillKey(Request{ReferenceImages: req.ReferenceImages}) != "" {
+		t.Fatal("only videos with a still should receive an independent VAE namespace")
+	}
 	edited := req
 	edited.Prompt = "Scene\nVento à direita."
-	if cacheKey(edited) == first {
+	if cacheKey(edited) == first || stillKey(edited) != still {
 		t.Fatal("changing the second line with the same first frame must isolate video conditioning")
 	}
 	edited = req
 	edited.NegativePrompt = "rain"
-	if cacheKey(edited) == first || cacheKey(req) != first {
+	if cacheKey(edited) == first || cacheKey(req) != first || stillKey(edited) != still {
 		t.Fatal("negative prompt edits must be isolated without invalidating exact retries")
 	}
+	originalVAE := profile.VAE
+	profile.VAE = filepath.Join(dir, "alternate.vae")
+	putModel(t, profile.VAE, []byte("other VAE"))
+	if stillKey(req) == still {
+		t.Fatal("an encoder change must invalidate the still")
+	}
+	profile.VAE = originalVAE
 	putModel(t, ref, []byte("frame B"))
-	if first == key || cacheKey(req) == first {
+	if first == key || cacheKey(req) == first || stillKey(req) == still {
 		t.Fatal("a changed video reference must miss the previous conditioning namespace")
 	}
 }
@@ -245,7 +258,7 @@ func TestConditioningCacheDisabledAndInheritedEnvironmentIsolation(t *testing.T)
 			t.Fatal("disabled cache touched model files", value, err)
 		}
 	}
-	for _, key := range []string{"WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES"} {
+	for _, key := range []string{"WILDIMAGE_CONDITION_CACHE_DIR", "WILDIMAGE_CONDITION_NAMESPACE", "WILDIMAGE_CONDITION_STILL_NAMESPACE", "WILDIMAGE_CONDITION_CACHE_BYTES"} {
 		t.Setenv(key, "untrusted-parent-value")
 	}
 	for _, entry := range isolatedEnvironment(Config{WorkDir: t.TempDir(), RunnerPath: filepath.Join(t.TempDir(), "sd-cli")}, t.TempDir()) {

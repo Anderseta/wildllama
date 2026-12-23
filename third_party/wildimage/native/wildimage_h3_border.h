@@ -48,7 +48,7 @@ namespace wildimage_h3_border {
         const int32_t before = 1;
         if (count != 3 || !shape(in, 1, &before, out)) return false;
         const auto* n = in[0]->ne;
-        if (n[2] < 2 || n[2] > 17 || n[3] % 32 != 0 || n[3] > 2048) return false;
+        if (n[2] > 17 || n[3] % 32 != 0 || n[3] > 2048) return false;
         for (int i = 1; i < 3; ++i) {
             const auto* a = in[i];
             if (!a || a->type != GGML_TYPE_F32 || a->ne[0] != n[3] ||
@@ -87,10 +87,12 @@ namespace wildimage_h3_border {
     inline bool packed_shape(ggml_tensor* const* in, int count, const void*, ggml_ext_tensor_desc* out) {
         if (!frames_shape(in, count, nullptr, out)) return false;
         const auto* n = in[0]->ne;
-        if ((n[0] != 128 && n[0] != 256) || n[1] < 64 || n[1] > 256 || n[2] != 17 ||
+        if ((n[0] != 128 && n[0] != 256) || n[1] < 64 || n[1] > 256 ||
+            (n[2] != 1 && n[2] != 17) ||
             (n[3] != 128 && n[3] != 256)) return false;
         out->type = GGML_TYPE_F16;
         out->ne[0] = n[0] + 8;
+        if (n[2] == 1) out->ne[2] = 1; // The convolution supplies the two zero history planes.
         return true;
     }
 
@@ -102,10 +104,11 @@ namespace wildimage_h3_border {
         const auto ic = x->ne[3], oc = b->ne[0];
         if (x->type != GGML_TYPE_F16 || w->type != GGML_TYPE_F16 || b->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(b) || !ggml_is_vector(b) ||
-            (x->ne[0] != 136 && x->ne[0] != 264) || x->ne[1] < 66 || x->ne[1] > 258 || x->ne[2] != 19 ||
+            (x->ne[0] != 136 && x->ne[0] != 264) || x->ne[1] < 66 || x->ne[1] > 258 ||
+            (x->ne[2] != 1 && x->ne[2] != 19) ||
             (ic != 128 && ic != 256) || (oc != 128 && oc != 256) ||
             w->ne[0] != 3 || w->ne[1] != 3 || w->ne[2] != 3 || w->ne[3] != ic * oc) return false;
-        *out = {GGML_TYPE_F32, {x->ne[0] - 8, x->ne[1] - 2, x->ne[2] - 2, oc}};
+        *out = {GGML_TYPE_F32, {x->ne[0] - 8, x->ne[1] - 2, x->ne[2] == 1 ? 1 : 17, oc}};
         return true;
     }
 

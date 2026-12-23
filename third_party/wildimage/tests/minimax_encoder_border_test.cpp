@@ -110,8 +110,7 @@ static void compare_norm(ggml_backend_t cuda, int w, int h, int depth, int chann
 
 // Match GGML's 3D tensor-core accumulation and a separate float bias, not
 // just the spatial dimensions. Compare every output, including all four edges.
-static void compare_conv(ggml_backend_t cuda, int ic, int oc) {
-    constexpr int w = 128, h = 65, depth = 17;
+static void compare_conv(ggml_backend_t cuda, int ic, int oc, int w = 128, int h = 65, int depth = 17) {
     auto* ctx = ggml_init({4 << 20, nullptr, true});
     auto* x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w, h, depth, ic);
     auto* scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ic);
@@ -128,7 +127,18 @@ static void compare_conv(ggml_backend_t cuda, int ic, int oc) {
         return;
     }
     GGML_ASSERT(!wildimage_h3_border::convolve(ctx, cuda, x, scale, offset, x, bias));
-    auto* padded = wildimage_h3_border::norm_silu_pad(ctx, cuda, x, scale, offset);
+    ggml_tensor* padded;
+    if (depth == 1) {
+        GGML_ASSERT(actual->src[0]->ne[2] == 1);
+        auto* g = ggml_group_norm(ctx, ggml_reshape_4d(ctx, x, w, h, ic, 1), 32, 1e-6f);
+        g = ggml_mul_inplace(ctx, g, ggml_reshape_4d(ctx, scale, 1, 1, ic, 1));
+        g = ggml_add_inplace(ctx, g, ggml_reshape_4d(ctx, offset, 1, 1, ic, 1));
+        auto* activation = ggml_silu(ctx, ggml_reshape_4d(ctx, g, w, h, depth, ic));
+        padded = wildimage_h3_border::make(ctx, cuda, activation, 1);
+    } else {
+        padded = wildimage_h3_border::norm_silu_pad(ctx, cuda, x, scale, offset);
+    }
+    GGML_ASSERT(padded);
     auto* y = ggml_conv_3d_direct(ctx, kernel, padded, 1, 1, 1, 0, 0, 0, 1, 1, 1, ic, 1, oc);
     auto* expected = ggml_add_inplace(ctx, y, ggml_reshape_4d(ctx, bias, 1, 1, 1, oc));
     GGML_ASSERT(ggml_are_same_shape(expected, actual));
@@ -193,6 +203,9 @@ int main() {
     compare_norm(backend, 32, 32, 3, 1024);
     compare_norm(backend, 64, 64, 9, 128);
     compare_norm(backend, 128, 128, 17, 128);
+    compare_conv(backend, 128, 128, 256, 256, 1);
+    compare_conv(backend, 128, 256, 128, 128, 1);
+    compare_conv(backend, 256, 256, 128, 128, 1);
     compare_conv(backend, 128, 128);
     compare_conv(backend, 128, 256);
     compare_conv(backend, 256, 256);

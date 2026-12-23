@@ -1,0 +1,579 @@
+diff --git a/src/runtime/tiling.cpp b/src/runtime/tiling.cpp
+--- a/src/runtime/tiling.cpp
++++ b/src/runtime/tiling.cpp
+@@ -115,6 +115,16 @@
+     }
+ }
+ 
++void sd_tile_blend_weights(float* axis, int size, int before, int after) {
++    for (int i = 0; i < size; ++i) {
++        float f = 1.0f;
++        if (i < before) f = static_cast<float>(i) / before;
++        if (i >= size - after) f = static_cast<float>(size - i) / after;
++        f = std::clamp(f, 0.0f, 1.0f);
++        axis[i] = f * f * f * (f * (6.0f * f - 15.0f) + 10.0f);
++    }
++}
++
+ static void sd_tensor_merge_2d(const sd::Tensor<float>& input,
+                                sd::Tensor<float>* output,
+                                int x,
+@@ -145,19 +155,9 @@
+ 
+     // Spatial blend weights are shared by every channel and frame. Compute each
+     // axis once. Split wrapped rows at the seam so the inner loop is contiguous.
+-    const auto weights = [](int size, int before, int after) {
+-        std::vector<float> axis(size, 1.0f);
+-        for (int i = 0; i < size; ++i) {
+-            float f = 1.0f;
+-            if (i < before) f = static_cast<float>(i) / before;
+-            if (i >= size - after) f = static_cast<float>(size - i) / after;
+-            f = std::clamp(f, 0.0f, 1.0f);
+-            axis[i] = f * f * f * (f * (6.0f * f - 15.0f) + 10.0f);
+-        }
+-        return axis;
+-    };
+-    const auto wx = weights(static_cast<int>(in_width), overlap_left, overlap_right);
+-    const auto wy = weights(static_cast<int>(in_height), overlap_top, overlap_bottom);
++    std::vector<float> wx(in_width), wy(in_height);
++    sd_tile_blend_weights(wx.data(), static_cast<int>(in_width), overlap_left, overlap_right);
++    sd_tile_blend_weights(wy.data(), static_cast<int>(in_height), overlap_top, overlap_bottom);
+     const int64_t first = std::min(in_width, out_width - x);
+     for (int64_t plane = 0; plane < plane_count; ++plane) {
+         const int64_t out_plane = frames == total_frames ? plane
+@@ -244,6 +244,9 @@
+         int64_t t1       = ggml_time_ms();
+         sd::Tensor<float> input_tile;
+         auto read_input = [&] {
++            transfer.location = {tile_count, num_tiles, x.offset * scale_out, y.offset * scale_out,
++                                 x.overlap_before * scale_out, x.overlap_after * scale_out,
++                                 y.overlap_before * scale_out, y.overlap_after * scale_out};
+             sd_tensor_split_2d(input_tile, input, input_tile_width, input_tile_height, x.offset * scale_in, y.offset * scale_in);
+         };
+         read_input();
+@@ -291,14 +294,16 @@
+             }();
+             if (pipeline && replay) {
+                 transfer.next = [&] {
+-                    if (tile_count + 1 >= num_tiles) return false;
++                    const bool end = tile_count + 1 == num_tiles;
++                    if (end && (!transfer.delivered || !transfer.next_group || !transfer.next_group())) return false;
+                     const auto& tile = transfer.pixels;
+-                    if (tile.empty() || tile.dim() < 3 || !merge(tile, 0, tile.shape()[2])) {
++                    if (!transfer.delivered && (tile.empty() || tile.dim() < 3 || !merge(tile, 0, tile.shape()[2]))) {
+                         valid = false;
+                         return false;
+                     }
+                     ++tile_count;
+                     if (!silent) pretty_progress(tile_count, num_tiles, (ggml_time_ms() - t1) / 1000.0f);
++                    if (end) tile_count = 0;
+                     t1 = ggml_time_ms();
+                     x = tiles_x[tile_count % tiles_x.size()];
+                     y = tiles_y[tile_count / tiles_x.size()];
+@@ -311,6 +316,11 @@
+             const bool success = read_tile(input_tile, transfer);
+             transfer.next = {};
+             if (!success || !valid) return {};
++            if (transfer.delivered) {
++                if (tile_count + 1 == num_tiles && !silent)
++                    pretty_progress(num_tiles, num_tiles, (ggml_time_ms() - t1) / 1000.f);
++                return {};
++            }
+             transfer.wait();
+             if (transfer.pixels.empty() || transfer.pixels.dim() < 3 || !merge(transfer.pixels, 0, transfer.pixels.shape()[2])) return {};
+         } else {
+diff --git a/src/runtime/tiling.h b/src/runtime/tiling.h
+--- a/src/runtime/tiling.h
++++ b/src/runtime/tiling.h
+@@ -22,6 +22,14 @@
+ // A pipelined decoder can submit the next graph while the preceding tile
+ // blends on the CPU. Wait just before reusing the single host buffer.
+ struct TileReadback {
++    // A device reader may emit the complete sequence directly during
++    // replay, bypassing both the host tensor and the asynchronous merge.
++    struct Placement {
++        int index, count;
++        int x, y, left, right, top, bottom;
++    } location{};
++    std::function<bool()> next_group;
++    bool delivered = false;
+     sd::Tensor<float> pixels;
+     std::future<void> pending;
+     std::function<bool()> next;
+@@ -29,6 +37,8 @@
+         if (pending.valid()) pending.get();
+     }
+ };
++void sd_tile_blend_weights(float* axis, int size, int before, int after);
++
+ using TileReader = std::function<bool(const sd::Tensor<float>&, TileReadback&)>;
+ 
+ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -228,6 +228,8 @@
+ 
+     void GraphExecution::copy_data_to_backend_tensor(ggml_cgraph* gf) {
+         GGML_ASSERT(gf != nullptr);
++        auto* replay = task_.replay_scratch;
++        if (replay) replay->uploads.clear();
+         std::unordered_set<const ggml_tensor*> graph_tensor_set;
+         const int n_leafs = sd::ggml_graph_cut::leaf_count(gf);
+         const int n_nodes = ggml_graph_n_nodes(gf);
+@@ -274,6 +276,8 @@
+             }
+ 
+             ggml_backend_tensor_set(tensor, data, 0, ggml_nbytes(tensor));
++            if (replay && std::find(replay->immutable.begin(), replay->immutable.end(), tensor) == replay->immutable.end())
++                replay->uploads.emplace_back(tensor, data);
+         }
+     }
+ 
+@@ -961,16 +965,35 @@
+             }
+             sync_runtime_residency();
+             if (last) {
++                const bool replay = task_.next_inputs && no_return && read_outputs && !segmented && !is_multi_device() &&
++                                    !profile_diffusion && session_.cache_.outputs().empty() && task_.debug_tensors.empty() &&
++                                    !sd_get_backend_eval_callback();
++                auto* scratch = task_.replay_scratch;
++                if (replay && scratch && scratch->bytes && manager && sd_backend_is(session_.backend_, "CUDA")) {
++                    // Consult the same live weights, workspace, limit and safety
++                    // margin as the graph. No evictions for this optional path.
++                    auto* backend = session_.backend_;
++                    const DeviceMemoryRequest request{backend, session_.owner_id(), scratch->bytes,
++                                                      session_.resident_bytes(backend), session_.max_backend_bytes_};
++                    if (manager->inspect_compute_backend_capacity(request, {}).fits()) {
++                        wildimage_ram::OptionalWork optional;
++                        scratch->buffer.reset(ggml_backend_alloc_buffer(backend, scratch->bytes));
++                    }
++                }
+                 if (read_outputs && !read_outputs()) {
+                     return fail_segment("output finalization");
+                 }
+                 // Reuse a complete, already-resident graph only inside this
+                 // execution. A segmented plan may have retired earlier weights
+                 // or outputs. Never replay those plans or cache-producing tasks.
+-                if (task_.next_inputs && no_return && read_outputs && !segmented && !is_multi_device() && !profile_diffusion &&
+-                    session_.cache_.outputs().empty() && task_.debug_tensors.empty() && !sd_get_backend_eval_callback()) {
++                if (replay) {
+                     while (task_.next_inputs()) {
+-                        copy_data_to_backend_tensor(segment_graph);
++                        if (scratch) {
++                            for (const auto& input : scratch->uploads)
++                                ggml_backend_tensor_set(input.first, input.second, 0, ggml_nbytes(input.first));
++                        } else {
++                            copy_data_to_backend_tensor(segment_graph);
++                        }
+                         if (!execute_segment(segment_graph, n_threads, [] {}))
+                             return fail_segment("repeated execution");
+                         if (!read_outputs())
+diff --git a/src/core/execution_engine.h b/src/core/execution_engine.h
+--- a/src/core/execution_engine.h
++++ b/src/core/execution_engine.h
+@@ -18,6 +18,17 @@
+ #include "device_residency_manager.h"
+ 
+ namespace sd {
++    // Optional storage for a reader that consumes an entire graph replay.
++    // Never request it when a graph is segmented or another plan is needed.
++    struct ReplayScratch {
++        size_t bytes = 0;
++        // All replays reuse the graph and its input addresses. These
++        // inputs are graph outputs as well, hence live until replay ends.
++        std::vector<ggml_tensor*> immutable;
++        std::vector<std::pair<ggml_tensor*, const void*>> uploads;
++        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
++    };
++
+     struct ComputeTask {
+         std::string description;
+         ggml_cgraph* graph  = nullptr;
+@@ -32,6 +43,7 @@
+         // the same host storage and return true to run the allocated graph
+         // again. If replay is unavailable the caller handles the next item.
+         std::function<bool()> next_inputs;
++        ReplayScratch* replay_scratch = nullptr;
+     };
+ 
+     struct ComputeResult {
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -265,7 +265,8 @@
+                                                      bool auto_runner_end,
+                                                      bool no_return,
+                                                      const std::function<bool()>& read_outputs,
+-                                                     const std::function<bool()>& next_inputs) {
++                                                     const std::function<bool()>& next_inputs,
++                                                     sd::ReplayScratch* replay_scratch) {
+     last_compute_status_ = GGML_STATUS_FAILED;
+     if (graph_active_) {
+         LOG_ERROR("%s does not support reentrant graph execution", get_desc().c_str());
+@@ -316,6 +317,7 @@
+         task.no_return       = no_return;
+         task.read_outputs    = read_outputs;
+         task.next_inputs     = next_inputs;
++        task.replay_scratch  = replay_scratch;
+         auto result          = execution_engine_->execute(execution_session_, task);
+         last_compute_status_ = result.status;
+         success              = result.status == GGML_STATUS_SUCCESS;
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -292,7 +292,8 @@
+                                              bool auto_runner_end                      = true,
+                                              bool no_return                            = false,
+                                              const std::function<bool()>& read_outputs = {},
+-                                             const std::function<bool()>& next_inputs  = {});
++                                             const std::function<bool()>& next_inputs  = {},
++                                             sd::ReplayScratch* replay_scratch = nullptr);
+ 
+     ggml_status last_compute_status() const { return last_compute_status_; }
+ 
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -14,8 +14,10 @@
+ #include "model/common/rope.hpp"
+ #include "model/diffusion/dit.hpp"
+ #include "core/wildimage_h3_frames.h"
++#include "core/wildimage_h3_reference.h"
+ #include "core/wildimage_h3_border.h"
+ #include "core/wildimage_h3_epilogue.h"
++#include "core/wildimage_h3_spatial.h"
+ #include "core/wildimage_h3_decoder.h"
+ #include "core/wildimage_h3_rope.h"
+ #include "model/vae/minimax_h3_sol_attention.hpp"
+@@ -142,25 +144,27 @@
+         explicit TemporalGroupNorm(int64_t channels)
+             : GroupNorm(32, channels, 1e-6f, true) {}
+ 
+-        bool use_frame_groups(GGMLRunnerContext* ctx, ggml_tensor* x) const {
++        bool use_frame_groups(GGMLRunnerContext* ctx, ggml_tensor* x, bool still = false) const {
+             static const bool batch = [] {
+                 const auto* s = std::getenv("WILDIMAGE_H3_FRAME_GROUPS");
+                 return !s || s[0] != '0';
+             }();
+             return batch && ctx->backend && x->type == GGML_TYPE_F32 &&
+-                   x->ne[2] > 1 && x->ne[2] <= 17 && x->ne[3] == num_channels &&
++                   (x->ne[2] > 1 || (still && x->ne[2] == 1)) && x->ne[2] <= 17 && x->ne[3] == num_channels &&
+                    num_channels % num_groups == 0 && ggml_nelements(x) <= INT32_MAX &&
+                    sd_backend_is(ctx->backend, "CUDA");
+         }
+ 
+-        ggml_tensor* convolve(GGMLRunnerContext* ctx, ggml_tensor* x, CausalConv3d& conv) {
+-#ifndef SD_USE_UPSTREAM_GGML
+-            if (use_frame_groups(ctx, x) && affine && !ctx->weight_adapter && num_groups == 32 &&
++        ggml_tensor* convolve(GGMLRunnerContext* ctx, ggml_tensor* x, CausalConv3d& conv, bool still = false) {
++#ifndef SD_USE_UPSTREAM_GGML
++            if (use_frame_groups(ctx, x, still) && affine && !ctx->weight_adapter && num_groups == 32 &&
+                 eps == 1e-6f && conv.temporal_padding == std::tuple{1, 1, 1}) {
+                 if (auto* y = conv.from_normalized(ctx, x, params["weight"], params["bias"])) return y;
+-                if (auto* padded = wildimage_h3_border::norm_silu_pad(ctx->ggml_ctx, ctx->backend, x,
+-                                                                      params["weight"], params["bias"])) {
+-                    return conv.Conv3d::forward(ctx, padded);
++                if (!still) {
++                    if (auto* padded = wildimage_h3_border::norm_silu_pad(ctx->ggml_ctx, ctx->backend, x,
++                                                                          params["weight"], params["bias"])) {
++                        return conv.Conv3d::forward(ctx, padded);
++                    }
+                 }
+             }
+ #endif
+@@ -263,13 +267,13 @@
+             }
+         }
+ 
+-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, bool still) {
+             auto norm1 = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm1"]);
+             auto norm2 = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm2"]);
+             auto conv1 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv1"]);
+             auto conv2 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv2"]);
+-            auto h     = norm1->convolve(ctx, x, *conv1);
+-            h          = norm2->convolve(ctx, h, *conv2);
++            auto h     = norm1->convolve(ctx, x, *conv1, still);
++            h          = norm2->convolve(ctx, h, *conv2, still);
+             if (in_channels != out_channels) {
+                 x = std::dynamic_pointer_cast<CausalConv3d>(blocks["nin_shortcut"])->forward(ctx, x);
+             }
+@@ -315,13 +319,13 @@
+                                                                 std::tuple{1, 1, 1});
+         }
+ 
+-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, bool still) {
+             x = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv_in"])->forward(ctx, x);
+             for (int level = 0; level < levels; ++level) {
+                 for (int block = 0; block < 2; ++block) {
+                     x = std::dynamic_pointer_cast<ResnetBlock3D>(
+                             blocks["down." + std::to_string(level) + ".block." + std::to_string(block)])
+-                            ->forward(ctx, x);
++                            ->forward(ctx, x, still && level < 2);
+                 }
+                 auto downsample = blocks.find("down." + std::to_string(level) + ".downsample");
+                 if (downsample != blocks.end()) {
+@@ -718,7 +722,12 @@
+                                     pixel_std);
+             auto encoder = std::dynamic_pointer_cast<Encoder>(blocks["encoder"]);
+             auto quant   = std::dynamic_pointer_cast<Conv3d>(blocks["quant_conv"]);
+-            auto moments = quant->forward(ctx, encoder->forward(ctx, pixels));
++            static const bool still_conv = [] {
++                const char* v = std::getenv("WILDIMAGE_H3_STILL_CONV");
++                return !v || v[0] != '0';
++            }();
++            const bool still = still_conv && !single_frame && pixels->ne[2] == 1;
++            auto moments = quant->forward(ctx, encoder->forward(ctx, pixels, still));
+             return single_frame ? moments : ggml_ext_slice(ctx, moments, 3, 0, 24);
+         }
+ 
+@@ -866,6 +875,27 @@
+                 return {};
+             }
+             if (input.shape()[2] == 1) {
++                wildimage_h3_reference::Cache memo;
++                if (config.patch_size_t == 4 && !config.sol && !circular_x && !circular_y &&
++                    !circular_x_enabled && !circular_y_enabled && !tiling.extra_tiling_args &&
++                    wildimage_ram::budget().stage_components && std::getenv("WILDLLAMA_VIDEO_PROGRESS") &&
++                    !sd_get_backend_eval_callback() && memo.enabled() && sd_backend_is(runtime_backend, "CUDA")) {
++                    int tile_w, tile_h;
++                    float overlap;
++                    const auto dev = ggml_backend_get_device(runtime_backend);
++                    const auto scale = get_scale_factor();
++                    if (dev && scale == 16 && get_tile_sizes(tile_w, tile_h, overlap, tiling,
++                                                            input.shape()[0] / scale, input.shape()[1] / scale)) {
++                        const wildimage_h3_reference::Settings settings{tile_w, tile_h, overlap,
++                            conv2d_direct_enabled, conv3d_direct_enabled, ggml_backend_name(runtime_backend),
++                            ggml_backend_dev_description(dev)};
++                        sd::Tensor<float> cached;
++                        if (memo.load(input, settings, cached)) {
++                            LOG_INFO("MiniMax H3 reused still VAE encoding before visual noise");
++                            return cached;
++                        }
++                    }
++                }
+                 auto encoded = VAE::encode(n_threads, input, tiling, circular_x, circular_y);
+                 if (!encoded.empty() && encoded.shape()[2] > 1) {
+                     encoded = sd::ops::slice(encoded,
+@@ -873,6 +903,7 @@
+                                              encoded.shape()[2] - 1,
+                                              encoded.shape()[2]);
+                 }
++                if (memo.save(encoded)) LOG_VERBOSE("MiniMax H3 cached still VAE encoding");
+                 return encoded;
+             }
+ 
+@@ -1046,20 +1077,39 @@
+             GGML_ASSERT(plan.tiles.size() == static_cast<size_t>(num_chunks));
+             bool device_tiles = false;
+ #ifndef SD_USE_UPSTREAM_GGML
++            int spatial_w = 0, spatial_h = 0;
++            float spatial_overlap = 0.f;
++            bool spatial_tiles = false;
+             // Tiny frames are cheaper to read in one transfer and pack on the host.
+             const int64_t scale = get_scale_factor();
+             if (packed && !circular_x && !circular_y && !circular_x_enabled && !circular_y_enabled &&
+                 x.shape()[0]*x.shape()[1]*scale*scale >= 4096 && sd_backend_is(runtime_backend, "CUDA")) {
+-                // Spatial overlaps are still accumulated on the host. Only bypass the
+-                // spatial planner when its identity (one full tile) branch applies.
+-                int w,h; float spatial_overlap;
+-                device_tiles = !tiling.enabled || (get_tile_sizes(w,h,spatial_overlap,tiling,x.shape()[0],x.shape()[1]) &&
+-                              w >= x.shape()[0] && h >= x.shape()[1]);
++                device_tiles = !tiling.enabled;
++                if (tiling.enabled && get_tile_sizes(spatial_w, spatial_h, spatial_overlap, tiling, x.shape()[0], x.shape()[1])) {
++                    device_tiles = spatial_w >= x.shape()[0] && spatial_h >= x.shape()[1];
++                    const auto enabled = [](const char* name) {
++                        const auto* value = std::getenv(name);
++                        return !value || value[0] != '0';
++                    };
++                    spatial_tiles = !device_tiles && config.patch_size_t == 4 && !config.sol && !tiling.temporal_tiling &&
++                                    wildimage_h3_spatial::device.load() && enabled("WILDIMAGE_H3_SPATIAL_MERGE") &&
++                                    enabled("WILDIMAGE_H3_TILE_REPLAY") && enabled("WILDIMAGE_H3_TILE_PIPELINE") &&
++                                    enabled("WILDIMAGE_H3_SPATIAL_FRAMES");
++                }
+             }
+ #endif
+             const bool report_blocks = packed && std::getenv("WILDLLAMA_VIDEO_PROGRESS");
+             int block_number = 0;
+-            for (const auto& tile : plan.tiles) {
++            sd::Tensor<float> window;
++#ifndef SD_USE_UPSTREAM_GGML
++            // Keep the same graph and the FP32 transition in the same allocation
++            // only for full, identical decoder groups. The CPU path advances one
++            // group at a time if a scratch reservation is declined.
++            const bool chain = spatial_tiles && num_chunks > 1 && expected_frames == num_chunks * 17 + 5 &&
++                std::all_of(plan.tiles.begin(), plan.tiles.end(), [](const auto& part) { return part.end - part.start == 7; });
++#endif
++            for (size_t index = 0; index < plan.tiles.size(); ++index) {
++                const auto& tile = plan.tiles[index];
+                 if (report_blocks) LOG_INFO("wildvideo h3 block %d/%d", ++block_number, int(plan.tiles.size()));
+                 auto run = [&](const sd::Tensor<float>& chunk) {
+                     if (device_tiles) {
+@@ -1078,7 +1128,41 @@
+                         // byte output. Retry this chunk with the original host path.
+                         device_tiles = false;
+                     }
+-                    auto decoded = VAE::decode(n_threads, chunk, tiling, true, circular_x, circular_y, silent, false);
++                    sd::Tensor<float> decoded;
++#ifndef SD_USE_UPSTREAM_GGML
++                    if (spatial_tiles && chunk.shape()[2] == 7) {
++                        DeviceTile dst{*packed, overlap, expected_frames, written, tile.last};
++                        const int w = int(chunk.shape()[0] * scale), h = int(chunk.shape()[1] * scale);
++                        // Use the original offsets, input extraction and progress callbacks.
++                        // A declined scratch reservation uses the original host reader
++                        // for the very same graph and tile, without repeating the VAE.
++                        decoded = process_tiles_2d(chunk, w, h, int(scale), spatial_w, spatial_h, spatial_overlap,
++                            false, false, {}, silent, {}, [&](const sd::Tensor<float>& part, TileReadback& reader) {
++                                if (chain && !tile.last) {
++                                    reader.next_group = [&] {
++                                        if (!dst.complete || dst.last || index + 1 >= plan.tiles.size()) return false;
++                                        const auto& next = plan.tiles[++index];
++                                        if (report_blocks) LOG_INFO("wildvideo h3 block %d/%d", ++block_number, int(plan.tiles.size()));
++                                        window = temporal_window(x, next.start, next.end);
++                                        dst.last = next.last;
++                                        dst.complete = false;
++                                        return true;
++                                    };
++                                }
++                                compute_chunk(n_threads, part, true, &dst, &reader, w, h);
++                                reader.next_group = {};
++                                return last_compute_status() == GGML_STATUS_SUCCESS;
++                            });
++                        if (dst.read_started) {
++                            if (!dst.complete || last_compute_status() != GGML_STATUS_SUCCESS) return false;
++                            written = dst.written;
++                            return true;
++                        }
++                    } else
++#endif
++                    {
++                        decoded = VAE::decode(n_threads, chunk, tiling, true, circular_x, circular_y, silent, false);
++                    }
+                     // A regular 4-frame patch decoder cannot return 22 frames.
+                     // Only the spatial reader packs that layout. Single-tile,
+                     // segmented and unsupported paths may still return 28.
+@@ -1086,8 +1170,9 @@
+                                          chunk.shape()[2] == 7 && decoded.shape()[2] == spatial_frames;
+                     return store(decoded, tile.last, expected_frames, written, overlap, compact);
+                 };
+-                const bool ok = (tile.start == 0 && tile.end == x.shape()[2])
+-                    ? run(x) : run(temporal_window(x, tile.start, tile.end));
++                const bool single = tile.start == 0 && tile.end == x.shape()[2];
++                if (!single) window = temporal_window(x, tile.start, tile.end);
++                const bool ok = run(single ? x : window);
+                 if (!ok) {
+                     runner_end();
+                     return false;
+@@ -1137,7 +1222,8 @@
+         }
+ 
+         sd::Tensor<float> compute_chunk(int n_threads, const sd::Tensor<float>& z, bool decode_graph,
+-                                        DeviceTile* dst, TileReadback* transfer = nullptr) {
++                                        DeviceTile* dst, TileReadback* transfer = nullptr,
++                                        int canvas_w = 0, int canvas_h = 0) {
+             const auto reshaped = z.dim() == 5 ? sd::Tensor<float>() : ensure_video_shape(z);
+             const auto& input = z.dim() == 5 ? z : reshaped;
+             std::unique_ptr<SolAttentionPlan> sol_plan;
+@@ -1163,6 +1249,7 @@
+                     }
+                 }
+             }
++            sd::ReplayScratch scratch;
+             ggml_tensor* spatial = nullptr;
+             ggml_tensor* packed = nullptr;
+             int width = 0, height = 0;
+@@ -1189,9 +1276,15 @@
+                     if (transfer) {
+                         spatial = out;
+                         ggml_set_output(out);
+-                    }
+-#ifndef SD_USE_UPSTREAM_GGML
+-                    if (dst) {
++                        if (dst && scratch.bytes) {
++                            // These three read-only inputs are identical on every
++                            // tile. Keep their storage live across the replay.
++                            scratch.immutable = {pe, mean, std};
++                            for (auto* tensor : scratch.immutable) ggml_set_output(tensor);
++                        }
++                    }
++#ifndef SD_USE_UPSTREAM_GGML
++                    if (dst && !transfer) {
+                         const int64_t previous = dst->previous.empty() ? 0 : dst->previous.shape()[2];
+                         layout = tile_layout(out->ne[2], previous, dst->total-dst->written, dst->last);
+                         const int carry = dst->last ? 0 : int(std::min<int64_t>(layout.tail,5));
+@@ -1212,10 +1305,64 @@
+                 return graph;
+             };
+             if (transfer) {
++#ifndef SD_USE_UPSTREAM_GGML
++                using namespace wildimage_h3_spatial;
++                const auto* impl = device.load();
++                Layout canvas{};
++                if (dst && impl && transfer->next && transfer->location.index == 0 && transfer->location.count > 1) {
++                    const int previous = dst->previous.empty() ? 0 : int(dst->previous.shape()[2]);
++                    const auto range = tile_layout(28, previous, dst->total - dst->written, dst->last);
++                    canvas = {canvas_w, canvas_h, int(input.shape()[0] * get_scale_factor()),
++                              int(input.shape()[1] * get_scale_factor()), int(range.keep), int(range.append),
++                              int(range.blend), dst->last ? 0 : 5};
++                    if (previous == canvas.blend) scratch.bytes = canvas.bytes();
++                }
++#endif
+                 GGMLRunner::compute(get_graph, n_threads, false, true, [&] {
+                     if (!spatial || !spatial->buffer || spatial->type != GGML_TYPE_F32 || !ggml_is_contiguous(spatial))
+                         return false;
+                     transfer->wait();
++#ifndef SD_USE_UPSTREAM_GGML
++                    if (scratch.buffer && !transfer->delivered &&
++                        (ggml_backend_buffer_is_host(scratch.buffer.get()) ||
++                         ggml_backend_buffer_get_type(spatial->buffer) != ggml_backend_buffer_get_type(scratch.buffer.get())))
++                        scratch.buffer.reset();
++                    if (scratch.buffer) {
++                        const auto& loc = transfer->location;
++                        if (loc.index == 0 && transfer->delivered) {
++                            canvas.blend = border;
++                            canvas.append = dst->last ? border : 0;
++                            canvas.carry = dst->last ? 0 : border;
++                        }
++                        Placement pos{loc.x, loc.y, loc.left, loc.right, loc.top, loc.bottom};
++                        auto* base = static_cast<uint8_t*>(ggml_backend_buffer_get_base(scratch.buffer.get()));
++                        if (!base || !pos.valid(canvas) || canvas.bytes() > scratch.bytes) return false;
++                        sd_tile_blend_weights(pos.wx, canvas.w, pos.left, pos.right);
++                        sd_tile_blend_weights(pos.wy, canvas.h, pos.top, pos.bottom);
++                        const float* previous = !transfer->delivered && canvas.blend ? dst->previous.data() : nullptr;
++                        dst->read_started = transfer->delivered = true;
++                        if (!impl->merge(runtime_backend, spatial, base, canvas, pos, previous)) return false;
++                        if (loc.index + 1 < loc.count) return true;
++                        const auto* tail = base + canvas.strip();
++                        const auto* rgb = tail + canvas.boundary();
++                        const int count = canvas.keep + canvas.append;
++                        for (int f = 0; f < count; ++f) {
++                            if (!dst->output.append_rgb(canvas.width, canvas.height, dst->total, [&](uint8_t* frame, size_t length) {
++                                    if (!impl->read(runtime_backend, frame, rgb + f * length, length))
++                                        throw std::runtime_error("H3 CUDA frame readback failed");
++                                })) return false;
++                        }
++                        if (canvas.carry && !transfer->next_group) {
++                            dst->previous.resize({canvas.width, canvas.height, canvas.carry, 3, 1});
++                            if (!impl->read(runtime_backend, dst->previous.data(), tail, canvas.boundary())) return false;
++                        } else dst->previous = {};
++                        dst->written += count;
++                        dst->complete = dst->last ? dst->written == dst->total : dst->written < dst->total;
++                        LOG_VERBOSE("MiniMax H3 assembled %d spatial tiles on CUDA (%.2f MiB scratch)", loc.count,
++                                    scratch.bytes / 1048576.0);
++                        return dst->complete;
++                    }
++#endif
+                     auto& pixels = transfer->pixels;
+                     static const bool compact = [] {
+                         const char* opt = std::getenv("WILDIMAGE_H3_SPATIAL_FRAMES");
+@@ -1232,7 +1379,7 @@
+                         ggml_backend_tensor_get(spatial, pixels.data(), 0, ggml_nbytes(spatial));
+                     }
+                     return true;
+-                }, z.dim() == 5 ? transfer->next : std::function<bool()>{});
++                }, z.dim() == 5 ? transfer->next : std::function<bool()>{}, &scratch);
+                 return {};
+             }
+             if (dst) {

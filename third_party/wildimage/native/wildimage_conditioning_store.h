@@ -17,6 +17,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#if defined(_MSC_VER)
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#endif
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -94,7 +98,22 @@ public:
     }
 };
 
-inline Digest sha256(const void* data, size_t size) { SHA256 h; h.update(data,size); return h.finish(); }
+inline Digest sha256(const void* data, size_t size) {
+#if defined(_WIN32) && defined(_MSC_VER) && defined(BCRYPT_SHA256_ALG_HANDLE)
+    // Keep the same on-disk checksums. Use Windows' one-shot implementation
+    // for large video cache entries and retain the portable reader on failure.
+    if (size >= 65536 && size <= UINT32_MAX && std::getenv("WILDLLAMA_VIDEO_PROGRESS")) {
+        Digest digest{};
+        auto* input = static_cast<PUCHAR>(const_cast<void*>(data));
+        if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, input, static_cast<ULONG>(size),
+                       digest.data(), static_cast<ULONG>(digest.size())) == 0)
+            return digest;
+    }
+#endif
+    SHA256 h;
+    h.update(data,size);
+    return h.finish();
+}
 inline std::string hex(const Digest& digest) {
     static constexpr char alphabet[] = "0123456789abcdef";
     std::string result(64,'0');
@@ -267,7 +286,7 @@ class Store {
         fs::create_directories(config_.directory,ec);
         return !ec && safe_directory(config_.directory) && lock.acquire(config_.directory);
     }
-    bool prune(uint64_t limit,const fs::path& keep={}) const {
+    bool prune(uint64_t limit,const fs::path& keep={},bool evict=true) const {
         std::vector<Entry> entries;
         uint64_t total=0;
         std::error_code ec;
@@ -285,6 +304,7 @@ class Store {
             }
             const auto used=fs::last_write_time(path,ec); if(ec || total>UINT64_MAX-size) return false;
             entries.push_back({path,size,used}); total+=size;
+            if(!evict && (total>limit || entries.size()>=4096)) return false;
             if(entries.size()>4096) {
                 auto oldest=std::min_element(entries.begin(),entries.end(),[&](const Entry& a,const Entry& b){
                     if(a.path==keep) return false;
@@ -320,7 +340,7 @@ public:
             if(safe_regular(path(key))) fs::remove(path(key),ec);
         } catch(...) {}
     }
-    bool load(const std::string& key,Bytes& payload) const noexcept {
+    bool load(const std::string& key,Bytes& payload,size_t max_payload=entry_max_bytes) const noexcept {
         try {
             if(!valid_key(key)) return false;
             Lock lock; if(!prepare(lock)) return false;
@@ -329,6 +349,7 @@ public:
             File file; if(!file.open(source,0)) return false;
             const uint64_t size=file.size();
             bool valid=size>=envelope_bytes && size<=config_.entry_limit();
+            if (valid && size - envelope_bytes > max_payload) return false;
             std::array<uint8_t,envelope_bytes> header{};
             if(valid) valid=file.read(header.data(),header.size()) && std::memcmp(header.data(),"WICOND01",8)==0 && get64(header.data()+8)==size-envelope_bytes;
             const auto key_digest=sha256(key.data(),key.size());
@@ -343,7 +364,7 @@ public:
             payload=std::move(bytes); return true;
         } catch(...) {return false;}
     }
-    bool save(const std::string& key,const Bytes& payload) const noexcept {
+    bool save(const std::string& key,const Bytes& payload,bool evict=true) const noexcept {
         fs::path temporary;
         try {
             if(!valid_key(key)||!config_.enabled() || payload.size()>config_.entry_limit()-envelope_bytes) return false;
@@ -353,7 +374,7 @@ public:
             if(fs::exists(fs::symlink_status(target,ec))) return false;
             if(ec && ec!=std::errc::no_such_file_or_directory) return false;
             const uint64_t size=payload.size()+envelope_bytes;
-            if(!prune(config_.budget-size)) return false;
+            if(!prune(config_.budget-size,{},evict)) return false;
             static std::atomic<uint64_t> serial{0};
 #ifdef _WIN32
             const uint64_t process=GetCurrentProcessId();

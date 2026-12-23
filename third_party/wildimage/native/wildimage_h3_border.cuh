@@ -98,7 +98,7 @@ namespace wildimage_h3_border {
         if (threadIdx.x == 0) dst[t * 32 + group] = make_float2(mean, rsqrtf(fmaf(squared, 1.f / size, 1e-6f)));
     }
 
-    template<class T>
+    template<bool Still = false, class T>
     static __global__ void frame_output(const float* __restrict__ x, const float* weight, const float* bias,
                                         const float2* stats, T* __restrict__ dst, int w, int h) {
         const int stride = w + (sizeof(T) == 2 ? 8 : 2);
@@ -107,12 +107,14 @@ namespace wildimage_h3_border {
         if (i >= area) return;
         const int t = int(blockIdx.y), c = int(blockIdx.z), depth = int(gridDim.y);
         float value = 0.f;
-        if (t >= 2 && i % stride < w + 2) {
+        if ((Still || t >= 2) && i % stride < w + 2) {
             const int a = i % stride - 1, b = i / stride - 1;
             const int u = a < 0 ? 1 : a == w ? w - 2 : a;
             const int v = b < 0 ? 1 : b == h ? h - 2 : b;
-            const float in = x[((c * (depth - 2) + t - 2) * h + v) * w + u];
-            const float2 pair = stats[(t - 2) * 32 + c / (int(gridDim.z) / 32)];
+            const int frame = Still ? 0 : t - 2;
+            const int plane = Still ? c : c * (depth - 2) + frame;
+            const float in = x[(plane * h + v) * w + u];
+            const float2 pair = stats[frame * 32 + c / (int(gridDim.z) / 32)];
             // The old graph wrote a float after normalization and again after
             // multiplication. Do not contract those roundings into an FMA.
             const float norm = __fmul_rn(in - pair.x, pair.y);
@@ -133,8 +135,10 @@ namespace wildimage_h3_border {
         const auto status = cudaGetLastError();
         if (status != cudaSuccess) return status;
         const int stride = width + (pack ? 8 : 2);
-        const dim3 grid((stride * (height + 2) + 255) / 256, depth + 2, channels);
-        if (pack) frame_output<<<grid, 256, 0, stream>>>(x, w, b, stats, static_cast<half*>(out), width, height);
+        const bool still = pack && depth == 1;
+        const dim3 grid((stride * (height + 2) + 255) / 256, still ? 1 : depth + 2, channels);
+        if (still) frame_output<true><<<grid, 256, 0, stream>>>(x, w, b, stats, static_cast<half*>(out), width, height);
+        else if (pack) frame_output<<<grid, 256, 0, stream>>>(x, w, b, stats, static_cast<half*>(out), width, height);
         else frame_output<<<grid, 256, 0, stream>>>(x, w, b, stats, static_cast<float*>(out), width, height);
         return cudaGetLastError();
     }
@@ -172,10 +176,19 @@ namespace wildimage_h3_border {
                node->type == out.type && ggml_is_contiguous(node) && !std::memcmp(node->ne, out.ne, sizeof(out.ne));
     }
 
-    static bool conv_supported(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+    static bool conv_supported(ggml_backend_dev_t device, const ggml_tensor* node, void*) {
         ggml_ext_tensor_desc out{};
-        return !node->src[3] && !node->view_src && conv_shape(node->src, 3, nullptr, &out) &&
-               node->type == out.type && ggml_is_contiguous(node) && !std::memcmp(node->ne, out.ne, sizeof(out.ne));
+        if (node->src[3] || node->view_src || !conv_shape(node->src, 3, nullptr, &out) ||
+            node->type != out.type || !ggml_is_contiguous(node) || std::memcmp(node->ne, out.ne, sizeof(out.ne))) return false;
+        if (out.ne[2] == 1) {
+            // Match GGML's unsplit reduction only. On larger GPUs a small
+            // tile can use split-K and a different FP32 accumulation order.
+            const auto info = sd_cuda::cuda_device_info(device);
+            int sm = 0;
+            if (info.device < 0 || cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, info.device) != cudaSuccess ||
+                sm <= 0 || (out.ne[0] * out.ne[1] / 64) * (out.ne[3] / 64) < 8 * sm) return false;
+        }
+        return true;
     }
 
     static ggml_status conv_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
@@ -218,7 +231,7 @@ namespace wildimage_h3_border {
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, info.device) != cudaSuccess ||
             major != 12 || minor != 0) return;
         cudaFuncAttributes attributes{};
-        if (cudaFuncGetAttributes(&attributes, h3conv::direct) != cudaSuccess || attributes.ptxVersion < 80) return;
+        if (cudaFuncGetAttributes(&attributes, h3conv::direct<false>) != cudaSuccess || attributes.ptxVersion < 80) return;
         d.name = "wildimage.h3_packed_frames.cuda.v1";
         d.custom_op = packed_op();
         d.supports = packed_supported;

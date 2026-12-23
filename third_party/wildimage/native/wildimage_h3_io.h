@@ -61,6 +61,7 @@ inline bool device_buffer(ggml_backend_buffer_t buffer) {
 struct MappedCursor {
     const MmapWrapper* mapped = nullptr;
     std::unique_ptr<void, decltype(&CloseHandle)> cursor{nullptr, &CloseHandle};
+    size_t next_offset = SIZE_MAX;
 
     bool read(const MmapWrapper& source, size_t offset, uint8_t* dest, size_t bytes) {
         if (!dest || !bytes || bytes > MAXDWORD || offset > INT64_MAX ||
@@ -68,13 +69,21 @@ struct MappedCursor {
         if (mapped != &source) {
             cursor.reset(source.reopen_for_read());
             mapped = &source;
+            next_offset = SIZE_MAX;
         }
         if (!cursor) return false;
-        LARGE_INTEGER pos{};
-        pos.QuadPart = static_cast<LONGLONG>(offset);
+        // Each worker owns its reopened handle. A full synchronous read
+        // already positioned it at the start of the next contiguous strip.
+        if (offset != next_offset) {
+            LARGE_INTEGER pos{};
+            pos.QuadPart = static_cast<LONGLONG>(offset);
+            next_offset = SIZE_MAX;
+            if (!SetFilePointerEx(cursor.get(), pos, nullptr, FILE_BEGIN)) return false;
+        }
         DWORD got = 0;
-        return SetFilePointerEx(cursor.get(), pos, nullptr, FILE_BEGIN) &&
-               ReadFile(cursor.get(), dest, static_cast<DWORD>(bytes), &got, nullptr) && got == bytes;
+        const bool ok = ReadFile(cursor.get(), dest, static_cast<DWORD>(bytes), &got, nullptr) && got == bytes;
+        next_offset = ok ? offset + bytes : SIZE_MAX;
+        return ok;
     }
 };
 
