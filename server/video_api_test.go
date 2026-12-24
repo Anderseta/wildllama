@@ -662,6 +662,53 @@ func TestMiniMaxVideoVoicePrivateAndIdempotent(t *testing.T) {
 	require.Nil(t, job.voiceReference)
 }
 
+func TestMiniMaxTinyIndependentInstall(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	svc.transferStarted = true
+	base := defaultMiniMaxVideoProfile()
+	base.Diffusion = filepath.Join(svc.root, "original.safetensors")
+	base.Width, base.Height, base.Frames, base.Reserve = 768, 1024, 141, 64
+	base.AttentionBackend = imagegen.MiniMaxAttentionFlash4
+	require.NoError(t, writeImageJSON(svc.videoProfilePath("i2v", base.Recipe), base))
+	tiny := imagegen.MiniMaxTinyPackageID
+	url := "/api/videos/config?mode=i2v&recipe=" + tiny
+	get := imageTestHTTP(router, "GET", url, nil, "")
+	require.Equal(t, 200, get.Code)
+	var info struct {
+		Profile    videoProfile
+		Components []imagegen.Component
+	}
+	require.NoError(t, json.Unmarshal(get.Body.Bytes(), &info))
+	require.Equal(t, imagegen.MiniMaxVideoComponentsFor(tiny), info.Components)
+	require.Equal(t, tiny, info.Profile.Recipe)
+	require.Empty(t, info.Profile.Diffusion)
+	require.Equal(t, base.Width, info.Profile.Width)
+	require.Equal(t, base.Reserve, info.Profile.Reserve)
+	require.Equal(t, base.AttentionBackend, info.Profile.AttentionBackend)
+	require.Equal(t, imagegen.MiniMaxTinyI2V, info.Profile.runtimeProfile("i2v").ModelID)
+	require.True(t, info.Profile.runtimeProfile("t2v").IsMiniMaxVideoT2V())
+	for _, recipe := range []string{base.Recipe, tiny} {
+		body, err := json.Marshal(map[string]string{"request_id": recipe})
+		require.NoError(t, err)
+		res := imageTestHTTP(router, "POST", "/api/videos/install?mode=t2v&recipe="+recipe, body, "application/json")
+		require.Equal(t, 202, res.Code, res.Body.String())
+	}
+	require.Len(t, svc.jobs, 2)
+	job := svc.jobs[1]
+	require.Equal(t, tiny, job.ModelID)
+	files := map[string]string{"diffusion": filepath.Join(svc.root, "tiny.safetensors"), "text_encoder": "shared.gguf", "vae": "video.safetensors", "audio_vae": "audio.safetensors"}
+	require.NoError(t, svc.applyVideoPackage(job, files))
+	for _, mode := range []string{"t2v", "i2v"} {
+		got, err := svc.loadVideoRecipe(mode, tiny)
+		require.NoError(t, err)
+		require.Equal(t, files["diffusion"], got.Diffusion)
+		original, err := svc.loadVideoRecipe(mode, base.Recipe)
+		require.NoError(t, err)
+		require.Equal(t, base, original)
+	}
+	require.ErrorContains(t, svc.applyVideoPackage(job, files), "editados")
+}
+
 func TestMiniMaxVideoSelectionInstallAndSharedSettings(t *testing.T) {
 	_, svc, router, _, _ := newImageTestService(t)
 	svc.transferStarted = true // inspect real enqueue without initiating downloads

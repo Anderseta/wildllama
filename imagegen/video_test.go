@@ -471,7 +471,7 @@ func TestMiniMaxVideoVoiceReference(t *testing.T) {
 }
 
 func TestMiniMaxVideoAttentionModes(t *testing.T) {
-	for _, id := range []string{MiniMaxVideoI2V, MiniMaxVideoT2V} {
+	for _, id := range []string{MiniMaxVideoI2V, MiniMaxVideoT2V, MiniMaxTinyI2V, MiniMaxTinyT2V} {
 		p := Profile{ModelID: id}
 		for _, choice := range []string{"", "auto", MiniMaxAttentionFlash, MiniMaxAttentionSage, MiniMaxAttentionFlash4, MiniMaxAttentionCuDNN} {
 			v := VideoOptions{Frames: 56, FPS: 24, AttentionBackend: choice, AllowCPUFallback: true}

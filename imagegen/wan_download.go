@@ -13,16 +13,34 @@ import (
 
 const WanI2VPackageID = "wan-rapid-v10-i2v-fp8"
 
+// VideoComponentPath keeps common files in the original MiniMax directory
+// regardless of the order in which the user installs the two packages.
+func VideoComponentPath(modelsDir, packageID string, part Component) string {
+	if packageID == MiniMaxTinyPackageID && part.Role != "diffusion" {
+		packageID = MiniMaxVideoPackageID
+	}
+	return filepath.Join(modelsDir, "videos", packageID, filepath.Base(part.Filename))
+}
+
 // VideoPackageFiles lists the managed targets without touching model weights.
 // A configured profile may point elsewhere (e.g. a shared image encoder).
 func VideoPackageFiles(modelsDir string) []InstalledComponent {
 	var files []InstalledComponent
+	seen := make(map[string]bool)
 	for _, pkg := range []struct {
 		id    string
 		parts []Component
-	}{{WanI2VPackageID, wanComponents()}, {MiniMaxVideoPackageID, MiniMaxVideoComponents()}} {
+	}{
+		{WanI2VPackageID, wanComponents()},
+		{MiniMaxVideoPackageID, MiniMaxVideoComponents()},
+		{MiniMaxTinyPackageID, MiniMaxVideoComponentsFor(MiniMaxTinyPackageID)},
+	} {
 		for _, part := range pkg.parts {
-			path := filepath.Join(modelsDir, "videos", pkg.id, filepath.Base(part.Filename))
+			path := VideoComponentPath(modelsDir, pkg.id, part)
+			if seen[path] {
+				continue // MiniMax packages share the encoder and both VAEs.
+			}
+			seen[path] = true
 			files = append(files, InstalledComponent{Component: part, Path: path})
 		}
 	}
@@ -112,7 +130,7 @@ func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, conf
 	}
 	paths := make(map[string]string, len(components))
 	for i, c := range components {
-		target := filepath.Join(dir, filepath.Base(c.Filename))
+		target := VideoComponentPath(modelsDir, packageID, c)
 		report := func(p DownloadProgress) {
 			p.FileIndex, p.FileCount, p.Filename, p.Role = i+1, len(components), filepath.Base(c.Filename), c.Role
 			if progress != nil {

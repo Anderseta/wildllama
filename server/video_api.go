@@ -44,12 +44,16 @@ func defaultMiniMaxVideoProfile() videoProfile {
 }
 
 func (p videoProfile) runtimeProfile(mode string) imageProfile {
-	if p.Recipe == imagegen.MiniMaxVideoPackageID {
-		model := imagegen.MiniMaxVideoI2V
-		if mode == "t2v" {
-			model = imagegen.MiniMaxVideoT2V
+	if imagegen.IsMiniMaxVideoRecipe(p.Recipe) {
+		name := "MiniMax H3 · TriPRISM TurboFusion W4A8"
+		if p.Recipe == imagegen.MiniMaxTinyPackageID {
+			name = "MiniMax H3-Tiny 17B · Sulphur3 W4A8"
 		}
-		return imageProfile{Name: "MiniMax H3 · TriPRISM TurboFusion W4A8", ExecutionMode: "exclusive", Profile: imagegen.Profile{ID: model, ModelID: model,
+		model := p.Recipe + "-i2v"
+		if mode == "t2v" {
+			model = p.Recipe + "-t2v"
+		}
+		return imageProfile{Name: name, ExecutionMode: "exclusive", Profile: imagegen.Profile{ID: model, ModelID: model,
 			DiffusionModel: p.Diffusion, TextEncoder: p.Encoder, VisionEncoder: p.Encoder, VAE: p.VAE, AudioVAE: p.AudioVAE,
 			Width: p.Width, Height: p.Height, Steps: p.Steps, CFGScale: p.CFG, Sampler: "euler", Scheduler: "discrete",
 			OffloadToCPU: true, StageComponents: true, FlashAttention: true, SageAttention: p.MiniMaxAttentionPreference() == imagegen.MiniMaxAttentionSage, VAETiling: true, MaxRAMMiB: p.RAM, VRAMReserveMiB: p.Reserve}}
@@ -137,24 +141,36 @@ func (v *imageService) loadVideoProfile(mode string) (videoProfile, error) {
 }
 
 func (v *imageService) videoProfilePath(mode, recipe string) string {
-	if recipe == imagegen.MiniMaxVideoPackageID {
-		return filepath.Join(v.root, "video-"+imagegen.MiniMaxVideoPackageID+".json")
+	if imagegen.IsMiniMaxVideoRecipe(recipe) {
+		return filepath.Join(v.root, "video-"+recipe+".json")
 	}
 	return filepath.Join(v.root, "video-"+mode+".json")
 }
 
 func (v *imageService) loadVideoRecipe(mode, recipe string) (videoProfile, error) {
 	p := defaultVideoProfile()
-	if recipe == imagegen.MiniMaxVideoPackageID {
+	if imagegen.IsMiniMaxVideoRecipe(recipe) {
 		p = defaultMiniMaxVideoProfile()
+		p.Recipe = recipe
 	}
 	data, err := os.ReadFile(v.videoProfilePath(mode, recipe))
 	if errors.Is(err, os.ErrNotExist) {
+		// Start Tiny with the user's H3 settings. Never import the original
+		// diffusion path. Saving or installing creates an independent profile.
+		if recipe == imagegen.MiniMaxTinyPackageID {
+			if base, e := v.loadVideoRecipe(mode, imagegen.MiniMaxVideoPackageID); e == nil {
+				p.Width, p.Height, p.Frames = base.Width, base.Height, base.Frames
+				p.AttentionBackend, p.Reserve, p.RAM = base.AttentionBackend, base.Reserve, base.RAM
+			}
+		}
 		return p, nil
 	}
 	if err == nil {
 		err = json.Unmarshal(data, &p)
-		if recipe == imagegen.MiniMaxVideoPackageID {
+		if err == nil && p.Recipe != recipe {
+			return videoProfile{}, errors.New("video profile selection mismatch")
+		}
+		if imagegen.IsMiniMaxVideoRecipe(recipe) {
 			p.AttentionBackend = p.MiniMaxAttentionPreference()
 		}
 	}
@@ -167,7 +183,7 @@ func videoSelection(c *gin.Context) (string, string, bool) {
 		return "", "", false
 	}
 	recipe := c.Query("recipe")
-	if recipe != "" && recipe != imagegen.MiniMaxVideoPackageID {
+	if recipe != "" && !imagegen.IsMiniMaxVideoRecipe(recipe) {
 		c.JSON(400, gin.H{"error": "unknown video profile"})
 		return "", "", false
 	}
@@ -380,8 +396,8 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	out, modelsDir := v.config.OutputDir, v.config.ModelsDir
 	v.mu.Unlock()
 	response := gin.H{"profile": profile, "profile_revision": imageFingerprint(profile), "output_dir": filepath.Join(out, "videos"), "limits": profile.runtimeProfile(mode).VideoLimits()}
-	if recipe == imagegen.MiniMaxVideoPackageID {
-		files := imagegen.MiniMaxVideoComponents()
+	if imagegen.IsMiniMaxVideoRecipe(recipe) {
+		files := imagegen.MiniMaxVideoComponentsFor(recipe)
 		response["voice_reference_supported"] = true
 		runtime := v.runtime()
 		response["video_history_supported"] = runtime.MiniMaxVideoHistory && runtime.MiniMaxVideoWindows
@@ -397,7 +413,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		}
 		var remaining int64
 		for _, file := range files {
-			target := filepath.Join(modelsDir, "videos", recipe, filepath.Base(file.Filename))
+			target := imagegen.VideoComponentPath(modelsDir, recipe, file)
 			local := false
 			for _, path := range []string{configured[file.Role], target} {
 				if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == file.Size {

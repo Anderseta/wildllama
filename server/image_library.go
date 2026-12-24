@@ -348,9 +348,10 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 			}
 		})
 	}
-	// MiniMax shares one file across both modes. Wan saves them separately.
+	// Each MiniMax package shares its profile across both modes.
 	for _, selection := range []struct{ mode, recipe string }{
 		{"i2v", ""}, {"t2v", ""}, {"i2v", imagegen.MiniMaxVideoPackageID},
+		{"i2v", imagegen.MiniMaxTinyPackageID},
 	} {
 		p, err := v.loadVideoRecipe(selection.mode, selection.recipe)
 		if err != nil || p.Recipe != selection.recipe {

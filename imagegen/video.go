@@ -19,11 +19,32 @@ const WanRapidI2V = "wan-rapid-v10-i2v"
 const WanRapidT2V = "wan-rapid-v10-t2v"
 
 const MiniMaxVideoPackageID = "minimax-h3-triprism-w4a8"
+const MiniMaxTinyPackageID = "minimax-h3-tiny17b-w4a8"
 const MiniMaxVideoI2V = MiniMaxVideoPackageID + "-i2v"
 const MiniMaxVideoT2V = MiniMaxVideoPackageID + "-t2v"
+const MiniMaxTinyI2V = MiniMaxTinyPackageID + "-i2v"
+const MiniMaxTinyT2V = MiniMaxTinyPackageID + "-t2v"
+
+func IsMiniMaxVideoRecipe(recipe string) bool {
+	return recipe == MiniMaxVideoPackageID || recipe == MiniMaxTinyPackageID
+}
+
+func (p Profile) MiniMaxVideoRecipe() string {
+	switch p.ModelID {
+	case MiniMaxVideoI2V, MiniMaxVideoT2V:
+		return MiniMaxVideoPackageID
+	case MiniMaxTinyI2V, MiniMaxTinyT2V:
+		return MiniMaxTinyPackageID
+	}
+	return ""
+}
 
 func (p Profile) IsMiniMaxVideo() bool {
-	return p.ModelID == MiniMaxVideoI2V || p.ModelID == MiniMaxVideoT2V
+	return p.MiniMaxVideoRecipe() != ""
+}
+
+func (p Profile) IsMiniMaxVideoT2V() bool {
+	return p.ModelID == MiniMaxVideoT2V || p.ModelID == MiniMaxTinyT2V
 }
 
 const WanAttentionCuTe = "cute"
@@ -284,7 +305,7 @@ func validateVideoMode(p Profile, r Request) error {
 		return errors.New("incompatible video pipeline or request")
 	}
 	refs := 0
-	if p.ModelID == WanRapidI2V || p.ModelID == MiniMaxVideoI2V {
+	if p.ModelID == WanRapidI2V || p.ModelID == MiniMaxVideoI2V || p.ModelID == MiniMaxTinyI2V {
 		refs = 1
 	}
 	if len(r.ReferenceImages) != refs {

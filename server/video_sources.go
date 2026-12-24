@@ -85,7 +85,7 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 }
 
 func (v *imageService) applyVideoSource(p *videoProfile, mode, id string, include bool) error {
-	if mode != "i2v" || p.Recipe != imagegen.MiniMaxVideoPackageID || !imageSafeID(id) {
+	if mode != "i2v" || !imagegen.IsMiniMaxVideoRecipe(p.Recipe) || !imageSafeID(id) {
 		return errors.New("selecione um vídeo para continuar no MiniMax")
 	}
 	file := v.sourcePath(id)

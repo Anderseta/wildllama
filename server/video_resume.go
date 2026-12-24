@@ -381,7 +381,7 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 		if len(v.queue) == cap(v.queue) {
 			return 409, gin.H{"error": errImageGPUQueueFull.Error()}
 		}
-		if _, ok := v.assets[job.ParentAssetID]; !ok && job.Generation.Profile.ModelID != imagegen.MiniMaxVideoT2V {
+		if _, ok := v.assets[job.ParentAssetID]; !ok && !job.Generation.Profile.IsMiniMaxVideoT2V() {
 			return 409, gin.H{"error": "A imagem de referência original está indisponível."}
 		}
 		next := *job

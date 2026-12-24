@@ -69,10 +69,7 @@ func (v *imageService) installVideoPackage(job *imageJob) error {
 
 func (v *imageService) applyVideoPackage(job *imageJob, paths map[string]string) error {
 	p := job.Profile.Profile
-	recipe := ""
-	if p.IsMiniMaxVideo() {
-		recipe = imagegen.MiniMaxVideoPackageID
-	}
+	recipe := p.MiniMaxVideoRecipe()
 	v.videoProfileMu.Lock()
 	defer v.videoProfileMu.Unlock()
 	if err := job.ctx.Err(); err != nil {
