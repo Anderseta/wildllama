@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -194,9 +195,13 @@ func TestWindowsSeriesRecovery(t *testing.T) {
 			t.Setenv("WILDIMAGE_FAKE_ATTEMPTS", trace)
 			t.Setenv("WILDIMAGE_FAKE_CHILD", tc.mode)
 			seen := 0
+			var refs []string
 			series := &ImageSeries{Publish: func(index int, result Result) error {
 				if index != seen || result.Seed != int64(57+index) {
 					return fmt.Errorf("unexpected index or seed: %d, %d", index, result.Seed)
+				}
+				if index == 0 && len(refs) != 0 {
+					refs[0] = filepath.Join(dir, "new-selection.png")
 				}
 				seen++
 				return nil
@@ -221,13 +226,75 @@ func TestWindowsSeriesRecovery(t *testing.T) {
 				if err = file.Close(); err != nil {
 					t.Fatal(err)
 				}
-				request.ReferenceImages = []string{ref}
+				refs = []string{ref}
+				request.ReferenceImages = refs
 			}
 			_, err = e.Run(t.Context(), p, request, nil)
-			if (err == nil) != (tc.wantImages == count) || seen != tc.wantImages || len(imageAttempts(t, trace)) != tc.wantAttempts {
+			attempts := imageAttempts(t, trace)
+			if (err == nil) != (tc.wantImages == count) || seen != tc.wantImages || len(attempts) != tc.wantAttempts {
 				t.Fatalf("%d images, expected %d in %d attempts: %v", seen, tc.wantImages, tc.wantAttempts, err)
 			}
+			if len(refs) != 0 {
+				for i, args := range attempts {
+					if got := imageArgument(t, args, "-r"); got != filepath.Join(dir, "reference.png") {
+						t.Fatalf("attempt %d lost original reference: %q", i, got)
+					}
+				}
+			}
 		})
+	}
+}
+
+func TestImageSeriesUsesSubmittedOutputsThroughPublication(t *testing.T) {
+	dir := t.TempDir()
+	p := testProfile(t, dir)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{RunnerPath: exe, WorkDir: filepath.Join(dir, "work"), OutputDir: filepath.Join(dir, "outputs"), ModelsDir: filepath.Join(dir, "models")}
+	engine, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	t.Setenv("WILDIMAGE_FAKE_CHILD", "series-exit-complete")
+	plan := &ImageSeries{}
+	for i := range 10 {
+		plan.Outputs = append(plan.Outputs, SeriesOutput{fmt.Sprintf("out%d.png", i), int64(57 + i)})
+	}
+	received := 0
+	plan.Publish = func(index int, result Result) error {
+		if index != received || result.Seed != int64(57+index) || filepath.Base(result.Path) != fmt.Sprintf("out%d.png", index) {
+			return fmt.Errorf("published output no longer matches submitted seed and name at %d: %+v", index, result)
+		}
+		if index == 0 {
+			// The caller starts editing the next plan from its own callback.
+			plan.Outputs[1] = SeriesOutput{"changed.png", 999}
+		}
+		received++
+		return nil
+	}
+	_, err = engine.Run(t.Context(), p, Request{Prompt: "literal --prompt ; &", Seed: 57,
+		OutputPath: filepath.Join(cfg.OutputDir, "out0.png"), Series: plan, CPUOnly: true}, nil)
+	if err != nil || received != 10 {
+		t.Fatalf("received %d: %v", received, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.OutputDir, "changed.png")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected edited output: %v", err)
+	}
+}
+
+func TestValidateRequestRejectsMismatchedSeriesBeforeOpeningComponents(t *testing.T) {
+	p := testProfile(t, t.TempDir())
+	r := Request{Prompt: "first", Seed: 1, Series: &ImageSeries{Outputs: []SeriesOutput{{"a.png", 1}, {"b.png", 2}}, Prompts: []SeriesPrompt{{Prompt: "first", Steps: p.Steps, CFGScale: p.CFGScale}}}}
+	if err := ValidateRequest(p, r); err == nil || !strings.Contains(err.Error(), "one prompt per output") {
+		t.Fatalf("mismatched plan: %v", err)
+	}
+	r.Series.Prompts = nil
+	r.Series.Outputs = make([]SeriesOutput, MaxImageSeries+1)
+	if err := ValidateRequest(p, r); err == nil || !strings.Contains(err.Error(), "invalid image series") {
+		t.Fatalf("oversized plan: %v", err)
 	}
 }
 
@@ -423,6 +490,37 @@ func BenchmarkFirstImagePromptSeriesRead(b *testing.B) {
 	}
 }
 
+func BenchmarkPromptReferenceFirstRead(b *testing.B) {
+	text := "<image1> " + strings.Repeat("uma paisagem; mountains 山\n", 120)
+	plan := ImageSeries{Prompts: make([]SeriesPrompt, 1000), Outputs: make([]SeriesOutput, 1000)}
+	for i := range plan.Outputs {
+		plan.Outputs[i].Seed = int64(i)
+		plan.Prompts[i] = SeriesPrompt{Prompt: text, Steps: 8, CFGScale: 1}
+	}
+	for _, mode := range []string{"Eager", "Lazy"} {
+		b.Run(mode, func(b *testing.B) {
+			var buf [32768]byte
+			b.ReportAllocs()
+			for b.Loop() {
+				p := plan
+				p.Prompts, p.Outputs = slices.Clone(p.Prompts), slices.Clone(p.Outputs)
+				run := imageSeriesRun{plan: &p, group: 1}
+				if mode == "Eager" {
+					for i := range p.Prompts {
+						item := &p.Prompts[i]
+						item.Prompt, item.NegativePrompt = formatReferencePrompts("<Picture %d>", 1, item.Prompt, item.NegativePrompt)
+					}
+				} else {
+					run.referenceFormat, run.referenceCount = "<Picture %d>", 1
+				}
+				if _, err := io.ReadFull(run.seedInput(), buf[:]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateRequestChecksEverySeriesPrompt(t *testing.T) {
 	p := testProfile(t, t.TempDir())
 	valid := SeriesPrompt{Prompt: "first", Steps: p.Steps, CFGScale: p.CFGScale}
@@ -462,6 +560,29 @@ func TestImagePromptSeriesWireResumesWithCorrectSettings(t *testing.T) {
 	var prompt string
 	if json.Unmarshal(fields[1], &prompt) != nil || prompt != plan.Prompts[1].Prompt {
 		t.Fatal(prompt)
+	}
+}
+
+func TestImagePromptSeriesFormatsReferencesOnDemandAcrossRetries(t *testing.T) {
+	item := SeriesPrompt{Prompt: "apply <image2> to <image1>", NegativePrompt: "<image1>, <image3>", Steps: 8, CFGScale: 1}
+	plan := &ImageSeries{Outputs: []SeriesOutput{{"one.png", 1}, {"two.png", 2}}, Prompts: []SeriesPrompt{item, item}}
+	run := imageSeriesRun{plan: plan, next: 1, group: 1, referenceFormat: "<Picture %d>", referenceCount: 2}
+	for range 2 {
+		data, err := io.ReadAll(run.seedInput())
+		if err != nil {
+			t.Fatal(err)
+		}
+		header, line, _ := strings.Cut(string(data), "\n")
+		var fields []json.RawMessage
+		var prompt, negative string
+		if header != "1 1 1" || json.Unmarshal([]byte(line), &fields) != nil || len(fields) != 5 ||
+			json.Unmarshal(fields[1], &prompt) != nil || json.Unmarshal(fields[2], &negative) != nil ||
+			prompt != "apply <Picture 2> to <Picture 1>" || negative != "<Picture 1>, <image3>" {
+			t.Fatalf("unexpected reference translation %s", data)
+		}
+		if plan.Prompts[0] != item || plan.Prompts[1] != item {
+			t.Fatal("reader rewrote the original batch")
+		}
 	}
 }
 

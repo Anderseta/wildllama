@@ -32,6 +32,7 @@ import (
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/mlx/quant"
 	"github.com/ollama/ollama/mlxrunner"
 	"github.com/ollama/ollama/types/errtypes"
@@ -74,7 +75,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 	config := new(model.ConfigV2)
 
 	var r api.CreateRequest
-	if err := c.ShouldBindJSON(&r); errors.Is(err, io.EOF) {
+	if err := middleware.BindInferenceJSON(c, &r); errors.Is(err, io.EOF) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "missing request body"})
 		return
 	} else if err != nil {
@@ -130,6 +131,22 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		return
 	}
 
+	release, _ := reserveModelTarget(name)
+	if release == nil {
+		c.JSON(http.StatusConflict, gin.H{"error": errModelWriteBusy.Error()})
+		return
+	}
+	// Protect verification as well as conversion. The worker can outlive the
+	// HTTP handler after cancellation, so transfer both locks to it on success.
+	downloadCleanupGate.RLock()
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			downloadCleanupGate.RUnlock()
+			release()
+		}
+	}()
+
 	// API clients can create a model from existing digests without a HEAD
 	// or upload first. Pending files still need validation on this path.
 	for _, files := range []map[string]string{r.Files, r.DraftFiles} {
@@ -162,9 +179,12 @@ func (s *Server) CreateHandler(c *gin.Context) {
 
 	reqCtx, stop := context.WithCancel(c.Request.Context())
 	defer stop()
+	reqCtx = context.WithValue(reqCtx, createTargetKey{}, modelWriteKey(name))
 	ch := make(chan any)
+	handedOff = true
 	go func() {
-		downloadCleanupGate.RLock()
+		defer close(ch)
+		defer release()
 		defer downloadCleanupGate.RUnlock()
 		send := func(resp any) bool {
 			select {
@@ -174,7 +194,6 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				return false
 			}
 		}
-		defer close(ch)
 		defer recoverCreatePanic(send)
 		if reqCtx.Err() != nil {
 			return

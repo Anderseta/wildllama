@@ -1593,7 +1593,7 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 
 func (s *Server) PullHandler(c *gin.Context) {
 	var req api.PullRequest
-	err := c.ShouldBindJSON(&req)
+	err := middleware.BindInferenceJSON(c, &req)
 	switch {
 	case errors.Is(err, io.EOF):
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "missing request body"})
@@ -1682,7 +1682,7 @@ func (s *Server) PullHandler(c *gin.Context) {
 
 func (s *Server) PushHandler(c *gin.Context) {
 	var req api.PushRequest
-	err := c.ShouldBindJSON(&req)
+	err := middleware.BindInferenceJSON(c, &req)
 	switch {
 	case errors.Is(err, io.EOF):
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "missing request body"})
@@ -1847,7 +1847,7 @@ func getExistingName(n model.Name) (model.Name, error) {
 
 func (s *Server) DeleteHandler(c *gin.Context) {
 	var r api.DeleteRequest
-	if err := c.ShouldBindJSON(&r); errors.Is(err, io.EOF) {
+	if err := middleware.BindInferenceJSON(c, &r); errors.Is(err, io.EOF) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "missing request body"})
 		return
 	} else if err != nil {
@@ -1874,6 +1874,12 @@ func (s *Server) DeleteHandler(c *gin.Context) {
 		return
 	}
 
+	release, _ := reserveModelTarget(n)
+	if release == nil {
+		c.JSON(http.StatusConflict, gin.H{"error": errModelWriteBusy.Error()})
+		return
+	}
+	defer release()
 	removed, err := manifest.RemoveNamed(n)
 	if err != nil {
 		switch {
@@ -2320,7 +2326,7 @@ func (s *Server) ListHandler(c *gin.Context) {
 
 func (s *Server) CopyHandler(c *gin.Context) {
 	var r api.CopyRequest
-	if err := c.ShouldBindJSON(&r); errors.Is(err, io.EOF) {
+	if err := middleware.BindInferenceJSON(c, &r); errors.Is(err, io.EOF) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "missing request body"})
 		return
 	} else if err != nil {
@@ -2355,6 +2361,12 @@ func (s *Server) CopyHandler(c *gin.Context) {
 		return
 	}
 
+	release, _ := reserveModelTarget(dst)
+	if release == nil {
+		c.JSON(http.StatusConflict, gin.H{"error": errModelWriteBusy.Error()})
+		return
+	}
+	defer release()
 	warning, err := CopyModel(src, dst)
 	switch {
 	case errors.Is(err, os.ErrNotExist):

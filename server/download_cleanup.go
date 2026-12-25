@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -20,7 +21,7 @@ var downloadCleanupGate sync.RWMutex
 func (s *Server) DiscardDownloadHandler(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8192)
 	var req api.DeleteRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := middleware.BindInferenceJSON(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid download cleanup request"})
 		return
 	}
@@ -49,7 +50,7 @@ func (s *Server) DiscardDownloadHandler(c *gin.Context) {
 			return false
 		}
 	})
-	if stopping {
+	if stopping || ctx.Err() != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": "O download ainda está encerrando. Tente novamente em instantes."})
 		return
 	}

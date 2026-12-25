@@ -162,6 +162,52 @@ func TestConditioningCacheNamespacePreservesSamplingIndependenceAndInvalidatesIn
 	}
 }
 
+func TestConditioningCacheIncludesOnlyActiveAdaptersInOrder(t *testing.T) {
+	dir := t.TempDir()
+	p := testProfile(t, dir)
+	cfg := Config{WorkDir: filepath.Join(dir, "work"), ConditioningCacheMiB: 256}
+	a, b := LoRA{Path: filepath.Join(dir, "first.gguf"), Scale: 1}, LoRA{Path: filepath.Join(dir, "second.gguf"), Scale: 0.35}
+	putModel(t, a.Path, modelBytes())
+	putModel(t, b.Path, modelBytes())
+	unused := LoRA{Path: filepath.Join(dir, "not-installed.gguf")}
+	key := func(adapters ...LoRA) string {
+		t.Helper()
+		p.LoRAs = adapters
+		env, err := conditioningCacheEnvironment(t.Context(), cfg, p, Request{}, "native")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return envValue(env, "WILDIMAGE_CONDITION_NAMESPACE")
+	}
+	first := key(a, b)
+	if key(unused, a, unused, b) != first || key(a, b, unused) != first || key(unused) != key() {
+		t.Fatal("unused adapters invalidated the cache")
+	}
+	tags, err := prepareLoRAs(t.Context(), []LoRA{unused, a, unused, b}, t.TempDir())
+	if err != nil || tags != "\n<lora:lora-0.gguf:1>\n<lora:lora-1.gguf:0.35>" {
+		t.Fatalf("inactive entries changed native prompt aliases: %q %v", tags, err)
+	}
+	if key(b, a) == first || key(a) == first {
+		t.Fatal("different active adapters reused cache")
+	}
+	a.Scale = 0.6
+	if key(a, b) == first {
+		t.Fatal("adapter strength did not invalidate cache")
+	}
+}
+
+func TestConditioningCacheHonorsCancellationBeforeReadingFiles(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	dir := t.TempDir()
+	if _, err := conditioningFileIdentity(ctx, filepath.Join(dir, "missing.gguf"), true); err != context.Canceled {
+		t.Fatalf("identity: %v", err)
+	}
+	if _, err := conditioningCacheEnvironment(ctx, Config{WorkDir: dir, ConditioningCacheMiB: 128}, Profile{}, Request{}, "test"); err != context.Canceled {
+		t.Fatalf("namespace: %v", err)
+	}
+}
+
 func TestConditioningDigestDetectsSameSizeChangesWithRestoredMtime(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "encoder.gguf")
 	putModel(t, path, modelBytes())

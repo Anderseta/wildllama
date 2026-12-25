@@ -1,0 +1,226 @@
+package llm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ollama/ollama/api"
+	"golang.org/x/sync/semaphore"
+)
+
+type streamFixtureBody struct {
+	io.Reader
+	closes atomic.Int32
+}
+
+func (b *streamFixtureBody) Close() error {
+	b.closes.Add(1)
+	return nil
+}
+
+type streamFixtureTransport struct {
+	body   io.ReadCloser
+	status int
+}
+
+func (tr streamFixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		req.Body.Close()
+	}
+	if req.URL.Path == "/health" {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`))}, nil
+	}
+	return &http.Response{StatusCode: tr.status, Body: tr.body}, nil
+}
+
+func runStreamFixture(t *testing.T, ctx context.Context, chat bool, status int, input io.Reader, observe func(string)) (bool, error) {
+	t.Helper()
+	body := &streamFixtureBody{Reader: input}
+	s := &llamaServerRunner{options: api.DefaultOptions(), sem: semaphore.NewWeighted(1),
+		client: &http.Client{Transport: streamFixtureTransport{body: body, status: status}}}
+	done := false
+	var err error
+	if chat {
+		err = s.Chat(ctx, ChatRequest{}, func(r ChatResponse) {
+			done = done || r.Done || len(r.Message.ToolCalls) > 0
+			if observe != nil {
+				observe(r.Message.Content)
+			}
+		})
+	} else {
+		err = s.Completion(ctx, CompletionRequest{Prompt: "test"}, func(r CompletionResponse) {
+			done = done || r.Done
+			if observe != nil {
+				observe(r.Content)
+			}
+		})
+	}
+	if n := body.closes.Load(); n != 1 {
+		t.Fatalf("stream closed %d times", n)
+	}
+	if !s.sem.TryAcquire(1) {
+		t.Fatal("stream retained runner slot")
+	}
+	s.sem.Release(1)
+	return done, err
+}
+
+func TestNativeStreamFailedTerminalDoesNotPublishTools(t *testing.T) {
+	for _, reason := range []string{"error", "cancelled", "aborted", "timeout", "content_filter"} {
+		for _, chat := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/chat=%t", reason, chat), func(t *testing.T) {
+				stream := fmt.Sprintf(`data: {"stop":true,"stop_type":%q,"choices":[{"finish_reason":%q,"delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{}"}}]}}]}`, reason, reason) + "\n\n"
+				done, err := runStreamFixture(t, t.Context(), chat, 200, strings.NewReader(stream), nil)
+				if done || err == nil || !strings.Contains(err.Error(), reason) {
+					t.Fatalf("failed terminal exposed a result: done=%t err=%v", done, err)
+				}
+			})
+		}
+	}
+}
+
+func TestNativeStreamMetadataAndErrorEvents(t *testing.T) {
+	for _, chat := range []bool{true, false} {
+		t.Run(fmt.Sprintf("chat=%t", chat), func(t *testing.T) {
+			stream := "id: 45\r\nretry: 500\r\nevent: message\r\ndata: " + `{"stop":true,"choices":[{"finish_reason":"stop"}]}` + "\r\n\r\n"
+			done, err := runStreamFixture(t, t.Context(), chat, 200, strings.NewReader(stream), nil)
+			if !done || err != nil {
+				t.Errorf("legal SSE metadata rejected: %v", err)
+			}
+			stream = "event: error\n:heartbeat\nid: 46\ndata: " + `{"message":"CUDA error: out of memory"}` + "\n\n"
+			done, err = runStreamFixture(t, t.Context(), chat, 200, strings.NewReader(stream), nil)
+			if done || err == nil || !IsOutOfMemory(err) {
+				t.Errorf("lost native error: done=%t err=%v", done, err)
+			}
+			done, err = runStreamFixture(t, t.Context(), chat, 200, strings.NewReader("data: [DONE]\n\n"), nil)
+			if done || err == nil || !strings.Contains(err.Error(), "without a completion marker") {
+				t.Errorf("bare DONE marker: done=%t err=%v", done, err)
+			}
+		})
+	}
+}
+
+func TestNativeStreamCleanupBoundsBytes(t *testing.T) {
+	for _, status := range []int{200, 503} {
+		for _, chat := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%d/chat=%t", status, chat), func(t *testing.T) {
+				data := strings.Repeat("x", 256<<10)
+				if status == 200 {
+					data = `data: {"stop":true,"choices":[{"finish_reason":"stop"}]}` + "\n\n" + data
+				}
+				input := strings.NewReader(data)
+				done, err := runStreamFixture(t, t.Context(), chat, status, input, nil)
+				if done != (status == 200) || (err == nil) != done {
+					t.Fatalf("status=%d done=%t error=%t", status, done, err != nil)
+				}
+				if n := len(data) - input.Len(); n > 64<<10+llamaServerStreamInitialBufferSize {
+					t.Fatalf("read %d bytes despite a terminal result", n)
+				}
+			})
+		}
+	}
+}
+
+func TestNativeStreamRetainsErrorStatusAndMessage(t *testing.T) {
+	for _, chat := range []bool{true, false} {
+		for _, tc := range []struct {
+			name, stream string
+			want         int
+		}{
+			{"request", `data: {"error":{"message":"request rejected","code":400}}`, 400},
+			{"capacity", "event: error\n" + `data: {"message":"request rejected","code":429}`, 429},
+			{"not a status", `data: {"error":{"message":"request rejected","code":200}}`, 500},
+		} {
+			t.Run(fmt.Sprintf("%s/chat=%t", tc.name, chat), func(t *testing.T) {
+				done, err := runStreamFixture(t, t.Context(), chat, 200, strings.NewReader(tc.stream+"\n\n"), nil)
+				var status api.StatusError
+				if done || !errors.As(err, &status) || status.StatusCode != tc.want || status.ErrorMessage != "request rejected" {
+					t.Fatalf("done=%t status=%d error=%v", done, status.StatusCode, err)
+				}
+			})
+		}
+	}
+}
+
+func TestNativeStreamRequiresNonemptyChatFinishReason(t *testing.T) {
+	input := `data: {"choices":[{"finish_reason":"", "delta":{"content":"a"}}]}` + "\n\n" +
+		`data: {"choices":[{"finish_reason":"stop","delta":{"content":"b"}}]}` + "\n\n"
+	var content strings.Builder
+	done, err := runStreamFixture(t, t.Context(), true, 200, strings.NewReader(input), func(s string) { content.WriteString(s) })
+	if !done || err != nil || content.String() != "ab" {
+		t.Fatalf("early chat termination: %q, done=%t err=%v", content.String(), done, err)
+	}
+}
+
+type stalledStreamBody struct {
+	cancel context.CancelFunc
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (b *stalledStreamBody) Read([]byte) (int, error) {
+	b.cancel()
+	<-b.closed
+	return 0, io.ErrUnexpectedEOF
+}
+
+func (b *stalledStreamBody) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestNativeStreamCancellationClosesStalledBody(t *testing.T) {
+	for _, status := range []int{200, 503} {
+		for _, chat := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%d/chat=%t", status, chat), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				body := &stalledStreamBody{cancel: cancel, closed: make(chan struct{})}
+				runner := &llamaServerRunner{options: api.DefaultOptions(), sem: semaphore.NewWeighted(1),
+					client: &http.Client{Transport: streamFixtureTransport{body: body, status: status}}}
+				result := make(chan error, 1)
+				go func() {
+					if chat {
+						result <- runner.Chat(ctx, ChatRequest{}, func(ChatResponse) { t.Error("cancelled chat emitted a response") })
+					} else {
+						result <- runner.Completion(ctx, CompletionRequest{Prompt: "test"}, func(CompletionResponse) { t.Error("cancelled completion emitted a response") })
+					}
+				}()
+				select {
+				case err := <-result:
+					if !errors.Is(err, context.Canceled) || !runner.sem.TryAcquire(1) {
+						t.Fatalf("stalled stream retained cancelled slot: %v", err)
+					}
+					runner.sem.Release(1)
+				case <-time.After(time.Second):
+					body.Close()
+					<-result
+					t.Fatal("cancelled request blocked while reading the body")
+				}
+			})
+		}
+	}
+}
+
+func TestNativeStreamCancellationStopsBeforeNextRead(t *testing.T) {
+	for _, chat := range []bool{true, false} {
+		t.Run(fmt.Sprintf("chat=%t", chat), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			next := strings.NewReader("data: [DONE]\n")
+			stream := io.MultiReader(strings.NewReader(`data: {"content":"partial","choices":[{"delta":{"content":"partial"}}]}`+"\n"), next)
+			done, err := runStreamFixture(t, ctx, chat, 200, stream, func(string) { cancel() })
+			if done || !errors.Is(err, context.Canceled) || int(next.Size()) != next.Len() {
+				t.Fatalf("read after cancel: done=%t err=%v remaining=%d", done, err, next.Len())
+			}
+		})
+	}
+}

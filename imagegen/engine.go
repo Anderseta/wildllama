@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -331,6 +332,11 @@ func ValidateRequest(p Profile, r Request) error {
 }
 
 func prepareImageRequest(p Profile, r Request) (Profile, *image.Gray, error) {
+	if r.Series != nil {
+		if err := r.Series.validateCounts(); err != nil {
+			return p, nil, err
+		}
+	}
 	// Wan's native noise tensor limit depends on the final canvas, including
 	// request overrides and reference-size selection.
 	p, err := ResolveProfileDimensions(p, r)
@@ -698,6 +704,18 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		if err := r.Series.validate(output, r.Seed); err != nil {
 			return Result{}, err
 		}
+		// The stdin writer and publisher run independently. Keep their validated
+		// names, seeds and prompt order stable across callbacks and child retries.
+		plan := *r.Series
+		plan.Outputs = slices.Clone(plan.Outputs)
+		plan.Prompts = slices.Clone(plan.Prompts)
+		r.Series = &plan
+		r.ReferenceImages = slices.Clone(r.ReferenceImages)
+		p.LoRAs = slices.Clone(p.LoRAs)
+		if p.MOSSEditLoRA != nil {
+			adapter := *p.MOSSEditLoRA
+			p.MOSSEditLoRA = &adapter
+		}
 	}
 	outputBytes := OutputSpaceBudget(p.Width, p.Height, r.Video)
 	if r.Video != nil && r.Video.History != nil && r.Video.History.Include {
@@ -844,16 +862,10 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			if !runnerStatus.ImagePromptSeriesSupported {
 				return Result{}, errors.New("runner does not support distinct image prompts")
 			}
-			plan := *r.Series
-			plan.Prompts = append([]SeriesPrompt(nil), plan.Prompts...)
 			if count := len(r.ReferenceImages); count > 0 {
-				format := p.imageReferenceFormat()
-				for i := range plan.Prompts {
-					item := &plan.Prompts[i]
-					item.Prompt, item.NegativePrompt = formatReferencePrompts(format, count, item.Prompt, item.NegativePrompt)
-				}
+				series.referenceFormat = p.imageReferenceFormat()
+				series.referenceCount = count
 			}
-			series.plan = &plan
 		}
 		r.seriesRun = series
 		log.series = series
@@ -1467,7 +1479,8 @@ func sameComponentPath(a, b string) bool {
 
 func prepareLoRAs(ctx context.Context, loras []LoRA, jobDir string) (string, error) {
 	var tags strings.Builder
-	for i, lora := range loras {
+	active := 0
+	for _, lora := range loras {
 		if lora.Scale == 0 {
 			continue
 		}
@@ -1478,7 +1491,10 @@ func prepareLoRAs(ctx context.Context, loras []LoRA, jobDir string) (string, err
 		if err := os.MkdirAll(directory, 0700); err != nil {
 			return "", err
 		}
-		name := fmt.Sprintf("lora-%d%s", i, strings.ToLower(filepath.Ext(lora.Path)))
+		// Match the active order used by the conditioning cache, even if the
+		// user keeps disabled entries in the middle of the profile.
+		name := fmt.Sprintf("lora-%d%s", active, strings.ToLower(filepath.Ext(lora.Path)))
+		active++
 		target := filepath.Join(directory, name)
 		// Same-volume links avoid duplicating selected local adapters. A bounded
 		// streaming copy handles cross-volume profiles; it is job-local and never

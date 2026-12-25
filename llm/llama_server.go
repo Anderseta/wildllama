@@ -2501,16 +2501,11 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return s.incompleteStreamError(ctx, "completion", err, memoryVersion)
 	}
 	// The timeout, terminal frame and deferred error path share one close.
-	closeBody := sync.OnceValue(res.Body.Close)
+	closeBody := streamBodyCloser(ctx, res.Body)
 	defer closeBody()
 
 	if res.StatusCode >= 400 {
-		bodyBytes, err := io.ReadAll(res.Body)
-		if err != nil {
-			return fmt.Errorf("failed reading llama-server error response: %w", err)
-		}
-
-		return s.runtimeStreamBodyError(bodyBytes, memoryVersion, res.StatusCode)
+		return s.streamHTTPError(ctx, res, closeBody, memoryVersion)
 	}
 
 	// Parse SSE stream from llama-server. Delay the final Done callback until
@@ -2528,14 +2523,20 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	var lsResp llamaServerCompletionResponse
 	var events streamEventDecoder
 
-	for scanner.Scan() {
+	for ctx.Err() == nil && scanner.Scan() {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			evt := nativeStreamPayload(scanner.Bytes())
+			evt, failed := events.payload(scanner.Bytes())
 			if len(evt) == 0 {
 				continue
+			}
+			if failed {
+				return s.runtimeStreamEventError(evt, memoryVersion)
+			}
+			if bytes.Equal(evt, []byte("[DONE]")) {
+				return s.incompleteStreamError(ctx, "completion", nil, memoryVersion)
 			}
 
 			lsResp = llamaServerCompletionResponse{}
@@ -2543,7 +2544,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
 			}
 			if lsResp.Error != nil {
-				return s.runtimeStreamBodyError(evt, memoryVersion, http.StatusInternalServerError)
+				return s.runtimeStreamEventError(evt, memoryVersion)
 			}
 			if !lsResp.Stop {
 				if p := progress.next(lsResp.PromptProgress); p != nil {
@@ -2579,6 +2580,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			}
 
 			if lsResp.Stop {
+				if err := s.terminalFailure(lsResp.StopType, memoryVersion); err != nil {
+					return err
+				}
 				doneReason := DoneReasonStop
 				if lsResp.StopType == "limit" {
 					doneReason = DoneReasonLength
@@ -2611,7 +2615,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		// A terminal frame is authoritative. Waiting for EOF here can hold the
 		// runner slot forever when a backend keeps the SSE connection alive.
 		// Close before callbacks, which may make a tokenization request.
-		if err := closeTerminalStream(ctx, closeBody, scanner); err != nil {
+		if err := closeTerminalStream(ctx, closeBody, res.Body); err != nil {
 			return fmt.Errorf("error closing llama-server response: %w", err)
 		}
 
@@ -2975,16 +2979,11 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		slog.Error("llama-server chat error", "error", err)
 		return s.incompleteStreamError(ctx, "chat", err, memoryVersion)
 	}
-	closeBody := sync.OnceValue(res.Body.Close)
+	closeBody := streamBodyCloser(ctx, res.Body)
 	defer closeBody()
 
 	if res.StatusCode >= 400 {
-		bodyBytes, err := io.ReadAll(res.Body)
-		if err != nil {
-			return fmt.Errorf("failed reading llama-server error response: %w", err)
-		}
-
-		return s.runtimeStreamBodyError(bodyBytes, memoryVersion, res.StatusCode)
+		return s.streamHTTPError(ctx, res, closeBody, memoryVersion)
 	}
 
 	scanner := bufio.NewScanner(res.Body)
@@ -3000,14 +2999,17 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	var firstChoice [1]llamaServerChatChoice
 	var events streamEventDecoder
 
-	for scanner.Scan() {
+	for ctx.Err() == nil && scanner.Scan() {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			evt := nativeStreamPayload(scanner.Bytes())
+			evt, failed := events.payload(scanner.Bytes())
 			if len(evt) == 0 {
 				continue
+			}
+			if failed {
+				return s.runtimeStreamEventError(evt, memoryVersion)
 			}
 			if bytes.Equal(evt, []byte("[DONE]")) {
 				return s.incompleteStreamError(ctx, "chat", nil, memoryVersion)
@@ -3021,7 +3023,10 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 				return fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
 			}
 			if lsResp.Error != nil {
-				return s.runtimeStreamBodyError(evt, memoryVersion, http.StatusInternalServerError)
+				return s.runtimeStreamEventError(evt, memoryVersion)
+			}
+			if len(lsResp.Choices) > 0 && lsResp.Choices[0].FinishReason != nil && strings.TrimSpace(*lsResp.Choices[0].FinishReason) == "" {
+				lsResp.Choices[0].FinishReason = nil
 			}
 			if len(lsResp.Choices) == 0 || lsResp.Choices[0].FinishReason == nil {
 				if p := progress.next(lsResp.PromptProgress); p != nil {
@@ -3060,6 +3065,9 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			}
 
 			if choice.FinishReason != nil {
+				if err := s.terminalFailure(*choice.FinishReason, memoryVersion); err != nil {
+					return err
+				}
 				doneReason := DoneReasonStop
 				if *choice.FinishReason == "length" || *choice.FinishReason == "max_tokens" {
 					doneReason = DoneReasonLength
@@ -3110,7 +3118,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	if hasFinalResp {
 		// End the HTTP body before publishing tools/Done; the backend need not
 		// close the TCP stream for an already completed generation to finish.
-		if err := closeTerminalStream(ctx, closeBody, scanner); err != nil {
+		if err := closeTerminalStream(ctx, closeBody, res.Body); err != nil {
 			return fmt.Errorf("error closing llama-server chat response: %w", err)
 		}
 

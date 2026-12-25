@@ -1205,11 +1205,28 @@ func pushLayersForManifestList(parent manifest.Manifest) ([]manifest.Layer, erro
 }
 
 func PullModel(ctx context.Context, name string, runner string, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
+	n := model.ParseName(name)
+	release, err := acquirePullTarget(ctx, n, fn)
+	if err != nil {
+		return err
+	}
+	defer release()
 	downloadCleanupGate.RLock()
 	defer downloadCleanupGate.RUnlock()
-	n := model.ParseName(name)
-	if origin := manifest.ModelOrigin(n); origin != "" && n.EqualFold(n.LocalName()) {
-		n = model.ParseName(origin)
+	requested := n
+	if n.EqualFold(n.LocalName()) {
+		if origin := manifest.ModelOrigin(n); origin != "" {
+			n = model.ParseName(origin)
+		}
+	}
+	if strings.EqualFold(n.Host, "hf.co") {
+		n.Host = "huggingface.co"
+	}
+	if !n.EqualFold(requested) && fn != nil {
+		fn(api.ProgressResponse{Status: "resolving download source", DownloadSource: n.String()})
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if isBitcos(n) {
 		return pullBitcos(ctx, n, runner, regOpts, fn)

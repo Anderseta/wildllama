@@ -1009,6 +1009,8 @@ type PullRequest struct {
 // ProgressResponse is the response passed to progress functions like
 // [PullProgressFunc] and [PushProgressFunc].
 type ProgressResponse struct {
+	// DownloadSource identifies the registry selected for an update by local name.
+	DownloadSource   string            `json:"download_source,omitempty"`
 	Status           string            `json:"status"`
 	Digest           string            `json:"digest,omitempty"`
 	Total            int64             `json:"total,omitempty"`

@@ -41,13 +41,22 @@ type ImageSeries struct {
 	Publish    func(int, Result) error
 }
 
-func (s *ImageSeries) validate(first string, seed int64) error {
-	if len(s.Outputs) < 2 || len(s.Outputs) > MaxImageSeries || s.Publish == nil ||
-		s.Outputs[0].Seed != seed || s.Outputs[0].Filename != filepath.Base(first) {
+func (s *ImageSeries) validateCounts() error {
+	if len(s.Outputs) < 2 || len(s.Outputs) > MaxImageSeries {
 		return errors.New("invalid image series")
 	}
 	if len(s.Prompts) != 0 && len(s.Prompts) != len(s.Outputs) {
 		return errors.New("image series requires one prompt per output")
+	}
+	return nil
+}
+
+func (s *ImageSeries) validate(first string, seed int64) error {
+	if err := s.validateCounts(); err != nil {
+		return err
+	}
+	if s.Publish == nil || s.Outputs[0].Seed != seed || s.Outputs[0].Filename != filepath.Base(first) {
+		return errors.New("invalid image series")
 	}
 	names := make(map[string]bool, len(s.Outputs))
 	for _, item := range s.Outputs {
@@ -137,6 +146,8 @@ func omniReferenceGroupSize(p Profile, r Request) int {
 }
 
 type imageSeriesRun struct {
+	referenceFormat                                             string
+	referenceCount                                              int
 	plan                                                        *ImageSeries
 	staging, destination, revision                              string
 	width, height, group, legacyGroup, first, activeCount, next int
@@ -161,6 +172,7 @@ func (s *imageSeriesRun) seedInput() io.Reader {
 		// independently as the subprocess consumes this input.
 		return io.MultiReader(strings.NewReader(input.String()), &seriesPromptReader{
 			outputs: outputs, prompts: s.plan.Prompts[s.next:],
+			referenceFormat: s.referenceFormat, referenceCount: s.referenceCount,
 		})
 	}
 	for _, item := range outputs {
@@ -172,9 +184,11 @@ func (s *imageSeriesRun) seedInput() io.Reader {
 // Feed JSON lines as the runner requests them. Cancelling or reopening a long
 // batch should not build a second copy of all its remaining prompts in RAM.
 type seriesPromptReader struct {
-	outputs []SeriesOutput
-	prompts []SeriesPrompt
-	buf     bytes.Buffer
+	referenceFormat string
+	referenceCount  int
+	outputs         []SeriesOutput
+	prompts         []SeriesPrompt
+	buf             bytes.Buffer
 }
 
 func (r *seriesPromptReader) Read(dst []byte) (int, error) {
@@ -189,6 +203,9 @@ func (r *seriesPromptReader) Read(dst []byte) (int, error) {
 		encoder := json.NewEncoder(&r.buf)
 		for len(r.prompts) > 0 && r.buf.Len() < min(len(dst), 32<<10) {
 			p := r.prompts[0]
+			// Keep expanded reference tags local to the current chunk, not the
+			// entire batch. Retries replay the original unformatted prompts.
+			p.Prompt, p.NegativePrompt = formatReferencePrompts(r.referenceFormat, r.referenceCount, p.Prompt, p.NegativePrompt)
 			if err := encoder.Encode([5]any{r.outputs[0].Seed, p.Prompt, p.NegativePrompt, p.Steps, p.CFGScale}); err != nil {
 				return 0, err
 			}

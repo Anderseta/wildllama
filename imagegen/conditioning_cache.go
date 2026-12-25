@@ -34,6 +34,9 @@ func conditioningFileIdentity(ctx context.Context, path string, content bool, re
 }
 
 func (memo *conditioningDigestMemo) fileIdentity(ctx context.Context, path string, content bool, reports ...func(int64, int64)) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -123,6 +126,9 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	if config.ConditioningCacheMiB <= 0 || config.ConditioningCacheMiB > 8192 {
 		return nil, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	directory := filepath.Join(config.WorkDir, "conditioning-cache")
 	if err := validateWritePath(directory); err != nil {
 		return nil, err
@@ -182,10 +188,14 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 		}
 		components["vision"] = identity
 	}
-	for i, lora := range profile.requestLoRAs(request.ReferenceImages) {
-		if lora.Scale == 0 {
-			continue
-		}
+	// Inactive adapters neither decorate the prompt nor load any weights.
+	// Use the active order for both the content hashes and profile metadata.
+	conditioningProfile := profile
+	conditioningProfile.LoRAs = slices.DeleteFunc(slices.Clone(profile.LoRAs), func(lora LoRA) bool { return lora.Scale == 0 })
+	if len(request.ReferenceImages) == 0 || !profile.UsesMOSSEdit() {
+		conditioningProfile.MOSSEditLoRA = nil
+	}
+	for i, lora := range conditioningProfile.requestLoRAs(request.ReferenceImages) {
 		identity, err := memo.fileIdentity(ctx, lora.Path, true, report)
 		if err != nil {
 			return nil, err
@@ -205,16 +215,12 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	// Sampling seed/output path do not affect deterministic prompt encoding.
 	// Native code additionally hashes every actual ConditionerParams field and
 	// reference tensor before accepting any serialized conditioning result.
-	conditioningProfile := profile
 	// Profile notes do not affect conditioning. Clear them on a copy.
-	conditioningProfile.LoRAs = slices.Clone(profile.LoRAs)
 	for i := range conditioningProfile.LoRAs {
 		conditioningProfile.LoRAs[i].Description = ""
 		conditioningProfile.LoRAs[i].Preset = ""
 	}
-	if len(request.ReferenceImages) == 0 {
-		conditioningProfile.MOSSEditLoRA = nil
-	} else if profile.MOSSEditLoRA != nil {
+	if conditioningProfile.MOSSEditLoRA != nil {
 		edit := *profile.MOSSEditLoRA
 		edit.Description = ""
 		conditioningProfile.MOSSEditLoRA = &edit

@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -56,4 +57,31 @@ func (s *llamaServerRunner) runtimeStreamBodyError(body []byte, since uint64, st
 		message = strings.TrimSpace(string(body))
 	}
 	return s.runtimeStreamError(message, since, status)
+}
+
+// Once an SSE stream has started, the transport status is already 200.
+// Recover the actual error code from either an error event or its envelope.
+func (s *llamaServerRunner) runtimeStreamEventError(body []byte, since uint64) error {
+	type detail struct {
+		Code    json.RawMessage `json:"code"`
+		Message string          `json:"message"`
+	}
+	var event struct {
+		detail
+		Error *detail `json:"error"`
+	}
+	if json.Unmarshal(body, &event) == nil {
+		info := event.detail
+		if event.Error != nil {
+			info = *event.Error
+		}
+		if message := strings.TrimSpace(info.Message); message != "" {
+			var code int
+			if json.Unmarshal(info.Code, &code) != nil || code < 400 || code > 599 {
+				code = http.StatusInternalServerError
+			}
+			return s.runtimeStreamError(message, since, code)
+		}
+	}
+	return s.runtimeStreamBodyError(body, since, http.StatusInternalServerError)
 }
