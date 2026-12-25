@@ -28,46 +28,97 @@ type SplitLayout struct {
 	architecture string
 	fileType     FileType
 	hasType      bool
-	routing      *expertRouting
+	tables       [len(splitLayers)]*layerSignature
 	fields       [len(splitFields)]struct {
 		value uint64
 		set   bool
 	}
 }
 
-var splitFields = [...]string{"block_count", "embedding_length", "expert_count"}
+var splitFields = [...]string{
+	"block_count", "embedding_length", "expert_count",
+	"context_length", "full_attention_interval", "nextn_predict_layers",
+	"attention.indexer.key_length", "attention.indexer.top_k", "hyper_connection.count",
+	"ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count",
+	"ple.conv_kernel", "ple.ngram_size",
+}
 
-const maxRoutingLayers = 4096
+// These values determine routing, KV and recurrent allocations. Splitters commonly
+// omit them in secondary parts, but a repeated declaration must agree with
+// the primary even when the caller did not request the full layer tables.
+const expertRoutingIndex = 0
+
+var splitLayers = [...]string{
+	expertRoutingIndex: "expert_used_count",
+	"attention.head_count", "attention.head_count_kv",
+	"attention.key_length", "attention.value_length",
+	"attention.compress_ratios", "attention.recurrent_layers",
+}
+
+const maxSignatureLayers = 4096
+
+func needsLayerSignature(key string) bool {
+	for _, name := range splitLayers {
+		if strings.HasSuffix(key, "."+name) {
+			return true
+		}
+	}
+	return false
+}
 
 // A scalar applies to every layer. Normalize integer widths and signedness
 // so an equivalent constant table can match it, while preserving order for
 // heterogeneous MoE layers. No tokenizer or tensor payload is hashed.
-type expertRouting struct {
+type layerSignature struct {
 	layers    uint64 // zero for scalar declarations
 	low, high uint64
 	digest    [sha256.Size]byte
 }
 
-func routingTable(v Value) *expertRouting {
+func (s *layerSignature) matches(other *layerSignature) bool {
+	return s.low == other.low && s.high == other.high &&
+		(s.layers == 0 || other.layers == 0 || *s == *other)
+}
+
+func summarizeLayers(v Value, recurrent bool) *layerSignature {
 	if skipped, ok := v.Any().(skippedArray); ok {
-		return skipped.routing
+		return skipped.signature
+	}
+	// Recurrent masks accept both booleans and integer flags.
+	read := func(i, layers uint64) (uint64, bool) {
+		if recurrent {
+			switch values := v.Any().(type) {
+			case bool:
+				if values {
+					return 1, true
+				}
+				return 0, true
+			case []bool:
+				if values[i] {
+					return 1, true
+				}
+				return 0, true
+			}
+		}
+		n, ok := v.LayerUint(i, layers)
+		return n, ok && (!recurrent || n <= 1)
 	}
 	r := reflect.ValueOf(v.Any())
 	if r.Kind() != reflect.Slice {
-		n, ok := v.LayerUint(0, 1)
+		n, ok := read(0, 1)
 		if !ok {
 			return nil
 		}
-		return &expertRouting{low: n, high: n}
+		return &layerSignature{low: n, high: n}
 	}
 	n := uint64(r.Len())
-	if n == 0 || n > maxRoutingLayers {
+	if n == 0 || n > maxSignatureLayers {
 		return nil
 	}
-	table := &expertRouting{layers: n, low: math.MaxUint64}
+	table := &layerSignature{layers: n, low: math.MaxUint64}
 	data := make([]byte, 0, n*8)
 	for i := range n {
-		used, ok := v.LayerUint(i, n)
+		used, ok := read(i, n)
 		if !ok {
 			return nil
 		}
@@ -99,20 +150,31 @@ func (s *SplitLayout) Check(m *Metadata) error {
 		}
 		return m.KeyValue(key)
 	}
-	if used := field("expert_used_count"); used.Valid() {
-		table := routingTable(used.Value)
+	split := m.Uint("split.count") > 1
+	for i, key := range splitLayers {
+		if !split && i != expertRoutingIndex {
+			continue
+		}
+		decl := field(key)
+		if !decl.Valid() {
+			continue
+		}
+		table := summarizeLayers(decl.Value, key == "attention.recurrent_layers")
 		if table == nil {
-			return fmt.Errorf("invalid expert_used_count")
+			return fmt.Errorf("invalid %s", key)
 		}
-		if old := s.routing; old != nil && (old.low != table.low || old.high != table.high ||
-			(old.layers > 0 && table.layers > 0 && *old != *table)) {
-			return fmt.Errorf("expert_used_count differs between shards")
+		old := s.tables[i]
+		if old != nil && !old.matches(table) {
+			return fmt.Errorf("%s differs between shards", key)
 		}
-		if s.routing == nil || table.layers > 0 {
-			s.routing = table
+		if old == nil || table.layers > 0 {
+			s.tables[i] = table
 		}
 	}
 	for i, key := range splitFields {
+		if !split && key != "block_count" && key != "embedding_length" && key != "expert_count" {
+			continue
+		}
 		declaration := field(key)
 		f := &s.fields[i]
 		if declaration.Valid() {
@@ -125,7 +187,7 @@ func (s *SplitLayout) Check(m *Metadata) error {
 			}
 			f.value, f.set = value, true
 		}
-		if r := s.routing; r != nil && f.set {
+		if r := s.tables[expertRoutingIndex]; r != nil && f.set {
 			if key == "block_count" && r.layers != 0 && r.layers != f.value {
 				return fmt.Errorf("expert_used_count has %d entries for %d layers", r.layers, f.value)
 			}
@@ -248,6 +310,7 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 		return nil, fmt.Errorf("%w split GGUF contains %d tensors, expected %d", ErrUnsupported, len(tensors), expectedTensors)
 	}
 	kv.parameterCount = parameterCount
+	kv.tensorBytes = tensorBytes
 	kv.tensors = tensors
 	kv.values["general.parameter_count"] = Value{value: parameterCount}
 	return &Model{

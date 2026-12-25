@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -89,6 +91,8 @@ func Catalog(modelsDir string) ([]Bundle, []Recipe, error) {
 	return models, Recipes(), nil
 }
 
+const maxBundleBytes = 1 << 20
+
 func readBundle(path string) (Bundle, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -96,12 +100,13 @@ func readBundle(path string) (Bundle, error) {
 	}
 	defer f.Close()
 	var b Bundle
-	decoder := json.NewDecoder(io.LimitReader(f, 1<<20))
+	reader := &io.LimitedReader{R: f, N: maxBundleBytes + 1}
+	decoder := json.NewDecoder(reader)
 	if err := decoder.Decode(&b); err != nil {
 		return b, fmt.Errorf("invalid image model manifest: %w", err)
 	}
 	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
+	if err := decoder.Decode(&extra); err != io.EOF || reader.N == 0 {
 		return b, errors.New("image manifest exceeds the size limit or contains trailing data")
 	}
 	if !bundleID.MatchString(b.ID) || b.ID == "." || b.ID == ".." {
@@ -231,18 +236,27 @@ func refreshBundle(b *Bundle) {
 }
 
 func validateBundleComponent(c InstalledComponent) error {
+	return validateBundleComponentAt(c, c.Path)
+}
+
+// Validate .part contents before publication, applying extension checks to
+// the intended final name instead of exposing an invalid file to the catalog.
+func validateBundleComponentAt(c InstalledComponent, path string) error {
 	if c.Role == "wan_vocabulary" {
-		return validateWanVocabulary(c.Path)
+		return validateWanVocabularyAt(path, c.Path)
 	}
 	if c.Role == "tokenizer" {
-		return validateTokenizerFile(c.Path)
+		return validateTokenizerFileAt(path, c.Path)
 	}
-	return validateModelFile(c.Path)
+	return validateModelFileAt(path, c.Path)
 }
 func writeBundle(path string, b Bundle) error {
 	data, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
+	}
+	if len(data) > maxBundleBytes {
+		return errors.New("image manifest exceeds the size limit")
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".wildimage-manifest-")
 	if err != nil {
@@ -261,6 +275,24 @@ func writeBundle(path string, b Bundle) error {
 		return closeErr
 	}
 	return os.Rename(temp, path)
+}
+
+// A transfer and a local import can run simultaneously. Only writers updating
+// the same manifest need to exclude each other during their read/commit cycle.
+var bundleWriters sync.Map
+
+func reserveBundle(directory string) (func(), error) {
+	key, err := resolvedWritePath(directory)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	if _, busy := bundleWriters.LoadOrStore(key, struct{}{}); busy {
+		return nil, errors.New("this image pipeline is already being updated")
+	}
+	return func() { bundleWriters.Delete(key) }, nil
 }
 
 // ImportLocal validates an explicit bundle manifest and registers immutable
@@ -306,10 +338,18 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 	if err := validateWritePath(directory); err != nil {
 		return b, err
 	}
+	release, err := reserveBundle(directory)
+	if err != nil {
+		return b, err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return b, err
+	}
 	if existing, err := readBundle(filepath.Join(directory, ManifestName)); err == nil {
 		same := len(existing.Components) == len(b.Components)
 		for i := range existing.Components {
-			if i >= len(b.Components) || existing.Components[i].Component != b.Components[i].Component || filepath.Clean(existing.Components[i].Path) != filepath.Clean(b.Components[i].Path) {
+			if i >= len(b.Components) || existing.Components[i].Component != b.Components[i].Component || !sameComponentPath(existing.Components[i].Path, b.Components[i].Path) {
 				same = false
 				break
 			}
@@ -317,19 +357,29 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 		if !same {
 			return b, errors.New("an image model with this id already references different components")
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return b, fmt.Errorf("cannot replace existing image manifest: %w", err)
 	}
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return b, err
 	}
 	b.Directory = directory
 	refreshBundle(&b)
+	if err := ctx.Err(); err != nil {
+		return b, err
+	}
 	if err := writeBundle(filepath.Join(directory, ManifestName), b); err != nil {
 		return b, err
 	}
 	return b, nil
 }
 
+var errComponentChecksum = errors.New("component SHA256 mismatch")
+
 func verifyFile(ctx context.Context, path string, size int64, digest string, progress func(int64)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	expected, err := hex.DecodeString(digest)
 	if err != nil || len(expected) != sha256.Size {
 		return errors.New("invalid SHA256 in component manifest")
@@ -346,8 +396,12 @@ func verifyFile(ctx context.Context, path string, size int64, digest string, pro
 	if size > 0 && info.Size() != size {
 		return errors.New("component size mismatch")
 	}
+	if !info.Mode().IsRegular() {
+		return errors.New("component must be a regular file")
+	}
+	stamp, reliable := conditioningFileStamp(f, info)
 	hash := sha256.New()
-	buffer := make([]byte, 4<<20)
+	buffer := make([]byte, max(1, min(info.Size(), 4<<20)))
 	var total int64
 	last := time.Now()
 	for {
@@ -370,11 +424,25 @@ func verifyFile(ctx context.Context, path string, size int64, digest string, pro
 			return readErr
 		}
 	}
-	if !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), digest) {
-		return errors.New("component SHA256 mismatch")
-	}
 	if progress != nil {
 		progress(total)
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The file can be rewritten in place or its directory entry replaced
+	// while reading multi-GB components, including from progress callbacks.
+	current, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	after, ok := conditioningFileStamp(f, current)
+	if !os.SameFile(info, current) || total != info.Size() || current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) ||
+		reliable && (!ok || after != stamp) {
+		return errors.New("component changed during verification")
+	}
+	if !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), digest) {
+		return errComponentChecksum
+	}
+	return nil
 }

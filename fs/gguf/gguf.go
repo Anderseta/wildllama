@@ -46,7 +46,7 @@ type File struct {
 	tensors       *lazy[TensorInfo]
 	offset        int64
 	dataAlignment uint64
-	tableChecked  bool
+	checkedSize   int64
 
 	file         *os.File
 	reader       *bufferedReader
@@ -374,10 +374,10 @@ func readArray(f *File, key string) (any, error) {
 	}
 
 	// Metadata-only imports and secondary shards normally skip all tables
-	// longer than one element. Keep a bounded signature of the routing
-	// table so SplitLayout can still compare it without retaining the array.
-	if f.maxArraySize >= 0 && n > uint64(f.maxArraySize) && n <= maxRoutingLayers &&
-		(t <= typeInt32 || t == typeUint64 || t == typeInt64) && strings.HasSuffix(key, ".expert_used_count") {
+	// longer than one element. Keep a bounded signature of layer layout
+	// tables so SplitLayout can compare them without retaining the arrays.
+	if f.maxArraySize >= 0 && n > uint64(f.maxArraySize) && n <= maxSignatureLayers &&
+		(t <= typeInt32 || t == typeUint64 || t == typeInt64 || t == typeBool) && needsLayerSignature(key) {
 		limit := f.maxArraySize
 		f.maxArraySize = int(n)
 		raw, err := readArrayElements(f, t, n)
@@ -385,7 +385,7 @@ func readArray(f *File, key string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return skippedArray{size: int(n), routing: routingTable(Value{raw})}, nil
+		return skippedArray{size: int(n), signature: summarizeLayers(Value{raw}, strings.HasSuffix(key, ".attention.recurrent_layers"))}, nil
 	}
 	return readArrayElements(f, t, n)
 }
@@ -422,8 +422,8 @@ func readArrayElements(f *File, t uint32, n uint64) (any, error) {
 }
 
 type skippedArray struct {
-	size    int
-	routing *expertRouting
+	size      int
+	signature *layerSignature
 }
 
 func readArrayData[T any](f *File, n uint64) (any, error) {
@@ -797,9 +797,6 @@ func (f *File) CheckedTensorDataOffset() (int64, error) {
 	if err := f.Err(); err != nil {
 		return 0, err
 	}
-	if f.tableChecked {
-		return offset, nil
-	}
 	stat, err := f.file.Stat()
 	if err != nil {
 		return 0, err
@@ -811,7 +808,8 @@ func (f *File) CheckedTensorDataOffset() (int64, error) {
 }
 
 func (f *File) checkTable(size int64) error {
-	if f.tableChecked {
+	// A previously validated file may have been truncated between reads.
+	if size > 0 && f.checkedSize == size {
 		return nil
 	}
 	keys := make(map[string]struct{}, len(f.keyValues.values))
@@ -824,7 +822,7 @@ func (f *File) checkTable(size int64) error {
 	if _, _, err := f.validateTensorTable(size, nil); err != nil {
 		return err
 	}
-	f.tableChecked = true
+	f.checkedSize = size
 	return nil
 }
 

@@ -41,17 +41,43 @@ func installRecipe(ctx context.Context, modelsDir string, recipe Recipe, include
 	if err := validateWritePath(directory); err != nil {
 		return Bundle{}, err
 	}
+	release, err := reserveBundle(directory)
+	if err != nil {
+		return Bundle{}, err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return Bundle{}, err
+	}
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return Bundle{}, err
+	}
+	manifest := filepath.Join(directory, ManifestName)
+	existing, err := readBundle(manifest)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Bundle{}, fmt.Errorf("cannot update existing image manifest: %w", err)
+	}
+	if err == nil {
+		if existing.ID != recipe.ID || existing.RecipeID != recipe.ID {
+			return Bundle{}, errors.New("an imported image pipeline already uses this recipe id")
+		}
+		refreshBundle(&existing)
 	}
 	b := Bundle{ID: recipe.ID, Name: recipe.Name, RecipeID: recipe.ID, Directory: directory, Profile: recipe.DefaultProfile}
 	for _, c := range recipe.Components {
 		if !c.Required && !includeVision {
+			// Refreshing the base weights is not an uninstall. Preserve an
+			// already verified optional projector without requesting a new one.
+			for _, previous := range existing.Components {
+				if previous.Ready && previous.Component == c && sameComponentPath(previous.Path, filepath.Join(directory, c.Role, filepath.Base(c.Filename))) {
+					b.Components = append(b.Components, previous)
+					break
+				}
+			}
 			continue
 		}
 		b.Components = append(b.Components, InstalledComponent{Component: c, Path: filepath.Join(directory, c.Role, filepath.Base(c.Filename))})
 	}
-	bindProfile(&b)
 	refreshBundle(&b)
 	var remaining int64
 	for _, component := range b.Components {
@@ -70,8 +96,12 @@ func installRecipe(ctx context.Context, modelsDir string, recipe Recipe, include
 	if err := CheckDiskSpace(ctx, directory, remaining); err != nil {
 		return b, err
 	}
-	if err := writeBundle(filepath.Join(directory, ManifestName), b); err != nil {
-		return b, err
+	// Expose missing files for resumption, but never advertise a new set of
+	// local files as ready before hashing or replace a working pipeline early.
+	if !existing.Ready && !b.Ready {
+		if err := writeBundle(manifest, b); err != nil {
+			return b, err
+		}
 	}
 	for i, c := range b.Components {
 		callback := func(v DownloadProgress) {
@@ -85,16 +115,18 @@ func installRecipe(ctx context.Context, modelsDir string, recipe Recipe, include
 		}
 		if err := downloadComponent(ctx, client, base, c, callback); err != nil {
 			refreshBundle(&b)
-			_ = writeBundle(filepath.Join(directory, ManifestName), b)
 			return b, fmt.Errorf("%s: %w", c.Role, err)
 		}
-		refreshBundle(&b)
-		if err := writeBundle(filepath.Join(directory, ManifestName), b); err != nil {
-			return b, err
-		}
 	}
+	refreshBundle(&b)
 	if !b.Ready {
 		return b, fmt.Errorf("incomplete image pipeline: %s", strings.Join(b.Missing, "; "))
+	}
+	if err := ctx.Err(); err != nil {
+		return b, err
+	}
+	if err := writeBundle(manifest, b); err != nil {
+		return b, err
 	}
 	return b, nil
 }
@@ -103,6 +135,7 @@ type receipt struct {
 	SHA256   string `json:"sha256"`
 	Size     int64  `json:"size"`
 	Modified int64  `json:"modified"`
+	Stamp    string `json:"stamp,omitempty"`
 }
 
 func downloadComponent(ctx context.Context, client *http.Client, base string, c InstalledComponent, progress func(DownloadProgress)) error {
@@ -120,20 +153,23 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 			progress(DownloadProgress{Phase: phase, Message: message, Completed: n, Total: c.Size})
 		}
 	}
-	if info, err := os.Stat(c.Path); err == nil {
-		var r receipt
-		if data, err := os.ReadFile(c.Path + ".verified.json"); err == nil {
-			_ = json.Unmarshal(data, &r)
+	if _, err := os.Stat(c.Path); err == nil {
+		if err := validateBundleComponent(c); err != nil {
+			return fmt.Errorf("existing component: %w", err)
 		}
-		if r.SHA256 == c.SHA256 && r.Size == c.Size && r.Modified == info.ModTime().UnixNano() && info.Size() == c.Size {
+		if c.matchesReceipt(true) {
 			emit("completed", "Component already verified", c.Size)
-			return nil
+			return ctx.Err()
 		}
 		emit("verifying", "Verifying existing component", 0)
 		if err := verifyFile(ctx, c.Path, c.Size, c.SHA256, func(n int64) { emit("verifying", "Verifying existing component", n) }); err != nil {
 			return fmt.Errorf("existing component: %w", err)
 		}
-		return writeReceipt(c)
+		if err := writeReceipt(c); err != nil {
+			return err
+		}
+		emit("completed", "Component verified", c.Size)
+		return ctx.Err()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -181,32 +217,48 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 			return err
 		}
 		defer response.Body.Close()
+		endExclusive := c.Size
+		start := offset
 		if response.StatusCode == http.StatusOK {
-			offset = 0
+			start = 0
 		} else if response.StatusCode == http.StatusPartialContent {
-			var start, end, total int64
-			if _, err := fmt.Sscanf(response.Header.Get("Content-Range"), "bytes %d-%d/%d", &start, &end, &total); err != nil || start != offset || total != c.Size || end < start || end >= total {
+			// Some servers cap open-ended ranges. Retain a valid contiguous
+			// chunk, but never accept data past the advertised end.
+			header := strings.TrimSpace(response.Header.Get("Content-Range"))
+			var first, last, total int64
+			if _, err := fmt.Sscanf(strings.ToLower(header), "bytes %d-%d/%d", &first, &last, &total); err != nil ||
+				first != offset || last < first || last >= c.Size || total != c.Size ||
+				!strings.EqualFold(header, fmt.Sprintf("bytes %d-%d/%d", first, last, total)) {
 				return errors.New("download server returned an inconsistent Content-Range")
 			}
+			endExclusive = last + 1
 		} else {
 			return fmt.Errorf("component download returned HTTP %d; check repository access", response.StatusCode)
+		}
+		if response.ContentLength >= 0 && response.ContentLength != endExclusive-start {
+			return errors.New("download server returned an inconsistent Content-Length")
+		}
+		if start < offset {
+			// A server ignoring Range sends the pinned object from byte 0.
+			// Preserve the existing prefix even when this reply is interrupted.
+			emit("downloading", "Server restarted transfer; skipping saved bytes", offset)
+			if _, err := io.CopyN(io.Discard, response.Body, offset-start); err != nil {
+				return fmt.Errorf("download interrupted before reaching saved bytes: %w", err)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		file, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY, 0600)
 		if err != nil {
 			return err
-		}
-		if offset == 0 {
-			if err := file.Truncate(0); err != nil {
-				file.Close()
-				return err
-			}
 		}
 		if _, err = file.Seek(offset, io.SeekStart); err != nil {
 			file.Close()
 			return err
 		}
 		emit("downloading", "Downloading component", offset)
-		buffer := make([]byte, 1<<20)
+		buffer := make([]byte, max(1, min(c.Size-offset, 1<<20)))
 		total := offset
 		last := time.Now()
 		lastSpaceCheck := time.Now()
@@ -220,9 +272,9 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 					}
 					lastSpaceCheck = time.Now()
 				}
-				if int64(n) > c.Size-total {
+				if int64(n) > endExclusive-total {
 					file.Close()
-					return errors.New("download exceeded the verified component size")
+					return errors.New("download exceeded the declared range or component size")
 				}
 				written, err := file.Write(buffer[:n])
 				total += int64(written)
@@ -260,22 +312,25 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 	}
 	emit("verifying", "Verifying component SHA256", 0)
 	if err := verifyFile(ctx, part, c.Size, c.SHA256, func(n int64) { emit("verifying", "Verifying component SHA256", n) }); err != nil {
-		if ctx.Err() == nil {
+		if errors.Is(err, errComponentChecksum) {
 			_ = os.Remove(part)
 		}
 		return err
 	}
-	if err := os.Rename(part, c.Path); err != nil {
+	if err := validateBundleComponentAt(c, part); err != nil {
 		return err
 	}
-	if err := validateBundleComponent(c); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(part, c.Path); err != nil {
 		return err
 	}
 	if err := writeReceipt(c); err != nil {
 		return err
 	}
 	emit("completed", "Component verified", c.Size)
-	return nil
+	return ctx.Err()
 }
 func escapeParts(path string) []string {
 	parts := strings.Split(path, "/")
@@ -285,11 +340,17 @@ func escapeParts(path string) []string {
 	return parts
 }
 func writeReceipt(c InstalledComponent) error {
-	info, err := os.Stat(c.Path)
+	file, err := os.Open(c.Path)
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(receipt{c.SHA256, c.Size, info.ModTime().UnixNano()})
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	stamp, _ := conditioningFileStamp(file, info)
+	data, err := json.Marshal(receipt{SHA256: c.SHA256, Size: c.Size, Modified: info.ModTime().UnixNano(), Stamp: stamp})
 	if err != nil {
 		return err
 	}
@@ -299,7 +360,10 @@ func writeReceipt(c InstalledComponent) error {
 	}
 	name := f.Name()
 	defer os.Remove(name)
-	if _, err = f.Write(data); err != nil {
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
 		f.Close()
 		return err
 	}

@@ -255,8 +255,79 @@ func TestSplitModelExpertRouting(t *testing.T) {
 	}
 }
 
+func TestSplitModelAttentionLayout(t *testing.T) {
+	for _, name := range []string{
+		"attention.head_count", "attention.head_count_kv", "attention.key_length", "attention.value_length",
+		"attention.compress_ratios", "attention.recurrent_layers",
+	} {
+		t.Run(name, func(t *testing.T) {
+			key := "qwen4exp." + name
+			part := func(index uint16, values any) string {
+				kv := gguftest.KV{"general.architecture": "qwen4exp", "split.no": index, "split.count": uint16(2), key: values}
+				if index == 0 {
+					kv["qwen4exp.block_count"] = uint32(4)
+				}
+				return writeMetadataFixture(t, kv, nil)
+			}
+			a := part(0, []uint32{1, 0, 1, 0})
+			b := part(1, []int32{1, 0, 1, 0})
+			c := part(1, []int32{1, 1, 0, 0})
+			if name == "attention.recurrent_layers" {
+				a = part(0, []bool{true, false, true, false})
+				c = part(1, []bool{true, true, false, false})
+			}
+			for _, limit := range []int{1, 0, -1} {
+				m, err := gguf.ReadModel(a, limit, b)
+				if err != nil {
+					t.Fatalf("equivalent layer tables, limit %d: %v", limit, err)
+				}
+				if slices.Contains(m.KV().OmittedKeys(), key) != (limit == 1) {
+					t.Fatal("layer comparison changed requested metadata retention")
+				}
+				if _, err := gguf.ReadModel(a, limit, c); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), name) {
+					t.Fatalf("inconsistent layer order, limit %d: %v", limit, err)
+				}
+			}
+			if _, err := gguf.ReadModel(part(0, uint32(1)), 1, part(1, []uint32{1, 1, 1, 1})); err != nil {
+				t.Fatalf("equivalent scalar and constant table: %v", err)
+			}
+		})
+	}
+}
+
+func TestTensorTableRecheckedAfterTruncation(t *testing.T) {
+	path := writeMetadataFixture(t, gguftest.KV{"general.architecture": "llama"}, []*gguftest.Tensor{
+		{Name: "a", Type: gguf.TensorTypeF32, Shape: []uint64{8}, WriterTo: bytes.NewReader(make([]byte, 32))},
+		{Name: "b", Type: gguf.TensorTypeF32, Shape: []uint64{8}, WriterTo: bytes.NewReader(make([]byte, 32))},
+	})
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	offset, err := f.CheckedTensorDataOffset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, offset+32); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.CheckedTensorDataOffset(); !errors.Is(err, gguf.ErrUnsupported) {
+		t.Errorf("accepted truncated table: %v", err)
+	}
+	if _, _, err := f.TensorReader("a"); !errors.Is(err, gguf.ErrUnsupported) {
+		t.Errorf("accepted first tensor despite missing second tensor: %v", err)
+	}
+}
+
 func TestSplitModelRejectsConflictingLayout(t *testing.T) {
-	for _, key := range []string{"expert_count", "expert_used_count", "block_count", "embedding_length"} {
+	for _, key := range []string{
+		"expert_count", "expert_used_count", "block_count", "embedding_length",
+		"context_length", "full_attention_interval", "nextn_predict_layers",
+		"attention.indexer.key_length", "attention.indexer.top_k", "hyper_connection.count",
+		"ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count",
+		"ple.conv_kernel", "ple.ngram_size",
+	} {
 		t.Run(key, func(t *testing.T) {
 			part := func(index uint16, value uint32) string {
 				kv := gguftest.KV{"general.architecture": "qwen4exp", "split.no": index, "split.count": uint16(3), "split.tensors.count": int32(0)}

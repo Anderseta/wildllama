@@ -199,13 +199,22 @@ func installLoRA(ctx context.Context, modelsDir string, c Component, progress fu
 			return asset, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return asset, err
+	}
 	asset.Ready = true
 	asset.MOSSEdit = inspection.MOSSEdit
 	if err := writeLoRAAsset(filepath.Join(writeDir, loraManifestName), asset); err != nil {
+		asset.Ready = false
 		return asset, err
 	}
 	if writeDir != directory {
+		if err := ctx.Err(); err != nil {
+			asset.Ready = false
+			return asset, err
+		}
 		if err := os.Rename(writeDir, directory); err != nil {
+			asset.Ready = false
 			return asset, err
 		}
 	}

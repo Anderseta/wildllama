@@ -472,19 +472,27 @@ func validateImageInputs(p Profile, r Request) error {
 }
 
 func validateModelFile(path string) error {
-	f, info, err := openModelFile(path)
+	return validateModelFileAt(path, path)
+}
+
+func validateModelFileAt(path, target string) error {
+	f, info, err := openModelFileAt(path, target)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return validateModelHeader(f, info)
+	return validateModelHeaderAs(f, info, target)
 }
 
 func openModelFile(path string) (*os.File, os.FileInfo, error) {
-	if !filepath.IsAbs(path) {
+	return openModelFileAt(path, path)
+}
+
+func openModelFileAt(path, target string) (*os.File, os.FileInfo, error) {
+	if !filepath.IsAbs(path) || !filepath.IsAbs(target) {
 		return nil, nil, errors.New("model component path must be absolute")
 	}
-	ext := strings.ToLower(filepath.Ext(path))
+	ext := strings.ToLower(filepath.Ext(target))
 	if ext != ".gguf" && ext != ".safetensors" {
 		return nil, nil, errors.New("expected a GGUF or safetensors component")
 	}
@@ -501,11 +509,15 @@ func openModelFile(path string) (*os.File, os.FileInfo, error) {
 }
 
 func validateModelHeader(f *os.File, info os.FileInfo) error {
+	return validateModelHeaderAs(f, info, f.Name())
+}
+
+func validateModelHeaderAs(f *os.File, info os.FileInfo, target string) error {
 	var header [8]byte
 	if _, err := f.ReadAt(header[:], 0); err != nil {
 		return err
 	}
-	ext := strings.ToLower(filepath.Ext(f.Name()))
+	ext := strings.ToLower(filepath.Ext(target))
 	if ext == ".gguf" && string(header[:4]) != "GGUF" {
 		return errors.New("invalid GGUF header")
 	}
@@ -524,7 +536,11 @@ func isTokenizerPath(path string) bool {
 }
 
 func validateTokenizerFile(path string) error {
-	if !isTokenizerPath(path) {
+	return validateTokenizerFileAt(path, path)
+}
+
+func validateTokenizerFileAt(path, target string) error {
+	if !isTokenizerPath(target) || !filepath.IsAbs(path) {
 		return errors.New("expected an absolute tokenizer JSON path without comma or equals sign")
 	}
 	file, err := os.Open(path)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -50,6 +51,12 @@ func VideoPackageFiles(modelsDir string) []InstalledComponent {
 // RecordedDownload checks only the small local download receipt. A filename
 // alone is insufficient evidence for an origin link on a user-supplied file.
 func (c InstalledComponent) RecordedDownload() bool {
+	return c.matchesReceipt(false)
+}
+
+// Legacy receipts retain download provenance but cannot skip verification.
+// The size and modification time alone survive a same-size file replacement.
+func (c InstalledComponent) matchesReceipt(forReuse bool) bool {
 	info, err := os.Lstat(c.Path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() != c.Size {
 		return false
@@ -58,9 +65,30 @@ func (c InstalledComponent) RecordedDownload() bool {
 	if err != nil || !meta.Mode().IsRegular() || meta.Size() > 4096 {
 		return false
 	}
-	data, err := os.ReadFile(c.Path + ".verified.json")
+	record, err := os.Open(c.Path + ".verified.json")
+	if err != nil {
+		return false
+	}
+	defer record.Close()
+	data, err := io.ReadAll(io.LimitReader(record, 4097))
 	var r receipt
-	return err == nil && json.Unmarshal(data, &r) == nil && r.SHA256 == c.SHA256 && r.Size == c.Size && r.Modified == info.ModTime().UnixNano()
+	if err != nil || len(data) > 4096 || json.Unmarshal(data, &r) != nil || !strings.EqualFold(r.SHA256, c.SHA256) || r.Size != c.Size || r.Modified != info.ModTime().UnixNano() {
+		return false
+	}
+	if r.Stamp == "" {
+		return !forReuse
+	}
+	file, err := os.Open(c.Path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	current, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	stamp, reliable := conditioningFileStamp(file, current)
+	return reliable && stamp == r.Stamp && (!forReuse || conditioningStampCanReuse(stamp))
 }
 
 func wanComponents() []Component {
@@ -78,7 +106,11 @@ func wanComponents() []Component {
 }
 
 func validateWanVocabulary(path string) error {
-	if !isTokenizerPath(path) {
+	return validateWanVocabularyAt(path, path)
+}
+
+func validateWanVocabularyAt(path, target string) error {
+	if !isTokenizerPath(target) || !filepath.IsAbs(path) {
 		return errors.New("expected an absolute UMT5 vocabulary JSON path")
 	}
 	f, err := os.Open(path)
@@ -94,8 +126,12 @@ func validateWanVocabulary(path string) error {
 		return errors.New("invalid UMT5 vocabulary size")
 	}
 	var words []string
-	if err := json.NewDecoder(f).Decode(&words); err != nil {
+	decoder := json.NewDecoder(io.LimitReader(f, (1<<20)+1))
+	if err := decoder.Decode(&words); err != nil {
 		return err
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return errors.New("unexpected trailing UMT5 vocabulary data")
 	}
 	if len(words) == 0 {
 		return errors.New("empty UMT5 vocabulary")
@@ -130,6 +166,9 @@ func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, conf
 	}
 	paths := make(map[string]string, len(components))
 	for i, c := range components {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		target := VideoComponentPath(modelsDir, packageID, c)
 		report := func(p DownloadProgress) {
 			p.FileIndex, p.FileCount, p.Filename, p.Role = i+1, len(components), filepath.Base(c.Filename), c.Role
@@ -138,10 +177,18 @@ func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, conf
 			}
 		}
 		if existing := configured[c.Role]; filepath.IsAbs(existing) && !sameComponentPath(existing, target) {
-			if info, err := os.Stat(existing); err == nil && info.Mode().IsRegular() && info.Size() == c.Size {
-				if err := verifyFile(ctx, existing, c.Size, c.SHA256, func(n int64) {
+			candidate := InstalledComponent{Component: c, Path: existing}
+			if info, err := os.Stat(existing); err == nil && info.Mode().IsRegular() && info.Size() == c.Size && validateBundleComponent(candidate) == nil {
+				// A shared encoder already installed by another managed pipeline
+				// can reuse a matching verification receipt without rereading GBs.
+				reusable := within(modelsDir, existing) && candidate.matchesReceipt(true)
+				if reusable || verifyFile(ctx, existing, c.Size, c.SHA256, func(n int64) {
 					report(DownloadProgress{Phase: "verifying", Message: "Verificando componente já configurado", Completed: n, Total: c.Size})
-				}); err == nil {
+				}) == nil {
+					report(DownloadProgress{Phase: "completed", Message: "Componente configurado verificado", Completed: c.Size, Total: c.Size})
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
 					paths[c.Role] = existing
 					continue
 				}
