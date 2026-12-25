@@ -75,3 +75,41 @@ func TestVideoFrameDraftGraceAndImageSharing(t *testing.T) {
 	require.NoFileExists(t, frame.Path)
 	require.FileExists(t, saved.Path)
 }
+
+func TestVideoFrameRecoveryHonorsCommitAndSharedClips(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		commit, shared bool
+	}{{"rollback", false, false}, {"committed", true, false}, {"shared", true, true}} {
+		t.Run(test.name, func(t *testing.T) {
+			_, v, router, _, _ := newImageTestService(t)
+			t.Setenv("WILDLLAMA_IMAGES_DIR", v.root)
+			reply := imageTestHTTP(router, "POST", imageUploadURI("saved-frame", "")+"&video_frame=true", imageUploadFixture(t, 80), "image/png")
+			require.Equal(t, 201, reply.Code)
+			frame, _ := imageUploadedResponse(t, reply)
+			stage := func(id, suffix string) {
+				r := videoRecord{ID: id, FrameAssetID: frame.AssetID, Path: filepath.Join(v.root, "out", id, "video.webm")}
+				require.NoError(t, os.MkdirAll(filepath.Dir(r.Path), 0700))
+				require.NoError(t, os.WriteFile(r.Path+suffix, []byte("fixture"), 0600))
+				require.NoError(t, writeImageJSON(v.videoRecordPath(id)+suffix, storedVideo{videoRecord: r}))
+			}
+			stage("deleted", ".stage")
+			if test.shared {
+				stage("kept", "")
+			}
+			require.NoError(t, writeImageJSON(v.videoDeletionPath(), videoDeletion{Token: "stage", IDs: []string{"deleted"}, Committed: test.commit}))
+			restarted := &Server{}
+			t.Cleanup(restarted.stopImageJobs)
+			recovered := restarted.imageService()
+			require.NoError(t, recovered.assetDeleteErr)
+			require.NoFileExists(t, v.videoDeletionPath())
+			if test.commit && !test.shared {
+				require.NoFileExists(t, frame.Path)
+				require.NotContains(t, recovered.assets, frame.AssetID)
+			} else {
+				require.FileExists(t, frame.Path)
+				require.Contains(t, recovered.assets, frame.AssetID)
+			}
+		})
+	}
+}

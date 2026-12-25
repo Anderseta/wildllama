@@ -241,6 +241,14 @@ func (v *imageService) prepareVideoCheckpoint(job *imageJob) (*imagegen.VideoChe
 		v.mu.Unlock()
 		return nil, fmt.Errorf("não foi possível carregar o passo salvo para retomar o vídeo: %w", loadErr)
 	}
+	// CRC protects the file itself, not its association with this job. Reject
+	// a valid but different checkpoint copied over the file after discovery.
+	seed := job.Generation.Profile.Seed
+	if loaded.Step() != job.diskStep || seed != nil && *seed >= 0 && loaded.Seed() != *seed {
+		v.mu.Unlock()
+		loaded.Close()
+		return nil, errors.New("o passo salvo ou a seed não corresponde à geração original")
+	}
 	previous := job.checkpoint
 	job.checkpoint = loaded
 	v.mu.Unlock()
@@ -381,8 +389,27 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 		if len(v.queue) == cap(v.queue) {
 			return 409, gin.H{"error": errImageGPUQueueFull.Error()}
 		}
-		if _, ok := v.assets[job.ParentAssetID]; !ok && !job.Generation.Profile.IsMiniMaxVideoT2V() {
-			return 409, gin.H{"error": "A imagem de referência original está indisponível."}
+		profile := job.Generation.Profile
+		if history := job.Video.History; history != nil {
+			// A failed resume must not replace a paused job, unload the current
+			// text model or release a detached clip still owned by the pause.
+			meta, err := v.preparedVideoSource(history.ID)
+			if err != nil {
+				return 409, gin.H{"error": err.Error()}
+			}
+			if meta.Width != profile.Width || meta.Height != profile.Height || meta.Frames != history.Frames {
+				return 409, gin.H{"error": "O vídeo preparado não corresponde à referência original."}
+			}
+		} else if !profile.IsMiniMaxVideoT2V() {
+			frame, ok := v.liveImageAssetLocked(job.ParentAssetID)
+			if !ok {
+				return 409, gin.H{"error": "A imagem de referência original está indisponível."}
+			}
+			f, err := openImageAsset(frame)
+			if err != nil {
+				return 409, gin.H{"error": "A imagem de referência original está indisponível."}
+			}
+			f.Close()
 		}
 		next := *job
 		sample, err := job.resumeVoice()

@@ -174,6 +174,87 @@ func TestRangeResumeRejectsChangedPartialLength(t *testing.T) {
 	}
 }
 
+func TestDownloadRejectsUnhashedTailBeforePublication(t *testing.T) {
+	d := &downloader{destDir: t.TempDir(), stallTimeout: time.Second}
+	blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abc"))), Size: 3}
+	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
+	d.progress = newProgressTracker(3, func(completed, total int64) {
+		if completed == total {
+			if err := os.Truncate(dest+".tmp", 4); err != nil {
+				t.Errorf("extend partial: %v", err)
+			}
+		}
+	})
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	if _, err := d.save(ctx, cancel, blob, bytes.NewBufferString("abc"), 0, 0); err == nil {
+		t.Fatal("published a file containing unverified bytes")
+	}
+	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected destination: %v", err)
+	}
+}
+
+func TestDownloadPlanCoalescesPhysicalAliases(t *testing.T) {
+	a := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abc"))), Size: 3}
+	b := Blob{Digest: digestToPath(a.Digest), Size: 3, From: "previous"}
+	list, total, err := planBlobs(t.Context(), []Blob{a, b})
+	if err != nil || total != 3 || len(list) != 1 || list[0].Digest != a.Digest || list[0].From != b.From {
+		t.Fatalf("aliased blobs=%v total=%d error=%v", list, total, err)
+	}
+	b.Size = 4
+	if _, _, err := planBlobs(t.Context(), []Blob{a, b}); err == nil {
+		t.Fatal("conflicting sizes for the same physical blob")
+	}
+}
+
+func TestDownloadProgressCannotPublishStaleCompletion(t *testing.T) {
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var last atomic.Int64
+	tracker := newProgressTracker(2, func(done, _ int64) {
+		if done == 1 {
+			close(started)
+			<-release
+		}
+		last.Store(done)
+	})
+	go func() {
+		tracker.add(1)
+		close(finished)
+	}()
+	<-started
+	second := make(chan struct{})
+	go func() {
+		tracker.add(1)
+		close(second)
+	}()
+	select {
+	case <-second:
+	case <-time.After(time.Second):
+		t.Error("a slow callback blocked the second transfer worker")
+	}
+	close(release)
+	<-finished
+	<-second
+	if last.Load() != 2 {
+		t.Fatal("an older callback replaced the final progress update")
+	}
+}
+
+func TestDownloadCancellationAfterCacheHit(t *testing.T) {
+	blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abc"))), Size: 3}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, digestToPath(blob.Digest)), []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := Download(ctx, DownloadOptions{DestDir: dir, Blobs: []Blob{blob}, Progress: func(_, _ int64) { cancel() }})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation after callback, got %v", err)
+	}
+}
+
 func TestDownloadPlanReservesUniqueMissingBytes(t *testing.T) {
 	dir := t.TempDir()
 	a := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("partial"))), Size: resumeThreshold}

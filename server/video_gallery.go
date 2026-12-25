@@ -93,10 +93,35 @@ func (v *imageService) readVideoFile(id, path string) (storedVideo, error) {
 	if err = json.Unmarshal(b, &r); err != nil {
 		return r, err
 	}
-	if r.ID != id || !filepath.IsAbs(r.Path) || filepath.Base(r.Path) != "video.webm" || filepath.Base(filepath.Dir(r.Path)) != id {
+	if !validVideoPath(id, r.videoRecord) {
 		return r, errors.New("registro de vídeo inválido")
 	}
 	return r, nil
+}
+
+func validVideoPath(id string, r videoRecord) bool {
+	return imageSafeID(id) && r.ID == id && filepath.IsAbs(r.Path) && filepath.Base(r.Path) == "video.webm" && filepath.Base(filepath.Dir(r.Path)) == id
+}
+
+// A record must never claim successful publication for an empty, missing or
+// unrelated file. Check the managed output without decoding a second time.
+func checkVideoOutput(id string, r videoRecord) error {
+	if !validVideoPath(id, r) {
+		return errors.New("registro de vídeo inválido")
+	}
+	root, err := openVideoRoot(r)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	info, err := root.Lstat(filepath.Join(id, "video.webm"))
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return errors.New("arquivo de vídeo inválido ou vazio")
+	}
+	return nil
 }
 
 // A clip's record is committed before the job history. On restart, reconnect
@@ -107,23 +132,35 @@ func (v *imageService) preserveVideoDetails() {
 	}
 	for _, j := range v.jobs {
 		recoverOutput := j.VideoFile == nil && j.Status == "interrupted" && j.Kind == "video" && j.Video != nil && !j.HistoryCleared
-		preserveDetails := j.VideoFile != nil && j.Generation != nil
+		preserveDetails := j.VideoFile != nil && j.Generation != nil && !j.HistoryCleared
 		if !(recoverOutput || preserveDetails) || !imageSafeID(j.ID) {
 			continue
 		}
 		r, err := v.readVideo(j.ID)
 		if errors.Is(err, fs.ErrNotExist) {
-			if j.VideoFile != nil {
+			if j.VideoFile == nil {
+				continue
+			}
+			// Missing metadata alone does not mean a clip was deleted. The
+			// deletion journal has already been recovered before this scan.
+			if err = checkVideoOutput(j.ID, *j.VideoFile); errors.Is(err, fs.ErrNotExist) {
 				j.VideoFile = nil
 				j.HistoryCleared = true
+				continue
 			}
-			continue
+			r.videoRecord = *j.VideoFile
 		}
 		if err != nil {
 			j.PersistenceError = err.Error()
 			continue
 		}
 		if recoverOutput {
+			if err := checkVideoOutput(j.ID, r.videoRecord); err != nil {
+				// A stale catalog entry must not cause discoverSavedStep to
+				// discard a valid checkpoint or its original voice sample.
+				j.PersistenceError = err.Error()
+				continue
+			}
 			j.VideoFile = &r.videoRecord
 		}
 		if (r.Details == nil && j.Generation != nil) || (r.Details != nil && r.Details.Timeline == nil && j.Video.LongEnabled()) {

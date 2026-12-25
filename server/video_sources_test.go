@@ -33,6 +33,32 @@ func pausedVideoFixture(root, id, source string) *imageJob {
 		Generation: &imageGenerationSummary{Profile: p.runtimeProfile("t2v")}}
 }
 
+func TestVideoResumeChecksOriginalSourceBeforeRequeue(t *testing.T) {
+	_, v, _, events, _ := newImageTestService(t)
+	v.workerStarted = true
+	job := pausedVideoFixture(v.root, "attempt", "private")
+	v.jobs = []*imageJob{job}
+	f := preparedVideoFixture(t, v.root, "private")
+	require.NoError(t, v.detachVideoSource("private"))
+	meta := imagegen.VideoSource{ID: "private", Width: job.Generation.Profile.Width, Height: job.Generation.Profile.Height, Frames: 33}
+	require.NoError(t, writeImageJSON(f+".json", meta))
+	code, _ := v.resumeVideo(job.ID)
+	require.Equal(t, 409, code)
+	meta.Frames = job.Video.History.Frames
+	require.NoError(t, writeImageJSON(f+".json", meta))
+	require.NoError(t, os.Remove(f))
+	code, _ = v.resumeVideo(job.ID)
+	require.Equal(t, 409, code)
+	require.Empty(t, v.queue)
+	require.Same(t, job, v.jobs[0])
+	require.Empty(t, events.snapshot())
+	require.NoError(t, os.WriteFile(f, []byte("restored clip"), 0600))
+	code, response := v.resumeVideo(job.ID)
+	require.Equal(t, 202, code, response)
+	require.Len(t, v.queue, 1)
+	require.FileExists(t, f+".detached")
+}
+
 func TestVideoSourceDetachedUntilLastPausedAttemptIsDiscarded(t *testing.T) {
 	_, v, router, _, _ := newImageTestService(t)
 	f := preparedVideoFixture(t, v.root, "shared")

@@ -112,18 +112,31 @@ func (v *imageService) applyVideoSource(p *videoProfile, mode, id string, includ
 	if mode != "i2v" || !imagegen.IsMiniMaxVideoRecipe(p.Recipe) || !imageSafeID(id) {
 		return errors.New("selecione um vídeo para continuar no MiniMax")
 	}
-	file := v.sourcePath(id)
-	if _, err := os.Stat(file + ".detached"); err == nil {
+	if _, err := os.Lstat(v.sourcePath(id) + ".detached"); !os.IsNotExist(err) {
 		return errors.New("vídeo removido. Selecione um novo arquivo")
 	}
-	raw, err := os.ReadFile(file + ".json")
-	info, e := os.Lstat(file)
-	var meta imagegen.VideoSource
-	if err != nil || e != nil || !info.Mode().IsRegular() || json.Unmarshal(raw, &meta) != nil || meta.ID != id {
-		return errors.New("vídeo preparado indisponível. Selecione o arquivo novamente")
+	meta, err := v.preparedVideoSource(id)
+	if err != nil {
+		return err
 	}
 	p.Width, p.Height = meta.Width, meta.Height
 	return p.WithSource(meta, include)
+}
+
+// Detaching a draft blocks new requests, but an existing paused job keeps the
+// original file. Validate that file and its metadata in both cases.
+func (v *imageService) preparedVideoSource(id string) (imagegen.VideoSource, error) {
+	var meta imagegen.VideoSource
+	if !imageSafeID(id) {
+		return meta, errors.New("identificador de vídeo inválido")
+	}
+	file := v.sourcePath(id)
+	raw, err := os.ReadFile(file + ".json")
+	info, e := os.Lstat(file)
+	if err != nil || e != nil || !info.Mode().IsRegular() || info.Size() == 0 || json.Unmarshal(raw, &meta) != nil || meta.ID != id {
+		return meta, errors.New("vídeo preparado indisponível. Selecione o arquivo novamente")
+	}
+	return meta, nil
 }
 
 func (v *imageService) releaseVideoSourceLocked(id string) {

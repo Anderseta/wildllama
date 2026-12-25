@@ -296,6 +296,45 @@ func TestWanVideoUnavailableSagePreservesText(t *testing.T) {
 	require.Equal(t, []string{"close_image"}, events.snapshot())
 }
 
+func TestVideoResumeRejectsDifferentValidCheckpoint(t *testing.T) {
+	_, service, _, _, _ := newImageTestService(t)
+	p := defaultVideoProfile()
+	p.Width, p.Height, p.Frames = 64, 64, 5
+	profile := p.runtimeProfile("i2v")
+	seed := int64(42)
+	profile.Seed = &seed
+	job := &imageJob{ID: "resume", Kind: "video", Video: &p.VideoOptions,
+		VideoWorkDir: service.root, Generation: &imageGenerationSummary{Profile: profile},
+		ctx: t.Context(), isResume: true, diskStep: 2}
+	path := job.videoCheckpointPath()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+	save := func(seed uint64, step uint32) {
+		size := job.latentSize()
+		buf := make([]byte, 32+size)
+		copy(buf, "WANSTEP1")
+		binary.LittleEndian.PutUint64(buf[8:], seed)
+		binary.LittleEndian.PutUint32(buf[16:], step)
+		binary.LittleEndian.PutUint32(buf[24:], uint32(size))
+		binary.LittleEndian.PutUint32(buf[28:], crc32.ChecksumIEEE(buf))
+		require.NoError(t, os.WriteFile(path, buf, 0600))
+	}
+	for _, wrong := range []struct {
+		seed uint64
+		step uint32
+	}{{42, 1}, {43, 2}} {
+		save(wrong.seed, wrong.step)
+		_, err := service.prepareVideoCheckpoint(job)
+		require.ErrorContains(t, err, "geração original")
+		require.Nil(t, job.checkpoint)
+		require.Equal(t, 2, job.diskStep)
+	}
+	save(42, 2)
+	cp, err := service.prepareVideoCheckpoint(job)
+	require.NoError(t, err)
+	defer cp.Close()
+	require.Equal(t, seed, cp.Seed())
+}
+
 func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	_, service, router, _, _ := newImageTestService(t)
 	profile := defaultVideoProfile()
@@ -306,7 +345,9 @@ func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 		Generation: &imageGenerationSummary{Profile: profile.runtimeProfile("i2v")},
 	}
 	service.jobs = []*imageJob{job}
-	service.assets[job.ParentAssetID] = imageAssetRecord{}
+	frame := deletionFixture(t, service, "fixture", "image.png", false)
+	frame.MIMEType = "image/png"
+	service.assets[frame.AssetID] = frame
 	service.workerStarted = true // Leave the job queued so no disk read can run yet.
 	base := "/api/videos/jobs/" + job.ID
 	resume := func() *httptest.ResponseRecorder {
@@ -314,6 +355,14 @@ func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	}
 	require.Equal(t, 409, resume().Code)
 	job.diskStep = 1
+	service.assetDeletions = map[string]imageAssetRecord{frame.AssetID: frame}
+	require.Equal(t, 409, resume().Code)
+	require.Empty(t, service.queue)
+	delete(service.assetDeletions, frame.AssetID)
+	require.NoError(t, os.Remove(frame.Path))
+	require.Equal(t, 409, resume().Code)
+	require.Empty(t, service.queue)
+	require.NoError(t, os.WriteFile(frame.Path, imageUploadFixture(t, 22), 0600))
 	finished := time.Now().UTC()
 	job.FinishedAt = &finished
 	recovery := filepath.Join(service.root, "job-state", job.ID+".json")

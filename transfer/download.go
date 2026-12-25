@@ -132,7 +132,7 @@ func download(ctx context.Context, opts DownloadOptions, total int64) error {
 	progress := newProgressTracker(total, opts.Progress)
 	progress.add(alreadyCompleted)
 	if len(blobs) == 0 {
-		return nil
+		return ctx.Err()
 	}
 
 	client := opts.Client
@@ -414,6 +414,10 @@ func verifyCompletePartial(ctx context.Context, path string, blob Blob) (bool, e
 		return false, err
 	}
 	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
 	h := sha256.New()
 	n, err := io.Copy(h, partialFileReader{ctx, f})
 	if err != nil {
@@ -421,6 +425,14 @@ func verifyCompletePartial(ctx context.Context, path string, blob Blob) (bool, e
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	current, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	if !current.Mode().IsRegular() || !os.SameFile(before, current) ||
+		current.Size() != before.Size() || !before.ModTime().Equal(current.ModTime()) {
+		return false, errors.New("partial blob changed during verification")
 	}
 	return n == blob.Size && manifest.SameDigest(fmt.Sprintf("sha256:%x", h.Sum(nil)), blob.Digest), nil
 }
@@ -498,6 +510,10 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 		// Don't remove .tmp here — download() handles cleanup based on blob size
 		return existingSize + n, err
 	}
+	written, err := f.Stat()
+	if err != nil {
+		return existingSize + n, err
+	}
 	if err := f.Close(); err != nil {
 		return existingSize + n, err
 	}
@@ -505,16 +521,14 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 	if err := ctx.Err(); err != nil {
 		return existingSize + n, err
 	}
-	if existingSize > 0 {
-		// A second process may have extended the partial during the body read.
-		// The streaming digest does not cover bytes beyond our own writes.
-		fi, err := os.Lstat(tmp)
-		if err != nil {
-			return existingSize + n, err
-		}
-		if !fi.Mode().IsRegular() || fi.Size() != blob.Size {
-			return existingSize + n, errors.New("partial blob size changed during resume")
-		}
+	// The streaming digest only covers our own writes. A second process
+	// can extend or replace a new partial just as it can a resumed one.
+	fi, err := os.Lstat(tmp)
+	if err != nil {
+		return existingSize + n, err
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(written, fi) || fi.Size() != blob.Size || written.Size() != blob.Size {
+		return existingSize + n, errors.New("partial blob changed during download")
 	}
 	if got := fmt.Sprintf("sha256:%x", h.Sum(nil)); !manifest.SameDigest(got, blob.Digest) {
 		os.Remove(tmp)

@@ -116,6 +116,12 @@ func (j *imageJob) repairWanMemoryDiagnostic() {
 
 func (v *imageService) registerVideoResult(job *imageJob, result imagegen.Result) error {
 	r := videoRecord{AttentionUsed: result.VideoAttentionUsed, GenerationSeconds: job.PriorVideoSeconds + result.DurationSeconds, ID: job.ID, Path: result.Path, Seed: result.Seed, Created: time.Now().UTC(), Frames: job.Video.PublishedFrames(), FPS: job.Video.FPS}
+	if dir := job.Config.OutputDir; dir != "" && filepath.Clean(result.Path) != filepath.Join(dir, job.ID, "video.webm") {
+		return errors.New("video runner returned an unexpected output path")
+	}
+	if err := checkVideoOutput(job.ID, r); err != nil {
+		return err
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	stored := storedVideo{videoRecord: r}
@@ -582,7 +588,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	}
 	v.mu.Lock()
 	config := cloneImageConfig(v.config)
-	asset, exists := v.assets[req.Asset]
+	asset, exists := v.liveImageAssetLocked(req.Asset)
 	for _, job := range v.jobs {
 		if job.RequestID == req.RequestID {
 			copy := cloneImageJobLocked(job)

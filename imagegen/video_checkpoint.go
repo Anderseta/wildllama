@@ -27,6 +27,15 @@ func (c *VideoCheckpoint) Step() int {
 	}
 	return c.step
 }
+
+// Seed identifies the generation that produced a committed checkpoint.
+func (c *VideoCheckpoint) Seed() int64 {
+	if c.Step() == 0 {
+		return -1
+	}
+	return c.seed
+}
+
 func (c *VideoCheckpoint) Close() {
 	if c != nil && c.memory.close != nil {
 		c.memory.close()

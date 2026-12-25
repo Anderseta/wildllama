@@ -255,6 +255,75 @@ func TestDownloadRebuildsIncompletePartLayout(t *testing.T) {
 	}
 }
 
+func TestDownloadRefusesChangedCheckpointFile(t *testing.T) {
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	for _, change := range []string{"removed", "truncated", "replaced"} {
+		t.Run(change, func(t *testing.T) {
+			d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Digest: sharedDownloadOptions("http://localhost").digest, Total: 3}
+			path := d.Name + "-partial"
+			if err := os.WriteFile(path, []byte("abc"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(d.Name+"-partial-0", []byte(`{"Size":3,"Completed":3}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Prepare(t.Context(), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "removed":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "truncated":
+				if err := os.Truncate(path, 1); err != nil {
+					t.Fatal(err)
+				}
+			case "replaced":
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("xyz"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d.run(t.Context(), nil, nil); err == nil {
+				t.Fatal("accepted stale part completion")
+			}
+			if _, err := os.Stat(d.Name); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("invalid partial was published: %v", err)
+			}
+		})
+	}
+}
+
+func TestDownloadChunkRejectsOverlongChunkedRange(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 2-4/9")
+		w.WriteHeader(http.StatusPartialContent)
+		w.(http.Flusher).Flush()
+		fmt.Fprint(w, "CDEF")
+	}))
+	defer server.Close()
+	address, _ := url.Parse(server.URL)
+	d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Total: 9}
+	part := &blobDownloadPart{Size: 5, blobDownload: d}
+	part.Completed.Store(2)
+	d.Completed.Store(2)
+	if err := part.checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	var written bytes.Buffer
+	err := d.downloadChunk(t.Context(), server.Client(), address, &written, part)
+	if !errors.Is(err, transfer.ErrInvalidDownloadRange) || written.Len() > 3 || part.Completed.Load() != 2 || d.Completed.Load() != 2 {
+		t.Fatalf("bytes=%q part=%d total=%d error=%v", written.String(), part.Completed.Load(), d.Completed.Load(), err)
+	}
+	reloaded := &blobDownloadPart{Size: 5, blobDownload: d}
+	if err := reloaded.restore(9); err != nil || reloaded.Completed.Load() != 2 {
+		t.Fatalf("bad range overwrote the previous checkpoint: completed=%d err=%v", reloaded.Completed.Load(), err)
+	}
+}
+
 func TestDownloadRetriesPublicationOffline(t *testing.T) {
 	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
 	d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Digest: sharedDownloadOptions("http://localhost").digest, Total: 3}

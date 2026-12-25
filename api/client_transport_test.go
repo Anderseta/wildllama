@@ -148,6 +148,57 @@ func TestClientStreamEmptyHTTPStatus(t *testing.T) {
 	}
 }
 
+func TestClientUnfollowedRedirectCannotAcknowledgeWork(t *testing.T) {
+	for _, op := range []string{"delete", "copy", "chat", "head"} {
+		t.Run(op, func(t *testing.T) {
+			body := &transportTestBody{reader: strings.NewReader(`{"done":true}`)}
+			client := transportTestClient(http.StatusTemporaryRedirect, body)
+			var err error
+			switch op {
+			case "delete":
+				err = client.Delete(t.Context(), &DeleteRequest{})
+			case "copy":
+				_, err = client.Copy(t.Context(), &CopyRequest{})
+			case "chat":
+				err = client.Chat(t.Context(), &ChatRequest{}, func(ChatResponse) error { t.Fatal("false completion"); return nil })
+			case "head":
+				_, err = client.HeadBlob(t.Context(), "test")
+			}
+			var status StatusError
+			if !errors.As(err, &status) || status.StatusCode != 307 || !body.closed {
+				t.Fatalf("got %v, closed=%t", err, body.closed)
+			}
+		})
+	}
+}
+
+func TestClientErrorResponsePreservesStatusAndReadFailure(t *testing.T) {
+	body := &transportTestBody{reader: io.MultiReader(strings.NewReader("part"), testBrokenBody{})}
+	err := transportTestClient(http.StatusServiceUnavailable, body).Delete(t.Context(), &DeleteRequest{})
+	var status StatusError
+	if !errors.As(err, &status) || status.StatusCode != 503 || !errors.Is(err, io.ErrUnexpectedEOF) || !body.closed {
+		t.Fatalf("got %v, closed=%t", err, body.closed)
+	}
+}
+
+type testBrokenBody struct{}
+
+func (testBrokenBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestClientFrameBoundaries(t *testing.T) {
+	for _, n := range []int{4095, 4096, 65535, 65536, 65537, 270000, 1200000} {
+		input := strings.Repeat("a", n)
+		text := input + "\r\nshort\n" + input
+		for _, size := range []int64{-1, int64(len(text))} {
+			var got []string
+			err := readStreamFrames(strings.NewReader(text), size, func(frame []byte) error { got = append(got, string(frame)); return nil })
+			if err != nil || len(got) != 3 || got[0] != input || got[1] != "short" || got[2] != input {
+				t.Fatalf("length %d, body %d: %v (%d frames)", n, size, err, len(got))
+			}
+		}
+	}
+}
+
 func TestClientStreamPreservesLargeFramesAndLimit(t *testing.T) {
 	content := strings.Repeat("ação", 128*1024)
 	payload := `{"done":true,"response":"` + content + `"}` + "\n"
@@ -254,7 +305,7 @@ func benchmarkClientTransport(b *testing.B, payload string, stream bool) {
 }
 
 func BenchmarkClientTransport(b *testing.B) {
-	for _, size := range []int{64, 1 << 20, 7 << 20} {
+	for _, size := range []int{64, 80 << 10, 1 << 20, 7 << 20} {
 		b.Run(fmt.Sprintf("stream-%d", size), func(b *testing.B) {
 			benchmarkClientTransport(b, `{"response":"`+strings.Repeat("x", size)+`"}`+"\n", true)
 		})

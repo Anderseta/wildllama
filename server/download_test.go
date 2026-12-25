@@ -539,6 +539,32 @@ func TestDownloadChunkDetectsStallBeforeFirstByte(t *testing.T) {
 	}
 }
 
+func TestDownloadCancellationAtFinalProgress(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	opts := sharedDownloadOptions("http://127.0.0.1:1")
+	path, err := manifest.BlobsPath(opts.digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("cached"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opts.fn = func(api.ProgressResponse) { cancel() }
+	if hit, err := downloadBlob(ctx, opts); !errors.Is(err, context.Canceled) || hit {
+		t.Errorf("cache cancellation ignored: hit=%v err=%v", hit, err)
+	}
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	b := &blobDownload{Digest: opts.digest, Total: 6, done: make(chan struct{})}
+	b.Completed.Store(b.Total)
+	close(b.done)
+	if err := b.Wait(ctx, func(api.ProgressResponse) { cancel() }); !errors.Is(err, context.Canceled) {
+		t.Errorf("final progress cancellation ignored: %v", err)
+	}
+}
+
 func TestDownloadImmediateProgress(t *testing.T) {
 	b := &blobDownload{Digest: "sha256:" + strings.Repeat("a", 64), Total: 47, done: make(chan struct{}), ready: make(chan struct{})}
 	b.Completed.Store(b.Total)

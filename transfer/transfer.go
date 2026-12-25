@@ -34,7 +34,9 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -158,6 +160,8 @@ type progressTracker struct {
 	completed atomic.Int64
 	total     int64
 	callback  func(completed, total int64)
+	mu        sync.Mutex
+	reporting bool
 }
 
 func newProgressTracker(total int64, callback func(completed, total int64)) *progressTracker {
@@ -171,10 +175,35 @@ func (p *progressTracker) add(n int64) {
 	if p == nil {
 		return
 	}
-	completed := p.completed.Add(n)
 	if p.callback == nil {
+		p.completed.Add(n)
 		return
 	}
+	// Concurrent parts can finish callbacks out of order, overwriting a
+	// completed download with an older value. One caller reports the latest
+	// aggregate while other workers keep copying without waiting for the UI.
+	p.mu.Lock()
+	completed := p.completed.Add(n)
+	if p.reporting {
+		p.mu.Unlock()
+		return
+	}
+	p.reporting = true
+	for {
+		p.mu.Unlock()
+		p.report(completed)
+		p.mu.Lock()
+		latest := p.completed.Load()
+		if latest == completed {
+			p.reporting = false
+			p.mu.Unlock()
+			return
+		}
+		completed = latest
+	}
+}
+
+func (p *progressTracker) report(completed int64) {
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Debug("progress callback panic (likely closed channel)", "recovered", r)
@@ -216,7 +245,14 @@ func planBlobs(ctx context.Context, blobs []Blob) ([]Blob, int64, error) {
 		if err := manifest.ValidateDigest(blob.Digest); err != nil {
 			return nil, 0, fmt.Errorf("blob %q: %w", blob.Digest, err)
 		}
-		if i, ok := seen[blob.Digest]; ok {
+		// The registry and filename spellings share the same temporary
+		// file. Match the download owner's filesystem identity without
+		// changing the first spelling used for the registry request.
+		key := digestToPath(blob.Digest)
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if i, ok := seen[key]; ok {
 			if unique[i].Size != blob.Size {
 				return nil, 0, fmt.Errorf("conflicting sizes for blob %s", blob.Digest)
 			}
@@ -228,7 +264,7 @@ func planBlobs(ctx context.Context, blobs []Blob) ([]Blob, int64, error) {
 		if blob.Size < 0 || blob.Size > (1<<62)-total {
 			return nil, 0, errors.New("invalid model transfer size")
 		}
-		seen[blob.Digest] = len(unique)
+		seen[key] = len(unique)
 		unique = append(unique, blob)
 		total += blob.Size
 	}

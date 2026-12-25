@@ -339,7 +339,8 @@ func (s *Server) imageService() *imageService {
 		}
 		service.recoverImageJobStates()
 		service.videoDeleteOpen = true
-		if err := service.recoverVideoDeletionLocked(); err != nil {
+		releasedFrames, err := service.recoverVideoDeletionJournalLocked()
+		if err != nil {
 			slog.Warn("pending video deletion", "error", err)
 		}
 		service.preserveVideoDetails()
@@ -350,6 +351,9 @@ func (s *Server) imageService() *imageService {
 		service.recoverDetachedVideoSources()
 		service.loadDeletedImageSessions()
 		service.loadImageAssetDeletions()
+		if len(releasedFrames) != 0 {
+			service.releaseVideoFramesLocked(releasedFrames...)
+		}
 		service.releaseVideoFramesLocked()
 		if err := service.backfillImageMetadata(); err != nil {
 			service.configError = "Cannot preserve image generation metadata: " + err.Error()

@@ -60,6 +60,7 @@ type blobDownload struct {
 	references  atomic.Int32
 	referenceMu sync.Mutex
 	disk        *modelDiskReservation
+	partialInfo os.FileInfo // file whose extents were used to restore progress
 }
 
 type blobDownloadPart struct {
@@ -132,8 +133,22 @@ func (b *blobDownload) Prepare(ctx context.Context, requestURL *url.URL, opts *r
 		return errors.New("invalid negative blob size")
 	}
 	var partialSize int64
-	if info, err := os.Stat(b.Name + "-partial"); err == nil {
-		partialSize = info.Size()
+	if info, err := os.Lstat(b.Name + "-partial"); err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("partial model blob is not a regular file")
+		}
+		// A handle-based Stat captures the file identity immediately on
+		// Windows. A pathname-only Stat may look it up later, after a swap.
+		f, err := os.Open(b.Name + "-partial")
+		if err != nil {
+			return err
+		}
+		b.partialInfo, err = f.Stat()
+		f.Close()
+		if err != nil {
+			return err
+		}
+		partialSize = b.partialInfo.Size()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -191,11 +206,25 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 	}
 	defer reservation.close()
 	b.disk = reservation
-	file, err := os.OpenFile(b.Name+"-partial", os.O_CREATE|os.O_RDWR, 0o644)
+	flags := os.O_RDWR
+	if b.partialInfo == nil {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	file, err := os.OpenFile(b.Name+"-partial", flags, 0o644)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	// Do not trust a checkpoint for a different file, or turn a
+	// truncated prefix into apparently completed sparse zeroes.
+	if before := b.partialInfo; before != nil && (!os.SameFile(before, opened) ||
+		before.Size() != opened.Size() || !before.ModTime().Equal(opened.ModTime())) {
+		return errors.New("partial model blob changed before resume")
+	}
 	setSparse(file)
 
 	if err := file.Truncate(b.Total); err != nil {
@@ -211,6 +240,16 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 		return err
 	}
 	if err := file.Close(); err != nil {
+		return err
+	}
+	current, err := os.Lstat(file.Name())
+	if err != nil {
+		return err
+	}
+	if !current.Mode().IsRegular() || !os.SameFile(opened, current) || current.Size() != b.Total || b.Completed.Load() != b.Total {
+		return errors.New("partial model blob changed before publication")
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := os.Rename(file.Name(), b.Name); err != nil {
@@ -398,7 +437,28 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 			return err
 		}
 
-		n, err := io.CopyN(downloadProgressWriter{writer: w, part: part}, resp.Body, part.Size-part.Completed.Load())
+		remaining := part.Size - part.Completed.Load()
+		n, err := io.Copy(downloadProgressWriter{writer: w, part: part}, io.LimitReader(resp.Body, remaining))
+		if n < remaining && err == nil {
+			err = io.EOF
+		}
+		if n == remaining {
+			// CopyN suppresses errors at exactly the requested length. A
+			// chunked reply must also finish cleanly at this boundary. Never
+			// write the extra byte into the adjacent worker's range.
+			if err == nil && resp.ContentLength < 0 {
+				var extra [1]byte
+				if got, tailErr := io.ReadFull(resp.Body, extra[:]); got > 0 {
+					err = fmt.Errorf("%w: body exceeds requested byte range", transfer.ErrInvalidDownloadRange)
+				} else if tailErr != io.EOF {
+					err = tailErr
+				}
+			}
+			if err != nil {
+				b.Completed.Add(-n)
+				return err
+			}
+		}
 		if n > 0 {
 			// The range was validated before copying. Even after a connection
 			// reset the prefix accepted by the file writer can be resumed.
@@ -532,6 +592,7 @@ func (b *blobDownload) Wait(ctx context.Context, fn func(api.ProgressResponse)) 
 		}
 		if b.err == nil && last != b.Completed.Load() {
 			report()
+			return ctx.Err()
 		}
 		return b.err
 	}
@@ -616,6 +677,9 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 			if opts.fn != nil {
 				opts.fn(api.ProgressResponse{Status: fmt.Sprintf("pulling %s", opts.digest[7:19]),
 					Digest: opts.digest, Total: fi.Size(), Completed: fi.Size()})
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
 			}
 			return !pending, nil
 		default:

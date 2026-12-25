@@ -97,30 +97,51 @@ func (tx videoDeletion) moveOutput(clip videoRecord, stage bool) error {
 }
 
 func (v *imageService) recoverVideoDeletionLocked() error {
+	frames, err := v.recoverVideoDeletionJournalLocked()
+	if err == nil && len(frames) != 0 {
+		v.releaseVideoFramesLocked(frames...)
+	}
+	return err
+}
+
+// During startup, wait until the image deletion journals and all resumable
+// jobs are loaded before releasing frames from a committed video deletion.
+func (v *imageService) recoverVideoDeletionJournalLocked() ([]string, error) {
 	if !v.videoDeleteOpen {
-		return nil
+		return nil, nil
 	}
 	data, err := os.ReadFile(v.videoDeletionPath())
 	if errors.Is(err, fs.ErrNotExist) {
 		v.videoDeleteOpen = false
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var tx videoDeletion
 	if err := json.Unmarshal(data, &tx); err != nil {
-		return err
+		return nil, err
 	}
 	if !imageSafeID(tx.Token) || len(tx.IDs) == 0 {
-		return errors.New("registro de exclusão inválido")
+		return nil, errors.New("registro de exclusão inválido")
 	}
+	var frames []string
 	for _, id := range tx.IDs {
 		if !imageSafeID(id) {
-			return errors.New("identificador de vídeo inválido")
+			return nil, errors.New("identificador de vídeo inválido")
+		}
+		if tx.Committed {
+			// Collect the private frame ID before finishVideoFile removes
+			// its last record. A rollback retains the clip and its frame.
+			if clip, err := v.readVideoFile(id, v.videoRecordPath(id)+"."+tx.Token); err == nil && clip.FrameAssetID != "" {
+				frames = append(frames, clip.FrameAssetID)
+			}
 		}
 	}
-	return v.finishVideoDeletionLocked(tx)
+	if err := v.finishVideoDeletionLocked(tx); err != nil {
+		return nil, err
+	}
+	return frames, nil
 }
 
 func (v *imageService) finishVideoDeletionLocked(tx videoDeletion) error {

@@ -57,6 +57,39 @@ type videoGalleryTestWriter struct {
 	beforeWrite func()
 }
 
+func TestVideoPublicationRequiresOwnedFileAndRepairsLostRecord(t *testing.T) {
+	_, v, _, _, _ := newImageTestService(t)
+	job := &imageJob{ID: "clip", Kind: "video", Status: "completed",
+		Generation: &imageGenerationSummary{Prompt: "waterfall"}, Video: &imagegen.VideoOptions{Frames: 5, FPS: 16}}
+	job.Config.OutputDir = filepath.Join(v.root, "gallery")
+	v.jobs = []*imageJob{job}
+	clip := filepath.Join(job.Config.OutputDir, job.ID, "video.webm")
+	result := imagegen.Result{Path: clip, Seed: 193}
+	require.Error(t, v.registerVideoResult(job, result))
+	require.NoError(t, os.MkdirAll(filepath.Dir(clip), 0700))
+	require.NoError(t, os.WriteFile(clip, nil, 0600))
+	require.Error(t, v.registerVideoResult(job, result))
+	require.NoError(t, os.WriteFile(clip, []byte("fixture"), 0600))
+	require.Error(t, v.registerVideoResult(job, imagegen.Result{Path: filepath.Join(v.root, job.ID, "video.webm")}))
+	require.Nil(t, job.VideoFile)
+	require.NoFileExists(t, v.videoRecordPath(job.ID))
+	require.NoError(t, v.registerVideoResult(job, result))
+	require.NoError(t, os.Remove(v.videoRecordPath(job.ID)))
+	v.preserveVideoDetails()
+	stored, err := v.readVideo(job.ID)
+	require.NoError(t, err)
+	require.Equal(t, "waterfall", stored.Details.Prompt)
+	require.Equal(t, result.Seed, stored.Seed)
+	require.False(t, job.HistoryCleared)
+
+	// A crash before the queue was updated leaves the inverse case.
+	job.VideoFile, job.Status = nil, "interrupted"
+	require.NoError(t, os.Remove(clip))
+	v.preserveVideoDetails()
+	require.Nil(t, job.VideoFile)
+	require.NotEmpty(t, job.PersistenceError)
+}
+
 func (w videoGalleryTestWriter) WriteHeader(status int) {
 	w.beforeWrite()
 	w.ResponseRecorder.WriteHeader(status)

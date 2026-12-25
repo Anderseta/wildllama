@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"runtime"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/ollama/ollama/auth"
@@ -47,7 +48,12 @@ func responseError(resp *http.Response, stream bool) error {
 	const maxDiagnostic = 64 << 10
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
 	if err != nil {
-		return err
+		// The headers are authoritative even when the diagnostic was cut off.
+		// Don't parse a partial message or pass on a truncated sign-in URL.
+		if resp.StatusCode == http.StatusUnauthorized {
+			return errors.Join(AuthorizationError{StatusCode: resp.StatusCode, Status: resp.Status}, err)
+		}
+		return errors.Join(StatusError{StatusCode: resp.StatusCode, Status: resp.Status}, err)
 	}
 	var detail struct {
 		Message   string `json:"error"`
@@ -164,7 +170,7 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 	}
 	defer respObj.Body.Close()
 
-	if respObj.StatusCode >= http.StatusBadRequest {
+	if respObj.StatusCode < http.StatusOK || respObj.StatusCode >= http.StatusMultipleChoices {
 		return responseError(respObj, false)
 	}
 	if respData == nil {
@@ -221,7 +227,7 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	}
 	defer response.Body.Close()
 
-	if response.StatusCode >= http.StatusBadRequest {
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return responseError(response, true)
 	}
 	visit := func(bts []byte) error {
@@ -268,30 +274,88 @@ func visitOperationFrame(frame []byte, fn func([]byte) error) error {
 	return fn(frame)
 }
 
-// Read short token frames with a small buffer. Promote only when a single line
-// fills it. Two growth steps avoid repeatedly copying large image/tool frames.
+// Allocate on demand. Separate size classes keep a large tool result out of
+// later small requests. The GC can reclaim idle scratch buffers.
+var frameScratch = [...]struct {
+	size int
+	pool sync.Pool
+}{
+	{size: 16 << 10},
+	{size: 128 << 10},
+	{size: 1152 << 10},
+	{size: maxBufferSize},
+}
+
+func growFrame(partial []byte, need int, length int64) []byte {
+	size := int(maxBufferSize)
+	var next []byte
+	for i := range frameScratch {
+		tier := &frameScratch[i]
+		if need <= tier.size {
+			size = tier.size
+			if length <= 0 || length >= int64(size) {
+				if cached, ok := tier.pool.Get().(*[]byte); ok {
+					next = (*cached)[:len(partial)]
+				}
+			}
+			break
+		}
+	}
+	if next == nil {
+		if length >= int64(need) && length < int64(size) {
+			size = int(length)
+		}
+		next = make([]byte, len(partial), size)
+	}
+	copy(next, partial)
+	releaseFrame(partial)
+	return next
+}
+
+func releaseFrame(frame []byte) {
+	if frame == nil {
+		return
+	}
+	for i := range frameScratch {
+		if cap(frame) == frameScratch[i].size {
+			clear(frame[:cap(frame)])
+			frameScratch[i].pool.Put(&frame)
+			return
+		}
+	}
+}
+
+// Short token frames borrow the reader's buffer. Only a record crossing a
+// buffer boundary needs scratch space. Reuse it for consecutive large frames,
+// then drop it when normal token traffic resumes.
 func readStreamFrames(body io.Reader, length int64, visit func([]byte) error) error {
 	reader := bufio.NewReader(body)
+	var partial []byte
+	defer func() { releaseFrame(partial) }()
 	for {
 		frame, err := reader.ReadSlice('\n')
-		if err == bufio.ErrBufferFull {
-			if reader.Size() == maxBufferSize {
-				return bufio.ErrTooLong
-			}
-			size := int(maxBufferSize)
-			if reader.Size() < bufio.MaxScanTokenSize {
-				size = bufio.MaxScanTokenSize
-			}
-			if length > int64(reader.Size()) && length < int64(size) {
-				size = int(length) + 1 // allow a final frame without a newline
-			}
-			reader = bufio.NewReaderSize(io.MultiReader(bytes.NewReader(frame), reader), size)
-			continue
-		}
 		// Only a clean EOF can delimit an unterminated final record. On a
 		// transport error the tail may be partial, even if it parses as JSON.
-		if err != nil && err != io.EOF {
+		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
 			return err
+		}
+		if len(partial) != 0 || err == bufio.ErrBufferFull {
+			need := len(partial) + len(frame)
+			if need > maxBufferSize || (need == maxBufferSize && !bytes.HasSuffix(frame, []byte{'\n'})) {
+				return bufio.ErrTooLong
+			}
+			if need > cap(partial) {
+				partial = growFrame(partial, need, length)
+			}
+			partial = append(partial, frame...)
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			frame = partial
+			partial = partial[:0]
+		} else if cap(partial) > 128<<10 {
+			releaseFrame(partial)
+			partial = nil
 		}
 		if len(frame) > 0 {
 			frame = bytes.TrimSuffix(frame, []byte{'\n'})
