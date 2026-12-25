@@ -1106,7 +1106,9 @@ func FromTranscriptionRequest(r TranscriptionRequest) (*api.ChatRequest, error) 
 		systemPrompt += " Context: " + r.Prompt
 	}
 
-	stream := true
+	// Transcription emits one result. Streaming chat flushes HTTP 200 and
+	// NDJSON headers before the transcript or a late runner error is known.
+	stream := false
 	return &api.ChatRequest{
 		Model: r.Model,
 		Messages: []api.Message{

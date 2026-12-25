@@ -42,6 +42,7 @@ type imageLibraryComponent struct {
 	VideoPackage   string   `json:"video_package,omitempty"`
 	VideoProfiles  []string `json:"video_profiles,omitempty"`
 	videoReference bool
+	loraReceipt    string // Managed manifest verified to name this particular adapter.
 }
 
 type imageLibraryPipeline struct {
@@ -72,12 +73,16 @@ func imageLibraryPathKey(path string) string {
 }
 
 func imageLibraryID(path string) string {
-	hash := sha256.Sum256([]byte(imageLibraryReferenceKey(path)))
+	return imageLibraryKeyID(imageLibraryReferenceKey(path))
+}
+
+func imageLibraryKeyID(key string) string {
+	hash := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(hash[:])
 }
 
 func imageLibraryReferenceKey(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+	if resolved, err := imagegen.ResolveMediaPath(path); err == nil {
 		return imageLibraryPathKey(resolved)
 	}
 	return imageLibraryPathKey(path)
@@ -166,14 +171,25 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 		busy = busy || job.executing || !imageTerminal(job.Status)
 	}
 	components := map[string]*imageLibraryComponent{}
+	// Keep the identity stable across manifests, profiles and gallery entries
+	// in a single scan. Never cache across deletions or profile changes.
+	keys := map[string]string{}
+	keyFor := func(path string) string {
+		if key, ok := keys[path]; ok {
+			return key
+		}
+		key := imageLibraryReferenceKey(path)
+		keys[path] = key
+		return key
+	}
 	add := func(path, role string) *imageLibraryComponent {
 		if path == "" || !filepath.IsAbs(path) {
 			return nil
 		}
-		key := imageLibraryReferenceKey(path)
+		key := keyFor(path)
 		component := components[key]
 		if component == nil {
-			component = &imageLibraryComponent{ID: imageLibraryID(path), Name: filepath.Base(path), Path: filepath.Clean(path),
+			component = &imageLibraryComponent{ID: imageLibraryKeyID(key), Name: filepath.Base(path), Path: filepath.Clean(path),
 				Roles: []string{}, ProfileIDs: []string{}, ProfileNames: []string{}, PipelineIDs: []string{}}
 			component.Managed = imageLibrarySafePath(config.ModelsDir, path) == nil
 			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
@@ -309,13 +325,17 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 				return err
 			}
 			var asset imagegen.LoRAAsset
-			err = json.NewDecoder(io.LimitReader(file, 65536)).Decode(&asset)
+			err = readImageLibraryRecord(file, 65536, &asset)
 			file.Close()
 			if err == nil && filepath.Clean(asset.Path) == filepath.Join(filepath.Dir(path), "adapter"+strings.ToLower(filepath.Ext(asset.Filename))) {
 				if component := add(asset.Path, "lora"); component != nil {
 					component.SourceURL = imageLibrarySource(imagegen.Component{Repo: asset.Repo, Revision: asset.Revision, Filename: asset.Filename})
 					if asset.ID == filepath.Base(filepath.Dir(path)) {
 						component.OriginalName = filepath.Base(asset.Filename)
+						if digest, err := hex.DecodeString(asset.ID); err == nil && len(digest) == sha256.Size &&
+							filepath.Dir(path) == filepath.Join(config.ModelsDir, "loras", asset.ID) {
+							component.loraReceipt = path
+						}
 					}
 				}
 			}
@@ -323,7 +343,7 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 		if extension == ".gguf" || extension == ".safetensors" {
 			role := localImageRole(path)
 			if role == "" {
-				if existing := components[imageLibraryReferenceKey(path)]; existing != nil && len(existing.Roles) > 0 {
+				if existing := components[keyFor(path)]; existing != nil && len(existing.Roles) > 0 {
 					return nil
 				}
 				role = "unknown"
@@ -462,6 +482,13 @@ func (v *imageService) deleteImageLibraryEntry(request imageLibraryDeleteRequest
 	next := cloneImageConfig(v.config)
 	paths := []string{}
 	deletedFiles, retainedFiles := 0, 0
+	removeComponent := func(component *imageLibraryComponent) {
+		paths = append(paths, component.Path)
+		if component.loraReceipt != "" {
+			paths = append(paths, component.loraReceipt)
+		}
+		deletedFiles++
+	}
 	if request.Kind == "component" {
 		var selected *imageLibraryComponent
 		for _, component := range library.Components {
@@ -475,12 +502,7 @@ func (v *imageService) deleteImageLibraryEntry(request imageLibraryDeleteRequest
 		if !request.DeleteFiles || !selected.CanDelete {
 			return 409, gin.H{"error": "only unreferenced managed component files can be deleted", "reason": selected.DeleteReason}
 		}
-		paths = append(paths, selected.Path)
-		deletedFiles = 1
-		// Remove only the metadata belonging to a managed LoRA identity.
-		if filepath.Base(filepath.Dir(filepath.Dir(selected.Path))) == "loras" {
-			paths = append(paths, filepath.Join(filepath.Dir(selected.Path), "wildimage-lora.json"))
-		}
+		removeComponent(selected)
 	} else {
 		var selected *imageLibraryPipeline
 		for _, pipeline := range library.Pipelines {
@@ -530,8 +552,7 @@ func (v *imageService) deleteImageLibraryEntry(request imageLibraryDeleteRequest
 				shared = shared || !removedProfiles[profile]
 			}
 			if request.DeleteFiles && component.Managed && !shared {
-				paths = append(paths, component.Path)
-				deletedFiles++
+				removeComponent(component)
 			} else {
 				retainedFiles++
 			}
@@ -562,9 +583,27 @@ type imageLibraryDeletion struct {
 	Moved     []imageLibraryMovedFile `json:"moved"`
 }
 
+const (
+	maxLibraryReceiptBytes = 4 << 20
+	maxLibraryMoves        = 16384
+)
+
+// A valid prefix is insufficient to authorize any destructive action.
+func readImageLibraryRecord(file io.Reader, limit int64, dst any) error {
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > limit {
+		return errors.New("image library record too large")
+	}
+	return json.Unmarshal(data, dst)
+}
+
 // A small durable receipt makes a crash between rename, config publication and
 // unlink recoverable: restore before publication, finish deletion afterwards.
-func (v *imageService) recoverImageLibraryDeletionLocked() error {
+func (v *imageService) recoverImageLibraryDeletionLocked() (recoveryErr error) {
+	defer func() { v.libraryError = recoveryErr }()
 	receiptPath := filepath.Join(v.root, "library-delete.json")
 	file, err := os.Open(receiptPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -574,9 +613,9 @@ func (v *imageService) recoverImageLibraryDeletionLocked() error {
 		return err
 	}
 	var receipt imageLibraryDeletion
-	err = json.NewDecoder(io.LimitReader(file, 4<<20)).Decode(&receipt)
+	err = readImageLibraryRecord(file, maxLibraryReceiptBytes, &receipt)
 	file.Close()
-	if err != nil || receipt.ModelsDir != v.config.ModelsDir || len(receipt.Moved) > 16384 || receipt.Revision == 0 {
+	if err != nil || receipt.ModelsDir != v.config.ModelsDir || len(receipt.Moved) > maxLibraryMoves || receipt.Revision == 0 {
 		return errors.New("invalid pending image library cleanup receipt")
 	}
 	for _, moved := range receipt.Moved {
@@ -643,7 +682,11 @@ func (v *imageService) removeImageLibraryPathsLocked(paths []string, next imageC
 		receipt.Moved = append(receipt.Moved, imageLibraryMovedFile{relative, temporary})
 	}
 	receiptPath := filepath.Join(v.root, "library-delete.json")
-	if err := writeImageJSON(receiptPath, receipt); err != nil {
+	// Refuse an operation we wouldn't be able to recover after a restart.
+	if len(receipt.Moved) > maxLibraryMoves || receipt.Revision == 0 {
+		return errors.New("invalid image library deletion bounds")
+	}
+	if err := writeImageJSONBounded(receiptPath, receipt, maxLibraryReceiptBytes); err != nil {
 		return err
 	}
 	rollback := func() {

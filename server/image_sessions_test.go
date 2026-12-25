@@ -188,11 +188,8 @@ func TestImageSessionDeletionRejectsBlankAndUnsafePaths(t *testing.T) {
 	require.Error(t, removeImageOwnedPath(service.config.OutputDir, "../preserve.png", true))
 }
 
-func TestImageSessionDeletionDoesNotFollowDirectoryLinks(t *testing.T) {
-	root, outside := t.TempDir(), t.TempDir()
-	original := filepath.Join(outside, "image.png")
-	require.NoError(t, os.WriteFile(original, []byte("original"), 0600))
-	link := filepath.Join(root, "linked")
+func imageTestDirectoryLink(t *testing.T, outside, link string) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		// Junctions need no elevated symlink privilege. Go may report a
 		// junction as ModeIrregular rather than ModeSymlink.
@@ -205,6 +202,19 @@ func TestImageSessionDeletionDoesNotFollowDirectoryLinks(t *testing.T) {
 	} else if err := os.Symlink(outside, link); err != nil {
 		t.Skipf("directory links unavailable: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := os.Remove(link); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Error(err)
+		}
+	})
+}
+
+func TestImageSessionDeletionDoesNotFollowDirectoryLinks(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	original := filepath.Join(outside, "image.png")
+	require.NoError(t, os.WriteFile(original, []byte("original"), 0600))
+	link := filepath.Join(root, "linked")
+	imageTestDirectoryLink(t, outside, link)
 	require.Error(t, removeImageOwnedPath(link, "image.png", false))
 	require.FileExists(t, original)
 	require.Error(t, removeImageOwnedPath(root, filepath.Join("linked", "image.png"), false))

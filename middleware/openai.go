@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"slices"
 	"strings"
@@ -1368,91 +1369,100 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 	}
 }
 
-// TranscriptionWriter collects streamed chat responses and outputs a transcription response.
+// TranscriptionWriter returns one response after the full transcript is known.
 type TranscriptionWriter struct {
 	BaseWriter
 	responseFormat string
-	text           strings.Builder
 }
 
 func (w *TranscriptionWriter) Write(data []byte) (int, error) {
-	code := w.ResponseWriter.Status()
-	if code != http.StatusOK {
+	if w.ResponseWriter.Status() != http.StatusOK {
 		return w.writeError(data)
 	}
-
-	var chatResponse api.ChatResponse
-	if err := json.Unmarshal(data, &chatResponse); err != nil {
+	var response api.ChatResponse
+	if err := json.Unmarshal(data, &response); err != nil {
 		return 0, err
 	}
-
-	w.text.WriteString(chatResponse.Message.Content)
-
-	if chatResponse.Done {
-		text := strings.TrimSpace(w.text.String())
-
-		if w.responseFormat == "text" {
-			w.ResponseWriter.Header().Set("Content-Type", "text/plain")
-			_, err := w.ResponseWriter.Write([]byte(text))
-			if err != nil {
-				return 0, err
-			}
-			return len(data), nil
-		}
-
-		w.ResponseWriter.Header().Set("Content-Type", "application/json")
-		resp := openai.TranscriptionResponse{Text: text}
-		if err := json.NewEncoder(w.ResponseWriter).Encode(resp); err != nil {
-			return 0, err
-		}
+	if err := w.WriteModelResponse(response); err != nil {
+		return 0, err
 	}
-
 	return len(data), nil
 }
 
+func (w *TranscriptionWriter) WriteModelResponse(response api.ChatResponse) error {
+	text := strings.TrimSpace(response.Message.Content)
+	if w.responseFormat == "text" {
+		w.Header().Set("Content-Type", "text/plain")
+		n, err := w.ResponseWriter.WriteString(text)
+		if err == nil && n != len(text) {
+			return io.ErrShortWrite
+		}
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w.ResponseWriter).Encode(openai.TranscriptionResponse{Text: text})
+}
+
+// Admission may have cloned the HTTP request before multipart parsing. The
+// original request's cleanup won't see temporary files created on the copy.
+func readTranscriptionUpload(c *gin.Context) *openai.TranscriptionRequest {
+	r := c.Request
+	defer func() {
+		if form := r.MultipartForm; form != nil {
+			if err := form.RemoveAll(); err != nil {
+				slog.Warn("failed to remove transcription upload", "error", err)
+				return
+			}
+			r.MultipartForm = nil
+		}
+	}()
+	// This threshold controls spilling to disk. Admission limits total bytes.
+	if err := r.ParseMultipartForm(25 << 20); err != nil {
+		status := requestDecodeStatus(err)
+		if errors.Is(err, multipart.ErrMessageTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		c.AbortWithStatusJSON(status, openai.NewError(status, "failed to parse multipart form: "+err.Error()))
+		return nil
+	}
+	model := r.FormValue("model")
+	if model == "" {
+		c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "model is required"))
+		return nil
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "file is required: "+err.Error()))
+		return nil
+	}
+	defer file.Close()
+	if header.Size == 0 {
+		c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "audio file is empty"))
+		return nil
+	}
+	// FileHeader.Size is the actual part length counted by the multipart reader.
+	audioData := make([]byte, header.Size)
+	if _, err := io.ReadFull(file, audioData); err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, "failed to read audio file"))
+		return nil
+	}
+	return &openai.TranscriptionRequest{
+		Model:          model,
+		AudioData:      audioData,
+		ResponseFormat: r.FormValue("response_format"),
+		Language:       r.FormValue("language"),
+		Prompt:         r.FormValue("prompt"),
+	}
+}
+
 // TranscriptionMiddleware handles /v1/audio/transcriptions requests.
-// It accepts multipart/form-data with an audio file and converts it to a chat request.
 func TranscriptionMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// Parse multipart form (limit 25MB).
-		if err := c.Request.ParseMultipartForm(25 << 20); err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "failed to parse multipart form: "+err.Error()))
+		req := readTranscriptionUpload(c)
+		if req == nil {
 			return
 		}
-
-		model := c.Request.FormValue("model")
-		if model == "" {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "model is required"))
-			return
-		}
-
-		file, _, err := c.Request.FormFile("file")
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "file is required: "+err.Error()))
-			return
-		}
-		defer file.Close()
-
-		audioData, err := io.ReadAll(file)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, "failed to read audio file"))
-			return
-		}
-
-		if len(audioData) == 0 {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "audio file is empty"))
-			return
-		}
-
-		req := openai.TranscriptionRequest{
-			Model:          model,
-			AudioData:      audioData,
-			ResponseFormat: c.Request.FormValue("response_format"),
-			Language:       c.Request.FormValue("language"),
-			Prompt:         c.Request.FormValue("prompt"),
-		}
-
-		chatReq, err := openai.FromTranscriptionRequest(req)
+		chatReq, err := openai.FromTranscriptionRequest(*req)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
 			return

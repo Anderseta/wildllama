@@ -173,6 +173,32 @@ func TestImageLibraryMediaNamesAndPackages(t *testing.T) {
 	}
 }
 
+func TestImageLibraryLoRAReceiptOnlyRemovedWithItsAdapter(t *testing.T) {
+	service, router := imageLibraryFixture(t)
+	id := strings.Repeat("a", 64)
+	dir := filepath.Join(service.config.ModelsDir, "loras", id)
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	adapter := filepath.Join(dir, "adapter.safetensors")
+	other := filepath.Join(dir, "adapter.gguf")
+	meta := filepath.Join(dir, "wildimage-lora.json")
+	require.NoError(t, os.WriteFile(adapter, []byte("installed"), 0600))
+	require.NoError(t, os.WriteFile(other, []byte("other file"), 0600))
+	require.NoError(t, writeImageJSON(meta, imagegen.LoRAAsset{ID: id, Path: adapter, Filename: "installed.safetensors"}))
+	remove := func(path string) {
+		t.Helper()
+		require.Equal(t, 200, imageLibraryDelete(t, router, map[string]any{
+			"kind": "component", "id": imageLibraryID(path), "revision": service.config.Revision, "delete_files": true,
+		}))
+	}
+	remove(other)
+	require.NoFileExists(t, other)
+	require.FileExists(t, adapter)
+	require.FileExists(t, meta)
+	remove(adapter)
+	require.NoFileExists(t, adapter)
+	require.NoFileExists(t, meta)
+}
+
 func TestImageLibraryProtectsSavedVideoProfilesAndResumableJobs(t *testing.T) {
 	service, router := imageLibraryFixture(t)
 	bundle := imageLibraryAddPipeline(t, service, "shared", "")
@@ -217,6 +243,38 @@ func TestImageLibraryProtectsSavedVideoProfilesAndResumableJobs(t *testing.T) {
 	}
 	job.diskStep = 0
 	require.Equal(t, 200, imageLibraryDelete(t, router, map[string]any{"kind": "component", "id": imageLibraryID(previous.Diffusion), "revision": service.config.Revision, "delete_files": true}))
+}
+
+func TestImageLibraryNullProfilesCannotResetConfiguration(t *testing.T) {
+	service, router := imageLibraryFixture(t)
+	bundle := imageLibraryAddPipeline(t, service, "configured", "")
+	revision := service.config.Revision
+	for _, patch := range []string{"null", `{"profiles":null,"default_profile_id":null}`, `{"reserve_vram_mib":null}`} {
+		res := imageTestHTTP(router, "PATCH", "/api/images/config", []byte(patch), "application/json")
+		require.Equal(t, 400, res.Code, patch)
+	}
+	require.Equal(t, revision, service.config.Revision)
+	require.Equal(t, bundle.Profile.ID, service.config.DefaultProfileID)
+	path := filepath.Join(service.root, "config.json")
+	require.NoError(t, os.WriteFile(path, []byte("null"), 0600))
+	t.Setenv("WILDLLAMA_IMAGES_DIR", service.root)
+	server := &Server{}
+	t.Cleanup(server.stopImageJobs)
+	restarted := server.imageService()
+	require.True(t, restarted.configLoadFailed)
+	require.Error(t, restarted.recordBundle(bundle))
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "null", string(after))
+}
+
+func TestImageLibraryEmptyProfileListRemainsArray(t *testing.T) {
+	_, router := imageLibraryFixture(t)
+	for _, method := range []string{"GET", "PATCH"} {
+		res := imageTestHTTP(router, method, "/api/images/config", []byte(`{"profiles":[]}`), "application/json")
+		require.Equal(t, 200, res.Code, res.Body.String())
+		require.Contains(t, res.Body.String(), `"profiles":[]`)
+	}
 }
 
 func TestImageLibraryCannotReplaceUnreadableImageConfig(t *testing.T) {
@@ -317,29 +375,36 @@ func TestImageLibraryBlocksReferencesActiveJobsAndStaleAdmissions(t *testing.T) 
 	require.Empty(t, service.jobs)
 }
 
+// Exercise the same target through a directory junction on Windows hosts
+// where creating a file symlink requires a privilege the user doesn't have.
+func imageLibraryFileAlias(t *testing.T, target, link string) string {
+	t.Helper()
+	if err := os.Symlink(target, link); err == nil {
+		return link
+	}
+	dir := link + "-dir"
+	imageTestDirectoryLink(t, filepath.Dir(target), dir)
+	return filepath.Join(dir, filepath.Base(target))
+}
+
 func TestImageLibraryRejectsLinkedRootsAndComponentPaths(t *testing.T) {
 	service, router := imageLibraryFixture(t)
 	target := filepath.Join(t.TempDir(), "original.gguf")
 	require.NoError(t, os.WriteFile(target, []byte("GGUF"), 0600))
-	link := filepath.Join(service.config.ModelsDir, "linked.gguf")
-	if err := os.Symlink(target, link); err != nil {
-		t.Skipf("symbolic links unavailable: %v", err)
-	}
+	link := imageLibraryFileAlias(t, target, filepath.Join(service.config.ModelsDir, "linked.gguf"))
 	require.Error(t, imageLibrarySafePath(service.config.ModelsDir, link))
 	require.Equal(t, 404, imageLibraryDelete(t, router, map[string]any{"kind": "component", "id": imageLibraryID(link), "revision": service.config.Revision, "delete_files": true}))
 	require.FileExists(t, target)
 	rootLink := filepath.Join(service.root, "linked-models")
-	require.NoError(t, os.Symlink(service.config.ModelsDir, rootLink))
+	imageTestDirectoryLink(t, service.config.ModelsDir, rootLink)
 	require.Error(t, imageLibrarySafePath(rootLink, filepath.Join(rootLink, "test.gguf")))
 }
 
 func TestImageLibraryPreservesComponentsReferencedThroughAliases(t *testing.T) {
 	service, router := imageLibraryFixture(t)
 	first := imageLibraryAddPipeline(t, service, "first", "")
-	link := filepath.Join(service.root, "shared-encoder.gguf")
-	if err := os.Symlink(first.Profile.TextEncoder, link); err != nil {
-		t.Skipf("symbolic links unavailable: %v", err)
-	}
+	link := imageLibraryFileAlias(t, first.Profile.TextEncoder, filepath.Join(service.root, "shared-encoder.gguf"))
+	require.Equal(t, imageLibraryID(first.Profile.TextEncoder), imageLibraryID(link))
 	second := imageLibraryAddPipeline(t, service, "second", link)
 	require.Equal(t, 200, imageLibraryDelete(t, router, map[string]any{"kind": "pipeline", "id": first.ID, "revision": service.config.Revision, "delete_files": true, "confirm_profiles": true}))
 	require.FileExists(t, first.Profile.TextEncoder)
@@ -348,8 +413,49 @@ func TestImageLibraryPreservesComponentsReferencedThroughAliases(t *testing.T) {
 		if component.ID == imageLibraryID(first.Profile.TextEncoder) {
 			require.Equal(t, []string{second.ID}, component.PipelineIDs)
 			require.False(t, component.CanDelete)
+			return
 		}
 	}
+	t.Fatal("missing shared text encoder")
+}
+
+func TestImageLibraryProfileWritesCannotCommitPendingDeletion(t *testing.T) {
+	service, router := imageLibraryFixture(t)
+	bundle := imageLibraryAddPipeline(t, service, "one", "")
+	configPath := filepath.Join(service.root, "config.json")
+	require.NoError(t, writeImageJSON(configPath, service.config))
+	before, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	original := filepath.Join(service.config.ModelsDir, "adapter.safetensors")
+	temporary := filepath.Join(service.config.ModelsDir, ".delete-fixture")
+	require.NoError(t, os.WriteFile(temporary, []byte("original"), 0600))
+	require.NoError(t, os.WriteFile(original, []byte("occupied"), 0600))
+	receipt := imageLibraryDeletion{ModelsDir: service.config.ModelsDir, Revision: service.config.Revision + 1,
+		Moved: []imageLibraryMovedFile{{Original: filepath.Base(original), Temporary: filepath.Base(temporary)}}}
+	journal := filepath.Join(service.root, "library-delete.json")
+	require.NoError(t, writeImageJSON(journal, receipt))
+
+	// A failed rollback must not let an unrelated save advance the revision
+	// and make recovery believe that deletion succeeded.
+	patch := func() int {
+		return imageTestHTTP(router, "PATCH", "/api/images/config", []byte(`{"reserve_vram_mib":123}`), "application/json").Code
+	}
+	require.Equal(t, 409, patch())
+	require.ErrorContains(t, service.recordBundle(bundle), "occupied path")
+	require.Contains(t, service.runtime().Error, "occupied path")
+	after, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.FileExists(t, temporary)
+	require.FileExists(t, journal)
+	require.NoError(t, os.Remove(original))
+	require.Equal(t, 200, patch())
+	restored, err := os.ReadFile(original)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(restored))
+	require.NoFileExists(t, journal)
+	require.Equal(t, 123, service.config.ReserveVRAMMiB)
+	require.Empty(t, service.runtime().Error)
 }
 
 func TestImageLibraryDeletionRecoversBeforeAndAfterConfigPublication(t *testing.T) {
@@ -375,6 +481,25 @@ func TestImageLibraryDeletionRecoversBeforeAndAfterConfigPublication(t *testing.
 			require.NoFileExists(t, filepath.Join(service.root, "library-delete.json"))
 		})
 	}
+}
+
+func TestImageLibraryRejectsPartialOrOversizedJournalBeforeUnlink(t *testing.T) {
+	service, _ := imageLibraryFixture(t)
+	temporary := filepath.Join(service.config.ModelsDir, ".delete-fixture")
+	require.NoError(t, os.WriteFile(temporary, []byte("GGUF"), 0600))
+	journal := filepath.Join(service.root, "library-delete.json")
+	receipt := imageLibraryDeletion{ModelsDir: service.config.ModelsDir, Revision: 1,
+		Moved: []imageLibraryMovedFile{{Original: "unused.gguf", Temporary: ".delete-fixture"}}}
+	service.config.Revision = 1
+	data, err := json.Marshal(receipt)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(journal, append(data, []byte(" {}")...), 0600))
+	require.Error(t, service.recoverImageLibraryDeletionLocked())
+	require.FileExists(t, temporary)
+	require.FileExists(t, journal)
+	require.Error(t, writeImageJSONBounded(journal, receipt, len(data)-1))
+	require.Error(t, readImageLibraryRecord(strings.NewReader(string(data)+" "), int64(len(data)), &receipt))
+	require.NoError(t, readImageLibraryRecord(strings.NewReader(string(data)), int64(len(data)), &receipt))
 }
 
 func TestImageLibraryDeletionRollsBackWhenConfigurationCannotBeSaved(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,6 +25,36 @@ func libraryAdapter(t testing.TB, models string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestManagedLoRAAndConditioningCacheRespectJunctions(t *testing.T) {
+	work, target := t.TempDir(), t.TempDir()
+	adapter := libraryAdapter(t, target)
+	link := filepath.Join(work, "conditioning-cache")
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+		"New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null")
+	cmd.Env = append(os.Environ(), "TEST_LINK="+link, "TEST_TARGET="+target)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("directory junction unavailable: %v: %s", err, output)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(link); err != nil {
+			t.Error(err)
+		}
+	})
+	alias := filepath.Join(link, strings.TrimPrefix(adapter, target))
+	if pin := pinRunnerLoRA(alias); pin != nil {
+		pin.Close()
+		t.Fatal("pinned adapter through a redirectable directory")
+	}
+	config := Config{WorkDir: work, ConditioningCacheMiB: 16}
+	if _, err := conditioningCacheEnvironment(t.Context(), config, Profile{}, Request{}, "test"); err == nil || !strings.Contains(err.Error(), "outside the work directory") {
+		t.Fatalf("redirected cache was not rejected: %v", err)
+	}
+	path, err := resolvedWritePath(filepath.Join(link, "new", "file.bin"))
+	if err != nil || !sameComponentPath(path, filepath.Join(target, "new", "file.bin")) {
+		t.Fatalf("future output path %q: %v", path, err)
+	}
 }
 
 func TestManagedLoRAPinnedAcrossRunnerAttempts(t *testing.T) {

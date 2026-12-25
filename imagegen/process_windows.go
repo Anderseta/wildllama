@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -19,7 +18,7 @@ func prepareCommand(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Hide
 func pinRunnerLoRA(path string) *os.File {
 	// A directly addressed adapter must keep its name and contents through
 	// retries. Fall back to staging for redirected paths or active writers.
-	real, err := filepath.EvalSymlinks(path)
+	real, err := ResolveMediaPath(path)
 	if err != nil || !sameComponentPath(real, path) {
 		return nil
 	}

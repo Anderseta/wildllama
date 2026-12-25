@@ -422,6 +422,10 @@ func (v *imageService) recordBundle(bundle imagegen.Bundle) error {
 	if v.configLoadFailed {
 		return errors.New(v.configError)
 	}
+	// Only the deletion itself may publish the revision in its receipt.
+	if err := v.recoverImageLibraryDeletionLocked(); err != nil {
+		return fmt.Errorf("resolve the pending image library change before saving: %w", err)
+	}
 	next := cloneImageConfig(v.config)
 	matched := false
 	for i := range next.Profiles {

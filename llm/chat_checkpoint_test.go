@@ -39,6 +39,9 @@ func TestCheckpointSurvivesTransientRestoreFailure(t *testing.T) {
 				cancel() // client leaves while the native restore still owns the slot
 				http.Error(w, "native restore interrupted", http.StatusServiceUnavailable)
 				return
+			case 3:
+				fmt.Fprint(w, `{"error":"missing read acknowledgement"}`)
+				return
 			}
 			fmt.Fprint(w, `{"n_read":8}`)
 		case "erase":
@@ -70,10 +73,16 @@ func TestCheckpointSurvivesTransientRestoreFailure(t *testing.T) {
 	if _, err := runner.beginChatCheckpoint(waiting, "test", nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled restore returned %v", err)
 	}
+	if c, err := runner.beginChatCheckpoint(t.Context(), "test", nil); err != nil || c == nil || c.restored {
+		t.Fatalf("malformed acknowledgement: %+v, %v", c, err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("unconfirmed restore discarded a verified slot: %v", err)
+	}
 	if c, err := runner.beginChatCheckpoint(t.Context(), "test", nil); err != nil || c == nil || !c.restored {
 		t.Fatalf("final restore: %+v, %v", c, err)
 	}
-	if restores.Load() != 3 || erases.Load() != 2 {
+	if restores.Load() != 4 || erases.Load() != 3 {
 		t.Fatalf("restores=%d erases=%d", restores.Load(), erases.Load())
 	}
 }

@@ -172,9 +172,12 @@ func (v *imageService) loadVideoRecipe(mode, recipe string) (videoProfile, error
 		return p, nil
 	}
 	if err == nil {
-		err = json.Unmarshal(data, &p)
+		err = decodeMediaConfig(data, &p)
 		if err == nil && p.Recipe != recipe {
 			return videoProfile{}, errors.New("video profile selection mismatch")
+		}
+		if err == nil && (p.History != nil || p.Story != "" || p.WindowPrompts != nil) {
+			return videoProfile{}, errors.New("saved video profile contains job-specific history or prompts")
 		}
 		if imagegen.IsMiniMaxVideoRecipe(recipe) {
 			p.AttentionBackend = p.MiniMaxAttentionPreference()
@@ -326,17 +329,17 @@ var errVideoProfileChanged = errors.New("O perfil de vídeo mudou no Wildllama. 
 func (v *imageService) videoProfileSnapshot(mode, recipe string, expected []string, update *videoProfile) (videoProfile, error) {
 	v.videoProfileMu.Lock()
 	defer v.videoProfileMu.Unlock()
-	if update == nil || len(expected) != 0 {
-		current, err := v.loadVideoRecipe(mode, recipe)
-		if err != nil {
-			return videoProfile{}, err
-		}
-		if len(expected) != 0 && (len(expected) != 1 || expected[0] != imageFingerprint(current)) {
-			return videoProfile{}, errVideoProfileChanged
-		}
-		if update == nil {
-			return current, nil
-		}
+	// Legacy clients can omit the revision, but must not overwrite a profile
+	// whose saved component references could not be read.
+	current, err := v.loadVideoRecipe(mode, recipe)
+	if err != nil {
+		return videoProfile{}, err
+	}
+	if len(expected) != 0 && (len(expected) != 1 || expected[0] != imageFingerprint(current)) {
+		return videoProfile{}, errVideoProfileChanged
+	}
+	if update == nil {
+		return current, nil
 	}
 	if err := writeImageJSON(v.videoProfilePath(mode, recipe), *update); err != nil {
 		return videoProfile{}, err

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -77,6 +78,11 @@ func TestImageHandoffPreservesLatestChatPrefix(t *testing.T) {
 	}
 	first.SaveImageHandoff(t.Context())
 	next := runner()
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := next.restoreImageHandoff(cancelled); err != context.Canceled {
+		t.Fatalf("pre-cancelled restore returned %v", err)
+	}
 	if err := next.restoreImageHandoff(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -222,6 +228,50 @@ func TestImageHandoffLifecycle(t *testing.T) {
 	}
 }
 
+func TestImageHandoffCanceledRestoreKeepsLeaseUntilProcessExit(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "runner")
+	if err := os.WriteFile(exe, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &imageHandoffConfig{directory: dir, auth: "test", budget: 64}
+	path := filepath.Join(dir, handoffFile)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Query().Get("action") {
+		case "save":
+			if err := os.WriteFile(path, []byte("prefix"), 0600); err != nil {
+				t.Error(err)
+			}
+			w.Write([]byte(`{"n_written":6}`))
+		case "restore":
+			cancel()
+			<-done // aborting HTTP does not stop the native reader
+		default:
+			t.Error("unexpected slot action")
+		}
+	}))
+	defer srv.Close()
+	exit := sync.OnceFunc(func() { close(done) })
+	defer exit()
+	runner := &llamaServerRunner{cmd: exec.Command(exe), done: done, port: srv.Listener.Addr().(*net.TCPAddr).Port, launch: llamaServerLaunchConfig{handoff: cfg}}
+	runner.SaveImageHandoff(t.Context())
+	if err := runner.restoreImageHandoff(ctx); err == nil || ctx.Err() == nil {
+		t.Fatal("cancelled restore reported success")
+	}
+	if l, err := cfg.lock(); err == nil {
+		l.Close()
+		t.Error("handoff lease released while native reader was still active")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("live handoff removed: %v", err)
+	}
+	exit()
+	waitForHandoffCleanup(t, cfg)
+}
+
 func TestImageHandoffCanceledSaveReleasesLock(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "runner")
@@ -255,16 +305,21 @@ func TestImageHandoffCanceledSaveReleasesLock(t *testing.T) {
 		t.Fatal("file lock released during native write")
 	}
 	close(release)
+	waitForHandoffCleanup(t, cfg)
+}
+
+func waitForHandoffCleanup(t *testing.T, cfg *imageHandoffConfig) {
+	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if l, err := cfg.lock(); err == nil {
 			l.Close()
-			if _, err := os.Stat(filepath.Join(dir, handoffFile)); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(cfg.directory, handoffFile)); !os.IsNotExist(err) {
 				t.Fatal("canceled checkpoint still present")
 			}
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("file lock retained after native write completed")
+	t.Fatal("file lock retained after native operation completed")
 }

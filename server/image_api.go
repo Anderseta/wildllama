@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -221,6 +222,7 @@ type imageService struct {
 	root              string
 	config            imageConfig
 	configError       string
+	libraryError      error // Cleared once a pending library operation can finish.
 	configLoadFailed  bool  // Defaults are not a trustworthy snapshot of saved model references.
 	jobHistoryError   error // Set at startup if the shared image/video history could not be loaded.
 	jobs              []*imageJob
@@ -286,7 +288,7 @@ func (s *Server) imageService() *imageService {
 			s.sched.imageGate.Store(service.gate)
 		}
 		if data, err := os.ReadFile(filepath.Join(service.root, "config.json")); err == nil {
-			if err = json.Unmarshal(data, &service.config); err == nil {
+			if err = decodeMediaConfig(data, &service.config); err == nil {
 				err = validateImageConfig(service.config)
 			}
 			if err != nil {
@@ -298,9 +300,7 @@ func (s *Server) imageService() *imageService {
 		}
 		service.configLoadFailed = service.configError != ""
 		if !service.configLoadFailed {
-			if err := service.recoverImageLibraryDeletionLocked(); err != nil {
-				service.configError = "Image library cleanup requires attention: " + err.Error()
-			}
+			_ = service.recoverImageLibraryDeletionLocked() // runtime reports a pending error until recovery succeeds
 		}
 		if data, err := os.ReadFile(filepath.Join(service.root, "jobs.json")); err == nil {
 			if err := json.Unmarshal(data, &service.jobs); err != nil {
@@ -367,8 +367,17 @@ func imageTerminal(status string) bool {
 	return status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted" || status == "paused"
 }
 
+// Unmarshaling null onto a prefilled struct silently keeps every default. For
+// saved profiles that would make the library think no files are referenced.
+func decodeMediaConfig(data []byte, target any) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("expected a saved media configuration object")
+	}
+	return json.Unmarshal(data, target)
+}
+
 func cloneImageConfig(config imageConfig) imageConfig {
-	config.Profiles = append([]imageProfile(nil), config.Profiles...)
+	config.Profiles = append([]imageProfile{}, config.Profiles...)
 	for i := range config.Profiles {
 		config.Profiles[i] = cloneImageProfile(config.Profiles[i])
 	}
@@ -453,7 +462,7 @@ func imageWriteAllowed(path string) error {
 	if runtime.GOOS == "windows" {
 		resolved := filepath.Clean(path)
 		for ancestor := resolved; ; ancestor = filepath.Dir(ancestor) {
-			if target, err := filepath.EvalSymlinks(ancestor); err == nil {
+			if target, err := imagegen.ResolveMediaPath(ancestor); err == nil {
 				resolved = target
 				break
 			}
@@ -469,12 +478,19 @@ func imageWriteAllowed(path string) error {
 }
 
 func writeImageJSON(path string, value any) error {
+	return writeImageJSONBounded(path, value, 0)
+}
+
+func writeImageJSONBounded(path string, value any, maxBytes int) error {
 	if err := imageWriteAllowed(path); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
+	}
+	if maxBytes > 0 && len(data) > maxBytes {
+		return errors.New("image metadata exceeds the recovery size limit")
 	}
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -525,6 +541,9 @@ func (v *imageService) runtime() imagegen.RunnerStatus {
 	engine := v.active
 	config := v.config.Config
 	savedError := v.configError
+	if savedError == "" && v.libraryError != nil {
+		savedError = "Image library cleanup requires attention: " + v.libraryError.Error()
+	}
 	if v.jobHistoryError != nil {
 		savedError = v.jobHistoryError.Error()
 	}
@@ -611,6 +630,9 @@ func (s *Server) imageConfigHandler(c *gin.Context) {
 // Hold the library and configuration locks only during the read-modify-write.
 // Neither reading a slow request body nor writing a response should stall jobs.
 func (v *imageService) patchImageConfig(patch map[string]json.RawMessage) (imageConfig, int, error) {
+	if patch == nil {
+		return imageConfig{}, 400, errors.New("expected an image configuration object")
+	}
 	v.libraryMu.Lock()
 	defer v.libraryMu.Unlock()
 	v.mu.Lock()
@@ -641,6 +663,9 @@ func (v *imageService) patchImageConfig(patch map[string]json.RawMessage) (image
 		if _, ok := values[key]; !ok {
 			return imageConfig{}, 400, errors.New("unknown image configuration field: " + key)
 		}
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return imageConfig{}, 400, fmt.Errorf("image configuration field %s cannot be null", key)
+		}
 		values[key] = value
 	}
 	data, err = json.Marshal(values)
@@ -655,6 +680,9 @@ func (v *imageService) patchImageConfig(patch map[string]json.RawMessage) (image
 	next.Revision = v.config.Revision + 1
 	if err := validateImageConfig(next); err != nil {
 		return imageConfig{}, 400, err
+	}
+	if err := v.recoverImageLibraryDeletionLocked(); err != nil {
+		return imageConfig{}, 409, fmt.Errorf("resolve the pending image library change before saving: %w", err)
 	}
 	if err := writeImageJSON(filepath.Join(v.root, "config.json"), next); err != nil {
 		return imageConfig{}, 400, err

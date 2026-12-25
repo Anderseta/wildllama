@@ -229,6 +229,11 @@ func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action st
 	if action == "save" {
 		return out.Written, nil
 	}
+	// An empty/error JSON object on a successful HTTP response is not
+	// evidence that the verified checkpoint itself is corrupt.
+	if action == "restore" && out.Read <= 0 {
+		return 0, errors.New("slot restore missing a positive read count")
+	}
 	return out.Read, nil
 }
 
@@ -284,6 +289,9 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 		defer s.sem.Release(1)
 	}
 	s.collectChatCheckpoint(ctx, 2*time.Second)
+	if ctx.Err() != nil {
+		return
+	}
 	key, id, err := s.imageKey()
 	if err != nil {
 		return
@@ -378,6 +386,9 @@ func (s *llamaServerRunner) restoreImageHandoff(ctx context.Context) error {
 	if s.launch.handoff == nil || s.cmd == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	suspendedImagePrefix.Lock()
 	receipt := suspendedImagePrefix.receipt
 	if receipt == nil {
@@ -392,7 +403,16 @@ func (s *llamaServerRunner) restoreImageHandoff(ctx context.Context) error {
 	suspendedImagePrefix.receipt = nil
 	receipt.timer.Stop()
 	suspendedImagePrefix.Unlock()
-	defer receipt.discard()
+	// Load stops this process on an interrupted restore or failed erase.
+	// An HTTP disconnect alone cannot release the native reader's lease.
+	var waitForExit <-chan struct{}
+	defer func() {
+		if waitForExit != nil {
+			go func() { <-waitForExit; receipt.discard() }()
+			return
+		}
+		receipt.discard()
+	}()
 	if receipt.revoked() || receipt.size > s.launch.handoff.budget {
 		return nil
 	}
@@ -408,9 +428,16 @@ func (s *llamaServerRunner) restoreImageHandoff(ctx context.Context) error {
 		return ctx.Err()
 	}
 	n, err := s.handoffAction(ctx, "restore")
-	if err != nil || n != receipt.size || receipt.revoked() || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		waitForExit = s.done
+		return ctx.Err()
+	}
+	if err != nil || n != receipt.size || receipt.revoked() {
 		// Discard partially restored native state before publishing this runner.
 		_, clearErr := s.handoffAction(ctx, "erase")
+		if clearErr != nil {
+			waitForExit = s.done
+		}
 		return clearErr
 	}
 	s.checkpointResident = receipt.resident

@@ -404,6 +404,22 @@ func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	require.Nil(t, queued.checkpoint)
 }
 
+func TestVideoProfileCannotOverwriteUnreadableConfig(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	const endpoint = "/api/videos/config?mode=i2v"
+	path := svc.videoProfilePath("i2v", "")
+	update, err := json.Marshal(defaultVideoProfile())
+	require.NoError(t, err)
+	for _, saved := range []string{"null", `{"diffusion_model":`, `{"history":{"id":"previous"}}`, `{"window_prompts":["old"]}`} {
+		require.NoError(t, os.WriteFile(path, []byte(saved), 0600))
+		require.Equal(t, 500, imageTestHTTP(router, "GET", endpoint, nil, "").Code, saved)
+		require.Equal(t, 500, imageTestHTTP(router, "PUT", endpoint, update, "application/json").Code, saved)
+		after, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, saved, string(after))
+	}
+}
+
 func TestVideoProfileRevisionProtectsWritesAndStartsButAllowsReplay(t *testing.T) {
 	_, svc, router, _, _ := newImageTestService(t)
 	svc.workerStarted = true // Keep the accepted request queued, without inference.

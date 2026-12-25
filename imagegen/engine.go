@@ -569,7 +569,7 @@ func validateWritePath(path string) error {
 func resolvedWritePath(path string) (string, error) {
 	path = filepath.Clean(path)
 	for ancestor := path; ; ancestor = filepath.Dir(ancestor) {
-		if resolved, err := filepath.EvalSymlinks(ancestor); err == nil {
+		if resolved, err := ResolveMediaPath(ancestor); err == nil {
 			suffix, err := filepath.Rel(ancestor, path)
 			if err != nil {
 				return "", err

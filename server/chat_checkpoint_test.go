@@ -30,3 +30,16 @@ func TestChatCheckpointRequiresLocalTextOwner(t *testing.T) {
 		}
 	}
 }
+
+func TestChatCheckpointRequiresUnambiguousOwner(t *testing.T) {
+	for _, second := range []string{"chat-two", ""} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/chat", nil)
+		c.Request.RemoteAddr = "127.0.0.1:1234"
+		c.Request.Header.Add("X-WildLlama-Chat-Session", "chat-one")
+		c.Request.Header.Add("X-WildLlama-Chat-Session", second)
+		if owner := localCheckpointSession(c, nil); owner != "" {
+			t.Errorf("ambiguous session opted in as %q", owner)
+		}
+	}
+}
