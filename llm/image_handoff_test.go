@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/ml"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -121,7 +122,12 @@ func TestImageHandoffLifecycle(t *testing.T) {
 				}
 			}
 			var restores, erases int
+			alias := filepath.Join(dir, "split-alias")
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					w.Write([]byte(`{"status":"ok"}`))
+					return
+				}
 				var body struct {
 					Auth   string `json:"handoff_auth"`
 					Budget int    `json:"image_budget"`
@@ -138,6 +144,11 @@ func TestImageHandoffLifecycle(t *testing.T) {
 					w.Write([]byte(`{"n_written":6}`))
 				case "restore":
 					restores++
+					if test == "restore" {
+						if _, err := os.Stat(alias); err != nil {
+							t.Errorf("split alias removed before the last possible restart: %v", err)
+						}
+					}
 					if test == "failed-clear" {
 						http.Error(w, "damaged", 400)
 						return
@@ -185,7 +196,19 @@ func TestImageHandoffLifecycle(t *testing.T) {
 				}
 				runner.launch.config.ManifestDigest = "a"
 			}
-			err := runner.restoreImageHandoff(context.Background())
+			var err error
+			if test == "restore" {
+				if err := os.Mkdir(alias, 0700); err != nil {
+					t.Fatal(err)
+				}
+				runner.splitDirs = []string{alias}
+				_, err = runner.Load(t.Context(), ml.SystemInfo{}, nil, false)
+				if _, statErr := os.Stat(alias); !os.IsNotExist(statErr) {
+					t.Errorf("split alias survived successful load: %v", statErr)
+				}
+			} else {
+				err = runner.restoreImageHandoff(context.Background())
+			}
 			if (err != nil) != (test == "failed-clear") {
 				t.Fatalf("restore: %v", err)
 			}

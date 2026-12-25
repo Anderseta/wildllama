@@ -95,6 +95,11 @@ func (v *imageService) loadImageAssetDeletions() {
 }
 
 func (v *imageService) fenceImageAssetRequestsLocked() error {
+	if v.sessionDeleteErr != nil {
+		// Do not replace a damaged session journal with a partial reconstruction
+		// from individual asset deletions during startup recovery.
+		return v.sessionDeleteErr
+	}
 	if v.deletedRequests == nil {
 		v.deletedRequests = map[string]bool{}
 	}
@@ -108,7 +113,9 @@ func (v *imageService) fenceImageAssetRequestsLocked() error {
 			changed = true
 		}
 	}
-	if changed {
+	// Keep the in-memory fence after a failed write, but make sure it reaches
+	// disk on retry before allowing cleanup to unlink the original.
+	if changed || v.assetDeleteErr != nil {
 		return v.persistImageDeletionsLocked()
 	}
 	return nil
@@ -258,6 +265,9 @@ func imageAssetDeletionResponse(c *gin.Context, removed []string, err error) {
 }
 
 func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch string) ([]string, error) {
+	if v.sessionDeleteErr != nil {
+		return nil, v.sessionDeleteErr
+	}
 	if v.jobHistoryError != nil {
 		return nil, v.jobHistoryError
 	}

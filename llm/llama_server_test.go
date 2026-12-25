@@ -64,6 +64,13 @@ func TestLlamaServerHealthParsing(t *testing.T) {
 			wantStatus: ServerStatusReady,
 		},
 		{
+			name:       "HTTP failure overrides stale ready status",
+			body:       `{"status":"ok","error":{"message":"out of memory"}}`,
+			statusCode: 500,
+			wantStatus: ServerStatusError,
+			wantErr:    true,
+		},
+		{
 			name:       "loading",
 			body:       `{"status":"loading model"}`,
 			statusCode: 503,

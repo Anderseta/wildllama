@@ -208,18 +208,34 @@ func (s *Server) imageSessionDeleteHandler(c *gin.Context) {
 	if v.deletedRequests == nil {
 		v.deletedRequests = map[string]bool{}
 	}
+	alreadyDeleted := v.deletedSessions[id]
 	v.deletedSessions[id] = true
+	var added []string
+	fence := func(requestID string) {
+		if imageSafeID(requestID) && !v.deletedRequests[requestID] {
+			v.deletedRequests[requestID] = true
+			added = append(added, requestID)
+		}
+	}
 	for _, job := range v.jobs {
-		if job.SessionID == id && imageSafeID(job.RequestID) {
-			v.deletedRequests[job.RequestID] = true
+		if job.SessionID == id {
+			fence(job.RequestID)
 		}
 	}
 	for _, asset := range v.assets {
-		if asset.SessionID == id && imageSafeID(asset.RequestID) {
-			v.deletedRequests[asset.RequestID] = true
+		if asset.SessionID == id {
+			fence(asset.RequestID)
 		}
 	}
 	if err := v.persistImageDeletionsLocked(); err != nil {
+		// Later cleanup scans all fenced sessions. A failed write must not
+		// let an unrelated chat deletion collect this session's files.
+		if !alreadyDeleted {
+			delete(v.deletedSessions, id)
+		}
+		for _, requestID := range added {
+			delete(v.deletedRequests, requestID)
+		}
 		v.mu.Unlock()
 		c.JSON(500, gin.H{"error": "cannot persist image deletion: " + err.Error()})
 		return
@@ -298,8 +314,11 @@ func removeImageOwnedPath(rootPath, relative string, recursive bool) error {
 	if err := imageWriteAllowed(rootPath); err != nil {
 		return err
 	}
+	// Windows junctions can be ModeIrregular. OpenRoot would otherwise
+	// accept the redirected directory itself as the cleanup boundary.
+	const linked = os.ModeSymlink | os.ModeIrregular
 	for path := filepath.Clean(rootPath); ; path = filepath.Dir(path) {
-		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if info, err := os.Lstat(path); err == nil && info.Mode()&linked != 0 {
 			return errors.New("managed image output root contains a symlink or reparse point")
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -324,7 +343,7 @@ func removeImageOwnedPath(rootPath, relative string, recursive bool) error {
 		if statErr != nil {
 			return statErr
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if info.Mode()&linked != 0 {
 			return errors.New("owned image path contains a symlink or reparse point")
 		}
 	}
@@ -355,6 +374,7 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 		if asset.SessionID == "" && owners[asset.JobID] != "" {
 			asset.SessionID = owners[asset.JobID]
 			v.assets[key] = asset
+			v.assetOwnersDirty = true
 		}
 	}
 	for _, key := range legacy {
@@ -362,6 +382,7 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 		if exists && asset.SessionID == "" && owners[asset.JobID] == "" {
 			asset.SessionID = id
 			v.assets[key] = asset
+			v.assetOwnersDirty = true
 		}
 	}
 	protected := map[string]bool{}
@@ -414,7 +435,7 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 		if err := removeImageOwnedPath(asset.OutputRoot, asset.relativePath(), false); err != nil {
 			return 0, removed, retained, fmt.Errorf("cannot remove owned image asset: %w", err)
 		}
-		directories[directory{asset.OutputRoot, filepath.Dir(asset.relativePath())}] = true
+		directories[directory{filepath.Clean(asset.OutputRoot), filepath.Dir(asset.relativePath())}] = true
 		delete(v.assets, key)
 		removed++
 	}
@@ -424,12 +445,12 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 			if root == "" {
 				root = v.config.OutputDir
 			}
-			directories[directory{root, job.ID}] = true
+			directories[directory{filepath.Clean(root), job.ID}] = true
 		}
 	}
 	for jobID, dir := range v.ownedDirectories {
 		if v.deletedSessions[dir.SessionID] && !stopping[dir.SessionID] {
-			directories[directory{dir.Root, jobID}] = true
+			directories[directory{filepath.Clean(dir.Root), jobID}] = true
 			// Directory ownership survives pruning of the bounded job history.
 			if _, exists := owners[jobID]; !exists {
 				owners[jobID] = dir.SessionID
@@ -443,29 +464,37 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 			}
 		}
 	}
-	for dir := range directories {
-		shared := false
+	// Compute occupancy once instead of walking the entire gallery for each
+	// reference folder owned by this conversation.
+	if len(directories) > 0 {
 		for _, asset := range v.assets {
-			if filepath.Clean(asset.OutputRoot) == filepath.Clean(dir.root) && filepath.Dir(asset.relativePath()) == dir.relative {
-				shared = true
+			delete(directories, directory{filepath.Clean(asset.OutputRoot), filepath.Dir(asset.relativePath())})
+			if len(directories) == 0 {
 				break
 			}
 		}
-		if !shared {
-			if err := removeImageOwnedPath(dir.root, dir.relative, true); err != nil {
-				return 0, removed, retained, fmt.Errorf("cannot remove owned image directory: %w", err)
-			}
-			if owned, exists := v.ownedDirectories[dir.relative]; exists && filepath.Clean(owned.Root) == filepath.Clean(dir.root) {
-				delete(v.ownedDirectories, dir.relative)
-			}
+	}
+	for dir := range directories {
+		if err := removeImageOwnedPath(dir.root, dir.relative, true); err != nil {
+			return 0, removed, retained, fmt.Errorf("cannot remove owned image directory: %w", err)
+		}
+		if owned, exists := v.ownedDirectories[dir.relative]; exists && filepath.Clean(owned.Root) == dir.root {
+			delete(v.ownedDirectories, dir.relative)
 		}
 	}
 	if err := writeImageJSON(filepath.Join(v.root, "session-directories.json"), v.ownedDirectories); err != nil {
 		return 0, removed, retained, err
 	}
-	if err := v.syncImageAssetsLocked(); err != nil {
+	// Reconcile removals after failed cleanup attempts, but avoid rewriting
+	// every surviving prompt when no legacy asset changed ownership.
+	var changed map[string]imageAssetRecord
+	if v.assetOwnersDirty {
+		changed = v.assets
+	}
+	if err := v.commitImageAssetsLocked(nil, changed, nil, true); err != nil {
 		return 0, removed, retained, err
 	}
+	v.assetOwnersDirty = false
 	kept := make([]*imageJob, 0, len(v.jobs))
 	removedJobs := 0
 	for _, job := range v.jobs {

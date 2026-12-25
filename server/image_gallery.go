@@ -92,12 +92,20 @@ func (v *imageService) prepareImageGalleryLocked(db *sql.DB) error {
 	return nil
 }
 
-func (v *imageService) visibleImageAssetLocked(id string) (imageAssetRecord, bool) {
+// An asset deletion is durable before filesystem cleanup finishes. Do not
+// serve or attach a pending deletion, even when cleanup has to be retried.
+func (v *imageService) liveImageAssetLocked(id string) (imageAssetRecord, bool) {
 	asset, ok := v.assets[id]
 	_, deleted := v.assetDeletions[id]
 	// The request tombstone prevents replay. Saved siblings of a deleted
 	// output share that request ID and retain their individual visibility.
-	return asset, ok && !asset.DeletionCompleted && !deleted && !v.deletedSessions[asset.SessionID]
+	return asset, ok && !asset.DeletionCompleted && !deleted
+}
+
+func (v *imageService) visibleImageAssetLocked(id string) (imageAssetRecord, bool) {
+	// Shared references retained by another chat can still be in use.
+	asset, live := v.liveImageAssetLocked(id)
+	return asset, live && !v.deletedSessions[asset.SessionID]
 }
 
 func (v *imageService) visibleGalleryAssetLocked(id string) (imageAssetRecord, bool) {

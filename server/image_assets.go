@@ -180,6 +180,11 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 			c.JSON(409, gin.H{"error": "image upload request_id belongs to a different session"})
 			return
 		}
+		// Video frames and image references have different retention rules.
+		if existing.VideoFrame != videoFrame {
+			c.JSON(409, gin.H{"error": "image upload request_id belongs to a different asset role"})
+			return
+		}
 		fingerprint, err := imageReadUpload(c, io.Discard, sessionID, kind)
 		if err != nil {
 			imageUploadReadError(c, err)
@@ -197,7 +202,16 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 			c.JSON(410, gin.H{"error": "the original uploaded image is unavailable or changed; submit a new request_id"})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"asset": existing.imageAsset, "replayed": true})
+		// A slow retry can overlap a deletion while hashing the body and file.
+		v.mu.Lock()
+		current, live := v.liveImageAssetLocked(existing.AssetID)
+		currentErr := v.checkImageSessionLocked(sessionID, requestID)
+		v.mu.Unlock()
+		if currentErr != nil || !live || current.RequestID != requestID || current.UploadFingerprint != fingerprint {
+			c.JSON(http.StatusGone, gin.H{"error": "the original uploaded image is no longer available"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"asset": current.imageAsset, "replayed": true})
 		return
 	}
 	id := "input-" + newImageID()

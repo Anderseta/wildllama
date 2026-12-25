@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/middleware"
 )
 
 func admissionLimits() inferenceLimits {
@@ -289,6 +290,49 @@ func TestInferenceBodyLimitBeforeJSONAndUnknownLength(t *testing.T) {
 				t.Fatalf("error = %v", payload)
 			}
 		})
+	}
+}
+
+func TestInferenceChecksEntireBodyBeforeDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		path   string
+		bridge gin.HandlerFunc
+	}{
+		{"/api/chat", func(c *gin.Context) {
+			var body any
+			if bindInferenceJSON(c, &body) {
+				c.Next()
+			}
+		}},
+		{"/v1/embeddings", middleware.EmbeddingsMiddleware()},
+		{"/v1/completions", middleware.CompletionsMiddleware()},
+		{"/v1/chat/completions", middleware.ChatMiddleware()},
+		{"/v1/messages", middleware.AnthropicMessagesMiddleware()},
+		{"/v1/responses", middleware.ResponsesMiddleware()},
+	} {
+		for _, test := range []struct {
+			name, extra string
+			status      int
+		}{
+			{"second", "{}", 400},
+			{"broken", "\n!", 400},
+			{"over", strings.Repeat(" ", 800), 413},
+		} {
+			t.Run(tc.path+"/"+test.name, func(t *testing.T) {
+				s := &Server{}
+				s.requestAdmission().limits = admissionLimits()
+				r := gin.New()
+				r.Use(s.inferenceGuard())
+				r.POST(tc.path, tc.bridge, func(c *gin.Context) { t.Fatal("unexpected inference") })
+				rr := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"test","input":"x"}`+test.extra))
+				req.ContentLength = -1
+				r.ServeHTTP(rr, req)
+				if rr.Code != test.status {
+					t.Errorf("got %d, want %d", rr.Code, test.status)
+				}
+			})
+		}
 	}
 }
 

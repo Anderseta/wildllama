@@ -30,6 +30,62 @@ func TestImageDeletionPreservesResumableVideoReference(t *testing.T) {
 	require.Equal(t, 200, deleteFrame())
 }
 
+func TestImageDeletionDoesNotOverwriteUnreadableSessionJournal(t *testing.T) {
+	_, v, _, _, _ := newImageTestService(t)
+	asset := deletionFixture(t, v, "pending", "image.png", false)
+	asset.RequestID = "pending-request"
+	journal := filepath.Join(v.root, "deleted-sessions.json")
+	require.NoError(t, os.WriteFile(journal, []byte("interrupted"), 0600))
+	require.NoError(t, writeImageJSON(filepath.Join(v.root, "deleted-assets.json"), map[string]imageAssetRecord{asset.AssetID: asset}))
+	v.loadDeletedImageSessions()
+	v.loadImageAssetDeletions()
+	require.Error(t, v.assetDeleteErr)
+	require.FileExists(t, asset.Path)
+	data, err := os.ReadFile(journal)
+	require.NoError(t, err)
+	require.Equal(t, "interrupted", string(data))
+}
+
+func TestImageDeletionRetriesJournalWriteBeforeUnlinking(t *testing.T) {
+	_, v, _, _, _ := newImageTestService(t)
+	asset := deletionFixture(t, v, "pending", "image.png", false)
+	asset.RequestID = "pending-request"
+	journal := filepath.Join(v.root, "deleted-sessions.json")
+	require.NoError(t, os.Mkdir(journal, 0700))
+	_, err := v.deleteImageAssetsLocked([]imageAssetRecord{asset}, "")
+	require.Error(t, err)
+	require.Error(t, v.finishImageAssetDeletionLocked())
+	require.FileExists(t, asset.Path)
+	require.Error(t, v.checkImageSessionLocked("", asset.RequestID))
+	require.NoError(t, os.Remove(journal))
+	require.NoError(t, v.finishImageAssetDeletionLocked())
+	require.NoFileExists(t, asset.Path)
+	data, err := os.ReadFile(journal)
+	require.NoError(t, err)
+	require.Contains(t, string(data), asset.RequestID)
+}
+
+func TestImageSessionDeletionFailureDoesNotSpillIntoOtherChats(t *testing.T) {
+	_, v, router, _, _ := newImageTestService(t)
+	asset := deletionFixture(t, v, "kept", "image.png", false)
+	asset.RequestID = "kept-request"
+	v.assets[asset.AssetID] = asset
+	require.NoError(t, v.syncImageAssetsLocked())
+	journal := filepath.Join(v.root, "deleted-sessions.json")
+	require.NoError(t, os.Mkdir(journal, 0700))
+	require.Equal(t, 500, imageTestHTTP(router, "DELETE", "/api/images/sessions/chat-a", nil, "").Code)
+	require.NoError(t, v.checkImageSessionLocked(asset.SessionID, asset.RequestID))
+	require.NoError(t, os.Remove(journal))
+	db, err := v.openImageCatalog()
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.Exec("CREATE TRIGGER no_rewrite BEFORE UPDATE ON assets BEGIN SELECT RAISE(ABORT, 'unrelated gallery update'); END")
+	require.NoError(t, err)
+	response := imageTestHTTP(router, "DELETE", "/api/images/sessions/chat-b", nil, "")
+	require.Equal(t, 200, response.Code, response.Body.String())
+	require.FileExists(t, asset.Path)
+}
+
 func TestImageDeletionWaitsForOtherStoppingSessions(t *testing.T) {
 	_, v, _, _, _ := newImageTestService(t)
 	v.deletedSessions = map[string]bool{"chat-a": true, "chat-b": true}

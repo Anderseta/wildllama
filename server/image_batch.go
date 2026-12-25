@@ -102,9 +102,6 @@ func imageGenerationFor(request imageJobRequest, profile imageProfile) (*imageGe
 				one.Seed = item.Seed
 			}
 			g, err := imageGenerationFor(one, profile)
-			if err == nil {
-				err = imagegen.ValidateImagePrompts(g.Prompt, g.NegativePrompt)
-			}
 			if err != nil {
 				return nil, fmt.Errorf("image %d: %w", index+1, err)
 			}
@@ -170,9 +167,11 @@ func imageGenerationFor(request imageJobRequest, profile imageProfile) (*imageGe
 		if err != nil {
 			return nil, err
 		}
-		if err = imagegen.ValidateImagePrompts(prompt, negativePrompt); err != nil {
-			return nil, err
-		}
+	}
+	// Validate the final strings before probing the runner or admitting a job.
+	// The profile prefix alone can take an otherwise valid prompt over the limit.
+	if err = imagegen.ValidateImagePrompts(prompt, negativePrompt); err != nil {
+		return nil, err
 	}
 	return &imageGenerationSummary{UserPrompt: request.Prompt, UserNegativePrompt: request.NegativePrompt,
 		Prompt: prompt, NegativePrompt: negativePrompt, ReferenceFocus: request.ReferenceFocus,
@@ -187,7 +186,7 @@ func (v *imageService) resolveImageGenerationDimensions(generation *imageGenerat
 		return nil
 	}
 	v.mu.Lock()
-	asset, ok := v.assets[generation.ReferenceAssetIDs[0]]
+	asset, ok := v.liveImageAssetLocked(generation.ReferenceAssetIDs[0])
 	v.mu.Unlock()
 	if !ok {
 		return errors.New("reference image is not a registered image asset")
@@ -251,6 +250,13 @@ func (v *imageService) registerImageResult(catalog *sql.DB, job *imageJob, resul
 		return err
 	}
 	job.Results = append(job.Results, asset.imageAsset)
+	// The native runner can publish a recovered PNG without reporting the
+	// corresponding sampling event. The durable output is a progress floor.
+	if job.Progress.BatchIndex < index {
+		job.Progress.BatchIndex = index
+		job.Progress.SamplingCurrent, job.Progress.SamplingTotal = 0, 0
+	}
+	job.Progress.BatchCount = count
 	if job.Result == nil {
 		first := asset.imageAsset
 		job.Result = &first

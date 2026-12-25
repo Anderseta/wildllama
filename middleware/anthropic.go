@@ -836,9 +836,9 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 		requestCtx := c.Request.Context()
 
 		var req anthropic.MessagesRequest
-		err := c.ShouldBindJSON(&req)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, anthropic.NewError(http.StatusBadRequest, err.Error()))
+		if err := BindInferenceJSON(c, &req); err != nil {
+			status := requestDecodeStatus(err)
+			c.AbortWithStatusJSON(status, anthropic.NewError(status, err.Error()))
 			return
 		}
 

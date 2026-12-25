@@ -111,7 +111,7 @@ func (s *Server) imageInventoryHandler(c *gin.Context) {
 					return nil
 				}
 				path := filepath.Join(directory, entry.Name())
-				if entry.Type()&os.ModeSymlink != 0 {
+				if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 					continue
 				}
 				if entry.IsDir() {

@@ -501,9 +501,9 @@ func RetrieveMiddleware() gin.HandlerFunc {
 func CompletionsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req openai.CompletionRequest
-		err := c.ShouldBindJSON(&req)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
+		if err := BindInferenceJSON(c, &req); err != nil {
+			status := requestDecodeStatus(err)
+			c.AbortWithStatusJSON(status, openai.NewError(status, err.Error()))
 			return
 		}
 
@@ -536,9 +536,9 @@ func CompletionsMiddleware() gin.HandlerFunc {
 func EmbeddingsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req openai.EmbedRequest
-		err := c.ShouldBindJSON(&req)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
+		if err := BindInferenceJSON(c, &req); err != nil {
+			status := requestDecodeStatus(err)
+			c.AbortWithStatusJSON(status, openai.NewError(status, err.Error()))
 			return
 		}
 
@@ -587,9 +587,9 @@ func EmbeddingsMiddleware() gin.HandlerFunc {
 func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req openai.ChatCompletionRequest
-		err := c.ShouldBindJSON(&req)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
+		if err := BindInferenceJSON(c, &req); err != nil {
+			status := requestDecodeStatus(err)
+			c.AbortWithStatusJSON(status, openai.NewError(status, err.Error()))
 			return
 		}
 
@@ -1294,8 +1294,9 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		}
 
 		var req openai.ResponsesRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
+		if err := BindInferenceJSON(c, &req); err != nil {
+			status := requestDecodeStatus(err)
+			c.AbortWithStatusJSON(status, openai.NewError(status, err.Error()))
 			return
 		}
 

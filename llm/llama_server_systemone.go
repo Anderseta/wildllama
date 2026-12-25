@@ -15,7 +15,7 @@ import (
 func (s *llamaServerRunner) SystemOne(ctx context.Context, state, questions json.RawMessage, images []api.ImageData) (answers, usage json.RawMessage, err error) {
 	// Include expensive state/image preparation in the existing runner slot
 	// budget. Queued requests must not each retain a fully encoded extra copy.
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	if err := s.acquireSlots(ctx, 1); err != nil {
 		return nil, nil, err
 	}
 	defer s.sem.Release(1)

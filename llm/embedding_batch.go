@@ -145,7 +145,7 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 	if len(inputs) == 0 || len(inputs) > maximum {
 		return nil, 0, fmt.Errorf("embedding batch exceeds %d sequences", maximum)
 	}
-	if err := s.sem.Acquire(ctx, int64(len(inputs))); err != nil {
+	if err := s.acquireSlots(ctx, int64(len(inputs))); err != nil {
 		return nil, 0, err
 	}
 	defer s.sem.Release(int64(len(inputs)))

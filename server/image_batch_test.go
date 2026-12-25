@@ -468,6 +468,7 @@ func TestImageBatchNativeSeries(t *testing.T) {
 		// Observe the API while the same runner is still active, before it
 		// starts the next seed. The final job snapshot alone can hide batching.
 		var visible []int
+		var progressAtSave []int
 		runner.afterSave = func(_ int) {
 			response := imageTestHTTP(router, "GET", "/api/images/jobs", nil, "")
 			var listed struct {
@@ -475,6 +476,7 @@ func TestImageBatchNativeSeries(t *testing.T) {
 			}
 			if response.Code == 200 && json.Unmarshal(response.Body.Bytes(), &listed) == nil && len(listed.Jobs) == 1 {
 				visible = append(visible, len(listed.Jobs[0].Results))
+				progressAtSave = append(progressAtSave, listed.Jobs[0].Progress.BatchIndex)
 			}
 		}
 		job, err := service.enqueue(job)
@@ -488,6 +490,7 @@ func TestImageBatchNativeSeries(t *testing.T) {
 		require.Len(t, results, 3)
 		require.Equal(t, 3, index)
 		require.Equal(t, []int{1, 2, 3}, visible)
+		require.Equal(t, visible, progressAtSave)
 		used := map[int64]bool{}
 		for i, r := range results {
 			require.False(t, used[r.Seed])
@@ -540,4 +543,22 @@ func TestImageBatchRejectsInvalidPromptBeforeStarting(t *testing.T) {
 	job.Request.Count = 10
 	_, err = imageGenerationFor(job.Request, job.Profile)
 	require.ErrorContains(t, err, "count")
+}
+
+func TestImageRejectsInvalidEffectivePromptBeforeQueue(t *testing.T) {
+	_, service, router, events, _ := newImageBatchTestService(t)
+	service.config.Profiles[0].PromptPrefix = "prefix"
+	for _, request := range []imageJobRequest{
+		{Prompt: strings.Repeat("x", 32768)},
+		{Prompt: "river", NegativePrompt: "rain\x00snow", Count: 10},
+		{Prompt: "river <lora:example:0.5>"},
+	} {
+		body, err := json.Marshal(request)
+		require.NoError(t, err)
+		reply := imageTestHTTP(router, "POST", "/api/images/jobs", body, "application/json")
+		require.Equal(t, 400, reply.Code)
+		require.Contains(t, strings.ToLower(reply.Body.String()), "prompt")
+	}
+	require.Empty(t, service.jobs)
+	require.Empty(t, events.snapshot())
 }

@@ -143,7 +143,7 @@ func (v *imageService) enqueue(job *imageJob) (*imageJob, error) {
 	}
 	if job.Kind == "generate" || job.Kind == "video" {
 		for _, id := range imageJobReferences(job) {
-			if _, exists := v.assets[id]; !exists {
+			if _, exists := v.liveImageAssetLocked(id); !exists {
 				return nil, errors.New("reference image is no longer available")
 			}
 		}
@@ -509,7 +509,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	}
 	if parent != "" {
 		v.mu.Lock()
-		_, exists := v.assets[parent]
+		_, exists := v.liveImageAssetLocked(parent)
 		v.mu.Unlock()
 		if !exists {
 			return errors.New("parent image is not a registered image asset")
@@ -517,7 +517,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	}
 	for _, id := range refs {
 		v.mu.Lock()
-		asset, ok := v.assets[id]
+		asset, ok := v.liveImageAssetLocked(id)
 		v.mu.Unlock()
 		if !ok {
 			return errors.New("reference image is not a registered image asset")
@@ -1067,7 +1067,8 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 				}
 				// Cap snapshot work under the mutex. Enforce the actual encoded
 				// byte budget after unlocking, including variable-length prompts.
-				if paged && units >= 1500 {
+				// Look ahead to the next eligible job before promising a cursor.
+				if paged && (units >= 1500 || limit > 0 && len(jobs) >= limit) {
 					more = true
 					break
 				}
@@ -1093,7 +1094,7 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 				job := cloneImageJobLocked(source)
 				units += 12 + len(job.Results) + len(job.DeletedAssetIDs)
 				jobs = append(jobs, job)
-				if limit > 0 && len(jobs) >= limit {
+				if !paged && limit > 0 && len(jobs) >= limit {
 					break
 				}
 			}
@@ -1210,7 +1211,7 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 	}
 	if parent != "" {
 		v.mu.Lock()
-		_, exists := v.assets[parent]
+		_, exists := v.liveImageAssetLocked(parent)
 		v.mu.Unlock()
 		if !exists {
 			c.JSON(400, gin.H{"error": "parent image is not a registered image asset"})
@@ -1374,7 +1375,7 @@ func (s *Server) imageCancelHandler(c *gin.Context) {
 func (s *Server) imageAssetHandler(c *gin.Context) {
 	v := s.imageService()
 	v.mu.Lock()
-	asset, ok := v.assets[c.Param("id")+"/"+c.Param("filename")]
+	asset, ok := v.liveImageAssetLocked(c.Param("id") + "/" + c.Param("filename"))
 	v.mu.Unlock()
 	if !ok {
 		c.JSON(404, gin.H{"error": "image asset not found"})

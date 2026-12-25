@@ -158,6 +158,54 @@ func TestImageUploadIdempotencyConcurrentRetriesPublishOnce(t *testing.T) {
 	require.Len(t, directories, 1)
 }
 
+func TestImageUploadRetryDoesNotChangeFrameOwnership(t *testing.T) {
+	_, service, router, _, _ := newImageTestService(t)
+	body := imageUploadFixture(t, 24)
+	const uri = "/api/images/assets?request_id=frame"
+	reply := imageTestHTTP(router, "POST", uri+"&video_frame=true", body, "image/png")
+	require.Equal(t, 201, reply.Code)
+	asset, _ := imageUploadedResponse(t, reply)
+	require.Equal(t, 409, imageTestHTTP(router, "POST", uri, body, "image/png").Code)
+	require.True(t, service.assets[asset.AssetID].VideoFrame)
+	require.Equal(t, 200, imageTestHTTP(router, "POST", uri+"&video_frame=true", body, "image/png").Code)
+}
+
+func TestImageUploadRetryObservesDeletionDuringRead(t *testing.T) {
+	_, service, router, _, _ := newImageTestService(t)
+	body := imageUploadFixture(t, 33)
+	uri := imageUploadURI("pending", "")
+	reply := imageTestHTTP(router, "POST", uri, body, "image/png")
+	require.Equal(t, 201, reply.Code)
+	asset, _ := imageUploadedResponse(t, reply)
+	reader := &imageDeletionUploadReader{bytes: bytes.NewReader(body), read: make(chan struct{}), release: make(chan struct{})}
+	request := httptest.NewRequest("POST", uri, io.NopCloser(reader))
+	request.Header.Set("Content-Type", "image/png")
+	retry := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		router.ServeHTTP(retry, request)
+	}()
+	select {
+	case <-reader.read:
+	case <-done:
+		t.Fatalf("retry exited before reading the body: %d", retry.Code)
+	}
+	// Simulate a committed deletion whose file removal needs a retry.
+	service.mu.Lock()
+	service.assetDeletions = map[string]imageAssetRecord{asset.AssetID: service.assets[asset.AssetID]}
+	service.mu.Unlock()
+	close(reader.release)
+	<-done
+	require.Equal(t, 410, retry.Code)
+	require.FileExists(t, asset.Path)
+	require.Equal(t, 404, imageTestHTTP(router, "GET", "/api/images/assets/"+asset.AssetID, nil, "").Code)
+	job := imageLifecycleJob(service, "")
+	job.Request.ReferenceImages = []string{asset.AssetID}
+	_, err := service.enqueue(job)
+	require.ErrorContains(t, err, "reference image is no longer available")
+}
+
 func TestImageUploadIdempotencyBoundsAndLegacyUploads(t *testing.T) {
 	server, service, router, _, _ := newImageTestService(t)
 	require.Equal(t, true, server.protocolCapabilities()["features"].(gin.H)["image_upload_idempotency"])

@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/middleware"
 )
 
 type inferenceLimits struct {
@@ -339,13 +340,15 @@ func (s *Server) inferenceGuard() gin.HandlerFunc {
 }
 
 func bindInferenceJSON(c *gin.Context, value any) bool {
-	err := c.ShouldBindJSON(value)
+	err := middleware.BindInferenceJSON(c, value)
 	if err == nil {
 		return true
 	}
 	var size *http.MaxBytesError
 	if errors.As(err, &size) {
 		inferenceError(c, 413, "request_too_large", err.Error())
+	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		inferenceError(c, 499, "request_cancelled", err.Error())
 	} else if errors.Is(err, io.EOF) {
 		inferenceError(c, 400, "invalid_request", "missing request body")
 	} else {

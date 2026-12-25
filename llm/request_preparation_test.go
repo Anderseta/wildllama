@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,6 +48,77 @@ func TestNativeCancelledRequestSkipsSerialization(t *testing.T) {
 			if !errors.Is(err, context.Canceled) || spy.calls.Load() != 0 {
 				t.Fatalf("cancelled request was encoded: calls=%d error=%v", spy.calls.Load(), err)
 			}
+		})
+	}
+}
+
+type observedAdmissionContext struct {
+	context.Context
+	once    sync.Once
+	started chan struct{}
+}
+
+func (c *observedAdmissionContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.started) })
+	return c.Context.Done()
+}
+
+func TestNativeShutdownWakesQueuedInference(t *testing.T) {
+	for _, kind := range []string{"chat", "completion", "embedding", "batch", "decision"} {
+		t.Run(kind, func(t *testing.T) {
+			runner := &llamaServerRunner{sem: semaphore.NewWeighted(2)}
+			runner.pending, runner.cancelPending = context.WithCancel(t.Context())
+			defer runner.cancelPending()
+			runner.launch.embedding, runner.launch.numParallel = true, 2
+			if !runner.sem.TryAcquire(2) {
+				t.Fatal("fixture did not reserve the active slots")
+			}
+			parent, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			ctx := &observedAdmissionContext{Context: parent, started: make(chan struct{})}
+			result := make(chan error, 1)
+			go func() {
+				var err error
+				switch kind {
+				case "chat":
+					err = runner.Chat(ctx, ChatRequest{}, nil)
+				case "completion":
+					err = runner.Completion(ctx, CompletionRequest{}, nil)
+				case "embedding":
+					_, _, err = runner.Embedding(ctx, "a", nil)
+				case "batch":
+					_, _, err = runner.EmbeddingBatch(ctx, []string{"a", "b"})
+				case "decision":
+					_, _, err = runner.SystemOne(ctx, nil, nil, nil)
+				}
+				result <- err
+			}()
+			select {
+			case <-ctx.started:
+			case <-parent.Done():
+				t.Fatal("request did not enter the queue")
+			}
+			// No active lease is released. A slow response callback may
+			// still own it even when the native process has already stopped.
+			if kind == "batch" {
+				// An unexpected child exit ends admission even before Close.
+				runner.cancelPending()
+			} else {
+				if err := runner.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := <-result; !errors.Is(err, errRunnerClosed) || parent.Err() != nil {
+				t.Fatalf("queued operation survived shutdown: %v", err)
+			}
+			runner.sem.Release(2)
+			if err := runner.acquireSlots(t.Context(), 1); !errors.Is(err, errRunnerClosed) {
+				t.Fatalf("accepted a request after shutdown: %v", err)
+			}
+			if !runner.sem.TryAcquire(2) {
+				t.Fatal("cancelled admission leaked a lease")
+			}
+			runner.sem.Release(2)
 		})
 	}
 }

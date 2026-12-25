@@ -100,6 +100,13 @@ func TestImageQueueCompactAndChatPagination(t *testing.T) {
 	require.Equal(t, 1000, summary.Jobs[0].ResultCount)
 	require.Equal(t, 1000, summary.Jobs[0].BatchCount)
 	require.Equal(t, 1, v.jobs[5].Result.BatchIndex)
+	for cursor, index := "", 5; index >= 0; index-- {
+		page := get("summary=true&compact=true&limit=1&before=" + cursor)
+		require.Len(t, page.Jobs, 1)
+		require.Equal(t, fmt.Sprint(index), page.Jobs[0].ID)
+		cursor = page.Before
+		require.Equal(t, index > 0, cursor != "")
+	}
 	for cursor, index := "", 5; index >= 0; {
 		page := get("session_id=chat&before=" + cursor)
 		require.NotEmpty(t, page.Jobs)

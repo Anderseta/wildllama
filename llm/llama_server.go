@@ -147,7 +147,11 @@ type llamaServerRunner struct {
 	checkpointTime         time.Time
 	checkpointTokens       int
 	checkpointWriting      atomic.Pointer[checkpointWrite]
-	checkpointRebase       string // prefix requiring an independent save after a failed detached delta
+	checkpointRebase       string          // prefix requiring an independent save after a failed detached delta
+	processMu              sync.RWMutex    // serializes starts, stops and split alias cleanup
+	closed                 bool            // terminal Close, unlike a stop during a startup retry
+	pending                context.Context // one queue lifetime per native child
+	cancelPending          context.CancelFunc
 	port                   int
 	cmd                    *exec.Cmd
 	done                   chan struct{}
@@ -250,36 +254,87 @@ func (s *llamaServerRunner) ModelPath() string {
 	return s.modelPath
 }
 
+// Snapshot the child and its completion barrier together. A startup retry
+// can replace the child while discovery is still checking its old endpoint.
+func (s *llamaServerRunner) processSnapshot() (*exec.Cmd, <-chan struct{}, int, bool) {
+	s.processMu.RLock()
+	defer s.processMu.RUnlock()
+	return s.cmd, s.done, s.port, s.closed
+}
+
+var errRunnerClosed = errors.New("llama-server process no longer running")
+
+// A callback may still hold a slot when the child exits. Release queued
+// requests without cancelling active streams, which need their native error
+// details. Only contended admissions need an extra request context.
+func (s *llamaServerRunner) acquireSlots(ctx context.Context, slots int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.processMu.RLock()
+	pending := s.pending
+	if s.closed || pending != nil && pending.Err() != nil {
+		s.processMu.RUnlock()
+		return errRunnerClosed
+	}
+	acquired := s.sem.TryAcquire(slots)
+	s.processMu.RUnlock()
+	if acquired {
+		return nil
+	}
+	if pending == nil {
+		return s.sem.Acquire(ctx, slots)
+	}
+	wait, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(pending, cancel)
+	defer stop()
+	err := s.sem.Acquire(wait, slots)
+	if pending.Err() != nil {
+		if err == nil {
+			s.sem.Release(slots)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errRunnerClosed
+	}
+	return err
+}
+
 func (s *llamaServerRunner) Pid() int {
-	if s.cmd != nil && s.cmd.Process != nil {
-		return s.cmd.Process.Pid
+	cmd, _, _, _ := s.processSnapshot()
+	if cmd != nil && cmd.Process != nil {
+		return cmd.Process.Pid
 	}
 	return 0
 }
 
 func (s *llamaServerRunner) GetPort() int {
-	return s.port
+	_, _, port, _ := s.processSnapshot()
+	return port
 }
 
 func (s *llamaServerRunner) HasExited() bool {
-	return s.exitedProcessState() != nil
+	cmd, done, _, _ := s.processSnapshot()
+	return exitedProcessState(cmd, done) != nil
 }
 
 // Cmd.Wait writes ProcessState. Receiving done establishes the happens-before
 // relation for health checks, discovery and concurrent shutdown; reading the
 // field merely to check for nil while Wait runs is itself a data race.
-func (s *llamaServerRunner) exitedProcessState() *os.ProcessState {
-	if s.done != nil {
+func exitedProcessState(cmd *exec.Cmd, done <-chan struct{}) *os.ProcessState {
+	if done != nil {
 		select {
-		case <-s.done:
+		case <-done:
 		default:
 			return nil
 		}
 	}
-	if s.cmd == nil {
+	if cmd == nil {
 		return nil
 	}
-	return s.cmd.ProcessState
+	return cmd.ProcessState
 }
 
 func (s *llamaServerRunner) llamaServerMediaMarker() string {
@@ -580,6 +635,9 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	if out != nil {
 		out = newNativeLogFilter(out)
+		// After the child exits, a helper inheriting its pipe must not
+		// keep Cmd.Wait and the scheduler's unload queue blocked forever.
+		cmd.WaitDelay = 2 * time.Second
 		// os/exec serializes Write calls when stdout and stderr share a writer.
 		cmd.Stdout = out
 		cmd.Stderr = out
@@ -1553,6 +1611,11 @@ func legacyEmbeddingsWereRaw(kv *gguf.Metadata) bool {
 }
 
 func (s *llamaServerRunner) startProcess() error {
+	s.processMu.Lock()
+	defer s.processMu.Unlock()
+	if s.closed {
+		return errRunnerClosed
+	}
 	cmd, port, err := startLlamaServer(s.launch, s.output)
 	if err != nil {
 		return err
@@ -1561,6 +1624,8 @@ func (s *llamaServerRunner) startProcess() error {
 	s.cmd = cmd
 	s.port = port
 	s.done = make(chan struct{})
+	s.pending, s.cancelPending = context.WithCancel(context.Background())
+	cancelPending := s.cancelPending
 	s.doneErr = nil
 	s.loadStart = time.Now()
 	s.startLoadTracking(s.loadStart)
@@ -1568,6 +1633,7 @@ func (s *llamaServerRunner) startProcess() error {
 	// Reap subprocess when it exits.
 	go func(cmd *exec.Cmd, done chan struct{}) {
 		err := cmd.Wait()
+		cancelPending()
 		s.doneErr = err
 		if msg := s.lastErrMsg(); err != nil && msg != "" {
 			slog.Error("llama-server terminated", "error", err, "exit", ExitStatusFromError(err))
@@ -1614,9 +1680,6 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	if err := s.waitUntilRunningWithStartupRetries(ctx, s.WaitUntilRunning, s.startProcess); err != nil {
 		return nil, err
 	}
-	if err := s.removeSplitDirs(); err != nil {
-		slog.Debug("split GGUF alias cleanup deferred until runner shutdown", "error", err)
-	}
 	if err := s.restoreImageHandoff(ctx); err != nil {
 		// A failed clear leaves an indeterminate native slot. Use a fresh runner.
 		if stop := s.stopProcess(); stop != nil {
@@ -1632,6 +1695,17 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		if err := s.WaitUntilRunning(ctx); err != nil {
 			return nil, err
 		}
+	}
+	// A failed handoff may require a fresh child with exactly the same
+	// target and draft shard paths. Release aliases after the last restart.
+	if err := s.removeSplitDirs(); err != nil {
+		slog.Debug("split GGUF alias cleanup deferred until runner shutdown", "error", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, _, _, closed := s.processSnapshot(); closed {
+		return nil, errRunnerClosed
 	}
 	s.rememberPlacement()
 
@@ -1810,7 +1884,11 @@ func (s *llamaServerRunner) lastLoadActivity() time.Time {
 // getServerStatus checks llama-server's /health endpoint.
 // llama-server returns {"status":"ok"}, {"status":"loading model"}, or {"status":"error"}.
 func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, error) {
-	if state := s.exitedProcessState(); state != nil {
+	cmd, done, port, closed := s.processSnapshot()
+	if closed {
+		return ServerStatusError, errRunnerClosed
+	}
+	if state := exitedProcessState(cmd, done); state != nil {
 		msg := s.lastErrMsg()
 		if state.ExitCode() == -1 {
 			slog.Warn("llama-server process no longer running", "sys", state.Sys(), "string", state)
@@ -1818,7 +1896,7 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 		return ServerStatusError, fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(state.ExitCode()), msg)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", s.port), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", port), nil)
 	if err != nil {
 		return ServerStatusError, fmt.Errorf("error creating health request: %v", err)
 	}
@@ -1856,6 +1934,16 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 
 	switch result.Status {
 	case "ok":
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 || result.Error != nil {
+			return ServerStatusError, fmt.Errorf("llama-server health returned HTTP %d: %s", resp.StatusCode, body)
+		}
+		current, currentDone, _, closed := s.processSnapshot()
+		if closed || current != cmd || currentDone != done {
+			return ServerStatusError, errRunnerClosed
+		}
+		if state := exitedProcessState(cmd, done); state != nil {
+			return ServerStatusError, fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(state.ExitCode()), s.lastErrMsg())
+		}
 		return ServerStatusReady, nil
 	case "loading model":
 		return ServerStatusLoadingModel, nil
@@ -1923,6 +2011,7 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 	var headroom loadHeadroom
 	defer headroom.report()
 	var lastStatus ServerStatus = -1
+	loadingObserved := false
 
 	for {
 		select {
@@ -1973,7 +2062,7 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 			return fmt.Errorf("timed out waiting for llama-server to start - %s", msg)
 		}
 
-		if state := s.exitedProcessState(); state != nil {
+		if state := exitedProcessState(s.cmd, s.done); state != nil {
 			msg := s.lastErrMsg()
 			return fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(state.ExitCode()), msg)
 		}
@@ -1984,12 +2073,18 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("llama-server startup cancelled: %w", err)
 		}
+		if errors.Is(statusErr, errRunnerClosed) {
+			return statusErr
+		}
 
 		statusChanged := lastStatus != status
 		if statusChanged && status != ServerStatusReady {
 			slog.Info("waiting for llama-server to become available", "status", status)
 		}
-		if statusChanged && status == ServerStatusLoadingModel {
+		// Only the first loading reply establishes progress. Intermittent
+		// failed polls must not keep a silent, stalled child alive forever.
+		if !loadingObserved && status == ServerStatusLoadingModel {
+			loadingObserved = true
 			lastActivity = time.Now()
 			loadDeadline = lastActivity.Add(stallTimeout)
 		}
@@ -2287,7 +2382,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		req.Options = &opts
 	}
 
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	if err := s.acquireSlots(ctx, 1); err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Info("aborting completion request due to client closing the connection")
 		}
@@ -2807,7 +2902,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 
 func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(ChatResponse), key string, wire []byte) error {
 
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	if err := s.acquireSlots(ctx, 1); err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Info("aborting chat request due to client closing the connection")
 		}
@@ -3400,7 +3495,7 @@ func llamaServerChatResponseFormat(format json.RawMessage) (map[string]any, erro
 }
 
 func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [][]byte) ([]float32, int, error) {
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	if err := s.acquireSlots(ctx, 1); err != nil {
 		return nil, 0, err
 	}
 	defer s.sem.Release(1)
@@ -3840,6 +3935,14 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 }
 
 func (s *llamaServerRunner) Close() error {
+	// Fence off startup retries before waiting for a checkpoint. A retry
+	// that already started will be seen by stopProcess below.
+	s.processMu.Lock()
+	s.closed = true
+	if s.cancelPending != nil {
+		s.cancelPending()
+	}
+	s.processMu.Unlock()
 	// Give an already frozen snapshot a bounded chance to finish. A stuck
 	// native capture must never prevent process termination.
 	if save := s.checkpointWriting.Load(); save != nil {
@@ -3853,19 +3956,22 @@ func (s *llamaServerRunner) Close() error {
 }
 
 func (s *llamaServerRunner) stopProcess() error {
+	s.processMu.Lock()
+	defer s.processMu.Unlock()
 	if s.cmd != nil && s.cmd.Process != nil {
-		if s.exitedProcessState() != nil {
+		if exitedProcessState(s.cmd, s.done) != nil {
 			return nil
 		}
-		slog.Debug("stopping llama-server", "pid", s.Pid())
+		pid := s.cmd.Process.Pid
+		slog.Debug("stopping llama-server", "pid", pid)
 		if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			return err
 		}
 		if s.done != nil {
-			slog.Debug("waiting for llama-server to exit", "pid", s.Pid())
+			slog.Debug("waiting for llama-server to exit", "pid", pid)
 			<-s.done
 		}
-		slog.Debug("llama-server stopped", "pid", s.Pid())
+		slog.Debug("llama-server stopped", "pid", pid)
 	}
 	return nil
 }

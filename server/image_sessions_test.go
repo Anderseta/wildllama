@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -190,9 +192,21 @@ func TestImageSessionDeletionDoesNotFollowDirectoryLinks(t *testing.T) {
 	root, outside := t.TempDir(), t.TempDir()
 	original := filepath.Join(outside, "image.png")
 	require.NoError(t, os.WriteFile(original, []byte("original"), 0600))
-	if err := os.Symlink(outside, filepath.Join(root, "linked")); err != nil {
+	link := filepath.Join(root, "linked")
+	if runtime.GOOS == "windows" {
+		// Junctions need no elevated symlink privilege. Go may report a
+		// junction as ModeIrregular rather than ModeSymlink.
+		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+			"New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null")
+		cmd.Env = append(os.Environ(), "TEST_LINK="+link, "TEST_TARGET="+outside)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("directory junction unavailable: %v: %s", err, output)
+		}
+	} else if err := os.Symlink(outside, link); err != nil {
 		t.Skipf("directory links unavailable: %v", err)
 	}
+	require.Error(t, removeImageOwnedPath(link, "image.png", false))
+	require.FileExists(t, original)
 	require.Error(t, removeImageOwnedPath(root, filepath.Join("linked", "image.png"), false))
 	require.FileExists(t, original)
 	require.NoError(t, removeImageOwnedPath(root, "linked", true))
