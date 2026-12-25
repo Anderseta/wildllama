@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -71,6 +72,59 @@ func runStreamFixture(t *testing.T, ctx context.Context, chat bool, status int, 
 	}
 	s.sem.Release(1)
 	return done, err
+}
+
+func TestNativeStreamInterruptedFinalLine(t *testing.T) {
+	const prefix = "data: " + `{"content":"kept","choices":[{"delta":{"content":"kept"}}]}` + "\n\n"
+	const terminal = "data: " + `{"stop":true,"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{}"}}]}}]}`
+	const partial = "data: " + `{"content":"discard","choices":[{"delta":{"content":"discard"}}]}`
+	for _, tc := range []struct {
+		name, tail string
+		end        error
+		wantDone   bool
+	}{
+		{"interrupted terminal", terminal, io.ErrUnexpectedEOF, false},
+		{"interrupted text", partial, io.ErrUnexpectedEOF, false},
+		{"broken json", "data: {", io.ErrUnexpectedEOF, false},
+		{"clean EOF", terminal, io.EOF, true},
+		{"terminated before interruption", terminal + "\n", io.ErrUnexpectedEOF, true},
+	} {
+		for _, chat := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/chat=%t", tc.name, chat), func(t *testing.T) {
+				reader := io.MultiReader(strings.NewReader(prefix+tc.tail), iotest.ErrReader(tc.end))
+				var seen strings.Builder
+				done, err := runStreamFixture(t, t.Context(), chat, 200, reader, func(s string) { seen.WriteString(s) })
+				if seen.String() != "kept" || done != tc.wantDone || (err == nil) != tc.wantDone ||
+					(!tc.wantDone && !strings.Contains(err.Error(), tc.end.Error())) {
+					t.Fatalf("content=%q done=%t error=%v", seen.String(), done, err)
+				}
+			})
+		}
+	}
+}
+
+func TestNativeStreamMalformedToolBatch(t *testing.T) {
+	const first = `{"index":0,"id":"abc","type":"function","function":{"name":"write","arguments":"{}"}}`
+	for _, tc := range []struct {
+		name, tools, wantError string
+	}{
+		{"missing batch", `[]`, "without tool calls"},
+		{"ambiguous ID", `[` + first + `,{"index":1,"id":"abc","function":{"name":"read","arguments":"{}"}}]`, "duplicate tool call ID"},
+		{"unsupported type", `[` + first + `,{"index":1,"type":"custom","function":{"name":"read","arguments":"{}"}}]`, "unsupported tool call type"},
+		{"legacy without IDs", `[{"index":0,"function":{"name":"write","arguments":"{}"}},{"index":1,"function":{"name":"read","arguments":"{}"}}]`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := fmt.Sprintf(`data: {"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":%s}}]}`, tc.tools) + "\n\n"
+			done, err := runStreamFixture(t, t.Context(), true, 200, strings.NewReader(input), nil)
+			if tc.wantError == "" {
+				if !done || err != nil {
+					t.Fatalf("legacy batch rejected: %v", err)
+				}
+			} else if done || err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("invalid tool batch: done=%v err=%v", done, err)
+			}
+		})
+	}
 }
 
 func TestNativeStreamFailedTerminalDoesNotPublishTools(t *testing.T) {

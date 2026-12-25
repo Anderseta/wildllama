@@ -15,7 +15,6 @@
 package llm
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	crand "crypto/rand"
@@ -2511,9 +2510,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	// Parse SSE stream from llama-server. Delay the final Done callback until
 	// after the response body is closed because routes may tokenize from that
 	// callback to build the final Generate context.
-	scanner := bufio.NewScanner(res.Body)
-	buf := make([]byte, 0, llamaServerStreamInitialBufferSize)
-	scanner.Buffer(buf, llamaServerStreamMaxBufferSize)
+	scanner := newStreamScanner(res.Body)
 
 	var lastToken string
 	var tokenRepeat int
@@ -2580,12 +2577,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			}
 
 			if lsResp.Stop {
-				if err := s.terminalFailure(lsResp.StopType, memoryVersion); err != nil {
+				doneReason, err := s.terminalReason(lsResp.StopType, memoryVersion)
+				if err != nil {
 					return err
-				}
-				doneReason := DoneReasonStop
-				if lsResp.StopType == "limit" {
-					doneReason = DoneReasonLength
 				}
 
 				finalResp = CompletionResponse{
@@ -2986,9 +2980,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		return s.streamHTTPError(ctx, res, closeBody, memoryVersion)
 	}
 
-	scanner := bufio.NewScanner(res.Body)
-	buf := make([]byte, 0, llamaServerStreamInitialBufferSize)
-	scanner.Buffer(buf, llamaServerStreamMaxBufferSize)
+	scanner := newStreamScanner(res.Body)
 
 	toolCalls := map[int]*llamaServerToolCallAccumulator{}
 	var finalResp ChatResponse
@@ -3052,6 +3044,11 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 
 			hasToolProgress := false
 			for _, tc := range choice.Delta.ToolCalls {
+				// A continuation can omit its type. Never reinterpret another
+				// kind of tool as an executable function.
+				if tc.Type != "" && tc.Type != "function" {
+					return errors.New("llama-server returned an unsupported tool call type")
+				}
 				if tc.Index < 0 {
 					return fmt.Errorf("llama-server returned a negative tool call index: %d", tc.Index)
 				}
@@ -3065,12 +3062,12 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			}
 
 			if choice.FinishReason != nil {
-				if err := s.terminalFailure(*choice.FinishReason, memoryVersion); err != nil {
+				doneReason, err := s.terminalReason(*choice.FinishReason, memoryVersion)
+				if err != nil {
 					return err
 				}
-				doneReason := DoneReasonStop
-				if *choice.FinishReason == "length" || *choice.FinishReason == "max_tokens" {
-					doneReason = DoneReasonLength
+				if len(toolCalls) == 0 && strings.EqualFold(strings.TrimSpace(*choice.FinishReason), "tool_calls") {
+					return errors.New("llama-server reported tool_calls without tool calls")
 				}
 
 				resp.Done = true
@@ -3175,6 +3172,10 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, allowMis
 	slices.Sort(indices)
 
 	toolCalls := make([]api.ToolCall, 0, len(accs))
+	var ids map[string]struct{}
+	if len(accs) > 1 {
+		ids = make(map[string]struct{}, len(accs))
+	}
 	// Iterate the calls actually received. Sparse or oversized wire indices
 	// must not cause a scan over billions of absent calls (or integer overflow).
 	for _, index := range indices {
@@ -3185,6 +3186,15 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, allowMis
 
 		if strings.TrimSpace(acc.name.String()) == "" {
 			return nil, errors.New("llama-server returned a tool call without a function name")
+		}
+		// IDs can span deltas. Only the assembled ID can be checked for
+		// uniqueness. Legacy runners may omit IDs and rely on indices.
+		id := acc.id.String()
+		if ids != nil && id != "" {
+			if _, duplicate := ids[id]; duplicate {
+				return nil, errors.New("llama-server returned a duplicate tool call ID")
+			}
+			ids[id] = struct{}{}
 		}
 		var args api.ToolCallFunctionArguments
 		arguments := strings.TrimSpace(acc.arguments.String())
@@ -3203,7 +3213,7 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, allowMis
 		}
 
 		toolCalls = append(toolCalls, api.ToolCall{
-			ID: acc.id.String(),
+			ID: id,
 			Function: api.ToolCallFunction{
 				Index:     acc.index,
 				Name:      acc.name.String(),

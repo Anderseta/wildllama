@@ -78,19 +78,31 @@ func (v *imageService) videoRecordPath(id string) string {
 }
 
 func (v *imageService) readVideo(id string) (storedVideo, error) {
-	return v.readVideoFile(id, v.videoRecordPath(id))
+	return v.decodeVideoFile(id, v.videoRecordPath(id), true)
 }
 
+// Playback, gallery lists and deletion only need the file record. Avoid
+// allocating the window scripts and prompts on every HTTP range request.
 func (v *imageService) readVideoFile(id, path string) (storedVideo, error) {
+	return v.decodeVideoFile(id, path, false)
+}
+
+func (v *imageService) decodeVideoFile(id, path string, details bool) (storedVideo, error) {
 	var r storedVideo
 	if !imageSafeID(id) {
 		return r, fs.ErrNotExist
 	}
-	b, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return r, err
 	}
-	if err = json.Unmarshal(b, &r); err != nil {
+	defer f.Close()
+	// Includes the full 256 KiB script even with JSON escaping.
+	var target any = &r.videoRecord
+	if details {
+		target = &r
+	}
+	if err = readImageLibraryRecord(f, 4<<20, target); err != nil {
 		return r, err
 	}
 	if !validVideoPath(id, r.videoRecord) {
@@ -106,22 +118,86 @@ func validVideoPath(id string, r videoRecord) bool {
 // A record must never claim successful publication for an empty, missing or
 // unrelated file. Check the managed output without decoding a second time.
 func checkVideoOutput(id string, r videoRecord) error {
+	_, err := videoOutputInfo(id, r)
+	return err
+}
+
+func videoOutputInfo(id string, r videoRecord) (os.FileInfo, error) {
 	if !validVideoPath(id, r) {
-		return errors.New("registro de vídeo inválido")
+		return nil, errors.New("registro de vídeo inválido")
 	}
 	root, err := openVideoRoot(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer root.Close()
-	info, err := root.Lstat(filepath.Join(id, "video.webm"))
+	return r.checkOutput(root, filepath.Join(id, "video.webm"))
+}
+
+// Older records only describe the path. New clips also carry the size and
+// modification time at publication, so a replacement cannot silently take
+// the place of a finished output or cause loss of its saved checkpoint.
+func (r videoRecord) checkOutput(root *os.Root, name string) (os.FileInfo, error) {
+	info, err := root.Lstat(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() == 0 {
-		return errors.New("arquivo de vídeo inválido ou vazio")
+		return nil, errors.New("arquivo de vídeo inválido ou vazio")
 	}
-	return nil
+	if r.Bytes != 0 && info.Size() != r.Bytes || r.ModifiedNS != 0 && info.ModTime().UnixNano() != r.ModifiedNS {
+		return nil, errors.New("o arquivo do vídeo mudou desde a geração")
+	}
+	return info, nil
+}
+
+func openVideoOutput(r videoRecord) (*os.File, os.FileInfo, error) {
+	root, err := openVideoRoot(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	name := filepath.Join(r.ID, "video.webm")
+	before, err := r.checkOutput(root, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(before, info) || before.Size() != info.Size() || !before.ModTime().Equal(info.ModTime()) {
+		file.Close()
+		return nil, nil, errors.New("o arquivo do vídeo mudou ao abrir")
+	}
+	return file, info, nil
+}
+
+// A failure to refresh timings is harmless if a matching published record
+// already exists. Without either record, retain the checkpoint and its voice.
+func (v *imageService) finalizeVideoRecordLocked(job *imageJob) {
+	stored := storedVideo{videoRecord: *job.VideoFile}
+	if err := checkVideoOutput(job.ID, stored.videoRecord); err != nil {
+		job.VideoRecordPending = true
+		job.CheckpointError = "Não foi possível confirmar o vídeo na finalização. " + err.Error()
+		return
+	}
+	stored.fromJob(job)
+	if err := v.writeVideoRecordLocked(stored); err != nil {
+		slog.Warn("save final video timings", "id", job.ID, "error", err)
+		existing, readErr := v.readVideoFile(job.ID, v.videoRecordPath(job.ID))
+		if readErr != nil || videoDeletionKey(existing.videoRecord) != videoDeletionKey(stored.videoRecord) || checkVideoOutput(job.ID, existing.videoRecord) != nil {
+			job.VideoRecordPending = true
+			job.CheckpointError = "Registro do vídeo pendente. O ponto de retomada foi preservado. " + err.Error()
+			return
+		}
+	}
+	job.VideoRecordPending = false
+	if err := job.dropVideoCheckpoint(); err != nil {
+		job.CheckpointError = err.Error()
+		slog.Warn("remove video checkpoint", "error", err)
+	}
 }
 
 // A clip's record is committed before the job history. On restart, reconnect
@@ -131,8 +207,22 @@ func (v *imageService) preserveVideoDetails() {
 		return
 	}
 	for _, j := range v.jobs {
-		recoverOutput := j.VideoFile == nil && j.Status == "interrupted" && j.Kind == "video" && j.Video != nil && !j.HistoryCleared
-		preserveDetails := j.VideoFile != nil && j.Generation != nil && !j.HistoryCleared
+		interrupted := j.Status == "interrupted" && j.Kind == "video" && j.Video != nil && !j.HistoryCleared
+		if (interrupted || j.VideoRecordPending) && j.VideoFile != nil {
+			// An interrupted job may have been saved with its result during
+			// text restoration. Validate that copy too, before checkpoint cleanup.
+			if err := checkVideoOutput(j.ID, *j.VideoFile); err != nil {
+				j.VideoFile = nil
+				if j.VideoRecordPending {
+					j.VideoRecordPending = false
+					j.Status, j.Phase = "interrupted", "interrupted"
+				}
+				j.PersistenceError = err.Error()
+				continue
+			}
+		}
+		recoverOutput := j.VideoFile == nil && interrupted
+		preserveDetails := j.VideoFile != nil && (j.Generation != nil || j.VideoRecordPending) && !j.HistoryCleared
 		if !(recoverOutput || preserveDetails) || !imageSafeID(j.ID) {
 			continue
 		}
@@ -163,13 +253,21 @@ func (v *imageService) preserveVideoDetails() {
 			}
 			j.VideoFile = &r.videoRecord
 		}
+		if j.VideoRecordPending && j.VideoFile != nil {
+			if videoDeletionKey(r.videoRecord) != videoDeletionKey(*j.VideoFile) {
+				j.PersistenceError = "O registro pertence a outro vídeo. O ponto de retomada foi preservado."
+				continue
+			}
+			v.finalizeVideoRecordLocked(j)
+			continue
+		}
 		if (r.Details == nil && j.Generation != nil) || (r.Details != nil && r.Details.Timeline == nil && j.Video.LongEnabled()) {
 			if r.Details == nil {
 				r.fromJob(j)
 			} else {
 				r.Details.addTimeline(j.Video)
 			}
-			if err := writeImageJSON(v.videoRecordPath(j.ID), r); err != nil {
+			if err := v.writeVideoRecordLocked(r); err != nil {
 				j.PersistenceError = err.Error()
 			}
 		}
@@ -208,7 +306,7 @@ func (v *imageService) loadVideoGalleryLocked() error {
 		if !ok || e.IsDir() || !imageSafeID(id) {
 			continue
 		}
-		r, err := v.readVideo(id)
+		r, err := v.readVideoFile(id, v.videoRecordPath(id))
 		if err != nil {
 			slog.Warn("unreadable video gallery entry", "id", id, "error", err)
 			v.badVideoRecords = true
@@ -239,9 +337,15 @@ func (v *imageService) dayVideosLocked(day string, loc *time.Location) []videoRe
 func videoDayToken(day, zone string, clips []videoRecord) string {
 	ids := make([]string, 0, len(clips))
 	for _, r := range clips {
-		ids = append(ids, r.ID)
+		ids = append(ids, videoDeletionKey(r))
 	}
 	return imageGalleryDeleteToken(day, zone, ids)
+}
+
+// A replacement under the same job ID needs a fresh confirmation. Final
+// timing updates do not change the identity of an already published clip.
+func videoDeletionKey(r videoRecord) string {
+	return fmt.Sprintf("%s|%d|%d|%d|%d|%s|%s", r.ID, r.Created.UnixNano(), r.Seed, r.Bytes, r.ModifiedNS, r.FrameAssetID, r.Path)
 }
 
 func (s *Server) videoGalleryHandler(c *gin.Context) {
@@ -267,7 +371,7 @@ func (v *imageService) videoGallery(c *gin.Context, day, zone string, loc *time.
 		groups := map[string][]string{}
 		for _, r := range v.videoArchive {
 			key := r.Created.In(loc).Format(imageGalleryDate)
-			groups[key] = append(groups[key], r.ID)
+			groups[key] = append(groups[key], videoDeletionKey(r))
 		}
 		days := make([]imageGalleryDay, 0, len(groups))
 		for key, ids := range groups {
@@ -339,7 +443,15 @@ func (v *imageService) canDeleteVideoLocked(r videoRecord) error {
 	if v.jobHistoryError != nil {
 		return v.jobHistoryError
 	}
+	if cached, ok := v.videoArchive[r.ID]; ok && videoDeletionKey(cached) != videoDeletionKey(r) {
+		v.videoArchive = nil
+		v.videoRevision++
+		return errors.New("O registro do vídeo mudou. Atualize e confirme novamente.")
+	}
 	for _, j := range v.jobs {
+		if j.ID == r.ID && j.VideoRecordPending {
+			return errors.New("Aguarde a recuperação do registro do vídeo antes de excluí-lo.")
+		}
 		if j.ID == r.ID && (j.executing || !imageTerminal(j.Status)) {
 			return errors.New("aguarde o encerramento da geração")
 		}
@@ -352,7 +464,9 @@ func removeVideoOutput(r videoRecord) error {
 	if err == nil {
 		// Remove only the generated file. Other files placed here by the user survive.
 		rel := filepath.Join(r.ID, "video.webm")
-		err = root.Remove(rel)
+		if _, err = r.checkOutput(root, rel); err == nil {
+			err = root.Remove(rel)
+		}
 		if err == nil || errors.Is(err, fs.ErrNotExist) {
 			_ = root.Remove(r.ID)
 			err = nil
@@ -404,18 +518,13 @@ func (v *imageService) videoDetail(id string, remove bool) (int, any) {
 }
 func (s *Server) videoPosterHandler(c *gin.Context) {
 	v := s.imageService()
-	r, err := v.readVideo(c.Param("id"))
+	id := c.Param("id")
+	r, err := v.readVideoFile(id, v.videoRecordPath(id))
 	if err != nil {
 		c.Status(404)
 		return
 	}
-	root, err := openVideoRoot(r.videoRecord)
-	if err != nil {
-		c.Status(404)
-		return
-	}
-	defer root.Close()
-	f, err := root.Open(filepath.Join(r.ID, "video.webm"))
+	f, _, err := openVideoOutput(r.videoRecord)
 	if err != nil {
 		c.Status(404)
 		return
@@ -431,12 +540,7 @@ func (s *Server) videoPosterHandler(c *gin.Context) {
 }
 
 func legacyVideoDetails(r videoRecord) *videoDetails {
-	root, err := openVideoRoot(r)
-	if err != nil {
-		return nil
-	}
-	defer root.Close()
-	f, err := root.Open(filepath.Join(r.ID, "video.webm"))
+	f, _, err := openVideoOutput(r)
 	if err != nil {
 		return nil
 	}

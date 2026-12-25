@@ -215,7 +215,7 @@ func (v *imageService) commitImageAssetsLocked(db *sql.DB, changed map[string]im
 }
 
 func (v *imageService) persistImageJobStateLocked(job *imageJob) {
-	if imageTerminal(job.Status) && !job.canResumeVideo() {
+	if imageTerminal(job.Status) && !job.canResumeVideo() && !job.VideoRecordPending {
 		if job.Video != nil && job.Video.History != nil {
 			v.releaseVideoSourceLocked(job.Video.History.ID)
 		}
@@ -267,6 +267,18 @@ func (v *imageService) recoverImageJobStates() {
 		// fallback file was interrupted, prefer the repaired main history.
 		if valid && imageTerminal(recovered.Status) && recovered.FinishedAt != nil && (job.Status == "interrupted" || job.FinishedAt == nil || recovered.FinishedAt.After(*job.FinishedAt)) {
 			*job = recovered
+		}
+		// The clip can be committed while its gallery record and jobs.json
+		// are both unavailable. Reconnect its independent recovery record,
+		// keeping the interrupted status and checking the file before reuse.
+		if valid && job.Kind == "video" && job.Status == "interrupted" && job.VideoFile == nil && recovered.Kind == "video" &&
+			recovered.Status == "running" && !recovered.HistoryCleared && recovered.VideoFile != nil &&
+			job.RequestID == recovered.RequestID && job.Fingerprint == recovered.Fingerprint {
+			job.VideoFile = recovered.VideoFile
+			job.VideoRecordPending = recovered.VideoRecordPending
+			if job.Generation == nil {
+				job.Generation = recovered.Generation
+			}
 		}
 		if job.Status != "interrupted" || job.Kind != "generate" || v.assetCatalogError != nil {
 			continue

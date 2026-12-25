@@ -234,7 +234,12 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return visitOperationFrame(bts, fn)
+		if err := visitOperationFrame(bts, fn); err != nil {
+			return err
+		}
+		// A callback may cancel the request. Stop before asking the
+		// transport for another token, preserving callback errors and Done.
+		return ctx.Err()
 	}
 	if renderOnly && !single {
 		// Older servers can ignore the render-only flag and stream real tokens.

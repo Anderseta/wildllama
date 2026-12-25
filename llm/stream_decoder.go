@@ -1,9 +1,26 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 )
+
+func newStreamScanner(body io.Reader) *bufio.Scanner {
+	s := bufio.NewScanner(body)
+	s.Buffer(make([]byte, 0, llamaServerStreamInitialBufferSize), llamaServerStreamMaxBufferSize)
+	s.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		// ScanLines treats every read error as EOF. Only a clean EOF can
+		// delimit an unterminated event, even if it looks like valid JSON.
+		// Keep any complete lines returned alongside a transport error.
+		if atEOF && s.Err() != nil && bytes.IndexByte(data, '\n') < 0 {
+			return 0, nil, nil
+		}
+		return bufio.ScanLines(data, atEOF)
+	})
+	return s
+}
 
 // Native runners can send raw JSON lines or SSE. Keep the event type through
 // comments and metadata until the blank line delimiting an SSE event.

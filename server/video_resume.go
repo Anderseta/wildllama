@@ -165,6 +165,9 @@ func (j *imageJob) discoverSavedStep() {
 	if path == "" {
 		return
 	}
+	if j.VideoRecordPending && !j.HistoryCleared {
+		return
+	}
 	if j.Status == "interrupted" || j.Status == "paused" || j.Status == "failed" || j.Status == "cancelled" {
 		if err := removeCheckpointPartials(path); err != nil {
 			j.PersistenceError = err.Error()
@@ -316,7 +319,7 @@ func (v *imageService) saveVideoCheckpoints() error {
 	defer v.mu.Unlock()
 	var failures error
 	for _, job := range v.jobs {
-		if !job.canResumeVideo() {
+		if !job.canResumeVideo() && !job.VideoRecordPending {
 			continue
 		}
 		if err := job.saveResumeVoice(); err != nil {

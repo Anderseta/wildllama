@@ -334,7 +334,7 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 }
 
 // Keep the float64 representation expected by existing renderers for ordinary
-// numbers. Large integer literals must survive the tool call and its replay.
+// numbers. High-precision literals must survive the tool call and its replay.
 func toolArgumentNumbers(value any) any {
 	switch v := value.(type) {
 	case json.Number:
@@ -352,6 +352,22 @@ func toolArgumentNumbers(value any) any {
 			}
 		}
 		if f, err := v.Float64(); err == nil {
+			// A seed or ID can also arrive as a decimal or in scientific
+			// notation. Retain the original JSON number if binary64 would
+			// round a long mantissa or underflow a nonzero value.
+			const smallestNormal = 0x1p-1022
+			tiny := math.Abs(f) < smallestNormal
+			if (len(s) >= 16 || tiny) && strings.ContainsAny(s, ".eE") {
+				mantissa := s
+				if i := strings.IndexAny(s, "eE"); i >= 0 {
+					mantissa = s[:i]
+				}
+				digits := strings.Trim(mantissa, "-0.")
+				significant := len(digits) - strings.Count(digits, ".")
+				if significant > 0 && (significant >= 16 || tiny) && strconv.FormatFloat(f, 'g', -1, 64) != s {
+					return v
+				}
+			}
 			return f
 		}
 		return v

@@ -965,6 +965,20 @@ func TestToolPropertiesMap_OrderPreservation(t *testing.T) {
 	})
 }
 
+func TestToolCallFunctionArgumentsPrecision(t *testing.T) {
+	// A tool may write the same identifier in integer, decimal or
+	// scientific notation. Replay must not silently change its value.
+	const raw = `{"seed":5232021495785965240,"copies":[5232021495785965240.0,5.23202149578596524e+18,{"v":0.123456789012345678901}],"small":1e-400,"ordinary":0.125}`
+	var args ToolCallFunctionArguments
+	require.NoError(t, json.Unmarshal([]byte(raw), &args))
+	encoded, err := json.Marshal(args)
+	require.NoError(t, err)
+	assert.Equal(t, raw, string(encoded))
+	v, ok := args.Get("ordinary")
+	require.True(t, ok)
+	assert.Equal(t, 0.125, v)
+}
+
 func TestToolCallFunctionArguments_ComplexValues(t *testing.T) {
 	t.Run("nested objects preserve order", func(t *testing.T) {
 		jsonData := `{"outer":{"z":1,"a":2},"simple":"value"}`

@@ -253,6 +253,31 @@ func TestClientStreamCancelledBeforeEncoding(t *testing.T) {
 	}
 }
 
+func TestClientStreamCancelledBeforeAnotherRead(t *testing.T) {
+	for _, terminal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("done=%t", terminal), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// Simulate a transport with no buffered follow-up event. Reading
+			// after cancellation could block or hide it behind a network error.
+			next := strings.NewReader("unexpected\n")
+			first := fmt.Sprintf("{\"done\":%t}\n", terminal)
+			body := &transportTestBody{reader: io.MultiReader(strings.NewReader(first), next)}
+			err := transportTestClient(200, body).Chat(ctx, &ChatRequest{}, func(ChatResponse) error {
+				cancel()
+				return nil
+			})
+			wantErr := context.Canceled
+			if terminal {
+				wantErr = nil // The caller has already consumed Done.
+			}
+			if !errors.Is(err, wantErr) || int64(next.Len()) != next.Size() || !body.closed {
+				t.Fatalf("err=%v remaining=%d closed=%t", err, next.Len(), body.closed)
+			}
+		})
+	}
+}
+
 func TestClientStreamCancellationAndCallbackFailureClose(t *testing.T) {
 	t.Run("callback", func(t *testing.T) {
 		body := &transportTestBody{reader: strings.NewReader("{}\n{}\n")}

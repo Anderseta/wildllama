@@ -56,7 +56,7 @@ func (v *imageService) retainedJobsLocked() []*imageJob {
 		return v.jobs
 	}
 	for _, job := range v.jobs {
-		if job.canResumeVideo() {
+		if job.canResumeVideo() || job.VideoRecordPending {
 			remove--
 			if remove == 0 {
 				return v.jobs
@@ -65,7 +65,7 @@ func (v *imageService) retainedJobsLocked() []*imageJob {
 	}
 	kept := make([]*imageJob, 0, len(v.jobs))
 	for _, job := range v.jobs {
-		if remove > 0 && imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() {
+		if remove > 0 && imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() && !job.VideoRecordPending {
 			remove--
 			continue
 		}
@@ -390,17 +390,7 @@ func (v *imageService) workQueue(transfer bool) {
 			job.Error = err.Error()
 		}
 		if job.VideoFile != nil {
-			// Retain the final phase timings, including any text restoration,
-			// even after this job leaves the bounded queue history.
-			stored := storedVideo{videoRecord: *job.VideoFile}
-			stored.fromJob(job)
-			if e := writeImageJSON(v.videoRecordPath(job.ID), stored); e != nil {
-				slog.Warn("save final video timings", "id", job.ID, "error", e)
-			}
-			if dropErr := job.dropVideoCheckpoint(); dropErr != nil {
-				job.CheckpointError = dropErr.Error()
-				slog.Warn("remove video checkpoint", "error", dropErr)
-			}
+			v.finalizeVideoRecordLocked(job)
 		}
 		job.cancel()
 		v.persistImageJobStateLocked(job)

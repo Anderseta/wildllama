@@ -157,6 +157,7 @@ type imageJob struct {
 	RequeuedAt          *time.Time              `json:"requeued_at,omitempty"`
 	Video               *imagegen.VideoOptions  `json:"video,omitempty"`
 	VideoFile           *videoRecord            `json:"video_file,omitempty"`
+	VideoRecordPending  bool                    `json:"video_record_pending,omitempty"`
 	ID                  string                  `json:"id"`
 	Kind                string                  `json:"kind"`
 	RequestID           string                  `json:"request_id,omitempty"`

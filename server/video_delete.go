@@ -15,6 +15,7 @@ import (
 type videoDeletion struct {
 	Token     string
 	IDs       []string
+	FrameIDs  []string `json:",omitempty"`
 	Committed bool
 }
 
@@ -25,7 +26,18 @@ func (v *imageService) videoDeletionPath() string {
 func (v *imageService) deleteVideosLocked(clips []videoRecord) error {
 	tx := videoDeletion{Token: newImageID()}
 	for _, clip := range clips {
+		// The day view caches records. Never stage a path from that cache if
+		// the record that recovery would use has since changed or vanished.
+		current, err := v.readVideoFile(clip.ID, v.videoRecordPath(clip.ID))
+		if err != nil || videoDeletionKey(clip) != videoDeletionKey(current.videoRecord) {
+			v.videoArchive = nil
+			v.videoRevision++
+			return errors.New("Os registros de vídeo mudaram. Atualize e confirme novamente.")
+		}
 		tx.IDs = append(tx.IDs, clip.ID)
+		if clip.FrameAssetID != "" {
+			tx.FrameIDs = append(tx.FrameIDs, clip.FrameAssetID)
+		}
 	}
 	if err := writeImageJSON(v.videoDeletionPath(), tx); err != nil {
 		return err
@@ -51,11 +63,9 @@ func (v *imageService) deleteVideosLocked(clips []videoRecord) error {
 	if err := v.finishVideoDeletionLocked(tx); err != nil {
 		return err
 	}
-	frames := make([]string, 0, len(clips))
-	for _, clip := range clips {
-		frames = append(frames, clip.FrameAssetID)
+	if len(tx.FrameIDs) > 0 {
+		v.releaseVideoFramesLocked(tx.FrameIDs...)
 	}
-	v.releaseVideoFramesLocked(frames...)
 	return nil
 }
 
@@ -71,6 +81,9 @@ func (tx videoDeletion) moveOutput(clip videoRecord, stage bool) error {
 	name := filepath.Join(clip.ID, "video.webm")
 	staged := name + "." + tx.Token
 	if tx.Committed {
+		if _, err := clip.checkOutput(root, staged); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 		if err := root.Remove(staged); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
@@ -80,15 +93,12 @@ func (tx videoDeletion) moveOutput(clip videoRecord, stage bool) error {
 	if !stage {
 		name, staged = staged, name
 	}
-	info, err := root.Lstat(name)
+	_, err = clip.checkOutput(root, name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("arquivo de vídeo inválido: %s", clip.ID)
 	}
 	if _, err := root.Lstat(staged); !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("destino já existe ou está inacessível: %s", clip.ID)
@@ -126,11 +136,16 @@ func (v *imageService) recoverVideoDeletionJournalLocked() ([]string, error) {
 		return nil, errors.New("registro de exclusão inválido")
 	}
 	var frames []string
+	if tx.Committed {
+		// Records for earlier clips may already be gone if a later cleanup
+		// failed. Retain their private frame IDs through the entire commit.
+		frames = tx.FrameIDs
+	}
 	for _, id := range tx.IDs {
 		if !imageSafeID(id) {
 			return nil, errors.New("identificador de vídeo inválido")
 		}
-		if tx.Committed {
+		if tx.Committed && len(tx.FrameIDs) == 0 {
 			// Collect the private frame ID before finishVideoFile removes
 			// its last record. A rollback retains the clip and its frame.
 			if clip, err := v.readVideoFile(id, v.videoRecordPath(id)+"."+tx.Token); err == nil && clip.FrameAssetID != "" {

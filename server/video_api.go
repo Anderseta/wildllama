@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -88,6 +87,8 @@ func (p videoProfile) validate(mode string) error {
 }
 
 type videoRecord struct {
+	Bytes             int64     `json:"bytes,omitempty"`
+	ModifiedNS        int64     `json:"modified_ns,omitempty"`
 	FrameAssetID      string    `json:"frame_asset_id,omitempty"`
 	AttentionUsed     string    `json:"attention_used,omitempty"`
 	GenerationSeconds float64   `json:"generation_seconds,omitempty"`
@@ -119,9 +120,11 @@ func (v *imageService) registerVideoResult(job *imageJob, result imagegen.Result
 	if dir := job.Config.OutputDir; dir != "" && filepath.Clean(result.Path) != filepath.Join(dir, job.ID, "video.webm") {
 		return errors.New("video runner returned an unexpected output path")
 	}
-	if err := checkVideoOutput(job.ID, r); err != nil {
+	info, err := videoOutputInfo(job.ID, r)
+	if err != nil {
 		return err
 	}
+	r.Bytes, r.ModifiedNS = info.Size(), info.ModTime().UnixNano()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	stored := storedVideo{videoRecord: r}
@@ -130,15 +133,26 @@ func (v *imageService) registerVideoResult(job *imageJob, result imagegen.Result
 		stored.FrameAssetID = r.FrameAssetID
 	}
 	stored.fromJob(job)
-	if err := writeImageJSON(v.videoRecordPath(job.ID), stored); err != nil {
+	// The runner has committed a validated file. A locked gallery record
+	// must not turn that file into an orphan, even during text restoration.
+	r = stored.videoRecord
+	job.VideoFile = &r
+	if err := v.writeVideoRecordLocked(stored); err != nil {
+		job.VideoRecordPending = true
+		v.persistImageJobStateLocked(job)
+		return fmt.Errorf("vídeo salvo, mas não foi possível registrar na galeria: %w", err)
+	}
+	return nil
+}
+
+func (v *imageService) writeVideoRecordLocked(stored storedVideo) error {
+	if err := writeImageJSON(v.videoRecordPath(stored.ID), stored); err != nil {
 		return err
 	}
 	if v.videoArchive != nil {
-		v.videoArchive[r.ID] = stored.videoRecord
+		v.videoArchive[stored.ID] = stored.videoRecord
 	}
 	v.videoRevision++
-	job.VideoFile = &r
-
 	return nil
 }
 
@@ -464,7 +478,7 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 			if requestID != "" && job.RequestID != requestID {
 				continue
 			}
-			if queueOnly && job.VideoFile != nil && (job.Status == "completed" || job.HistoryCleared) {
+			if queueOnly && job.VideoFile != nil && !job.VideoRecordPending && (job.Status == "completed" || job.HistoryCleared) {
 				continue
 			}
 			snapshot := cloneImageJobViewLocked(job, view)
@@ -507,6 +521,9 @@ func (v *imageService) clearVideoHistory(id string) (int, gin.H) {
 	for i, job := range v.jobs {
 		if !isVideoJob(job) || job.ID != id {
 			continue
+		}
+		if job.VideoRecordPending {
+			return 409, gin.H{"error": "Aguarde a recuperação do registro do vídeo antes de limpar esta tentativa."}
 		}
 		if job.executing || !imageTerminal(job.Status) || job.Status == "completed" {
 			return 409, gin.H{"error": "Somente tentativas encerradas com erro ou canceladas podem ser limpas."}
@@ -708,34 +725,18 @@ func (s *Server) videoCancelHandler(c *gin.Context) {
 
 func (s *Server) videoFileHandler(c *gin.Context) {
 	id := c.Param("id")
-	if !imageSafeID(id) {
-		c.Status(404)
-		return
-	}
 	v := s.imageService()
-	data, err := os.ReadFile(filepath.Join(v.root, "video-records", id+".json"))
-	var record videoRecord
-	if err != nil || json.Unmarshal(data, &record) != nil || record.ID != id || filepath.Base(record.Path) != "video.webm" || filepath.Base(filepath.Dir(record.Path)) != id {
-		c.Status(404)
-		return
-	}
-	dir, err := os.OpenRoot(filepath.Dir(filepath.Dir(record.Path)))
+	record, err := v.readVideoFile(id, v.videoRecordPath(id))
 	if err != nil {
 		c.Status(404)
 		return
 	}
-	defer dir.Close()
-	file, err := dir.Open(filepath.Join(id, "video.webm"))
+	file, info, err := openVideoOutput(record.videoRecord)
 	if err != nil {
 		c.Status(404)
 		return
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		c.Status(404)
-		return
-	}
 	c.Header("Content-Type", "video/webm")
 	c.Header("X-Content-Type-Options", "nosniff")
 	http.ServeContent(c.Writer, c.Request, fmt.Sprintf("%s_%d.webm", id, record.Seed), info.ModTime(), file)
