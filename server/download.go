@@ -651,6 +651,17 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 			if ctx.Err() != nil {
 				cancel()
 			}
+			// A shared worker can outlive the first caller. Both the registry
+			// token and the URL scheme are mutable during discovery.
+			var sharedOpts registryOptions
+			if opts.regOpts != nil {
+				sharedOpts = *opts.regOpts
+			}
+			requestURL := opts.n.BaseURL().JoinPath("v2", opts.n.DisplayNamespaceModel(), "blobs", opts.digest)
+			if opts.pinnedSource != nil {
+				source := *opts.pinnedSource
+				requestURL = &source
+			}
 			go func() {
 				defer close(download.done)
 				defer blobDownloadManager.CompareAndDelete(key, download)
@@ -665,15 +676,11 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 				if download.err = markBlobVerificationPending(opts.digest); download.err != nil {
 					return
 				}
-				requestURL := opts.n.BaseURL().JoinPath("v2", opts.n.DisplayNamespaceModel(), "blobs", opts.digest)
-				if opts.pinnedSource != nil {
-					requestURL = opts.pinnedSource
-				}
-				if download.err = download.Prepare(shared, requestURL, opts.regOpts); download.err != nil {
+				if download.err = download.Prepare(shared, requestURL, &sharedOpts); download.err != nil {
 					return
 				}
 				close(download.ready)
-				download.err = download.run(shared, requestURL, opts.regOpts)
+				download.err = download.run(shared, requestURL, &sharedOpts)
 			}()
 		}
 		defer download.release()

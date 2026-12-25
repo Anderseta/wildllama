@@ -1133,6 +1133,10 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	if !bindInferenceJSON(c, &req) {
 		return
 	}
+	if req.Dimensions < 0 {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "dimensions cannot be negative"})
+		return
+	}
 	limits := s.requestAdmission().limits
 	items, err := validateEmbeddingInput(req.Input, limits)
 	if err != nil {
@@ -1390,10 +1394,20 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	}
 	embeddings, totalTokens, usedBatch, err := prepareEmbeddingBatch(ctx, r, input, rememberTokens, func() { clear(tokenCache) }, cachedTokenize, prepareBatchText, embedPrepared, finish)
 	if err == nil && !usedBatch {
+		// Compare native dimensions before trimming. Two malformed results
+		// of different lengths can otherwise produce matching prefixes.
+		var widthOnce sync.Once
+		var nativeWidth int
 		embeddings, totalTokens, err = embedIndividualInputs(ctx, input, func(ctx context.Context, item embeddingInput) ([]float32, int, error) {
 			vector, count, err := embedWithRetry(ctx, item, false)
 			if err != nil {
 				return nil, 0, err
+			}
+			if req.Dimensions > 0 && len(input) > 1 {
+				widthOnce.Do(func() { nativeWidth = len(vector) })
+				if len(vector) != nativeWidth {
+					return nil, 0, errors.New("inconsistent embedding dimensions in response")
+				}
 			}
 			vector, err = finish(vector)
 			return vector, count, err
@@ -1439,6 +1453,9 @@ func writeModelResponse[T any](c *gin.Context, resp T) {
 
 func finalizeEmbedding(vector []float32, dimensions int, trained []int) ([]float32, error) {
 	width := len(vector)
+	if width == 0 {
+		return nil, api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: "runner returned an empty embedding"}
+	}
 	prefix := width
 	if dimensions > 0 && dimensions < width {
 		prefix = dimensions
@@ -1555,9 +1572,17 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 		return
 	}
 
-	var e []float64
-	for _, v := range embedding {
-		e = append(e, float64(v))
+	if len(embedding) == 0 {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "runner returned an empty embedding"})
+		return
+	}
+	e := make([]float64, len(embedding))
+	for i, v := range embedding {
+		e[i] = float64(v)
+		if math.IsNaN(e[i]) || math.IsInf(e[i], 0) {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "embedding contains NaN or Inf values"})
+			return
+		}
 	}
 
 	resp := api.EmbeddingResponse{

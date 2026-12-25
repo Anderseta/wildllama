@@ -667,6 +667,9 @@ func (s *Scheduler) unloadExpiredRunner(runner *runnerRef) {
 		for _, r := range s.loaded {
 			runnersSnapshot = append(runnersSnapshot, r)
 		}
+		// Publishing the new registry removes this runner before the driver
+		// returns its memory. Media admission must wait for that interval too.
+		s.imageLoads.Add(1)
 		finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
 		runner.unload()
 		delete(s.loaded, runner.modelKey)
@@ -674,6 +677,7 @@ func (s *Scheduler) unloadExpiredRunner(runner *runnerRef) {
 		s.loadedMu.Unlock()
 		slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 		<-finished
+		s.imageLoads.Add(-1)
 		runner.refMu.Unlock()
 		slog.Debug("sending an unloaded event", "runner", runner)
 		// The single pending loop rechecks the runner it needs. A wakeup
@@ -826,17 +830,32 @@ func (runner *runnerRef) waitForIdle(ctx, requestCtx context.Context) bool {
 // Waiting requests must not change a busy model's keep-alive policy: the
 // request may be cancelled before it needs any of that model's memory.
 func (s *Scheduler) expireIdleRunner(ctx, requestCtx context.Context, runner *runnerRef) (enqueued, ok bool) {
+	expiration, ok := s.claimIdleExpiration(ctx, requestCtx, runner)
+	return expiration != noExpiration, ok
+}
+
+type idleExpiration uint8
+
+const (
+	noExpiration idleExpiration = iota
+	existingExpiration
+	claimedExpiration
+)
+
+// An existing expiration must be awaited, but only the caller that actually
+// scheduled the eviction can claim ownership of a subsequent restoration.
+func (s *Scheduler) claimIdleExpiration(ctx, requestCtx context.Context, runner *runnerRef) (idleExpiration, bool) {
 	for runner.waitForIdle(ctx, requestCtx) {
 		if !runner.refMu.lockContext(ctx, requestCtx) {
-			return false, false
+			return noExpiration, false
 		}
 		if ctx.Err() != nil || requestCtx.Err() != nil {
 			runner.refMu.Unlock()
-			return false, false
+			return noExpiration, false
 		}
 		if runner.unloaded {
 			runner.refMu.Unlock()
-			return false, true
+			return noExpiration, true
 		}
 		if runner.refCount > 0 {
 			runner.refMu.Unlock()
@@ -844,7 +863,7 @@ func (s *Scheduler) expireIdleRunner(ctx, requestCtx context.Context, runner *ru
 		}
 		if runner.evicting {
 			runner.refMu.Unlock()
-			return true, true
+			return existingExpiration, true
 		}
 		select {
 		case s.expiredCh <- runner:
@@ -856,19 +875,19 @@ func (s *Scheduler) expireIdleRunner(ctx, requestCtx context.Context, runner *ru
 			runner.sessionDuration = 0
 			runner.publishStatusLocked()
 			runner.refMu.Unlock()
-			return true, true
+			return claimedExpiration, true
 		default:
 			runner.refMu.Unlock()
 		}
 		select {
 		case <-ctx.Done():
-			return false, false
+			return noExpiration, false
 		case <-requestCtx.Done():
-			return false, false
+			return noExpiration, false
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	return false, false
+	return noExpiration, false
 }
 
 // load creates a new model based on req and loads it. If requireFull is true then the model must be loaded fully onto GPUs

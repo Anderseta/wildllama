@@ -1790,6 +1790,11 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 		}
 
 		switch {
+		case (method == http.MethodPut || method == http.MethodPost) && resp.StatusCode >= 300 && resp.StatusCode < 400:
+			// An unfollowed redirect does not acknowledge a published blob
+			// or manifest, even if the response has an empty body.
+			resp.Body.Close()
+			return nil, fmt.Errorf("%w: %s", errUploadRedirect, resp.Status)
 		case resp.StatusCode == http.StatusUnauthorized:
 			resp.Body.Close()
 
@@ -1840,6 +1845,7 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 var testMakeRequestDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 
 var errBlockedRedirect = errors.New("blocked redirect to a different host")
+var errUploadRedirect = errors.New("registry redirect did not preserve the upload method")
 
 // isAllowedHost reports whether host may receive cross-host redirects.
 var allowedRedirectHosts = []string{"ollama.com", "ollama.ai", "hf.co", "huggingface.co"}
@@ -1910,6 +1916,17 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 		}
 	}
 
+	if method == http.MethodPost || method == http.MethodPut {
+		// Go changes PUT/POST into GET for 301/302/303. A successful
+		// landing page is not proof that the registry stored anything.
+		checkOrigin := checkRedirect
+		checkRedirect = func(req *http.Request, via []*http.Request) error {
+			if req.Method != method {
+				return errUploadRedirect
+			}
+			return checkOrigin(req, via)
+		}
+	}
 	c := &http.Client{
 		CheckRedirect: checkRedirect,
 	}

@@ -94,12 +94,14 @@ func (b *schedulerImageText) Suspend(ctx context.Context) ([]imageTextState, err
 			native.SaveImageHandoff(ctx)
 		}
 		runner.refMu.Unlock()
-		enqueued, ok := scheduler.expireIdleRunner(ctx, ctx, runner)
+		expiration, ok := scheduler.claimIdleExpiration(ctx, ctx, runner)
 		if !ok {
 			return saved, ctx.Err()
 		}
-		if enqueued {
+		if expiration == claimedExpiration {
 			saved = append(saved, state)
+		}
+		if expiration != noExpiration {
 			retiring = append(retiring, runner)
 		}
 	}
@@ -117,7 +119,7 @@ func (b *schedulerImageText) Suspend(ctx context.Context) ([]imageTextState, err
 				}
 			}
 		}
-		if !remaining {
+		if !remaining && scheduler.imageLoads.Load() == 0 {
 			return saved, nil
 		}
 		select {
@@ -142,7 +144,7 @@ func waitForImageTextLoaders(ctx context.Context, scheduler *Scheduler) error {
 				}
 			}
 		}
-		if scheduler.imageLoads.Load() == 0 && !loading {
+		if scheduler.imageLoads.Load() == 0 && !loading && scheduler.loadedSnapshot.Load() == registry {
 			return ctx.Err()
 		}
 		select {

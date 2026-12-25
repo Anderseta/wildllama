@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/ml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,6 +16,51 @@ type cancellingImageHandoff struct {
 }
 
 func (r *cancellingImageHandoff) SaveImageHandoff(context.Context) { r.cancel() }
+
+func TestImageHandoffDoesNotReviveRetiringRunner(t *testing.T) {
+	s, runner, _ := acquireTestRunner(t)
+	runner.modelKey = schedulerModelKey(runner.model.Load())
+	// An aborted startup has already requested its own cleanup. It can
+	// still have a nonzero keepalive while the expiration event is queued.
+	runner.evicting = true
+	runner.sessionDuration = time.Hour
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	states, err := (&schedulerImageText{server: &Server{sched: s}}).Suspend(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "must still wait for the original unload")
+	require.Empty(t, states, "never restart a runner which the image operation did not evict")
+}
+
+func TestImageHandoffWaitsForDriverAccounting(t *testing.T) {
+	s, runner, _ := acquireTestRunner(t)
+	runner.modelKey = schedulerModelKey(runner.model.Load())
+	dev := ml.DeviceID{Library: "CUDA", ID: "mock"}
+	runner.gpus = []ml.DeviceID{dev}
+	runner.discreteGPUs = true
+	runner.vramSize = 100
+	s.waitForRecovery = time.Second
+	// An unchanged free-memory reading keeps recovery pending until cancellation.
+	s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+		return []ml.DeviceInfo{{DeviceID: dev, FreeMemory: 200}}
+	}
+	lifetime, stop := context.WithCancel(t.Context())
+	s.lifetime = lifetime
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.unloadExpiredRunner(runner)
+	}()
+	defer func() { stop(); <-done }()
+	require.Eventually(t, func() bool {
+		return len(s.loadedSnapshot.Load().runners) == 0
+	}, time.Second, time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, waitForImageTextLoaders(ctx, s), context.DeadlineExceeded)
+	stop()
+	<-done
+	require.NoError(t, waitForImageTextLoaders(t.Context(), s))
+}
 
 func TestSuspendPreservesRecoveredProfile(t *testing.T) {
 	for _, tc := range []string{"host cache", "smaller microbatch", "reused PID", "zero keepalive"} {

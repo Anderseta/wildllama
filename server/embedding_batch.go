@@ -29,6 +29,9 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, single 
 		if err != nil {
 			return nil, 0, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		return [][]float32{vector}, count, nil
 	}
 	group, workCtx := errgroup.WithContext(ctx)
@@ -247,6 +250,9 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		}
 		total += count
 		offset = end
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, true, err
 	}
 	return result, total, true, nil
 }

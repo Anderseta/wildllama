@@ -40,7 +40,8 @@ type blobUpload struct {
 
 	context.CancelFunc
 
-	file *os.File
+	file       *os.File
+	sourceInfo os.FileInfo
 
 	context     context.Context
 	done        chan struct{}
@@ -62,6 +63,27 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 	if err != nil {
 		return err
 	}
+	source, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	// Use a handle so SameFile can identify the original file on Windows
+	// even if the pathname is replaced while the registry starts a session.
+	fi, err := source.Stat()
+	source.Close()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() || b.Size > 0 && b.Size != fi.Size() {
+		return fmt.Errorf("invalid local blob %s: expected a regular file of size %d, got %d", b.Digest, b.Size, fi.Size())
+	}
+	// A completed pull can have published this file before a cancellation
+	// interrupted its digest check. Verify only those outstanding files.
+	if err := verifyPendingBlob(ctx, b.Digest); err != nil {
+		return err
+	}
+	b.Total = fi.Size()
+	b.sourceInfo = fi
 
 	if b.From != "" {
 		values := requestURL.Query()
@@ -80,13 +102,6 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 	if location == "" {
 		location = resp.Header.Get("Location")
 	}
-
-	fi, err := os.Stat(p)
-	if err != nil {
-		return err
-	}
-
-	b.Total = fi.Size()
 
 	// http.StatusCreated indicates a blob has been mounted
 	// ref: https://distribution.github.io/distribution/spec/api/#cross-repository-blob-mount
@@ -129,6 +144,17 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 	return nil
 }
 
+func (b *blobUpload) checkSource() error {
+	info, err := b.file.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(b.sourceInfo, info) || info.Size() != b.Total || !info.ModTime().Equal(b.sourceInfo.ModTime()) {
+		return fmt.Errorf("model blob %s changed during upload", b.Digest)
+	}
+	return nil
+}
+
 // run uploads prepared parts. The shared transfer publishes its result through done.
 func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 	if b.mounted {
@@ -145,6 +171,9 @@ func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 		return err
 	}
 	defer b.file.Close()
+	if err := b.checkSource(); err != nil {
+		return err
+	}
 
 	g, inner := errgroup.WithContext(ctx)
 	g.SetLimit(numUploadParts)
@@ -186,6 +215,9 @@ func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 	if err := g.Wait(); err != nil {
 		return err
 	}
+	if err := b.checkSource(); err != nil {
+		return err
+	}
 
 	var requestURL *url.URL
 	select {
@@ -212,7 +244,7 @@ func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 	for try := range maxRetries {
 		var resp *http.Response
 		resp, err = makeRequestWithRetry(ctx, http.MethodPut, requestURL, headers, nil, opts)
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || try+1 == maxRetries && err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errUploadRedirect) || try+1 == maxRetries && err != nil {
 			break
 		} else if err != nil {
 			sleep := time.Second * time.Duration(math.Pow(2, float64(try)))
@@ -464,6 +496,9 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 	if layer.Size < 0 {
 		return errors.New("invalid negative blob size")
 	}
+	if fn == nil {
+		fn = func(api.ProgressResponse) {}
+	}
 	requestURL := n.BaseURL()
 	requestURL = requestURL.JoinPath("v2", n.DisplayNamespaceModel(), "blobs", layer.Digest)
 
@@ -523,6 +558,12 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 			}()
 		}
 		defer upload.release()
-		return upload.Wait(ctx, fn)
+		if err := upload.Wait(ctx, fn); err != nil {
+			return err
+		}
+		if layer.Size > 0 && layer.Size != upload.Total {
+			return fmt.Errorf("manifest size %d conflicts with upload size %d for %s", layer.Size, upload.Total, layer.Digest)
+		}
+		return nil
 	}
 }

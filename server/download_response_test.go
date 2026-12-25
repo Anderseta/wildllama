@@ -19,6 +19,25 @@ import (
 	"github.com/ollama/ollama/transfer"
 )
 
+func TestDownloadPreservesPinnedSource(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "data")
+	}))
+	defer registry.Close()
+	opts := sharedDownloadOptions(registry.URL)
+	opts.size = 4
+	opts.pinnedSource, _ = url.Parse(registry.URL)
+	opts.pinnedSource.Scheme = "https"
+	if _, err := downloadBlob(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if opts.pinnedSource.Scheme != "https" {
+		t.Fatal("download worker modified its caller's pinned URL")
+	}
+}
+
 func TestDownloadRegistryServesBlobDirectly(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")

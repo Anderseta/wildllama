@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"runtime"
 	"strings"
@@ -19,6 +20,59 @@ import (
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
 )
+
+type invalidEmbeddingFixture struct{ mockLlm }
+
+func (*invalidEmbeddingFixture) Tokenize(context.Context, string) ([]int, error) {
+	return []int{1}, nil
+}
+
+func (*invalidEmbeddingFixture) Embedding(_ context.Context, text string, _ [][]byte) ([]float32, int, error) {
+	switch text {
+	case "empty":
+		return nil, 1, nil
+	case "wide":
+		return []float32{3, 4, 5}, 1, nil
+	case "nan":
+		return []float32{1, float32(math.NaN())}, 1, nil
+	}
+	return []float32{3, 4}, 1, nil
+}
+
+func TestEmbeddingRejectsInvalidRunnerOutput(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const name = "embedding-malformed"
+	writeShowManifestVariant(t, name, manifest.RunnerGGML, manifest.FormatGGUF,
+		model.ConfigV2{ModelFormat: manifest.FormatGGUF, Capabilities: []string{string(model.CapabilityEmbedding)}, EmbedLen: 2},
+		map[string]any{"general.architecture": "llama", "llama.context_length": uint32(2048)})
+	s := &Server{sched: InitScheduler(t.Context())}
+	s.sched.getGpuFn, s.sched.getSystemInfoFn = getGpuFn, getSystemInfoFn
+	s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+		req.successCh <- &runnerRef{llama: &invalidEmbeddingFixture{}}
+		return false
+	}
+	go s.sched.Run(t.Context())
+	for _, req := range []api.EmbedRequest{
+		{Model: name, Input: []string{"ok", "wide"}, Dimensions: 1},
+		{Model: name, Input: "empty"},
+		{Model: name, Input: "ok", Dimensions: -1},
+	} {
+		res := createRequest(t, s.EmbedHandler, req)
+		if res.Code < 400 || !strings.Contains(res.Body.String(), "error") {
+			t.Errorf("accepted %#v: %d %s", req, res.Code, res.Body.String())
+		}
+	}
+	for _, prompt := range []string{"empty", "nan"} {
+		res := createRequest(t, s.EmbeddingsHandler, api.EmbeddingRequest{Model: name, Prompt: prompt})
+		if res.Code < 400 || !strings.Contains(res.Body.String(), "error") {
+			t.Errorf("legacy accepted %s: %d %s", prompt, res.Code, res.Body.String())
+		}
+	}
+	valid := createRequest(t, s.EmbeddingsHandler, api.EmbeddingRequest{Model: name, Prompt: "ok"})
+	if valid.Code != http.StatusOK || !strings.Contains(valid.Body.String(), "[3,4]") {
+		t.Fatalf("legacy vector changed: %d %s", valid.Code, valid.Body.String())
+	}
+}
 
 type preparedEmbeddingFixture struct {
 	mockLlm

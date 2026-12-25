@@ -339,6 +339,9 @@ func TestBlobUploadMountedBlobPublishesFinalProgress(t *testing.T) {
 	if latest.Digest != layer.Digest || latest.Total != layer.Size || latest.Completed != layer.Size {
 		t.Fatalf("mounted blob lost completion progress: %+v", latest)
 	}
+	if err := uploadBlob(ctx, n, layer, &registryOptions{Insecure: true}, nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestBlobUploadCancellationInterruptsRetryBackoff(t *testing.T) {
@@ -368,6 +371,104 @@ func TestBlobUploadCancellationInterruptsRetryBackoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitUploadGone(t, uploadKey(n, layer.Digest))
+}
+
+func TestUploadRejectsUnverifiedOrTruncatedBlob(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func([]byte) []byte
+	}{
+		{"truncated", func(data []byte) []byte { return data[:len(data)-1] }},
+		{"pending", func(data []byte) []byte { data[0] ^= 1; return data }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var started atomic.Bool
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				started.Store(true)
+				w.WriteHeader(http.StatusCreated)
+			}))
+			defer registry.Close()
+			n, layer, body := uploadFixture(t, registry.URL)
+			path, err := manifest.BlobsPath(layer.Digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, tc.change([]byte(body)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "pending" {
+				if err := markBlobVerificationPending(layer.Digest); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := uploadBlob(t.Context(), n, layer, &registryOptions{Insecure: true}, func(api.ProgressResponse) {}); err == nil || started.Load() {
+				t.Fatalf("invalid blob started upload=%v, err=%v", started.Load(), err)
+			}
+		})
+	}
+}
+
+func TestUploadRejectsReplacedSourceBeforeSending(t *testing.T) {
+	var patches atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			patches.Add(1)
+		}
+		w.Header().Set("Location", "/upload/session")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer registry.Close()
+	_, layer, body := uploadFixture(t, registry.URL)
+	upload := &blobUpload{Layer: layer}
+	opts := &registryOptions{Insecure: true}
+	start, _ := url.Parse(registry.URL)
+	if err := upload.Prepare(t.Context(), start, opts); err != nil {
+		t.Fatal(err)
+	}
+	path, err := manifest.BlobsPath(layer.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.ToUpper(body)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.run(t.Context(), opts); err == nil || patches.Load() != 0 {
+		t.Fatalf("replacement accepted: requests=%d err=%v", patches.Load(), err)
+	}
+}
+
+func TestUploadRejectsCommitRedirectToGET(t *testing.T) {
+	var gets atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPost, http.MethodPatch:
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Location", "/session")
+			w.WriteHeader(http.StatusAccepted)
+		case http.MethodPut:
+			http.Redirect(w, r, "/page", http.StatusSeeOther)
+		case http.MethodGet:
+			gets.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer registry.Close()
+	n, layer, _ := uploadFixture(t, registry.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err := uploadBlob(ctx, n, layer, &registryOptions{Insecure: true}, func(api.ProgressResponse) {})
+	if err == nil || ctx.Err() != nil || gets.Load() != 0 {
+		t.Fatalf("commit followed GET or retried: gets=%d err=%v", gets.Load(), err)
+	}
 }
 
 func TestUploadRejectsInvalidLayerBeforeNetwork(t *testing.T) {

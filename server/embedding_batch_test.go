@@ -244,6 +244,37 @@ func TestFinalizeEmbeddingPrefixStorageAndBits(t *testing.T) {
 	}
 }
 
+func TestEmbeddingBatchRejectsLateCompletionAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := &embeddingRetentionFixture{cache: make(map[string][]int)}
+	input := []embeddingInput{{text: "one"}, {text: "two"}}
+	finished := 0
+	rows, count, used, err := prepareEmbeddingBatch(ctx, f, input, f.remember, f.clear, f.tokens, f.prepare, f.single,
+		func(v []float32) ([]float32, error) {
+			finished++
+			if finished == len(input) {
+				cancel()
+			}
+			return v, nil
+		})
+	if !used || !errors.Is(err, context.Canceled) || count != 0 || rows != nil {
+		t.Fatalf("unexpected batch after cancellation: rows=%d count=%d err=%v", len(rows), count, err)
+	}
+}
+
+func TestIndividualEmbeddingIgnoresLateCompletionAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rows, count, err := embedIndividualInputs(ctx, []embeddingInput{{text: "one"}}, func(context.Context, embeddingInput) ([]float32, int, error) {
+		cancel()
+		return []float32{1}, 1, nil
+	})
+	if !errors.Is(err, context.Canceled) || count != 0 || rows != nil {
+		t.Fatalf("unexpected result after cancellation: %v, %d, %v", rows, count, err)
+	}
+}
+
 func TestEmbeddingDimensionsMustMatchAcrossGroups(t *testing.T) {
 	f := &batchFixture{}
 	cache := map[string][]int{}
