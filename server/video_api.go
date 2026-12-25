@@ -703,21 +703,7 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	v.writeJob(c, 202, job)
 }
 func (s *Server) videoCancelHandler(c *gin.Context) {
-	v := s.imageService()
-	v.mu.Lock()
-	found := false
-	for _, job := range v.jobs {
-		if job.ID == c.Param("id") && isVideoJob(job) {
-			found = true
-			break
-		}
-	}
-	v.mu.Unlock()
-	if !found {
-		c.JSON(404, gin.H{"error": "video job not found"})
-		return
-	}
-	s.imageCancelHandler(c)
+	s.cancelMediaJob(c, true)
 }
 
 func (s *Server) videoFileHandler(c *gin.Context) {

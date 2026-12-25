@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -33,6 +34,104 @@ func idleFixture(t *testing.T, references uint) (*Scheduler, *runnerRef) {
 
 func TestSchedulerCancelledEvictionDoesNotBlockNextLoad(t *testing.T) {
 	testSchedulerCancelledEviction(t, false)
+}
+
+func TestSchedulerEvictsFirstAvailableRunner(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "2")
+	s, busy := idleFixture(t, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opts := api.DefaultOptions()
+	opts.NumGPU = 0
+	other := &runnerRef{modelKey: "other-B", modelPath: "other-B", refCount: 1,
+		sessionDuration: 2 * time.Hour, Options: &opts, llama: &mockLlm{modelPath: "other-B"}}
+	other.model.Store(&Model{ModelPath: other.modelPath})
+	s.loaded[other.modelKey] = other
+	s.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{} }
+	loaded := make(chan struct{}, 1)
+	s.loadFn = func(*LlmRequest, ml.SystemInfo, []ml.DeviceInfo, bool) bool {
+		loaded <- struct{}{}
+		return false
+	}
+	pendingDone, completedDone := make(chan struct{}), make(chan struct{})
+	go func() { defer close(pendingDone); s.processPending(ctx) }()
+	go func() { defer close(completedDone); s.processCompleted(ctx) }()
+	defer func() { cancel(); <-pendingDone; <-completedDone; s.unloadAllRunners() }()
+	s.pendingReqCh <- &LlmRequest{ctx: ctx, model: &Model{ModelPath: "next-C"}, opts: opts, errCh: make(chan error, 1)}
+	idleWaitStarted(t, busy)
+	// The longer keep-alive finishes first. The short one is still streaming.
+	s.finishedReqCh <- &LlmRequest{assigned: other}
+	select {
+	case <-loaded:
+	case <-time.After(time.Second):
+		t.Fatal("pending model stuck behind a busy stream despite an idle alternative")
+	}
+	require.False(t, busy.llama.(*mockLlm).closeCalled.Load())
+	require.True(t, other.llama.(*mockLlm).closeCalled.Load())
+}
+
+func TestSchedulerReconsidersPlacementAfterConcurrentUnload(t *testing.T) {
+	s, busy := idleFixture(t, 1)
+	// Another runner expired between the loaded count and victim selection.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	picked := make(chan *runnerRef, 1)
+	go func() { picked <- s.availableRunnerToUnload(ctx, ctx, 2) }()
+	idleWaitStarted(t, busy)
+	s.unloadedCh <- struct{}{}
+	select {
+	case runner := <-picked:
+		require.Nil(t, runner)
+	case <-time.After(time.Second):
+		t.Fatal("the pending loop missed an already freed model slot")
+	}
+}
+
+func TestSchedulerRetryPolicyFailureReleasesLoader(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	s := InitScheduler(t.Context())
+	loader := &mockLlm{modelPath: "retry-A"}
+	s.activeLoading = loader
+	s.activeStatus = &loadedModel{loading: true}
+	s.publishLoadedSnapshotLocked()
+	opts := api.DefaultOptions()
+	exclusive := true
+	opts.GPUExclusive = &exclusive
+	opts.NumCtx = 4096
+	req := &LlmRequest{ctx: t.Context(), model: &Model{ModelPath: loader.modelPath}, opts: opts, errCh: make(chan error, 1)}
+	// The new device scan failed after a previous load requested eviction.
+	require.False(t, s.load(req, ml.SystemInfo{}, nil, false))
+	require.Len(t, req.errCh, 1)
+	require.True(t, loader.closeCalled.Load())
+	require.Nil(t, s.activeLoading)
+	require.Nil(t, s.activeStatus)
+	require.Empty(t, s.loadedModels())
+}
+
+func TestSchedulerOrphanedLoaderCannotCrashOrServeNextRequest(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OLLAMA_MODELS", dir)
+	for _, samePath := range []bool{false, true} {
+		s := InitScheduler(t.Context())
+		next := filepath.Join(dir, "missing.gguf")
+		previous := filepath.Join(dir, "orphan.gguf")
+		if samePath {
+			previous = next
+		}
+		loader := &mockLlm{modelPath: previous}
+		s.activeLoading = loader
+		s.activeStatus = &loadedModel{loading: true, model: &Model{ModelPath: previous}}
+		s.publishLoadedSnapshotLocked()
+		req := &LlmRequest{ctx: t.Context(), model: &Model{ModelPath: next}, opts: api.DefaultOptions(),
+			errCh: make(chan error, 1), successCh: make(chan *runnerRef, 1)}
+		require.False(t, s.load(req, ml.SystemInfo{}, nil, false))
+		require.True(t, loader.closeCalled.Load())
+		require.Nil(t, s.activeLoading)
+		require.Empty(t, s.loadedModels())
+		require.Empty(t, req.successCh)
+		require.Len(t, req.errCh, 1)
+		require.ErrorContains(t, <-req.errCh, "missing.gguf")
+	}
 }
 
 func TestSchedulerShutdownRejectsDequeuedRequest(t *testing.T) {

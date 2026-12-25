@@ -69,13 +69,20 @@ func (s *Server) videoPauseHandler(c *gin.Context) {
 				v.compactImageQueueLocked()
 				v.persistImageJobStateLocked(job)
 			}
-		} else if !job.pauseRequested && job.Status != "paused" {
+		} else if job.Status == "paused" && job.pauseRequested && job.PersistenceError != "" {
+			// A queued pause has no worker left to retry a failed history write.
+			v.persistImageJobStateLocked(job)
+		} else if job.Status != "paused" && (!job.pauseRequested || imageTerminal(job.Status)) {
 			v.mu.Unlock()
 			c.JSON(409, gin.H{"error": "Este vídeo não está em geração com retomada habilitada."})
 			return
 		}
 		result := cloneImageJobLocked(job)
 		v.mu.Unlock()
+		if result.Status == "paused" && result.PersistenceError != "" {
+			c.JSON(500, gin.H{"error": "O vídeo foi pausado, mas o estado não foi salvo: " + result.PersistenceError, "job": result})
+			return
+		}
 		c.JSON(202, gin.H{"job": result})
 		return
 	}

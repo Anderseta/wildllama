@@ -223,9 +223,20 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 		job.VoiceDigest = ""
 	}
 	job.PersistenceError = ""
+	// A queued pause, or one before the first completed window, has no
+	// checkpoint writer yet. Save its voice before publishing the pause so an
+	// unexpected restart can still reconstruct the original request.
+	if job.Status == "paused" && job.resumableStep() == 0 && job.VoiceDigest != "" {
+		if err := job.saveResumeVoice(); err != nil {
+			job.PersistenceError = "Não foi possível guardar a voz para retomada: " + err.Error()
+		}
+	}
 	path := filepath.Join(v.root, "job-state", job.ID+".json")
 	if err := v.persistJobsLocked(); err != nil {
-		job.PersistenceError = "Image task state could not be saved to history: " + err.Error()
+		if job.PersistenceError != "" {
+			job.PersistenceError += "; "
+		}
+		job.PersistenceError += "Image task state could not be saved to history: " + err.Error()
 		// A sharing violation on the main history must not turn a completed
 		// output into an interrupted job after restart. This small independent
 		// recovery record is also checked; an out-of-space failure stays visible.
@@ -252,7 +263,9 @@ func (v *imageService) recoverImageJobStates() {
 		if valid && job.RequeuedAt != nil {
 			valid = recovered.RequeuedAt != nil && recovered.RequeuedAt.Equal(*job.RequeuedAt)
 		}
-		if valid && imageTerminal(recovered.Status) && recovered.FinishedAt != nil && (job.Status == "interrupted" || job.FinishedAt == nil || !recovered.FinishedAt.Before(*job.FinishedAt)) {
+		// A successful retry keeps the original end time. If cleanup of its
+		// fallback file was interrupted, prefer the repaired main history.
+		if valid && imageTerminal(recovered.Status) && recovered.FinishedAt != nil && (job.Status == "interrupted" || job.FinishedAt == nil || recovered.FinishedAt.After(*job.FinishedAt)) {
 			*job = recovered
 		}
 		if job.Status != "interrupted" || job.Kind != "generate" || v.assetCatalogError != nil {

@@ -19,6 +19,61 @@ func (v *imageService) sourcePath(id string) string {
 	return filepath.Join(v.root, "video-inputs", id+".webm")
 }
 
+// Stamp the prepared copy, not the user's original. Older drafts have only
+// the embedded fields and remain readable. Nothing extra goes over the wire.
+type storedVideoSource struct {
+	imagegen.VideoSource
+	Bytes      int64 `json:"bytes,omitempty"`
+	ModifiedNS int64 `json:"modified_ns,omitempty"`
+}
+
+// This service accepts a single preparation at a time. Renew the deadline
+// while bytes arrive rather than imposing a total limit on large transfers.
+func receiveVideoUpload(ctx context.Context, controller *http.ResponseController, body io.Reader, f *os.File, size int64) error {
+	const timeout = 2 * time.Minute
+	var nextDeadline time.Time
+	dir := filepath.Dir(f.Name())
+	checkAt := size - 128<<20
+	buf := make([]byte, min(size, 128<<10))
+	for remaining := size; remaining > 0; {
+		now := time.Now()
+		if !now.Before(nextDeadline) {
+			_ = controller.SetReadDeadline(now.Add(timeout))
+			nextDeadline = now.Add(5 * time.Second)
+		}
+		if err := ctx.Err(); err != nil {
+			// Cancellation may have raced the renewal above. Don't leave
+			// Body.Close draining the connection with a fresh deadline.
+			_ = controller.SetReadDeadline(time.Now())
+			return err
+		}
+		n, err := body.Read(buf[:min(int64(len(buf)), remaining)])
+		if n > 0 {
+			if _, writeErr := f.Write(buf[:n]); writeErr != nil {
+				return writeErr
+			}
+			remaining -= int64(n)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && remaining == 0 {
+				break
+			}
+			return err
+		}
+		if n == 0 {
+			return io.ErrNoProgress
+		}
+		if remaining <= checkAt {
+			if err := imagegen.CheckDiskSpace(ctx, dir, remaining+(64<<20)); err != nil {
+				return err
+			}
+			checkAt = remaining - 128<<20
+		}
+	}
+	_ = controller.SetReadDeadline(time.Time{})
+	return ctx.Err()
+}
+
 func (s *Server) videoPrepareHandler(c *gin.Context) {
 	n := c.Request.ContentLength
 	if n < 1 || n > 16<<30 {
@@ -48,9 +103,10 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 	defer cancel()
 	body, controller := c.Request.Body, http.NewResponseController(c.Writer)
 	done := make(chan struct{})
-	stop := context.AfterFunc(parent, func() {
+	stopShutdown := context.AfterFunc(parent, cancel)
+	defer stopShutdown()
+	stop := context.AfterFunc(ctx, func() {
 		defer close(done)
-		cancel()
 		_ = controller.SetReadDeadline(time.Now())
 		_ = controller.SetWriteDeadline(time.Now())
 		_ = body.Close()
@@ -77,29 +133,61 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 		return
 	}
 	defer os.Remove(f.Name())
-	_, err = io.CopyN(f, body, n)
+	err = receiveVideoUpload(ctx, controller, body, f, n)
 	closed := f.Close()
+	if ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, imagegen.ErrInsufficientDiskSpace) {
+		c.JSON(http.StatusInsufficientStorage, gin.H{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		c.JSON(http.StatusRequestTimeout, gin.H{"error": "O envio do vídeo ficou sem progresso. Selecione o arquivo novamente."})
+		return
+	}
 	if err != nil || closed != nil {
 		c.JSON(400, gin.H{"error": "Falha ao receber o vídeo."})
 		return
 	}
 	c.Header("Content-Type", "application/x-ndjson")
 	enc := json.NewEncoder(c.Writer)
-	progress := func(p int) { _ = enc.Encode(gin.H{"progress": p}); c.Writer.Flush() }
+	progress := func(p int) {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := enc.Encode(gin.H{"progress": p}); err != nil {
+			cancel()
+			return
+		}
+		c.Writer.Flush()
+	}
 	progress(0)
+	if ctx.Err() != nil {
+		return
+	}
 	meta, err := imagegen.PrepareVideoSource(ctx, f.Name(), dest, progress)
 	meta.ID = id
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err == nil {
-		err = writeImageJSON(dest+".json", meta)
+		var info os.FileInfo
+		if info, err = os.Lstat(dest); err == nil {
+			if !info.Mode().IsRegular() || info.Size() == 0 {
+				err = errors.New("a preparação não produziu um arquivo de vídeo válido")
+			} else {
+				err = writeImageJSON(dest+".json", storedVideoSource{VideoSource: meta, Bytes: info.Size(), ModifiedNS: info.ModTime().UnixNano()})
+			}
+		}
 	}
 	if err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			os.Remove(dest)
 		}
-		_ = enc.Encode(gin.H{"error": err.Error()})
+		if ctx.Err() == nil {
+			_ = enc.Encode(gin.H{"error": err.Error()})
+		}
 		return
 	}
 	if ctx.Err() != nil || enc.Encode(gin.H{"source": meta}) != nil {
@@ -126,17 +214,27 @@ func (v *imageService) applyVideoSource(p *videoProfile, mode, id string, includ
 // Detaching a draft blocks new requests, but an existing paused job keeps the
 // original file. Validate that file and its metadata in both cases.
 func (v *imageService) preparedVideoSource(id string) (imagegen.VideoSource, error) {
-	var meta imagegen.VideoSource
+	var meta storedVideoSource
 	if !imageSafeID(id) {
-		return meta, errors.New("identificador de vídeo inválido")
+		return imagegen.VideoSource{}, errors.New("identificador de vídeo inválido")
 	}
 	file := v.sourcePath(id)
-	raw, err := os.ReadFile(file + ".json")
-	info, e := os.Lstat(file)
-	if err != nil || e != nil || !info.Mode().IsRegular() || info.Size() == 0 || json.Unmarshal(raw, &meta) != nil || meta.ID != id {
-		return meta, errors.New("vídeo preparado indisponível. Selecione o arquivo novamente")
+	unavailable := errors.New("vídeo preparado indisponível ou alterado. Selecione o arquivo novamente")
+	metadata, err := os.Open(file + ".json")
+	if err != nil {
+		return imagegen.VideoSource{}, unavailable
 	}
-	return meta, nil
+	defer metadata.Close()
+	if readImageLibraryRecord(metadata, 64<<10, &meta) != nil || meta.ID != id || meta.Frames < 5 || meta.Width <= 0 || meta.Height <= 0 {
+		return imagegen.VideoSource{}, unavailable
+	}
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 ||
+		(meta.Bytes != 0 && meta.Bytes != info.Size()) ||
+		(meta.ModifiedNS != 0 && meta.ModifiedNS != info.ModTime().UnixNano()) {
+		return imagegen.VideoSource{}, unavailable
+	}
+	return meta.VideoSource, nil
 }
 
 func (v *imageService) releaseVideoSourceLocked(id string) {
@@ -226,7 +324,7 @@ func (s *Server) videoSourceHandler(c *gin.Context) {
 		c.Status(204)
 		return
 	}
-	if _, err := os.Stat(f + ".json"); err != nil {
+	if _, err := v.preparedVideoSource(id); err != nil {
 		c.Status(404)
 		return
 	}

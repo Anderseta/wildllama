@@ -40,25 +40,38 @@ func (v *imageService) persistJobsLocked() error {
 		}
 		v.assetOwnersDirty = false
 	}
-	// Bound history metadata without deleting output files or their asset index.
-	jobs := v.jobs
-	if len(v.jobs) > 200 {
-		remove := len(v.jobs) - 200
-		kept := make([]*imageJob, 0, len(v.jobs))
-		for _, job := range v.jobs {
-			if remove > 0 && imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() {
-				remove--
-				continue
-			}
-			kept = append(kept, job)
-		}
-		jobs = kept
-	}
+	jobs := v.retainedJobsLocked()
 	if err := writeImageJSON(filepath.Join(v.root, "jobs.json"), jobs); err != nil {
 		return err
 	}
 	v.jobs = jobs
 	return nil
+}
+
+// Counting resumable videos against the history limit could immediately
+// discard a new result and its request ID before the next client poll.
+func (v *imageService) retainedJobsLocked() []*imageJob {
+	remove := len(v.jobs) - 200
+	if v.recoveringJobs || remove <= 0 {
+		return v.jobs
+	}
+	for _, job := range v.jobs {
+		if job.canResumeVideo() {
+			remove--
+			if remove == 0 {
+				return v.jobs
+			}
+		}
+	}
+	kept := make([]*imageJob, 0, len(v.jobs))
+	for _, job := range v.jobs {
+		if remove > 0 && imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() {
+			remove--
+			continue
+		}
+		kept = append(kept, job)
+	}
+	return kept
 }
 
 func (v *imageService) update(job *imageJob, phase, message string, current, total int64) {
@@ -152,7 +165,7 @@ func (v *imageService) enqueue(job *imageJob) (*imageJob, error) {
 		if !imageSafeID(job.RequestID) {
 			return nil, errors.New("invalid image request_id")
 		}
-		if expires := v.cancelledRequests[job.RequestID]; expires.After(time.Now()) {
+		if expires := v.cancelledRequests[job.RequestID]; !isVideoJob(job) && expires.After(time.Now()) {
 			return nil, errors.New("this image request was cancelled before submission completed")
 		}
 		for _, existing := range v.jobs {
@@ -385,7 +398,7 @@ func (v *imageService) workQueue(transfer bool) {
 				slog.Warn("save final video timings", "id", job.ID, "error", e)
 			}
 			if dropErr := job.dropVideoCheckpoint(); dropErr != nil {
-				job.PersistenceError = dropErr.Error()
+				job.CheckpointError = dropErr.Error()
 				slog.Warn("remove video checkpoint", "error", dropErr)
 			}
 		}
@@ -498,8 +511,14 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	}
 	input := imagegen.Request{Video: job.Video, Inpaint: request.Inpaint, Prompt: generation.Prompt, NegativePrompt: generation.NegativePrompt, Width: profile.Width, Height: profile.Height, Seed: seed}
 	if job.Video != nil && job.Video.History != nil {
-		if !imageSafeID(job.Video.History.ID) {
-			return errors.New("invalid video source")
+		// A queued job may start long after admission. Check the prepared clip
+		// again before changing the resident text model or allocating a runner.
+		meta, err := v.preparedVideoSource(job.Video.History.ID)
+		if err != nil {
+			return err
+		}
+		if meta.Width != profile.Width || meta.Height != profile.Height || meta.Frames != job.Video.History.Frames {
+			return errors.New("O vídeo preparado não corresponde à referência original.")
 		}
 		input.HistoryFile = v.sourcePath(job.Video.History.ID)
 		input.VideoHistoryCache = &v.videoHistoryCache
@@ -1276,7 +1295,7 @@ func (s *Server) imageJobHandler(c *gin.Context) {
 	}
 	v.mu.Lock()
 	for _, job := range v.jobs {
-		if job.ID == c.Param("id") {
+		if job.ID == c.Param("id") && !isVideoJob(job) {
 			if paged {
 				if start >= len(job.Results) {
 					v.mu.Unlock()
@@ -1301,11 +1320,20 @@ func (s *Server) imageJobHandler(c *gin.Context) {
 }
 
 func (s *Server) imageCancelHandler(c *gin.Context) {
+	s.cancelMediaJob(c, false)
+}
+
+func (s *Server) cancelMediaJob(c *gin.Context, video bool) {
 	v := s.imageService()
 	v.mu.Lock()
 	for _, job := range v.jobs {
 		if job.ID != c.Param("id") && (c.Param("request_id") == "" || job.RequestID != c.Param("request_id")) {
 			continue
+		}
+		if isVideoJob(job) != video {
+			v.mu.Unlock()
+			c.JSON(http.StatusNotFound, gin.H{"error": "job not found"})
+			return
 		}
 		if job.cancel != nil && !imageTerminal(job.Status) {
 			job.cancel()
@@ -1373,7 +1401,11 @@ func (s *Server) imageCancelHandler(c *gin.Context) {
 		return
 	}
 	v.mu.Unlock()
-	c.JSON(404, gin.H{"error": "image job not found"})
+	if video {
+		c.JSON(404, gin.H{"error": "video job not found"})
+	} else {
+		c.JSON(404, gin.H{"error": "image job not found"})
+	}
 }
 
 func (s *Server) imageAssetHandler(c *gin.Context) {

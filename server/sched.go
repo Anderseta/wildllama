@@ -75,6 +75,7 @@ type Scheduler struct {
 	finishedReqCh  chan *LlmRequest
 	expiredCh      chan *runnerRef
 	unloadedCh     chan any
+	idleChanged    chan struct{} // coalesced wakeup for the single placement loop
 	pendingOwned   atomic.Int64
 	pendingBacklog atomic.Int64
 
@@ -184,6 +185,7 @@ func InitScheduler(ctx context.Context) *Scheduler {
 		finishedReqCh:   make(chan *LlmRequest, maxQueue),
 		expiredCh:       make(chan *runnerRef, maxQueue),
 		unloadedCh:      make(chan any, 1),
+		idleChanged:     make(chan struct{}, 1),
 		loaded:          make(map[string]*runnerRef),
 		newServerFn:     llm.NewLlamaServer,
 		getGpuFn:        discover.GPUDevices,
@@ -473,7 +475,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				}
 			} else if maxRunners > 0 && loadedCount >= int(maxRunners) {
 				slog.Debug("max runners achieved, unloading one to make room", "runner_count", loadedCount)
-				runnerToExpire = s.findRunnerToUnload(ctx, pending.ctx)
+				runnerToExpire = s.availableRunnerToUnload(ctx, pending.ctx, loadedCount)
 			} else {
 				// Either no models are loaded or below envconfig.MaxRunners
 				// Get a refreshed GPU list
@@ -542,7 +544,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					continue
 				}
 
-				runnerToExpire = s.findRunnerToUnload(ctx, pending.ctx)
+				runnerToExpire = s.availableRunnerToUnload(ctx, pending.ctx, loadedCount)
 			}
 
 			if runnerToExpire == nil {
@@ -592,6 +594,10 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 			runner.refCount--
 			if runner.refCount <= 0 {
 				runner.notifyIdleLocked()
+				select {
+				case s.idleChanged <- struct{}{}:
+				default:
+				}
 				if runner.sessionDuration <= 0 {
 					slog.Debug("runner with zero duration has gone idle, expiring to unload", "runner", runner)
 					if runner.expireTimer != nil {
@@ -918,6 +924,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 	}
 	if policyErr != nil {
+		// A retry can lose its required device after the preceding eviction.
+		// Do not leave its loader installed for the next, unrelated request.
+		s.discardPendingLoading(req)
 		req.errCh <- policyErr
 		return false
 	}
@@ -948,6 +957,31 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 	s.loadedMu.Lock()
 	llama := s.activeLoading
+	if llama != nil {
+		wantPath := req.model.ModelPath
+		if wantPath == "" {
+			wantPath = req.model.ShortName
+		}
+		// Only the original request may resume construction after eviction.
+		// A different manifest can point to the same weights. loadMu serializes
+		// construction, so an incompatible loader here is already orphaned.
+		differentModel := s.activeStatus != nil && s.activeStatus.model != nil && s.activeStatus.model != req.model
+		if llama.ModelPath() != wantPath || differentModel {
+			s.activeLoading, s.activeActivity, s.activeStatus = nil, nil, nil
+			s.publishLoadedSnapshotLocked()
+			s.loadedMu.Unlock()
+			if err := llama.Close(); err != nil {
+				req.errCh <- fmt.Errorf("closing abandoned model load: %w", err)
+				return false
+			}
+			if s.stopped() || req.ctx.Err() != nil {
+				s.rejectPendingRequest(req, context.Canceled)
+				return false
+			}
+			llama = nil
+			s.loadedMu.Lock()
+		}
+	}
 	var f *gguf.Model
 	var draft llm.DraftPlan
 	loadGpus := gpus
@@ -1092,14 +1126,6 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		s.activeStatus = &loadedModel{model: req.model, runner: loadedRunnerName(req.model, llama),
 			contextLength: req.opts.NumCtx, sessionDuration: sessionDuration, loading: true, llama: llama}
 		s.publishLoadedSnapshotLocked()
-	} else {
-		wantPath := req.model.ModelPath
-		if wantPath == "" {
-			wantPath = req.model.ShortName
-		}
-		if s.activeLoading.ModelPath() != wantPath {
-			panic(fmt.Errorf("attempting to load different model after eviction (original %v new %v)", s.activeLoading.ModelPath(), wantPath))
-		}
 	}
 
 	s.loadedMu.Unlock()
@@ -2334,6 +2360,47 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 	slog.Warn("runtime OOM detected; expiring loaded models to clear memory before next request", "model", schedulerModelKey(model), "error", err)
 	for _, runner := range runners {
 		s.requestExpiration(runner)
+	}
+}
+
+// Placement may evict any idle model. When all are active, a long stream
+// on the preferred victim must not hold up a shorter job on another runner.
+// Reloads of one specific model and OOM drains still wait for those exact slots.
+func (s *Scheduler) availableRunnerToUnload(ctx, requestCtx context.Context, loadedCount int) *runnerRef {
+	for {
+		candidate := s.findRunnerToUnload(ctx, requestCtx)
+		if candidate == nil || loadedCount < 2 || s.idleChanged == nil {
+			return candidate
+		}
+		if !candidate.refMu.lockContext(ctx, requestCtx) {
+			return nil
+		}
+		if candidate.refCount == 0 || candidate.unloaded {
+			candidate.refMu.Unlock()
+			return candidate
+		}
+		if candidate.idleCh == nil {
+			candidate.idleCh = make(chan struct{})
+		}
+		idle := candidate.idleCh
+		candidate.refMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-requestCtx.Done():
+			return nil
+		case <-idle:
+		case <-s.idleChanged:
+		case <-s.unloadedCh:
+		}
+		// Another runner may have unloaded immediately on its last release.
+		// Recompute placement before committing any additional eviction.
+		s.loadedMu.Lock()
+		changed := len(s.loaded) != loadedCount
+		s.loadedMu.Unlock()
+		if changed {
+			return nil
+		}
 	}
 }
 

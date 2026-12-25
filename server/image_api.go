@@ -225,6 +225,7 @@ type imageService struct {
 	libraryError      error // Cleared once a pending library operation can finish.
 	configLoadFailed  bool  // Defaults are not a trustworthy snapshot of saved model references.
 	jobHistoryError   error // Set at startup if the shared image/video history could not be loaded.
+	recoveringJobs    bool  // Journal writes must not prune jobs before checkpoint discovery and metadata migration.
 	jobs              []*imageJob
 	assets            map[string]imageAssetRecord
 	gate              *imageGPUGate
@@ -338,6 +339,7 @@ func (s *Server) imageService() *imageService {
 			service.configError = "Cannot load image asset catalog: " + err.Error()
 		}
 		service.recoverImageJobStates()
+		service.recoveringJobs = true
 		service.videoDeleteOpen = true
 		releasedFrames, err := service.recoverVideoDeletionJournalLocked()
 		if err != nil {
@@ -358,6 +360,7 @@ func (s *Server) imageService() *imageService {
 		if err := service.backfillImageMetadata(); err != nil {
 			service.configError = "Cannot preserve image generation metadata: " + err.Error()
 		}
+		service.recoveringJobs = false
 		s.images = service
 	})
 	return s.images
