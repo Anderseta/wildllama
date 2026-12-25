@@ -39,6 +39,44 @@ func BenchmarkMoEPlacementSnapshot(b *testing.B) {
 	}
 }
 
+func TestMemoryAccountingReplacesContextWorkspaces(t *testing.T) {
+	const mib = 1 << 20
+	for _, tc := range []struct {
+		name, replacement string
+	}{
+		{"explicit", "llama_context: constructing llama_context\n"},
+		{"legacy recurrent", "load_tensors: CUDA0 model buffer size = 256.00 MiB\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, w := kvRuntimeFixture()
+			_, _ = io.WriteString(w, "load_tensors: CUDA0 model buffer size = 256.00 MiB\n"+
+				"llama_memory_recurrent: CPU RS buffer size = 128.00 MiB\n"+
+				"sched_reserve: CPU compute buffer size = 64.00 MiB\n"+
+				"llama_context: CUDA0 output buffer size = 12.00 MiB\n"+
+				"wildllama_mmproj state=loading\n"+
+				"reserve_compute_meta: CPU compute buffer size = 24.00 MiB\n"+
+				"wildllama_mmproj state=loaded\n")
+			if total, gpu := runner.MemorySize(); total != (256+128+64+12+24)*mib || gpu != (256+12)*mib {
+				t.Fatalf("probe: %d/%d MiB", total/mib, gpu/mib)
+			}
+			_, _ = io.WriteString(w, tc.replacement+
+				"load_tensors: offloaded 5/5 layers to GPU\n"+
+				"llama_memory_recurrent: CUDA0 RS buffer size = 128.00 MiB\n"+
+				"sched_reserve: CUDA0 compute buffer size = 80.00 MiB\n"+
+				"llama_context: CPU output buffer size = 16.00 MiB\n")
+			got := runner.RuntimeMemory()
+			if got.Placement != "gpu" || got.Host.RecurrentBytes != 0 || got.Host.ComputeBytes != 24*mib ||
+				got.GPU.OutputBytes != 0 || got.Host.OutputBytes != 16*mib || got.GPU.ComputeBytes != 80*mib {
+				t.Fatalf("replacement: %+v", got)
+			}
+			// Fully offloaded targets do not bill host I/O as weight RAM.
+			if total, gpu := runner.MemorySize(); gpu != (256+128+80)*mib || total != gpu+24*mib {
+				t.Fatalf("replacement: %d/%d MiB", total/mib, gpu/mib)
+			}
+		})
+	}
+}
+
 func TestMemoryAccountingDelayedGrowthAndReset(t *testing.T) {
 	runner, w := kvRuntimeFixture()
 	_, _ = io.WriteString(w, "llama_kv_cache: CUDA0 KV buffer size = 32.00 MiB\n")

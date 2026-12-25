@@ -119,6 +119,35 @@ func TestTruncatedStreamKeepsRunnerUsable(t *testing.T) {
 	}
 }
 
+func TestNativeStreamSSESpacing(t *testing.T) {
+	for _, tc := range []struct{ kind, partial, terminal string }{
+		{"completion", `{"content":"  test"}`, `{"stop":true}`},
+		{"chat", `{"choices":[{"delta":{"content":"  test"}}]}`, `{"choices":[{"finish_reason":"stop"}]}`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			stream := ":keepalive\r\n\r\ndata:\r\n\r\ndata:" + tc.partial + "\r\n\r\ndata: " + tc.terminal + "\r\n\r\n"
+			runner, _, _ := terminalTestRunner(t, stream, nil)
+			var content string
+			var done bool
+			var err error
+			if tc.kind == "completion" {
+				err = runner.Completion(t.Context(), CompletionRequest{Prompt: "hi"}, func(r CompletionResponse) {
+					content += r.Content
+					done = r.Done
+				})
+			} else {
+				err = runner.Chat(t.Context(), ChatRequest{}, func(r ChatResponse) {
+					content += r.Message.Content
+					done = r.Done
+				})
+			}
+			if err != nil || !done || content != "  test" {
+				t.Fatalf("content %q, done %t, err %v", content, done, err)
+			}
+		})
+	}
+}
+
 func TestNativeStreamEventsAreIndependent(t *testing.T) {
 	t.Run("chat", func(t *testing.T) {
 		stream := strings.Join([]string{

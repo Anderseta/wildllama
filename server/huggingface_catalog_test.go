@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -277,10 +278,54 @@ func TestHuggingFaceMetadataPinsCommitAndRejectsOversizedResponses(t *testing.T)
 		t.Fatalf("different revision was accepted: %v", err)
 	}
 	http.DefaultTransport = huggingFaceRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"siblings":[]}`))}, nil
+	})
+	if _, err := readHuggingFaceRepository(t.Context(), name, &registryOptions{HuggingFace: huggingFaceSelection{Revision: sha}}); err == nil {
+		t.Fatal("pinned request accepted an unconfirmed revision")
+	}
+	http.DefaultTransport = huggingFaceRoundTrip(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(strings.Repeat(" ", (8<<20)+1)))}, nil
 	})
 	if _, err := readHuggingFaceRepository(t.Context(), name, &registryOptions{}); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("unbounded response accepted: %v", err)
+	}
+}
+
+func TestHuggingFaceCatalogRejectsBrokenPartsBeforeDownload(t *testing.T) {
+	a := huggingFaceTestFile("model-Q4_K_M-00001-of-00002.gguf")
+	a.Size, a.LFS.Size = math.MaxInt64, math.MaxInt64
+	dup := huggingFaceTestFile("model-Q4_K_M.gguf")
+	for name, files := range map[string][]huggingFaceFile{
+		"zero index":       {huggingFaceTestFile("model-Q4_K_M-00000-of-00002.gguf")},
+		"zero count":       {huggingFaceTestFile("model-Q4_K_M-00001-of-00000.gguf")},
+		"duplicate single": {dup, dup},
+		"size overflow":    {a, huggingFaceTestFile("model-Q4_K_M-00002-of-00002.gguf")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			catalog := huggingFaceVariants("org/model", huggingFaceRepository{Files: files})
+			if len(catalog.Variants) != 1 || catalog.Variants[0].Complete || catalog.Variants[0].Error == "" || catalog.Variants[0].Size < 0 {
+				t.Fatalf("ambiguous or impossible GGUF offered for download: %+v", catalog.Variants)
+			}
+			if _, err := selectHuggingFaceGGUF(files, "latest"); err == nil {
+				t.Fatal("direct download accepted invalid metadata")
+			}
+		})
+	}
+}
+
+func TestHuggingFaceCatalogRejectsDuplicateProjector(t *testing.T) {
+	projector := huggingFaceTestFile("mmproj-BF16.gguf")
+	files := []huggingFaceFile{huggingFaceTestFile("model-Q4_K_M.gguf"), projector, projector}
+	catalog := huggingFaceVariants("org/model", huggingFaceRepository{Files: files})
+	if len(catalog.Projectors) != 1 || catalog.Projectors[0].Complete == nil || *catalog.Projectors[0].Complete {
+		t.Fatalf("duplicate projector offered for download: %+v", catalog.Projectors)
+	}
+	if _, err := selectHuggingFaceGGUF(files, "latest"); err == nil {
+		t.Fatal("selected duplicate projector")
+	}
+	none := "none"
+	if got, err := selectHuggingFaceGGUF(files, "latest", huggingFaceSelection{Projector: &none}); err != nil || len(got) != 1 {
+		t.Fatalf("text-only download unavailable: %+v, %v", got, err)
 	}
 }
 

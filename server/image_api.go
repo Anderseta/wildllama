@@ -213,6 +213,7 @@ type imageService struct {
 	shutdownTicket    string
 	videoProfileMu    sync.Mutex
 	videoSourceMu     sync.Mutex
+	videoPreparing    bool // protected by mu, counted in workers during upload and transcode
 	videoHistoryCache imagegen.VideoHistoryCache
 	mu                sync.Mutex
 	libraryMu         sync.Mutex
@@ -346,6 +347,7 @@ func (s *Server) imageService() *imageService {
 			job.discoverSavedStep()
 		}
 		service.scrubDeletedVideoHistory()
+		service.recoverDetachedVideoSources()
 		service.loadDeletedImageSessions()
 		service.loadImageAssetDeletions()
 		service.releaseVideoFramesLocked()

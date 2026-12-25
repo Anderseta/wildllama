@@ -1,21 +1,19 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/imagegen"
 )
-
-// Process a single transcode at a time. Uploads and playback never buffer
-// complete videos in the Go or Electron heaps.
-var videoPreparing sync.Mutex
 
 func (v *imageService) sourcePath(id string) string {
 	return filepath.Join(v.root, "video-inputs", id+".webm")
@@ -27,12 +25,41 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 		c.JSON(413, gin.H{"error": "O vídeo deve ter até 16 GiB."})
 		return
 	}
-	if !videoPreparing.TryLock() {
-		c.JSON(409, gin.H{"error": "Já há um vídeo em preparação."})
+	v := s.imageService()
+	v.mu.Lock()
+	if v.closed || v.videoPreparing {
+		v.mu.Unlock()
+		c.JSON(409, gin.H{"error": "Já há um vídeo em preparação ou o WildLlama está encerrando."})
 		return
 	}
-	defer videoPreparing.Unlock()
-	v := s.imageService()
+	v.videoPreparing = true
+	v.workers.Add(1)
+	parent, reserve := v.ctx, v.config.MinFreeDiskMiB
+	v.mu.Unlock()
+	defer func() {
+		v.mu.Lock()
+		v.videoPreparing = false
+		v.mu.Unlock()
+		v.workers.Done()
+	}()
+	// A stalled upload or preview client must not block an explicit shutdown.
+	// Join the callback before Gin can reuse its response writer.
+	ctx, cancel := context.WithCancel(imagegen.WithDiskReserve(c.Request.Context(), reserve))
+	defer cancel()
+	body, controller := c.Request.Body, http.NewResponseController(c.Writer)
+	done := make(chan struct{})
+	stop := context.AfterFunc(parent, func() {
+		defer close(done)
+		cancel()
+		_ = controller.SetReadDeadline(time.Now())
+		_ = controller.SetWriteDeadline(time.Now())
+		_ = body.Close()
+	})
+	defer func() {
+		if !stop() {
+			<-done
+		}
+	}()
 	id := newImageID()
 	dest := v.sourcePath(id)
 	dir := filepath.Dir(dest)
@@ -40,9 +67,6 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	v.mu.Lock()
-	ctx := imagegen.WithDiskReserve(c.Request.Context(), v.config.MinFreeDiskMiB)
-	v.mu.Unlock()
 	if err := imagegen.CheckDiskSpace(ctx, dir, n+(64<<20)); err != nil {
 		c.JSON(507, gin.H{"error": err.Error()})
 		return
@@ -53,7 +77,7 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 		return
 	}
 	defer os.Remove(f.Name())
-	_, err = io.CopyN(f, c.Request.Body, n)
+	_, err = io.CopyN(f, body, n)
 	closed := f.Close()
 	if err != nil || closed != nil {
 		c.JSON(400, gin.H{"error": "Falha ao receber o vídeo."})
@@ -78,7 +102,7 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 		_ = enc.Encode(gin.H{"error": err.Error()})
 		return
 	}
-	if enc.Encode(gin.H{"source": meta}) != nil {
+	if ctx.Err() != nil || enc.Encode(gin.H{"source": meta}) != nil {
 		os.Remove(dest)
 		os.Remove(dest + ".json")
 	}
@@ -103,25 +127,76 @@ func (v *imageService) applyVideoSource(p *videoProfile, mode, id string, includ
 }
 
 func (v *imageService) releaseVideoSourceLocked(id string) {
-	if !imageSafeID(id) {
+	if !imageSafeID(id) || v.jobHistoryError != nil {
 		return
 	}
 	f := v.sourcePath(id)
 	for _, j := range v.jobs {
-		if j.Video != nil && j.Video.History != nil && j.Video.History.ID == id && (!imageTerminal(j.Status) || j.canResumeVideo()) {
+		if j.Video == nil || j.Video.History == nil || j.Video.History.ID != id {
+			continue
+		}
+		if !imageTerminal(j.Status) || j.canResumeVideo() || (!j.HistoryCleared && j.PersistenceError != "" && j.videoCheckpointPath() != "") {
 			return
 		}
 	}
 	// A detached source may still be needed by a pending or paused request.
-	if _, err := os.Stat(f + ".detached"); err != nil {
+	if marker, err := os.Lstat(f + ".detached"); err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
 		return
 	}
 	v.videoHistoryCache.Forget(id)
 	if err := os.Remove(f); err == nil || os.IsNotExist(err) {
-		os.Remove(f + ".json")
-		os.Remove(f + ".detached")
+		if err := os.Remove(f + ".json"); err == nil || os.IsNotExist(err) {
+			os.Remove(f + ".detached")
+		}
 	}
 }
+
+// Recover only explicit detachments, after checkpoints have been discovered.
+// An unmarked file may belong to a draft that was never submitted.
+func (v *imageService) recoverDetachedVideoSources() {
+	if v.jobHistoryError != nil || v.videoDeleteOpen {
+		return
+	}
+	dir := filepath.Join(v.root, "video-inputs")
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if id, ok := strings.CutSuffix(entry.Name(), ".webm.detached"); ok {
+			v.releaseVideoSourceLocked(id)
+		}
+	}
+}
+
+func (v *imageService) detachVideoSource(id string) error {
+	v.videoSourceMu.Lock()
+	defer v.videoSourceMu.Unlock()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	f := v.sourcePath(id)
+	if _, err := os.Stat(f + ".json"); err == nil {
+		marker, err := os.OpenFile(f+".detached", os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+		if errors.Is(err, os.ErrExist) {
+			// A repeated detach is idempotent. Don't overwrite a different file.
+			if info, statErr := os.Lstat(f + ".detached"); statErr != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+				return err
+			}
+		} else if err != nil {
+			return err
+		} else if err := marker.Close(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	v.releaseVideoSourceLocked(id)
+	return nil
+}
+
 func (s *Server) videoSourceHandler(c *gin.Context) {
 	v := s.imageService()
 	id := c.Param("id")
@@ -131,16 +206,9 @@ func (s *Server) videoSourceHandler(c *gin.Context) {
 	}
 	f := v.sourcePath(id)
 	if c.Request.Method == http.MethodDelete {
-		v.videoSourceMu.Lock()
-		defer v.videoSourceMu.Unlock()
-		v.mu.Lock()
-		defer v.mu.Unlock()
-		if _, err := os.Stat(f + ".json"); err == nil {
-			if err := os.WriteFile(f+".detached", nil, 0600); err != nil {
-				c.JSON(500, gin.H{"error": err.Error()})
-				return
-			}
-			v.releaseVideoSourceLocked(id)
+		if err := v.detachVideoSource(id); err != nil {
+			c.JSON(500, gin.H{"error": err.Error()})
+			return
 		}
 		c.Status(204)
 		return

@@ -2278,6 +2278,14 @@ func selectedModelTemplate(m *Model, kv *gguf.Metadata) string {
 func (s *Server) ListHandler(c *gin.Context) {
 	models, err := listModels(c.Request.Context())
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			c.AbortWithStatus(499)
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			c.AbortWithStatusJSON(http.StatusGatewayTimeout, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

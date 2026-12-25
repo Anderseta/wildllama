@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -1552,6 +1553,34 @@ func TestNamedManifestCopyDoesNotUseSymlinkShortcut(t *testing.T) {
 	}
 	if NamedManifestPointsToDigest(name, selected.Digest()) {
 		t.Fatal("regular-file manifest used the symlink shortcut")
+	}
+}
+
+func TestManifestsCanceledEmptyStore(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got, err := ManifestsContext(ctx, true); !errors.Is(err, context.Canceled) || got != nil {
+		t.Fatalf("canceled enumeration returned %v, %v", got, err)
+	}
+}
+
+func TestManifestsTagRemovedDuringListing(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "ollama.com", "library", "example")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{filepath.Join(dir, "removed"), filepath.Join(dir, "latest")}
+	if err := os.WriteFile(paths[1], []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	refs := make(map[model.Name]namedManifestRef)
+	if err := collectManifestMatches(refs, root, paths, true); err != nil || len(refs) != 1 {
+		t.Fatalf("wanted only the surviving tag, got %v, %v", refs, err)
+	}
+	if err := collectManifestMatches(refs, root, paths, false); !os.IsNotExist(err) {
+		t.Fatalf("strict scan must fail, got %v", err)
 	}
 }
 

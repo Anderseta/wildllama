@@ -37,10 +37,27 @@ func normalizeHuggingFaceFile(file huggingFaceFile) huggingFaceFile {
 }
 
 func validateHuggingFaceFile(file huggingFaceFile) error {
+	// Invalid numeric suffixes must not turn an incomplete shard into a
+	// seemingly valid standalone GGUF.
+	_, index, count, split := splitGGUFName(file.Filename)
+	if (split && index >= count) || (!split && splitGGUFNameRe.MatchString(path.Base(file.Filename))) {
+		return fmt.Errorf("%w: invalid shard index or count in %q", errInvalidSplitGGUF, file.Filename)
+	}
 	if file.Size <= 0 || file.Size != file.LFS.Size || manifest.ValidateDigest("sha256:"+file.LFS.SHA256) != nil {
 		return fmt.Errorf("missing or inconsistent SHA-256/size for %q", file.Filename)
 	}
 	return nil
+}
+
+func huggingFaceDownloadSize(files []huggingFaceFile) (int64, error) {
+	var total int64
+	for _, file := range files {
+		if file.Size <= 0 || file.Size > math.MaxInt64-total {
+			return 0, errors.New("Hugging Face model size exceeds supported range")
+		}
+		total += file.Size
+	}
+	return total, nil
 }
 
 func huggingFaceFileGroup(filename string) string {
@@ -87,6 +104,9 @@ func validateHuggingFaceProjector(files []huggingFaceFile) error {
 		if _, _, count, split := splitGGUFName(file.Filename); split && count > 1 {
 			return errors.New("split vision projectors are not supported; choose a single-file mmproj GGUF")
 		}
+	}
+	if len(files) > 1 {
+		return errors.New("duplicate Hugging Face vision projector")
 	}
 	return nil
 }
@@ -136,18 +156,24 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 	}
 	var selected []huggingFaceFile
 	var quant *regexp.Regexp
-	if choice.File == "" {
+	latest := strings.EqualFold(tag, "latest")
+	// IQ3_S and IQ3_S_RCO can coexist. Match full quantizations before
+	// considering the general component/alias matching rules.
+	fullQuant := strings.Contains(tag, "_") && strings.EqualFold(huggingFaceQuantLabel(tag), tag)
+	if choice.File == "" && !latest && !fullQuant {
 		quant = regexp.MustCompile(`(?i)(?:^|[-_.])` + regexp.QuoteMeta(tag) + `(?:[-_.]|$)`)
 	}
 	for key, group := range groups {
-		match := quant != nil && quant.MatchString(key)
-		for _, file := range group {
-			match = match || strings.EqualFold(file.Filename, tag)
-		}
-		if choice.File != "" {
+		var match bool
+		switch {
+		case choice.File != "":
 			match = slices.ContainsFunc(group, func(file huggingFaceFile) bool { return file.Filename == choice.File })
-		} else if strings.EqualFold(tag, "latest") {
-			match = len(groups) == 1 || strings.Contains(strings.ToUpper(key), "Q4_K_M")
+		case latest:
+			match = len(groups) == 1 || huggingFaceQuantLabel(key) == "Q4_K_M"
+		case fullQuant:
+			match = strings.EqualFold(huggingFaceQuantLabel(key), tag)
+		default:
+			match = quant.MatchString(key) || slices.ContainsFunc(group, func(file huggingFaceFile) bool { return strings.EqualFold(file.Filename, tag) })
 		}
 		if !match {
 			continue
@@ -166,6 +192,8 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 			if int(count) != len(selected) || int(index) != position {
 				return nil, fmt.Errorf("%w: missing or duplicate Hugging Face shard", errInvalidSplitGGUF)
 			}
+		} else if len(selected) > 1 {
+			return nil, fmt.Errorf("%w: duplicate Hugging Face filename %q", errInvalidSplitGGUF, file.Filename)
 		}
 	}
 	var projectors []huggingFaceFile
@@ -209,6 +237,9 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 			return nil, err
 		}
 	}
+	if _, err := huggingFaceDownloadSize(selected); err != nil {
+		return nil, err
+	}
 	return selected, nil
 }
 
@@ -243,12 +274,10 @@ func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggin
 	target := name.LocalName()
 	oldDigests, _ := manifest.ReferencedBlobDigestsForName(target)
 	local := make(map[string]string, len(files))
-	var total, completed int64
-	for _, file := range files {
-		if file.Size > math.MaxInt64-total {
-			return errors.New("Hugging Face model size exceeds supported range")
-		}
-		total += file.Size
+	var completed int64
+	total, err := huggingFaceDownloadSize(files)
+	if err != nil {
+		return err
 	}
 	digests := make([]string, 0, len(files))
 	for _, file := range files {

@@ -3,16 +3,15 @@ package llm
 import (
 	"bufio"
 	"context"
-	"io"
 	"sync/atomic"
 	"time"
 )
 
 // Allow normal backend cleanup (callbacks may immediately tokenize), without
 // letting a completed SSE response hold its slot until the caller times out.
-func closeTerminalStream(ctx context.Context, body io.ReadCloser, scanner *bufio.Scanner) error {
+func closeTerminalStream(ctx context.Context, closeBody func() error, scanner *bufio.Scanner) error {
 	var expired atomic.Bool
-	timer := time.AfterFunc(250*time.Millisecond, func() { expired.Store(true); _ = body.Close() })
+	timer := time.AfterFunc(250*time.Millisecond, func() { expired.Store(true); _ = closeBody() })
 	defer timer.Stop()
 	read := 0
 	for scanner.Scan() {
@@ -22,7 +21,7 @@ func closeTerminalStream(ctx context.Context, body io.ReadCloser, scanner *bufio
 		}
 	}
 	timer.Stop()
-	err := body.Close()
+	err := closeBody()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

@@ -5,6 +5,18 @@ import (
 	"encoding/json"
 )
 
+// Native runners can send raw JSON lines or SSE. The space after "data:"
+// is optional. Ignore empty heartbeats without touching spaces inside JSON.
+func nativeStreamPayload(line []byte) []byte {
+	if len(line) == 0 || line[0] == ':' {
+		return nil
+	}
+	if payload, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+		line = payload
+	}
+	return bytes.TrimSpace(line)
+}
+
 // A request reuses the JSON scanner, decode state and read buffer across its
 // ordinary token events. Large events decode directly from the SSE scanner.
 type streamEventDecoder struct {

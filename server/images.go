@@ -733,6 +733,10 @@ func GetModelForRunner(name, runner string) (*Model, error) {
 }
 
 func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
+	return loadManifestModel(n, mf, false)
+}
+
+func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*Model, error) {
 	manifestDigest := mf.SelectedDigest()
 	if manifestDigest == "" {
 		manifestDigest = mf.Digest()
@@ -777,6 +781,16 @@ func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
 		// layer type is slower here instead of silently unread.
 		if layer.MediaType == manifest.MediaTypeImageTensor {
 			continue
+		}
+		if catalogOnly {
+			// None of these layers contribute to the public capabilities or
+			// summary. In particular, don't read entire message histories and
+			// embedded attachments on every refresh of the model picker.
+			switch layer.MediaType {
+			case "application/vnd.ollama.image.messages", "application/vnd.ollama.image.system",
+				"application/vnd.ollama.image.license", "application/vnd.ollama.image.params":
+				continue
+			}
 		}
 
 		filename, err := manifest.BlobsPath(layer.Digest)

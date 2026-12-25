@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"testing"
@@ -138,6 +139,52 @@ func TestCapabilitiesExposeNemotronSafetensorsVision(t *testing.T) {
 
 // A model whose layers no longer parse must still be listed: it is the one the
 // user most needs to see, in order to remove it.
+func TestListModelsCanceledRequest(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	for _, test := range []struct {
+		deadline time.Time
+		want     int
+	}{
+		{time.Now().Add(time.Minute), 499}, {time.Unix(1, 0), 504},
+	} {
+		res := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(res)
+		ctx, cancel := context.WithDeadline(context.Background(), test.deadline)
+		cancel()
+		c.Request = httptest.NewRequestWithContext(ctx, "GET", "/api/tags", nil)
+		(&Server{}).ListHandler(c)
+		if res.Code != test.want {
+			t.Fatalf("got %d, want %d", res.Code, test.want)
+		}
+	}
+}
+
+func TestListModelsSkipsConversationPayloads(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	createListedModelFromKV(t, "catalog", map[string]any{"test.context_length": uint32(4096)}, "{{ .Prompt }}")
+	name := model.ParseName("catalog")
+	mf, err := manifest.ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := describeModelRow(name, mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No files exist for these layers. A normal model load must still fail.
+	for _, kind := range []string{"messages", "system", "params", "license"} {
+		mf.Layers = append(mf.Layers, manifest.Layer{MediaType: "application/vnd.ollama.image." + kind, Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Size: 1024})
+	}
+	after, err := describeModelRow(name, mf)
+	if err != nil || after.Details.ContextLength != 4096 || len(after.Capabilities) == 0 ||
+		!slices.Equal(before.Capabilities, after.Capabilities) || after.Size != before.Size+4096 {
+		t.Fatalf("summary %v, error %v", after, err)
+	}
+	if _, err := modelFromManifest(name, mf); err == nil {
+		t.Fatal("full model load accepted missing payloads")
+	}
+}
+
 func TestListModelsKeepsUnloadableModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())

@@ -117,6 +117,37 @@ func TestHuggingFaceSelectShardsAndVision(t *testing.T) {
 	}
 }
 
+func TestHuggingFaceSelectExactQuantization(t *testing.T) {
+	files := []huggingFaceFile{
+		huggingFaceTestFile("Muse-IQ3_S.gguf"),
+		huggingFaceTestFile("Muse-IQ3_S_RCO.gguf"),
+		huggingFaceTestFile("Muse-Q4_K_M.gguf"),
+		huggingFaceTestFile("Muse-Q4_K_MAX.gguf"),
+		huggingFaceTestFile("Q4_K_M/Muse-Q8_0.gguf"),
+	}
+	for tag, index := range map[string]int{"iq3_s": 0, "IQ3_S_RCO": 1, "latest": 2, "Q4_K_M": 2, "Q8_0": 4} {
+		got, err := selectHuggingFaceGGUF(files, tag)
+		if err != nil || len(got) != 1 || got[0].Filename != files[index].Filename {
+			t.Errorf("tag %q: selected %+v, error %v", tag, got, err)
+		}
+	}
+	if _, err := selectHuggingFaceGGUF(files[1:2], "IQ3_S"); err == nil {
+		t.Fatal("selected IQ3_S_RCO in place of IQ3_S")
+	}
+	shards := []huggingFaceFile{
+		huggingFaceTestFile("Q4_K_M/muse-00001-of-00002.gguf"),
+		huggingFaceTestFile("Q4_K_M/muse-00002-of-00002.gguf"),
+	}
+	catalog := huggingFaceVariants("org/model", huggingFaceRepository{Files: shards})
+	if len(catalog.Variants) != 1 || catalog.Variants[0].Quantization != "Q4_K_M" || !catalog.Variants[0].Complete {
+		t.Fatalf("missing quantization on sharded model: %+v", catalog.Variants)
+	}
+	got, err := selectHuggingFaceGGUF(shards, "q4_k_m")
+	if err != nil || !slices.Equal(got, shards) {
+		t.Fatalf("did not select shards by their directory: %v, %v", got, err)
+	}
+}
+
 func TestHuggingFaceRejectsMissingShardsUnsafePathsAndAmbiguousQuant(t *testing.T) {
 	for name, files := range map[string][]huggingFaceFile{
 		"missing":       {huggingFaceTestFile("model-IQ3_S-00001-of-00002.gguf")},

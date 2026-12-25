@@ -34,6 +34,17 @@ var huggingFaceRevision = regexp.MustCompile(`^[0-9a-fA-F]{40,64}$`)
 var huggingFaceRepositoryID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 var huggingFaceQuantization = regexp.MustCompile(`(?i)(?:^|[-_.])(IQ[1-4]_[A-Z0-9_]+|Q[0-9](?:_[A-Z0-9_]+)?|TQ[12]_0|BF16|FP16|F16|F32|MXFP4)(?:[-.]|$)`)
 
+// Use the same label for listing and resolving a tag. Some repositories
+// put the quantization in the directory only. An explicit filename wins.
+func huggingFaceQuantLabel(key string) string {
+	for _, name := range []string{path.Base(key), path.Base(path.Dir(key))} {
+		if matches := huggingFaceQuantization.FindStringSubmatch(name); len(matches) > 1 {
+			return strings.ToUpper(matches[1])
+		}
+	}
+	return ""
+}
+
 func isHuggingFaceName(name model.Name) bool {
 	return strings.EqualFold(name.Host, "huggingface.co") || strings.EqualFold(name.Host, "hf.co")
 }
@@ -108,7 +119,7 @@ func readHuggingFaceRepository(ctx context.Context, name model.Name, options *re
 	}
 	target.RawQuery = "blobs=true"
 	err := readHuggingFaceJSON(ctx, target, options, &repository)
-	if err == nil && options.HuggingFace.Revision != "" && repository.SHA != "" && !strings.EqualFold(repository.SHA, options.HuggingFace.Revision) {
+	if err == nil && options.HuggingFace.Revision != "" && !strings.EqualFold(repository.SHA, options.HuggingFace.Revision) {
 		err = errors.New("Hugging Face repository revision changed; refresh available files")
 	}
 	return repository, err
@@ -180,8 +191,8 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 		err := validateHuggingFaceProjector(files)
 		complete := err == nil
 		projector := huggingFaceCatalogFile{Filename: files[0].Filename, Complete: &complete, Shards: len(files)}
+		projector.Size, _ = huggingFaceDownloadSize(files)
 		for _, file := range files {
-			projector.Size += file.Size
 			projector.Files = append(projector.Files, huggingFaceCatalogFile{Filename: file.Filename, Size: file.Size})
 		}
 		if err != nil {
@@ -193,12 +204,12 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 	for key, files := range groups {
 		slices.SortFunc(files, func(a, b huggingFaceFile) int { return strings.Compare(a.Filename, b.Filename) })
 		variant := huggingFaceVariant{Filename: files[0].Filename, Quantization: "GGUF", Shards: len(files), Files: []huggingFaceCatalogFile{}}
-		if matches := huggingFaceQuantization.FindStringSubmatch(path.Base(key)); len(matches) > 1 {
-			variant.Quantization = strings.ToUpper(matches[1])
+		if label := huggingFaceQuantLabel(key); label != "" {
+			variant.Quantization = label
 		}
+		variant.Size, _ = huggingFaceDownloadSize(files)
 		for _, file := range files {
 			variant.Files = append(variant.Files, huggingFaceCatalogFile{Filename: file.Filename, Size: file.Size})
-			variant.Size += file.Size
 		}
 		_, err := selectHuggingFaceGGUF(files, "", huggingFaceSelection{File: variant.Filename, Projector: &none})
 		variant.Complete = err == nil

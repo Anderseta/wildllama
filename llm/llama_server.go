@@ -2405,7 +2405,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		slog.Error("llama-server completion error", "error", err)
 		return s.incompleteStreamError(ctx, "completion", err, memoryVersion)
 	}
-	defer res.Body.Close()
+	// The timeout, terminal frame and deferred error path share one close.
+	closeBody := sync.OnceValue(res.Body.Close)
+	defer closeBody()
 
 	if res.StatusCode >= 400 {
 		bodyBytes, err := io.ReadAll(res.Body)
@@ -2436,17 +2438,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			line := scanner.Bytes()
-			if len(line) == 0 {
+			evt := nativeStreamPayload(scanner.Bytes())
+			if len(evt) == 0 {
 				continue
-			}
-			if bytes.HasPrefix(line, []byte(":")) {
-				continue
-			}
-
-			evt, ok := bytes.CutPrefix(line, []byte("data: "))
-			if !ok {
-				evt = line
 			}
 
 			lsResp = llamaServerCompletionResponse{}
@@ -2522,7 +2516,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		// A terminal frame is authoritative. Waiting for EOF here can hold the
 		// runner slot forever when a backend keeps the SSE connection alive.
 		// Close before callbacks, which may make a tokenization request.
-		if err := closeTerminalStream(ctx, res.Body, scanner); err != nil {
+		if err := closeTerminalStream(ctx, closeBody, scanner); err != nil {
 			return fmt.Errorf("error closing llama-server response: %w", err)
 		}
 
@@ -2886,7 +2880,8 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		slog.Error("llama-server chat error", "error", err)
 		return s.incompleteStreamError(ctx, "chat", err, memoryVersion)
 	}
-	defer res.Body.Close()
+	closeBody := sync.OnceValue(res.Body.Close)
+	defer closeBody()
 
 	if res.StatusCode >= 400 {
 		bodyBytes, err := io.ReadAll(res.Body)
@@ -2915,17 +2910,9 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			line := scanner.Bytes()
-			if len(line) == 0 {
+			evt := nativeStreamPayload(scanner.Bytes())
+			if len(evt) == 0 {
 				continue
-			}
-			if bytes.HasPrefix(line, []byte(":")) {
-				continue
-			}
-
-			evt, ok := bytes.CutPrefix(line, []byte("data: "))
-			if !ok {
-				evt = line
 			}
 			if bytes.Equal(evt, []byte("[DONE]")) {
 				return s.incompleteStreamError(ctx, "chat", nil, memoryVersion)
@@ -3028,7 +3015,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	if hasFinalResp {
 		// End the HTTP body before publishing tools/Done; the backend need not
 		// close the TCP stream for an already completed generation to finish.
-		if err := closeTerminalStream(ctx, res.Body, scanner); err != nil {
+		if err := closeTerminalStream(ctx, closeBody, scanner); err != nil {
 			return fmt.Errorf("error closing llama-server chat response: %w", err)
 		}
 
@@ -4028,9 +4015,10 @@ type memoryBufferKey struct {
 }
 
 type memoryBuffer struct {
-	bytes         uint64
-	capacityBytes uint64 // virtual KV capacity reported by native growth logs
-	growing       bool
+	bytes           uint64
+	capacityBytes   uint64 // virtual KV capacity reported by native growth logs
+	growing         bool
+	previousContext bool // keep workspace estimates until the next reservation
 }
 
 // deviceFreeRegex matches per-device free VRAM reported at model load time:
@@ -4125,13 +4113,18 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 }
 
 func (w *memoryParsingWriter) resetContextMemoryLocked() {
-	for key := range w.buffers {
+	for key, buffer := range w.buffers {
 		// A paired draft may already own weights when its target creates
 		// the first context. A later replacement must drop both contexts.
 		staleDraft := !w.draftLoading && key.draft && !(w.draftPreloaded && key.kind == "model")
 		contextBuffer := key.kind == "KV" || key.kind == "RS" || key.kind == "experts" || key.kind == "h_nextn"
 		if staleDraft || (contextBuffer && key.draft == w.draftLoading) {
 			delete(w.buffers, key)
+		} else if key.draft == w.draftLoading && (key.kind == "compute" || key.kind == "output") && !strings.HasPrefix(key.component, "mmproj:") {
+			// Keep the last graph estimate if a new context emits no
+			// reservation. A replacement can move to another backend.
+			buffer.previousContext = true
+			w.buffers[key] = buffer
 		}
 	}
 	w.kvCacheGroup, w.hasContextBuffers = "", false
@@ -4327,13 +4320,18 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 				kind := string(match[3])
 				projector := w.projectorState == "loading" || w.projectorState != "" && string(match[1]) == "reserve_compute_meta"
 				if kind == "model" && w.hasContextBuffers && !projector {
-					// The final model load also replaces fit/probe KV buffers when
+					// The final model load also replaces fit/probe buffers when
 					// an older payload omits the context construction line.
 					w.resetContextMemoryLocked()
 				}
 				group := ""
+				if !projector && (kind == "KV" || kind == "RS") {
+					// A fully recurrent context can have RS without any KV bank.
+					w.hasContextBuffers = true
+					w.managedMappings = false
+				}
 				if kind == "KV" {
-					group, w.hasContextBuffers = w.kvCacheGroup, true
+					group = w.kvCacheGroup
 				}
 				if w.buffers == nil {
 					w.buffers = make(map[memoryBufferKey]memoryBuffer)
@@ -4347,14 +4345,19 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 				}
 				if projector {
 					key.component = "mmproj:" + key.component
+				} else if kind == "compute" || kind == "output" {
+					for old, buffer := range w.buffers {
+						if buffer.previousContext && old.kind == kind && old.component == key.component && old.draft == key.draft {
+							delete(w.buffers, old)
+						}
+					}
 				}
 				size := uint64(mib * 1024 * 1024)
 				if w.managedMappings && key == managedWeightKey(w.draftLoading) {
 					size = vramAdd(w.buffers[key].bytes, size)
 				}
 				w.buffers[key] = memoryBuffer{bytes: size}
-				if kind == "KV" {
-					w.managedMappings = false
+				if kind == "KV" && !projector {
 					w.lastKVBuffer = &key
 				}
 				w.buffersChanged = true

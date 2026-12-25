@@ -194,7 +194,7 @@ func (s *Server) registerVideoRoutes(r *gin.Engine) {
 	r.POST("/api/videos/sources", s.videoPrepareHandler)
 	r.GET("/api/videos/sources/:id", s.videoSourceHandler)
 	r.HEAD("/api/videos/sources/:id", s.videoSourceHandler)
-	r.DELETE("/api/videos/sources/:id", s.videoSourceHandler)
+	r.DELETE("/api/videos/sources/:id", s.requireMediaJobHistory, s.videoSourceHandler)
 	r.GET("/api/videos/config", s.videoConfigHandler)
 	r.PUT("/api/videos/config", s.videoConfigHandler)
 	r.POST("/api/videos/memory", s.videoMemoryHandler)
@@ -537,6 +537,9 @@ func (v *imageService) clearVideoHistory(id string) (int, gin.H) {
 			}
 		}
 		if job.Kind == "video" && job.VideoFile == nil {
+			if job.Video != nil && job.Video.History != nil {
+				v.releaseVideoSourceLocked(job.Video.History.ID)
+			}
 			v.releaseVideoFramesLocked(job.ParentAssetID)
 		}
 		return 200, gin.H{"cleared": true}

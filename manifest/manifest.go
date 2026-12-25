@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -1780,6 +1781,15 @@ func FindNamedManifestForRunner(n model.Name, runner string) (*Manifest, error) 
 }
 
 func Manifests(continueOnError bool) (map[model.Name]*Manifest, error) {
+	return ManifestsContext(context.Background(), continueOnError)
+}
+
+// ManifestsContext lets a disconnected reader abandon a scan before opening
+// the next manifest. Never return a partial set as a successful listing.
+func ManifestsContext(ctx context.Context, continueOnError bool) (map[model.Name]*Manifest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	refs, err := namedManifestRefs(continueOnError, nil)
 	if err != nil {
 		return nil, err
@@ -1787,6 +1797,9 @@ func Manifests(continueOnError bool) (map[model.Name]*Manifest, error) {
 
 	ms := make(map[model.Name]*Manifest, len(refs))
 	for n, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		m, err := parseManifestFile(n, ref.path, ref.root, runnerPreferences())
 		if err != nil {
 			if !continueOnError {
@@ -1797,6 +1810,9 @@ func Manifests(continueOnError bool) (map[model.Name]*Manifest, error) {
 		}
 
 		ms[n] = m
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return ms, nil
 }
@@ -1885,9 +1901,17 @@ func collectManifestRefs(refs map[model.Name]namedManifestRef, root string, cont
 	if err != nil {
 		return err
 	}
+	return collectManifestMatches(refs, root, matches, continueOnError)
+}
 
+func collectManifestMatches(refs map[model.Name]namedManifestRef, root string, matches []string, continueOnError bool) error {
 	for _, match := range matches {
 		fi, err := os.Lstat(match)
+		// A rename or deletion between ReadDir and Lstat should not break
+		// /api/tags. Strict callers such as pruning still need a full snapshot.
+		if continueOnError && os.IsNotExist(err) {
+			continue
+		}
 		if err != nil {
 			return err
 		}

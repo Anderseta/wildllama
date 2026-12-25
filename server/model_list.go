@@ -19,17 +19,18 @@ import (
 // files, extracting for any blob that has none yet. Manifest lists contribute
 // one row for the locally preferred child.
 func listModels(ctx context.Context) ([]api.ListModelResponse, error) {
-	manifests, err := manifest.Manifests(true)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	manifests, err := manifest.ManifestsContext(ctx, true)
 	if err != nil {
 		return nil, err
 	}
 
 	models := make([]api.ListModelResponse, 0, len(manifests))
 	for name, mf := range manifests {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		// Suppress showing the downgrade guard tag
 		if name.EqualFold(model.ParseName(manifest.RunnerLlamaCPP + ":" + mf.Digest())) {
@@ -44,6 +45,9 @@ func listModels(ctx context.Context) ([]api.ListModelResponse, error) {
 		models = append(models, row)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sortListModelResponses(models)
 	return models, nil
 }
@@ -51,7 +55,7 @@ func listModels(ctx context.Context) ([]api.ListModelResponse, error) {
 // Enumeration has already read and verified the selected child's manifest.
 // Its file info describes the named parent and its selected digest the child.
 func describeModelRow(name model.Name, mf *manifest.Manifest) (api.ListModelResponse, error) {
-	m, err := modelFromManifest(name, mf)
+	m, err := loadManifestModel(name, mf, true)
 	var cfg model.ConfigV2
 	if err == nil {
 		cfg = m.Config
