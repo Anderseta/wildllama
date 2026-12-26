@@ -21,13 +21,20 @@ func ValidateDownloadResponse(resp *http.Response, offset, size, total int64) er
 	if resp == nil || offset < 0 || size < 0 || total < 0 || offset > total || size > total-offset {
 		return invalid("invalid expected byte range")
 	}
+	ranges := resp.Header.Values("Content-Range")
 	switch resp.StatusCode {
 	case http.StatusOK:
+		if len(ranges) != 0 {
+			return invalid("unexpected Content-Range on a full response")
+		}
 		if offset != 0 || size != total {
 			return invalid("server ignored the requested byte range")
 		}
 	case http.StatusPartialContent:
-		fields := strings.Fields(resp.Header.Get("Content-Range"))
+		if len(ranges) != 1 {
+			return invalid("expected exactly one Content-Range")
+		}
+		fields := strings.Fields(ranges[0])
 		if size == 0 || len(fields) != 2 || !strings.EqualFold(fields[0], "bytes") {
 			return invalid("missing or malformed Content-Range")
 		}

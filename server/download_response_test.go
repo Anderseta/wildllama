@@ -328,6 +328,60 @@ func TestPullModelPreservesManifestCancellation(t *testing.T) {
 	}
 }
 
+func TestDownloadSavesProgressBeforeResponseEnds(t *testing.T) {
+	// Cross a checkpoint boundary with only a few bytes and simulate
+	// process termination before the request can return a final count.
+	const boundary = downloadCheckpointBytes
+	d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Total: boundary + 4}
+	d.Completed.Store(boundary - 3)
+	part := &blobDownloadPart{blobDownload: d, Size: d.Total}
+	part.Completed.Store(d.Completed.Load())
+	if err := part.checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	w := &downloadProgressWriter{writer: io.Discard, part: part}
+	for _, data := range []string{"ab", "cd", "efg"} {
+		if _, err := w.Write([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Even after the last byte is written, the end of the response may
+	// still fail validation. Only the intermediate prefix can be resumed.
+	resumed := &blobDownloadPart{blobDownload: d, Size: d.Total}
+	if err := resumed.restore(d.Total); err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Completed.Load() != boundary+1 || d.Completed.Load() != d.Total {
+		t.Fatalf("resume offset = %d, live progress = %d", resumed.Completed.Load(), d.Completed.Load())
+	}
+}
+
+func TestDownloadRollsBackIntermediateCheckpointOnOverlongRange(t *testing.T) {
+	const start = downloadCheckpointBytes - 1
+	d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Total: start + 4}
+	d.Completed.Store(start)
+	part := &blobDownloadPart{blobDownload: d, Size: d.Total}
+	part.Completed.Store(start)
+	if err := part.checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		header := make(http.Header)
+		header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, d.Total-1, d.Total))
+		body := io.MultiReader(strings.NewReader("ab"), strings.NewReader("cde"))
+		return &http.Response{StatusCode: 206, ContentLength: -1, Header: header, Body: io.NopCloser(body)}, nil
+	})}
+	address, _ := url.Parse("https://fixture.invalid")
+	err := d.downloadChunk(t.Context(), client, address, io.Discard, part)
+	if !errors.Is(err, transfer.ErrInvalidDownloadRange) || d.Completed.Load() != start {
+		t.Fatalf("progress = %d, error = %v", d.Completed.Load(), err)
+	}
+	resumed := &blobDownloadPart{blobDownload: d, Size: d.Total}
+	if err := resumed.restore(d.Total); err != nil || resumed.Completed.Load() != start {
+		t.Fatalf("resume offset = %d, error = %v", resumed.Completed.Load(), err)
+	}
+}
+
 func TestDownloadRebuildsIncompletePartLayout(t *testing.T) {
 	for _, tc := range []struct {
 		name, checkpoint string
@@ -471,6 +525,39 @@ func TestDownloadRetriesPublicationOffline(t *testing.T) {
 	}
 	if _, err := os.Stat(checkpoint); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("checkpoint left after publication:", err)
+	}
+}
+
+func TestDownloadChunkRejectsConflictingRangeHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		ranges []string
+	}{
+		{"partial marked as full", 200, []string{"bytes 3-5/6"}},
+		{"conflicting ranges", 206, []string{"bytes 0-2/3", "bytes 3-5/6"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for _, span := range tc.ranges {
+					w.Header().Add("Content-Range", span)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, "bad")
+			}))
+			defer registry.Close()
+			address, _ := url.Parse(registry.URL)
+			d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Total: 3}
+			part := &blobDownloadPart{blobDownload: d, Size: d.Total}
+			var written bytes.Buffer
+			err := d.downloadChunk(t.Context(), registry.Client(), address, &written, part)
+			if !errors.Is(err, transfer.ErrInvalidDownloadRange) || written.Len() != 0 || part.Completed.Load() != 0 || d.Completed.Load() != 0 {
+				t.Fatalf("ambiguous range advanced download: bytes=%q err=%v", written.String(), err)
+			}
+			if _, err := os.Stat(part.Name()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("ambiguous range created a checkpoint")
+			}
+		})
 	}
 }
 

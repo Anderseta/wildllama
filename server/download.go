@@ -84,9 +84,10 @@ type jsonBlobDownloadPart struct {
 }
 
 const (
-	numDownloadParts          = 16
-	minDownloadPartSize int64 = 100 * format.MegaByte
-	maxDownloadPartSize int64 = 1000 * format.MegaByte
+	numDownloadParts              = 16
+	minDownloadPartSize     int64 = 100 * format.MegaByte
+	maxDownloadPartSize     int64 = 1000 * format.MegaByte
+	downloadCheckpointBytes int64 = 16 << 20
 )
 
 var downloadStallTimeout = 30 * time.Second
@@ -448,7 +449,8 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 			}
 		}
 
-		n, err := io.Copy(downloadProgressWriter{writer: w, part: part}, io.LimitReader(resp.Body, remaining))
+		progress := &downloadProgressWriter{writer: w, part: part}
+		n, err := io.Copy(progress, io.LimitReader(resp.Body, remaining))
 		if n < remaining && err == nil {
 			err = io.EOF
 		}
@@ -466,6 +468,13 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 			}
 			if err != nil {
 				b.Completed.Add(-n)
+				// A malformed ending invalidates this attempt, including
+				// any intermediate checkpoint saved during the copy.
+				if progress.checkpointed {
+					if restoreErr := part.checkpoint(); restoreErr != nil {
+						return errors.Join(err, fmt.Errorf("%w: %w", errDownloadCheckpoint, restoreErr))
+					}
+				}
 				return err
 			}
 		}
@@ -522,15 +531,29 @@ func (w downloadReplayWriter) Write(p []byte) (int, error) {
 }
 
 type downloadProgressWriter struct {
-	writer io.Writer
-	part   *blobDownloadPart
+	writer       io.Writer
+	part         *blobDownloadPart
+	written      int64
+	checkpointed bool
 }
 
-func (w downloadProgressWriter) Write(p []byte) (int, error) {
+func (w *downloadProgressWriter) Write(p []byte) (int, error) {
 	n, err := w.writer.Write(p)
 	if n > 0 {
 		w.part.blobDownload.Completed.Add(int64(n))
 		w.part.recordActivity()
+		// A single response can span a gigabyte. Save accepted prefixes
+		// across process restarts, but only checkpoint the last byte once
+		// the response ending has been validated by downloadChunk.
+		before := w.part.Completed.Load() + w.written
+		w.written += int64(n)
+		after := before + int64(n)
+		if err == nil && after < w.part.Size && before/downloadCheckpointBytes != after/downloadCheckpointBytes {
+			if saveErr := w.part.checkpointAt(after); saveErr != nil {
+				return n, fmt.Errorf("%w: %w", errDownloadCheckpoint, saveErr)
+			}
+			w.checkpointed = true
+		}
 	}
 	return n, err
 }
@@ -576,13 +599,17 @@ func (part *blobDownloadPart) restore(partialSize int64) error {
 }
 
 func (part *blobDownloadPart) checkpoint() error {
+	return part.checkpointAt(part.Completed.Load())
+}
+
+func (part *blobDownloadPart) checkpointAt(completed int64) error {
 	path := part.Name()
 	file, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(file.Name())
-	err = json.NewEncoder(file).Encode(jsonBlobDownloadPart{N: part.N, Offset: part.Offset, Size: part.Size, Completed: part.Completed.Load()})
+	err = json.NewEncoder(file).Encode(jsonBlobDownloadPart{N: part.N, Offset: part.Offset, Size: part.Size, Completed: completed})
 	closeErr := file.Close()
 	if err != nil || closeErr != nil {
 		return errors.Join(err, closeErr)

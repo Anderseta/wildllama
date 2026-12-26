@@ -148,6 +148,29 @@ func TestHuggingFaceSelectExactQuantization(t *testing.T) {
 	}
 }
 
+func TestHuggingFaceSelectFloatQuantizationFromDirectory(t *testing.T) {
+	for _, quant := range []string{"BF16", "F16", "FP16", "F32"} {
+		main := huggingFaceTestFile(quant + "/model.gguf")
+		files := []huggingFaceFile{main, huggingFaceTestFile(quant + "/model-Q4_K_M.gguf")}
+		got, err := selectHuggingFaceGGUF(files, strings.ToLower(quant))
+		if err != nil || len(got) != 1 || got[0].Filename != main.Filename {
+			t.Errorf("tag %q: selected %+v, error %v", quant, got, err)
+		}
+	}
+}
+
+func TestHuggingFaceShortQuantTagUsesCatalogLabel(t *testing.T) {
+	// An explicit weight label overrides the directory for short aliases too.
+	for _, filename := range []string{"Q4/model.gguf", "Q4_K_M/model.gguf", "model-Q4_0.gguf"} {
+		main := huggingFaceTestFile(filename)
+		files := []huggingFaceFile{main, huggingFaceTestFile("Q4_K_M/model-Q8_0.gguf")}
+		got, err := selectHuggingFaceGGUF(files, "q4")
+		if err != nil || len(got) != 1 || got[0].Filename != main.Filename {
+			t.Errorf("expected %q, selected %+v, error %v", filename, got, err)
+		}
+	}
+}
+
 func TestHuggingFaceRejectsMissingShardsUnsafePathsAndAmbiguousQuant(t *testing.T) {
 	for name, files := range map[string][]huggingFaceFile{
 		"missing":       {huggingFaceTestFile("model-IQ3_S-00001-of-00002.gguf")},

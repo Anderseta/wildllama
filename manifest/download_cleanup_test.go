@@ -74,6 +74,60 @@ func TestDiscardDownloadKeepsInstalledAndOtherPendingWeights(t *testing.T) {
 	}
 }
 
+func TestDiscardDownloadCleansOnlyUnsharedPartialsOfInstalledBlob(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	digest := "sha256:" + strings.Repeat("a", 64)
+	path, err := BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed, err := LegacyPathForName(model.ParseName("installed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(installed), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(installed, []byte(`{"schemaVersion":2,"layers":[{"digest":"`+digest+`"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, last := model.ParseName("one"), model.ParseName("two")
+	for _, name := range []model.Name{first, last} {
+		if err := PinDownload(name, []string{digest}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	partials := []string{"-partial", "-partial-0", "-partial-0.123456789.tmp", ".tmp"}
+	keep := []string{"", "-partial-0.custom.tmp"}
+	all := append(keep, partials...)
+	for _, suffix := range all {
+		if err := os.WriteFile(path+suffix, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if res, err := DiscardDownload(first); err != nil || res.RemovedFiles != 0 || res.RetainedBlobs != 1 {
+		t.Fatalf("shared download: %+v, %v", res, err)
+	}
+	for _, suffix := range all {
+		if _, err := os.Stat(path + suffix); err != nil {
+			t.Fatalf("lost shared file %q: %v", suffix, err)
+		}
+	}
+	if res, err := DiscardDownload(last); err != nil || res.RemovedFiles != len(partials) || res.RetainedBlobs != 1 || len(res.DiscardedDigests) != 0 {
+		t.Fatalf("last download: %+v, %v", res, err)
+	}
+	for _, suffix := range keep {
+		if _, err := os.Stat(path + suffix); err != nil {
+			t.Fatalf("lost installed or unrelated file %q: %v", suffix, err)
+		}
+	}
+	for _, suffix := range partials {
+		if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("partial remained %q: %v", suffix, err)
+		}
+	}
+}
+
 func TestDiscardDownloadFailsClosedOnCorruptMetadataAndInstalledManifest(t *testing.T) {
 	for _, corrupt := range []string{"pin", "manifest", "directory"} {
 		t.Run(corrupt, func(t *testing.T) {

@@ -522,16 +522,12 @@ func referencedBlobDigestsForNameLocked(n model.Name, includeLegacy bool) ([]str
 	return digests, nil
 }
 
-// retainedBlobDigestsLocked returns the complete set of blob digests reachable from
-// all named manifest objects in the local store.
-func retainedBlobDigestsLocked(excludePin ...model.Name) (map[string]struct{}, error) {
-	retained, err := downloadPinnedBlobsLocked(excludePin...)
-	if err != nil {
-		return nil, err
-	}
+// retainManifestBlobsLocked adds all blobs reachable from named manifests
+// to the set of files protected by pending downloads.
+func retainManifestBlobsLocked(retained map[string]struct{}) error {
 	// Listing returns one winner per logical tag. Cleanup must also keep
 	// shards needed by a shadowed legacy version or public-host alias.
-	err = visitManifestRefs(false, nil, func(n model.Name, ref namedManifestRef) error {
+	return visitManifestRefs(false, nil, func(n model.Name, ref namedManifestRef) error {
 		data, _, digest, err := readVerifiedManifestLocked(ref.path, ref.root)
 		if err != nil {
 			return fmt.Errorf("cannot verify references for %s: %w", n, err)
@@ -547,11 +543,6 @@ func retainedBlobDigestsLocked(excludePin ...model.Name) (map[string]struct{}, e
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	return retained, nil
 }
 
 func referencedBlobDigestsForData(manifestDigest string, data []byte) ([]string, error) {
@@ -703,8 +694,11 @@ func removeUnreferencedBlobs(candidates ...string) ([]string, error) {
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	inUse, err := retainedBlobDigestsLocked()
+	inUse, err := downloadPinnedBlobsLocked()
 	if err != nil {
+		return nil, err
+	}
+	if err := retainManifestBlobsLocked(inUse); err != nil {
 		return nil, err
 	}
 

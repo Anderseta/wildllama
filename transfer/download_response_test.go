@@ -37,6 +37,7 @@ func TestValidateDownloadResponse(t *testing.T) {
 		{name: "case insensitive unit", status: 206, offset: 4, size: 3, total: 10, length: 3, contentRange: "BYTES 4-6/10"},
 		{name: "ignored resume range", status: 200, offset: 4, size: 6, total: 10, length: 10, invalid: true},
 		{name: "ignored multipart range", status: 200, size: 3, total: 10, length: 10, invalid: true},
+		{name: "range in full response", status: 200, size: 10, total: 10, length: 10, contentRange: "bytes 10-19/20", invalid: true},
 		{name: "missing range", status: 206, offset: 4, size: 3, total: 10, length: 3, invalid: true},
 		{name: "wrong first byte", status: 206, offset: 4, size: 3, total: 10, length: 3, contentRange: "bytes 0-2/10", invalid: true},
 		{name: "wrong last byte", status: 206, offset: 4, size: 3, total: 10, length: 3, contentRange: "bytes 4-7/10", invalid: true},
@@ -50,7 +51,10 @@ func TestValidateDownloadResponse(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := &unreadTransferBody{}
-			response := &http.Response{StatusCode: tc.status, ContentLength: tc.length, Header: http.Header{"Content-Range": []string{tc.contentRange}}, Body: body}
+			response := &http.Response{StatusCode: tc.status, ContentLength: tc.length, Header: make(http.Header), Body: body}
+			if tc.contentRange != "" {
+				response.Header.Set("Content-Range", tc.contentRange)
+			}
 			err := ValidateDownloadResponse(response, tc.offset, tc.size, tc.total)
 			if (err != nil) != tc.invalid || (tc.invalid && !errors.Is(err, ErrInvalidDownloadRange)) {
 				t.Fatalf("response validation error = %v, invalid = %v", err, tc.invalid)

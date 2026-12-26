@@ -157,11 +157,12 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 	var selected []huggingFaceFile
 	var quant *regexp.Regexp
 	latest := strings.EqualFold(tag, "latest")
-	// IQ3_S and IQ3_S_RCO can coexist. Match full quantizations before
-	// considering the general component/alias matching rules.
-	fullQuant := (strings.Contains(tag, "_") || strings.EqualFold(tag, "MXFP4") || strings.EqualFold(tag, "NVFP4")) &&
-		strings.EqualFold(huggingFaceQuantLabel(tag), tag)
-	if choice.File == "" && !latest && !fullQuant {
+	// Use the catalog's filename-first label, even for a short tag like
+	// Q4. A Q8_0 weight in a Q4_K_M folder must never count as Q4.
+	label := huggingFaceQuantLabel(tag)
+	byQuant := label != "" && strings.EqualFold(label, tag)
+	shortQuant := len(label) == 2 && label[0] == 'Q'
+	if choice.File == "" && !latest && !byQuant {
 		quant = regexp.MustCompile(`(?i)(?:^|[-_.])` + regexp.QuoteMeta(tag) + `(?:[-_.]|$)`)
 	}
 	for key, group := range groups {
@@ -171,8 +172,9 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 			match = slices.ContainsFunc(group, func(file huggingFaceFile) bool { return file.Filename == choice.File })
 		case latest:
 			match = len(groups) == 1 || huggingFaceQuantLabel(key) == "Q4_K_M"
-		case fullQuant:
-			match = strings.EqualFold(huggingFaceQuantLabel(key), tag)
+		case byQuant:
+			actual := huggingFaceQuantLabel(key)
+			match = actual == label || (shortQuant && strings.HasPrefix(actual, label+"_"))
 		default:
 			match = quant.MatchString(key) || slices.ContainsFunc(group, func(file huggingFaceFile) bool { return strings.EqualFold(file.Filename, tag) })
 		}

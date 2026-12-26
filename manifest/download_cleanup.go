@@ -19,7 +19,9 @@ type DownloadCleanup struct {
 	DiscardedDigests []string `json:"-"`
 }
 
-var downloadPartSuffix = regexp.MustCompile(`^(?:-partial(?:-[0-9]+)?|\.tmp)$`)
+// A crash can also leave the numeric temporary file used to atomically
+// replace a part checkpoint. Do not match arbitrary .tmp suffixes.
+var downloadPartSuffix = regexp.MustCompile(`^(?:-partial(?:-[0-9]+(?:\.[0-9]{1,10}\.tmp)?)?|\.tmp)$`)
 
 // BlobArtifact identifies only files owned by a model download. An empty
 // digest means the file is unrelated and must be left alone by cleanup.
@@ -76,7 +78,7 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 		}
 	}
 	pin.Digests = digests
-	retained, err := retainedBlobDigestsLocked(name)
+	retained, err := downloadPinnedBlobsLocked(name)
 	if err != nil {
 		return result, err
 	}
@@ -84,13 +86,21 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 		path  string
 		bytes int64
 	}
+	// Another download may need both the blob and its resume data. An
+	// installed manifest only needs the published blob and its metadata.
 	files := map[string][]candidate{}
+	for _, digest := range pin.Digests {
+		if _, pending := retained[digest]; !pending {
+			files[digest] = nil
+		}
+	}
+	if err := retainManifestBlobsLocked(retained); err != nil {
+		return result, err
+	}
 	for _, digest := range pin.Digests {
 		if _, used := retained[digest]; used {
 			result.RetainedBlobs++
-			continue
 		}
-		files[digest] = nil
 	}
 	// Look up artifacts for all unshared shards in one directory pass.
 	// The store path is literal and filenames must match the pin exactly.
@@ -104,8 +114,11 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 			return result, err
 		}
 		for _, entry := range entries {
-			digest, _ := BlobArtifact(entry.Name())
+			digest, partial := BlobArtifact(entry.Name())
 			if _, owned := files[digest]; !owned {
+				continue
+			}
+			if _, installed := retained[digest]; installed && !partial {
 				continue
 			}
 			info, err := entry.Info()
@@ -131,7 +144,9 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 			result.RemovedFiles++
 			result.RemovedBytes += candidate.bytes
 		}
-		result.DiscardedDigests = append(result.DiscardedDigests, digest)
+		if _, installed := retained[digest]; !installed {
+			result.DiscardedDigests = append(result.DiscardedDigests, digest)
+		}
 	}
 	if err := os.Remove(pinPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return result, err
