@@ -51,6 +51,21 @@ func BenchmarkMoEHeadCounts(b *testing.B) {
 	}
 }
 
+func TestSkippedHeadCountsUseLayoutSummary(t *testing.T) {
+	path := writeMetadataFixture(t, gguftest.KV{
+		"general.architecture":             "qwen4exp",
+		"qwen4exp.attention.head_count":    []int32{16, 32, 16},
+		"qwen4exp.attention.head_count_kv": []uint32{4, 4, 2},
+	}, nil)
+	md, err := gguf.ReadFileMetadata(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if md.HeadCountMax() != 32 || md.HeadCountKVMin() != 2 || len(md.OmittedKeys()) != 2 {
+		t.Fatalf("omitted tables yielded %d and %d with %v omitted", md.HeadCountMax(), md.HeadCountKVMin(), md.OmittedKeys())
+	}
+}
+
 func TestReadFileMetadataSkipsLargeArrays(t *testing.T) {
 	path := writeMetadataFixture(t, gguftest.KV{
 		"general.architecture":          "llama",

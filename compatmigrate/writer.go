@@ -4,6 +4,7 @@ package compatmigrate
 // unexported so GGUF writing stays local to this package.
 
 import (
+	"bufio"
 	"cmp"
 	"encoding/binary"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/fs/gguf"
@@ -39,16 +41,6 @@ func (kv outKV) String(key string) string {
 	return v
 }
 
-func (kv outKV) Uint(key string, fallback uint64) uint64 {
-	switch v := kv[key].(type) {
-	case uint32:
-		return uint64(v)
-	case uint64:
-		return v
-	}
-	return fallback
-}
-
 // outTensor is one tensor of the GGUF file a migration is writing. WriterTo
 // provides the tensor payload.
 type outTensor struct {
@@ -64,22 +56,26 @@ type outTensor struct {
 
 // block returns the tensor's layer index, so tensors sort with their layer.
 // Tensors outside any layer sort after them.
-func (t *outTensor) block() (n int) {
-	if _, err := fmt.Sscanf(t.Name, "blk.%d.", &n); err != nil {
+func (t *outTensor) block() int {
+	// This is called on both sides of every comparison during sorting.
+	name, ok := strings.CutPrefix(t.Name, "blk.")
+	if !ok {
+		return math.MaxInt
+	}
+	token, _, ok := strings.Cut(name, ".")
+	if !ok {
+		return math.MaxInt
+	}
+	n, err := strconv.Atoi(token)
+	if err != nil {
 		return math.MaxInt
 	}
 
-	return
+	return n
 }
 
-// size returns the tensor's size in bytes, padding the final block out to a
-// whole block.
-func (t *outTensor) size() uint64 {
-	var elements uint64 = 1
-	for _, n := range t.Shape {
-		elements *= n
-	}
-	return uint64(float64(elements) * gguf.TensorType(t.Kind).NumBytes())
+func (t *outTensor) size() int64 {
+	return gguf.TensorInfo{Type: gguf.TensorType(t.Kind), Shape: t.Shape}.NumBytes()
 }
 
 // writeGGUF writes kv and tensors to f as a GGUF v3 file.
@@ -87,6 +83,9 @@ func writeGGUF(f *os.File, kv outKV, ts []*outTensor) error {
 	arch := kv.String("general.architecture")
 	if arch == "" {
 		return fmt.Errorf("architecture not set")
+	}
+	if slices.Contains(ts, nil) {
+		return fmt.Errorf("missing GGUF tensor")
 	}
 
 	if err := binary.Write(f, binary.LittleEndian, []byte("GGUF")); err != nil {
@@ -105,8 +104,21 @@ func writeGGUF(f *os.File, kv outKV, ts []*outTensor) error {
 		return err
 	}
 
+	// A tokenizer can have hundreds of thousands of short tokens. Batch
+	// header writes, then flush before seeking to the tensor payloads.
+	header := bufio.NewWriterSize(f, 64<<10)
 	for _, key := range kv.Keys() {
-		if err := writeKV(f, arch, key, kv.Value(key)); err != nil {
+		k := key
+		if !strings.HasPrefix(k, arch+".") &&
+			!strings.HasPrefix(k, "general.") &&
+			!strings.HasPrefix(k, "adapter.") &&
+			!strings.HasPrefix(k, "tokenizer.") {
+			k = arch + "." + k
+			if _, ok := kv[k]; ok {
+				return fmt.Errorf("duplicate GGUF metadata key %q", k)
+			}
+		}
+		if err := writeKV(header, k, kv.Value(key)); err != nil {
 			return err
 		}
 	}
@@ -121,27 +133,64 @@ func writeGGUF(f *os.File, kv outKV, ts []*outTensor) error {
 		},
 	)
 
-	alignment := kv.Uint("general.alignment", 32)
-
-	var s uint64
-	for i := range ts {
-		ts[i].Offset = s
-		if err := writeTensorInfo(f, ts[i]); err != nil {
-			return err
+	alignment := uint32(32)
+	if raw, ok := kv["general.alignment"]; ok {
+		n, ok := raw.(uint32)
+		if !ok || n == 0 || n&(n-1) != 0 {
+			return fmt.Errorf("invalid GGUF alignment %v", raw)
 		}
-		s += ts[i].size()
-		s += uint64(padding(int64(s), int64(alignment)))
+		alignment = n
 	}
 
+	var s int64
+	for i := range ts {
+		t := ts[i]
+		size := t.size()
+		if size <= 0 || len(t.Shape) > gguf.MaxTensorDims || size > math.MaxInt64-s ||
+			t.Name == "" || strings.ContainsRune(t.Name, 0) || t.WriterTo == nil {
+			return fmt.Errorf("invalid tensor %q with shape %v and type %d", t.Name, t.Shape, t.Kind)
+		}
+		if i > 0 && ts[i-1].Name == t.Name {
+			return fmt.Errorf("duplicate tensor %q", t.Name)
+		}
+		t.Offset = uint64(s)
+		if err := writeTensorInfo(header, t); err != nil {
+			return err
+		}
+		s += size
+		pad := padding(s, int64(alignment))
+		if pad > math.MaxInt64-s {
+			return fmt.Errorf("tensor %q alignment overflows", t.Name)
+		}
+		s += pad
+	}
+
+	if err := header.Flush(); err != nil {
+		return err
+	}
 	offset, err := f.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err
 	}
 	offset += padding(offset, int64(alignment))
+	if offset < 0 || s > math.MaxInt64-offset {
+		return fmt.Errorf("GGUF file size overflows")
+	}
 
 	for _, t := range ts {
-		if _, err := t.WriteTo(io.NewOffsetWriter(f, offset+int64(t.Offset))); err != nil {
+		// A later offset write can hide an incomplete payload behind a
+		// zero-filled hole. Check each tensor before publishing the blob.
+		w := io.NewOffsetWriter(f, offset+int64(t.Offset))
+		n, err := t.WriteTo(w)
+		if err != nil {
+			return fmt.Errorf("write tensor %q: %w", t.Name, err)
+		}
+		written, err := w.Seek(0, io.SeekCurrent)
+		if err != nil {
 			return err
+		}
+		if want := t.size(); n != want || written != want {
+			return fmt.Errorf("tensor %q wrote %d bytes (reported %d), expected %d", t.Name, written, n, want)
 		}
 	}
 
@@ -164,14 +213,7 @@ const (
 	ggufTypeFloat64
 )
 
-func writeKV(w io.Writer, arch, k string, v any) error {
-	if !strings.HasPrefix(k, arch+".") &&
-		!strings.HasPrefix(k, "general.") &&
-		!strings.HasPrefix(k, "adapter.") &&
-		!strings.HasPrefix(k, "tokenizer.") {
-		k = arch + "." + k
-	}
-
+func writeKV(w io.Writer, k string, v any) error {
 	if err := binary.Write(w, binary.LittleEndian, uint64(len(k))); err != nil {
 		return err
 	}
@@ -281,12 +323,14 @@ func writeArray[S ~[]E, E any](w io.Writer, t uint32, s S) error {
 	}
 
 	if t == ggufTypeString {
+		var length [8]byte
 		for _, e := range any(s).([]string) {
-			if err := binary.Write(w, binary.LittleEndian, uint64(len(e))); err != nil {
+			binary.LittleEndian.PutUint64(length[:], uint64(len(e)))
+			if _, err := w.Write(length[:]); err != nil {
 				return err
 			}
 
-			if err := binary.Write(w, binary.LittleEndian, []byte(e)); err != nil {
+			if _, err := io.WriteString(w, e); err != nil {
 				return err
 			}
 		}

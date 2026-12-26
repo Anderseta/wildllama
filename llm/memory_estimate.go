@@ -72,7 +72,7 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 	}
 	initialContext = vramMul(vramRoundUp(initialContext, 256), uint64(parallel))
 	context = vramMul(vramRoundUp(context, 256), uint64(parallel))
-	if context == math.MaxUint64 {
+	if context > math.MaxUint32 {
 		return e
 	}
 	role := targetOnly
@@ -89,10 +89,18 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 	if d.model != nil {
 		// Unknown auxiliary layouts still contribute their file size.
 		// Native fit measures shared weights and the final allocation.
-		switch d.kind {
+		kind := d.kind
+		kv := d.model.KV()
+		if kind == "" && (opts.SpeculativeType == "" || opts.SpeculativeType == "auto") &&
+			kv.Has("block_count") && kv.Has("attention.head_count") {
+			// A plain draft selected by native auto-detection has its own
+			// context, just like explicit draft-simple. Keep launch automatic.
+			kind = draftTypeSimple
+		}
+		switch kind {
 		case draftTypeMTP:
-			kv := d.model.KV()
-			if qwenMTPLayout(kv.Architecture()) && hasMTPDraftMetadata(kv) && !e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
+			if (qwenMTPLayout(kv.Architecture()) || kv.Architecture() == NemoChonkArchitecture) &&
+				hasMTPDraftMetadata(kv) && !e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
 				return e
 			}
 		case draftTypeDFlash, draftTypeDFlash2, draftTypeDSpark, draftTypeEagle3, draftTypeSimple:
@@ -112,7 +120,7 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 					}
 				}
 			}
-			if !e.addModelCache(d.model.KV(), draftOpts, parallel, context, context, externalDraft) {
+			if !e.addModelCache(kv, draftOpts, parallel, context, context, externalDraft) {
 				return e
 			}
 		}
@@ -155,7 +163,15 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 	case targetWithSidecar:
 		mtpLayers = 0 // a selected external draft replaces the embedded head
 	case externalMTP:
-		// The sidecar describes the trunk too, but only contains the heads.
+		// Count the prediction layers only. NemoChonk can describe either
+		// just the paired head or the full layout including its trunk.
+		if kv.Architecture() == NemoChonkArchitecture {
+			mtpLayers = kv.Uint("nextn_predict_layers")
+			if mtpLayers > layers {
+				return false
+			}
+			trunkLayers = layers - mtpLayers
+		}
 		if mtpLayers == 0 {
 			return false
 		}
@@ -226,9 +242,9 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 		copies := layerStateCopies(layer, looped)
 		isMTP := layer >= trunkLayers
 		recr, ok := false, true
-		if nemo && !isMTP {
+		if nemo {
 			heads, present := dims.kvHeads.LayerUint(layer, layers)
-			recr, ok = heads == 0, present && heads <= 1
+			recr, ok = heads == 0, present && heads <= 1 && (!isMTP || heads == 1)
 		} else if !isMTP {
 			recr, ok = estimatedRecurrentLayer(arch, recurrence, interval, layer, layers)
 		}

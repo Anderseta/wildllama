@@ -1409,6 +1409,13 @@ func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (
 	return plan, nil
 }
 
+// The native context counter is 32-bit. Check the product before building
+// -c or the embedding batch, so a wrap cannot turn it into -c 0 (automatic).
+func validNativeContext(tokens, parallel int) bool {
+	return parallel > 0 && parallel <= math.MaxInt32 && tokens >= 0 &&
+		uint64(tokens) <= uint64(math.MaxUint32)/uint64(parallel) && tokens <= math.MaxInt/parallel
+}
+
 // NewLlamaServerRunner creates a new llama-server runner that wraps the upstream llama-server binary.
 func NewLlamaServerRunner(
 	gpus []ml.DeviceInfo,
@@ -1420,6 +1427,9 @@ func NewLlamaServerRunner(
 	kvCacheType string,
 	config LlamaServerConfig,
 ) (LlamaServer, error) {
+	if !validNativeContext(opts.NumCtx, numParallel) {
+		return nil, fmt.Errorf("invalid native context size for num_ctx=%d and parallel=%d", opts.NumCtx, numParallel)
+	}
 	if opts.RunnerEnv != nil {
 		validated, err := api.ParseRunnerEnvironment(opts.RunnerEnv)
 		if err != nil {
@@ -1813,6 +1823,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 		s.output.draftPreloaded = false
 		s.output.draftWeightLimit = 0
 		s.output.boundedExpertCache = 0
+		s.output.overflowByDevice = nil
 		s.output.managedMappings = false
 		s.output.kvCommitted = nil
 		s.output.projectorState = ""
@@ -4043,7 +4054,15 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 		// we've allocated since. This captures external consumers on platforms
 		// where the driver reports accurately.
 		systemFree := accountedFree // default to our accounting
-		if sysFree, ok := s.systemFreeAtLoad[gpu.Name]; ok {
+		sysFree, ok := s.systemFreeAtLoad[gpu.Name]
+		if !ok && len(s.gpus) == 1 && len(s.systemFreeAtLoad) == 1 {
+			// As in deviceBytesLocked, the subprocess can see CUDA0 even
+			// when the selected device had a different discovery ordinal.
+			for _, free := range s.systemFreeAtLoad {
+				sysFree, ok = free, true
+			}
+		}
+		if ok {
 			if used < sysFree {
 				systemFree = sysFree - used
 			} else {
@@ -4142,6 +4161,7 @@ type memoryParsingWriter struct {
 	draftPreloaded     bool // paired MTP weights precede the first target context
 	draftWeightLimit   uint64
 	boundedExpertCache uint64
+	overflowByDevice   map[string]int
 	managedMappings    bool
 	lastKVBuffer       *memoryBufferKey
 	kvCommitted        *api.RuntimeKVCommitment
@@ -4180,7 +4200,7 @@ var boundedExpertCacheRegex = regexp.MustCompile(`gpu-exclusive:\s+([\d.]+)\s+Mi
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
-	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
+	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+([^\s:]+).*:\s+(\d+)\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
 	kvGrowthCapacityRegex     = regexp.MustCompile(`KV growth:\s+\d+ initial cells,\s+\d+ logical cells,\s+([\d.]+) MiB virtual capacity`)
 )
 
@@ -4409,7 +4429,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	if !w.draftLoading {
 		if match := deviceFreeRegex.FindSubmatch(b); match != nil {
 			devName := string(match[1])
-			if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
+			if mib, err := strconv.ParseUint(string(match[2]), 10, 44); err == nil {
 				if w.runner.systemFreeAtLoad == nil {
 					w.runner.systemFreeAtLoad = make(map[string]uint64)
 				}
@@ -4419,39 +4439,47 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
 			loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
 			total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-			if loadedErr == nil && totalErr == nil {
+			if loadedErr == nil && totalErr == nil && loaded <= total && total > 0 {
 				w.runner.gpuLayers = loaded
 				w.runner.totalLayers = total
 				w.runner.layerPlacementObserved = true
 			}
 		}
-		for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
-			overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
-			if err == nil && overflowing > 0 {
-				w.runner.gpuLayerOverflow += int(overflowing)
+		if match := fitOverflowingLayersRegex.FindSubmatch(b); match != nil {
+			assigned, err := strconv.ParseUint(string(match[2]), 10, 31)
+			overflowing, overflowErr := strconv.ParseUint(string(match[3]), 10, 31)
+			if err == nil && overflowErr == nil && overflowing <= assigned {
+				// Fit probes are snapshots, not deltas. Each device can be
+				// re-fitted independently, including back to full offload.
+				if w.overflowByDevice == nil {
+					w.overflowByDevice = make(map[string]int)
+				}
+				device := string(match[1])
+				w.runner.gpuLayerOverflow += int(overflowing) - w.overflowByDevice[device]
+				w.overflowByDevice[device] = int(overflowing)
 			}
 		}
 	}
 	if match := residentHostWeightsRegex.FindSubmatch(b); match != nil {
-		w.managedMappings = false
 		// CPU_Mapped can occur once per managed tensor. The native loader
 		// reports the actual locked aggregate once all ranges are ready.
-		if mib, err := strconv.ParseFloat(string(match[1]), 64); err == nil && mib > 0 {
+		if size, ok := memoryBytesFromMiB(match[1]); ok && size > 0 {
+			w.managedMappings = false
 			key := managedWeightKey(w.draftLoading)
 			if w.buffers == nil {
 				w.buffers = make(map[memoryBufferKey]memoryBuffer)
 			}
-			w.buffers[key] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+			w.buffers[key] = memoryBuffer{bytes: size}
 			w.buffersChanged = true
 		}
 	}
 	if match := residentExpertCacheRegex.FindSubmatch(b); match != nil {
-		if mib, err := strconv.ParseFloat(string(match[2]), 64); err == nil {
+		if size, ok := memoryBytesFromMiB(match[2]); ok {
 			key := memoryBufferKey{component: "impl", backend: string(match[1]), kind: "experts", draft: w.draftLoading}
 			if w.buffers == nil {
 				w.buffers = make(map[memoryBufferKey]memoryBuffer)
 			}
-			w.buffers[key] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+			w.buffers[key] = memoryBuffer{bytes: size}
 			w.buffersChanged = true
 		}
 	}
@@ -4459,7 +4487,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		// The expression is anchored to a line boundary and Write has
 		// already framed a single line.
 		if match := bufferSizeRegex.FindSubmatch(b); match != nil {
-			if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
+			if size, ok := memoryBytesFromMiB(match[4]); ok {
 				kind := string(match[3])
 				projector := w.projectorState == "loading" || w.projectorState != "" && string(match[1]) == "reserve_compute_meta"
 				if kind == "model" && w.hasContextBuffers && !projector {
@@ -4495,7 +4523,6 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 						}
 					}
 				}
-				size := uint64(mib * 1024 * 1024)
 				if w.managedMappings && key == managedWeightKey(w.draftLoading) {
 					size = vramAdd(w.buffers[key].bytes, size)
 				}
@@ -4508,18 +4535,18 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		}
 	}
 	if match := kvGrowthCapacityRegex.FindSubmatch(b); match != nil && w.lastKVBuffer != nil {
-		if mib, err := strconv.ParseFloat(string(match[1]), 64); err == nil {
+		if size, ok := memoryBytesFromMiB(match[1]); ok {
 			buffer := w.buffers[*w.lastKVBuffer]
-			buffer.capacityBytes, buffer.growing = uint64(mib*1024*1024), true
+			buffer.capacityBytes, buffer.growing = size, true
 			w.buffers[*w.lastKVBuffer] = buffer
 			w.buffersChanged = true
 		}
 	}
 	if match := boundedExpertCacheRegex.FindSubmatch(b); !w.draftLoading && match != nil {
-		if mib, err := strconv.ParseFloat(string(match[1]), 64); err == nil {
+		if size, ok := memoryBytesFromMiB(match[1]); ok {
 			// Auto sizing replaces the initial bank. Keep it separate from
 			// the scheduler's compute buffers, which remain live as well.
-			w.boundedExpertCache = uint64(mib * 1024 * 1024)
+			w.boundedExpertCache = size
 			w.buffersChanged = true
 		}
 	}

@@ -74,49 +74,21 @@ func imageOutputSeed(request imageJobRequest, seed int64, offset int) int64 {
 }
 
 func imageGenerationFor(request imageJobRequest, profile imageProfile) (*imageGenerationSummary, error) {
+	return planImageGeneration(request, profile, true)
+}
+
+// Admission checks every item but keeps the compact request in the queue.
+// Only the active runner needs a full copy of the common prompt per output.
+func planImageGeneration(request imageJobRequest, profile imageProfile, expand bool) (*imageGenerationSummary, error) {
 	count, err := imageBatchCount(request)
 	if err != nil {
 		return nil, err
 	}
-	if len(request.Items) > 0 {
-		if _, err := imageBatchSeed(request, profile, count); err != nil {
-			return nil, err
-		}
-		var first *imageGenerationSummary
-		items := make([]imagegen.SeriesPrompt, 0, count)
-		for index, item := range request.Items {
-			if strings.TrimSpace(item.Prompt) == "" || item.Steps != nil && (*item.Steps < 1 || *item.Steps > 100) {
-				return nil, fmt.Errorf("image %d: provide a prompt and 1–100 steps", index+1)
-			}
-			one := request
-			one.Items, one.Count = nil, 1
-			one.Prompt = strings.TrimSpace(strings.TrimSpace(request.Prompt) + "\n" + item.Prompt)
-			one.NegativePrompt = strings.TrimSpace(strings.TrimSpace(request.NegativePrompt) + "\n" + item.NegativePrompt)
-			if item.Steps != nil {
-				one.Steps = *item.Steps
-			}
-			if item.CFGScale != nil {
-				one.CFGScale = item.CFGScale
-			}
-			if item.Seed != nil {
-				one.Seed = item.Seed
-			}
-			g, err := imageGenerationFor(one, profile)
-			if err != nil {
-				return nil, fmt.Errorf("image %d: %w", index+1, err)
-			}
-			if first == nil {
-				first = g
-			}
-			items = append(items, imagegen.SeriesPrompt{Prompt: g.Prompt, NegativePrompt: g.NegativePrompt, Steps: g.Profile.Steps, CFGScale: g.Profile.CFGScale})
-		}
-		first.Count, first.items = count, items
-		return first, nil
-	}
 	if _, err = imageBatchSeed(request, profile, count); err != nil {
 		return nil, err
 	}
-	profile = cloneImageProfile(profile)
+	// All items share the same references and mask. Decode the PNG once,
+	// not once per prompt. The resulting canvas policy also applies to every item.
 	refs := append([]string{}, request.ReferenceImages...)
 	if request.InputAssetID != "" {
 		refs = append(refs, request.InputAssetID)
@@ -136,6 +108,49 @@ func imageGenerationFor(request imageJobRequest, profile imageProfile) (*imageGe
 		}
 		profile.PreserveReferenceSize = true
 	}
+	profile = cloneImageProfile(profile)
+	if len(request.Items) > 0 {
+		var first *imageGenerationSummary
+		var items []imagegen.SeriesPrompt
+		if expand {
+			items = make([]imagegen.SeriesPrompt, 0, count)
+		}
+		prompt, negative := strings.TrimSpace(request.Prompt), strings.TrimSpace(request.NegativePrompt)
+		for index, item := range request.Items {
+			if strings.TrimSpace(item.Prompt) == "" || item.Steps != nil && (*item.Steps < 1 || *item.Steps > 100) {
+				return nil, fmt.Errorf("image %d: provide a prompt and 1–100 steps", index+1)
+			}
+			one := request
+			one.Prompt = strings.TrimSpace(prompt + "\n" + item.Prompt)
+			one.NegativePrompt = strings.TrimSpace(negative + "\n" + item.NegativePrompt)
+			if item.Steps != nil {
+				one.Steps = *item.Steps
+			}
+			if item.CFGScale != nil {
+				one.CFGScale = item.CFGScale
+			}
+			if item.Seed != nil && *item.Seed < -1 {
+				return nil, fmt.Errorf("image %d: image seed must be -1 or nonnegative", index+1)
+			}
+			g, err := imageGenerationItem(one, profile, refs, 1)
+			if err != nil {
+				return nil, fmt.Errorf("image %d: %w", index+1, err)
+			}
+			if first == nil {
+				first = g
+			}
+			if expand {
+				items = append(items, imagegen.SeriesPrompt{Prompt: g.Prompt, NegativePrompt: g.NegativePrompt, Steps: g.Profile.Steps, CFGScale: g.Profile.CFGScale})
+			}
+		}
+		first.Count, first.items = count, items
+		return first, nil
+	}
+	return imageGenerationItem(request, profile, refs, count)
+}
+
+func imageGenerationItem(request imageJobRequest, profile imageProfile, refs []string, count int) (*imageGenerationSummary, error) {
+	var err error
 	preferReference := profile.PreserveReferenceSize && len(refs) > 0
 	if request.Width != 0 && !preferReference {
 		profile.Width = request.Width

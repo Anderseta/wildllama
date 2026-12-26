@@ -197,6 +197,7 @@ func TestEstimateMoEWithAuxiliaryCache(t *testing.T) {
 		{"dflash", "auto", draftTypeDSpark, true, 3},
 		{"dflash", draftTypeDSpark, draftTypeDSpark, true, 3},
 		{"eagle3", "auto", draftTypeEagle3, false, 3},
+		{"llama", "auto", "", false, 1},
 		{"llama", "draft-simple", draftTypeSimple, false, 1},
 		{"qwen35moe", "draft-simple", draftTypeSimple, false, 1},
 	} {
@@ -487,6 +488,21 @@ func TestEstimateServerVRAMRejectsMalformedOptionalDimensions(t *testing.T) {
 	}
 }
 
+func TestEstimateServerVRAMNativeContextLimit(t *testing.T) {
+	if !validNativeContext(0, 1) || !validNativeContext(1<<20, 32) {
+		t.Fatal("valid automatic or parallel context rejected")
+	}
+	f := loadTestGGUF(t, qwen35MemoryMetadata())
+	opts := api.DefaultOptions()
+	for _, dimensions := range [][2]int{{-1, 1}, {131072, 0}, {131072, 32768}, {8192, math.MaxInt}} {
+		opts.NumCtx = dimensions[0]
+		parallel := dimensions[1]
+		if validNativeContext(opts.NumCtx, parallel) || EstimateServerVRAM("", f, opts, parallel).Valid {
+			t.Fatalf("unrepresentable native context allowed: %v", dimensions)
+		}
+	}
+}
+
 func TestEstimateServerVRAMInvalidAndOverflow(t *testing.T) {
 	clearEstimateCacheEnvironment(t)
 	opts := api.DefaultOptions()
@@ -546,6 +562,30 @@ func TestEstimateServerVRAMNemoChonk(t *testing.T) {
 	e := EstimateServerVRAM("", loadTestGGUF(t, kv), opts, 1)
 	if !e.Valid || e.KV != 400<<20 || e.InitialKV != e.KV || e.Recurrent != 56819712 {
 		t.Fatalf("NemoChonk cache: %+v", e)
+	}
+	target := loadTestGGUF(t, kv)
+	// A paired assistant uses only its prediction head, even when the
+	// sidecar also describes all 40 target layers in its header.
+	opts.DraftNumPredict, opts.SpeculativeType = 1, "auto"
+	kv["nemochonk.nextn_predict_layers"] = uint32(1)
+	for _, n := range []int{1, 41} {
+		kv["nemochonk.block_count"] = uint32(n)
+		kv["nemochonk.attention.head_count_kv"] = append(heads[:n-1:n-1], 1)
+		path, aux := writeTestGGUF(t, kv, nil)
+		config := LlamaServerConfig{DraftModelPath: path}
+		plan, err := config.PrepareDraft(target, opts)
+		if err != nil || plan.kind != draftTypeMTP {
+			t.Fatalf("NemoChonk head: %+v %v", plan, err)
+		}
+		for format, extraMiB := range map[string]uint64{"f16": 100, "f8_e4m3": 50} {
+			opts.RunnerEnv["LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"] = format
+			opts.RunnerEnv["LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"] = format
+			got := plan.EstimateServerVRAM("", target, opts, 1)
+			if !got.Valid || got.Weights != e.Weights+aux.FileSize() || got.KV != e.KV+extraMiB<<20 ||
+				got.InitialKV != got.KV || got.Recurrent != 2*e.Recurrent {
+				t.Fatalf("NemoChonk paired %d-layer header, %s: %+v", n, format, got)
+			}
+		}
 	}
 	delete(kv, "nemochonk.attention.indexer.key_length")
 	if EstimateServerVRAM("", loadTestGGUF(t, kv), opts, 1).Valid {

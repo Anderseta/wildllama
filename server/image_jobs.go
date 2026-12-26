@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,10 +67,31 @@ func (v *imageService) retainedJobsLocked() []*imageJob {
 			}
 		}
 	}
-	kept := make([]*imageJob, 0, len(v.jobs))
-	for _, job := range v.jobs {
-		if remove > 0 && imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() && !job.VideoRecordPending && !job.historyPending {
-			remove--
+	// A long video or a resumed job can finish after hundreds of later
+	// submissions. Evict by completion time, keeping API pagination order.
+	candidates := make([]int, 0, len(v.jobs))
+	for i, job := range v.jobs {
+		if imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() && !job.VideoRecordPending && !job.historyPending {
+			candidates = append(candidates, i)
+		}
+	}
+	if len(candidates) == 0 {
+		return v.jobs
+	}
+	finished := func(i int) time.Time {
+		job := v.jobs[i]
+		if job.FinishedAt != nil {
+			return *job.FinishedAt
+		}
+		return job.CreatedAt
+	}
+	slices.SortStableFunc(candidates, func(a, b int) int { return finished(a).Compare(finished(b)) })
+	drop := candidates[:min(remove, len(candidates))]
+	slices.Sort(drop)
+	kept := make([]*imageJob, 0, len(v.jobs)-len(drop))
+	for i, job := range v.jobs {
+		if len(drop) > 0 && i == drop[0] {
+			drop = drop[1:]
 			continue
 		}
 		kept = append(kept, job)
@@ -367,6 +389,7 @@ func (v *imageService) workQueue(transfer bool) {
 			// Full successful delivery was committed while holding the lease.
 			// A later cancellation cannot undo saved output or require a reload.
 			job.cancel()
+			job.releaseWorkBuffers()
 			v.mu.Unlock()
 			continue
 		}
@@ -1212,7 +1235,7 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "image profile was not found"})
 		return
 	}
-	generation, err := imageGenerationFor(request, profile)
+	generation, err := planImageGeneration(request, profile, false)
 	if err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
@@ -1245,7 +1268,7 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "image runtime is not ready: " + status.Error})
 		return
 	}
-	if len(generation.items) > 1 && !(status.ImageSeriesSupported && status.ImagePromptSeriesSupported) {
+	if len(request.Items) > 1 && !(status.ImageSeriesSupported && status.ImagePromptSeriesSupported) {
 		c.JSON(400, gin.H{"error": "Atualize o runtime de imagem do Wildllama para gerar uma fila com prompts diferentes."})
 		return
 	}

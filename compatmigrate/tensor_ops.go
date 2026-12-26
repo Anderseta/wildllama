@@ -3,6 +3,7 @@ package compatmigrate
 import (
 	"fmt"
 	"io"
+	"math"
 	"slices"
 
 	"github.com/ollama/ollama/fs/gguf"
@@ -102,7 +103,8 @@ func concatSourceTensorsSlowDim(dim int, name string, tensors ...*sourceTensor) 
 	kind := compatOutputTensorType(name, tensors[0].name, tensors[0].info.Type)
 	shape := slices.Clone(tensors[0].shape)
 	shape[dim] = 0
-	for _, t := range tensors {
+	parts := slices.Clone(tensors)
+	for index, t := range tensors {
 		if compatOutputTensorType(name, t.name, t.info.Type) != kind {
 			return nil, fmt.Errorf("concat tensor %s: mixed tensor types %v and %v", name, kind, t.info.Type)
 		}
@@ -118,13 +120,17 @@ func concatSourceTensorsSlowDim(dim int, name string, tensors ...*sourceTensor) 
 			}
 		}
 		shape[dim] += t.shape[dim]
+		if t.encodedType() != kind {
+			parts[index] = t.Clone()
+			parts[index].SetOutputType(kind)
+		}
 	}
 
 	return &outTensor{
 		Name:     name,
 		Kind:     uint32(kind),
 		Shape:    shape,
-		WriterTo: sourceTensorSlowDimConcat{tensors: tensors},
+		WriterTo: sourceTensorSlowDimConcat{tensors: parts},
 	}, nil
 }
 
@@ -318,12 +324,24 @@ func readSourceTensorFloatData(t *sourceTensor) ([]float32, error) {
 		}
 	}
 
-	dataBytes, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
+	return readTensorData(r, info)
+}
 
-	return decodeTensorData(info.Type, dataBytes, info.Shape)
+func readTensorData(r io.Reader, info gguf.TensorInfo) ([]float32, error) {
+	// A SectionReader can end early if the source changed after validation.
+	// Read exactly the declared size without growing and recopying the buffer.
+	size := info.NumBytes()
+	if size <= 0 || size > math.MaxInt || info.NumValues() > math.MaxInt/4 {
+		return nil, fmt.Errorf("invalid tensor size for %q", info.Name)
+	}
+	b := make([]byte, size)
+	if _, err := io.ReadFull(r, b); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("read tensor %q: %w", info.Name, err)
+	}
+	return decodeTensorData(info.Type, b, info.Shape)
 }
 
 func copyTensorPrefix(name string, t *sourceTensor, shape []uint64) *outTensor {
@@ -339,41 +357,12 @@ func copyTensorPrefix(name string, t *sourceTensor, shape []uint64) *outTensor {
 }
 
 func decodeTensorData(kind gguf.TensorType, b []byte, shape []uint64) ([]float32, error) {
-	switch kind {
-	case gguf.TensorTypeQ8_0, gguf.TensorTypeQ5_0, gguf.TensorTypeQ4_K, gguf.TensorTypeQ6_K:
-		if len(shape) == 0 {
-			return nil, fmt.Errorf("decoded tensor shape is empty for %v", kind)
-		}
-
-		cols := int(shape[0])
-		rows := 1
-		if len(shape) > 1 {
-			rows = int(shape[1])
-		}
-		if rows <= 0 || cols <= 0 {
-			return nil, fmt.Errorf("invalid tensor shape %v for %v", shape, kind)
-		}
-
-		rowBytes := gguf.TensorInfo{Name: "row", Shape: []uint64{uint64(cols)}, Type: kind}.NumBytes()
-		if rowBytes <= 0 {
-			return nil, fmt.Errorf("unsupported row width %d for %v", cols, kind)
-		}
-		if want := int(rowBytes) * rows; len(b) != want {
-			return nil, fmt.Errorf("tensor has %d bytes, expected %d for shape %v type %v", len(b), want, shape, kind)
-		}
-
-		out := make([]float32, cols*rows)
-		for row := range rows {
-			start := row * int(rowBytes)
-			end := start + int(rowBytes)
-			decoded, err := decodeTensorRow(kind, b[start:end], cols)
-			if err != nil {
-				return nil, err
-			}
-			copy(out[row*cols:], decoded)
-		}
-		return out, nil
-	default:
-		return decodeFloatTensor(kind, b)
+	// GGUF stores complete blocks contiguously across rows, planes and
+	// experts. Validate the row width first, then decode into one output.
+	info := gguf.TensorInfo{Type: kind, Shape: shape}
+	n := info.NumValues()
+	if size := info.NumBytes(); size <= 0 || size != int64(len(b)) || n > math.MaxInt/4 {
+		return nil, fmt.Errorf("invalid %v tensor with shape %v and %d bytes", kind, shape, len(b))
 	}
+	return decodeTensorRow(kind, b, int(n))
 }

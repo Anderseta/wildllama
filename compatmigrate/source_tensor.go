@@ -152,15 +152,10 @@ func (t *sourceTensor) WriteTo(w io.Writer) (int64, error) {
 		if t.byteLimit > 0 {
 			return copyNBuffer(w, r, t.byteLimit, *buf)
 		}
-		return io.CopyBuffer(w, r, *buf)
+		return copyNBuffer(w, r, info.NumBytes(), *buf)
 	}
 
-	dataBytes, err := io.ReadAll(r)
-	if err != nil {
-		return 0, err
-	}
-
-	data, err := decodeTensorData(info.Type, dataBytes, info.Shape)
+	data, err := readTensorData(r, info)
 	if err != nil {
 		return 0, err
 	}

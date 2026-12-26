@@ -147,6 +147,9 @@ func (v Value) LayerUint(layer, layers uint64) (uint64, bool) {
 // uintRange visits the original table once. Values returned by Uints and
 // Ints must otherwise be independently owned, even for read-only queries.
 func (v Value) uintRange(fallback uint64) (uint64, uint64) {
+	if a, ok := v.value.(skippedArray); ok && a.signature != nil {
+		return a.signature.low, a.signature.high
+	}
 	layers := uint64(1)
 	if r := reflect.ValueOf(v.value); r.Kind() == reflect.Slice {
 		layers = uint64(r.Len())

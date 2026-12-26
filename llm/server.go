@@ -139,7 +139,7 @@ func NewLlamaServer(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath st
 
 	// Verify the requested context size is <= the model training size
 	trainCtx := f.KV().ContextLength()
-	if opts.NumCtx > int(trainCtx) && trainCtx > 0 {
+	if opts.NumCtx > 0 && uint64(opts.NumCtx) > trainCtx && trainCtx > 0 {
 		if policy, err := api.ResolveGPUExecution(opts); err != nil {
 			return nil, err
 		} else if policy.Exclusive {

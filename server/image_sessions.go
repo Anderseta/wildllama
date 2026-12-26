@@ -250,6 +250,7 @@ func (s *Server) imageSessionDeleteHandler(c *gin.Context) {
 		if job.Status == "queued" {
 			now := time.Now().UTC()
 			job.Status, job.Phase, job.FinishedAt = "cancelled", "cancelled", &now
+			job.releaseWorkBuffers()
 		}
 	}
 	v.compactImageQueueLocked()

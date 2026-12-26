@@ -331,6 +331,51 @@ func TestMemoryAccountingManagedAggregateDoesNotInventDeviceSplit(t *testing.T) 
 	}
 }
 
+func TestMemoryAccountingRefittedDevices(t *testing.T) {
+	runner, writer := kvRuntimeFixture()
+	const fit = "common_params_fit_impl:   - %s (GPU): 20 layers ( %d overflowing), 100 MiB used, 200 MiB free\n"
+	for _, step := range []struct {
+		name         string
+		count, total int
+	}{
+		{"CUDA0", 2, 2}, {"CUDA1", 1, 3}, {"CUDA0", 2, 3},
+		{"CUDA1", 0, 2}, {"CUDA0", 0, 0},
+	} {
+		fmt.Fprintf(writer, fit, step.name, step.count)
+		if got := runner.RuntimeMemory().OverflowLayers; got != step.total {
+			t.Fatalf("%+v: overflow layers = %d", step, got)
+		}
+	}
+	fmt.Fprintf(writer, fit, "CUDA0", 4)
+	runner.resetLoadAccounting()
+	fmt.Fprintf(writer, fit, "CUDA0", 1)
+	if got := runner.RuntimeMemory().OverflowLayers; got != 1 {
+		t.Fatalf("retained stale devices after restart: %d", got)
+	}
+}
+
+func TestMemoryAccountingInvalidNativeSamples(t *testing.T) {
+	runner, writer := kvRuntimeFixture()
+	runner.gpus = []ml.DeviceInfo{{Name: "CUDA0", TotalMemory: 8192 << 20}}
+	_, _ = io.WriteString(writer, "using device CUDA0 (GPU) - 4096 MiB free\n"+
+		"load_tensors: offloaded 15/25 layers to GPU\n"+
+		"load_tensors: CUDA0 model buffer size = 256.00 MiB\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 64.00 MiB\n"+
+		"using device CUDA0 (GPU) - 17592186044416 MiB free\n"+
+		"load_tensors: offloaded 26/25 layers to GPU\n"+
+		"KV growth: 2048 initial cells, 65536 logical cells, 17592186044416.00 MiB virtual capacity\n"+
+		"load_tensors: CUDA0 model buffer size = 17592186044416.00 MiB\n"+
+		"impl: CUDA0 MoE cache size = 17592186044416.00 MiB for 64.00 MiB of host experts\n"+
+		"gpu-exclusive: 17592186044416.00 MiB bounded expert cache\n")
+	if got := runner.RuntimeMemory(); got.GPULayers != 15 || got.AllocatedVRAMBytes != 320<<20 ||
+		got.KVCapacityBytes != 64<<20 || got.KVGrowthObserved || got.WeightStreaming {
+		t.Fatalf("invalid samples replaced valid counters: %+v", got)
+	}
+	if free := runner.GetDeviceInfos(t.Context())[0].FreeMemory; free != (4096-320)<<20 {
+		t.Fatalf("invalid free memory replaced valid counter: %d", free)
+	}
+}
+
 func TestMemoryAccountingLiveGPUContextWithoutAllocator(t *testing.T) {
 	const mib = uint64(1 << 20)
 	runner, writer := kvRuntimeFixture()
@@ -365,6 +410,7 @@ func TestMemoryAccountingLiveGPUContextWithoutAllocator(t *testing.T) {
 	if got := runner.VRAMByGPU(id); got != 2550*mib {
 		t.Fatalf("single device renumbered by the child lost non-KV allocations: %d MiB", got/mib)
 	}
+	check(2550, 128)
 	runner.gpus[0].Name = "CUDA0"
 	// An aggregate allocator counter already includes all cache pages.
 	runner.status = NewStatusWriter(io.Discard)

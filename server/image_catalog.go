@@ -214,7 +214,23 @@ func (v *imageService) commitImageAssetsLocked(db *sql.DB, changed map[string]im
 	return nil
 }
 
+// Release private inputs that are never used for history, chat cleanup or
+// resumption. A video resume rebuilds its request from the saved generation.
+// Keep output roots, reference IDs, fingerprints and checkpoint state intact.
+func (job *imageJob) releaseWorkBuffers() {
+	if job.executing || !imageTerminal(job.Status) {
+		return
+	}
+	job.Request.Items, job.Request.Inpaint = nil, nil
+	job.Config.Profiles = nil
+	job.Copy, job.LoRA = nil, nil
+	if job.Generation != nil {
+		job.Generation.items = nil
+	}
+}
+
 func (v *imageService) persistImageJobStateLocked(job *imageJob) {
+	job.releaseWorkBuffers()
 	// Preserve evidence of a completed step across shutdown, including a
 	// paused RAM checkpoint that saveVideoCheckpoints will flush on exit.
 	if job.Video != nil {

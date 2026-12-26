@@ -19,11 +19,17 @@ func managedRangeBytes(line []byte) (uint64, bool) {
 	if len(raw) == 0 {
 		return 0, false
 	}
+	return memoryBytesFromMiB(raw)
+}
+
+// Never replace a valid native sample with a truncated byte count. In
+// particular, a finite float64 can overflow uint64 after MiB conversion.
+func memoryBytesFromMiB(raw []byte) (uint64, bool) {
 	mib, err := strconv.ParseFloat(string(raw), 64)
-	if err != nil || mib >= 1<<44 {
+	if err != nil || !(mib >= 0 && mib < 1<<44) {
 		return 0, false
 	}
-	return uint64(mib * 1024 * 1024), true
+	return uint64(mib * bytesPerMiB), true
 }
 
 // Only a plain success record can bypass diagnostic scanning. An error
