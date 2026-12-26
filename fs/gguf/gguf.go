@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -202,7 +203,16 @@ func (f *File) tensorName(raw []byte) string {
 	return f.nameBuf.String()[first:]
 }
 
+// Names must survive both the native C string boundary and JSON metadata
+// round trips. Tokenizer values, in contrast, can contain arbitrary bytes.
+func validGGUFName(name string) bool {
+	return name != "" && strings.IndexByte(name, 0) < 0 && utf8.ValidString(name)
+}
+
 func (f *File) decodeTensor(name string, dims uint32, fields []byte) (TensorInfo, error) {
+	if !validGGUFName(name) {
+		return TensorInfo{}, fmt.Errorf("%w invalid GGUF tensor name", ErrUnsupported)
+	}
 	width := int(dims) * 8
 	// Small, independent slabs avoid a heap object per expert tensor.
 	// Cap each slice so appending to a shape cannot change the next one.
@@ -251,6 +261,9 @@ func (f *File) readKeyValue() (KeyValue, error) {
 	key, err := readString(f)
 	if err != nil {
 		return KeyValue{}, err
+	}
+	if !validGGUFName(key) {
+		return KeyValue{}, fmt.Errorf("%w invalid GGUF metadata key", ErrUnsupported)
 	}
 
 	t, err := f.reader.uint32(f.byteOrder)
@@ -434,7 +447,7 @@ func readArrayData[T any](f *File, n uint64) (any, error) {
 	var value T
 	width := binary.Size(value)
 	if width <= 0 || size > maxInt()/width {
-		return nil, fmt.Errorf("array byte size overflows")
+		return nil, fmt.Errorf("%w array byte size overflows", ErrUnsupported)
 	}
 	if f.maxArraySize >= 0 && size > f.maxArraySize {
 		if err := f.skipPayload(size * width); err != nil {
@@ -621,10 +634,10 @@ func skipString(f *File) error {
 
 func checkedLength(n uint64, kind string, max uint64) (int, error) {
 	if n > uint64(maxInt()) {
-		return 0, fmt.Errorf("%s %d exceeds maximum %d", kind, n, maxInt())
+		return 0, fmt.Errorf("%w %s %d exceeds maximum %d", ErrUnsupported, kind, n, maxInt())
 	}
 	if n > max {
-		return 0, fmt.Errorf("%s %d exceeds maximum %d", kind, n, max)
+		return 0, fmt.Errorf("%w %s %d exceeds maximum %d", ErrUnsupported, kind, n, max)
 	}
 	return int(n), nil
 }

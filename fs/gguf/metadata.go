@@ -147,9 +147,6 @@ func (f *File) validateTensorTable(fileSize int64, names map[string]struct{}) (u
 	var next, tensorBytes, parameterCount uint64
 	mask := f.dataAlignment - 1
 	for _, tensor := range f.tensors.values {
-		if tensor.Name == "" || strings.IndexByte(tensor.Name, 0) >= 0 {
-			return 0, 0, fmt.Errorf("%w invalid GGUF tensor name", ErrUnsupported)
-		}
 		// The set stores no payload. One insertion detects a duplicate
 		// without hashing each expert name twice, including across parts.
 		before := len(names)

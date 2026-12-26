@@ -314,13 +314,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		} else if r.Files != nil {
 			baseLayers, err = convertModelFromFiles(reqCtx, r.Files, fn)
 			if err != nil {
-				for _, badReq := range []error{errNoFilesProvided, errOnlyGGUFSupported, errUnknownType, errInvalidSplitGGUF, errInvalidGGUFInput, errMixedModelTypes, errAdaptersUnsupported, gguf.ErrUnsupported} {
-					if errors.Is(err, badReq) {
-						send(gin.H{"error": err.Error(), "status": http.StatusBadRequest})
-						return
-					}
-				}
-				send(gin.H{"error": err.Error()})
+				send(createGGUFErrorResponse(err))
 				return
 			}
 		} else {
@@ -337,7 +331,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		if !remote && r.DraftFiles != nil {
 			draftLayers, err = convertDraftModelFromFiles(reqCtx, r.DraftFiles, fn)
 			if err != nil {
-				send(gin.H{"error": err.Error(), "status": http.StatusBadRequest})
+				send(createGGUFErrorResponse(err))
 				return
 			}
 		}
@@ -442,6 +436,18 @@ func createSafetensorsModel(ctx context.Context, r api.CreateRequest, name model
 		DraftDir:      draftDir,
 		DraftQuantize: r.DraftQuantize,
 	}, store, writeSafetensorsManifest(r, draftDir, fn), progressFn)
+}
+
+func createGGUFErrorResponse(err error) gin.H {
+	for _, badReq := range []error{
+		errNoFilesProvided, errOnlyGGUFSupported, errUnknownType, errInvalidSplitGGUF,
+		errInvalidGGUFInput, errMixedModelTypes, errAdaptersUnsupported, gguf.ErrUnsupported, fs.ErrNotExist,
+	} {
+		if errors.Is(err, badReq) {
+			return gin.H{"error": err.Error(), "status": http.StatusBadRequest}
+		}
+	}
+	return gin.H{"error": err.Error()}
 }
 
 func createSafetensorsErrorResponse(err error) gin.H {
@@ -712,6 +718,9 @@ func convertDraftModelFromFiles(ctx context.Context, files map[string]string, fn
 }
 
 func convertModelFromFilesWithMediaType(ctx context.Context, files map[string]string, mediaType string, detectTemplate bool, fn func(resp api.ProgressResponse)) ([]*modelLayer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	modelType, err := detectModelTypeFromFiles(files)
 	if err != nil {
 		return nil, err
@@ -735,7 +744,15 @@ func convertModelFromFilesWithMediaType(ctx context.Context, files map[string]st
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			layers, err := ggufLayersWithMediaType(files[filePath], filePath, mediaType, fn)
+			// Progress delivery may block until the client cancels.
+			fn(api.ProgressResponse{Status: "parsing GGUF"})
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			layers, err := ggufLayersWithMediaType(files[filePath], filePath, mediaType)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -854,7 +871,7 @@ func detectModelTypeFromFile(filePath, digest string) (string, error) {
 	if strings.HasSuffix(filePath, ".safetensors") {
 		return "safetensors", nil
 	}
-	if strings.HasSuffix(filePath, ".gguf") {
+	if strings.EqualFold(filepath.Ext(filePath), ".gguf") {
 		return "gguf", nil
 	}
 
@@ -1162,10 +1179,9 @@ func validateCreateManifestListRequest(r api.CreateRequest) error {
 	}
 }
 
-func ggufLayersWithMediaType(digest, sourceName, mediaType string, fn func(resp api.ProgressResponse)) ([]*modelLayer, error) {
+func ggufLayersWithMediaType(digest, sourceName, mediaType string) ([]*modelLayer, error) {
 	var layers []*modelLayer
 
-	fn(api.ProgressResponse{Status: "parsing GGUF"})
 	blobPath, err := manifest.BlobsPath(digest)
 	if err != nil {
 		return nil, err
@@ -1173,7 +1189,14 @@ func ggufLayersWithMediaType(digest, sourceName, mediaType string, fn func(resp 
 
 	metadata, err := llm.LoadImportHeader(blobPath)
 	if err != nil {
-		return nil, err
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil, fmt.Errorf("%w: blob not found for %q (digest %s): %w", errInvalidGGUFInput, sourceName, digest, fs.ErrNotExist)
+		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+			return nil, fmt.Errorf("%w: truncated GGUF %q: %w", errInvalidGGUFInput, sourceName, err)
+		default:
+			return nil, fmt.Errorf("read GGUF %q: %w", sourceName, err)
+		}
 	}
 
 	if metadata.Kind() == "adapter" {

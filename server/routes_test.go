@@ -853,7 +853,7 @@ func TestRoutes(t *testing.T) {
 
 		modelName := model.ParseName(name)
 
-		baseLayers, err := ggufLayersWithMediaType(digest, "test.gguf", "", fn)
+		baseLayers, err := ggufLayersWithMediaType(digest, "test.gguf", "")
 		if err != nil {
 			t.Fatalf("failed to create model: %v", err)
 		}

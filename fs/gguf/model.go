@@ -223,6 +223,13 @@ func (m *Metadata) SplitCount() (uint64, error) {
 			return 0, fmt.Errorf("invalid split.no for a standalone file")
 		}
 	}
+	// A one-part split bypasses multi-file grouping, so its declared total
+	// must already match the complete descriptor table in this file.
+	if count == 1 && m.Has("split.tensors.count") {
+		if total, ok := m.UintOK("split.tensors.count"); !ok || total != uint64(m.NumTensors()) {
+			return 0, fmt.Errorf("invalid split.tensors.count for a single part with %d tensors", m.NumTensors())
+		}
+	}
 	return count, nil
 }
 
@@ -268,6 +275,9 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 		}
 		if i == 0 {
 			split = count > 1
+		}
+		if count == 1 && len(paths) > 1 {
+			return nil, fmt.Errorf("%w GGUF file %q declares a single part, received %d", ErrUnsupported, path, len(paths))
 		}
 		if split || count > 1 {
 			if !split || count != uint64(len(paths)) {

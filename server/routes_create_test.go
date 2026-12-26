@@ -328,7 +328,7 @@ func BenchmarkGGUFProfileHeader(b *testing.B) {
 	}, []*gguftest.Tensor{{Name: "blk.0.ffn_up_exps.weight", Type: gguf.TensorTypeF32, Shape: []uint64{1, 1, 256}, WriterTo: bytes.NewReader(make([]byte, 1024))}})
 	b.ReportAllocs()
 	for b.Loop() {
-		layers, err := ggufLayersWithMediaType(digest, "profile.gguf", "", func(api.ProgressResponse) {})
+		layers, err := ggufLayersWithMediaType(digest, "profile.gguf", "")
 		if err != nil || len(layers) != 1 || layers[0].GGUF.ExpertCount() != 256 || layers[0].parameterCount != 256 {
 			b.Fatal(err)
 		}
@@ -343,7 +343,7 @@ func TestCreateModelPublishesCorrectedLlama3GGUF(t *testing.T) {
 		"general.architecture": "llama", "tokenizer.ggml.tokens": tokens,
 		"tokenizer.ggml.eos_token_id": uint32(128001),
 	}, []*gguftest.Tensor{{Name: "token_embd.weight", Type: gguf.TensorTypeF32, Shape: []uint64{1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))}})
-	layers, err := ggufLayersWithMediaType(old, "test.gguf", "", func(api.ProgressResponse) {})
+	layers, err := ggufLayersWithMediaType(old, "test.gguf", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +392,7 @@ func TestCreateModelInfersGGUFFileTypesWithoutRewrite(t *testing.T) {
 					WriterTo: bytes.NewReader(make([]byte, 4)),
 				},
 			})
-			baseLayers, err := ggufLayersWithMediaType(digest, "test.gguf", "", func(api.ProgressResponse) {})
+			baseLayers, err := ggufLayersWithMediaType(digest, "test.gguf", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -588,7 +588,7 @@ func TestCreateModelRetainsSplitDraftGGUF(t *testing.T) {
 			WriterTo: bytes.NewReader(make([]byte, 4)),
 		},
 	})
-	baseLayers, err := ggufLayersWithMediaType(modelDigest, "model.gguf", "", func(api.ProgressResponse) {})
+	baseLayers, err := ggufLayersWithMediaType(modelDigest, "model.gguf", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -731,7 +731,7 @@ func TestSplitGGUFExpertOrderAndReuse(t *testing.T) {
 			}
 			digest = other.Digest
 		}
-		layers, err := ggufLayersWithMediaType(digest, fmt.Sprintf("q-0000%d-of-00002.gguf", i+1), "", func(api.ProgressResponse) {})
+		layers, err := ggufLayersWithMediaType(digest, fmt.Sprintf("q-0000%d-of-00002.gguf", i+1), "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -987,7 +987,7 @@ func TestGGUFLayersClassifiesMMProjAsProjector(t *testing.T) {
 			WriterTo: bytes.NewReader(make([]byte, 4)),
 		},
 	})
-	layers, err := ggufLayersWithMediaType(digest, "mmproj-gemma-4-12B-it-bf16.gguf", "", func(api.ProgressResponse) {})
+	layers, err := ggufLayersWithMediaType(digest, "mmproj-gemma-4-12B-it-bf16.gguf", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1012,7 +1012,7 @@ func TestCreateModelRejectsGGUFQuantize(t *testing.T) {
 			WriterTo: bytes.NewReader(make([]byte, 2)),
 		},
 	})
-	baseLayers, err := ggufLayersWithMediaType(digest, "test.gguf", "", func(api.ProgressResponse) {})
+	baseLayers, err := ggufLayersWithMediaType(digest, "test.gguf", "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,7 +28,7 @@ func newLazy[T any](f *File, fn func() (T, error)) (*lazy[T], error) {
 		return nil, err
 	}
 	if it.count > uint64(maxInt()) {
-		return nil, fmt.Errorf("GGUF item count %d exceeds maximum %d", it.count, maxInt())
+		return nil, fmt.Errorf("%w GGUF item count %d exceeds maximum %d", ErrUnsupported, it.count, maxInt())
 	}
 
 	return &it, nil

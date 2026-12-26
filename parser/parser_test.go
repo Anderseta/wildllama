@@ -1283,7 +1283,6 @@ func TestFilesForModel(t *testing.T) {
 			},
 			wantFiles: []string{
 				"model.gguf",
-				"config.json",
 			},
 		},
 		{
@@ -1310,7 +1309,6 @@ func TestFilesForModel(t *testing.T) {
 			},
 			wantFiles: []string{
 				"model.bin",
-				"config.json",
 			},
 		},
 		{

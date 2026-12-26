@@ -76,11 +76,10 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 				return nil, err
 			}
 
+			// Once a local source matched, a missing member (for example
+			// a dangling shard link) is a file error, even for FROM.
 			digestMap, err := fileDigestMapForPaths(paths)
-			if errors.Is(err, os.ErrNotExist) {
-				req.From = c.Args
-				continue
-			} else if err != nil {
+			if err != nil {
 				return nil, err
 			}
 			for _, path := range paths {
@@ -220,6 +219,11 @@ func expandPaths(path, relativeDir string) ([]string, error) {
 		// unmatched FROM as a model name, but keep DRAFT strictly file-based.
 		if runtime.GOOS == "windows" && strings.ContainsAny(path, "*?") {
 			return nil, &os.PathError{Op: "glob", Path: path, Err: os.ErrNotExist}
+		}
+		// Glob suppresses I/O errors. Distinguish an unmatched source from
+		// an inaccessible one before allowing FROM to use a model name.
+		if _, err := os.Lstat(path); err != nil {
+			return nil, err
 		}
 		return []string{path}, nil
 	}
@@ -377,7 +381,7 @@ func filesForModel(path string) ([]string, error) {
 			if ct, err := detectContentType(match); err != nil {
 				return nil, err
 			} else if len(contentType) > 0 && ct != contentType {
-				return nil, fmt.Errorf("invalid content type: expected %s for %s", ct, match)
+				return nil, fmt.Errorf("invalid content type for %s: expected %s, got %s", match, contentType, ct)
 			}
 		}
 
@@ -406,12 +410,17 @@ func filesForModel(path string) ([]string, error) {
 		// pytorch files might also be unresolved git lfs references; skip if they are
 		// covers consolidated.x.pth, consolidated.pth
 		files = append(files, pt...)
-	} else if gg, _ := glob(filepath.Join(path, "*.gguf"), "application/octet-stream"); len(gg) > 0 {
-		// covers gguf files ending in .gguf
-		files = append(files, gg...)
-	} else if gg, _ := glob(filepath.Join(path, "*.bin"), "application/octet-stream"); len(gg) > 0 {
-		// covers gguf files ending in .bin
-		files = append(files, gg...)
+	} else if gg, err := glob(filepath.Join(path, "*.[gG][gG][uU][fF]"), "application/octet-stream"); err != nil {
+		// A failed shard must not cause selection of an unrelated .bin.
+		return nil, err
+	} else if len(gg) > 0 {
+		// GGUF is self-contained. The server reads every selected file
+		// as a GGUF layer, including shards and an optional projector.
+		return gg, nil
+	} else if gg, err := glob(filepath.Join(path, "*.bin"), "application/octet-stream"); err != nil {
+		return nil, err
+	} else if len(gg) > 0 {
+		return gg, nil
 	} else {
 		return nil, ErrModelNotFound
 	}
