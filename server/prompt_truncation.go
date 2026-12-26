@@ -135,6 +135,16 @@ func promptInputLimit(window, strict int) int {
 	return window
 }
 
+func checkStrictInputBudget(ctx context.Context, window, size int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if maxInput := promptInputLimit(window, strictInputBudget(ctx)); size > maxInput {
+		return api.StatusError{StatusCode: 400, ErrorMessage: fmt.Sprintf("context length exceeded: rendered prompt requires %d tokens, input budget %d", size, maxInput)}
+	}
+	return nil
+}
+
 func fittingPromptStart(ctx context.Context, messages []api.Message, budget int, limit func([]bool) int, count func(int) (int, error)) (int, error) {
 	if len(messages) == 0 || ctx.Err() != nil {
 		return 0, ctx.Err()
@@ -145,14 +155,8 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 	if err != nil {
 		return 0, err
 	}
-	if strict := strictInputBudget(ctx); strict > 0 {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
-		}
-		if maxInput := promptInputLimit(budget, strict); size > maxInput {
-			return 0, api.StatusError{StatusCode: 400, ErrorMessage: fmt.Sprintf("context length exceeded: rendered prompt requires %d tokens, input budget %d", size, maxInput)}
-		}
-		return 0, nil
+	if strictInputBudget(ctx) > 0 {
+		return 0, checkStrictInputBudget(ctx, budget, size)
 	}
 	if size <= budget || ctx.Err() != nil {
 		return 0, ctx.Err()

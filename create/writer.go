@@ -1,10 +1,10 @@
 package create
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 
@@ -102,26 +102,53 @@ func writeBlob(ctx context.Context, spec BlobSpec, src *sourceFiles, store BlobS
 	// The quantizer computes the blob's quant metadata itself and ignores
 	// spec.Metadata; today only prequant blobs carry Metadata and they never
 	// take the MLX path.
-	var r io.Reader
 	if needsMLX {
-		if err := checkContext(ctx); err != nil {
-			return LayerInfo{}, err
-		}
-		blobData, err := quantizeBlob(ctx, items) //nolint:staticcheck,nolintlint // quantizeBlob can return nil via runOnMLXThread; staticcheck SA4023 false positive on closure-capture pattern
-		if err != nil {                           //nolint:staticcheck,nolintlint
-			return LayerInfo{}, fmt.Errorf("quantize blob %s: %w", spec.Name, err)
-		}
-		r = bytes.NewReader(blobData)
-	} else {
-		r = safetensors.BuildPackedSafetensorsReaderWithMetadata(tensors, spec.Metadata)
+		return writeQuantizedBlob(ctx, spec.Name, store, func(outPath string) error {
+			return quantizeBlob(ctx, items, outPath)
+		})
 	}
+	r := safetensors.BuildPackedSafetensorsReaderWithMetadata(tensors, spec.Metadata)
+	return storeTensorBlob(ctx, spec.Name, store, r)
+}
 
+// writeQuantizedBlob keeps the output file alive after save releases the MLX
+// thread and its arrays. Validate the header and stream directly from disk so
+// a large expert bank never needs another full copy on the Go heap.
+func writeQuantizedBlob(ctx context.Context, name string, store BlobStore, save func(string) error) (LayerInfo, error) {
 	if err := checkContext(ctx); err != nil {
 		return LayerInfo{}, err
 	}
-	layer, err := store.WriteBlob(ReaderWithContext(ctx, r), manifest.MediaTypeImageTensor, spec.Name)
+	tmpDir, err := os.MkdirTemp("", "ollama-quantize-*")
 	if err != nil {
-		return LayerInfo{}, fmt.Errorf("write blob %s: %w", spec.Name, err)
+		return LayerInfo{}, fmt.Errorf("quantize blob %s: create temp dir: %w", name, err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	outPath := filepath.Join(tmpDir, "blob.safetensors")
+	if err := save(outPath); err != nil {
+		return LayerInfo{}, fmt.Errorf("quantize blob %s: %w", name, err)
+	}
+	if err := checkContext(ctx); err != nil {
+		return LayerInfo{}, err
+	}
+	blob, err := safetensors.OpenForExtraction(outPath)
+	if err != nil {
+		return LayerInfo{}, fmt.Errorf("read quantized blob %s: %w", name, err)
+	}
+	defer blob.Close()
+	if blob.TensorCount() == 0 {
+		return LayerInfo{}, fmt.Errorf("quantized blob %s contains no tensors", name)
+	}
+	return storeTensorBlob(ctx, name, store, blob.FileReader())
+}
+
+func storeTensorBlob(ctx context.Context, name string, store BlobStore, r io.Reader) (LayerInfo, error) {
+	if err := checkContext(ctx); err != nil {
+		return LayerInfo{}, err
+	}
+	layer, err := store.WriteBlob(ReaderWithContext(ctx, r), manifest.MediaTypeImageTensor, name)
+	if err != nil {
+		return LayerInfo{}, fmt.Errorf("write blob %s: %w", name, err)
 	}
 	return layer, nil
 }

@@ -21,6 +21,27 @@ func blockFP8(tensors map[string]string) Inventory {
 	return Inventory{Dir: "test", Tensors: m}
 }
 
+func TestPlanBlockFP8MissingScale(t *testing.T) {
+	for _, name := range []string{
+		"model.layers.0.self_attn.q_proj.weight",
+		"model.layers.0.mlp.experts.0.gate_proj.weight",
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv := newInventory(fp8BlockConfig(128, 128), map[string]string{
+				name:                        "F8_E4M3",
+				"model.embed_tokens.weight": "BF16",
+			})
+			class, err := Classify(inv, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Plan(inv, class, defaultQuantPolicy{}); err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "scale") {
+				t.Fatalf("Plan() error = %v, want missing scale for %s", err, name)
+			}
+		})
+	}
+}
+
 func TestPlanBlockFP8(t *testing.T) {
 	inv := blockFP8(map[string]string{
 		"model.layers.0.self_attn.q_proj.weight":           "F8_E4M3",

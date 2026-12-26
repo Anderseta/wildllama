@@ -273,7 +273,7 @@ func (v *imageService) releaseVideoSourceLocked(id string) {
 		if j.Video == nil || j.Video.History == nil || j.Video.History.ID != id {
 			continue
 		}
-		if !imageTerminal(j.Status) || j.canResumeVideo() || j.VideoRecordPending || (!j.HistoryCleared && j.PersistenceError != "" && j.videoCheckpointPath() != "") {
+		if !imageTerminal(j.Status) || j.historyPending || j.canResumeVideo() || j.VideoRecordPending || (!j.HistoryCleared && j.PersistenceError != "" && j.videoCheckpointPath() != "") {
 			return
 		}
 	}

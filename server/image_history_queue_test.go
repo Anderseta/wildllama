@@ -308,7 +308,7 @@ func TestMediaQueueHistoryMissingStepDoesNotStartOver(t *testing.T) {
 func TestMediaQueueHistoryPreservesUnavailableStepUntilRepair(t *testing.T) {
 	for _, status := range []string{"failed", "cancelled", "interrupted"} {
 		t.Run(status, func(t *testing.T) {
-			_, svc, _, _, _ := newImageTestService(t)
+			_, svc, router, _, _ := newImageTestService(t)
 			svc.workerStarted = true
 			job := pausedVideoFixture(svc.root, "recoverable", "clip")
 			job.Generation.Profile.Width, job.Generation.Profile.Height = 64, 64
@@ -321,6 +321,11 @@ func TestMediaQueueHistoryPreservesUnavailableStepUntilRepair(t *testing.T) {
 			job.discoverSavedStep()
 			if status == "interrupted" {
 				require.Equal(t, "paused", job.Status)
+			} else if status == "cancelled" {
+				diagnostic := job.PersistenceError
+				require.NotEmpty(t, diagnostic)
+				require.Equal(t, 200, imageTestHTTP(router, "POST", "/api/videos/jobs/"+job.ID+"/cancel", nil, "").Code)
+				require.Equal(t, diagnostic, job.PersistenceError)
 			}
 			require.NoError(t, svc.detachVideoSource("clip"))
 			require.FileExists(t, path)
@@ -366,6 +371,154 @@ func TestMediaQueueHistoryClearedVideoStillDeduplicatesRecentRequest(t *testing.
 	require.True(t, replay.HistoryCleared)
 	require.Nil(t, replay.Video)
 	require.Len(t, svc.queue, 1)
+}
+
+func TestMediaQueueHistoryCancelledResumeKeepsSourceUntilDurable(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	svc.workerStarted = true
+	job := pausedVideoFixture(svc.root, "retry", "private-clip")
+	svc.jobs = []*imageJob{job}
+	clip := preparedVideoFixture(t, svc.root, job.Video.History.ID)
+	require.NoError(t, writeImageJSON(clip+".json", imagegen.VideoSource{
+		ID: job.Video.History.ID, Width: job.Generation.Profile.Width, Height: job.Generation.Profile.Height, Frames: job.Video.History.Frames,
+	}))
+	require.NoError(t, svc.detachVideoSource(job.Video.History.ID))
+	code, response := svc.resumeVideo(job.ID)
+	require.Equal(t, 202, code, response)
+
+	// A failed cancellation must leave the last durable attempt usable.
+	history := filepath.Join(svc.root, "jobs.json")
+	recovery := filepath.Join(svc.root, "job-state", job.ID+".json")
+	require.NoError(t, os.Rename(history, history+".old"))
+	require.NoError(t, os.Mkdir(history, 0700))
+	require.NoError(t, os.MkdirAll(recovery, 0700))
+	cancel := func() int {
+		return imageTestHTTP(router, "POST", "/api/videos/jobs/"+job.ID+"/cancel", nil, "").Code
+	}
+	require.Equal(t, 500, cancel())
+	require.True(t, svc.jobs[0].historyPending)
+	for _, suffix := range []string{"", ".json", ".detached"} {
+		require.FileExists(t, clip+suffix)
+	}
+	require.NoError(t, os.Remove(history))
+	require.NoError(t, os.Rename(history+".old", history))
+	require.NoError(t, os.Remove(recovery))
+	require.Equal(t, 200, cancel())
+	require.False(t, svc.jobs[0].historyPending)
+	for _, suffix := range []string{"", ".json", ".detached"} {
+		require.NoFileExists(t, clip+suffix)
+	}
+}
+
+func TestMediaQueueHistoryRecoveredFallbackDiagnostics(t *testing.T) {
+	for _, scenario := range []string{"cancelled", "missing-checkpoint", "voice"} {
+		t.Run(scenario, func(t *testing.T) {
+			_, svc, router, _, _ := newImageTestService(t)
+			svc.workerStarted = true
+			job := pausedVideoFixture(svc.root, "retry", "private-clip")
+			job.ctx, job.cancel = context.WithCancel(svc.ctx)
+			job.Status, job.Phase, job.ResumeFromStart = "queued", "queued", true
+			action, wantStatus := "cancel", "cancelled"
+			switch scenario {
+			case "missing-checkpoint":
+				job.CheckpointStep, job.ResumeFromStart = 1, false
+			case "voice":
+				action, wantStatus = "pause", "paused"
+				job.voiceReference = []byte("synthetic voice")
+				job.VoiceDigest = videoVoiceDigest(job.voiceReference)
+				require.NoError(t, os.MkdirAll(job.videoCheckpointPath()+".voice", 0700))
+			}
+			svc.jobs = []*imageJob{job}
+			clip := preparedVideoFixture(t, svc.root, job.Video.History.ID)
+			require.NoError(t, svc.detachVideoSource(job.Video.History.ID))
+			require.NoError(t, svc.persistJobsLocked())
+
+			// Only the independent recovery record can be written before restart.
+			history := filepath.Join(svc.root, "jobs.json")
+			require.NoError(t, os.Rename(history, history+".old"))
+			require.NoError(t, os.Mkdir(history, 0700))
+			response := imageTestHTTP(router, "POST", "/api/videos/jobs/"+job.ID+"/"+action, nil, "")
+			require.Equal(t, 500, response.Code)
+			require.NotEmpty(t, job.PersistenceError)
+			require.False(t, job.historyPending)
+			require.NoError(t, os.Remove(history))
+			require.NoError(t, os.Rename(history+".old", history))
+
+			t.Setenv("WILDLLAMA_IMAGES_DIR", svc.root)
+			restarted := &Server{}
+			t.Cleanup(restarted.stopImageJobs)
+			recovered := restarted.imageService()
+			require.Len(t, recovered.jobs, 1)
+			saved := recovered.jobs[0]
+			require.Equal(t, wantStatus, saved.Status)
+			recovered.jobs = append(recovered.jobs, &imageJob{ID: "next", Kind: "generate", Status: "completed"})
+			require.NoError(t, recovered.persistJobsLocked())
+			switch scenario {
+			case "cancelled":
+				require.Empty(t, saved.PersistenceError)
+				for _, suffix := range []string{"", ".json", ".detached"} {
+					require.NoFileExists(t, clip+suffix)
+				}
+			case "missing-checkpoint":
+				require.True(t, saved.unreadableStep)
+				require.NotEmpty(t, saved.PersistenceError)
+				require.FileExists(t, clip)
+			case "voice":
+				require.Contains(t, saved.PersistenceError, "voz")
+				require.FileExists(t, clip)
+				require.NoError(t, os.Remove(job.videoCheckpointPath()+".voice"))
+			}
+		})
+	}
+}
+
+func TestMediaQueueHistoryCrossJobRepair(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		t.Run("resume-"+strconv.FormatBool(resume), func(t *testing.T) {
+			_, svc, _, _, _ := newImageTestService(t)
+			job := pausedVideoFixture(svc.root, "first", "private-clip")
+			job.Status = "queued"
+			job.ResumeFromStart = resume
+			clip := preparedVideoFixture(t, svc.root, job.Video.History.ID)
+			if !resume {
+				job.Video.Long.Resume = false
+				require.Empty(t, job.videoCheckpointPath())
+			}
+			other := &imageJob{ID: "second", Kind: "generate", Status: "queued"}
+			svc.jobs = []*imageJob{job, other}
+			history := filepath.Join(svc.root, "jobs.json")
+			recovery := filepath.Join(svc.root, "job-state", job.ID+".json")
+			require.NoError(t, os.Mkdir(history, 0700))
+			require.NoError(t, os.MkdirAll(recovery, 0700))
+			job.finishVideoInterruption(false)
+			svc.persistImageJobStateLocked(job)
+			require.True(t, job.historyPending)
+			diagnostic := job.PersistenceError
+			require.NotEmpty(t, diagnostic)
+			require.NoError(t, svc.detachVideoSource(job.Video.History.ID))
+			require.FileExists(t, clip)
+			require.Error(t, svc.persistJobsLocked())
+			require.Equal(t, diagnostic, job.PersistenceError)
+			require.True(t, job.historyPending)
+
+			// The next change to *any* entry commits the whole queue.
+			require.NoError(t, os.Remove(history))
+			require.NoError(t, os.Remove(recovery))
+			other.Status = "completed"
+			other.PersistenceError = "unrelated error saving another asset"
+			require.NoError(t, svc.persistJobsLocked())
+			require.False(t, job.historyPending)
+			require.Empty(t, job.PersistenceError)
+			require.NoFileExists(t, clip)
+			saved, err := os.ReadFile(history)
+			require.NoError(t, err)
+			var records []imageJob
+			require.NoError(t, json.Unmarshal(saved, &records))
+			require.Len(t, records, 2)
+			require.Empty(t, records[0].PersistenceError)
+			require.Equal(t, other.PersistenceError, records[1].PersistenceError)
+		})
+	}
 }
 
 func TestMediaQueueHistoryCancelledResumeReleasesUnusedVoice(t *testing.T) {

@@ -76,6 +76,9 @@ func newImageHandoff(launch llamaServerLaunchConfig, unstableSplit bool) *imageH
 }
 
 func (c *imageHandoffConfig) lock() (*os.File, error) {
+	suspendedImagePrefix.Lock()
+	discardStaleImageHandoffLocked()
+	suspendedImagePrefix.Unlock()
 	f, err := os.OpenFile(filepath.Join(c.directory, "handoff.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -113,6 +116,25 @@ func (r *imageReceipt) revoked() bool {
 var suspendedImagePrefix struct {
 	sync.Mutex
 	receipt *imageReceipt
+}
+
+// A suspended prefix owns the same file lock as every chat checkpoint.
+// Reclaim an unusable receipt even if the next runner uses a different
+// model. Keep valid prefixes for their original runner and preserve the
+// lease on transient read errors. Caller holds suspendedImagePrefix.
+func discardStaleImageHandoffLocked() {
+	r := suspendedImagePrefix.receipt
+	if r == nil {
+		return
+	}
+	info, err := os.Lstat(r.path)
+	missing := errors.Is(err, os.ErrNotExist)
+	damaged := err == nil && (!info.Mode().IsRegular() || info.Size() != r.size)
+	if !missing && !damaged && !r.revoked() {
+		return
+	}
+	suspendedImagePrefix.receipt = nil
+	r.discard()
 }
 
 func (r *imageReceipt) discard() {
@@ -364,7 +386,7 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 	}
 	receipt.checksum, receipt.size = sum, n
 	suspendedImagePrefix.Lock()
-	if suspendedImagePrefix.receipt != nil {
+	if suspendedImagePrefix.receipt != nil || ctx.Err() != nil || receipt.revoked() {
 		suspendedImagePrefix.Unlock()
 		receipt.discard()
 		return
@@ -390,6 +412,7 @@ func (s *llamaServerRunner) restoreImageHandoff(ctx context.Context) error {
 		return err
 	}
 	suspendedImagePrefix.Lock()
+	discardStaleImageHandoffLocked()
 	receipt := suspendedImagePrefix.receipt
 	if receipt == nil {
 		suspendedImagePrefix.Unlock()

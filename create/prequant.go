@@ -97,7 +97,22 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 	for _, name := range sortedTensorNames(inv) {
 		spec, sources, ok := matchPrequant(name, inv)
 		if !ok {
+			if strings.HasSuffix(name, ".weight_packed") || isFP8Weight(inv, name) {
+				return nil, fmt.Errorf("prequantized weight %q has no supported scale companion", name)
+			}
 			continue
+		}
+		// Repack each row independently. Already stacked expert weights
+		// include a leading expert axis, which must survive unchanged.
+		w := &spec.Tensors[0]
+		if w.Transform == TransformRepackFP4 || w.Transform == TransformRepackFP8 {
+			shape := inv.Tensors[name].Shape
+			last := len(shape) - 1
+			if last < 1 || shape[last] <= 0 || shape[last]%4 != 0 {
+				return nil, fmt.Errorf("packed weight %q has shape %v, expected rows of whole U32 words", name, shape)
+			}
+			w.OutShape = slices.Clone(shape)
+			w.OutShape[last] /= 4
 		}
 		fused[name] = spec
 		for _, s := range sources {
@@ -276,13 +291,12 @@ func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
 		var consumed []string
 
 		weightTensor := TensorSpec{Name: outWeight, Sources: []SourceTensor{weight}}
-		if p.repackWeight && len(weight.Shape) == 2 && (strings.EqualFold(weight.Dtype, "U8") || isE4M3Dtype(weight.Dtype)) {
+		if p.repackWeight && (strings.EqualFold(weight.Dtype, "U8") || isE4M3Dtype(weight.Dtype)) {
 			weightTensor.Transform = TransformRepackFP4
 			if isE4M3Dtype(weight.Dtype) {
 				weightTensor.Transform = TransformRepackFP8
 			}
 			weightTensor.OutDtype = "U32"
-			weightTensor.OutShape = []int32{weight.Shape[0], weight.Shape[1] / 4}
 		}
 		tensors = append(tensors, weightTensor)
 

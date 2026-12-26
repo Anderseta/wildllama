@@ -92,6 +92,29 @@ func TestReadInventoryUsesIndexShardNames(t *testing.T) {
 	}
 }
 
+func TestReadInventoryRejectsDuplicateIndexKeys(t *testing.T) {
+	dir := t.TempDir()
+	writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
+	createTestSafetensors(t, filepath.Join(dir, "good.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes("w", "U8", []int32{1}, []byte{1}),
+	})
+	for _, index := range []string{
+		`{"weight_map":{"w":"missing.safetensors","\u0077":"good.safetensors"}}`,
+		`{"weight_map":{"w":"missing.safetensors"},"weight_map":{"w":"good.safetensors"}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "model.safetensors.index.json"), []byte(index), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, readErr := ReadInventory(dir)
+		_, transferErr := SafetensorsWeightFiles(dir)
+		for _, err := range []error{readErr, transferErr} {
+			if err == nil || !strings.Contains(err.Error(), "duplicate") {
+				t.Errorf("expected duplicate key error for %s, got %v", index, err)
+			}
+		}
+	}
+}
+
 func TestReadInventoryRejectsUnsafeIndexShardPath(t *testing.T) {
 	dir := t.TempDir()
 	writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)

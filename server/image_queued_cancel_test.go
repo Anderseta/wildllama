@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +52,59 @@ func TestImageQueuedCancelRecoversAfterHistoryWriteFailure(t *testing.T) {
 	require.Len(t, saved, 1)
 	require.Equal(t, "cancelled", saved[0].Status)
 	require.Equal(t, &finished, saved[0].FinishedAt)
+}
+
+func TestImageCancelRetriesLostWorkerHistoryWithCompactAck(t *testing.T) {
+	_, service, router, _, _ := newImageTestService(t)
+	service.workerStarted = true
+	job, err := service.enqueue(imageLifecycleJob(service, ""))
+	require.NoError(t, err)
+	require.Same(t, job, <-service.queue)
+	started := time.Now().UTC()
+	job.StartedAt, job.Status, job.executing = &started, "running", true
+	for i := range 64 {
+		job.Results = append(job.Results, imageAsset{JobID: job.ID, BatchIndex: i + 1, Path: strings.Repeat("x", 1024)})
+	}
+	require.NoError(t, service.persistJobsLocked())
+	url := "/api/images/jobs/" + job.ID + "/cancel?compact=true"
+	require.Equal(t, 200, imageTestHTTP(router, "POST", url, nil, "").Code)
+	require.Equal(t, "cancelling", job.Phase)
+
+	// Simulate the worker's terminal write, losing both the main snapshot
+	// and its recovery record after the cancellation was acknowledged.
+	history := filepath.Join(service.root, "jobs.json")
+	recovery := filepath.Join(service.root, "job-state", job.ID+".json")
+	require.NoError(t, os.Rename(history, history+".old"))
+	require.NoError(t, os.Mkdir(history, 0700))
+	require.NoError(t, os.MkdirAll(recovery, 0700))
+	finished := time.Now().UTC()
+	job.FinishedAt, job.executing = &finished, false
+	job.finishVideoInterruption(false)
+	service.persistImageJobStateLocked(job)
+	require.True(t, job.historyPending)
+	failed := imageTestHTTP(router, "POST", url, nil, "")
+	require.Equal(t, 500, failed.Code)
+	require.Less(t, failed.Body.Len(), 8192)
+	var ack struct{ Job imageJob }
+	require.NoError(t, json.Unmarshal(failed.Body.Bytes(), &ack))
+	require.Equal(t, 64, ack.Job.ResultCount)
+	require.Empty(t, ack.Job.Results)
+	require.NotEmpty(t, ack.Job.PersistenceError)
+
+	require.NoError(t, os.Remove(history))
+	require.NoError(t, os.Rename(history+".old", history))
+	require.NoError(t, os.Remove(recovery))
+	require.Equal(t, 200, imageTestHTTP(router, "POST", url, nil, "").Code)
+	require.False(t, job.historyPending)
+	require.Empty(t, job.PersistenceError)
+	data, err := os.ReadFile(history)
+	require.NoError(t, err)
+	var saved []imageJob
+	require.NoError(t, json.Unmarshal(data, &saved))
+	require.Len(t, saved, 1)
+	require.Equal(t, "cancelled", saved[0].Status)
+	require.Equal(t, &finished, saved[0].FinishedAt)
+	require.Len(t, saved[0].Results, 64)
 }
 
 func TestImageQueuedCancelPublishesTerminalBeforeActiveJobFinishes(t *testing.T) {

@@ -83,6 +83,9 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 			if err != nil {
 				return 0, err
 			}
+			if textTokens < 0 {
+				return 0, errors.New("runner returned a negative chat token count")
+			}
 			mediaTokens := budget.at(i)
 			if mediaTokens > math.MaxInt-textTokens {
 				return math.MaxInt, nil

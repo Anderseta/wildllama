@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/png"
 	"testing"
@@ -126,6 +127,40 @@ func (c *exactMediaCounter) CountChatInput(context.Context, llm.ChatRequest) (in
 	return 64, true, nil
 }
 
+type combinedMediaCounter struct {
+	*nativeChatCombinedCounter
+	calls, partialCalls int
+	count               int
+	ok                  bool
+	err                 error
+	cancel              context.CancelFunc
+}
+
+func (r *combinedMediaCounter) CountChatInput(context.Context, llm.ChatRequest) (int, bool, error) {
+	r.calls++
+	if r.cancel != nil {
+		r.cancel()
+	}
+	return r.count, r.ok, r.err
+}
+
+func (c *combinedMediaCounter) ChatMediaTokenCount(context.Context, llm.ChatRequest) (int, error) {
+	c.partialCalls++
+	return 1, nil
+}
+
+func TestStrictMediaBudgetDoesNotDependOnProjectorEstimate(t *testing.T) {
+	for _, model := range []*Model{nil, projectorModel("qwen3vl_merger", nil)} {
+		runner := &combinedMediaCounter{nativeChatCombinedCounter: &nativeChatCombinedCounter{}, count: 64, ok: true}
+		req := llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "describe", Images: []api.ImageData{{1}}}}}
+		ctx := context.WithValue(t.Context(), strictBudgetKey{}, 63)
+		_, _, err := truncateNativeChatMessages(ctx, model, runner, &api.Options{Runner: api.Runner{NumCtx: 512}}, &req, true, "")
+		if err == nil || runner.calls != 1 || runner.partialCalls != 0 || runner.countCalls != 0 {
+			t.Errorf("full count calls=%d partial=%d err=%v", runner.calls, runner.partialCalls, err)
+		}
+	}
+}
+
 func TestStrictMediaBudgetCountsRenderedInputOnce(t *testing.T) {
 	runner := &exactMediaCounter{LlamaServer: &mockRunner{}}
 	req := llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "describe", Images: []api.ImageData{{1}}}}}
@@ -133,6 +168,60 @@ func TestStrictMediaBudgetCountsRenderedInputOnce(t *testing.T) {
 	msgs, _, err := truncateNativeChatMessages(ctx, projectorModel("qwen3vl_merger", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 512}}, &req, true, "")
 	if err != nil || len(msgs) != 1 || runner.calls != 1 {
 		t.Fatalf("calls=%d len=%d err=%v", runner.calls, len(msgs), err)
+	}
+}
+
+func TestStrictMediaBudgetFallbackAndCancellation(t *testing.T) {
+	for _, name := range []string{"older", "invalid", "failed", "cancelled", "smaller-context", "already-cancelled"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), strictBudgetKey{}, 8))
+			defer cancel()
+			text := &nativeChatCombinedCounter{}
+			runner := &combinedMediaCounter{nativeChatCombinedCounter: text, ok: true}
+			req := llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "describe", Images: []api.ImageData{{1}}}}}
+			limit, wantCalls, wantFallback := 8, 1, 0
+			upstream := errors.New("projector error")
+			switch name {
+			case "older":
+				runner.ok, wantFallback = false, 1
+			case "failed":
+				runner.err = upstream
+			case "cancelled":
+				runner.count, runner.cancel = 8, cancel
+			case "already-cancelled":
+				cancel()
+				wantCalls = 0
+			case "smaller-context":
+				runner.count, limit = 8, 7
+			}
+			got, _, err := truncateNativeChatMessages(ctx, nil, runner, &api.Options{Runner: api.Runner{NumCtx: limit}}, &req, true, "")
+			if runner.calls != wantCalls || runner.partialCalls != wantFallback || text.countCalls != wantFallback {
+				t.Fatalf("counts full=%d text=%d media=%d", runner.calls, text.countCalls, runner.partialCalls)
+			}
+			switch name {
+			case "older":
+				if err != nil || len(got) != 1 || len(got[0].Images) != 1 {
+					t.Fatalf("legacy fallback: %v, %v", got, err)
+				}
+			case "failed":
+				if !errors.Is(err, upstream) {
+					t.Fatal(err)
+				}
+			case "cancelled", "already-cancelled":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			case "smaller-context":
+				var status api.StatusError
+				if !errors.As(err, &status) || status.StatusCode != 400 {
+					t.Fatal(err)
+				}
+			default:
+				if err == nil {
+					t.Fatal("accepted invalid native count")
+				}
+			}
+		})
 	}
 }
 

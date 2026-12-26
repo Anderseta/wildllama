@@ -28,6 +28,7 @@ type tensorInfo struct {
 // streaming writes to blobs without loading entire tensors into memory.
 type TensorExtractor struct {
 	file       *os.File
+	fileSize   int64
 	dataOffset int64 // Start of tensor data region
 	header     map[string]tensorInfo
 }
@@ -300,6 +301,10 @@ func OpenForExtraction(path string) (*TensorExtractor, error) {
 		return nil, fmt.Errorf("failed to parse header: %w", err)
 	}
 
+	if err := checkTensorNames(headerBytes, len(header)); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("invalid safetensors header: %w", err)
+	}
 	delete(header, "__metadata__")
 	if err := validateTensorHeader(header, dataSize); err != nil {
 		f.Close()
@@ -308,6 +313,7 @@ func OpenForExtraction(path string) (*TensorExtractor, error) {
 
 	return &TensorExtractor{
 		file:       f,
+		fileSize:   dataOffset + dataSize,
 		dataOffset: dataOffset,
 		header:     header,
 	}, nil
@@ -404,6 +410,13 @@ func tensorDTypeSize(dtype string) (int64, error) {
 	default:
 		return 0, fmt.Errorf("unsupported dtype %q", dtype)
 	}
+}
+
+// FileReader returns an independent reader for the entire original file,
+// including the header, bounded to the size checked at open. The extractor
+// must remain open for the duration of the read.
+func (te *TensorExtractor) FileReader() io.Reader {
+	return io.NewSectionReader(tensorFile{te.file}, 0, te.fileSize)
 }
 
 // GetTensor returns tensor metadata and a reader for extracting a single tensor.

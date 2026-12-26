@@ -17,6 +17,18 @@ func testConfigWithRenderer(renderer string) model.ConfigV2 {
 	return model.ConfigV2{Renderer: renderer}
 }
 
+func TestChatPromptRejectsNegativeTokenCount(t *testing.T) {
+	tmpl, err := template.Parse("{{range .Messages}}{{.Content}}{{end}}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func(context.Context, string) (int, error) { return -1, nil }
+	_, _, err = chatPrompt(t.Context(), &Model{Template: tmpl}, count, &api.Options{Runner: api.Runner{NumCtx: 1024}}, []api.Message{{Role: "user", Content: "hello"}}, nil, nil, true)
+	if err == nil {
+		t.Fatal("negative token count accepted")
+	}
+}
+
 func TestTruncationRetainsInstructionsAndTheirMedia(t *testing.T) {
 	tmpl, err := template.Parse(`{{range .Messages}}{{.Role}}:{{.Content}};{{end}}`)
 	if err != nil {

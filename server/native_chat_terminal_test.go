@@ -13,6 +13,69 @@ import (
 	"github.com/ollama/ollama/llm"
 )
 
+func TestNativeChatPublishesOnlyTheConfirmedToolBatch(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, cut := range []bool{false, true} {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+			t.Setenv("OLLAMA_GO_TEMPLATE", "")
+			gin.SetMode(gin.TestMode)
+			call := func(id string) api.ToolCall {
+				return api.ToolCall{ID: id, Function: api.ToolCallFunction{Name: "read", Arguments: api.NewToolCallFunctionArguments()}}
+			}
+			fixture := &mockRunner{ChatFn: func(_ context.Context, _ llm.ChatRequest, emit func(llm.ChatResponse)) error {
+				emit(llm.ChatResponse{Message: api.Message{Thinking: "plan", ToolCalls: []api.ToolCall{call("a")}}})
+				emit(llm.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{call("b")}}})
+				final := llm.ChatResponse{Message: api.Message{Content: "answer", ToolCalls: []api.ToolCall{call("c")}},
+					Done: true, DoneReason: llm.DoneReasonLength, ToolCallsTruncated: cut, EvalCount: 7}
+				emit(final)
+				emit(final)
+				return nil
+			}}
+			s := newServerWithMockRunner(t, fixture)
+			createMinimalGGUFModel(t, s, "native-batch", gguftest.KV{"tokenizer.chat_template": "{{ tools }}{{ messages[0]['content'] }}"}, "", nil)
+			w := createRequest(t, s.ChatHandler, api.ChatRequest{Model: "native-batch", Stream: &stream,
+				Messages: []api.Message{{Role: "user", Content: "test"}},
+				Tools:    []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "read", Parameters: api.ToolFunctionParameters{Type: "object"}}}},
+			})
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d %s", w.Code, w.Body.String())
+			}
+			decoder := json.NewDecoder(w.Body)
+			var text, thinking, ids string
+			var ends int
+			for {
+				var frame api.ChatResponse
+				if err := decoder.Decode(&frame); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				text += frame.Message.Content
+				thinking += frame.Message.Thinking
+				if frame.Done {
+					ends++
+					if frame.ToolCallsTruncated != cut || frame.EvalCount != 7 {
+						t.Fatalf("lost metadata: %+v", frame)
+					}
+				} else if len(frame.Message.ToolCalls) > 0 {
+					t.Errorf("published %d calls before the batch was confirmed", len(frame.Message.ToolCalls))
+				}
+				for _, tc := range frame.Message.ToolCalls {
+					ids += tc.ID
+				}
+			}
+			want := "abc"
+			if cut {
+				want = ""
+			}
+			if ids != want || ends != 1 || text != "answer" || thinking != "plan" {
+				t.Errorf("stream=%t cut=%t tools=%q ends=%d text=%q thinking=%q", stream, cut, ids, ends, text, thinking)
+			}
+		}
+	}
+}
+
 func TestNativeChatToolCallTruncationFlag(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, truncated := range []bool{false, true} {

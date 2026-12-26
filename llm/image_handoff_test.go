@@ -106,6 +106,65 @@ func TestImageHandoffPreservesLatestChatPrefix(t *testing.T) {
 	}
 }
 
+func TestImageHandoffReleasesStaleReceiptBeforeNextCheckpoint(t *testing.T) {
+	for _, cause := range []string{"deleted-chat", "missing-file", "truncated-file"} {
+		t.Run(cause, func(t *testing.T) {
+			root := t.TempDir()
+			cfg := &imageHandoffConfig{directory: filepath.Join(root, "handoff")}
+			if err := os.Mkdir(cfg.directory, 0700); err != nil {
+				t.Fatal(err)
+			}
+			lock, err := cfg.lock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &imageReceipt{lock: lock, path: filepath.Join(cfg.directory, handoffFile), size: 4, resident: "chat.runtime."}
+			if err := os.WriteFile(r.path, []byte("slot"), 0600); err != nil {
+				lock.Close()
+				t.Fatal(err)
+			}
+			suspendedImagePrefix.Lock()
+			suspendedImagePrefix.receipt = r
+			suspendedImagePrefix.Unlock()
+			t.Cleanup(func() {
+				suspendedImagePrefix.Lock()
+				defer suspendedImagePrefix.Unlock()
+				if suspendedImagePrefix.receipt == r {
+					suspendedImagePrefix.receipt = nil
+					r.discard()
+				}
+			})
+			if next, err := cfg.lock(); err == nil {
+				next.Close()
+				t.Fatal("stole a valid receipt")
+			}
+			switch cause {
+			case "deleted-chat":
+				dir := filepath.Join(root, ".chat-checkpoints")
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				err = os.WriteFile(filepath.Join(dir, "chat.deleted"), nil, 0600)
+			case "missing-file":
+				err = os.Remove(r.path)
+			case "truncated-file":
+				err = os.Truncate(r.path, 2)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, err := cfg.lock()
+			if err != nil {
+				t.Fatalf("an unusable receipt blocked another session: %v", err)
+			}
+			next.Close()
+			if _, err := os.Stat(r.path); !os.IsNotExist(err) {
+				t.Fatalf("unusable receipt was not removed: %v", err)
+			}
+		})
+	}
+}
+
 func TestImageHandoffLifecycle(t *testing.T) {
 	for _, test := range []string{"restore", "corrupt", "incompatible", "failed-clear", "abandoned-chat-restore"} {
 		t.Run(test, func(t *testing.T) {

@@ -47,7 +47,7 @@ func Classify(inv Inventory, requested string) (Classification, error) {
 	}
 
 	if name, ok := firstUnsupportedFP8(inv); ok {
-		return Classification{}, fmt.Errorf("unsupported fp8 source: tensor %s is F8_E5M2; only F8_E4M3 block-FP8 sources are supported", name)
+		return Classification{}, fmt.Errorf("unsupported fp8 source: tensor %s is %s, expected F8_E4M3 or F8_E4M3FN weights", name, inv.Tensors[name].Dtype)
 	}
 
 	switch detectKind(inv) {
@@ -152,12 +152,11 @@ func detectKind(inv Inventory) SourceKind {
 	}
 }
 
-// firstUnsupportedFP8 returns the name of the first F8_E5M2 weight in the
-// source, if any. We decode only E4M3, so an E5M2 source must be rejected
-// explicitly rather than silently mishandled.
+// Recognizing a one-byte dtype while reading a header does not imply the
+// importer can decode it. Other FP8 encodings must not pass through as floats.
 func firstUnsupportedFP8(inv Inventory) (string, bool) {
 	for name, t := range inv.Tensors {
-		if strings.HasSuffix(name, ".weight") && isE5M2Dtype(t.Dtype) {
+		if strings.HasSuffix(name, ".weight") && strings.HasPrefix(strings.ToUpper(t.Dtype), "F8_") && !isE4M3Dtype(t.Dtype) {
 			return name, true
 		}
 	}
@@ -176,15 +175,6 @@ func isPackedDtype(dtype string) bool {
 func isE4M3Dtype(dtype string) bool {
 	switch strings.ToUpper(dtype) {
 	case "F8_E4M3", "F8_E4M3FN":
-		return true
-	default:
-		return false
-	}
-}
-
-func isE5M2Dtype(dtype string) bool {
-	switch strings.ToUpper(dtype) {
-	case "F8_E5M2", "F8_E5M2FNUZ":
 		return true
 	default:
 		return false

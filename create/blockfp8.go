@@ -157,15 +157,11 @@ func planFP8ExpertGroup(groupPrefix string, tensors []SourceTensor, inv Inventor
 	return homogeneousExpertBlobs(groupPrefix, tensorSpecs), nil
 }
 
-// isFP8Weight reports whether name is an F8_E4M3 weight with a block-scale
-// companion (the form that must be decoded before use).
+// A missing companion is a planning error. Identify the weight independently
+// so it cannot fall through to the unmodified or byte-stacked output path.
 func isFP8Weight(inv Inventory, name string) bool {
 	t, ok := inv.Tensors[name]
-	if !ok || !strings.HasSuffix(name, ".weight") || !isE4M3Dtype(t.Dtype) {
-		return false
-	}
-	_, ok = fp8ScaleFor(inv, name)
-	return ok
+	return ok && strings.HasSuffix(name, ".weight") && isE4M3Dtype(t.Dtype)
 }
 
 // fp8ScaleFor returns the block-scale companion name for an FP8 weight,

@@ -91,6 +91,13 @@ func TestClassify(t *testing.T) {
 			wantKind:  SourceBlockFP8,
 			wantQuant: "mxfp8",
 		},
+		{
+			name:      "supported weight alias with an auxiliary FP8 tensor",
+			cfg:       fp8BlockConfig(128, 128),
+			tensors:   map[string]string{"model.layers.0.weight": "F8_E4M3FN", "model.layers.0.weight_scale_inv": "F32", "model.layers.0.input_scale": "F8_E8M0"},
+			wantKind:  SourceBlockFP8,
+			wantQuant: "mxfp8",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -156,6 +163,21 @@ func TestClassifyErrors(t *testing.T) {
 			name:    "e5m2 fp8 unsupported",
 			tensors: map[string]string{"model.layers.0.weight": "F8_E5M2"},
 			wantErr: "F8_E5M2",
+		},
+		{
+			name:    "unsupported e4m3 encoding must not pass through as float",
+			tensors: map[string]string{"model.layers.0.weight": "F8_E4M3FNUZ"},
+			wantErr: "F8_E4M3FNUZ",
+		},
+		{
+			name:    "exponent-only encoding as a weight",
+			tensors: map[string]string{"model.layers.0.weight": "F8_E8M0"},
+			wantErr: "F8_E8M0",
+		},
+		{
+			name:    "report exact unsupported weight dtype",
+			tensors: map[string]string{"model.layers.0.weight": "F8_E5M2FNUZ"},
+			wantErr: "F8_E5M2FNUZ",
 		},
 	}
 	for _, tt := range tests {

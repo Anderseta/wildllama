@@ -58,6 +58,9 @@ func TestRenderedChatPreservesTextAndToolsInSameDelta(t *testing.T) {
 						t.Fatal(err)
 					}
 					content.WriteString(response.Message.Content)
+					if !response.Done && len(response.Message.ToolCalls) != 0 {
+						t.Errorf("tool published before the batch was complete: %+v", response.Message.ToolCalls)
+					}
 					calls = append(calls, response.Message.ToolCalls...)
 					final = response
 				}

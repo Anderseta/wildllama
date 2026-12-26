@@ -236,14 +236,12 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 	if job.Video != nil {
 		job.CheckpointStep = max(job.CheckpointStep, job.resumableStep())
 	}
-	if imageTerminal(job.Status) && !job.canResumeVideo() && !job.VideoRecordPending {
-		if job.Video != nil && job.Video.History != nil {
-			v.releaseVideoSourceLocked(job.Video.History.ID)
-		}
+	releaseInputs := imageTerminal(job.Status) && !job.canResumeVideo() && !job.VideoRecordPending
+	if releaseInputs {
 		job.voiceReference = nil
 		job.VoiceDigest = ""
 	}
-	job.PersistenceError = ""
+	job.PersistenceError, job.historyWriteError = "", ""
 	// A queued pause, or one before the first completed window, has no
 	// checkpoint writer yet. Save its voice before publishing the pause so an
 	// unexpected restart can still reconstruct the original request.
@@ -254,6 +252,10 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 	}
 	path := filepath.Join(v.root, "job-state", job.ID+".json")
 	if err := v.persistJobsLocked(); err != nil {
+		// Keep the failed history write visible to the caller. The independent
+		// record must retain only diagnostics that still apply after recovery,
+		// such as a missing voice sample. A stale error can pin a detached clip.
+		recovery := *job
 		if job.PersistenceError != "" {
 			job.PersistenceError += "; "
 		}
@@ -261,14 +263,28 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 		// A sharing violation on the main history must not turn a completed
 		// output into an interrupted job after restart. This small independent
 		// recovery record is also checked; an out-of-space failure stays visible.
-		if backupErr := writeImageJSON(path, job); backupErr != nil {
+		if backupErr := writeImageJSON(path, &recovery); backupErr != nil {
 			job.PersistenceError += "; recovery record failed: " + backupErr.Error()
 			job.historyPending = true
 		} else {
 			job.historyPending = false
 		}
+		if recovery.PersistenceError == "" {
+			job.historyWriteError = job.PersistenceError
+		}
 	} else {
 		_ = os.Remove(path)
+	}
+	// Both writes can fail while cancelling a queued resume. The last
+	// durable attempt still owns its detached clip until that state changes.
+	if releaseInputs && !job.historyPending {
+		v.releaseFinishedVideoInputsLocked(job)
+	}
+}
+
+func (v *imageService) releaseFinishedVideoInputsLocked(job *imageJob) {
+	if job.Video != nil && job.Video.History != nil {
+		v.releaseVideoSourceLocked(job.Video.History.ID)
 	}
 	job.releaseAbandonedResumeVoice()
 }

@@ -759,11 +759,12 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		// format applies from its first token.
 		var thinkingClose []string
 		var parsedCalls []api.ToolCall
+		var final api.GenerateResponse
 		if !req.Raw {
 			thinkingClose = thinkingCloseForCompletion(builtinParser, thinkTagParser)
 		}
 
-		if err := recovery.completion(ctx, &r, llm.CompletionRequest{
+		err := recovery.completion(ctx, &r, llm.CompletionRequest{
 			Prompt:          prompt,
 			Media:           media,
 			Format:          req.Format,
@@ -776,6 +777,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOS,
 			ThinkingClose:   thinkingClose,
 		}, func(cr llm.CompletionResponse) {
+			if final.Done || parserErr != nil {
+				return
+			}
 			res := api.GenerateResponse{
 				PromptProgress: cr.PromptProgress,
 				Model:          req.Model,
@@ -840,11 +844,15 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				}
 			}
 
+			if cr.Done {
+				final = res
+				return
+			}
 			if builtinParser != nil {
 				// Emit chunks that carry logprobs even if the parser is still buffering
 				// visible content, otherwise generate logprobs disappear for models with
 				// builtin thinking/tool parsers.
-				if res.Response != "" || res.Thinking != "" || res.Done || len(res.ToolCalls) > 0 || len(res.Logprobs) > 0 {
+				if res.Response != "" || res.Thinking != "" || len(res.Logprobs) > 0 {
 					sendResponse(streamCtx, ch, res)
 				}
 
@@ -852,14 +860,21 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			}
 
 			sendResponse(streamCtx, ch, res)
-		}); err != nil {
-			if parserErr == nil {
-				s.sched.expireRunnersForRuntimeOOM(m, err)
-				sendResponse(streamCtx, ch, inferenceErrorPayload(err))
-			}
-		}
+		})
 		if parserErr != nil {
 			sendResponse(streamCtx, ch, gin.H{"error": parserErr.Error()})
+			return
+		}
+		if final.Done && err == nil && final.DoneReason != "" {
+			sendResponse(streamCtx, ch, final)
+			return
+		}
+		if final.Response != "" || final.Thinking != "" {
+			sendResponse(streamCtx, ch, api.GenerateResponse{Model: final.Model, CreatedAt: final.CreatedAt, Response: final.Response, Thinking: final.Thinking})
+		}
+		if err != nil {
+			s.sched.expireRunnersForRuntimeOOM(m, err)
+			sendResponse(streamCtx, ch, inferenceErrorPayload(err))
 		}
 	}()
 
@@ -3729,7 +3744,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		defer cancel()
 
 		var parserErr error
-		var generationProgress llm.GenerationProgressEmitter
+		var delivery chatDelivery
 
 		err := recovery.completion(ctx, &r, llm.CompletionRequest{
 			Prompt:          prompt,
@@ -3745,6 +3760,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOS,
 			ThinkingClose:   thinkingCloseForCompletion(builtinParser, thinkTagParser),
 		}, func(r llm.CompletionResponse) {
+			if delivery.final.Done || parserErr != nil {
+				return
+			}
 			res := api.ChatResponse{
 				PromptProgress: r.PromptProgress,
 				Model:          req.Model,
@@ -3771,7 +3789,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				if r.Done || r.Content == "" {
 					return
 				}
-				if p := generationProgress.Next(phase); p != nil {
+				if p := delivery.progress.Next(phase); p != nil {
 					sendResponse(streamCtx, ch, api.ChatResponse{
 						Model: req.Model, CreatedAt: res.CreatedAt,
 						Message: api.Message{Role: "assistant"}, GenerationProgress: p,
@@ -3808,7 +3826,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 				if res.Message.Content != "" || res.Message.Thinking != "" || len(res.Message.ToolCalls) > 0 || r.Done || len(res.Logprobs) > 0 {
 					slog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
-					sendResponse(streamCtx, ch, res)
+					delivery.emit(streamCtx, ch, &res)
 				} else {
 					slog.Log(ctx, logutil.LevelTrace, "builtin parser empty output", "parser", parserName)
 					sendBufferedProgress("buffered_output")
@@ -3849,14 +3867,15 @@ func (s *Server) ChatHandler(c *gin.Context) {
 					}
 
 					if r.Done {
-						sendResponse(streamCtx, ch, res)
+						delivery.emit(streamCtx, ch, &res)
 					}
 					return
 				}
 			}
 
-			sendResponse(streamCtx, ch, res)
+			delivery.emit(streamCtx, ch, &res)
 		})
+		delivery.finish(streamCtx, ch, err == nil && parserErr == nil)
 		if parserErr != nil {
 			sendResponse(streamCtx, ch, gin.H{"error": parserErr.Error()})
 			return
@@ -3880,7 +3899,7 @@ func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, 
 	// Reuse the normal render/tokenization and prepared submission. For a strict
 	// budget fittingPromptStart rejects overflow before selecting any suffix.
 	truncate = truncate || strictInputBudget(ctx) > 0
-	if allowPrepared && truncate && len(nativeReq.Messages) > 1 && countChatImages(nativeReq.Messages) == 0 {
+	if allowPrepared && truncate && (len(nativeReq.Messages) > 1 || strictInputBudget(ctx) > 0) && countChatImages(nativeReq.Messages) == 0 {
 		key = crand.Text()
 	}
 	messages, submit, err := truncateNativeChatMessages(ctx, m, r, optionsForPrompt(opts, r), &nativeReq, truncate, key)
@@ -3941,6 +3960,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	go func() {
 		defer close(ch)
 
+		var delivery chatDelivery
 		onResponse := func(r llm.ChatResponse) {
 			res := api.ChatResponse{
 				PromptProgress:     r.PromptProgress,
@@ -3974,9 +3994,10 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 			}
 
-			sendResponse(streamCtx, ch, res)
+			delivery.emit(streamCtx, ch, &res)
 		}
 		err := recovery.chat(streamCtx, r, nativeReq, prepared, onResponse)
+		delivery.finish(streamCtx, ch, err == nil)
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
 			sendResponse(streamCtx, ch, inferenceErrorPayload(err))
@@ -4012,6 +4033,27 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	fullCounter, hasFullCounter := r.(interface {
 		CountChatInput(context.Context, llm.ChatRequest) (int, bool, error)
 	})
+	// In strict mode the only admissible candidate is the entire input.
+	// Ask the native multimodal parser first, even if the projector is
+	// internal or a separate media-only counter is also available.
+	if strict > 0 && hasFullCounter && countChatImages(req.Messages) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		count, ok, err := fullCounter.CountChatInput(ctx, *req)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
+			if count <= 0 {
+				return nil, nil, errors.New("invalid native input token count")
+			}
+			if err := checkStrictInputBudget(ctx, opts.NumCtx, count); err != nil {
+				return nil, nil, err
+			}
+			return req.Messages, nil, nil
+		}
+	}
 	var mediaBudget chatMediaBudget
 	if !hasMediaCounter {
 		var err error
@@ -4027,21 +4069,6 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		if i > 0 {
 			scratch = history.selectInto(scratch, i)
 			renderReq.Messages = scratch
-		}
-		// Strict budgets need the complete native count. The estimator still
-		// covers older runners and inexpensive non-strict truncation searches.
-		if hasFullCounter && strict > 0 && mediaBudget.at(i) > 0 {
-			count, ok, err := fullCounter.CountChatInput(ctx, renderReq)
-			if err != nil {
-				return 0, err
-			}
-			if ok {
-				if count <= 0 {
-					return 0, errors.New("invalid native input token count")
-				}
-				return count, nil
-			}
-			hasFullCounter = false
 		}
 		var ctxLen int
 		if canPrepare && prepareKey != "" {

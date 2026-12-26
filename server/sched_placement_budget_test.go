@@ -1,0 +1,120 @@
+package server
+
+import (
+	"context"
+	"math"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/ml"
+	"github.com/stretchr/testify/require"
+)
+
+func TestSchedulerPlacementReservesConfiguredVRAM(t *testing.T) {
+	const gib = 1 << 30
+	gpus := []ml.DeviceInfo{
+		{FreeMemory: 5 * gib},
+		{FreeMemory: 2 * gib, Integrated: true},
+		{FreeMemory: 8 * gib, Integrated: true},
+	}
+	system := ml.SystemInfo{FreeMemory: 6 * gib}
+	t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(3*gib, 10))
+	// The two shared devices have 6 GiB in total after the system cap.
+	// Keep 2 + 3 GiB of that memory in reserve, plus 3 GiB on the dGPU.
+	available, reported, limited := availableMemoryForLoad(system, gpus)
+	require.Equal(t, uint64(3*gib), available)
+	require.Equal(t, uint64(15*gib), reported)
+	require.True(t, limited)
+	for index, want := range []uint64{2 * gib, 0, 3 * gib} {
+		opts := api.Options{Runner: api.Runner{MainGPU: &index}}
+		n, raw, limited := availableMemoryForPlacement(system, gpus, opts)
+		require.Equal(t, want, n)
+		require.Equal(t, want, availableMemoryForGPU(system, gpus[index]))
+		require.Equal(t, gpus[index].FreeMemory, raw)
+		require.Equal(t, index == 2, limited)
+	}
+	t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(math.MaxUint64, 10))
+	available, reported, _ = availableMemoryForLoad(system, gpus)
+	require.Zero(t, available)
+	require.Equal(t, uint64(15*gib), reported)
+}
+
+func TestSchedulerGGUFPlacementBudgetsBeforeCompaction(t *testing.T) {
+	const gib = 1 << 30
+	t.Setenv("OLLAMA_NUM_PARALLEL", "1")
+	t.Setenv("OLLAMA_SCHED_SPREAD", "0")
+	t.Setenv("LLAMA_ARG_FIT_TARGET", "512")
+	gpus := []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 4 * gib, FreeMemory: 2 * gib},
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, TotalMemory: 4 * gib, FreeMemory: 2 * gib},
+	}
+	for _, tc := range []struct {
+		name       string
+		ubatch     int
+		reserve    uint64
+		first, pin bool
+		wantGPUs   int // zero means the model needs an eviction
+	}{
+		{name: "small physical batch still compacts", ubatch: 256, wantGPUs: 1},
+		{name: "physical batch needs both cards", ubatch: 2048, wantGPUs: 2},
+		{name: "first load avoids false single card fit", ubatch: 2048, first: true, wantGPUs: 2},
+		{name: "explicit main GPU stays pinned", ubatch: 2048, pin: true},
+		{name: "reserve needs both cards", ubatch: 1024, reserve: gib, wantGPUs: 2},
+		{name: "reserve leaves no room", ubatch: 256, reserve: 2 * gib},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(tc.reserve, 10))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := InitScheduler(ctx)
+			defer s.unloadAllRunners()
+			if !tc.first {
+				s.loaded["resident"] = &runnerRef{modelKey: "resident", llama: &mockLlm{}}
+			}
+			next := newScenarioRequestWithContext(t, ctx, "placement", 1, nil, nil, 4096)
+			defer next.ctxDone()
+			next.req.opts.NumCtx = 4096
+			next.req.opts.NumGPU = -1
+			next.req.opts.NumBatch = 2048
+			next.req.opts.NumUbatch = tc.ubatch
+			next.req.opts.RunnerEnv = map[string]string{"LLAMA_ARG_FIT_TARGET": "1024"}
+			if tc.pin {
+				next.req.opts.MainGPU = testIntPtr(1)
+			}
+			var launched []ml.DeviceInfo
+			var launchOpts api.Options
+			s.newServerFn = func(_ ml.SystemInfo, selected []ml.DeviceInfo, path string, _ *gguf.Model, _, _ []string, options api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+				launched = selected
+				launchOpts = options
+				next.srv.modelPath = path
+				return next.srv, nil
+			}
+			evict := s.load(next.req, getSystemInfoFn(), gpus, !tc.first)
+			require.Equal(t, tc.wantGPUs == 0, evict)
+			require.Len(t, launched, tc.wantGPUs)
+			if !evict {
+				require.Equal(t, 4096, launchOpts.NumCtx)
+				require.Equal(t, 2048, launchOpts.NumBatch)
+				require.Equal(t, tc.ubatch, launchOpts.NumUbatch)
+				require.Equal(t, "1024", launchOpts.RunnerEnv["LLAMA_ARG_FIT_TARGET"])
+				for _, device := range launched {
+					require.Equal(t, uint64(2*gib), device.FreeMemory)
+				}
+				select {
+				case <-next.req.successCh:
+				case err := <-next.req.errCh:
+					t.Fatal(err)
+				case <-time.After(time.Second):
+					t.Fatal("mock admission did not finish")
+				}
+			}
+			for _, device := range gpus {
+				require.Equal(t, uint64(2*gib), device.FreeMemory, "placement changed a driver measurement")
+			}
+		})
+	}
+}

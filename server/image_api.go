@@ -182,6 +182,7 @@ type imageJob struct {
 	VideoMemoryIssue    string                  `json:"video_memory_issue,omitempty"`
 	PersistenceError    string                  `json:"persistence_error,omitempty"`
 	historyPending      bool                    // Neither the main history nor the independent recovery record was saved.
+	historyWriteError   string                  // Exact transient error, so another snapshot can repair it without masking other failures.
 	Result              *imageAsset             `json:"result,omitempty"`
 	Results             []imageAsset            `json:"results,omitempty"`
 	ResultCount         int                     `json:"result_count,omitempty"`

@@ -27,26 +27,17 @@ type quantizeItem struct {
 // quantizeBlob loads, optionally quantizes, and packs the given tensors into a
 // single safetensors blob (weight + scale + optional bias per quantized
 // tensor). All MLX work runs on the pinned MLX thread.
-func quantizeBlob(ctx context.Context, items []quantizeItem) ([]byte, error) {
-	var blob []byte
-	err := runOnMLXThread(ctx, func() error {
-		var err error
-		blob, err = quantizeBlobLocked(items)
-		return err
+func quantizeBlob(ctx context.Context, items []quantizeItem, outPath string) error {
+	return runOnMLXThread(ctx, func() error {
+		return quantizeBlobLocked(ctx, items, outPath)
 	})
-	return blob, err
 }
 
-func quantizeBlobLocked(items []quantizeItem) ([]byte, error) {
+func quantizeBlobLocked(ctx context.Context, items []quantizeItem, outPath string) error {
 	allArrays := make(map[string]*mlx.Array)
 	held := mlx.NewScope()
 	defer held.Close()
-
-	tmpDir, err := os.MkdirTemp("", "ollama-quantize-*")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create temp dir: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
+	tmpDir := filepath.Dir(outPath)
 
 	// Blob metadata: a single quant_type/group_size when every quantized
 	// tensor matches, otherwise per-tensor entries.
@@ -74,8 +65,11 @@ func quantizeBlobLocked(items []quantizeItem) ([]byte, error) {
 	}
 
 	for _, it := range items {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
 		if err := quantizeItemArrays(it, allArrays, tmpDir, held); err != nil {
-			return nil, err
+			return err
 		}
 		// The item's intermediates are free; hand their buffers back before
 		// the next item, which may never reuse those sizes.
@@ -91,11 +85,13 @@ func quantizeBlobLocked(items []quantizeItem) ([]byte, error) {
 		}
 	}
 
-	outPath := filepath.Join(tmpDir, "blob.safetensors")
-	if err := mlx.SaveSafetensorsWithMetadata(outPath, allArrays, metadata); err != nil {
-		return nil, fmt.Errorf("failed to save blob: %w", err)
+	if err := checkContext(ctx); err != nil {
+		return err
 	}
-	return os.ReadFile(outPath)
+	if err := mlx.SaveSafetensorsWithMetadata(outPath, allArrays, metadata); err != nil {
+		return fmt.Errorf("failed to save blob: %w", err)
+	}
+	return nil
 }
 
 // quantizeItemArrays loads and quantizes one item into arrays and holds its

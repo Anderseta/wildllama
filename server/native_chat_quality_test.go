@@ -165,6 +165,17 @@ func (r *nativeChatPreparer) PrepareChatSnapshot(_ context.Context, req llm.Chat
 	return count, func(context.Context, func(llm.ChatResponse)) error { return nil }, nil
 }
 
+func TestSingleMessageStrictBudgetReusesNativePreparation(t *testing.T) {
+	runner := &nativeChatPreparer{}
+	msgs := []api.Message{{Role: "user", Content: "large first prompt"}}
+	opts := &api.Options{Runner: api.Runner{NumCtx: 128}}
+	ctx := context.WithValue(t.Context(), strictBudgetKey{}, 64)
+	_, submit, err := prepareNativeChatRequest(ctx, nil, runner, opts, llm.ChatRequest{Messages: msgs}, false, true)
+	if err != nil || runner.prepareCalls != 1 || runner.countCalls != 0 || submit == nil {
+		t.Fatalf("preparations=%d extra counts=%d submit=%t err=%v", runner.prepareCalls, runner.countCalls, submit != nil, err)
+	}
+}
+
 func TestNativeChatStrictPreparationUsesSingleSnapshot(t *testing.T) {
 	msgs := []api.Message{{Role: "user", Content: "old instructions go here"}, {Role: "assistant", Content: "done"}, {Role: "user", Content: "continue"}}
 	for _, tc := range []struct{ window, budget int }{{1024, 2}, {1024, 100}, {0, 2}, {0, 100}} {

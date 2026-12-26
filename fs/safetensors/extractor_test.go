@@ -131,6 +131,56 @@ func TestOpenForExtraction(t *testing.T) {
 	}
 }
 
+func TestFileReaderPreservesValidatedExtent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "weights.safetensors")
+	createRawSafetensors(t, path, map[string]any{
+		"__metadata__": map[string]string{"shape": "producer shape"},
+		"a":            tensorInfo{"U8", []int32{4}, []int64{0, 4}},
+	}, []byte{1, 2, 3, 4})
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext, err := OpenForExtraction(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ext.Close()
+	first := ext.FileReader()
+	if _, err := io.CopyN(io.Discard, first, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, int64(len(want)+4)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(ext.FileReader()); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("whole file = %d bytes, %v, expected original %d bytes", len(got), err, len(want))
+	}
+	if got, err := io.ReadAll(first); err != nil || !bytes.Equal(got, want[8:]) {
+		t.Fatalf("partial reader = %d bytes, %v, expected %d bytes", len(got), err, len(want)-8)
+	}
+}
+
+func TestOpenForExtractionRejectsDuplicateTensorNames(t *testing.T) {
+	const header = `{"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"\u0077":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}`
+	var file bytes.Buffer
+	if err := binary.Write(&file, binary.LittleEndian, uint64(len(header))); err != nil {
+		t.Fatal(err)
+	}
+	file.WriteString(header)
+	file.Write([]byte{1, 2})
+	path := filepath.Join(t.TempDir(), "weights.safetensors")
+	if err := os.WriteFile(path, file.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ext, err := OpenForExtraction(path); err == nil {
+		ext.Close()
+		t.Fatal("accepted two different payloads under the same tensor name")
+	} else if !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected a duplicate tensor error, got %v", err)
+	}
+}
+
 func TestOpenForExtractionRejectsInvalidHeaderSize(t *testing.T) {
 	t.Run("header exceeds cap", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "test.safetensors")

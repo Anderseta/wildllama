@@ -545,14 +545,5 @@ func readSourceTensorFiles(modelDir string) (map[string]string, error) {
 		}
 		return nil, err
 	}
-	var index struct {
-		WeightMap map[string]string `json:"weight_map"`
-	}
-	if err := json.Unmarshal(data, &index); err != nil {
-		return nil, err
-	}
-	if len(index.WeightMap) == 0 {
-		return nil, fmt.Errorf("model.safetensors.index.json has no entries in weight_map")
-	}
-	return index.WeightMap, nil
+	return safetensors.ParseWeightIndex(data)
 }

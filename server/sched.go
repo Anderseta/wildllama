@@ -43,6 +43,7 @@ type LlmRequest struct {
 	background      bool
 	queuedAt        time.Time
 	queueOwned      atomic.Bool
+	expireOnReady   *atomic.Bool // shared across startup stages and any retries of this request
 
 	// oomRetryAttempted is set after a llama-server load crash triggers an
 	// evict-all-and-retry. Prevents infinite retry on persistent load failures.
@@ -975,6 +976,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		req.errCh <- context.Canceled
 		return false
 	}
+	if req.expireOnReady == nil {
+		req.expireOnReady = new(atomic.Bool)
+	}
 	now := time.Now().UnixMilli()
 	s.preparingActivity.Store(&runnerActivityEntry{model: req.model.ShortName, context: req.opts.NumCtx,
 		reporter: fixedRuntimeActivity{Phase: "starting", Stage: "preparing_model", PhaseStartedAt: now, UpdatedAt: now, RequestID: api.RequestID(req.ctx)}})
@@ -1104,8 +1108,16 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-			estimatedBatch := req.opts.NumBatch
-			estimate := draft.EstimateServerVRAM(req.model.ModelPath, f, req.opts, numParallel)
+			// Account for the required physical batch before compacting onto
+			// one device. A previous automatic promotion may have been based
+			// on a different set of devices before an eviction.
+			placementOpts := req.opts
+			if completion && req.numBatchAuto {
+				placementOpts.NumBatch = llamaServerGenerationBatchDefault
+			}
+			estimatedBatch, batchMemory := llm.LlamaServerBatch(f, placementOpts, completion)
+			placementOpts.NumBatch = estimatedBatch
+			estimate := draft.EstimateServerVRAM(req.model.ModelPath, f, placementOpts, numParallel)
 			predicted := estimate.Total()
 			req.contextShift = launchContextShift(req.shift, req.model)
 			req.disableJinja = config.DisableJinja
@@ -1113,8 +1125,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			// An exact prior signature is useful before placement as well as
 			// preflight. Never borrow observations from a different context,
 			// batch, device, draft or mmap policy.
-			placementPrediction := predicted
-			if observed, ok := llm.ObservedServerVRAM(req.model.ModelPath, f, req.opts, gpus, numParallel, config); ok {
+			placementPrediction := saturatingMemorySum(predicted, batchMemory)
+			if observed, ok := llm.ObservedServerVRAM(req.model.ModelPath, f, placementOpts, gpus, numParallel, config); ok {
 				placementPrediction = observed
 			}
 			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, placementPrediction, req.opts)
@@ -1122,7 +1134,6 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			flashAttention := llm.LlamaServerFlashAttentionForOptions(loadGpus, req.opts)
 			req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, flashAttention, loadGpus)
 			launchOpts.NumBatch = req.opts.NumBatch
-			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
 			// Sliding-window caches can depend on the physical batch. Use the
 			// final estimate for both memory mapping and admission.
@@ -1131,7 +1142,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				predicted = estimate.Total()
 			}
 			predictedForLoad := saturatingMemorySum(predicted, batchMemory)
-			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f.KV().BlockCount(), predicted, availableForBatch)
+			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f.KV().BlockCount(), predictedForLoad, availableForBatch)
 			if observed, ok := llm.ObservedServerVRAM(req.model.ModelPath, f, launchOpts, loadGpus, numParallel, config); ok {
 				predictedForLoad = observed
 			}
@@ -1201,7 +1212,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			s.activeActivity.loadingRequestID = api.RequestID(req.ctx)
 		}
 		s.activeStatus = &loadedModel{model: req.model, runner: loadedRunnerName(req.model, llama),
-			contextLength: req.opts.NumCtx, sessionDuration: sessionDuration, loading: true, llama: llama}
+			contextLength: req.opts.NumCtx, sessionDuration: sessionDuration, loading: true, llama: llama, expireOnReady: req.expireOnReady}
 		s.publishLoadedSnapshotLocked()
 	}
 
@@ -1334,7 +1345,9 @@ iGPUScan:
 		runner.activity.loadingRequestID = api.RequestID(req.ctx)
 	}
 	runner.numParallel = numParallel
-	runner.publishStatusLocked()
+	starting := runner.statusLocked()
+	starting.expireOnReady = req.expireOnReady
+	runner.status.Store(starting)
 	runner.refMu.Lock() // hold lock until running or aborted
 
 	s.loadedMu.Lock()
@@ -1390,7 +1403,13 @@ iGPUScan:
 		runner.loadDuration = time.Since(loadStarted)
 		runner.lastUsed = time.Now()
 		runner.useCount++
+		// End the startup handoff before checking the flag. A concurrent
+		// unload either set it already or will see a ready status and take
+		// refMu. The original caller owns the only reference until then.
 		runner.publishStatusLocked()
+		if req.expireOnReady.Load() {
+			runner.markExpiringLocked()
+		}
 		go s.finishOnCancel(req)
 		req.successCh <- runner
 		runner.refMu.Unlock()
@@ -1487,7 +1506,7 @@ func automaticGenerationBatch(effectiveCtx int, predictedVRAM, availableMemory u
 	}
 
 	batch := generationBatchForContext(effectiveCtx)
-	if availableMemory == 0 && slices.ContainsFunc(gpus, func(g ml.DeviceInfo) bool { return g.TotalMemory > 0 }) {
+	if availableMemory == 0 && slices.ContainsFunc(gpus, func(g ml.DeviceInfo) bool { return g.TotalMemory > 0 || g.FreeMemory > 0 }) {
 		return llamaServerGenerationBatchDefault
 	}
 	for batch > llamaServerGenerationBatchDefault && !generationBatchFits(batch, predictedVRAM, availableMemory) {
@@ -1577,14 +1596,18 @@ func nextLowerAutoNumCtx(numCtx int) (int, bool) {
 }
 
 func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (available, gpuFree uint64, systemLimited bool) {
-	var sharedGPUFree uint64
-	var discreteGPUFree uint64
+	// Keep raw driver measurements for diagnostics and the backend. The
+	// scheduler's full-fit and batch margins apply to unreserved bytes only.
+	reserve := envconfig.GpuOverhead()
+	var sharedGPUFree, sharedReserve uint64
 	for _, gpu := range gpus {
 		gpuFree = saturatingMemorySum(gpuFree, gpu.FreeMemory)
+		reserved := min(reserve, gpu.FreeMemory)
 		if gpu.Integrated {
 			sharedGPUFree = saturatingMemorySum(sharedGPUFree, gpu.FreeMemory)
+			sharedReserve = saturatingMemorySum(sharedReserve, reserved)
 		} else {
-			discreteGPUFree = saturatingMemorySum(discreteGPUFree, gpu.FreeMemory)
+			available = saturatingMemorySum(available, gpu.FreeMemory-reserved)
 		}
 	}
 
@@ -1592,24 +1615,17 @@ func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (ava
 	// baseline. updateFreeSpace has already subtracted known Ollama runner
 	// allocations from that baseline. Current system free memory is a separate
 	// live measurement that already includes those loaded runners, so use the
-	// smaller value for shared-memory GPUs without discounting discrete VRAM.
+	// smaller value for shared-memory GPUs before deducting their reserves.
 	if systemInfo.HasMemoryInfo() && systemInfo.FreeMemory < sharedGPUFree {
-		return saturatingMemorySum(discreteGPUFree, systemInfo.FreeMemory), gpuFree, true
+		sharedGPUFree = systemInfo.FreeMemory
+		systemLimited = true
 	}
-
-	return gpuFree, gpuFree, false
+	available = saturatingMemorySum(available, sharedGPUFree-min(sharedGPUFree, sharedReserve))
+	return available, gpuFree, systemLimited
 }
 
 func availableMemoryForPlacement(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, opts api.Options) (available, gpuFree uint64, systemLimited bool) {
-	placementGpus := gpusForPlacement(gpus, opts)
-	if len(placementGpus) == 1 && opts.MainGPU != nil {
-		gpuFree = placementGpus[0].FreeMemory
-		available = availableMemoryForGPU(systemInfo, placementGpus[0])
-		systemLimited = available < gpuFree
-		return available, gpuFree, systemLimited
-	}
-
-	return availableMemoryForLoad(systemInfo, placementGpus)
+	return availableMemoryForLoad(systemInfo, gpusForPlacement(gpus, opts))
 }
 
 func gpusForPlacement(gpus []ml.DeviceInfo, opts api.Options) []ml.DeviceInfo {
@@ -1768,11 +1784,8 @@ func hasDiscreteGPU(gpus []ml.DeviceInfo) bool {
 }
 
 func availableMemoryForGPU(systemInfo ml.SystemInfo, gpu ml.DeviceInfo) uint64 {
-	if gpu.Integrated && systemInfo.HasMemoryInfo() && systemInfo.FreeMemory < gpu.FreeMemory {
-		return systemInfo.FreeMemory
-	}
-
-	return gpu.FreeMemory
+	available, _, _ := availableMemoryForLoad(systemInfo, []ml.DeviceInfo{gpu})
+	return available
 }
 
 func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
@@ -2424,6 +2437,9 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 	}
 
 	s.loadedMu.Lock()
+	if loading := s.activeStatus; loading != nil && loading.expireOnReady != nil {
+		loading.expireOnReady.Store(true)
+	}
 	runners := make([]*runnerRef, 0, len(s.loaded))
 	for _, runner := range s.loaded {
 		runners = append(runners, runner)
@@ -2587,14 +2603,23 @@ func (s *Scheduler) expireRunner(model *Model) {
 	var runners []*runnerRef
 
 	s.loadedMu.Lock()
+	// Load can still be working on a backend that is visible in /api/ps
+	// but has no runnerRef yet. Preserve the same key/name matching rules
+	// on both sides of publication, under the same registry lock.
+	loading := s.activeStatus
+	loadingMatch := loading != nil && loading.model != nil && loading.expireOnReady != nil && schedulerModelKey(loading.model) == modelKey
 	if runner, ok := s.loaded[modelKey]; ok {
 		runners = append(runners, runner)
-	} else if model != nil && model.Name != "" {
+	} else if !loadingMatch && model != nil && model.Name != "" {
+		loadingMatch = loading != nil && loading.model != nil && loading.expireOnReady != nil && loading.model.Name == model.Name
 		for _, runner := range s.loaded {
 			if m := runner.model.Load(); m != nil && m.Name == model.Name {
 				runners = append(runners, runner)
 			}
 		}
+	}
+	if loadingMatch {
+		loading.expireOnReady.Store(true)
 	}
 	s.loadedMu.Unlock()
 
@@ -2604,13 +2629,30 @@ func (s *Scheduler) expireRunner(model *Model) {
 }
 
 func (s *Scheduler) requestExpiration(runner *runnerRef) {
+	// WaitUntilRunning holds refMu, potentially for minutes. Leave the
+	// expiration with that startup unless it completed during the handoff.
+	if status := runner.status.Load(); status != nil && status.expireOnReady != nil {
+		status.expireOnReady.Store(true)
+		if runner.status.Load() == status {
+			return
+		}
+	}
 	runner.refMu.Lock()
 	if runner.unloaded || runner.evicting {
 		runner.refMu.Unlock()
 		return
 	}
-	// Explicit unload and OOM recovery must drain existing references.
-	// A concurrent health check must not renew the runner's keep-alive.
+	runner.markExpiringLocked()
+	idle := runner.refCount == 0
+	runner.refMu.Unlock()
+	if idle {
+		s.enqueueExpiration(runner)
+	}
+}
+
+// Explicit unload and OOM recovery must drain existing references.
+// A concurrent health check must not renew the runner's keep-alive.
+func (runner *runnerRef) markExpiringLocked() {
 	runner.evicting = true
 	runner.expiresAt = time.Now()
 	if runner.expireTimer != nil {
@@ -2619,11 +2661,6 @@ func (s *Scheduler) requestExpiration(runner *runnerRef) {
 	}
 	runner.sessionDuration = 0
 	runner.publishStatusLocked()
-	idle := runner.refCount == 0
-	runner.refMu.Unlock()
-	if idle {
-		s.enqueueExpiration(runner)
-	}
 }
 
 // loadedModel is a point-in-time snapshot of a loaded runner's state, safe to
@@ -2638,6 +2675,7 @@ type loadedModel struct {
 	sessionDuration time.Duration
 	loading         bool
 	llama           llm.LlamaServer
+	expireOnReady   *atomic.Bool // set only on startup snapshots, independent of the HTTP request
 }
 
 type loadedRunnerSnapshot struct {
@@ -2681,6 +2719,10 @@ func (s *Scheduler) publishLoadedSnapshotLocked() {
 
 // The caller holds refMu, or has not published this runner yet.
 func (runner *runnerRef) publishStatusLocked() {
+	runner.status.Store(runner.statusLocked())
+}
+
+func (runner *runnerRef) statusLocked() *loadedModel {
 	status := &loadedModel{
 		model: runner.model.Load(), runner: runner.runner, size: int64(runner.totalSize),
 		sizeVRAM: int64(runner.vramSize), expiresAt: runner.expiresAt,
@@ -2689,7 +2731,7 @@ func (runner *runnerRef) publishStatusLocked() {
 	if runner.Options != nil {
 		status.contextLength = runner.Options.NumCtx
 	}
-	runner.status.Store(status)
+	return status
 }
 
 // loadedModels returns a snapshot of the currently loaded models for status
@@ -2726,6 +2768,9 @@ func (status loadedModel) current() loadedModel {
 		status.size, status.sizeVRAM = int64(total), int64(vram)
 	}
 	if status.expiresAt.IsZero() {
+		if status.expireOnReady != nil && status.expireOnReady.Load() {
+			status.sessionDuration = 0
+		}
 		status.expiresAt = time.Now().Add(status.sessionDuration)
 	}
 	return status

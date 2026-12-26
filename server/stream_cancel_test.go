@@ -161,6 +161,53 @@ func routeHandler(s *Server, route cancellationRoute) gin.HandlerFunc {
 	return s.ChatHandler
 }
 
+func TestInferenceTerminalRequiresSuccessfulReturn(t *testing.T) {
+	for _, route := range cancellationRoutes {
+		for _, lateError := range []bool{false, true} {
+			name := route.name + "-disconnect"
+			reason := llm.DoneReasonConnectionClosed
+			var failure error
+			if lateError {
+				name, reason, failure = route.name+"-late-error", llm.DoneReasonStop, io.ErrUnexpectedEOF
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Setenv("OLLAMA_MODELS", t.TempDir())
+				t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+				t.Setenv("OLLAMA_GO_TEMPLATE", "1")
+				kv := gguftest.KV{}
+				tmpl := "{{ range .Messages }}{{ .Content }}{{ end }}"
+				if route.native {
+					t.Setenv("OLLAMA_GO_TEMPLATE", "")
+					tmpl = ""
+					kv["tokenizer.chat_template"] = "{{ messages[0]['content'] }}"
+				}
+				runner := &mockRunner{
+					CompletionFn: func(_ context.Context, _ llm.CompletionRequest, emit func(llm.CompletionResponse)) error {
+						emit(llm.CompletionResponse{Content: "partial"})
+						emit(llm.CompletionResponse{Done: true, DoneReason: reason})
+						return failure
+					},
+					ChatFn: func(_ context.Context, _ llm.ChatRequest, emit func(llm.ChatResponse)) error {
+						emit(llm.ChatResponse{Message: api.Message{Content: "partial"}})
+						emit(llm.ChatResponse{Done: true, DoneReason: reason, Message: api.Message{ToolCalls: []api.ToolCall{{ID: "not-confirmed"}}}})
+						return failure
+					},
+				}
+				s := newServerWithMockRunner(t, runner)
+				createMinimalGGUFModel(t, s, "cancellation-model", kv, tmpl, nil)
+				for _, stream := range []bool{true, false} {
+					w := createRequest(t, routeHandler(s, route), route.request(stream))
+					body := w.Body.String()
+					if !strings.Contains(body, `"error":`) || strings.Contains(body, `"done":true`) ||
+						strings.Contains(body, "not-confirmed") || (stream && !strings.Contains(body, "partial")) || (!stream && w.Code < 400) {
+						t.Errorf("stream=%t status=%d body=%s", stream, w.Code, body)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestInferenceHTTPDisconnectReleasesRunner(t *testing.T) {
 	for _, route := range cancellationRoutes {
 		t.Run(route.name, func(t *testing.T) {

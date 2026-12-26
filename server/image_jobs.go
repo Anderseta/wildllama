@@ -42,12 +42,30 @@ func (v *imageService) persistJobsLocked() error {
 		v.assetOwnersDirty = false
 	}
 	jobs := v.retainedJobsLocked()
+	// Every write commits all retained jobs, even when another request
+	// triggered it. Repair only the exact, isolated history error.
+	var repaired []*imageJob
+	for _, j := range jobs {
+		if j.historyWriteError != "" && j.historyWriteError == j.PersistenceError {
+			repaired = append(repaired, j)
+			j.PersistenceError = ""
+		}
+	}
 	if err := writeImageJSON(filepath.Join(v.root, "jobs.json"), jobs); err != nil {
+		for _, j := range repaired {
+			j.PersistenceError = j.historyWriteError
+		}
 		return err
 	}
 	v.jobs = jobs
 	for _, job := range jobs {
 		job.historyPending = false
+		job.historyWriteError = ""
+	}
+	for _, j := range repaired {
+		if imageTerminal(j.Status) && !j.canResumeVideo() && !j.VideoRecordPending {
+			v.releaseFinishedVideoInputsLocked(j)
+		}
 	}
 	return nil
 }
@@ -1369,21 +1387,22 @@ func (s *Server) cancelMediaJob(c *gin.Context, video bool) {
 			job.FinishedAt = &now
 			v.compactImageQueueLocked()
 		}
-		// No worker will save a job removed from the queue. Use the same
-		// recovery record as a running job, and retry a failed history write.
-		if wasQueued || (job.Status == "cancelled" && job.StartedAt == nil && job.PersistenceError != "") {
+		// A cancellation ACK must fit the polling budget even on a persistence
+		// failure. Chat can still ingest up to one page of outputs immediately.
+		compact := c.Query("compact") == "true" && (job.SessionID == "" || len(job.Results) > 32)
+		// A queued cancellation has no worker to save it. A worker can also
+		// finish without saving its final state. Repeated cancellations repair
+		// either write, but must not erase a missing checkpoint diagnostic.
+		retry := job.Status == "cancelled" && job.PersistenceError != "" && !job.unreadableStep && !job.HistoryCleared
+		if wasQueued || retry {
 			v.persistImageJobStateLocked(job)
 			if job.PersistenceError != "" {
-				response := cloneImageJobLocked(job)
+				response := imageJobResponseLocked(job, compact)
 				v.mu.Unlock()
 				c.JSON(500, gin.H{"error": "image request was cancelled but its status could not be persisted: " + response.PersistenceError, "job": response})
 				return
 			}
 		}
-		// A cancellation ACK must fit the polling budget even for a nearly
-		// finished 1000-image batch. Chat can still ingest up to one page of
-		// outputs immediately; later polls reconcile the complete list.
-		compact := c.Query("compact") == "true" && (job.SessionID == "" || len(job.Results) > 32)
 		response := imageJobResponseLocked(job, compact)
 		v.mu.Unlock()
 		c.JSON(200, gin.H{"job": response})
