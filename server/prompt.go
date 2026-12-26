@@ -16,6 +16,17 @@ import (
 
 type tokenCountFunc func(context.Context, string) (int, error)
 
+func completionTokenCounter(r llm.LlamaServer, leadingBOS string) tokenCountFunc {
+	if counter, ok := r.(interface {
+		CompletionTokenCount(context.Context, string, string) (int, error)
+	}); ok {
+		return func(ctx context.Context, prompt string) (int, error) {
+			return counter.CompletionTokenCount(ctx, prompt, leadingBOS)
+		}
+	}
+	return promptTokenCounter(r)
+}
+
 func promptTokenCounter(r llm.LlamaServer) tokenCountFunc {
 	if counter, ok := r.(interface {
 		TokenCount(context.Context, string) (int, error)

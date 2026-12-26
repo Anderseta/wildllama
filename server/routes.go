@@ -167,7 +167,7 @@ func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts
 
 	warnDeprecatedOptions(requestOpts)
 	if err := opts.FromMap(requestOpts); err != nil {
-		return api.Options{}, err
+		return api.Options{}, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: err.Error()}
 	}
 
 	if applyEmbeddingBatchDefault {
@@ -192,8 +192,9 @@ func shouldApplyEmbeddingBatchDefault(m *Model, requestOpts map[string]any) bool
 }
 
 func hasOption(opts map[string]any, name string) bool {
-	_, ok := opts[name]
-	return ok
+	// Match FromMap for numeric options. JSON null inherits the default or
+	// model value, whereas an explicit zero is still a user choice.
+	return opts[name] != nil
 }
 
 // deprecatedOptions may still be set per request, and reach the runner, but
@@ -209,27 +210,13 @@ func warnDeprecatedOptions(opts map[string]any) {
 }
 
 func usesAutomaticNumCtx(model *Model, requestOpts map[string]any) bool {
-	if _, ok := requestOpts["num_ctx"]; ok {
-		return false
-	}
-	if model != nil {
-		if _, ok := model.Options["num_ctx"]; ok {
-			return false
-		}
-	}
-	return envconfig.ContextLength() == 0
+	return !hasOption(requestOpts, "num_ctx") &&
+		(model == nil || !hasOption(model.Options, "num_ctx")) &&
+		envconfig.ContextLength() == 0
 }
 
 func usesAutomaticNumBatch(model *Model, requestOpts map[string]any) bool {
-	if _, ok := requestOpts["num_batch"]; ok {
-		return false
-	}
-	if model != nil {
-		if _, ok := model.Options["num_batch"]; ok {
-			return false
-		}
-	}
-	return true
+	return !hasOption(requestOpts, "num_batch") && (model == nil || !hasOption(model.Options, "num_batch"))
 }
 
 func normalizeRunner(runner string) (string, error) {
@@ -702,7 +689,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					prompt = b.String()
 				}
 			} else {
-				prompt, media, err = chatPrompt(c.Request.Context(), m, promptTokenCounter(r), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
+				leadingBOS = leadingBOSForModel(m)
+				prompt, media, err = chatPrompt(c.Request.Context(), m, completionTokenCounter(r, leadingBOS), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
@@ -712,7 +700,6 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					b.WriteString(prompt)
 					prompt = b.String()
 				}
-				leadingBOS = leadingBOSForModel(m)
 			}
 		} else {
 			// Direct template execution flow.
@@ -3220,7 +3207,9 @@ func optionsForPrompt(opts *api.Options, runner llm.LlamaServer) *api.Options {
 		return opts
 	}
 
-	if ctxLen := runner.ContextLength(); ctxLen > 0 && opts.NumCtx > ctxLen {
+	// The scheduler normalizes non-positive sizes on its private options copy.
+	// Use the actual runner window in that case, including for strict budgets.
+	if ctxLen := runner.ContextLength(); ctxLen > 0 && (opts.NumCtx <= 0 || opts.NumCtx > ctxLen) {
 		copied := *opts
 		copied.NumCtx = ctxLen
 		return &copied
@@ -3626,7 +3615,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, err := chatPrompt(c.Request.Context(), m, promptTokenCounter(r), promptOpts, msgs, processedTools, req.Think, truncate || strictInputBudget(c.Request.Context()) > 0)
+	leadingBOS := leadingBOSForModel(m)
+	prompt, media, err := chatPrompt(c.Request.Context(), m, completionTokenCounter(r, leadingBOS), promptOpts, msgs, processedTools, req.Think, truncate || strictInputBudget(c.Request.Context()) > 0)
 	if err != nil {
 		var status api.StatusError
 		if errors.As(err, &status) {
@@ -3692,7 +3682,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			TopLogprobs:     req.TopLogprobs,
 			PreservedTokens: preservedTokensForCompletion(builtinParser),
 			ToolCallTag:     toolCallTagForCompletion(toolParser),
-			LeadingBOS:      leadingBOSForModel(m),
+			LeadingBOS:      leadingBOS,
 			ThinkingClose:   thinkingCloseForCompletion(builtinParser, thinkTagParser),
 		}, func(r llm.CompletionResponse) {
 			res := api.ChatResponse{
@@ -3937,7 +3927,8 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 }
 
 func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req *llm.ChatRequest, truncate bool, prepareKey string) ([]api.Message, llm.PreparedChat, error) {
-	if !truncate || opts == nil || opts.NumCtx <= 0 || (len(req.Messages) <= 1 && strictInputBudget(ctx) == 0) {
+	strict := strictInputBudget(ctx)
+	if !truncate || opts == nil || (strict == 0 && (opts.NumCtx <= 0 || len(req.Messages) <= 1)) {
 		return req.Messages, nil, nil
 	}
 
@@ -3979,7 +3970,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		}
 		// Strict budgets need the complete native count. The estimator still
 		// covers older runners and inexpensive non-strict truncation searches.
-		if hasFullCounter && strictInputBudget(ctx) > 0 && mediaBudget.at(i) > 0 {
+		if hasFullCounter && strict > 0 && mediaBudget.at(i) > 0 {
 			count, ok, err := fullCounter.CountChatInput(ctx, renderReq)
 			if err != nil {
 				return 0, err
@@ -3994,10 +3985,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		}
 		var ctxLen int
 		if canPrepare && prepareKey != "" {
-			budget := opts.NumCtx
-			if strict := strictInputBudget(ctx); strict > 0 {
-				budget = min(budget, strict)
-			}
+			budget := promptInputLimit(opts.NumCtx, strict)
 			count, prepared, err := preparer.PrepareChatSnapshot(ctx, renderReq, prepareKey, budget)
 			if err != nil {
 				return 0, err
@@ -4092,7 +4080,10 @@ func handleScheduleError(c *gin.Context, name string, err error) {
 // scheduleError keeps native and OpenAI-compatible endpoints consistent while
 // allowing each to use its own error response format.
 func scheduleError(name string, err error) (int, string) {
+	var status api.StatusError
 	switch {
+	case errors.As(err, &status) && status.StatusCode == http.StatusBadRequest:
+		return http.StatusBadRequest, status.ErrorMessage
 	case errors.Is(err, errCapabilities), errors.Is(err, errRequired), errors.Is(err, manifest.ErrNoCompatibleManifest):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, context.Canceled):

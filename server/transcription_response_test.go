@@ -2,8 +2,10 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +40,57 @@ func transcriptionUpload(t *testing.T, format string) *http.Request {
 	r := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", &body)
 	r.Header.Set("Content-Type", form.FormDataContentType())
 	return r
+}
+
+type transcriptionFinalRead struct{ io.Reader }
+
+func (r transcriptionFinalRead) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func TestTranscriptionVerifiesCompleteUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"interrupted", 400},
+		{"oversized epilogue", 413},
+		{"canceled", 499},
+		{"valid epilogue", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := transcriptionUpload(t, "json")
+			limit := r.ContentLength + 16
+			r.ContentLength = -1
+			switch tc.name {
+			case "interrupted":
+				r.Body = io.NopCloser(transcriptionFinalRead{r.Body})
+			case "oversized epilogue":
+				r.Body = io.NopCloser(io.MultiReader(r.Body, strings.NewReader(strings.Repeat(" ", 128))))
+			case "canceled":
+				ctx, cancel := context.WithCancel(r.Context())
+				cancel()
+				r = r.WithContext(ctx)
+			case "valid epilogue":
+				r.Body = io.NopCloser(io.MultiReader(r.Body, strings.NewReader("epilogue")))
+			}
+			w := NewRecorder()
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+			called := false
+			router := gin.New()
+			router.POST("/v1/audio/transcriptions", middleware.TranscriptionMiddleware(), func(c *gin.Context) {
+				called = true
+			})
+			router.ServeHTTP(w, r)
+			if w.Code != tc.status || called != (tc.status == 200) || r.MultipartForm != nil {
+				t.Fatalf("status %d, inference reached %v, form retained %v: %s", w.Code, called, r.MultipartForm != nil, w.Body)
+			}
+		})
+	}
 }
 
 func TestTranscriptionFinalResponse(t *testing.T) {

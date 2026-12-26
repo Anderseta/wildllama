@@ -1437,6 +1437,30 @@ func (w *TranscriptionWriter) WriteModelResponse(response api.ChatResponse) erro
 	return json.NewEncoder(w.ResponseWriter).Encode(openai.TranscriptionResponse{Text: text})
 }
 
+// Multipart parsing stops at the closing boundary, even if a buffered read
+// also returned a transport or size error. Check the whole bounded request,
+// including any legal MIME epilogue, before dispatching the transcription.
+func parseTranscriptionForm(r *http.Request) error {
+	if err := r.Context().Err(); err != nil {
+		return err
+	}
+	original := r.Body
+	if original == nil {
+		return io.EOF
+	}
+	body := &inferenceReader{Reader: original}
+	r.Body = io.NopCloser(body)
+	defer func() { r.Body = original }()
+	// This threshold controls spilling to disk. Admission limits total bytes.
+	if err := r.ParseMultipartForm(25 << 20); err != nil {
+		return err
+	}
+	if _, err := io.Copy(io.Discard, body); err != nil {
+		return err
+	}
+	return r.Context().Err()
+}
+
 // Admission may have cloned the HTTP request before multipart parsing. The
 // original request's cleanup won't see temporary files created on the copy.
 func readTranscriptionUpload(c *gin.Context) *openai.TranscriptionRequest {
@@ -1450,11 +1474,12 @@ func readTranscriptionUpload(c *gin.Context) *openai.TranscriptionRequest {
 			r.MultipartForm = nil
 		}
 	}()
-	// This threshold controls spilling to disk. Admission limits total bytes.
-	if err := r.ParseMultipartForm(25 << 20); err != nil {
+	if err := parseTranscriptionForm(r); err != nil {
 		status := requestDecodeStatus(err)
 		if errors.Is(err, multipart.ErrMessageTooLarge) {
 			status = http.StatusRequestEntityTooLarge
+		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			status = 499
 		}
 		c.AbortWithStatusJSON(status, openai.NewError(status, "failed to parse multipart form: "+err.Error()))
 		return nil

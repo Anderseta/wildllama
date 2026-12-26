@@ -2,7 +2,7 @@ package server
 
 import (
 	"cmp"
-	"encoding/binary"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,13 +15,13 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/wav"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/types/model"
 )
-
-const speechSampleRate = 24000
 
 // SpeechHandler serves the OpenAI-compatible POST /v1/audio/speech, streaming
 // audio as the model generates it.
@@ -36,8 +36,16 @@ func (s *Server) SpeechHandler(c *gin.Context) {
 		StreamFormat   string   `json:"stream_format"`
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
-	if err := c.ShouldBindJSON(&req); err != nil {
-		speechError(c, http.StatusBadRequest, err.Error())
+	if err := middleware.BindInferenceJSON(c, &req); err != nil {
+		status := http.StatusBadRequest
+		var limit *http.MaxBytesError
+		switch {
+		case errors.As(err, &limit):
+			status = http.StatusRequestEntityTooLarge
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			status = 499
+		}
+		speechError(c, status, err.Error())
 		return
 	}
 	format := cmp.Or(req.ResponseFormat, "wav")
@@ -90,11 +98,16 @@ func streamSpeech(c *gin.Context, speaker llm.Speaker, req llm.SpeechRequest, fo
 	controller := http.NewResponseController(writer)
 	defer controller.SetWriteDeadline(time.Time{})
 	started, clientGone := false, false
+	partialSample := false
 	err := speaker.Speech(c.Request.Context(), req, func(pcm []byte) (err error) {
 		// Every error here comes from writing to the client.
 		defer func() { clientGone = err != nil }()
 		if len(pcm) == 0 {
 			return nil
+		}
+		// A transport read can split a 16-bit sample across two callbacks.
+		if len(pcm)%2 != 0 {
+			partialSample = !partialSample
 		}
 		// Bound a stalled client's writes so it cannot hold the model and
 		// back up the runner indefinitely. Reset for each chunk, not request.
@@ -106,7 +119,7 @@ func streamSpeech(c *gin.Context, speaker llm.Speaker, req llm.SpeechRequest, fo
 			c.Header("Content-Type", "audio/"+format)
 			c.Status(http.StatusOK)
 			if format == "wav" {
-				if _, err := c.Writer.Write(wavHeader()); err != nil {
+				if _, err := c.Writer.Write(wav.SpeechHeader()); err != nil {
 					return err
 				}
 			}
@@ -118,6 +131,9 @@ func streamSpeech(c *gin.Context, speaker llm.Speaker, req llm.SpeechRequest, fo
 	})
 	if err == nil && !started {
 		err = errors.New("speech model produced no audio")
+	}
+	if err == nil && partialSample {
+		err = errors.New("speech stream ended in a partial PCM sample")
 	}
 	if err == nil {
 		return
@@ -156,22 +172,4 @@ func speechVoices(mf *manifest.Manifest) []string {
 	}
 	slices.SortFunc(voices, func(a, b string) int { return cmp.Compare(strings.ToLower(a), strings.ToLower(b)) })
 	return voices
-}
-
-// wavHeader describes 16-bit mono PCM of unknown length, as streamed WAV is.
-func wavHeader() []byte {
-	h := make([]byte, 44)
-	copy(h[0:], "RIFF")
-	binary.LittleEndian.PutUint32(h[4:], 0xffffffff)
-	copy(h[8:], "WAVEfmt ")
-	binary.LittleEndian.PutUint32(h[16:], 16)
-	binary.LittleEndian.PutUint16(h[20:], 1)
-	binary.LittleEndian.PutUint16(h[22:], 1)
-	binary.LittleEndian.PutUint32(h[24:], speechSampleRate)
-	binary.LittleEndian.PutUint32(h[28:], speechSampleRate*2)
-	binary.LittleEndian.PutUint16(h[32:], 2)
-	binary.LittleEndian.PutUint16(h[34:], 16)
-	copy(h[36:], "data")
-	binary.LittleEndian.PutUint32(h[40:], 0xffffffff)
-	return h
 }

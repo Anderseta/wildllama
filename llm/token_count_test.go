@@ -7,7 +7,44 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
+
+func TestCompletionTokenCountUsesSubmissionSpecialTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name, prompt, leadingBOS, want string
+		autoBOS                        bool
+	}{
+		{"plain text", "hello", "", "hello", true},
+		{"generic BOS", "<bos>hello", "", "hello", true},
+		{"renderer BOS", "<start>hello", "<start>", "hello", true},
+		{"manual BOS", "<start>hello", "<start>", "<start>hello", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var body struct {
+					Content    string `json:"content"`
+					CountOnly  bool   `json:"count_only"`
+					AddSpecial bool   `json:"add_special"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil || !body.CountOnly || !body.AddSpecial || body.Content != tc.want || req.URL.Path != "/tokenize" {
+					t.Errorf("unexpected count request: %+v, %v", body, err)
+				}
+				_, _ = w.Write([]byte(`{"count":2}`))
+			}))
+			defer server.Close()
+			r := &llamaServerRunner{
+				port:     server.Listener.Addr().(*net.TCPAddr).Port,
+				metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "llama", "tokenizer.ggml.add_bos_token": tc.autoBOS}),
+			}
+			count, err := r.CompletionTokenCount(t.Context(), tc.prompt, tc.leadingBOS)
+			if err != nil || count != 2 {
+				t.Fatalf("count=%d error=%v", count, err)
+			}
+		})
+	}
+}
 
 func TestNativeTokenCount(t *testing.T) {
 	for _, tc := range []struct {

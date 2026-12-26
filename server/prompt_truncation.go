@@ -127,6 +127,14 @@ func strictInputBudget(ctx context.Context) int {
 	return n
 }
 
+// A runner without a reported window still has to honor an explicit budget.
+func promptInputLimit(window, strict int) int {
+	if strict > 0 && (window <= 0 || strict < window) {
+		return strict
+	}
+	return window
+}
+
 func fittingPromptStart(ctx context.Context, messages []api.Message, budget int, limit func([]bool) int, count func(int) (int, error)) (int, error) {
 	if len(messages) == 0 || ctx.Err() != nil {
 		return 0, ctx.Err()
@@ -141,7 +149,7 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		if maxInput := min(budget, strict); size > maxInput {
+		if maxInput := promptInputLimit(budget, strict); size > maxInput {
 			return 0, api.StatusError{StatusCode: 400, ErrorMessage: fmt.Sprintf("context length exceeded: rendered prompt requires %d tokens, input budget %d", size, maxInput)}
 		}
 		return 0, nil

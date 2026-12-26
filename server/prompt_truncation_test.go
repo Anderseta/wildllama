@@ -20,7 +20,7 @@ func TestStrictInputBudgetNeverDropsTurns(t *testing.T) {
 	for _, test := range []struct {
 		context, budget, tokens int
 		fail                    bool
-	}{{100, 75, 75, false}, {100, 75, 76, true}, {60, 80, 61, true}} {
+	}{{100, 75, 75, false}, {100, 75, 76, true}, {60, 80, 61, true}, {0, 75, 75, false}, {0, 75, 76, true}} {
 		ctx := context.WithValue(context.Background(), strictBudgetKey{}, test.budget)
 		counts := 0
 		start, err := fittingPromptStart(ctx, longTruncationHistory(), test.context, nil, func(i int) (int, error) {

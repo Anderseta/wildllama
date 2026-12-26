@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"sync"
+
+	"github.com/ollama/ollama/internal/wav"
 )
 
 // maxAudioSeconds caps decoded clip duration. The declared rate is
@@ -19,63 +21,11 @@ const maxAudioSeconds = 600
 // maxAudioSeconds are rejected. Models resample to their own rate with
 // Resample.
 func Decode(data []byte) ([]float32, int, error) {
-	if len(data) < 12 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
-		return nil, 0, errors.New("unrecognized audio format")
-	}
-	samples, rate, err := decodeWAV(data)
+	file, err := wav.Parse(data)
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(samples) > maxAudioSeconds*rate {
-		return nil, 0, fmt.Errorf("audio longer than %d seconds", maxAudioSeconds)
-	}
-	return samples, rate, nil
-}
-
-func decodeWAV(data []byte) ([]float32, int, error) {
-	var format uint16
-	var channels, rate, bits int
-	var pcm []byte
-	foundFmt := false
-
-	offset := 12
-	for offset+8 <= len(data) {
-		id := string(data[offset : offset+4])
-		size := int(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
-		body := data[offset+8 : min(offset+8+size, len(data))]
-
-		switch id {
-		case "fmt ":
-			if len(body) < 16 {
-				return nil, 0, errors.New("wav: fmt chunk too short")
-			}
-			format = binary.LittleEndian.Uint16(body[0:2])
-			channels = int(binary.LittleEndian.Uint16(body[2:4]))
-			rate = int(binary.LittleEndian.Uint32(body[4:8]))
-			bits = int(binary.LittleEndian.Uint16(body[14:16]))
-			// WAVE_FORMAT_EXTENSIBLE carries the real format code in the
-			// extension's subformat GUID.
-			if format == 0xfffe && len(body) >= 26 {
-				format = binary.LittleEndian.Uint16(body[24:26])
-			}
-			foundFmt = true
-		case "data":
-			pcm = body
-		}
-
-		// Chunks are word-aligned.
-		offset += 8 + size + size%2
-	}
-
-	if !foundFmt {
-		return nil, 0, errors.New("wav: no fmt chunk")
-	}
-	if pcm == nil {
-		return nil, 0, errors.New("wav: no data chunk")
-	}
-	if channels < 1 || rate < 1 {
-		return nil, 0, fmt.Errorf("wav: invalid fmt: %d channels at %d Hz", channels, rate)
-	}
+	format, channels, rate, bits, pcm := file.Format, file.Channels, file.Rate, file.Bits, file.PCM
 
 	var sample func([]byte) float64
 	switch {
@@ -104,11 +54,17 @@ func decodeWAV(data []byte) ([]float32, int, error) {
 
 	stride := bits / 8
 	n := len(pcm) / (stride * channels)
+	if int64(n) > maxAudioSeconds*int64(rate) {
+		return nil, 0, fmt.Errorf("audio longer than %d seconds", maxAudioSeconds)
+	}
 	mono := make([]float32, n)
 	for i := range n {
 		var sum float64
 		for c := range channels {
 			sum += sample(pcm[(i*channels+c)*stride:])
+		}
+		if format == 3 && (math.IsNaN(sum) || math.IsInf(sum, 0)) {
+			return nil, 0, errors.New("wav: non-finite sample")
 		}
 		mono[i] = float32(sum / float64(channels))
 	}

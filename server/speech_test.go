@@ -56,6 +56,35 @@ func TestSpeechValidation(t *testing.T) {
 	}
 }
 
+func TestSpeechValidatesWholeRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name, tail string
+		cancel     bool
+		status     int
+	}{
+		{"second object", "{}", false, 400},
+		{"over limit after JSON", strings.Repeat(" ", 1<<20), false, 413},
+		{"canceled", "", true, 499},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/audio/speech",
+				strings.NewReader(`{"model":"fixture","input":"olá"}`+tc.tail))
+			c.Request.ContentLength = -1
+			(&Server{}).SpeechHandler(c)
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), `"error":{"message":`) {
+				t.Fatalf("got %d %s, want %d with OpenAI error", w.Code, w.Body, tc.status)
+			}
+		})
+	}
+}
+
 func TestSpeechStreamsBeforeCompletion(t *testing.T) {
 	for _, format := range []string{"pcm", "wav"} {
 		t.Run(format, func(t *testing.T) {
@@ -63,7 +92,10 @@ func TestSpeechStreamsBeforeCompletion(t *testing.T) {
 			defer close(release)
 			pcm := []byte{1, 0, 2, 0}
 			speaker := speechFunc(func(ctx context.Context, req llm.SpeechRequest, emit func([]byte) error) error {
-				if err := emit(pcm); err != nil {
+				if err := emit(pcm[:1]); err != nil {
+					return err
+				}
+				if err := emit(pcm[1:]); err != nil {
 					return err
 				}
 				select {
@@ -108,22 +140,23 @@ func TestSpeechStreamsBeforeCompletion(t *testing.T) {
 
 func TestSpeechErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		emitted bool
-		err     error
-		status  int
+		name   string
+		pcm    []byte
+		err    error
+		status int
 	}{
-		{"invalid voice", false, api.StatusError{StatusCode: 400, ErrorMessage: "invalid voice"}, 400},
-		{"empty output", false, nil, 500},
-		{"generation failed", true, errors.New("generation failed"), 200},
+		{"invalid voice", nil, api.StatusError{StatusCode: 400, ErrorMessage: "invalid voice"}, 400},
+		{"empty output", nil, nil, 500},
+		{"generation failed", []byte{1, 0}, errors.New("generation failed"), 200},
+		{"partial sample", []byte{1, 0, 2}, nil, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			router := gin.New()
 			router.Use(gin.Recovery())
 			router.POST("/", func(c *gin.Context) {
 				streamSpeech(c, speechFunc(func(_ context.Context, _ llm.SpeechRequest, emit func([]byte) error) error {
-					if tc.emitted {
-						if err := emit([]byte{1, 0}); err != nil {
+					if len(tc.pcm) > 0 {
+						if err := emit(tc.pcm); err != nil {
 							return err
 						}
 					}
@@ -141,7 +174,7 @@ func TestSpeechErrors(t *testing.T) {
 			if res.StatusCode != tc.status {
 				t.Fatalf("status %d: %s", res.StatusCode, body)
 			}
-			if tc.emitted {
+			if len(tc.pcm) > 0 {
 				if !errors.Is(err, io.ErrUnexpectedEOF) {
 					t.Fatalf("partial audio looked complete: %v", err)
 				}

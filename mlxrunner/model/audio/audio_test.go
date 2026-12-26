@@ -158,6 +158,27 @@ func TestDecodeErrors(t *testing.T) {
 	}
 }
 
+func TestDecodeChecksWAVFrames(t *testing.T) {
+	wav := wavBytes(1, 1, 24000, 16, []byte{0, 0, 0, 64})
+	stream := bytes.Clone(wav)
+	binary.LittleEndian.PutUint32(stream[4:], math.MaxUint32)
+	binary.LittleEndian.PutUint32(stream[40:], math.MaxUint32)
+	requireSamples(t, stream, 24000, []float32{0, 0.5}, 0)
+	for name, data := range map[string][]byte{
+		"truncated chunk":      wav[:46],
+		"partial sample":       stream[:47],
+		"partial stereo frame": wavBytes(1, 2, 16000, 16, make([]byte, 6)),
+		"empty":                wavBytes(1, 1, 16000, 16, nil),
+		"nonfinite":            wavBytes(3, 1, 16000, 32, []byte{0, 0, 128, 127}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if samples, _, err := Decode(data); err == nil || samples != nil {
+				t.Fatalf("accepted invalid audio: %v, %v", samples, err)
+			}
+		})
+	}
+}
+
 func TestResample(t *testing.T) {
 	tone := func(n int, freq, rate float64) []float32 {
 		out := make([]float32, n)

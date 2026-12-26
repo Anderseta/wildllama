@@ -1,12 +1,62 @@
 package server
 
 import (
+	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestNullGenerationOptionsPreserveDefaults(t *testing.T) {
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "")
+	s := &Server{defaultNumCtx: 4096}
+	nulls := map[string]any{"num_ctx": nil, "num_batch": nil, "draft_num_predict": nil}
+	for _, tc := range []struct {
+		model, request map[string]any
+	}{{nil, nulls}, {nulls, nil}} {
+		m := &Model{Options: tc.model}
+		opts, err := s.modelOptions(m, tc.request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if opts.DraftNumPredict != 0 || !usesAutomaticNumCtx(m, tc.request) || !usesAutomaticNumBatch(m, tc.request) {
+			t.Errorf("null options changed policy: draft=%d autoCtx=%t autoBatch=%t", opts.DraftNumPredict, usesAutomaticNumCtx(m, tc.request), usesAutomaticNumBatch(m, tc.request))
+		}
+	}
+	m := &Model{Options: map[string]any{"num_ctx": 2048, "num_batch": 256, "draft_num_predict": 2}}
+	opts, err := s.modelOptions(m, nulls)
+	if err != nil || opts.NumCtx != 2048 || opts.NumBatch != 256 || opts.DraftNumPredict != 2 || usesAutomaticNumCtx(m, nulls) || usesAutomaticNumBatch(m, nulls) {
+		t.Fatalf("null request must preserve explicit model options: %+v, %v", opts, err)
+	}
+}
+
+func TestInvalidGenerationRequestOptionsAreClientErrors(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	s := newServerWithMockRunner(t, &mockRunner{})
+	createMinimalGGUFModel(t, s, "invalid-options", nil, "", nil)
+	for _, handler := range []struct {
+		name string
+		fn   func(*gin.Context)
+	}{{"chat", s.ChatHandler}, {"generate", s.GenerateHandler}} {
+		t.Run(handler.name, func(t *testing.T) {
+			w := createRequest(t, handler.fn, map[string]any{"model": "invalid-options", "options": map[string]any{"reasoning_budget": -2}})
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "reasoning_budget") {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+		})
+	}
+	_, err := s.modelOptions(&Model{Options: map[string]any{"reasoning_budget": -2}}, nil)
+	if err == nil {
+		t.Fatal("invalid model option accepted")
+	}
+	if code, _ := scheduleError("invalid-options", err); code != http.StatusInternalServerError {
+		t.Fatalf("stored model error status=%d", code)
+	}
+}
 
 func TestVRAMReserveAndSharedMemoryBounds(t *testing.T) {
 	const gib = 1 << 30
