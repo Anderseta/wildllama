@@ -182,13 +182,19 @@ func (j *imageJob) discoverSavedStep() {
 		return
 	}
 	n, err := imagegen.SavedVideoStep(path, j.latentSize(), j.Video.CheckpointUnits(j.Generation.Profile.Steps))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	j.unreadableStep = err != nil && (j.CheckpointStep > 0 || !errors.Is(err, os.ErrNotExist))
+	if j.unreadableStep {
 		j.PersistenceError = err.Error()
 	}
 	j.diskStep = n
-	if n > 0 && j.Status == "interrupted" && j.Video.LongResume() {
-		// The job was running at the time of the power loss. Its immutable
-		// request and committed unit are available, but never start it silently.
+	if n > 0 {
+		j.CheckpointStep, j.ResumeFromStart = n, false
+	}
+	// A previously paused request can be requeued before its first step.
+	// Keep its inputs even if power fails while it waits for the worker.
+	// Never silently replace a missing or damaged committed step with zero.
+	preserveRetry := j.ResumeFromStart || (j.RequeuedAt != nil && j.unreadableStep)
+	if j.Status == "interrupted" && (preserveRetry || n > 0 && j.Video.LongResume()) {
 		j.Status, j.Phase, j.Error = "paused", "paused", ""
 	}
 }
@@ -208,6 +214,7 @@ func (j *imageJob) dropVideoCheckpoint() error {
 	j.checkpoint = nil
 	j.voiceReference, j.VoiceDigest = nil, ""
 	j.diskStep = 0
+	j.CheckpointStep, j.ResumeFromStart, j.unreadableStep = 0, false, false
 	j.CheckpointError = ""
 	var failures error
 	if path := j.videoCheckpointPath(); path != "" {
@@ -309,6 +316,7 @@ func (v *imageService) longVideoSaver(job *imageJob) func(*imagegen.VideoCheckpo
 			return
 		}
 		last, job.diskStep, job.CheckpointError = cp.Step(), cp.Step(), ""
+		job.CheckpointStep, job.ResumeFromStart = job.diskStep, false
 	}
 }
 
@@ -333,6 +341,7 @@ func (v *imageService) saveVideoCheckpoints() error {
 				continue
 			}
 			job.diskStep = n
+			job.CheckpointStep, job.ResumeFromStart = n, false
 			job.CheckpointError = ""
 		}
 		job.checkpoint.Close()
@@ -422,6 +431,15 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 			f.Close()
 		}
 		next := *job
+		// A paused job with no first step can start at zero, but an unreadable
+		// checkpoint must be repaired first. Retry only its header here.
+		if job.unreadableStep {
+			n, err := imagegen.SavedVideoStep(job.videoCheckpointPath(), job.latentSize(), job.Video.CheckpointUnits(profile.Steps))
+			if err != nil {
+				return 409, gin.H{"error": "Não foi possível ler o passo salvo para retomar o vídeo: " + err.Error()}
+			}
+			next.diskStep, next.unreadableStep = n, false
+		}
 		sample, err := job.resumeVoice()
 		if err != nil {
 			return 409, gin.H{"error": err.Error()}
@@ -446,6 +464,8 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 		next.Memory = nil
 		next.Progress = imageProgress{}
 		next.isResume = true
+		next.CheckpointStep = max(next.diskStep, next.checkpoint.Step())
+		next.ResumeFromStart = next.CheckpointStep == 0
 		next.ctx, next.cancel = context.WithCancel(v.ctx)
 		next.ctx = imagegen.WithDiskReserve(next.ctx, next.Config.MinFreeDiskMiB)
 		v.jobs[i] = &next

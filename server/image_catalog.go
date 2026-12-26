@@ -215,6 +215,11 @@ func (v *imageService) commitImageAssetsLocked(db *sql.DB, changed map[string]im
 }
 
 func (v *imageService) persistImageJobStateLocked(job *imageJob) {
+	// Preserve evidence of a completed step across shutdown, including a
+	// paused RAM checkpoint that saveVideoCheckpoints will flush on exit.
+	if job.Video != nil {
+		job.CheckpointStep = max(job.CheckpointStep, job.resumableStep())
+	}
 	if imageTerminal(job.Status) && !job.canResumeVideo() && !job.VideoRecordPending {
 		if job.Video != nil && job.Video.History != nil {
 			v.releaseVideoSourceLocked(job.Video.History.ID)
@@ -263,17 +268,20 @@ func (v *imageService) recoverImageJobStates() {
 		if valid && job.RequeuedAt != nil {
 			valid = recovered.RequeuedAt != nil && recovered.RequeuedAt.Equal(*job.RequeuedAt)
 		}
+		// Only a full record for this request may replace the saved job.
+		// Small running batch checkpoints below contain telemetry and an asset ID.
+		sameRequest := valid && job.Kind == recovered.Kind && job.RequestID == recovered.RequestID &&
+			job.SessionID == recovered.SessionID && job.Fingerprint == recovered.Fingerprint
 		// A successful retry keeps the original end time. If cleanup of its
 		// fallback file was interrupted, prefer the repaired main history.
-		if valid && imageTerminal(recovered.Status) && recovered.FinishedAt != nil && (job.Status == "interrupted" || job.FinishedAt == nil || recovered.FinishedAt.After(*job.FinishedAt)) {
+		if sameRequest && imageTerminal(recovered.Status) && recovered.FinishedAt != nil && (job.Status == "interrupted" || job.FinishedAt == nil || recovered.FinishedAt.After(*job.FinishedAt)) {
 			*job = recovered
 		}
 		// The clip can be committed while its gallery record and jobs.json
 		// are both unavailable. Reconnect its independent recovery record,
 		// keeping the interrupted status and checking the file before reuse.
-		if valid && job.Kind == "video" && job.Status == "interrupted" && job.VideoFile == nil && recovered.Kind == "video" &&
-			recovered.Status == "running" && !recovered.HistoryCleared && recovered.VideoFile != nil &&
-			job.RequestID == recovered.RequestID && job.Fingerprint == recovered.Fingerprint {
+		if sameRequest && job.Kind == "video" && job.Status == "interrupted" && job.VideoFile == nil &&
+			recovered.Status == "running" && !recovered.HistoryCleared && recovered.VideoFile != nil {
 			job.VideoFile = recovered.VideoFile
 			job.VideoRecordPending = recovered.VideoRecordPending
 			if job.Generation == nil {

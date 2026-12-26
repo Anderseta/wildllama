@@ -216,23 +216,17 @@ func ApplyModelfileLayers(layers []manifest.Layer, opts ModelfileLayerOptions) (
 				continue
 			}
 
-			f, err := layer.Open()
-			if err != nil {
-				return nil, fmt.Errorf("failed to open inherited parameters: %w", err)
+			// Match model loading order. Each later layer replaces only its
+			// own keys. Keep untouched literals exact across profile edits.
+			var inherited map[string]json.RawMessage
+			if err := layer.DecodeJSON(&inherited); err != nil {
+				return nil, fmt.Errorf("failed to decode inherited parameters: %w", err)
 			}
-			var inherited map[string]any
-			decodeErr := json.NewDecoder(f).Decode(&inherited)
-			closeErr := f.Close()
-			if decodeErr != nil {
-				return nil, fmt.Errorf("failed to decode inherited parameters: %w", decodeErr)
-			}
-			if closeErr != nil {
-				return nil, fmt.Errorf("failed to close inherited parameters: %w", closeErr)
+			if inherited == nil {
+				return nil, errors.New("expected inherited parameters to be an object")
 			}
 			for k, v := range inherited {
-				if _, exists := parameters[k]; !exists {
-					parameters[k] = v
-				}
+				parameters[k] = v
 			}
 		}
 		maps.Copy(parameters, opts.Parameters)

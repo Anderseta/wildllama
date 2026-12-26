@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -39,13 +40,8 @@ func TestMediaQueueHistoryKeepsRecentResultsAlongsidePausedVideos(t *testing.T) 
 	require.Equal(t, latest.ID, jobs[len(jobs)-1].ID)
 }
 
-func TestMediaQueueHistoryDiscoversSavedStepsBeforePruning(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("WILDLLAMA_IMAGES_DIR", root)
-	p := defaultVideoProfile()
-	p.Width, p.Height, p.Frames = 64, 64, 5
-	job := &imageJob{ID: "resumable", Kind: "video", Status: "running", Video: &p.VideoOptions,
-		Generation: &imageGenerationSummary{Profile: p.runtimeProfile("i2v")}, VideoWorkDir: root}
+func writeQueueHistoryStep(t *testing.T, job *imageJob) {
+	t.Helper()
 	path := job.videoCheckpointPath()
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
 	buf := make([]byte, 32+job.latentSize())
@@ -54,6 +50,16 @@ func TestMediaQueueHistoryDiscoversSavedStepsBeforePruning(t *testing.T) {
 	binary.LittleEndian.PutUint32(buf[24:], uint32(job.latentSize()))
 	binary.LittleEndian.PutUint32(buf[28:], crc32.ChecksumIEEE(buf))
 	require.NoError(t, os.WriteFile(path, buf, 0600))
+}
+
+func TestMediaQueueHistoryDiscoversSavedStepsBeforePruning(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("WILDLLAMA_IMAGES_DIR", root)
+	p := defaultVideoProfile()
+	p.Width, p.Height, p.Frames = 64, 64, 5
+	job := &imageJob{ID: "resumable", Kind: "video", Status: "running", Video: &p.VideoOptions,
+		Generation: &imageGenerationSummary{Profile: p.runtimeProfile("i2v")}, VideoWorkDir: root}
+	writeQueueHistoryStep(t, job)
 	jobs := []*imageJob{job}
 	for range 200 {
 		jobs = append(jobs, &imageJob{ID: newImageID(), Kind: "generate", Status: "completed"})
@@ -143,4 +149,158 @@ func TestMediaQueueHistoryRepairedMainRecordWinsOverStaleFallback(t *testing.T) 
 	require.NoError(t, writeImageJSON(filepath.Join(svc.root, "job-state", job.ID+".json"), stale))
 	svc.recoverImageJobStates()
 	require.Empty(t, job.PersistenceError)
+}
+
+func TestMediaQueueHistoryInterruptedResumeKeepsPausedInputs(t *testing.T) {
+	for _, phase := range []string{"queued", "running"} {
+		t.Run(phase, func(t *testing.T) {
+			_, svc, _, _, _ := newImageTestService(t)
+			svc.workerStarted = true
+			job := pausedVideoFixture(svc.root, "paused", "source")
+			seed := int64(19)
+			job.Generation.Profile.Seed = &seed
+			svc.jobs = []*imageJob{job}
+			path := preparedVideoFixture(t, svc.root, "source")
+			require.NoError(t, writeImageJSON(path+".json", imagegen.VideoSource{
+				ID: "source", Frames: job.Video.History.Frames,
+				Width: job.Generation.Profile.Width, Height: job.Generation.Profile.Height,
+			}))
+			require.NoError(t, svc.detachVideoSource("source"))
+			code, response := svc.resumeVideo(job.ID)
+			require.Equal(t, 202, code, response)
+			if phase == "running" {
+				current := <-svc.queue
+				now := time.Now().UTC()
+				current.StartedAt, current.Status = &now, "running"
+				require.NoError(t, svc.persistJobsLocked())
+			}
+			// No first window exists yet. Simulate power loss without shutdown.
+			t.Setenv("WILDLLAMA_IMAGES_DIR", svc.root)
+			restarted := &Server{}
+			t.Cleanup(restarted.stopImageJobs)
+			recovered := restarted.imageService()
+			require.Empty(t, recovered.queue)
+			require.FileExists(t, path)
+			require.FileExists(t, path+".detached")
+			require.Len(t, recovered.jobs, 1)
+			require.Equal(t, "paused", recovered.jobs[0].Status)
+			require.Zero(t, recovered.jobs[0].resumableStep())
+			recovered.workerStarted = true
+			code, response = recovered.resumeVideo(job.ID)
+			require.Equal(t, 202, code, response)
+			require.Equal(t, &seed, recovered.jobs[0].Generation.Profile.Seed)
+		})
+	}
+}
+
+func TestMediaQueueHistoryVideoCancellationStopsLiveControls(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	job := pausedVideoFixture(svc.root, "active", "clip")
+	job.ctx, job.cancel = context.WithCancel(svc.ctx)
+	job.Status, job.Phase = "running", "sampling"
+	job.projection = &imagegen.VideoProjection{}
+	job.Progress = imageProgress{VideoPercent: 37, VideoETASeconds: 50}
+	svc.jobs = []*imageJob{job}
+	require.True(t, cloneImageJobLocked(job).CanPause)
+	require.True(t, cloneImageJobLocked(job).CanProject)
+	response := imageTestHTTP(router, "POST", "/api/videos/jobs/active/cancel", nil, "")
+	require.Equal(t, 200, response.Code)
+	require.ErrorIs(t, job.ctx.Err(), context.Canceled)
+	var ack struct{ Job imageJob }
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &ack))
+	svc.updateImageProgress(job, imagegen.Progress{Phase: "sampling", VideoPercent: 38, VideoETASeconds: 49})
+	poll := imageTestHTTP(router, "GET", "/api/videos/jobs?queue=true", nil, "")
+	var summary struct{ Jobs []imageJob }
+	require.NoError(t, json.Unmarshal(poll.Body.Bytes(), &summary))
+	require.Len(t, summary.Jobs, 1)
+	for _, snapshot := range []imageJob{ack.Job, summary.Jobs[0]} {
+		require.Equal(t, "running", snapshot.Status)
+		require.Equal(t, "cancelling", snapshot.Phase)
+		require.False(t, snapshot.CanPause)
+		require.False(t, snapshot.CanProject)
+		require.Zero(t, snapshot.Progress.VideoETASeconds)
+		require.Equal(t, 37, snapshot.Progress.VideoPercent)
+	}
+}
+
+func TestMediaQueueHistoryDuplicateCancellationPreservesOtherRequests(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	svc.workerStarted = true
+	expires := time.Now().Add(time.Minute)
+	for n := range 128 {
+		svc.cancelledRequests[strconv.Itoa(n)] = expires.Add(time.Duration(n) * time.Second)
+	}
+	reply := imageTestHTTP(router, "POST", "/api/images/jobs/by-request/127/cancel", nil, "")
+	require.Equal(t, 200, reply.Code)
+	job := imageLifecycleJob(svc, "")
+	job.RequestID = "0"
+	_, err := svc.enqueue(job)
+	require.ErrorContains(t, err, "cancelled before submission")
+	require.Empty(t, svc.queue)
+}
+
+func TestMediaQueueHistoryIgnoresForeignTerminalRecord(t *testing.T) {
+	now := time.Now().UTC()
+	job := &imageJob{ID: "attempt", Kind: "generate", RequestID: "a", Fingerprint: "original", Status: "interrupted"}
+	svc := &imageService{root: t.TempDir(), jobs: []*imageJob{job}}
+	other := *job
+	other.Status, other.FinishedAt, other.Fingerprint = "completed", &now, "different"
+	require.NoError(t, writeImageJSON(filepath.Join(svc.root, "job-state", job.ID+".json"), other))
+	svc.recoverImageJobStates()
+	require.Equal(t, "interrupted", job.Status)
+	require.Equal(t, "original", job.Fingerprint)
+}
+
+func TestMediaQueueHistoryDamagedPauseDoesNotStartOver(t *testing.T) {
+	_, svc, _, _, _ := newImageTestService(t)
+	svc.workerStarted = true
+	job := pausedVideoFixture(svc.root, "paused", "unused")
+	job.Video.History = nil
+	job.Generation.Profile.Width, job.Generation.Profile.Height = 64, 64
+	svc.jobs = []*imageJob{job}
+	path := job.videoCheckpointPath()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+	require.NoError(t, os.WriteFile(path, []byte("corrupt checkpoint"), 0600))
+	job.discoverSavedStep()
+	require.NotEmpty(t, job.PersistenceError)
+	code, _ := svc.resumeVideo(job.ID)
+	require.Equal(t, 409, code)
+	require.Same(t, job, svc.jobs[0])
+	require.Empty(t, svc.queue)
+	require.FileExists(t, path)
+	writeQueueHistoryStep(t, job)
+	code, response := svc.resumeVideo(job.ID)
+	require.Equal(t, 202, code, response)
+	require.Equal(t, 1, svc.jobs[0].diskStep)
+	require.False(t, svc.jobs[0].ResumeFromStart)
+	require.Nil(t, svc.jobs[0].checkpoint)
+}
+
+func TestMediaQueueHistoryMissingStepDoesNotStartOver(t *testing.T) {
+	_, svc, _, _, _ := newImageTestService(t)
+	svc.workerStarted = true
+	job := pausedVideoFixture(svc.root, "paused", "unused")
+	job.Video.History = nil
+	job.Generation.Profile.Width, job.Generation.Profile.Height = 64, 64
+	svc.jobs = []*imageJob{job}
+	writeQueueHistoryStep(t, job)
+	job.discoverSavedStep()
+	require.Equal(t, 1, job.diskStep)
+	svc.persistImageJobStateLocked(job)
+	require.NoError(t, os.Remove(job.videoCheckpointPath()))
+	data, err := os.ReadFile(filepath.Join(svc.root, "jobs.json"))
+	require.NoError(t, err)
+	var jobs []*imageJob
+	require.NoError(t, json.Unmarshal(data, &jobs))
+	svc.jobs, job = jobs, jobs[0]
+	job.discoverSavedStep()
+	require.NotEmpty(t, job.PersistenceError)
+	require.Zero(t, cloneImageJobLocked(job).CheckpointStep)
+	code, _ := svc.resumeVideo(job.ID)
+	require.Equal(t, 409, code)
+	require.Empty(t, svc.queue)
+	writeQueueHistoryStep(t, job)
+	code, response := svc.resumeVideo(job.ID)
+	require.Equal(t, 202, code, response)
+	require.Equal(t, 1, svc.jobs[0].diskStep)
 }

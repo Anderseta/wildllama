@@ -83,6 +83,36 @@ func TestApplyModelfileLayersKVReset(t *testing.T) {
 	}
 }
 
+func TestApplyModelfileLayersPreservesExactInheritedNumbers(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	layers, err := appendTextLayer(nil, manifest.MediaTypeImageParams, `{"seed":9007199254740993,"nested":[0.1234567890123456789]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers, err = ApplyModelfileLayers(layers, ModelfileLayerOptions{Parameters: map[string]any{"num_ctx": 32768}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var params map[string]json.RawMessage
+	readManifestLayerJSON(t, layers[0], &params)
+	if string(params["seed"]) != "9007199254740993" || string(params["nested"]) != "[0.1234567890123456789]" {
+		t.Fatalf("parameters changed: %s", readManifestLayerString(t, layers[0]))
+	}
+}
+
+func TestApplyModelfileLayersRejectsBrokenParameterObjects(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	for _, raw := range []string{`{"num_ctx":32768} {}`, `{"num_ctx":32768} garbage`, "null"} {
+		layers, err := appendTextLayer(nil, manifest.MediaTypeImageParams, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ApplyModelfileLayers(layers, ModelfileLayerOptions{Parameters: map[string]any{"num_ctx": 8192}}); err == nil {
+			t.Errorf("accepted invalid inherited parameters %q", raw)
+		}
+	}
+}
+
 func TestApplyModelfileLayersOverlaysInheritedValues(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
@@ -171,7 +201,7 @@ func TestApplyModelfileLayersOverlaysInheritedValues(t *testing.T) {
 	}
 	wantParameters := map[string]any{
 		"temperature":    0.2,
-		"top_p":          0.9,
+		"top_p":          0.4, // same final layer as the running model
 		"repeat_penalty": 1.1,
 		"num_ctx":        float64(4096),
 	}

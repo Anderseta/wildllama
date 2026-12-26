@@ -153,7 +153,9 @@ type imageJob struct {
 	checkpoint          *imagegen.VideoCheckpoint
 	voiceReference      []byte // Never part of job snapshots or JSON history.
 	diskStep            int
+	unreadableStep      bool
 	isResume            bool
+	ResumeFromStart     bool                    `json:"resume_from_start,omitempty"`
 	RequeuedAt          *time.Time              `json:"requeued_at,omitempty"`
 	Video               *imagegen.VideoOptions  `json:"video,omitempty"`
 	VideoFile           *videoRecord            `json:"video_file,omitempty"`

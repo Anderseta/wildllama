@@ -190,6 +190,56 @@ func TestCompactionTrimKeepsToolPairsAcrossInterleavedResults(t *testing.T) {
 	}
 }
 
+func TestCompactionParallelResultsAcrossAssistantTurns(t *testing.T) {
+	for _, turn := range []string{
+		`{"role":"assistant","content":"acknowledged"}`,
+		`{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]}`,
+		`{"type":"function_call","call_id":"next","name":"next","arguments":"{}"}`,
+	} {
+		plan, err := PrepareStandaloneCompaction([]byte(`{"model":"test","input":[
+			{"type":"function_call","call_id":"a","name":"run","arguments":"{}"},
+			{"type":"function_call","call_id":"b","name":"run","arguments":"{}"},
+			{"type":"function_call","call_id":"c","name":"run","arguments":"{}"},
+			{"type":"function_call_output","call_id":"b","output":"b"},
+			` + turn + `,
+			{"type":"function_call_output","call_id":"a","output":"a"},
+			{"role":"user","content":"continue"}
+		]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range []string{"item_000001", "item_000003", "item_000006"} {
+			if _, ok := plan.forcedRefs[ref]; !ok {
+				t.Errorf("missing active state %s after %s", ref, turn)
+			}
+		}
+		for _, ref := range []string{"item_000002", "item_000004"} {
+			if _, ok := plan.forcedRefs[ref]; ok {
+				t.Errorf("kept completed state %s after %s", ref, turn)
+			}
+		}
+	}
+}
+
+func BenchmarkCompactionParallelToolState(b *testing.B) {
+	for _, n := range []int{128, 1024} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			items := make([]CompactionTranscriptItem, n*2)
+			for i := range n {
+				id := fmt.Sprint(i)
+				items[i] = CompactionTranscriptItem{Ref: "call_" + id, Type: "function_call", Message: api.Message{ToolCalls: []api.ToolCall{{ID: id}}}}
+				items[n+i] = CompactionTranscriptItem{Ref: "result_" + id, Type: "function_call_output", Message: api.Message{ToolCallID: id}}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, forced, err := analyzeCompactionToolState(items); err != nil || len(forced) != len(items) {
+					b.Fatal(len(forced), err)
+				}
+			}
+		})
+	}
+}
+
 func TestCompactionPreservesStandaloneOutputs(t *testing.T) {
 	body := []byte(`{"model":"test","input":[
 		{"type":"message","role":"user","content":"Continue the task."},
@@ -250,7 +300,7 @@ func TestCompactionPreservesStandaloneOutputs(t *testing.T) {
 		if len(decoded.Input.Items) != 4 {
 			t.Fatalf("cycle %d: want summary pair and two standalone outputs, got %d items", cycle, len(decoded.Input.Items))
 		}
-		for i, want := range []api.Message{handoff, search} {
+		for i, want := range []retainedMessage{handoff, search} {
 			output, ok := decoded.Input.Items[i+2].(ResponsesFunctionCallOutput)
 			name := payload.StandaloneNames[i]
 			if !ok || output.CallID != "" || output.Name != name.Name || output.Namespace != name.Namespace || output.Output != want.Content {
@@ -327,7 +377,7 @@ func compactionResponseBody(t *testing.T, selection map[string]any) []byte {
 	return body
 }
 
-func decodeResultPayload(t *testing.T, result ResponsesCompactionResult) OllamaCompactionPayload {
+func decodeResultPayload(t *testing.T, result ResponsesCompactionResult) wireCompactionPayload {
 	t.Helper()
 	item, err := json.Marshal(result.Item)
 	if err != nil {
@@ -753,6 +803,85 @@ func TestCompactionPreservesNamespacedFunctionCallIdentity(t *testing.T) {
 	if got := payload.Retained[0].ToolCalls[0].Function.Name; got != "mcp__codex_apps__github_get_repo" {
 		t.Fatalf("retained tool name = %q", got)
 	}
+	// Older strict readers must still see the complete native function call.
+	var legacy OllamaCompactionPayload
+	decoder := json.NewDecoder(strings.NewReader(result.Item.EncryptedContent))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&legacy); err != nil {
+		t.Fatal(err)
+	}
+	if len(legacy.Retained) != 2 || len(legacy.Retained[0].ToolCalls) != 1 || legacy.Retained[0].ToolCalls[0].Function.Name != "mcp__codex_apps__github_get_repo" {
+		t.Fatalf("legacy reader lost retained calls: %+v", legacy.Retained)
+	}
+	items, err := payloadToResponsesItems(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var call ResponsesFunctionCall
+	if err := json.Unmarshal(items[2], &call); err != nil {
+		t.Fatal(err)
+	}
+	if call.Namespace != "mcp__codex_apps__github" || call.Name != "_get_repo" {
+		t.Fatalf("replay lost the original function identity: %+v", call)
+	}
+}
+
+func TestCompactionRejectsMismatchedFunctionName(t *testing.T) {
+	for _, message := range []string{
+		`{"role":"user","function_name":{"name":"read"}}`,
+		`{"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read"}}],"function_name":{"name":"other"}}`,
+		`{"role":"assistant","tool_calls":[{"id":"a","function":{"name":"repo.read"}},{"id":"b","function":{"name":"other"}}],"function_name":{"namespace":"repo","name":"read"}}`,
+	} {
+		var retained retainedMessage
+		if err := json.Unmarshal([]byte(message), &retained); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := messageToResponsesItems(retained, compactionFunctionName{}); err == nil {
+			t.Errorf("accepted mismatched metadata: %s", message)
+		}
+	}
+}
+
+func TestCompactionDistinguishesToolSearchFunctions(t *testing.T) {
+	body := []byte(`{"model":"test","input":[
+		{"type":"function_call","call_id":"ordinary","name":"tool_search","arguments":"{\"id\":9007199254740993}"},
+		{"type":"tool_search_call","call_id":"builtin","arguments":{"query":"find"}},
+		{"type":"function_call","call_id":"pending","name":"tool_search","arguments":"{}"},
+		{"type":"tool_search_output","call_id":"builtin","tools":[]},
+		{"type":"function_call_output","call_id":"ordinary","output":"done"}
+	]}`)
+	for cycle := range 2 {
+		plan, err := PrepareStandaloneCompaction(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+			"summary": "Continue.", "retain_item_ids": []string{},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		items, err := payloadToResponsesItems(decodeResultPayload(t, result))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"function_call", "function_call_output", "function_call", "tool_search_call", "function_call", "tool_search_output", "function_call_output"}
+		if len(items) != len(want) {
+			t.Fatalf("cycle %d: got %d items, want %d", cycle, len(items), len(want))
+		}
+		for i, kind := range want {
+			if got := rawInputItemType(items[i]); got != kind {
+				t.Errorf("cycle %d: item %d = %s, want %s", cycle, i, items[i], kind)
+			}
+		}
+		if !bytes.Contains(items[2], []byte("9007199254740993")) {
+			t.Fatalf("cycle %d: lost argument precision: %s", cycle, items[2])
+		}
+		body, err = json.Marshal(map[string]any{"model": "test", "input": items})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestCompactionPreservesToolSearchStateAndAcceptsWebSearchHistory(t *testing.T) {
@@ -1035,13 +1164,39 @@ func TestRepeatedCompactionReplacesRatherThanNestsPayload(t *testing.T) {
 	if strings.Contains(result.Item.EncryptedContent, "old summary") || strings.Contains(result.Item.EncryptedContent, "retained prefix") {
 		t.Fatalf("old compaction was nested: %s", result.Item.EncryptedContent)
 	}
+	// If the model explicitly selects either half of the previous summary,
+	// replay must retain the complete synthetic tool pair.
+	for _, ref := range []string{"item_000002", "item_000003"} {
+		result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+			"summary": "updated summary", "retain_item_ids": []string{ref},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		retained := decodeResultPayload(t, result).Retained
+		if len(retained) != 2 || len(retained[0].ToolCalls) != 1 || retained[0].ToolCalls[0].ID != retained[1].ToolCallID || retained[1].Content != "old summary" {
+			t.Errorf("selecting %s split the summary pair: %+v", ref, retained)
+		}
+	}
 }
 
 func TestCompactionStreamContainsExactlyOneCompletedItem(t *testing.T) {
 	result := ResponsesCompactionResult{Item: ResponsesCompactionItem{Type: "compaction", EncryptedContent: `{"type":"ollama_compaction","version":1}`}}
 	events := NewResponsesCompactionStreamEvents("resp_1", "test", result)
 	var done, completed int
+	var created int64
 	for _, event := range events {
+		if response, ok := event.Data.(map[string]any)["response"].(map[string]any); ok {
+			if event.Event == "response.created" {
+				created = response["created_at"].(int64)
+			}
+			if created <= 0 || response["created_at"] != created {
+				t.Errorf("%s created_at = %v, want one nonzero timestamp", event.Event, response["created_at"])
+			}
+			if event.Event == "response.completed" && response["completed_at"].(int64) < created {
+				t.Error("compaction completed before it was created")
+			}
+		}
 		switch event.Event {
 		case "response.output_item.done":
 			done++

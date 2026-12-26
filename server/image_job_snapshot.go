@@ -43,13 +43,17 @@ func cloneImageJobViewLocked(job *imageJob, view imageJobView) *imageJob {
 	}
 	copy.voiceReference = nil
 	copy.projection = nil
-	copy.CanProject = job.projection != nil && job.Status == "running" && !job.pauseRequested && job.VideoFile == nil
+	copy.ResumeFromStart = false
+	controllable := !job.pauseRequested && job.VideoFile == nil && (job.ctx == nil || job.ctx.Err() == nil)
+	copy.CanProject = controllable && job.projection != nil && job.Status == "running"
 	copy.VoiceDigest = ""
-	copy.CanPause = (job.Status == "running" || job.Status == "queued") && job.videoCheckpointPath() != "" && !job.pauseRequested && job.VideoFile == nil
+	copy.CanPause = controllable && (job.Status == "running" || job.Status == "queued") && job.videoCheckpointPath() != ""
 	if job.pauseRequested && !imageTerminal(job.Status) {
 		copy.Phase = "pausing"
 	}
 	copy.ResumeStep = job.resumableStep()
+	// Report only verified disk state, never a step expected by history.
+	copy.CheckpointStep = 0
 	if job.Video.LongResume() {
 		copy.CheckpointStep = job.diskStep
 	}

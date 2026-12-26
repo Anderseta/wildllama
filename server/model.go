@@ -65,16 +65,8 @@ func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressRe
 	if m.Config.Digest == "" {
 		return nil, config, fmt.Errorf("model %s is missing its config", name.DisplayShortest())
 	}
-	configFile, err := m.Config.Open()
-	if err != nil {
-		return nil, config, fmt.Errorf("open config for %s: %w", name.DisplayShortest(), err)
-	}
-	if err := json.NewDecoder(configFile).Decode(&config); err != nil {
-		configFile.Close()
+	if err := m.Config.DecodeJSON(&config); err != nil {
 		return nil, config, fmt.Errorf("decode config for %s: %w", name.DisplayShortest(), err)
-	}
-	if err := configFile.Close(); err != nil {
-		return nil, config, fmt.Errorf("close config for %s: %w", name.DisplayShortest(), err)
 	}
 
 	var layers []*modelLayer

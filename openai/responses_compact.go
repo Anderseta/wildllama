@@ -44,15 +44,41 @@ type ResponsesCompactionItem struct {
 func (ResponsesCompactionItem) responsesInputItem() {}
 
 // OllamaCompactionPayload is Ollama's stateless continuation format.
-type OllamaCompactionPayload struct {
-	Type     string        `json:"type"`
-	Version  int           `json:"version"`
-	Summary  string        `json:"summary"`
-	Retained []api.Message `json:"retained"`
+type OllamaCompactionPayload compactionPayload[api.Message]
+
+type compactionPayload[T any] struct {
+	Type     string `json:"type"`
+	Version  int    `json:"version"`
+	Summary  string `json:"summary"`
+	Retained []T    `json:"retained"`
 	// StandaloneNames preserves Responses identities by retained-message index.
 	// Qualified native names alone cannot distinguish every namespace/member pair.
 	StandaloneNames map[int]compactionFunctionName `json:"standalone_names,omitempty"`
 }
+
+// Keep extra identity on the retained message. Version 1 readers reject
+// unknown payload fields but ignore unknown fields within api.Message.
+type retainedMessage struct {
+	api.Message
+	FunctionName *compactionFunctionName `json:"function_name,omitempty"`
+}
+
+func (m *retainedMessage) UnmarshalJSON(data []byte) error {
+	// Avoid promoting Message.UnmarshalJSON, which discards function_name.
+	type fields api.Message
+	var wire struct {
+		fields
+		FunctionName *compactionFunctionName `json:"function_name"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	wire.Role = strings.ToLower(wire.Role)
+	*m = retainedMessage{Message: api.Message(wire.fields), FunctionName: wire.FunctionName}
+	return nil
+}
+
+type wireCompactionPayload = compactionPayload[retainedMessage]
 
 type compactionFunctionName struct {
 	Name      string `json:"name"`
@@ -66,6 +92,7 @@ type CompactionTranscriptItem struct {
 	Type           string                  `json:"type"`
 	Message        api.Message             `json:"message"`
 	StandaloneName *compactionFunctionName `json:"standalone_name,omitempty"`
+	functionName   *compactionFunctionName
 }
 
 type compactionToolMetadata struct {
@@ -82,8 +109,9 @@ type compactionTranscriptItemWire struct {
 }
 
 type compactionToolGroup struct {
-	CallRef   string
-	ResultRef string
+	CallRef      string
+	ResultRef    string
+	PriorSummary bool
 }
 
 // ResponsesCompactionPlan contains the validated, ordered state required to
@@ -313,7 +341,7 @@ func expandOllamaCompactionItems(items []json.RawMessage) ([]json.RawMessage, bo
 	}
 
 	retained := make([]json.RawMessage, 0, len(items))
-	var payload OllamaCompactionPayload
+	var payload wireCompactionPayload
 	boundary = -1
 	for _, item := range items {
 		if rawInputItemType(item) == "compaction" {
@@ -374,34 +402,34 @@ func marshalCompactionInput(value any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-func decodeOllamaCompactionItem(item json.RawMessage) (OllamaCompactionPayload, error) {
+func decodeOllamaCompactionItem(item json.RawMessage) (wireCompactionPayload, error) {
 	var wire ResponsesCompactionItem
 	if err := json.Unmarshal(item, &wire); err != nil {
-		return OllamaCompactionPayload{}, fmt.Errorf("invalid compaction item: %w", err)
+		return wireCompactionPayload{}, fmt.Errorf("invalid compaction item: %w", err)
 	}
 	if wire.Type != "compaction" || wire.EncryptedContent == "" {
-		return OllamaCompactionPayload{}, errors.New("invalid compaction item")
+		return wireCompactionPayload{}, errors.New("invalid compaction item")
 	}
 
-	var payload OllamaCompactionPayload
+	var payload wireCompactionPayload
 	decoder := json.NewDecoder(strings.NewReader(wire.EncryptedContent))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&payload); err != nil {
-		return OllamaCompactionPayload{}, errors.New("unsupported compaction item: encrypted_content is not an Ollama payload")
+		return wireCompactionPayload{}, errors.New("unsupported compaction item: encrypted_content is not an Ollama payload")
 	}
 	if payload.Type != OllamaCompactionPayloadType || payload.Version != OllamaCompactionPayloadVersion {
-		return OllamaCompactionPayload{}, fmt.Errorf("unsupported Ollama compaction payload type or version")
+		return wireCompactionPayload{}, fmt.Errorf("unsupported Ollama compaction payload type or version")
 	}
 	if strings.TrimSpace(payload.Summary) == "" {
-		return OllamaCompactionPayload{}, errors.New("Ollama compaction payload has an empty summary")
+		return wireCompactionPayload{}, errors.New("Ollama compaction payload has an empty summary")
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return OllamaCompactionPayload{}, errors.New("unsupported compaction item: encrypted_content contains more than one JSON value")
+		return wireCompactionPayload{}, errors.New("unsupported compaction item: encrypted_content contains more than one JSON value")
 	}
 	return payload, nil
 }
 
-func payloadToResponsesItems(payload OllamaCompactionPayload) ([]json.RawMessage, error) {
+func payloadToResponsesItems(payload wireCompactionPayload) ([]json.RawMessage, error) {
 	for index, name := range payload.StandaloneNames {
 		if index < 0 || index >= len(payload.Retained) {
 			return nil, fmt.Errorf("standalone name refers to invalid retained-message index %d", index)
@@ -443,7 +471,12 @@ func payloadToResponsesItems(payload OllamaCompactionPayload) ([]json.RawMessage
 	return items, nil
 }
 
-func messageToResponsesItems(message api.Message, standaloneName compactionFunctionName) ([]json.RawMessage, error) {
+func messageToResponsesItems(message retainedMessage, standaloneName compactionFunctionName) ([]json.RawMessage, error) {
+	functionName := message.FunctionName
+	if functionName != nil && (message.Role != "assistant" || len(message.ToolCalls) != 1 || strings.TrimSpace(functionName.Name) == "" ||
+		qualifyNamespaceToolName(functionName.Namespace, functionName.Name) != message.ToolCalls[0].Function.Name) {
+		return nil, errors.New("function name does not match retained call")
+	}
 	var values []any
 	if message.Thinking != "" {
 		values = append(values, map[string]any{
@@ -501,7 +534,7 @@ func messageToResponsesItems(message api.Message, standaloneName compactionFunct
 		if call.ID == "" || call.Function.Name == "" {
 			return nil, errors.New("retained function call is missing call_id or name")
 		}
-		if call.Function.Name == "tool_search" {
+		if call.Function.Name == "tool_search" && functionName == nil {
 			values = append(values, map[string]any{
 				"type": "tool_search_call", "call_id": call.ID,
 				"execution": "client", "status": "completed", "arguments": call.Function.Arguments,
@@ -511,9 +544,16 @@ func messageToResponsesItems(message api.Message, standaloneName compactionFunct
 			if err != nil {
 				return nil, err
 			}
-			values = append(values, map[string]any{
+			value := map[string]any{
 				"type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": string(arguments),
-			})
+			}
+			if functionName != nil {
+				value["name"] = functionName.Name
+				if functionName.Namespace != "" {
+					value["namespace"] = functionName.Namespace
+				}
+			}
+			values = append(values, value)
 		}
 	}
 
@@ -583,6 +623,9 @@ func newResponsesCompactionPlan(req rawResponsesRequest, rawItems []json.RawMess
 		}
 		if output, ok := item.(ResponsesFunctionCallOutput); ok && output.CallID == "" {
 			entry.StandaloneName = &compactionFunctionName{Name: output.Name, Namespace: output.Namespace}
+		}
+		if call, ok := item.(ResponsesFunctionCall); ok && (call.Namespace != "" || call.Name == "tool_search") {
+			entry.functionName = &compactionFunctionName{Name: call.Name, Namespace: call.Namespace}
 		}
 		items = append(items, entry)
 	}
@@ -699,30 +742,31 @@ func validateCompactionContent(contents []ResponsesContent) error {
 
 func analyzeCompactionToolState(items []CompactionTranscriptItem) ([]compactionToolGroup, map[string]struct{}, error) {
 	type pendingGroup struct {
-		callIndex   int
 		resultIndex int
 		group       compactionToolGroup
 	}
 	byCallID := make(map[string]*pendingGroup)
-	ignoredCallIDs := make(map[string]struct{})
 	forced := make(map[string]struct{})
 	var ordered []*pendingGroup
 
+	// A result is active until a later assistant turn. Track the last turn
+	// once instead of rescanning the tail for every parallel tool result.
+	lastAssistant := -1
 	for i, item := range items {
+		if item.Type == "reasoning" || item.Type == "function_call" || (item.Type == "message" && item.Message.Role == "assistant") {
+			lastAssistant = i
+		}
 		switch item.Type {
 		case "function_call":
 			call := item.Message.ToolCalls[0]
 			if call.ID == "" {
 				return nil, nil, fmt.Errorf("%s: function call is missing call_id", item.Ref)
 			}
-			if call.Function.Name == compactionSummaryToolName && strings.HasPrefix(call.ID, "call_ollama_compaction_") {
-				ignoredCallIDs[call.ID] = struct{}{}
-				continue
-			}
 			if _, exists := byCallID[call.ID]; exists {
 				return nil, nil, fmt.Errorf("%s: duplicate function call_id %q", item.Ref, call.ID)
 			}
-			group := &pendingGroup{callIndex: i, resultIndex: -1, group: compactionToolGroup{CallRef: item.Ref}}
+			priorSummary := call.Function.Name == compactionSummaryToolName && strings.HasPrefix(call.ID, "call_ollama_compaction_")
+			group := &pendingGroup{resultIndex: -1, group: compactionToolGroup{CallRef: item.Ref, PriorSummary: priorSummary}}
 			byCallID[call.ID] = group
 			ordered = append(ordered, group)
 		case "function_call_output":
@@ -731,9 +775,6 @@ func analyzeCompactionToolState(items []CompactionTranscriptItem) ([]compactionT
 				// Standalone outputs can carry the task instructions. Retain them
 				// without inventing a call or relying on the summary to repeat them.
 				forced[item.Ref] = struct{}{}
-				continue
-			}
-			if _, ignored := ignoredCallIDs[callID]; ignored {
 				continue
 			}
 			group := byCallID[callID]
@@ -751,17 +792,9 @@ func analyzeCompactionToolState(items []CompactionTranscriptItem) ([]compactionT
 	groups := make([]compactionToolGroup, 0, len(ordered))
 	for _, candidate := range ordered {
 		groups = append(groups, candidate.group)
-		active := candidate.resultIndex < 0
-		if !active {
-			active = true
-			for _, item := range items[candidate.resultIndex+1:] {
-				if item.Type == "reasoning" || item.Type == "function_call" || (item.Type == "message" && item.Message.Role == "assistant") {
-					active = false
-					break
-				}
-			}
-		}
-		if active {
+		// A prior summary is superseded unless explicitly selected. Keep
+		// its group so selecting either half still retains a replayable pair.
+		if !candidate.group.PriorSummary && (candidate.resultIndex < 0 || candidate.resultIndex > lastAssistant) {
 			forced[candidate.group.CallRef] = struct{}{}
 			if candidate.group.ResultRef != "" {
 				forced[candidate.group.ResultRef] = struct{}{}
@@ -831,7 +864,7 @@ func (p *ResponsesCompactionPlan) TrimForContextLimit() int {
 	protected[p.items[len(p.items)-1].Ref] = true
 	peers := make(map[string]string, len(p.groups)*2)
 	for _, group := range p.groups {
-		if group.ResultRef != "" {
+		if group.ResultRef != "" && !group.PriorSummary {
 			peers[group.CallRef] = group.ResultRef
 			peers[group.ResultRef] = group.CallRef
 		}
@@ -848,7 +881,7 @@ func (p *ResponsesCompactionPlan) TrimForContextLimit() int {
 		}
 		peer := peers[item.Ref]
 		if item.Type == "function_call" || item.Type == "function_call_output" {
-			// Prior summary pairs are intentionally absent from p.groups.
+			// Prior summaries have no removable peer.
 			if peer == "" || protected[peer] {
 				continue
 			}
@@ -1016,7 +1049,7 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 		}
 	}
 
-	retained := make([]api.Message, 0, len(selected))
+	retained := make([]retainedMessage, 0, len(selected))
 	var standaloneNames map[int]compactionFunctionName
 	for _, item := range p.items {
 		if _, ok := selected[item.Ref]; ok {
@@ -1026,10 +1059,10 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 				}
 				standaloneNames[len(retained)] = *item.StandaloneName
 			}
-			retained = append(retained, item.Message)
+			retained = append(retained, retainedMessage{Message: item.Message, FunctionName: item.functionName})
 		}
 	}
-	payload := OllamaCompactionPayload{
+	payload := wireCompactionPayload{
 		Type: OllamaCompactionPayloadType, Version: OllamaCompactionPayloadVersion, Summary: selection.Summary, Retained: retained,
 		StandaloneNames: standaloneNames,
 	}
@@ -1065,7 +1098,7 @@ func NewResponsesCompactedResponse(id string, result ResponsesCompactionResult) 
 // output_item.done and requires exactly one compaction item before completed.
 func NewResponsesCompactionStreamEvents(id, model string, result ResponsesCompactionResult) []ResponsesStreamEvent {
 	converter := NewResponsesStreamConverter(id, "", model, ResponsesRequest{Model: model})
-	created := converter.buildResponseObject("in_progress", []any{}, nil)
+	events := converter.Process(api.ChatResponse{})
 	completedUsage := map[string]any(nil)
 	if result.Usage != nil {
 		completedUsage = map[string]any{
@@ -1079,11 +1112,9 @@ func NewResponsesCompactionStreamEvents(id, model string, result ResponsesCompac
 	completed := converter.buildResponseObject("completed", []any{result.Item}, completedUsage)
 	completed["completed_at"] = time.Now().Unix()
 
-	return []ResponsesStreamEvent{
-		converter.newEvent("response.created", map[string]any{"response": created}),
-		converter.newEvent("response.in_progress", map[string]any{"response": created}),
+	return append(events,
 		converter.newEvent("response.output_item.added", map[string]any{"output_index": 0, "item": result.Item}),
 		converter.newEvent("response.output_item.done", map[string]any{"output_index": 0, "item": result.Item}),
 		converter.newEvent("response.completed", map[string]any{"response": completed}),
-	}
+	)
 }

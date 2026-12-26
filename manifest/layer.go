@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -202,6 +203,29 @@ func (l *Layer) Open() (io.ReadSeekCloser, error) {
 	}
 
 	return os.Open(blob)
+}
+
+// DecodeJSON reads one complete metadata document. Close the file here so
+// callers walking many layers do not hold every handle until the walk ends.
+func (l *Layer) DecodeJSON(dst any) (err error) {
+	f, err := l.Open()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	dec := json.NewDecoder(f)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Token checks for more input without decoding a second full document.
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected data after layer JSON")
+	}
+	return nil
 }
 
 func (l *Layer) Remove() error {

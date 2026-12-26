@@ -1046,17 +1046,9 @@ func readConfigV2(digest string) (model.ConfigV2, error) {
 		return config, errors.New("manifest is missing config digest")
 	}
 
-	configPath, err := BlobsPath(digest)
-	if err != nil {
-		return config, err
-	}
-	f, err := os.Open(configPath)
-	if err != nil {
-		return config, err
-	}
-	defer f.Close()
-
-	return config, json.NewDecoder(f).Decode(&config)
+	layer := Layer{Digest: digest}
+	err := layer.DecodeJSON(&config)
+	return config, err
 }
 
 func parseManifest(data []byte) (*Manifest, error) {

@@ -755,18 +755,7 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 		if parsed, ok := mf.ParsedConfig(); ok {
 			m.Config = parsed
 		} else {
-			filename, err := manifest.BlobsPath(mf.Config.Digest)
-			if err != nil {
-				return nil, err
-			}
-
-			configFile, err := os.Open(filename)
-			if err != nil {
-				return nil, err
-			}
-			defer configFile.Close()
-
-			if err := json.NewDecoder(configFile).Decode(&m.Config); err != nil {
+			if err := mf.Config.DecodeJSON(&m.Config); err != nil {
 				return nil, err
 			}
 		}
@@ -793,6 +782,22 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 			}
 		}
 
+		switch layer.MediaType {
+		case manifest.MediaTypeImageParams:
+			// Decode onto the existing map so later layers win per key.
+			if err := layer.DecodeJSON(&m.Options); err != nil {
+				return nil, fmt.Errorf("decode model parameters: %w", err)
+			}
+			if m.Options == nil {
+				return nil, errors.New("expected model parameters to be an object")
+			}
+			continue
+		case manifest.MediaTypeImageMessages:
+			if err := layer.DecodeJSON(&m.Messages); err != nil {
+				return nil, fmt.Errorf("decode model messages: %w", err)
+			}
+			continue
+		}
 		filename, err := manifest.BlobsPath(layer.Digest)
 		if err != nil {
 			return nil, err
@@ -857,27 +862,6 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 			}
 
 			m.System = string(bts)
-		case "application/vnd.ollama.image.params":
-			params, err := os.Open(filename)
-			if err != nil {
-				return nil, err
-			}
-			defer params.Close()
-
-			// parse model options parameters into a map so that we can see which fields have been specified explicitly
-			if err = json.NewDecoder(params).Decode(&m.Options); err != nil {
-				return nil, err
-			}
-		case "application/vnd.ollama.image.messages":
-			msgs, err := os.Open(filename)
-			if err != nil {
-				return nil, err
-			}
-			defer msgs.Close()
-
-			if err = json.NewDecoder(msgs).Decode(&m.Messages); err != nil {
-				return nil, err
-			}
 		case "application/vnd.ollama.image.license":
 			bts, err := os.ReadFile(filename)
 			if err != nil {

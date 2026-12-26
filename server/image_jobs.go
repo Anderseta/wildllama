@@ -1327,10 +1327,11 @@ func (s *Server) cancelMediaJob(c *gin.Context, video bool) {
 		}
 		if job.cancel != nil && !imageTerminal(job.Status) {
 			job.cancel()
-			if job.Status == "running" && !isVideoJob(job) && job.Phase != "cancelling" {
+			if job.Status == "running" && !job.pauseRequested && job.Phase != "cancelling" {
 				job.trackImagePhase("cancelling", time.Now())
 				job.Phase = "cancelling"
 				job.Progress.Message = ""
+				job.Progress.VideoETASeconds = 0
 				job.Progress.SamplingCurrent, job.Progress.SamplingTotal = 0, 0
 				job.Progress.Current, job.Progress.Total = 0, 0
 			}
@@ -1374,7 +1375,7 @@ func (s *Server) cancelMediaJob(c *gin.Context, video bool) {
 				delete(v.cancelledRequests, key)
 			}
 		}
-		if len(v.cancelledRequests) >= 128 {
+		if _, exists := v.cancelledRequests[id]; !exists && len(v.cancelledRequests) >= 128 {
 			oldest := ""
 			var expires time.Time
 			for key, value := range v.cancelledRequests {
