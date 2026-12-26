@@ -78,34 +78,65 @@ func imageDecode(reader io.Reader, kind string) (image.Image, error) {
 }
 
 func openImageAsset(asset imageAssetRecord) (*os.File, error) {
+	file, _, err := openImageAssetFile(asset)
+	return file, err
+}
+
+// Legacy records do not have a file stamp. New uploads and results keep
+// the size and modification time of the same file that was validated.
+func (asset imageAssetRecord) matchesFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && (asset.Bytes == 0 || asset.Bytes == info.Size()) &&
+		(asset.ModifiedNS == 0 || asset.ModifiedNS == info.ModTime().UnixNano())
+}
+
+// The gallery uses the inexpensive file stamp. Hash the validated output
+// once at publication, and compare its contents only for destructive cleanup.
+func imageContentSHA256(file *os.File, info os.FileInfo) (string, error) {
+	digest := sha256.New()
+	n, err := io.Copy(digest, io.LimitReader(file, info.Size()+1))
+	if err != nil {
+		return "", err
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if n != info.Size() || n != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+		return "", errImageAssetChanged
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+func openImageAssetFile(asset imageAssetRecord) (*os.File, os.FileInfo, error) {
 	if !imageSafeID(asset.JobID) || !validImageAssetFilename(asset.Filename, asset.Input) {
-		return nil, errors.New("invalid image asset identity")
+		return nil, nil, errors.New("invalid image asset identity")
 	}
 	root, err := os.OpenRoot(asset.OutputRoot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer root.Close()
 	file, err := root.Open(asset.relativePath())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 128<<20 {
+	if err != nil || !asset.matchesFile(info) || info.Size() > 128<<20 {
 		file.Close()
-		return nil, errors.New("invalid image asset file")
+		return nil, nil, errors.New("invalid image asset file")
 	}
 	config, err := imageDecodeConfig(io.LimitReader(file, imageUploadLimit), asset.MIMEType)
-	if err != nil || config.Width < 1 || config.Height < 1 || int64(config.Width)*int64(config.Height) > 64<<20 {
+	if err != nil || config.Width < 1 || config.Height < 1 || int64(config.Width)*int64(config.Height) > 64<<20 ||
+		(asset.Width > 0 && asset.Width != config.Width) || (asset.Height > 0 && asset.Height != config.Height) {
 		file.Close()
-		return nil, errors.New("invalid image asset contents")
+		return nil, nil, errors.New("invalid image asset contents")
 	}
 	_, err = file.Seek(0, io.SeekStart)
 	if err != nil {
 		file.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return file, nil
+	return file, info, nil
 }
 
 func imageBatchOutputName(filename string) bool {
@@ -242,7 +273,8 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 	}
 	temporary := file.Name()
 	defer os.Remove(temporary)
-	fingerprint, err := imageReadUpload(c, file, sessionID, kind)
+	content := sha256.New()
+	fingerprint, err := imageReadUpload(c, io.MultiWriter(file, content), sessionID, kind)
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -280,6 +312,7 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 			err = errors.New("image dimensions changed while decoding")
 		}
 	}
+	info, statErr := input.Stat()
 	input.Close()
 	if ctx.Err() != nil {
 		imageUploadReadError(c, ctx.Err())
@@ -289,12 +322,18 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "reference image data is incomplete or invalid"})
 		return
 	}
+	if statErr != nil {
+		c.JSON(500, gin.H{"error": statErr.Error()})
+		return
+	}
 	path := filepath.Join(directory, filename)
 	if err = os.Rename(temporary, path); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
 	asset := imageAssetRecord{imageAsset: imageAsset{AssetID: id + "/" + filename, RequestID: requestID, SessionID: sessionID, JobID: id, Filename: filename, MIMEType: kind, Path: path, Width: config.Width, Height: config.Height}, OutputRoot: outputRoot, Input: true}
+	asset.Bytes, asset.ModifiedNS = info.Size(), info.ModTime().UnixNano()
+	asset.ContentSHA256 = hex.EncodeToString(content.Sum(nil))
 	if sessionID == "" && requestID == "" {
 		asset.GeneratedAtMS = time.Now().UnixMilli()
 		name := c.Query("name")

@@ -171,7 +171,7 @@ func (j *imageJob) discoverSavedStep() {
 	if path == "" {
 		return
 	}
-	if j.VideoRecordPending && !j.HistoryCleared {
+	if (j.VideoRecordPending || j.recoveryReadError != nil) && !j.HistoryCleared {
 		return
 	}
 	if j.Status == "interrupted" || j.Status == "paused" || j.Status == "failed" || j.Status == "cancelled" {

@@ -522,6 +522,9 @@ func (v *imageService) clearVideoHistory(id string) (int, gin.H) {
 		if !isVideoJob(job) || job.ID != id {
 			continue
 		}
+		if job.recoveryReadError != nil {
+			return 409, gin.H{"error": job.recoveryReadError.Error()}
+		}
 		if job.VideoRecordPending {
 			return 409, gin.H{"error": "Aguarde a recuperação do registro do vídeo antes de limpar esta tentativa."}
 		}
@@ -546,7 +549,7 @@ func (v *imageService) clearVideoHistory(id string) (int, gin.H) {
 		if err := job.dropVideoCheckpoint(); err != nil {
 			return 500, gin.H{"error": err.Error()}
 		}
-		if job.Kind == "video" && job.VideoFile == nil && (job.Video != nil || job.Generation != nil) {
+		if job.pendingVideoCleanup() {
 			if err := removeVideoState(v.root, job.ID); err != nil {
 				return 500, gin.H{"error": err.Error()}
 			}

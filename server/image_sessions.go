@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -304,8 +306,12 @@ func (s *Server) imageSessionDeleteHandler(c *gin.Context) {
 }
 
 // No client-supplied path is accepted. os.Root confines removal to the recorded
-// managed output root; RemoveAll unlinks child symlinks without following them.
+// managed output root. A job directory can contain files outside the catalog.
 func removeImageOwnedPath(rootPath, relative string, recursive bool) error {
+	return removeCheckedImagePath(rootPath, relative, recursive, nil)
+}
+
+func removeCheckedImagePath(rootPath, relative string, recursive bool, checked os.FileInfo) error {
 	if !filepath.IsLocal(relative) || relative == "." {
 		return errors.New("invalid relative image cleanup identity")
 	}
@@ -349,14 +355,77 @@ func removeImageOwnedPath(rootPath, relative string, recursive bool) error {
 		}
 	}
 	if recursive {
-		err = root.RemoveAll(relative)
+		info, statErr := root.Lstat(relative)
+		switch {
+		case statErr != nil:
+			err = statErr
+		case info.Mode()&linked != 0:
+			err = root.Remove(relative)
+		case !info.IsDir():
+			return errImageAssetChanged
+		default:
+			_, err = cleanImageJobDirectory(root, relative, false)
+		}
 	} else {
+		if checked != nil {
+			// Recheck the validated file immediately before unlinking. No
+			// extra digest pass is needed after the journal was committed.
+			current, statErr := root.Lstat(relative)
+			if errors.Is(statErr, os.ErrNotExist) {
+				return nil
+			}
+			if statErr != nil {
+				return statErr
+			}
+			if !current.Mode().IsRegular() || !os.SameFile(checked, current) ||
+				current.Size() != checked.Size() || !current.ModTime().Equal(checked.ModTime()) {
+				return errImageAssetChanged
+			}
+		}
 		err = root.Remove(relative)
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	return err
+}
+
+var (
+	imageStagingDir    = regexp.MustCompile(`^[.]wildimage-[0-9]+$`)
+	imageTemporaryFile = regexp.MustCompile(`^(preview[.]tmp|partial[.]tmp|[.]upload-[0-9]+[.]tmp|[.]inpaint-[0-9]+[.]png)$`)
+	imageStagedOutput  = regexp.MustCompile(`^(generated|composite|series|[0-9]+)[.]png$`)
+)
+
+// Only remove known runner/upload artifacts. A recreated PNG, an unrelated
+// document or an unknown subdirectory makes the directory itself unowned.
+func cleanImageJobDirectory(root *os.Root, relative string, staging bool) (bool, error) {
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(relative))
+	if err != nil {
+		return false, err
+	}
+	empty := true
+	for _, entry := range entries {
+		name := entry.Name()
+		path := filepath.Join(relative, name)
+		switch {
+		case !staging && entry.IsDir() && imageStagingDir.MatchString(name):
+			removed, err := cleanImageJobDirectory(root, path, true)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, err
+			}
+			empty = empty && removed
+		case entry.Type().IsRegular() && (imageTemporaryFile.MatchString(name) || staging && imageStagedOutput.MatchString(name)):
+			if err := root.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, err
+			}
+		default:
+			empty = false
+		}
+	}
+	if !empty {
+		return false, nil
+	}
+	return true, root.Remove(relative)
 }
 
 func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string) (int, int, int, error) {
@@ -433,8 +502,14 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 		if !imageSafeID(asset.JobID) || !validName || key != asset.JobID+"/"+asset.Filename || filepath.Clean(asset.Path) != filepath.Clean(filepath.Join(asset.OutputRoot, asset.relativePath())) {
 			return 0, removed, retained, errors.New("invalid managed image asset identity during deletion")
 		}
-		if err := removeImageOwnedPath(asset.OutputRoot, asset.relativePath(), false); err != nil {
-			return 0, removed, retained, fmt.Errorf("cannot remove owned image asset: %w", err)
+		info, err := asset.checkRemoval()
+		if err != nil {
+			return 0, removed, retained, err
+		}
+		if info != nil {
+			if err := removeCheckedImagePath(asset.OutputRoot, asset.relativePath(), false, info); err != nil {
+				return 0, removed, retained, fmt.Errorf("cannot remove owned image asset: %w", err)
+			}
 		}
 		directories[directory{filepath.Clean(asset.OutputRoot), filepath.Dir(asset.relativePath())}] = true
 		delete(v.assets, key)

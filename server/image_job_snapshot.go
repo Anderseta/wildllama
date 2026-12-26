@@ -20,6 +20,9 @@ func cloneImageJobLocked(job *imageJob) *imageJob {
 // from the original job even when the response omits its profile.
 func cloneImageJobViewLocked(job *imageJob, view imageJobView) *imageJob {
 	copy := *job
+	if job.recoveryReadError != nil {
+		copy.PersistenceError = job.recoveryReadError.Error()
+	}
 	if job.Video != nil {
 		video := *job.Video
 		if view == videoQueueView {

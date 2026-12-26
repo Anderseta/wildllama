@@ -238,13 +238,19 @@ func videoTombstone(j *imageJob) *imageJob {
 		CreatedAt: j.CreatedAt, FinishedAt: j.FinishedAt, Status: j.Status, Phase: j.Status, HistoryCleared: true}
 }
 
+// A durable history clear is also the retry record for checkpoint and
+// private input cleanup. Keep it until the compact tombstone replaces it.
+func (j *imageJob) pendingVideoCleanup() bool {
+	return j.Kind == "video" && j.HistoryCleared && j.VideoFile == nil && (j.Generation != nil || j.Video != nil)
+}
+
 func (v *imageService) scrubDeletedVideoHistory() {
 	if v.videoDeleteOpen || v.jobHistoryError != nil {
 		return
 	}
 	changed := false
 	for i, j := range v.jobs {
-		if j.Kind != "video" || !j.HistoryCleared || j.VideoFile != nil || (j.Generation == nil && j.Video == nil) {
+		if !j.pendingVideoCleanup() {
 			continue
 		}
 		if err := j.dropVideoCheckpoint(); err != nil {

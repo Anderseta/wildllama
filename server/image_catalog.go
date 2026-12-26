@@ -298,7 +298,16 @@ func (v *imageService) recoverImageJobStates() {
 		}
 		data, err := os.ReadFile(filepath.Join(v.root, "job-state", job.ID+".json"))
 		var recovered imageJob
-		valid := err == nil && json.Unmarshal(data, &recovered) == nil && recovered.ID == job.ID
+		if err == nil {
+			err = json.Unmarshal(data, &recovered)
+		}
+		if job.Kind == "video" && job.Status == "interrupted" && err != nil && !errors.Is(err, os.ErrNotExist) {
+			// This may be the only durable pause or gallery receipt. Preserve
+			// its source across unrelated history writes until the next startup.
+			job.recoveryReadError = fmt.Errorf("não foi possível ler o estado do vídeo. Restaure o acesso e reinicie o Wildllama: %w", err)
+			continue
+		}
+		valid := err == nil && recovered.ID == job.ID
 		// A resume keeps the job ID. The previous attempt's recovery file
 		// can survive a crash between updating jobs.json and removing it.
 		if valid && job.RequeuedAt != nil {

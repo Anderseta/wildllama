@@ -183,6 +183,7 @@ type imageJob struct {
 	PersistenceError    string                  `json:"persistence_error,omitempty"`
 	historyPending      bool                    // Neither the main history nor the independent recovery record was saved.
 	historyWriteError   string                  // Exact transient error, so another snapshot can repair it without masking other failures.
+	recoveryReadError   error                   // An interrupted video's independent record could not be checked at startup.
 	Result              *imageAsset             `json:"result,omitempty"`
 	Results             []imageAsset            `json:"results,omitempty"`
 	ResultCount         int                     `json:"result_count,omitempty"`
@@ -613,6 +614,14 @@ func (s *Server) registerImageRoutes(r *gin.Engine) {
 	})
 }
 
+const imageRevisionHeader = "X-Wildgoose-Image-Revision"
+
+var errImageConfigChanged = errors.New("image configuration changed while preparing the request; refresh and retry")
+
+func imageProfileConflict(c *gin.Context) {
+	c.JSON(http.StatusConflict, gin.H{"code": "image_profile_changed", "error": "O perfil de imagem mudou no Wildllama. Recarregue e confira as configurações antes de continuar."})
+}
+
 func (s *Server) imageConfigHandler(c *gin.Context) {
 	v := s.imageService()
 	var config imageConfig
@@ -632,7 +641,7 @@ func (s *Server) imageConfigHandler(c *gin.Context) {
 		config = cloneImageConfig(v.config)
 		v.mu.Unlock()
 	}
-	c.JSON(200, gin.H{"config": config, "config_path": filepath.Join(v.root, "config.json"), "runtime": v.runtime()})
+	c.JSON(200, gin.H{"config": config, "profile_revision": imageFingerprint(config), "config_path": filepath.Join(v.root, "config.json"), "runtime": v.runtime()})
 }
 
 // Hold the library and configuration locks only during the read-modify-write.

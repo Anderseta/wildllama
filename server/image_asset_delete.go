@@ -18,7 +18,42 @@ var (
 	errImageAssetInUse    = errors.New("Uma das imagens está em uso. Aguarde a geração terminar antes de excluir.")
 	errImageAssetResume   = errors.New("A imagem é necessária para retomar um vídeo. Conclua o vídeo ou descarte a tentativa salva antes de excluir a imagem.")
 	errImageAssetIdentity = errors.New("invalid managed image identity")
+	errImageAssetChanged  = errors.New("O arquivo da imagem mudou desde o registro e não foi excluído.")
 )
+
+// Validate before recording a deletion and again when applying a pending
+// journal. A replacement may have appeared while the service was stopped.
+func (asset imageAssetRecord) checkRemoval() (os.FileInfo, error) {
+	if asset.DeletionCompleted {
+		return nil, nil
+	}
+	info, err := os.Lstat(asset.Path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !asset.matchesFile(info) {
+		return nil, errImageAssetChanged
+	}
+	if asset.ContentSHA256 == "" {
+		return info, nil // older catalogs recorded only the path or file stamp
+	}
+	file, info, err := openImageAssetFile(asset)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errImageAssetChanged, err)
+	}
+	defer file.Close()
+	sum, err := imageContentSHA256(file, info)
+	if err != nil {
+		return nil, err
+	}
+	if sum != asset.ContentSHA256 {
+		return nil, errImageAssetChanged
+	}
+	return info, nil
+}
 
 func validImageDeletionAsset(asset imageAssetRecord) bool {
 	name := validImageAssetFilename(asset.Filename, asset.Input)
@@ -121,28 +156,52 @@ func (v *imageService) fenceImageAssetRequestsLocked() error {
 	return nil
 }
 
-func (v *imageService) cleanupImageAssetDeletionsLocked() error {
+func (v *imageService) cleanupImageAssetDeletionsLocked(checked map[string]os.FileInfo) error {
 	if v.jobHistoryError != nil {
 		return v.jobHistoryError
+	}
+	// A failed catalog read looks like an empty directory to the occupancy
+	// check. Leave pending deletions untouched until the catalog recovers.
+	if v.assetCatalogError != nil {
+		return v.assetCatalogError
+	}
+	if checked == nil {
+		checked = make(map[string]os.FileInfo)
 	}
 	if v.ownedDirectories == nil {
 		v.ownedDirectories = map[string]imageOwnedDirectory{}
 	}
 	dirs := map[string]imageAssetRecord{}
 	pending := []string{}
-	for _, asset := range v.assetDeletions {
+	var stale []string
+	for id, asset := range v.assetDeletions {
 		if !validImageDeletionAsset(asset) {
 			return errors.New("invalid image asset deletion identity")
 		}
+		if _, ok := checked[id]; !ok && !asset.DeletionCompleted {
+			info, err := asset.checkRemoval()
+			if err != nil {
+				return err
+			}
+			checked[id] = info
+		}
 	}
 	for id, asset := range v.assetDeletions {
+		_, listed := v.assets[id]
 		delete(v.assets, id)
 		if asset.DeletionCompleted {
+			// Restoring an older catalog can bring back a deleted row.
+			// Reconcile the row without touching the file at its old path.
+			if listed {
+				stale = append(stale, id)
+			}
 			continue
 		}
 		pending = append(pending, id)
-		if err := removeImageOwnedPath(asset.OutputRoot, asset.relativePath(), false); err != nil {
-			return err
+		if info := checked[id]; info != nil {
+			if err := removeCheckedImagePath(asset.OutputRoot, asset.relativePath(), false, info); err != nil {
+				return err
+			}
 		}
 		dirs[asset.OutputRoot+"\x00"+filepath.Dir(asset.relativePath())] = asset
 	}
@@ -185,7 +244,7 @@ func (v *imageService) cleanupImageAssetDeletionsLocked() error {
 			job.Result = &first
 		}
 	}
-	if err := v.persistImageAssetsLocked(nil, pending); err != nil {
+	if err := v.persistImageAssetsLocked(nil, append(stale, pending...)); err != nil {
 		return err
 	}
 	if err := writeImageJSON(filepath.Join(v.root, "session-directories.json"), v.ownedDirectories); err != nil {
@@ -245,6 +304,16 @@ func (s *Server) imageAssetDeleteHandler(c *gin.Context) {
 		c.JSON(403, gin.H{"error": "image belongs to another chat"})
 		return
 	}
+	// A replay owns only the original selection. A reference that became
+	// unused since the first request must never join its deletion.
+	if prior, ok := v.assetDeletions[id]; ok {
+		var err error
+		if !prior.DeletionCompleted {
+			err = v.finishImageAssetDeletionLocked()
+		}
+		imageAssetDeletionResponse(c, []string{id}, err)
+		return
+	}
 	removed, err := v.deleteImageAssetsLocked([]imageAssetRecord{asset}, "")
 	imageAssetDeletionResponse(c, removed, err)
 }
@@ -256,7 +325,7 @@ func imageAssetDeletionResponse(c *gin.Context, removed []string, err error) {
 	}
 	status := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, errImageAssetInUse), errors.Is(err, errImageAssetResume):
+	case errors.Is(err, errImageAssetInUse), errors.Is(err, errImageAssetResume), errors.Is(err, errImageAssetChanged):
 		status = http.StatusConflict
 	case errors.Is(err, errImageAssetIdentity):
 		status = http.StatusBadRequest
@@ -265,6 +334,9 @@ func imageAssetDeletionResponse(c *gin.Context, removed []string, err error) {
 }
 
 func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch string) ([]string, error) {
+	if v.assetCatalogError != nil {
+		return nil, v.assetCatalogError
+	}
 	if v.sessionDeleteErr != nil {
 		return nil, v.sessionDeleteErr
 	}
@@ -330,7 +402,7 @@ func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch 
 					return nil, errImageAssetInUse
 				}
 			}
-		} else if job.canResumeVideo() {
+		} else if job.canResumeVideo() || job.recoveryReadError != nil {
 			for _, ref := range jobRefs {
 				if removed[ref] {
 					return nil, errImageAssetResume
@@ -365,11 +437,19 @@ func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch 
 			removed[ref] = true
 		}
 	}
+	checked := make(map[string]os.FileInfo, len(removed))
+	for id := range removed {
+		info, err := journal[id].checkRemoval()
+		if err != nil {
+			return nil, err
+		}
+		checked[id] = info
+	}
 	if err := writeImageJSON(filepath.Join(v.root, "deleted-assets.json"), journal); err != nil {
 		return nil, fmt.Errorf("cannot persist image deletion: %w", err)
 	}
 	v.assetDeletions = journal
-	if err := v.finishImageAssetDeletionLocked(); err != nil {
+	if err := v.finishCheckedImageAssetDeletionLocked(checked); err != nil {
 		return nil, err
 	}
 	ids := slices.Sorted(maps.Keys(removed))
@@ -377,9 +457,13 @@ func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch 
 }
 
 func (v *imageService) finishImageAssetDeletionLocked() error {
+	return v.finishCheckedImageAssetDeletionLocked(nil)
+}
+
+func (v *imageService) finishCheckedImageAssetDeletionLocked(checked map[string]os.FileInfo) error {
 	v.assetDeleteErr = v.fenceImageAssetRequestsLocked()
 	if v.assetDeleteErr == nil {
-		v.assetDeleteErr = v.cleanupImageAssetDeletionsLocked()
+		v.assetDeleteErr = v.cleanupImageAssetDeletionsLocked(checked)
 	}
 	return v.assetDeleteErr
 }

@@ -207,6 +207,9 @@ func (v *imageService) preserveVideoDetails() {
 		return
 	}
 	for _, j := range v.jobs {
+		if j.recoveryReadError != nil {
+			continue
+		}
 		interrupted := j.Status == "interrupted" && j.Kind == "video" && j.Video != nil && !j.HistoryCleared
 		if (interrupted || j.VideoRecordPending) && j.VideoFile != nil {
 			// An interrupted job may have been saved with its result during
@@ -449,7 +452,7 @@ func (v *imageService) canDeleteVideoLocked(r videoRecord) error {
 		return errors.New("O registro do vídeo mudou. Atualize e confirme novamente.")
 	}
 	for _, j := range v.jobs {
-		if j.ID == r.ID && j.VideoRecordPending {
+		if j.ID == r.ID && (j.VideoRecordPending || j.recoveryReadError != nil) {
 			return errors.New("Aguarde a recuperação do registro do vídeo antes de excluí-lo.")
 		}
 		if j.ID == r.ID && (j.executing || !imageTerminal(j.Status)) {

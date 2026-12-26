@@ -22,6 +22,9 @@ import (
 type imageAssetRecord struct {
 	imageAsset
 	OutputRoot        string                   `json:"output_root"`
+	Bytes             int64                    `json:"bytes,omitempty"`
+	ModifiedNS        int64                    `json:"modified_ns,omitempty"`
+	ContentSHA256     string                   `json:"content_sha256,omitempty"`
 	Input             bool                     `json:"input,omitempty"`
 	VideoFrame        bool                     `json:"video_frame,omitempty"`
 	UploadFingerprint string                   `json:"upload_fingerprint,omitempty"`
@@ -70,6 +73,11 @@ func (v *imageService) persistJobsLocked() error {
 	return nil
 }
 
+func (job *imageJob) keepJobHistory() bool {
+	return job.canResumeVideo() || job.VideoRecordPending || job.historyPending ||
+		job.recoveryReadError != nil || job.pendingVideoCleanup()
+}
+
 // Counting resumable videos against the history limit could immediately
 // discard a new result and its request ID before the next client poll.
 func (v *imageService) retainedJobsLocked() []*imageJob {
@@ -78,7 +86,7 @@ func (v *imageService) retainedJobsLocked() []*imageJob {
 		return v.jobs
 	}
 	for _, job := range v.jobs {
-		if job.canResumeVideo() || job.VideoRecordPending || job.historyPending {
+		if job.keepJobHistory() {
 			remove--
 			if remove == 0 {
 				return v.jobs
@@ -89,7 +97,7 @@ func (v *imageService) retainedJobsLocked() []*imageJob {
 	// submissions. Evict by completion time, keeping API pagination order.
 	candidates := make([]int, 0, len(v.jobs))
 	for i, job := range v.jobs {
-		if imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() && !job.VideoRecordPending && !job.historyPending {
+		if imageTerminal(job.Status) && !job.executing && !job.keepJobHistory() {
 			candidates = append(candidates, i)
 		}
 	}
@@ -228,7 +236,7 @@ func (v *imageService) enqueue(job *imageJob) (*imageJob, error) {
 		}
 	}
 	if job.Config.Version != 0 && job.Config.Revision != v.config.Revision {
-		return nil, errors.New("image configuration changed while preparing the request; refresh and retry")
+		return nil, errImageConfigChanged
 	}
 	transfer := imageTransferJob(job)
 	queue := v.queue
@@ -1249,6 +1257,12 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 		}
 	}
 	v.mu.Unlock()
+	// A retry acknowledges the original job above, even after a profile
+	// change. New jobs use this exact snapshot through enqueue and execution.
+	if expected := c.Request.Header.Values(imageRevisionHeader); len(expected) != 0 && (len(expected) != 1 || expected[0] != imageFingerprint(config)) {
+		imageProfileConflict(c)
+		return
+	}
 	if !found {
 		c.JSON(400, gin.H{"error": "image profile was not found"})
 		return
@@ -1295,6 +1309,10 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 		return
 	}
 	job, err := v.enqueue(&imageJob{Kind: "generate", RequestID: request.RequestID, SessionID: request.SessionID, ProfileID: profile.ID, ModelID: profile.ModelID, Request: request, Config: config, Profile: profile, Fingerprint: fingerprint, Generation: generation, ParentAssetID: parent})
+	if errors.Is(err, errImageConfigChanged) {
+		imageProfileConflict(c)
+		return
+	}
 	if err != nil {
 		c.JSON(409, gin.H{"error": err.Error()})
 		return

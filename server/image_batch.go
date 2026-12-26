@@ -252,11 +252,16 @@ func (v *imageService) registerImageResult(catalog *sql.DB, job *imageJob, resul
 			asset.Sampling = &imageOutputSampling{Steps: item.Steps, CFGScale: item.CFGScale}
 		}
 	}
-	file, err := openImageAsset(asset)
+	file, info, err := openImageAssetFile(asset)
 	if err != nil {
 		return err
 	}
+	asset.ContentSHA256, err = imageContentSHA256(file, info)
 	file.Close()
+	if err != nil {
+		return err
+	}
+	asset.Bytes, asset.ModifiedNS = info.Size(), info.ModTime().UnixNano()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.assets[asset.AssetID] = asset

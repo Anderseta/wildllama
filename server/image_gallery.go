@@ -361,15 +361,21 @@ func (s *Server) imageGalleryDayDeleteHandler(c *gin.Context) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	var prior []string
+	pending := false
 	for id, asset := range v.assetDeletions {
 		if asset.DeletionBatch == request.Token {
 			prior = append(prior, id)
+			pending = pending || !asset.DeletionCompleted
 		}
 	}
 	if len(prior) > 0 {
 		// Recover a partial filesystem write or a lost acknowledgement without
 		// including new images that may since have appeared on this day.
-		imageAssetDeletionResponse(c, prior, v.finishImageAssetDeletionLocked())
+		var err error
+		if pending {
+			err = v.finishImageAssetDeletionLocked()
+		}
+		imageAssetDeletionResponse(c, prior, err)
 		return
 	}
 	if v.assetCatalogError != nil {
