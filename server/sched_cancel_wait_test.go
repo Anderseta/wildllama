@@ -72,12 +72,17 @@ func TestSchedulerEvictsFirstAvailableRunner(t *testing.T) {
 
 func TestSchedulerReconsidersPlacementAfterConcurrentUnload(t *testing.T) {
 	s, busy := idleFixture(t, 1)
-	// Another runner expired between the loaded count and victim selection.
+	// Another runner expires after victim selection while the loop is waiting.
+	other := &runnerRef{modelKey: "other-B", refCount: 1, sessionDuration: 2 * time.Hour}
+	s.loaded[other.modelKey] = other
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	picked := make(chan *runnerRef, 1)
 	go func() { picked <- s.availableRunnerToUnload(ctx, ctx, 2) }()
 	idleWaitStarted(t, busy)
+	s.loadedMu.Lock()
+	delete(s.loaded, other.modelKey)
+	s.loadedMu.Unlock()
 	s.unloadedCh <- struct{}{}
 	select {
 	case runner := <-picked:

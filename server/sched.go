@@ -39,6 +39,7 @@ type LlmRequest struct {
 	successCh       chan *runnerRef
 	errCh           chan error
 	schedAttempts   uint
+	sampledRunners  int // resident count used for this additional model's memory sample
 	background      bool
 	queuedAt        time.Time
 	queueOwned      atomic.Bool
@@ -93,6 +94,7 @@ type Scheduler struct {
 	activeActivity    *runnerActivityEntry
 	activeStatus      *loadedModel
 	loaded            map[string]*runnerRef
+	recovering        *runnerRef // removed from loaded, still waiting for the driver to release VRAM
 	loadedSnapshot    atomic.Pointer[loadedRunnerSnapshot]
 	preparingActivity atomic.Pointer[runnerActivityEntry]
 	imageGate         atomic.Pointer[imageGPUGate]
@@ -443,6 +445,8 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			s.loadedMu.Lock()
 			runner := s.loaded[pendingKey]
 			loadedCount := len(s.loaded)
+			placement := s.loadedSnapshot.Load()
+			recovering := s.recovering
 			var runnersSnapshot []ml.FilteredRunnerDiscovery
 			if runner == nil {
 				runnersSnapshot = make([]ml.FilteredRunnerDiscovery, 0, loadedCount)
@@ -473,6 +477,16 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					}
 					continue // the runner unloaded between its health check and reservation
 				}
+			} else if recovering != nil && pending.opts.NumGPU != 0 {
+				// A timer or a cancelled caller can leave a GPU retiring without
+				// the pending loop waiting on its eviction. Let the driver's
+				// existing bounded probe finish before measuring the next load.
+				// Resident requests and explicit CPU work need no such wait.
+				if !s.waitForUnload(ctx, pending.ctx, recovering) {
+					abandon(pending)
+					break
+				}
+				continue
 			} else if maxRunners > 0 && loadedCount >= int(maxRunners) {
 				slog.Debug("max runners achieved, unloading one to make room", "runner_count", loadedCount)
 				runnerToExpire = s.availableRunnerToUnload(ctx, pending.ctx, loadedCount)
@@ -511,6 +525,11 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					abandon(pending)
 					break
 				}
+				// Discovery can overlap an independent expiration. The memory
+				// sample and the full-fit requirement must refer to one registry.
+				if placement != s.loadedSnapshot.Load() {
+					continue
+				}
 
 				if loadedCount == 0 {
 					// No models loaded. Load the model but prefer the best fit.
@@ -525,6 +544,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				// More than one loaded model, so we have to see if the
 				// new one fits
 				logutil.Trace("loading additional model", "model", pending.model.ModelPath)
+				pending.sampledRunners = loadedCount
 				needEvict := s.loadFn(pending, systemInfo, gpus, true)
 				if !needEvict {
 					slog.Debug("new model fits with existing models, loading")
@@ -679,10 +699,18 @@ func (s *Scheduler) unloadExpiredRunner(runner *runnerRef) {
 		finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
 		runner.unload()
 		delete(s.loaded, runner.modelKey)
+		if runner.discreteGPUs {
+			s.recovering = runner
+		}
 		s.publishLoadedSnapshotLocked()
 		s.loadedMu.Unlock()
 		slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 		<-finished
+		if runner.discreteGPUs {
+			s.loadedMu.Lock()
+			s.recovering = nil
+			s.loadedMu.Unlock()
+		}
 		s.imageLoads.Add(-1)
 		runner.refMu.Unlock()
 		slog.Debug("sending an unloaded event", "runner", runner)
@@ -956,6 +984,13 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	}
 
 	s.loadedMu.Lock()
+	// An expiration can win the registry lock just after discovery. Only
+	// this loop loads models, so a smaller count means our sample is stale.
+	// availableRunnerToUnload will retry without evicting another runner.
+	if requireFull && req.sampledRunners > len(s.loaded) {
+		s.loadedMu.Unlock()
+		return true
+	}
 	llama := s.activeLoading
 	if llama != nil {
 		wantPath := req.model.ModelPath
@@ -2369,6 +2404,14 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 func (s *Scheduler) availableRunnerToUnload(ctx, requestCtx context.Context, loadedCount int) *runnerRef {
 	for {
 		candidate := s.findRunnerToUnload(ctx, requestCtx)
+		// A separate expiration during preflight or victim selection may
+		// already have freed enough memory, even if this candidate is idle.
+		s.loadedMu.Lock()
+		changed := len(s.loaded) != loadedCount
+		s.loadedMu.Unlock()
+		if changed {
+			return nil
+		}
 		if candidate == nil || loadedCount < 2 || s.idleChanged == nil {
 			return candidate
 		}
@@ -2392,14 +2435,6 @@ func (s *Scheduler) availableRunnerToUnload(ctx, requestCtx context.Context, loa
 		case <-idle:
 		case <-s.idleChanged:
 		case <-s.unloadedCh:
-		}
-		// Another runner may have unloaded immediately on its last release.
-		// Recompute placement before committing any additional eviction.
-		s.loadedMu.Lock()
-		changed := len(s.loaded) != loadedCount
-		s.loadedMu.Unlock()
-		if changed {
-			return nil
 		}
 	}
 }

@@ -2114,6 +2114,12 @@ func TestWebSearchStreamingImmediateTakeover(t *testing.T) {
 	enableCloudForTest(t)
 
 	followupServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request api.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Messages) < 2 {
+			t.Errorf("missing follow-up context: %v", err)
+		} else if assistant := request.Messages[len(request.Messages)-2]; assistant.Content != "Preface continued." || assistant.Thinking != "planning" {
+			t.Errorf("lost the pre-search context: %+v", assistant)
+		}
 		resp := api.ChatResponse{
 			Model:      "test-model",
 			Message:    api.Message{Role: "assistant", Content: "After search."},
@@ -2145,13 +2151,13 @@ func TestWebSearchStreamingImmediateTakeover(t *testing.T) {
 		chunks := []api.ChatResponse{
 			{
 				Model:   "test-model",
-				Message: api.Message{Role: "assistant", Content: "Preface "},
+				Message: api.Message{Role: "assistant", Thinking: "planning", Content: "Preface "},
 				Done:    false,
 			},
 			{
 				Model: "test-model",
 				Message: api.Message{
-					Role: "assistant",
+					Role: "assistant", Content: "continued.",
 					ToolCalls: []api.ToolCall{
 						{
 							ID: "call_ws_stream_1",
@@ -2210,6 +2216,9 @@ func TestWebSearchStreamingImmediateTakeover(t *testing.T) {
 	}
 
 	textDeltas := collectTextDeltas(t, events)
+	if got := strings.Join(textDeltas, ""); got != "Preface continued.After search." {
+		t.Fatalf("lost or duplicated pre-search content %q", got)
+	}
 	if !containsString(textDeltas, "Preface ") {
 		t.Fatalf("expected passthrough text delta, got %v", textDeltas)
 	}

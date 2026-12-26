@@ -28,6 +28,7 @@ type AnthropicWriter struct {
 }
 
 func (w *AnthropicWriter) writeError(data []byte) (int, error) {
+	w.streamClosed = w.stream
 	var errData struct {
 		Error string `json:"error"`
 	}
@@ -38,7 +39,8 @@ func (w *AnthropicWriter) writeError(data []byte) (int, error) {
 	}
 
 	response := anthropic.NewError(w.Status(), errData.Error)
-	if w.stream && w.Written() {
+	if w.stream && (w.Written() || w.Status() == http.StatusOK) {
+		setEventStreamHeader(w.ResponseWriter)
 		if err := w.writeEvent("error", anthropic.StreamErrorEvent{Type: response.Type, Error: response.Error}); err != nil {
 			return 0, err
 		}
@@ -58,14 +60,11 @@ func (w *AnthropicWriter) writeEvent(eventType string, data any) error {
 }
 
 func (w *AnthropicWriter) writeResponse(data []byte) (int, error) {
-	var chunk struct {
-		api.ChatResponse
-		Error string `json:"error"`
-	}
+	var chunk nativeChatFrame
 	if err := json.Unmarshal(data, &chunk); err != nil {
 		return 0, err
 	}
-	if w.stream && chunk.Error != "" {
+	if w.stream && chunk.Error != nil {
 		return w.writeError(data)
 	}
 	err := w.WriteModelResponse(chunk.ChatResponse)
@@ -77,6 +76,10 @@ func (w *AnthropicWriter) writeResponse(data []byte) (int, error) {
 
 func (w *AnthropicWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 	if w.stream {
+		if w.streamClosed {
+			return nil
+		}
+		w.observeStream(chatResponse.Done, &chatResponse.Metrics)
 		setEventStreamHeader(w.ResponseWriter)
 
 		if isChatProgressOnly(chatResponse) {
@@ -106,6 +109,9 @@ func (w *AnthropicWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 }
 
 func (w *AnthropicWriter) Write(data []byte) (int, error) {
+	if w.streamClosed {
+		return len(data), nil
+	}
 	code := w.ResponseWriter.Status()
 	if code != http.StatusOK {
 		return w.writeError(data)
@@ -129,15 +135,14 @@ type WebSearchAnthropicWriter struct {
 
 	terminalSent bool
 
-	observedPromptEvalCount       int
-	observedPromptEvalCachedCount *int
-	observedEvalCount             int
+	preamble, thinking strings.Builder
 
 	loopInFlight         bool
 	loopBaseInputTok     int
 	loopBaseCacheReadTok *int
 	loopBaseOutputTok    int
 	loopResultCh         chan webSearchLoopResult
+	cancelLoop           context.CancelFunc
 
 	streamMessageStarted bool
 	streamHasOpenBlock   bool
@@ -176,21 +181,27 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 
 	code := w.Status()
 	if code != http.StatusOK {
-		return w.inner.writeError(data)
+		return w.abortSearch(data)
 	}
 
-	var chunk struct {
-		api.ChatResponse
-		Error string `json:"error"`
-	}
+	var chunk nativeChatFrame
 	if err := json.Unmarshal(data, &chunk); err != nil {
 		return 0, err
 	}
-	if w.stream && chunk.Error != "" {
-		w.terminalSent = true
-		return w.inner.writeError(data)
+	if w.stream && chunk.Error != nil {
+		return w.abortSearch(data)
 	}
 	return w.writeChatResponse(chunk.ChatResponse, len(data))
+}
+
+func (w *WebSearchAnthropicWriter) abortSearch(data []byte) (int, error) {
+	w.terminalSent = true
+	if w.cancelLoop != nil {
+		w.cancelLoop()
+	}
+	w.preamble.Reset()
+	w.thinking.Reset()
+	return w.inner.writeError(data)
 }
 
 func (w *WebSearchAnthropicWriter) WriteModelResponse(response api.ChatResponse) error {
@@ -202,7 +213,10 @@ func (w *WebSearchAnthropicWriter) WriteModelResponse(response api.ChatResponse)
 }
 
 func (w *WebSearchAnthropicWriter) writeChatResponse(chatResponse api.ChatResponse, size int) (int, error) {
-	w.recordObservedUsage(chatResponse.Metrics)
+	w.usage.observe(chatResponse.Metrics)
+	if chatResponse.Done {
+		w.usage.apply(&chatResponse.Metrics)
+	}
 
 	if w.stream && isChatProgressOnly(chatResponse) {
 		if err := w.inner.WriteModelResponse(chatResponse); err != nil {
@@ -235,6 +249,13 @@ func (w *WebSearchAnthropicWriter) writeChatResponse(chatResponse api.ChatRespon
 
 	if !hasWebSearch {
 		if w.stream {
+			if !chatResponse.Done {
+				w.preamble.WriteString(chatResponse.Message.Content)
+				w.thinking.WriteString(chatResponse.Message.Thinking)
+			} else {
+				w.preamble.Reset()
+				w.thinking.Reset()
+			}
 			if err := w.writePassthroughStreamChunk(chatResponse); err != nil {
 				return 0, err
 			}
@@ -244,6 +265,22 @@ func (w *WebSearchAnthropicWriter) writeChatResponse(chatResponse api.ChatRespon
 	}
 
 	if w.stream {
+		// The frame that requests the search may also finish a sentence.
+		// Stream just that suffix, then replay the whole turn to the model.
+		if chatResponse.Message.Content != "" || chatResponse.Message.Thinking != "" {
+			partial := chatResponse
+			partial.Message.ToolCalls = nil
+			partial.Done = false
+			if err := w.writePassthroughStreamChunk(partial); err != nil {
+				return 0, err
+			}
+			w.preamble.WriteString(partial.Message.Content)
+			w.thinking.WriteString(partial.Message.Thinking)
+		}
+		chatResponse.Message.Content = w.preamble.String()
+		chatResponse.Message.Thinking = w.thinking.String()
+		w.preamble.Reset()
+		w.thinking.Reset()
 		// Let the original generation continue to completion while web search runs in parallel.
 		if logutil.TraceEnabled(context.Background()) {
 			logutil.Trace("anthropic middleware: starting async web_search loop",
@@ -263,7 +300,7 @@ func (w *WebSearchAnthropicWriter) writeChatResponse(chatResponse api.ChatRespon
 	loopCtx, cancel := w.startLoopContext()
 	defer cancel()
 
-	initialUsage := w.usageWithObservedMetrics(chatResponse.Metrics)
+	initialUsage := w.currentObservedUsage()
 	if logutil.TraceEnabled(context.Background()) {
 		logutil.Trace("anthropic middleware: starting sync web_search loop",
 			"tool_call", anthropic.TraceToolCall(webSearchCall),
@@ -461,7 +498,7 @@ func (w *WebSearchAnthropicWriter) startLoopWorker(initialResponse api.ChatRespo
 		return
 	}
 
-	initialUsage := w.usageWithObservedMetrics(initialResponse.Metrics)
+	initialUsage := w.currentObservedUsage()
 	w.loopBaseInputTok = initialUsage.InputTokens
 	w.loopBaseCacheReadTok = initialUsage.CacheReadInputTokens
 	w.loopBaseOutputTok = initialUsage.OutputTokens
@@ -474,8 +511,9 @@ func (w *WebSearchAnthropicWriter) startLoopWorker(initialResponse api.ChatRespo
 		)
 	}
 
+	ctx, cancel := w.startLoopContext()
+	w.cancelLoop = cancel
 	go func() {
-		ctx, cancel := w.startLoopContext()
 		defer cancel()
 
 		response, loopErr := w.runWebSearchLoop(ctx, initialResponse, initialToolCall, initialUsage)
@@ -493,6 +531,7 @@ func (w *WebSearchAnthropicWriter) writeLoopResult() error {
 
 	result := <-w.loopResultCh
 	w.loopResultCh = nil
+	w.cancelLoop = nil
 	w.loopInFlight = false
 	if result.loopErr != nil {
 		logutil.Trace("anthropic middleware: loop worker returned error",
@@ -517,42 +556,22 @@ func (w *WebSearchAnthropicWriter) applyObservedUsageDelta(response *anthropic.M
 	w.applyObservedUsageDeltaToUsage(&response.Usage)
 }
 
-func (w *WebSearchAnthropicWriter) recordObservedUsage(metrics api.Metrics) {
-	if metrics.PromptEvalCount > w.observedPromptEvalCount {
-		w.observedPromptEvalCount = metrics.PromptEvalCount
-	}
-	w.observedPromptEvalCachedCount = maxOptionalInts(w.observedPromptEvalCachedCount, metrics.PromptEvalCachedCount)
-	if metrics.EvalCount > w.observedEvalCount {
-		w.observedEvalCount = metrics.EvalCount
-	}
-}
-
 func (w *WebSearchAnthropicWriter) applyObservedUsageDeltaToUsage(usage *anthropic.Usage) {
 	observed := w.currentObservedUsage()
-	if delta := observed.InputTokens - w.loopBaseInputTok; delta > 0 {
-		usage.InputTokens += delta
-	}
+	// A late cache count reclassifies already counted input as cache hits.
+	usage.InputTokens = max(0, usage.InputTokens-w.loopBaseInputTok+observed.InputTokens)
 	if observed.CacheReadInputTokens != nil {
 		delta := max(0, optionalIntValue(observed.CacheReadInputTokens)-optionalIntValue(w.loopBaseCacheReadTok))
 		usage.CacheReadInputTokens = addOptionalInts(usage.CacheReadInputTokens, &delta)
 	}
-	if deltaOut := w.observedEvalCount - w.loopBaseOutputTok; deltaOut > 0 {
+	if deltaOut := observed.OutputTokens - w.loopBaseOutputTok; deltaOut > 0 {
 		usage.OutputTokens += deltaOut
 	}
 }
 
 func (w *WebSearchAnthropicWriter) currentObservedUsage() anthropic.Usage {
-	return anthropic.UsageFromMetrics(api.Metrics{
-		PromptEvalCount:       w.observedPromptEvalCount,
-		PromptEvalCachedCount: w.observedPromptEvalCachedCount,
-		EvalCount:             w.observedEvalCount,
-	})
-}
-
-func (w *WebSearchAnthropicWriter) usageWithObservedMetrics(metrics api.Metrics) anthropic.Usage {
-	metrics.PromptEvalCount = max(metrics.PromptEvalCount, w.observedPromptEvalCount)
-	metrics.PromptEvalCachedCount = maxOptionalInts(metrics.PromptEvalCachedCount, w.observedPromptEvalCachedCount)
-	metrics.EvalCount = max(metrics.EvalCount, w.observedEvalCount)
+	var metrics api.Metrics
+	w.usage.apply(&metrics)
 	return anthropic.UsageFromMetrics(metrics)
 }
 

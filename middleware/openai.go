@@ -52,7 +52,28 @@ func (*convertedRequestBody) Close() error { return nil }
 
 type BaseWriter struct {
 	gin.ResponseWriter
-	frames eventFrameWriter
+	frames       eventFrameWriter
+	streamClosed bool
+	usage        streamUsage
+}
+
+// Both the native typed path and forwarded JSON frames use this terminal
+// state. In particular, a heartbeat cannot reopen a failed SSE response.
+func (w *BaseWriter) observeStream(done bool, metrics *api.Metrics) {
+	w.usage.observe(*metrics)
+	if done {
+		w.usage.apply(metrics)
+		w.streamClosed = true
+	}
+}
+
+func (w *BaseWriter) finishCompletionStream() error {
+	const marker = "data: [DONE]\n\n"
+	n, err := w.ResponseWriter.Write([]byte(marker))
+	if err == nil && n != len(marker) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 // Evaluating a prompt or buffering a tool call can take several stream intervals.
@@ -112,6 +133,9 @@ type EmbedWriter struct {
 }
 
 func (w *BaseWriter) writeError(data []byte) (int, error) {
+	// HTTP failures have a single JSON body even on a streaming request.
+	// Ignore late progress and completion frames just as for in-band errors.
+	w.streamClosed = true
 	var serr struct {
 		api.StatusError
 		Code *string `json:"code"`
@@ -139,6 +163,7 @@ type completionStreamError struct {
 }
 
 func (e completionStreamError) write(w *BaseWriter) error {
+	w.streamClosed = true
 	response := openai.NewError(http.StatusInternalServerError, *e.Error)
 	response.Error.Code = e.Code
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -224,6 +249,10 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 	// chat chunk
 	if w.stream {
+		if w.streamClosed {
+			return nil
+		}
+		w.observeStream(chatResponse.Done, &chatResponse.Metrics)
 		setEventStreamHeader(w.ResponseWriter)
 
 		if isChatProgressOnly(chatResponse) {
@@ -285,10 +314,7 @@ func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 					return err
 				}
 			}
-			_, err := w.ResponseWriter.Write([]byte("data: [DONE]\n\n"))
-			if err != nil {
-				return err
-			}
+			return w.finishCompletionStream()
 		}
 
 		return nil
@@ -300,6 +326,9 @@ func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 }
 
 func (w *ChatWriter) Write(data []byte) (int, error) {
+	if w.streamClosed {
+		return len(data), nil
+	}
 	code := w.ResponseWriter.Status()
 	if code != http.StatusOK {
 		return w.writeError(data)
@@ -329,6 +358,10 @@ func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
 func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateResponse) error {
 	// completion chunk
 	if w.stream {
+		if w.streamClosed {
+			return nil
+		}
+		w.observeStream(generateResponse.Done, &generateResponse.Metrics)
 		setEventStreamHeader(w.ResponseWriter)
 		if generateResponse.PromptProgress != nil && !generateResponse.Done && generateResponse.Response == "" &&
 			generateResponse.Thinking == "" && len(generateResponse.ToolCalls) == 0 && len(generateResponse.Logprobs) == 0 {
@@ -349,10 +382,7 @@ func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateRespons
 					return err
 				}
 			}
-			_, err := w.ResponseWriter.Write([]byte("data: [DONE]\n\n"))
-			if err != nil {
-				return err
-			}
+			return w.finishCompletionStream()
 		}
 
 		return nil
@@ -364,6 +394,9 @@ func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateRespons
 }
 
 func (w *CompleteWriter) Write(data []byte) (int, error) {
+	if w.streamClosed {
+		return len(data), nil
+	}
 	code := w.ResponseWriter.Status()
 	if code != http.StatusOK {
 		return w.writeError(data)
@@ -643,25 +676,15 @@ func (w *ResponsesWriter) writeEvent(eventType string, data any) error {
 }
 
 func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
-	if w.stream {
-		if message, ok := streamErrorMessage(data); ok {
-			setEventStreamHeader(w.ResponseWriter)
-			for _, event := range w.converter.ResponseFailed(map[string]any{
-				"error": openai.ResponsesError{Code: "server_error", Message: message},
-			}) {
-				if err := w.writeEvent(event.Event, event.Data); err != nil {
-					return 0, err
-				}
-			}
-			return len(data), nil
-		}
-	}
-	var chatResponse api.ChatResponse
-	if err := json.Unmarshal(data, &chatResponse); err != nil {
+	var frame nativeChatFrame
+	if err := json.Unmarshal(data, &frame); err != nil {
 		return 0, err
 	}
+	if w.stream && frame.Error != nil {
+		return w.writeFailure(*frame.Error, len(data))
+	}
 
-	err := w.WriteModelResponse(chatResponse)
+	err := w.WriteModelResponse(frame.ChatResponse)
 	if w.stream && err != nil {
 		return 0, err
 	}
@@ -670,6 +693,10 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 
 func (w *ResponsesWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 	if w.stream {
+		if w.streamClosed {
+			return nil
+		}
+		w.observeStream(chatResponse.Done, &chatResponse.Metrics)
 		setEventStreamHeader(w.ResponseWriter)
 
 		if isChatProgressOnly(chatResponse) {
@@ -693,22 +720,33 @@ func (w *ResponsesWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 	return json.NewEncoder(w.ResponseWriter).Encode(response)
 }
 
-// Once HTTP 200 is committed, native generation failures arrive in-band.
-// Presence of the error field matters even when its message is empty.
-func streamErrorMessage(data []byte) (string, bool) {
-	var envelope struct {
-		Error *string `json:"error"`
+// Decode forwarded JSON once, including empty in-band error messages.
+type nativeChatFrame struct {
+	api.ChatResponse
+	Error *string `json:"error"`
+}
+
+func (w *ResponsesWriter) writeFailure(message string, size int) (int, error) {
+	w.streamClosed = true
+	setEventStreamHeader(w.ResponseWriter)
+	for _, event := range w.converter.ResponseFailed(map[string]any{
+		"error": openai.ResponsesError{Code: "server_error", Message: message},
+	}) {
+		if err := w.writeEvent(event.Event, event.Data); err != nil {
+			return 0, err
+		}
 	}
-	if err := json.Unmarshal(data, &envelope); err != nil || envelope.Error == nil {
-		return "", false
-	}
-	return *envelope.Error, true
+	return size, nil
 }
 
 func (w *ResponsesWriter) Write(data []byte) (int, error) {
+	if w.streamClosed {
+		return len(data), nil
+	}
 	code := w.ResponseWriter.Status()
 	// Cloud /v1/responses replies bypass this native response writer.
 	if code == http.StatusUnauthorized {
+		w.streamClosed = true
 		var authorizationError api.AuthorizationError
 		if err := json.Unmarshal(data, &authorizationError); err != nil {
 			authorizationError.SigninURL = ""
@@ -751,7 +789,7 @@ type WebSearchResponsesWriter struct {
 
 type streamedSearchInput struct {
 	content, thinking strings.Builder
-	usage             api.Metrics
+	usage             streamUsage
 	search            api.ToolCall
 }
 
@@ -760,14 +798,6 @@ type streamedSearchInput struct {
 func (s *streamedSearchInput) append(response api.ChatResponse) []api.ToolCall {
 	s.content.WriteString(response.Message.Content)
 	s.thinking.WriteString(response.Message.Thinking)
-	s.usage.PromptEvalCount = max(s.usage.PromptEvalCount, response.PromptEvalCount)
-	if count := response.PromptEvalCachedCount; count != nil {
-		if s.usage.PromptEvalCachedCount == nil {
-			s.usage.PromptEvalCachedCount = new(int)
-		}
-		*s.usage.PromptEvalCachedCount = max(*s.usage.PromptEvalCachedCount, *count)
-	}
-	s.usage.EvalCount = max(s.usage.EvalCount, response.EvalCount)
 	var clientCalls []api.ToolCall
 	for _, tc := range response.Message.ToolCalls {
 		if tc.Function.Name != "web_search" {
@@ -810,19 +840,16 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 		w.initial = streamedSearchInput{}
 		return len(data), w.writeWebSearchError(decodeWebSearchResponseError(w.Status(), data), api.Metrics{})
 	}
-	if w.inner.stream {
-		if _, ok := streamErrorMessage(data); ok {
-			w.done = true
-			w.initial = streamedSearchInput{}
-			return w.inner.writeResponse(data)
-		}
-	}
-
-	var response api.ChatResponse
-	if err := json.Unmarshal(data, &response); err != nil {
+	var frame nativeChatFrame
+	if err := json.Unmarshal(data, &frame); err != nil {
 		return 0, err
 	}
-	return w.writeChatResponse(response, len(data))
+	if w.inner.stream && frame.Error != nil {
+		w.done = true
+		w.initial = streamedSearchInput{}
+		return w.inner.writeFailure(*frame.Error, len(data))
+	}
+	return w.writeChatResponse(frame.ChatResponse, len(data))
 }
 
 func (w *WebSearchResponsesWriter) WriteModelResponse(response api.ChatResponse) error {
@@ -835,6 +862,10 @@ func (w *WebSearchResponsesWriter) WriteModelResponse(response api.ChatResponse)
 
 func (w *WebSearchResponsesWriter) writeChatResponse(response api.ChatResponse, size int) (int, error) {
 	if w.inner.stream {
+		w.initial.usage.observe(response.Metrics)
+		if response.Done {
+			w.initial.usage.apply(&response.Metrics)
+		}
 		otherToolCalls := w.initial.append(response)
 		if (w.initial.search.Function.Name == "" && len(response.Message.ToolCalls) == 0) || isChatProgressOnly(response) {
 			if err := w.inner.WriteModelResponse(response); err != nil {
@@ -887,7 +918,7 @@ func (w *WebSearchResponsesWriter) writeChatResponse(response api.ChatResponse, 
 						Content:  w.initial.content.String(),
 						Thinking: w.initial.thinking.String(),
 					},
-					Metrics: w.initial.usage,
+					Metrics: response.Metrics,
 				}
 				w.initial = streamedSearchInput{}
 				return size, w.runAndWrite(initial, call)
@@ -1095,6 +1126,7 @@ func (w *WebSearchResponsesWriter) callFollowUp(ctx context.Context, messages []
 
 func (w *WebSearchResponsesWriter) callFollowUpStream(ctx context.Context, messages []api.Message, tools api.Tools) (api.ChatResponse, bool, error) {
 	var final api.ChatResponse
+	var usage streamUsage
 	var content strings.Builder
 	var thinking strings.Builder
 	var role string
@@ -1102,6 +1134,7 @@ func (w *WebSearchResponsesWriter) callFollowUpStream(ctx context.Context, messa
 	outputStreamed := false
 
 	yield := func(response api.ChatResponse) error {
+		usage.observe(response.Metrics)
 		if isChatProgressOnly(response) {
 			return w.inner.WriteModelResponse(response)
 		}
@@ -1165,6 +1198,7 @@ func (w *WebSearchResponsesWriter) callFollowUpStream(ctx context.Context, messa
 		return api.ChatResponse{}, outputStreamed, err
 	}
 
+	usage.apply(&final.Metrics)
 	final.Message.Role = role
 	final.Message.Content = content.String()
 	final.Message.Thinking = thinking.String()

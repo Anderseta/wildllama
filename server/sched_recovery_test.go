@@ -37,6 +37,171 @@ func TestFreeSpaceIgnoresRunnerRetiredAfterSnapshot(t *testing.T) {
 	require.Equal(t, uint64(950), gpus[0].FreeMemory)
 }
 
+func TestSchedulerAdmissionDuringDriverRecovery(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "2")
+	s, old := idleFixture(t, 0)
+	device := ml.DeviceID{Library: "CUDA", ID: "0"}
+	old.discreteGPUs, old.gpus, old.vramSize = true, []ml.DeviceID{device}, 800
+	parked, release := make(chan struct{}), make(chan struct{})
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	s.lifetime, s.stopping = ctx, ctx.Done()
+	s.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{} }
+	s.getGpuFn = func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+		// The baseline still sees the resident runner. Hold the driver's
+		// recovery sample after removal until the test releases it.
+		if len(runners) != 0 && old.llama.(*mockLlm).closeCalled.Load() {
+			close(parked)
+			select {
+			case <-ctx.Done():
+			case <-release:
+			}
+		}
+		free := uint64(100)
+		select {
+		case <-release:
+			free = 900
+		default:
+		}
+		return []ml.DeviceInfo{{DeviceID: device, TotalMemory: 1000, FreeMemory: free}}
+	}
+	loaded := make(chan string, 3)
+	s.loadFn = func(req *LlmRequest, _ ml.SystemInfo, gpus []ml.DeviceInfo, _ bool) bool {
+		if len(gpus) != 0 && gpus[0].FreeMemory != 900 {
+			t.Errorf("admitted model with stale GPU memory: %d", gpus[0].FreeMemory)
+		}
+		loaded <- req.model.ModelPath
+		return false
+	}
+	removed, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(removed); s.unloadExpiredRunner(old) }()
+	go func() { defer close(done); s.processPending(ctx) }()
+	defer func() { stop(); <-removed; <-done }()
+	select {
+	case <-parked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("driver recovery did not start")
+	}
+
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	next := priorityFixture(request, "cancel", false, time.Now())
+	next.opts.NumGPU = -1
+	s.pendingReqCh <- next
+	select {
+	case name := <-loaded:
+		t.Fatalf("started %s before driver recovery", name)
+	case <-time.After(40 * time.Millisecond):
+	}
+	cancel()
+	s.pendingReqCh <- priorityFixture(ctx, "cpu", false, time.Now())
+	select {
+	case name := <-loaded:
+		require.Equal(t, "cpu", name)
+	case <-time.After(time.Second):
+		t.Fatal("cancelled GPU placement blocked CPU work")
+	}
+	next = priorityFixture(ctx, "gpu", false, time.Now())
+	next.opts.NumGPU = -1
+	s.pendingReqCh <- next
+	select {
+	case name := <-loaded:
+		t.Fatalf("started %s before driver recovery", name)
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case name := <-loaded:
+		require.Equal(t, "gpu", name)
+	case <-time.After(time.Second):
+		t.Fatal("placement remained blocked after driver recovery")
+	}
+}
+
+func TestSchedulerRefreshesPlacementAfterConcurrentUnload(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "3")
+	for _, duringScan := range []bool{true, false} {
+		s, old := idleFixture(t, 0)
+		survivor := &runnerRef{modelKey: "survivor", llama: &mockLlm{}}
+		s.loaded[survivor.modelKey] = survivor
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		s.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{} }
+		s.getGpuFn = func(_ context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+			free := uint64(900)
+			if len(runners) == 2 {
+				free = 100
+				if duringScan {
+					s.unloadExpiredRunner(old)
+				}
+			}
+			return []ml.DeviceInfo{{TotalMemory: 1000, FreeMemory: free}}
+		}
+		loaded := make(chan uint64, 1)
+		s.loadFn = func(_ *LlmRequest, _ ml.SystemInfo, gpus []ml.DeviceInfo, _ bool) bool {
+			if !duringScan && gpus[0].FreeMemory == 100 {
+				s.unloadExpiredRunner(old)
+				return true // the old estimate suggested another eviction
+			}
+			loaded <- gpus[0].FreeMemory
+			return false
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); s.processPending(ctx) }()
+		next := priorityFixture(ctx, "gpu", false, time.Now())
+		next.opts.NumGPU = -1
+		s.pendingReqCh <- next
+		select {
+		case free := <-loaded:
+			require.Equal(t, uint64(900), free)
+		case <-s.expiredCh:
+			t.Fatal("attempted redundant eviction after the other runner already unloaded")
+		case <-time.After(time.Second):
+			t.Fatal("pending request stalled")
+		}
+		stop()
+		<-done
+	}
+}
+
+func TestSchedulerRechecksPlacementBeforeConstruction(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "2")
+	s, old := idleFixture(t, 0)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	next := newScenarioRequest(t, ctx, "new-model", 1, nil, nil)
+	defer next.ctxDone()
+	next.req.opts.NumGPU = -1
+	s.getSystemInfoFn, s.newServerFn = getSystemInfoFn, next.newServer
+	s.getGpuFn = func(_ context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+		device := ml.DeviceID{Library: "CUDA", ID: "freed"}
+		if len(runners) != 0 {
+			device.ID = "old-sample"
+		}
+		return []ml.DeviceInfo{{DeviceID: device, TotalMemory: 1000, FreeMemory: 900}}
+	}
+	s.loadFn = func(req *LlmRequest, sys ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
+		// Expiration wins the registry lock just before construction.
+		if requireFull {
+			s.unloadExpiredRunner(old)
+		}
+		return s.load(req, sys, gpus, requireFull)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); s.processPending(ctx) }()
+	defer func() { stop(); <-done; s.unloadAllRunners() }()
+	s.pendingReqCh <- next.req
+	select {
+	case got := <-next.req.successCh:
+		require.Len(t, got.gpus, 1)
+		require.Equal(t, "freed", got.gpus[0].ID)
+	case err := <-next.req.errCh:
+		t.Fatal(err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("placement failed to retry after a concurrent unload")
+	}
+}
+
 func TestDiscoveryDeviceIDsDuringUnload(t *testing.T) {
 	dev := ml.DeviceID{Library: "CUDA", ID: "1"}
 	runner := &runnerRef{gpus: []ml.DeviceID{dev}}
