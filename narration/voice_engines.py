@@ -2,6 +2,7 @@
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
+from uuid import uuid4
 
 QWEN = "Qwen3-TTS-12Hz-1.7B-Base"
 INDEX = "IndexTTS-2"
@@ -56,7 +57,7 @@ class QwenVoice:
     @staticmethod
     def identity(file):
         stat = Path(file).stat()
-        return file, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        return file, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
     def _prompt(self, identity, transcript, read_reference):
         samples = read_reference(identity[0], None)
@@ -151,14 +152,18 @@ class IndexVoice:
         elif emotion in INDEX_EMOTIONS and strength > 0:
             vector = [float(label == emotion) for label in INDEX_EMOTIONS]
             options = {"emo_vector": vector, "emo_alpha": strength}
-        output = str(work / "index-output.wav")
+        # A normal return without output must not repeat the previous chunk.
+        output = work / f"index-output-{uuid4().hex}.wav"
         def on_progress(value, desc=""):
             label = "preparando a interpretação" if value < 0.1 else (
                 "processando o texto" if value < 0.2 else "sintetizando a fala" if value < 0.9 else "finalizando o áudio")
             report(float(value), label)
         self.model.gr_progress = on_progress
         try:
-            self.model.infer(spk_audio_prompt=base, text=text, output_path=output, verbose=False, **options)
+            self.model.infer(spk_audio_prompt=base, text=text, output_path=str(output), verbose=False, **options)
+            if not output.is_file() or not output.stat().st_size:
+                raise RuntimeError("O IndexTTS não produziu áudio para este trecho.")
+            return sf.read(str(output), dtype="float32")
         finally:
             self.model.gr_progress = None
-        return sf.read(output, dtype="float32")
+            output.unlink(missing_ok=True)
