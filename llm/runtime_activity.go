@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"strings"
 	"sync"
 	"time"
 )
@@ -221,13 +222,29 @@ func (w *StatusWriter) observeActivity(b []byte) {
 
 func (w *StatusWriter) captureLongDiagnostic(line []byte, carry int) {
 	detail, oom := w.pendingDiagnostic(line)
+	if carry > 0 && detail != "" {
+		cut := len(line) - carry
+		// Defer markers wholly inside the overlap. Match the same trailing
+		// padding rules as pendingDiagnostic, not the size of the raw tail.
+		if len(detail) <= len(bytes.TrimRight(line[cut:], " \t\r")) {
+			detail = ""
+		} else if oom {
+			start := w.statusTailStart
+			if at := memoryMarker().FindIndex(line[start:]); at != nil && start+at[0] >= cut {
+				detail, oom = w.pendingDiagnostic(line[:cut])
+			}
+		}
+	}
 	w.statusTailStart = 0
-	if len(detail) <= carry {
+	if detail == "" {
 		return
 	}
+	// The overlap and the fixed input chunk can start or end inside a rune.
+	// Discard only those fragments in the diagnostic. Forwarded bytes stay intact.
+	detail = strings.ToValidUTF8(boundedStatusDetail(detail), "")
 	w.lastErrMsg = joinStatusError(w.lastErrMsg, detail)
 	if oom {
-		w.recordMemoryFailure(joinStatusError("", detail))
+		w.recordMemoryFailure(detail)
 	}
 }
 
@@ -258,6 +275,7 @@ func (w *StatusWriter) finishLog() {
 }
 
 func (w *StatusWriter) recordMemoryFailure(detail string) {
+	detail = boundedStatusDetail(detail)
 	w.memoryErrorMu.Lock()
 	w.memoryErrorVersion++
 	w.memoryErrorMessage = detail

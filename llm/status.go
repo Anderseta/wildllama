@@ -3,8 +3,10 @@ package llm
 import (
 	"bytes"
 	"io"
+	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // StatusWriter is a writer that captures error messages from the llama runner process
@@ -45,7 +47,11 @@ func (w *StatusWriter) LastError() string {
 	// A child may exit without a final newline. Inspect that tail without
 	// committing a fragment each time the startup monitor polls.
 	detail, _ := w.pendingDiagnostic(w.activityTail)
-	return joinStatusError(w.lastErrMsg, detail)
+	msg := joinStatusError(w.lastErrMsg, detail)
+	if w.oversizedLine != 0 {
+		return strings.ToValidUTF8(msg, "")
+	}
+	return msg
 }
 
 func (w *StatusWriter) SetLastError(msg string) {
@@ -54,7 +60,7 @@ func (w *StatusWriter) SetLastError(msg string) {
 	}
 	w.activityMu.Lock()
 	defer w.activityMu.Unlock()
-	w.lastErrMsg = msg
+	w.lastErrMsg = boundedStatusDetail(msg)
 	w.statusTailStart = len(w.activityTail)
 }
 
@@ -68,9 +74,37 @@ func (w *StatusWriter) AppendError(msg string) {
 	w.lastErrMsg = joinStatusError(w.lastErrMsg, msg)
 }
 
+func statusBytes(s string, start, end int) string {
+	for start < end && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	for end > start && end < len(s) && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[start:end]
+}
+
+// A diagnostic can begin with the cause and end in a long tensor dump.
+// Preserve a memory marker even if it falls between the retained sections.
+func boundedStatusDetail(msg string) string {
+	if len(msg) <= maxCapturedErrorBytes {
+		return msg
+	}
+	const gap = " ... "
+	const keep = (maxCapturedErrorBytes - len(gap)) / 2
+	if at := memoryMarker().FindStringIndex(msg); at != nil && at[1] > keep && at[0] < len(msg)-keep {
+		start := min(max(0, at[0]-keep/2), len(msg)-maxCapturedErrorBytes)
+		return strings.Clone(statusBytes(msg, start, start+maxCapturedErrorBytes))
+	}
+	return statusBytes(msg, 0, keep) + gap + statusBytes(msg, len(msg)-keep, len(msg))
+}
+
 func joinStatusError(current, msg string) string {
 	if msg == "" {
 		return current
+	}
+	if len(msg) > maxCapturedErrorBytes {
+		return boundedStatusDetail(msg)
 	}
 	if current != "" {
 		msg = current + "\n" + msg
@@ -138,6 +172,16 @@ var recoverableOutOfMemorySubstrings = []string{
 	"retrying without pipeline parallelism",
 	expertCacheRetry,
 }
+
+// Only oversized records need the original byte offset of a case-insensitive
+// marker. Lowercasing the entire line can change the byte length of UTF-8.
+var memoryMarker = sync.OnceValue(func() *regexp.Regexp {
+	parts := make([]string, len(outOfMemorySubstrings))
+	for i, needle := range outOfMemorySubstrings {
+		parts[i] = regexp.QuoteMeta(needle)
+	}
+	return regexp.MustCompile("(?i)" + strings.Join(parts, "|"))
+})
 
 func IsOutOfMemory(err error) bool {
 	if err == nil {
@@ -215,7 +259,7 @@ func (w *StatusWriter) pendingDiagnostic(raw []byte) (string, bool) {
 		}
 	}
 
-	if errStart >= 0 {
+	if errStart >= 0 && (!oom || errStart == 0 || IsOutOfMemoryMessage(line[errStart:])) {
 		return line[errStart:], oom
 	}
 

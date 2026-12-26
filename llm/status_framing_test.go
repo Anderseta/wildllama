@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestStatusWriterReassemblesPipeDiagnostics(t *testing.T) {
@@ -68,6 +69,37 @@ func TestStatusWriterLongRecordBoundary(t *testing.T) {
 	w.finishLog()
 	if w.LastError() != "" || w.memoryFailureSince(0) != "" {
 		t.Fatal("oversized telemetry became an error")
+	}
+}
+
+func TestStatusWriterRetainsBoundedDiagnosticIdentity(t *testing.T) {
+	const marker = "out of memory"
+	for _, test := range []struct{ name, input string }{
+		{"long suffix", "CUDA error: " + marker + strings.Repeat("x", 12000)},
+		{"long padding", "CUDA error: " + marker + strings.Repeat(" ", 34000)},
+		{"overlap", strings.Repeat("x", 32700) + marker + strings.Repeat("x", 1024)},
+		{"middle", strings.Repeat("x", 14000) + marker + strings.Repeat("x", 21000)},
+		{"another marker", marker + " while reserving context, error: backend stopped"},
+		{"unicode", "CUDA error: " + marker + strings.Repeat("界", 4100)},
+		{"accented", strings.Repeat("á", 7500) + marker + strings.Repeat("ç", 3200)},
+		{"unicode across internal cut", "CUDA error: " + marker + strings.Repeat("界", 12000)},
+		{"unicode before overlap", strings.Repeat("界", 10911) + marker + strings.Repeat("ç", 512)},
+		{"padded overlap", strings.Repeat("x", 32600) + marker + strings.Repeat(" ", 520)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := NewStatusWriter(nil)
+			_, _ = io.WriteString(w, test.input)
+			if got := w.LastError(); !utf8.ValidString(got) || len(got) > maxCapturedErrorBytes {
+				t.Errorf("poll produced a malformed diagnostic of %d bytes", len(got))
+			}
+			_, _ = io.WriteString(w, "\n")
+			if got := w.LastError(); strings.Count(got, marker) != 1 || len(got) > maxCapturedErrorBytes || !utf8.ValidString(got) {
+				t.Errorf("diagnostic has %d markers in %d bytes", strings.Count(got, marker), len(got))
+			}
+			if got := w.memoryFailureSince(0); !IsOutOfMemoryMessage(got) || w.memoryFailureVersion() != 1 || len(got) > maxCapturedErrorBytes || !utf8.ValidString(got) {
+				t.Errorf("runtime saw %d errors, has cause=%t", w.memoryFailureVersion(), IsOutOfMemoryMessage(got))
+			}
+		})
 	}
 }
 
