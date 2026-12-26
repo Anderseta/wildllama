@@ -49,7 +49,7 @@ func (s *llamaServerRunner) batchJSON(ctx context.Context, route string, input a
 	if err != nil {
 		return err
 	}
-	response, err := s.httpClient().Do(req)
+	response, err := s.doNative(req)
 	if err != nil {
 		return err
 	}

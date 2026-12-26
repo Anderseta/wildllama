@@ -45,6 +45,9 @@ func (v *imageService) persistJobsLocked() error {
 		return err
 	}
 	v.jobs = jobs
+	for _, job := range jobs {
+		job.historyPending = false
+	}
 	return nil
 }
 
@@ -56,7 +59,7 @@ func (v *imageService) retainedJobsLocked() []*imageJob {
 		return v.jobs
 	}
 	for _, job := range v.jobs {
-		if job.canResumeVideo() || job.VideoRecordPending {
+		if job.canResumeVideo() || job.VideoRecordPending || job.historyPending {
 			remove--
 			if remove == 0 {
 				return v.jobs
@@ -65,7 +68,7 @@ func (v *imageService) retainedJobsLocked() []*imageJob {
 	}
 	kept := make([]*imageJob, 0, len(v.jobs))
 	for _, job := range v.jobs {
-		if remove > 0 && imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() && !job.VideoRecordPending {
+		if remove > 0 && imageTerminal(job.Status) && !job.executing && !job.canResumeVideo() && !job.VideoRecordPending && !job.historyPending {
 			remove--
 			continue
 		}
@@ -1454,6 +1457,31 @@ func (s *Server) prepareMediaShutdown(idleOnly bool, ticket string) error {
 	v := s.imageService()
 	v.shutdownMu.Lock()
 	defer v.shutdownMu.Unlock()
+	return v.prepareMediaShutdownLocked(idleOnly, ticket)
+}
+
+func (v *imageService) prepareDesktopShutdown(ctx context.Context, idleOnly bool, ticket string) error {
+	v.shutdownMu.Lock()
+	defer v.shutdownMu.Unlock()
+	// A disconnected caller may have waited behind another checkpoint.
+	// Never pause jobs or revoke the other caller's reservation in that case.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if v.shutdownTicket != "" && ticket != v.shutdownTicket {
+		return errMediaBusy
+	}
+	if err := v.prepareMediaShutdownLocked(idleOnly, ticket); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		v.abortMediaShutdownLocked(ticket)
+		return err
+	}
+	return nil
+}
+
+func (v *imageService) prepareMediaShutdownLocked(idleOnly bool, ticket string) error {
 	v.mu.Lock()
 	if v.closed {
 		v.mu.Unlock()
@@ -1503,7 +1531,17 @@ func (v *imageService) completeMediaShutdown(ticket string) error {
 	}
 	if ticket != "" {
 		v.shutdownTicket = ticket
-		v.shutdownTimer = time.AfterFunc(2*time.Minute, func() { v.abortMediaShutdown(ticket) })
+		// A timer already waiting for shutdownMu may outlive Stop. A retry
+		// with the same ticket owns a different timer and a fresh deadline.
+		var timer *time.Timer
+		timer = time.AfterFunc(2*time.Minute, func() {
+			v.shutdownMu.Lock()
+			defer v.shutdownMu.Unlock()
+			if v.shutdownTimer == timer {
+				v.abortMediaShutdownLocked(ticket)
+			}
+		})
+		v.shutdownTimer = timer
 	}
 	return nil
 }
@@ -1519,6 +1557,10 @@ func (v *imageService) clearShutdownTicket() {
 func (v *imageService) abortMediaShutdown(ticket string) bool {
 	v.shutdownMu.Lock()
 	defer v.shutdownMu.Unlock()
+	return v.abortMediaShutdownLocked(ticket)
+}
+
+func (v *imageService) abortMediaShutdownLocked(ticket string) bool {
 	if ticket == "" || ticket != v.shutdownTicket {
 		return false
 	}

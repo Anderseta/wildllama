@@ -247,6 +247,9 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 		// recovery record is also checked; an out-of-space failure stays visible.
 		if backupErr := writeImageJSON(path, job); backupErr != nil {
 			job.PersistenceError += "; recovery record failed: " + backupErr.Error()
+			job.historyPending = true
+		} else {
+			job.historyPending = false
 		}
 	} else {
 		_ = os.Remove(path)

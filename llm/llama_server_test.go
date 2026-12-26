@@ -1952,7 +1952,8 @@ func TestDecodeTokenizeResponse(t *testing.T) {
 		}
 		wantErr := json.Unmarshal([]byte(input), &want)
 		got, err := decodeTokenizeResponse([]byte(input))
-		if (err == nil) != (wantErr == nil) || (err == nil && !reflect.DeepEqual(got, want.Tokens)) {
+		// A missing or null top-level array cannot establish an empty prompt.
+		if (err == nil) != (wantErr == nil && want.Tokens != nil) || (err == nil && !reflect.DeepEqual(got, want.Tokens)) {
 			t.Errorf("%q returned %v (%v), want %v (%v)", input, got, err, want.Tokens, wantErr)
 		}
 	}

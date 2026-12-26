@@ -15,6 +15,70 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMediaShutdownRequiresOwningTicketAndLiveRequest(t *testing.T) {
+	s, v, r, _, _ := newImageTestService(t)
+	post := func(ticket string, cancelled bool) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/videos/prepare-shutdown", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Wildgoose-Shutdown", ticket)
+		if cancelled {
+			ctx, cancel := context.WithCancel(req.Context())
+			cancel()
+			req = req.WithContext(ctx)
+		}
+		r.ServeHTTP(w, req)
+		return w
+	}
+	jobCtx, cancel := context.WithCancel(v.ctx)
+	defer cancel()
+	post("gone", true)
+	require.NoError(t, jobCtx.Err(), "a disconnected client must not stop active work")
+	receipt := post("owner", false)
+	require.Equal(t, 200, receipt.Code)
+	require.JSONEq(t, `{"saved":true,"ticket":"owner"}`, receipt.Body.String())
+	require.Equal(t, 409, post("", false).Code)
+	require.Equal(t, 409, post("another", false).Code)
+	post("owner", true)
+	require.True(t, v.closed)
+	require.True(t, v.abortMediaShutdown("owner"))
+	require.False(t, v.closed)
+	require.JSONEq(t, `{"saved":true}`, post("", false).Body.String())
+	require.NoError(t, s.shutdownMedia())
+}
+
+func TestMediaShutdownCannotConfirmLostPause(t *testing.T) {
+	s, v, _, _, _ := newImageTestService(t)
+	job := pausedVideoFixture(v.root, "pending", "unused")
+	job.Video.History = nil
+	job.Status, job.Phase = "running", "sampling"
+	v.jobs = []*imageJob{job}
+	require.NoError(t, v.persistJobsLocked())
+	history := filepath.Join(v.root, "jobs.json")
+	recovery := filepath.Join(v.root, "job-state", job.ID+".json")
+	require.NoError(t, os.Rename(history, history+".old"))
+	require.NoError(t, os.Mkdir(history, 0700))
+	require.NoError(t, os.MkdirAll(recovery, 0700))
+	now := time.Now().UTC()
+	job.Status, job.Phase, job.FinishedAt = "paused", "paused", &now
+	v.persistImageJobStateLocked(job)
+	require.Contains(t, job.PersistenceError, "recovery record failed")
+	require.Error(t, s.prepareMediaShutdown(false, "first"))
+	require.False(t, v.closed)
+	require.True(t, job.canResumeVideo())
+	require.NoError(t, os.Remove(history))
+	require.NoError(t, os.Rename(history+".old", history))
+	require.NoError(t, s.prepareMediaShutdown(false, "retry"))
+	data, err := os.ReadFile(history)
+	require.NoError(t, err)
+	var jobs []imageJob
+	require.NoError(t, json.Unmarshal(data, &jobs))
+	require.Len(t, jobs, 1)
+	require.True(t, jobs[0].canResumeVideo())
+	require.Empty(t, jobs[0].PersistenceError)
+	require.True(t, v.abortMediaShutdown("retry"))
+}
+
 func TestMediaShutdownFailureReopensAdmission(t *testing.T) {
 	s, v, r, _, _ := newImageTestService(t)
 	r.Use(s.imageInferenceGate(), s.inferenceGuard())

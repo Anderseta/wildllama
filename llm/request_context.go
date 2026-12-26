@@ -36,6 +36,22 @@ func (s *llamaServerRunner) newNativePost(ctx context.Context, route string, bod
 	return req, nil
 }
 
+// Private runner routes return HTTP 200 for both JSON and SSE. A partial
+// reply can itself contain valid JSON or even a terminal SSE event. Never
+// treat those bytes as a completed operation. Leave error responses to the
+// route-specific handlers (including older runners' feature fallbacks).
+func (s *llamaServerRunner) doNative(req *http.Request) (*http.Response, error) {
+	res, err := s.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode < 400 && (res.StatusCode != http.StatusOK || len(res.Header.Values("Content-Range")) != 0) {
+		res.Body.Close()
+		return nil, fmt.Errorf("incomplete llama-server response to %s (HTTP %d)", req.URL.Path, res.StatusCode)
+	}
+	return res, nil
+}
+
 // Read one complete HTTP frame, including any late transport error.
 func decodeNativeReply(reader io.Reader, dst any, kind string) error {
 	decoder := json.NewDecoder(reader)

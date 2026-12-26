@@ -347,6 +347,19 @@ func (v *imageService) saveVideoCheckpoints() error {
 		job.checkpoint.Close()
 		job.checkpoint = nil
 	}
+	// A checkpoint alone cannot recover a pause before the first step, or
+	// recreate the request that owns it. Retry only double write failures.
+	if failures == nil {
+		for _, job := range v.jobs {
+			if !job.historyPending || !imageTerminal(job.Status) {
+				continue
+			}
+			v.persistImageJobStateLocked(job)
+			if job.historyPending {
+				return fmt.Errorf("não foi possível salvar o histórico de mídia: %s", job.PersistenceError)
+			}
+		}
+	}
 	return failures
 }
 
@@ -365,7 +378,10 @@ func (s *Server) videoShutdownHandler(c *gin.Context) {
 		c.JSON(200, gin.H{"reopened": s.imageService().abortMediaShutdown(ticket)})
 		return
 	}
-	if err := s.prepareMediaShutdown(c.GetHeader("X-Wildgoose-Idle-Only") == "1", ticket); err != nil {
+	if err := s.imageService().prepareDesktopShutdown(c.Request.Context(), c.GetHeader("X-Wildgoose-Idle-Only") == "1", ticket); err != nil {
+		if c.Request.Context().Err() != nil {
+			return
+		}
 		if errors.Is(err, errMediaBusy) {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "media_busy"})
 			return
@@ -373,11 +389,11 @@ func (s *Server) videoShutdownHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if ticket != "" && c.Request.Context().Err() != nil {
-		s.imageService().abortMediaShutdown(ticket)
-		return
+	receipt := gin.H{"saved": true}
+	if ticket != "" {
+		receipt["ticket"] = ticket
 	}
-	c.JSON(http.StatusOK, gin.H{"saved": true})
+	c.JSON(http.StatusOK, receipt)
 }
 
 func (s *Server) videoResumeHandler(c *gin.Context) {

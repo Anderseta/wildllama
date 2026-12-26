@@ -1905,7 +1905,7 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 		return ServerStatusError, fmt.Errorf("error creating health request: %v", err)
 	}
 
-	resp, err := s.httpClient().Do(req)
+	resp, err := s.doNative(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ServerStatusNotResponding, ctx.Err()
@@ -1936,17 +1936,19 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 		return ServerStatusError, fmt.Errorf("health unmarshal: %w", err)
 	}
 
+	// A loading or busy response also makes Ping succeed. Revalidate every
+	// status against the child that answered, including legacy 503 replies.
+	current, currentDone, _, closed := s.processSnapshot()
+	if closed || current != cmd || currentDone != done {
+		return ServerStatusError, errRunnerClosed
+	}
+	if state := exitedProcessState(cmd, done); state != nil {
+		return ServerStatusError, fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(state.ExitCode()), s.lastErrMsg())
+	}
 	switch result.Status {
 	case "ok":
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 || result.Error != nil {
+		if resp.StatusCode != http.StatusOK || result.Error != nil {
 			return ServerStatusError, fmt.Errorf("llama-server health returned HTTP %d: %s", resp.StatusCode, body)
-		}
-		current, currentDone, _, closed := s.processSnapshot()
-		if closed || current != cmd || currentDone != done {
-			return ServerStatusError, errRunnerClosed
-		}
-		if state := exitedProcessState(cmd, done); state != nil {
-			return ServerStatusError, fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(state.ExitCode()), s.lastErrMsg())
 		}
 		return ServerStatusReady, nil
 	case "loading model":
@@ -2138,7 +2140,7 @@ type llamaServerCompletionRequest struct {
 	ReturnProgress      bool            `json:"return_progress,omitempty"`
 	ResponseFields      []string        `json:"response_fields,omitempty"`
 	NPredict            int             `json:"n_predict"`
-	NKeep               int             `json:"n_keep,omitempty"`
+	NKeep               int             `json:"n_keep"` // zero resets a resident runner's launch-time --keep
 	Temperature         float32         `json:"temperature"`
 	TopK                int             `json:"top_k"`
 	TopP                float32         `json:"top_p"`
@@ -2181,7 +2183,7 @@ func (s *llamaServerRunner) convertSchemaGrammar(ctx context.Context, schema jso
 		return "", fmt.Errorf("error creating grammar request: %w", err)
 	}
 	memoryVersion := s.status.memoryFailureVersion()
-	res, err := s.httpClient().Do(serverReq)
+	res, err := s.doNative(serverReq)
 	if err != nil {
 		return "", fmt.Errorf("llama-server grammar request failed: %w", err)
 	}
@@ -2355,7 +2357,7 @@ func (t llamaServerTimings) promptEvalCount() int {
 
 type llamaServerApplyTemplateResponse struct {
 	requestBody []byte            // owned by the request, only for accepted native preparations
-	Prompt      string            `json:"prompt"`
+	Prompt      *string           `json:"prompt"`
 	TokenCount  *int              `json:"token_count"`
 	Prepared    bool              `json:"prepared"`
 	Error       *nativeReplyError `json:"error"`
@@ -2486,7 +2488,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return fmt.Errorf("error creating completion request: %w", err)
 	}
 
-	res, err := s.httpClient().Do(serverReq)
+	res, err := s.doNative(serverReq)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -2697,7 +2699,10 @@ func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
 
 func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatRequest) (string, error) {
 	response, err := s.applyChatTemplate(ctx, req, false, "", 0)
-	return response.Prompt, err
+	if err != nil {
+		return "", err
+	}
+	return *response.Prompt, nil
 }
 
 // CountChatInput uses the same multimodal parser as generation. Its result
@@ -2718,7 +2723,7 @@ func (s *llamaServerRunner) CountChatInput(ctx context.Context, req ChatRequest)
 	if err != nil {
 		return 0, false, err
 	}
-	res, err := s.httpClient().Do(httpReq)
+	res, err := s.doNative(httpReq)
 	if err != nil {
 		return 0, false, err
 	}
@@ -2751,7 +2756,7 @@ func (s *llamaServerRunner) ApplyChatTemplateWithTokenCount(ctx context.Context,
 		return "", 0, err
 	}
 	count, err := s.chatTemplateTokenCount(ctx, response)
-	return response.Prompt, count, err
+	return *response.Prompt, count, err
 }
 
 // PrepareChatTemplateWithTokenCount supports existing callers that submit the
@@ -2815,7 +2820,7 @@ func (s *llamaServerRunner) chatTemplateTokenCount(ctx context.Context, response
 		}
 		return *response.TokenCount, nil
 	}
-	return s.tokenCount(ctx, response.Prompt, true)
+	return s.tokenCount(ctx, *response.Prompt, true)
 }
 
 const preparedChatHeader = "X-Wildllama-Chat-Preparation"
@@ -2852,7 +2857,7 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 	}
 
 	memoryVersion := s.status.memoryFailureVersion()
-	res, err := s.httpClient().Do(serverReq)
+	res, err := s.doNative(serverReq)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return llamaServerApplyTemplateResponse{}, err
@@ -2872,6 +2877,11 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 	var lsResp llamaServerApplyTemplateResponse
 	if err := json.Unmarshal(bodyBytes, &lsResp); err != nil {
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("error unmarshalling llama-server template response: %w", err)
+	}
+	// Preparations can return only a count, including when the candidate
+	// exceeded the budget. All other responses need a real rendered prompt.
+	if lsResp.Prompt == nil && (!prepare || lsResp.TokenCount == nil) {
+		return llamaServerApplyTemplateResponse{}, errors.New("llama-server template response missing prompt")
 	}
 
 	if prepare && lsResp.Prepared && lsResp.TokenCount != nil && len(wire) <= 1<<20 {
@@ -2947,7 +2957,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		serverReq.Header.Set(preparedChatHeader, key)
 	}
 
-	res, err := s.httpClient().Do(serverReq)
+	res, err := s.doNative(serverReq)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -3541,7 +3551,7 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 		return nil, 0, fmt.Errorf("error creating embed request: %w", err)
 	}
 
-	resp, err := s.httpClient().Do(r)
+	resp, err := s.doNative(r)
 	if err != nil {
 		return nil, 0, fmt.Errorf("do embedding request: %w", err)
 	}
@@ -3787,6 +3797,12 @@ type nativeTokenReply struct {
 }
 
 func parseTokenizeResponse(body []byte, forward bool) (nativeTokenReply, error) {
+	return decodeNativeTokens(body, forward, false)
+}
+
+// Token counts and ID lists share one envelope. Legacy runners can return
+// IDs for a count-only request. When both fields are present, they must agree.
+func decodeNativeTokens(body []byte, forward, countOnly bool) (nativeTokenReply, error) {
 	// For short prompts the normal encoder is cheaper than splitting the body.
 	if len(body) < 4096 {
 		forward = false
@@ -3803,9 +3819,19 @@ func parseTokenizeResponse(body []byte, forward bool) (nativeTokenReply, error) 
 	var result struct {
 		Error  *nativeReplyError `json:"error"`
 		Tokens nativeTokenIDs    `json:"tokens"`
+		Count  *int              `json:"count"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return nativeTokenReply{}, err
+	}
+	if result.Tokens == nil {
+		if countOnly && result.Count != nil && *result.Count >= 0 {
+			return nativeTokenReply{count: *result.Count}, nil
+		}
+		return nativeTokenReply{}, errors.New("llama-server tokenization response missing tokens")
+	}
+	if result.Count != nil && *result.Count != len(result.Tokens) {
+		return nativeTokenReply{}, errors.New("inconsistent token count from llama-server")
 	}
 	return nativeTokenReply{ids: result.Tokens, count: len(result.Tokens)}, nil
 }
@@ -3879,7 +3905,7 @@ func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addS
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.httpClient().Do(r)
+	resp, err := s.doNative(r)
 	if err != nil {
 		return nil, err
 	}
@@ -3916,7 +3942,7 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 	if err != nil {
 		return "", err
 	}
-	resp, err := s.httpClient().Do(r)
+	resp, err := s.doNative(r)
 	if err != nil {
 		return "", err
 	}

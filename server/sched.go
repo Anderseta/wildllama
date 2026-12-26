@@ -442,13 +442,21 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			}
 			var runnerToExpire *runnerRef
 			pendingKey := schedulerModelKey(pending.model)
+			// Explicit CPU work must not wait on the GPU driver just to
+			// discover the default capacity. Defer the device count until
+			// the first GPU placement, keeping the CPU-only limit until then.
+			placementLimit := maxRunners
+			if placementLimit == 0 && pending.opts.NumGPU == 0 {
+				placementLimit = uint(defaultModelsPerGPU)
+				s.runnerLimit.Store(uint64(placementLimit))
+			}
 			s.loadedMu.Lock()
 			runner := s.loaded[pendingKey]
 			loadedCount := len(s.loaded)
 			placement := s.loadedSnapshot.Load()
 			recovering := s.recovering
 			var runnersSnapshot []ml.FilteredRunnerDiscovery
-			if runner == nil {
+			if runner == nil && pending.opts.NumGPU != 0 {
 				runnersSnapshot = make([]ml.FilteredRunnerDiscovery, 0, loadedCount)
 				for _, r := range s.loaded {
 					runnersSnapshot = append(runnersSnapshot, r)
@@ -487,14 +495,14 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					break
 				}
 				continue
-			} else if maxRunners > 0 && loadedCount >= int(maxRunners) {
+			} else if placementLimit > 0 && uint(loadedCount) >= placementLimit {
 				slog.Debug("max runners achieved, unloading one to make room", "runner_count", loadedCount)
 				runnerToExpire = s.availableRunnerToUnload(ctx, pending.ctx, loadedCount)
 			} else {
 				// Either no models are loaded or below envconfig.MaxRunners
 				// Get a refreshed GPU list
-				var gpus []ml.DeviceInfo
-				if pending.opts.NumGPU != 0 || maxRunners == 0 {
+				gpus := []ml.DeviceInfo{}
+				if pending.opts.NumGPU != 0 {
 					logutil.Trace("refreshing GPU list", "model", pending.model.ModelPath)
 					scanCtx, cancelScan := context.WithCancel(pending.ctx)
 					stop := context.AfterFunc(ctx, cancelScan)
@@ -510,10 +518,10 @@ func (s *Scheduler) processPending(ctx context.Context) {
 						maxRunners = uint(defaultModelsPerGPU * max(len(gpus), 1))
 						s.runnerLimit.Store(uint64(maxRunners))
 						slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", maxRunners, "gpu_count", len(gpus))
+						if uint(loadedCount) >= maxRunners {
+							continue // CPU runners may already occupy every slot
+						}
 					}
-				}
-				if pending.opts.NumGPU == 0 {
-					gpus = []ml.DeviceInfo{}
 				}
 				logutil.Trace("refreshing system information", "model", pending.model.ModelPath)
 				systemInfo := s.getSystemInfoFn()

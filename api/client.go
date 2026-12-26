@@ -42,10 +42,11 @@ type Client struct {
 	http *http.Client
 }
 
+const maxDiagnostic = 64 << 10
+
 // Read the diagnostic as a single HTTP entity, even for a streaming request.
 // Reverse proxies sometimes send a formatted JSON object or a long HTML page.
 func responseError(resp *http.Response, stream bool) error {
-	const maxDiagnostic = 64 << 10
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
 	if err != nil {
 		// The headers are authoritative even when the diagnostic was cut off.
@@ -62,6 +63,8 @@ func responseError(resp *http.Response, stream bool) error {
 	if len(body) > maxDiagnostic {
 		detail.Message = string(body[:maxDiagnostic]) + "…"
 	} else if err := json.Unmarshal(body, &detail); err != nil {
+		// Unmarshal can fill individual fields before a later type mismatch.
+		detail.SigninURL = ""
 		detail.Message = string(bytes.TrimSpace(body))
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
@@ -164,10 +167,82 @@ func (c *Client) request(ctx context.Context, method, path string, reqData any, 
 		request.Header.Set("Authorization", token)
 	}
 
-	return c.http.Do(request)
+	client := c.http
+	if method == http.MethodPost || method == http.MethodDelete {
+		// net/http rewrites 301/302/303 into GET, so a landing page could
+		// acknowledge a write that never ran. Keep same-method redirects
+		// and any caller-supplied policy without changing the shared client.
+		local := *client
+		local.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if next.Method != method {
+				return http.ErrUseLastResponse
+			}
+			if check := c.http.CheckRedirect; check != nil {
+				return check(next, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		client = &local
+	}
+	resp, err := client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	// The synchronous API never requests byte ranges or polls a 202 job.
+	// Do not consume a partial stream, even if it contains a terminal frame.
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+		(resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusPartialContent || len(resp.Header.Values("Content-Range")) > 0) {
+		resp.Body.Close()
+		return nil, StatusError{StatusCode: resp.StatusCode, Status: resp.Status, ErrorMessage: "incomplete HTTP response"}
+	}
+	return resp, nil
 }
 
 var errEmptyResponse = fmt.Errorf("empty JSON response: %w", io.ErrUnexpectedEOF)
+
+// A proxy can preserve the API error document while rewriting the status to
+// 200. Only an error at the top level applies to the operation.
+func checkResultError(body []byte) error {
+	var envelope struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return err
+	}
+	if envelope.Error != "" {
+		return errors.New(envelope.Error)
+	}
+	return nil
+}
+
+func drainAcknowledgement(resp *http.Response) error {
+	if resp.Body == http.NoBody {
+		return nil
+	}
+	if media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); media != "application/json" {
+		// Preserve legacy text acknowledgements and transport errors without
+		// allocating a response-sized buffer.
+		_, err := io.Copy(io.Discard, resp.Body)
+		return err
+	}
+	// These operations have no result payload. Inspect a bounded diagnostic
+	// and never turn an incomplete JSON document into success.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > maxDiagnostic {
+		return errors.New("oversized JSON acknowledgement")
+	}
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || (body[0] != '{' && json.Valid(body)) {
+		return nil
+	}
+	return checkResultError(body)
+}
 
 func (c *Client) do(ctx context.Context, method, path string, reqData, respData any) error {
 	respObj, err := c.request(ctx, method, path, reqData, "application/json")
@@ -180,11 +255,7 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 		return responseError(respObj, false)
 	}
 	if respData == nil {
-		// Drain successful acknowledgements without retaining a response-sized
-		// allocation. Reading to EOF still permits HTTP connection reuse and
-		// propagates body read errors (including request cancellation).
-		_, err := io.Copy(io.Discard, respObj.Body)
-		return err
+		return drainAcknowledgement(respObj)
 	}
 
 	respBody, err := io.ReadAll(respObj.Body)
@@ -198,6 +269,12 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 	}
 	if bytes.Equal(respBody, []byte("null")) {
 		return errors.New("expected JSON result, received null")
+	}
+	// Avoid a second JSON pass over large embeddings and model metadata.
+	if bytes.Contains(respBody, []byte(`"error"`)) {
+		if err := checkResultError(respBody); err != nil {
+			return err
+		}
 	}
 	return json.Unmarshal(respBody, respData)
 }
@@ -604,8 +681,7 @@ func (c *Client) CreateBlob(ctx context.Context, digest string, r io.Reader) err
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return responseError(resp, false)
 	}
-	_, err = io.Copy(io.Discard, resp.Body)
-	return err
+	return drainAcknowledgement(resp)
 }
 
 type sizedBlobReader struct {

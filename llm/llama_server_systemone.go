@@ -49,7 +49,7 @@ func (s *llamaServerRunner) SystemOne(ctx context.Context, state, questions json
 		return nil, nil, err
 	}
 	memoryVersion := s.status.memoryFailureVersion()
-	res, err := s.httpClient().Do(req)
+	res, err := s.doNative(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()

@@ -123,6 +123,142 @@ func TestNativeRequiredFieldsAllowExplicitEmptyResults(t *testing.T) {
 	}
 }
 
+type nativeReplyFixture func(*http.Request) (*http.Response, error)
+
+func (f nativeReplyFixture) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	return f(req)
+}
+
+func TestNativeResponseRejectsIncompleteSuccess(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+	}{
+		{"partial", 206}, {"accepted", 202}, {"range", 200}, {"not modified", 304},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var bodies []*streamFixtureBody
+			r := &llamaServerRunner{sem: semaphore.NewWeighted(1)}
+			r.client = &http.Client{Transport: nativeReplyFixture(func(*http.Request) (*http.Response, error) {
+				const reply = `{"status":"ok","tokens":[1],"count":1,"tokens_batch":[[1]],
+					"data":[{"embedding":[1]}],"prompt":"partial","input_tokens":1,"content":"partial",
+					"n_written":1,"generation_settings/grammar":"partial"}`
+				body := &streamFixtureBody{Reader: strings.NewReader(reply)}
+				bodies = append(bodies, body)
+				resp := &http.Response{StatusCode: test.status, Body: body}
+				if test.status == 200 {
+					resp.Header = http.Header{"Content-Range": {"bytes 0-15/500"}}
+				}
+				return resp, nil
+			})}
+			ctx := t.Context()
+			_, health := r.getServerStatus(ctx)
+			_, tokenize := r.Tokenize(ctx, "hello")
+			_, batch := r.TokenizeBatch(ctx, []string{"hello"})
+			_, _, embedding := r.Embedding(ctx, "hello", nil)
+			_, detokenize := r.Detokenize(ctx, []int{1})
+			_, input := r.ApplyChatTemplate(ctx, ChatRequest{})
+			_, _, count := r.CountChatInput(ctx, ChatRequest{})
+			_, grammar := r.convertSchemaGrammar(ctx, json.RawMessage("{}"))
+			r.launch.handoff = &imageHandoffConfig{}
+			_, slot := r.handoffAction(ctx, "save")
+			for name, err := range map[string]error{
+				"health": health, "tokenize": tokenize, "batch": batch, "embedding": embedding,
+				"detokenize": detokenize, "input": input, "count": count, "grammar": grammar, "slot": slot,
+			} {
+				if err == nil {
+					t.Errorf("%s accepted incomplete reply", name)
+				}
+			}
+			for i, body := range bodies {
+				if body.closes.Load() != 1 {
+					t.Errorf("body %d closed %d times", i, body.closes.Load())
+				}
+			}
+			if !r.sem.TryAcquire(1) {
+				t.Fatal("leaked embedding slot")
+			}
+			r.sem.Release(1)
+		})
+	}
+	for _, chat := range []bool{true, false} {
+		stream := "data: {\"stop\":true}\n\n"
+		if chat {
+			stream = "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\ndata: [DONE]\n\n"
+		}
+		done, err := runStreamFixture(t, t.Context(), chat, 206, strings.NewReader(stream), nil)
+		if done || err == nil {
+			t.Errorf("partial stream reported success chat=%t done=%t err=%v", chat, done, err)
+		}
+	}
+}
+
+func TestNativeMissingPromptAndCountCannotSizeContext(t *testing.T) {
+	for _, reply := range []tokenBatchReply{`{}`, `null`, `{"prompt":null,"prepared":true}`, `{"tokens":null}`} {
+		r := &llamaServerRunner{client: &http.Client{Transport: reply}}
+		if _, err := r.ApplyChatTemplate(t.Context(), ChatRequest{}); err == nil {
+			t.Errorf("missing template accepted %s", reply)
+		}
+		if _, err := r.Tokenize(t.Context(), "input"); err == nil {
+			t.Errorf("missing tokens accepted %s", reply)
+		}
+		if _, err := r.TokenCount(t.Context(), "input"); err == nil {
+			t.Errorf("missing count accepted %s", reply)
+		}
+	}
+	for _, reply := range []tokenBatchReply{`{"tokens":[4],"count":7}`, `{"count":7,"tokens":[4]}`, `{"tokens":[1],"count":-1}`} {
+		r := &llamaServerRunner{client: &http.Client{Transport: reply}}
+		if _, err := r.TokenCount(t.Context(), "input"); err == nil {
+			t.Errorf("conflicting count accepted %s", reply)
+		}
+	}
+	r := &llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(`{"prepared":false,"token_count":45}`)}}
+	if n, submit, err := r.PrepareChatSnapshot(t.Context(), ChatRequest{}, "test", 20); err != nil || n != 45 || submit != nil {
+		t.Errorf("legitimate oversized reply lost n=%d err=%v", n, err)
+	}
+	r.client.Transport = tokenBatchReply(`{"tokens":[],"prompt":"","count":0}`)
+	if prompt, err := r.ApplyChatTemplate(t.Context(), ChatRequest{}); err != nil || prompt != "" {
+		t.Errorf("empty template failed %v", err)
+	}
+	if tokens, err := r.Tokenize(t.Context(), ""); err != nil || len(tokens) != 0 {
+		t.Errorf("empty input failed %v", err)
+	}
+}
+
+func TestNativeReusableRunnerResetsNumKeep(t *testing.T) {
+	for _, prompt := range []any{"normal prompt", compactCompletionTokens(`{"tokens":[1,2,3]}`)} {
+		buf, err := encodeNativeCompletion(llamaServerCompletionRequest{Prompt: prompt, NKeep: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var opts struct {
+			NKeep int `json:"n_keep"`
+		}
+		opts.NKeep = 1024 // a previous request set the launch-time --keep option
+		if err := json.Unmarshal(buf.Bytes(), &opts); err != nil || opts.NKeep != 0 {
+			t.Errorf("old n_keep=%d inherited: %v", opts.NKeep, err)
+		}
+	}
+}
+
+func TestNativeStaleBusyProbeCannotKeepRunnerAlive(t *testing.T) {
+	for _, payload := range []string{`{"status":"no slot available"}`, `{"error":{"message":"loading model"}}`} {
+		r := &llamaServerRunner{}
+		r.client = &http.Client{Transport: nativeReplyFixture(func(*http.Request) (*http.Response, error) {
+			r.processMu.Lock()
+			r.closed = true
+			r.processMu.Unlock()
+			return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(payload))}, nil
+		})}
+		if err := r.Ping(t.Context()); !errors.Is(err, errRunnerClosed) {
+			t.Errorf("stale probe reported healthy: %v", err)
+		}
+	}
+}
+
 type redirectFixture struct{ calls int }
 
 func (tr *redirectFixture) RoundTrip(req *http.Request) (*http.Response, error) {

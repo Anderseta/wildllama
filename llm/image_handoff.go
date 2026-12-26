@@ -198,7 +198,7 @@ func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action st
 	if err != nil {
 		return 0, err
 	}
-	res, err := s.httpClient().Do(req)
+	res, err := s.doNative(req)
 	if err != nil {
 		return 0, err
 	}

@@ -172,6 +172,155 @@ func TestClientUnfollowedRedirectCannotAcknowledgeWork(t *testing.T) {
 	}
 }
 
+func TestClientIncompleteAcknowledgement(t *testing.T) {
+	operations := map[string]func(*Client) error{
+		"list":      func(c *Client) error { _, err := c.List(t.Context()); return err },
+		"copy":      func(c *Client) error { _, err := c.Copy(t.Context(), &CopyRequest{}); return err },
+		"delete":    func(c *Client) error { return c.Delete(t.Context(), &DeleteRequest{}) },
+		"post-blob": func(c *Client) error { return c.CreateBlob(t.Context(), "digest", strings.NewReader("data")) },
+		"head-blob": func(c *Client) error { _, err := c.HeadBlob(t.Context(), "digest"); return err },
+		"pull": func(c *Client) error {
+			return c.Pull(t.Context(), &PullRequest{}, func(ProgressResponse) error { t.Error("unconfirmed progress"); return nil })
+		},
+		"chat": func(c *Client) error {
+			return c.Chat(t.Context(), &ChatRequest{}, func(ChatResponse) error { t.Error("unconfirmed tokens"); return nil })
+		},
+	}
+	for _, code := range []int{http.StatusAccepted, http.StatusPartialContent, http.StatusOK} {
+		for operation, invoke := range operations {
+			t.Run(fmt.Sprintf("%s/%d", operation, code), func(t *testing.T) {
+				body := &transportTestBody{reader: strings.NewReader(`{"status":"success","done":true}`)}
+				c := transportTestClient(code, body)
+				if code == http.StatusOK {
+					c.http.Transport = withResponseHeader(c.http.Transport, "Content-Range", "bytes 0-31/300")
+				}
+				var failure StatusError
+				if err := invoke(c); !errors.As(err, &failure) || failure.StatusCode != code || !body.closed {
+					t.Fatalf("got %v, closed=%t", err, body.closed)
+				}
+			})
+		}
+	}
+}
+
+func withResponseHeader(next http.RoundTripper, key, value string) http.RoundTripper {
+	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := next.RoundTrip(req)
+		if err == nil {
+			resp.Header.Set(key, value)
+		}
+		return resp, err
+	})
+}
+
+func TestClientRedirectMustPreserveOperation(t *testing.T) {
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		for _, method := range []string{"POST", "DELETE"} {
+			t.Run(fmt.Sprintf("%s/%d", method, code), func(t *testing.T) {
+				calls := 0
+				hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					calls++
+					if req.Method != method {
+						t.Errorf("%s changed to %s", method, req.Method)
+					}
+					resp := &http.Response{Request: req, Body: http.NoBody, StatusCode: http.StatusOK, Header: make(http.Header)}
+					if calls == 1 {
+						resp.StatusCode = code
+						resp.Header.Set("Location", "/destination")
+					}
+					return resp, nil
+				})}
+				c := NewClient(&url.URL{Scheme: "http", Host: "localhost"}, hc)
+				err := c.do(t.Context(), method, "/api/test", struct{}{}, nil)
+				if code == 307 || code == 308 {
+					if err != nil || calls != 2 {
+						t.Fatalf("valid redirect failed: %v, calls=%d", err, calls)
+					}
+				} else {
+					var status StatusError
+					if !errors.As(err, &status) || status.StatusCode != code || calls != 1 {
+						t.Fatalf("unexpected completion: %v, calls=%d", err, calls)
+					}
+				}
+				if hc.CheckRedirect != nil {
+					t.Fatal("modified caller's HTTP client")
+				}
+			})
+		}
+	}
+}
+
+func TestClientAcknowledgementErrorJSON(t *testing.T) {
+	for _, operation := range []string{"list", "copy", "delete", "blob"} {
+		t.Run(operation, func(t *testing.T) {
+			body := &transportTestBody{reader: strings.NewReader(`{"error":"disk full"}`)}
+			c := transportTestClient(200, body)
+			c.http.Transport = withResponseHeader(c.http.Transport, "Content-Type", "application/json; charset=utf-8")
+			var err error
+			switch operation {
+			case "list":
+				_, err = c.List(t.Context())
+			case "copy":
+				_, err = c.Copy(t.Context(), &CopyRequest{})
+			case "delete":
+				err = c.Delete(t.Context(), &DeleteRequest{})
+			case "blob":
+				err = c.CreateBlob(t.Context(), "digest", strings.NewReader("data"))
+			}
+			if err == nil || !strings.Contains(err.Error(), "disk full") || !body.closed {
+				t.Fatalf("got %v, closed=%t", err, body.closed)
+			}
+		})
+	}
+	body := &transportTestBody{reader: strings.NewReader(`{"model_info":{"error":"nested"}}`)}
+	if _, err := transportTestClient(200, body).Show(t.Context(), &ShowRequest{}); err != nil {
+		t.Fatalf("nested key in valid model metadata rejected: %v", err)
+	}
+}
+
+func TestClientJSONAcknowledgementRequiresWholeDocument(t *testing.T) {
+	for _, tc := range []struct {
+		name, wire string
+		bad        bool
+	}{
+		{"empty", "", false},
+		{"legacy null", "null", false},
+		{"ordinary success", `{"status":"success"}`, false},
+		{"truncated", `{"erro`, true},
+		{"trailing", `{} {}`, true},
+		{"oversized error", `{"error":"` + strings.Repeat("x", 70<<10) + `"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &transportTestBody{reader: strings.NewReader(tc.wire)}
+			client := transportTestClient(200, body)
+			client.http.Transport = withResponseHeader(client.http.Transport, "Content-Type", "application/json")
+			err := client.Signout(t.Context())
+			if (err != nil) != tc.bad || !body.closed || body.read > (64<<10)+1 {
+				t.Fatalf("got %v, closed=%t, read=%d", err, body.closed, body.read)
+			}
+		})
+	}
+}
+
+func TestClientSameMethodRedirectKeepsCallerPolicy(t *testing.T) {
+	denied := errors.New("redirect declined")
+	c := transportTestClient(http.StatusTemporaryRedirect, http.NoBody)
+	c.http.Transport = withResponseHeader(c.http.Transport, "Location", "/replacement")
+	c.http.CheckRedirect = func(*http.Request, []*http.Request) error { return denied }
+	if _, err := c.Copy(t.Context(), &CopyRequest{}); !errors.Is(err, denied) {
+		t.Fatalf("ignored caller redirect policy: %v", err)
+	}
+}
+
+func TestClientInvalidAuthResponseDropsPartialFields(t *testing.T) {
+	body := &transportTestBody{reader: strings.NewReader(`{"signin_url":"https://example.com/partial","error":{}}`)}
+	_, err := transportTestClient(http.StatusUnauthorized, body).List(t.Context())
+	var auth AuthorizationError
+	if !errors.As(err, &auth) || auth.SigninURL != "" || !body.closed {
+		t.Fatalf("invalid authorization response: %+v, closed=%t", auth, body.closed)
+	}
+}
+
 func TestClientErrorResponsePreservesStatusAndReadFailure(t *testing.T) {
 	body := &transportTestBody{reader: io.MultiReader(strings.NewReader("part"), testBrokenBody{})}
 	err := transportTestClient(http.StatusServiceUnavailable, body).Delete(t.Context(), &DeleteRequest{})

@@ -23,7 +23,7 @@ func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire []b
 		return nil, err
 	}
 	req.Header.Set("X-WildLlama-Checkpoint-Tokens", "1")
-	response, err := s.httpClient().Do(req)
+	response, err := s.doNative(req)
 	if err != nil {
 		return nil, err
 	}

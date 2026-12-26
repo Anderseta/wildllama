@@ -37,6 +37,89 @@ func TestFreeSpaceIgnoresRunnerRetiredAfterSnapshot(t *testing.T) {
 	require.Equal(t, uint64(950), gpus[0].FreeMemory)
 }
 
+func TestSchedulerCPUOnlyDefersAutomaticGPUDiscovery(t *testing.T) {
+	type placement struct {
+		scans, devices int
+		limit          uint64
+	}
+	for _, tc := range []struct {
+		limit    string
+		cpu, gpu uint64
+	}{{"0", 3, 6}, {"2", 2, 2}} {
+		t.Run(tc.limit, func(t *testing.T) {
+			t.Setenv("OLLAMA_MAX_LOADED_MODELS", tc.limit)
+			ctx, cancel := context.WithCancel(t.Context())
+			s := InitScheduler(ctx)
+			scans := 0
+			s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+				scans++
+				return []ml.DeviceInfo{{}, {}}
+			}
+			s.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{} }
+			loaded := make(chan placement, 1)
+			s.loadFn = func(_ *LlmRequest, _ ml.SystemInfo, gpus []ml.DeviceInfo, _ bool) bool {
+				loaded <- placement{scans, len(gpus), s.runnerLimit.Load()}
+				return false
+			}
+			done := make(chan struct{})
+			go func() { defer close(done); s.processPending(ctx) }()
+			defer func() { cancel(); <-done }()
+			check := func(name string, numGPU int, want placement) {
+				t.Helper()
+				req := priorityFixture(ctx, name, false, time.Now())
+				req.opts.NumGPU = numGPU
+				s.pendingReqCh <- req
+				select {
+				case got := <-loaded:
+					require.Equal(t, want, got)
+				case <-time.After(time.Second):
+					t.Fatal("placement stalled")
+				}
+			}
+			check("cpu", 0, placement{0, 0, tc.cpu})
+			check("gpu", -1, placement{1, 2, tc.gpu})
+			check("cpu-again", 0, placement{1, 0, tc.gpu})
+		})
+	}
+}
+
+func TestSchedulerCPUOnlyPreservesAutomaticCapacity(t *testing.T) {
+	for _, numGPU := range []int{0, -1} {
+		t.Setenv("OLLAMA_MAX_LOADED_MODELS", "0")
+		s, old := idleFixture(t, 0)
+		for _, name := range []string{"second", "third"} {
+			s.loaded[name] = &runnerRef{modelKey: name, Options: old.Options, llama: &mockLlm{}}
+		}
+		s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+			if numGPU == 0 {
+				t.Error("CPU-only placement called GPU discovery")
+			}
+			return []ml.DeviceInfo{{}}
+		}
+		s.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{} }
+		loaded := make(chan struct{}, 1)
+		s.loadFn = func(*LlmRequest, ml.SystemInfo, []ml.DeviceInfo, bool) bool {
+			loaded <- struct{}{}
+			return false
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); s.processPending(ctx) }()
+		req := priorityFixture(ctx, "fourth", false, time.Now())
+		req.opts.NumGPU = numGPU
+		s.pendingReqCh <- req
+		select {
+		case <-s.expiredCh:
+		case <-loaded:
+			t.Error("admitted a fourth runner before freeing a slot")
+		case <-time.After(time.Second):
+			t.Error("placement stalled")
+		}
+		cancel()
+		<-done
+	}
+}
+
 func TestSchedulerAdmissionDuringDriverRecovery(t *testing.T) {
 	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "2")
 	s, old := idleFixture(t, 0)

@@ -181,6 +181,7 @@ type imageJob struct {
 	HistoryCleared      bool                    `json:"history_cleared,omitempty"`
 	VideoMemoryIssue    string                  `json:"video_memory_issue,omitempty"`
 	PersistenceError    string                  `json:"persistence_error,omitempty"`
+	historyPending      bool                    // Neither the main history nor the independent recovery record was saved.
 	Result              *imageAsset             `json:"result,omitempty"`
 	Results             []imageAsset            `json:"results,omitempty"`
 	ResultCount         int                     `json:"result_count,omitempty"`
