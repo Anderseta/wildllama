@@ -833,6 +833,51 @@ func TestToolPrefixAndTrailingText(t *testing.T) {
 	}
 }
 
+func TestToolLikeProseIsOnlyEmittedOnce(t *testing.T) {
+	for _, tc := range []struct{ tag, text string }{
+		{"{", "Exemplo: {\"name\":\"read\",\"arguments\":{}}"},
+		{"[", "prose [1,2] after"},
+		{"{", "nota: {\"incompleto\":"},
+	} {
+		for i := range len(tc.text) + 1 {
+			p := NewParserWithTag([]api.Tool{{Function: api.ToolFunction{Name: "read"}}}, tc.tag)
+			first, a := p.Add(tc.text[:i])
+			second, b := p.Add(tc.text[i:])
+			if got := a + b + p.Content(); got != tc.text || len(first)+len(second) != 0 {
+				t.Errorf("split %d of %q returned %q, tools %d", i, tc.text, got, len(first)+len(second))
+			}
+		}
+	}
+}
+
+func TestInterruptedToolBatchAtEverySplit(t *testing.T) {
+	const call = `{"name":"read","arguments":{"x":"brace } and escaped \" {"}}`
+	for _, tc := range []struct {
+		tag, text string
+		cut       bool
+	}{
+		{"[", "[" + call + ",", true},
+		{"[", "[" + call + ",{\"name\":", true},
+		{"[", "[" + call + "]", false},
+		{"{", call, false},
+		{"{", `{"ordinary":{"text":`, false},
+		{"[", `[{"ordinary":"unfinished`, false},
+		{"<tool_call>", "<tool_call>" + call + "</tool_call>", false},
+		{"<tool_call>", "<tool_call>" + call + "</tool_call><tool_call> ", true},
+		{"<tool_call>", "<tool_call>" + call + `</tool_call><tool_call>{"name":"read","arguments":{`, true},
+		{"<tool_call>", "plain <tool_", false},
+	} {
+		for i := range len(tc.text) + 1 {
+			p := NewParserWithTag([]api.Tool{{Function: api.ToolFunction{Name: "read"}}}, tc.tag)
+			p.Add(tc.text[:i])
+			p.Add(tc.text[i:])
+			if p.IncompleteCall() != tc.cut {
+				t.Fatalf("split %d of %q: expected cut=%v", i, tc.text, tc.cut)
+			}
+		}
+	}
+}
+
 func TestToolIntegerPrecision(t *testing.T) {
 	catalog := []api.Tool{{Function: api.ToolFunction{Name: "lookup"}}}
 	for _, data := range []string{

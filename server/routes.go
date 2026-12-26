@@ -3849,6 +3849,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				toolCalls, content := toolParser.Add(res.Message.Content)
 				if r.Done {
 					content += toolParser.Content()
+					res.ToolCallsTruncated = r.DoneReason == llm.DoneReasonLength && toolParser.IncompleteCall()
 				}
 				res.Message.Content = content
 				for i := range toolCalls {

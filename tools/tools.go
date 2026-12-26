@@ -94,7 +94,9 @@ func (p *Parser) Add(s string) (calls []api.ToolCall, content string) {
 		if p.tag == "{" || p.tag == "[" {
 			if strings.TrimSpace(content) != "" {
 				p.state = toolsState_Done
-				return nil, content + string(p.buffer)
+				content += string(p.buffer)
+				p.buffer = nil // Already emitted. Content must not repeat this suffix at EOF.
+				return nil, content
 			}
 		}
 
@@ -444,6 +446,19 @@ func (span *jsonSpan) advance(buf []byte, open, close byte, ignoreStrayClose boo
 	}
 	span.next = len(buf)
 	return false
+}
+
+// IncompleteCall reports a cut argument or a pending call in a recognized
+// batch when the runner reaches its output limit. An ordinary JSON answer
+// without an explicit tag or any recognized call is still assistant text.
+func (p *Parser) IncompleteCall() bool {
+	if p.state != toolsState_ToolCalling {
+		return false
+	}
+	if p.tag == "{" || p.tag == "[" {
+		return p.n > 0 && (p.object.depth > 0 || bytes.HasSuffix(bytes.TrimSpace(p.buffer), []byte(",")))
+	}
+	return p.object.depth > 0 || p.tag != "" && bytes.HasSuffix(bytes.TrimSpace(p.buffer), []byte(p.tag))
 }
 
 // Content returns text held back for an ambiguous delimiter at end of stream.
