@@ -4,12 +4,43 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/ollama/ollama/api"
 )
+
+// ErrTokenizationBatchUnsupported identifies older runners that ignored
+// "contents" and returned the single-input "tokens" envelope.
+var ErrTokenizationBatchUnsupported = errors.New("runner does not support batch tokenization")
+
+// A non-null error overrides any data in the same reply, even after HTTP 200.
+// Use this on the envelope and on individual rows to reject partial results.
+type nativeEmbeddingError struct{}
+
+func (*nativeEmbeddingError) UnmarshalJSON(raw []byte) error {
+	var detail struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if raw[0] == '"' {
+		_ = json.Unmarshal(raw, &detail.Message)
+	} else {
+		_ = json.Unmarshal(raw, &detail)
+	}
+	if detail.Code < 400 || detail.Code > 599 {
+		detail.Code = http.StatusInternalServerError
+	}
+	message := strings.TrimSpace(detail.Message)
+	if message == "" {
+		message = "native embedding request failed"
+	}
+	status, message := normalizeEmbeddingMessage(detail.Code, message)
+	return api.StatusError{StatusCode: status, ErrorMessage: message}
+}
 
 func (s *llamaServerRunner) EmbeddingBatchLimits() (int, int) {
 	if !s.launch.embedding || s.launch.numParallel < 2 {
@@ -96,10 +127,15 @@ func decodeBatchTokenIDs(r *http.Response, count int) ([][]int, error) {
 		reader = bytes.NewReader(body)
 	}
 	var response struct {
-		Tokens []nativeTokenIDs `json:"tokens_batch"`
+		Tokens []nativeTokenIDs      `json:"tokens_batch"`
+		Legacy nativeTokenIDs        `json:"tokens"`
+		Error  *nativeEmbeddingError `json:"error"`
 	}
 	if err := decodeNativeBatch(reader, &response, "tokenization"); err != nil {
 		return nil, err
+	}
+	if response.Tokens == nil && response.Legacy != nil {
+		return nil, ErrTokenizationBatchUnsupported
 	}
 	if len(response.Tokens) != count {
 		return nil, fmt.Errorf("invalid tokenization batch length")
@@ -155,7 +191,9 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 		request["embd_normalize"] = -1
 	}
 	var response struct {
-		Data []struct {
+		Error *nativeEmbeddingError `json:"error"`
+		Data  []struct {
+			Error     *nativeEmbeddingError `json:"error"`
 			Embedding nativeEmbeddingVector `json:"embedding"`
 			Index     *int                  `json:"index"`
 		} `json:"data"`

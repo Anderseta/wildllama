@@ -49,6 +49,7 @@ var (
 	errRemoteDraftUnsupported = errors.New("DRAFT cannot be used with remote models")
 	errSafetensorsFrom        = errors.New("safetensors imports do not support FROM model overlays")
 	errInvalidSplitGGUF       = errors.New("invalid split GGUF")
+	errInvalidGGUFInput       = errors.New("invalid GGUF input")
 	errMixedModelTypes        = errors.New("mixed model file types")
 	errInvalidCreateInfo      = errors.New("invalid create info")
 	errTypicalPDeprecated     = errors.New("typical_p is deprecated and cannot be set as a model parameter; pass it as a request option instead")
@@ -297,7 +298,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		} else if r.Files != nil {
 			baseLayers, err = convertModelFromFiles(reqCtx, r.Files, fn)
 			if err != nil {
-				for _, badReq := range []error{errNoFilesProvided, errOnlyGGUFSupported, errUnknownType, errInvalidSplitGGUF, errMixedModelTypes, errAdaptersUnsupported, gguf.ErrUnsupported} {
+				for _, badReq := range []error{errNoFilesProvided, errOnlyGGUFSupported, errUnknownType, errInvalidSplitGGUF, errInvalidGGUFInput, errMixedModelTypes, errAdaptersUnsupported, gguf.ErrUnsupported} {
 					if errors.Is(err, badReq) {
 						send(gin.H{"error": err.Error(), "status": http.StatusBadRequest})
 						return
@@ -741,6 +742,21 @@ func convertModelFromFilesWithMediaType(ctx context.Context, files map[string]st
 			return nil, err
 		}
 
+		// The runner treats additional model files as shards and only uses
+		// the first projector. Count logical models after assembling splits.
+		var projectors int
+		for _, layer := range allLayers {
+			if layer.MediaType == manifest.MediaTypeImageProjector {
+				projectors++
+			}
+		}
+		if mediaType == manifest.MediaTypeImageDraft && len(allLayers) != 1 {
+			return nil, fmt.Errorf("%w: expected exactly one DRAFT model", errInvalidGGUFInput)
+		}
+		if len(allLayers)-projectors != 1 || projectors > 1 {
+			return nil, fmt.Errorf("%w: expected one model and at most one projector", errInvalidGGUFInput)
+		}
+
 		if detectTemplate {
 			return detectChatTemplate(allLayers)
 		}
@@ -1149,11 +1165,13 @@ func ggufLayersWithMediaType(digest, sourceName, mediaType string, fn func(resp 
 	if metadata.Kind() == "adapter" {
 		return nil, fmt.Errorf("%w: %s is a LoRA adapter", errAdaptersUnsupported, sourceName)
 	}
-	if mediaType == "" {
-		mediaType = "application/vnd.ollama.image.model"
-		if isProjectorGGUF(metadata) {
-			mediaType = "application/vnd.ollama.image.projector"
+	if isProjectorGGUF(metadata) {
+		if mediaType == manifest.MediaTypeImageDraft {
+			return nil, fmt.Errorf("%w: %s is a projector, not a DRAFT model", errInvalidGGUFInput, sourceName)
 		}
+		mediaType = manifest.MediaTypeImageProjector
+	} else if mediaType == "" {
+		mediaType = manifest.MediaTypeImageModel
 	}
 
 	layer, err := manifest.NewLayerFromLayer(digest, mediaType, sourceName)

@@ -3589,8 +3589,9 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 	if body[0] == '[' {
 		// Legacy runners return either a flat vector or one pooled row.
 		var items []struct {
-			Index     int             `json:"index"`
-			Embedding json.RawMessage `json:"embedding"`
+			Error     *nativeEmbeddingError `json:"error"`
+			Index     int                   `json:"index"`
+			Embedding json.RawMessage       `json:"embedding"`
 		}
 		if err := json.Unmarshal(body, &items); err != nil {
 			return nil, 0, fmt.Errorf("unmarshal embedding response: %w", err)
@@ -3617,7 +3618,9 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 		}
 	} else {
 		var response struct {
-			Data []struct {
+			Error *nativeEmbeddingError `json:"error"`
+			Data  []struct {
+				Error           *nativeEmbeddingError `json:"error"`
 				Index           int                   `json:"index"`
 				Embedding       nativeEmbeddingVector `json:"embedding"`
 				TokensEvaluated int                   `json:"tokens_evaluated"`
@@ -3648,13 +3651,18 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 }
 
 func normalizeEmbeddingError(statusCode int, body []byte) (int, string) {
-	raw := strings.TrimSpace(string(body))
 	errMsg := extractLlamaServerErrorMessage(body)
 	if errMsg == "" {
-		errMsg = raw
+		errMsg = strings.TrimSpace(string(body))
 	}
+	return normalizeEmbeddingMessage(statusCode, errMsg)
+}
 
-	if isEmbeddingInputLimitError(errMsg) || isEmbeddingInputLimitError(raw) {
+func normalizeEmbeddingMessage(statusCode int, errMsg string) (int, string) {
+	if IsOutOfMemoryMessage(errMsg) {
+		return http.StatusInsufficientStorage, errMsg
+	}
+	if (statusCode == http.StatusBadRequest || statusCode == http.StatusInternalServerError) && isEmbeddingInputLimitError(errMsg) {
 		// 413 (Request Entity Too Large) distinguishes "input too long" from
 		// other 400s so the server's truncate-and-retry path can tell a real
 		// length problem apart from unrelated validation.
@@ -3691,11 +3699,14 @@ const promptTooLongMessage = "the prompt is longer than the context length curre
 
 func isEmbeddingInputLimitError(errMsg string) bool {
 	msg := strings.ToLower(errMsg)
-	return strings.Contains(msg, "too large") ||
-		strings.Contains(msg, "context size") ||
-		strings.Contains(msg, "context length") ||
-		strings.Contains(msg, "physical batch size") ||
-		strings.Contains(msg, "exceeds the available context")
+	// Other failures (e.g. an image that is too large or an invalid context
+	// setting) cannot be fixed by discarding part of the caller's text.
+	if strings.HasPrefix(msg, "input too large") || strings.HasPrefix(msg, "input is too large") ||
+		strings.Contains(msg, "increase the physical batch size") || strings.Contains(msg, "exceeds the available context") {
+		return true
+	}
+	hasContextLimit := strings.Contains(msg, "context length") || strings.Contains(msg, "context size")
+	return hasContextLimit && (strings.Contains(msg, "exceed") || strings.Contains(msg, "longer than") || strings.Contains(msg, "too long"))
 }
 
 type nativeTokenIDs []int

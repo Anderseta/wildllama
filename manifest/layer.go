@@ -108,14 +108,25 @@ func publishLayer(path, mediatype, digest string, size int64, replace bool) (Lay
 		return Layer{}, err
 	}
 
-	status := "using existing layer"
 	fi, err := os.Stat(blob)
-	switch {
-	case err != nil && !errors.Is(err, os.ErrNotExist):
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Layer{}, err
-	case err == nil && !fi.Mode().IsRegular():
+	}
+	if err == nil && !fi.Mode().IsRegular() {
 		return Layer{}, fmt.Errorf("layer %s is not a regular file", digest)
-	case err != nil || fi.Size() != size || replace:
+	}
+	status := "using existing layer"
+	// A previous file may be corrupt even when its length is correct. Only
+	// deduplicate a fresh import after checking the existing bytes too.
+	replace = replace || err != nil || fi.Size() != size
+	if !replace {
+		err = checkBlobDigest(blob, digest)
+		if err != nil && !errors.Is(err, ErrLayerDigestMismatch) && !errors.Is(err, os.ErrNotExist) {
+			return Layer{}, err
+		}
+		replace = err != nil
+	}
+	if replace {
 		status = "creating new layer"
 		if err := os.Rename(path, blob); err != nil {
 			return Layer{}, err
@@ -153,6 +164,9 @@ func NewLayerFromLayer(digest, mediatype, from string) (Layer, error) {
 	fi, err := os.Stat(blob)
 	if err != nil {
 		return Layer{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return Layer{}, fmt.Errorf("layer %s is not a regular file", digest)
 	}
 	// Changing mtime on every profile save invalidates the validated GGUF
 	// header and draft identity even though the content is unchanged.

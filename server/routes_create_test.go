@@ -892,6 +892,71 @@ func TestCreateModelRejectsDuplicateSplitGGUFTensors(t *testing.T) {
 	}
 }
 
+func TestCreateRejectsAmbiguousGGUFWithoutReplacingManifest(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, target := createBinFile(t, gguftest.KV{"general.architecture": "llama"}, nil)
+	_, other := createBinFile(t, gguftest.KV{"general.architecture": "dflash"}, nil)
+	_, projector := createBinFile(t, gguftest.KV{
+		"general.architecture": "clip", "general.type": "mmproj",
+		"tokenizer.chat_template": "{{ bos_token }}{% for message in messages %}{{'<|' + message['role'] + '|>' + '\n' + message['content'] + '<|end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}",
+	}, nil)
+	primary := map[string]string{"model.gguf": target}
+	two := map[string]string{"model.gguf": target, "other.gguf": other}
+	proj := map[string]string{"mmproj.gguf": projector}
+	valid := map[string]string{
+		"part-00001-of-00002.gguf": createSplitGGUFShard(t, 0, 2, 2, "blk.0.attn_q.weight"),
+		"part-00002-of-00002.gguf": createSplitGGUFShard(t, 1, 2, 2, "blk.1.attn_q.weight"),
+		"mmproj.gguf":              projector,
+	}
+	mixed := maps.Clone(valid)
+	maps.Copy(mixed, primary)
+	draft := map[string]string{
+		"draft-00001-of-00002.gguf": createSplitGGUFShard(t, 0, 2, 2, "draft.0.weight"),
+		"draft-00002-of-00002.gguf": createSplitGGUFShard(t, 1, 2, 2, "draft.1.weight"),
+	}
+	var s Server
+	name := model.ParseName("test-gguf-input")
+	createLocal := func(files, draft map[string]string) *httptest.ResponseRecorder {
+		return createRequest(t, s.CreateHandler, api.CreateRequest{
+			Model: name.String(), Files: files, DraftFiles: draft, Stream: &stream,
+		})
+	}
+	if w := createLocal(valid, draft); w.Code != http.StatusOK {
+		t.Fatalf("split target with projector and split draft: %d %s", w.Code, w.Body.String())
+	}
+	created, err := GetModel(name.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(created.ModelShardPaths) != 1 || len(created.DraftShardPaths) != 1 || len(created.ProjectorPaths) != 1 || created.HasGoTemplate {
+		t.Fatal("lost a GGUF component or inherited the projector's chat template")
+	}
+	before, err := manifest.ReadManifestData(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name         string
+		files, draft map[string]string
+	}{
+		{"projector only", proj, nil},
+		{"projector as draft", primary, proj},
+		{"duplicate projectors", map[string]string{"a.gguf": projector, "b.gguf": projector, "model.gguf": target}, nil},
+		{"two targets", two, nil},
+		{"two drafts", primary, two},
+		{"split and standalone", mixed, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if w := createLocal(tc.files, tc.draft); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), errInvalidGGUFInput.Error()) {
+				t.Errorf("create: %d %s, want 400", w.Code, w.Body.String())
+			}
+			if after, err := manifest.ReadManifestData(name); err != nil || !bytes.Equal(after, before) {
+				t.Errorf("previous manifest changed: %v", err)
+			}
+		})
+	}
+}
+
 func TestGGUFLayersClassifiesMMProjAsProjector(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 

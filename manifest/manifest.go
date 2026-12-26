@@ -974,9 +974,18 @@ func parseManifest(data []byte) (*Manifest, error) {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}
+	if m.isReference() {
+		return nil, errors.New("a bare manifest reference is only valid in a manifest list")
+	}
+	if m.MediaType != MediaTypeManifestList && len(m.Manifests) > 0 {
+		return nil, errors.New("manifest children require a manifest list")
+	}
 	if m.MediaType == MediaTypeManifestList {
+		if m.Config.Digest != "" || len(m.Layers) != 0 {
+			return nil, errors.New("manifest lists cannot declare their own layers")
+		}
 		for i := range m.Manifests {
-			if m.Manifests[i].MediaType == MediaTypeManifestList {
+			if m.Manifests[i].MediaType == MediaTypeManifestList || len(m.Manifests[i].Manifests) > 0 {
 				return nil, errors.New("nested manifest lists are not supported")
 			}
 			if m.Manifests[i].isReference() {
@@ -1029,6 +1038,11 @@ func parseManifestBlobIfExists(digest string) (*Manifest, bool, error) {
 	m, err := parseManifest(data)
 	if err != nil {
 		return nil, false, err
+	}
+	// References must resolve to a leaf just like inline entries. Otherwise
+	// pruning would miss the grandchildren's config and layer digests.
+	if m.MediaType == MediaTypeManifestList {
+		return nil, false, errors.New("nested manifest lists are not supported")
 	}
 
 	return m, true, nil
@@ -1149,11 +1163,21 @@ func writeManifestList(name model.Name, refs []Manifest, preserveLegacy bool) (s
 	if err != nil {
 		return "", err
 	}
-	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
-	if preserveLegacy {
-		return digest, WriteManifestDataPreserveLegacy(name, data)
+	if !name.IsFullyQualified() {
+		return "", model.Unqualified(name)
 	}
-	return digest, WriteManifestData(name, data)
+	if len(data) > MaxMetadataBytes {
+		return "", ErrMetadataTooLarge
+	}
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	// Resolve locally available children before switching the name, under
+	// the pruning lock. A partial list may still refer to absent variants.
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	if _, err := referencedBlobDigestsForData(digest, data); err != nil {
+		return "", err
+	}
+	return digest, writeManifestDataLocked(name, data, !preserveLegacy)
 }
 
 var ErrCopySourceChanged = errors.New("source model changed during copy")
@@ -1728,7 +1752,7 @@ func checkBlobDigestReader(r io.Reader, digest string) error {
 
 	got := fmt.Sprintf("sha256:%x", h.Sum(nil))
 	if got != strings.ToLower(strings.Replace(digest, "-", ":", 1)) {
-		return errors.New("digest mismatch")
+		return ErrLayerDigestMismatch
 	}
 
 	return nil

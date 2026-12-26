@@ -1127,6 +1127,15 @@ func (s *Server) SystemOneHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+func (s *Server) handleEmbeddingOOM(c *gin.Context, m *Model, err error) bool {
+	if !llm.IsOutOfMemory(err) {
+		return false
+	}
+	s.sched.expireRunnersForRuntimeOOM(m, err)
+	c.AbortWithStatusJSON(http.StatusInsufficientStorage, inferenceErrorPayload(err))
+	return true
+}
+
 func (s *Server) EmbedHandler(c *gin.Context) {
 	checkpointStart := time.Now()
 	var req api.EmbedRequest
@@ -1332,11 +1341,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		// Only a runner 413 (input over context length) justifies a truncation
 		// retry. Everything else — 400 media validation, marker mismatches,
 		// malformed payloads — belongs to the caller unchanged.
-		var serr api.StatusError
-		if !errors.As(err, &serr) || serr.StatusCode != http.StatusRequestEntityTooLarge {
-			return nil, 0, err
-		}
-		if !truncate {
+		if !truncate || !retryEmbeddingLimit(err) {
 			return nil, 0, err
 		}
 
@@ -1414,7 +1419,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		})
 	}
 	if err != nil {
-		s.sched.expireRunnersForRuntimeOOM(m, err)
+		if s.handleEmbeddingOOM(c, m, err) {
+			return
+		}
 		var serr api.StatusError
 		if errors.As(err, &serr) {
 			c.AbortWithStatusJSON(serr.StatusCode, gin.H{
@@ -1567,7 +1574,9 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 
 	embedding, _, err := r.Embedding(c.Request.Context(), req.Prompt, nil)
 	if err != nil {
-		s.sched.expireRunnersForRuntimeOOM(m, err)
+		if s.handleEmbeddingOOM(c, m, err) {
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": strings.TrimSpace(err.Error())})
 		return
 	}

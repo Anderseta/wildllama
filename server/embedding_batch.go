@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
@@ -15,6 +15,13 @@ import (
 type embeddingInput struct {
 	text  string
 	media [][]byte
+}
+
+// A runner can report an allocation failure as 413. Repacking the same
+// work or shortening the input would hide the diagnostic from the caller.
+func retryEmbeddingLimit(err error) bool {
+	var status api.StatusError
+	return errors.As(err, &status) && status.StatusCode == http.StatusRequestEntityTooLarge && !llm.IsOutOfMemory(err)
 }
 
 // Each active input owns its tokenizer result through a possible retry.
@@ -134,7 +141,7 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		part := texts[offset:end]
 		result, err := batcher.TokenizeBatch(ctx, part)
 		if err != nil {
-			if strings.Contains(err.Error(), "invalid tokenization batch length") {
+			if errors.Is(err, llm.ErrTokenizationBatchUnsupported) {
 				return nil, 0, false, nil
 			}
 			return nil, 0, true, err
@@ -196,8 +203,7 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 			}
 			vectors, count, err = batcher.EmbeddingBatch(ctx, values)
 		}
-		var status api.StatusError
-		tooLarge := errors.As(err, &status) && status.StatusCode == 413
+		tooLarge := retryEmbeddingLimit(err)
 		if tooLarge && len(group) >= 4 {
 			// The runner can have a lower physical limit than it advertised.
 			// Repack from the same offset. Only successful work advances it.

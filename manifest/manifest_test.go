@@ -897,6 +897,76 @@ func TestTotalSizeForNameIncludesAllManifestListChildren(t *testing.T) {
 	}
 }
 
+func TestManifestListRejectsIndirectChildrenBeforePruning(t *testing.T) {
+	for _, kind := range []string{"list", "reference"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			weight := writeManifestBlobForTest(t, []byte("weight"))
+			leaf := createManifestForTest("", weight, RunnerLlamaCPP)
+			makeRef := func(m Manifest) Manifest {
+				t.Helper()
+				data, err := json.Marshal(m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref, err := NewManifestReference(writeManifestBlobForTest(t, data), RunnerLlamaCPP, FormatGGUF)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ref
+			}
+			child := makeRef(leaf)
+			if kind == "list" {
+				child = Manifest{MediaType: MediaTypeManifestList, Manifests: []Manifest{child}}
+			}
+			name := model.ParseName("indirect")
+			original, err := WriteManifestList(name, []Manifest{makeRef(leaf)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			indirect := makeRef(child)
+			if _, err := WriteManifestList(name, []Manifest{indirect}); err == nil {
+				t.Error("published an unsupported list over a working name")
+			}
+			if refs, err := ReferencedBlobDigestsForName(name); err != nil || !slices.Contains(refs, original) {
+				t.Fatalf("previous name lost: %v, %v", refs, err)
+			}
+			// Simulate an existing store created before publication validation.
+			if err := WriteManifestData(name, createManifestListData(t, indirect)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseNamedManifestForRunner(name, RunnerLlamaCPP); err == nil {
+				t.Error("accepted a non-runnable child")
+			}
+			if _, err := TotalSizeForName(name); err == nil {
+				t.Error("reported size for an incomplete traversal")
+			}
+			if _, err := RemoveUnreferencedBlobs(weight); err == nil {
+				t.Error("pruned with incomplete references")
+			}
+			path, err := BlobsPath(weight)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "weight" {
+				t.Fatalf("lost referenced weight: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestManifestRejectsAmbiguousLayoutBeforePruning(t *testing.T) {
+	for _, data := range []string{
+		`{"schemaVersion":2,"manifests":[{"layers":[]}]}`,
+		`{"mediaType":"` + MediaTypeManifestList + `","layers":[{}],"manifests":[]}`,
+		`{"mediaType":"` + MediaTypeManifestList + `","manifests":[{"manifests":[{}]}]}`,
+	} {
+		if _, err := referencedBlobDigestsForData("", []byte(data)); err == nil {
+			t.Errorf("incomplete references accepted for %s", data)
+		}
+	}
+}
+
 func TestPartialManifestListTracksPresentAndMissingChildren(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 

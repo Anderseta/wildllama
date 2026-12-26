@@ -16,10 +16,91 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
 )
+
+type failedEmbeddingFixture struct {
+	batchFixture
+	tokenizeErr      error
+	batches, singles atomic.Int32
+}
+
+func (f *failedEmbeddingFixture) TokenizeBatch(ctx context.Context, texts []string) ([][]int, error) {
+	if f.tokenizeErr != nil {
+		return nil, f.tokenizeErr
+	}
+	return f.batchFixture.TokenizeBatch(ctx, texts)
+}
+
+func (*failedEmbeddingFixture) Tokenize(_ context.Context, text string) ([]int, error) {
+	return preparedFixtureTokens(text), nil
+}
+
+func (f *failedEmbeddingFixture) EmbeddingBatch(context.Context, []string) ([][]float32, int, error) {
+	f.batches.Add(1)
+	return nil, 0, api.StatusError{StatusCode: 413, ErrorMessage: "out of memory: context size too large"}
+}
+
+func (f *failedEmbeddingFixture) Embedding(context.Context, string, [][]byte) ([]float32, int, error) {
+	f.singles.Add(1)
+	if f.tokenizeErr != nil {
+		return []float32{3, 4}, 1, nil
+	}
+	return nil, 0, api.StatusError{StatusCode: 413, ErrorMessage: "out of memory: context size too large"}
+}
+
+func TestEmbeddingFailureDoesNotReplayInputs(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const name = "embedding-errors"
+	writeShowManifestVariant(t, name, manifest.RunnerGGML, manifest.FormatGGUF,
+		model.ConfigV2{ModelFormat: manifest.FormatGGUF, Capabilities: []string{string(model.CapabilityEmbedding)}, EmbedLen: 2},
+		map[string]any{"general.architecture": "llama", "llama.context_length": uint32(2048)})
+	for _, path := range []string{"tokenizer", "old-tokenizer", "batch", "single", "legacy"} {
+		t.Run(path, func(t *testing.T) {
+			runner := &failedEmbeddingFixture{}
+			s := &Server{sched: InitScheduler(t.Context())}
+			s.sched.getGpuFn, s.sched.getSystemInfoFn = getGpuFn, getSystemInfoFn
+			s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+				req.successCh <- &runnerRef{llama: runner}
+				return false
+			}
+			go s.sched.Run(t.Context())
+			handler := s.EmbedHandler
+			var req any = api.EmbedRequest{Model: name, Input: []string{"one", "two"}}
+			status, wantSingles, wantBatches := 507, int32(0), int32(0)
+			switch path {
+			case "tokenizer":
+				runner.tokenizeErr = api.StatusError{StatusCode: 503, ErrorMessage: "backend rejected invalid tokenization batch length"}
+				status = 503
+			case "old-tokenizer":
+				runner.tokenizeErr = fmt.Errorf("tokenize: %w", llm.ErrTokenizationBatchUnsupported)
+				status, wantSingles = 200, 2
+			case "batch":
+				wantBatches = 1
+			case "single":
+				req = api.EmbedRequest{Model: name, Input: "one"}
+				wantSingles = 1
+			case "legacy":
+				handler, req = s.EmbeddingsHandler, api.EmbeddingRequest{Model: name, Prompt: "one"}
+				wantSingles = 1
+			}
+			res := createRequest(t, handler, req)
+			if res.Code != status || runner.singles.Load() != wantSingles || runner.batches.Load() != wantBatches {
+				t.Fatalf("status=%d singles=%d batches=%d body=%s", res.Code, runner.singles.Load(), runner.batches.Load(), res.Body.String())
+			}
+			var body map[string]any
+			if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if status == 507 && (body["code"] != "out_of_memory" || body["retryable"] != false || !strings.Contains(res.Body.String(), "context size too large")) {
+				t.Fatalf("lost memory diagnostics: %s", res.Body.String())
+			}
+		})
+	}
+}
 
 type invalidEmbeddingFixture struct{ mockLlm }
 

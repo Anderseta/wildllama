@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -36,6 +37,78 @@ func TestNativeTokenizeBatchInvalidFrame(t *testing.T) {
 		r := &http.Response{Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}
 		if _, err := decodeBatchTokenIDs(r, 1); err == nil {
 			t.Errorf("accepted invalid token reply %.50s", body)
+		}
+	}
+}
+
+func TestNativeEmbeddingErrorsOverrideSuccessData(t *testing.T) {
+	for _, body := range []string{
+		`{"error":"failed","data":[{"embedding":[1]}]}`,
+		`{"data":[{"embedding":[1],"error":{"message":"failed"}}]}`,
+		`[{"embedding":[1],"error":"failed"}]`,
+	} {
+		if rows, count, err := decodeEmbeddingResponse([]byte(body)); err == nil || !strings.Contains(err.Error(), "failed") || rows != nil || count != 0 {
+			t.Errorf("single result=%v count=%d err=%v", rows, count, err)
+		}
+	}
+	for _, body := range []string{
+		`{"error":"failed","data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[2]}]}`,
+		`{"data":[{"index":0,"embedding":[1]},{"index":1,"embedding":[2],"error":{"message":"failed"}}]}`,
+	} {
+		runner := &llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(body)}, sem: semaphore.NewWeighted(2), launch: llamaServerLaunchConfig{embedding: true, numParallel: 2}}
+		if rows, count, err := runner.EmbeddingBatch(t.Context(), []string{"a", "b"}); err == nil || !strings.Contains(err.Error(), "failed") || rows != nil || count != 0 {
+			t.Errorf("batch result=%v count=%d err=%v", rows, count, err)
+		}
+		if !runner.sem.TryAcquire(2) {
+			t.Fatal("failed batch retained slots")
+		}
+	}
+	if _, _, err := decodeEmbeddingResponse([]byte(`{"error":null,"data":[{"embedding":[1],"error":null}]}`)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeEmbeddingRetryClassification(t *testing.T) {
+	for _, tt := range []struct {
+		status int
+		body   string
+		want   int
+	}{
+		{500, `{"error":{"message":"out of memory: context size too large"}}`, 507},
+		{400, `{"error":"image dimensions too large"}`, 400},
+		{400, `{"error":"invalid context length option"}`, 400},
+		{500, `{"error":"backend failed","detail":"physical batch size"}`, 500},
+		{503, `{"error":"input is too large to process"}`, 503},
+		{400, `{"error":"input exceeds context size"}`, 413},
+		{400, `{"error":"input too large"}`, 413},
+		{500, `{"error":"context size exceeded"}`, 413},
+		{400, `{"error":"prompt is too long for the configured context length"}`, 413},
+	} {
+		status, message := normalizeEmbeddingError(tt.status, []byte(tt.body))
+		if status != tt.want || tt.want != 413 && message != extractLlamaServerErrorMessage([]byte(tt.body)) {
+			t.Errorf("%s: status=%d message=%q want status=%d", tt.body, status, message, tt.want)
+		}
+	}
+}
+
+func TestNativeTokenizationBatchFailure(t *testing.T) {
+	for _, body := range []string{`{"tokens":[]}`, `{"tokens_batch":[]}`, `{"tokens_batch":[[1]]}`, `{}`} {
+		runner := &llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(body)}}
+		rows, err := runner.TokenizeBatch(t.Context(), []string{"a", "b"})
+		legacy := body == `{"tokens":[]}`
+		if rows != nil || err == nil || errors.Is(err, ErrTokenizationBatchUnsupported) != legacy {
+			t.Errorf("reply=%s rows=%v err=%v", body, rows, err)
+		}
+	}
+	for _, body := range []string{
+		`{"tokens_batch":[[1]],"error":{"code":503,"message":"tokenizer failed"}}`,
+		`{"tokens":[],"error":{"code":503,"message":"tokenizer failed"}}`,
+	} {
+		runner := &llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(body)}}
+		rows, err := runner.TokenizeBatch(t.Context(), []string{"a"})
+		var status api.StatusError
+		if rows != nil || !errors.As(err, &status) || status.StatusCode != 503 || status.ErrorMessage != "tokenizer failed" {
+			t.Errorf("rows=%v err=%v", rows, err)
 		}
 	}
 }

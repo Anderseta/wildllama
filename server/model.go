@@ -119,7 +119,7 @@ func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressRe
 
 func detectChatTemplate(layers []*modelLayer) ([]*modelLayer, error) {
 	for _, layer := range layers {
-		if layer.GGUF == nil {
+		if layer.GGUF == nil || layer.MediaType != manifest.MediaTypeImageModel {
 			continue
 		}
 		chatTemplate := layer.GGUF.ChatTemplate()
