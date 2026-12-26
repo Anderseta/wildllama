@@ -72,13 +72,21 @@ type inferenceReservation struct {
 	released  bool
 }
 
-// Only identity-encoded, unknown-length embedding bodies can use an exact count
+// Only identity-encoded, unknown-length bodies can use an exact count
 // of input bytes after JSON parsing; compressed wire bytes are not that count.
 // Counting the bounded reader avoids retaining a maximum-sized input reservation
 // for a small chunked request; it does not buffer or copy the body.
 type inferenceBodyCounter struct {
 	io.ReadCloser
 	read int64
+	// Native prompts only. Embeddings also need to budget the output below.
+	prompt *inferenceReservation
+}
+
+const inferenceInputBase int64 = 1 << 20
+
+func inferenceInputWeight(size int64) int64 {
+	return inferenceInputBase + size*3
 }
 
 func (r *inferenceBodyCounter) Read(p []byte) (int, error) {
@@ -284,19 +292,18 @@ func (s *Server) inferenceGuard() gin.HandlerFunc {
 		// can be decompressed/replaced downstream, so their wire byte count is
 		// not the parsed input footprint. Both retain the original reservation.
 		conservativeEmbedding := embedding && !adaptiveEmbedding
-		const base = int64(1 << 20)
 		bodyLimit := limits.BodyBytes
 		if unknownLength {
 			// Chunked clients are valid too. Reserve/enforce the largest input
 			// compatible with the aggregate budget instead of rejecting them all.
-			inputBudget := limits.MemoryBytes - base
+			inputBudget := limits.MemoryBytes - inferenceInputBase
 			if conservativeEmbedding {
 				inputBudget -= 3 * limits.OutputBytes
 			}
 			bodyLimit = min(bodyLimit, max(0, inputBudget/3))
 			size = bodyLimit
 		}
-		inputReservation := size*3 + base
+		inputReservation := inferenceInputWeight(size)
 		weight := inputReservation
 		if conservativeEmbedding {
 			weight += 3 * limits.OutputBytes
@@ -328,10 +335,15 @@ func (s *Server) inferenceGuard() gin.HandlerFunc {
 		c.Set("wildllama_reservation", reservation)
 		c.Set("wildllama_input_reservation", inputReservation)
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, bodyLimit)
-		if adaptiveEmbedding && unknownLength {
+		nativePrompt := c.Request.URL.Path == "/api/chat" || c.Request.URL.Path == "/api/generate"
+		if unknownLength && identityBody && (adaptiveEmbedding || nativePrompt) {
 			counter := &inferenceBodyCounter{ReadCloser: c.Request.Body}
 			c.Request.Body = counter
-			c.Set("wildllama_body_counter", counter)
+			if nativePrompt {
+				counter.prompt = reservation
+			} else {
+				c.Set("wildllama_body_counter", counter)
+			}
 		}
 		c.Header("X-Wildllama-Queue-Ms", strconv.FormatInt(time.Since(started).Milliseconds(), 10))
 		c.Next()
@@ -342,6 +354,19 @@ func (s *Server) inferenceGuard() gin.HandlerFunc {
 func bindInferenceJSON(c *gin.Context, value any) bool {
 	err := middleware.BindInferenceJSON(c, value)
 	if err == nil {
+		// The entire original JSON (including trailing whitespace) has now
+		// been validated. Only unwrap the transparent request logger. A
+		// rewritten body must not inherit a smaller wire-size reservation.
+		body := c.Request.Body
+		if capture, ok := body.(*requestBodyCapture); ok {
+			body = capture.ReadCloser
+		}
+		if counter, ok := body.(*inferenceBodyCounter); ok && counter.prompt != nil {
+			weight := inferenceInputWeight(counter.read)
+			if counter.prompt.shrink(weight) {
+				c.Set("wildllama_input_reservation", weight)
+			}
+		}
 		return true
 	}
 	var size *http.MaxBytesError

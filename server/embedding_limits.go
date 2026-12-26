@@ -133,7 +133,7 @@ func shrinkEmbeddingReservation(c *gin.Context, outputBytes int64) error {
 	}
 	if value, exists := c.Get("wildllama_body_counter"); exists {
 		if counter, ok := value.(*inferenceBodyCounter); ok {
-			input = counter.read*3 + (1 << 20)
+			input = inferenceInputWeight(counter.read)
 		}
 	}
 	// Release conservative output capacity before inference. Small embedding

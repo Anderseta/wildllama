@@ -280,6 +280,29 @@ func TestClientAcknowledgementErrorJSON(t *testing.T) {
 	}
 }
 
+func TestClientAcknowledgementWithoutJSONContentType(t *testing.T) {
+	for _, media := range []string{"", "text/plain; charset=utf-8", "application/problem+json", "application/octet-stream"} {
+		for _, wire := range []string{"  \r\n {\"error\":\"upload failed\"}", "{\"error\":", "{}\n{\"error\":\"late\"}"} {
+			body := &transportTestBody{reader: strings.NewReader(wire)}
+			c := transportTestClient(200, body)
+			if media != "" {
+				c.http.Transport = withResponseHeader(c.http.Transport, "Content-Type", media)
+			}
+			err := c.CreateBlob(t.Context(), "digest", strings.NewReader("synthetic"))
+			if err == nil || !body.closed || strings.Contains(wire, "upload failed") && !strings.Contains(err.Error(), "upload failed") {
+				t.Errorf("acknowledgement %q %s: err=%v closed=%v", media, wire, err, body.closed)
+			}
+		}
+	}
+	for _, wire := range []string{"", " \t\r\n", "OK", "created successfully", " { \"status\": \"success\" }"} {
+		body := &transportTestBody{reader: strings.NewReader(wire)}
+		c := transportTestClient(200, body)
+		if err := c.Delete(t.Context(), &DeleteRequest{}); err != nil || !body.closed || body.read != len(wire) {
+			t.Errorf("legacy acknowledgement %q: %v", wire, err)
+		}
+	}
+}
+
 func TestClientJSONAcknowledgementRequiresWholeDocument(t *testing.T) {
 	for _, tc := range []struct {
 		name, wire string
@@ -445,6 +468,54 @@ func (b *waitingStreamBody) Read(p []byte) (int, error) {
 func (b *waitingStreamBody) Close() error {
 	b.closes.Add(1)
 	return b.PipeReader.Close()
+}
+
+func TestClientCancelDuringSynchronousRead(t *testing.T) {
+	for _, op := range []string{"list", "delete", "store", "head", "error"} {
+		t.Run(op, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reader, writer := io.Pipe()
+			defer writer.Close()
+			body := &waitingStreamBody{PipeReader: reader, cancel: cancel}
+			status := http.StatusOK
+			if op == "error" {
+				status = http.StatusServiceUnavailable
+			}
+			client := transportTestClient(status, body)
+			result := make(chan error, 1)
+			go func() {
+				var err error
+				switch op {
+				case "list", "error":
+					_, err = client.List(ctx)
+				case "delete":
+					err = client.Delete(ctx, &DeleteRequest{})
+				case "store":
+					err = client.CreateBlobWithSize(ctx, "digest", strings.NewReader("fixture"), 7)
+				case "head":
+					_, err = client.HeadBlobWithSize(ctx, "digest", 7)
+				}
+				result <- err
+			}()
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) || body.closes.Load() != 1 {
+					t.Fatalf("err=%v closes=%d", err, body.closes.Load())
+				}
+				if op == "error" {
+					var se StatusError
+					if !errors.As(err, &se) || se.StatusCode != status {
+						t.Fatalf("lost status: %v", err)
+					}
+				}
+			case <-time.After(time.Second):
+				writer.Close()
+				<-result
+				t.Fatal("synchronous read blocked after cancellation")
+			}
+		})
+	}
 }
 
 func TestClientStreamCancelDuringBodyRead(t *testing.T) {

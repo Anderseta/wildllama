@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -222,15 +223,37 @@ func drainAcknowledgement(resp *http.Response) error {
 	if resp.Body == http.NoBody {
 		return nil
 	}
-	if media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); media != "application/json" {
-		// Preserve legacy text acknowledgements and transport errors without
-		// allocating a response-sized buffer.
-		_, err := io.Copy(io.Discard, resp.Body)
-		return err
+	var source io.Reader = resp.Body
+	if media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); media != "application/json" && !strings.HasSuffix(media, "+json") {
+		// Some servers omit the media type or label JSON as plain text.
+		// Inspect object acknowledgements even then. Stream arbitrary legacy
+		// text to discard without buffering the entire response.
+		reader := bufio.NewReaderSize(source, 512)
+		for {
+			ch, err := reader.ReadByte()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+				continue
+			}
+			if ch != '{' {
+				_, err := io.Copy(io.Discard, reader)
+				return err
+			}
+			if err := reader.UnreadByte(); err != nil {
+				return err
+			}
+			source = reader
+			break
+		}
 	}
 	// These operations have no result payload. Inspect a bounded diagnostic
 	// and never turn an incomplete JSON document into success.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiagnostic+1))
+	body, err := io.ReadAll(io.LimitReader(source, maxDiagnostic+1))
 	if err != nil {
 		return err
 	}
@@ -249,7 +272,7 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 	if err != nil {
 		return err
 	}
-	defer respObj.Body.Close()
+	defer closeResponseOnCancel(ctx, respObj)()
 
 	if respObj.StatusCode < http.StatusOK || respObj.StatusCode >= http.StatusMultipleChoices {
 		return responseError(respObj, false)
@@ -298,12 +321,12 @@ func operationResponseMode(request any) (single, renderOnly bool) {
 	}
 }
 
-type streamResponseBody struct {
+type contextResponseBody struct {
 	io.ReadCloser
 	ctx context.Context
 }
 
-func (b streamResponseBody) Read(p []byte) (int, error) {
+func (b contextResponseBody) Read(p []byte) (int, error) {
 	if err := b.ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -316,6 +339,23 @@ func (b streamResponseBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// A transport may stop observing the context after returning headers. Even
+// non-streamed calls can block on the result or error body. Interrupt reads
+// and wait for exactly one Close before handing control back to the caller.
+func closeResponseOnCancel(ctx context.Context, resp *http.Response) func() {
+	body := resp.Body
+	if ctx.Done() == nil || body == http.NoBody {
+		return func() { _ = body.Close() }
+	}
+	resp.Body = contextResponseBody{ReadCloser: body, ctx: ctx}
+	closeBody := sync.OnceFunc(func() { _ = body.Close() })
+	stop := context.AfterFunc(ctx, closeBody)
+	return func() {
+		stop()
+		closeBody()
+	}
+}
+
 func (c *Client) stream(ctx context.Context, method, path string, data any, fn func([]byte) error) error {
 	single, renderOnly := operationResponseMode(data)
 	accept := "application/x-ndjson"
@@ -326,14 +366,7 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	if err != nil {
 		return err
 	}
-	// A custom transport may stop observing the request context after
-	// returning headers. Interrupt blocked reads, including error details,
-	// and wait for the single Close to finish before returning to the caller.
-	response.Body = streamResponseBody{ReadCloser: response.Body, ctx: ctx}
-	closeBody := sync.OnceFunc(func() { _ = response.Body.Close() })
-	stop := context.AfterFunc(ctx, closeBody)
-	defer closeBody()
-	defer stop()
+	defer closeResponseOnCancel(ctx, response)()
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return responseError(response, true)
@@ -702,7 +735,7 @@ func (c *Client) CreateBlob(ctx context.Context, digest string, r io.Reader) err
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer closeResponseOnCancel(ctx, resp)()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return responseError(resp, false)
 	}
@@ -736,7 +769,7 @@ func (c *Client) HeadBlobWithSize(ctx context.Context, digest string, size int64
 	if err != nil {
 		return false, err
 	}
-	defer resp.Body.Close()
+	defer closeResponseOnCancel(ctx, resp)()
 	if resp.StatusCode == http.StatusNotFound {
 		return false, nil
 	}

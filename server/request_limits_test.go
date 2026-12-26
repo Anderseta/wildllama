@@ -261,6 +261,75 @@ func limitsRouter(handler gin.HandlerFunc) (*gin.Engine, *Server) {
 	return r, s
 }
 
+func TestChunkedPromptReleasesUnusedAdmissionBeforeGeneration(t *testing.T) {
+	const body = "{\"model\":\"fixture\"}\n\t "
+	const base = 1 << 20
+	for _, tc := range []struct {
+		path, encoding       string
+		log, replace, shrink bool
+	}{
+		{path: "/api/chat", shrink: true},
+		{path: "/api/generate", encoding: "IDENTITY", shrink: true},
+		{path: "/api/chat", log: true, shrink: true},
+		{path: "/api/chat", encoding: "zstd"},
+		{path: "/api/generate", replace: true},
+		{path: "/v1/completions"},
+	} {
+		t.Run(tc.path+tc.encoding, func(t *testing.T) {
+			s := &Server{}
+			a := s.requestAdmission()
+			a.limits = admissionLimits()
+			a.limits.InFlight = 2
+			a.limits.MemoryBytes = 4 * base
+			a.limits.BodyBytes = base
+			if tc.log {
+				s.requestLogger = &inferenceRequestLogger{dir: t.TempDir()}
+			}
+			router := gin.New()
+			router.Use(s.inferenceGuard())
+			router.POST(tc.path, s.withInferenceRequestLogging(tc.path, func(c *gin.Context) {
+				if a.bytes != a.limits.MemoryBytes || a.active != 1 {
+					t.Fatalf("premature shrink: active=%d bytes=%d", a.active, a.bytes)
+				}
+				if tc.replace {
+					c.Request.Body = io.NopCloser(strings.NewReader(body))
+				}
+				var value any
+				if !bindInferenceJSON(c, &value) {
+					t.Fatal("invalid test request")
+				}
+				want := a.limits.MemoryBytes
+				if tc.shrink {
+					want = base + 3*int64(len(body))
+				}
+				if a.bytes != want || a.active != 1 {
+					t.Fatalf("during generation: active=%d bytes=%d want=%d", a.active, a.bytes, want)
+				}
+				if tc.shrink {
+					ctx, cancel := context.WithTimeout(c.Request.Context(), time.Second)
+					defer cancel()
+					release, err := a.acquire(ctx, a.limits.MemoryBytes-want, true)
+					if err != nil {
+						t.Fatalf("next request still blocked: %v", err)
+					}
+					release()
+				}
+				c.Status(http.StatusNoContent)
+			})...)
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
+			req.ContentLength = -1
+			if tc.encoding != "" {
+				req.Header.Set("Content-Encoding", tc.encoding)
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			if response.Code != http.StatusNoContent || a.bytes != 0 || a.active != 0 {
+				t.Fatalf("after response: status=%d active=%d bytes=%d", response.Code, a.active, a.bytes)
+			}
+		})
+	}
+}
+
 func TestInferenceBodyLimitBeforeJSONAndUnknownLength(t *testing.T) {
 	for _, unknown := range []bool{false, true} {
 		t.Run(map[bool]string{false: "known", true: "chunked"}[unknown], func(t *testing.T) {
