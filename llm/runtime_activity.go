@@ -40,8 +40,14 @@ func (w *StatusWriter) beginRuntimeRequest(id string) func() {
 	w.activityMu.Lock()
 	if w.activeRuntimeRequests == 0 {
 		w.activeRuntimeRequestID = id
-		w.activity.setPhase("prefill", time.Now().UnixMilli())
-		w.activity.PromptProcessed, w.activity.PromptTotal, w.activity.GeneratedTokens, w.activity.TokensPerSecond = nil, nil, nil, nil
+		// A cancelled request can leave the runner in prefill. Start a new
+		// interval even when there is no transition in the native phase.
+		now := time.Now().UnixMilli()
+		a := &w.activity
+		a.setPhase("prefill", now)
+		a.PhaseStartedAt, a.Stage, a.Progress, a.Operation = now, "", nil, nil
+		a.PromptProcessed, a.PromptTotal, a.GeneratedTokens, a.TokensPerSecond = nil, nil, nil, nil
+		a.SpeculativeDraftTokens, a.SpeculativeAcceptedTokens, a.SpeculativeObservedAt = nil, nil, 0
 	} else {
 		w.activeRuntimeRequestID = ""
 	}
@@ -163,38 +169,99 @@ func (w *StatusWriter) observeSpeculativeGeneration(generation uint64, draft, ac
 	a.SpeculativeObservedAt = time.Now().UnixMilli()
 }
 
+const activityMarker = "wildllama_activity "
+
+type oversizedLogLine uint8
+
+const (
+	oversizedText oversizedLogLine = iota + 1
+	oversizedActivity
+)
+
 func (w *StatusWriter) observeActivity(b []byte) {
 	w.activityMu.Lock()
 	defer w.activityMu.Unlock()
-	// Subprocess writes can split JSON, combine records or emit a long dot line.
-	// Bound incomplete data independently of how much text a runner logs.
+	// A write can contain multiple lines, or part of just one. Use one framing
+	// pass for measurements and diagnostics, even when a marker spans writes.
 	const maxLine = 32 * 1024
 	for len(b) > 0 {
-		i := bytes.IndexByte(b, '\n')
-		if i < 0 {
-			if !w.activityDiscardingLine && len(w.activityTail)+len(b) <= maxLine {
-				w.activityTail = append(w.activityTail, b...)
-			} else {
-				w.activityTail = w.activityTail[:0]
-				w.activityDiscardingLine = true
+		part, rest, complete := bytes.Cut(b, []byte{'\n'})
+		for len(part) > maxLine-len(w.activityTail) {
+			// Keep the line bound independent of the caller's write size. A long
+			// progress line can end in an error, but its suffix is never telemetry.
+			n := maxLine - len(w.activityTail)
+			chunk := part[:n]
+			if len(w.activityTail) > 0 {
+				chunk = append(w.activityTail, chunk...)
 			}
+			if w.oversizedLine == 0 {
+				w.oversizedLine = oversizedText
+				if bytes.HasPrefix(chunk, []byte(activityMarker)) {
+					w.oversizedLine = oversizedActivity
+				}
+			}
+			// Carry a small suffix across the internal boundary so even an
+			// error marker split there is recognized exactly once.
+			carry := min(256, len(chunk)-w.statusTailStart)
+			w.captureLongDiagnostic(chunk, carry)
+			w.activityTail = append(w.activityTail[:0], chunk[len(chunk)-carry:]...)
+			part = part[n:]
+		}
+		if !complete {
+			w.activityTail = append(w.activityTail, part...)
 			break
 		}
-		if !w.activityDiscardingLine && len(w.activityTail)+i <= maxLine {
-			if len(w.activityTail) == 0 {
-				w.observeActivityLine(b[:i])
-			} else {
-				w.activityTail = append(w.activityTail, b[:i]...)
-				w.observeActivityLine(w.activityTail)
-			}
-		} else {
-			w.kvReserveDiagnostic = ""
-			w.lastCUDAReservation = ""
+		if len(w.activityTail) > 0 {
+			part = append(w.activityTail, part...)
 		}
-		w.activityTail = w.activityTail[:0]
-		w.activityDiscardingLine = false
-		b = b[i+1:]
+		w.finishStatusLine(part)
+		b = rest
 	}
+}
+
+func (w *StatusWriter) captureLongDiagnostic(line []byte, carry int) {
+	detail, oom := w.pendingDiagnostic(line)
+	w.statusTailStart = 0
+	if len(detail) <= carry {
+		return
+	}
+	w.lastErrMsg = joinStatusError(w.lastErrMsg, detail)
+	if oom {
+		w.recordMemoryFailure(joinStatusError("", detail))
+	}
+}
+
+// Called with activityMu held. A discarded suffix must
+// also break the association between adjacent memory diagnostics.
+func (w *StatusWriter) finishStatusLine(line []byte) {
+	if w.oversizedLine != 0 {
+		w.captureLongDiagnostic(line, 0)
+		w.kvReserveDiagnostic, w.lastCUDAReservation = "", ""
+	} else {
+		w.observeActivityLine(line)
+	}
+	w.activityTail = w.activityTail[:0]
+	w.oversizedLine = 0
+}
+
+// Wait has drained the child's pipes. Commit a final diagnostic without
+// needing a synthetic newline in the forwarded log.
+func (w *StatusWriter) finishLog() {
+	if w == nil {
+		return
+	}
+	w.activityMu.Lock()
+	defer w.activityMu.Unlock()
+	if len(w.activityTail) != 0 {
+		w.finishStatusLine(w.activityTail)
+	}
+}
+
+func (w *StatusWriter) recordMemoryFailure(detail string) {
+	w.memoryErrorMu.Lock()
+	w.memoryErrorVersion++
+	w.memoryErrorMessage = detail
+	w.memoryErrorMu.Unlock()
 }
 
 func (w *StatusWriter) observeActivityLine(line []byte) {
@@ -204,25 +271,26 @@ func (w *StatusWriter) observeActivityLine(line []byte) {
 	w.lastCUDAReservation = ""
 	w.kvReserveDiagnostic = ""
 	if plainMappedWeightLine(line) {
+		w.statusTailStart = 0
 		return
 	}
+	diagnostic, oom := w.pendingDiagnostic(line)
+	w.lastErrMsg = joinStatusError(w.lastErrMsg, diagnostic)
+	newLine := w.statusTailStart == 0
+	w.statusTailStart = 0
 	now := time.Now().UnixMilli()
-	if bytes.HasPrefix(line, []byte("KV growth: keeping ")) {
+	if newLine && bytes.HasPrefix(line, []byte("KV growth: keeping ")) {
 		w.kvReserveDiagnostic = string(bytes.TrimSpace(line))
-	} else if bytes.HasPrefix(line, []byte("host spill denied")) {
+	} else if newLine && bytes.HasPrefix(line, []byte("host spill denied")) {
 		// A denied optional allocation alone is not a terminal error.
 		w.lastCUDAReservation = string(bytes.TrimSpace(line))
-	} else if bytes.HasPrefix(line, []byte("KV growth: cannot commit ")) {
-		w.memoryErrorMu.Lock()
-		w.memoryErrorVersion++
-		w.memoryErrorMessage = string(bytes.TrimSpace(line))
+	} else if newLine && bytes.HasPrefix(line, []byte("KV growth: cannot commit ")) {
+		detail := string(bytes.TrimSpace(line))
 		if previousDenial != "" {
-			w.memoryErrorMessage = previousDenial + "\n" + w.memoryErrorMessage
+			detail = previousDenial + "\n" + detail
 		}
-		w.memoryErrorMu.Unlock()
-	} else if !bytes.HasPrefix(line, []byte("wildllama_activity ")) &&
-		!bytes.Contains(line, []byte("Out of memory while expanding KV cache within GPU and host memory budgets.")) &&
-		IsOutOfMemoryMessage(string(line)) {
+		w.recordMemoryFailure(detail)
+	} else if oom && !bytes.Contains(line, []byte("Out of memory while expanding KV cache within GPU and host memory budgets.")) {
 		detail := string(bytes.TrimSpace(line))
 		if bytes.HasPrefix(line, []byte("ggml_cuda_memory_reservation:")) && bytes.Contains(line, []byte("allocation denied:")) {
 			if previousReserve != "" {
@@ -230,16 +298,12 @@ func (w *StatusWriter) observeActivityLine(line []byte) {
 			}
 			w.lastCUDAReservation = detail
 		}
-		w.memoryErrorMu.Lock()
-		w.memoryErrorVersion++
-		w.memoryErrorMessage = detail
-		w.memoryErrorMu.Unlock()
+		w.recordMemoryFailure(detail)
 	}
 	a := &w.activity
-	const marker = "wildllama_activity "
-	if bytes.HasPrefix(line, []byte(marker)) {
+	if bytes.HasPrefix(line, []byte(activityMarker)) {
 		var event runtimeEvent
-		if json.Unmarshal(line[len(marker):], &event) != nil {
+		if json.Unmarshal(line[len(activityMarker):], &event) != nil {
 			return
 		}
 		switch event.Kind {
@@ -304,11 +368,11 @@ func (w *StatusWriter) observeActivityLine(line []byte) {
 				w.weightSamples[m.CacheID] = weightSample{*m.RAMBytes, m.RAMLimitBytes, m.SSDBytes, m.H2DBytes}
 				var total weightSample
 				for _, v := range w.weightSamples {
-					total.ram += v.ram
+					total.ram = vramAdd(total.ram, v.ram)
 					// Target and draft report the same configured cap.
 					total.limit = max(total.limit, v.limit)
-					total.ssd += v.ssd
-					total.h2d += v.h2d
+					total.ssd = vramAdd(total.ssd, v.ssd)
+					total.h2d = vramAdd(total.h2d, v.h2d)
 				}
 				a.Memory.RAMBytes, a.Memory.RAMLimitBytes = total.ram, total.limit
 				a.Memory.SSDBytes, a.Memory.H2DBytes = total.ssd, total.h2d

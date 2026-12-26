@@ -1647,6 +1647,7 @@ func (s *llamaServerRunner) startProcess() error {
 	// Reap subprocess when it exits.
 	go func(cmd *exec.Cmd, done chan struct{}) {
 		err := cmd.Wait()
+		s.status.finishLog()
 		cancelPending()
 		s.doneErr = err
 		if msg := s.lastErrMsg(); err != nil && msg != "" {
@@ -1832,12 +1833,17 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.loadActivity.Store(0)
 	s.loadTracking.Store(false)
 	if s.status != nil {
-		s.status.SetLastError("")
 		s.status.activityMu.Lock()
+		s.status.lastErrMsg = ""
+		s.status.statusTailStart = 0
 		s.status.activityTail = nil
-		s.status.activityDiscardingLine = false
+		s.status.oversizedLine = 0
 		s.status.lastCUDAReservation = ""
 		s.status.kvReserveDiagnostic = ""
+		s.status.weightSamples = nil
+		s.status.memoryErrorMu.Lock()
+		s.status.memoryErrorMessage = ""
+		s.status.memoryErrorMu.Unlock()
 		s.status.activity = RuntimeActivity{}
 		s.status.activity.setPhase("starting", time.Now().UnixMilli())
 		s.status.activityMu.Unlock()
@@ -1931,17 +1937,22 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	// Health replies contain only a state and a short diagnostic. Never
+	// buffer an arbitrary stream every time the scheduler polls the child.
+	const maxHealthReply = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHealthReply+1))
 	if err != nil {
 		return ServerStatusError, fmt.Errorf("read health response: %w", err)
+	}
+	if len(body) > maxHealthReply {
+		return ServerStatusError, fmt.Errorf("llama-server health reply exceeds %d bytes", maxHealthReply)
 	}
 
 	// llama-server returns {"status":"ok"}, {"status":"loading model"}, {"status":"error", ...}
 	var result struct {
-		Status string `json:"status"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Status  string           `json:"status"`
+		Message string           `json:"message"`
+		Error   *json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return ServerStatusError, fmt.Errorf("health unmarshal: %w", err)
@@ -1956,10 +1967,34 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 	if state := exitedProcessState(cmd, done); state != nil {
 		return ServerStatusError, fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(state.ExitCode()), s.lastErrMsg())
 	}
+	// Loading and busy are legitimate on 200 and on the older 503 envelope.
+	// Never turn a conflicting error into a healthy Ping or hide the cause
+	// of a failed load from WaitUntilRunning.
+	unhealthy := func() (ServerStatus, error) {
+		return ServerStatusError, fmt.Errorf("llama-server health returned HTTP %d: %s", resp.StatusCode, body)
+	}
+	if (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusServiceUnavailable) || IsOutOfMemoryMessage(result.Message) {
+		return unhealthy()
+	}
+	if result.Error != nil {
+		var detail struct {
+			Message string `json:"message"`
+			Code    int    `json:"code"`
+		}
+		if err := json.Unmarshal(*result.Error, &detail); err != nil || (detail.Code != 0 && detail.Code != http.StatusServiceUnavailable) {
+			return unhealthy()
+		}
+		transient := strings.ToLower(strings.TrimSpace(detail.Message))
+		if (transient != "loading model" && transient != "no slot available") ||
+			(result.Status != "" && result.Status != "error" && result.Status != transient) {
+			return unhealthy()
+		}
+		result.Status = transient
+	}
 	switch result.Status {
 	case "ok":
-		if resp.StatusCode != http.StatusOK || result.Error != nil {
-			return ServerStatusError, fmt.Errorf("llama-server health returned HTTP %d: %s", resp.StatusCode, body)
+		if resp.StatusCode != http.StatusOK {
+			return unhealthy()
 		}
 		return ServerStatusReady, nil
 	case "loading model":
@@ -1967,15 +2002,7 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 	case "no slot available":
 		return ServerStatusNoSlotsAvailable, nil
 	default:
-		if result.Error != nil {
-			switch strings.ToLower(strings.TrimSpace(result.Error.Message)) {
-			case "loading model":
-				return ServerStatusLoadingModel, nil
-			case "no slot available":
-				return ServerStatusNoSlotsAvailable, nil
-			}
-		}
-		return ServerStatusError, fmt.Errorf("llama-server error: %s", string(body))
+		return unhealthy()
 	}
 }
 

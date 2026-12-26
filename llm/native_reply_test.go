@@ -244,6 +244,41 @@ func TestNativeReusableRunnerResetsNumKeep(t *testing.T) {
 	}
 }
 
+func TestNativeHealthRejectsContradictoryRunnerStatus(t *testing.T) {
+	for _, tt := range []struct {
+		code int
+		body string
+		oom  bool
+	}{
+		{500, `{"status":"loading model","error":{"message":"out of memory"}}`, true},
+		{503, `{"status":"no slot available","error":{"message":"CUDA error: out of memory"}}`, true},
+		{200, `{"status":"loading model","message":"compute buffer allocation failed"}`, true},
+		{503, `{"status":"ok","error":"failed to allocate graph"}`, true},
+		{400, `{"error":{"message":"loading model"}}`, false},
+		{200, `{"status":"loading model","error":{"message":"invalid GGUF"}}`, false},
+		{503, `{"error":{"message":"no slot available","code":500}}`, false},
+		{503, `{"status":"no slot available","error":{"message":"loading model"}}`, false},
+	} {
+		r := &llamaServerRunner{client: &http.Client{Transport: nativeReplyFixture(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: tt.code, Body: io.NopCloser(strings.NewReader(tt.body))}, nil
+		})}}
+		status, err := r.getServerStatus(t.Context())
+		if status != ServerStatusError || err == nil || IsOutOfMemory(err) != tt.oom || !strings.Contains(err.Error(), tt.body) {
+			t.Errorf("health HTTP %d %s: got status %v error %v", tt.code, tt.body, status, err)
+		}
+	}
+}
+
+func TestNativeHealthRejectsUnboundedReply(t *testing.T) {
+	reader := strings.NewReader(`{"status":"ok","log":"` + strings.Repeat(".", 1<<20) + `"}`)
+	r := &llamaServerRunner{client: &http.Client{Transport: nativeReplyFixture(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(reader)}, nil
+	})}}
+	if err := r.Ping(t.Context()); err == nil || reader.Len() < 900<<10 {
+		t.Errorf("read %d bytes on a health poll, err %v", reader.Size()-int64(reader.Len()), err)
+	}
+}
+
 func TestNativeStaleBusyProbeCannotKeepRunnerAlive(t *testing.T) {
 	for _, payload := range []string{`{"status":"no slot available"}`, `{"error":{"message":"loading model"}}`} {
 		r := &llamaServerRunner{}

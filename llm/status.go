@@ -5,7 +5,6 @@ import (
 	"io"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // StatusWriter is a writer that captures error messages from the llama runner process
@@ -13,10 +12,11 @@ type StatusWriter struct {
 	out io.Writer
 	// Subprocess wrappers may wire both stdout and stderr to the same
 	// StatusWriter, and os/exec serializes Write calls in that case.
-	lastErrMsg             atomic.Value
 	activityMu             sync.Mutex
+	lastErrMsg             string // completed diagnostic lines, protected by activityMu
+	statusTailStart        int    // skip bytes predating a diagnostic reset
 	activityTail           []byte
-	activityDiscardingLine bool
+	oversizedLine          oversizedLogLine
 	lastCUDAReservation    string // previous CUDA denial, protected by activityMu
 	kvReserveDiagnostic    string // previous complete runner line, protected by activityMu
 	activity               RuntimeActivity
@@ -40,17 +40,22 @@ func (w *StatusWriter) LastError() string {
 	if w == nil {
 		return ""
 	}
-	if v := w.lastErrMsg.Load(); v != nil {
-		return v.(string)
-	}
-	return ""
+	w.activityMu.Lock()
+	defer w.activityMu.Unlock()
+	// A child may exit without a final newline. Inspect that tail without
+	// committing a fragment each time the startup monitor polls.
+	detail, _ := w.pendingDiagnostic(w.activityTail)
+	return joinStatusError(w.lastErrMsg, detail)
 }
 
 func (w *StatusWriter) SetLastError(msg string) {
 	if w == nil {
 		return
 	}
-	w.lastErrMsg.Store(msg)
+	w.activityMu.Lock()
+	defer w.activityMu.Unlock()
+	w.lastErrMsg = msg
+	w.statusTailStart = len(w.activityTail)
 }
 
 func (w *StatusWriter) AppendError(msg string) {
@@ -58,7 +63,16 @@ func (w *StatusWriter) AppendError(msg string) {
 		return
 	}
 
-	if current := w.LastError(); current != "" {
+	w.activityMu.Lock()
+	defer w.activityMu.Unlock()
+	w.lastErrMsg = joinStatusError(w.lastErrMsg, msg)
+}
+
+func joinStatusError(current, msg string) string {
+	if msg == "" {
+		return current
+	}
+	if current != "" {
 		msg = current + "\n" + msg
 	}
 
@@ -69,13 +83,11 @@ func (w *StatusWriter) AppendError(msg string) {
 		}
 	}
 
-	w.SetLastError(msg)
+	return msg
 }
 
 // TODO - regex matching to detect errors like
 // libcublasLt.so.11: cannot open shared object file: No such file or directory
-// TODO - if we later see error lines split across multiple Write calls in real
-// logs, add a small rolling buffer here to capture those fragments.
 
 var errorPrefixes = []string{
 	"mlx:",
@@ -178,20 +190,6 @@ func lastNonEmptyLine(msg string) string {
 
 func (w *StatusWriter) Write(b []byte) (int, error) {
 	w.observeActivity(b)
-	for raw := range bytes.SplitSeq(b, []byte{'\n'}) {
-		if len(raw) == 0 || plainMappedWeightLine(raw) {
-			continue
-		}
-		line := strings.TrimRight(string(raw), " \t\r")
-		if line == "" {
-			continue
-		}
-
-		if errMsg := statusErrorLine(line); errMsg != "" {
-			w.AppendError(errMsg)
-		}
-	}
-
 	if w.out == nil {
 		return len(b), nil
 	}
@@ -199,23 +197,31 @@ func (w *StatusWriter) Write(b []byte) (int, error) {
 	return w.out.Write(b)
 }
 
-func statusErrorLine(line string) string {
+// Classify the same logical record for the startup monitor and runtime OOM
+// tracking. Structured progress values are never diagnostics.
+func (w *StatusWriter) pendingDiagnostic(raw []byte) (string, bool) {
+	if len(raw) == 0 || w.oversizedLine == oversizedActivity || bytes.HasPrefix(raw, []byte(activityMarker)) {
+		return "", false
+	}
+	line := string(bytes.TrimRight(raw[w.statusTailStart:], " \t\r"))
+	oom := IsOutOfMemoryMessage(line)
 	errStart := -1
-	errPrefix := ""
 	for _, prefix := range errorPrefixes {
 		if i := strings.Index(line, prefix); i >= 0 && (errStart < 0 || i < errStart) {
 			errStart = i
-			errPrefix = prefix
+			if i == 0 {
+				break
+			}
 		}
 	}
 
 	if errStart >= 0 {
-		return errPrefix + strings.TrimRight(line[errStart+len(errPrefix):], " \t\r")
+		return line[errStart:], oom
 	}
 
-	if IsOutOfMemoryMessage(line) {
-		return line
+	if oom {
+		return line, true
 	}
 
-	return ""
+	return "", false
 }
