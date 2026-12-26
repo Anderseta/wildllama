@@ -1,10 +1,7 @@
 package parsers
 
 import (
-	"encoding/json"
 	"errors"
-	"log/slog"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -39,7 +36,9 @@ type LFM2Parser struct {
 	needsThinkingLeadingTrim bool // trim leading whitespace after <think> tag
 	needsContentLeadingTrim  bool // trim leading whitespace after </think> tag
 	toolNames                map[string]struct{}
-	hasTools                 bool
+	bare                     strings.Builder
+	prose                    bool
+	end                      pythonGroupEnd
 }
 
 func (p *LFM2Parser) HasToolSupport() bool {
@@ -89,9 +88,14 @@ func (p *LFM2Parser) setInitialState(lastMessage *api.Message, thinkValue *api.T
 }
 
 func (p *LFM2Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
+	p.needsThinkingLeadingTrim = false
+	p.needsContentLeadingTrim = false
 	p.toolNames = make(map[string]struct{}, len(tools))
 	p.callIndex = 0
-	p.hasTools = len(tools) > 0
+	p.bare.Reset()
+	p.end = pythonGroupEnd{}
+	p.prose = lastMessage != nil && lastMessage.Role == "assistant" && lastMessage.Content != ""
 	for _, tool := range tools {
 		if tool.Function.Name != "" {
 			p.toolNames[tool.Function.Name] = struct{}{}
@@ -135,7 +139,23 @@ func (p *LFM2Parser) Add(s string, done bool) (content string, thinking string, 
 		}
 	}
 
-	events := p.parseEvents()
+	events, err := p.parseEvents()
+	if err != nil {
+		return "", "", nil, err
+	}
+	if done && p.ToolCallOpen() {
+		return "", "", nil, errors.New("incomplete LFM2 tool call")
+	}
+	if done && p.buffer.Len() > 0 {
+		switch p.state {
+		case LFM2CollectingContent:
+			events = append(events, lfm2EventContent{content: p.buffer.String()})
+			p.buffer.Reset()
+		case LFM2CollectingThinking:
+			events = append(events, lfm2EventThinkingContent{content: p.buffer.String()})
+			p.buffer.Reset()
+		}
+	}
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -151,12 +171,15 @@ func (p *LFM2Parser) Add(s string, done bool) (content string, thinking string, 
 		}
 	}
 
-	// Fallback for models that emit bare tool calls without <|tool_call_*|> wrappers.
-	if done && len(toolCalls) == 0 && p.hasTools {
-		candidate := strings.TrimSpace(contentSb.String())
-		if fallbackCalls, parseErr := p.parseToolCallsContent(candidate); parseErr == nil && p.toolCallsAllowed(fallbackCalls) {
-			contentSb.Reset()
-			toolCalls = append(toolCalls, fallbackCalls...)
+	content = contentSb.String()
+	if !p.prose && len(p.toolNames) > 0 {
+		if len(toolCalls) > 0 || p.ToolCallOpen() {
+			// Visible text preceding an explicit wrapper is never a bare call.
+			content = p.bare.String() + content
+			p.bare.Reset()
+			p.prose = true
+		} else if p.state == LFM2CollectingContent && (content != "" || done) {
+			content, toolCalls = p.resolveBare(content, done)
 		}
 	}
 
@@ -165,7 +188,51 @@ func (p *LFM2Parser) Add(s string, done bool) (content string, thinking string, 
 		p.callIndex++
 	}
 
-	return contentSb.String(), thinkingSb.String(), toolCalls, nil
+	return content, thinkingSb.String(), toolCalls, nil
+}
+
+func (p *LFM2Parser) ToolCallOpen() bool {
+	return p.state == LFM2CollectingToolCalls
+}
+
+// A bare command must be the entire visible answer. Keep only a possible
+// leading invocation until EOF. Once a prefix is prose, the last streamed
+// chunk cannot turn a code example into a command.
+func (p *LFM2Parser) resolveBare(s string, done bool) (string, []api.ToolCall) {
+	if p.bare.Len() > 0 {
+		p.bare.WriteString(s)
+		s = p.bare.String()
+	}
+	body := strings.TrimLeftFunc(s, unicode.IsSpace)
+	body = strings.TrimLeftFunc(strings.TrimPrefix(body, "["), unicode.IsSpace)
+	name, _, opened := strings.Cut(body, "(")
+	name = strings.TrimSpace(name)
+	if !done {
+		_, possible := p.toolNames[name]
+		if !opened {
+			for tool := range p.toolNames {
+				if strings.HasPrefix(tool, name) {
+					possible = true
+					break
+				}
+			}
+		}
+		if possible {
+			if p.bare.Len() == 0 {
+				p.bare.WriteString(s)
+			}
+			return "", nil
+		}
+	} else if _, declared := p.toolNames[name]; opened && declared {
+		if calls, err := p.parseToolCallsContent(s); err == nil && p.toolCallsAllowed(calls) {
+			p.bare.Reset()
+			p.prose = true
+			return "", calls
+		}
+	}
+	p.bare.Reset()
+	p.prose = true
+	return s, nil
 }
 
 func (p *LFM2Parser) toolCallsAllowed(calls []api.ToolCall) bool {
@@ -183,26 +250,30 @@ func (p *LFM2Parser) toolCallsAllowed(calls []api.ToolCall) bool {
 	return true
 }
 
-func (p *LFM2Parser) parseEvents() []lfm2Event {
+func (p *LFM2Parser) parseEvents() ([]lfm2Event, error) {
 	var all []lfm2Event
 
 	keepLooping := true
 	for keepLooping {
 		var events []lfm2Event
-		events, keepLooping = p.eat()
+		var err error
+		events, keepLooping, err = p.eat()
+		if err != nil {
+			return nil, err
+		}
 		if len(events) > 0 {
 			all = append(all, events...)
 		}
 	}
 
-	return all
+	return all, nil
 }
 
-func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
+func (p *LFM2Parser) eat() ([]lfm2Event, bool, error) {
 	var events []lfm2Event
 	bufStr := p.buffer.String()
 	if bufStr == "" {
-		return events, false
+		return events, false, nil
 	}
 
 	switch p.state {
@@ -216,17 +287,17 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 			p.buffer.WriteString(after)
 			p.state = LFM2CollectingThinking
 			p.needsThinkingLeadingTrim = true
-			return events, true
+			return events, true, nil
 		}
 		if trimmed == "" || strings.HasPrefix(lfm2ThinkingOpenTag, trimmed) {
 			// Only whitespace so far, or a partial "<think>" prefix; wait for more.
-			return events, false
+			return events, false, nil
 		}
 		// Direct answer: no thinking block.
 		p.buffer.Reset()
 		p.buffer.WriteString(trimmed)
 		p.state = LFM2CollectingContent
-		return events, true
+		return events, true, nil
 
 	case LFM2CollectingThinking:
 		// Strip opening <think> tag if present
@@ -268,7 +339,7 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 			if len(thinking) > 0 {
 				events = append(events, lfm2EventThinkingContent{content: thinking})
 			}
-			return events, true
+			return events, true, nil
 		} else if overlapLen := overlap(bufStr, lfm2ThinkingCloseTag); overlapLen > 0 { // partial </think>
 			beforePartialTag := bufStr[:len(bufStr)-overlapLen]
 			trailingLen := trailingWhitespaceLen(beforePartialTag)
@@ -281,7 +352,7 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 			if len(unambiguous) > 0 {
 				events = append(events, lfm2EventThinkingContent{content: unambiguous})
 			}
-			return events, false
+			return events, false, nil
 		} else { // otherwise its thinking content
 			whitespaceLen := trailingWhitespaceLen(bufStr)
 			ambiguousStart := len(bufStr) - whitespaceLen
@@ -293,7 +364,7 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 			if len(unambiguous) > 0 {
 				events = append(events, lfm2EventThinkingContent{content: unambiguous})
 			}
-			return events, false
+			return events, false, nil
 		}
 
 	case LFM2CollectingContent:
@@ -322,48 +393,34 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 			if len(contentBefore) > 0 {
 				events = append(events, lfm2EventContent{content: contentBefore})
 			}
-			return events, true
+			return events, true, nil
 		} else { // otherwise its content
+			end := len(bufStr) - overlap(bufStr, lfm2ToolCallStartTag)
 			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, lfm2EventContent{content: bufStr})
+			p.buffer.WriteString(bufStr[end:])
+			if end > 0 {
+				events = append(events, lfm2EventContent{content: bufStr[:end]})
 			}
-			return events, false
+			return events, false, nil
 		}
 
 	case LFM2CollectingToolCalls:
-		// Look for complete tool call JSON between tags
-		if idx := strings.Index(bufStr, lfm2ToolCallEndTag); idx != -1 {
-			toolCallContent := bufStr[:idx]
-
-			if toolCalls, err := p.parseToolCallsContent(toolCallContent); err == nil && len(toolCalls) > 0 {
-				remaining := bufStr[idx+len(lfm2ToolCallEndTag):]
-
-				// Check if there's another tool call
-				if strings.HasPrefix(remaining, lfm2ToolCallStartTag) {
-					remaining = remaining[len(lfm2ToolCallStartTag):]
-				} else {
-					// No more tool calls, go back to content
-					remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
-					p.state = LFM2CollectingContent
-				}
-
-				p.buffer.Reset()
-				p.buffer.WriteString(remaining)
-
-				for _, tc := range toolCalls {
-					events = append(events, lfm2EventToolCall{toolCall: tc})
-				}
-				return events, true
-			} else if err != nil {
-				slog.Warn("lfm2 tool call parsing failed", "error", err, "content", toolCallContent)
+		if idx := p.end.find(bufStr, lfm2ToolCallEndTag); idx >= 0 {
+			toolCalls, err := p.parseToolCallsContent(bufStr[:idx])
+			if err != nil {
+				return nil, false, err
 			}
+			remaining := strings.TrimLeftFunc(bufStr[idx+len(lfm2ToolCallEndTag):], unicode.IsSpace)
+			p.state = LFM2CollectingContent
+			p.buffer.Reset()
+			p.buffer.WriteString(remaining)
+			for _, tc := range toolCalls {
+				events = append(events, lfm2EventToolCall{toolCall: tc})
+			}
+			return events, true, nil
 		}
-
-		return events, false
 	}
-
-	return events, false
+	return events, false, nil
 }
 
 // parseToolCallsContent parses one or more Python-style tool calls.
@@ -384,70 +441,35 @@ func (p *LFM2Parser) parseToolCallsContent(content string) ([]api.ToolCall, erro
 func (p *LFM2Parser) parsePythonStyleToolCalls(content string) ([]api.ToolCall, error) {
 	content = strings.TrimSpace(content)
 
-	// Strip outer brackets if present: [func(...)] -> func(...)
 	if strings.HasPrefix(content, "[") && strings.HasSuffix(content, "]") {
 		content = content[1 : len(content)-1]
+	} else if strings.HasSuffix(content, ",") {
+		return nil, errors.New("incomplete LFM2 tool list")
 	}
-
-	var toolCalls []api.ToolCall
-
-	// Parse multiple function calls separated by commas at the top level
-	for len(content) > 0 {
-		content = strings.TrimSpace(content)
-		if content == "" {
-			break
-		}
-
-		// Skip leading comma from previous iteration
-		if strings.HasPrefix(content, ",") {
-			content = strings.TrimSpace(content[1:])
-			if content == "" {
-				break
-			}
-		}
-
-		// Find function name
-		parenIdx := strings.Index(content, "(")
-		if parenIdx == -1 {
-			return nil, errors.New("invalid tool call: no opening parenthesis")
-		}
-
-		funcName := strings.TrimSpace(content[:parenIdx])
-		if funcName == "" {
-			return nil, errors.New("invalid tool call: empty function name")
-		}
-
-		// Find matching closing parenthesis
-		closeIdx := findMatchingParen(content, parenIdx)
-		if closeIdx == -1 {
-			return nil, errors.New("invalid tool call: no matching closing parenthesis")
-		}
-
-		argsStr := content[parenIdx+1 : closeIdx]
-		args := api.NewToolCallFunctionArguments()
-
-		if argsStr != "" {
-			if err := parsePythonArgs(argsStr, &args); err != nil {
-				return nil, err
-			}
-		}
-
-		toolCalls = append(toolCalls, api.ToolCall{
-			Function: api.ToolCallFunction{
-				Name:      funcName,
-				Arguments: args,
-			},
-		})
-
-		// Move past this function call
-		content = content[closeIdx+1:]
+	items, err := splitPythonFields(content, ',')
+	if err != nil {
+		return nil, err
 	}
-
-	if len(toolCalls) == 0 {
+	if len(items) == 0 {
 		return nil, errors.New("no tool calls found")
 	}
-
-	return toolCalls, nil
+	calls := make([]api.ToolCall, 0, len(items))
+	for _, item := range items {
+		open := strings.IndexByte(item, '(')
+		if open < 1 || findMatchingParen(item, open) != len(item)-1 {
+			return nil, errors.New("invalid LFM2 tool call")
+		}
+		name := strings.TrimSpace(item[:open])
+		if name == "" || strings.ContainsAny(name, "[]{}='\":,") || strings.IndexFunc(name, unicode.IsSpace) >= 0 {
+			return nil, errors.New("invalid LFM2 tool name")
+		}
+		args := api.NewToolCallFunctionArguments()
+		if err := parsePythonArgs(item[open+1:len(item)-1], &args); err != nil {
+			return nil, err
+		}
+		calls = append(calls, api.ToolCall{Function: api.ToolCallFunction{Name: name, Arguments: args}})
+	}
+	return calls, nil
 }
 
 // findMatchingParen finds the index of the closing parenthesis matching the one at openIdx
@@ -494,140 +516,32 @@ func (p *LFM2Parser) parseToolCallContent(content string) (api.ToolCall, error) 
 
 // parsePythonArgs parses Python-style keyword arguments: key='value', key2="value2"
 func parsePythonArgs(argsStr string, args *api.ToolCallFunctionArguments) error {
-	i := 0
-	for i < len(argsStr) {
-		// Skip separators and whitespace.
-		for i < len(argsStr) && (argsStr[i] == ',' || unicode.IsSpace(rune(argsStr[i]))) {
-			i++
+	fields, err := splitPythonFields(argsStr, ',')
+	if err != nil {
+		return err
+	}
+	for _, field := range fields {
+		key, token, found := strings.Cut(field, "=")
+		key, token = strings.TrimSpace(key), strings.TrimSpace(token)
+		if !found || key == "" || token == "" || strings.IndexFunc(key, unicode.IsSpace) >= 0 {
+			return errors.New("invalid LFM2 keyword argument")
 		}
-		if i >= len(argsStr) {
-			break
+		if _, exists := args.Get(key); exists {
+			return errors.New("duplicate LFM2 keyword argument")
 		}
-
-		keyStart := i
-		for i < len(argsStr) && argsStr[i] != '=' && argsStr[i] != ',' {
-			i++
-		}
-		if i >= len(argsStr) || argsStr[i] != '=' {
-			return errors.New("invalid argument: expected '='")
-		}
-
-		key := strings.TrimSpace(argsStr[keyStart:i])
-		if key == "" {
-			return errors.New("invalid argument: empty key")
-		}
-		i++ // skip '='
-
-		for i < len(argsStr) && unicode.IsSpace(rune(argsStr[i])) {
-			i++
-		}
-		if i >= len(argsStr) {
-			return errors.New("invalid argument: missing value")
-		}
-
-		value, next, err := parsePythonArgValue(argsStr, i)
+		value, err := parsePythonLiteral(token)
 		if err != nil {
 			return err
 		}
 		args.Set(key, value)
-		i = next
-
-		// Optional trailing comma before next key/value.
-		if i < len(argsStr) && argsStr[i] == ',' {
-			i++
-		}
 	}
-
 	return nil
-}
-
-func parsePythonArgValue(s string, i int) (any, int, error) {
-	if i >= len(s) {
-		return nil, i, errors.New("invalid argument: missing value")
-	}
-
-	// Quoted string literal.
-	if s[i] == '\'' || s[i] == '"' {
-		quote := s[i]
-		i++
-		start := i
-		for i < len(s) {
-			if s[i] == '\\' && i+1 < len(s) {
-				i += 2
-				continue
-			}
-			if s[i] == quote {
-				value := s[start:i]
-				i++
-				return value, i, nil
-			}
-			i++
-		}
-		return nil, i, errors.New("invalid argument: unterminated string")
-	}
-
-	// Unquoted literal. Consume until top-level comma.
-	start := i
-	depthParen, depthSquare, depthCurly := 0, 0, 0
-	inString := false
-	var quote byte
-	escaped := false
-
-	for i < len(s) {
-		ch := s[i]
-		if inString {
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == quote {
-				inString = false
-			}
-			i++
-			continue
-		}
-
-		switch ch {
-		case '\'', '"':
-			inString = true
-			quote = ch
-		case '(':
-			depthParen++
-		case ')':
-			if depthParen > 0 {
-				depthParen--
-			}
-		case '[':
-			depthSquare++
-		case ']':
-			if depthSquare > 0 {
-				depthSquare--
-			}
-		case '{':
-			depthCurly++
-		case '}':
-			if depthCurly > 0 {
-				depthCurly--
-			}
-		case ',':
-			if depthParen == 0 && depthSquare == 0 && depthCurly == 0 {
-				token := strings.TrimSpace(s[start:i])
-				value, err := parsePythonLiteral(token)
-				return value, i, err
-			}
-		}
-		i++
-	}
-
-	token := strings.TrimSpace(s[start:i])
-	value, err := parsePythonLiteral(token)
-	return value, i, err
 }
 
 func parsePythonLiteral(token string) (any, error) {
 	switch token {
 	case "":
-		return "", nil
+		return nil, errors.New("missing LFM2 value")
 	case "true", "True":
 		return true, nil
 	case "false", "False":
@@ -636,27 +550,26 @@ func parsePythonLiteral(token string) (any, error) {
 		return nil, nil
 	}
 
-	if v, err := strconv.ParseInt(token, 10, 64); err == nil {
-		return v, nil
-	}
-	if v, err := strconv.ParseFloat(token, 64); err == nil {
-		return v, nil
+	if token[0] == '\'' || token[0] == '"' {
+		// LFM2 preserves backslash escapes in top-level keyword strings.
+		return pythonQuotedBody(token)
 	}
 
 	if strings.HasPrefix(token, "[") || strings.HasPrefix(token, "{") {
 		var parsed any
-		if err := json.Unmarshal([]byte(token), &parsed); err == nil {
-			return parsed, nil
+		if decodeTypedToolJSON(token, &parsed) {
+			return api.ToolArgumentNumbers(parsed), nil
 		}
 
 		if converted, err := pythonLiteralToJSON(token); err == nil {
-			if err := json.Unmarshal([]byte(converted), &parsed); err == nil {
-				return parsed, nil
+			if decodeTypedToolJSON(converted, &parsed) {
+				return api.ToolArgumentNumbers(parsed), nil
 			}
 		}
+		return nil, errors.New("invalid LFM2 list or object")
 	}
 
-	return token, nil
+	return pythonNumberOrText(token)
 }
 
 func pythonLiteralToJSON(s string) (string, error) {
@@ -672,13 +585,15 @@ func pythonLiteralToJSON(s string) (string, error) {
 
 		if inString {
 			if escaped {
+				if ch != '\'' {
+					out.WriteByte('\\')
+				}
 				out.WriteByte(ch)
 				escaped = false
 				continue
 			}
 
 			if ch == '\\' {
-				out.WriteByte(ch)
 				escaped = true
 				continue
 			}

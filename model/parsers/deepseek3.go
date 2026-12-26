@@ -119,7 +119,7 @@ func (p *DeepSeek3Parser) Add(s string, done bool) (content string, thinking str
 	if appendToolDelta(&p.buffer, s, waiting, nestedToolEndSuffix) {
 		return "", "", nil, nil
 	}
-	events := p.parseEvents()
+	events := p.parseEvents(done)
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -143,13 +143,13 @@ func (p *DeepSeek3Parser) Add(s string, done bool) (content string, thinking str
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
 }
 
-func (p *DeepSeek3Parser) parseEvents() []deepseekEvent {
+func (p *DeepSeek3Parser) parseEvents(done bool) []deepseekEvent {
 	var all []deepseekEvent
 
 	keepLooping := true
 	for keepLooping {
 		var events []deepseekEvent
-		events, keepLooping = p.eat()
+		events, keepLooping = p.eat(done)
 		if len(events) > 0 {
 			all = append(all, events...)
 		}
@@ -158,7 +158,49 @@ func (p *DeepSeek3Parser) parseEvents() []deepseekEvent {
 	return all
 }
 
-func (p *DeepSeek3Parser) eat() ([]deepseekEvent, bool) {
+// DeepSeek and Cogito must enter the first block in the stream. A later
+// calls marker may itself be part of the output of an earlier tool.
+func takeNestedToolContent(buf *strings.Builder, calls, output string, done bool) (content, tag string) {
+	s := buf.String()
+	i, tag := strings.Index(s, calls), calls
+	if j := strings.Index(s, output); j >= 0 && (i < 0 || j < i) {
+		i, tag = j, output
+	}
+	if i < 0 {
+		i, tag = len(s), ""
+		// Only a suffix that could still become an opening tag needs to wait.
+		if !done {
+			i -= longestOverlap(s, calls, output)
+			if i == 0 {
+				return "", ""
+			}
+		}
+	}
+	buf.Reset()
+	buf.WriteString(s[i+len(tag):])
+	return s[:i], tag
+}
+
+// A complete item can be emitted before the outer block closes. Never
+// consume an item from a later block, which would discard the text between.
+func takeNestedToolItem(buf *strings.Builder, begin, end, outerEnd string) (string, bool) {
+	s := buf.String()
+	block, _, _ := strings.Cut(s, outerEnd)
+	i := strings.Index(block, begin)
+	if i == -1 {
+		return "", false
+	}
+	start := i + len(begin)
+	j := strings.Index(block[start:], end)
+	if j == -1 {
+		return "", false
+	}
+	buf.Reset()
+	buf.WriteString(strings.TrimLeftFunc(s[start+j+len(end):], unicode.IsSpace))
+	return s[start : start+j], true
+}
+
+func (p *DeepSeek3Parser) eat(done bool) ([]deepseekEvent, bool) {
 	var events []deepseekEvent
 	bufStr := p.buffer.String()
 	if bufStr == "" {
@@ -211,59 +253,28 @@ func (p *DeepSeek3Parser) eat() ([]deepseekEvent, bool) {
 		}
 
 	case DeepSeekCollectingContent:
-		switch {
-		case strings.Contains(bufStr, deepseekToolCallsBeginTag): // content[<｜tool▁calls▁begin｜>] -> tool calls
-			split := strings.SplitN(bufStr, deepseekToolCallsBeginTag, 2)
-			contentBefore := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			remaining := split[1]
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+		content, tag := takeNestedToolContent(&p.buffer, deepseekToolCallsBeginTag, deepseekToolOutputBeginTag, done)
+		switch tag {
+		case deepseekToolCallsBeginTag:
+			content = strings.TrimRightFunc(content, unicode.IsSpace)
 			p.state = DeepSeekCollectingToolCalls
-
-			if len(contentBefore) > 0 {
-				events = append(events, deepseekEventContent{content: contentBefore})
-			}
-			return events, true
-		case strings.Contains(bufStr, deepseekToolOutputBeginTag): // content[<｜tool▁output▁begin｜>] -> tool output
-			split := strings.SplitN(bufStr, deepseekToolOutputBeginTag, 2)
-			contentBefore := split[0] // Don't trim whitespace - preserve spaces
-			remaining := split[1]
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+		case deepseekToolOutputBeginTag:
 			p.state = DeepSeekCollectingToolOutput
-
-			if len(contentBefore) > 0 {
-				events = append(events, deepseekEventContent{content: contentBefore})
-			}
-			return events, true
-		default: // otherwise its content
-			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, deepseekEventContent{content: bufStr})
-			}
-			return events, false
 		}
+		if content != "" {
+			events = append(events, deepseekEventContent{content: content})
+		}
+		return events, tag != ""
 
 	case DeepSeekCollectingToolCalls:
-		if idx := strings.Index(bufStr, deepseekToolCallBeginTag); idx != -1 {
-			startIdx := idx + len(deepseekToolCallBeginTag)
-			if endIdx := strings.Index(bufStr[startIdx:], deepseekToolCallEndTag); endIdx != -1 {
-				toolCallContent := bufStr[startIdx : startIdx+endIdx]
-
-				remaining := strings.TrimLeftFunc(bufStr[startIdx+endIdx+len(deepseekToolCallEndTag):], unicode.IsSpace)
-				p.buffer.Reset()
-				p.buffer.WriteString(remaining)
-
-				toolCall, err := p.parseToolCallContent(toolCallContent)
-				if err != nil {
-					slog.Warn("deepseek tool call parsing failed", "error", err)
-					return events, true
-				}
-				events = append(events, deepseekEventToolCall{toolCall: toolCall})
+		if item, ok := takeNestedToolItem(&p.buffer, deepseekToolCallBeginTag, deepseekToolCallEndTag, deepseekToolCallsEndTag); ok {
+			toolCall, err := p.parseToolCallContent(item)
+			if err != nil {
+				slog.Warn("deepseek tool call parsing failed", "error", err)
 				return events, true
 			}
+			events = append(events, deepseekEventToolCall{toolCall: toolCall})
+			return events, true
 		}
 
 		if idx := strings.Index(bufStr, deepseekToolCallsEndTag); idx != -1 {

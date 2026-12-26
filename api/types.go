@@ -317,11 +317,18 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			return err
 		}
+		name, ok := key.(string)
+		if !ok {
+			return fmt.Errorf("expected a tool argument name")
+		}
+		if _, exists := args.Get(name); exists {
+			return fmt.Errorf("duplicate tool argument name")
+		}
 		var value any
 		if err := dec.Decode(&value); err != nil {
 			return err
 		}
-		args.Set(key.(string), ToolArgumentNumbers(value))
+		args.Set(name, ToolArgumentNumbers(value))
 	}
 	if _, err := dec.Token(); err != nil {
 		return err
@@ -1212,6 +1219,10 @@ type GenerateResponse struct {
 	Metrics
 
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+
+	// ToolCallsTruncated marks a batch withheld because generation stopped
+	// at the token limit in the middle of a tool call.
+	ToolCallsTruncated bool `json:"tool_calls_truncated,omitempty"`
 
 	DebugInfo *DebugInfo `json:"_debug_info,omitempty"`
 

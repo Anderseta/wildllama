@@ -566,9 +566,10 @@ func TestFindJSONEnd(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := findJSONEnd(tt.input)
+			var end ministralJSONEnd
+			result := end.find(tt.input)
 			if result != tt.expected {
-				t.Errorf("findJSONEnd(%q) = %d, want %d", tt.input, result, tt.expected)
+				t.Errorf("find(%q) = %d, want %d", tt.input, result, tt.expected)
 			}
 		})
 	}

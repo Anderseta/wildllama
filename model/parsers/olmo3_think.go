@@ -61,6 +61,7 @@ func (p *Olmo3ThinkParser) setInitialState(lastMessage *api.Message) {
 }
 
 func (p *Olmo3ThinkParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
 	p.setInitialState(lastMessage)
 	return tools
 }
@@ -96,6 +97,10 @@ func (p *Olmo3ThinkParser) Add(s string, done bool) (content string, thinking st
 		}
 	}
 
+	if done && p.state == olmo3CollectingThink && p.buffer.Len() > 0 {
+		thinkingSb.WriteString(p.buffer.String())
+		p.buffer.Reset()
+	}
 	return contentSb.String(), thinkingSb.String(), nil, nil
 }
 

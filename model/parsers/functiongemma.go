@@ -1,8 +1,9 @@
 package parsers
 
 import (
-	"fmt"
-	"regexp"
+	"encoding/json"
+	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -18,6 +19,7 @@ const (
 const (
 	functionGemmaFunctionCallOpen  = "<start_function_call>"
 	functionGemmaFunctionCallClose = "<end_function_call>"
+	functionGemmaEscape            = "<escape>"
 )
 
 // This format uses <start_function_call>call:name{args}<end_function_call> for tool calls.
@@ -26,6 +28,7 @@ type FunctionGemmaParser struct {
 	buffer    strings.Builder
 	tools     []api.Tool
 	callIndex int
+	scanFrom  int // bytes through the last closing tag inside a string
 }
 
 func (p *FunctionGemmaParser) HasToolSupport() bool     { return true }
@@ -36,6 +39,7 @@ func (p *FunctionGemmaParser) PreservedTokens() []string {
 	return []string{
 		functionGemmaFunctionCallOpen,
 		functionGemmaFunctionCallClose,
+		functionGemmaEscape,
 	}
 }
 
@@ -44,6 +48,7 @@ func (p *FunctionGemmaParser) Init(tools []api.Tool, lastMessage *api.Message, t
 	p.tools = tools
 	p.state = FunctionGemmaCollectingContent
 	p.callIndex = 0
+	p.scanFrom = 0
 	return tools
 }
 
@@ -66,7 +71,10 @@ func (p *FunctionGemmaParser) Add(s string, done bool) (content string, thinking
 	if appendToolDelta(&p.buffer, s, !done && p.state == FunctionGemmaCollectingToolCalls, functionGemmaFunctionCallClose) {
 		return "", "", nil, nil
 	}
-	events := p.parseEvents()
+	events, err := p.parseEvents(done)
+	if err != nil {
+		return "", "", nil, err
+	}
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -87,254 +95,236 @@ func (p *FunctionGemmaParser) Add(s string, done bool) (content string, thinking
 	return contentSb.String(), "", toolCalls, nil
 }
 
-func (p *FunctionGemmaParser) parseEvents() []functionGemmaEvent {
-	var all []functionGemmaEvent
-
-	keepLooping := true
-	for keepLooping {
-		var events []functionGemmaEvent
-		events, keepLooping = p.eat()
-		if len(events) > 0 {
-			all = append(all, events...)
-		}
-	}
-
-	return all
-}
-
-// emitWithPartialCheck extracts unambiguous content before a potential partial tag
-func (p *FunctionGemmaParser) emitWithPartialCheck(bufStr, tag string) (unambiguous, ambiguous string) {
-	if overlapLen := overlap(bufStr, tag); overlapLen > 0 {
-		beforePartialTag := bufStr[:len(bufStr)-overlapLen]
-		return beforePartialTag, bufStr[len(beforePartialTag):]
-	}
-	return bufStr, ""
-}
-
-func (p *FunctionGemmaParser) eat() ([]functionGemmaEvent, bool) {
-	bufStr := p.buffer.String()
-	if bufStr == "" {
-		return nil, false
-	}
-
-	switch p.state {
-	case FunctionGemmaCollectingContent:
-		if strings.Contains(bufStr, functionGemmaFunctionCallOpen) {
-			split := strings.SplitN(bufStr, functionGemmaFunctionCallOpen, 2)
-			content := split[0]
-			p.buffer.Reset()
-			p.buffer.WriteString(split[1])
+func (p *FunctionGemmaParser) parseEvents(done bool) ([]functionGemmaEvent, error) {
+	var events []functionGemmaEvent
+	buf := p.buffer.String()
+	for {
+		if p.state == FunctionGemmaCollectingContent {
+			text, remaining, open := strings.Cut(buf, functionGemmaFunctionCallOpen)
+			if !open && !done {
+				n := len(buf) - overlap(buf, functionGemmaFunctionCallOpen)
+				text, remaining = buf[:n], buf[n:]
+			}
+			if text != "" {
+				events = append(events, FunctionGemmaEventContent{content: text})
+			}
+			buf = remaining
+			if !open {
+				break
+			}
 			p.state = FunctionGemmaCollectingToolCalls
-			if content != "" {
-				return []functionGemmaEvent{FunctionGemmaEventContent{content: content}}, true
+		}
+
+		end := p.callEnd(buf, done)
+		if end < 0 {
+			if done {
+				return nil, errors.New("incomplete FunctionGemma tool call")
 			}
-			return nil, true
+			break
 		}
-		unambig, ambig := p.emitWithPartialCheck(bufStr, functionGemmaFunctionCallOpen)
-		p.buffer.Reset()
-		p.buffer.WriteString(ambig)
-		if unambig != "" {
-			return []functionGemmaEvent{FunctionGemmaEventContent{content: unambig}}, false
+		tc, err := p.parseToolCall(buf[:end])
+		if err != nil {
+			return nil, err
 		}
-		return nil, false
-
-	case FunctionGemmaCollectingToolCalls:
-		if strings.Contains(bufStr, functionGemmaFunctionCallClose) {
-			split := strings.SplitN(bufStr, functionGemmaFunctionCallClose, 2)
-			remaining := split[1]
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-
-			var events []functionGemmaEvent
-			if tc, err := p.parseToolCall(split[0]); err == nil {
-				events = append(events, functionGemmaEventToolCall{toolCall: tc})
-			}
-
-			p.state = FunctionGemmaCollectingContent
-			return events, true
-		}
-		return nil, false
+		events = append(events, functionGemmaEventToolCall{toolCall: tc})
+		buf = buf[end+len(functionGemmaFunctionCallClose):]
+		p.state = FunctionGemmaCollectingContent
+		p.scanFrom = 0
 	}
 
-	return nil, false
+	if len(buf) < p.buffer.Len() {
+		p.buffer.Reset()
+		p.buffer.WriteString(buf)
+	}
+	return events, nil
 }
 
-// Matches call:function_name{args}
-var functionGemmaCallRegex = regexp.MustCompile(`call:([^{]+)\{(.*)\}`)
+// The renderer encloses strings in <escape> tokens. A closing tag inside
+// one of those strings is data, even when the next token is in another
+// chunk. Resume at the last such tag to avoid rescanning long arguments.
+func (p *FunctionGemmaParser) callEnd(buf string, done bool) int {
+	inString := p.scanFrom != 0
+	for {
+		before, _, found := strings.Cut(buf[p.scanFrom:], functionGemmaFunctionCallClose)
+		if !found {
+			// Older outputs can use a lone <escape> as the literal last
+			// value. Only disambiguate it at EOF, never partway through a
+			// string containing a literal closing tag.
+			if done && inString && strings.HasSuffix(buf, functionGemmaEscape+"}"+functionGemmaFunctionCallClose) {
+				return len(buf) - len(functionGemmaFunctionCallClose)
+			}
+			return -1
+		}
+		for text := before; ; {
+			var i int
+			if inString {
+				i = functionGemmaStringEnd(text)
+			} else {
+				i = strings.Index(text, functionGemmaEscape)
+			}
+			if i < 0 {
+				break
+			}
+			text = text[i+len(functionGemmaEscape):]
+			inString = !inString
+		}
+		end := p.scanFrom + len(before)
+		if !inString {
+			return end
+		}
+		p.scanFrom = end + len(functionGemmaFunctionCallClose)
+	}
+}
+
+// The renderer leaves literal <escape> text in string values. Only a
+// marker at a value boundary can close the string.
+func functionGemmaStringEnd(s string) int {
+	for start := 0; ; {
+		i := strings.Index(s[start:], functionGemmaEscape)
+		if i < 0 {
+			return -1
+		}
+		i += start
+		start = i + len(functionGemmaEscape)
+		after := strings.TrimLeft(s[start:], " \t\r\n")
+		if len(after) > 0 && (after[0] == ',' || after[0] == '}' || after[0] == ']') {
+			return i
+		}
+	}
+}
 
 func (p *FunctionGemmaParser) parseToolCall(content string) (api.ToolCall, error) {
-	toolCall := api.ToolCall{}
-
-	// Extract function name and arguments
-	match := functionGemmaCallRegex.FindStringSubmatch(content)
-	if len(match) < 3 {
-		return toolCall, nil
+	head, body, open := strings.Cut(strings.TrimSpace(content), "{")
+	name, prefix := strings.CutPrefix(head, "call:")
+	name = strings.TrimSpace(name)
+	if !open || !prefix || name == "" || strings.ContainsAny(name, "{}[],<>: \t\r\n") {
+		return api.ToolCall{}, errors.New("invalid FunctionGemma tool call header")
 	}
 
-	toolCall.Function.Name = match[1]
-	argsStr := match[2]
-
-	// Parse arguments
-	toolCall.Function.Arguments = p.parseArguments(argsStr)
-
-	return toolCall, nil
+	r := functionGemmaArguments{rest: body}
+	args, err := r.object(1)
+	if err != nil {
+		return api.ToolCall{}, err
+	}
+	if strings.TrimSpace(r.rest) != "" {
+		return api.ToolCall{}, errors.New("unexpected text after FunctionGemma arguments")
+	}
+	return api.ToolCall{Function: api.ToolCallFunction{Name: name, Arguments: args}}, nil
 }
 
-// parseArguments parses the key:value,key:value format
-func (p *FunctionGemmaParser) parseArguments(argsStr string) api.ToolCallFunctionArguments {
+// Consume each value once. Splitting on commas at every level can discard
+// incomplete members or turn a malformed nested value into a plain string.
+type functionGemmaArguments struct {
+	rest string
+}
+
+func (r *functionGemmaArguments) take(token string) bool {
+	var ok bool
+	r.rest, ok = strings.CutPrefix(strings.TrimLeft(r.rest, " \t\r\n"), token)
+	return ok
+}
+
+func (r *functionGemmaArguments) object(depth int) (api.ToolCallFunctionArguments, error) {
 	args := api.NewToolCallFunctionArguments()
-	if argsStr == "" {
-		return args
+	if r.take("}") {
+		return args, nil
 	}
-
-	// Split by comma, but handle nested structures
-	parts := p.splitArguments(argsStr)
-
-	for _, part := range parts {
-		// Find the first colon to split key:value
-		colonIdx := strings.Index(part, ":")
-		if colonIdx == -1 {
-			continue
+	for {
+		i := strings.IndexAny(r.rest, ":{}[],")
+		if i < 0 || r.rest[i] != ':' {
+			return args, errors.New("expected a key and value in FunctionGemma arguments")
 		}
-
-		key := part[:colonIdx]
-		value := part[colonIdx+1:]
-
-		// Parse the value
-		args.Set(key, p.parseValue(value))
+		key := strings.TrimSpace(r.rest[:i])
+		if _, exists := args.Get(key); exists || key == "" || strings.Contains(key, functionGemmaEscape) {
+			return args, errors.New("invalid or duplicate FunctionGemma argument name")
+		}
+		r.rest = r.rest[i+1:]
+		v, err := r.value(depth)
+		if err != nil {
+			return args, err
+		}
+		args.Set(key, v)
+		if r.take("}") {
+			return args, nil
+		}
+		if !r.take(",") {
+			return args, errors.New("expected ',' or '}' in FunctionGemma arguments")
+		}
 	}
-
-	return args
 }
 
-// splitArguments splits arguments by comma, respecting nested structures
-func (p *FunctionGemmaParser) splitArguments(argsStr string) []string {
-	var parts []string
-	var current strings.Builder
-	depth := 0
-	inEscape := false
-
-	for i := 0; i < len(argsStr); i++ {
-		ch := argsStr[i]
-
-		// Check for <escape> tags
-		if i+8 <= len(argsStr) && argsStr[i:i+8] == "<escape>" {
-			inEscape = !inEscape
-			current.WriteString("<escape>")
-			i += 7 // Skip the rest of <escape>
-			continue
-		}
-
-		if !inEscape {
-			switch ch {
-			case '{', '[':
-				depth++
-				current.WriteByte(ch)
-			case '}', ']':
-				depth--
-				current.WriteByte(ch)
-			case ',':
-				if depth == 0 {
-					if current.Len() > 0 {
-						parts = append(parts, current.String())
-						current.Reset()
-					}
-					continue
-				}
-				current.WriteByte(ch)
-			default:
-				current.WriteByte(ch)
+func (r *functionGemmaArguments) value(depth int) (any, error) {
+	// Bound recursion to the nesting limit used by encoding/json.
+	if depth > 10000 {
+		return nil, errors.New("FunctionGemma arguments nested too deeply")
+	}
+	if r.take(functionGemmaEscape) {
+		i := functionGemmaStringEnd(r.rest)
+		if i < 0 {
+			if depth == 1 && r.rest == "}" {
+				return functionGemmaEscape, nil
 			}
-		} else {
-			current.WriteByte(ch)
+			return nil, errors.New("incomplete FunctionGemma string")
+		}
+		s := r.rest[:i]
+		r.rest = r.rest[i+len(functionGemmaEscape):]
+		return s, nil
+	}
+	if r.take("{") {
+		obj, err := r.object(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		return obj.ToMap(), nil
+	}
+	if r.take("[") {
+		items := []any{}
+		if r.take("]") {
+			return items, nil
+		}
+		for {
+			item, err := r.value(depth + 1)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, item)
+			if r.take("]") {
+				return items, nil
+			}
+			if !r.take(",") {
+				return nil, errors.New("expected ',' or ']' in FunctionGemma array")
+			}
 		}
 	}
 
-	if current.Len() > 0 {
-		parts = append(parts, current.String())
+	i := strings.IndexAny(r.rest, ",}]")
+	if i < 0 {
+		return nil, errors.New("incomplete FunctionGemma argument")
+	}
+	raw := strings.TrimSpace(r.rest[:i])
+	if raw == "" || strings.ContainsAny(raw, "{[") || strings.Contains(raw, functionGemmaEscape) {
+		return nil, errors.New("invalid FunctionGemma argument")
+	}
+	// Older outputs use bare times and URLs. A colon in the first word
+	// belongs to that value, but "x:1 y:2" is missing a comma.
+	if prefix, _, colon := strings.Cut(raw, ":"); colon && (prefix == "" || strings.ContainsAny(prefix, " \t\r\n")) {
+		return nil, errors.New("invalid FunctionGemma argument separator")
+	}
+	r.rest = r.rest[i:]
+	switch raw {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
 	}
 
-	return parts
-}
-
-// parseValue parses a single value from the FunctionGemma format
-func (p *FunctionGemmaParser) parseValue(value string) any {
-	// Check for escaped string
-	if inner, ok := strings.CutPrefix(value, "<escape>"); ok {
-		if inner, ok := strings.CutSuffix(inner, "<escape>"); ok {
-			return inner
+	// Preserve bare identifiers and dates. A numeric prefix is insufficient,
+	// and non-finite floats cannot be serialized in a tool response.
+	if (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') && json.Valid([]byte(raw)) {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return n, nil
 		}
+		return api.ToolArgumentNumbers(json.Number(raw)), nil
 	}
-
-	// Check for boolean
-	if value == "true" {
-		return true
-	}
-	if value == "false" {
-		return false
-	}
-
-	// Check for number
-	if num, ok := parseNumber(value); ok {
-		return num
-	}
-
-	// Check for array
-	if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
-		return p.parseArray(value[1 : len(value)-1])
-	}
-
-	// Check for object
-	if strings.HasPrefix(value, "{") && strings.HasSuffix(value, "}") {
-		return p.parseObject(value[1 : len(value)-1])
-	}
-
-	// Default to string
-	return value
-}
-
-// parseArray parses an array value
-func (p *FunctionGemmaParser) parseArray(content string) []any {
-	var result []any
-	parts := p.splitArguments(content)
-	for _, part := range parts {
-		result = append(result, p.parseValue(part))
-	}
-	return result
-}
-
-// parseObject parses an object value
-func (p *FunctionGemmaParser) parseObject(content string) map[string]any {
-	result := make(map[string]any)
-	parts := p.splitArguments(content)
-	for _, part := range parts {
-		colonIdx := strings.Index(part, ":")
-		if colonIdx == -1 {
-			continue
-		}
-		key := part[:colonIdx]
-		value := part[colonIdx+1:]
-		result[key] = p.parseValue(value)
-	}
-	return result
-}
-
-// parseNumber tries to parse a string as a number
-func parseNumber(s string) (any, bool) {
-	// Try integer first
-	var intVal int64
-	if _, err := fmt.Sscanf(s, "%d", &intVal); err == nil {
-		// Check if the entire string was consumed
-		if fmt.Sprintf("%d", intVal) == s {
-			return intVal, true
-		}
-	}
-
-	// Try float
-	var floatVal float64
-	if _, err := fmt.Sscanf(s, "%f", &floatVal); err == nil {
-		return floatVal, true
-	}
-
-	return nil, false
+	return raw, nil
 }

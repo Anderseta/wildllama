@@ -696,7 +696,7 @@ func TestDeepSeekParser_EdgeCases(t *testing.T) {
 		{
 			name:            "consecutive_tool_calls",
 			input:           "First.<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>tool1<｜tool▁sep｜>{}<｜tool▁call▁end｜><｜tool▁calls▁end｜>Second.<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>tool2<｜tool▁sep｜>{}<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
-			expectedContent: "First.",
+			expectedContent: "First.Second.",
 			hasThinking:     false,
 		},
 	}

@@ -401,8 +401,12 @@ type qwenJSONToolScan struct {
 }
 
 func (s *qwenJSONToolScan) closeIndex(raw string) int {
+	return s.closeTagIndex(raw, qwen3ToolCloseTag)
+}
+
+func (s *qwenJSONToolScan) closeTagIndex(raw, tag string) int {
 	for {
-		next := strings.Index(raw[s.offset:], qwen3ToolCloseTag)
+		next := strings.Index(raw[s.offset:], tag)
 		if next < 0 {
 			return -1
 		}
@@ -421,7 +425,7 @@ func (s *qwenJSONToolScan) closeIndex(raw string) int {
 			*s = qwenJSONToolScan{}
 			return next
 		}
-		s.offset = next + len(qwen3ToolCloseTag)
+		s.offset = next + len(tag)
 	}
 }
 

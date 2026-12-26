@@ -45,6 +45,7 @@ type MinistralParser struct {
 	buffer             strings.Builder
 	tools              []api.Tool
 	callIndex          int
+	argsEnd            ministralJSONEnd
 	hasThinkingSupport bool
 	pendingToolName    string // stores tool name while collecting args
 }
@@ -89,6 +90,9 @@ func (p *MinistralParser) setInitialState(lastMessage *api.Message) {
 }
 
 func (p *MinistralParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
+	p.pendingToolName = ""
+	p.argsEnd = ministralJSONEnd{}
 	p.tools = tools
 	p.callIndex = 0
 	p.setInitialState(lastMessage)
@@ -122,8 +126,11 @@ func (p *MinistralParser) eat() ([]ministralEvent, bool) {
 	case ministralCollectingContent:
 		bufStr := p.buffer.String()
 
-		// Check for [TOOL_CALLS] tag
-		if strings.Contains(bufStr, ministralToolCallsTag) {
+		// A tool example in a thinking span cannot start a command,
+		// even when both markers arrive in the same delta.
+		toolStart := strings.Index(bufStr, ministralToolCallsTag)
+		thinkStart := strings.Index(bufStr, ministralThinkTag)
+		if toolStart >= 0 && (thinkStart < 0 || toolStart < thinkStart) {
 			split := strings.SplitN(bufStr, ministralToolCallsTag, 2)
 			before := strings.TrimRightFunc(split[0], unicode.IsSpace)
 			if len(before) > 0 {
@@ -137,7 +144,7 @@ func (p *MinistralParser) eat() ([]ministralEvent, bool) {
 		}
 
 		// Check for [THINK] tag
-		if strings.Contains(bufStr, ministralThinkTag) {
+		if thinkStart >= 0 {
 			split := strings.SplitN(bufStr, ministralThinkTag, 2)
 			before := strings.TrimRightFunc(split[0], unicode.IsSpace)
 			if len(before) > 0 {
@@ -235,7 +242,7 @@ func (p *MinistralParser) eat() ([]ministralEvent, bool) {
 
 	case ministralCollectingToolArgs:
 		bufStr := p.buffer.String()
-		jsonEnd := findJSONEnd(bufStr)
+		jsonEnd := p.argsEnd.find(bufStr)
 
 		if jsonEnd != -1 {
 			jsonStr := bufStr[:jsonEnd+1]
@@ -276,6 +283,9 @@ func (p *MinistralParser) Add(s string, done bool) (content string, thinking str
 	p.buffer.WriteString(s)
 
 	events := p.parseEvents()
+	if done && p.ToolCallOpen() {
+		return "", "", nil, fmt.Errorf("incomplete Ministral tool call")
+	}
 
 	var contentBuilder, thinkingBuilder strings.Builder
 	var toolCalls []api.ToolCall
@@ -290,12 +300,12 @@ func (p *MinistralParser) Add(s string, done bool) (content string, thinking str
 			// Validate tool exists
 			tool, toolErr := toolByName(p.tools, e.name)
 			if toolErr != nil {
-				return contentBuilder.String(), thinkingBuilder.String(), toolCalls, toolErr
+				return contentBuilder.String(), thinkingBuilder.String(), nil, toolErr
 			}
 			// Parse JSON arguments
 			var args api.ToolCallFunctionArguments
 			if jsonErr := json.Unmarshal([]byte(e.args), &args); jsonErr != nil {
-				return contentBuilder.String(), thinkingBuilder.String(), toolCalls, jsonErr
+				return contentBuilder.String(), thinkingBuilder.String(), nil, jsonErr
 			}
 			toolCalls = append(toolCalls, api.ToolCall{
 				Function: api.ToolCallFunction{
@@ -310,50 +320,55 @@ func (p *MinistralParser) Add(s string, done bool) (content string, thinking str
 		toolCalls[i].Function.Index = p.callIndex
 		p.callIndex++
 	}
+	if done && p.buffer.Len() != 0 {
+		switch p.state {
+		case ministralCollectingContent:
+			contentBuilder.WriteString(p.buffer.String())
+			p.buffer.Reset()
+		case ministralCollectingThinkingContent:
+			thinkingBuilder.WriteString(p.buffer.String())
+			p.buffer.Reset()
+		}
+	}
 
 	return contentBuilder.String(), thinkingBuilder.String(), toolCalls, nil
 }
 
-// findJSONEnd finds the index of the closing brace that completes a JSON object.
-// It properly handles nested objects, arrays, and strings (including escaped characters).
-// Returns -1 if the JSON is not yet complete.
-func findJSONEnd(s string) int {
-	depth := 0
-	inString := false
-	escaped := false
+// Keep a byte cursor across streamed deltas. Re-reading the entire JSON
+// object for each token makes long code or file arguments quadratic.
+type ministralJSONEnd struct {
+	offset, depth   int
+	quoted, escaped bool
+}
 
-	for i, r := range s {
-		if inString {
+func (j *ministralJSONEnd) find(s string) int {
+	for j.offset < len(s) {
+		i := j.offset
+		c := s[i]
+		j.offset++
+		if j.quoted {
 			switch {
-			case escaped:
-				// If the previous character was a backslash, skip this character
-				escaped = false
-			case r == '\\':
-				// Mark the next character as escaped
-				escaped = true
-			case r == '"':
-				// End of string literal
-				inString = false
+			case j.escaped:
+				j.escaped = false
+			case c == '\\':
+				j.escaped = true
+			case c == '"':
+				j.quoted = false
 			}
 			continue
 		}
-
-		switch r {
+		switch c {
 		case '"':
-			// Start of string literal
-			inString = true
+			j.quoted = true
 		case '{', '[':
-			// Increase nesting level for objects and arrays
-			depth++
+			j.depth++
 		case '}', ']':
-			// Decrease nesting level
-			depth--
-			if depth == 0 {
-				// Reached the end of the root JSON structure
+			j.depth--
+			if j.depth == 0 {
+				*j = ministralJSONEnd{}
 				return i
 			}
 		}
 	}
-
 	return -1
 }

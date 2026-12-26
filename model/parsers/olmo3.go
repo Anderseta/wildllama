@@ -1,15 +1,11 @@
 package parsers
 
 import (
-	"context"
 	"fmt"
-	"log/slog"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/logutil"
 )
 
 type olmo3ParserState int
@@ -17,7 +13,6 @@ type olmo3ParserState int
 const (
 	olmo3StateContent olmo3ParserState = iota
 	olmo3StateToolCalls
-	olmo3StateToolCallsDone
 )
 
 const (
@@ -29,6 +24,7 @@ type Olmo3Parser struct {
 	state     olmo3ParserState
 	buffer    strings.Builder
 	callIndex int
+	end       pythonGroupEnd
 }
 
 func (p *Olmo3Parser) HasToolSupport() bool {
@@ -51,158 +47,61 @@ func (p *Olmo3Parser) PreservedTokens() []string {
 }
 
 func (p *Olmo3Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
-	p.state = olmo3StateContent
-	p.callIndex = 0
+	*p = Olmo3Parser{}
 	return tools
 }
 
-type olmo3ParserEvent interface {
-	isOlmo3ParserEvent()
-}
-
-type olmo3ParserEventContent struct {
-	content string
-}
-
-type olmo3ParserEventToolCalls struct {
-	calls []api.ToolCall
-}
-
-func (olmo3ParserEventContent) isOlmo3ParserEvent()   {}
-func (olmo3ParserEventToolCalls) isOlmo3ParserEvent() {}
-
 func (p *Olmo3Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
-
-	if done {
-		// Drain any remaining content
-		bufStr := p.buffer.String()
-		p.buffer.Reset()
-		if p.state == olmo3StateContent && len(bufStr) > 0 {
-			return bufStr, "", nil, nil
-		}
-		return "", "", nil, nil
+	if p.state == olmo3StateContent && p.buffer.Len() == 0 && !strings.Contains(s, "<") {
+		return s, "", nil, nil
 	}
-
-	events := p.parseEvents()
-
-	var contentSb strings.Builder
-	var allCalls []api.ToolCall
-	for _, event := range events {
-		switch event := event.(type) {
-		case olmo3ParserEventContent:
-			contentSb.WriteString(event.content)
-		case olmo3ParserEventToolCalls:
-			allCalls = append(allCalls, event.calls...)
-		}
+	if p.buffer.Len() > 0 {
+		p.buffer.WriteString(s)
+		s = p.buffer.String()
 	}
-
-	for i := range allCalls {
-		allCalls[i].Function.Index = p.callIndex
-		p.callIndex++
-	}
-
-	return contentSb.String(), "", allCalls, nil
-}
-
-func (p *Olmo3Parser) parseEvents() []olmo3ParserEvent {
-	var all []olmo3ParserEvent
-
-	keepLooping := true
-	for keepLooping {
-		var events []olmo3ParserEvent
-		events, keepLooping = p.eat()
-		if len(events) > 0 {
-			all = append(all, events...)
-		}
-	}
-
-	if len(all) > 0 {
-		slog.Log(context.TODO(), logutil.LevelTrace, "olmo3 events parsed", "events", all, "state", p.state, "buffer", p.buffer.String())
-	}
-
-	return all
-}
-
-func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
-	var events []olmo3ParserEvent
-	bufStr := p.buffer.String()
-	if bufStr == "" {
-		return events, false
-	}
-
-	switch p.state {
-	case olmo3StateContent:
-		if strings.Contains(bufStr, olmo3FuncCallsOpenTag) {
-			// Found <function_calls> tag
-			split := strings.SplitN(bufStr, olmo3FuncCallsOpenTag, 2)
-			content := split[0]
-			remaining := split[1]
-
+	var visible strings.Builder
+	for {
+		if p.state == olmo3StateContent {
+			before, rest, open := strings.Cut(s, olmo3FuncCallsOpenTag)
 			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+			if !open {
+				end := len(s)
+				if !done {
+					end -= overlap(s, olmo3FuncCallsOpenTag)
+				}
+				visible.WriteString(s[:end])
+				p.buffer.WriteString(s[end:])
+				break
+			}
+			visible.WriteString(before)
 			p.state = olmo3StateToolCalls
-
-			if len(content) > 0 {
-				events = append(events, olmo3ParserEventContent{content: content})
-			}
-			return events, true
-		} else if overlapLen := overlap(bufStr, olmo3FuncCallsOpenTag); overlapLen > 0 {
-			// Partial <function_calls> tag - withhold ambiguous content
-			unambiguous := bufStr[:len(bufStr)-overlapLen]
-			ambiguous := bufStr[len(bufStr)-overlapLen:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, olmo3ParserEventContent{content: unambiguous})
-			}
-			return events, false
-		} else {
-			// Regular content - emit all
-			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, olmo3ParserEventContent{content: bufStr})
-			}
-			return events, false
+			s = rest
 		}
 
-	case olmo3StateToolCalls:
-		if strings.Contains(bufStr, olmo3FuncCallsCloseTag) {
-			// Found </function_calls> tag
-			split := strings.SplitN(bufStr, olmo3FuncCallsCloseTag, 2)
-			toolCallsStr := split[0]
-			remaining := split[1]
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-			p.state = olmo3StateToolCallsDone
-
-			// Parse the function calls
-			calls, err := parseOlmo3FunctionCalls(toolCallsStr)
-			if err != nil {
-				slog.Log(context.TODO(), logutil.LevelTrace, "failed to parse olmo3 function calls", "error", err, "content", toolCallsStr)
-			} else if len(calls) > 0 {
-				events = append(events, olmo3ParserEventToolCalls{calls: calls})
+		end := p.end.find(s, olmo3FuncCallsCloseTag)
+		if end < 0 {
+			if done {
+				return "", "", nil, fmt.Errorf("incomplete OLMo tool call")
 			}
-			return events, true
-		} else if overlapLen := overlap(bufStr, olmo3FuncCallsCloseTag); overlapLen > 0 {
-			// Partial </function_calls> tag - wait for more
-			return events, false
+			if p.buffer.Len() == 0 {
+				p.buffer.WriteString(s)
+			}
+			break
 		}
-		// Still collecting tool calls, wait for close tag
-		return events, false
-
-	case olmo3StateToolCallsDone:
-		// After tool calls, emit remaining content
+		group, err := parseOlmo3FunctionCalls(s[:end])
+		if err != nil {
+			return "", "", nil, err
+		}
+		for i := range group {
+			group[i].Function.Index = p.callIndex
+			p.callIndex++
+		}
+		calls = append(calls, group...)
 		p.buffer.Reset()
 		p.state = olmo3StateContent
-		if len(bufStr) > 0 {
-			events = append(events, olmo3ParserEventContent{content: bufStr})
-		}
-		return events, false
+		s = s[end+len(olmo3FuncCallsCloseTag):]
 	}
-
-	return events, false
+	return visible.String(), "", calls, nil
 }
 
 // parseOlmo3FunctionCalls parses function calls in Python-esque format:
@@ -225,7 +124,7 @@ func parseOlmo3FunctionCalls(s string) ([]api.ToolCall, error) {
 
 		call, err := parseOlmo3SingleFunctionCall(line)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse function call %q: %w", line, err)
+			return nil, fmt.Errorf("failed to parse OLMo call %d: %w", len(calls)+1, err)
 		}
 		calls = append(calls, call)
 	}
@@ -268,7 +167,10 @@ func parseOlmo3Arguments(s string) (api.ToolCallFunctionArguments, error) {
 	}
 
 	// Split by commas, but respect nested structures and quotes
-	parts := splitArguments(s)
+	parts, err := splitPythonFields(s, ',')
+	if err != nil {
+		return args, err
+	}
 
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
@@ -279,10 +181,16 @@ func parseOlmo3Arguments(s string) (api.ToolCallFunctionArguments, error) {
 		// Find the first = sign
 		eqIdx := strings.Index(part, "=")
 		if eqIdx == -1 {
-			return api.ToolCallFunctionArguments{}, fmt.Errorf("invalid argument format: %s", part)
+			return api.ToolCallFunctionArguments{}, fmt.Errorf("invalid OLMo argument format")
 		}
 
 		key := strings.TrimSpace(part[:eqIdx])
+		if key == "" {
+			return args, fmt.Errorf("empty OLMo argument name")
+		}
+		if _, exists := args.Get(key); exists {
+			return args, fmt.Errorf("duplicate OLMo argument")
+		}
 		valueStr := strings.TrimSpace(part[eqIdx+1:])
 
 		value, err := parseOlmo3Value(valueStr)
@@ -296,188 +204,87 @@ func parseOlmo3Arguments(s string) (api.ToolCallFunctionArguments, error) {
 	return args, nil
 }
 
-// splitArguments splits arguments by commas, respecting quotes and nested structures
-func splitArguments(s string) []string {
-	var parts []string
-	var current strings.Builder
-	depth := 0
-	inString := false
-	stringChar := byte(0)
-	escaped := false
-
-	for i := range s {
-		c := s[i]
-
-		if escaped {
-			current.WriteByte(c)
-			escaped = false
-			continue
-		}
-
-		if c == '\\' && inString {
-			current.WriteByte(c)
-			escaped = true
-			continue
-		}
-
-		if (c == '"' || c == '\'') && !inString {
-			inString = true
-			stringChar = c
-			current.WriteByte(c)
-			continue
-		}
-
-		if c == stringChar && inString {
-			inString = false
-			stringChar = 0
-			current.WriteByte(c)
-			continue
-		}
-
-		if !inString {
-			switch c {
-			case '(', '[', '{':
-				depth++
-				current.WriteByte(c)
-			case ')', ']', '}':
-				depth--
-				current.WriteByte(c)
-			case ',':
-				if depth == 0 {
-					parts = append(parts, current.String())
-					current.Reset()
-					continue
-				}
-				current.WriteByte(c)
-			default:
-				current.WriteByte(c)
-			}
-		} else {
-			current.WriteByte(c)
-		}
-	}
-
-	if current.Len() > 0 {
-		parts = append(parts, current.String())
-	}
-
-	return parts
-}
-
-// parseOlmo3Value parses a value which can be a string, number, boolean, null, array, or object
+// Parse the compact Python-style literal syntax used by OLMo.
 func parseOlmo3Value(s string) (any, error) {
 	s = strings.TrimSpace(s)
-
-	// Check for quoted string
-	if (strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`)) ||
-		(strings.HasPrefix(s, `'`) && strings.HasSuffix(s, `'`)) {
-		// Remove quotes and unescape
-		inner := s[1 : len(s)-1]
-		return unescapeString(inner), nil
-	}
-
-	// Check for boolean
-	if s == "true" || s == "True" {
-		return true, nil
-	}
-	if s == "false" || s == "False" {
-		return false, nil
-	}
-
-	// Check for null/None
-	if s == "null" || s == "None" || s == "nil" {
-		return nil, nil
-	}
-
-	// Check for number
-	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return i, nil
-	}
-	if f, err := strconv.ParseFloat(s, 64); err == nil {
-		return f, nil
-	}
-
-	// Check for array [...]
-	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
-		return parseOlmo3Array(s[1 : len(s)-1])
-	}
-
-	// Check for object {...}
-	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
-		return parseOlmo3Object(s[1 : len(s)-1])
-	}
-
-	// Default to string without quotes
-	return s, nil
-}
-
-func parseOlmo3Array(s string) ([]any, error) {
-	s = strings.TrimSpace(s)
 	if s == "" {
-		return []any{}, nil
+		return nil, fmt.Errorf("empty OLMo value")
 	}
-
-	parts := splitArguments(s)
-	var arr []any
-	for _, part := range parts {
-		val, err := parseOlmo3Value(part)
+	switch s[0] {
+	case '"', '\'':
+		value, err := olmoString(s)
 		if err != nil {
 			return nil, err
 		}
-		arr = append(arr, val)
-	}
-	return arr, nil
-}
-
-func parseOlmo3Object(s string) (map[string]any, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return map[string]any{}, nil
-	}
-
-	// Objects use key: value or "key": value format
-	obj := make(map[string]any)
-	parts := splitArguments(s)
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+		return value, nil
+	case '[':
+		if !strings.HasSuffix(s, "]") {
+			return nil, fmt.Errorf("incomplete OLMo array")
 		}
-
-		// Find colon separator
-		colonIdx := strings.Index(part, ":")
-		if colonIdx == -1 {
-			return nil, fmt.Errorf("invalid object entry: %s", part)
-		}
-
-		keyStr := strings.TrimSpace(part[:colonIdx])
-		valueStr := strings.TrimSpace(part[colonIdx+1:])
-
-		// Remove quotes from key if present
-		if (strings.HasPrefix(keyStr, `"`) && strings.HasSuffix(keyStr, `"`)) ||
-			(strings.HasPrefix(keyStr, `'`) && strings.HasSuffix(keyStr, `'`)) {
-			keyStr = keyStr[1 : len(keyStr)-1]
-		}
-
-		val, err := parseOlmo3Value(valueStr)
+		parts, err := splitPythonFields(s[1:len(s)-1], ',')
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse value for key %s: %w", keyStr, err)
+			return nil, err
 		}
-
-		obj[keyStr] = val
+		arr := make([]any, 0, len(parts))
+		for _, part := range parts {
+			value, err := parseOlmo3Value(part)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, value)
+		}
+		return arr, nil
+	case '{':
+		if !strings.HasSuffix(s, "}") {
+			return nil, fmt.Errorf("incomplete OLMo object")
+		}
+		parts, err := splitPythonFields(s[1:len(s)-1], ',')
+		if err != nil {
+			return nil, err
+		}
+		obj := make(map[string]any, len(parts))
+		for _, part := range parts {
+			pair, err := splitPythonFields(part, ':')
+			if err != nil || len(pair) != 2 {
+				return nil, fmt.Errorf("invalid OLMo object entry")
+			}
+			key := pair[0]
+			if key[0] == '\'' || key[0] == '"' {
+				key, err = olmoString(key)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if _, exists := obj[key]; exists {
+				return nil, fmt.Errorf("duplicate OLMo object key")
+			}
+			value, err := parseOlmo3Value(pair[1])
+			if err != nil {
+				return nil, err
+			}
+			obj[key] = value
+		}
+		return obj, nil
 	}
-
-	return obj, nil
+	switch s {
+	case "true", "True":
+		return true, nil
+	case "false", "False":
+		return false, nil
+	case "null", "None", "nil":
+		return nil, nil
+	}
+	return pythonNumberOrText(s)
 }
 
-func unescapeString(s string) string {
-	// Handle common escape sequences
-	s = strings.ReplaceAll(s, `\\`, "\x00") // Placeholder for backslash
-	s = strings.ReplaceAll(s, `\"`, `"`)
-	s = strings.ReplaceAll(s, `\'`, `'`)
-	s = strings.ReplaceAll(s, `\n`, "\n")
-	s = strings.ReplaceAll(s, `\t`, "\t")
-	s = strings.ReplaceAll(s, `\r`, "\r")
-	s = strings.ReplaceAll(s, "\x00", `\`) // Restore backslash
-	return s
+var olmoEscapes = strings.NewReplacer(
+	`\\`, `\`, `\"`, `"`, `\'`, `'`, `\n`, "\n", `\t`, "\t", `\r`, "\r",
+)
+
+func olmoString(s string) (string, error) {
+	inner, err := pythonQuotedBody(s)
+	if err != nil || !strings.Contains(inner, `\`) {
+		return inner, err
+	}
+	return olmoEscapes.Replace(inner), nil
 }

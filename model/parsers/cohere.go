@@ -2,6 +2,7 @@ package parsers
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"unicode"
@@ -17,9 +18,10 @@ import (
 // <|START_TEXT|>content<|END_TEXT|> or an <|START_ACTION|>[...]<|END_ACTION|>
 // tool call array, then <|END_OF_TURN_TOKEN|>.
 type CohereParser struct {
-	state     cohereParserState
-	buffer    strings.Builder
-	callIndex int
+	state      cohereParserState
+	buffer     strings.Builder
+	callIndex  int
+	actionScan qwenJSONToolScan
 }
 
 type cohereParserState int
@@ -73,6 +75,7 @@ func (p *CohereParser) PreservedTokens() []string {
 func (p *CohereParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.buffer.Reset()
 	p.callIndex = 0
+	p.actionScan = qwenJSONToolScan{}
 
 	// The template enables reasoning by default; nil means default.
 	thinkingEnabled := thinkValue == nil || thinkValue.Bool()
@@ -106,6 +109,18 @@ func (p *CohereParser) Add(s string, done bool) (content string, thinking string
 		}
 	}
 
+	if done && p.state == cohereCollectingAction {
+		// A normal stop may omit the end marker. In that case require a
+		// complete payload before attempting any per-item recovery.
+		payload := strings.TrimSpace(p.buffer.String())
+		if !json.Valid([]byte(payload)) {
+			return "", "", nil, errors.New("incomplete Cohere tool action")
+		}
+		calls = append(calls, parseCohereActions(payload)...)
+		p.buffer.Reset()
+		p.actionScan = qwenJSONToolScan{}
+		p.state = cohereAwaitingBlock
+	}
 	for i := range calls {
 		calls[i].Function.Index = p.callIndex
 		p.callIndex++
@@ -131,6 +146,10 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 			p.state = cohereAwaitingBlock
 			return "", thinking, nil, true
 		}
+		if done {
+			p.buffer.Reset()
+			return "", buf, nil, false
+		}
 		// Emit all but a possible partial tag / trailing whitespace.
 		keep := overlap(buf, cohereEndThinking)
 		emitEnd := len(buf) - keep
@@ -144,19 +163,21 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 	case cohereAwaitingBlock:
 		// Between blocks: look for the next text or action opener, skipping
 		// whitespace and the end-of-turn token.
+		// A later marker can be inside an argument or ordinary prose.
+		// Interpret only the next marker, in wire order.
+		trimmed := strings.TrimLeftFunc(buf, unicode.IsSpace)
 		for _, open := range []string{cohereStartText, cohereStartResponse} {
-			if idx := strings.Index(buf, open); idx != -1 {
-				p.resetBuffer(buf[idx+len(open):])
+			if rest, ok := strings.CutPrefix(trimmed, open); ok {
+				p.resetBuffer(rest)
 				p.state = cohereCollectingContent
 				return "", "", nil, true
 			}
 		}
-		if idx := strings.Index(buf, cohereStartAction); idx != -1 {
-			p.resetBuffer(buf[idx+len(cohereStartAction):])
+		if rest, ok := strings.CutPrefix(trimmed, cohereStartAction); ok {
+			p.resetBuffer(rest)
 			p.state = cohereCollectingAction
 			return "", "", nil, true
 		}
-		trimmed := strings.TrimLeftFunc(buf, unicode.IsSpace)
 		if strings.HasPrefix(trimmed, cohereEndOfTurn) {
 			p.resetBuffer(trimmed[len(cohereEndOfTurn):])
 			return "", "", nil, true
@@ -180,13 +201,16 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 
 	case cohereCollectingContent:
 		// END_OF_TURN also closes content for models that skip END_TEXT.
+		first, after := len(buf), 0
 		for _, close := range []string{cohereEndText, cohereEndResponse, cohereEndOfTurn} {
-			if idx := strings.Index(buf, close); idx != -1 {
-				content = buf[:idx]
-				p.resetBuffer(buf[idx+len(close):])
-				p.state = cohereAwaitingBlock
-				return content, "", nil, true
+			if idx := strings.Index(buf, close); idx >= 0 && idx < first {
+				first, after = idx, idx+len(close)
 			}
+		}
+		if after != 0 {
+			p.resetBuffer(buf[after:])
+			p.state = cohereAwaitingBlock
+			return buf[:first], "", nil, true
 		}
 		keep := max(overlap(buf, cohereEndText), overlap(buf, cohereEndResponse), overlap(buf, cohereEndOfTurn))
 		emitEnd := len(buf) - keep
@@ -201,18 +225,12 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 		return content, "", nil, false
 
 	case cohereCollectingAction:
-		if idx := strings.Index(buf, cohereEndAction); idx != -1 {
+		if idx := p.actionScan.closeTagIndex(buf, cohereEndAction); idx != -1 {
 			payload := buf[:idx]
 			p.resetBuffer(buf[idx+len(cohereEndAction):])
 			p.state = cohereAwaitingBlock
 			calls = parseCohereActions(payload)
 			return "", "", calls, true
-		}
-		if done {
-			// Best effort on truncated output.
-			calls = parseCohereActions(buf)
-			p.buffer.Reset()
-			return "", "", calls, false
 		}
 		return "", "", nil, false
 	}
@@ -270,6 +288,9 @@ func parseCohereActions(payload string) []api.ToolCall {
 	if err := json.Unmarshal([]byte(payload), &parsed); err == nil {
 		calls := make([]api.ToolCall, 0, len(parsed))
 		for _, c := range parsed {
+			if strings.TrimSpace(c.ToolName) == "" {
+				continue
+			}
 			calls = append(calls, c.toolCall())
 		}
 		return calls
@@ -279,10 +300,10 @@ func parseCohereActions(payload string) []api.ToolCall {
 	for _, obj := range scanJSONObjects(payload) {
 		var c cohereToolCall
 		if err := json.Unmarshal([]byte(obj), &c); err != nil {
-			if len(obj) > 200 {
-				obj = obj[:200] + "…"
-			}
-			slog.Warn("cohere action parsing failed", "error", err, "action", obj)
+			slog.Warn("cohere action parsing failed", "error", err, "bytes", len(obj))
+			continue
+		}
+		if strings.TrimSpace(c.ToolName) == "" {
 			continue
 		}
 		calls = append(calls, c.toolCall())

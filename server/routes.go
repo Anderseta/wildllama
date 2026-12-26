@@ -805,7 +805,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				return
 			}
 			if builtinParser != nil {
-				content, thinking, toolCalls, err := builtinParser.Add(cr.Content, cr.Done)
+				content, thinking, toolCalls, cut, err := parsers.AddWithLimit(builtinParser, cr.Content, cr.Done, cr.DoneReason == llm.DoneReasonLength)
 				if err != nil {
 					parserErr = err
 					cancel()
@@ -816,7 +816,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				// Generate returns calls on its terminal frame. A parser can
 				// finish several calls before the runner sends that frame.
 				parsedCalls = append(parsedCalls, toolCalls...)
-				if cr.Done {
+				if cut {
+					res.ToolCallsTruncated = true
+				} else if cr.Done {
 					res.ToolCalls = parsedCalls
 				}
 			} else if thinkTagParser != nil {
@@ -3810,7 +3812,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			if builtinParser != nil {
 				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
 
-				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done)
+				content, thinking, toolCalls, cut, err := parsers.AddWithLimit(builtinParser, r.Content, r.Done, r.DoneReason == llm.DoneReasonLength)
 				if err != nil {
 					parserErr = err
 					cancel()
@@ -3819,6 +3821,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 				res.Message.Content = content
 				res.Message.Thinking = thinking
+				res.ToolCallsTruncated = cut
 				for i := range toolCalls {
 					toolCalls[i].ID = toolCallId()
 				}

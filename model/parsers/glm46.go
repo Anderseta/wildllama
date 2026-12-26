@@ -71,7 +71,6 @@ func (p *GLM46Parser) PreservedTokens() []string {
 	}
 }
 
-// func (p *GLM46Parser) Init(tools []api.Tool, lastMessage *api.Message) []api.Tool {
 func (p *GLM46Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.buffer.Reset()
 	p.state = glm46ParserState_LookingForThinkingOpen
@@ -115,6 +114,17 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 			return "", "", nil, fmt.Errorf("incomplete GLM tool call: %v", err)
 		}
 		events = append(events, event)
+	}
+	if done && p.buffer.Len() > 0 {
+		// A partial delimiter or spaces held for a possible control token
+		// are ordinary output once no more bytes can follow.
+		switch p.state {
+		case glm46ParserState_LookingForThinkingOpen, glm46ParserState_CollectingContent:
+			events = append(events, glm46EventContent{content: p.buffer.String()})
+		case glm46ParserState_CollectingThinking:
+			events = append(events, glm46EventThinkingContent{content: p.buffer.String()})
+		}
+		p.buffer.Reset()
 	}
 
 	var toolCalls []api.ToolCall

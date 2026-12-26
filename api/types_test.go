@@ -965,6 +965,16 @@ func TestToolPropertiesMap_OrderPreservation(t *testing.T) {
 	})
 }
 
+func TestToolArgumentsRejectRepeatedNames(t *testing.T) {
+	for _, input := range []string{`{"q":"one","q":"two"}`, `{"q":null,"\u0071":true}`} {
+		args := NewToolCallFunctionArguments()
+		args.Set("preexisting", "value")
+		if err := json.Unmarshal([]byte(input), &args); err == nil || args.String() != `{"preexisting":"value"}` {
+			t.Fatalf("duplicate argument replaced the original object: %v %v", args.String(), err)
+		}
+	}
+}
+
 func TestToolCallFunctionArgumentsPrecision(t *testing.T) {
 	// A tool may write the same identifier in integer, decimal or
 	// scientific notation. Replay must not silently change its value.

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/logutil"
@@ -246,7 +247,6 @@ type HarmonyMessageHandler struct {
 	HarmonyParser   *HarmonyParser
 	FunctionNameMap *FunctionNameMap
 	toolAccumulator *HarmonyToolCallAccumulator
-	convertedTools  map[string]struct{}
 	contentPrefill  bool // the prompt continues a final-channel message
 }
 
@@ -260,7 +260,6 @@ func NewHarmonyMessageHandler() *HarmonyMessageHandler {
 			HeaderEndTag:    "<|message|>",
 		},
 		FunctionNameMap: NewFunctionNameMap(),
-		convertedTools:  make(map[string]struct{}),
 	}
 }
 
@@ -314,26 +313,22 @@ func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyTo
 }
 
 func (h *HarmonyMessageHandler) CreateToolParser() *HarmonyToolCallAccumulator {
-	return &HarmonyToolCallAccumulator{
-		state:           harmonyToolCallState_Normal,
-		currentToolName: nil,
-	}
+	return &HarmonyToolCallAccumulator{}
 }
 
-type harmonyToolCallState int
-
-const (
-	harmonyToolCallState_Normal harmonyToolCallState = iota
-	harmonyToolCallState_ToolCalling
-)
-
 type HarmonyToolCallAccumulator struct {
-	state           harmonyToolCallState
+	ambiguous       bool
 	acc             strings.Builder
 	currentToolName *string
 }
 
 func (a *HarmonyToolCallAccumulator) SetToolName(toolName string) {
+	// A Harmony turn can make one call. Never assign arguments already
+	// collected for one recipient to a subsequent, possibly partial header.
+	if a.currentToolName != nil {
+		a.ambiguous = true
+		return
+	}
 	a.currentToolName = &toolName
 }
 
@@ -343,9 +338,11 @@ func (a *HarmonyToolCallAccumulator) Add(content string) {
 
 func (a *HarmonyToolCallAccumulator) Drain() (*string, string) {
 	str := a.acc.String()
-	a.state = harmonyToolCallState_Normal
+	name := a.currentToolName
+	a.currentToolName = nil
+	a.ambiguous = false
 	a.acc.Reset()
-	return a.currentToolName, str
+	return name, str
 }
 
 func (a *HarmonyToolCallAccumulator) Content() string {
@@ -380,6 +377,17 @@ func (h *HarmonyMessageHandler) Init(tools []api.Tool, lastMessage *api.Message,
 		}
 	}
 
+	// A reused handler must not carry arguments, channels or tool aliases
+	// from the interrupted turn into the next request.
+	h.state = harmonyMessageState_Normal
+	h.HarmonyParser.state = harmonyParserState_LookingForMessageStart
+	h.HarmonyParser.acc.Reset()
+	if h.FunctionNameMap == nil {
+		h.FunctionNameMap = NewFunctionNameMap()
+	} else {
+		clear(h.FunctionNameMap.harmonyToUser)
+		clear(h.FunctionNameMap.userToHarmony)
+	}
 	// Handle prefill for chat mode
 	if lastMessage != nil {
 		h.HarmonyParser.AddImplicitStartOrPrefill(lastMessage)
@@ -401,7 +409,6 @@ func (h *HarmonyMessageHandler) Init(tools []api.Tool, lastMessage *api.Message,
 	for i, tool := range processedTools {
 		if tool.Function.Name != "" {
 			processedTools[i].Function.Name = h.FunctionNameMap.ConvertAndAdd(tool.Function.Name)
-			h.convertedTools[tool.Function.Name] = struct{}{}
 		}
 	}
 	return processedTools
@@ -417,19 +424,53 @@ func (h *HarmonyMessageHandler) Add(s string, done bool) (content string, thinki
 	// tool calls always happen one at a time, and always at the end of a message,
 	// so for simplicity we defer parsing them until we know we're done
 	if done {
+		if p := h.HarmonyParser; p.state == harmonyParserState_ParsingContent && p.acc.Len() != 0 {
+			// An incomplete end marker in ordinary text belongs to its
+			// original channel. Never expose tool arguments as prose.
+			switch h.state {
+			case harmonyMessageState_Normal:
+				content += p.acc.String()
+			case harmonyMessageState_Thinking:
+				thinking += p.acc.String()
+			}
+			p.acc.Reset()
+		}
+		ambiguous := h.toolAccumulator.ambiguous
 		toolName, raw := h.toolAccumulator.Drain()
+		if ambiguous {
+			return "", "", nil, fmt.Errorf("multiple tool recipients in a single Harmony turn")
+		}
 		if toolName != nil {
+			if !strings.HasPrefix(strings.TrimSpace(raw), "{") {
+				return "", "", nil, fmt.Errorf("expected a Harmony tool argument object")
+			}
 			name := strings.TrimPrefix(*toolName, "functions.")
+			if name == "" {
+				return "", "", nil, fmt.Errorf("empty Harmony tool name")
+			}
 			name = h.FunctionNameMap.OriginalFromConverted(name)
 			var args api.ToolCallFunctionArguments
 			if err := json.Unmarshal([]byte(raw), &args); err != nil {
-				return "", "", nil, fmt.Errorf("error parsing tool call: raw='%s', err=%w", raw, err)
+				return "", "", nil, fmt.Errorf("error parsing tool call: %w", err)
 			}
 			calls = append(calls, api.ToolCall{Function: api.ToolCallFunction{Name: name, Arguments: args}})
 		}
 	}
 
 	return content, thinking, calls, nil
+}
+
+// ToolCallOpen checks the argument object, not the channel. Harmony can
+// finish a valid tool message without an explicit message end marker.
+func (h *HarmonyMessageHandler) ToolCallOpen() bool {
+	if p := h.HarmonyParser; p != nil && p.state == harmonyParserState_ParsingHeader && strings.Contains(p.acc.String(), "to=") {
+		return p.parseHeader(p.acc.String()).Recipient != ""
+	}
+	if h.toolAccumulator == nil || h.toolAccumulator.currentToolName == nil {
+		return false
+	}
+	raw := strings.TrimSpace(h.toolAccumulator.Content())
+	return h.toolAccumulator.ambiguous || !strings.HasPrefix(raw, "{") || !json.Valid([]byte(raw))
 }
 
 // HasToolSupport implements the Parser interface
@@ -527,7 +568,7 @@ func (m *FunctionNameMap) convertToValidChars(userFunctionName string) string {
 
 	// if the candidate starts with a number, prepend an underscore to make it a
 	// valid identifier
-	if unicode.IsDigit(rune(candidate[0])) {
+	if first, _ := utf8.DecodeRuneInString(candidate); unicode.IsDigit(first) {
 		candidate = "_" + candidate
 	}
 

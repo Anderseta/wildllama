@@ -126,7 +126,7 @@ func (p *CogitoParser) Add(s string, done bool) (content string, thinking string
 	if appendToolDelta(&p.buffer, s, waiting, nestedToolEndSuffix) {
 		return "", "", nil, nil
 	}
-	events := p.parseEvents()
+	events := p.parseEvents(done)
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -150,13 +150,13 @@ func (p *CogitoParser) Add(s string, done bool) (content string, thinking string
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
 }
 
-func (p *CogitoParser) parseEvents() []cogitoEvent {
+func (p *CogitoParser) parseEvents(done bool) []cogitoEvent {
 	var all []cogitoEvent
 
 	keepLooping := true
 	for keepLooping {
 		var events []cogitoEvent
-		events, keepLooping = p.eat()
+		events, keepLooping = p.eat(done)
 		if len(events) > 0 {
 			all = append(all, events...)
 		}
@@ -165,7 +165,7 @@ func (p *CogitoParser) parseEvents() []cogitoEvent {
 	return all
 }
 
-func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
+func (p *CogitoParser) eat(done bool) ([]cogitoEvent, bool) {
 	var events []cogitoEvent
 	bufStr := p.buffer.String()
 	if bufStr == "" {
@@ -218,58 +218,30 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 		}
 
 	case CogitoCollectingContent:
-		switch {
-		case strings.Contains(bufStr, cogitoToolCallsBeginTag): // content[<｜tool▁calls▁begin｜>] -> tool calls
-			split := strings.SplitN(bufStr, cogitoToolCallsBeginTag, 2)
-			contentBefore := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			remaining := split[1]
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+		content, tag := takeNestedToolContent(&p.buffer, cogitoToolCallsBeginTag, cogitoToolOutputsBeginTag, done)
+		switch tag {
+		case cogitoToolCallsBeginTag:
 			p.state = CogitoCollectingToolCalls
-
-			if len(contentBefore) > 0 {
-				events = append(events, cogitoEventContent{content: contentBefore})
-			}
-			return events, true
-		case strings.Contains(bufStr, cogitoToolOutputsBeginTag): // content[<｜tool▁outputs▁begin｜>] -> tool outputs
-			split := strings.SplitN(bufStr, cogitoToolOutputsBeginTag, 2)
-			contentBefore := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			remaining := split[1]
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+		case cogitoToolOutputsBeginTag:
 			p.state = CogitoCollectingToolOutput
-
-			if len(contentBefore) > 0 {
-				events = append(events, cogitoEventContent{content: contentBefore})
-			}
-			return events, true
-		default: // otherwise its content
-			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, cogitoEventContent{content: bufStr})
-			}
-			return events, false
 		}
+		if tag != "" {
+			content = strings.TrimRightFunc(content, unicode.IsSpace)
+		}
+		if content != "" {
+			events = append(events, cogitoEventContent{content: content})
+		}
+		return events, tag != ""
+
 	case CogitoCollectingToolCalls:
-		if idx := strings.Index(bufStr, cogitoToolCallBeginTag); idx != -1 {
-			startIdx := idx + len(cogitoToolCallBeginTag)
-			if endIdx := strings.Index(bufStr[startIdx:], cogitoToolCallEndTag); endIdx != -1 {
-				toolCallContent := bufStr[startIdx : startIdx+endIdx]
-
-				remaining := strings.TrimLeftFunc(bufStr[startIdx+endIdx+len(cogitoToolCallEndTag):], unicode.IsSpace)
-				p.buffer.Reset()
-				p.buffer.WriteString(remaining)
-
-				toolCall, err := p.parseToolCallContent(toolCallContent)
-				if err != nil {
-					slog.Warn("cogito tool call parsing failed", "error", err)
-					return events, true
-				}
-				events = append(events, cogitoEventToolCall{toolCall: toolCall})
+		if item, ok := takeNestedToolItem(&p.buffer, cogitoToolCallBeginTag, cogitoToolCallEndTag, cogitoToolCallsEndTag); ok {
+			toolCall, err := p.parseToolCallContent(item)
+			if err != nil {
+				slog.Warn("cogito tool call parsing failed", "error", err)
 				return events, true
 			}
+			events = append(events, cogitoEventToolCall{toolCall: toolCall})
+			return events, true
 		}
 
 		if idx := strings.Index(bufStr, cogitoToolCallsEndTag); idx != -1 {
@@ -286,17 +258,8 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 		return events, false
 
 	case CogitoCollectingToolOutput:
-		if idx := strings.Index(bufStr, cogitoToolOutputBeginTag); idx != -1 {
-			startIdx := idx + len(cogitoToolOutputBeginTag)
-			if endIdx := strings.Index(bufStr[startIdx:], cogitoToolOutputEndTag); endIdx != -1 {
-				remaining := bufStr[startIdx+endIdx+len(cogitoToolOutputEndTag):]
-				remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
-
-				p.buffer.Reset()
-				p.buffer.WriteString(remaining)
-
-				return events, true
-			}
+		if _, ok := takeNestedToolItem(&p.buffer, cogitoToolOutputBeginTag, cogitoToolOutputEndTag, cogitoToolOutputsEndTag); ok {
+			return events, true
 		}
 
 		if idx := strings.Index(bufStr, cogitoToolOutputsEndTag); idx != -1 {
