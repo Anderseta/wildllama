@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type transportTestBody struct {
@@ -422,6 +424,69 @@ func TestClientStreamCancelledBeforeAnotherRead(t *testing.T) {
 			}
 			if !errors.Is(err, wantErr) || int64(next.Len()) != next.Size() || !body.closed {
 				t.Fatalf("err=%v remaining=%d closed=%t", err, next.Len(), body.closed)
+			}
+		})
+	}
+}
+
+// Some transports honor cancellation before returning headers but require
+// the caller to close the body to unblock an outstanding Read.
+type waitingStreamBody struct {
+	*io.PipeReader
+	cancel context.CancelFunc
+	closes atomic.Int32
+}
+
+func (b *waitingStreamBody) Read(p []byte) (int, error) {
+	b.cancel()
+	return b.PipeReader.Read(p)
+}
+
+func (b *waitingStreamBody) Close() error {
+	b.closes.Add(1)
+	return b.PipeReader.Close()
+}
+
+func TestClientStreamCancelDuringBodyRead(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		stream bool
+	}{
+		{"streamed chat", http.StatusOK, true},
+		{"single generation", http.StatusOK, false},
+		{"error details", http.StatusServiceUnavailable, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reader, writer := io.Pipe()
+			defer writer.Close()
+			body := &waitingStreamBody{PipeReader: reader, cancel: cancel}
+			client := transportTestClient(tc.status, body)
+			result := make(chan error, 1)
+			go func() {
+				if tc.stream {
+					result <- client.Chat(ctx, &ChatRequest{}, func(ChatResponse) error { return errors.New("unexpected chat response") })
+				} else {
+					result <- client.Generate(ctx, &GenerateRequest{Stream: &tc.stream}, func(GenerateResponse) error { return errors.New("unexpected generation") })
+				}
+			}()
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) || body.closes.Load() != 1 {
+					t.Fatalf("error=%v closes=%d", err, body.closes.Load())
+				}
+				if tc.status >= 400 {
+					var status StatusError
+					if !errors.As(err, &status) || status.StatusCode != tc.status {
+						t.Fatalf("HTTP status lost on cancellation: %v", err)
+					}
+				}
+			case <-time.After(time.Second):
+				writer.Close()
+				<-result
+				t.Fatal("canceled operation blocked reading the response body")
 			}
 		})
 	}

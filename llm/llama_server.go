@@ -2287,7 +2287,7 @@ type llamaServerChatChoice struct {
 		Content          string `json:"content"`
 		ReasoningContent string `json:"reasoning_content"`
 		ToolCalls        []struct {
-			Index    int    `json:"index"`
+			Index    *int   `json:"index"`
 			ID       string `json:"id"`
 			Type     string `json:"type"`
 			Function struct {
@@ -2319,8 +2319,8 @@ type llamaServerPromptProgress struct {
 // Native progress can arrive once per microbatch. Keep public updates bounded,
 // while always publishing the first measurement and completed prefill.
 type llamaServerProgressEmitter struct {
-	last         time.Time
-	lastComplete bool
+	last          time.Time
+	lastProcessed int
 }
 
 func (e *llamaServerProgressEmitter) next(p *llamaServerPromptProgress) *api.PromptProgress {
@@ -2331,10 +2331,11 @@ func (e *llamaServerProgressEmitter) next(p *llamaServerPromptProgress) *api.Pro
 	}
 	complete := p.Processed == p.Total
 	now := time.Now()
-	if !e.last.IsZero() && now.Sub(e.last) < 250*time.Millisecond && (!complete || e.lastComplete) {
+	// Repeated or stale measurements must not keep a stalled prefill alive.
+	if !e.last.IsZero() && (p.Processed <= e.lastProcessed || !complete && now.Sub(e.last) < 250*time.Millisecond) {
 		return nil
 	}
-	e.last, e.lastComplete = now, complete
+	e.last, e.lastProcessed = now, p.Processed
 	// Native processed includes the reused prefix (slot.prompt.tokens.size).
 	// Expose newly evaluated tokens separately from cached tokens.
 	return &api.PromptProgress{Total: p.Total, Cached: p.Cache, Processed: p.Processed - p.Cache, ElapsedMS: p.TimeMS}
@@ -2534,11 +2535,11 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return ctx.Err()
 		default:
 			evt, failed := events.payload(scanner.Bytes())
-			if len(evt) == 0 {
-				continue
-			}
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)
+			}
+			if len(evt) == 0 {
+				continue
 			}
 			if bytes.Equal(evt, []byte("[DONE]")) {
 				return s.incompleteStreamError(ctx, "completion", nil, memoryVersion)
@@ -2585,7 +2586,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			}
 
 			if lsResp.Stop {
-				doneReason, err := s.terminalReason(lsResp.StopType, memoryVersion)
+				doneReason, err := s.terminalReason(lsResp.StopType, memoryVersion, false)
 				if err != nil {
 					return err
 				}
@@ -3000,11 +3001,11 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			return ctx.Err()
 		default:
 			evt, failed := events.payload(scanner.Bytes())
-			if len(evt) == 0 {
-				continue
-			}
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)
+			}
+			if len(evt) == 0 {
+				continue
 			}
 			if bytes.Equal(evt, []byte("[DONE]")) {
 				return s.incompleteStreamError(ctx, "chat", nil, memoryVersion)
@@ -3052,20 +3053,26 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 				if tc.Type != "" && tc.Type != "function" {
 					return errors.New("llama-server returned an unsupported tool call type")
 				}
-				if tc.Index < 0 {
-					return fmt.Errorf("llama-server returned a negative tool call index: %d", tc.Index)
+				// Index zero is a real call. A null or missing index must
+				// never concatenate another fragment onto its name or arguments.
+				if tc.Index == nil {
+					return errors.New("llama-server response: missing tool call index")
 				}
-				acc := toolCalls[tc.Index]
+				index := *tc.Index
+				if index < 0 {
+					return fmt.Errorf("llama-server returned a negative tool call index: %d", index)
+				}
+				acc := toolCalls[index]
 				if acc == nil {
-					acc = &llamaServerToolCallAccumulator{index: tc.Index}
-					toolCalls[tc.Index] = acc
+					acc = &llamaServerToolCallAccumulator{index: index}
+					toolCalls[index] = acc
 				}
 				acc.append(tc.ID, tc.Function.Name, tc.Function.Arguments)
 				hasToolProgress = hasToolProgress || tc.ID != "" || tc.Function.Name != "" || tc.Function.Arguments != ""
 			}
 
 			if choice.FinishReason != nil {
-				doneReason, err := s.terminalReason(*choice.FinishReason, memoryVersion)
+				doneReason, err := s.terminalReason(*choice.FinishReason, memoryVersion, true)
 				if err != nil {
 					return err
 				}

@@ -62,6 +62,9 @@ func (s *llamaServerRunner) runtimeStreamBodyError(body []byte, since uint64, st
 // Once an SSE stream has started, the transport status is already 200.
 // Recover the actual error code from either an error event or its envelope.
 func (s *llamaServerRunner) runtimeStreamEventError(body []byte, since uint64) error {
+	if len(body) == 0 {
+		return s.runtimeStreamError("llama-server sent an empty error event", since, http.StatusInternalServerError)
+	}
 	type detail struct {
 		Code    json.RawMessage `json:"code"`
 		Message string          `json:"message"`

@@ -298,6 +298,24 @@ func operationResponseMode(request any) (single, renderOnly bool) {
 	}
 }
 
+type streamResponseBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (b streamResponseBody) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := b.ReadCloser.Read(p)
+	// Closing a pending read may report EOF or a transport-specific error.
+	// Translate it here so callback errors and accepted Done frames still win.
+	if canceled := b.ctx.Err(); canceled != nil {
+		return 0, canceled
+	}
+	return n, err
+}
+
 func (c *Client) stream(ctx context.Context, method, path string, data any, fn func([]byte) error) error {
 	single, renderOnly := operationResponseMode(data)
 	accept := "application/x-ndjson"
@@ -308,7 +326,14 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
+	// A custom transport may stop observing the request context after
+	// returning headers. Interrupt blocked reads, including error details,
+	// and wait for the single Close to finish before returning to the caller.
+	response.Body = streamResponseBody{ReadCloser: response.Body, ctx: ctx}
+	closeBody := sync.OnceFunc(func() { _ = response.Body.Close() })
+	stop := context.AfterFunc(ctx, closeBody)
+	defer closeBody()
+	defer stop()
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return responseError(response, true)

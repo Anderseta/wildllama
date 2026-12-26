@@ -178,3 +178,23 @@ func TestPromptProgressRejectsInvalidMeasurements(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptProgressRequiresAdvancingTokens(t *testing.T) {
+	var e llamaServerProgressEmitter
+	for _, tc := range []struct {
+		processed int
+		emit      bool
+	}{
+		{0, true}, {0, false}, {40, true}, {40, false}, {30, false},
+		{70, true}, {100, true}, {100, false}, {90, false},
+	} {
+		// Repeated ticks after the throttle interval are still not progress.
+		if !e.last.IsZero() {
+			e.last = time.Now().Add(-time.Second)
+		}
+		p := e.next(&llamaServerPromptProgress{Total: 100, Processed: tc.processed})
+		if (p != nil) != tc.emit {
+			t.Errorf("processed=%d emitted=%t, want %t", tc.processed, p != nil, tc.emit)
+		}
+	}
+}

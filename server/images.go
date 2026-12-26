@@ -1198,10 +1198,13 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 	downloadCleanupGate.RLock()
 	defer downloadCleanupGate.RUnlock()
 	requested := n
-	if n.EqualFold(n.LocalName()) {
-		if origin := manifest.ModelOrigin(n); origin != "" {
-			n = model.ParseName(origin)
-		}
+	var origin manifest.ModelOriginRecord
+	local := n.EqualFold(n.LocalName())
+	if local || isHuggingFaceName(n) {
+		origin = manifest.ReadModelOrigin(n)
+	}
+	if local && origin.Source != "" {
+		n = model.ParseName(origin.Source)
 	}
 	if strings.EqualFold(n.Host, "hf.co") {
 		n.Host = "huggingface.co"
@@ -1214,6 +1217,25 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 	}
 	if isBitcos(n) {
 		return pullBitcos(ctx, n, runner, regOpts, fn)
+	}
+	// A catalog tag can include a filename hash that the registry cannot
+	// resolve. Keep the installed variant and optional components, but let
+	// an update by name follow the current revision. Explicit choices win.
+	if isHuggingFaceName(n) && origin.HuggingFace != nil && !regOpts.HuggingFace.explicit() {
+		source := model.ParseName(origin.Source)
+		if strings.EqualFold(source.Host, "hf.co") {
+			source.Host = "huggingface.co"
+		}
+		if source.EqualFold(n) {
+			saved := huggingFaceSelection(*origin.HuggingFace)
+			if saved.File == "" || saved.Projector == nil {
+				return errors.New("incomplete saved GGUF selection; choose the files in the Hugging Face catalog")
+			}
+			saved.Revision = ""
+			options := *regOpts
+			options.HuggingFace = saved
+			regOpts = &options
+		}
 	}
 	if regOpts.HuggingFace.explicit() {
 		if !isHuggingFaceName(n) {

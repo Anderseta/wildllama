@@ -109,6 +109,9 @@ func TestNativeStreamMalformedToolBatch(t *testing.T) {
 		name, tools, wantError string
 	}{
 		{"missing batch", `[]`, "without tool calls"},
+		{"null sibling", `[` + first + `,null]`, "missing tool call index"},
+		{"missing index", `[` + first + `,{"function":{"name":"_other"}}]`, "missing tool call index"},
+		{"null index", `[` + first + `,{"index":null,"function":{"name":"_other"}}]`, "missing tool call index"},
 		{"ambiguous ID", `[` + first + `,{"index":1,"id":"abc","function":{"name":"read","arguments":"{}"}}]`, "duplicate tool call ID"},
 		{"unsupported type", `[` + first + `,{"index":1,"type":"custom","function":{"name":"read","arguments":"{}"}}]`, "unsupported tool call type"},
 		{"legacy without IDs", `[{"index":0,"function":{"name":"write","arguments":"{}"}},{"index":1,"function":{"name":"read","arguments":"{}"}}]`, ""},
@@ -128,7 +131,7 @@ func TestNativeStreamMalformedToolBatch(t *testing.T) {
 }
 
 func TestNativeStreamFailedTerminalDoesNotPublishTools(t *testing.T) {
-	for _, reason := range []string{"error", "cancelled", "aborted", "timeout", "content_filter"} {
+	for _, reason := range []string{"error", "cancelled", "aborted", "timeout", "content_filter", "interrupted", "incomplete", "unknown_reason"} {
 		for _, chat := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/chat=%t", reason, chat), func(t *testing.T) {
 				stream := fmt.Sprintf(`data: {"stop":true,"stop_type":%q,"choices":[{"finish_reason":%q,"delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{}"}}]}}]}`, reason, reason) + "\n\n"
@@ -153,6 +156,11 @@ func TestNativeStreamMetadataAndErrorEvents(t *testing.T) {
 			done, err = runStreamFixture(t, t.Context(), chat, 200, strings.NewReader(stream), nil)
 			if done || err == nil || !IsOutOfMemory(err) {
 				t.Errorf("lost native error: done=%t err=%v", done, err)
+			}
+			stream = "event: error\ndata:  \n\n" + `data: {"stop":true,"choices":[{"finish_reason":"stop"}]}` + "\n\n"
+			done, err = runStreamFixture(t, t.Context(), chat, 200, strings.NewReader(stream), nil)
+			if done || err == nil || !strings.Contains(err.Error(), "error event") {
+				t.Errorf("empty SSE error allowed success: done=%t err=%v", done, err)
 			}
 			done, err = runStreamFixture(t, t.Context(), chat, 200, strings.NewReader("data: [DONE]\n\n"), nil)
 			if done || err == nil || !strings.Contains(err.Error(), "without a completion marker") {

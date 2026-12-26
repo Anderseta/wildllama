@@ -14,17 +14,13 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/types/model"
 )
 
-type huggingFaceSelection struct {
-	File      string
-	Projector *string
-	Draft     string
-	Revision  string
-}
+type huggingFaceSelection model.HuggingFaceSelection
 
 func (s huggingFaceSelection) explicit() bool {
 	return s.File != "" || s.Projector != nil || s.Draft != "" || s.Revision != ""
@@ -32,7 +28,7 @@ func (s huggingFaceSelection) explicit() bool {
 
 var huggingFaceRevision = regexp.MustCompile(`^[0-9a-fA-F]{40,64}$`)
 var huggingFaceRepositoryID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$`)
-var huggingFaceQuantization = regexp.MustCompile(`(?i)(?:^|[-_.])(IQ[1-4]_[A-Z0-9_]+|Q[0-9](?:_[A-Z0-9_]+)?|TQ[12]_0|BF16|FP16|F16|F32|MXFP4)(?:[-.]|$)`)
+var huggingFaceQuantization = regexp.MustCompile(`(?i)(?:^|[-_.])(IQ[1-4]_[A-Z0-9_]+|Q[0-9](?:_[A-Z0-9_]+)?|TQ[12]_0|BF16|FP16|F16|F32|(?:MX|NV)FP4(?:_MOE)?)(?:[-.]|$)`)
 
 // Use the same label for listing and resolving a tag. Some repositories
 // put the quantization in the directory only. An explicit filename wins.
@@ -50,11 +46,24 @@ func isHuggingFaceName(name model.Name) bool {
 }
 
 func (s huggingFaceSelection) validate() error {
-	for _, filename := range []string{s.File, valueOrEmpty(s.Projector), s.Draft} {
-		if filename == "" || filename == "none" {
+	projector := valueOrEmpty(s.Projector)
+	if projector == "none" {
+		projector = ""
+	}
+	for _, filename := range []string{s.File, projector, s.Draft} {
+		if filename == "" {
 			continue
 		}
-		if err := validateCreateFilePath(filename); err != nil || strings.Contains(filename, "\\") || !strings.HasSuffix(strings.ToLower(filename), ".gguf") {
+		// Keep resolved selections resumable by the desktop client and bounded
+		// in the origin sidecar, even after JSON escaping.
+		units := 0
+		for _, r := range filename {
+			units += utf16.RuneLen(r)
+			if units > 1024 || r < 32 || r == 127 || r == '?' || r == '#' {
+				return errors.New("invalid Hugging Face GGUF path")
+			}
+		}
+		if err := validateCreateFilePath(filename); err != nil || !strings.HasSuffix(strings.ToLower(filename), ".gguf") {
 			return fmt.Errorf("invalid Hugging Face GGUF selection: %q", filename)
 		}
 	}
@@ -95,12 +104,18 @@ func readHuggingFaceJSON(ctx context.Context, target *url.URL, options *registry
 		return fmt.Errorf("Hugging Face: %w", err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("incomplete Hugging Face metadata response: HTTP %d", response.StatusCode)
+	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, (8<<20)+1))
 	if err != nil {
 		return err
 	}
 	if len(data) > 8<<20 {
 		return errors.New("Hugging Face file list is too large")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := json.Unmarshal(data, value); err != nil {
 		return fmt.Errorf("invalid Hugging Face response: %w", err)
@@ -121,6 +136,9 @@ func readHuggingFaceRepository(ctx context.Context, name model.Name, options *re
 	err := readHuggingFaceJSON(ctx, target, options, &repository)
 	if err == nil && options.HuggingFace.Revision != "" && !strings.EqualFold(repository.SHA, options.HuggingFace.Revision) {
 		err = errors.New("Hugging Face repository revision changed; refresh available files")
+	}
+	if err == nil && repository.SHA != "" && !huggingFaceRevision.MatchString(repository.SHA) {
+		err = errors.New("invalid Hugging Face repository revision")
 	}
 	return repository, err
 }

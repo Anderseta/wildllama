@@ -68,16 +68,26 @@ func (s *llamaServerRunner) streamHTTPError(ctx context.Context, res *http.Respo
 	return s.runtimeStreamBodyError(body, memoryVersion, res.StatusCode)
 }
 
-// A native interruption can still carry a syntactically complete tool call.
-// Reject it before publishing Done, tools, timing metrics or a checkpoint.
-func (s *llamaServerRunner) terminalReason(reason string, memoryVersion uint64) (DoneReason, error) {
+// Only a recognized finish can publish Done, tools, metrics or a checkpoint.
+// An interrupted generation can still carry a syntactically complete tool call.
+func (s *llamaServerRunner) terminalReason(reason string, memoryVersion uint64, chat bool) (DoneReason, error) {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "error", "failed", "failure", "cancelled", "canceled", "aborted", "timeout", "content_filter":
-		return 0, s.runtimeStreamError("llama-server interrupted generation: "+reason, memoryVersion, http.StatusInternalServerError)
+	case "stop":
+		return DoneReasonStop, nil
+	case "tool_calls":
+		if chat {
+			return DoneReasonStop, nil
+		}
+	case "", "none", "word", "eos":
+		// /completion has an explicit stop flag. Older runners can omit
+		// stop_type and native empty prompts return "none".
+		if !chat {
+			return DoneReasonStop, nil
+		}
 	case "limit", "length", "max_tokens":
 		// Native and OpenAI-compatible routes use different names for the
 		// same limit. Never synthesize missing tool arguments at this point.
 		return DoneReasonLength, nil
 	}
-	return DoneReasonStop, nil
+	return 0, s.runtimeStreamError("llama-server interrupted generation: "+reason, memoryVersion, http.StatusInternalServerError)
 }

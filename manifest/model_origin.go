@@ -22,9 +22,13 @@ func modelOriginPath(name model.Name) string {
 }
 
 type ModelOriginRecord struct {
-	Source       string    `json:"source"`
-	DownloadedAt time.Time `json:"downloaded_at,omitzero"`
+	Source       string                      `json:"source"`
+	DownloadedAt time.Time                   `json:"downloaded_at,omitzero"`
+	HuggingFace  *model.HuggingFaceSelection `json:"hugging_face,omitempty"`
 }
+
+// Allow three full paths including JSON escaping, without reading unbounded metadata.
+const maxModelOriginBytes = 32 << 10
 
 // ReadModelOrigin returns the provenance associated with the local model name.
 func ReadModelOrigin(name model.Name) ModelOriginRecord {
@@ -34,7 +38,8 @@ func ReadModelOrigin(name model.Name) ModelOriginRecord {
 	}
 	defer file.Close()
 	var record ModelOriginRecord
-	if json.NewDecoder(io.LimitReader(file, 8192)).Decode(&record) != nil {
+	data, err := io.ReadAll(io.LimitReader(file, maxModelOriginBytes+1))
+	if err != nil || len(data) > maxModelOriginBytes || json.Unmarshal(data, &record) != nil {
 		return ModelOriginRecord{}
 	}
 	source := model.ParseName(record.Source)
@@ -57,6 +62,9 @@ func SetModelOrigin(name model.Name, record ModelOriginRecord) error {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
+	}
+	if len(data) > maxModelOriginBytes {
+		return errors.New("model origin is too large")
 	}
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()

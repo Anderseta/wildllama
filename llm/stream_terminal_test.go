@@ -383,6 +383,7 @@ func TestLlamaServerChatToolCallLimit(t *testing.T) {
 		{"blank_arguments_max_tokens_discards_entire_batch", "max_tokens", " \n\t", 0, true, false},
 		{"null_arguments_length_discards_entire_batch", "length", `null`, 0, true, false},
 		{"incomplete_length_discards_entire_batch", "length", `{"path":"do-not-expose`, 0, true, false},
+		{"incomplete_limit_discards_entire_batch", "limit", `{"path":"do-not-expose`, 0, true, false},
 		{"incomplete_max_tokens_discards_entire_batch", "max_tokens", `{"path":"do-not-expose`, 0, true, false},
 		{"invalid_stop_is_error", "stop", `{"path":"do-not-expose`, 0, false, true},
 	} {
@@ -466,7 +467,7 @@ func TestLlamaServerChatToolCallLimit(t *testing.T) {
 }
 
 func TestLlamaServerCompletionTerminalMarker(t *testing.T) {
-	for _, stopType := range []string{"eos", "limit"} {
+	for _, stopType := range []string{"eos", "word", "none", "", "limit"} {
 		t.Run(stopType, func(t *testing.T) {
 			stream := fmt.Sprintf("data: {\"content\":\"answer\",\"stop\":true,\"stop_type\":%q}\n\n", stopType)
 			runner, _, _ := terminalTestRunner(t, stream, nil)

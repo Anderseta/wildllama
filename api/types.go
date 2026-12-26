@@ -1027,17 +1027,19 @@ type PullRequest struct {
 // [PullProgressFunc] and [PushProgressFunc].
 type ProgressResponse struct {
 	// DownloadSource identifies the registry selected for an update by local name.
-	DownloadSource   string            `json:"download_source,omitempty"`
-	Status           string            `json:"status"`
-	Digest           string            `json:"digest,omitempty"`
-	Total            int64             `json:"total,omitempty"`
-	Completed        int64             `json:"completed,omitempty"`
-	OverallTotal     int64             `json:"overall_total,omitempty"`
-	OverallCompleted int64             `json:"overall_completed,omitempty"`
-	File             string            `json:"file,omitempty"`
-	FileIndex        int               `json:"file_index,omitempty"`
-	FileCount        int               `json:"file_count,omitempty"`
-	Thinking         *ThinkingProgress `json:"thinking_progress,omitempty"`
+	DownloadSource string `json:"download_source,omitempty"`
+	// DownloadSelection lets an interrupted client resume the resolved files at the same revision.
+	DownloadSelection *model.HuggingFaceSelection `json:"download_selection,omitempty"`
+	Status            string                      `json:"status"`
+	Digest            string                      `json:"digest,omitempty"`
+	Total             int64                       `json:"total,omitempty"`
+	Completed         int64                       `json:"completed,omitempty"`
+	OverallTotal      int64                       `json:"overall_total,omitempty"`
+	OverallCompleted  int64                       `json:"overall_completed,omitempty"`
+	File              string                      `json:"file,omitempty"`
+	FileIndex         int                         `json:"file_index,omitempty"`
+	FileCount         int                         `json:"file_count,omitempty"`
+	Thinking          *ThinkingProgress           `json:"thinking_progress,omitempty"`
 }
 
 // ThinkingProgress describes optional template inspection after a download or import.

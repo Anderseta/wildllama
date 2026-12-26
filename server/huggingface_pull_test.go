@@ -170,6 +170,88 @@ func TestHuggingFaceRejectsMissingShardsUnsafePathsAndAmbiguousQuant(t *testing.
 	}
 }
 
+func TestHuggingFacePullRequiresRevisionBeforeFirstTransfer(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	mockHuggingFaceHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/models/org/model" {
+			t.Fatalf("unexpected download without revision: %s", r.URL)
+		}
+		_ = json.NewEncoder(w).Encode(huggingFaceRepository{Files: []huggingFaceFile{huggingFaceTestFile("model-Q4_K_M.gguf")}})
+	})
+	err := pullHuggingFaceGGUF(t.Context(), model.ParseName("huggingface.co/org/model:q4_k_m"), "", &registryOptions{}, func(p api.ProgressResponse) {
+		if p.DownloadSelection != nil || p.FileIndex != 0 {
+			t.Fatal("published a selection without a revision")
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "revision") {
+		t.Fatalf("missing revision: %v", err)
+	}
+}
+
+func TestHuggingFaceMixedExpertQuantIsNotThePlainVariant(t *testing.T) {
+	for _, quant := range []string{"MXFP4", "NVFP4"} {
+		mixed := huggingFaceTestFile(quant + "/model-" + quant + "_MOE.gguf")
+		plain := huggingFaceTestFile("model-" + quant + ".gguf")
+		if _, err := selectHuggingFaceGGUF([]huggingFaceFile{mixed}, quant); err == nil {
+			t.Fatalf("%s silently switched to a mixed model", quant)
+		}
+		files, err := selectHuggingFaceGGUF([]huggingFaceFile{mixed, plain}, strings.ToLower(quant))
+		if err != nil || len(files) != 1 || files[0].Filename != plain.Filename {
+			t.Fatalf("%s: %v, %v", quant, files, err)
+		}
+	}
+}
+
+func TestHuggingFaceUpdateReusesComponentsUnlessExplicitlyReplaced(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	name := model.ParseName("huggingface.co/org/muse:iq3_s-12345678")
+	projector, none := "mmproj-BF16.gguf", "none"
+	initial := model.HuggingFaceSelection{
+		File: "Muse-Glimmer-IQ3_S.gguf", Projector: &projector,
+		Draft: "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", Revision: strings.Repeat("b", 40),
+	}
+	if err := manifest.SetModelOrigin(name.LocalName(), manifest.ModelOriginRecord{Source: name.DisplayShortest(), HuggingFace: &initial}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := "updated-IQ3_S.gguf"
+	revision := strings.Repeat("c", 40)
+	files := []huggingFaceFile{huggingFaceTestFile(replacement), huggingFaceTestFile(projector), huggingFaceTestFile(initial.Draft), huggingFaceTestFile(initial.File)}
+	mockHuggingFaceHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/models/org/muse" {
+			t.Fatalf("unexpected download or pinned lookup: %v", r.URL)
+		}
+		_ = json.NewEncoder(w).Encode(huggingFaceRepository{SHA: revision, Files: files})
+	})
+	resolve := func(modelName string, opts huggingFaceSelection) (*model.HuggingFaceSelection, error) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var got *model.HuggingFaceSelection
+		err := PullModel(ctx, modelName, "llamacpp", &registryOptions{HuggingFace: opts}, func(p api.ProgressResponse) {
+			if p.DownloadSelection != nil {
+				got = p.DownloadSelection
+				cancel()
+			}
+		})
+		return got, err
+	}
+	got, err := resolve(name.LocalName().DisplayShortest(), huggingFaceSelection{})
+	if !errors.Is(err, context.Canceled) || got == nil || got.File != initial.File || got.Draft != initial.Draft || valueOrEmpty(got.Projector) != projector || got.Revision != revision {
+		t.Fatalf("update lost the selection: %+v, %v", got, err)
+	}
+	got, err = resolve(name.String(), huggingFaceSelection{File: replacement, Projector: &none})
+	if !errors.Is(err, context.Canceled) || got == nil || got.File != replacement || got.Draft != "" || valueOrEmpty(got.Projector) != none {
+		t.Fatalf("could not change selection: %+v, %v", got, err)
+	}
+	files = files[:3]
+	got, err = resolve(name.String(), huggingFaceSelection{})
+	if err == nil || got != nil || errors.Is(err, context.Canceled) {
+		t.Fatalf("missing original silently substituted: %+v, %v", got, err)
+	}
+	if saved := manifest.ReadModelOrigin(name).HuggingFace; saved == nil || saved.File != initial.File || saved.Revision != initial.Revision {
+		t.Fatalf("origin changed: %+v", saved)
+	}
+}
+
 func TestHuggingFacePullRegistersBothShardsWithoutMergingAndReusesBlobs(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	var files []huggingFaceFile
@@ -210,6 +292,8 @@ func TestHuggingFacePullRegistersBothShardsWithoutMergingAndReusesBlobs(t *testi
 	}))
 	defer cdn.Close()
 	var pinnedRequests atomic.Int32
+	var updated atomic.Bool
+	newRevision := strings.Repeat("c", 40)
 	revision := strings.Repeat("b", 40)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/models/") {
@@ -221,6 +305,12 @@ func TestHuggingFacePullRegistersBothShardsWithoutMergingAndReusesBlobs(t *testi
 					t.Error("wrong pinned revision requested")
 				}
 				pinnedRequests.Add(1)
+			}
+			if updated.Load() {
+				more := slices.Clone(files)
+				more = append(more, huggingFaceTestFile("other-IQ3_S.gguf"), huggingFaceTestFile("mmproj-BF16.gguf"))
+				_ = json.NewEncoder(w).Encode(map[string]any{"sha": newRevision, "siblings": more})
+				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"sha": revision, "siblings": files})
 			return
@@ -351,5 +441,30 @@ func TestHuggingFacePullRegistersBothShardsWithoutMergingAndReusesBlobs(t *testi
 	}
 	if count != 2 {
 		t.Fatalf("model has %d shards, want 2", count)
+	}
+	// A later release adds an identically quantized model and a projector.
+	// An update must not switch variants, add vision or pin the old release.
+	updated.Store(true)
+	for _, request := range []string{name.LocalName().String(), name.String()} {
+		options := &registryOptions{Insecure: true}
+		var selection map[string]any
+		err := PullModel(t.Context(), request, "llamacpp", options, func(progress api.ProgressResponse) {
+			data, _ := json.Marshal(progress)
+			var event struct {
+				Selection map[string]any `json:"download_selection"`
+			}
+			if json.Unmarshal(data, &event) == nil && event.Selection != nil {
+				selection = event.Selection
+			}
+		})
+		if err != nil {
+			t.Fatalf("updating %s lost the selected GGUF: %v", request, err)
+		}
+		if selection["hf_file"] != files[0].Filename || selection["hf_projector"] != "none" || selection["hf_revision"] != newRevision {
+			t.Fatalf("incorrect resume selection: %+v", selection)
+		}
+		if options.HuggingFace.explicit() || bodies.Load() != 2 || pinnedRequests.Load() != 1 {
+			t.Fatal("update changed caller options, downloaded again, or reused an old revision")
+		}
 	}
 }

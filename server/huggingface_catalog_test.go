@@ -56,6 +56,7 @@ func TestHuggingFaceExactSelectionRejectsUnverifiedFilesAndUnsafeSelectors(t *te
 	files := []huggingFaceFile{huggingFaceTestFile("sub/model-Q4_K_M.gguf"), huggingFaceTestFile("mmproj-F16.gguf")}
 	for _, selection := range []huggingFaceSelection{
 		{File: "../model.gguf"}, {File: "sub\\model.gguf"}, {File: "config.json"},
+		{File: strings.Repeat("x", 1020) + ".gguf"}, {File: "none"}, {File: "bad\nname.gguf"},
 		{File: "missing.gguf"}, {File: files[0].Filename, Revision: "main"},
 		{File: files[0].Filename, Projector: func() *string { value := "missing-projector.gguf"; return &value }()},
 	} {
@@ -256,6 +257,31 @@ func TestHuggingFaceExactFP8SearchAndOfficialGGUFCatalogue(t *testing.T) {
 	if err := pullHuggingFaceGGUF(t.Context(), model.ParseName("huggingface.co/"+source), "", &registryOptions{}, func(api.ProgressResponse) {}); err == nil ||
 		!strings.Contains(err.Error(), "publishes Safetensors weights") {
 		t.Fatalf("direct FP8 pull didn't return a format error: %v", err)
+	}
+}
+
+func TestHuggingFaceMetadataRequiresCompleteResponses(t *testing.T) {
+	for _, status := range []int{http.StatusAccepted, http.StatusPartialContent} {
+		mockHuggingFaceHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, "[]")
+		})
+		if _, err := searchHuggingFaceModels(t.Context(), nil); err == nil {
+			t.Errorf("accepted incomplete search response with status %d", status)
+		}
+	}
+}
+
+func TestHuggingFaceQuantizationFollowsWeightFile(t *testing.T) {
+	for name, want := range map[string]string{
+		"Nano-MXFP4_MOE.gguf":                "MXFP4_MOE",
+		"Q4_K_M/Nano-NVFP4.gguf":             "NVFP4",
+		"Q4_K_M/Nano-MXFP4_MOE.gguf":         "MXFP4_MOE",
+		"MXFP4_MOE/Nano-00001-of-00002.gguf": "MXFP4_MOE",
+	} {
+		if got := huggingFaceQuantLabel(name); got != want {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
 	}
 }
 

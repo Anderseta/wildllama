@@ -159,7 +159,8 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 	latest := strings.EqualFold(tag, "latest")
 	// IQ3_S and IQ3_S_RCO can coexist. Match full quantizations before
 	// considering the general component/alias matching rules.
-	fullQuant := strings.Contains(tag, "_") && strings.EqualFold(huggingFaceQuantLabel(tag), tag)
+	fullQuant := (strings.Contains(tag, "_") || strings.EqualFold(tag, "MXFP4") || strings.EqualFold(tag, "NVFP4")) &&
+		strings.EqualFold(huggingFaceQuantLabel(tag), tag)
 	if choice.File == "" && !latest && !fullQuant {
 		quant = regexp.MustCompile(`(?i)(?:^|[-_.])` + regexp.QuoteMeta(tag) + `(?:[-_.]|$)`)
 	}
@@ -267,7 +268,35 @@ func pullHuggingFaceGGUF(ctx context.Context, name model.Name, runner string, op
 		}
 		return err
 	}
-	return importHuggingFaceFiles(ctx, name, files, nil, options, fn)
+	if repository.SHA == "" {
+		return errors.New("missing Hugging Face repository revision; refresh available files")
+	}
+	// Record concrete choices, including an implicitly selected projector
+	// or its absence. A resumed transfer must not follow a changed branch.
+	resolved := options.HuggingFace
+	if resolved.File == "" {
+		resolved.File = files[0].Filename
+	}
+	projector := "none"
+	for _, file := range files {
+		if isHuggingFaceProjector(file.Filename) {
+			projector = file.Filename
+			break
+		}
+	}
+	resolved.Projector = &projector
+	resolved.Revision = repository.SHA
+	if err := resolved.validate(); err != nil {
+		return err
+	}
+	selection := model.HuggingFaceSelection(resolved)
+	fn(api.ProgressResponse{Status: "resolved Hugging Face GGUF files", DownloadSelection: &selection})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	opts := *options
+	opts.HuggingFace = resolved
+	return importHuggingFaceFiles(ctx, name, files, nil, &opts, fn)
 }
 
 func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggingFaceFile, tokenizer []byte, options *registryOptions, fn func(api.ProgressResponse)) error {
@@ -392,9 +421,12 @@ func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggin
 	if err := createModel(ctx, api.CreateRequest{Model: target.DisplayShortest(), Files: local, DraftFiles: draftFiles}, target, layers, config, finishedDownload); err != nil {
 		return err
 	}
-	if err := manifest.SetModelOrigin(target, manifest.ModelOriginRecord{
-		Source: name.DisplayShortest(), DownloadedAt: time.Now().UTC(),
-	}); err != nil {
+	origin := manifest.ModelOriginRecord{Source: name.DisplayShortest(), DownloadedAt: time.Now().UTC()}
+	if tokenizer == nil {
+		selection := model.HuggingFaceSelection(options.HuggingFace)
+		origin.HuggingFace = &selection
+	}
+	if err := manifest.SetModelOrigin(target, origin); err != nil {
 		return err
 	}
 	if err := manifest.ReleaseDownloadPin(name); err != nil {
