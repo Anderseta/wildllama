@@ -298,6 +298,11 @@ func TestGetTensor(t *testing.T) {
 	if len(td.Shape) != 2 || td.Shape[0] != 2 || td.Shape[1] != 2 {
 		t.Errorf("Shape = %v, want [2 2]", td.Shape)
 	}
+	td.Shape[0] = 999
+	again, err := ext.GetTensor("weight")
+	if err != nil || !slices.Equal(again.Shape, []int32{2, 2}) {
+		t.Fatalf("caller changed the validated tensor shape: %+v, %v", again, err)
+	}
 
 	// Read the raw data
 	rawData, err := io.ReadAll(td.Reader())

@@ -3,8 +3,10 @@ package gguf_test
 import (
 	"bytes"
 	"errors"
+	"math"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/fs/gguf"
@@ -140,6 +142,39 @@ func TestMetadataHeadCountsDefaultForEmptyArrays(t *testing.T) {
 	}
 	if got := metadata.HeadCountKVMin(); got != 1 {
 		t.Fatalf("KV head count min = %d, want 1", got)
+	}
+}
+
+func TestAdapterMetadataKeys(t *testing.T) {
+	path := writeMetadataFixture(t, gguftest.KV{
+		"general.architecture": "llama", "general.type": "adapter",
+		"adapter.type": "lora", "adapter.lora.alpha": float32(8),
+		"llama.adapter.type": "shadow", "llama.adapter.legacy": uint32(7),
+	}, nil)
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	m, err := gguf.ReadFileMetadata(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, get := range []func(string) gguf.KeyValue{f.KeyValue, m.KeyValue} {
+		if get("adapter.type").String() != "lora" || get("adapter.lora.alpha").Float() != 8 || get("adapter.legacy").Uint() != 7 {
+			t.Fatal("adapter metadata was shadowed or missing")
+		}
+	}
+}
+
+func TestRejectUnrepresentableContextLength(t *testing.T) {
+	for _, value := range []any{uint64(math.MaxInt) + 1, int32(-1), "4096"} {
+		path := writeMetadataFixture(t, gguftest.KV{
+			"general.architecture": "llama", "llama.context_length": value,
+		}, nil)
+		if _, err := gguf.ReadModel(path, 0); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "context_length") {
+			t.Errorf("accepted context length %#v: %v", value, err)
+		}
 	}
 }
 

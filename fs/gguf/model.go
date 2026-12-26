@@ -37,7 +37,7 @@ type SplitLayout struct {
 
 var splitFields = [...]string{
 	"block_count", "embedding_length", "expert_count",
-	"context_length", "full_attention_interval", "nextn_predict_layers",
+	"context_length", "full_attention_interval", "nextn_predict_layers", "attention.sliding_window",
 	"attention.indexer.key_length", "attention.indexer.top_k", "hyper_connection.count",
 	"ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count",
 	"ple.conv_kernel", "ple.ngram_size",
@@ -52,7 +52,7 @@ var splitLayers = [...]string{
 	expertRoutingIndex: "expert_used_count",
 	"attention.head_count", "attention.head_count_kv",
 	"attention.key_length", "attention.value_length",
-	"attention.compress_ratios", "attention.recurrent_layers",
+	"attention.compress_ratios", "attention.recurrent_layers", "attention.sliding_window_pattern",
 }
 
 const maxSignatureLayers = 4096
@@ -80,13 +80,16 @@ func (s *layerSignature) matches(other *layerSignature) bool {
 		(s.layers == 0 || other.layers == 0 || *s == *other)
 }
 
-func summarizeLayers(v Value, recurrent bool) *layerSignature {
+func summarizeLayers(v Value, key string) *layerSignature {
 	if skipped, ok := v.Any().(skippedArray); ok {
 		return skipped.signature
 	}
-	// Recurrent masks accept both booleans and integer flags.
+	// Both masks accept booleans and integer flags. A sliding window can
+	// also declare an integer period instead of a per-layer mask.
+	recurrent := strings.HasSuffix(key, "attention.recurrent_layers")
+	mask := recurrent || strings.HasSuffix(key, "attention.sliding_window_pattern")
 	read := func(i, layers uint64) (uint64, bool) {
-		if recurrent {
+		if mask {
 			switch values := v.Any().(type) {
 			case bool:
 				if values {
@@ -159,7 +162,7 @@ func (s *SplitLayout) Check(m *Metadata) error {
 		if !decl.Valid() {
 			continue
 		}
-		table := summarizeLayers(decl.Value, key == "attention.recurrent_layers")
+		table := summarizeLayers(decl.Value, key)
 		if table == nil {
 			return fmt.Errorf("invalid %s", key)
 		}
@@ -187,11 +190,19 @@ func (s *SplitLayout) Check(m *Metadata) error {
 			}
 			f.value, f.set = value, true
 		}
-		if r := s.tables[expertRoutingIndex]; r != nil && f.set {
-			if key == "block_count" && r.layers != 0 && r.layers != f.value {
-				return fmt.Errorf("expert_used_count has %d entries for %d layers", r.layers, f.value)
+		if !f.set {
+			continue
+		}
+		switch key {
+		case "block_count":
+			// A table and the block count can arrive in either order.
+			for i, table := range s.tables {
+				if table != nil && table.layers != 0 && table.layers != f.value {
+					return fmt.Errorf("%s has %d entries for %d layers", splitLayers[i], table.layers, f.value)
+				}
 			}
-			if key == "expert_count" && r.high > f.value {
+		case "expert_count":
+			if r := s.tables[expertRoutingIndex]; r != nil && r.high > f.value {
 				return fmt.Errorf("expert_used_count %d exceeds expert_count %d", r.high, f.value)
 			}
 		}

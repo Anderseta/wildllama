@@ -466,6 +466,27 @@ func TestEstimateServerVRAMInklingCacheOverrides(t *testing.T) {
 	}
 }
 
+func TestEstimateServerVRAMRejectsMalformedOptionalDimensions(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	opts := api.DefaultOptions()
+	opts.NumCtx = 4096
+	for _, key := range []string{"full_attention_interval", "nextn_predict_layers", "ssm.conv_kernel", "ssm.group_count"} {
+		t.Run(key, func(t *testing.T) {
+			metadata := qwen35MemoryMetadata()
+			delete(metadata, "qwen35."+key)
+			if e := EstimateServerVRAM("", loadTestGGUF(t, metadata), opts, 1); !e.Valid {
+				t.Fatalf("absent optional dimension: %+v", e)
+			}
+			for _, bad := range []any{int32(-1), "bad"} {
+				metadata["qwen35."+key] = bad
+				if e := EstimateServerVRAM("", loadTestGGUF(t, metadata), opts, 1); e.Valid || e.Total() != math.MaxUint64 {
+					t.Errorf("accepted %v as an absent dimension: %+v", bad, e)
+				}
+			}
+		})
+	}
+}
+
 func TestEstimateServerVRAMInvalidAndOverflow(t *testing.T) {
 	clearEstimateCacheEnvironment(t)
 	opts := api.DefaultOptions()

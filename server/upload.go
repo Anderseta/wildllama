@@ -106,9 +106,15 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 	// http.StatusCreated indicates a blob has been mounted
 	// ref: https://distribution.github.io/distribution/spec/api/#cross-repository-blob-mount
 	if resp.StatusCode == http.StatusCreated {
+		if err := confirmRegistryBlob(resp, b.Digest); err != nil {
+			return err
+		}
 		b.Completed.Store(b.Total)
 		b.mounted = true
 		return nil
+	}
+	if resp.StatusCode != http.StatusAccepted || location == "" {
+		return fmt.Errorf("registry did not provide an upload session: %s", resp.Status)
 	}
 
 	size := b.Total / numUploadParts
@@ -140,8 +146,15 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 	}
 
 	b.nextURL = make(chan *url.URL, 1)
-	b.nextURL <- requestURL.ResolveReference(nextURL)
+	b.nextURL <- resp.Request.URL.ResolveReference(nextURL)
 	return nil
+}
+
+func confirmRegistryBlob(resp *http.Response, digest string) error {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("blob publication not confirmed: %s", resp.Status)
+	}
+	return transfer.ValidateBlobReceipt(resp, digest, 0)
 }
 
 func (b *blobUpload) checkSource() error {
@@ -233,8 +246,8 @@ func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 	}
 
 	values := requestURL.Query()
-	values.Add("digest", b.Digest)
-	values.Add("etag", fmt.Sprintf("%x-%d", md5sum.Sum(nil), len(b.Parts)))
+	values.Set("digest", b.Digest)
+	values.Set("etag", fmt.Sprintf("%x-%d", md5sum.Sum(nil), len(b.Parts)))
 	requestURL.RawQuery = values.Encode()
 
 	headers := make(http.Header)
@@ -255,7 +268,7 @@ func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 			continue
 		}
 		defer resp.Body.Close()
-		break
+		return confirmRegistryBlob(resp, b.Digest)
 	}
 
 	return err
@@ -304,8 +317,11 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 	}
 	defer resp.Body.Close()
 
+	redirect := resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect
 	location := resp.Header.Get("Docker-Upload-Location")
-	if location == "" {
+	// On a redirect Location points at storage for this part only. Unless
+	// the registry supplies a new session, keep the existing commit URL.
+	if location == "" && !redirect {
 		location = resp.Header.Get("Location")
 	}
 
@@ -317,7 +333,7 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 	nextURL = requestURL.ResolveReference(nextURL)
 
 	switch {
-	case resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect:
+	case redirect:
 		resp.Body.Close()
 		w.Rollback()
 		if redirects >= 10 {
@@ -509,6 +525,12 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 		return err
 	default:
 		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("unexpected blob lookup response: %s", resp.Status)
+		}
+		if err := transfer.ValidateBlobReceipt(resp, layer.Digest, layer.Size); err != nil {
+			return err
+		}
 		fn(api.ProgressResponse{
 			Status:    fmt.Sprintf("pushing %s", layer.Digest[7:19]),
 			Digest:    layer.Digest,

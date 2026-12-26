@@ -385,7 +385,7 @@ func readArray(f *File, key string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return skippedArray{size: int(n), signature: summarizeLayers(Value{raw}, strings.HasSuffix(key, ".attention.recurrent_layers"))}, nil
+		return skippedArray{size: int(n), signature: summarizeLayers(Value{raw}, key)}, nil
 	}
 	return readArrayElements(f, t, n)
 }
@@ -655,7 +655,7 @@ func (f *File) Close() error {
 }
 
 func (f *File) KeyValue(key string) KeyValue {
-	if strings.HasPrefix(key, "split.") {
+	if strings.HasPrefix(key, "split.") || strings.HasPrefix(key, "adapter.") {
 		if v := f.exactKeyValue(key); v.Valid() {
 			return v
 		}
@@ -852,7 +852,19 @@ func (f *File) TensorReader(name string) (TensorInfo, io.Reader, error) {
 		return TensorInfo{}, nil, err
 	}
 
-	return t, io.NewSectionReader(f.file, offset, numBytes), nil
+	return t, io.NewSectionReader(tensorPayload{f.file}, offset, numBytes), nil
+}
+
+// SectionReader supplies EOF at the validated end of the tensor. EOF from
+// the underlying file inside that section means the payload was truncated.
+type tensorPayload struct{ file *os.File }
+
+func (r tensorPayload) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.file.ReadAt(p, off)
+	if n < len(p) && err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func (f *File) tensorRange(tensor TensorInfo, values, fileSize int64) (int64, int64, error) {

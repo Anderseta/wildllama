@@ -471,6 +471,157 @@ func TestUploadRejectsCommitRedirectToGET(t *testing.T) {
 	}
 }
 
+func TestUploadRequiresRegistryAcknowledgement(t *testing.T) {
+	for _, stage := range []string{"head", "size", "digest", "start", "commit", "commit digest"} {
+		t.Run(stage, func(t *testing.T) {
+			var commits atomic.Int32
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodHead:
+					switch stage {
+					case "head":
+						w.WriteHeader(http.StatusAccepted)
+					case "size":
+						w.Header().Set("Content-Length", "900")
+					case "digest":
+						w.Header().Set("Docker-Content-Digest", "sha256:"+strings.Repeat("c", 64))
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				case http.MethodPost:
+					if stage != "start" {
+						w.Header().Set("Location", "/session")
+					}
+					w.WriteHeader(http.StatusAccepted)
+				case http.MethodPatch:
+					io.Copy(io.Discard, r.Body)
+					w.WriteHeader(http.StatusAccepted)
+				case http.MethodPut:
+					commits.Add(1)
+					if stage == "commit" {
+						w.WriteHeader(http.StatusAccepted)
+					} else {
+						w.Header().Set("Docker-Content-Digest", "sha256:"+strings.Repeat("c", 64))
+						w.WriteHeader(http.StatusCreated)
+					}
+				}
+			}))
+			defer registry.Close()
+			n, layer, _ := uploadFixture(t, registry.URL)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := uploadBlob(ctx, n, layer, &registryOptions{Insecure: true}, nil)
+			if err == nil || ctx.Err() != nil || commits.Load() > 1 || stage == "start" && commits.Load() > 0 {
+				t.Fatalf("unexpected acknowledgement or retry: commits=%d err=%v", commits.Load(), err)
+			}
+		})
+	}
+}
+
+func TestUploadRedirectWithoutNextSessionKeepsOriginalCommit(t *testing.T) {
+	var committed, misplaced atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPost:
+			w.Header().Set("Location", "/session?part=abc")
+			w.WriteHeader(http.StatusAccepted)
+		case http.MethodPatch:
+			w.Header().Set("Location", "/storage")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		case http.MethodPut:
+			if r.URL.Query().Has("digest") {
+				if r.URL.Path == "/session" && r.URL.Query().Get("part") == "abc" {
+					committed.Store(true)
+				} else {
+					misplaced.Store(true)
+				}
+			}
+			w.WriteHeader(http.StatusCreated)
+		}
+	}))
+	defer server.Close()
+	n, layer, _ := uploadFixture(t, server.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := uploadBlob(ctx, n, layer, &registryOptions{Insecure: true}, nil); err != nil || !committed.Load() || misplaced.Load() {
+		t.Fatalf("commit=%v misplaced=%v err=%v", committed.Load(), misplaced.Load(), err)
+	}
+}
+
+func TestUploadTensorChecksPendingBlobBeforeNetwork(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	n, layer, _ := uploadFixture(t, server.URL)
+	n.Tag = "latest"
+	layer.MediaType = manifest.MediaTypeImageTensor
+	if err := markBlobVerificationPending(layer.Digest); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := manifest.BlobsPath(layer.Digest)
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", int(layer.Size))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := pushWithTransfer(t.Context(), n, []manifest.Layer{layer}, []byte("{}"), manifest.MediaTypeManifest, &registryOptions{Insecure: true}, func(api.ProgressResponse) {})
+	if err == nil || calls.Load() != 0 {
+		t.Fatalf("unverified upload: calls=%d err=%v", calls.Load(), err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("a push must not remove the local file", err)
+	}
+}
+
+func TestPushModelWaitsForManifestConfirmation(t *testing.T) {
+	for _, status := range []int{http.StatusCreated, http.StatusOK, http.StatusAccepted} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var writes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodHead:
+					w.WriteHeader(http.StatusOK)
+				case http.MethodPut:
+					data, err := io.ReadAll(r.Body)
+					if err != nil || !strings.Contains(string(data), "application/vnd.ollama.image.model") {
+						t.Error("missing manifest", err)
+					}
+					writes.Add(1)
+					w.WriteHeader(status)
+				default:
+					t.Errorf("unexpected method %s", r.Method)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			n, layer, _ := uploadFixture(t, server.URL)
+			n.Tag = "latest"
+			layer.MediaType = "application/vnd.ollama.image.model"
+			if err := manifest.WriteManifest(n, manifest.Layer{}, []manifest.Layer{layer}); err != nil {
+				t.Fatal(err)
+			}
+			var success bool
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := PushModel(ctx, n.String(), &registryOptions{Insecure: true}, func(p api.ProgressResponse) {
+				success = success || p.Status == "success"
+			})
+			if want := status != http.StatusAccepted; writes.Load() != 1 || success != want || (err == nil) != want {
+				t.Fatalf("manifest writes=%d success=%v err=%v", writes.Load(), success, err)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := PushModel(ctx, "cancelled", nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled push: %v", err)
+	}
+}
+
 func TestUploadRejectsInvalidLayerBeforeNetwork(t *testing.T) {
 	var calls atomic.Int32
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

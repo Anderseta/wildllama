@@ -573,12 +573,18 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				slog.Debug("runner to expire was nil, retrying")
 				continue
 			}
-			enqueued, ok := s.expireIdleRunner(ctx, pending.ctx, runnerToExpire)
+			// A reload needs this exact runner. Placement can reconsider any
+			// available slot if the selection goes stale before queue handoff.
+			placementCount := 0
+			if runner == nil {
+				placementCount = loadedCount
+			}
+			expiration, ok := s.claimExpiration(ctx, pending.ctx, runnerToExpire, placementCount)
 			if !ok {
 				abandon(pending)
 				break
 			}
-			if !enqueued {
+			if expiration == noExpiration {
 				continue
 			}
 			// Wait for the unload to happen
@@ -879,7 +885,13 @@ const (
 // An existing expiration must be awaited, but only the caller that actually
 // scheduled the eviction can claim ownership of a subsequent restoration.
 func (s *Scheduler) claimIdleExpiration(ctx, requestCtx context.Context, runner *runnerRef) (idleExpiration, bool) {
-	for runner.waitForIdle(ctx, requestCtx) {
+	return s.claimExpiration(ctx, requestCtx, runner, 0)
+}
+
+// An exact eviction waits for its runner. For placement the caller already
+// chose an idle runner and supplies the resident count used for that decision.
+func (s *Scheduler) claimExpiration(ctx, requestCtx context.Context, runner *runnerRef, placementCount int) (idleExpiration, bool) {
+	for placementCount > 0 || runner.waitForIdle(ctx, requestCtx) {
 		if !runner.refMu.lockContext(ctx, requestCtx) {
 			return noExpiration, false
 		}
@@ -893,14 +905,37 @@ func (s *Scheduler) claimIdleExpiration(ctx, requestCtx context.Context, runner 
 		}
 		if runner.refCount > 0 {
 			runner.refMu.Unlock()
+			if placementCount > 0 {
+				// Reacquired while the expiration queue was full. Another
+				// runner may now be idle, so select again instead of waiting.
+				return noExpiration, true
+			}
 			continue
 		}
 		if runner.evicting {
 			runner.refMu.Unlock()
 			return existingExpiration, true
 		}
-		select {
-		case s.expiredCh <- runner:
+		// Don't evict a second model if a different expiration has already
+		// freed a slot. Hold the registry only across the nonblocking send,
+		// in the same lock order as unloadExpiredRunner.
+		queued := false
+		if placementCount == 0 || s.loadedMu.TryLock() {
+			if placementCount > 0 && (len(s.loaded) != placementCount || s.loaded[runner.modelKey] != runner) {
+				s.loadedMu.Unlock()
+				runner.refMu.Unlock()
+				return noExpiration, true
+			}
+			select {
+			case s.expiredCh <- runner:
+				queued = true
+			default:
+			}
+			if placementCount > 0 {
+				s.loadedMu.Unlock()
+			}
+		}
+		if queued {
 			runner.evicting = true
 			if runner.expireTimer != nil {
 				runner.expireTimer.Stop()
@@ -910,9 +945,8 @@ func (s *Scheduler) claimIdleExpiration(ctx, requestCtx context.Context, runner 
 			runner.publishStatusLocked()
 			runner.refMu.Unlock()
 			return claimedExpiration, true
-		default:
-			runner.refMu.Unlock()
 		}
+		runner.refMu.Unlock()
 		select {
 		case <-ctx.Done():
 			return noExpiration, false
@@ -2412,21 +2446,27 @@ func (s *Scheduler) availableRunnerToUnload(ctx, requestCtx context.Context, loa
 		if changed {
 			return nil
 		}
-		if candidate == nil || loadedCount < 2 || s.idleChanged == nil {
-			return candidate
-		}
-		if !candidate.refMu.lockContext(ctx, requestCtx) {
+		if candidate == nil {
 			return nil
 		}
-		if candidate.refCount == 0 || candidate.unloaded {
+		var idle <-chan struct{}
+		// If every runner is starting, wait for the first completion or
+		// failed load instead of blocking on one arbitrary startup mutex.
+		status := candidate.status.Load()
+		if status == nil || !status.loading || loadedCount == 1 || s.idleChanged == nil {
+			if !candidate.refMu.lockContext(ctx, requestCtx) {
+				return nil
+			}
+			if candidate.refCount == 0 || candidate.unloaded {
+				candidate.refMu.Unlock()
+				return candidate
+			}
+			if candidate.idleCh == nil {
+				candidate.idleCh = make(chan struct{})
+			}
+			idle = candidate.idleCh
 			candidate.refMu.Unlock()
-			return candidate
 		}
-		if candidate.idleCh == nil {
-			candidate.idleCh = make(chan struct{})
-		}
-		idle := candidate.idleCh
-		candidate.refMu.Unlock()
 		select {
 		case <-ctx.Done():
 			return nil
@@ -2443,13 +2483,19 @@ func (s *Scheduler) availableRunnerToUnload(ctx, requestCtx context.Context, loa
 func (s *Scheduler) findRunnerToUnload(ctx, requestCtx context.Context) *runnerRef {
 	s.loadedMu.Lock()
 	runnerList := make([]*runnerRef, 0, len(s.loaded))
+	var starting *runnerRef
 	for _, r := range s.loaded {
+		// Startup holds refMu until WaitUntilRunning returns. It cannot
+		// provide an idle slot while another runner is already available.
+		if status := r.status.Load(); status != nil && status.loading {
+			starting = r
+			continue
+		}
 		runnerList = append(runnerList, r)
 	}
 	s.loadedMu.Unlock()
 	if len(runnerList) == 0 {
-		slog.Debug("no loaded runner to unload")
-		return nil
+		return starting
 	}
 
 	// In the future we can enhance the algorithm to be smarter about picking the optimal runner to unload

@@ -697,6 +697,22 @@ func ReadManifestData(n model.Name) ([]byte, error) {
 	return data, err
 }
 
+// ReadManifestSnapshot returns a verified manifest and its original bytes from
+// one read. A concurrent tag update cannot change the layers under a push.
+// For a list this returns the parent, without selecting a local runner.
+func ReadManifestSnapshot(n model.Name) (*Manifest, []byte, error) {
+	data, err := ReadManifestData(n)
+	if err != nil {
+		return nil, nil, err
+	}
+	m, err := parseManifest(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	m.Runner = canonicalRunner(m.Runner)
+	return m, data, nil
+}
+
 // ReadSelectedManifestData returns the runnable manifest bytes for a named
 // model. If the named object is a manifest list, it returns the selected child
 // manifest according to local runner preferences.

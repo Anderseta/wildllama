@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -258,7 +259,7 @@ func TestSplitModelExpertRouting(t *testing.T) {
 func TestSplitModelAttentionLayout(t *testing.T) {
 	for _, name := range []string{
 		"attention.head_count", "attention.head_count_kv", "attention.key_length", "attention.value_length",
-		"attention.compress_ratios", "attention.recurrent_layers",
+		"attention.compress_ratios", "attention.recurrent_layers", "attention.sliding_window_pattern",
 	} {
 		t.Run(name, func(t *testing.T) {
 			key := "qwen4exp." + name
@@ -272,7 +273,7 @@ func TestSplitModelAttentionLayout(t *testing.T) {
 			a := part(0, []uint32{1, 0, 1, 0})
 			b := part(1, []int32{1, 0, 1, 0})
 			c := part(1, []int32{1, 1, 0, 0})
-			if name == "attention.recurrent_layers" {
+			if name == "attention.recurrent_layers" || name == "attention.sliding_window_pattern" {
 				a = part(0, []bool{true, false, true, false})
 				c = part(1, []bool{true, true, false, false})
 			}
@@ -291,7 +292,53 @@ func TestSplitModelAttentionLayout(t *testing.T) {
 			if _, err := gguf.ReadModel(part(0, uint32(1)), 1, part(1, []uint32{1, 1, 1, 1})); err != nil {
 				t.Fatalf("equivalent scalar and constant table: %v", err)
 			}
+			// Equal tables can still have the wrong number of entries.
+			short := []uint32{1, 0}
+			if _, err := gguf.ReadModel(part(0, short), 1, part(1, short)); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), name) {
+				t.Fatalf("accepted two entries for four layers: %v", err)
+			}
 		})
+	}
+}
+
+func TestSplitLayerCountDeclaredAfterTable(t *testing.T) {
+	first := writeMetadataFixture(t, gguftest.KV{
+		"general.architecture": "llama", "split.count": uint16(2), "split.no": uint16(0),
+		"llama.attention.head_count": []uint32{2, 4},
+	}, nil)
+	second := writeMetadataFixture(t, gguftest.KV{
+		"general.architecture": "llama", "split.count": uint16(2), "split.no": uint16(1), "llama.block_count": uint32(3),
+	}, nil)
+	for _, limit := range []int{1, 0, -1} {
+		if _, err := gguf.ReadModel(first, limit, second); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "attention.head_count") {
+			t.Fatalf("accepted mismatched late block count, limit=%d: %v", limit, err)
+		}
+	}
+}
+
+func TestTensorReaderDetectsTruncationDuringRead(t *testing.T) {
+	path := writeMetadataFixture(t, gguftest.KV{"general.architecture": "llama"}, []*gguftest.Tensor{
+		{Name: "a", Type: gguf.TensorTypeF32, Shape: []uint64{8}, WriterTo: bytes.NewReader(make([]byte, 32))},
+	})
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	_, reader, err := f.TensorReader("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(io.Discard, reader, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, f.TensorDataOffset()+12); err != nil {
+		t.Fatal(err)
+	}
+	// A clean EOF here would let a streaming importer splice in the next tensor.
+	got, err := io.ReadAll(io.MultiReader(reader, strings.NewReader("next")))
+	if !errors.Is(err, io.ErrUnexpectedEOF) || len(got) != 4 {
+		t.Fatalf("read %q, error %v, expected four remaining bytes and unexpected EOF", got, err)
 	}
 }
 
@@ -323,7 +370,7 @@ func TestTensorTableRecheckedAfterTruncation(t *testing.T) {
 func TestSplitModelRejectsConflictingLayout(t *testing.T) {
 	for _, key := range []string{
 		"expert_count", "expert_used_count", "block_count", "embedding_length",
-		"context_length", "full_attention_interval", "nextn_predict_layers",
+		"context_length", "full_attention_interval", "nextn_predict_layers", "attention.sliding_window",
 		"attention.indexer.key_length", "attention.indexer.top_k", "hyper_connection.count",
 		"ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count",
 		"ple.conv_kernel", "ple.ngram_size",

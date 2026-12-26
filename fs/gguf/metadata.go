@@ -90,6 +90,13 @@ func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]stru
 			m.omitted = append(m.omitted, kv.Key)
 		}
 	}
+	// Both the scheduler and the runner convert the training context to int.
+	// Keep a malformed or overflowing value from becoming a negative limit.
+	if declared := m.KeyValue("context_length"); declared.Valid() {
+		if n, ok := declared.nonnegativeUint(); !ok || n > uint64(maxInt()) {
+			return nil, fmt.Errorf("%w invalid GGUF context_length, expected an integer from 0 through %d", ErrUnsupported, maxInt())
+		}
+	}
 	// A single GGUF never passes through shard grouping. Apply the same
 	// routing checks before its expert counts can drive memory planning.
 	// Split files need the primary's architecture and are checked together.
@@ -186,7 +193,7 @@ func (m *Metadata) KeyValue(key string) KeyValue {
 	if m == nil {
 		return KeyValue{}
 	}
-	if strings.HasPrefix(key, "split.") {
+	if strings.HasPrefix(key, "split.") || strings.HasPrefix(key, "adapter.") {
 		if value := m.ExactKeyValue(key); value.Valid() {
 			return value
 		}

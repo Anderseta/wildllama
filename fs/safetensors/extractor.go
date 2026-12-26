@@ -420,7 +420,7 @@ func (te *TensorExtractor) GetTensor(name string) (*TensorData, error) {
 	return &TensorData{
 		Name:  name,
 		Dtype: info.Dtype,
-		Shape: info.Shape,
+		Shape: slices.Clone(info.Shape),
 		Size:  size,
 		open:  func() io.Reader { return io.NewSectionReader(file, start, size) },
 	}, nil

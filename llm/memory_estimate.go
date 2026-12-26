@@ -195,7 +195,10 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 		}
 	}
 	recurrence := kv.KeyValue("attention.recurrent_layers")
-	interval := kv.Uint("full_attention_interval", 4)
+	interval, ok := optionalMemoryDimension(kv, "full_attention_interval", 4)
+	if !ok && !recurrence.Valid() && qwenMTPLayout(arch) {
+		return false
+	}
 	dims := attentionDimensions{
 		heads: kv.KeyValue("attention.head_count").Value, kvHeads: kv.KeyValue("attention.head_count_kv").Value,
 		key: kv.KeyValue("attention.key_length").Value, value: kv.KeyValue("attention.value_length").Value,
@@ -360,12 +363,21 @@ func qwenMTPLayout(arch string) bool {
 	return false
 }
 
+// Defaults are only for absent fields. Treating malformed GGUF dimensions
+// as zero can make a partial cache allocation look like a valid fit.
+func optionalMemoryDimension(kv *gguf.Metadata, key string, fallback uint64) (uint64, bool) {
+	if n, ok := kv.UintOK(key); ok {
+		return n, true
+	}
+	return fallback, !kv.Has(key)
+}
+
 func estimateMemoryLayers(kv *gguf.Metadata, layers uint64, opts api.Options) (uint64, uint64, bool) {
 	if !qwenMTPLayout(kv.Architecture()) {
 		return layers, 0, true
 	}
-	mtp := kv.Uint("nextn_predict_layers")
-	if mtp >= layers {
+	mtp, ok := optionalMemoryDimension(kv, "nextn_predict_layers", 0)
+	if !ok || mtp >= layers {
 		return 0, 0, false
 	}
 	trunk := layers - mtp
@@ -598,15 +610,19 @@ func estimateRecurrentBytes(kv *gguf.Metadata, layers, parallel uint64, opts api
 	if inner == 0 || state == 0 {
 		return 0, false
 	}
-	conv := kv.Uint("ssm.conv_kernel")
+	conv, convOK := optionalMemoryDimension(kv, "ssm.conv_kernel", 0)
+	groups, groupsOK := optionalMemoryDimension(kv, "ssm.group_count", 0)
+	if !convOK || !groupsOK {
+		return 0, false
+	}
 	if conv > 0 {
 		conv--
 	}
-	r := vramMul(conv, vramAdd(inner, vramMul(2, kv.Uint("ssm.group_count"), state)))
+	r := vramMul(conv, vramAdd(inner, vramMul(2, groups, state)))
 	s := vramMul(state, inner)
 	if kv.Architecture() == NemoChonkArchitecture {
 		// llama_hparams::n_embd_r/s with three Householder updates.
-		q := vramMul(kv.Uint("ssm.group_count"), state)
+		q := vramMul(groups, state)
 		if q == 0 || conv == 0 {
 			return 0, false
 		}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/manifest"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -46,6 +47,7 @@ type uploader struct {
 }
 
 var (
+	errUploadReceipt        = errors.New("registry confirmed a different blob")
 	errUploadUnauthorized   = errors.New("upload returned status 401 (unauthorized)")
 	errUploadTokenRefreshed = errors.New("retry part with renewed registry token")
 )
@@ -277,7 +279,7 @@ func (u *uploader) upload(ctx context.Context, blob Blob) error {
 		if n != 0 {
 			u.progress.add(-n)
 		}
-		if errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, errUploadReceipt) || errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			logutil.Trace("blob upload stopped", "digest", blob.Digest, "error", err)
 			return err
 		}
@@ -322,6 +324,18 @@ func (u *uploader) uploadOnce(ctx context.Context, blob Blob) (int64, error) {
 	return u.putChunked(ctx, ep.sessionURL, f, blob)
 }
 
+// ValidateBlobReceipt checks optional registry metadata for both upload paths.
+// Only a HEAD response describes the size of the blob in Content-Length.
+func ValidateBlobReceipt(resp *http.Response, digest string, lookupSize int64) error {
+	if got := resp.Header.Get("Docker-Content-Digest"); got != "" && !manifest.SameDigest(got, digest) {
+		return fmt.Errorf("%w: got %q, expected %q", errUploadReceipt, got, digest)
+	}
+	if lookupSize > 0 && resp.ContentLength >= 0 && resp.ContentLength != lookupSize {
+		return fmt.Errorf("%w: got %d bytes, expected %d", errUploadReceipt, resp.ContentLength, lookupSize)
+	}
+	return nil
+}
+
 func (u *uploader) exists(ctx context.Context, blob Blob) (bool, error) {
 	address := fmt.Sprintf("%s/v2/%s/blobs/%s", u.baseURL, u.repository, blob.Digest)
 	resp, err := u.metadataRequest(ctx, http.MethodHead, address, nil, nil)
@@ -333,6 +347,9 @@ func (u *uploader) exists(ctx context.Context, blob Blob) (bool, error) {
 
 	switch resp.StatusCode {
 	case http.StatusOK:
+		if err := ValidateBlobReceipt(resp, blob.Digest, blob.Size); err != nil {
+			return false, err
+		}
 		return true, nil
 	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
 		return false, nil // Some registries support uploads but not HEAD.
@@ -396,6 +413,9 @@ func (u *uploader) initUpload(ctx context.Context, blob Blob) (uploadEndpoint, e
 		resp.Body.Close()
 
 		if resp.StatusCode == http.StatusCreated {
+			if err := ValidateBlobReceipt(resp, blob.Digest, 0); err != nil {
+				return uploadEndpoint{}, err
+			}
 			// Server matched our ?digest= against existing storage —
 			// nothing to upload.
 			return uploadEndpoint{}, nil
@@ -534,13 +554,13 @@ func (u *uploader) commit(ctx context.Context, sessionURL, digest string) error 
 	q.Set("digest", digest)
 	finalURL.RawQuery = q.Encode()
 
-	return u.bodylessRegistryPUT(ctx, finalURL.String(), "commit")
+	return u.bodylessRegistryPUT(ctx, finalURL.String(), "commit", digest)
 }
 
 // bodylessRegistryPUT sends a zero-body PUT to a registry URL, retrying with
 // backoff on transport/server errors and once on auth challenge. op is used
 // as the error prefix.
-func (u *uploader) bodylessRegistryPUT(ctx context.Context, url string, op string) error {
+func (u *uploader) bodylessRegistryPUT(ctx context.Context, url, op, digest string) error {
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/octet-stream")
 	var lastErr error
@@ -564,7 +584,7 @@ func (u *uploader) bodylessRegistryPUT(ctx context.Context, url string, op strin
 		case resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK:
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			return nil
+			return ValidateBlobReceipt(resp, digest, 0)
 		default:
 			// Capture body for the error message before closing.
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -620,7 +640,7 @@ func (u *uploader) putChunked(ctx context.Context, uploadURL string, f *os.File,
 	q.Set("digest", blob.Digest)
 	q.Set("etag", fmt.Sprintf("%x-%d", composite.Sum(nil), len(parts)))
 	current.RawQuery = q.Encode()
-	if err := u.bodylessRegistryPUT(ctx, current.String(), "finalize"); err != nil {
+	if err := u.bodylessRegistryPUT(ctx, current.String(), "finalize", blob.Digest); err != nil {
 		u.progress.add(-written)
 		return 0, err
 	}
@@ -704,8 +724,11 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	// The server may return either an absolute or a relative URL in
 	// Location / Docker-Upload-Location; resolve relative ones against the
 	// request URL.
+	// A plain redirect specifies a storage URL only. Keep the current
+	// registry session for the next part and final commit.
+	redirect := resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect
 	loc := resp.Header.Get("Docker-Upload-Location")
-	if loc == "" {
+	if loc == "" && !redirect {
 		loc = resp.Header.Get("Location")
 	}
 	var next *url.URL
@@ -729,7 +752,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	}
 
 	switch {
-	case resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect:
+	case redirect:
 		resp.Body.Close() // release the connection before issuing a nested PUT
 		redirectURL, _ := resp.Location()
 		if redirectURL == nil {

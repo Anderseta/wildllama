@@ -1056,6 +1056,15 @@ func PruneLayers() error {
 }
 
 func PushModel(ctx context.Context, name string, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
+		fn = func(api.ProgressResponse) {}
+	}
+	if regOpts == nil {
+		regOpts = &registryOptions{}
+	}
 	n := model.ParseName(name)
 	fn(api.ProgressResponse{Status: "retrieving manifest"})
 
@@ -1067,14 +1076,8 @@ func PushModel(ctx context.Context, name string, regOpts *registryOptions, fn fu
 	if err != nil {
 		return err
 	}
-	manifestJSON, err := manifest.ReadManifestData(local)
+	stored, manifestJSON, err := manifest.ReadManifestSnapshot(local)
 	if err != nil {
-		fn(api.ProgressResponse{Status: "couldn't retrieve manifest"})
-		return err
-	}
-
-	var stored manifest.Manifest
-	if err := json.Unmarshal(manifestJSON, &stored); err != nil {
 		fn(api.ProgressResponse{Status: "couldn't retrieve manifest"})
 		return err
 	}
@@ -1083,25 +1086,19 @@ func PushModel(ctx context.Context, name string, regOpts *registryOptions, fn fu
 	manifestMediaType := manifest.MediaTypeManifest
 
 	if stored.MediaType == manifest.MediaTypeManifestList {
-		layers, err = pushLayersForManifestList(stored)
+		layers, err = pushLayersForManifestList(*stored)
 		if err != nil {
 			return err
 		}
 		manifestMediaType = manifest.MediaTypeManifestList
 	} else {
-		mf, err := manifest.ParseNamedManifest(local)
-		if err != nil {
-			fn(api.ProgressResponse{Status: "couldn't retrieve manifest"})
-			return err
-		}
-
-		layers = append(layers, mf.Layers...)
-		if mf.Config.Digest != "" {
-			layers = append(layers, mf.Config)
+		layers = append(layers, stored.Layers...)
+		if stored.Config.Digest != "" {
+			layers = append(layers, stored.Config)
 		}
 
 		if !hasTensorLayers(layers) {
-			manifestJSON, err = json.Marshal(mf)
+			manifestJSON, err = json.Marshal(stored)
 			if err != nil {
 				return err
 			}
@@ -1134,6 +1131,9 @@ func PushModel(ctx context.Context, name string, regOpts *registryOptions, fn fu
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("manifest publication not confirmed: %s", resp.Status)
+	}
 
 	fn(api.ProgressResponse{Status: "success"})
 
@@ -1705,6 +1705,11 @@ func pullWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer
 
 // pushWithTransfer uses the simplified x/transfer package for uploading blobs and manifest.
 func pushWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer, manifestJSON []byte, manifestMediaType string, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
+	// The parallel uploader can skip local files on a registry hit. Verify
+	// interrupted pulls up front and preserve any damaged local file for repair.
+	if err := verifyMarkedLayers(ctx, layers, verifyBlobContext); err != nil {
+		return err
+	}
 	blobs := make([]transfer.Blob, len(layers))
 	for i, layer := range layers {
 		blobs[i] = transfer.Blob{

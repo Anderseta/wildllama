@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -68,6 +69,124 @@ func TestSchedulerEvictsFirstAvailableRunner(t *testing.T) {
 	}
 	require.False(t, busy.llama.(*mockLlm).closeCalled.Load())
 	require.True(t, other.llama.(*mockLlm).closeCalled.Load())
+}
+
+func TestSchedulerRechecksEvictionAtQueueHandoff(t *testing.T) {
+	for _, change := range []string{"reacquired", "slot freed", "still idle"} {
+		t.Run(change, func(t *testing.T) {
+			t.Setenv("OLLAMA_MAX_LOADED_MODELS", "2")
+			synctest.Test(t, func(t *testing.T) {
+				s, preferred := idleFixture(t, 0)
+				other := &runnerRef{modelKey: "other-B", llama: &mockLlm{}, sessionDuration: 2 * time.Hour}
+				s.loaded[other.modelKey] = other
+				s.expiredCh = make(chan *runnerRef, 1)
+				s.expiredCh <- &runnerRef{} // The consumer is busy with an earlier expiration.
+				s.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{} }
+				loaded := make(chan struct{}, 1)
+				s.loadFn = func(*LlmRequest, ml.SystemInfo, []ml.DeviceInfo, bool) bool {
+					loaded <- struct{}{}
+					return false
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				s.pendingReqCh <- priorityFixture(ctx, "next-C", false, time.Now())
+				go s.processPending(ctx)
+				synctest.Wait()
+				require.Empty(t, s.pendingReqCh)
+				require.False(t, preferred.evicting)
+				switch change {
+				case "reacquired":
+					preferred.refMu.Lock()
+					preferred.refCount++
+					preferred.refMu.Unlock()
+				case "slot freed":
+					s.unloadExpiredRunner(other)
+				}
+				<-s.expiredCh
+				time.Sleep(20 * time.Millisecond) // advance the blocked enqueue retry
+				synctest.Wait()
+				switch change {
+				case "slot freed":
+					require.Empty(t, s.expiredCh, "a slot is already free")
+					require.Len(t, loaded, 1)
+				case "reacquired":
+					require.Len(t, s.expiredCh, 1, "the idle alternative must not wait for a new stream")
+					require.Same(t, other, <-s.expiredCh)
+				default:
+					require.Len(t, s.expiredCh, 1)
+					require.Same(t, preferred, <-s.expiredCh)
+					return
+				}
+				require.False(t, preferred.evicting)
+				require.Equal(t, time.Hour, preferred.sessionDuration)
+			})
+		})
+	}
+}
+
+func TestSchedulerSelectsIdleRunnerDuringStartup(t *testing.T) {
+	s, starting := idleFixture(t, 0)
+	starting.loading = true
+	starting.publishStatusLocked()
+	starting.refMu.Lock() // held by WaitUntilRunning
+	defer starting.refMu.Unlock()
+	idle := &runnerRef{modelKey: "idle", sessionDuration: 2 * time.Hour}
+	s.loaded[idle.modelKey] = idle
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	require.Same(t, idle, s.availableRunnerToUnload(ctx, ctx, 2))
+}
+
+func TestSchedulerFirstIdleAfterConcurrentStartups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, slow := idleFixture(t, 0)
+		fast := &runnerRef{modelKey: "fast", sessionDuration: 2 * time.Hour}
+		s.loaded[fast.modelKey] = fast
+		for _, r := range []*runnerRef{slow, fast} {
+			r.loading = true
+			r.publishStatusLocked()
+			r.refMu.Lock()
+		}
+		defer slow.refMu.Unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		selected := make(chan *runnerRef, 1)
+		go func() { selected <- s.availableRunnerToUnload(ctx, ctx, 2) }()
+		synctest.Wait()
+		require.Empty(t, selected)
+		fast.loading = false
+		fast.publishStatusLocked()
+		fast.refMu.Unlock()
+		s.idleChanged <- struct{}{}
+		synctest.Wait()
+		require.Len(t, selected, 1)
+		require.Same(t, fast, <-selected)
+	})
+}
+
+func TestSchedulerPlacementHandoffCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, runner := idleFixture(t, 0)
+		s.loadedMu.Lock() // a different runner is being removed
+		defer s.loadedMu.Unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan bool, 1)
+		go func() {
+			_, ok := s.claimExpiration(t.Context(), ctx, runner, 1)
+			done <- ok
+		}()
+		synctest.Wait()
+		require.True(t, runner.refMu.TryLock(), "blocked handoff must not block resident requests")
+		runner.refMu.Unlock()
+		cancel()
+		synctest.Wait()
+		require.Len(t, done, 1)
+		require.False(t, <-done)
+		require.Empty(t, s.expiredCh)
+		require.False(t, runner.evicting)
+		require.Equal(t, time.Hour, runner.sessionDuration)
+	})
 }
 
 func TestSchedulerReconsidersPlacementAfterConcurrentUnload(t *testing.T) {

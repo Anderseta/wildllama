@@ -115,6 +115,48 @@ func TestPartRejectsEarlySuccessAndStopsReading(t *testing.T) {
 	}
 }
 
+func TestUploadPartRedirectKeepsSessionUntilFinalReceipt(t *testing.T) {
+	for _, wrong := range []bool{false, true} {
+		dir := t.TempDir()
+		blob, _ := createTestBlob(t, dir, 32)
+		var stored, commits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			switch r.Method {
+			case http.MethodHead:
+				w.WriteHeader(http.StatusNotFound)
+			case http.MethodPost:
+				w.Header().Set("Location", "/session?part=1")
+				w.WriteHeader(http.StatusAccepted)
+			case http.MethodPatch:
+				w.Header().Set("Location", "/storage")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			case http.MethodPut:
+				if r.URL.Path == "/storage" && !r.URL.Query().Has("digest") {
+					stored.Add(1)
+				} else if r.URL.Path == "/session" && r.URL.Query().Get("part") == "1" && r.URL.Query().Get("digest") == blob.Digest {
+					commits.Add(1)
+					digest := blob.Digest
+					if wrong {
+						digest = "sha256:" + strings.Repeat("c", 64)
+					}
+					w.Header().Set("Docker-Content-Digest", digest)
+				} else {
+					t.Errorf("unexpected PUT %s", r.URL)
+				}
+				w.WriteHeader(http.StatusCreated)
+			}
+		}))
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		err := Upload(ctx, UploadOptions{BaseURL: srv.URL, SrcDir: dir, Blobs: []Blob{blob}, AllowPrivateHosts: true})
+		cancel()
+		srv.Close()
+		if stored.Load() != 1 || commits.Load() != 1 || wrong && !errors.Is(err, errUploadReceipt) || !wrong && err != nil {
+			t.Fatalf("wrong=%t stored=%d commits=%d err=%v", wrong, stored.Load(), commits.Load(), err)
+		}
+	}
+}
+
 func TestFailedBlobLookupDoesNotStartUpload(t *testing.T) {
 	for _, status := range []int{http.StatusForbidden, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

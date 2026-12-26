@@ -105,6 +105,10 @@ func verifyPendingBlob(ctx context.Context, digest string) error {
 // validates new data, but can reuse an interrupted GGUF download by size.
 // Scan the small marker directory once instead of statting every tensor.
 func verifyPendingTransfer(ctx context.Context, layers []manifest.Layer) error {
+	return verifyMarkedLayers(ctx, layers, verifyDownloadedBlob)
+}
+
+func verifyMarkedLayers(ctx context.Context, layers []manifest.Layer, verify func(context.Context, string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -127,7 +131,7 @@ func verifyPendingTransfer(ctx context.Context, layers []manifest.Layer) error {
 		}
 		key := manifest.NormalizeDigest(layer.Digest)
 		if pending[key] {
-			if err := verifyDownloadedBlob(ctx, layer.Digest); err != nil {
+			if err := verify(ctx, layer.Digest); err != nil {
 				return err
 			}
 			delete(pending, key)
