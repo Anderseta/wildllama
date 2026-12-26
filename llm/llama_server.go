@@ -647,7 +647,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		cmd.Stderr = out
 	}
 	cmd.SysProcAttr = LlamaServerSysProcAttr
-	projectorLifecycleSupported := len(launch.projectors) > 0 && (launch.modelArch == NemoChonkArchitecture || launch.modelArch == MuseGlimmerArchitecture || NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment))
+	projectorLifecycleSupported := len(launch.projectors) > 0 && (launch.usesNemoChonkRunner() || NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment))
 	childEnvs := cloneStringMap(launch.extraEnvsForStart(projectorLifecycleSupported))
 	setExpertReadEnvironment(childEnvs, expertReadMode)
 	if launch.modelArch == NemoChonkArchitecture {
@@ -675,16 +675,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		childEnvs["WILDLLAMA_IMAGE_HANDOFF_AUTH"] = launch.handoff.auth
 	}
 	setProjectorLifecycleEnvironment(childEnvs, launch.projectors, projectorLifecycleSupported)
-	adaptivePrefixRequested := adaptivePrefixCacheRequested(launch.opts, launch.decision)
-	adaptivePrefixSupported := adaptivePrefixRequested && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, adaptivePrefixCacheEnvironment)
-	setAdaptivePrefixCacheEnvironment(childEnvs, adaptivePrefixRequested, adaptivePrefixSupported)
-	// Live rewind states also exist with --cache-ram 0. Protect them without
-	// enabling the cross-request prefix cache or changing its configured size.
-	childEnvs["WILDLLAMA_SLOT_RAM_ADAPTIVE"] = ""
-	if !launch.decision {
-		childEnvs["WILDLLAMA_SLOT_RAM_ADAPTIVE"] = "1"
-	}
-	setCUDATuningEnvironment(childEnvs, exe, launch.gpus, launch.gpuLibs)
+	launch.setRuntimePolicies(childEnvs, exe)
 	// Older runners ignore this preference. The current runner checks K/V writes
 	// and attention kernels against the actual placement for target and draft.
 	if gpuNativeEnvironment(launch.opts, "WILDLLAMA_FP8_KV") == "" {
@@ -706,6 +697,26 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		return nil, 0, fmt.Errorf("assign llama-server to runner job: %w", err)
 	}
 	return cmd, port, nil
+}
+
+func (launch *llamaServerLaunchConfig) setRuntimePolicies(env map[string]string, exe string) {
+	env["WILDLLAMA_SLOT_RAM_ADAPTIVE"] = ""
+	if launch.usesNemoChonkRunner() {
+		// Avoid spawning an unsupported feature query and reading both
+		// native payloads to fingerprint a policy this runner cannot load.
+		setAdaptivePrefixCacheEnvironment(env, false, false)
+		clearCUDATuningEnvironment(env)
+		return
+	}
+	requested := adaptivePrefixCacheRequested(launch.opts, launch.decision)
+	supported := requested && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, adaptivePrefixCacheEnvironment)
+	setAdaptivePrefixCacheEnvironment(env, requested, supported)
+	// Live rewind states also exist with --cache-ram 0. Protect them without
+	// enabling the cross-request prefix cache or changing its configured size.
+	if !launch.decision {
+		env["WILDLLAMA_SLOT_RAM_ADAPTIVE"] = "1"
+	}
+	setCUDATuningEnvironment(env, exe, launch.gpus, launch.gpuLibs)
 }
 
 func (launch llamaServerLaunchConfig) cacheStorageTypes() (string, string) {
@@ -828,7 +839,8 @@ func SetupLlamaServerCommandEnv(cmd *exec.Cmd, exe string, gpuLibs []string, ext
 	clearRunnerOverride := func(key, value string) bool {
 		// A companion runner needs discovery next to its executable.
 		// An empty GGML_BACKEND_PATH asks ggml to open an empty filename.
-		return value == "" && (key == "GGML_BACKEND_PATH" || strings.HasPrefix(key, "LLAMA_ARG_") ||
+		return value == "" && (key == "GGML_BACKEND_PATH" || key == "GGML_CUDA_TUNING_CACHE" ||
+			key == "GGML_CUDA_TUNING_FINGERPRINT" || strings.HasPrefix(key, "LLAMA_ARG_") ||
 			strings.HasPrefix(key, "OLLAMA_") || strings.HasPrefix(key, "WILDLLAMA_"))
 	}
 	for _, entry := range inherited {

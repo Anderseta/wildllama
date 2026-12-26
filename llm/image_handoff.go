@@ -34,7 +34,7 @@ type imageHandoffConfig struct {
 }
 
 func newImageHandoff(launch llamaServerLaunchConfig, unstableSplit bool) *imageHandoffConfig {
-	if unstableSplit || launch.embedding || launch.decision || launch.numParallel != 1 || launch.config.ManifestDigest == "" ||
+	if launch.usesNemoChonkRunner() || unstableSplit || launch.embedding || launch.decision || launch.numParallel != 1 || launch.config.ManifestDigest == "" ||
 		gpuNativeEnvironment(launch.opts, "LLAMA_ARG_SLOT_SAVE_PATH") != "" || launch.extraEnvs["LLAMA_ARG_SLOT_SAVE_PATH"] != "" {
 		return nil
 	}

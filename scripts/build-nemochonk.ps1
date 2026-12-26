@@ -98,6 +98,16 @@ if ($LASTEXITCODE) { throw 'Cannot compile the Muse test.' }
 & $lookup
 if ($LASTEXITCODE) { throw "Muse lookup, DFlash-2 or IQ3_S sign test failed (case $LASTEXITCODE)." }
 
+$hostCheck = Join-Path $BuildDir 'bin/test-muse-host.exe'
+$source = Join-Path $repo 'llama/nemochonk/test-muse-host.cpp'
+& $env:WILDLLAMA_CL /nologo /O2 /EHsc /std:c++17 /MD /DNDEBUG `
+    "/I$SourceDir/include" "/I$SourceDir/common" "/I$SourceDir/src" "/I$SourceDir/ggml/include" `
+    "/I$SourceDir/ggml/src" $source "/Fo$BuildDir/test-muse-host.obj" "/Fe:$hostCheck" `
+    /link "/libpath:$ggml" ggml-base.lib
+if ($LASTEXITCODE) { throw 'Cannot compile the Muse host tests.' }
+& $hostCheck
+if ($LASTEXITCODE) { throw "Muse attention mask, logits or draft history failed (case $LASTEXITCODE)." }
+
 if ($TestCuda) {
     $test = Join-Path $BuildDir 'bin/test-muse-cuda.exe'
     $source = Join-Path $repo 'llama/nemochonk/test-muse-cuda.cpp'

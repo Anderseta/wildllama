@@ -22,11 +22,15 @@ type tuningPayloadDigest struct {
 	id    string
 }
 
+func clearCUDATuningEnvironment(env map[string]string) {
+	env["GGML_CUDA_TUNING_CACHE"] = ""
+	env["GGML_CUDA_TUNING_FINGERPRINT"] = ""
+}
+
 // A policy is local administrator state, never a path supplied by a model or
 // API request. Missing identity, cache, or native support preserves dispatch.
 func setCUDATuningEnvironment(env map[string]string, exe string, gpus []ml.DeviceInfo, gpuLibs []string) {
-	env["GGML_CUDA_TUNING_CACHE"] = ""
-	env["GGML_CUDA_TUNING_FINGERPRINT"] = ""
+	clearCUDATuningEnvironment(env)
 	directory := os.Getenv("WILDLLAMA_CUDA_TUNING_DIR")
 	if directory == "" || !filepath.IsAbs(directory) || len(gpus) != 1 || !strings.EqualFold(gpus[0].Library, "cuda") {
 		return

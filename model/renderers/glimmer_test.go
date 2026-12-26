@@ -1,6 +1,7 @@
 package renderers
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -139,5 +140,107 @@ func TestGlimmerRendererRegistered(t *testing.T) {
 	}
 	if got := LeadingBOSForRenderer("glimmer"); got != glimmerBOS {
 		t.Fatalf("LeadingBOSForRenderer(glimmer) = %q, want %q", got, glimmerBOS)
+	}
+}
+
+func TestGlimmerToolResultPrecedence(t *testing.T) {
+	// The template searches all calls in order, even when the result precedes
+	// a call. The last matching ID wins unless the result has an explicit name.
+	messages := []api.Message{
+		{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "repeat", Function: api.ToolCallFunction{Name: "first"}}}},
+		{Role: "tool", ToolCallID: "repeat", Content: "inferred"},
+		{Role: "tool", ToolCallID: "repeat", ToolName: "given", Content: "explicit"},
+		{Role: "tool", ToolCallID: "empty", Content: "empty name"},
+		{Role: "tool", Content: "no ID"},
+		{Role: "assistant", ToolCalls: []api.ToolCall{
+			{ID: "repeat", Function: api.ToolCallFunction{Name: "last"}},
+			{ID: "empty"},
+			{Function: api.ToolCallFunction{Name: "no_id"}},
+		}},
+	}
+	got, err := (&GlimmerRenderer{}).Render(messages, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []struct{ name, content string }{
+		{"last", "inferred"}, {"given", "explicit"}, {"", "empty name"}, {"", "no ID"},
+	} {
+		want := glimmerRefMsg("tool "+result.name, `<tool_output name="`+result.name+"\">\n"+result.content+"\n</tool_output>", glimmerRefEOT)
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+}
+
+func TestGlimmerLongToolHistory(t *testing.T) {
+	body := strings.Repeat("with spaces, ç: \"<&>\n", 128)
+	tool := glimmerReferenceWeatherTool()
+	tool.Function.Description = ""
+	tool.Function.Name = "tools.weather"
+	args := api.NewToolCallFunctionArguments()
+	args.Set("city", body)
+	messages := []api.Message{
+		{Role: "system", Content: body},
+		{Role: "user", Content: body},
+		{Role: "assistant", Thinking: body, ToolCalls: []api.ToolCall{{
+			ID: "weather", Function: api.ToolCallFunction{Name: "tools.weather", Arguments: args},
+		}}},
+		{Role: "tool", ToolCallID: "weather", Content: body},
+	}
+	got, err := (&GlimmerRenderer{}).Render(messages, []api.Tool{tool}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := strings.NewReplacer(
+		`"get_weather", "description": ""`, `"tools", "description": ""`,
+		`"get_weather", "description": "Get the weather"`, `"tools.weather", "description": ""`,
+	).Replace(glimmerRefWeatherToolDefinitions)
+	want := glimmerRefPrompt(
+		glimmerRefMsg("system", body+"\n\nReasoning strength: high.\n\n"+tools+"\n\n"+`# Valid recipients: "self", "tools.*", "user".`, glimmerRefEOT),
+		glimmerRefMsg("user", body, glimmerRefEOT),
+		glimmerRefMsg("assistant to=self", body, glimmerRefEOM),
+		glimmerRefMsg("assistant to=tools.weather", "<atem:function_calls>\n<atem:invoke name=\"tools.weather\">\n<atem:parameter name=\"city\">"+body+"</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", glimmerRefEOT),
+		glimmerRefMsg("tool tools.weather", "<tool_output name=\"tools.weather\">\n"+body+"\n</tool_output>", glimmerRefEOT),
+	)
+	if got != want {
+		t.Fatalf("long history differed from reference (got %d bytes, want %d)", len(got), len(want))
+	}
+}
+
+func BenchmarkGlimmerRender(b *testing.B) {
+	r := GlimmerRenderer{useImgTags: true, currentDate: glimmerRefCurrentDate}
+	tools := make([]api.Tool, 32)
+	for i := range tools {
+		tools[i] = glimmerReferenceWeatherTool()
+		tools[i].Function.Name = "tools.run" + strconv.Itoa(i)
+	}
+	history := []api.Message{{Role: "user", Content: "Review code"}}
+	for i := range 256 {
+		id := "call_" + strconv.Itoa(i)
+		args := api.NewToolCallFunctionArguments()
+		args.Set("path", "src/file.go")
+		fn := api.ToolCallFunction{Name: tools[i%len(tools)].Function.Name, Arguments: args}
+		history = append(history,
+			api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{ID: id, Function: fn}}},
+			api.Message{Role: "tool", ToolCallID: id, Content: strings.Repeat("test\n", 256)},
+		)
+	}
+	for _, tc := range []struct {
+		name     string
+		messages []api.Message
+		tools    []api.Tool
+	}{
+		{"single", history[:1], nil},
+		{"definitions", history[:1], tools},
+		{"history", history, tools},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := r.Render(tc.messages, tc.tools, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

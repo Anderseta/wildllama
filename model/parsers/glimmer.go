@@ -36,6 +36,7 @@ const (
 type GlimmerParser struct {
 	state        glimmerParserState
 	buffer       strings.Builder
+	waitTag      string
 	recipient    string
 	tools        map[string]api.Tool
 	callIndex    int
@@ -71,6 +72,7 @@ func (p *GlimmerParser) PreservedTokens() []string {
 func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.state = glimmerParserHeader
 	p.buffer.Reset()
+	p.waitTag = ""
 	p.recipient = ""
 	p.tools = glimmerToolsByName(tools)
 	p.callIndex = 0
@@ -80,7 +82,30 @@ func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVa
 }
 
 func (p *GlimmerParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer.WriteString(s)
+	// All control tokens start with '<'. When there is no pending fragment
+	// we can emit ordinary text directly, preserving leading whitespace for
+	// the possible content-position ATEM fallback.
+	if !done && p.buffer.Len() == 0 && s != "" && !strings.Contains(s, "<") {
+		switch p.state {
+		case glimmerParserContent:
+			if !p.holdContent(s) {
+				p.contentStreamed = true
+				return s, "", nil, nil
+			}
+		case glimmerParserThinking:
+			if p.emitThinking {
+				return "", s, nil, nil
+			}
+			return "", "", nil, nil
+		}
+	}
+
+	// A held tool call can span thousands of deltas. Search just the new
+	// bytes plus the split-tag overlap until the wrapper closes.
+	if appendToolDelta(&p.buffer, s, !done && p.waitTag != "", p.waitTag) {
+		return "", "", nil, nil
+	}
+	p.waitTag = ""
 	var contentSB, thinkingSB strings.Builder
 
 	for {
@@ -141,6 +166,7 @@ func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string
 	idx := strings.Index(acc, glimmerMessageTag)
 	if idx < 0 {
 		if !done {
+			p.waitTag = glimmerMessageTag
 			return false, ""
 		}
 		p.buffer.Reset()
@@ -175,6 +201,14 @@ func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, comp
 		if close := strings.Index(acc, glimmerATEMCallsClose); close >= 0 {
 			controlStart = close + len(glimmerATEMCallsClose)
 		} else {
+			if !done {
+				// A partial opening tag in ordinary content may still turn
+				// into plain text. Wait for a close only after a full open.
+				if p.state == glimmerParserTool || strings.HasPrefix(strings.TrimLeft(acc, " \t\r\n"), glimmerATEMCallsOpen) {
+					p.waitTag = glimmerATEMCallsClose
+				}
+				return false, "", false
+			}
 			controlStart = len(acc)
 		}
 	}
@@ -321,7 +355,8 @@ func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeader
 }
 
 func (p *GlimmerParser) validAssistantRecipient(recipient string) bool {
-	return recipient == "self" || recipient == "user" || p.tools[recipient].Function.Name != ""
+	_, tool := glimmerResolveToolName(p.tools, recipient)
+	return recipient == "self" || recipient == "user" || tool
 }
 
 func glimmerBodyTerminator(s string) (int, int) {

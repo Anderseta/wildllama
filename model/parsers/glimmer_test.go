@@ -628,6 +628,119 @@ func TestGlimmerParserLiteralStartTokenInMessages(t *testing.T) {
 	}
 }
 
+func TestGlimmerImplicitNamespacedRecipient(t *testing.T) {
+	tools := []api.Tool{glimmerTestTool("read", nil)}
+	for _, recipient := range []string{"read.read", "wrong.read"} {
+		var p GlimmerParser
+		p.Init(tools, nil, nil)
+		message := "<|start|>assistant to=" + recipient + "<|message|>" + glimmerTestATEM("read", "")
+		input := " to=self<|message|>Check" + message + "<|eom|><|start|>assistant to=user<|message|>Done"
+		var content, thinking strings.Builder
+		var calls []api.ToolCall
+		for i := range len(input) {
+			text, thought, delta, err := p.Add(input[i:i+1], i == len(input)-1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			content.WriteString(text)
+			thinking.WriteString(thought)
+			calls = append(calls, delta...)
+		}
+		if content.String() != "Done" {
+			t.Fatalf("recipient=%s, content=%q", recipient, content.String())
+		}
+		if recipient == "read.read" {
+			if thinking.String() != "Check" || len(calls) != 1 || calls[0].Function.Name != "read" {
+				t.Fatalf("thinking=%q, calls=%v", thinking.String(), calls)
+			}
+		} else if thinking.String() != "Check"+message || len(calls) != 0 {
+			t.Fatalf("invalid namespace parsed as a tool, thinking=%q, calls=%v", thinking.String(), calls)
+		}
+	}
+}
+
+func TestGlimmerStreamingToolWithSplitControls(t *testing.T) {
+	tools := []api.Tool{glimmerTestTool("echo", map[string]api.ToolProperty{
+		"text": {Type: api.PropertyType{"string"}},
+	})}
+	value := "literal <|eot|> and <|start|>assistant to=user<|message|> contents"
+	block := glimmerTestATEM("echo", `<atem:parameter name="text">`+value+`</atem:parameter>`)
+	for _, recipient := range []string{"echo", "user"} {
+		var p GlimmerParser
+		p.Init(tools, nil, nil)
+		input := " to=" + recipient + "<|message|> \n" + block
+		for i := range len(input) {
+			text, thought, delta, err := p.Add(input[i:i+1], false)
+			if err != nil || text != "" || thought != "" || len(delta) != 0 {
+				t.Fatalf("recipient=%s at %d leaked held block: %q, %q, %v, %v", recipient, i, text, thought, delta, err)
+			}
+		}
+		_, _, calls, cut, err := AddWithLimit(&p, "", true, true)
+		if err != nil || cut || len(calls) != 1 {
+			t.Fatalf("recipient=%s, calls=%v, cut=%v, err=%v", recipient, calls, cut, err)
+		}
+		if got, ok := calls[0].Function.Arguments.Get("text"); !ok || got != value {
+			t.Fatalf("value=%v, ok=%v, want %q", got, ok, value)
+		}
+	}
+}
+
+func TestGlimmerStreamingTextAndReset(t *testing.T) {
+	var p GlimmerParser
+	tools := []api.Tool{glimmerTestTool("read", nil)}
+	p.Init(tools, nil, nil)
+	if _, _, _, err := p.Add(" to=read<|message|>"+glimmerATEMCallsOpen, false); err != nil {
+		t.Fatal(err)
+	}
+	// A reused parser must not wait for the previous request's closing tag.
+	p.Init(tools, nil, &api.ThinkValue{Value: false})
+	for _, step := range []struct{ chunk, want string }{
+		{" to=self<|message|>", ""},
+		{"hidden thought", ""},
+		{"<|start|>assistant to=user<|message|>", ""},
+		{"<atem:", ""},
+		{"example>", "<atem:example>"},
+		{"Olá", "Olá"},
+		{" ", " "},
+		{"<|eo", ""},
+		{"t|>", ""},
+	} {
+		got, thought, delta, err := p.Add(step.chunk, false)
+		if got != step.want || err != nil || thought != "" || len(delta) != 0 {
+			t.Fatalf("chunk %q: got %q, %q, %v, %v", step.chunk, got, thought, delta, err)
+		}
+	}
+}
+
+func BenchmarkGlimmerStream(b *testing.B) {
+	tools := []api.Tool{glimmerTestTool("echo", map[string]api.ToolProperty{
+		"text": {Type: api.PropertyType{"string"}},
+	})}
+	body := strings.Repeat("abcd", 8192)
+	block := glimmerTestATEM("echo", `<atem:parameter name="text">`+body+`</atem:parameter>`)
+	for _, tc := range []struct{ name, input string }{
+		{"Text", " to=user<|message|>" + body},
+		{"Thinking", " to=self<|message|>" + body},
+		{"Tool", " to=echo<|message|>" + block},
+		{"Fallback", " to=user<|message|>" + block},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.input)))
+			for b.Loop() {
+				var p GlimmerParser
+				p.Init(tools, nil, nil)
+				for i := 0; i < len(tc.input); i += 4 {
+					end := min(i+4, len(tc.input))
+					if _, _, _, err := p.Add(tc.input[i:end], end == len(tc.input)); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func FuzzGlimmerParser(f *testing.F) {
 	tool := glimmerTestTool("echo", map[string]api.ToolProperty{
 		"text": {Type: api.PropertyType{"string"}},

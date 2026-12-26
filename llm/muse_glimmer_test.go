@@ -1,7 +1,10 @@
 package llm
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -166,8 +169,116 @@ func TestMuseGlimmerNativeControls(t *testing.T) {
 	launch.opts.NumGPU = 0
 	env = map[string]string{"LLAMA_ARG_FIT_TARGET": "192"}
 	launch.setMuseEnvironment(env)
-	if env["LLAMA_ARG_FIT_TARGET"] != "192" || env["LLAMA_ARG_N_GPU_LAYERS_DRAFT"] != "" {
+	if env["LLAMA_ARG_FIT_TARGET"] != "192" || env["LLAMA_ARG_N_GPU_LAYERS_DRAFT"] != "0" {
 		t.Fatal("CPU path changed", env)
+	}
+}
+
+func TestMuseProfileOwnsNativeInputs(t *testing.T) {
+	stale := []string{
+		"LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_SHARD",
+		"LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL", "LLAMA_ARG_SPEC_TYPE", "LLAMA_ARG_SPEC_DRAFT_MODEL",
+		"LLAMA_ARG_SPEC_DRAFT_HF_REPO", "LLAMA_ARG_DRAFT_MAX", "LLAMA_ARG_DRAFT_MIN", "WILDLLAMA_MUSE_DRAFT_RESERVED",
+		"LLAMA_ARG_MOE_CACHE_MIB", "LLAMA_ARG_MOE_CACHE_FIT", "LLAMA_ARG_MOE_CACHE_CPU_SHARE",
+		"LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_CPU_MOE",
+	}
+	for _, key := range stale {
+		t.Setenv(key, "1")
+	}
+	t.Setenv("LLAMA_ARG_N_GPU_LAYERS_DRAFT", "all")
+	t.Setenv("LLAMA_ARG_IMAGE_MAX_TOKENS", "1536")
+	t.Setenv("LLAMA_ARG_CTX_CHECKPOINTS", "3")
+	opts := api.DefaultOptions()
+	opts.RunnerEnv = map[string]string{"LLAMA_ARG_MOE_CACHE_MIB": "auto", "LLAMA_ARG_FIT_TARGET": "256"}
+	opts.NumGPU = 0
+	launch := llamaServerLaunchConfig{modelArch: MuseGlimmerArchitecture, opts: opts, numParallel: 1}
+	child := func() map[string]string {
+		env := cloneStringMap(launch.opts.RunnerEnv)
+		launch.setMuseEnvironment(env)
+		cmd := &exec.Cmd{}
+		SetupLlamaServerCommandEnv(cmd, "llama-server", nil, env)
+		result := map[string]string{}
+		for _, entry := range cmd.Env {
+			key, value, _ := strings.Cut(entry, "=")
+			result[strings.ToUpper(key)] = value
+		}
+		for _, key := range stale {
+			if _, ok := result[key]; ok {
+				t.Errorf("inherited stale %s", key)
+			}
+		}
+		if result["LLAMA_ARG_IMAGE_MAX_TOKENS"] != "1536" || result["LLAMA_ARG_CTX_CHECKPOINTS"] != "3" || result["LLAMA_ARG_FIT_TARGET"] != "256" {
+			t.Error("valid memory controls changed")
+		}
+		return result
+	}
+	child() // no companion or projector selected
+	launch.draftType, launch.config.DraftModelPath, launch.opts.DraftNumPredict = draftTypeDFlash2, "assistant.gguf", 15
+	launch.projectors = []string{"vision.gguf"}
+	if env := child(); env["LLAMA_ARG_N_GPU_LAYERS_DRAFT"] != "0" {
+		t.Fatal("draft escaped explicit CPU placement")
+	}
+	params := appendMMProjArgs(nil, launch)
+	params = appendDraftArgs(params, launch.draftType, launch.config.DraftModelPath, launch.opts, 1)
+	if !slices.Equal(params, []string{"--mmproj", "vision.gguf", "--no-mmproj-offload", "--spec-type", draftTypeDFlash2, "--spec-draft-n-max", "15", "--spec-draft-model", "assistant.gguf"}) {
+		t.Fatal(params)
+	}
+}
+
+func TestMuseCompanionSkipsUnsupportedPolicies(t *testing.T) {
+	exe, backend := tuningTestPayload(t)
+	previousPath, read := ml.LibOllamaPath, nativeRuntimeFeatures.read
+	t.Cleanup(func() { ml.LibOllamaPath, nativeRuntimeFeatures.read = previousPath, read })
+	ml.LibOllamaPath = filepath.Dir(exe)
+	base := llamaCppBinaryName("llama-server", runtime.GOOS)
+	if err := os.Mkdir(filepath.Join(ml.LibOllamaPath, "nemochonk"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"", "nemochonk"} {
+		if err := os.WriteFile(filepath.Join(ml.LibOllamaPath, dir, base), []byte("launcher"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queries := 0
+	nativeRuntimeFeatures.read = func(string, []string) ([]byte, error) {
+		queries++
+		return []byte(`{"schema":1,"environment":["WILDLLAMA_PREFIX_RAM_ADAPTIVE"]}`), nil
+	}
+	t.Setenv("WILDLLAMA_CUDA_TUNING_DIR", t.TempDir())
+	t.Setenv(handoffBudgetEnv, "32")
+	launch := llamaServerLaunchConfig{
+		numParallel: 1, config: LlamaServerConfig{ManifestDigest: "manifest"},
+		gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "cuda"}}}, gpuLibs: []string{filepath.Dir(backend)},
+	}
+	launch.opts.RunnerEnv = map[string]string{"LLAMA_ARG_CACHE_RAM": "64"}
+	payloads := func() int {
+		count := 0
+		tuningPayloadDigests.Range(func(_, _ any) bool { count++; return true })
+		return count
+	}
+	before := payloads()
+	for _, arch := range []string{MuseGlimmerArchitecture, NemoChonkArchitecture} {
+		launch.modelArch = arch
+		if h := newImageHandoff(launch, false); h != nil {
+			t.Fatalf("unexpected handoff for %s", arch)
+		}
+		env := map[string]string{adaptivePrefixCacheEnvironment: "1", "WILDLLAMA_SLOT_RAM_ADAPTIVE": "1",
+			"GGML_CUDA_TUNING_CACHE": "policy", "GGML_CUDA_TUNING_FINGERPRINT": "digest"}
+		launch.setRuntimePolicies(env, exe)
+		for k, v := range env {
+			if v != "" {
+				t.Fatalf("%s inherited %s", arch, k)
+			}
+		}
+		if queries != 0 || payloads() != before {
+			t.Fatalf("unsupported runtime query or hash for %s", arch)
+		}
+	}
+	launch.modelArch = "qwen4exp"
+	env := map[string]string{}
+	launch.setRuntimePolicies(env, exe)
+	if queries != 1 || payloads() != before+1 || env[adaptivePrefixCacheEnvironment] != "1" || env["WILDLLAMA_SLOT_RAM_ADAPTIVE"] != "1" {
+		t.Fatal("primary runner did not query capabilities and hash its payload")
 	}
 }
 

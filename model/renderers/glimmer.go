@@ -101,8 +101,8 @@ func glimmerNamespace(name string) string {
 func glimmerNamespaces(tools []api.Tool) []string {
 	seen := make(map[string]bool)
 	var namespaces []string
-	for _, tool := range tools {
-		namespace := glimmerNamespace(tool.Function.Name)
+	for i := range tools {
+		namespace := glimmerNamespace(tools[i].Function.Name)
 		if !seen[namespace] {
 			seen[namespace] = true
 			namespaces = append(namespaces, namespace)
@@ -111,64 +111,48 @@ func glimmerNamespaces(tools []api.Tool) []string {
 	return namespaces
 }
 
-// glimmerJSON reproduces the Transformers 5.x tojson filter.
-func glimmerJSON(v any) (string, error) {
+// writeGlimmerJSON reproduces the Transformers 5.x tojson filter.
+func writeGlimmerJSON(sb *promptBuilder, v any) error {
 	var buf bytes.Buffer
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(v); err != nil {
-		return "", err
+		return err
 	}
-	return string(AddJSONSpaces(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))), nil
+	sb.Write(AddJSONSpaces(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))))
+	return nil
 }
 
-func writeGlimmerToolDefinitions(sb *strings.Builder, tools []api.Tool) error {
+func writeGlimmerToolDefinitions(sb *promptBuilder, tools []api.Tool, namespaces []string) error {
+	// The template includes empty descriptions, unlike api.ToolFunction.
+	type definition struct {
+		Name        string                      `json:"name"`
+		Description string                      `json:"description"`
+		Parameters  *api.ToolFunctionParameters `json:"parameters,omitempty"`
+	}
 	sb.WriteString(glimmerToolDefinitionsPrefix)
-	for _, namespace := range glimmerNamespaces(tools) {
-		name, err := glimmerJSON(namespace)
-		if err != nil {
+	for _, namespace := range namespaces {
+		if err := writeGlimmerJSON(sb, definition{Name: namespace}); err != nil {
 			return err
 		}
-		description, err := glimmerJSON("")
-		if err != nil {
-			return err
-		}
-		sb.WriteString(`{"name": `)
-		sb.WriteString(name)
-		sb.WriteString(`, "description": `)
-		sb.WriteString(description)
-		sb.WriteString("}\n")
+		sb.WriteByte('\n')
 	}
 
 	sb.WriteString("// Function schemas")
-	for _, tool := range tools {
-		name, err := glimmerJSON(tool.Function.Name)
-		if err != nil {
+	for i := range tools {
+		fn := &tools[i].Function
+		sb.WriteByte('\n')
+		if err := writeGlimmerJSON(sb, definition{fn.Name, fn.Description, &fn.Parameters}); err != nil {
 			return err
 		}
-		description, err := glimmerJSON(tool.Function.Description)
-		if err != nil {
-			return err
-		}
-		parameters, err := glimmerJSON(tool.Function.Parameters)
-		if err != nil {
-			return err
-		}
-		sb.WriteString("\n{\"name\": ")
-		sb.WriteString(name)
-		sb.WriteString(`, "description": `)
-		sb.WriteString(description)
-		sb.WriteString(`, "parameters": `)
-		sb.WriteString(parameters)
-		sb.WriteByte('}')
 	}
 	sb.WriteString(glimmerToolDefinitionsSuffix)
 	return nil
 }
 
-func writeGlimmerSystemMeta(sb *strings.Builder, tools []api.Tool) {
+func writeGlimmerSystemMeta(sb *promptBuilder, namespaces []string) {
 	sb.WriteString(`# Valid recipients: "self"`)
-	for _, namespace := range glimmerNamespaces(tools) {
+	for _, namespace := range namespaces {
 		sb.WriteString(`, "`)
 		sb.WriteString(namespace)
 		sb.WriteString(`.*"`)
@@ -176,13 +160,13 @@ func writeGlimmerSystemMeta(sb *strings.Builder, tools []api.Tool) {
 	sb.WriteString(`, "user".`)
 }
 
-func writeGlimmerSystem(sb *strings.Builder, content string, tools []api.Tool, strength, currentDate string, defaultSystem bool) error {
+func writeGlimmerSystem(sb *promptBuilder, content string, tools []api.Tool, strength, currentDate string, defaultSystem bool) error {
 	if !defaultSystem {
 		content = glimmerNormalizeSystemReasoning(content)
 	}
 
 	writeGlimmerMessageStart(sb, "system")
-	sb.WriteString(content)
+	sb.writeContent(content)
 	if defaultSystem {
 		sb.WriteString("\nKnowledge cutoff: ")
 		sb.WriteString(glimmerKnowledgeCutoff)
@@ -196,47 +180,75 @@ func writeGlimmerSystem(sb *strings.Builder, content string, tools []api.Tool, s
 		sb.WriteString(strength)
 		sb.WriteByte('.')
 	}
+	namespaces := glimmerNamespaces(tools)
 	if len(tools) > 0 {
 		sb.WriteString("\n\n")
-		if err := writeGlimmerToolDefinitions(sb, tools); err != nil {
+		if err := writeGlimmerToolDefinitions(sb, tools, namespaces); err != nil {
 			return err
 		}
 	}
 	sb.WriteString("\n\n")
-	writeGlimmerSystemMeta(sb, tools)
+	writeGlimmerSystemMeta(sb, namespaces)
 	sb.WriteString(glimmerEndTurn)
 	return nil
 }
 
-func writeGlimmerMessageStart(sb *strings.Builder, header string) {
+func writeGlimmerMessageStart(sb *promptBuilder, header string) {
 	sb.WriteString(glimmerStart)
 	sb.WriteString(header)
 	sb.WriteString(glimmerMessage)
 }
 
-func writeGlimmerMessage(sb *strings.Builder, header, content, end string) {
+func writeGlimmerMessage(sb *promptBuilder, header, content, end string) {
 	writeGlimmerMessageStart(sb, header)
-	sb.WriteString(content)
+	sb.writeContent(content)
 	sb.WriteString(end)
 }
 
-func glimmerToolResultName(message api.Message, messages []api.Message) string {
-	if message.ToolName != "" {
-		return message.ToolName
+// Reserve space for the inline parts of the prompt and index only unnamed
+// tool results. Jinja searches the entire history for each result and the
+// last matching call wins, even if it occurs later.
+func glimmerHistory(messages []api.Message) (hasSystem bool, toolNames map[string]string, inlineSize int) {
+	inlineSize = 256 // BOS, default system block, and assistant prefix
+	for i := range messages {
+		m := &messages[i]
+		switch m.Role {
+		case "system":
+			hasSystem = true
+		case "user":
+		case "assistant":
+			inlineSize += inlinePromptBytes(m.Thinking)
+			for j := range m.ToolCalls {
+				fn := &m.ToolCalls[j].Function
+				// Approximate ATEM delimiters without walking argument values.
+				inlineSize += 96 + 2*len(fn.Name) + 48*fn.Arguments.Len()
+			}
+		case "tool":
+			inlineSize += len(` <tool_output name=""></tool_output>`) + 2*len(m.ToolName)
+			if m.ToolName == "" && m.ToolCallID != "" {
+				if toolNames == nil {
+					toolNames = make(map[string]string)
+				}
+				toolNames[m.ToolCallID] = m.ToolCallID
+			}
+		default:
+			continue
+		}
+		inlineSize += len(glimmerStart+glimmerMessage+glimmerEndTurn) + len(m.Role)
+		if m.Role != "assistant" || len(m.ToolCalls) == 0 {
+			inlineSize += inlinePromptBytes(m.Content)
+		}
 	}
-
-	name := message.ToolCallID
-	if message.ToolCallID == "" {
-		return name
-	}
-	for _, candidate := range messages {
-		for _, call := range candidate.ToolCalls {
-			if call.ID == message.ToolCallID {
-				name = call.Function.Name
+	if toolNames != nil {
+		for i := range messages {
+			for _, call := range messages[i].ToolCalls {
+				if _, needed := toolNames[call.ID]; needed {
+					toolNames[call.ID] = call.Function.Name
+				}
 			}
 		}
 	}
-	return name
+	return hasSystem, toolNames, inlineSize
 }
 
 func glimmerCompositeValue(v any) bool {
@@ -251,7 +263,7 @@ func glimmerCompositeValue(v any) bool {
 	}
 }
 
-func writeGlimmerATEM(sb *strings.Builder, call api.ToolCall) error {
+func writeGlimmerATEM(sb *promptBuilder, call api.ToolCall) error {
 	sb.WriteString("<atem:function_calls>\n<atem:invoke name=\"")
 	sb.WriteString(call.Function.Name)
 	sb.WriteString("\">\n")
@@ -259,17 +271,19 @@ func writeGlimmerATEM(sb *strings.Builder, call api.ToolCall) error {
 		sb.WriteString("<atem:parameter name=\"")
 		sb.WriteString(name)
 		sb.WriteString("\">")
-		switch {
-		case value == nil:
+		switch v := value.(type) {
+		case nil:
 			sb.WriteString("null")
-		case glimmerCompositeValue(value):
-			encoded, err := glimmerJSON(value)
-			if err != nil {
-				return err
-			}
-			sb.WriteString(encoded)
+		case string:
+			sb.writeContent(v)
 		default:
-			fmt.Fprint(sb, value)
+			if glimmerCompositeValue(value) {
+				if err := writeGlimmerJSON(sb, value); err != nil {
+					return err
+				}
+			} else {
+				fmt.Fprint(sb, value)
+			}
 		}
 		sb.WriteString("</atem:parameter>\n")
 	}
@@ -278,11 +292,15 @@ func writeGlimmerATEM(sb *strings.Builder, call api.ToolCall) error {
 }
 
 func (r *GlimmerRenderer) renderContent(message api.Message, imageOffset int) (string, int) {
+	if len(message.Images) == 0 {
+		return message.Content, imageOffset
+	}
 	if r.useImgTags {
 		return renderContentWithImageTags(message.Content, len(message.Images), imageOffset)
 	}
 
 	var sb strings.Builder
+	sb.Grow(len(message.Content) + len(message.Images)*len("<|patch|>"))
 	for range message.Images {
 		sb.WriteString("<|patch|>")
 	}
@@ -291,16 +309,17 @@ func (r *GlimmerRenderer) renderContent(message api.Message, imageOffset int) (s
 }
 
 func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
-	var sb strings.Builder
-	sb.WriteString(glimmerBOS)
-
-	hasSystem := false
-	for _, message := range messages {
-		if message.Role == "system" {
-			hasSystem = true
-			break
+	hasSystem, toolNames, inlineSize := glimmerHistory(messages)
+	if len(tools) != 0 {
+		inlineSize += len(glimmerToolDefinitionsPrefix) + len(glimmerToolDefinitionsSuffix)
+		for i := range tools {
+			fn := &tools[i].Function
+			inlineSize += len(fn.Name) + len(fn.Description) + len(`{"name": "", "description": "", "parameters": {}}`)
 		}
 	}
+	var sb promptBuilder
+	sb.Grow(inlineSize)
+	sb.WriteString(glimmerBOS)
 
 	strength := glimmerReasoningStrength(think)
 	if !hasSystem {
@@ -331,12 +350,15 @@ func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think
 		case "user":
 			writeGlimmerMessage(&sb, "user", content, glimmerEndTurn)
 		case "tool":
-			name := glimmerToolResultName(message, messages)
+			name := message.ToolName
+			if name == "" {
+				name = toolNames[message.ToolCallID]
+			}
 			writeGlimmerMessageStart(&sb, "tool "+name)
 			sb.WriteString(`<tool_output name="`)
 			sb.WriteString(name)
 			sb.WriteString("\">\n")
-			sb.WriteString(content)
+			sb.writeContent(content)
 			sb.WriteString("\n</tool_output>")
 			sb.WriteString(glimmerEndTurn)
 		case "assistant":

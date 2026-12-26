@@ -108,6 +108,26 @@ func (launch llamaServerLaunchConfig) validateMuseOptions(moeArgs []string) erro
 }
 
 func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) {
+	// The companion reads its environment before the CLI and appends spec
+	// types and shards. Only the files selected and checked for this launch
+	// may participate, including a profile with no draft or no projector.
+	for _, key := range []string{
+		"LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_SHARD", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE",
+		"LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL",
+		"LLAMA_ARG_SPEC_DRAFT_MODEL", "LLAMA_ARG_SPEC_DRAFT_HF_REPO", "LLAMA_ARG_SPEC_TYPE",
+		"LLAMA_ARG_DRAFT_MIN", "LLAMA_ARG_DRAFT_MAX", // removed by the companion
+		"WILDLLAMA_MUSE_DRAFT_RESERVED", // set only after accounting for the assistant below
+	} {
+		env[key] = ""
+	}
+	// Muse is dense. The companion parses the numeric cache size even for
+	// a dense target, where an inherited "auto" would abort startup.
+	for _, key := range []string{
+		"LLAMA_ARG_CPU_MOE", "LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_MOE_CACHE_MIB",
+		"LLAMA_ARG_MOE_CACHE_FIT", "LLAMA_ARG_MOE_CACHE_CPU_SHARE",
+	} {
+		env[key] = ""
+	}
 	value := func(name string) string {
 		if env[name] != "" {
 			return env[name]
@@ -135,9 +155,15 @@ func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) 
 	// The partial SWA state costs ~79 MiB per snapshot at batch 256.
 	// Keep several recent prompt boundaries without growing to 2.5 GiB.
 	setDefault("LLAMA_ARG_CTX_CHECKPOINTS", "8")
-	if launch.draftType != draftTypeDFlash2 || launch.opts.DraftNumPredict <= 0 ||
-		launch.config.DraftModelPath == "" || launch.opts.NumGPU == 0 || len(launch.gpus) != 1 ||
-		!strings.EqualFold(launch.gpus[0].Library, "cuda") {
+	if launch.opts.DraftNumPredict <= 0 || launch.config.DraftModelPath == "" {
+		return
+	}
+	// Native draft placement is independent of the target's -ngl flag.
+	if launch.opts.NumGPU == 0 {
+		env["LLAMA_ARG_N_GPU_LAYERS_DRAFT"] = "0"
+		return
+	}
+	if launch.draftType != draftTypeDFlash2 || len(launch.gpus) != 1 || !strings.EqualFold(launch.gpus[0].Library, "cuda") {
 		return
 	}
 	// The selector supplies q to the target verifier. Keep its own small

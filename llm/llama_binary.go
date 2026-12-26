@@ -17,6 +17,12 @@ const (
 	MuseGlimmerArchitecture = "muse-glimmer"
 )
 
+// This pinned companion provides deferred vision, but lacks the primary
+// server's feature query, adaptive host caches and CUDA tuning policy.
+func (launch *llamaServerLaunchConfig) usesNemoChonkRunner() bool {
+	return launch.modelArch == NemoChonkArchitecture || launch.modelArch == MuseGlimmerArchitecture
+}
+
 // These engines have a different GGML ABI and must load their own plugins.
 func nativeEngineDirectory(arch string) string {
 	switch arch {
