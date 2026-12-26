@@ -159,6 +159,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			}
 
 			scanner.Prompt.UseAlt = false
+			multiline = MultilineNone
 			sb.Reset()
 
 			continue
@@ -571,10 +572,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				}
 				continue
 			}
-			opts.Messages = append(opts.Messages, newMessage)
-
-			assistant, err := chat(cmd, opts)
-			if err != nil {
+			if err := chatTurn(cmd, &opts, newMessage); err != nil {
 				if strings.Contains(err.Error(), "does not support thinking") ||
 					strings.Contains(err.Error(), "invalid think value") {
 					fmt.Printf("error: %v\n", err)
@@ -582,11 +580,22 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				}
 				return err
 			}
-			if assistant != nil {
-				opts.Messages = append(opts.Messages, *assistant)
-			}
 		}
 	}
+}
+
+// Only complete turns belong in the next request and in saved sessions.
+func chatTurn(cmd *cobra.Command, opts *runOptions, prompt api.Message) error {
+	pending := *opts
+	pending.Messages = append(pending.Messages, prompt)
+	assistant, err := chat(cmd, pending)
+	if err != nil || assistant == nil {
+		// Release any images if append reused the history's backing array.
+		pending.Messages[len(opts.Messages)] = api.Message{}
+		return err
+	}
+	opts.Messages = append(pending.Messages, *assistant)
+	return nil
 }
 
 func NewCreateRequest(name string, opts runOptions) *api.CreateRequest {

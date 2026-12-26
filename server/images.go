@@ -1266,7 +1266,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 		if (strings.EqualFold(n.Host, "huggingface.co") || strings.EqualFold(n.Host, "hf.co")) && strings.Contains(strings.ToLower(err.Error()), "sharded gguf") {
 			return pullHuggingFaceGGUF(ctx, n, runner, regOpts, fn)
 		}
-		return fmt.Errorf("pull model manifest: %s", err)
+		return fmt.Errorf("pull model manifest: %w", err)
 	}
 	selectedChildDigest := ""
 	if mf.MediaType == manifest.MediaTypeManifestList {
@@ -1961,8 +1961,11 @@ func getValue(header, key string) string {
 		return ""
 	}
 
-	// Move the index to the starting quote after the key.
+	// Skip the opening quote. A truncated challenge may end at the '='.
 	startIdx += len(key) + 2
+	if startIdx >= len(header) {
+		return ""
+	}
 	endIdx := startIdx
 
 	for endIdx < len(header) {

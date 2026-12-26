@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 )
 
 // Only successive GPU attempts of the same job can access these exact VAE latents.
@@ -14,6 +15,41 @@ type wanReference struct {
 	file  *os.File
 	close func()
 	view  func(int, func([]byte) error) error
+}
+
+// Checkpoints and cache leases copy references by value. All copies must
+// stop using the handle before the OS can assign it to another mapping.
+func newWanReference(size int64) wanReference {
+	if size <= 0 {
+		return wanReference{}
+	}
+	m := openWanReference(size)
+	if m.close == nil {
+		return wanReference{}
+	}
+	var mu sync.RWMutex
+	closeMapping, view := m.close, m.view
+	m.close = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if closeMapping != nil {
+			closeMapping()
+			closeMapping = nil
+		}
+	}
+	m.view = func(length int, use func([]byte) error) error {
+		// On Linux mmap can succeed even past the end of the memfd.
+		if length <= 0 || int64(length) > size {
+			return os.ErrInvalid
+		}
+		mu.RLock()
+		defer mu.RUnlock()
+		if closeMapping == nil {
+			return os.ErrClosed
+		}
+		return view(length, use)
+	}
+	return m
 }
 
 func (m *wanReference) release() {

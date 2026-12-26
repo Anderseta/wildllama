@@ -105,13 +105,10 @@ func (p *blobDownloadPart) StopsAt() int64 {
 	return p.Offset + p.Size
 }
 
-func (p *blobDownloadPart) Write(b []byte) (n int, err error) {
-	n = len(b)
-	p.blobDownload.Completed.Add(int64(n))
+func (p *blobDownloadPart) recordActivity() {
 	p.lastUpdatedMu.Lock()
 	p.lastUpdated = time.Now()
 	p.lastUpdatedMu.Unlock()
-	return n, nil
 }
 
 func (b *blobDownload) Prepare(ctx context.Context, requestURL *url.URL, opts *registryOptions) error {
@@ -433,11 +430,24 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 			return err
 		}
 		defer resp.Body.Close()
-		if err := transfer.ValidateDownloadResponse(resp, part.StartsAt(), part.Size-part.Completed.Load(), b.Total); err != nil {
+		remaining := part.Size - part.Completed.Load()
+		start := part.StartsAt()
+		// A registry without Range support can replay a single-part blob on
+		// resume. Validate the entire response and discard the repeated prefix
+		// without writing or crediting it again. Keep multipart ranges strict.
+		if resp.StatusCode == http.StatusOK && part.Offset == 0 && part.Size == b.Total &&
+			len(resp.Header.Values("Content-Range")) == 0 {
+			start = 0
+		}
+		if err := transfer.ValidateDownloadResponse(resp, start, part.StopsAt()-start, b.Total); err != nil {
 			return err
 		}
+		if replay := part.StartsAt() - start; replay > 0 {
+			if _, err := io.CopyN(downloadReplayWriter{part}, resp.Body, replay); err != nil {
+				return err
+			}
+		}
 
-		remaining := part.Size - part.Completed.Load()
 		n, err := io.Copy(downloadProgressWriter{writer: w, part: part}, io.LimitReader(resp.Body, remaining))
 		if n < remaining && err == nil {
 			err = io.EOF
@@ -503,6 +513,14 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 	return g.Wait()
 }
 
+// A slow replay is still network activity for the stall watchdog.
+type downloadReplayWriter struct{ part *blobDownloadPart }
+
+func (w downloadReplayWriter) Write(p []byte) (int, error) {
+	w.part.recordActivity()
+	return len(p), nil
+}
+
 type downloadProgressWriter struct {
 	writer io.Writer
 	part   *blobDownloadPart
@@ -511,22 +529,38 @@ type downloadProgressWriter struct {
 func (w downloadProgressWriter) Write(p []byte) (int, error) {
 	n, err := w.writer.Write(p)
 	if n > 0 {
-		_, _ = w.part.Write(p[:n])
+		w.part.blobDownload.Completed.Add(int64(n))
+		w.part.recordActivity()
 	}
 	return n, err
 }
 
 func (part *blobDownloadPart) restore(partialSize int64) error {
 	path := part.Name()
-	data, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	if !info.Mode().IsRegular() {
+		return errors.New("blob download checkpoint is not a regular file")
+	}
+	// A checkpoint contains four integers. A damaged file must not make
+	// resuming a download allocate memory proportional to its size.
+	const maxCheckpointBytes = 4 << 10
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxCheckpointBytes+1))
+	f.Close()
+	if err != nil {
+		return err
+	}
 	var saved jsonBlobDownloadPart
-	if json.Unmarshal(data, &saved) == nil && saved.N == part.N && saved.Offset == part.Offset &&
+	if len(data) <= maxCheckpointBytes && json.Unmarshal(data, &saved) == nil && saved.N == part.N && saved.Offset == part.Offset &&
 		saved.Size == part.Size && saved.Completed >= 0 && saved.Completed <= part.Size {
 		available := max(0, partialSize-part.Offset)
 		part.Completed.Store(min(saved.Completed, available))

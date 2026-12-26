@@ -379,6 +379,9 @@ func readStreamFrames(body io.Reader, length int64, visit func([]byte) error) er
 var errStreamComplete = errors.New("received terminal frame")
 
 func streamOperation[T any](ctx context.Context, client *Client, path string, request any, visit func(T) error, complete func(T) bool) error {
+	if visit == nil {
+		return fmt.Errorf("%s requires a response callback", path)
+	}
 	err := client.stream(ctx, http.MethodPost, path, request, func(frame []byte) error {
 		var response T
 		if err := json.Unmarshal(frame, &response); err != nil {
@@ -418,8 +421,9 @@ type GenerateResponseFunc func(GenerateResponse) error
 // be populated with prompt details. fn is called for each response (there may
 // be multiple responses, e.g. in case streaming is enabled).
 func (c *Client) Generate(ctx context.Context, req *GenerateRequest, fn GenerateResponseFunc) error {
+	renderOnly := req != nil && req.DebugRenderOnly
 	return streamOperation(ctx, c, "/api/generate", req, fn, func(response GenerateResponse) bool {
-		return response.Done || (req != nil && req.DebugRenderOnly && response.DebugInfo != nil)
+		return response.Done || (renderOnly && response.DebugInfo != nil)
 	})
 }
 
@@ -433,8 +437,9 @@ type ChatResponseFunc func(ChatResponse) error
 // fn is called for each response (there may be multiple responses, e.g. if case
 // streaming is enabled).
 func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn ChatResponseFunc) error {
+	renderOnly := req != nil && req.DebugRenderOnly
 	return streamOperation(ctx, c, "/api/chat", req, fn, func(response ChatResponse) bool {
-		return response.Done || (req != nil && req.DebugRenderOnly && response.DebugInfo != nil)
+		return response.Done || (renderOnly && response.DebugInfo != nil)
 	})
 }
 

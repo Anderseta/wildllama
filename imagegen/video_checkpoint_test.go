@@ -133,6 +133,31 @@ func TestWanReferenceViewBounds(t *testing.T) {
 	}
 }
 
+func TestWanReferenceCopiesShareLifetime(t *testing.T) {
+	m := newWanReference(32)
+	if m.view == nil {
+		t.Fatal("mapping unavailable")
+	}
+	alias := m
+	m.release()
+	// The OS can recycle a handle immediately after close.
+	next := newWanReference(32)
+	defer next.release()
+	if next.view == nil {
+		t.Fatal("second mapping unavailable")
+	}
+	if err := alias.view(4, func([]byte) error {
+		t.Fatal("accessed an unrelated mapping")
+		return nil
+	}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected a closed mapping, got %v", err)
+	}
+	alias.release()
+	if err := next.view(4, func([]byte) error { return nil }); err != nil {
+		t.Fatalf("closing a copy affected the new mapping: %v", err)
+	}
+}
+
 func TestWanCheckpointRoundTrip(t *testing.T) {
 	for _, step := range []int{1, 2} {
 		const size = 1024

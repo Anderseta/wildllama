@@ -11,10 +11,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/transfer"
 )
@@ -226,6 +228,106 @@ func TestDownloadResumesShortChunkedResponse(t *testing.T) {
 	}
 }
 
+func TestDownloadResumesWhenRegistryReplaysWholeBlob(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	const payload = "abcdefghij"
+	var ranges atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requested := r.Header.Get("Range"); requested != "" {
+			if requested != "bytes=6-9" {
+				t.Errorf("Range = %q", requested)
+			}
+			ranges.Add(1)
+		}
+		fmt.Fprint(w, payload)
+	}))
+	defer registry.Close()
+	opts := sharedDownloadOptions(registry.URL)
+	opts.digest, opts.size, _ = GetSHA256Digest(strings.NewReader(payload))
+	path, err := manifest.BlobsPath(opts.digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+"-partial", []byte(payload[:6]), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+"-partial-0", []byte(`{"Size":10,"Completed":6}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var completed int64
+	opts.fn = func(p api.ProgressResponse) {
+		if p.Completed > opts.size || p.Completed < 6 {
+			t.Errorf("bad progress: %d", p.Completed)
+		}
+		completed = p.Completed
+	}
+	if hit, err := downloadBlob(t.Context(), opts); err != nil || hit {
+		t.Fatalf("resume hit=%v err=%v", hit, err)
+	}
+	if ranges.Load() != 1 || completed != opts.size {
+		t.Fatalf("requests=%d completed=%d", ranges.Load(), completed)
+	}
+	if err := verifyDownloadedBlob(t.Context(), opts.digest); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDownloadReplayKeepsCheckpointOnInvalidBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		chunked    bool
+		want       error
+	}{
+		{"short prefix", "abc", true, io.EOF},
+		{"wrong length", "ghij", false, transfer.ErrInvalidDownloadRange},
+		{"overlong", "abcdefghijk", true, transfer.ErrInvalidDownloadRange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				}
+				fmt.Fprint(w, tc.body)
+			}))
+			defer registry.Close()
+			address, _ := url.Parse(registry.URL)
+			d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Total: 10}
+			d.Completed.Store(6)
+			part := &blobDownloadPart{blobDownload: d, Size: 10}
+			part.Completed.Store(6)
+			if err := part.checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+			var suffix bytes.Buffer
+			err := d.downloadChunk(t.Context(), registry.Client(), address, &suffix, part)
+			if !errors.Is(err, tc.want) || d.Completed.Load() != 6 || part.Completed.Load() != 6 || suffix.Len() > 4 {
+				t.Fatalf("suffix=%q completed=%d part=%d err=%v", suffix.String(), d.Completed.Load(), part.Completed.Load(), err)
+			}
+			saved := &blobDownloadPart{blobDownload: d, Size: 10}
+			if err := saved.restore(10); err != nil || saved.Completed.Load() != 6 {
+				t.Fatalf("checkpoint=%d err=%v", saved.Completed.Load(), err)
+			}
+		})
+	}
+}
+
+func TestPullModelPreservesManifestCancellation(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer registry.Close()
+	name := strings.TrimPrefix(registry.URL, "http://") + "/library/test:latest"
+	err := PullModel(ctx, name, "", &registryOptions{Insecure: true}, func(api.ProgressResponse) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("pull error = %v, want context cancellation", err)
+	}
+}
+
 func TestDownloadRebuildsIncompletePartLayout(t *testing.T) {
 	for _, tc := range []struct {
 		name, checkpoint string
@@ -234,6 +336,7 @@ func TestDownloadRebuildsIncompletePartLayout(t *testing.T) {
 		{"first only", fmt.Sprintf(`{"N":0,"Size":%d,"Completed":3}`, minDownloadPartSize), 3},
 		{"truncated partial", fmt.Sprintf(`{"N":0,"Size":%d,"Completed":100}`, minDownloadPartSize), 5},
 		{"torn checkpoint", `{"N":`, 0},
+		{"oversized checkpoint", fmt.Sprintf(`{"Size":%d,"Completed":5}`, minDownloadPartSize) + strings.Repeat(" ", 8192), 0},
 		{"from other range", `{"N":1,"Size":3,"Completed":3}`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,6 +353,11 @@ func TestDownloadRebuildsIncompletePartLayout(t *testing.T) {
 			if len(d.Parts) != 2 || d.Parts[1].Offset != minDownloadPartSize || d.Parts[1].Size != 1 ||
 				d.Parts[0].Completed.Load() != tc.want || d.Completed.Load() != tc.want {
 				t.Fatalf("incomplete layout: parts=%v progress=%d", d.Parts, d.Completed.Load())
+			}
+			if tc.want == 0 {
+				if _, err := os.Stat(d.Parts[0].Name()); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("invalid checkpoint left behind: %v", err)
+				}
 			}
 		})
 	}

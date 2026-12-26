@@ -52,6 +52,10 @@ func TestParseRegistryChallenge(t *testing.T) {
 			`Bearer realm="https://r.ollama.ai/v2/token",service="ollama",scope="-"`,
 			"https://r.ollama.ai/v2/token", "ollama", "-",
 		},
+		{`Bearer realm=`, "", "", ""},
+		{`Bearer realm="`, "", "", ""},
+		{`Bearer realm="https://registry.example/token",service=`, "https://registry.example/token", "", ""},
+		{`Bearer realm="https://registry.example/token",service="registry",scope=`, "https://registry.example/token", "registry", ""},
 		{"", "", "", ""},
 	}
 

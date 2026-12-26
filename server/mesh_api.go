@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -57,28 +58,69 @@ func decodeMeshRequest(raw string) (meshRequest, error) {
 }
 
 func storeMeshSource(path string, body io.Reader) error {
-	header := make([]byte, 16)
-	if _, err := io.ReadFull(body, header); err != nil {
+	input := bufio.NewReader(body)
+	header, err := input.Peek(16)
+	if err != nil {
 		return errors.New("Imagem de origem incompleta.")
 	}
-	switch http.DetectContentType(header) {
+	kind := http.DetectContentType(header)
+	switch kind {
 	case "image/png", "image/jpeg", "image/webp":
 	default:
 		return errors.New("Envie uma imagem PNG, JPG ou WebP.")
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(header)
-	if err == nil {
-		var n int64
-		n, err = io.Copy(file, io.LimitReader(body, maxMeshImage-int64(len(header))+1))
-		if n+int64(len(header)) > maxMeshImage {
-			err = errors.New("Use uma imagem de até 64 MiB.")
+	n, err := io.Copy(file, io.LimitReader(input, maxMeshImage+1))
+	if n > maxMeshImage {
+		err = &http.MaxBytesError{Limit: maxMeshImage}
+	} else if err == nil {
+		// Match mesh/prepare.py before entering the GPU queue. Decoding the
+		// header does not allocate a pixel buffer or re-encode the source.
+		cfg, decodeErr := imageDecodeConfig(io.NewSectionReader(file, 0, n), kind)
+		if decodeErr != nil {
+			err = errors.New("O cabeçalho da imagem está incompleto ou inválido.")
+		} else if min(cfg.Width, cfg.Height) < 16 || cfg.Width > 40_000_000/cfg.Height {
+			err = errors.New("Use uma imagem de pelo menos 16 px por lado e até 40 megapixels.")
 		}
 	}
 	return errors.Join(err, file.Close())
+}
+
+func receiveMeshSource(ctx context.Context, c *gin.Context, path string) error {
+	// Body.Close can wait for an in-flight read on a stalled HTTP connection.
+	// Interrupt the read first and join before Gin can reuse its writer.
+	body := c.Request.Body
+	controller := http.NewResponseController(c.Writer)
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = controller.SetReadDeadline(time.Now())
+		_ = body.Close()
+	})
+	defer func() {
+		if !stop() {
+			<-done
+		}
+	}()
+	if err := storeMeshSource(path, imageRequestReader{ctx, body}); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	if expected := c.Request.ContentLength; expected >= 0 {
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if info.Size() != expected {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return ctx.Err()
 }
 
 func (s *Server) meshGenerateHandler(c *gin.Context) {
@@ -133,10 +175,6 @@ func (s *Server) meshGenerateHandler(c *gin.Context) {
 	defer cancel()
 	stop := context.AfterFunc(parent, cancel)
 	defer stop()
-	// A client uploading very slowly must not block media shutdown.
-	body := c.Request.Body
-	stopBody := context.AfterFunc(ctx, func() { _ = body.Close() })
-	defer stopBody()
 	models := envconfig.Models()
 	base := filepath.Dir(models)
 	root := filepath.Join(base, "meshes")
@@ -150,21 +188,40 @@ func (s *Server) meshGenerateHandler(c *gin.Context) {
 		return
 	}
 	defer os.RemoveAll(dir)
-	if err = storeMeshSource(filepath.Join(dir, "source"), body); err != nil {
-		c.JSON(400, gin.H{"error": err.Error()})
+	if err = receiveMeshSource(ctx, c, filepath.Join(dir, "source")); err != nil {
+		var limit *http.MaxBytesError
+		switch {
+		case errors.As(err, &limit):
+			c.JSON(413, gin.H{"error": "Use uma imagem de até 64 MiB."})
+		case errors.Is(err, context.DeadlineExceeded):
+			c.JSON(http.StatusRequestTimeout, gin.H{"error": "O envio da imagem excedeu o tempo de espera."})
+		case errors.Is(err, context.Canceled):
+			c.JSON(499, gin.H{"error": "Envio cancelado."})
+		default:
+			c.JSON(400, gin.H{"error": err.Error()})
+		}
 		return
 	}
 	c.Header("Content-Type", "application/x-ndjson")
 	c.Header("Cache-Control", "no-store")
+	controller := http.NewResponseController(c.Writer)
+	defer controller.SetWriteDeadline(time.Time{})
+	disconnected := false
 	emit := func(obj any) {
-		if c.Request.Context().Err() != nil {
+		if disconnected || c.Request.Context().Err() != nil {
 			return
 		}
+		_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		if err := json.NewEncoder(c.Writer).Encode(obj); err != nil {
+			disconnected = true
 			cancel()
 			return
 		}
-		c.Writer.Flush()
+		if err := controller.Flush(); err != nil {
+			disconnected = true
+			cancel()
+		}
+		_ = controller.SetWriteDeadline(time.Time{})
 	}
 	progress := func(p imagegen.MeshProgress) { emit(p) }
 	progress(imagegen.MeshProgress{Percent: 1, Message: "Aguardando a GPU e as tarefas em andamento"})
@@ -184,14 +241,14 @@ func (s *Server) meshGenerateHandler(c *gin.Context) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		for _, name := range []string{"result.json", "model.glb", "preview.png"} {
-			st, e := os.Lstat(filepath.Join(dir, name))
-			if e != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-				return errors.New("A geração 3D não produziu todos os arquivos.")
-			}
+		if e = verifyMeshOutput(dir, req); e != nil {
+			return e
 		}
 		if e = os.Remove(path); e != nil {
 			return e
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		return os.Rename(dir, filepath.Join(root, id))
 	})
@@ -221,6 +278,9 @@ func (v *imageService) withMeshGPU(ctx, parent context.Context, id string, reser
 	var saved []imageTextState
 	if free>>20 < uint64(5120+reserve) {
 		progress(imagegen.MeshProgress{Percent: 2, Message: "Liberando espaço na GPU para o FLiTo"})
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		drain, stop := context.WithTimeout(ctx, 2*time.Minute)
 		saved, err = v.text.Suspend(drain)
 		stop()
@@ -255,5 +315,8 @@ func (v *imageService) withMeshGPU(ctx, parent context.Context, id string, reser
 		return ctx.Err()
 	}
 	progress(imagegen.MeshProgress{Percent: 3, Message: "Preparando o gerador 3D local"})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return run(budget)
 }

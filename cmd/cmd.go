@@ -26,7 +26,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/containerd/console"
@@ -842,7 +841,6 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 
 	opts := runOptions{
 		Model:       args[0],
-		WordWrap:    os.Getenv("TERM") == "xterm-256color",
 		Options:     map[string]any{},
 		ShowConnect: true,
 	}
@@ -903,14 +901,14 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	stdinPiped := !term.IsTerminal(int(os.Stdin.Fd()))
 	if stdinPiped {
 		opts.ShowConnect = false
-		opts.WordWrap = false
 		interactive = false
 	}
 	if len(prompts) > 0 {
 		interactive = false
 	}
 	// Be quiet if we're redirecting to a pipe or file
-	if !term.IsTerminal(int(os.Stdout.Fd())) {
+	stdoutTerminal := term.IsTerminal(int(os.Stdout.Fd()))
+	if !stdoutTerminal {
 		interactive = false
 	}
 
@@ -918,7 +916,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	opts.WordWrap = !nowrap
+	opts.WordWrap = stdoutTerminal && !stdinPiped && !nowrap
 
 	// Fill out the rest of the options based on information about the
 	// model.
@@ -1943,11 +1941,18 @@ type displayResponseState struct {
 }
 
 func displayResponse(content string, wordWrap bool, state *displayResponseState) {
+	if content == "" {
+		return
+	}
+	if !wordWrap {
+		fmt.Print(content)
+		return
+	}
 	termWidth, _, _ := term.GetSize(int(os.Stdout.Fd()))
 	if termWidth == 0 {
 		termWidth = 80
 	}
-	if wordWrap && termWidth >= 10 {
+	if termWidth >= 10 {
 		for _, ch := range content {
 			if state.lineLength+1 > termWidth-5 {
 				if runewidth.StringWidth(state.wordBuffer) > termWidth-10 {
@@ -2014,81 +2019,94 @@ func thinkingOutputClosingText(plainText bool) string {
 	return readline.ColorGrey + readline.ColorBold + text + readline.ColorDefault
 }
 
+type textStreamDisplay struct {
+	progress                  *progress.Progress
+	state                     displayResponseState
+	plainText, wordWrap       bool
+	thinking, endsWithNewline bool
+}
+
+func newTextStreamDisplay(wordWrap bool) *textStreamDisplay {
+	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
+	d := &textStreamDisplay{plainText: plainText, wordWrap: wordWrap && !plainText}
+	if term.IsTerminal(int(os.Stderr.Fd())) {
+		d.progress = progress.NewProgress(os.Stderr)
+		d.progress.Add("", progress.NewSpinner(""))
+	}
+	return d
+}
+
+func (d *textStreamDisplay) stopProgress() {
+	if d.progress != nil {
+		d.progress.StopAndClear()
+		d.progress = nil
+	}
+}
+
+func (d *textStreamDisplay) close() {
+	d.stopProgress()
+	// An interrupted reasoning block must not leave the prompt grey.
+	if d.thinking && !d.plainText {
+		fmt.Println(readline.ColorDefault)
+	}
+}
+
+func (d *textStreamDisplay) write(thinking, content string, tools []api.ToolCall, done bool) {
+	if thinking != "" || content != "" || len(tools) != 0 || done {
+		d.stopProgress()
+	}
+	if thinking != "" {
+		if !d.thinking {
+			fmt.Print(thinkingOutputOpeningText(d.plainText))
+			d.thinking = true
+		}
+		d.endsWithNewline = strings.HasSuffix(thinking, "\n")
+		displayResponse(thinking, d.wordWrap, &d.state)
+	}
+	if d.thinking && (content != "" || len(tools) != 0 || done) {
+		if !d.endsWithNewline {
+			fmt.Println()
+		}
+		fmt.Print(thinkingOutputClosingText(d.plainText))
+		d.thinking = false
+		d.state = displayResponseState{}
+	}
+	displayResponse(content, d.wordWrap, &d.state)
+	if len(tools) > 0 {
+		fmt.Print(renderToolCalls(tools, d.plainText))
+	}
+}
+
 func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
 		return nil, err
 	}
 
-	p := progress.NewProgress(os.Stderr)
-	defer p.StopAndClear()
+	display := newTextStreamDisplay(opts.WordWrap)
+	defer display.close()
 
-	spinner := progress.NewSpinner("")
-	p.Add("", spinner)
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+	defer stop()
 
-	cancelCtx, cancel := context.WithCancel(cmd.Context())
-	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT)
-
-	go func() {
-		<-sigChan
-		cancel()
-	}()
-
-	var state *displayResponseState = &displayResponseState{}
 	var thinkingContent strings.Builder
 	var latest api.ChatResponse
 	var fullResponse strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
 
 	role := "assistant"
 
 	fn := func(response api.ChatResponse) error {
-		if response.Message.Content != "" || !opts.HideThinking {
-			p.StopAndClear()
-		}
-
 		latest = response
-
-		role = response.Message.Role
-		if response.Message.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(false))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
-			thinkingContent.WriteString(response.Message.Thinking)
-			displayResponse(response.Message.Thinking, opts.WordWrap, state)
+		msg := response.Message
+		if msg.Role != "" {
+			role = msg.Role
 		}
-
-		content := response.Message.Content
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.Message.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(false))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
+		if opts.HideThinking {
+			msg.Thinking = ""
 		}
-		// purposefully not putting thinking blocks in the response, which would
-		// only be needed if we later added tool calling to the cli (they get
-		// filtered out anyway since current models don't expect them unless you're
-		// about to finish some tool calls)
-		fullResponse.WriteString(content)
-
-		if response.Message.ToolCalls != nil {
-			toolCalls := response.Message.ToolCalls
-			if len(toolCalls) > 0 {
-				fmt.Print(renderToolCalls(toolCalls, false))
-			}
-		}
-
-		displayResponse(content, opts.WordWrap, state)
-
+		thinkingContent.WriteString(msg.Thinking)
+		fullResponse.WriteString(msg.Content)
+		display.write(msg.Thinking, msg.Content, msg.ToolCalls, response.Done)
 		return nil
 	}
 
@@ -2109,14 +2127,14 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		req.KeepAlive = opts.KeepAlive
 	}
 
-	if err := client.Chat(cancelCtx, req, fn); err != nil {
-		if errors.Is(err, context.Canceled) {
+	if err := client.Chat(ctx, req, fn); err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil && cmd.Context().Err() == nil {
 			return nil, nil
 		}
 
 		// this error should ideally be wrapped properly by the client
 		if strings.Contains(err.Error(), "upstream error") {
-			p.StopAndClear()
+			display.stopProgress()
 			fmt.Println("An error occurred while processing your message. Please try again.")
 			fmt.Println()
 			return nil, nil
@@ -2147,11 +2165,8 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 		return err
 	}
 
-	p := progress.NewProgress(os.Stderr)
-	defer p.StopAndClear()
-
-	spinner := progress.NewSpinner("")
-	p.Add("", spinner)
+	display := newTextStreamDisplay(opts.WordWrap)
+	defer display.close()
 
 	var latest api.GenerateResponse
 
@@ -2160,61 +2175,15 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 		generateContext = []int{}
 	}
 
-	ctx, cancel := context.WithCancel(cmd.Context())
-	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT)
-
-	go func() {
-		<-sigChan
-		cancel()
-	}()
-
-	var state *displayResponseState = &displayResponseState{}
-	var thinkingContent strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
-
-	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+	defer stop()
 
 	fn := func(response api.GenerateResponse) error {
 		latest = response
-		content := response.Response
-
-		if response.Response != "" || !opts.HideThinking {
-			p.StopAndClear()
+		if opts.HideThinking {
+			response.Thinking = ""
 		}
-
-		if response.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(plainText))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
-			thinkingContent.WriteString(response.Thinking)
-			displayResponse(response.Thinking, opts.WordWrap, state)
-		}
-
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(plainText))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
-		}
-
-		displayResponse(content, opts.WordWrap, state)
-
-		if response.ToolCalls != nil {
-			toolCalls := response.ToolCalls
-			if len(toolCalls) > 0 {
-				fmt.Print(renderToolCalls(toolCalls, plainText))
-			}
-		}
-
+		display.write(response.Thinking, response.Response, response.ToolCalls, response.Done)
 		return nil
 	}
 
@@ -2243,7 +2212,7 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 	}
 
 	if err := client.Generate(ctx, &request, fn); err != nil {
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil && cmd.Context().Err() == nil {
 			return nil
 		}
 		return err

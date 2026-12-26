@@ -480,3 +480,48 @@ func TestOperationStreamDebugAndBufferedCancellation(t *testing.T) {
 		t.Fatalf("cancellation: %v, calls=%d", err, calls)
 	}
 }
+
+func TestTextOperationRequiresCallback(t *testing.T) {
+	client := NewClient(&url.URL{Scheme: "http", Host: "localhost"}, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unexpected request without a response callback")
+		return nil, nil
+	})})
+	if err := client.Generate(t.Context(), &GenerateRequest{}, nil); err == nil {
+		t.Error("Generate accepted a nil callback")
+	}
+	if err := client.Chat(t.Context(), &ChatRequest{}, nil); err == nil {
+		t.Error("Chat accepted a nil callback")
+	}
+}
+
+func TestTextOperationRenderModeSurvivesCallback(t *testing.T) {
+	for _, render := range []bool{true, false} {
+		for _, endpoint := range []string{"chat", "generate"} {
+			// Callers can prepare the next request inside a callback. The
+			// response still has to satisfy the mode sent on the wire.
+			body := &transportTestBody{reader: strings.NewReader(`{"_debug_info":{"rendered_template":"test"}}`)}
+			client := transportTestClient(http.StatusOK, body)
+			var err error
+			if endpoint == "chat" {
+				req := &ChatRequest{DebugRenderOnly: render}
+				err = client.Chat(t.Context(), req, func(ChatResponse) error {
+					req.DebugRenderOnly = !render
+					return nil
+				})
+			} else {
+				req := &GenerateRequest{DebugRenderOnly: render}
+				err = client.Generate(t.Context(), req, func(GenerateResponse) error {
+					req.DebugRenderOnly = !render
+					return nil
+				})
+			}
+			var wantErr error
+			if !render {
+				wantErr = io.ErrUnexpectedEOF
+			}
+			if !errors.Is(err, wantErr) || !body.closed {
+				t.Errorf("%s render=%t returned %v, closed=%t", endpoint, render, err, body.closed)
+			}
+		}
+	}
+}
