@@ -12,6 +12,64 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestQwenTypedToolNestedPrecision(t *testing.T) {
+	const list = `[9007199254740993,{"seed":18446744073709551615},1e-400]`
+	const obj = `{"values":[0.123456789012345678901,5.23202149578596524e+18,42]}`
+	const input = "<tool_call><function=write><parameter=items>" + list +
+		"</parameter><parameter=options>" + obj + "</parameter></function></tool_call>"
+	tools := []api.Tool{tool("write", map[string]api.ToolProperty{
+		"items":   {Type: api.PropertyType{"array"}},
+		"options": {Type: api.PropertyType{"object", "string"}},
+	})}
+	for _, name := range []string{"qwen3.5", "qwen3-coder"} {
+		t.Run(name, func(t *testing.T) {
+			for _, size := range []int{1, len(input)} {
+				p := ParserForName(name)
+				p.Init(tools, nil, nil)
+				var calls []api.ToolCall
+				for i := 0; i < len(input); i += size {
+					end := min(len(input), i+size)
+					c, th, got, err := p.Add(input[i:end], end == len(input))
+					if err != nil || c+th != "" {
+						t.Fatalf("byte %d: %q %q %v", i, c, th, err)
+					}
+					calls = append(calls, got...)
+				}
+				if len(calls) != 1 {
+					t.Fatalf("got %d calls", len(calls))
+				}
+				want := `{"items":` + list + `,"options":` + obj + `}`
+				if got := calls[0].Function.Arguments.String(); got != want {
+					t.Fatalf("size %d: got %s, want %s", size, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestTypedToolJSONRequiresSingleValue(t *testing.T) {
+	for _, raw := range []string{`[1] [2]`, `{"x":1} trailing`, "[1]\u00a0"} {
+		if got := parseTypedToolValue(raw, api.PropertyType{"object", "array"}); got != raw {
+			t.Errorf("accepted malformed argument %q as %v", raw, got)
+		}
+	}
+}
+
+func TestQwenScalarArgumentsSurviveWireEncoding(t *testing.T) {
+	for _, raw := range []string{"18446744073709551615", "9223372036854775808", "-9223372036854777856", "18446744073709551616", "9.223372036854775808e18", "0.123456789012345678901", "1e-400"} {
+		types := []api.PropertyType{{"number"}, {"string", "number"}}
+		if !strings.ContainsAny(raw, ".eE") {
+			types = append(types, api.PropertyType{"integer"})
+		}
+		for _, typ := range types {
+			b, err := json.Marshal(parseTypedToolValue(raw, typ))
+			if err != nil || string(b) != raw {
+				t.Errorf("%s %v encoded as %s (%v)", raw, typ, b, err)
+			}
+		}
+	}
+}
+
 func TestTypedToolNumbersRemainRepresentable(t *testing.T) {
 	for _, tc := range []struct {
 		raw  string
@@ -20,9 +78,9 @@ func TestTypedToolNumbersRemainRepresentable(t *testing.T) {
 		{"9007199254740993", int64(9007199254740993)},
 		{"9223372036854775807", int64(math.MaxInt64)},
 		{"-9223372036854775808", int64(math.MinInt64)},
-		{"9223372036854775808", float64(0x1p63)},
-		{"-9223372036854777856", float64(-0x1p63 - 2048)},
-		{"9.223372036854775808e18", float64(0x1p63)},
+		{"9223372036854775808", uint64(1 << 63)},
+		{"-9223372036854777856", json.Number("-9223372036854777856")},
+		{"9.223372036854775808e18", json.Number("9.223372036854775808e18")},
 		{"1e100", float64(1e100)},
 		{"-1e100", float64(-1e100)},
 		{"NaN", "NaN"},

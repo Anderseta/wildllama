@@ -1646,10 +1646,14 @@ func TestManifestsTagRemovedDuringListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	refs := make(map[model.Name]namedManifestRef)
-	if err := collectManifestMatches(refs, root, paths, true); err != nil || len(refs) != 1 {
+	visit := func(n model.Name, ref namedManifestRef) error {
+		refs[n] = ref
+		return nil
+	}
+	if err := visitManifestMatches(root, paths, true, visit); err != nil || len(refs) != 1 {
 		t.Fatalf("wanted only the surviving tag, got %v, %v", refs, err)
 	}
-	if err := collectManifestMatches(refs, root, paths, false); !os.IsNotExist(err) {
+	if err := visitManifestMatches(root, paths, false, visit); !os.IsNotExist(err) {
 		t.Fatalf("strict scan must fail, got %v", err)
 	}
 }

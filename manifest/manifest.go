@@ -22,6 +22,7 @@ import (
 
 var (
 	blobFilenamePattern = regexp.MustCompile(`^sha256-[0-9a-fA-F]{64}$`)
+	manifestTempPattern = regexp.MustCompile(`^\.manifest-[0-9]+$`)
 	manifestStoreMu     sync.Mutex
 
 	// ErrNoCompatibleManifest is returned when a manifest list does not contain
@@ -269,13 +270,18 @@ func (m *Manifest) TensorLayers() []Layer {
 // even alongside an error, so callers can clean up anything derived from
 // them.
 func RemoveNamed(n model.Name) ([]string, error) {
+	// Keep the snapshot, unlink and pin release together. A concurrent
+	// publisher must not lose a replacement tag or its new download pin.
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+
 	if digest, ok, err := ResolveDigestReferenceName(n); err != nil {
 		return nil, err
 	} else if ok {
 		return removeDigestReference(digest)
 	}
 
-	candidates, err := ReferencedBlobDigestsForName(n)
+	candidates, err := referencedBlobDigestsForNameLocked(n, true)
 	if err != nil {
 		return nil, err
 	}
@@ -283,11 +289,11 @@ func RemoveNamed(n model.Name) ([]string, error) {
 	if err := removeNamedManifestPaths(n); err != nil {
 		return nil, err
 	}
-	if err := ReleaseDownloadPin(n); err != nil {
+	if err := releaseDownloadPinLocked(n); err != nil {
 		return nil, err
 	}
 
-	return RemoveUnreferencedBlobs(candidates...)
+	return removeUnreferencedBlobs(candidates...)
 }
 
 func removeDigestReference(digest string) ([]string, error) {
@@ -316,7 +322,7 @@ func removeDigestReference(digest string) ([]string, error) {
 	}
 
 	candidates = append(candidates, extraCandidates...)
-	return RemoveUnreferencedBlobs(candidates...)
+	return removeUnreferencedBlobs(candidates...)
 }
 
 // ChildManifestDigest returns the digest identifying a manifest-list child:
@@ -344,7 +350,7 @@ func removeDigestFromManifestLists(digest string) ([]string, error) {
 
 	var candidates []string
 	for n, ref := range refs {
-		data, _, parentDigest, err := readVerifiedManifest(ref.path, ref.root)
+		data, _, parentDigest, err := readVerifiedManifestLocked(ref.path, ref.root)
 		if err != nil {
 			slog.Warn("bad manifest", "name", n, "error", err)
 			continue
@@ -381,6 +387,9 @@ func removeDigestFromManifestLists(digest string) ([]string, error) {
 			if err := removeNamedManifestPaths(n); err != nil {
 				return candidates, err
 			}
+			if err := releaseDownloadPinLocked(n); err != nil {
+				return candidates, err
+			}
 			continue
 		}
 
@@ -389,7 +398,7 @@ func removeDigestFromManifestLists(digest string) ([]string, error) {
 		if err != nil {
 			return candidates, err
 		}
-		if err := WriteManifestData(n, updated); err != nil {
+		if err := writeManifestDataLocked(n, updated, true); err != nil {
 			return candidates, err
 		}
 	}
@@ -404,20 +413,34 @@ func removeNamedManifestPathsForDigest(digest string) error {
 	}
 	target := strings.TrimPrefix(digest, "sha256:")
 
-	refs, err := namedManifestRefs(true, nil)
+	removed := make(map[model.Name]struct{})
+	err = visitManifestRefs(true, nil, func(n model.Name, ref namedManifestRef) error {
+		data, _, refDigest, err := readVerifiedManifestLocked(ref.path, ref.root)
+		if err != nil {
+			slog.Warn("bad manifest", "name", n, "error", err)
+			return nil
+		}
+		if !strings.EqualFold(refDigest, target) {
+			// Only follow a receipt for a tag whose v2 version we removed.
+			if _, matched := removed[n]; !matched || filepath.Base(ref.root) != legacyDirName || !legacyAnchorForDigest(data, digest) {
+				return nil
+			}
+		}
+		if err := os.Remove(ref.path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		removed[n] = struct{}{}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	for n, ref := range refs {
-		_, _, refDigest, err := readVerifiedManifest(ref.path, ref.root)
-		if err != nil {
-			slog.Warn("bad manifest", "name", n, "error", err)
-			continue
-		}
-		if !strings.EqualFold(refDigest, target) {
-			continue
-		}
-		if err := os.Remove(ref.path); err != nil && !os.IsNotExist(err) {
+	for n := range removed {
+		if _, _, err := resolveManifestPath(n); os.IsNotExist(err) {
+			if err := releaseDownloadPinLocked(n); err != nil {
+				return err
+			}
+		} else if err != nil {
 			return err
 		}
 	}
@@ -425,10 +448,31 @@ func removeNamedManifestPathsForDigest(digest string) error {
 	return pruneManifestRoots()
 }
 
+// WriteLegacyAnchor adds a manifest layer to the compatibility copy, so
+// the copy's own digest differs. Preserve unrelated legacy versions.
+func legacyAnchorForDigest(data []byte, digest string) bool {
+	var anchor Manifest
+	if json.Unmarshal(data, &anchor) != nil {
+		return false
+	}
+	for _, l := range anchor.Layers {
+		if (l.MediaType == MediaTypeManifest || l.MediaType == MediaTypeManifestList) && SameDigest(l.Digest, digest) {
+			return true
+		}
+	}
+	return false
+}
+
 // ReferencedBlobDigestsForName returns the blob digests reachable from the
 // named manifest object as stored on disk. Manifest lists include the parent
 // list blob, every child manifest blob, and each child's config and layer blobs.
 func ReferencedBlobDigestsForName(n model.Name) ([]string, error) {
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	return referencedBlobDigestsForNameLocked(n, false)
+}
+
+func referencedBlobDigestsForNameLocked(n model.Name, includeLegacy bool) ([]string, error) {
 	if !n.IsFullyQualified() {
 		return nil, model.Unqualified(n)
 	}
@@ -438,40 +482,73 @@ func ReferencedBlobDigestsForName(n model.Name) ([]string, error) {
 		return nil, err
 	}
 
-	data, _, digest, err := readVerifiedManifest(p, root)
+	data, _, digest, err := readVerifiedManifestLocked(p, root)
 	if err != nil {
 		return nil, err
 	}
 
-	return referencedBlobDigestsForData(digest, data)
+	digests, err := referencedBlobDigestsForData(digest, data)
+	if err != nil || !includeLegacy {
+		return digests, err
+	}
+
+	// Removing a name also unlinks both legacy host spellings. Collect
+	// their candidates before any unlink, even if v2 currently hides them.
+	legacyRoot, err := Path()
+	if err != nil {
+		return nil, err
+	}
+	for _, alias := range legacyNameCandidates(n) {
+		if !legacyManifestPathSupported(alias) {
+			continue
+		}
+		path := filepath.Join(legacyRoot, alias.Filepath())
+		if path == p {
+			continue
+		}
+		data, _, digest, err := readVerifiedManifestLocked(path, legacyRoot)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		extra, err := referencedBlobDigestsForData(digest, data)
+		if err != nil {
+			return nil, err
+		}
+		digests = append(digests, extra...)
+	}
+	return digests, nil
 }
 
 // retainedBlobDigestsLocked returns the complete set of blob digests reachable from
 // all named manifest objects in the local store.
 func retainedBlobDigestsLocked(excludePin ...model.Name) (map[string]struct{}, error) {
-	refs, err := namedManifestRefs(false, nil)
-	if err != nil {
-		return nil, err
-	}
-
 	retained, err := downloadPinnedBlobsLocked(excludePin...)
 	if err != nil {
 		return nil, err
 	}
-	for n, ref := range refs {
+	// Listing returns one winner per logical tag. Cleanup must also keep
+	// shards needed by a shadowed legacy version or public-host alias.
+	err = visitManifestRefs(false, nil, func(n model.Name, ref namedManifestRef) error {
 		data, _, digest, err := readVerifiedManifestLocked(ref.path, ref.root)
 		if err != nil {
-			return nil, fmt.Errorf("cannot verify references for %s: %w", n, err)
+			return fmt.Errorf("cannot verify references for %s: %w", n, err)
 		}
 
 		digests, err := referencedBlobDigestsForData(digest, data)
 		if err != nil {
-			return nil, fmt.Errorf("cannot verify references for %s: %w", n, err)
+			return fmt.Errorf("cannot verify references for %s: %w", n, err)
 		}
 
 		for _, digest := range digests {
 			retained[digest] = struct{}{}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return retained, nil
@@ -811,26 +888,7 @@ func SelectManifestReferenceForRunner(manifests []Manifest, runner string) (*Man
 }
 
 func selectManifestWithPreferences(manifests []Manifest, preferences []string) (*Manifest, error) {
-	for _, runner := range preferences {
-		child, err := selectManifestReferenceWithPreferences(manifests, []string{runner})
-		if err != nil {
-			if errors.Is(err, ErrNoCompatibleManifest) {
-				continue
-			}
-			return nil, err
-		}
-
-		resolved, ok, err := resolveLocalManifestReference(child)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			resolved.selectedRunner = child.Runner
-			return resolved, nil
-		}
-	}
-
-	return nil, fmt.Errorf("%w for runners: %s", ErrNoCompatibleManifest, strings.Join(preferences, ", "))
+	return selectManifestCandidate(manifests, preferences, true)
 }
 
 // ResolveManifestReference resolves a manifest-list child to its full local
@@ -863,6 +921,10 @@ func resolveLocalManifestReference(child *Manifest) (*Manifest, bool, error) {
 }
 
 func selectManifestReferenceWithPreferences(manifests []Manifest, preferences []string) (*Manifest, error) {
+	return selectManifestCandidate(manifests, preferences, false)
+}
+
+func selectManifestCandidate(manifests []Manifest, preferences []string, local bool) (*Manifest, error) {
 	for _, runner := range preferences {
 		for i := range manifests {
 			if manifests[i].MediaType != "" && manifests[i].MediaType != MediaTypeManifest {
@@ -879,7 +941,19 @@ func selectManifestReferenceWithPreferences(manifests []Manifest, preferences []
 					child.digest = fmt.Sprintf("%x", sum)
 				}
 				child.Runner = canonicalRunner(child.Runner)
-				return &child, nil
+				if !local {
+					return &child, nil
+				}
+				// A partial list may have another installed variant for this
+				// runner. Only absent blobs can be skipped, never corrupt ones.
+				resolved, ok, err := resolveLocalManifestReference(&child)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					resolved.selectedRunner = child.Runner
+					return resolved, nil
+				}
 			}
 		}
 	}
@@ -1864,24 +1938,33 @@ type namedManifestRef struct {
 
 func namedManifestRefs(continueOnError bool, target *model.Name) (map[model.Name]namedManifestRef, error) {
 	refs := make(map[model.Name]namedManifestRef)
-
-	manifestsV2, err := V2Path()
+	err := visitManifestRefs(continueOnError, target, func(n model.Name, ref namedManifestRef) error {
+		if _, ok := refs[n]; !ok {
+			refs[n] = ref
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if err := collectManifestRefs(refs, manifestsV2, continueOnError, target); err != nil {
-		return nil, err
-	}
-
-	manifests, err := Path()
-	if err != nil {
-		return nil, err
-	}
-	if err := collectManifestRefs(refs, manifests, continueOnError, target); err != nil {
-		return nil, err
-	}
-
 	return refs, nil
+}
+
+func visitManifestRefs(continueOnError bool, target *model.Name, visit func(model.Name, namedManifestRef) error) error {
+	for _, getRoot := range []func() (string, error){V2Path, Path} {
+		root, err := getRoot()
+		if err != nil {
+			return err
+		}
+		matches, err := manifestPaths(root, target, continueOnError)
+		if err != nil {
+			return err
+		}
+		if err := visitManifestMatches(root, matches, continueOnError, visit); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Enumerate literal paths: the store directory itself may contain brackets.
@@ -1936,16 +2019,13 @@ func manifestPaths(root string, target *model.Name, continueOnError bool) ([]str
 	return paths, nil
 }
 
-func collectManifestRefs(refs map[model.Name]namedManifestRef, root string, continueOnError bool, target *model.Name) error {
-	matches, err := manifestPaths(root, target, continueOnError)
-	if err != nil {
-		return err
-	}
-	return collectManifestMatches(refs, root, matches, continueOnError)
-}
-
-func collectManifestMatches(refs map[model.Name]namedManifestRef, root string, matches []string, continueOnError bool) error {
+func visitManifestMatches(root string, matches []string, continueOnError bool, visit func(model.Name, namedManifestRef) error) error {
 	for _, match := range matches {
+		// An interrupted atomic replacement can leave a staging file here.
+		// It is never a valid tag, and may still belong to an active writer.
+		if manifestTempPattern.MatchString(filepath.Base(match)) {
+			continue
+		}
 		fi, err := os.Lstat(match)
 		// A rename or deletion between ReadDir and Lstat should not break
 		// /api/tags. Strict callers such as pruning still need a full snapshot.
@@ -1975,12 +2055,9 @@ func collectManifestMatches(refs map[model.Name]namedManifestRef, root string, m
 				continue
 			}
 
-			n = normalizeLogicalName(n)
-			if _, ok := refs[n]; ok {
-				continue
+			if err := visit(normalizeLogicalName(n), namedManifestRef{path: match, root: root}); err != nil {
+				return err
 			}
-
-			refs[n] = namedManifestRef{path: match, root: root}
 		}
 	}
 

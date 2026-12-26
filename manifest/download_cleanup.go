@@ -42,14 +42,11 @@ func DiscardDownload(name model.Name) (result DownloadCleanup, err error) {
 	}
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
-	pinPath := downloadPinPath(name)
-	info, err := os.Lstat(pinPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return result, nil
-	}
-	if err != nil {
+	name, info, err := findDownloadPinLocked(name)
+	if err != nil || info == nil {
 		return result, err
 	}
+	pinPath := downloadPinPath(name)
 	if !info.Mode().IsRegular() || info.Size() > maxDownloadPinBytes {
 		return result, errors.New("invalid download metadata")
 	}

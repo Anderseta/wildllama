@@ -38,6 +38,7 @@ const (
 type Qwen3Parser struct {
 	state                  qwen3ParserState
 	buffer                 strings.Builder
+	utf8Tail               qwenUTF8Tail
 	toolScan               qwenJSONToolScan
 	tools                  []api.Tool
 	callIndex              int
@@ -73,6 +74,7 @@ func (p *Qwen3Parser) PreservedTokens() []string {
 func (p *Qwen3Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
 	p.buffer.Reset()
+	p.utf8Tail = ""
 	p.toolScan = qwenJSONToolScan{}
 	p.callIndex = 0
 
@@ -114,6 +116,7 @@ type qwen3EventThinkingContent struct {
 func (qwen3EventThinkingContent) isQwen3Event() {}
 
 func (p *Qwen3Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	if p.buffer.Len() == 0 && plainQwenDelta(s) {
 		if p.state == qwen3ParserStateCollectingContent {
 			return s, "", nil, nil
@@ -432,7 +435,7 @@ func parseQwen3ToolCall(raw qwen3EventRawToolCall, tools []api.Tool) (api.ToolCa
 		return api.ToolCall{}, fmt.Errorf("failed to parse JSON: %w", err)
 	}
 
-	if parsed.Name == "" {
+	if strings.TrimSpace(parsed.Name) == "" {
 		return api.ToolCall{}, fmt.Errorf("empty function name")
 	}
 

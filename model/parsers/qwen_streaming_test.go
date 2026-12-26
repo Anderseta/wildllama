@@ -4,9 +4,80 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 )
+
+func TestQwenUTF8StreamBoundaries(t *testing.T) {
+	const answer = "olá 🙂"
+	const thought = "分解ação"
+	const gap = "\u3000\u00a0"
+	const xmlCall = "<tool_call><function=write><parameter=x>東京</parameter></function></tool_call>"
+	const jsonCall = `<tool_call>{"name":"write","arguments":{"x":"東京"}}</tool_call>`
+	for _, tt := range []struct{ name, prefix, reasoning, call string }{
+		{"qwen3.5", gap + "<think>" + gap, thought, xmlCall},
+		{"qwen3-coder", "", "", xmlCall},
+		{"qwen3-thinking", gap + "<think>" + gap, thought, jsonCall},
+		{"qwen3", "", "", jsonCall},
+		{"qwen3-vl-thinking", "", thought, jsonCall},
+		{"qwen3-vl-instruct", "", "", jsonCall},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			input := answer + gap + tt.call + gap + "ok"
+			if tt.reasoning != "" {
+				input = tt.prefix + tt.reasoning + gap + "</think>" + gap + input
+			}
+			for _, size := range []int{1, 2, 3, 5, len(input)} {
+				p := ParserForName(tt.name)
+				p.Init(nil, nil, nil)
+				var text, reasoning strings.Builder
+				var calls []api.ToolCall
+				for i := 0; i < len(input); i += size {
+					end := min(i+size, len(input))
+					c, th, got, err := p.Add(input[i:end], end == len(input))
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Each streamed chunk is encoded into JSON independently.
+					if !utf8.ValidString(c) || !utf8.ValidString(th) {
+						t.Fatalf("size %d, byte %d: invalid UTF-8 content=%q reasoning=%q", size, i, c, th)
+					}
+					text.WriteString(c)
+					reasoning.WriteString(th)
+					calls = append(calls, got...)
+				}
+				if text.String() != answer+"ok" || reasoning.String() != tt.reasoning || len(calls) != 1 {
+					t.Fatalf("size %d: text=%q reasoning=%q calls=%v", size, text.String(), reasoning.String(), calls)
+				}
+				if value, _ := calls[0].Function.Arguments.Get("x"); value != "東京" {
+					t.Fatalf("size %d: value=%v", size, value)
+				}
+			}
+		})
+	}
+}
+
+func TestQwenUTF8TailOnEOFAndReuse(t *testing.T) {
+	for _, name := range []string{"qwen3.5", "qwen3-coder", "qwen3-thinking", "qwen3-vl-thinking"} {
+		t.Run(name, func(t *testing.T) {
+			p := ParserForName(name)
+			p.Init(nil, nil, nil)
+			if c, th, _, err := p.Add("\xf0\x9f", false); c+th != "" || err != nil {
+				t.Fatalf("premature output: %q %q %v", c, th, err)
+			}
+			if c, th, _, err := p.Add("", true); c+th != "\xf0\x9f" || err != nil {
+				t.Fatalf("lost partial bytes at EOF: %q %q %v", c, th, err)
+			}
+			p.Init(nil, nil, nil)
+			p.Add("\xf0", false)
+			p.Init(nil, nil, nil)
+			if c, th, _, err := p.Add("fresh", true); c+th != "fresh" || err != nil {
+				t.Fatalf("previous stream escaped Init: %q %q %v", c, th, err)
+			}
+		})
+	}
+}
 
 func TestQwenLiteralToolDelimiters(t *testing.T) {
 	for _, name := range []string{"qwen3", "qwen3-vl-instruct", "qwen3-coder", "qwen3.5"} {
@@ -48,6 +119,13 @@ func TestQwenLiteralToolDelimiters(t *testing.T) {
 
 func TestQwenMalformedToolDelimiterAndReuse(t *testing.T) {
 	for _, test := range []struct{ name, bad, good string }{
+		{"qwen3", `{"name":"  ","arguments":{}}`, `{"name":"ok","arguments":{}}`},
+		{"qwen3-vl-instruct", `{"arguments":{}}`, `{"name":"ok","arguments":{}}`},
+		{"qwen3-vl-instruct", `null`, `{"name":"ok","arguments":{}}`},
+		{"qwen3-vl-thinking", `{"name":"  ","arguments":{}}`, `{"name":"ok","arguments":{}}`},
+		{"qwen3-coder", "<function=write><parameter>missing</parameter></function>", "<function=ok></function>"},
+		{"qwen3.5", "<function=write><parameter= >empty</parameter></function>", "<function=ok></function>"},
+		{"qwen3.5", "<function=write><parameter=x>first</parameter><parameter=x>last</parameter></function>", "<function=ok></function>"},
 		{"qwen3", `{"name":"read","arguments":{"value":"unclosed`, `{"name":"ok","arguments":{}}`},
 		{"qwen3-vl-instruct", `{"name":"read","arguments":{"value":"unclosed`, `{"name":"ok","arguments":{}}`},
 		{"qwen3-coder", "<function=read><parameter=value>unclosed", "<function=ok></function>"},

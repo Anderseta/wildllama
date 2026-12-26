@@ -214,27 +214,54 @@ func (v *imageService) applyVideoSource(p *videoProfile, mode, id string, includ
 // Detaching a draft blocks new requests, but an existing paused job keeps the
 // original file. Validate that file and its metadata in both cases.
 func (v *imageService) preparedVideoSource(id string) (imagegen.VideoSource, error) {
+	meta, _, err := v.inspectVideoSource(id, false)
+	return meta, err
+}
+
+var errChangedVideoSource = errors.New("vídeo preparado indisponível ou alterado. Selecione o arquivo novamente")
+
+// Cleanup can resume after deleting the video or its sidecar. Never treat a
+// surviving file with missing or mismatched metadata as an abandoned draft.
+func (v *imageService) inspectVideoSource(id string, cleanup bool) (imagegen.VideoSource, os.FileInfo, error) {
 	var meta storedVideoSource
 	if !imageSafeID(id) {
-		return imagegen.VideoSource{}, errors.New("identificador de vídeo inválido")
+		return imagegen.VideoSource{}, nil, errors.New("identificador de vídeo inválido")
 	}
 	file := v.sourcePath(id)
-	unavailable := errors.New("vídeo preparado indisponível ou alterado. Selecione o arquivo novamente")
+	if dir, err := os.Lstat(filepath.Dir(file)); err != nil || !dir.IsDir() || dir.Mode()&os.ModeSymlink != 0 {
+		if cleanup && os.IsNotExist(err) {
+			return imagegen.VideoSource{}, nil, nil
+		}
+		return imagegen.VideoSource{}, nil, errChangedVideoSource
+	}
+	sidecar, err := os.Lstat(file + ".json")
+	if cleanup && os.IsNotExist(err) {
+		if _, err := os.Lstat(file); os.IsNotExist(err) {
+			return imagegen.VideoSource{}, nil, nil
+		}
+	}
+	if err != nil || !sidecar.Mode().IsRegular() {
+		return imagegen.VideoSource{}, nil, errChangedVideoSource
+	}
 	metadata, err := os.Open(file + ".json")
 	if err != nil {
-		return imagegen.VideoSource{}, unavailable
+		return imagegen.VideoSource{}, nil, errChangedVideoSource
 	}
 	defer metadata.Close()
-	if readImageLibraryRecord(metadata, 64<<10, &meta) != nil || meta.ID != id || meta.Frames < 5 || meta.Width <= 0 || meta.Height <= 0 {
-		return imagegen.VideoSource{}, unavailable
+	if readImageLibraryRecord(metadata, 64<<10, &meta) != nil || meta.ID != id ||
+		(!cleanup && (meta.Frames < 5 || meta.Width <= 0 || meta.Height <= 0)) {
+		return imagegen.VideoSource{}, nil, errChangedVideoSource
 	}
 	info, err := os.Lstat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 ||
+	if cleanup && os.IsNotExist(err) {
+		return meta.VideoSource, nil, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || (!cleanup && info.Size() == 0) ||
 		(meta.Bytes != 0 && meta.Bytes != info.Size()) ||
 		(meta.ModifiedNS != 0 && meta.ModifiedNS != info.ModTime().UnixNano()) {
-		return imagegen.VideoSource{}, unavailable
+		return imagegen.VideoSource{}, nil, errChangedVideoSource
 	}
-	return meta.VideoSource, nil
+	return meta.VideoSource, info, nil
 }
 
 func (v *imageService) releaseVideoSourceLocked(id string) {
@@ -252,6 +279,9 @@ func (v *imageService) releaseVideoSourceLocked(id string) {
 	}
 	// A detached source may still be needed by a pending or paused request.
 	if marker, err := os.Lstat(f + ".detached"); err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
+		return
+	}
+	if _, _, err := v.inspectVideoSource(id, true); err != nil {
 		return
 	}
 	v.videoHistoryCache.Forget(id)
@@ -289,7 +319,11 @@ func (v *imageService) detachVideoSource(id string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	f := v.sourcePath(id)
-	if _, err := os.Stat(f + ".json"); err == nil {
+	meta, _, err := v.inspectVideoSource(id, true)
+	if err != nil {
+		return err
+	}
+	if meta.ID != "" {
 		marker, err := os.OpenFile(f+".detached", os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 		if errors.Is(err, os.ErrExist) {
 			// A repeated detach is idempotent. Don't overwrite a different file.
@@ -301,8 +335,6 @@ func (v *imageService) detachVideoSource(id string) error {
 		} else if err := marker.Close(); err != nil {
 			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
 	v.releaseVideoSourceLocked(id)
 	return nil
@@ -318,17 +350,33 @@ func (s *Server) videoSourceHandler(c *gin.Context) {
 	f := v.sourcePath(id)
 	if c.Request.Method == http.MethodDelete {
 		if err := v.detachVideoSource(id); err != nil {
+			if errors.Is(err, errChangedVideoSource) {
+				c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+				return
+			}
 			c.JSON(500, gin.H{"error": err.Error()})
 			return
 		}
 		c.Status(204)
 		return
 	}
-	if _, err := v.preparedVideoSource(id); err != nil {
+	_, before, err := v.inspectVideoSource(id, false)
+	if err != nil {
+		c.Status(404)
+		return
+	}
+	file, err := os.Open(f)
+	if err != nil {
+		c.Status(404)
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(before, info) || before.Size() != info.Size() || !before.ModTime().Equal(info.ModTime()) {
 		c.Status(404)
 		return
 	}
 	c.Header("Content-Type", "video/webm")
 	c.Header("Cache-Control", "no-store")
-	c.File(f)
+	http.ServeContent(c.Writer, c.Request, filepath.Base(f), info.ModTime(), file)
 }

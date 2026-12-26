@@ -28,6 +28,18 @@ func downloadPinPath(name model.Name) string {
 	return filepath.Join(envconfig.Models(), "metadata", fmt.Sprintf("download-pin-%x.json", key))
 }
 
+// Keep using the existing spelling when a download is resumed through
+// the other public host. The pin's recorded owner must match its filename.
+func findDownloadPinLocked(name model.Name) (model.Name, os.FileInfo, error) {
+	for _, alias := range legacyNameCandidates(name) {
+		info, err := os.Lstat(downloadPinPath(alias))
+		if !errors.Is(err, os.ErrNotExist) {
+			return alias, info, err
+		}
+	}
+	return name, nil, nil
+}
+
 func PinDownload(name model.Name, digests []string) error {
 	if !name.IsFullyQualified() || !name.IsValid() {
 		return errors.New("invalid model download pin")
@@ -36,16 +48,24 @@ func PinDownload(name model.Name, digests []string) error {
 		return ErrDownloadPinTooLarge
 	}
 	seen := map[string]struct{}{}
-	pin := downloadPin{Model: name.String(), Digests: []string{}}
+	pin := downloadPin{Digests: []string{}}
 	for _, digest := range digests {
 		if err := ValidateDigest(digest); err != nil {
 			return err
 		}
+		digest = NormalizeDigest(digest)
 		if _, ok := seen[digest]; !ok {
 			pin.Digests = append(pin.Digests, digest)
 			seen[digest] = struct{}{}
 		}
 	}
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	name, _, err := findDownloadPinLocked(name)
+	if err != nil {
+		return err
+	}
+	pin.Model = name.String()
 	data, err := json.Marshal(pin)
 	if err != nil {
 		return err
@@ -53,8 +73,6 @@ func PinDownload(name model.Name, digests []string) error {
 	if len(data) > maxDownloadPinBytes {
 		return ErrDownloadPinTooLarge
 	}
-	manifestStoreMu.Lock()
-	defer manifestStoreMu.Unlock()
 	path := downloadPinPath(name)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
@@ -81,11 +99,17 @@ func PinDownload(name model.Name, digests []string) error {
 func ReleaseDownloadPin(name model.Name) error {
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
-	err := os.Remove(downloadPinPath(name))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	return releaseDownloadPinLocked(name)
+}
+
+func releaseDownloadPinLocked(name model.Name) error {
+	// Pins from older downloads may use either spelling of the public host.
+	for _, alias := range legacyNameCandidates(name) {
+		if err := os.Remove(downloadPinPath(alias)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
-	return err
+	return nil
 }
 
 func DownloadPinnedBlobs() (map[string]struct{}, error) {

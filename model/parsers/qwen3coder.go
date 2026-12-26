@@ -33,6 +33,7 @@ const (
 type Qwen3CoderParser struct {
 	state                qwenParserState
 	acc                  strings.Builder
+	utf8Tail             qwenUTF8Tail
 	tools                []api.Tool
 	callIndex            int
 	toolCloseSearchStart int
@@ -61,12 +62,38 @@ func (p *Qwen3CoderParser) PreservedTokens() []string {
 
 func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.acc.Reset()
+	p.utf8Tail = ""
 	p.state = qwenParserState_LookingForToolStart
 	p.toolCloseSearchStart = 0
 	p.parameterScanStart, p.parameterDepth = 0, 0
 	p.tools = tools
 	p.callIndex = 0
 	return tools // Qwen doesn't modify tools
+}
+
+// JSON encodes each streamed delta separately, replacing split runes with
+// U+FFFD. Hold at most three bytes until the next chunk, before looking for
+// whitespace or tags. At EOF pass through any remaining bytes as before.
+type qwenUTF8Tail string
+
+func (tail *qwenUTF8Tail) complete(s string, done bool) string {
+	if *tail != "" {
+		s = string(*tail) + s
+		*tail = ""
+	}
+	if done || s == "" || s[len(s)-1] < utf8.RuneSelf {
+		return s
+	}
+	for i := len(s) - 1; i >= max(0, len(s)-utf8.UTFMax+1); i-- {
+		if utf8.RuneStart(s[i]) {
+			if !utf8.FullRuneInString(s[i:]) {
+				*tail = qwenUTF8Tail(strings.Clone(s[i:]))
+				return s[:i]
+			}
+			break
+		}
+	}
+	return s
 }
 
 // The Qwen formats can emit ordinary text directly when there is no pending
@@ -105,6 +132,7 @@ func splitQwenTextDelta(buf *strings.Builder, chunk string) (string, bool) {
 }
 
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	if p.state == qwenParserState_LookingForToolStart && p.acc.Len() == 0 && plainQwenDelta(s) {
 		return s, "", nil, nil
 	}
@@ -361,6 +389,13 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 
 	toolCall.Function.Arguments = api.NewToolCallFunctionArguments()
 	for _, parameter := range functionCall.Parameters {
+		if strings.TrimSpace(parameter.Name) == "" {
+			return api.ToolCall{}, fmt.Errorf("empty parameter name in qwen tool call")
+		}
+		if _, exists := toolCall.Function.Arguments.Get(parameter.Name); exists {
+			return api.ToolCall{}, fmt.Errorf("duplicate parameter in qwen tool call")
+		}
+
 		// Look up the parameter type if we found the tool
 		var paramType api.PropertyType
 		if matchedTool != nil && matchedTool.Function.Parameters.Properties != nil {
@@ -440,8 +475,10 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 		// Otherwise try other types
 	}
 
-	// Try integer
-	if typeSet["integer"] {
+	// Preserve integers before any conversion to binary64. Even an exactly
+	// representable power of two can be rounded on the wire by JSON's shortest
+	// float formatting when it exceeds int64.
+	if typeSet["integer"] || typeSet["number"] {
 		if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
 			// Return as int if it fits in int32, otherwise int64
 			if i >= math.MinInt32 && i <= math.MaxInt32 {
@@ -449,23 +486,26 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 			}
 			return i
 		}
+		if len(raw) >= 19 && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') &&
+			!strings.ContainsAny(raw, ".eE") && json.Valid([]byte(raw)) {
+			return api.ToolArgumentNumbers(json.Number(raw))
+		}
 		// If integer is the only type and parsing failed, fall back to string
-		if len(paramType) == 1 {
+		if !typeSet["number"] && len(paramType) == 1 {
 			return raw
 		}
 	}
 
 	// Try number (float)
 	if typeSet["number"] {
-		// Preserve integer literals exactly before float64 rounding, including
-		// integers above 2^53 that are still representable as int64.
-		if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
-			if i >= math.MinInt32 && i <= math.MaxInt32 {
-				return int(i)
-			}
-			return i
-		}
 		if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			// Match the API's handling of long mantissas and underflow. Keep
+			// the usual coercion rules for short, ordinary decimal arguments.
+			if (len(raw) >= 16 || math.Abs(f) < 0x1p-1022) && json.Valid([]byte(raw)) {
+				if exact, ok := api.ToolArgumentNumbers(json.Number(raw)).(json.Number); ok {
+					return exact
+				}
+			}
 			// If the number has no decimal part, return as int (matching reference)
 			// only inside int64's range. Its upper boundary is exclusive because
 			// float64(math.MaxInt64) rounds up to 2^63.
@@ -487,8 +527,8 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	// Try array
 	if typeSet["array"] {
 		var arr []any
-		if err := json.Unmarshal([]byte(raw), &arr); err == nil {
-			return arr
+		if decodeTypedToolJSON(raw, &arr) {
+			return api.ToolArgumentNumbers(arr)
 		}
 		// If array is the only type and parsing failed, fall back to string
 		if len(paramType) == 1 {
@@ -499,8 +539,8 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	// Try object
 	if typeSet["object"] {
 		var obj map[string]any
-		if err := json.Unmarshal([]byte(raw), &obj); err == nil {
-			return obj
+		if decodeTypedToolJSON(raw, &obj) {
+			return api.ToolArgumentNumbers(obj)
 		}
 		// If object is the only type and parsing failed, fall back to string
 		if len(paramType) == 1 {
@@ -518,6 +558,15 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	// to parse the value as a python literal, but we purposefully don't support
 	// that
 	return raw
+}
+
+// Keep numeric literals intact until they can be normalized like JSON tool
+// arguments. Decode reads just one value, so also reject trailing non-JSON
+// whitespace or a second value, as json.Unmarshal would.
+func decodeTypedToolJSON(raw string, dst any) bool {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(dst) == nil && strings.TrimLeft(raw[dec.InputOffset():], " \t\n\r") == ""
 }
 
 var qwenXMLTagRegex = regexp.MustCompile(`</?(?:function|parameter)(?:\s+name="[^"<]*"|=[^<>]+)?>`)

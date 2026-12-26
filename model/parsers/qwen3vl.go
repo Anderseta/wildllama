@@ -3,6 +3,7 @@ package parsers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"unicode"
@@ -27,6 +28,7 @@ const (
 type Qwen3VLParser struct {
 	state              qwenParserState
 	buffer             strings.Builder
+	utf8Tail           qwenUTF8Tail
 	toolScan           qwenJSONToolScan
 	tools              []api.Tool
 	callIndex          int
@@ -73,6 +75,7 @@ func (p *Qwen3VLParser) setInitialState(lastMessage *api.Message) {
 
 func (p *Qwen3VLParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.buffer.Reset()
+	p.utf8Tail = ""
 	p.toolScan = qwenJSONToolScan{}
 	p.tools = tools
 	p.callIndex = 0
@@ -87,6 +90,7 @@ type qwenEventThinkingContent struct {
 func (qwenEventThinkingContent) isQwenEvent() {}
 
 func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	if p.buffer.Len() == 0 && plainQwenDelta(s) {
 		switch p.state {
 		case CollectingContent:
@@ -308,6 +312,9 @@ func parseJSONToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall
 	var toolCallFunction api.ToolCallFunction
 	if err := json.Unmarshal([]byte(raw.raw), &toolCallFunction); err != nil {
 		return api.ToolCall{}, err
+	}
+	if strings.TrimSpace(toolCallFunction.Name) == "" {
+		return api.ToolCall{}, errors.New("empty function name")
 	}
 
 	toolCall := api.ToolCall{}

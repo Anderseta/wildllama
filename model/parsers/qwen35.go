@@ -29,8 +29,9 @@ const (
 type Qwen35Parser struct {
 	toolParser Qwen3CoderParser
 
-	state  qwen35ParserState
-	buffer strings.Builder
+	state    qwen35ParserState
+	buffer   strings.Builder
+	utf8Tail qwenUTF8Tail
 	// Some checkpoints may emit an explicit leading <think> even when the
 	// prompt already opened thinking. Strip at most one such tag.
 	allowLeadingThinkOpenTag bool
@@ -63,6 +64,7 @@ func (p *Qwen35Parser) PreservedTokens() []string {
 
 func (p *Qwen35Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.buffer.Reset()
+	p.utf8Tail = ""
 	p.toolParser = Qwen3CoderParser{}
 	p.toolParser.Init(tools, nil, nil)
 
@@ -102,6 +104,7 @@ type qwen35EventThinkingContent struct {
 func (qwen35EventThinkingContent) isQwen35Event() {}
 
 func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	// After thinking ends, the tool parser owns the remaining stream, including
 	// an empty terminal chunk that must drain its buffered content.
 	if p.state == qwen35ParserStateCollectingContent && p.buffer.Len() == 0 {
@@ -241,15 +244,16 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 		if toolOpen >= 0 && (thinkingClose < 0 || toolOpen < thinkingClose) {
 			// Some checkpoints omit </think> before a tool call. Once its opener
 			// appears, later thinking tags belong to the tool payload.
-			thinking, tooling := p.splitAtTag(qwen35ToolCallOpenTag, true)
+			thinking := strings.TrimRightFunc(acc[:toolOpen], unicode.IsSpace)
 			if thinking != "" {
 				events = append(events, qwen35EventThinkingContent{content: thinking})
 			}
+			// A truncated call is returned as text. Keep its original formatting
+			// whether or not the whitespace after the opener shares this chunk.
+			events = append(events, qwen35EventContent{content: acc[toolOpen:]})
 			p.buffer.Reset()
-			p.buffer.WriteString(qwen35ToolCallOpenTag)
-			p.buffer.WriteString(tooling)
 			p.state = qwen35ParserStateCollectingContent
-			return events, true
+			return events, false
 		}
 
 		if thinkingClose >= 0 {

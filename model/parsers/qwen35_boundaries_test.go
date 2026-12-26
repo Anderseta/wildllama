@@ -69,11 +69,19 @@ func TestQwen35TerminalThinkingTail(t *testing.T) {
 }
 
 func TestQwen35MissingThinkingCloseWithTruncatedTool(t *testing.T) {
-	parser := ParserForName("qwen3.5")
-	parser.Init(nil, nil, &api.ThinkValue{Value: true})
-	input := "Vou gravar<tool_call><function=write><parameter=content>literal <"
-	content, thinking, calls, err := parser.Add(input, true)
-	if err != nil || thinking != "Vou gravar" || content != strings.TrimPrefix(input, "Vou gravar") || len(calls) != 0 {
-		t.Fatalf("truncated tool crossed thinking boundary: content=%q, thinking=%q, calls=%v, err=%v", content, thinking, calls, err)
+	const thought = "Vou gravar"
+	const partial = "<tool_call>\r\n  <function=write><parameter=content>literal <"
+	const input = thought + partial
+	for split := 0; split <= len(input); split++ {
+		parser := ParserForName("qwen3.5")
+		parser.Init(nil, nil, &api.ThinkValue{Value: true})
+		c1, th1, calls1, err := parser.Add(input[:split], false)
+		if err != nil || len(calls1) != 0 {
+			t.Fatalf("split %d: early call %v or error %v", split, calls1, err)
+		}
+		c2, th2, calls2, err := parser.Add(input[split:], true)
+		if err != nil || th1+th2 != thought || c1+c2 != partial || len(calls2) != 0 {
+			t.Fatalf("split %d: content=%q, thinking=%q, calls=%v, err=%v", split, c1+c2, th1+th2, calls2, err)
+		}
 	}
 }

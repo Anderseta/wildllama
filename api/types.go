@@ -321,7 +321,7 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 		if err := dec.Decode(&value); err != nil {
 			return err
 		}
-		args.Set(key.(string), toolArgumentNumbers(value))
+		args.Set(key.(string), ToolArgumentNumbers(value))
 	}
 	if _, err := dec.Token(); err != nil {
 		return err
@@ -333,9 +333,10 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Keep the float64 representation expected by existing renderers for ordinary
-// numbers. High-precision literals must survive the tool call and its replay.
-func toolArgumentNumbers(value any) any {
+// ToolArgumentNumbers normalizes values decoded with json.Decoder.UseNumber
+// for tool calls and replay. It keeps ordinary numbers as float64 and retains
+// high-precision literals. Nested slices and maps are updated in place.
+func ToolArgumentNumbers(value any) any {
 	switch v := value.(type) {
 	case json.Number:
 		s := v.String()
@@ -373,11 +374,11 @@ func toolArgumentNumbers(value any) any {
 		return v
 	case []any:
 		for i, item := range v {
-			v[i] = toolArgumentNumbers(item)
+			v[i] = ToolArgumentNumbers(item)
 		}
 	case map[string]any:
 		for key, item := range v {
-			v[key] = toolArgumentNumbers(item)
+			v[key] = ToolArgumentNumbers(item)
 		}
 	}
 	return value
