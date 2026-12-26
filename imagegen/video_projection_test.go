@@ -3,6 +3,7 @@ package imagegen
 import (
 	"encoding/binary"
 	"math"
+	"os/exec"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -59,6 +60,22 @@ func TestLiveProjectionRejectsOversizedOrTruncatedSamples(t *testing.T) {
 	require.Nil(t, projectVideoStrip(data))
 }
 
+func TestLiveProjectionIncludesImportedPrefixInFrameLimit(t *testing.T) {
+	v := VideoOptions{Frames: 56, FPS: 24, Long: &LongVideoOptions{Enabled: true, Seconds: 300, Window: 73, Overlap: 56, Method: "motion"}}
+	require.NoError(t, v.WithSource(VideoSource{ID: "clip", Frames: 100}, false))
+	require.NoError(t, v.ValidateFor(Profile{ModelID: MiniMaxVideoT2V, Width: 64, Height: 64}))
+	data := make([]byte, projectionBytes)
+	projectionFixture(data, 1, 1, 2)
+	binary.LittleEndian.PutUint32(data[16:], uint32(v.Windows()))
+	binary.LittleEndian.PutUint32(data[28:], uint32(v.NativeFrames()-17))
+	binary.LittleEndian.PutUint32(data[32:], uint32(v.OutputFrames()))
+	strip := projectVideoStrip(data)
+	require.NotNil(t, strip)
+	require.Equal(t, 7256, strip.End)
+	binary.LittleEndian.PutUint32(data[32:], 7257)
+	require.Nil(t, projectVideoStrip(data))
+}
+
 func TestLiveProjectionReopenAndRetry(t *testing.T) {
 	p := NewVideoProjection()
 	if p == nil {
@@ -86,6 +103,24 @@ func TestLiveProjectionReopenAndRetry(t *testing.T) {
 	require.Nil(t, p.Next(false))
 	publish()
 	require.NotNil(t, p.Next(false))
+}
+
+func TestLiveProjectionCloseDuringHandoff(t *testing.T) {
+	p := NewVideoProjection()
+	if p == nil {
+		t.Skip("anonymous mapping unavailable")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.pass(&exec.Cmd{})
+	}()
+	p.Close()
+	<-done
+	cmd := &exec.Cmd{}
+	p.pass(cmd)
+	require.Empty(t, cmd.Env)
+	require.Empty(t, cmd.ExtraFiles)
 }
 
 func TestLiveProjectionPlanarRGBWithTrimmedTail(t *testing.T) {

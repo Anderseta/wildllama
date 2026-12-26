@@ -204,7 +204,7 @@ func shouldRetryUpload(err error) bool {
 }
 
 func uploadRemoteSourceFileOnce(ctx context.Context, client *api.Client, f remoteSourceFile, transferred *atomic.Int64, bar *progress.Bar) error {
-	exists, err := client.HeadBlob(ctx, f.digest)
+	exists, err := client.HeadBlobWithSize(ctx, f.digest, f.size)
 	if err != nil {
 		return fmt.Errorf("HEAD check %s: %w", f.logical, err)
 	}
@@ -231,7 +231,7 @@ func uploadRemoteSourceFileOnce(ctx context.Context, client *api.Client, f remot
 			}
 		},
 	}
-	if err := client.CreateBlob(ctx, f.digest, pr); err != nil {
+	if err := client.CreateBlobWithSize(ctx, f.digest, pr, f.size); err != nil {
 		if bar != nil {
 			bar.Set(transferred.Add(-blobTransferred.Load()))
 		}

@@ -149,6 +149,12 @@ func (c *Client) request(ctx context.Context, method, path string, reqData any, 
 	if err != nil {
 		return nil, err
 	}
+	if upload, ok := reqBody.(sizedBlobReader); ok {
+		request.ContentLength = upload.size
+		if upload.size == 0 {
+			request.Body = http.NoBody
+		}
+	}
 
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", accept)
@@ -590,20 +596,57 @@ func (c *Client) Embeddings(ctx context.Context, req *EmbeddingRequest) (*Embedd
 // CreateBlob creates a blob from a file on the server. digest is the
 // expected SHA256 digest of the file, and r represents the file.
 func (c *Client) CreateBlob(ctx context.Context, digest string, r io.Reader) error {
-	return c.do(ctx, http.MethodPost, fmt.Sprintf("/api/blobs/%s", digest), r, nil)
+	resp, err := c.request(ctx, http.MethodPost, fmt.Sprintf("/api/blobs/%s", digest), r, "application/json")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return responseError(resp, false)
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	return err
+}
+
+type sizedBlobReader struct {
+	io.Reader
+	size int64
+}
+
+// CreateBlobWithSize sends the file length for disk admission and repair of a
+// short existing blob. Use CreateBlob for streams of unknown length.
+func (c *Client) CreateBlobWithSize(ctx context.Context, digest string, r io.Reader, size int64) error {
+	if size < 0 || r == nil {
+		return errors.New("invalid sized blob upload")
+	}
+	return c.CreateBlob(ctx, digest, sizedBlobReader{r, size})
 }
 
 // HeadBlob checks if a blob exists on the server. It returns false for a 404
 // and an error for any unexpected response.
 func (c *Client) HeadBlob(ctx context.Context, digest string) (bool, error) {
-	if err := c.do(ctx, http.MethodHead, fmt.Sprintf("/api/blobs/%s", digest), nil, nil); err != nil {
-		var statusErr StatusError
-		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
-			return false, nil
-		}
+	return c.HeadBlobWithSize(ctx, digest, -1)
+}
+
+// HeadBlobWithSize also compares a known source size to the stored length.
+// A negative size or an older server without Content-Length uses only the digest.
+func (c *Client) HeadBlobWithSize(ctx context.Context, digest string, size int64) (bool, error) {
+	resp, err := c.request(ctx, http.MethodHead, fmt.Sprintf("/api/blobs/%s", digest), nil, "application/json")
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, responseError(resp, false)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return false, err
+	}
+	length := resp.Header.Get("Content-Length")
+	return size < 0 || length == "" || length == strconv.FormatInt(size, 10), nil
 }
 
 // Version returns the Ollama server version as a string.

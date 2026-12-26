@@ -352,6 +352,23 @@ func TestClientDo(t *testing.T) {
 	}
 }
 
+func TestBlobRejectsIncompleteAcknowledgement(t *testing.T) {
+	for _, code := range []int{http.StatusAccepted, http.StatusPartialContent} {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+		}))
+		t.Cleanup(ts.Close)
+		u, _ := url.Parse(ts.URL)
+		client := NewClient(u, ts.Client())
+		if ok, err := client.HeadBlob(t.Context(), "sha256:abc"); ok || err == nil {
+			t.Errorf("HEAD %d reported success", code)
+		}
+		if err := client.CreateBlob(t.Context(), "sha256:abc", strings.NewReader("abc")); err == nil {
+			t.Errorf("POST %d reported success", code)
+		}
+	}
+}
+
 func TestHeadBlob(t *testing.T) {
 	testCases := []struct {
 		name       string

@@ -129,7 +129,7 @@ func TestKnownMismatchNeedsReverification(t *testing.T) {
 	if err := verifyBlobContext(t.Context(), digest); !errors.Is(err, errDigestMismatch) {
 		t.Fatal(err)
 	}
-	if err := checkImportBlob(t.Context(), path, digest, 4); !errors.Is(err, errDigestMismatch) {
+	if _, err := checkImportBlob(t.Context(), path, digest, 4); !errors.Is(err, errDigestMismatch) {
 		t.Fatalf("a known mismatch became a cache hit: %v", err)
 	}
 }

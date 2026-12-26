@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,47 @@ import (
 	"github.com/ollama/ollama/manifest"
 	"github.com/stretchr/testify/require"
 )
+
+func TestLocalBlobImportOverHTTP(t *testing.T) {
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	s := &Server{}
+	router := gin.New()
+	router.HEAD("/api/blobs/:digest", s.HeadBlobHandler)
+	router.POST("/api/blobs/:digest", s.CreateBlobHandler)
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+	base, err := url.Parse(ts.URL)
+	require.NoError(t, err)
+	client := api.NewClient(base, ts.Client())
+
+	const data = "GGUF original shard"
+	size := int64(len(data))
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(data)))
+	path, err := manifest.BlobsPath(digest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte("GGUF"), 0600))
+	// Legacy clients check only existence. A size-aware client must repair.
+	found, err := client.HeadBlob(t.Context(), digest)
+	require.NoError(t, err)
+	require.True(t, found)
+	found, err = client.HeadBlobWithSize(t.Context(), digest, size)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// A bad replacement must leave the previous bytes available for retry.
+	require.Error(t, client.CreateBlobWithSize(t.Context(), digest, strings.NewReader(strings.Repeat("x", len(data))), size))
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "GGUF", string(saved))
+	require.NoError(t, client.CreateBlobWithSize(t.Context(), digest, strings.NewReader(data), size))
+	found, err = client.HeadBlobWithSize(t.Context(), digest, size)
+	require.NoError(t, err)
+	require.True(t, found)
+	saved, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, data, string(saved))
+}
 
 func TestLocalBlobPublication(t *testing.T) {
 	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")
@@ -82,7 +124,12 @@ func TestLocalBlobPublication(t *testing.T) {
 		path, err := manifest.BlobsPath(digest)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(path, []byte("truncated"), 0600))
+		// The desktop decides whether to send a replacement from this HEAD.
+		head := headBlobRequest(t, s, digest)
+		require.Equal(t, http.StatusOK, head.Code)
+		require.Equal(t, "9", head.Header().Get("Content-Length"))
 		require.Equal(t, http.StatusCreated, post(digest, payload).Code)
+		require.Equal(t, fmt.Sprint(len(payload)), headBlobRequest(t, s, digest).Header().Get("Content-Length"))
 		content, err := os.ReadFile(path)
 		require.NoError(t, err)
 		require.Equal(t, payload, string(content))

@@ -611,6 +611,27 @@ func within(root, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
+// Progress and checkpoint callbacks run on separate goroutines. Each is
+// serial, and runChild joins both before retry or return. Stop the child on
+// panic and let Run report the failure alongside any completed output.
+func guardImageCallback[T any](callback func(T), name string, cancel context.CancelFunc, failure *error) func(T) {
+	if callback == nil {
+		return nil
+	}
+	return func(value T) {
+		if *failure != nil {
+			return
+		}
+		defer func() {
+			if cause := recover(); cause != nil {
+				*failure = fmt.Errorf("%s callback failed: %v", name, cause)
+				cancel()
+			}
+		}()
+		callback(value)
+	}
+}
+
 func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Progress)) (result Result, runErr error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
@@ -641,6 +662,21 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	if !runnerStatus.Ready {
 		return Result{}, errors.New(runnerStatus.Error)
+	}
+	if r.Video != nil {
+		// Progress callbacks may edit the caller's next request. Keep the
+		// admitted shape, fallback policy and publication checks together.
+		video := *r.Video
+		if video.Long != nil {
+			long := *video.Long
+			video.Long = &long
+		}
+		if video.History != nil {
+			history := *video.History
+			video.History = &history
+		}
+		video.WindowPrompts = slices.Clone(video.WindowPrompts)
+		r.Video = &video
 	}
 	if r.Video != nil && p.Tokenizer != "" && !runnerStatus.WanExtendedUMT5Supported {
 		return Result{}, errors.New("update the Wildllama media runtime to use an extended Wan UMT5 vocabulary")
@@ -750,6 +786,14 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	var diskGuard <-chan error
 	if e.config.MinFreeDiskMiB > 0 {
 		diskGuard = monitorImageDisks(ctx, cancel, []string{e.config.WorkDir, filepath.Dir(output)})
+		// Preparation, composition and muxing can also trip the monitor.
+		// Join it on every exit and keep the disk diagnosis on these paths.
+		defer func() {
+			cancel()
+			if diskErr := <-diskGuard; diskErr != nil {
+				runErr = errors.Join(diskErr, runErr)
+			}
+		}()
 	}
 	for _, dir := range []string{e.config.WorkDir, filepath.Dir(output)} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -836,29 +880,14 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	seed = ResolveSeed(seed)
 	start := time.Now()
 	log := &progressLog{start: start, expectedSteps: p.Steps, video: r.Video != nil}
-	if progress != nil {
-		// Native output is read on an os/exec goroutine. A caller's recover
-		// around Run cannot catch a panic there. Stop the child, drain its
-		// output and return any completed asset together with the error.
-		var callbackErr error
-		log.callback = func(v Progress) {
-			if callbackErr != nil {
-				return
-			}
-			defer func() {
-				if cause := recover(); cause != nil {
-					callbackErr = fmt.Errorf("image progress callback failed: %v", cause)
-					cancel()
-				}
-			}()
-			progress(v)
+	var progressErr, saveErr error
+	log.callback = guardImageCallback(progress, "image progress", cancel, &progressErr)
+	r.SaveVideoCheckpoint = guardImageCallback(r.SaveVideoCheckpoint, "video checkpoint", cancel, &saveErr)
+	defer func() {
+		if progressErr != nil || saveErr != nil {
+			runErr = errors.Join(progressErr, saveErr, runErr)
 		}
-		defer func() {
-			if callbackErr != nil {
-				runErr = errors.Join(callbackErr, runErr)
-			}
-		}()
-	}
+	}()
 	if r.Series != nil {
 		series := &imageSeriesRun{plan: r.Series, staging: staging, destination: filepath.Dir(finalPath), started: start,
 			width: p.Width, height: p.Height, group: seriesGroupSize(p, r), revision: runnerStatus.Revision}

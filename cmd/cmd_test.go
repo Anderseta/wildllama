@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2072,10 +2073,46 @@ func TestCreateBlob(t *testing.T) {
 	})
 
 	t.Run("rejects a file whose digest changed", func(t *testing.T) {
+		t.Setenv("OLLAMA_MODELS", t.TempDir())
 		client, _ := newClient(t)
 		_, err := createBlob(cmd, client, src, "sha256:"+strings.Repeat("0", 64), p, true)
 		if err == nil || !strings.Contains(err.Error(), "changed during create") {
 			t.Fatalf("error = %v, want digest mismatch", err)
+		}
+		blob, err := manifest.BlobsPath(digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(blob); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("changed input left an orphan at %s: %v", blob, err)
+		}
+	})
+
+	t.Run("repairs short cached blob with a sized upload", func(t *testing.T) {
+		var uploads atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Length", "4")
+				return
+			}
+			uploads.Add(1)
+			b, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Equal(b, data) || r.ContentLength != int64(len(data)) {
+				t.Errorf("invalid replacement: length=%d, body=%q err=%v", r.ContentLength, b, err)
+			}
+			w.WriteHeader(http.StatusCreated)
+		}))
+		defer ts.Close()
+		t.Setenv("OLLAMA_HOST", ts.URL)
+		client, err := api.ClientFromEnvironment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+			t.Fatal(err)
+		}
+		if uploads.Load() != 1 {
+			t.Fatal("skipped damaged blob")
 		}
 	})
 }

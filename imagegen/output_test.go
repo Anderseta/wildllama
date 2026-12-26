@@ -155,6 +155,8 @@ func TestPublishedRunnerPNGRows(t *testing.T) {
 		{"extra rows", runnerPNGFixture(t, 64, 65, nil), false},
 		{"missing IEND", good[:len(good)-12], false},
 		{"truncated tail", good[:len(good)-1], false},
+		{"trailing data", append(bytes.Clone(good), 'x'), false},
+		{"concatenated PNGs", append(bytes.Clone(good), good...), false},
 		{"metadata checksum", bytes.Replace(good, []byte("fixture"), []byte("damaged"), 1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

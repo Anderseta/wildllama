@@ -233,6 +233,11 @@ type llamaServerLaunchConfig struct {
 
 func newLlamaServerHTTPClient() *http.Client {
 	return &http.Client{
+		// The runner has one fixed endpoint. Never replay prompts or slot
+		// credentials at a redirect target, even on a temporary redirect.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("unexpected redirect from llama-server")
+		},
 		Transport: requestIDTransport{base: &http.Transport{
 			DisableKeepAlives: true,
 			Proxy:             nil,
@@ -2171,14 +2176,9 @@ func (s *llamaServerRunner) convertSchemaGrammar(ctx context.Context, schema jso
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal grammar request: %v", err)
 	}
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/completion", s.port)
-	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	serverReq, err := s.newNativePost(ctx, "/completion", bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("error creating grammar request: %v", err)
-	}
-	serverReq.Header.Set("Content-Type", "application/json")
-	if id := api.RequestID(ctx); id != "" {
-		serverReq.Header.Set("X-Request-ID", id)
+		return "", fmt.Errorf("error creating grammar request: %w", err)
 	}
 	memoryVersion := s.status.memoryFailureVersion()
 	res, err := s.httpClient().Do(serverReq)
@@ -2194,10 +2194,11 @@ func (s *llamaServerRunner) convertSchemaGrammar(ctx context.Context, schema jso
 		return "", api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(resBody, memoryVersion)}
 	}
 	var lsRes struct {
-		Grammar string `json:"generation_settings/grammar"`
+		Error   *nativeReplyError `json:"error"`
+		Grammar string            `json:"generation_settings/grammar"`
 	}
 	if err := json.Unmarshal(resBody, &lsRes); err != nil {
-		return "", fmt.Errorf("error unmarshalling llama-server grammar response: %v", err)
+		return "", fmt.Errorf("error unmarshalling llama-server grammar response: %w", err)
 	}
 	if lsRes.Grammar == "" {
 		return "", errors.New("llama-server returned no grammar for the schema")
@@ -2353,11 +2354,11 @@ func (t llamaServerTimings) promptEvalCount() int {
 }
 
 type llamaServerApplyTemplateResponse struct {
-	requestBody []byte // owned by the request, only for accepted native preparations
-	Prompt      string `json:"prompt"`
-	TokenCount  *int   `json:"token_count"`
-	Prepared    bool   `json:"prepared"`
-	Error       any    `json:"error"`
+	requestBody []byte            // owned by the request, only for accepted native preparations
+	Prompt      string            `json:"prompt"`
+	TokenCount  *int              `json:"token_count"`
+	Prepared    bool              `json:"prepared"`
+	Error       *nativeReplyError `json:"error"`
 }
 
 type llamaServerTokenProb struct {
@@ -2480,15 +2481,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return fmt.Errorf("failed to marshal completion request: %v", err)
 	}
 
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/completion", s.port)
-	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, buffer)
+	serverReq, err := s.newNativePost(ctx, "/completion", buffer)
 	if err != nil {
-		return fmt.Errorf("error creating completion request: %v", err)
-	}
-	serverReq.Header.Set("Content-Type", "application/json")
-
-	if id := api.RequestID(ctx); id != "" {
-		serverReq.Header.Set("X-Request-ID", id)
+		return fmt.Errorf("error creating completion request: %w", err)
 	}
 
 	res, err := s.httpClient().Do(serverReq)
@@ -2708,6 +2703,9 @@ func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatReque
 // CountChatInput uses the same multimodal parser as generation. Its result
 // already includes template, media and markers. An older backend can decline.
 func (s *llamaServerRunner) CountChatInput(ctx context.Context, req ChatRequest) (int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
 	data, err := s.llamaServerChatRequest(req, false)
 	if err != nil {
 		return 0, false, err
@@ -2716,12 +2714,10 @@ func (s *llamaServerRunner) CountChatInput(ctx context.Context, req ChatRequest)
 	if err != nil {
 		return 0, false, err
 	}
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions/input_tokens", s.port)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, wire)
+	httpReq, err := s.newNativePost(ctx, "/v1/chat/completions/input_tokens", wire)
 	if err != nil {
 		return 0, false, err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
 	res, err := s.httpClient().Do(httpReq)
 	if err != nil {
 		return 0, false, err
@@ -2734,9 +2730,10 @@ func (s *llamaServerRunner) CountChatInput(ctx context.Context, req ChatRequest)
 		return 0, false, fmt.Errorf("native input token count returned HTTP %d", res.StatusCode)
 	}
 	var reply struct {
-		Tokens *int `json:"input_tokens"`
+		Error  *nativeReplyError `json:"error"`
+		Tokens *int              `json:"input_tokens"`
 	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(&reply); err != nil {
+	if err := decodeNativeAcknowledgement(res.Body, &reply, "native input token count"); err != nil {
 		return 0, false, err
 	}
 	if reply.Tokens == nil || *reply.Tokens <= 0 {
@@ -2845,19 +2842,13 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 	}
 
 	wire := body.Bytes() // the HTTP client consumes the buffer during sizing
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/apply-template", s.port)
-	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	serverReq, err := s.newNativePost(ctx, "/apply-template", body)
 	if err != nil {
-		return llamaServerApplyTemplateResponse{}, fmt.Errorf("error creating chat template request: %v", err)
+		return llamaServerApplyTemplateResponse{}, fmt.Errorf("error creating chat template request: %w", err)
 	}
-	serverReq.Header.Set("Content-Type", "application/json")
 	if prepare {
 		serverReq.Header.Set(preparedChatHeader, key)
 		serverReq.Header.Set("X-Wildllama-Chat-Token-Limit", strconv.Itoa(prepareBudget))
-	}
-
-	if id := api.RequestID(ctx); id != "" {
-		serverReq.Header.Set("X-Request-ID", id)
 	}
 
 	memoryVersion := s.status.memoryFailureVersion()
@@ -2880,10 +2871,7 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 
 	var lsResp llamaServerApplyTemplateResponse
 	if err := json.Unmarshal(bodyBytes, &lsResp); err != nil {
-		return llamaServerApplyTemplateResponse{}, fmt.Errorf("error unmarshalling llama-server template response: %v", err)
-	}
-	if lsResp.Error != nil {
-		return llamaServerApplyTemplateResponse{}, fmt.Errorf("llama-server template error: %v", lsResp.Error)
+		return llamaServerApplyTemplateResponse{}, fmt.Errorf("error unmarshalling llama-server template response: %w", err)
 	}
 
 	if prepare && lsResp.Prepared && lsResp.TokenCount != nil && len(wire) <= 1<<20 {
@@ -2951,18 +2939,12 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	if err != nil {
 		return err
 	}
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", s.port)
-	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(wire))
+	serverReq, err := s.newNativePost(ctx, "/v1/chat/completions", bytes.NewReader(wire))
 	if err != nil {
-		return fmt.Errorf("error creating chat request: %v", err)
+		return fmt.Errorf("error creating chat request: %w", err)
 	}
-	serverReq.Header.Set("Content-Type", "application/json")
 	if key != "" {
 		serverReq.Header.Set(preparedChatHeader, key)
-	}
-
-	if id := api.RequestID(ctx); id != "" {
-		serverReq.Header.Set("X-Request-ID", id)
 	}
 
 	res, err := s.httpClient().Do(serverReq)
@@ -3554,11 +3536,10 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	}
 
 	// Use /v1/embeddings (OAI-compatible) to get tokens_evaluated in the response
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/v1/embeddings", s.port), bytes.NewBuffer(data))
+	r, err := s.newNativePost(ctx, "/v1/embeddings", bytes.NewBuffer(data))
 	if err != nil {
 		return nil, 0, fmt.Errorf("error creating embed request: %w", err)
 	}
-	r.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.httpClient().Do(r)
 	if err != nil {
@@ -3820,7 +3801,8 @@ func parseTokenizeResponse(body []byte, forward bool) (nativeTokenReply, error) 
 		}
 	}
 	var result struct {
-		Tokens nativeTokenIDs `json:"tokens"`
+		Error  *nativeReplyError `json:"error"`
+		Tokens nativeTokenIDs    `json:"tokens"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return nativeTokenReply{}, err
@@ -3893,12 +3875,10 @@ func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addS
 		return nil, err
 	}
 
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/tokenize", s.port), bytes.NewBuffer(data))
+	r, err := s.newNativePost(ctx, "/tokenize", bytes.NewBuffer(data))
 	if err != nil {
 		return nil, err
 	}
-	r.Header.Set("Content-Type", "application/json")
-
 	resp, err := s.httpClient().Do(r)
 	if err != nil {
 		return nil, err
@@ -3932,12 +3912,10 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 		return "", err
 	}
 
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/detokenize", s.port), bytes.NewBuffer(data))
+	r, err := s.newNativePost(ctx, "/detokenize", bytes.NewBuffer(data))
 	if err != nil {
 		return "", err
 	}
-	r.Header.Set("Content-Type", "application/json")
-
 	resp, err := s.httpClient().Do(r)
 	if err != nil {
 		return "", err
@@ -3954,13 +3932,17 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 	}
 
 	var result struct {
-		Content string `json:"content"`
+		Error   *nativeReplyError `json:"error"`
+		Content *string           `json:"content"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return "", err
 	}
 
-	return result.Content, nil
+	if result.Content == nil {
+		return "", errors.New("llama-server detokenize response missing content")
+	}
+	return *result.Content, nil
 }
 
 func (s *llamaServerRunner) Close() error {

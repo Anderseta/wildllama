@@ -569,12 +569,6 @@ func sharedBlobStore(ctx context.Context, client *api.Client) bool {
 // writing it straight into the shared blob store when local is set and
 // uploading it otherwise. Blobs the server already has are skipped.
 func createBlob(cmd *cobra.Command, client *api.Client, path string, digest string, p *progress.Progress, local bool) (string, error) {
-	if exists, err := client.HeadBlob(cmd.Context(), digest); err != nil {
-		return "", err
-	} else if exists {
-		return digest, nil
-	}
-
 	realPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return "", err
@@ -592,6 +586,14 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 		return "", err
 	}
 	fileSize := fileInfo.Size()
+	if !fileInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	if exists, err := client.HeadBlobWithSize(cmd.Context(), digest, fileSize); err != nil {
+		return "", err
+	} else if exists {
+		return digest, nil
+	}
 
 	var pw progressWriter
 	status := fmt.Sprintf("copying file %s 0%%", digest)
@@ -608,28 +610,26 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 		for {
 			select {
 			case <-ticker.C:
-				spinner.SetMessage(fmt.Sprintf("copying file %s %d%%", digest, int(100*pw.n.Load()/fileSize)))
+				spinner.SetMessage(fmt.Sprintf("copying file %s %d%%", digest, int(100*pw.n.Load()/max(fileSize, 1))))
 			case <-done:
-				spinner.SetMessage(fmt.Sprintf("copying file %s 100%%", digest))
 				return
 			}
 		}
 	}()
 
-	reader := io.TeeReader(bin, &pw)
+	reader := create.ReaderWithContext(cmd.Context(), io.TeeReader(bin, &pw))
 	if local {
-		layer, err := manifest.NewLayer(reader, "")
-		if err != nil {
+		// Validate before publishing so a changing source never leaves a
+		// second, unreferenced multi-GB file in the shared model directory.
+		if _, err := manifest.ImportLayer(reader, "", digest); errors.Is(err, manifest.ErrLayerDigestMismatch) {
+			return "", fmt.Errorf("%s changed during create: %w", path, err)
+		} else if err != nil {
 			return "", err
 		}
-		if layer.Digest != digest {
-			return "", fmt.Errorf("%s changed during create: expected digest %s, got %s", path, digest, layer.Digest)
-		}
-		return digest, nil
-	}
-	if err := client.CreateBlob(cmd.Context(), digest, reader); err != nil {
+	} else if err := client.CreateBlobWithSize(cmd.Context(), digest, reader, fileSize); err != nil {
 		return "", err
 	}
+	spinner.SetMessage(fmt.Sprintf("copying file %s 100%%", digest))
 	return digest, nil
 }
 

@@ -108,8 +108,14 @@ func TestWanVideoLateFailurePreservesCompletedFile(t *testing.T) {
 	p := testProfile(t, dir)
 	p.ModelID, p.Sampler, p.Scheduler, p.Sigmas = WanRapidT2V, "euler_a", "beta", ""
 	r := Request{Prompt: "literal --prompt ; &", Seed: 42, OutputPath: filepath.Join(config.OutputDir, "clip.webm"), Video: &VideoOptions{Frames: 5, FPS: 16}}
-	result, err := engine.Run(t.Context(), p, r, nil)
+	result, err := engine.Run(t.Context(), p, r, func(event Progress) {
+		if event.Phase == "starting" {
+			// Reusing the caller's options must not invalidate this attempt.
+			r.Video.Frames = 9
+		}
+	})
 	require.Error(t, err)
+	require.Equal(t, 9, r.Video.Frames)
 	require.Equal(t, r.OutputPath, result.Path, "%v", err)
 	require.NoError(t, checkWebM(result.Path, 5, 64, 64, false))
 	require.Len(t, imageAttempts(t, log), 1)
@@ -365,6 +371,9 @@ func TestWanVideoRejectsInvalidFrameBeforePublication(t *testing.T) {
 		mask byte
 	}{
 		{"laced block", -1, 2},
+		{"invisible block", -1, 8},
+		{"hidden VP8 frame", 0, 16},
+		{"reserved VP8 version", 0, 8},
 		{"broken keyframe", 3, 1},
 		{"frame size disagrees with track", 6, 1},
 		{"truncated first partition", 2, 128},
@@ -379,6 +388,12 @@ func TestWanVideoRejectsInvalidFrameBeforePublication(t *testing.T) {
 			require.NoFileExists(t, target)
 		})
 	}
+}
+
+func TestWanVideoRejectsMissingTokenPartition(t *testing.T) {
+	// A VP8 header followed by only the first partition has no token data.
+	frame := []byte{0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0}
+	require.Error(t, checkVideoKeyframe(bytes.NewReader(frame), int64(len(frame)), 64, 64))
 }
 
 func TestWanVideoOnlyPublishesCompleteOutput(t *testing.T) {

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,12 +18,10 @@ import (
 // Prepared submissions retain only their wire body. Render that exact body so
 // tools, thinking settings and truncated messages match the generation request.
 func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire []byte) ([]int, error) {
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/apply-template", s.port)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(wire))
+	req, err := s.newNativePost(ctx, "/apply-template", bytes.NewReader(wire))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-WildLlama-Checkpoint-Tokens", "1")
 	response, err := s.httpClient().Do(req)
 	if err != nil {
@@ -35,10 +32,11 @@ func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire []b
 		return nil, fmt.Errorf("checkpoint tokenization returned %d", response.StatusCode)
 	}
 	var rendered struct {
+		Error  *nativeReplyError `json:"error"`
 		Tokens nativeTokenIDs
 		Prompt *string
 	}
-	if err = json.NewDecoder(response.Body).Decode(&rendered); err != nil {
+	if err = decodeNativeReply(response.Body, &rendered, "checkpoint tokens"); err != nil {
 		return nil, err
 	}
 	if rendered.Tokens != nil {

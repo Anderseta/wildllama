@@ -69,8 +69,14 @@ func (v *pngValidator) readOutput(path string, width, height int, needPixels boo
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return nil, err
 		}
-		if decoded, err = png.Decode(f); err != nil {
+		// Decode stops at the first IEND. Never publish a stale suffix or
+		// a second image left behind by a failed writer.
+		input := &io.LimitedReader{R: f, N: info.Size()}
+		if decoded, err = png.Decode(input); err != nil {
 			return nil, err
+		}
+		if input.N != 0 {
+			return nil, png.FormatError("trailing data after IEND")
 		}
 	}
 	after, err := f.Stat()
@@ -127,6 +133,9 @@ func (v *pngValidator) checkRunnerPNG(f *os.File, size int64, width, height int)
 			}
 			if string(tail[:]) != "\x00\x00\x00\x00IEND\xaeB\x60\x82" {
 				return false, nil
+			}
+			if end+int64(len(tail)) != size {
+				return false, png.FormatError("trailing data after IEND")
 			}
 		}
 		checksum := crc32.NewIEEE()

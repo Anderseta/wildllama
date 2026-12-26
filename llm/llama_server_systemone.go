@@ -44,11 +44,10 @@ func (s *llamaServerRunner) SystemOne(ctx context.Context, state, questions json
 		return nil, nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/v1/systemone", s.port), bytes.NewReader(data))
+	req, err := s.newNativePost(ctx, "/v1/systemone", bytes.NewReader(data))
 	if err != nil {
 		return nil, nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	memoryVersion := s.status.memoryFailureVersion()
 	res, err := s.httpClient().Do(req)
 	if err != nil {
@@ -75,11 +74,15 @@ func (s *llamaServerRunner) SystemOne(ctx context.Context, state, questions json
 		return nil, nil, api.StatusError{StatusCode: res.StatusCode, ErrorMessage: msg}
 	}
 	var response struct {
-		Answers json.RawMessage `json:"answers"`
-		Usage   json.RawMessage `json:"usage"`
+		Error   *nativeReplyError `json:"error"`
+		Answers json.RawMessage   `json:"answers"`
+		Usage   json.RawMessage   `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, nil, fmt.Errorf("invalid decision response: %w", err)
+	}
+	if len(response.Answers) == 0 || bytes.Equal(response.Answers, []byte("null")) {
+		return nil, nil, fmt.Errorf("invalid decision response: missing answers")
 	}
 	return response.Answers, response.Usage, nil
 }

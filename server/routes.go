@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -2386,7 +2387,8 @@ func (s *Server) HeadBlobHandler(c *gin.Context) {
 		return
 	}
 
-	if err := checkImportBlob(c.Request.Context(), path, digest, -1); errors.Is(err, os.ErrNotExist) || errors.Is(err, errDigestMismatch) {
+	size, err := checkImportBlob(c.Request.Context(), path, digest, -1)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errDigestMismatch) {
 		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("blob %q not found", digest)})
 		return
 	} else if err != nil {
@@ -2394,6 +2396,9 @@ func (s *Server) HeadBlobHandler(c *gin.Context) {
 		return
 	}
 
+	// A local import can repair a truncated blob without hashing every
+	// cached file. Report the size from the same stat as the existence check.
+	c.Header("Content-Length", strconv.FormatInt(size, 10))
 	c.Status(http.StatusOK)
 }
 
@@ -2408,7 +2413,7 @@ func (s *Server) CreateBlobHandler(c *gin.Context) {
 	}
 
 	size := c.Request.ContentLength
-	err = checkImportBlob(c.Request.Context(), path, digest, size)
+	_, err = checkImportBlob(c.Request.Context(), path, digest, size)
 	switch {
 	case errors.Is(err, os.ErrNotExist), errors.Is(err, errDigestMismatch):
 		// Replace a damaged file only after validating the new payload.

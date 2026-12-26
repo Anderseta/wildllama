@@ -399,7 +399,8 @@ func checkVideoKeyframe(r io.Reader, size int64, width, height int) error {
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return err
 	}
-	if header[0]&1 != 0 || string(header[3:6]) != "\x9d\x01\x2a" {
+	// VP8 frame tag: keyframe, version 0..3 and show_frame set.
+	if header[0]&0x19 != 0x10 || string(header[3:6]) != "\x9d\x01\x2a" {
 		return errors.New("invalid VP8 keyframe")
 	}
 	w := int(binary.LittleEndian.Uint16(header[6:]) & 0x3fff)
@@ -408,7 +409,8 @@ func checkVideoKeyframe(r io.Reader, size int64, width, height int) error {
 		return fmt.Errorf("invalid VP8 frame: expected %dx%d, found %dx%d", width, height, w, h)
 	}
 	partition := int64(binary.LittleEndian.Uint32(header[:])&0xffffff) >> 5
-	if partition == 0 || partition > size-int64(len(header)) {
+	// At least one token partition must follow the control partition.
+	if partition == 0 || partition >= size-int64(len(header)) {
 		return errors.New("invalid VP8 first partition size")
 	}
 	return nil
@@ -551,6 +553,9 @@ func inspectVideoWebM(file *os.File, frames, width, height int, requireAudio boo
 					offset := position()
 					if h[2]&6 != 0 {
 						return errors.New("unsupported laced video frame")
+					}
+					if h[2]&8 != 0 {
+						return errors.New("unexpected invisible video frame")
 					}
 					if importing != nil {
 						// Opus preroll can offset the first video packet by a

@@ -194,11 +194,10 @@ func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action st
 		}
 	}
 	body, _ := json.Marshal(fields)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/slots/0?action=%s", s.port, action), bytes.NewReader(body))
+	req, err := s.newNativePost(ctx, "/slots/0?action="+action, bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	res, err := s.httpClient().Do(req)
 	if err != nil {
 		return 0, err
@@ -220,10 +219,11 @@ func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action st
 		close(save.captured)
 	}
 	var out struct {
-		Written int64 `json:"n_written"`
-		Read    int64 `json:"n_read"`
+		Error   *nativeReplyError `json:"error"`
+		Written int64             `json:"n_written"`
+		Read    int64             `json:"n_read"`
 	}
-	if err = json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(&out); err != nil {
+	if err = decodeNativeAcknowledgement(res.Body, &out, "slot "+action); err != nil {
 		return 0, err
 	}
 	if action == "save" {

@@ -82,6 +82,42 @@ func TestLongVideoWriterCoalescesAndPreservesLastGoodFile(t *testing.T) {
 	}
 }
 
+func TestLongVideoCheckpointCallbackPanic(t *testing.T) {
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{RunnerPath: exe, WorkDir: filepath.Join(dir, "work"), ModelsDir: filepath.Join(dir, "models"), OutputDir: filepath.Join(dir, "outputs")}
+	engine, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	p := testProfile(t, dir)
+	p.ModelID, p.AudioVAE, p.Sampler, p.Scheduler, p.Sigmas = MiniMaxVideoT2V, p.VAE, "euler", "discrete", ""
+	video := &VideoOptions{Frames: 56, FPS: 24, Long: &LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 39, Overlap: 22, Resume: true}}
+	size := video.RecoveryBytes(p.Width, p.Height)
+	cp := &VideoCheckpoint{memory: newWanReference(size), step: 1, size: size, seed: 42}
+	defer cp.Close()
+	if cp.memory.view == nil {
+		t.Fatal("shared mapping unavailable")
+	}
+	if err := cp.memory.view(4, func(data []byte) error {
+		binary.LittleEndian.PutUint32(data, 1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WILDIMAGE_FAKE_CHILD", "invalid-model")
+	r := Request{Prompt: "literal --prompt ; &", Video: video, OutputPath: filepath.Join(cfg.OutputDir, "movie.webm"),
+		VideoCheckpoint: cp, SaveVideoCheckpoint: func(*VideoCheckpoint) { panic("storage failed") }}
+	_, err = engine.Run(t.Context(), p, r, nil)
+	if err == nil || !strings.Contains(err.Error(), "video checkpoint callback failed: storage failed") || cp.Step() != 1 || engine.Status().Running {
+		t.Fatalf("checkpoint writer did not stop cleanly: step=%d err=%v", cp.Step(), err)
+	}
+}
+
 func BenchmarkLongVideoDiskCheckpoint(b *testing.B) {
 	v := VideoOptions{Long: &LongVideoOptions{Enabled: true, Seconds: 15, Resume: true}}
 	size := v.LongLatentBytes(960, 960)

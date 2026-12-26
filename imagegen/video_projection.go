@@ -42,6 +42,8 @@ func NewVideoProjection() *VideoProjection {
 
 func (p *VideoProjection) pass(cmd *exec.Cmd) {
 	if p != nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
 		p.memory.pass(cmd, "WILDLLAMA_H3_PREVIEW")
 	}
 }
@@ -108,10 +110,12 @@ func projectVideoStrip(data []byte) *ProjectionStrip {
 	u32 := func(offset int) int { return int(binary.LittleEndian.Uint32(data[offset:])) }
 	frame := &ProjectionStrip{Width: u32(4), Height: u32(8), Frames: u32(12), Window: u32(16),
 		Step: u32(20), Steps: u32(24), Start: u32(28), End: u32(32)}
+	// The native timeline includes up to 56 imported frames in addition
+	// to the 300 seconds of new material.
 	if frame.Width < 1 || frame.Width > 48 || frame.Height < 1 || frame.Height > 48 ||
 		frame.Frames < 1 || frame.Frames > 24 || frame.Window < 1 || frame.Window > 425 ||
 		frame.Step < 1 || frame.Step > frame.Steps || frame.Steps > 1000 ||
-		frame.Start < 0 || frame.Start >= frame.End || frame.End > 7200 {
+		frame.Start < 0 || frame.Start >= frame.End || frame.End > 300*24+56 {
 		return nil
 	}
 	n := frame.Width * frame.Height * frame.Frames

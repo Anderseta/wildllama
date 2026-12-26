@@ -143,16 +143,16 @@ func verifyMarkedLayers(ctx context.Context, layers []manifest.Layer, verify fun
 // A known digest is normally a cheap metadata lookup. Only hash existing
 // weights for a pending verification or when a client reports a different
 // size. A stale size alone must never authorize replacing healthy weights.
-func checkImportBlob(ctx context.Context, path, digest string, size int64) error {
+func checkImportBlob(ctx context.Context, path, digest string, size int64) (int64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("blob %q is not a regular file", digest)
+		return 0, fmt.Errorf("blob %q is not a regular file", digest)
 	}
 	if size >= 0 && info.Size() != size {
-		return verifyBlobContext(ctx, digest)
+		return info.Size(), verifyBlobContext(ctx, digest)
 	}
-	return verifyPendingBlob(ctx, digest)
+	return info.Size(), verifyPendingBlob(ctx, digest)
 }

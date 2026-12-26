@@ -33,8 +33,9 @@ func decodeTokenCount(body []byte) (int, error) {
 		return reply.count, err
 	}
 	var response struct {
-		Count  *int            `json:"count"`
-		Tokens json.RawMessage `json:"tokens"`
+		Error  *nativeReplyError `json:"error"`
+		Count  *int              `json:"count"`
+		Tokens json.RawMessage   `json:"tokens"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
 		return 0, err
