@@ -39,7 +39,13 @@ func (j *imageJob) resumableStep() int {
 }
 
 func (j *imageJob) canResumeVideo() bool {
-	return j.resumableStep() > 0 || (j.Status == "paused" && !j.executing && !j.HistoryCleared && j.VideoFile == nil && j.videoCheckpointPath() != "")
+	if j.resumableStep() > 0 {
+		return true
+	}
+	// A storage failure at startup must not evict a saved attempt or free
+	// its inputs. resumeVideo rechecks the file before accepting a retry.
+	retry := j.Status == "paused" || (j.unreadableStep && imageTerminal(j.Status))
+	return retry && !j.executing && !j.HistoryCleared && j.VideoFile == nil && j.videoCheckpointPath() != ""
 }
 
 func (j *imageJob) finishVideoInterruption(shutdown bool) {
@@ -193,9 +199,28 @@ func (j *imageJob) discoverSavedStep() {
 	// A previously paused request can be requeued before its first step.
 	// Keep its inputs even if power fails while it waits for the worker.
 	// Never silently replace a missing or damaged committed step with zero.
-	preserveRetry := j.ResumeFromStart || (j.RequeuedAt != nil && j.unreadableStep)
+	preserveRetry := j.ResumeFromStart || j.unreadableStep
 	if j.Status == "interrupted" && (preserveRetry || n > 0 && j.Video.LongResume()) {
 		j.Status, j.Phase, j.Error = "paused", "paused", ""
+	}
+	j.releaseAbandonedResumeVoice()
+}
+
+// Pausing before the first step saves a voice sample without a checkpoint.
+// If the retry ends before producing a step, release that sample only after
+// the terminal state is durable. Startup retries interrupted cleanup.
+func (j *imageJob) releaseAbandonedResumeVoice() {
+	if !j.ResumeFromStart || (j.Status != "cancelled" && j.Status != "failed") ||
+		j.historyPending || j.VideoRecordPending || j.canResumeVideo() {
+		return
+	}
+	if path := j.videoCheckpointPath(); path != "" {
+		if err := os.Remove(path + ".voice"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if j.PersistenceError != "" {
+				j.PersistenceError += "; "
+			}
+			j.PersistenceError += "Não foi possível remover a voz de retomada: " + err.Error()
+		}
 	}
 }
 

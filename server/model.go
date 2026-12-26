@@ -25,8 +25,7 @@ type modelLayer struct {
 	splitLayers    []manifest.Layer
 }
 
-func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressResponse)) ([]*modelLayer, model.ConfigV2, error) {
-	var config model.ConfigV2
+func createSource(ctx context.Context, name model.Name, fn func(api.ProgressResponse)) (*manifest.Manifest, error) {
 	m, err := manifest.ParseNamedManifest(name)
 	local := name.LocalName()
 	if errors.Is(err, os.ErrNotExist) && !local.EqualFold(name) {
@@ -35,33 +34,30 @@ func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressRe
 		cached, localErr := manifest.ParseNamedManifest(local)
 		switch {
 		case localErr == nil:
-			origin := manifest.ModelOrigin(local)
-			if origin == "" || !model.ParseName(origin).EqualFold(name) {
-				return nil, config, fmt.Errorf("local model %s already exists with a different or unknown origin; select the local base or pull the requested registry explicitly", local.DisplayShortest())
+			if !matchesModelSource(name, local) {
+				return nil, fmt.Errorf("local model %s already exists with a different or unknown origin; select the local base or pull the requested registry explicitly", local.DisplayShortest())
 			}
 			m, err = cached, nil
 		case !errors.Is(localErr, os.ErrNotExist):
-			return nil, config, localErr
+			return nil, localErr
 		}
 	}
-	switch {
-	case errors.Is(err, os.ErrNotExist):
+	if errors.Is(err, os.ErrNotExist) {
 		if err := PullModel(ctx, name.String(), "", &registryOptions{}, func(progress api.ProgressResponse) {
 			if progress.Status != "success" {
 				fn(progress)
 			}
 		}); err != nil {
-			return nil, config, err
+			return nil, err
 		}
 
-		m, err = manifest.ParseNamedManifest(local)
-		if err != nil {
-			return nil, config, err
-		}
-	case err != nil:
-		return nil, config, err
+		return manifest.ParseNamedManifest(local)
 	}
+	return m, err
+}
 
+func parseFromModel(name model.Name, m *manifest.Manifest) ([]*modelLayer, model.ConfigV2, error) {
+	var config model.ConfigV2
 	if m.Config.Digest == "" {
 		return nil, config, fmt.Errorf("model %s is missing its config", name.DisplayShortest())
 	}
@@ -105,7 +101,7 @@ func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressRe
 		}
 	}
 
-	layers, err = groupManifestSplitGGUFLayers(layers)
+	layers, err := groupManifestSplitGGUFLayers(layers)
 	return layers, config, err
 }
 

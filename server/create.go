@@ -205,18 +205,15 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		}
 
 		oldManifestDigests, _ := manifest.ReferencedBlobDigestsForName(name)
-
-		if len(r.List) > 0 {
-			if err := createManifestList(reqCtx, r, name, fn); err != nil {
-				status := http.StatusInternalServerError
-				var requestErr manifestListRequestError
-				if errors.As(err, &requestErr) {
-					status = http.StatusBadRequest
+		// Only an in-place profile edit still refers to the downloaded base.
+		// Never remove the previous metadata before the new manifest commits.
+		finish := func(keepOrigin, inspect bool) {
+			if !keepOrigin {
+				if err := manifest.ReleaseModelOrigin(name); err != nil {
+					send(gin.H{"error": "model created but failed to clear the old download source: " + err.Error()})
+					return
 				}
-				send(gin.H{"error": err.Error(), "status": status})
-				return
 			}
-
 			if !envconfig.NoPrune() && len(oldManifestDigests) > 0 {
 				removed, err := manifest.RemoveUnreferencedBlobs(oldManifestDigests...)
 				removeGGUFMetadata(removed...)
@@ -225,8 +222,26 @@ func (s *Server) CreateHandler(c *gin.Context) {
 					return
 				}
 			}
-
+			if inspect {
+				reportDownloadedThinking(reqCtx, name, fn)
+			}
 			send(api.ProgressResponse{Status: "success"})
+		}
+
+		if len(r.List) > 0 {
+			if err := createManifestList(reqCtx, r, name, fn); err != nil {
+				status := http.StatusInternalServerError
+				var requestErr manifestListRequestError
+				if errors.As(err, &requestErr) {
+					status = http.StatusBadRequest
+				} else if errors.Is(err, manifest.ErrCreateSourceChanged) {
+					status = http.StatusConflict
+				}
+				send(gin.H{"error": err.Error(), "status": status})
+				return
+			}
+
+			finish(false, false)
 			return
 		}
 
@@ -235,19 +250,13 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				send(createSafetensorsErrorResponse(err))
 				return
 			}
-			if !envconfig.NoPrune() && len(oldManifestDigests) > 0 {
-				removed, err := manifest.RemoveUnreferencedBlobs(oldManifestDigests...)
-				removeGGUFMetadata(removed...)
-				if err != nil {
-					send(gin.H{"error": err.Error()})
-					return
-				}
-			}
-			send(api.ProgressResponse{Status: "success"})
+			finish(false, false)
 			return
 		}
 
 		var baseLayers []*modelLayer
+		var sources []manifest.SourceRevision
+		keepOrigin := false
 		var err error
 		var remote bool
 
@@ -277,7 +286,14 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				remote = true
 			} else {
 				var baseConfig model.ConfigV2
-				baseLayers, baseConfig, err = parseFromModel(reqCtx, fromName, fn)
+				source, sourceErr := createSource(reqCtx, fromName, fn)
+				if sourceErr != nil {
+					send(gin.H{"error": sourceErr.Error()})
+					return
+				}
+				sources = append(sources, source.SourceRevision())
+				keepOrigin = source.Name().EqualFold(name)
+				baseLayers, baseConfig, err = parseFromModel(fromName, source)
 				if err != nil {
 					send(gin.H{"error": err.Error()})
 					return
@@ -342,7 +358,11 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		}
 		config.AddCapabilities(r.Capabilities...)
 
-		if err := createModel(reqCtx, r, name, baseLayers, config, fn); err != nil {
+		if err := createModel(reqCtx, r, name, baseLayers, config, fn, sources...); err != nil {
+			if errors.Is(err, manifest.ErrCreateSourceChanged) {
+				send(gin.H{"error": err.Error(), "status": http.StatusConflict})
+				return
+			}
 			if errors.Is(err, create.ErrBadTemplate) || errors.Is(err, create.ErrInvalidRequires) || errors.Is(err, create.ErrInvalidLicense) || errors.Is(err, errInvalidSplitGGUF) {
 				send(gin.H{"error": err.Error(), "status": http.StatusBadRequest})
 				return
@@ -351,18 +371,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 			return
 		}
 
-		if !envconfig.NoPrune() && len(oldManifestDigests) > 0 {
-			removed, err := manifest.RemoveUnreferencedBlobs(oldManifestDigests...)
-			removeGGUFMetadata(removed...)
-			if err != nil {
-				send(gin.H{"error": err.Error()})
-				return
-			}
-		}
-		if len(r.Files) > 0 {
-			reportDownloadedThinking(reqCtx, name, fn)
-		}
-		send(api.ProgressResponse{Status: "success"})
+		finish(keepOrigin, len(r.Files) > 0)
 	}()
 
 	if r.Stream != nil && !*r.Stream {
@@ -876,7 +885,7 @@ func detectModelTypeFromFile(filePath, digest string) (string, error) {
 	return "", nil
 }
 
-func createModel(ctx context.Context, r api.CreateRequest, name model.Name, baseLayers []*modelLayer, config *model.ConfigV2, fn func(resp api.ProgressResponse)) (err error) {
+func createModel(ctx context.Context, r api.CreateRequest, name model.Name, baseLayers []*modelLayer, config *model.ConfigV2, fn func(resp api.ProgressResponse), sources ...manifest.SourceRevision) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -998,7 +1007,7 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := manifest.WriteManifestWithMetadata(name, *configLayer, layers, runner, format); err != nil {
+	if err := manifest.WriteManifestWithMetadata(name, *configLayer, layers, runner, format, sources...); err != nil {
 		return err
 	}
 
@@ -1011,6 +1020,7 @@ func createManifestList(ctx context.Context, r api.CreateRequest, name model.Nam
 	}
 
 	manifests := make([]manifest.Manifest, 0, len(r.List))
+	sources := make([]manifest.SourceRevision, 0, len(r.List))
 	signatures := make([]manifestListChildSignature, 0, len(r.List))
 	seenDigests := make(map[string]string)
 	seenRunners := make(map[string]string)
@@ -1039,10 +1049,14 @@ func createManifestList(ctx context.Context, r api.CreateRequest, name model.Nam
 			return err
 		}
 
-		data, err := manifest.ReadManifestData(childName)
+		data, snapshot, err := manifest.ReadManifestSource(childName)
 		if err != nil {
 			return fmt.Errorf("read manifest %s: %w", ref, err)
 		}
+		if !matchesModelSource(modelRef.Name, childName) {
+			return newManifestListRequestError("local model has a different or unknown origin: %s", ref)
+		}
+		sources = append(sources, snapshot)
 
 		var child manifest.Manifest
 		if err := json.Unmarshal(data, &child); err != nil {
@@ -1111,7 +1125,7 @@ func createManifestList(ctx context.Context, r api.CreateRequest, name model.Nam
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	parentDigest, err := manifest.WriteManifestList(name, manifests)
+	parentDigest, err := manifest.WriteManifestList(name, manifests, sources...)
 	if err != nil {
 		return err
 	}

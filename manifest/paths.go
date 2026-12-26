@@ -222,6 +222,12 @@ func pruneManifestRoots() error {
 	return nil
 }
 
+// SameLogicalName treats the two public registry spellings as the same
+// local storage key without conflating third-party registries.
+func SameLogicalName(a, b model.Name) bool {
+	return normalizeLogicalName(a).EqualFold(normalizeLogicalName(b))
+}
+
 // normalizeLogicalName maps any public host to the legacy default
 // so that map keys use a single identity regardless of on-disk host.
 func normalizeLogicalName(n model.Name) model.Name {

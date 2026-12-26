@@ -270,6 +270,7 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 	} else {
 		_ = os.Remove(path)
 	}
+	job.releaseAbandonedResumeVoice()
 }
 
 func (v *imageService) recoverImageJobStates() {

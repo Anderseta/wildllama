@@ -304,3 +304,102 @@ func TestMediaQueueHistoryMissingStepDoesNotStartOver(t *testing.T) {
 	require.Equal(t, 202, code, response)
 	require.Equal(t, 1, svc.jobs[0].diskStep)
 }
+
+func TestMediaQueueHistoryPreservesUnavailableStepUntilRepair(t *testing.T) {
+	for _, status := range []string{"failed", "cancelled", "interrupted"} {
+		t.Run(status, func(t *testing.T) {
+			_, svc, _, _, _ := newImageTestService(t)
+			svc.workerStarted = true
+			job := pausedVideoFixture(svc.root, "recoverable", "clip")
+			job.Generation.Profile.Width, job.Generation.Profile.Height = 64, 64
+			job.Status, job.Phase, job.CheckpointStep = status, status, 1
+			svc.jobs = []*imageJob{job}
+			path := preparedVideoFixture(t, svc.root, "clip")
+			require.NoError(t, writeImageJSON(path+".json", imagegen.VideoSource{
+				ID: "clip", Width: 64, Height: 64, Frames: job.Video.History.Frames,
+			}))
+			job.discoverSavedStep()
+			if status == "interrupted" {
+				require.Equal(t, "paused", job.Status)
+			}
+			require.NoError(t, svc.detachVideoSource("clip"))
+			require.FileExists(t, path)
+			code, _ := svc.resumeVideo(job.ID)
+			require.Equal(t, 409, code)
+			require.Empty(t, svc.queue)
+			require.Zero(t, cloneImageJobLocked(job).ResumeStep)
+
+			// History pressure must not orphan a checkpoint during a storage outage.
+			for range 200 {
+				svc.jobs = append(svc.jobs, &imageJob{ID: newImageID(), Kind: "generate", Status: "completed", CreatedAt: time.Now()})
+			}
+			require.NoError(t, svc.persistJobsLocked())
+			require.Same(t, job, svc.jobs[0])
+			require.Len(t, svc.jobs, 201)
+			writeQueueHistoryStep(t, job)
+			code, response := svc.resumeVideo(job.ID)
+			require.Equal(t, 202, code, response)
+			require.Equal(t, 1, svc.jobs[0].diskStep)
+			require.False(t, svc.jobs[0].ResumeFromStart)
+			require.FileExists(t, path)
+		})
+	}
+}
+
+func TestMediaQueueHistoryClearedVideoStillDeduplicatesRecentRequest(t *testing.T) {
+	_, svc, _, _, _ := newImageTestService(t)
+	svc.workerStarted = true
+	now := time.Now().UTC()
+	for range 199 {
+		svc.jobs = append(svc.jobs, &imageJob{ID: newImageID(), Kind: "generate", Status: "completed", CreatedAt: now.Add(-time.Hour)})
+	}
+	latest := &imageJob{ID: "latest", RequestID: "retry", Fingerprint: "unique", Kind: "video", Status: "cancelled",
+		CreatedAt: now.Add(-2 * time.Hour), FinishedAt: &now, Video: &imagegen.VideoOptions{Story: "private"}}
+	svc.jobs = append(svc.jobs, latest)
+	code, response := svc.clearVideoHistory(latest.ID)
+	require.Equal(t, 200, code, response)
+	_, err := svc.enqueue(&imageJob{Kind: "generate", RequestID: "next"})
+	require.NoError(t, err)
+	replay, err := svc.enqueue(&imageJob{Kind: "video", RequestID: latest.RequestID, Fingerprint: latest.Fingerprint})
+	require.NoError(t, err)
+	require.Equal(t, latest.ID, replay.ID)
+	require.True(t, replay.HistoryCleared)
+	require.Nil(t, replay.Video)
+	require.Len(t, svc.queue, 1)
+}
+
+func TestMediaQueueHistoryCancelledResumeReleasesUnusedVoice(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	svc.workerStarted = true
+	job := pausedVideoFixture(svc.root, "voice", "")
+	job.Video.History = nil
+	job.voiceReference = []byte("private sample")
+	job.VoiceDigest = videoVoiceDigest(job.voiceReference)
+	svc.jobs = []*imageJob{job}
+	svc.persistImageJobStateLocked(job)
+	voice := job.videoCheckpointPath() + ".voice"
+	require.FileExists(t, voice)
+	code, response := svc.resumeVideo(job.ID)
+	require.Equal(t, 202, code, response)
+	require.FileExists(t, voice)
+	// A failed cancellation write leaves a durable queued retry that still
+	// needs its voice after a restart.
+	history := filepath.Join(svc.root, "jobs.json")
+	recovery := filepath.Join(svc.root, "job-state", job.ID+".json")
+	require.NoError(t, os.Rename(history, history+".old"))
+	require.NoError(t, os.Mkdir(history, 0700))
+	require.NoError(t, os.MkdirAll(recovery, 0700))
+	cancel := func() int {
+		return imageTestHTTP(router, "POST", "/api/videos/jobs/"+job.ID+"/cancel", nil, "").Code
+	}
+	require.Equal(t, 500, cancel())
+	require.FileExists(t, voice)
+	require.NoError(t, os.Remove(history))
+	require.NoError(t, os.Rename(history+".old", history))
+	require.NoError(t, os.Remove(recovery))
+	require.Equal(t, 200, cancel())
+	require.False(t, svc.jobs[0].canResumeVideo())
+	require.Empty(t, svc.jobs[0].VoiceDigest)
+	require.Nil(t, svc.jobs[0].voiceReference)
+	require.NoFileExists(t, voice)
+}

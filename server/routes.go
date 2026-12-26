@@ -1912,6 +1912,10 @@ func (s *Server) DeleteHandler(c *gin.Context) {
 		return
 	}
 	defer release()
+	if !matchesModelSource(modelRef.Name, n) {
+		c.JSON(http.StatusConflict, gin.H{"error": "local model has a different or unknown origin; select the local name to delete it"})
+		return
+	}
 	removed, err := manifest.RemoveNamed(n)
 	if err != nil {
 		switch {
@@ -2401,6 +2405,20 @@ func (s *Server) CopyHandler(c *gin.Context) {
 		return
 	}
 	defer release()
+	// Keep the registry check and the subsequent snapshot on the same
+	// source when a qualified request fell back to the local alias.
+	if !manifest.SameLogicalName(srcRef.Name, src) && modelWriteKey(src) != modelWriteKey(dst) {
+		releaseSource, _ := reserveModelTarget(src)
+		if releaseSource == nil {
+			c.JSON(http.StatusConflict, gin.H{"error": errModelWriteBusy.Error()})
+			return
+		}
+		defer releaseSource()
+	}
+	if !matchesModelSource(srcRef.Name, src) {
+		c.JSON(http.StatusConflict, gin.H{"error": "local model has a different or unknown origin; select the local source to copy it"})
+		return
+	}
 	warning, err := CopyModel(src, dst)
 	switch {
 	case errors.Is(err, os.ErrNotExist):

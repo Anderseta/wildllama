@@ -761,17 +761,33 @@ func parseNamedManifest(n model.Name, preferences []string) (*Manifest, error) {
 }
 
 func ReadManifestData(n model.Name) ([]byte, error) {
+	data, _, err := ReadManifestSource(n)
+	return data, err
+}
+
+// SourceRevision identifies the named snapshot used to prepare an import.
+// For manifest lists the digest covers the parent, not just the selected child.
+type SourceRevision struct {
+	name   model.Name
+	digest string
+}
+
+func (m *Manifest) SourceRevision() SourceRevision {
+	return SourceRevision{m.name, m.digest}
+}
+
+func ReadManifestSource(n model.Name) ([]byte, SourceRevision, error) {
 	if !n.IsFullyQualified() {
-		return nil, model.Unqualified(n)
+		return nil, SourceRevision{}, model.Unqualified(n)
 	}
 
 	p, root, err := resolveManifestPath(n)
 	if err != nil {
-		return nil, err
+		return nil, SourceRevision{}, err
 	}
 
-	data, _, _, err := readVerifiedManifest(p, root)
-	return data, err
+	data, _, digest, err := readVerifiedManifest(p, root)
+	return data, SourceRevision{n, digest}, err
 }
 
 // ReadManifestSnapshot returns a verified manifest and its original bytes from
@@ -1170,7 +1186,7 @@ func WriteManifest(name model.Name, config Layer, layers []Layer) error {
 
 // WriteManifestWithMetadata stores a single runnable manifest with optional
 // runner and weight format metadata.
-func WriteManifestWithMetadata(name model.Name, config Layer, layers []Layer, runner, format string) error {
+func WriteManifestWithMetadata(name model.Name, config Layer, layers []Layer, runner, format string, sources ...SourceRevision) error {
 	m := Manifest{
 		SchemaVersion: 2,
 		MediaType:     MediaTypeManifest,
@@ -1185,7 +1201,7 @@ func WriteManifestWithMetadata(name model.Name, config Layer, layers []Layer, ru
 		return err
 	}
 
-	return WriteManifestData(name, b.Bytes())
+	return writeManifestData(name, b.Bytes(), true, sources...)
 }
 
 // NewManifestReference returns a manifest-list entry that points at an existing
@@ -1224,8 +1240,8 @@ func WriteManifestDataPreserveLegacy(name model.Name, data []byte) error {
 
 // WriteManifestList stores a manifest list referencing refs under name. It
 // returns the digest of the stored manifest-list document blob.
-func WriteManifestList(name model.Name, refs []Manifest) (string, error) {
-	return writeManifestList(name, refs, false)
+func WriteManifestList(name model.Name, refs []Manifest, sources ...SourceRevision) (string, error) {
+	return writeManifestList(name, refs, false, sources...)
 }
 
 // WriteManifestListPreserveLegacy stores a manifest list while keeping any
@@ -1235,7 +1251,7 @@ func WriteManifestListPreserveLegacy(name model.Name, refs []Manifest) (string, 
 	return writeManifestList(name, refs, true)
 }
 
-func writeManifestList(name model.Name, refs []Manifest, preserveLegacy bool) (string, error) {
+func writeManifestList(name model.Name, refs []Manifest, preserveLegacy bool, sources ...SourceRevision) (string, error) {
 	parent := Manifest{
 		SchemaVersion: 2,
 		MediaType:     MediaTypeManifestList,
@@ -1256,6 +1272,9 @@ func writeManifestList(name model.Name, refs []Manifest, preserveLegacy bool) (s
 	// the pruning lock. A partial list may still refer to absent variants.
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
+	if err := verifySourcesLocked(sources); err != nil {
+		return "", err
+	}
 	if _, err := referencedBlobDigestsForData(digest, data); err != nil {
 		return "", err
 	}
@@ -1290,13 +1309,40 @@ func WriteManifestCopy(src, dst model.Name, snapshot, prepared []byte) error {
 	return writeManifestDataLocked(dst, prepared, true)
 }
 
-func writeManifestData(name model.Name, data []byte, removeLegacy bool) error {
+var ErrCreateSourceChanged = errors.New("source model changed during creation")
+
+// Validate small named manifests under the same lock as publication and
+// pruning. Expensive conversion and GGUF reads stay outside the lock.
+func verifySourcesLocked(sources []SourceRevision) error {
+	for _, source := range sources {
+		if !source.name.IsFullyQualified() || source.digest == "" {
+			return ErrCreateSourceChanged
+		}
+		path, root, err := resolveManifestPath(source.name)
+		var current string
+		if err == nil {
+			_, _, current, err = readVerifiedManifestLocked(path, root)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err != nil || current != source.digest {
+			return fmt.Errorf("%w: %s", ErrCreateSourceChanged, source.name.DisplayShortest())
+		}
+	}
+	return nil
+}
+
+func writeManifestData(name model.Name, data []byte, removeLegacy bool, sources ...SourceRevision) error {
 	if !name.IsFullyQualified() {
 		return model.Unqualified(name)
 	}
 
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
+	if err := verifySourcesLocked(sources); err != nil {
+		return err
+	}
 	return writeManifestDataLocked(name, data, removeLegacy)
 }
 

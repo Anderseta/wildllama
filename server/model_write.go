@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -17,6 +18,23 @@ var modelWrites sync.Map // lowercase local model name -> chan struct{}
 var errModelWriteBusy = errors.New("model update already in progress for this destination")
 
 type createTargetKey struct{}
+
+// A qualified source can resolve to a host-free local name only if that
+// registry actually supplied the model. Plain local names remain unambiguous.
+func matchesModelSource(requested, found model.Name) bool {
+	if manifest.SameLogicalName(requested, found) {
+		return true
+	}
+	if !requested.LocalName().EqualFold(found) {
+		return false
+	}
+	origin := manifest.ModelOrigin(found)
+	if origin == "" {
+		return false
+	}
+	source := model.ParseName(origin)
+	return source.EqualFold(requested) || (isHuggingFaceName(source) && isHuggingFaceName(requested) && source.LocalName().EqualFold(found))
+}
 
 func modelWriteKey(n model.Name) string {
 	return strings.ToLower(n.LocalName().String())

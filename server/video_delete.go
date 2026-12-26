@@ -231,10 +231,11 @@ func removeVideoState(root, id string) error {
 	return err
 }
 
-// Keep only enough to recognize a previously accepted request on replay.
+// Keep the request's place in the bounded history. Without its timestamps
+// even the most recent deletion is evicted first, allowing duplicate work.
 func videoTombstone(j *imageJob) *imageJob {
 	return &imageJob{ID: j.ID, Kind: j.Kind, RequestID: j.RequestID, Fingerprint: j.Fingerprint,
-		Status: j.Status, Phase: j.Status, HistoryCleared: true}
+		CreatedAt: j.CreatedAt, FinishedAt: j.FinishedAt, Status: j.Status, Phase: j.Status, HistoryCleared: true}
 }
 
 func (v *imageService) scrubDeletedVideoHistory() {

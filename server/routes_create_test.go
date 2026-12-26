@@ -539,7 +539,11 @@ func TestCreateModelRetainsSplitGGUF(t *testing.T) {
 		}
 	}
 
-	inheritedLayers, inheritedConfig, err := parseFromModel(t.Context(), name, func(api.ProgressResponse) {})
+	source, err := createSource(t.Context(), name, func(api.ProgressResponse) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inheritedLayers, inheritedConfig, err := parseFromModel(name, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +551,7 @@ func TestCreateModelRetainsSplitGGUF(t *testing.T) {
 		t.Fatalf("inherited layers contain %d logical layers, want one split layer", len(inheritedLayers))
 	}
 	derivedName := model.ParseName("test-create-from-split-gguf:latest")
-	if err := createModel(t.Context(), api.CreateRequest{Model: derivedName.String()}, derivedName, inheritedLayers, &inheritedConfig, func(api.ProgressResponse) {}); err != nil {
+	if err := createModel(t.Context(), api.CreateRequest{Model: derivedName.String()}, derivedName, inheritedLayers, &inheritedConfig, func(api.ProgressResponse) {}, source.SourceRevision()); err != nil {
 		t.Fatal(err)
 	}
 	derived, err := GetModel(derivedName.String())
