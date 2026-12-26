@@ -1267,22 +1267,22 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	addEOS := m.metadata.Bool("tokenizer.ggml.add_eos_token", true)
 	bos := int(m.metadata.Int("tokenizer.ggml.bos_token_id"))
 	eos := int(m.metadata.Int("tokenizer.ggml.eos_token_id"))
-	adjustTokenLimit := func(tokens []int, limit int) int {
-		if len(tokens) > 0 {
-			if addBOS && tokens[0] != bos {
-				limit--
-			}
-			if addEOS && tokens[len(tokens)-1] != eos {
-				limit--
-			}
-		}
-		return limit
-	}
 	truncate := req.Truncate == nil || *req.Truncate
 	prepareText := func(ctx context.Context, text string, tokens []int, limit int) (string, bool, error) {
-		ctxLen := adjustTokenLimit(tokens, contextLimit)
+		if err := ctx.Err(); err != nil {
+			return "", false, err
+		}
+		ctxLen := contextLimit
 		if limit > 0 {
-			ctxLen = min(ctxLen, adjustTokenLimit(tokens, limit))
+			ctxLen = min(ctxLen, limit)
+		}
+		if len(tokens) > 0 && addBOS && tokens[0] != bos {
+			ctxLen--
+		}
+		// Reserve EOS for the prefix that will actually reach the runner.
+		// Truncation may discard a terminal EOS or expose one earlier.
+		if retained := min(len(tokens), ctxLen); addEOS && retained > 0 && tokens[retained-1] != eos {
+			ctxLen--
 		}
 
 		if ctxLen <= 0 {
@@ -1299,7 +1299,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		if err != nil {
 			return "", false, err
 		}
-		return truncated, true, nil
+		// A batch may immediately tokenize this prefix again to compute its
+		// packing cost. Drop late results before starting that extra work.
+		return truncated, true, ctx.Err()
 	}
 
 	embedWithRetry := func(ctx context.Context, item embeddingInput, prepared bool) ([]float32, int, error) {
@@ -1321,7 +1323,13 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		emb, tokCount, err := r.Embedding(ctx, text, item.media)
+		if cause := ctx.Err(); cause != nil {
+			return nil, 0, cause
+		}
 		if err == nil {
 			return emb, tokCount, nil
 		}
@@ -1361,6 +1369,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			return nil, 0, err
 		}
 
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		return r.Embedding(ctx, truncated, item.media)
 	}
 
@@ -1382,7 +1393,13 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			trainedDimensions = ed.EmbeddingDimensions()
 		}
 	}
+	// Admission released surplus capacity using the model's native width.
+	// Check it before trimming or copying repeated rows into the result.
+	maxWidth := outputBytes / 4 / int64(len(input))
 	finish := func(vector []float32) ([]float32, error) {
+		if int64(len(vector)) > maxWidth {
+			return nil, api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: fmt.Sprintf("runner returned %d embedding dimensions, exceeding the reserved width of %d", len(vector), maxWidth)}
+		}
 		return finalizeEmbedding(vector, req.Dimensions, trainedDimensions)
 	}
 	embeddings, totalTokens, usedBatch, err := prepareEmbeddingBatch(ctx, r, input, rememberTokens, func() { clear(tokenCache) }, cachedTokenize, prepareBatchText, embedPrepared, finish)
@@ -1405,6 +1422,10 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			vector, err = finish(vector)
 			return vector, count, err
 		})
+	}
+	if ctx.Err() != nil {
+		c.AbortWithStatus(499)
+		return
 	}
 	if err != nil {
 		if s.handleEmbeddingOOM(c, m, err) {
@@ -1560,7 +1581,16 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 		return
 	}
 
-	embedding, _, err := r.Embedding(c.Request.Context(), req.Prompt, nil)
+	ctx := c.Request.Context()
+	if ctx.Err() != nil {
+		c.AbortWithStatus(499)
+		return
+	}
+	embedding, _, err := r.Embedding(ctx, req.Prompt, nil)
+	if ctx.Err() != nil {
+		c.AbortWithStatus(499)
+		return
+	}
 	if err != nil {
 		if s.handleEmbeddingOOM(c, m, err) {
 			return
@@ -1571,6 +1601,11 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 
 	if len(embedding) == 0 {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "runner returned an empty embedding"})
+		return
+	}
+	// The legacy endpoint returns float64, unlike /api/embed.
+	if limit := s.requestAdmission().limits.OutputBytes; int64(len(embedding)) > limit/8 {
+		inferenceError(c, http.StatusRequestEntityTooLarge, "embedding_output_limit", fmt.Sprintf("embedding output exceeds %d bytes", limit))
 		return
 	}
 	e := make([]float64, len(embedding))

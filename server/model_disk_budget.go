@@ -92,16 +92,29 @@ func (r *modelDiskReservation) checkLocked(additional int64) error {
 	return r.owner.check(r.ctx, r.path, total)
 }
 
-func (r *modelDiskReservation) grow(n int64) error {
-	if r == nil {
-		return nil
+// reserveChunk belongs to a single unknown-length reader. Reuse a small
+// rolling reservation instead of querying the filesystem on every Read.
+func (r *modelDiskReservation) reserveChunk(n int64) error {
+	if r.remaining.Load() >= n && time.Since(r.lastCheck) < time.Second {
+		return r.ctx.Err()
 	}
 	r.owner.mu.Lock()
 	defer r.owner.mu.Unlock()
-	if err := r.checkLocked(n); err != nil {
-		return err
+	// Replace the unspent window under the same lock as other admissions.
+	// Near the free-space floor only the actual bytes must fit.
+	r.remaining.Store(0)
+	window := max(n, 1<<20)
+	if err := r.checkLocked(window); err != nil {
+		if window == n || !imagegen.IsDiskSpaceError(err) {
+			return err
+		}
+		window = n
+		if err := r.checkLocked(window); err != nil {
+			return err
+		}
 	}
-	r.remaining.Add(n)
+	r.remaining.Store(window)
+	r.lastCheck = time.Now()
 	return nil
 }
 
@@ -174,15 +187,22 @@ type modelDiskReader struct {
 }
 
 func (r *modelDiskReader) Read(p []byte) (int, error) {
+	if r.reservation == nil {
+		return r.source.Read(p)
+	}
 	r.reservation.consume(r.pending)
 	r.pending = 0
-	if err := r.reservation.check(); err != nil {
+	if r.unknown {
+		if err := r.reservation.ctx.Err(); err != nil {
+			return 0, err
+		}
+	} else if err := r.reservation.check(); err != nil {
 		return 0, err
 	}
 	n, err := r.source.Read(p)
 	if n > 0 {
 		if r.unknown {
-			if spaceErr := r.reservation.grow(int64(n)); spaceErr != nil {
+			if spaceErr := r.reservation.reserveChunk(int64(n)); spaceErr != nil {
 				return 0, spaceErr
 			}
 		}

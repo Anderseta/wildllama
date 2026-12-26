@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/imagegen"
@@ -80,6 +81,68 @@ func TestModelDiskBudgetChecksUnknownLengthBeforePublishingReadBytes(t *testing.
 	n, err = reader.Read(buffer)
 	require.Zero(t, n)
 	require.ErrorIs(t, err, imagegen.ErrInsufficientDiskSpace)
+}
+
+func TestModelDiskBudgetAmortizesChunkedImportChecks(t *testing.T) {
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "1")
+	const size = 4 << 20
+	free := int64(size)
+	budget := testModelDiskBudget(&free)
+	check, calls := budget.check, 0
+	budget.check = func(ctx context.Context, path string, remaining int64) error {
+		calls++
+		return check(ctx, path, remaining)
+	}
+	reservation, err := budget.reserve(t.Context(), "fixture", 0)
+	require.NoError(t, err)
+	defer reservation.close()
+	reader := &modelDiskReader{source: bytes.NewReader(make([]byte, size)), reservation: reservation, unknown: true}
+	buffer := make([]byte, 32<<10)
+	for free > 0 {
+		n, err := reader.Read(buffer)
+		require.NoError(t, err)
+		require.Equal(t, len(buffer), n)
+		require.GreaterOrEqual(t, reservation.remaining.Load(), int64(n))
+		free -= int64(n)
+	}
+	_, err = reader.Read(buffer)
+	require.ErrorIs(t, err, io.EOF)
+	require.Zero(t, reservation.remaining.Load())
+	require.LessOrEqual(t, calls, 6, "free-space queries per 4 MiB")
+}
+
+func TestModelDiskBudgetRechecksSlowImportAndKeepsOtherReservations(t *testing.T) {
+	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "1")
+	free := int64(2 << 20)
+	budget := testModelDiskBudget(&free)
+	other, err := budget.reserve(t.Context(), "other", 100)
+	require.NoError(t, err)
+	defer other.close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reservation, err := budget.reserve(ctx, "fixture", 0)
+	require.NoError(t, err)
+	defer reservation.close()
+	reader := &modelDiskReader{source: bytes.NewBufferString("abcdefgh"), reservation: reservation, unknown: true}
+	buf := make([]byte, 2)
+	_, err = reader.Read(buf)
+	require.NoError(t, err)
+	_, err = budget.reserve(t.Context(), "third", free-100)
+	require.ErrorIs(t, err, imagegen.ErrInsufficientDiskSpace)
+	// Another application filled most of the disk during a slow read.
+	reservation.lastCheck = time.Now().Add(-2 * time.Second)
+	free = 102
+	n, err := reader.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	require.Equal(t, int64(2), reservation.remaining.Load())
+	free -= 2
+	n, err = reader.Read(buf)
+	require.Zero(t, n)
+	require.ErrorIs(t, err, imagegen.ErrInsufficientDiskSpace)
+	cancel()
+	_, err = reader.Read(buf)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestModelDiskBudgetCanBeDisabled(t *testing.T) {

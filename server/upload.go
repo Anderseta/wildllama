@@ -170,6 +170,9 @@ func (b *blobUpload) checkSource() error {
 
 // run uploads prepared parts. The shared transfer publishes its result through done.
 func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if b.mounted {
 		return nil
 	}
@@ -190,11 +193,16 @@ func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 
 	g, inner := errgroup.WithContext(ctx)
 	g.SetLimit(numUploadParts)
+dispatch:
 	for i := range b.Parts {
 		part := &b.Parts[i]
 		select {
 		case <-inner.Done():
+			break dispatch
 		case requestURL := <-b.nextURL:
+			if inner.Err() != nil {
+				break dispatch
+			}
 			g.Go(func() error {
 				partOpts := *opts // auth retries must not race other parts' tokens
 				var err error
@@ -226,6 +234,11 @@ func (b *blobUpload) run(ctx context.Context, opts *registryOptions) error {
 	}
 
 	if err := g.Wait(); err != nil {
+		return err
+	}
+	// Wait only reports worker errors. Cancellation can leave unstarted
+	// parts with no checksum and a session URL still ready to commit.
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := b.checkSource(); err != nil {

@@ -412,6 +412,36 @@ func TestUploadRejectsUnverifiedOrTruncatedBlob(t *testing.T) {
 	}
 }
 
+func TestUploadCancelledWithSessionReady(t *testing.T) {
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("unexpected request after cancellation: %s", r.Method)
+		}
+		w.Header().Set("Location", "/upload/session")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer registry.Close()
+	_, layer, _ := uploadFixture(t, registry.URL)
+	upload := &blobUpload{Layer: layer}
+	opts := &registryOptions{Insecure: true}
+	start, _ := url.Parse(registry.URL)
+	if err := upload.Prepare(t.Context(), start, opts); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// Both the session URL and cancellation are ready. Neither dispatch
+	// nor commit should consume an unstarted part.
+	for range 32 {
+		if err := upload.run(ctx, opts); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled upload: %v", err)
+		}
+		if len(upload.nextURL) != 1 || upload.Completed.Load() != 0 {
+			t.Fatal("cancelled upload started a part or advanced the session")
+		}
+	}
+}
+
 func TestUploadRejectsReplacedSourceBeforeSending(t *testing.T) {
 	var patches atomic.Int32
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

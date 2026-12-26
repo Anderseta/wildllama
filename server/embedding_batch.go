@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 
@@ -24,6 +25,14 @@ func retryEmbeddingLimit(err error) bool {
 	return errors.As(err, &status) && status.StatusCode == http.StatusRequestEntityTooLarge && !llm.IsOutOfMemory(err)
 }
 
+func addEmbeddingTokens(total *int, n int) error {
+	if n < 0 || n > math.MaxInt-*total {
+		return api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: "invalid embedding token count from runner"}
+	}
+	*total += n
+	return nil
+}
+
 // Each active input owns its tokenizer result through a possible retry.
 // Reuse the finished embedding for identical text. Media inputs can carry
 // different bytes for the same text and must be processed independently.
@@ -39,7 +48,11 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, single 
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		return [][]float32{vector}, count, nil
+		var total int
+		if err := addEmbeddingTokens(&total, count); err != nil {
+			return nil, 0, err
+		}
+		return [][]float32{vector}, total, nil
 	}
 	group, workCtx := errgroup.WithContext(ctx)
 	group.SetLimit(16)
@@ -87,7 +100,9 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, single 
 		if len(vectors[i]) != len(vectors[0]) {
 			return nil, 0, fmt.Errorf("inconsistent embedding dimensions in response")
 		}
-		total += n
+		if err := addEmbeddingTokens(&total, n); err != nil {
+			return nil, 0, err
+		}
 	}
 	return vectors, total, nil
 }
@@ -221,7 +236,9 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 				if err != nil {
 					break
 				}
-				count += n
+				if err := addEmbeddingTokens(&count, n); err != nil {
+					return nil, 0, true, err
+				}
 			}
 		}
 		if err != nil {
@@ -229,6 +246,9 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		}
 		if len(vectors) != len(group) {
 			return nil, 0, true, fmt.Errorf("invalid embedding batch result")
+		}
+		if err := addEmbeddingTokens(&total, count); err != nil {
+			return nil, 0, true, err
 		}
 		for i, job := range group {
 			if err := ctx.Err(); err != nil {
@@ -254,7 +274,6 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 				result[index] = slices.Clone(vector)
 			}
 		}
-		total += count
 		offset = end
 	}
 	if err := ctx.Err(); err != nil {

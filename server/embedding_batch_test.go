@@ -81,6 +81,36 @@ func TestEmbeddingBatchGroupingDedupAndFallback(t *testing.T) {
 
 func rawEmbedding(v []float32) ([]float32, error) { return v, nil }
 
+type invalidUsageBatch struct {
+	batchFixture
+	count int
+}
+
+func (f *invalidUsageBatch) EmbeddingBatch(ctx context.Context, inputs []string) ([][]float32, int, error) {
+	vecs, _, err := f.batchFixture.EmbeddingBatch(ctx, inputs)
+	return vecs, f.count, err
+}
+
+func TestEmbeddingBatchRejectsInvalidUsage(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		for _, count := range []int{-1, math.MaxInt} {
+			f := &invalidUsageBatch{batchFixture: batchFixture{fail: fallback}, count: count}
+			// First group has three items. The tail either overflows an
+			// accepted native count, or the fallback overflows inside the group.
+			input := []embeddingInput{{text: "a"}, {text: "b"}, {text: "c"}, {text: "d"}}
+			result, _, used, err := prepareEmbeddingBatch(t.Context(), f, input,
+				func(string, []int) {}, func() {},
+				func(string) ([]int, error) { return []int{1}, nil },
+				func(text string) (string, bool, error) { return text, false, nil },
+				func(embeddingInput) ([]float32, int, error) { return []float32{1, 2}, count, nil }, rawEmbedding)
+			var status api.StatusError
+			if !used || result != nil || !errors.As(err, &status) || status.StatusCode != 500 {
+				t.Errorf("fallback=%t count=%d vectors=%v err=%v", fallback, count, result, err)
+			}
+		}
+	}
+}
+
 type limitedEmbeddingBatch struct {
 	batchFixture
 	attempts []int

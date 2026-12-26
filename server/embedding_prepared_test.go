@@ -114,6 +114,10 @@ func (*invalidEmbeddingFixture) Embedding(_ context.Context, text string, _ [][]
 		return nil, 1, nil
 	case "wide":
 		return []float32{3, 4, 5}, 1, nil
+	case "negative":
+		return []float32{3, 4}, -1, nil
+	case "overflow":
+		return []float32{3, 4}, math.MaxInt, nil
 	case "nan":
 		return []float32{1, float32(math.NaN())}, 1, nil
 	}
@@ -135,6 +139,10 @@ func TestEmbeddingRejectsInvalidRunnerOutput(t *testing.T) {
 	go s.sched.Run(t.Context())
 	for _, req := range []api.EmbedRequest{
 		{Model: name, Input: []string{"ok", "wide"}, Dimensions: 1},
+		{Model: name, Input: []string{"wide", "wide"}, Dimensions: 1},
+		{Model: name, Input: "wide"},
+		{Model: name, Input: "negative"},
+		{Model: name, Input: []string{"overflow", "ok"}},
 		{Model: name, Input: "empty"},
 		{Model: name, Input: "ok", Dimensions: -1},
 	} {
@@ -152,6 +160,129 @@ func TestEmbeddingRejectsInvalidRunnerOutput(t *testing.T) {
 	valid := createRequest(t, s.EmbeddingsHandler, api.EmbeddingRequest{Model: name, Prompt: "ok"})
 	if valid.Code != http.StatusOK || !strings.Contains(valid.Body.String(), "[3,4]") {
 		t.Fatalf("legacy vector changed: %d %s", valid.Code, valid.Body.String())
+	}
+	s.requestAdmission().limits.OutputBytes = 16
+	large := createRequest(t, s.EmbeddingsHandler, api.EmbeddingRequest{Model: name, Prompt: "wide"})
+	if large.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("legacy float64 output exceeded 16 bytes: %d %s", large.Code, large.Body.String())
+	}
+	s.requestAdmission().limits.OutputBytes = 1
+	for _, input := range []any{"", nil, []string{}} {
+		res := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: name, Input: input})
+		if res.Code != http.StatusOK {
+			t.Errorf("load-only request %v charged for an embedding: %d %s", input, res.Code, res.Body.String())
+		}
+	}
+}
+
+type canceledEmbeddingFixture struct {
+	batchFixture
+	cancel context.CancelFunc
+	stage  string
+	calls  int
+}
+
+func (f *canceledEmbeddingFixture) Tokenize(context.Context, string) ([]int, error) {
+	if f.stage == "tokenize" {
+		f.cancel()
+	} else if f.stage == "batch-trim" {
+		f.calls++
+	}
+	return []int{1, 2, 3, 4, 5}, nil
+}
+
+func (f *canceledEmbeddingFixture) Detokenize(context.Context, []int) (string, error) {
+	f.calls++
+	if f.stage == "batch-trim" {
+		f.cancel()
+	}
+	return "short", nil
+}
+
+func (f *canceledEmbeddingFixture) Embedding(context.Context, string, [][]byte) ([]float32, int, error) {
+	f.calls++
+	f.cancel()
+	if f.stage == "retry" {
+		return nil, 0, api.StatusError{StatusCode: 413}
+	}
+	return []float32{3, 4}, 1, nil
+}
+
+func TestEmbeddingCancellationStopsFurtherWork(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const name = "embedding-canceled"
+	writeShowManifestVariant(t, name, manifest.RunnerGGML, manifest.FormatGGUF,
+		model.ConfigV2{ModelFormat: manifest.FormatGGUF, Capabilities: []string{string(model.CapabilityEmbedding)}},
+		map[string]any{"general.architecture": "llama", "llama.context_length": uint32(64)})
+	for _, stage := range []string{"tokenize", "batch-trim", "retry", "legacy"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			runner := &canceledEmbeddingFixture{stage: stage, cancel: cancel}
+			s := &Server{sched: InitScheduler(t.Context())}
+			s.sched.getGpuFn, s.sched.getSystemInfoFn = getGpuFn, getSystemInfoFn
+			s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+				req.successCh <- &runnerRef{llama: runner}
+				return false
+			}
+			go s.sched.Run(t.Context())
+			handler, want := s.EmbedHandler, 1
+			var req any = api.EmbedRequest{Model: name, Input: "text", Options: map[string]any{"num_batch": 4}}
+			switch stage {
+			case "tokenize":
+				want = 0
+			case "batch-trim":
+				req = api.EmbedRequest{Model: name, Input: []string{strings.Repeat("word ", 70), "ok"}}
+			case "legacy":
+				handler, req = s.EmbeddingsHandler, api.EmbeddingRequest{Model: name, Prompt: "text"}
+			}
+			res := createRequest(t, func(c *gin.Context) {
+				c.Request = c.Request.WithContext(ctx)
+				handler(c)
+			}, req)
+			if res.Code != 499 || res.Body.Len() != 0 || runner.calls != want {
+				t.Errorf("status=%d calls=%d want %d body=%s", res.Code, runner.calls, want, res.Body.String())
+			}
+		})
+	}
+}
+
+func TestEmbeddingEOSBudgetUsesRetainedPrefix(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	for _, tc := range []struct {
+		name string
+		eos  uint32
+		want string
+	}{
+		{"removed", 4, "trim trim trim"},
+		{"retained", 3, "trim trim trim trim"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const name = "embedding-eos"
+			writeShowManifestVariant(t, name, manifest.RunnerGGML, manifest.FormatGGUF,
+				model.ConfigV2{ModelFormat: manifest.FormatGGUF, Capabilities: []string{string(model.CapabilityEmbedding)}},
+				map[string]any{"general.architecture": "llama", "llama.context_length": uint32(4),
+					"tokenizer.ggml.add_bos_token": false, "tokenizer.ggml.add_eos_token": true,
+					"tokenizer.ggml.eos_token_id": tc.eos})
+			runner := &preparedEmbeddingFixture{}
+			s := &Server{sched: InitScheduler(t.Context())}
+			s.sched.getGpuFn, s.sched.getSystemInfoFn = getGpuFn, getSystemInfoFn
+			s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+				req.successCh <- &runnerRef{llama: runner}
+				return false
+			}
+			go s.sched.Run(t.Context())
+			// Fixture token IDs are [0,1,2,3,4]. EOS can be in either the
+			// retained prefix or the discarded suffix.
+			text := "one two three four five"
+			for _, input := range []any{text, []string{text, text}} {
+				runner.embedded = nil
+				res := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: name, Input: input})
+				if res.Code != 200 || len(runner.embedded) != 1 || runner.embedded[0] != tc.want {
+					t.Errorf("got status %d, embedded %v; want %q", res.Code, runner.embedded, tc.want)
+				}
+			}
+		})
 	}
 }
 

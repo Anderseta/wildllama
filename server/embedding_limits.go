@@ -50,7 +50,9 @@ func validateEmbeddingInput(input any, limits inferenceLimits) (int, error) {
 	if batch, ok := input.([]any); ok {
 		count = len(batch)
 	}
-	if input == nil {
+	// A standalone empty prompt is a load-only request. Empty rows inside
+	// an actual batch still have a corresponding output vector.
+	if input == nil || input == "" {
 		count = 0
 	}
 	if count > limits.EmbedItems {
