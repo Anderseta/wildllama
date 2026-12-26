@@ -141,6 +141,20 @@ type checkpointFile struct {
 	modified time.Time
 }
 
+// A quota probe or a multi-GiB checksum can outlive the directory listing.
+// Never reclaim a replacement using the name and byte count of an old file.
+func (c *chatCheckpoint) removeCheckpoint(f checkpointFile) error {
+	path := filepath.Join(c.directory, f.name)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != f.size || (!f.modified.IsZero() && !info.ModTime().Equal(f.modified)) {
+		return errors.New("checkpoint changed after enumeration")
+	}
+	return os.Remove(path)
+}
+
 func checkpointName(name string) bool {
 	if len(name) != 64*3+3+4 || !strings.HasSuffix(name, ".slot") || name[64] != '.' || name[129] != '.' {
 		return false
@@ -279,7 +293,11 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 			return nil, ctx.Err()
 		}
 		source := filepath.Join(c.directory, f.name)
-		sum, err := handoffChecksum(ctx, source, f.size)
+		digest, err := checkpointBase(source)
+		if err != nil {
+			continue
+		}
+		sum, logical, err := c.checksum(ctx, source, f.size, digest)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -288,7 +306,9 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 			continue
 		}
 		if hex.EncodeToString(sum[:]) != strings.TrimSuffix(strings.TrimPrefix(f.name, c.prefix()), ".slot") {
-			os.Remove(source)
+			if c.removeCheckpoint(f) == nil {
+				used -= f.size
+			}
 			continue
 		}
 		if c.revoked() {
@@ -296,12 +316,7 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 		}
 		os.Remove(scratch)
 		os.Remove(scratch + ".base")
-		digest, err := checkpointBase(source)
-		if err != nil {
-			continue
-		}
 		direct := cfg.directRestore && digest != ""
-		var logical int64
 		if direct {
 			err = c.linkRestore(ctx, source, scratch, digest)
 		} else {
@@ -324,13 +339,13 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 		}
 		// Native I/O outlives a cancelled HTTP request. Even a complete
 		// restore must relinquish the slot if its owner has gone away.
-		invalidSize := n <= 0 || n > c.maxFile || (!direct && n != logical)
+		invalidSize := n <= 0 || n > c.maxFile || n != logical
 		revoked := c.revoked()
 		if err != nil || invalidSize || revoked || ctx.Err() != nil {
 			// A busy native runner or failed HTTP exchange says nothing
 			// about the already verified on-disk state.
-			if err == nil && invalidSize {
-				os.Remove(source)
+			if err == nil && invalidSize && c.removeCheckpoint(f) == nil {
+				used -= f.size
 			}
 			// Reset the native slot before it can serve the next chat, even
 			// when the requesting client disconnected during the restore.
@@ -575,12 +590,12 @@ func (s *llamaServerRunner) writeChatCheckpoint(ctx context.Context, c *chatChec
 	if err != nil || n <= 0 || n > saveLimit || c.revoked() {
 		return
 	}
-	sum, err := handoffChecksum(saveCtx, scratch, n)
-	if err != nil {
-		return
-	}
 	storedBase, err := checkpointBase(scratch)
 	if err != nil || storedBase != "" && storedBase != base {
+		return
+	}
+	sum, _, err := c.checksum(saveCtx, scratch, n, storedBase)
+	if err != nil {
 		return
 	}
 	baseName := ""
@@ -610,19 +625,33 @@ func (s *llamaServerRunner) writeChatCheckpoint(ctx context.Context, c *chatChec
 	// Retain one independent previous turn for edited branches, within the
 	// existing family quota. A delta already keeps its own full keyframe.
 	if baseName == "" {
-		for _, f := range files {
-			if f.name != name && strings.HasPrefix(f.name, c.prefix()) && f.size <= c.maxFile {
-				if d, err := checkpointBase(filepath.Join(c.directory, f.name)); err == nil && d == "" {
-					baseName = f.name
-					break
-				}
-			}
-		}
+		baseName = c.previousKeyframe(saveCtx, files, name)
 	}
 	for _, f := range files {
 		if f.name != name && f.name != baseName && strings.HasPrefix(f.name, c.prefix()) {
-			os.Remove(filepath.Join(c.directory, f.name))
+			c.removeCheckpoint(f)
 		}
 	}
 	slog.Debug("saved chat prefix", "bytes", n)
+}
+
+func (c *chatCheckpoint) previousKeyframe(ctx context.Context, files []checkpointFile, current string) string {
+	var previous string
+	for _, f := range files {
+		if f.name == current || !strings.HasPrefix(f.name, c.prefix()) || f.size <= 0 || f.size > c.maxFile {
+			continue
+		}
+		if digest, err := checkpointBase(filepath.Join(c.directory, f.name)); err != nil || digest != "" {
+			continue
+		}
+		// Only pay for verification when keeping the newer keyframe
+		// would discard another independent turn.
+		if previous != "" {
+			if _, _, err := c.verifiedBase(ctx, previous[130:194]); err == nil {
+				return previous
+			}
+		}
+		previous = f.name
+	}
+	return previous
 }

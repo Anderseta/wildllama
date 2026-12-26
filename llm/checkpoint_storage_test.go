@@ -1,0 +1,241 @@
+package llm
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func newCheckpointStorage(t *testing.T, handle func(http.ResponseWriter, *http.Request, string)) (*llamaServerRunner, *chatCheckpoint) {
+	t.Helper()
+	t.Setenv(checkpointBudgetEnv, "1")
+	t.Setenv(checkpointDeltaEnv, "1")
+	cfg := &imageHandoffConfig{
+		directory: filepath.Join(t.TempDir(), "handoff"), budget: 256,
+		checkpointProbe: true, directRestore: true,
+	}
+	if err := os.Mkdir(cfg.directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		handle(w, req, filepath.Join(cfg.directory, handoffFile))
+	}))
+	t.Cleanup(srv.Close)
+	runner := &llamaServerRunner{
+		port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: exec.Command("unused"),
+		launch: llamaServerLaunchConfig{handoff: cfg}, checkpointRuntime: strings.Repeat("b", 64),
+	}
+	c := runner.checkpoint("chat")
+	if err := os.Mkdir(c.directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return runner, c
+}
+
+func storeCheckpointTurn(t *testing.T, c *chatCheckpoint, data []byte, age time.Duration) string {
+	t.Helper()
+	path := filepath.Join(c.directory, fmt.Sprintf("%s%x.slot", c.prefix(), sha256.Sum256(data)))
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	then := time.Now().Add(-age)
+	if err := os.Chtimes(path, then, then); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCheckpointRejectsBrokenIncrementalSave(t *testing.T) {
+	base := bytes.Repeat([]byte("a"), 200)
+	header := []byte(fmt.Sprintf("%s%x", deltaMagic, sha256.Sum256(base)))
+	previous := append(append(bytes.Clone(header), copyRecord(90, 1)...), 0)
+	for _, tc := range []struct {
+		name    string
+		records []byte
+		async   bool
+	}{
+		{"missing end", copyRecord(120, 0), false},
+		{"truncated literal", []byte{1, 5, 0, 0, 0, 'x'}, false},
+		{"invalid span", append(copyRecord(120, 90), 0), false},
+		{"over budget", append(append(copyRecord(160, 0), copyRecord(110, 0)...), 0), false},
+		{"trailing bytes", append(copyRecord(120, 0), 0, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, scratch string) {
+				if req.URL.Query().Get("action") != "save" {
+					t.Error("unexpected request", req.URL)
+				}
+				if tc.async {
+					w.Header().Set("X-WildLlama-Checkpoint-Captured", "1")
+				}
+				data := []byte("new full slot")
+				if calls.Add(1) == 1 {
+					data = append(bytes.Clone(header), tc.records...)
+				}
+				if err := os.WriteFile(scratch, data, 0600); err != nil {
+					t.Error(err)
+				}
+				fmt.Fprintf(w, "{\"n_written\":%d}", len(data))
+			})
+			s.launch.handoff.checkpointAsync = tc.async
+			storeCheckpointTurn(t, c, base, time.Hour)
+			old := storeCheckpointTurn(t, c, previous, time.Minute)
+			s.finishChatCheckpoint(t.Context(), c, 4000, nil)
+			s.collectChatCheckpoint(t.Context(), 5*time.Second)
+			if s.checkpointWriting.Load() != nil || !s.checkpointTime.IsZero() {
+				t.Fatal("incomplete delta advanced the save throttle")
+			}
+			if b, err := os.ReadFile(old); err != nil || !bytes.Equal(b, previous) {
+				t.Fatal("lost the last complete turn", err)
+			}
+			s.finishChatCheckpoint(t.Context(), c, 4001, nil)
+			s.collectChatCheckpoint(t.Context(), 5*time.Second)
+			if calls.Load() != 2 || s.checkpointTokens != 4001 {
+				t.Fatalf("no retry after rejected delta: saves=%d tokens=%d", calls.Load(), s.checkpointTokens)
+			}
+		})
+	}
+}
+
+func TestCheckpointDirectRestoreChecksLogicalSize(t *testing.T) {
+	var erases, restores atomic.Int32
+	base := bytes.Repeat([]byte("a"), 200)
+	s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, scratch string) {
+		switch req.URL.Query().Get("action") {
+		case "erase":
+			erases.Add(1)
+			fmt.Fprint(w, "{}")
+		case "restore":
+			if restores.Add(1) == 1 {
+				b, err := os.ReadFile(scratch)
+				if err != nil || !bytes.HasPrefix(b, []byte(deltaMagic)) {
+					t.Errorf("expected a direct delta restore: %v", err)
+				}
+				fmt.Fprint(w, `{"n_read":95}`)
+				return
+			}
+			fmt.Fprintf(w, "{\"n_read\":%d}", len(base))
+		default:
+			t.Error("unexpected request", req.URL)
+		}
+	})
+	storeCheckpointTurn(t, c, base, time.Hour)
+	header := []byte(fmt.Sprintf("%s%x", deltaMagic, sha256.Sum256(base)))
+	storeCheckpointTurn(t, c, append(append(header, copyRecord(96, 0)...), 0), time.Minute)
+	restored, err := s.beginChatCheckpoint(t.Context(), "chat", nil)
+	if err != nil || restored == nil || !restored.restored || restores.Load() != 2 || erases.Load() != 1 {
+		t.Fatalf("short delta restore was not reset before fallback: restores=%d erases=%d err=%v", restores.Load(), erases.Load(), err)
+	}
+}
+
+func TestCheckpointRotationKeepsLastIntactTurn(t *testing.T) {
+	s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, scratch string) {
+		if err := os.WriteFile(scratch, []byte("ready"), 0600); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprint(w, `{"n_written":5}`)
+	})
+	t.Setenv(checkpointDeltaEnv, "0")
+	good := storeCheckpointTurn(t, c, []byte("older"), time.Hour)
+	bad := storeCheckpointTurn(t, c, []byte("newer"), time.Minute)
+	if err := os.WriteFile(bad, []byte("wrong"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.finishChatCheckpoint(t.Context(), c, 4000, nil)
+	if b, err := os.ReadFile(good); err != nil || string(b) != "older" {
+		t.Fatal("discarded the last intact turn for a damaged keyframe", err)
+	}
+	if _, err := os.Stat(bad); !os.IsNotExist(err) || s.checkpointTokens != 4000 {
+		t.Fatal("rotation did not replace the damaged keyframe", err)
+	}
+}
+
+func TestCheckpointQuotaSkipsUnfinishedDelta(t *testing.T) {
+	c := &chatCheckpoint{directory: t.TempDir(), owner: strings.Repeat("a", 64),
+		runtime: strings.Repeat("b", 64), maxFile: 180, budget: 390}
+	base := bytes.Repeat([]byte("a"), 150)
+	storeCheckpointTurn(t, c, base, time.Hour)
+	good := storeCheckpointTurn(t, c, bytes.Repeat([]byte("b"), 145), time.Minute)
+	header := []byte(fmt.Sprintf("%s%x", deltaMagic, sha256.Sum256(base)))
+	// An earlier writer published a correctly named delta without its end record.
+	bad := storeCheckpointTurn(t, c, append(header, copyRecord(100, 0)...), time.Second)
+	files, used, err := c.files()
+	if err != nil || !c.reserveSaveSpace(files, used, 120) {
+		t.Fatal("failed to reserve space", err)
+	}
+	if _, err := os.Stat(good); err != nil {
+		t.Fatal("lost the most recent complete turn", err)
+	}
+	if _, err := os.Stat(bad); !os.IsNotExist(err) {
+		t.Fatal("protected an unfinished delta", err)
+	}
+}
+
+func TestCheckpointQuotaPreservesUnconfirmedTurn(t *testing.T) {
+	c := &chatCheckpoint{directory: t.TempDir(), owner: strings.Repeat("a", 64),
+		runtime: strings.Repeat("b", 64), maxFile: 180, budget: 300}
+	path := storeCheckpointTurn(t, c, bytes.Repeat([]byte("a"), 150), time.Minute)
+	files, used, err := c.files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The directory listing has gone stale before checksum verification.
+	if err := os.Truncate(path, 151); err != nil {
+		t.Fatal(err)
+	}
+	if c.reserveSaveSpace(files, used, 170) {
+		t.Error("reclaimed a turn after an inconclusive checksum")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("lost the unconfirmed turn", err)
+	}
+}
+
+func TestCheckpointLegacyRestoreUsesReclaimedSpace(t *testing.T) {
+	var restored atomic.Int32
+	s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, scratch string) {
+		if req.URL.Query().Get("action") != "restore" {
+			t.Error("unexpected request", req.URL)
+		}
+		data, err := os.ReadFile(scratch)
+		if err != nil {
+			t.Error(err)
+		}
+		restored.Store(int32(len(data)))
+		fmt.Fprintf(w, "{\"n_read\":%d}", len(data))
+	})
+	s.launch.handoff.directRestore = false
+	base := bytes.Repeat([]byte("a"), 200)
+	storeCheckpointTurn(t, c, base, time.Hour)
+	header := []byte(fmt.Sprintf("%s%x", deltaMagic, sha256.Sum256(base)))
+	storeCheckpointTurn(t, c, append(append(header, copyRecord(96, 0)...), 0), time.Minute)
+	damaged := storeCheckpointTurn(t, c, bytes.Repeat([]byte("b"), 128), time.Second)
+	if err := os.WriteFile(damaged, bytes.Repeat([]byte("c"), 128), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Initially the pool is full. Removing the corrupt 128-byte slot
+	// makes room to expand the 96-byte turn on a non-streaming reader.
+	_, used, err := c.files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := storeCheckpointTurn(t, s.checkpoint("other"), []byte("other"), time.Hour)
+	if err := os.Truncate(other, c.budget-used); err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.beginChatCheckpoint(t.Context(), "chat", nil)
+	if err != nil || result == nil || !result.restored || restored.Load() != 96 {
+		t.Fatalf("failed to restore the newer complete turn after cleanup: bytes=%d err=%v", restored.Load(), err)
+	}
+}

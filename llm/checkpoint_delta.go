@@ -3,6 +3,7 @@ package llm
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -59,6 +60,53 @@ func readCheckpointRecords(src io.Reader, base io.ReaderAt, baseSize, limit int6
 	return &checkpointReader{input: bufio.NewReaderSize(src, 4096), base: base, baseSize: baseSize, limit: limit}
 }
 
+func (r *checkpointReader) nextRecord() error {
+	kind, err := r.input.ReadByte()
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		return err
+	}
+	if kind == 0 {
+		if _, err = r.input.ReadByte(); err != io.EOF || r.total == 0 {
+			return fmt.Errorf("invalid checkpoint terminator")
+		}
+		r.done = true
+		return io.EOF
+	}
+	if kind != 1 && kind != 2 {
+		return fmt.Errorf("invalid checkpoint record")
+	}
+	headerSize := 4
+	if kind == 2 {
+		headerSize += 8
+	}
+	header, err := r.input.Peek(headerSize)
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		return err
+	}
+	n := int64(binary.LittleEndian.Uint32(header))
+	if n == 0 || n > 65536 || n > r.limit-r.total {
+		return fmt.Errorf("invalid checkpoint length")
+	}
+	r.baseOffset = -1 // literal data follows the header
+	if kind == 2 {
+		off := binary.LittleEndian.Uint64(header[4:])
+		if n > r.baseSize || off > uint64(r.baseSize-n) {
+			return fmt.Errorf("invalid checkpoint span")
+		}
+		r.baseOffset = int64(off)
+	}
+	_, _ = r.input.Discard(headerSize)
+	r.remaining = n
+	r.total += n
+	return nil
+}
+
 func (r *checkpointReader) Read(dst []byte) (int, error) {
 	if len(dst) == 0 {
 		return 0, nil
@@ -67,43 +115,9 @@ func (r *checkpointReader) Read(dst []byte) (int, error) {
 		return 0, io.EOF
 	}
 	if r.remaining == 0 {
-		kind, err := r.input.ReadByte()
-		if err != nil {
-			return 0, io.ErrUnexpectedEOF
+		if err := r.nextRecord(); err != nil {
+			return 0, err
 		}
-		if kind == 0 {
-			if _, err = r.input.ReadByte(); err != io.EOF || r.total == 0 {
-				return 0, fmt.Errorf("invalid checkpoint terminator")
-			}
-			r.done = true
-			return 0, io.EOF
-		}
-		if kind != 1 && kind != 2 {
-			return 0, fmt.Errorf("invalid checkpoint record")
-		}
-		headerSize := 4
-		if kind == 2 {
-			headerSize += 8
-		}
-		header, err := r.input.Peek(headerSize)
-		if err != nil {
-			return 0, io.ErrUnexpectedEOF
-		}
-		n := int64(binary.LittleEndian.Uint32(header))
-		if n == 0 || n > 65536 || n > r.limit-r.total {
-			return 0, fmt.Errorf("invalid checkpoint length")
-		}
-		r.baseOffset = -1 // literal data follows the header
-		if kind == 2 {
-			off := binary.LittleEndian.Uint64(header[4:])
-			if n > r.baseSize || off > uint64(r.baseSize-n) {
-				return 0, fmt.Errorf("invalid checkpoint span")
-			}
-			r.baseOffset = int64(off)
-		}
-		_, _ = r.input.Discard(headerSize)
-		r.remaining = n
-		r.total += n
 	}
 	dst = dst[:min(int64(len(dst)), r.remaining)]
 	var n int
@@ -126,6 +140,60 @@ func (r *checkpointReader) Read(dst []byte) (int, error) {
 
 func expandCheckpoint(ctx context.Context, reader io.Reader, base io.ReaderAt, baseSize int64, dst io.Writer, limit int64) (int64, error) {
 	return io.Copy(dst, checkpointInput{ctx, readCheckpointRecords(reader, base, baseSize, limit)})
+}
+
+// Check the framing while hashing the encoded file. Counting copy spans
+// needs only the keyframe size, never another read of the copied bytes.
+func (c *chatCheckpoint) checksum(ctx context.Context, path string, size int64, digest string) ([32]byte, int64, error) {
+	if digest == "" {
+		sum, err := handoffChecksum(ctx, path, size)
+		return sum, size, err
+	}
+	var sum [32]byte
+	baseSize, err := c.keyframeSize(filepath.Join(c.directory, c.prefix()+digest+".slot"))
+	if err != nil {
+		return sum, 0, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return sum, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return sum, 0, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != size || size <= 72 {
+		return sum, 0, errors.New("incomplete checkpoint delta")
+	}
+	hash := sha256.New()
+	encoded := &io.LimitedReader{R: checkpointInput{ctx, f}, N: size + 1}
+	input := bufio.NewReaderSize(io.TeeReader(encoded, hash), 32<<10)
+	header, err := input.Peek(72)
+	if err != nil || string(header) != deltaMagic+digest {
+		return sum, 0, errors.New("checkpoint header changed")
+	}
+	_, _ = input.Discard(72)
+	r := readCheckpointRecords(input, nil, baseSize, c.maxFile)
+	for {
+		err = r.nextRecord()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return sum, 0, err
+		}
+		if r.baseOffset < 0 {
+			if _, err = r.input.Discard(int(r.remaining)); err != nil {
+				return sum, 0, err
+			}
+		}
+	}
+	if encoded.N != 1 {
+		return sum, 0, errors.New("checkpoint delta size changed")
+	}
+	copy(sum[:], hash.Sum(nil))
+	return sum, r.total, nil
 }
 
 func (c *chatCheckpoint) materialize(ctx context.Context, source, scratch string, size, scratchBudget int64) (int64, error) {
@@ -260,7 +328,7 @@ func (c *chatCheckpoint) reserveProtectedSpace(files []checkpointFile, used, nee
 	groups := make(map[string][]checkpointFile)
 	var order []string
 	remove := func(f checkpointFile) bool {
-		if err := os.Remove(filepath.Join(c.directory, f.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := c.removeCheckpoint(f); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return false
 		}
 		used -= f.size
@@ -301,7 +369,7 @@ func (c *chatCheckpoint) protectedCheckpoint(files []checkpointFile) (string, st
 		}
 		// The latest header alone is not proof of a usable checkpoint. Verify
 		// before allowing eviction of an earlier independent turn.
-		sum, err := handoffChecksum(context.Background(), filepath.Join(c.directory, f.name), f.size)
+		sum, _, err := c.checksum(context.Background(), filepath.Join(c.directory, f.name), f.size, digest)
 		if err != nil || hex.EncodeToString(sum[:]) != f.name[130:194] {
 			continue
 		}
