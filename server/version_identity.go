@@ -11,6 +11,31 @@ import (
 	"github.com/ollama/ollama/version"
 )
 
+// Only clients that request a specific local manifest get these headers.
+// Check the selected child of a manifest list, as /api/tags does, on the
+// same Model instance that is passed to the scheduler.
+const expectedDigestHeader = "X-Wildllama-Expected-Digest"
+
+func checkChatModelIdentity(c *gin.Context, m *Model) bool {
+	want := c.Request.Header.Values(expectedDigestHeader)
+	if len(want) == 0 {
+		return true
+	}
+	if m != nil && m.Config.RemoteHost == "" && len(want) == 1 {
+		digest := m.ManifestDigest
+		if digest == "" {
+			digest = m.Digest
+		}
+		if digest != "" && manifest.SameDigest(want[0], digest) {
+			c.Header("X-Wildllama-Model-Digest", strings.TrimPrefix(digest, "sha256:"))
+			c.Header("X-Wildllama-Version", version.Version)
+			return true
+		}
+	}
+	inferenceError(c, http.StatusPreconditionFailed, "model_changed", "requested local model digest is no longer available")
+	return false
+}
+
 // A fresh identity/digest probe lets clients reuse a confirmed profile without
 // enumerating every model or rediscovering the listener PID on every message.
 // The optional model lookup reads metadata only; it never starts a runner.

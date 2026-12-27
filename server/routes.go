@@ -3449,6 +3449,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
+		if !checkChatModelIdentity(c, nil) {
+			return
+		}
 		req.Model = modelRef.Base
 		req.Runner = ""
 		if c.GetBool(cloudWebSearchOrchestrationKey) {
@@ -3481,8 +3484,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
-	if req.TopLogprobs < 0 || req.TopLogprobs > 20 {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "top_logprobs must be between 0 and 20"})
+	if !checkChatModelIdentity(c, m) {
 		return
 	}
 
