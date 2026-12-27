@@ -1,4 +1,4 @@
-// Optional CUDA test for the exact shortlist. No weights needed.
+// Optional CUDA checks for the exact shortlist and packed Muse projections.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -82,6 +82,57 @@ static int check_batch(ggml_backend_t backend, pack_fn pack, int n, int rows) {
     return 0;
 }
 
+// Use the CPU reference unpacker and a double dot product. Cover odd row
+// counts, both DP24 lane widths, the tiled path and the cuBLAS path.
+static bool check_ternary(ggml_backend_t backend, int rows, int k, int n) {
+    auto * ctx = ggml_init({ 4*ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false), nullptr, true });
+    auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ1_G, k, rows);
+    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+    auto * y = ggml_mul_mat(ctx, w, x);
+    auto * graph = ggml_new_graph_custom(ctx, 8, false);
+    ggml_build_forward_expand(graph, y);
+    auto buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf || !ggml_backend_supports_op(backend, y)) {
+        if (buf) { ggml_backend_buffer_free(buf); }
+        ggml_free(ctx);
+        return false;
+    }
+    std::mt19937 rng(252);
+    std::vector<uint8_t> packed(ggml_nbytes(w));
+    std::vector<float> input(n*k), decoded(rows*k), output(n*rows);
+    for (auto & v : packed) { v = uint8_t(rng()); }
+    for (size_t i = 0; i < packed.size(); i += 58) {
+        packed[i+56] = uint8_t(96 + rng()%64);
+        packed[i+57] = uint8_t(96 + rng()%64);
+    }
+    for (auto & v : input) { v = float(int(rng()%2049) - 1024) / 1024; }
+    ggml_get_type_traits(GGML_TYPE_TQ1_G)->to_float(packed.data(), decoded.data(), rows*k);
+    ggml_backend_tensor_set(w, packed.data(), 0, ggml_nbytes(w));
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    const auto status = ggml_backend_graph_compute(backend, graph);
+    if (status == GGML_STATUS_SUCCESS) {
+        ggml_backend_tensor_get(y, output.data(), 0, ggml_nbytes(y));
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    if (status != GGML_STATUS_SUCCESS) { return false; }
+    double error = 0, norm = 0;
+    for (int j = 0; j < n; ++j) {
+        for (int r = 0; r < rows; ++r) {
+            double ref = 0;
+            for (int i = 0; i < k; ++i) {
+                ref += double(decoded[r*k+i]) * input[j*k+i];
+            }
+            const double diff = ref - output[j*rows+r];
+            error += diff*diff;
+            norm += ref*ref;
+        }
+    }
+    const double relative = std::sqrt(error/norm);
+    std::printf("TQ1_G M=%d K=%d N=%d relative error %.3g\n", rows, k, n, relative);
+    return relative < 5e-5;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         return 1;
@@ -100,6 +151,13 @@ int main(int argc, char ** argv) {
         if (result) {
             std::fprintf(stderr, "Muse shortlist check failed at vocabulary %d (case %d)\n", n, result);
             return result;
+        }
+    }
+    for (int n : {1, 2, 3, 4, 7, 8, 17, 256, 257}) {
+        if (!check_ternary(backend, 17, 256, n) || !check_ternary(backend, 34, 768, n) ||
+            (n <= 4 && !check_ternary(backend, 34, 6656, n))) {
+            std::fprintf(stderr, "TQ1_G CUDA check failed at n=%d\n", n);
+            return 7;
         }
     }
     ggml_backend_free(backend);

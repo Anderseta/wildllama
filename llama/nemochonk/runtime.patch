@@ -1555,10 +1555,10 @@ index e57a2c3eea8e..ffdb056155e5 100644
          /* .guid    = */ ggml_backend_cuda_guid(),
          /* .iface   = */ ggml_backend_cuda_interface,
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
-index ab739452d21d..9b1b1ce0d253 100644
+index ab739452d21d..b23992322ace 100644
 --- a/ggml/src/ggml-cuda/mm.cu
 +++ b/ggml/src/ggml-cuda/mm.cu
-@@ -10,6 +10,333 @@
+@@ -10,6 +10,441 @@
  #include "mmvf.cuh"
  #include "mmvq.cuh"
  
@@ -1848,6 +1848,108 @@ index ab739452d21d..9b1b1ce0d253 100644
 +}
 +} // namespace ggml_tq1g
 +
++// Multi-token DP24 path. pack_x<3> is applied to the entire flattened input
++// with groups=16*nb*N. Its block-major layout maps a token to an nb stride.
++namespace ggml_tq1g {
++template<int N, int K, int R, int B=3>
++static __global__ __launch_bounds__(128,B) void verify(const unsigned char * __restrict__ w, const int * __restrict__ px,
++                                  float * __restrict__ y, int nb, int m) {
++    const int lane = threadIdx.x&(K-1);
++    const int row = (blockIdx.x*(blockDim.x/K)+threadIdx.x/K)*R;
++    if (row >= m) return;
++    const int groups = nb*16*N;
++    float acc[R][N] = {};
++    for (int ib = lane; ib < nb; ib += K) {
++        const unsigned char * b = w+(size_t(row)*nb+ib)*58;
++        float s[R][2];
++        unsigned gs[R];
++#pragma unroll
++        for(int r=0;r<R;r++){
++            const unsigned char * z=b+r*nb*58;
++            s[r][0]=exp2f(float(int(__ldg(z+56))-128)*(1.f/24));
++            s[r][1]=exp2f(float(int(__ldg(z+57))-128)*(1.f/24));
++            gs[r]=__ldg((const unsigned short *)(z+52))|unsigned(__ldg((const unsigned short *)(z+54)))<<16;
++        }
++#pragma unroll
++        for(int qg=0;qg<4;++qg) {
++            unsigned a[R][4],d[R][4];
++#pragma unroll
++            for(int r=0;r<R;r++){
++                const unsigned short * q=reinterpret_cast<const unsigned short*>(b+qg*16+r*nb*58);
++#pragma unroll
++                for(int i=0;i<4;i++) {
++                    unsigned u=__ldg(q+(qg==3?0:2*i)),v=__ldg(q+(qg==3?1:2*i+1));
++                    a[r][i]=__byte_perm(u,v,0x2420);d[r][i]=__byte_perm(u,v,0x2521);
++                }
++            }
++#pragma unroll 1
++            for(int t=0;t<(qg==3?1:5);t++){
++                int c=qg<2?2*t+qg:(qg==2?10+t:15);
++                int ww[R][4]; float gain_scale[R];
++#pragma unroll
++                for (int r=0;r<R;++r) {
++#pragma unroll
++                    for(int i=0;i<4;i++){
++                        if(qg==3) {
++                            int f=i==0?1:i==1?3:i==2?9:27;
++                            a[r][i]*=f;d[r][i]*=f;
++                        }
++                        a[r][i]=(a[r][i]&0x00ff00ffu)*3u;
++                        d[r][i]=(d[r][i]&0x00ff00ffu)*3u;
++                        ww[r][i]=int(__byte_perm(a[r][i],d[r][i],0x7351));
++                    }
++                    gain_scale[r]=float(__byte_perm(0x4a382b1fu,0u,0x4440u+((gs[r]>>(2*c))&3u)))*.02f;
++                }
++#pragma unroll
++                for(int j=0;j<N;++j){
++                    const int gid = ib + (c*N+j)*nb;
++                    const float scale=__int_as_float(__ldg(px+gid+12*groups));
++                    const int zp=__ldg(px+gid+13*groups);
++                    int dot[R] = {};
++#pragma unroll
++                    for (int p=0;p<3;++p){
++                        const int4 v=__ldg(reinterpret_cast<const int4*>(px)+gid+p*groups);
++#pragma unroll
++                        for(int r=0;r<R;++r){
++                            int b0=__dp4a(ww[r][0],v.x,0);
++                            b0=__dp4a(ww[r][1],v.y,b0);
++                            b0=__dp4a(ww[r][2],v.z,b0);
++                            b0=__dp4a(ww[r][3],v.w,b0);
++                            dot[r] += b0*(1<<(p*8));
++                        }
++                    }
++#pragma unroll
++                    for(int r=0;r<R;++r)
++                        acc[r][j] += (dot[r]-zp)*(gain_scale[r]*scale*s[r][c>>3]);
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++#pragma unroll
++        for (int j = 0; j < N; ++j) {
++#pragma unroll
++            for (int d = K/2; d > 0; d /= 2) acc[r][j] += __shfl_down_sync(0xffffffffu,acc[r][j],d,K);
++            if (!lane) y[row+r+j*m] = acc[r][j];
++        }
++    }
++}
++
++template<int N, int R>
++static void run_verify(ggml_backend_cuda_context & ctx, const unsigned char * w,
++                       const float * x, float * y, int nb, int m) {
++    GGML_ASSERT(m%R == 0);
++    ggml_cuda_pool_alloc<int> tmp(ctx.pool(), size_t(14)*16*nb*N);
++    pack_x<3><<<(16*nb*N+63)/64,64,0,ctx.stream()>>>(x,tmp.get(),16*nb*N);
++    if (nb <= 16) {
++        verify<N,16,R><<<(m/R+7)/8,128,0,ctx.stream()>>>(w,tmp.get(),y,nb,m);
++    } else {
++        verify<N,32,R><<<(m/R+3)/4,128,0,ctx.stream()>>>(w,tmp.get(),y,nb,m);
++    }
++}
++}
++
 +static void ggml_cuda_mul_mat_tq1g(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    const ggml_tensor * a = dst->src[0];
 +    const ggml_tensor * b = dst->src[1];
@@ -1879,6 +1981,12 @@ index ab739452d21d..9b1b1ce0d253 100644
 +        ggml_tq1g::mul_prompt<<<dim3((m+63)/64,(n+31)/32),256,0,ctx.stream()>>>(w,x,y,nb,m,n);
 +    } else if ((reinterpret_cast<uintptr_t>(x)&15) != 0) {
 +        ggml_tq1g::mul_vec<4,false><<<dim3(gridx,(n+3)/4),128,0,ctx.stream()>>>(w,x,y,nb,m,n);
++    } else if (n == 2 && m%2 == 0) {
++        ggml_tq1g::run_verify<2,2>(ctx,w,x,y,nb,m);
++    } else if (n == 3 && m%2 == 0) {
++        ggml_tq1g::run_verify<3,2>(ctx,w,x,y,nb,m);
++    } else if (n == 4 && m%2 == 0) {
++        ggml_tq1g::run_verify<4,2>(ctx,w,x,y,nb,m);
 +    } else if (n == 1 && m%2 == 0) {
 +
 +        ggml_tq1g::run_decode<3>(ctx,w,x,y,nb,m);
@@ -1892,7 +2000,7 @@ index ab739452d21d..9b1b1ce0d253 100644
  #include <cctype>
  #include <cstring>
  
-@@ -436,6 +763,12 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+@@ -436,6 +871,12 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
  static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      GGML_TENSOR_BINARY_OP_LOCALS
  
