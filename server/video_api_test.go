@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"image"
 	"image/png"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -278,6 +279,28 @@ func testVideoReferenceToStream(t *testing.T, mode string) {
 	require.Equal(t, 206, res.Code)
 	require.True(t, bytes.Equal(data[:16], res.Body.Bytes()))
 	require.Equal(t, "video/webm", res.Header().Get("Content-Type"))
+}
+
+func TestWanVideoConfigReportsAvailableAttention(t *testing.T) {
+	_, _, router, _, runner := newImageTestService(t)
+	for _, fp8 := range []bool{true, false} {
+		runner.status = &imagegen.RunnerStatus{Ready: true, WanVideoStagingSupported: true, WanSageFP8Supported: fp8, WanGGMLOnly: !fp8}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest("GET", "/api/videos/config?mode=i2v", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var out struct {
+			Backends []string `json:"attention_backends"`
+			GGMLOnly bool     `json:"ggml_attention_only"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+		require.Equal(t, !fp8, out.GGMLOnly)
+		require.Contains(t, out.Backends, imagegen.WanAttentionCuTe)
+		if fp8 {
+			require.Contains(t, out.Backends, imagegen.WanAttentionSageFP8)
+		} else {
+			require.NotContains(t, out.Backends, imagegen.WanAttentionSageFP8)
+		}
+	}
 }
 
 func TestWanVideoUnavailableSagePreservesText(t *testing.T) {

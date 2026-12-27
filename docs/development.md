@@ -135,6 +135,31 @@ requested minor/build instead of silently switching. Release presets retain
 their existing same-major fallback. Verify lookup with
 `scripts/tests/test-cuda-toolkit.ps1`; it neither installs CUDA nor loads the GPU.
 
+For a mixed Windows installation, stage the primary CUDA backends in separate
+`lib/ollama/cuda_v12` and `lib/ollama/cuda_v13` directories. Build both from
+the same patched llama.cpp revision. Use CUDA 12 for a Pascal target such as
+`61`. Verify the device code with `cuobjdump --list-elf` before installing.
+
+The NemoChonk / Muse Glimmer companion has its own GGML ABI. To add a Pascal
+build alongside an existing companion, run `scripts/build-nemochonk.ps1`
+with `-SideBySide`, a fresh source and build directory, and the CUDA 12 toolkit.
+Set `WILDLLAMA_CUDA_ARCHITECTURES` to include the actual device target.
+Install the complete `nemochonk/cuda_v12` directory with its `engine.json`
+and the matching primary CUDA 12 runtime DLLs. The default companion takes
+priority on supported devices. The alternate must match the default source
+and patch and pass file verification. Automatic placement can fall back to
+CPU when no build supports the GPU. Explicit GPU requests report an error.
+
+WildImage uses a separate GGML ABI. For a Pascal system, prepare a CUDA 12
+WildImage package with `scripts/build-wildimage.ps1 -CudaArchitectures 61`
+and the pinned image backend. Install the complete output in
+`lib/wildimage/cuda_v12` beside the default package. Keep the configured path
+on the default `sd-cli.exe`. The Windows service checks source revisions,
+native inputs and the alternate binaries before selecting that directory.
+Builds targeting only pre-SM70 cards omit the SM80 CuTe and CUTLASS paths.
+They use the standard GGML and cuBLAS operations when available. Memory
+limits and the profile's CPU fallback policy still apply.
+
 > Building for Vulkan requires VULKAN_SDK environment variable:
 > 
 > PowerShell
@@ -180,6 +205,18 @@ On Windows x64 with CUDA 13, install the pinned, checksum-verified release:
 ```powershell
 ./scripts/install-inkling-engine.ps1 -InstallRoot F:/WildLlama
 ```
+
+For a CUDA 12 companion, keep the pinned Windows installation and build
+the same release from its unmodified source with the CUDA 12 native
+environment and the target device architecture. Use separate directories.
+
+```powershell
+./scripts/build-inkling-cuda12.ps1 -SourceDir $source -BuildDir $build -StageDir $stage
+```
+
+The optional package lives under `lib/ollama/inkling2/cuda_v12/`. It uses
+the primary CUDA 12 runtime DLLs and private GGML plugins. Selection checks
+the release, source revision, target and file hashes before scheduling.
 
 For a matching CPU, Metal or Linux build, install the server and its backend
 libraries from [llama.cpp b12728](https://github.com/ggml-org/llama.cpp/releases/tag/b12728)

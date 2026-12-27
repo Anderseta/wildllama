@@ -1,12 +1,29 @@
 package server
 
 import (
-	"github.com/ollama/ollama/imagegen"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/imagegen"
 	"github.com/stretchr/testify/require"
 )
+
+func TestImageJobElapsedTimeIndependentOfWallTimestamp(t *testing.T) {
+	start := time.Now()
+	adjusted := start.UTC().Add(time.Minute)
+	job := &imageJob{CreatedAt: start, StartedAt: &adjusted}
+	job.startImageTiming(start)
+	job.trackImagePhase("generation", start.Add(40*time.Millisecond))
+	active := job.imageTimingSnapshot(start.Add(100 * time.Millisecond))
+	require.Equal(t, 0.04, *active.FirstSamplingSeconds)
+	require.Equal(t, 0.1, active.RunSeconds)
+	require.NotNil(t, active.PhaseStartedAt)
+	job.finishImageTiming(start.Add(150 * time.Millisecond))
+	require.Equal(t, 0.15, job.Timings.RunSeconds)
+	require.Equal(t, adjusted, *job.StartedAt)
+	require.Equal(t, start.Add(150*time.Millisecond).UTC(), *job.FinishedAt)
+	require.Nil(t, job.Timings.PhaseStartedAt)
+}
 
 func TestImageJobTimingsAccumulateAcrossImagesAndFreezeAtCompletion(t *testing.T) {
 	created := time.Unix(100, 0)

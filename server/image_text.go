@@ -11,6 +11,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/discover"
+	"github.com/ollama/ollama/ml"
 )
 
 var errImageResidentOnly = &api.StatusError{StatusCode: 503, Status: "503 Service Unavailable", ErrorMessage: "An image job is sharing the GPU. Only unchanged, already resident text models can run; retry after the image job finishes."}
@@ -204,19 +205,36 @@ func (b *schedulerImageText) FreeVRAM(ctx context.Context) (uint64, error) {
 	// Fresh driver observation is independent of text's per-runner quota. It
 	// includes other programs and is not a reservation or process hard limit.
 	devices := discover.GPUDevices(ctx, nil)
-	var free uint64
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	device, found := imageCUDADevice(devices)
+	if !found {
+		return 0, errors.New("no CUDA device with observable free VRAM is available")
+	}
+	return device.FreeMemory, nil
+}
+
+// WildImage always opens cuda0 in its inherited visibility mask. The text
+// scheduler can reorder devices, or renumber the remaining ones after it
+// filters an incompatible card. Use the original backend ordinal when known.
+func imageCUDADevice(devices []ml.DeviceInfo) (ml.DeviceInfo, bool) {
+	var fallback ml.DeviceInfo
 	found := false
 	for _, device := range devices {
 		if !strings.EqualFold(device.Library, "CUDA") {
 			continue
 		}
-		if !found || device.FreeMemory < free {
-			free = device.FreeMemory
+		name := strings.ToUpper(device.Name)
+		if name == "CUDA0" {
+			return device, true
 		}
-		found = true
+		if ordinal, ok := strings.CutPrefix(name, "CUDA"); ok && ordinal != "" && strings.Trim(ordinal, "0123456789") == "" {
+			continue
+		}
+		if !found || device.FreeMemory < fallback.FreeMemory {
+			fallback, found = device, true
+		}
 	}
-	if !found {
-		return 0, errors.New("no CUDA device with observable free VRAM is available")
-	}
-	return free, nil
+	return fallback, found
 }

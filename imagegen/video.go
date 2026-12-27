@@ -57,7 +57,10 @@ const MiniMaxAttentionCuDNN = "cudnn"
 // Keep the old "auto" value bound to classic Flash for saved requests and
 // continuation matching.
 func (s RunnerStatus) MiniMaxAttentionBackends() []string {
-	out := []string{MiniMaxAttentionFlash, MiniMaxAttentionSage}
+	out := []string{MiniMaxAttentionFlash}
+	if !s.SageAttentionUnavailable {
+		out = append(out, MiniMaxAttentionSage)
+	}
 	if s.MiniMaxVideoFlash4 {
 		out = append(out, MiniMaxAttentionFlash4)
 	}
@@ -65,6 +68,13 @@ func (s RunnerStatus) MiniMaxAttentionBackends() []string {
 		out = append(out, MiniMaxAttentionCuDNN)
 	}
 	return out
+}
+
+func (v VideoOptions) ValidateWanAttention(s RunnerStatus) error {
+	if v.AttentionPreference() == WanAttentionSageFP8 && !s.WanSageFP8Supported {
+		return errors.New("SageAttention FP8 indisponível neste motor ou GPU. Selecione a atenção padrão do Wan")
+	}
+	return nil
 }
 
 func (v VideoOptions) ValidateMiniMaxAttention(s RunnerStatus) error {

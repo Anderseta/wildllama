@@ -20,8 +20,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/ml"
 )
 
 type imageProfile struct {
@@ -261,6 +263,7 @@ type imageService struct {
 	assetDeleteErr    error
 	ownedDirectories  map[string]imageOwnedDirectory
 	newEngine         func(imagegen.Config) (imagegen.Runner, error)
+	gpuInventory      func(context.Context) []ml.DeviceInfo
 	text              imageTextBackend
 }
 
@@ -291,6 +294,7 @@ func (s *Server) imageService() *imageService {
 		service.config = defaultImageConfig(service.root)
 		service.newEngine = func(config imagegen.Config) (imagegen.Runner, error) { return imagegen.NewEngine(config) }
 		service.text = &schedulerImageText{server: s}
+		service.gpuInventory = discover.GPUInventory
 		if s.sched != nil {
 			s.sched.imageGate.Store(service.gate)
 		}
@@ -545,7 +549,30 @@ func imageBindLimit(c *gin.Context, value any, limit int64) bool {
 	return true
 }
 
-func (v *imageService) runtime() imagegen.RunnerStatus {
+func (v *imageService) openEngine(ctx context.Context, config imagegen.Config) (imagegen.Runner, error) {
+	// Automatic selection is only for the bundled engine. Never replace
+	// a user-provided executable or store a device-specific path on disk.
+	if v.gpuInventory != nil && runtime.GOOS == "windows" &&
+		strings.EqualFold(filepath.Clean(config.RunnerPath), defaultImageConfig(v.root).RunnerPath) {
+		if _, err := os.Stat(config.RunnerPath); err == nil {
+			gpu, found := imageCUDADevice(v.gpuInventory(ctx))
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if found {
+				config, err = config.WithCUDADevice(ctx, gpu.ComputeMajor, gpu.ComputeMinor)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				config = config.WithoutCUDADevice()
+			}
+		}
+	}
+	return v.newEngine(config)
+}
+
+func (v *imageService) runtime(ctx context.Context) imagegen.RunnerStatus {
 	v.mu.Lock()
 	engine := v.active
 	config := v.config.Config
@@ -563,7 +590,7 @@ func (v *imageService) runtime() imagegen.RunnerStatus {
 	if savedError != "" {
 		return imagegen.RunnerStatus{RunnerPath: config.RunnerPath, Error: savedError}
 	}
-	engine, err := v.newEngine(config)
+	engine, err := v.openEngine(ctx, config)
 	if err != nil {
 		return imagegen.RunnerStatus{RunnerPath: config.RunnerPath, Error: err.Error()}
 	}
@@ -641,7 +668,7 @@ func (s *Server) imageConfigHandler(c *gin.Context) {
 		config = cloneImageConfig(v.config)
 		v.mu.Unlock()
 	}
-	c.JSON(200, gin.H{"config": config, "profile_revision": imageFingerprint(config), "config_path": filepath.Join(v.root, "config.json"), "runtime": v.runtime()})
+	c.JSON(200, gin.H{"config": config, "profile_revision": imageFingerprint(config), "config_path": filepath.Join(v.root, "config.json"), "runtime": v.runtime(c.Request.Context())})
 }
 
 // Hold the library and configuration locks only during the read-modify-write.
@@ -724,7 +751,7 @@ func (s *Server) imageModelsHandler(c *gin.Context) {
 	if models == nil {
 		models = []imagegen.Bundle{}
 	}
-	c.JSON(200, gin.H{"models": models, "recipes": recipes, "runtime": v.runtime()})
+	c.JSON(200, gin.H{"models": models, "recipes": recipes, "runtime": v.runtime(c.Request.Context())})
 }
 
 func (s *Server) imageImportHandler(c *gin.Context) {

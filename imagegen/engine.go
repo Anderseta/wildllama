@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -90,48 +89,9 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 	}
 	manifestPath := filepath.Join(filepath.Dir(e.config.RunnerPath), "wildimage-runtime.json")
 	if _, err := os.Stat(manifestPath); err == nil {
-		var manifest struct {
-			Revision string `json:"revision"`
-			Features struct {
-				QwenStreamSeries        bool `json:"qwen_stream_series"`
-				QwenReferenceGroups     bool `json:"qwen_reference_groups"`
-				ImageSeries             bool `json:"image_series"`
-				ImagePromptSeries       bool `json:"image_prompt_series"`
-				ConditioningCache       bool `json:"conditioning_cache"`
-				MiniMaxVideoHistory     bool `json:"minimax_video_history"`
-				MiniMaxWindowCache      bool `json:"minimax_window_cache"`
-				MiniMaxHistoryTrim      bool `json:"minimax_history_trim"`
-				MiniMaxHistoryCache     bool `json:"minimax_history_cache"`
-				MiniMaxHistoryResume    bool `json:"minimax_history_resume"`
-				MiniMaxVideoWindows     bool `json:"minimax_video_windows"`
-				MiniMaxLiveProjection   bool `json:"minimax_live_projection"`
-				MiniMaxNormalProjection bool `json:"minimax_normal_projection"`
-				MiniMaxWindowPrompts    bool `json:"minimax_window_prompts,omitempty"`
-				MiniMaxVideoStaging     bool `json:"minimax_video_staging"`
-				MiniMaxVideoFlash4      bool `json:"minimax_video_flash4"`
-				MiniMaxVideoCuDNN       bool `json:"minimax_video_cudnn"`
-				RAMBudget               bool `json:"ram_budget"`
-				MOSSEdit                bool `json:"moss_edit"`
-				WanExtendedUMT5         bool `json:"wan_extended_umt5"`
-				WanVideoStaging         bool `json:"wan_video_staging"`
-				WanSageFP8              bool `json:"wan_diffusion_sage_fp8"`
-				InpaintCrop             bool `json:"inpaint_crop"`
-			} `json:"features"`
-			Files []struct {
-				Name   string `json:"name"`
-				Size   int64  `json:"size"`
-				SHA256 string `json:"sha256"`
-			} `json:"files"`
-		}
-		f, err := os.Open(manifestPath)
+		manifest, err := readRuntimeManifest(manifestPath)
 		if err != nil {
 			status.Error = err.Error()
-			return status
-		}
-		data, err := io.ReadAll(io.LimitReader(f, 1<<20))
-		f.Close()
-		if err != nil || json.Unmarshal([]byte(strings.TrimPrefix(string(data), "\ufeff")), &manifest) != nil {
-			status.Error = "invalid image runtime manifest"
 			return status
 		}
 		var executableHash string
@@ -174,6 +134,7 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 			return status
 		}
 		status.Revision = manifest.Revision
+		status.CUDAArchitectures = manifest.Build.CUDAArchitectures
 		status.ImageSeriesSupported = manifest.Features.ImageSeries
 		status.ImagePromptSeriesSupported = manifest.Features.ImagePromptSeries
 		status.QwenStreamSeriesSupported = manifest.Features.QwenStreamSeries
@@ -189,13 +150,20 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		status.MiniMaxNormalProjection = manifest.Features.MiniMaxNormalProjection
 		status.MiniMaxWindowPrompts = manifest.Features.MiniMaxWindowPrompts
 		status.MiniMaxVideoStaging = manifest.Features.MiniMaxVideoStaging
-		status.MiniMaxVideoFlash4 = manifest.Features.MiniMaxVideoFlash4
-		status.MiniMaxVideoCuDNN = manifest.Features.MiniMaxVideoCuDNN && hasCuDNNGraph && !incompleteCuDNN
+		cc := e.config.cudaCC
+		compatible, known := cudaload.ArchitectureCompatible(status.CUDAArchitectures, cc/10, cc%10)
+		missingGPU := cc < 0 || (known && !compatible)
+		// Both packaged MiniMax SDPA kernels are built for SM 12.0.
+		sdpa := !missingGPU && (cc == 0 || cc == 120)
+		status.MiniMaxVideoFlash4 = manifest.Features.MiniMaxVideoFlash4 && sdpa
+		status.MiniMaxVideoCuDNN = manifest.Features.MiniMaxVideoCuDNN && sdpa && hasCuDNNGraph && !incompleteCuDNN
 		status.RAMBudgetSupported = manifest.Features.RAMBudget
 		status.MOSSEditSupported = manifest.Features.MOSSEdit
 		status.WanExtendedUMT5Supported = manifest.Features.WanExtendedUMT5
 		status.WanVideoStagingSupported = manifest.Features.WanVideoStaging
-		status.WanSageFP8Supported = manifest.Features.WanSageFP8
+		status.WanGGMLOnly = missingGPU || cc > 0 && cc < 80
+		status.SageAttentionUnavailable = manifest.Features.SageUnavailable || status.WanGGMLOnly
+		status.WanSageFP8Supported = !status.SageAttentionUnavailable && manifest.Features.WanSageFP8 && (cc == 0 || cc >= 89)
 		status.InpaintCropSupported = manifest.Features.InpaintCrop
 	}
 	if !status.RAMBudgetSupported {
@@ -685,6 +653,10 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		if err := r.Video.ValidateMiniMaxAttention(runnerStatus); err != nil {
 			return Result{}, err
 		}
+	} else if r.Video != nil {
+		if err := r.Video.ValidateWanAttention(runnerStatus); err != nil {
+			return Result{}, err
+		}
 	}
 	if r.Video != nil && r.Video.History != nil && !runnerStatus.MiniMaxVideoHistory {
 		return Result{}, errors.New("atualize o motor MiniMax para continuar um vídeo")
@@ -697,9 +669,6 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	if p.IsWanRapid() && !runnerStatus.WanVideoStagingSupported {
 		return Result{}, errors.New("update the Wildllama media runtime to enable staged Wan video generation")
-	}
-	if r.Video != nil && r.Video.AttentionPreference() == WanAttentionSageFP8 && !runnerStatus.WanSageFP8Supported {
-		return Result{}, errors.New("atualize o runtime de vídeo do WildLlama para usar SageAttention FP8, ou selecione CuTe")
 	}
 	if p.UsesMOSSEdit() && len(r.ReferenceImages) > 0 && !runnerStatus.MOSSEditSupported {
 		return Result{}, errors.New("the image runner does not support MOSS edits")
@@ -1182,7 +1151,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 }
 
 func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, output string, seed int64, mode imageMemoryMode, eagerCUDA bool, status RunnerStatus, log *progressLog, reference, checkpoint wanReference) error {
-	args := buildArgumentsForMode(p, r, jobDir, output, seed, mode)
+	args := status.buildArgumentsForMode(p, r, jobDir, output, seed, mode)
 	if mode == imageRAMCPU {
 		// CPU conditioning gets a separate exact cache namespace. The saved
 		// profile, generation summary and user-selected resource caps stay intact.
@@ -1212,6 +1181,11 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	}
 	cmd.Dir = jobDir
 	cmd.Env = isolatedEnvironment(e.config, jobDir)
+	if mode == imageRAMCPU {
+		// The CLI enumerates plugins before it applies --backend cpu.
+		// Keep a failed or unsupported GPU out of the CPU child entirely.
+		cmd.Env = append(cmd.Env, "CUDA_VISIBLE_DEVICES=-1")
+	}
 	if s := r.seriesRun; s != nil && len(s.plan.Prompts) != 0 {
 		cmd.Env = append(cmd.Env, "WILDIMAGE_SERIES_ITEMS=1")
 	}
@@ -1371,11 +1345,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	return nil
 }
 
-func buildArguments(p Profile, r Request, jobDir, output string, seed int64) []string {
-	return buildArgumentsForMode(p, r, jobDir, output, seed, imageGPUResident)
-}
-
-func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int64, mode imageMemoryMode) []string {
+func (status RunnerStatus) buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int64, mode imageMemoryMode) []string {
 	p = p.WithLoRASampling()
 	encoderFlag := "--llm"
 	if p.IsWanRapid() {
@@ -1468,7 +1438,7 @@ func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int
 	} else {
 		args = append(args, "--flash-attn", "off")
 	}
-	if sage && mode != imageRAMCPU {
+	if sage && !status.SageAttentionUnavailable && mode != imageRAMCPU {
 		args = append(args, "--sage-attn")
 	}
 	if p.VAETiling {

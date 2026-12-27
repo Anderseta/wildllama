@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -377,6 +378,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	v := s.imageService()
 	var update *videoProfile
 	var expected []string
+	status := sync.OnceValue(func() imagegen.RunnerStatus { return v.runtime(c.Request.Context()) })
 	if c.Request.Method == http.MethodPut {
 		var p videoProfile
 		if !imageBind(c, &p) {
@@ -401,7 +403,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		if recipe == "" {
 			p.AttentionBackend = p.AttentionPreference()
 		} else {
-			if err := p.ValidateMiniMaxAttention(v.runtime()); err != nil {
+			if err := p.ValidateMiniMaxAttention(status()); err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 				return
 			}
@@ -422,7 +424,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	if imagegen.IsMiniMaxVideoRecipe(recipe) {
 		files := imagegen.MiniMaxVideoComponentsFor(recipe)
 		response["voice_reference_supported"] = true
-		runtime := v.runtime()
+		runtime := status()
 		response["video_history_supported"] = runtime.MiniMaxVideoHistory && runtime.MiniMaxVideoWindows
 		response["long_video_supported"] = runtime.MiniMaxVideoWindows
 		response["window_count_supported"] = runtime.MiniMaxVideoWindows
@@ -456,6 +458,15 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 			}
 		}
 		response["estimated_download_bytes"] = remaining
+	} else {
+		backend := status()
+		// The legacy "cute" preference uses GGML when CUTLASS is unavailable.
+		response["ggml_attention_only"] = backend.WanGGMLOnly
+		choices := []string{imagegen.WanAttentionCuTe}
+		if backend.WanSageFP8Supported {
+			choices = append(choices, imagegen.WanAttentionSageFP8)
+		}
+		response["attention_backends"] = choices
 	}
 	c.JSON(200, response)
 }

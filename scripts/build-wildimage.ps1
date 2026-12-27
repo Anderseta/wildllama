@@ -349,6 +349,8 @@ int main() {
     $conditioningDirectory = Join-Path $SourceDirectory 'src/conditioning'
     New-Item -ItemType Directory -Force -Path $conditioningDirectory | Out-Null
     $sourceInputs = @()
+    $legacyOnly = $CudaArchitectures -match '^[56][0-9](-real|-virtual)?(;[56][0-9](-real|-virtual)?)*$'
+    $legacyHeaders = @()
     foreach ($name in @('wildimage_conditioning_cache.h', 'wildimage_conditioning_store.h', 'wildimage_ram_budget.h')) {
         $header = Join-Path $nativeDirectory $name
         Copy-ReplacingFile $header (Join-Path $conditioningDirectory $name)
@@ -358,10 +360,40 @@ int main() {
     foreach ($name in @('wildimage_fp8.h', 'wildimage_scaled_projection.h', 'wildimage_flash_values.h', 'wildimage_fp8.cu', 'wildimage_cuda_wait.h','wildimage_edit_crop.h','wildimage_h3_frames.h', 'wildimage_h3_values.h', 'wildimage_h3_key.h', 'wildimage_h3_rope.h', 'wildimage_video_output.h', 'wildimage_h3_epilogue.h', 'wildimage_h3_epilogue.cuh', 'wildimage_h3_spatial.h', 'wildimage_h3_spatial.cuh', 'wildimage_h3_reference.h', 'wildimage_h3_decoder.h', 'wildimage_h3_decoder.cuh', 'wildimage_h3_residual.h', 'wildimage_h3_residual.cuh', 'wildimage_h3_decoder_flash.cuh', 'wildimage_h3_decoder_projection.cuh', 'wildimage_h3_decoder_mlp.cuh', 'wildimage_h3_w4.cuh', 'wildimage_h3_panels.h', 'wildimage_h3_rotation.cuh', 'wildimage_h3_tma.cuh', 'wildimage_h3_tensor_map.h', 'wildimage_h3_quantized.h', 'wildimage_h3_export.h', 'wildimage_h3_packets.h', 'wildimage_h3_border.h', 'wildimage_h3_border.cuh','wildimage_h3_conv.cuh', 'wildimage_h3_join.h', 'wildimage_h3_preview.h', 'wildimage_h3_io.h', 'wildimage_h3_audio.h', 'wildimage_h3_audio.cuh', 'wildimage_h3_ffn.cuh', 'wildimage_h3_attention.h', 'wildimage_h3_attention.cpp', 'wildimage_h3_sampling.h', 'wildimage_h3_qkv.h', 'wildimage_h3_qkv.cuh', 'wildimage_h3_rotary.h', 'wildimage_h3_rotary.cuh', 'wildimage_qwen_rows.h', 'wildimage_qwen_rows.cuh', 'wildimage_qwen_norm.h', 'wildimage_qwen_norm.cuh', 'wildimage_qwen_vae.h', 'wildimage_qwen_vae.cuh', 'wildimage_qwen_reference.h', 'wildimage_qwen_sampling.h')) {
         $header = Join-Path $nativeDirectory $name
         $target = if ($name.EndsWith('.cu')) { "src/core/cuda/$name" } else { "src/core/$name" }
-        Copy-ReplacingFile $header (Join-Path $SourceDirectory $target)
+        $prepared = $header
+        if ($legacyOnly -and $name.EndsWith('.cuh')) {
+            # CUDA grid-constant parameters require SM70. Keep the exact
+            # by-value arguments and computations on earlier architectures.
+            # Transform only generated private copies, never CUDA headers.
+            $sourceText = [IO.File]::ReadAllText($header)
+            if ($sourceText.Contains('const __grid_constant__ ')) {
+                $prepared = Join-Path $temporaryDirectory $name
+                [IO.File]::WriteAllText($prepared, $sourceText.Replace('const __grid_constant__ ', 'const '))
+                $legacyHeaders += File-Record $prepared $target
+            }
+        }
+        Copy-ReplacingFile $prepared (Join-Path $SourceDirectory $target)
         $sourceInputs += File-Record $header "third_party/wildimage/native/$name"
     }
     $patches = @('0001-conditioning-disk-cache.patch','0002-bounded-ram-offload.patch','0003-fp8-shared-packing.patch','0005-int8-workspaces.patch','0006-final-decode-staging.patch','0007-gguf-original-shapes.patch','0008-moss-edit.patch','0009-minimax-views-and-weight-io.patch','0010-lazy-graph-cut-planning.patch','0011-minimax-target-queries.patch','0012-minimax-default-target-queries.patch','0013-minimax-edits.patch','0014-wan-video-staging.patch','0015-stream-webm-output.patch','0016-wan-extended-umt5.patch','0017-openclip-vision-tower.patch','0018-wan-video-memory.patch','0019-wan-encode-blocks.patch','0020-wan-long-video-ffn.patch','0021-wan-video-work.patch','0022-wan-retry-reference.patch','0023-wan-long-attention.patch','0024-wan-host-tier.patch','0025-wan-wddm-weight-pages.patch','0026-wan-query-workspace.patch','0027-reclaim-idle-device-buffers.patch','0028-wan-step-resume.patch','0029-wan-reference-input.patch','0030-wan-decode-tile-work.patch','0031-t5-position-buckets.patch','0032-wan-cuda-borders-and-mask.patch','0033-wan-grid-and-modulation.patch','0034-wan-mapped-cuda-upload.patch','0035-wan-prompt-embedding-rows.patch','0036-wan-webm-packet-pipeline.patch','0037-wan-long-reference-and-layout.patch','0038-wan-diffusion-work.patch','0039-wan-pipeline.patch','0040-wan-sparse-reference.patch','0041-wan-direct-video-tiles.patch','0042-wan-vae-layout.patch','0043-wan-shared-conditioning.patch','0044-wan-reader-headroom.patch','0045-wan-sage-fp8.patch','0046-wan-diffusion-attention.patch','0047-wan-sage-diagnostics.patch','0048-wan-sage-direct-output.patch','0049-wan-file-read-ahead.patch','0050-wan-sage-value-layout.patch','0051-qwen-image-denoising.patch','0052-qwen-flash-prefix.patch','0053-qwen-scaled-projections.patch','0054-qwen-flash-values-and-lora.patch','0055-seeded-image-series.patch','0056-retain-series-decoder.patch','0057-stream-qwen-image-series.patch','0058-reuse-series-text-conditioning.patch','0059-fix-image-series-buffer-lifetime.patch','0060-release-image-work-between-seeds.patch','0061-wan-sage-i2v-packing.patch','0062-wan-sage-host-activations.patch','0063-wan-mapped-memory-planning.patch','0064-wan-reference-memory.patch','0065-image-prompt-series.patch','0066-fast-lossless-png.patch','0067-qwen-seed-group-denoiser.patch','0068-vae-single-frame-padding.patch','0069-minimax-video-staging.patch','0070-minimax-video-vae-frames.patch','0071-minimax-video-attention.patch','0072-minimax-packed-video-decode.patch','0073-minimax-audiovisual-output-spans.patch','0074-minimax-reference-ownership.patch','0075-minimax-device-epilogues.patch','0076-minimax-tiled-pixel-denormalization.patch','0077-minimax-output-failure-propagation.patch','0078-minimax-video-geometry-and-tiles.patch','0079-qwen-image-row-operations.patch','0080-qwen-normalized-scale.patch','0081-sampling-host-latents.patch','0082-lora-source-preparation.patch','0083-qwen-vae-first-frame-shortcuts.patch','0084-qwen-lora-rope.patch','0085-qwen-direct-prefix-cache.patch','0086-qwen-stream-reference-groups.patch','0087-qwen-edit-conditioning.patch','0088-qwen-bounded-cuda-reads.patch','0089-qwen-native-weight-reads.patch','0090-qwen-staged-fp8.patch','0091-qwen-planar-vae.patch','0092-qwen-reference-filter.patch','0093-qwen-simple-er-sde.patch','0094-minimax-w4a8.patch','0095-minimax-batch-projections.patch','0096-minimax-video-residency.patch','0097-minimax-energy.patch','0098-minimax-wide-tiles.patch', '0099-minimax-long-video.patch','0100-minimax-context-windows.patch','0101-minimax-window-recovery.patch','0102-minimax-window-prompts.patch','0103-minimax-motion-prefix.patch','0104-minimax-window-reuse.patch','0105-minimax-resume-conditioning.patch','0106-minimax-packed-window-state.patch','0107-minimax-register-codebook.patch','0108-minimax-decoder-head-views.patch','0109-minimax-long-webm.patch','0110-minimax-decoder-projections.patch','0111-minimax-direct-modulated-spans.patch','0112-minimax-wide-ffn-remainders.patch','0113-minimax-preview-tap.patch','0114-minimax-direct-flash-key.patch','0115-minimax-register-queries.patch','0116-minimax-normal-preview.patch','0117-minimax-video-projections.patch','0118-minimax-flash-workspace.patch','0119-minimax-early-webm.patch','0120-minimax-encoder-border.patch','0121-minimax-audio-prefix.patch','0122-minimax-imported-history.patch','0123-minimax-video-throughput.patch','0124-minimax-motion-reference.patch','0125-minimax-video-streaming.patch','0126-minimax-video-workspaces.patch','0127-minimax-video-projection-tiles.patch','0128-minimax-dense-attention.patch','0129-minimax-video-staging.patch','0130-minimax-flash4-prefetch.patch','0131-minimax-spatial-readback.patch','0132-minimax-video-encoder.patch') | ForEach-Object { Join-Path $repository "third_party/wildimage/patches/$_" }
+    # Two blobs in b9d7176 contain literal CRLF even with autocrlf off.
+    # Our patch contexts are LF. Normalize only pristine upstream blobs,
+    # without relaxing whitespace checks on any of the overlays.
+    foreach ($relative in 'src/convert.cpp', 'src/model/te/t5.hpp') {
+        $path = Join-Path $SourceDirectory $relative
+        $original = & git -C $SourceDirectory rev-parse "HEAD:$relative"
+        if ($LASTEXITCODE) { throw "Missing upstream source: $relative" }
+        $actual = & git -C $SourceDirectory hash-object --no-filters -- $relative
+        if ($LASTEXITCODE) { throw "Cannot read upstream source: $relative" }
+        if ($original -ne $actual) { continue }
+        $utf8 = [Text.UTF8Encoding]::new($false, $true)
+        $text = $utf8.GetString([IO.File]::ReadAllBytes($path))
+        if ($text.Contains("`r`n")) {
+            $normalized = Join-Path $temporaryDirectory ([IO.Path]::GetFileName($relative) + '.lf')
+            [IO.File]::WriteAllText($normalized, $text.Replace("`r`n", "`n"), $utf8)
+            Copy-ReplacingFile $normalized $path
+        }
+    }
     # Verify a fully prepared source in one pass. Partial installations still
     # use the forward / reverse checks below to determine what needs applying.
     & git -C $SourceDirectory apply --reverse --check $patches[-1] 2>$null
@@ -452,12 +484,21 @@ int main() {
         '-DSD_BUILD_SHARED_LIBS=ON', '-DSD_BUILD_SHARED_GGML_LIB=OFF', '-DSD_BUILD_EXAMPLES=ON', '-DSD_SERVER_BUILD_FRONTEND=OFF',
         '-DSD_USE_SYSTEM_GGML=ON', '-DSD_USE_UPSTREAM_GGML=OFF', "-Dggml_DIR=$($imports.Replace('\', '/'))",
         '-DSD_CUDA=ON', '-DSD_WEBP=ON', '-DSD_WEBM=ON', '-DSD_USE_SYSTEM_WEBP=OFF', '-DSD_USE_SYSTEM_WEBM=OFF')
+    # CuTe and the accelerated INT8/BF16 kernels check for SM80 at
+    # dispatch. The TMA declaration in that translation unit cannot even
+    # be compiled for Pascal. Use the existing GGML/cuBLAS paths there.
+    if ($legacyOnly) {
+        $configureArguments += '-DSD_CUDA_CUTLASS_PATH:PATH='
+    } else {
+        $configureArguments += "-DSD_CUDA_CUTLASS_PATH:PATH=$(($SourceDirectory + '/thirdparty/cutlass').Replace('\', '/'))"
+    }
     Invoke-Checked $CmakePath $configureArguments (Join-Path $BuildDirectory 'configure.log') | Out-Null
     $rules = Get-Content -LiteralPath (Join-Path $cmakeDirectory 'CMakeFiles/rules.ninja') -Raw
     if (-not $rules.Contains('msvc_deps_prefix = ' + $includePrefix)) {
         throw 'MSVC include detection is inconsistent; refusing a native build with missing header dependencies.'
     }
     $preparation = @{ source_revision = $sourceRevision; ggml_revision = $ggmlRevision; submodules = $submodules; msvc_toolset = $MsvcVersion; ggml_max_name = 160; cuda_architectures = $CudaArchitectures; cuda_version = $cudaVersion; imported_files = $importedFiles; inputs = $sourceInputs }
+    if ($legacyOnly) { $preparation.pre_sm70_headers = $legacyHeaders }
     $preparation | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $BuildDirectory 'build-inputs.json') -Encoding utf8
     if ($PrepareOnly) {
         Write-Output "WildImage prepared; no core/CUDA build started: $cmakeDirectory"
@@ -522,6 +563,11 @@ int main() {
     }
     $files = @(Get-ChildItem -LiteralPath $Destination -File | Where-Object { $_.Name -ne 'wildimage-runtime.json' } | ForEach-Object { File-Record $_.FullName $_.Name })
     $manifest = @{ provider = 'stable-diffusion.cpp'; source = 'https://github.com/leejet/stable-diffusion.cpp'; revision = $runtimeRevision; upstream_revision = $sourceRevision; base_release = $baseManifest.release; base_archive_sha256 = $baseManifest.archive_sha256; features = @{ qwen_reference_groups = $true; qwen_direct_prefix = $true; qwen_lora_rope = $true; qwen_vae_first_frame_shortcut = $true; lora_source_preparation = $true; minimax_device_epilogues = $true; minimax_video_attention = $true; minimax_video_staging = $true; minimax_video_windows = $true; minimax_video_history = $true; minimax_window_cache = $true; minimax_history_trim = $true; minimax_history_cache = $true; minimax_history_resume = $true; minimax_live_projection = $true; minimax_normal_projection = $true; minimax_window_prompts = $true; lora_gate_swiglu = $true; qwen_seed_group_denoiser = $true; single_frame_vae_padding = $true; fast_lossless_png = $true; image_prompt_series = $true; qwen_stream_series = $true; image_series = $true; wan_diffusion_sage_fp8 = $true; wan_sage_fp8 = $true; wan_segment_conditioning = $true; wan_reader_headroom = $true; wan_vae_matrix_layout = $true; wan_direct_video_tiles = $true; wan_sparse_reference = $true; wan_stationary_prefix_cache = $true; wan_adaptive_decode_trial = $true; wan_mapped_read_ahead = $true; wan_attention_calibration = $true; wan_fused_rotary_keys = $true; wan_opportunistic_prefetch = $true; wan_video_staging = $true; wan_video_memory = $true; wan_encode_blocks = $true; wan_video_progress = $true; wan_extended_umt5 = $true; wan_openclip_vision = $true; inpaint_crop = $true; conditioning_cache = $true; ram_budget = $true; moss_edit = $true; gpu_memory_retry_exit = 75; ram_budget_exit = 76 }; build = $preparation; files = $files }
+    if ($legacyOnly) {
+        $manifest.features.wan_sage_fp8 = $false
+        $manifest.features.wan_diffusion_sage_fp8 = $false
+        $manifest.features.sage_attention_unavailable = $true
+    }
     if ($sdpa) {
         $manifest.features.minimax_video_flash4 = $true
         $manifest.features.minimax_video_cudnn = $true

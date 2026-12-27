@@ -442,7 +442,7 @@ func TestImageLibraryProfileWritesCannotCommitPendingDeletion(t *testing.T) {
 	}
 	require.Equal(t, 409, patch())
 	require.ErrorContains(t, service.recordBundle(bundle), "occupied path")
-	require.Contains(t, service.runtime().Error, "occupied path")
+	require.Contains(t, service.runtime(t.Context()).Error, "occupied path")
 	after, err := os.ReadFile(configPath)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
@@ -455,7 +455,7 @@ func TestImageLibraryProfileWritesCannotCommitPendingDeletion(t *testing.T) {
 	require.Equal(t, "original", string(restored))
 	require.NoFileExists(t, journal)
 	require.Equal(t, 123, service.config.ReserveVRAMMiB)
-	require.Empty(t, service.runtime().Error)
+	require.Empty(t, service.runtime(t.Context()).Error)
 }
 
 func TestImageLibraryDeletionRecoversBeforeAndAfterConfigPublication(t *testing.T) {

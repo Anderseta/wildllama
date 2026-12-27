@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/ml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -120,6 +122,59 @@ func TestImageDefaultMarginBelongsToProfileAndExplicitZeroIsPreserved(t *testing
 	require.NoError(t, err)
 	require.False(t, cpu)
 	require.Equal(t, 8192, effective.MaxVRAMMiB)
+}
+
+func TestImageCUDADevicePreservesNativeOrdinal(t *testing.T) {
+	first := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, Name: "CUDA0", FreeMemory: 6000}
+	second := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, Name: "CUDA1", FreeMemory: 1}
+	g, ok := imageCUDADevice([]ml.DeviceInfo{second, first})
+	require.True(t, ok)
+	require.Equal(t, first, g)
+	_, ok = imageCUDADevice([]ml.DeviceInfo{second})
+	require.False(t, ok, "renumbering must not move cuda1 into the cuda0 budget")
+	first.Name, second.Name = "", ""
+	g, ok = imageCUDADevice([]ml.DeviceInfo{first, second})
+	require.True(t, ok)
+	require.Equal(t, second, g, "legacy metadata still uses the conservative minimum")
+}
+
+func TestImageAdmissionChecksPrivateCUDAPluginBeforeSuspendingText(t *testing.T) {
+	pascal := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, ComputeMajor: 6, ComputeMinor: 1, Description: "GeForce GTX 1080"}
+	for _, tc := range []struct {
+		name, targets          string
+		devices                []ml.DeviceInfo
+		allowCPU, cpu, blocked bool
+	}{
+		{"Pascal, incompatible image plugin", "120a", []ml.DeviceInfo{pascal}, true, true, false},
+		{"no available CUDA device", "120a", nil, true, true, false},
+		{"GPU only", "120a", []ml.DeviceInfo{pascal}, false, false, true},
+		{"compatible", "61;120a", []ml.DeviceInfo{pascal}, true, false, false},
+		{"legacy manifest", "", []ml.DeviceInfo{pascal}, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, service, _, events, runner := newImageTestService(t)
+			runner.status = &imagegen.RunnerStatus{Ready: true, Revision: "pinned", RAMBudgetSupported: true, CUDAArchitectures: tc.targets}
+			service.config.Profiles[0].OffloadToCPU = tc.allowCPU
+			service.config.Profiles[0].MaxRAMMiB = 15500
+			service.gpuInventory = func(ctx context.Context) []ml.DeviceInfo { return tc.devices }
+			job := imageLifecycleJob(service, "placement")
+			before := job.Profile
+			err := service.generate(job)
+			require.Equal(t, before, job.Profile)
+			if tc.blocked {
+				require.ErrorContains(t, err, "GTX 1080")
+				require.Equal(t, []string{"close_image"}, events.snapshot())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.cpu, runner.request.CPUOnly)
+			require.Equal(t, 15500, runner.profile.MaxRAMMiB)
+			if tc.cpu {
+				require.NotContains(t, events.snapshot(), "free_memory")
+				require.Equal(t, "cpu", job.ComputeBackend)
+			}
+		})
+	}
 }
 
 func TestImageAdmissionKeepsSavedProfileAndGenerationLimits(t *testing.T) {

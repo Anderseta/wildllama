@@ -3,6 +3,8 @@ package imagegen
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
+	"os"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -22,14 +24,19 @@ func openWanReference(size int64) wanReference {
 		}
 		return wanReference{}
 	}
-	return wanReference{size: size, name: name, close: func() { windows.CloseHandle(h) }, view: func(length int, use func([]byte) error) error {
-		addr, err := windows.MapViewOfFile(h, windows.FILE_MAP_READ|windows.FILE_MAP_WRITE, 0, 0, uintptr(length))
+	return wanReference{size: size, name: name, close: func() { windows.CloseHandle(h) }, view: func(length int, use func([]byte) error) (err error) {
+		if length <= 0 || int64(length) > size || use == nil {
+			return os.ErrInvalid
+		}
+		view, err := mapWanView(h, length)
 		if err != nil {
 			return err
 		}
-		defer windows.UnmapViewOfFile(addr)
-		// MapViewOfFile returns an OS-owned address. The mapping stays live
-		// until the callback returns, and its slice cannot exceed the section.
-		return use(unsafe.Slice((*byte)(unsafe.Pointer(addr)), length))
+		defer func() {
+			if unmapErr := windows.UnmapViewOfFile(uintptr(unsafe.Pointer(unsafe.SliceData(view)))); unmapErr != nil {
+				err = errors.Join(err, unmapErr)
+			}
+		}()
+		return use(view)
 	}}
 }

@@ -39,7 +39,7 @@ func newWanReference(size int64) wanReference {
 	}
 	m.view = func(length int, use func([]byte) error) error {
 		// On Linux mmap can succeed even past the end of the memfd.
-		if length <= 0 || int64(length) > size {
+		if length <= 0 || int64(length) > size || use == nil {
 			return os.ErrInvalid
 		}
 		mu.RLock()

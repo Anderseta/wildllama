@@ -25,6 +25,7 @@ const (
 )
 
 type Config struct {
+	cudaCC               int    // runtime-only compute capability of the selected device
 	RunnerPath           string `json:"runner_path"`
 	WorkDir              string `json:"work_dir"`
 	ModelsDir            string `json:"models_dir"`
@@ -161,6 +162,9 @@ type Result struct {
 }
 
 type RunnerStatus struct {
+	SageAttentionUnavailable     bool   `json:"sage_attention_unavailable,omitempty"`
+	WanGGMLOnly                  bool   `json:"-"`
+	CUDAArchitectures            string `json:"cuda_architectures,omitempty"`
 	QwenStreamSeriesSupported    bool   `json:"qwen_stream_series_supported,omitempty"`
 	QwenReferenceGroupsSupported bool   `json:"qwen_reference_groups_supported,omitempty"`
 	ImagePromptSeriesSupported   bool   `json:"image_prompt_series_supported,omitempty"`

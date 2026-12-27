@@ -17,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/internal/cudaload"
 )
 
 type imageAssetRecord struct {
@@ -377,19 +378,18 @@ func (v *imageService) workQueue(transfer bool) {
 			v.mu.Unlock()
 			continue
 		}
-		started := time.Now().UTC()
+		begin := time.Now()
+		started := begin.UTC()
 		job.StartedAt = &started
 		job.Status = "running"
 		job.executing = true
 		if job.Kind == "generate" || job.Kind == "video" {
-			job.startImageTiming(started)
+			job.startImageTiming(begin)
 		}
 		if err := v.persistJobsLocked(); err != nil {
 			job.executing = false
 			job.Status, job.Phase = "failed", "failed"
-			finished := time.Now().UTC()
-			job.FinishedAt = &finished
-			job.finishImageTiming(finished)
+			job.finishImageTiming(time.Now())
 			job.Error = "Cannot durably start image task: " + err.Error()
 			v.persistImageJobStateLocked(job)
 			job.cancel()
@@ -419,9 +419,7 @@ func (v *imageService) workQueue(transfer bool) {
 			v.mu.Unlock()
 			continue
 		}
-		finished := time.Now().UTC()
-		job.FinishedAt = &finished
-		job.finishImageTiming(finished)
+		job.finishImageTiming(time.Now())
 		switch {
 		case job.VideoFile != nil && job.ctx.Err() != nil:
 			job.Status, job.Phase = "completed", "completed"
@@ -625,7 +623,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	}
 	// Recheck the runtime after queueing, before disrupting resident text. This
 	// performs no subprocess launch or tensor load, and closes on every path.
-	engine, err := v.newEngine(job.Config.Config)
+	engine, err := v.openEngine(job.ctx, job.Config.Config)
 	if err != nil {
 		return err
 	}
@@ -663,10 +661,8 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		if restoreText && needsRestore && !shuttingDown && request.DeferTextRestore && runErr == nil && job.ctx.Err() == nil && len(job.Results) == generation.Count {
 			oldStatus, oldPhase, oldFinished := job.Status, job.Phase, job.FinishedAt
 			oldTimings, oldTimingPhase, oldTimingPhaseStarted := job.Timings, job.timingPhase, job.timingPhaseStarted
-			finished := time.Now().UTC()
 			job.Status, job.Phase = "completed", "completed"
-			job.FinishedAt = &finished
-			job.finishImageTiming(finished)
+			job.finishImageTiming(time.Now())
 			job.TextRestoreDeferred = true
 			if err := v.persistJobsLocked(); err != nil {
 				job.Status, job.Phase, job.FinishedAt = oldStatus, oldPhase, oldFinished
@@ -715,6 +711,24 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	if !status.Ready {
 		return fmt.Errorf("image runtime is not ready: %s", status.Error)
 	}
+	// The image plugin and text plugin may target different GPU generations.
+	// Check before releasing text or creating a video checkpoint.
+	cpuReason := v.imageCUDAIncompatibility(job.ctx, status)
+	if err := job.ctx.Err(); err != nil {
+		return err
+	}
+	if cpuReason != "" {
+		if !profile.OffloadToCPU {
+			return fmt.Errorf("%s Instale um motor de mídia compatível ou use um perfil que permita execução na CPU.", cpuReason)
+		}
+		if job.Video.CPUFallbackError() != nil {
+			switch job.Video.AttentionBackend {
+			case imagegen.MiniMaxAttentionSage, imagegen.WanAttentionSageFP8:
+				return fmt.Errorf("%s SageAttention exige CUDA. Selecione outra atenção e permita a execução na CPU.", cpuReason)
+			}
+			return fmt.Errorf("%s Para continuar sem CUDA, habilite a tentativa na CPU nas opções de vídeo.", cpuReason)
+		}
+	}
 	if job.Video != nil {
 		if profile.Tokenizer != "" && !status.WanExtendedUMT5Supported {
 			return errors.New("atualize o motor de mídia do Wildllama para usar o vocabulário estendido do UMT5")
@@ -726,9 +740,8 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			if err := job.Video.ValidateMiniMaxAttention(status); err != nil {
 				return err
 			}
-		}
-		if job.Video.AttentionPreference() == imagegen.WanAttentionSageFP8 && !status.WanSageFP8Supported {
-			return errors.New("atualize o runtime de vídeo do WildLlama para usar SageAttention FP8, ou selecione CuTe")
+		} else if err := job.Video.ValidateWanAttention(status); err != nil {
+			return err
 		}
 		if job.Video.WindowPrompts != nil && !status.MiniMaxWindowPrompts {
 			return errors.New("atualize o motor de mídia para usar o roteiro por janela")
@@ -782,12 +795,14 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			return err
 		}
 	}
-	v.update(job, "checking_memory", "Checking actual free CUDA memory; the fitting target is not a hard process limit", 0, 0)
-	runtimeProfile, cpuOnly, free, err := v.admitImageMemory(job.ctx, profile)
-	if err != nil {
-		return err
+	runtimeProfile, cpuOnly := profile, cpuReason != ""
+	if !cpuOnly {
+		v.update(job, "checking_memory", "Checking actual free CUDA memory; the fitting target is not a hard process limit", 0, 0)
+		runtimeProfile, cpuOnly, beforeImageFree, err = v.admitImageMemory(job.ctx, profile)
+		if err != nil {
+			return err
+		}
 	}
-	beforeImageFree = free
 	if mode == "simultaneous" {
 		if err = v.gate.coexist(job.ID); err != nil {
 			return err
@@ -822,7 +837,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		}
 		input.OutputPath = filepath.Join(job.Config.OutputDir, job.ID, filename)
 		v.setImageBatchProgress(job, index, generation.Count)
-		if index > 1 {
+		if index > 1 && cpuReason == "" {
 			v.update(job, "checking_memory", "Checking free CUDA memory for the next batch image", 0, 0)
 			var free uint64
 			runtimeProfile, cpuOnly, free, err = v.admitImageMemory(job.ctx, profile)
@@ -844,7 +859,11 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		input.CPUOnly = cpuOnly
 		v.setImageComputeBackend(job, cpuOnly)
 		if cpuOnly {
-			v.update(job, "cpu_selection", "Sem margem de VRAM suficiente; iniciando na CPU dentro do orçamento de RAM.", 0, 0)
+			reason := cpuReason
+			if reason == "" {
+				reason = "Sem margem de VRAM suficiente."
+			}
+			v.update(job, "cpu_selection", reason+" Iniciando na CPU dentro do orçamento de RAM.", 0, 0)
 		}
 		v.update(job, "loading_image", "Preparing the isolated image runner", 0, 0)
 		imageStarted = true
@@ -908,6 +927,20 @@ func (v *imageService) runMedia(job *imageJob, engine imagegen.Runner, profile i
 		}
 	}()
 	return engine.Run(job.ctx, profile, input, func(progress imagegen.Progress) { v.updateImageProgress(job, progress) })
+}
+
+func (v *imageService) imageCUDAIncompatibility(ctx context.Context, status imagegen.RunnerStatus) string {
+	if status.CUDAArchitectures == "" || v.gpuInventory == nil {
+		return ""
+	}
+	gpu, found := imageCUDADevice(v.gpuInventory(ctx))
+	if !found {
+		return "Nenhuma GPU CUDA disponível para o motor de mídia."
+	}
+	if ok, known := cudaload.ArchitectureCompatible(status.CUDAArchitectures, gpu.ComputeMajor, gpu.ComputeMinor); known && !ok {
+		return fmt.Sprintf("O motor de mídia foi compilado para CUDA SM %s e é incompatível com %s (SM %d.%d).", status.CUDAArchitectures, gpu.Description, gpu.ComputeMajor, gpu.ComputeMinor)
+	}
+	return ""
 }
 
 func (v *imageService) admitImageMemory(ctx context.Context, profile imagegen.Profile) (imagegen.Profile, bool, uint64, error) {
@@ -1289,7 +1322,7 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 			return
 		}
 	}
-	probe, err := v.newEngine(config.Config)
+	probe, err := v.openEngine(c.Request.Context(), config.Config)
 	if err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return

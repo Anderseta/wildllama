@@ -185,7 +185,7 @@ func TestImageRunnerStatusChecksPinnedDigestAfterChange(t *testing.T) {
 	putModel(t, path, data)
 	manifestPath := filepath.Join(dir, "wildimage-runtime.json")
 	manifest := func(hash, version string) {
-		b, err := json.Marshal(map[string]any{"revision": version, "features": map[string]bool{"ram_budget": true}, "files": []map[string]any{{"name": "runner.exe", "size": len(data), "sha256": hash}}})
+		b, err := json.Marshal(map[string]any{"revision": version, "build": map[string]string{"cuda_architectures": "61;120a"}, "features": map[string]bool{"ram_budget": true}, "files": []map[string]any{{"name": "runner.exe", "size": len(data), "sha256": hash}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,7 +197,7 @@ func TestImageRunnerStatusChecksPinnedDigestAfterChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	engine := &Engine{config: Config{RunnerPath: path}}
-	if got := engine.Status(); !got.Ready || got.Revision != "v1" {
+	if got := engine.Status(); !got.Ready || got.Revision != "v1" || got.CUDAArchitectures != "61;120a" {
 		t.Fatal(got)
 	}
 	manifest(strings.Repeat("f", 64), "v2")

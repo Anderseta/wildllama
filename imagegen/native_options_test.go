@@ -5,6 +5,14 @@ import (
 	"testing"
 )
 
+func buildArguments(p Profile, r Request, jobDir, output string, seed int64) []string {
+	return buildArgumentsForMode(p, r, jobDir, output, seed, imageGPUResident)
+}
+
+func buildArgumentsForMode(p Profile, r Request, jobDir, output string, seed int64, mode imageMemoryMode) []string {
+	return RunnerStatus{}.buildArgumentsForMode(p, r, jobDir, output, seed, mode)
+}
+
 func TestMiniMaxPlacementPreservesGPUWeightsAndFallbacks(t *testing.T) {
 	names := []string{"model.diffusion_model.video_patch_proj.weight", "condition_proj.weight"}
 	h3, _ := writeGGUFTensorFixture(t, names)

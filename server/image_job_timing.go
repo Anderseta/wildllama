@@ -12,6 +12,9 @@ type imageJobTimings struct {
 	FirstSamplingSeconds *float64           `json:"first_sampling_seconds,omitempty"`
 	PhaseSeconds         map[string]float64 `json:"phase_seconds,omitempty"`
 	PhaseStartedAt       *time.Time         `json:"phase_started_at,omitempty"`
+	// UTC timestamps are for persistence and display. Keep the original
+	// monotonic clock for elapsed time, including across system clock changes.
+	runStarted time.Time
 }
 
 type imageJobMemory struct {
@@ -25,7 +28,7 @@ func (job *imageJob) trackImagePhase(phase string, now time.Time) {
 		return
 	}
 	if (phase == "sampling" || phase == "generation") && job.Timings.FirstSamplingSeconds == nil {
-		seconds := max(0, now.Sub(*job.StartedAt).Seconds())
+		seconds := max(0, now.Sub(job.Timings.runStarted).Seconds())
 		job.Timings.FirstSamplingSeconds = &seconds
 	}
 	// A runner completion describes the image. The job still publishes the
@@ -51,9 +54,9 @@ func (job *imageJob) imageTimingSnapshot(now time.Time) *imageJobTimings {
 		result.FirstSamplingSeconds = &value
 	}
 	if !job.timingPhaseStarted.IsZero() {
-		started := job.timingPhaseStarted
+		started := job.timingPhaseStarted.UTC()
 		result.PhaseStartedAt = &started
-		result.RunSeconds = max(0, now.Sub(*job.StartedAt).Seconds())
+		result.RunSeconds = max(0, now.Sub(result.runStarted).Seconds())
 		result.TotalSeconds = result.QueueSeconds + result.RunSeconds
 		result.PhaseSeconds[job.timingPhase] += max(0, now.Sub(job.timingPhaseStarted).Seconds())
 	}
@@ -66,6 +69,7 @@ func (job *imageJob) startImageTiming(now time.Time) {
 		queued = *job.RequeuedAt
 	}
 	job.Timings = &imageJobTimings{
+		runStarted:   now,
 		QueueSeconds: max(0, now.Sub(queued).Seconds()),
 		PhaseSeconds: make(map[string]float64),
 	}
@@ -73,6 +77,12 @@ func (job *imageJob) startImageTiming(now time.Time) {
 }
 
 func (job *imageJob) finishImageTiming(now time.Time) {
+	finished := now.UTC()
+	job.FinishedAt = &finished
 	job.Timings = job.imageTimingSnapshot(now)
+	if job.Timings != nil {
+		job.Timings.PhaseStartedAt = nil
+		job.Timings.runStarted = time.Time{}
+	}
 	job.timingPhase, job.timingPhaseStarted = "", time.Time{}
 }

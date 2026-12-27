@@ -158,6 +158,9 @@ func TestWanReferenceViewBounds(t *testing.T) {
 	if m.view == nil {
 		t.Fatal("shared mapping unavailable")
 	}
+	if err := m.view(4, nil); !errors.Is(err, os.ErrInvalid) {
+		t.Fatal("missing mapping consumer", err)
+	}
 	for _, length := range []int{-1, 0, 33, 8192} {
 		err := m.view(length, func([]byte) error {
 			t.Fatal("callback received an invalid mapping")
