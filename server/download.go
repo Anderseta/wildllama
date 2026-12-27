@@ -122,6 +122,9 @@ func (b *blobDownload) Prepare(ctx context.Context, requestURL *url.URL, opts *r
 		}
 		defer resp.Body.Close()
 
+		if err := transfer.ValidateBlobLookup(resp, b.Digest, 0); err != nil {
+			return err
+		}
 		b.Total, err = strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
 		if err != nil {
 			return fmt.Errorf("invalid blob Content-Length: %w", err)
@@ -773,11 +776,9 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 				}
 			}
 		} else {
-			if ctx.Err() != nil {
-				cancel()
-			}
-			// A shared worker can outlive the first caller. Both the registry
-			// token and the URL scheme are mutable during discovery.
+			// Other consumers may have joined since LoadOrStore. Only release
+			// can cancel the worker on behalf of a departing caller. Copy the
+			// mutable token and URL before the worker outlives this caller.
 			var sharedOpts registryOptions
 			if opts.regOpts != nil {
 				sharedOpts = *opts.regOpts

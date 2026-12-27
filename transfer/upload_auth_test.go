@@ -157,6 +157,107 @@ func TestUploadPartRedirectKeepsSessionUntilFinalReceipt(t *testing.T) {
 	}
 }
 
+func TestUploadRequiresFullAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		head    bool
+		status  int
+		receipt string
+		wantErr bool
+	}{
+		{"partial HEAD reported as OK", true, http.StatusOK, "bytes 0-15/32", true},
+		{"partial PATCH", false, http.StatusPartialContent, "", true},
+		{"short range", false, http.StatusAccepted, "0-10", true},
+		{"valid registry range", false, http.StatusAccepted, "0-15", false},
+		{"valid byte range", false, http.StatusAccepted, "bytes=0-15", false},
+		{"no optional range", false, http.StatusAccepted, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			blob, _ := createTestBlob(t, dir, 16)
+			var parts, commits atomic.Int32
+			var last atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				switch r.Method {
+				case http.MethodHead:
+					if tc.head {
+						w.Header().Set("Content-Range", tc.receipt)
+						w.Header().Set("Content-Length", "16")
+						w.WriteHeader(tc.status)
+					} else {
+						w.WriteHeader(http.StatusNotFound)
+					}
+				case http.MethodPost:
+					w.Header().Set("Location", "/session")
+					w.WriteHeader(http.StatusAccepted)
+				case http.MethodPatch:
+					parts.Add(1)
+					w.Header().Set("Location", "/next")
+					if tc.receipt != "" {
+						w.Header().Set("Range", tc.receipt)
+					}
+					w.WriteHeader(tc.status)
+				case http.MethodPut:
+					commits.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				}
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := Upload(ctx, UploadOptions{BaseURL: srv.URL, SrcDir: dir, Blobs: []Blob{blob}, AllowPrivateHosts: true,
+				Progress: func(n, _ int64) { last.Store(n) }})
+			if tc.wantErr {
+				if !errors.Is(err, errUploadReceipt) || commits.Load() != 0 || parts.Load() > 1 || last.Load() != 0 {
+					t.Fatalf("incorrect receipt: parts=%d commits=%d progress=%d err=%v", parts.Load(), commits.Load(), last.Load(), err)
+				}
+			} else if err != nil || commits.Load() != 1 || parts.Load() != 1 || last.Load() != 16 {
+				t.Fatalf("valid receipt: parts=%d commits=%d progress=%d err=%v", parts.Load(), commits.Load(), last.Load(), err)
+			}
+		})
+	}
+}
+
+func TestUploadReceiptsCheckAllReportedDigests(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	resp := &http.Response{Header: http.Header{}, StatusCode: http.StatusOK, ContentLength: 16}
+	resp.Header.Add("Docker-Content-Digest", digest)
+	resp.Header.Add("Docker-Content-Digest", strings.ToUpper(digest))
+	if err := ValidateBlobLookup(resp, digest, 16); err != nil {
+		t.Fatal(err)
+	}
+	resp.Header.Add("Docker-Content-Digest", "sha256:"+strings.Repeat("b", 64))
+	if !errors.Is(ValidateBlobLookup(resp, digest, 16), errUploadReceipt) ||
+		!errors.Is(ValidateBlobReceipt(resp, digest, 0), errUploadReceipt) {
+		t.Fatal("a conflicting receipt allowed a blob to be skipped or committed")
+	}
+}
+
+func TestUploadCancelledAfterExistingBlob(t *testing.T) {
+	dir := t.TempDir()
+	blob, _ := createTestBlob(t, dir, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			t.Errorf("unexpected request %s", r.Method)
+		}
+		w.Header().Set("Content-Length", "16")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := Upload(ctx, UploadOptions{BaseURL: srv.URL, SrcDir: dir, Blobs: []Blob{blob}, AllowPrivateHosts: true,
+		Progress: func(n, total int64) {
+			if n == total {
+				cancel()
+			}
+		}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("final callback cancelled, got %v", err)
+	}
+}
+
 func TestFailedBlobLookupDoesNotStartUpload(t *testing.T) {
 	for _, status := range []int{http.StatusForbidden, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

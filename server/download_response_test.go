@@ -21,6 +21,51 @@ import (
 	"github.com/ollama/ollama/transfer"
 )
 
+func TestDownloadRejectsIncompleteBlobMetadataBeforeResume(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		span, digest string
+	}{
+		{"partial", http.StatusPartialContent, "bytes 0-1/10", ""},
+		{"partial marked OK", http.StatusOK, "bytes 0-1/10", ""},
+		{"pending", http.StatusAccepted, "", ""},
+		{"different blob", http.StatusOK, "", "sha256:" + strings.Repeat("f", 64)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead {
+					t.Errorf("unexpected request %s", r.Method)
+				}
+				w.Header().Set("Content-Length", "2")
+				if tc.span != "" {
+					w.Header().Set("Content-Range", tc.span)
+				}
+				if tc.digest != "" {
+					w.Header().Set("Docker-Content-Digest", tc.digest)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer registry.Close()
+			address, _ := url.Parse(registry.URL)
+			d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Digest: sharedDownloadOptions(registry.URL).digest}
+			if err := os.WriteFile(d.Name+"-partial", []byte("prefix"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			saved := &blobDownloadPart{blobDownload: d, Size: 10}
+			if err := saved.checkpointAt(6); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Prepare(t.Context(), address, &registryOptions{Insecure: true}); err == nil {
+				t.Error("accepted incomplete metadata as the full blob size")
+			}
+			if err := saved.restore(6); err != nil || saved.Completed.Load() != 6 {
+				t.Fatalf("lost saved progress: completed=%d err=%v", saved.Completed.Load(), err)
+			}
+		})
+	}
+}
+
 func TestDownloadPreservesPinnedSource(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	t.Setenv("WILDLLAMA_MIN_FREE_DISK_MIB", "0")

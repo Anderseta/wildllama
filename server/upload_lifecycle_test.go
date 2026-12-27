@@ -280,6 +280,127 @@ func TestUploadRedirectChainKeepsRegistryCommitURL(t *testing.T) {
 	}
 }
 
+func TestUploadChecksPartAcknowledgementBeforeCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		ack    string
+		wantOK bool
+	}{
+		{"accepted", http.StatusAccepted, "0-15", true},
+		{"byte range", http.StatusAccepted, "bytes=0-15", true},
+		{"missing optional range", http.StatusAccepted, "", true},
+		{"short", http.StatusAccepted, "0-10", false},
+		{"past end", http.StatusAccepted, "0-16", false},
+		{"partial", http.StatusPartialContent, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var patches, commits atomic.Int32
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPost:
+					w.Header().Set("Location", "/session")
+					w.WriteHeader(http.StatusAccepted)
+				case http.MethodPatch:
+					io.Copy(io.Discard, r.Body)
+					if patches.Add(1) == 1 {
+						w.Header().Set("Range", "0-7")
+						w.WriteHeader(http.StatusAccepted)
+						return
+					}
+					if tc.ack != "" {
+						w.Header().Set("Range", tc.ack)
+					}
+					w.WriteHeader(tc.status)
+				case http.MethodPut:
+					commits.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				}
+			}))
+			defer registry.Close()
+			_, layer, _ := uploadFixture(t, registry.URL)
+			b := &blobUpload{Layer: layer}
+			opts := &registryOptions{Insecure: true}
+			address, _ := url.Parse(registry.URL)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if err := b.Prepare(ctx, address, opts); err != nil {
+				t.Fatal(err)
+			}
+			b.Parts = []blobUploadPart{{Size: 8}, {N: 1, Offset: 8, Size: 8}}
+			err := b.run(ctx, opts)
+			wantProgress, wantCommits := int64(8), int32(0)
+			if tc.wantOK {
+				wantProgress, wantCommits = 16, 1
+			}
+			if (err == nil) != tc.wantOK || ctx.Err() != nil || b.Completed.Load() != wantProgress || patches.Load() != 2 || commits.Load() != wantCommits {
+				t.Fatalf("patches=%d commits=%d progress=%d err=%v", patches.Load(), commits.Load(), b.Completed.Load(), err)
+			}
+		})
+	}
+}
+
+func TestUploadSessionMovesBetweenOrigins(t *testing.T) {
+	for _, tc := range []struct {
+		move         string
+		allowPrivate bool
+	}{
+		{"start", true}, {"commit", true},
+		{"start", false}, {"commit", false},
+	} {
+		t.Run(fmt.Sprintf("%s/private=%v", tc.move, tc.allowPrivate), func(t *testing.T) {
+			var requests, commits atomic.Int32
+			storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Header.Get("Authorization") != "" {
+					t.Errorf("storage received registry credentials on %s", r.Method)
+				}
+				if r.Method == http.MethodPatch {
+					io.Copy(io.Discard, r.Body)
+					w.Header().Set("Location", "/finish")
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				if r.Method == http.MethodPut && r.URL.Query().Has("digest") {
+					commits.Add(1)
+					w.WriteHeader(http.StatusCreated)
+					return
+				}
+				t.Errorf("unexpected storage request: %s", r.Method)
+			}))
+			defer storage.Close()
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer fixture" {
+					t.Errorf("missing registry authorization on %s", r.Method)
+				}
+				if r.Method == http.MethodHead {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				io.Copy(io.Discard, r.Body)
+				if r.Method == http.MethodPost && tc.move == "commit" {
+					w.Header().Set("Location", "/session")
+				} else {
+					w.Header().Set("Docker-Upload-Location", storage.URL+"/session")
+				}
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer registry.Close()
+			n, layer, _ := uploadFixture(t, registry.URL)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := uploadBlob(ctx, n, layer, &registryOptions{Token: "fixture", Insecure: tc.allowPrivate}, nil)
+			if !tc.allowPrivate {
+				if !errors.Is(err, errUploadSession) || requests.Load() != 0 {
+					t.Fatalf("private storage requests=%d err=%v", requests.Load(), err)
+				}
+			} else if err != nil || commits.Load() != 1 {
+				t.Fatalf("commits=%d err=%v", commits.Load(), err)
+			}
+		})
+	}
+}
+
 func TestBlobUploadRelativeLocationsPreserveBytesAndCommit(t *testing.T) {
 	var uploaded atomic.Value
 	var committed atomic.Bool
@@ -412,6 +533,37 @@ func TestUploadRejectsUnverifiedOrTruncatedBlob(t *testing.T) {
 	}
 }
 
+func TestUploadCancellationAtFinalProgress(t *testing.T) {
+	for _, exists := range []bool{true, false} {
+		t.Run(fmt.Sprintf("exists=%v", exists), func(t *testing.T) {
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodHead:
+					if !exists {
+						w.WriteHeader(http.StatusNotFound)
+					}
+				case http.MethodPost:
+					w.WriteHeader(http.StatusCreated)
+				default:
+					t.Errorf("unexpected %s request", r.Method)
+				}
+			}))
+			defer registry.Close()
+			n, layer, _ := uploadFixture(t, registry.URL)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			err := uploadBlob(ctx, n, layer, &registryOptions{Insecure: true}, func(p api.ProgressResponse) {
+				if p.Completed == layer.Size {
+					cancel()
+				}
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("final progress cancellation ignored: %v", err)
+			}
+		})
+	}
+}
+
 func TestUploadCancelledWithSessionReady(t *testing.T) {
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -502,7 +654,7 @@ func TestUploadRejectsCommitRedirectToGET(t *testing.T) {
 }
 
 func TestUploadRequiresRegistryAcknowledgement(t *testing.T) {
-	for _, stage := range []string{"head", "size", "digest", "start", "commit", "commit digest"} {
+	for _, stage := range []string{"head", "partial", "size", "digest", "start", "commit", "commit digest"} {
 		t.Run(stage, func(t *testing.T) {
 			var commits atomic.Int32
 			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -511,6 +663,9 @@ func TestUploadRequiresRegistryAcknowledgement(t *testing.T) {
 					switch stage {
 					case "head":
 						w.WriteHeader(http.StatusAccepted)
+					case "partial":
+						w.Header().Set("Content-Range", "bytes 0-15/32")
+						w.Header().Set("Content-Length", "16")
 					case "size":
 						w.Header().Set("Content-Length", "900")
 					case "digest":

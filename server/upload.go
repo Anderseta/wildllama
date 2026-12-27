@@ -28,6 +28,8 @@ import (
 
 var blobUploadManager sync.Map
 
+var errUploadSession = errors.New("invalid upload session")
+
 type blobUpload struct {
 	manifest.Layer
 
@@ -36,7 +38,8 @@ type blobUpload struct {
 
 	Parts []blobUploadPart
 
-	nextURL chan *url.URL
+	registryURL *url.URL
+	nextURL     chan *url.URL
 
 	context.CancelFunc
 
@@ -140,15 +143,29 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 		slog.Info(fmt.Sprintf("uploading %s in %d %s part(s)", b.Digest[7:19], len(b.Parts), format.HumanBytes(b.Parts[0].Size)))
 	}
 
-	nextURL, err := url.Parse(location)
+	b.registryURL = &url.URL{Scheme: requestURL.Scheme, Host: requestURL.Host}
+	nextURL, err := b.sessionURL(ctx, resp.Request.URL, location, opts.Insecure)
 	if err != nil {
 		return err
 	}
 
 	b.nextURL = make(chan *url.URL, 1)
-	b.nextURL <- resp.Request.URL.ResolveReference(nextURL)
+	b.nextURL <- nextURL
 	return nil
 }
+
+func (b *blobUpload) sessionURL(ctx context.Context, current *url.URL, location string, allowPrivate bool) (*url.URL, error) {
+	next, err := current.Parse(location)
+	if err == nil && !sameRegistryOrigin(next, b.registryURL) {
+		err = transfer.ValidateRedirectTarget(ctx, next, current.String(), allowPrivate)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errUploadSession, err)
+	}
+	return next, nil
+}
+
+func stopUploadRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func confirmRegistryBlob(resp *http.Response, digest string) error {
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
@@ -211,7 +228,7 @@ dispatch:
 					switch {
 					case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, errMaxRedirectsExceeded):
 						return err
-					case errors.Is(err, errMaxRetriesExceeded):
+					case errors.Is(err, errMaxRetriesExceeded), errors.Is(err, errUploadSession), errors.Is(err, errUnauthorized):
 						return err
 					case err != nil:
 						if try+1 == maxRetries {
@@ -269,7 +286,17 @@ dispatch:
 
 	for try := range maxRetries {
 		var resp *http.Response
-		resp, err = makeRequestWithRetry(ctx, http.MethodPut, requestURL, headers, nil, opts)
+		if sameRegistryOrigin(requestURL, b.registryURL) {
+			resp, err = makeRequestWithRetry(ctx, http.MethodPut, requestURL, headers, nil, opts)
+		} else {
+			// A storage session carries its own authorization. Do not send
+			// registry credentials or answer registry challenges there.
+			resp, err = makeRequest(ctx, http.MethodPut, requestURL, headers, nil, &registryOptions{CheckRedirect: stopUploadRedirect})
+			if err == nil && resp.StatusCode >= http.StatusInternalServerError {
+				resp.Body.Close()
+				err = fmt.Errorf("commit upload: %s", resp.Status)
+			}
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errUploadRedirect) || try+1 == maxRetries && err != nil {
 			break
 		} else if err != nil {
@@ -320,8 +347,12 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 	body := transfer.NewUploadBody(io.TeeReader(sr, io.MultiWriter(w, md5sum)))
 	// Handle body redirects here so a POST-style redirect cannot silently
 	// turn a part upload into a successful GET.
-	partOpts := *opts
-	partOpts.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	registry := method == http.MethodPatch && sameRegistryOrigin(requestURL, b.registryURL)
+	var partOpts registryOptions
+	if registry {
+		partOpts = *opts
+	}
+	partOpts.CheckRedirect = stopUploadRedirect
 	resp, err := makeRequest(ctx, method, requestURL, headers, body, &partOpts)
 	body.Close()
 	if err != nil {
@@ -338,12 +369,14 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 		location = resp.Header.Get("Location")
 	}
 
-	nextURL, err := url.Parse(location)
-	if err != nil {
-		w.Rollback()
-		return err
+	var nextURL *url.URL
+	if method == http.MethodPatch && (redirect || resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		nextURL, err = b.sessionURL(ctx, requestURL, location, allowPrivate)
+		if err != nil {
+			w.Rollback()
+			return err
+		}
 	}
-	nextURL = requestURL.ResolveReference(nextURL)
 
 	switch {
 	case redirect:
@@ -376,7 +409,7 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 			switch {
 			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, errMaxRedirectsExceeded):
 				return err
-			case errors.Is(err, errMaxRetriesExceeded):
+			case errors.Is(err, errMaxRetriesExceeded), errors.Is(err, errUploadSession), errors.Is(err, errUnauthorized):
 				return err
 			case err != nil:
 				if try+1 == maxRetries {
@@ -398,6 +431,9 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 	case resp.StatusCode == http.StatusUnauthorized:
 		resp.Body.Close()
 		w.Rollback()
+		if !registry {
+			return errUnauthorized
+		}
 		challenge := parseRegistryChallenge(resp.Header.Get("www-authenticate"))
 		token, err := getAuthorizationToken(ctx, challenge, requestURL.Host)
 		if err != nil {
@@ -416,14 +452,23 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 		return fmt.Errorf("http status %s: %s", resp.Status, body)
 	}
 
+	if method != http.MethodPatch && resp.StatusCode == http.StatusPartialContent {
+		w.Rollback()
+		return fmt.Errorf("%w: partial response to %s for part %d", errUploadSession, method, part.N)
+	}
 	if w.written != part.Size {
 		w.Rollback()
 		return fmt.Errorf("incomplete upload of part %d: %w", part.N, io.ErrUnexpectedEOF)
 	}
 	if method == http.MethodPatch {
+		if err := transfer.ValidatePartReceipt(resp, part.Offset+part.Size-1); err != nil {
+			w.Rollback()
+			return fmt.Errorf("%w: part %d: %w", errUploadSession, part.N, err)
+		}
 		select {
 		case b.nextURL <- nextURL:
 		case <-ctx.Done():
+			w.Rollback()
 			return ctx.Err()
 		}
 	}
@@ -458,6 +503,7 @@ func (b *blobUpload) Wait(ctx context.Context, fn func(api.ProgressResponse)) er
 		if b.err == nil {
 			fn(api.ProgressResponse{Status: fmt.Sprintf("pushing %s", b.Digest[7:19]),
 				Digest: b.Digest, Total: b.Total, Completed: b.Completed.Load()})
+			return ctx.Err()
 		}
 		return b.err
 	}
@@ -476,6 +522,9 @@ func (b *blobUpload) Wait(ctx context.Context, fn func(api.ProgressResponse)) er
 		case <-b.done:
 			return finish()
 		case <-ticker.C:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -538,10 +587,7 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 		return err
 	default:
 		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("unexpected blob lookup response: %s", resp.Status)
-		}
-		if err := transfer.ValidateBlobReceipt(resp, layer.Digest, layer.Size); err != nil {
+		if err := transfer.ValidateBlobLookup(resp, layer.Digest, layer.Size); err != nil {
 			return err
 		}
 		fn(api.ProgressResponse{
@@ -551,7 +597,7 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 			Completed: layer.Size,
 		})
 
-		return nil
+		return ctx.Err()
 	}
 
 	// A digest alone cannot identify an upload: different repositories/registries

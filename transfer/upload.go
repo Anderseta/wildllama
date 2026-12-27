@@ -198,6 +198,9 @@ func upload(ctx context.Context, opts UploadOptions, totalSize int64) error {
 		// Progress includes all blobs — already-existing ones start as completed
 		u.progress = newProgressTracker(totalSize, opts.Progress)
 		u.progress.add(alreadyExists)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
 		logutil.Trace("upload plan", "total_blobs", len(opts.Blobs), "need_upload", len(toUpload), "already_exist", len(opts.Blobs)-len(toUpload), "total_bytes", totalSize, "existing_bytes", alreadyExists)
 
@@ -324,11 +327,42 @@ func (u *uploader) uploadOnce(ctx context.Context, blob Blob) (int64, error) {
 	return u.putChunked(ctx, ep.sessionURL, f, blob)
 }
 
+// ValidateBlobLookup requires a full object before a HEAD response can be used
+// to choose a resume length or skip an upload.
+func ValidateBlobLookup(resp *http.Response, digest string, size int64) error {
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected blob lookup response: %s", resp.Status)
+	}
+	if len(resp.Header.Values("Content-Range")) != 0 {
+		return fmt.Errorf("%w: unexpected Content-Range on a full blob lookup", errUploadReceipt)
+	}
+	return ValidateBlobReceipt(resp, digest, size)
+}
+
+// ValidatePartReceipt checks the optional cumulative range returned after
+// a registry PATCH. A disagreeing offset cannot safely be replayed or committed.
+func ValidatePartReceipt(resp *http.Response, end int64) error {
+	if resp.StatusCode == http.StatusPartialContent {
+		return fmt.Errorf("%w: partial response to upload", errUploadReceipt)
+	}
+	if ranges := resp.Header.Values("Range"); len(ranges) > 0 {
+		want := fmt.Sprintf("0-%d", end)
+		if len(ranges) != 1 || strings.TrimPrefix(ranges[0], "bytes=") != want {
+			return fmt.Errorf("%w: acknowledged range %q, expected %s", errUploadReceipt, ranges, want)
+		}
+	}
+	return nil
+}
+
 // ValidateBlobReceipt checks optional registry metadata for both upload paths.
 // Only a HEAD response describes the size of the blob in Content-Length.
 func ValidateBlobReceipt(resp *http.Response, digest string, lookupSize int64) error {
-	if got := resp.Header.Get("Docker-Content-Digest"); got != "" && !manifest.SameDigest(got, digest) {
-		return fmt.Errorf("%w: got %q, expected %q", errUploadReceipt, got, digest)
+	// A proxy can append a second field. A matching first value alone
+	// cannot confirm the blob if the rest of the receipt contradicts it.
+	for _, got := range resp.Header.Values("Docker-Content-Digest") {
+		if !manifest.SameDigest(got, digest) {
+			return fmt.Errorf("%w: got %q, expected %q", errUploadReceipt, got, digest)
+		}
 	}
 	if lookupSize > 0 && resp.ContentLength >= 0 && resp.ContentLength != lookupSize {
 		return fmt.Errorf("%w: got %d bytes, expected %d", errUploadReceipt, resp.ContentLength, lookupSize)
@@ -347,7 +381,7 @@ func (u *uploader) exists(ctx context.Context, blob Blob) (bool, error) {
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		if err := ValidateBlobReceipt(resp, blob.Digest, blob.Size); err != nil {
+		if err := ValidateBlobLookup(resp, blob.Digest, blob.Size); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -669,7 +703,7 @@ func (u *uploader) uploadOnePartWithRetry(ctx context.Context, sessionURL *url.U
 		if errors.Is(err, errUploadTokenRefreshed) {
 			authRefreshed = true
 		}
-		if errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, errUploadReceipt) || errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, nil, err
 		}
 		lastErr = err
@@ -785,6 +819,9 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: status %d: %s", part.n, resp.StatusCode, body)
 	}
 
+	if err := ValidatePartReceipt(resp, part.offset+part.size-1); err != nil {
+		return nil, nil, pr.bytes(), fmt.Errorf("part %d: %w", part.n, err)
+	}
 	if next == nil {
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: no next URL in response", part.n)
 	}

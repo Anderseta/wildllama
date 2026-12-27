@@ -151,6 +151,70 @@ func TestSharedBlobPreparationFailureReachesEveryWaiter(t *testing.T) {
 	}
 }
 
+// Pause the first caller at its first cancellation check after publishing
+// the shared worker, so a second caller can join before the first leaves.
+type downloadStartupContext struct {
+	context.Context
+	digest            string
+	published, resume chan struct{}
+	once              sync.Once
+}
+
+func (c *downloadStartupContext) pause() {
+	if _, ok := blobDownloadManager.Load(c.digest); ok {
+		c.once.Do(func() {
+			close(c.published)
+			<-c.resume
+		})
+	}
+}
+
+func (c *downloadStartupContext) Err() error {
+	c.pause()
+	return c.Context.Err()
+}
+
+func (c *downloadStartupContext) Done() <-chan struct{} {
+	c.pause()
+	return c.Context.Done()
+}
+
+func TestSharedBlobOwnerCancelsDuringStartup(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	resume := make(chan struct{})
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(resume) }) }
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-resume
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer registry.Close()
+	defer unblock()
+	opts := sharedDownloadOptions(registry.URL)
+	first, cancel := context.WithCancel(ctx)
+	defer cancel()
+	owner := &downloadStartupContext{Context: first, digest: opts.digest, published: make(chan struct{}), resume: resume}
+	firstResult, secondResult := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := downloadBlob(owner, opts); firstResult <- err }()
+	select {
+	case <-owner.published:
+	case <-ctx.Done():
+		t.Fatal("owner did not publish a worker")
+	}
+	go func() { _, err := downloadBlob(ctx, opts); secondResult <- err }()
+	waitForDownloadReferences(t, opts.digest, 2)
+	cancel()
+	unblock()
+	if err := <-firstResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("owner: %v", err)
+	}
+	if err := <-secondResult; !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("remaining caller lost the registry result: %v", err)
+	}
+}
+
 func TestSharedBlobCancellationKeepsRemainingConsumer(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	started, release, headCancelled := make(chan struct{}), make(chan struct{}), make(chan struct{})
