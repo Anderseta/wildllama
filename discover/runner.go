@@ -5,6 +5,7 @@ package discover
 import (
 	"context"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -35,7 +36,58 @@ var defaultIntegratedROCmGFXTargets = map[string]struct{}{
 	"gfx1151": {},
 }
 
+// Companion servers ship a complete, private GGML build. Loading their plugin
+// in the main server can pass discovery but crash when tensor layouts differ.
+func primaryBackendDirs(root string) map[string]struct{} {
+	dirs := make(map[string]struct{})
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		slog.Debug("unable to look up backend directories", "error", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && entry.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		backend := false
+		for _, file := range files {
+			if file.IsDir() {
+				continue
+			}
+			name := strings.ToLower(file.Name())
+			if name == "llama-server" || name == "llama-server.exe" || name == "engine.json" {
+				backend = false
+				break
+			}
+			if strings.HasPrefix(name, "ggml-") || strings.HasPrefix(name, "libggml-") {
+				backend = true
+			}
+		}
+		if backend {
+			dirs[dir] = struct{}{}
+		}
+	}
+	if len(dirs) == 0 {
+		dirs[""] = struct{}{}
+	}
+	return dirs
+}
+
 func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+	return gpuDevices(ctx, runners, true)
+}
+
+// GPUInventory returns the device identities and capabilities without a
+// second driver query. For admission decisions use GPUDevices for fresh VRAM.
+func GPUInventory(ctx context.Context) []ml.DeviceInfo {
+	return gpuDevices(ctx, nil, false)
+}
+
+func gpuDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery, refresh bool) []ml.DeviceInfo {
 	// A slow driver probe must not keep cancelled requests in its queue.
 	if err := deviceMu.Acquire(ctx, 1); err != nil {
 		return nil
@@ -52,18 +104,7 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 
 	if !bootstrapped {
 		msg = "GPU bootstrap discovery took"
-		libDirs = make(map[string]struct{})
-		files, err := filepath.Glob(filepath.Join(ml.LibOllamaPath, "*", "*ggml-*"))
-		if err != nil {
-			slog.Debug("unable to lookup runner library directories", "error", err)
-		}
-		for _, file := range files {
-			libDirs[filepath.Dir(file)] = struct{}{}
-		}
-
-		if len(libDirs) == 0 {
-			libDirs[""] = struct{}{}
-		}
+		libDirs = primaryBackendDirs(ml.LibOllamaPath)
 
 		slog.Info("discovering available GPUs...")
 		detectIncompatibleLibraries()
@@ -279,7 +320,7 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 		}
 		bootstrapped = true
 	} else {
-		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		if !refresh || (runtime.GOOS == "darwin" && runtime.GOARCH == "arm64") {
 			// metal never updates free VRAM
 			return append([]ml.DeviceInfo{}, devices...)
 		}
@@ -487,43 +528,28 @@ func filterOverlapByLibrary(supported map[string]map[string]map[string]int, need
 		for libDir := range byLibDirs {
 			libDirs = append(libDirs, libDir)
 		}
-		sort.Sort(sort.Reverse(sort.StringSlice(libDirs)))
-		anyMissing := false
-		var newest string
-		for _, newest = range libDirs {
-			for _, libDir := range libDirs {
-				if libDir == newest {
-					continue
-				}
-				if len(byLibDirs[newest]) != len(byLibDirs[libDir]) {
-					anyMissing = true
-					break
-				}
-				for dev := range byLibDirs[newest] {
-					if _, found := byLibDirs[libDir][dev]; !found {
-						anyMissing = true
-						break
-					}
-				}
+		// Prefer a single variant covering the most devices, then the newest
+		// among equally capable variants. Disjoint devices remain available.
+		sort.Slice(libDirs, func(i, j int) bool {
+			a, b := libDirs[i], libDirs[j]
+			if len(byLibDirs[a]) != len(byLibDirs[b]) {
+				return len(byLibDirs[a]) > len(byLibDirs[b])
 			}
-			if !anyMissing {
-				break
-			}
-		}
-		// Now we can mark overlaps for deletion
+			return a > b
+		})
+		kept := make(map[string]string)
 		for _, libDir := range libDirs {
-			if libDir == newest {
-				continue
-			}
 			for dev, i := range byLibDirs[libDir] {
-				if _, found := byLibDirs[newest][dev]; found {
+				if preferred, found := kept[dev]; found {
 					slog.Debug("filtering device with overlapping libraries",
 						"id", dev,
 						"library", libDir,
 						"delete_index", i,
-						"kept_library", newest,
+						"kept_library", preferred,
 					)
 					needsDelete[i] = true
+				} else {
+					kept[dev] = libDir
 				}
 			}
 		}

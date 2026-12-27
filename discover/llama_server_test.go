@@ -11,6 +11,45 @@ import (
 	"github.com/ollama/ollama/ml"
 )
 
+func TestLegacyCUDAPluginDiscovery(t *testing.T) {
+	output := "  BLAS: BLAS (0 MiB, 0 MiB free)\n  CUDA0: GTX 1080 (8192 MiB, 0 MiB free)\n"
+	native := []nativeProbeDevice{{Library: "CUDA", IndexMatchesBackend: true, ComputeMajor: 6, ComputeMinor: 1}}
+	if g := parseLlamaServerDevicesWithNative(output, "", []string{"cuda_v13"}, native); len(g) != 0 {
+		t.Fatal("Pascal must not use CUDA 13 when ARCHS is missing", g)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cudart64_12.dll"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	g := parseLlamaServerDevicesWithNative(output+"CUDA : ARCHS = 520, 610, 750", "", []string{dir}, native)
+	if len(g) != 1 || g[0].ID != "0" || g[0].ComputeMinor != 1 || g[0].DriverMajor != 12 || g[0].FreeMemory != 0 {
+		t.Fatal("legacy device metadata", g)
+	}
+	probe := nativeProbeDevice{FreeMemory: 12}
+	mergeNativeProbeDevice(&probe, nativeProbeDevice{MemoryReported: true})
+	mergeNativeProbeDevice(&probe, nativeProbeDevice{FreeMemory: 34})
+	if !probe.MemoryReported || probe.FreeMemory != 0 {
+		t.Fatal("estimated memory replaced a measured zero", probe)
+	}
+}
+
+func TestLlamaServerDiscoveryMixedDeviceOrders(t *testing.T) {
+	output := "  Device 0: GTX 1080, compute capability 6.1, VMM: no\n  CUDA0: GTX 1080 (8192 MiB, 7500 MiB free)\n"
+	native := []nativeProbeDevice{{Library: "CUDA", Description: "RTX 5060 Ti", IndexMatchesBackend: true, ComputeMajor: 12, DeviceID: "0000:02:00.0"}}
+	got := parseLlamaServerDevicesWithNative(output+"CUDA : ARCHS = 610", "", []string{"cuda_v12"}, native)
+	if len(got) != 1 || got[0].ComputeMajor != 6 || got[0].PCIID != "" {
+		t.Fatalf("wrong native capability or PCI ID attached: %+v", got)
+	}
+	if got := parseLlamaServerDevicesWithNative(output+"CUDA : ARCHS = 1200", "", []string{"cuda_v13"}, native); len(got) != 0 {
+		t.Fatal("accepted a binary compiled for another adapter", got)
+	}
+	base := nativeProbeDevice{Index: 1, DeviceID: "pci0", Library: "CUDA"}
+	mergeNativeProbeDevice(&base, nativeProbeDevice{Index: 0, IndexMatchesBackend: true, DeviceID: "pci0", Library: "CUDA"})
+	if !base.IndexMatchesBackend || base.Index != 0 {
+		t.Fatal("kept a non-backend ordinal", base)
+	}
+}
+
 func TestLlamaServerDiscovery(t *testing.T) {
 	originalProbe := probeLlamaServerVulkanDevices
 	probeLlamaServerVulkanDevices = func(_ []string) ([]vulkanPhysicalDevice, error) {

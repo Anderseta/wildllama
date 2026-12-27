@@ -36,6 +36,9 @@ func nativeEngineDirectory(arch string) string {
 }
 
 func (launch llamaServerLaunchConfig) nativeExecutable() (string, error) {
+	if launch.companionExe != "" {
+		return launch.companionExe, nil
+	}
 	primary, err := FindLlamaServer()
 	dir := nativeEngineDirectory(launch.modelArch)
 	if err != nil || dir == "" {

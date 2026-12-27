@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -161,19 +162,18 @@ func (a ByFreeMemory) Less(i, j int) bool {
 
 func ByLibrary(l []DeviceInfo) [][]DeviceInfo {
 	resp := [][]DeviceInfo{}
-	libs := []string{}
 	for _, info := range l {
 		found := false
-		requested := info.Library
-		for i, lib := range libs {
-			if lib == requested {
+		// The runner loads just one GGML plugin. Summing the memory of two
+		// CUDA variants with disjoint device support would overestimate VRAM.
+		for i, group := range resp {
+			if group[0].Library == info.Library && slices.Equal(group[0].LibraryPath, info.LibraryPath) {
 				resp[i] = append(resp[i], info)
 				found = true
 				break
 			}
 		}
 		if !found {
-			libs = append(libs, requested)
 			resp = append(resp, []DeviceInfo{info})
 		}
 	}
@@ -208,6 +208,14 @@ const (
 )
 
 func (a DeviceInfo) Compare(b DeviceInfo) DeviceComparison {
+	if a.Library == b.Library && a.PhysicalUUID != "" && b.PhysicalUUID != "" {
+		// Device instances can share a PCI address. Match using the same
+		// identity as native discovery and the memory refresh path.
+		if strings.EqualFold(a.PhysicalUUID, b.PhysicalUUID) {
+			return SameBackendDevice
+		}
+		return UniqueDevice
+	}
 	if a.PCIID != "" && b.PCIID != "" {
 		if !strings.EqualFold(a.PCIID, b.PCIID) {
 			return UniqueDevice

@@ -1130,6 +1130,18 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				placementPrediction = observed
 			}
 			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, placementPrediction, req.opts)
+			// Check the actual engine before budgeting the batch or evicting a
+			// resident model. A main GPU chosen here is not a user pin.
+			loadGpus, err = llm.CompanionDevices(f.KV().Architecture(), loadGpus, req.opts)
+			if err != nil {
+				req.errCh <- err
+				s.loadedMu.Unlock()
+				return false
+			}
+			if len(loadGpus) == 0 && len(gpus) != 0 {
+				launchOpts.MainGPU = nil
+				launchOpts.NumGPU = 0
+			}
 			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 			flashAttention := llm.LlamaServerFlashAttentionForOptions(loadGpus, req.opts)
 			req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, flashAttention, loadGpus)
@@ -1530,8 +1542,9 @@ func constrainedCUDAWithoutFlashAttention(effectiveCtx int, gpus []ml.DeviceInfo
 			return false
 		}
 		memory := gpu.FreeMemory
-		if memory == 0 || (gpu.TotalMemory > 0 && gpu.TotalMemory < memory) {
-			memory = gpu.TotalMemory
+		if gpu.TotalMemory > 0 {
+			// A measured zero means fully occupied, even on a large adapter.
+			return min(memory, gpu.TotalMemory) <= 8*format.GibiByte
 		}
 		return memory > 0 && memory <= 8*format.GibiByte
 	})
@@ -1601,13 +1614,17 @@ func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (ava
 	reserve := envconfig.GpuOverhead()
 	var sharedGPUFree, sharedReserve uint64
 	for _, gpu := range gpus {
-		gpuFree = saturatingMemorySum(gpuFree, gpu.FreeMemory)
-		reserved := min(reserve, gpu.FreeMemory)
+		free := gpu.FreeMemory
+		if gpu.TotalMemory != 0 {
+			free = min(free, gpu.TotalMemory)
+		}
+		gpuFree = saturatingMemorySum(gpuFree, free)
+		reserved := min(reserve, free)
 		if gpu.Integrated {
-			sharedGPUFree = saturatingMemorySum(sharedGPUFree, gpu.FreeMemory)
+			sharedGPUFree = saturatingMemorySum(sharedGPUFree, free)
 			sharedReserve = saturatingMemorySum(sharedReserve, reserved)
 		} else {
-			available = saturatingMemorySum(available, gpu.FreeMemory-reserved)
+			available = saturatingMemorySum(available, free-reserved)
 		}
 	}
 

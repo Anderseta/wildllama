@@ -43,6 +43,26 @@ func TestSchedulerPlacementReservesConfiguredVRAM(t *testing.T) {
 	require.Equal(t, uint64(15*gib), reported)
 }
 
+func TestSchedulerCannotCombineDifferentCUDAPlugins(t *testing.T) {
+	const gib = 1 << 30
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+	t.Setenv("OLLAMA_SCHED_SPREAD", "1")
+	gpus := []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, LibraryPath: []string{"lib", "cuda_v12"}, TotalMemory: 8 * gib, FreeMemory: 7 * gib},
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, LibraryPath: []string{"lib", "cuda_v13"}, TotalMemory: 16 * gib, FreeMemory: 11 * gib},
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "2"}, LibraryPath: []string{"lib", "cuda_v13"}, TotalMemory: 16 * gib, FreeMemory: 8 * gib},
+	}
+	group, _ := selectLlamaServerPlacement(ml.SystemInfo{}, gpus, 21*gib, api.DefaultOptions())
+	require.Equal(t, gpus[1:], group)
+	available, _, _ := availableMemoryForLoad(ml.SystemInfo{}, group)
+	require.Equal(t, uint64(19*gib), available)
+
+	gpus[1].FreeMemory = 0
+	require.Equal(t, 256, automaticGenerationBatch(8192, 1, 0, ml.FlashAttentionDisabled, gpus[1:2]))
+	gpus[0].FreeMemory = 16 * gib
+	require.Equal(t, uint64(8*gib), availableMemoryForGPU(ml.SystemInfo{}, gpus[0]))
+}
+
 func TestSchedulerGGUFPlacementBudgetsBeforeCompaction(t *testing.T) {
 	const gib = 1 << 30
 	t.Setenv("OLLAMA_NUM_PARALLEL", "1")

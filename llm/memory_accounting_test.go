@@ -309,6 +309,52 @@ func TestMemoryAccountingNativeManagedVRAM(t *testing.T) {
 	}
 }
 
+func TestDeviceRefreshSkipsMissingAllocationSamples(t *testing.T) {
+	runner, writer := kvRuntimeFixture()
+	runner.status = NewStatusWriter(io.Discard)
+	writer.inner = runner.status
+	runner.gpus = []ml.DeviceInfo{{
+		DeviceID: ml.DeviceID{ID: "3", Library: "CUDA"}, Name: "CUDA3",
+		TotalMemory: 8 << 30, FreeMemory: 6 << 30,
+	}}
+	for _, line := range []string{
+		"",
+		"using device CUDA0 (GPU) - 6000 MiB free\n",
+		"load_tensors: CPU_Mapped model buffer size = 12288.00 MiB\n",
+		"wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":1048576,\"host_bytes\":0,\"capacity_bytes\":2097152}\n",
+	} {
+		_, _ = io.WriteString(writer, line)
+		if got := runner.GetDeviceInfos(t.Context()); len(got) != 0 || runner.hasParsedVRAM() {
+			t.Fatalf("missing allocation data suppressed live discovery after %q: %+v", line, got)
+		}
+	}
+	// A complete log or a native allocator sample can establish real usage.
+	_, _ = io.WriteString(writer, "load_tensors: CUDA0 model buffer size = 5120.00 MiB\n")
+	if got := runner.GetDeviceInfos(t.Context()); len(got) != 1 || got[0].FreeMemory != (6000-5120-1)<<20 || got[0].ID != "3" {
+		t.Fatalf("renumbered GPU: %+v", got)
+	}
+	runner.resetLoadAccounting()
+	if got := runner.GetDeviceInfos(t.Context()); len(got) != 0 {
+		t.Fatalf("replacement process inherited measurements: %+v", got)
+	}
+	_, _ = io.WriteString(writer, "wildllama_activity {\"kind\":\"memory\",\"stage\":\"cuda\",\"memory\":{\"vram_bytes\":0}}\n")
+	if got := runner.GetDeviceInfos(t.Context()); len(got) != 1 || got[0].FreeMemory != 8<<30 {
+		t.Fatalf("explicit zero allocation was lost: %+v", got)
+	}
+}
+
+func TestDeviceRefreshOnlyReportsMeasuredGPUs(t *testing.T) {
+	runner, writer := kvRuntimeFixture()
+	runner.gpus = []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA0", TotalMemory: 8 << 30},
+		{DeviceID: ml.DeviceID{ID: "1", Library: "CUDA"}, Name: "CUDA1", TotalMemory: 8 << 30},
+	}
+	_, _ = io.WriteString(writer, "load_tensors: CUDA1 model buffer size = 5120.00 MiB\n")
+	if got := runner.GetDeviceInfos(t.Context()); len(got) != 1 || got[0].ID != "1" || got[0].FreeMemory != 3<<30 {
+		t.Fatalf("incomplete multi-device refresh: %+v", got)
+	}
+}
+
 func TestMemoryAccountingManagedAggregateDoesNotInventDeviceSplit(t *testing.T) {
 	status := NewStatusWriter(io.Discard)
 	runner := &llamaServerRunner{
@@ -446,6 +492,8 @@ func TestMemoryAccountingHostContextWithAllLayersOnGPU(t *testing.T) {
 
 func TestMemoryAccountingKVOnlyPreservesWeightEstimate(t *testing.T) {
 	runner, writer := kvRuntimeFixture()
+	runner.options.NumGPU = -1
+	runner.gpus = []ml.DeviceInfo{{TotalMemory: 8 << 30}}
 	runner.metadata = loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
 	weights := runner.metadata.FileSize()
 	if weights == 0 {
@@ -457,6 +505,55 @@ func TestMemoryAccountingKVOnlyPreservesWeightEstimate(t *testing.T) {
 		fmt.Fprintf(writer, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":%d,\"host_bytes\":%d,\"capacity_bytes\":64}\n", kv.gpu, kv.host)
 		if total, gpu := runner.MemorySize(); total != weights+kv.host+kv.gpu || gpu != weights+kv.gpu {
 			t.Fatalf("KV-only memory = %d/%d, want %d/%d", total, gpu, weights+kv.host+kv.gpu, weights+kv.gpu)
+		}
+	}
+}
+
+func TestMemoryAccountingFileEstimateRespectsPlacement(t *testing.T) {
+	runner, writer := kvRuntimeFixture()
+	runner.metadata = loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
+	weights := runner.metadata.FileSize()
+	check := func(want uint64) {
+		t.Helper()
+		total, gpu := runner.MemorySize()
+		if total != weights || gpu != want {
+			t.Fatalf("file estimate = %d/%d, want %d/%d", total, gpu, weights, want)
+		}
+	}
+	runner.options.NumGPU = -1
+	check(0) // no supported GPU
+	runner.gpus = []ml.DeviceInfo{{TotalMemory: weights / 2}}
+	check(weights / 2)
+	runner.gpus = append(runner.gpus, ml.DeviceInfo{TotalMemory: weights})
+	check(weights)
+	main := 0
+	runner.options.MainGPU = &main
+	check(weights / 2)
+	runner.options.MainGPU = nil
+	runner.options.NumGPU = 0
+	check(0)
+	runner.options.NumGPU = -1
+	_, _ = io.WriteString(writer, "load_tensors: offloaded 0/33 layers to GPU\n")
+	check(0)
+	// The estimate must never override a real allocation.
+	_, _ = io.WriteString(writer, "load_tensors: CUDA0 model buffer size = 4.00 MiB\n")
+	if total, gpu := runner.MemorySize(); total != 4<<20 || gpu != total {
+		t.Fatalf("estimate replaced measured allocation: %d/%d", total, gpu)
+	}
+}
+
+func TestMemoryAccountingFileEstimateHonorsLimitWithoutClippingMeasuredKV(t *testing.T) {
+	runner, writer := kvRuntimeFixture()
+	runner.metadata = loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
+	limit := 1
+	runner.options.NumGPU = -1
+	runner.options.GPUVRAMLimitMiB = &limit
+	runner.gpus = []ml.DeviceInfo{{TotalMemory: 8 << 30}}
+	for _, measured := range []uint64{bytesPerMiB - 1, bytesPerMiB + 1} {
+		fmt.Fprintf(writer, "wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":%d,\"host_bytes\":0,\"capacity_bytes\":2097152}\n", measured)
+		total, gpu := runner.MemorySize()
+		if total != runner.metadata.FileSize()+measured || gpu != max(bytesPerMiB, measured) {
+			t.Fatalf("estimate with %d measured KV bytes = %d/%d", measured, total, gpu)
 		}
 	}
 }

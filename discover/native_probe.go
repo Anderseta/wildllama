@@ -176,6 +176,9 @@ func sameNativeProbeDevice(a, b nativeProbeDevice) bool {
 }
 
 func mergeNativeProbeDevice(dst *nativeProbeDevice, src nativeProbeDevice) {
+	if !dst.IndexMatchesBackend && src.IndexMatchesBackend {
+		dst.Index = src.Index
+	}
 	dst.IndexMatchesBackend = dst.IndexMatchesBackend || src.IndexMatchesBackend
 	if dst.Name == "" {
 		dst.Name = src.Name
@@ -195,8 +198,10 @@ func mergeNativeProbeDevice(dst *nativeProbeDevice, src nativeProbeDevice) {
 	if dst.TotalMemory == 0 {
 		dst.TotalMemory = src.TotalMemory
 	}
-	if dst.FreeMemory == 0 {
+	// A driver-only estimate must never replace a measured zero.
+	if !dst.MemoryReported && (src.MemoryReported || dst.FreeMemory == 0) {
 		dst.FreeMemory = src.FreeMemory
+		dst.MemoryReported = src.MemoryReported
 	}
 	if dst.ComputeMajor == 0 && src.ComputeMajor != 0 {
 		dst.ComputeMajor = src.ComputeMajor

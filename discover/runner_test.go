@@ -3,6 +3,8 @@ package discover
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -11,6 +13,40 @@ import (
 	"github.com/ollama/ollama/ml"
 )
 
+func TestPrimaryBackendDirs(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "[local]")
+	for _, path := range []string{
+		"inkling2/llama-server.exe", "inkling2/ggml-cuda.dll",
+		"nemochonk/engine.json", "nemochonk/ggml-cuda.dll", "nemochonk/cuda_v12/ggml-cuda.dll",
+		"other/libggml-cuda.so", "other/llama-server",
+	} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, path)), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, path), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirs := primaryBackendDirs(root)
+	if _, ok := dirs[""]; !ok || len(dirs) != 1 {
+		t.Fatalf("private engines admitted: %v", dirs)
+	}
+	for _, path := range []string{"cuda_v12/ggml-cuda.dll", "cuda_v13/libggml-cuda.so.1"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, path)), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, path), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirs = primaryBackendDirs(root)
+	_, v12 := dirs[filepath.Join(root, "cuda_v12")]
+	_, v13 := dirs[filepath.Join(root, "cuda_v13")]
+	if !v12 || !v13 || len(dirs) != 2 {
+		t.Fatalf("backend discovery = %v", dirs)
+	}
+}
+
 func TestFilterOverlapByLibrary(t *testing.T) {
 	type testcase struct {
 		name string
@@ -18,6 +54,17 @@ func TestFilterOverlapByLibrary(t *testing.T) {
 		exp  []bool
 	}
 	for _, tc := range []testcase{
+		{
+			name: "prefer widest coverage even if oldest lacks a device",
+			inp: map[string]map[string]map[string]int{
+				"CUDA": {
+					"cuda_v13": {"0": 0, "1": 1},
+					"cuda_v12": {"0": 2},
+					"cuda_v11": {"0": 3},
+				},
+			},
+			exp: []bool{false, false, true, true},
+		},
 		{
 			name: "empty",
 			inp:  map[string]map[string]map[string]int{},

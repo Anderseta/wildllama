@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -190,12 +191,12 @@ var cudaCCRegex = regexp.MustCompile(
 //
 //	CUDA : ARCHS = 750,800,860,890,900,1000,1030,1100,1200,1210
 var cudaArchsRegex = regexp.MustCompile(
-	`CUDA\s*:\s*ARCHS\s*=\s*([\d,]+)`,
+	`CUDA\s*:\s*ARCHS\s*=\s*(\d+(?:\s*,\s*\d+)*)`,
 )
 
 var (
 	cudaRuntimeSORegex  = regexp.MustCompile(`^libcudart\.so\.(\d+)(?:\.(\d+))?`)
-	cudaRuntimeDLLRegex = regexp.MustCompile(`^cudart64_(\d{2})(\d)\.dll$`)
+	cudaRuntimeDLLRegex = regexp.MustCompile(`(?i)^cudart64_(\d{2})(\d)?\.dll$`)
 	cudaRuntimeDirRegex = regexp.MustCompile(`^cuda_v(\d+)$`)
 )
 
@@ -242,18 +243,6 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 			cudaArchs = strings.Split(matches[1], ",")
 		}
 	}
-	if cudaDevices := nativeByIndex["CUDA"]; len(cudaDevices) > 0 {
-		for idx, dev := range cudaDevices {
-			if dev.ComputeMajor <= 0 {
-				continue
-			}
-			ccByIndex[idx] = cudaComputeCapability{
-				major: dev.ComputeMajor,
-				minor: dev.ComputeMinor,
-				arch:  fmt.Sprintf("%d%d0", dev.ComputeMajor, dev.ComputeMinor),
-			}
-		}
-	}
 
 	// Validate CUDA devices against compiled architectures
 	cudaArchSet := make(map[string]bool, len(cudaArchs))
@@ -264,7 +253,7 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 
 	// Parse stdout device lines
 	var devices []ml.DeviceInfo
-	deviceIndex := 0
+	nextIndex := make(map[string]int)
 	scanner = bufio.NewScanner(strings.NewReader(output))
 	for scanner.Scan() {
 		matches := deviceLineRegex.FindStringSubmatch(scanner.Text())
@@ -274,28 +263,61 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 
 		name := matches[1]
 		description := matches[2]
-		totalMiB, _ := strconv.ParseUint(matches[3], 10, 64)
-		freeMiB, _ := strconv.ParseUint(matches[4], 10, 64)
+		totalMiB, totalErr := strconv.ParseUint(matches[3], 10, 64)
+		freeMiB, freeErr := strconv.ParseUint(matches[4], 10, 64)
 		library := inferLibrary(name, description)
+		// Device metadata and visibility filters are indexed per backend.
+		// A BLAS entry or a different library must not shift CUDA ordinals.
+		deviceIndex := nextIndex[library]
+		if suffix, ok := strings.CutPrefix(name, library); ok {
+			if n, err := strconv.ParseUint(suffix, 10, 16); err == nil {
+				deviceIndex = int(n)
+			}
+		}
+		nextIndex[library] = max(nextIndex[library], deviceIndex+1)
+		if totalErr != nil || totalMiB > math.MaxUint64/(1024*1024) {
+			continue
+		}
+		if freeErr != nil || freeMiB > totalMiB {
+			freeMiB = 0
+		}
 
 		// Skip pseudo-devices like BLAS/Accelerate that report zero memory.
 		// These are CPU math libraries, not real GPUs — they shouldn't appear
 		// as inference compute devices or inflate the scheduler's GPU count.
 		if totalMiB == 0 {
 			slog.Debug("skipping pseudo-device with zero memory", "name", name, "description", description)
-			deviceIndex++
 			continue
 		}
 
-		// For CUDA devices, check if this variant supports the device's CC
+		nativeDevice, hasNativeDevice := nativeByIndex[library][deviceIndex]
+		totalBytes := totalMiB * 1024 * 1024
+		if hasNativeDevice && !nativeProbeMatchesLlamaServerDevice(library, description, totalBytes, nativeDevice) {
+			hasNativeDevice = false
+		}
+		// Do not substitute another adapter's capability when two probes
+		// report different orders or visibility masks.
 		if library == "CUDA" {
 			cc, ok := ccByIndex[deviceIndex]
+			if hasNativeDevice && nativeDevice.ComputeMajor > 0 {
+				if !ok {
+					major, minor := nativeDevice.ComputeMajor, nativeDevice.ComputeMinor
+					cc = cudaComputeCapability{major: major, minor: minor, arch: fmt.Sprintf("%d%d0", major, minor)}
+					ccByIndex[deviceIndex], ok = cc, true
+				} else if cc.major != nativeDevice.ComputeMajor || cc.minor != nativeDevice.ComputeMinor {
+					hasNativeDevice = false
+				}
+			}
+			if ok && len(cudaArchSet) == 0 && cudaRuntimeMajor >= 13 &&
+				(cc.major < 7 || cc.major == 7 && cc.minor < 5) {
+				slog.Info("skipping pre-Turing GPU on CUDA 13 or newer", "device", description, "cc", cc.arch)
+				continue
+			}
 			if ok && len(cudaArchSet) > 0 {
 				if !cudaArchSet[cc.arch] {
 					slog.Info("skipping CUDA device — compute capability not in compiled architectures",
 						"device", description, "cc", cc.arch, "archs", cudaArchs,
 						"libDirs", libDirs)
-					deviceIndex++
 					continue
 				}
 			} else if !ok {
@@ -311,11 +333,6 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 			}
 		}
 
-		nativeDevice, hasNativeDevice := nativeByIndex[library][deviceIndex]
-		totalBytes := totalMiB * 1024 * 1024
-		if hasNativeDevice && !nativeProbeMatchesLlamaServerDevice(library, description, totalBytes, nativeDevice) {
-			hasNativeDevice = false
-		}
 		computeMajor, computeMinor := computeVersion(library, deviceIndex, gfxByIndex, ccByIndex)
 		dev := ml.DeviceInfo{
 			DeviceID: ml.DeviceID{
@@ -364,13 +381,16 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 		}
 
 		devices = append(devices, dev)
-		deviceIndex++
 	}
 
 	return refineLlamaServerDevices(devices, libDirs)
 }
 
 func nativeProbeMatchesLlamaServerDevice(library, description string, totalBytes uint64, nativeDevice nativeProbeDevice) bool {
+	if library == "CUDA" {
+		return (nativeDevice.Description == "" || ml.SimilarDeviceDescription(description, nativeDevice.Description)) &&
+			(nativeDevice.TotalMemory == 0 || ml.SimilarDeviceMemory(totalBytes, nativeDevice.TotalMemory))
+	}
 	if library != "Vulkan" {
 		return true
 	}

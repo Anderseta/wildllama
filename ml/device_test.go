@@ -109,6 +109,30 @@ func TestGetDevicesEnvFiltersVisibleDevices(t *testing.T) {
 	}
 }
 
+func TestDeviceCompareStableIdentities(t *testing.T) {
+	a := DeviceInfo{DeviceID: DeviceID{Library: "CUDA", ID: "0"}, PCIID: "pci0", PhysicalUUID: "ABC"}
+	b := a
+	b.PhysicalUUID = "XYZ"
+	if a.Compare(b) != UniqueDevice {
+		t.Fatal("different devices sharing a PCI address were collapsed")
+	}
+	b.PhysicalUUID, b.ID, b.PCIID = "abc", "1", ""
+	if a.Compare(b) != SameBackendDevice {
+		t.Fatal("duplicate device counted twice after remapping")
+	}
+	b.Library, b.PCIID = "Vulkan", "pci0"
+	if a.Compare(b) != DuplicateDevice {
+		t.Fatal("backend preference no longer applies")
+	}
+	groups := ByLibrary([]DeviceInfo{
+		{DeviceID: a.DeviceID, LibraryPath: []string{"cuda_v12"}},
+		{DeviceID: a.DeviceID, LibraryPath: []string{"cuda_v13"}},
+	})
+	if len(groups) != 2 {
+		t.Fatal("mixed memory budgets from incompatible plugins")
+	}
+}
+
 func TestDeviceCompareVulkanDuplicates(t *testing.T) {
 	tests := []struct {
 		name string

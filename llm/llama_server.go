@@ -207,6 +207,7 @@ type llamaServerRunner struct {
 }
 
 type llamaServerLaunchConfig struct {
+	companionExe         string
 	handoff              *imageHandoffConfig
 	modelPath            string
 	splitIdentity        map[string]string // load-specific hard link -> ordered immutable shard set
@@ -510,7 +511,8 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	if err != nil {
 		return nil, 0, err
 	}
-	if expertReadMode == "resident" && launch.modelArch != NemoChonkArchitecture && !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, legacyResidentEnv) {
+	if expertReadMode == "resident" && launch.modelArch != NemoChonkArchitecture &&
+		(nativeEngineDirectory(launch.modelArch) != "" || !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, legacyResidentEnv)) {
 		return nil, 0, fmt.Errorf("the selected native runner does not support resident MoE host weights")
 	}
 
@@ -647,7 +649,8 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		cmd.Stderr = out
 	}
 	cmd.SysProcAttr = LlamaServerSysProcAttr
-	projectorLifecycleSupported := len(launch.projectors) > 0 && (launch.usesNemoChonkRunner() || NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment))
+	projectorLifecycleSupported := len(launch.projectors) > 0 && (launch.usesNemoChonkRunner() ||
+		nativeEngineDirectory(launch.modelArch) == "" && NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, projectorOnDemandEnvironment))
 	childEnvs := cloneStringMap(launch.extraEnvsForStart(projectorLifecycleSupported))
 	setExpertReadEnvironment(childEnvs, expertReadMode)
 	if launch.modelArch == NemoChonkArchitecture {
@@ -666,11 +669,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		}
 		childEnvs["WILDLLAMA_QWEN4_LOOP_FILE"] = adapter
 	}
-	if nativeEngineDirectory(launch.modelArch) != "" {
-		// CUDA runtime dependencies may be shared; ggml backend plugins must match
-		// the engine that loads them. Empty means native discovery beside the exe.
-		childEnvs["GGML_BACKEND_PATH"] = ""
-	}
+	launch.setBackendEnvironment(childEnvs)
 	if launch.handoff != nil {
 		childEnvs["WILDLLAMA_IMAGE_HANDOFF_AUTH"] = launch.handoff.auth
 	}
@@ -701,7 +700,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 func (launch *llamaServerLaunchConfig) setRuntimePolicies(env map[string]string, exe string) {
 	env["WILDLLAMA_SLOT_RAM_ADAPTIVE"] = ""
-	if launch.usesNemoChonkRunner() {
+	if nativeEngineDirectory(launch.modelArch) != "" {
 		// Avoid spawning an unsupported feature query and reading both
 		// native payloads to fingerprint a policy this runner cannot load.
 		setAdaptivePrefixCacheEnvironment(env, false, false)
@@ -1121,14 +1120,25 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 		return true, "partial-text-offload"
 	}
 
-	requiredMemory := mmprojMemory + mmprojOffloadHeadroom
-
+	requiredMemory := vramAdd(mmprojMemory, mmprojOffloadHeadroom)
+	// The runner limit applies to its own allocations. The per-device
+	// reserve protects free space outside that limit, so check both bounds
+	// independently. GPU-exclusive and GPU-only projectors bypass this check.
+	if limit := opts.GPUVRAMLimitMiB; limit != nil && *limit > 0 && vramMul(uint64(*limit), bytesPerMiB) < requiredMemory {
+		return true, "limited-vram"
+	}
+	reserve := envconfig.GpuOverhead()
 	for _, gpu := range gpus {
-		memory := gpu.FreeMemory
-		if memory == 0 || (gpu.TotalMemory > 0 && gpu.TotalMemory < memory) {
-			memory = gpu.TotalMemory
+		// Zero free on a device with known capacity means exhausted.
+		// Leave placement to the runner only if discovery reported neither.
+		if gpu.TotalMemory == 0 && gpu.FreeMemory == 0 {
+			continue
 		}
-		if memory > 0 && memory < requiredMemory {
+		memory := gpu.FreeMemory
+		if gpu.TotalMemory > 0 {
+			memory = min(memory, gpu.TotalMemory)
+		}
+		if memory-min(memory, reserve) < requiredMemory {
 			return true, "limited-vram"
 		}
 	}
@@ -1155,7 +1165,7 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart(nativeProjectorFit bool)
 		}
 
 		envs := cloneStringMap(launch.extraEnvs)
-		envs[llamaArgFitTargetEnv] = strconv.FormatUint(existingTarget+pad, 10)
+		envs[llamaArgFitTargetEnv] = strconv.FormatUint(vramAdd(existingTarget, pad), 10)
 		return envs
 	}
 
@@ -1184,8 +1194,8 @@ func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
 		return 0, false
 	}
 
-	requiredMemory := launch.mmprojMemory + mmprojOffloadHeadroom
-	return (requiredMemory + bytesPerMiB - 1) / bytesPerMiB, true
+	requiredMemory := vramAdd(launch.mmprojMemory, mmprojOffloadHeadroom)
+	return 1 + (requiredMemory-1)/bytesPerMiB, true
 }
 
 // mmprojMemoryRequirement is a stopgap until fit accounts for mmproj memory directly.
@@ -1460,6 +1470,15 @@ func NewLlamaServerRunner(
 	}
 	// Check if this is an embedding model
 	arch := f.KV().Architecture()
+	var companion companionChoice
+	if runtime.GOOS == "windows" && nativeEngineDirectory(arch) != "" {
+		companion, err = selectCompanion(arch, gpus, opts)
+		if err != nil {
+			return nil, err
+		}
+		gpus = companion.gpus
+		opts = companion.launchOptions(opts)
+	}
 	isEmbedding := f.KV().Has("pooling_type")
 	decisionType := f.KV().String("decision.type")
 	if opts.NumUbatch > 0 && (isEmbedding || f.KV().Uint("decision.block_count") > 0) {
@@ -1517,6 +1536,9 @@ func NewLlamaServerRunner(
 	config.DraftModelPath = splitModel.draftModelPath
 
 	gpuLibs := ml.LibraryPaths(gpus)
+	if companion.runtimeDir != "" {
+		gpuLibs = []string{companion.runtimeDir}
+	}
 	status := NewStatusWriter(os.Stderr)
 
 	// memWriter wraps the status writer and parses buffer size lines from llama-server logs
@@ -1552,6 +1574,7 @@ func NewLlamaServerRunner(
 	}
 
 	launch := llamaServerLaunchConfig{
+		companionExe:  companion.exe,
 		modelPath:     splitModel.modelPath,
 		modelBlobPath: modelFiles[0],
 		splitIdentity: identity,
@@ -1586,7 +1609,7 @@ func NewLlamaServerRunner(
 		mediaMarker:      mediaMarker,
 		vramByDevice:     make(map[string]uint64),
 		systemFreeAtLoad: make(map[string]uint64),
-		gpus:             gpus,
+		gpus:             launch.gpus,
 		metadata:         f,
 		totalLayers:      f.KV().BlockCount() + 1,
 		rawEmbeddings:    legacyEmbeddingsWereRaw(f.KV()),
@@ -1701,7 +1724,7 @@ func qwenVLServerArgs(modelArch string, opts *api.Options) []string {
 // the model at startup and auto-detects GPU layers, so this just waits for
 // health to report ready. The scheduler handles full-fit preflight for
 // llama-server before this point.
-func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, _ bool) ([]ml.DeviceID, error) {
+func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, _ []ml.DeviceInfo, _ bool) ([]ml.DeviceID, error) {
 	slog.Info("loading model via llama-server", "model", s.modelPath)
 
 	if err := s.waitUntilRunningWithStartupRetries(ctx, s.WaitUntilRunning, s.startProcess); err != nil {
@@ -1746,6 +1769,9 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 			"model", s.modelPath, "gpus", len(s.gpus))
 	}
 
+	// Report only devices actually selected for this child. A companion can
+	// require CPU placement even when the primary engine discovered CUDA.
+	gpus := s.gpus
 	if s.options.MainGPU != nil && *s.options.MainGPU >= 0 && *s.options.MainGPU < len(gpus) {
 		return []ml.DeviceID{gpus[*s.options.MainGPU].DeviceID}, nil
 	}
@@ -1866,7 +1892,8 @@ func (s *llamaServerRunner) hasParsedVRAM() bool {
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
 
-	return len(s.vramByDevice) > 0
+	_, observed := s.status.managedVRAM()
+	return len(s.vramByDevice) > 0 || (len(s.gpus) == 1 && observed)
 }
 
 func (s *llamaServerRunner) startLoadTracking(t time.Time) {
@@ -4085,9 +4112,16 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	defer s.memoryMu.RUnlock()
 	managed, observed := s.status.managedVRAM()
 
-	infos := make([]ml.DeviceInfo, len(s.gpus))
-	for i, gpu := range s.gpus {
-		infos[i] = gpu
+	infos := make([]ml.DeviceInfo, 0, len(s.gpus))
+	for _, gpu := range s.gpus {
+		// Omit unmeasured devices so discovery can query the driver. Neither
+		// startup free space nor a KV-only event measures the runner's total.
+		// A single GPU may be renumbered in the child, and an explicit zero
+		// from its native allocator is still a measurement.
+		_, measured := s.vramByDevice[gpu.Name]
+		if !measured && !(len(s.gpus) == 1 && (observed || len(s.vramByDevice) > 0)) {
+			continue
+		}
 		used := s.deviceBytesLocked(gpu.Name, managed, observed)
 
 		// Our accounting: total minus what we allocated
@@ -4117,7 +4151,8 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 		}
 
 		// Take the minimum â€” never optimistic
-		infos[i].FreeMemory = min(accountedFree, systemFree)
+		gpu.FreeMemory = min(accountedFree, systemFree)
+		infos = append(infos, gpu)
 	}
 	return infos
 }
@@ -4142,6 +4177,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	moeRAMWeightLimit := s.moeRAMWeightLimit
 	totalLayers := s.totalLayers
 	gpuLayers := s.gpuLayers
+	cpuWeights := s.layerPlacementObserved && gpuLayers == 0
 	gpuLayerOverflow := s.gpuLayerOverflow
 	initialHost, currentHost := s.hostContextMemoryLocked()
 	s.memoryMu.RUnlock()
@@ -4177,8 +4213,28 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	// A KV measurement alone says nothing about the weights. Keep the
 	// file-size estimate until buffer or allocator measurements are available.
 	slog.Debug("llama-server buffer sizes not available, falling back to file size estimate", "model", s.modelPath)
-	vram = vramAdd(modelFileSize(s.modelPath, s.metadata), memGPU)
-	return vramAdd(vram, currentHost), vram
+	weights := modelFileSize(s.modelPath, s.metadata)
+	total = vramAdd(weights, memGPU, currentHost)
+	if cpuWeights || s.options.NumGPU == 0 || len(s.gpus) == 0 {
+		return total, memGPU
+	}
+	// The fallback can include host weights, especially for a large MoE
+	// model. Cap only the estimate, never a measured GPU allocation.
+	var capacity uint64
+	for i, gpu := range s.gpus {
+		if main := s.options.MainGPU; main != nil && *main != i {
+			continue
+		}
+		if gpu.TotalMemory == 0 {
+			capacity = math.MaxUint64 // unknown
+			break
+		}
+		capacity = vramAdd(capacity, gpu.TotalMemory)
+	}
+	if limit := s.options.GPUVRAMLimitMiB; limit != nil && *limit > 0 {
+		capacity = min(capacity, vramMul(uint64(*limit), bytesPerMiB))
+	}
+	return total, max(memGPU, min(vramAdd(weights, memGPU), capacity))
 }
 
 // memoryParsingWriter wraps an io.Writer and parses llama-server log output
@@ -4653,10 +4709,10 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 
 	total = vramAdd(total, w.boundedExpertCache)
 	gpu = vramAdd(gpu, w.boundedExpertCache)
-	if len(w.runner.gpus) == 1 {
+	if w.boundedExpertCache > 0 && len(w.runner.gpus) == 1 {
 		name := w.runner.gpus[0].Name
 		byDevice[name] = vramAdd(byDevice[name], w.boundedExpertCache)
-	} else if len(byDevice) == 1 {
+	} else if w.boundedExpertCache > 0 && len(byDevice) == 1 {
 		// Bounded streaming is single-device. Without a unique device, do
 		// not invent a distribution for this older aggregate log format.
 		for name := range byDevice {

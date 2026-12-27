@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$BuildDir,
     [Parameter(Mandatory)][string]$StageDir,
     [ValidateRange(1,128)][int]$Jobs = 4,
-    [switch]$TestCuda
+    [switch]$TestCuda,
+    [switch]$SideBySide
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,9 +42,6 @@ New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
 if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $diff).Hash -ne (Get-FileHash -LiteralPath $patch).Hash) {
     throw 'Source changes do not match the reviewed patch.'
 }
-$dest = Join-Path $StageDir 'lib/ollama/nemochonk'
-if (Test-Path -LiteralPath $dest) { throw 'Choose an empty staging destination.' }
-
 & $env:WILDLLAMA_CMAKE -G Ninja -S $SourceDir -B $BuildDir @(
     "-DCMAKE_MAKE_PROGRAM=$env:WILDLLAMA_NINJA", '-DCMAKE_BUILD_TYPE=Release',
     "-DCMAKE_CUDA_ARCHITECTURES=$env:WILDLLAMA_CUDA_ARCHITECTURES",
@@ -54,6 +52,18 @@ if (Test-Path -LiteralPath $dest) { throw 'Choose an empty staging destination.'
     '-DLLAMA_BUILD_TESTS=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_OPENSSL=OFF'
 )
 if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
+# The toolkit that actually compiled this tree determines the runtime DLLs.
+# Never label a reused CMake tree using a different nvcc from the current PATH.
+$compiler = @(Get-ChildItem -Path "$BuildDir/CMakeFiles/*/CMakeCUDACompiler.cmake" -File)
+if ($compiler.Count -ne 1 -or
+    (Get-Content -LiteralPath $compiler[0].FullName -Raw) -notmatch '(?m)^set\(CMAKE_CUDA_COMPILER_TOOLKIT_VERSION "(\d+)\.') {
+    throw 'Cannot determine the CUDA toolkit version. Use a fresh CMake build directory.'
+}
+$cudaMajor = [int]$Matches[1]
+if ($SideBySide -and $cudaMajor -ne 12) { throw 'The side-by-side companion requires CUDA 12.' }
+$dest = Join-Path $StageDir 'lib/ollama/nemochonk'
+if ($SideBySide) { $dest = Join-Path $dest "cuda_v$cudaMajor" }
+if (Test-Path -LiteralPath $dest) { throw 'Choose an empty staging destination.' }
 & $env:WILDLLAMA_CMAKE --build $BuildDir --target llama-server --parallel $Jobs
 if ($LASTEXITCODE) { throw 'Native build failed.' }
 
@@ -120,7 +130,7 @@ if ($TestCuda) {
 
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 $receipt = [ordered]@{release=$tag; revision=$head; patch_sha256=(Get-FileHash -LiteralPath $patch).Hash.ToLowerInvariant()
-    cuda_architectures=$env:WILDLLAMA_CUDA_ARCHITECTURES; files=[ordered]@{}
+    cuda_major=$cudaMajor; cuda_architectures=$env:WILDLLAMA_CUDA_ARCHITECTURES; files=[ordered]@{}
     environment=@('LLAMA_ARG_MOE_CACHE_CPU_SHARE','WILDLLAMA_NEMO_THREADS','WILDLLAMA_NEMO_LOOKUP','WILDLLAMA_MUSE_TOPK','WILDLLAMA_MUSE_GRID',
         'WILDLLAMA_MUSE_DRAFT_RESERVED','LLAMA_ARG_CTX_CHECKPOINTS','LLAMA_ARG_SPEC_DRAFT_SAMPLING',
         'WILDLLAMA_MUSE_TREE','WILDLLAMA_MUSE_PACK','WILDLLAMA_MUSE_BLOCKING','OMP_WAIT_POLICY')}

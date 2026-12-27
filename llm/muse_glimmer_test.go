@@ -231,10 +231,12 @@ func TestMuseCompanionSkipsUnsupportedPolicies(t *testing.T) {
 	t.Cleanup(func() { ml.LibOllamaPath, nativeRuntimeFeatures.read = previousPath, read })
 	ml.LibOllamaPath = filepath.Dir(exe)
 	base := llamaCppBinaryName("llama-server", runtime.GOOS)
-	if err := os.Mkdir(filepath.Join(ml.LibOllamaPath, "nemochonk"), 0700); err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{"nemochonk", "inkling2"} {
+		if err := os.Mkdir(filepath.Join(ml.LibOllamaPath, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for _, dir := range []string{"", "nemochonk"} {
+	for _, dir := range []string{"", "nemochonk", "inkling2"} {
 		if err := os.WriteFile(filepath.Join(ml.LibOllamaPath, dir, base), []byte("launcher"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -257,7 +259,7 @@ func TestMuseCompanionSkipsUnsupportedPolicies(t *testing.T) {
 		return count
 	}
 	before := payloads()
-	for _, arch := range []string{MuseGlimmerArchitecture, NemoChonkArchitecture} {
+	for _, arch := range []string{MuseGlimmerArchitecture, NemoChonkArchitecture, inkling2Architecture} {
 		launch.modelArch = arch
 		if h := newImageHandoff(launch, false); h != nil {
 			t.Fatalf("unexpected handoff for %s", arch)

@@ -2669,6 +2669,7 @@ func TestAppendLoadModeArgs(t *testing.T) {
 }
 
 func TestAppendMMProjArgs(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
 	defaultOpts := api.DefaultOptions()
 	partialOpts := api.DefaultOptions()
 	partialOpts.NumGPU = 10
@@ -2815,7 +2816,50 @@ func TestAppendMMProjArgs(t *testing.T) {
 	}
 }
 
+func TestMMProjOffloadBudget(t *testing.T) {
+	const mib = 1 << 20
+	for _, test := range []struct {
+		name               string
+		total, free, spare uint64
+		limit              int
+		disable            bool
+	}{
+		{"exhausted device", 8192, 0, 0, 0, true},
+		{"unknown memory", 0, 0, 0, 0, false},
+		{"reported free only", 0, 1800, 0, 0, true},
+		{"reserved memory", 8192, 2304, 512, 0, true},
+		{"reserve larger than free", 8192, 2304, 4096, 0, true},
+		{"exact headroom", 8192, 2560, 512, 0, false},
+		{"runner limit", 8192, 7168, 0, 1920, true},
+		{"reserve outside runner limit", 8192, 7168, 512, 2048, false},
+		{"larger previous limit", 8192, 1792, 0, 12288, true},
+		{"free cannot exceed total", 1536, 8192, 0, 0, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(test.spare*mib, 10))
+			opts := api.DefaultOptions()
+			opts.GPUVRAMLimitMiB = &test.limit
+			launch := llamaServerLaunchConfig{
+				opts: opts, modelArch: "qwen35", projectors: []string{"vision.gguf"}, mmprojMemory: 1024 * mib,
+				gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, TotalMemory: test.total * mib, FreeMemory: test.free * mib}},
+			}
+			args := appendMMProjArgs(nil, launch)
+			if slices.Contains(args, "--no-mmproj-offload") != test.disable {
+				t.Fatalf("projector arguments %v, want disabled=%t", args, test.disable)
+			}
+			if pad, ok := launch.mmprojFitTargetMiB(); ok == test.disable || ok && pad != 2048 {
+				t.Fatalf("legacy fit padding = %d MiB, enabled=%t", pad, ok)
+			}
+			runner := &llamaServerRunner{launch: launch}
+			if retry := runner.shouldRetryMMProjCPUOffload(errors.New("out of memory")); retry == test.disable {
+				t.Fatalf("projector CPU retry = %t, already disabled=%t", retry, test.disable)
+			}
+		})
+	}
+}
+
 func TestShouldRetryMMProjCPUOffload(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
 	launch := func(modelArch string) llamaServerLaunchConfig {
 		return llamaServerLaunchConfig{
 			modelArch:    modelArch,
