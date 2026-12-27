@@ -44,6 +44,30 @@ func TestMuseGlimmerDraftAndWindowPlan(t *testing.T) {
 		}
 	}
 	path, _ := writeTestGGUF(t, dmeta, head())
+	t.Run("packed target only admits automatic speculation with space", func(t *testing.T) {
+		_, packed := writeTestGGUF(t, meta, []*gguftest.Tensor{
+			testGGUFTensor("blk.0.attn_q.weight", gguf.TensorTypeTQ1_G, []uint64{256, 1}),
+		})
+		opts := api.DefaultOptions()
+		opts.NumCtx, opts.NumBatch, opts.DraftNumPredict = 32768, 512, 15
+		for _, tc := range []struct {
+			mode string
+			free uint64
+			use  bool
+		}{
+			{"auto", 1, false}, {"", 1, false}, {"auto", 14 << 30, true},
+			{draftTypeDFlash2, 1, true}, {"none", 14 << 30, false},
+		} {
+			opts.SpeculativeType = tc.mode
+			cfg := LlamaServerConfig{DraftModelPath: path, DraftRevision: "test"}
+			gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: tc.free}}
+			plan, err := cfg.PrepareDraftForDevices(packed, opts, gpus, 1)
+			if err != nil || (plan.kind == draftTypeDFlash2) != tc.use || (plan.model != nil) != tc.use ||
+				(cfg.DraftModelPath != "") != tc.use || (cfg.DraftRevision != "") != tc.use {
+				t.Fatalf("test %+v: path %q, type %q: %v", tc, cfg.DraftModelPath, plan.kind, err)
+			}
+		}
+	})
 	if kind, err := ExternalDraftType(path); err != nil || kind != draftTypeDFlash2 {
 		t.Fatalf("kind %s: %v", kind, err)
 	}
@@ -332,5 +356,99 @@ func TestMuseDFlashFastPath(t *testing.T) {
 		if env[key] != "" {
 			t.Fatal("GPU path enabled for CPU", env)
 		}
+	}
+}
+
+func TestMusePackedTernaryDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		kind gguf.TensorType
+		want bool
+	}{{gguf.TensorTypeF32, false}, {gguf.TensorTypeTQ1_G, true}} {
+		_, f := writeTestGGUF(t, gguftest.KV{"general.architecture": MuseGlimmerArchitecture}, []*gguftest.Tensor{
+			testGGUFTensor("token_embd.weight", gguf.TensorTypeF32, []uint64{256, 1}),
+			testGGUFTensor("blk.0.attn_q.weight", tc.kind, []uint64{256, 1}),
+		})
+		if hasTernaryGains(f.KV()) != tc.want {
+			t.Fatal("tensor dispatch", tc.kind)
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		major, minor int
+		tq           bool
+		graph        string
+	}{
+		{"Pascal", 6, 1, true, "1"}, {"other Pascal", 6, 0, true, ""}, {"Blackwell", 12, 0, true, ""}, {"original Muse", 6, 1, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gpu := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA"}, ComputeMajor: tc.major, ComputeMinor: tc.minor}
+			env := map[string]string{"WILDLLAMA_TQ1G_GRAPHS": "1"}
+			launch := llamaServerLaunchConfig{ternaryGains: tc.tq, opts: api.DefaultOptions(), gpus: []ml.DeviceInfo{gpu}}
+			launch.setMuseEnvironment(env)
+			if env["WILDLLAMA_TQ1G_GRAPHS"] != tc.graph {
+				t.Error("unexpected Pascal graph override", env)
+			}
+			launch.opts.NumGPU = 0
+			launch.setMuseEnvironment(env)
+			if env["WILDLLAMA_TQ1G_GRAPHS"] != "" {
+				t.Fatal("CPU graph override")
+			}
+		})
+	}
+}
+
+func TestTernaryAssistantFits(t *testing.T) {
+	estimate := ServerVRAMEstimate{Weights: 8750 << 20, KV: 320 << 20, Auxiliary: 500 << 20, Valid: true}
+	opts := api.DefaultOptions()
+	opts.NumBatch, opts.NumCtx = 512, 32768
+	for _, tc := range []struct {
+		free             uint64
+		numGPU, parallel int
+		fit              bool
+	}{
+		{7448, -1, 1, false}, {14800, -1, 1, true}, {14800, 53, 1, true},
+		{14800, 52, 1, false}, {14800, 0, 1, false}, {14800, -1, 2, false},
+	} {
+		gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: tc.free << 20}}
+		opts.NumGPU = tc.numGPU
+		if got := ternaryAssistantFits(estimate, gpus, opts, tc.parallel, 53); got != tc.fit {
+			t.Errorf("fit %v for %+v", got, tc)
+		}
+	}
+}
+
+func TestTernaryPhysicalBatch(t *testing.T) {
+	const packed = 7251 << 20
+	t.Setenv("LLAMA_ARG_UBATCH", "")
+	t.Setenv("LLAMA_ARG_BATCH", "")
+	for _, tc := range []struct {
+		name                string
+		free                uint64
+		batch, ub, expected int
+		env                 string
+	}{
+		{"tight", 7240, 512, 0, 256, ""},
+		{"room", 7450, 512, 0, 384, ""},
+		{"larger GPU", 14800, 512, 0, 0, ""},
+		{"auto", 7130, 0, 0, 256, ""},
+		{"explicit", 7210, 512, 416, 416, ""},
+		{"profile", 7210, 512, 0, 0, "320"},
+		{"logical bound", 7110, 128, 0, 128, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := api.DefaultOptions()
+			opts.NumBatch = tc.batch
+			opts.NumUbatch = tc.ub
+			opts.NumCtx = 32768
+			opts.RunnerEnv = map[string]string{"LLAMA_ARG_UBATCH": tc.env}
+			gpu := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: tc.free << 20}
+			got := ternaryLaunchOptions(opts, []ml.DeviceInfo{gpu}, packed)
+			if got.NumUbatch != tc.expected || got.NumCtx != opts.NumCtx || got.NumBatch != opts.NumBatch || got.NumGPU != opts.NumGPU {
+				t.Fatalf("batch %d / %d, ctx %d, GPU layers %d", got.NumBatch, got.NumUbatch, got.NumCtx, got.NumGPU)
+			}
+			if cpu := ternaryLaunchOptions(opts, nil, packed); cpu.NumUbatch != tc.ub {
+				t.Error("CPU settings changed")
+			}
+		})
 	}
 }

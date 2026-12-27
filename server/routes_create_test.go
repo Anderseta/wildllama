@@ -427,6 +427,36 @@ func TestCreateModelInfersGGUFFileTypesWithoutRewrite(t *testing.T) {
 	}
 }
 
+func TestCreateModelPuliTQ1G(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, digest := createBinFile(t, gguftest.KV{
+		"general.architecture": "muse-glimmer",
+		"general.file_type":    uint32(144),
+	}, []*gguftest.Tensor{
+		{Name: "blk.0.attn_q.weight", Type: gguf.TensorTypeTQ1_G, Shape: []uint64{256, 2, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 116))},
+		{Name: "blk.0.attn_q.out_scale", Type: gguf.TensorTypeF32, Shape: []uint64{2}, WriterTo: bytes.NewReader(make([]byte, 8))},
+	})
+	layers, err := ggufLayersWithMediaType(digest, "Puli-TQ1_G.gguf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := model.ParseName("puli:tq1_g")
+	if err := createModel(t.Context(), api.CreateRequest{Model: name.String()}, name, layers, new(model.ConfigV2), func(api.ProgressResponse) {}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := readCreatedModelConfig(t, name.String())
+	if cfg.ModelFamily != "muse-glimmer" || cfg.FileType != "TQ1_G" {
+		t.Fatalf("imported family %q, quantization %q", cfg.ModelFamily, cfg.FileType)
+	}
+	mf, err := manifest.ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mf.Layers) == 0 || mf.Layers[0].Digest != digest {
+		t.Fatal("TQ1_G import did not retain the original model blob")
+	}
+}
+
 func createSplitGGUFShard(t *testing.T, splitNo, splitCount uint32, tensorCount int32, tensorName string) string {
 	t.Helper()
 

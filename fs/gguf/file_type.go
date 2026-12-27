@@ -48,6 +48,7 @@ const (
 	fileTypeQ2_0
 	fileTypeF8E4M3
 
+	FileTypeTQ1_G   FileType = 144
 	FileTypeUnknown FileType = 1024
 )
 
@@ -115,6 +116,8 @@ func (t FileType) String() string {
 		return "BF16"
 	case fileTypeTQ1_0:
 		return "TQ1_0"
+	case FileTypeTQ1_G:
+		return "TQ1_G"
 	case fileTypeTQ2_0:
 		return "TQ2_0"
 	case fileTypeMXFP4MOE:

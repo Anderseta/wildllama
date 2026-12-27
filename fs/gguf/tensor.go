@@ -157,6 +157,9 @@ const (
 	TensorTypeF8E4M3
 	TensorTypeBitcos2
 	TensorTypeBitcos4
+
+	// Loyal Puli uses a private wire ID outside the sequential GGML types.
+	TensorTypeTQ1_G TensorType = 144
 )
 
 func (tt TensorType) NumBytes() float64 {
@@ -228,6 +231,9 @@ func (tt TensorType) typeSize() int64 {
 	case tensorTypeTQ1_0:
 		// A GGML block has 48 packed five-trit bytes, four high bytes and an FP16 scale.
 		return 54
+	case TensorTypeTQ1_G:
+		// Same 256 trits as TQ1_0, with sixteen 2-bit gains and two log scales.
+		return 48 + 4 + 4 + 2
 	case tensorTypeTQ2_0:
 		return 2 + tt.blockSize()/4
 	case TensorTypeBF16:
@@ -346,6 +352,8 @@ func (tt TensorType) String() string {
 		return "q4_0_8_8"
 	case tensorTypeTQ1_0:
 		return "tq1_0"
+	case TensorTypeTQ1_G:
+		return "tq1_g"
 	case tensorTypeTQ2_0:
 		return "tq2_0"
 	case tensorTypeIQ4_NL_4_4:

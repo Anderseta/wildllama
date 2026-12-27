@@ -73,13 +73,10 @@ func parseFromModel(name model.Name, m *manifest.Manifest) ([]*modelLayer, model
 		}
 		layer.Name = srcLayer.Name
 
-		if layer.MediaType == "application/vnd.ollama.image.adapter" {
-			slog.Warn("LoRA adapters are deprecated; the adapter layer is carried over but new adapters cannot be created", "model", name.DisplayShortest(), "digest", layer.Digest)
-		}
 		switch layer.MediaType {
 		case "application/vnd.ollama.image.model",
 			"application/vnd.ollama.image.projector",
-			"application/vnd.ollama.image.adapter",
+			manifest.MediaTypeImageAdapter,
 			manifest.MediaTypeImageDraft:
 			blobpath, err := manifest.BlobsPath(layer.Digest)
 			if err != nil {

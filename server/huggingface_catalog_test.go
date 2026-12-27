@@ -278,6 +278,10 @@ func TestHuggingFaceQuantizationFollowsWeightFile(t *testing.T) {
 		"Q4_K_M/Nano-NVFP4.gguf":             "NVFP4",
 		"Q4_K_M/Nano-MXFP4_MOE.gguf":         "MXFP4_MOE",
 		"MXFP4_MOE/Nano-00001-of-00002.gguf": "MXFP4_MOE",
+		"Loyal-Puli-1.5-30B-TQ1_G.gguf":      "TQ1_G",
+		"TQ1_G/Muse-TQ1_0.gguf":              "TQ1_0",
+		"TQ1_G/Muse.gguf":                    "TQ1_G",
+		"Muse-TQ2_G.gguf":                    "",
 	} {
 		if got := huggingFaceQuantLabel(name); got != want {
 			t.Errorf("%s: got %q, want %q", name, got, want)

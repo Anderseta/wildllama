@@ -1,0 +1,109 @@
+package server
+
+import (
+	"fmt"
+	"math"
+	"regexp"
+	"slices"
+
+	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/manifest"
+)
+
+func attachGGUFLoRA(layers []*modelLayer, files map[string]string) ([]*modelLayer, error) {
+	var base *gguf.Metadata
+	for _, layer := range layers {
+		if layer.MediaType != manifest.MediaTypeImageModel {
+			continue
+		}
+		if base != nil || layer.GGUF == nil || len(layer.splitLayers) != 0 {
+			return nil, fmt.Errorf("%w: expected one unsplit GGUF base", errAdaptersUnsupported)
+		}
+		base = layer.GGUF
+	}
+	if base == nil || (base.Kind() != "model" && base.Kind() != "unknown") ||
+		base.Architecture() == "" || base.Architecture() == "unknown" || !supportsGGUFLoRA(base) {
+		return nil, fmt.Errorf("%w: expected a TQ1_G or muse-glimmer base model", errAdaptersUnsupported)
+	}
+
+	// validateCreateOptions limits this request to a single adapter. Replace
+	// inherited layers only after the new adapter has passed every check.
+	for name, digest := range files {
+		adapter, err := ggufLayersWithMediaType(digest, name, manifest.MediaTypeImageAdapter)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateGGUFLoRA(base, adapter[0].GGUF); err != nil {
+			return nil, fmt.Errorf("%w: %w", errAdaptersUnsupported, err)
+		}
+		layers = slices.DeleteFunc(layers, func(layer *modelLayer) bool {
+			return layer.MediaType == manifest.MediaTypeImageAdapter
+		})
+		layers = append(layers, adapter...)
+	}
+	return layers, nil
+}
+
+func supportsGGUFLoRA(base *gguf.Metadata) bool {
+	if base.Architecture() == "muse-glimmer" {
+		return true
+	}
+	// The file type alone is a declaration. Require actual TQ1_G weights.
+	for _, typ := range base.TensorTypes() {
+		if typ == gguf.TensorTypeTQ1_G {
+			return true
+		}
+	}
+	return false
+}
+
+var loraMatrixName = regexp.MustCompile(`^(blk\.[0-9]+\.[a-zA-Z0-9_]+\.weight)\.lora_([ab])$`)
+
+func validateGGUFLoRA(base, adapter *gguf.Metadata) error {
+	if adapter.Architecture() != base.Architecture() {
+		return fmt.Errorf("adapter architecture %q does not match base %q", adapter.Architecture(), base.Architecture())
+	}
+	if adapter.Kind() != "adapter" || adapter.ExactKeyValue("adapter.type").String() != "lora" ||
+		adapter.Has("adapter.alora.invocation_tokens") || adapter.Has("split.count") || adapter.NumTensors() == 0 {
+		return fmt.Errorf("expected a single GGUF LoRA with weight pairs")
+	}
+	// The native loader reads alpha as float32. Zero selects unscaled LoRA.
+	alpha, ok := adapter.ExactKeyValue("adapter.lora.alpha").Any().(float32)
+	if !ok || alpha < 0 || math.IsNaN(float64(alpha)) || math.IsInf(float64(alpha), 0) {
+		return fmt.Errorf("adapter.lora.alpha must be a finite nonnegative float32")
+	}
+
+	weights := make(map[string][]uint64, base.NumTensors())
+	for _, t := range base.TensorInfos() {
+		weights[t.Name] = t.Shape
+	}
+	type pair struct{ a, b []uint64 }
+	pairs := make(map[string]pair)
+	for _, t := range adapter.TensorInfos() {
+		match := loraMatrixName.FindStringSubmatch(t.Name)
+		if match == nil || (t.Type != gguf.TensorTypeF16 && t.Type != gguf.TensorTypeF32) || !denseLoRAMatrix(t.Shape) {
+			return fmt.Errorf("unsupported LoRA tensor %q", t.Name)
+		}
+		p := pairs[match[1]]
+		if match[2] == "a" {
+			p.a = t.Shape
+		} else {
+			p.b = t.Shape
+		}
+		pairs[match[1]] = p
+	}
+	for name, p := range pairs {
+		w := weights[name]
+		if !denseLoRAMatrix(w) || p.a == nil || p.b == nil ||
+			w[0] != p.a[0] || w[1] != p.b[1] || p.a[1] != p.b[0] {
+			return fmt.Errorf("missing or incompatible LoRA weight pair for %q", name)
+		}
+	}
+	return nil
+}
+
+// GGUF may preserve trailing unit dimensions for ordinary 2D projections.
+func denseLoRAMatrix(shape []uint64) bool {
+	return len(shape) >= 2 && shape[0] > 0 && shape[1] > 0 &&
+		!slices.ContainsFunc(shape[2:], func(n uint64) bool { return n != 1 })
+}

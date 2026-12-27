@@ -215,6 +215,7 @@ type llamaServerLaunchConfig struct {
 	modelArch            string
 	draftType            string
 	museDraftBytes       uint64
+	ternaryGains         bool
 	projectors           []string
 	mmprojMemory         uint64
 	modelExperts         uint64
@@ -580,7 +581,9 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	}
 
 	for _, adapter := range launch.adapters {
-		slog.Warn("LoRA adapters are deprecated and will be removed in a future release", "adapter", adapter)
+		if launch.modelArch != MuseGlimmerArchitecture {
+			slog.Warn("LoRA adapters are deprecated and will be removed in a future release", "adapter", adapter)
+		}
 		params = append(params, "--lora", adapter)
 	}
 
@@ -1480,6 +1483,10 @@ func NewLlamaServerRunner(
 		opts = companion.launchOptions(opts)
 	}
 	isEmbedding := f.KV().Has("pooling_type")
+	ternaryGains := arch == MuseGlimmerArchitecture && hasTernaryGains(f.KV())
+	if ternaryGains && !isEmbedding {
+		opts = ternaryLaunchOptions(opts, gpus, f.FileSize())
+	}
 	decisionType := f.KV().String("decision.type")
 	if opts.NumUbatch > 0 && (isEmbedding || f.KV().Uint("decision.block_count") > 0) {
 		physical := embeddingBatchSize(opts, numParallel)
@@ -1522,7 +1529,7 @@ func NewLlamaServerRunner(
 	if err != nil {
 		return nil, err
 	}
-	draftPlan, err := config.PrepareDraft(f, opts)
+	draftPlan, err := config.PrepareDraftForDevices(f, opts, gpus, numParallel)
 	draftType := draftLaunchType(draftPlan.kind)
 	if err != nil {
 		return nil, err
@@ -1579,6 +1586,7 @@ func NewLlamaServerRunner(
 		modelBlobPath: modelFiles[0],
 		splitIdentity: identity,
 		modelArch:     arch,
+		ternaryGains:  ternaryGains,
 		modelExperts:  f.KV().ExpertCount(),
 		draftType:     draftType,
 		projectors:    slices.Clone(splitModel.projectors),

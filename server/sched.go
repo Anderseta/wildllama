@@ -1101,7 +1101,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			config := llamaServerConfigForModel(req.model)
-			draft, err = config.PrepareDraft(f, req.opts)
+			draft, err = config.PrepareDraftForDevices(f, req.opts, gpus, numParallel)
 			if err != nil {
 				req.errCh <- err
 				s.loadedMu.Unlock()

@@ -28,7 +28,7 @@ func (s huggingFaceSelection) explicit() bool {
 
 var huggingFaceRevision = regexp.MustCompile(`^[0-9a-fA-F]{40,64}$`)
 var huggingFaceRepositoryID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$`)
-var huggingFaceQuantization = regexp.MustCompile(`(?i)(?:^|[-_.])(IQ[1-4]_[A-Z0-9_]+|Q[0-9](?:_[A-Z0-9_]+)?|TQ[12]_0|BF16|FP16|F16|F32|(?:MX|NV)FP4(?:_MOE)?)(?:[-.]|$)`)
+var huggingFaceQuantization = regexp.MustCompile(`(?i)(?:^|[-_.])(IQ[1-4]_[A-Z0-9_]+|Q[0-9](?:_[A-Z0-9_]+)?|TQ[12]_0|TQ1_G|BF16|FP16|F16|F32|(?:MX|NV)FP4(?:_MOE)?)(?:[-.]|$)`)
 
 // Use the same label for listing and resolving a tag. Some repositories
 // put the quantization in the directory only. An explicit filename wins.

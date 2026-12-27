@@ -1190,6 +1190,7 @@ If you are creating a model from a safetensors directory or from GGUF files, you
 - `model`: name of the model to create
 - `from`: (optional) name of an existing model to create the new model from
 - `files`: (optional) a dictionary of file names to SHA256 digests of blobs to create the model from
+- `adapters` maps one optional [local GGUF LoRA](#attach-a-local-gguf-lora) filename to its SHA256 blob digest
 - `template`: (optional) the prompt template for the model
 - `renderer`: (optional) the name of the renderer for the model
 - `parser`: (optional) the name of the parser for the model
@@ -1270,6 +1271,41 @@ A stream of JSON objects is returned:
 {"status":"writing manifest"}
 {"status":"success"}
 ```
+
+#### Attach a local GGUF LoRA
+
+WildLlama can attach one GGUF LoRA to a single-file local GGUF base with
+`muse-glimmer` architecture or TQ1_G tensors. Choose an adapter trained for
+that base. Matching shapes and architecture cannot establish that two
+checkpoints share the same weights.
+
+This PowerShell example creates a new tag from a model already stored as
+`my-base`. Set `$api` to the local server address and put the adapter in
+the current directory.
+
+```powershell
+$api = 'http://localhost:11434/api'
+$file = Get-Item -LiteralPath '.\adapter.gguf'
+$digest = 'sha256:' + (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+Invoke-RestMethod -Method Post -Uri "$api/blobs/$digest" -InFile $file.FullName -ContentType 'application/octet-stream'
+$request = @{
+    model = 'my-base:with-lora'
+    from = 'my-base'
+    adapters = @{ 'adapter.gguf' = $digest }
+    stream = $false
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "$api/create" -ContentType 'application/json' -Body $request
+```
+
+To import both files at once, replace `from` with `files` containing the
+uploaded base GGUF digest. Keep the adapter digest in `adapters`. The server
+checks `general.type=adapter`, `adapter.type=lora`, matching architecture,
+a finite nonnegative float32 `adapter.lora.alpha` and paired F16 or F32
+`.lora_a` and `.lora_b` projections targeting dense block weights.
+
+The adapter remains a separate layer. A later profile edit using `from`
+without `adapters` retains the layer. Providing another valid adapter
+replaces it on the new profile. The base weights stay unchanged.
 
 #### Create a model from a Safetensors directory
 

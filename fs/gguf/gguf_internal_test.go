@@ -657,6 +657,7 @@ func TestCurrentTensorTypes(t *testing.T) {
 	}{
 		{value: TensorTypeBitcos2, number: 44, name: "bitcos2", blockSize: 256, typeSize: 72},
 		{value: TensorTypeBitcos4, number: 45, name: "bitcos4", blockSize: 256, typeSize: 144},
+		{value: TensorTypeTQ1_G, number: 144, name: "tq1_g", blockSize: 256, typeSize: 58},
 		{value: TensorTypeF8E4M3, number: 43, name: "f8_e4m3", blockSize: 1, typeSize: 1},
 		{value: TensorTypeMXFP4, number: 39, name: "mxfp4", blockSize: 32, typeSize: 17},
 		{value: TensorTypeNVFP4, number: 40, name: "nvfp4", blockSize: 64, typeSize: 36},
@@ -826,7 +827,7 @@ func TestTernaryTensorPayload(t *testing.T) {
 	for _, tc := range []struct {
 		kind       TensorType
 		blockBytes int
-	}{{tensorTypeTQ1_0, 54}, {tensorTypeTQ2_0, 66}} {
+	}{{tensorTypeTQ1_0, 54}, {tensorTypeTQ2_0, 66}, {TensorTypeTQ1_G, 58}} {
 		t.Run(tc.kind.String(), func(t *testing.T) {
 			// Build the wire fixture independently of the type-size table.
 			var b bytes.Buffer

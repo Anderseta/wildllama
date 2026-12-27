@@ -8,7 +8,72 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/ml"
 )
+
+// The file name and the model family don't identify the packed tensor layout.
+// A mixed file can contain regular F16 projections alongside TQ1_G matrices.
+func hasTernaryGains(md *gguf.Metadata) bool {
+	for _, kind := range md.TensorTypes() {
+		if kind == gguf.TensorTypeTQ1_G {
+			return true
+		}
+	}
+	return false
+}
+
+// On a crowded discrete GPU, shrink only the scratch batch. Native fit still
+// owns layer placement. User-selected physical batches and context are retained.
+// The GGUF byte count is a conservative proxy for the packed weights: the
+// host embedding frees space for KV, the adapter and temporary compute buffers.
+func ternaryLaunchOptions(opts api.Options, devices []ml.DeviceInfo, bytes uint64) api.Options {
+	if len(devices) != 1 || devices[0].Integrated || !strings.EqualFold(devices[0].Library, "cuda") ||
+		opts.NumGPU == 0 || opts.NumBatch < 0 || opts.NumUbatch > 0 ||
+		gpuNativeEnvironment(opts, "LLAMA_ARG_UBATCH") != "" || bytes == 0 {
+		return opts
+	}
+	free := devices[0].FreeMemory
+	limit := 0
+	switch {
+	case free < vramAdd(bytes, 96<<20):
+		limit = 256
+	case free < vramAdd(bytes, 512<<20):
+		limit = 384
+	}
+	if limit > 0 {
+		opts.NumUbatch = min(physicalGenerationBatch(opts), limit)
+	}
+	return opts
+}
+
+// PrepareDraftForDevices resolves the optional assistant for both placement and
+// launch. For packed Muse targets, avoid evicting fast target layers merely to
+// speculate. An explicit draft-dflash2 profile may still choose host offload.
+func (config *LlamaServerConfig) PrepareDraftForDevices(f *gguf.Model, opts api.Options, devices []ml.DeviceInfo, parallel int) (DraftPlan, error) {
+	plan, err := config.PrepareDraft(f, opts)
+	if err != nil || plan.kind != draftTypeDFlash2 || (opts.SpeculativeType != "auto" && opts.SpeculativeType != "") ||
+		f == nil || !hasTernaryGains(f.KV()) {
+		return plan, err
+	}
+	estimate := plan.EstimateServerVRAM("", f, opts, parallel)
+	if !ternaryAssistantFits(estimate, devices, opts, parallel, f.KV().BlockCount()+1) {
+		config.DraftModelPath, config.DraftModelShardPaths, config.DraftRevision = "", nil, ""
+		config.EnableMTP = false
+		return DraftPlan{}, nil
+	}
+	return plan, nil
+}
+
+func ternaryAssistantFits(estimate ServerVRAMEstimate, devices []ml.DeviceInfo, opts api.Options, parallel int, layers uint64) bool {
+	if !estimate.Valid || len(devices) != 1 || parallel != 1 || devices[0].Integrated ||
+		!strings.EqualFold(devices[0].Library, "cuda") || (opts.NumGPU >= 0 && uint64(opts.NumGPU) < layers) {
+		return false
+	}
+	// The estimate includes both sets of weights and caches. Leave room for
+	// draft features, verification buffers, adapters and the desktop.
+	required := vramAdd(estimate.Total(), LlamaServerBatchMemory(physicalGenerationBatch(opts)), 512<<20)
+	return devices[0].FreeMemory >= required
+}
 
 // Older Muse checkpoints have different controls. Only advertise named efforts
 // when the installed chat template can actually consume them.
@@ -155,6 +220,19 @@ func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) 
 	// The partial SWA state costs ~79 MiB per snapshot at batch 256.
 	// Keep several recent prompt boundaries without growing to 2.5 GiB.
 	setDefault("LLAMA_ARG_CTX_CHECKPOINTS", "8")
+	// Only the validated TQ1_G path opts in to CUDA graph capture on SM 6.1.
+	// Modern devices retain the upstream policy. CPU and other quants never
+	// inherit this internal launch flag.
+	env["WILDLLAMA_TQ1G_GRAPHS"] = ""
+	if launch.ternaryGains {
+		if len(launch.gpus) == 1 && launch.opts.NumGPU != 0 {
+			gpu := launch.gpus[0]
+			if strings.EqualFold(gpu.Library, "cuda") && gpu.ComputeMajor == 6 && gpu.ComputeMinor == 1 {
+				env["WILDLLAMA_TQ1G_GRAPHS"] = "1"
+			}
+		}
+		setDefault("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT", "4096")
+	}
 	if launch.opts.DraftNumPredict <= 0 || launch.config.DraftModelPath == "" {
 		return
 	}

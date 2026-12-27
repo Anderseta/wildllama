@@ -287,6 +287,34 @@ with a CPU reference, including ties and non-finite scores.
 By default `LLAMA_ARG_CTX_CHECKPOINTS` retains
 up to eight sliding-window snapshots for prompt reuse.
 
+### Ternary Muse weights
+
+The Muse runner also consumes TQ1_G (GGML type 144, 58 bytes per
+256 weights). Its per-group gains, input scales and rotations differ from
+TQ1_0. The GGUF metadata reader and the runner dispatch on the tensor type.
+Mixed models retain their other native tensor types. The loader applies the
+LoRA branch to the original activations and transforms the base branch only.
+A DFlash-2 assistant that borrows the target's embedding and output
+projection also borrows their transforms.
+
+The format and reference implementation come from
+[LoyalAI](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF/tree/1942c4667ec1ac4ba2c64513739f3b99390ab983).
+The placement of the adapter follows the
+[LoRA integration patch](https://huggingface.co/kelsey1337/Loyal-Puli-1.5-30B-abliteration-lora/tree/b794e06d37b8f29012a556f44db07df83c64c137).
+The local CUDA path operates on packed trits. It uses integer dot products
+and a fast Hadamard transform. The SM 6.1 graph override is scoped to
+the packed Muse child process.
+
+Use the regular model API to attach a local LoRA and optionally a matching
+DFlash-2 assistant. With `speculative_type=auto` and a positive
+`draft_num_predict`, the scheduler checks space for the target, assistant
+and both caches before launching a packed Muse target on one CUDA device.
+When headroom is insufficient the assistant stays on disk. The stored
+configuration is preserved for a later launch. Explicit
+`speculative_type=draft-dflash2` allows testing a specific placement.
+Use the same patch for both CUDA generations and stage each build into
+an empty destination. Verify both engine receipts before deployment.
+
 ## NemoChonk Nano (optional)
 
 The GGUF architecture key `nemochonk` selects the companion runner in

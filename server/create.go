@@ -41,7 +41,7 @@ import (
 
 var (
 	errNoFilesProvided        = errors.New("no files provided to convert")
-	errAdaptersUnsupported    = errors.New("LoRA adapters are no longer supported")
+	errAdaptersUnsupported    = errors.New("unsupported GGUF LoRA adapter")
 	errOnlyGGUFSupported      = errors.New("supplied file was not in GGUF format")
 	errUnknownType            = errors.New("unknown type")
 	errNeitherFromOrFiles     = errors.New("neither 'from' or 'files' was specified")
@@ -107,8 +107,8 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if len(r.Adapters) > 0 {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": errAdaptersUnsupported.Error()})
+	if err := validateCreateFiles(r.Adapters); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	if _, err := create.LicenseStrings(r.License); err != nil {
@@ -150,7 +150,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 
 	// API clients can create a model from existing digests without a HEAD
 	// or upload first. Pending files still need validation on this path.
-	for _, files := range []map[string]string{r.Files, r.DraftFiles} {
+	for _, files := range []map[string]string{r.Files, r.DraftFiles, r.Adapters} {
 		for file, digest := range files {
 			if err := verifyPendingBlob(c.Request.Context(), digest); err != nil {
 				status := http.StatusInternalServerError
@@ -185,9 +185,21 @@ func (s *Server) CreateHandler(c *gin.Context) {
 	handedOff = true
 	go func() {
 		defer close(ch)
+		// A client can reapply the same profile as soon as it sees the final
+		// response, even on failure. Release the model before publishing it.
+		var terminal any
+		defer func() {
+			if terminal != nil {
+				sendResponse(reqCtx, ch, terminal)
+			}
+		}()
 		defer release()
 		defer downloadCleanupGate.RUnlock()
 		send := func(resp any) bool {
+			if r, ok := resp.(api.ProgressResponse); !ok || r.Status == "success" {
+				terminal = resp
+				return true
+			}
 			select {
 			case ch <- resp:
 				return true
@@ -286,10 +298,20 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				remote = true
 			} else {
 				var baseConfig model.ConfigV2
-				source, sourceErr := createSource(reqCtx, fromName, fn)
-				if sourceErr != nil {
-					send(gin.H{"error": sourceErr.Error()})
-					return
+				var source *manifest.Manifest
+				if len(r.Adapters) > 0 {
+					// Attaching a local adapter must never trigger a registry pull.
+					source, err = manifest.ParseNamedManifest(fromName)
+					if err != nil {
+						send(createGGUFErrorResponse(fmt.Errorf("read local base model %q: %w", r.From, err)))
+						return
+					}
+				} else {
+					source, err = createSource(reqCtx, fromName, fn)
+					if err != nil {
+						send(gin.H{"error": err.Error()})
+						return
+					}
 				}
 				sources = append(sources, source.SourceRevision())
 				keepOrigin = source.Name().EqualFold(name)
@@ -320,6 +342,18 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		} else {
 			send(gin.H{"error": errNeitherFromOrFiles.Error(), "status": http.StatusBadRequest})
 			return
+		}
+
+		if len(r.Adapters) > 0 {
+			if remote || config.RemoteHost != "" {
+				send(createGGUFErrorResponse(fmt.Errorf("%w: a local base model is required", errAdaptersUnsupported)))
+				return
+			}
+			baseLayers, err = attachGGUFLoRA(baseLayers, r.Adapters)
+			if err != nil {
+				send(createGGUFErrorResponse(err))
+				return
+			}
 		}
 
 		if remote && len(r.DraftFiles) > 0 {
@@ -818,6 +852,17 @@ func validateCreateFilePath(filePath string) error {
 }
 
 func validateCreateOptions(r api.CreateRequest, modelType string) error {
+	if len(r.Adapters) > 0 {
+		if len(r.Adapters) != 1 || r.RemoteHost != "" || len(r.List) > 0 ||
+			(r.From != "" && len(r.Files) > 0) || (r.From == "" && modelType != "gguf") {
+			return fmt.Errorf("%w: provide one LoRA and one local GGUF base via 'from' or 'files'", errAdaptersUnsupported)
+		}
+		for name := range r.Adapters {
+			if !strings.EqualFold(path.Ext(name), ".gguf") {
+				return fmt.Errorf("%w: expected a .gguf file", errAdaptersUnsupported)
+			}
+		}
+	}
 	quantize := cmp.Or(r.Quantize, r.Quantization)
 	if modelType == "gguf" || (modelType == "" && r.From != "") {
 		if quantize != "" {
@@ -1199,8 +1244,12 @@ func ggufLayersWithMediaType(digest, sourceName, mediaType string) ([]*modelLaye
 		}
 	}
 
-	if metadata.Kind() == "adapter" {
-		return nil, fmt.Errorf("%w: %s is a LoRA adapter", errAdaptersUnsupported, sourceName)
+	if mediaType == manifest.MediaTypeImageAdapter {
+		if metadata.Kind() != "adapter" || isProjectorGGUF(metadata) {
+			return nil, fmt.Errorf("%w: expected an adapter in %q", errAdaptersUnsupported, sourceName)
+		}
+	} else if metadata.Kind() == "adapter" || metadata.ExactKeyValue("adapter.type").Valid() {
+		return nil, fmt.Errorf("%w: %s cannot be used as a base or draft model", errAdaptersUnsupported, sourceName)
 	}
 	if isProjectorGGUF(metadata) {
 		if mediaType == manifest.MediaTypeImageDraft {
