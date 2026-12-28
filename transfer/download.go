@@ -26,8 +26,9 @@ import (
 )
 
 var (
-	errStalled = errors.New("download stalled")
-	errSlow    = errors.New("download too slow")
+	errPartialChanged = errors.New("partial blob changed during download")
+	errStalled        = errors.New("download stalled")
+	errSlow           = errors.New("download too slow")
 )
 
 type downloader struct {
@@ -253,15 +254,16 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 		}
 
 		d.progress.add(-n) // rollback
-		if errors.Is(err, ErrInvalidDownloadRange) {
+		if errors.Is(err, ErrInvalidDownloadRange) || errors.Is(err, errPartialChanged) {
 			return err
 		}
 		if d.permanentError != nil && d.permanentError(err) {
 			return err
 		}
 
-		// A complete file may only need verification and a rename on retry.
-		if blob.Size < resumeThreshold {
+		// Clean up only after writing data. A failed discovery doesn't own
+		// a partial, and a complete file may just need verification on retry.
+		if n > 0 && blob.Size < resumeThreshold {
 			if fi, err := os.Lstat(dest + ".tmp"); err == nil && fi.Mode().IsRegular() && fi.Size() != blob.Size {
 				os.Remove(dest + ".tmp")
 			}
@@ -290,7 +292,7 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 
 var activeBlobFiles sync.Map // absolute destination -> chan struct{} closed after publication or failure
 
-func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error) {
+func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64, result error) {
 	if d.logger != nil {
 		d.logger.Debug("downloading blob", "digest", blob.Digest, "size", blob.Size)
 	}
@@ -304,6 +306,7 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error)
 	defer release()
 
 	var existingSize int64
+	var before os.FileInfo
 	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
 	tmp := dest + ".tmp"
 	fi, err := os.Lstat(tmp)
@@ -329,10 +332,36 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error)
 		if err := os.Remove(tmp); err != nil {
 			return 0, err
 		}
-	case blob.Size >= resumeThreshold && fi.Size() < blob.Size:
-		existingSize = fi.Size()
+	default:
+		// On Windows Lstat can obtain the file ID lazily, after the
+		// registry round trip. Capture the ID from a handle now.
+		f, err := os.Open(tmp)
+		if err != nil {
+			return 0, err
+		}
+		before, err = f.Stat()
+		f.Close()
+		if err != nil {
+			return 0, err
+		}
+		if !samePartial(before, fi) {
+			return 0, errPartialChanged
+		}
+		if blob.Size >= resumeThreshold && fi.Size() < blob.Size {
+			existingSize = fi.Size()
+		}
 	}
 
+	// On discovery failure a retry must not adopt a file another writer
+	// created while we waited. Once saving starts it checks ownership itself.
+	saving := false
+	defer func() {
+		if !saving && result != nil {
+			if err := checkDownloadPartial(tmp, before); err != nil {
+				result = errors.Join(result, err)
+			}
+		}
+	}()
 	baseURL, _ := url.Parse(d.baseURL)
 	u, err := d.resolve(ctx, fmt.Sprintf("%s/v2/%s/blobs/%s", d.baseURL, d.repository, blob.Digest))
 	if err != nil {
@@ -369,7 +398,8 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error)
 		return 0, err
 	}
 
-	n, err := d.save(ctx, cancel, blob, resp.Body, existingSize, responseOffset)
+	saving = true
+	n, err := d.save(ctx, cancel, blob, resp.Body, existingSize, responseOffset, before)
 	if err != nil {
 		return n, err // bytes credited to progress, to roll back on failure
 	}
@@ -430,14 +460,29 @@ func verifyCompletePartial(ctx context.Context, path string, blob Blob) (bool, e
 	if err != nil {
 		return false, err
 	}
-	if !current.Mode().IsRegular() || !os.SameFile(before, current) ||
-		current.Size() != before.Size() || !before.ModTime().Equal(current.ModTime()) {
-		return false, errors.New("partial blob changed during verification")
+	if !samePartial(before, current) {
+		return false, errPartialChanged
 	}
 	return n == blob.Size && manifest.SameDigest(fmt.Sprintf("sha256:%x", h.Sum(nil)), blob.Digest), nil
 }
 
-func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, blob Blob, r io.Reader, existingSize, responseOffset int64) (int64, error) {
+func samePartial(before, current os.FileInfo) bool {
+	return before != nil && current != nil && current.Mode().IsRegular() && os.SameFile(before, current) &&
+		current.Size() == before.Size() && current.ModTime().Equal(before.ModTime())
+}
+
+func checkDownloadPartial(path string, before os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if before == nil && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !samePartial(before, current) {
+		return errors.Join(errPartialChanged, err)
+	}
+	return nil
+}
+
+func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, blob Blob, r io.Reader, existingSize, responseOffset int64, before os.FileInfo) (int64, error) {
 	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
 	tmp := dest + ".tmp"
 	var reservation DiskReservation
@@ -459,10 +504,27 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 			defer reservation.Close()
 		}
 	}
+	if before != nil {
+		if err := checkDownloadPartial(tmp, before); err != nil {
+			return 0, err
+		}
+		if existingSize == 0 {
+			// A small or oversized partial cannot contribute any bytes.
+			// Only retire it after disk admission and response validation.
+			if err := os.Remove(tmp); err != nil {
+				return 0, err
+			}
+		}
+	}
 	if existingSize > 0 {
 		f, err = os.OpenFile(tmp, os.O_RDWR, 0)
 		if err != nil {
-			return 0, err
+			return 0, errors.Join(errPartialChanged, err)
+		}
+		opened, err := f.Stat()
+		if err != nil || !samePartial(before, opened) {
+			f.Close()
+			return 0, errors.Join(errPartialChanged, err)
 		}
 		if _, err := io.CopyN(h, partialFileReader{ctx, f}, existingSize); err != nil {
 			f.Close()
@@ -473,10 +535,13 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 			if err != nil {
 				return 0, err
 			}
-			return 0, errors.New("partial blob size changed during resume")
+			return 0, errPartialChanged
 		}
 	} else {
-		f, err = os.Create(tmp)
+		f, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+		if errors.Is(err, os.ErrExist) {
+			return 0, errors.Join(errPartialChanged, err)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -502,6 +567,14 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 	}
 	n, err := d.copy(ctx, cancel, destination, r, h, blob.Size-existingSize)
 	if err != nil {
+		// A short or oversized response must not authorize rollback,
+		// deletion or a retry against another writer's partial.
+		written, statErr := f.Stat()
+		current, pathErr := os.Lstat(tmp)
+		if statErr != nil || pathErr != nil || !current.Mode().IsRegular() ||
+			!os.SameFile(written, current) || written.Size() != existingSize+n || current.Size() != written.Size() {
+			return existingSize + n, errors.Join(errPartialChanged, err, statErr, pathErr)
+		}
 		if errors.Is(err, ErrInvalidDownloadRange) {
 			// This response exceeded its declared range. Retain only the
 			// verified offset from before this attempt.
@@ -528,7 +601,7 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 		return existingSize + n, err
 	}
 	if !fi.Mode().IsRegular() || !os.SameFile(written, fi) || fi.Size() != blob.Size || written.Size() != blob.Size {
-		return existingSize + n, errors.New("partial blob changed during download")
+		return existingSize + n, errPartialChanged
 	}
 	if got := fmt.Sprintf("sha256:%x", h.Sum(nil)); !manifest.SameDigest(got, blob.Digest) {
 		os.Remove(tmp)

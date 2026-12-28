@@ -81,7 +81,8 @@ func isHuggingFaceProjector(filename string) bool {
 func isHuggingFaceDraftHead(filename string) bool {
 	dir, base := path.Split(strings.ToLower(filename))
 	return strings.HasPrefix(base, "mtp-") || strings.Contains("/"+dir, "/mtp/") ||
-		strings.HasPrefix(base, "dflash-") || strings.HasPrefix(base, "dflash2-") || strings.Contains("/"+dir, "/dflash/")
+		strings.HasPrefix(base, "dflash-") || strings.HasPrefix(base, "dflash2-") ||
+		strings.Contains("/"+dir, "/dflash/") || strings.Contains("/"+dir, "/dflash2/")
 }
 
 func isHuggingFaceLoRA(filename string) bool {
@@ -157,12 +158,13 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 	var selected []huggingFaceFile
 	var quant *regexp.Regexp
 	latest := strings.EqualFold(tag, "latest")
+	filenameTag := strings.EqualFold(path.Ext(tag), ".gguf")
 	// Use the catalog's filename-first label, even for a short tag like
 	// Q4. A Q8_0 weight in a Q4_K_M folder must never count as Q4.
 	label := huggingFaceQuantLabel(tag)
 	byQuant := label != "" && strings.EqualFold(label, tag)
 	shortQuant := len(label) == 2 && label[0] == 'Q'
-	if choice.File == "" && !latest && !byQuant {
+	if choice.File == "" && !latest && !byQuant && !filenameTag {
 		quant = regexp.MustCompile(`(?i)(?:^|[-_.])` + regexp.QuoteMeta(tag) + `(?:[-_.]|$)`)
 	}
 	for key, group := range groups {
@@ -170,13 +172,17 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 		switch {
 		case choice.File != "":
 			match = slices.ContainsFunc(group, func(file huggingFaceFile) bool { return file.Filename == choice.File })
+		case filenameTag:
+			// A filename can also be the suffix of another variant's name.
+			// Match the actual file, including a shard's index and count.
+			match = slices.ContainsFunc(group, func(file huggingFaceFile) bool { return strings.EqualFold(file.Filename, tag) })
 		case latest:
 			match = len(groups) == 1 || huggingFaceQuantLabel(key) == "Q4_K_M"
 		case byQuant:
 			actual := huggingFaceQuantLabel(key)
 			match = actual == label || (shortQuant && strings.HasPrefix(actual, label+"_"))
 		default:
-			match = quant.MatchString(key) || slices.ContainsFunc(group, func(file huggingFaceFile) bool { return strings.EqualFold(file.Filename, tag) })
+			match = quant.MatchString(key)
 		}
 		if !match {
 			continue

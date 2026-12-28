@@ -234,6 +234,63 @@ func TestUploadReceiptsCheckAllReportedDigests(t *testing.T) {
 	}
 }
 
+func TestUploadRejectsInvalidLocalSourceBeforeCommit(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		for _, change := range []string{"larger", "truncated", "wrong content"} {
+			name := "chunked"
+			if direct {
+				name = "direct"
+			}
+			t.Run(name+"/"+change, func(t *testing.T) {
+				dir := t.TempDir()
+				blob, data := createTestBlob(t, dir, 16)
+				switch change {
+				case "larger":
+					data = append(data, 0)
+				case "truncated":
+					data = data[:len(data)-1]
+				case "wrong content":
+					data[0]++
+				}
+				if err := os.WriteFile(filepath.Join(dir, digestToPath(blob.Digest)), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				var sessions, bodies, commits atomic.Int32
+				var progress atomic.Int64
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodHead:
+						w.WriteHeader(http.StatusNotFound)
+					case r.Method == http.MethodPost:
+						sessions.Add(1)
+						w.Header().Set("Location", "/session")
+						if direct {
+							w.Header().Set("X-Direct-Upload-URL", "http://"+r.Host+"/storage")
+						}
+						w.WriteHeader(http.StatusAccepted)
+					case r.Method == http.MethodPatch || r.URL.Path == "/storage":
+						bodies.Add(1)
+						io.Copy(io.Discard, r.Body)
+						w.Header().Set("Location", "/session")
+						w.WriteHeader(http.StatusOK)
+					default:
+						commits.Add(1)
+						w.WriteHeader(http.StatusCreated)
+					}
+				}))
+				defer srv.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				err := Upload(ctx, UploadOptions{BaseURL: srv.URL, SrcDir: dir, Blobs: []Blob{blob}, AllowPrivateHosts: true,
+					Progress: func(n, _ int64) { progress.Store(n) }})
+				if err == nil || sessions.Load() > 1 || commits.Load() != 0 || progress.Load() != 0 || change != "wrong content" && bodies.Load() != 0 {
+					t.Fatalf("sessions=%d bodies=%d commits=%d progress=%d err=%v", sessions.Load(), bodies.Load(), commits.Load(), progress.Load(), err)
+				}
+			})
+		}
+	}
+}
+
 func TestUploadCancelledAfterExistingBlob(t *testing.T) {
 	dir := t.TempDir()
 	blob, _ := createTestBlob(t, dir, 16)

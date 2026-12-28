@@ -53,6 +53,7 @@ func TestHuggingFaceDraftHeadIsNotASecondModelQuant(t *testing.T) {
 		huggingFaceTestFile(main),
 		huggingFaceTestFile("mtp-Qwen4-Q4_K_M.gguf"),
 		huggingFaceTestFile("MTP/Qwen4-Q4_K_M.gguf"),
+		huggingFaceTestFile("heads/DFlash2/Qwen4-Q4_K_M.gguf"),
 		huggingFaceTestFile("mmproj-Qwen4-BF16.gguf"),
 	}
 	catalog := huggingFaceVariants("org/model", huggingFaceRepository{Files: files})
@@ -64,6 +65,20 @@ func TestHuggingFaceDraftHeadIsNotASecondModelQuant(t *testing.T) {
 		got, err := selectHuggingFaceGGUF(files, tag, huggingFaceSelection{Projector: &none})
 		if err != nil || len(got) != 1 || got[0].Filename != main {
 			t.Fatalf("tag %q: got %v, error %v", tag, got, err)
+		}
+	}
+}
+
+func TestHuggingFaceFilenameTagSelectsOnlyTheNamedFile(t *testing.T) {
+	for _, name := range []string{"model-Q4_K_M.gguf", "model-Q4_K_M-00001-of-00001.gguf"} {
+		want := huggingFaceTestFile(name)
+		other := huggingFaceTestFile("other-" + name)
+		got, err := selectHuggingFaceGGUF([]huggingFaceFile{want, other}, strings.ToUpper(name))
+		if err != nil || len(got) != 1 || got[0].Filename != name {
+			t.Errorf("exact filename %q: got %v, error %v", name, got, err)
+		}
+		if _, err := selectHuggingFaceGGUF([]huggingFaceFile{other}, name); err == nil {
+			t.Errorf("missing %q silently selected %q", name, other.Filename)
 		}
 	}
 }

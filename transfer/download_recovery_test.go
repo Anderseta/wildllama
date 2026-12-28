@@ -130,6 +130,15 @@ func TestIgnoredRangePreservesPartialOnInterruptedBody(t *testing.T) {
 	}
 }
 
+func partialInfoForTest(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
 func TestIgnoredRangeHashesRetainedBytes(t *testing.T) {
 	for _, prefix := range []string{"abc", "bad"} {
 		t.Run(prefix, func(t *testing.T) {
@@ -141,7 +150,7 @@ func TestIgnoredRangeHashesRetainedBytes(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
-			n, err := d.save(ctx, cancel, blob, bytes.NewBufferString("abcdef"), 3, 0)
+			n, err := d.save(ctx, cancel, blob, bytes.NewBufferString("abcdef"), 3, 0, partialInfoForTest(t, dest+".tmp"))
 			if n != 6 || d.progress.completed.Load() != 6 {
 				t.Fatalf("counted replayed bytes twice: %d/%d", n, d.progress.completed.Load())
 			}
@@ -166,11 +175,58 @@ func TestRangeResumeRejectsChangedPartialLength(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
-	if _, err := d.save(ctx, cancel, blob, bytes.NewBufferString("def"), 3, 3); err == nil {
+	if _, err := d.save(ctx, cancel, blob, bytes.NewBufferString("def"), 3, 3, partialInfoForTest(t, dest+".tmp")); err == nil {
 		t.Fatal("published bytes beyond the verified range")
 	}
 	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected destination: %v", err)
+	}
+}
+
+func TestDownloadPreservesReplacedPartialDuringDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		resume bool
+		status int
+	}{
+		{"new", false, http.StatusOK},
+		{"resume", true, http.StatusOK},
+		{"failed discovery", false, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
+			dest := filepath.Join(dir, digestToPath(blob.Digest))
+			tmp := dest + ".tmp"
+			if tc.resume {
+				blob.Size = resumeThreshold
+				if err := os.WriteFile(tmp, []byte("old"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls atomic.Int32
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					if tc.resume {
+						if err := os.Rename(tmp, tmp+".previous"); err != nil {
+							return nil, err
+						}
+					}
+					if err := os.WriteFile(tmp, []byte("new"), 0600); err != nil {
+						return nil, err
+					}
+				}
+				return &http.Response{StatusCode: tc.status, ContentLength: -1, Body: io.NopCloser(bytes.NewBufferString("abcdef"))}, nil
+			})}
+			err := Download(t.Context(), DownloadOptions{BaseURL: "https://fixture.invalid", DestDir: dir, Client: client, Blobs: []Blob{blob}})
+			got, readErr := os.ReadFile(tmp)
+			if !errors.Is(err, errPartialChanged) || readErr != nil || string(got) != "new" || calls.Load() > 2 {
+				t.Fatalf("replacement=%q read=%v requests=%d err=%v", got, readErr, calls.Load(), err)
+			}
+			if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected destination: %v", err)
+			}
+		})
 	}
 }
 
@@ -187,7 +243,7 @@ func TestDownloadRejectsUnhashedTailBeforePublication(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
-	if _, err := d.save(ctx, cancel, blob, bytes.NewBufferString("abc"), 0, 0); err == nil {
+	if _, err := d.save(ctx, cancel, blob, bytes.NewBufferString("abc"), 0, 0, nil); err == nil {
 		t.Fatal("published a file containing unverified bytes")
 	}
 	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
@@ -338,6 +394,32 @@ func TestConcurrentPullsOwnPartialUntilPublication(t *testing.T) {
 	}
 }
 
+func TestFailedTransferDoesNotRollBackAnotherWritersBytes(t *testing.T) {
+	for _, wire := range []string{"ab", "abcdefg"} {
+		t.Run(wire, func(t *testing.T) {
+			d := &downloader{destDir: t.TempDir(), stallTimeout: time.Second}
+			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
+			tmp := filepath.Join(d.destDir, digestToPath(blob.Digest)) + ".tmp"
+			d.progress = newProgressTracker(blob.Size, func(n, _ int64) {
+				if n > 0 {
+					if err := os.Truncate(tmp, 9); err != nil {
+						t.Errorf("extend partial: %v", err)
+					}
+				}
+			})
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			_, err := d.save(ctx, cancel, blob, bytes.NewBufferString(wire), 0, 0, nil)
+			if !errors.Is(err, errPartialChanged) {
+				t.Fatalf("unprotected rollback: %v", err)
+			}
+			if info, err := os.Stat(tmp); err != nil || info.Size() != 9 {
+				t.Fatalf("partial altered: %v, %v", info, err)
+			}
+		})
+	}
+}
+
 func TestChunkedDownloadSizeEnforcedWhileCopying(t *testing.T) {
 	for _, tc := range []struct {
 		name, wire string
@@ -352,7 +434,7 @@ func TestChunkedDownloadSizeEnforcedWhileCopying(t *testing.T) {
 			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
-			n, err := d.save(ctx, cancel, blob, bytes.NewReader([]byte(tc.wire)), 0, 0)
+			n, err := d.save(ctx, cancel, blob, bytes.NewReader([]byte(tc.wire)), 0, 0, nil)
 			if !errors.Is(err, tc.want) || n != tc.wantBytes || d.progress.completed.Load() != tc.wantBytes {
 				t.Fatalf("saved %d, progress=%d err=%v", n, d.progress.completed.Load(), err)
 			}
@@ -365,7 +447,7 @@ func TestChunkedDownloadSizeEnforcedWhileCopying(t *testing.T) {
 				if err != nil || string(buf) != "ab" {
 					t.Fatalf("resume prefix = %q: %v", buf, err)
 				}
-				n, err = d.save(ctx, cancel, blob, bytes.NewReader([]byte("cdef")), 2, 2)
+				n, err = d.save(ctx, cancel, blob, bytes.NewReader([]byte("cdef")), 2, 2, partialInfoForTest(t, target+".tmp"))
 				if n != 6 || err != nil {
 					t.Fatalf("retry: %d %v", n, err)
 				}
@@ -401,7 +483,7 @@ func TestRangeResumePreservesPrefixOnFailure(t *testing.T) {
 				d.reserveSpace = func(context.Context, string, int64) (DiskReservation, error) { return nil, denied }
 			}
 			body := bytes.NewReader([]byte("def"))
-			n, err := d.save(ctx, cancel, b, body, 3, 3)
+			n, err := d.save(ctx, cancel, b, body, 3, 3, partialInfoForTest(t, tmp))
 			data, readErr := os.ReadFile(tmp)
 			if !errors.Is(err, tc.want) || n != 0 || d.progress.completed.Load() != 0 || body.Len() != 3 || readErr != nil || string(data) != tc.data {
 				t.Fatalf("resume: err=%v n=%d progress=%d remaining=%d prefix=%q read error=%v", err, n, d.progress.completed.Load(), body.Len(), data, readErr)

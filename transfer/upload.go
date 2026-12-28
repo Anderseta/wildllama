@@ -6,8 +6,11 @@ import (
 	"cmp"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
+	"encoding"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
 	"maps"
@@ -48,6 +51,7 @@ type uploader struct {
 
 var (
 	errUploadReceipt        = errors.New("registry confirmed a different blob")
+	errUploadSource         = errors.New("invalid local upload source")
 	errUploadUnauthorized   = errors.New("upload returned status 401 (unauthorized)")
 	errUploadTokenRefreshed = errors.New("retry part with renewed registry token")
 )
@@ -282,7 +286,7 @@ func (u *uploader) upload(ctx context.Context, blob Blob) error {
 		if n != 0 {
 			u.progress.add(-n)
 		}
-		if errors.Is(err, errUploadReceipt) || errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, errUploadSource) || errors.Is(err, errUploadReceipt) || errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			logutil.Trace("blob upload stopped", "digest", blob.Digest, "error", err)
 			return err
 		}
@@ -313,9 +317,16 @@ func (u *uploader) uploadOnce(ctx context.Context, blob Blob) (int64, error) {
 
 	f, err := os.Open(filepath.Join(u.srcDir, digestToPath(blob.Digest)))
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %w", errUploadSource, err)
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", errUploadSource, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != blob.Size {
+		return 0, fmt.Errorf("%w: expected a regular file of size %d for %s, got %d", errUploadSource, blob.Size, blob.Digest, info.Size())
+	}
 
 	if ep.directUploadURL != "" {
 		// Body goes straight to the URL the server returned; the server
@@ -325,6 +336,15 @@ func (u *uploader) uploadOnce(ctx context.Context, blob Blob) (int64, error) {
 
 	// Body goes to the server in parts via PATCH, followed by a finalize PUT.
 	return u.putChunked(ctx, ep.sessionURL, f, blob)
+}
+
+// Check exactly the bytes sent, even when a registry does not return a
+// digest. A damaged local tensor must not advance to the commit request.
+func verifyUploadDigest(blob Blob, h hash.Hash) error {
+	if got := fmt.Sprintf("sha256:%x", h.Sum(nil)); !manifest.SameDigest(got, blob.Digest) {
+		return fmt.Errorf("%w: digest mismatch, expected %s, got %s", errUploadSource, blob.Digest, got)
+	}
+	return nil
 }
 
 // ValidateBlobLookup requires a full object before a HEAD response can be used
@@ -544,8 +564,9 @@ func (u *uploader) streamPutBody(ctx context.Context, ep uploadEndpoint, f *os.F
 	}
 	defer release()
 
-	br := bufio.NewReaderSize(f, 256*1024)
-	pr := &progressReader{reader: br, tracker: u.progress}
+	br := bufio.NewReaderSize(io.NewSectionReader(f, 0, blob.Size), 256*1024)
+	digest := sha256.New()
+	pr := &progressReader{reader: io.TeeReader(br, digest), tracker: u.progress}
 
 	body := NewUploadBody(pr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, ep.directUploadURL, body)
@@ -574,7 +595,7 @@ func (u *uploader) streamPutBody(ctx context.Context, ep uploadEndpoint, f *os.F
 	if pr.bytes() != blob.Size {
 		return pr, fmt.Errorf("incomplete direct upload: sent %d of %d bytes", pr.bytes(), blob.Size)
 	}
-	return pr, nil
+	return pr, verifyUploadDigest(blob, digest)
 }
 
 // commit sends a bodyless PUT to the session URL with ?digest= so the server
@@ -654,22 +675,35 @@ func (u *uploader) putChunked(ctx context.Context, uploadURL string, f *os.File,
 	}
 
 	composite := md5.New()
+	digest := sha256.New()
 	var written int64
 
 	for i := range parts {
 		part := &parts[i]
+		if i > 0 {
+			part.prefix, err = digest.(encoding.BinaryMarshaler).MarshalBinary()
+			if err != nil {
+				u.progress.add(-written)
+				return 0, err
+			}
+		}
 		next, partHash, err := u.uploadOnePartWithRetry(ctx, current, part, f)
 		if err != nil {
 			u.progress.add(-written)
 			return 0, err
 		}
 		composite.Write(partHash)
+		digest = part.digest
 		written += part.size
 		if next != nil {
 			current = next
 		}
 	}
 
+	if err := verifyUploadDigest(blob, digest); err != nil {
+		u.progress.add(-written)
+		return 0, err
+	}
 	q := current.Query()
 	q.Set("digest", blob.Digest)
 	q.Set("etag", fmt.Sprintf("%x-%d", composite.Sum(nil), len(parts)))
@@ -728,7 +762,10 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	br := bufio.NewReaderSize(sr, 256*1024)
 	partHash := md5.New()
 	pr := &progressReader{reader: br, tracker: u.progress}
-	body := NewUploadBody(io.TeeReader(pr, partHash))
+	body, err := part.body(pr, partHash)
+	if err != nil {
+		return nil, nil, 0, err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, sessionURL.String(), body)
 	if err != nil {
@@ -854,7 +891,10 @@ func (u *uploader) putPartToCDN(ctx context.Context, cdnURL *url.URL, part *uplo
 		br.Reset(io.NewSectionReader(f, part.offset, part.size))
 		pr = &progressReader{reader: br, tracker: u.progress}
 		partHash.Reset()
-		body := NewUploadBody(io.TeeReader(pr, partHash))
+		body, err := part.body(pr, partHash)
+		if err != nil {
+			return nil, 0, err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, cdnURL.String(), body)
 		if err != nil {
 			return nil, 0, err
@@ -914,6 +954,20 @@ type uploadPart struct {
 	n      int
 	offset int64
 	size   int64
+	prefix []byte
+	digest hash.Hash
+}
+
+// Each PATCH or redirected PUT starts with the SHA-256 state of the
+// accepted prefix. Retried bytes never enter the final digest twice.
+func (part *uploadPart) body(src io.Reader, partHash hash.Hash) (io.ReadCloser, error) {
+	part.digest = sha256.New()
+	if part.prefix != nil {
+		if err := part.digest.(encoding.BinaryUnmarshaler).UnmarshalBinary(part.prefix); err != nil {
+			return nil, err
+		}
+	}
+	return NewUploadBody(io.TeeReader(src, io.MultiWriter(partHash, part.digest))), nil
 }
 
 // computeParts divides a blob into upload parts using default limits.
