@@ -43,6 +43,97 @@ func TestSchedulerPlacementReservesConfiguredVRAM(t *testing.T) {
 	require.Equal(t, uint64(15*gib), reported)
 }
 
+func TestSchedulerSharedMemoryHonorsCommitLimit(t *testing.T) {
+	const gib = 1 << 30
+	t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(gib, 10))
+	gpus := []ml.DeviceInfo{
+		{FreeMemory: 5 * gib, Integrated: true},
+		{FreeMemory: 6 * gib, Integrated: true},
+		{FreeMemory: 7 * gib},
+	}
+	system := ml.SystemInfo{FreeMemory: 20 * gib, CommitLimit: 32 * gib, CommitAvailable: 4 * gib}
+	available, reported, limited := availableMemoryForLoad(system, gpus)
+	require.Equal(t, uint64(8*gib), available)
+	require.Equal(t, uint64(18*gib), reported)
+	require.True(t, limited)
+	system.CommitAvailable = 0
+	available, _, limited = availableMemoryForLoad(system, gpus)
+	require.Equal(t, uint64(6*gib), available)
+	require.True(t, limited)
+	system.CommitLimit = 0
+	available, _, limited = availableMemoryForLoad(system, gpus)
+	require.Equal(t, uint64(15*gib), available)
+	require.False(t, limited)
+}
+
+func TestSchedulerBatchBudgetHonorsCUDAAllocationLimit(t *testing.T) {
+	const gib = 1 << 30
+	t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(gib, 10))
+	gpus := []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 14 * gib},
+		{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 2 * gib},
+	}
+	limit := 2048
+	opts := api.Options{Runner: api.Runner{GPUVRAMLimitMiB: &limit}}
+	system := ml.SystemInfo{}
+	require.Equal(t, uint64(2*gib), availableMemoryForBatch(system, gpus, opts))
+	// The cap cannot be recovered by evicting other models.
+	physical, raw, _ := availableMemoryForPlacement(system, gpus, opts)
+	require.Equal(t, uint64(14*gib), physical)
+	require.Equal(t, uint64(16*gib), raw)
+	index := 0
+	opts.MainGPU = &index
+	budget := availableMemoryForBatch(system, gpus, opts)
+	require.Equal(t, uint64(2*gib), budget)
+	require.Equal(t, 512, automaticGenerationBatch(65536, 3*gib, budget, ml.FlashAttentionEnabled, gpus))
+	require.Equal(t, 1024, automaticGenerationBatch(65536, 0, budget, ml.FlashAttentionEnabled, gpus))
+	limit = 0
+	require.Equal(t, uint64(13*gib), availableMemoryForBatch(system, gpus, opts))
+	limit = 2048
+	gpus[0].FreeMemory = 0
+	require.Equal(t, uint64(2*gib), availableMemoryForBatch(system, gpus, opts))
+	gpus[0].TotalMemory = 14 * gib
+	require.Zero(t, availableMemoryForBatch(system, gpus, opts))
+	gpus[0].FreeMemory = 14 * gib
+	gpus[0].Library = "ROCm"
+	require.Equal(t, uint64(13*gib), availableMemoryForBatch(system, gpus, opts))
+}
+
+func TestSchedulerCUDAQuotaRequiresOneCompatibleDevice(t *testing.T) {
+	const gib = 1 << 30
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+	t.Setenv("OLLAMA_SCHED_SPREAD", "1")
+	gpus := []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{Library: "Vulkan", ID: "0"}, FreeMemory: 24 * gib},
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "A"}, FreeMemory: 5 * gib},
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "B"}, FreeMemory: 9 * gib},
+	}
+	opts := api.DefaultOptions()
+	limit, index := 4096, 1
+	opts.GPUVRAMLimitMiB = &limit
+	opts.NumGPU = 3 // an allocation limit still permits partial offload
+	selected, launch, err := selectBudgetCUDADevice(ml.SystemInfo{}, gpus, opts)
+	require.NoError(t, err)
+	require.Equal(t, gpus[2:], selected)
+	require.Equal(t, 3, launch.NumGPU)
+	require.Nil(t, opts.MainGPU)
+	opts.MainGPU = &index
+	selected, launch, err = selectBudgetCUDADevice(ml.SystemInfo{}, gpus, opts)
+	require.NoError(t, err)
+	require.Equal(t, gpus[2:], selected)
+	require.Zero(t, *launch.MainGPU)
+	require.Equal(t, 1, *opts.MainGPU)
+	gpus[2].LibraryPath = []string{"other-plugin"}
+	_, _, err = selectBudgetCUDADevice(ml.SystemInfo{}, gpus, opts)
+	require.ErrorContains(t, err, "main_gpu")
+	opts.MainGPU = nil
+	_, _, err = selectBudgetCUDADevice(ml.SystemInfo{}, gpus[:1], opts)
+	require.ErrorContains(t, err, "CUDA")
+	opts.NumGPU = 0
+	_, _, err = selectBudgetCUDADevice(ml.SystemInfo{}, gpus, opts)
+	require.ErrorContains(t, err, "num_gpu")
+}
+
 func TestSchedulerCannotCombineDifferentCUDAPlugins(t *testing.T) {
 	const gib = 1 << 30
 	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")

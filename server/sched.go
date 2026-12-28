@@ -288,6 +288,9 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 	var policy api.GPUExecutionConfig
 	var policyErr error
 	opts, policy, policyErr = api.NormalizeGPUExecution(opts)
+	if policyErr == nil && !policy.Exclusive && policy.VRAMLimitMiB > 0 && m.IsMLX() {
+		policyErr = errors.New("gpu_vram_limit_mib requires a GGUF CUDA runner; MLX is not supported")
+	}
 	if policyErr == nil && policy.Exclusive {
 		switch {
 		case m.IsMLX():
@@ -989,12 +992,15 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	var policy api.GPUExecutionConfig
 	var policyErr error
 	req.opts, policy, policyErr = api.NormalizeGPUExecution(req.opts)
-	if policyErr == nil && policy.Exclusive {
+	deviceOpts := req.opts
+	if policyErr == nil && (policy.Exclusive || policy.VRAMLimitMiB > 0) {
 		if req.model.IsMLX() {
-			policyErr = errors.New("gpu_exclusive requires a GGUF CUDA runner; MLX is not supported")
+			policyErr = errors.New("gpu_exclusive and gpu_vram_limit_mib require a GGUF CUDA runner; MLX is not supported")
 		} else {
-			gpus = slices.DeleteFunc(slices.Clone(gpus), func(device ml.DeviceInfo) bool { return !strings.EqualFold(device.Library, "CUDA") })
-			policyErr = llm.ValidateGPUExecution(req.opts, gpus, 0)
+			gpus, deviceOpts, policyErr = selectBudgetCUDADevice(systemInfo, gpus, req.opts)
+			if policyErr == nil {
+				policyErr = llm.ValidateGPUExecution(deviceOpts, gpus, 0)
+			}
 		}
 	}
 	if policyErr != nil {
@@ -1080,7 +1086,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 			if policy.Exclusive {
-				if validationErr := llm.ValidateGPUExecution(req.opts, gpus, f.KV().BlockCount()+1); validationErr != nil {
+				if validationErr := llm.ValidateGPUExecution(deviceOpts, gpus, f.KV().BlockCount()+1); validationErr != nil {
 					req.errCh <- validationErr
 					s.loadedMu.Unlock()
 					return false
@@ -1101,7 +1107,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			config := llamaServerConfigForModel(req.model)
-			draft, err = config.PrepareDraftForDevices(f, req.opts, gpus, numParallel)
+			draft, err = config.PrepareDraftForDevices(f, deviceOpts, gpus, numParallel)
 			if err != nil {
 				req.errCh <- err
 				s.loadedMu.Unlock()
@@ -1111,7 +1117,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			// Account for the required physical batch before compacting onto
 			// one device. A previous automatic promotion may have been based
 			// on a different set of devices before an eviction.
-			placementOpts := req.opts
+			placementOpts := deviceOpts
 			if completion && req.numBatchAuto {
 				placementOpts.NumBatch = llamaServerGenerationBatchDefault
 			}
@@ -1129,7 +1135,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if observed, ok := llm.ObservedServerVRAM(req.model.ModelPath, f, placementOpts, gpus, numParallel, config); ok {
 				placementPrediction = observed
 			}
-			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, placementPrediction, req.opts)
+			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, placementPrediction, deviceOpts)
 			// Check the actual engine before budgeting the batch or evicting a
 			// resident model. A main GPU chosen here is not a user pin.
 			loadGpus, err = llm.CompanionDevices(f.KV().Architecture(), loadGpus, req.opts)
@@ -1142,7 +1148,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				launchOpts.MainGPU = nil
 				launchOpts.NumGPU = 0
 			}
-			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
+			availableForBatch := availableMemoryForBatch(systemInfo, loadGpus, launchOpts)
 			flashAttention := llm.LlamaServerFlashAttentionForOptions(loadGpus, req.opts)
 			req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, flashAttention, loadGpus)
 			launchOpts.NumBatch = req.opts.NumBatch
@@ -1457,7 +1463,7 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, draft llm.Draft
 	predictionOpts := launchOpts
 	predictionOpts.NumCtx = req.opts.NumCtx
 	predictedVRAM := draft.EstimateServerVRAM(req.model.ModelPath, f, predictionOpts, numParallel).Total()
-	available, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
+	available := availableMemoryForBatch(systemInfo, gpus, launchOpts)
 	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttentionForOptions(gpus, req.opts), gpus)
 	newNumBatch = req.opts.NumBatch
 	return oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, true
@@ -1562,7 +1568,7 @@ func generationBatchForContext(effectiveCtx int) int {
 }
 
 func generationBatchFits(batch int, predictedVRAM, availableMemory uint64) bool {
-	if predictedVRAM == 0 || availableMemory == 0 {
+	if availableMemory == 0 {
 		return true
 	}
 
@@ -1608,6 +1614,21 @@ func nextLowerAutoNumCtx(numCtx int) (int, bool) {
 	}
 }
 
+// The native allocator has a single-device limit. Evicting another model
+// cannot raise this ceiling. Keep the uncapped telemetry for eviction.
+func availableMemoryForBatch(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, opts api.Options) uint64 {
+	selected := gpusForPlacement(gpus, opts)
+	available, _, _ := availableMemoryForLoad(systemInfo, selected)
+	if limit := opts.GPUVRAMLimitMiB; limit != nil && *limit > 0 && hasCUDADevice(selected) {
+		ceiling := uint64(*limit) << 20
+		if len(selected) == 1 && selected[0].TotalMemory == 0 && selected[0].FreeMemory == 0 && !selected[0].Integrated {
+			return ceiling // no telemetry, but the configured upper bound is known
+		}
+		return min(available, ceiling)
+	}
+	return available
+}
+
 func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (available, gpuFree uint64, systemLimited bool) {
 	// Keep raw driver measurements for diagnostics and the backend. The
 	// scheduler's full-fit and batch margins apply to unreserved bytes only.
@@ -1637,6 +1658,12 @@ func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (ava
 		sharedGPUFree = systemInfo.FreeMemory
 		systemLimited = true
 	}
+	// Windows can exhaust commit before physical RAM. A reported limit
+	// distinguishes zero remaining commit from missing telemetry.
+	if systemInfo.CommitLimit > 0 && systemInfo.CommitAvailable < sharedGPUFree {
+		sharedGPUFree = systemInfo.CommitAvailable
+		systemLimited = true
+	}
 	available = saturatingMemorySum(available, sharedGPUFree-min(sharedGPUFree, sharedReserve))
 	return available, gpuFree, systemLimited
 }
@@ -1651,6 +1678,35 @@ func gpusForPlacement(gpus []ml.DeviceInfo, opts api.Options) []ml.DeviceInfo {
 	}
 
 	return gpus
+}
+
+// The native quota and exclusive modes require exactly one CUDA device even
+// with spread enabled or partial layer offload. Resolve the device before
+// planning the draft. Keep the user's index in the scheduler's request key.
+func selectBudgetCUDADevice(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, opts api.Options) ([]ml.DeviceInfo, api.Options, error) {
+	if opts.NumGPU == 0 {
+		return nil, opts, errors.New("gpu_exclusive and gpu_vram_limit_mib conflict with num_gpu=0")
+	}
+	cuda := slices.DeleteFunc(slices.Clone(gpus), func(device ml.DeviceInfo) bool { return !strings.EqualFold(device.Library, "CUDA") })
+	if len(cuda) == 0 {
+		return nil, opts, errors.New("gpu_exclusive and gpu_vram_limit_mib require an available CUDA device")
+	}
+	groups := ml.ByLibrary(cuda)
+	var gpu ml.DeviceInfo
+	if opts.MainGPU != nil {
+		var ok bool
+		gpu, _, ok = bestExplicitMainGPU(systemInfo, groups, *opts.MainGPU)
+		if !ok {
+			return nil, opts, errors.New("main_gpu is outside the selected CUDA device group")
+		}
+	} else {
+		if len(cuda) == 1 {
+			return cuda, opts, nil
+		}
+		gpu, _, _ = bestSingleGPUFit(systemInfo, groups, 0)
+	}
+	selected, launch := singleLlamaServerGPUPlacement(gpu, opts)
+	return selected, launch, nil
 }
 
 func selectLlamaServerPlacement(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
