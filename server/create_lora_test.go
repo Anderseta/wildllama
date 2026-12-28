@@ -108,6 +108,49 @@ func TestCreateLocalGGUFLoRA(t *testing.T) {
 	}
 }
 
+func TestCreateLoRAFromDownloadedAlias(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var s Server
+	const arch = "muse-glimmer"
+	_, base := createBinFile(t, gguftest.KV{"general.architecture": arch}, []*gguftest.Tensor{
+		loraTestTensor(loraTestWeight, gguf.TensorTypeF16, 256, 8),
+	})
+	kv, tensors := loraTestAdapter(arch)
+	_, adapter := createBinFile(t, kv, tensors)
+	local := model.ParseName("owner/muse:q4")
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{
+		Model: local.DisplayShortest(), Files: map[string]string{"model.gguf": base}, Stream: &stream,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	origin := manifest.ModelOriginRecord{Source: "huggingface.co/owner/muse:q4"}
+	if err := manifest.SetModelOrigin(local, origin); err != nil {
+		t.Fatal(err)
+	}
+	req := api.CreateRequest{
+		Model: local.DisplayShortest(), From: "hf.co/owner/muse:q4",
+		Adapters: map[string]string{"local.gguf": adapter}, Stream: &stream,
+	}
+	w = createRequest(t, s.CreateHandler, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("apply to downloaded model: %d %s", w.Code, w.Body.String())
+	}
+	if manifest.ModelOrigin(local) != origin.Source {
+		t.Fatal("lost the original download source on an in-place edit")
+	}
+	req.From = "other.example/owner/muse:q4"
+	w = createRequest(t, s.CreateHandler, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("unrelated registry: %d %s", w.Code, w.Body.String())
+	}
+	m, err := GetModel(local.DisplayShortest())
+	want, _ := manifest.BlobsPath(adapter)
+	if err != nil || !slices.Equal(m.AdapterPaths, []string{want}) {
+		t.Fatalf("expected the attached LoRA to survive the conflict: %v", err)
+	}
+}
+
 func TestCreateRejectsIncompatibleGGUFLoRA(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())

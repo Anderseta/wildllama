@@ -301,17 +301,20 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				var source *manifest.Manifest
 				if len(r.Adapters) > 0 {
 					// Attaching a local adapter must never trigger a registry pull.
-					source, err = manifest.ParseNamedManifest(fromName)
-					if err != nil {
-						send(createGGUFErrorResponse(fmt.Errorf("read local base model %q: %w", r.From, err)))
-						return
-					}
+					source, err = localCreateSource(fromName)
 				} else {
 					source, err = createSource(reqCtx, fromName, fn)
-					if err != nil {
+				}
+				if err != nil {
+					switch {
+					case errors.Is(err, errCreateSourceOrigin), errors.Is(err, errModelWriteBusy):
+						send(gin.H{"error": err.Error(), "status": http.StatusConflict})
+					case len(r.Adapters) > 0:
+						send(createGGUFErrorResponse(fmt.Errorf("read local base model %q: %w", r.From, err)))
+					default:
 						send(gin.H{"error": err.Error()})
-						return
 					}
+					return
 				}
 				sources = append(sources, source.SourceRevision())
 				keepOrigin = source.Name().EqualFold(name)
@@ -362,7 +365,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		}
 
 		var draftLayers []*modelLayer
-		if !remote && r.DraftFiles != nil {
+		if !remote && len(r.DraftFiles) > 0 {
 			draftLayers, err = convertDraftModelFromFiles(reqCtx, r.DraftFiles, fn)
 			if err != nil {
 				send(createGGUFErrorResponse(err))
@@ -862,6 +865,14 @@ func validateCreateOptions(r api.CreateRequest, modelType string) error {
 				return fmt.Errorf("%w: expected a .gguf file", errAdaptersUnsupported)
 			}
 		}
+	}
+	// A GGUF import used to silently discard files when a base name was
+	// present, potentially publishing a different model under the target.
+	if r.From != "" && len(r.Files) > 0 {
+		if modelType == "safetensors" {
+			return errSafetensorsFrom
+		}
+		return fmt.Errorf("specify only one base model via 'from' or 'files'")
 	}
 	quantize := cmp.Or(r.Quantize, r.Quantization)
 	if modelType == "gguf" || (modelType == "" && r.From != "") {

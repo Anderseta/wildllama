@@ -60,6 +60,23 @@ func TestCreateOriginFollowsWeightsNotDestinationName(t *testing.T) {
 	}
 }
 
+func TestCreateRejectsConflictingGGUFSources(t *testing.T) {
+	n, original := testDownloadedBase(t)
+	data, err := manifest.ReadManifestData(n)
+	require.NoError(t, err)
+	_, other := createBinFile(t, map[string]any{"general.name": "other"}, nil)
+	s := &Server{}
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{
+		Model: n.DisplayShortest(), From: n.DisplayShortest(), Stream: &stream,
+		Files: map[string]string{"another.gguf": other}, System: "unintended edit",
+	})
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	after, err := manifest.ReadManifestData(n)
+	require.NoError(t, err)
+	require.Equal(t, data, after)
+	require.Equal(t, original, manifest.ReadModelOrigin(n))
+}
+
 func TestModelWriteChecksExplicitSourceBeforeFallingBackToLocal(t *testing.T) {
 	n, original := testDownloadedBase(t)
 	s := &Server{}

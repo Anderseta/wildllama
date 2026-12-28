@@ -25,7 +25,11 @@ type modelLayer struct {
 	splitLayers    []manifest.Layer
 }
 
-func createSource(ctx context.Context, name model.Name, fn func(api.ProgressResponse)) (*manifest.Manifest, error) {
+var errCreateSourceOrigin = errors.New("local model has a different or unknown origin")
+
+// Both regular creates and offline LoRA overlays must resolve the same
+// downloaded weights, including registry aliases stored without a host.
+func localCreateSource(name model.Name) (*manifest.Manifest, error) {
 	m, err := manifest.ParseNamedManifest(name)
 	local := name.LocalName()
 	if errors.Is(err, os.ErrNotExist) && !local.EqualFold(name) {
@@ -35,13 +39,18 @@ func createSource(ctx context.Context, name model.Name, fn func(api.ProgressResp
 		switch {
 		case localErr == nil:
 			if !matchesModelSource(name, local) {
-				return nil, fmt.Errorf("local model %s already exists with a different or unknown origin; select the local base or pull the requested registry explicitly", local.DisplayShortest())
+				return nil, fmt.Errorf("%w for %s; select the local base or pull the requested registry explicitly", errCreateSourceOrigin, local.DisplayShortest())
 			}
 			m, err = cached, nil
 		case !errors.Is(localErr, os.ErrNotExist):
 			return nil, localErr
 		}
 	}
+	return m, err
+}
+
+func createSource(ctx context.Context, name model.Name, fn func(api.ProgressResponse)) (*manifest.Manifest, error) {
+	m, err := localCreateSource(name)
 	if errors.Is(err, os.ErrNotExist) {
 		if err := PullModel(ctx, name.String(), "", &registryOptions{}, func(progress api.ProgressResponse) {
 			if progress.Status != "success" {
@@ -51,7 +60,7 @@ func createSource(ctx context.Context, name model.Name, fn func(api.ProgressResp
 			return nil, err
 		}
 
-		return manifest.ParseNamedManifest(local)
+		return localCreateSource(name)
 	}
 	return m, err
 }
