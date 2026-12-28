@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,6 +14,62 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/openai"
 )
+
+func TestResponsesFailureRetainsObservedUsage(t *testing.T) {
+	for _, phase := range []string{"ordinary", "pending search", "follow-up"} {
+		t.Run(phase, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			base := BaseWriter{ResponseWriter: ctx.Writer}
+			inner := &ResponsesWriter{BaseWriter: base, stream: true, converter: openai.NewResponsesStreamConverter("r", "m", "test", openai.ResponsesRequest{})}
+			s := &WebSearchResponsesWriter{
+				BaseWriter: base, inner: inner, chat: &api.ChatRequest{},
+				search: func(context.Context, string) (*api.WebSearchResponse, error) {
+					return &api.WebSearchResponse{}, nil
+				},
+				followUpStream: func(_ context.Context, _ []api.Message, _ api.Tools, yield func(api.ChatResponse) error) error {
+					if err := yield(api.ChatResponse{Message: api.Message{Content: "checking"}, Metrics: api.Metrics{PromptEvalCount: 20, PromptEvalCachedCount: testIntPtr(4)}}); err != nil {
+						return err
+					}
+					if err := yield(api.ChatResponse{Metrics: api.Metrics{EvalCount: 3}}); err != nil {
+						return err
+					}
+					return fmt.Errorf("interrupted")
+				},
+			}
+			enc := json.NewEncoder(s)
+			frame := api.ChatResponse{
+				Message: api.Message{ToolCalls: []api.ToolCall{{ID: "search", Function: api.ToolCallFunction{Name: "web_search", Arguments: queryArgs("test")}}}},
+				Metrics: api.Metrics{PromptEvalCount: 12, PromptEvalCachedCount: testIntPtr(5), EvalCount: 2},
+			}
+			var items []string
+			code := "out_of_memory"
+			input, cached, output := 12, 5, 2
+			switch phase {
+			case "ordinary":
+				enc = json.NewEncoder(inner)
+				frame.Message = api.Message{Content: "starting"}
+				items = []string{"message"}
+			case "follow-up":
+				frame.Done = true
+				code = "api_error"
+				input, cached, output = 32, 9, 5
+				items = []string{"web_search_call", "message"}
+			}
+			if err := enc.Encode(frame); err != nil {
+				t.Fatal(err)
+			}
+			if err := enc.Encode(gin.H{"error": "interrupted", "code": "out_of_memory"}); err != nil {
+				t.Fatal(err)
+			}
+			failed := assertFailedResponsesStream(t, rec.Body.String(), code, "interrupted", items)
+			u := failed.Usage
+			if u == nil || u.InputTokens != input || u.InputTokensDetails.CachedTokens != cached || u.OutputTokens != output || u.TotalTokens != input+output {
+				t.Fatalf("usage on failure = %+v, want input=%d cached=%d output=%d", u, input, cached, output)
+			}
+		})
+	}
+}
 
 func assertResponsesAuthenticationError(t *testing.T, body string, stream bool, signinURL string) {
 	t.Helper()

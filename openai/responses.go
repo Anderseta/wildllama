@@ -1302,6 +1302,16 @@ type ResponsesUsage struct {
 	OutputTokensDetails ResponsesOutputTokensDetails `json:"output_tokens_details"`
 }
 
+// ToResponsesUsage converts cumulative model counters for a Responses terminal event.
+func ToResponsesUsage(m api.Metrics) *ResponsesUsage {
+	return &ResponsesUsage{
+		InputTokens:        m.PromptEvalCount,
+		OutputTokens:       m.EvalCount,
+		TotalTokens:        m.PromptEvalCount + m.EvalCount,
+		InputTokensDetails: ResponsesInputTokensDetails{CachedTokens: intValue(m.PromptEvalCachedCount)},
+	}
+}
+
 func intValue(v *int) int {
 	if v == nil {
 		return 0
@@ -1467,22 +1477,15 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 		TopLogprobs:        0, // Default value
 		Temperature:        derefFloat64(request.Temperature, 1.0),
 		Reasoning:          reasoning,
-		Usage: &ResponsesUsage{
-			InputTokens:        chatResponse.PromptEvalCount,
-			OutputTokens:       chatResponse.EvalCount,
-			TotalTokens:        chatResponse.PromptEvalCount + chatResponse.EvalCount,
-			InputTokensDetails: ResponsesInputTokensDetails{CachedTokens: intValue(chatResponse.PromptEvalCachedCount)},
-			// TODO(drifkin): wire through the actual values
-			OutputTokensDetails: ResponsesOutputTokensDetails{ReasoningTokens: 0},
-		},
-		MaxOutputTokens:  request.MaxOutputTokens,
-		MaxToolCalls:     nil,   // Not supported
-		Store:            false, // We don't store responses
-		Background:       request.Background,
-		ServiceTier:      "default", // Default value
-		Metadata:         map[string]any{},
-		SafetyIdentifier: nil, // Not supported
-		PromptCacheKey:   nil, // Not supported
+		Usage:              ToResponsesUsage(chatResponse.Metrics),
+		MaxOutputTokens:    request.MaxOutputTokens,
+		MaxToolCalls:       nil,   // Not supported
+		Store:              false, // We don't store responses
+		Background:         request.Background,
+		ServiceTier:        "default", // Default value
+		Metadata:           map[string]any{},
+		SafetyIdentifier:   nil, // Not supported
+		PromptCacheKey:     nil, // Not supported
 	}
 }
 

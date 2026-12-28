@@ -15,6 +15,122 @@ import (
 	"github.com/ollama/ollama/openai"
 )
 
+func TestSearchStreamStartsWithToolCall(t *testing.T) {
+	for _, protocol := range []string{"messages", "responses", "responses-client-tool"} {
+		t.Run(protocol, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			base := BaseWriter{ResponseWriter: ctx.Writer}
+			call := api.ToolCall{ID: "call", Function: api.ToolCallFunction{Name: "web_search"}}
+			var writer io.Writer
+			switch protocol {
+			case "messages":
+				inner := &AnthropicWriter{BaseWriter: base, stream: true, converter: anthropic.NewStreamConverter("m", "test", 0)}
+				writer = &WebSearchAnthropicWriter{BaseWriter: base, stream: true, inner: inner, chatReq: &api.ChatRequest{}}
+			default:
+				if protocol == "responses-client-tool" {
+					call.Function.Name = "get_weather"
+				}
+				inner := &ResponsesWriter{BaseWriter: base, stream: true, converter: openai.NewResponsesStreamConverter("r", "m", "test", openai.ResponsesRequest{})}
+				writer = &WebSearchResponsesWriter{BaseWriter: base, inner: inner, chat: &api.ChatRequest{}}
+			}
+			// The native server sets NDJSON and flushes after every frame, even
+			// when the adapter buffers the first call. An empty query stays local.
+			ctx.Writer.Header().Set("Content-Type", "application/x-ndjson")
+			enc := json.NewEncoder(writer)
+			if err := enc.Encode(api.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{call}}}); err != nil {
+				t.Fatal(err)
+			}
+			ctx.Writer.Flush()
+			if err := enc.Encode(api.ChatResponse{Done: true, DoneReason: "stop"}); err != nil {
+				t.Fatal(err)
+			}
+			if got := rec.Result().Header.Get("Content-Type"); got != "text/event-stream" || !strings.HasPrefix(rec.Body.String(), "event: ") {
+				t.Fatalf("stream content type = %q, body = %s", got, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestSearchStreamFollowUpToolAndThinkingDeltas(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	base := BaseWriter{ResponseWriter: ctx.Writer}
+	w := WebSearchAnthropicWriter{BaseWriter: base, stream: true, inner: &AnthropicWriter{BaseWriter: base}}
+	msg := api.Message{Thinking: "check", ToolCalls: []api.ToolCall{{
+		ID: "call", Function: api.ToolCallFunction{Name: "weather", Arguments: testArgs(map[string]any{"city": "Seattle"})},
+	}}}
+	response := w.combineServerAndFinalContent([]anthropic.ContentBlock{{Type: "web_search_tool_result", ToolUseID: "search"}}, api.ChatResponse{Message: msg}, anthropic.Usage{})
+	if err := w.streamResponse(response); err != nil {
+		t.Fatal(err)
+	}
+	deltas := map[int]anthropic.Delta{}
+	for _, e := range parseSSEEvents(t, rec.Body.String()) {
+		switch e.event {
+		case "content_block_start":
+			var start anthropic.ContentBlockStartEvent
+			if err := json.Unmarshal([]byte(e.data), &start); err != nil {
+				t.Fatal(err)
+			}
+			if start.Index == 2 && (start.ContentBlock.ID != "call" || start.ContentBlock.Name != "weather" || start.ContentBlock.Input.Len() != 0) {
+				t.Errorf("unexpected tool start = %s", e.data)
+			}
+		case "content_block_delta":
+			var delta anthropic.ContentBlockDeltaEvent
+			if err := json.Unmarshal([]byte(e.data), &delta); err != nil {
+				t.Fatal(err)
+			}
+			deltas[delta.Index] = delta.Delta
+		}
+	}
+	if len(deltas) != 2 || deltas[1].Type != "thinking_delta" || deltas[1].Thinking != "check" ||
+		deltas[2].Type != "input_json_delta" || deltas[2].PartialJSON != `{"city":"Seattle"}` {
+		t.Fatalf("follow-up deltas = %+v", deltas)
+	}
+}
+
+func TestAnthropicSearchFailureKeepsPreviousBlocks(t *testing.T) {
+	enableCloudForTest(t)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/chat" {
+			// The first result triggered an invalid second search.
+			_ = json.NewEncoder(w).Encode(api.ChatResponse{
+				Done: true, Message: api.Message{Content: "Second.", ToolCalls: []api.ToolCall{{
+					ID: "two", Function: api.ToolCallFunction{Name: "web_search"},
+				}}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(anthropic.OllamaWebSearchResponse{Results: []anthropic.OllamaWebSearchResult{{Title: "Result A"}}})
+	}))
+	defer mock.Close()
+	t.Setenv("OLLAMA_HOST", mock.URL)
+	original := anthropic.WebSearchEndpoint
+	anthropic.WebSearchEndpoint = mock.URL
+	defer func() { anthropic.WebSearchEndpoint = original }()
+
+	for _, stream := range []bool{false, true} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		base := BaseWriter{ResponseWriter: ctx.Writer}
+		inner := &AnthropicWriter{BaseWriter: base, id: "msg_test", stream: stream, converter: anthropic.NewStreamConverter("msg_test", "test", 0)}
+		writer := WebSearchAnthropicWriter{BaseWriter: base, inner: inner, stream: stream, chatReq: &api.ChatRequest{Model: "test"}}
+		if err := writer.WriteModelResponse(api.ChatResponse{
+			Done: true, Message: api.Message{Content: "First.", ToolCalls: []api.ToolCall{{
+				ID: "one", Function: api.ToolCallFunction{Name: "web_search", Arguments: queryArgs("weather")},
+			}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		body := rec.Body.String()
+		for _, part := range []string{"First.", `"id":"srvtoolu_test"`, "Result A", "Second.", `"id":"srvtoolu_test_2"`, `"tool_use_id":"srvtoolu_test_2"`, "invalid_request"} {
+			if strings.Count(body, part) != 1 {
+				t.Fatalf("stream=%t expected one %q in %s", stream, part, body)
+			}
+		}
+	}
+}
+
 func TestCompatibilityStreamCompletesOnce(t *testing.T) {
 	for _, kind := range []string{"chat", "complete", "messages", "messages-search", "responses"} {
 		for _, last := range []string{`{"error":""}`, `{"done":true,"done_reason":"stop"}`} {

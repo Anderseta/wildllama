@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -681,7 +682,7 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 		return 0, err
 	}
 	if w.stream && frame.Error != nil {
-		return w.writeFailure(*frame.Error, len(data))
+		return w.writeFailure(frame, w.usage, len(data))
 	}
 
 	err := w.WriteModelResponse(frame.ChatResponse)
@@ -724,14 +725,21 @@ func (w *ResponsesWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 type nativeChatFrame struct {
 	api.ChatResponse
 	Error *string `json:"error"`
+	Code  string  `json:"code"`
 }
 
-func (w *ResponsesWriter) writeFailure(message string, size int) (int, error) {
+func (w *ResponsesWriter) writeFailure(frame nativeChatFrame, observed streamUsage, size int) (int, error) {
 	w.streamClosed = true
 	setEventStreamHeader(w.ResponseWriter)
-	for _, event := range w.converter.ResponseFailed(map[string]any{
-		"error": openai.ResponsesError{Code: "server_error", Message: message},
-	}) {
+	details := map[string]any{
+		"error": openai.ResponsesError{Code: cmp.Or(frame.Code, "server_error"), Message: *frame.Error},
+	}
+	observed.observe(frame.Metrics)
+	if observed.PromptEvalCount != 0 || observed.EvalCount != 0 || observed.cached != nil {
+		observed.apply(&frame.Metrics)
+		details["usage"] = openai.ToResponsesUsage(frame.Metrics)
+	}
+	for _, event := range w.converter.ResponseFailed(details) {
 		if err := w.writeEvent(event.Event, event.Data); err != nil {
 			return 0, err
 		}
@@ -837,8 +845,10 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 		return len(data), nil
 	}
 	if w.Status() != http.StatusOK {
+		var metrics api.Metrics
+		w.initial.usage.apply(&metrics)
 		w.initial = streamedSearchInput{}
-		return len(data), w.writeWebSearchError(decodeWebSearchResponseError(w.Status(), data), api.Metrics{})
+		return len(data), w.writeWebSearchError(decodeWebSearchResponseError(w.Status(), data), metrics)
 	}
 	var frame nativeChatFrame
 	if err := json.Unmarshal(data, &frame); err != nil {
@@ -846,8 +856,9 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 	}
 	if w.inner.stream && frame.Error != nil {
 		w.done = true
+		observed := w.initial.usage
 		w.initial = streamedSearchInput{}
-		return w.inner.writeFailure(*frame.Error, len(data))
+		return w.inner.writeFailure(frame, observed, len(data))
 	}
 	return w.writeChatResponse(frame.ChatResponse, len(data))
 }
@@ -881,32 +892,15 @@ func (w *WebSearchResponsesWriter) writeChatResponse(response api.ChatResponse, 
 			return size, nil
 		}
 
-		// A native chunk can contain both public output and a server-side search.
-		// Forward text and client tools while keeping the search in this loop.
-		if response.Message.Content != "" || response.Message.Thinking != "" {
+		// The server flushes even a buffered search call with no public output.
+		// Select SSE before that flush can commit the native NDJSON header.
+		setEventStreamHeader(w.ResponseWriter)
+		if response.Message.Content != "" || response.Message.Thinking != "" || len(otherToolCalls) != 0 {
 			streamed := response
-			streamed.Message.ToolCalls = nil
+			streamed.Message.ToolCalls = otherToolCalls
 			streamed.Done = false
 			if err := w.inner.WriteModelResponse(streamed); err != nil {
 				return 0, err
-			}
-			w.streamedInitialOutput = true
-		}
-		if len(otherToolCalls) > 0 {
-			for _, event := range w.inner.converter.Process(api.ChatResponse{}) {
-				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return 0, err
-				}
-			}
-			for _, event := range w.inner.converter.FinishMessageItem() {
-				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return 0, err
-				}
-			}
-			for _, event := range w.inner.converter.EmitFunctionCallItems(otherToolCalls) {
-				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return 0, err
-				}
 			}
 			w.streamedInitialOutput = true
 		}
@@ -1076,12 +1070,13 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		} else {
 			followUp, err = w.callFollowUp(ctx, messages, tools)
 		}
-		if err != nil {
-			return api.ChatResponse{}, nil, usage, err
-		}
+		// A failed follow-up may already have reported token counts.
 		usage.PromptEvalCount += followUp.Metrics.PromptEvalCount
 		usage.PromptEvalCachedCount = addOptionalInts(usage.PromptEvalCachedCount, followUp.Metrics.PromptEvalCachedCount)
 		usage.EvalCount += followUp.Metrics.EvalCount
+		if err != nil {
+			return api.ChatResponse{}, nil, usage, err
+		}
 
 		next, hasWebSearch, mixed := findWebSearchToolCall(followUp.Message.ToolCalls)
 		if mixed {
@@ -1194,11 +1189,11 @@ func (w *WebSearchResponsesWriter) callFollowUpStream(ctx context.Context, messa
 	default:
 		err = streamFollowUpChat(ctx, *w.chat, messages, tools, yield)
 	}
+	usage.apply(&final.Metrics)
 	if err != nil {
-		return api.ChatResponse{}, outputStreamed, err
+		return api.ChatResponse{Metrics: final.Metrics}, outputStreamed, err
 	}
 
-	usage.apply(&final.Metrics)
 	final.Message.Role = role
 	final.Message.Content = content.String()
 	final.Message.Thinking = thinking.String()
@@ -1219,14 +1214,9 @@ func formatResponsesWebSearchResults(results []api.WebSearchResult) string {
 }
 
 func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse, prior []openai.ResponsesOutputItem, usage api.Metrics) error {
+	final.Metrics = usage
 	response := openai.ToResponse(w.inner.model, w.inner.responseID, w.inner.itemID, final, w.req)
 	response.Output = append(prior, response.Output...)
-	if response.Usage != nil {
-		response.Usage.InputTokens = usage.PromptEvalCount
-		response.Usage.OutputTokens = usage.EvalCount
-		response.Usage.TotalTokens = usage.PromptEvalCount + usage.EvalCount
-		response.Usage.InputTokensDetails.CachedTokens = optionalIntValue(usage.PromptEvalCachedCount)
-	}
 	w.ResponseWriter.Header().Set("Content-Type", "application/json")
 	w.done = true
 	return json.NewEncoder(w.ResponseWriter).Encode(response)
@@ -1281,12 +1271,7 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 	setEventStreamHeader(w.ResponseWriter)
 	response := map[string]any{
 		"error": map[string]any{"code": errorCode, "message": message},
-		"usage": map[string]any{
-			"input_tokens":         usage.PromptEvalCount,
-			"output_tokens":        usage.EvalCount,
-			"total_tokens":         usage.PromptEvalCount + usage.EvalCount,
-			"input_tokens_details": map[string]any{"cached_tokens": optionalIntValue(usage.PromptEvalCachedCount)},
-		},
+		"usage": openai.ToResponsesUsage(usage),
 	}
 	if signinURL != "" {
 		response["signin_url"] = signinURL
