@@ -312,12 +312,8 @@ func removeDigestReference(digest string) ([]string, error) {
 		return nil, err
 	}
 
-	extraCandidates, err := removeDigestFromManifestLists(digest)
+	extraCandidates, err := removeDigestReferencesLocked(digest)
 	if err != nil {
-		return nil, err
-	}
-
-	if err := removeNamedManifestPathsForDigest(digest); err != nil {
 		return nil, err
 	}
 
@@ -341,90 +337,70 @@ func ChildManifestDigest(child Manifest) (string, error) {
 	return fmt.Sprintf("sha256:%x", sum), nil
 }
 
-func removeDigestFromManifestLists(digest string) ([]string, error) {
-	target := strings.TrimPrefix(digest, "sha256:")
-	refs, err := namedManifestRefs(true, nil)
-	if err != nil {
-		return nil, err
-	}
-
+// A digest deletion targets physical manifests, not the whole logical tag.
+// A list and a shadowed version of the same name can have independent data.
+func removeDigestReferencesLocked(digest string) ([]string, error) {
 	var candidates []string
-	for n, ref := range refs {
-		data, _, parentDigest, err := readVerifiedManifestLocked(ref.path, ref.root)
-		if err != nil {
-			slog.Warn("bad manifest", "name", n, "error", err)
-			continue
-		}
-
-		parent, err := parseManifest(data)
-		if err != nil {
-			slog.Warn("bad manifest", "name", n, "error", err)
-			continue
-		}
-		if parent.MediaType != MediaTypeManifestList {
-			continue
-		}
-
-		kept := parent.Manifests[:0]
-		removed := false
-		for _, child := range parent.Manifests {
-			childDigest, err := ChildManifestDigest(child)
-			if err != nil {
-				return candidates, err
-			}
-			if strings.EqualFold(strings.TrimPrefix(childDigest, "sha256:"), target) {
-				removed = true
-				continue
-			}
-			kept = append(kept, child)
-		}
-		if !removed {
-			continue
-		}
-
-		candidates = append(candidates, blobDigest(parentDigest))
-		if len(kept) == 0 {
-			if err := removeNamedManifestPaths(n); err != nil {
-				return candidates, err
-			}
-			if err := releaseDownloadPinLocked(n); err != nil {
-				return candidates, err
-			}
-			continue
-		}
-
-		parent.Manifests = kept
-		updated, err := json.Marshal(parent)
-		if err != nil {
-			return candidates, err
-		}
-		if err := writeManifestDataLocked(n, updated, true); err != nil {
-			return candidates, err
-		}
-	}
-
-	return candidates, nil
-}
-
-func removeNamedManifestPathsForDigest(digest string) error {
-	digest, err := canonicalBlobDigest(digest)
-	if err != nil {
-		return err
-	}
-	target := strings.TrimPrefix(digest, "sha256:")
-
+	type revision struct{ old, next string }
+	displaced := make(map[model.Name]revision)
 	removed := make(map[model.Name]struct{})
-	err = visitManifestRefs(true, nil, func(n model.Name, ref namedManifestRef) error {
+	err := visitManifestRefs(true, nil, func(n model.Name, ref namedManifestRef) error {
 		data, _, refDigest, err := readVerifiedManifestLocked(ref.path, ref.root)
 		if err != nil {
 			slog.Warn("bad manifest", "name", n, "error", err)
 			return nil
 		}
-		if !strings.EqualFold(refDigest, target) {
-			// Only follow a receipt for a tag whose v2 version we removed.
-			if _, matched := removed[n]; !matched || filepath.Base(ref.root) != legacyDirName || !legacyAnchorForDigest(data, digest) {
+
+		// visitManifestRefs walks v2 first. Only discard compatibility
+		// copies tied to the exact v2 document we unlinked or replaced.
+		legacy := filepath.Base(ref.root) == legacyDirName
+		change := displaced[n]
+		anchor := legacy && change.old != "" && legacyAnchorForDigest(data, change.old)
+		var updated []byte
+		if anchor && change.next != "" {
+			// A downgrade must still find the surviving local variant.
+			updated, err = listAnchorData(change.next)
+			if err != nil {
+				return err
+			}
+		} else if !SameDigest(refDigest, digest) && !anchor {
+			parent, err := parseManifest(data)
+			if err != nil {
+				slog.Warn("bad manifest", "name", n, "error", err)
 				return nil
 			}
+			if parent.MediaType != MediaTypeManifestList {
+				return nil
+			}
+			// parseManifest sets the canonical digest for inline children too.
+			kept := slices.DeleteFunc(parent.Manifests, func(child Manifest) bool {
+				return SameDigest(child.BlobDigest(), digest)
+			})
+			if len(kept) == len(parent.Manifests) {
+				return nil
+			}
+			candidates = append(candidates, blobDigest(refDigest))
+			if len(kept) > 0 {
+				parent.Manifests = kept
+				updated, err = json.Marshal(parent)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if updated != nil {
+			if legacy {
+				return writeLegacyManifestPath(ref.path, updated)
+			}
+			next, err := writeManifestBlob(updated)
+			if err != nil {
+				return err
+			}
+			displaced[n] = revision{old: refDigest, next: next}
+			return linkManifestPath(ref.path, next)
+		}
+		if !legacy {
+			displaced[n] = revision{old: refDigest}
 		}
 		if err := os.Remove(ref.path); err != nil && !os.IsNotExist(err) {
 			return err
@@ -433,19 +409,54 @@ func removeNamedManifestPathsForDigest(digest string) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for n := range removed {
 		if _, _, err := resolveManifestPath(n); os.IsNotExist(err) {
 			if err := releaseDownloadPinLocked(n); err != nil {
-				return err
+				return nil, err
 			}
 		} else if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return pruneManifestRoots()
+	return candidates, pruneManifestRoots()
+}
+
+// Mirror list creation: prefer a local GGML variant, otherwise the first
+// installed child. A partial list can have no local children left, in which
+// case the previous anchor must be retired without creating a replacement.
+func listAnchorData(parentDigest string) ([]byte, error) {
+	data, err := readManifestBlob(parentDigest)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := parseManifest(data)
+	if err != nil {
+		return nil, err
+	}
+	digests := []string{parentDigest}
+	var anchor *Manifest
+	for _, ref := range parent.Manifests {
+		child, ok, err := ResolveManifestReference(ref)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		if ref.isReference() {
+			digests = append(digests, ref.BlobDigest())
+		}
+		if anchor == nil || (anchor.Runner != RunnerGGML && child.Runner == RunnerGGML) {
+			anchor = child
+		}
+	}
+	if anchor == nil {
+		return nil, nil
+	}
+	return legacyAnchorData(anchor, digests...)
 }
 
 // WriteLegacyAnchor adds a manifest layer to the compatibility copy, so
@@ -1363,8 +1374,16 @@ func writeManifestDataLocked(name model.Name, data []byte, removeLegacy bool) er
 // just the digests listed by legacy manifests, cannot delete the manifest
 // blobs during a downgrade.
 func WriteLegacyAnchor(name model.Name, mf *Manifest, manifestDigests ...string) error {
+	data, err := legacyAnchorData(mf, manifestDigests...)
+	if err != nil {
+		return err
+	}
+	return WriteLegacyManifestData(name, data)
+}
+
+func legacyAnchorData(mf *Manifest, manifestDigests ...string) ([]byte, error) {
 	if mf == nil {
-		return errors.New("downgrade anchor requires a manifest")
+		return nil, errors.New("downgrade anchor requires a manifest")
 	}
 
 	anchor := *mf
@@ -1372,11 +1391,11 @@ func WriteLegacyAnchor(name model.Name, mf *Manifest, manifestDigests ...string)
 	for _, manifestDigest := range manifestDigests {
 		digest, err := canonicalBlobDigest(manifestDigest)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		data, err := readManifestBlob(digest)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		mediaType := MediaTypeManifest
 		var m Manifest
@@ -1390,12 +1409,7 @@ func WriteLegacyAnchor(name model.Name, mf *Manifest, manifestDigests ...string)
 		})
 	}
 
-	data, err := json.Marshal(anchor)
-	if err != nil {
-		return err
-	}
-
-	return WriteLegacyManifestData(name, data)
+	return json.Marshal(anchor)
 }
 
 // WriteLegacyManifestData stores raw manifest bytes in the legacy named
@@ -1417,6 +1431,10 @@ func WriteLegacyManifestData(name model.Name, data []byte) error {
 	if err != nil {
 		return err
 	}
+	return writeLegacyManifestPath(manifestPath, data)
+}
+
+func writeLegacyManifestPath(manifestPath string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
 		return err
 	}
@@ -1447,6 +1465,10 @@ func linkManifest(name model.Name, digest string) error {
 	if err != nil {
 		return err
 	}
+	return linkManifestPath(manifestPath, digest)
+}
+
+func linkManifestPath(manifestPath, digest string) error {
 	blobPath, err := BlobsPath(digest)
 	if err != nil {
 		return err

@@ -126,6 +126,140 @@ func TestDigestRemovalReleasesLastChildPin(t *testing.T) {
 	}
 }
 
+func TestDigestRemovalPreservesIndependentListFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		keepChild bool
+	}{
+		{"last-child", false},
+		{"another-child", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			name := model.ParseName("independent")
+			weight := writeManifestBlobForTest(t, []byte("fallback weight"))
+			fallback := createManifestForTest("", weight, RunnerGGML)
+			if err := WriteLegacyManifestData(name, mustMarshal(t, fallback)); err != nil {
+				t.Fatal(err)
+			}
+			child := createManifestForTest("", weight, RunnerLlamaCPP)
+			digest := writeManifestBlobForTest(t, mustMarshal(t, child))
+			ref, err := NewManifestReference(digest, RunnerLlamaCPP, FormatGGUF)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs := []Manifest{ref}
+			want := fallback
+			if tc.keepChild {
+				want = createManifestForTest("", writeManifestBlobForTest(t, []byte("other weight")), RunnerGGML)
+				refs = append(refs, want)
+			}
+			parent, err := WriteManifestListPreserveLegacy(name, refs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending := writeManifestBlobForTest(t, []byte("pending"))
+			if err := PinDownload(name, []string{pending}); err != nil {
+				t.Fatal(err)
+			}
+			removed, err := RemoveNamed(model.ParseName(strings.Replace(digest, ":", "-", 1)))
+			if err != nil || !slices.Contains(removed, digest) || !slices.Contains(removed, parent) || slices.Contains(removed, weight) {
+				t.Errorf("unexpected list cleanup: %v %v", removed, err)
+			}
+			path, err := LegacyPathForName(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !slices.Equal(got, mustMarshal(t, fallback)) {
+				t.Errorf("lost independent fallback: %s %v", got, err)
+			}
+			if got, err := ParseNamedManifest(name); err != nil || !slices.Equal(got.Layers, want.Layers) {
+				t.Errorf("incorrect surviving manifest: %v %v", got, err)
+			}
+			if pins, err := DownloadPinnedBlobs(); err != nil || len(pins) != 1 {
+				t.Errorf("surviving tag lost its pin: %v %v", pins, err)
+			}
+		})
+	}
+}
+
+func TestDigestRemovalRebuildsListAnchor(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	name := model.ParseName("anchored")
+	a := createManifestForTest("", writeManifestBlobForTest(t, []byte("a")), RunnerGGML)
+	b := createManifestForTest("", writeManifestBlobForTest(t, []byte("b")), RunnerLlamaCPP)
+	var refs []Manifest
+	for _, child := range []Manifest{a, b} {
+		digest := writeManifestBlobForTest(t, mustMarshal(t, child))
+		ref, err := NewManifestReference(digest, child.Runner, child.Format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, ref)
+	}
+	original, err := WriteManifestList(name, refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteLegacyAnchor(name, &a, original, refs[0].BlobDigest(), refs[1].BlobDigest()); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := RemoveNamed(model.ParseName("sha256-" + refs[0].Digest()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, digest := range []string{original, refs[0].BlobDigest(), a.Layers[0].Digest} {
+		if !slices.Contains(removed, digest) {
+			t.Errorf("stale anchor retained %s", digest)
+		}
+	}
+	parent, err := ReadManifestData(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	downgradePrune(t)
+	for _, digest := range []string{"sha256:" + digestOf(parent), refs[1].BlobDigest(), b.Layers[0].Digest} {
+		if _, err := readManifestBlob(digest); err != nil {
+			t.Errorf("downgrade removed %s: %v", digest, err)
+		}
+	}
+	if _, err := RemoveNamed(model.ParseName("sha256-" + refs[1].Digest())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolvePathForName(name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("last child left a stale compatibility copy: %v", err)
+	}
+}
+
+func TestDigestRemovalUpdatesOnlyShadowedList(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	name := model.ParseName("shadowed")
+	active := createManifestForTest("", writeManifestBlobForTest(t, []byte("active")), RunnerGGML)
+	old := createManifestForTest("", writeManifestBlobForTest(t, []byte("old")), RunnerGGML)
+	other := createManifestForTest("", writeManifestBlobForTest(t, []byte("other")), RunnerLlamaCPP)
+	digest := writeManifestBlobForTest(t, mustMarshal(t, old))
+	if err := WriteLegacyManifestData(name, createManifestListData(t, old, other)); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifestDataPreserveLegacy(name, mustMarshal(t, active)); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := RemoveNamed(model.ParseName(strings.Replace(digest, ":", "-", 1)))
+	if err != nil || !slices.Contains(removed, old.Layers[0].Digest) {
+		t.Fatalf("shadowed inline variant not removed: %v %v", removed, err)
+	}
+	if data, err := ReadManifestData(name); err != nil || !slices.Equal(data, mustMarshal(t, active)) {
+		t.Fatalf("replaced active manifest: %s %v", data, err)
+	}
+	path, err := LegacyPathForName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !slices.Equal(data, createManifestListData(t, other)) {
+		t.Fatalf("unexpected legacy list: %s %v", data, err)
+	}
+}
+
 func TestCleanupStopsOnDamagedFallback(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	name := model.ParseName("damaged-fallback")
