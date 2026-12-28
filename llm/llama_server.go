@@ -2356,7 +2356,10 @@ type llamaServerCompletionResponse struct {
 }
 
 type llamaServerChatChoice struct {
-	Delta struct {
+	Index   int               `json:"index"`
+	Error   *nativeReplyError `json:"error"`
+	Message *struct{}         `json:"message"` // non-streaming response
+	Delta   struct {
 		Content          string `json:"content"`
 		ReasoningContent string `json:"reasoning_content"`
 		ToolCalls        []struct {
@@ -2584,9 +2587,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	if res.StatusCode >= 400 {
 		return s.streamHTTPError(ctx, res, memoryVersion)
 	}
-	// The timeout, terminal frame and deferred error path share one close.
-	closeBody := nativeBodyCloser(ctx, res.Body)
-	defer closeBody()
+	defer res.Body.Close()
 
 	// Release the response body before publishing a terminal callback.
 	// Follow-up requests may need the same native connection.
@@ -2689,7 +2690,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		// A terminal frame is authoritative. Waiting for EOF here can hold the
 		// runner slot forever when a backend keeps the SSE connection alive.
 		// Close before callbacks, which may make a tokenization request.
-		if err := closeTerminalStream(ctx, closeBody, res.Body); err != nil {
+		if err := closeTerminalStream(ctx, res.Body); err != nil {
 			return fmt.Errorf("error closing llama-server response: %w", err)
 		}
 
@@ -3049,8 +3050,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	if res.StatusCode >= 400 {
 		return s.streamHTTPError(ctx, res, memoryVersion)
 	}
-	closeBody := nativeBodyCloser(ctx, res.Body)
-	defer closeBody()
+	defer res.Body.Close()
 
 	scanner := newStreamScanner(res.Body)
 
@@ -3084,15 +3084,34 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			firstChoice[0] = llamaServerChatChoice{}
 			lsResp = llamaServerChatResponse{Choices: firstChoice[:0]}
 			if err := events.decode(evt, &lsResp); err != nil {
-				return fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
+				return fmt.Errorf("error unmarshalling llama-server chat response: %w", err)
 			}
 			if lsResp.Error != nil {
 				return s.runtimeStreamEventError(evt, memoryVersion)
 			}
-			if len(lsResp.Choices) > 0 && lsResp.Choices[0].FinishReason != nil && strings.TrimSpace(*lsResp.Choices[0].FinishReason) == "" {
-				lsResp.Choices[0].FinishReason = nil
+			// We request one streamed choice. Never join tool fragments from
+			// different choices or silently drop a non-streaming message.
+			var choice llamaServerChatChoice
+			if len(lsResp.Choices) != 0 {
+				choice = lsResp.Choices[0]
+				if choice.Index != 0 {
+					return errors.New("llama-server returned an unexpected chat choice")
+				}
+				// Older runners can append unused text alternatives. Preserve
+				// first-choice text, but never accept ambiguous tool batches.
+				for _, other := range lsResp.Choices[1:] {
+					if len(toolCalls) != 0 || len(choice.Delta.ToolCalls) != 0 || len(other.Delta.ToolCalls) != 0 {
+						return errors.New("llama-server returned tools with multiple chat choices")
+					}
+				}
+				if choice.Message != nil {
+					return errors.New("llama-server returned a non-streaming chat message")
+				}
+				if choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) == "" {
+					choice.FinishReason = nil
+				}
 			}
-			if len(lsResp.Choices) == 0 || lsResp.Choices[0].FinishReason == nil {
+			if choice.FinishReason == nil {
 				if p := progress.next(lsResp.PromptProgress); p != nil {
 					fn(ChatResponse{Message: api.Message{Role: "assistant"}, PromptProgress: p})
 					if err := ctx.Err(); err != nil {
@@ -3104,7 +3123,6 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 				continue
 			}
 
-			choice := lsResp.Choices[0]
 			resp := ChatResponse{
 				Message: api.Message{
 					Role:     "assistant",
@@ -3193,7 +3211,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	if hasFinalResp {
 		// End the HTTP body before publishing tools/Done; the backend need not
 		// close the TCP stream for an already completed generation to finish.
-		if err := closeTerminalStream(ctx, closeBody, res.Body); err != nil {
+		if err := closeTerminalStream(ctx, res.Body); err != nil {
 			return fmt.Errorf("error closing llama-server chat response: %w", err)
 		}
 
@@ -3664,9 +3682,10 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 	if body[0] == '[' {
 		// Legacy runners return either a flat vector or one pooled row.
 		var items []struct {
-			Error     *nativeEmbeddingError `json:"error"`
-			Index     int                   `json:"index"`
-			Embedding json.RawMessage       `json:"embedding"`
+			Error           *nativeEmbeddingError `json:"error"`
+			Index           int                   `json:"index"`
+			Embedding       json.RawMessage       `json:"embedding"`
+			TokensEvaluated int                   `json:"tokens_evaluated"`
 		}
 		if err := json.Unmarshal(body, &items); err != nil {
 			return nil, 0, fmt.Errorf("unmarshal embedding response: %w", err)
@@ -3676,6 +3695,10 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 		}
 		if items[0].Index != 0 {
 			return nil, 0, errors.New("invalid single embedding index")
+		}
+		tokens = items[0].TokensEvaluated
+		if tokens < 0 {
+			return nil, 0, errors.New("negative embedding token count")
 		}
 		raw := items[0].Embedding
 		if bytes.Contains(raw, []byte("null")) {
@@ -3692,31 +3715,21 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 			vector = nested[0]
 		}
 	} else {
-		var response struct {
-			Error *nativeEmbeddingError `json:"error"`
-			Data  []struct {
-				Error           *nativeEmbeddingError `json:"error"`
-				Index           int                   `json:"index"`
-				Embedding       nativeEmbeddingVector `json:"embedding"`
-				TokensEvaluated int                   `json:"tokens_evaluated"`
-			} `json:"data"`
-			Usage struct {
-				PromptTokens int `json:"prompt_tokens"`
-			} `json:"usage"`
-		}
+		var response nativeEmbeddingResponse
 		if err := json.Unmarshal(body, &response); err != nil {
 			return nil, 0, fmt.Errorf("unmarshal embedding response: %w", err)
 		}
 		if len(response.Data) != 1 {
 			return nil, 0, fmt.Errorf("expected one embedding result, got %d", len(response.Data))
 		}
-		if response.Data[0].Index != 0 {
+		if index := response.Data[0].Index; index != nil && *index != 0 {
 			return nil, 0, errors.New("invalid single embedding index")
 		}
 		vector = response.Data[0].Embedding
-		tokens = response.Usage.PromptTokens
-		if tokens == 0 {
-			tokens = response.Data[0].TokensEvaluated
+		var err error
+		tokens, err = response.tokenCount()
+		if err != nil {
+			return nil, 0, err
 		}
 	}
 	if len(vector) == 0 {

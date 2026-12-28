@@ -68,6 +68,61 @@ func TestNativeEmbeddingErrorsOverrideSuccessData(t *testing.T) {
 	}
 }
 
+func TestNativeEmbeddingTokenUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{"legacy", `[{"embedding":[1],"tokens_evaluated":7}]`, 7},
+		{"row only", `{"data":[{"embedding":[1],"tokens_evaluated":7}]}`, 7},
+		{"total only", `{"data":[{"embedding":[1]}],"usage":{"prompt_tokens":7}}`, 7},
+		{"negative row", `{"data":[{"embedding":[1],"tokens_evaluated":-1}]}`, -1},
+		{"negative total", `{"data":[{"embedding":[1]}],"usage":{"prompt_tokens":-1}}`, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vector, count, err := decodeEmbeddingResponse([]byte(tc.body))
+			if tc.want < 0 {
+				if err == nil || vector != nil || count != 0 {
+					t.Fatalf("invalid usage accepted: %v, %d, %v", vector, count, err)
+				}
+			} else if err != nil || count != tc.want || len(vector) != 1 {
+				t.Fatalf("vector=%v count=%d err=%v", vector, count, err)
+			}
+		})
+	}
+}
+
+func TestNativeEmbeddingBatchTokenUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, row, usage string
+		want             int
+	}{
+		{"rows only", `,"tokens_evaluated":3`, "", 5},
+		{"zero total", `,"tokens_evaluated":3`, `,"usage":{"prompt_tokens":0}`, 5},
+		{"missing row count", "", "", 0},
+		{"authoritative total", "", `,"usage":{"prompt_tokens":7}`, 7},
+		{"negative row", `,"tokens_evaluated":-3`, "", -1},
+		{"negative total", "", `,"usage":{"prompt_tokens":-7}`, -1},
+		{"overflow", fmt.Sprintf(`,"tokens_evaluated":%d`, math.MaxInt), "", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"data":[{"index":1,"embedding":[1],"tokens_evaluated":2},{"index":0,"embedding":[2]` + tc.row + `}]` + tc.usage + `}`
+			s := &llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(body)}, sem: semaphore.NewWeighted(2), launch: llamaServerLaunchConfig{embedding: true, numParallel: 2}}
+			vectors, count, err := s.EmbeddingBatch(t.Context(), []string{"a", "b"})
+			if tc.want < 0 {
+				if err == nil || vectors != nil || count != 0 {
+					t.Fatalf("invalid usage accepted: %v, %d, %v", vectors, count, err)
+				}
+			} else if err != nil || count != tc.want || len(vectors) != 2 || vectors[0][0] != 2 {
+				t.Fatalf("vectors=%v count=%d err=%v", vectors, count, err)
+			}
+			if !s.sem.TryAcquire(2) {
+				t.Fatal("batch retained slots")
+			}
+		})
+	}
+}
+
 func TestNativeEmbeddingRetryClassification(t *testing.T) {
 	for _, tt := range []struct {
 		status int
@@ -92,7 +147,7 @@ func TestNativeEmbeddingRetryClassification(t *testing.T) {
 }
 
 func TestNativeTokenizationBatchFailure(t *testing.T) {
-	for _, body := range []string{`{"tokens":[]}`, `{"tokens_batch":[]}`, `{"tokens_batch":[[1]]}`, `{}`} {
+	for _, body := range []string{`{"tokens":[]}`, `{"tokens_batch":[]}`, `{"tokens_batch":[[1]]}`, `{"tokens_batch":[[1],null]}`, `{}`} {
 		runner := &llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(body)}}
 		rows, err := runner.TokenizeBatch(t.Context(), []string{"a", "b"})
 		legacy := body == `{"tokens":[]}`

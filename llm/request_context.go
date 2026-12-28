@@ -51,32 +51,49 @@ func (s *llamaServerRunner) doNative(req *http.Request) (*http.Response, error) 
 		res.Body.Close()
 		return nil, fmt.Errorf("incomplete llama-server response to %s (HTTP %d)", req.URL.Path, res.StatusCode)
 	}
+	ctx := req.Context()
+	closeBody := sync.OnceValue(res.Body.Close)
+	res.Body = &nativeResponseBody{
+		ctx: ctx, body: res.Body, closeBody: closeBody,
+		stop: context.AfterFunc(ctx, func() { _ = closeBody() }),
+	}
 	return res, nil
 }
 
-// Cancellation must break a pending Read even on transports that do not
-// interrupt it themselves. The timer and normal exit share the same Close.
-func nativeBodyCloser(ctx context.Context, body io.Closer) func() error {
-	closeBody := sync.OnceValue(body.Close)
-	stop := context.AfterFunc(ctx, func() { _ = closeBody() })
-	return func() error {
-		stop()
-		return closeBody()
+// Even HTTP 200 replies can stall mid-frame. Share a single close among
+// cancellation, terminal cleanup, diagnostic timeouts and normal exit.
+type nativeResponseBody struct {
+	ctx       context.Context
+	body      io.Reader
+	closeBody func() error
+	stop      func() bool
+}
+
+func (b *nativeResponseBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	// A transport may report EOF or a closed connection after cancellation.
+	// Do not let it complete a partial reply or obscure the reason for exit.
+	if cause := b.ctx.Err(); cause != nil {
+		return 0, cause
 	}
+	return n, err
+}
+
+func (b *nativeResponseBody) Close() error {
+	b.stop()
+	return b.closeBody()
 }
 
 // Read and close a buffered reply. Successful payloads can contain an entire
 // prompt or token list. A failed request only needs a bounded diagnostic,
 // even if the runner truncates it or holds the connection open.
 func readNativeResponse(ctx context.Context, res *http.Response) ([]byte, error) {
+	defer res.Body.Close()
 	if res.StatusCode < 400 {
-		defer res.Body.Close()
 		return readNativeReply(res.Body, res.ContentLength)
 	}
 	const maxDetails = 64 << 10
-	closeBody := nativeBodyCloser(ctx, res.Body)
-	defer closeBody()
-	timer := time.AfterFunc(2*time.Second, func() { _ = closeBody() })
+	timer := time.AfterFunc(2*time.Second, func() { _ = res.Body.Close() })
 	defer timer.Stop()
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxDetails+1))
 	if ctx.Err() != nil {

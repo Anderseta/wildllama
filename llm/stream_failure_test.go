@@ -103,6 +103,35 @@ func TestNativeStreamInterruptedFinalLine(t *testing.T) {
 	}
 }
 
+func TestNativeStreamChatChoiceIdentity(t *testing.T) {
+	const start = `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{"}}]}}]}` + "\n\n"
+	const finish = `"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}`
+	for _, tc := range []struct {
+		name, prefix, choices string
+		wantDone              bool
+		wantStatus            int
+	}{
+		{"same choice", start, `[{"index":0,` + finish + `}]`, true, 0},
+		{"changed index", start, `[{"index":1,` + finish + `}]`, false, 0},
+		{"negative index", start, `[{"index":-1,` + finish + `}]`, false, 0},
+		{"sibling choice", start, `[{"index":0,` + finish + `},{"index":1,"finish_reason":"error"}]`, false, 0},
+		{"failed choice", start, `[{"index":0,"error":{"code":503,"message":"aborted"},` + finish + `}]`, false, 503},
+		{"ignored message", "", `[{"index":0,"message":{"content":"lost"},"finish_reason":"stop"}]`, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := tc.prefix + `data: {"choices":` + tc.choices + `}` + "\n\n"
+			done, err := runStreamFixture(t, t.Context(), true, 200, strings.NewReader(stream), nil)
+			if done != tc.wantDone || (err == nil) != tc.wantDone {
+				t.Fatalf("chat choice: done=%v err=%v", done, err)
+			}
+			var status api.StatusError
+			if tc.wantStatus != 0 && (!errors.As(err, &status) || status.StatusCode != tc.wantStatus) {
+				t.Errorf("lost choice error: %v", err)
+			}
+		})
+	}
+}
+
 func TestNativeStreamMalformedToolBatch(t *testing.T) {
 	const first = `{"index":0,"id":"abc","type":"function","function":{"name":"write","arguments":"{}"}}`
 	for _, tc := range []struct {

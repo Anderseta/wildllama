@@ -119,6 +119,41 @@ func TestNativeEmbeddingCancellationUnblocksDiagnostic(t *testing.T) {
 	}
 }
 
+func TestNativeSuccessCancellationUnblocksRead(t *testing.T) {
+	for name, call := range map[string]func(context.Context, *llamaServerRunner) error{
+		"count": func(ctx context.Context, s *llamaServerRunner) error { _, err := s.TokenCount(ctx, "text"); return err },
+		"input": func(ctx context.Context, s *llamaServerRunner) error {
+			_, _, err := s.CountChatInput(ctx, ChatRequest{})
+			return err
+		},
+		"batch": func(ctx context.Context, s *llamaServerRunner) error {
+			_, _, err := s.EmbeddingBatch(ctx, []string{"a"})
+			return err
+		},
+		"checkpoint": func(ctx context.Context, s *llamaServerRunner) error {
+			_, err := s.checkpointPromptTokens(ctx, []byte("{}"))
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				body := &stalledStreamBody{cancel: cancel, closed: make(chan struct{})}
+				s := &llamaServerRunner{sem: semaphore.NewWeighted(1),
+					client: &http.Client{Transport: streamFixtureTransport{body: body, status: 200}}}
+				start := time.Now()
+				rescue := time.AfterFunc(time.Minute, func() { _ = body.Close() })
+				defer rescue.Stop()
+				err := call(ctx, s)
+				if !errors.Is(err, context.Canceled) || time.Since(start) != 0 || !s.sem.TryAcquire(1) {
+					t.Fatalf("cancelled read took %v or retained a slot: %v", time.Since(start), err)
+				}
+			})
+		})
+	}
+}
+
 func TestNativeInputCountRequiresCompleteFrame(t *testing.T) {
 	const valid = `{"input_tokens":37}`
 	for name, data := range map[string]io.Reader{

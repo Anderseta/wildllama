@@ -11,9 +11,9 @@ import (
 
 // Allow normal backend cleanup (callbacks may immediately tokenize), without
 // letting a completed SSE response hold its slot until the caller times out.
-func closeTerminalStream(ctx context.Context, closeBody func() error, body io.Reader) error {
+func closeTerminalStream(ctx context.Context, body io.ReadCloser) error {
 	var expired atomic.Bool
-	timer := time.AfterFunc(250*time.Millisecond, func() { expired.Store(true); _ = closeBody() })
+	timer := time.AfterFunc(250*time.Millisecond, func() { expired.Store(true); _ = body.Close() })
 	defer timer.Stop()
 	// Bytes already in the SSE scanner are consumed from the transport. Bound
 	// the remainder before reading, including empty lines and unterminated data.
@@ -21,7 +21,7 @@ func closeTerminalStream(ctx context.Context, closeBody func() error, body io.Re
 		_, _ = io.CopyN(io.Discard, body, 64<<10)
 	}
 	timer.Stop()
-	err := closeBody()
+	err := body.Close()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 
 	"github.com/ollama/ollama/api"
@@ -77,7 +78,17 @@ func (s *llamaServerRunner) TokenizeBatch(ctx context.Context, inputs []string) 
 		result, err = decodeBatchTokenIDs(r, len(inputs))
 		return err
 	})
-	return result, err
+	if err != nil {
+		return nil, err
+	}
+	for i, ids := range result {
+		// Legacy runners may represent an empty input as a null row.
+		// For actual text this would silently undercount the batch.
+		if ids == nil && inputs[i] != "" {
+			return nil, fmt.Errorf("missing tokens for input %d", i)
+		}
+	}
+	return result, nil
 }
 
 func decodeBatchTokenIDs(r *http.Response, count int) ([][]int, error) {
@@ -144,6 +155,43 @@ func compactTokenBatch(data []byte, count int) ([][]int, bool) {
 	return result, bytes.Equal(rows, []byte("]}"))
 }
 
+type nativeEmbeddingResponse struct {
+	Error *nativeEmbeddingError `json:"error"`
+	Data  []struct {
+		Error           *nativeEmbeddingError `json:"error"`
+		Embedding       nativeEmbeddingVector `json:"embedding"`
+		Index           *int                  `json:"index"`
+		TokensEvaluated *int                  `json:"tokens_evaluated"`
+	} `json:"data"`
+	Usage struct {
+		PromptTokens int `json:"prompt_tokens"`
+	} `json:"usage"`
+}
+
+func (r *nativeEmbeddingResponse) tokenCount() (int, error) {
+	if r.Usage.PromptTokens < 0 {
+		return 0, errors.New("negative embedding token count")
+	}
+	// Some runners omit usage. Only substitute a complete sum, since
+	// reporting a subtotal as the batch total would undercount the prompt.
+	total, complete := 0, true
+	for _, item := range r.Data {
+		if item.TokensEvaluated == nil {
+			complete = false
+			continue
+		}
+		n := *item.TokensEvaluated
+		if n < 0 || n > math.MaxInt-total {
+			return 0, errors.New("invalid embedding row token count")
+		}
+		total += n
+	}
+	if r.Usage.PromptTokens > 0 || !complete {
+		return r.Usage.PromptTokens, nil
+	}
+	return total, nil
+}
+
 func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string) ([][]float32, int, error) {
 	maximum, _ := s.EmbeddingBatchLimits()
 	if len(inputs) == 0 || len(inputs) > maximum {
@@ -158,17 +206,7 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 	if s.rawEmbeddings {
 		request["embd_normalize"] = -1
 	}
-	var response struct {
-		Error *nativeEmbeddingError `json:"error"`
-		Data  []struct {
-			Error     *nativeEmbeddingError `json:"error"`
-			Embedding nativeEmbeddingVector `json:"embedding"`
-			Index     *int                  `json:"index"`
-		} `json:"data"`
-		Usage struct {
-			Tokens int `json:"prompt_tokens"`
-		} `json:"usage"`
-	}
+	var response nativeEmbeddingResponse
 	if err := s.batchJSON(ctx, "/v1/embeddings", request, func(r *http.Response) error {
 		return decodeNativeReply(r.Body, &response, "embedding batch")
 	}); err != nil {
@@ -195,5 +233,9 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 		}
 		result[index] = item.Embedding
 	}
-	return result, response.Usage.Tokens, nil
+	count, err := response.tokenCount()
+	if err != nil {
+		return nil, 0, err
+	}
+	return result, count, nil
 }
