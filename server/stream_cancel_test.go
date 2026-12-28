@@ -208,6 +208,64 @@ func TestInferenceTerminalRequiresSuccessfulReturn(t *testing.T) {
 	}
 }
 
+func TestGenerateContextAfterSuccessfulCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		completion  error
+		tokenize    error
+		wantCalls   int32
+		wantFailure string
+	}{
+		{"success", nil, nil, 1, ""},
+		{"failed stream", io.ErrUnexpectedEOF, io.ErrClosedPipe, 0, io.ErrUnexpectedEOF.Error()},
+		{"failed context", nil, io.ErrClosedPipe, 1, io.ErrClosedPipe.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+			t.Setenv("OLLAMA_GO_TEMPLATE", "1")
+			var active atomic.Bool
+			var tokenizations atomic.Int32
+			runner := &mockRunner{
+				CompletionFn: func(_ context.Context, _ llm.CompletionRequest, emit func(llm.CompletionResponse)) error {
+					active.Store(true)
+					defer active.Store(false)
+					emit(llm.CompletionResponse{Content: "last-piece", Done: true, DoneReason: llm.DoneReasonStop})
+					return tc.completion
+				},
+				TokenizeFn: func(_ context.Context, text string) ([]int, error) {
+					if strings.HasSuffix(text, "last-piece") {
+						tokenizations.Add(1)
+						if active.Load() {
+							t.Error("requested continuation tokens before releasing the inference slot")
+						}
+						return []int{4, 7}, tc.tokenize
+					}
+					return []int{4}, nil
+				},
+			}
+			s := newServerWithMockRunner(t, runner)
+			createMinimalGGUFModel(t, s, "context-test", gguftest.KV{}, "{{ range .Messages }}{{ .Content }}{{ end }}", nil)
+			for _, stream := range []bool{true, false} {
+				tokenizations.Store(0)
+				w := createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "context-test", Prompt: "hello", Stream: &stream})
+				body := w.Body.String()
+				if tokenizations.Load() != tc.wantCalls {
+					t.Errorf("stream=%v: got %d continuation calls, want %d", stream, tokenizations.Load(), tc.wantCalls)
+				}
+				if tc.wantFailure != "" {
+					if !strings.Contains(body, tc.wantFailure) || strings.Contains(body, `"done":true`) ||
+						(stream && strings.Count(body, "last-piece") != 1) || (!stream && w.Code < 400) {
+						t.Errorf("stream=%v status=%d body=%s", stream, w.Code, body)
+					}
+				} else if !strings.Contains(body, `"context":[4,7]`) || !strings.Contains(body, `"done":true`) || strings.Count(body, "last-piece") != 1 {
+					t.Errorf("missing successful response: %s", body)
+				}
+			}
+		})
+	}
+}
+
 func TestInferenceHTTPDisconnectReleasesRunner(t *testing.T) {
 	for _, route := range cancellationRoutes {
 		t.Run(route.name, func(t *testing.T) {

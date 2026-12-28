@@ -835,18 +835,6 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.DoneReason = cr.DoneReason.String()
 				res.TotalDuration = time.Since(checkpointStart)
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
-
-				if returnContext {
-					tokens, err := r.Tokenize(streamCtx, prompt+sb.String())
-					if err != nil {
-						sendResponse(streamCtx, ch, gin.H{"error": err.Error()})
-						return
-					}
-					res.Context = tokens
-				}
-			}
-
-			if cr.Done {
 				final = res
 				return
 			}
@@ -868,8 +856,16 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			return
 		}
 		if final.Done && err == nil && final.DoneReason != "" {
-			sendResponse(streamCtx, ch, final)
-			return
+			// Completion still owns the inference slot during its callback
+			// and may fail while reading the tail. Only tokenize a confirmed
+			// turn, on the runner selected by any prefill recovery.
+			if returnContext && streamCtx.Err() == nil {
+				final.Context, err = r.Tokenize(streamCtx, prompt+sb.String())
+			}
+			if err == nil {
+				sendResponse(streamCtx, ch, final)
+				return
+			}
 		}
 		if final.Response != "" || final.Thinking != "" {
 			sendResponse(streamCtx, ch, api.GenerateResponse{Model: final.Model, CreatedAt: final.CreatedAt, Response: final.Response, Thinking: final.Thinking})
