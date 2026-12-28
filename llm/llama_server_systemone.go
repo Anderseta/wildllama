@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -59,8 +58,7 @@ func (s *llamaServerRunner) SystemOne(ctx context.Context, state, questions json
 		}
 		return nil, nil, err
 	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
+	body, err := readNativeResponse(ctx, res)
 	if err != nil {
 		return nil, nil, err
 	}

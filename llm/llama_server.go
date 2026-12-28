@@ -2272,8 +2272,7 @@ func (s *llamaServerRunner) convertSchemaGrammar(ctx context.Context, schema jso
 	if err != nil {
 		return "", fmt.Errorf("llama-server grammar request failed: %w", err)
 	}
-	defer res.Body.Close()
-	resBody, err := readNativeReply(res.Body, res.ContentLength)
+	resBody, err := readNativeResponse(ctx, res)
 	if err != nil {
 		return "", fmt.Errorf("failed reading llama-server grammar response: %w", err)
 	}
@@ -2582,17 +2581,15 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		slog.Error("llama-server completion error", "error", err)
 		return s.incompleteStreamError(ctx, "completion", err, memoryVersion)
 	}
+	if res.StatusCode >= 400 {
+		return s.streamHTTPError(ctx, res, memoryVersion)
+	}
 	// The timeout, terminal frame and deferred error path share one close.
-	closeBody := streamBodyCloser(ctx, res.Body)
+	closeBody := nativeBodyCloser(ctx, res.Body)
 	defer closeBody()
 
-	if res.StatusCode >= 400 {
-		return s.streamHTTPError(ctx, res, closeBody, memoryVersion)
-	}
-
-	// Parse SSE stream from llama-server. Delay the final Done callback until
-	// after the response body is closed because routes may tokenize from that
-	// callback to build the final Generate context.
+	// Release the response body before publishing a terminal callback.
+	// Follow-up requests may need the same native connection.
 	scanner := newStreamScanner(res.Body)
 
 	var lastToken string
@@ -2950,9 +2947,7 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 		}
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("llama-server apply-template error: %w", err)
 	}
-	defer res.Body.Close()
-
-	bodyBytes, err := readNativeReply(res.Body, res.ContentLength)
+	bodyBytes, err := readNativeResponse(ctx, res)
 	if err != nil {
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("failed reading llama-server template response: %w", err)
 	}
@@ -3051,12 +3046,11 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		slog.Error("llama-server chat error", "error", err)
 		return s.incompleteStreamError(ctx, "chat", err, memoryVersion)
 	}
-	closeBody := streamBodyCloser(ctx, res.Body)
-	defer closeBody()
-
 	if res.StatusCode >= 400 {
-		return s.streamHTTPError(ctx, res, closeBody, memoryVersion)
+		return s.streamHTTPError(ctx, res, memoryVersion)
 	}
+	closeBody := nativeBodyCloser(ctx, res.Body)
+	defer closeBody()
 
 	scanner := newStreamScanner(res.Body)
 
@@ -3647,9 +3641,7 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	if err != nil {
 		return nil, 0, fmt.Errorf("do embedding request: %w", err)
 	}
-	defer resp.Body.Close()
-
-	body, err := readNativeReply(resp.Body, resp.ContentLength)
+	body, err := readNativeResponse(ctx, resp)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error reading embed response: %w", err)
 	}
@@ -4001,9 +3993,7 @@ func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addS
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	body, err := readNativeReply(resp.Body, resp.ContentLength)
+	body, err := readNativeResponse(ctx, resp)
 	if err != nil {
 		return nil, err
 	}
@@ -4038,9 +4028,7 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-
-	body, err := readNativeReply(resp.Body, resp.ContentLength)
+	body, err := readNativeResponse(ctx, resp)
 	if err != nil {
 		return "", err
 	}
@@ -4602,8 +4590,15 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 				projector := w.projectorState == "loading" || w.projectorState != "" && string(match[1]) == "reserve_compute_meta"
 				if kind == "model" && w.hasContextBuffers && !projector {
 					// The final model load also replaces fit/probe buffers when
-					// an older payload omits the context construction line.
+					// an older payload omits the context construction line. A
+					// refit can drop a backend entirely; it won't log a zero
+					// to overwrite that backend's previous weight allocation.
 					w.resetContextMemoryLocked()
+					for key := range w.buffers {
+						if key.kind == "model" && key.draft == w.draftLoading && key.component == string(match[1]) {
+							delete(w.buffers, key)
+						}
+					}
 				}
 				group := ""
 				if !projector && (kind == "KV" || kind == "RS") {

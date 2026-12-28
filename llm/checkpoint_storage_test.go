@@ -2,7 +2,9 @@ package llm
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 func newCheckpointStorage(t *testing.T, handle func(http.ResponseWriter, *http.Request, string)) (*llamaServerRunner, *chatCheckpoint) {
@@ -136,6 +140,43 @@ func TestCheckpointDirectRestoreChecksLogicalSize(t *testing.T) {
 	restored, err := s.beginChatCheckpoint(t.Context(), "chat", nil)
 	if err != nil || restored == nil || !restored.restored || restores.Load() != 2 || erases.Load() != 1 {
 		t.Fatalf("short delta restore was not reset before fallback: restores=%d erases=%d err=%v", restores.Load(), erases.Load(), err)
+	}
+}
+
+func TestCheckpointFailedEraseRetiresSingleSlot(t *testing.T) {
+	for _, erase := range []string{"unavailable", "null", `{"error":"busy"}`} {
+		t.Run(erase, func(t *testing.T) {
+			s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, _ string) {
+				switch req.URL.Query().Get("action") {
+				case "restore":
+					http.Error(w, "restore interrupted", http.StatusInternalServerError)
+				case "erase":
+					if erase == "unavailable" {
+						http.Error(w, "busy", http.StatusServiceUnavailable)
+						return
+					}
+					fmt.Fprint(w, erase)
+				default:
+					t.Errorf("unexpected request: %v", req.URL)
+				}
+			})
+			s.sem = semaphore.NewWeighted(1)
+			s.pending, s.cancelPending = context.WithCancel(t.Context())
+			defer s.cancelPending()
+			slot := storeCheckpointTurn(t, c, []byte("verified"), time.Minute)
+			if restored, err := s.beginChatCheckpoint(t.Context(), "chat", nil); err == nil || restored != nil {
+				t.Fatalf("continued after an unconfirmed erase: %+v, %v", restored, err)
+			}
+			if err := s.acquireSlots(t.Context(), 1); !errors.Is(err, errRunnerClosed) || s.pending.Err() == nil {
+				t.Fatalf("unsafe slot was left available: %v", err)
+			}
+			if err := s.Ping(t.Context()); !errors.Is(err, errRunnerClosed) {
+				t.Fatalf("unsafe child still eligible for reuse: %v", err)
+			}
+			if b, err := os.ReadFile(slot); err != nil || string(b) != "verified" {
+				t.Fatalf("transient restore failure lost the verified file: %v", err)
+			}
+		})
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"golang.org/x/sync/semaphore"
@@ -47,6 +49,71 @@ func TestNativeAuxiliaryRequestsStopWithChild(t *testing.T) {
 			}
 			if n := body.closes.Load(); n != 0 {
 				t.Fatalf("sent %d requests to a stale endpoint", n)
+			}
+		})
+	}
+}
+
+func TestNativeErrorRepliesBounded(t *testing.T) {
+	ctx := t.Context()
+	for kind, call := range map[string]func(*llamaServerRunner) error{
+		"tokenize":   func(s *llamaServerRunner) error { _, err := s.Tokenize(ctx, "test"); return err },
+		"detokenize": func(s *llamaServerRunner) error { _, err := s.Detokenize(ctx, []int{1}); return err },
+		"template":   func(s *llamaServerRunner) error { _, err := s.ApplyChatTemplate(ctx, ChatRequest{}); return err },
+		"grammar":    func(s *llamaServerRunner) error { _, err := s.convertSchemaGrammar(ctx, []byte("{}")); return err },
+		"embedding":  func(s *llamaServerRunner) error { _, _, err := s.Embedding(ctx, "test", nil); return err },
+		"batch":      func(s *llamaServerRunner) error { _, _, err := s.EmbeddingBatch(ctx, []string{"test"}); return err },
+		"decision":   func(s *llamaServerRunner) error { _, _, err := s.SystemOne(ctx, nil, nil, nil); return err },
+	} {
+		t.Run(kind, func(t *testing.T) {
+			input := strings.NewReader("diagnostic " + strings.Repeat("x", 128<<10))
+			body := &streamFixtureBody{Reader: input}
+			r := &llamaServerRunner{sem: semaphore.NewWeighted(1),
+				client: &http.Client{Transport: streamFixtureTransport{body: body, status: 503}}}
+			if err := call(r); err == nil || !strings.Contains(err.Error(), "diagnostic") || !strings.Contains(err.Error(), "truncated") {
+				t.Error("missing failure or truncation notice")
+			}
+			if n := int(input.Size()) - input.Len(); n > (64<<10)+1 || body.closes.Load() != 1 || !r.sem.TryAcquire(1) {
+				t.Fatalf("error response read %d bytes, closes=%d, slot unavailable or unbounded", n, body.closes.Load())
+			}
+		})
+	}
+}
+
+func TestNativeErrorLimitPreservesLongPrompts(t *testing.T) {
+	text := strings.Repeat("x", 128<<10)
+	body := &streamFixtureBody{Reader: strings.NewReader(`{"content":"` + text + `"}`)}
+	s := &llamaServerRunner{client: &http.Client{Transport: streamFixtureTransport{body: body, status: 200}}}
+	if got, err := s.Detokenize(t.Context(), []int{1}); err != nil || got != text || body.closes.Load() != 1 {
+		t.Fatalf("long successful reply: length=%d closes=%d err=%v", len(got), body.closes.Load(), err)
+	}
+}
+
+func TestNativeEmbeddingCancellationUnblocksDiagnostic(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			body := &stalledStreamBody{cancel: func() {}, closed: make(chan struct{})}
+			if interrupted {
+				body.cancel = cancel
+			}
+			s := &llamaServerRunner{sem: semaphore.NewWeighted(1),
+				client: &http.Client{Transport: streamFixtureTransport{body: body, status: 503}}}
+			start := time.Now()
+			_, _, err := s.EmbeddingBatch(ctx, []string{"test"})
+			if !s.sem.TryAcquire(1) {
+				t.Fatal("stalled diagnostic retained the inference slot")
+			}
+			if interrupted {
+				if !errors.Is(err, context.Canceled) || time.Since(start) != 0 {
+					t.Fatalf("diagnostic ignored cancellation: %v", err)
+				}
+			} else {
+				var status api.StatusError
+				if !errors.As(err, &status) || status.StatusCode != 503 || time.Since(start) != 2*time.Second {
+					t.Fatalf("stalled diagnostic after %s: %v", time.Since(start), err)
+				}
 			}
 		})
 	}

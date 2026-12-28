@@ -240,13 +240,18 @@ func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action st
 		// capture after this point, even if the independent write fails.
 		close(save.captured)
 	}
-	var out struct {
+	var out *struct {
 		Error   *nativeReplyError `json:"error"`
 		Written int64             `json:"n_written"`
 		Read    int64             `json:"n_read"`
 	}
 	if err = decodeNativeAcknowledgement(res.Body, &out, "slot "+action); err != nil {
 		return 0, err
+	}
+	// Older runners acknowledge erase with {}, but null is never an
+	// acknowledgement. A failed clear must prevent reuse of the child.
+	if out == nil {
+		return 0, fmt.Errorf("slot %s missing acknowledgement", action)
 	}
 	if action == "save" {
 		return out.Written, nil

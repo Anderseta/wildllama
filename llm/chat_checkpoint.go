@@ -334,8 +334,10 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 		}
 		n, err := s.checkpointIO(ctx, "restore", c.maxFile, lock, scratch, digest, 0)
 		if errors.Is(err, errCheckpointWriterActive) {
+			// A timed-out restore still owns the only native slot. Its
+			// scratch file and lock are released when the child exits.
 			release = false
-			return nil, err
+			return nil, errors.Join(err, s.Close())
 		}
 		// Native I/O outlives a cancelled HTTP request. Even a complete
 		// restore must relinquish the slot if its owner has gone away.
@@ -353,7 +355,9 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 				if errors.Is(clearErr, errCheckpointWriterActive) {
 					release = false
 				}
-				return nil, fmt.Errorf("reset failed chat restore: %w", clearErr)
+				// As with an image handoff, a failed reset leaves unknown
+				// state. Retire this child before releasing the single slot.
+				return nil, errors.Join(fmt.Errorf("reset failed chat restore: %w", clearErr), s.Close())
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, err

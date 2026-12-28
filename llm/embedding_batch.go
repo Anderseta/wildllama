@@ -53,15 +53,15 @@ func (s *llamaServerRunner) batchJSON(ctx context.Context, route string, input a
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
 	if response.StatusCode >= 400 {
-		body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+		body, err := readNativeResponse(ctx, response)
 		if err != nil {
 			return err
 		}
 		status, message := normalizeEmbeddingError(response.StatusCode, body)
 		return api.StatusError{StatusCode: status, ErrorMessage: message}
 	}
+	defer response.Body.Close()
 	return decode(response)
 }
 

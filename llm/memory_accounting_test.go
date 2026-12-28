@@ -77,6 +77,37 @@ func TestMemoryAccountingReplacesContextWorkspaces(t *testing.T) {
 	}
 }
 
+func TestMemoryAccountingReplacesRefittedWeights(t *testing.T) {
+	const mib = 1 << 20
+	runner, w := kvRuntimeFixture()
+	runner.gpus = []ml.DeviceInfo{{Name: "CUDA0"}, {Name: "CUDA1"}}
+	_, _ = io.WriteString(w, "load_tensors: CUDA0 model buffer size = 512.00 MiB\n"+
+		"load_tensors: CPU_Mapped model buffer size = 1024.00 MiB\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 32.00 MiB\n"+
+		"wildllama_mmproj state=loading\n"+
+		"load_tensors: CPU model buffer size = 16.00 MiB\n"+
+		"wildllama_mmproj state=loaded\n")
+	// Only a new weight load retires the old mappings. Recreating the
+	// context on the same model must retain its weights.
+	_, _ = io.WriteString(w, "llama_context: constructing llama_context\n"+
+		"llama_memory_recurrent: CUDA0 RS buffer size = 24.00 MiB\n")
+	if total, gpu := runner.MemorySize(); total != (512+1024+16+24)*mib || gpu != (512+24)*mib {
+		t.Fatalf("context-only reset: %d/%d MiB", total/mib, gpu/mib)
+	}
+	_, _ = io.WriteString(w, "load_tensors: CUDA1 model buffer size = 1500.00 MiB\n"+
+		"load_tensors: CPU model buffer size = 36.00 MiB\n"+
+		"llama_kv_cache: CUDA1 KV buffer size = 8.00 MiB\n")
+	if total, gpu := runner.MemorySize(); total != (1500+36+16+8)*mib || gpu != (1500+8)*mib {
+		t.Fatalf("refitted weights: %d/%d MiB", total/mib, gpu/mib)
+	}
+	if got := runner.RuntimeMemory(); got.Host.WeightsBytes != (36+16)*mib || got.GPU.WeightsBytes != 1500*mib {
+		t.Fatalf("stale probe weights: %+v", got)
+	}
+	if devices := runner.GetDeviceInfos(t.Context()); len(devices) != 1 || devices[0].Name != "CUDA1" {
+		t.Fatalf("obsolete device after refit: %+v", devices)
+	}
+}
+
 func TestMemoryAccountingDelayedGrowthAndReset(t *testing.T) {
 	runner, w := kvRuntimeFixture()
 	_, _ = io.WriteString(w, "llama_kv_cache: CUDA0 KV buffer size = 32.00 MiB\n")

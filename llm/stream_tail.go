@@ -5,21 +5,9 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
-
-// Cancellation must break a pending Read even on transports that do not
-// interrupt it themselves. The timer and normal exit share the same Close.
-func streamBodyCloser(ctx context.Context, body io.Closer) func() error {
-	closeBody := sync.OnceValue(body.Close)
-	stop := context.AfterFunc(ctx, func() { _ = closeBody() })
-	return func() error {
-		stop()
-		return closeBody()
-	}
-}
 
 // Allow normal backend cleanup (callbacks may immediately tokenize), without
 // letting a completed SSE response hold its slot until the caller times out.
@@ -45,25 +33,10 @@ func closeTerminalStream(ctx context.Context, closeBody func() error, body io.Re
 	return err
 }
 
-// A failed HTTP request is already terminal. Bound diagnostic size and time
-// even if the local runner leaves the connection open or truncates the body.
-func (s *llamaServerRunner) streamHTTPError(ctx context.Context, res *http.Response, closeBody func() error, memoryVersion uint64) error {
-	const maxDetails = 64 << 10
-	timer := time.AfterFunc(2*time.Second, func() { _ = closeBody() })
-	defer timer.Stop()
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxDetails+1))
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if len(body) > maxDetails {
-		body = append(body[:maxDetails], "\n[runner error details truncated]"...)
-	}
-	if len(body) == 0 {
-		message := http.StatusText(res.StatusCode)
-		if err != nil {
-			message += ": " + err.Error()
-		}
-		return s.runtimeStreamError(message, memoryVersion, res.StatusCode)
+func (s *llamaServerRunner) streamHTTPError(ctx context.Context, res *http.Response, memoryVersion uint64) error {
+	body, err := readNativeResponse(ctx, res)
+	if err != nil {
+		return err
 	}
 	return s.runtimeStreamBodyError(body, memoryVersion, res.StatusCode)
 }
