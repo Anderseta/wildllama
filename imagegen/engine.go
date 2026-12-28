@@ -299,6 +299,43 @@ func ValidateRequest(p Profile, r Request) error {
 	return err
 }
 
+// ValidateCapabilities checks the selected runtime without opening inputs or
+// allocating a runner. The queue can repeat this check before suspending text
+// if the installed runtime changed while the request was waiting.
+func (status RunnerStatus) ValidateCapabilities(p Profile, r Request) error {
+	if r.Video != nil {
+		if p.Tokenizer != "" && !status.WanExtendedUMT5Supported {
+			return errors.New("atualize o motor de mídia do Wildllama para usar o vocabulário estendido do UMT5")
+		}
+		if p.IsMiniMaxVideo() {
+			if err := r.Video.ValidateMiniMaxAttention(status); err != nil {
+				return err
+			}
+		} else if err := r.Video.ValidateWanAttention(status); err != nil {
+			return err
+		}
+		if r.Video.History != nil && !status.MiniMaxVideoHistory {
+			return errors.New("atualize o motor MiniMax para continuar um vídeo")
+		}
+		if r.Video.LongEnabled() && r.Video.WindowPrompts != nil && !status.MiniMaxWindowPrompts {
+			return errors.New("atualize o motor de mídia para usar o roteiro por janela")
+		}
+		if r.Video.LongEnabled() && !status.MiniMaxVideoWindows {
+			return errors.New("atualize o motor de mídia para habilitar vídeo longo no MiniMax")
+		}
+	}
+	if p.IsWanRapid() && !status.WanVideoStagingSupported {
+		return errors.New("atualize o motor de mídia do Wildllama para habilitar a geração Wan por etapas")
+	}
+	if p.UsesMOSSEdit() && len(r.ReferenceImages) > 0 && !status.MOSSEditSupported {
+		return errors.New("the image runner does not support MOSS edits")
+	}
+	if r.Inpaint != nil && r.Inpaint.Crop && !status.InpaintCropSupported {
+		return errors.New("the installed image runner does not support cropped inpainting")
+	}
+	return nil
+}
+
 func prepareImageRequest(p Profile, r Request) (Profile, *image.Gray, error) {
 	if r.Series != nil {
 		if err := r.Series.validateCounts(); err != nil {
@@ -646,32 +683,8 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		video.WindowPrompts = slices.Clone(video.WindowPrompts)
 		r.Video = &video
 	}
-	if r.Video != nil && p.Tokenizer != "" && !runnerStatus.WanExtendedUMT5Supported {
-		return Result{}, errors.New("update the Wildllama media runtime to use an extended Wan UMT5 vocabulary")
-	}
-	if r.Video != nil && p.IsMiniMaxVideo() {
-		if err := r.Video.ValidateMiniMaxAttention(runnerStatus); err != nil {
-			return Result{}, err
-		}
-	} else if r.Video != nil {
-		if err := r.Video.ValidateWanAttention(runnerStatus); err != nil {
-			return Result{}, err
-		}
-	}
-	if r.Video != nil && r.Video.History != nil && !runnerStatus.MiniMaxVideoHistory {
-		return Result{}, errors.New("atualize o motor MiniMax para continuar um vídeo")
-	}
-	if r.Video.LongEnabled() && r.Video.WindowPrompts != nil && !runnerStatus.MiniMaxWindowPrompts {
-		return Result{}, errors.New("atualize o motor de mídia para usar o roteiro por janela")
-	}
-	if r.Video.LongEnabled() && !runnerStatus.MiniMaxVideoWindows {
-		return Result{}, errors.New("atualize o motor de mídia para usar vídeo longo do MiniMax")
-	}
-	if p.IsWanRapid() && !runnerStatus.WanVideoStagingSupported {
-		return Result{}, errors.New("update the Wildllama media runtime to enable staged Wan video generation")
-	}
-	if p.UsesMOSSEdit() && len(r.ReferenceImages) > 0 && !runnerStatus.MOSSEditSupported {
-		return Result{}, errors.New("the image runner does not support MOSS edits")
+	if err := runnerStatus.ValidateCapabilities(p, r); err != nil {
+		return Result{}, err
 	}
 	p, mask, err := prepareImageRequest(p, r)
 	if err != nil {
@@ -679,9 +692,6 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	var original image.Point
 	if r.Inpaint != nil && r.Inpaint.Crop {
-		if !runnerStatus.InpaintCropSupported {
-			return Result{}, errors.New("the installed image runner does not support cropped inpainting")
-		}
 		cfg, err := referenceImageConfig(r.ReferenceImages[0])
 		if err != nil {
 			return Result{}, err

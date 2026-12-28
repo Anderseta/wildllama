@@ -199,7 +199,7 @@ func TestWanReferenceCopiesShareLifetime(t *testing.T) {
 
 func TestWanCheckpointRoundTrip(t *testing.T) {
 	for _, step := range []int{1, 2} {
-		const size = 1024
+		const size = 65536 + 1024
 		m := newWanReference(16 + 2*size)
 		if m.view == nil {
 			t.Fatal("shared mapping unavailable")
@@ -217,6 +217,13 @@ func TestWanCheckpointRoundTrip(t *testing.T) {
 		}
 		if err := c.Save(p); err != nil {
 			t.Fatal(err)
+		}
+		if err := c.VerifySaved(p, size, 4); err != nil {
+			t.Fatal(err)
+		}
+		c.seed++
+		if err := c.VerifySaved(p, size, 4); err == nil {
+			t.Fatal("accepted another generation with the same step")
 		}
 		c.Close()
 		saved, err := SavedVideoStep(p, size, 4)

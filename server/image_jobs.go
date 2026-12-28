@@ -729,26 +729,10 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			return fmt.Errorf("%s Para continuar sem CUDA, habilite a tentativa na CPU nas opções de vídeo.", cpuReason)
 		}
 	}
+	if err := status.ValidateCapabilities(profile, input); err != nil {
+		return err
+	}
 	if job.Video != nil {
-		if profile.Tokenizer != "" && !status.WanExtendedUMT5Supported {
-			return errors.New("atualize o motor de mídia do Wildllama para usar o vocabulário estendido do UMT5")
-		}
-		if profile.IsWanRapid() && !status.WanVideoStagingSupported {
-			return errors.New("atualize o motor de mídia do Wildllama para habilitar a geração Wan por etapas")
-		}
-		if profile.IsMiniMaxVideo() {
-			if err := job.Video.ValidateMiniMaxAttention(status); err != nil {
-				return err
-			}
-		} else if err := job.Video.ValidateWanAttention(status); err != nil {
-			return err
-		}
-		if job.Video.WindowPrompts != nil && !status.MiniMaxWindowPrompts {
-			return errors.New("atualize o motor de mídia para usar o roteiro por janela")
-		}
-		if job.Video.LongEnabled() && !status.MiniMaxVideoWindows {
-			return errors.New("atualize o motor de mídia para habilitar vídeo longo no MiniMax")
-		}
 		if profile.IsMiniMaxVideo() && status.MiniMaxLiveProjection &&
 			(job.Video.LongEnabled() || status.MiniMaxNormalProjection) {
 			// Optional, independent from the checkpoint. If shared memory is
@@ -1337,8 +1321,9 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "Atualize o runtime de imagem do Wildllama para gerar uma fila com prompts diferentes."})
 		return
 	}
-	if profile.UsesMOSSEdit() && len(generation.ReferenceAssetIDs) > 0 && !status.MOSSEditSupported {
-		c.JSON(400, gin.H{"error": "the image runner does not support MOSS edits"})
+	features := imagegen.Request{Inpaint: request.Inpaint, ReferenceImages: generation.ReferenceAssetIDs}
+	if err := status.ValidateCapabilities(generation.Profile.Profile, features); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
 	job, err := v.enqueue(&imageJob{Kind: "generate", RequestID: request.RequestID, SessionID: request.SessionID, ProfileID: profile.ID, ModelID: profile.ModelID, Request: request, Config: config, Profile: profile, Fingerprint: fingerprint, Generation: generation, ParentAssetID: parent})

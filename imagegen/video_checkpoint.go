@@ -187,6 +187,39 @@ func SavedVideoStep(path string, size int64, steps int) (int, error) {
 	return int(h.Step), f.Close()
 }
 
+// VerifySaved checks the last durable copy before shutdown drops the live
+// mapping. The writer must have joined. A step number alone cannot identify
+// a generation or detect a damaged payload. Avoid a second latent mapping.
+func (c *VideoCheckpoint) VerifySaved(path string, size int64, steps int) error {
+	f, h, err := openVideoCheckpoint(path, size, steps)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if c.Step() != int(h.Step) || c.seed != h.Seed || c.size != 16+2*size || c.memory.view == nil {
+		return errors.New("o passo salvo ou a seed não corresponde à geração original")
+	}
+	return c.memory.view(int(c.size), func(data []byte) error {
+		offset := 16 + int64(h.Step%2)*size
+		payload := data[offset : offset+size]
+		if publication(data) != h.Step || binary.LittleEndian.Uint32(data[4:]) != h.Signature || checkpointCRC(h, payload) != h.Checksum {
+			return errors.New("o estado salvo do vídeo difere da etapa em memória")
+		}
+		buf := make([]byte, min(len(payload), 64<<10))
+		for len(payload) > 0 {
+			chunk := buf[:min(len(buf), len(payload))]
+			if _, err := io.ReadFull(f, chunk); err != nil {
+				return err
+			}
+			if !bytes.Equal(chunk, payload[:len(chunk)]) {
+				return errors.New("o passo de vídeo salvo está corrompido")
+			}
+			payload = payload[len(chunk):]
+		}
+		return nil
+	})
+}
+
 func LoadVideoCheckpoint(path string, size int64, steps int) (*VideoCheckpoint, error) {
 	f, h, err := openVideoCheckpoint(path, size, steps)
 	if err != nil {

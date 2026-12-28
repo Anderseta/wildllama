@@ -129,6 +129,19 @@ func (j *imageJob) resumeVoice() ([]byte, error) {
 	return sample, nil
 }
 
+// Pausing and shutdown cancel the job before its last write. Keep the
+// configured disk reserve even though cancellation must not abort the save.
+func (j *imageJob) checkResumeWrite(path string, incoming int64) error {
+	if path == "" {
+		return errors.New("local de retomada indisponível")
+	}
+	if err := imageWriteAllowed(filepath.Dir(path)); err != nil {
+		return err
+	}
+	ctx := imagegen.WithDiskReserve(context.Background(), j.Config.MinFreeDiskMiB)
+	return imagegen.CheckDiskSpace(ctx, path, incoming)
+}
+
 func (j *imageJob) saveResumeVoice() error {
 	if j.VoiceDigest == "" || j.voiceReference == nil {
 		return nil
@@ -142,11 +155,10 @@ func (j *imageJob) saveResumeVoice() error {
 	if _, err := stored.resumeVoice(); err == nil {
 		return nil
 	}
-	dir := filepath.Dir(path)
-	if err := imageWriteAllowed(dir); err != nil {
+	if err := j.checkResumeWrite(path+".voice", int64(len(j.voiceReference))); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(path+".voice.partial", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -306,23 +318,17 @@ func (v *imageService) longVideoSaver(job *imageJob) func(*imagegen.VideoCheckpo
 	original := *job
 	v.mu.Unlock()
 	path := original.videoCheckpointPath()
-	ctx := context.WithoutCancel(original.ctx)
 	voiceReady := original.VoiceDigest == ""
 	last := original.diskStep
 	return func(cp *imagegen.VideoCheckpoint) {
 		if cp.Step() <= last {
 			return
 		}
-		var err error
-		if path == "" {
-			err = errors.New("local de retomada indisponível")
-		} else if err = imageWriteAllowed(filepath.Dir(path)); err == nil {
-			bytes := original.latentSize() + 32
-			if !voiceReady {
-				bytes += int64(len(original.voiceReference))
-			}
-			err = imagegen.CheckDiskSpace(ctx, path, bytes)
+		bytes := original.latentSize() + 32
+		if !voiceReady {
+			bytes += int64(len(original.voiceReference))
 		}
+		err := original.checkResumeWrite(path, bytes)
 		if err == nil && !voiceReady {
 			if original.voiceReference == nil {
 				err = errors.New("amostra de voz original indisponível")
@@ -360,8 +366,24 @@ func (v *imageService) saveVideoCheckpoints() error {
 			continue
 		}
 		n := job.checkpoint.Step()
+		path := job.videoCheckpointPath()
+		if n > 0 && n == job.diskStep {
+			// The file may have disappeared since the asynchronous writer
+			// acknowledged it. Never free the sole surviving copy on shutdown.
+			err := job.checkpoint.VerifySaved(path, job.latentSize(), job.Video.CheckpointUnits(job.Generation.Profile.Steps))
+			if errors.Is(err, os.ErrNotExist) {
+				job.diskStep = 0
+			} else if err != nil {
+				failures = errors.Join(failures, fmt.Errorf("verificar o passo salvo do vídeo: %w", err))
+				continue
+			}
+		}
 		if n > job.diskStep {
-			if err := job.checkpoint.Save(job.videoCheckpointPath()); err != nil {
+			if err := job.checkResumeWrite(path, job.latentSize()+32); err != nil {
+				failures = errors.Join(failures, err)
+				continue
+			}
+			if err := job.checkpoint.Save(path); err != nil {
 				failures = errors.Join(failures, err)
 				continue
 			}

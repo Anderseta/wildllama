@@ -173,6 +173,40 @@ func TestImageExclusiveRestoresExactProfileAfterChildClose(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestImageCroppedEditChecksRunnerAtAdmissionAndDispatch(t *testing.T) {
+	_, svc, router, events, runner := newImageTestService(t)
+	svc.workerStarted = true // hold the admitted job while the runtime changes
+	vision := filepath.Join(svc.root, "vision.gguf")
+	require.NoError(t, os.WriteFile(vision, append([]byte("GGUF"), make([]byte, 20)...), 0600))
+	svc.config.Profiles[0].VisionEncoder = vision
+	var original bytes.Buffer
+	require.NoError(t, png.Encode(&original, image.NewRGBA(image.Rect(0, 0, 128, 128))))
+	uploaded := imageTestHTTP(router, "POST", imageUploadURI("reference", ""), original.Bytes(), "image/png")
+	asset, _ := imageUploadedResponse(t, uploaded)
+	require.NotEmpty(t, asset.AssetID)
+	req, _ := maskedBatchFixture(t)
+	req.Items = nil
+	req.ReferenceImages[0], req.Inpaint.AssetID, req.Inpaint.Crop = asset.AssetID, asset.AssetID, true
+	body, err := json.Marshal(req)
+	require.NoError(t, err)
+	submit := func() *httptest.ResponseRecorder {
+		return imageTestHTTP(router, "POST", "/api/images/jobs", body, "application/json")
+	}
+	rejected := submit()
+	require.Equal(t, 400, rejected.Code)
+	require.Contains(t, rejected.Body.String(), "cropped inpainting")
+	require.Empty(t, svc.jobs)
+
+	runner.status = &imagegen.RunnerStatus{Ready: true, InpaintCropSupported: true}
+	accepted := submit()
+	require.Equal(t, 202, accepted.Code, accepted.Body.String())
+	require.Len(t, svc.queue, 1)
+	runner.status.InpaintCropSupported = false
+	require.ErrorContains(t, svc.generate(<-svc.queue), "cropped inpainting")
+	require.NotContains(t, events.snapshot(), "suspend_text")
+	require.NotContains(t, events.snapshot(), "run_image")
+}
+
 func TestImageWorkerStartTimestampRemainsStableAfterCompletion(t *testing.T) {
 	_, service, router, _, runner := newImageTestService(t)
 	runner.entered = make(chan struct{})

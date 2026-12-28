@@ -303,6 +303,25 @@ func TestWanVideoConfigReportsAvailableAttention(t *testing.T) {
 	}
 }
 
+func TestVideoHistoryUnsupportedPreservesTextAndSource(t *testing.T) {
+	_, svc, _, events, runner := newImageTestService(t)
+	runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxVideoWindows: true}
+	job := pausedVideoFixture(svc.root, "attempt", "clip")
+	profile := job.Generation.Profile
+	weights := svc.config.Profiles[0].DiffusionModel
+	profile.DiffusionModel, profile.TextEncoder, profile.VAE, profile.AudioVAE = weights, weights, weights, weights
+	path := preparedVideoFixture(t, svc.root, job.Video.History.ID)
+	require.NoError(t, writeImageJSON(path+".json", imagegen.VideoSource{
+		ID: job.Video.History.ID, Width: profile.Width, Height: profile.Height, Frames: job.Video.History.Frames,
+	}))
+	job.Profile, job.Config, job.ctx = profile, cloneImageConfig(svc.config), svc.ctx
+	job.Status, job.Request.Prompt = "running", "a forest"
+	require.ErrorContains(t, svc.generate(job), "continuar um vídeo")
+	require.Equal(t, []string{"close_image"}, events.snapshot())
+	require.Nil(t, job.checkpoint)
+	require.FileExists(t, path)
+}
+
 func TestWanVideoUnavailableSagePreservesText(t *testing.T) {
 	_, service, _, events, runner := newImageTestService(t)
 	runner.status = &imagegen.RunnerStatus{Ready: true, WanVideoStagingSupported: true}
@@ -317,6 +336,63 @@ func TestWanVideoUnavailableSagePreservesText(t *testing.T) {
 	}
 	require.ErrorContains(t, service.generate(job), "SageAttention FP8")
 	require.Equal(t, []string{"close_image"}, events.snapshot())
+}
+
+func TestVideoShutdownRetainsOnlyCheckpointUntilDiskWriteSucceeds(t *testing.T) {
+	server, svc, _, _, _ := newImageTestService(t)
+	job := pausedVideoFixture(svc.root, "preserved", "unused")
+	job.Video.History = nil
+	job.Generation.Profile.Width, job.Generation.Profile.Height = 64, 64
+	writeQueueHistoryStep(t, job)
+	job.discoverSavedStep()
+	require.Equal(t, 1, job.diskStep)
+	path := job.videoCheckpointPath()
+	cp, err := imagegen.LoadVideoCheckpoint(path, job.latentSize(), job.Video.Windows())
+	require.NoError(t, err)
+	defer cp.Close()
+	job.checkpoint = cp
+	svc.jobs = []*imageJob{job}
+	svc.persistImageJobStateLocked(job)
+	// A matching step and length do not guarantee the data survived.
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	saved[len(saved)-1] ^= 1
+	require.NoError(t, os.WriteFile(path, saved, 0600))
+	require.ErrorContains(t, server.shutdownMedia(), "corrompido")
+	require.False(t, svc.closed)
+	require.Equal(t, 1, job.checkpoint.Step())
+	require.Equal(t, 1, job.diskStep)
+	require.NoError(t, os.Remove(path))
+
+	// A previous disk acknowledgement cannot authorize discarding RAM, and
+	// the shutdown retry must honor the same free-space reserve as generation.
+	job.Config.MinFreeDiskMiB = 1 << 30
+	require.ErrorIs(t, server.shutdownMedia(), imagegen.ErrInsufficientDiskSpace)
+	require.False(t, svc.closed)
+	require.Equal(t, 1, job.resumableStep())
+	require.Zero(t, job.diskStep)
+	require.NoFileExists(t, path)
+	job.Config.MinFreeDiskMiB = 0
+	require.NoError(t, server.shutdownMedia())
+	require.Nil(t, job.checkpoint)
+	require.Equal(t, 1, job.diskStep)
+	reloaded, err := imagegen.LoadVideoCheckpoint(path, job.latentSize(), job.Video.Windows())
+	require.NoError(t, err)
+	defer reloaded.Close()
+	require.Equal(t, 1, reloaded.Step())
+}
+
+func TestVideoPauseVoiceHonorsDiskReserve(t *testing.T) {
+	job := pausedVideoFixture(t.TempDir(), "voice", "unused")
+	job.voiceReference = []byte("synthetic voice")
+	job.VoiceDigest = videoVoiceDigest(job.voiceReference)
+	job.Config.MinFreeDiskMiB = 1 << 30
+	require.ErrorIs(t, job.saveResumeVoice(), imagegen.ErrInsufficientDiskSpace)
+	require.NoFileExists(t, job.videoCheckpointPath()+".voice")
+	job.Config.MinFreeDiskMiB = 0
+	require.NoError(t, job.saveResumeVoice())
+	job.Config.MinFreeDiskMiB = 1 << 30
+	require.NoError(t, job.saveResumeVoice(), "an existing verified sample needs no new disk allocation")
 }
 
 func TestVideoResumeRejectsDifferentValidCheckpoint(t *testing.T) {
