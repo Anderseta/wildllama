@@ -252,6 +252,41 @@ func TestClientRedirectMustPreserveOperation(t *testing.T) {
 	}
 }
 
+func TestClientErrorFrameWithoutMessage(t *testing.T) {
+	for _, frame := range []string{`{"error":""}`, `{"error":"  ","done":true}`} {
+		wire := `{"message":{"content":"first"}}` + "\n" + frame + "\n" + `{"done":true}`
+		body := &transportTestBody{reader: strings.NewReader(wire)}
+		var frames []ChatResponse
+		err := transportTestClient(200, body).Chat(t.Context(), &ChatRequest{}, func(r ChatResponse) error {
+			frames = append(frames, r)
+			return nil
+		})
+		if err == nil || strings.TrimSpace(err.Error()) == "" || len(frames) != 1 || frames[0].Message.Content != "first" || !body.closed {
+			t.Errorf("frame %s: err=%v frames=%+v closed=%t", frame, err, frames, body.closed)
+		}
+	}
+}
+
+func TestClientResultErrorEnvelope(t *testing.T) {
+	for _, tc := range []struct{ wire, want string }{
+		{`{"error":""}`, "server returned an error without a message"},
+		{`{"e\u0072ror":"disk full"}`, "disk full"},
+		{`{"status":"success","\u0065rror":"failed"}`, "failed"},
+		{`{"status":"success","erro\u0072":"failed"}`, "failed"},
+		{`{"eRror":"disk full"}`, "disk full"},
+	} {
+		body := &transportTestBody{reader: strings.NewReader(tc.wire)}
+		result, err := transportTestClient(200, body).Copy(t.Context(), &CopyRequest{})
+		if result != nil || err == nil || err.Error() != tc.want || !body.closed {
+			t.Errorf("result %s: result=%+v err=%v closed=%t", tc.wire, result, err, body.closed)
+		}
+	}
+	body := &transportTestBody{reader: strings.NewReader(`{"error":null,"status":"success"}`)}
+	if result, err := transportTestClient(200, body).Copy(t.Context(), &CopyRequest{}); err != nil || result == nil || result.Status != "success" {
+		t.Errorf("null error: result=%+v err=%v", result, err)
+	}
+}
+
 func TestClientAcknowledgementErrorJSON(t *testing.T) {
 	for _, operation := range []string{"list", "copy", "delete", "blob"} {
 		t.Run(operation, func(t *testing.T) {

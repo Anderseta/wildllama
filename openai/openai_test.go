@@ -487,6 +487,32 @@ func TestNewError(t *testing.T) {
 	}
 }
 
+func TestChatAnonymousToolCalls(t *testing.T) {
+	r := api.ChatResponse{Done: true, DoneReason: "stop", Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{
+		{Function: api.ToolCallFunction{Name: "first"}},
+		{ID: "  ", Function: api.ToolCallFunction{Name: "second", Index: 1}},
+	}}}
+	for _, calls := range [][]ToolCall{
+		ToChatCompletion("chat", r).Choices[0].Message.ToolCalls,
+		ToStreamChunks("chat", r, true)[0].Choices[0].Delta.ToolCalls,
+	} {
+		if len(calls) != 2 || strings.TrimSpace(calls[0].ID) == "" || strings.TrimSpace(calls[1].ID) == "" || calls[0].ID == calls[1].ID {
+			t.Fatalf("expected distinct IDs, got %+v", calls)
+		}
+		chat, err := FromChatRequest(ChatCompletionRequest{Messages: []Message{
+			{Role: "assistant", ToolCalls: calls},
+			{Role: "tool", ToolCallID: calls[1].ID, Content: "two"},
+			{Role: "tool", ToolCallID: calls[0].ID, Content: "one"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(chat.Messages) != 3 || chat.Messages[1].ToolName != "second" || chat.Messages[2].ToolName != "first" {
+			t.Fatalf("tool results associated with wrong calls: %+v", chat.Messages)
+		}
+	}
+}
+
 func TestToToolCallsPreservesIDs(t *testing.T) {
 	original := []api.ToolCall{
 		{

@@ -2,10 +2,36 @@ package server
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
 )
+
+// Older backends can rely on indices alone. Assign IDs only once the
+// entire batch is confirmed, without changing any runner-owned slices.
+func ensureToolCallIDs(calls []api.ToolCall) []api.ToolCall {
+	var used map[string]bool
+	for i := range calls {
+		if strings.TrimSpace(calls[i].ID) != "" {
+			continue
+		}
+		if used == nil {
+			calls = slices.Clone(calls)
+			used = make(map[string]bool, len(calls))
+			for _, call := range calls {
+				used[call.ID] = true
+			}
+		}
+		id := toolCallId()
+		for used[id] {
+			id = toolCallId()
+		}
+		calls[i].ID, used[id] = id, true
+	}
+	return calls
+}
 
 // Both chat paths may parse calls before the last argument or the final
 // transport status arrives. Stream text immediately, keep just the calls and
@@ -49,6 +75,7 @@ func (d *chatDelivery) finish(ctx context.Context, ch chan<- any, success bool) 
 		return
 	}
 	if success && d.final.DoneReason != "" {
+		d.final.Message.ToolCalls = ensureToolCallIDs(d.final.Message.ToolCalls)
 		sendResponse(ctx, ch, d.final)
 	} else if d.final.Message.Content != "" || d.final.Message.Thinking != "" {
 		// Preserve the final piece of visible output on a late failure.

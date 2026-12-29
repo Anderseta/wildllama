@@ -59,6 +59,8 @@ func TestGenerateKeepsEarlyToolCalls(t *testing.T) {
 		}
 		if w.Code != http.StatusOK || !done || len(calls) != 2 || calls[0].Function.Name != "first" || calls[1].Function.Name != "second" {
 			t.Errorf("stream=%v status=%d done=%v calls=%+v", stream, w.Code, done, calls)
+		} else if calls[0].ID == "" || calls[1].ID == "" || calls[0].ID == calls[1].ID {
+			t.Errorf("stream=%v missing distinct tool call IDs: %+v", stream, calls)
 		}
 	}
 }

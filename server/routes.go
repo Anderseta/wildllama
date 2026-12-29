@@ -863,6 +863,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				final.Context, err = r.Tokenize(streamCtx, prompt+sb.String())
 			}
 			if err == nil {
+				final.ToolCalls = ensureToolCallIDs(final.ToolCalls)
 				sendResponse(streamCtx, ch, final)
 				return
 			}

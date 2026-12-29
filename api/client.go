@@ -204,19 +204,45 @@ func (c *Client) request(ctx context.Context, method, path string, reqData any, 
 
 var errEmptyResponse = fmt.Errorf("empty JSON response: %w", io.ErrUnexpectedEOF)
 
+// Skip a second JSON pass over large embeddings and model metadata unless
+// a key might match "error". encoding/json accepts case variants and Unicode
+// escapes. Leave nesting and the actual key comparison to the decoder.
+func mayContainResultError(body []byte) bool {
+	const key = `"error"`
+	for {
+		i := bytes.IndexByte(body, '"')
+		if i < 0 || len(body)-i < len(key) {
+			return false
+		}
+		prefix := body[i : i+len(key)]
+		switch prefix[1] {
+		case 'e', 'E', '\\':
+			if bytes.EqualFold(prefix, []byte(key)) || bytes.Contains(prefix, []byte(`\u`)) {
+				return true
+			}
+		}
+		body = body[i+1:]
+	}
+}
+
 // A proxy can preserve the API error document while rewriting the status to
 // 200. Only an error at the top level applies to the operation.
 func checkResultError(body []byte) error {
 	var envelope struct {
-		Error string `json:"error"`
+		Error *string `json:"error"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return err
+		return fmt.Errorf("invalid JSON response: %w", err)
 	}
-	if envelope.Error != "" {
-		return errors.New(envelope.Error)
+	if envelope.Error == nil {
+		return nil
 	}
-	return nil
+	// A runner can fail without a diagnostic. Never deliver that frame as
+	// a token or let a subsequent success marker hide the failure.
+	if strings.TrimSpace(*envelope.Error) == "" {
+		return errors.New("server returned an error without a message")
+	}
+	return errors.New(*envelope.Error)
 }
 
 func drainAcknowledgement(resp *http.Response) error {
@@ -293,8 +319,7 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 	if bytes.Equal(respBody, []byte("null")) {
 		return errors.New("expected JSON result, received null")
 	}
-	// Avoid a second JSON pass over large embeddings and model metadata.
-	if bytes.Contains(respBody, []byte(`"error"`)) {
+	if mayContainResultError(respBody) {
 		if err := checkResultError(respBody); err != nil {
 			return err
 		}
@@ -408,14 +433,8 @@ func visitOperationFrame(frame []byte, fn func([]byte) error) error {
 		const previewLimit = 1024
 		return fmt.Errorf("expected a JSON object in response: %s", frame[:min(len(frame), previewLimit)])
 	}
-	var envelope struct {
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(frame, &envelope); err != nil {
-		return fmt.Errorf("invalid JSON response: %w", err)
-	}
-	if envelope.Error != "" {
-		return errors.New(envelope.Error)
+	if err := checkResultError(frame); err != nil {
+		return err
 	}
 	return fn(frame)
 }

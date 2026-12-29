@@ -3,6 +3,7 @@ package openai
 
 import (
 	"cmp"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -326,6 +327,11 @@ func ToToolCalls(tc []api.ToolCall) []ToolCall {
 	toolCalls := make([]ToolCall, len(tc))
 	for i, tc := range tc {
 		toolCalls[i].ID = tc.ID
+		// Legacy runners may only supply an index. Clients need a call ID
+		// to pair the tool result with this call in the next request.
+		if strings.TrimSpace(tc.ID) == "" {
+			toolCalls[i].ID = "call_" + rand.Text()
+		}
 		toolCalls[i].Type = "function"
 		toolCalls[i].Function.Name = tc.Function.Name
 		toolCalls[i].Index = tc.Function.Index

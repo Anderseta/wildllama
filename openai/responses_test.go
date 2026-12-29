@@ -2206,6 +2206,60 @@ func TestResponsesStreamConverter_TextOnly(t *testing.T) {
 	}
 }
 
+func TestResponsesAnonymousToolCalls(t *testing.T) {
+	r := api.ChatResponse{Done: true, Message: api.Message{ToolCalls: []api.ToolCall{
+		{Function: api.ToolCallFunction{Name: "first"}},
+		{Function: api.ToolCallFunction{Name: "second", Index: 1}},
+	}}}
+	checkReplay := func(items []ResponsesOutputItem) {
+		t.Helper()
+		if len(items) != 2 || items[0].CallID == "" || items[1].CallID == "" || items[0].CallID == items[1].CallID {
+			t.Fatalf("expected two distinct call IDs, got %+v", items)
+		}
+		wire, err := json.Marshal([]any{items[0], items[1],
+			ResponsesFunctionCallOutput{Type: "function_call_output", CallID: items[1].CallID, Output: "two"},
+			ResponsesFunctionCallOutput{Type: "function_call_output", CallID: items[0].CallID, Output: "one"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var input ResponsesInput
+		if err := json.Unmarshal(wire, &input); err != nil {
+			t.Fatal(err)
+		}
+		chat, err := FromResponsesRequest(ResponsesRequest{Input: input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := chat.Messages
+		if len(m) != 3 || len(m[0].ToolCalls) != 2 || m[0].ToolCalls[0].ID != m[2].ToolCallID || m[0].ToolCalls[1].ID != m[1].ToolCallID {
+			t.Fatalf("lost tool associations on replay: %+v", m)
+		}
+	}
+	checkReplay(ToResponse("model", "resp", "msg", r, ResponsesRequest{}).Output)
+	events := NewResponsesStreamConverter("resp", "msg", "model", ResponsesRequest{}).Process(r)
+	var terminal ResponsesResponse
+	wire, err := json.Marshal(events[len(events)-1].Data.(map[string]any)["response"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(wire, &terminal); err != nil {
+		t.Fatal(err)
+	}
+	checkReplay(terminal.Output)
+	for _, event := range events {
+		if event.Event == "response.output_item.added" || event.Event == "response.output_item.done" {
+			data := event.Data.(map[string]any)
+			if data["item"].(map[string]any)["call_id"] != terminal.Output[data["output_index"].(int)].CallID {
+				t.Fatalf("call ID changed during streaming: %+v", event)
+			}
+		}
+	}
+	if r.Message.ToolCalls[0].ID != "" || r.Message.ToolCalls[1].ID != "" {
+		t.Fatal("converter mutated native response")
+	}
+}
+
 func TestResponsesStreamConverter_ToolCalls(t *testing.T) {
 	converter := NewResponsesStreamConverter("resp_123", "msg_456", "gpt-oss:20b", ResponsesRequest{})
 

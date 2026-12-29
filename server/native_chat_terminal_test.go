@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -72,6 +73,38 @@ func TestNativeChatPublishesOnlyTheConfirmedToolBatch(t *testing.T) {
 			if ids != want || ends != 1 || text != "answer" || thinking != "plan" {
 				t.Errorf("stream=%t cut=%t tools=%q ends=%d text=%q thinking=%q", stream, cut, ids, ends, text, thinking)
 			}
+		}
+	}
+}
+
+func TestChatDeliveryPreservesSuppliedIDsAndCompletesAnonymousCalls(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		var delivery chatDelivery
+		ch := make(chan any, 3)
+		calls := []api.ToolCall{{ID: "  "}, {ID: "native-call"}, {}}
+		if pending {
+			delivery.emit(t.Context(), ch, &api.ChatResponse{Message: api.Message{ToolCalls: calls[:1]}})
+		}
+		last := calls
+		if pending {
+			last = calls[1:]
+		}
+		delivery.emit(t.Context(), ch, &api.ChatResponse{Message: api.Message{ToolCalls: last}, Done: true, DoneReason: "stop"})
+		delivery.finish(t.Context(), ch, true)
+		close(ch)
+		var got []api.ToolCall
+		for raw := range ch {
+			frame := raw.(api.ChatResponse)
+			if frame.Done {
+				got = frame.Message.ToolCalls
+			}
+		}
+		if len(got) != 3 || !strings.HasPrefix(got[0].ID, "call_") || got[1].ID != "native-call" ||
+			!strings.HasPrefix(got[2].ID, "call_") || got[0].ID == got[2].ID {
+			t.Errorf("pending=%t invalid call IDs: %+v", pending, got)
+		}
+		if calls[0].ID != "  " || calls[2].ID != "" {
+			t.Error("changed the runner's own tool calls")
 		}
 	}
 }

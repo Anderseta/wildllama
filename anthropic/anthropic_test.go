@@ -1119,14 +1119,19 @@ func TestToMessagesResponse_AnonymousToolCalls(t *testing.T) {
 	resp := api.ChatResponse{Done: true, Message: api.Message{ToolCalls: []api.ToolCall{
 		{Function: api.ToolCallFunction{Name: "first"}},
 		{Function: api.ToolCallFunction{Name: "second"}},
+		{ID: "  ", Function: api.ToolCallFunction{Name: "third"}},
 	}}}
 	check := func(blocks []ContentBlock) {
 		t.Helper()
-		if len(blocks) != 2 || blocks[0].ID == "" || blocks[1].ID == "" || blocks[0].ID == blocks[1].ID ||
-			blocks[0].Name != "first" || blocks[1].Name != "second" {
-			t.Errorf("expected two individually identifiable tools, got %+v", blocks)
+		if len(blocks) != 3 || blocks[0].Name != "first" || blocks[1].Name != "second" || blocks[2].Name != "third" {
+			t.Fatalf("missing or reordered tools: %+v", blocks)
 		}
+		seen := make(map[string]bool)
 		for _, b := range blocks {
+			if strings.TrimSpace(b.ID) == "" || seen[b.ID] {
+				t.Errorf("missing or duplicate tool ID %q", b.ID)
+			}
+			seen[b.ID] = true
 			data, err := json.Marshal(b)
 			if err != nil || !strings.Contains(string(data), `"input":{}`) {
 				t.Errorf("expected an empty input object, got %s (%v)", data, err)

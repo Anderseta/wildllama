@@ -704,7 +704,7 @@ func convertTool(t Tool) (api.Tool, bool, error) {
 }
 
 func toolUseID(id string) string {
-	if id == "" {
+	if strings.TrimSpace(id) == "" {
 		return generateID("toolu")
 	}
 	return id
