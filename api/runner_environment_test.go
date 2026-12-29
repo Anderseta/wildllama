@@ -5,6 +5,17 @@ import (
 	"testing"
 )
 
+func TestFormatRunnerEnvironmentRejectsInvalidValues(t *testing.T) {
+	for _, vals := range [][]string{
+		{"null"}, {"{} {}"}, {"{}", "{}"}, {"[]"},
+		{`{"PATH":"anything"}`}, {`{"LLAMA_ARG_UBATCH":128}`},
+	} {
+		if _, err := FormatParams(map[string][]string{"runner_env": vals}); err == nil {
+			t.Errorf("accepted invalid runner_env values %v", vals)
+		}
+	}
+}
+
 func TestRunnerEnvironmentValidation(t *testing.T) {
 	for _, input := range []string{
 		`{"runner_env":{"PATH":"evil"}}`,

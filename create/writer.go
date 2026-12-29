@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/ollama/ollama/fs/safetensors"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/manifest"
 )
 
@@ -19,18 +20,9 @@ type BlobStore interface {
 	WriteBlob(r io.Reader, mediaType, name string) (LayerInfo, error)
 }
 
-type readFunc func([]byte) (int, error)
-
-func (f readFunc) Read(p []byte) (int, error) { return f(p) }
-
 // ReaderWithContext stops reads after ctx is canceled.
 func ReaderWithContext(ctx context.Context, r io.Reader) io.Reader {
-	return readFunc(func(p []byte) (int, error) {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		return r.Read(p)
-	})
+	return streamio.ContextReader{Ctx: ctx, R: r}
 }
 
 // ManifestBlobStore writes blobs to the local content-addressed manifest store.

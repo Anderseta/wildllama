@@ -3,6 +3,7 @@ package parser
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"golang.org/x/text/transform"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -56,6 +58,15 @@ var deprecatedParameters = []string{
 
 // CreateRequest creates a new *api.CreateRequest from an existing Modelfile
 func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error) {
+	return f.CreateRequestContext(context.Background(), relativeDir)
+}
+
+// CreateRequestContext interrupts discovery and hashing of large local shards
+// when the import is cancelled, before uploading any data.
+func (f Modelfile) CreateRequestContext(ctx context.Context, relativeDir string) (*api.CreateRequest, error) {
+	if ctx == nil {
+		return nil, errors.New("nil create context")
+	}
 	req := &api.CreateRequest{}
 
 	var messages []api.Message
@@ -65,10 +76,19 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 	var draftPaths []string
 
 	for _, c := range f.Commands {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		switch c.Name {
 		case "model":
+			if req.From != "" {
+				return nil, errors.New("a named FROM cannot be combined with another base model")
+			}
 			paths, err := expandPaths(c.Args, relativeDir)
 			if errors.Is(err, os.ErrNotExist) {
+				if len(req.Files) > 0 {
+					return nil, errors.New("a named FROM cannot be combined with local model files")
+				}
 				req.From = c.Args
 				continue
 			}
@@ -78,7 +98,7 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 
 			// Once a local source matched, a missing member (for example
 			// a dangling shard link) is a file error, even for FROM.
-			digestMap, err := fileDigestMapForPaths(paths)
+			digestMap, err := fileDigestMapForPaths(ctx, paths)
 			if err != nil {
 				return nil, err
 			}
@@ -99,7 +119,7 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 				return nil, err
 			}
 
-			digestMap, err := fileDigestMapForPaths(paths)
+			digestMap, err := fileDigestMapForPaths(ctx, paths)
 			if err != nil {
 				return nil, err
 			}
@@ -115,12 +135,15 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 			}
 			maps.Copy(req.DraftFiles, digestMap)
 		case "adapter":
+			if len(req.Adapters) > 0 {
+				return nil, errors.New("only one ADAPTER is supported")
+			}
 			path, err := expandPath(c.Args, relativeDir)
 			if err != nil {
 				return nil, err
 			}
 
-			digestMap, err := fileDigestMap(path)
+			digestMap, err := fileDigestMap(ctx, path)
 			if err != nil {
 				return nil, err
 			}
@@ -187,6 +210,9 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 		req.License = licenses
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return req, nil
 }
 
@@ -232,10 +258,10 @@ func expandPaths(path, relativeDir string) ([]string, error) {
 
 var globDirEscaper = strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]")
 
-func fileDigestMapForPaths(paths []string) (map[string]string, error) {
+func fileDigestMapForPaths(ctx context.Context, paths []string) (map[string]string, error) {
 	files := make(map[string]string)
 	for _, path := range paths {
-		digests, err := fileDigestMap(path)
+		digests, err := fileDigestMap(ctx, path)
 		if err != nil {
 			return nil, err
 		}
@@ -269,7 +295,10 @@ func sameLocalPath(a, b string) (bool, error) {
 	return os.SameFile(aa, bb), nil
 }
 
-func fileDigestMap(path string) (map[string]string, error) {
+func fileDigestMap(ctx context.Context, path string) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fl := make(map[string]string)
 
 	fi, err := os.Stat(path)
@@ -285,6 +314,9 @@ func fileDigestMap(path string) (map[string]string, error) {
 		}
 
 		for _, f := range fs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			f, err := filepath.EvalSymlinks(f)
 			if err != nil {
 				return nil, err
@@ -309,11 +341,14 @@ func fileDigestMap(path string) (map[string]string, error) {
 	}
 
 	var mu sync.Mutex
-	var g errgroup.Group
+	g, hashCtx := errgroup.WithContext(ctx)
 	g.SetLimit(max(runtime.GOMAXPROCS(0)-1, 1))
 	for _, f := range files {
+		if hashCtx.Err() != nil {
+			break
+		}
 		g.Go(func() error {
-			digest, err := digestForFile(f)
+			digest, err := digestForFile(hashCtx, f)
 			if err != nil {
 				return err
 			}
@@ -329,24 +364,45 @@ func fileDigestMap(path string) (map[string]string, error) {
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return fl, nil
 }
 
-func digestForFile(filename string) (string, error) {
-	filepath, err := filepath.EvalSymlinks(filename)
+func digestForFile(ctx context.Context, filename string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(filename)
 	if err != nil {
 		return "", err
 	}
 
-	bin, err := os.Open(filepath)
+	before, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !before.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", filename)
+	}
+	bin, err := os.Open(resolved)
 	if err != nil {
 		return "", err
 	}
 	defer bin.Close()
 
 	hash := sha256.New()
-	if _, err := io.Copy(hash, bin); err != nil {
+	n, err := io.Copy(hash, streamio.ContextReader{Ctx: ctx, R: bin})
+	if err != nil {
 		return "", err
+	}
+	after, err := bin.Stat()
+	if err != nil {
+		return "", err
+	}
+	if n != before.Size() || n != after.Size() || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		return "", fmt.Errorf("%s changed while calculating its digest", filename)
 	}
 	return fmt.Sprintf("sha256:%x", hash.Sum(nil)), nil
 }
@@ -514,7 +570,8 @@ func (e *ParserError) Error() string {
 func ParseFile(r io.Reader) (*Modelfile, error) {
 	var cmd Command
 	var curr state
-	var currLine int = 1
+	nextLine := 1
+	var afterCR bool
 	var b bytes.Buffer
 	var role string
 
@@ -531,9 +588,11 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 			return nil, err
 		}
 
-		if isNewline(r) {
-			currLine++
+		currLine := nextLine
+		if r == '\r' || (r == '\n' && !afterCR) {
+			nextLine++
 		}
+		afterCR = r == '\r'
 
 		next, r, err := parseRuneForState(r, curr)
 		if errors.Is(err, io.ErrUnexpectedEOF) {
@@ -545,6 +604,7 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 			}
 		}
 
+		literal := curr == stateValue && next == stateValue
 		// process the state transition, some transitions need to be intercepted and redirected
 		if next != curr {
 			switch curr {
@@ -584,8 +644,8 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 			case stateComment, stateNil:
 				// pass
 			case stateValue:
-				s, ok := unquote(strings.TrimSpace(b.String()))
-				if !ok || isSpace(r) {
+				s, ok := unquote(b.Bytes())
+				if !ok {
 					if _, err := b.WriteRune(r); err != nil {
 						return nil, err
 					}
@@ -606,7 +666,9 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 			curr = next
 		}
 
-		if strconv.IsPrint(r) {
+		// The parser uses zero for a command separator. Values may include
+		// non-printing Unicode such as word joiners or non-breaking spaces.
+		if literal || strconv.IsPrint(r) {
 			if _, err := b.WriteRune(r); err != nil {
 				return nil, err
 			}
@@ -618,7 +680,7 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 	case stateComment, stateNil:
 		// pass; nothing to flush
 	case stateValue:
-		s, ok := unquote(strings.TrimSpace(b.String()))
+		s, ok := unquote(b.Bytes())
 		if !ok {
 			return nil, io.ErrUnexpectedEOF
 		}
@@ -663,14 +725,11 @@ func parseRuneForState(r rune, cs state) (state, rune, error) {
 			return stateNil, 0, errInvalidCommand
 		}
 	case stateValue:
-		switch {
-		case isNewline(r):
+		// Spaces belong to a value. Only a line boundary can end it.
+		if isNewline(r) {
 			return stateNil, r, nil
-		case isSpace(r):
-			return stateNil, r, nil
-		default:
-			return stateValue, r, nil
 		}
+		return stateValue, r, nil
 	case stateParameter:
 		switch {
 		case isAlpha(r), isNumber(r), r == '_':
@@ -702,7 +761,7 @@ func parseRuneForState(r rune, cs state) (state, rune, error) {
 }
 
 func quote(s string) string {
-	if strings.Contains(s, "\n") || strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ") {
+	if strings.ContainsAny(s, "\r\n") || strings.TrimSpace(s) != s || strings.HasPrefix(s, "\"") {
 		if strings.Contains(s, "\"") {
 			return `"""` + s + `"""`
 		}
@@ -713,25 +772,21 @@ func quote(s string) string {
 	return s
 }
 
-func unquote(s string) (string, bool) {
-	// TODO: single quotes
-	if len(s) >= 3 && s[:3] == `"""` {
-		if len(s) >= 6 && s[len(s)-3:] == `"""` {
-			return s[3 : len(s)-3], true
-		}
-
+// Inspect multiline values in the buffer. Copy only the completed value
+// so long templates aren't copied at each whitespace or line boundary.
+func unquote(raw []byte) (string, bool) {
+	s := bytes.TrimSpace(raw)
+	if len(s) == 0 || s[0] != '"' {
+		return string(s), true
+	}
+	width := 1
+	if bytes.HasPrefix(s, []byte(`"""`)) {
+		width = 3
+	}
+	if len(s) < 2*width || !bytes.HasSuffix(s, s[:width]) {
 		return "", false
 	}
-
-	if len(s) >= 1 && s[0] == '"' {
-		if len(s) >= 2 && s[len(s)-1] == '"' {
-			return s[1 : len(s)-1], true
-		}
-
-		return "", false
-	}
-
-	return s, true
+	return string(s[width : len(s)-width]), true
 }
 
 func isAlpha(r rune) bool {

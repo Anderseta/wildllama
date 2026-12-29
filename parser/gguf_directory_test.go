@@ -40,7 +40,7 @@ func TestGGUFDirectoryInputs(t *testing.T) {
 				}, []*gguftest.Tensor{{Name: fmt.Sprintf("blk.%d.weight", i), Type: gguf.TensorTypeF32, Shape: []uint64{1}}})
 				require.NoError(t, f.Close())
 				require.NoError(t, err)
-				want[name], err = digestForFile(name)
+				want[name], err = digestForFile(t.Context(), name)
 				require.NoError(t, err)
 			}
 			for _, source := range []string{"FROM ./model[1]", "FROM base\nDRAFT ./model[1]"} {

@@ -2026,14 +2026,12 @@ func TestCreateBlob(t *testing.T) {
 		}
 		return client, bs
 	}
-	cmd := &cobra.Command{}
-	cmd.SetContext(t.Context())
 	p := progress.NewProgress(io.Discard)
 	defer p.Stop()
 
 	t.Run("skips blobs the server already has", func(t *testing.T) {
 		client, bs := newClient(t, digest)
-		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+		if _, err := createBlob(t.Context(), client, src, digest, p, false); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 0 {
@@ -2043,7 +2041,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("uploads to a separate store", func(t *testing.T) {
 		client, bs := newClient(t)
-		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+		if _, err := createBlob(t.Context(), client, src, digest, p, false); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 1 || !bs.have[digest] {
@@ -2053,7 +2051,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("writes directly to a shared store", func(t *testing.T) {
 		client, bs := newClient(t)
-		if _, err := createBlob(cmd, client, src, digest, p, true); err != nil {
+		if _, err := createBlob(t.Context(), client, src, digest, p, true); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 0 {
@@ -2075,7 +2073,7 @@ func TestCreateBlob(t *testing.T) {
 	t.Run("rejects a file whose digest changed", func(t *testing.T) {
 		t.Setenv("OLLAMA_MODELS", t.TempDir())
 		client, _ := newClient(t)
-		_, err := createBlob(cmd, client, src, "sha256:"+strings.Repeat("0", 64), p, true)
+		_, err := createBlob(t.Context(), client, src, "sha256:"+strings.Repeat("0", 64), p, true)
 		if err == nil || !strings.Contains(err.Error(), "changed during create") {
 			t.Fatalf("error = %v, want digest mismatch", err)
 		}
@@ -2108,7 +2106,7 @@ func TestCreateBlob(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+		if _, err := createBlob(t.Context(), client, src, digest, p, false); err != nil {
 			t.Fatal(err)
 		}
 		if uploads.Load() != 1 {

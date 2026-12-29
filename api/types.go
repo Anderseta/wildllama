@@ -1604,6 +1604,18 @@ func FormatParams(params map[string][]string) (map[string]any, error) {
 		if len(vals) == 0 && opt.Type.Kind() != reflect.Slice {
 			return nil, fmt.Errorf("missing value for parameter %q", key)
 		}
+		if key == "runner_env" {
+			var raw map[string]any
+			if len(vals) != 1 || json.Unmarshal([]byte(vals[0]), &raw) != nil || raw == nil {
+				return nil, fmt.Errorf("runner_env must be a JSON object of strings")
+			}
+			env, err := ParseRunnerEnvironment(raw)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = env
+			continue
+		}
 		switch opt.Type.Kind() {
 		case reflect.Float32:
 			floatVal, err := strconv.ParseFloat(vals[0], 32)

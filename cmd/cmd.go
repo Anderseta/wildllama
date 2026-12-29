@@ -25,7 +25,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/containerd/console"
@@ -54,7 +53,6 @@ import (
 	"github.com/ollama/ollama/readline"
 	"github.com/ollama/ollama/server"
 	"github.com/ollama/ollama/types/model"
-	"github.com/ollama/ollama/types/syncmap"
 	"github.com/ollama/ollama/version"
 )
 
@@ -388,7 +386,11 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 	spinner := progress.NewSpinner(status)
 	p.Add(status, spinner)
 
-	req, err := modelfile.CreateRequest(filepath.Dir(filename))
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := modelfile.CreateRequestContext(ctx, filepath.Dir(filename))
 	if err != nil {
 		return err
 	}
@@ -409,43 +411,13 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	// A FROM-only create has nothing to transfer, so skip the store probe.
-	local := len(req.Files)+len(req.DraftFiles) > 0 && sharedBlobStore(cmd.Context(), client)
-
-	var g errgroup.Group
-	g.SetLimit(max(runtime.GOMAXPROCS(0)-1, 1))
-
-	files := syncmap.NewSyncMap[string, string]()
-	fileNames := createRequestFileNames(req.Files)
-	for f, digest := range req.Files {
-		g.Go(func() error {
-			if _, err := createBlob(cmd, client, f, digest, p, local); err != nil {
-				return err
-			}
-
-			files.Store(fileNames[f], digest)
-			return nil
-		})
-	}
-
-	draftFiles := syncmap.NewSyncMap[string, string]()
-	draftFileNames := createRequestFileNames(req.DraftFiles)
-	for f, digest := range req.DraftFiles {
-		g.Go(func() error {
-			if _, err := createBlob(cmd, client, f, digest, p, local); err != nil {
-				return err
-			}
-
-			draftFiles.Store(draftFileNames[f], digest)
-			return nil
-		})
-	}
-
-	if err := g.Wait(); err != nil {
+	local := len(req.Files)+len(req.DraftFiles) > 0 && sharedBlobStore(ctx, client)
+	if err := prepareCreateBlobs(ctx, req, func(uploadCtx context.Context, file, digest string) error {
+		_, err := createBlob(uploadCtx, client, file, digest, p, local)
+		return err
+	}); err != nil {
 		return err
 	}
-
-	req.Files = files.Items()
-	req.DraftFiles = draftFiles.Items()
 
 	bars := make(map[string]*progress.Bar)
 	fn := func(resp api.ProgressResponse) error {
@@ -470,13 +442,67 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	if err := client.Create(cmd.Context(), req, fn); err != nil {
+	if err := client.Create(ctx, req, fn); err != nil {
 		if strings.Contains(err.Error(), "path or Modelfile are required") {
 			return fmt.Errorf("the ollama server must be updated to use `ollama create` with this client")
 		}
 		return err
 	}
 
+	return nil
+}
+
+// Resolve all logical names before starting uploads. Different Windows drives
+// can have no common root, so two source files may share a destination name.
+// Never publish a partial map or let a worker race decide which shard wins.
+func prepareCreateBlobs(ctx context.Context, req *api.CreateRequest, upload func(context.Context, string, string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sources := make(map[string]string)
+	plan := func(paths map[string]string) (map[string]string, error) {
+		if len(paths) == 0 {
+			return nil, nil
+		}
+		files := make(map[string]string, len(paths))
+		for source, logical := range createRequestFileNames(paths) {
+			if _, exists := files[logical]; exists {
+				return nil, fmt.Errorf("multiple input files map to %q", logical)
+			}
+			digest := paths[source]
+			files[logical] = digest
+			sources[digest] = source
+		}
+		return files, nil
+	}
+	files, err := plan(req.Files)
+	if err != nil {
+		return err
+	}
+	draft, err := plan(req.DraftFiles)
+	if err != nil {
+		return err
+	}
+	g, workerCtx := errgroup.WithContext(ctx)
+	g.SetLimit(max(runtime.GOMAXPROCS(0)-1, 1))
+	for digest, source := range sources {
+		if workerCtx.Err() != nil {
+			break
+		}
+		g.Go(func() error {
+			if err := workerCtx.Err(); err != nil {
+				return err
+			}
+			return upload(workerCtx, source, digest)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	req.Files, req.DraftFiles = files, draft
 	return nil
 }
 
@@ -568,7 +594,10 @@ func sharedBlobStore(ctx context.Context, client *api.Client) bool {
 // createBlob makes the file at path available to the server under digest,
 // writing it straight into the shared blob store when local is set and
 // uploading it otherwise. Blobs the server already has are skipped.
-func createBlob(cmd *cobra.Command, client *api.Client, path string, digest string, p *progress.Progress, local bool) (string, error) {
+func createBlob(ctx context.Context, client *api.Client, path string, digest string, p *progress.Progress, local bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	realPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return "", err
@@ -589,35 +618,28 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 	if !fileInfo.Mode().IsRegular() {
 		return "", fmt.Errorf("%s is not a regular file", path)
 	}
-	if exists, err := client.HeadBlobWithSize(cmd.Context(), digest, fileSize); err != nil {
+	if exists, err := client.HeadBlobWithSize(ctx, digest, fileSize); err != nil {
 		return "", err
 	} else if exists {
 		return digest, nil
 	}
 
-	var pw progressWriter
 	status := fmt.Sprintf("copying file %s 0%%", digest)
 	spinner := progress.NewSpinner(status)
 	p.Add(status, spinner)
 	defer spinner.Stop()
 
-	done := make(chan struct{})
-	defer close(done)
-
-	go func() {
-		ticker := time.NewTicker(60 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				spinner.SetMessage(fmt.Sprintf("copying file %s %d%%", digest, int(100*pw.n.Load()/max(fileSize, 1))))
-			case <-done:
-				return
-			}
+	// Refresh on progress instead of keeping a second goroutine and ticker
+	// alive per shard. The final acknowledgement alone reports 100%.
+	var copied int64
+	nextUpdate := time.Now().Add(60 * time.Millisecond)
+	reader := &progressReader{r: create.ReaderWithContext(ctx, bin), onRead: func(n int) {
+		copied += int64(n)
+		if now := time.Now(); !now.Before(nextUpdate) && copied < fileSize {
+			spinner.SetMessage(fmt.Sprintf("copying file %s %d%%", digest, int(float64(copied)/float64(fileSize)*100)))
+			nextUpdate = now.Add(60 * time.Millisecond)
 		}
-	}()
-
-	reader := create.ReaderWithContext(cmd.Context(), io.TeeReader(bin, &pw))
+	}}
 	if local {
 		// Validate before publishing so a changing source never leaves a
 		// second, unreferenced multi-GB file in the shared model directory.
@@ -626,20 +648,11 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 		} else if err != nil {
 			return "", err
 		}
-	} else if err := client.CreateBlobWithSize(cmd.Context(), digest, reader, fileSize); err != nil {
+	} else if err := client.CreateBlobWithSize(ctx, digest, reader, fileSize); err != nil {
 		return "", err
 	}
 	spinner.SetMessage(fmt.Sprintf("copying file %s 100%%", digest))
 	return digest, nil
-}
-
-type progressWriter struct {
-	n atomic.Int64
-}
-
-func (w *progressWriter) Write(p []byte) (n int, err error) {
-	w.n.Add(int64(len(p)))
-	return len(p), nil
 }
 
 func loadOrUnloadModel(cmd *cobra.Command, opts *runOptions) error {
