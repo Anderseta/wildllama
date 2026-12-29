@@ -143,6 +143,9 @@ func TestNativeStreamMalformedToolBatch(t *testing.T) {
 		{"null index", `[` + first + `,{"index":null,"function":{"name":"_other"}}]`, "missing tool call index"},
 		{"ambiguous ID", `[` + first + `,{"index":1,"id":"abc","function":{"name":"read","arguments":"{}"}}]`, "duplicate tool call ID"},
 		{"unsupported type", `[` + first + `,{"index":1,"type":"custom","function":{"name":"read","arguments":"{}"}}]`, "unsupported tool call type"},
+		{"null arguments", `[` + first + `,{"index":1,"function":{"name":"read","arguments":null}}]`, "invalid tool call arguments"},
+		{"null continuation", `[` + first + `,{"index":0,"function":{"arguments":null}}]`, "invalid tool call arguments"},
+		{"legacy omitted arguments", `[{"index":0,"function":{"name":"read"}}]`, ""},
 		{"legacy without IDs", `[{"index":0,"function":{"name":"write","arguments":"{}"}},{"index":1,"function":{"name":"read","arguments":"{}"}}]`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,6 +159,70 @@ func TestNativeStreamMalformedToolBatch(t *testing.T) {
 				t.Fatalf("invalid tool batch: done=%v err=%v", done, err)
 			}
 		})
+	}
+}
+
+func TestNativeStreamNullToolFragmentAtLimit(t *testing.T) {
+	const stream = `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":null}}]},"finish_reason":"length"}]}
+
+`
+	runner, _, _ := terminalTestRunner(t, stream, nil)
+	var done bool
+	err := runner.Chat(t.Context(), ChatRequest{}, func(r ChatResponse) {
+		if len(r.Message.ToolCalls) != 0 {
+			t.Error("exposed a tool from an invalid batch")
+		}
+		if r.Done {
+			done = r.DoneReason == DoneReasonLength && r.ToolCallsTruncated
+		}
+	})
+	if err != nil || !done {
+		t.Fatalf("lost length termination: done=%v err=%v", done, err)
+	}
+}
+
+func TestNativeStreamMultilineData(t *testing.T) {
+	const partial = "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}\r\n" +
+		": heartbeat\r\nid: 2\r\ndata: ],\"content\":\"A\"}\r\n\r\n"
+	const terminal = "data: {\n" +
+		"data: \"stop\":true,\"choices\":[{\"finish_reason\":\"stop\",\n" +
+		"data: \"delta\":{\"content\":\"B\"}}],\"content\":\"B\"}\n\n"
+	for _, chat := range []bool{false, true} {
+		t.Run(fmt.Sprintf("chat=%t", chat), func(t *testing.T) {
+			var content strings.Builder
+			done, err := runStreamFixture(t, t.Context(), chat, 200, iotest.OneByteReader(strings.NewReader(partial+terminal)), func(s string) { content.WriteString(s) })
+			if !done || err != nil || content.String() != "AB" {
+				t.Fatalf("content=%q done=%t err=%v", content.String(), done, err)
+			}
+			failure := "event: error\ndata: {\"code\":429,\ndata: \"message\":\"busy\"}\n\n"
+			done, err = runStreamFixture(t, t.Context(), chat, 200, strings.NewReader(failure+terminal), nil)
+			var status api.StatusError
+			if done || !errors.As(err, &status) || status.StatusCode != 429 || status.ErrorMessage != "busy" {
+				t.Fatalf("done=%t err=%v", done, err)
+			}
+			broken := "data: {\n\ndata: \"stop\":true,\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n"
+			done, err = runStreamFixture(t, t.Context(), chat, 200, strings.NewReader(broken), nil)
+			if done || err == nil {
+				t.Fatalf("joined unrelated events: done=%t err=%v", done, err)
+			}
+			truncated := io.MultiReader(strings.NewReader(strings.TrimSpace(terminal)), iotest.ErrReader(io.ErrUnexpectedEOF))
+			done, err = runStreamFixture(t, t.Context(), chat, 200, truncated, nil)
+			if done || err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+				t.Fatalf("accepted truncated event: done=%t err=%v", done, err)
+			}
+		})
+	}
+}
+
+func TestNativeStreamMultilineLimit(t *testing.T) {
+	// Each individual line fits, but the assembled event would exceed the cap.
+	line := "data: \"extra\":\"" + strings.Repeat("x", llamaServerStreamMaxBufferSize/2) + "\",\n"
+	input := io.MultiReader(strings.NewReader("data: {\n"), strings.NewReader(line), strings.NewReader(line), strings.NewReader("data: \"stop\":true}\n\n"))
+	done, err := runStreamFixture(t, t.Context(), false, 200, input, nil)
+	if done || err == nil || !strings.Contains(err.Error(), "stream event exceeded 8 MB limit") {
+		t.Fatalf("oversized event: done=%t err=%v", done, err)
 	}
 }
 
@@ -305,14 +372,25 @@ func (b *stalledStreamBody) Close() error {
 }
 
 func TestNativeStreamCancellationClosesStalledBody(t *testing.T) {
-	for _, status := range []int{200, 503} {
+	for _, tc := range []struct {
+		status int
+		prefix string
+	}{{200, ""}, {503, ""}, {200, "data: {\n"}} {
 		for _, chat := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%d/chat=%t", status, chat), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%d/chat=%t/multiline=%t", tc.status, chat, tc.prefix != ""), func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				body := &stalledStreamBody{cancel: cancel, closed: make(chan struct{})}
+				var stream io.ReadCloser = body
+				if tc.prefix != "" {
+					// Stall during a multiline event, after its first data field.
+					stream = struct {
+						io.Reader
+						io.Closer
+					}{io.MultiReader(strings.NewReader(tc.prefix), body), body}
+				}
 				runner := &llamaServerRunner{options: api.DefaultOptions(), sem: semaphore.NewWeighted(1),
-					client: &http.Client{Transport: streamFixtureTransport{body: body, status: status}}}
+					client: &http.Client{Transport: streamFixtureTransport{body: stream, status: tc.status}}}
 				result := make(chan error, 1)
 				go func() {
 					if chat {

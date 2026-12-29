@@ -2381,9 +2381,9 @@ type llamaServerChatChoice struct {
 			ID       string            `json:"id"`
 			Type     string            `json:"type"`
 			Function struct {
-				Error     *nativeReplyError `json:"error"`
-				Name      string            `json:"name"`
-				Arguments string            `json:"arguments"`
+				Error     *nativeReplyError       `json:"error"`
+				Name      string                  `json:"name"`
+				Arguments nativeToolArgumentDelta `json:"arguments"`
 			} `json:"function"`
 		} `json:"tool_calls"`
 	} `json:"delta"`
@@ -2622,9 +2622,13 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			evt, failed := events.payload(scanner.Bytes())
+			lsResp = llamaServerCompletionResponse{}
+			evt, failed, err := events.read(ctx, scanner, &lsResp)
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)
+			}
+			if err != nil {
+				return fmt.Errorf("error unmarshalling llama-server response: %w", err)
 			}
 			if len(evt) == 0 {
 				continue
@@ -2633,10 +2637,6 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 				return s.incompleteStreamError(ctx, "completion", nil, memoryVersion)
 			}
 
-			lsResp = llamaServerCompletionResponse{}
-			if err := events.decode(evt, &lsResp); err != nil {
-				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
-			}
 			if lsResp.Error != nil {
 				return s.runtimeStreamEventError(evt, memoryVersion)
 			}
@@ -3092,9 +3092,16 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			evt, failed := events.payload(scanner.Bytes())
+			// Native chat normally streams one choice per token. Reuse that slot
+			// within this request, clearing omitted fields before each decode.
+			firstChoice[0] = llamaServerChatChoice{}
+			lsResp = llamaServerChatResponse{Choices: firstChoice[:0]}
+			evt, failed, err := events.read(ctx, scanner, &lsResp)
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)
+			}
+			if err != nil {
+				return fmt.Errorf("error unmarshalling llama-server chat response: %w", err)
 			}
 			if len(evt) == 0 {
 				continue
@@ -3103,13 +3110,6 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 				return s.incompleteStreamError(ctx, "chat", nil, memoryVersion)
 			}
 
-			// Native chat normally streams one choice per token. Reuse that slot
-			// within this request, clearing omitted fields before each decode.
-			firstChoice[0] = llamaServerChatChoice{}
-			lsResp = llamaServerChatResponse{Choices: firstChoice[:0]}
-			if err := events.decode(evt, &lsResp); err != nil {
-				return fmt.Errorf("error unmarshalling llama-server chat response: %w", err)
-			}
 			if lsResp.Error != nil {
 				return s.runtimeStreamEventError(evt, memoryVersion)
 			}
@@ -3177,8 +3177,10 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 					acc = &llamaServerToolCallAccumulator{index: index}
 					toolCalls[index] = acc
 				}
-				acc.append(tc.ID, tc.Function.Name, tc.Function.Arguments)
-				hasToolProgress = hasToolProgress || tc.ID != "" || tc.Function.Name != "" || tc.Function.Arguments != ""
+				args := tc.Function.Arguments
+				acc.nullArguments = acc.nullArguments || args.null
+				acc.append(tc.ID, tc.Function.Name, args.text)
+				hasToolProgress = hasToolProgress || tc.ID != "" || tc.Function.Name != "" || args.text != ""
 			}
 
 			if choice.FinishReason != nil {
@@ -3255,11 +3257,28 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	return s.incompleteStreamError(ctx, "chat", scanner.Err(), memoryVersion)
 }
 
+// encoding/json silently turns null into the zero string. An omitted
+// argument list is allowed for legacy zero-argument calls, but an explicit
+// null must invalidate the batch even when a sibling is complete.
+type nativeToolArgumentDelta struct {
+	text string
+	null bool
+}
+
+func (a *nativeToolArgumentDelta) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(raw, []byte("null")) {
+		a.null = true
+		return nil
+	}
+	return json.Unmarshal(raw, &a.text)
+}
+
 type llamaServerToolCallAccumulator struct {
-	index     int
-	id        strings.Builder
-	name      strings.Builder
-	arguments strings.Builder
+	index         int
+	id            strings.Builder
+	name          strings.Builder
+	arguments     strings.Builder
+	nullArguments bool
 }
 
 func (a *llamaServerToolCallAccumulator) append(id, name, arguments string) {
@@ -3321,6 +3340,9 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, allowMis
 			ids[id] = struct{}{}
 		}
 		var args api.ToolCallFunctionArguments
+		if acc.nullArguments {
+			return nil, fmt.Errorf("llama-server returned invalid tool call arguments for %q: unexpected null", acc.name.String())
+		}
 		arguments := strings.TrimSpace(acc.arguments.String())
 		if arguments == "" && !allowMissingArguments {
 			// A length stop can cut the call before its arguments arrive. Only an

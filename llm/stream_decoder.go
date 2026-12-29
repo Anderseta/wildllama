@@ -3,7 +3,9 @@ package llm
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 )
 
@@ -49,6 +51,62 @@ type streamEventDecoder struct {
 	reader     bytes.Reader
 	decoder    *json.Decoder
 	errorEvent bool
+}
+
+// Native runners also send complete JSON lines without SSE separators. Decode
+// those immediately. Only an unfinished SSE object needs to retain bytes and
+// read the remaining data fields through the event boundary.
+func (d *streamEventDecoder) read(ctx context.Context, scanner *bufio.Scanner, dst any) ([]byte, bool, error) {
+	line := scanner.Bytes()
+	event, failed := d.payload(line)
+	if len(event) == 0 || bytes.Equal(event, []byte("[DONE]")) {
+		return event, failed, nil
+	}
+	if failed {
+		// Keep native diagnostics in their original envelope.
+		dst = &struct{}{}
+	}
+	err := d.decode(event, dst)
+	syntax, ok := err.(*json.SyntaxError)
+	if !ok || syntax.Offset != int64(len(event)) || event[0] != '{' || !bytes.HasPrefix(line, []byte("data:")) {
+		return event, failed, err
+	}
+	event = bytes.Clone(event)
+	for ctx.Err() == nil {
+		if !scanner.Scan() {
+			if scanner.Err() != nil {
+				// Let the caller report the interrupted stream with its
+				// native diagnostics, just as for a single-line event.
+				return nil, false, nil
+			}
+			break
+		}
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			d.errorEvent = false
+			break
+		}
+		part, _ := d.payload(line)
+		failed = failed || d.errorEvent
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			if len(part) != 0 {
+				return nil, false, err
+			}
+			continue
+		}
+		if len(event)+1+len(part) > llamaServerStreamMaxBufferSize {
+			return nil, false, fmt.Errorf("llama-server stream event exceeded %d MB limit", llamaServerStreamMaxBufferSize/(1000*1000))
+		}
+		event = append(event, '\n')
+		event = append(event, part...)
+	}
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	if failed {
+		return event, true, nil
+	}
+	return event, false, d.decode(event, dst)
 }
 
 func (d *streamEventDecoder) decode(event []byte, dst any) error {
