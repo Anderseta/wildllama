@@ -118,6 +118,61 @@ func TestVideoIntegrityInterruptedHistoryChecksFileBeforeDroppingResume(t *testi
 	}
 }
 
+func TestVideoIntegrityInterruptedPublicationRetainsCheckpointUntilVerified(t *testing.T) {
+	for _, problem := range []string{"deletion pending", "unreadable gallery", "conflicting gallery", "wrong duration"} {
+		t.Run(problem, func(t *testing.T) {
+			_, v, _, _, _ := newImageTestService(t)
+			job := integrityClip(t, v, "interrupted")
+			p := defaultVideoProfile()
+			p.Width, p.Height = 64, 64
+			job.Generation.Profile = p.runtimeProfile("i2v")
+			job.VideoWorkDir, job.Status = v.root, "running"
+			writeQueueHistoryStep(t, job)
+			require.NoError(t, writeImageJSON(filepath.Join(v.root, "jobs.json"), []*imageJob{job}))
+			record := v.videoRecordPath(job.ID)
+			valid, err := os.ReadFile(record)
+			require.NoError(t, err)
+			switch problem {
+			case "deletion pending":
+				require.NoError(t, os.Mkdir(v.videoDeletionPath(), 0700))
+			case "unreadable gallery":
+				require.NoError(t, os.WriteFile(record, []byte("{"), 0600))
+			case "conflicting gallery", "wrong duration":
+				other := *job.VideoFile
+				if problem == "wrong duration" {
+					other.Frames++
+				} else {
+					other.Seed++
+				}
+				require.NoError(t, writeImageJSON(record, other))
+			}
+			t.Setenv("WILDLLAMA_IMAGES_DIR", v.root)
+			server := &Server{}
+			t.Cleanup(server.stopImageJobs)
+			restarted := server.imageService()
+			require.FileExists(t, job.videoCheckpointPath())
+			require.True(t, restarted.jobs[0].VideoRecordPending)
+			require.NotEmpty(t, restarted.jobs[0].CheckpointError)
+			require.True(t, restarted.jobs[0].keepJobHistory())
+			require.NoError(t, restarted.persistJobsLocked())
+			if problem == "deletion pending" {
+				require.NoError(t, os.Remove(v.videoDeletionPath()))
+			}
+			require.NoError(t, os.WriteFile(record, valid, 0600))
+			repaired := &Server{}
+			t.Cleanup(repaired.stopImageJobs)
+			restored := repaired.imageService().jobs[0]
+			require.False(t, restored.VideoRecordPending)
+			require.Empty(t, restored.PersistenceError)
+			require.Empty(t, restored.CheckpointError)
+			require.NoFileExists(t, job.videoCheckpointPath())
+			after, err := os.ReadFile(record)
+			require.NoError(t, err)
+			require.Equal(t, valid, after)
+		})
+	}
+}
+
 func integrityClip(t *testing.T, v *imageService, id string) *imageJob {
 	t.Helper()
 	job := &imageJob{ID: id, Kind: "video", Status: "completed", Generation: &imageGenerationSummary{Prompt: "fixture"}, Video: &imagegen.VideoOptions{Frames: 5, FPS: 16}}

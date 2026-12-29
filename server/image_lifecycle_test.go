@@ -103,6 +103,33 @@ func imageLifecycleJob(service *imageService, id string) *imageJob {
 	return &imageJob{ID: id, Kind: "generate", Config: cloneImageConfig(service.config), Profile: service.config.Profiles[0], Request: imageJobRequest{Prompt: "lifecycle fixture"}, ctx: service.ctx}
 }
 
+func TestImageUnavailableStorageLeavesResidentTextAlone(t *testing.T) {
+	for _, problem := range []string{"single catalog", "batch catalog", "work directory", "output directory"} {
+		t.Run(problem, func(t *testing.T) {
+			_, service, _, events, _ := newImageTestService(t)
+			job := imageLifecycleJob(service, "storage")
+			switch problem {
+			case "single catalog", "batch catalog":
+				if problem == "batch catalog" {
+					job.Request.Count = 3
+				}
+				require.NoError(t, os.Mkdir(filepath.Join(service.root, "assets.sqlite3"), 0700))
+			case "work directory":
+				require.NoError(t, os.WriteFile(job.Config.WorkDir, nil, 0600))
+			case "output directory":
+				require.NoError(t, os.WriteFile(job.Config.OutputDir, nil, 0600))
+			}
+			require.Error(t, service.generate(job))
+			require.NotContains(t, events.snapshot(), "suspend_text")
+			require.NotContains(t, events.snapshot(), "run_image")
+			require.Empty(t, job.Results)
+			release, err := service.gate.reader(t.Context())
+			require.NoError(t, err)
+			release()
+		})
+	}
+}
+
 func TestImageQueuedRuntimePreflightDoesNotUnloadResidentText(t *testing.T) {
 	_, service, _, events, runner := newImageTestService(t)
 	runner.status = &imagegen.RunnerStatus{Ready: false, Error: "runtime removed while the image waited in queue"}

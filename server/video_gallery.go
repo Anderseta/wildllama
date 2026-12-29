@@ -217,23 +217,28 @@ func (j *imageJob) checkRecoveredVideo(r videoRecord) error {
 // A clip's record is committed before the job history. On restart, reconnect
 // published clips and copy details that older records kept only in the job.
 func (v *imageService) preserveVideoDetails() {
-	if v.videoDeleteOpen {
-		return
-	}
 	for _, j := range v.jobs {
 		if j.recoveryReadError != nil {
 			continue
 		}
 		interrupted := j.Status == "interrupted" && j.Kind == "video" && j.Video != nil && !j.HistoryCleared
-		if (interrupted || j.VideoRecordPending) && j.VideoFile != nil {
-			// An interrupted job may have been saved with its result during
-			// text restoration. Validate that copy too, before checkpoint cleanup.
+		// A concurrent history write can capture the output while the worker
+		// is still restoring text. Keep the checkpoint until we can verify
+		// both this file and the matching gallery record.
+		if interrupted && j.VideoFile != nil {
+			j.VideoRecordPending = true
+		}
+		if v.videoDeleteOpen {
+			if j.VideoRecordPending {
+				j.CheckpointError = "Registro do vídeo pendente até a recuperação da galeria. O ponto de retomada foi preservado."
+			}
+			continue
+		}
+		if j.VideoRecordPending && j.VideoFile != nil {
 			if err := j.checkRecoveredVideo(*j.VideoFile); err != nil {
 				j.VideoFile = nil
-				if j.VideoRecordPending {
-					j.VideoRecordPending = false
-					j.Status, j.Phase = "interrupted", "interrupted"
-				}
+				j.VideoRecordPending = false
+				j.Status, j.Phase = "interrupted", "interrupted"
 				j.PersistenceError = err.Error()
 				continue
 			}
@@ -248,6 +253,10 @@ func (v *imageService) preserveVideoDetails() {
 			if j.VideoFile == nil {
 				continue
 			}
+			if j.VideoRecordPending {
+				v.finalizeVideoRecordLocked(j)
+				continue
+			}
 			// Missing metadata alone does not mean a clip was deleted. The
 			// deletion journal has already been recovered before this scan.
 			if err = checkVideoOutput(j.ID, *j.VideoFile); errors.Is(err, fs.ErrNotExist) {
@@ -258,7 +267,11 @@ func (v *imageService) preserveVideoDetails() {
 			r.videoRecord = *j.VideoFile
 		}
 		if err != nil {
-			j.PersistenceError = err.Error()
+			if j.VideoRecordPending {
+				j.CheckpointError = err.Error()
+			} else {
+				j.PersistenceError = err.Error()
+			}
 			continue
 		}
 		if recoverOutput {
@@ -272,11 +285,20 @@ func (v *imageService) preserveVideoDetails() {
 		}
 		if j.VideoRecordPending && j.VideoFile != nil {
 			if videoDeletionKey(r.videoRecord) != videoDeletionKey(*j.VideoFile) {
-				j.PersistenceError = "O registro pertence a outro vídeo. O ponto de retomada foi preservado."
+				j.CheckpointError = "O registro pertence a outro vídeo. O ponto de retomada foi preservado."
 				continue
 			}
-			v.finalizeVideoRecordLocked(j)
-			continue
+			if err := j.checkRecoveredVideo(r.videoRecord); err != nil {
+				j.CheckpointError = err.Error()
+				continue
+			}
+			// Interrupted history only has partial timings. Preserve details
+			// that already reached the gallery before the process stopped.
+			if !interrupted || r.Details == nil {
+				v.finalizeVideoRecordLocked(j)
+				continue
+			}
+			j.VideoRecordPending, j.CheckpointError = false, ""
 		}
 		if (r.Details == nil && j.Generation != nil) || (r.Details != nil && r.Details.Timeline == nil && j.Video.LongEnabled()) {
 			if r.Details == nil {

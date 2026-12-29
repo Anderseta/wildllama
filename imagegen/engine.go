@@ -748,18 +748,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			p.MOSSEditLoRA = &adapter
 		}
 	}
-	outputBytes := OutputSpaceBudget(p.Width, p.Height, r.Video)
-	if r.Video != nil && r.Video.History != nil && r.Video.History.Include {
-		src, err := os.Stat(r.HistoryFile)
-		if err != nil {
-			return Result{}, err
-		}
-		outputBytes += src.Size()
-	}
-	if err := CheckDiskSpace(ctx, output, outputBytes); err != nil {
-		return Result{}, err
-	}
-	if err := CheckDiskSpace(ctx, e.config.WorkDir, 16<<20); err != nil {
+	if err := CheckGenerationSpace(ctx, filepath.Dir(output), e.config.WorkDir, p, r); err != nil {
 		return Result{}, err
 	}
 	var diskGuard <-chan error

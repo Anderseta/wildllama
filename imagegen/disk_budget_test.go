@@ -29,3 +29,20 @@ func TestImageDiskBudgetAccountsRemainingBytesAndReserve(t *testing.T) {
 		require.ErrorIs(t, CheckDiskSpace(WithDiskReserve(ctx, reserve), root, 0), context.Canceled)
 	}
 }
+
+func TestImageDiskBudgetChecksIncludedVideoBeforeGeneration(t *testing.T) {
+	root := t.TempDir()
+	out, work := filepath.Join(root, "out"), filepath.Join(root, "work")
+	profile := Profile{Width: 64, Height: 64}
+	request := Request{Video: &VideoOptions{Frames: 5, History: &VideoHistory{Include: true}},
+		HistoryFile: filepath.Join(root, "clip.webm")}
+	check := func() error { return CheckGenerationSpace(t.Context(), out, work, profile, request) }
+	require.ErrorIs(t, check(), os.ErrNotExist)
+	request.Video.History.Include = false
+	require.NoError(t, check())
+	request.Video.History.Include = true
+	require.NoError(t, os.WriteFile(request.HistoryFile, []byte("clip"), 0600))
+	require.NoError(t, check())
+	require.NoDirExists(t, out)
+	require.NoDirExists(t, work)
+}

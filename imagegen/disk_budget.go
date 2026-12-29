@@ -22,6 +22,35 @@ func WithDiskReserve(ctx context.Context, mib int) context.Context {
 	return context.WithValue(ctx, diskReserveKey{}, mib)
 }
 
+// CheckGenerationSpace runs before suspending resident text and again in
+// the engine. An included source also occupies space in the final mux.
+func CheckGenerationSpace(ctx context.Context, outputDir, workDir string, p Profile, r Request) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, dir := range []string{outputDir, workDir} {
+		if info, err := os.Stat(dir); err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("image storage path is not a directory: %s", dir)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	outputBytes := OutputSpaceBudget(p.Width, p.Height, r.Video)
+	if r.Video != nil && r.Video.History != nil && r.Video.History.Include {
+		src, err := os.Stat(r.HistoryFile)
+		if err != nil {
+			return err
+		}
+		outputBytes += src.Size()
+	}
+	if err := CheckDiskSpace(ctx, outputDir, outputBytes); err != nil {
+		return err
+	}
+	return CheckDiskSpace(ctx, workDir, 16<<20)
+}
+
 // CheckDiskSpace checks the target filesystem, including an as-yet nonexistent
 // destination. It reserves space for known remaining bytes plus free headroom;
 // it is a preflight, not a filesystem quota against other applications.

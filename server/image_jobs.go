@@ -538,13 +538,6 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		return err
 	}
 	profile := generation.Profile.Profile
-	budgetCtx := imagegen.WithDiskReserve(job.ctx, job.Config.MinFreeDiskMiB)
-	if err := imagegen.CheckDiskSpace(budgetCtx, job.Config.OutputDir, imagegen.OutputSpaceBudget(profile.Width, profile.Height, job.Video)); err != nil {
-		return err
-	}
-	if err := imagegen.CheckDiskSpace(budgetCtx, job.Config.WorkDir, 16<<20); err != nil {
-		return err
-	}
 	seed, err := imageBatchSeed(request, generation.Profile, generation.Count)
 	if err != nil {
 		return err
@@ -562,6 +555,10 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		}
 		input.HistoryFile = v.sourcePath(job.Video.History.ID)
 		input.VideoHistoryCache = &v.videoHistoryCache
+	}
+	budgetCtx := imagegen.WithDiskReserve(job.ctx, job.Config.MinFreeDiskMiB)
+	if err := imagegen.CheckGenerationSpace(budgetCtx, job.Config.OutputDir, job.Config.WorkDir, profile, input); err != nil {
+		return err
 	}
 	input.VoiceReference = job.voiceReference
 	input.ReferenceFocus = generation.ReferenceFocus
@@ -770,6 +767,21 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	if err != nil {
 		return err
 	}
+	// Make sure a single PNG or a whole series can be registered before
+	// unloading text. Keep one connection until all outputs have committed.
+	var catalog *sql.DB
+	if job.Video == nil {
+		v.mu.Lock()
+		catalog, err = v.openImageCatalog()
+		v.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		defer catalog.Close()
+		if err := job.ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if mode == "exclusive" {
 		v.update(job, "unloading_text", "Releasing text weights, context and draft memory", 0, 0)
 		drain, cancel := context.WithTimeout(job.ctx, 2*time.Minute)
@@ -792,23 +804,10 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			return err
 		}
 	}
-	// Each output still commits separately. Keep the SQLite connection open
-	// across the series to avoid reopening and checkpointing its WAL between
-	// images, and release it before restoring the text model.
-	var batchCatalog *sql.DB
 	v.mu.Lock()
 	v.active = engine
 	activeOwned = true
-	if generation.Count > 1 && job.Video == nil {
-		batchCatalog, err = v.openImageCatalog()
-	}
 	v.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if batchCatalog != nil {
-		defer batchCatalog.Close()
-	}
 	for index := 1; index <= generation.Count; index++ {
 		if err := job.ctx.Err(); err != nil {
 			return err
@@ -867,7 +866,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 					return errors.New("unexpected native image series order")
 				}
 				item := items[offset]
-				if err := v.registerImageResult(batchCatalog, job, result, item.Filename, item.Seed, offset+1, generation.Count); err != nil {
+				if err := v.registerImageResult(catalog, job, result, item.Filename, item.Seed, offset+1, generation.Count); err != nil {
 					return err
 				}
 				published++
@@ -885,7 +884,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			if job.Video != nil {
 				saveErr = v.registerVideoResult(job, result)
 			} else {
-				saveErr = v.registerImageResult(batchCatalog, job, result, filename, input.Seed, index, generation.Count)
+				saveErr = v.registerImageResult(catalog, job, result, filename, input.Seed, index, generation.Count)
 			}
 			if err := saveErr; err != nil {
 				return errors.Join(generationErr, err)
