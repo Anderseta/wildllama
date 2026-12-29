@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/gin-gonic/gin"
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 var (
@@ -38,7 +39,14 @@ func (asset imageAssetRecord) checkRemoval() (os.FileInfo, error) {
 		return nil, errImageAssetChanged
 	}
 	if asset.ContentSHA256 == "" {
-		return info, nil // older catalogs recorded only the path or file stamp
+		// On Windows, an Lstat result may not resolve its file ID until
+		// after the journal is committed, when a replacement could already
+		// occupy the path. Pin it now, as for the hashed records below.
+		checked, err := filesnapshot.Capture(asset.Path, info)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errImageAssetChanged, err)
+		}
+		return checked, nil
 	}
 	file, info, err := openImageAssetFile(asset)
 	if err != nil {

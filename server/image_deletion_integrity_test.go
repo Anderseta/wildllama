@@ -135,6 +135,26 @@ func TestImageDeletionGalleryReplayDoesNotRetryUnrelatedPendingItem(t *testing.T
 	require.False(t, v.assetDeletions[unrelated.AssetID].DeletionCompleted)
 }
 
+func TestLegacyImageDeletionKeepsReplacementDuringJournalCommit(t *testing.T) {
+	_, v, _, _, _ := newImageTestService(t)
+	asset := deletionFixture(t, v, "legacy", "image.png", false)
+	checked, err := asset.checkRemoval()
+	require.NoError(t, err)
+	require.NotNil(t, checked)
+
+	// Simulate another writer publishing a different file while the
+	// deletion journal is committed. Legacy rows have no content digest.
+	require.NoError(t, os.Rename(asset.Path, asset.Path+".old"))
+	replacement := make([]byte, checked.Size())
+	require.NoError(t, os.WriteFile(asset.Path, replacement, 0600))
+	require.NoError(t, os.Chtimes(asset.Path, checked.ModTime(), checked.ModTime()))
+	err = removeCheckedImagePath(asset.OutputRoot, asset.relativePath(), false, checked)
+	require.ErrorIs(t, err, errImageAssetChanged)
+	got, err := os.ReadFile(asset.Path)
+	require.NoError(t, err)
+	require.Equal(t, replacement, got)
+}
+
 func TestImageDeletionDetectsContentChangeWithSameStamp(t *testing.T) {
 	// Pick two decodable fixture PNGs with the same length and dimensions.
 	seen := map[int][]byte{}
