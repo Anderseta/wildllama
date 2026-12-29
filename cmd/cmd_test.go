@@ -531,12 +531,12 @@ func TestDeleteHandler(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if req.Name == "test-model" {
+			if req.Model == "test-model" {
 				w.WriteHeader(http.StatusOK)
 			} else {
 				w.WriteHeader(http.StatusNotFound)
 				errPayload := `{"error":"model '%s' not found"}`
-				w.Write([]byte(fmt.Sprintf(errPayload, req.Name)))
+				w.Write([]byte(fmt.Sprintf(errPayload, req.Model)))
 			}
 			return
 		}
@@ -1455,8 +1455,8 @@ func TestPushHandler(t *testing.T) {
 						return
 					}
 
-					if req.Name != "test-model" {
-						t.Errorf("expected model name 'test-model', got %s", req.Name)
+					if req.Model != "test-model" {
+						t.Errorf("expected model name 'test-model', got %s", req.Model)
 					}
 
 					// Simulate progress updates
@@ -1706,7 +1706,7 @@ func TestCreateHandler(t *testing.T) {
 					}
 
 					if req.Model != "test-model" {
-						t.Errorf("expected model name 'test-model', got %s", req.Name)
+						t.Errorf("expected model name 'test-model', got %s", req.Model)
 					}
 
 					if req.From != "foo" {

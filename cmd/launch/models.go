@@ -584,6 +584,6 @@ func pullModel(ctx context.Context, client *api.Client, model string, insecure b
 		return nil
 	}
 
-	request := api.PullRequest{Name: model, Insecure: insecure}
+	request := api.PullRequest{Model: model, Insecure: insecure}
 	return client.Pull(ctx, &request, fn)
 }

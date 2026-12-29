@@ -344,7 +344,8 @@ func renderFlintPublisherJinjaPayload(t *testing.T, templatePath string, encoded
 	}
 	const script = `import json, sys
 from transformers.utils.chat_template_utils import render_jinja_template
-payload = json.load(sys.stdin)
+# Go writes UTF-8, regardless of the Windows console code page.
+payload = json.load(sys.stdin.buffer)
 with open(sys.argv[1], encoding="utf-8") as source:
     template = source.read()
 rendered, _ = render_jinja_template([payload["messages"]], tools=payload["tools"], chat_template=template, add_generation_prompt=True)

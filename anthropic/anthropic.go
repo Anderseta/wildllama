@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -19,6 +18,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/auth"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/types/model"
 )
@@ -1325,17 +1325,20 @@ func WebSearch(ctx context.Context, query string, maxResults int) (*OllamaWebSea
 	logutil.TraceContext(ctx, "anthropic: web search response", "status", resp.StatusCode)
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
+		respBody, _ := streamio.ReadPrefix(resp.Body, 64<<10)
 		return nil, fmt.Errorf("web search returned status %d: %s", resp.StatusCode, string(respBody))
 	}
 
-	var searchResp OllamaWebSearchResponse
-	if err := json.NewDecoder(resp.Body).Decode(&searchResp); err != nil {
+	var searchResp *OllamaWebSearchResponse
+	if err := streamio.NewDecoder(resp.Body).DecodeOne(ctx, &searchResp, "web search response"); err != nil {
 		return nil, fmt.Errorf("failed to decode web search response: %w", err)
+	}
+	if searchResp == nil {
+		return nil, errors.New("web search returned a null response")
 	}
 	logutil.TraceContext(ctx, "anthropic: web search results", "count", len(searchResp.Results))
 
-	return &searchResp, nil
+	return searchResp, nil
 }
 
 func ConvertOllamaToAnthropicResults(ollamaResults *OllamaWebSearchResponse) []WebSearchResult {

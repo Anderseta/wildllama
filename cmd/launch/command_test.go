@@ -2,12 +2,14 @@ package launch
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -487,14 +489,18 @@ func TestLaunchCmdHeadlessWithYes_AutoPullsMissingLocalModel(t *testing.T) {
 	withLauncherHooks(t)
 	withInteractiveSession(t, false)
 
-	var pullCalled bool
+	var pullCalled atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/show":
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":"model not found"}`)
 		case "/api/pull":
-			pullCalled = true
+			var request struct{ Model string }
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Model != "missing-model" {
+				t.Errorf("unexpected pull model %q: %v", request.Model, err)
+			}
+			pullCalled.Store(true)
 			w.WriteHeader(http.StatusOK)
 			fmt.Fprint(w, `{"status":"success"}`)
 		default:
@@ -519,7 +525,7 @@ func TestLaunchCmdHeadlessWithYes_AutoPullsMissingLocalModel(t *testing.T) {
 		t.Fatalf("launch command with --yes failed: %v", err)
 	}
 
-	if !pullCalled {
+	if !pullCalled.Load() {
 		t.Fatal("expected missing local model to be auto-pulled with --yes in headless mode")
 	}
 	if stub.ranModel != "missing-model" {

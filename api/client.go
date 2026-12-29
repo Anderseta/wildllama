@@ -33,6 +33,7 @@ import (
 	"github.com/ollama/ollama/auth"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/version"
 )
 
@@ -307,7 +308,7 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 		return drainAcknowledgement(respObj)
 	}
 
-	respBody, err := io.ReadAll(respObj.Body)
+	respBody, err := readResultBody(respObj)
 	if err != nil {
 		return err
 	}
@@ -328,6 +329,29 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 }
 
 const maxBufferSize = 8 * format.MegaByte
+
+func readResultBody(resp *http.Response) ([]byte, error) {
+	// Size is only a preallocation hint up to the normal frame budget.
+	// Larger non-streaming responses (e.g. embeddings) remain supported.
+	size := resp.ContentLength
+	if size > 0 && size <= maxBufferSize {
+		body := make([]byte, size)
+		if err := streamio.ReadExact(resp.Body, body); err != nil {
+			return nil, err
+		}
+		return body, nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err == nil && size > 0 {
+		if int64(len(body)) < size {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if int64(len(body)) > size {
+			return nil, streamio.ErrExcessLength
+		}
+	}
+	return body, err
+}
 
 func operationResponseMode(request any) (single, renderOnly bool) {
 	switch r := request.(type) {
@@ -355,7 +379,7 @@ func (b contextResponseBody) Read(p []byte) (int, error) {
 	if err := b.ctx.Err(); err != nil {
 		return 0, err
 	}
-	n, err := b.ReadCloser.Read(p)
+	n, err := streamio.ReadSome(b.ReadCloser, p)
 	// Closing a pending read may report EOF or a transport-specific error.
 	// Translate it here so callback errors and accepted Done frames still win.
 	if canceled := b.ctx.Err(); canceled != nil {
@@ -369,16 +393,14 @@ func (b contextResponseBody) Read(p []byte) (int, error) {
 // and wait for exactly one Close before handing control back to the caller.
 func closeResponseOnCancel(ctx context.Context, resp *http.Response) func() {
 	body := resp.Body
-	if ctx.Done() == nil || body == http.NoBody {
+	if body == http.NoBody {
 		return func() { _ = body.Close() }
 	}
 	resp.Body = contextResponseBody{ReadCloser: body, ctx: ctx}
-	closeBody := sync.OnceFunc(func() { _ = body.Close() })
-	stop := context.AfterFunc(ctx, closeBody)
-	return func() {
-		stop()
-		closeBody()
+	if ctx.Done() == nil {
+		return func() { _ = body.Close() }
 	}
+	return streamio.CloseOnCancel(ctx, body)
 }
 
 func (c *Client) stream(ctx context.Context, method, path string, data any, fn func([]byte) error) error {
@@ -415,7 +437,7 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	if single {
 		// A non-streamed result is one JSON document. Its formatting and
 		// total size are independent of the per-line bound on token frames.
-		body, err := io.ReadAll(response.Body)
+		body, err := readResultBody(response)
 		if err != nil {
 			return err
 		}

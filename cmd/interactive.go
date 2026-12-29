@@ -432,7 +432,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 					return err
 				}
 				req := &api.ShowRequest{
-					Name:    opts.Model,
+					Model:   opts.Model,
 					Runner:  opts.Runner,
 					System:  opts.System,
 					Options: opts.Options,

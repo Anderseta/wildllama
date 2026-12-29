@@ -120,6 +120,52 @@ func transportTestClient(status int, body io.ReadCloser) *Client {
 	})})
 }
 
+type idleTransportReader int
+
+func (r *idleTransportReader) Read(b []byte) (int, error) {
+	if *r > 0 {
+		*r--
+		return 0, nil
+	}
+	return copy(b, "{}"), io.EOF
+}
+
+func TestClientResultReadProgress(t *testing.T) {
+	for _, ctx := range []context.Context{context.Background(), t.Context()} {
+		for _, pauses := range []idleTransportReader{1, 1000} {
+			count := pauses
+			body := &transportTestBody{reader: &count}
+			_, err := transportTestClient(200, body).List(ctx)
+			if !body.closed || (pauses == 1 && err != nil) || (pauses > 1 && !errors.Is(err, io.ErrNoProgress)) {
+				t.Fatalf("pauses=%d: closed=%t err=%v", pauses, body.closed, err)
+			}
+		}
+	}
+}
+
+func TestClientDeclaredResultSize(t *testing.T) {
+	for _, streamCall := range []bool{false, true} {
+		for _, offset := range []int64{-1, 0, 1} {
+			const result = `{"done":true}`
+			body := &transportTestBody{reader: strings.NewReader(result)}
+			client := NewClient(&url.URL{Scheme: "http", Host: "localhost"}, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: body, ContentLength: int64(len(result)) + offset, Header: make(http.Header), Request: r}, nil
+			})})
+			var err error
+			called := false
+			if streamCall {
+				stream := false
+				err = client.Chat(t.Context(), &ChatRequest{Stream: &stream}, func(ChatResponse) error { called = true; return nil })
+			} else {
+				_, err = client.List(t.Context())
+			}
+			if !body.closed || (err == nil) != (offset == 0) || called != (streamCall && offset == 0) {
+				t.Fatalf("chat=%t offset=%d called=%t closed=%t err=%v", streamCall, offset, called, body.closed, err)
+			}
+		}
+	}
+}
+
 func TestClientStreamEmptyHTTPStatus(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusNoContent, http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusTooManyRequests, http.StatusInternalServerError} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

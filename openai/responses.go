@@ -813,14 +813,9 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 		options["temperature"] = 1.0
 	}
 
+	// Leave the model's own top_p default intact when the caller omits it.
 	if r.TopP != nil {
 		options["top_p"] = *r.TopP
-	} else { //nolint:staticcheck // SA9003: empty branch
-		// TODO(drifkin): OpenAI defaults to 1.0 here, but we don't follow that here
-		// in case the model has a different default. It would be best if we
-		// understood whether there was a model-specific default and if not, we
-		// should also default to 1.0, but that will require some additional
-		// plumbing
 	}
 
 	if r.MaxOutputTokens != nil {

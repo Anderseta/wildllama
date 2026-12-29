@@ -1198,7 +1198,7 @@ func PushHandler(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	request := api.PushRequest{Name: args[0], Insecure: insecure}
+	request := api.PushRequest{Model: args[0], Insecure: insecure}
 
 	if err := client.Push(cmd.Context(), &request, fn); err != nil {
 		if spinner != nil {
@@ -1343,7 +1343,7 @@ func DeleteHandler(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		if err := client.Delete(cmd.Context(), &api.DeleteRequest{Name: arg}); err != nil {
+		if err := client.Delete(cmd.Context(), &api.DeleteRequest{Model: arg}); err != nil {
 			return err
 		}
 		fmt.Printf("deleted '%s'\n", arg)
@@ -1402,7 +1402,7 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 		return errors.New("only one of '--license', '--modelfile', '--parameters', '--system', or '--template' can be specified")
 	}
 
-	req := api.ShowRequest{Name: args[0], Verbose: verbose}
+	req := api.ShowRequest{Model: args[0], Verbose: verbose}
 	resp, err := client.Show(cmd.Context(), &req)
 	if err != nil {
 		return err
@@ -1843,7 +1843,7 @@ func pullModelWithProgress(ctx context.Context, client *api.Client, name, runner
 		return nil
 	}
 
-	request := api.PullRequest{Name: name, Runner: runner, Insecure: insecure}
+	request := api.PullRequest{Model: name, Runner: runner, Insecure: insecure}
 	err := client.Pull(ctx, &request, fn)
 	if clearNotFound && isPullNotFoundErr(err) {
 		// The deferred Stop becomes a no-op after this.
