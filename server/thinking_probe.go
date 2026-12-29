@@ -79,7 +79,7 @@ func loadThinkingProbe(path string) (*model.Thinking, bool) {
 func rememberThinkingProbe(path string, controls *model.Thinking) {
 	thinkingProbeRecent.Lock()
 	thinkingProbeRecent.path = path
-	thinkingProbeRecent.result = controls
+	thinkingProbeRecent.result = controls.Clone()
 	thinkingProbeRecent.Unlock()
 }
 
@@ -178,7 +178,7 @@ func analyzeNativeThinking(ctx context.Context, m *Model, report func(api.Thinki
 	if !canProbeThinking(source) || !slices.Contains(m.Capabilities(), model.CapabilityThinking) {
 		return
 	}
-	static := thinking.TemplateControls(source)
+	static := m.nativeThinkingControls(source)
 	if hasNamedThinking(static) {
 		return
 	}
@@ -189,29 +189,34 @@ func analyzeNativeThinking(ctx context.Context, m *Model, report func(api.Thinki
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	select {
-	case thinkingProbeGate <- struct{}{}:
-		defer func() { <-thinkingProbeGate }()
-	case <-ctx.Done():
-		return
-	}
-	if _, ok := loadThinkingProbe(path); ok {
-		return
-	}
 	attempts := thinkingProbeAttempts(source)
 	send := func(state string, checked int, controls *model.Thinking) {
 		if report != nil && parent.Err() == nil {
 			report(api.ThinkingProgress{State: state, Checked: checked, Total: len(attempts), Controls: controls})
 		}
 	}
+	select {
+	case thinkingProbeGate <- struct{}{}:
+		defer func() { <-thinkingProbeGate }()
+	case <-ctx.Done():
+		send("unavailable", 0, nil)
+		return
+	}
+	if _, ok := loadThinkingProbe(path); ok {
+		return
+	}
 	send("checking", 0, nil)
-	if parent.Err() != nil {
+	if ctx.Err() != nil {
+		send("unavailable", 0, nil)
 		return
 	}
 	results, err := llm.ProbeChatTemplate(ctx, source, attempts, func(n int) { send("checking", n, nil) })
 	// A disconnected downloader says nothing about the template. Leave the
 	// next lookup free to retry instead of remembering a failed probe.
-	if parent.Err() != nil {
+	if ctx.Err() != nil {
+		// A busy queue may leave the helper only a fraction of its budget.
+		// Don't remember that timeout as a property of this model.
+		send("unavailable", 0, nil)
 		return
 	}
 	if err != nil {
@@ -223,7 +228,7 @@ func analyzeNativeThinking(ctx context.Context, m *Model, report func(api.Thinki
 	}
 	controls := probeThinkingControls(attempts, results)
 	saveThinkingProbe(path, controls)
-	send("complete", len(attempts), controls)
+	send("complete", len(attempts), m.Thinking())
 }
 
 func reportDownloadedThinking(ctx context.Context, name model.Name, runner string, emit func(api.ProgressResponse)) {

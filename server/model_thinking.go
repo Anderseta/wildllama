@@ -68,6 +68,19 @@ func (m *Model) Thinking() *model.Thinking {
 	return m.thinkingWithCapabilities(nil)
 }
 
+// Discovery and serving must prefer the same explicit runner controls. A
+// generic Jinja probe knows nothing about architecture-specific settings.
+func (m *Model) nativeThinkingControls(source string) *model.Thinking {
+	arch := m.metadata.String("general.architecture")
+	if arch == llm.NemoChonkArchitecture {
+		return &model.Thinking{Values: []any{"low", "high", "max"}, Default: "max"}
+	}
+	if llm.MuseGlimmerEffort(arch, source) {
+		return &model.Thinking{Values: []any{"low", "medium", "high", "xhigh"}, Default: "high"}
+	}
+	return thinking.TemplateControls(source)
+}
+
 func (m *Model) thinkingWithCapabilities(capabilities []model.Capability) *model.Thinking {
 	if m == nil || m.Config.RemoteHost != "" {
 		return nil
@@ -94,14 +107,8 @@ func (m *Model) thinkingWithCapabilities(capabilities []model.Capability) *model
 		return thinking
 	}
 	if m.HasChatTemplate && !usesOllamaRenderedChat(m) {
-		if m.metadata.String("general.architecture") == llm.NemoChonkArchitecture {
-			return &model.Thinking{Values: []any{"low", "high", "max"}, Default: "max"}
-		}
 		source := m.metadata.String("tokenizer.chat_template")
-		if llm.MuseGlimmerEffort(m.metadata.String("general.architecture"), source) {
-			return &model.Thinking{Values: []any{"low", "medium", "high", "xhigh"}, Default: "high"}
-		}
-		static := thinking.TemplateControls(source)
+		static := m.nativeThinkingControls(source)
 		if !hasNamedThinking(static) && canProbeThinking(source) {
 			if inferred, _ := loadThinkingProbe(thinkingProbePath(source)); inferred.Valid() {
 				return inferred

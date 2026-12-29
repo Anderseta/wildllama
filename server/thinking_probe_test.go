@@ -36,6 +36,41 @@ func TestThinkingProbeCancellationDoesNotPoisonNextLookup(t *testing.T) {
 	}
 }
 
+func TestThinkingAnalysisDefersToKnownRunnerLevels(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const source = "{% if enable_thinking %}<think>test</think>{% endif %}{# reasoning_effort xhigh #}"
+	for _, spec := range []struct{ arch, level string }{
+		{llm.NemoChonkArchitecture, "max"},
+		{llm.MuseGlimmerArchitecture, "xhigh"},
+	} {
+		m := &Model{
+			Config:          model.ConfigV2{Capabilities: []string{"completion", "thinking"}},
+			HasChatTemplate: true,
+			metadata:        ggufMetadata{KV: map[string]any{"tokenizer.chat_template": source, "general.architecture": spec.arch}},
+		}
+		if !m.Thinking().Supports(spec.level) {
+			t.Fatalf("fixture %s missing %s", spec.arch, spec.level)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		analyzeNativeThinking(ctx, m, func(p api.ThinkingProgress) {
+			t.Errorf("%s unnecessarily probed, got %s", spec.arch, p.State)
+			cancel()
+		})
+		cancel()
+	}
+}
+
+func TestCachedThinkingResultIndependentFromReport(t *testing.T) {
+	path := t.TempDir() + "/controls.json"
+	controls := &model.Thinking{Values: []any{false, "high"}, Default: "high"}
+	saveThinkingProbe(path, controls)
+	controls.Values[1] = "other"
+	cached, hit := loadThinkingProbe(path)
+	if !hit || !cached.Valid() || !cached.Supports("high") {
+		t.Fatalf("progress modified cached result: %#v", cached)
+	}
+}
+
 func TestDownloadedThinkingUsesRequestedRunner(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	writeShowManifestVariant(t, "with-thinking", manifest.RunnerGGML, manifest.FormatGGUF,
