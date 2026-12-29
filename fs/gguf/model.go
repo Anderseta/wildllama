@@ -16,9 +16,33 @@ import (
 // multiple files, but callers see one set of key-values and tensors.
 type Model struct {
 	files    []string
+	sources  SourceSnapshot
 	fileSize uint64
 	kv       *Metadata
 	tensors  Tensors
+}
+
+// SourceSnapshot identifies the ordered files whose headers were validated.
+// Retaining a snapshot keeps neither file handles nor tensor tables alive.
+type SourceSnapshot struct {
+	parts []os.FileInfo
+}
+
+// Sources returns a snapshot taken from the open handles at metadata read time.
+func (m *Model) Sources() SourceSnapshot {
+	if m == nil {
+		return SourceSnapshot{}
+	}
+	return m.sources
+}
+
+// Equal requires the same file identity, size and modification time per part.
+func (s SourceSnapshot) Equal(other SourceSnapshot) bool {
+	return len(s.parts) != 0 && slices.EqualFunc(s.parts, other.parts, sameSource)
+}
+
+func sameSource(a, b os.FileInfo) bool {
+	return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
 }
 
 // SplitLayout checks global model properties repeated by GGUF splitters.
@@ -240,10 +264,11 @@ func ReadModel(path string, maxArraySize int, shards ...string) (*Model, error) 
 	paths := make([]string, 1, len(shards)+1)
 	paths[0] = path
 	paths = append(paths, shards...)
-	return readModel(paths, maxArraySize, nil)
+	return readModel(paths, maxArraySize)
 }
 
-func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model, error) {
+func readModel(paths []string, maxArraySize int) (*Model, error) {
+	sources := SourceSnapshot{parts: make([]os.FileInfo, len(paths))}
 	var kv *Metadata
 	var tensors []TensorInfo
 	var fileSize, parameterCount, tensorBytes uint64
@@ -295,9 +320,7 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 			}
 		}
 		// Keep the size from the same open handle used to validate ranges.
-		if sources != nil {
-			sources[i] = metadata.fileInfo
-		}
+		sources.parts[i] = metadata.fileInfo
 		size := uint64(metadata.fileInfo.Size())
 		if size > math.MaxUint64-fileSize {
 			return nil, fmt.Errorf("%w GGUF file sizes overflow", ErrUnsupported)
@@ -336,6 +359,7 @@ func readModel(paths []string, maxArraySize int, sources []os.FileInfo) (*Model,
 	kv.values["general.parameter_count"] = Value{value: parameterCount}
 	return &Model{
 		files:    paths,
+		sources:  sources,
 		fileSize: fileSize,
 		kv:       kv,
 		tensors:  Tensors{items: tensors, size: tensorBytes},

@@ -3,11 +3,59 @@ package llm
 import (
 	"fmt"
 	"io"
+	"os"
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/ml"
 )
+
+func TestObservedPlacementChecksEveryModelFile(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_INITIAL_TOKENS", "0")
+	opts := api.DefaultOptions()
+	devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA", ID: "split-fixture"}, TotalMemory: 16 << 30}}
+	part := func(name string) string {
+		path, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "llama"}, []*gguftest.Tensor{
+			testGGUFTensor(name, gguf.TensorTypeF32, []uint64{1}),
+		})
+		return path
+	}
+	first, second := part("one"), part("two")
+	var cache gguf.BlobCache
+	read := func() *gguf.Model {
+		m, err := cache.ReadModel(first, 0, second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	runner := &llamaServerRunner{modelPath: first, metadata: read(), memGPU: 4 << 30, totalLayers: 8, gpuLayers: 8,
+		launch: llamaServerLaunchConfig{numParallel: 1, opts: opts, gpus: devices}}
+	runner.rememberPlacement()
+	if _, ok := ObservedServerVRAM(first, read(), opts, devices, 1, LlamaServerConfig{}); !ok {
+		t.Fatal("unchanged split model lost its placement")
+	}
+	for path, name := range map[string]string{second: "new", first: "alt"} {
+		old, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacement := part(name)
+		if err := os.Chtimes(replacement, old.ModTime(), old.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, path); err != nil {
+			t.Fatal(err)
+		}
+		runner.metadata = read()
+		if _, ok := ObservedServerVRAM(first, runner.metadata, opts, devices, 1, LlamaServerConfig{}); ok {
+			t.Fatal("same-size replacement reused the previous placement", path)
+		}
+		runner.rememberPlacement()
+	}
+}
 
 func TestObservedPlacementExcludesHostContextAndIncludesAllocator(t *testing.T) {
 	t.Setenv("OLLAMA_KV_CACHE_INITIAL_TOKENS", "0")
@@ -45,7 +93,7 @@ func TestObservedPlacementUsesExactRunnerAndDeviceSignature(t *testing.T) {
 	model := loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
 	opts := api.DefaultOptions()
 	opts.NumCtx = 4096
-	devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA", ID: "fixture"}, TotalMemory: 16 << 30}}
+	devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA", ID: "fixture"}, LibraryPath: []string{"cuda_v12"}, TotalMemory: 16 << 30}}
 	runner := &llamaServerRunner{modelPath: "fixture-observed", metadata: model, memGPU: 4 << 30, totalLayers: 8, gpuLayers: 8,
 		launch: llamaServerLaunchConfig{numParallel: 1, opts: opts, gpus: devices}}
 	runner.rememberPlacement()
@@ -58,6 +106,11 @@ func TestObservedPlacementUsesExactRunnerAndDeviceSignature(t *testing.T) {
 		t.Fatal("microbatch changed without invalidating observation")
 	}
 	opts.NumUbatch = 0
+	devices[0].LibraryPath[0] = "cuda_v13"
+	if _, ok := ObservedServerVRAM(runner.modelPath, model, opts, devices, 1, LlamaServerConfig{}); ok {
+		t.Fatal("backend build changed without invalidating observation")
+	}
+	devices[0].LibraryPath[0] = "cuda_v12"
 	devices[0].DriverMinor++
 	if _, ok := ObservedServerVRAM(runner.modelPath, model, opts, devices, 1, LlamaServerConfig{}); ok {
 		t.Fatal("driver changed without invalidating observation")

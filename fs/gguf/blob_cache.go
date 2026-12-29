@@ -20,9 +20,8 @@ type BlobCache struct {
 }
 
 type blobHeader struct {
-	key     string
-	model   *Model
-	sources []os.FileInfo
+	key   string
+	model *Model
 }
 
 // ReadModel checks all parts, in order, even on a cache hit. A replaced
@@ -41,8 +40,8 @@ func (c *BlobCache) ReadModel(path string, limit int, shards ...string) (*Model,
 		}
 	}
 	key := strconv.Itoa(limit) + "\x00" + strings.Join(paths, "\x00")
-	return c.lookup(key, paths, func(sources []os.FileInfo) (*Model, error) {
-		return readModel(paths, limit, sources)
+	return c.lookup(key, func() (*Model, error) {
+		return readModel(paths, limit)
 	})
 }
 
@@ -60,13 +59,15 @@ func (c *BlobCache) ReadFileMetadata(path string, limit int) (*Metadata, error) 
 		return nil, os.ErrInvalid
 	}
 	key := "part\x00" + strconv.Itoa(limit) + "\x00" + path
-	m, err := c.lookup(key, []string{path}, func(sources []os.FileInfo) (*Model, error) {
+	m, err := c.lookup(key, func() (*Model, error) {
 		md, err := ReadFileMetadata(path, limit)
 		if err != nil {
 			return nil, err
 		}
-		sources[0] = md.fileInfo
-		return &Model{files: []string{path}, kv: md, tensors: Tensors{items: md.tensors, size: md.tensorBytes}, fileSize: uint64(md.fileInfo.Size())}, nil
+		return &Model{
+			files: []string{path}, sources: SourceSnapshot{parts: []os.FileInfo{md.fileInfo}},
+			kv: md, tensors: Tensors{items: md.tensors, size: md.tensorBytes}, fileSize: uint64(md.fileInfo.Size()),
+		}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -74,19 +75,18 @@ func (c *BlobCache) ReadFileMetadata(path string, limit int) (*Metadata, error) 
 	return m.kv, nil
 }
 
-func (c *BlobCache) lookup(key string, paths []string, read func([]os.FileInfo) (*Model, error)) (*Model, error) {
+func (c *BlobCache) lookup(key string, read func() (*Model, error)) (*Model, error) {
 	result, err, _ := c.flights.Do(key, func() (any, error) {
 		entry := c.take(key)
 		if entry == nil || !entry.current() {
-			entry = &blobHeader{key: key, sources: make([]os.FileInfo, len(paths))}
-			m, err := read(entry.sources)
+			m, err := read()
 			if err != nil {
 				return nil, err
 			}
 			if !cacheableHeader(m, len(key)) {
 				return m, nil
 			}
-			entry.model = m
+			entry = &blobHeader{key: key, model: m}
 		}
 		c.mu.Lock()
 		copy(c.recent[1:], c.recent[:])
@@ -116,7 +116,7 @@ func (c *BlobCache) take(key string) *blobHeader {
 }
 
 func (e *blobHeader) current() bool {
-	for i, old := range e.sources {
+	for i, old := range e.model.sources.parts {
 		// Stat the open handle as on the initial read. In particular Windows
 		// path-based Stat can defer looking up a file ID until after a rename.
 		f, err := os.Open(e.model.files[i])
@@ -124,8 +124,7 @@ func (e *blobHeader) current() bool {
 			return false
 		}
 		info, err := f.Stat()
-		if f.Close() != nil || err != nil || !info.Mode().IsRegular() ||
-			info.Size() != old.Size() || !info.ModTime().Equal(old.ModTime()) || !os.SameFile(info, old) {
+		if f.Close() != nil || err != nil || !info.Mode().IsRegular() || !sameSource(info, old) {
 			return false
 		}
 	}

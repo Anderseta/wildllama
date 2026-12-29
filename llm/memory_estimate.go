@@ -100,7 +100,7 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 		switch kind {
 		case draftTypeMTP:
 			if (qwenMTPLayout(kv.Architecture()) || kv.Architecture() == NemoChonkArchitecture) &&
-				hasMTPDraftMetadata(kv) && !e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
+				!e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
 				return e
 			}
 		case draftTypeDFlash, draftTypeDFlash2, draftTypeDSpark, draftTypeEagle3, draftTypeSimple:
@@ -147,19 +147,24 @@ const (
 )
 
 func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, parallel int, context, initialContext uint64, role cacheRole) bool {
-	layers := kv.BlockCount()
-	if layers == 0 || layers > 4096 {
-		return false
-	}
+	arch := kv.Architecture()
 	if role == externalMTP {
 		opts.SpeculativeType = draftTypeMTP
 	}
-	trunkLayers, mtpLayers, ok := estimateMemoryLayers(kv, layers, opts)
+	layers, mtpLayers, headOverride, ok := estimateMemoryLayers(kv)
 	if !ok {
 		return false
 	}
+	trunkLayers := layers - mtpLayers
+	if opts.DraftNumPredict <= 0 || (opts.SpeculativeType != "" && opts.SpeculativeType != "auto" && opts.SpeculativeType != draftTypeMTP) {
+		mtpLayers = 0
+	}
 	var firstLayer uint64
 	switch role {
+	case targetOnly:
+		if mtpLayers > 0 {
+			opts.SpeculativeType = draftTypeMTP // reserve rollback even for tensor-only legacy heads
+		}
 	case targetWithSidecar:
 		mtpLayers = 0 // a selected external draft replaces the embedded head
 	case externalMTP:
@@ -184,7 +189,6 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 	e.BatchDependent = e.BatchDependent || swaPattern != nil
 	// A single GGUF key can describe all layers or an entire vector. Look
 	// them up once per plan, including when the layer is repeated by Looped.
-	arch := kv.Architecture()
 	qwen4 := arch == "qwen4exp"
 	looped := role != externalMTP && qwen4 && opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] == "t3"
 	if looped && (trunkLayers != 40 || kv.Uint("hyper_connection.count") != 4) {
@@ -211,6 +215,12 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 		}
 	}
 	recurrence := kv.KeyValue("attention.recurrent_layers")
+	// A legacy file's recurrence mask describes its original trunk. The
+	// translated prediction layers are always attention layers.
+	recurrenceLayers := layers
+	if trunkLayers == kv.BlockCount() {
+		recurrenceLayers = trunkLayers
+	}
 	interval, ok := optionalMemoryDimension(kv, "full_attention_interval", 4)
 	if !ok && !recurrence.Valid() && qwenMTPLayout(arch) {
 		return false
@@ -218,7 +228,7 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 	dims := attentionDimensions{
 		heads: kv.KeyValue("attention.head_count").Value, kvHeads: kv.KeyValue("attention.head_count_kv").Value,
 		key: kv.KeyValue("attention.key_length").Value, value: kv.KeyValue("attention.value_length").Value,
-		embedding: kv.EmbeddingLength(),
+		embedding: kv.EmbeddingLength(), kvHeadOverride: headOverride,
 	}
 	uniform := dims.uniform()
 	var cachedRow uint64
@@ -246,7 +256,7 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 			heads, present := dims.kvHeads.LayerUint(layer, layers)
 			recr, ok = heads == 0, present && heads <= 1 && (!isMTP || heads == 1)
 		} else if !isMTP {
-			recr, ok = estimatedRecurrentLayer(arch, recurrence, interval, layer, layers)
+			recr, ok = estimatedRecurrentLayer(arch, recurrence, interval, layer, recurrenceLayers)
 		}
 		if !ok {
 			return false
@@ -388,19 +398,97 @@ func optionalMemoryDimension(kv *gguf.Metadata, key string, fallback uint64) (ui
 	return fallback, !kv.Has(key)
 }
 
-func estimateMemoryLayers(kv *gguf.Metadata, layers uint64, opts api.Options) (uint64, uint64, bool) {
-	if !qwenMTPLayout(kv.Architecture()) {
-		return layers, 0, true
+func estimateMemoryLayers(kv *gguf.Metadata) (layers, mtp, headOverride uint64, ok bool) {
+	layers = kv.BlockCount()
+	if layers == 0 || layers > 4096 {
+		return 0, 0, 0, false
 	}
-	mtp, ok := optionalMemoryDimension(kv, "nextn_predict_layers", 0)
-	if !ok || mtp >= layers {
-		return 0, 0, false
+	arch := kv.Architecture()
+	if !qwenMTPLayout(arch) {
+		return layers, 0, 0, true
 	}
-	trunk := layers - mtp
-	if opts.DraftNumPredict > 0 && (opts.SpeculativeType == "" || opts.SpeculativeType == "auto" || opts.SpeculativeType == draftTypeMTP) {
-		return trunk, mtp, true
+	mtp, ok = optionalMemoryDimension(kv, "nextn_predict_layers", 0)
+	if !ok {
+		return 0, 0, 0, false
 	}
-	return trunk, 0, true
+	switch arch {
+	case "qwen35", "qwen35moe":
+		layers, mtp, headOverride = qwen35CacheLayout(kv, layers, mtp)
+	case "qwen3next":
+		if table, ok := kv.KeyValue("attention.head_count_kv").Any().([]uint32); ok {
+			for name := range kv.TensorTypes() {
+				if strings.HasSuffix(name, ".ssm_dt") {
+					headOverride = collapsedKVHeads(table, 0)
+					break
+				}
+			}
+		}
+	}
+	return layers, mtp, headOverride, layers <= 4096 && mtp < layers
+}
+
+// Mirror collapse_u32_array_to_max in llama-ollama-compat.cpp. Only a
+// recognized legacy layout replaces the per-layer table with a scalar.
+func collapsedKVHeads(table []uint32, fallback uint64) uint64 {
+	var heads uint64
+	for _, n := range table {
+		heads = max(heads, uint64(n))
+	}
+	if heads == 0 {
+		return fallback
+	}
+	return heads
+}
+
+// Mirror apply_qwen35_text_fixes in llama-ollama-compat.cpp. Published files
+// can store MTP outside the block table and a KV head count per trunk layer.
+// The loader appends the prediction layers and uses one KV width throughout.
+func qwen35CacheLayout(kv *gguf.Metadata, layers, mtp uint64) (uint64, uint64, uint64) {
+	compat := kv.Has("vision.block_count") || kv.Has("image_token_id") ||
+		kv.Has("ssm.v_head_reordered") || kv.Has("rope.mrope_interleaved")
+	var legacy uint64
+	for name := range kv.TensorTypes() {
+		if strings.HasPrefix(name, "v.") {
+			compat = true
+		}
+		if !strings.HasPrefix(name, "mtp.") {
+			continue
+		}
+		legacy = max(legacy, 1)
+		if rest, ok := strings.CutPrefix(name, "mtp.layers."); ok {
+			index, suffix, _ := strings.Cut(rest, ".")
+			if n, err := strconv.ParseUint(index, 10, 32); err == nil && suffix != "" {
+				legacy = max(legacy, n+1)
+			}
+		}
+	}
+	var heads uint64
+	if compat || legacy > 0 {
+		if table, ok := kv.KeyValue("attention.head_count_kv").Any().([]uint32); ok {
+			heads = collapsedKVHeads(table, 2)
+		}
+	}
+	if legacy == 0 {
+		return layers, mtp, heads
+	}
+	var trunk uint64
+	for name := range kv.TensorTypes() {
+		rest, ok := strings.CutPrefix(name, "blk.")
+		if !ok {
+			continue
+		}
+		if strings.Contains(name, ".nextn.") {
+			return layers, mtp, heads // native heads take precedence
+		}
+		index, _, ok := strings.Cut(rest, ".")
+		if n, err := strconv.ParseUint(index, 10, 32); ok && err == nil {
+			trunk = max(trunk, n+1)
+		}
+	}
+	if trunk == 0 {
+		trunk = layers
+	}
+	return vramAdd(trunk, legacy), legacy, heads
 }
 
 func separateKVCacheTypes(opts api.Options, fallback string) (string, string) {
@@ -542,6 +630,7 @@ func qwen4IndexLayout(kv *gguf.Metadata, layers uint64) (uint64, uint64, bool) {
 type attentionDimensions struct {
 	heads, kvHeads, key, value gguf.Value
 	embedding                  uint64
+	kvHeadOverride             uint64
 }
 
 // Only reuse the unscaled row. Recurrence, SWA and Looped multiplicity
@@ -563,7 +652,9 @@ func (d *attentionDimensions) row(layout cacheRowLayout, layer, layers uint64) (
 		return 0, false
 	}
 	kvHeads := heads
-	if d.kvHeads.Any() != nil {
+	if d.kvHeadOverride != 0 {
+		kvHeads = d.kvHeadOverride
+	} else if d.kvHeads.Any() != nil {
 		kvHeads, ok = d.kvHeads.LayerUint(layer, layers)
 	}
 	if !ok || kvHeads == 0 {

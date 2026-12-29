@@ -14,8 +14,9 @@ import (
 )
 
 type placementObservation struct {
-	bytes uint64
-	used  uint64
+	bytes   uint64
+	used    uint64
+	sources gguf.SourceSnapshot
 }
 
 var placements = struct {
@@ -30,7 +31,9 @@ func placementKey(path string, model *gguf.Model, opts api.Options, devices []ml
 	}
 	var gpu []any
 	for _, device := range devices {
-		gpu = append(gpu, []any{device.DeviceID, device.TotalMemory, device.Driver(), device.Compute()})
+		// The same device can use different backend builds (e.g. CUDA 12
+		// and 13). Keep the ordered search path, as ml.ByLibrary does.
+		gpu = append(gpu, []any{device.DeviceID, device.LibraryPath, device.TotalMemory, device.Driver(), device.Compute()})
 	}
 	var environment []string
 	for _, entry := range os.Environ() {
@@ -64,12 +67,15 @@ func ObservedServerVRAM(path string, model *gguf.Model, opts api.Options, device
 	placements.Lock()
 	defer placements.Unlock()
 	entry, ok := placements.entries[key]
-	if ok {
-		placements.clock++
-		entry.used = placements.clock
-		placements.entries[key] = entry
+	// A reloaded GGUF may have replaced any part, including a same-size
+	// replacement with the original timestamp. Match the validated handles.
+	if !ok || !entry.sources.Equal(model.Sources()) {
+		return 0, false
 	}
-	return entry.bytes, ok
+	placements.clock++
+	entry.used = placements.clock
+	placements.entries[key] = entry
+	return entry.bytes, true
 }
 
 func (s *llamaServerRunner) rememberPlacement() {
@@ -95,7 +101,7 @@ func (s *llamaServerRunner) rememberPlacement() {
 	placements.Lock()
 	defer placements.Unlock()
 	placements.clock++
-	placements.entries[key] = placementObservation{bytes: bytes, used: placements.clock}
+	placements.entries[key] = placementObservation{bytes: bytes, used: placements.clock, sources: s.metadata.Sources()}
 	if len(placements.entries) > 64 {
 		var oldest [32]byte
 		age := ^uint64(0)

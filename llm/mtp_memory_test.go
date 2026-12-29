@@ -1,10 +1,106 @@
 package llm
 
 import (
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
+
+func TestEstimateServerVRAMLegacyQwen35MTP(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	opts := api.DefaultOptions()
+	opts.NumCtx, opts.DraftNumPredict = 131072, 2
+	initial := 1024
+	opts.KVCacheInitialTokens = &initial
+	opts.RunnerEnv = map[string]string{"OLLAMA_KV_CACHE_TYPE": "q8_0", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K": "f16", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V": "f16"}
+	base := EstimateServerVRAM("", loadTestGGUF(t, qwen35MemoryMetadata()), opts, 1)
+	if !base.Valid || base.Recurrent == 0 {
+		t.Fatalf("target: %+v", base)
+	}
+	for _, tc := range []struct {
+		arch, tensor string
+		heads        uint64
+	}{
+		{"qwen35", "mtp.fc.weight", 1},
+		{"qwen35moe", "mtp.layers.1.attn_q.weight", 2},
+	} {
+		t.Run(tc.arch, func(t *testing.T) {
+			kv := gguftest.KV{}
+			for key, value := range qwen35MemoryMetadata() {
+				kv[strings.Replace(key, "qwen35.", tc.arch+".", 1)] = value
+			}
+			kv["general.architecture"] = tc.arch
+			// Published files describe only the trunk. The native translator
+			// takes the maximum head count and adds the legacy prediction layers.
+			counts := make([]uint32, 32)
+			counts[3], counts[31] = 2, 4
+			kv[tc.arch+".attention.head_count_kv"] = counts
+			if tc.arch == "qwen35moe" {
+				mask := make([]bool, 32)
+				for i := range mask {
+					mask[i] = (i+1)%4 != 0
+				}
+				kv[tc.arch+".attention.recurrent_layers"] = mask
+			}
+			path, model := writeTestGGUF(t, kv, []*gguftest.Tensor{
+				testGGUFTensor("blk.31.attn_q.weight", gguf.TensorTypeF32, []uint64{1}),
+				testGGUFTensor(tc.tensor, gguf.TensorTypeF32, []uint64{1}),
+			})
+			extra := tc.heads * (512 << 20)
+			for _, mode := range []string{"auto", draftTypeMTP, "none"} {
+				local := opts
+				local.SpeculativeType = mode
+				got := EstimateServerVRAM("", model, local, 1)
+				want, rollback := extra, uint64(3)
+				if mode == "none" {
+					want, rollback = 0, 1
+				}
+				if !got.Valid || got.KV != base.KV+want || got.InitialKV != base.InitialKV+want || got.Recurrent != rollback*base.Recurrent {
+					t.Fatalf("%s: base=%+v estimate=%+v", mode, base, got)
+				}
+			}
+			config := LlamaServerConfig{DraftModelPath: path}
+			plan, err := config.PrepareDraft(model, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := plan.EstimateServerVRAM("", model, opts, 1)
+			if !got.Valid || got.KV != base.KV+extra || got.InitialKV != base.InitialKV+extra || got.Recurrent != 3*base.Recurrent {
+				t.Fatalf("external MTP must replace the embedded head: %+v", got)
+			}
+		})
+	}
+	_, bad := writeTestGGUF(t, qwen35MemoryMetadata(), []*gguftest.Tensor{
+		testGGUFTensor("mtp.layers.4294967295.attn_q.weight", gguf.TensorTypeF32, []uint64{1}),
+	})
+	if got := EstimateServerVRAM("", bad, opts, 1); got.Valid || got.Total() != math.MaxUint64 {
+		t.Fatalf("oversized MTP layout: %+v", got)
+	}
+}
+
+func TestEstimateServerVRAMLegacyQwen3NextKVHeads(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	opts := api.DefaultOptions()
+	opts.NumCtx = 4096
+	kv := gguftest.KV{
+		"general.architecture": "qwen3next", "qwen3next.block_count": uint32(2),
+		"qwen3next.full_attention_interval": uint32(1), "qwen3next.embedding_length": uint32(1024),
+		"qwen3next.attention.head_count": uint32(8), "qwen3next.attention.head_count_kv": []uint32{1, 4},
+	}
+	for suffix, heads := range map[string]uint64{"ssm_dt": 8, "ssm_dt.bias": 5} {
+		_, model := writeTestGGUF(t, kv, []*gguftest.Tensor{
+			testGGUFTensor("blk.0."+suffix, gguf.TensorTypeF32, []uint64{1}),
+		})
+		got := EstimateServerVRAM("", model, opts, 1)
+		if !got.Valid || got.KV != heads*128*4*4096 {
+			t.Fatalf("%s: %+v", suffix, got)
+		}
+	}
+}
 
 func TestEstimateServerVRAMQwen35MTPHead(t *testing.T) {
 	clearEstimateCacheEnvironment(t)
