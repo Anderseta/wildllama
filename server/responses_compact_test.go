@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,6 +23,49 @@ import (
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestLocalCompactionKeepsWholeTranscriptOrSignalsOverflow(t *testing.T) {
+	plan, err := openai.PrepareStandaloneCompaction([]byte(`{"model":"fixture","input":[
+		{"type":"message","role":"user","content":"original constraint"},
+		{"type":"message","role":"assistant","content":"old answer"},
+		{"type":"message","role":"user","content":"latest request"}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := plan.SummaryRequest("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses/compact", nil)
+	for _, window := range []int{3, 4} {
+		response := runResponsesCompactionInference(c, body, func(inner *gin.Context) {
+			var req api.ChatRequest
+			if err := middleware.BindInferenceJSON(inner, &req); err != nil {
+				t.Fatal(err)
+			}
+			// Count one token per message, including the compactor's system turn.
+			m := &Model{Config: testConfigWithRenderer("qwen3.5")}
+			opts := &api.Options{Runner: api.Runner{NumCtx: window}}
+			count := func(_ context.Context, p string) (int, error) {
+				return strings.Count(p, "<|im_end|>"), nil
+			}
+			prompt, _, err := chatPrompt(inner.Request.Context(), m, count, opts, req.Messages, nil, nil, true)
+			if err != nil {
+				inner.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+			if !strings.Contains(prompt, "original constraint") || !strings.Contains(prompt, "old answer") || !strings.Contains(prompt, "latest request") {
+				t.Error("summary generation silently lost part of the transcript")
+			}
+			inner.JSON(http.StatusOK, api.ChatResponse{Done: true})
+		})
+		if (window == 3 && !isCompactionContextLimit(response)) || (window == 4 && response.status != http.StatusOK) {
+			t.Fatalf("window %d: status %d, body %s", window, response.status, response.body.String())
+		}
+	}
+}
 
 func TestIsCompactionContextLimit(t *testing.T) {
 	for _, tt := range []struct {
