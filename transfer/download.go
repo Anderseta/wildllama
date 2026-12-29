@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -243,7 +242,6 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 			}
 		}
 
-		start := time.Now()
 		release, err := d.holdBody(ctx)
 		if err != nil {
 			return err
@@ -256,6 +254,7 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 				return err
 			}
 		}
+		start := time.Now() // waiting for a concurrency slot is not part of the transfer
 		n, err := d.downloadOnce(ctx, blob)
 		release()
 		if err == nil {
@@ -667,98 +666,68 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 // copy streams src to dst, cancelling the caller's request context when the
 // transfer stalls or falls far behind the median speed.
 func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, dst io.Writer, src io.Reader, h io.Writer, size int64) (int64, error) {
-	var n atomic.Int64
-	var lastRead atomic.Int64
-	start := time.Now()
-
-	// The watchdog cancels the caller's context, so it has to stop when this
-	// copy ends rather than when that context does.
-	done := make(chan struct{})
-	defer close(done)
-
-	go func() {
-		// Keep the one-second speed checks, but wake sooner when the
-		// inactivity deadline falls between them. Track monotonic time.
-		nextCheck := func(idle time.Duration) time.Duration {
-			if d.stallTimeout > 0 {
-				return min(time.Second, d.stallTimeout-idle)
-			}
-			return time.Second
-		}
-		timer := time.NewTimer(nextCheck(time.Since(start)))
-		defer timer.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-				elapsed := time.Since(start)
-				idle := elapsed - time.Duration(lastRead.Load())
-				if d.stallTimeout > 0 && idle >= d.stallTimeout {
-					cancel(errStalled)
-					return
-				}
-				if elapsed > 5*time.Second {
-					if m := d.speeds.median(); m > 0 && float64(n.Load())/elapsed.Seconds() < m*0.1 {
-						cancel(errSlow)
-						return
-					}
-				}
-				timer.Reset(nextCheck(idle))
-			}
-		}
-	}()
-
+	var n int64
+	var readTime time.Duration
+	nextSpeedCheck := 5 * time.Second
+	body := streamio.IdleReader{Ctx: ctx, Cancel: cancel, Source: src, Timeout: d.stallTimeout, Cause: errStalled}
 	buf := make([]byte, 32*1024)
 	for {
 		if err := ctx.Err(); err != nil {
 			if c := context.Cause(ctx); c != nil {
-				return n.Load(), c
+				return n, c
 			}
-			return n.Load(), err
+			return n, err
 		}
 
-		remaining := size - n.Load()
+		remaining := size - n
 		// Read at most one byte past the advertised end, even for chunked
 		// responses. Never charge or write that byte to the partial file.
-		nr, err := streamio.ReadSome(src, buf[:min(int64(len(buf))-1, remaining)+1])
+		started := time.Now()
+		nr, err := body.Read(buf[:min(int64(len(buf))-1, remaining)+1])
+		readTime += time.Since(started)
 		overlong := int64(nr) > remaining
 		if overlong {
 			nr = int(remaining)
 		}
 		if nr > 0 {
-			lastRead.Store(int64(time.Since(start)))
 			nw, writeErr := dst.Write(buf[:nr])
 			if nw > 0 {
 				if _, hashErr := h.Write(buf[:nw]); hashErr != nil {
-					return n.Load(), hashErr
+					return n, hashErr
 				}
 				d.progress.add(int64(nw))
-				n.Add(int64(nw))
+				n += int64(nw)
 			}
 			if writeErr != nil {
-				return n.Load(), writeErr
+				return n, writeErr
 			}
 			if nw != nr {
-				return n.Load(), io.ErrShortWrite
+				return n, io.ErrShortWrite
 			}
 		}
 		if overlong {
-			return n.Load(), fmt.Errorf("%w: body exceeds expected size", ErrInvalidDownloadRange)
+			return n, fmt.Errorf("%w: body exceeds expected size", ErrInvalidDownloadRange)
 		}
 		if cause := context.Cause(ctx); cause != nil {
-			return n.Load(), cause
+			return n, cause
+		}
+		// A single blocked read is bounded by IdleReader. A trickle of
+		// bytes still needs a speed check, using only time spent reading.
+		if err == nil && n < size && readTime >= nextSpeedCheck {
+			nextSpeedCheck = readTime + time.Second
+			if m := d.speeds.median(); m > 0 && float64(n)/readTime.Seconds() < m*0.1 {
+				cancel(errSlow)
+				return n, errSlow
+			}
 		}
 		if err == io.EOF {
-			if n.Load() != size {
-				return n.Load(), io.ErrUnexpectedEOF
+			if n != size {
+				return n, io.ErrUnexpectedEOF
 			}
-			return n.Load(), nil
+			return n, nil
 		}
 		if err != nil {
-			return n.Load(), err
+			return n, err
 		}
 	}
 }

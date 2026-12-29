@@ -70,9 +70,7 @@ type blobDownloadPart struct {
 	Size      int64
 	Completed atomic.Int64
 
-	lastUpdatedMu sync.Mutex
-	lastUpdated   time.Time
-	diskWritten   int64 // physical high-water mark, owned by this part's worker
+	diskWritten int64 // physical high-water mark, owned by this part's worker
 
 	*blobDownload `json:"-"`
 }
@@ -88,6 +86,7 @@ const (
 	numDownloadParts              = 16
 	minDownloadPartSize     int64 = 100 * format.MegaByte
 	maxDownloadPartSize     int64 = 1000 * format.MegaByte
+	maxDownloadCheckpoints        = 4096
 	downloadCheckpointBytes int64 = 16 << 20
 )
 
@@ -107,10 +106,15 @@ func (p *blobDownloadPart) StopsAt() int64 {
 	return p.Offset + p.Size
 }
 
-func (p *blobDownloadPart) recordActivity() {
-	p.lastUpdatedMu.Lock()
-	p.lastUpdated = time.Now()
-	p.lastUpdatedMu.Unlock()
+// Prepare runs before disk admission. Keep the established checkpoint
+// boundaries for ordinary blobs, but don't allocate billions of parts or
+// look up as many files for an implausibly large manifest/HEAD length.
+func downloadPartSize(total int64) int64 {
+	size := max(minDownloadPartSize, min(total/numDownloadParts, maxDownloadPartSize))
+	if total > maxDownloadCheckpoints*maxDownloadPartSize {
+		return 1 + (total-1)/maxDownloadCheckpoints
+	}
+	return size
 }
 
 func (b *blobDownload) Prepare(ctx context.Context, requestURL *url.URL, opts *registryOptions) error {
@@ -154,7 +158,7 @@ func (b *blobDownload) Prepare(ctx context.Context, requestURL *url.URL, opts *r
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	size := max(minDownloadPartSize, min(b.Total/numDownloadParts, maxDownloadPartSize))
+	size := downloadPartSize(b.Total)
 	for offset := int64(0); offset < b.Total; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -266,7 +270,15 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 	return nil
 }
 
-func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, opts *registryOptions, file *os.File) error {
+type blobSource struct {
+	client *http.Client
+	url    *url.URL
+}
+
+func resolveBlobSource(ctx context.Context, original *url.URL, opts *registryOptions) (*blobSource, error) {
+	// The request builder may select HTTP for a local registry.
+	address := *original
+	requestURL := &address
 	var registryAuth string
 	directURL, err := func() (*url.URL, error) {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -317,7 +329,7 @@ func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, o
 		}
 	}()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var client *http.Client
@@ -326,11 +338,38 @@ func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, o
 	} else {
 		client = transfer.NewRedirectClient(requestURL.String(), opts.Insecure)
 	}
-	defer client.CloseIdleConnections()
+	return &blobSource{client: client, url: directURL}, nil
+}
 
+func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, opts *registryOptions, file *os.File) error {
+	initial, err := resolveBlobSource(ctx, requestURL, opts)
+	if err != nil {
+		return err
+	}
+	defer initial.client.CloseIdleConnections()
 	g, inner := errgroup.WithContext(ctx)
+	// All parts of a large file can hit the same expired storage URL.
+	// Refresh through the original registry once, under the same redirect
+	// policy. Leave other transfers running and never replay a denied refresh.
+	var current atomic.Pointer[blobSource]
+	current.Store(initial)
+	renew := sync.OnceValues(func() (*blobSource, error) {
+		src, err := resolveBlobSource(inner, requestURL, opts)
+		if err == nil {
+			current.Store(src)
+		}
+		return src, err
+	})
+	defer func() {
+		if src := current.Load(); src != initial {
+			src.client.CloseIdleConnections()
+		}
+	}()
 	g.SetLimit(numDownloadParts)
 	for i := range b.Parts {
+		if inner.Err() != nil {
+			break
+		}
 		part := b.Parts[i]
 		part.diskWritten = part.Completed.Load()
 		if part.Completed.Load() == part.Size {
@@ -345,13 +384,24 @@ func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, o
 				if b.disk != nil {
 					w = &modelDiskWriter{writer: w, reservation: b.disk, part: part, position: part.Completed.Load()}
 				}
-				err = b.downloadChunk(inner, client, directURL, w, part)
+				src := current.Load()
+				err = b.downloadChunk(inner, src.client, src.url, w, part)
 				switch {
+				case errors.Is(err, errBlobAccess):
+					if src != initial {
+						return err
+					}
+					if _, refreshErr := renew(); refreshErr != nil {
+						return refreshErr
+					}
+					try-- // refresh does not count as a transfer failure
+					continue
 				case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ENOSPC), imagegen.IsDiskSpaceError(err), errors.Is(err, transfer.ErrInvalidDownloadRange), errors.Is(err, errDownloadCheckpoint):
 					// Do not retry cancellation, disk exhaustion or a response that
 					// cannot safely advance this byte range.
 					return err
 				case errors.Is(err, errPartStalled):
+					slog.Info("download part stalled", "digest", b.Digest, "part", part.N, "attempt", try+1)
 					// A slow but advancing connection may keep resuming.
 					// Repeated stalls at the same byte must exhaust the budget.
 					if part.Completed.Load() > start {
@@ -381,7 +431,10 @@ func (b *blobDownload) downloadParts(ctx context.Context, requestURL *url.URL, o
 		})
 	}
 
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // downloadDiscoveryRedirect follows only redirects within the original
@@ -418,123 +471,119 @@ func sameRegistryOrigin(a, b *url.URL) bool {
 	return port(a) == port(b)
 }
 
+var errBlobAccess = errors.New("blob storage denied access")
+
 func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, requestURL *url.URL, w io.Writer, part *blobDownloadPart) error {
-	g, ctx := errgroup.WithContext(ctx)
-	attemptStarted := time.Now()
-	transferDone := make(chan struct{})
-	g.Go(func() error {
-		defer close(transferDone)
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
-		if err != nil {
+	small := 0
+	for {
+		before := part.Completed.Load()
+		if err := b.downloadRange(ctx, client, requestURL, w, part); err != nil {
 			return err
 		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", part.StartsAt(), part.StopsAt()-1))
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
+		after := part.Completed.Load()
+		if after == part.Size {
+			return nil
 		}
-		defer resp.Body.Close()
-		remaining := part.Size - part.Completed.Load()
-		start := part.StartsAt()
-		// A registry without Range support can replay a single-part blob on
-		// resume. Validate the entire response and discard the repeated prefix
-		// without writing or crediting it again. Keep multipart ranges strict.
-		if resp.StatusCode == http.StatusOK && part.Offset == 0 && part.Size == b.Total &&
-			len(resp.Header.Values("Content-Range")) == 0 {
-			start = 0
-		}
-		if err := transfer.ValidateDownloadResponse(resp, start, part.StopsAt()-start, b.Total); err != nil {
-			return err
-		}
-		// Remember errors returned with the last replayed byte (CopyN may
-		// suppress them) and bound empty reads across all three phases.
-		body := &streamio.Reader{Reader: resp.Body}
-		if replay := part.StartsAt() - start; replay > 0 {
-			if _, err := io.CopyN(downloadReplayWriter{part}, body, replay); err != nil {
-				return err
+		// Permit capped HTTP ranges without letting a server turn a large
+		// download into millions of one-byte requests. Keep the checkpoint.
+		if after-before < 64<<10 {
+			small++
+			if after <= before || small >= 8 {
+				return fmt.Errorf("%w: repeated tiny ranges, resume is available", transfer.ErrInvalidDownloadRange)
 			}
+		} else {
+			small = 0
 		}
-
-		progress := &downloadProgressWriter{writer: w, part: part}
-		n, err := io.Copy(progress, io.LimitReader(body, remaining))
-		if n < remaining && err == nil {
-			err = io.EOF
-		}
-		if n == remaining {
-			// CopyN suppresses errors at exactly the requested length. A
-			// chunked reply must also finish cleanly at this boundary. Never
-			// write the extra byte into the adjacent worker's range.
-			if err == nil && resp.ContentLength < 0 {
-				var extra [1]byte
-				if got, tailErr := io.ReadFull(body, extra[:]); got > 0 {
-					err = fmt.Errorf("%w: body exceeds requested byte range", transfer.ErrInvalidDownloadRange)
-				} else if tailErr != io.EOF {
-					err = tailErr
-				}
-			}
-			if err != nil {
-				b.Completed.Add(-n)
-				// A malformed ending invalidates this attempt, including
-				// any intermediate checkpoint saved during the copy.
-				if progress.checkpointed {
-					if restoreErr := part.checkpoint(); restoreErr != nil {
-						return errors.Join(err, fmt.Errorf("%w: %w", errDownloadCheckpoint, restoreErr))
-					}
-				}
-				return err
-			}
-		}
-		if n > 0 {
-			// The range was validated before copying. Even after a connection
-			// reset the prefix accepted by the file writer can be resumed.
-			part.Completed.Add(n)
-			if err := part.checkpoint(); err != nil {
-				return fmt.Errorf("%w: %w", errDownloadCheckpoint, err)
-			}
-		}
-		return err
-	})
-
-	g.Go(func() error {
-		ticker := time.NewTicker(min(time.Second, downloadStallTimeout/2))
-		defer ticker.Stop()
-		for {
-			select {
-			case <-transferDone:
-				return nil
-			case <-ticker.C:
-				part.lastUpdatedMu.Lock()
-				lastUpdated := part.lastUpdated
-				part.lastUpdatedMu.Unlock()
-				if lastUpdated.Before(attemptStarted) {
-					lastUpdated = attemptStarted
-				}
-
-				if time.Since(lastUpdated) > downloadStallTimeout {
-					const msg = "%s part %d stalled; retrying. If this persists, press ctrl-c to exit, then 'ollama pull' to find a faster connection."
-					slog.Info(fmt.Sprintf(msg, b.Digest[7:19], part.N))
-					// reset last updated
-					part.lastUpdatedMu.Lock()
-					part.lastUpdated = time.Time{}
-					part.lastUpdatedMu.Unlock()
-					return errPartStalled
-				}
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-	})
-
-	return g.Wait()
+	}
 }
 
-// A slow replay is still network activity for the stall watchdog.
-type downloadReplayWriter struct{ part *blobDownloadPart }
+func (b *blobDownload) downloadRange(ctx context.Context, client *http.Client, requestURL *url.URL, w io.Writer, part *blobDownloadPart) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", part.StartsAt(), part.StopsAt()-1))
+	// Cover connection setup and headers separately from the body. Do not
+	// count slow local writes and checkpoint saves as a stalled connection.
+	headerTimer := time.AfterFunc(downloadStallTimeout, func() { cancel(errPartStalled) })
+	resp, err := client.Do(req)
+	if !headerTimer.Stop() {
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	defer streamio.CloseOnCancel(ctx, resp.Body)()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("%w: HTTP %d", errBlobAccess, resp.StatusCode)
+	}
+	start := part.StartsAt()
+	// A registry without Range support can replay a single-part blob on
+	// resume. Validate the entire response and discard the repeated prefix
+	// without writing or crediting it again. Keep multipart ranges strict.
+	if resp.StatusCode == http.StatusOK && part.Offset == 0 && part.Size == b.Total &&
+		len(resp.Header.Values("Content-Range")) == 0 {
+		start = 0
+	}
+	span, err := transfer.DownloadResponseSize(resp, start, part.StopsAt()-start, b.Total)
+	if err != nil {
+		return err
+	}
+	remaining := span - (part.StartsAt() - start)
+	// Remember errors returned with the last replayed byte (CopyN may
+	// suppress them) and bound empty reads across all three phases.
+	reader := &streamio.IdleReader{Ctx: ctx, Cancel: cancel, Source: resp.Body, Timeout: downloadStallTimeout, Cause: errPartStalled}
+	body := &streamio.Reader{Reader: reader}
+	if replay := part.StartsAt() - start; replay > 0 {
+		if _, err := io.CopyN(io.Discard, body, replay); err != nil {
+			return err
+		}
+	}
 
-func (w downloadReplayWriter) Write(p []byte) (int, error) {
-	w.part.recordActivity()
-	return len(p), nil
+	progress := &downloadProgressWriter{writer: w, part: part}
+	n, err := io.Copy(progress, io.LimitReader(body, remaining))
+	if n < remaining && err == nil {
+		err = io.EOF
+	}
+	if n == remaining {
+		// CopyN suppresses errors at exactly the requested length. A
+		// chunked reply must also finish cleanly at this boundary. Never
+		// write the extra byte into the adjacent worker's range.
+		if err == nil && resp.ContentLength < 0 {
+			var extra [1]byte
+			if got, tailErr := io.ReadFull(body, extra[:]); got > 0 {
+				err = fmt.Errorf("%w: body exceeds requested byte range", transfer.ErrInvalidDownloadRange)
+			} else if tailErr != io.EOF {
+				err = tailErr
+			}
+		}
+		if err != nil {
+			b.Completed.Add(-n)
+			// A malformed ending invalidates this attempt, including
+			// any intermediate checkpoint saved during the copy.
+			if progress.checkpointed {
+				if restoreErr := part.checkpoint(); restoreErr != nil {
+					return errors.Join(err, fmt.Errorf("%w: %w", errDownloadCheckpoint, restoreErr))
+				}
+			}
+			return err
+		}
+	}
+	if n > 0 {
+		// The range was validated before copying. Even after a connection
+		// reset the prefix accepted by the file writer can be resumed.
+		part.Completed.Add(n)
+		if err := part.checkpoint(); err != nil {
+			return fmt.Errorf("%w: %w", errDownloadCheckpoint, err)
+		}
+	}
+	return err
 }
 
 type downloadProgressWriter struct {
@@ -548,7 +597,6 @@ func (w *downloadProgressWriter) Write(p []byte) (int, error) {
 	n, err := w.writer.Write(p)
 	if n > 0 {
 		w.part.blobDownload.Completed.Add(int64(n))
-		w.part.recordActivity()
 		// A single response can span a gigabyte. Save accepted prefixes
 		// across process restarts, but only checkpoint the last byte once
 		// the response ending has been validated by downloadChunk.

@@ -284,39 +284,6 @@ const componentReadTimeout = 2 * time.Minute
 
 var errComponentStalled = fmt.Errorf("component download stalled for %s; resume is available", componentReadTimeout)
 
-// Installers share one slot. A connection stuck after headers must not
-// block every other installation for the entire multi-hour client timeout.
-type componentBody struct {
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	src    io.Reader
-	timer  *time.Timer
-}
-
-func (b *componentBody) Read(p []byte) (int, error) {
-	if err := b.ctx.Err(); err != nil {
-		return 0, err
-	}
-	// Arm only around the read. Disk flushes, verification and callbacks
-	// never count as network inactivity. Reuse one timer for the whole body.
-	if b.timer == nil {
-		b.timer = time.AfterFunc(componentReadTimeout, func() { b.cancel(errComponentStalled) })
-	} else {
-		b.timer.Reset(componentReadTimeout)
-	}
-	n, err := streamio.ReadSome(b.src, p)
-	if !b.timer.Stop() {
-		<-b.ctx.Done() // never rearm a timer whose callback is already running
-	}
-	if cancelled := b.ctx.Err(); cancelled != nil {
-		if context.Cause(b.ctx) == errComponentStalled {
-			return 0, errComponentStalled
-		}
-		return 0, cancelled
-	}
-	return n, err
-}
-
 // Close every response before the next request or the potentially long SHA-256
 // pass. Only a complete, contiguous advertised span can advance the loop.
 func appendComponentRange(client *http.Client, req *http.Request, c InstalledComponent, previous os.FileInfo, buffer []byte, emit func(string, string, int64)) (os.FileInfo, error) {
@@ -367,7 +334,7 @@ func appendComponentRange(client *http.Client, req *http.Request, c InstalledCom
 	if response.ContentLength >= 0 && response.ContentLength != endExclusive-start {
 		return nil, errors.New("download server returned an inconsistent Content-Length")
 	}
-	body := &componentBody{ctx: ctx, cancel: cancel, src: response.Body}
+	body := &streamio.IdleReader{Ctx: ctx, Cancel: cancel, Source: response.Body, Timeout: componentReadTimeout, Cause: errComponentStalled}
 	if start < offset {
 		// A server ignoring Range sends the pinned object from byte 0.
 		// Preserve the existing prefix even when this reply is interrupted.
