@@ -15,46 +15,96 @@ import (
 	"github.com/ollama/ollama/internal/streamio"
 )
 
+// A port can be reused after startup recovery. Carry the lifetime of the
+// particular child selected when we constructed the request.
+type nativeRequest struct {
+	*http.Request
+	child context.Context
+	// SSE terminal events, native diagnostics and frozen checkpoint saves
+	// may finish during shutdown. They still need a live child at dispatch.
+	drain bool
+}
+
 // Auxiliary calls such as tokenization may run outside an inference slot.
 // Check the child again after encoding and snapshot its port under the same
 // lock as shutdown. Keep already dispatched streams free to report errors.
-func (s *llamaServerRunner) newNativePost(ctx context.Context, route string, body io.Reader) (*http.Request, error) {
+func (s *llamaServerRunner) newNativePost(ctx context.Context, route string, body io.Reader) (nativeRequest, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nativeRequest{}, err
 	}
 	s.processMu.RLock()
-	port := s.port
-	stopped := s.closed || s.pending != nil && s.pending.Err() != nil
+	port, child := s.port, s.pending
+	stopped := s.closed || child != nil && child.Err() != nil
 	s.processMu.RUnlock()
 	if stopped {
-		return nil, errRunnerClosed
+		return nativeRequest{}, errRunnerClosed
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", port, route), body)
 	if err != nil {
-		return nil, err
+		return nativeRequest{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if id := api.RequestID(ctx); id != "" {
 		req.Header.Set("X-Request-ID", id)
 	}
-	return req, nil
+	return nativeRequest{Request: req, child: child}, nil
+}
+
+func nativeRequestError(ctx, child context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if child != nil && child.Err() != nil {
+		return errRunnerClosed
+	}
+	return nil
 }
 
 // Private runner routes return HTTP 200 for both JSON and SSE. A partial
 // reply can itself contain valid JSON or even a terminal SSE event. Never
 // treat those bytes as a completed operation. Leave error responses to the
 // route-specific handlers (including older runners' feature fallbacks).
-func (s *llamaServerRunner) doNative(req *http.Request) (*http.Response, error) {
-	res, err := s.httpClient().Do(req)
-	if err != nil {
+func (s *llamaServerRunner) doNative(req nativeRequest) (*http.Response, error) {
+	ctx, child := req.Context(), req.child
+	if err := nativeRequestError(ctx, child); err != nil {
 		return nil, err
 	}
+	wire := req.Request
+	var release func()
+	if !req.drain && child != nil {
+		lifetime, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(child, cancel)
+		release = func() { stop(); cancel() }
+		wire = wire.WithContext(lifetime)
+	} else {
+		child = nil
+	}
+	res, err := s.httpClient().Do(wire)
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		if stopped := nativeRequestError(ctx, child); stopped != nil {
+			return nil, stopped
+		}
+		return nil, err
+	}
+	body := res.Body
+	closeResponse := func() error {
+		if release != nil {
+			release()
+		}
+		return body.Close()
+	}
+	if stopped := nativeRequestError(ctx, child); stopped != nil {
+		closeResponse()
+		return nil, stopped
+	}
 	if res.StatusCode < 400 && (res.StatusCode != http.StatusOK || len(res.Header.Values("Content-Range")) != 0) {
-		res.Body.Close()
+		closeResponse()
 		return nil, fmt.Errorf("incomplete llama-server response to %s (HTTP %d)", req.URL.Path, res.StatusCode)
 	}
-	ctx := req.Context()
-	closeBody := sync.OnceValue(res.Body.Close)
+	closeBody := sync.OnceValue(closeResponse)
 	// Legacy and in-process transports can omit the length (zero or -1).
 	// Only enforce a positive length. Error details are best-effort.
 	remaining := int64(-1)
@@ -62,8 +112,8 @@ func (s *llamaServerRunner) doNative(req *http.Request) (*http.Response, error) 
 		remaining = res.ContentLength
 	}
 	res.Body = &nativeResponseBody{
-		ctx: ctx, body: res.Body, closeBody: closeBody, remaining: remaining,
-		stop: context.AfterFunc(ctx, func() { _ = closeBody() }),
+		ctx: ctx, child: child, body: res.Body, closeBody: closeBody, remaining: remaining,
+		stop: context.AfterFunc(wire.Context(), func() { _ = closeBody() }),
 	}
 	return res, nil
 }
@@ -72,6 +122,7 @@ func (s *llamaServerRunner) doNative(req *http.Request) (*http.Response, error) 
 // cancellation, terminal cleanup, diagnostic timeouts and normal exit.
 type nativeResponseBody struct {
 	ctx       context.Context
+	child     context.Context
 	body      io.Reader
 	remaining int64
 	closeBody func() error
@@ -79,10 +130,13 @@ type nativeResponseBody struct {
 }
 
 func (b *nativeResponseBody) Read(p []byte) (int, error) {
+	if err := nativeRequestError(b.ctx, b.child); err != nil {
+		return 0, err
+	}
 	n, err := streamio.ReadSome(b.body, p)
 	// A transport may report EOF or a closed connection after cancellation.
 	// Do not let it complete a partial reply or obscure the reason for exit.
-	if cause := b.ctx.Err(); cause != nil {
+	if cause := nativeRequestError(b.ctx, b.child); cause != nil {
 		return 0, cause
 	}
 	if b.remaining >= 0 {

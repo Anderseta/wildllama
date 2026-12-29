@@ -153,7 +153,7 @@ type llamaServerRunner struct {
 	checkpointRebase       string          // prefix requiring an independent save after a failed detached delta
 	processMu              sync.RWMutex    // serializes starts, stops and split alias cleanup
 	closed                 bool            // terminal Close, unlike a stop during a startup retry
-	pending                context.Context // one queue lifetime per native child
+	pending                context.Context // queued and auxiliary work for one native child
 	cancelPending          context.CancelFunc
 	port                   int
 	cmd                    *exec.Cmd
@@ -1693,9 +1693,9 @@ func (s *llamaServerRunner) startProcess() error {
 	grammars := schemaGrammars
 	go func(cmd *exec.Cmd, done chan struct{}) {
 		err := cmd.Wait()
-		port.Release()
 		s.status.finishLog()
 		cancelPending()
+		port.Release()
 		s.doneErr = err
 		if msg := s.lastErrMsg(); err != nil && msg != "" {
 			slog.Error("llama-server terminated", "error", err, "exit", ExitStatusFromError(err))
@@ -1767,7 +1767,10 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, _, _, closed := s.processSnapshot(); closed {
+	s.processMu.RLock()
+	stopped := s.closed || s.pending != nil && s.pending.Err() != nil
+	s.processMu.RUnlock()
+	if stopped {
 		return nil, errRunnerClosed
 	}
 	s.rememberPlacement()
@@ -1957,7 +1960,9 @@ func (s *llamaServerRunner) lastLoadActivity() time.Time {
 // getServerStatus checks llama-server's /health endpoint.
 // llama-server returns {"status":"ok"}, {"status":"loading model"}, or {"status":"error"}.
 func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, error) {
-	cmd, done, port, closed := s.processSnapshot()
+	s.processMu.RLock()
+	cmd, done, port, closed, child := s.cmd, s.done, s.port, s.closed, s.pending
+	s.processMu.RUnlock()
 	if closed {
 		return ServerStatusError, errRunnerClosed
 	}
@@ -1974,7 +1979,7 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 		return ServerStatusError, fmt.Errorf("error creating health request: %v", err)
 	}
 
-	resp, err := s.doNative(req)
+	resp, err := s.doNative(nativeRequest{Request: req, child: child})
 	if err != nil {
 		if ctx.Err() != nil {
 			return ServerStatusNotResponding, ctx.Err()
@@ -2017,7 +2022,7 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 	// A loading or busy response also makes Ping succeed. Revalidate every
 	// status against the child that answered, including legacy 503 replies.
 	current, currentDone, _, closed := s.processSnapshot()
-	if closed || current != cmd || currentDone != done {
+	if closed || current != cmd || currentDone != done || child != nil && child.Err() != nil {
 		return ServerStatusError, errRunnerClosed
 	}
 	if state := exitedProcessState(cmd, done); state != nil {
@@ -2094,13 +2099,19 @@ func (s *llamaServerRunner) Ping(ctx context.Context) error {
 }
 
 func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
+	s.processMu.RLock()
+	cmd, done, started, closed := s.cmd, s.done, s.loadStart, s.closed
+	s.processMu.RUnlock()
+	if closed {
+		return errRunnerClosed
+	}
 	s.startLoadTracking(time.Now())
 	defer s.stopLoadTracking()
 
 	stallTimeout := envconfig.LoadTimeout()
 	lastActivity := s.lastLoadActivity()
 	if lastActivity.IsZero() {
-		lastActivity = s.loadStart
+		lastActivity = started
 	}
 	if lastActivity.IsZero() {
 		lastActivity = time.Now()
@@ -2118,7 +2129,14 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 		case <-ctx.Done():
 			slog.Warn("client connection closed before llama-server finished loading, aborting load")
 			return fmt.Errorf("timed out waiting for llama-server to start: %w", ctx.Err())
-		case <-s.done:
+		case <-done:
+			// The completion barrier publishes only this generation's
+			// ProcessState and doneErr. Don't read a replacement's fields.
+			s.processMu.RLock()
+			defer s.processMu.RUnlock()
+			if s.closed || s.cmd != cmd || s.done != done {
+				return errRunnerClosed
+			}
 			if msg := s.lastErrMsg(); msg != "" {
 				if s.doneErr == nil {
 					return fmt.Errorf("llama-server process has terminated: %s", msg)
@@ -2162,7 +2180,7 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 			return fmt.Errorf("timed out waiting for llama-server to start - %s", msg)
 		}
 
-		if state := exitedProcessState(s.cmd, s.done); state != nil {
+		if state := exitedProcessState(cmd, done); state != nil {
 			msg := s.lastErrMsg()
 			return fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(state.ExitCode()), msg)
 		}
@@ -2174,7 +2192,13 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 			return fmt.Errorf("llama-server startup cancelled: %w", err)
 		}
 		if errors.Is(statusErr, errRunnerClosed) {
-			return statusErr
+			current, currentDone, _, closed := s.processSnapshot()
+			if closed || done == nil || current != cmd || currentDone != done {
+				return statusErr
+			}
+			// Wait for the reaper to publish this child's exit diagnostic.
+			// It cancels pending work before completing CUDA retry details.
+			status = ServerStatusNotResponding
 		}
 
 		statusChanged := lastStatus != status
@@ -2191,11 +2215,14 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 
 		switch status {
 		case ServerStatusReady:
+			if current, currentDone, _, closed := s.processSnapshot(); closed || current != cmd || currentDone != done {
+				return errRunnerClosed
+			}
 			if s.status != nil {
 				s.status.SetLastError("")
 				s.status.setActivityPhase("ready")
 			}
-			slog.Info(fmt.Sprintf("llama-server started in %0.2f seconds", time.Since(s.loadStart).Seconds()))
+			slog.Info(fmt.Sprintf("llama-server started in %0.2f seconds", time.Since(started).Seconds()))
 			return nil
 		case ServerStatusError:
 			msg := s.lastErrMsg()
@@ -2211,7 +2238,7 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 		lastStatus = status
 		select {
 		case <-ctx.Done():
-		case <-s.done:
+		case <-done:
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
@@ -2593,6 +2620,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		s.checkpointResident = ""
 		s.handoffBlocked = true
 	}
+	serverReq.drain = true
 	res, err := s.doNative(serverReq)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -3064,6 +3092,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		serverReq.Header.Set(preparedChatHeader, key)
 	}
 
+	serverReq.drain = true
 	res, err := s.doNative(serverReq)
 	if err != nil {
 		if ctx.Err() != nil {

@@ -229,6 +229,7 @@ func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action st
 	if err != nil {
 		return 0, err
 	}
+	req.drain = fields["checkpoint_async"] == true
 	res, err := s.doNative(req)
 	if err != nil {
 		return 0, err
