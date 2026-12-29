@@ -14,6 +14,7 @@ import (
 
 func TestObservedPlacementChecksEveryModelFile(t *testing.T) {
 	t.Setenv("OLLAMA_KV_CACHE_INITIAL_TOKENS", "0")
+	t.Setenv("WILDLLAMA_COMPUTE_GROWTH", "0")
 	opts := api.DefaultOptions()
 	devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA", ID: "split-fixture"}, TotalMemory: 16 << 30}}
 	part := func(name string) string {
@@ -59,6 +60,7 @@ func TestObservedPlacementChecksEveryModelFile(t *testing.T) {
 
 func TestObservedPlacementExcludesHostContextAndIncludesAllocator(t *testing.T) {
 	t.Setenv("OLLAMA_KV_CACHE_INITIAL_TOKENS", "0")
+	t.Setenv("WILDLLAMA_COMPUTE_GROWTH", "0")
 	model := loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
 	opts := api.DefaultOptions()
 	devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA", ID: "fixture"}, TotalMemory: 16 << 30}}
@@ -67,6 +69,8 @@ func TestObservedPlacementExcludesHostContextAndIncludesAllocator(t *testing.T) 
 		"llama_memory_recurrent: CPU RS buffer size = 100.00 MiB\n",
 		"impl: CUDA0 MoE cache size = 32.00 MiB for 256.00 MiB of host experts\n",
 		"wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":0,\"host_bytes\":1234,\"capacity_bytes\":1234}\n",
+		"llama_kv_cache: CUDA0 KV buffer size = 32.00 MiB\nKV growth: 2048 initial cells, 65536 logical cells, 1024.00 MiB virtual capacity\n",
+		"wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":1024,\"host_bytes\":0,\"capacity_bytes\":4096}\n",
 		"",
 	} {
 		runner, writer := kvRuntimeFixture()
@@ -81,7 +85,7 @@ func TestObservedPlacementExcludesHostContextAndIncludesAllocator(t *testing.T) 
 		runner.rememberPlacement()
 		bytes, ok := ObservedServerVRAM(runner.modelPath, model, opts, devices, 1, LlamaServerConfig{})
 		if log != "" && ok {
-			t.Fatalf("host context became a full GPU placement: %q", log)
+			t.Errorf("partial context became a full GPU placement: %q", log)
 		}
 		if log == "" && (!ok || bytes <= 2<<30) {
 			t.Fatalf("placement missed observed allocator usage and headroom: %d", bytes)
@@ -89,7 +93,50 @@ func TestObservedPlacementExcludesHostContextAndIncludesAllocator(t *testing.T) 
 	}
 }
 
+func TestObservedPlacementRequiresStableReservation(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_INITIAL_TOKENS", "0")
+	t.Setenv("WILDLLAMA_COMPUTE_GROWTH", "0")
+	t.Setenv("WILDLLAMA_COMPACT_ATTN_MASK", "1")
+	model := loadTestGGUF(t, gguftest.KV{"general.architecture": "llama"})
+	opts := api.DefaultOptions()
+	devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA", ID: "fixture-reservation"}, TotalMemory: 16 << 30}}
+	runner, writer := kvRuntimeFixture()
+	runner.modelPath, runner.metadata = "fixture-reservation", model
+	runner.launch = llamaServerLaunchConfig{numParallel: 1, opts: opts, gpus: devices}
+	_, _ = io.WriteString(writer, "load_tensors: offloaded 33/33 layers to GPU\n"+
+		"load_tensors: CUDA0 model buffer size = 1024.00 MiB\n"+
+		"wildllama_activity {\"kind\":\"kv_memory\",\"scope\":\"target\",\"gpu_bytes\":2147483648,\"host_bytes\":0,\"capacity_bytes\":2147483648}\n")
+	runner.rememberPlacement()
+	observed := func() (uint64, bool) {
+		return ObservedServerVRAM(runner.modelPath, model, runner.launch.opts, devices, 1, runner.launch.config)
+	}
+	if bytes, ok := observed(); !ok || bytes < 3<<30 {
+		t.Errorf("missing committed GPU cache: bytes=%d hit=%t", bytes, ok)
+	}
+	t.Setenv("WILDLLAMA_COMPACT_ATTN_MASK", "0")
+	if _, ok := observed(); ok {
+		t.Error("reused compact attention mask allocation for a full mask")
+	}
+	t.Setenv("WILDLLAMA_COMPACT_ATTN_MASK", "1")
+	t.Setenv("WILDLLAMA_COMPUTE_GROWTH", "1")
+	if _, ok := observed(); ok {
+		t.Error("reused placement after enabling compute growth")
+	}
+	runner.launch.opts.RunnerEnv = map[string]string{"WILDLLAMA_COMPUTE_GROWTH": "1"}
+	runner.rememberPlacement()
+	if _, ok := observed(); ok {
+		t.Error("initial compute buffer size was cached as a full reservation")
+	}
+	runner.launch.opts.RunnerEnv["WILDLLAMA_COMPUTE_GROWTH"] = "0"
+	runner.rememberPlacement()
+	if _, ok := observed(); !ok {
+		t.Error("runner override disabling compute growth was ignored")
+	}
+}
+
 func TestObservedPlacementUsesExactRunnerAndDeviceSignature(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_INITIAL_TOKENS", "0")
+	t.Setenv("WILDLLAMA_COMPUTE_GROWTH", "0")
 	model := loadTestGGUF(t, map[string]any{"general.architecture": "llama"})
 	opts := api.DefaultOptions()
 	opts.NumCtx = 4096

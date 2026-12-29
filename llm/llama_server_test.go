@@ -3296,6 +3296,38 @@ func TestExternalDraftType(t *testing.T) {
 	})
 }
 
+func TestShardedDSparkLaunch(t *testing.T) {
+	part := func(index uint16, name string) string {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "*.gguf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		kv := gguftest.KV{"general.architecture": "dflash", "split.count": uint16(2), "split.no": index, "split.tensors.count": int32(2)}
+		err = gguftest.Write(f, kv, []*gguftest.Tensor{testGGUFTensor(name, gguf.TensorTypeF32, []uint64{1})})
+		if err := errors.Join(err, f.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return f.Name()
+	}
+	first, second := part(0, "blk.0.attn_q.weight"), part(1, "markov_w1.weight")
+	if kind, err := ExternalDraftType(first, second); err != nil || kind != draftTypeDSpark {
+		t.Errorf("Markov head in second shard: kind=%q err=%v", kind, err)
+	}
+	target := loadTestGGUF(t, qwen4MemoryMetadata())
+	cfg := LlamaServerConfig{DraftModelPath: first, DraftModelShardPaths: []string{second}}
+	opts := api.DefaultOptions()
+	opts.DraftNumPredict, opts.SpeculativeType = 2, "auto"
+	kind, err := resolveDraftConfig(target, opts, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--spec-type", "draft-dspark", "--spec-draft-n-max", "2", "--spec-draft-model", first}
+	if got := appendDraftArgs(nil, kind, cfg.DraftModelPath, opts, 1); !slices.Equal(got, want) {
+		t.Errorf("sharded draft args = %v, want %v", got, want)
+	}
+}
+
 func TestDraftRequiresMatchingAuxiliary(t *testing.T) {
 	target := loadTestGGUF(t, gguftest.KV{"general.architecture": "llama"})
 	embedded := loadTestGGUF(t, qwen4MemoryMetadata())

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -38,8 +39,18 @@ func placementKey(path string, model *gguf.Model, opts api.Options, devices []ml
 	var environment []string
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(key, "LLAMA_ARG_") || strings.HasPrefix(key, "GGML_") || key == "OLLAMA_FLASH_ATTENTION" || key == "OLLAMA_KV_CACHE_TYPE" || key == "WILDLLAMA_FP8_KV" {
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
+		switch key {
+		case "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "WILDLLAMA_FP8_KV",
+			"WILDLLAMA_GRAPH_VARIANTS_MIB", "WILDLLAMA_COMPACT_ATTN_MASK", "WILDLLAMA_CUDA_POOL_TRIM",
+			"WILDLLAMA_KV_HOST_MIB", "WILDLLAMA_KV_CACHE_PAGING", "WILDLLAMA_PAGED_ATTENTION":
 			environment = append(environment, entry)
+		default:
+			if strings.HasPrefix(key, "LLAMA_ARG_") || strings.HasPrefix(key, "GGML_") {
+				environment = append(environment, entry)
+			}
 		}
 	}
 	slices.Sort(environment)
@@ -51,16 +62,21 @@ func placementKey(path string, model *gguf.Model, opts api.Options, devices []ml
 	return sha256.Sum256(encoded)
 }
 
+// The native compute graph can start with only 8192 rows even when the
+// entire KV cache is resident. Neither growing reservation is a lifetime
+// bound for admission. Respect an explicit per-runner override in both cases.
+func fixedPlacementReservation(opts api.Options) bool {
+	initial, err := api.ResolveKVCacheInitialTokens(opts)
+	return err == nil && initial == 0 && gpuNativeEnvironment(opts, "WILDLLAMA_COMPUTE_GROWTH") != "1"
+}
+
 func ObservedServerVRAM(path string, model *gguf.Model, opts api.Options, devices []ml.DeviceInfo, parallel int, config LlamaServerConfig) (uint64, bool) {
 	// Mirror rememberPlacement before enumerating the process environment,
 	// statting the file and serializing a key that can never be a hit.
 	if parallel != 1 || opts.HostKVRecovery || len(devices) == 0 || config.DraftModelPath != "" || config.EnableMTP || model.KV().ExpertCount() != 0 {
 		return 0, false
 	}
-	if initial, err := api.ResolveKVCacheInitialTokens(opts); err != nil || initial > 0 {
-		// A load-time observation of growing KV is not an upper bound on its
-		// later commitment. Keep admission nominal until native eligibility and
-		// a lifetime resource reservation can be proven by the scheduler.
+	if !fixedPlacementReservation(opts) {
 		return 0, false
 	}
 	key := placementKey(path, model, opts, devices, parallel, config)
@@ -79,7 +95,7 @@ func ObservedServerVRAM(path string, model *gguf.Model, opts api.Options, device
 }
 
 func (s *llamaServerRunner) rememberPlacement() {
-	if initial, err := api.ResolveKVCacheInitialTokens(s.launch.opts); err != nil || initial > 0 {
+	if !fixedPlacementReservation(s.launch.opts) {
 		return
 	}
 	if s.launch.numParallel != 1 || s.launch.modelExperts != 0 || len(s.launch.projectors) != 0 || s.launch.draftType != "" ||
@@ -88,9 +104,15 @@ func (s *llamaServerRunner) rememberPlacement() {
 	}
 	s.memoryMu.RLock()
 	managed, _ := s.status.managedVRAM()
-	bytes := max(s.memGPU, managed)
+	bytes := max(s.memGPU, managed, s.currentGPUBytesLocked(s.memGPU))
 	_, host := s.hostContextMemoryLocked()
 	full := s.totalLayers > 0 && s.gpuLayers >= s.totalLayers && s.gpuLayerOverflow == 0 && s.moeRAMWeightLimit == 0 && !s.memHostExperts && host == 0
+	if s.output != nil {
+		// A runner can report partial commitment independently of the
+		// requested initial size. Check both legacy and structured telemetry.
+		kv := s.output.kvCommitted
+		full = full && !s.output.totals.growing && (kv == nil || kv.GPUBytes >= kv.CapacityBytes)
+	}
 	s.memoryMu.RUnlock()
 	if !full || bytes == 0 || len(s.launch.gpus) == 0 {
 		return

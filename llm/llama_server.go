@@ -1310,13 +1310,14 @@ func ExternalDraftType(path string, shards ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("load draft model metadata: %w", err)
 	}
-	return draftLaunchType(externalDraftType(f)), nil
+	return draftLaunchType(externalDraftType(f), shards), nil
 }
 
-// Keep native auto-detection for DSpark, but retain the actual algorithm
-// internally for memory admission and explicit profile compatibility checks.
-func draftLaunchType(kind string) string {
-	if kind == draftTypeDSpark {
+// Native DSpark detection reads only the first GGUF. For split drafts,
+// pass the algorithm resolved from all shards so a Markov head in a later
+// part cannot be mistaken for ordinary DFlash.
+func draftLaunchType(kind string, shards []string) string {
+	if kind == draftTypeDSpark && len(shards) == 0 {
 		return ""
 	}
 	return kind
@@ -1362,7 +1363,7 @@ func HasEmbeddedMTP(kv *gguf.Metadata, tensors gguf.Tensors) bool {
 
 func resolveDraftConfig(f *gguf.Model, opts api.Options, config *LlamaServerConfig) (string, error) {
 	plan, err := config.PrepareDraft(f, opts)
-	return draftLaunchType(plan.kind), err
+	return draftLaunchType(plan.kind, config.DraftModelShardPaths), err
 }
 
 // DraftPlan holds the selected header for all admission passes of one load.
@@ -1530,7 +1531,7 @@ func NewLlamaServerRunner(
 		return nil, err
 	}
 	draftPlan, err := config.PrepareDraftForDevices(f, opts, gpus, numParallel)
-	draftType := draftLaunchType(draftPlan.kind)
+	draftType := draftLaunchType(draftPlan.kind, config.DraftModelShardPaths)
 	if err != nil {
 		return nil, err
 	}

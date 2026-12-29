@@ -233,6 +233,33 @@ func TestEstimateMoEWithAuxiliaryCache(t *testing.T) {
 	}
 }
 
+func TestEstimateMoEPlainDraftReplacesEmbeddedMTP(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	target := loadTestGGUF(t, qwen4MemoryMetadata())
+	path, _ := writeTestGGUF(t, gguftest.KV{
+		"general.architecture": "llama", "llama.block_count": uint32(2),
+		"llama.embedding_length": uint32(512), "llama.attention.head_count": uint32(8),
+	}, nil)
+	opts := api.DefaultOptions()
+	opts.NumCtx, opts.DraftNumPredict = 4096, 3
+	estimate := func(mode string) ServerVRAMEstimate {
+		t.Helper()
+		cfg := LlamaServerConfig{DraftModelPath: path}
+		opts.SpeculativeType = mode
+		plan, err := cfg.PrepareDraft(target, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plan.EstimateServerVRAM("", target, opts, 1)
+	}
+	want := estimate(draftTypeSimple)
+	for _, mode := range []string{"", "auto"} {
+		if got := estimate(mode); !got.Valid || got != want {
+			t.Errorf("plain external draft %q retained embedded MTP rollback: got %+v, want %+v", mode, got, want)
+		}
+	}
+}
+
 func TestEstimateMoEPerLayerWidths(t *testing.T) {
 	clearEstimateCacheEnvironment(t)
 	kv := gguftest.KV{

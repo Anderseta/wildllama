@@ -238,6 +238,22 @@ func (s *SplitLayout) Check(m *Metadata) error {
 // A standalone file may omit the split fields or declare zero or one part.
 // Multi-part callers also check the index against the order of their files.
 func (m *Metadata) SplitCount() (uint64, error) {
+	// Older writers qualified split keys with the architecture. A canonical
+	// declaration must not hide a contradictory or malformed legacy one.
+	for _, key := range [...]string{"split.count", "split.no", "split.tensors.count"} {
+		current := m.ExactKeyValue(key)
+		if !current.Valid() {
+			continue
+		}
+		legacy := m.ExactKeyValue(m.Architecture() + "." + key)
+		if legacy.Valid() {
+			a, aOK := current.nonnegativeUint()
+			b, bOK := legacy.nonnegativeUint()
+			if !aOK || !bOK || a != b {
+				return 0, fmt.Errorf("conflicting GGUF keys %s and %s", key, legacy.Key)
+			}
+		}
+	}
 	count, ok := m.UintOK("split.count")
 	if (!ok && m.Has("split.count")) || count > math.MaxUint16 {
 		return 0, fmt.Errorf("invalid split.count, expected an integer from 0 through %d", math.MaxUint16)
@@ -247,9 +263,9 @@ func (m *Metadata) SplitCount() (uint64, error) {
 			return 0, fmt.Errorf("invalid split.no for a standalone file")
 		}
 	}
-	// A one-part split bypasses multi-file grouping, so its declared total
-	// must already match the complete descriptor table in this file.
-	if count == 1 && m.Has("split.tensors.count") {
+	// Standalone files bypass grouping even when split.count is zero or
+	// absent. Any declared total must match the complete descriptor table.
+	if count <= 1 && m.Has("split.tensors.count") {
 		if total, ok := m.UintOK("split.tensors.count"); !ok || total != uint64(m.NumTensors()) {
 			return 0, fmt.Errorf("invalid split.tensors.count for a single part with %d tensors", m.NumTensors())
 		}

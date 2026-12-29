@@ -9,16 +9,21 @@ import (
 )
 
 func TestGGUFSinglePartTensorCount(t *testing.T) {
-	for _, total := range []any{int32(-1), "1", uint32(2), uint64(1) << 33, uint16(1)} {
-		path := writeMetadataFixture(t, gguftest.KV{
-			"general.architecture": "llama", "split.count": uint16(1), "split.no": uint16(0), "split.tensors.count": total,
-		}, []*gguftest.Tensor{{Name: "blk.0.weight", Type: gguf.TensorTypeF32, Shape: []uint64{1}}})
-		_, err := gguf.ReadModel(path, 1)
-		if total == uint16(1) {
-			require.NoError(t, err)
-		} else {
-			require.ErrorIs(t, err, gguf.ErrUnsupported, "declared total %v", total)
-			require.ErrorContains(t, err, "split.tensors.count")
+	for _, count := range []any{nil, uint16(0), uint16(1)} {
+		kv := gguftest.KV{"general.architecture": "llama", "split.no": uint16(0)}
+		if count != nil {
+			kv["split.count"] = count
+		}
+		for _, total := range []any{int32(-1), "1", uint32(2), uint64(1) << 33, uint16(1)} {
+			kv["split.tensors.count"] = total
+			path := writeMetadataFixture(t, kv, []*gguftest.Tensor{{Name: "blk.0.weight", Type: gguf.TensorTypeF32, Shape: []uint64{1}}})
+			_, err := gguf.ReadModel(path, 1)
+			if total == uint16(1) {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, gguf.ErrUnsupported, "count %v, total %v", count, total)
+				require.ErrorContains(t, err, "split.tensors.count")
+			}
 		}
 	}
 
@@ -29,6 +34,28 @@ func TestGGUFSinglePartTensorCount(t *testing.T) {
 	for _, pair := range [][2]string{{first, other}, {other, first}} {
 		_, err := gguf.ReadModel(pair[0], 1, pair[1])
 		require.ErrorIs(t, err, gguf.ErrUnsupported)
+	}
+}
+
+func TestGGUFSplitAliasesMustAgree(t *testing.T) {
+	for _, key := range []string{"split.count", "split.no", "split.tensors.count"} {
+		t.Run(key, func(t *testing.T) {
+			kv := gguftest.KV{
+				"general.architecture": "llama", "split.count": uint16(1), "split.no": uint16(0), "split.tensors.count": int32(0),
+			}
+			for _, alias := range []any{uint16(2), "invalid", int32(-1)} {
+				kv["llama."+key] = alias
+				_, err := gguf.ReadModel(writeMetadataFixture(t, kv, nil), 1)
+				require.ErrorIs(t, err, gguf.ErrUnsupported, "alias %v", alias)
+				require.ErrorContains(t, err, key)
+			}
+			kv["llama."+key] = uint32(0)
+			if key == "split.count" {
+				kv["llama."+key] = int32(1)
+			}
+			_, err := gguf.ReadModel(writeMetadataFixture(t, kv, nil), 1)
+			require.NoError(t, err)
+		})
 	}
 }
 

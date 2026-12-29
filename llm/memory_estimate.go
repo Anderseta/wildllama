@@ -79,6 +79,12 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 	if d.model != nil {
 		role = targetWithSidecar
 		e.Weights = vramAdd(e.Weights, d.model.FileSize())
+		if d.kind == "" && (opts.SpeculativeType == "" || opts.SpeculativeType == "auto") &&
+			d.model.KV().Has("block_count") && d.model.KV().Has("attention.head_count") {
+			// A plain sidecar replaces embedded MTP before sizing target
+			// rollback. Resolve only this estimate's copy of the plan.
+			d.kind = draftTypeSimple
+		}
 	}
 	if d.kind != "" && (opts.SpeculativeType == "" || opts.SpeculativeType == "auto") {
 		opts.SpeculativeType = d.kind
@@ -89,15 +95,8 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 	if d.model != nil {
 		// Unknown auxiliary layouts still contribute their file size.
 		// Native fit measures shared weights and the final allocation.
-		kind := d.kind
 		kv := d.model.KV()
-		if kind == "" && (opts.SpeculativeType == "" || opts.SpeculativeType == "auto") &&
-			kv.Has("block_count") && kv.Has("attention.head_count") {
-			// A plain draft selected by native auto-detection has its own
-			// context, just like explicit draft-simple. Keep launch automatic.
-			kind = draftTypeSimple
-		}
-		switch kind {
+		switch d.kind {
 		case draftTypeMTP:
 			if (qwenMTPLayout(kv.Architecture()) || kv.Architecture() == NemoChonkArchitecture) &&
 				!e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
