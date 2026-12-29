@@ -143,6 +143,22 @@ const (
 
 var errMaxRetriesExceeded = errors.New("max retries exceeded")
 
+// Transfers validate each hop explicitly. A caller-supplied HTTP client
+// must not silently change a PUT into a GET or copy registry authorization
+// to storage at a different port. Keep any stricter caller policy.
+func doSingleRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	c := *client
+	c.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if client.CheckRedirect != nil {
+			if err := client.CheckRedirect(next, via); err != nil {
+				return err
+			}
+		}
+		return http.ErrUseLastResponse
+	}
+	return c.Do(req)
+}
+
 // defaultClient is a shared HTTP client with connection pooling.
 var defaultClient = &http.Client{
 	Transport: &http.Transport{

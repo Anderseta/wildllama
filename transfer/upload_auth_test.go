@@ -2,7 +2,9 @@ package transfer
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,65 @@ import (
 	"testing"
 	"time"
 )
+
+func TestUploadManifestRequiresDestinationBeforeBlobs(t *testing.T) {
+	blob, _ := createTestBlob(t, t.TempDir(), 8)
+	for _, missing := range []string{"repository", "reference", "media type"} {
+		t.Run(missing, func(t *testing.T) {
+			var hits atomic.Int32
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer registry.Close()
+			opts := UploadOptions{BaseURL: registry.URL, Repository: "library/tiny", Blobs: []Blob{blob},
+				Manifest: []byte("{}"), ManifestRef: "latest", ManifestMediaType: "application/json"}
+			switch missing {
+			case "repository":
+				opts.Repository = ""
+			case "reference":
+				opts.ManifestRef = ""
+			case "media type":
+				opts.ManifestMediaType = ""
+			}
+			if err := Upload(t.Context(), opts); err == nil || hits.Load() != 0 {
+				t.Fatalf("missing %s: err=%v requests=%d", missing, err, hits.Load())
+			}
+		})
+	}
+}
+
+func TestUploadManifestReceipt(t *testing.T) {
+	for _, mode := range []string{"matching", "conflicting digest", "redirect to GET"} {
+		t.Run(mode, func(t *testing.T) {
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPut {
+					t.Errorf("manifest request followed as %s", r.Method)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				if mode == "redirect to GET" {
+					http.Redirect(w, r, "/landing", http.StatusSeeOther)
+					return
+				}
+				w.Header().Set("Docker-Content-Digest", fmt.Sprintf("sha256:%x", sha256.Sum256(body)))
+				if mode == "conflicting digest" {
+					w.Header().Add("Docker-Content-Digest", "sha256:"+strings.Repeat("a", 64))
+				}
+				w.WriteHeader(http.StatusCreated)
+			}))
+			defer registry.Close()
+			err := Upload(t.Context(), UploadOptions{BaseURL: registry.URL, Client: registry.Client(), Repository: "library/tiny",
+				Manifest: []byte("{ \"schemaVersion\": 2 }\n"), ManifestRef: "latest", ManifestMediaType: "application/json"})
+			if (err == nil) != (mode == "matching") {
+				t.Fatalf("%s: err=%v", mode, err)
+			}
+		})
+	}
+}
 
 func TestPartReleasesConnectionBeforeFollowup(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {

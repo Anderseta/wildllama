@@ -138,6 +138,142 @@ func TestTransferSeeOtherAndPermanentRedirects(t *testing.T) {
 	}
 }
 
+func TestDownloadBodyRedirectChain(t *testing.T) {
+	blob, data := createTestBlob(t, t.TempDir(), 128)
+	var requests atomic.Int32
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Referer") != "" {
+			t.Error("registry or prior storage credentials reached next storage request")
+		}
+		if r.URL.Path == "/entry" {
+			http.Redirect(w, r, "/content", http.StatusTemporaryRedirect)
+			return
+		}
+		w.Write(data)
+	}))
+	defer storage.Close()
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer registry" {
+			t.Error("missing registry token")
+		}
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK) // discovery
+			return
+		}
+		http.Redirect(w, r, storage.URL+"/entry?signature=fixture", http.StatusFound)
+	}))
+	defer registry.Close()
+	dir := t.TempDir()
+	if err := Download(t.Context(), DownloadOptions{BaseURL: registry.URL, Token: "registry", DestDir: dir,
+		AllowPrivateHosts: true, Blobs: []Blob{blob}}); err != nil {
+		t.Fatal(err)
+	}
+	verifyBlob(t, dir, blob, data)
+	if requests.Load() != 2 {
+		t.Fatalf("unexpected registry requests: %d", requests.Load())
+	}
+}
+
+func TestDownloadResumedBodyRefreshesTokenAndKeepsRange(t *testing.T) {
+	dir := t.TempDir()
+	blob := Blob{Digest: "sha256:" + strings.Repeat("a", 64), Size: resumeThreshold}
+	tmp := filepath.Join(dir, digestToPath(blob.Digest)+".tmp")
+	if err := os.WriteFile(tmp, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var refreshes, hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("Range") == "" {
+			return // discovery works with the original token
+		}
+		if r.Header.Get("Authorization") != "Bearer renewed" {
+			w.Header().Set("WWW-Authenticate", `Bearer scope="read"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path != "/body" {
+			http.Redirect(w, r, "/body", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.Header.Get("Range") != "bytes=3-" {
+			t.Errorf("unexpected range %s", r.Header.Get("Range"))
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 3-%d/%d", blob.Size-1, blob.Size))
+		w.Header().Set("Content-Length", fmt.Sprint(blob.Size-3))
+		w.WriteHeader(http.StatusPartialContent)
+		fmt.Fprint(w, "def") // interrupted suffix
+	}))
+	defer server.Close()
+	client := checkedClient(server.URL, false)
+	defer client.CloseIdleConnections()
+	d := &downloader{client: client, baseURL: server.URL, destDir: dir, token: "old", stallTimeout: time.Second,
+		getToken: func(_ context.Context, ch AuthChallenge) (string, error) {
+			refreshes.Add(1)
+			if ch.Scope != "read" {
+				t.Errorf("scope = %q", ch.Scope)
+			}
+			return "renewed", nil
+		}}
+	n, err := d.downloadOnce(t.Context(), blob)
+	got, readErr := os.ReadFile(tmp)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || readErr != nil || string(got) != "abcdef" || n != 6 || hits.Load() != 4 || refreshes.Load() != 1 {
+		t.Fatalf("partial=%q, read=%v, progress=%d, requests=%d, refreshes=%d, err=%v", got, readErr, n, hits.Load(), refreshes.Load(), err)
+	}
+}
+
+func TestDownloadRejectsRepeatedTokenChallenge(t *testing.T) {
+	blob, _ := createTestBlob(t, t.TempDir(), 32)
+	var hits, refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	err := Download(t.Context(), DownloadOptions{Blobs: []Blob{blob}, BaseURL: server.URL, DestDir: t.TempDir(),
+		GetToken: func(context.Context, AuthChallenge) (string, error) {
+			refreshes.Add(1)
+			return "rejected", nil
+		}})
+	if err == nil || hits.Load() != 2 || refreshes.Load() != 1 {
+		t.Fatalf("requests=%d refreshes=%d err=%v", hits.Load(), refreshes.Load(), err)
+	}
+}
+
+func TestDownloadRenewsExpiredStorageURL(t *testing.T) {
+	blob, data := createTestBlob(t, t.TempDir(), 32)
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("sent registry credentials to storage")
+		}
+		if r.URL.Path == "/expired" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Write(data)
+	}))
+	defer storage.Close()
+	var hits atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := "/fresh"
+		if hits.Add(1) == 1 {
+			path = "/expired"
+		}
+		http.Redirect(w, r, storage.URL+path, http.StatusTemporaryRedirect)
+	}))
+	defer registry.Close()
+	dir := t.TempDir()
+	err := Download(t.Context(), DownloadOptions{BaseURL: registry.URL, Client: registry.Client(), AllowPrivateHosts: true,
+		Blobs: []Blob{blob}, DestDir: dir, Token: "registry", GetToken: func(context.Context, AuthChallenge) (string, error) {
+			t.Error("attempted registry authorization for storage")
+			return "", errors.New("unexpected token refresh")
+		}})
+	if err != nil || hits.Load() != 2 {
+		t.Fatalf("registry requests=%d err=%v", hits.Load(), err)
+	}
+	verifyBlob(t, dir, blob, data)
+}
+
 func TestDownloadStallDeadlineIncludesResponseHeaders(t *testing.T) {
 	for _, discovery := range []bool{true, false} {
 		t.Run(fmt.Sprintf("discovery-%v", discovery), func(t *testing.T) {

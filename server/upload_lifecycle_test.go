@@ -763,8 +763,17 @@ func TestUploadTensorChecksPendingBlobBeforeNetwork(t *testing.T) {
 }
 
 func TestPushModelWaitsForManifestConfirmation(t *testing.T) {
-	for _, status := range []int{http.StatusCreated, http.StatusOK, http.StatusAccepted} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		receipt string
+		want    bool
+	}{
+		{http.StatusCreated, "missing", true},
+		{http.StatusOK, "matching", true},
+		{http.StatusAccepted, "missing", false},
+		{http.StatusCreated, "conflicting", false},
+	} {
+		t.Run(http.StatusText(tc.status)+"/"+tc.receipt, func(t *testing.T) {
 			var writes atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method {
@@ -776,7 +785,13 @@ func TestPushModelWaitsForManifestConfirmation(t *testing.T) {
 						t.Error("missing manifest", err)
 					}
 					writes.Add(1)
-					w.WriteHeader(status)
+					if tc.receipt != "missing" {
+						w.Header().Set("Docker-Content-Digest", fmt.Sprintf("sha256:%x", sha256.Sum256(data)))
+					}
+					if tc.receipt == "conflicting" {
+						w.Header().Add("Docker-Content-Digest", "sha256:"+strings.Repeat("a", 64))
+					}
+					w.WriteHeader(tc.status)
 				default:
 					t.Errorf("unexpected method %s", r.Method)
 					w.WriteHeader(http.StatusBadRequest)
@@ -795,7 +810,7 @@ func TestPushModelWaitsForManifestConfirmation(t *testing.T) {
 			err := PushModel(ctx, n.String(), &registryOptions{Insecure: true}, func(p api.ProgressResponse) {
 				success = success || p.Status == "success"
 			})
-			if want := status != http.StatusAccepted; writes.Load() != 1 || success != want || (err == nil) != want {
+			if writes.Load() != 1 || success != tc.want || (err == nil) != tc.want {
 				t.Fatalf("manifest writes=%d success=%v err=%v", writes.Load(), success, err)
 			}
 		})

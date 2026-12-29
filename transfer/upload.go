@@ -79,7 +79,7 @@ func (u *uploader) metadataRequest(ctx context.Context, method, address string, 
 				req.Header.Set("Authorization", "Bearer "+prev)
 			}
 		}
-		resp, err := u.client.Do(req)
+		resp, err := doSingleRequest(u.client, req)
 		if err != nil || resp.StatusCode != http.StatusUnauthorized {
 			return resp, err
 		}
@@ -138,6 +138,14 @@ func (u *uploader) holdBody(ctx context.Context) (func(), error) {
 func upload(ctx context.Context, opts UploadOptions, totalSize int64) error {
 	if len(opts.Blobs) == 0 && len(opts.Manifest) == 0 {
 		return nil
+	}
+	if len(opts.Manifest) > 0 {
+		if opts.Repository == "" || opts.ManifestRef == "" {
+			return errors.New("manifest push requires a repository and reference")
+		}
+		if opts.ManifestMediaType == "" {
+			return errors.New("manifest push requires a manifest media type")
+		}
 	}
 
 	client := opts.Client
@@ -248,10 +256,7 @@ func upload(ctx context.Context, opts UploadOptions, totalSize int64) error {
 		}
 	}
 
-	if len(opts.Manifest) > 0 && opts.ManifestRef != "" && opts.Repository != "" {
-		if opts.ManifestMediaType == "" {
-			return errors.New("manifest push requires a manifest media type")
-		}
+	if len(opts.Manifest) > 0 {
 		logutil.Trace("pushing manifest", "repo", opts.Repository, "ref", opts.ManifestRef, "size", len(opts.Manifest))
 		if err := u.pushManifest(ctx, opts.Repository, opts.ManifestRef, opts.Manifest, opts.ManifestMediaType); err != nil {
 			logutil.Trace("manifest push failed", "error", err)
@@ -871,10 +876,8 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 // A body redirect needs a fresh reader and checksum. In particular, never
 // let the HTTP client convert a write into a GET and count it as stored.
 func (u *uploader) sendUploadBody(req *http.Request) (*http.Response, error) {
-	client := *u.client
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	defer req.Body.Close()
-	return client.Do(req)
+	return doSingleRequest(u.client, req)
 }
 
 // putPartToCDN re-uploads a part's data to a CDN redirect URL via PUT.
@@ -1002,11 +1005,24 @@ func (u *uploader) pushManifest(ctx context.Context, repo, ref string, manifest 
 	if err != nil {
 		return err
 	}
-	defer func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("status %d: %s", resp.StatusCode, body)
+	}
+	return ValidateManifestReceipt(resp, manifest)
+}
+
+// ValidateManifestReceipt checks the optional registry digest against the
+// exact bytes sent to the manifest endpoint, including any JSON whitespace.
+func ValidateManifestReceipt(resp *http.Response, data []byte) error {
+	if len(resp.Header.Values("Docker-Content-Digest")) == 0 {
+		return nil
+	}
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	if err := ValidateBlobReceipt(resp, digest, 0); err != nil {
+		return fmt.Errorf("manifest publication not confirmed: %w", err)
 	}
 	return nil
 }

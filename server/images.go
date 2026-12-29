@@ -1118,6 +1118,9 @@ func PushModel(ctx context.Context, name string, regOpts *registryOptions, fn fu
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("manifest publication not confirmed: %s", resp.Status)
 	}
+	if err := transfer.ValidateManifestReceipt(resp, manifestJSON); err != nil {
+		return err
+	}
 
 	fn(api.ProgressResponse{Status: "success"})
 

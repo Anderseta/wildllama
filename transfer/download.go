@@ -26,9 +26,10 @@ import (
 )
 
 var (
-	errPartialChanged = errors.New("partial blob changed during download")
-	errStalled        = errors.New("download stalled")
-	errSlow           = errors.New("download too slow")
+	errPartialChanged       = errors.New("partial blob changed during download")
+	errStalled              = errors.New("download stalled")
+	errSlow                 = errors.New("download too slow")
+	errDownloadUnauthorized = errors.New("download returned status 401 (unauthorized)")
 )
 
 type downloader struct {
@@ -254,7 +255,7 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 		}
 
 		d.progress.add(-n) // rollback
-		if errors.Is(err, ErrInvalidDownloadRange) || errors.Is(err, errPartialChanged) {
+		if errors.Is(err, ErrInvalidDownloadRange) || errors.Is(err, errPartialChanged) || errors.Is(err, errDownloadUnauthorized) {
 			return err
 		}
 		if d.permanentError != nil && d.permanentError(err) {
@@ -362,7 +363,6 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64
 			}
 		}
 	}()
-	baseURL, _ := url.Parse(d.baseURL)
 	u, err := d.resolve(ctx, fmt.Sprintf("%s/v2/%s/blobs/%s", d.baseURL, d.repository, blob.Digest))
 	if err != nil {
 		return 0, err
@@ -373,18 +373,7 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	req.Header.Set("User-Agent", d.userAgent)
-	if sameOrigin(u, baseURL) {
-		if t := d.authToken(); t != "" {
-			req.Header.Set("Authorization", "Bearer "+t)
-		}
-	}
-	if existingSize > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingSize))
-	}
-
-	resp, err := d.getHeaders(req, cancel)
+	resp, _, err := d.requestBlob(ctx, cancel, u, existingSize, false)
 	if err != nil {
 		return 0, err
 	}
@@ -410,10 +399,10 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64
 // wait independently so a silent registry cannot hold a transfer slot.
 func (d *downloader) getHeaders(req *http.Request, cancel context.CancelCauseFunc) (*http.Response, error) {
 	if d.stallTimeout <= 0 {
-		return d.client.Do(req)
+		return doSingleRequest(d.client, req)
 	}
 	timer := time.AfterFunc(d.stallTimeout, func() { cancel(errStalled) })
-	resp, err := d.client.Do(req)
+	resp, err := doSingleRequest(d.client, req)
 	if !timer.Stop() {
 		if resp != nil {
 			resp.Body.Close()
@@ -714,56 +703,87 @@ func (d *downloader) resolve(ctx context.Context, rawURL string) (*url.URL, erro
 	if err != nil {
 		return nil, err
 	}
+	_, resolved, err := d.requestBlob(ctx, cancel, u, 0, true)
+	return resolved, err
+}
+
+// Discovery stops at the first storage URL without consuming the blob.
+// The subsequent GET may itself redirect or require fresh authorization,
+// particularly when a registry only redirects requests with a Range.
+func (d *downloader) requestBlob(ctx context.Context, cancel context.CancelCauseFunc, u *url.URL, offset int64, discovery bool) (*http.Response, *url.URL, error) {
+	base, err := url.Parse(d.baseURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	refreshed := false
 	for range 10 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		req.Header.Set("User-Agent", d.userAgent)
-		prev := d.authToken()
-		if prev != "" {
-			req.Header.Set("Authorization", "Bearer "+prev)
+		if offset > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
+		registry := sameOrigin(u, base)
+		var prev string
+		if registry {
+			prev = d.authToken()
+			if prev != "" {
+				req.Header.Set("Authorization", "Bearer "+prev)
+			}
 		}
 
 		resp, err := d.getHeaders(req, cancel)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		// A 200 response can be the entire multi-GB blob. Discovery only needs
-		// status/headers: draining it would download the model twice.
-		resp.Body.Close()
-
 		switch resp.StatusCode {
-		case http.StatusOK:
-			return u, nil
 		case http.StatusUnauthorized:
-			if d.getToken == nil {
-				return nil, fmt.Errorf("unauthorized")
+			resp.Body.Close()
+			if !registry {
+				// A signed storage URL can expire. Rediscover it on retry,
+				// without answering the challenge with registry credentials.
+				return nil, nil, errors.New("storage returned status 401 (unauthorized)")
+			}
+			if d.getToken == nil || refreshed {
+				return nil, nil, errDownloadUnauthorized
 			}
 			ch := parseAuthChallenge(resp.Header.Get("WWW-Authenticate"))
 			if err := d.refreshToken(ctx, ch, prev); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
+			refreshed = true
 		case http.StatusTemporaryRedirect, http.StatusPermanentRedirect, http.StatusFound, http.StatusSeeOther, http.StatusMovedPermanently:
+			resp.Body.Close()
 			loc, err := resp.Location()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			if err := ValidateRedirectScheme(loc, d.baseURL); err != nil {
-				return nil, err
+			if err := ValidateRedirectScheme(loc, u.String()); err != nil {
+				return nil, nil, err
 			}
-			if !sameOrigin(loc, u) {
+			if !sameOrigin(loc, base) {
 				if err := ValidateRedirectTarget(ctx, loc, d.baseURL, d.allowPrivate); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
-				return loc, nil
+				if discovery {
+					return nil, loc, nil
+				}
 			}
 			u = loc
 		default:
-			return nil, fmt.Errorf("status %d", resp.StatusCode)
+			if !discovery {
+				return resp, u, nil
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return nil, nil, fmt.Errorf("status %d", resp.StatusCode)
+			}
+			return nil, u, nil
 		}
 	}
-	return nil, fmt.Errorf("too many redirects")
+	return nil, nil, fmt.Errorf("%w: too many redirects", errRedirectNotAllowed)
 }
 
 type reservedDiskWriter struct {
