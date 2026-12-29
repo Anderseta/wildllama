@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 func TestMaterializeSplitModel(t *testing.T) {
@@ -77,6 +79,79 @@ func TestMaterializeSplitModel(t *testing.T) {
 				t.Fatalf("alias %d is not a hard link to its source", i)
 			}
 		}
+	}
+}
+
+func TestMaterializeSplitModelRelativeSymlink(t *testing.T) {
+	dir := t.TempDir()
+	head, tail := filepath.Join(dir, "head"), filepath.Join(dir, "tail")
+	for _, name := range []string{head, tail} {
+		if err := os.WriteFile(name, []byte(filepath.Base(name)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := filepath.Join(dir, "linked")
+	if err := os.Symlink("head", source); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	path, _, err := materializeSplitModel(source, []string{tail}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "head" {
+		t.Fatalf("alias resolved to %q: %v", data, err)
+	}
+}
+
+func TestSplitModelShardChanges(t *testing.T) {
+	for _, op := range []string{"link", "copy"} {
+		t.Run(op, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "target")
+			if err := os.WriteFile(src, []byte("one"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			original, err := filesnapshot.Stat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if op == "copy" {
+				if err := copySplitModelFile(src, dst, original); err != nil {
+					t.Fatal(err)
+				}
+				if b, err := os.ReadFile(dst); err != nil || string(b) != "one" {
+					t.Fatalf("copy returned %q, %v", b, err)
+				}
+				if err := os.Remove(dst); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(src, 1); err != nil {
+					t.Fatal(err)
+				}
+				if err := copySplitModelFile(src, dst, original); err == nil {
+					t.Fatal("accepted truncated fallback copy")
+				}
+				if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+					t.Fatalf("left an incomplete copy: %v", err)
+				}
+				return
+			}
+			if err := os.Rename(src, src+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(src, []byte("two"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(src, original.ModTime(), original.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if err := linkSplitModelFile(src, dst, original); err == nil {
+				t.Fatal("accepted a replacement shard")
+			}
+		})
 	}
 }
 

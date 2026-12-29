@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 const (
@@ -74,20 +75,40 @@ func materializeSplitModel(modelPath string, shardPaths []string, manifestDigest
 		return modelPath, "", nil
 	}
 
+	if len(shardPaths) >= maxSplitModelFiles {
+		return "", "", fmt.Errorf("split GGUF has too many shards: %d", len(shardPaths)+1)
+	}
 	paths := make([]string, 1, len(shardPaths)+1)
 	paths[0] = modelPath
 	paths = append(paths, shardPaths...)
-	if len(paths) > maxSplitModelFiles {
-		return "", "", fmt.Errorf("split GGUF has too many shards: %d", len(paths))
-	}
 
-	for _, path := range paths {
-		info, err := os.Stat(path)
+	// A Windows copy fallback may take minutes. Pin the source identities
+	// before materializing aliases so a replacement cannot mix revisions.
+	sources := make([]os.FileInfo, len(paths))
+	for i, path := range paths {
+		info, err := os.Lstat(path)
 		if err != nil {
 			return "", "", err
 		}
+		// Hard-linking a relative symlink moves its resolution base into
+		// the temporary alias directory. Link the target itself instead.
+		if info.Mode()&os.ModeSymlink != 0 {
+			path, err = filepath.EvalSymlinks(path)
+			if err != nil {
+				return "", "", err
+			}
+			info, err = os.Lstat(path)
+			if err != nil {
+				return "", "", err
+			}
+			paths[i] = path
+		}
 		if !info.Mode().IsRegular() {
 			return "", "", fmt.Errorf("split GGUF shard is not a regular file: %s", path)
+		}
+		sources[i], err = filesnapshot.Capture(path, info)
+		if err != nil {
+			return "", "", err
 		}
 	}
 
@@ -104,7 +125,7 @@ func materializeSplitModel(modelPath string, shardPaths []string, manifestDigest
 
 	for i, path := range paths {
 		name := fmt.Sprintf("model-%05d-of-%05d.gguf", i+1, len(paths))
-		if err := linkSplitModelFile(path, filepath.Join(dir, name)); err != nil {
+		if err := linkSplitModelFile(path, filepath.Join(dir, name), sources[i]); err != nil {
 			return "", "", fmt.Errorf("materialize split GGUF shard %d: %w", i+1, err)
 		}
 	}
@@ -180,21 +201,44 @@ func PruneSplitModelDirs(root string, before time.Time) error {
 	return errors.Join(errs...)
 }
 
-func linkSplitModelFile(src, dst string) error {
+func linkSplitModelFile(src, dst string, expected os.FileInfo) error {
 	linkErr := os.Link(src, dst)
-	if linkErr == nil || runtime.GOOS != "windows" {
+	if linkErr == nil {
+		alias, err := os.Lstat(dst)
+		if err != nil {
+			return err
+		}
+		if !filesnapshot.Same(expected, alias) {
+			return fmt.Errorf("shard changed while linking %s", src)
+		}
+		return nil
+	}
+	if runtime.GOOS != "windows" {
 		return linkErr
 	}
-
-	in, err := os.Open(src)
-	if err != nil {
+	if err := copySplitModelFile(src, dst, expected); err != nil {
 		return errors.Join(linkErr, err)
 	}
+	return nil
+}
+
+func copySplitModelFile(src, dst string, expected os.FileInfo) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
 	defer in.Close()
+	opened, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !filesnapshot.Same(expected, opened) {
+		return fmt.Errorf("shard changed before copying %s", src)
+	}
 
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return errors.Join(linkErr, err)
+		return err
 	}
 	removeDst := true
 	defer func() {
@@ -203,10 +247,17 @@ func linkSplitModelFile(src, dst string) error {
 		}
 	}()
 
-	_, copyErr := io.Copy(out, in)
+	_, copyErr := io.CopyN(out, in, expected.Size())
 	closeErr := out.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
-		return errors.Join(linkErr, err)
+		return err
+	}
+	current, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !filesnapshot.Same(expected, current) {
+		return fmt.Errorf("shard changed while copying %s", src)
 	}
 
 	removeDst = false
