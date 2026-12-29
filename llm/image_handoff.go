@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/filesnapshot"
+	"github.com/ollama/ollama/internal/streamio"
 )
 
 const handoffBudgetEnv = "WILDLLAMA_IMAGE_HANDOFF_MIB"
@@ -93,6 +95,7 @@ func (c *imageHandoffConfig) lock() (*os.File, error) {
 type imageReceipt struct {
 	key, checksum [32]byte
 	identity      nativeRuntimeFeatureIdentity
+	file          os.FileInfo
 	path          string
 	size          int64
 	lock          *os.File
@@ -129,7 +132,8 @@ func discardStaleImageHandoffLocked() {
 	}
 	info, err := os.Lstat(r.path)
 	missing := errors.Is(err, os.ErrNotExist)
-	damaged := err == nil && (!info.Mode().IsRegular() || info.Size() != r.size)
+	damaged := err == nil && (!info.Mode().IsRegular() || info.Size() != r.size ||
+		(r.file != nil && !filesnapshot.Same(r.file, info)))
 	if !missing && !damaged && !r.revoked() {
 		return
 	}
@@ -141,7 +145,12 @@ func (r *imageReceipt) discard() {
 	if r.timer != nil {
 		r.timer.Stop()
 	}
-	os.Remove(r.path)
+	// A stale timer or a revoked chat only owns the file it saved.
+	if r.file == nil {
+		os.Remove(r.path)
+	} else if info, err := os.Lstat(r.path); err == nil && os.SameFile(r.file, info) {
+		os.Remove(r.path)
+	}
 	r.lock.Close()
 }
 
@@ -264,41 +273,37 @@ func (s *llamaServerRunner) handoffActionWithBase(ctx context.Context, action st
 	return out.Read, nil
 }
 
-// Check between bounded reads so abandoning a long restore also releases the
-// single-slot lease without finishing a multi-GiB checksum or delta expansion.
-type checkpointInput struct {
-	ctx context.Context
-	io.Reader
-}
-
-func (r checkpointInput) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.Reader.Read(p)
-}
-
-func handoffChecksum(ctx context.Context, path string, size int64) ([32]byte, error) {
+// Return the identity from the handle we actually hashed. Reopening the
+// path after a multi-GiB read might identify an unrelated replacement.
+func handoffChecksum(ctx context.Context, path string, size int64) ([32]byte, os.FileInfo, error) {
 	var sum [32]byte
 	f, err := os.Open(path)
 	if err != nil {
-		return sum, err
+		return sum, nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return sum, err
+		return sum, nil, err
 	}
 	if !info.Mode().IsRegular() || size <= 0 || info.Size() != size {
-		return sum, errors.New("incomplete image handoff")
+		return sum, info, errors.New("incomplete image handoff")
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, checkpointInput{ctx, io.LimitReader(f, size+1)})
+	n, err := io.Copy(h, streamio.ContextReader{Ctx: ctx, R: io.LimitReader(f, size+1)})
 	if err == nil && n != size {
 		err = io.ErrUnexpectedEOF
 	}
+	if err == nil {
+		current, statErr := os.Lstat(path)
+		if statErr != nil {
+			err = statErr
+		} else if !filesnapshot.Same(info, current) {
+			err = errors.New("checkpoint changed during verification")
+		}
+	}
 	copy(sum[:], h.Sum(nil))
-	return sum, err
+	return sum, info, err
 }
 
 // Called only by the exclusive image transition after the text runner is idle.
@@ -401,7 +406,8 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 		cleanup(out)
 		return
 	}
-	sum, err := handoffChecksum(ctx, receipt.path, n)
+	sum, info, err := handoffChecksum(ctx, receipt.path, n)
+	receipt.file = info
 	if err != nil {
 		receipt.discard()
 		return
@@ -468,8 +474,8 @@ func (s *llamaServerRunner) restoreImageHandoff(ctx context.Context) error {
 		}
 		s.checkpointRuntime = runtime
 	}
-	sum, err := handoffChecksum(ctx, receipt.path, receipt.size)
-	if err != nil || sum != receipt.checksum || receipt.revoked() {
+	sum, info, err := handoffChecksum(ctx, receipt.path, receipt.size)
+	if err != nil || sum != receipt.checksum || !filesnapshot.Same(receipt.file, info) || receipt.revoked() {
 		return ctx.Err()
 	}
 	n, err := s.handoffAction(ctx, "restore")

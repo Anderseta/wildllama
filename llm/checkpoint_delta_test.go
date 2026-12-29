@@ -87,7 +87,7 @@ func TestCancelledCheckpointRestoreStopsReading(t *testing.T) {
 	if err := os.WriteFile(path, base, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := handoffChecksum(ctx, path, 1024); !errors.Is(err, context.Canceled) {
+	if _, _, err := handoffChecksum(ctx, path, 1024); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled checksum returned %v", err)
 	}
 }
@@ -128,20 +128,48 @@ func TestCheckpointDeltaIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := filepath.Join(dir, "restore")
-	n, err := c.materialize(t.Context(), src, dst, int64(len(data)), 1024)
+	_, verified, err := handoffChecksum(t.Context(), src, int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := c.materialize(t.Context(), src, dst, digest, verified, 1024)
 	got, _ := os.ReadFile(dst)
 	if err != nil || n != 40 || !bytes.Equal(got, base[6:46]) {
 		t.Fatal(n, err, string(got))
 	}
 	other := c
 	other.owner = strings.Repeat("c", 64)
-	if _, err := other.materialize(t.Context(), src, dst+"2", int64(len(data)), 1024); err == nil {
+	if _, err := other.materialize(t.Context(), src, dst+"2", digest, verified, 1024); err == nil {
 		t.Fatal("cross-session base")
+	}
+	if err := os.Rename(src, src+".old"); err != nil {
+		t.Fatal(err)
+	}
+	replacement := append([]byte(deltaMagic+digest), copyRecord(40, 12)...)
+	if err := os.WriteFile(src, append(replacement, 0), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(src, verified.ModTime(), verified.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.linkRestore(t.Context(), src, dst+"-direct", digest, verified); err == nil {
+		t.Fatal("linked another writer's delta after verification")
+	}
+	if _, err := c.materialize(t.Context(), src, dst+"-legacy", digest, verified, 1024); err == nil {
+		t.Fatal("decoded another writer's delta after verification")
+	}
+	for _, suffix := range []string{"-direct", "-direct.base", "-legacy"} {
+		if _, err := os.Lstat(dst + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("failed restore left a pinned slot", suffix, err)
+		}
+	}
+	if err := os.Rename(src+".old", src); err != nil {
+		t.Fatal(err)
 	}
 	if err = os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte("z"), len(base)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.materialize(t.Context(), src, dst+"3", int64(len(data)), 1024); err == nil {
+	if _, err := c.materialize(t.Context(), src, dst+"3", digest, verified, 1024); err == nil {
 		t.Fatal("accepted modified keyframe")
 	}
 }

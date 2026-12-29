@@ -12,6 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ollama/ollama/internal/filesnapshot"
+	"github.com/ollama/ollama/internal/streamio"
 )
 
 const deltaMagic = "WLDDEL01"
@@ -139,14 +142,14 @@ func (r *checkpointReader) Read(dst []byte) (int, error) {
 }
 
 func expandCheckpoint(ctx context.Context, reader io.Reader, base io.ReaderAt, baseSize int64, dst io.Writer, limit int64) (int64, error) {
-	return io.Copy(dst, checkpointInput{ctx, readCheckpointRecords(reader, base, baseSize, limit)})
+	return io.Copy(dst, streamio.ContextReader{Ctx: ctx, R: readCheckpointRecords(reader, base, baseSize, limit)})
 }
 
 // Check the framing while hashing the encoded file. Counting copy spans
 // needs only the keyframe size, never another read of the copied bytes.
 func (c *chatCheckpoint) checksum(ctx context.Context, path string, size int64, digest string) ([32]byte, int64, error) {
 	if digest == "" {
-		sum, err := handoffChecksum(ctx, path, size)
+		sum, _, err := handoffChecksum(ctx, path, size)
 		return sum, size, err
 	}
 	var sum [32]byte
@@ -167,7 +170,7 @@ func (c *chatCheckpoint) checksum(ctx context.Context, path string, size int64, 
 		return sum, 0, errors.New("incomplete checkpoint delta")
 	}
 	hash := sha256.New()
-	encoded := &io.LimitedReader{R: checkpointInput{ctx, f}, N: size + 1}
+	encoded := &io.LimitedReader{R: streamio.ContextReader{Ctx: ctx, R: f}, N: size + 1}
 	input := bufio.NewReaderSize(io.TeeReader(encoded, hash), 32<<10)
 	header, err := input.Peek(72)
 	if err != nil || string(header) != deltaMagic+digest {
@@ -196,15 +199,11 @@ func (c *chatCheckpoint) checksum(ctx context.Context, path string, size int64, 
 	return sum, r.total, nil
 }
 
-func (c *chatCheckpoint) materialize(ctx context.Context, source, scratch string, size, scratchBudget int64) (int64, error) {
-	digest, err := checkpointBase(source)
-	if err != nil {
-		return 0, err
-	}
+func (c *chatCheckpoint) materialize(ctx context.Context, source, scratch, digest string, verified os.FileInfo, scratchBudget int64) (int64, error) {
 	if digest == "" {
-		return size, os.Link(source, scratch)
+		return verified.Size(), linkVerifiedCheckpoint(source, scratch, verified)
 	}
-	basePath, baseSize, err := c.verifiedBase(ctx, digest)
+	basePath, baseInfo, err := c.verifiedBase(ctx, digest)
 	if err != nil {
 		return 0, err
 	}
@@ -213,11 +212,17 @@ func (c *chatCheckpoint) materialize(ctx context.Context, source, scratch string
 		return 0, err
 	}
 	defer base.Close()
+	if info, err := base.Stat(); err != nil || !filesnapshot.Same(baseInfo, info) {
+		return 0, errors.New("checkpoint base changed before restore")
+	}
 	delta, err := os.Open(source)
 	if err != nil {
 		return 0, err
 	}
 	defer delta.Close()
+	if info, err := delta.Stat(); err != nil || !filesnapshot.Same(verified, info) {
+		return 0, errors.New("checkpoint delta changed before restore")
+	}
 	if _, err = delta.Seek(72, io.SeekStart); err != nil {
 		return 0, err
 	}
@@ -225,7 +230,7 @@ func (c *chatCheckpoint) materialize(ctx context.Context, source, scratch string
 	if err != nil {
 		return 0, err
 	}
-	n, writeErr := expandCheckpoint(ctx, delta, base, baseSize, dst, min(c.maxFile, scratchBudget))
+	n, writeErr := expandCheckpoint(ctx, delta, base, baseInfo.Size(), dst, min(c.maxFile, scratchBudget))
 	return n, errors.Join(writeErr, dst.Close())
 }
 
@@ -243,32 +248,49 @@ func (c *chatCheckpoint) keyframeSize(basePath string) (int64, error) {
 	return info.Size(), nil
 }
 
-func (c *chatCheckpoint) verifiedBase(ctx context.Context, digest string) (string, int64, error) {
+func (c *chatCheckpoint) verifiedBase(ctx context.Context, digest string) (string, os.FileInfo, error) {
 	basePath := filepath.Join(c.directory, c.prefix()+digest+".slot")
 	size, err := c.keyframeSize(basePath)
 	if err != nil {
-		return "", 0, err
+		return "", nil, err
 	}
-	sum, err := handoffChecksum(ctx, basePath, size)
+	sum, info, err := handoffChecksum(ctx, basePath, size)
 	if err != nil {
-		return "", 0, err
+		return "", nil, err
 	}
 	if hex.EncodeToString(sum[:]) != digest {
-		return "", 0, fmt.Errorf("damaged checkpoint base")
+		return "", nil, fmt.Errorf("damaged checkpoint base")
 	}
-	return basePath, size, nil
+	return basePath, info, nil
+}
+
+// Recheck the link itself. An atomic replacement of the original path
+// between a checksum and os.Link must never feed different data to the slot.
+func linkVerifiedCheckpoint(source, dest string, verified os.FileInfo) error {
+	if err := os.Link(source, dest); err != nil {
+		return err
+	}
+	if linked, err := os.Lstat(dest); err != nil || !filesnapshot.Same(verified, linked) {
+		os.Remove(dest)
+		return errors.New("checkpoint changed before link")
+	}
+	return nil
 }
 
 // Both hard links pin immutable inputs until the native restore finishes.
-func (c *chatCheckpoint) linkRestore(ctx context.Context, source, scratch, digest string) error {
-	base, _, err := c.verifiedBase(ctx, digest)
+func (c *chatCheckpoint) linkRestore(ctx context.Context, source, scratch, digest string, verified os.FileInfo) error {
+	base, info, err := c.verifiedBase(ctx, digest)
 	if err != nil {
 		return err
 	}
-	if err := os.Link(base, scratch+".base"); err != nil {
+	if err := linkVerifiedCheckpoint(base, scratch+".base", info); err != nil {
 		return err
 	}
-	return os.Link(source, scratch)
+	if err := linkVerifiedCheckpoint(source, scratch, verified); err != nil {
+		os.Remove(scratch + ".base")
+		return err
+	}
+	return nil
 }
 
 // Rotate the keyframe when its last delta grows large. Hard links pin the
@@ -295,12 +317,12 @@ func (c *chatCheckpoint) linkDeltaBase(ctx context.Context, files []checkpointFi
 			return ""
 		}
 		if !deferred {
-			sum, err := handoffChecksum(ctx, path, f.size)
-			if err != nil || hex.EncodeToString(sum[:]) != f.name[130:194] {
+			sum, info, err := handoffChecksum(ctx, path, f.size)
+			if err != nil || !filesnapshot.Same(f.identity, info) || hex.EncodeToString(sum[:]) != f.name[130:194] {
 				return ""
 			}
 		}
-		if err = os.Link(path, scratch+".base"); err != nil {
+		if err = linkVerifiedCheckpoint(path, scratch+".base", f.identity); err != nil {
 			return ""
 		}
 		return f.name[130:194]
@@ -376,8 +398,8 @@ func (c *chatCheckpoint) protectedCheckpoint(files []checkpointFile) (string, st
 		if digest == "" {
 			return f.name, "", f.size
 		}
-		if _, size, err := c.verifiedBase(context.Background(), digest); err == nil {
-			return f.name, c.prefix() + digest + ".slot", size + f.size
+		if _, info, err := c.verifiedBase(context.Background(), digest); err == nil {
+			return f.name, c.prefix() + digest + ".slot", info.Size() + f.size
 		}
 	}
 	return "", "", 0

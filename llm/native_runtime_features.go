@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/ollama/ollama/internal/filesnapshot"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -49,11 +50,6 @@ var nativeRuntimeFeatures = nativeRuntimeFeatureProbe{read: readNativeRuntimeFea
 // opening a model. Old or unavailable payloads retain conventional behavior.
 func NativeRuntimeSupportsEnvironment(executable string, libraries []string, key string) bool {
 	return nativeRuntimeFeatures.supports(executable, libraries, key)
-}
-
-func sameNativeRuntimeFeatureFile(a, b os.FileInfo) bool {
-	return a != nil && b != nil && a.Mode().IsRegular() && b.Mode().IsRegular() &&
-		os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 func nativeRuntimeImplementationName(executable, goos string) string {
@@ -105,7 +101,7 @@ func nativeRuntimeIdentity(executable string, libraries []string) (nativeRuntime
 }
 
 func nativeRuntimeIdentityInPaths(executable string, paths []string, implementationName string) (nativeRuntimeFeatureIdentity, error) {
-	info, err := os.Stat(executable)
+	info, err := filesnapshot.Stat(executable)
 	if err != nil {
 		return nativeRuntimeFeatureIdentity{}, err
 	}
@@ -121,7 +117,7 @@ func nativeRuntimeIdentityInPaths(executable string, paths []string, implementat
 	// replacement of a higher-priority companion invalidates the cache too.
 	for _, path := range paths {
 		candidate := filepath.Join(path, implementationName)
-		implementation, err := os.Stat(candidate)
+		implementation, err := filesnapshot.Stat(candidate)
 		if err != nil && !os.IsNotExist(err) {
 			return nativeRuntimeFeatureIdentity{}, err
 		}
@@ -141,12 +137,12 @@ func nativeRuntimeIdentityInPaths(executable string, paths []string, implementat
 }
 
 func sameNativeRuntimeIdentity(a, b nativeRuntimeFeatureIdentity) bool {
-	if !sameNativeRuntimeFeatureFile(a.executable, b.executable) || a.librarySearch != b.librarySearch || len(a.implementation) != len(b.implementation) {
+	if !filesnapshot.Same(a.executable, b.executable) || a.librarySearch != b.librarySearch || len(a.implementation) != len(b.implementation) {
 		return false
 	}
 	for i, file := range a.implementation {
 		other := b.implementation[i]
-		if file.path != other.path || !(file.info == nil && other.info == nil || sameNativeRuntimeFeatureFile(file.info, other.info)) {
+		if file.path != other.path || !(file.info == nil && other.info == nil || filesnapshot.Same(file.info, other.info)) {
 			return false
 		}
 	}

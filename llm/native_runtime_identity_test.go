@@ -44,6 +44,40 @@ func TestNativeRuntimeFeaturesDLLReplacement(t *testing.T) {
 	}
 }
 
+func TestNativeFeatureProbeRejectsSameMetadataSwapDuringQuery(t *testing.T) {
+	for _, name := range []string{"llama-server.exe", "llama-server-impl.dll"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			exe := filepath.Join(dir, "llama-server.exe")
+			for _, path := range []string{exe, filepath.Join(dir, "llama-server-impl.dll")} {
+				if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probe := nativeRuntimeFeatureProbe{read: func(string, []string) ([]byte, error) {
+				path := filepath.Join(dir, name)
+				previous, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("new"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, previous.ModTime(), previous.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+				return []byte(`{"schema":1,"environment":["OLD"]}`), nil
+			}}
+			if probe.supports(exe, nil, "OLD") {
+				t.Fatal("accepted a capability from the replaced runtime")
+			}
+		})
+	}
+}
+
 func TestNativeRuntimeFeaturesLibraryContexts(t *testing.T) {
 	executable := featureTestFile(t)
 	calls := 0

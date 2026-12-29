@@ -30,7 +30,7 @@ func TestConcurrentRunnerPortSelection(t *testing.T) {
 	for item := range results {
 		require.NoError(t, item.err)
 		p := item.p
-		defer p.Release()
+		t.Cleanup(p.Release)
 		addr := p.listener.Addr().(*net.TCPAddr)
 		require.Equal(t, "127.0.0.1", addr.IP.String())
 		require.NotZero(t, p.Number())

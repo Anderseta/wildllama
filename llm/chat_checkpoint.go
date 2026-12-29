@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/internal/filesnapshot"
 	"github.com/ollama/ollama/version"
 )
 
@@ -138,6 +139,7 @@ type checkpointFile struct {
 	name     string
 	size     int64
 	modified time.Time
+	identity os.FileInfo
 }
 
 // A quota probe or a multi-GiB checksum can outlive the directory listing.
@@ -148,7 +150,8 @@ func (c *chatCheckpoint) removeCheckpoint(f checkpointFile) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Size() != f.size || (!f.modified.IsZero() && !info.ModTime().Equal(f.modified)) {
+	if !info.Mode().IsRegular() || info.Size() != f.size || (!f.modified.IsZero() && !info.ModTime().Equal(f.modified)) ||
+		(f.identity != nil && !os.SameFile(f.identity, info)) {
 		return errors.New("checkpoint changed after enumeration")
 	}
 	return os.Remove(path)
@@ -191,7 +194,11 @@ func (c *chatCheckpoint) files() ([]checkpointFile, int64, error) {
 			return nil, 0, fmt.Errorf("invalid checkpoint directory size")
 		}
 		total += info.Size()
-		files = append(files, checkpointFile{entry.Name(), info.Size(), info.ModTime()})
+		identity, err := filesnapshot.Capture(filepath.Join(c.directory, entry.Name()), info)
+		if err != nil {
+			return nil, 0, err
+		}
+		files = append(files, checkpointFile{name: entry.Name(), size: info.Size(), modified: info.ModTime(), identity: identity})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].modified.After(files[j].modified) })
 	return files, total, nil
@@ -320,10 +327,15 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 		os.Remove(scratch + ".base")
 		direct := cfg.directRestore && digest != ""
 		if direct {
-			err = c.linkRestore(ctx, source, scratch, digest)
+			err = c.linkRestore(ctx, source, scratch, digest, f.identity)
 		} else {
+			// A legacy reader needs a second copy of the decoded delta.
+			// Its exact length is already known from checksum validation.
+			if digest != "" && logical > c.budget-used {
+				continue
+			}
+			logical, err = c.materialize(ctx, source, scratch, digest, f.identity, c.budget-used)
 			digest = ""
-			logical, err = c.materialize(ctx, source, scratch, f.size, c.budget-used)
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -521,7 +533,8 @@ func (s *llamaServerRunner) writeChatCheckpoint(ctx context.Context, c *chatChec
 	// completed turn with a native save in flight still needs publication.
 	saveCtx := context.WithoutCancel(ctx)
 	base := ""
-	if !save.fullOnly && used < c.budget {
+	saveLimit := min(c.maxFile, c.budget-used)
+	if !save.fullOnly && saveLimit > 0 && (saveLimit == c.maxFile || c.incremental) {
 		base = c.linkDeltaBase(saveCtx, files, scratch, save.captured != nil, c.budget-used)
 	}
 	os.Remove(scratch)
@@ -530,11 +543,10 @@ func (s *llamaServerRunner) writeChatCheckpoint(ctx context.Context, c *chatChec
 		return
 	}
 	f.Close()
-	saveLimit := min(c.maxFile, c.budget-used)
 	var n int64
 	// Try a bounded delta in free space first. Its decoded size can exceed
 	// free disk space because the new reader reconstructs it as a stream.
-	if base != "" && saveLimit > 0 && (saveLimit == c.maxFile || c.incremental) {
+	if base != "" {
 		var encoded int64
 		if saveLimit < c.maxFile {
 			encoded = saveLimit
@@ -544,10 +556,15 @@ func (s *llamaServerRunner) writeChatCheckpoint(ctx context.Context, c *chatChec
 			save.target = min(save.target, encoded)
 		}
 		n, err = s.checkpointAction(ctx, "save", c.maxFile, lock, scratch, base, encoded, save)
-	} else {
-		base = ""
 	}
 	if (base == "" || errors.Is(err, errCheckpointDeltaSave)) && !c.revoked() {
+		// The failed delta is no longer reading the keyframe. Unpin it
+		// before quota enforcement can count its bytes as available.
+		if base != "" {
+			if removeErr := os.Remove(scratch + ".base"); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return
+			}
+		}
 		base = ""
 		// Remove any incomplete delta before budgeting the full retry.
 		if err != nil && os.Truncate(scratch, 0) != nil {

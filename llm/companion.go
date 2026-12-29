@@ -17,6 +17,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/cudaload"
+	"github.com/ollama/ollama/internal/filesnapshot"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -241,13 +242,13 @@ var companionFiles = struct {
 }{verified: make(map[string]companionFile)}
 
 func companionFileMatches(path, digest string) bool {
+	companionFiles.Lock()
+	defer companionFiles.Unlock()
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return false
 	}
-	companionFiles.Lock()
-	defer companionFiles.Unlock()
-	if prior, ok := companionFiles.verified[path]; ok && prior.digest == digest && sameNativeRuntimeFeatureFile(info, prior.info) {
+	if prior, ok := companionFiles.verified[path]; ok && prior.digest == digest && filesnapshot.Same(prior.info, info) {
 		return true
 	}
 	f, err := os.Open(path)
@@ -255,17 +256,21 @@ func companionFileMatches(path, digest string) bool {
 		return false
 	}
 	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !filesnapshot.Same(info, opened) {
+		return false
+	}
 	hash := sha256.New()
 	if n, err := io.Copy(hash, f); err != nil || n != info.Size() || !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), digest) {
 		return false
 	}
 	current, err := os.Lstat(path)
-	if err != nil || !sameNativeRuntimeFeatureFile(info, current) {
+	if err != nil || !filesnapshot.Same(opened, current) {
 		return false
 	}
 	if len(companionFiles.verified) >= 32 {
 		clear(companionFiles.verified)
 	}
-	companionFiles.verified[path] = companionFile{info, digest}
+	companionFiles.verified[path] = companionFile{opened, digest}
 	return true
 }

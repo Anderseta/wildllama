@@ -131,11 +131,13 @@ func TestNativeRuntimeFeaturesFailureCanRecover(t *testing.T) {
 		}
 		return []byte(`{"schema":1,"environment":[]}`), nil
 	}}
-	if probe.supports(file, nil, "VISION") || probe.supports(file, nil, "VISION") || calls != 2 {
+	if probe.supports(file, nil, "VISION") || calls != 1 {
+		t.Fatal("failed query advertised support")
+	}
+	if probe.supports(file, nil, "VISION") || calls != 2 {
 		t.Fatal("failed query did not recover to a cached unsupported feature")
 	}
-	_ = probe.supports(file, nil, "VISION")
-	if calls != 2 {
+	if probe.supports(file, nil, "VISION") || calls != 2 {
 		t.Fatal("valid old-payload response was not cached")
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ollama/ollama/internal/filesnapshot"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -87,7 +88,7 @@ func cudaTuningPayloadID(exe, backend string) (string, error) {
 	var key strings.Builder
 	infos := make([]os.FileInfo, len(files))
 	for i, path := range files {
-		info, err := os.Stat(path)
+		info, err := filesnapshot.Stat(path)
 		if err != nil || !info.Mode().IsRegular() {
 			return "", fmt.Errorf("native tuning payload is unavailable: %s", path)
 		}
@@ -111,7 +112,7 @@ func cudaTuningPayloadID(exe, backend string) (string, error) {
 			return "", err
 		}
 		before, err := file.Stat()
-		if err == nil && !os.SameFile(infos[i], before) {
+		if err == nil && !filesnapshot.Same(infos[i], before) {
 			file.Close()
 			return "", fmt.Errorf("native tuning payload replaced while hashing: %s", path)
 		}
@@ -130,7 +131,7 @@ func cudaTuningPayloadID(exe, backend string) (string, error) {
 	}
 	for i, path := range files {
 		info, err := os.Stat(path)
-		if err != nil || !os.SameFile(infos[i], info) || info.Size() != infos[i].Size() || !info.ModTime().Equal(infos[i].ModTime()) {
+		if err != nil || !filesnapshot.Same(infos[i], info) {
 			return "", fmt.Errorf("native tuning payload changed while hashing: %s", path)
 		}
 	}

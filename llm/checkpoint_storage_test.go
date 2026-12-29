@@ -113,6 +113,62 @@ func TestCheckpointRejectsBrokenIncrementalSave(t *testing.T) {
 	}
 }
 
+func TestCheckpointCleanupKeepsSameSizeReplacement(t *testing.T) {
+	_, c := newCheckpointStorage(t, nil)
+	path := storeCheckpointTurn(t, c, []byte("saved"), time.Hour)
+	files, _, err := c.files()
+	if err != nil || len(files) != 1 {
+		t.Fatalf("enumerate: %v, %+v", err, files)
+	}
+	old := files[0]
+	// A repaired slot can have the same name, byte count and timestamp.
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("saved"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, old.modified, old.modified); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.removeCheckpoint(old); err == nil {
+		t.Fatal("deleted the replacement using the old directory listing")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	files, _, err = c.files()
+	if err != nil || len(files) != 1 || c.removeCheckpoint(files[0]) != nil {
+		t.Fatalf("could not retire the replacement from a fresh listing: %v", err)
+	}
+}
+
+func TestCheckpointFullRetryReleasesDeltaBase(t *testing.T) {
+	t.Setenv(checkpointDeltaEnv, "1")
+	var calls atomic.Int32
+	s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, scratch string) {
+		if calls.Add(1) == 1 {
+			if _, err := os.Stat(scratch + ".base"); err != nil {
+				t.Errorf("expected a pinned base for the first save: %v", err)
+			}
+			http.Error(w, "failed delta", http.StatusInternalServerError)
+			return
+		}
+		if _, err := os.Stat(scratch + ".base"); !errors.Is(err, os.ErrNotExist) {
+			t.Error("full save still pins the failed delta's base")
+		}
+		if err := os.WriteFile(scratch, []byte("next"), 0600); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprint(w, "{\"n_written\":4}")
+	})
+	storeCheckpointTurn(t, c, []byte("base"), time.Hour)
+	s.finishChatCheckpoint(t.Context(), c, 2048, nil)
+	if calls.Load() != 2 || s.checkpointTokens != 2048 {
+		t.Fatalf("full retry did not publish, saves=%d tokens=%d", calls.Load(), s.checkpointTokens)
+	}
+}
+
 func TestCheckpointDirectRestoreChecksLogicalSize(t *testing.T) {
 	var erases, restores atomic.Int32
 	base := bytes.Repeat([]byte("a"), 200)

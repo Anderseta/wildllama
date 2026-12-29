@@ -251,7 +251,7 @@ func TestImageHandoffReleasesStaleReceiptBeforeNextCheckpoint(t *testing.T) {
 }
 
 func TestImageHandoffLifecycle(t *testing.T) {
-	for _, test := range []string{"restore", "corrupt", "incompatible", "failed-clear", "abandoned-chat-restore"} {
+	for _, test := range []string{"restore", "corrupt", "incompatible", "failed-clear", "abandoned-chat-restore", "replaced"} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
 			exe := filepath.Join(dir, "runner")
@@ -333,6 +333,32 @@ func TestImageHandoffLifecycle(t *testing.T) {
 			if lock, err := cfg.lock(); err == nil {
 				lock.Close()
 				t.Fatal("parallel writer acquired handoff lease")
+			}
+			if test == "replaced" {
+				// A stale receipt should not block a new chat for half an hour
+				// or clean up a new writer's file when the path is reused.
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(path, previous); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("second"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+				next, err := cfg.lock()
+				if err != nil {
+					t.Fatalf("replaced handoff blocked a new checkpoint: %v", err)
+				}
+				defer next.Close()
+				if data, err := os.ReadFile(path); err != nil || string(data) != "second" {
+					t.Fatalf("stale receipt removed a replacement: %q, %v", data, err)
+				}
+				return
 			}
 			if test == "corrupt" {
 				if err := os.WriteFile(path, []byte("PREFIX"), 0600); err != nil {
