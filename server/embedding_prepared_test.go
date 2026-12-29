@@ -454,6 +454,38 @@ func TestEmbedHandlerPreparedSingleAvoidsRetokenization(t *testing.T) {
 	}
 }
 
+func TestEmbeddingUsesLoadedContextBeforeInference(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const name = "embedding-effective-window"
+	writeShowManifestVariant(t, name, manifest.RunnerGGML, manifest.FormatGGUF,
+		model.ConfigV2{ModelFormat: manifest.FormatGGUF, Capabilities: []string{string(model.CapabilityEmbedding)}},
+		map[string]any{"general.architecture": "llama", "llama.context_length": uint32(128),
+			"tokenizer.ggml.add_bos_token": false, "tokenizer.ggml.add_eos_token": false})
+	runner := &preparedEmbeddingFixture{mockLlm: mockLlm{contextLength: 4}}
+	s := &Server{sched: InitScheduler(t.Context())}
+	s.sched.getGpuFn, s.sched.getSystemInfoFn = getGpuFn, getSystemInfoFn
+	s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+		req.successCh <- &runnerRef{llama: runner}
+		return false
+	}
+	go s.sched.Run(t.Context())
+	const text = "one two three four five"
+	for _, input := range []any{text, []string{text, text}} {
+		for _, truncate := range []bool{true, false} {
+			runner.embedded = nil
+			req := api.EmbedRequest{Model: name, Input: input, Options: map[string]any{"num_ctx": 64}, Truncate: &truncate}
+			res := createRequest(t, s.EmbedHandler, req)
+			if !truncate {
+				if res.Code != http.StatusBadRequest || len(runner.embedded) != 0 {
+					t.Errorf("strict request exceeded active window, status=%d inputs=%v", res.Code, runner.embedded)
+				}
+			} else if res.Code != http.StatusOK || len(runner.embedded) != 1 || runner.embedded[0] != "trim trim trim trim" {
+				t.Errorf("truncation used profile window, status=%d inputs=%v", res.Code, runner.embedded)
+			}
+		}
+	}
+}
+
 func TestEmbedAtConfiguredTokenBoundaries(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())

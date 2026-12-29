@@ -139,6 +139,16 @@ func TestLlamaServerConfigForModelSplitPaths(t *testing.T) {
 	}
 }
 
+func TestLlamaServerConfigUsesSelectedVariant(t *testing.T) {
+	m := &Model{Digest: strings.Repeat("a", 64), ModelPath: "shared.gguf"}
+	for _, child := range []string{strings.Repeat("b", 64), strings.Repeat("c", 64)} {
+		m.ManifestDigest = "sha256:" + child
+		if got := llamaServerConfigForModel(m).ManifestDigest; got != child {
+			t.Fatalf("runner identity = %q, want selected variant %q", got, child)
+		}
+	}
+}
+
 func TestOptionsForPromptUsesEffectiveContextLength(t *testing.T) {
 	opts := &api.Options{Runner: api.Runner{NumCtx: 4096}}
 

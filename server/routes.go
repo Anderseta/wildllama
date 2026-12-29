@@ -1241,11 +1241,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 
 	// Bind the receipt to the manifest used for this request. A download can
 	// replace the named tag while the runner is still processing the batch.
-	modelDigest := m.ManifestDigest
-	if modelDigest == "" {
-		modelDigest = m.Digest
-	}
-	modelDigest = strings.TrimPrefix(modelDigest, "sha256:")
+	modelDigest := strings.TrimPrefix(m.selectedDigest(), "sha256:")
 	if len(input) == 0 {
 		writeModelResponse(c, api.EmbedResponse{Model: req.Model, ModelDigest: modelDigest, Embeddings: [][]float32{}})
 		return
@@ -1272,8 +1268,10 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	if contextLimit == 0 && m.Config.ModelFormat == "safetensors" {
 		contextLimit = m.Config.ContextLen
 	}
-	if opts.NumCtx > 0 && (contextLimit == 0 || opts.NumCtx < contextLimit) {
-		contextLimit = opts.NumCtx
+	// A runner can have a smaller active window after automatic fitting.
+	// Use the same bound for single inputs, packed rows and 413 retries.
+	if window := optionsForPrompt(opts, r).NumCtx; window > 0 && (contextLimit == 0 || window < contextLimit) {
+		contextLimit = window
 	}
 	// Keep the conservative defaults for GGUFs predating the tokenizer flags.
 	addBOS := m.metadata.Bool("tokenizer.ggml.add_bos_token", true)
@@ -3174,10 +3172,7 @@ func (s *Server) PsHandler(c *gin.Context) {
 	for _, v := range s.sched.loadedModels() {
 		m := v.model
 		displayName := model.ParseName(m.ShortName).DisplayShortest()
-		digest := m.ManifestDigest
-		if digest == "" {
-			digest = m.Digest
-		}
+		digest := m.selectedDigest()
 		runner := v.runner
 		if runner == "" {
 			runner = m.Runner
@@ -3309,7 +3304,7 @@ func chatModeForModel(m *Model) chatExecutionMode {
 func llamaServerConfigForModel(m *Model) llm.LlamaServerConfig {
 	cfg := llm.LlamaServerConfig{
 		DisableJinja:         usesOllamaRenderedChat(m),
-		ManifestDigest:       m.Digest,
+		ManifestDigest:       strings.TrimPrefix(m.selectedDigest(), "sha256:"),
 		DraftModelPath:       m.DraftPath,
 		DraftModelShardPaths: slices.Clone(m.DraftShardPaths),
 	}

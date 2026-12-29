@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"net/http"
 	"strings"
 
@@ -16,16 +17,19 @@ import (
 // same Model instance that is passed to the scheduler.
 const expectedDigestHeader = "X-Wildllama-Expected-Digest"
 
+// A list can contain two variants sharing base weights but using different
+// adapters. Bind runtime state and client receipts to the same selected child.
+func (m *Model) selectedDigest() string {
+	return cmp.Or(m.ManifestDigest, m.Digest)
+}
+
 func checkChatModelIdentity(c *gin.Context, m *Model) bool {
 	want := c.Request.Header.Values(expectedDigestHeader)
 	if len(want) == 0 {
 		return true
 	}
 	if m != nil && m.Config.RemoteHost == "" && len(want) == 1 {
-		digest := m.ManifestDigest
-		if digest == "" {
-			digest = m.Digest
-		}
+		digest := m.selectedDigest()
 		if digest != "" && manifest.SameDigest(want[0], digest) {
 			c.Header("X-Wildllama-Model-Digest", strings.TrimPrefix(digest, "sha256:"))
 			c.Header("X-Wildllama-Version", version.Version)
