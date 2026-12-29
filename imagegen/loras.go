@@ -96,14 +96,7 @@ func (t credentialTransport) RoundTrip(request *http.Request) (*http.Response, e
 // InstallLoRA downloads only an explicitly selected, immutable server-resolved
 // component. Publication follows SHA256 and native-compatible header checks.
 func InstallLoRA(ctx context.Context, modelsDir string, component Component, progress func(DownloadProgress)) (LoRAAsset, error) {
-	client := *downloadClient
-	transport := client.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	token, _ := ctx.Value(downloadTokenKey{}).(string)
-	client.Transport = credentialTransport{next: transport, token: token}
-	return installLoRA(ctx, modelsDir, component, progress, &client, "https://huggingface.co")
+	return installLoRA(ctx, modelsDir, component, progress, downloadClient, "https://huggingface.co")
 }
 
 var repositoryID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$`)

@@ -177,6 +177,24 @@ func TestImageLocalCopyRejectsChangedSourceAndExistingDestination(t *testing.T) 
 	require.Equal(t, "preserve existing file", string(actual))
 }
 
+func TestImageLocalCopyRejectsDestinationChangedDuringVerification(t *testing.T) {
+	directory := t.TempDir()
+	source := filepath.Join(directory, "source.bin")
+	target := filepath.Join(directory, "copy.bin")
+	require.NoError(t, os.WriteFile(source, []byte("original"), 0600))
+	_, _, err := copyImageFile(t.Context(), source, target, nil, func(phase string, current, total int64) {
+		if phase == "verifying" && current == total {
+			require.NoError(t, os.WriteFile(target, []byte("modified"), 0600))
+			require.NoError(t, os.Chtimes(target, time.Unix(1, 0), time.Unix(1, 0)))
+		}
+	})
+	require.Error(t, err)
+	require.NoFileExists(t, target)
+	actual, err := os.ReadFile(source)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(actual))
+}
+
 func TestImageLocalInventoryIsBoundedAndDoesNotWriteOrDownload(t *testing.T) {
 	_, service, router, _, _ := newImageTestService(t)
 	directory := filepath.Join(t.TempDir(), "vae")

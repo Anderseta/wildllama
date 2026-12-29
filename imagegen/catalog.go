@@ -189,6 +189,13 @@ func bindProfile(b *Bundle) {
 	}
 }
 func refreshBundle(b *Bundle) {
+	// A recipe manifest is written early to expose resumable downloads.
+	// Files appearing later may have the right header and size even though
+	// their hash failed or the installer never reached them.
+	refreshBundleState(b, b.RecipeID != "" && !b.Ready)
+}
+
+func refreshBundleState(b *Bundle, requireReceipts bool) {
 	bindProfile(b)
 	b.Ready = true
 	b.Missing = []string{}
@@ -197,6 +204,10 @@ func refreshBundle(b *Bundle) {
 		err := validateBundleComponent(*c)
 		if info, statErr := os.Stat(c.Path); err == nil && (statErr != nil || c.Size > 0 && info.Size() != c.Size) {
 			err = errors.New("component size differs from its manifest")
+		}
+		pending := err == nil && requireReceipts && !c.RecordedDownload()
+		if pending {
+			err = errors.New("component verification is pending")
 		}
 		if err != nil && c.Required {
 			b.Ready = false
@@ -214,6 +225,8 @@ func refreshBundle(b *Bundle) {
 			c.DownloadedBytes = info.Size()
 			if c.Ready {
 				c.DownloadState = "ready"
+			} else if pending {
+				c.DownloadState = "pending_verification"
 			} else {
 				c.DownloadState = "invalid"
 			}
@@ -324,7 +337,7 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 			continue
 		}
 		if c.SHA256 != "" {
-			if err := verifyFile(ctx, c.Path, c.Size, c.SHA256, nil); err != nil {
+			if err := VerifyComponentFile(ctx, c.Path, c.Size, c.SHA256, nil); err != nil {
 				return b, fmt.Errorf("%s: %w", c.Role, err)
 			}
 		}
@@ -364,7 +377,8 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 		return b, err
 	}
 	b.Directory = directory
-	refreshBundle(&b)
+	// Imported components are verified above and need no sidecars.
+	refreshBundleState(&b, false)
 	if err := ctx.Err(); err != nil {
 		return b, err
 	}
@@ -376,7 +390,9 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 
 var errComponentChecksum = errors.New("component SHA256 mismatch")
 
-func verifyFile(ctx context.Context, path string, size int64, digest string, progress func(int64)) error {
+// VerifyComponentFile checks the digest and ensures the same file remained
+// at path throughout verification, including the final progress callback.
+func VerifyComponentFile(ctx context.Context, path string, size int64, digest string, progress func(int64)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

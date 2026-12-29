@@ -78,7 +78,8 @@ func installRecipe(ctx context.Context, modelsDir string, recipe Recipe, include
 		}
 		b.Components = append(b.Components, InstalledComponent{Component: c, Path: filepath.Join(directory, c.Role, filepath.Base(c.Filename))})
 	}
-	refreshBundle(&b)
+	// Count existing files toward free space even before verifying them.
+	refreshBundleState(&b, false)
 	var remaining int64
 	for _, component := range b.Components {
 		if component.Ready {
@@ -114,11 +115,11 @@ func installRecipe(ctx context.Context, modelsDir string, recipe Recipe, include
 			}
 		}
 		if err := downloadComponent(ctx, client, base, c, callback); err != nil {
-			refreshBundle(&b)
+			refreshBundleState(&b, true)
 			return b, fmt.Errorf("%s: %w", c.Role, err)
 		}
 	}
-	refreshBundle(&b)
+	refreshBundleState(&b, true)
 	if !b.Ready {
 		return b, fmt.Errorf("incomplete image pipeline: %s", strings.Join(b.Missing, "; "))
 	}
@@ -162,7 +163,7 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 			return ctx.Err()
 		}
 		emit("verifying", "Verifying existing component", 0)
-		if err := verifyFile(ctx, c.Path, c.Size, c.SHA256, func(n int64) { emit("verifying", "Verifying existing component", n) }); err != nil {
+		if err := VerifyComponentFile(ctx, c.Path, c.Size, c.SHA256, func(n int64) { emit("verifying", "Verifying existing component", n) }); err != nil {
 			return fmt.Errorf("existing component: %w", err)
 		}
 		if err := writeReceipt(c); err != nil {
@@ -175,7 +176,8 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 	}
 	part := c.Path + ".part"
 	var offset int64
-	if info, err := os.Lstat(part); err == nil {
+	info, err := os.Lstat(part)
+	if err == nil {
 		if !info.Mode().IsRegular() || info.Size() > c.Size {
 			return errors.New("invalid partial component size")
 		}
@@ -202,7 +204,16 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 				token = os.Getenv("HF_TOKEN")
 			}
 			if token != "" {
-				req.Header.Set("Authorization", "Bearer "+token)
+				// net/http can forward a request header to subdomains on
+				// redirect. Attach credentials only to the exact origin on
+				// each round trip, without changing the shared client.
+				authorized := *client
+				next := authorized.Transport
+				if next == nil {
+					next = http.DefaultTransport
+				}
+				authorized.Transport = credentialTransport{next: next, token: token}
+				client = &authorized
 			}
 		}
 		if offset > 0 {
@@ -249,13 +260,22 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		file, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY, 0600)
+		// The request may have waited for a long time. Never create a
+		// sparse prefix or write over a concurrent transfer's progress.
+		flags := os.O_WRONLY | os.O_APPEND
+		if info == nil {
+			flags |= os.O_CREATE | os.O_EXCL
+		}
+		file, err := os.OpenFile(part, flags, 0600)
 		if err != nil {
 			return err
 		}
-		if _, err = file.Seek(offset, io.SeekStart); err != nil {
-			file.Close()
-			return err
+		if info != nil {
+			current, statErr := file.Stat()
+			if statErr != nil || !os.SameFile(info, current) || current.Size() != offset || !current.ModTime().Equal(info.ModTime()) {
+				file.Close()
+				return errors.New("partial component changed while waiting for download")
+			}
 		}
 		emit("downloading", "Downloading component", offset)
 		buffer := make([]byte, max(1, min(c.Size-offset, 1<<20)))
@@ -311,7 +331,7 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 		}
 	}
 	emit("verifying", "Verifying component SHA256", 0)
-	if err := verifyFile(ctx, part, c.Size, c.SHA256, func(n int64) { emit("verifying", "Verifying component SHA256", n) }); err != nil {
+	if err := VerifyComponentFile(ctx, part, c.Size, c.SHA256, func(n int64) { emit("verifying", "Verifying component SHA256", n) }); err != nil {
 		if errors.Is(err, errComponentChecksum) {
 			_ = os.Remove(part)
 		}
@@ -323,7 +343,7 @@ func downloadComponent(ctx context.Context, client *http.Client, base string, c 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Rename(part, c.Path); err != nil {
+	if err := publishOutput(part, c.Path); err != nil {
 		return err
 	}
 	if err := writeReceipt(c); err != nil {

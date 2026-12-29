@@ -182,7 +182,7 @@ func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, conf
 				// A shared encoder already installed by another managed pipeline
 				// can reuse a matching verification receipt without rereading GBs.
 				reusable := within(modelsDir, existing) && candidate.matchesReceipt(true)
-				if reusable || verifyFile(ctx, existing, c.Size, c.SHA256, func(n int64) {
+				if reusable || VerifyComponentFile(ctx, existing, c.Size, c.SHA256, func(n int64) {
 					report(DownloadProgress{Phase: "verifying", Message: "Verificando componente já configurado", Completed: n, Total: c.Size})
 				}) == nil {
 					report(DownloadProgress{Phase: "completed", Message: "Componente configurado verificado", Completed: c.Size, Total: c.Size})

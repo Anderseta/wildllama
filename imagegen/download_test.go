@@ -55,6 +55,94 @@ func TestDownloadDetectsReplacementDuringVerification(t *testing.T) {
 	require.NoFileExists(t, c.Path+".verified.json")
 }
 
+func TestDownloadPreservesDestinationCreatedDuringVerification(t *testing.T) {
+	data := modelBytes()
+	c := tinyDownload(t, data)
+	putModel(t, c.Path+".part", data)
+	other := []byte("another writer's data")
+	err := downloadComponent(t.Context(), http.DefaultClient, "", c, func(p DownloadProgress) {
+		if p.Phase == "verifying" && p.Completed == c.Size {
+			putModel(t, c.Path, other)
+		}
+	})
+	require.Error(t, err)
+	got, err := os.ReadFile(c.Path)
+	require.NoError(t, err)
+	require.Equal(t, other, got)
+	require.NoFileExists(t, c.Path+".verified.json")
+	got, err = os.ReadFile(c.Path + ".part")
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+}
+
+func TestDownloadPreservesPartialChangedWhileWaitingForResponse(t *testing.T) {
+	data := modelBytes()
+	for _, prefix := range []int{0, 99} {
+		t.Run(fmt.Sprint(prefix), func(t *testing.T) {
+			c := tinyDownload(t, data)
+			part := c.Path + ".part"
+			if prefix > 0 {
+				putModel(t, part, data[:prefix])
+			}
+			client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
+				putModel(t, part, data[:200])
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data)), ContentLength: c.Size, Request: r}, nil
+			})}
+			require.Error(t, downloadComponent(t.Context(), client, "https://test.invalid", c, nil))
+			got, err := os.ReadFile(part)
+			require.NoError(t, err)
+			require.Equal(t, data[:200], got)
+			require.NoFileExists(t, c.Path)
+		})
+	}
+}
+
+func TestDownloadPublishesOnlyAfterAppendingExpectedRange(t *testing.T) {
+	data := modelBytes()
+	for _, prefix := range []int{0, 99} {
+		t.Run(fmt.Sprint(prefix), func(t *testing.T) {
+			c := tinyDownload(t, data)
+			if prefix > 0 {
+				putModel(t, c.Path+".part", data[:prefix])
+			}
+			client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
+				res := &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(data[prefix:])), ContentLength: int64(len(data) - prefix), Request: r}
+				if prefix > 0 {
+					require.Equal(t, "bytes=99-", r.Header.Get("Range"))
+					res.StatusCode = 206
+					res.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", prefix, len(data)-1, len(data)))
+				}
+				return res, nil
+			})}
+			require.NoError(t, downloadComponent(t.Context(), client, "https://test.invalid", c, nil))
+			require.True(t, c.RecordedDownload())
+			require.NoFileExists(t, c.Path+".part")
+			got, err := os.ReadFile(c.Path)
+			require.NoError(t, err)
+			require.Equal(t, data, got)
+		})
+	}
+}
+
+func TestDownloadLimitsCredentialToOriginOnRedirect(t *testing.T) {
+	data := modelBytes()
+	c := tinyDownload(t, data)
+	transport := testRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "huggingface.co" {
+			require.Equal(t, "Bearer fixture", r.Header.Get("Authorization"))
+			h := make(http.Header)
+			h.Set("Location", "https://cdn.huggingface.co/weights")
+			return &http.Response{StatusCode: 302, Header: h, Body: http.NoBody, Request: r}, nil
+		}
+		require.Equal(t, "cdn.huggingface.co", r.URL.Host)
+		require.Empty(t, r.Header.Get("Authorization"))
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data)), ContentLength: c.Size, Request: r}, nil
+	})
+	ctx := WithDownloadToken(t.Context(), "fixture")
+	client := &http.Client{Transport: transport}
+	require.NoError(t, downloadComponent(ctx, client, "https://huggingface.co", c, nil))
+}
+
 func TestDownloadNeverReusesMalformedExistingModel(t *testing.T) {
 	data := bytes.Repeat([]byte{0}, 32)
 	c := tinyDownload(t, data)
@@ -287,6 +375,45 @@ func TestInstallRecipeRejectsUnverifiedLocalFilesBeforeListing(t *testing.T) {
 	models, _, err := Catalog(root)
 	require.NoError(t, err)
 	require.Empty(t, models)
+}
+
+func TestInstallRecipeFailedVerificationStaysIncompleteUntilRetry(t *testing.T) {
+	root := t.TempDir()
+	recipe := Recipes()[0]
+	data := modelBytes()
+	paths := make([]string, len(recipe.Components))
+	for i := range recipe.Components {
+		c := &recipe.Components[i]
+		c.Filename = c.Role + ".gguf"
+		c.Size, c.SHA256 = int64(len(data)), digest(data)
+		paths[i] = filepath.Join(root, recipe.ID, c.Role, c.Filename)
+	}
+	// Finishing the first transfer leaves all required files present with
+	// valid headers, but the second file has the wrong content.
+	putModel(t, paths[0]+".part", data)
+	bad := bytes.Clone(data)
+	bad[200] ^= 1
+	putModel(t, paths[1], bad)
+	putModel(t, paths[2], data)
+	bundle, err := installRecipe(t.Context(), root, recipe, false, http.DefaultClient, "", nil)
+	require.ErrorIs(t, err, errComponentChecksum)
+	require.False(t, bundle.Ready)
+	models, _, err := Catalog(root)
+	require.NoError(t, err)
+	require.Len(t, models, 1)
+	require.False(t, models[0].Ready)
+	require.True(t, models[0].Components[0].Ready)
+	require.Equal(t, "pending_verification", models[0].Components[1].DownloadState)
+	require.False(t, models[0].Components[2].Ready)
+
+	putModel(t, paths[1], data)
+	bundle, err = installRecipe(t.Context(), root, recipe, false, http.DefaultClient, "", nil)
+	require.NoError(t, err)
+	require.True(t, bundle.Ready)
+	models, _, err = Catalog(root)
+	require.NoError(t, err)
+	require.Len(t, models, 1)
+	require.True(t, models[0].Ready)
 }
 
 func TestImportRejectsOversizedManifestWithoutReplacingValidRecord(t *testing.T) {

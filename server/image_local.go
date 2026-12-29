@@ -288,11 +288,18 @@ func copyImageFile(ctx context.Context, source, destination string, expected os.
 	if err != nil {
 		return "", 0, err
 	}
+	created, err := output.Stat()
+	if err != nil {
+		output.Close()
+		return "", 0, err
+	}
 	complete := false
 	defer func() {
 		output.Close()
 		if !complete {
-			os.Remove(destination)
+			if current, err := os.Lstat(destination); err == nil && os.SameFile(created, current) {
+				os.Remove(destination)
+			}
 		}
 	}()
 	hash := sha256.New()
@@ -306,6 +313,9 @@ func copyImageFile(ctx context.Context, source, destination string, expected os.
 		}
 		n, readErr := input.Read(buffer)
 		if n > 0 {
+			if int64(n) > before.Size()-copied {
+				return "", 0, errors.New("source size changed while copying")
+			}
 			if time.Since(lastSpaceCheck) >= time.Second {
 				if err := imagegen.CheckDiskSpace(ctx, destination, before.Size()-copied); err != nil {
 					return "", 0, err
@@ -347,36 +357,16 @@ func copyImageFile(ctx context.Context, source, destination string, expected os.
 		return "", 0, err
 	}
 	digest := hex.EncodeToString(hash.Sum(nil))
-	verify, err := os.Open(destination)
-	if err != nil {
-		return "", 0, err
+	if err := imagegen.VerifyComponentFile(ctx, destination, copied, digest, func(checked int64) {
+		if progress != nil {
+			progress("verifying", checked, copied)
+		}
+	}); err != nil {
+		return "", 0, fmt.Errorf("verify copied component: %w", err)
 	}
-	defer verify.Close()
-	hash.Reset()
-	var checked int64
-	last = time.Time{}
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", 0, err
-		}
-		n, readErr := verify.Read(buffer)
-		if n > 0 {
-			hash.Write(buffer[:n])
-			checked += int64(n)
-			if progress != nil && time.Since(last) >= 200*time.Millisecond {
-				progress("verifying", checked, copied)
-				last = time.Now()
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return "", 0, readErr
-		}
-	}
-	if checked != copied || hex.EncodeToString(hash.Sum(nil)) != digest {
-		return "", 0, errors.New("copied component SHA256 mismatch")
+	current, err = os.Lstat(destination)
+	if err != nil || !os.SameFile(created, current) {
+		return "", 0, errors.New("destination changed while verifying the copy")
 	}
 	current, err = os.Stat(source)
 	if err != nil || !stable(current) {
@@ -455,13 +445,13 @@ func (v *imageService) copyLocal(job *imageJob) error {
 	for i, component := range request.Components {
 		filename := fmt.Sprintf("%02d-%s-%s", i+1, component.Role, filepath.Base(component.Path))
 		temporary := filepath.Join(staging, filename)
-		created = append(created, temporary)
 		digest, size, err := copyImageFile(job.ctx, component.Path, temporary, component.info, func(phase string, current, total int64) {
 			v.updateDownload(job, imagegen.DownloadProgress{Phase: phase, Role: component.Role, Filename: filepath.Base(component.Path), Message: "Copying and verifying selected local component", Completed: current, Total: total, FileIndex: i + 1, FileCount: len(request.Components)})
 		})
 		if err != nil {
 			return fmt.Errorf("%s: %w", component.Role, err)
 		}
+		created = append(created, temporary)
 		v.updateDownload(job, imagegen.DownloadProgress{Phase: "verified", Role: component.Role, Filename: filepath.Base(component.Path), Message: "Local component copied and SHA256 verified", Completed: size, Total: size, FileIndex: i + 1, FileCount: len(request.Components)})
 		receipt = append(receipt, receiptComponent{Role: component.Role, Source: component.Path, Filename: filename, SHA256: digest, Bytes: size})
 		target := filepath.Join(final, filename)
@@ -500,6 +490,9 @@ func (v *imageService) copyLocal(job *imageJob) error {
 	receiptPath := filepath.Join(staging, "local-copy-verification.json")
 	created = append(created, receiptPath)
 	if err := writeImageJSON(receiptPath, receipt); err != nil {
+		return err
+	}
+	if err := job.ctx.Err(); err != nil {
 		return err
 	}
 	if err := os.Rename(staging, final); err != nil {
