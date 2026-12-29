@@ -1064,6 +1064,9 @@ func (v *imageService) clearImageHistory() (int, gin.H) {
 		if isVideoJob(job) || job.HistoryCleared || job.executing || !imageTerminal(job.Status) {
 			continue
 		}
+		if job.recoveryReadError != nil {
+			return 409, gin.H{"error": job.recoveryReadError.Error()}
+		}
 		// Retain request identity and the published asset links for chat and
 		// idempotent retries. The queue transcript and telemetry can be discarded.
 		value := *job
@@ -1081,7 +1084,7 @@ func (v *imageService) clearImageHistory() (int, gin.H) {
 		}
 	}
 	for _, job := range jobs {
-		if job.HistoryCleared && imageSafeID(job.ID) {
+		if !isVideoJob(job) && job.HistoryCleared && imageSafeID(job.ID) {
 			if err := removeImageOwnedPath(v.root, filepath.Join("job-state", job.ID+".json"), false); err != nil {
 				return 500, gin.H{"error": err.Error()}
 			}

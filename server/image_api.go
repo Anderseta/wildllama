@@ -185,7 +185,7 @@ type imageJob struct {
 	PersistenceError    string                  `json:"persistence_error,omitempty"`
 	historyPending      bool                    // Neither the main history nor the independent recovery record was saved.
 	historyWriteError   string                  // Exact transient error, so another snapshot can repair it without masking other failures.
-	recoveryReadError   error                   // An interrupted video's independent record could not be checked at startup.
+	recoveryReadError   error                   // An interrupted job's independent record could not be checked at startup.
 	Result              *imageAsset             `json:"result,omitempty"`
 	Results             []imageAsset            `json:"results,omitempty"`
 	ResultCount         int                     `json:"result_count,omitempty"`
@@ -319,10 +319,19 @@ func (s *Server) imageService() *imageService {
 				service.jobs = nil
 			}
 			valid := service.jobs[:0]
+			seen := make(map[string]bool, len(service.jobs))
 			for _, job := range service.jobs {
-				if job == nil || !imageSafeID(job.ID) {
+				if job == nil {
 					continue
 				}
+				// Recovery files, checkpoints and source ownership are keyed by
+				// job ID. Never replay a receipt into two jobs or drop its owner.
+				if !imageSafeID(job.ID) || seen[job.ID] {
+					service.jobHistoryError = errors.New("invalid or duplicate ID in image and video job history; restore jobs.json and restart WildLlama")
+					valid = nil
+					break
+				}
+				seen[job.ID] = true
 				valid = append(valid, job)
 				job.repairWanMemoryDiagnostic()
 				if len(job.Results) == 0 && job.Result != nil {

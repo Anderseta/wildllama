@@ -118,7 +118,7 @@ func TestImageAssetCatalogMigrationAndIncrementalDeletion(t *testing.T) {
 	require.NoError(t, db.Close())
 	changed := second
 	changed.SessionID = "must-roll-back"
-	require.Error(t, service.persistImageAssetsLocked(map[string]imageAssetRecord{second.AssetID: changed, "bad": {}}, nil))
+	require.ErrorContains(t, service.persistImageAssetsLocked(map[string]imageAssetRecord{second.AssetID: changed, "bad": {imageAsset: imageAsset{AssetID: "bad"}}}, nil), "fixture")
 	require.NoError(t, loaded.loadImageCatalog())
 	require.Equal(t, second, loaded.assets[second.AssetID])
 }

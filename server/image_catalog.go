@@ -72,7 +72,7 @@ func (v *imageService) loadImageCatalog() error {
 		if err = rows.Scan(&id, &data); err != nil {
 			return err
 		}
-		if err = json.Unmarshal(data, &record); err != nil || record.AssetID != id {
+		if err = json.Unmarshal(data, &record); err != nil || id == "" || record.AssetID != id {
 			return fmt.Errorf("invalid image catalog record %q", id)
 		}
 		// Outputs of one series often share the exact immutable generation
@@ -107,6 +107,13 @@ func (v *imageService) loadLegacyImageCatalog() error {
 	var assets map[string]imageAssetRecord
 	if err := json.Unmarshal(data, &assets); err != nil {
 		return fmt.Errorf("invalid saved image asset catalog: %w", err)
+	}
+	// Enforce the same identity as SQLite before publishing any legacy
+	// entries. Migrating a conflicting key would break every subsequent load.
+	for id, asset := range assets {
+		if id == "" || asset.AssetID != id {
+			return fmt.Errorf("invalid image catalog record %q", id)
+		}
 	}
 	if assets != nil {
 		v.assets = assets
@@ -174,6 +181,9 @@ func (v *imageService) commitImageAssetsLocked(db *sql.DB, changed map[string]im
 		return err
 	}
 	for id, asset := range changed {
+		if id == "" || asset.AssetID != id {
+			return fmt.Errorf("invalid image catalog record %q", id)
+		}
 		data, err := json.Marshal(asset)
 		if err != nil {
 			return err
@@ -301,11 +311,13 @@ func (v *imageService) recoverImageJobStates() {
 		if err == nil {
 			err = json.Unmarshal(data, &recovered)
 		}
-		if job.Kind == "video" && job.Status == "interrupted" && err != nil && !errors.Is(err, os.ErrNotExist) {
-			// This may be the only durable pause or gallery receipt. Preserve
-			// its source across unrelated history writes until the next startup.
-			job.recoveryReadError = fmt.Errorf("não foi possível ler o estado do vídeo. Restaure o acesso e reinicie o Wildllama: %w", err)
-			continue
+		if job.Status == "interrupted" && err != nil && !errors.Is(err, os.ErrNotExist) {
+			// Keep the owner of the only durable receipt through history
+			// rotation. Batch images are still recoverable from the catalog.
+			job.recoveryReadError = fmt.Errorf("não foi possível ler o estado da tarefa de mídia. Restaure o acesso e reinicie o Wildllama: %w", err)
+			if job.Kind == "video" {
+				continue
+			}
 		}
 		valid := err == nil && recovered.ID == job.ID
 		// A resume keeps the job ID. The previous attempt's recovery file
