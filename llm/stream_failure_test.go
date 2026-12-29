@@ -317,6 +317,9 @@ func TestNativeStreamRetainsErrorStatusAndMessage(t *testing.T) {
 			{"outer code", `data: {"error":{"message":"request rejected"},"code":503}`, 503},
 			{"outer message", `data: {"error":{"code":422},"message":"request rejected"}`, 422},
 			{"symbolic code", `data: {"code":429,"error":{"code":"rate_limit","message":"request rejected"}}`, 429},
+			{"quoted inner code", `data: {"code":503,"error":{"code":"429","message":"request rejected"}}`, 429},
+			{"quoted envelope code", `data: {"code":"403","error":"request rejected"}`, 403},
+			{"invalid quoted code", `data: {"code":503,"error":{"code":"+400","message":"request rejected"}}`, 503},
 			{"blank inner message", `data: {"code":503,"message":"request rejected","error":{"code":null,"message":" "}}`, 503},
 			{"inner details", `data: {"error":{"code":409,"message":"request rejected"},"code":500,"message":"fallback"}`, 409},
 			{"capacity", "event: error\n" + `data: {"message":"request rejected","code":429}`, 429},
@@ -330,6 +333,62 @@ func TestNativeStreamRetainsErrorStatusAndMessage(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestNativeStreamNestedFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, choice, message string
+		want                  int
+	}{
+		{"choice", `"error":{"code":500,"message":"Compute error."}`, "model compute failed", 422},
+		{"delta", `"delta":{"error":"CUDA error: out of memory"}`, "out of memory", 507},
+		{"tool", `"delta":{"tool_calls":[{"error":{"message":"busy","code":"429"}}]}`, "busy", 429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := `data: {"choices":[{"finish_reason":"stop",` + tc.choice + `}]}` + "\n\n"
+			done, err := runStreamFixture(t, t.Context(), true, 200, strings.NewReader(input), nil)
+			var status api.StatusError
+			if done || !errors.As(err, &status) || status.StatusCode != tc.want || !strings.Contains(status.ErrorMessage, tc.message) {
+				t.Fatalf("nested error: done=%t status=%d err=%v", done, status.StatusCode, err)
+			}
+		})
+	}
+}
+
+type failedStreamClose struct{ *streamFixtureBody }
+
+func (b failedStreamClose) Close() error {
+	_ = b.streamFixtureBody.Close()
+	return io.ErrUnexpectedEOF
+}
+
+func TestNativeTerminalReplySurvivesTailCloseFailure(t *testing.T) {
+	for _, chat := range []bool{true, false} {
+		t.Run(fmt.Sprintf("chat=%t", chat), func(t *testing.T) {
+			const input = `data: {"stop":true,"content":"answer","choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}` + "\n\n"
+			body := failedStreamClose{&streamFixtureBody{Reader: strings.NewReader(input)}}
+			s := &llamaServerRunner{options: api.DefaultOptions(), sem: semaphore.NewWeighted(1),
+				client: &http.Client{Transport: streamFixtureTransport{body: body, status: 200}}}
+			var finished int
+			var err error
+			if chat {
+				err = s.Chat(t.Context(), ChatRequest{}, func(r ChatResponse) {
+					if r.Done && r.Message.Content == "answer" {
+						finished++
+					}
+				})
+			} else {
+				err = s.Completion(t.Context(), CompletionRequest{Prompt: "test"}, func(r CompletionResponse) {
+					if r.Done && r.Content == "answer" {
+						finished++
+					}
+				})
+			}
+			if err != nil || finished != 1 || body.closes.Load() != 1 {
+				t.Fatalf("finished=%d closes=%d err=%v", finished, body.closes.Load(), err)
+			}
+		})
 	}
 }
 

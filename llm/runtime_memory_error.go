@@ -87,8 +87,7 @@ func (s *llamaServerRunner) runtimeStreamEventError(body []byte, since uint64) e
 			}
 		}
 		for _, raw := range []json.RawMessage{inner.Code, event.Code} {
-			var status int
-			if len(raw) > 0 && json.Unmarshal(raw, &status) == nil && status >= 400 && status <= 599 {
+			if status := nativeErrorCode(raw); status != 0 {
 				code = status
 				break
 			}

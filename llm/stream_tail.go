@@ -5,32 +5,23 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
 // Allow normal backend cleanup (callbacks may immediately tokenize), without
 // letting a completed SSE response hold its slot until the caller times out.
 func closeTerminalStream(ctx context.Context, body io.ReadCloser) error {
-	var expired atomic.Bool
-	timer := time.AfterFunc(250*time.Millisecond, func() { expired.Store(true); _ = body.Close() })
-	defer timer.Stop()
+	timer := time.AfterFunc(250*time.Millisecond, func() { _ = body.Close() })
 	// Bytes already in the SSE scanner are consumed from the transport. Bound
 	// the remainder before reading, including empty lines and unterminated data.
 	if ctx.Err() == nil {
 		_, _ = io.CopyN(io.Discard, body, 64<<10)
 	}
 	timer.Stop()
-	err := body.Close()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	// The terminal frame already supplied the result. A stalled/truncated tail
-	// cannot revoke it; its only remaining purpose was closing the transport.
-	if expired.Load() {
-		return nil
-	}
-	return err
+	// Only the caller can revoke a validated terminal result. A read or
+	// close error on the unused tail must not cause a duplicate request.
+	_ = body.Close()
+	return ctx.Err()
 }
 
 func (s *llamaServerRunner) streamHTTPError(ctx context.Context, res *http.Response, memoryVersion uint64) error {

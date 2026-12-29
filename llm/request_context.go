@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -148,24 +149,39 @@ func (*nativeReplyError) UnmarshalJSON(raw []byte) error {
 	return nativeErrorStatus(raw, "native request failed")
 }
 
+// Runners return both integer and quoted HTTP codes. Symbolic provider
+// codes and success statuses must not override an outer error status.
+func nativeErrorCode(raw json.RawMessage) int {
+	if len(raw) == 5 && raw[0] == '"' && raw[4] == '"' {
+		raw = raw[1:4]
+	}
+	if len(raw) == 3 {
+		if code, err := strconv.Atoi(string(raw)); err == nil && code >= 400 && code <= 599 {
+			return code
+		}
+	}
+	return 0
+}
+
 func nativeErrorStatus(raw []byte, fallback string) api.StatusError {
 	var detail struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
+		Code    json.RawMessage `json:"code"`
+		Message string          `json:"message"`
 	}
 	if raw[0] == '"' {
 		_ = json.Unmarshal(raw, &detail.Message)
 	} else {
 		_ = json.Unmarshal(raw, &detail)
 	}
-	if detail.Code < 400 || detail.Code > 599 {
-		detail.Code = http.StatusInternalServerError
+	code := nativeErrorCode(detail.Code)
+	if code == 0 {
+		code = http.StatusInternalServerError
 	}
 	message := strings.TrimSpace(detail.Message)
 	if message == "" {
 		message = fallback
 	}
-	return api.StatusError{StatusCode: detail.Code, ErrorMessage: message}
+	return api.StatusError{StatusCode: code, ErrorMessage: message}
 }
 
 type requestIDTransport struct{ base http.RoundTripper }

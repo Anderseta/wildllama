@@ -3101,6 +3101,12 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 				return s.runtimeStreamEventError(evt, memoryVersion)
 			}
 			if err != nil {
+				// A choice, delta or tool can carry its own native error.
+				// Apply the same memory and compute handling as a root error.
+				var status api.StatusError
+				if errors.As(err, &status) {
+					return s.runtimeStreamError(status.ErrorMessage, memoryVersion, status.StatusCode)
+				}
 				return fmt.Errorf("error unmarshalling llama-server chat response: %w", err)
 			}
 			if len(evt) == 0 {
