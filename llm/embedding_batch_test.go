@@ -22,6 +22,19 @@ import (
 
 type tokenBatchReply string
 
+func TestEmbeddingBatchLimitsMatchLaunch(t *testing.T) {
+	for _, parallel := range []int{1, 2, 4, 64} {
+		runner := &llamaServerRunner{launch: llamaServerLaunchConfig{
+			embedding: true, numParallel: parallel,
+			opts: api.Options{Runner: api.Runner{NumBatch: 2048, NumCtx: 256}},
+		}}
+		rows, tokens := runner.EmbeddingBatchLimits()
+		if rows != min(parallel, 32) || tokens != min(2048, 256*parallel) {
+			t.Errorf("parallel=%d: got %d rows, %d tokens", parallel, rows, tokens)
+		}
+	}
+}
+
 func (reply tokenBatchReply) RoundTrip(r *http.Request) (*http.Response, error) {
 	r.Body.Close()
 	return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(reply)), Body: io.NopCloser(strings.NewReader(string(reply)))}, nil

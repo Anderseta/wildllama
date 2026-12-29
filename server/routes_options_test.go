@@ -291,6 +291,25 @@ func TestModelOptionsEmbeddingNumBatchDefault(t *testing.T) {
 			expectedNumBatch: 1024,
 		},
 		{
+			name:             "automatic embedding batch fits the profile microbatch",
+			capabilities:     []string{string(model.CapabilityEmbedding)},
+			modelOpts:        map[string]any{"num_ubatch": float64(256)},
+			expectedNumBatch: 256,
+		},
+		{
+			name:             "automatic embedding batch fits the request microbatch",
+			capabilities:     []string{string(model.CapabilityEmbedding)},
+			modelOpts:        map[string]any{"num_ubatch": float64(256)},
+			requestOpts:      map[string]any{"num_ubatch": float64(512)},
+			expectedNumBatch: 512,
+		},
+		{
+			name:             "explicit batch remains subject to whole-prompt validation",
+			capabilities:     []string{string(model.CapabilityEmbedding)},
+			requestOpts:      map[string]any{"num_ubatch": float64(512), "num_batch": float64(1024)},
+			expectedNumBatch: 1024,
+		},
+		{
 			name:             "request num_batch overrides embedding default",
 			defaultNumCtx:    40960,
 			capabilities:     []string{string(model.CapabilityEmbedding)},

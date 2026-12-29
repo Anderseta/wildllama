@@ -173,6 +173,11 @@ func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts
 
 	if applyEmbeddingBatchDefault {
 		opts.NumBatch = llm.DefaultEmbeddingNumBatch
+		// Whole-prompt runners require a batch that fits in one microbatch.
+		// Respect an explicitly smaller ceiling even when the batch is automatic.
+		if opts.NumUbatch > 0 {
+			opts.NumBatch = min(opts.NumBatch, opts.NumUbatch)
+		}
 	}
 
 	if model != nil && model.DraftPath == "" && !draftNumPredictSet && (opts.SpeculativeType == "" || opts.SpeculativeType == "none") {
@@ -1277,8 +1282,8 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	// Keep the conservative defaults for GGUFs predating the tokenizer flags.
 	addBOS := m.metadata.Bool("tokenizer.ggml.add_bos_token", true)
 	addEOS := m.metadata.Bool("tokenizer.ggml.add_eos_token", true)
-	bos := int(m.metadata.Int("tokenizer.ggml.bos_token_id"))
-	eos := int(m.metadata.Int("tokenizer.ggml.eos_token_id"))
+	bos := embeddingSpecialToken(m.metadata, "tokenizer.ggml.bos_token_id")
+	eos := embeddingSpecialToken(m.metadata, "tokenizer.ggml.eos_token_id")
 	truncate := req.Truncate == nil || *req.Truncate
 	prepareText := func(ctx context.Context, text string, tokens []int, limit int) (string, bool, error) {
 		if err := ctx.Err(); err != nil {
@@ -1356,6 +1361,13 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		physicalLimit := opts.NumBatch
 		if opts.NumUbatch > 0 && (physicalLimit == 0 || opts.NumUbatch < physicalLimit) {
 			physicalLimit = opts.NumUbatch
+		}
+		// Only shorten on a length error. The loaded runner may have been
+		// fitted below the requested batch, including for a single input.
+		if batcher, ok := r.(llm.EmbeddingBatchRunner); ok {
+			if _, limit := batcher.EmbeddingBatchLimits(); limit > 0 && (physicalLimit <= 0 || limit < physicalLimit) {
+				physicalLimit = limit
+			}
 		}
 		if !reuseTokens {
 			var tokenErr error

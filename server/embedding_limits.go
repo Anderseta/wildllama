@@ -10,6 +10,17 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+// Zero is a valid token. Missing or invalid IDs must never match ordinary
+// tokens when deciding whether to reserve BOS/EOS space.
+func embeddingSpecialToken(md ggufMetadata, key string) int {
+	if n, ok := md.number(key); ok {
+		if id, err := n.Int64(); err == nil && id >= 0 && int64(int(id)) == id {
+			return int(id)
+		}
+	}
+	return -1
+}
+
 func parseEmbeddingItem(fields map[string]any) (embeddingInput, error) {
 	var item embeddingInput
 	for key, value := range fields {

@@ -247,6 +247,31 @@ func TestEmbeddingCancellationStopsFurtherWork(t *testing.T) {
 	}
 }
 
+func TestEmbeddingBOSBudgetDistinguishesZeroFromMissing(t *testing.T) {
+	for _, declared := range []bool{false, true} {
+		t.Run(fmt.Sprint(declared), func(t *testing.T) {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			const name = "embedding-bos"
+			md := map[string]any{"general.architecture": "llama", "llama.context_length": uint32(4),
+				"tokenizer.ggml.add_bos_token": true, "tokenizer.ggml.add_eos_token": false}
+			const text = "one two three four" // Fixture IDs start at zero.
+			want := "trim trim trim"
+			if declared {
+				md["tokenizer.ggml.bos_token_id"] = uint32(0)
+				want = text
+			}
+			writeShowManifestVariant(t, name, manifest.RunnerGGML, manifest.FormatGGUF,
+				model.ConfigV2{ModelFormat: manifest.FormatGGUF, Capabilities: []string{string(model.CapabilityEmbedding)}}, md)
+			runner := &preparedEmbeddingFixture{}
+			s := newServerWithMockRunner(t, runner)
+			res := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: name, Input: text})
+			if res.Code != 200 || len(runner.embedded) != 1 || runner.embedded[0] != want {
+				t.Fatalf("status %d, embedded %v; want %q", res.Code, runner.embedded, want)
+			}
+		})
+	}
+}
+
 func TestEmbeddingEOSBudgetUsesRetainedPrefix(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	for _, tc := range []struct {
@@ -398,7 +423,8 @@ func TestEmbedHandlerPreparedSingleAvoidsRetokenization(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	writeShowManifestVariant(t, "embedding-prepared", manifest.RunnerGGML, manifest.FormatGGUF, model.ConfigV2{
 		ModelFormat: manifest.FormatGGUF, Capabilities: []string{string(model.CapabilityEmbedding)},
-	}, map[string]any{"general.architecture": "llama", "llama.context_length": uint32(64)})
+	}, map[string]any{"general.architecture": "llama", "llama.context_length": uint32(64),
+		"tokenizer.ggml.bos_token_id": uint32(0)}) // Fixture includes BOS, so only EOS costs a slot.
 	for _, strict := range []bool{false, true} {
 		for _, nativeLimit := range []bool{false, true} {
 			t.Run(fmt.Sprintf("strict=%v/native-limit=%v", strict, nativeLimit), func(t *testing.T) {
@@ -481,6 +507,32 @@ func TestEmbeddingUsesLoadedContextBeforeInference(t *testing.T) {
 				}
 			} else if res.Code != http.StatusOK || len(runner.embedded) != 1 || runner.embedded[0] != "trim trim trim trim" {
 				t.Errorf("truncation used profile window, status=%d inputs=%v", res.Code, runner.embedded)
+			}
+		}
+	}
+}
+
+func TestEmbedRetryFitsRunnerBatch(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const name = "embedding-runner-batch"
+	writeShowManifestVariant(t, name, manifest.RunnerGGML, manifest.FormatGGUF,
+		model.ConfigV2{ModelFormat: manifest.FormatGGUF, Capabilities: []string{string(model.CapabilityEmbedding)}},
+		map[string]any{"general.architecture": "llama", "llama.context_length": uint32(128),
+			"tokenizer.ggml.add_bos_token": false, "tokenizer.ggml.add_eos_token": true,
+			"tokenizer.ggml.eos_token_id": uint32(9)})
+	runner := &preparedEmbeddingFixture{rejectLong: true}
+	s := newServerWithMockRunner(t, runner)
+	const text = "one two three four"
+	for _, input := range []any{text, []string{text, text}} {
+		for _, truncate := range []bool{false, true} {
+			runner.embedded = nil
+			res := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: name, Input: input, Truncate: &truncate, Options: map[string]any{"num_batch": 64}})
+			if !truncate {
+				if res.Code != 413 || len(runner.embedded) != 1 {
+					t.Errorf("strict: status=%d, embedded=%v", res.Code, runner.embedded)
+				}
+			} else if res.Code != 200 || len(runner.embedded) != 2 || runner.embedded[0] != text || runner.embedded[1] != "trim trim" {
+				t.Errorf("retry: status=%d, embedded=%v, body=%s", res.Code, runner.embedded, res.Body)
 			}
 		}
 	}

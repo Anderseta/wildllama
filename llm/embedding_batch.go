@@ -28,14 +28,12 @@ func (*nativeEmbeddingError) UnmarshalJSON(raw []byte) error {
 }
 
 func (s *llamaServerRunner) EmbeddingBatchLimits() (int, int) {
-	if !s.launch.embedding || s.launch.numParallel < 2 {
+	if !s.launch.embedding {
 		return 1, 0
 	}
-	physical := s.launch.opts.NumBatch
-	if s.launch.opts.NumUbatch > 0 {
-		physical = min(physical, s.launch.opts.NumUbatch)
-	}
-	return min(s.launch.numParallel, 32), physical
+	// Match the actual -b and -ub passed to llama-server. A single slot
+	// cannot batch rows, but still has a physical limit for 413 retries.
+	return min(max(s.launch.numParallel, 1), 32), embeddingBatchSize(s.launch.opts, s.launch.numParallel)
 }
 
 func (s *llamaServerRunner) batchJSON(ctx context.Context, route string, input any, decode func(*http.Response) error) error {
