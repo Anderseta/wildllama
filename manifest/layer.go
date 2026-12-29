@@ -1,13 +1,15 @@
 package manifest
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"time"
+
+	"github.com/ollama/ollama/internal/streamio"
 )
 
 type Layer struct {
@@ -217,15 +219,7 @@ func (l *Layer) DecodeJSON(dst any) (err error) {
 			err = closeErr
 		}
 	}()
-	dec := json.NewDecoder(f)
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	// Token checks for more input without decoding a second full document.
-	if _, err := dec.Token(); err != io.EOF {
-		return errors.New("unexpected data after layer JSON")
-	}
-	return nil
+	return streamio.NewDecoder(f).DecodeOne(context.Background(), dst, "layer JSON")
 }
 
 func (l *Layer) Remove() error {

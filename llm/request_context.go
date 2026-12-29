@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/streamio"
 )
 
 // Auxiliary calls such as tokenization may run outside an inference slot.
@@ -115,17 +116,7 @@ func readNativeResponse(ctx context.Context, res *http.Response) ([]byte, error)
 
 // Read one complete HTTP frame, including any late transport error.
 func decodeNativeReply(reader io.Reader, dst any, kind string) error {
-	decoder := json.NewDecoder(reader)
-	if err := decoder.Decode(dst); err != nil {
-		return err
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("unexpected data after %s", kind)
-	}
-	return nil
+	return streamio.NewDecoder(reader).DecodeOne(context.Background(), dst, kind)
 }
 
 // Counts and slot acknowledgements have a 64 KiB limit. Read one extra

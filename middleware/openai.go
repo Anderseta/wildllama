@@ -20,6 +20,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/openai"
 )
 
@@ -1445,7 +1446,7 @@ func parseTranscriptionForm(r *http.Request) error {
 	if original == nil {
 		return io.EOF
 	}
-	body := &inferenceReader{Reader: original}
+	body := &streamio.Reader{Reader: original}
 	r.Body = io.NopCloser(body)
 	defer func() { r.Body = original }()
 	// This threshold controls spilling to disk. Admission limits total bytes.

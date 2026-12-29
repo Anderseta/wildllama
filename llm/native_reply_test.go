@@ -298,6 +298,33 @@ func TestNativeResponseRejectsIncompleteSuccess(t *testing.T) {
 	}
 }
 
+type finalNativeRead struct {
+	data string
+	err  error
+}
+
+func (r *finalNativeRead) Read(p []byte) (int, error) {
+	if r.data == "" {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if r.data == "" {
+		return n, r.err
+	}
+	return n, nil
+}
+
+func TestNativeReplyPreservesTransportErrorAlongsideJSON(t *testing.T) {
+	for _, cause := range []error{io.ErrUnexpectedEOF, context.Canceled} {
+		var reply map[string]int
+		err := decodeNativeReply(&finalNativeRead{data: "{\"ok\":1}", err: cause}, &reply, "batch")
+		if !errors.Is(err, cause) {
+			t.Fatalf("lost terminal read error %v: %v", cause, err)
+		}
+	}
+}
+
 func TestNativeMissingPromptAndCountCannotSizeContext(t *testing.T) {
 	for _, reply := range []tokenBatchReply{`{}`, `null`, `{"prompt":null,"prepared":true}`, `{"tokens":null}`} {
 		r := &llamaServerRunner{client: &http.Client{Transport: reply}}

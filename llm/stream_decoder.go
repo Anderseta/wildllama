@@ -7,21 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+
+	"github.com/ollama/ollama/internal/streamio"
 )
 
 func newStreamScanner(body io.Reader) *bufio.Scanner {
-	s := bufio.NewScanner(body)
-	s.Buffer(make([]byte, 0, llamaServerStreamInitialBufferSize), llamaServerStreamMaxBufferSize)
-	s.Split(func(data []byte, atEOF bool) (int, []byte, error) {
-		// ScanLines treats every read error as EOF. Only a clean EOF can
-		// delimit an unterminated event, even if it looks like valid JSON.
-		// Keep any complete lines returned alongside a transport error.
-		if atEOF && s.Err() != nil && bytes.IndexByte(data, '\n') < 0 {
-			return 0, nil, nil
-		}
-		return bufio.ScanLines(data, atEOF)
-	})
-	return s
+	return streamio.NewLineScanner(body, llamaServerStreamInitialBufferSize, llamaServerStreamMaxBufferSize)
 }
 
 // Native runners can send raw JSON lines or SSE. Keep the event type through
