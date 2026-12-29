@@ -3820,17 +3820,13 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				}
 				res.Message.ToolCalls = toolCalls
 
-				if res.Message.Content != "" || res.Message.Thinking != "" || len(res.Message.ToolCalls) > 0 || r.Done || len(res.Logprobs) > 0 {
-					slog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
-					delivery.emit(streamCtx, ch, &res)
-				} else {
+				if content == "" && thinking == "" && len(toolCalls) == 0 && !r.Done && len(res.Logprobs) == 0 {
 					slog.Log(ctx, logutil.LevelTrace, "builtin parser empty output", "parser", parserName)
 					sendBufferedProgress("buffered_output")
+					return
 				}
-				return
-			}
-
-			if thinkTagParser != nil {
+				slog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
+			} else if thinkTagParser != nil {
 				thinkingContent, remainingContent := thinkTagParser.AddChunk(res.Message.Content, r.Done)
 				if thinkingContent == "" && remainingContent == "" && !r.Done && len(res.Logprobs) == 0 {
 					// need to accumulate more to decide what to send
@@ -3841,7 +3837,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.Message.Content = remainingContent
 			}
 
-			if len(req.Tools) > 0 {
+			// For a thinking-only parser, apply the template's tool syntax to
+			// visible content only. Builtins with tool support handled it above.
+			if toolParser != nil {
 				toolCalls, content := toolParser.Add(res.Message.Content)
 				if r.Done {
 					content += toolParser.Content()

@@ -74,6 +74,34 @@ func TestQwen35RendererUsesXMLToolCallingFormat(t *testing.T) {
 	}
 }
 
+func TestQwen35RendererPreservesDeveloperInstructions(t *testing.T) {
+	r := &Qwen35Renderer{}
+	history := []api.Message{
+		{Role: "system", Content: "First."},
+		{Role: "user", Content: "Look this up."},
+		{Role: "developer", Content: "Second."},
+		{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "id1", Function: api.ToolCallFunction{Name: "lookup"}}}},
+		{Role: "tool", ToolCallID: "id1", Content: "Found it."},
+		{Role: "developer", Content: "Third."},
+		{Role: "user", Content: "Continue."},
+	}
+	tools := []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "lookup"}}}
+	want, err := r.Render([]api.Message{
+		{Role: "system", Content: "First.\n\nSecond.\n\nThird."},
+		history[1], history[3], history[4], history[6],
+	}, tools, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Render(history, tools, nil)
+	if err != nil || got != want {
+		t.Fatalf("developer instructions changed the tool exchange or were lost: %v\nwant %q\ngot %q", err, want, got)
+	}
+	if history[2].Role != "developer" || history[3].ToolCalls[0].ID != "id1" || history[4].ToolCallID != "id1" {
+		t.Fatal("renderer mutated the caller's history")
+	}
+}
+
 func TestQwen35RendererNoThinkPrefill(t *testing.T) {
 	renderer := &Qwen35Renderer{isThinking: true, emitEmptyThinkOnNoThink: true}
 	msgs := []api.Message{

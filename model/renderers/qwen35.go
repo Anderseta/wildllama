@@ -3,6 +3,7 @@ package renderers
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -191,7 +192,9 @@ func (r *Qwen35Renderer) lastQueryIndex(messages []api.Message) (int, error) {
 }
 
 func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
-	if r.variant == qwen35Renderer38 {
+	// Qwen3.5 can render interleaved system turns but has no developer role.
+	// Keep its existing layout unless instructions need to be folded together.
+	if r.variant == qwen35Renderer38 || slices.ContainsFunc(messages, func(m api.Message) bool { return m.Role == "developer" }) {
 		var err error
 		messages, err = NormalizeQwenInstructionMessages(messages)
 		if err != nil {

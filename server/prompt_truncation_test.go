@@ -74,6 +74,31 @@ func TestPromptHistorySelectionAcrossCuts(t *testing.T) {
 	}
 }
 
+func TestPromptTruncationKeepsQwen35DeveloperInstruction(t *testing.T) {
+	m := &Model{Config: testConfigWithRenderer("qwen3.5")}
+	history := []api.Message{
+		{Role: "user", Content: "old question"},
+		{Role: "developer", Content: "Keep this instruction."},
+		{Role: "assistant", Content: "old answer"},
+		{Role: "user", Content: "next"},
+	}
+	want, err := renderPrompt(m, []api.Message{{Role: "system", Content: history[1].Content}, history[3]}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &api.Options{Runner: api.Runner{NumCtx: len(want)}}
+	count := func(_ context.Context, prompt string) (int, error) { return len(prompt), nil }
+	got, _, err := chatPrompt(t.Context(), m, count, opts, history, nil, nil, true)
+	if err != nil || got != want {
+		t.Fatalf("expected pinned instruction and latest query, got %q, error %v", got, err)
+	}
+	ctx := context.WithValue(t.Context(), strictBudgetKey{}, len(want)-1)
+	var status api.StatusError
+	if _, _, err := chatPrompt(ctx, m, count, opts, []api.Message{history[1], history[3]}, nil, nil, true); !errors.As(err, &status) || status.StatusCode != 400 {
+		t.Fatalf("strict budget ignored the developer instruction: %v", err)
+	}
+}
+
 func TestPromptTruncationKeepsRequiredQwenQueryWithFinalToolGroup(t *testing.T) {
 	history := []api.Message{
 		{Role: "system", Content: "rules"},

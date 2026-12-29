@@ -609,6 +609,60 @@ func TestChatHandlerTemplateEnvUsesRenderedRoute(t *testing.T) {
 	}
 }
 
+func TestChatHandlerTemplateToolsAfterThinkingParser(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_GO_TEMPLATE", "1")
+	const tmpl = `{{range .Messages}}{{.Content}}{{if .ToolCalls}}<tool_call>{{range .ToolCalls}}{"name":"{{.Function.Name}}","arguments":{{.Function.Arguments}}}{{end}}</tool_call>{{end}}{{end}}{{if .Tools}}tools{{end}}`
+	const call = `<tool_call>{"name":"lookup","arguments":{"q":"answer"}}</tool_call>`
+	const thought = "consider " + call
+	var tail string
+	s := newServerWithMockRunner(t, &mockRunner{CompletionFn: func(_ context.Context, _ llm.CompletionRequest, emit func(llm.CompletionResponse)) error {
+		emit(llm.CompletionResponse{Content: thought + "</think>intro<tool_"})
+		emit(llm.CompletionResponse{Content: strings.TrimPrefix(call, "<tool_")})
+		emit(llm.CompletionResponse{Content: tail, Done: true, DoneReason: llm.DoneReasonLength})
+		return nil
+	}})
+	createMinimalGGUFModel(t, s, "tool-base", nil, tmpl, nil)
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{Model: "think-tools", From: "tool-base", Parser: "olmo3-think", Stream: new(bool)})
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	for _, stream := range []bool{true, false} {
+		for _, cut := range []bool{false, true} {
+			tail = ""
+			if cut {
+				tail = `<tool_call>{"name":"lookup","arguments":{`
+			}
+			w := createRequest(t, s.ChatHandler, api.ChatRequest{
+				Model: "think-tools", Stream: &stream, Messages: []api.Message{{Role: "user", Content: "test"}},
+				Tools: []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "lookup", Parameters: api.ToolFunctionParameters{Type: "object"}}}},
+			})
+			if w.Code != http.StatusOK {
+				t.Fatalf("%d: %s", w.Code, w.Body)
+			}
+			var text, thinking string
+			var final api.ChatResponse
+			for dec := json.NewDecoder(w.Body); dec.More(); {
+				var frame api.ChatResponse
+				if err := dec.Decode(&frame); err != nil {
+					t.Fatal(err)
+				}
+				if !frame.Done && len(frame.Message.ToolCalls) != 0 {
+					t.Fatal("published tools before the batch was complete")
+				}
+				text += frame.Message.Content
+				thinking += frame.Message.Thinking
+				final = frame
+			}
+			calls := final.Message.ToolCalls
+			if !final.Done || final.ToolCallsTruncated != cut || text != "intro" || thinking != thought ||
+				(cut && len(calls) != 0) || (!cut && (len(calls) != 1 || calls[0].ID == "" || calls[0].Function.Name != "lookup")) {
+				t.Errorf("stream=%t cut=%t: text %q thinking %q final %+v", stream, cut, text, thinking, final)
+			}
+		}
+	}
+}
+
 func TestChatHandlerHarmonyPreservesStructuralTokens(t *testing.T) {
 	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
 	t.Setenv("OLLAMA_GO_TEMPLATE", "")
