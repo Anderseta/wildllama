@@ -367,11 +367,29 @@ func TestTensorTableRecheckedAfterTruncation(t *testing.T) {
 	}
 }
 
+func TestSplitModelKinds(t *testing.T) {
+	part := func(index uint16, kind string) string {
+		kv := gguftest.KV{"general.architecture": "qwen4exp", "split.no": index, "split.count": uint16(3), "split.tensors.count": int32(0)}
+		if kind != "" {
+			kv["general.type"] = kind
+		}
+		return writeMetadataFixture(t, kv, nil)
+	}
+	a, b := part(0, ""), part(1, "model")
+	if _, err := gguf.ReadModel(a, 0, b, part(2, "adapter")); !errors.Is(err, gguf.ErrUnsupported) {
+		t.Fatalf("mixed model and adapter accepted: %v", err)
+	}
+	if _, err := gguf.ReadModel(a, 0, b, part(2, "model")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSplitModelRejectsConflictingLayout(t *testing.T) {
 	for _, key := range []string{
 		"expert_count", "expert_used_count", "block_count", "embedding_length",
 		"context_length", "full_attention_interval", "nextn_predict_layers", "attention.sliding_window",
 		"attention.indexer.key_length", "attention.indexer.top_k", "hyper_connection.count",
+		"attention.kv_lora_rank", "rope.dimension_count", "attention.key_length_mla", "attention.value_length_mla",
 		"ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count",
 		"ple.conv_kernel", "ple.ngram_size",
 	} {

@@ -1,6 +1,6 @@
 //go:build windows
 
-package imagegen
+package pathresolve
 
 import (
 	"path/filepath"
@@ -9,11 +9,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ResolveMediaPath resolves existing files and directories, including junctions.
+// Existing resolves existing files and directories, including junctions.
 // EvalSymlinks can leave a directory junction (ModeIrregular) in the
 // returned path. Ask Windows for the target of a metadata-only handle,
 // without reading any model data or denying concurrent readers/writers.
-func ResolveMediaPath(path string) (string, error) {
+func Existing(path string) (string, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return "", err

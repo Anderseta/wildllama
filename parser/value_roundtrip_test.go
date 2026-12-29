@@ -34,6 +34,26 @@ func TestPreserveUnicodeValues(t *testing.T) {
 	}
 }
 
+func TestModelfileSourceAndParameterWhitespace(t *testing.T) {
+	for _, src := range []string{"FROM  \n", "FROM \"\"", "FROM base\nDRAFT \t", "FROM base\nADAPTER \"\"",
+		"PARAMETER model actual", "FROM base\nPARAMETER MODEL other", "FROM base\nPARAMETER draft other", "FROM base\nPARAMETER system ignored"} {
+		if _, err := ParseFile(strings.NewReader(src)); err == nil {
+			t.Errorf("unexpectedly accepted %q", src)
+		}
+	}
+	mf, err := ParseFile(strings.NewReader("FROM \"  leading spaces\"\r\nMESSAGE  \tuser olá\r\nPARAMETER \t num_ctx 8192"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mf.Commands[1].Args != "user: olá" || mf.Commands[2].Name != "num_ctx" {
+		t.Fatalf("unexpected commands %v", mf.Commands)
+	}
+	again, err := ParseFile(strings.NewReader(mf.String()))
+	if err != nil || again.Commands[0].Args != mf.Commands[0].Args {
+		t.Fatalf("source changed in round trip: %q (%v)", mf.String(), err)
+	}
+}
+
 func BenchmarkParseLongMultilinePrompt(b *testing.B) {
 	prompt := strings.Repeat("Describe a small tree, the sky and its reflection.\n", 256)
 	source := "FROM sample\nSYSTEM \"\"\"" + prompt + "\"\"\"\n"

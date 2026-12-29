@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"os/user"
@@ -25,11 +24,14 @@ import (
 	"golang.org/x/text/transform"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/filesnapshot"
+	"github.com/ollama/ollama/internal/pathresolve"
 	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/types/model"
 )
 
 var ErrModelNotFound = errors.New("no Modelfile or safetensors files found")
+var errEmptySource = errors.New("FROM, DRAFT and ADAPTER require a non-empty source")
 
 type Modelfile struct {
 	Commands []Command
@@ -72,21 +74,20 @@ func (f Modelfile) CreateRequestContext(ctx context.Context, relativeDir string)
 	var messages []api.Message
 	var licenses []string
 	params := make(map[string]any)
-	var modelPaths []string
-	var draftPaths []string
+	var modelPaths, draftPaths, adapterPaths []string
 
 	for _, c := range f.Commands {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		switch c.Name {
-		case "model":
-			if req.From != "" {
+		case "model", "draft":
+			if c.Name == "model" && req.From != "" {
 				return nil, errors.New("a named FROM cannot be combined with another base model")
 			}
 			paths, err := expandPaths(c.Args, relativeDir)
-			if errors.Is(err, os.ErrNotExist) {
-				if len(req.Files) > 0 {
+			if c.Name == "model" && errors.Is(err, os.ErrNotExist) {
+				if len(modelPaths) > 0 {
 					return nil, errors.New("a named FROM cannot be combined with local model files")
 				}
 				req.From = c.Args
@@ -98,44 +99,19 @@ func (f Modelfile) CreateRequestContext(ctx context.Context, relativeDir string)
 
 			// Once a local source matched, a missing member (for example
 			// a dangling shard link) is a file error, even for FROM.
-			digestMap, err := fileDigestMapForPaths(ctx, paths)
-			if err != nil {
-				return nil, err
-			}
 			for _, path := range paths {
-				if err := rejectMatchingLocalPath("DRAFT", path, draftPaths); err != nil {
+				files, err := localModelFiles(ctx, path)
+				if err != nil {
 					return nil, err
 				}
-			}
-			modelPaths = append(modelPaths, paths...)
-
-			if req.Files == nil {
-				req.Files = make(map[string]string)
-			}
-			maps.Copy(req.Files, digestMap)
-		case "draft":
-			paths, err := expandPaths(c.Args, relativeDir)
-			if err != nil {
-				return nil, err
-			}
-
-			digestMap, err := fileDigestMapForPaths(ctx, paths)
-			if err != nil {
-				return nil, err
-			}
-			for _, path := range paths {
-				if err := rejectMatchingLocalPath("DRAFT", path, modelPaths); err != nil {
-					return nil, err
+				if c.Name == "model" {
+					modelPaths = append(modelPaths, files...)
+				} else {
+					draftPaths = append(draftPaths, files...)
 				}
 			}
-			draftPaths = append(draftPaths, paths...)
-
-			if req.DraftFiles == nil {
-				req.DraftFiles = make(map[string]string)
-			}
-			maps.Copy(req.DraftFiles, digestMap)
 		case "adapter":
-			if len(req.Adapters) > 0 {
+			if len(adapterPaths) > 0 {
 				return nil, errors.New("only one ADAPTER is supported")
 			}
 			path, err := expandPath(c.Args, relativeDir)
@@ -143,12 +119,10 @@ func (f Modelfile) CreateRequestContext(ctx context.Context, relativeDir string)
 				return nil, err
 			}
 
-			digestMap, err := fileDigestMap(ctx, path)
+			adapterPaths, err = localModelFiles(ctx, path)
 			if err != nil {
 				return nil, err
 			}
-
-			req.Adapters = digestMap
 		case "template":
 			req.Template = c.Args
 		case "system":
@@ -200,6 +174,21 @@ func (f Modelfile) CreateRequestContext(ctx context.Context, relativeDir string)
 		}
 	}
 
+	// Match actual directory members, not just the FROM and DRAFT paths.
+	// Validate all commands before hashing potentially very large shards.
+	if err := rejectMatchingWeights(ctx, modelPaths, draftPaths); err != nil {
+		return nil, err
+	}
+	var err error
+	if req.Files, err = fileDigestMap(ctx, modelPaths); err != nil {
+		return nil, err
+	}
+	if req.DraftFiles, err = fileDigestMap(ctx, draftPaths); err != nil {
+		return nil, err
+	}
+	if req.Adapters, err = fileDigestMap(ctx, adapterPaths); err != nil {
+		return nil, err
+	}
 	if len(params) > 0 {
 		req.Parameters = params
 	}
@@ -225,15 +214,20 @@ func expandPaths(path, relativeDir string) ([]string, error) {
 	// Prefer a literal path containing brackets, even when a sibling also
 	// matches the pattern (for example, "models[1]" and "models1").
 	if strings.Contains(path, "[") {
-		if _, statErr := os.Stat(path); statErr == nil {
+		if _, statErr := os.Lstat(path); statErr == nil {
 			return []string{path}, nil
 		}
 	}
 	pattern := path
-	dir, base := filepath.Split(path)
-	if strings.ContainsAny(dir, "*?[") {
+	// Escape the longest existing literal prefix even when a later
+	// directory is itself a wildcard, e.g. weights[1]/*/part-*.gguf.
+	for dir := filepath.Dir(path); strings.ContainsAny(dir, "*?["); dir = filepath.Dir(dir) {
 		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
-			pattern = globDirEscaper.Replace(dir) + base
+			pattern = globDirEscaper.Replace(dir) + path[len(dir):]
+			break
+		}
+		if filepath.Dir(dir) == dir {
+			break
 		}
 	}
 	matches, err := filepath.Glob(pattern)
@@ -258,48 +252,58 @@ func expandPaths(path, relativeDir string) ([]string, error) {
 
 var globDirEscaper = strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]")
 
-func fileDigestMapForPaths(ctx context.Context, paths []string) (map[string]string, error) {
-	files := make(map[string]string)
-	for _, path := range paths {
-		digests, err := fileDigestMap(ctx, path)
-		if err != nil {
-			return nil, err
-		}
-		maps.Copy(files, digests)
+func rejectMatchingWeights(ctx context.Context, model, draft []string) error {
+	if len(model) == 0 || len(draft) == 0 {
+		return nil
 	}
-	return files, nil
-}
-
-func rejectMatchingLocalPath(name, path string, existing []string) error {
-	for _, candidate := range existing {
-		same, err := sameLocalPath(path, candidate)
+	// Safetensors directories can share a tokenizer and templates.
+	sidecar := func(path string) bool {
+		switch filepath.Ext(path) {
+		case ".json", ".jinja":
+			return true
+		}
+		return filepath.Base(path) == "tokenizer.model"
+	}
+	// Stat each weight only once. Same-file candidates necessarily have
+	// the same size. This avoids quadratic disk probes for split models.
+	bySize := make(map[int64][]os.FileInfo)
+	for _, path := range model {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if sidecar(path) {
+			continue
+		}
+		info, err := os.Stat(path)
 		if err != nil {
 			return err
 		}
-		if same {
-			return fmt.Errorf("%s must not reference the same local path as FROM: %s", name, path)
+		bySize[info.Size()] = append(bySize[info.Size()], info)
+	}
+	for _, path := range draft {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if sidecar(path) {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		for _, source := range bySize[info.Size()] {
+			if os.SameFile(source, info) {
+				return fmt.Errorf("DRAFT must not reference the same local path as FROM: %s", path)
+			}
 		}
 	}
 	return nil
 }
 
-func sameLocalPath(a, b string) (bool, error) {
-	aa, err := os.Stat(a)
-	if err != nil {
-		return false, err
-	}
-	bb, err := os.Stat(b)
-	if err != nil {
-		return false, err
-	}
-	return os.SameFile(aa, bb), nil
-}
-
-func fileDigestMap(ctx context.Context, path string) (map[string]string, error) {
+func localModelFiles(ctx context.Context, path string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	fl := make(map[string]string)
 
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -308,6 +312,12 @@ func fileDigestMap(ctx context.Context, path string) (map[string]string, error) 
 
 	var files []string
 	if fi.IsDir() {
+		// Compare resolved members against the resolved directory, so a
+		// junction to the entire model folder is not treated as an escape.
+		path, err = pathresolve.Existing(path)
+		if err != nil {
+			return nil, err
+		}
 		fs, err := filesForModel(path)
 		if err != nil {
 			return nil, err
@@ -317,7 +327,7 @@ func fileDigestMap(ctx context.Context, path string) (map[string]string, error) 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			f, err := filepath.EvalSymlinks(f)
+			f, err := pathresolve.Existing(f)
 			if err != nil {
 				return nil, err
 			}
@@ -339,7 +349,15 @@ func fileDigestMap(ctx context.Context, path string) (map[string]string, error) 
 	} else {
 		files = []string{path}
 	}
+	return files, nil
+}
 
+func fileDigestMap(ctx context.Context, files []string) (map[string]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	fl := make(map[string]string, len(files))
+	seen := make(map[string]bool, len(files))
 	var mu sync.Mutex
 	g, hashCtx := errgroup.WithContext(ctx)
 	g.SetLimit(max(runtime.GOMAXPROCS(0)-1, 1))
@@ -347,6 +365,10 @@ func fileDigestMap(ctx context.Context, path string) (map[string]string, error) 
 		if hashCtx.Err() != nil {
 			break
 		}
+		if seen[f] {
+			continue
+		}
+		seen[f] = true
 		g.Go(func() error {
 			digest, err := digestForFile(hashCtx, f)
 			if err != nil {
@@ -374,16 +396,16 @@ func digestForFile(ctx context.Context, filename string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(filename)
+	resolved, err := pathresolve.Existing(filename)
 	if err != nil {
 		return "", err
 	}
 
-	before, err := os.Stat(resolved)
+	info, err := os.Stat(resolved)
 	if err != nil {
 		return "", err
 	}
-	if !before.Mode().IsRegular() {
+	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("%s is not a regular file", filename)
 	}
 	bin, err := os.Open(resolved)
@@ -391,17 +413,24 @@ func digestForFile(ctx context.Context, filename string) (string, error) {
 		return "", err
 	}
 	defer bin.Close()
+	before, err := bin.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !filesnapshot.Same(info, before) {
+		return "", fmt.Errorf("%s changed while opening for digest", filename)
+	}
 
 	hash := sha256.New()
 	n, err := io.Copy(hash, streamio.ContextReader{Ctx: ctx, R: bin})
 	if err != nil {
 		return "", err
 	}
-	after, err := bin.Stat()
+	after, err := os.Stat(filename)
 	if err != nil {
 		return "", err
 	}
-	if n != before.Size() || n != after.Size() || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+	if n != before.Size() || !filesnapshot.Same(before, after) {
 		return "", fmt.Errorf("%s changed while calculating its digest", filename)
 	}
 	return fmt.Sprintf("sha256:%x", hash.Sum(nil)), nil
@@ -446,7 +475,9 @@ func filesForModel(path string) ([]string, error) {
 
 	var files []string
 	// some safetensors files do not properly match "application/octet-stream", so skip checking their contentType
-	if st, _ := glob(filepath.Join(path, "model*.safetensors"), ""); len(st) > 0 {
+	if st, err := glob(filepath.Join(path, "model*.safetensors"), ""); err != nil {
+		return nil, err
+	} else if len(st) > 0 {
 		// safetensors files might be unresolved git lfs references; skip if they are
 		// covers model-x-of-y.safetensors, model.fp32-x-of-y.safetensors, model.safetensors
 		files = append(files, st...)
@@ -455,7 +486,9 @@ func filesForModel(path string) ([]string, error) {
 			return nil, err
 		}
 		files = append(files, nested...)
-	} else if st, _ := glob(filepath.Join(path, "consolidated*.safetensors"), ""); len(st) > 0 {
+	} else if st, err := glob(filepath.Join(path, "consolidated*.safetensors"), ""); err != nil {
+		return nil, err
+	} else if len(st) > 0 {
 		// covers consolidated.safetensors
 		files = append(files, st...)
 	} else if pt, _ := glob(filepath.Join(path, "pytorch_model*.bin"), "application/zip"); len(pt) > 0 {
@@ -525,7 +558,7 @@ func (c Command) String() string {
 	var sb strings.Builder
 	switch c.Name {
 	case "model":
-		fmt.Fprintf(&sb, "FROM %s", c.Args)
+		fmt.Fprintf(&sb, "FROM %s", quote(c.Args))
 	case "license", "template", "system", "adapter", "renderer", "parser", "requires", "draft", "capability":
 		fmt.Fprintf(&sb, "%s %s", strings.ToUpper(c.Name), quote(c.Args))
 	case "message":
@@ -593,6 +626,9 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 			nextLine++
 		}
 		afterCR = r == '\r'
+		if (curr == stateParameter || curr == stateMessage) && b.Len() == 0 && isSpace(r) {
+			continue
+		}
 
 		next, r, err := parseRuneForState(r, curr)
 		if errors.Is(err, io.ErrUnexpectedEOF) {
@@ -632,6 +668,9 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 				}
 			case stateParameter:
 				cmd.Name = b.String()
+				if strings.EqualFold(cmd.Name, "model") || isValidCommand(cmd.Name) {
+					return nil, &ParserError{LineNumber: currLine, Msg: "invalid parameter name " + cmd.Name}
+				}
 			case stateMessage:
 				if !isValidMessageRole(b.String()) {
 					return nil, &ParserError{
@@ -695,12 +734,18 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 
+	hasModel := false
 	for _, cmd := range f.Commands {
+		if (cmd.Name == "model" || cmd.Name == "draft" || cmd.Name == "adapter") && strings.TrimSpace(cmd.Args) == "" {
+			return nil, errEmptySource
+		}
 		if cmd.Name == "model" {
-			return &f, nil
+			hasModel = true
 		}
 	}
-
+	if hasModel {
+		return &f, nil
+	}
 	return nil, errMissingFrom
 }
 
@@ -822,6 +867,7 @@ func expandPathImpl(path, relativeDir string, currentUserFunc func() (*user.User
 	if filepath.IsAbs(path) || strings.HasPrefix(path, "\\") || strings.HasPrefix(path, "/") {
 		return filepath.Abs(path)
 	} else if strings.HasPrefix(path, "~") {
+		path = filepath.ToSlash(path)
 		var homeDir string
 
 		if path == "~" || strings.HasPrefix(path, "~/") {
@@ -856,5 +902,8 @@ func expandPathImpl(path, relativeDir string, currentUserFunc func() (*user.User
 }
 
 func expandPath(path, relativeDir string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errEmptySource
+	}
 	return expandPathImpl(path, relativeDir, user.Current, user.Lookup)
 }

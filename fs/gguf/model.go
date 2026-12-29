@@ -50,6 +50,7 @@ func sameSource(a, b os.FileInfo) bool {
 // value independently, even when it first appears after the primary file.
 type SplitLayout struct {
 	architecture string
+	kind         string
 	fileType     FileType
 	hasType      bool
 	tables       [len(splitLayers)]*layerSignature
@@ -63,6 +64,7 @@ var splitFields = [...]string{
 	"block_count", "embedding_length", "expert_count",
 	"context_length", "full_attention_interval", "nextn_predict_layers", "attention.sliding_window",
 	"attention.indexer.key_length", "attention.indexer.top_k", "hyper_connection.count",
+	"attention.kv_lora_rank", "rope.dimension_count", "attention.key_length_mla", "attention.value_length_mla",
 	"ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count",
 	"ple.conv_kernel", "ple.ngram_size",
 }
@@ -162,6 +164,12 @@ func (s *SplitLayout) Check(m *Metadata) error {
 			return fmt.Errorf("architecture %q does not match %q", arch, s.architecture)
 		}
 		s.architecture = arch
+	}
+	if kind := m.Kind(); kind != "unknown" && kind != "" {
+		if s.kind != "" && s.kind != kind {
+			return fmt.Errorf("general.type %q does not match %q", kind, s.kind)
+		}
+		s.kind = kind
 	}
 	if ft := m.FileType(); ft != FileTypeUnknown {
 		if s.hasType && ft != s.fileType {

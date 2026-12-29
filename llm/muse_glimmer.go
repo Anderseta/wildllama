@@ -166,9 +166,13 @@ func ValidateMuseAssistant(target *gguf.Metadata, draft *gguf.Model, n int) erro
 		!matrix(shape("selector_successor.weight"), rank, pre[1]) {
 		return fmt.Errorf("incompatible Muse Glimmer DFlash-2 vocabulary")
 	}
-	for _, tensor := range t.TensorInfos("token_embd.weight") {
-		if tensor.Name == "token_embd.weight" && !matrix(tensor.Shape, width, pre[1]) {
-			return fmt.Errorf("incompatible Muse Glimmer DFlash-2 token embedding")
+	// A tied target has no output.weight. An independent output head must
+	// accept exactly the same token IDs as the embedding and both tables.
+	for _, name := range []string{"token_embd.weight", "output.weight"} {
+		for _, tensor := range t.TensorInfos(name) {
+			if tensor.Name == name && !matrix(tensor.Shape, width, pre[1]) {
+				return fmt.Errorf("incompatible Muse Glimmer DFlash-2 target tensor %s", name)
+			}
 		}
 	}
 	indices := d.KeyValue("target_layers")

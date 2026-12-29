@@ -191,6 +191,17 @@ func TestMuseAssistantMatchesPackedTarget(t *testing.T) {
 			if err := ValidateMuseAssistant(target.KV(), draft, 15); (err == nil) != tc.valid {
 				t.Fatalf("valid=%t error=%v", tc.valid, err)
 			}
+			if tc.valid {
+				for _, vocab := range []uint64{32, 31} {
+					_, untied := writeTestGGUF(t, main, []*gguftest.Tensor{
+						testGGUFTensor("token_embd.weight", gguf.TensorTypeF32, []uint64{64, 32}),
+						testGGUFTensor("output.weight", gguf.TensorTypeF32, []uint64{64, vocab, 1}),
+					})
+					if err := ValidateMuseAssistant(untied.KV(), draft, 15); (err == nil) != (vocab == 32) {
+						t.Fatalf("output vocab=%d error=%v", vocab, err)
+					}
+				}
+			}
 		})
 	}
 }
