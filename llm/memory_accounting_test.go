@@ -437,6 +437,54 @@ func TestDeviceRefreshOnlyReportsMeasuredGPUs(t *testing.T) {
 	}
 }
 
+func TestDeviceRefreshFilteredGroup(t *testing.T) {
+	for _, library := range []string{"CUDA", "ROCm"} {
+		t.Run(library, func(t *testing.T) {
+			runner, writer := kvRuntimeFixture()
+			// Discovery removed devices 0 and 2. ml.GetDevicesEnv exposes
+			// the survivors as 0 and 1 in the child, in selection order.
+			runner.gpus = []ml.DeviceInfo{
+				{DeviceID: ml.DeviceID{ID: "0", Library: library}, FilterID: "1", Name: library + "1", TotalMemory: 8 << 30},
+				{DeviceID: ml.DeviceID{ID: "1", Library: library}, FilterID: "3", Name: library + "3", TotalMemory: 12 << 30},
+			}
+			fmt.Fprintf(writer, "using device %[1]s0 (GPU) - 6000 MiB free\n"+
+				"using device %[1]s1 (GPU) - 9000 MiB free\n"+
+				"load_tensors: %[1]s0 model buffer size = 2048.00 MiB\n"+
+				"load_tensors: %[1]s1 model buffer size = 4096.00 MiB\n"+
+				"llama_kv_cache: %[1]s1 KV buffer size = 128.00 MiB\n", library)
+			for i, want := range []uint64{2048 << 20, 4224 << 20} {
+				if got := runner.VRAMByGPU(runner.gpus[i].DeviceID); got != want {
+					t.Errorf("device %d got %d bytes, want %d", i, got, want)
+				}
+			}
+			got := runner.GetDeviceInfos(t.Context())
+			if len(got) != 2 || got[0].Name != library+"1" || got[1].Name != library+"3" ||
+				got[0].FreeMemory != (6000-2048)<<20 || got[1].FreeMemory != (9000-4224)<<20 {
+				t.Fatalf("filtered device headroom: %+v", got)
+			}
+		})
+	}
+}
+
+func TestDeviceRefreshMixedLibraries(t *testing.T) {
+	runner, writer := kvRuntimeFixture()
+	runner.gpus = []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{ID: "3", Library: "CUDA"}, Name: "CUDA3", TotalMemory: 8 << 30},
+		{DeviceID: ml.DeviceID{ID: "1", Library: "ROCm"}, Name: "ROCm1", TotalMemory: 8 << 30},
+		{DeviceID: ml.DeviceID{ID: "4", Library: "ROCm"}, Name: "ROCm4", TotalMemory: 8 << 30},
+	}
+	// Mixed groups leave CUDA unfiltered. ROCm still filters and numbers
+	// only its own devices, independent of the position of the CUDA card.
+	_, _ = io.WriteString(writer, "load_tensors: CUDA3 model buffer size = 512.00 MiB\n"+
+		"load_tensors: ROCm0 model buffer size = 1024.00 MiB\n"+
+		"load_tensors: ROCm1 model buffer size = 2048.00 MiB\n")
+	for i, want := range []uint64{512 << 20, 1024 << 20, 2048 << 20} {
+		if got := runner.VRAMByGPU(runner.gpus[i].DeviceID); got != want {
+			t.Errorf("device %d got %d bytes, want %d", i, got, want)
+		}
+	}
+}
+
 func TestMemoryAccountingManagedAggregateDoesNotInventDeviceSplit(t *testing.T) {
 	status := NewStatusWriter(io.Discard)
 	runner := &llamaServerRunner{

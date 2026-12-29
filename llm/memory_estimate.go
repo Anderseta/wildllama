@@ -98,7 +98,7 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 		kv := d.model.KV()
 		switch d.kind {
 		case draftTypeMTP:
-			if (qwenMTPLayout(kv.Architecture()) || kv.Architecture() == NemoChonkArchitecture) &&
+			if (embeddedMTPLayout(kv.Architecture()) || kv.Architecture() == NemoChonkArchitecture) &&
 				!e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
 				return e
 			}
@@ -228,6 +228,30 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 		heads: kv.KeyValue("attention.head_count").Value, kvHeads: kv.KeyValue("attention.head_count_kv").Value,
 		key: kv.KeyValue("attention.key_length").Value, value: kv.KeyValue("attention.value_length").Value,
 		embedding: kv.EmbeddingLength(), kvHeadOverride: headOverride,
+	}
+	switch arch {
+	case "glm4moelite":
+		// handle_glm4moelite translates the published per-head layout to
+		// DeepSeek2 MLA, folding every head into a single latent and RoPE row.
+		rank, rope := kv.Uint("attention.kv_lora_rank"), kv.Uint("rope.dimension_count")
+		if kv.Uint("attention.key_length") == 0 || rank == 0 || rope == 0 || vramAdd(rank, rope) > math.MaxUint32 {
+			return false
+		}
+		dims.kvHeadOverride, dims.mlaKeyLength = 1, rank+rope
+	case "deepseek2":
+		// llama_hparams::is_mla requires both nonzero decompressed dimensions.
+		// Legacy files without these fields retain separate K and V banks.
+		k, kOK := optionalMemoryDimension(kv, "attention.key_length_mla", 0)
+		v, vOK := optionalMemoryDimension(kv, "attention.value_length_mla", 0)
+		if !kOK || !vOK || (k == 0) != (v == 0) {
+			return false
+		}
+		if k != 0 {
+			dims.mlaKeyLength = kv.Uint("attention.key_length")
+			if dims.mlaKeyLength == 0 || dims.mlaKeyLength > math.MaxUint32 {
+				return false
+			}
+		}
 	}
 	uniform := dims.uniform()
 	var cachedRow uint64
@@ -380,6 +404,10 @@ func physicalGenerationBatch(opts api.Options) int {
 	return min(logical, physical)
 }
 
+func embeddedMTPLayout(arch string) bool {
+	return qwenMTPLayout(arch) || arch == "deepseek2" || arch == "glm4moelite"
+}
+
 func qwenMTPLayout(arch string) bool {
 	switch arch {
 	case "qwen35", "qwen35moe", "qwen3next", "qwen4exp":
@@ -403,7 +431,7 @@ func estimateMemoryLayers(kv *gguf.Metadata) (layers, mtp, headOverride uint64, 
 		return 0, 0, 0, false
 	}
 	arch := kv.Architecture()
-	if !qwenMTPLayout(arch) {
+	if !embeddedMTPLayout(arch) {
 		return layers, 0, 0, true
 	}
 	mtp, ok = optionalMemoryDimension(kv, "nextn_predict_layers", 0)
@@ -630,6 +658,7 @@ type attentionDimensions struct {
 	heads, kvHeads, key, value gguf.Value
 	embedding                  uint64
 	kvHeadOverride             uint64
+	mlaKeyLength               uint64
 }
 
 // Only reuse the unscaled row. Recurrence, SWA and Looped multiplicity
@@ -661,6 +690,10 @@ func (d *attentionDimensions) row(layout cacheRowLayout, layer, layers uint64) (
 	}
 	if heads == 0 {
 		return 0, false
+	}
+	if d.mlaKeyLength != 0 {
+		// llama_kv_cache allocates only K for absorbed MLA.
+		return kvRowBytes(vramMul(kvHeads, d.mlaKeyLength), layout.kBlock, layout.kSize), true
 	}
 	var key, value uint64
 	if d.key.Any() == nil || d.value.Any() == nil {

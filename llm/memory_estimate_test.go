@@ -445,6 +445,58 @@ func TestEstimateServerVRAMTransformerAndHeadDimensions(t *testing.T) {
 	}
 }
 
+func TestEstimateServerVRAMAbsorbedMLA(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	opts := api.DefaultOptions()
+	initial := 1024
+	opts.NumCtx, opts.KVCacheInitialTokens = 8192, &initial
+	opts.RunnerEnv = map[string]string{"LLAMA_ARG_CACHE_TYPE_K": "q8_0", "LLAMA_ARG_CACHE_TYPE_V": "f16"}
+	for _, arch := range []string{"deepseek2", "glm4moelite"} {
+		t.Run(arch, func(t *testing.T) {
+			meta := gguftest.KV{
+				"general.architecture": arch, arch + ".block_count": uint32(4),
+				arch + ".attention.head_count": uint32(20), arch + ".attention.kv_lora_rank": uint32(512),
+				arch + ".rope.dimension_count":    uint32(64),
+				arch + ".attention.head_count_kv": uint32(1),
+				arch + ".attention.key_length":    uint32(576), arch + ".attention.value_length": uint32(512),
+				arch + ".attention.key_length_mla": uint32(256), arch + ".attention.value_length_mla": uint32(256),
+			}
+			if arch == "glm4moelite" {
+				meta[arch+".attention.head_count_kv"] = uint32(20)
+				meta[arch+".attention.key_length"], meta[arch+".attention.value_length"] = uint32(256), uint32(256)
+				meta[arch+".attention.key_length_mla"], meta[arch+".attention.value_length_mla"] = uint32(576), uint32(512)
+			}
+			got := EstimateServerVRAM("", loadTestGGUF(t, meta), opts, 2)
+			const row = (512 + 64) / 32 * 34
+			if !got.Valid || got.KV != 2*4*8192*row || got.InitialKV != 2*4*1024*row {
+				t.Fatalf("expected one absorbed K row per layer: %+v", got)
+			}
+			meta[arch+".nextn_predict_layers"] = uint32(1)
+			mtp := opts
+			mtp.SpeculativeType, mtp.DraftNumPredict = draftTypeMTP, 2
+			mtp.RunnerEnv = map[string]string{"OLLAMA_KV_CACHE_TYPE": "q8_0", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K": "f16"}
+			got = EstimateServerVRAM("", loadTestGGUF(t, meta), mtp, 2)
+			const draft = 2 * 8192 * 576 * 2
+			if !got.Valid || got.KV != 2*3*8192*row+draft || got.InitialKV != 2*3*1024*row+draft {
+				t.Fatalf("expected a separately committed F16 MTP cache: %+v", got)
+			}
+			delete(meta, arch+".nextn_predict_layers")
+			if arch == "deepseek2" {
+				delete(meta, arch+".attention.key_length_mla")
+				delete(meta, arch+".attention.value_length_mla")
+				if got := EstimateServerVRAM("", loadTestGGUF(t, meta), opts, 2); !got.Valid || got.KV != 2*4*8192*(row+512*2) {
+					t.Fatalf("non-MLA layout lost its V cache: %+v", got)
+				}
+			} else {
+				meta[arch+".attention.kv_lora_rank"] = uint32(math.MaxUint32)
+				if got := EstimateServerVRAM("", loadTestGGUF(t, meta), opts, 2); got.Valid {
+					t.Fatalf("accepted overflowing translated width: %+v", got)
+				}
+			}
+		})
+	}
+}
+
 func TestEstimateServerVRAMCachePrecedenceAndContext(t *testing.T) {
 	clearEstimateCacheEnvironment(t)
 	f := loadTestGGUF(t, qwen35MemoryMetadata())

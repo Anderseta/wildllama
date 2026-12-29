@@ -4156,6 +4156,36 @@ func (s *llamaServerRunner) stopProcess() error {
 	return nil
 }
 
+// ml.GetDevicesEnv filters CUDA and ROCm groups in launch order. The child
+// numbers those devices from zero, even if discovery skipped an adapter or
+// selected a different order. Keep discovery names on returned DeviceInfos.
+func (s *llamaServerRunner) logDeviceName(index int) string {
+	gpu := s.gpus[index]
+	if len(s.gpus) == 1 {
+		return gpu.Name // deviceBytesLocked also accepts a single renumbered GPU.
+	}
+	switch gpu.Library {
+	case "CUDA":
+		// Mixed groups deliberately leave CUDA_VISIBLE_DEVICES alone.
+		for _, other := range s.gpus {
+			if other.Library != gpu.Library {
+				return gpu.Name
+			}
+		}
+		return gpu.Library + strconv.Itoa(index)
+	case "ROCm":
+		// ROCm is always filtered, including in a mixed group.
+		ordinal := 0
+		for _, other := range s.gpus[:index] {
+			if other.Library == gpu.Library {
+				ordinal++
+			}
+		}
+		return gpu.Library + strconv.Itoa(ordinal)
+	}
+	return gpu.Name
+}
+
 // GetDeviceInfos returns device info for GPUs used by this runner, with FreeMemory
 // updated to reflect actual usage. Uses the minimum of:
 //   - Our accounting: TotalMemory minus tracked VRAM allocations
@@ -4172,16 +4202,17 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	managed, observed := s.status.managedVRAM()
 
 	infos := make([]ml.DeviceInfo, 0, len(s.gpus))
-	for _, gpu := range s.gpus {
+	for i, gpu := range s.gpus {
 		// Omit unmeasured devices so discovery can query the driver. Neither
 		// startup free space nor a KV-only event measures the runner's total.
 		// A single GPU may be renumbered in the child, and an explicit zero
 		// from its native allocator is still a measurement.
-		_, measured := s.vramByDevice[gpu.Name]
+		name := s.logDeviceName(i)
+		_, measured := s.vramByDevice[name]
 		if !measured && !(len(s.gpus) == 1 && (observed || len(s.vramByDevice) > 0)) {
 			continue
 		}
-		used := s.deviceBytesLocked(gpu.Name, managed, observed)
+		used := s.deviceBytesLocked(name, managed, observed)
 
 		// Our accounting: total minus what we allocated
 		var accountedFree uint64
@@ -4193,7 +4224,7 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 		// we've allocated since. This captures external consumers on platforms
 		// where the driver reports accurately.
 		systemFree := accountedFree // default to our accounting
-		sysFree, ok := s.systemFreeAtLoad[gpu.Name]
+		sysFree, ok := s.systemFreeAtLoad[name]
 		if !ok && len(s.gpus) == 1 && len(s.systemFreeAtLoad) == 1 {
 			// As in deviceBytesLocked, the subprocess can see CUDA0 even
 			// when the selected device had a different discovery ordinal.
@@ -4825,12 +4856,9 @@ func (s *llamaServerRunner) VRAMByGPU(id ml.DeviceID) uint64 {
 	defer s.memoryMu.RUnlock()
 	managed, observed := s.status.managedVRAM()
 
-	// Map DeviceID to the log device name used by llama-server.
-	// Discovery stores the device name (e.g., "CUDA0", "ROCm0", "MTL0") from
-	// --list-devices stdout, which matches the buffer log prefix.
-	for _, gpu := range s.gpus {
+	for i, gpu := range s.gpus {
 		if gpu.DeviceID == id {
-			return s.deviceBytesLocked(gpu.Name, managed, observed)
+			return s.deviceBytesLocked(s.logDeviceName(i), managed, observed)
 		}
 	}
 	return 0
