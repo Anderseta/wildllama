@@ -26,6 +26,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/transfer"
 	"github.com/ollama/ollama/types/model"
@@ -446,14 +447,17 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 		if err := transfer.ValidateDownloadResponse(resp, start, part.StopsAt()-start, b.Total); err != nil {
 			return err
 		}
+		// Remember errors returned with the last replayed byte (CopyN may
+		// suppress them) and bound empty reads across all three phases.
+		body := &streamio.Reader{Reader: resp.Body}
 		if replay := part.StartsAt() - start; replay > 0 {
-			if _, err := io.CopyN(downloadReplayWriter{part}, resp.Body, replay); err != nil {
+			if _, err := io.CopyN(downloadReplayWriter{part}, body, replay); err != nil {
 				return err
 			}
 		}
 
 		progress := &downloadProgressWriter{writer: w, part: part}
-		n, err := io.Copy(progress, io.LimitReader(resp.Body, remaining))
+		n, err := io.Copy(progress, io.LimitReader(body, remaining))
 		if n < remaining && err == nil {
 			err = io.EOF
 		}
@@ -463,7 +467,7 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 			// write the extra byte into the adjacent worker's range.
 			if err == nil && resp.ContentLength < 0 {
 				var extra [1]byte
-				if got, tailErr := io.ReadFull(resp.Body, extra[:]); got > 0 {
+				if got, tailErr := io.ReadFull(body, extra[:]); got > 0 {
 					err = fmt.Errorf("%w: body exceeds requested byte range", transfer.ErrInvalidDownloadRange)
 				} else if tailErr != io.EOF {
 					err = tailErr

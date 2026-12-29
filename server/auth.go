@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/auth"
+	"github.com/ollama/ollama/internal/streamio"
 )
 
 type registryChallenge struct {
@@ -53,12 +53,12 @@ func (r registryChallenge) URL() (*url.URL, error) {
 func getAuthorizationToken(ctx context.Context, challenge registryChallenge, originalHost string) (string, error) {
 	redirectURL, err := challenge.URL()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", errUnauthorized, err)
 	}
 
 	// Validate that the realm host matches the original request host to prevent sending tokens cross-origin.
 	if redirectURL.Host != originalHost {
-		return "", fmt.Errorf("realm host %q does not match original host %q", redirectURL.Host, originalHost)
+		return "", fmt.Errorf("%w: realm host %q does not match original host %q", errUnauthorized, redirectURL.Host, originalHost)
 	}
 
 	sha256sum := sha256.Sum256(nil)
@@ -78,22 +78,37 @@ func getAuthorizationToken(ctx context.Context, challenge registryChallenge, ori
 	}
 	defer response.Body.Close()
 
-	body, err := io.ReadAll(response.Body)
+	return readRegistryToken(response)
+}
+
+func readRegistryToken(response *http.Response) (string, error) {
+	if response.StatusCode < http.StatusBadRequest && response.StatusCode != http.StatusOK {
+		// A partial token must never become part of a diagnostic.
+		return "", fmt.Errorf("incomplete registry token response: HTTP %d", response.StatusCode)
+	}
+	const limit = 1 << 20
+	body, err := streamio.ReadPrefix(response.Body, limit+1)
 	if err != nil {
-		return "", fmt.Errorf("%d: %v", response.StatusCode, err)
+		return "", fmt.Errorf("%d: %w", response.StatusCode, err)
 	}
 
-	if response.StatusCode >= http.StatusBadRequest {
-		if len(body) > 0 {
-			return "", fmt.Errorf("%d: %s", response.StatusCode, body)
-		} else {
-			return "", fmt.Errorf("%d", response.StatusCode)
+	if response.StatusCode != http.StatusOK {
+		status := fmt.Errorf("%d: %s", response.StatusCode, body[:min(len(body), 64<<10)])
+		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+			return "", fmt.Errorf("%w: %v", errUnauthorized, status)
 		}
+		return "", status
+	}
+	if len(body) > limit {
+		return "", fmt.Errorf("%w: oversized registry token response", errUnauthorized)
 	}
 
 	var token api.TokenResponse
 	if err := json.Unmarshal(body, &token); err != nil {
 		return "", err
+	}
+	if strings.TrimSpace(token.Token) == "" {
+		return "", fmt.Errorf("%w: empty registry token", errUnauthorized)
 	}
 
 	return token.Token, nil

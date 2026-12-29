@@ -21,6 +21,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/transfer"
 	"github.com/ollama/ollama/types/model"
@@ -226,9 +227,7 @@ dispatch:
 				for try := range maxRetries {
 					err = b.uploadPart(inner, http.MethodPatch, requestURL, part, &partOpts)
 					switch {
-					case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, errMaxRedirectsExceeded):
-						return err
-					case errors.Is(err, errMaxRetriesExceeded), errors.Is(err, errUploadSession), errors.Is(err, errUnauthorized):
+					case stopBlobUploadRetry(err):
 						return err
 					case err != nil:
 						if try+1 == maxRetries {
@@ -297,7 +296,7 @@ dispatch:
 				err = fmt.Errorf("commit upload: %s", resp.Status)
 			}
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errUploadRedirect) || try+1 == maxRetries && err != nil {
+		if stopBlobUploadRetry(err) || try+1 == maxRetries && err != nil {
 			break
 		} else if err != nil {
 			sleep := time.Second * time.Duration(math.Pow(2, float64(try)))
@@ -312,6 +311,13 @@ dispatch:
 	}
 
 	return err
+}
+
+func stopBlobUploadRetry(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errMaxRedirectsExceeded) || errors.Is(err, errMaxRetriesExceeded) ||
+		errors.Is(err, errUploadSession) || errors.Is(err, errUnauthorized) ||
+		errors.Is(err, errUploadRedirect) || errors.Is(err, transfer.ErrUploadRejected)
 }
 
 func waitUploadRetry(ctx context.Context, delay time.Duration) error {
@@ -407,9 +413,7 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 		for try := range maxRetries {
 			err = b.sendPart(ctx, http.MethodPut, redirectURL, part, &registryOptions{}, allowPrivate, redirects+1)
 			switch {
-			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, errMaxRedirectsExceeded):
-				return err
-			case errors.Is(err, errMaxRetriesExceeded), errors.Is(err, errUploadSession), errors.Is(err, errUnauthorized):
+			case stopBlobUploadRetry(err):
 				return err
 			case err != nil:
 				if try+1 == maxRetries {
@@ -431,7 +435,7 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 	case resp.StatusCode == http.StatusUnauthorized:
 		resp.Body.Close()
 		w.Rollback()
-		if !registry {
+		if !registry || part.renewed {
 			return errUnauthorized
 		}
 		challenge := parseRegistryChallenge(resp.Header.Get("www-authenticate"))
@@ -441,10 +445,18 @@ func (b *blobUpload) sendPart(ctx context.Context, method string, requestURL *ur
 		}
 
 		opts.Token = token
-		return fmt.Errorf("http status %s", resp.Status)
+		// A refreshed part can proceed immediately. Repeating a refusal
+		// with the same credentials only transfers the part again.
+		part.renewed = true
+		return b.sendPart(ctx, method, requestURL, part, opts, allowPrivate, redirects)
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		w.Rollback()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 512))
+		body, err := streamio.ReadPrefix(resp.Body, 512)
+		if registry {
+			if rejected := transfer.RegistryUploadRejection(resp); rejected != nil {
+				return fmt.Errorf("%w: %s", rejected, body)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -541,9 +553,10 @@ func (b *blobUpload) Wait(ctx context.Context, fn func(api.ProgressResponse)) er
 
 type blobUploadPart struct {
 	// N is the part number
-	N      int
-	Offset int64
-	Size   int64
+	N       int
+	Offset  int64
+	Size    int64
+	renewed bool
 	hash.Hash
 }
 

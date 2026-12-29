@@ -626,6 +626,113 @@ func TestUploadRejectsReplacedSourceBeforeSending(t *testing.T) {
 	}
 }
 
+func TestUploadRenewsOncePerPart(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	writeTestOllamaPrivateKey(t, home)
+	for _, tc := range []struct {
+		name, response string
+		accept         bool
+		parts          int32
+	}{
+		{"accepted", `{"token":"test-only"}`, true, 2},
+		{"denied", `{"token":"test-only"}`, false, 2},
+		{"empty", `{"token":""}`, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var renewals, patches, commits atomic.Int32
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				switch r.Method {
+				case http.MethodHead:
+					w.WriteHeader(http.StatusNotFound)
+				case http.MethodGet:
+					if r.URL.Path != "/token" {
+						t.Errorf("unexpected GET %s", r.URL.Path)
+					}
+					renewals.Add(1)
+					_, _ = io.WriteString(w, tc.response)
+				case http.MethodPatch:
+					patches.Add(1)
+					if !tc.accept || r.Header.Get("Authorization") != "Bearer test-only" {
+						w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="http://%s/token"`, r.Host))
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					fallthrough
+				case http.MethodPost:
+					w.Header().Set("Location", "/session")
+					w.WriteHeader(http.StatusAccepted)
+				case http.MethodPut:
+					commits.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				}
+			}))
+			defer registry.Close()
+			n, layer, _ := uploadFixture(t, registry.URL)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := uploadBlob(ctx, n, layer, &registryOptions{Insecure: true}, nil)
+			if (err == nil) != tc.accept || (!tc.accept && !errors.Is(err, errUnauthorized)) ||
+				renewals.Load() != 1 || patches.Load() != tc.parts || (tc.accept && commits.Load() != 1) || (!tc.accept && commits.Load() != 0) {
+				t.Fatalf("attempts=%d renewals=%d commits=%d error=%v", patches.Load(), renewals.Load(), commits.Load(), err)
+			}
+		})
+	}
+}
+
+func TestRegistryUploadRetryHonorsRejection(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		code   int
+		retry  bool
+	}{
+		{http.MethodPatch, http.StatusForbidden, false},
+		{http.MethodPut, http.StatusUnprocessableEntity, false},
+		{http.MethodPatch, http.StatusRequestEntityTooLarge, true},
+		{http.MethodPut, http.StatusRequestEntityTooLarge, true},
+	} {
+		t.Run(fmt.Sprintf("%s-%d", tc.method, tc.code), func(t *testing.T) {
+			var attempts, committed atomic.Int32
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.Method == tc.method && attempts.Add(1) == 1 {
+					if tc.retry {
+						w.Header().Set("Retry-After", "1")
+					}
+					http.Error(w, "registry decision", tc.code)
+					return
+				}
+				switch r.Method {
+				case http.MethodHead:
+					w.WriteHeader(http.StatusNotFound)
+				case http.MethodPost, http.MethodPatch:
+					w.Header().Set("Location", "/session")
+					w.WriteHeader(http.StatusAccepted)
+				case http.MethodPut:
+					committed.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				default:
+					t.Errorf("unexpected method %s", r.Method)
+				}
+			}))
+			defer registry.Close()
+			n, layer, _ := uploadFixture(t, registry.URL)
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			err := uploadBlob(ctx, n, layer, &registryOptions{Insecure: true}, nil)
+			if tc.retry {
+				if err != nil || attempts.Load() != 2 || committed.Load() != 1 {
+					t.Fatalf("temporary error should recover: attempts=%d committed=%d err=%v", attempts.Load(), committed.Load(), err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "registry decision") || attempts.Load() != 1 || committed.Load() != 0 {
+				t.Fatalf("repeated rejection: attempts=%d committed=%d err=%v", attempts.Load(), committed.Load(), err)
+			}
+		})
+	}
+}
+
 func TestUploadRejectsCommitRedirectToGET(t *testing.T) {
 	var gets atomic.Int32
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

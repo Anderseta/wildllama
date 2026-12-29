@@ -156,10 +156,7 @@ func TestDownloadBodyRedirectChain(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer registry" {
 			t.Error("missing registry token")
 		}
-		if requests.Add(1) == 1 {
-			w.WriteHeader(http.StatusOK) // discovery
-			return
-		}
+		requests.Add(1)
 		http.Redirect(w, r, storage.URL+"/entry?signature=fixture", http.StatusFound)
 	}))
 	defer registry.Close()
@@ -169,7 +166,7 @@ func TestDownloadBodyRedirectChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifyBlob(t, dir, blob, data)
-	if requests.Load() != 2 {
+	if requests.Load() != 1 {
 		t.Fatalf("unexpected registry requests: %d", requests.Load())
 	}
 }
@@ -275,12 +272,12 @@ func TestDownloadRenewsExpiredStorageURL(t *testing.T) {
 }
 
 func TestDownloadStallDeadlineIncludesResponseHeaders(t *testing.T) {
-	for _, discovery := range []bool{true, false} {
-		t.Run(fmt.Sprintf("discovery-%v", discovery), func(t *testing.T) {
+	for _, redirect := range []bool{true, false} {
+		t.Run(fmt.Sprintf("redirect-%v", redirect), func(t *testing.T) {
 			var hits atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if hits.Add(1) == 1 && !discovery {
-					fmt.Fprint(w, "data")
+				if hits.Add(1) == 1 && redirect {
+					http.Redirect(w, r, "/storage", http.StatusTemporaryRedirect)
 					return
 				}
 				<-r.Context().Done()

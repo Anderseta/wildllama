@@ -18,6 +18,29 @@ import (
 	"time"
 )
 
+type idleBlobReader int
+
+func (count *idleBlobReader) Read(p []byte) (int, error) {
+	if *count > 0 {
+		*count--
+		return 0, nil
+	}
+	return copy(p, "x"), io.EOF
+}
+
+func TestDownloadStopsOnEmptyRegistryReads(t *testing.T) {
+	for _, pauses := range []idleBlobReader{1, 1000} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		d := &downloader{speeds: &speedTracker{}}
+		reader := pauses
+		n, err := d.copy(ctx, cancel, io.Discard, &reader, io.Discard, 1)
+		cancel(nil)
+		if pauses == 1 && (n != 1 || err != nil) || pauses > 1 && (n != 0 || !errors.Is(err, io.ErrNoProgress)) {
+			t.Fatalf("pauses=%d, received=%d, error=%v", pauses, n, err)
+		}
+	}
+}
+
 func TestDownloadStallTimeoutRestartsAtLastByte(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const timeout = 40 * time.Millisecond
@@ -77,6 +100,28 @@ func TestDownloadPreservesConcurrentWritesDuringResume(t *testing.T) {
 				t.Fatalf("partial=%q read=%v progress=%d n=%d err=%v", got, readErr, d.progress.completed.Load(), n, err)
 			}
 		})
+	}
+}
+
+func TestCompletePartialRequiresOriginalFile(t *testing.T) {
+	dir := t.TempDir()
+	blob, data := createTestBlob(t, dir, 256)
+	path := filepath.Join(dir, digestToPath(blob.Digest))
+	before, err := snapshotDownloadPartial(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = verifyCompletePartial(t.Context(), path, blob, before); !errors.Is(err, errPartialChanged) {
+		t.Fatalf("verified a replacement using a stale snapshot: %v", err)
 	}
 }
 
@@ -212,11 +257,11 @@ func TestDownloadPreservesReplacementDuringClose(t *testing.T) {
 				}
 				var calls atomic.Int32
 				client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-					if calls.Add(1) > 2 {
+					if calls.Add(1) > 1 {
 						return nil, context.Canceled
 					}
 					var body io.ReadCloser = io.NopCloser(bytes.NewBufferString("ab"))
-					if stage == "response" && calls.Load() == 2 {
+					if stage == "response" {
 						body = replacingDownloadBody{body, replace}
 					}
 					return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: body}, nil
@@ -229,7 +274,7 @@ func TestDownloadPreservesReplacementDuringClose(t *testing.T) {
 				}
 				err := Download(t.Context(), opts)
 				got, readErr := os.ReadFile(tmp)
-				if !errors.Is(err, errPartialChanged) || !errors.Is(err, io.ErrUnexpectedEOF) || readErr != nil || string(got) != "xy" || calls.Load() != 2 {
+				if !errors.Is(err, errPartialChanged) || !errors.Is(err, io.ErrUnexpectedEOF) || readErr != nil || string(got) != "xy" || calls.Load() != 1 {
 					t.Fatalf("replacement=%q read=%v requests=%d err=%v", got, readErr, calls.Load(), err)
 				}
 			})
@@ -245,7 +290,7 @@ func TestDownloadPreservesReplacementDuringRollback(t *testing.T) {
 			tmp := filepath.Join(dir, digestToPath(blob.Digest)) + ".tmp"
 			var requests atomic.Int32
 			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				if requests.Add(1) > 2 {
+				if requests.Add(1) > 1 {
 					return nil, context.Canceled
 				}
 				return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(bytes.NewBufferString("ab"))}, nil
@@ -264,7 +309,7 @@ func TestDownloadPreservesReplacementDuringRollback(t *testing.T) {
 					last = done
 				}})
 			got, readErr := os.ReadFile(tmp)
-			if !errors.Is(err, errPartialChanged) || readErr != nil || string(got) != "xy" || requests.Load() != 2 || last != 0 {
+			if !errors.Is(err, errPartialChanged) || readErr != nil || string(got) != "xy" || requests.Load() != 1 || last != 0 {
 				t.Fatalf("replacement=%q read=%v requests=%d progress=%d err=%v", got, readErr, requests.Load(), last, err)
 			}
 		})
@@ -598,7 +643,7 @@ func TestConcurrentPullsOwnPartialUntilPublication(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "6")
-		if hits.Add(1) == 2 {
+		if hits.Add(1) == 1 {
 			_, _ = fmt.Fprint(w, "ab")
 			w.(http.Flusher).Flush()
 			close(hold)
@@ -630,7 +675,7 @@ func TestConcurrentPullsOwnPartialUntilPublication(t *testing.T) {
 	if err := Download(wait, opts); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("second caller should wait for the active writer: %v", err)
 	}
-	if hits.Load() != 2 {
+	if hits.Load() != 1 {
 		t.Fatalf("concurrent pull started its own transfer, requests=%d", hits.Load())
 	}
 	waiting := make(chan error, 1)
@@ -643,7 +688,7 @@ func TestConcurrentPullsOwnPartialUntilPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(opts.DestDir, digestToPath(blob.Digest)))
-	if hits.Load() != 2 || err != nil || string(data) != "abcdef" {
+	if hits.Load() != 1 || err != nil || string(data) != "abcdef" {
 		t.Fatalf("published %q requests=%d err=%v", data, hits.Load(), err)
 	}
 }
@@ -779,11 +824,11 @@ func TestTransferNegativeConcurrencyAndDuplicateDownloads(t *testing.T) {
 	if err := Download(ctx, opts); err != nil {
 		t.Fatal(err)
 	}
-	if files.Load() != 2 || end != blob.Size {
-		t.Fatalf("requests including discovery=%d progress=%d", files.Load(), end)
+	if files.Load() != 1 || end != blob.Size {
+		t.Fatalf("direct requests=%d progress=%d", files.Load(), end)
 	}
 	end = 0
-	if err := Download(ctx, opts); err != nil || end != blob.Size || files.Load() != 2 {
+	if err := Download(ctx, opts); err != nil || end != blob.Size || files.Load() != 1 {
 		t.Fatalf("cached progress=%d err=%v", end, err)
 	}
 	end = 0

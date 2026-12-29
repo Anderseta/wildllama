@@ -401,6 +401,44 @@ func TestDownloadSavesProgressBeforeResponseEnds(t *testing.T) {
 	}
 }
 
+func TestDownloadRejectsTerminalErrorWithLastReplayedByte(t *testing.T) {
+	d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Total: 6}
+	d.Completed.Store(3)
+	part := &blobDownloadPart{blobDownload: d, Size: 6}
+	part.Completed.Store(3)
+	source := &failingLogTestBody{readErr: io.ErrUnexpectedEOF}
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, ContentLength: 6, Body: source}, nil
+	})}
+	address, _ := url.Parse("https://fixture.invalid")
+	var written bytes.Buffer
+	err := d.downloadChunk(t.Context(), client, address, &written, part)
+	if !errors.Is(err, source.readErr) || written.Len() != 0 || source.reads != 1 || d.Completed.Load() != 3 {
+		t.Fatalf("err=%v, wrote %d, reads=%d, credited=%d", err, written.Len(), source.reads, d.Completed.Load())
+	}
+}
+
+func TestDownloadRepeatedEmptyReadsPreserveResumeOffset(t *testing.T) {
+	for _, prefix := range []string{"", "abc", "abcdef"} {
+		t.Run("after_"+prefix, func(t *testing.T) {
+			d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Total: 6}
+			d.Completed.Store(3)
+			part := &blobDownloadPart{blobDownload: d, Size: 6}
+			part.Completed.Store(3)
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				paused := &pausedUpload{Reader: strings.NewReader("abcdef"[len(prefix):]), pauses: 1000}
+				body := io.MultiReader(strings.NewReader(prefix), paused)
+				return &http.Response{StatusCode: 200, ContentLength: -1, Body: io.NopCloser(body)}, nil
+			})}
+			address, _ := url.Parse("https://fixture.invalid")
+			err := d.downloadChunk(t.Context(), client, address, io.Discard, part)
+			if !errors.Is(err, io.ErrNoProgress) || d.Completed.Load() != 3 || part.Completed.Load() != 3 {
+				t.Fatalf("after %q: %v, credited %d, offset %d", prefix, err, d.Completed.Load(), part.Completed.Load())
+			}
+		})
+	}
+}
+
 func TestDownloadRollsBackIntermediateCheckpointOnOverlongRange(t *testing.T) {
 	const start = downloadCheckpointBytes - 1
 	d := &blobDownload{Name: filepath.Join(t.TempDir(), "blob"), Total: start + 4}

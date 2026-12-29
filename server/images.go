@@ -25,6 +25,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
@@ -1927,7 +1928,7 @@ func GetSHA256Digest(r io.Reader) (string, int64, error) {
 var errUnauthorized = errors.New("unauthorized: access denied")
 
 func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.URL, headers http.Header, body io.ReadSeeker, regOpts *registryOptions) (*http.Response, error) {
-	for range 2 {
+	for attempt := range 2 {
 		resp, err := makeRequest(ctx, method, requestURL, headers, body, regOpts)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
@@ -1945,6 +1946,9 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 			return nil, fmt.Errorf("%w: %s", errUploadRedirect, resp.Status)
 		case resp.StatusCode == http.StatusUnauthorized:
 			resp.Body.Close()
+			if attempt != 0 {
+				return nil, errUnauthorized
+			}
 
 			// Handle authentication error with one retry
 			challenge := parseRegistryChallenge(resp.Header.Get("www-authenticate"))
@@ -1964,7 +1968,12 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 			return nil, os.ErrNotExist
 		case resp.StatusCode >= http.StatusBadRequest:
 			defer resp.Body.Close()
-			responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			responseBody, err := streamio.ReadPrefix(resp.Body, 64<<10)
+			if method == http.MethodPut && body == nil && resp.Request != nil && sameRegistryOrigin(resp.Request.URL, requestURL) {
+				if rejected := transfer.RegistryUploadRejection(resp); rejected != nil {
+					return nil, fmt.Errorf("%w: %s", rejected, responseBody)
+				}
+			}
 			if err != nil {
 				return nil, fmt.Errorf("%d: %s", resp.StatusCode, err)
 			}
@@ -2080,6 +2089,9 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 	}
 	if testMakeRequestDialContext != nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		// The fixture replaces host resolution with a local listener.
+		// A machine proxy would route to its own address instead.
+		tr.Proxy = nil
 		tr.DialContext = testMakeRequestDialContext
 		c.Transport = tr
 	}
@@ -2123,10 +2135,6 @@ func parseRegistryChallenge(authStr string) registryChallenge {
 }
 
 var errDigestMismatch = errors.New("digest mismatch, file must be downloaded again")
-
-func verifyBlob(digest string) error {
-	return verifyBlobContext(context.Background(), digest)
-}
 
 func verifyBlobContext(ctx context.Context, digest string) error {
 	return verifyStoredBlob(ctx, digest, nil)

@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/manifest"
 )
 
@@ -331,7 +332,7 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64
 	}
 	if before != nil && before.Size() == blob.Size {
 		// A previous process may have finished writing just before publication.
-		valid, err := verifyCompletePartial(ctx, tmp, blob)
+		valid, err := verifyCompletePartial(ctx, tmp, blob, before)
 		if err != nil {
 			return 0, err
 		}
@@ -360,7 +361,17 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64
 			}
 		}
 	}()
-	u, err := d.resolve(ctx, fmt.Sprintf("%s/v2/%s/blobs/%s", d.baseURL, d.repository, blob.Digest))
+	address := fmt.Sprintf("%s/v2/%s/blobs/%s", d.baseURL, d.repository, blob.Digest)
+	var u *url.URL
+	if existingSize > 0 {
+		// Some registries sign a storage URL only for the initial, unranged
+		// GET. Discover that URL before asking it for the missing suffix.
+		u, err = d.resolve(ctx, address)
+	} else {
+		// A fresh transfer already needs the entire response. Follow the
+		// same redirect and authentication rules without discarding a body.
+		u, err = url.Parse(address)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -374,7 +385,7 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64
 	if err != nil {
 		return 0, err
 	}
-	defer closeDownloadResource(tmp, &result, func() { resp.Body.Close() })
+	defer closeDownloadResource(tmp, &result, streamio.CloseOnCancel(ctx, resp.Body))
 
 	responseOffset := existingSize
 	if resp.StatusCode == http.StatusOK {
@@ -424,7 +435,7 @@ func (r partialFileReader) Read(p []byte) (int, error) {
 	return r.file.Read(p)
 }
 
-func verifyCompletePartial(ctx context.Context, path string, blob Blob) (bool, error) {
+func verifyCompletePartial(ctx context.Context, path string, blob Blob, expected os.FileInfo) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
@@ -433,6 +444,9 @@ func verifyCompletePartial(ctx context.Context, path string, blob Blob) (bool, e
 	before, err := f.Stat()
 	if err != nil {
 		return false, err
+	}
+	if !samePartial(expected, before) {
+		return false, errPartialChanged
 	}
 	h := sha256.New()
 	n, err := io.Copy(h, partialFileReader{ctx, f})
@@ -709,7 +723,7 @@ func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, d
 		remaining := size - n.Load()
 		// Read at most one byte past the advertised end, even for chunked
 		// responses. Never charge or write that byte to the partial file.
-		nr, err := src.Read(buf[:min(int64(len(buf))-1, remaining)+1])
+		nr, err := streamio.ReadSome(src, buf[:min(int64(len(buf))-1, remaining)+1])
 		overlong := int64(nr) > remaining
 		if overlong {
 			nr = int(remaining)

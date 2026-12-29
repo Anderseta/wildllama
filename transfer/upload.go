@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
@@ -54,20 +55,23 @@ var (
 	errUploadReceipt        = errors.New("registry confirmed a different blob")
 	errUploadSource         = errors.New("invalid local upload source")
 	errUploadUnauthorized   = errors.New("upload returned status 401 (unauthorized)")
-	errUploadRejected       = errors.New("registry rejected upload")
 	errUploadTokenRefreshed = errors.New("retry part with renewed registry token")
 )
 
-// Replaying the same registry mutation cannot fix a denied operation,
+// ErrUploadRejected indicates a definitive refusal by the model registry.
+var ErrUploadRejected = errors.New("registry rejected upload")
+
+// RegistryUploadRejection distinguishes permanent mutation failures from
+// temporary errors. Replaying a mutation cannot fix a denied operation,
 // malformed request or unsupported payload. Storage URLs may expire, so
 // callers apply this only to the original registry. Preserve temporary
 // rejections (e.g. 413 with Retry-After), rate limits and server errors.
-func registryRejection(resp *http.Response) error {
+func RegistryUploadRejection(resp *http.Response) error {
 	if resp.Header.Get("Retry-After") == "" {
 		switch resp.StatusCode {
 		case http.StatusBadRequest, http.StatusForbidden, http.StatusMethodNotAllowed,
 			http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
-			return fmt.Errorf("%w: status %d (%s)", errUploadRejected, resp.StatusCode, http.StatusText(resp.StatusCode))
+			return fmt.Errorf("%w: status %d (%s)", ErrUploadRejected, resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 	}
 	return nil
@@ -75,8 +79,35 @@ func registryRejection(resp *http.Response) error {
 
 func stopUploadRetry(err error) bool {
 	return errors.Is(err, errUploadSource) || errors.Is(err, errUploadReceipt) ||
-		errors.Is(err, errUploadUnauthorized) || errors.Is(err, errUploadRejected) ||
+		errors.Is(err, errUploadUnauthorized) || errors.Is(err, ErrUploadRejected) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+type uploadReplyBody struct {
+	io.Reader
+	finish func()
+}
+
+func (r *uploadReplyBody) Close() error {
+	r.finish()
+	return nil
+}
+
+// The registry acknowledges writes in the status and headers. Drain small
+// replies for connection reuse, but never spend an unbounded amount of time
+// or bandwidth on an optional message. Start the deadline after the upload.
+func (u *uploader) request(req *http.Request) (*http.Response, error) {
+	resp, err := doSingleRequest(u.client, req)
+	if err != nil || resp.Body == http.NoBody {
+		return resp, err
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+	finish := streamio.CloseOnCancel(ctx, resp.Body)
+	resp.Body = &uploadReplyBody{
+		Reader: io.LimitReader(streamio.ContextReader{Ctx: ctx, R: resp.Body}, 4096),
+		finish: func() { finish(); cancel() },
+	}
+	return resp, nil
 }
 
 // metadataRequest can replay a small request once after renewing a registry
@@ -102,9 +133,9 @@ func (u *uploader) metadataRequest(ctx context.Context, method, address string, 
 				req.Header.Set("Authorization", "Bearer "+prev)
 			}
 		}
-		resp, err := doSingleRequest(u.client, req)
+		resp, err := u.request(req)
 		if err == nil && local && len(body) == 0 && (method == http.MethodPost || method == http.MethodPut) {
-			if rejected := registryRejection(resp); rejected != nil {
+			if rejected := RegistryUploadRejection(resp); rejected != nil {
 				resp.Body.Close()
 				return nil, rejected
 			}
@@ -430,7 +461,6 @@ func (u *uploader) exists(ctx context.Context, blob Blob) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 
 	switch resp.StatusCode {
@@ -499,7 +529,7 @@ func (u *uploader) initUpload(ctx context.Context, blob Blob) (uploadEndpoint, e
 
 		resp, err := u.metadataRequest(ctx, http.MethodPost, endpoint.String(), headers, nil)
 		if err != nil {
-			if errors.Is(err, errUploadUnauthorized) || errors.Is(err, errUploadRejected) {
+			if errors.Is(err, errUploadUnauthorized) || errors.Is(err, ErrUploadRejected) {
 				return uploadEndpoint{}, err
 			}
 			lastErr = err
@@ -631,7 +661,7 @@ func (u *uploader) streamPutBody(ctx context.Context, ep uploadEndpoint, f *os.F
 	defer func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		body, _ := streamio.ReadPrefix(resp.Body, 512)
 		return pr, fmt.Errorf("direct put: status %d: %s", resp.StatusCode, body)
 	}
 	if pr.bytes() != blob.Size {
@@ -670,7 +700,7 @@ func (u *uploader) bodylessRegistryPUT(ctx context.Context, url, op, digest stri
 
 		resp, err := u.metadataRequest(ctx, http.MethodPut, url, headers, nil)
 		if err != nil {
-			if errors.Is(err, errUploadUnauthorized) || errors.Is(err, errUploadRejected) {
+			if errors.Is(err, errUploadUnauthorized) || errors.Is(err, ErrUploadRejected) {
 				return err
 			}
 			lastErr = err
@@ -684,7 +714,7 @@ func (u *uploader) bodylessRegistryPUT(ctx context.Context, url, op, digest stri
 			return ValidateBlobReceipt(resp, digest, 0)
 		default:
 			// Capture body for the error message before closing.
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			body, _ := streamio.ReadPrefix(resp.Body, 512)
 			resp.Body.Close()
 			lastErr = fmt.Errorf("%s: status %d: %s", op, resp.StatusCode, body)
 		}
@@ -835,7 +865,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	defer resp.Body.Close()
 
 	if registry {
-		if rejected := registryRejection(resp); rejected != nil {
+		if rejected := RegistryUploadRejection(resp); rejected != nil {
 			return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: %w", part.n, rejected)
 		}
 	}
@@ -900,7 +930,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		return nil, nil, pr.bytes(), errUploadTokenRefreshed
 
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		body, _ := streamio.ReadPrefix(resp.Body, 512)
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: status %d: %s", part.n, resp.StatusCode, body)
 	}
 
@@ -920,7 +950,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 // let the HTTP client convert a write into a GET and count it as stored.
 func (u *uploader) sendUploadBody(req *http.Request) (*http.Response, error) {
 	defer req.Body.Close()
-	return doSingleRequest(u.client, req)
+	return u.request(req)
 }
 
 // putPartToCDN re-uploads a part's data to a CDN redirect URL via PUT.
@@ -976,7 +1006,7 @@ func (u *uploader) putPartToCDN(ctx context.Context, cdnURL *url.URL, part *uplo
 	defer func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		body, _ := streamio.ReadPrefix(resp.Body, 512)
 		return nil, pr.bytes(), fmt.Errorf("cdn put part %d: status %d: %s", part.n, resp.StatusCode, body)
 	}
 	if pr.bytes() != part.size {
@@ -1051,7 +1081,7 @@ func (u *uploader) pushManifest(ctx context.Context, repo, ref string, manifest 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		body, _ := streamio.ReadPrefix(resp.Body, 512)
 		return fmt.Errorf("status %d: %s", resp.StatusCode, body)
 	}
 	return ValidateManifestReceipt(resp, manifest)

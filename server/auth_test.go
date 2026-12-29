@@ -2,12 +2,19 @@ package server
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestGetAuthorizationTokenRejectsCrossDomain(t *testing.T) {
+	// Matching hosts reach the signing step. Do not use the developer's
+	// identity or send a request to any real endpoint during this test.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	tests := []struct {
 		realm        string
 		originalHost string
@@ -36,6 +43,27 @@ func TestGetAuthorizationTokenRejectsCrossDomain(t *testing.T) {
 				t.Errorf("unexpected domain mismatch error: %v", err)
 			}
 		})
+	}
+}
+
+func TestRegistryTokenMustBeComplete(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		body     string
+		rejected bool
+	}{
+		{http.StatusPartialContent, `{"token":"truncated"}`, false},
+		{http.StatusOK, `{"token":" "}`, true},
+		{http.StatusOK, `{"token":"` + strings.Repeat("x", 1<<20) + `"}`, true},
+		{http.StatusForbidden, "denied", true},
+		{http.StatusServiceUnavailable, "busy", false},
+	} {
+		resp := jsonHTTPResponse(tc.status, tc.body)
+		got, err := readRegistryToken(resp)
+		resp.Body.Close()
+		if err == nil || got != "" || errors.Is(err, errUnauthorized) != tc.rejected {
+			t.Errorf("status=%d size=%d: invalid response classification", tc.status, len(tc.body))
+		}
 	}
 }
 

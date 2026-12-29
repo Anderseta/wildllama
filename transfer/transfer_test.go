@@ -12,11 +12,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/manifest"
@@ -897,44 +897,59 @@ func verifyBlob(t *testing.T, dir string, blob Blob, expected []byte) {
 
 // ==================== Parallelism Tests ====================
 
+// Hold each batch until all workers reach the body-bearing request. This
+// proves overlap on every wave even when the host pauses the test process.
+// The context timeout is a deadlock guard, not a throughput threshold.
+func batchBarrier(t *testing.T, ctx context.Context, count, concurrency int) func() bool {
+	t.Helper()
+	gates := make([]chan struct{}, (count+concurrency-1)/concurrency)
+	for i := range gates {
+		gates[i] = make(chan struct{})
+	}
+	var requests atomic.Int32
+	t.Cleanup(func() {
+		if n := int(requests.Load()); n != count {
+			t.Errorf("expected %d body requests, got %d", count, n)
+		}
+	})
+	return func() bool {
+		n := int(requests.Add(1))
+		if n > count {
+			return false
+		}
+		gate := gates[(n-1)/concurrency]
+		if n%concurrency == 0 || n == count {
+			close(gate)
+		}
+		select {
+		case <-gate:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
 func TestDownloadParallelism(t *testing.T) {
 	serverDir := t.TempDir()
 	numBlobs := 10
 	blobs := make([]Blob, numBlobs)
 	blobData := make([][]byte, numBlobs)
 
-	const (
-		concurrency    = 4
-		perBlobLatency = 100 * time.Millisecond
-		// Download issues two requests per blob: a resolve GET then the body GET.
-		requestsPerBlob = 2
-	)
-	// serialBaseline is the time a strictly serial run would take. 100ms is
-	// large enough that Windows' ~15ms timer granularity is a small fraction
-	// of each delay; the elapsed check only needs to beat this by a wide margin.
-	serialBaseline := time.Duration(numBlobs*requestsPerBlob) * perBlobLatency
+	const concurrency = 4
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	arrive := batchBarrier(t, ctx, numBlobs, concurrency)
 
 	for i := range numBlobs {
 		blobs[i], blobData[i] = createTestBlob(t, serverDir, 1024+i*100)
 	}
 
-	var activeRequests atomic.Int32
-	var maxConcurrent atomic.Int32
-
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		current := activeRequests.Add(1)
-		defer activeRequests.Add(-1)
-
-		// Track max concurrent requests
-		for {
-			old := maxConcurrent.Load()
-			if current <= old || maxConcurrent.CompareAndSwap(old, current) {
-				break
-			}
+		if !arrive() {
+			http.Error(w, "expected parallel downloads", http.StatusBadRequest)
+			return
 		}
-
-		// Simulate network latency to ensure parallelism is visible
-		time.Sleep(perBlobLatency)
 
 		digest := filepath.Base(r.URL.Path)
 		path := filepath.Join(serverDir, digestToPath(digest))
@@ -950,15 +965,13 @@ func TestDownloadParallelism(t *testing.T) {
 
 	clientDir := t.TempDir()
 
-	start := time.Now()
-	err := Download(context.Background(), DownloadOptions{
+	err := Download(ctx, DownloadOptions{
 		Blobs:           blobs,
 		BaseURL:         server.URL,
 		DestDir:         clientDir,
 		Concurrency:     concurrency,
 		BodyConcurrency: concurrency,
 	})
-	elapsed := time.Since(start)
 
 	if err != nil {
 		t.Fatalf("Download failed: %v", err)
@@ -968,21 +981,6 @@ func TestDownloadParallelism(t *testing.T) {
 	for i, blob := range blobs {
 		verifyBlob(t, clientDir, blob, blobData[i])
 	}
-
-	// Verify parallelism was used
-	if maxConcurrent.Load() < 2 {
-		t.Errorf("Max concurrent requests was %d, expected at least 2 for parallelism", maxConcurrent.Load())
-	}
-
-	// Require finishing under 75% of the serial baseline so the check still
-	// proves parallelism, with room for Windows timer granularity and runner
-	// jitter. maxConcurrent above is the real gate that parallelism occurred.
-	parallelBudget := serialBaseline * 3 / 4
-	if elapsed > parallelBudget {
-		t.Errorf("Downloads took %v, expected faster with parallelism (serial baseline %v, budget %v)", elapsed, serialBaseline, parallelBudget)
-	}
-
-	t.Logf("Downloaded %d blobs in %v with max %d concurrent requests", numBlobs, elapsed, maxConcurrent.Load())
 }
 
 func TestUploadParallelism(t *testing.T) {
@@ -994,25 +992,16 @@ func TestUploadParallelism(t *testing.T) {
 		blobs[i], _ = createTestBlob(t, clientDir, 1024+i*100)
 	}
 
-	var activeRequests atomic.Int32
-	var maxConcurrent atomic.Int32
+	const concurrency = 4
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	arrive := batchBarrier(t, ctx, numBlobs, concurrency)
 	var uploadedBlobs sync.Map
 	var uploadID atomic.Int32
 	session := newChunkedSession()
 
 	var serverURL string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		current := activeRequests.Add(1)
-		defer activeRequests.Add(-1)
-
-		// Track max concurrent
-		for {
-			old := maxConcurrent.Load()
-			if current <= old || maxConcurrent.CompareAndSwap(old, current) {
-				break
-			}
-		}
-
 		switch r.Method {
 		case http.MethodHead:
 			http.NotFound(w, r)
@@ -1023,7 +1012,10 @@ func TestUploadParallelism(t *testing.T) {
 			w.WriteHeader(http.StatusAccepted)
 
 		case http.MethodPatch:
-			time.Sleep(50 * time.Millisecond) // simulate upload time on body chunk
+			if !arrive() {
+				http.Error(w, "expected parallel uploads", http.StatusBadRequest)
+				return
+			}
 			session.recordPatch(w, r)
 
 		case http.MethodPut:
@@ -1038,14 +1030,13 @@ func TestUploadParallelism(t *testing.T) {
 	defer server.Close()
 	serverURL = server.URL
 
-	start := time.Now()
-	err := Upload(context.Background(), UploadOptions{
-		Blobs:       blobs,
-		BaseURL:     server.URL,
-		SrcDir:      clientDir,
-		Concurrency: 4,
+	err := Upload(ctx, UploadOptions{
+		Blobs:           blobs,
+		BaseURL:         server.URL,
+		SrcDir:          clientDir,
+		Concurrency:     concurrency,
+		BodyConcurrency: concurrency,
 	})
-	elapsed := time.Since(start)
 
 	if err != nil {
 		t.Fatalf("Upload failed: %v", err)
@@ -1057,12 +1048,6 @@ func TestUploadParallelism(t *testing.T) {
 			t.Errorf("Blob %s not uploaded", blob.Digest[:19])
 		}
 	}
-
-	if maxConcurrent.Load() < 2 {
-		t.Errorf("Max concurrent requests was %d, expected at least 2", maxConcurrent.Load())
-	}
-
-	t.Logf("Uploaded %d blobs in %v with max %d concurrent requests", numBlobs, elapsed, maxConcurrent.Load())
 }
 
 // ==================== Stall Detection Test ====================
@@ -1873,55 +1858,31 @@ func TestResumeFromPartialFile(t *testing.T) {
 // A connection that always stalls must eventually fail the download. Stall
 // retries are budgeted rather than unlimited, so the loop cannot spin forever.
 func TestDownloadStallGivesUp(t *testing.T) {
-	const blobSize = 4096
-	blob, data := createTestBlob(t, t.TempDir(), blobSize)
-
-	release := make(chan struct{})
-
-	// Each attempt issues two GETs: resolve, then the body. Answer the resolve
-	// normally and stall only the body, so the stall lands in copy.
-	var gets atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", strconv.Itoa(blobSize))
-		if r.Method == http.MethodHead {
-			return
-		}
-		if gets.Add(1)%2 == 1 {
-			w.Write(data)
-			return
-		}
-		// Headers only: the body never arrives, so the transfer stalls.
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		<-release
-	}))
-	defer server.Close()
-	// Released before Close so the parked handlers cannot block shutdown.
-	defer close(release)
-
-	done := make(chan error, 1)
-	go func() {
-		done <- Download(context.Background(), DownloadOptions{
-			Blobs:        []Blob{blob},
-			BaseURL:      server.URL,
-			DestDir:      t.TempDir(),
-			StallTimeout: 20 * time.Millisecond,
+	blob, _ := createTestBlob(t, t.TempDir(), 4096)
+	dir := t.TempDir()
+	// Every body stalls. Do not alternate successful and stalled GETs:
+	// a slow header or a retry can change the sequence on a busy machine.
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			reader, writer := io.Pipe()
+			go func() {
+				<-r.Context().Done()
+				writer.CloseWithError(r.Context().Err())
+			}()
+			return &http.Response{StatusCode: http.StatusOK, ContentLength: blob.Size, Body: reader}, nil
+		})}
+		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+		defer cancel()
+		err := Download(ctx, DownloadOptions{
+			Blobs: []Blob{blob}, BaseURL: "https://fixture.invalid", Client: client,
+			DestDir: dir, StallTimeout: 20 * time.Millisecond,
 		})
-	}()
-
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("Download() = nil, want an error after repeated stalls")
+		if !errors.Is(err, errStalled) || !errors.Is(err, errMaxRetriesExceeded) || calls.Load() != maxRetries+maxTransientRetries-1 {
+			t.Fatalf("after %d stalled transfers: %v", calls.Load(), err)
 		}
-		if !errors.Is(err, errMaxRetriesExceeded) {
-			t.Fatalf("Download() = %v, want %v", err, errMaxRetriesExceeded)
-		}
-	// Leave room for retry backoff. The deadline only guards against
-	// unbounded retries. The body timeout is tested with a virtual clock.
-	case <-time.After(90 * time.Second):
-		t.Fatal("Download retried forever after repeated stalls")
-	}
+	})
 }
 
 func TestResumeCorruptPartialFile(t *testing.T) {
