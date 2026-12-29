@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 func (j *imageJob) videoCheckpointPath() string {
@@ -117,25 +119,58 @@ func (j *imageJob) resumeVoice() ([]byte, error) {
 	if j.VoiceDigest == "" {
 		return nil, nil
 	}
+	if j.voiceReference != nil {
+		if videoVoiceDigest(j.voiceReference) != j.VoiceDigest {
+			return nil, errors.New("amostra de voz de retomada inconsistente")
+		}
+		return j.voiceReference, nil
+	}
+	path := j.videoCheckpointPath()
+	if path == "" {
+		return nil, errors.New("local de retomada indisponível")
+	}
+	return j.readStoredVoice(path + ".voice")
+}
+
+// When the validated sample is still in RAM, compare it in bounded chunks
+// instead of allocating another copy during each pause or shutdown.
+func (j *imageJob) readStoredVoice(path string) ([]byte, error) {
+	// Ten seconds of mono PCM16 at 32 kHz plus the WAV header.
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 640044 {
+		return nil, errors.New("amostra de voz original indisponível")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("amostra de voz original indisponível")
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !filesnapshot.Same(opened, info) {
+		return nil, errors.New("falha ao ler a amostra de voz original")
+	}
 	sample := j.voiceReference
+	mismatch := errors.New("a amostra de voz salva não corresponde a este vídeo")
 	if sample == nil {
-		path := j.videoCheckpointPath()
-		if path == "" {
-			return nil, errors.New("local de retomada indisponível")
+		sample = make([]byte, opened.Size())
+		if _, err := io.ReadFull(f, sample); err != nil || videoVoiceDigest(sample) != j.VoiceDigest {
+			return nil, mismatch
 		}
-		f, err := os.Open(path + ".voice")
-		if err != nil {
-			return nil, errors.New("amostra de voz original indisponível")
+	} else {
+		if int64(len(sample)) != opened.Size() {
+			return nil, mismatch
 		}
-		defer f.Close()
-		// Ten seconds of mono PCM16 at 32 kHz, WAV header and one extra byte.
-		sample, err = io.ReadAll(io.LimitReader(f, 640045))
-		if err != nil || len(sample) > 640044 {
-			return nil, errors.New("falha ao ler a amostra de voz original")
+		buf := make([]byte, min(len(sample), 32<<10))
+		for remaining := sample; len(remaining) > 0; {
+			chunk := buf[:min(len(buf), len(remaining))]
+			if _, err := io.ReadFull(f, chunk); err != nil || !bytes.Equal(chunk, remaining[:len(chunk)]) {
+				return nil, mismatch
+			}
+			remaining = remaining[len(chunk):]
 		}
 	}
-	if videoVoiceDigest(sample) != j.VoiceDigest {
-		return nil, errors.New("a amostra de voz salva não corresponde a este vídeo")
+	if current, err := os.Lstat(path); err != nil || !filesnapshot.Same(opened, current) {
+		return nil, mismatch
 	}
 	return sample, nil
 }
@@ -157,16 +192,22 @@ func (j *imageJob) saveResumeVoice() error {
 	if j.VoiceDigest == "" || j.voiceReference == nil {
 		return nil
 	}
-	path := j.videoCheckpointPath()
-	if path == "" || videoVoiceDigest(j.voiceReference) != j.VoiceDigest {
+	return j.saveVoiceWithCheckpointReserve(j.videoCheckpointPath(), 0)
+}
+
+// The voice and checkpoint share a directory. Reserve space for the two
+// writes together, counting the voice only if it needs to be replaced.
+func (j *imageJob) saveVoiceWithCheckpointReserve(path string, checkpointBytes int64) error {
+	if path == "" || j.voiceReference == nil || videoVoiceDigest(j.voiceReference) != j.VoiceDigest {
 		return errors.New("amostra de voz de retomada inconsistente")
 	}
-	stored := *j
-	stored.voiceReference = nil
-	if _, err := stored.resumeVoice(); err == nil {
+	if _, err := j.readStoredVoice(path + ".voice"); err == nil {
+		if checkpointBytes > 0 {
+			return j.checkResumeWrite(path, checkpointBytes)
+		}
 		return nil
 	}
-	if err := j.checkResumeWrite(path+".voice", int64(len(j.voiceReference))); err != nil {
+	if err := j.checkResumeWrite(path, checkpointBytes+int64(len(j.voiceReference))); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -200,16 +241,13 @@ func (j *imageJob) savedVideoStep() (int, error) {
 
 func (j *imageJob) discoverSavedStep() {
 	path := j.videoCheckpointPath()
-	if path == "" {
+	// A pending clear is handled by scrubDeletedVideoHistory after the
+	// deletion journal closes. It removes the partials and final files.
+	if path == "" || j.pendingVideoCleanup() {
 		return
 	}
 	if (j.VideoRecordPending || j.recoveryReadError != nil) && !j.HistoryCleared {
 		return
-	}
-	if j.Status == "interrupted" || j.Status == "paused" || j.Status == "failed" || j.Status == "cancelled" {
-		if err := removeCheckpointPartials(path); err != nil {
-			j.PersistenceError = err.Error()
-		}
 	}
 	if j.HistoryCleared || j.VideoFile != nil || j.Status == "completed" {
 		// Finish an explicit discard or publication interrupted just after the
@@ -218,6 +256,11 @@ func (j *imageJob) discoverSavedStep() {
 			j.PersistenceError = err.Error()
 		}
 		return
+	}
+	if j.Status == "interrupted" || j.Status == "paused" || j.Status == "failed" || j.Status == "cancelled" {
+		if err := removeCheckpointPartials(path); err != nil {
+			j.PersistenceError = err.Error()
+		}
 	}
 	n, err := j.savedVideoStep()
 	j.unreadableStep = err != nil && (j.CheckpointStep > 0 || !errors.Is(err, os.ErrNotExist))
@@ -342,24 +385,19 @@ func (v *imageService) longVideoSaver(job *imageJob) func(*imagegen.VideoCheckpo
 	original := *job
 	v.mu.Unlock()
 	path := original.videoCheckpointPath()
+	checkpointBytes := original.latentSize() + 32
 	voiceReady := original.VoiceDigest == ""
 	last := original.diskStep
 	return func(cp *imagegen.VideoCheckpoint) {
 		if cp.Step() <= last {
 			return
 		}
-		bytes := original.latentSize() + 32
-		if !voiceReady {
-			bytes += int64(len(original.voiceReference))
-		}
-		err := original.checkResumeWrite(path, bytes)
-		if err == nil && !voiceReady {
-			if original.voiceReference == nil {
-				err = errors.New("amostra de voz original indisponível")
-			} else {
-				err = original.saveResumeVoice()
-				voiceReady = err == nil
-			}
+		var err error
+		if voiceReady {
+			err = original.checkResumeWrite(path, checkpointBytes)
+		} else {
+			err = original.saveVoiceWithCheckpointReserve(path, checkpointBytes)
+			voiceReady = err == nil
 		}
 		if err == nil {
 			err = cp.Save(path)
@@ -560,12 +598,22 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 			}
 			next.diskStep, next.unreadableStep = n, false
 		}
-		sample, err := job.resumeVoice()
-		if err != nil {
-			return 409, gin.H{"error": err.Error()}
+		next.Config = videoJobConfig(v.config)
+		// A queued retry can outlive this process. Repair a lost voice file
+		// before publishing a restartable request. A RAM-only checkpoint
+		// remains usable even while storage is unavailable.
+		if next.voiceReference != nil && next.VoiceDigest != "" && (next.diskStep > 0 || next.checkpoint.Step() == 0) {
+			if err := next.saveResumeVoice(); err != nil {
+				return 409, gin.H{"error": "Não foi possível guardar a voz para retomada: " + err.Error()}
+			}
+		} else {
+			sample, err := job.resumeVoice()
+			if err != nil {
+				return 409, gin.H{"error": err.Error()}
+			}
+			next.voiceReference = sample
 		}
-		next.voiceReference, next.pauseRequested = sample, false
-		next.Config = cloneImageConfig(v.config)
+		next.pauseRequested = false
 		next.Config.WorkDir = job.VideoWorkDir
 		next.Config.OutputDir = filepath.Join(next.Config.OutputDir, "videos")
 		next.Profile = job.Generation.Profile

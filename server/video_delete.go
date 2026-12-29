@@ -107,11 +107,21 @@ func (tx videoDeletion) moveOutput(clip videoRecord, stage bool) error {
 }
 
 func (v *imageService) recoverVideoDeletionLocked() error {
+	if !v.videoDeleteOpen {
+		return nil
+	}
 	frames, err := v.recoverVideoDeletionJournalLocked()
-	if err == nil && len(frames) != 0 {
+	if err != nil {
+		return err
+	}
+	if len(frames) != 0 {
 		v.releaseVideoFramesLocked(frames...)
 	}
-	return err
+	// If the journal was blocked at startup, both cleanup passes were
+	// deferred. The next successful gallery access can now finish them.
+	v.scrubDeletedVideoHistory()
+	v.recoverDetachedVideoSources()
+	return nil
 }
 
 // During startup, wait until the image deletion journals and all resumable

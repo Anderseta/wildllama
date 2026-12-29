@@ -240,20 +240,33 @@ func (v *imageService) inspectVideoSource(id string, cleanup bool) (imagegen.Vid
 	return meta.VideoSource, info, nil
 }
 
+func (j *imageJob) videoSourceID() string {
+	if j.Video == nil || j.Video.History == nil {
+		return ""
+	}
+	return j.Video.History.ID
+}
+
+func (j *imageJob) retainsVideoSource() bool {
+	return !imageTerminal(j.Status) || j.keepJobHistory() ||
+		(!j.HistoryCleared && j.PersistenceError != "" && j.videoCheckpointPath() != "")
+}
+
 func (v *imageService) releaseVideoSourceLocked(id string) {
 	if !imageSafeID(id) || v.jobHistoryError != nil {
 		return
 	}
-	f := v.sourcePath(id)
 	for _, j := range v.jobs {
-		if j.Video == nil || j.Video.History == nil || j.Video.History.ID != id {
-			continue
-		}
-		if !imageTerminal(j.Status) || j.keepJobHistory() || (!j.HistoryCleared && j.PersistenceError != "" && j.videoCheckpointPath() != "") {
+		if j.videoSourceID() == id && j.retainsVideoSource() {
 			return
 		}
 	}
-	// A detached source may still be needed by a pending or paused request.
+	v.removeDetachedVideoSource(id)
+}
+
+// Called only after checking the ID and all job references.
+func (v *imageService) removeDetachedVideoSource(id string) {
+	f := v.sourcePath(id)
 	if marker, err := os.Lstat(f + ".detached"); err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
 		return
 	}
@@ -282,9 +295,24 @@ func (v *imageService) recoverDetachedVideoSources() {
 	if err != nil {
 		return
 	}
+	// Paused jobs are exempt from history pruning. Build their ownership
+	// index once, and only when there is a detached clip to recover.
+	var retained map[string]bool
 	for _, entry := range entries {
-		if id, ok := strings.CutSuffix(entry.Name(), ".webm.detached"); ok {
-			v.releaseVideoSourceLocked(id)
+		id, ok := strings.CutSuffix(entry.Name(), ".webm.detached")
+		if !ok || !imageSafeID(id) {
+			continue
+		}
+		if retained == nil {
+			retained = make(map[string]bool)
+			for _, j := range v.jobs {
+				if source := j.videoSourceID(); source != "" && j.retainsVideoSource() {
+					retained[source] = true
+				}
+			}
+		}
+		if !retained[id] {
+			v.removeDetachedVideoSource(id)
 		}
 	}
 }

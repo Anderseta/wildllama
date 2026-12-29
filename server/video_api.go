@@ -1,9 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -84,10 +89,11 @@ func (p *videoProfile) resolveInput(mode string, voice bool) string {
 }
 
 func (p videoProfile) validate(mode string) error {
-	if err := p.VideoOptions.ValidateFor(p.runtimeProfile(mode).Profile); err != nil {
+	profile := p.runtimeProfile(mode).Profile
+	if err := p.VideoOptions.ValidateFor(profile); err != nil {
 		return err
 	}
-	if err := imagegen.ValidateProfile(p.runtimeProfile(mode).Profile); err != nil {
+	if err := imagegen.ValidateProfile(profile); err != nil {
 		return err
 	}
 	for _, path := range []string{p.Diffusion, p.Encoder, p.VAE, p.Vision, p.AudioVAE} {
@@ -465,7 +471,10 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		for _, file := range files {
 			target := imagegen.VideoComponentPath(modelsDir, recipe, file)
 			local := false
-			for _, path := range []string{configured[file.Role], target} {
+			for i, path := range []string{configured[file.Role], target} {
+				if path == "" || i == 1 && path == configured[file.Role] {
+					continue
+				}
 				if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == file.Size {
 					local = true
 					break
@@ -495,8 +504,28 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	}
 	c.JSON(200, response)
 }
+
+// Encode straight to the hash or HTTP writer without Marshal's second copy
+// of a voice sample, preview or full script history. Compact JSON escapes all
+// embedded newlines. Drop only the encoder's delimiter so the bytes still
+// match existing request fingerprints and responses.
+type videoJSONWriter struct{ io.Writer }
+
+func (w videoJSONWriter) Write(p []byte) (int, error) {
+	data := bytes.TrimSuffix(p, []byte{'\n'})
+	n, err := w.Writer.Write(data)
+	if err != nil {
+		return n, err
+	}
+	if n != len(data) {
+		return n, io.ErrShortWrite
+	}
+	return len(p), nil
+}
+
 func (s *Server) videoJobsHandler(c *gin.Context) {
 	v := s.imageService()
+	ctx := c.Request.Context()
 	jobs := make([]*imageJob, 0)
 	queueOnly := c.Query("queue") == "true"
 	requestID := c.Query("request_id")
@@ -509,6 +538,10 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 		view = jobDetail
 	}
 	v.mu.Lock()
+	if ctx.Err() != nil {
+		v.mu.Unlock()
+		return
+	}
 	for i := len(v.jobs) - 1; i >= 0; i-- {
 		if job := v.jobs[i]; isVideoJob(job) && (!job.HistoryCleared || job.VideoFile != nil) {
 			if requestID != "" && job.RequestID != requestID {
@@ -525,8 +558,12 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 		}
 	}
 	revision := v.videoRevision
-	busy := v.mediaBusyLocked()
+	busy := queueOnly && v.mediaBusyLocked()
 	v.mu.Unlock()
+	// A disconnected viewer must not consume the latest projection.
+	if ctx.Err() != nil {
+		return
+	}
 	response := gin.H{"jobs": jobs, "gallery_revision": revision}
 	if queueOnly {
 		response["queue_complete"] = requestID == ""
@@ -539,7 +576,11 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 			response["projection_id"] = requested
 		}
 	}
-	c.JSON(200, response)
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	if err := json.NewEncoder(videoJSONWriter{c.Writer}).Encode(response); err != nil {
+		_ = c.Error(err)
+		c.Abort()
+	}
 }
 
 // Retain the request identity for retries and any already published video.
@@ -649,10 +690,21 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 // Preserve both request formats. A full voice sample and storyboard can
 // exceed 1 MiB, so serialize only the format we need.
 func (req videoJobRequest) fingerprint(mode, recipe string) string {
+	h := sha256.New()
+	enc := json.NewEncoder(videoJSONWriter{h})
 	if recipe == "" {
-		return imageFingerprint([]any{"video", mode, req})
+		_ = enc.Encode([]any{"video", mode, req})
+	} else {
+		_ = enc.Encode([]any{"video", mode, recipe, req})
 	}
-	return imageFingerprint([]any{"video", mode, recipe, req})
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// The video profile is captured separately. Keep the runner settings,
+// revision and budgets by value without cloning or retaining image LoRAs.
+func videoJobConfig(config imageConfig) imageConfig {
+	config.Profiles = nil
+	return config
 }
 
 // Keep a prepared source attached through enqueue. A slow client reading the
@@ -671,7 +723,7 @@ func (v *imageService) submitVideoJob(mode, recipe string, revision []string, re
 			return 202, gin.H{"job": snapshot}
 		}
 	}
-	config := cloneImageConfig(v.config)
+	config := videoJobConfig(v.config)
 	asset, exists := v.liveImageAssetLocked(req.Asset)
 	v.mu.Unlock()
 	// Replaying an accepted request above is independent of subsequent profile edits.

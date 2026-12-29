@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -100,12 +101,29 @@ func (v *imageService) decodeVideoFile(id, path string, details bool) (storedVid
 		return r, err
 	}
 	defer f.Close()
-	// Includes the full 256 KiB script even with JSON escaping.
+	// Range requests can repeatedly read the same escaped 256 KiB script.
+	// Size one buffer from the open file, leaving room for a growth probe.
+	// Never accept just a valid prefix, including during deletion recovery.
+	info, err := f.Stat()
+	if err != nil {
+		return r, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 4<<20 {
+		return r, errors.New("tamanho de registro de vídeo inválido")
+	}
+	data := make([]byte, info.Size()+1)
+	n, err := f.ReadAt(data, 0)
+	if err != nil && err != io.EOF {
+		return r, err
+	}
+	if int64(n) != info.Size() {
+		return r, errors.New("o registro de vídeo mudou durante a leitura")
+	}
 	var target any = &r.videoRecord
 	if details {
 		target = &r
 	}
-	if err = readImageLibraryRecord(f, 4<<20, target); err != nil {
+	if err = json.Unmarshal(data[:n], target); err != nil {
 		return r, err
 	}
 	if !validVideoPath(id, r.videoRecord) {

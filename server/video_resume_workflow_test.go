@@ -7,12 +7,126 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/imagegen"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMiniMaxResumeRestoresVoiceBeforeRequeue(t *testing.T) {
+	for _, scenario := range []string{"before-first-window", "saved-window"} {
+		t.Run(scenario, func(t *testing.T) {
+			_, v, _, _, _ := newImageTestService(t)
+			v.workerStarted = true
+			job := pausedVideoFixture(v.root, "retry", "")
+			job.Video.History = nil
+			job.Generation.Profile.Width, job.Generation.Profile.Height = 64, 64
+			sample := bytes.Repeat([]byte("voice"), 15000)
+			job.voiceReference, job.VoiceDigest = sample, videoVoiceDigest(sample)
+			v.jobs = []*imageJob{job}
+			path := job.videoCheckpointPath() + ".voice"
+			require.NoError(t, job.saveResumeVoice())
+			if scenario == "saved-window" {
+				writeQueueHistoryStep(t, job)
+				job.discoverSavedStep()
+				require.Equal(t, 1, job.diskStep)
+				changed := bytes.Clone(sample)
+				changed[len(changed)-1] ^= 1
+				require.NoError(t, os.WriteFile(path, changed, 0600))
+			} else {
+				require.NoError(t, os.Remove(path))
+			}
+			require.NoError(t, v.persistJobsLocked())
+			// Memory is still usable, but a restart would lose the sample.
+			v.config.MinFreeDiskMiB = 1 << 30
+			code, _ := v.resumeVideo(job.ID)
+			require.Equal(t, 409, code)
+			require.Same(t, job, v.jobs[0])
+			require.Equal(t, "paused", job.Status)
+			require.Empty(t, v.queue)
+			require.NoFileExists(t, path+".partial")
+
+			v.config.MinFreeDiskMiB = 0
+			code, result := v.resumeVideo(job.ID)
+			require.Equal(t, 202, code, result)
+			require.Len(t, v.queue, 1)
+			data, err := os.ReadFile(filepath.Join(v.root, "jobs.json"))
+			require.NoError(t, err)
+			var saved []*imageJob
+			require.NoError(t, json.Unmarshal(data, &saved))
+			require.Len(t, saved, 1)
+			require.Equal(t, "queued", saved[0].Status)
+			require.Nil(t, saved[0].voiceReference)
+			voice, err := saved[0].resumeVoice()
+			require.NoError(t, err)
+			require.Equal(t, sample, voice)
+		})
+	}
+}
+
+func TestMiniMaxStoredVoiceBoundsAndCheckpointReserve(t *testing.T) {
+	job := pausedVideoFixture(t.TempDir(), "voice", "")
+	job.voiceReference = bytes.Repeat([]byte{1}, 640044)
+	job.VoiceDigest = videoVoiceDigest(job.voiceReference)
+	require.NoError(t, job.saveResumeVoice())
+	job.Config.MinFreeDiskMiB = 1 << 30
+	require.NoError(t, job.saveResumeVoice())
+	path := job.videoCheckpointPath()
+	require.ErrorIs(t, job.saveVoiceWithCheckpointReserve(path, 32), imagegen.ErrInsufficientDiskSpace)
+	job.voiceReference = nil
+	sample, err := job.resumeVoice()
+	require.NoError(t, err)
+	require.Len(t, sample, 640044)
+	oversized := append(sample, 0)
+	require.NoError(t, os.WriteFile(path+".voice", oversized, 0600))
+	job.VoiceDigest = videoVoiceDigest(oversized)
+	_, err = job.resumeVoice()
+	require.Error(t, err)
+}
+
+func TestMiniMaxDeferredSourceCleanupAfterDeletionRecovery(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("WILDLLAMA_IMAGES_DIR", root)
+	s := &Server{}
+	t.Cleanup(s.stopImageJobs)
+	removed := pausedVideoFixture(root, "removed", "private")
+	removed.HistoryCleared = true
+	removed.Generation.Profile.Width, removed.Generation.Profile.Height = 64, 64
+	writeQueueHistoryStep(t, removed)
+	step := removed.videoCheckpointPath()
+	require.NoError(t, os.WriteFile(step+".voice", []byte("fixture"), 0600))
+	other := pausedVideoFixture(root, "other", "shared")
+	other.HistoryCleared = true
+	active := pausedVideoFixture(root, "paused", "shared")
+	require.NoError(t, writeImageJSON(filepath.Join(root, "jobs.json"), []*imageJob{removed, other, active}))
+	private := preparedVideoFixture(t, root, "private")
+	shared := preparedVideoFixture(t, root, "shared")
+	for _, path := range []string{private, shared} {
+		require.NoError(t, os.WriteFile(path+".detached", nil, 0600))
+	}
+	journal := filepath.Join(root, "video-delete.json")
+	require.NoError(t, os.WriteFile(journal, []byte("{"), 0600))
+	v := s.imageService()
+	require.Error(t, v.recoverVideoDeletionLocked())
+	require.True(t, v.videoDeleteOpen)
+	require.FileExists(t, private)
+	require.FileExists(t, shared)
+
+	require.NoError(t, writeImageJSON(journal, videoDeletion{Token: "replay", IDs: []string{"former"}}))
+	require.NoError(t, v.recoverVideoDeletionLocked())
+	require.False(t, v.videoDeleteOpen)
+	require.NoFileExists(t, step)
+	require.NoFileExists(t, step+".voice")
+	require.Nil(t, v.jobs[0].Video)
+	require.Nil(t, v.jobs[1].Video)
+	require.True(t, v.jobs[2].canResumeVideo())
+	for _, suffix := range []string{"", ".json", ".detached"} {
+		require.NoFileExists(t, private+suffix)
+		require.FileExists(t, shared+suffix)
+	}
+}
 
 func TestMiniMaxCancelBeforeShutdownStaysCancelled(t *testing.T) {
 	_, v, router, _, _ := newImageTestService(t)

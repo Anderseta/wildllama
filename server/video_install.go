@@ -39,7 +39,7 @@ func (s *Server) videoInstallHandler(c *gin.Context) {
 		return
 	}
 	v.mu.Lock()
-	cfg := cloneImageConfig(v.config)
+	cfg := videoJobConfig(v.config)
 	v.mu.Unlock()
 	job, err := v.enqueue(&imageJob{Kind: "video_install", ModelID: packageID, RequestID: req.RequestID, Fingerprint: imageFingerprint([]string{packageID, req.RequestID}), Config: cfg, Profile: p.runtimeProfile(mode)})
 	if err != nil {

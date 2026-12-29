@@ -556,8 +556,13 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		input.VideoHistoryCache = &v.videoHistoryCache
 	}
 	budgetCtx := imagegen.WithDiskReserve(job.ctx, job.Config.MinFreeDiskMiB)
-	if err := imagegen.CheckGenerationSpace(budgetCtx, job.Config.OutputDir, job.Config.WorkDir, profile, input); err != nil {
-		return err
+	// History staging depends on the loaded checkpoint and runtime capabilities.
+	// Check resumed clips below, still before suspending any resident model.
+	deferredSpaceCheck := job.isResume && input.Video != nil && input.Video.History != nil
+	if !deferredSpaceCheck {
+		if err := imagegen.CheckGenerationSpace(budgetCtx, job.Config.OutputDir, job.Config.WorkDir, profile, input); err != nil {
+			return err
+		}
 	}
 	input.VoiceReference = job.voiceReference
 	input.ReferenceFocus = generation.ReferenceFocus
@@ -759,6 +764,11 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			if job.Video.LongResume() {
 				input.SaveVideoCheckpoint = v.longVideoSaver(job)
 			}
+		}
+	}
+	if deferredSpaceCheck {
+		if err := status.CheckGenerationSpace(budgetCtx, job.Config.OutputDir, job.Config.WorkDir, profile, input); err != nil {
+			return err
 		}
 	}
 	v.mu.Lock()
