@@ -69,6 +69,43 @@ func BenchmarkVideoQueueSnapshot(b *testing.B) {
 	}
 }
 
+func TestVideoMemoryUsesEffectiveMiniMaxHistory(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	p := defaultMiniMaxVideoProfile()
+	p.Long = &imagegen.LongVideoOptions{Enabled: true, Method: "motion", Seconds: 7, Window: 141, Overlap: 22, KeepReference: true}
+	p.History = &imagegen.VideoHistory{ID: "clip"}
+	path := preparedVideoFixture(t, svc.root, "clip")
+	require.NoError(t, writeImageJSON(path+".json", imagegen.VideoSource{ID: "clip", Frames: 48, Width: p.Width, Height: p.Height}))
+	url := "/api/videos/memory?mode=i2v&recipe=" + p.Recipe
+	get := func() map[string]any {
+		data, err := json.Marshal(p)
+		require.NoError(t, err)
+		res := imageTestHTTP(router, "POST", url, data, "application/json")
+		require.Equal(t, 200, res.Code, res.Body.String())
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(res.Body.Bytes(), &result))
+		return result
+	}
+	saved := p
+	saved.Long = &imagegen.LongVideoOptions{Enabled: true, Method: "motion", Seconds: 7, Window: 141, Overlap: 22}
+	saved.History = &imagegen.VideoHistory{ID: "other", Frames: 48, Prefix: 22}
+	job := &imageJob{Kind: "video", Status: "completed", Video: &saved.VideoOptions, ComputeBackend: "gpu",
+		Memory: &imageJobMemory{PeakRSSBytes: 444}, Generation: &imageGenerationSummary{Profile: saved.runtimeProfile("t2v")}}
+	picture := &imageJob{Kind: "video", Status: "completed", Video: &imagegen.VideoOptions{Long: p.Long}, ComputeBackend: "gpu",
+		Memory: &imageJobMemory{PeakRSSBytes: 999}, Generation: &imageGenerationSummary{Profile: p.runtimeProfile("i2v")}}
+	svc.jobs = []*imageJob{job, picture}
+	reply := get()
+	require.Equal(t, map[string]any{"frames": float64(190), "peak_rss_bytes": float64(444), "backend": "gpu"}, reply["previous_run"])
+	saved.History.Prefix = 5
+	require.NotContains(t, get(), "previous_run")
+	saved.History = nil
+	require.NotContains(t, get(), "previous_run")
+	p.History = nil
+	require.Equal(t, map[string]any{"frames": float64(168), "peak_rss_bytes": float64(999), "backend": "gpu"}, get()["previous_run"])
+	picture.ComputeBackend = "cpu"
+	require.NotContains(t, get(), "previous_run")
+}
+
 func TestWanVideoRepairsMeasuredHistoricalFailure(t *testing.T) {
 	const old = "SageAttention FP8 exige uma GPU CUDA compatível. Libere VRAM ou escolha CuTe para permitir a tentativa na CPU."
 	const measured = "execution engine cannot make enough memory available on CUDA0: need 25867.16 MB device / 29478.31 MB budget, available 11261.82 MB device / 15027.73 MB budget"

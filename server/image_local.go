@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 type imageLocalCandidate struct {
@@ -167,6 +169,7 @@ func validateImageCopy(request *imageCopyRequest) error {
 	}
 	roles := map[string]bool{}
 	loras := 0
+	text, vision := -1, -1
 	for i := range request.Components {
 		component := &request.Components[i]
 		if component.Role != "diffusion_model" && component.Role != "text_encoder" && component.Role != "vae" && component.Role != "vision_encoder" && component.Role != "lora" {
@@ -184,7 +187,7 @@ func validateImageCopy(request *imageCopyRequest) error {
 		if !filepath.IsAbs(component.Path) {
 			return errors.New("local component paths must be absolute")
 		}
-		info, err := os.Stat(component.Path)
+		info, err := filesnapshot.Stat(component.Path)
 		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 			return fmt.Errorf("%s: local component is unavailable", component.Role)
 		}
@@ -197,6 +200,12 @@ func validateImageCopy(request *imageCopyRequest) error {
 			return fmt.Errorf("%s: %s", component.Role, inspection.Hint)
 		}
 		component.supportsEditing = inspection.SupportsEditing
+		switch component.Role {
+		case "text_encoder":
+			text = i
+		case "vision_encoder":
+			vision = i
+		}
 	}
 	for _, role := range []string{"diffusion_model", "text_encoder", "vae"} {
 		if !roles[role] {
@@ -209,6 +218,8 @@ func validateImageCopy(request *imageCopyRequest) error {
 	}
 	// Component selection is authoritative; arbitrary paths in profile settings
 	// cannot silently add another adapter or replace a selected component.
+	// Validate against the local model type that will actually be published.
+	profile.ModelID = ""
 	profile.LoRAs = nil
 	for _, component := range request.Components {
 		if component.Role == "lora" {
@@ -221,6 +232,12 @@ func validateImageCopy(request *imageCopyRequest) error {
 	}
 	if err := imagegen.ValidateProfile(profile); err != nil {
 		return err
+	}
+	// An embedded visual encoder already produces both roles in the manifest.
+	// Count, copy and verify one file even when both fields were filled in.
+	if vision >= 0 && request.Components[text].supportsEditing &&
+		filesnapshot.Same(request.Components[text].info, request.Components[vision].info) {
+		request.Components = slices.Delete(request.Components, vision, vision+1)
 	}
 	request.Profile = &profile
 	return nil
@@ -276,7 +293,7 @@ func copyImageFile(ctx context.Context, source, destination string, expected os.
 		return "", 0, err
 	}
 	stable := func(info os.FileInfo) bool {
-		return info != nil && os.SameFile(before, info) && before.Size() == info.Size() && before.ModTime().Equal(info.ModTime())
+		return filesnapshot.Same(before, info)
 	}
 	if expected != nil && !stable(expected) {
 		return "", 0, errors.New("source component changed after selection")
@@ -386,6 +403,9 @@ func (v *imageService) copyLocal(job *imageJob) error {
 		info, err := os.Stat(component.Path)
 		if err != nil {
 			return err
+		}
+		if component.info != nil && !filesnapshot.Same(component.info, info) {
+			return fmt.Errorf("%s: source component changed after selection", component.Role)
 		}
 		if info.Size() < 0 || info.Size() > (1<<62)-required {
 			return errors.New("invalid image import size")

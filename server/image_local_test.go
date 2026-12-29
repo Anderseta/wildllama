@@ -56,8 +56,8 @@ func imageLocalTensorFixture(t *testing.T, path string, tensors map[string]any, 
 	require.NoError(t, os.WriteFile(path, data, 0600))
 }
 
-func TestImageLocalAsyncCopyRegistersBaseProfileAndSharedVisionWithoutGPU(t *testing.T) {
-	_, service, router, events, _ := newImageTestService(t)
+func localImageSelection(t *testing.T) []imageCopyComponent {
+	t.Helper()
 	directory := t.TempDir()
 	diffusion := filepath.Join(directory, "diffusion.gguf")
 	vae := filepath.Join(directory, "vae.gguf")
@@ -88,7 +88,53 @@ func TestImageLocalAsyncCopyRegistersBaseProfileAndSharedVisionWithoutGPU(t *tes
 		"transformer_blocks.0.attn.to_q.lora_A.default.weight": map[string]any{"dtype": "BF16", "shape": []int{1, 1}, "data_offsets": []int{0, 2}},
 		"transformer_blocks.0.attn.to_q.lora_B.default.weight": map[string]any{"dtype": "BF16", "shape": []int{1, 1}, "data_offsets": []int{2, 4}},
 	}, make([]byte, 4))
-	components := []imageCopyComponent{{Role: "diffusion_model", Path: diffusion}, {Role: "text_encoder", Path: encoder}, {Role: "vae", Path: vae}, {Role: "lora", Path: lora}}
+	return []imageCopyComponent{{Role: "diffusion_model", Path: diffusion}, {Role: "text_encoder", Path: encoder}, {Role: "vae", Path: vae}, {Role: "lora", Path: lora}}
+}
+
+func TestImageLocalExplicitSeparateVisionAndProfileValidation(t *testing.T) {
+	components := localImageSelection(t)
+	data, err := os.ReadFile(components[1].Path)
+	require.NoError(t, err)
+	vision := filepath.Join(t.TempDir(), "independent.safetensors")
+	require.NoError(t, os.WriteFile(vision, data, 0600))
+	components = append(components, imageCopyComponent{Role: "vision_encoder", Path: vision})
+	request := imageCopyRequest{Components: components}
+	require.NoError(t, validateImageCopy(&request))
+	require.Len(t, request.Components, 5, "distinct source files must remain independent")
+	profile := localImageProfile()
+	profile.ModelID, profile.Sampler = imagegen.OmniFP8RecipeID, "er_sde"
+	request.Profile = &profile
+	require.ErrorContains(t, validateImageCopy(&request), "sampler", "reject unsupported settings before copying weights")
+}
+
+func TestImageLocalCopyRejectsReplacementWhileQueued(t *testing.T) {
+	request := imageCopyRequest{Components: localImageSelection(t)}
+	require.NoError(t, validateImageCopy(&request))
+	source := request.Components[1]
+	data, err := os.ReadFile(source.Path)
+	require.NoError(t, err)
+	require.NoError(t, os.Rename(source.Path, source.Path+".original"))
+	data[len(data)-1] ^= 1
+	require.NoError(t, os.WriteFile(source.Path, data, 0600))
+	require.NoError(t, os.Chtimes(source.Path, source.info.ModTime(), source.info.ModTime()))
+	target := filepath.Join(t.TempDir(), "copy.bin")
+	_, _, err = copyImageFile(t.Context(), source.Path, target, source.info, nil)
+	require.ErrorContains(t, err, "changed after selection")
+	require.NoFileExists(t, target)
+}
+
+func TestImageLocalAsyncCopyRegistersBaseProfileAndSharedVisionWithoutGPU(t *testing.T) {
+	t.Run("automatic", func(t *testing.T) { testImageLocalCopySharedEncoder(t, false) })
+	t.Run("explicit", func(t *testing.T) { testImageLocalCopySharedEncoder(t, true) })
+}
+
+func testImageLocalCopySharedEncoder(t *testing.T, explicit bool) {
+	_, service, router, events, _ := newImageTestService(t)
+	components := localImageSelection(t)
+	if explicit {
+		// Deliberately list the visual role first.
+		components = append([]imageCopyComponent{{Role: "vision_encoder", Path: components[1].Path}}, components...)
+	}
 	body, err := json.Marshal(imageCopyRequest{Name: "Local fixture", RequestID: "local-copy", Components: components})
 	require.NoError(t, err)
 	response := imageTestHTTP(router, "POST", "/api/images/models/copy", body, "application/json")

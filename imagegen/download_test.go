@@ -97,6 +97,23 @@ func TestDownloadPreservesPartialChangedWhileWaitingForResponse(t *testing.T) {
 	}
 }
 
+func TestDownloadReceiptRequiresVerifiedFile(t *testing.T) {
+	data := modelBytes()
+	c := tinyDownload(t, data)
+	putModel(t, c.Path, data)
+	f, err := os.Open(c.Path)
+	require.NoError(t, err)
+	verified, err := f.Stat()
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	require.NoError(t, os.Rename(c.Path, c.Path+".old"))
+	data[101] ^= 1
+	putModel(t, c.Path, data)
+	require.NoError(t, os.Chtimes(c.Path, verified.ModTime(), verified.ModTime()))
+	require.Error(t, writeReceipt(c, verified))
+	require.NoFileExists(t, c.Path+".verified.json")
+}
+
 func TestDownloadPublishesOnlyAfterAppendingExpectedRange(t *testing.T) {
 	data := modelBytes()
 	for _, prefix := range []int{0, 99} {
@@ -302,6 +319,100 @@ func TestDownloadIgnoredRangeInterruptedBeforeExistingPrefix(t *testing.T) {
 	require.Equal(t, data[:99], got)
 }
 
+type stalledComponentBody struct{ calls int }
+
+func (b *stalledComponentBody) Read([]byte) (int, error) {
+	b.calls++
+	if b.calls > 100 {
+		return 0, io.EOF
+	}
+	return 0, nil
+}
+
+func TestDownloadStopsOnRepeatedEmptyReads(t *testing.T) {
+	for _, prefix := range []int{0, 99} {
+		data := modelBytes()
+		c := tinyDownload(t, data)
+		if prefix > 0 {
+			putModel(t, c.Path+".part", data[:prefix])
+		}
+		body := &stalledComponentBody{}
+		client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body), ContentLength: -1, Request: r}, nil
+		})}
+		require.ErrorIs(t, downloadComponent(t.Context(), client, "https://test.invalid", c, nil), io.ErrNoProgress)
+		got, err := os.ReadFile(c.Path + ".part")
+		require.NoError(t, err)
+		require.Equal(t, data[:prefix], got)
+		require.NoFileExists(t, c.Path)
+	}
+}
+
+func TestDownloadContinuesCappedRanges(t *testing.T) {
+	data := modelBytes()
+	c := tinyDownload(t, data)
+	putModel(t, c.Path+".part", data[:99])
+	offset, calls := 99, 0
+	client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, fmt.Sprintf("bytes=%d-", offset), r.Header.Get("Range"))
+		calls++
+		first := offset
+		offset = min(offset+1024, len(data))
+		h := make(http.Header)
+		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", first, offset-1, len(data)))
+		return &http.Response{StatusCode: 206, Header: h, Body: io.NopCloser(bytes.NewReader(data[first:offset])), ContentLength: int64(offset - first), Request: r}, nil
+	})}
+	require.NoError(t, downloadComponent(t.Context(), client, "https://test.invalid", c, nil))
+	require.Equal(t, 4, calls)
+	got, err := os.ReadFile(c.Path)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+	require.True(t, c.RecordedDownload())
+}
+
+func TestDownloadRejectsAmbiguousRange(t *testing.T) {
+	data := modelBytes()
+	for _, status := range []int{200, 206} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			c := tinyDownload(t, data)
+			putModel(t, c.Path+".part", data[:99])
+			client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				start := 0
+				if status == 206 {
+					start = 99
+					h.Add("Content-Range", "bytes 99-4095/4096")
+				}
+				h.Add("Content-Range", "bytes 0-4095/4096")
+				return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(bytes.NewReader(data[start:])), ContentLength: int64(len(data) - start), Request: r}, nil
+			})}
+			require.ErrorContains(t, downloadComponent(t.Context(), client, "https://test.invalid", c, nil), "Content-Range")
+			got, err := os.ReadFile(c.Path + ".part")
+			require.NoError(t, err)
+			require.Equal(t, data[:99], got)
+		})
+	}
+}
+
+func TestDownloadTinyRangesAreBounded(t *testing.T) {
+	data := modelBytes()
+	c := tinyDownload(t, data)
+	n := 0
+	client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
+		require.Less(t, n, 8)
+		start := n
+		n++
+		h := make(http.Header)
+		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start, len(data)))
+		return &http.Response{StatusCode: 206, Header: h, Body: io.NopCloser(bytes.NewReader(data[start:n])), ContentLength: 1, Request: r}, nil
+	})}
+	require.ErrorContains(t, downloadComponent(t.Context(), client, "https://test.invalid", c, nil), "tiny ranges")
+	require.Equal(t, 8, n)
+	got, err := os.ReadFile(c.Path + ".part")
+	require.NoError(t, err)
+	require.Equal(t, data[:n], got)
+}
+
 func TestDownloadRetainsShortContiguousRange(t *testing.T) {
 	data := modelBytes()
 	c := tinyDownload(t, data)
@@ -461,4 +572,42 @@ func TestLoRAInstallCancellationDoesNotPublishStagedAsset(t *testing.T) {
 	asset, err := installLoRA(t.Context(), root, c, nil, http.DefaultClient, "")
 	require.NoError(t, err)
 	require.True(t, asset.Ready)
+}
+
+func TestDownloadProtectsReplacementWithOriginalSizeAndTimestamp(t *testing.T) {
+	for _, prefix := range []int{99, len(modelBytes())} {
+		t.Run(fmt.Sprint(prefix), func(t *testing.T) {
+			data := modelBytes()
+			c := tinyDownload(t, data)
+			part := c.Path + ".part"
+			putModel(t, part, data[:prefix])
+			original, err := os.Stat(part)
+			require.NoError(t, err)
+			other := bytes.Clone(data[:prefix])
+			other[10] ^= 1
+			replaced := false
+			replace := func() {
+				require.NoError(t, os.Rename(part, part+".other"))
+				putModel(t, part, other)
+				require.NoError(t, os.Chtimes(part, original.ModTime(), original.ModTime()))
+				replaced = true
+			}
+			client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
+				replace()
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(data)), ContentLength: c.Size, Request: r}, nil
+			})}
+			err = downloadComponent(t.Context(), client, "https://test.invalid", c, func(p DownloadProgress) {
+				if p.Phase == "verifying" && p.Completed == 0 && !replaced {
+					replace()
+				}
+			})
+			require.True(t, replaced)
+			require.Error(t, err)
+			got, err := os.ReadFile(part)
+			require.NoError(t, err)
+			require.Equal(t, other, got)
+			require.NoFileExists(t, c.Path)
+			require.NoFileExists(t, c.Path+".verified.json")
+		})
+	}
 }

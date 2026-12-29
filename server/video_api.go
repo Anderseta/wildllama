@@ -68,6 +68,21 @@ func (p videoProfile) runtimeProfile(mode string) imageProfile {
 		OffloadToCPU: true, StageComponents: true, FlashAttention: true, VAETiling: true, MaxRAMMiB: p.RAM, VRAMReserveMiB: p.Reserve}}
 }
 
+// Imported video provides history latents instead of a separate first-frame
+// picture. Measurements and job admission must describe the same pipeline.
+func (p *videoProfile) resolveInput(mode string, voice bool) string {
+	if p.History != nil {
+		mode = "t2v"
+	}
+	if p.LongEnabled() {
+		// Ref2VA is always used for a picture with a private voice sample.
+		effective := *p.Long
+		effective.KeepReference = mode == "i2v" && (effective.KeepReference || voice)
+		p.Long = &effective
+	}
+	return mode
+}
+
 func (p videoProfile) validate(mode string) error {
 	if err := p.VideoOptions.ValidateFor(p.runtimeProfile(mode).Profile); err != nil {
 		return err
@@ -266,6 +281,7 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 			return
 		}
 	}
+	mode = p.resolveInput(mode, false)
 	if err := p.validate(mode); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -306,6 +322,15 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 			continue
 		}
 		if job.Video.LongEnabled() != p.LongEnabled() || (p.LongEnabled() && *job.Video.Long != *p.Long) {
+			continue
+		}
+		// Imported history allocates a separate RGB prefix and changes
+		// decode work. An unrelated source of the same shape can still match.
+		if a, b := job.Video.History, p.History; (a == nil) != (b == nil) ||
+			a != nil && (a.Prefix != b.Prefix || a.Include != b.Include) {
+			continue
+		}
+		if job.ComputeBackend == "cpu" && p.CPUFallbackError() != nil {
 			continue
 		}
 		previous := job.Generation.Profile
@@ -658,12 +683,11 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
-		// H3 receives video/audio latents, with no separate first-frame image.
-		mode = "t2v"
 	} else if req.Extension != nil || req.IncludeSource {
 		c.JSON(400, gin.H{"error": "faltou o vídeo de referência"})
 		return
 	}
+	mode = p.resolveInput(mode, req.VoiceReference != nil)
 	if err = p.validate(mode); err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
@@ -681,13 +705,6 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	request := imageJobRequest{RequestID: req.RequestID, Prompt: req.Prompt, NegativePrompt: req.Negative, Seed: req.Seed, InputAssetID: req.Asset}
 	p.Story = req.Story
 	p.WindowPrompts = req.WindowPrompts
-	if p.LongEnabled() {
-		// The stored job must describe what was actually sent. Ref2VA is
-		// always used for a picture accompanied by a private voice sample.
-		effective := *p.Long
-		effective.KeepReference = mode == "i2v" && (effective.KeepReference || req.VoiceReference != nil)
-		p.Long = &effective
-	}
 	probe := imagegen.Request{Video: &p.VideoOptions, Prompt: req.Prompt, NegativePrompt: req.Negative, VoiceReference: req.VoiceReference}
 	if req.Asset != "" {
 		if !exists {

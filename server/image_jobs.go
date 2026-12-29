@@ -310,10 +310,6 @@ func (v *imageService) notifyImageQueueForLocked(transfer bool) {
 	}
 }
 
-func (v *imageService) nextImageJob() (*imageJob, bool) {
-	return v.nextImageJobFor(false)
-}
-
 func (v *imageService) nextImageJobFor(transfer bool) (*imageJob, bool) {
 	v.mu.Lock()
 	for {

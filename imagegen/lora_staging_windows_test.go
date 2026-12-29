@@ -103,9 +103,13 @@ func TestManagedLoRAPinnedAcrossRunnerAttempts(t *testing.T) {
 		}
 	}
 	pin.Close()
-	tags, pin, err = prepareRunnerLoRAs(t.Context(), selection, root, job)
+	reopenedTags, pin, err := prepareRunnerLoRAs(t.Context(), selection, root, job)
 	if err != nil || pin == nil {
 		t.Fatal("failed to reopen adapter", err)
+	}
+	defer pin.Close()
+	if reopenedTags != tags {
+		t.Fatalf("adapter tag changed between jobs: %q -> %q", tags, reopenedTags)
 	}
 	info, err = pin.Stat()
 	if err != nil {
