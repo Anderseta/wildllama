@@ -52,6 +52,11 @@ func TestHuggingFaceDraftHeadIsNotASecondModelQuant(t *testing.T) {
 	files := []huggingFaceFile{
 		huggingFaceTestFile(main),
 		huggingFaceTestFile("mtp-Qwen4-Q4_K_M.gguf"),
+		huggingFaceTestFile("mtp.gguf"),
+		huggingFaceTestFile("mtp_Qwen4-Q4_K_M.gguf"),
+		huggingFaceTestFile("DFlash2.Q4_K_M.gguf"),
+		huggingFaceTestFile("Qwen4-LoRA-00001-of-00002.gguf"),
+		huggingFaceTestFile("Qwen4-LoRA-00002-of-00002.gguf"),
 		huggingFaceTestFile("MTP/Qwen4-Q4_K_M.gguf"),
 		huggingFaceTestFile("heads/DFlash2/Qwen4-Q4_K_M.gguf"),
 		huggingFaceTestFile("mmproj-Qwen4-BF16.gguf"),

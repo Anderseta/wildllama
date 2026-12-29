@@ -258,6 +258,9 @@ func searchHuggingFaceModels(ctx context.Context, params url.Values) ([]huggingF
 	target := &url.URL{Scheme: "https", Host: "huggingface.co", Path: "/api/models", RawQuery: params.Encode()}
 	var models []huggingFaceSearchModel
 	err := readHuggingFaceJSON(ctx, target, &registryOptions{}, &models)
+	if err == nil && models == nil {
+		return nil, errors.New("missing Hugging Face search results")
+	}
 	return models, err
 }
 
@@ -334,7 +337,13 @@ func (s *Server) HuggingFaceFilesHandler(c *gin.Context) {
 		if err != nil {
 			return nil, err
 		}
+		if source.Files == nil {
+			return nil, errors.New("missing Hugging Face file list")
+		}
 		catalogue := huggingFaceVariants(repository, source)
+		if source.SHA == "" && (len(catalogue.Variants) > 0 || len(catalogue.Projectors) > 0 || len(catalogue.Drafts) > 0) {
+			return nil, errors.New("missing Hugging Face GGUF repository revision")
+		}
 		if catalogue.Safetensors && !slices.ContainsFunc(catalogue.Variants, func(variant huggingFaceVariant) bool {
 			return variant.Complete
 		}) {

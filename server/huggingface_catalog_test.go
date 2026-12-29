@@ -260,6 +260,40 @@ func TestHuggingFaceExactFP8SearchAndOfficialGGUFCatalogue(t *testing.T) {
 	}
 }
 
+func TestHuggingFaceCatalogDoesNotCacheIncompleteMetadata(t *testing.T) {
+	for _, tc := range []struct{ route, bad, good string }{
+		{"/search?q=muse", "null", "[]"},
+		{"/files?repository=owner/model", `{"error":"unavailable"}`, `{"siblings":[]}`},
+		{"/files?repository=owner/model", `{"siblings":[{"rfilename":"model.gguf"}]}`, `{"siblings":[]}`},
+	} {
+		t.Run(tc.bad, func(t *testing.T) {
+			requests := 0
+			mockHuggingFaceHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if requests == 1 {
+					_, _ = io.WriteString(w, tc.bad)
+				} else {
+					_, _ = io.WriteString(w, tc.good)
+				}
+			})
+			s := &Server{}
+			router := gin.New()
+			router.GET("/search", s.HuggingFaceSearchHandler)
+			router.GET("/files", s.HuggingFaceFilesHandler)
+			for _, want := range []int{502, 200, 200} {
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest("GET", tc.route, nil))
+				if rec.Code != want {
+					t.Errorf("expected %d, got %d: %s", want, rec.Code, rec.Body)
+				}
+			}
+			if requests != 2 {
+				t.Errorf("wanted retry then cache hit, got %d metadata requests", requests)
+			}
+		})
+	}
+}
+
 func TestHuggingFaceMetadataRequiresCompleteResponses(t *testing.T) {
 	for _, status := range []int{http.StatusAccepted, http.StatusPartialContent} {
 		mockHuggingFaceHTTP(t, func(w http.ResponseWriter, r *http.Request) {

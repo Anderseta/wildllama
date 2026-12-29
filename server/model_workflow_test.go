@@ -288,6 +288,26 @@ func TestHuggingFaceMetadataCacheCancelsAbandonedFetchAndNeverCachesFailures(t *
 	}
 }
 
+func TestHuggingFaceMetadataCacheRejectsLateSuccess(t *testing.T) {
+	cache := newHuggingFaceMetadataCache()
+	data, err := cache.get(t.Context(), "late", time.Minute, func(ctx context.Context) ([]byte, error) {
+		cache.mu.Lock()
+		cache.requests["late"].cancel()
+		cache.mu.Unlock()
+		<-ctx.Done()
+		return []byte("partial"), nil
+	})
+	if !errors.Is(err, context.Canceled) || data != nil {
+		t.Fatalf("late result: %q %v", data, err)
+	}
+	data, err = cache.get(t.Context(), "late", time.Minute, func(context.Context) ([]byte, error) {
+		return []byte("new"), nil
+	})
+	if err != nil || string(data) != "new" {
+		t.Fatalf("retry: %q %v", data, err)
+	}
+}
+
 func TestHuggingFaceMetadataCacheBoundsStorageAndSeparatesRevisions(t *testing.T) {
 	cache := newHuggingFaceMetadataCache()
 	for i := range 40 {

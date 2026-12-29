@@ -98,12 +98,19 @@ func (cache *huggingFaceMetadataCache) get(ctx context.Context, key string, ttl 
 
 func (cache *huggingFaceMetadataCache) load(ctx context.Context, key string, ttl time.Duration, request *huggingFaceMetadataRequest, load func(context.Context) ([]byte, error)) {
 	data, err := load(ctx)
-	valid := err == nil && ctx.Err() == nil
+	// A later waiter may still be live when the shared lookup expires.
+	// Do not give it a partial result from a loader that ignored cancellation.
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		data = nil
+	}
 	request.cancel()
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	request.data, request.err = data, err
-	if valid && len(data) <= 2*1024*1024 {
+	if err == nil && len(data) <= 2*1024*1024 {
 		for len(cache.entries) >= 32 || cache.bytes+len(data) > huggingFaceCacheBytes {
 			var oldest string
 			var at time.Time

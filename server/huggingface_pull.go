@@ -80,13 +80,19 @@ func isHuggingFaceProjector(filename string) bool {
 // each quantization. Main models with embedded MTP also use MTP in their name.
 func isHuggingFaceDraftHead(filename string) bool {
 	dir, base := path.Split(strings.ToLower(filename))
-	return strings.HasPrefix(base, "mtp-") || strings.Contains("/"+dir, "/mtp/") ||
-		strings.HasPrefix(base, "dflash-") || strings.HasPrefix(base, "dflash2-") ||
+	if i := strings.IndexAny(base, "-_. "); i >= 0 {
+		base = base[:i]
+	}
+	return base == "mtp" || base == "dflash" || base == "dflash2" ||
+		strings.Contains("/"+dir, "/mtp/") ||
 		strings.Contains("/"+dir, "/dflash/") || strings.Contains("/"+dir, "/dflash2/")
 }
 
 func isHuggingFaceLoRA(filename string) bool {
 	base := strings.ToLower(path.Base(filename))
+	if prefix, _, _, split := splitGGUFName(base); split {
+		base = prefix + ".gguf"
+	}
 	return strings.HasSuffix(base, "-lora.gguf") || base == "lora.gguf"
 }
 
