@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"reflect"
 	"slices"
 	"time"
 
@@ -29,6 +28,7 @@ type pendingModelQueue struct {
 type pendingModelAffinity struct {
 	key, runner, draftPath                              string
 	adapterPaths, projectorPaths, draftShardPaths       []string
+	profileDraft                                        *profileDraftBinding
 	options                                             api.Runner
 	numCtxAuto, numBatchAuto, useMMapAuto, contextShift bool
 	disableJinja                                        bool
@@ -39,8 +39,14 @@ func modelAffinity(req *LlmRequest) pendingModelAffinity {
 	if m == nil {
 		return pendingModelAffinity{}
 	}
+	var draft *profileDraftBinding
+	if m.profileDraft != nil {
+		// Only the sidecar identity belongs here. The binding's base would
+		// keep the full previous model alive after it was unloaded.
+		draft = &profileDraftBinding{file: m.profileDraft.file}
+	}
 	return pendingModelAffinity{
-		key: schedulerModelKey(m), runner: m.Runner, draftPath: m.DraftPath,
+		key: schedulerModelKey(m), runner: m.Runner, draftPath: m.DraftPath, profileDraft: draft,
 		adapterPaths: m.AdapterPaths, projectorPaths: m.ProjectorPaths, draftShardPaths: m.DraftShardPaths,
 		options: req.opts.Runner, numCtxAuto: req.numCtxAuto, numBatchAuto: req.numBatchAuto,
 		useMMapAuto: req.useMMapAuto, contextShift: req.contextShift, disableJinja: req.disableJinja,
@@ -253,26 +259,13 @@ func (queue *pendingModelQueue) take(now time.Time, resident *loadedRunnerSnapsh
 }
 
 func (first *pendingModelAffinity) compatibleOptions(next *LlmRequest) bool {
-	a, b := first.options, next.opts.Runner
-	if first.numCtxAuto && next.numCtxAuto {
-		b.NumCtx = a.NumCtx
-	}
-	if first.numBatchAuto && next.numBatchAuto {
-		b.NumBatch = a.NumBatch
-	}
-	if first.useMMapAuto && b.UseMMap == nil {
-		b.UseMMap = a.UseMMap
-	}
-	if a.NumGPU < 0 && b.NumGPU < 0 {
-		a.NumGPU = -1
-		b.NumGPU = -1
-	}
 	return first.contextShift == next.contextShift &&
 		first.disableJinja == next.disableJinja &&
 		first.runner == next.model.Runner &&
-		reflect.DeepEqual(a, b) &&
 		slices.Equal(first.adapterPaths, next.model.AdapterPaths) &&
 		slices.Equal(first.projectorPaths, next.model.ProjectorPaths) &&
 		first.draftPath == next.model.DraftPath &&
-		slices.Equal(first.draftShardPaths, next.model.DraftShardPaths)
+		slices.Equal(first.draftShardPaths, next.model.DraftShardPaths) &&
+		sameProfileDraft(first.profileDraft, next.model.profileDraft) &&
+		next.canReuseSettings(first.options, 0, first.numCtxAuto, first.numBatchAuto, first.useMMapAuto)
 }

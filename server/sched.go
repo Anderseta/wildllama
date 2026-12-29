@@ -1207,9 +1207,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				launchOpts.MainGPU = nil
 				launchOpts.NumGPU = 0
 			}
-			availableForBatch := availableMemoryForBatch(systemInfo, loadGpus, launchOpts)
-			flashAttention := llm.LlamaServerFlashAttentionForOptions(loadGpus, req.opts)
-			req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, flashAttention, loadGpus)
+			availableForBatch := req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, systemInfo, loadGpus, launchOpts)
 			launchOpts.NumBatch = req.opts.NumBatch
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
 			// Sliding-window caches can depend on the physical batch. Use the
@@ -1227,7 +1225,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			// Pre-flight check: estimate whether the model fits in remaining memory.
 			// llama-server auto-detects layers based on available VRAM, so if
 			// we predict it won't fit, evict before spawning.
-			if requireFull && !policy.Exclusive && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
+			if requireFull && !policy.Exclusive && !explicitPartialGPUOffload(launchOpts, f.KV().BlockCount()) && len(s.loaded) > 0 && len(loadGpus) > 0 {
 				freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 				// Use 80% of free memory as threshold to leave headroom.
 				if predictedForLoad > memoryPercent(freeMemory, 80) {
@@ -1544,18 +1542,14 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, draft llm.Draft
 	predictionOpts := launchOpts
 	predictionOpts.NumCtx = req.opts.NumCtx
 	predictedVRAM := draft.EstimateServerVRAM(req.model.ModelPath, f, predictionOpts, numParallel).Total()
-	available := availableMemoryForBatch(systemInfo, gpus, launchOpts)
-	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttentionForOptions(gpus, req.opts), gpus)
+	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, systemInfo, gpus, launchOpts)
 	newNumBatch = req.opts.NumBatch
 	return oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, true
 }
 
-func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
-	if opts.NumGPU <= 0 || f == nil {
-		return false
-	}
-
-	return uint64(opts.NumGPU) < f.KV().BlockCount()+1
+func explicitPartialGPUOffload(opts api.Options, blockCount uint64) bool {
+	// Full offload includes the output layer after the last transformer block.
+	return opts.NumGPU > 0 && uint64(opts.NumGPU) <= blockCount
 }
 
 func effectiveLlamaServerContext(numCtx int, f *gguf.Model, numParallel int) int {
@@ -1588,12 +1582,30 @@ const (
 	llamaServerGenerationBatchLargeHeadroomPercent  = 60
 )
 
-func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveCtx int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) {
+// Return the device budget separately: host RAM can back CPU scratch, but
+// must never count as device headroom for a subsequent mmap decision.
+func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveCtx int, predictedVRAM uint64, system ml.SystemInfo, gpus []ml.DeviceInfo, launchOpts api.Options) uint64 {
+	availableVRAM := availableMemoryForBatch(system, gpus, launchOpts)
 	if !completion || !req.canFitBatch() {
-		return
+		return availableVRAM
 	}
 
-	req.opts.NumBatch = automaticGenerationBatch(effectiveCtx, req.opts.NumUbatch, predictedVRAM, availableMemory, flashAttention, gpus)
+	available := availableVRAM
+	if len(gpus) == 0 && (system.HasMemoryInfo() || system.CommitLimit > 0) {
+		// CPU-only inference, including fallback after device selection.
+		// Unknown telemetry still permits the normal automatic policy.
+		available = system.FreeMemory
+		if system.CommitLimit > 0 && (!system.HasMemoryInfo() || system.CommitAvailable < available) {
+			available = system.CommitAvailable
+		}
+		if available == 0 {
+			req.opts.NumBatch = llamaServerGenerationBatchDefault
+			return availableVRAM
+		}
+	}
+	flash := llm.LlamaServerFlashAttentionForOptions(gpus, req.opts)
+	req.opts.NumBatch = automaticGenerationBatch(effectiveCtx, req.opts.NumUbatch, predictedVRAM, available, flash, gpus)
+	return availableVRAM
 }
 
 func automaticGenerationBatch(effectiveCtx, ubatch int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) int {
@@ -1980,7 +1992,7 @@ func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api
 			"model", req.model.ModelPath,
 			"reason", reason)
 	} else if runtime.GOOS == "linux" {
-		s.maybeDisableMmapForHostPressure(req, launchOpts, systemInfo, gpus, predictedVRAM, availableVRAM)
+		s.maybeDisableMmapForHostPressure(req, launchOpts, systemInfo, gpus, blockCount, predictedVRAM, availableVRAM)
 	}
 
 	launchOpts.UseMMap = req.opts.UseMMap
@@ -1998,7 +2010,7 @@ func disableMmapDefaultReason(goos string, opts api.Options, gpus []ml.DeviceInf
 		return "windows_cuda"
 	}
 	if hasDeviceLibrary(gpus, "metal") {
-		if opts.NumGPU > 0 && blockCount > 0 && uint64(opts.NumGPU) < blockCount+1 {
+		if explicitPartialGPUOffload(opts, blockCount) {
 			return "metal_partial_offload"
 		}
 		if opts.NumGPU < 0 && predictedVRAM > 0 && availableVRAM > 0 && predictedVRAM > availableVRAM {
@@ -2029,12 +2041,12 @@ func allDevicesLibrary(gpus []ml.DeviceInfo, library string) bool {
 	return true
 }
 
-func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM, availableVRAM uint64) {
+func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, blockCount, predictedVRAM, availableVRAM uint64) {
 	modelSize := modelFileSize(req.model.modelPaths()...)
 	loadedMmapSize := s.loadedMmapModelSizeLocked()
 	placementGpus := gpusForPlacement(gpus, launchOpts)
 
-	if !disableMmapForHostPressure(runtime.GOOS, req.opts, systemInfo, placementGpus, modelSize, loadedMmapSize, predictedVRAM, availableVRAM) {
+	if !disableMmapForHostPressure(runtime.GOOS, req.opts, systemInfo, placementGpus, blockCount, modelSize, loadedMmapSize, predictedVRAM, availableVRAM) {
 		return
 	}
 
@@ -2053,7 +2065,7 @@ func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts 
 	)
 }
 
-func disableMmapForHostPressure(goos string, opts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelSize, loadedMmapSize, predictedVRAM, availableVRAM uint64) bool {
+func disableMmapForHostPressure(goos string, opts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, blockCount, modelSize, loadedMmapSize, predictedVRAM, availableVRAM uint64) bool {
 	if opts.UseMMap != nil || goos != "linux" || modelSize == 0 || !systemInfo.HasMemoryInfo() || !allDiscreteGPUs(gpus) {
 		return false
 	}
@@ -2061,7 +2073,7 @@ func disableMmapForHostPressure(goos string, opts api.Options, systemInfo ml.Sys
 	// Only back off mmap when we still expect the model to fit on discrete GPU.
 	// If VRAM is already tight, disabling mmap can make partial CPU offload
 	// worse by turning file-backed mappings into anonymous memory.
-	if predictedVRAM == 0 || availableVRAM == 0 || predictedVRAM > memoryPercent(availableVRAM, 80) {
+	if explicitPartialGPUOffload(opts, blockCount) || predictedVRAM == 0 || availableVRAM == 0 || predictedVRAM > memoryPercent(availableVRAM, 80) {
 		return false
 	}
 
@@ -2272,14 +2284,9 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool 
 	return !runner.matchesRequestLocked(req)
 }
 
-// The caller holds refMu. The same validation runs after Ping and directly
-// before reservation, closing the health-check/unload race.
-func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
-	if runner.unloaded || runner.evicting || runner.Options == nil || runner.llama == nil || req.model == nil {
-		return false
-	}
-
-	optsExisting := runner.Options.Runner
+// Apply the same replay and automatic fitting rules to queue affinity and
+// actual reuse. A queued request may not yet know the training limit.
+func (req *LlmRequest) canReuseSettings(optsExisting api.Runner, trainContext int, numCtxAuto, numBatchAuto, useMMapAuto bool) bool {
 	optsNew := req.opts.Runner
 	// A successful RAM recovery can serve the next turn without first repeating
 	// the GPU failure. A recovery request must still replace a GPU-KV runner.
@@ -2290,14 +2297,14 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 		optsExisting.NumUbatch = *optsExisting.OriginalUbatch
 		optsExisting.OriginalUbatch = nil
 	}
-	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
-	if runner.numCtxAuto && req.canFitContext() {
+	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, trainContext)
+	if numCtxAuto && req.canFitContext() {
 		optsNew.NumCtx = optsExisting.NumCtx
 	}
-	if runner.numBatchAuto && req.canFitBatch() {
+	if numBatchAuto && req.canFitBatch() {
 		optsNew.NumBatch = optsExisting.NumBatch
 	}
-	if runner.useMMapAuto && optsNew.UseMMap == nil {
+	if useMMapAuto && optsNew.UseMMap == nil {
 		optsNew.UseMMap = optsExisting.UseMMap
 	}
 	// The stored value is the requested placement, before native fitting.
@@ -2306,6 +2313,15 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 	if optsExisting.NumGPU < 0 && optsNew.NumGPU < 0 {
 		optsExisting.NumGPU = -1
 		optsNew.NumGPU = -1
+	}
+	return reflect.DeepEqual(optsExisting, optsNew)
+}
+
+// The caller holds refMu. The same validation runs after Ping and directly
+// before reservation, closing the health-check/unload race.
+func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
+	if runner.unloaded || runner.evicting || runner.Options == nil || runner.llama == nil || req.model == nil {
+		return false
 	}
 
 	contextShift := req.contextShift
@@ -2319,8 +2335,8 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 	loaded := runner.model.Load()
 	if loaded == nil ||
 		loaded.IsMLX() != req.model.IsMLX() ||
-		!reflect.DeepEqual(loaded.AdapterPaths, req.model.AdapterPaths) || // have the adapters changed?
-		!reflect.DeepEqual(loaded.ProjectorPaths, req.model.ProjectorPaths) || // have the projectors changed?
+		!slices.Equal(loaded.AdapterPaths, req.model.AdapterPaths) ||
+		!slices.Equal(loaded.ProjectorPaths, req.model.ProjectorPaths) ||
 		loaded.DraftPath != req.model.DraftPath || !slices.Equal(loaded.DraftShardPaths, req.model.DraftShardPaths) ||
 		!sameProfileDraft(loaded.profileDraft, req.model.profileDraft) {
 		return false
@@ -2330,7 +2346,7 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 		// Use the original values before the GGUF auto-placement adjustments.
 		return runner.Options.NumCtx == req.opts.NumCtx && (runner.Options.NumGPU == 0) == (req.opts.NumGPU == 0)
 	}
-	return reflect.DeepEqual(optsExisting, optsNew)
+	return req.canReuseSettings(runner.Options.Runner, runner.trainContext, runner.numCtxAuto, runner.numBatchAuto, runner.useMMapAuto)
 }
 
 // Free memory reporting on GPUs can lag for a while even after the runner

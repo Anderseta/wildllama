@@ -102,12 +102,17 @@ func prefillMemoryRecovery(opts api.Options, err error, mem api.RuntimeMemory, s
 		return opts, false
 	}
 	msg := strings.ToLower(err.Error())
-	pool := strings.Contains(msg, "cuda compute pool exhausted") ||
+	// ggml_cuda_alloc_buffer reports cudaMalloc's own error after exhausting
+	// the workspace fallback. Other cudaMalloc errors are not evidence of OOM.
+	cuda := strings.Contains(msg, "cuda error: out of memory") ||
+		strings.Contains(msg, "cudamalloc failed: out of memory") ||
+		strings.Contains(msg, "cuda compute pool exhausted") ||
 		strings.Contains(msg, "gpu memory budget exhausted while growing compute pool") ||
 		strings.Contains(msg, "gpu memory budget exhausted while growing cuda vmm compute pool")
+	// A reserve warning by itself is informational. Only a denied reservation
+	// or explicit KV failure warrants moving the full cache to host memory.
 	kv := strings.Contains(msg, "kv growth: cannot commit ") || strings.Contains(msg, "out of memory while expanding kv") ||
-		!pool && strings.Contains(msg, "kv growth: keeping ")
-	cuda := pool || strings.Contains(msg, "cuda error: out of memory")
+		!cuda && strings.Contains(msg, "kv growth: keeping ") && strings.Contains(msg, "allocation denied:")
 	if !kv && !cuda {
 		return opts, false
 	}

@@ -85,6 +85,7 @@ func TestPrefillRecoveryUsesSmallerWorkspaceWhenWholeCacheCannotFit(t *testing.T
 		"KV growth: cannot commit 59904 cells within GPU and host memory budgets",
 		"Out of memory while expanding KV cache within GPU and host memory budgets.",
 		"chat stream ended without a completion marker: CUDA error: out of memory",
+		"Compute error.\nggml_cuda_alloc_buffer: allocating 512.00 MiB on device 0: cudaMalloc failed: out of memory",
 	} {
 		next, ok := prefillMemoryRecovery(opts, errors.New(message), mem, system, "", llm.PrefillState{Microbatch: 256})
 		if !ok || next.NumCtx != opts.NumCtx || next.NumBatch != 512 || next.NumUbatch != 64 || next.HostKVRecovery || *next.OriginalUbatch != 256 {
@@ -105,8 +106,10 @@ func TestPrefillRecoveryUsesSmallerWorkspaceWhenWholeCacheCannotFit(t *testing.T
 			t.Fatal("different profile reused fallback")
 		}
 	}
-	if _, ok := prefillMemoryRecovery(opts, errors.New("model compute failed: Compute error."), mem, system, "", llm.PrefillState{Microbatch: 256}); ok {
-		t.Fatal("unrelated compute error replayed")
+	for _, message := range []string{"model compute failed: Compute error.", "cudaMalloc failed: invalid argument"} {
+		if _, ok := prefillMemoryRecovery(opts, errors.New(message), mem, system, "", llm.PrefillState{Microbatch: 256}); ok {
+			t.Fatalf("unrelated compute error replayed: %s", message)
+		}
 	}
 }
 
@@ -117,10 +120,19 @@ func TestPrefillRecoveryPreservesLivePlacementAcrossTurns(t *testing.T) {
 	system := ml.SystemInfo{FreeMemory: 12 << 30}
 	kv := errors.New("KV growth: cannot commit 10240 cells within GPU and host memory budgets")
 	const warning = "KV growth: keeping 128 MiB for measured transient allocations\n"
+	withWarning := llm.PrefillState{Microbatch: 512}
+	if _, ok := prefillMemoryRecovery(opts, errors.New(warning+"cudaMalloc failed: invalid argument"), mem, system, "", withWarning); ok {
+		t.Fatal("margin warning was mistaken for a KV failure")
+	}
+	denial := errors.New(warning + "ggml_cuda_memory_reservation: GPU 0 allocation denied: request 2.00 MiB")
+	if next, ok := prefillMemoryRecovery(opts, denial, mem, system, "", withWarning); !ok || !next.HostKVRecovery {
+		t.Fatal("denied KV reservation lost the host recovery path")
+	}
 	for _, message := range []string{
 		"GPU memory budget exhausted while growing compute pool",
 		"GPU memory budget exhausted while growing CUDA VMM compute pool",
 		warning + "CUDA compute pool exhausted its device and host memory budgets",
+		warning + "ggml_cuda_alloc_buffer: allocating 512.00 MiB on device 0: cudaMalloc failed: out of memory",
 	} {
 		err := errors.New(message)
 		for _, onHost := range []bool{true, false} {
@@ -213,7 +225,7 @@ func TestRecoveryKeepsAutomaticContextForNextTurn(t *testing.T) {
 		if req.opts.NumBatch != 256 || !req.numBatchAuto {
 			t.Errorf("recovery lost the constrained automatic batch: batch=%d auto=%t", req.opts.NumBatch, req.numBatchAuto)
 		}
-		req.applyAutomaticGenerationBatch(true, 32768, 1<<30, 16<<30, ml.FlashAttentionEnabled, nil)
+		req.applyAutomaticGenerationBatch(true, 32768, 1<<30, ml.SystemInfo{FreeMemory: 16 << 30}, nil, req.opts)
 		if req.opts.NumBatch != 256 {
 			t.Errorf("recovery enlarged a constrained batch after memory exhaustion: %d", req.opts.NumBatch)
 		}

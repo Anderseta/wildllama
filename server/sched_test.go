@@ -1862,14 +1862,22 @@ func TestDisableMmapForHostPressure(t *testing.T) {
 		TotalMemory: 100 * format.GigaByte,
 		FreeMemory:  50 * format.GigaByte,
 	}
-	require.True(t, disableMmapForHostPressure("linux", api.Options{}, ml.SystemInfo{TotalMemory: systemInfo.TotalMemory}, gpus, 1, 0, 3, 10))
-	require.False(t, disableMmapForHostPressure("linux", api.Options{}, ml.SystemInfo{}, gpus, 1, 0, 3, 10))
+	const blocks = 32
+	require.True(t, disableMmapForHostPressure("linux", api.Options{}, ml.SystemInfo{TotalMemory: systemInfo.TotalMemory}, gpus, blocks, 1, 0, 3, 10))
+	require.False(t, disableMmapForHostPressure("linux", api.Options{}, ml.SystemInfo{}, gpus, blocks, 1, 0, 3, 10))
+
+	for _, layers := range []int{-1, 1, blocks, blocks + 1} {
+		opts := api.Options{Runner: api.Runner{NumGPU: layers}}
+		disable := disableMmapForHostPressure("linux", opts, systemInfo, gpus, blocks, 60*format.GigaByte, 0, 30*format.GigaByte, 80*format.GigaByte)
+		require.Equal(t, layers < 0 || layers > blocks, disable, "num_gpu=%d should preserve mmap for host weights", layers)
+	}
 
 	require.True(t, disableMmapForHostPressure(
 		"linux",
 		api.Options{},
 		systemInfo,
 		gpus,
+		blocks,
 		20*format.GigaByte,
 		25*format.GigaByte,
 		30*format.GigaByte,
@@ -1882,6 +1890,7 @@ func TestDisableMmapForHostPressure(t *testing.T) {
 		api.Options{Runner: api.Runner{UseMMap: &useMmap}},
 		systemInfo,
 		gpus,
+		blocks,
 		20*format.GigaByte,
 		25*format.GigaByte,
 		30*format.GigaByte,
@@ -1893,6 +1902,7 @@ func TestDisableMmapForHostPressure(t *testing.T) {
 		api.Options{},
 		systemInfo,
 		gpus,
+		blocks,
 		20*format.GigaByte,
 		25*format.GigaByte,
 		30*format.GigaByte,
@@ -1906,6 +1916,7 @@ func TestDisableMmapForHostPressure(t *testing.T) {
 		api.Options{},
 		systemInfo,
 		igpu,
+		blocks,
 		20*format.GigaByte,
 		25*format.GigaByte,
 		30*format.GigaByte,
@@ -1917,6 +1928,7 @@ func TestDisableMmapForHostPressure(t *testing.T) {
 		api.Options{},
 		systemInfo,
 		gpus,
+		blocks,
 		20*format.GigaByte,
 		25*format.GigaByte,
 		70*format.GigaByte,

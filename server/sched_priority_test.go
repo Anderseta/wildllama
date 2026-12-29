@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -92,6 +94,79 @@ func TestSchedulerAffinityReleasesPreviousModel(t *testing.T) {
 	next := priorityFixture(t.Context(), "A", false, now)
 	next.model.AdapterPaths = []string{"adapter"}
 	require.True(t, queue.previous.compatibleOptions(next))
+}
+
+func TestSchedulerGroupingRequiresTheSameProfileDraft(t *testing.T) {
+	now := time.Now()
+	path := filepath.Join(t.TempDir(), "draft-mtp.gguf")
+	request := func() *LlmRequest {
+		req := priorityFixture(t.Context(), "A", false, now)
+		req.model.DraftPath = path
+		f, err := os.Open(path)
+		require.NoError(t, err)
+		info, err := f.Stat()
+		require.NoError(t, f.Close())
+		require.NoError(t, err)
+		req.model.profileDraft = &profileDraftBinding{base: &Model{ModelPath: "A"}, file: info}
+		return req
+	}
+	require.NoError(t, os.WriteFile(path, []byte("v1"), 0600))
+	var queue pendingModelQueue
+	base := func() weak.Pointer[Model] {
+		previous := request()
+		queue.previous = modelAffinity(previous)
+		return weak.Make(previous.model.profileDraft.base)
+	}()
+	runtime.GC()
+	require.Nil(t, base.Value(), "affinity must not retain the model through its draft")
+	matching := request()
+	require.True(t, queue.previous.compatibleOptions(matching))
+	timeStamp := matching.model.profileDraft.file.ModTime()
+	require.NoError(t, os.Rename(path, path+".old"))
+	require.NoError(t, os.WriteFile(path, []byte("v2"), 0600))
+	require.NoError(t, os.Chtimes(path, timeStamp, timeStamp))
+	changed := request()
+	oldest := priorityFixture(t.Context(), "B", false, now)
+	queue.requests = []*LlmRequest{oldest, changed, matching}
+	resident := &loadedRunnerSnapshot{byKey: map[string]*runnerRef{"A": {}}}
+	require.Same(t, oldest, queue.take(now, resident), "a draft reload must not overtake a waiting model")
+}
+
+func TestSchedulerGroupingPreservesRecoveredPromptDimensions(t *testing.T) {
+	now := time.Now()
+	recovering := func() *LlmRequest {
+		req := priorityFixture(t.Context(), "A", false, now)
+		req.numCtxAuto, req.numBatchAuto = true, true
+		req.opts.HostKVRecovery = true
+		return req
+	}
+	previous := modelAffinity(recovering())
+	next := recovering()
+	require.True(t, previous.compatibleOptions(next))
+	next.opts.NumCtx *= 2
+	require.False(t, previous.compatibleOptions(next), "a prepared prompt cannot use a different context")
+	next = recovering()
+	next.opts.NumBatch /= 2
+	require.False(t, previous.compatibleOptions(next), "recovery keeps the admitted batch")
+}
+
+func TestSchedulerGroupingAndReuseAgreeAfterRecovery(t *testing.T) {
+	now := time.Now()
+	loaded := priorityFixture(t.Context(), "A", false, now)
+	loaded.opts.HostKVRecovery = true
+	physical := loaded.opts.NumUbatch
+	loaded.opts.OriginalUbatch, loaded.opts.NumUbatch = &physical, 32
+	previous := modelAffinity(loaded)
+	runner := &runnerRef{Options: &loaded.opts, llama: &mockLlm{}, contextShift: true}
+	runner.model.Store(loaded.model)
+
+	next := priorityFixture(t.Context(), "A", false, now)
+	next.model.AdapterPaths, next.model.ProjectorPaths = []string{}, []string{}
+	require.True(t, previous.compatibleOptions(next))
+	require.True(t, runner.matchesRequestLocked(next))
+	next.opts.NumUbatch = 128
+	require.False(t, previous.compatibleOptions(next))
+	require.False(t, runner.matchesRequestLocked(next))
 }
 
 func TestSchedulerGroupingNeverChangesMemoryDraftOrAdapterRequirements(t *testing.T) {

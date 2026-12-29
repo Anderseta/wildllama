@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strconv"
 	"testing"
@@ -13,6 +14,45 @@ import (
 	"github.com/ollama/ollama/ml"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSchedulerCPUBatchRespectsHostHeadroom(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name           string
+		system         ml.SystemInfo
+		explicit, want int
+	}{
+		{"no telemetry", ml.SystemInfo{}, 0, 2048},
+		{"ample RAM", ml.SystemInfo{FreeMemory: 64 * gib}, 0, 2048},
+		{"low RAM", ml.SystemInfo{FreeMemory: gib / 4, FreeSwap: 64 * gib}, 0, 512},
+		{"exhausted RAM", ml.SystemInfo{TotalMemory: 64 * gib}, 0, 512},
+		{"low commit", ml.SystemInfo{FreeMemory: 48 * gib, CommitLimit: 64 * gib, CommitAvailable: gib / 4}, 0, 512},
+		{"exhausted commit", ml.SystemInfo{CommitLimit: 64 * gib}, 0, 512},
+		{"explicit batch", ml.SystemInfo{TotalMemory: 64 * gib}, 1024, 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := InitScheduler(t.Context())
+			stop := errors.New("stop before loading")
+			var batch int
+			s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+				batch = opts.NumBatch
+				return nil, stop
+			}
+			scenario := newScenarioRequestWithContext(t, t.Context(), "cpu", 0, nil, nil, 65536)
+			defer scenario.ctxDone()
+			req := scenario.req
+			req.opts.NumCtx, req.opts.NumGPU = 65536, 0
+			req.numBatchAuto = tc.explicit == 0
+			if !req.numBatchAuto {
+				req.opts.NumBatch = tc.explicit
+			}
+			require.False(t, s.load(req, tc.system, nil, false))
+			require.Len(t, req.errCh, 1)
+			require.ErrorIs(t, <-req.errCh, stop)
+			require.Equal(t, tc.want, batch)
+		})
+	}
+}
 
 func TestSchedulerPlacementReservesConfiguredVRAM(t *testing.T) {
 	const gib = 1 << 30
@@ -119,7 +159,8 @@ func TestSchedulerBatchUsesEffectiveBudgetWithoutFlash(t *testing.T) {
 			gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: test.free, TotalMemory: test.total}}
 			req := &LlmRequest{numBatchAuto: true}
 			req.opts.GPUVRAMLimitMiB = &test.limit
-			req.applyAutomaticGenerationBatch(true, test.ctx, 0, availableMemoryForBatch(ml.SystemInfo{}, gpus, req.opts), ml.FlashAttentionDisabled, gpus)
+			req.opts.RunnerEnv = map[string]string{"OLLAMA_FLASH_ATTENTION": "0"}
+			req.applyAutomaticGenerationBatch(true, test.ctx, 0, ml.SystemInfo{}, gpus, req.opts)
 			require.Equal(t, test.want, req.opts.NumBatch)
 		})
 	}
@@ -128,11 +169,11 @@ func TestSchedulerBatchUsesEffectiveBudgetWithoutFlash(t *testing.T) {
 func TestSchedulerAutomaticBatchBudgetsPhysicalScratch(t *testing.T) {
 	req := &LlmRequest{numBatchAuto: true}
 	req.opts.NumUbatch = 256
-	req.applyAutomaticGenerationBatch(true, 65536, 1<<30, 3<<30, ml.FlashAttentionEnabled, nil)
+	req.applyAutomaticGenerationBatch(true, 65536, 1<<30, ml.SystemInfo{FreeMemory: 3 << 30}, nil, req.opts)
 	require.Equal(t, 2048, req.opts.NumBatch)
 	require.Equal(t, 256, req.opts.NumUbatch)
 	req.opts.NumUbatch = 2048
-	req.applyAutomaticGenerationBatch(true, 65536, 1<<30, 3<<30, ml.FlashAttentionEnabled, nil)
+	req.applyAutomaticGenerationBatch(true, 65536, 1<<30, ml.SystemInfo{FreeMemory: 3 << 30}, nil, req.opts)
 	require.Equal(t, 1024, req.opts.NumBatch)
 }
 
