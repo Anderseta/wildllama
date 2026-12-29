@@ -18,6 +18,7 @@ import (
 	"github.com/ollama/ollama/api"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/modelref"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
@@ -365,20 +366,30 @@ func (c *modelShowCache) cloudSnapshot(key modelShowCloudKey) (*api.ShowResponse
 	return resp, true
 }
 
+// Startup and cold lookups must not overwrite an entry installed in flight.
 func (c *modelShowCache) setCloud(key modelShowCloudKey, resp *api.ShowResponse) {
+	c.replaceCloud(key, nil, resp)
+}
+
+func (c *modelShowCache) replaceCloud(key modelShowCloudKey, previous, resp *api.ShowResponse) {
 	c.mu.RLock()
 	limit := c.maxBytes
 	c.mu.RUnlock()
 	cost, fits := modelShowResponseBytes(resp, limit-len(key.Model)-128)
-	cost += len(key.Model) + 128
-	var response *api.ShowResponse
-	if fits {
-		response = cloneShowResponse(resp)
+	if !fits || resp == nil {
+		return
 	}
+	cost += len(key.Model) + 128
+	response := cloneShowResponse(resp)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Published responses are immutable. Pointer equality identifies exactly
+	// the entry being refreshed, including if it was evicted and reinserted.
+	if c.cloud[key] != previous || cost > c.maxBytes || c.maxEntries <= 0 {
+		return
+	}
 	c.removeCloudLocked(key)
-	if !fits || response == nil || !c.reserveLocked(cost) {
+	if !c.reserveLocked(cost) {
 		return
 	}
 	c.clock++
@@ -411,17 +422,12 @@ func (c *modelShowCache) endCloudReadRefresh(key modelShowCloudKey) {
 	c.mu.Unlock()
 }
 
-// triggerCloudRefreshOnRead starts the revalidation side of SWR. The refresh
-// uses context.WithoutCancel so a completed client request does not cancel the
-// cache update it initiated.
+// triggerCloudRefreshOnRead starts the revalidation side of SWR.
 func (c *modelShowCache) triggerCloudRefreshOnRead(ctx context.Context, key modelShowCloudKey) {
 	if !c.beginCloudReadRefresh(key) {
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx = context.WithoutCancel(ctx)
+	ctx = cacheRefreshContext(ctx)
 
 	slog.Debug("triggering model show cloud refresh on read", "model", key.Model, "verbose", key.Verbose)
 	go func() {
@@ -429,6 +435,7 @@ func (c *modelShowCache) triggerCloudRefreshOnRead(ctx context.Context, key mode
 
 		if err := c.refreshCloud(ctx, key); err != nil {
 			switch {
+			case errors.Is(err, context.Canceled):
 			case errors.Is(err, errModelShowNoCloud):
 				slog.Debug("skipping model show cloud read refresh because cloud is disabled", "model", key.Model)
 			default:
@@ -446,12 +453,18 @@ func (c *modelShowCache) refreshCloud(ctx context.Context, key modelShowCloudKey
 		return errModelShowNoCloud
 	}
 
+	c.mu.RLock()
+	previous := c.cloud[key]
+	c.mu.RUnlock()
+	if previous == nil {
+		return nil
+	}
 	resp, err := c.fetchCloudShow(ctx, key.Model, key.Verbose)
 	if err != nil {
 		return err
 	}
 
-	c.setCloud(key, resp)
+	c.replaceCloud(key, previous, resp)
 	return nil
 }
 
@@ -550,15 +563,20 @@ func (c *modelShowCache) fetchCloudShow(ctx context.Context, modelName string, v
 		Verbose: verbose,
 	}
 
-	var resp api.ShowResponse
+	var resp struct {
+		*api.ShowResponse
+		Error string `json:"error"`
+	}
 	if err := c.doCloudJSON(ctx, http.MethodPost, "/api/show", payload, &resp); err != nil {
 		return nil, err
 	}
-
+	if resp.ShowResponse == nil || resp.Error != "" {
+		return nil, errors.New("cloud show response missing valid model metadata")
+	}
 	if resp.ModelInfo == nil {
 		resp.ModelInfo = map[string]any{}
 	}
-	return &resp, nil
+	return resp.ShowResponse, nil
 }
 
 // doCloudJSON is the cache's direct cloud client. It mirrors the cloud proxy's
@@ -605,18 +623,21 @@ func (c *modelShowCache) doCloudJSON(ctx context.Context, method, path string, p
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode >= http.StatusBadRequest {
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return modelShowStatusError(resp, data)
 	}
-
-	if out == nil {
-		return nil
+	if len(resp.Header.Values("Content-Range")) != 0 {
+		return errors.New("partial cloud model metadata")
 	}
-	return json.Unmarshal(data, out)
+	// Bound the decoded body (including compressed responses) before
+	// charging the separately computed in-memory cost to the shared cache.
+	limited := &io.LimitedReader{R: resp.Body, N: modelShowCacheMaxBytes + 1}
+	err = streamio.NewDecoder(limited).DecodeOne(reqCtx, out, "cloud model metadata")
+	if limited.N == 0 {
+		return errors.New("cloud model metadata exceeds cache budget")
+	}
+	return err
 }
 
 // modelShowStatusError preserves the important error shape from cloud

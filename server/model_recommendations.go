@@ -19,9 +19,23 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/streamio"
 )
 
 const modelRecommendationsURL = "https://ollama.com/api/experimental/model-recommendations"
+const maxRecommendationsBytes = 8 << 20
+
+// A partial HTTP reply or a second document must never replace a usable
+// local catalog. Apply the same byte budget when reopening the snapshot.
+func readRecommendations(r io.Reader) (api.ModelRecommendationsResponse, error) {
+	var payload api.ModelRecommendationsResponse
+	body := &io.LimitedReader{R: r, N: maxRecommendationsBytes + 1}
+	err := streamio.NewDecoder(body).DecodeOne(context.Background(), &payload, "model recommendations")
+	if body.N == 0 {
+		return api.ModelRecommendationsResponse{}, errors.New("recommendations exceed 8 MiB")
+	}
+	return payload, err
+}
 
 var (
 	modelRecommendationsRefreshInterval     = 4 * time.Hour
@@ -130,10 +144,7 @@ func (c *modelRecommendationsCache) triggerRefreshOnRead(ctx context.Context) {
 	if !c.beginReadRefresh() {
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx = context.WithoutCancel(ctx)
+	ctx = cacheRefreshContext(ctx)
 
 	slog.Debug("triggering model recommendations refresh on read")
 	go func() {
@@ -141,6 +152,7 @@ func (c *modelRecommendationsCache) triggerRefreshOnRead(ctx context.Context) {
 
 		if err := c.refresh(ctx); err != nil {
 			switch {
+			case errors.Is(err, context.Canceled):
 			case errors.Is(err, errModelRecommendationsNoCloud):
 				slog.Debug("skipping model recommendations read refresh because cloud is disabled")
 			default:
@@ -212,13 +224,19 @@ func (c *modelRecommendationsCache) refresh(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= http.StatusBadRequest {
+	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	if len(resp.Header.Values("Content-Range")) != 0 {
+		return errors.New("partial model recommendations response")
+	}
 
-	var payload api.ModelRecommendationsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	payload, err := readRecommendations(resp.Body)
+	if err != nil {
+		return err
+	}
+	if err := reqCtx.Err(); err != nil {
 		return err
 	}
 
@@ -242,7 +260,7 @@ func (c *modelRecommendationsCache) loadSnapshot() {
 		return
 	}
 
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("failed to read model recommendations snapshot", "path", path, "error", err)
@@ -252,8 +270,9 @@ func (c *modelRecommendationsCache) loadSnapshot() {
 		return
 	}
 
-	var snap api.ModelRecommendationsResponse
-	if err := json.Unmarshal(data, &snap); err != nil {
+	defer f.Close()
+	snap, err := readRecommendations(f)
+	if err != nil {
 		slog.Warn("failed to parse model recommendations snapshot", "path", path, "error", err)
 		return
 	}
@@ -277,6 +296,9 @@ func (c *modelRecommendationsCache) persistSnapshot(recs []api.ModelRecommendati
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
+	}
+	if len(data) > maxRecommendationsBytes {
+		return errors.New("recommendations snapshot exceeds 8 MiB")
 	}
 	// Repeated reads can trigger a refresh every few seconds. Compare the
 	// actual file so a removed snapshot or failed write is repaired on retry.

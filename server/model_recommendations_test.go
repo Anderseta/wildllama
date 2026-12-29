@@ -189,6 +189,29 @@ func TestModelRecommendationsCacheRefreshErrorCasesPreserveCurrentData(t *testin
 			errSubstr: "status 500: upstream broken",
 		},
 		{
+			name: "trailing document",
+			transport: func(*http.Request) (*http.Response, error) {
+				return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"unexpected","description":"no"}]} {}`), nil
+			},
+			errSubstr: "unexpected data",
+		},
+		{
+			name: "partial payload",
+			transport: func(*http.Request) (*http.Response, error) {
+				return jsonHTTPResponse(http.StatusPartialContent, `{"recommendations":[{"model":"unexpected","description":"no"}]}`), nil
+			},
+			errSubstr: "status 206",
+		},
+		{
+			name: "partial range on success",
+			transport: func(*http.Request) (*http.Response, error) {
+				r := jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"unexpected","description":"no"}]}`)
+				r.Header = http.Header{"Content-Range": []string{"bytes 0-64/300"}}
+				return r, nil
+			},
+			errSubstr: "partial model recommendations",
+		},
+		{
 			name: "invalid json payload",
 			transport: func(*http.Request) (*http.Response, error) {
 				return jsonHTTPResponse(http.StatusOK, "{"), nil
