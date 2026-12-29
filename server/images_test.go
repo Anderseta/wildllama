@@ -1268,14 +1268,14 @@ func TestPullModelManifest(t *testing.T) {
 	}{
 		{
 			name: "pretty printed",
-			manifest: `{  "schemaVersion": 2,  "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
-  "config": { "digest": "sha256:abc", "mediaType": "application/vnd.docker.container.image.v1+json", "size": 50 },
-  "layers": [{ "digest": "sha256:t1", "mediaType": "application/vnd.ollama.image.tensor", "size": 1024, "name": "model.weight" }]
-}`,
+			manifest: fmt.Sprintf(`{  "schemaVersion": 2,  "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+  "config": { "digest": "sha256:%064x", "mediaType": "application/vnd.docker.container.image.v1+json", "size": 50 },
+  "layers": [{ "digest": "sha256:%064x", "mediaType": "application/vnd.ollama.image.tensor", "size": 1024, "name": "model.weight" }]
+}`, 0xabc, 0x123),
 		},
 		{
 			name:     "non-standard field order",
-			manifest: `{"layers":[{"size":999,"digest":"sha256:def","mediaType":"application/vnd.ollama.image.model"}],"schemaVersion":2,"config":{"size":50,"digest":"sha256:abc","mediaType":"application/vnd.docker.container.image.v1+json"},"mediaType":"application/vnd.docker.distribution.manifest.v2+json"}`,
+			manifest: fmt.Sprintf(`{"layers":[{"size":999,"digest":"sha256:%064x","mediaType":"application/vnd.ollama.image.model"}],"schemaVersion":2,"config":{"size":50,"digest":"sha256:%064x","mediaType":"application/vnd.docker.container.image.v1+json"},"mediaType":"application/vnd.docker.distribution.manifest.v2+json"}`, 0xdef, 0xabc),
 		},
 	}
 
@@ -1712,7 +1712,7 @@ func TestCancelledTensorPullSurvivesPruneUntilPublication(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	err = pullWithTransfer(ctx, n, layers, payload, &registryOptions{}, func(p api.ProgressResponse) {
+	err = pullWithTransfer(ctx, n, layers, payload, "", &registryOptions{}, func(p api.ProgressResponse) {
 		if p.Status == "writing manifest" {
 			cancel()
 		}
@@ -1726,7 +1726,7 @@ func TestCancelledTensorPullSurvivesPruneUntilPublication(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("cleanup removed reusable tensor: %v", err)
 	}
-	if err := pullWithTransfer(t.Context(), n, layers, payload, &registryOptions{}, func(api.ProgressResponse) {}); err != nil {
+	if err := pullWithTransfer(t.Context(), n, layers, payload, "", &registryOptions{}, func(api.ProgressResponse) {}); err != nil {
 		t.Fatal(err)
 	}
 	if pins, err := manifest.DownloadPinnedBlobs(); err != nil || len(pins) != 0 {

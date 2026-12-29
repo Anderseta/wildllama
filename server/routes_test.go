@@ -1465,7 +1465,15 @@ func casingShuffle(s string) string {
 func TestManifestCaseSensitivity(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
+	config, err := manifest.NewLayer(strings.NewReader("{}"), manifest.MediaTypeImageConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/manifests/") {
+			json.NewEncoder(w).Encode(manifest.Manifest{SchemaVersion: 2, Config: config})
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		io.WriteString(w, `{}`) //nolint:errcheck
 	}))

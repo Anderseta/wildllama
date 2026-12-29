@@ -185,7 +185,7 @@ func TestCancelledPullDoesNotPublishModelAfterDownload(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	ctx, cancel := context.WithCancel(t.Context())
 	name := model.ParseName("owner/model")
-	err := pullWithTransfer(ctx, name, nil, []byte(`{"schemaVersion":2,"layers":[]}`), &registryOptions{}, func(progress api.ProgressResponse) {
+	err := pullWithTransfer(ctx, name, nil, []byte(`{"schemaVersion":2,"layers":[]}`), "", &registryOptions{}, func(progress api.ProgressResponse) {
 		if progress.Status == "writing manifest" {
 			cancel()
 		}

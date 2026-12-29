@@ -1317,7 +1317,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 
 	// Use fast transfer for models with tensor layers (many small blobs)
 	if hasTensorLayers(layers) {
-		if err := pullWithTransfer(ctx, n, layers, manifestData, regOpts, fn); err != nil {
+		if err := pullWithTransfer(ctx, n, layers, manifestData, selectedChildDigest, regOpts, fn); err != nil {
 			return err
 		}
 		writePullDowngradeAnchor(n, mf, manifestData, selectedChildDigest)
@@ -1325,7 +1325,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 		return nil
 	}
 
-	if err := pinPullLayers(n, layers); err != nil {
+	if err := pinPullLayers(n, layers, selectedChildDigest); err != nil {
 		return err
 	}
 	skipVerify := make(map[string]bool)
@@ -1372,7 +1372,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := manifest.WriteManifestData(n.LocalName(), manifestData); err != nil {
+	if err := manifest.WritePulledManifest(n.LocalName(), manifestData, selectedChildDigest); err != nil {
 		slog.Info(fmt.Sprintf("couldn't write manifest for %s", n.DisplayShortest()))
 		return err
 	}
@@ -1437,45 +1437,64 @@ func checkModelRequires(ctx context.Context, n model.Name, mf *manifest.Manifest
 		return nil
 	}
 
+	if mf.Config.Size < 0 {
+		return errors.New("invalid negative model configuration size")
+	}
 	if mf.Config.Size > manifest.MaxMetadataBytes {
 		return manifest.ErrMetadataTooLarge
 	}
-	if err := verifyBlobContext(ctx, mf.Config.Digest); err != nil {
+	data, err := readVerifiedPullMetadata(ctx, mf.Config.Digest, nil)
+	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errDigestMismatch) {
 			return err
 		}
 		// The ordinary size shortcut would keep a corrupt config forever.
 		// Keep the old file until its replacement has passed the hash check.
 		corrupt := errors.Is(err, errDigestMismatch)
-		if err := downloadWithTransfer(ctx, n, []manifest.Layer{mf.Config}, regOpts, corrupt, func(api.ProgressResponse) {}); err != nil {
+		config := mf.Config
+		if config.Size == 0 {
+			config, err = remoteBlobLayer(ctx, n, config.Digest, config.MediaType, regOpts)
+			if err != nil {
+				return err
+			}
+			if config.Size > manifest.MaxMetadataBytes {
+				return manifest.ErrMetadataTooLarge
+			}
+		}
+		var discard func(string) error
+		if err := downloadWithTransfer(ctx, n, []manifest.Layer{config}, regOpts, corrupt, func(api.ProgressResponse) {}); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if corrupt {
 				return fmt.Errorf("repair model configuration: %w", err)
 			}
-			// Some legacy registries can fetch this layer only through the
-			// regular download path. Do not waive a known hash mismatch.
-			slog.Debug("skipping requires check: config fetch failed", "model", n.DisplayShortest(), "error", err)
-			return nil
+			// Legacy registries may require the ordinary blob path. Resolve
+			// the configuration now, before requesting any expensive weights.
+			if imagegen.IsDiskSpaceError(err) {
+				return err
+			}
+			slog.Debug("retrying configuration through registry blob transfer", "model", n.DisplayShortest(), "error", err)
+			if _, err := downloadBlob(ctx, downloadOpts{n: n, digest: config.Digest, size: config.Size, regOpts: regOpts}); err != nil {
+				return fmt.Errorf("fetch model configuration: %w", err)
+			}
+			discard = os.Remove
 		}
-		if err := verifyBlobContext(ctx, mf.Config.Digest); err != nil {
+		data, err = readVerifiedPullMetadata(ctx, config.Digest, discard)
+		if err != nil {
 			return err
 		}
 	}
-
-	blobPath, err := manifest.BlobsPath(mf.Config.Digest)
-	if err != nil {
-		return err
-	}
-	data, err := manifest.ReadMetadataFile(blobPath)
-	if err != nil {
-		return err
+	if mf.Config.Size > 0 && int64(len(data)) != mf.Config.Size {
+		return fmt.Errorf("model configuration size %d conflicts with verified blob size %d", mf.Config.Size, len(data))
 	}
 
-	var cfg model.ConfigV2
+	var cfg *model.ConfigV2
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return err
+	}
+	if cfg == nil {
+		return errors.New("model configuration must be a JSON object")
 	}
 
 	return checkPullRequires(cfg.Requires, version.Version)
@@ -1514,6 +1533,27 @@ func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Ma
 		return nil, "", errors.New("manifest list child is missing digest")
 	}
 
+	// A list can embed a complete variant. Its digest identifies the
+	// canonical JSON, not a separate object the registry has to serve.
+	if child.Config.Digest != "" || len(child.Layers) != 0 {
+		if err := child.ValidatePullMetadata(); err != nil {
+			return nil, "", err
+		}
+		for _, entry := range parent.Manifests {
+			if entry.BlobDigest() == childDigest && (entry.Config.Digest != "" || len(entry.Layers) != 0) {
+				data, err := json.Marshal(entry)
+				if err != nil {
+					return nil, "", err
+				}
+				digest, err := manifest.WriteManifestBlob(data)
+				if err != nil {
+					return nil, "", err
+				}
+				return child, digest, nil
+			}
+		}
+	}
+
 	layer, err := remoteBlobLayer(ctx, n, childDigest, manifest.MediaTypeManifest, regOpts)
 	if err != nil {
 		return nil, "", err
@@ -1523,7 +1563,8 @@ func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Ma
 		return nil, "", manifest.ErrMetadataTooLarge
 	}
 	// The child manifest is metadata; model progress starts with its layers.
-	if err := verifyBlobContext(ctx, childDigest); err != nil {
+	data, err := readVerifiedPullMetadata(ctx, childDigest, nil)
+	if err != nil {
 		corrupt := errors.Is(err, errDigestMismatch)
 		if !corrupt && !errors.Is(err, os.ErrNotExist) {
 			return nil, "", err
@@ -1531,25 +1572,26 @@ func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Ma
 		if err := downloadWithTransfer(ctx, n, []manifest.Layer{layer}, regOpts, corrupt, func(api.ProgressResponse) {}); err != nil {
 			return nil, "", err
 		}
-		if err := verifyBlobContext(ctx, childDigest); err != nil {
+		data, err = readVerifiedPullMetadata(ctx, childDigest, nil)
+		if err != nil {
 			return nil, "", err
 		}
 	}
-	blobPath, err := manifest.BlobsPath(childDigest)
-	if err != nil {
-		return nil, "", err
+	if int64(len(data)) != layer.Size {
+		return nil, "", fmt.Errorf("selected manifest size %d conflicts with verified blob size %d", layer.Size, len(data))
 	}
-	data, err := manifest.ReadMetadataFile(blobPath)
+	mf, err := manifest.ParseRegistryManifest(data)
 	if err != nil {
-		return nil, "", err
-	}
-
-	var mf manifest.Manifest
-	if err := json.Unmarshal(data, &mf); err != nil {
 		return nil, "", err
 	}
 	if mf.MediaType == manifest.MediaTypeManifestList {
 		return nil, "", errors.New("nested manifest lists are not supported")
+	}
+	if child.Runner != "" && mf.Runner != "" && !strings.EqualFold(strings.TrimSpace(mf.Runner), child.Runner) {
+		return nil, "", fmt.Errorf("%w: selected runner %q, child declares %q", manifest.ErrNoCompatibleManifest, child.Runner, mf.Runner)
+	}
+	if child.Format != "" && mf.Format != "" && !strings.EqualFold(strings.TrimSpace(mf.Format), strings.TrimSpace(child.Format)) {
+		return nil, "", fmt.Errorf("%w: selected format %q, child declares %q", manifest.ErrNoCompatibleManifest, child.Format, mf.Format)
 	}
 	if mf.Runner == "" {
 		mf.Runner = child.Runner
@@ -1558,7 +1600,7 @@ func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Ma
 		mf.Format = child.Format
 	}
 
-	return &mf, childDigest, nil
+	return mf, childDigest, nil
 }
 
 func remoteBlobLayer(ctx context.Context, n model.Name, digest, mediaType string, regOpts *registryOptions) (manifest.Layer, error) {
@@ -1569,6 +1611,9 @@ func remoteBlobLayer(ctx context.Context, n model.Name, digest, mediaType string
 	}
 	defer resp.Body.Close()
 
+	if err := transfer.ValidateBlobLookup(resp, digest, 0); err != nil {
+		return manifest.Layer{}, err
+	}
 	size, err := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
 	if err != nil {
 		return manifest.Layer{}, err
@@ -1663,22 +1708,25 @@ func writePullDowngradeAnchor(n model.Name, mf *manifest.Manifest, manifestData 
 	}
 }
 
-func pinPullLayers(n model.Name, layers []manifest.Layer) error {
-	digests := make([]string, len(layers))
+func pinPullLayers(n model.Name, layers []manifest.Layer, selectedChild string) error {
+	digests := make([]string, len(layers), len(layers)+1)
 	for i, layer := range layers {
 		digests[i] = layer.Digest
+	}
+	if selectedChild != "" {
+		digests = append(digests, selectedChild)
 	}
 	return manifest.PinDownload(n, digests)
 }
 
 // pullWithTransfer uses the simplified x/transfer package for downloading blobs.
-func pullWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer, manifestData []byte, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
+func pullWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer, manifestData []byte, selectedChild string, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// Save the same resume metadata as a GGUF pull. Keep the existing
 	// fast path available for tensor sets larger than the pin format.
-	pinErr := pinPullLayers(n, layers)
+	pinErr := pinPullLayers(n, layers, selectedChild)
 	if errors.Is(pinErr, manifest.ErrDownloadPinTooLarge) {
 		slog.Warn("tensor download exceeds resume metadata limit", "model", n.DisplayShortest())
 	} else if pinErr != nil {
@@ -1694,7 +1742,7 @@ func pullWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := manifest.WriteManifestData(n.LocalName(), manifestData); err != nil {
+	if err := manifest.WritePulledManifest(n.LocalName(), manifestData, selectedChild); err != nil {
 		return err
 	}
 	if err := manifest.SetModelOrigin(n.LocalName(), manifest.ModelOriginRecord{
@@ -1789,17 +1837,28 @@ func pullModelManifest(ctx context.Context, n model.Name, regOpts *registryOptio
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Range")) != 0 {
+		return nil, nil, fmt.Errorf("expected a complete model manifest, got HTTP %d with Content-Range %q", resp.StatusCode, resp.Header.Values("Content-Range"))
+	}
 	data, err := manifest.ReadMetadata(resp.Body, resp.ContentLength)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	var m manifest.Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
+	if len(resp.Header.Values("Docker-Content-Digest")) != 0 {
+		digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+		for _, got := range resp.Header.Values("Docker-Content-Digest") {
+			if !manifest.SameDigest(got, digest) {
+				return nil, nil, fmt.Errorf("%w: model manifest expected %s, got %s", errDigestMismatch, got, digest)
+			}
+		}
+	}
+	m, err := manifest.ParseRegistryManifest(data)
+	if err != nil {
 		return nil, nil, err
 	}
 
-	return &m, data, err
+	return m, data, nil
 }
 
 // GetSHA256Digest returns the SHA256 hash of a given buffer and returns it, and the size of buffer
@@ -2020,6 +2079,20 @@ func verifyDownloadedBlob(ctx context.Context, digest string) error {
 }
 
 func verifyStoredBlob(ctx context.Context, digest string, discard func(string) error) error {
+	return verifyBlobContents(ctx, digest, discard, nil)
+}
+
+// Decode the very bytes that passed verification. Bound both the initial
+// file size and bytes read if a configuration points to a weights blob.
+func readVerifiedPullMetadata(ctx context.Context, digest string, discard func(string) error) ([]byte, error) {
+	var data []byte
+	if err := verifyBlobContents(ctx, digest, discard, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func verifyBlobContents(ctx context.Context, digest string, discard func(string) error, metadata *[]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -2037,7 +2110,17 @@ func verifyStoredBlob(ctx context.Context, digest string, discard func(string) e
 		f.Close()
 		return err
 	}
-	fileDigest, size, err := hashModelBlob(ctx, f)
+	var fileDigest string
+	var size int64
+	if metadata == nil {
+		fileDigest, size, err = hashModelBlob(ctx, f)
+	} else {
+		*metadata, err = manifest.ReadMetadata(modelBlobReader{context: ctx, source: f}, before.Size())
+		if err == nil {
+			size = int64(len(*metadata))
+			fileDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(*metadata))
+		}
+	}
 	f.Close() // Windows must release this reader before removing a corrupt file.
 	if err != nil {
 		return err

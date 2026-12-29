@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1107,6 +1108,54 @@ func parseManifest(data []byte) (*Manifest, error) {
 	return &m, nil
 }
 
+// ParseRegistryManifest applies the same structural checks as the local
+// reader before a pull can replace a working tag. Legacy registries may
+// omit the schema version, but a JSON error envelope is never a model.
+func ParseRegistryManifest(data []byte) (*Manifest, error) {
+	if len(data) > MaxMetadataBytes {
+		return nil, ErrMetadataTooLarge
+	}
+	m, err := parseManifest(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.ValidatePullMetadata(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// ValidatePullMetadata checks the selected model, including variants
+// embedded directly in a list, before any model layers are fetched.
+func (m *Manifest) ValidatePullMetadata() error {
+	if m.SchemaVersion != 0 && m.SchemaVersion != 2 {
+		return fmt.Errorf("unsupported model manifest schema version %d", m.SchemaVersion)
+	}
+	if m.Config.Digest == "" && len(m.Layers) == 0 && len(m.Manifests) == 0 {
+		return errors.New("empty model manifest")
+	}
+	total := m.Config.Size
+	if total < 0 || (total > 0 && m.Config.Digest == "") {
+		return errors.New("invalid model configuration descriptor")
+	}
+	if m.Config.Digest != "" {
+		if err := ValidateDigest(m.Config.Digest); err != nil {
+			return fmt.Errorf("invalid model configuration: %w", err)
+		}
+	}
+	for i := range m.Layers {
+		layer := &m.Layers[i]
+		if layer.Size < 0 || layer.Size > math.MaxInt64-total {
+			return fmt.Errorf("invalid model size at layer %d", i)
+		}
+		if err := ValidateDigest(layer.Digest); err != nil {
+			return fmt.Errorf("invalid layer %d: %w", i, err)
+		}
+		total += layer.Size
+	}
+	return nil
+}
+
 func readManifestBlob(digest string) ([]byte, error) {
 	digest, err := canonicalBlobDigest(digest)
 	if err != nil {
@@ -1235,6 +1284,24 @@ func WriteManifestBlob(data []byte) (string, error) {
 // manifest for the same model is removed after the v2 write succeeds.
 func WriteManifestData(name model.Name, data []byte) error {
 	return writeManifestData(name, data, true)
+}
+
+// WritePulledManifest rechecks the selected child under the pruning lock.
+// A download pin may have been unavailable for a very large tensor set.
+// Other variants are intentionally allowed to remain remote.
+func WritePulledManifest(name model.Name, data []byte, selectedChild string) error {
+	if selectedChild == "" {
+		return WriteManifestData(name, data)
+	}
+	if !name.IsFullyQualified() {
+		return model.Unqualified(name)
+	}
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	if _, err := readManifestBlob(selectedChild); err != nil {
+		return fmt.Errorf("verify selected manifest before publication: %w", err)
+	}
+	return writeManifestDataLocked(name, data, true)
 }
 
 // WriteManifestDataPreserveLegacy updates the v2 named manifest path without
