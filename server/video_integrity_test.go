@@ -184,6 +184,38 @@ func integrityClip(t *testing.T, v *imageService, id string) *imageJob {
 	return job
 }
 
+func TestVideoIntegrityPendingPublicationProtectsOriginalFrame(t *testing.T) {
+	_, v, router, _, _ := newImageTestService(t)
+	frame := deletionFixture(t, v, "original", "image.png", false)
+	job := integrityClip(t, v, "pending")
+	p := defaultVideoProfile()
+	p.Width, p.Height = 64, 64
+	job.Generation.Profile = p.runtimeProfile("i2v")
+	job.ParentAssetID, job.VideoWorkDir = frame.AssetID, v.root
+	v.jobs = []*imageJob{job}
+	writeQueueHistoryStep(t, job)
+
+	// The output disappeared after registration. Recovery needs both the
+	// saved step and the original frame if it cannot verify the clip.
+	clip := job.VideoFile.Path
+	require.NoError(t, os.Rename(clip, clip+".offline"))
+	v.finalizeVideoRecordLocked(job)
+	require.True(t, job.VideoRecordPending)
+	require.False(t, job.canResumeVideo())
+	remove := func() int {
+		return imageTestHTTP(router, "DELETE", "/api/images/assets/"+frame.AssetID, nil, "").Code
+	}
+	require.Equal(t, 409, remove())
+	require.FileExists(t, frame.Path)
+	require.Empty(t, v.assetDeletions)
+
+	require.NoError(t, os.Rename(clip+".offline", clip))
+	v.finalizeVideoRecordLocked(job)
+	require.False(t, job.VideoRecordPending)
+	require.NoFileExists(t, job.videoCheckpointPath())
+	require.Equal(t, 200, remove())
+}
+
 func TestVideoIntegrityChangedOutputNotServedOrDeleted(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

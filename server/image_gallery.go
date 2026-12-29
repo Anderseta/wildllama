@@ -339,13 +339,15 @@ func (s *Server) imageGalleryHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
+type imageGalleryDayDeleteRequest struct {
+	Day   string `json:"day"`
+	Zone  string `json:"tz"`
+	Token string `json:"delete_token"`
+	Count int    `json:"count"`
+}
+
 func (s *Server) imageGalleryDayDeleteHandler(c *gin.Context) {
-	var request struct {
-		Day   string `json:"day"`
-		Zone  string `json:"tz"`
-		Token string `json:"delete_token"`
-		Count int    `json:"count"`
-	}
+	var request imageGalleryDayDeleteRequest
 	if !imageBind(c, &request) {
 		return
 	}
@@ -357,7 +359,11 @@ func (s *Server) imageGalleryDayDeleteHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid gallery day selection"})
 		return
 	}
-	v := s.imageService()
+	status, result := s.imageService().deleteImageGalleryDay(request, location)
+	c.JSON(status, result)
+}
+
+func (v *imageService) deleteImageGalleryDay(request imageGalleryDayDeleteRequest, location *time.Location) (int, gin.H) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	var prior []string
@@ -375,12 +381,10 @@ func (s *Server) imageGalleryDayDeleteHandler(c *gin.Context) {
 		if pending {
 			err = v.finishImageAssetDeletionLocked()
 		}
-		imageAssetDeletionResponse(c, prior, err)
-		return
+		return imageAssetDeletionResponse(prior, err)
 	}
 	if v.assetCatalogError != nil {
-		imageAssetDeletionResponse(c, nil, v.assetCatalogError)
-		return
+		return imageAssetDeletionResponse(nil, v.assetCatalogError)
 	}
 	db, err := v.openImageCatalog()
 	if err == nil {
@@ -388,8 +392,7 @@ func (s *Server) imageGalleryDayDeleteHandler(c *gin.Context) {
 		db.Close()
 	}
 	if err != nil {
-		imageAssetDeletionResponse(c, nil, err)
-		return
+		return imageAssetDeletionResponse(nil, err)
 	}
 	ids := []string{}
 	assets := []imageAssetRecord{}
@@ -400,9 +403,7 @@ func (s *Server) imageGalleryDayDeleteHandler(c *gin.Context) {
 		}
 	}
 	if len(ids) != request.Count || imageGalleryDeleteToken(request.Day, request.Zone, ids) != request.Token {
-		c.JSON(http.StatusConflict, gin.H{"error": "As imagens deste dia mudaram. Atualize a galeria e confirme novamente."})
-		return
+		return http.StatusConflict, gin.H{"error": "As imagens deste dia mudaram. Atualize a galeria e confirme novamente."}
 	}
-	removed, err := v.deleteImageAssetsLocked(assets, request.Token)
-	imageAssetDeletionResponse(c, removed, err)
+	return imageAssetDeletionResponse(v.deleteImageAssetsLocked(assets, request.Token))
 }

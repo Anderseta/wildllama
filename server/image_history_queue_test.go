@@ -526,6 +526,15 @@ func TestMediaQueueHistoryCancelledResumeReleasesUnusedVoice(t *testing.T) {
 	svc.workerStarted = true
 	job := pausedVideoFixture(svc.root, "voice", "")
 	job.Video.History = nil
+	job.Generation.Profile = defaultMiniMaxVideoProfile().runtimeProfile("i2v")
+	frame := deletionFixture(t, svc, "original", "image.png", false)
+	frame.MIMEType = "image/png"
+	svc.assets[frame.AssetID] = frame
+	require.NoError(t, os.WriteFile(frame.Path, imageUploadFixture(t, 22), 0600))
+	job.ParentAssetID = frame.AssetID
+	removeFrame := func() int {
+		return imageTestHTTP(router, "DELETE", "/api/images/assets/"+frame.AssetID, nil, "").Code
+	}
 	job.voiceReference = []byte("private sample")
 	job.VoiceDigest = videoVoiceDigest(job.voiceReference)
 	svc.jobs = []*imageJob{job}
@@ -536,7 +545,7 @@ func TestMediaQueueHistoryCancelledResumeReleasesUnusedVoice(t *testing.T) {
 	require.Equal(t, 202, code, response)
 	require.FileExists(t, voice)
 	// A failed cancellation write leaves a durable queued retry that still
-	// needs its voice after a restart.
+	// needs its voice and original frame after a restart.
 	history := filepath.Join(svc.root, "jobs.json")
 	recovery := filepath.Join(svc.root, "job-state", job.ID+".json")
 	require.NoError(t, os.Rename(history, history+".old"))
@@ -547,6 +556,8 @@ func TestMediaQueueHistoryCancelledResumeReleasesUnusedVoice(t *testing.T) {
 	}
 	require.Equal(t, 500, cancel())
 	require.FileExists(t, voice)
+	require.Equal(t, 409, removeFrame())
+	require.FileExists(t, frame.Path)
 	require.NoError(t, os.Remove(history))
 	require.NoError(t, os.Rename(history+".old", history))
 	require.NoError(t, os.Remove(recovery))
@@ -555,4 +566,5 @@ func TestMediaQueueHistoryCancelledResumeReleasesUnusedVoice(t *testing.T) {
 	require.Empty(t, svc.jobs[0].VoiceDigest)
 	require.Nil(t, svc.jobs[0].voiceReference)
 	require.NoFileExists(t, voice)
+	require.Equal(t, 200, removeFrame())
 }

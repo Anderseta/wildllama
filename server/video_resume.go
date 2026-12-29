@@ -48,6 +48,13 @@ func (j *imageJob) canResumeVideo() bool {
 	return retry && !j.executing && !j.HistoryCleared && j.VideoFile == nil && j.videoCheckpointPath() != ""
 }
 
+// Publication can hide resume controls while the output is still unverified.
+// A cancelled retry also owns its inputs until its terminal state is durable.
+func (j *imageJob) needsVideoInputs() bool {
+	return j.canResumeVideo() || j.VideoRecordPending || j.recoveryReadError != nil ||
+		(j.historyPending && j.ResumeFromStart)
+}
+
 func (j *imageJob) finishVideoInterruption(shutdown bool) {
 	j.Status, j.Phase = "cancelled", "cancelled"
 	if (j.pauseRequested || shutdown) && j.VideoFile == nil && j.videoCheckpointPath() != "" {

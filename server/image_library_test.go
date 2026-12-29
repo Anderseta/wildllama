@@ -242,6 +242,12 @@ func TestImageLibraryProtectsSavedVideoProfilesAndResumableJobs(t *testing.T) {
 		require.FileExists(t, path)
 	}
 	job.diskStep = 0
+	// Pending publication suppresses resume controls until recovery can
+	// verify the file, but still owns the original generation profile.
+	job.VideoRecordPending, job.VideoFile = true, &videoRecord{ID: job.ID}
+	require.Equal(t, 409, imageLibraryDelete(t, router, map[string]any{"kind": "component", "id": imageLibraryID(previous.Diffusion), "revision": service.config.Revision, "delete_files": true}))
+	require.FileExists(t, previous.Diffusion)
+	job.VideoRecordPending = false
 	require.Equal(t, 200, imageLibraryDelete(t, router, map[string]any{"kind": "component", "id": imageLibraryID(previous.Diffusion), "revision": service.config.Revision, "delete_files": true}))
 }
 

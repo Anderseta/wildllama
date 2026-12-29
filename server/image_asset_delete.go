@@ -289,7 +289,11 @@ func (s *Server) imageAssetDeleteHandler(c *gin.Context) {
 	if c.Request.ContentLength != 0 && !imageBind(c, &request) {
 		return
 	}
-	v := s.imageService()
+	status, result := s.imageService().deleteImageAsset(id, request.SessionID)
+	c.JSON(status, result)
+}
+
+func (v *imageService) deleteImageAsset(id, sessionID string) (int, gin.H) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	asset, exists := v.assets[id]
@@ -297,12 +301,10 @@ func (s *Server) imageAssetDeleteHandler(c *gin.Context) {
 		asset, exists = v.assetDeletions[id]
 	}
 	if !exists {
-		c.JSON(404, gin.H{"error": "image asset not found"})
-		return
+		return 404, gin.H{"error": "image asset not found"}
 	}
-	if request.SessionID != "" && asset.SessionID != "" && request.SessionID != asset.SessionID {
-		c.JSON(403, gin.H{"error": "image belongs to another chat"})
-		return
+	if sessionID != "" && asset.SessionID != "" && sessionID != asset.SessionID {
+		return 403, gin.H{"error": "image belongs to another chat"}
 	}
 	// A replay owns only the original selection. A reference that became
 	// unused since the first request must never join its deletion.
@@ -311,17 +313,14 @@ func (s *Server) imageAssetDeleteHandler(c *gin.Context) {
 		if !prior.DeletionCompleted {
 			err = v.finishImageAssetDeletionLocked()
 		}
-		imageAssetDeletionResponse(c, []string{id}, err)
-		return
+		return imageAssetDeletionResponse([]string{id}, err)
 	}
-	removed, err := v.deleteImageAssetsLocked([]imageAssetRecord{asset}, "")
-	imageAssetDeletionResponse(c, removed, err)
+	return imageAssetDeletionResponse(v.deleteImageAssetsLocked([]imageAssetRecord{asset}, ""))
 }
 
-func imageAssetDeletionResponse(c *gin.Context, removed []string, err error) {
+func imageAssetDeletionResponse(removed []string, err error) (int, gin.H) {
 	if err == nil {
-		c.JSON(http.StatusOK, gin.H{"ok": true, "deleted_asset_ids": removed})
-		return
+		return http.StatusOK, gin.H{"ok": true, "deleted_asset_ids": removed}
 	}
 	status := http.StatusInternalServerError
 	switch {
@@ -330,7 +329,7 @@ func imageAssetDeletionResponse(c *gin.Context, removed []string, err error) {
 	case errors.Is(err, errImageAssetIdentity):
 		status = http.StatusBadRequest
 	}
-	c.JSON(status, gin.H{"error": err.Error()})
+	return status, gin.H{"error": err.Error()}
 }
 
 func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch string) ([]string, error) {
@@ -402,7 +401,7 @@ func (v *imageService) deleteImageAssetsLocked(assets []imageAssetRecord, batch 
 					return nil, errImageAssetInUse
 				}
 			}
-		} else if job.canResumeVideo() || job.recoveryReadError != nil {
+		} else if job.needsVideoInputs() {
 			for _, ref := range jobRefs {
 				if removed[ref] {
 					return nil, errImageAssetResume

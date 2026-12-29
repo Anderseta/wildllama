@@ -390,7 +390,7 @@ func (v *imageService) imageLibraryLocked() (imageLibrary, error) {
 		result.Truncated = true
 	}
 	for _, job := range v.jobs {
-		if job.Generation != nil && (job.canResumeVideo() || job.recoveryReadError != nil) {
+		if job.Generation != nil && job.needsVideoInputs() {
 			protectVideo(job.Generation.Profile.Profile, "Retomada de vídeo")
 		}
 	}

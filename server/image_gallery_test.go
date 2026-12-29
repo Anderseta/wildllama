@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/png"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"testing"
@@ -151,6 +153,37 @@ func TestImageGalleryDeleteDayChecksTheWholeSelectionAndCanRetry(t *testing.T) {
 	service.assets[newAsset.AssetID] = newAsset
 	require.Equal(t, 200, remove(), "the same request can resume after a lost acknowledgement")
 	require.FileExists(t, newAsset.Path)
+}
+
+func TestImageDeletionReleasesQueueBeforeWritingHTTPResponse(t *testing.T) {
+	for _, kind := range []string{"asset", "day"} {
+		t.Run(kind, func(t *testing.T) {
+			_, service, router, _, _ := newImageTestService(t)
+			a := deletionFixture(t, service, "selected", "image.png", false)
+			a.GeneratedAtMS = time.Date(2026, 11, 14, 1, 0, 0, 0, time.UTC).UnixMilli()
+			service.assets[a.AssetID] = a
+			path := "/api/images/assets/" + a.AssetID
+			var body []byte
+			if kind == "day" {
+				path = "/api/images/gallery/day"
+				const day = "2026-11-14"
+				token := imageGalleryDeleteToken(day, "UTC", []string{a.AssetID})
+				var err error
+				body, err = json.Marshal(map[string]any{"day": day, "tz": "UTC", "count": 1, "delete_token": token})
+				require.NoError(t, err)
+			}
+			for range 2 { // Original deletion and replay after a lost response.
+				w := videoGalleryTestWriter{httptest.NewRecorder(), func() {
+					require.True(t, service.mu.TryLock(), "a slow client would block media cancellation")
+					service.mu.Unlock()
+				}}
+				req := httptest.NewRequest("DELETE", path, bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				router.ServeHTTP(w, req)
+				require.Equal(t, 200, w.Code, w.Body.String())
+			}
+		})
+	}
 }
 
 func TestImageJobHistoryClearPreservesActiveJobsAndPublishedImages(t *testing.T) {
