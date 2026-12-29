@@ -80,6 +80,107 @@ func TestDownloadPreservesConcurrentWritesDuringResume(t *testing.T) {
 	}
 }
 
+func TestDownloadPreservesTailBetweenWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix, want string
+		truncate           bool
+	}{
+		{"fresh", "", "dx", false},
+		{"resume", "abc", "abcdx", false},
+		{"truncate", "abc", "ab", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := tc.prefix
+			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(prefix+"def"))), Size: int64(len(prefix) + 3)}
+			d := &downloader{destDir: t.TempDir(), stallTimeout: time.Second}
+			dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
+			tmp := dest + ".tmp"
+			var before os.FileInfo
+			if prefix != "" {
+				if err := os.WriteFile(tmp, []byte(prefix), 0600); err != nil {
+					t.Fatal(err)
+				}
+				before = partialInfoForTest(t, tmp)
+			}
+			offset := int64(len(prefix))
+			d.progress = newProgressTracker(blob.Size, func(done, _ int64) {
+				if done == offset+1 {
+					if tc.truncate {
+						if err := os.Truncate(tmp, 2); err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+					f, err := os.OpenFile(tmp, os.O_APPEND|os.O_WRONLY, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer f.Close()
+					if _, err := f.WriteString("x"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			body := io.MultiReader(bytes.NewBufferString("d"), bytes.NewBufferString("ef"))
+			n, err := d.save(ctx, cancel, blob, body, offset, offset, before)
+			got, readErr := os.ReadFile(tmp)
+			if !errors.Is(err, errPartialChanged) || readErr != nil || string(got) != tc.want || n != offset+1 {
+				t.Fatalf("partial=%q read=%v n=%d err=%v", got, readErr, n, err)
+			}
+			if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected publication: %v", err)
+			}
+		})
+	}
+}
+
+func TestDownloadCancellationDuringReservationKeepsPartial(t *testing.T) {
+	blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abc"))), Size: 3}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	d := &downloader{destDir: t.TempDir(), reserveSpace: func(context.Context, string, int64) (DiskReservation, error) {
+		cancel(context.Canceled)
+		return nil, nil
+	}}
+	tmp := filepath.Join(d.destDir, digestToPath(blob.Digest)) + ".tmp"
+	if err := os.WriteFile(tmp, []byte("ab"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := d.save(ctx, cancel, blob, bytes.NewBufferString("abc"), 0, 0, partialInfoForTest(t, tmp))
+	got, readErr := os.ReadFile(tmp)
+	if !errors.Is(err, context.Canceled) || readErr != nil || string(got) != "ab" || n != 0 {
+		t.Fatalf("partial=%q read=%v n=%d err=%v", got, readErr, n, err)
+	}
+}
+
+func TestDownloadPreservesFileCreatedDuringFailedReservation(t *testing.T) {
+	dir := t.TempDir()
+	blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abc"))), Size: 3}
+	tmp := filepath.Join(dir, digestToPath(blob.Digest)) + ".tmp"
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: 3, Body: io.NopCloser(bytes.NewBufferString("abc"))}, nil
+	})}
+	attempts := 0
+	denied := errors.New("transient reservation failure")
+	err := Download(t.Context(), DownloadOptions{DestDir: dir, BaseURL: "https://fixture.invalid", Client: client,
+		Blobs: []Blob{blob}, ReserveSpace: func(context.Context, string, int64) (DiskReservation, error) {
+			attempts++
+			if attempts == 1 {
+				if err := os.WriteFile(tmp, []byte("xy"), 0600); err != nil {
+					return nil, err
+				}
+				return nil, denied
+			}
+			return nil, nil
+		}})
+	got, readErr := os.ReadFile(tmp)
+	if !errors.Is(err, errPartialChanged) || !errors.Is(err, denied) || readErr != nil || string(got) != "xy" || attempts != 1 {
+		t.Fatalf("partial=%q read=%v attempts=%d err=%v", got, readErr, attempts, err)
+	}
+}
+
 func TestDownloadPreservesReplacementDuringRollback(t *testing.T) {
 	for _, size := range []int64{6, resumeThreshold} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {

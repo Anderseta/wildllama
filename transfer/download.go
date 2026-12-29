@@ -512,11 +512,15 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 	if d.reserveSpace != nil {
 		reservation, err = d.reserveSpace(ctx, tmp, max(0, blob.Size-existingSize))
 		if err != nil {
-			return 0, err
+			// A retry must not adopt a file created while admission waited.
+			return 0, errors.Join(err, checkDownloadPartial(tmp, before))
 		}
 		if reservation != nil {
 			defer reservation.Close()
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	if before != nil {
 		if err := checkDownloadPartial(tmp, before); err != nil {
@@ -575,13 +579,9 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 			return responseOffset + n, errors.Join(err, checkDownloadPartial(tmp, before))
 		}
 	}
-	var destination io.Writer = f
-	if reservation != nil || existingSize > 0 {
-		writer := &downloadWriter{file: f, reservation: reservation}
-		if existingSize > 0 {
-			writer.prefix = before
-		}
-		destination = writer
+	destination := &downloadWriter{file: f, reservation: reservation, offset: existingSize}
+	if existingSize > 0 {
+		destination.prefix = before
 	}
 	n, err := d.copy(ctx, cancel, destination, r, h, blob.Size-existingSize)
 	if err != nil {
@@ -829,6 +829,7 @@ type downloadWriter struct {
 	file        *os.File
 	prefix      os.FileInfo
 	reservation DiskReservation
+	offset      int64
 }
 
 func (w *downloadWriter) Write(p []byte) (int, error) {
@@ -845,7 +846,18 @@ func (w *downloadWriter) Write(p []byte) (int, error) {
 		}
 		w.prefix = nil
 	}
+	// A later network read or progress callback can also stall. Check the
+	// end of this handle before writing, so an intervening append cannot be
+	// overwritten or a truncation silently filled with sparse zeroes.
+	end, err := w.file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, err
+	}
+	if end != w.offset {
+		return 0, errPartialChanged
+	}
 	n, err := w.file.Write(p)
+	w.offset += int64(n)
 	if n > 0 && w.reservation != nil {
 		w.reservation.Written(int64(n))
 	}
