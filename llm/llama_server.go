@@ -1861,11 +1861,10 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 		s.output.buffers = nil
 		s.output.totals = bufferTotals{}
 		s.output.buffersChanged = false
-		s.output.lastKVBuffer = nil
+		s.output.targetContext = memoryContextState{}
+		s.output.draftContext = memoryContextState{}
 		s.output.tail = nil
 		s.output.discardingLine = false
-		s.output.kvCacheGroup = ""
-		s.output.hasContextBuffers = false
 		s.output.draftLoading = false
 		s.output.draftPreloaded = false
 		s.output.draftWeightLimit = 0
@@ -1883,6 +1882,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 		s.status.lastErrMsg = ""
 		s.status.statusTailStart = 0
 		s.status.activityTail = nil
+		s.status.priorDiagnosticLine = false
 		s.status.oversizedLine = 0
 		s.status.lastCUDAReservation = ""
 		s.status.kvReserveDiagnostic = ""
@@ -1982,12 +1982,16 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 		}
 		return ServerStatusError, fmt.Errorf("health resp: %w", err)
 	}
-	defer resp.Body.Close()
-
 	// Health replies contain only a state and a short diagnostic. Never
 	// buffer an arbitrary stream every time the scheduler polls the child.
 	const maxHealthReply = 64 << 10
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHealthReply+1))
+	// Finish transport cleanup before checking the child and publishing
+	// readiness. Shutdown or a replacement can race with the last read.
+	resp.Body.Close()
+	if ctx.Err() != nil {
+		return ServerStatusNotResponding, ctx.Err()
+	}
 	if err != nil {
 		return ServerStatusError, fmt.Errorf("read health response: %w", err)
 	}
@@ -2360,15 +2364,18 @@ type llamaServerChatChoice struct {
 	Error   *nativeReplyError `json:"error"`
 	Message *struct{}         `json:"message"` // non-streaming response
 	Delta   struct {
-		Content          string `json:"content"`
-		ReasoningContent string `json:"reasoning_content"`
+		Error            *nativeReplyError `json:"error"`
+		Content          string            `json:"content"`
+		ReasoningContent string            `json:"reasoning_content"`
 		ToolCalls        []struct {
-			Index    *int   `json:"index"`
-			ID       string `json:"id"`
-			Type     string `json:"type"`
+			Error    *nativeReplyError `json:"error"`
+			Index    *int              `json:"index"`
+			ID       string            `json:"id"`
+			Type     string            `json:"type"`
 			Function struct {
-				Name      string `json:"name"`
-				Arguments string `json:"arguments"`
+				Error     *nativeReplyError `json:"error"`
+				Name      string            `json:"name"`
+				Arguments string            `json:"arguments"`
 			} `json:"function"`
 		} `json:"tool_calls"`
 	} `json:"delta"`
@@ -4266,18 +4273,32 @@ type memoryParsingWriter struct {
 	buffersChanged     bool
 	tail               []byte
 	discardingLine     bool
-	kvCacheGroup       string
-	hasContextBuffers  bool
+	targetContext      memoryContextState
+	draftContext       memoryContextState
 	draftLoading       bool
 	draftPreloaded     bool // paired MTP weights precede the first target context
 	draftWeightLimit   uint64
 	boundedExpertCache uint64
 	overflowByDevice   map[string]int
 	managedMappings    bool
-	lastKVBuffer       *memoryBufferKey
 	kvCommitted        *api.RuntimeKVCommitment
 	projectorState     string
 	projectorProgress  *float64
+}
+
+// Attaching or discarding a draft does not retire the target's context.
+// Keep its refit boundary and the last reported KV bank across draft logs.
+type memoryContextState struct {
+	kvCacheGroup      string
+	hasContextBuffers bool
+	lastKVBuffer      *memoryBufferKey
+}
+
+func (w *memoryParsingWriter) currentContextLocked() *memoryContextState {
+	if w.draftLoading {
+		return &w.draftContext
+	}
+	return &w.targetContext
 }
 
 type memoryBufferKey struct {
@@ -4401,9 +4422,9 @@ func (w *memoryParsingWriter) resetContextMemoryLocked() {
 			w.buffers[key] = buffer
 		}
 	}
-	w.kvCacheGroup, w.hasContextBuffers = "", false
-	w.lastKVBuffer = nil
+	w.draftContext = memoryContextState{}
 	if !w.draftLoading {
+		w.targetContext = memoryContextState{}
 		w.boundedExpertCache = 0
 		if !w.draftPreloaded {
 			w.draftWeightLimit = 0
@@ -4424,7 +4445,7 @@ func (w *memoryParsingWriter) clearDraftMemoryLocked() {
 	}
 	w.draftWeightLimit = 0
 	w.managedMappings = false
-	w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
+	w.draftContext = memoryContextState{}
 }
 
 func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
@@ -4442,7 +4463,8 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	// One mapping per expert tensor. Process plain native records before
 	// scanning for context and draft markers. Decorated lines still go
 	// through the full parser below.
-	if w.managedMappings && !w.hasContextBuffers && w.projectorState != "loading" {
+	current := w.currentContextLocked()
+	if w.managedMappings && !current.hasContextBuffers && w.projectorState != "loading" {
 		if size, ok := managedRangeBytes(b); ok {
 			if w.buffers == nil {
 				w.buffers = make(map[memoryBufferKey]memoryBuffer)
@@ -4471,7 +4493,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 	if bytes.Contains(b, []byte("common_speculative_init_result: reusing draft model ")) {
 		w.draftLoading = true
 		w.managedMappings = false
-		w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
+		w.draftContext = memoryContextState{}
 		return
 	}
 	if bytes.Contains(b, []byte("common_speculative_init_result: loading draft model ")) ||
@@ -4493,7 +4515,6 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		bytes.Contains(b, []byte("llama_server: model loaded")) || bytes.Contains(b, []byte("load_model: loading model "))) {
 		w.draftLoading = false
 		w.managedMappings = false
-		w.hasContextBuffers, w.kvCacheGroup, w.lastKVBuffer = false, "", nil
 		return
 	}
 	if bytes.Contains(b, []byte("llama_context: constructing llama_context")) {
@@ -4506,11 +4527,11 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 		if _, rest, ok := bytes.Cut(b, []byte("creating ")); ok {
 			switch {
 			case bytes.HasPrefix(rest, []byte("indexer KV cache")):
-				w.kvCacheGroup, w.lastKVBuffer = "indexer", nil
+				current.kvCacheGroup, current.lastKVBuffer = "indexer", nil
 			case bytes.HasPrefix(rest, []byte("non-SWA KV cache")):
-				w.kvCacheGroup, w.lastKVBuffer = "", nil
+				current.kvCacheGroup, current.lastKVBuffer = "", nil
 			case bytes.HasPrefix(bytes.TrimLeft(rest, " \t"), []byte("SWA KV cache")):
-				w.kvCacheGroup, w.lastKVBuffer = "swa", nil
+				current.kvCacheGroup, current.lastKVBuffer = "swa", nil
 			}
 		}
 	}
@@ -4601,7 +4622,7 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 			if size, ok := memoryBytesFromMiB(match[4]); ok {
 				kind := string(match[3])
 				projector := w.projectorState == "loading" || w.projectorState != "" && string(match[1]) == "reserve_compute_meta"
-				if kind == "model" && w.hasContextBuffers && !projector {
+				if kind == "model" && current.hasContextBuffers && !projector {
 					// The final model load also replaces fit/probe buffers when
 					// an older payload omits the context construction line. A
 					// refit can drop a backend entirely; it won't log a zero
@@ -4616,11 +4637,11 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 				group := ""
 				if !projector && (kind == "KV" || kind == "RS") {
 					// A fully recurrent context can have RS without any KV bank.
-					w.hasContextBuffers = true
+					current.hasContextBuffers = true
 					w.managedMappings = false
 				}
 				if kind == "KV" {
-					group = w.kvCacheGroup
+					group = current.kvCacheGroup
 				}
 				if w.buffers == nil {
 					w.buffers = make(map[memoryBufferKey]memoryBuffer)
@@ -4646,17 +4667,17 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 				}
 				w.buffers[key] = memoryBuffer{bytes: size}
 				if kind == "KV" && !projector {
-					w.lastKVBuffer = &key
+					current.lastKVBuffer = &key
 				}
 				w.buffersChanged = true
 			}
 		}
 	}
-	if match := kvGrowthCapacityRegex.FindSubmatch(b); match != nil && w.lastKVBuffer != nil {
+	if match := kvGrowthCapacityRegex.FindSubmatch(b); match != nil && current.lastKVBuffer != nil {
 		if size, ok := memoryBytesFromMiB(match[1]); ok {
-			buffer := w.buffers[*w.lastKVBuffer]
+			buffer := w.buffers[*current.lastKVBuffer]
 			buffer.capacityBytes, buffer.growing = size, true
-			w.buffers[*w.lastKVBuffer] = buffer
+			w.buffers[*current.lastKVBuffer] = buffer
 			w.buffersChanged = true
 		}
 	}

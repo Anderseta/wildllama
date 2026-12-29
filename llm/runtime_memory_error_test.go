@@ -55,6 +55,53 @@ func TestRuntimeMemoryErrorsAreFramedAndRequestScoped(t *testing.T) {
 	}
 }
 
+func TestRuntimeOOMDoesNotCrossSlots(t *testing.T) {
+	w := NewStatusWriter(io.Discard)
+	runner := &llamaServerRunner{status: w}
+	first := w.beginRuntimeRequest("")
+	before := w.memoryFailureVersion()
+	second := w.beginRuntimeRequest("")
+	_, _ = io.WriteString(w, "CUDA error: out of memory on another slot\n")
+	// An error in the response itself is authoritative even with shared
+	// stderr. Only opaque errors need attribution from the native log.
+	var status api.StatusError
+	if err := runner.runtimeStreamError("out of memory", before, 500); !errors.As(err, &status) || status.StatusCode != 507 || strings.Contains(err.Error(), "another slot") {
+		t.Errorf("explicit OOM: %v", err)
+	}
+	second()
+	// A diagnostic may arrive after the failing request released its slot.
+	for _, line := range []string{"", "CUDA error: out of memory on another slot\n"} {
+		_, _ = io.WriteString(w, line)
+		if err := runner.runtimeStreamError("Compute error.", before, 500); !errors.As(err, &status) || status.StatusCode != 422 || IsOutOfMemory(err) {
+			t.Errorf("unrelated request charged with OOM: %v", err)
+		}
+	}
+	first()
+	defer w.beginRuntimeRequest("")()
+	before = w.memoryFailureVersion()
+	_, _ = io.WriteString(w, "CUDA error: out of memory on current slot\n")
+	if err := runner.runtimeStreamError("Compute error.", before, 500); !errors.As(err, &status) || status.StatusCode != 507 || !strings.Contains(err.Error(), "current slot") {
+		t.Fatalf("single request lost its diagnostic: %v", err)
+	}
+}
+
+func TestRuntimeOOMPartialLineDoesNotCrossRequests(t *testing.T) {
+	w := NewStatusWriter(io.Discard)
+	finish := w.beginRuntimeRequest("first")
+	_, _ = io.WriteString(w, "CUDA error: out of ")
+	finish()
+	defer w.beginRuntimeRequest("next")()
+	before := w.memoryFailureVersion()
+	_, _ = io.WriteString(w, "memory\n")
+	if got := w.memoryFailureSince(before); got != "" || !IsOutOfMemoryMessage(w.LastError()) {
+		t.Errorf("diagnostic belongs to the process only: request=%q process=%q", got, w.LastError())
+	}
+	_, _ = io.WriteString(w, "KV growth: cannot commit 77 cells\n")
+	if got := w.memoryFailureSince(before); !strings.Contains(got, "77 cells") {
+		t.Fatalf("next diagnostic lost: %q", got)
+	}
+}
+
 func TestRuntimeLoadResetClearsFailedChildDiagnostics(t *testing.T) {
 	for _, old := range []string{"KV growth: keeping 128 MiB", "host spill denied: old process"} {
 		s := cudaRetryTestRunner()

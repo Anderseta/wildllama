@@ -159,6 +159,25 @@ func TestNativeStreamMalformedToolBatch(t *testing.T) {
 	}
 }
 
+func TestNativeStreamToolFragmentErrorOverridesBatch(t *testing.T) {
+	const prefix = `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"first","arguments":"{}"}}]}}]}` + "\n\n"
+	const failure = `"error":{"code":503,"message":"generation failed"},`
+	for where, delta := range map[string]string{
+		"delta":    `{` + failure + `"tool_calls":[]}`,
+		"tool":     `{"tool_calls":[{` + failure + `"index":1,"function":{"name":"second","arguments":"{}"}}]}`,
+		"function": `{"tool_calls":[{"index":1,"function":{` + failure + `"name":"second","arguments":"{}"}}]}`,
+	} {
+		t.Run(where, func(t *testing.T) {
+			stream := prefix + `data: {"choices":[{"delta":` + delta + `,"finish_reason":"tool_calls"}]}` + "\n\n"
+			done, err := runStreamFixture(t, t.Context(), true, 200, strings.NewReader(stream), nil)
+			var status api.StatusError
+			if done || !errors.As(err, &status) || status.StatusCode != 503 || status.ErrorMessage != "generation failed" {
+				t.Fatalf("failed tool batch: done=%v err=%v", done, err)
+			}
+		})
+	}
+}
+
 func TestNativeStreamFailedTerminalDoesNotPublishTools(t *testing.T) {
 	for _, reason := range []string{"error", "cancelled", "aborted", "timeout", "content_filter", "interrupted", "incomplete", "unknown_reason"} {
 		for _, chat := range []bool{true, false} {

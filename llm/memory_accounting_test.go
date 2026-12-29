@@ -124,6 +124,34 @@ func TestMemoryAccountingDelayedGrowthAndReset(t *testing.T) {
 	}
 }
 
+func TestMemoryAccountingTargetRefitAfterDraft(t *testing.T) {
+	const target = "load_tensors: CUDA0 model buffer size = 512.00 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 64.00 MiB\n" +
+		"wildllama_activity " + `{"kind":"kv_memory","scope":"target","gpu_bytes":33554432,"host_bytes":0,"capacity_bytes":67108864}` + "\n"
+	const draft = "common_speculative_init_result: loading draft model 'd'\n" +
+		"load_tensors: CUDA0 model buffer size = 64.00 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 8.00 MiB\n"
+	for name, end := range map[string]string{
+		"attached": "srv load_model: speculative decoding context initialized\n",
+		"failed":   "common_speculative_init_result: failed to load draft model, 'd'\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner, w := kvRuntimeFixture()
+			_, _ = io.WriteString(w, target+draft+end)
+			if got := runner.RuntimeMemory(); got.KVCommitted == nil || got.GPU.WeightsBytes < 512<<20 {
+				t.Fatalf("draft disturbed target: %+v", got)
+			}
+			// The new target omits both the old device and the explicit
+			// construction line, as on the legacy refit path.
+			_, _ = io.WriteString(w, "load_tensors: CUDA1 model buffer size = 256.00 MiB\n"+
+				"llama_kv_cache: CUDA1 KV buffer size = 16.00 MiB\n")
+			if got := runner.RuntimeMemory(); got.KVCommitted != nil || got.GPU.WeightsBytes != 256<<20 || got.GPU.KVBytes != 16<<20 || got.AllocatedVRAMBytes != 272<<20 {
+				t.Fatalf("refit retained stale target or draft: %+v", got)
+			}
+		})
+	}
+}
+
 func TestMoESlidingWindowBanks(t *testing.T) {
 	const mib = 1 << 20
 	const full = "llama_kv_cache_iswa: creating non-SWA KV cache, size = 65536 cells\n"

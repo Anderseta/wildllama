@@ -83,12 +83,17 @@ func (s *llamaServerRunner) waitUntilRunningWithStartupRetries(ctx context.Conte
 	lastRetry := ""
 	for {
 		err := wait(ctx)
+		if ctx.Err() != nil {
+			return fmt.Errorf("llama-server startup cancelled: %w", ctx.Err())
+		}
+		// A stale probe or terminal shutdown takes precedence over any
+		// retryable diagnostic still buffered from the previous child.
+		if _, _, _, closed := s.processSnapshot(); closed || errors.Is(err, errRunnerClosed) {
+			return errRunnerClosed
+		}
 		if err == nil {
 			s.loadReady = true
 			return nil
-		}
-		if ctx.Err() != nil {
-			return fmt.Errorf("llama-server startup cancelled: %w", ctx.Err())
 		}
 		// EAGER is one startup workaround, not an escalating recovery loop. In
 		// particular its failure cannot trigger a new CPU/projector fallback.

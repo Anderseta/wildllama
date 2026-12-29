@@ -272,6 +272,25 @@ func TestCUDAEagerRetryCancellationAfterReap(t *testing.T) {
 	}
 }
 
+func TestStartupDoesNotRetryOrPublishAfterShutdown(t *testing.T) {
+	t.Setenv(cudaModuleLoadingEnv, "")
+	for _, result := range []error{nil, errRunnerClosed, errors.New(cuda303TestLog)} {
+		s := cudaRetryTestRunner()
+		s.status.SetLastError(cuda303TestLog)
+		restarts := 0
+		err := s.waitUntilRunningWithStartupRetries(t.Context(), func(context.Context) error {
+			_ = s.Close()
+			return result
+		}, func() error {
+			restarts++
+			return errRunnerClosed
+		})
+		if !errors.Is(err, errRunnerClosed) || restarts != 0 || s.loadReady || s.cudaModuleLoadingRetried {
+			t.Fatalf("closed during wait: err=%v restarts=%d ready=%v", err, restarts, s.loadReady)
+		}
+	}
+}
+
 func TestProjectorRetryCancellationAfterReap(t *testing.T) {
 	for _, cancelOnExit := range []bool{true, false} {
 		t.Run(fmt.Sprintf("cancel=%t", cancelOnExit), func(t *testing.T) {

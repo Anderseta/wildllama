@@ -41,6 +41,8 @@ func (w *StatusWriter) beginRuntimeRequest(id string) func() {
 	w.activityMu.Lock()
 	if w.activeRuntimeRequests == 0 {
 		w.activeRuntimeRequestID = id
+		w.priorDiagnosticLine = len(w.activityTail) != 0
+		w.lastCUDAReservation, w.kvReserveDiagnostic = "", ""
 		// A cancelled request can leave the runner in prefill. Start a new
 		// interval even when there is no transition in the native phase.
 		now := time.Now().UnixMilli()
@@ -51,6 +53,7 @@ func (w *StatusWriter) beginRuntimeRequest(id string) func() {
 		a.SpeculativeDraftTokens, a.SpeculativeAcceptedTokens, a.SpeculativeObservedAt = nil, nil, 0
 	} else {
 		w.activeRuntimeRequestID = ""
+		w.runtimeRequestsOverlap = true
 	}
 	w.activeRuntimeRequests++
 	w.activityMu.Unlock()
@@ -61,6 +64,7 @@ func (w *StatusWriter) beginRuntimeRequest(id string) func() {
 			w.activeRuntimeRequests--
 			if w.activeRuntimeRequests == 0 {
 				w.activeRuntimeRequestID = ""
+				w.runtimeRequestsOverlap = false
 			}
 			w.activityMu.Unlock()
 		})
@@ -257,6 +261,10 @@ func (w *StatusWriter) finishStatusLine(line []byte) {
 	} else {
 		w.observeActivityLine(line)
 	}
+	if w.priorDiagnosticLine {
+		w.lastCUDAReservation, w.kvReserveDiagnostic = "", ""
+		w.priorDiagnosticLine = false
+	}
 	w.activityTail = w.activityTail[:0]
 	w.oversizedLine = 0
 }
@@ -275,6 +283,12 @@ func (w *StatusWriter) finishLog() {
 }
 
 func (w *StatusWriter) recordMemoryFailure(detail string) {
+	// The shared stderr pipe cannot identify which slot failed. Keep the
+	// process diagnostic in LastError, but never turn an unrelated request's
+	// compute error into an OOM retry. Explicit HTTP/SSE errors still apply.
+	if w.runtimeRequestsOverlap || w.priorDiagnosticLine {
+		return
+	}
 	detail = boundedStatusDetail(detail)
 	w.memoryErrorMu.Lock()
 	w.memoryErrorVersion++

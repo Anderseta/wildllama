@@ -25,6 +25,8 @@ type StatusWriter struct {
 	weightSamples          map[uint64]weightSample // protected by activityMu
 	activeRuntimeRequests  int
 	activeRuntimeRequestID string
+	runtimeRequestsOverlap bool // remains true until all overlapping slots finish
+	priorDiagnosticLine    bool // pending log record started before the current request
 	memoryErrorMu          sync.Mutex
 	memoryErrorVersion     uint64
 	memoryErrorMessage     string

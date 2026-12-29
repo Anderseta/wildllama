@@ -396,6 +396,38 @@ func TestNativeStaleBusyProbeCannotKeepRunnerAlive(t *testing.T) {
 	}
 }
 
+func TestNativeHealthRechecksChildAfterClosingReply(t *testing.T) {
+	for _, event := range []string{"shutdown", "replacement", "cancel"} {
+		t.Run(event, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r := &llamaServerRunner{}
+			r.client = &http.Client{Transport: nativeReplyFixture(func(*http.Request) (*http.Response, error) {
+				body := cancelTerminalBody{strings.NewReader(`{"status":"ok"}`), func() {
+					switch event {
+					case "shutdown":
+						_ = r.Close()
+					case "replacement":
+						r.processMu.Lock()
+						r.done = make(chan struct{})
+						r.processMu.Unlock()
+					case "cancel":
+						cancel()
+					}
+				}}
+				return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+			})}
+			want := errRunnerClosed
+			if event == "cancel" {
+				want = context.Canceled
+			}
+			if err := r.Ping(ctx); !errors.Is(err, want) {
+				t.Fatalf("stale health response: err=%v, want %v", err, want)
+			}
+		})
+	}
+}
+
 type redirectFixture struct{ calls int }
 
 func (tr *redirectFixture) RoundTrip(req *http.Request) (*http.Response, error) {
