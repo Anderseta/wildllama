@@ -991,6 +991,45 @@ func TestCreateRejectsAmbiguousGGUFWithoutReplacingManifest(t *testing.T) {
 	}
 }
 
+func TestCreateRejectsUnusableShardSetsBeforeReplacingModel(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, base := createBinFile(t, gguftest.KV{"general.architecture": "llama"}, nil)
+	part := func(n uint32) string {
+		return createSplitGGUFShardWithKV(t, gguftest.KV{
+			"general.architecture": "clip", "general.type": "mmproj", "split.no": n,
+			"split.count": uint32(2), "split.tensors.count": int32(2),
+		}, fmt.Sprintf("mm.%d.weight", n))
+	}
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+	}{
+		{"split-projector", map[string]string{"model.gguf": base, "mmproj-00001-of-00002.gguf": part(0), "mmproj-00002-of-00002.gguf": part(1)}},
+		{"missing-split-metadata", map[string]string{"model-00001-of-00002.gguf": base}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s Server
+			name := model.ParseName(tc.name)
+			create := func(files map[string]string) *httptest.ResponseRecorder {
+				return createRequest(t, s.CreateHandler, api.CreateRequest{Model: name.String(), Files: files, Stream: &stream})
+			}
+			if w := create(map[string]string{"model-00001-of-00001.gguf": base}); w.Code != 200 {
+				t.Fatalf("single part: %d %s", w.Code, w.Body)
+			}
+			before, err := manifest.ReadManifestData(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w := create(tc.files); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), errInvalidSplitGGUF.Error()) {
+				t.Errorf("invalid shard set: %d %s", w.Code, w.Body)
+			}
+			if after, err := manifest.ReadManifestData(name); err != nil || !bytes.Equal(after, before) {
+				t.Errorf("manifest changed: %v", err)
+			}
+		})
+	}
+}
+
 func TestGGUFLayersClassifiesMMProjAsProjector(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 

@@ -107,18 +107,23 @@ func splitGGUFGroupKey(layer *modelLayer) (splitGGUFKey, bool, error) {
 	if err != nil {
 		return splitGGUFKey{}, false, fmt.Errorf("split GGUF %q: %w", layer.From, err)
 	}
+	filename := layer.splitFile
+	if filename == "" {
+		filename = layer.From
+	}
+	prefix, index, nameCount, ok := splitGGUFName(filename)
 	if count <= 1 {
+		// A standalone model can carry a 1-of-1 suffix, but a shard
+		// without split metadata must not replace a working manifest.
+		if (ok && (nameCount != 1 || index != 0)) || (!ok && splitGGUFNameRe.MatchString(path.Base(filename))) {
+			return splitGGUFKey{}, false, fmt.Errorf("split GGUF %q filename disagrees with standalone metadata", filename)
+		}
 		return splitGGUFKey{}, false, nil
 	}
 	if count > maxSplitGGUFParts {
 		return splitGGUFKey{}, false, fmt.Errorf("split GGUF %q has too many shards: %d", layer.From, count)
 	}
 
-	filename := layer.splitFile
-	if filename == "" {
-		filename = layer.From
-	}
-	prefix, index, nameCount, ok := splitGGUFName(filename)
 	if !ok {
 		return splitGGUFKey{}, false, fmt.Errorf("split GGUF %q must use llama.cpp split filename pattern", filename)
 	}
