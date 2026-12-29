@@ -61,6 +61,10 @@ func imageLoRAFilesFromRepository(repository string, source huggingFaceRepositor
 	if !huggingFaceRevision.MatchString(source.SHA) {
 		return result, errors.New("Hugging Face did not provide a pinned repository revision")
 	}
+	if source.Files == nil {
+		return result, errors.New("missing Hugging Face file list")
+	}
+	seen := make(map[string]bool)
 	for _, file := range source.Files {
 		file = normalizeHuggingFaceFile(file)
 		if !strings.HasSuffix(strings.ToLower(file.Filename), ".safetensors") || strings.Contains(file.Filename, "\\") {
@@ -73,7 +77,18 @@ func imageLoRAFilesFromRepository(repository string, source huggingFaceRepositor
 			result.Truncated = true
 			break
 		}
+		seen[file.Filename] = false
 		result.Files = append(result.Files, imageLoRAFile{Repository: repository, Revision: source.SHA, Filename: file.Filename, Size: file.Size, SHA256: strings.ToLower(file.LFS.SHA256)})
+	}
+	// Check even entries outside the display limit and entries without
+	// hashes, but track only names that would actually be offered.
+	for _, file := range source.Files {
+		if duplicate, offered := seen[file.Filename]; offered {
+			if duplicate {
+				return result, errors.New("ambiguous LoRA filename in repository metadata")
+			}
+			seen[file.Filename] = true
+		}
 	}
 	sort.Slice(result.Files, func(i, j int) bool { return result.Files[i].Filename < result.Files[j].Filename })
 	return result, nil
@@ -88,16 +103,26 @@ func resolveImageLoRA(ctx context.Context, repository, revision, filename string
 	if err != nil {
 		return imagegen.Component{}, "", err
 	}
-	files, err := imageLoRAFilesFromRepository(repository, source)
-	if err != nil {
+	// Resolve the exact pinned filename independently of the browser's
+	// 512-entry display limit, including duplicates past that limit.
+	var selected *huggingFaceFile
+	for i := range source.Files {
+		if source.Files[i].Filename != filename {
+			continue
+		}
+		if selected != nil {
+			return imagegen.Component{}, "", errors.New("ambiguous LoRA filename in repository metadata")
+		}
+		selected = &source.Files[i]
+	}
+	if selected == nil {
+		return imagegen.Component{}, "", errors.New("selected LoRA file is absent or has no verified SHA256/size metadata")
+	}
+	file := normalizeHuggingFaceFile(*selected)
+	if err := validateHuggingFaceFile(file); err != nil {
 		return imagegen.Component{}, "", err
 	}
-	for _, file := range files.Files {
-		if file.Filename == filename {
-			return imagegen.Component{Role: "lora", Repo: repository, Revision: files.Revision, Filename: filename, SHA256: file.SHA256, Size: file.Size, Required: true}, options.Token, nil
-		}
-	}
-	return imagegen.Component{}, "", errors.New("selected LoRA file is absent or has no verified SHA256/size metadata")
+	return imagegen.Component{Role: "lora", Repo: repository, Revision: source.SHA, Filename: filename, SHA256: strings.ToLower(file.LFS.SHA256), Size: file.Size, Required: true}, options.Token, nil
 }
 
 func (s *Server) imageLoRAFilesHandler(c *gin.Context) {

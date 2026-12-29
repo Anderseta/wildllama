@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -27,6 +28,39 @@ func TestImageLoRAFilesRequirePinnedHashAndSafeSafetensorsPath(t *testing.T) {
 	for _, candidate := range []struct{ repo, revision, file string }{{"https://other.invalid/model", strings.Repeat("b", 40), "adapter.safetensors"}, {"owner/lora", "main", "adapter.safetensors"}, {"owner/lora", strings.Repeat("b", 40), "../escape.safetensors"}, {"owner/lora", strings.Repeat("b", 40), "code.py"}} {
 		require.Error(t, validateImageLoRASource(candidate.repo, candidate.revision, candidate.file, true))
 	}
+}
+
+func TestImageLoRAResolutionIndependentOfCatalogLimit(t *testing.T) {
+	const repo = "owner/lora"
+	source := huggingFaceRepository{SHA: strings.Repeat("e", 40)}
+	for i := range 513 {
+		source.Files = append(source.Files, huggingFaceTestFile(fmt.Sprintf("adapter-%03d.safetensors", i)))
+	}
+	selected := source.Files[512]
+	catalog, err := imageLoRAFilesFromRepository(repo, source)
+	require.NoError(t, err)
+	require.Len(t, catalog.Files, 512)
+	require.True(t, catalog.Truncated)
+	mockHuggingFaceHTTP(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(source) })
+	component, _, err := resolveImageLoRA(t.Context(), repo, source.SHA, selected.Filename)
+	require.NoError(t, err)
+	require.Equal(t, selected.Filename, component.Filename)
+	require.Equal(t, selected.LFS.SHA256, component.SHA256)
+	source.Files = append(source.Files, source.Files[0])
+	_, err = imageLoRAFilesFromRepository(repo, source)
+	require.Error(t, err)
+}
+
+func TestImageLoRARejectsAmbiguousFile(t *testing.T) {
+	file := huggingFaceTestFile("lora.safetensors")
+	other := file
+	other.LFS.SHA256 = strings.Repeat("f", 64)
+	source := huggingFaceRepository{SHA: strings.Repeat("b", 40), Files: []huggingFaceFile{file, other}}
+	_, err := imageLoRAFilesFromRepository("owner/lora", source)
+	require.Error(t, err)
+	mockHuggingFaceHTTP(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(source) })
+	_, _, err = resolveImageLoRA(t.Context(), "owner/lora", source.SHA, file.Filename)
+	require.Error(t, err)
 }
 
 func TestImageLoRAInstallEnqueuesPinnedSelectionWithoutGPUOrDownload(t *testing.T) {
