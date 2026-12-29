@@ -108,6 +108,29 @@ func TestMemoryAccountingReplacesRefittedWeights(t *testing.T) {
 	}
 }
 
+func TestMemoryAccountingRefitWithoutKV(t *testing.T) {
+	// Whole-prompt models can finish a fit probe without a KV or RS bank.
+	// The real load may move weights and workspace to a different device.
+	for _, tc := range []struct{ component, kind string }{
+		{"sched_reserve", "compute"}, {"llama_context", "output"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			runner, w := kvRuntimeFixture()
+			runner.gpus = []ml.DeviceInfo{{Name: "CUDA0"}, {Name: "CUDA1"}}
+			for _, device := range []string{"CUDA0", "CUDA1"} {
+				fmt.Fprintf(w, "load_tensors: %s model buffer size = 256.00 MiB\n", device)
+				fmt.Fprintf(w, "%s: %s %s buffer size = 32.00 MiB\n", tc.component, device, tc.kind)
+			}
+			if total, gpu := runner.MemorySize(); total != 288<<20 || gpu != total {
+				t.Fatalf("stale probe allocations: %d/%d MiB", total>>20, gpu>>20)
+			}
+			if devices := runner.GetDeviceInfos(t.Context()); len(devices) != 1 || devices[0].Name != "CUDA1" {
+				t.Fatalf("obsolete device after refit: %+v", devices)
+			}
+		})
+	}
+}
+
 func TestMemoryAccountingDelayedGrowthAndReset(t *testing.T) {
 	runner, w := kvRuntimeFixture()
 	_, _ = io.WriteString(w, "llama_kv_cache: CUDA0 KV buffer size = 32.00 MiB\n")

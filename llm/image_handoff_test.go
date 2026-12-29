@@ -345,7 +345,7 @@ func TestImageHandoffCanceledSaveReleasesLock(t *testing.T) {
 	}))
 	defer srv.Close()
 	cfg := &imageHandoffConfig{directory: dir, auth: "test", budget: 64}
-	runner := &llamaServerRunner{cmd: exec.Command(exe), port: srv.Listener.Addr().(*net.TCPAddr).Port, launch: llamaServerLaunchConfig{handoff: cfg}}
+	runner := &llamaServerRunner{cmd: exec.Command(exe), port: srv.Listener.Addr().(*net.TCPAddr).Port, launch: llamaServerLaunchConfig{handoff: cfg}, sem: semaphore.NewWeighted(1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	returned := make(chan struct{})
@@ -363,8 +363,16 @@ func TestImageHandoffCanceledSaveReleasesLock(t *testing.T) {
 		close(release)
 		t.Fatal("file lock released during native write")
 	}
+	if runner.sem.TryAcquire(1) {
+		runner.sem.Release(1)
+		t.Error("cancelled save admitted a chat while the native writer still held the slot")
+	}
 	close(release)
 	waitForHandoffCleanup(t, cfg)
+	if !runner.sem.TryAcquire(1) {
+		t.Fatal("native writer did not release the slot after cancellation")
+	}
+	runner.sem.Release(1)
 }
 
 func waitForHandoffCleanup(t *testing.T, cfg *imageHandoffConfig) {

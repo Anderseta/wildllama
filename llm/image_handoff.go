@@ -309,11 +309,16 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 	}
 	// A cancelled HTTP lease may end before the native request finishes.
 	// Only take a snapshot of an idle slot, including its checkpoint metadata.
+	detached := false
 	if s.sem != nil {
 		if !s.sem.TryAcquire(1) {
 			return
 		}
-		defer s.sem.Release(1)
+		defer func() {
+			if !detached {
+				s.sem.Release(1)
+			}
+		}()
 	}
 	s.collectChatCheckpoint(ctx, 2*time.Second)
 	if ctx.Err() != nil {
@@ -375,7 +380,16 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 	var out saveResult
 	select {
 	case <-ctx.Done():
-		go func() { cleanup(<-result) }()
+		// Cancellation can leave the text runner resident. Keep its slot
+		// reserved until the in-flight save returns, just like the file lock.
+		detached = true
+		go func() {
+			out := <-result
+			if s.sem != nil {
+				s.sem.Release(1)
+			}
+			cleanup(out)
+		}()
 		return
 	case out = <-result:
 	}

@@ -71,20 +71,35 @@ func (s *llamaServerRunner) runtimeStreamEventError(body []byte, since uint64) e
 	}
 	var event struct {
 		detail
-		Error *detail `json:"error"`
+		Error json.RawMessage `json:"error"`
 	}
+	code := http.StatusInternalServerError
 	if json.Unmarshal(body, &event) == nil {
-		info := event.detail
-		if event.Error != nil {
-			info = *event.Error
-		}
-		if message := strings.TrimSpace(info.Message); message != "" {
-			var code int
-			if json.Unmarshal(info.Code, &code) != nil || code < 400 || code > 599 {
-				code = http.StatusInternalServerError
+		var inner detail
+		// A runner can put the status on the envelope while returning
+		// either a string or a partial error object. Override only fields
+		// carrying usable values. Symbolic provider codes are not HTTP statuses.
+		if len(event.Error) > 0 {
+			if event.Error[0] == '"' {
+				_ = json.Unmarshal(event.Error, &inner.Message)
+			} else {
+				_ = json.Unmarshal(event.Error, &inner)
 			}
+		}
+		for _, raw := range []json.RawMessage{inner.Code, event.Code} {
+			var status int
+			if len(raw) > 0 && json.Unmarshal(raw, &status) == nil && status >= 400 && status <= 599 {
+				code = status
+				break
+			}
+		}
+		message := strings.TrimSpace(inner.Message)
+		if message == "" {
+			message = strings.TrimSpace(event.Message)
+		}
+		if message != "" {
 			return s.runtimeStreamError(message, since, code)
 		}
 	}
-	return s.runtimeStreamBodyError(body, since, http.StatusInternalServerError)
+	return s.runtimeStreamBodyError(body, since, code)
 }

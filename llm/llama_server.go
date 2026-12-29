@@ -4636,8 +4636,9 @@ func (w *memoryParsingWriter) observeMemoryLineLocked(b []byte) {
 					}
 				}
 				group := ""
-				if !projector && (kind == "KV" || kind == "RS") {
-					// A fully recurrent context can have RS without any KV bank.
+				if !projector && kind != "model" {
+					// Recurrent models can have RS without KV. Whole-prompt
+					// models may only log output or compute workspace.
 					current.hasContextBuffers = true
 					w.managedMappings = false
 				}

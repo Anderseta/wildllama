@@ -246,6 +246,12 @@ func TestNativeStreamRetainsErrorStatusAndMessage(t *testing.T) {
 			want         int
 		}{
 			{"request", `data: {"error":{"message":"request rejected","code":400}}`, 400},
+			{"string error", `data: {"error":"request rejected","code":429}`, 429},
+			{"outer code", `data: {"error":{"message":"request rejected"},"code":503}`, 503},
+			{"outer message", `data: {"error":{"code":422},"message":"request rejected"}`, 422},
+			{"symbolic code", `data: {"code":429,"error":{"code":"rate_limit","message":"request rejected"}}`, 429},
+			{"blank inner message", `data: {"code":503,"message":"request rejected","error":{"code":null,"message":" "}}`, 503},
+			{"inner details", `data: {"error":{"code":409,"message":"request rejected"},"code":500,"message":"fallback"}`, 409},
 			{"capacity", "event: error\n" + `data: {"message":"request rejected","code":429}`, 429},
 			{"not a status", `data: {"error":{"message":"request rejected","code":200}}`, 500},
 		} {
@@ -256,6 +262,17 @@ func TestNativeStreamRetainsErrorStatusAndMessage(t *testing.T) {
 					t.Fatalf("done=%t status=%d error=%v", done, status.StatusCode, err)
 				}
 			})
+		}
+	}
+}
+
+func TestNativeStreamErrorCodeWithoutMessage(t *testing.T) {
+	const event = `{"error":{"code":503}}`
+	for _, chat := range []bool{true, false} {
+		done, err := runStreamFixture(t, t.Context(), chat, 200, strings.NewReader("data: "+event+"\n\n"), nil)
+		var status api.StatusError
+		if done || !errors.As(err, &status) || status.StatusCode != 503 || status.ErrorMessage != event {
+			t.Fatalf("chat=%t done=%t error=%v", chat, done, err)
 		}
 	}
 }
