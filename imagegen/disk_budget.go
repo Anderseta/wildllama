@@ -43,12 +43,45 @@ func CheckGenerationSpace(ctx context.Context, outputDir, workDir string, p Prof
 		if err != nil {
 			return err
 		}
+		if !src.Mode().IsRegular() || src.Size() <= 0 {
+			return errors.New("prepared video must be a nonempty regular file")
+		}
 		outputBytes += src.Size()
 	}
-	if err := CheckDiskSpace(ctx, outputDir, outputBytes); err != nil {
+	mib, _ := ctx.Value(diskReserveKey{}).(int)
+	if mib <= 0 {
+		return ctx.Err()
+	}
+	workBytes := int64(16 << 20)
+	if r.Video != nil && r.Video.History != nil && r.VideoCheckpoint.Step() == 0 {
+		workBytes += r.Video.History.scratchBytes(p.Width, p.Height)
+	}
+	if err := checkGenerationVolumes(outputDir, workDir, outputBytes, workBytes, int64(mib)<<20, DiskFilesystem, availableDiskSpace); err != nil {
 		return err
 	}
-	return CheckDiskSpace(ctx, workDir, 16<<20)
+	return ctx.Err()
+}
+
+// When both directories share a volume the writes coexist and only the
+// headroom is shared. Separate checks can otherwise spend the same bytes twice.
+func checkGenerationVolumes(outputDir, workDir string, outputBytes, workBytes, reserve int64, volume func(string) (string, error), available func(string) (uint64, error)) error {
+	outputVolume, err := volume(outputDir)
+	if err != nil {
+		return err
+	}
+	workVolume, err := volume(workDir)
+	if err != nil {
+		return err
+	}
+	if outputVolume == workVolume {
+		if outputBytes < 0 || workBytes < 0 || outputBytes > math.MaxInt64-workBytes {
+			return errors.New("invalid combined disk space reservation")
+		}
+		outputBytes += workBytes
+	} else if err := checkDiskSpace(workDir, workBytes, reserve, available); err != nil {
+		return err
+	}
+	return checkDiskSpace(outputDir, outputBytes, reserve, available)
 }
 
 // CheckDiskSpace checks the target filesystem, including an as-yet nonexistent

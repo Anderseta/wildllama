@@ -223,18 +223,24 @@ func (v VideoOptions) FrameBufferBytes(p Profile) int64 {
 	return bytes
 }
 
-func (v VideoOptions) CheckFrameMemory(p Profile, totalPhysical uint64) error {
+// frameWorkingBytes excludes the two recovery slots held by the parent.
+// The native runner's budget already has their size subtracted.
+func (v VideoOptions) frameWorkingBytes(p Profile) int64 {
 	required := v.FrameBufferBytes(p)
-	label := "o tensor RGB do vídeo"
 	if v.LongEnabled() {
-		// Keep the decoded output, latent timeline and optional double-buffered
-		// checkpoint within the host budget even with a tiny device window.
-		label = "o vídeo longo com seu estado temporal"
 		if v.History != nil {
 			required += int64(v.History.Prefix) * int64(p.Width*p.Height) * 12
 		}
 		required += v.LongLatentBytes(p.Width, p.Height)
-		required += v.RecoveryBytes(p.Width, p.Height)
+	}
+	return required
+}
+
+func (v VideoOptions) CheckFrameMemory(p Profile, totalPhysical uint64) error {
+	required := v.frameWorkingBytes(p) + v.RecoveryBytes(p.Width, p.Height)
+	label := "o tensor RGB do vídeo"
+	if v.LongEnabled() {
+		label = "o vídeo longo com seu estado temporal"
 	}
 	var limitMiB uint64
 	var source string

@@ -30,6 +30,22 @@ func TestImageDiskBudgetAccountsRemainingBytesAndReserve(t *testing.T) {
 	}
 }
 
+func TestImageDiskBudgetAccountsForSharedAndSeparateVolumes(t *testing.T) {
+	out, work := t.TempDir(), t.TempDir()
+	volume := func(path string) (string, error) { return path, nil }
+	available := func(string) (uint64, error) { return 100, nil }
+	check := func(output, scratch int64) error {
+		return checkGenerationVolumes(out, work, output, scratch, 10, volume, available)
+	}
+	require.NoError(t, check(80, 40))
+	require.ErrorIs(t, check(80, 91), ErrInsufficientDiskSpace)
+	require.ErrorIs(t, check(91, 40), ErrInsufficientDiskSpace)
+	volume = DiskFilesystem
+	require.NoError(t, check(50, 40))
+	require.ErrorIs(t, check(51, 40), ErrInsufficientDiskSpace)
+	require.Error(t, check(math.MaxInt64, 1))
+}
+
 func TestImageDiskBudgetChecksIncludedVideoBeforeGeneration(t *testing.T) {
 	root := t.TempDir()
 	out, work := filepath.Join(root, "out"), filepath.Join(root, "work")
@@ -38,11 +54,18 @@ func TestImageDiskBudgetChecksIncludedVideoBeforeGeneration(t *testing.T) {
 		HistoryFile: filepath.Join(root, "clip.webm")}
 	check := func() error { return CheckGenerationSpace(t.Context(), out, work, profile, request) }
 	require.ErrorIs(t, check(), os.ErrNotExist)
+	request.HistoryFile = root
+	require.Error(t, check(), "the imported video must be a regular file")
+	request.HistoryFile = filepath.Join(root, "clip.webm")
 	request.Video.History.Include = false
 	require.NoError(t, check())
 	request.Video.History.Include = true
+	require.NoError(t, os.WriteFile(request.HistoryFile, nil, 0600))
+	require.Error(t, check(), "the imported video must not be empty")
 	require.NoError(t, os.WriteFile(request.HistoryFile, []byte("clip"), 0600))
 	require.NoError(t, check())
+	request.Video.History.Prefix = 22
+	require.Equal(t, int64(22*960*960*3+37*800*8), request.Video.History.scratchBytes(960, 960))
 	require.NoDirExists(t, out)
 	require.NoDirExists(t, work)
 }

@@ -123,6 +123,17 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	cfg.ConditioningCacheMiB = 256
 	p.MaxRAMMiB = 128
 	bypass()
+	// Run passes the *child's* remaining budget after subtracting the two
+	// recovery slots. Admit a cached edit at the actual RGB8 boundary.
+	v.Long.Resume = true
+	pixels := int64(p.Width * p.Height)
+	child := pixels*int64(3*v.OutputFrames()+12*v.History.Prefix) +
+		v.LongLatentBytes(p.Width, p.Height) + c.entry.memory.size + (256 << 20)
+	p.MaxRAMMiB = int((child + (1 << 20) - 1) >> 20)
+	run(true)
+	p.MaxRAMMiB--
+	bypass()
+	v.Long.Resume = false
 	p.MaxRAMMiB = 0
 	r.VoiceReference = []byte{1}
 	bypass()

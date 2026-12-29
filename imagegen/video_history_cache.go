@@ -115,7 +115,7 @@ func (c *VideoHistoryCache) bind(ctx context.Context, cmd *exec.Cmd, p Profile, 
 	}
 	size := 1 + int64(p.Width/16)*int64(p.Height/16)*24*4*int64(2+5*((h.Prefix-5)/17))
 	if size > min(int64(8<<20), int64(cfg.ConditioningCacheMiB)<<20) ||
-		(p.MaxRAMMiB > 0 && int64(p.MaxRAMMiB)<<20 < r.Video.RGBFloatBytes(p.Width, p.Height)+r.Video.LongLatentBytes(p.Width, p.Height)+r.Video.RecoveryBytes(p.Width, p.Height)+size+(256<<20)) {
+		(p.MaxRAMMiB > 0 && int64(p.MaxRAMMiB)<<20 < r.Video.frameWorkingBytes(p)+size+(256<<20)) {
 		return nil
 	}
 	data, err := json.Marshal([]any{h.Prefix, p.Width, p.Height, p.VAETiling, p.FlashAttention, p.OffloadToCPU, p.CPUThreads, mode, p.LoRAs})

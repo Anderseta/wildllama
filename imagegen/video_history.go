@@ -406,18 +406,28 @@ func (r Request) resumeHasHistory(status RunnerStatus) bool {
 		r.Video.LongResume() && r.Video.Long.Method == "motion" && r.VideoCheckpoint.Step() > 0
 }
 
+// prepareHistory keeps both files until publication. Use the same 40 Hz
+// rounding for admission, audio trimming and output length validation.
+func (h VideoHistory) audioSamples() int {
+	return ((h.Prefix*5 + 1) / 3) * 800
+}
+
+func (h VideoHistory) scratchBytes(width, height int) int64 {
+	return int64(h.Prefix)*int64(width)*int64(height)*3 + int64(h.audioSamples())*8
+}
+
 // Only a bounded prefix is converted to RGB and planarized inside the VAE.
 // Seek to a preceding frame to tolerate container timestamp rounding.
 func prepareHistory(ctx context.Context, dir, file string, h *VideoHistory, w, height int) error {
 	if h == nil || h.Frames < h.Prefix || h.Prefix < 5 || h.Prefix > 56 || h.Prefix%17 != 5 || file == "" {
 		return errors.New("histórico de vídeo inválido")
 	}
-	if err := CheckDiskSpace(ctx, dir, int64(h.Prefix*w*height*3)+(2<<20)); err != nil {
+	if err := CheckDiskSpace(ctx, dir, h.scratchBytes(w, height)+(2<<20)); err != nil {
 		return err
 	}
 	rgb, pcm := filepath.Join(dir, "history.rgb"), filepath.Join(dir, "history.pcm")
 	frames := h.Prefix
-	samples := ((frames*5 + 1) / 3) * 800
+	samples := h.audioSamples()
 	start := max(0, h.Frames-frames-24)
 	offset := h.Frames - start - frames
 	// Audio VAE uses the nearest 40 Hz boundary. End at the same sample as
