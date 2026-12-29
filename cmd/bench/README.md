@@ -207,6 +207,13 @@ The tool reports the following metrics for each epoch:
  * **load**: Model loading time (one-time cost)
  * **total**: Total request duration
 
+In OpenAI mode, the client uses the reported completion token count, with
+llama.cpp's predicted count as a fallback. If both counts are missing,
+the benchmark keeps the timing results, omits the client generation rate
+and skips short-response retries. One stream event may contain many tokens.
+A zero rate with a positive count indicates that the duration was unavailable
+or below the timer's resolution.
+
 Additionally, the model info comment line (displayed once per model before epochs) includes:
 
  * **Params**: Model parameter count (e.g., 4.3B)

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/streamio"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -187,7 +188,7 @@ func TestNativeStreamEventsAreIndependent(t *testing.T) {
 }
 
 func TestStreamEventDecoderParity(t *testing.T) {
-	var decoder streamEventDecoder
+	var decoder streamio.EventDecoder
 	var got, want []llamaServerCompletionResponse
 	for i, frame := range []string{
 		` {"content":"café \ud83d\ude80\n\t\"","stop":false}`,
@@ -202,7 +203,7 @@ func TestStreamEventDecoderParity(t *testing.T) {
 		event := []byte(frame)
 		var actual, expected llamaServerCompletionResponse
 		wantErr := json.Unmarshal(event, &expected)
-		gotErr := decoder.decode(event, &actual)
+		gotErr := decoder.Decode(event, &actual)
 		if fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
 			t.Fatalf("event %d: error %v, want %v", i, gotErr, wantErr)
 		}

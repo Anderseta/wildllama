@@ -46,6 +46,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/internal/runnerport"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 )
@@ -1687,6 +1688,7 @@ func (s *llamaServerRunner) startProcess() error {
 	s.startLoadTracking(s.loadStart)
 
 	// Reap subprocess when it exits.
+	grammars := schemaGrammars
 	go func(cmd *exec.Cmd, done chan struct{}) {
 		err := cmd.Wait()
 		port.Release()
@@ -1698,6 +1700,7 @@ func (s *llamaServerRunner) startProcess() error {
 			s.doneErr = errors.New(msg)
 		}
 		close(done)
+		grammars.retire(done)
 	}(s.cmd, s.done)
 
 	return nil
@@ -2252,7 +2255,11 @@ type llamaServerCompletionRequest struct {
 // converter. An empty completion evaluates and generates nothing, but its
 // final response still reports the grammar the schema was converted to.
 func (s *llamaServerRunner) schemaGrammar(ctx context.Context, schema json.RawMessage) (string, error) {
-	return schemaGrammars.getOrConvert(string(schema), func() (string, error) {
+	_, child, _, closed := s.processSnapshot()
+	if closed {
+		return "", errRunnerClosed
+	}
+	return schemaGrammars.getOrConvert(ctx, schemaGrammarKey{child, string(schema)}, func() (string, error) {
 		return s.convertSchemaGrammar(ctx, schema)
 	})
 }
@@ -2599,7 +2606,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 
 	// Release the response body before publishing a terminal callback.
 	// Follow-up requests may need the same native connection.
-	scanner := newStreamScanner(res.Body)
+	scanner := streamio.NewLineScanner(res.Body, llamaServerStreamInitialBufferSize, llamaServerStreamMaxBufferSize)
 
 	var lastToken string
 	var tokenRepeat int
@@ -2607,7 +2614,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	var hasFinalResp bool
 	var progress llamaServerProgressEmitter
 	var lsResp llamaServerCompletionResponse
-	var events streamEventDecoder
+	var events streamio.EventDecoder
 
 	for ctx.Err() == nil && scanner.Scan() {
 		select {
@@ -2615,7 +2622,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return ctx.Err()
 		default:
 			lsResp = llamaServerCompletionResponse{}
-			evt, failed, err := events.read(ctx, scanner, &lsResp)
+			evt, failed, err := events.Read(ctx, scanner, &lsResp, llamaServerStreamMaxBufferSize)
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)
 			}
@@ -3068,7 +3075,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	}
 	defer res.Body.Close()
 
-	scanner := newStreamScanner(res.Body)
+	scanner := streamio.NewLineScanner(res.Body, llamaServerStreamInitialBufferSize, llamaServerStreamMaxBufferSize)
 
 	toolCalls := map[int]*llamaServerToolCallAccumulator{}
 	var finalResp ChatResponse
@@ -3077,7 +3084,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	var generationProgress GenerationProgressEmitter
 	var lsResp llamaServerChatResponse
 	var firstChoice [1]llamaServerChatChoice
-	var events streamEventDecoder
+	var events streamio.EventDecoder
 
 	for ctx.Err() == nil && scanner.Scan() {
 		select {
@@ -3088,7 +3095,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			// within this request, clearing omitted fields before each decode.
 			firstChoice[0] = llamaServerChatChoice{}
 			lsResp = llamaServerChatResponse{Choices: firstChoice[:0]}
-			evt, failed, err := events.read(ctx, scanner, &lsResp)
+			evt, failed, err := events.Read(ctx, scanner, &lsResp, llamaServerStreamMaxBufferSize)
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)
 			}

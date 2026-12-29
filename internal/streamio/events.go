@@ -1,4 +1,4 @@
-package llm
+package streamio
 
 import (
 	"bufio"
@@ -6,18 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-
-	"github.com/ollama/ollama/internal/streamio"
 )
-
-func newStreamScanner(body io.Reader) *bufio.Scanner {
-	return streamio.NewLineScanner(body, llamaServerStreamInitialBufferSize, llamaServerStreamMaxBufferSize)
-}
 
 // Native runners can send raw JSON lines or SSE. Keep the event type through
 // comments and metadata until the blank line delimiting an SSE event.
-func (d *streamEventDecoder) payload(line []byte) ([]byte, bool) {
+func (d *EventDecoder) payload(line []byte) ([]byte, bool) {
 	if len(line) == 0 {
 		d.errorEvent = false
 		return nil, false
@@ -36,18 +29,18 @@ func (d *streamEventDecoder) payload(line []byte) ([]byte, bool) {
 	return bytes.TrimSpace(line), d.errorEvent
 }
 
-// A request reuses the JSON scanner, decode state and read buffer across its
+// EventDecoder reuses the JSON scanner, decode state and read buffer across
 // ordinary token events. Large events decode directly from the SSE scanner.
-type streamEventDecoder struct {
+type EventDecoder struct {
 	reader     bytes.Reader
 	decoder    *json.Decoder
 	errorEvent bool
 }
 
-// Native runners also send complete JSON lines without SSE separators. Decode
-// those immediately. Only an unfinished SSE object needs to retain bytes and
-// read the remaining data fields through the event boundary.
-func (d *streamEventDecoder) read(ctx context.Context, scanner *bufio.Scanner, dst any) ([]byte, bool, error) {
+// Read decodes the current line, joining only unfinished SSE data fields.
+// The returned bytes are valid until the next Scan. The bool marks an
+// explicit error event. The caller must also check the scanner's final error.
+func (d *EventDecoder) Read(ctx context.Context, scanner *bufio.Scanner, dst any, limit int) ([]byte, bool, error) {
 	line := scanner.Bytes()
 	event, failed := d.payload(line)
 	if len(event) == 0 || bytes.Equal(event, []byte("[DONE]")) {
@@ -57,7 +50,7 @@ func (d *streamEventDecoder) read(ctx context.Context, scanner *bufio.Scanner, d
 		// Keep native diagnostics in their original envelope.
 		dst = &struct{}{}
 	}
-	err := d.decode(event, dst)
+	err := d.Decode(event, dst)
 	syntax, ok := err.(*json.SyntaxError)
 	if !ok || syntax.Offset != int64(len(event)) || event[0] != '{' || !bytes.HasPrefix(line, []byte("data:")) {
 		return event, failed, err
@@ -85,8 +78,8 @@ func (d *streamEventDecoder) read(ctx context.Context, scanner *bufio.Scanner, d
 			}
 			continue
 		}
-		if len(event)+1+len(part) > llamaServerStreamMaxBufferSize {
-			return nil, false, fmt.Errorf("llama-server stream event exceeded %d MB limit", llamaServerStreamMaxBufferSize/(1000*1000))
+		if len(event)+1+len(part) > limit {
+			return nil, false, fmt.Errorf("stream event exceeded %d MB limit", limit/(1000*1000))
 		}
 		event = append(event, '\n')
 		event = append(event, part...)
@@ -97,11 +90,12 @@ func (d *streamEventDecoder) read(ctx context.Context, scanner *bufio.Scanner, d
 	if failed {
 		return event, true, nil
 	}
-	return event, false, d.decode(event, dst)
+	return event, false, d.Decode(event, dst)
 }
 
-func (d *streamEventDecoder) decode(event []byte, dst any) error {
-	if len(event) == 0 || len(event) > llamaServerStreamInitialBufferSize || event[len(event)-1] != '}' {
+// Decode reads one complete JSON event, retaining at most a small decoder.
+func (d *EventDecoder) Decode(event []byte, dst any) error {
+	if len(event) == 0 || len(event) > 4<<10 || event[len(event)-1] != '}' {
 		return json.Unmarshal(event, dst)
 	}
 	d.reader.Reset(event)
@@ -111,8 +105,10 @@ func (d *streamEventDecoder) decode(event []byte, dst any) error {
 	// Decode accepts consecutive JSON values. An SSE event must contain only
 	// one, even when the first one is a valid terminal frame.
 	start := d.decoder.InputOffset()
-	if err := d.decoder.Decode(dst); err == nil && d.decoder.InputOffset()-start == int64(len(event)) {
-		return nil
+	if err := d.decoder.Decode(dst); d.decoder.InputOffset()-start == int64(len(event)) {
+		// A complete value may have failed a type or custom unmarshal
+		// check. Replaying it would call the same decoder twice.
+		return err
 	}
 	d.decoder = nil
 	return json.Unmarshal(event, dst)

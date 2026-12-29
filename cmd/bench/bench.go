@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -22,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/streamio"
 )
 
 type flagOptions struct {
@@ -541,9 +541,9 @@ func OutputMetrics(w io.Writer, format string, metrics []Metrics, verbose bool) 
 						promptCounts += fmt.Sprintf(" %d cached-prompt-token", *m.CachedPromptCount)
 					}
 				}
-				if m.Count > 0 {
+				if m.Count > 0 && m.Duration > 0 {
 					nsPerToken := float64(m.Duration.Nanoseconds()) / float64(m.Count)
-					tokensPerSec := float64(m.Count) / (float64(m.Duration.Nanoseconds()) + 1e-12) * 1e9
+					tokensPerSec := float64(m.Count) / m.Duration.Seconds()
 					fmt.Fprintf(w, "BenchmarkModel/name=%s/step=%s 1 %.2f ns/token %.2f token/sec%s\n",
 						m.Model, m.Step, nsPerToken, tokensPerSec, promptCounts)
 				} else {
@@ -567,9 +567,9 @@ func OutputMetrics(w io.Writer, format string, metrics []Metrics, verbose bool) 
 			if isRateStep(m.Step) {
 				var nsPerToken float64
 				var tokensPerSec float64
-				if m.Count > 0 {
+				if m.Count > 0 && m.Duration > 0 {
 					nsPerToken = float64(m.Duration.Nanoseconds()) / float64(m.Count)
-					tokensPerSec = float64(m.Count) / (float64(m.Duration.Nanoseconds()) + 1e-12) * 1e9
+					tokensPerSec = float64(m.Count) / m.Duration.Seconds()
 				}
 				fmt.Fprintf(w, "%s,%s,%d,%.2f,%.2f,%s\n", m.Model, m.Step, m.Count, nsPerToken, tokensPerSec, cachedPromptCount)
 			} else {
@@ -858,10 +858,11 @@ func unloadModel(client *api.Client, model string, timeout int) error {
 
 // openaiMetrics holds performance data extracted from an OpenAI-compatible streaming response.
 type openaiMetrics struct {
-	PromptTokens     int
-	CompletionTokens int
-	TTFT             time.Duration
-	TotalDuration    time.Duration
+	PromptTokens        int
+	CompletionTokens    int
+	HasCompletionTokens bool
+	TTFT                time.Duration
+	TotalDuration       time.Duration
 
 	// Server-reported timings (when available). Zero if not provided.
 	ServerPromptMS    float64
@@ -921,32 +922,19 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
 
 	metrics := &openaiMetrics{}
 	var ttftOnce sync.Once
-	chunkTokens := 0
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(nil, 8<<20)
-	finished := false
+	const maxEvent = 8 << 20
+	scanner := streamio.NewLineScanner(resp.Body, 4096, maxEvent)
+	var events streamio.EventDecoder
+	var finished, received bool
 	for scanner.Scan() {
-		data, ok := bytes.CutPrefix(scanner.Bytes(), []byte("data:"))
-		if !ok {
-			continue
-		}
-		data = bytes.TrimSpace(data)
-		if bytes.Equal(data, []byte("[DONE]")) {
-			finished = true
-			break
-		}
-
 		var chunk struct {
-			Error *struct {
-				Message string `json:"message"`
-			} `json:"error"`
+			Error   json.RawMessage `json:"error"`
 			Choices []struct {
 				FinishReason string `json:"finish_reason"`
 				Delta        struct {
@@ -957,11 +945,11 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 				} `json:"delta"`
 			} `json:"choices"`
 			Usage *struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
+				PromptTokens     *int `json:"prompt_tokens"`
+				CompletionTokens *int `json:"completion_tokens"`
 				// Stock OpenAI; Splash and vLLM both report it.
 				PromptTokensDetails *struct {
-					CachedTokens int `json:"cached_tokens"`
+					CachedTokens *int `json:"cached_tokens"`
 				} `json:"prompt_tokens_details"`
 			} `json:"usage"`
 			// Splash. start_to_first_token excludes queueing; prefill.tokens
@@ -983,19 +971,36 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 			} `json:"metrics"`
 			// llama.cpp and Ollama. prompt_n excludes what cache_n served.
 			Timings *struct {
-				CacheN      int     `json:"cache_n"`
+				CacheN      *int    `json:"cache_n"`
 				PromptN     int     `json:"prompt_n"`
 				PromptMS    float64 `json:"prompt_ms"`
-				PredictedN  int     `json:"predicted_n"`
+				PredictedN  *int    `json:"predicted_n"`
 				PredictedMS float64 `json:"predicted_ms"`
 			} `json:"timings"`
 		}
-		if err := json.Unmarshal(data, &chunk); err != nil {
+		data, failed, err := events.Read(ctx, scanner, &chunk, maxEvent)
+		if failed {
+			return nil, fmt.Errorf("benchmark stream error: %.1024s", data)
+		}
+		if err != nil {
+			// Some compatible servers interleave plain text status messages.
+			// Do not silently discard a broken JSON response or a split error.
+			if len(data) != 0 && data[0] != '{' && data[0] != '[' && ctx.Err() == nil {
+				continue
+			}
+			return nil, fmt.Errorf("invalid benchmark event: %w", err)
+		}
+		if len(data) == 0 {
 			continue
 		}
-		if chunk.Error != nil {
-			return nil, fmt.Errorf("benchmark stream error: %s", chunk.Error.Message)
+		if bytes.Equal(data, []byte("[DONE]")) {
+			finished = true
+			break
 		}
+		if len(chunk.Error) > 0 && !bytes.Equal(chunk.Error, []byte("null")) {
+			return nil, fmt.Errorf("benchmark stream error: %.1024s", chunk.Error)
+		}
+		received = received || len(chunk.Choices) > 0 || chunk.Usage != nil || chunk.Metrics != nil || chunk.Timings != nil
 		if len(chunk.Choices) > 0 {
 			if chunk.Choices[0].FinishReason != "" {
 				finished = true
@@ -1005,7 +1010,6 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 				ttftOnce.Do(func() {
 					metrics.TTFT = time.Since(start)
 				})
-				chunkTokens++
 				if *fOpt.debug {
 					fmt.Fprint(os.Stderr, text)
 				}
@@ -1013,10 +1017,14 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 		}
 
 		if chunk.Usage != nil {
-			metrics.PromptTokens = chunk.Usage.PromptTokens
-			metrics.CompletionTokens = chunk.Usage.CompletionTokens
-			if d := chunk.Usage.PromptTokensDetails; d != nil {
-				metrics.CachedTokens = d.CachedTokens
+			if n := chunk.Usage.PromptTokens; n != nil {
+				metrics.PromptTokens = *n
+			}
+			if n := chunk.Usage.CompletionTokens; n != nil {
+				metrics.CompletionTokens, metrics.HasCompletionTokens = *n, true
+			}
+			if d := chunk.Usage.PromptTokensDetails; d != nil && d.CachedTokens != nil {
+				metrics.CachedTokens = *d.CachedTokens
 				metrics.HasCachedTokens = true
 			}
 		}
@@ -1026,10 +1034,16 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 		case chunk.Timings != nil:
 			metrics.ServerPromptTokens = chunk.Timings.PromptN
 			metrics.ServerPromptMS = chunk.Timings.PromptMS
-			metrics.ServerPredictedTokens = chunk.Timings.PredictedN
+			if n := chunk.Timings.PredictedN; n != nil {
+				metrics.ServerPredictedTokens = *n
+				if !metrics.HasCompletionTokens {
+					metrics.CompletionTokens = *n
+				}
+			}
 			metrics.ServerPredictedMS = chunk.Timings.PredictedMS
-			metrics.CachedTokens = chunk.Timings.CacheN
-			metrics.HasCachedTokens = true
+			if n := chunk.Timings.CacheN; n != nil {
+				metrics.CachedTokens, metrics.HasCachedTokens = *n, true
+			}
 			metrics.HasTimings = true
 		case chunk.Metrics != nil && chunk.Metrics.RequestLatency != nil:
 			if p := chunk.Metrics.Prefill; p != nil {
@@ -1051,7 +1065,7 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	if !finished {
+	if !finished || !received {
 		return nil, fmt.Errorf("benchmark stream ended before completion: %w", io.ErrUnexpectedEOF)
 	}
 	metrics.TotalDuration = time.Since(start)
@@ -1060,9 +1074,11 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 		fmt.Fprintln(os.Stderr)
 	}
 
-	if metrics.CompletionTokens == 0 {
-		metrics.CompletionTokens = chunkTokens
+	if min(metrics.PromptTokens, metrics.CompletionTokens, metrics.ServerPromptTokens, metrics.ServerPredictedTokens, metrics.CachedTokens) < 0 ||
+		min(metrics.ServerPromptMS, metrics.ServerPredictedMS) < 0 || max(metrics.ServerPromptMS, metrics.ServerPredictedMS) >= float64(math.MaxInt64)/float64(time.Millisecond) {
+		return nil, errors.New("invalid benchmark counts or durations")
 	}
+	metrics.HasCompletionTokens = metrics.HasCompletionTokens || metrics.CompletionTokens > 0
 
 	return metrics, nil
 }
@@ -1149,7 +1165,7 @@ func benchmarkOpenAI(fOpt flagOptions, models []string, out io.Writer) error {
 					break
 				}
 
-				short = *fOpt.maxTokens > 0 && oaiMetrics.CompletionTokens < *fOpt.maxTokens
+				short = *fOpt.maxTokens > 0 && oaiMetrics.HasCompletionTokens && oaiMetrics.CompletionTokens < *fOpt.maxTokens
 				if !short || attempt == maxShortResponseRetries {
 					break
 				}
@@ -1172,14 +1188,16 @@ func benchmarkOpenAI(fOpt flagOptions, models []string, out io.Writer) error {
 				}
 			}
 
-			// Client-derived everywhere; within 0.1% of llama-server's own figure.
-			metrics := []Metrics{
-				{
+			// A single event can contain many tokens. Without a reported
+			// count there is no rate to publish or basis for a short retry.
+			metrics := make([]Metrics, 0, 5)
+			if oaiMetrics.HasCompletionTokens {
+				metrics = append(metrics, Metrics{
 					Model:    model,
 					Step:     "generate",
 					Count:    oaiMetrics.CompletionTokens,
 					Duration: oaiMetrics.TotalDuration - oaiMetrics.TTFT,
-				},
+				})
 			}
 
 			// Server-only: time-to-first-token also carries setup, queueing

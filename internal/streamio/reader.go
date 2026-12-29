@@ -4,8 +4,22 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"sync"
 )
+
+// CloseOnCancel interrupts a pending read even when a transport stops
+// watching its request context after the headers. The caller must defer
+// the returned function to join a concurrent Close or close on normal exit.
+func CloseOnCancel(ctx context.Context, body io.Closer) func() {
+	closeBody := sync.OnceFunc(func() { _ = body.Close() })
+	stop := context.AfterFunc(ctx, closeBody)
+	return func() {
+		stop()
+		closeBody()
+	}
+}
 
 // ReadSome tolerates transient empty reads permitted by io.Reader, but stops
 // a broken reader from spinning in json.Decoder or io.Copy. The empty-read
@@ -57,19 +71,58 @@ func (r *Reader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// ReadPrefix caps diagnostics and small metadata bodies, including on
+// transports which return empty reads without reporting EOF.
+func ReadPrefix(r io.Reader, limit int64) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(&Reader{Reader: r}, limit))
+}
+
+var ErrExcessLength = errors.New("body exceeds Content-Length")
+
+// ReadExact fills the caller's admitted allocation. ReadFull alone can
+// discard a transport error that arrived with the last expected byte.
+func ReadExact(r io.Reader, dst []byte) error {
+	src := &Reader{Reader: r}
+	if _, err := io.ReadFull(src, dst); err != nil {
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	var extra [1]byte
+	if n, err := src.Read(extra[:]); err != nil && err != io.EOF {
+		return err
+	} else if n != 0 {
+		return ErrExcessLength
+	}
+	return nil
+}
+
 // NewLineScanner reads complete events, accepting an unterminated last
 // line only at a clean end of stream.
 func NewLineScanner(body io.Reader, initial, limit int) *bufio.Scanner {
 	s := bufio.NewScanner(body)
-	s.Buffer(make([]byte, 0, initial), limit)
+	s.Buffer(make([]byte, 0, max(0, min(initial, limit))), limit)
+	// Scanner retains the whole unfinished record when it refills its
+	// buffer. Search only the new bytes, including after a buffer growth.
+	scanned := 0
 	s.Split(func(data []byte, atEOF bool) (int, []byte, error) {
-		// ScanLines treats every read error as EOF. Only a clean EOF can
-		// delimit an unterminated event, even if it looks like valid JSON.
-		// Keep any complete lines returned alongside a transport error.
-		if atEOF && s.Err() != nil && bytes.IndexByte(data, '\n') < 0 {
+		if i := bytes.IndexByte(data[scanned:], '\n'); i >= 0 {
+			end := scanned + i
+			scanned = 0
+			return end + 1, bytes.TrimSuffix(data[:end], []byte{'\r'}), nil
+		}
+		// Keep complete lines returned alongside a transport error, but
+		// only let a clean EOF delimit an unterminated final event.
+		if atEOF {
+			scanned = 0
+			if s.Err() == nil && len(data) > 0 {
+				return len(data), bytes.TrimSuffix(data, []byte{'\r'}), nil
+			}
 			return 0, nil, nil
 		}
-		return bufio.ScanLines(data, atEOF)
+		scanned = len(data)
+		return 0, nil, nil
 	})
 	return s
 }

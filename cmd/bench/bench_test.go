@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1766,6 +1767,11 @@ func TestOpenAIBenchmarkStreamCompletion(t *testing.T) {
 	}{
 		{"truncated", "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n", true},
 		{"server error", "data: {\"error\":{\"message\":\"runner stopped\"}}\n\ndata: [DONE]\n", true},
+		{"string error", "data: {\"error\":\"runner stopped\"}\n\ndata: [DONE]\n", true},
+		{"named SSE error", "event: error\ndata: {\"message\":\"runner stopped\"}\n\ndata: [DONE]\n", true},
+		{"broken JSON", "data: {\"choices\":[\n\ndata: [DONE]\n", true},
+		{"negative count", "data: {\"usage\":{\"completion_tokens\":-4}}\n\ndata: [DONE]\n", true},
+		{"empty response", "data: [DONE]\n", true},
 		{"finish reason", "data:{\"choices\":[{\"finish_reason\":\"stop\"}]}\n", false},
 		{"long frame", `data: {"choices":[{"delta":{"content":"` + strings.Repeat("a", 70<<10) + `"}}]}` + "\n\ndata: [DONE]\n", false},
 	} {
@@ -1777,5 +1783,56 @@ func TestOpenAIBenchmarkStreamCompletion(t *testing.T) {
 				t.Fatalf("metrics=%v err=%v", result, err)
 			}
 		})
+	}
+}
+
+func TestBenchmarkTimingsAcrossFrames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"a large piece of text"}}]}
+
+data: {"usage":{"prompt_tokens":50,
+data: "prompt_tokens_details":{"cached_tokens":12}}}
+
+data: {"timings":{"prompt_n":38,"prompt_ms":44,"predicted_n":8,"predicted_ms":100}}
+
+data: [DONE]
+
+`)
+	}))
+	defer server.Close()
+	m, err := openaiGenerate(t.Context(), server.URL, "", "test", createTestFlagOptions(), 0, promptPlan{}, nil)
+	if err != nil || m.PromptTokens != 50 || m.CompletionTokens != 8 || !m.HasCachedTokens || m.CachedTokens != 12 {
+		t.Fatalf("inconsistent counts: %+v, %v", m, err)
+	}
+}
+
+func TestBenchmarkNeverCountsStreamChunksAsTokens(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an entire paragraph\"}}]}\n\ndata: [DONE]\n")
+	}))
+	defer server.Close()
+	f := createTestFlagOptions()
+	f.openaiURL = &server.URL
+	var out bytes.Buffer
+	if err := benchmarkOpenAI(f, []string{"test-model"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if calls.Load() != 1 || strings.Contains(got, "step=generate") || !strings.Contains(got, "step=ttft") || !strings.Contains(got, "step=total") {
+		t.Fatalf("invented rates or retries: calls=%d output=%s", calls.Load(), got)
+	}
+}
+
+func TestOutputMetricsRequiresPositiveDurationForRates(t *testing.T) {
+	for _, format := range []string{"benchstat", "csv"} {
+		for _, duration := range []time.Duration{0, -1} {
+			var out bytes.Buffer
+			OutputMetrics(&out, format, []Metrics{{Model: "sample", Step: "generate", Count: 32, Duration: duration}}, false)
+			if got := out.String(); !strings.Contains(got, "0 ns/token 0 token/sec") && !strings.Contains(got, ",0.00,0.00,") {
+				t.Fatal(got)
+			}
+		}
 	}
 }

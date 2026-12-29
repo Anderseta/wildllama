@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +12,20 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
+
+func (c *schemaGrammarCache) get(schema string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.getLocked(schemaGrammarKey{schema: schema})
+}
+
+func (c *schemaGrammarCache) put(schema, grammar string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.putLocked(schemaGrammarKey{schema: schema}, grammar)
+}
 
 func assertSchemaCacheAccounting(t *testing.T, cache *schemaGrammarCache) {
 	t.Helper()
@@ -23,10 +37,10 @@ func assertSchemaCacheAccounting(t *testing.T, cache *schemaGrammarCache) {
 	bytes := 0
 	for e := cache.order.Front(); e != nil; e = e.Next() {
 		value := e.Value.(*schemaGrammar)
-		if cache.entries[value.schema] != e {
+		if cache.entries[value.key] != e {
 			t.Fatal("cache index does not match its LRU list")
 		}
-		bytes += len(value.schema) + len(value.grammar)
+		bytes += len(value.key.schema) + len(value.grammar)
 	}
 	if bytes != cache.bytes || bytes > cache.maxBytes {
 		t.Fatalf("cache payload bytes = %d, accounted = %d, limit = %d", bytes, cache.bytes, cache.maxBytes)
@@ -85,6 +99,65 @@ func TestSchemaGrammarCacheEntryBudget(t *testing.T) {
 	assertSchemaCacheAccounting(t, cache)
 }
 
+func TestSchemaGrammarCacheRetiresOnlyExitedChild(t *testing.T) {
+	cache := newSchemaGrammarCache(8, 128)
+	first, second := make(chan struct{}), make(chan struct{})
+	for _, child := range []chan struct{}{first, second} {
+		for _, schema := range []string{"a", "b"} {
+			if _, err := cache.getOrConvert(t.Context(), schemaGrammarKey{child, schema}, func() (string, error) {
+				return "ok", nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_, err := cache.getOrConvert(t.Context(), schemaGrammarKey{first, "late"}, func() (string, error) {
+		close(first)
+		cache.retire(first)
+		return "late", nil
+	})
+	if err != nil || cache.bytes != 6 || len(cache.entries) != 2 || len(cache.converting) != 0 {
+		t.Fatalf("retired cache: %d entries, %d bytes, error %v", len(cache.entries), cache.bytes, err)
+	}
+	for key := range cache.entries {
+		if key.child != second {
+			t.Fatal("retired process retained in grammar cache")
+		}
+	}
+	assertSchemaCacheAccounting(t, cache)
+}
+
+func TestSchemaGrammarIsBoundToNativeConverter(t *testing.T) {
+	previous := schemaGrammars
+	schemaGrammars = newSchemaGrammarCache(64, 4096)
+	t.Cleanup(func() { schemaGrammars = previous })
+	schema := json.RawMessage(`{"type":"object"}`)
+	var conversions atomic.Int32
+	newRunner := func(grammar string) *llamaServerRunner {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conversions.Add(1)
+			json.NewEncoder(w).Encode(map[string]string{"generation_settings/grammar": grammar})
+		}))
+		t.Cleanup(server.Close)
+		return &llamaServerRunner{port: server.Listener.Addr().(*net.TCPAddr).Port, done: make(chan struct{})}
+	}
+	first, second := newRunner("first"), newRunner("second")
+	for range 2 {
+		for _, tc := range []struct {
+			runner *llamaServerRunner
+			want   string
+		}{{first, "first"}, {second, "second"}} {
+			if got, err := tc.runner.schemaGrammar(t.Context(), schema); err != nil || got != tc.want {
+				t.Fatalf("converter returned %q, %v, want %q", got, err, tc.want)
+			}
+		}
+	}
+	if conversions.Load() != 2 {
+		t.Fatalf("expected one conversion per child, got %d", conversions.Load())
+	}
+	assertSchemaCacheAccounting(t, schemaGrammars)
+}
+
 func TestSchemaGrammarCacheUncachedConversion(t *testing.T) {
 	schema := `{"type":"string"}`
 	grammar := `root ::= "complete-original-grammar"`
@@ -103,7 +176,7 @@ func TestSchemaGrammarCacheUncachedConversion(t *testing.T) {
 	runner := &llamaServerRunner{port: server.Listener.Addr().(*net.TCPAddr).Port}
 	cache := newSchemaGrammarCache(64, len(schema)+len(grammar)-1)
 	for range 2 {
-		got, err := cache.getOrConvert(schema, func() (string, error) {
+		got, err := cache.getOrConvert(t.Context(), schemaGrammarKey{schema: schema}, func() (string, error) {
 			return runner.convertSchemaGrammar(t.Context(), json.RawMessage(schema))
 		})
 		if err != nil || got != grammar {
@@ -141,14 +214,14 @@ func TestSchemaGrammarCacheConversionErrors(t *testing.T) {
 			cache := newSchemaGrammarCache(64, 1024)
 			key := `{"type":"object"}`
 			convert := func() (string, error) { return runner.convertSchemaGrammar(t.Context(), json.RawMessage(key)) }
-			if _, err := cache.getOrConvert(key, convert); err == nil {
+			if _, err := cache.getOrConvert(t.Context(), schemaGrammarKey{schema: key}, convert); err == nil {
 				t.Fatal("failed native conversion did not return an error")
 			}
 			if len(cache.entries) != 0 || cache.bytes != 0 {
 				t.Fatal("failed conversion was cached")
 			}
 			for range 2 {
-				if got, err := cache.getOrConvert(key, convert); err != nil || got != `root ::= "ok"` {
+				if got, err := cache.getOrConvert(t.Context(), schemaGrammarKey{schema: key}, convert); err != nil || got != `root ::= "ok"` {
 					t.Fatalf("recovered conversion = %q, %v", got, err)
 				}
 			}
@@ -160,45 +233,106 @@ func TestSchemaGrammarCacheConversionErrors(t *testing.T) {
 	}
 	cache := newSchemaGrammarCache(2, 16)
 	failure := errors.New("request canceled")
-	if _, err := cache.getOrConvert("schema", func() (string, error) { return "", failure }); !errors.Is(err, failure) {
+	if _, err := cache.getOrConvert(t.Context(), schemaGrammarKey{schema: "schema"}, func() (string, error) { return "", failure }); !errors.Is(err, failure) {
 		t.Fatalf("conversion error changed: %v", err)
 	}
 }
 
 func TestSchemaGrammarCacheConcurrentInsertion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newSchemaGrammarCache(8, 256)
+		const workers = 32
+		var calls atomic.Int32
+		release := make(chan struct{})
+		key := schemaGrammarKey{schema: "same schema"}
+		var wait sync.WaitGroup
+		for range workers {
+			wait.Go(func() {
+				value, err := cache.getOrConvert(t.Context(), key, func() (string, error) {
+					calls.Add(1)
+					<-release
+					return "same grammar", nil
+				})
+				if err != nil || value != "same grammar" {
+					t.Errorf("concurrent conversion = %q, %v", value, err)
+				}
+			})
+		}
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Errorf("concurrent requests started %d conversions", calls.Load())
+		}
+		// Another schema must be able to convert before the owner returns.
+		if _, err := cache.getOrConvert(t.Context(), schemaGrammarKey{schema: "other"}, func() (string, error) {
+			return "other grammar", nil
+		}); err != nil {
+			t.Error(err)
+		}
+		close(release)
+		wait.Wait()
+		if len(cache.converting) != 0 || len(cache.entries) != 2 || cache.bytes != len("same schema")+len("same grammar")+len("other")+len("other grammar") {
+			t.Fatal("shared conversion left a pending request or incorrect accounting")
+		}
+		assertSchemaCacheAccounting(t, cache)
+	})
+}
+
+func TestSchemaGrammarCacheCancellationIsLocal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newSchemaGrammarCache(8, 256)
+		child := make(chan struct{})
+		key := schemaGrammarKey{child: child, schema: "one"}
+		owner, abandon := context.WithCancel(t.Context())
+		waiter, stopWaiting := context.WithCancel(t.Context())
+		first := make(chan error, 1)
+		go func() {
+			_, err := cache.getOrConvert(owner, key, func() (string, error) {
+				<-owner.Done()
+				return "", owner.Err()
+			})
+			first <- err
+		}()
+		synctest.Wait()
+		second := make(chan error, 1)
+		go func() {
+			_, err := cache.getOrConvert(waiter, key, func() (string, error) {
+				return "", errors.New("cancelled waiter started conversion")
+			})
+			second <- err
+		}()
+		third := make(chan string, 1)
+		go func() {
+			value, err := cache.getOrConvert(t.Context(), key, func() (string, error) {
+				return "retry", nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+			third <- value
+		}()
+		synctest.Wait()
+		stopWaiting()
+		if err := <-second; !errors.Is(err, context.Canceled) {
+			t.Error("waiter cancellation", err)
+		}
+		abandon()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Error("owner cancellation", err)
+		}
+		if got := <-third; got != "retry" {
+			t.Error("other request lost its conversion", got)
+		}
+		close(child)
+		if _, err := cache.getOrConvert(t.Context(), key, nil); !errors.Is(err, errRunnerClosed) {
+			t.Error("served a closed child", err)
+		}
+	})
+}
+
+func TestSchemaGrammarCacheConcurrentEviction(t *testing.T) {
 	cache := newSchemaGrammarCache(8, 256)
 	const workers = 32
-	arrived := make(chan struct{}, workers)
-	release := make(chan struct{})
 	var wait sync.WaitGroup
-	for range workers {
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			value, err := cache.getOrConvert("same schema", func() (string, error) {
-				arrived <- struct{}{}
-				<-release
-				return "same grammar", nil
-			})
-			if err != nil || value != "same grammar" {
-				t.Errorf("concurrent conversion = %q, %v", value, err)
-			}
-		}()
-	}
-	for range workers {
-		select {
-		case <-arrived:
-		case <-t.Context().Done():
-			close(release)
-			wait.Wait()
-			t.Fatal("native conversion held the cache lock")
-		}
-	}
-	close(release)
-	wait.Wait()
-	if len(cache.entries) != 1 || cache.bytes != len("same schema")+len("same grammar") {
-		t.Fatal("concurrent conversions charged the same schema repeatedly")
-	}
 	// Exercise eviction and lookup concurrently as well as duplicate publication.
 	for worker := range workers {
 		wait.Add(1)
