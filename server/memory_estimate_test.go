@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -21,8 +20,9 @@ func TestSchedQwen35CacheTypePreflightCoexistence(t *testing.T) {
 		t.Run(item.kind, func(t *testing.T) {
 			t.Setenv("OLLAMA_NUM_PARALLEL", "1")
 			t.Setenv("OLLAMA_KV_CACHE_TYPE", "f16") // per-runner q8 must win
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
+			// Fixture creation and cold metadata discovery are not part of
+			// admission. Only bound the asynchronous mock handoff below.
+			ctx := t.Context()
 			p, _ := createBinFile(t, gguftest.KV{
 				"general.architecture": "qwen35", "qwen35.block_count": uint32(32),
 				"qwen35.context_length": uint32(262144), "qwen35.embedding_length": uint32(4096),
@@ -32,6 +32,7 @@ func TestSchedQwen35CacheTypePreflightCoexistence(t *testing.T) {
 				"qwen35.ssm.conv_kernel": uint32(4), "qwen35.ssm.group_count": uint32(16),
 			}, nil)
 			scenario := newScenarioRequest(t, ctx, "hybrid-preflight", 100*format.MebiByte, nil, nil)
+			defer scenario.ctxDone()
 			scenario.req.model.ModelPath = p
 			scenario.req.model.Config.ModelFamily = "qwen35"
 			scenario.req.opts.NumCtx = 131072
@@ -45,6 +46,15 @@ func TestSchedQwen35CacheTypePreflightCoexistence(t *testing.T) {
 				return scenario.srv, nil
 			}
 			needEvict := s.load(scenario.req, getSystemInfoFn(), gpus, true)
+			if called && !needEvict {
+				select {
+				case <-scenario.req.successCh:
+				case err := <-scenario.req.errCh:
+					t.Fatal(err)
+				case <-time.After(time.Second):
+					t.Fatal("mock runner did not finish loading")
+				}
+			}
 			if needEvict != item.evict || called == item.evict {
 				t.Fatalf("cache %s preflight eviction=%v spawned=%v; want eviction=%v", item.kind, needEvict, called, item.evict)
 			}

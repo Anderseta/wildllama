@@ -85,8 +85,8 @@ func TestSchedulerBatchBudgetHonorsCUDAAllocationLimit(t *testing.T) {
 	opts.MainGPU = &index
 	budget := availableMemoryForBatch(system, gpus, opts)
 	require.Equal(t, uint64(2*gib), budget)
-	require.Equal(t, 512, automaticGenerationBatch(65536, 3*gib, budget, ml.FlashAttentionEnabled, gpus))
-	require.Equal(t, 1024, automaticGenerationBatch(65536, 0, budget, ml.FlashAttentionEnabled, gpus))
+	require.Equal(t, 512, automaticGenerationBatch(65536, 0, 3*gib, budget, ml.FlashAttentionEnabled, gpus))
+	require.Equal(t, 1024, automaticGenerationBatch(65536, 0, 0, budget, ml.FlashAttentionEnabled, gpus))
 	limit = 0
 	require.Equal(t, uint64(13*gib), availableMemoryForBatch(system, gpus, opts))
 	limit = 2048
@@ -97,6 +97,94 @@ func TestSchedulerBatchBudgetHonorsCUDAAllocationLimit(t *testing.T) {
 	gpus[0].FreeMemory = 14 * gib
 	gpus[0].Library = "ROCm"
 	require.Equal(t, uint64(13*gib), availableMemoryForBatch(system, gpus, opts))
+}
+
+func TestSchedulerBatchUsesEffectiveBudgetWithoutFlash(t *testing.T) {
+	const gib = 1 << 30
+	for _, test := range []struct {
+		name                 string
+		free, total, reserve uint64
+		limit, ctx, want     int
+	}{
+		{"profile limit", 14 * gib, 16 * gib, 0, 6144, 8192, 256},
+		{"profile without telemetry", 0, 0, 0, 8192, 8192, 256},
+		{"reserve", 10 * gib, 16 * gib, 2 * gib, 0, 8192, 256},
+		{"fully reserved", 10 * gib, 16 * gib, 10 * gib, 0, 8192, 256},
+		{"unknown", 0, 0, 0, 0, 8192, 512},
+		{"short context", 14 * gib, 16 * gib, 0, 6144, 4096, 512},
+		{"ample", 14 * gib, 16 * gib, 0, 12288, 8192, 512},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(test.reserve, 10))
+			gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: test.free, TotalMemory: test.total}}
+			req := &LlmRequest{numBatchAuto: true}
+			req.opts.GPUVRAMLimitMiB = &test.limit
+			req.applyAutomaticGenerationBatch(true, test.ctx, 0, availableMemoryForBatch(ml.SystemInfo{}, gpus, req.opts), ml.FlashAttentionDisabled, gpus)
+			require.Equal(t, test.want, req.opts.NumBatch)
+		})
+	}
+}
+
+func TestSchedulerAutomaticBatchBudgetsPhysicalScratch(t *testing.T) {
+	req := &LlmRequest{numBatchAuto: true}
+	req.opts.NumUbatch = 256
+	req.applyAutomaticGenerationBatch(true, 65536, 1<<30, 3<<30, ml.FlashAttentionEnabled, nil)
+	require.Equal(t, 2048, req.opts.NumBatch)
+	require.Equal(t, 256, req.opts.NumUbatch)
+	req.opts.NumUbatch = 2048
+	req.applyAutomaticGenerationBatch(true, 65536, 1<<30, 3<<30, ml.FlashAttentionEnabled, nil)
+	require.Equal(t, 1024, req.opts.NumBatch)
+}
+
+func TestSchedulerFreeSpaceUsesOnePredictionPerDeviceWithKnownCapacity(t *testing.T) {
+	s, runner := idleFixture(t, 0)
+	id := ml.DeviceID{Library: "CUDA", ID: "1"}
+	runner.llama = &mockLlm{vramByGPU: map[ml.DeviceID]uint64{id: 200}}
+	gpus := []ml.DeviceInfo{
+		{DeviceID: id, TotalMemory: 1000, FreeMemory: 950},
+		{DeviceID: id, TotalMemory: 1000, FreeMemory: 750},
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "2"}, FreeMemory: 700},
+	}
+	s.updateFreeSpace(t.Context(), t.Context(), gpus)
+	require.Equal(t, uint64(800), gpus[0].FreeMemory)
+	require.Equal(t, uint64(750), gpus[1].FreeMemory)
+	require.Equal(t, uint64(700), gpus[2].FreeMemory)
+}
+
+func TestSchedulerResidentExclusiveDoesNotClampContext(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		s, runner := idleFixture(t, 0)
+		opts := api.DefaultOptions()
+		exclusive := true
+		opts.GPUExclusive = &exclusive
+		opts.NumCtx = 4096
+		opts, _, err := api.NormalizeGPUExecution(opts)
+		require.NoError(t, err)
+		runner.Options = &opts
+		runner.trainContext = 4096
+		runner.contextShift = true
+		if !queued {
+			s.publishLoadedSnapshotLocked()
+		}
+		req := opts
+		req.NumCtx = 8192
+		success, failure := s.getRunner(t.Context(), runner.model.Load(), req, nil, false, false, nil)
+		if queued {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go s.processPending(ctx)
+		}
+		select {
+		case <-success:
+			t.Fatal("exclusive runner silently shortened the requested context")
+		case err := <-failure:
+			require.ErrorContains(t, err, "above model training context")
+		case <-time.After(time.Second):
+			t.Fatal("exclusive request did not fail promptly")
+		}
+		require.Empty(t, s.expiredCh)
+		require.Empty(t, s.pendingReqCh)
+	}
 }
 
 func TestSchedulerCUDAQuotaRequiresOneCompatibleDevice(t *testing.T) {
@@ -149,7 +237,7 @@ func TestSchedulerCannotCombineDifferentCUDAPlugins(t *testing.T) {
 	require.Equal(t, uint64(19*gib), available)
 
 	gpus[1].FreeMemory = 0
-	require.Equal(t, 256, automaticGenerationBatch(8192, 1, 0, ml.FlashAttentionDisabled, gpus[1:2]))
+	require.Equal(t, 256, automaticGenerationBatch(8192, 0, 1, 0, ml.FlashAttentionDisabled, gpus[1:2]))
 	gpus[0].FreeMemory = 16 * gib
 	require.Equal(t, uint64(8*gib), availableMemoryForGPU(ml.SystemInfo{}, gpus[0]))
 }

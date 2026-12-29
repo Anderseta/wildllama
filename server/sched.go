@@ -80,6 +80,7 @@ type Scheduler struct {
 	idleChanged    chan struct{} // coalesced wakeup for the single placement loop
 	pendingOwned   atomic.Int64
 	pendingBacklog atomic.Int64
+	pendingReload  atomic.Pointer[runnerRef] // only the pending loop can require an exact replacement
 
 	// Shutdown must not close a backend while Load is restarting its process
 	// or cleaning up split weights. Never held by the resident request path.
@@ -278,6 +279,15 @@ func effectiveContext(numCtx, trainCtx int) int {
 	return numCtx
 }
 
+// Normalized exclusive requests must fail before the usual context clamp.
+// trainContext is immutable after publication, including during retirement.
+func (req *LlmRequest) validateExclusiveContext(trainContext int) error {
+	if req.opts.GPUExclusive != nil && *req.opts.GPUExclusive && trainContext > 0 && req.opts.NumCtx > trainContext {
+		return fmt.Errorf("gpu_exclusive requested num_ctx=%d above model training context %d; context will not be silently reduced", req.opts.NumCtx, trainContext)
+	}
+	return nil
+}
+
 func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
 	return s.getRunnerWithMmapOrigin(c, m, opts, sessionDuration, numCtxAuto, numBatchAuto, shift, false)
 }
@@ -351,11 +361,17 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 		runner = snapshot.byKey[key]
 	}
 	if c.Err() == nil && runner != nil {
-		probeCtx, cancel := s.operationContext(c)
-		reload := runner.needsReload(probeCtx, req)
-		cancel()
-		if !reload && req.useLoadedRunner(runner, s) {
+		if err := req.validateExclusiveContext(runner.trainContext); err != nil {
+			req.errCh <- err
 			return req.successCh, req.errCh
+		}
+		if s.pendingReload.Load() != runner {
+			probeCtx, cancel := s.operationContext(c)
+			reload := runner.needsReload(probeCtx, req)
+			cancel()
+			if !reload && req.useLoadedRunner(runner, s) {
+				return req.successCh, req.errCh
+			}
 		}
 	}
 	// A simultaneous image job permits only the existing healthy reservation
@@ -469,6 +485,12 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			s.loadedMu.Unlock()
 
 			if runner != nil {
+				// The model may have become resident since admission. Reject
+				// invalid requests without evicting a healthy runner.
+				if err := pending.validateExclusiveContext(runner.trainContext); err != nil {
+					s.rejectPendingRequest(pending, err)
+					break
+				}
 				probeCtx, cancelProbe := context.WithCancel(pending.ctx)
 				stop := context.AfterFunc(ctx, cancelProbe)
 				reload := runner.needsReload(probeCtx, pending)
@@ -590,8 +612,17 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			placementCount := 0
 			if runner == nil {
 				placementCount = loadedCount
+			} else {
+				// Stop new reservations on the old profile while waiting for
+				// its last user. Keep other resident models on the fast path.
+				s.pendingReload.Store(runner)
 			}
 			expiration, ok := s.claimExpiration(ctx, pending.ctx, runnerToExpire, placementCount)
+			if runner != nil {
+				// On success evicting now guards the runner. On cancellation
+				// restore reuse without changing the original keep-alive.
+				s.pendingReload.Store(nil)
+			}
 			if !ok {
 				abandon(pending)
 				break
@@ -783,7 +814,8 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, s *Scheduler) bool
 		return false
 	}
 	defer runner.refMu.Unlock()
-	if s.stopped() || !runner.matchesRequestLocked(pending) {
+	// A profile change can be selected while the health probe is in flight.
+	if s.stopped() || s.pendingReload.Load() == runner || !runner.matchesRequestLocked(pending) {
 		return false
 	}
 	runner.refCount++
@@ -1091,8 +1123,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					s.loadedMu.Unlock()
 					return false
 				}
-				if trainContext := int(f.KV().ContextLength()); trainContext > 0 && req.opts.NumCtx > trainContext {
-					req.errCh <- fmt.Errorf("gpu_exclusive requested num_ctx=%d above model training context %d; context will not be silently reduced", req.opts.NumCtx, trainContext)
+				if err := req.validateExclusiveContext(modelTrainContext(f)); err != nil {
+					req.errCh <- err
 					s.loadedMu.Unlock()
 					return false
 				}
@@ -1512,12 +1544,12 @@ func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveC
 		return
 	}
 
-	req.opts.NumBatch = automaticGenerationBatch(effectiveCtx, predictedVRAM, availableMemory, flashAttention, gpus)
+	req.opts.NumBatch = automaticGenerationBatch(effectiveCtx, req.opts.NumUbatch, predictedVRAM, availableMemory, flashAttention, gpus)
 }
 
-func automaticGenerationBatch(effectiveCtx int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) int {
+func automaticGenerationBatch(effectiveCtx, ubatch int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) int {
 	if flashAttention == ml.FlashAttentionDisabled && hasCUDADevice(gpus) {
-		if constrainedCUDAWithoutFlashAttention(effectiveCtx, gpus) {
+		if constrainedCUDAWithoutFlashAttention(effectiveCtx, availableMemory, gpus) {
 			return llamaServerGenerationBatchConstrained
 		}
 		return llamaServerGenerationBatchDefault
@@ -1527,32 +1559,34 @@ func automaticGenerationBatch(effectiveCtx int, predictedVRAM, availableMemory u
 	if availableMemory == 0 && slices.ContainsFunc(gpus, func(g ml.DeviceInfo) bool { return g.TotalMemory > 0 || g.FreeMemory > 0 }) {
 		return llamaServerGenerationBatchDefault
 	}
-	for batch > llamaServerGenerationBatchDefault && !generationBatchFits(batch, predictedVRAM, availableMemory) {
+	for batch > llamaServerGenerationBatchDefault && !generationBatchFits(batch, ubatch, predictedVRAM, availableMemory) {
 		batch = nextLowerGenerationBatch(batch)
 	}
 	return batch
 }
 
 func hasCUDADevice(gpus []ml.DeviceInfo) bool {
-	return slices.ContainsFunc(gpus, func(gpu ml.DeviceInfo) bool {
-		return gpu.Library == "CUDA"
-	})
+	return hasDeviceLibrary(gpus, "CUDA")
 }
 
-func constrainedCUDAWithoutFlashAttention(effectiveCtx int, gpus []ml.DeviceInfo) bool {
+func constrainedCUDAWithoutFlashAttention(effectiveCtx int, availableMemory uint64, gpus []ml.DeviceInfo) bool {
 	if effectiveCtx <= 4096 {
 		return false
 	}
+	// A profile ceiling or driver reserve can constrain even a large GPU.
+	// With multiple devices keep the per-device guard as well.
+	const limit = 8 * format.GibiByte
+	if availableMemory > 0 && availableMemory <= limit {
+		return true
+	}
 	return slices.ContainsFunc(gpus, func(gpu ml.DeviceInfo) bool {
-		if gpu.Library != "CUDA" {
+		if !strings.EqualFold(gpu.Library, "CUDA") {
 			return false
 		}
-		memory := gpu.FreeMemory
-		if gpu.TotalMemory > 0 {
-			// A measured zero means fully occupied, even on a large adapter.
-			return min(memory, gpu.TotalMemory) <= 8*format.GibiByte
+		if gpu.TotalMemory == 0 && gpu.FreeMemory == 0 {
+			return false // no measurement
 		}
-		return memory > 0 && memory <= 8*format.GibiByte
+		return availableMemory == 0 || gpu.FreeMemory <= limit || (gpu.TotalMemory > 0 && gpu.TotalMemory <= limit)
 	})
 }
 
@@ -1567,7 +1601,7 @@ func generationBatchForContext(effectiveCtx int) int {
 	}
 }
 
-func generationBatchFits(batch int, predictedVRAM, availableMemory uint64) bool {
+func generationBatchFits(batch, ubatch int, predictedVRAM, availableMemory uint64) bool {
 	if availableMemory == 0 {
 		return true
 	}
@@ -1580,6 +1614,11 @@ func generationBatchFits(batch int, predictedVRAM, availableMemory uint64) bool 
 		return false
 	}
 
+	// Keep the logical batch headroom, but scratch is allocated per
+	// physical microbatch, as in llm.LlamaServerBatch.
+	if ubatch > 0 {
+		batch = min(batch, ubatch)
+	}
 	return llm.LlamaServerBatchMemory(batch) <= threshold-predictedVRAM
 }
 
@@ -2041,13 +2080,23 @@ func (s *Scheduler) updateFreeSpace(ctx, requestCtx context.Context, allGpus []m
 	if len(allGpus) == 0 {
 		return
 	}
-	predMap := map[ml.DeviceID]uint64{} // Sum up the total predicted usage per GPU for all runners
+	// A discovery result can contain several observations of one device.
+	// Only a known capacity allows a total-minus-usage estimate.
+	predMap := make(map[ml.DeviceID]uint64, len(allGpus))
+	for _, gpu := range allGpus {
+		if gpu.TotalMemory > 0 {
+			predMap[gpu.DeviceID] = 0
+		}
+	}
 	s.loadedMu.Lock()
 	runners := make([]*runnerRef, 0, len(s.loaded))
 	for _, r := range s.loaded {
 		runners = append(runners, r)
 	}
 	s.loadedMu.Unlock()
+	if len(runners) == 0 {
+		return
+	}
 	for _, r := range runners {
 		if !r.refMu.lockContext(ctx, requestCtx) {
 			return
@@ -2059,8 +2108,8 @@ func (s *Scheduler) updateFreeSpace(ctx, requestCtx context.Context, allGpus []m
 			continue
 		}
 		if r.llama != nil {
-			for _, gpu := range allGpus {
-				predMap[gpu.DeviceID] = saturatingMemorySum(predMap[gpu.DeviceID], r.llama.VRAMByGPU(gpu.DeviceID))
+			for id, total := range predMap {
+				predMap[id] = saturatingMemorySum(total, r.llama.VRAMByGPU(id))
 			}
 		} else {
 			slog.Warn("unexpected nil runner reference, memory prediction may be incorrect")
@@ -2070,7 +2119,7 @@ func (s *Scheduler) updateFreeSpace(ctx, requestCtx context.Context, allGpus []m
 
 	// Now that we've summed up all the GPU usage predictions across all the loaded runners, update the gpu list
 	for i := range allGpus {
-		if p, ok := predMap[allGpus[i].DeviceID]; ok {
+		if p, ok := predMap[allGpus[i].DeviceID]; ok && allGpus[i].TotalMemory > 0 {
 			slog.Debug("gpu reported", "gpu", allGpus[i].ID, "library", allGpus[i].Library, "available", format.HumanBytes2(allGpus[i].FreeMemory))
 			if p > allGpus[i].TotalMemory {
 				// Shouldn't happen

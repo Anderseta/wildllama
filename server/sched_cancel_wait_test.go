@@ -258,6 +258,55 @@ func TestSchedulerOrphanedLoaderCannotCrashOrServeNextRequest(t *testing.T) {
 	}
 }
 
+func TestSchedulerProfileChangeFencesNewReservationsUntilCancelled(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_QUEUE", "4")
+	s, runner, req := acquireTestRunner(t)
+	runner.refCount = 1
+	runner.sessionDuration = time.Hour
+	changeCtx, cancelChange := context.WithCancel(t.Context())
+	defer cancelChange()
+	change := req.opts
+	change.NumBatch++
+	s.getRunner(changeCtx, req.model, change, nil, false, false, nil)
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); s.processPending(ctx) }()
+	defer func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("pending loop did not stop")
+		}
+	}()
+	idleWaitStarted(t, runner)
+
+	// A probe which started before the change must still recheck on grant.
+	req.successCh = make(chan *runnerRef, 1)
+	require.False(t, req.useLoadedRunner(runner, s))
+	// Repeated hits on the old profile must not keep refCount positive forever.
+	success, failure := s.getRunner(ctx, req.model, req.opts, nil, false, false, nil)
+	require.Empty(t, success, "a later request overtook the waiting profile change")
+	require.Empty(t, failure)
+	require.Equal(t, int64(1), s.pendingOwned.Load())
+	cancelChange()
+	select {
+	case got := <-success:
+		require.Same(t, runner, got)
+	case err := <-failure:
+		t.Fatal(err)
+	case <-time.After(time.Second):
+		t.Fatal("cancelling the profile change left the runner blocked")
+	}
+	runner.refMu.Lock()
+	defer runner.refMu.Unlock()
+	require.Equal(t, uint(2), runner.refCount)
+	require.Equal(t, time.Hour, runner.sessionDuration)
+	require.False(t, runner.evicting)
+	require.Empty(t, s.expiredCh)
+	require.Zero(t, s.pendingOwned.Load())
+}
+
 func TestSchedulerShutdownRejectsDequeuedRequest(t *testing.T) {
 	for _, stage := range []string{"ping", "busy", "unload"} {
 		t.Run(stage, func(t *testing.T) {

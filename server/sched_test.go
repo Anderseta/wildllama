@@ -1333,7 +1333,7 @@ func TestAutomaticGenerationBatch(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, automaticGenerationBatch(tt.effectiveCtx, tt.predicted, tt.available, tt.flash, tt.gpus))
+			require.Equal(t, tt.want, automaticGenerationBatch(tt.effectiveCtx, 0, tt.predicted, tt.available, tt.flash, tt.gpus))
 		})
 	}
 }
