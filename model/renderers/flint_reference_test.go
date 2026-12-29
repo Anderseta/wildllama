@@ -337,6 +337,9 @@ func renderFlintPublisherJinjaPayload(t *testing.T, templatePath string, encoded
 	t.Helper()
 	python := os.Getenv("FLINT_JINJA_PYTHON")
 	if python == "" {
+		python = jinjaPython()
+	}
+	if python == "" {
 		python = "python3"
 	}
 	const script = `import json, sys

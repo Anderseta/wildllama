@@ -302,11 +302,6 @@ func TestNemotron3NanoRendererMatchesReference(t *testing.T) {
 	tests := nemotronReferenceCases()
 
 	verifyJinja2 := os.Getenv("VERIFY_JINJA2") != ""
-	if verifyJinja2 {
-		if _, err := os.Stat(filepath.Join(nemotron3NanoRepoRoot(t), ".venv", "bin", "python3")); err != nil {
-			t.Fatal("VERIFY_JINJA2=1 requires .venv/bin/python3")
-		}
-	}
 
 	renderer := &Nemotron3NanoRenderer{}
 	for _, tt := range tests {
@@ -464,7 +459,10 @@ func renderNemotronWithJinja2(t *testing.T, templateRel string, messages []api.M
 
 	repoRoot := nemotron3NanoRepoRoot(t)
 	templatePath := filepath.Join(repoRoot, "model", "renderers", templateRel)
-	pythonPath := filepath.Join(repoRoot, ".venv", "bin", "python3")
+	pythonPath := jinjaPython()
+	if pythonPath == "" {
+		pythonPath = filepath.Join(repoRoot, ".venv", "bin", "python3")
+	}
 	script := `
 import json
 import sys

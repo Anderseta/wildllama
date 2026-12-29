@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -697,7 +696,7 @@ if reasoning_strength is not None:
 sys.stdout.buffer.write(tmpl.render(**kwargs).encode("utf-8"))
 `, templatePath, string(messagesJSON), string(toolsJSON), glimmerRefBOS, glimmerRefCurrentDate, string(strengthJSON))
 
-	cmd := glimmerPythonCommand(t, "-c", script)
+	cmd := transformersPythonCommand(t, "-c", script)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -709,36 +708,8 @@ sys.stdout.buffer.write(tmpl.render(**kwargs).encode("utf-8"))
 
 func requireGlimmerJinja2(t *testing.T) {
 	t.Helper()
-	if err := glimmerPythonCommand(t, "-c", "import transformers").Run(); err != nil {
-		t.Fatal("VERIFY_JINJA2=1 requires .venv/bin/python with transformers 5.x or uv with downloadable transformers")
-	}
-}
-
-func glimmerPythonCommand(t *testing.T, args ...string) *exec.Cmd {
-	t.Helper()
-	if python, ok := findGlimmerVenvPython(); ok {
-		return exec.CommandContext(t.Context(), python, args...)
-	}
-
-	uvArgs := append([]string{"run", "--with", "transformers>=5,<6", "python"}, args...)
-	return exec.CommandContext(t.Context(), "uv", uvArgs...)
-}
-
-func findGlimmerVenvPython() (string, bool) {
-	dir, err := os.Getwd()
-	if err != nil {
-		return "", false
-	}
-	for {
-		python := filepath.Join(dir, ".venv", "bin", "python")
-		if _, err := os.Stat(python); err == nil {
-			return python, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
+	if err := transformersPythonCommand(t, "-c", "import transformers").Run(); err != nil {
+		t.Fatal("VERIFY_JINJA2=1 requires a Python environment with transformers 5.x (set JINJA_PYTHON) or uv")
 	}
 }
 

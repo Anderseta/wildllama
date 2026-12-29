@@ -2107,6 +2107,9 @@ sys.stdout.buffer.write(tmpl.render(**kwargs).encode("utf-8"))
 }
 
 func gemma4JinjaCommand(t *testing.T, script string) *exec.Cmd {
+	if python := jinjaPython(); python != "" {
+		return exec.CommandContext(t.Context(), python, "-I", "-B", "-c", script)
+	}
 	if uv, err := exec.LookPath("uv"); err == nil {
 		return exec.CommandContext(t.Context(), uv, "run", "--with", "jinja2", "python", "-c", script)
 	}

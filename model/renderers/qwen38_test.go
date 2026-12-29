@@ -3,7 +3,6 @@ package renderers
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -568,7 +567,7 @@ tokenizer = AutoTokenizer.from_pretrained(sys.argv[1])
 prompts = json.loads(sys.argv[2])
 print(json.dumps([tokenizer.encode(prompt, add_special_tokens=False) for prompt in prompts]))
 `
-	cmd := qwen38PythonCommand(t, "-c", script, modelDir, string(promptsJSON))
+	cmd := transformersPythonCommand(t, "-c", script, modelDir, string(promptsJSON))
 	output, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("reference tokenization failed: %v", err)
@@ -674,7 +673,7 @@ if effort:
     kwargs["reasoning_effort"] = effort
 sys.stdout.buffer.write(tmpl.render(**kwargs).encode("utf-8"))
 `
-	cmd := qwen38PythonCommand(t, "-c", script, templatePath, string(messagesJSON), string(toolsJSON), thinking, effort)
+	cmd := transformersPythonCommand(t, "-c", script, templatePath, string(messagesJSON), string(toolsJSON), thinking, effort)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -686,38 +685,7 @@ sys.stdout.buffer.write(tmpl.render(**kwargs).encode("utf-8"))
 
 func requireQwen38Jinja(t *testing.T) {
 	t.Helper()
-	if err := qwen38PythonCommand(t, "-c", "import jinja2, transformers").Run(); err != nil {
-		t.Fatal("VERIFY_JINJA2=1 requires .venv/bin/python with transformers 5.x and jinja2, or uv with downloadable dependencies")
-	}
-}
-
-func qwen38PythonCommand(t *testing.T, args ...string) *exec.Cmd {
-	t.Helper()
-	if python, ok := findQwen38VenvPython(); ok {
-		return exec.CommandContext(t.Context(), python, args...)
-	}
-
-	uvArgs := append([]string{"run", "--with", "transformers>=5,<6", "--with", "jinja2>=3.1,<4", "python"}, args...)
-	return exec.CommandContext(t.Context(), "uv", uvArgs...)
-}
-
-func findQwen38VenvPython() (string, bool) {
-	if python := os.Getenv("JINJA_PYTHON"); python != "" {
-		return python, true
-	}
-	dir, err := os.Getwd()
-	if err != nil {
-		return "", false
-	}
-	for {
-		python := filepath.Join(dir, ".venv", "bin", "python")
-		if _, err := os.Stat(python); err == nil {
-			return python, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
+	if err := transformersPythonCommand(t, "-c", "import jinja2, transformers").Run(); err != nil {
+		t.Fatal("VERIFY_JINJA2=1 requires a Python environment with transformers 5.x and jinja2 (set JINJA_PYTHON) or uv")
 	}
 }

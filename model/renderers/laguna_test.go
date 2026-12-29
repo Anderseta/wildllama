@@ -700,7 +700,7 @@ func lagunaVerifyJinja2(t *testing.T) bool {
 		return false
 	}
 	python := lagunaJinjaPython(t)
-	cmd := exec.Command(python, "-c", "from transformers.utils.chat_template_utils import _compile_jinja_template")
+	cmd := exec.CommandContext(t.Context(), python, "-c", "from transformers.utils.chat_template_utils import _compile_jinja_template")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("VERIFY_JINJA2=1 requires transformers chat template support in %s: %v\n%s", python, err, out)
 	}
@@ -709,6 +709,9 @@ func lagunaVerifyJinja2(t *testing.T) bool {
 
 func lagunaJinjaPython(t *testing.T) string {
 	t.Helper()
+	if python := jinjaPython(); python != "" {
+		return python
+	}
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Fatal("VERIFY_JINJA2=1 requires python3 on PATH")
@@ -802,7 +805,7 @@ elif enable_thinking == "false":
     kwargs["enable_thinking"] = False
 sys.stdout.buffer.write(tmpl.render(**kwargs).encode("utf-8"))
 `
-	cmd := exec.Command(lagunaJinjaPython(t), "-c", script, templatePath, string(messagesJSON), toolsJSON, enableThinking)
+	cmd := exec.CommandContext(t.Context(), lagunaJinjaPython(t), "-c", script, templatePath, string(messagesJSON), toolsJSON, enableThinking)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
