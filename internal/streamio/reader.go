@@ -79,18 +79,70 @@ func ReadPrefix(r io.Reader, limit int64) ([]byte, error) {
 
 var ErrExcessLength = errors.New("body exceeds Content-Length")
 
+// ReadReply buffers an HTTP result. Positive lengths must match, but a
+// header alone must not trigger an arbitrarily large allocation. Reserve
+// a small tail for in-place forwarding of token lists when requested.
+func ReadReply(r io.Reader, length int64, reserveTail bool) ([]byte, error) {
+	const maxInitial = 8 << 20
+	if length > 0 && length <= maxInitial {
+		size := int(length)
+		capacity := size
+		if reserveTail {
+			capacity += bytes.MinRead
+		}
+		data := make([]byte, size, capacity)
+		var err error
+		if reserveTail {
+			err = readExact(r, data, data[size:size+1])
+		} else {
+			err = ReadExact(r, data)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	reader := &Reader{Reader: r}
+	if length <= 0 {
+		return io.ReadAll(reader)
+	}
+	// Large embeddings can be valid. Read at most the declared bytes plus
+	// a probe, retaining any error delivered alongside the final bytes.
+	data, err := io.ReadAll(io.LimitReader(reader, length))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != length {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if err := ReadExact(reader, nil); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
 // ReadExact fills the caller's admitted allocation. ReadFull alone can
 // discard a transport error that arrived with the last expected byte.
 func ReadExact(r io.Reader, dst []byte) error {
-	src := &Reader{Reader: r}
-	if _, err := io.ReadFull(src, dst); err != nil {
+	var extra [1]byte
+	return readExact(r, dst, extra[:])
+}
+
+func readExact(r io.Reader, dst, extra []byte) error {
+	for len(dst) != 0 {
+		n, err := ReadSome(r, dst)
+		dst = dst[n:]
 		if err == io.EOF {
+			if len(dst) == 0 {
+				return nil
+			}
 			return io.ErrUnexpectedEOF
 		}
-		return err
+		if err != nil {
+			return err
+		}
 	}
-	var extra [1]byte
-	if n, err := src.Read(extra[:]); err != nil && err != io.EOF {
+	if n, err := ReadSome(r, extra); err != nil && err != io.EOF {
 		return err
 	} else if n != 0 {
 		return ErrExcessLength

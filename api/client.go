@@ -331,26 +331,7 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 const maxBufferSize = 8 * format.MegaByte
 
 func readResultBody(resp *http.Response) ([]byte, error) {
-	// Size is only a preallocation hint up to the normal frame budget.
-	// Larger non-streaming responses (e.g. embeddings) remain supported.
-	size := resp.ContentLength
-	if size > 0 && size <= maxBufferSize {
-		body := make([]byte, size)
-		if err := streamio.ReadExact(resp.Body, body); err != nil {
-			return nil, err
-		}
-		return body, nil
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err == nil && size > 0 {
-		if int64(len(body)) < size {
-			return nil, io.ErrUnexpectedEOF
-		}
-		if int64(len(body)) > size {
-			return nil, streamio.ErrExcessLength
-		}
-	}
-	return body, err
+	return streamio.ReadReply(resp.Body, resp.ContentLength, false)
 }
 
 func operationResponseMode(request any) (single, renderOnly bool) {

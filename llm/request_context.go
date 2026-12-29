@@ -55,8 +55,14 @@ func (s *llamaServerRunner) doNative(req *http.Request) (*http.Response, error) 
 	}
 	ctx := req.Context()
 	closeBody := sync.OnceValue(res.Body.Close)
+	// Legacy and in-process transports can omit the length (zero or -1).
+	// Only enforce a positive length. Error details are best-effort.
+	remaining := int64(-1)
+	if res.StatusCode == http.StatusOK && res.ContentLength > 0 {
+		remaining = res.ContentLength
+	}
 	res.Body = &nativeResponseBody{
-		ctx: ctx, body: res.Body, closeBody: closeBody,
+		ctx: ctx, body: res.Body, closeBody: closeBody, remaining: remaining,
 		stop: context.AfterFunc(ctx, func() { _ = closeBody() }),
 	}
 	return res, nil
@@ -67,16 +73,26 @@ func (s *llamaServerRunner) doNative(req *http.Request) (*http.Response, error) 
 type nativeResponseBody struct {
 	ctx       context.Context
 	body      io.Reader
+	remaining int64
 	closeBody func() error
 	stop      func() bool
 }
 
 func (b *nativeResponseBody) Read(p []byte) (int, error) {
-	n, err := b.body.Read(p)
+	n, err := streamio.ReadSome(b.body, p)
 	// A transport may report EOF or a closed connection after cancellation.
 	// Do not let it complete a partial reply or obscure the reason for exit.
 	if cause := b.ctx.Err(); cause != nil {
 		return 0, cause
+	}
+	if b.remaining >= 0 {
+		if int64(n) > b.remaining {
+			return 0, streamio.ErrExcessLength
+		}
+		b.remaining -= int64(n)
+		if err == io.EOF && b.remaining != 0 {
+			return n, io.ErrUnexpectedEOF
+		}
 	}
 	return n, err
 }
@@ -123,7 +139,7 @@ func decodeNativeReply(reader io.Reader, dst any, kind string) error {
 // byte to distinguish the end of the HTTP frame from a truncated prefix.
 func decodeNativeAcknowledgement(reader io.Reader, dst any, kind string) error {
 	const limit = 64 << 10
-	body, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	body, err := streamio.ReadPrefix(reader, limit+1)
 	if err != nil {
 		return err
 	}

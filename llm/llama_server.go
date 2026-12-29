@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	crand "crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/bits"
 	"math/rand"
 	"net/http"
 	"os"
@@ -3872,22 +3874,51 @@ func compactTokenIDs(data []byte) ([]int, bool) {
 	return ids, ok
 }
 
+// Most token IDs have at most six digits. When forwarding the original
+// array, find the delimiter without converting each digit to an integer.
+func compactDigitRun(data []byte) int {
+	if len(data) >= 8 {
+		// XOR maps ASCII digits to 0..9. Adding 118 sets the high bit at
+		// 10. Retain the original high bits for non-ASCII bytes. Lanes
+		// before the first non-digit cannot carry into the next byte.
+		x := binary.LittleEndian.Uint64(data) ^ 0x3030303030303030
+		mask := (x | (x + 0x7676767676767676)) & 0x8080808080808080
+		if mask != 0 {
+			return bits.TrailingZeros64(mask) / 8
+		}
+	}
+	i := 0
+	for i < 10 && i < len(data) && data[i]-'0' < 10 {
+		i++
+	}
+	return i
+}
+
 // Keep the token array as validated wire bytes when the caller can forward it.
 func readCompactTokenIDs(data []byte, forward bool) ([]int, int, bool) {
-	// The runner normally sends a compact array of decimal integers. Count it
-	// once so a long context doesn't repeatedly grow and copy the result.
 	end := len(data) - 1
 	if end <= 1 || data[0] != '[' || data[end] != ']' || data[1]-'0' >= 10 {
 		return nil, 0, false
 	}
+	if forward {
+		count := 0
+		for i := 1; i < end; {
+			digits := compactDigitRun(data[i:])
+			if !validCompactToken(data, i, digits, end) {
+				return nil, 0, false
+			}
+			i += digits + 1
+			count++
+		}
+		return nil, count, true
+	}
+
+	// Only materialized lists need the separate capacity pass.
 	n := 1 + bytes.Count(data, []byte(","))
 	if n > end/2 { // Each ID needs at least one digit between separators.
 		return nil, 0, false
 	}
-	var values []int
-	if !forward {
-		values = make([]int, 0, n)
-	}
+	values := make([]int, 0, n)
 	for i := 1; i < end; {
 		start := i
 		value := 0
@@ -3895,19 +3926,21 @@ func readCompactTokenIDs(data []byte, forward bool) ([]int, int, bool) {
 			value = value*10 + int(data[i]-'0')
 			i++
 		}
-		// Nine decimal digits fit on every supported architecture. Leave
-		// signed, oversized and non-compact values to encoding/json.
-		digits := i - start
-		if digits == 0 || digits > 9 || (digits > 1 && data[start] == '0') ||
-			(i < end && (data[i] != ',' || i+1 == end)) {
+		if !validCompactToken(data, start, i-start, end) {
 			return nil, 0, false
 		}
-		if values != nil {
-			values = append(values, value)
-		}
+		values = append(values, value)
 		i++
 	}
 	return values, n, true
+}
+
+// Both scans stop at a non-digit, at latest the closing bracket. Leave
+// signed, oversized and non-compact values to encoding/json.
+func validCompactToken(data []byte, start, digits, end int) bool {
+	stop := start + digits
+	return digits > 0 && digits <= 9 && (digits == 1 || data[start] != '0') &&
+		(stop == end || (data[stop] == ',' && stop+1 < end))
 }
 
 const nativeTokensPrefix = `{"tokens":`
@@ -4022,16 +4055,9 @@ func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecia
 	return decodeTokenizeResponse(body)
 }
 
-// Native fixed-length replies need just one allocation at common context sizes.
-// The hint is bounded; chunked, longer and older-server responses can still grow.
+// Allow encodeNativeCompletion to append options to a large token list in place.
 func readNativeReply(body io.Reader, length int64) ([]byte, error) {
-	if length < 4096 {
-		return io.ReadAll(body)
-	}
-	var buf bytes.Buffer
-	buf.Grow(int(min(length, 1<<20)) + bytes.MinRead)
-	_, err := buf.ReadFrom(body)
-	return buf.Bytes(), err
+	return streamio.ReadReply(body, length, length >= 4096)
 }
 
 func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addSpecial, countOnly bool) ([]byte, error) {

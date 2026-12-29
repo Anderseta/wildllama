@@ -89,9 +89,31 @@ func TestExactReadConfirmsLastChunk(t *testing.T) {
 		{"ab", io.EOF, io.ErrUnexpectedEOF},
 		{"abcd", io.EOF, ErrExcessLength},
 	} {
-		reader := &fragmentReader{data: []byte(tc.data), chunk: 3, end: tc.end}
-		if err := ReadExact(reader, make([]byte, 3)); !errors.Is(err, tc.want) {
-			t.Fatalf("data=%q end=%v got %v, want %v", tc.data, tc.end, err, tc.want)
+		for chunk := 1; chunk <= 3; chunk++ {
+			reader := &fragmentReader{data: []byte(tc.data), chunk: chunk, end: tc.end}
+			buf := make([]byte, 3)
+			if err := ReadExact(reader, buf); !errors.Is(err, tc.want) || tc.want == nil && string(buf) != tc.data {
+				t.Fatalf("data=%q chunk=%d end=%v got %q %v, want %v", tc.data, chunk, tc.end, buf, err, tc.want)
+			}
+		}
+	}
+}
+
+func TestBufferedReplyBounds(t *testing.T) {
+	for _, size := range []int64{-1, 0, 3, 8<<20 + 1, 1<<63 - 1} {
+		for _, tail := range []bool{false, true} {
+			got, err := ReadReply(&fragmentReader{data: []byte("abc"), chunk: 1, end: io.EOF}, size, tail)
+			if size > 3 {
+				if err != io.ErrUnexpectedEOF {
+					t.Fatalf("length %d: %v", size, err)
+				}
+			} else if err != nil || string(got) != "abc" || size == 3 && tail && cap(got) == len(got) {
+				t.Fatalf("length %d, tail %v: %q, %v", size, tail, got, err)
+			}
+			stuck := &fragmentReader{data: []byte("abc"), chunk: 0}
+			if _, err := ReadReply(stuck, size, tail); err != io.ErrNoProgress {
+				t.Fatalf("stuck length %d: %v", size, err)
+			}
 		}
 	}
 }
