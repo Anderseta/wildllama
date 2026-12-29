@@ -200,6 +200,20 @@ func (v *imageService) finalizeVideoRecordLocked(job *imageJob) {
 	}
 }
 
+// Check the request as well as the file before treating an interrupted
+// generation as published. Older records may lack timing or a resolved seed.
+func (j *imageJob) checkRecoveredVideo(r videoRecord) error {
+	if j.Video != nil && (r.Frames != 0 && r.Frames != j.Video.PublishedFrames() || r.FPS != 0 && r.FPS != j.Video.FPS) {
+		return errors.New("A duração ou a taxa de quadros do vídeo salvo não corresponde à geração original.")
+	}
+	if j.Generation != nil {
+		if seed := j.Generation.Profile.Seed; seed != nil && *seed >= 0 && r.Seed != *seed {
+			return errors.New("A seed do vídeo salvo não corresponde à geração original.")
+		}
+	}
+	return checkVideoOutput(j.ID, r)
+}
+
 // A clip's record is committed before the job history. On restart, reconnect
 // published clips and copy details that older records kept only in the job.
 func (v *imageService) preserveVideoDetails() {
@@ -214,7 +228,7 @@ func (v *imageService) preserveVideoDetails() {
 		if (interrupted || j.VideoRecordPending) && j.VideoFile != nil {
 			// An interrupted job may have been saved with its result during
 			// text restoration. Validate that copy too, before checkpoint cleanup.
-			if err := checkVideoOutput(j.ID, *j.VideoFile); err != nil {
+			if err := j.checkRecoveredVideo(*j.VideoFile); err != nil {
 				j.VideoFile = nil
 				if j.VideoRecordPending {
 					j.VideoRecordPending = false
@@ -248,7 +262,7 @@ func (v *imageService) preserveVideoDetails() {
 			continue
 		}
 		if recoverOutput {
-			if err := checkVideoOutput(j.ID, r.videoRecord); err != nil {
+			if err := j.checkRecoveredVideo(r.videoRecord); err != nil {
 				// A stale catalog entry must not cause discoverSavedStep to
 				// discard a valid checkpoint or its original voice sample.
 				j.PersistenceError = err.Error()
@@ -452,6 +466,9 @@ func (v *imageService) canDeleteVideoLocked(r videoRecord) error {
 		return errors.New("O registro do vídeo mudou. Atualize e confirme novamente.")
 	}
 	for _, j := range v.jobs {
+		if j.ID == r.ID && j.canResumeVideo() {
+			return errors.New("Há uma tentativa retomável com este identificador. Conclua ou descarte a tentativa antes de excluir o vídeo.")
+		}
 		if j.ID == r.ID && (j.VideoRecordPending || j.recoveryReadError != nil) {
 			return errors.New("Aguarde a recuperação do registro do vídeo antes de excluí-lo.")
 		}

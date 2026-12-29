@@ -427,6 +427,9 @@ func prepareHistory(ctx context.Context, dir, file string, h *VideoHistory, w, h
 // The short equal-gain audio blend occupies the *end* of the original,
 // using the decoded history immediately before the new section.
 func finishHistory(ctx context.Context, file, generated string, v VideoOptions, w, height, omitted int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	h := v.History
 	if h == nil || (omitted != 0 && (omitted != h.Prefix-5 || omitted < 17 || omitted > 51 || omitted%17 != 0)) {
 		return "", errors.New("sobreposição de vídeo inconsistente")

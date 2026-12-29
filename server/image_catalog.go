@@ -360,8 +360,13 @@ func (v *imageService) recoverImageJobStates() {
 			continue
 		}
 		job.Results = append(job.Results, asset.imageAsset)
-		job.Progress.BatchIndex = max(job.Progress.BatchIndex, asset.BatchIndex)
-		job.Progress.BatchCount = max(job.Progress.BatchCount, asset.BatchCount)
+		// A catalog commit can precede its telemetry checkpoint. Advancing to
+		// a new image must not carry over the previous prompt's step counters.
+		count := max(job.Progress.BatchCount, asset.BatchCount)
+		if asset.BatchIndex > job.Progress.BatchIndex {
+			job.Progress = imageProgress{BatchIndex: asset.BatchIndex}
+		}
+		job.Progress.BatchCount = count
 	}
 	for _, job := range interrupted {
 		if len(job.Results) > 0 {

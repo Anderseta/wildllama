@@ -162,6 +162,43 @@ func TestVideoIntegrityChangedOutputCannotReplaceInterruptedJob(t *testing.T) {
 	require.NotEmpty(t, job.PersistenceError)
 }
 
+func TestVideoIntegrityRestartKeepsCheckpointWhenGalleryGenerationDiffers(t *testing.T) {
+	for _, mismatch := range []string{"seed", "frames", "fps"} {
+		t.Run(mismatch, func(t *testing.T) {
+			_, v, _, _, _ := newImageTestService(t)
+			job := integrityClip(t, v, "clip")
+			p := defaultVideoProfile()
+			p.Width, p.Height = 64, 64
+			job.Generation.Profile = p.runtimeProfile("i2v")
+			seed := int64(0)
+			job.Generation.Profile.Seed = &seed
+			job.VideoWorkDir, job.Status = v.root, "interrupted"
+			v.jobs = []*imageJob{job}
+			writeQueueHistoryStep(t, job)
+			record := *job.VideoFile
+			job.VideoFile = nil
+			record.Seed = seed
+			switch mismatch {
+			case "seed":
+				record.Seed++
+			case "frames":
+				record.Frames++
+			case "fps":
+				record.FPS++
+			}
+			require.NoError(t, v.writeVideoRecordLocked(storedVideo{videoRecord: record}))
+			v.preserveVideoDetails()
+			job.discoverSavedStep()
+			require.Nil(t, job.VideoFile)
+			require.NotEmpty(t, job.PersistenceError)
+			require.Equal(t, 1, job.resumableStep())
+			require.Error(t, v.canDeleteVideoLocked(record))
+			require.FileExists(t, job.videoCheckpointPath())
+			require.FileExists(t, record.Path)
+		})
+	}
+}
+
 func TestVideoIntegrityStaleDayDeletionRollsBack(t *testing.T) {
 	_, v, _, _, _ := newImageTestService(t)
 	first := *integrityClip(t, v, "one").VideoFile

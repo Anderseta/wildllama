@@ -1,6 +1,11 @@
 package imagegen
 
 import (
+	"context"
+	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -316,6 +321,90 @@ func TestMiniMaxLongRecoveryOnAllowedCPU(t *testing.T) {
 	v.Long.Resume = false
 	require.Zero(t, v.RecoveryBytes(320, 256))
 	require.NoError(t, v.CheckFrameMemory(p, 0))
+}
+
+func longVideoEngine(t *testing.T) (*Engine, Profile, Request, string) {
+	t.Helper()
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	cfg := Config{RunnerPath: exe, WorkDir: filepath.Join(dir, "work"), ModelsDir: filepath.Join(dir, "models"), OutputDir: filepath.Join(dir, "outputs")}
+	engine, err := NewEngine(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { engine.Close() })
+	p := testProfile(t, dir)
+	p.ModelID, p.Sampler, p.Scheduler, p.Sigmas = MiniMaxVideoT2V, "euler", "discrete", ""
+	p.AudioVAE, p.MaxRAMMiB, p.Steps = p.VAE, 64, 8
+	video := &VideoOptions{Frames: 56, FPS: 24, Long: &LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 39, Overlap: 5}}
+	r := Request{Video: video, Prompt: "literal --prompt ; &", OutputPath: filepath.Join(cfg.OutputDir, "clip.webm")}
+	log := filepath.Join(dir, "attempts.jsonl")
+	t.Setenv("WILDIMAGE_FAKE_ATTEMPTS", log)
+	return engine, p, r, log
+}
+
+func TestMiniMaxLongResumeOnCPU(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("shared video mappings")
+	}
+	engine, p, r, log := longVideoEngine(t)
+	r.CPUOnly, r.Video.Long.Resume = true, true
+	m := newWanReference(r.Video.RecoveryBytes(p.Width, p.Height))
+	require.NotNil(t, m.view)
+	defer m.release()
+	require.NoError(t, m.view(4, func(b []byte) error {
+		binary.LittleEndian.PutUint32(b, 1)
+		return nil
+	}))
+	r.VideoCheckpoint = &VideoCheckpoint{memory: m, size: m.size, step: 1, seed: 42}
+	t.Setenv("WILDIMAGE_FAKE_CHILD", "ram-budget")
+	_, err := engine.Run(t.Context(), p, r, nil)
+	require.Error(t, err)
+	require.NoFileExists(t, log)
+	r.Video.AllowCPUFallback = true
+	// A later child failure must leave the original recovery mapping intact.
+	_, err = engine.Run(t.Context(), p, r, nil)
+	require.ErrorContains(t, err, "managed RAM budget exhausted")
+	attempts := imageAttempts(t, log)
+	require.Len(t, attempts, 1)
+	require.Equal(t, "cpu", imageArgument(t, attempts[0], "--backend"))
+	require.Equal(t, "42", imageArgument(t, attempts[0], "--seed"))
+	require.Equal(t, 1, r.VideoCheckpoint.Step())
+}
+
+func TestMiniMaxContinuationLateFailurePreservesCompletedFile(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg")
+	}
+	engine, p, r, log := longVideoEngine(t)
+	r.Video.Long.Seconds = 1
+	require.NoError(t, r.Video.WithSource(VideoSource{ID: "source", Frames: 29}, true))
+	// Use the same 29-frame fixture for the source and the generated window.
+	r.HistoryFile = filepath.Join(t.TempDir(), "source.webm")
+	require.NoError(t, mediaConvert(t.Context(), nil,
+		"-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24:duration=2", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=2",
+		"-frames:v", "29", "-c:v", "libvpx", "-threads:v", "1", "-g", "1", "-c:a", "libopus", r.HistoryFile))
+	t.Setenv("WILDIMAGE_FAKE_CHILD", "saved-video-oom")
+	t.Setenv("WILDIMAGE_FAKE_WEBM", r.HistoryFile)
+	result, err := engine.Run(t.Context(), p, r, nil)
+	require.Error(t, err)
+	require.Len(t, imageAttempts(t, log), 1)
+	require.Equal(t, r.OutputPath, result.Path, "%v", err)
+	require.NoError(t, checkWebM(result.Path, 53, 64, 64, true))
+
+	// A complete window still needs a mux. Cancellation before that step
+	// must never expose the untrimmed window as a finished continuation.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.OutputPath = filepath.Join(filepath.Dir(r.OutputPath), "cancelled.webm")
+	result, err = engine.Run(ctx, p, r, func(event Progress) {
+		if event.Phase == "saving" {
+			cancel()
+		}
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, result.Path)
+	require.NoFileExists(t, r.OutputPath)
+	require.Len(t, imageAttempts(t, log), 2)
 }
 
 func TestMiniMaxLongPreparationAndDecodeETA(t *testing.T) {

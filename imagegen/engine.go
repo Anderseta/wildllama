@@ -851,7 +851,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	seed := r.Seed
 	if r.VideoCheckpoint.Step() > 0 {
-		if r.CPUOnly {
+		// Wan only passes recovery state to CUDA children. H3 uses the same
+		// host mapping on both backends, including an allowed CPU retry.
+		if r.CPUOnly && !r.Video.LongResume() {
 			return Result{}, errors.New("Libere VRAM para retomar o passo que foi calculado na GPU.")
 		}
 		seed = r.VideoCheckpoint.seed
@@ -1093,13 +1095,17 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	if r.Video != nil {
 		if r.Video.History != nil {
-			if runErr != nil {
+			// A native teardown failure can follow a complete window. Validate
+			// it in finishHistory and retain the original error with the result.
+			// Never start a mux after cancellation or a disk guard stop.
+			var exit *exec.ExitError
+			if runErr != nil && (ctx.Err() != nil || !errors.As(runErr, &exit)) {
 				return Result{}, runErr
 			}
 			log.emit(Progress{Phase: "saving", Message: "Unindo vídeo e áudio sem repetir a sobreposição"}, true)
 			output, err = finishHistory(ctx, r.HistoryFile, output, *r.Video, p.Width, p.Height, r.Video.omittedHistory(runnerStatus))
 			if err != nil {
-				return Result{}, err
+				return Result{}, errors.Join(runErr, err)
 			}
 		}
 		if err := publishWebM(output, finalPath, r.Video.PublishedFrames(), p.Width, p.Height, p.IsMiniMaxVideo()); err != nil {

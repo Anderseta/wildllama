@@ -85,6 +85,23 @@ func TestImageProfileRevisionChangesDuringAdmission(t *testing.T) {
 	require.Empty(t, svc.jobs)
 }
 
+func TestImageRestartDropsStaleCountersForNewerCatalogImage(t *testing.T) {
+	_, svc, _, _, _ := newImageTestService(t)
+	job := &imageJob{ID: "batch", Kind: "generate", Status: "interrupted",
+		Progress: imageProgress{BatchIndex: 1, BatchCount: 3, Current: 8, Total: 8,
+			SamplingCurrent: 8, SamplingTotal: 8, Message: "first image"}}
+	svc.jobs = []*imageJob{job}
+	// Only the first output reached jobs.json. The second was committed to
+	// the catalog just before the service stopped, without a progress record.
+	first := imageAsset{JobID: job.ID, AssetID: "first", BatchIndex: 1, BatchCount: 3}
+	second := imageAsset{JobID: job.ID, AssetID: "second", BatchIndex: 2, BatchCount: 3}
+	job.Results = []imageAsset{first}
+	svc.assets[second.AssetID] = imageAssetRecord{imageAsset: second}
+	svc.recoverImageJobStates()
+	require.Equal(t, []imageAsset{first, second}, job.Results)
+	require.Equal(t, imageProgress{BatchIndex: 2, BatchCount: 3}, job.Progress)
+}
+
 func TestVideoRestartPreservesInputWhenFallbackIsUnreadable(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("WILDLLAMA_IMAGES_DIR", root)
