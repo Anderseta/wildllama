@@ -136,11 +136,17 @@ func (r *Runner) handleEmbed(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if resp.Error != nil {
-		http.Error(w, resp.Error.ErrorMessage, resp.Error.StatusCode)
+		code := resp.Error.StatusCode
+		if code < 400 || code > 599 {
+			code = http.StatusInternalServerError
+		}
+		http.Error(w, resp.Error.ErrorMessage, code)
 		return
 	}
 
-	if len(resp.Embedding) == 0 || resp.PromptEvalCount < 0 || request.Dimensions > len(resp.Embedding) {
+	// runEmbed returns the entire output row. Never pass a malformed row to
+	// the index or hide a short result by truncating it further.
+	if len(resp.Embedding) == 0 || (width > 0 && len(resp.Embedding) != width) || resp.PromptEvalCount < 0 || request.Dimensions > len(resp.Embedding) {
 		http.Error(w, "invalid embedding response", http.StatusInternalServerError)
 		return
 	}
@@ -152,10 +158,18 @@ func (r *Runner) handleEmbed(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(embedWireResponse{
 		Embedding:       resp.Embedding,
 		PromptEvalCount: resp.PromptEvalCount,
 	}); err != nil {
+		// The encoder rejects NaN/Inf before writing any bytes. Handle that
+		// failure without a redundant vector scan on successful requests.
+		var invalid *json.UnsupportedValueError
+		if errors.As(err, &invalid) {
+			http.Error(w, "invalid non-finite embedding response", http.StatusInternalServerError)
+			return
+		}
 		slog.Error("failed to encode embedding response", "error", err)
 	}
 }
@@ -179,7 +193,7 @@ func PredictedEmbedAllocationBytes(tokens int, hidden int) int64 {
 	// never turn an oversized request into a negative admission estimate.
 	rows := int64(tokens)
 	width := int64(max(hidden, 0))
-	if rows >= math.MaxInt64 || width > math.MaxInt64-rows-1 {
+	if width > math.MaxInt64-rows-1 {
 		return math.MaxInt64
 	}
 	perRow := rows + width + 1

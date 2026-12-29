@@ -27,7 +27,8 @@ typedef uint16_t bfloat16_t;
 #ifdef ERROR
 #undef ERROR
 #endif
-#define MLX_ERROR(fmt, ...) fprintf(stderr, "%s %s - ERROR - %s:%d - " fmt "\n", __DATE__, __TIME__, __FILE__, __LINE__, ##__VA_ARGS__); return 1
+// Do not report the compiler's timestamp as the time of a load failure.
+#define MLX_ERROR(fmt, ...) do { fprintf(stderr, "MLX - ERROR - %s:%d - " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); return 1; } while (0)
 #define CHECK(x) if (!(x)) { MLX_ERROR("CHECK failed: " #x); }
 #define CHECK_LOAD(handle, x) *(void**)(&x##_) = DLSYM(handle, #x); CHECK(x##_)
 // OPTIONAL_LOAD: load symbol if available, leave function pointer NULL otherwise

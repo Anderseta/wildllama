@@ -6,13 +6,14 @@ package mlx
 import "C"
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -118,31 +119,15 @@ func libOllamaRoots() []string {
 	}
 
 	// Development paths: build/lib/ollama and build/*/lib/ollama.
-	// Reverse-sort and filter the glob results so higher-versioned Metal
-	// builds (e.g., metal-v4) are tried before lower ones (metal-v3),
-	// and incompatible variants are skipped. Without this, alphabetical
-	// order would always pick v3 over v4 in dev builds.
 	for _, base := range repoBuildDirs() {
 		platform := runtime.GOOS + "-" + runtime.GOARCH
 		platformAlt := runtime.GOOS + "_" + runtime.GOARCH
 		roots = append(roots, filepath.Join(base, "lib", "ollama"))
-		if matches, err := filepath.Glob(filepath.Join(base, "*", "lib", "ollama")); err == nil {
-			sort.Sort(sort.Reverse(sort.StringSlice(matches)))
-			for _, m := range matches {
-				// Extract the build dir name (e.g., "metal-v4" from "build/metal-v4/lib/ollama")
-				rel, _ := filepath.Rel(base, m)
-				variant := strings.SplitN(rel, string(filepath.Separator), 2)[0]
-				if isCompatibleMLXVariant(variant) {
-					roots = append(roots, m)
-				}
-			}
-		}
-		if matches, err := filepath.Glob(filepath.Join(base, platform, "*", "lib", "ollama")); err == nil {
-			sort.Sort(sort.Reverse(sort.StringSlice(matches)))
-			for _, m := range matches {
-				variant := filepath.Base(filepath.Dir(filepath.Dir(m)))
-				if isCompatibleMLXVariant(variant) {
-					roots = append(roots, m)
+		for _, parent := range []string{base, filepath.Join(base, platform)} {
+			for _, dir := range mlxVariantDirs(parent, false) {
+				candidate := filepath.Join(dir, "lib", "ollama")
+				if _, err := os.Stat(candidate); err == nil {
+					roots = append(roots, candidate)
 				}
 			}
 		}
@@ -289,17 +274,17 @@ func init() {
 		forcedVariant = "" // not an MLX variant, ignore
 	}
 
-	found := findMLXLibrary(forcedVariant)
-	if !found {
-		initError = fmt.Errorf("failed to load MLX dynamic library (searched: %v)", libOllamaRoots())
+	roots := libOllamaRoots()
+	if !findMLXLibrary(roots, forcedVariant) {
+		initError = fmt.Errorf("failed to load MLX dynamic library (searched: %v)", roots)
 		return
 	}
 
 	prependLoadedLibraryPath()
 }
 
-func findMLXLibrary(forcedVariant string) bool {
-	for _, root := range libOllamaRoots() {
+func findMLXLibrary(roots []string, forcedVariant string) bool {
+	for _, root := range roots {
 		if forcedVariant != "" {
 			if tryLoadFromMLXDir(filepath.Join(root, forcedVariant)) {
 				return true
@@ -320,26 +305,44 @@ func findMLXLibrary(forcedVariant string) bool {
 // mlx_metal_v4, mlx_cuda_v13.
 var mlxVariantPattern = regexp.MustCompile(`^mlx_(metal|cuda)_v\d+$`)
 
-// tryLoadFromMLXSubdirs globs for mlx_* subdirs within dir, filters out
-// incompatible variants, tries the remainder in reverse sorted order (so
-// higher-versioned variants are preferred), and returns true on first
-// successful load.
-func tryLoadFromMLXSubdirs(dir string) bool {
-	mlxDirs, err := filepath.Glob(filepath.Join(dir, "mlx_*"))
-	if err != nil || len(mlxDirs) == 0 {
-		return false
+// The installation path is literal, including brackets in directory names.
+// Sort numbered variants numerically: v13 should precede v9.
+func mlxVariantDirs(root string, packaged bool) []string {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
 	}
-	// Reverse sort: mlx_metal_v4 before mlx_metal_v3, mlx_cuda_v13 before v12
-	sort.Sort(sort.Reverse(sort.StringSlice(mlxDirs)))
-	for _, mlxDir := range mlxDirs {
-		if !mlxVariantPattern.MatchString(filepath.Base(mlxDir)) {
-			slog.Debug("skipping unrecognized MLX variant", "dir", mlxDir)
+	var dirs []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() && entry.Type()&os.ModeSymlink == 0 {
 			continue
 		}
-		if !isCompatibleMLXVariant(filepath.Base(mlxDir)) {
-			slog.Debug("skipping incompatible MLX variant", "dir", mlxDir)
+		if (packaged && !mlxVariantPattern.MatchString(name)) || !isCompatibleMLXVariant(name) {
 			continue
 		}
+		dirs = append(dirs, filepath.Join(root, name))
+	}
+	slices.SortFunc(dirs, func(a, b string) int {
+		pa, va := mlxVariantKey(a)
+		pb, vb := mlxVariantKey(b)
+		return cmp.Or(strings.Compare(pb, pa), cmp.Compare(vb, va), strings.Compare(b, a))
+	})
+	return dirs
+}
+
+func mlxVariantKey(path string) (string, uint64) {
+	name := filepath.Base(path)
+	if i := strings.LastIndexByte(name, 'v'); i > 0 && (name[i-1] == '_' || name[i-1] == '-') {
+		if v, err := strconv.ParseUint(name[i+1:], 10, 64); err == nil {
+			return name[:i+1], v
+		}
+	}
+	return name, 0
+}
+
+func tryLoadFromMLXSubdirs(dir string) bool {
+	for _, mlxDir := range mlxVariantDirs(dir, true) {
 		if tryLoadFromMLXDir(mlxDir) {
 			return true
 		}

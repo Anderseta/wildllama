@@ -101,6 +101,7 @@ func TestEmbedMediaWireDecode(t *testing.T) {
 
 	t.Run("valid base64 reaches runner then 501s", func(t *testing.T) {
 		r := &Runner{Model: &stubEmbeddingModel{}, EmbedRequests: make(chan EmbeddingRequest, 1)}
+		defer close(r.EmbedRequests)
 		// Drain the channel in the background and run the current 501 stub.
 		go func() {
 			for req := range r.EmbedRequests {
@@ -122,10 +123,11 @@ func TestEmbedMediaWireDecode(t *testing.T) {
 	t.Run("no media flows through untouched", func(t *testing.T) {
 		r := &Runner{Model: &stubEmbeddingModel{}, EmbedRequests: make(chan EmbeddingRequest, 1)}
 		captured := make(chan EmbeddingRequest, 1)
+		defer close(r.EmbedRequests)
 		go func() {
 			for req := range r.EmbedRequests {
 				captured <- req
-				req.EmbedResponses <- EmbedResponse{Embedding: []float32{0}, PromptEvalCount: 1}
+				req.EmbedResponses <- EmbedResponse{Embedding: make([]float32, 768), PromptEvalCount: 1}
 			}
 		}()
 		body := `{"content":"hi"}`

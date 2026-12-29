@@ -69,12 +69,45 @@ func TestMLXWireDimensions(t *testing.T) {
 		})
 	}
 }
+func TestMLXWireRejectsUnusableVectors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		last float32
+	}{
+		{"nan", 768, float32(math.NaN())},
+		{"infinite", 768, float32(math.Inf(1))},
+		{"incomplete", 767, 0},
+		{"oversized", 769, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{Model: &sizedEmbeddingFixture{}, EmbedRequests: make(chan EmbeddingRequest)}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			go func() {
+				select {
+				case <-ctx.Done():
+				case req := <-r.EmbedRequests:
+					v := make([]float32, tc.size)
+					v[len(v)-1] = tc.last
+					req.EmbedResponses <- EmbedResponse{Embedding: v, PromptEvalCount: 1}
+				}
+			}()
+			w := httptest.NewRecorder()
+			r.handleEmbed(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/embeddings", strings.NewReader(`{"content":"hello"}`)))
+			require.Equal(t, http.StatusInternalServerError, w.Code)
+			require.NotEmpty(t, w.Body.String())
+		})
+	}
+}
+
 func TestMLXWirePredictionSaturates(t *testing.T) {
 	huge := int64(1) << 40
 	if int64(int(huge)) != huge {
 		t.Skip("64-bit test")
 	}
 	require.Equal(t, int64(math.MaxInt64), PredictedEmbedAllocationBytes(int(huge), 768))
+	require.Equal(t, int64(math.MaxInt64), PredictedEmbedAllocationBytes(math.MaxInt, 0))
 	require.Equal(t, int64(math.MaxInt64), PredictedEmbedAllocationBytes(512, int(math.MaxInt)))
 	require.Equal(t, PredictedEmbedAllocationBytes(50, 0), PredictedEmbedAllocationBytes(50, -1))
 }

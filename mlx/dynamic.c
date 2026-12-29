@@ -4,22 +4,20 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#include <string.h>
+#include <stdlib.h>
 
 static void* mlx_dlopen(const char* path) {
-    // Windows doesn't search the DLL's own directory for dependencies.
-    char dir[MAX_PATH] = {0};
-    strncpy(dir, path, MAX_PATH - 1);
-    char* last_sep = NULL;
-    for (char* p = dir; *p; p++) {
-        if (*p == '\\' || *p == '/') last_sep = p;
+    // Go supplies an absolute UTF-8 path. Search beside this library
+    // without temporarily changing the DLL directory for other threads.
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (!len) return NULL;
+    wchar_t* wide = calloc((size_t)len, sizeof(*wide));
+    if (!wide) return NULL;
+    void* h = NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, len)) {
+        h = (void*) LoadLibraryExW(wide, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     }
-    if (last_sep) *last_sep = '\0';
-    else dir[0] = '\0';
-
-    if (dir[0]) SetDllDirectoryA(dir);
-    void* h = (void*) LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-    SetDllDirectoryA(NULL);
+    free(wide);
     return h;
 }
 
