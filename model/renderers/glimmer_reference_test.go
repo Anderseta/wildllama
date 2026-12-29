@@ -681,8 +681,9 @@ func renderGlimmerJinjaMessages(t *testing.T, messages []glimmerJinjaMessage, to
 
 	script := fmt.Sprintf(`
 import json
+import sys
 from transformers.utils.chat_template_utils import _compile_jinja_template
-tmpl = _compile_jinja_template(open(%q).read())
+tmpl = _compile_jinja_template(open(%q, encoding="utf-8").read())
 kwargs = {
     "messages": json.loads(%q),
     "tools": json.loads(%q),
@@ -693,7 +694,7 @@ kwargs = {
 reasoning_strength = json.loads(%q)
 if reasoning_strength is not None:
     kwargs["reasoning_strength"] = reasoning_strength
-print(tmpl.render(**kwargs), end="")
+sys.stdout.buffer.write(tmpl.render(**kwargs).encode("utf-8"))
 `, templatePath, string(messagesJSON), string(toolsJSON), glimmerRefBOS, glimmerRefCurrentDate, string(strengthJSON))
 
 	cmd := glimmerPythonCommand(t, "-c", script)

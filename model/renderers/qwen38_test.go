@@ -660,7 +660,7 @@ from pathlib import Path
 from transformers.utils.chat_template_utils import _compile_jinja_template
 
 template_path, messages_json, tools_json, thinking, effort = sys.argv[1:6]
-tmpl = _compile_jinja_template(Path(template_path).read_text())
+tmpl = _compile_jinja_template(Path(template_path).read_text(encoding="utf-8"))
 kwargs = {
     "messages": json.loads(messages_json),
     "tools": json.loads(tools_json),
@@ -672,7 +672,7 @@ elif thinking == "false":
     kwargs["enable_thinking"] = False
 if effort:
     kwargs["reasoning_effort"] = effort
-print(tmpl.render(**kwargs), end="")
+sys.stdout.buffer.write(tmpl.render(**kwargs).encode("utf-8"))
 `
 	cmd := qwen38PythonCommand(t, "-c", script, templatePath, string(messagesJSON), string(toolsJSON), thinking, effort)
 	var stdout, stderr strings.Builder

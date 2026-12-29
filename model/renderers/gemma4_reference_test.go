@@ -1559,9 +1559,7 @@ Hi<turn|>
 
 	verifyJinja2 := os.Getenv("VERIFY_JINJA2") != ""
 	if verifyJinja2 {
-		if err := exec.Command("uv", "run", "--with", "jinja2", "python", "-c", "import jinja2").Run(); err != nil {
-			t.Fatal("VERIFY_JINJA2=1 requires uv and the ability to run uv with jinja2")
-		}
+		requireGemma4Jinja(t)
 		t.Log("VERIFY_JINJA2=1: verifying expected values against Jinja2 template")
 	}
 
@@ -1716,9 +1714,7 @@ func TestGemma4RendererMatchesJinja2ExpandedParity(t *testing.T) {
 		t.Skip("set VERIFY_JINJA2=1 to run expanded Jinja2 parity checks")
 	}
 
-	if err := exec.Command("uv", "run", "--with", "jinja2", "python", "-c", "import jinja2").Run(); err != nil {
-		t.Fatal("VERIFY_JINJA2=1 requires uv and the ability to run uv with jinja2")
-	}
+	requireGemma4Jinja(t)
 
 	tests := []struct {
 		name     string
@@ -1896,9 +1892,7 @@ func TestGemma4RendererKnownJinja2Differences(t *testing.T) {
 		t.Skip("set VERIFY_JINJA2=1 to run Jinja2 difference checks")
 	}
 
-	if err := exec.Command("uv", "run", "--with", "jinja2", "python", "-c", "import jinja2").Run(); err != nil {
-		t.Fatal("VERIFY_JINJA2=1 requires uv and the ability to run uv with jinja2")
-	}
+	requireGemma4Jinja(t)
 
 	tests := []struct {
 		name           string
@@ -2088,8 +2082,9 @@ func renderWithJinja2Template(t *testing.T, templateRelPath string, messages []a
 
 	script := fmt.Sprintf(`
 import json
+import sys
 from jinja2 import Environment
-tmpl = Environment().from_string(open(%q).read())
+tmpl = Environment().from_string(open(%q, encoding="utf-8").read())
 msgs = json.loads(%q)
 tools = json.loads(%q) if %q != "None" else None
 kwargs = {"messages": msgs, "bos_token": "<bos>", "add_generation_prompt": True}
@@ -2097,17 +2092,32 @@ if tools:
     kwargs["tools"] = tools
 if %s:
     kwargs["enable_thinking"] = True
-print(tmpl.render(**kwargs), end="")
+# Preserve exact newlines on Windows, including any CRLF in user data.
+sys.stdout.buffer.write(tmpl.render(**kwargs).encode("utf-8"))
 `, templatePath, string(msgsJSON), toolsJSON, toolsJSON, thinking)
 
-	cmd := exec.Command("uv", "run", "--with", "jinja2", "python", "-c", script)
+	cmd := gemma4JinjaCommand(t, script)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("uv run failed: %v\nstderr: %s", err, stderr.String())
+		t.Fatalf("Jinja2 render failed: %v\nstderr: %s", err, stderr.String())
 	}
 	return stdout.String()
+}
+
+func gemma4JinjaCommand(t *testing.T, script string) *exec.Cmd {
+	if uv, err := exec.LookPath("uv"); err == nil {
+		return exec.CommandContext(t.Context(), uv, "run", "--with", "jinja2", "python", "-c", script)
+	}
+	return exec.CommandContext(t.Context(), "python", "-I", "-B", "-c", script)
+}
+
+func requireGemma4Jinja(t *testing.T) {
+	t.Helper()
+	if err := gemma4JinjaCommand(t, "import jinja2").Run(); err != nil {
+		t.Fatalf("VERIFY_JINJA2=1 requires uv or Python with Jinja2: %v", err)
+	}
 }
 
 func thinkTrue() *api.ThinkValue {

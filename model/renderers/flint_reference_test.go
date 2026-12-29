@@ -345,7 +345,7 @@ payload = json.load(sys.stdin)
 with open(sys.argv[1], encoding="utf-8") as source:
     template = source.read()
 rendered, _ = render_jinja_template([payload["messages"]], tools=payload["tools"], chat_template=template, add_generation_prompt=True)
-sys.stdout.write(rendered[0])
+sys.stdout.buffer.write(rendered[0].encode("utf-8"))
 `
 	command := exec.CommandContext(t.Context(), python, "-c", script, templatePath)
 	command.Stdin = bytes.NewReader(encoded)
