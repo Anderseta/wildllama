@@ -66,10 +66,11 @@ func NewEngine(config Config) (*Engine, error) {
 }
 
 func (e *Engine) Status() RunnerStatus {
-	return e.runnerStatus(context.Background())
+	return e.StatusContext(context.Background())
 }
 
-func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
+// StatusContext stops checking files and hashing the runner when the caller leaves.
+func (e *Engine) StatusContext(ctx context.Context) RunnerStatus {
 	e.mu.Lock()
 	status := RunnerStatus{RunnerPath: e.config.RunnerPath, Revision: "unknown", Running: e.done != nil, PID: e.pid, LoRASamplingPresets: true}
 	status.ReferenceFocusSupported = true
@@ -77,6 +78,10 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 	e.mu.Unlock()
 	if closed {
 		status.Error = "image engine is closed"
+		return status
+	}
+	if err := ctx.Err(); err != nil {
+		status.Error = err.Error()
 		return status
 	}
 	info, err := os.Stat(e.config.RunnerPath)
@@ -89,15 +94,19 @@ func (e *Engine) runnerStatus(ctx context.Context) RunnerStatus {
 		return status
 	}
 	manifestPath := filepath.Join(filepath.Dir(e.config.RunnerPath), "wildimage-runtime.json")
-	if _, err := os.Stat(manifestPath); err == nil {
-		manifest, err := readRuntimeManifest(manifestPath)
-		if err != nil {
-			status.Error = err.Error()
-			return status
-		}
+	manifest, err := readRuntimeManifest(manifestPath)
+	if err != nil && !os.IsNotExist(err) {
+		status.Error = err.Error()
+		return status
+	}
+	if err == nil {
 		var executableHash string
 		hasCuDNNGraph, incompleteCuDNN := false, false
 		for _, file := range manifest.Files {
+			if err := ctx.Err(); err != nil {
+				status.Error = err.Error()
+				return status
+			}
 			if filepath.Base(file.Name) != file.Name {
 				status.Error = "invalid runtime library path"
 				return status
@@ -662,7 +671,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		close(done)
 		e.mu.Unlock()
 	}()
-	runnerStatus := e.runnerStatus(ctx)
+	runnerStatus := e.StatusContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}

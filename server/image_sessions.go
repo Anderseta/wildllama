@@ -580,7 +580,7 @@ func (v *imageService) deleteImageSessionFilesLocked(id string, legacy []string)
 			kept = append(kept, job)
 		}
 	}
-	if err := writeImageJSON(filepath.Join(v.root, "jobs.json"), kept); err != nil {
+	if err := writeMediaJobs(filepath.Join(v.root, "jobs.json"), kept); err != nil {
 		return 0, removed, retained, err
 	}
 	v.jobs = kept

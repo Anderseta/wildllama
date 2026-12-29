@@ -10,7 +10,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/ollama/ollama/internal/cudaload"
 	"golang.org/x/sync/semaphore"
@@ -22,6 +24,26 @@ type runtimeFile struct {
 	SHA256 string `json:"sha256"`
 }
 
+// The bundled primary and compatibility manifests can both be consulted
+// several times per admission. Compare the actual bytes on every read,
+// including after a same-size replacement with a restored modification time.
+type decodedRuntimeManifest struct {
+	data  []byte
+	value runtimeManifest
+}
+
+var runtimeManifests struct {
+	sync.Mutex
+	recent [2]decodedRuntimeManifest
+	next   int
+}
+
+func (m runtimeManifest) clone() runtimeManifest {
+	m.Build.Inputs = slices.Clone(m.Build.Inputs)
+	m.Files = slices.Clone(m.Files)
+	return m
+}
+
 func readRuntimeManifest(path string) (runtimeManifest, error) {
 	var m runtimeManifest
 	f, err := os.Open(path)
@@ -30,9 +52,41 @@ func readRuntimeManifest(path string) (runtimeManifest, error) {
 	}
 	defer f.Close()
 	const maxSize = 1 << 20
-	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
-	if err != nil || len(data) > maxSize || json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &m) != nil {
+	info, err := f.Stat()
+	if err != nil {
+		return m, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxSize {
 		return m, errors.New("invalid image runtime manifest")
+	}
+	data := make([]byte, info.Size()+1)
+	n, err := f.ReadAt(data, 0)
+	if err != io.EOF || int64(n) != info.Size() {
+		return m, errors.New("image runtime manifest changed or could not be read")
+	}
+	data = data[:n]
+	const cacheLimit = 256 << 10
+	if n <= cacheLimit {
+		runtimeManifests.Lock()
+		for i := range runtimeManifests.recent {
+			entry := &runtimeManifests.recent[i]
+			if bytes.Equal(data, entry.data) {
+				m = entry.value
+				runtimeManifests.Unlock()
+				return m.clone(), nil
+			}
+		}
+		runtimeManifests.Unlock()
+	}
+	if json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &m) != nil {
+		return m, errors.New("invalid image runtime manifest")
+	}
+	if n <= cacheLimit && len(m.Build.Inputs)+len(m.Files) <= 2048 {
+		entry := decodedRuntimeManifest{data, m.clone()}
+		runtimeManifests.Lock()
+		runtimeManifests.recent[runtimeManifests.next] = entry
+		runtimeManifests.next = (runtimeManifests.next + 1) % len(runtimeManifests.recent)
+		runtimeManifests.Unlock()
 	}
 	return m, nil
 }
@@ -125,6 +179,9 @@ func (m runtimeManifest) sameSource(other runtimeManifest) bool {
 func (m runtimeManifest) checkCUDAFiles(ctx context.Context, dir, exe string) error {
 	binaries := make(map[string]bool)
 	for _, f := range m.Files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		name := strings.ToLower(f.Name)
 		if !strings.HasSuffix(name, ".dll") && !strings.EqualFold(name, exe) {
 			continue

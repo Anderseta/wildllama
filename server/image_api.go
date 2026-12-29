@@ -314,8 +314,10 @@ func (s *Server) imageService() *imageService {
 		if !service.configLoadFailed {
 			_ = service.recoverImageLibraryDeletionLocked() // runtime reports a pending error until recovery succeeds
 		}
-		if data, err := os.ReadFile(filepath.Join(service.root, "jobs.json")); err == nil {
-			if err := json.Unmarshal(data, &service.jobs); err != nil {
+		if history, err := os.Open(filepath.Join(service.root, "jobs.json")); err == nil {
+			service.jobs, err = decodeMediaJobs(history)
+			_ = history.Close()
+			if err != nil {
 				service.jobHistoryError = fmt.Errorf("cannot decode image and video job history; restore jobs.json and restart WildLlama: %w", err)
 				service.jobs = nil
 			}
@@ -515,7 +517,16 @@ func writeImageJSONBounded(path string, value any, maxBytes int) error {
 	if maxBytes > 0 && len(data) > maxBytes {
 		return errors.New("image metadata exceeds the recovery size limit")
 	}
-	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	return writeMediaTemp(path, func(f *os.File) error {
+		_, err := f.Write(data)
+		return err
+	})
+}
+
+// Call only after imageWriteAllowed. Keep a previously committed file
+// intact on any encoding, flush, sync or close error.
+func writeMediaTemp(path string, write func(*os.File) error) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".image-*.tmp")
@@ -523,14 +534,20 @@ func writeImageJSONBounded(path string, value any, maxBytes int) error {
 		return err
 	}
 	name := tmp.Name()
-	defer os.Remove(name)
+	defer func() {
+		if tmp != nil {
+			_ = tmp.Close()
+		}
+		_ = os.Remove(name)
+	}()
 	if err = tmp.Chmod(0600); err == nil {
-		_, err = tmp.Write(data)
+		err = write(tmp)
 	}
 	if err == nil {
 		err = tmp.Sync()
 	}
 	closeErr := tmp.Close()
+	tmp = nil
 	if err == nil {
 		err = closeErr
 	}
@@ -560,13 +577,44 @@ func imageBindLimit[T any](c *gin.Context, value *T, limit int64) bool {
 	return true
 }
 
-func (v *imageService) openEngine(ctx context.Context, config imagegen.Config) (imagegen.Runner, error) {
+// Runtime selection and compatibility must use the same adapter for one
+// admission. Always sample free memory separately, after suspending text.
+type imageDeviceProbe func() (ml.DeviceInfo, bool)
+
+func (v *imageService) deviceProbe(ctx context.Context) imageDeviceProbe {
+	if v.gpuInventory == nil {
+		return nil
+	}
+	return sync.OnceValues(func() (ml.DeviceInfo, bool) {
+		if ctx.Err() != nil {
+			return ml.DeviceInfo{}, false
+		}
+		return imageCUDADevice(v.gpuInventory(ctx))
+	})
+}
+
+func mediaStatus(ctx context.Context, runner imagegen.Runner) imagegen.RunnerStatus {
+	if err := ctx.Err(); err != nil {
+		return imagegen.RunnerStatus{Error: err.Error()}
+	}
+	if current, ok := runner.(interface {
+		StatusContext(context.Context) imagegen.RunnerStatus
+	}); ok {
+		return current.StatusContext(ctx)
+	}
+	return runner.Status()
+}
+
+func (v *imageService) openEngine(ctx context.Context, config imagegen.Config, probe imageDeviceProbe) (imagegen.Runner, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Automatic selection is only for the bundled engine. Never replace
 	// a user-provided executable or store a device-specific path on disk.
-	if v.gpuInventory != nil && runtime.GOOS == "windows" &&
+	if probe != nil && runtime.GOOS == "windows" &&
 		strings.EqualFold(filepath.Clean(config.RunnerPath), defaultImageConfig(v.root).RunnerPath) {
 		if _, err := os.Stat(config.RunnerPath); err == nil {
-			gpu, found := imageCUDADevice(v.gpuInventory(ctx))
+			gpu, found := probe()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -596,17 +644,17 @@ func (v *imageService) runtime(ctx context.Context) imagegen.RunnerStatus {
 	}
 	v.mu.Unlock()
 	if engine != nil {
-		return engine.Status()
+		return mediaStatus(ctx, engine)
 	}
 	if savedError != "" {
 		return imagegen.RunnerStatus{RunnerPath: config.RunnerPath, Error: savedError}
 	}
-	engine, err := v.openEngine(ctx, config)
+	engine, err := v.openEngine(ctx, config, v.deviceProbe(ctx))
 	if err != nil {
 		return imagegen.RunnerStatus{RunnerPath: config.RunnerPath, Error: err.Error()}
 	}
 	defer engine.Close()
-	return engine.Status()
+	return mediaStatus(ctx, engine)
 }
 
 func (s *Server) requireMediaJobHistory(c *gin.Context) {

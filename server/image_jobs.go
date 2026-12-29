@@ -55,7 +55,7 @@ func (v *imageService) persistJobsLocked() error {
 			j.PersistenceError = ""
 		}
 	}
-	if err := writeImageJSON(filepath.Join(v.root, "jobs.json"), jobs); err != nil {
+	if err := writeMediaJobs(filepath.Join(v.root, "jobs.json"), jobs); err != nil {
 		for _, j := range repaired {
 			j.PersistenceError = j.historyWriteError
 		}
@@ -624,7 +624,8 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	}
 	// Recheck the runtime after queueing, before disrupting resident text. This
 	// performs no subprocess launch or tensor load, and closes on every path.
-	engine, err := v.openEngine(job.ctx, job.Config.Config)
+	probeDevice := v.deviceProbe(job.ctx)
+	engine, err := v.openEngine(job.ctx, job.Config.Config, probeDevice)
 	if err != nil {
 		return err
 	}
@@ -710,7 +711,10 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			v.mu.Unlock()
 		}
 	}()
-	status := engine.Status()
+	status := mediaStatus(job.ctx, engine)
+	if err := job.ctx.Err(); err != nil {
+		return err
+	}
 	if len(generation.items) > 1 && !(status.ImageSeriesSupported && status.ImagePromptSeriesSupported) {
 		return errors.New("image runtime does not support distinct prompts in a series")
 	}
@@ -719,7 +723,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	}
 	// The image plugin and text plugin may target different GPU generations.
 	// Check before releasing text or creating a video checkpoint.
-	cpuReason := v.imageCUDAIncompatibility(job.ctx, status)
+	cpuReason := imageCUDAIncompatibility(probeDevice, status)
 	if err := job.ctx.Err(); err != nil {
 		return err
 	}
@@ -926,11 +930,11 @@ func (v *imageService) runMedia(job *imageJob, engine imagegen.Runner, profile i
 	return engine.Run(job.ctx, profile, input, func(progress imagegen.Progress) { v.updateImageProgress(job, progress) })
 }
 
-func (v *imageService) imageCUDAIncompatibility(ctx context.Context, status imagegen.RunnerStatus) string {
-	if status.CUDAArchitectures == "" || v.gpuInventory == nil {
+func imageCUDAIncompatibility(probe imageDeviceProbe, status imagegen.RunnerStatus) string {
+	if status.CUDAArchitectures == "" || probe == nil {
 		return ""
 	}
-	gpu, found := imageCUDADevice(v.gpuInventory(ctx))
+	gpu, found := probe()
 	if !found {
 		return "Nenhuma GPU CUDA disponível para o motor de mídia."
 	}
@@ -1322,12 +1326,13 @@ func (s *Server) imageJobsHandler(c *gin.Context) {
 			return
 		}
 	}
-	probe, err := v.openEngine(c.Request.Context(), config.Config)
+	ctx := c.Request.Context()
+	probe, err := v.openEngine(ctx, config.Config, v.deviceProbe(ctx))
 	if err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
-	status := probe.Status()
+	status := mediaStatus(ctx, probe)
 	_ = probe.Close()
 	if !status.Ready {
 		c.JSON(400, gin.H{"error": "image runtime is not ready: " + status.Error})
