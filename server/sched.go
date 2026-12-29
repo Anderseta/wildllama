@@ -436,7 +436,11 @@ func (s *Scheduler) processPending(ctx context.Context) {
 	// interrupts a health check, placement or eviction.
 	abandon := func(req *LlmRequest) {
 		s.rejectPendingRequest(req, context.Canceled)
+		// Between attempts load() has released loadMu. Keep shutdown
+		// waiting until the detached retry backend has actually closed.
+		s.loadMu.Lock()
 		s.discardPendingLoading(req)
+		s.loadMu.Unlock()
 	}
 
 	for {
@@ -648,8 +652,14 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				break pendingLoop
 			}
 		}
-		// Loading may have resolved automatic context, batch and mmap settings.
-		queue.previous = modelAffinity(pending)
+		// A cancelled profile change can leave the old runner resident.
+		// Its replacement must not overtake older work as a cache hit.
+		if pending.ctx.Err() != nil {
+			queue.previous = pendingModelAffinity{}
+		} else {
+			// Loading may have resolved automatic context, batch and mmap settings.
+			queue.previous = modelAffinity(pending)
+		}
 	}
 }
 
@@ -1245,8 +1255,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					"system_limited", systemLimited)
 			}
 
-			if req.ctx.Err() != nil {
+			if s.stopped() || req.ctx.Err() != nil {
 				s.loadedMu.Unlock()
+				s.rejectPendingRequest(req, context.Canceled)
 				return false
 			}
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
@@ -1259,8 +1270,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				}
 			}
 		} else {
-			if req.ctx.Err() != nil {
+			if s.stopped() || req.ctx.Err() != nil {
 				s.loadedMu.Unlock()
+				s.rejectPendingRequest(req, context.Canceled)
 				return false
 			}
 			modelName := req.model.ShortName
@@ -1304,7 +1316,13 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	}
 
 	loadCtx, cancelLoad := s.operationContext(req.ctx)
-	gpuIDs, err := llama.Load(loadCtx, systemInfo, loadGpus, requireFull)
+	// Construction can spawn a process and outlive the caller. Skip Load
+	// in that case, but still run the normal backend cleanup below.
+	var gpuIDs []ml.DeviceID
+	err := loadCtx.Err()
+	if err == nil {
+		gpuIDs, err = llama.Load(loadCtx, systemInfo, loadGpus, requireFull)
+	}
 	cancelLoad()
 	if s.stopped() {
 		s.discardPendingLoading(req)

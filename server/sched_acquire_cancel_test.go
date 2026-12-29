@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
 )
@@ -120,6 +122,44 @@ func (r *shutdownBlockingRunner) Load(ctx context.Context, _ ml.SystemInfo, _ []
 }
 func (r *shutdownBlockingRunner) WaitUntilRunning(ctx context.Context) error {
 	return r.block(ctx, "ready")
+}
+
+func TestSchedulerCancelledConstructionClosesBeforeLoad(t *testing.T) {
+	for _, reason := range []string{"request", "shutdown"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			s := InitScheduler(ctx)
+			defer s.unloadAllRunners()
+			scenario := newScenarioRequest(t, t.Context(), "cancel", 1, nil, nil)
+			defer scenario.ctxDone()
+			req := scenario.req
+			req.opts.NumGPU = 0
+			backend := &shutdownBlockingRunner{mockLlm: mockLlm{modelPath: req.model.ModelPath}, stage: "load", started: make(chan struct{})}
+			s.newServerFn = func(ml.SystemInfo, []ml.DeviceInfo, string, *gguf.Model, []string, []string, api.Options, int, llm.LlamaServerConfig) (llm.LlamaServer, error) {
+				if reason == "request" {
+					scenario.ctxDone()
+				} else {
+					stop()
+				}
+				return backend, nil
+			}
+			if s.load(req, ml.SystemInfo{}, nil, false) {
+				t.Fatal("cancelled construction requested an eviction")
+			}
+			select {
+			case <-backend.started:
+				t.Error("called Load after cancellation during backend construction")
+			default:
+			}
+			if !backend.closeCalled.Load() || len(s.loadedModels()) != 0 || len(req.successCh) != 0 {
+				t.Fatal("cancelled backend not fully retired")
+			}
+			if reason == "shutdown" && (len(req.errCh) != 1 || !errors.Is(<-req.errCh, context.Canceled)) {
+				t.Fatal("shutdown did not reject the live caller")
+			}
+		})
+	}
 }
 
 func TestSchedulerShutdownInterruptsRunnerOperations(t *testing.T) {

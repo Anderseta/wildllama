@@ -307,6 +307,42 @@ func TestSchedulerProfileChangeFencesNewReservationsUntilCancelled(t *testing.T)
 	require.Zero(t, s.pendingOwned.Load())
 }
 
+func TestSchedulerCancelledReloadDoesNotPrioritizeAnotherReload(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "2")
+	t.Setenv("OLLAMA_MAX_QUEUE", "4")
+	synctest.Test(t, func(t *testing.T) {
+		s, runner, req := acquireTestRunner(t)
+		runner.refCount = 1
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		s.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{} }
+		loads := make(chan string, 1)
+		s.loadFn = func(r *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+			loads <- r.model.ModelPath
+			return false
+		}
+		reload := func(ctx context.Context) *LlmRequest {
+			r := priorityFixture(ctx, req.model.ModelPath, false, time.Now())
+			r.opts.NumBatch++
+			return r
+		}
+		first, cancel := context.WithCancel(ctx)
+		defer cancel()
+		s.pendingReqCh <- reload(first)
+		go s.processPending(ctx)
+		synctest.Wait()
+		require.Same(t, runner, s.pendingReload.Load())
+		// The older request fits alongside this busy model. A second
+		// profile change cannot use that model without evicting it first.
+		s.pendingReqCh <- priorityFixture(ctx, "older", false, time.Now())
+		s.pendingReqCh <- reload(ctx)
+		cancel()
+		synctest.Wait()
+		require.Len(t, loads, 1, "a cancelled reload granted priority to a second incompatible request")
+		require.Equal(t, "older", <-loads)
+	})
+}
+
 func TestSchedulerShutdownRejectsDequeuedRequest(t *testing.T) {
 	for _, stage := range []string{"ping", "busy", "unload"} {
 		t.Run(stage, func(t *testing.T) {

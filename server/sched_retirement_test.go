@@ -99,6 +99,51 @@ func TestShutdownWaitsForDetachedBackend(t *testing.T) {
 	}
 }
 
+func TestShutdownWaitsForCancelledRetryClose(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	s := InitScheduler(ctx)
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req := priorityFixture(request, "retry", false, time.Now())
+	backend := &delayedCloseBackend{&mockLlm{modelPath: req.model.ModelPath}, make(chan struct{}), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(backend.release) })
+	s.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{} }
+	s.loadFn = func(*LlmRequest, ml.SystemInfo, []ml.DeviceInfo, bool) bool {
+		s.loadedMu.Lock()
+		s.activeLoading = backend
+		s.loadedMu.Unlock()
+		cancel()
+		return true
+	}
+	s.pendingReqCh <- req
+	pending := make(chan struct{})
+	go func() { defer close(pending); s.processPending(ctx) }()
+	defer func() { stop(); release(); <-pending }()
+	select {
+	case <-backend.closing:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled retry did not close its loader")
+	}
+	require.True(t, s.loadedMu.TryLock(), "closing the loader blocked the registry")
+	s.loadedMu.Unlock()
+	stop()
+	done := make(chan struct{})
+	go func() { defer close(done); s.unloadAllRunners() }()
+	select {
+	case <-done:
+		t.Fatal("shutdown returned while a cancelled retry was still closing")
+	case <-time.After(25 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-done:
+		require.True(t, backend.closeCalled.Load())
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after loader close")
+	}
+}
+
 func TestRetiringBackendAllowsCancellationWithoutAdmittingAnotherLoad(t *testing.T) {
 	s, old, backend, release := slowRetirement(t)
 	removed := make(chan struct{})
