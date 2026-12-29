@@ -181,6 +181,62 @@ func TestDownloadPreservesFileCreatedDuringFailedReservation(t *testing.T) {
 	}
 }
 
+type replacingDownloadBody struct {
+	io.Reader
+	replace func()
+}
+
+func (b replacingDownloadBody) Close() error { b.replace(); return nil }
+
+type replacingReservation struct{ replace func() }
+
+func (replacingReservation) Check() error  { return nil }
+func (replacingReservation) Written(int64) {}
+func (r replacingReservation) Close()      { r.replace() }
+
+func TestDownloadPreservesReplacementDuringClose(t *testing.T) {
+	for _, stage := range []string{"response", "reservation"} {
+		for _, size := range []int64{6, resumeThreshold} {
+			t.Run(fmt.Sprintf("%s/%d", stage, size), func(t *testing.T) {
+				dir := t.TempDir()
+				blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: size}
+				tmp := filepath.Join(dir, digestToPath(blob.Digest)) + ".tmp"
+				replace := func() {
+					if err := os.Rename(tmp, tmp+".previous"); err != nil {
+						t.Error(err)
+						return
+					}
+					if err := os.WriteFile(tmp, []byte("xy"), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+				var calls atomic.Int32
+				client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					if calls.Add(1) > 2 {
+						return nil, context.Canceled
+					}
+					var body io.ReadCloser = io.NopCloser(bytes.NewBufferString("ab"))
+					if stage == "response" && calls.Load() == 2 {
+						body = replacingDownloadBody{body, replace}
+					}
+					return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: body}, nil
+				})}
+				opts := DownloadOptions{DestDir: dir, BaseURL: "https://fixture.invalid", Client: client, Blobs: []Blob{blob}}
+				if stage == "reservation" {
+					opts.ReserveSpace = func(context.Context, string, int64) (DiskReservation, error) {
+						return replacingReservation{replace}, nil
+					}
+				}
+				err := Download(t.Context(), opts)
+				got, readErr := os.ReadFile(tmp)
+				if !errors.Is(err, errPartialChanged) || !errors.Is(err, io.ErrUnexpectedEOF) || readErr != nil || string(got) != "xy" || calls.Load() != 2 {
+					t.Fatalf("replacement=%q read=%v requests=%d err=%v", got, readErr, calls.Load(), err)
+				}
+			})
+		}
+	}
+}
+
 func TestDownloadPreservesReplacementDuringRollback(t *testing.T) {
 	for _, size := range []int64{6, resumeThreshold} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {

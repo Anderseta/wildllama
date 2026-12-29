@@ -54,8 +54,30 @@ var (
 	errUploadReceipt        = errors.New("registry confirmed a different blob")
 	errUploadSource         = errors.New("invalid local upload source")
 	errUploadUnauthorized   = errors.New("upload returned status 401 (unauthorized)")
+	errUploadRejected       = errors.New("registry rejected upload")
 	errUploadTokenRefreshed = errors.New("retry part with renewed registry token")
 )
+
+// Replaying the same registry mutation cannot fix a denied operation,
+// malformed request or unsupported payload. Storage URLs may expire, so
+// callers apply this only to the original registry. Preserve temporary
+// rejections (e.g. 413 with Retry-After), rate limits and server errors.
+func registryRejection(resp *http.Response) error {
+	if resp.Header.Get("Retry-After") == "" {
+		switch resp.StatusCode {
+		case http.StatusBadRequest, http.StatusForbidden, http.StatusMethodNotAllowed,
+			http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+			return fmt.Errorf("%w: status %d (%s)", errUploadRejected, resp.StatusCode, http.StatusText(resp.StatusCode))
+		}
+	}
+	return nil
+}
+
+func stopUploadRetry(err error) bool {
+	return errors.Is(err, errUploadSource) || errors.Is(err, errUploadReceipt) ||
+		errors.Is(err, errUploadUnauthorized) || errors.Is(err, errUploadRejected) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
 
 // metadataRequest can replay a small request once after renewing a registry
 // token. Close the rejected response first, including on single-connection
@@ -81,6 +103,12 @@ func (u *uploader) metadataRequest(ctx context.Context, method, address string, 
 			}
 		}
 		resp, err := doSingleRequest(u.client, req)
+		if err == nil && local && len(body) == 0 && (method == http.MethodPost || method == http.MethodPut) {
+			if rejected := registryRejection(resp); rejected != nil {
+				resp.Body.Close()
+				return nil, rejected
+			}
+		}
 		if err != nil || resp.StatusCode != http.StatusUnauthorized {
 			return resp, err
 		}
@@ -292,7 +320,7 @@ func (u *uploader) upload(ctx context.Context, blob Blob) error {
 		if n != 0 {
 			u.progress.add(-n)
 		}
-		if errors.Is(err, errUploadSource) || errors.Is(err, errUploadReceipt) || errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if stopUploadRetry(err) {
 			logutil.Trace("blob upload stopped", "digest", blob.Digest, "error", err)
 			return err
 		}
@@ -471,7 +499,7 @@ func (u *uploader) initUpload(ctx context.Context, blob Blob) (uploadEndpoint, e
 
 		resp, err := u.metadataRequest(ctx, http.MethodPost, endpoint.String(), headers, nil)
 		if err != nil {
-			if errors.Is(err, errUploadUnauthorized) {
+			if errors.Is(err, errUploadUnauthorized) || errors.Is(err, errUploadRejected) {
 				return uploadEndpoint{}, err
 			}
 			lastErr = err
@@ -642,7 +670,7 @@ func (u *uploader) bodylessRegistryPUT(ctx context.Context, url, op, digest stri
 
 		resp, err := u.metadataRequest(ctx, http.MethodPut, url, headers, nil)
 		if err != nil {
-			if errors.Is(err, errUploadUnauthorized) {
+			if errors.Is(err, errUploadUnauthorized) || errors.Is(err, errUploadRejected) {
 				return err
 			}
 			lastErr = err
@@ -751,7 +779,7 @@ func (u *uploader) uploadOnePartWithRetry(ctx context.Context, sessionURL *url.U
 		if errors.Is(err, errUploadTokenRefreshed) {
 			authRefreshed = true
 		}
-		if errors.Is(err, errUploadReceipt) || errors.Is(err, errUploadUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if stopUploadRetry(err) {
 			return nil, nil, err
 		}
 		lastErr = err
@@ -805,6 +833,12 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: %w", part.n, err)
 	}
 	defer resp.Body.Close()
+
+	if registry {
+		if rejected := registryRejection(resp); rejected != nil {
+			return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: %w", part.n, rejected)
+		}
+	}
 
 	// The server may return either an absolute or a relative URL in
 	// Location / Docker-Upload-Location; resolve relative ones against the

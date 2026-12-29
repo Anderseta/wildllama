@@ -374,7 +374,7 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer closeDownloadResource(tmp, &result, func() { resp.Body.Close() })
 
 	responseOffset := existingSize
 	if resp.StatusCode == http.StatusOK {
@@ -496,7 +496,24 @@ func checkDownloadPartial(path string, before os.FileInfo) error {
 	return nil
 }
 
-func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, blob Blob, r io.Reader, existingSize, responseOffset int64, before os.FileInfo) (int64, error) {
+// Releasing a reservation or closing a response can block after our file
+// handle has closed. On failure, cleanup and retries must not adopt a file
+// another writer placed there during either callback.
+func closeDownloadResource(tmp string, result *error, release func()) {
+	if *result == nil || errors.Is(*result, errPartialChanged) {
+		release()
+		return
+	}
+	before, err := snapshotDownloadPartial(tmp)
+	release()
+	if err != nil {
+		*result = errors.Join(*result, errPartialChanged, err)
+	} else if err := checkDownloadPartial(tmp, before); err != nil {
+		*result = errors.Join(*result, err)
+	}
+}
+
+func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, blob Blob, r io.Reader, existingSize, responseOffset int64, before os.FileInfo) (credited int64, result error) {
 	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
 	tmp := dest + ".tmp"
 	var reservation DiskReservation
@@ -516,7 +533,7 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 			return 0, errors.Join(err, checkDownloadPartial(tmp, before))
 		}
 		if reservation != nil {
-			defer reservation.Close()
+			defer closeDownloadResource(tmp, &result, reservation.Close)
 		}
 	}
 	if err := ctx.Err(); err != nil {

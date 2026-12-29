@@ -466,6 +466,65 @@ func TestFailedBlobLookupDoesNotStartUpload(t *testing.T) {
 	}
 }
 
+func TestUploadDoesNotReplayRejectedRegistryWrites(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		status int
+		retry  bool
+	}{
+		{http.MethodPost, http.StatusForbidden, false},
+		{http.MethodPatch, http.StatusRequestEntityTooLarge, false},
+		{http.MethodPut, http.StatusUnprocessableEntity, false},
+		{http.MethodPost, http.StatusTooManyRequests, true},
+		{http.MethodPut, http.StatusRequestEntityTooLarge, true},
+		{http.MethodPatch, http.StatusServiceUnavailable, true},
+	} {
+		t.Run(tc.method+"/"+http.StatusText(tc.status), func(t *testing.T) {
+			dir := t.TempDir()
+			blob, _ := createTestBlob(t, dir, 8)
+			var attempts, inits atomic.Int32
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Body != nil {
+					io.Copy(io.Discard, req.Body)
+					req.Body.Close()
+				}
+				if req.Method == http.MethodPost {
+					inits.Add(1)
+				}
+				status := http.StatusAccepted
+				switch req.Method {
+				case http.MethodHead:
+					status = http.StatusNotFound
+				case http.MethodPut:
+					status = http.StatusCreated
+				}
+				header := http.Header{"Location": {"/session"}}
+				if req.Method == tc.method && attempts.Add(1) == 1 {
+					status = tc.status
+					if tc.retry && status == http.StatusRequestEntityTooLarge {
+						header.Set("Retry-After", "0")
+					}
+				}
+				return &http.Response{StatusCode: status, Header: header, Body: http.NoBody}, nil
+			})}
+			var progress int64
+			err := Upload(t.Context(), UploadOptions{BaseURL: "https://fixture.invalid", Client: client, SrcDir: dir,
+				Blobs: []Blob{blob}, Progress: func(done, total int64) { progress = done }})
+			if tc.retry {
+				wantInits := int32(1)
+				if tc.method == http.MethodPost {
+					wantInits = 2
+				}
+				if err != nil || attempts.Load() != 2 || progress != blob.Size || inits.Load() != wantInits {
+					t.Fatalf("transient error: %v, attempts=%d inits=%d progress=%d", err, attempts.Load(), inits.Load(), progress)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), fmt.Sprint(tc.status)) || attempts.Load() != 1 || progress != 0 || inits.Load() != 1 {
+				t.Fatalf("rejected write: %v, attempts=%d inits=%d progress=%d", err, attempts.Load(), inits.Load(), progress)
+			}
+		})
+	}
+}
+
 func TestUploadStopsAfterRejectedRefresh(t *testing.T) {
 	for _, method := range []string{http.MethodHead, http.MethodPost, http.MethodPatch, http.MethodPut} {
 		t.Run(method, func(t *testing.T) {
