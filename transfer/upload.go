@@ -25,6 +25,7 @@ import (
 
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/types/model"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -446,6 +447,14 @@ func (u *uploader) initUpload(ctx context.Context, blob Blob) (uploadEndpoint, e
 	}
 	q := endpoint.Query()
 	q.Set("digest", blob.Digest)
+	if blob.From != "" {
+		// Layer sources can include a registry and tag. Mounts use just
+		// the source repository, as in the server's multipart uploader.
+		if source := model.ParseName(blob.From); source.IsFullyQualified() {
+			q.Set("mount", blob.Digest)
+			q.Set("from", source.DisplayNamespaceModel())
+		}
+	}
 	endpoint.RawQuery = q.Encode()
 	headers := make(http.Header)
 	headers.Set("X-Redirect-Uploads", "2")

@@ -1917,9 +1917,8 @@ func TestDownloadStallGivesUp(t *testing.T) {
 		if !errors.Is(err, errMaxRetriesExceeded) {
 			t.Fatalf("Download() = %v, want %v", err, errMaxRetriesExceeded)
 		}
-	// maxTransientRetries + maxRetries attempts, each detected on the watchdog's
-	// one-second tick, plus backoff: ~13s here. The budget is loose because only
-	// the unbounded-retry case has to fail, and that case never finishes at all.
+	// Leave room for retry backoff. The deadline only guards against
+	// unbounded retries. The body timeout is tested with a virtual clock.
 	case <-time.After(90 * time.Second):
 		t.Fatal("Download retried forever after repeated stalls")
 	}

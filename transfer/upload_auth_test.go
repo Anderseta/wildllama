@@ -17,6 +17,75 @@ import (
 	"time"
 )
 
+func TestUploadUsesMountSourceFromDuplicate(t *testing.T) {
+	for _, mode := range []string{"mounted", "mismatched receipt", "fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			blob, _ := createTestBlob(t, dir, 32)
+			source := blob
+			source.From = "registry.example/library/base:v1"
+			if mode != "fallback" {
+				dir = t.TempDir() // Mounting must work without a local copy.
+			}
+			var mounts, patches, commits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodHead:
+					w.WriteHeader(http.StatusNotFound)
+				case http.MethodPost:
+					mounts.Add(1)
+					q := r.URL.Query()
+					if q.Get("digest") != blob.Digest || q.Get("mount") != blob.Digest || q.Get("from") != "library/base" {
+						t.Errorf("mount query = %v", q)
+					}
+					if mode == "fallback" {
+						w.Header().Set("Location", "/session")
+						w.WriteHeader(http.StatusAccepted)
+						return
+					}
+					digest := blob.Digest
+					if mode == "mismatched receipt" {
+						digest = "sha256:" + strings.Repeat("a", 64)
+					}
+					w.Header().Set("Docker-Content-Digest", digest)
+					w.WriteHeader(http.StatusCreated)
+				case http.MethodPatch:
+					patches.Add(1)
+					io.Copy(io.Discard, r.Body)
+					w.Header().Set("Location", "/session")
+					w.WriteHeader(http.StatusAccepted)
+				case http.MethodPut:
+					commits.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				}
+			}))
+			defer srv.Close()
+			var last int64
+			err := Upload(t.Context(), UploadOptions{SrcDir: dir, BaseURL: srv.URL, Client: srv.Client(),
+				Blobs: []Blob{blob, source}, Progress: func(done, total int64) {
+					if total != blob.Size || done > total {
+						t.Errorf("progress=%d/%d", done, total)
+					}
+					last = done
+				}})
+			var wantBodies int32
+			if mode == "fallback" {
+				wantBodies = 1
+			}
+			if mounts.Load() != 1 || patches.Load() != wantBodies || commits.Load() != wantBodies {
+				t.Fatalf("mounts=%d patches=%d commits=%d", mounts.Load(), patches.Load(), commits.Load())
+			}
+			if mode == "mismatched receipt" {
+				if !errors.Is(err, errUploadReceipt) || last != 0 {
+					t.Fatalf("progress=%d err=%v", last, err)
+				}
+			} else if err != nil || last != blob.Size {
+				t.Fatalf("progress=%d err=%v", last, err)
+			}
+		})
+	}
+}
+
 func TestUploadManifestRequiresDestinationBeforeBlobs(t *testing.T) {
 	blob, _ := createTestBlob(t, t.TempDir(), 8)
 	for _, missing := range []string{"repository", "reference", "media type"} {

@@ -229,6 +229,8 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 
 	var lastErr error
 	var slowRetries, stallRetries, retries int
+	var previous os.FileInfo
+	tmp := dest + ".tmp"
 	attempt := 0
 
 	for attempt < maxRetries {
@@ -241,7 +243,20 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 		}
 
 		start := time.Now()
+		release, err := d.holdBody(ctx)
+		if err != nil {
+			return err
+		}
+		if retries > 0 {
+			// Another writer may have taken over during progress reporting,
+			// backoff or the wait for a body slot.
+			if err := checkDownloadPartial(tmp, previous); err != nil {
+				release()
+				return err
+			}
+		}
 		n, err := d.downloadOnce(ctx, blob)
+		release()
 		if err == nil {
 			// Skip speed recording for tiny blobs — their transfer time is
 			// dominated by HTTP overhead, not throughput, and would pollute
@@ -254,6 +269,7 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 			return nil
 		}
 
+		partial, statErr := snapshotDownloadPartial(tmp)
 		d.progress.add(-n) // rollback
 		if errors.Is(err, ErrInvalidDownloadRange) || errors.Is(err, errPartialChanged) || errors.Is(err, errDownloadUnauthorized) {
 			return err
@@ -261,13 +277,21 @@ func (d *downloader) download(ctx context.Context, blob Blob) error {
 		if d.permanentError != nil && d.permanentError(err) {
 			return err
 		}
+		if statErr != nil {
+			return errors.Join(err, statErr)
+		}
+		previous = partial
 
 		// Clean up only after writing data. A failed discovery doesn't own
 		// a partial, and a complete file may just need verification on retry.
-		if n > 0 && blob.Size < resumeThreshold {
-			if fi, err := os.Lstat(dest + ".tmp"); err == nil && fi.Mode().IsRegular() && fi.Size() != blob.Size {
-				os.Remove(dest + ".tmp")
+		if n > 0 && blob.Size < resumeThreshold && previous != nil && previous.Size() != blob.Size {
+			if changed := checkDownloadPartial(tmp, previous); changed != nil {
+				return errors.Join(err, changed)
 			}
+			if removeErr := os.Remove(tmp); removeErr != nil {
+				return errors.Join(err, removeErr)
+			}
+			previous = nil
 		}
 
 		retries++
@@ -298,26 +322,14 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64
 		d.logger.Debug("downloading blob", "digest", blob.Digest, "size", blob.Size)
 	}
 
-	// Hold a body slot for the duration of the GET — released when the body
-	// has been read and the response closed.
-	release, err := d.holdBody(ctx)
+	var existingSize int64
+	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
+	tmp := dest + ".tmp"
+	before, err := snapshotDownloadPartial(tmp)
 	if err != nil {
 		return 0, err
 	}
-	defer release()
-
-	var existingSize int64
-	var before os.FileInfo
-	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
-	tmp := dest + ".tmp"
-	fi, err := os.Lstat(tmp)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
-		return 0, err
-	case !fi.Mode().IsRegular():
-		return 0, fmt.Errorf("partial blob is not a regular file: %s", tmp)
-	case fi.Size() == blob.Size:
+	if before != nil && before.Size() == blob.Size {
 		// A previous process may have finished writing just before publication.
 		valid, err := verifyCompletePartial(ctx, tmp, blob)
 		if err != nil {
@@ -333,24 +345,9 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (written int64
 		if err := os.Remove(tmp); err != nil {
 			return 0, err
 		}
-	default:
-		// On Windows Lstat can obtain the file ID lazily, after the
-		// registry round trip. Capture the ID from a handle now.
-		f, err := os.Open(tmp)
-		if err != nil {
-			return 0, err
-		}
-		before, err = f.Stat()
-		f.Close()
-		if err != nil {
-			return 0, err
-		}
-		if !samePartial(before, fi) {
-			return 0, errPartialChanged
-		}
-		if blob.Size >= resumeThreshold && fi.Size() < blob.Size {
-			existingSize = fi.Size()
-		}
+		before = nil
+	} else if before != nil && blob.Size >= resumeThreshold && before.Size() < blob.Size {
+		existingSize = before.Size()
 	}
 
 	// On discovery failure a retry must not adopt a file another writer
@@ -460,6 +457,34 @@ func samePartial(before, current os.FileInfo) bool {
 		current.Size() == before.Size() && current.ModTime().Equal(before.ModTime())
 }
 
+// On Windows Lstat can obtain a file ID lazily. Capture the ID from an
+// open handle before a registry request or an external progress callback.
+func snapshotDownloadPartial(path string) (os.FileInfo, error) {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("partial blob is not a regular file: %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !samePartial(before, fi) {
+		return nil, errPartialChanged
+	}
+	return before, nil
+}
+
 func checkDownloadPartial(path string, before os.FileInfo) error {
 	current, err := os.Lstat(path)
 	if before == nil && errors.Is(err, os.ErrNotExist) {
@@ -547,12 +572,16 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 		// The final digest still covers exactly the bytes kept on disk.
 		n, err := d.copy(ctx, cancel, io.Discard, io.LimitReader(r, replay), io.Discard, replay)
 		if err != nil {
-			return responseOffset + n, err
+			return responseOffset + n, errors.Join(err, checkDownloadPartial(tmp, before))
 		}
 	}
 	var destination io.Writer = f
-	if reservation != nil {
-		destination = reservedDiskWriter{writer: f, reservation: reservation}
+	if reservation != nil || existingSize > 0 {
+		writer := &downloadWriter{file: f, reservation: reservation}
+		if existingSize > 0 {
+			writer.prefix = before
+		}
+		destination = writer
 	}
 	n, err := d.copy(ctx, cancel, destination, r, h, blob.Size-existingSize)
 	if err != nil {
@@ -609,7 +638,6 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, dst io.Writer, src io.Reader, h io.Writer, size int64) (int64, error) {
 	var n atomic.Int64
 	var lastRead atomic.Int64
-	lastRead.Store(time.Now().UnixNano())
 	start := time.Now()
 
 	// The watchdog cancels the caller's context, so it has to stop when this
@@ -618,25 +646,36 @@ func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, d
 	defer close(done)
 
 	go func() {
-		tick := time.NewTicker(time.Second)
-		defer tick.Stop()
+		// Keep the one-second speed checks, but wake sooner when the
+		// inactivity deadline falls between them. Track monotonic time.
+		nextCheck := func(idle time.Duration) time.Duration {
+			if d.stallTimeout > 0 {
+				return min(time.Second, d.stallTimeout-idle)
+			}
+			return time.Second
+		}
+		timer := time.NewTimer(nextCheck(time.Since(start)))
+		defer timer.Stop()
 		for {
 			select {
 			case <-done:
 				return
 			case <-ctx.Done():
 				return
-			case <-tick.C:
-				if time.Since(time.Unix(0, lastRead.Load())) > d.stallTimeout {
+			case <-timer.C:
+				elapsed := time.Since(start)
+				idle := elapsed - time.Duration(lastRead.Load())
+				if d.stallTimeout > 0 && idle >= d.stallTimeout {
 					cancel(errStalled)
 					return
 				}
-				if e := time.Since(start); e > 5*time.Second {
-					if m := d.speeds.median(); m > 0 && float64(n.Load())/e.Seconds() < m*0.1 {
+				if elapsed > 5*time.Second {
+					if m := d.speeds.median(); m > 0 && float64(n.Load())/elapsed.Seconds() < m*0.1 {
 						cancel(errSlow)
 						return
 					}
 				}
+				timer.Reset(nextCheck(idle))
 			}
 		}
 	}()
@@ -659,7 +698,7 @@ func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, d
 			nr = int(remaining)
 		}
 		if nr > 0 {
-			lastRead.Store(time.Now().UnixNano())
+			lastRead.Store(int64(time.Since(start)))
 			nw, writeErr := dst.Write(buf[:nr])
 			if nw > 0 {
 				if _, hashErr := h.Write(buf[:nw]); hashErr != nil {
@@ -786,17 +825,28 @@ func (d *downloader) requestBlob(ctx context.Context, cancel context.CancelCause
 	return nil, nil, fmt.Errorf("%w: too many redirects", errRedirectNotAllowed)
 }
 
-type reservedDiskWriter struct {
-	writer      io.Writer
+type downloadWriter struct {
+	file        *os.File
+	prefix      os.FileInfo
 	reservation DiskReservation
 }
 
-func (w reservedDiskWriter) Write(p []byte) (int, error) {
-	if err := w.reservation.Check(); err != nil {
-		return 0, err
+func (w *downloadWriter) Write(p []byte) (int, error) {
+	if w.reservation != nil {
+		if err := w.reservation.Check(); err != nil {
+			return 0, err
+		}
 	}
-	n, err := w.writer.Write(p)
-	if n > 0 {
+	// A replayed prefix or a stalled first read can take minutes. Check
+	// ownership again before the first write can overwrite a new tail.
+	if w.prefix != nil {
+		if err := checkDownloadPartial(w.file.Name(), w.prefix); err != nil {
+			return 0, err
+		}
+		w.prefix = nil
+	}
+	n, err := w.file.Write(p)
+	if n > 0 && w.reservation != nil {
 		w.reservation.Written(int64(n))
 	}
 	return n, err

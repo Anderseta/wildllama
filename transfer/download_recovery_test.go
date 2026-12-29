@@ -14,8 +14,105 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestDownloadStallTimeoutRestartsAtLastByte(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 40 * time.Millisecond
+		d := &downloader{stallTimeout: timeout, speeds: &speedTracker{}}
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		go func() {
+			defer writer.Close()
+			time.Sleep(timeout / 2)
+			_, _ = writer.Write([]byte("a"))
+			<-ctx.Done()
+		}()
+		start := time.Now()
+		n, err := d.copy(ctx, cancel, io.Discard, reader, io.Discard, 2)
+		if elapsed := time.Since(start); !errors.Is(err, errStalled) || n != 1 || elapsed != timeout+timeout/2 {
+			t.Fatalf("received=%d, elapsed=%v, error=%v", n, elapsed, err)
+		}
+	})
+}
+
+func TestDownloadPreservesConcurrentWritesDuringResume(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		offset     int64
+	}{
+		{"range", "def", 3},
+		{"ignored", "abcdef", 0},
+		{"interrupted replay", "ab", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
+			d := &downloader{destDir: t.TempDir(), stallTimeout: time.Second}
+			dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
+			tmp := dest + ".tmp"
+			if err := os.WriteFile(tmp, []byte("abc"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			d.progress = newProgressTracker(blob.Size, func(done, _ int64) {
+				if done > 0 && done <= 3 {
+					f, err := os.OpenFile(tmp, os.O_APPEND|os.O_WRONLY, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer f.Close()
+					if _, err := f.WriteString("x"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			n, err := d.save(ctx, cancel, blob, bytes.NewBufferString(tc.body), 3, tc.offset, partialInfoForTest(t, tmp))
+			got, readErr := os.ReadFile(tmp)
+			if !errors.Is(err, errPartialChanged) || readErr != nil || string(got) != "abcx" || d.progress.completed.Load() != n {
+				t.Fatalf("partial=%q read=%v progress=%d n=%d err=%v", got, readErr, d.progress.completed.Load(), n, err)
+			}
+		})
+	}
+}
+
+func TestDownloadPreservesReplacementDuringRollback(t *testing.T) {
+	for _, size := range []int64{6, resumeThreshold} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			dir := t.TempDir()
+			blob := Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("abcdef"))), Size: size}
+			tmp := filepath.Join(dir, digestToPath(blob.Digest)) + ".tmp"
+			var requests atomic.Int32
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				if requests.Add(1) > 2 {
+					return nil, context.Canceled
+				}
+				return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(bytes.NewBufferString("ab"))}, nil
+			})}
+			var last int64
+			err := Download(t.Context(), DownloadOptions{DestDir: dir, BaseURL: "https://fixture.invalid", Client: client,
+				Blobs: []Blob{blob}, Progress: func(done, _ int64) {
+					if last > 0 && done == 0 {
+						if err := os.Rename(tmp, tmp+".previous"); err != nil {
+							t.Error(err)
+						}
+						if err := os.WriteFile(tmp, []byte("xy"), 0600); err != nil {
+							t.Error(err)
+						}
+					}
+					last = done
+				}})
+			got, readErr := os.ReadFile(tmp)
+			if !errors.Is(err, errPartialChanged) || readErr != nil || string(got) != "xy" || requests.Load() != 2 || last != 0 {
+				t.Fatalf("replacement=%q read=%v requests=%d progress=%d err=%v", got, readErr, requests.Load(), last, err)
+			}
+		})
+	}
+}
 
 func TestForceDownloadPreservesDestinationUntilDigestVerified(t *testing.T) {
 	for _, format := range []string{"sha256:%x", "sha256:%X", "sha256-%x", "sha256-%X"} {
