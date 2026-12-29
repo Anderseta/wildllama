@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+	"net/http"
 	"os"
 	"testing"
 
@@ -9,6 +11,32 @@ import (
 	"github.com/ollama/ollama/types/model"
 	"github.com/stretchr/testify/require"
 )
+
+func TestLocalOnlyShowExcludesRemoteVariants(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	writeShowManifestVariant(t, "remote-stub", manifest.RunnerGGML, manifest.FormatGGUF,
+		model.ConfigV2{ModelFormat: manifest.FormatGGUF, RemoteHost: "https://example.invalid", RemoteModel: "other"},
+		map[string]any{"general.architecture": "test"})
+	s := &Server{}
+	for _, all := range []bool{false, true} {
+		w := createRequest(t, s.ShowHandler, api.ShowRequest{Model: "remote-stub:local", AllManifests: all})
+		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	}
+	writeShowManifestVariant(t, "installed", manifest.RunnerLlamaCPP, manifest.FormatGGUF,
+		model.ConfigV2{ModelFormat: manifest.FormatGGUF}, map[string]any{"general.architecture": "test"})
+	writeManifestListFixture(t, "mixed",
+		manifestListFixtureChild{"remote-stub", manifest.RunnerGGML, manifest.FormatGGUF},
+		manifestListFixtureChild{"installed", manifest.RunnerLlamaCPP, manifest.FormatGGUF},
+	)
+	t.Setenv("OLLAMA_NO_CLOUD", "1")
+	w := createRequest(t, s.ShowHandler, api.ShowRequest{Model: "mixed:local", AllManifests: true})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var got api.ShowManifestsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	require.Len(t, got.Manifests, 1)
+	require.Equal(t, manifest.RunnerLlamaCPP, got.Manifests[0].Runner)
+	require.Empty(t, got.Manifests[0].Manifests)
+}
 
 func TestShowCacheRefreshesWhenListChildrenChange(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())

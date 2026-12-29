@@ -1702,7 +1702,7 @@ func (s *Server) PullHandler(c *gin.Context) {
 		defer close(ch)
 		fn := func(r api.ProgressResponse) {
 			if r.Status == "success" {
-				reportDownloadedThinking(streamCtx, name, func(progress api.ProgressResponse) {
+				reportDownloadedThinking(streamCtx, name, runner, func(progress api.ProgressResponse) {
 					progress.OverallTotal, progress.OverallCompleted = r.OverallTotal, r.OverallCompleted
 					sendResponse(streamCtx, ch, progress)
 				})
@@ -1998,6 +1998,11 @@ func (s *Server) ShowHandler(c *gin.Context) {
 		return
 	}
 	requestedModel := req.Model
+	ctx := c.Request.Context()
+	if ctx.Err() != nil {
+		c.AbortWithStatus(499)
+		return
+	}
 
 	modelRef, err := parseAndValidateModelRef(req.Model)
 	if err != nil {
@@ -2015,10 +2020,6 @@ func (s *Server) ShowHandler(c *gin.Context) {
 				return
 			}
 
-			ctx := context.Background()
-			if c.Request != nil {
-				ctx = c.Request.Context()
-			}
 			if resp, ok := s.modelCaches.show.cloudResponse(ctx, req, sharedShowResponseFor(c.Writer)); ok {
 				writeModelResponse(c, resp)
 				return
@@ -2047,7 +2048,11 @@ func (s *Server) ShowHandler(c *gin.Context) {
 
 	var resp *api.ShowResponse
 	if req.AllManifests {
-		resp, err := GetAllManifestsInfo(req)
+		resp, err := getAllManifestsInfo(ctx, req, modelRef.Source == modelSourceLocal)
+		if ctx.Err() != nil {
+			c.AbortWithStatus(499)
+			return
+		}
 		if err != nil {
 			writeShowError(c, req.Model, err)
 			return
@@ -2059,9 +2064,13 @@ func (s *Server) ShowHandler(c *gin.Context) {
 
 	if modelShowCacheable(req) && s.modelCaches != nil && s.modelCaches.show != nil {
 		key := localShowVariant(name.String(), req.Runner, req)
-		resp, err = s.modelCaches.show.localResponse(c.Request.Context(), req, key, sharedShowResponseFor(c.Writer))
+		resp, err = s.modelCaches.show.localResponse(ctx, req, key, sharedShowResponseFor(c.Writer))
 	} else {
-		resp, err = GetModelInfo(req)
+		resp, err = getModelInfo(ctx, req)
+	}
+	if ctx.Err() != nil {
+		c.AbortWithStatus(499)
+		return
 	}
 	if err != nil {
 		writeShowError(c, req.Model, err)
@@ -2092,6 +2101,10 @@ func (s *Server) ShowHandler(c *gin.Context) {
 }
 
 func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
+	return getModelInfo(context.Background(), req)
+}
+
+func getModelInfo(ctx context.Context, req api.ShowRequest) (*api.ShowResponse, error) {
 	runner, err := normalizeRunner(req.Runner)
 	if err != nil {
 		return nil, api.StatusError{
@@ -2121,10 +2134,13 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 			return nil, err
 		}
 	}
-	return modelInfoForManifest(req, name, mf, variants)
+	return modelInfoForManifest(ctx, req, name, mf, variants)
 }
 
-func modelInfoForManifest(req api.ShowRequest, name model.Name, mf *manifest.Manifest, variants []manifest.Manifest) (*api.ShowResponse, error) {
+func modelInfoForManifest(ctx context.Context, req api.ShowRequest, name model.Name, mf *manifest.Manifest, variants []manifest.Manifest) (*api.ShowResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m, err := modelFromManifest(name, mf)
 	if err != nil {
 		return nil, err
@@ -2187,7 +2203,10 @@ func modelInfoForManifest(req api.ShowRequest, name model.Name, mf *manifest.Man
 	resp.Parser = m.Config.Parser
 	resp.TemplateSource = m.templateSource()
 	if !slices.Contains(resp.Capabilities, model.CapabilityDecision) {
-		analyzeNativeThinking(context.Background(), m, nil)
+		analyzeNativeThinking(ctx, m, nil)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		resp.Thinking = m.thinkingWithCapabilities(resp.Capabilities)
 	}
 	if slices.Contains(resp.Capabilities, model.CapabilitySpeech) {

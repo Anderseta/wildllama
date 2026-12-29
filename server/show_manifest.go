@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -114,6 +115,10 @@ func collectManifestLicenseText(children []manifest.Manifest) (string, error) {
 }
 
 func GetAllManifestsInfo(req api.ShowRequest) (*api.ShowManifestsResponse, error) {
+	return getAllManifestsInfo(context.Background(), req, false)
+}
+
+func getAllManifestsInfo(ctx context.Context, req api.ShowRequest, localOnly bool) (*api.ShowManifestsResponse, error) {
 	runner, err := normalizeRunner(req.Runner)
 	if err != nil {
 		return nil, api.StatusError{
@@ -150,9 +155,12 @@ func GetAllManifestsInfo(req api.ShowRequest) (*api.ShowManifestsResponse, error
 	}
 
 	if mf.SelectedDigest() == mf.Digest() {
-		resp, err := modelInfoForManifest(req, name, mf, nil)
+		resp, err := modelInfoForManifest(ctx, req, name, mf, nil)
 		if err != nil {
 			return nil, err
+		}
+		if localOnly && resp.RemoteHost != "" {
+			return nil, os.ErrNotExist
 		}
 
 		return &api.ShowManifestsResponse{
@@ -164,6 +172,30 @@ func GetAllManifestsInfo(req api.ShowRequest) (*api.ShowManifestsResponse, error
 		}, nil
 	}
 
+	// Filter before assembling summaries and licenses. A remote stub in a
+	// mixed list must not hide an installed variant when cloud is disabled.
+	if localOnly {
+		local := variants[:0]
+		for i := range variants {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			child := &variants[i]
+			var cfg model.ConfigV2
+			if child.Config.Digest != "" {
+				if err := child.Config.DecodeJSON(&cfg); err != nil {
+					return nil, err
+				}
+			}
+			if cfg.RemoteHost == "" {
+				local = append(local, *child)
+			}
+		}
+		if len(local) == 0 {
+			return nil, os.ErrNotExist
+		}
+		variants = local
+	}
 	resp := &api.ShowManifestsResponse{
 		Manifests: make([]api.ShowManifest, 0, len(variants)),
 	}
@@ -178,7 +210,7 @@ func GetAllManifestsInfo(req api.ShowRequest) (*api.ShowManifestsResponse, error
 		}
 		// Read this exact child. Selecting again by runner can return the
 		// first child twice when the list contains two variants for one runner.
-		childResp, err := modelInfoForManifest(req, name, child, variants)
+		childResp, err := modelInfoForManifest(ctx, req, name, child, variants)
 		if err != nil {
 			return nil, err
 		}
@@ -189,6 +221,9 @@ func GetAllManifestsInfo(req api.ShowRequest) (*api.ShowManifestsResponse, error
 		})
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	resp.License, err = collectManifestLicenseText(variants)
 	if err != nil {
 		return nil, err

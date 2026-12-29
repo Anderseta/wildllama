@@ -235,7 +235,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				}
 			}
 			if inspect {
-				reportDownloadedThinking(reqCtx, name, fn)
+				reportDownloadedThinking(reqCtx, name, "", fn)
 			}
 			send(api.ProgressResponse{Status: "success"})
 		}

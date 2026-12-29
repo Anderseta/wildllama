@@ -171,6 +171,9 @@ func probeThinkingControls(attempts []llm.TemplateProbeAttempt, results []llm.Te
 // A download or the first metadata read runs the probe. Later requests only
 // read the result, so serving a chat never spawns a template analysis process.
 func analyzeNativeThinking(ctx context.Context, m *Model, report func(api.ThinkingProgress)) {
+	if ctx.Err() != nil {
+		return
+	}
 	source := m.nativeThinkingSource()
 	if !canProbeThinking(source) || !slices.Contains(m.Capabilities(), model.CapabilityThinking) {
 		return
@@ -183,6 +186,7 @@ func analyzeNativeThinking(ctx context.Context, m *Model, report func(api.Thinki
 	if _, ok := loadThinkingProbe(path); ok {
 		return
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	select {
@@ -196,12 +200,20 @@ func analyzeNativeThinking(ctx context.Context, m *Model, report func(api.Thinki
 	}
 	attempts := thinkingProbeAttempts(source)
 	send := func(state string, checked int, controls *model.Thinking) {
-		if report != nil {
+		if report != nil && parent.Err() == nil {
 			report(api.ThinkingProgress{State: state, Checked: checked, Total: len(attempts), Controls: controls})
 		}
 	}
 	send("checking", 0, nil)
+	if parent.Err() != nil {
+		return
+	}
 	results, err := llm.ProbeChatTemplate(ctx, source, attempts, func(n int) { send("checking", n, nil) })
+	// A disconnected downloader says nothing about the template. Leave the
+	// next lookup free to retry instead of remembering a failed probe.
+	if parent.Err() != nil {
+		return
+	}
 	if err != nil {
 		// Retry on the next daemon start without repeatedly spawning a failed
 		// helper from every metadata lookup in the current session.
@@ -214,9 +226,12 @@ func analyzeNativeThinking(ctx context.Context, m *Model, report func(api.Thinki
 	send("complete", len(attempts), controls)
 }
 
-func reportDownloadedThinking(ctx context.Context, name model.Name, emit func(api.ProgressResponse)) {
-	m, err := GetModel(name.LocalName().String())
-	if err != nil || !slices.Contains(m.publicCapabilities(), model.CapabilityCompletion) {
+func reportDownloadedThinking(ctx context.Context, name model.Name, runner string, emit func(api.ProgressResponse)) {
+	if ctx.Err() != nil {
+		return
+	}
+	m, err := GetModelForRunner(name.LocalName().String(), runner)
+	if err != nil || ctx.Err() != nil || !slices.Contains(m.publicCapabilities(), model.CapabilityCompletion) {
 		return
 	}
 	reported := false
