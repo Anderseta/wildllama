@@ -335,7 +335,7 @@ func TestVideoIntegrityCachedIndividualDeletionRequiresRefresh(t *testing.T) {
 	replacement := *job.VideoFile
 	replacement.Seed++
 	require.NoError(t, writeImageJSON(v.videoRecordPath(job.ID), storedVideo{videoRecord: replacement}))
-	status, _ := v.videoDetail(job.ID, true)
+	status, _ := v.videoDetail(t.Context(), job.ID, true)
 	require.Equal(t, 409, status)
 	require.FileExists(t, job.VideoFile.Path)
 	require.FileExists(t, v.videoRecordPath(job.ID))

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -33,26 +34,27 @@ func receiveVideoUpload(ctx context.Context, controller *http.ResponseController
 	src := &uploadReader{ctx: ctx, controller: controller, body: body, remaining: size}
 	dir := filepath.Dir(f.Name())
 	checkAt := size - 128<<20
-	buf := make([]byte, min(size, 128<<10))
-	for remaining := size; remaining > 0; {
-		n, err := src.Read(buf[:min(int64(len(buf)), remaining)])
-		if n > 0 {
-			if _, writeErr := f.Write(buf[:n]); writeErr != nil {
-				return writeErr
-			}
-			remaining -= int64(n)
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) && remaining == 0 {
-				break
-			}
+	// Coalesce short network reads into one write per block. Keep the
+	// cancellation and idle deadline checks on every read, including the last.
+	buf := make([]byte, 0, min(size, 128<<10))
+	for src.remaining > 0 {
+		n, err := src.Read(buf[len(buf):cap(buf)])
+		if err != nil && !(errors.Is(err, io.EOF) && src.remaining == 0) {
 			return err
 		}
-		if remaining <= checkAt {
-			if err := imagegen.CheckDiskSpace(ctx, dir, remaining+(64<<20)); err != nil {
+		buf = buf[:len(buf)+n]
+		if len(buf) < cap(buf) && src.remaining > 0 {
+			continue
+		}
+		if _, err := f.Write(buf); err != nil {
+			return err
+		}
+		buf = buf[:0]
+		if src.remaining <= checkAt {
+			if err := imagegen.CheckDiskSpace(ctx, dir, src.remaining+(64<<20)); err != nil {
 				return err
 			}
-			checkAt = remaining - 128<<20
+			checkAt = src.remaining - 128<<20
 		}
 	}
 	_ = controller.SetReadDeadline(time.Time{})
@@ -333,6 +335,19 @@ func (s *Server) videoSourceHandler(c *gin.Context) {
 		}
 		c.Status(204)
 		return
+	}
+	if runtime.GOOS == "windows" {
+		// An open preview or sidecar can prevent detach from unlinking the
+		// source. Retry after both handles close, keeping all job checks.
+		defer func() {
+			if _, err := os.Lstat(f + ".detached"); err == nil {
+				v.mu.Lock()
+				defer v.mu.Unlock()
+				if !v.videoDeleteOpen {
+					v.releaseVideoSourceLocked(id)
+				}
+			}
+		}()
 	}
 	_, before, err := v.inspectVideoSource(id, false)
 	if err != nil {

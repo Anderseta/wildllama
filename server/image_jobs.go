@@ -144,7 +144,7 @@ func (v *imageService) recordProgress(job *imageJob, report imagegen.Progress, c
 		}
 		job.Memory.PeakRSSBytes = max(job.Memory.PeakRSSBytes, peakRSSBytes)
 	}
-	if job.Phase == "cancelling" {
+	if job.Phase == "cancelling" || job.pauseRequested {
 		return
 	}
 	job.trackImagePhase(phase, time.Now())
@@ -404,7 +404,7 @@ func (v *imageService) workQueue(transfer bool) {
 			err = v.install(job)
 		} else {
 			err = v.generate(job)
-			if job.Kind == "video" {
+			if job.Kind == "video" && job.VideoFile == nil {
 				v.releaseSavedVideoCheckpoint(job)
 			}
 		}
@@ -678,6 +678,11 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		}
 		if restoreText && needsRestore && !shuttingDown && !restoreDeferred && restoreParent.Err() == nil {
 			v.update(job, "restoring_text", "Restoring previously resident text models and profiles", 0, 0)
+			// The output is registered, but final verification waits until after
+			// restoration. Avoid pinning both H3 slots during a large text load.
+			if job.Video.LongResume() && job.VideoFile != nil {
+				v.releaseSavedVideoCheckpoint(job)
+			}
 			cleanup, cancel := context.WithTimeout(restoreParent, 10*time.Minute)
 			defer cancel()
 			if imageStarted && beforeImageFree > 0 {
@@ -1394,6 +1399,17 @@ func (s *Server) imageCancelHandler(c *gin.Context) {
 	s.cancelMediaJob(c, false)
 }
 
+// The child can still report progress while stopping. Retain the percentage
+// and attempt, but clear live counters and time estimates immediately.
+func (job *imageJob) stopMediaProgress(phase string) {
+	job.trackImagePhase(phase, time.Now())
+	job.Phase = phase
+	job.Progress.Message = ""
+	job.Progress.VideoETASeconds = 0
+	job.Progress.SamplingCurrent, job.Progress.SamplingTotal = 0, 0
+	job.Progress.Current, job.Progress.Total = 0, 0
+}
+
 func (s *Server) cancelMediaJob(c *gin.Context, video bool) {
 	v := s.imageService()
 	v.mu.Lock()
@@ -1409,12 +1425,7 @@ func (s *Server) cancelMediaJob(c *gin.Context, video bool) {
 		if job.cancel != nil && !imageTerminal(job.Status) {
 			job.cancel()
 			if job.Status == "running" && !job.pauseRequested && job.Phase != "cancelling" {
-				job.trackImagePhase("cancelling", time.Now())
-				job.Phase = "cancelling"
-				job.Progress.Message = ""
-				job.Progress.VideoETASeconds = 0
-				job.Progress.SamplingCurrent, job.Progress.SamplingTotal = 0, 0
-				job.Progress.Current, job.Progress.Total = 0, 0
+				job.stopMediaProgress("cancelling")
 			}
 		}
 		wasQueued := job.Status == "queued"

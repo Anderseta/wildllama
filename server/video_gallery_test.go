@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -57,6 +59,40 @@ type videoGalleryTestWriter struct {
 	beforeWrite func()
 }
 
+func TestVideoGalleryPageKeepsTiesAcrossDeletedCursor(t *testing.T) {
+	_, v, router, _, _ := newImageTestService(t)
+	v.videoArchive = make(map[string]videoRecord)
+	// The first local instant on this date in São Paulo was 01:00.
+	start := time.Date(2018, 11, 4, 3, 0, 0, 0, time.UTC)
+	v.videoArchive["yesterday"] = videoRecord{ID: "yesterday", Created: start.Add(-time.Nanosecond)}
+	v.videoArchive["tomorrow"] = videoRecord{ID: "tomorrow", Created: start.Add(23 * time.Hour)}
+	for i := range 2 * imageGalleryPageSize {
+		id := fmt.Sprintf("clip%02d", i)
+		v.videoArchive[id] = videoRecord{ID: id, Created: start}
+	}
+	endpoint := "/api/videos/gallery?tz=America%2FSao_Paulo&day=2018-11-04"
+	for page := range 2 {
+		var result struct {
+			Videos []videoRecord
+			Next   string
+		}
+		res := imageTestHTTP(router, "GET", endpoint, nil, "")
+		require.Equal(t, 200, res.Code)
+		require.NoError(t, json.Unmarshal(res.Body.Bytes(), &result))
+		require.Len(t, result.Videos, imageGalleryPageSize)
+		for i, clip := range result.Videos {
+			require.Equal(t, fmt.Sprintf("clip%02d", (2-page)*imageGalleryPageSize-1-i), clip.ID)
+		}
+		if page == 0 {
+			require.NotEmpty(t, result.Next)
+			delete(v.videoArchive, result.Videos[imageGalleryPageSize-1].ID)
+			endpoint += "&before=" + url.QueryEscape(result.Next)
+		} else {
+			require.Empty(t, result.Next)
+		}
+	}
+}
+
 func TestVideoPublicationRequiresOwnedFileAndRepairsLostRecord(t *testing.T) {
 	_, v, _, _, _ := newImageTestService(t)
 	job := &imageJob{ID: "clip", Kind: "video", Status: "completed",
@@ -93,6 +129,35 @@ func TestVideoPublicationRequiresOwnedFileAndRepairsLostRecord(t *testing.T) {
 func (w videoGalleryTestWriter) WriteHeader(status int) {
 	w.beforeWrite()
 	w.ResponseRecorder.WriteHeader(status)
+}
+
+func TestVideoGalleryPosterReleasesClipBeforeResponse(t *testing.T) {
+	_, v, router, _, _ := newImageTestService(t)
+	r := videoRecord{ID: "thumb", Frames: 5, Path: filepath.Join(v.root, "out", "thumb", "video.webm")}
+	require.NoError(t, os.MkdirAll(filepath.Dir(r.Path), 0700))
+	fixture, err := os.ReadFile(filepath.Join("..", "imagegen", "testdata", "wan-five-frames.webm"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(r.Path, fixture, 0600))
+	require.NoError(t, writeImageJSON(v.videoRecordPath(r.ID), r))
+	const url = "/api/videos/posters/thumb"
+	head := imageTestHTTP(router, "HEAD", url, nil, "")
+	require.Equal(t, 200, head.Code)
+	require.Empty(t, head.Body.Bytes())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	stopped := httptest.NewRecorder()
+	router.ServeHTTP(stopped, httptest.NewRequestWithContext(ctx, "GET", url, nil))
+	require.Empty(t, stopped.Body.Bytes())
+
+	w := videoGalleryTestWriter{httptest.NewRecorder(), func() {
+		require.NoError(t, os.Rename(r.Path, r.Path+".moved"))
+	}}
+	router.ServeHTTP(w, httptest.NewRequest("GET", url, nil))
+	require.Equal(t, 200, w.Code)
+	require.Equal(t, "image/webp", w.Header().Get("Content-Type"))
+	require.Equal(t, strconv.Itoa(w.Body.Len()), head.Header().Get("Content-Length"))
+	require.Contains(t, w.Body.String(), "WEBPVP8 ")
 }
 
 func TestVideoGallerySurvivesHistoryPruningAndDeletesOnlyManagedClips(t *testing.T) {

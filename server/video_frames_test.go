@@ -39,13 +39,13 @@ func TestVideoFrameReleasedOnlyAfterLastClipAndAttempt(t *testing.T) {
 	add("two")
 	// Published videos need not be in the bounded queue anymore.
 	v.jobs = []*imageJob{{ID: "paused", Kind: "video", Status: "paused", ParentAssetID: frame.AssetID, Generation: &imageGenerationSummary{}}}
-	code, _ := v.videoDetail("one", true)
+	code, _ := v.videoDetail(t.Context(), "one", true)
 	require.Equal(t, 200, code)
 	require.FileExists(t, frame.Path)
 	code, _ = v.clearVideoHistory("paused")
 	require.Equal(t, 200, code)
 	require.FileExists(t, frame.Path)
-	code, _ = v.videoDetail("two", true)
+	code, _ = v.videoDetail(t.Context(), "two", true)
 	require.Equal(t, 200, code)
 	require.NoFileExists(t, frame.Path)
 	require.NotContains(t, v.assets, frame.AssetID)
@@ -74,6 +74,20 @@ func TestVideoFrameDraftGraceAndImageSharing(t *testing.T) {
 	v.releaseVideoFramesLocked()
 	require.NoFileExists(t, frame.Path)
 	require.FileExists(t, saved.Path)
+}
+
+func TestVideoFrameRetainedByPendingPublication(t *testing.T) {
+	_, v, _, _, _ := newImageTestService(t)
+	frame := deletionFixture(t, v, "input-private", "image.png", true)
+	frame.RequestID, frame.SessionID, frame.VideoFrame = "uploaded", "", true
+	v.assets[frame.AssetID] = frame
+	v.jobs = []*imageJob{{ID: "pending", Kind: "video", Status: "interrupted", VideoRecordPending: true,
+		VideoFile: &videoRecord{ID: "pending", FrameAssetID: frame.AssetID}}}
+	v.releaseVideoFramesLocked(frame.AssetID)
+	require.FileExists(t, frame.Path)
+	v.jobs = nil
+	v.releaseVideoFramesLocked(frame.AssetID)
+	require.NoFileExists(t, frame.Path)
 }
 
 func TestVideoFrameRecoveryHonorsCommitAndSharedClips(t *testing.T) {

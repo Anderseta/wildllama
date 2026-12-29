@@ -10,10 +10,71 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/ollama/ollama/imagegen"
 	"github.com/stretchr/testify/require"
 )
+
+func TestVideoSourceUploadShortReads(t *testing.T) {
+	// Cross a write boundary and finish with a partial block. DataErrReader
+	// delivers the final status together with the last bytes.
+	body := bytes.Repeat([]byte("12345678"), (128<<10)/8+3)
+	for _, tc := range []struct {
+		name      string
+		size      int
+		end, want error
+	}{
+		{"complete", len(body), io.EOF, nil},
+		{"truncated", len(body) + 1, io.EOF, io.ErrUnexpectedEOF},
+		{"failed final read", len(body), os.ErrDeadlineExceeded, os.ErrDeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := os.CreateTemp(t.TempDir(), "upload-")
+			require.NoError(t, err)
+			reader := iotest.DataErrReader(io.MultiReader(bytes.NewReader(body), iotest.ErrReader(tc.end)))
+			ctl := http.NewResponseController(httptest.NewRecorder())
+			err = receiveVideoUpload(t.Context(), ctl, reader, out, int64(tc.size))
+			require.NoError(t, out.Close())
+			require.ErrorIs(t, err, tc.want)
+			if err == nil {
+				got, err := os.ReadFile(out.Name())
+				require.NoError(t, err)
+				require.Equal(t, body, got)
+			}
+		})
+	}
+}
+
+func TestVideoSourceDetachDuringPreview(t *testing.T) {
+	for _, mode := range []string{"draft", "paused"} {
+		t.Run(mode, func(t *testing.T) {
+			_, v, router, _, _ := newImageTestService(t)
+			path := preparedVideoFixture(t, v.root, "clip")
+			require.NoError(t, writeImageJSON(path+".json", imagegen.VideoSource{ID: "clip", Frames: 48, Width: 64, Height: 64}))
+			if mode == "paused" {
+				v.jobs = []*imageJob{pausedVideoFixture(v.root, "attempt", "clip")}
+			}
+			r := httptest.NewRequest("GET", "/api/videos/sources/clip", nil)
+			r.Header.Set("Range", "bytes=1-2")
+			w := videoGalleryTestWriter{httptest.NewRecorder(), func() {
+				require.NoError(t, v.detachVideoSource("clip"))
+			}}
+			router.ServeHTTP(w, r)
+			require.Equal(t, http.StatusPartialContent, w.Code)
+			require.Equal(t, "li", w.Body.String())
+			if mode == "paused" {
+				require.FileExists(t, path)
+				require.FileExists(t, path+".detached")
+				return
+			}
+			for _, suffix := range []string{"", ".json", ".detached"} {
+				require.NoFileExists(t, path+suffix)
+			}
+		})
+	}
+}
 
 func TestVideoSourceCancelledBodyReleasesSlot(t *testing.T) {
 	s, v, router, _, _ := newImageTestService(t)

@@ -37,12 +37,17 @@ func (v *imageService) releaseVideoFramesLocked(released ...string) {
 		return
 	}
 	for _, job := range v.jobs {
+		// Publication can precede the gallery write. A recovered clip can
+		// still identify its private input even without the original request.
+		if job.VideoFile != nil {
+			delete(candidates, job.VideoFile.FrameAssetID)
+		}
 		for _, ref := range imageJobReferences(job) {
 			delete(candidates, ref)
 		}
-	}
-	if len(candidates) == 0 {
-		return
+		if len(candidates) == 0 {
+			return
+		}
 	}
 	// Finished clips can outlive the bounded job history.
 	if err := v.loadVideoGalleryLocked(); err != nil || v.badVideoRecords {
@@ -50,15 +55,18 @@ func (v *imageService) releaseVideoFramesLocked(released ...string) {
 	}
 	for _, clip := range v.videoArchive {
 		delete(candidates, clip.FrameAssetID)
+		if len(candidates) == 0 {
+			return
+		}
 	}
 	for _, asset := range v.assets {
 		delete(candidates, asset.ParentAssetID)
 		for _, ref := range asset.ReferenceAssetIDs {
 			delete(candidates, ref)
 		}
-	}
-	if len(candidates) == 0 {
-		return
+		if len(candidates) == 0 {
+			return
+		}
 	}
 	assets := make([]imageAssetRecord, 0, len(candidates))
 	for _, asset := range candidates {

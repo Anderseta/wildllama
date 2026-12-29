@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -357,6 +360,13 @@ func (v *imageService) loadVideoGalleryLocked() error {
 	return nil
 }
 
+func compareGalleryVideos(a, b videoRecord) int {
+	if order := b.Created.Compare(a.Created); order != 0 {
+		return order
+	}
+	return strings.Compare(b.ID, a.ID)
+}
+
 func (v *imageService) dayVideosLocked(day string, loc *time.Location) []videoRecord {
 	var results []videoRecord
 	for _, r := range v.videoArchive {
@@ -364,15 +374,35 @@ func (v *imageService) dayVideosLocked(day string, loc *time.Location) []videoRe
 			results = append(results, r)
 		}
 	}
-	sort.Slice(results, func(i, j int) bool {
-		a, b := results[i], results[j]
-		if a.Created.Equal(b.Created) {
-			return a.ID > b.ID
-		}
-		return a.Created.After(b.Created)
-	})
+	slices.SortFunc(results, compareGalleryVideos)
 	return results
 }
+
+// Only a day deletion needs every clip. While holding the queue lock, keep
+// one page plus the extra record that tells the client another page exists.
+func (v *imageService) videoPageLocked(day time.Time, loc *time.Location, before videoRecord) []videoRecord {
+	const limit = imageGalleryPageSize + 1
+	page := make([]videoRecord, 0, limit)
+	year, month, date := day.Date()
+	for _, r := range v.videoArchive {
+		if y, m, d := r.Created.In(loc).Date(); y != year || m != month || d != date {
+			continue
+		}
+		if before.ID != "" && compareGalleryVideos(r, before) <= 0 {
+			continue
+		}
+		if len(page) == limit {
+			if compareGalleryVideos(r, page[limit-1]) >= 0 {
+				continue
+			}
+			page = page[:limit-1]
+		}
+		i, _ := slices.BinarySearchFunc(page, r, compareGalleryVideos)
+		page = slices.Insert(page, i, r)
+	}
+	return page
+}
+
 func videoDayToken(day, zone string, clips []videoRecord) string {
 	ids := make([]string, 0, len(clips))
 	for _, r := range clips {
@@ -419,11 +449,12 @@ func (v *imageService) videoGallery(c *gin.Context, day, zone string, loc *time.
 		sort.Slice(days, func(i, j int) bool { return days[i].Day > days[j].Day })
 		return 200, gin.H{"days": days, "today": time.Now().In(loc).Format(imageGalleryDate)}
 	}
-	if _, err := time.Parse(imageGalleryDate, day); err != nil {
+	date, err := time.Parse(imageGalleryDate, day)
+	if err != nil {
 		return 400, gin.H{"error": "dia inválido"}
 	}
-	clips := v.dayVideosLocked(day, loc)
 	if c.Request.Method == "DELETE" {
+		clips := v.dayVideosLocked(day, loc)
 		if len(clips) == 0 || c.Query("token") != videoDayToken(day, zone, clips) {
 			return 409, gin.H{"error": "Os vídeos do dia mudaram. Atualize e confirme novamente."}
 		}
@@ -439,6 +470,7 @@ func (v *imageService) videoGallery(c *gin.Context, day, zone string, loc *time.
 		}
 		return 200, gin.H{"deleted": len(clips)}
 	}
+	var cursor videoRecord
 	if before := c.Query("before"); before != "" {
 		// The timestamp + ID cursor stays valid if an earlier page is deleted.
 		stamp, id, ok := strings.Cut(before, "|")
@@ -446,19 +478,14 @@ func (v *imageService) videoGallery(c *gin.Context, day, zone string, loc *time.
 		if !ok || err != nil || !imageSafeID(id) {
 			return 400, gin.H{"error": "cursor inválido"}
 		}
-		start := sort.Search(len(clips), func(i int) bool {
-			return clips[i].Created.Before(when) || clips[i].Created.Equal(when) && clips[i].ID < id
-		})
-		clips = clips[start:]
+		cursor.Created, cursor.ID = when, id
 	}
+	clips := v.videoPageLocked(date, loc, cursor)
 	next := ""
 	if len(clips) > imageGalleryPageSize {
 		clips = clips[:imageGalleryPageSize]
 		last := clips[len(clips)-1]
 		next = last.Created.Format(time.RFC3339Nano) + "|" + last.ID
-	}
-	if clips == nil {
-		clips = []videoRecord{}
 	}
 	return 200, gin.H{"videos": clips, "next": next}
 }
@@ -521,7 +548,11 @@ func removeVideoOutput(r videoRecord) error {
 	return nil
 }
 func (s *Server) videoDetailHandler(c *gin.Context) {
-	status, result := s.imageService().videoDetail(c.Param("id"), c.Request.Method == "DELETE")
+	ctx := c.Request.Context()
+	status, result := s.imageService().videoDetail(ctx, c.Param("id"), c.Request.Method == "DELETE")
+	if ctx.Err() != nil {
+		return
+	}
 	if result == nil {
 		c.Status(status)
 		return
@@ -529,7 +560,7 @@ func (s *Server) videoDetailHandler(c *gin.Context) {
 	c.JSON(status, result)
 }
 
-func (v *imageService) videoDetail(id string, remove bool) (int, any) {
+func (v *imageService) videoDetail(ctx context.Context, id string, remove bool) (int, any) {
 	if remove {
 		v.mu.Lock()
 		defer v.mu.Unlock()
@@ -554,7 +585,7 @@ func (v *imageService) videoDetail(id string, remove bool) (int, any) {
 		return 200, gin.H{"deleted": true}
 	}
 	if r.Details == nil {
-		r.Details = legacyVideoDetails(r.videoRecord)
+		r.Details = legacyVideoDetails(ctx, r.videoRecord)
 	}
 	return 200, r
 }
@@ -566,28 +597,35 @@ func (s *Server) videoPosterHandler(c *gin.Context) {
 		c.Status(404)
 		return
 	}
-	f, _, err := openVideoOutput(r.videoRecord)
+	f, info, err := openVideoOutput(r.videoRecord)
 	if err != nil {
 		c.Status(404)
 		return
 	}
-	defer f.Close()
-	data, err := imagegen.MiddleVideoWebP(f, r.Frames)
+	ctx := c.Request.Context()
+	data, err := imagegen.MiddleVideoWebPContext(ctx, f, r.Frames)
+	// The WebP owns its bytes. A slow viewer must not keep the original
+	// clip locked against deletion after extraction on Windows.
+	f.Close()
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		c.JSON(422, gin.H{"error": err.Error()})
 		return
 	}
 	c.Header("Cache-Control", "private, max-age=86400, immutable")
-	c.Data(http.StatusOK, "image/webp", data)
+	c.Header("Content-Type", "image/webp")
+	http.ServeContent(c.Writer, c.Request, "poster.webp", info.ModTime(), bytes.NewReader(data))
 }
 
-func legacyVideoDetails(r videoRecord) *videoDetails {
+func legacyVideoDetails(ctx context.Context, r videoRecord) *videoDetails {
 	f, _, err := openVideoOutput(r)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	b, err := imagegen.EmbeddedVideoParameters(f, r.Frames)
+	b, err := imagegen.EmbeddedVideoParametersContext(ctx, f, r.Frames)
 	if err != nil {
 		return nil
 	}

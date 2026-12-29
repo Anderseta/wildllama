@@ -387,12 +387,11 @@ func (v *imageService) videoProfileSnapshot(mode, recipe string, expected []stri
 	return v.loadVideoRecipe(mode, recipe)
 }
 
-func videoProfileError(c *gin.Context, err error) {
+func videoProfileError(err error) (int, gin.H) {
 	if errors.Is(err, errVideoProfileChanged) {
-		c.JSON(http.StatusConflict, gin.H{"code": "video_profile_changed", "error": err.Error()})
-		return
+		return http.StatusConflict, gin.H{"code": "video_profile_changed", "error": err.Error()}
 	}
-	c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	return http.StatusInternalServerError, gin.H{"error": err.Error()}
 }
 
 func (s *Server) videoConfigHandler(c *gin.Context) {
@@ -439,7 +438,8 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 	}
 	profile, err := v.videoProfileSnapshot(mode, recipe, expected, update)
 	if err != nil {
-		videoProfileError(c, err)
+		code, response := videoProfileError(err)
+		c.JSON(code, response)
 		return
 	}
 	v.mu.Lock()
@@ -612,26 +612,28 @@ func (v *imageService) clearVideoHistory(id string) (int, gin.H) {
 	return 404, gin.H{"error": "Tentativa de vídeo não encontrada."}
 }
 
+type videoJobRequest struct {
+	RequestID      string                     `json:"request_id"`
+	Prompt         string                     `json:"prompt"`
+	Negative       string                     `json:"negative_prompt"`
+	Asset          string                     `json:"input_asset_id"`
+	Story          string                     `json:"story,omitempty"`
+	WindowPrompts  []string                   `json:"window_prompts,omitempty"`
+	SourceID       string                     `json:"source_id,omitempty"`
+	IncludeSource  bool                       `json:"include_source,omitempty"`
+	Extension      *imagegen.LongVideoOptions `json:"extension,omitempty"`
+	PreparedFrame  bool                       `json:"prepared_frame,omitempty"`
+	VoiceReference []byte                     `json:"voice_reference_wav,omitempty"`
+	RestoreText    *bool                      `json:"restore_text_models,omitempty"`
+	Seed           *int64                     `json:"seed"`
+}
+
 func (s *Server) videoStartHandler(c *gin.Context) {
 	mode, recipe, ok := videoSelection(c)
 	if !ok {
 		return
 	}
-	var req struct {
-		RequestID      string                     `json:"request_id"`
-		Prompt         string                     `json:"prompt"`
-		Negative       string                     `json:"negative_prompt"`
-		Asset          string                     `json:"input_asset_id"`
-		Story          string                     `json:"story,omitempty"`
-		WindowPrompts  []string                   `json:"window_prompts,omitempty"`
-		SourceID       string                     `json:"source_id,omitempty"`
-		IncludeSource  bool                       `json:"include_source,omitempty"`
-		Extension      *imagegen.LongVideoOptions `json:"extension,omitempty"`
-		PreparedFrame  bool                       `json:"prepared_frame,omitempty"`
-		VoiceReference []byte                     `json:"voice_reference_wav,omitempty"`
-		RestoreText    *bool                      `json:"restore_text_models,omitempty"`
-		Seed           *int64                     `json:"seed"`
-	}
+	var req videoJobRequest
 	// A 10s voice sample plus a 256 KiB window script exceeds 1 MiB in JSON.
 	if !imageBindLimit(c, &req, 2<<20) {
 		return
@@ -640,67 +642,70 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "missing or invalid request_id"})
 		return
 	}
-	v := s.imageService()
-	fingerprint := imageFingerprint([]any{"video", mode, req})
-	if recipe != "" {
-		fingerprint = imageFingerprint([]any{"video", mode, recipe, req})
+	status, response := s.imageService().submitVideoJob(mode, recipe, c.Request.Header.Values(videoRevisionHeader), req)
+	c.JSON(status, response)
+}
+
+// Preserve both request formats. A full voice sample and storyboard can
+// exceed 1 MiB, so serialize only the format we need.
+func (req videoJobRequest) fingerprint(mode, recipe string) string {
+	if recipe == "" {
+		return imageFingerprint([]any{"video", mode, req})
 	}
+	return imageFingerprint([]any{"video", mode, recipe, req})
+}
+
+// Keep a prepared source attached through enqueue. A slow client reading the
+// acknowledgement must not block detaching or submitting other videos.
+func (v *imageService) submitVideoJob(mode, recipe string, revision []string, req videoJobRequest) (int, gin.H) {
+	fingerprint := req.fingerprint(mode, recipe)
 	v.mu.Lock()
-	config := cloneImageConfig(v.config)
-	asset, exists := v.liveImageAssetLocked(req.Asset)
 	for _, job := range v.jobs {
 		if job.RequestID == req.RequestID {
-			copy := cloneImageJobLocked(job)
-			v.mu.Unlock()
-			if copy.Fingerprint != fingerprint {
-				c.JSON(409, gin.H{"error": "request_id already used"})
-				return
+			if job.Fingerprint != fingerprint {
+				v.mu.Unlock()
+				return 409, gin.H{"error": "request_id already used"}
 			}
-			c.JSON(202, gin.H{"job": copy})
-			return
+			snapshot := cloneImageJobLocked(job)
+			v.mu.Unlock()
+			return 202, gin.H{"job": snapshot}
 		}
 	}
+	config := cloneImageConfig(v.config)
+	asset, exists := v.liveImageAssetLocked(req.Asset)
 	v.mu.Unlock()
 	// Replaying an accepted request above is independent of subsequent profile edits.
 	if req.PreparedFrame && req.Asset != "" && !exists {
-		c.JSON(http.StatusGone, gin.H{"error": "video_frame_missing", "message": "Envie novamente o primeiro quadro."})
-		return
+		return http.StatusGone, gin.H{"error": "video_frame_missing", "message": "Envie novamente o primeiro quadro."}
 	}
-	p, err := v.videoProfileSnapshot(mode, recipe, c.Request.Header.Values(videoRevisionHeader), nil)
+	p, err := v.videoProfileSnapshot(mode, recipe, revision, nil)
 	if err != nil {
-		videoProfileError(c, err)
-		return
+		return videoProfileError(err)
 	}
 	if req.SourceID != "" {
 		if req.Asset != "" || req.PreparedFrame || req.Extension == nil {
-			c.JSON(400, gin.H{"error": "use apenas uma referência de imagem ou vídeo"})
-			return
+			return 400, gin.H{"error": "use apenas uma referência de imagem ou vídeo"}
 		}
 		v.videoSourceMu.Lock()
 		defer v.videoSourceMu.Unlock()
 		p.Long = req.Extension
 		if err = v.applyVideoSource(&p, mode, req.SourceID, req.IncludeSource); err != nil {
-			c.JSON(400, gin.H{"error": err.Error()})
-			return
+			return 400, gin.H{"error": err.Error()}
 		}
 	} else if req.Extension != nil || req.IncludeSource {
-		c.JSON(400, gin.H{"error": "faltou o vídeo de referência"})
-		return
+		return 400, gin.H{"error": "faltou o vídeo de referência"}
 	}
 	mode = p.resolveInput(mode, req.VoiceReference != nil)
 	if err = p.validate(mode); err != nil {
-		c.JSON(400, gin.H{"error": err.Error()})
-		return
+		return 400, gin.H{"error": err.Error()}
 	}
 	profile := p.runtimeProfile(mode)
 	mem, _ := discover.GetCPUMem()
 	if err := p.CheckFrameMemory(profile.Profile, mem.TotalMemory); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+		return http.StatusBadRequest, gin.H{"error": err.Error()}
 	}
 	if req.PreparedFrame && (mode != "i2v" || !exists || asset.Width != p.Width || asset.Height != p.Height) {
-		c.JSON(409, gin.H{"error": "O primeiro quadro diverge da resolução do perfil atual. Recarregue o perfil e confira o recorte."})
-		return
+		return 409, gin.H{"error": "O primeiro quadro diverge da resolução do perfil atual. Recarregue o perfil e confira o recorte."}
 	}
 	request := imageJobRequest{RequestID: req.RequestID, Prompt: req.Prompt, NegativePrompt: req.Negative, Seed: req.Seed, InputAssetID: req.Asset}
 	p.Story = req.Story
@@ -708,32 +713,27 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	probe := imagegen.Request{Video: &p.VideoOptions, Prompt: req.Prompt, NegativePrompt: req.Negative, VoiceReference: req.VoiceReference}
 	if req.Asset != "" {
 		if !exists {
-			c.JSON(400, gin.H{"error": "reference image not found"})
-			return
+			return 400, gin.H{"error": "reference image not found"}
 		}
 		handle, err := openImageAsset(asset)
 		if err != nil {
-			c.JSON(400, gin.H{"error": err.Error()})
-			return
+			return 400, gin.H{"error": err.Error()}
 		}
 		handle.Close()
 		probe.ReferenceImages = []string{filepath.Join(asset.OutputRoot, asset.relativePath())}
 	}
 	if err = imagegen.ValidateRequest(profile.Profile, probe); err != nil {
-		c.JSON(400, gin.H{"error": err.Error()})
-		return
+		return 400, gin.H{"error": err.Error()}
 	}
 	generation, err := imageGenerationFor(request, profile)
 	if err != nil {
-		c.JSON(400, gin.H{"error": err.Error()})
-		return
+		return 400, gin.H{"error": err.Error()}
 	}
 	var digest string
 	if profile.ModelID == imagegen.WanRapidI2V || p.LongResume() {
 		seed, seedErr := imageBatchSeed(request, profile, 1)
 		if seedErr != nil {
-			c.JSON(400, gin.H{"error": seedErr.Error()})
-			return
+			return 400, gin.H{"error": seedErr.Error()}
 		}
 		seed = imagegen.ResolveSeed(seed)
 		request.Seed, profile.Seed, generation.Profile.Seed = &seed, &seed, &seed
@@ -745,11 +745,14 @@ func (s *Server) videoStartHandler(c *gin.Context) {
 	job, err := v.enqueue(&imageJob{Kind: "video", VideoWorkDir: config.WorkDir, VideoRestoreText: req.RestoreText, RequestID: req.RequestID, ProfileID: profile.ID, ModelID: profile.ModelID,
 		Request: request, Config: config, Profile: profile, Fingerprint: fingerprint, Generation: generation, Video: &p.VideoOptions, ParentAssetID: req.Asset, VoiceDigest: digest, voiceReference: req.VoiceReference})
 	if err != nil {
-		c.JSON(409, gin.H{"error": err.Error()})
-		return
+		return 409, gin.H{"error": err.Error()}
 	}
-	v.writeJob(c, 202, job)
+	v.mu.Lock()
+	snapshot := cloneImageJobLocked(job)
+	v.mu.Unlock()
+	return 202, gin.H{"job": snapshot}
 }
+
 func (s *Server) videoCancelHandler(c *gin.Context) {
 	s.cancelMediaJob(c, true)
 }

@@ -56,8 +56,10 @@ func (j *imageJob) needsVideoInputs() bool {
 }
 
 func (j *imageJob) finishVideoInterruption(shutdown bool) {
+	pause := j.pauseRequested || shutdown && j.Phase != "cancelling"
 	j.Status, j.Phase = "cancelled", "cancelled"
-	if (j.pauseRequested || shutdown) && j.VideoFile == nil && j.videoCheckpointPath() != "" {
+	j.Progress.VideoETASeconds = 0
+	if pause && j.VideoFile == nil && j.videoCheckpointPath() != "" {
 		// Before the first commit there is still a valid original request,
 		// including its resolved seed. Never invent a completed step.
 		j.Status, j.Phase = "paused", "paused"
@@ -81,6 +83,8 @@ func (s *Server) videoPauseHandler(c *gin.Context) {
 				job.finishVideoInterruption(false)
 				v.compactImageQueueLocked()
 				v.persistImageJobStateLocked(job)
+			} else {
+				job.stopMediaProgress("pausing")
 			}
 		} else if job.Status == "paused" && job.pauseRequested && job.PersistenceError != "" {
 			// A queued pause has no worker left to retry a failed history write.
@@ -298,9 +302,13 @@ func (v *imageService) prepareVideoCheckpoint(job *imageJob) (*imagegen.VideoChe
 		return checkpoint, nil
 	}
 	path, size, steps := job.videoCheckpointPath(), job.latentSize(), job.Video.CheckpointUnits(job.Generation.Profile.Steps)
+	diskStep, expectedSeed := job.diskStep, int64(-1)
+	if seed := job.Generation.Profile.Seed; seed != nil {
+		expectedSeed = *seed
+	}
 	v.mu.Unlock()
 
-	loaded, loadErr := imagegen.LoadVideoCheckpoint(path, size, steps)
+	loaded, loadErr := imagegen.LoadVideoCheckpointForJob(job.ctx, path, size, steps, diskStep, expectedSeed)
 	v.mu.Lock()
 	if err := job.ctx.Err(); err != nil {
 		v.mu.Unlock()
@@ -375,7 +383,7 @@ func (v *imageService) longVideoSaver(job *imageJob) func(*imagegen.VideoCheckpo
 func (v *imageService) releaseSavedVideoCheckpoint(job *imageJob) {
 	v.mu.Lock()
 	cp := job.checkpoint
-	if v.closed || job.VideoFile != nil || cp.Step() == 0 || cp.Step() != job.diskStep {
+	if v.closed || cp.Step() == 0 || cp.Step() != job.diskStep {
 		v.mu.Unlock()
 		return
 	}
