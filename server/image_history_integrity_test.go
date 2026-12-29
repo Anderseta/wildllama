@@ -32,6 +32,35 @@ func TestMediaHistoryConflictingJobsKeepDetachedSource(t *testing.T) {
 	require.Equal(t, original, after)
 }
 
+func TestVideoRestartPreservesSourceForIncompleteReceipt(t *testing.T) {
+	for _, data := range []string{
+		"null", "{}", `{"id":"waiting","status":"paused"}`,
+		`{"id":"wrong","kind":"video","status":"running"}`,
+		`{"id":"waiting","kind":"video","status":"unknown"}`,
+		`{"id":"waiting","status":"running"}`,
+		`{"id":"waiting","kind":"video","status":"paused","finished_at":"2026-01-01T00:00:00Z"}`,
+	} {
+		t.Run(data, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("WILDLLAMA_IMAGES_DIR", root)
+			job := pausedVideoFixture(root, "waiting", "original")
+			job.Status = "queued"
+			clip := preparedVideoFixture(t, root, job.Video.History.ID)
+			require.NoError(t, os.WriteFile(clip+".detached", nil, 0600))
+			require.NoError(t, writeImageJSON(filepath.Join(root, "jobs.json"), []*imageJob{job}))
+			state := filepath.Join(root, "job-state", job.ID+".json")
+			require.NoError(t, os.MkdirAll(filepath.Dir(state), 0700))
+			require.NoError(t, os.WriteFile(state, []byte(data), 0600))
+			s := &Server{}
+			t.Cleanup(s.stopImageJobs)
+			v := s.imageService()
+			require.FileExists(t, clip, "the incomplete receipt could be the only record of a pause")
+			require.Error(t, v.jobs[0].recoveryReadError)
+			require.True(t, v.jobs[0].keepJobHistory())
+		})
+	}
+}
+
 func TestImageCatalogRejectsConflictingIdentities(t *testing.T) {
 	t.Run("legacy", func(t *testing.T) {
 		root := t.TempDir()

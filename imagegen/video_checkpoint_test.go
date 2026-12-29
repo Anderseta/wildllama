@@ -230,6 +230,29 @@ func TestWanReferenceCopiesShareLifetime(t *testing.T) {
 	}
 }
 
+func TestWanCheckpointChangedDuringVerification(t *testing.T) {
+	const size = 4096
+	data := make([]byte, 16+2*size)
+	binary.LittleEndian.PutUint32(data, 1)
+	c := &VideoCheckpoint{step: 1, size: int64(len(data))}
+	c.memory.view = func(n int, use func([]byte) error) error { return use(data[:n]) }
+	path := filepath.Join(t.TempDir(), "video.wanstep")
+	if err := c.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	// Mutate the file after the header and size were accepted. Comparing
+	// just the prefix would release the only loadable copy.
+	c.memory.view = func(n int, use func([]byte) error) error {
+		if err := os.Truncate(path, 32+size+1); err != nil {
+			t.Fatal(err)
+		}
+		return use(data[:n])
+	}
+	if err := c.VerifySaved(path, size, 1); err == nil {
+		t.Fatal("accepted a changed checkpoint")
+	}
+}
+
 func TestWanCheckpointRoundTrip(t *testing.T) {
 	for _, step := range []int{1, 2} {
 		const size = 65536 + 1024

@@ -404,6 +404,9 @@ func (v *imageService) workQueue(transfer bool) {
 			err = v.install(job)
 		} else {
 			err = v.generate(job)
+			if job.Kind == "video" {
+				v.releaseSavedVideoCheckpoint(job)
+			}
 		}
 		v.mu.Lock()
 		job.executing = false

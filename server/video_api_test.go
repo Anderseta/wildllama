@@ -690,9 +690,10 @@ func TestMiniMaxVideoNormalProjectionAndPromptEdits(t *testing.T) {
 }
 
 func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
-	for _, name := range []string{"pause-then-close", "close-running", "before-first-window", "power-loss"} {
+	for _, name := range []string{"pause-then-close", "pause-after-save", "pause-corrupt-save", "close-running", "before-first-window", "power-loss"} {
 		t.Run(name, func(t *testing.T) {
-			pause, committed := name == "pause-then-close", name != "before-first-window"
+			saved := name == "pause-after-save" || name == "pause-corrupt-save"
+			pause, committed := name == "pause-then-close" || saved, name != "before-first-window"
 			server, svc, router, _, runner := newImageTestService(t)
 			t.Setenv("WILDLLAMA_IMAGES_DIR", svc.root)
 			runner.wait, runner.entered = true, make(chan struct{})
@@ -752,6 +753,17 @@ func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 				*runner.request.VideoCheckpoint = *cp
 			}
 			var restarted *imageService
+			if saved {
+				runner.request.SaveVideoCheckpoint(runner.request.VideoCheckpoint)
+				require.FileExists(t, target)
+				require.FileExists(t, target+".voice")
+				if name == "pause-corrupt-save" {
+					bytes, err := os.ReadFile(target)
+					require.NoError(t, err)
+					bytes[len(bytes)-1] ^= 1
+					require.NoError(t, os.WriteFile(target, bytes, 0600))
+				}
+			}
 			if name == "power-loss" {
 				// Load only what was durable while the first server was still
 				// running. No pause, graceful shutdown or access to its RAM.
@@ -781,8 +793,18 @@ func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 					defer svc.mu.Unlock()
 					return job.Status == "paused" && job.resumableStep() == 1
 				}, 3*time.Second, 10*time.Millisecond)
-				require.NoFileExists(t, target)
-				require.NoFileExists(t, target+".voice")
+				if name == "pause-after-save" {
+					require.Nil(t, job.checkpoint, "paused jobs must not accumulate duplicate RAM mappings")
+					require.Equal(t, 1, job.diskStep)
+				} else if name == "pause-corrupt-save" {
+					require.Equal(t, 1, job.checkpoint.Step())
+					require.NotEmpty(t, job.CheckpointError)
+					// Repair the damaged copy from RAM during shutdown.
+					require.NoError(t, os.Remove(target))
+				} else {
+					require.NoFileExists(t, target)
+					require.NoFileExists(t, target+".voice")
+				}
 			}
 			require.NoError(t, server.shutdownMedia())
 			require.Equal(t, "paused", job.Status)
@@ -823,6 +845,41 @@ func TestMiniMaxVideoPauseAndCloseWithVoice(t *testing.T) {
 			require.NoFileExists(t, target+".voice")
 		})
 	}
+}
+
+func TestVideoRecoveryRejectsMismatchedSeedBeforeQueueing(t *testing.T) {
+	_, service, _, _, _ := newImageTestService(t)
+	job := pausedVideoFixture(service.root, "seed-check", "unused")
+	job.Video.History = nil
+	profile := &job.Generation.Profile
+	profile.Width, profile.Height = 64, 64
+	seed := int64(23)
+	profile.Seed = &seed
+	service.workerStarted = true
+	service.jobs = []*imageJob{job}
+	writeQueueHistoryStep(t, job) // valid checkpoint for seed zero
+	job.discoverSavedStep()
+	require.Zero(t, job.diskStep)
+	require.True(t, job.unreadableStep)
+	require.NotEmpty(t, job.PersistenceError)
+	require.True(t, job.canResumeVideo(), "keep original inputs for repair")
+	status, _ := service.resumeVideo(job.ID)
+	require.Equal(t, 409, status)
+	require.Empty(t, service.queue)
+	require.Same(t, job, service.jobs[0])
+
+	data, err := os.ReadFile(job.videoCheckpointPath())
+	require.NoError(t, err)
+	binary.LittleEndian.PutUint64(data[8:], uint64(seed))
+	binary.LittleEndian.PutUint32(data[28:], 0)
+	binary.LittleEndian.PutUint32(data[28:], crc32.ChecksumIEEE(data))
+	require.NoError(t, os.WriteFile(job.videoCheckpointPath(), data, 0600))
+	status, _ = service.resumeVideo(job.ID)
+	require.Equal(t, 202, status)
+	current := <-service.queue
+	require.Equal(t, 1, current.diskStep)
+	require.Nil(t, current.checkpoint, "no mapping until the worker is ready")
+	current.cancel()
 }
 
 func TestMiniMaxVideoVoicePrivateAndIdempotent(t *testing.T) {

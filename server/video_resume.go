@@ -185,6 +185,15 @@ func (j *imageJob) saveResumeVoice() error {
 	return os.Rename(f.Name(), path+".voice")
 }
 
+func (j *imageJob) savedVideoStep() (int, error) {
+	p := j.Generation.Profile
+	seed := int64(-1)
+	if p.Seed != nil {
+		seed = *p.Seed
+	}
+	return imagegen.SavedVideoStepForSeed(j.videoCheckpointPath(), j.latentSize(), j.Video.CheckpointUnits(p.Steps), seed)
+}
+
 func (j *imageJob) discoverSavedStep() {
 	path := j.videoCheckpointPath()
 	if path == "" {
@@ -206,7 +215,7 @@ func (j *imageJob) discoverSavedStep() {
 		}
 		return
 	}
-	n, err := imagegen.SavedVideoStep(path, j.latentSize(), j.Video.CheckpointUnits(j.Generation.Profile.Steps))
+	n, err := j.savedVideoStep()
 	j.unreadableStep = err != nil && (j.CheckpointStep > 0 || !errors.Is(err, os.ErrNotExist))
 	if j.unreadableStep {
 		j.PersistenceError = err.Error()
@@ -358,6 +367,35 @@ func (v *imageService) longVideoSaver(job *imageJob) func(*imagegen.VideoCheckpo
 	}
 }
 
+// A paused or failed long video can otherwise pin two latent slots (up to
+// 256 MiB) for the rest of the session, even after the writer saved them.
+// The worker still owns the job, but the child and its writer have exited.
+// Check the file without holding the queue mutex. On failure, keep the only
+// known-good copy for another attempt or for shutdown recovery.
+func (v *imageService) releaseSavedVideoCheckpoint(job *imageJob) {
+	v.mu.Lock()
+	cp := job.checkpoint
+	if v.closed || job.VideoFile != nil || cp.Step() == 0 || cp.Step() != job.diskStep {
+		v.mu.Unlock()
+		return
+	}
+	path, size, steps := job.videoCheckpointPath(), job.latentSize(), job.Video.CheckpointUnits(job.Generation.Profile.Steps)
+	v.mu.Unlock()
+
+	err := cp.VerifySaved(path, size, steps)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			job.diskStep = 0
+		}
+		job.CheckpointError = "O passo foi preservado na RAM. " + err.Error()
+		return
+	}
+	cp.Close()
+	job.checkpoint = nil
+}
+
 // Called on shutdown after all workers join. Also covers short clips, pauses
 // before the first commit and any last long-video unit that failed to flush.
 func (v *imageService) saveVideoCheckpoints() error {
@@ -504,7 +542,7 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 		// A paused job with no first step can start at zero, but an unreadable
 		// checkpoint must be repaired first. Retry only its header here.
 		if job.unreadableStep {
-			n, err := imagegen.SavedVideoStep(job.videoCheckpointPath(), job.latentSize(), job.Video.CheckpointUnits(profile.Steps))
+			n, err := job.savedVideoStep()
 			if err != nil {
 				return 409, gin.H{"error": "Não foi possível ler o passo salvo para retomar o vídeo: " + err.Error()}
 			}

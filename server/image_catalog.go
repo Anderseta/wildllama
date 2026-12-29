@@ -310,6 +310,16 @@ func (v *imageService) recoverImageJobStates() {
 		var recovered imageJob
 		if err == nil {
 			err = json.Unmarshal(data, &recovered)
+			// null and incomplete objects decode successfully. Treat them as
+			// unreadable, not absent: a lost pause could free its detached clip.
+			// Running batch receipts intentionally omit request metadata.
+			terminal := imageTerminal(recovered.Status)
+			if err == nil && (recovered.ID != job.ID || job.Kind == "video" && recovered.Kind != "video" ||
+				!terminal && recovered.Status != "running" && recovered.Status != "queued" ||
+				terminal && recovered.FinishedAt == nil ||
+				recovered.Status == "paused" && recovered.videoCheckpointPath() == "") {
+				err = errors.New("registro de recuperação de mídia incompleto")
+			}
 		}
 		if job.Status == "interrupted" && err != nil && !errors.Is(err, os.ErrNotExist) {
 			// Keep the owner of the only durable receipt through history
@@ -319,7 +329,7 @@ func (v *imageService) recoverImageJobStates() {
 				continue
 			}
 		}
-		valid := err == nil && recovered.ID == job.ID
+		valid := err == nil
 		// A resume keeps the job ID. The previous attempt's recovery file
 		// can survive a crash between updating jobs.json and removing it.
 		if valid && job.RequeuedAt != nil {

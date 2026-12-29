@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 // The job owns the mapping. Its asynchronous writer borrows a read-only
@@ -180,14 +182,26 @@ func openVideoCheckpoint(path string, size int64, steps int) (*os.File, checkpoi
 }
 
 func SavedVideoStep(path string, size int64, steps int) (int, error) {
+	return SavedVideoStepForSeed(path, size, steps, -1)
+}
+
+// SavedVideoStepForSeed checks only the header for queue admission. A negative
+// seed preserves discovery of older jobs that did not persist a resolved seed.
+func SavedVideoStepForSeed(path string, size int64, steps int, seed int64) (int, error) {
 	f, h, err := openVideoCheckpoint(path, size, steps)
 	if err != nil {
 		return 0, err
 	}
-	return int(h.Step), f.Close()
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	if seed >= 0 && h.Seed != seed {
+		return 0, errors.New("a seed do passo salvo não corresponde à geração original")
+	}
+	return int(h.Step), nil
 }
 
-// VerifySaved checks the last durable copy before shutdown drops the live
+// VerifySaved checks the last durable copy before dropping the live
 // mapping. The writer must have joined. A step number alone cannot identify
 // a generation or detect a damaged payload. Avoid a second latent mapping.
 func (c *VideoCheckpoint) VerifySaved(path string, size int64, steps int) error {
@@ -198,6 +212,10 @@ func (c *VideoCheckpoint) VerifySaved(path string, size int64, steps int) error 
 	defer f.Close()
 	if c.Step() != int(h.Step) || c.seed != h.Seed || c.size != 16+2*size || c.memory.view == nil {
 		return errors.New("o passo salvo ou a seed não corresponde à geração original")
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		return err
 	}
 	return c.memory.view(int(c.size), func(data []byte) error {
 		offset := 16 + int64(h.Step%2)*size
@@ -215,6 +233,15 @@ func (c *VideoCheckpoint) VerifySaved(path string, size int64, steps int) error 
 				return errors.New("o passo de vídeo salvo está corrompido")
 			}
 			payload = payload[len(chunk):]
+		}
+		// The validated handle can outlive its name. Do not discard a RAM
+		// fallback if the saved file was swapped or removed during the read.
+		current, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !filesnapshot.Same(opened, current) {
+			return errors.New("o arquivo de retomada mudou durante a verificação")
 		}
 		return nil
 	})
