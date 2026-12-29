@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 // VideoSource describes the prepared clip, never a caller-supplied path.
@@ -436,14 +438,57 @@ func (r Request) canResumeHistory(status RunnerStatus) bool {
 		r.Video.LongResume() && r.Video.Long.Method == "motion"
 }
 
-// prepareHistory keeps both files until publication. Use the same 40 Hz
-// rounding for admission, audio trimming and output length validation.
+// Use the same 40 Hz rounding for admission, trimming and output validation.
 func (h VideoHistory) audioSamples() int {
 	return ((h.Prefix*5 + 1) / 3) * 800
 }
 
 func (h VideoHistory) scratchBytes(width, height int) int64 {
 	return int64(h.Prefix)*int64(width)*int64(height)*3 + int64(h.audioSamples())*8
+}
+
+// The input may be consumed twice, with minutes of inference in between.
+// Do not splice a replacement file onto the continuation of a different clip.
+type historySource struct {
+	path string
+	info os.FileInfo
+}
+
+func (r Request) captureHistorySource(status RunnerStatus) (historySource, error) {
+	if r.Video == nil || r.Video.History == nil || (!r.Video.History.Include && r.resumeHasHistory(status)) {
+		return historySource{}, nil
+	}
+	info, err := filesnapshot.Stat(r.HistoryFile)
+	if err != nil {
+		return historySource{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return historySource{}, errors.New("vídeo de referência vazio ou inválido")
+	}
+	return historySource{r.HistoryFile, info}, nil
+}
+
+func (s historySource) check() error {
+	if s.info == nil {
+		return nil
+	}
+	now, err := filesnapshot.Stat(s.path)
+	if err != nil {
+		return err
+	}
+	if !filesnapshot.Same(s.info, now) {
+		return errors.New("o vídeo de referência foi alterado durante a geração")
+	}
+	return nil
+}
+
+// After the last native attempt the mux only uses the original source and
+// generated WebM. Free the decoded tail before writing the joined copy.
+// Normal job cleanup retries failures.
+func releaseHistoryScratch(jobDir string) {
+	for _, name := range []string{"history.rgb", "history.pcm"} {
+		_ = os.Remove(filepath.Join(jobDir, name))
+	}
 }
 
 // Only a bounded prefix is converted to RGB and planarized inside the VAE.

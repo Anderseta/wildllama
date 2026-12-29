@@ -74,6 +74,50 @@ func TestMiniMaxVideoPromptNamespace(t *testing.T) {
 	}
 }
 
+func TestConditioningDigestWarmScopeAndScratch(t *testing.T) {
+	root := t.TempDir()
+	ctx := t.Context()
+	memo := &conditioningDigestMemo{directory: root}
+	defer memo.close(ctx)
+	path := filepath.Join(root, "model")
+	stamp := "one"
+	digest := conditioningDigestString([]byte("cached"))
+	rememberConditioningDigest(path, stamp, digest, root)
+	if memo.cachedDigest(path, stamp) != digest || memo.root != nil {
+		t.Fatal("warm hit opened persistent index")
+	}
+	var raw *conditioningDigestMemo
+	other := &conditioningDigestMemo{directory: filepath.Join(root, "other")}
+	if raw.cachedDigest(path, stamp) != "" || other.cachedDigest(path, stamp) != "" || memo.cachedDigest(path, "changed") != "" {
+		t.Fatal("digest escaped original scope or identity")
+	}
+	memo.put(path, stamp, digest)
+	if memo.root == nil || memo.get(path, stamp) != digest || memo.cachedDigest(path, stamp) != digest {
+		t.Fatal("opened index lost scope")
+	}
+	memo.dirty = false
+	memo.put(path, stamp, digest)
+	if memo.dirty {
+		t.Fatal("identical digest caused a disk rewrite")
+	}
+	var first *byte
+	for index, content := range []string{strings.Repeat("x", 8192), "tiny"} {
+		file := filepath.Join(root, fmt.Sprint(index))
+		if err := os.WriteFile(file, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := memo.fileIdentity(ctx, file, true)
+		if err != nil || got != conditioningDigestString([]byte(content)) {
+			t.Fatalf("file %d %s %v", index, got, err)
+		}
+		if index == 0 {
+			first = &memo.scratch[0]
+		} else if first != &memo.scratch[0] {
+			t.Fatal("a second scratch buffer was allocated")
+		}
+	}
+}
+
 func TestConditioningCacheNamespacePreservesSamplingIndependenceAndInvalidatesInputs(t *testing.T) {
 	dir := t.TempDir()
 	profile := testProfile(t, dir)

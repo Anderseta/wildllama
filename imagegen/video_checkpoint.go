@@ -124,29 +124,34 @@ func (c *VideoCheckpoint) Save(path string) error {
 		payload := data[offset : offset+size]
 		h := checkpointHeader{Seed: c.seed, Step: uint32(n), Signature: order.Uint32(data[4:]), Bytes: uint32(size)}
 		copy(h.Magic[:], checkpointMagic)
-		h.Checksum = checkpointCRC(h, payload)
-		if err := binary.Write(f, order, h); err != nil {
+		// The partial file is private until Sync + rename. Reserve the
+		// header, then hash each block just before its write instead of
+		// sweeping up to 128 MiB and revisiting cold pages a second time.
+		if _, err := f.Seek(int64(binary.Size(h)), io.SeekStart); err != nil {
 			return err
 		}
-		// Check ownership between bounded writes, too. Slow disks can lag a
-		// full window behind the writer. Keep the previous durable file.
+		h.Checksum = checkpointCRC(h, nil)
 		for len(payload) > 0 {
 			if publication(data) != h.Step {
 				return errors.New("o gerador publicou um estado mais recente durante a gravação")
 			}
-			n := min(len(payload), 4<<20)
-			if _, err := f.Write(payload[:n]); err != nil {
+			chunk := payload[:min(len(payload), 1<<20)]
+			h.Checksum = crc32.Update(h.Checksum, crc32.IEEETable, chunk)
+			if _, err := f.Write(chunk); err != nil {
 				return err
 			}
-			payload = payload[n:]
+			payload = payload[len(chunk):]
 		}
 		// No third latent buffer and no blocking the GPU. If a newer unit
 		// was published during the read, this slot may already be recycled.
 		// Never replace the previous durable file with a mixed payload.
-		if publication(data) != uint32(n) {
+		if publication(data) != uint32(n) || order.Uint32(data[4:]) != h.Signature {
 			return errors.New("o gerador publicou um estado mais recente durante a gravação")
 		}
-		return nil
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		return binary.Write(f, order, h)
 	})
 	if err == nil {
 		err = f.Sync()
@@ -230,9 +235,12 @@ func (c *VideoCheckpoint) VerifySaved(path string, size int64, steps int) error 
 	return c.memory.view(int(c.size), func(data []byte) error {
 		offset := 16 + int64(h.Step%2)*size
 		payload := data[offset : offset+size]
-		if publication(data) != h.Step || binary.LittleEndian.Uint32(data[4:]) != h.Signature || checkpointCRC(h, payload) != h.Checksum {
+		if publication(data) != h.Step || binary.LittleEndian.Uint32(data[4:]) != h.Signature {
 			return errors.New("o estado salvo do vídeo difere da etapa em memória")
 		}
+		// The exact byte comparison and the checksum share one sequential
+		// scan. Never release the mapped copy on a checksum-only match.
+		crc := checkpointCRC(h, nil)
 		buf := make([]byte, min(len(payload), 64<<10))
 		for len(payload) > 0 {
 			chunk := buf[:min(len(buf), len(payload))]
@@ -242,7 +250,11 @@ func (c *VideoCheckpoint) VerifySaved(path string, size int64, steps int) error 
 			if !bytes.Equal(chunk, payload[:len(chunk)]) {
 				return errors.New("o passo de vídeo salvo está corrompido")
 			}
+			crc = crc32.Update(crc, crc32.IEEETable, chunk)
 			payload = payload[len(chunk):]
+		}
+		if crc != h.Checksum || publication(data) != h.Step || binary.LittleEndian.Uint32(data[4:]) != h.Signature {
+			return errors.New("o estado salvo do vídeo difere da etapa em memória")
 		}
 		// The validated handle can outlive its name. Do not discard a RAM
 		// fallback if the saved file was swapped or removed during the read.

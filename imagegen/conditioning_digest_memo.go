@@ -23,9 +23,13 @@ type conditioningDigestRecord struct {
 }
 
 type conditioningDigestMemo struct {
-	root    *os.Root
-	entries []conditioningDigestRecord
-	dirty   bool
+	// Per preparation, never across requests. A warm in-memory hit does
+	// not require opening or parsing the persistent digest index.
+	directory string
+	scratch   []byte
+	root      *os.Root
+	entries   []conditioningDigestRecord
+	dirty     bool
 }
 
 type conditioningDigestEnvelope struct {
@@ -66,8 +70,22 @@ func openConditioningDigestMemo(path string) *conditioningDigestMemo {
 	return memo
 }
 
-func (memo *conditioningDigestMemo) get(path, stamp string) string {
+func (memo *conditioningDigestMemo) ready() bool {
 	if memo == nil {
+		return false
+	}
+	if memo.directory != "" {
+		opened := openConditioningDigestMemo(memo.directory)
+		memo.directory = ""
+		if opened != nil {
+			memo.root, memo.entries = opened.root, opened.entries
+		}
+	}
+	return memo.root != nil
+}
+
+func (memo *conditioningDigestMemo) get(path, stamp string) string {
+	if !memo.ready() {
 		return ""
 	}
 	key := conditioningDigestString([]byte(path + "\x00" + stamp))
@@ -82,12 +100,15 @@ func (memo *conditioningDigestMemo) get(path, stamp string) string {
 }
 
 func (memo *conditioningDigestMemo) put(path, stamp, digest string) {
-	if memo == nil {
+	if !memo.ready() {
 		return
 	}
 	key := conditioningDigestString([]byte(path + "\x00" + stamp))
 	for index, record := range memo.entries {
 		if record.Key == key {
+			if record.Digest == digest {
+				return
+			}
 			memo.entries[index].Digest = digest
 			memo.dirty = true
 			return
@@ -101,7 +122,7 @@ func (memo *conditioningDigestMemo) put(path, stamp, digest string) {
 }
 
 func (memo *conditioningDigestMemo) close(ctx context.Context) {
-	if memo == nil {
+	if memo == nil || memo.root == nil {
 		return
 	}
 	defer memo.root.Close()

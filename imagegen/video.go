@@ -327,7 +327,21 @@ func validateVideoMode(p Profile, r Request) error {
 	if len(r.ReferenceImages) != refs {
 		return fmt.Errorf("this video profile requires %d reference images", refs)
 	}
-	return r.Video.ValidateFor(p)
+	if err := r.Video.ValidateFor(p); err != nil {
+		return err
+	}
+	if r.Video.LongEnabled() && refs == 1 {
+		if r.miniMaxSharedPicture() {
+			_, err := r.Video.pictureTimelineSize()
+			return err
+		}
+		// Imported history already owns the opening frames. The native
+		// encoder rejects a separate --init-img on this path.
+		if r.Video.History != nil {
+			return errors.New("a continuação de vídeo não aceita um primeiro quadro separado")
+		}
+	}
+	return nil
 }
 
 // Skip encoded payloads with Seek. The native writer produces one video track

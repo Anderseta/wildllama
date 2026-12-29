@@ -13,9 +13,12 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 type conditioningDigestEntry struct {
+	scope string
 	stamp string
 	hash  string
 	used  uint64
@@ -51,24 +54,29 @@ func (memo *conditioningDigestMemo) fileIdentity(ctx context.Context, path strin
 		return stamp, nil
 	}
 	if reliable && conditioningStampCanReuse(stamp) {
-		conditioningDigests.Lock()
-		entry, ok := conditioningDigests.entries[path]
-		if ok && entry.stamp == stamp {
-			conditioningDigests.clock++
-			entry.used = conditioningDigests.clock
-			conditioningDigests.entries[path] = entry
-			conditioningDigests.Unlock()
-			return entry.hash, nil
+		if digest := memo.cachedDigest(path, stamp); digest != "" {
+			return digest, nil
 		}
-		conditioningDigests.Unlock()
 		if digest := memo.get(path, stamp); digest != "" {
+			// A persisted digest is local to this work directory. Never use
+			// it for standalone runner validation or a different library.
+			rememberConditioningDigest(path, stamp, digest, memo.root.Name())
 			return digest, nil
 		}
 	}
 	hash := sha256.New()
 	// Small manifests and references need only their own size. Keep a
 	// nonempty read buffer for empty files and the final EOF check.
-	buffer := make([]byte, max(1, min(info.Size(), 1<<20)))
+	size := int(max(1, min(info.Size(), 1<<20)))
+	var buffer []byte
+	if memo != nil && cap(memo.scratch) >= size {
+		buffer = memo.scratch[:size]
+	} else {
+		buffer = make([]byte, size)
+		if memo != nil {
+			memo.scratch = buffer
+		}
+	}
 	var copied int64
 	lastReport := time.Now()
 	if len(reports) > 0 && reports[0] != nil {
@@ -99,24 +107,18 @@ func (memo *conditioningDigestMemo) fileIdentity(ctx context.Context, path strin
 		return "", err
 	}
 	afterStamp, afterReliable := conditioningFileStamp(f, after)
-	if info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) || reliable && (!afterReliable || afterStamp != stamp) {
+	// A path can be replaced without changing the open handle. Refuse to
+	// associate hashes of an old file with a newly selected model.
+	current, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if copied != info.Size() || !filesnapshot.Same(info, current) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) || reliable && (!afterReliable || afterStamp != stamp) {
 		return "", errors.New("conditioning component changed while hashing")
 	}
 	digest := hex.EncodeToString(hash.Sum(nil))
 	if reliable {
-		conditioningDigests.Lock()
-		conditioningDigests.clock++
-		conditioningDigests.entries[path] = conditioningDigestEntry{stamp: stamp, hash: digest, used: conditioningDigests.clock}
-		if len(conditioningDigests.entries) > 64 {
-			oldest, used := "", ^uint64(0)
-			for name, entry := range conditioningDigests.entries {
-				if entry.used < used {
-					oldest, used = name, entry.used
-				}
-			}
-			delete(conditioningDigests.entries, oldest)
-		}
-		conditioningDigests.Unlock()
+		rememberConditioningDigest(path, stamp, digest, "")
 		memo.put(path, stamp, digest)
 	}
 	return digest, nil
@@ -142,7 +144,7 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	if err != nil || !within(root, resolved) {
 		return nil, errors.New("conditioning cache resolves outside the work directory")
 	}
-	memo := openConditioningDigestMemo(root)
+	memo := &conditioningDigestMemo{directory: root}
 	defer memo.close(ctx)
 	components := make(map[string]string)
 	if config.RunnerPath != "" {
@@ -281,4 +283,40 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 		"WILDIMAGE_CONDITION_NAMESPACE="+stamp,
 		fmt.Sprintf("WILDIMAGE_CONDITION_CACHE_BYTES=%d", int64(config.ConditioningCacheMiB)<<20),
 	), nil
+}
+
+func (memo *conditioningDigestMemo) cachedDigest(path, stamp string) string {
+	scope := ""
+	if memo != nil {
+		scope = memo.directory
+		if memo.root != nil {
+			scope = memo.root.Name()
+		}
+	}
+	conditioningDigests.Lock()
+	defer conditioningDigests.Unlock()
+	entry, ok := conditioningDigests.entries[path]
+	if !ok || entry.stamp != stamp || entry.scope != "" && scope != entry.scope {
+		return ""
+	}
+	conditioningDigests.clock++
+	entry.used = conditioningDigests.clock
+	conditioningDigests.entries[path] = entry
+	return entry.hash
+}
+
+func rememberConditioningDigest(path, stamp, digest, scope string) {
+	conditioningDigests.Lock()
+	conditioningDigests.clock++
+	conditioningDigests.entries[path] = conditioningDigestEntry{stamp: stamp, hash: digest, scope: scope, used: conditioningDigests.clock}
+	if len(conditioningDigests.entries) > 64 {
+		oldest, used := "", ^uint64(0)
+		for name, entry := range conditioningDigests.entries {
+			if entry.used < used {
+				oldest, used = name, entry.used
+			}
+		}
+		delete(conditioningDigests.entries, oldest)
+	}
+	conditioningDigests.Unlock()
 }

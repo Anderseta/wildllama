@@ -6,6 +6,11 @@ import (
 	"strings"
 )
 
+const (
+	miniMaxStoryBytes        = 16 << 10
+	miniMaxWindowPromptBytes = 256 << 10
+)
+
 // The original short-clip frame count stays intact when the user switches modes.
 type LongVideoOptions struct {
 	Enabled       bool   `json:"enabled"`
@@ -135,18 +140,18 @@ func (v VideoOptions) validateTimeline(p Profile) error {
 		}
 		bytes := 0
 		for i, text := range v.WindowPrompts {
+			if len(text) > miniMaxWindowPromptBytes-bytes {
+				return errors.New("o roteiro por janela ultrapassa 256 KiB")
+			}
 			if strings.TrimSpace(text) == "" || strings.ContainsRune(text, '\x00') {
 				return fmt.Errorf("preencha o roteiro da janela %d com texto válido", i+1)
 			}
 			bytes += len(text)
 		}
-		if bytes > 256<<10 {
-			return errors.New("o roteiro por janela ultrapassa 256 KiB")
-		}
 	}
 	// Keep the original format for existing jobs, retries and older clients.
 	if v.Story != "" {
-		if len(v.Story) > 16384 || strings.ContainsAny(v.Story, "\x00\r") || strings.Count(v.Story, "\n") >= min(32, v.Windows()) {
+		if len(v.Story) > miniMaxStoryBytes || strings.ContainsAny(v.Story, "\x00\r") || strings.Count(v.Story, "\n") >= min(32, v.Windows()) {
 			return errors.New("o roteiro deve ter até uma etapa por janela, no máximo 32 etapas e 16 KiB")
 		}
 		for line := range strings.SplitSeq(v.Story, "\n") {

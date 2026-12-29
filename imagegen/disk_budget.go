@@ -25,6 +25,12 @@ func WithDiskReserve(ctx context.Context, mib int) context.Context {
 // CheckGenerationSpace runs before suspending resident text and again in
 // the engine. An included source also occupies space in the final mux.
 func CheckGenerationSpace(ctx context.Context, outputDir, workDir string, p Profile, r Request) error {
+	return (RunnerStatus{}).CheckGenerationSpace(ctx, outputDir, workDir, p, r)
+}
+
+// CheckGenerationSpace discounts the raw tail only when the selected runner
+// can actually restore the history from a published motion checkpoint.
+func (s RunnerStatus) CheckGenerationSpace(ctx context.Context, outputDir, workDir string, p Profile, r Request) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -53,13 +59,18 @@ func CheckGenerationSpace(ctx context.Context, outputDir, workDir string, p Prof
 		return ctx.Err()
 	}
 	workBytes := int64(16 << 20)
-	if r.Video != nil && r.Video.History != nil && r.VideoCheckpoint.Step() == 0 {
-		workBytes += r.Video.History.scratchBytes(p.Width, p.Height)
-	}
+	workBytes += s.historyScratchBytes(p, r)
 	if err := checkGenerationVolumes(outputDir, workDir, outputBytes, workBytes, int64(mib)<<20, DiskFilesystem, availableDiskSpace); err != nil {
 		return err
 	}
 	return ctx.Err()
+}
+
+func (s RunnerStatus) historyScratchBytes(p Profile, r Request) int64 {
+	if r.Video == nil || r.Video.History == nil || r.resumeHasHistory(s) {
+		return 0
+	}
+	return r.Video.History.scratchBytes(p.Width, p.Height)
 }
 
 // When both directories share a volume the writes coexist and only the

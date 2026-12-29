@@ -8,6 +8,12 @@ import (
 	"strings"
 )
 
+// Video accepts at most one picture. Preserve every other marker literally.
+const (
+	miniMaxImageTag   = "<image1>"
+	miniMaxPictureTag = "<Picture 1>"
+)
+
 // Accept only the canonical format produced by the desktop importer. Keeping
 // the input bounded also bounds the number of audio tokens in every DiT step.
 func validateVoiceReference(wav []byte) error {
@@ -32,10 +38,72 @@ func miniMaxVoicePrompt(prompt string, withPicture bool) string {
 	const voice = "<Audio 1>: reference - use only the main speaker's voice timbre, accent and delivery. Generate fresh speech for the scene, synchronized with the speaker's lips. Speak the specified dialogue verbatim in its original language, or improvise a short line in the scene's language if no dialogue is given. Do not replay the recording, its words or background sounds.\n"
 	const picture = "Use <Picture 1> as the exact opening frame. Match the composition, camera angle, pose, facial features, hair, clothing, background, colors and lighting. Maintain the subject's identity throughout. Animate continuously from this frame, changing only what the scene calls for.\n"
 	if withPicture {
-		prompt, _ = formatReferencePrompts("<Picture %d>", 1, prompt, "")
+		prompt = strings.ReplaceAll(prompt, miniMaxImageTag, miniMaxPictureTag)
 		return picture + voice + prompt
 	}
 	return voice + prompt
+}
+
+func (r Request) miniMaxSharedPicture() bool {
+	return len(r.ReferenceImages) == 1 && (r.VoiceReference != nil || r.Video.LongEnabled() && r.Video.Long.KeepReference)
+}
+
+// Check the actual UTF-8 size at admission, before queuing a job or loading
+// models. Only the on-disk representation counts the NUL between windows.
+func (v VideoOptions) pictureTimelineSize() (int, error) {
+	size := func(text string) int {
+		return len(text) + strings.Count(text, miniMaxImageTag)*(len(miniMaxPictureTag)-len(miniMaxImageTag))
+	}
+	if v.WindowPrompts == nil {
+		n := size(v.Story)
+		if n > miniMaxStoryBytes {
+			return 0, errors.New("o roteiro com as referências de imagem ultrapassa 16 KiB")
+		}
+		return n, nil
+	}
+	n := 0
+	for _, text := range v.WindowPrompts {
+		n += size(text)
+		if n > miniMaxWindowPromptBytes {
+			return 0, errors.New("o roteiro com as referências de imagem ultrapassa 256 KiB")
+		}
+	}
+	return n + max(0, len(v.WindowPrompts)-1), nil
+}
+
+func (v VideoOptions) miniMaxTimeline(sharedPicture bool) (string, error) {
+	if !sharedPicture {
+		if v.WindowPrompts != nil {
+			return strings.Join(v.WindowPrompts, "\x00"), nil
+		}
+		return v.Story, nil
+	}
+	n, err := v.pictureTimelineSize()
+	if err != nil {
+		return "", err
+	}
+	if v.WindowPrompts == nil {
+		return strings.ReplaceAll(v.Story, miniMaxImageTag, miniMaxPictureTag), nil
+	}
+	// Write directly into the final buffer, without joining the original
+	// script first or allocating a formatted string for each marker.
+	var timeline strings.Builder
+	timeline.Grow(n)
+	for i, text := range v.WindowPrompts {
+		if i > 0 {
+			timeline.WriteByte(0)
+		}
+		for {
+			part, rest, found := strings.Cut(text, miniMaxImageTag)
+			timeline.WriteString(part)
+			if !found {
+				break
+			}
+			timeline.WriteString(miniMaxPictureTag)
+			text = rest
+		}
+	}
+	return timeline.String(), nil
 }
 
 // The main prompt is prepended to every H3 window. An instruction to restore
@@ -50,20 +118,13 @@ func (r Request) miniMaxVideoPrompts() (string, string, error) {
 		}
 		return prompt, "", nil
 	}
-	timeline := r.Video.Story
-	if r.Video.WindowPrompts != nil {
-		timeline = strings.Join(r.Video.WindowPrompts, "\x00")
+	shared := r.miniMaxSharedPicture()
+	timeline, err := r.Video.miniMaxTimeline(shared)
+	if err != nil {
+		return "", "", err
 	}
-	if picture && (voiced || r.Video.Long.KeepReference) {
-		prompt, timeline = formatReferencePrompts("<Picture %d>", 1, prompt, timeline)
-		// The native limits count UTF-8 bytes, excluding NUL separators.
-		if r.Video.WindowPrompts != nil {
-			if len(timeline)-len(r.Video.WindowPrompts)+1 > 256<<10 {
-				return "", "", errors.New("o roteiro com as referências de imagem ultrapassa 256 KiB")
-			}
-		} else if len(timeline) > 16384 {
-			return "", "", errors.New("o roteiro com as referências de imagem ultrapassa 16 KiB")
-		}
+	if shared {
+		prompt = strings.ReplaceAll(prompt, miniMaxImageTag, miniMaxPictureTag)
 		prompt = "Use <Picture 1> as a consistent reference for subject identity, clothing, setting and lighting throughout the shot. Maintain continuous motion.\n" + prompt
 	}
 	if voiced {

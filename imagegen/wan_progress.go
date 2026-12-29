@@ -12,6 +12,7 @@ import (
 // The step counter comes from the sampler; segment counters subdivide an evaluation.
 type wanProgress struct {
 	attentionUsed                                          string
+	windowLabel                                            string
 	vramShortfall, ramShortfall                            string
 	window, windows, windowStep, windowSteps, resumedUnits int
 	h3Block, h3Blocks                                      int
@@ -167,6 +168,11 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		if w.windows == 0 {
 			w.samplingSince = time.Now()
 		}
+		// Many segment notices can refer to the very same window and
+		// denoising step. Keep the label until either counter changes.
+		if w.window != i || w.windows != count || w.windowStep != j || w.windowSteps != size {
+			w.windowLabel = fmt.Sprintf("Janela %d/%d · passo %d/%d", i, count, j, size)
+		}
 		w.stage, w.window, w.windows, w.windowStep, w.windowSteps, w.motion = "sample", i, count, j, size, motion
 		w.segment, w.segments, w.evaluation = 0, 0, 0
 	case n > 0 && strings.Contains(line, "wildvideo saved step ") && (total == steps || w.motion && total == w.windows):
@@ -320,7 +326,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 			}
 			p.Current, p.Total = completed, w.windowSteps*w.windows
 			f = (float64(completed) + eval/float64(w.evaluations)) / float64(p.Total)
-			p.Message = fmt.Sprintf("Janela %d/%d · passo %d/%d", w.window, w.windows, w.windowStep, w.windowSteps)
+			p.Message = w.windowLabel
 		} else {
 			p.Message = fmt.Sprintf("Difusão · passo %d/%d", min(steps, w.stepsDone+1), steps)
 			if w.segments > 0 {
@@ -328,8 +334,19 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 			}
 		}
 		local = 30 + 56*f
-		newWork := f - float64(w.resumedStep)/float64(max(1, w.resumedUnits))
-		if elapsed := time.Since(w.samplingSince).Seconds(); newWork >= 0.05 && elapsed >= 4 {
+		resumed := float64(w.resumedStep) / float64(max(1, w.resumedUnits))
+		newWork := f - resumed
+		// On a late resume the entire remaining clip can be under 5% of
+		// the original. Warm up the estimate against unfinished work only.
+		threshold := 0.05
+		if w.windows > 0 && w.resumedUnits > 0 && w.resumedStep > 0 && p.Total%w.resumedUnits == 0 {
+			// Subtract whole steps before dividing. Subtracting fractions
+			// near 1 can round the first complete step below the threshold.
+			offset := w.resumedStep * (p.Total / w.resumedUnits)
+			newWork = (float64(p.Current-offset) + eval/float64(w.evaluations)) / float64(p.Total)
+			threshold = max(float64(p.Total-offset)*0.05, 1) / float64(p.Total)
+		}
+		if elapsed := time.Since(w.samplingSince).Seconds(); newWork >= threshold && elapsed >= 4 {
 			p.VideoETASeconds = int(math.Ceil(elapsed / newWork * ((1 - f) + 12./56)))
 		}
 	case "save":

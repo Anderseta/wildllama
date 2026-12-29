@@ -148,6 +148,74 @@ func TestMiniMaxWindowReferenceLimits(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestMiniMaxWindowPictureAdmission(t *testing.T) {
+	p := Profile{ModelID: MiniMaxTinyI2V, Width: 320, Height: 256}
+	v := &VideoOptions{Frames: 56, FPS: 24, Long: &LongVideoOptions{
+		Enabled: true, Method: "motion", WindowCount: 3, Window: 39, Overlap: 22, KeepReference: true,
+	}}
+	r := Request{Prompt: "<image1> <image2>", Video: v, ReferenceImages: []string{"still.png"}}
+	const scene = "日\n<image1><image1> <image2> <image01>"
+	const expected = "日\n<Picture 1><Picture 1> <image2> <image01>"
+	padding := strings.Repeat("a", (256<<10)-2*len(expected))
+	v.WindowPrompts = []string{scene, padding, scene}
+	require.NoError(t, validateVideoMode(p, r))
+	main, timeline, err := r.miniMaxVideoPrompts()
+	require.NoError(t, err)
+	require.True(t, strings.HasSuffix(main, "<Picture 1> <image2>"))
+	require.Equal(t, expected+"\x00"+padding+"\x00"+expected, timeline)
+	require.Equal(t, scene, v.WindowPrompts[0])
+
+	// The original script still fits. Only the runner's picture markers
+	// push it over the byte limit, which must fail before enqueue.
+	v.WindowPrompts[1] += "a"
+	require.NoError(t, v.ValidateFor(p))
+	require.ErrorContains(t, validateVideoMode(p, r), "256 KiB")
+	v.Long.KeepReference = false
+	require.NoError(t, validateVideoMode(p, r))
+	_, timeline, err = r.miniMaxVideoPrompts()
+	require.NoError(t, err)
+	require.Equal(t, strings.Join(v.WindowPrompts, "\x00"), timeline)
+
+	v.Long.KeepReference = true
+	v.WindowPrompts = nil
+	v.Story = strings.Repeat("x", (16<<10)-len("<image1>")) + "<image1>"
+	require.ErrorContains(t, validateVideoMode(p, r), "16 KiB")
+}
+
+func TestMiniMaxImportedHistoryOpening(t *testing.T) {
+	p := Profile{ModelID: MiniMaxVideoT2V, Width: 64, Height: 64}
+	v := &VideoOptions{Frames: 56, FPS: 24, Long: &LongVideoOptions{
+		Enabled: true, Method: "motion", Seconds: 1, Window: 141, Overlap: 56, Resume: true,
+	}}
+	r := Request{Video: v}
+	// At this small resolution the 64 audio channels span many packed
+	// planes. Each clip needs two new groups of 17, then 10 frames trimmed.
+	for _, tc := range []struct {
+		prefix            int
+		spec              string
+		time, audioPlanes int64
+	}{
+		{5, "29,39,22,1,5", 12, 22},
+		{22, "46,56,39,1,22", 17, 22},
+		{39, "63,73,56,1,39", 22, 23},
+		{56, "80,90,56,1,56", 27, 23},
+	} {
+		require.NoError(t, v.WithSource(VideoSource{ID: "previous", Frames: tc.prefix}, false))
+		require.NoError(t, validateVideoMode(p, r))
+		require.Equal(t, tc.spec, v.WindowsSpec())
+		require.Equal(t, 24, v.PublishedFrames())
+		require.Equal(t, 1, v.CheckpointUnits(8))
+		state := 4 * 4 * tc.time * (24 + tc.audioPlanes) * 4
+		require.Equal(t, state, v.LongLatentBytes(64, 64))
+		require.Equal(t, 16+2*state, v.RecoveryBytes(64, 64))
+	}
+	p.ModelID = MiniMaxVideoI2V
+	r.ReferenceImages = []string{"still.png"}
+	require.ErrorContains(t, validateVideoMode(p, r), "primeiro quadro")
+	v.Long.KeepReference = true
+	require.NoError(t, validateVideoMode(p, r))
+}
+
 func TestMiniMaxLongVideoWindowCount(t *testing.T) {
 	p := Profile{ModelID: MiniMaxVideoI2V, Width: 768, Height: 1024, Sampler: "euler"}
 	v := VideoOptions{Frames: 141, FPS: 24, Long: &LongVideoOptions{Enabled: true, WindowCount: 3, Window: 158, Overlap: 22, Method: "motion", Resume: true}}

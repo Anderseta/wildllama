@@ -768,7 +768,11 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		adapter := *p.MOSSEditLoRA
 		p.MOSSEditLoRA = &adapter
 	}
-	if err := CheckGenerationSpace(ctx, filepath.Dir(output), e.config.WorkDir, p, r); err != nil {
+	source, err := r.captureHistorySource(runnerStatus)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := runnerStatus.CheckGenerationSpace(ctx, filepath.Dir(output), e.config.WorkDir, p, r); err != nil {
 		return Result{}, err
 	}
 	var diskGuard <-chan error
@@ -832,6 +836,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	} else if p.IsMiniMaxVideo() {
 		if r.Video.History != nil && !r.resumeHasHistory(runnerStatus) {
 			if err := prepareHistory(ctx, jobDir, r.HistoryFile, r.Video.History, p.Width, p.Height); err != nil {
+				return Result{}, err
+			}
+			if err := source.check(); err != nil {
 				return Result{}, err
 			}
 		}
@@ -1099,10 +1106,21 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			if runErr != nil && (ctx.Err() != nil || !errors.As(runErr, &exit)) {
 				return Result{}, runErr
 			}
+			releaseHistoryScratch(jobDir)
+			if r.Video.History.Include {
+				if err := source.check(); err != nil {
+					return Result{}, errors.Join(runErr, err)
+				}
+			}
 			log.emit(Progress{Phase: "saving", Message: "Unindo vídeo e áudio sem repetir a sobreposição"}, true)
 			output, err = finishHistory(ctx, r.HistoryFile, output, *r.Video, p.Width, p.Height, r.Video.omittedHistory(runnerStatus))
 			if err != nil {
 				return Result{}, errors.Join(runErr, err)
+			}
+			if r.Video.History.Include {
+				if err := source.check(); err != nil {
+					return Result{}, errors.Join(runErr, err)
+				}
 			}
 		}
 		if err := publishWebM(output, finalPath, r.Video.PublishedFrames(), p.Width, p.Height, p.IsMiniMaxVideo()); err != nil {
