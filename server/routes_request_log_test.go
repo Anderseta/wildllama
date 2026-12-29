@@ -207,7 +207,7 @@ func TestInferenceRequestLogWriteFailure(t *testing.T) {
 
 func TestInferenceRequestLogLiteralReplayArguments(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "replay.sh")
-	if err := writeRequestReplay(path, "P'OST", "http", "localhost", "/chat?name=O'Neil&v=$rev", "type/format; name=\"a'b $c\"", "body.json"); err != nil {
+	if err := writeRequestReplay(path, "P'OST", "http", "localhost", "/chat?name=O'Neil&v=$rev", "type/format; name=\"a'b $c\"", "body.json", false); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)

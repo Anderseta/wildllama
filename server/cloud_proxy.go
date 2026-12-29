@@ -80,26 +80,13 @@ func cloudPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 			return
 		}
 
-		// Decompress zstd-encoded request bodies so we can inspect the model
-		if c.GetHeader("Content-Encoding") == "zstd" {
-			reader, err := zstd.NewReader(c.Request.Body, zstd.WithDecoderMaxMemory(8<<20))
-			if err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "failed to decompress request body"})
-				c.Abort()
-				return
-			}
-			defer reader.Close()
-			c.Request.Body = http.MaxBytesReader(c.Writer, io.NopCloser(reader), maxDecompressedBodySize)
-			c.Request.Header.Del("Content-Encoding")
-		}
-
 		// TODO(drifkin): Avoid full-body buffering here for model detection.
 		// A future optimization can parse just enough JSON to read "model" (and
 		// optionally short-circuit cloud-disabled explicit-cloud requests) while
 		// preserving raw passthrough semantics.
-		body, err := readRequestBody(c.Request)
+		body, err := readCompatibilityBody(c)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			c.JSON(compatibilityBodyStatus(err), gin.H{"error": err.Error()})
 			c.Abort()
 			return
 		}
@@ -113,6 +100,11 @@ func cloudPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 		modelRef, err := parseAndValidateModelRef(model)
 		if err != nil || modelRef.Source != modelSourceCloud {
 			c.Next()
+			return
+		}
+		// A request pinned to local weights cannot be satisfied by a
+		// remote model, even when this route forwards raw provider JSON.
+		if !checkInferenceModelIdentity(c, nil) {
 			return
 		}
 
@@ -313,6 +305,60 @@ func newBufferedRequestBody(data []byte) *bufferedRequestBody {
 }
 
 func (*bufferedRequestBody) Close() error { return nil }
+
+func isZstdJSON(r *http.Request) bool {
+	switch r.URL.Path {
+	case "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/messages", "/v1/systemone", "/v1/responses", "/v1/responses/compact":
+		enc := r.Header.Values("Content-Encoding")
+		return len(enc) == 1 && strings.EqualFold(strings.TrimSpace(enc[0]), "zstd")
+	}
+	return false
+}
+
+func compatibilityBodyStatus(err error) int {
+	var size *http.MaxBytesError
+	if errors.As(err, &size) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
+// Responses compaction and cloud dispatch inspect the same JSON. Decompress
+// it once and release decoder buffers before handing it off to inference.
+func readCompatibilityBody(c *gin.Context) ([]byte, error) {
+	if !isZstdJSON(c.Request) {
+		return readRequestBody(c.Request)
+	}
+	limit := int64(maxDecompressedBodySize)
+	if v, ok := c.Get("wildllama_zstd_limit"); ok {
+		limit = min(limit, v.(int64))
+	}
+	reader, err := zstd.NewReader(c.Request.Body, zstd.WithDecoderMaxMemory(8<<20), zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decompress zstd body: %w", err)
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(c.Writer, io.NopCloser(reader), limit))
+	reader.Close()
+	if err != nil {
+		return nil, err
+	}
+	// The embedding handler shrinks its output allowance separately after
+	// rewriting its input. Never replace its reservation with wire bytes.
+	if value, ok := c.Get("wildllama_reservation"); ok && c.Request.URL.Path != "/v1/embeddings" {
+		input := inferenceInputWeight(int64(len(data)))
+		value.(*inferenceReservation).shrink(input)
+		c.Set("wildllama_input_reservation", input)
+	}
+	c.Request.Header.Del("Content-Encoding")
+	resetCompatibilityBody(c.Request, data)
+	return data, nil
+}
+
+func resetCompatibilityBody(r *http.Request, body []byte) {
+	r.Body = newBufferedRequestBody(body)
+	r.ContentLength = int64(len(body))
+	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+}
 
 func readRequestBody(r *http.Request) ([]byte, error) {
 	if r.Body == nil {

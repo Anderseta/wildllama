@@ -8,7 +8,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/ollama/ollama/manifest"
-	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
 )
 
@@ -23,7 +22,7 @@ func (m *Model) selectedDigest() string {
 	return cmp.Or(m.ManifestDigest, m.Digest)
 }
 
-func checkChatModelIdentity(c *gin.Context, m *Model) bool {
+func checkInferenceModelIdentity(c *gin.Context, m *Model) bool {
 	want := c.Request.Header.Values(expectedDigestHeader)
 	if len(want) == 0 {
 		return true
@@ -54,10 +53,18 @@ func (s *Server) versionHandler(c *gin.Context) {
 	}
 	if requested != "" || c.Request.URL.Query().Has("model") {
 		check := gin.H{"model": requested}
-		name := model.ParseName(requested)
-		if len(requested) > 1024 || !name.IsValid() || !name.IsFullyQualified() {
+		// Use the same local name and manifest-list child as inference.
+		// The platform default may be a different runner with other adapters.
+		runner, runnerErr := normalizeRunner(c.Query("runner"))
+		if len(requested) > 1024 {
 			check["error"] = "invalid_model"
-		} else if mf, err := manifest.ParseNamedManifest(name); err == nil {
+		} else if runnerErr != nil {
+			check["error"] = "invalid_runner"
+		} else if ref, err := parseAndValidateModelRef(requested); err != nil || !ref.Name.IsFullyQualified() {
+			check["error"] = "invalid_model"
+		} else if ref.Source == modelSourceCloud {
+			check["error"] = "model_unavailable"
+		} else if mf, err := manifest.ParseNamedManifestForRunner(ref.Name, runner); err == nil {
 			check["digest"] = strings.TrimPrefix(mf.SelectedDigest(), "sha256:")
 		} else {
 			check["error"] = "model_unavailable"

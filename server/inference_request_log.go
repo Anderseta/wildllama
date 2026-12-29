@@ -81,6 +81,7 @@ func (l *inferenceRequestLogger) middleware(route string) gin.HandlerFunc {
 			scheme = "https"
 		}
 		contentType := c.GetHeader("Content-Type")
+		compressed := isZstdJSON(c.Request)
 		length := c.Request.ContentLength
 		uri := c.Request.URL.RequestURI()
 		capture := requestBodyCapture{ReadCloser: c.Request.Body, file: file}
@@ -113,7 +114,7 @@ func (l *inferenceRequestLogger) middleware(route string) gin.HandlerFunc {
 			return
 		}
 		curlPath := stem + "_request.sh"
-		if err := writeRequestReplay(curlPath, method, scheme, host, uri, contentType, filepath.Base(bodyPath)); err != nil {
+		if err := writeRequestReplay(curlPath, method, scheme, host, uri, contentType, filepath.Base(bodyPath), compressed); err != nil {
 			os.Remove(bodyPath)
 			slog.Warn("failed to publish debug request replay", "route", route, "error", err)
 			return
@@ -146,7 +147,7 @@ func (b *requestBodyCapture) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func writeRequestReplay(curlPath, method, scheme, host, uri, contentType, bodyFilename string) error {
+func writeRequestReplay(curlPath, method, scheme, host, uri, contentType, bodyFilename string, compressed bool) error {
 	if contentType == "" {
 		contentType = "application/json"
 	}
@@ -162,7 +163,11 @@ func writeRequestReplay(curlPath, method, scheme, host, uri, contentType, bodyFi
 
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 	url := scheme + "://" + host + uri
-	curl := fmt.Sprintf("#!/bin/sh\nSCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\ncurl --request %s --url %s --header %s --data-binary @\"${SCRIPT_DIR}/%s\"\n", quote(method), quote(url), quote("Content-Type: "+contentType), bodyFilename)
+	headers := "--header " + quote("Content-Type: "+contentType)
+	if compressed {
+		headers += " --header 'Content-Encoding: zstd'"
+	}
+	curl := fmt.Sprintf("#!/bin/sh\nSCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\ncurl --request %s --url %s %s --data-binary @\"${SCRIPT_DIR}/%s\"\n", quote(method), quote(url), headers, bodyFilename)
 	tmp := curlPath + ".partial"
 	defer os.Remove(tmp)
 	if err := os.WriteFile(tmp, []byte(curl), 0o600); err != nil {

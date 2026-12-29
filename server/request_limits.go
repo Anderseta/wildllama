@@ -287,13 +287,13 @@ func (s *Server) inferenceGuard() gin.HandlerFunc {
 		embedding := strings.HasSuffix(c.Request.URL.Path, "/embed") || strings.HasSuffix(c.Request.URL.Path, "/embeddings")
 		encodings := c.Request.Header.Values("Content-Encoding")
 		identityBody := len(encodings) == 0 || len(encodings) == 1 && (strings.TrimSpace(encodings[0]) == "" || strings.EqualFold(strings.TrimSpace(encodings[0]), "identity"))
+		compressed := isZstdJSON(c.Request)
 		adaptiveEmbedding := (c.Request.URL.Path == "/api/embed" || c.Request.URL.Path == "/v1/embeddings") && identityBody
-		// Legacy float64 output has no exact validation here. Encoded requests
-		// can be decompressed/replaced downstream, so their wire byte count is
-		// not the parsed input footprint. Both retain the original reservation.
+		// Keep the conservative reservation for legacy float64 output and
+		// encoded embeddings rewritten by the compatibility middleware.
 		conservativeEmbedding := embedding && !adaptiveEmbedding
 		bodyLimit := limits.BodyBytes
-		if unknownLength {
+		if unknownLength || compressed {
 			// Chunked clients are valid too. Reserve/enforce the largest input
 			// compatible with the aggregate budget instead of rejecting them all.
 			inputBudget := limits.MemoryBytes - inferenceInputBase
@@ -302,6 +302,16 @@ func (s *Server) inferenceGuard() gin.HandlerFunc {
 			}
 			bodyLimit = min(bodyLimit, max(0, inputBudget/3))
 			size = bodyLimit
+		}
+		if compressed {
+			// Content-Length describes the wire bytes only. Bound the
+			// decoded JSON too. Chunked embedding conversions retain their
+			// full input allowance through the downstream rewrite.
+			decodedLimit := min(size, maxDecompressedBodySize)
+			if !unknownLength || !conservativeEmbedding {
+				size = decodedLimit
+			}
+			c.Set("wildllama_zstd_limit", decodedLimit)
 		}
 		inputReservation := inferenceInputWeight(size)
 		weight := inputReservation
@@ -382,11 +392,21 @@ func bindInferenceJSON(c *gin.Context, value any) bool {
 	return false
 }
 
+func validInferenceImages(c *gin.Context, images []api.ImageData) bool {
+	for i, data := range images {
+		if len(data) == 0 {
+			inferenceError(c, http.StatusBadRequest, "invalid_request", fmt.Sprintf("image at index %d is empty", i))
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) protocolCapabilities() gin.H {
 	l := s.requestAdmission().limits
 	return gin.H{"protocol_version": 1, "features": gin.H{
-		"chat_model_identity": true,
-		"tool_call_ids":       true, "request_id": true, "structured_errors": true, "prompt_progress": true,
+		"chat_model_identity": true, "generate_model_identity": true, "embedding_model_identity": true,
+		"tool_call_ids": true, "request_id": true, "structured_errors": true, "prompt_progress": true,
 		"request_admission": true, "embedding_input_limits": true, "multimodal_token_budget": true, "strict_input_budget": true, "chat_checkpoints": true,
 		"image_jobs": true, "image_profiles": true, "image_gpu_coordination": true, "image_local_import": true, "image_loras": true, "image_upload_idempotency": true,
 	}, "limits": gin.H{"request_body_bytes": l.BodyBytes, "max_in_flight": l.InFlight, "max_queue": l.Queue,

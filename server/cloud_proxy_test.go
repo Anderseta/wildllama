@@ -285,8 +285,8 @@ func TestCloudPassthroughMiddleware_ZstdBodyTooLarge(t *testing.T) {
 	})
 	r.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected status 400, got %d", rec.Code)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected status 413, got %d", rec.Code)
 	}
 }
 

@@ -70,7 +70,7 @@ func TestChatProfileIdentityChecksSelectedManifest(t *testing.T) {
 			for _, h := range tc.want {
 				c.Request.Header.Add(expectedDigestHeader, h)
 			}
-			require.Equal(t, tc.ok, checkChatModelIdentity(c, tc.model))
+			require.Equal(t, tc.ok, checkInferenceModelIdentity(c, tc.model))
 			if !tc.ok {
 				require.Equal(t, 412, recorder.Code)
 				require.Contains(t, recorder.Body.String(), "model_changed")
@@ -123,6 +123,30 @@ func TestVersionProfileProbeTracksManifestChangesWithoutRunner(t *testing.T) {
 	probe = versionProbe(t, server, query)["profile_check"].(map[string]any)
 	require.Equal(t, second, probe["digest"])
 	require.Nil(t, server.sched)
+}
+
+func TestProfileProbeMatchesRunnerAndLocalSuffix(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	writeShowManifestVariant(t, "profile-gguf", manifest.RunnerGGML, manifest.FormatGGUF, model.ConfigV2{ModelFormat: manifest.FormatGGUF}, map[string]any{"general.architecture": "llama"})
+	writeShowManifestVariant(t, "profile-mlx", manifest.RunnerMLX, manifest.FormatSafetensors, model.ConfigV2{ModelFormat: manifest.FormatSafetensors}, nil)
+	writeManifestListFixture(t, "profile-selection",
+		manifestListFixtureChild{name: "profile-gguf", runner: manifest.RunnerGGML, format: manifest.FormatGGUF},
+		manifestListFixtureChild{name: "profile-mlx", runner: manifest.RunnerMLX, format: manifest.FormatSafetensors})
+	s := &Server{}
+	for _, runner := range []string{manifest.RunnerGGML, manifest.RunnerMLX} {
+		selected, err := s.getExistingModelForRunner("profile-selection", runner)
+		require.NoError(t, err)
+		for _, suffix := range []string{"", ":local"} {
+			probe := versionProbe(t, s, "?runner="+runner, "profile-selection"+suffix)["profile_check"].(map[string]any)
+			require.Equal(t, strings.TrimPrefix(selected.selectedDigest(), "sha256:"), probe["digest"], "%s%s", runner, suffix)
+		}
+	}
+	for _, query := range []string{"?model=profile-selection&runner=missing", "?model=profile-selection:cloud"} {
+		probe := versionProbe(t, s, query)["profile_check"].(map[string]any)
+		require.NotEmpty(t, probe["error"])
+		require.Empty(t, probe["digest"])
+	}
+	require.Nil(t, s.sched)
 }
 
 func TestVersionProfileProbeInvalidAndMissingPreserveVersionResponse(t *testing.T) {

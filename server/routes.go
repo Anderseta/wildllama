@@ -327,7 +327,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		*api.GenerateRequest
 		Think json.RawMessage `json:"think"`
 	}{GenerateRequest: &req}
-	if !bindInferenceJSON(c, &body) {
+	if !bindInferenceJSON(c, &body) || !validInferenceImages(c, req.Images) {
 		return
 	}
 
@@ -351,6 +351,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
+		if !checkInferenceModelIdentity(c, nil) {
+			return
+		}
 		// TODO(drifkin): evaluate an `/api/*` passthrough for cloud where the
 		// original body (modulo model name normalization) is sent to cloud.
 		req.Model = modelRef.Base
@@ -381,8 +384,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
-	if req.TopLogprobs < 0 || req.TopLogprobs > 20 {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "top_logprobs must be between 0 and 20"})
+	if !checkInferenceModelIdentity(c, m) {
 		return
 	}
 
@@ -487,8 +489,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
-	// expire the runner if unload is requested (empty prompt, keep alive is 0)
-	if req.Prompt == "" && req.KeepAlive != nil && req.KeepAlive.Duration == 0 {
+	// An image alone is still an inference request. A zero keep_alive
+	// then means release the runner after answering, not before.
+	loadOnly := req.Prompt == "" && len(req.Images) == 0 && req.Suffix == ""
+	if loadOnly && req.KeepAlive != nil && req.KeepAlive.Duration == 0 {
 		s.sched.expireRunner(m)
 
 		c.JSON(http.StatusOK, api.GenerateResponse{
@@ -559,6 +563,11 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
+	if slices.Contains(m.Config.ModelFamilies, "mllama") && len(req.Images) > 1 {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "this model only supports one image while more than one image requested"})
+		return
+	}
+
 	leaseCtx, releaseLease := context.WithCancel(c.Request.Context())
 	defer releaseLease()
 	r, m, opts, err := s.scheduleRunnerForModel(leaseCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
@@ -574,18 +583,13 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	checkpointLoaded := time.Now()
 
 	// load the model
-	if req.Prompt == "" {
+	if loadOnly {
 		c.JSON(http.StatusOK, api.GenerateResponse{
 			Model:      req.Model,
 			CreatedAt:  time.Now().UTC(),
 			Done:       true,
 			DoneReason: "load",
 		})
-		return
-	}
-
-	if slices.Contains(m.Config.ModelFamilies, "mllama") && len(req.Images) > 1 {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "this model only supports one image while more than one image requested"})
 		return
 	}
 
@@ -1019,6 +1023,9 @@ func (s *Server) SystemOneHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if !validInferenceImages(c, req.Images) {
+		return
+	}
 	textOnly := req
 	textOnly.Images = nil
 	var text bytes.Buffer
@@ -1058,6 +1065,9 @@ func (s *Server) SystemOneHandler(c *gin.Context) {
 			return
 		}
 		handleScheduleError(c, req.Model, err)
+		return
+	}
+	if !checkInferenceModelIdentity(c, m) {
 		return
 	}
 	textLimit := 64 << 10
@@ -1167,6 +1177,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
+		if !checkInferenceModelIdentity(c, nil) {
+			return
+		}
 		req.Model = modelRef.Base
 		req.Runner = ""
 		proxyCloudJSONRequest(c, req, cloudErrRemoteInferenceUnavailable)
@@ -1228,6 +1241,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
+	if !checkInferenceModelIdentity(c, m) {
+		return
+	}
 	outputBytes, err := embeddingOutputBytes(items, m, limits)
 	if err != nil {
 		inferenceError(c, 413, "embedding_output_limit", err.Error())
@@ -1578,6 +1594,9 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
+		if !checkInferenceModelIdentity(c, nil) {
+			return
+		}
 		req.Model = modelRef.Base
 		req.Runner = ""
 		proxyCloudJSONRequest(c, req, cloudErrRemoteInferenceUnavailable)
@@ -1591,9 +1610,15 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 		req.Runner = runner
 	}
 
-	name := modelRef.Name
-
-	r, m, _, err := s.scheduleRunner(c.Request.Context(), name.String(), req.Runner, []model.Capability{}, req.Options, req.KeepAlive, nil)
+	m, err := s.getExistingModelForRunner(modelRef.Name.String(), req.Runner)
+	if err != nil {
+		handleScheduleError(c, req.Model, err)
+		return
+	}
+	if !checkInferenceModelIdentity(c, m) {
+		return
+	}
+	r, m, _, err := s.scheduleRunnerForModel(c.Request.Context(), m, []model.Capability{}, req.Options, req.KeepAlive, nil)
 	if err != nil {
 		handleScheduleError(c, req.Model, err)
 		return
@@ -3463,6 +3488,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	if !bindInferenceJSON(c, &body) {
 		return
 	}
+	for i := range req.Messages {
+		if !validInferenceImages(c, req.Messages[i].Images) {
+			return
+		}
+	}
 
 	if body.InputBudget != nil {
 		if *body.InputBudget < 1 {
@@ -3493,7 +3523,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
-		if !checkChatModelIdentity(c, nil) {
+		if !checkInferenceModelIdentity(c, nil) {
 			return
 		}
 		req.Model = modelRef.Base
@@ -3528,7 +3558,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
-	if !checkChatModelIdentity(c, m) {
+	if !checkInferenceModelIdentity(c, m) {
 		return
 	}
 

@@ -3179,6 +3179,20 @@ func TestGenerateWithImages(t *testing.T) {
 		}
 	})
 
+	t.Run("image alone is a prompt even with zero keep alive", func(t *testing.T) {
+		mock.CompletionResponse.Content = "Image only"
+		for _, keep := range []*api.Duration{nil, {Duration: 0}} {
+			input := []byte("only-image")
+			mock.CompletionRequest.Media = nil
+			w := createRequest(t, s.GenerateHandler, api.GenerateRequest{
+				Model: "test", Images: []api.ImageData{input}, KeepAlive: keep, Stream: &stream,
+			})
+			if w.Code != http.StatusOK || len(mock.CompletionRequest.Media) != 1 || !bytes.Equal(mock.CompletionRequest.Media[0].Data, input) {
+				t.Fatalf("image not processed: %d %s", w.Code, w.Body)
+			}
+		}
+	})
+
 	t.Run("multiple images passed to completion request", func(t *testing.T) {
 		testImage1 := []byte("test-image-1")
 		testImage2 := []byte("test-image-2")

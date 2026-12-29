@@ -5,16 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"regexp"
-	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/klauspost/compress/zstd"
 
 	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/openai"
@@ -26,7 +23,7 @@ func (s *Server) responsesCompactionMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		body, err := readResponsesCompactionBody(c)
 		if err != nil {
-			writeResponsesCompactionError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			writeResponsesCompactionError(c, compatibilityBodyStatus(err), "invalid_request_error", err.Error())
 			return
 		}
 
@@ -42,7 +39,7 @@ func (s *Server) responsesCompactionMiddleware() gin.HandlerFunc {
 		}
 
 		if rewritten != nil {
-			resetResponsesRequestBody(c.Request, rewritten)
+			resetCompatibilityBody(c.Request, rewritten)
 		}
 		c.Next()
 	}
@@ -53,7 +50,7 @@ func (s *Server) responsesCompactionMiddleware() gin.HandlerFunc {
 func (s *Server) ResponsesCompactHandler(c *gin.Context) {
 	body, err := readResponsesCompactionBody(c)
 	if err != nil {
-		writeResponsesCompactionError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeResponsesCompactionError(c, compatibilityBodyStatus(err), "invalid_request_error", err.Error())
 		return
 	}
 	plan, err := openai.PrepareStandaloneCompaction(body)
@@ -65,21 +62,7 @@ func (s *Server) ResponsesCompactHandler(c *gin.Context) {
 }
 
 func readResponsesCompactionBody(c *gin.Context) ([]byte, error) {
-	if c.GetHeader("Content-Encoding") == "zstd" {
-		reader, err := zstd.NewReader(c.Request.Body, zstd.WithDecoderMaxMemory(8<<20))
-		if err != nil {
-			return nil, fmt.Errorf("failed to decompress zstd body")
-		}
-		decompressed, err := io.ReadAll(http.MaxBytesReader(c.Writer, io.NopCloser(reader), maxDecompressedBodySize))
-		reader.Close()
-		if err != nil {
-			return nil, err
-		}
-		c.Request.Header.Del("Content-Encoding")
-		resetResponsesRequestBody(c.Request, decompressed)
-	}
-
-	body, err := readRequestBody(c.Request)
+	body, err := readCompatibilityBody(c)
 	if err != nil {
 		return nil, err
 	}
@@ -87,12 +70,6 @@ func readResponsesCompactionBody(c *gin.Context) ([]byte, error) {
 		return nil, fmt.Errorf("missing request body")
 	}
 	return body, nil
-}
-
-func resetResponsesRequestBody(r *http.Request, body []byte) {
-	r.Body = newBufferedRequestBody(body)
-	r.ContentLength = int64(len(body))
-	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
 }
 
 func (s *Server) handleResponsesCompaction(c *gin.Context, plan *openai.ResponsesCompactionPlan, stream bool) {

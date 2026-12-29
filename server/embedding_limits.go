@@ -45,6 +45,9 @@ func parseEmbeddingItem(fields map[string]any) (embeddingInput, error) {
 			if err != nil {
 				return item, fmt.Errorf("input.%s: %w", key, err)
 			}
+			if len(raw) == 0 {
+				return item, fmt.Errorf("input.%s is empty", key)
+			}
 			item.media = append(item.media, raw)
 		}
 	}
