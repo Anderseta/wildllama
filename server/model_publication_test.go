@@ -60,6 +60,29 @@ func TestCreateOriginFollowsWeightsNotDestinationName(t *testing.T) {
 	}
 }
 
+func TestInPlaceProfileEditKeepsParentModel(t *testing.T) {
+	base, _ := testDownloadedBase(t)
+	s := &Server{}
+	local := base.DisplayShortest()
+	for _, target := range []string{local, "derived"} {
+		if target != local {
+			w := createRequest(t, s.CreateHandler, api.CreateRequest{Model: target, From: local, Stream: &stream})
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		}
+		before, err := GetModel(target)
+		require.NoError(t, err)
+		if target != local {
+			require.Equal(t, local, before.ParentModel)
+		}
+		w := createRequest(t, s.CreateHandler, api.CreateRequest{Model: target, From: target, System: "new", Stream: &stream})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		after, err := GetModel(target)
+		require.NoError(t, err)
+		require.Equal(t, "new", after.System)
+		require.Equal(t, before.ParentModel, after.ParentModel)
+	}
+}
+
 func TestCreateRejectsConflictingGGUFSources(t *testing.T) {
 	n, original := testDownloadedBase(t)
 	data, err := manifest.ReadManifestData(n)

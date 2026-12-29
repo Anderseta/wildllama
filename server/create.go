@@ -318,7 +318,13 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				}
 				sources = append(sources, source.SourceRevision())
 				keepOrigin = source.Name().EqualFold(name)
-				baseLayers, baseConfig, err = parseFromModel(fromName, source)
+				parent := fromName
+				if keepOrigin {
+					// An in-place edit has no new parent. Keep each layer's
+					// original source, including individual GGUF shard names.
+					parent = model.Name{}
+				}
+				baseLayers, baseConfig, err = parseFromModel(parent, source)
 				if err != nil {
 					send(gin.H{"error": err.Error()})
 					return

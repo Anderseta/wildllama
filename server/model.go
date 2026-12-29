@@ -65,7 +65,8 @@ func createSource(ctx context.Context, name model.Name, fn func(api.ProgressResp
 	return m, err
 }
 
-func parseFromModel(name model.Name, m *manifest.Manifest) ([]*modelLayer, model.ConfigV2, error) {
+func parseFromModel(parent model.Name, m *manifest.Manifest) ([]*modelLayer, model.ConfigV2, error) {
+	name := m.Name()
 	var config model.ConfigV2
 	if m.Config.Digest == "" {
 		return nil, config, fmt.Errorf("model %s is missing its config", name.DisplayShortest())
@@ -76,7 +77,11 @@ func parseFromModel(name model.Name, m *manifest.Manifest) ([]*modelLayer, model
 
 	var layers []*modelLayer
 	for _, srcLayer := range m.Layers {
-		layer, err := manifest.NewLayerFromLayer(srcLayer.Digest, srcLayer.MediaType, name.DisplayShortest())
+		from := srcLayer.From
+		if parent != (model.Name{}) {
+			from = parent.DisplayShortest()
+		}
+		layer, err := manifest.NewLayerFromLayer(srcLayer.Digest, srcLayer.MediaType, from)
 		if err != nil {
 			return nil, config, err
 		}
