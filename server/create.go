@@ -365,13 +365,13 @@ func (s *Server) CreateHandler(c *gin.Context) {
 			}
 		}
 
-		if remote && len(r.DraftFiles) > 0 {
-			send(gin.H{"error": errRemoteDraftUnsupported.Error(), "status": http.StatusBadRequest})
-			return
-		}
-
 		var draftLayers []*modelLayer
-		if !remote && len(r.DraftFiles) > 0 {
+		if len(r.DraftFiles) > 0 {
+			// FROM can also inherit a local manifest backed by a remote model.
+			if remote || config.RemoteHost != "" {
+				send(gin.H{"error": errRemoteDraftUnsupported.Error(), "status": http.StatusBadRequest})
+				return
+			}
 			draftLayers, err = convertDraftModelFromFiles(reqCtx, r.DraftFiles, fn)
 			if err != nil {
 				send(createGGUFErrorResponse(err))

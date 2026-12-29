@@ -618,36 +618,45 @@ func (m *Model) CheckCapabilities(want ...model.Capability) error {
 	return err
 }
 
+// Split filenames cannot be recovered from blob paths. MESSAGE only
+// represents plain text, and CLI imports cannot attach an adapter. Inherit
+// such layers from the installed manifest instead of exporting a partial model.
+func (m *Model) modelfileUsesName() bool {
+	return m.ShortName != "" && (m.IsMLX() || m.Config.RemoteHost != "" ||
+		len(m.ModelShardPaths) > 0 || len(m.DraftShardPaths) > 0 || len(m.AdapterPaths) > 0 ||
+		slices.ContainsFunc(m.Messages, func(msg api.Message) bool {
+			return (msg.Role != "system" && msg.Role != "user" && msg.Role != "assistant") ||
+				msg.Thinking != "" || msg.ToolName != "" || msg.ToolCallID != "" ||
+				len(msg.Images) > 0 || len(msg.ToolCalls) > 0
+		}))
+}
+
 func (m *Model) String() string {
+	text, _ := m.exportModelfile()
+	return text
+}
+
+func (m *Model) exportModelfile() (string, bool) {
 	var modelfile parser.Modelfile
-
-	modelfile.Commands = append(modelfile.Commands, parser.Command{
-		Name: "model",
-		Args: m.ModelPath,
-	})
-
-	for _, adapter := range m.AdapterPaths {
-		modelfile.Commands = append(modelfile.Commands, parser.Command{
-			Name: "adapter",
-			Args: adapter,
-		})
+	inherit := m.modelfileUsesName()
+	if inherit {
+		modelfile.Commands = append(modelfile.Commands, parser.Command{Name: "model", Args: m.ShortName})
+	} else {
+		modelfile.Commands = append(modelfile.Commands, parser.Command{Name: "model", Args: m.ModelPath})
+		for _, adapter := range m.AdapterPaths {
+			modelfile.Commands = append(modelfile.Commands, parser.Command{Name: "adapter", Args: adapter})
+		}
+		if m.DraftPath != "" {
+			modelfile.Commands = append(modelfile.Commands, parser.Command{Name: "draft", Args: m.DraftPath})
+		}
+		for _, projector := range m.ProjectorPaths {
+			modelfile.Commands = append(modelfile.Commands, parser.Command{Name: "model", Args: projector})
+		}
 	}
 
-	if m.DraftPath != "" {
-		modelfile.Commands = append(modelfile.Commands, parser.Command{
-			Name: "draft",
-			Args: m.DraftPath,
-		})
-	}
-
-	for _, projector := range m.ProjectorPaths {
-		modelfile.Commands = append(modelfile.Commands, parser.Command{
-			Name: "model",
-			Args: projector,
-		})
-	}
-
-	if m.Template != nil {
+	// DefaultTemplate is the display fallback. Exporting it as a real
+	// template can override the chat template in the original GGUF.
+	if m.Template != nil && (m.HasGoTemplate || m.Template != template.DefaultTemplate) {
 		modelfile.Commands = append(modelfile.Commands, parser.Command{
 			Name: "template",
 			Args: m.Template.String(),
@@ -674,6 +683,9 @@ func (m *Model) String() string {
 			Args: m.Config.Parser,
 		})
 	}
+	if m.Config.Requires != "" {
+		modelfile.Commands = append(modelfile.Commands, parser.Command{Name: "requires", Args: m.Config.Requires})
+	}
 	for _, capability := range m.Config.Capabilities {
 		modelfile.Commands = append(modelfile.Commands, parser.Command{
 			Name: "capability",
@@ -682,37 +694,85 @@ func (m *Model) String() string {
 	}
 
 	for _, k := range slices.Sorted(maps.Keys(m.Options)) {
+		add := func(value string) {
+			modelfile.Commands = append(modelfile.Commands, parser.Command{Name: k, Args: value})
+		}
 		switch v := m.Options[k].(type) {
 		case []any:
 			for _, s := range v {
-				modelfile.Commands = append(modelfile.Commands, parser.Command{
-					Name: k,
-					Args: fmt.Sprintf("%v", s),
-				})
+				add(fmt.Sprint(s))
 			}
+		case []string:
+			for _, s := range v {
+				add(s)
+			}
+		case float64:
+			// Integer parameters parsed from JSON must survive ParseInt.
+			add(strconv.FormatFloat(v, 'f', -1, 64))
+		case map[string]string, map[string]any:
+			if data, err := json.Marshal(v); err == nil {
+				add(string(data))
+			}
+		case nil:
+			continue
 		default:
+			add(fmt.Sprint(v))
+		}
+	}
+
+	// Do not append the same licenses twice or overwrite structured turns.
+	if !inherit {
+		for _, license := range m.License {
 			modelfile.Commands = append(modelfile.Commands, parser.Command{
-				Name: k,
-				Args: fmt.Sprintf("%v", v),
+				Name: "license",
+				Args: license,
+			})
+		}
+		for _, msg := range m.Messages {
+			modelfile.Commands = append(modelfile.Commands, parser.Command{
+				Name: "message",
+				Args: fmt.Sprintf("%s: %s", msg.Role, msg.Content),
 			})
 		}
 	}
 
-	for _, license := range m.License {
-		modelfile.Commands = append(modelfile.Commands, parser.Command{
-			Name: "license",
-			Args: license,
-		})
+	if m.ShortName != "" && inheritMultilineValues(&modelfile, m.ShortName) {
+		inherit = true
 	}
+	return modelfile.String(), inherit
+}
 
-	for _, msg := range m.Messages {
-		modelfile.Commands = append(modelfile.Commands, parser.Command{
-			Name: "message",
-			Args: fmt.Sprintf("%s: %s", msg.Role, msg.Content),
-		})
+// A line ending in literal triple quotes would close a multiline value in
+// the middle of the prompt. Inherit those fields instead of emitting invalid
+// commands. Repeated values (such as stop strings) must stay together.
+func inheritMultilineValues(f *parser.Modelfile, name string) bool {
+	var omit map[string]bool
+	for _, cmd := range f.Commands {
+		if !strings.Contains(cmd.Args, `"""`) {
+			continue
+		}
+		for s := cmd.Args; ; {
+			i := strings.IndexAny(s, "\r\n")
+			if i < 0 {
+				break
+			}
+			if strings.HasSuffix(strings.TrimSpace(s[:i]), `"""`) {
+				if omit == nil {
+					omit = map[string]bool{"model": true, "draft": true, "adapter": true, "license": true, "message": true}
+				}
+				omit[cmd.Name] = true
+				break
+			}
+			s = s[i+1:]
+		}
 	}
-
-	return modelfile.String()
+	if omit == nil {
+		return false
+	}
+	f.Commands[0] = parser.Command{Name: "model", Args: name}
+	kept := slices.DeleteFunc(f.Commands[1:], func(cmd parser.Command) bool { return omit[cmd.Name] })
+	f.Commands = f.Commands[:len(kept)+1]
+	return true
 }
 
 // GetModel loads a model without constraining the runner, letting manifest
