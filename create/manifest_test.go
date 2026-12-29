@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -282,6 +283,32 @@ func TestNewSafetensorsManifestWriterPreservesExplicitVersion(t *testing.T) {
 
 	if got := readSafetensorsManifestConfig(t, "test-explicit-min-version").Requires; got != "0.14.0" {
 		t.Fatalf("requires = %q, want 0.14.0", got)
+	}
+}
+
+func TestNewSafetensorsManifestWriterRejectsRetiredLayer(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	layer, err := manifest.NewLayer(strings.NewReader("weights"), manifest.MediaTypeImageModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := manifest.BlobsPath(layer.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := NewSafetensorsManifestWriter(SafetensorsManifestOptions{BeforeWriteManifest: func() {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	err = write(t.Context(), "retired-layer", ManifestInfo{Layers: []LayerInfo{{
+		Digest: layer.Digest, Size: layer.Size, MediaType: layer.MediaType,
+	}}})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing layer, got %v", err)
+	}
+	if _, err := manifest.ReadManifestData(model.ParseName("retired-layer")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published incomplete model: %v", err)
 	}
 }
 

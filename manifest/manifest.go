@@ -834,6 +834,12 @@ func (m *Manifest) SourceRevision() SourceRevision {
 }
 
 func ReadManifestSource(n model.Name) ([]byte, SourceRevision, error) {
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	return readManifestSourceLocked(n)
+}
+
+func readManifestSourceLocked(n model.Name) ([]byte, SourceRevision, error) {
 	if !n.IsFullyQualified() {
 		return nil, SourceRevision{}, model.Unqualified(n)
 	}
@@ -843,7 +849,7 @@ func ReadManifestSource(n model.Name) ([]byte, SourceRevision, error) {
 		return nil, SourceRevision{}, err
 	}
 
-	data, _, digest, err := readVerifiedManifest(p, root)
+	data, _, digest, err := readVerifiedManifestLocked(p, root)
 	return data, SourceRevision{n, digest}, err
 }
 
@@ -1321,6 +1327,16 @@ func WriteManifest(name model.Name, config Layer, layers []Layer) error {
 // WriteManifestWithMetadata stores a single runnable manifest with optional
 // runner and weight format metadata.
 func WriteManifestWithMetadata(name model.Name, config Layer, layers []Layer, runner, format string, sources ...SourceRevision) error {
+	return writeSingleManifest(context.Background(), name, config, layers, runner, format, false, sources...)
+}
+
+// WriteInstalledManifest publishes a finished import, unlike low-level
+// metadata writes which may intentionally describe a partial local store.
+func WriteInstalledManifest(ctx context.Context, name model.Name, config Layer, layers []Layer, runner, format string, sources ...SourceRevision) error {
+	return writeSingleManifest(ctx, name, config, layers, runner, format, true, sources...)
+}
+
+func writeSingleManifest(ctx context.Context, name model.Name, config Layer, layers []Layer, runner, format string, installed bool, sources ...SourceRevision) error {
 	m := Manifest{
 		SchemaVersion: 2,
 		MediaType:     MediaTypeManifest,
@@ -1335,7 +1351,10 @@ func WriteManifestWithMetadata(name model.Name, config Layer, layers []Layer, ru
 		return err
 	}
 
-	return writeManifestData(name, b.Bytes(), true, sources...)
+	if !installed {
+		return writeManifestData(name, b.Bytes(), true, sources...)
+	}
+	return publishInstalled(ctx, name, &m, b.Bytes(), "", sources)
 }
 
 // NewManifestReference returns a manifest-list entry that points at an existing
@@ -1370,16 +1389,44 @@ func WriteManifestData(name model.Name, data []byte) error {
 // A download pin may have been unavailable for a very large tensor set.
 // Other variants are intentionally allowed to remain remote.
 func WritePulledManifest(name model.Name, data []byte, selectedChild string) error {
-	if selectedChild == "" {
-		return WriteManifestData(name, data)
+	return WritePulledManifestContext(context.Background(), name, data, selectedChild)
+}
+
+// WritePulledManifestContext allows cancellation while checking local layers.
+func WritePulledManifestContext(ctx context.Context, name model.Name, data []byte, selectedChild string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if len(data) > MaxMetadataBytes {
+		return ErrMetadataTooLarge
+	}
+	m, err := parseManifest(data)
+	if err != nil {
+		return err
+	}
+	return publishInstalled(ctx, name, m, data, selectedChild, nil)
+}
+
+func publishInstalled(ctx context.Context, name model.Name, m *Manifest, data []byte, selectedChild string, sources []SourceRevision) error {
 	if !name.IsFullyQualified() {
 		return model.Unqualified(name)
 	}
+	if len(data) > MaxMetadataBytes {
+		return ErrMetadataTooLarge
+	}
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
-	if _, err := readManifestBlob(selectedChild); err != nil {
-		return fmt.Errorf("verify selected manifest before publication: %w", err)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := verifySourcesLocked(sources); err != nil {
+		return err
+	}
+	if err := checkInstalledLocked(ctx, m, selectedChild); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return writeManifestDataLocked(name, data, true)
 }
@@ -1393,17 +1440,23 @@ func WriteManifestDataPreserveLegacy(name model.Name, data []byte) error {
 // WriteManifestList stores a manifest list referencing refs under name. It
 // returns the digest of the stored manifest-list document blob.
 func WriteManifestList(name model.Name, refs []Manifest, sources ...SourceRevision) (string, error) {
-	return writeManifestList(name, refs, false, sources...)
+	return WriteManifestListContext(context.Background(), name, refs, sources...)
+}
+
+// WriteManifestListContext publishes a local list after checking each source
+// revision and its files. Lists with no named sources may contain remote refs.
+func WriteManifestListContext(ctx context.Context, name model.Name, refs []Manifest, sources ...SourceRevision) (string, error) {
+	return writeManifestList(ctx, name, refs, false, sources...)
 }
 
 // WriteManifestListPreserveLegacy stores a manifest list while keeping any
 // legacy named manifest for the same model in place as a downgrade anchor. It
 // returns the digest of the stored manifest-list document blob.
 func WriteManifestListPreserveLegacy(name model.Name, refs []Manifest) (string, error) {
-	return writeManifestList(name, refs, true)
+	return writeManifestList(context.Background(), name, refs, true)
 }
 
-func writeManifestList(name model.Name, refs []Manifest, preserveLegacy bool, sources ...SourceRevision) (string, error) {
+func writeManifestList(ctx context.Context, name model.Name, refs []Manifest, preserveLegacy bool, sources ...SourceRevision) (string, error) {
 	parent := Manifest{
 		SchemaVersion: 2,
 		MediaType:     MediaTypeManifestList,
@@ -1420,14 +1473,27 @@ func writeManifestList(name model.Name, refs []Manifest, preserveLegacy bool, so
 		return "", ErrMetadataTooLarge
 	}
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	if len(sources) > 0 {
+		parsed, err := parseManifest(data)
+		if err != nil {
+			return "", err
+		}
+		if err := publishInstalled(ctx, name, parsed, data, "", sources); err != nil {
+			return "", err
+		}
+		return digest, nil
+	}
 	// Resolve locally available children before switching the name, under
 	// the pruning lock. A partial list may still refer to absent variants.
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
-	if err := verifySourcesLocked(sources); err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if _, err := referencedBlobDigestsForData(digest, data); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	return digest, writeManifestDataLocked(name, data, !preserveLegacy)
@@ -1445,6 +1511,13 @@ func WriteManifestCopy(src, dst model.Name, snapshot, prepared []byte) error {
 	if !dst.IsFullyQualified() {
 		return model.Unqualified(dst)
 	}
+	if len(prepared) > MaxMetadataBytes {
+		return ErrMetadataTooLarge
+	}
+	m, err := parseManifest(prepared)
+	if err != nil {
+		return err
+	}
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
 	path, root, err := resolveManifestPath(src)
@@ -1457,6 +1530,9 @@ func WriteManifestCopy(src, dst model.Name, snapshot, prepared []byte) error {
 	}
 	if !bytes.Equal(current, snapshot) {
 		return ErrCopySourceChanged
+	}
+	if err := checkInstalledLocked(context.Background(), m, ""); err != nil {
+		return err
 	}
 	return writeManifestDataLocked(dst, prepared, true)
 }
@@ -1519,13 +1595,37 @@ func writeManifestDataLocked(name model.Name, data []byte, removeLegacy bool) er
 // manifest blobs named by manifestDigests appended as layers. The extra layers
 // exist only so a pre-manifest-list daemon's garbage collector, which retains
 // just the digests listed by legacy manifests, cannot delete the manifest
-// blobs during a downgrade.
+// blobs during a downgrade. The first digest identifies the published parent.
 func WriteLegacyAnchor(name model.Name, mf *Manifest, manifestDigests ...string) error {
+	if !name.IsFullyQualified() {
+		return model.Unqualified(name)
+	}
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	// Creating the anchor is a separate step after publication. Never
+	// recreate a deleted tag or shadow a replacement from a later writer.
+	if len(manifestDigests) > 0 {
+		path, err := V2PathForName(name)
+		if err != nil {
+			return err
+		}
+		root, err := V2Path()
+		if err != nil {
+			return err
+		}
+		_, _, current, err := readVerifiedManifestLocked(path, root)
+		if err != nil {
+			return err
+		}
+		if !SameDigest(current, manifestDigests[0]) {
+			return fmt.Errorf("model changed before downgrade anchor publication: %s", name.DisplayShortest())
+		}
+	}
 	data, err := legacyAnchorData(mf, manifestDigests...)
 	if err != nil {
 		return err
 	}
-	return WriteLegacyManifestData(name, data)
+	return writeLegacyManifestDataLocked(name, data)
 }
 
 func legacyAnchorData(mf *Manifest, manifestDigests ...string) ([]byte, error) {
@@ -1568,7 +1668,10 @@ func WriteLegacyManifestData(name model.Name, data []byte) error {
 
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
+	return writeLegacyManifestDataLocked(name, data)
+}
 
+func writeLegacyManifestDataLocked(name model.Name, data []byte) error {
 	name = normalizeLogicalName(name)
 	if !legacyManifestPathSupported(name) {
 		return nil

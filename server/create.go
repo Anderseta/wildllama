@@ -1086,7 +1086,7 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := manifest.WriteManifestWithMetadata(name, *configLayer, layers, runner, format, sources...); err != nil {
+	if err := manifest.WriteInstalledManifest(ctx, name, *configLayer, layers, runner, format, sources...); err != nil {
 		return err
 	}
 
@@ -1204,7 +1204,7 @@ func createManifestList(ctx context.Context, r api.CreateRequest, name model.Nam
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	parentDigest, err := manifest.WriteManifestList(name, manifests, sources...)
+	parentDigest, err := manifest.WriteManifestListContext(ctx, name, manifests, sources...)
 	if err != nil {
 		return err
 	}

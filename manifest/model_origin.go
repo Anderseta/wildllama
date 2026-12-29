@@ -55,6 +55,12 @@ func ModelOrigin(name model.Name) string {
 }
 
 func SetModelOrigin(name model.Name, record ModelOriginRecord) error {
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	return setModelOriginLocked(name, record)
+}
+
+func setModelOriginLocked(name model.Name, record ModelOriginRecord) error {
 	origin := model.ParseName(record.Source)
 	if !name.IsValid() || !origin.IsValid() || !origin.LocalName().EqualFold(name.LocalName()) {
 		return errors.New("invalid model origin")
@@ -66,8 +72,6 @@ func SetModelOrigin(name model.Name, record ModelOriginRecord) error {
 	if len(data) > maxModelOriginBytes {
 		return errors.New("model origin is too large")
 	}
-	manifestStoreMu.Lock()
-	defer manifestStoreMu.Unlock()
 	path := modelOriginPath(name)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
@@ -107,35 +111,45 @@ func LocalizeModelNames() (int, error) {
 	count := 0
 	for source := range all {
 		target := source.LocalName()
-		if source.EqualFold(target) {
+		if SameLogicalName(source, target) {
 			continue
 		}
-		data, err := ReadManifestData(source)
-		if err != nil {
-			return count, err
-		}
-		if existing, err := ReadManifestData(target); err == nil {
-			if !bytes.Equal(data, existing) {
-				return count, fmt.Errorf("local model name conflict: %s", target.DisplayShortest())
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return count, err
-		}
-		record := ReadModelOrigin(source)
-		record.Source = source.DisplayShortest()
-		if err := SetModelOrigin(target, record); err != nil {
-			return count, err
-		}
-		if err := WriteManifestData(target, data); err != nil {
-			return count, err
-		}
-		manifestStoreMu.Lock()
-		err = removeNamedManifestPaths(source)
-		manifestStoreMu.Unlock()
-		if err != nil {
+		if err := localizeModelName(source, target); err != nil {
 			return count, err
 		}
 		count++
 	}
 	return count, nil
+}
+
+func localizeModelName(source, target model.Name) error {
+	// Recheck both names under the same lock as publication and removal.
+	// Otherwise a concurrent pull can be overwritten or unlinked.
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	data, _, err := readManifestSourceLocked(source)
+	if err != nil {
+		return err
+	}
+	existing, _, err := readManifestSourceLocked(target)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if err := writeManifestDataLocked(target, data, true); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	case !bytes.Equal(data, existing):
+		return fmt.Errorf("local model name conflict: %s", target.DisplayShortest())
+	}
+	// An identical tag may already have a downgrade anchor and a more
+	// specific download origin. Both names share the local origin key.
+	record := ReadModelOrigin(target)
+	if record.Source == "" || existing == nil {
+		record.Source = source.DisplayShortest()
+		if err := setModelOriginLocked(target, record); err != nil {
+			return err
+		}
+	}
+	return removeNamedManifestPaths(source)
 }

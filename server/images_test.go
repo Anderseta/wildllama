@@ -588,6 +588,21 @@ func TestCopyModelNarrowsManifestListToLocalChildren(t *testing.T) {
 		return n
 	}
 
+	t.Run("copy to same public name keeps remote children", func(t *testing.T) {
+		src := writeList("registry.ollama.ai/library/narrow-alias:latest", []manifest.Manifest{localRef, absentRef})
+		dst := model.ParseName("ollama.com/library/narrow-alias:latest")
+		before, err := manifest.ReadManifestData(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warning, err := CopyModel(src, dst); err != nil || warning != "" {
+			t.Errorf("alias copy: %q %v", warning, err)
+		}
+		if current, err := manifest.ReadManifestData(src); err != nil || !bytes.Equal(current, before) {
+			t.Errorf("self-copy changed source list: %s %v", current, err)
+		}
+	})
+
 	t.Run("drops absent children and warns", func(t *testing.T) {
 		src := writeList("library/narrow-src:latest", []manifest.Manifest{localRef, absentRef})
 		dst := model.ParseName("library/narrow-dst:latest")

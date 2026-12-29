@@ -102,7 +102,7 @@ func NewSafetensorsManifestWriter(opts SafetensorsManifestOptions) ManifestWrite
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		return manifest.WriteManifestWithMetadata(name, configLayer, manifestLayers, manifest.RunnerMLX, manifest.FormatSafetensors)
+		return manifest.WriteInstalledManifest(ctx, name, configLayer, manifestLayers, manifest.RunnerMLX, manifest.FormatSafetensors)
 	}
 }
 

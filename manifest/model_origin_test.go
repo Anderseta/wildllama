@@ -49,3 +49,35 @@ func TestLocalizeModelNamesRejectsConflictingContent(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalizeModelNamesKeepsPublishedOriginAndAnchor(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	source := model.ParseName("hf.co/Author/Model:Q8")
+	target := source.LocalName()
+	record := ModelOriginRecord{Source: "huggingface.co/Author/Model:Q8"}
+	data := mustMarshal(t, Manifest{SchemaVersion: 2})
+	for _, n := range []model.Name{source, target} {
+		if err := WriteManifestData(n, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := WriteLegacyManifestData(target, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetModelOrigin(target, record); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := LocalizeModelNames(); count != 1 || err != nil {
+		t.Fatalf("localize: %d %v", count, err)
+	}
+	if got := ModelOrigin(target); got != record.Source {
+		t.Errorf("existing origin changed to %s", got)
+	}
+	path, err := LegacyPathForName(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("removed existing anchor: %v", err)
+	}
+}

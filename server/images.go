@@ -958,7 +958,9 @@ func CopyModel(src, dst model.Name) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if src.Filepath() == dst.Filepath() {
+	// Public registry aliases share a local tag. Narrowing a list in a
+	// self-copy would otherwise discard its not-yet-downloaded variants.
+	if manifest.SameLogicalName(src, dst) {
 		return "", nil
 	}
 	return publishModelCopy(src, dst, data)
@@ -1431,7 +1433,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := manifest.WritePulledManifest(n.LocalName(), manifestData, selectedChildDigest); err != nil {
+	if err := manifest.WritePulledManifestContext(ctx, n.LocalName(), manifestData, selectedChildDigest); err != nil {
 		slog.Info(fmt.Sprintf("couldn't write manifest for %s", n.DisplayShortest()))
 		return err
 	}
@@ -1801,7 +1803,7 @@ func pullWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := manifest.WritePulledManifest(n.LocalName(), manifestData, selectedChild); err != nil {
+	if err := manifest.WritePulledManifestContext(ctx, n.LocalName(), manifestData, selectedChild); err != nil {
 		return err
 	}
 	if err := manifest.SetModelOrigin(n.LocalName(), manifest.ModelOriginRecord{
