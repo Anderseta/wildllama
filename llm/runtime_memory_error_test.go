@@ -25,7 +25,7 @@ func TestPrefillStateFollowsNativeLaunch(t *testing.T) {
 	r.launch.opts.NumUbatch = 64
 	r.launch.opts.HostKVRecovery = true
 	r.launch.opts.OriginalUbatch = new(int)
-	if got := r.PrefillState(); got != (PrefillState{Microbatch: 32, HostKV: true, Reduced: true}) {
+	if got := r.PrefillState(); got != (PrefillState{Batch: 32, Microbatch: 32, HostKV: true, Reduced: true}) {
 		t.Fatalf("launch limits lost: %+v", got)
 	}
 	r.launch.decision = true

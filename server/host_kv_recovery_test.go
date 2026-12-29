@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
@@ -172,5 +173,82 @@ func TestHostKVPlacementIsReusedUntilUnload(t *testing.T) {
 	req.opts.NumBatch++
 	if r.matchesRequestLocked(req) {
 		t.Fatal("a profile change must still reload")
+	}
+}
+
+type recoveringKVRunner struct {
+	kvTestRunner
+	context int
+}
+
+func (r *recoveringKVRunner) ContextLength() int { return r.context }
+func (r *recoveringKVRunner) RuntimeMemory() api.RuntimeMemory {
+	return api.RuntimeMemory{KVCapacityBytes: 2 << 30, GPU: api.RuntimeMemoryBuffers{KVBytes: 1 << 30}}
+}
+func (*recoveringKVRunner) PrefillState() llm.PrefillState {
+	return llm.PrefillState{Batch: 256, Microbatch: 256}
+}
+
+func TestRecoveryKeepsAutomaticContextForNextTurn(t *testing.T) {
+	t.Setenv("WILDLLAMA_KV_HOST_MIB", "2048")
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "0")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s := &Server{sched: InitScheduler(ctx)}
+	s.sched.getSystemInfoFn = func() ml.SystemInfo { return ml.SystemInfo{FreeMemory: 8 << 30} }
+	opts := api.DefaultOptions()
+	opts.NumCtx = 65536
+	m := &Model{}
+	// The first load already reduced an automatic context to fit.
+	current := &recoveringKVRunner{context: 32768}
+	failure := errors.New("KV growth: cannot commit 10240 cells within GPU and host memory budgets")
+	recover := s.hostKVRecovery(m, &opts, nil, nil, func() {}, nil)
+	done := make(chan error, 1)
+	go func() {
+		_, err := recover(ctx, current, failure)
+		done <- err
+	}()
+	select {
+	case req := <-s.sched.pendingReqCh:
+		if req.opts.NumBatch != 256 || !req.numBatchAuto {
+			t.Errorf("recovery lost the constrained automatic batch: batch=%d auto=%t", req.opts.NumBatch, req.numBatchAuto)
+		}
+		req.applyAutomaticGenerationBatch(true, 32768, 1<<30, 16<<30, ml.FlashAttentionEnabled, nil)
+		if req.opts.NumBatch != 256 {
+			t.Errorf("recovery enlarged a constrained batch after memory exhaustion: %d", req.opts.NumBatch)
+		}
+		if !req.opts.HostKVRecovery || req.opts.NumCtx != current.context {
+			t.Fatalf("incorrect replay context: %+v", req.opts.Runner)
+		}
+		loaded := &runnerRef{llama: &recoveringKVRunner{context: current.context}, Options: &req.opts, numCtxAuto: req.numCtxAuto, numBatchAuto: req.numBatchAuto}
+		loaded.model.Store(m)
+		req.successCh <- loaded
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		next := &LlmRequest{model: m, opts: opts, numCtxAuto: true, numBatchAuto: true}
+		if !loaded.matchesRequestLocked(next) {
+			t.Error("next turn discarded the recovered automatic context")
+		}
+		next.numBatchAuto = false
+		if loaded.matchesRequestLocked(next) {
+			t.Error("an explicit larger batch reused the recovered batch")
+		}
+		next.numBatchAuto = true
+		next.numCtxAuto = false
+		if loaded.matchesRequestLocked(next) {
+			t.Error("an explicit larger context reused the recovered context")
+		}
+		next.opts.HostKVRecovery, next.numCtxAuto = true, true
+		if loaded.matchesRequestLocked(next) {
+			t.Error("recovery reused a different context than the one used to prepare the prompt")
+		}
+		if _, _, _, _, _, ok := req.reduceAutoNumCtxForLoadOOM(nil, llm.DraftPlan{}, 1, true, ml.SystemInfo{}, nil, req.opts); ok {
+			t.Error("recovery truncated an already prepared prompt")
+		}
+	case err := <-done:
+		t.Fatal("recovery failed to request a reload", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }

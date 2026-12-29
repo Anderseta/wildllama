@@ -579,7 +579,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
-	recovery := s.hostKVRecovery(m, opts, req.KeepAlive, req.Shift, releaseLease)
+	recovery := s.hostKVRecovery(m, opts, req.KeepAlive, req.Shift, releaseLease, req.Options)
 	checkpointLoaded := time.Now()
 
 	// load the model
@@ -1008,8 +1008,7 @@ func (s *Server) systemOneLlamaServer(c *gin.Context, m *Model, req decision.Req
 func (s *Server) SystemOneHandler(c *gin.Context) {
 	// TODO(parthsareen): Check token limits before copying state and schema into
 	// each question's prompt. Non-Kev models retain the 64 KiB byte cap until then.
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<20)
-	body, err := io.ReadAll(c.Request.Body)
+	body, err := consumeDecisionBody(c, 32<<20)
 	var req decision.Request
 	if err == nil {
 		err = json.Unmarshal(body, &req)
@@ -1733,12 +1732,8 @@ func (s *Server) PushHandler(c *gin.Context) {
 		return
 	}
 
-	var mname string
-	if req.Model != "" {
-		mname = req.Model
-	} else if req.Name != "" {
-		mname = req.Name
-	} else {
+	mname := cmp.Or(req.Model, req.Name)
+	if mname == "" {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "model is required"})
 		return
 	}
@@ -1906,13 +1901,14 @@ func (s *Server) DeleteHandler(c *gin.Context) {
 		return
 	}
 
-	modelRef, err := parseDeleteModelRef(cmp.Or(r.Model, r.Name))
+	requestedModel := cmp.Or(r.Model, r.Name)
+	modelRef, err := parseDeleteModelRef(requestedModel)
 	if err != nil {
 		switch {
 		case errors.Is(err, errConflictingModelSource):
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		case errors.Is(err, model.ErrUnqualifiedName):
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("name %q is invalid", cmp.Or(r.Model, r.Name))})
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("name %q is invalid", requestedModel)})
 		default:
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		}
@@ -1921,7 +1917,7 @@ func (s *Server) DeleteHandler(c *gin.Context) {
 
 	n, err := getExistingName(modelRef.Name)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("model '%s' not found", cmp.Or(r.Model, r.Name))})
+		c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("model '%s' not found", requestedModel)})
 		return
 	}
 
@@ -1939,7 +1935,7 @@ func (s *Server) DeleteHandler(c *gin.Context) {
 	if err != nil {
 		switch {
 		case os.IsNotExist(err):
-			c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("model '%s' not found", cmp.Or(r.Model, r.Name))})
+			c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("model '%s' not found", requestedModel)})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		}
@@ -1974,11 +1970,8 @@ func (s *Server) ShowHandler(c *gin.Context) {
 		return
 	}
 
-	if req.Model != "" {
-		// noop
-	} else if req.Name != "" {
-		req.Model = req.Name
-	} else {
+	req.Model = cmp.Or(req.Model, req.Name)
+	if req.Model == "" {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "model is required"})
 		return
 	}
@@ -3117,9 +3110,15 @@ func (s *Server) webExperimentalProxyHandler(c *gin.Context, proxyPath, disabled
 	// Responses API key); it must not be sent to the web-search service.
 	c.Request.Header.Del("Authorization")
 
+	limit := s.requestAdmission().limits.BodyBytes
+	if c.Request.ContentLength > limit {
+		c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "web request exceeds the request body limit"})
+		return
+	}
+	defer limitRequestUpload(c, limit)()
 	body, err := readRequestBody(c.Request)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.AbortWithStatusJSON(compatibilityBodyStatus(err), gin.H{"error": err.Error()})
 		return
 	}
 
@@ -3141,7 +3140,7 @@ func (s *Server) WhoamiHandler(c *gin.Context) {
 	}
 
 	client := api.NewClient(u, http.DefaultClient)
-	user, err := client.Whoami(c)
+	user, err := client.Whoami(c.Request.Context())
 	if err != nil {
 		var authErr api.AuthorizationError
 		if errors.As(err, &authErr) && authErr.StatusCode == http.StatusUnauthorized {
@@ -3204,7 +3203,7 @@ func (s *Server) SignoutHandler(c *gin.Context) {
 	}
 
 	client := api.NewClient(u, http.DefaultClient)
-	err = client.Disconnect(c, encKey)
+	err = client.Disconnect(c.Request.Context(), encKey)
 	if err != nil {
 		var authError api.AuthorizationError
 		if errors.As(err, &authError) {
@@ -3685,7 +3684,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
-	recovery := s.hostKVRecovery(m, opts, req.KeepAlive, req.Shift, releaseLease)
+	recovery := s.hostKVRecovery(m, opts, req.KeepAlive, req.Shift, releaseLease, req.Options)
 	checkpointLoaded := time.Now()
 
 	if len(req.Messages) == 0 {

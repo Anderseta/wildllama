@@ -43,7 +43,7 @@ func hostKVFits(mem api.RuntimeMemory, system ml.SystemInfo, limit string) bool 
 	return available > saturatingMemorySum(required, 768<<20)
 }
 
-func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Duration, shift *bool, release context.CancelFunc) recoverHostKV {
+func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Duration, shift *bool, release context.CancelFunc, requestOpts map[string]any) recoverHostKV {
 	return func(ctx context.Context, current llm.LlamaServer, err error) (llm.LlamaServer, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -63,14 +63,26 @@ func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Dura
 		if policyErr != nil || policy.Exclusive || !ok {
 			return nil, err
 		}
-		fallback, changed := prefillMemoryRecovery(*opts, err, reporter.RuntimeMemory(), s.sched.getSystemInfoFn(), limit, reporter.PrefillState())
+		live := reporter.PrefillState()
+		fallback, changed := prefillMemoryRecovery(*opts, err, reporter.RuntimeMemory(), s.sched.getSystemInfoFn(), limit, live)
 		if !changed {
 			return nil, err
 		}
-		fallback.NumCtx = current.ContextLength()
+		if effective := current.ContextLength(); effective > 0 {
+			fallback.NumCtx = effective
+		}
+		numCtxAuto := usesAutomaticNumCtx(m, requestOpts)
+		numBatchAuto := usesAutomaticNumBatch(m, requestOpts) && !shouldApplyEmbeddingBatchDefault(m, requestOpts)
+		if numBatchAuto && live.Batch > 0 {
+			// The original request still holds the default, even when the
+			// scheduler constrained the actual launch to a smaller batch.
+			fallback.NumBatch = min(fallback.NumBatch, live.Batch)
+		}
 		release() // the scheduler can now reclaim this request's original GPU runner
-		slog.Info("recovering prefill after memory exhaustion", "model", m.Name, "context", fallback.NumCtx, "host_kv", fallback.HostKVRecovery, "microbatch", fallback.NumUbatch)
-		next, _, _, loadErr := s.acquireInferenceRunner(ctx, m, fallback, keepAlive, false, false, shift)
+		slog.Info("recovering prefill after memory exhaustion", "model", m.Name, "context", fallback.NumCtx, "host_kv", fallback.HostKVRecovery, "batch", fallback.NumBatch, "microbatch", fallback.NumUbatch)
+		// Keep the fitted window on this replay and its automatic origin for
+		// later turns. Otherwise the next turn reloads the failed placement.
+		next, _, _, loadErr := s.acquireInferenceRunner(ctx, m, fallback, keepAlive, numCtxAuto, numBatchAuto, shift)
 		if loadErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

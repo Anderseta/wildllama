@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/middleware"
 )
 
@@ -363,8 +364,51 @@ func (s *Server) inferenceGuard() gin.HandlerFunc {
 	}
 }
 
+// Only allocate a full wire buffer once the request has a memory
+// reservation. Unknown lengths and very large uploads still grow on demand.
+func canBufferInference(c *gin.Context) bool {
+	r := c.Request
+	if r.Body == nil || r.ContentLength <= 0 || r.ContentLength > 64<<20 {
+		return false
+	}
+	if _, buffered := r.Body.(*streamio.BufferedBody); buffered {
+		return false
+	}
+	_, reserved := c.Get("wildllama_reservation")
+	return reserved
+}
+
+// consumeDecisionBody also supports direct handler calls without the
+// compatibility middleware. Apply the same limit to decoded zstd requests.
+func consumeDecisionBody(c *gin.Context, limit int64) ([]byte, error) {
+	r := c.Request
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	if body, ok := r.Body.(*streamio.BufferedBody); ok {
+		data := body.Take()
+		if int64(len(data)) > limit {
+			return nil, &http.MaxBytesError{Limit: limit}
+		}
+		return data, nil
+	}
+	if r.Body == nil {
+		return nil, io.EOF
+	}
+	return io.ReadAll(streamio.ContextReader{Ctx: r.Context(), R: http.MaxBytesReader(c.Writer, r.Body, limit)})
+}
+
 func bindInferenceJSON(c *gin.Context, value any) bool {
-	err := middleware.BindInferenceJSON(c, value)
+	var err error
+	// Avoid repeatedly growing the JSON decoder for native requests with
+	// long histories or inline images. Rewritten compatibility requests
+	// have their own buffers and may differ from the original wire size.
+	if r := c.Request; r.ContentLength >= 4096 && strings.HasPrefix(r.URL.Path, "/api/") && canBufferInference(c) {
+		_, err = readReservedBody(r)
+	}
+	if err == nil {
+		err = middleware.BindInferenceJSON(c, value)
+	}
 	if err == nil {
 		// The entire original JSON (including trailing whitespace) has now
 		// been validated. Only unwrap the transparent request logger. A

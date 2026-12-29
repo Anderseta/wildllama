@@ -27,31 +27,6 @@ import (
 // maxDecompressedBodySize limits the size of a decompressed request body
 const maxDecompressedBodySize = 20 << 20
 
-// These bytes are only needed while the native handler decodes the converted
-// request. Release them on the last successful read, even if the JSON decoder
-// never asks for EOF and the HTTP request stays open during a long generation.
-type convertedRequestBody []byte
-
-func newConvertedRequestBody(data []byte) *convertedRequestBody {
-	body := convertedRequestBody(data)
-	return &body
-}
-
-func (b *convertedRequestBody) Read(p []byte) (int, error) {
-	if len(*b) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(p, *b)
-	if n == len(*b) {
-		*b = nil
-	} else {
-		*b = (*b)[n:]
-	}
-	return n, nil
-}
-
-func (*convertedRequestBody) Close() error { return nil }
-
 type BaseWriter struct {
 	gin.ResponseWriter
 	frames       eventFrameWriter
@@ -523,12 +498,12 @@ func RetrieveMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		name := ModelPathName(c)
 		var b bytes.Buffer
-		if err := json.NewEncoder(&b).Encode(api.ShowRequest{Name: name}); err != nil {
+		if err := json.NewEncoder(&b).Encode(api.ShowRequest{Model: name}); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
 
-		c.Request.Body = newConvertedRequestBody(b.Bytes())
+		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		w := &RetrieveWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},
@@ -562,7 +537,7 @@ func CompletionsMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = newConvertedRequestBody(b.Bytes())
+		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		w := &CompleteWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
@@ -613,7 +588,7 @@ func EmbeddingsMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = newConvertedRequestBody(b.Bytes())
+		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		w := &EmbedWriter{
 			BaseWriter:     BaseWriter{ResponseWriter: c.Writer},
@@ -655,7 +630,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = newConvertedRequestBody(b.Bytes())
+		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		w := &ChatWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
@@ -1359,7 +1334,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = newConvertedRequestBody(b.Bytes())
+		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		suffix := rand.Text()
 		responseID := "resp_" + suffix
@@ -1531,7 +1506,7 @@ func TranscriptionMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		c.Request.Body = newConvertedRequestBody(b.Bytes())
+		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 		c.Request.ContentLength = int64(b.Len())
 		c.Request.Header.Set("Content-Type", "application/json")
 

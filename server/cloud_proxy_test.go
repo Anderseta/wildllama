@@ -1,14 +1,21 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/ollama/ollama/middleware"
 )
 
 func TestModelRoutingInspectsTheLastExactKey(t *testing.T) {
@@ -42,6 +49,83 @@ func BenchmarkModelRoutingWithHistory(b *testing.B) {
 		if name, ok := extractModelField(body); !ok || name != "local" {
 			b.Fatal(name)
 		}
+	}
+}
+
+func BenchmarkAdmittedCompatibilityInput(b *testing.B) {
+	data := bytes.Repeat([]byte("x"), 2<<20)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Request.ContentLength = int64(len(data))
+	c.Set("wildllama_reservation", &inferenceReservation{})
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		c.Request.Body = io.NopCloser(bytes.NewReader(data))
+		got, err := readCompatibilityBody(c)
+		if err != nil || len(got) != len(data) {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkAdmittedCompatibilityBinding(b *testing.B) {
+	data := []byte(`{"model":"local","prompt":"` + strings.Repeat("x", 2<<20) + `"}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/completions", nil)
+	c.Request.ContentLength = int64(len(data))
+	c.Set("wildllama_reservation", &inferenceReservation{})
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		c.Request.Body = io.NopCloser(bytes.NewReader(data))
+		if _, err := readCompatibilityBody(c); err != nil {
+			b.Fatal(err)
+		}
+		var request struct {
+			Model  string
+			Prompt string
+		}
+		if err := middleware.BindInferenceJSON(c, &request); err != nil || len(request.Prompt) != 2<<20 {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestCompatibilityRequestChecksFinalRead(t *testing.T) {
+	end := errors.New("lost connection")
+	for _, tc := range []struct {
+		name string
+		body io.Reader
+		want error
+	}{
+		{"short", strings.NewReader("ab"), io.ErrUnexpectedEOF},
+		{"long", strings.NewReader("abcd"), errUploadSize},
+		{"disconnect", io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(end)), end},
+		{"last read EOF", iotest.DataErrReader(strings.NewReader("abc")), nil},
+		{"cancelled", strings.NewReader("abc"), context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", tc.body)
+			c.Request.ContentLength = 3
+			c.Set("wildllama_reservation", &inferenceReservation{})
+			if tc.want == context.Canceled {
+				cancel()
+			}
+			data, err := readCompatibilityBody(c)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("want %v, got %q, %v", tc.want, data, err)
+			}
+			if tc.want == nil {
+				again, err := readCompatibilityBody(c)
+				if err != nil || string(again) != "abc" || &data[0] != &again[0] {
+					t.Fatal("did not preserve buffered data", err)
+				}
+			}
+		})
 	}
 }
 
@@ -380,51 +464,43 @@ func TestBuildCloudSignatureChallengePreservesMalformedQuery(t *testing.T) {
 	}
 }
 
-func TestJSONLFramingResponseWriter_SplitsCoalescedLines(t *testing.T) {
-	rec := &chunkRecorder{header: http.Header{}}
-	w := &jsonlFramingResponseWriter{ResponseWriter: rec}
-
-	payload := []byte("{\"a\":1}\n{\"b\":2}\n")
-	if n, err := w.Write(payload); err != nil {
-		t.Fatalf("write failed: %v", err)
-	} else if n != len(payload) {
-		t.Fatalf("write byte count mismatch: got %d want %d", n, len(payload))
-	}
-
-	if err := w.FlushPending(); err != nil {
-		t.Fatalf("FlushPending failed: %v", err)
-	}
-
-	if len(rec.chunks) != 2 {
-		t.Fatalf("expected 2 framed writes, got %d", len(rec.chunks))
-	}
-	if got := string(rec.chunks[0]); got != `{"a":1}` {
-		t.Fatalf("first chunk mismatch: got %q", got)
-	}
-	if got := string(rec.chunks[1]); got != `{"b":2}` {
-		t.Fatalf("second chunk mismatch: got %q", got)
+func TestProxyJSONLinesAcrossReads(t *testing.T) {
+	errLost := errors.New("lost connection")
+	for _, tc := range []struct {
+		name    string
+		src     io.Reader
+		records []string
+		want    error
+	}{
+		{"combined", strings.NewReader("{\"a\":1}\n{\"b\":2}\n"), []string{`{"a":1}`, `{"b":2}`}, nil},
+		{"trailing", iotest.OneByteReader(strings.NewReader(" \r\n {\"a\":1}\n {\"b\":2}")), []string{`{"a":1}`, `{"b":2}`}, nil},
+		{"disconnect", io.MultiReader(strings.NewReader("{\"done\":false}\n{\"done\":true}"), iotest.ErrReader(errLost)), []string{`{"done":false}`}, errLost},
+		{"oversized", strings.NewReader(strings.Repeat("x", 8<<20)), nil, bufio.ErrTooLong},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &chunkRecorder{header: http.Header{}}
+			err := copyProxyJSONLines(rec, tc.src)
+			if !errors.Is(err, tc.want) || len(rec.chunks) != len(tc.records) {
+				t.Fatalf("got %d frames, %v; expected %d, %v", len(rec.chunks), err, len(tc.records), tc.want)
+			}
+			for i, want := range tc.records {
+				if got := string(rec.chunks[i]); got != want {
+					t.Errorf("frame %d = %q, want %q", i, got, want)
+				}
+			}
+		})
 	}
 }
 
-func TestJSONLFramingResponseWriter_FlushPendingWritesTrailingLine(t *testing.T) {
-	rec := &chunkRecorder{header: http.Header{}}
-	w := &jsonlFramingResponseWriter{ResponseWriter: rec}
+type proxyShortWriter struct{ *chunkRecorder }
 
-	if _, err := w.Write([]byte("{\"a\":1")); err != nil {
-		t.Fatalf("write failed: %v", err)
-	}
-	if len(rec.chunks) != 0 {
-		t.Fatalf("expected no writes before newline/flush, got %d", len(rec.chunks))
-	}
+func (proxyShortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 
-	if err := w.FlushPending(); err != nil {
-		t.Fatalf("FlushPending failed: %v", err)
-	}
-	if len(rec.chunks) != 1 {
-		t.Fatalf("expected 1 write after FlushPending, got %d", len(rec.chunks))
-	}
-	if got := string(rec.chunks[0]); got != `{"a":1` {
-		t.Fatalf("trailing chunk mismatch: got %q", got)
+func TestProxyDetectsShortWrites(t *testing.T) {
+	for _, copyResponse := range []func(http.ResponseWriter, io.Reader) error{copyProxyResponseBody, copyProxyJSONLines} {
+		if err := copyResponse(proxyShortWriter{&chunkRecorder{}}, strings.NewReader("{}\n")); !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("got %v", err)
+		}
 	}
 }
 

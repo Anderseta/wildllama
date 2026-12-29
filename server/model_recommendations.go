@@ -225,7 +225,7 @@ func (c *modelRecommendationsCache) refresh(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		body, _ := streamio.ReadPrefix(resp.Body, 2048)
 		return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if len(resp.Header.Values("Content-Range")) != 0 {

@@ -17,6 +17,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/openai"
 )
 
@@ -64,13 +65,13 @@ func testIntPtr(v int) *int {
 
 func TestConvertedRequestBodyReleasesConsumedJSON(t *testing.T) {
 	data := []byte(`{"model":"local"}`)
-	reader := newConvertedRequestBody(data)
+	reader := streamio.NewBufferedBody(data)
 	first := make([]byte, 3)
 	if n, err := reader.Read(first); n != len(first) || err != nil || !bytes.Equal(first, data[:3]) {
 		t.Fatal("first read", n, err)
 	}
 	last := make([]byte, len(data)-3)
-	if n, err := reader.Read(last); err != nil || n != len(last) || !bytes.Equal(last, data[3:]) || *reader != nil {
+	if n, err := reader.Read(last); err != nil || n != len(last) || !bytes.Equal(last, data[3:]) || reader.Bytes() != nil {
 		t.Fatal("last read retained the request buffer or changed bytes", n, err)
 	}
 	if n, err := reader.Read(last); n != 0 || err != io.EOF {

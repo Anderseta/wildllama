@@ -11,6 +11,7 @@ type RuntimeMemoryReporter interface {
 // PrefillState describes the loaded runner. A follow-up request can use a
 // recovered runner even though its profile still has the original settings.
 type PrefillState struct {
+	Batch      int
 	Microbatch int
 	HostKV     bool
 	Reduced    bool
@@ -21,6 +22,7 @@ func (s *llamaServerRunner) PrefillState() PrefillState {
 	state := PrefillState{HostKV: opts.HostKVRecovery, Reduced: opts.OriginalUbatch != nil}
 	// Only causal generation can shrink its physical batch independently.
 	if !s.launch.decision && !s.launch.embedding {
+		state.Batch = opts.NumBatch
 		state.Microbatch = physicalGenerationBatch(opts)
 	}
 	return state

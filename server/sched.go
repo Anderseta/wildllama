@@ -1177,7 +1177,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			// one device. A previous automatic promotion may have been based
 			// on a different set of devices before an eviction.
 			placementOpts := deviceOpts
-			if completion && req.numBatchAuto {
+			if completion && req.canFitBatch() {
 				placementOpts.NumBatch = llamaServerGenerationBatchDefault
 			}
 			estimatedBatch, batchMemory := llm.LlamaServerBatch(f, placementOpts, completion)
@@ -1503,11 +1503,25 @@ iGPUScan:
 	return false
 }
 
+// A replay already has a prepared prompt and a known memory constraint.
+// Keep both automatic origins for later turns, but do not refit this replay.
+func (req *LlmRequest) recoveringPrefill() bool {
+	return req.opts.HostKVRecovery || req.opts.OriginalUbatch != nil
+}
+
+func (req *LlmRequest) canFitContext() bool {
+	return req.numCtxAuto && !req.recoveringPrefill()
+}
+
+func (req *LlmRequest) canFitBatch() bool {
+	return req.numBatchAuto && !req.recoveringPrefill()
+}
+
 func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, draft llm.DraftPlan, numParallel int, completion bool, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, launchOpts api.Options) (oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch int, ok bool) {
 	if policy, err := api.ResolveGPUExecution(req.opts); err != nil || policy.Exclusive {
 		return 0, 0, 0, 0, 0, false
 	}
-	if !req.numCtxAuto {
+	if !req.canFitContext() {
 		return 0, 0, 0, 0, 0, false
 	}
 
@@ -1575,7 +1589,7 @@ const (
 )
 
 func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveCtx int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) {
-	if !completion || !req.numBatchAuto {
+	if !completion || !req.canFitBatch() {
 		return
 	}
 
@@ -2277,10 +2291,10 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 		optsExisting.OriginalUbatch = nil
 	}
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
-	if runner.numCtxAuto && req.numCtxAuto {
+	if runner.numCtxAuto && req.canFitContext() {
 		optsNew.NumCtx = optsExisting.NumCtx
 	}
-	if runner.numBatchAuto && req.numBatchAuto {
+	if runner.numBatchAuto && req.canFitBatch() {
 		optsNew.NumBatch = optsExisting.NumBatch
 	}
 	if runner.useMMapAuto && optsNew.UseMMap == nil {

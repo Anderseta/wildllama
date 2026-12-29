@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http/httptest"
@@ -11,7 +12,57 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
+	"github.com/ollama/ollama/internal/streamio"
 )
+
+func TestBindBufferedInferenceJSON(t *testing.T) {
+	type request struct {
+		Model  string `json:"model" binding:"required"`
+		Option any    `json:"option"`
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/", nil)
+	bind := func(data string) (request, error) {
+		t.Helper()
+		b := streamio.NewBufferedBody([]byte(data))
+		c.Request.Body = b
+		var dst request
+		err := BindInferenceJSON(c, &dst)
+		if b.Bytes() != nil {
+			t.Fatal("request still holds the consumed JSON")
+		}
+		return dst, err
+	}
+	for _, bad := range []string{`{}`, `null`, `{"model":`, `{"model":"a"} {}`, `{"model":"a"}null`} {
+		if _, err := bind(bad); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+	if _, err := bind(" \t\n"); !errors.Is(err, io.EOF) {
+		t.Fatal("expected missing body", err)
+	}
+	got, err := bind(`{"model":"x","model":"last","option":42} `)
+	if err != nil || got.Model != "last" || got.Option != float64(42) {
+		t.Fatal(got, err)
+	}
+	previous := binding.EnableDecoderUseNumber
+	t.Cleanup(func() { binding.EnableDecoderUseNumber = previous })
+	binding.EnableDecoderUseNumber = true
+	got, err = bind(`{"model":"x","option":12345678901234567890}`)
+	if err != nil || got.Option != json.Number("12345678901234567890") {
+		t.Fatal("lost number precision", got, err)
+	}
+}
+
+func TestStrictBufferedBodyStillRejectsUnknownFields(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/", nil)
+	c.Request.Body = streamio.NewBufferedBody([]byte(`{"unknown":1}`))
+	if err := BindStrictJSONObject(c, &struct{}{}); err == nil {
+		t.Fatal("strict JSON accepted an unknown field")
+	}
+}
 
 func TestBindInferenceJSONChecksEndOfInput(t *testing.T) {
 	var buf bytes.Buffer

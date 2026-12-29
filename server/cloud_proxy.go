@@ -21,7 +21,9 @@ import (
 
 	"github.com/ollama/ollama/auth"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/format"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/version"
@@ -80,10 +82,8 @@ func cloudPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 			return
 		}
 
-		// TODO(drifkin): Avoid full-body buffering here for model detection.
-		// A future optimization can parse just enough JSON to read "model" (and
-		// optionally short-circuit cloud-disabled explicit-cloud requests) while
-		// preserving raw passthrough semantics.
+		// Preserve duplicate keys and the original request for downstream
+		// adapters. Model detection needs the last occurrence of the key.
 		body, err := readCompatibilityBody(c)
 		if err != nil {
 			c.JSON(compatibilityBodyStatus(err), gin.H{"error": err.Error()})
@@ -220,22 +220,12 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	copyProxyResponseHeaders(c.Writer.Header(), resp.Header)
 	c.Status(resp.StatusCode)
 
-	var bodyWriter http.ResponseWriter = c.Writer
-	var framedWriter *jsonlFramingResponseWriter
-	// TEMP(drifkin): only needed on the cloud-proxied first leg of Anthropic
-	// web_search fallback (which is a path we're removing soon). Local
-	// /v1/messages writes one JSON value per streamResponse callback directly
-	// into WebSearchAnthropicWriter, but this proxy copy loop may coalesce
-	// multiple jsonl records into one Write.  WebSearchAnthropicWriter currently
-	// unmarshals one JSON value per Write.
+	// WebSearchAnthropicWriter expects exactly one complete native event
+	// per write, independent of where HTTP splits the response.
 	if path == "/api/chat" && resp.StatusCode == http.StatusOK && c.GetBool(cloudWebSearchOrchestrationKey) {
-		framedWriter = &jsonlFramingResponseWriter{ResponseWriter: c.Writer}
-		bodyWriter = framedWriter
-	}
-
-	err = copyProxyResponseBody(bodyWriter, resp.Body)
-	if err == nil && framedWriter != nil {
-		err = framedWriter.FlushPending()
+		err = copyProxyJSONLines(c.Writer, resp.Body)
+	} else {
+		err = copyProxyResponseBody(c.Writer, resp.Body)
 	}
 	if err != nil {
 		ctxErr := c.Request.Context().Err()
@@ -293,19 +283,6 @@ func marshalNoHTMLEscape(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-// A request can pass through compaction, model detection and a protocol
-// adapter before inference. Share the bytes already buffered for inspection.
-type bufferedRequestBody struct {
-	*bytes.Reader
-	data []byte
-}
-
-func newBufferedRequestBody(data []byte) *bufferedRequestBody {
-	return &bufferedRequestBody{Reader: bytes.NewReader(data), data: data}
-}
-
-func (*bufferedRequestBody) Close() error { return nil }
-
 func isZstdJSON(r *http.Request) bool {
 	switch r.URL.Path {
 	case "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/messages", "/v1/systemone", "/v1/responses", "/v1/responses/compact":
@@ -326,7 +303,13 @@ func compatibilityBodyStatus(err error) int {
 // Responses compaction and cloud dispatch inspect the same JSON. Decompress
 // it once and release decoder buffers before handing it off to inference.
 func readCompatibilityBody(c *gin.Context) ([]byte, error) {
+	if err := c.Request.Context().Err(); err != nil {
+		return nil, err
+	}
 	if !isZstdJSON(c.Request) {
+		if canBufferInference(c) {
+			return readReservedBody(c.Request)
+		}
 		return readRequestBody(c.Request)
 	}
 	limit := int64(maxDecompressedBodySize)
@@ -355,25 +338,40 @@ func readCompatibilityBody(c *gin.Context) ([]byte, error) {
 }
 
 func resetCompatibilityBody(r *http.Request, body []byte) {
-	r.Body = newBufferedRequestBody(body)
+	r.Body = streamio.NewBufferedBody(body)
 	r.ContentLength = int64(len(body))
 	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+}
+
+// For admitted requests with known wire size, fill a single allocation.
+func readReservedBody(r *http.Request) ([]byte, error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	body := make([]byte, r.ContentLength)
+	if err := streamio.ReadExact(streamio.ContextReader{Ctx: r.Context(), R: r.Body}, body); err == streamio.ErrExcessLength {
+		return nil, errUploadSize
+	} else if err != nil {
+		return nil, err
+	}
+	r.Body = streamio.NewBufferedBody(body)
+	return body, nil
 }
 
 func readRequestBody(r *http.Request) ([]byte, error) {
 	if r.Body == nil {
 		return nil, nil
 	}
-	if buffered, ok := r.Body.(*bufferedRequestBody); ok {
-		return buffered.data[len(buffered.data)-buffered.Len():], nil
+	if buffered, ok := r.Body.(*streamio.BufferedBody); ok {
+		return buffered.Bytes(), nil
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(streamio.ContextReader{Ctx: r.Context(), R: r.Body})
 	if err != nil {
 		return nil, err
 	}
 
-	r.Body = newBufferedRequestBody(body)
+	r.Body = streamio.NewBufferedBody(body)
 	return body, nil
 }
 
@@ -591,10 +589,12 @@ func copyProxyResponseBody(dst http.ResponseWriter, src io.Reader) error {
 	buf := make([]byte, 32*1024)
 
 	for {
-		n, err := src.Read(buf)
+		n, err := streamio.ReadSome(src, buf)
 		if n > 0 {
-			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
+			if written, writeErr := dst.Write(buf[:n]); writeErr != nil {
 				return writeErr
+			} else if written != n {
+				return io.ErrShortWrite
 			}
 			if canFlush {
 				// TODO(drifkin): Consider conditional flushing so non-streaming
@@ -612,53 +612,26 @@ func copyProxyResponseBody(dst http.ResponseWriter, src io.Reader) error {
 	}
 }
 
-type jsonlFramingResponseWriter struct {
-	http.ResponseWriter
-	pending []byte
-}
-
-func (w *jsonlFramingResponseWriter) Flush() {
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
-}
-
-func (w *jsonlFramingResponseWriter) Write(p []byte) (int, error) {
-	w.pending = append(w.pending, p...)
-	if err := w.flushCompleteLines(); err != nil {
-		return len(p), err
-	}
-	return len(p), nil
-}
-
-func (w *jsonlFramingResponseWriter) FlushPending() error {
-	trailing := bytes.TrimSpace(w.pending)
-	w.pending = nil
-	if len(trailing) == 0 {
-		return nil
-	}
-
-	_, err := w.ResponseWriter.Write(trailing)
-	return err
-}
-
-func (w *jsonlFramingResponseWriter) flushCompleteLines() error {
-	for {
-		newline := bytes.IndexByte(w.pending, '\n')
-		if newline < 0 {
-			return nil
-		}
-
-		line := bytes.TrimSpace(w.pending[:newline])
-		w.pending = w.pending[newline+1:]
+// Match the native event limit and release each line before reading the next.
+// A transport failure never turns a partial final line into a model response.
+func copyProxyJSONLines(dst http.ResponseWriter, src io.Reader) error {
+	flusher, canFlush := dst.(http.Flusher)
+	scanner := streamio.NewLineScanner(src, 4096, 8*format.MegaByte)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
 		}
-
-		if _, err := w.ResponseWriter.Write(line); err != nil {
+		if n, err := dst.Write(line); err != nil {
 			return err
+		} else if n != len(line) {
+			return io.ErrShortWrite
+		}
+		if canFlush {
+			flusher.Flush()
 		}
 	}
+	return scanner.Err()
 }
 
 func isHopByHopHeader(name string) bool {

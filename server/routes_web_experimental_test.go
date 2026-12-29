@@ -15,6 +15,23 @@ import (
 	"github.com/ollama/ollama/version"
 )
 
+func TestWebExperimentalRespectsBodyBudget(t *testing.T) {
+	t.Setenv("WILDLLAMA_MAX_REQUEST_BYTES", "4")
+	s := &Server{}
+	for _, path := range []string{"/api/web_search", "/api/web_fetch"} {
+		for _, length := range []int64{5, -1} {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString("     "))
+			c.Request.ContentLength = length
+			s.webExperimentalProxyHandler(c, path, "test")
+			if w.Code != http.StatusRequestEntityTooLarge {
+				t.Errorf("%s length %d got %d", path, length, w.Code)
+			}
+		}
+	}
+}
+
 type webExperimentalUpstreamCapture struct {
 	path   string
 	body   string

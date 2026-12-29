@@ -16,6 +16,7 @@ import (
 	"github.com/ollama/ollama/api"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/modelref"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/logutil"
 )
 
@@ -832,7 +833,7 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 			return
 		}
 
-		c.Request.Body = newConvertedRequestBody(b.Bytes())
+		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		messageID := anthropic.GenerateMessageID()
 

@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -40,6 +42,20 @@ func decodeRequestJSON(c *gin.Context, dst any, strict bool) error {
 	}
 	if c.Request.Body == nil {
 		return io.EOF
+	}
+	// Only already-validated transports and locally converted requests
+	// have a complete buffer. Unmarshal those bytes directly instead of
+	// growing another decoder buffer large enough for the whole prompt.
+	if body, ok := c.Request.Body.(*streamio.BufferedBody); ok && !strict &&
+		!binding.EnableDecoderUseNumber && !binding.EnableDecoderDisallowUnknownFields {
+		data := body.Take()
+		if len(bytes.TrimLeft(data, " \t\r\n")) == 0 {
+			return io.EOF
+		}
+		if err := json.Unmarshal(data, dst); err != nil {
+			return err
+		}
+		return c.Request.Context().Err()
 	}
 	decoder := streamio.NewDecoder(c.Request.Body)
 	if binding.EnableDecoderUseNumber {

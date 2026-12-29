@@ -624,7 +624,7 @@ func (c *modelShowCache) doCloudJSON(ctx context.Context, method, path string, p
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		data, _ := streamio.ReadPrefix(resp.Body, 64<<10)
 		return modelShowStatusError(resp, data)
 	}
 	if len(resp.Header.Values("Content-Range")) != 0 {
