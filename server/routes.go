@@ -1796,16 +1796,26 @@ func (s *Server) PushHandler(c *gin.Context) {
 }
 
 // getExistingModelForRunner first tries the model retained by a loaded runner.
-// That model was built from checked manifest bytes; the link check only confirms
-// the name still selects its parent digest. Legacy manifests and cache misses
-// use a full manifest read and selection below.
+// A link to a standalone manifest pins the selected model. For lists a
+// previously missing child can become available under the very same link.
 func (s *Server) getExistingModelForRunner(name, runner string) (*Model, error) {
 	n := model.ParseName(name)
 	if s.sched != nil && n.IsValid() && !manifest.IsDigestReferenceName(n) {
 		for _, loaded := range s.sched.loadedModelsForName(n, runner) {
-			if manifest.NamedManifestPointsToDigest(model.ParseName(loaded.Name), loaded.Digest) {
-				return loaded, nil
+			canonical := model.ParseName(loaded.Name)
+			if !manifest.NamedManifestPointsToDigest(canonical, loaded.Digest) {
+				continue
 			}
+			if loaded.selectedDigest() != loaded.Digest {
+				// Recheck selection without decoding the model config,
+				// template and GGUF metadata again on a warm hit.
+				current, err := manifest.ParseNamedManifestForRunner(canonical, runner)
+				if err != nil || current.Digest() != loaded.Digest ||
+					current.SelectedDigest() != loaded.ManifestDigest || current.SelectedRunner() != loaded.Runner {
+					continue
+				}
+			}
+			return loaded, nil
 		}
 	}
 
@@ -2104,6 +2114,17 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+	var variants []manifest.Manifest
+	if !manifest.IsDigestReferenceName(name) {
+		variants, err = mf.LocalVariants()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return modelInfoForManifest(req, name, mf, variants)
+}
+
+func modelInfoForManifest(req api.ShowRequest, name model.Name, mf *manifest.Manifest, variants []manifest.Manifest) (*api.ShowResponse, error) {
 	m, err := modelFromManifest(name, mf)
 	if err != nil {
 		return nil, err
@@ -2175,7 +2196,7 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 
 	// Only a manifest list has a separate selected child and runner summaries.
 	if mf.SelectedDigest() != mf.Digest() {
-		resp.Manifests, err = manifestSummariesForShow(name, mf.SelectedDigest())
+		resp.Manifests, err = manifestSummariesForShow(variants, mf)
 		if err != nil {
 			return nil, err
 		}

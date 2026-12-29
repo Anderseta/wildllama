@@ -57,6 +57,7 @@ type Manifest struct {
 	digest         string
 	selectedDigest string
 	selectedRunner string
+	listEntries    []Manifest
 	name           model.Name
 	parsedConfig   *model.ConfigV2
 }
@@ -209,6 +210,49 @@ func (m *Manifest) SelectedRunner() string {
 		return m.selectedRunner
 	}
 	return m.Runner
+}
+
+// LocalVariants resolves the installed entries of a named list in their
+// original order. Each variant retains the parent's revision and file info.
+// A standalone model has no list entries.
+func (m *Manifest) LocalVariants() ([]Manifest, error) {
+	var variants []Manifest
+	for _, entry := range m.listEntries {
+		child, ok, err := ResolveManifestReference(entry)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		child.selectedDigest = child.digest
+		child.selectedRunner = canonicalRunner(entry.Runner)
+		child.digest, child.fi, child.filepath, child.name = m.digest, m.fi, m.filepath, m.name
+		variants = append(variants, *child)
+	}
+	return variants, nil
+}
+
+// LocalRevision includes the availability of referenced variants. Pulling a
+// second runner can change both the default choice and the runner summaries
+// without replacing the named list. Inline children are always available.
+func (m *Manifest) LocalRevision() (string, error) {
+	var missing strings.Builder
+	for i, entry := range m.listEntries {
+		if !entry.isReference() || entry.digest == m.SelectedDigest() {
+			continue
+		}
+		path, err := BlobsPath(entry.BlobDigest())
+		if err != nil {
+			return "", err
+		}
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			fmt.Fprintf(&missing, "/%d", i)
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return m.digest + missing.String(), nil
 }
 
 func (m *Manifest) BlobDigest() string {
@@ -869,6 +913,7 @@ func parseManifestData(name model.Name, path string, fi os.FileInfo, digest stri
 		child.fi = fi
 		child.digest = digest
 		child.selectedDigest = selectedDigest
+		child.listEntries = m.Manifests
 		child.name = name
 		return child, nil
 	}

@@ -747,7 +747,7 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 		ShortName:      n.DisplayShortest(),
 		Digest:         mf.Digest(),
 		ManifestDigest: manifestDigest,
-		Runner:         mf.Runner,
+		Runner:         mf.SelectedRunner(),
 		Template:       template.DefaultTemplate,
 	}
 

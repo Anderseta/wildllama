@@ -676,7 +676,7 @@ func (key modelShowLocalKey) currentDigest() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return mf.Digest(), nil
+	return mf.LocalRevision()
 }
 
 func modelShowCloudKeyForModel(modelName string, verbose bool) modelShowCloudKey {

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -63,50 +62,18 @@ func resolveLocalShowManifestChild(child manifest.Manifest) (*manifest.Manifest,
 	return manifest.ResolveManifestReference(child)
 }
 
-func manifestSummariesForShow(name model.Name, selectedDigest string) ([]api.ManifestSummary, error) {
-	if manifest.IsDigestReferenceName(name) {
-		return nil, nil
-	}
-
-	data, err := manifest.ReadManifestData(name)
-	if err != nil {
-		return nil, err
-	}
-
-	var parent manifest.Manifest
-	if err := json.Unmarshal(data, &parent); err != nil {
-		return nil, err
-	}
-	if parent.MediaType != manifest.MediaTypeManifestList {
-		return nil, nil
-	}
-	if selectedDigest != "" && !strings.HasPrefix(selectedDigest, "sha256:") && !strings.HasPrefix(selectedDigest, "sha256-") {
-		selectedDigest = "sha256:" + selectedDigest
-	}
-
-	summaries := make([]api.ManifestSummary, 0, len(parent.Manifests))
-	for _, child := range parent.Manifests {
-		resolved, ok, err := resolveLocalShowManifestChild(child)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		digest, err := manifest.ChildManifestDigest(child)
-		if err != nil {
-			return nil, err
-		}
-
-		runner, err := normalizeRunner(resolved.Runner)
+func manifestSummariesForShow(variants []manifest.Manifest, selected *manifest.Manifest) ([]api.ManifestSummary, error) {
+	summaries := make([]api.ManifestSummary, 0, len(variants))
+	for _, child := range variants {
+		runner, err := normalizeRunner(child.SelectedRunner())
 		if err != nil {
 			return nil, err
 		}
 		summaries = append(summaries, api.ManifestSummary{
-			Digest:   digest,
+			Digest:   "sha256:" + child.SelectedDigest(),
 			Runner:   runner,
-			Format:   resolved.Format,
-			Selected: manifest.SameDigest(digest, selectedDigest),
+			Format:   child.Format,
+			Selected: child.SelectedDigest() == selected.SelectedDigest() && child.SelectedRunner() == selected.SelectedRunner(),
 		})
 	}
 	// Only report manifests when there is a real choice: a single-child list
@@ -172,23 +139,18 @@ func GetAllManifestsInfo(req api.ShowRequest) (*api.ShowManifestsResponse, error
 	}
 	req.Model = name.String()
 
-	data, err := manifest.ReadManifestData(name)
+	mf, err := manifest.ParseNamedManifest(name)
 	if err != nil {
 		return nil, err
 	}
 
-	var parent manifest.Manifest
-	if err := json.Unmarshal(data, &parent); err != nil {
+	variants, err := mf.LocalVariants()
+	if err != nil {
 		return nil, err
 	}
 
-	if parent.MediaType != manifest.MediaTypeManifestList {
-		resp, err := GetModelInfo(req)
-		if err != nil {
-			return nil, err
-		}
-
-		mf, err := manifest.ParseNamedManifestForRunner(name, "")
+	if mf.SelectedDigest() == mf.Digest() {
+		resp, err := modelInfoForManifest(req, name, mf, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -202,47 +164,32 @@ func GetAllManifestsInfo(req api.ShowRequest) (*api.ShowManifestsResponse, error
 		}, nil
 	}
 
-	resolvedChildren := make([]manifest.Manifest, 0, len(parent.Manifests))
 	resp := &api.ShowManifestsResponse{
-		Manifests: make([]api.ShowManifest, 0, len(parent.Manifests)),
+		Manifests: make([]api.ShowManifest, 0, len(variants)),
 	}
-	for _, child := range parent.Manifests {
-		resolved, ok, err := resolveLocalShowManifestChild(child)
+	for i := range variants {
+		child := &variants[i]
+		if child.SelectedRunner() == "" {
+			return nil, fmt.Errorf("manifest list child %q is missing runner metadata", child.SelectedDigest())
+		}
+		runner, err := normalizeRunner(child.SelectedRunner())
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			continue
-		}
-		if resolved.Runner == "" {
-			return nil, fmt.Errorf("manifest list child %q is missing runner metadata", resolved.BlobDigest())
-		}
-		runner, err := normalizeRunner(resolved.Runner)
-		if err != nil {
-			return nil, err
-		}
-		resolved.Runner = runner
-
-		resolvedChildren = append(resolvedChildren, *resolved)
-
-		childResp, err := GetModelInfo(api.ShowRequest{
-			Model:   req.Model,
-			Runner:  resolved.Runner,
-			System:  req.System,
-			Verbose: req.Verbose,
-			Options: req.Options,
-		})
+		// Read this exact child. Selecting again by runner can return the
+		// first child twice when the list contains two variants for one runner.
+		childResp, err := modelInfoForManifest(req, name, child, variants)
 		if err != nil {
 			return nil, err
 		}
 
 		resp.Manifests = append(resp.Manifests, api.ShowManifest{
-			Runner:       resolved.Runner,
+			Runner:       runner,
 			ShowResponse: *childResp,
 		})
 	}
 
-	resp.License, err = collectManifestLicenseText(resolvedChildren)
+	resp.License, err = collectManifestLicenseText(variants)
 	if err != nil {
 		return nil, err
 	}
