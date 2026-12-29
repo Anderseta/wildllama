@@ -342,6 +342,13 @@ func TestGPUFreeMemoryForDevices(t *testing.T) {
 	}
 }
 
+func startRecoveryProbe(s *Scheduler, runner *runnerRef) <-chan struct{} {
+	wait := s.prepareVRAMRecovery(runner, nil)
+	done := make(chan struct{})
+	go func() { defer close(done); wait() }()
+	return done
+}
+
 func TestVRAMRecoveryRejectsDecreaseAndUnrelatedGPU(t *testing.T) {
 	a := ml.DeviceID{Library: "CUDA", ID: "0"}
 	b := ml.DeviceID{Library: "CUDA", ID: "1"}
@@ -367,7 +374,7 @@ func TestVRAMRecoveryRejectsDecreaseAndUnrelatedGPU(t *testing.T) {
 		return []ml.DeviceInfo{{DeviceID: a, FreeMemory: 1800}, {DeviceID: b, FreeMemory: 10000}}
 	}
 	runner := &runnerRef{gpus: []ml.DeviceID{a}, discreteGPUs: true, vramSize: 1000}
-	finished := s.waitForVRAMRecovery(runner, nil)
+	finished := startRecoveryProbe(s, runner)
 	for want := 1; want <= 3; want++ {
 		select {
 		case got := <-queries:
@@ -398,7 +405,7 @@ func TestVRAMRecoveryBaselineUsesTimeout(t *testing.T) {
 		return nil
 	}
 	runner := &runnerRef{gpus: []ml.DeviceID{{Library: "CUDA", ID: "0"}}, discreteGPUs: true, vramSize: 1000}
-	finished := s.waitForVRAMRecovery(runner, nil)
+	finished := startRecoveryProbe(s, runner)
 	select {
 	case <-finished:
 	case <-time.After(time.Second):
@@ -436,7 +443,7 @@ func TestRecoveryWaitsForLiveGPUAllocation(t *testing.T) {
 				return []ml.DeviceInfo{{DeviceID: a, FreeMemory: x}, {DeviceID: b, FreeMemory: y}}
 			}
 			r := &runnerRef{llama: &mockLlm{vramSize: tc.live, vramByGPU: tc.perGPU}, vramSize: tc.loaded, discreteGPUs: true, gpus: tc.devices}
-			<-s.waitForVRAMRecovery(r, nil)
+			<-startRecoveryProbe(s, r)
 			if probes != 3 {
 				t.Fatalf("expected full release on third sample, got %d samples", probes)
 			}
@@ -450,7 +457,7 @@ func TestVRAMRecoveryStopsAtShutdown(t *testing.T) {
 	s := InitScheduler(ctx)
 	s.waitForRecovery = 2 * time.Second
 	s.getGpuFn = func(ctx context.Context, _ []ml.FilteredRunnerDiscovery) []ml.DeviceInfo { return nil }
-	finished := s.waitForVRAMRecovery(&runnerRef{gpus: []ml.DeviceID{{ID: "0", Library: "CUDA"}}, discreteGPUs: true, vramSize: 10}, nil)
+	finished := startRecoveryProbe(s, &runnerRef{gpus: []ml.DeviceID{{ID: "0", Library: "CUDA"}}, discreteGPUs: true, vramSize: 10})
 	stop()
 	select {
 	case <-finished:

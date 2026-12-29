@@ -96,7 +96,8 @@ type Scheduler struct {
 	activeActivity    *runnerActivityEntry
 	activeStatus      *loadedModel
 	loaded            map[string]*runnerRef
-	recovering        *runnerRef // removed from loaded, still waiting for the driver to release VRAM
+	closing           chan struct{} // the completion loop still owns a backend outside the registry
+	recovering        *runnerRef    // removed from loaded, still waiting for the driver to release VRAM
 	loadedSnapshot    atomic.Pointer[loadedRunnerSnapshot]
 	preparingActivity atomic.Pointer[runnerActivityEntry]
 	imageGate         atomic.Pointer[imageGPUGate]
@@ -474,6 +475,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			runner := s.loaded[pendingKey]
 			loadedCount := len(s.loaded)
 			placement := s.loadedSnapshot.Load()
+			closing := s.closing
 			recovering := s.recovering
 			var runnersSnapshot []ml.FilteredRunnerDiscovery
 			if runner == nil && pending.opts.NumGPU != 0 {
@@ -511,6 +513,15 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					}
 					continue // the runner unloaded between its health check and reservation
 				}
+			} else if closing != nil {
+				// Close can still be saving a checkpoint or releasing host
+				// buffers. Wait without holding the registry or losing cancellation.
+				select {
+				case <-ctx.Done():
+				case <-pending.ctx.Done():
+				case <-closing:
+				}
+				continue
 			} else if recovering != nil && pending.opts.NumGPU != 0 {
 				// A timer or a cancelled caller can leave a GPU retiring without
 				// the pending loop waiting on its eviction. Let the driver's
@@ -733,11 +744,10 @@ func (s *Scheduler) unloadExpiredRunner(runner *runnerRef) {
 	} else if runner != runnerToUnload {
 		// A late event belongs to the old instance, even if the PID was reused.
 		slog.Debug("orphaned runner shutting down", "orphan", runner, "loaded", runnerToUnload)
-		runner.unload()
 		s.loadedMu.Unlock()
+		runner.unload()
 		runner.refMu.Unlock()
 	} else {
-		slog.Debug("starting background wait for VRAM recovery", "runner", runner)
 		runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(s.loaded))
 		for _, r := range s.loaded {
 			runnersSnapshot = append(runnersSnapshot, r)
@@ -745,16 +755,23 @@ func (s *Scheduler) unloadExpiredRunner(runner *runnerRef) {
 		// Publishing the new registry removes this runner before the driver
 		// returns its memory. Media admission must wait for that interval too.
 		s.imageLoads.Add(1)
-		finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
-		runner.unload()
+		s.closing = make(chan struct{})
 		delete(s.loaded, runner.modelKey)
 		if runner.discreteGPUs {
 			s.recovering = runner
 		}
 		s.publishLoadedSnapshotLocked()
 		s.loadedMu.Unlock()
-		slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
-		<-finished
+
+		// Keep refMu as the fence for waitForUnload, but never block the
+		// registry on driver discovery, checkpoint I/O or process shutdown.
+		waitForRecovery := s.prepareVRAMRecovery(runner, runnersSnapshot)
+		runner.unload()
+		s.loadedMu.Lock()
+		close(s.closing)
+		s.closing = nil
+		s.loadedMu.Unlock()
+		waitForRecovery()
 		if runner.discreteGPUs {
 			s.loadedMu.Lock()
 			s.recovering = nil
@@ -2288,26 +2305,20 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 // exits, so we have to keep checking until we see the available memory recover,
 // otherwise subsequent model loads will get far less layers loaded or worse
 // case, may completely fall back to CPU mode.
-// This routine must be called before the runner unloads so it can establish
-// a before and after GPU memory allocation.  The returned channel
-// will be notified when we're done waiting, or have timed out and should
-// proceed anyway
-func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.FilteredRunnerDiscovery) chan any {
-	finished := make(chan any, 1)
-
+// Take the baseline before unloading. Run the returned wait only after
+// Close returns, so the backend never receives a probe during shutdown.
+func (s *Scheduler) prepareVRAMRecovery(runner *runnerRef, runners []ml.FilteredRunnerDiscovery) func() {
 	// CPU, Metal and iGPUs don't need checking, so no waiting required
 	if len(runner.gpus) == 0 || !runner.discreteGPUs ||
 		(len(runner.gpus) == 1 && runner.gpus[0].Library == "Metal") {
-		finished <- struct{}{}
 		slog.Debug("no need to wait for VRAM recovery", "runner", runner)
-		return finished
+		return func() {}
 	}
 	start := time.Now()
 	parent := s.lifetime
 	if parent == nil {
 		parent = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(parent, s.waitForRecovery)
 	devices := runner.gpus
 	// KV growth, projector unloads and expert caches change the footprint
 	// after startup. Read it once, before the backend can be closed.
@@ -2326,7 +2337,13 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 	}
 
 	// Establish a baseline before we unload
-	gpusBefore := s.getGpuFn(ctx, runners)
+	probe, cancelProbe := context.WithTimeout(parent, s.waitForRecovery)
+	gpusBefore := s.getGpuFn(probe, runners)
+	cancelProbe()
+	remaining := s.waitForRecovery - time.Since(start)
+	if remaining <= 0 || parent.Err() != nil {
+		return func() {}
+	}
 	if len(perDevice) > 0 {
 		// Discovery may refresh its returned slice in place.
 		gpusBefore = slices.Clone(gpusBefore)
@@ -2334,7 +2351,8 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 	freeMemoryBefore, baselineComplete := gpuFreeMemoryForDevices(gpusBefore, devices)
 	freeMemoryNow := freeMemoryBefore
 
-	go func() {
+	return func() {
+		ctx, cancel := context.WithTimeout(parent, remaining)
 		// typical convergence is 0.5-1.5s - If it takes too long to discover and converge, let the scheduler estimate VRAM usage
 		defer cancel()
 		ticker := time.NewTicker(250 * time.Millisecond)
@@ -2352,17 +2370,14 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 				if increased && recovered > memoryPercent(expected, 75) &&
 					recoveredOnEachDevice(gpusBefore, gpusNow, devices, perDevice) {
 					slog.Debug(fmt.Sprintf("gpu VRAM free memory converged after %0.2f seconds", time.Since(start).Seconds()), "free_before", format.HumanBytes2(freeMemoryBefore), "free_now", format.HumanBytes2(freeMemoryNow), "runner", runner)
-					finished <- struct{}{}
 					return
 				}
 			case <-ctx.Done():
 				slog.Debug("gpu VRAM usage didn't recover within timeout", "seconds", time.Since(start).Seconds(), "free_before", format.HumanBytes2(freeMemoryBefore), "free_now", format.HumanBytes2(freeMemoryNow), "runner", runner)
-				finished <- struct{}{}
 				return
 			}
 		}
-	}()
-	return finished
+	}
 }
 
 // Aggregate progress can hide an unreleased allocation on a different
@@ -2699,12 +2714,16 @@ func (s *Scheduler) unloadAllRunners() {
 	s.loadedMu.Lock()
 	loading := s.activeLoading
 	s.activeLoading, s.activeActivity, s.activeStatus = nil, nil, nil
+	closing := s.closing
 	retiring := s.loaded
 	s.loaded = make(map[string]*runnerRef)
 	s.publishLoadedSnapshotLocked()
 	s.loadedMu.Unlock()
 	s.loadMu.Unlock()
 
+	if closing != nil {
+		<-closing
+	}
 	if loading != nil {
 		slog.Debug("shutting down currently loading runner")
 		loading.Close()
