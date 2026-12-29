@@ -59,6 +59,19 @@ func TestGGUFSplitAliasesMustAgree(t *testing.T) {
 	}
 }
 
+func TestGGUFInvalidArchitectureIdentifier(t *testing.T) {
+	for _, arch := range []string{"llama\x00suffix", "llama\xff"} {
+		path := writeMetadataFixture(t, gguftest.KV{"general.architecture": arch}, nil)
+		_, err := gguf.ReadFileMetadata(path, 1)
+		require.ErrorIs(t, err, gguf.ErrUnsupported, "architecture %q", arch)
+		f, err := gguf.Open(path)
+		require.NoError(t, err)
+		_, err = f.CheckedTensorDataOffset()
+		require.NoError(t, f.Close())
+		require.ErrorIs(t, err, gguf.ErrUnsupported)
+	}
+}
+
 func TestGGUFInvalidMetadataNames(t *testing.T) {
 	for _, tc := range []struct{ key, tensor string }{
 		{"general.name\x00other", "weight"},

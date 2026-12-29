@@ -574,6 +574,35 @@ func TestReadFileMetadataRejectsMalformedValues(t *testing.T) {
 	}
 }
 
+func TestGGUFSecondarySplitAliasesUsePrimaryArchitecture(t *testing.T) {
+	for key, value := range map[string]int32{"split.count": 2, "split.no": 1, "split.tensors.count": 0} {
+		t.Run(key, func(t *testing.T) {
+			var layout SplitLayout
+			if err := layout.Check(&Metadata{values: map[string]Value{
+				"general.architecture": {value: "llama"}, "split.count": {value: uint16(2)}, "split.no": {value: uint16(0)},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			part := &Metadata{values: map[string]Value{
+				"split.count": {value: uint16(2)}, "split.no": {value: uint16(1)}, "split.tensors.count": {value: uint32(0)},
+				"llama." + key: {value: value},
+			}}
+			if err := layout.Check(part); err != nil {
+				t.Fatal(err)
+			}
+			part.values["llama."+key] = Value{value: value + 1}
+			if err := layout.Check(part); err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("conflicting %s accepted: %v", key, err)
+			}
+			// Manifest grouping may call Check directly on later parts.
+			part.values["general.architecture"] = Value{value: "llama"}
+			if err := layout.Check(part); err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("repeating general.architecture hid conflicting %s: %v", key, err)
+			}
+		})
+	}
+}
+
 func TestSplitRoutingWithoutRepeatedArchitecture(t *testing.T) {
 	var layout SplitLayout
 	if err := layout.Check(&Metadata{values: map[string]Value{

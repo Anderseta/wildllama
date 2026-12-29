@@ -306,6 +306,13 @@ func (f *File) readKeyValue() (KeyValue, error) {
 	if err != nil {
 		return KeyValue{}, err
 	}
+	// The architecture becomes the prefix of model-specific metadata keys.
+	// It must identify the same keys in Go, JSON and the native loader.
+	if key == "general.architecture" {
+		if arch, ok := value.(string); !ok || !validGGUFName(arch) {
+			return KeyValue{}, fmt.Errorf("%w invalid GGUF general.architecture", ErrUnsupported)
+		}
+	}
 
 	return KeyValue{
 		Key:   key,

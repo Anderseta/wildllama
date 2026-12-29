@@ -171,6 +171,11 @@ func (s *SplitLayout) Check(m *Metadata) error {
 	}
 	// A secondary file may repeat architecture-qualified keys without
 	// repeating general.architecture. Use the known model prefix in that case.
+	if s.architecture != "" {
+		if err := m.checkSplitAliases(s.architecture); err != nil {
+			return err
+		}
+	}
 	field := func(key string) KeyValue {
 		if s.architecture != "" {
 			return m.ExactKeyValue(s.architecture + "." + key)
@@ -234,10 +239,7 @@ func (s *SplitLayout) Check(m *Metadata) error {
 	return nil
 }
 
-// SplitCount distinguishes an absent split declaration from a malformed one.
-// A standalone file may omit the split fields or declare zero or one part.
-// Multi-part callers also check the index against the order of their files.
-func (m *Metadata) SplitCount() (uint64, error) {
+func (m *Metadata) checkSplitAliases(architecture string) error {
 	// Older writers qualified split keys with the architecture. A canonical
 	// declaration must not hide a contradictory or malformed legacy one.
 	for _, key := range [...]string{"split.count", "split.no", "split.tensors.count"} {
@@ -245,14 +247,24 @@ func (m *Metadata) SplitCount() (uint64, error) {
 		if !current.Valid() {
 			continue
 		}
-		legacy := m.ExactKeyValue(m.Architecture() + "." + key)
+		legacy := m.ExactKeyValue(architecture + "." + key)
 		if legacy.Valid() {
 			a, aOK := current.nonnegativeUint()
 			b, bOK := legacy.nonnegativeUint()
 			if !aOK || !bOK || a != b {
-				return 0, fmt.Errorf("conflicting GGUF keys %s and %s", key, legacy.Key)
+				return fmt.Errorf("conflicting GGUF keys %s and %s", key, legacy.Key)
 			}
 		}
+	}
+	return nil
+}
+
+// SplitCount distinguishes an absent split declaration from a malformed one.
+// A standalone file may omit the split fields or declare zero or one part.
+// Multi-part callers also check the index against the order of their files.
+func (m *Metadata) SplitCount() (uint64, error) {
+	if err := m.checkSplitAliases(m.Architecture()); err != nil {
+		return 0, err
 	}
 	count, ok := m.UintOK("split.count")
 	if (!ok && m.Has("split.count")) || count > math.MaxUint16 {
