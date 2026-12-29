@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 )
 
 func TestMuseGlimmerDraftAndWindowPlan(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
 	clearEstimateCacheEnvironment(t)
 	windows := make([]bool, 52)
 	for i := range windows {
@@ -398,6 +400,7 @@ func TestMusePackedTernaryDispatch(t *testing.T) {
 }
 
 func TestTernaryAssistantFits(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
 	estimate := ServerVRAMEstimate{Weights: 8750 << 20, KV: 320 << 20, Auxiliary: 500 << 20, Valid: true}
 	opts := api.DefaultOptions()
 	opts.NumBatch, opts.NumCtx = 512, 32768
@@ -417,7 +420,64 @@ func TestTernaryAssistantFits(t *testing.T) {
 	}
 }
 
+func TestTernaryDeviceHeadroom(t *testing.T) {
+	const mib = 1 << 20
+	opts := api.DefaultOptions()
+	opts.NumBatch, opts.NumGPU = 512, -1
+	opts.RunnerEnv = map[string]string{"LLAMA_ARG_UBATCH": ""}
+	estimate := ServerVRAMEstimate{Weights: 7000 * mib, Auxiliary: 256 * mib, Valid: true}
+	for _, tc := range []struct {
+		name                 string
+		total, free, reserve uint64
+		fit                  bool
+		ubatch               int
+	}{
+		{"exact fit", 8192, 8192, 424, true, 0},
+		{"below fit", 8192, 8192, 425, false, 0},
+		{"scratch limited", 8192, 8192, 1024, false, 384},
+		{"free exceeds total", 7168, 8192, 128, false, 256},
+		{"reserve exceeds free", 8192, 8192, 9000, false, 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(tc.reserve*mib, 10))
+			devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, TotalMemory: tc.total * mib, FreeMemory: tc.free * mib}}
+			if got := ternaryAssistantFits(estimate, devices, opts, 1, 53); got != tc.fit {
+				t.Errorf("assistant fit = %t, want %t", got, tc.fit)
+			}
+			if got := ternaryLaunchOptions(opts, devices, estimate.Weights); got.NumUbatch != tc.ubatch {
+				t.Errorf("physical batch = %d, want %d", got.NumUbatch, tc.ubatch)
+			}
+		})
+	}
+}
+
+func TestTernaryRunnerVRAMLimit(t *testing.T) {
+	const mib = 1 << 20
+	t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.Itoa(256*mib))
+	devices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, TotalMemory: 16384 * mib, FreeMemory: 12288 * mib}}
+	estimate := ServerVRAMEstimate{Weights: 7000 * mib, Auxiliary: 256 * mib, Valid: true}
+	for _, tc := range []struct {
+		limit, batch int
+		fit          bool
+	}{
+		{0, 0, true}, {7768, 0, true}, {7767, 0, false},
+		{7200, 384, false}, {7050, 256, false},
+	} {
+		opts := api.DefaultOptions()
+		opts.NumBatch, opts.NumGPU = 512, -1
+		opts.RunnerEnv = map[string]string{"LLAMA_ARG_UBATCH": ""}
+		opts.GPUVRAMLimitMiB = &tc.limit
+		if got := ternaryAssistantFits(estimate, devices, opts, 1, 53); got != tc.fit {
+			t.Errorf("limit %d MiB: assistant fit %t, want %t", tc.limit, got, tc.fit)
+		}
+		if got := ternaryLaunchOptions(opts, devices, estimate.Weights); got.NumUbatch != tc.batch {
+			t.Errorf("limit %d MiB: microbatch %d, want %d", tc.limit, got.NumUbatch, tc.batch)
+		}
+	}
+}
+
 func TestTernaryPhysicalBatch(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
 	const packed = 7251 << 20
 	t.Setenv("LLAMA_ARG_UBATCH", "")
 	t.Setenv("LLAMA_ARG_BATCH", "")

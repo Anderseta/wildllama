@@ -8,12 +8,17 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
 )
 
 // ValidateGPUExecution rejects conflicts before native loading can select a CPU
 // fallback. Native per-operator enforcement remains authoritative for computation.
 func ValidateGPUExecution(opts api.Options, gpus []ml.DeviceInfo, modelLayers uint64) error {
+	return validateGPUExecution(opts, gpus, modelLayers, false)
+}
+
+func validateGPUExecution(opts api.Options, gpus []ml.DeviceInfo, modelLayers uint64, hostExperts bool) error {
 	cfg, err := api.ResolveGPUExecution(opts)
 	if err != nil || !cfg.Exclusive {
 		return err
@@ -50,14 +55,41 @@ func ValidateGPUExecution(opts api.Options, gpus []ml.DeviceInfo, modelLayers ui
 		if err != nil {
 			return fmt.Errorf("invalid LLAMA_ARG_CPU_MOE: %w", err)
 		}
-		if cpuStorage {
-			cache, err := strconv.ParseUint(cacheSize, 10, 64)
-			if err != nil || cache == 0 {
-				return fmt.Errorf("gpu_exclusive with CPU-stored experts requires a positive LLAMA_ARG_MOE_CACHE_MIB for CUDA execution")
-			}
+		hostExperts = hostExperts || cpuStorage
+	}
+	if hostExperts {
+		cache, err := strconv.ParseUint(cacheSize, 10, 64)
+		if err != nil || cache == 0 {
+			return fmt.Errorf("gpu_exclusive with CPU-stored experts requires a positive LLAMA_ARG_MOE_CACHE_MIB for CUDA execution")
 		}
 	}
 	return nil
+}
+
+// --n-cpu-moe applies to a prefix of the block table. Some models start
+// with dense blocks, so a positive count alone does not prove host placement.
+func explicitHostExperts(opts api.Options, kv *gguf.Metadata) bool {
+	if kv.ExpertCount() == 0 {
+		return false
+	}
+	if all, _ := strconv.ParseBool(gpuNativeEnvironment(opts, "LLAMA_ARG_CPU_MOE")); all {
+		return true
+	}
+	n, err := strconv.ParseInt(gpuNativeEnvironment(opts, "LLAMA_ARG_N_CPU_MOE"), 10, 32)
+	if err != nil || n <= 0 {
+		return false
+	}
+	for name := range kv.TensorTypes() {
+		rest, ok := strings.CutPrefix(name, "blk.")
+		if !ok || !strings.HasSuffix(rest, "_exps.weight") {
+			continue
+		}
+		index, _, _ := strings.Cut(rest, ".")
+		if block, err := strconv.ParseUint(index, 10, 32); err == nil && block < uint64(n) {
+			return true
+		}
+	}
+	return false
 }
 
 func gpuNativeEnvironment(opts api.Options, key string) string {

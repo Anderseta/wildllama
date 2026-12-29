@@ -113,7 +113,7 @@ func (s *llamaServerRunner) RuntimeMemory() api.RuntimeMemory {
 	}
 	if result.LayersObserved && result.TotalLayers > 0 && result.GPULayers == 0 {
 		result.Placement = "cpu"
-	} else if result.WeightStreaming || result.OverflowLayers > 0 || hostKV > 0 || result.Host.RecurrentBytes > 0 || result.ProjectorOffloadCPU {
+	} else if result.WeightStreaming || s.memHostExperts || result.OverflowLayers > 0 || hostKV > 0 || result.Host.RecurrentBytes > 0 || result.ProjectorOffloadCPU {
 		result.Placement = "offload"
 	} else if result.LayersObserved && result.TotalLayers > 0 {
 		switch {

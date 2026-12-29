@@ -22,6 +22,16 @@ func hasTernaryGains(md *gguf.Metadata) bool {
 	return false
 }
 
+// Both the per-runner allocation limit and device headroom must fit.
+// Subtracting the system reserve from the profile limit would count it twice.
+func ternaryVRAMBudget(opts api.Options, gpu ml.DeviceInfo) uint64 {
+	free := unreservedVRAM(gpu)
+	if limit := opts.GPUVRAMLimitMiB; limit != nil && *limit > 0 {
+		free = min(free, vramMul(uint64(*limit), bytesPerMiB))
+	}
+	return free
+}
+
 // On a crowded discrete GPU, shrink only the scratch batch. Native fit still
 // owns layer placement. User-selected physical batches and context are retained.
 // The GGUF byte count is a conservative proxy for the packed weights: the
@@ -32,7 +42,7 @@ func ternaryLaunchOptions(opts api.Options, devices []ml.DeviceInfo, bytes uint6
 		gpuNativeEnvironment(opts, "LLAMA_ARG_UBATCH") != "" || bytes == 0 {
 		return opts
 	}
-	free := devices[0].FreeMemory
+	free := ternaryVRAMBudget(opts, devices[0])
 	limit := 0
 	switch {
 	case free < vramAdd(bytes, 96<<20):
@@ -72,7 +82,7 @@ func ternaryAssistantFits(estimate ServerVRAMEstimate, devices []ml.DeviceInfo, 
 	// The estimate includes both sets of weights and caches. Leave room for
 	// draft features, verification buffers, adapters and the desktop.
 	required := vramAdd(estimate.Total(), LlamaServerBatchMemory(physicalGenerationBatch(opts)), 512<<20)
-	return devices[0].FreeMemory >= required
+	return ternaryVRAMBudget(opts, devices[0]) >= required
 }
 
 // Older Muse checkpoints have different controls. Only advertise named efforts

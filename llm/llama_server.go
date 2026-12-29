@@ -164,7 +164,7 @@ type llamaServerRunner struct {
 	memCPUMappedModel      uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	moeRAMWeightLimit      uint64 // bounded locked host-weight cache; zero preserves normal mmap accounting
 	memAuxiliaryHost       uint64 // non-context host buffers outside the target GGUF (draft and projector)
-	memHostExperts         bool   // a GPU expert cache can serve host weights even with all layers on GPU
+	memHostExperts         bool   // host expert weights can remain even with all layers on GPU
 	gpuLayers              uint64 // model layers loaded on GPU, parsed from llama-server logs
 	layerPlacementObserved bool   // only a final native offload line confirms placement
 	gpuLayerOverflow       int    // number of GPU-selected layers partially overflowed to CPU
@@ -1116,6 +1116,16 @@ func (launch llamaServerLaunchConfig) requiresMMProjGPUOffload() bool {
 	return launch.modelArch == "gemma3n" && launch.opts.NumGPU != 0 && len(launch.gpus) > 0
 }
 
+// Match the scheduler's per-device budget. The caller accounts for its
+// own scratch space separately from the operator's VRAM reserve.
+func unreservedVRAM(gpu ml.DeviceInfo) uint64 {
+	free := gpu.FreeMemory
+	if gpu.TotalMemory > 0 {
+		free = min(free, gpu.TotalMemory)
+	}
+	return free - min(free, envconfig.GpuOverhead())
+}
+
 func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLayers, mmprojMemory uint64) (bool, string) {
 	if opts.NumGPU == 0 {
 		return true, "cpu-only"
@@ -1131,18 +1141,13 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 	if limit := opts.GPUVRAMLimitMiB; limit != nil && *limit > 0 && vramMul(uint64(*limit), bytesPerMiB) < requiredMemory {
 		return true, "limited-vram"
 	}
-	reserve := envconfig.GpuOverhead()
 	for _, gpu := range gpus {
 		// Zero free on a device with known capacity means exhausted.
 		// Leave placement to the runner only if discovery reported neither.
 		if gpu.TotalMemory == 0 && gpu.FreeMemory == 0 {
 			continue
 		}
-		memory := gpu.FreeMemory
-		if gpu.TotalMemory > 0 {
-			memory = min(memory, gpu.TotalMemory)
-		}
-		if memory-min(memory, reserve) < requiredMemory {
+		if unreservedVRAM(gpu) < requiredMemory {
 			return true, "limited-vram"
 		}
 	}
@@ -1470,7 +1475,8 @@ func NewLlamaServerRunner(
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidateGPUExecution(opts, gpus, f.KV().BlockCount()+1); err != nil {
+	hostExperts := explicitHostExperts(opts, f.KV())
+	if err := validateGPUExecution(opts, gpus, f.KV().BlockCount()+1, hostExperts); err != nil {
 		return nil, err
 	}
 	// Check if this is an embedding model
@@ -1551,7 +1557,7 @@ func NewLlamaServerRunner(
 	status := NewStatusWriter(os.Stderr)
 
 	// memWriter wraps the status writer and parses buffer size lines from llama-server logs
-	memWriter := &memoryParsingWriter{inner: status}
+	memWriter := &memoryParsingWriter{inner: status, hostExpertOverride: hostExperts}
 
 	mediaMarker := newLlamaServerMediaMarker()
 	extraEnvs := ml.GetDevicesEnv(gpus)
@@ -4294,6 +4300,7 @@ type memoryParsingWriter struct {
 	draftPreloaded     bool // paired MTP weights precede the first target context
 	draftWeightLimit   uint64
 	boundedExpertCache uint64
+	hostExpertOverride bool // fixed launch policy, also applies after a retry
 	overflowByDevice   map[string]int
 	managedMappings    bool
 	kvCommitted        *api.RuntimeKVCommitment
@@ -4741,6 +4748,11 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 		} else if key.kind == "experts" {
 			hostExperts = true
 		} else if key.kind == "model" {
+			// CPU expert overrides act independently of text layer placement.
+			// Without an expert cache there is no streaming log to identify them.
+			if w.hostExpertOverride && !onGPU && buffer.bytes > 0 {
+				hostExperts = true
+			}
 			mmapBacked := strings.HasSuffix(key.backend, "_Mapped")
 			// Device copies and mmap views mirror the on-disk weights, so their
 			// spans can overlap and double-count on partial offload. Repacked or

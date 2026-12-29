@@ -2,10 +2,13 @@ package llm
 
 import (
 	"errors"
+	"io"
 	"reflect"
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -94,6 +97,61 @@ func TestGPUExclusiveNativeArgumentsAndWarmup(t *testing.T) {
 	}
 	if !runner.launch.requiresMMProjGPUOffload() {
 		t.Fatal("exclusive projector not kept on GPU")
+	}
+}
+
+func TestHostExpertLayerPlacement(t *testing.T) {
+	_, model := writeTestGGUF(t, gguftest.KV{
+		"general.architecture": "llama", "llama.block_count": uint32(3), "llama.expert_count": uint32(2),
+	}, []*gguftest.Tensor{
+		testGGUFTensor("blk.0.ffn_up.weight", gguf.TensorTypeF32, []uint64{2, 2}),
+		testGGUFTensor("blk.1.ffn_up_exps.weight", gguf.TensorTypeF32, []uint64{2, 2, 2}),
+	})
+	gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, ComputeMajor: 8}}
+	for _, tc := range []struct {
+		name, all, layers string
+		host              bool
+	}{
+		{"all experts", "1", "", true},
+		{"first expert block", "0", "2", true},
+		{"dense prefix", "0", "1", false},
+		{"explicit zero", "0", "0", false},
+		{"cleared", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := gpuExclusiveOptions(t)
+			t.Setenv("LLAMA_ARG_N_CPU_MOE", "3")
+			opts.RunnerEnv = map[string]string{"LLAMA_ARG_CPU_MOE": tc.all, "LLAMA_ARG_N_CPU_MOE": tc.layers}
+			host := explicitHostExperts(opts, model.KV())
+			if host != tc.host {
+				t.Fatalf("host expert selection = %t", host)
+			}
+			if err := validateGPUExecution(opts, gpus, 4, host); (err != nil) != tc.host {
+				t.Fatalf("exclusive without cache: %v", err)
+			}
+			opts.RunnerEnv["LLAMA_ARG_MOE_CACHE_MIB"] = "512"
+			if err := validateGPUExecution(opts, gpus, 4, host); err != nil {
+				t.Fatal(err)
+			}
+
+			// In ordinary mode there need not be a GPU expert cache. A host
+			// embedding alone still doesn't prove partial text placement.
+			runner, w := kvRuntimeFixture()
+			w.hostExpertOverride = host
+			_, _ = io.WriteString(w, "load_tensors: offloaded 4/4 layers to GPU\n"+
+				"load_tensors: CUDA0 model buffer size = 512.00 MiB\n"+
+				"load_tensors: CUDA_Host model buffer size = 128.00 MiB\n")
+			want, placement := uint64(512<<20), "gpu"
+			if tc.host {
+				want, placement = 640<<20, "offload"
+			}
+			if total, gpu := runner.MemorySize(); total != want || gpu != 512<<20 {
+				t.Errorf("memory = %d/%d MiB", total>>20, gpu>>20)
+			}
+			if got := runner.RuntimeMemory(); got.Placement != placement || got.WeightStreaming {
+				t.Errorf("placement = %+v", got)
+			}
+		})
 	}
 }
 
