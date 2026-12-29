@@ -55,10 +55,9 @@ func (s *llamaServerRunner) checkpoint(id string) *chatCheckpoint {
 	if cfg == nil || s.cmd == nil || !ValidCheckpointSession(id) {
 		return nil
 	}
+	// The image handoff has its own budget. Keep its session identity and
+	// revocation checks even when durable chat storage is disabled.
 	limit := checkpointBudget()
-	if limit <= 0 {
-		return nil
-	}
 	if s.checkpointRuntime == "" {
 		runtime, err := s.checkpointRuntimeKey()
 		if err != nil {
@@ -249,6 +248,9 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 	}
 	s.checkpointTime = time.Time{}
 	s.checkpointTokens = 0
+	if c.maxFile <= 0 {
+		return c, nil
+	}
 	cfg := s.launch.handoff
 	lock, err := cfg.lock()
 	if err != nil {
@@ -384,6 +386,7 @@ type checkpointWrite struct {
 	target                   int64 // soft limit for optional rewind states, never for model state
 	captured, done           chan struct{}
 	fullOnly, attemptedDelta bool
+	fullTooLarge             bool      // read only after done
 	published                time.Time // read only after done
 }
 
@@ -430,9 +433,14 @@ func (s *llamaServerRunner) collectChatCheckpoint(ctx context.Context, timeout t
 		return
 	}
 	s.checkpointWriting.Store(nil)
-	if !save.published.IsZero() && s.checkpointRebase == save.prefix {
-		s.checkpointRebase = ""
-	} else if save.published.IsZero() && save.attemptedDelta {
+	// A streaming keyframe can occupy more than half the pool. If a full
+	// replacement cannot coexist with it, allow the next turn to try a
+	// delta again. Keep the full retry pending on transient probe errors.
+	if !save.published.IsZero() || save.fullTooLarge {
+		if s.checkpointRebase == save.prefix {
+			s.checkpointRebase = ""
+		}
+	} else if save.attemptedDelta {
 		s.checkpointRebase = save.prefix
 	}
 	if !save.published.IsZero() && s.checkpointResident == save.prefix && save.published.After(s.checkpointTime) {
@@ -552,9 +560,11 @@ func (s *llamaServerRunner) writeChatCheckpoint(ctx context.Context, c *chatChec
 			var probeErr error
 			probe := func() bool {
 				if limit <= 0 {
+					save.fullTooLarge = true
 					return false
 				}
 				needed, probeErr = s.checkpointAction(ctx, "probe", limit, lock, scratch, "", 0, save)
+				save.fullTooLarge = errors.Is(probeErr, errCheckpointBudget)
 				if errors.Is(probeErr, errCheckpointWriterActive) {
 					release = false
 				}

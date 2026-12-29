@@ -11,12 +11,97 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/ml"
 	"golang.org/x/sync/semaphore"
 )
+
+func TestImageHandoffSkipsUnconfirmedOrRevokedSlot(t *testing.T) {
+	for _, mode := range []string{"restored chat interrupted", "completion interrupted", "already deleted chat"} {
+		t.Run(mode, func(t *testing.T) {
+			var turns, saves, restores atomic.Int32
+			s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, _ string) {
+				switch req.URL.Path {
+				case "/health":
+					w.Write([]byte(`{"status":"ok"}`))
+				case "/apply-template":
+					http.NotFound(w, req) // legacy runner, use the verified slot
+				case "/slots/0":
+					switch req.URL.Query().Get("action") {
+					case "save":
+						saves.Add(1)
+						w.Write([]byte(`{"n_written":0}`))
+					case "restore":
+						restores.Add(1)
+						w.Write([]byte(`{"n_read":4}`))
+					default:
+						t.Errorf("unexpected action %s", req.URL)
+					}
+				case "/completion", "/v1/chat/completions":
+					if turns.Add(1) == 1 && mode != "already deleted chat" {
+						http.Error(w, "interrupted", http.StatusServiceUnavailable)
+						return
+					}
+					w.Write([]byte("data: " + `{"stop":true,"choices":[{"finish_reason":"stop"}]}` + "\n\n"))
+				default:
+					t.Errorf("unexpected route %s", req.URL)
+				}
+			})
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.cmd, s.sem, s.options = exec.Command(exe), semaphore.NewWeighted(1), api.DefaultOptions()
+			switch mode {
+			case "restored chat interrupted":
+				storeCheckpointTurn(t, c, []byte("slot"), time.Hour)
+			case "already deleted chat":
+				if err := os.WriteFile(filepath.Join(c.directory, c.owner+".deleted"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "completion interrupted":
+				s.checkpointResident = c.prefix()
+			}
+			if mode == "completion interrupted" {
+				err = s.Completion(t.Context(), CompletionRequest{Prompt: "test"}, func(CompletionResponse) {})
+			} else {
+				err = s.Chat(t.Context(), ChatRequest{CheckpointSession: "chat"}, func(ChatResponse) {})
+			}
+			if (err == nil) != (mode == "already deleted chat") || (restores.Load() == 1) != (mode == "restored chat interrupted") {
+				t.Fatalf("turn error=%v restores=%d", err, restores.Load())
+			}
+			s.SaveImageHandoff(t.Context())
+			if saves.Load() != 0 {
+				t.Error("offered an unconfirmed or revoked slot for image handoff")
+			}
+			if mode == "completion interrupted" {
+				err = s.Completion(t.Context(), CompletionRequest{Prompt: "test"}, func(CompletionResponse) {})
+			} else {
+				// Turning off durable storage must not disable image handoff
+				// or lose its owner on the next completed chat.
+				next := s.checkpoint("next")
+				storeCheckpointTurn(t, next, []byte("slot"), time.Hour)
+				before := restores.Load()
+				t.Setenv(checkpointBudgetEnv, "0")
+				err = s.Chat(t.Context(), ChatRequest{CheckpointSession: "next"}, func(ChatResponse) {})
+				if restores.Load() != before || s.checkpointResident != next.prefix() {
+					t.Error("disabled checkpoint storage restored a turn or lost the handoff owner")
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SaveImageHandoff(t.Context())
+			if saves.Load() != 1 {
+				t.Errorf("expected one handoff after a complete turn, got %d", saves.Load())
+			}
+		})
+	}
+}
 
 func TestImageHandoffPreservesLatestChatPrefix(t *testing.T) {
 	t.Setenv(checkpointBudgetEnv, "2")

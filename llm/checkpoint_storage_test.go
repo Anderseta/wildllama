@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -140,6 +141,58 @@ func TestCheckpointDirectRestoreChecksLogicalSize(t *testing.T) {
 	restored, err := s.beginChatCheckpoint(t.Context(), "chat", nil)
 	if err != nil || restored == nil || !restored.restored || restores.Load() != 2 || erases.Load() != 1 {
 		t.Fatalf("short delta restore was not reset before fallback: restores=%d erases=%d err=%v", restores.Load(), erases.Load(), err)
+	}
+}
+
+func TestCheckpointResumesDeltasAfterFullRetryExceedsBudget(t *testing.T) {
+	// The streaming reader supports a keyframe larger than half the pool.
+	// Two full turns cannot coexist, but a replacement delta still fits.
+	base := bytes.Repeat([]byte("a"), 220)
+	header := []byte(fmt.Sprintf("%s%x", deltaMagic, sha256.Sum256(base)))
+	delta := append(append(header, copyRecord(210, 0)...), 0)
+	var probes, attempts atomic.Int32
+	s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, scratch string) {
+		var fields struct {
+			Probe bool   `json:"checkpoint_probe"`
+			Base  string `json:"checkpoint_base"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&fields); err != nil {
+			t.Error(err)
+			return
+		}
+		if fields.Probe {
+			if probes.Add(1) == 1 {
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			http.Error(w, "full turn exceeds remaining budget", http.StatusBadRequest)
+			return
+		}
+		if fields.Base == "" {
+			t.Error("full save without a successful probe")
+			return
+		}
+		w.Header().Set("X-WildLlama-Checkpoint-Captured", "1")
+		if attempts.Add(1) == 1 {
+			fmt.Fprint(w, `{"n_written":0}`)
+			return
+		}
+		if err := os.WriteFile(scratch, delta, 0600); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprintf(w, `{"n_written":%d}`, len(delta))
+	})
+	s.launch.handoff.checkpointAsync = true
+	c.budget, c.maxFile = 360, 240
+	storeCheckpointTurn(t, c, base, time.Hour)
+	for n := 4000; n <= 4003; n++ {
+		s.finishChatCheckpoint(t.Context(), c, n, nil)
+		s.collectChatCheckpoint(t.Context(), 5*time.Second)
+	}
+	files, used, err := c.files()
+	if err != nil || probes.Load() != 2 || attempts.Load() != 2 || s.checkpointTokens != 4003 ||
+		len(files) != 2 || used != int64(len(base)+len(delta)) {
+		t.Fatalf("probes=%d deltas=%d tokens=%d files=%d bytes=%d error=%v", probes.Load(), attempts.Load(), s.checkpointTokens, len(files), used, err)
 	}
 }
 

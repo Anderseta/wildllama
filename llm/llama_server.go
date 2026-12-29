@@ -143,6 +143,7 @@ func boundedNumPredict(numPredict, numCtx int) int {
 type llamaServerRunner struct {
 	checkpointRuntime      string // immutable after the first opted-in request on this runner
 	checkpointResident     string // single-slot runners only; protected by sem
+	handoffBlocked         bool   // slot contents have no confirmed owner; protected by sem
 	checkpointTime         time.Time
 	checkpointTokens       int
 	checkpointWriting      atomic.Pointer[checkpointWrite]
@@ -2487,9 +2488,6 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return err
 	}
 	defer s.sem.Release(1)
-	if s.launch.handoff != nil {
-		s.checkpointResident = ""
-	}
 	defer s.status.beginRuntimeRequest(api.RequestID(ctx))()
 	speculativeGeneration := s.status.beginSpeculativeGeneration()
 	memoryVersion := s.status.memoryFailureVersion()
@@ -2584,6 +2582,10 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return fmt.Errorf("error creating completion request: %w", err)
 	}
 
+	if s.launch.handoff != nil {
+		s.checkpointResident = ""
+		s.handoffBlocked = true
+	}
 	res, err := s.doNative(serverReq)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -2704,6 +2706,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 
 		s.status.observeSpeculativeGeneration(speculativeGeneration, finalResp.SpeculativeDraftTokens, finalResp.SpeculativeAcceptedTokens)
 		fn(finalResp)
+		if s.launch.handoff != nil {
+			s.handoffBlocked = false
+		}
 		return nil
 	}
 
@@ -3033,6 +3038,11 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		wire = buffer.Bytes()
 	}
 
+	// Restoration may replace the native slot even if generation later
+	// fails. Never save that state as an anonymous image handoff.
+	if s.launch.handoff != nil {
+		s.handoffBlocked = true
+	}
 	checkpoint, err := s.beginChatCheckpoint(ctx, req.CheckpointSession, func() ([]int, error) {
 		return s.checkpointPromptTokens(ctx, wire)
 	})
@@ -3227,6 +3237,10 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		fn(finalResp)
 		if checkpoint != nil {
 			s.finishChatCheckpoint(ctx, checkpoint, finalResp.PromptEvalCount+finalResp.EvalCount, finalResp.PromptEvalCachedCount)
+		}
+		if s.launch.handoff != nil {
+			// A revoked chat can still generate, but cannot own a saved slot.
+			s.handoffBlocked = req.CheckpointSession != "" && checkpoint == nil
 		}
 
 		return nil

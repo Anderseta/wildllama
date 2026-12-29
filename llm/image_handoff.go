@@ -320,6 +320,9 @@ func (s *llamaServerRunner) SaveImageHandoff(ctx context.Context) {
 			}
 		}()
 	}
+	if s.handoffBlocked {
+		return
+	}
 	s.collectChatCheckpoint(ctx, 2*time.Second)
 	if ctx.Err() != nil {
 		return
@@ -483,6 +486,7 @@ func (s *llamaServerRunner) restoreImageHandoff(ctx context.Context) error {
 		return clearErr
 	}
 	s.checkpointResident = receipt.resident
+	s.handoffBlocked = false
 	s.checkpointTime = receipt.checkpointTime
 	s.checkpointTokens = receipt.checkpointTokens
 	slog.Info("restored text prefix after image handoff", "bytes", n)
