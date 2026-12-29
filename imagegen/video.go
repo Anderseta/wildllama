@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 const WanRapidI2V = "wan-rapid-v10-i2v"
@@ -400,28 +402,41 @@ func MiddleVideoWebPContext(ctx context.Context, file *os.File, frames int) ([]b
 	if frames < 1 {
 		return nil, errors.New("invalid frame count")
 	}
-	var poster []byte
-	err := scanVideoWebM(ctx, file, frames, 0, 0, false, func(offset, size int64) error {
-		if size < videoKeyframeHeaderBytes || size > 32<<20 {
-			return errors.New("invalid VP8 frame size")
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	stamp, reliable := conditioningFileStamp(file, info)
+	if reliable && conditioningStampCanReuse(stamp) {
+		if hit, ok := posterPacket(stamp, frames); ok {
+			data, err := hit.webp(ctx, file, info.Size())
+			if err == nil || ctx.Err() != nil {
+				return data, err
+			}
+			// A hint cannot make a previously readable video unavailable.
 		}
-		poster = make([]byte, 20+size+(size&1))
-		copy(poster, "RIFF")
-		binary.LittleEndian.PutUint32(poster[4:], uint32(len(poster)-8))
-		copy(poster[8:], "WEBPVP8 ")
-		binary.LittleEndian.PutUint32(poster[16:], uint32(size))
-		if _, err := file.ReadAt(poster[20:20+size], offset); err != nil {
-			return err
-		}
-		if poster[20]&1 != 0 || string(poster[23:26]) != "\x9d\x01\x2a" {
-			return errors.New("middle frame is not a VP8 keyframe")
-		}
+	}
+	var packet videoPacket
+	err = scanVideoWebM(ctx, file, frames, 0, 0, false, func(offset, size int64) error {
+		packet = videoPacket{offset, size}
 		return nil
 	}, nil)
-	if err == nil && len(poster) == 0 {
-		err = errors.New("middle frame unavailable")
+	if err != nil {
+		return nil, err
 	}
-	return poster, err
+	if packet.size == 0 {
+		return nil, errors.New("middle frame unavailable")
+	}
+	data, err := packet.webp(ctx, file, info.Size())
+	if err == nil && reliable {
+		if now, ok := conditioningFileStamp(file, info); ok && now == stamp {
+			packet.remember(stamp, frames)
+		}
+	}
+	return data, err
 }
 
 // Read the native writer's COMMENT only for historical records without job metadata.
@@ -631,7 +646,11 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 						if err := middle(offset, pos+size-offset); err != nil {
 							return err
 						}
-						return found
+						// A gallery lookup stops here. Publication captures the
+						// same offset but still validates this and all later frames.
+						if width == 0 {
+							return found
+						}
 					}
 					if err := checkVideoKeyframe(h[3:], pos+size-offset, width, height); err != nil {
 						return fmt.Errorf("video frame %d: %w", count+1, err)
@@ -666,8 +685,38 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 }
 
 func publishWebM(partial, target string, frames, width, height int, requireAudio bool) error {
-	if err := checkWebM(partial, frames, width, height, requireAudio); err != nil {
+	f, err := os.Open(partial)
+	if err != nil {
 		return fmt.Errorf("incomplete generated video: %w", err)
 	}
-	return publishOutput(partial, target)
+	info, err := f.Stat()
+	var packet videoPacket
+	if err == nil {
+		var capture func(int64, int64) error
+		if width > 0 {
+			capture = func(offset, size int64) error {
+				packet = videoPacket{offset, size}
+				return nil
+			}
+		}
+		err = scanVideoWebM(context.Background(), f, frames, width, height, requireAudio, capture, nil)
+	}
+	_ = f.Close()
+	if err != nil {
+		return fmt.Errorf("incomplete generated video: %w", err)
+	}
+	current, err := os.Lstat(partial)
+	if err != nil {
+		return err
+	}
+	if !filesnapshot.Same(info, current) {
+		return errors.New("generated video changed during validation")
+	}
+	if err := publishOutput(partial, target); err != nil {
+		return err
+	}
+	if packet.size != 0 {
+		packet.rememberPublished(target, info, frames)
+	}
+	return nil
 }

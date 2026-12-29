@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ollama/ollama/internal/filesnapshot"
 )
@@ -109,15 +110,20 @@ func videoCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 
 type mediaProbe struct {
 	Streams []struct {
-		Type     string `json:"codec_type"`
-		Codec    string `json:"codec_name"`
-		Pixel    string `json:"pix_fmt"`
-		SAR      string `json:"sample_aspect_ratio"`
-		Rate     string `json:"avg_frame_rate"`
-		TimeBase string `json:"time_base"`
-		Duration string `json:"duration"`
-		Tags     struct {
-			Alpha string `json:"alpha_mode"`
+		Type        string `json:"codec_type"`
+		Codec       string `json:"codec_name"`
+		Pixel       string `json:"pix_fmt"`
+		SAR         string `json:"sample_aspect_ratio"`
+		Rate        string `json:"avg_frame_rate"`
+		TimeBase    string `json:"time_base"`
+		Start       string `json:"start_time"`
+		Duration    string `json:"duration"`
+		Disposition struct {
+			AttachedPic int `json:"attached_pic"`
+		}
+		Tags struct {
+			Alpha    string `json:"alpha_mode"`
+			Duration string `json:"DURATION"`
 		}
 		Width  int
 		Height int
@@ -125,13 +131,17 @@ type mediaProbe struct {
 	} `json:"streams"`
 	Format struct {
 		Duration string
+		Start    string `json:"start_time"`
 		Kind     string `json:"format_name"`
 	}
 }
 
 func probeSource(ctx context.Context, path string) (VideoSource, float64, bool, error) {
 	var data mediaProbe
-	c := videoCommand(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", videoInputFormats, "-show_entries", "format=duration,format_name:stream=codec_type,codec_name,width,height,pix_fmt,sample_aspect_ratio,avg_frame_rate,time_base,duration:stream_side_data=rotation:stream_tags=alpha_mode", "-of", "json", path)
+	const fields = "format=duration,format_name,start_time:" +
+		"stream=codec_type,codec_name,width,height,pix_fmt,sample_aspect_ratio,avg_frame_rate,time_base,start_time,duration:" +
+		"stream_disposition=attached_pic:stream_side_data=rotation:stream_tags=alpha_mode,DURATION"
+	c := videoCommand(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", videoInputFormats, "-show_entries", fields, "-of", "json", path)
 	b, err := c.Output()
 	if err != nil || json.Unmarshal(b, &data) != nil {
 		if ctx.Err() != nil {
@@ -143,23 +153,45 @@ func probeSource(ctx context.Context, path string) (VideoSource, float64, bool, 
 }
 
 func (data mediaProbe) inspectSource(ctx context.Context, path string) (VideoSource, float64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return VideoSource{}, 0, false, err
+	}
 	w, h := 0, 0
 	duration, _ := strconv.ParseFloat(data.Format.Duration, 64)
+	start, startErr := strconv.ParseFloat(data.Format.Start, 64)
 	var videoSeconds float64
-	audio, direct := false, false
+	audio, video, direct := false, false, false
 	for i, stream := range data.Streams {
 		if stream.Type == "audio" {
 			audio = true
 		}
-		if stream.Type != "video" || w != 0 {
+		// Match FFmpeg's 0:V:0. A cover image can precede the movie.
+		if stream.Type != "video" || stream.Disposition.AttachedPic != 0 || video {
 			continue
 		}
+		video = true
 		w, h = stream.Width, stream.Height
-		videoSeconds, _ = strconv.ParseFloat(stream.Duration, 64)
-		if videoSeconds > 0 && videoSeconds <= 86400 {
-			duration = videoSeconds
+		// fps=start_time=0 includes the lead-in when the audio starts first.
+		// Packet copy resets video timestamps and cannot add those frames.
+		var offset float64
+		if t, err := strconv.ParseFloat(stream.Start, 64); err == nil && startErr == nil {
+			offset = t - start
 		}
-		direct = i == 0 && data.Format.Kind == "matroska,webm" && stream.Codec == "vp8" &&
+		videoSeconds, _ = strconv.ParseFloat(stream.Duration, 64)
+		if end := videoSeconds + offset; videoSeconds > 0 && end > 0 && end <= 86400 {
+			duration = end
+		} else if data.Format.Kind == "matroska,webm" && stream.Tags.Duration != "" {
+			// Matroska often has only a per-track end timestamp. A longer
+			// audio track otherwise causes a second mux of every picture.
+			// Use the tag only as an estimate, never to approve packet copy.
+			if end, err := time.Parse("15:04:05", stream.Tags.Duration); err == nil {
+				seconds := float64(end.Hour()*3600+end.Minute()*60+end.Second()) + float64(end.Nanosecond())/1e9 - start
+				if seconds > 0 && seconds <= 86400 && (duration <= 0 || seconds < duration) {
+					duration = seconds
+				}
+			}
+		}
+		direct = i == 0 && math.Abs(offset)*24 < 0.5 && data.Format.Kind == "matroska,webm" && stream.Codec == "vp8" &&
 			stream.Pixel == "yuv420p" && stream.SAR == "1:1" && stream.Rate == "24/1" &&
 			stream.TimeBase == "1/1000" && stream.Tags.Alpha == "" && len(stream.Side) == 0
 		for _, side := range stream.Side {
@@ -167,6 +199,9 @@ func (data mediaProbe) inspectSource(ctx context.Context, path string) (VideoSou
 				w, h = h, w
 			}
 		}
+	}
+	if !video {
+		return VideoSource{}, 0, false, errors.New("o arquivo não contém uma faixa de vídeo")
 	}
 	if math.IsInf(duration, 0) || math.IsNaN(duration) || duration < 0 {
 		duration = 0
@@ -249,6 +284,9 @@ func mediaConvert(ctx context.Context, progress func(string), args ...string) er
 }
 
 func PrepareVideoSource(ctx context.Context, input, output string, update func(int)) (VideoSource, error) {
+	if err := ctx.Err(); err != nil {
+		return VideoSource{}, err
+	}
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		return VideoSource{}, errors.New("FFmpeg não encontrado no WildLlama")
 	}
@@ -283,7 +321,7 @@ func PrepareVideoSource(ctx context.Context, input, output string, update func(i
 	// general encoder available if packet copy fails before creating a file.
 	last := 0
 	progress := func(percent int) {
-		if update != nil && percent > last {
+		if update != nil && percent > last && ctx.Err() == nil {
 			last = percent
 			update(percent)
 		}
@@ -365,7 +403,7 @@ func convertSource(ctx context.Context, input, output string, s VideoSource, dur
 		args = append(args, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo")
 		audio = "1:a:0"
 	}
-	args = append(args, "-map", "0:v:0")
+	args = append(args, "-map", "0:V:0")
 	if predicted > 0 {
 		args = append(args, "-map", audio)
 		args = preparedAudio(args, predicted)
@@ -529,6 +567,27 @@ func prepareHistory(ctx context.Context, dir, file string, h *VideoHistory, w, h
 	return nil
 }
 
+// The concat demuxer resolves relative names against the list's directory,
+// while the audio inputs are relative to the caller's working directory.
+// Use absolute names in the list so both reads select the same files.
+func historyConcatList(file, generated string) ([]byte, error) {
+	var list strings.Builder
+	list.WriteString("ffconcat version 1.0\n")
+	for _, path := range []string{file, generated} {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		if path == "" || strings.ContainsAny(abs, "\x00\r\n") {
+			return nil, errors.New("caminho inválido na montagem do vídeo")
+		}
+		list.WriteString("file '")
+		list.WriteString(strings.ReplaceAll(filepath.ToSlash(abs), "'", "'\\''"))
+		list.WriteString("'\n")
+	}
+	return []byte(list.String()), nil
+}
+
 // Both inputs are intra-only VP8. Remove exactly the prefix packets, without
 // re-encoding either picture stream or relying on millisecond seek rounding.
 // The short equal-gain audio blend occupies the *end* of the original,
@@ -550,10 +609,14 @@ func finishHistory(ctx context.Context, file, generated string, v VideoOptions, 
 	keep := 0
 	if h.Include {
 		list := filepath.Join(dir, "join.ffconcat")
-		entry := func(p string) string { return "file '" + strings.ReplaceAll(filepath.ToSlash(p), "'", "'\\''") + "'\n" }
-		if err := os.WriteFile(list, []byte("ffconcat version 1.0\n"+entry(file)+entry(generated)), 0600); err != nil {
+		data, err := historyConcatList(file, generated)
+		if err != nil {
 			return "", err
 		}
+		if err := os.WriteFile(list, data, 0600); err != nil {
+			return "", err
+		}
+		defer os.Remove(list)
 		args = append(args, "-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-an", "-i", list)
 		keep = h.Frames
 	} else {
@@ -574,10 +637,10 @@ func finishHistory(ctx context.Context, file, generated string, v VideoOptions, 
 	}
 	filter := fmt.Sprintf("[%d:a]aresample=48000,apad,atrim=start_sample=%d:end_sample=%d,asetpts=N/SR/TB", stream, cut, v.OutputFrames()*2000)
 	if h.Include {
-		filter += fmt.Sprintf("[new];[1:a]aresample=48000,apad,atrim=end_sample=%d,asetpts=N/SR/TB[old];[old][new]acrossfade=ns=%d", keep*2000, fade)
+		filter += fmt.Sprintf("[new];[1:a]aresample=48000,apad,atrim=end_sample=%d,asetpts=N/SR/TB[old];[old][new]acrossfade=ns=%d", int64(keep)*2000, fade)
 	}
 	filter += "[sound]"
-	bsf := fmt.Sprintf("noise=drop=between(n\\,%d\\,%d),setts=pts=round(N*1000/24):dts=round(N*1000/24):time_base=1/1000", keep, keep+h.Prefix-omitted-1)
+	bsf := fmt.Sprintf("noise=drop=between(n\\,%d\\,%d),%s", keep, keep+h.Prefix-omitted-1, copyAt24FPS)
 	args = append(args, "-filter_complex", filter, "-map", "0:v:0", "-map", "[sound]", "-map_metadata", "-1", "-c:v", "copy", "-bsf:v", bsf, "-c:a", "libopus", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-f", "webm", out)
 	if err := mediaConvert(ctx, nil, args...); err != nil {
 		return "", err
