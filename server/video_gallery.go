@@ -335,6 +335,13 @@ func (v *imageService) preserveVideoDetails() {
 }
 
 func (v *imageService) loadVideoGalleryLocked() error {
+	return v.loadVideoGalleryContextLocked(context.Background())
+}
+
+func (v *imageService) loadVideoGalleryContextLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := v.recoverVideoDeletionLocked(); err != nil {
 		return err
 	}
@@ -346,8 +353,11 @@ func (v *imageService) loadVideoGalleryLocked() error {
 		return err
 	}
 	archive := make(map[string]videoRecord, len(entries))
-	v.badVideoRecords = false
+	badRecords := false
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if id, pending := strings.CutSuffix(e.Name(), ".removing"); pending && imageSafeID(id) && !e.IsDir() {
 			path := filepath.Join(v.root, "video-records", e.Name())
 			record, readErr := v.readVideoFile(id, path)
@@ -369,12 +379,13 @@ func (v *imageService) loadVideoGalleryLocked() error {
 		r, err := v.readVideoFile(id, v.videoRecordPath(id))
 		if err != nil {
 			slog.Warn("unreadable video gallery entry", "id", id, "error", err)
-			v.badVideoRecords = true
+			badRecords = true
 			continue
 		}
 		archive[id] = r.videoRecord
 	}
-	v.videoArchive = archive
+	// Frame cleanup must never rely on an interrupted, partial scan.
+	v.videoArchive, v.badVideoRecords = archive, badRecords
 	return nil
 }
 
@@ -443,30 +454,44 @@ func (s *Server) videoGalleryHandler(c *gin.Context) {
 		return
 	}
 	status, result := s.imageService().videoGallery(c, day, zone, loc)
-	c.JSON(status, result)
+	if c.Request.Context().Err() == nil {
+		c.JSON(status, result)
+	}
 }
 
 // Build a detached response before writing to clients. The queue also uses mu
 // for cancellation, progress and publishing completed images and videos.
 func (v *imageService) videoGallery(c *gin.Context, day, zone string, loc *time.Location) (int, gin.H) {
+	ctx := c.Request.Context()
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if err := v.loadVideoGalleryLocked(); err != nil {
+	if err := v.loadVideoGalleryContextLocked(ctx); err != nil {
+		v.mu.Unlock()
 		return 500, gin.H{"error": err.Error()}
 	}
 	if day == "" {
 		groups := map[string][]string{}
 		for _, r := range v.videoArchive {
+			if ctx.Err() != nil {
+				v.mu.Unlock()
+				return http.StatusRequestTimeout, nil
+			}
 			key := r.Created.In(loc).Format(imageGalleryDate)
 			groups[key] = append(groups[key], videoDeletionKey(r))
 		}
+		// The keys are detached. Sorting and hashing whole days no longer
+		// needs to block job progress, pause or cancellation.
+		v.mu.Unlock()
 		days := make([]imageGalleryDay, 0, len(groups))
 		for key, ids := range groups {
+			if ctx.Err() != nil {
+				return http.StatusRequestTimeout, nil
+			}
 			days = append(days, imageGalleryDay{Day: key, Count: len(ids), DeleteToken: imageGalleryDeleteToken(key, zone, ids)})
 		}
 		sort.Slice(days, func(i, j int) bool { return days[i].Day > days[j].Day })
 		return 200, gin.H{"days": days, "today": time.Now().In(loc).Format(imageGalleryDate)}
 	}
+	defer v.mu.Unlock()
 	date, err := time.Parse(imageGalleryDate, day)
 	if err != nil {
 		return 400, gin.H{"error": "dia inválido"}
@@ -476,14 +501,7 @@ func (v *imageService) videoGallery(c *gin.Context, day, zone string, loc *time.
 		if len(clips) == 0 || c.Query("token") != videoDayToken(day, zone, clips) {
 			return 409, gin.H{"error": "Os vídeos do dia mudaram. Atualize e confirme novamente."}
 		}
-		// Publication can precede text restoration. Check the entire
-		// selection under the same lock before unlinking the first clip.
-		for _, r := range clips {
-			if err := v.canDeleteVideoLocked(r); err != nil {
-				return 409, gin.H{"error": err.Error()}
-			}
-		}
-		if err := v.deleteVideosLocked(clips); err != nil {
+		if err := v.deleteVideosContextLocked(ctx, clips); err != nil {
 			return 409, gin.H{"error": err.Error()}
 		}
 		return 200, gin.H{"deleted": len(clips)}
@@ -523,23 +541,33 @@ func openVideoRoot(r videoRecord) (*os.Root, error) {
 	}
 	return root, nil
 }
-func (v *imageService) canDeleteVideoLocked(r videoRecord) error {
+
+// Publication can precede text restoration. Check the full selection under
+// the queue lock, scanning the unbounded set of paused jobs only once.
+func (v *imageService) canDeleteVideoLocked(clips ...videoRecord) error {
 	if v.jobHistoryError != nil {
 		return v.jobHistoryError
 	}
-	if cached, ok := v.videoArchive[r.ID]; ok && videoDeletionKey(cached) != videoDeletionKey(r) {
-		v.videoArchive = nil
-		v.videoRevision++
-		return errors.New("O registro do vídeo mudou. Atualize e confirme novamente.")
+	selected := make(map[string]bool, len(clips))
+	for _, r := range clips {
+		if cached, ok := v.videoArchive[r.ID]; ok && cached != r && videoDeletionKey(cached) != videoDeletionKey(r) {
+			v.videoArchive = nil
+			v.videoRevision++
+			return errors.New("O registro do vídeo mudou. Atualize e confirme novamente.")
+		}
+		selected[r.ID] = true
 	}
 	for _, j := range v.jobs {
-		if j.ID == r.ID && j.canResumeVideo() {
+		if !selected[j.ID] {
+			continue
+		}
+		if j.canResumeVideo() {
 			return errors.New("Há uma tentativa retomável com este identificador. Conclua ou descarte a tentativa antes de excluir o vídeo.")
 		}
-		if j.ID == r.ID && (j.VideoRecordPending || j.recoveryReadError != nil) {
+		if j.VideoRecordPending || j.recoveryReadError != nil {
 			return errors.New("Aguarde a recuperação do registro do vídeo antes de excluí-lo.")
 		}
-		if j.ID == r.ID && (j.executing || !imageTerminal(j.Status)) {
+		if j.executing || !imageTerminal(j.Status) {
 			return errors.New("aguarde o encerramento da geração")
 		}
 	}
@@ -582,11 +610,16 @@ func (v *imageService) videoDetail(ctx context.Context, id string, remove bool) 
 	if remove {
 		v.mu.Lock()
 		defer v.mu.Unlock()
+		if ctx.Err() != nil {
+			return http.StatusRequestTimeout, nil
+		}
 		if err := v.recoverVideoDeletionLocked(); err != nil {
 			return 500, gin.H{"error": err.Error()}
 		}
 	}
-	r, err := v.readVideo(id)
+	// A legacy storyboard may use a different schema. Deleting an owned
+	// clip, like playback, needs only its validated file record.
+	r, err := v.decodeVideoFile(id, v.videoRecordPath(id), !remove)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return 404, nil
@@ -594,10 +627,7 @@ func (v *imageService) videoDetail(ctx context.Context, id string, remove bool) 
 		return 500, gin.H{"error": err.Error()}
 	}
 	if remove {
-		if err := v.canDeleteVideoLocked(r.videoRecord); err != nil {
-			return 409, gin.H{"error": err.Error()}
-		}
-		if err := v.deleteVideosLocked([]videoRecord{r.videoRecord}); err != nil {
+		if err := v.deleteVideosContextLocked(ctx, []videoRecord{r.videoRecord}); err != nil {
 			return 409, gin.H{"error": err.Error()}
 		}
 		return 200, gin.H{"deleted": true}

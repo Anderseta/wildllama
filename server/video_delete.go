@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +25,21 @@ func (v *imageService) videoDeletionPath() string {
 }
 
 func (v *imageService) deleteVideosLocked(clips []videoRecord) error {
-	tx := videoDeletion{Token: newImageID()}
+	return v.deleteVideosContextLocked(context.Background(), clips)
+}
+
+func (v *imageService) deleteVideosContextLocked(ctx context.Context, clips []videoRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := v.canDeleteVideoLocked(clips...); err != nil {
+		return err
+	}
+	tx := videoDeletion{Token: newImageID(), IDs: make([]string, 0, len(clips))}
 	for _, clip := range clips {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// The day view caches records. Never stage a path from that cache if
 		// the record that recovery would use has since changed or vanished.
 		current, err := v.readVideoFile(clip.ID, v.videoRecordPath(clip.ID))
@@ -38,6 +52,11 @@ func (v *imageService) deleteVideosLocked(clips []videoRecord) error {
 		if clip.FrameAssetID != "" {
 			tx.FrameIDs = append(tx.FrameIDs, clip.FrameAssetID)
 		}
+	}
+	// Once the journal is started, finish the commit or rollback even if
+	// the client goes away. Before then no file has moved.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := writeImageJSON(v.videoDeletionPath(), tx); err != nil {
 		return err
@@ -158,9 +177,21 @@ func (v *imageService) recoverVideoDeletionJournalLocked() ([]string, error) {
 		if tx.Committed && len(tx.FrameIDs) == 0 {
 			// Collect the private frame ID before finishVideoFile removes
 			// its last record. A rollback retains the clip and its frame.
-			if clip, err := v.readVideoFile(id, v.videoRecordPath(id)+"."+tx.Token); err == nil && clip.FrameAssetID != "" {
+			clip, err := v.readVideoFile(id, v.videoRecordPath(id)+"."+tx.Token)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+			if err == nil && clip.FrameAssetID != "" {
 				frames = append(frames, clip.FrameAssetID)
 			}
+		}
+	}
+	// Upgrade a legacy commit before removing any staged records. A second
+	// interruption must not lose the frames of already cleaned clips.
+	if len(tx.FrameIDs) == 0 && len(frames) > 0 {
+		tx.FrameIDs = frames
+		if err := writeImageJSON(v.videoDeletionPath(), tx); err != nil {
+			return nil, err
 		}
 	}
 	if err := v.finishVideoDeletionLocked(tx); err != nil {

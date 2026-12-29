@@ -340,7 +340,11 @@ func (v *imageService) detachVideoSource(id string) error {
 			return err
 		}
 	}
-	v.releaseVideoSourceLocked(id)
+	// A blocked deletion may still be recovering job ownership. The marker
+	// blocks new submissions now, and journal recovery retries the unlink.
+	if !v.videoDeleteOpen {
+		v.releaseVideoSourceLocked(id)
+	}
 	return nil
 }
 
