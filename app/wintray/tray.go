@@ -9,8 +9,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -69,21 +70,13 @@ type winTray struct {
 	window windows.Handle
 
 	loadedImages   map[string]windows.Handle
-	muLoadedImages sync.RWMutex
+	muLoadedImages sync.Mutex
 
 	// menus keeps track of the submenus keyed by the menu item ID, plus 0
 	// which corresponds to the main popup menu.
-	menus    map[uint32]windows.Handle
-	muMenus  sync.RWMutex
-	menuOf   map[uint32]windows.Handle
-	muMenuOf sync.RWMutex
-	// menuItemIcons maintains the bitmap of each menu item (if applies). It's
-	// needed to show the icon correctly when showing a previously hidden menu
-	// item again.
-	// menuItemIcons   map[uint32]windows.Handle
-	// muMenuItemIcons sync.RWMutex
-	visibleItems   map[uint32][]uint32
-	muVisibleItems sync.RWMutex
+	menus        map[uint32]windows.Handle
+	muMenus      sync.Mutex
+	visibleItems map[uint32][]uint32
 
 	nid   *notifyIconData
 	muNID sync.RWMutex
@@ -92,13 +85,14 @@ type winTray struct {
 	wmSystrayMessage,
 	wmTaskbarCreated uint32
 
-	pendingUpdate  bool
-	updateNotified bool // Only pop up the notification once - TODO consider daily nag?
-	normalIcon     []byte
-	updateIcon     []byte
+	muUpdate      sync.Mutex
+	pendingUpdate atomic.Bool
+	normalIcon    []byte
+	updateIcon    []byte
 
-	// TODO clean up exit handling
-	quitting bool
+	quitOnce  sync.Once
+	destroyed bool // owned by the message loop
+	requests  uiRequests
 
 	app AppCallbacks
 }
@@ -142,7 +136,6 @@ func (t *winTray) initInstance() error {
 	t.wmSystrayMessage = WM_USER + 1
 	t.visibleItems = make(map[uint32][]uint32)
 	t.menus = make(map[uint32]windows.Handle)
-	t.menuOf = make(map[uint32]windows.Handle)
 
 	t.loadedImages = make(map[string]windows.Handle)
 
@@ -280,7 +273,7 @@ type menuItemInfo struct {
 }
 
 func (t *winTray) addOrUpdateMenuItem(menuItemId uint32, parentId uint32, title string, disabled bool) error {
-	titlePtr, err := windows.UTF16PtrFromString(title)
+	titleUTF16, err := windows.UTF16FromString(title)
 	if err != nil {
 		return err
 	}
@@ -289,58 +282,15 @@ func (t *winTray) addOrUpdateMenuItem(menuItemId uint32, parentId uint32, title 
 		Mask:     MIIM_FTYPE | MIIM_STRING | MIIM_ID | MIIM_STATE,
 		Type:     MFT_STRING,
 		ID:       menuItemId,
-		TypeData: titlePtr,
-		Cch:      uint32(len(title)),
+		TypeData: &titleUTF16[0],
+		Cch:      uint32(len(titleUTF16) - 1),
 	}
 	mi.Size = uint32(unsafe.Sizeof(mi))
 	if disabled {
 		mi.State |= MFS_DISABLED
 	}
 
-	var res uintptr
-	t.muMenus.RLock()
-	menu := t.menus[parentId]
-	t.muMenus.RUnlock()
-	if t.getVisibleItemIndex(parentId, menuItemId) != -1 {
-		// We set the menu item info based on the menuID
-		boolRet, _, err := pSetMenuItemInfo.Call(
-			uintptr(menu),
-			uintptr(menuItemId),
-			0,
-			uintptr(unsafe.Pointer(&mi)),
-		)
-		if boolRet == 0 {
-			return fmt.Errorf("failed to set menu item: %w", err)
-		}
-	}
-
-	if res == 0 {
-		// Menu item does not already exist, create it
-		t.muMenus.RLock()
-		submenu, exists := t.menus[menuItemId]
-		t.muMenus.RUnlock()
-		if exists {
-			mi.Mask |= MIIM_SUBMENU
-			mi.SubMenu = submenu
-		}
-		t.addToVisibleItems(parentId, menuItemId)
-		position := t.getVisibleItemIndex(parentId, menuItemId)
-		res, _, err = pInsertMenuItem.Call(
-			uintptr(menu),
-			uintptr(position),
-			1,
-			uintptr(unsafe.Pointer(&mi)),
-		)
-		if res == 0 {
-			t.delFromVisibleItems(parentId, menuItemId)
-			return err
-		}
-		t.muMenuOf.Lock()
-		t.menuOf[menuItemId] = menu
-		t.muMenuOf.Unlock()
-	}
-
-	return nil
+	return t.setMenuItem(parentId, &mi)
 }
 
 func (t *winTray) addSeparatorMenuItem(menuItemId, parentId uint32) error {
@@ -349,24 +299,38 @@ func (t *winTray) addSeparatorMenuItem(menuItemId, parentId uint32) error {
 		Type: MFT_SEPARATOR,
 		ID:   menuItemId,
 	}
-
 	mi.Size = uint32(unsafe.Sizeof(mi))
+	return t.setMenuItem(parentId, &mi)
+}
 
-	t.addToVisibleItems(parentId, menuItemId)
-	position := t.getVisibleItemIndex(parentId, menuItemId)
-	t.muMenus.RLock()
-	menu := uintptr(t.menus[parentId])
-	t.muMenus.RUnlock()
-	res, _, err := pInsertMenuItem.Call(
-		menu,
-		uintptr(position),
-		1,
-		uintptr(unsafe.Pointer(&mi)),
-	)
-	if res == 0 {
-		return err
+// An update can be retried after a partial failure. Publish the new ID
+// only after Windows has inserted it and never duplicate earlier entries.
+func (t *winTray) setMenuItem(parent uint32, mi *menuItemInfo) error {
+	t.muMenus.Lock()
+	defer t.muMenus.Unlock()
+	menu := t.menus[parent]
+	if menu == 0 {
+		return fmt.Errorf("unknown menu %d", parent)
 	}
-
+	items := t.visibleItems[parent]
+	pos, exists := slices.BinarySearch(items, mi.ID)
+	if exists {
+		if mi.Type == MFT_SEPARATOR {
+			return nil
+		}
+		if ok, _, err := pSetMenuItemInfo.Call(uintptr(menu), uintptr(mi.ID), 0, uintptr(unsafe.Pointer(mi))); ok == 0 {
+			return fmt.Errorf("failed to set menu item: %w", err)
+		}
+		return nil
+	}
+	if submenu, ok := t.menus[mi.ID]; ok {
+		mi.Mask |= MIIM_SUBMENU
+		mi.SubMenu = submenu
+	}
+	if ok, _, err := pInsertMenuItem.Call(uintptr(menu), uintptr(pos), 1, uintptr(unsafe.Pointer(mi))); ok == 0 {
+		return fmt.Errorf("failed to insert menu item: %w", err)
+	}
+	t.visibleItems[parent] = slices.Insert(items, pos, mi.ID)
 	return nil
 }
 
@@ -397,41 +361,6 @@ func (t *winTray) showMenu() error {
 	return nil
 }
 
-func (t *winTray) delFromVisibleItems(parent, val uint32) {
-	t.muVisibleItems.Lock()
-	defer t.muVisibleItems.Unlock()
-	visibleItems := t.visibleItems[parent]
-	for i, itemval := range visibleItems {
-		if val == itemval {
-			t.visibleItems[parent] = append(visibleItems[:i], visibleItems[i+1:]...)
-			break
-		}
-	}
-}
-
-func (t *winTray) addToVisibleItems(parent, val uint32) {
-	t.muVisibleItems.Lock()
-	defer t.muVisibleItems.Unlock()
-	if visibleItems, exists := t.visibleItems[parent]; !exists {
-		t.visibleItems[parent] = []uint32{val}
-	} else {
-		newvisible := append(visibleItems, val)
-		sort.Slice(newvisible, func(i, j int) bool { return newvisible[i] < newvisible[j] })
-		t.visibleItems[parent] = newvisible
-	}
-}
-
-func (t *winTray) getVisibleItemIndex(parent, val uint32) int {
-	t.muVisibleItems.RLock()
-	defer t.muVisibleItems.RUnlock()
-	for i, itemval := range t.visibleItems[parent] {
-		if val == itemval {
-			return i
-		}
-	}
-	return -1
-}
-
 func iconBytesToFilePath(iconBytes []byte) (string, error) {
 	bh := md5.Sum(iconBytes)
 	dataHash := hex.EncodeToString(bh[:])
@@ -455,6 +384,9 @@ func (t *winTray) setIcon(src string) error {
 
 	t.muNID.Lock()
 	defer t.muNID.Unlock()
+	if t.nid == nil {
+		return fmt.Errorf("tray unavailable")
+	}
 	t.nid.Icon = h
 	t.nid.Flags |= NIF_ICON | NIF_TIP
 	if toolTipUTF16, err := syscall.UTF16FromString("Ollama"); err == nil {
@@ -471,9 +403,9 @@ func (t *winTray) setIcon(src string) error {
 // LoadImage: https://msdn.microsoft.com/en-us/library/windows/desktop/ms648045(v=vs.85).aspx
 func (t *winTray) loadIconFrom(src string) (windows.Handle, error) {
 	// Save and reuse handles of loaded images
-	t.muLoadedImages.RLock()
+	t.muLoadedImages.Lock()
+	defer t.muLoadedImages.Unlock()
 	h, ok := t.loadedImages[src]
-	t.muLoadedImages.RUnlock()
 	if !ok {
 		srcPtr, err := windows.UTF16PtrFromString(src)
 		if err != nil {
@@ -491,9 +423,7 @@ func (t *winTray) loadIconFrom(src string) (windows.Handle, error) {
 			return 0, err
 		}
 		h = windows.Handle(res)
-		t.muLoadedImages.Lock()
 		t.loadedImages[src] = h
-		t.muLoadedImages.Unlock()
 	}
 	return h, nil
 }
@@ -503,12 +433,36 @@ func (t *winTray) GetIconHandle() windows.Handle {
 }
 
 func (t *winTray) DisplayFirstUseNotification() error {
+	return t.notify(firstTimeTitle, firstTimeMessage, 0)
+}
+
+func (t *winTray) notify(title, message string, timeout uint32) error {
 	t.muNID.Lock()
 	defer t.muNID.Unlock()
-	copy(t.nid.InfoTitle[:], windows.StringToUTF16(firstTimeTitle))
-	copy(t.nid.Info[:], windows.StringToUTF16(firstTimeMessage))
-	t.nid.Flags |= NIF_INFO
-	t.nid.Size = uint32(unsafe.Sizeof(*wt.nid))
+	if t.nid == nil {
+		return fmt.Errorf("tray unavailable")
+	}
+	// A balloon is one-shot. Do not replay it when Explorer recreates the icon.
+	notice := *t.nid
+	if err := notificationText(notice.InfoTitle[:], title); err != nil {
+		return err
+	}
+	if err := notificationText(notice.Info[:], message); err != nil {
+		return err
+	}
+	notice.Flags |= NIF_INFO
+	notice.Timeout = timeout
+	return notice.modify()
+}
 
-	return t.nid.modify()
+func notificationText(dst []uint16, s string) error {
+	text, err := windows.UTF16FromString(s)
+	if err != nil {
+		return err
+	}
+	if len(text) > len(dst) {
+		return fmt.Errorf("tray notification is too long")
+	}
+	copy(dst, text)
+	return nil
 }

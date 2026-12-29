@@ -5,19 +5,19 @@ package wintray
 import (
 	"fmt"
 	"log/slog"
-	"sync"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 var (
-	quitOnce            sync.Once
 	UI_REQUEST_MSG_ID   = WM_USER + 2
 	FOCUS_WINDOW_MSG_ID = WM_USER + 3
 )
 
 func (t *winTray) TrayRun() {
+	defer t.requests.close()
 	// Main message pump.
 	slog.Debug("starting event handling loop")
 	m := &struct {
@@ -29,23 +29,9 @@ func (t *winTray) TrayRun() {
 		Pt           point
 		LPrivate     uint32
 	}{}
+	draining := false
 	for {
 		ret, _, err := pGetMessage.Call(uintptr(unsafe.Pointer(m)), 0, 0, 0)
-
-		// Ignore WM_QUIT messages from the UI window, which shouldn't exit the main app
-		if m.Message == WM_QUIT && t.app.UIRunning() {
-			if t.app != nil {
-				slog.Debug("converting WM_QUIT to terminate call on webview")
-				t.app.UITerminate()
-			}
-			// Drain any other WM_QUIT messages
-			for {
-				ret, _, err = pGetMessage.Call(uintptr(unsafe.Pointer(m)), 0, 0, 0)
-				if m.Message != WM_QUIT {
-					break
-				}
-			}
-		}
 
 		// If the function retrieves a message other than WM_QUIT, the return value is nonzero.
 		// If the function retrieves the WM_QUIT message, the return value is zero.
@@ -56,13 +42,31 @@ func (t *winTray) TrayRun() {
 			slog.Error(fmt.Sprintf("get message failure: %v", err))
 			return
 		case 0:
-			// slog.Debug("XXX tray run loop exiting from handling", "message", fmt.Sprintf("0x%x", m.Message), "wParam", fmt.Sprintf("0x%x", m.Wparam), "lParam", fmt.Sprintf("0x%x", m.Lparam))
-			return
+			// Only drain duplicate webview quits. Once WM_DESTROY has
+			// fired there may never be another message to wake the pump.
+			if !t.drainWebviewQuit(draining) {
+				return
+			}
+			draining = true
 		default:
+			draining = false
 			pTranslateMessage.Call(uintptr(unsafe.Pointer(m))) //nolint:errcheck
 			pDispatchMessage.Call(uintptr(unsafe.Pointer(m)))  //nolint:errcheck
 		}
 	}
+}
+
+func (t *winTray) drainWebviewQuit(draining bool) bool {
+	if t.destroyed || t.app == nil {
+		return false
+	}
+	if !draining {
+		if !t.app.UIRunning() {
+			return false
+		}
+		t.app.UITerminate()
+	}
+	return true
 }
 
 // WindowProc callback function that processes messages sent to a window.
@@ -85,7 +89,9 @@ func (t *winTray) wndProc(hWnd windows.Handle, message uint32, wParam, lParam ui
 			// UI must be initialized on this thread so don't use the callbacks
 			t.app.UIRun("/settings")
 		case diagLogsMenuID:
-			t.showLogs()
+			if err := t.showLogs(); err != nil {
+				slog.Error("failed to open logs", "error", err)
+			}
 		default:
 			slog.Debug(fmt.Sprintf("Unexpected menu item id: %d", menuItemId))
 			lResult, _, _ = pDefWindowProc.Call(
@@ -107,19 +113,21 @@ func (t *winTray) wndProc(hWnd windows.Handle, message uint32, wParam, lParam ui
 			slog.Error(fmt.Sprintf("failed to unregister window %s", err))
 		}
 	case WM_DESTROY:
-		// slog.Debug("XXX WM_DESTROY triggered")
-		// TODO - does this need adjusting?
-		// same as WM_ENDSESSION, but throws 0 exit code after all
+		t.destroyed = true
+		t.requests.close()
 		defer pPostQuitMessage.Call(uintptr(int32(0))) //nolint:errcheck
 		fallthrough
 	case WM_ENDSESSION:
-		// slog.Debug("XXX WM_ENDSESSION triggered")
+		if message == WM_ENDSESSION && wParam == 0 {
+			return 0 // logoff was cancelled
+		}
 		t.muNID.Lock()
 		if t.nid != nil {
 			err := t.nid.delete()
 			if err != nil {
 				slog.Error(fmt.Sprintf("failed to delete nid: %s", err))
 			}
+			t.nid = nil
 		}
 		t.muNID.Unlock()
 	case t.wmSystrayMessage:
@@ -132,7 +140,7 @@ func (t *winTray) wndProc(hWnd windows.Handle, message uint32, wParam, lParam ui
 				slog.Error(fmt.Sprintf("failed to show menu: %s", err))
 			}
 		case 0x405: // TODO - how is this magic value derived for the notification left click
-			if t.pendingUpdate {
+			if t.pendingUpdate.Load() {
 				// TODO - revamp how detecting an update is notified to the user
 				t.app.DoUpdate()
 			}
@@ -150,27 +158,21 @@ func (t *winTray) wndProc(hWnd windows.Handle, message uint32, wParam, lParam ui
 		}
 	case t.wmTaskbarCreated: // on explorer.exe restarts
 		t.muNID.Lock()
-		err := t.nid.add()
-		if err != nil {
-			slog.Error(fmt.Sprintf("failed to refresh the taskbar on explorer restart: %s", err))
+		if t.nid != nil && !t.destroyed {
+			if err := t.nid.add(); err != nil {
+				slog.Error(fmt.Sprintf("failed to refresh the taskbar on explorer restart: %s", err))
+			}
 		}
 		t.muNID.Unlock()
 	case uint32(UI_REQUEST_MSG_ID):
-		// Requests for the UI must always come from the main event thread
-		l := int(wParam)
-		path := unsafe.String((*byte)(unsafe.Pointer(lParam)), l) //nolint:govet,gosec
-		t.app.UIRun(path)
+		if path, ok := t.requests.take(wParam); ok && t.app != nil {
+			t.app.UIRun(path)
+		}
 	case WM_COPYDATA:
-		// Handle URL scheme requests from other instances
-		if lParam != 0 {
-			cds := (*COPYDATASTRUCT)(unsafe.Pointer(lParam)) //nolint:govet,gosec
-			if cds.DwData == 1 {                             // Our identifier for URL scheme messages
-				// Convert the data back to string
-				data := make([]byte, cds.CbData)
-				copy(data, (*[1 << 30]byte)(unsafe.Pointer(cds.LpData))[:cds.CbData:cds.CbData]) //nolint:govet,gosec
-				urlScheme := string(data)
-				handleURLSchemeRequest(urlScheme)
-				lResult = 1 // Return non-zero to indicate success
+		if handler, ok := t.app.(URLSchemeHandler); ok {
+			if urlScheme, ok := copyURLMessage(lParam); ok {
+				handler.HandleURLScheme(urlScheme)
+				lResult = 1
 			}
 		}
 	case uint32(FOCUS_WINDOW_MSG_ID):
@@ -199,32 +201,24 @@ func focusUI(app AppCallbacks) {
 }
 
 func (t *winTray) Quit() {
-	// slog.Debug("XXX in winTray.Quit")
-	t.quitting = true
-	quitOnce.Do(quit)
+	t.quitOnce.Do(func() {
+		if ok, _, err := pPostMessage.Call(uintptr(t.window), WM_CLOSE, 0, 0); ok == 0 {
+			slog.Error("failed to post close message on shutdown", "error", err)
+		}
+	})
 }
 
 func SendUIRequestMessage(path string) {
-	boolRet, _, err := pPostMessage.Call(
-		uintptr(wt.window),
-		uintptr(UI_REQUEST_MSG_ID),
-		uintptr(len(path)),
-		uintptr(unsafe.Pointer(unsafe.StringData(path))),
-	)
-	if boolRet == 0 {
-		slog.Error(fmt.Sprintf("failed to post UI request message %s", err))
+	if wt.window == 0 {
+		return
 	}
-}
-
-func quit() {
-	boolRet, _, err := pPostMessage.Call(
-		uintptr(wt.window),
-		WM_CLOSE,
-		0,
-		0,
-	)
-	if boolRet == 0 {
-		slog.Error(fmt.Sprintf("failed to post close message on shutdown %s", err))
+	id := wt.requests.add(path)
+	if id == 0 {
+		return
+	}
+	if ok, _, err := pPostMessage.Call(uintptr(wt.window), uintptr(UI_REQUEST_MSG_ID), id, 0); ok == 0 {
+		wt.requests.take(id)
+		slog.Error("failed to post UI request message", "error", err)
 	}
 }
 
@@ -248,6 +242,9 @@ func findExistingInstance() uintptr {
 // CheckAndSendToExistingInstance attempts to send a URL scheme to an existing instance
 // Returns true if successfully sent to existing instance, false if no instance found
 func CheckAndSendToExistingInstance(urlScheme string) bool {
+	if urlScheme == "" || len(urlScheme) > maxURLMessageBytes {
+		return false
+	}
 	hwnd := findExistingInstance()
 	if hwnd == 0 {
 		// No existing window found
@@ -255,6 +252,9 @@ func CheckAndSendToExistingInstance(urlScheme string) bool {
 	}
 
 	data := []byte(urlScheme)
+	var pin runtime.Pinner
+	pin.Pin(&data[0])
+	defer pin.Unpin()
 	cds := COPYDATASTRUCT{
 		DwData: 1, // 1 to identify URL scheme messages
 		CbData: uint32(len(data)),
@@ -275,26 +275,6 @@ func CheckAndSendToExistingInstance(urlScheme string) bool {
 		return false
 	}
 	return true
-}
-
-// handleURLSchemeRequest processes a URL scheme request
-func handleURLSchemeRequest(urlScheme string) {
-	if urlScheme == "" {
-		slog.Warn("empty URL scheme request")
-		return
-	}
-
-	// Call the app callback to handle URL scheme requests
-	// This will delegate to the main app logic
-	if wt.app != nil {
-		if urlHandler, ok := wt.app.(URLSchemeHandler); ok {
-			urlHandler.HandleURLScheme(urlScheme)
-		} else {
-			slog.Warn("app does not implement URLSchemeHandler interface")
-		}
-	} else {
-		slog.Warn("wt.app is nil")
-	}
 }
 
 // CheckAndFocusExistingInstance attempts to find an existing instance and optionally focus it
