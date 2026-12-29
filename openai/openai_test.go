@@ -351,6 +351,43 @@ func TestFromChatRequestAdjacentTextAndMedia(t *testing.T) {
 	}
 }
 
+func TestFromChatRequestRejectsEmptyMedia(t *testing.T) {
+	for _, part := range []string{
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,"}}`,
+		`{"type":"input_audio","input_audio":{"data":"\r\n","format":"wav"}}`,
+	} {
+		var req ChatCompletionRequest
+		if err := json.Unmarshal([]byte(`{"messages":[{"role":"user","content":[`+part+`]}]}`), &req); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := FromChatRequest(req); err == nil {
+			t.Errorf("accepted empty attachment %s", part)
+		}
+	}
+}
+
+func TestCompletionStopSequences(t *testing.T) {
+	for _, stop := range []any{false, []any{"ok", nil}, []any{1, 2}} {
+		if _, err := FromChatRequest(ChatCompletionRequest{Stop: stop}); err == nil {
+			t.Errorf("chat accepted invalid stop %#v", stop)
+		}
+		if _, err := FromCompleteRequest(CompletionRequest{Stop: stop}); err == nil {
+			t.Errorf("completion accepted invalid stop %#v", stop)
+		}
+	}
+	want := []string{"a", "b"}
+	for _, stop := range []any{want, []any{"a", "b"}} {
+		chat, err := FromChatRequest(ChatCompletionRequest{Stop: stop})
+		if err != nil || !cmp.Equal(chat.Options["stop"], want) {
+			t.Errorf("chat stop %#v: got %+v, %v", stop, chat, err)
+		}
+		completion, err := FromCompleteRequest(CompletionRequest{Stop: stop})
+		if err != nil || !cmp.Equal(completion.Options["stop"], want) {
+			t.Errorf("completion stop %#v: got %+v, %v", stop, completion, err)
+		}
+	}
+}
+
 func TestFromCompleteRequest_Basic(t *testing.T) {
 	temp := float32(0.8)
 	req := CompletionRequest{
@@ -1438,6 +1475,17 @@ func TestToTimings(t *testing.T) {
 	}
 	if got.PredictedN != 10 || got.PredictedMS != 1000 || got.PredictedPerSecond != 10 {
 		t.Errorf("unexpected generation timings: %+v", got)
+	}
+}
+
+func TestTimingsPreserveFractionalMilliseconds(t *testing.T) {
+	got := ToTimings(api.Metrics{
+		PromptEvalCount: 2, PromptEvalDuration: 500 * time.Microsecond,
+		EvalCount: 3, EvalDuration: 1500 * time.Microsecond,
+	})
+	if got == nil || got.PromptMS != 0.5 || got.PromptPerTokenMS != 0.25 || got.PromptPerSecond != 4000 ||
+		got.PredictedMS != 1.5 || got.PredictedPerTokenMS != 0.5 || got.PredictedPerSecond != 2000 {
+		t.Fatalf("fractional timings = %+v", got)
 	}
 }
 

@@ -518,6 +518,22 @@ func TestTypedToolResultContent(t *testing.T) {
 	}
 }
 
+func TestFromMessagesRequestRejectsEmptyImage(t *testing.T) {
+	for _, block := range []string{
+		`{"type":"image","source":{"type":"base64","data":""}}`,
+		`{"type":"tool_result","tool_use_id":"id","content":[{"type":"image","source":{"type":"base64"}}]}`,
+		`{"type":"tool_result","tool_use_id":"id","content":[{"type":"image","source":{"type":"base64","data":"\r\n"}}]}`,
+	} {
+		var req MessagesRequest
+		if err := json.Unmarshal([]byte(`{"messages":[{"role":"user","content":[`+block+`]}]}`), &req); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := FromMessagesRequest(req); err == nil {
+			t.Errorf("accepted empty image in %s", block)
+		}
+	}
+}
+
 func TestFromMessagesRequest_WithToolResultImage(t *testing.T) {
 	imgData, _ := base64.StdEncoding.DecodeString(testImage)
 
@@ -2006,6 +2022,36 @@ func TestEstimateTokens_WithThinking(t *testing.T) {
 	// Thinking content should be counted
 	if tokens < 10 {
 		t.Errorf("expected at least 10 tokens with thinking content, got %d", tokens)
+	}
+}
+
+func TestEstimateTokensToolResultImages(t *testing.T) {
+	estimate := func(caption, data string, wire bool) int {
+		result := ContentBlock{Type: "tool_result", ToolUseID: "id", Content: []ContentBlock{
+			{Type: "text", Text: &caption},
+			{Type: "image", Source: &ImageSource{Type: "base64", Data: data}},
+		}}
+		req := MessagesRequest{Messages: []MessageParam{{Role: "user", Content: []ContentBlock{result}}}}
+		if wire {
+			raw, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req = MessagesRequest{}
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return EstimateInputTokens(req)
+	}
+	for _, wire := range []bool{false, true} {
+		before := estimate("photo", "AQID", wire)
+		if after := estimate("photo", strings.Repeat("AQID", 1024), wire); after != before {
+			t.Errorf("wire=%v: base64 size changed text estimate from %d to %d", wire, before, after)
+		}
+		if after := estimate("photo caption", "AQID", wire); after != before+2 {
+			t.Errorf("wire=%v: caption changed estimate from %d to %d, expected two more tokens", wire, before, after)
+		}
 	}
 }
 

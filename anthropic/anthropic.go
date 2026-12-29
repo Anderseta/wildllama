@@ -1028,6 +1028,9 @@ func resolveImageSource(source *ImageSource) (api.ImageData, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid base64 image data: %w", err)
 	}
+	if len(decoded) == 0 {
+		return nil, errors.New("empty base64 image data")
+	}
 
 	return decoded, nil
 }
@@ -1205,6 +1208,27 @@ func countContentBlock(block ContentBlock) int {
 	}
 	if block.Thinking != nil {
 		total += len(*block.Thinking)
+	}
+	// As with top-level images, base64 data never enters the text prompt.
+	// Count captions and keep the tool envelope, without serializing image bytes.
+	if block.Type == "tool_result" {
+		switch parts := block.Content.(type) {
+		case []ContentBlock:
+			for _, part := range parts {
+				if part.Type == "text" && part.Text != nil {
+					total += len(*part.Text)
+				}
+			}
+			block.Content = nil
+		case []any:
+			for _, part := range parts {
+				if m, ok := part.(map[string]any); ok && m["type"] == "text" {
+					text, _ := m["text"].(string)
+					total += len(text)
+				}
+			}
+			block.Content = nil
+		}
 	}
 	if block.Type == "tool_use" || block.Type == "tool_result" {
 		if data, err := json.Marshal(block); err == nil {

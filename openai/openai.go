@@ -301,8 +301,8 @@ func ToTimings(m api.Metrics) *Timings {
 		return nil
 	}
 
-	promptMS := float64(m.PromptEvalDuration.Milliseconds())
-	predictedMS := float64(m.EvalDuration.Milliseconds())
+	promptMS := float64(m.PromptEvalDuration) / float64(time.Millisecond)
+	predictedMS := float64(m.EvalDuration) / float64(time.Millisecond)
 	return &Timings{
 		PromptN:             m.PromptEvalCount,
 		PromptMS:            promptMS,
@@ -803,17 +803,8 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 
 	options := make(map[string]any)
 
-	switch stop := r.Stop.(type) {
-	case string:
-		options["stop"] = []string{stop}
-	case []any:
-		var stops []string
-		for _, s := range stop {
-			if str, ok := s.(string); ok {
-				stops = append(stops, str)
-			}
-		}
-		options["stop"] = stops
+	if err := setStopSequences(options, r.Stop); err != nil {
+		return nil, err
 	}
 
 	if r.MaxCompletionTokens != nil {
@@ -959,6 +950,9 @@ func appendMessageParts(messages []api.Message, base api.Message, content []any)
 			if err != nil {
 				return nil, fmt.Errorf("invalid input_audio base64 data: %w", err)
 			}
+			if len(audioBytes) == 0 {
+				return nil, errors.New("empty input_audio data")
+			}
 			appendMedia(audioBytes, i)
 		default:
 			return nil, errors.New("invalid message format")
@@ -998,7 +992,7 @@ func decodeImageURL(url string) (api.ImageData, error) {
 	}
 
 	img, err := base64.StdEncoding.DecodeString(url)
-	if err != nil {
+	if err != nil || len(img) == 0 {
 		return nil, errors.New("invalid image input")
 	}
 	return img, nil
@@ -1020,23 +1014,35 @@ func FromCompletionToolCall(toolCalls []ToolCall) ([]api.ToolCall, error) {
 	return apiToolCalls, nil
 }
 
+func setStopSequences(options map[string]any, value any) error {
+	switch stop := value.(type) {
+	case nil:
+		return nil
+	case string:
+		options["stop"] = []string{stop}
+	case []string:
+		options["stop"] = stop
+	case []any:
+		stops := make([]string, len(stop))
+		for i, s := range stop {
+			str, ok := s.(string)
+			if !ok {
+				return fmt.Errorf("invalid type for 'stop' field: %T", s)
+			}
+			stops[i] = str
+		}
+		options["stop"] = stops
+	default:
+		return fmt.Errorf("invalid type for 'stop' field: %T", stop)
+	}
+	return nil
+}
+
 // FromCompleteRequest converts a CompletionRequest to api.GenerateRequest
 func FromCompleteRequest(r CompletionRequest) (api.GenerateRequest, error) {
 	options := make(map[string]any)
-
-	switch stop := r.Stop.(type) {
-	case string:
-		options["stop"] = []string{stop}
-	case []any:
-		var stops []string
-		for _, s := range stop {
-			if str, ok := s.(string); ok {
-				stops = append(stops, str)
-			} else {
-				return api.GenerateRequest{}, fmt.Errorf("invalid type for 'stop' field: %T", s)
-			}
-		}
-		options["stop"] = stops
+	if err := setStopSequences(options, r.Stop); err != nil {
+		return api.GenerateRequest{}, err
 	}
 
 	if r.MaxTokens != nil {
