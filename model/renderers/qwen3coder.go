@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/orderedmap"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -28,33 +29,29 @@ func renderAdditionalKeys(obj any, handledKeys map[string]bool) string {
 		return ""
 	}
 
-	var m map[string]any
+	// Keep schema order and the original numeric literals in nested values.
+	var m orderedmap.Map[string, json.RawMessage]
 	if err := json.Unmarshal(data, &m); err != nil {
 		return ""
 	}
 
 	var sb strings.Builder
-	for key, value := range m {
-		if handledKeys[key] {
+	for key, value := range m.All() {
+		if handledKeys[key] || string(value) == "null" {
 			continue
 		}
 
-		// Check if value is a map or array (needs JSON serialization)
-		switch v := value.(type) {
-		case map[string]any, []any:
-			jsonBytes, _ := json.Marshal(v)
-			// TODO(drifkin): it would be nice to format the JSON here similarly to
-			// python's default json.dumps behavior (spaces after commas and colons).
-			// This would let us be byte-for-byte compatible with the reference
-			// implementation for most common inputs
-			jsonStr := string(jsonBytes)
-			sb.WriteString("\n<" + key + ">" + jsonStr + "</" + key + ">")
-		case nil:
-			continue
-		default:
-			// Simple types, convert to string
-			sb.WriteString("\n<" + key + ">" + fmt.Sprintf("%v", value) + "</" + key + ">")
+		sb.WriteString("\n<" + key + ">")
+		if len(value) > 0 && value[0] == '"' {
+			var s string
+			if err := json.Unmarshal(value, &s); err != nil {
+				return ""
+			}
+			sb.WriteString(s)
+		} else {
+			sb.Write(value)
 		}
+		sb.WriteString("</" + key + ">")
 	}
 
 	return sb.String()

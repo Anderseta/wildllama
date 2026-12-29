@@ -7,6 +7,29 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestFunctionGemmaParallelToolResultsByIdentity(t *testing.T) {
+	calls := []api.ToolCall{
+		{ID: "weather-id", Function: api.ToolCallFunction{Name: "weather"}},
+		{ID: "time-id", Function: api.ToolCallFunction{Name: "time"}},
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second api.Message
+	}{
+		{"by ID", api.Message{Role: "tool", ToolCallID: "time-id", Content: "12:00"}, api.Message{Role: "tool", ToolCallID: "weather-id", Content: "Sunny"}},
+		{"by name", api.Message{Role: "tool", ToolName: "time", Content: "12:00"}, api.Message{Role: "tool", ToolName: "weather", Content: "Sunny"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := (&FunctionGemmaRenderer{}).Render([]api.Message{
+				{Role: "user", Content: "Weather and time?"},
+				{Role: "assistant", ToolCalls: calls}, tc.first, tc.second,
+			}, nil, nil)
+			assert.NoError(t, err)
+			assert.Contains(t, got, "response:time{<escape>12:00<escape>}<end_function_response><start_function_response>response:weather{<escape>Sunny<escape>}")
+		})
+	}
+}
+
 func TestFunctionGemmaRenderer(t *testing.T) {
 	tests := []struct {
 		name     string

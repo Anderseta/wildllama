@@ -53,6 +53,9 @@ func (r *FunctionGemmaRenderer) Render(messages []api.Message, tools []api.Tool,
 
 	// Track previous message type for tool response handling
 	prevMessageType := ""
+	var callNames map[string]string
+	var lastCalls []api.ToolCall
+	var resultIndex int
 
 	for i, message := range loopMessages {
 		switch message.Role {
@@ -67,7 +70,14 @@ func (r *FunctionGemmaRenderer) Render(messages []api.Message, tools []api.Tool,
 			}
 
 			if len(message.ToolCalls) > 0 {
+				lastCalls, resultIndex = message.ToolCalls, 0
 				for _, tc := range message.ToolCalls {
+					if tc.ID != "" {
+						if callNames == nil {
+							callNames = make(map[string]string)
+						}
+						callNames[tc.ID] = tc.Function.Name
+					}
 					sb.WriteString(r.formatToolCall(tc))
 				}
 				// After tool calls, expect tool responses
@@ -82,6 +92,7 @@ func (r *FunctionGemmaRenderer) Render(messages []api.Message, tools []api.Tool,
 			}
 
 		case "user":
+			lastCalls = nil
 			if prevMessageType != "tool_response" {
 				sb.WriteString("<start_of_turn>user\n")
 			}
@@ -90,23 +101,16 @@ func (r *FunctionGemmaRenderer) Render(messages []api.Message, tools []api.Tool,
 			sb.WriteString("<end_of_turn>\n")
 
 		case "tool":
-			toolName := ""
-			// Find the tool name from the previous assistant's tool call
-			for j := i - 1; j >= 0; j-- {
-				if loopMessages[j].Role == "assistant" && len(loopMessages[j].ToolCalls) > 0 {
-					// Count how many tool messages came before this one
-					toolIdx := 0
-					for k := j + 1; k < i; k++ {
-						if loopMessages[k].Role == "tool" {
-							toolIdx++
-						}
-					}
-					if toolIdx < len(loopMessages[j].ToolCalls) {
-						toolName = loopMessages[j].ToolCalls[toolIdx].Function.Name
-					}
-					break
-				}
+			// Parallel calls can finish out of order. Only use position for
+			// legacy transcripts with no matching ID or explicit tool name.
+			toolName := callNames[message.ToolCallID]
+			if toolName == "" {
+				toolName = message.ToolName
 			}
+			if toolName == "" && resultIndex < len(lastCalls) {
+				toolName = lastCalls[resultIndex].Function.Name
+			}
+			resultIndex++
 
 			if prevMessageType != "tool_call" {
 				sb.WriteString("<start_function_response>")

@@ -1,6 +1,7 @@
 package renderers
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -19,6 +20,13 @@ func (r *Qwen3VLRenderer) LeadingBOS() string {
 }
 
 func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
+	if slices.ContainsFunc(messages, func(m api.Message) bool { return m.Role == "developer" }) {
+		var err error
+		messages, err = NormalizeQwenInstructionMessages(messages)
+		if err != nil {
+			return "", err
+		}
+	}
 	var sb strings.Builder
 
 	isThinking := r.isThinking
@@ -76,7 +84,8 @@ func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think
 			if isThinking && i > lastQueryIndex && (lastMessage || message.Thinking != "") {
 				sb.WriteString("<think>\n")
 				sb.WriteString(strings.Trim(message.Thinking, "\n"))
-				if content != "" {
+				// Only a final thinking-only prefill can leave the block open.
+				if !prefill || content != "" || len(message.ToolCalls) > 0 {
 					sb.WriteString("\n</think>\n\n")
 					sb.WriteString(strings.TrimLeft(content, "\n"))
 				}

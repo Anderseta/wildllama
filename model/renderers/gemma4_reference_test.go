@@ -1641,6 +1641,25 @@ func TestGemma4LargeRendererOmitsEmptyThoughtBlockWhenThinkingEnabled(t *testing
 	assert.NotContains(t, got, "<|channel>thought\n<channel|>")
 }
 
+func TestGemma4ToolImagesRetainMessageIDs(t *testing.T) {
+	messages := []api.Message{
+		{Role: "user", Content: "initial", Images: []api.ImageData{{1}}},
+		{Role: "assistant", Content: "source", Images: []api.ImageData{{2}}, ToolCalls: []api.ToolCall{
+			{ID: "a", Function: api.ToolCallFunction{Name: "lookup"}},
+		}},
+		{Role: "tool", ToolCallID: "a", Content: "result", Images: []api.ImageData{{3}}},
+		{Role: "user", Content: "next", Images: []api.ImageData{{4}}},
+	}
+	for _, first := range []bool{false, true} {
+		r := Gemma4Renderer{useImgTags: true, contentBeforeToolCalls: first}
+		got, err := r.Render(messages, nil, nil)
+		assert.NoError(t, err)
+		for _, tag := range []string{"[img-0] initial", "[img-1] source", "[img-2] result", "[img-3] next"} {
+			assert.Contains(t, got, tag)
+		}
+	}
+}
+
 func TestGemma4RendererCanonicalToolContinuations(t *testing.T) {
 	q := `<|"|>`
 	messages := []api.Message{

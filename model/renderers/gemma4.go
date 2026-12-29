@@ -97,10 +97,14 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 			sb.WriteString("\n<channel|>")
 		}
 
+		// Media IDs follow request order, even when the template writes
+		// the tool responses before the calling assistant's content.
+		messageImageOffset := imageOffset
+		imageOffset += len(message.Images)
 		contentFirst := r.contentBeforeToolCalls && role == "model" && len(message.ToolCalls) > 0
 		messageHadContent := false
 		if contentFirst {
-			messageHadContent = r.renderMessageContent(&sb, message, role, &imageOffset)
+			messageHadContent = r.renderMessageContent(&sb, message, role, &messageImageOffset)
 		}
 
 		if len(message.ToolCalls) > 0 {
@@ -121,7 +125,7 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 		}
 
 		if !contentFirst {
-			messageHadContent = r.renderMessageContent(&sb, message, role, &imageOffset)
+			messageHadContent = r.renderMessageContent(&sb, message, role, &messageImageOffset)
 		}
 
 		nextNonToolRole := r.nextNonToolRole(loopMessages, i)

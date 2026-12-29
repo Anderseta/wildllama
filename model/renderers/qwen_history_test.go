@@ -7,6 +7,52 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestQwen3VLDeveloperHistory(t *testing.T) {
+	msgs := []api.Message{
+		{Role: "system", Content: "one"},
+		{Role: "user", Content: "question"},
+		{Role: "developer", Content: "two"},
+		{Role: "assistant", Content: "answer"},
+	}
+	for _, name := range []string{"qwen3-vl-instruct", "qwen3-vl-thinking"} {
+		got, err := RenderWithRenderer(name, msgs, nil, nil)
+		if err != nil || !strings.HasPrefix(got, "<|im_start|>system\none\n\ntwo<|im_end|>\n<|im_start|>user\nquestion<|im_end|>\n") {
+			t.Errorf("%s lost instructions: prompt %q, error %v", name, got, err)
+		}
+	}
+}
+
+func TestQwen3VLClosesThinkingBeforeToolCall(t *testing.T) {
+	msgs := []api.Message{
+		{Role: "user", Content: "question"},
+		{Role: "assistant", Thinking: "lookup needed", ToolCalls: []api.ToolCall{
+			{Function: api.ToolCallFunction{Name: "lookup"}},
+		}},
+		{Role: "tool", Content: "found"},
+	}
+	for _, history := range [][]api.Message{msgs[:2], msgs} {
+		got, err := RenderWithRenderer("qwen3-vl-thinking", history, nil, nil)
+		if err != nil || !strings.Contains(got, "<think>\nlookup needed\n</think>\n\n<tool_call>") {
+			t.Errorf("tool call in unfinished thinking block: prompt %q, error %v", got, err)
+		}
+	}
+}
+
+func TestQwen3CoderAdditionalKeysPreserveNumbersAndOrder(t *testing.T) {
+	prop := api.ToolProperty{
+		Type:     api.PropertyType{"array"},
+		Items:    map[string]any{"type": "integer"},
+		Enum:     []any{int64(9007199254740993)},
+		Required: []string{"id"},
+	}
+	const want = "\n<items>{\"type\":\"integer\"}</items>\n<enum>[9007199254740993]</enum>\n<required>[\"id\"]</required>"
+	for range 10 {
+		if got := renderAdditionalKeys(prop, map[string]bool{"type": true}); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}
+
 func TestQwenLargeHistoryPreservesContentOrder(t *testing.T) {
 	history := func(expand func(string) string) []api.Message {
 		return []api.Message{
