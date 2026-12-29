@@ -11,24 +11,41 @@ import (
 
 // Older backends can rely on indices alone. Assign IDs only once the
 // entire batch is confirmed, without changing any runner-owned slices.
-func ensureToolCallIDs(calls []api.ToolCall) []api.ToolCall {
-	var used map[string]bool
+func ensureToolCallIDs(calls []api.ToolCall, history []api.Message) []api.ToolCall {
+	if len(calls) == 0 {
+		return calls
+	}
+	// Reserve even the IDs later in the batch before generating any.
+	// A reused ID makes a result ambiguous and prevents compaction.
+	used := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		used[call.ID] = false
+	}
+	for i := range history {
+		if id := history[i].ToolCallID; id != "" {
+			used[id] = true
+		}
+		for _, call := range history[i].ToolCalls {
+			used[call.ID] = true
+		}
+	}
+	cloned := false
 	for i := range calls {
-		if strings.TrimSpace(calls[i].ID) != "" {
-			continue
-		}
-		if used == nil {
-			calls = slices.Clone(calls)
-			used = make(map[string]bool, len(calls))
-			for _, call := range calls {
-				used[call.ID] = true
+		id := calls[i].ID
+		if strings.TrimSpace(id) == "" || used[id] {
+			if !cloned {
+				calls = slices.Clone(calls)
+				cloned = true
 			}
+			for {
+				id = toolCallId()
+				if _, reserved := used[id]; !reserved {
+					break
+				}
+			}
+			calls[i].ID = id
 		}
-		id := toolCallId()
-		for used[id] {
-			id = toolCallId()
-		}
-		calls[i].ID, used[id] = id, true
+		used[id] = true
 	}
 	return calls
 }
@@ -37,6 +54,7 @@ func ensureToolCallIDs(calls []api.ToolCall) []api.ToolCall {
 // transport status arrives. Stream text immediately, keep just the calls and
 // one terminal frame until the runner has returned successfully.
 type chatDelivery struct {
+	history   []api.Message
 	progress  llm.GenerationProgressEmitter
 	pending   []api.ToolCall
 	truncated bool
@@ -75,7 +93,7 @@ func (d *chatDelivery) finish(ctx context.Context, ch chan<- any, success bool) 
 		return
 	}
 	if success && d.final.DoneReason != "" {
-		d.final.Message.ToolCalls = ensureToolCallIDs(d.final.Message.ToolCalls)
+		d.final.Message.ToolCalls = ensureToolCallIDs(d.final.Message.ToolCalls, d.history)
 		sendResponse(ctx, ch, d.final)
 	} else if d.final.Message.Content != "" || d.final.Message.Thinking != "" {
 		// Preserve the final piece of visible output on a late failure.

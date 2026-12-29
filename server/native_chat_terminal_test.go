@@ -109,6 +109,43 @@ func TestChatDeliveryPreservesSuppliedIDsAndCompletesAnonymousCalls(t *testing.T
 	}
 }
 
+func TestNativeChatDoesNotReuseToolCallIDs(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+	t.Setenv("OLLAMA_GO_TEMPLATE", "")
+	gin.SetMode(gin.TestMode)
+	call := func(id string) api.ToolCall {
+		return api.ToolCall{ID: id, Function: api.ToolCallFunction{Name: "read", Arguments: api.NewToolCallFunctionArguments()}}
+	}
+	calls := []api.ToolCall{call("existing"), call("fresh"), call("fresh"), call("from-result"), call("other")}
+	fixture := &mockRunner{ChatFn: func(_ context.Context, _ llm.ChatRequest, emit func(llm.ChatResponse)) error {
+		emit(llm.ChatResponse{Message: api.Message{ToolCalls: calls[:2]}})
+		emit(llm.ChatResponse{Message: api.Message{ToolCalls: calls[2:]}, Done: true, DoneReason: llm.DoneReasonStop})
+		return nil
+	}}
+	s := newServerWithMockRunner(t, fixture)
+	createMinimalGGUFModel(t, s, "native-tool-ids", gguftest.KV{"tokenizer.chat_template": "{{ tools }}{{ messages[0]['content'] }}"}, "", nil)
+	stream := false
+	w := createRequest(t, s.ChatHandler, api.ChatRequest{Model: "native-tool-ids", Stream: &stream,
+		Messages: []api.Message{{Role: "user", Content: "first"}, {Role: "assistant", ToolCalls: []api.ToolCall{call("existing")}}, {Role: "tool", ToolCallID: "existing", Content: "done"}, {Role: "tool", ToolCallID: "from-result", Content: "earlier result"}, {Role: "user", Content: "next"}},
+		Tools:    []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "read", Parameters: api.ToolFunctionParameters{Type: "object"}}}},
+	})
+	var got api.ChatResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.Done || len(got.Message.ToolCalls) != len(calls) {
+		t.Fatalf("status=%d response=%s", w.Code, w.Body.String())
+	}
+	used := map[string]bool{"existing": true, "from-result": true}
+	for i, c := range got.Message.ToolCalls {
+		if c.ID == "" || used[c.ID] {
+			t.Errorf("ambiguous ID %q on call %d", c.ID, i)
+		}
+		used[c.ID] = true
+	}
+	if got.Message.ToolCalls[1].ID != "fresh" || got.Message.ToolCalls[4].ID != "other" || calls[0].ID != "existing" || calls[2].ID != "fresh" || calls[3].ID != "from-result" {
+		t.Fatal("overwrote a valid ID or changed runner storage")
+	}
+}
+
 func TestNativeChatToolCallTruncationFlag(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, truncated := range []bool{false, true} {

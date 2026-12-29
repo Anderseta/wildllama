@@ -872,7 +872,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				final.Context, err = r.Tokenize(streamCtx, prompt+sb.String())
 			}
 			if err == nil {
-				final.ToolCalls = ensureToolCallIDs(final.ToolCalls)
+				final.ToolCalls = ensureToolCallIDs(final.ToolCalls, nil)
 				sendResponse(streamCtx, ch, final)
 				return
 			}
@@ -3795,7 +3795,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		defer cancel()
 
 		var parserErr error
-		var delivery chatDelivery
+		delivery := chatDelivery{history: req.Messages}
 
 		err := recovery.completion(ctx, &r, llm.CompletionRequest{
 			Prompt:          prompt,
@@ -4011,7 +4011,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	go func() {
 		defer close(ch)
 
-		var delivery chatDelivery
+		delivery := chatDelivery{history: req.Messages}
 		onResponse := func(r llm.ChatResponse) {
 			res := api.ChatResponse{
 				PromptProgress:     r.PromptProgress,
