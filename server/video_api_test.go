@@ -474,6 +474,7 @@ func TestVideoResumeRejectsDifferentValidCheckpoint(t *testing.T) {
 func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	_, service, router, _, _ := newImageTestService(t)
 	profile := defaultVideoProfile()
+	profile.Width, profile.Height, profile.Frames = 64, 64, 5
 	job := &imageJob{
 		ID: "resume-from-disk", RequestID: "resume-from-disk", Kind: "video", Status: "failed",
 		ComputeBackend: "cpu", RAMOffload: true, EffectiveMode: "exclusive", Memory: &imageJobMemory{PeakRSSBytes: 8192},
@@ -484,13 +485,15 @@ func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	frame := deletionFixture(t, service, "fixture", "image.png", false)
 	frame.MIMEType = "image/png"
 	service.assets[frame.AssetID] = frame
-	service.workerStarted = true // Leave the job queued so no disk read can run yet.
+	service.workerStarted = true // Leave the job queued without loading the latent payload.
 	base := "/api/videos/jobs/" + job.ID
 	resume := func() *httptest.ResponseRecorder {
 		return imageTestHTTP(router, "POST", base+"/resume", nil, "")
 	}
 	require.Equal(t, 409, resume().Code)
-	job.diskStep = 1
+	writeQueueHistoryStep(t, job)
+	job.discoverSavedStep()
+	require.Equal(t, 1, job.diskStep)
 	service.assetDeletions = map[string]imageAssetRecord{frame.AssetID: frame}
 	require.Equal(t, 409, resume().Code)
 	require.Empty(t, service.queue)
@@ -503,7 +506,26 @@ func TestWanVideoQueuedResumeDoesNotLoadSavedStep(t *testing.T) {
 	job.FinishedAt = &finished
 	recovery := filepath.Join(service.root, "job-state", job.ID+".json")
 	require.NoError(t, writeImageJSON(recovery, job))
-	// The checkpoint was discovered at startup but has since become unavailable.
+	// A removed or replaced checkpoint must not start a new attempt, lose
+	// the previous receipt or reserve a worker before the file is repaired.
+	path := job.videoCheckpointPath()
+	require.NoError(t, os.Remove(path))
+	require.Equal(t, 409, resume().Code)
+	require.FileExists(t, recovery)
+	require.Empty(t, service.queue)
+	require.Same(t, job, service.jobs[0])
+	writeQueueHistoryStep(t, job)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	binary.LittleEndian.PutUint32(data[16:], 2)
+	binary.LittleEndian.PutUint32(data[28:], 0)
+	binary.LittleEndian.PutUint32(data[28:], crc32.ChecksumIEEE(data))
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	require.Equal(t, 409, resume().Code)
+	require.FileExists(t, recovery)
+	require.Empty(t, service.queue)
+	require.Same(t, job, service.jobs[0])
+	writeQueueHistoryStep(t, job)
 	response := resume()
 	require.Equal(t, 202, response.Code, response.Body.String())
 	require.NoFileExists(t, recovery)

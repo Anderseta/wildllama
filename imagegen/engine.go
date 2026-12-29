@@ -893,16 +893,15 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		log.emit(Progress{Phase: "preparing", Message: fmt.Sprintf("Editando recorte de %d × %d pixels em %d × %d. A saída mantém as dimensões da referência.", r.crop.Dx(), r.crop.Dy(), p.Width, p.Height)}, true)
 	}
 	mode := imageGPUResident
-	residentFailedAt := 0
+	residentFailedAt := max(0, r.GPUResidentFailedAtMiB)
 	if r.CPUOnly {
 		if cpuErr := r.Video.CPUFallbackError(); cpuErr != nil {
 			return Result{}, cpuErr
 		}
 		mode = imageRAMCPU
-	} else if p.OffloadToCPU && p.MaxVRAMMiB > 0 && p.MaxVRAMMiB <= r.GPUResidentFailedAtMiB {
+	} else if p.OffloadToCPU && p.MaxVRAMMiB > 0 && p.MaxVRAMMiB <= residentFailedAt {
 		mode = imageRAMGPU
-		residentFailedAt = r.GPUResidentFailedAtMiB
-		log.emit(Progress{Phase: "ram_offload", Message: "Reutilizando a execução em GPU com apoio da RAM, validada neste lote."}, true)
+		log.emit(Progress{Phase: "ram_offload", Message: "O modelo já excedeu esse limite de VRAM neste lote. Tentando a GPU com apoio da RAM."}, true)
 	}
 	reference, checkpoint, err := prepareWanRecovery(p, r)
 	if err != nil {
@@ -1150,7 +1149,10 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if mode == imageRAMGPU {
+	// A CPU fallback (or a CPU-only turn) does not invalidate a confirmed
+	// resident failure. Keep trying GPU compute with RAM offload at this
+	// budget, and retry full residency when the available budget grows.
+	if mode != imageGPUResident {
 		result.GPUResidentFailedAtMiB = residentFailedAt
 	}
 	log.emit(Progress{Phase: "completed", Message: "Image saved", Current: p.Steps, Total: p.Steps}, true)

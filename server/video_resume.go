@@ -539,12 +539,16 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 			f.Close()
 		}
 		next := *job
-		// A paused job with no first step can start at zero, but an unreadable
-		// checkpoint must be repaired first. Retry only its header here.
-		if job.unreadableStep {
+		// Discovery can be stale. When the worker needs the disk copy, check
+		// its header before replacing the paused job and its recovery record.
+		// Loading and validating the payload still belongs to the worker.
+		if job.unreadableStep || job.diskStep > job.checkpoint.Step() {
 			n, err := job.savedVideoStep()
 			if err != nil {
 				return 409, gin.H{"error": "Não foi possível ler o passo salvo para retomar o vídeo: " + err.Error()}
+			}
+			if job.diskStep > 0 && n != job.diskStep {
+				return 409, gin.H{"error": "O passo salvo não corresponde à geração original."}
 			}
 			next.diskStep, next.unreadableStep = n, false
 		}

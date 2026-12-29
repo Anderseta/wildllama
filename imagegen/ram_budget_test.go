@@ -276,6 +276,22 @@ func TestClassifiedGPUFailureRetriesOnCPUWithSameSeedReferencesAndQuality(t *tes
 			if engine.Status().Running {
 				t.Fatal("CPU recovery left a child process active")
 			}
+			if result.GPUResidentFailedAtMiB != profile.MaxVRAMMiB {
+				t.Fatal("CPU recovery forgot the confirmed GPU-resident failure", result)
+			}
+			if count == 1 {
+				// The next item may still fit with RAM offload. Keep CUDA compute,
+				// but don't repeat the failed resident attempt at the same cap.
+				request.ReferenceImages = refs
+				request.OutputPath = filepath.Join(dir, "outputs", "next.png")
+				request.GPUResidentFailedAtMiB = result.GPUResidentFailedAtMiB
+				t.Setenv("WILDIMAGE_FAKE_CHILD", "gpu-oom-then-ram")
+				next, err := engine.Run(t.Context(), profile, request, nil)
+				attempts = imageAttempts(t, attemptPath)
+				if err != nil || len(attempts) != 4 || imageArgument(t, attempts[3], "--backend") != "cuda0" || imageArgument(t, attempts[3], "--params-backend") != "cpu" {
+					t.Fatalf("expected one GPU attempt with RAM offload: %#v, %v, %v", next, err, attempts)
+				}
+			}
 		})
 	}
 }
@@ -377,10 +393,13 @@ func TestCPUAdmissionStartsOneCPUProcessWithoutAGPUAttempt(t *testing.T) {
 	t.Setenv("WILDIMAGE_FAKE_ATTEMPTS", path)
 	t.Setenv("WILDIMAGE_FAKE_CHILD", "gpu-oom-then-cpu")
 	var phases []string
-	request := Request{Prompt: "literal --prompt ; &", Seed: 42, CPUOnly: true, OutputPath: filepath.Join(dir, "outputs", "image.png")}
+	request := Request{Prompt: "literal --prompt ; &", Seed: 42, CPUOnly: true, GPUResidentFailedAtMiB: 8023, OutputPath: filepath.Join(dir, "outputs", "image.png")}
 	result, err := engine.Run(t.Context(), profile, request, func(progress Progress) { phases = append(phases, progress.Phase) })
 	if err != nil || result.Path != request.OutputPath {
 		t.Fatal("initial CPU admission failed", result, err)
+	}
+	if result.GPUResidentFailedAtMiB != request.GPUResidentFailedAtMiB {
+		t.Fatal("CPU-only admission must preserve the previous failure without probing the GPU", result)
 	}
 	attempts := imageAttempts(t, path)
 	if len(attempts) != 1 || imageArgument(t, attempts[0], "--backend") != "cpu" || slices.Contains(phases, "cpu_fallback") {
