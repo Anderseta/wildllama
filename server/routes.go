@@ -2497,52 +2497,67 @@ func (s *Server) HeadBlobHandler(c *gin.Context) {
 }
 
 func (s *Server) CreateBlobHandler(c *gin.Context) {
+	status, failure := importRequestBlob(c)
+	if failure != nil {
+		c.AbortWithStatusJSON(status, failure)
+		return
+	}
+	c.Status(status)
+}
+
+// Release reservations and the cleanup gate before writing to the client.
+func importRequestBlob(c *gin.Context) (int, gin.H) {
 	downloadCleanupGate.RLock()
 	defer downloadCleanupGate.RUnlock()
 	digest := manifest.NormalizeDigest(c.Param("digest"))
 	path, err := manifest.BlobsPath(digest)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+		return http.StatusBadRequest, gin.H{"error": err.Error()}
 	}
 
+	ctx := c.Request.Context()
 	size := c.Request.ContentLength
-	_, err = checkImportBlob(c.Request.Context(), path, digest, size)
+	_, err = checkImportBlob(ctx, path, digest, size)
 	switch {
+	case ctx.Err() != nil:
+		return 499, gin.H{"error": ctx.Err().Error()}
 	case errors.Is(err, os.ErrNotExist), errors.Is(err, errDigestMismatch):
 		// Replace a damaged file only after validating the new payload.
 	case err != nil:
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return http.StatusInternalServerError, gin.H{"error": err.Error()}
 	default:
-		c.Status(http.StatusOK)
-		return
+		return http.StatusOK, nil
 	}
 
-	reservation, err := modelTransfersDisk.reserve(c.Request.Context(), path, max(0, size))
+	reservation, err := modelTransfersDisk.reserve(ctx, path, max(0, size))
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInsufficientStorage, gin.H{"error": err.Error(), "code": "insufficient_disk_space", "retryable": false})
-		return
+		if ctx.Err() != nil {
+			return 499, gin.H{"error": ctx.Err().Error()}
+		}
+		return http.StatusInsufficientStorage, gin.H{"error": err.Error(), "code": "insufficient_disk_space", "retryable": false}
 	}
 	defer reservation.close()
-	reader := &modelDiskReader{source: modelBlobReader{context: c.Request.Context(), source: c.Request.Body}, reservation: reservation, unknown: size < 0}
+	controller := http.NewResponseController(c.Writer)
+	defer guardRequestUpload(ctx, controller, c.Request.Body)()
+	source := &uploadReader{ctx: ctx, controller: controller, body: c.Request.Body, remaining: size}
+	reader := &modelDiskReader{source: source, reservation: reservation, unknown: size < 0}
 	if _, err := manifest.ImportLayer(reader, "", digest); err != nil {
-		if errors.Is(err, manifest.ErrLayerDigestMismatch) {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
+		if ctx.Err() != nil {
+			return 499, gin.H{"error": ctx.Err().Error()}
+		}
+		if errors.Is(err, manifest.ErrLayerDigestMismatch) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, errUploadSize) {
+			return http.StatusBadRequest, gin.H{"error": err.Error()}
 		}
 		if imagegen.IsDiskSpaceError(err) {
-			c.AbortWithStatusJSON(http.StatusInsufficientStorage, gin.H{"error": err.Error(), "code": "insufficient_disk_space", "retryable": false})
-			return
+			return http.StatusInsufficientStorage, gin.H{"error": err.Error(), "code": "insufficient_disk_space", "retryable": false}
 		}
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return http.StatusInternalServerError, gin.H{"error": err.Error()}
 	}
 
 	// An earlier interrupted transfer may have left a verification marker
 	// and metadata belonging to the damaged file.
 	removeGGUFMetadata(digest)
-	c.Status(http.StatusCreated)
+	return http.StatusCreated, nil
 }
 
 func isLocalIP(ip netip.Addr) bool {
@@ -2766,7 +2781,18 @@ func (s *Server) ModelRecommendationsExperimentalHandler(c *gin.Context) {
 	})
 }
 
+var registerWebP = sync.OnceFunc(func() {
+	image.RegisterFormat("webp", "RIFF????WEBP", webp.Decode, webp.DecodeConfig)
+})
+
 func Serve(ln net.Listener) error {
+	// net/http owns the listener only after startup checks succeed.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			_ = ln.Close()
+		}
+	}()
 	slog.SetDefault(logutil.NewLogger(os.Stderr, envconfig.LogLevel()))
 	slog.Info("server config", "env", envconfig.Values())
 	cloudDisabled, _ := internalcloud.Status()
@@ -2825,45 +2851,21 @@ func Serve(ln net.Listener) error {
 		return err
 	}
 
-	http.Handle("/", h)
-
-	ctx, done := context.WithCancel(context.Background())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	schedCtx, schedDone := context.WithCancel(ctx)
 	sched := InitScheduler(schedCtx)
 	s.sched = sched
-	defer s.stopImageJobs()
-	s.modelCaches.Start(ctx)
-
-	slog.Info(fmt.Sprintf("Listening on %s (version %s)", ln.Addr(), version.Version))
-	srvr := &http.Server{
-		// Use http.DefaultServeMux so we get net/http/pprof for
-		// free.
-		//
-		// TODO(bmizerany): Decide if we want to make this
-		// configurable so it is not exposed by default, or allow
-		// users to bind it to a different port. This was a quick
-		// and easy way to get pprof, but it may not be the best
-		// way.
-		Handler: nil,
-	}
-
-	// listen for a ctrl+c and stop any loaded llm
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-signals
-		srvr.Close()
+	// A listener failure needs the same cleanup as a normal stop.
+	defer func() {
 		s.stopImageJobs()
 		schedDone()
 		sched.unloadAllRunners()
-		done()
 	}()
 
+	s.modelCaches.Start(ctx)
 	s.sched.Run(schedCtx)
-
-	// register the experimental webp decoder
-	// so webp images can be used in multimodal inputs
-	image.RegisterFormat("webp", "RIFF????WEBP", webp.Decode, webp.DecodeConfig)
+	registerWebP()
 
 	// At startup we retrieve GPU information so we can get log messages before loading a model
 	// This will log warnings to the log in case we have problems with detected GPUs
@@ -2874,14 +2876,36 @@ func Serve(ln net.Listener) error {
 	s.defaultNumCtx = defaultCtx
 	slog.Info("vram-based default context", "total_vram", format.HumanBytes2(totalVRAM), "default_num_ctx", s.defaultNumCtx)
 
-	err = srvr.Serve(ln)
-	// If server is closed from the signal handler, wait for the ctx to be done
-	// otherwise error out quickly
-	if !errors.Is(err, http.ErrServerClosed) {
-		return err
+	slog.Info(fmt.Sprintf("Listening on %s (version %s)", ln.Addr(), version.Version))
+	handedOff = true
+	return serveHTTP(ctx, ln, h)
+}
+
+func serveHTTP(parent context.Context, ln net.Listener, handler http.Handler) error {
+	// A process can restart its listener. Keep routes and connection
+	// lifetimes local to this instance, including on unexpected Accept errors.
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	mux := http.NewServeMux()
+	mux.Handle("/", handler)
+	base := context.WithValue(ctx, cacheLifetimeKey{}, ctx)
+	srv := &http.Server{
+		Handler:           mux,
+		BaseContext:       func(net.Listener) context.Context { return base },
+		ReadHeaderTimeout: 30 * time.Second,
 	}
-	<-ctx.Done()
-	return nil
+	stopped := make(chan struct{})
+	context.AfterFunc(ctx, func() {
+		defer close(stopped)
+		_ = srv.Close()
+	})
+	err := srv.Serve(ln)
+	cancel()
+	<-stopped
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
 
 func defaultContextForGPUs(gpus []ml.DeviceInfo, reserve uint64) (uint64, int) {

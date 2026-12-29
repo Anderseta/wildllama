@@ -30,24 +30,12 @@ type storedVideoSource struct {
 // This service accepts a single preparation at a time. Renew the deadline
 // while bytes arrive rather than imposing a total limit on large transfers.
 func receiveVideoUpload(ctx context.Context, controller *http.ResponseController, body io.Reader, f *os.File, size int64) error {
-	const timeout = 2 * time.Minute
-	var nextDeadline time.Time
+	src := &uploadReader{ctx: ctx, controller: controller, body: body, remaining: size}
 	dir := filepath.Dir(f.Name())
 	checkAt := size - 128<<20
 	buf := make([]byte, min(size, 128<<10))
 	for remaining := size; remaining > 0; {
-		now := time.Now()
-		if !now.Before(nextDeadline) {
-			_ = controller.SetReadDeadline(now.Add(timeout))
-			nextDeadline = now.Add(5 * time.Second)
-		}
-		if err := ctx.Err(); err != nil {
-			// Cancellation may have raced the renewal above. Don't leave
-			// Body.Close draining the connection with a fresh deadline.
-			_ = controller.SetReadDeadline(time.Now())
-			return err
-		}
-		n, err := body.Read(buf[:min(int64(len(buf)), remaining)])
+		n, err := src.Read(buf[:min(int64(len(buf)), remaining)])
 		if n > 0 {
 			if _, writeErr := f.Write(buf[:n]); writeErr != nil {
 				return writeErr
@@ -59,9 +47,6 @@ func receiveVideoUpload(ctx context.Context, controller *http.ResponseController
 				break
 			}
 			return err
-		}
-		if n == 0 {
-			return io.ErrNoProgress
 		}
 		if remaining <= checkAt {
 			if err := imagegen.CheckDiskSpace(ctx, dir, remaining+(64<<20)); err != nil {
@@ -102,20 +87,9 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 	ctx, cancel := context.WithCancel(imagegen.WithDiskReserve(c.Request.Context(), reserve))
 	defer cancel()
 	body, controller := c.Request.Body, http.NewResponseController(c.Writer)
-	done := make(chan struct{})
 	stopShutdown := context.AfterFunc(parent, cancel)
 	defer stopShutdown()
-	stop := context.AfterFunc(ctx, func() {
-		defer close(done)
-		_ = controller.SetReadDeadline(time.Now())
-		_ = controller.SetWriteDeadline(time.Now())
-		_ = body.Close()
-	})
-	defer func() {
-		if !stop() {
-			<-done
-		}
-	}()
+	defer guardRequestUpload(ctx, controller, body)()
 	id := newImageID()
 	dest := v.sourcePath(id)
 	dir := filepath.Dir(dest)

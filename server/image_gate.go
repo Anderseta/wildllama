@@ -28,6 +28,7 @@ type imageGPUGate struct {
 	changed                 chan struct{}
 	maxWaiting              int
 	closed                  bool
+	generation              uint64
 }
 
 func newImageGPUGate() *imageGPUGate {
@@ -45,8 +46,9 @@ func (g *imageGPUGate) notifyLocked() {
 func (g *imageGPUGate) reader(ctx context.Context) (func(), error) {
 	g.mu.Lock()
 	waiting := false
+	generation := g.generation
 	for {
-		if g.closed {
+		if g.closed || g.generation != generation {
 			if waiting {
 				g.waitingReaders--
 			}
@@ -96,7 +98,7 @@ func (g *imageGPUGate) exclusive(ctx context.Context, owner string) (func(), err
 		g.mu.Unlock()
 		return nil, context.Canceled
 	}
-	if g.writer == owner {
+	if g.writer == owner || g.sharedOwner == owner {
 		g.mu.Unlock()
 		return nil, errors.New("GPU lease owner is already active")
 	}
@@ -108,8 +110,9 @@ func (g *imageGPUGate) exclusive(ctx context.Context, owner string) (func(), err
 	}
 	g.writers = append(g.writers, owner)
 	g.notifyLocked()
+	generation := g.generation
 	for {
-		if g.closed {
+		if g.closed || g.generation != generation {
 			g.mu.Unlock()
 			return nil, context.Canceled
 		}
@@ -132,6 +135,10 @@ func (g *imageGPUGate) exclusive(ctx context.Context, owner string) (func(), err
 			return func() {
 				once.Do(func() {
 					g.mu.Lock()
+					defer g.mu.Unlock()
+					if generation != g.generation {
+						return
+					}
 					if g.writer == owner {
 						g.writer = ""
 					}
@@ -140,7 +147,6 @@ func (g *imageGPUGate) exclusive(ctx context.Context, owner string) (func(), err
 						g.shared.Store(false)
 					}
 					g.notifyLocked()
-					g.mu.Unlock()
 				})
 			}, nil
 		}
@@ -161,6 +167,9 @@ func (g *imageGPUGate) shutdown() {
 }
 
 func (g *imageGPUGate) shutdownLocked() {
+	// A failed checkpoint can reopen admission before a blocked waiter
+	// reacquires mu. Old tickets must never consume a new owner's lease.
+	g.generation++
 	g.closed = true
 	g.writer = ""
 	g.sharedOwner = ""
@@ -181,6 +190,10 @@ func (g *imageGPUGate) closeIfIdle() bool {
 func (g *imageGPUGate) reopen() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.reopenLocked()
+}
+
+func (g *imageGPUGate) reopenLocked() {
 	// All media workers have joined. Outstanding HTTP readers still own
 	// their original leases and must be counted until they release them.
 	g.writers = nil

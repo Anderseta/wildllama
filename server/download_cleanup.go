@@ -33,12 +33,16 @@ func (s *Server) DiscardDownloadHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid model download name"})
 		return
 	}
+	status, result := discardIdleDownload(c.Request.Context(), name)
+	c.JSON(status, result)
+}
+
+func discardIdleDownload(parent context.Context, name model.Name) (int, any) {
 	if !downloadCleanupGate.TryLock() {
-		c.JSON(http.StatusConflict, gin.H{"error": "Aguarde o download ou a importação em andamento terminar."})
-		return
+		return http.StatusConflict, gin.H{"error": "Aguarde o download ou a importação em andamento terminar."}
 	}
 	defer downloadCleanupGate.Unlock()
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	var stopping bool
 	blobDownloadManager.Range(func(_, value any) bool {
@@ -51,14 +55,12 @@ func (s *Server) DiscardDownloadHandler(c *gin.Context) {
 		}
 	})
 	if stopping || ctx.Err() != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "O download ainda está encerrando. Tente novamente em instantes."})
-		return
+		return http.StatusConflict, gin.H{"error": "O download ainda está encerrando. Tente novamente em instantes."}
 	}
 	result, err := manifest.DiscardDownload(name)
 	removeGGUFMetadata(result.DiscardedDigests...)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error(), "removed_files": result.RemovedFiles})
-		return
+		return http.StatusInternalServerError, gin.H{"error": err.Error(), "removed_files": result.RemovedFiles}
 	}
-	c.JSON(http.StatusOK, result)
+	return http.StatusOK, result
 }

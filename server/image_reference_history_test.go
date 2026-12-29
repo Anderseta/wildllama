@@ -33,9 +33,12 @@ func TestImageReferenceNetworkIOReleasesMediaLock(t *testing.T) {
 		service.mu.Unlock()
 	}
 	for _, method := range []string{"GET", "POST"} {
-		req := httptest.NewRequest(method, "/api/images/references", nil)
+		var body io.Reader
 		if method == "POST" {
-			req.Body = io.NopCloser(imageReferenceRequestReader{strings.NewReader(`{"asset_id":"unknown"}`), checkUnlocked})
+			body = imageReferenceRequestReader{strings.NewReader(`{"asset_id":"unknown"}`), checkUnlocked}
+		}
+		req := httptest.NewRequest(method, "/api/images/references", body)
+		if method == "POST" {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		rec := videoGalleryTestWriter{httptest.NewRecorder(), checkUnlocked}

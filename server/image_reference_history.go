@@ -73,11 +73,8 @@ func (s *Server) imageReferencesHandler(c *gin.Context) {
 	var req struct {
 		ID string `json:"asset_id"`
 	}
-	if recordUse {
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(400, gin.H{"error": "invalid reference"})
-			return
-		}
+	if recordUse && !imageBind(c, &req) {
+		return
 	}
 	status, response := s.imageService().imageReferences(c.Request.Context(), recordUse, req.ID, c.Query("before"))
 	c.JSON(status, response)

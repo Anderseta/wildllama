@@ -90,35 +90,15 @@ func storeMeshSource(path string, body io.Reader) error {
 }
 
 func receiveMeshSource(ctx context.Context, c *gin.Context, path string) error {
-	// Body.Close can wait for an in-flight read on a stalled HTTP connection.
-	// Interrupt the read first and join before Gin can reuse its writer.
 	body := c.Request.Body
 	controller := http.NewResponseController(c.Writer)
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(done)
-		_ = controller.SetReadDeadline(time.Now())
-		_ = body.Close()
-	})
-	defer func() {
-		if !stop() {
-			<-done
-		}
-	}()
-	if err := storeMeshSource(path, imageRequestReader{ctx, body}); err != nil {
+	defer guardRequestUpload(ctx, controller, body)()
+	src := &uploadReader{ctx: ctx, controller: controller, body: body, remaining: c.Request.ContentLength}
+	if err := storeMeshSource(path, src); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		return err
-	}
-	if expected := c.Request.ContentLength; expected >= 0 {
-		info, err := os.Stat(path)
-		if err != nil {
-			return err
-		}
-		if info.Size() != expected {
-			return io.ErrUnexpectedEOF
-		}
 	}
 	return ctx.Err()
 }

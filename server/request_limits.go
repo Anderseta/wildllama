@@ -344,7 +344,9 @@ func (s *Server) inferenceGuard() gin.HandlerFunc {
 		defer reservation.release()
 		c.Set("wildllama_reservation", reservation)
 		c.Set("wildllama_input_reservation", inputReservation)
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, bodyLimit)
+		// The GPU reader lease and an admission slot are already reserved.
+		// Limit idle wire reads without timing out reasoning or generation.
+		defer limitRequestUpload(c, bodyLimit)()
 		nativePrompt := c.Request.URL.Path == "/api/chat" || c.Request.URL.Path == "/api/generate"
 		if unknownLength && identityBody && (adaptiveEmbedding || nativePrompt) {
 			counter := &inferenceBodyCounter{ReadCloser: c.Request.Body}

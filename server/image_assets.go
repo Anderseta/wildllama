@@ -174,7 +174,7 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 		return
 	}
 	if c.Request.ContentLength > imageUploadLimit {
-		c.JSON(413, gin.H{"error": "reference images are limited to48 MiB"})
+		c.JSON(413, gin.H{"error": "reference images are limited to 48 MiB"})
 		return
 	}
 	ctx := c.Request.Context()
@@ -183,12 +183,34 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 		return
 	}
 	v := s.imageService()
-	// Full decoder validation is serialized. The64-megapixel bound is checked
+	v.mu.Lock()
+	if v.closed {
+		v.mu.Unlock()
+		c.JSON(http.StatusConflict, gin.H{"error": "WildLlama is shutting down"})
+		return
+	}
+	parent := v.ctx
+	v.imageUploads++
+	v.workers.Add(1)
+	v.mu.Unlock()
+	defer func() {
+		v.mu.Lock()
+		v.imageUploads--
+		v.mu.Unlock()
+		v.workers.Done()
+	}()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(parent, cancel)
+	defer stop()
+	defer guardRequestUpload(ctx, http.NewResponseController(c.Writer), c.Request.Body)()
+
+	// Full decoder validation is serialized. The 64-megapixel bound is checked
 	// before allocating pixels; concurrent uploads cannot multiply that cost.
 	select {
 	case v.uploadSlot <- struct{}{}:
 		defer func() { <-v.uploadSlot }()
-	case <-c.Request.Context().Done():
+	case <-ctx.Done():
 		imageUploadReadError(c, ctx.Err())
 		return
 	}
@@ -216,7 +238,7 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 			c.JSON(409, gin.H{"error": "image upload request_id belongs to a different asset role"})
 			return
 		}
-		fingerprint, err := imageReadUpload(c, io.Discard, sessionID, kind)
+		fingerprint, err := imageReadUpload(ctx, c, io.Discard, sessionID, kind)
 		if err != nil {
 			imageUploadReadError(c, err)
 			return
@@ -248,7 +270,7 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 	id := "input-" + newImageID()
 	filename := "image" + extension
 	directory := filepath.Join(outputRoot, "inputs", id)
-	budgetCtx := imagegen.WithDiskReserve(c.Request.Context(), reserveDisk)
+	budgetCtx := imagegen.WithDiskReserve(ctx, reserveDisk)
 	needed := c.Request.ContentLength
 	if needed < 0 {
 		needed = imageUploadLimit
@@ -274,7 +296,7 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 	temporary := file.Name()
 	defer os.Remove(temporary)
 	content := sha256.New()
-	fingerprint, err := imageReadUpload(c, io.MultiWriter(file, content), sessionID, kind)
+	fingerprint, err := imageReadUpload(ctx, c, io.MultiWriter(file, content), sessionID, kind)
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -302,7 +324,7 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 	}
 	if err != nil || config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > 64<<20 {
 		input.Close()
-		c.JSON(400, gin.H{"error": "invalid reference image or dimensions above64 megapixels"})
+		c.JSON(400, gin.H{"error": "invalid reference image or dimensions above 64 megapixels"})
 		return
 	}
 	if _, err = input.Seek(0, io.SeekStart); err == nil {
@@ -349,10 +371,10 @@ func (s *Server) imageUploadHandler(c *gin.Context) {
 		asset.GeneratedAtMS = time.Now().UnixMilli()
 	}
 	v.mu.Lock()
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil || parent.Err() != nil {
 		v.mu.Unlock()
 		_ = os.Remove(path)
-		imageUploadReadError(c, err)
+		imageUploadReadError(c, context.Canceled)
 		return
 	}
 	if err := v.checkImageSessionLocked(sessionID, requestID); err != nil {
@@ -398,10 +420,12 @@ func imageUploadHash(sessionID, kind string) hash.Hash {
 	return digest
 }
 
-func imageReadUpload(c *gin.Context, target io.Writer, sessionID, kind string) (string, error) {
+func imageReadUpload(ctx context.Context, c *gin.Context, target io.Writer, sessionID, kind string) (string, error) {
 	digest := imageUploadHash(sessionID, kind)
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, imageUploadLimit)
-	if _, err := io.Copy(io.MultiWriter(target, digest), imageRequestReader{c.Request.Context(), c.Request.Body}); err != nil {
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, imageUploadLimit)
+	controller := http.NewResponseController(c.Writer)
+	src := &uploadReader{ctx: ctx, controller: controller, body: body, remaining: c.Request.ContentLength}
+	if _, err := io.Copy(io.MultiWriter(target, digest), src); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
@@ -431,7 +455,7 @@ func imageUploadReadError(c *gin.Context, err error) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		c.JSON(499, gin.H{"error": err.Error()})
 	} else if errors.As(err, &max) {
-		c.JSON(413, gin.H{"error": "reference images are limited to48 MiB"})
+		c.JSON(413, gin.H{"error": "reference images are limited to 48 MiB"})
 	} else {
 		c.JSON(400, gin.H{"error": err.Error()})
 	}

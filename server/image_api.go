@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -23,6 +22,7 @@ import (
 	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -251,6 +251,7 @@ type imageService struct {
 	shutdownCancel    context.CancelFunc
 	cancelledRequests map[string]time.Time
 	uploadSlot        chan struct{}
+	imageUploads      int // admitted uploads, including readers waiting on uploadSlot
 	deletedSessions   map[string]bool
 	deletedRequests   map[string]bool
 	sessionDeleteErr  error
@@ -539,20 +540,21 @@ func writeImageJSONBounded(path string, value any, maxBytes int) error {
 	return os.Rename(name, path)
 }
 
-func imageBind(c *gin.Context, value any) bool {
+func imageBind[T any](c *gin.Context, value *T) bool {
 	return imageBindLimit(c, value, 1<<20)
 }
 
-func imageBindLimit(c *gin.Context, value any, limit int64) bool {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
-	decoder := json.NewDecoder(c.Request.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(value); err != nil {
-		c.AbortWithStatusJSON(400, gin.H{"error": err.Error()})
-		return false
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		c.AbortWithStatusJSON(400, gin.H{"error": "expected one JSON object"})
+func imageBindLimit[T any](c *gin.Context, value *T, limit int64) bool {
+	defer limitRequestUpload(c, limit)()
+	if err := middleware.BindStrictJSONObject(c, value); err != nil {
+		status := http.StatusBadRequest
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			status = 499
+		}
+		c.AbortWithStatusJSON(status, gin.H{"error": err.Error()})
 		return false
 	}
 	return true
