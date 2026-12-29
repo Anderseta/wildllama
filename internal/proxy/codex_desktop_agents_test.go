@@ -66,8 +66,26 @@ func TestNormalizeOllamaAgentMessagesPreservesConversation(t *testing.T) {
 	}
 }
 
+func TestNormalizeOllamaAgentMessagePreservesImage(t *testing.T) {
+	item := json.RawMessage(`{"type":"agent_message","author":"parent","recipient":"child","content":[{"type":"input_image","image_url":"data:image/png;base64,AQI=","detail":"high"}]}`)
+	raw, keep, err := normalizeOllamaInputItem(item)
+	if err != nil || !keep {
+		t.Fatalf("normalize: %v, keep=%v", err, keep)
+	}
+	var msg openai.ResponsesInputMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatal(err)
+	}
+	want := openai.ResponsesImageContent{Type: "input_image", ImageURL: "data:image/png;base64,AQI=", Detail: "high"}
+	if len(msg.Content) != 2 || msg.Content[1] != want {
+		t.Fatalf("lost agent image: %s", raw)
+	}
+}
+
 func TestNormalizeOllamaAgentMessageRejectsIncompleteContent(t *testing.T) {
 	for _, tt := range []struct{ name, content, want string }{
+		{"missing URL", `[{"type":"input_image"}]`, "requires an image_url"},
+		{"unsupported ID", `[{"type":"input_image","file_id":"secret-file"}]`, "requires an image_url"},
 		{"unknown", `[{"type":"new_content","text":"secret-task"}]`, "unsupported Codex agent message content type"},
 		{"missing type", `[{"text":"secret-task"}]`, "unsupported Codex agent message content type"},
 		{"missing text", `[{"type":"input_text"}]`, "requires text"},

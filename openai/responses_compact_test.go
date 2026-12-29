@@ -46,6 +46,7 @@ func TestDispatchResponsesCompaction(t *testing.T) {
 		{name: "invalid stream", body: `{"model":"m","input":[],"stream":"no"}`, err: "invalid stream value:"},
 		{name: "invalid JSON", body: `{"model":"m","input":[}`, err: "invalid Responses request:"},
 		{name: "trigger needs streaming", body: `{"model":"m","input":[{"type":"compaction_trigger"}]}`, err: "compaction_trigger requires stream=true"},
+		{name: "misplaced trigger", body: `{"model":"m","stream":true,"input":[{"type":"compaction_trigger"},{"role":"user","content":"hi"}]}`, err: "must be the final and only"},
 		{name: "two triggers", body: `{"model":"m","stream":true,"input":[{"type":"compaction_trigger"},{"type":"compaction_trigger"}]}`, err: "must be the final and only"},
 		{name: "last input wins", body: `{"model":"m","input":[{"type":"compaction_trigger"}],"\u0069nput":[]}`},
 		{name: "last input invalid", body: `{"model":"m","input":[],"input":null}`, err: "input is required"},
@@ -1236,7 +1237,7 @@ func TestCompactionMessageAgentMessage(t *testing.T) {
 	}
 	want := AgentMessageEnvelopeFormat + "Message Type: NEW_TASK\nPayload:\nanalyze the parser"
 	want = fmt.Sprintf(want, "/root", "/root/worker")
-	if kind != "message" || msg.Role != "user" || msg.Content != want || len(msg.Images) != 0 {
+	if kind != "message" || msg.Role != "user" || msg.Content != want || len(msg.Images) != 1 || string(msg.Images[0]) != "fixture" {
 		t.Fatalf("kind=%q msg=%#v", kind, msg)
 	}
 }

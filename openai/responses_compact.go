@@ -133,9 +133,39 @@ type ResponsesCompactionResult struct {
 	Usage *ResponsesUsage
 }
 
-type summarySelection struct {
-	Summary       string   `json:"summary"`
-	RetainItemIDs []string `json:"retain_item_ids"`
+// The tool argument decoder rejects duplicate keys. Otherwise a second
+// retain_item_ids could silently replace an earlier selection on replay.
+func summaryArguments(raw string) (string, []string, error) {
+	var args api.ToolCallFunctionArguments
+	if err := json.Unmarshal([]byte(raw), &args); err != nil {
+		return "", nil, err
+	}
+	text, _ := args.Get("summary")
+	summary, _ := text.(string)
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return "", nil, errors.New("create_summary returned an empty summary")
+	}
+	v, ok := args.Get("retain_item_ids")
+	if !ok || args.Len() != 2 {
+		return "", nil, errors.New("expected only summary and retain_item_ids")
+	}
+	if v == nil {
+		return summary, nil, nil
+	} // Older providers serialize an empty list as null.
+	refs, ok := v.([]any)
+	if !ok {
+		return "", nil, errors.New("retain_item_ids must be an array")
+	}
+	ids := make([]string, len(refs))
+	for i, ref := range refs {
+		id, ok := ref.(string)
+		if !ok {
+			return "", nil, fmt.Errorf("retain_item_ids[%d] must be a string", i)
+		}
+		ids[i] = id
+	}
+	return summary, ids, nil
 }
 
 type rawResponsesRequest struct {
@@ -179,11 +209,6 @@ func prepareTriggeredCompaction(req rawResponsesRequest, items []json.RawMessage
 	}
 	if req.Stream == nil || !*req.Stream {
 		return nil, true, errors.New("compaction_trigger requires stream=true")
-	}
-	for _, item := range items[:len(items)-1] {
-		if rawInputItemType(item) == "compaction_trigger" {
-			return nil, true, errors.New("compaction_trigger must be the final and only compaction trigger")
-		}
 	}
 
 	items, _, err := expandOllamaCompactionItems(items[:len(items)-1])
@@ -330,21 +355,20 @@ func rawInputItemType(item json.RawMessage) string {
 }
 
 func expandOllamaCompactionItems(items []json.RawMessage) ([]json.RawMessage, bool, error) {
+	// Older histories can contain large tool outputs. Scan each discriminator
+	// once and only allocate a replacement slice at the first control item.
 	boundary := -1
-	for i := range items {
-		if rawInputItemType(items[i]) == "compaction" {
-			boundary = i
-		}
-	}
-	if boundary < 0 {
-		return items, false, nil
-	}
-
-	retained := make([]json.RawMessage, 0, len(items))
+	var retained []json.RawMessage
 	var payload wireCompactionPayload
-	boundary = -1
-	for _, item := range items {
-		if rawInputItemType(item) == "compaction" {
+	for i, item := range items {
+		switch rawInputItemType(item) {
+		case "compaction_trigger":
+			return nil, false, errors.New("compaction_trigger must be the final and only compaction trigger")
+		case "compaction":
+			if retained == nil {
+				retained = make([]json.RawMessage, 0, len(items))
+				retained = append(retained, items[:i]...)
+			}
 			var wire ResponsesCompactionItem
 			if err := json.Unmarshal(item, &wire); err != nil {
 				return nil, false, fmt.Errorf("invalid compaction item: %w", err)
@@ -361,7 +385,12 @@ func expandOllamaCompactionItems(items []json.RawMessage) ([]json.RawMessage, bo
 			boundary = len(retained)
 			continue
 		}
-		retained = append(retained, item)
+		if retained != nil {
+			retained = append(retained, item)
+		}
+	}
+	if retained == nil {
+		return items, false, nil
 	}
 	if boundary < 0 {
 		if len(retained) == 0 {
@@ -573,9 +602,9 @@ func responsesContentValue(text string, images []api.ImageData) (any, error) {
 		return text, nil
 	}
 
-	content := make([]any, 0, len(images)+1)
+	content := make([]ResponsesContent, 0, len(images)+1)
 	if text != "" {
-		content = append(content, map[string]any{"type": "input_text", "text": text})
+		content = append(content, ResponsesTextContent{Type: "input_text", Text: text})
 	}
 	for _, image := range images {
 		block, err := responsesImageContent(image)
@@ -587,20 +616,29 @@ func responsesContentValue(text string, images []api.ImageData) (any, error) {
 	return content, nil
 }
 
-func responsesImageContent(image api.ImageData) (map[string]any, error) {
+func responsesImageContent(image api.ImageData) (ResponsesImageContent, error) {
 	if len(image) == 0 {
-		return nil, errors.New("retained image is empty")
+		return ResponsesImageContent{}, errors.New("retained image is empty")
 	}
 	mimeType := http.DetectContentType(image)
 	switch mimeType {
 	case "image/jpeg", "image/png", "image/webp":
 	default:
-		return nil, fmt.Errorf("retained image has unsupported content type %q", mimeType)
+		return ResponsesImageContent{}, fmt.Errorf("retained image has unsupported content type %q", mimeType)
 	}
-	return map[string]any{
-		"type": "input_image", "detail": "auto",
-		"image_url": "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(image),
-	}, nil
+	// Encode directly into the final URL to avoid two full image-size copies.
+	prefix := "data:" + mimeType + ";base64,"
+	var url strings.Builder
+	url.Grow(len(prefix) + base64.StdEncoding.EncodedLen(len(image)))
+	url.WriteString(prefix)
+	enc := base64.NewEncoder(base64.StdEncoding, &url)
+	if _, err := enc.Write(image); err != nil {
+		return ResponsesImageContent{}, err
+	}
+	if err := enc.Close(); err != nil {
+		return ResponsesImageContent{}, err
+	}
+	return ResponsesImageContent{Type: "input_image", Detail: "auto", ImageURL: url.String()}, nil
 }
 
 func newResponsesCompactionPlan(req rawResponsesRequest, rawItems []json.RawMessage) (*ResponsesCompactionPlan, error) {
@@ -643,9 +681,6 @@ func newResponsesCompactionPlan(req rawResponsesRequest, rawItems []json.RawMess
 func compactionMessage(item ResponsesInputItem) (api.Message, string, error) {
 	switch value := item.(type) {
 	case ResponsesInputMessage:
-		if err := validateCompactionContent(value.Content); err != nil {
-			return api.Message{}, "", err
-		}
 		message, err := convertInputMessage(value)
 		return message, "message", err
 	case ResponsesFunctionCall:
@@ -663,9 +698,6 @@ func compactionMessage(item ResponsesInputItem) (api.Message, string, error) {
 		content := value.Output
 		var images []api.ImageData
 		if len(value.OutputItems) > 0 {
-			if err := validateCompactionContent(value.OutputItems); err != nil {
-				return api.Message{}, "", err
-			}
 			var err error
 			content, images, err = convertResponsesContent(value.OutputItems)
 			if err != nil {
@@ -709,35 +741,13 @@ func compactionMessage(item ResponsesInputItem) (api.Message, string, error) {
 		}
 		return api.Message{Role: "assistant", Thinking: thinking}, "reasoning", nil
 	case ResponsesAgentMessageInput:
-		content, _, err := convertResponsesContent(value.Content)
-		if err != nil {
-			return api.Message{}, "", err
-		}
-		return api.Message{
-			Role:    "user",
-			Content: agentMessageContent(value.Author, value.Recipient, content),
-		}, "message", nil
+		message, err := convertAgentMessage(value)
+		return message, "message", err
 	case ResponsesCompactionItem, ResponsesCompactionTrigger:
 		return api.Message{}, "", errors.New("unexpected compaction control item")
 	default:
 		return api.Message{}, "", fmt.Errorf("unsupported compaction input type %T", item)
 	}
-}
-
-func validateCompactionContent(contents []ResponsesContent) error {
-	for _, content := range contents {
-		image, ok := content.(ResponsesImageContent)
-		if !ok {
-			continue
-		}
-		if image.FileID != "" {
-			return errors.New("file_id image inputs are not supported by Ollama compaction")
-		}
-		if image.ImageURL == "" {
-			return errors.New("compaction image input is missing image_url")
-		}
-	}
-	return nil
 }
 
 func analyzeCompactionToolState(items []CompactionTranscriptItem) ([]compactionToolGroup, map[string]struct{}, error) {
@@ -909,10 +919,6 @@ func (p *ResponsesCompactionPlan) TrimForContextLimit() int {
 func (p *ResponsesCompactionPlan) SummaryRequest(repairError string) ([]byte, error) {
 	// TODO(compaction): enforce the 40% retained-context target after the
 	// selected model's prompt renderer and token budget are available here.
-	transcript, err := p.summaryTranscriptMessages()
-	if err != nil {
-		return nil, err
-	}
 	prompt := `Summarize the conversation for another coding agent. Preserve the goal, decisions, constraints, repository state, changed files, test results, failures, active work, and next actions. After optional tool metadata, each following user message is one ordered transcript item: its JSON input_text describes the source item, and its input_image blocks belong to that item. Use retain_item_ids for exact source items, including images, that cannot safely be paraphrased. Tool calls and results are execution state; do not invent or edit them. Call create_summary exactly once.`
 	if p.omittedItems > 0 {
 		prompt += " " + fmt.Sprintf(compactionOmissionNotice, p.omittedItems)
@@ -923,8 +929,10 @@ func (p *ResponsesCompactionPlan) SummaryRequest(repairError string) ([]byte, er
 
 	description := "Return the compact summary and the exact input item references that must remain verbatim."
 	strict := true
-	input := []any{map[string]any{"type": "message", "role": "system", "content": prompt}}
-	input = append(input, transcript...)
+	input, err := p.summaryTranscriptMessages(prompt)
+	if err != nil {
+		return nil, err
+	}
 	request := map[string]any{
 		"model": p.Model,
 		"input": input,
@@ -948,8 +956,15 @@ func (p *ResponsesCompactionPlan) SummaryRequest(repairError string) ([]byte, er
 	return json.Marshal(request)
 }
 
-func (p *ResponsesCompactionPlan) summaryTranscriptMessages() ([]any, error) {
-	messages := make([]any, 0, len(p.items)+1)
+type summaryMessage struct {
+	Type    string `json:"type"`
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+func (p *ResponsesCompactionPlan) summaryTranscriptMessages(prompt string) ([]summaryMessage, error) {
+	messages := make([]summaryMessage, 0, len(p.items)+2)
+	messages = append(messages, summaryMessage{Type: "message", Role: "system", Content: prompt})
 	if len(p.tools) > 0 {
 		metadata, err := json.Marshal(struct {
 			Tools []compactionToolMetadata `json:"tools"`
@@ -957,7 +972,7 @@ func (p *ResponsesCompactionPlan) summaryTranscriptMessages() ([]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		messages = append(messages, map[string]any{"type": "message", "role": "user", "content": string(metadata)})
+		messages = append(messages, summaryMessage{Type: "message", Role: "user", Content: string(metadata)})
 	}
 
 	for _, item := range p.items {
@@ -970,7 +985,8 @@ func (p *ResponsesCompactionPlan) summaryTranscriptMessages() ([]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		content := []any{map[string]any{"type": "input_text", "text": string(metadata)}}
+		content := make([]ResponsesContent, 1, len(images)+1)
+		content[0] = ResponsesTextContent{Type: "input_text", Text: string(metadata)}
 		for _, image := range images {
 			block, err := responsesImageContent(image)
 			if err != nil {
@@ -978,7 +994,7 @@ func (p *ResponsesCompactionPlan) summaryTranscriptMessages() ([]any, error) {
 			}
 			content = append(content, block)
 		}
-		messages = append(messages, map[string]any{"type": "message", "role": "user", "content": content})
+		messages = append(messages, summaryMessage{Type: "message", Role: "user", Content: content})
 	}
 	return messages, nil
 }
@@ -997,7 +1013,10 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 
 	var calls []ResponsesOutputItem
 	for _, item := range response.Output {
-		if item.Type == "function_call" && item.Name == CreateSummaryToolName {
+		if item.Type == "function_call" {
+			if item.Name != CreateSummaryToolName {
+				return ResponsesCompactionResult{}, fmt.Errorf("expected one %s call, received another tool", CreateSummaryToolName)
+			}
 			calls = append(calls, item)
 		}
 	}
@@ -1012,21 +1031,17 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 	if !ok {
 		return ResponsesCompactionResult{}, fmt.Errorf("invalid %s arguments: expected a JSON string", CreateSummaryToolName)
 	}
-	var selection summarySelection
-	if err := json.Unmarshal([]byte(arguments), &selection); err != nil {
+	summary, refs, err := summaryArguments(arguments)
+	if err != nil {
 		return ResponsesCompactionResult{}, fmt.Errorf("invalid %s arguments: %w", CreateSummaryToolName, err)
-	}
-	selection.Summary = strings.TrimSpace(selection.Summary)
-	if selection.Summary == "" {
-		return ResponsesCompactionResult{}, errors.New("create_summary returned an empty summary")
 	}
 
 	known := make(map[string]struct{}, len(p.items))
 	for _, item := range p.items {
 		known[item.Ref] = struct{}{}
 	}
-	selected := make(map[string]struct{}, len(selection.RetainItemIDs)+len(p.forcedRefs))
-	for _, ref := range selection.RetainItemIDs {
+	selected := make(map[string]struct{}, len(refs)+len(p.forcedRefs))
+	for _, ref := range refs {
 		if _, ok := known[ref]; !ok {
 			return ResponsesCompactionResult{}, fmt.Errorf("create_summary selected unknown item %q", ref)
 		}
@@ -1063,7 +1078,7 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 		}
 	}
 	payload := wireCompactionPayload{
-		Type: OllamaCompactionPayloadType, Version: OllamaCompactionPayloadVersion, Summary: selection.Summary, Retained: retained,
+		Type: OllamaCompactionPayloadType, Version: OllamaCompactionPayloadVersion, Summary: summary, Retained: retained,
 		StandaloneNames: standaloneNames,
 	}
 	if p.omittedItems > 0 {

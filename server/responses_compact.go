@@ -76,6 +76,9 @@ func (s *Server) handleResponsesCompaction(c *gin.Context, plan *openai.Response
 	var validationErr error
 	overflowRetried := false
 	for {
+		if c.Request.Context().Err() != nil {
+			return
+		}
 		repair := ""
 		if validationErr != nil {
 			repair = validationErr.Error()
@@ -86,9 +89,15 @@ func (s *Server) handleResponsesCompaction(c *gin.Context, plan *openai.Response
 			return
 		}
 
+		if c.Request.Context().Err() != nil {
+			return
+		}
 		response := runResponsesCompactionInference(c, request, s.ChatHandler)
+		if c.Request.Context().Err() != nil {
+			return
+		}
 		if response.status < http.StatusOK || response.status >= http.StatusMultipleChoices {
-			if !overflowRetried && c.Request.Context().Err() == nil && isCompactionContextLimit(response) {
+			if !overflowRetried && isCompactionContextLimit(response) {
 				if removed := plan.TrimForContextLimit(); removed > 0 {
 					overflowRetried = true
 					slog.WarnContext(c.Request.Context(), "retrying compaction after context overflow", "model", plan.Model, "omitted_items", removed)
@@ -159,7 +168,7 @@ func runResponsesCompactionInference(c *gin.Context, body []byte, chat gin.Handl
 	if err != nil {
 		return &responsesInferenceRecorder{header: make(http.Header), status: http.StatusInternalServerError, body: *bytes.NewBufferString(err.Error())}
 	}
-	req.Header = c.Request.Header.Clone()
+	copyProxyRequestHeaders(req.Header, c.Request.Header)
 	req.Header.Del("Content-Encoding")
 	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = int64(len(body))
@@ -195,14 +204,7 @@ func (r *responsesInferenceRecorder) Write(data []byte) (int, error) {
 func (r *responsesInferenceRecorder) Flush() {}
 
 func copyResponsesCompactionResponse(c *gin.Context, response *responsesInferenceRecorder) {
-	for key, values := range response.header {
-		if key == "Content-Length" {
-			continue
-		}
-		for _, value := range values {
-			c.Header(key, value)
-		}
-	}
+	copyProxyResponseHeaders(c.Writer.Header(), response.header)
 	c.Data(response.status, response.header.Get("Content-Type"), response.body.Bytes())
 }
 

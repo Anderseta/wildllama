@@ -24,6 +24,36 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+func TestCompactionErrorRetainsRepeatedHeadersOnlyEndToEnd(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	upstream := &responsesInferenceRecorder{status: http.StatusTooManyRequests, header: http.Header{
+		"Connection": {"X-Temporary"}, "X-Temporary": {"ignore"}, "Content-Length": {"999"},
+		"Content-Type": {"application/json"}, "X-Notice": {"first", "second"},
+	}}
+	upstream.body.WriteString(`{"error":"retry later"}`)
+	copyResponsesCompactionResponse(c, upstream)
+	if w.Code != http.StatusTooManyRequests || !reflect.DeepEqual(w.Header().Values("X-Notice"), []string{"first", "second"}) || w.Header().Get("Connection") != "" || w.Header().Get("X-Temporary") != "" || w.Header().Get("Content-Length") == "999" || w.Body.String() != upstream.body.String() {
+		t.Fatalf("invalid forwarded error: %d %v %s", w.Code, w.Header(), w.Body.String())
+	}
+}
+
+func TestCanceledCompactionSkipsInference(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses/compact", nil)
+	plan, err := openai.PrepareStandaloneCompaction([]byte(`{"model":"fixture","input":"test"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&Server{}).handleResponsesCompaction(c, plan, false)
+	if w.Body.Len() != 0 {
+		t.Fatal("compaction continued after cancellation")
+	}
+}
+
 func TestLocalCompactionKeepsWholeTranscriptOrSignalsOverflow(t *testing.T) {
 	plan, err := openai.PrepareStandaloneCompaction([]byte(`{"model":"fixture","input":[
 		{"type":"message","role":"user","content":"original constraint"},
@@ -801,11 +831,11 @@ func TestResponsesForeignCompactionLocalInputs(t *testing.T) {
 	}{
 		{
 			name: "image file ID", item: `{"role":"user","content":[{"type":"input_image","file_id":"file-fixture"}]}`,
-			wantMessages: []api.Message{{Role: "user"}},
+			wantErr: "file_id image inputs",
 		},
 		{
 			name: "file ID beside text", item: `{"role":"user","content":[{"type":"input_text","text":"Read this image"},{"type":"input_image","file_id":"file-fixture"}]}`,
-			wantMessages: []api.Message{{Role: "user", Content: "Read this image"}},
+			wantErr: "file_id image inputs",
 		},
 		{
 			name: "file reference", item: `{"role":"user","content":[{"type":"input_file","file_id":"file-fixture"}]}`,
@@ -877,7 +907,7 @@ func TestResponsesForeignCompactionLocalInputs(t *testing.T) {
 		},
 		{
 			name: "agent image", item: `{"type":"agent_message","content":[{"type":"input_image","image_url":"data:image/png;base64,Zml4dHVyZQ=="}]}`,
-			wantMessages: []api.Message{{Role: "user"}},
+			wantMessages: []api.Message{{Role: "user", Images: []api.ImageData{[]byte("fixture")}}},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

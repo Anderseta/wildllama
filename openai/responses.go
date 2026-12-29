@@ -83,43 +83,43 @@ func (m *ResponsesInputMessage) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	m.Type = aux.Type
-	m.Role = aux.Role
-
-	if len(aux.Content) == 0 {
-		return nil
-	}
-
-	if aux.Content[0] != '[' {
+	next := ResponsesInputMessage{Type: aux.Type, Role: aux.Role}
+	switch {
+	case len(aux.Content) == 0:
+	case aux.Content[0] == '[':
+		content, err := decodeResponsesArray(aux.Content, "content", unmarshalResponsesContent)
+		if err != nil {
+			return err
+		}
+		next.Content = content
+	default:
 		var text string
 		if err := json.Unmarshal(aux.Content, &text); err != nil {
 			return fmt.Errorf("content must be a string or array: %w", err)
 		}
-		m.Content = []ResponsesContent{ResponsesTextContent{Type: "input_text", Text: text}}
-		return nil
+		next.Content = []ResponsesContent{ResponsesTextContent{Type: "input_text", Text: text}}
 	}
-
-	content, err := decodeResponsesArray(aux.Content, "content", unmarshalResponsesContent)
-	m.Content = content
-	return err
+	*m = next
+	return nil
 }
 
 func unmarshalResponsesContent(data []byte) (ResponsesContent, error) {
-	// Peek at the type field to determine which concrete type to use
-	var typeField struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(data, &typeField); err != nil {
-		return nil, err
-	}
-
-	switch typeField.Type {
-	case "input_text":
-		var content ResponsesTextContent
-		if err := json.Unmarshal(data, &content); err != nil {
+	// Decode the two common text cases in one pass. For other variants we
+	// only use the discriminator and decode the corresponding fields below.
+	var text ResponsesTextContent
+	if err := json.Unmarshal(data, &text); err != nil {
+		// Other variants may have unrelated provider metadata named "text".
+		var header struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(data, &header) != nil || header.Type == "input_text" || header.Type == "output_text" {
 			return nil, err
 		}
-		return content, nil
+		text.Type = header.Type
+	}
+	switch text.Type {
+	case "input_text":
+		return text, nil
 	case "input_image":
 		var content ResponsesImageContent
 		if err := json.Unmarshal(data, &content); err != nil {
@@ -127,11 +127,7 @@ func unmarshalResponsesContent(data []byte) (ResponsesContent, error) {
 		}
 		return content, nil
 	case "output_text":
-		var content ResponsesOutputTextContent
-		if err := json.Unmarshal(data, &content); err != nil {
-			return nil, err
-		}
-		return content, nil
+		return ResponsesOutputTextContent(text), nil
 	case "input_file":
 		var content ResponsesFileContent
 		if err := json.Unmarshal(data, &content); err != nil {
@@ -145,7 +141,7 @@ func unmarshalResponsesContent(data []byte) (ResponsesContent, error) {
 		}
 		return content, nil
 	default:
-		return nil, fmt.Errorf("unknown content type: %s", typeField.Type)
+		return nil, fmt.Errorf("unknown content type: %s", text.Type)
 	}
 }
 
@@ -214,19 +210,21 @@ func (o *ResponsesFunctionCallOutput) UnmarshalJSON(data []byte) error {
 	if aux.CallID == nil && strings.TrimSpace(aux.Name) == "" {
 		return errors.New("standalone function output is missing name")
 	}
-	*o = ResponsesFunctionCallOutput{ID: aux.ID, Type: aux.Type, Name: aux.Name, Namespace: aux.Namespace}
+	next := ResponsesFunctionCallOutput{ID: aux.ID, Type: aux.Type, Name: aux.Name, Namespace: aux.Namespace}
 	if aux.CallID != nil {
-		o.CallID = *aux.CallID
+		next.CallID = *aux.CallID
 	}
 
 	if len(aux.Output) == 0 {
+		*o = next
 		return nil
 	}
 
 	if aux.Output[0] != '[' {
-		if err := json.Unmarshal(aux.Output, &o.Output); err != nil {
+		if err := json.Unmarshal(aux.Output, &next.Output); err != nil {
 			return fmt.Errorf("output must be a string or array: %w", err)
 		}
+		*o = next
 		return nil
 	}
 
@@ -234,7 +232,7 @@ func (o *ResponsesFunctionCallOutput) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	o.OutputItems = items
+	next.OutputItems = items
 	var short [8]string
 	texts := short[:0]
 	for _, content := range items {
@@ -245,7 +243,8 @@ func (o *ResponsesFunctionCallOutput) UnmarshalJSON(data []byte) error {
 			texts = append(texts, v.Text)
 		}
 	}
-	o.Output = strings.Join(texts, "")
+	next.Output = strings.Join(texts, "")
+	*o = next
 	return nil
 }
 
@@ -320,18 +319,15 @@ func (m *ResponsesAgentMessageInput) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	m.ID = aux.ID
-	m.Type = aux.Type
-	m.Author = aux.Author
-	m.Recipient = aux.Recipient
-	m.Content = make([]ResponsesContent, 0, len(aux.Content))
+	content := make([]ResponsesContent, len(aux.Content))
 	for i, raw := range aux.Content {
-		content, err := unmarshalResponsesContent(raw)
+		part, err := unmarshalResponsesContent(raw)
 		if err != nil {
 			return fmt.Errorf("content[%d]: %w", i, err)
 		}
-		m.Content = append(m.Content, content)
+		content[i] = part
 	}
+	*m = ResponsesAgentMessageInput{ID: aux.ID, Type: aux.Type, Author: aux.Author, Recipient: aux.Recipient, Content: content}
 	return nil
 }
 
@@ -677,14 +673,11 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 				}
 			}
 		case ResponsesAgentMessageInput:
-			content, _, err := convertResponsesContent(v.Content)
+			msg, err := convertAgentMessage(v)
 			if err != nil {
 				return nil, err
 			}
-			appendMessage(api.Message{
-				Role:    "user",
-				Content: agentMessageContent(v.Author, v.Recipient, content),
-			})
+			appendMessage(msg)
 		case ResponsesInputMessage:
 			msg, err := convertInputMessage(v)
 			if err != nil {
@@ -1120,6 +1113,15 @@ func convertTool(t ResponsesTool) (api.Tool, error) {
 	}, nil
 }
 
+func convertAgentMessage(m ResponsesAgentMessageInput) (api.Message, error) {
+	msg, err := convertInputMessage(ResponsesInputMessage{Role: "user", Content: m.Content})
+	if err != nil {
+		return api.Message{}, err
+	}
+	msg.Content = agentMessageContent(m.Author, m.Recipient, msg.Content)
+	return msg, nil
+}
+
 func convertInputMessage(m ResponsesInputMessage) (api.Message, error) {
 	content, images, err := convertResponsesContent(m.Content)
 	if err != nil {
@@ -1147,8 +1149,14 @@ func convertResponsesContent(contents []ResponsesContent) (string, []api.ImageDa
 		case ResponsesEncryptedContent:
 			parts = append(parts, v.EncryptedContent)
 		case ResponsesImageContent:
+			if v.FileID != "" {
+				return "", nil, errors.New("file_id image inputs are not supported")
+			}
 			if v.ImageURL == "" {
-				continue // Skip if no URL (FileID not supported)
+				if v.Type == "" {
+					continue
+				} // Ignore a zero-value placeholder supplied by an internal caller.
+				return "", nil, errors.New("image input is missing image_url")
 			}
 			img, err := decodeImageURL(v.ImageURL)
 			if err != nil {

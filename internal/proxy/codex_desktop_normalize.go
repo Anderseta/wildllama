@@ -415,6 +415,8 @@ func normalizeOllamaInputItem(item json.RawMessage) (json.RawMessage, bool, erro
 			var content struct {
 				Type             string  `json:"type"`
 				Text             *string `json:"text"`
+				ImageURL         string  `json:"image_url"`
+				FileID           string  `json:"file_id"`
 				EncryptedContent *string `json:"encrypted_content"`
 			}
 			if err := json.Unmarshal(raw, &content); err != nil {
@@ -424,6 +426,11 @@ func normalizeOllamaInputItem(item json.RawMessage) (json.RawMessage, bool, erro
 			case "input_text":
 				if content.Text == nil {
 					return nil, false, fmt.Errorf("Codex agent message input_text requires text")
+				}
+				parts = append(parts, raw)
+			case "input_image":
+				if content.ImageURL == "" || content.FileID != "" {
+					return nil, false, fmt.Errorf("Codex agent message requires an image_url without a file_id")
 				}
 				parts = append(parts, raw)
 			case "encrypted_content":
