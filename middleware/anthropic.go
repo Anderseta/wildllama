@@ -156,7 +156,7 @@ func (w *WebSearchAnthropicWriter) SetThinking(think *api.ThinkValue) {
 }
 
 func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
-	if w.terminalSent {
+	if w.terminalSent || w.streamClosed {
 		return len(data), nil
 	}
 
@@ -167,6 +167,7 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 
 	var chunk nativeChatFrame
 	if err := json.Unmarshal(data, &chunk); err != nil {
+		w.stopSearch()
 		return 0, err
 	}
 	if w.stream && chunk.Error != nil {
@@ -176,17 +177,21 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 }
 
 func (w *WebSearchAnthropicWriter) abortSearch(data []byte) (int, error) {
+	w.stopSearch()
+	return w.inner.writeError(data)
+}
+
+func (w *WebSearchAnthropicWriter) stopSearch() {
 	w.terminalSent = true
 	if w.cancelLoop != nil {
 		w.cancelLoop()
 	}
 	w.preamble.Reset()
 	w.thinking.Reset()
-	return w.inner.writeError(data)
 }
 
 func (w *WebSearchAnthropicWriter) WriteModelResponse(response api.ChatResponse) error {
-	if w.terminalSent {
+	if w.terminalSent || w.streamClosed {
 		return nil
 	}
 	_, err := w.writeChatResponse(response, 0)
@@ -201,6 +206,7 @@ func (w *WebSearchAnthropicWriter) writeChatResponse(chatResponse api.ChatRespon
 
 	if w.stream && isChatProgressOnly(chatResponse) {
 		if err := w.inner.WriteModelResponse(chatResponse); err != nil {
+			w.stopSearch()
 			return 0, err
 		}
 		return size, nil
@@ -553,6 +559,7 @@ func (w *WebSearchAnthropicWriter) callFollowUpChat(ctx context.Context, message
 
 func (w *WebSearchAnthropicWriter) writePassthroughStreamChunk(chatResponse api.ChatResponse) error {
 	setEventStreamHeader(w.ResponseWriter)
+	w.usage.apply(&chatResponse.Metrics)
 	events := w.inner.converter.Process(chatResponse)
 	for _, event := range events {
 		switch e := event.Data.(type) {

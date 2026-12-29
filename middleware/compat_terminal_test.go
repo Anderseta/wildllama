@@ -314,3 +314,134 @@ func TestCompatibilityShortTerminal(t *testing.T) {
 		}
 	}
 }
+
+// Fail exactly one write. Any retry would append data after a truncated event.
+type brokenEventStream struct {
+	gin.ResponseWriter
+	prefix string
+	failed bool
+}
+
+func (w *brokenEventStream) Write(p []byte) (int, error) {
+	if !w.failed && strings.HasPrefix(string(p), w.prefix) {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *brokenEventStream) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func TestSearchStreamWriteFailure(t *testing.T) {
+	for _, event := range []string{"event: response.web_search_call.searching", "event: response.output_text.delta", ": generation_progress"} {
+		t.Run(event, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			dst := &brokenEventStream{ResponseWriter: c.Writer, prefix: event}
+			base := BaseWriter{ResponseWriter: dst}
+			inner := &ResponsesWriter{BaseWriter: base, stream: true, converter: openai.NewResponsesStreamConverter("r", "m", "test", openai.ResponsesRequest{})}
+			w := WebSearchResponsesWriter{
+				BaseWriter: base, inner: inner, chat: &api.ChatRequest{},
+				search: func(context.Context, string) (*api.WebSearchResponse, error) {
+					return &api.WebSearchResponse{}, nil
+				},
+				followUpStream: func(_ context.Context, _ []api.Message, _ api.Tools, yield func(api.ChatResponse) error) error {
+					if err := yield(generationProgressFrame("tool_call")); err != nil {
+						return err
+					}
+					return yield(api.ChatResponse{Done: true, Message: api.Message{Content: "answer"}})
+				},
+			}
+			call := api.ToolCall{Function: api.ToolCallFunction{Name: "web_search", Arguments: queryArgs("query")}}
+			err := w.WriteModelResponse(api.ChatResponse{Done: true, Message: api.Message{ToolCalls: []api.ToolCall{call}}})
+			if err != io.ErrClosedPipe || strings.Contains(rec.Body.String(), "response.failed") {
+				t.Errorf("write error = %v, appended failure = %v", err, strings.Contains(rec.Body.String(), "response.failed"))
+			}
+			size := rec.Body.Len()
+			if _, err := w.Write([]byte(`{"prompt_progress":{"total":8}}`)); err != nil || rec.Body.Len() != size {
+				t.Errorf("stream reopened after transport failure: %v", err)
+			}
+		})
+	}
+}
+
+func TestSearchStreamFailureCancelsWorker(t *testing.T) {
+	for _, cause := range []string{"broken ping", "malformed frame"} {
+		t.Run(cause, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			base := BaseWriter{ResponseWriter: &brokenEventStream{ResponseWriter: c.Writer, prefix: "event: ping"}}
+			worker, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w := WebSearchAnthropicWriter{
+				BaseWriter: base, stream: true, loopInFlight: true, cancelLoop: cancel,
+				inner: &AnthropicWriter{BaseWriter: base, stream: true},
+			}
+			if cause == "malformed frame" {
+				if _, err := w.Write([]byte(`{"message":`)); err == nil {
+					t.Fatal("accepted malformed frame")
+				}
+			} else if err := w.WriteModelResponse(generationProgressFrame("tool_call")); err != io.ErrClosedPipe {
+				t.Fatalf("ping error = %v", err)
+			}
+			if worker.Err() != context.Canceled {
+				t.Errorf("worker still active after %s", cause)
+			}
+			if _, err := w.Write([]byte(`{"error":"late"}`)); err != nil || rec.Body.Len() != 0 {
+				t.Fatalf("write error = %v, body = %q", err, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestCompatibilityFailedWrite(t *testing.T) {
+	protocols := append(generationProgressProtocols(), generationProgressProtocol{
+		name: "Completions",
+		writer: func(w gin.ResponseWriter, stream bool) io.Writer {
+			return &CompleteWriter{BaseWriter: BaseWriter{ResponseWriter: w}, stream: stream}
+		},
+	})
+	for _, p := range protocols {
+		t.Run(p.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			w := p.writer(&brokenEventStream{ResponseWriter: c.Writer}, true)
+			if err := json.NewEncoder(w).Encode(api.ChatResponse{Message: api.Message{Content: "text"}}); err != io.ErrClosedPipe {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(`{"error":"late"}`)); err != nil || rec.Body.Len() != 0 {
+				t.Fatalf("stream reopened after transport failure: %v, body = %q", err, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestCompatibilityProgressUsage(t *testing.T) {
+	for _, mode := range []string{"messages", "messages-search"} {
+		t.Run(mode, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			base := BaseWriter{ResponseWriter: c.Writer}
+			inner := &AnthropicWriter{BaseWriter: base, stream: true, converter: anthropic.NewStreamConverter("m", "test", 42)}
+			var w io.Writer = inner
+			if mode == "messages-search" {
+				w = &WebSearchAnthropicWriter{BaseWriter: base, inner: inner, stream: true}
+			}
+			writeGenerationProgressFrame(t, w, api.ChatResponse{
+				PromptProgress: &api.PromptProgress{Processed: 12, Total: 12},
+				Metrics:        api.Metrics{PromptEvalCount: 12, PromptEvalCachedCount: testIntPtr(5)},
+			})
+			writeGenerationProgressFrame(t, w, api.ChatResponse{Message: api.Message{Content: "answer"}})
+			events := parseSSEEvents(t, rec.Body.String())
+			var start anthropic.MessageStartEvent
+			if len(events) < 2 || events[1].event != "message_start" || json.Unmarshal([]byte(events[1].data), &start) != nil {
+				t.Fatalf("missing message_start: %s", rec.Body.String())
+			}
+			if u := start.Message.Usage; u.InputTokens != 7 || optionalIntValue(u.CacheReadInputTokens) != 5 {
+				t.Fatalf("lost measured prompt usage at message_start: %+v", u)
+			}
+		})
+	}
+}

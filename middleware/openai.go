@@ -62,8 +62,10 @@ type BaseWriter struct {
 // state. In particular, a heartbeat cannot reopen a failed SSE response.
 func (w *BaseWriter) observeStream(done bool, metrics *api.Metrics) {
 	w.usage.observe(*metrics)
+	// A progress frame can carry the measured prompt counters before the
+	// first public token. Messages needs them at message_start as well as done.
+	w.usage.apply(metrics)
 	if done {
-		w.usage.apply(metrics)
 		w.streamClosed = true
 	}
 }
@@ -87,12 +89,15 @@ func isChatProgressOnly(r api.ChatResponse) bool {
 		(r.GenerationProgress.Phase == "tool_call" || r.GenerationProgress.Phase == "buffered_output"))
 }
 
-func writeGenerationProgressComment(w gin.ResponseWriter) error {
+func (w *BaseWriter) writeGenerationProgressComment() error {
 	const comment = ": generation_progress\n\n"
-	if n, err := io.WriteString(w, comment); err != nil {
+	n, err := io.WriteString(w.ResponseWriter, comment)
+	if err == nil && n != len(comment) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		w.streamClosed = true
 		return err
-	} else if n != len(comment) {
-		return io.ErrShortWrite
 	}
 	w.Flush()
 	return nil
@@ -172,7 +177,12 @@ func (e completionStreamError) write(w *BaseWriter) error {
 }
 
 func (w *BaseWriter) writeFrame(event string, value any) error {
-	return w.frames.encode(w.ResponseWriter, event, value)
+	err := w.frames.encode(w.ResponseWriter, event, value)
+	if err != nil {
+		// The client may have received only part of this event.
+		w.streamClosed = true
+	}
+	return err
 }
 
 func (w *eventFrameWriter) encode(dst io.Writer, event string, value any) error {
@@ -257,10 +267,7 @@ func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 		setEventStreamHeader(w.ResponseWriter)
 
 		if isChatProgressOnly(chatResponse) {
-			if err := writeGenerationProgressComment(w.ResponseWriter); err != nil {
-				return err
-			}
-			return nil
+			return w.writeGenerationProgressComment()
 		}
 
 		// OpenAI stamps one created value on every chunk in a stream; pin the
@@ -366,7 +373,7 @@ func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateRespons
 		setEventStreamHeader(w.ResponseWriter)
 		if generateResponse.PromptProgress != nil && !generateResponse.Done && generateResponse.Response == "" &&
 			generateResponse.Thinking == "" && len(generateResponse.ToolCalls) == 0 && len(generateResponse.Logprobs) == 0 {
-			return writeGenerationProgressComment(w.ResponseWriter)
+			return w.writeGenerationProgressComment()
 		}
 		c := w.state.Chunk(w.id, generateResponse)
 		if err := w.writeFrame("", c); err != nil {
@@ -703,7 +710,7 @@ func (w *ResponsesWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 		if isChatProgressOnly(chatResponse) {
 			// SSE comments carry liveness without creating response events or
 			// consuming converter sequence numbers. The source bounds frequency.
-			return writeGenerationProgressComment(w.ResponseWriter)
+			return w.writeGenerationProgressComment()
 		}
 
 		events := w.converter.Process(chatResponse)
@@ -841,7 +848,7 @@ func (w *WebSearchResponsesWriter) Status() int {
 }
 
 func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
-	if w.done {
+	if w.done || w.inner.streamClosed {
 		return len(data), nil
 	}
 	if w.Status() != http.StatusOK {
@@ -864,7 +871,7 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 }
 
 func (w *WebSearchResponsesWriter) WriteModelResponse(response api.ChatResponse) error {
-	if w.done {
+	if w.done || w.inner.streamClosed {
 		return nil
 	}
 	_, err := w.writeChatResponse(response, 0)
@@ -946,6 +953,11 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 	}
 	final, prior, usage, err := w.runLoop(ctx, initial, call)
 	if err != nil {
+		// Only upstream failures can be reported as response.failed. A
+		// downstream write failure must stop the native stream immediately.
+		if w.inner.streamClosed {
+			return err
+		}
 		return w.writeWebSearchError(err, usage)
 	}
 	if w.inner.stream {
