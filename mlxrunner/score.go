@@ -33,7 +33,7 @@ type candidateUnembedder interface {
 
 func (r *Runner) scoreHandler(w http.ResponseWriter, req *http.Request) {
 	var input llm.ScoreRequest
-	if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
+	if err := decodeMLXRequest(req, &input); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

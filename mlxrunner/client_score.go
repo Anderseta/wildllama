@@ -4,12 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"strings"
+	"errors"
 
-	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
 )
 
@@ -21,23 +17,12 @@ func (c *Client) Score(ctx context.Context, input llm.ScoreRequest) (llm.ScoreRe
 	if err != nil {
 		return result, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/v1/score", c.port), bytes.NewReader(data))
+	err = mlxReply(ctx, c, "/v1/score", "application/json", bytes.NewReader(data), 64<<20, &result)
 	if err != nil {
-		return result, err
+		return llm.ScoreResponse{}, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := c.client.Do(req)
-	if err != nil {
-		return result, c.transportError(ctx, err)
+	if len(result.Logits) == 0 || result.InputTokens < 0 || result.OutputTokens < 0 || result.CachedTokens != nil && (*result.CachedTokens < 0 || *result.CachedTokens > result.InputTokens) {
+		return llm.ScoreResponse{}, errors.New("invalid MLX score response")
 	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		body, err := io.ReadAll(res.Body)
-		if err != nil {
-			return result, err
-		}
-		return result, api.StatusError{StatusCode: res.StatusCode, ErrorMessage: strings.TrimSpace(string(body))}
-	}
-	err = json.NewDecoder(res.Body).Decode(&result)
-	return result, err
+	return result, nil
 }

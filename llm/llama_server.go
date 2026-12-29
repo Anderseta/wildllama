@@ -26,7 +26,6 @@ import (
 	"log/slog"
 	"math"
 	"math/rand"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -46,6 +45,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/runnerport"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 )
@@ -499,43 +499,29 @@ func FindLlamaServer() (string, error) {
 }
 
 // startLlamaServer spawns the upstream llama-server process with appropriate CLI flags.
-func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.Cmd, port int, err error) {
+func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer, port *runnerport.Reservation) (*exec.Cmd, error) {
 	exe, err := launch.nativeExecutable()
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	moeArgs, err := appendMoeRAMLimitArgs(nil, launch.opts, launch.modelExperts)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	expertReadMode, err := resolveExpertReadMode(launch.opts, launch.modelExperts, len(moeArgs) != 0 && moeArgs[1] != "0")
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if expertReadMode == "resident" && launch.modelArch != NemoChonkArchitecture &&
 		(nativeEngineDirectory(launch.modelArch) != "" || !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, legacyResidentEnv)) {
-		return nil, 0, fmt.Errorf("the selected native runner does not support resident MoE host weights")
-	}
-
-	// Allocate a port
-	port = 0
-	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
-		var l *net.TCPListener
-		if l, err = net.ListenTCP("tcp", a); err == nil {
-			port = l.Addr().(*net.TCPAddr).Port
-			l.Close()
-		}
-	}
-	if port == 0 {
-		slog.Debug("ResolveTCPAddr failed, using random port")
-		port = rand.Intn(65535-49152) + 49152
+		return nil, fmt.Errorf("the selected native runner does not support resident MoE host weights")
 	}
 
 	// Build CLI flags â€” minimal set, let llama-server auto-detect the rest
 	params := []string{
 		"--model", launch.modelPath,
-		"--port", strconv.Itoa(port),
+		"--port", strconv.Itoa(port.Number()),
 		"--host", "127.0.0.1",
 		"--no-webui",
 		"--offline",
@@ -552,24 +538,24 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	if launch.modelArch == NemoChonkArchitecture {
 		params, err = launch.appendNemoChonkArgs(params, exe)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 	} else if launch.modelArch == MuseGlimmerArchitecture {
 		if err := launch.validateMuseOptions(moeArgs); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		params = append(params, "--poll", "0")
 	} else if launch.modelArch == inkling2Architecture {
 		// Upstream's runner cannot enforce the WildLlama SSD expert-weight limit.
 		if len(moeArgs) != 0 && moeArgs[1] != "0" {
-			return nil, 0, fmt.Errorf("Inkling's native runner cannot enforce moe_ram_limit_mib; clear the MoE weight limit in this model's profile")
+			return nil, fmt.Errorf("Inkling's native runner cannot enforce moe_ram_limit_mib; clear the MoE weight limit in this model's profile")
 		}
 	} else {
 		params = append(params, moeArgs...)
 	}
 	params, err = appendRunnerWarmupArgs(params, launch.opts)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	params = appendLlamaServerLogArgs(params)
 	params = appendJinjaArgs(params, launch.config)
@@ -629,7 +615,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	params = appendMainGPUArgs(params, launch.opts)
 	params, err = appendGPUExecutionArgs(params, launch.opts)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
@@ -641,7 +627,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	if launch.handoff != nil {
 		params = append(params, "--slot-save-path", launch.handoff.directory)
 	}
-	cmd = exec.Command(exe, params...)
+	cmd := exec.Command(exe, params...)
 
 	if out != nil {
 		out = newNativeLogFilter(out)
@@ -665,11 +651,11 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	childEnvs["WILDLLAMA_QWEN4_LOOP"] = launch.opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"]
 	if childEnvs["WILDLLAMA_QWEN4_LOOP"] == "t3" {
 		if launch.modelArch != "qwen4exp" || !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_QWEN4_LOOP") {
-			return nil, 0, fmt.Errorf("Looped T3 requires a compatible Qwen4-35B-A3B model and native runner")
+			return nil, fmt.Errorf("Looped T3 requires a compatible Qwen4-35B-A3B model and native runner")
 		}
 		adapter := filepath.Join(envconfig.Models(), "mods", "qwen4-loop-t3.gguf")
 		if _, err := os.Stat(adapter); err != nil {
-			return nil, 0, fmt.Errorf("Looped T3 adapter: %w", err)
+			return nil, fmt.Errorf("Looped T3 adapter: %w", err)
 		}
 		childEnvs["WILDLLAMA_QWEN4_LOOP_FILE"] = adapter
 	}
@@ -690,16 +676,16 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	slog.Info("starting llama-server", "cmd", cmd)
 	slog.Debug("subprocess", "", filteredEnv(cmd.Env))
 
-	if err = cmd.Start(); err != nil {
-		return nil, 0, err
+	if err = port.Start(cmd); err != nil {
+		return nil, err
 	}
 
 	if err = AddRunnerToJob(cmd.Process.Pid); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return nil, 0, fmt.Errorf("assign llama-server to runner job: %w", err)
+		return nil, fmt.Errorf("assign llama-server to runner job: %w", err)
 	}
-	return cmd, port, nil
+	return cmd, nil
 }
 
 func (launch *llamaServerLaunchConfig) setRuntimePolicies(env map[string]string, exe string) {
@@ -1681,13 +1667,18 @@ func (s *llamaServerRunner) startProcess() error {
 	if s.closed {
 		return errRunnerClosed
 	}
-	cmd, port, err := startLlamaServer(s.launch, s.output)
+	port, err := runnerport.Reserve()
 	if err != nil {
+		return err
+	}
+	cmd, err := startLlamaServer(s.launch, s.output, port)
+	if err != nil {
+		port.Release()
 		return err
 	}
 
 	s.cmd = cmd
-	s.port = port
+	s.port = port.Number()
 	s.done = make(chan struct{})
 	s.pending, s.cancelPending = context.WithCancel(context.Background())
 	cancelPending := s.cancelPending
@@ -1698,6 +1689,7 @@ func (s *llamaServerRunner) startProcess() error {
 	// Reap subprocess when it exits.
 	go func(cmd *exec.Cmd, done chan struct{}) {
 		err := cmd.Wait()
+		port.Release()
 		s.status.finishLog()
 		cancelPending()
 		s.doneErr = err

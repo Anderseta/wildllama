@@ -1,7 +1,6 @@
 package mlxrunner
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -10,13 +9,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
-	"net"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +25,8 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/runnerport"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
@@ -52,6 +53,8 @@ type Client struct {
 	mu                  sync.Mutex
 	cmd                 *exec.Cmd
 	closed              bool
+	lifetime            context.Context
+	stop                context.CancelFunc
 }
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
@@ -74,7 +77,7 @@ func NewClientWithRunnerOptions(modelName string, opts api.Runner) (*Client, err
 		softContextLength: opts.NumCtx,
 		cpuOnly:           opts.NumGPU == 0,
 		done:              make(chan struct{}),
-		client:            http.DefaultClient,
+		client:            runnerHTTPClient,
 	}
 
 	modelManifest, err := manifest.ParseNamedManifest(model.ParseName(modelName))
@@ -108,21 +111,24 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 	for {
 		select {
 		case <-c.done:
-			if msg := c.status.LastError(); msg != "" {
+			if msg := c.lastError(); msg != "" {
 				return fmt.Errorf("mlx runner failed: %s (exit: %v)", msg, c.doneErr)
+			}
+			if c.doneErr == nil {
+				return errors.New("mlx runner exited before it was ready")
 			}
 			return fmt.Errorf("mlx runner exited unexpectedly: %w", c.doneErr)
 		case <-probeCtx.Done():
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if msg := c.status.LastError(); msg != "" {
+			if msg := c.lastError(); msg != "" {
 				return fmt.Errorf("timeout waiting for mlx runner: %s", msg)
 			}
 			return errors.New("timeout waiting for mlx runner to start")
 		case <-ticker.C:
 			if err := c.Ping(probeCtx); err == nil {
-				slog.Info("mlx runner is ready", "port", c.port)
+				slog.Info("mlx runner is ready", "port", c.GetPort())
 				return nil
 			}
 		}
@@ -160,11 +166,20 @@ func (c *Client) Close() error {
 	defer c.mu.Unlock()
 
 	c.closed = true
+	if c.stop != nil {
+		c.stop()
+	}
 	if c.cmd != nil && c.cmd.Process != nil {
 		slog.Info("stopping mlx runner subprocess", "pid", c.cmd.Process.Pid)
-		c.cmd.Process.Kill()
+		if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return fmt.Errorf("stop mlx runner: %w", err)
+		}
 		<-c.done
 		c.cmd = nil
+	} else if c.done != nil && !c.HasExited() {
+		// Closed before a successful start. Wake readiness waiters too.
+		c.doneErr = errClientClosed
+		close(c.done)
 	}
 	return nil
 }
@@ -227,27 +242,17 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		return err
 	}
 
-	httpURL := fmt.Sprintf("http://127.0.0.1:%d/completion", c.port)
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", httpURL, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	return c.request(ctx, "/v1/completions", "application/json", bytes.NewReader(body), func(ctx context.Context, r io.Reader) error {
+		return c.readCompletion(ctx, r, fn)
+	})
+}
 
-	resp, err := c.client.Do(httpReq)
-	if err != nil {
-		return c.transportError(ctx, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 4096), 8*format.MegaByte)
+func (c *Client) readCompletion(ctx context.Context, r io.Reader, fn func(llm.CompletionResponse)) error {
+	scanner := streamio.NewLineScanner(r, 4096, 8*format.MegaByte)
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		frame := bytes.TrimSpace(scanner.Bytes())
 		if len(frame) == 0 {
 			continue
@@ -292,7 +297,7 @@ func (c *Client) transportError(ctx context.Context, err error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if msg := c.status.LastError(); msg != "" {
+	if msg := c.lastError(); msg != "" {
 		return fmt.Errorf("mlx runner failed: %s: %w", msg, err)
 	}
 	return err
@@ -321,38 +326,18 @@ func (c *Client) reportedContextLength(modelContextLength int) int {
 func (c *Client) Detokenize(ctx context.Context, tokens []int) (string, error) {
 	ids32 := make([]int32, len(tokens))
 	for i, t := range tokens {
+		if t < math.MinInt32 || t > math.MaxInt32 {
+			return "", fmt.Errorf("token at position %d exceeds signed 32-bit range", i)
+		}
 		ids32[i] = int32(t)
 	}
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(ids32); err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST",
-		fmt.Sprintf("http://127.0.0.1:%d/v1/detokenize", c.port), &buf)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", api.StatusError{
-			StatusCode:   resp.StatusCode,
-			ErrorMessage: strings.TrimSpace(string(body)),
-		}
-	}
-
-	var s string
-	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
-		return "", err
-	}
-	return s, nil
+	var text string
+	err := mlxReply(ctx, c, "/v1/detokenize", "application/json", &buf, 256<<20, &text)
+	return text, err
 }
 
 func (c *Client) Embedding(ctx context.Context, input string, media [][]byte) ([]float32, int, error) {
@@ -365,30 +350,12 @@ func (c *Client) Embedding(ctx context.Context, input string, media [][]byte) ([
 	if err := json.NewEncoder(&buf).Encode(wire); err != nil {
 		return nil, 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST",
-		fmt.Sprintf("http://127.0.0.1:%d/v1/embeddings", c.port), &buf)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, 0, api.StatusError{
-			StatusCode:   resp.StatusCode,
-			ErrorMessage: strings.TrimSpace(string(body)),
-		}
-	}
-
 	var er embedWireResponse
-	if err := json.NewDecoder(resp.Body).Decode(&er); err != nil {
+	if err := mlxReply(ctx, c, "/v1/embeddings", "application/json", &buf, 64<<20, &er); err != nil {
 		return nil, 0, err
+	}
+	if len(er.Embedding) == 0 || er.PromptEvalCount < 0 {
+		return nil, 0, errors.New("invalid MLX embedding response")
 	}
 	return er.Embedding, er.PromptEvalCount, nil
 }
@@ -400,6 +367,11 @@ func (c *Client) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo {
 
 // GetPort implements llm.LlamaServer.
 func (c *Client) GetPort() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.HasExited() {
+		return 0
+	}
 	return c.port
 }
 
@@ -481,18 +453,17 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		return nil, err
 	}
 
-	// Find a free port
-	port := 0
-	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
-		if l, err := net.ListenTCP("tcp", a); err == nil {
-			port = l.Addr().(*net.TCPAddr).Port
-			l.Close()
+	reservation, err := runnerport.Reserve()
+	if err != nil {
+		return nil, err
+	}
+	started := false
+	defer func() {
+		if !started {
+			reservation.Release()
 		}
-	}
-	if port == 0 {
-		port = rand.Intn(65535-49152) + 49152
-	}
-	c.port = port
+	}()
+	port := reservation.Number()
 
 	// Get the current executable path
 	exe, err := os.Executable()
@@ -572,16 +543,23 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	// from seeing concurrent stdout/stderr fragments.
 	cmd.Stdout = status
 	cmd.Stderr = status
+	cmd.WaitDelay = 2 * time.Second
+	cmd.SysProcAttr = llm.LlamaServerSysProcAttr
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
-		return nil, errors.New("mlx runner client is closed")
+	if c.closed || c.HasExited() {
+		return nil, errClientClosed
+	}
+	if c.cmd != nil {
+		return nil, errors.New("mlx runner client is already started")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	c.status = status
-	slog.Info("starting mlx runner subprocess", "model", c.modelName, "port", c.port)
-	if err := cmd.Start(); err != nil {
+	slog.Info("starting mlx runner subprocess", "model", c.modelName, "port", port)
+	if err := reservation.Start(cmd); err != nil {
 		return nil, fmt.Errorf("failed to start mlx runner: %w", err)
 	}
 	if err := llm.AddRunnerToJob(cmd.Process.Pid); err != nil {
@@ -589,11 +567,15 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("assign mlx runner to runner job: %w", err)
 	}
-	c.cmd = cmd
-
-	// Reap subprocess when it exits
+	c.cmd, c.status, c.port = cmd, status, port
+	started = true
+	c.lifetimeLocked()
+	stop := c.stop
+	// Reap the process before releasing the port for another launch.
 	go func() {
 		c.doneErr = cmd.Wait()
+		stop()
+		reservation.Release()
 		close(c.done)
 	}()
 
@@ -636,39 +618,47 @@ type statusResponse struct {
 // advertise one.
 func (c *Client) EmbeddingDimensions() []int {
 	if v := c.embeddingDimensions.Load(); v != nil {
-		return v.([]int)
+		return slices.Clone(v.([]int))
 	}
 	return nil
 }
 
 // Ping implements llm.LlamaServer.
 func (c *Client) Ping(ctx context.Context) error {
-	reqURL := fmt.Sprintf("http://127.0.0.1:%d/v1/status", c.port)
-	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
-	if err != nil {
+	var status struct {
+		statusResponse
+		Status *int
+		Error  *json.RawMessage
+	}
+	if err := mlxReply(ctx, c, "/v1/status", "", nil, 64<<10, &status); err != nil {
 		return err
 	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return err
+	if status.Error != nil || status.Status == nil || *status.Status != 0 || status.Progress != 0 && status.Progress != 100 || status.ContextLength < 0 {
+		return errors.New("mlx runner is not ready")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("health check failed: %d", resp.StatusCode)
+	for _, n := range status.EmbeddingDimensions {
+		if n <= 0 {
+			return errors.New("invalid MLX embedding dimensions")
+		}
 	}
-
-	var status statusResponse
-	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
-		return err
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.HasExited() {
+		return errClientClosed
 	}
-
 	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength)))
 	usage := mlxMemoryUsage{total: status.Memory, vram: status.Memory}
+	if usage.total == 0 {
+		// The first status reply can precede the allocator's first refresh.
+		// Retain the last usable estimate while memory reporting warms up.
+		usage.total = c.tensorBytes
+		if prev := c.memory.Load(); prev != nil && prev.total != 0 {
+			usage.total = prev.total
+		}
+		usage.vram = usage.total
+	}
 	if c.cpuOnly || status.Device == "cpu" {
 		usage.vram = 0
-		if usage.total == 0 {
-			usage.total = c.tensorBytes
-		}
 	}
 	c.memory.Store(&usage)
 	c.nextMemoryPoll.Store(time.Now().Add(time.Second).UnixNano())
@@ -679,33 +669,9 @@ func (c *Client) Ping(ctx context.Context) error {
 
 // Tokenize implements llm.LlamaServer.
 func (c *Client) Tokenize(ctx context.Context, content string) ([]int, error) {
-	reqURL := fmt.Sprintf("http://127.0.0.1:%d/v1/tokenize", c.port)
-	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, strings.NewReader(content))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "text/plain")
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, err
-		}
-		return nil, api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(body))}
-	}
-
 	var tokens []int
-	if err := json.NewDecoder(resp.Body).Decode(&tokens); err != nil {
-		return nil, err
-	}
-
-	return tokens, nil
+	err := mlxReply(ctx, c, "/v1/tokenize", "text/plain", strings.NewReader(content), 256<<20, &tokens)
+	return tokens, err
 }
 
 type mlxMemoryUsage struct {
@@ -717,10 +683,13 @@ func (c *Client) currentMemory() mlxMemoryUsage {
 		return mlxMemoryUsage{}
 	}
 	next := c.nextMemoryPoll.Load()
-	if now := time.Now(); c.port != 0 && now.UnixNano() >= next && c.nextMemoryPoll.CompareAndSwap(next, now.Add(time.Second).UnixNano()) {
+	if now := time.Now(); now.UnixNano() >= next && c.GetPort() != 0 && c.nextMemoryPoll.CompareAndSwap(next, now.Add(time.Second).UnixNano()) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_ = c.Ping(ctx)
 		cancel()
+	}
+	if c.HasExited() {
+		return mlxMemoryUsage{}
 	}
 	if usage := c.memory.Load(); usage != nil {
 		return *usage

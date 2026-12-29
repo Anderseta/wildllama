@@ -170,6 +170,45 @@ func (w *controlledSpeechWriter) SetWriteDeadline(t time.Time) error {
 
 func (w *controlledSpeechWriter) FlushError() error { return w.flushErr }
 
+type observedAudioWriter struct {
+	*controlledSpeechWriter
+	idle chan struct{}
+}
+
+func (w *observedAudioWriter) SetWriteDeadline(d time.Time) error {
+	if d.IsZero() && !w.deadline.IsZero() {
+		close(w.idle)
+	}
+	return w.controlledSpeechWriter.SetWriteDeadline(d)
+}
+
+func TestSpeechResponseReleasesDeadlineAndIdleWriter(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	queue := &audioQueue{ready: make(chan struct{}, 1)}
+	defer queue.close()
+	queue.push([]byte{1, 2})
+	queue.push([]byte{3, 4})
+	batch := queue.pending
+	w := &observedAudioWriter{controlledSpeechWriter: &controlledSpeechWriter{ResponseRecorder: httptest.NewRecorder()}, idle: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { _, err := writeAudio(ctx, w, queue); done <- err }()
+	select {
+	case <-w.idle:
+	case <-time.After(2 * time.Second):
+		t.Fatal("audio timeout remained active during generation")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || !bytes.Equal(w.Body.Bytes(), []byte{1, 2, 3, 4}) || batch[0] != nil || batch[1] != nil {
+			t.Fatalf("writer retained stale data or failed to stop: %x, %v", w.Body.Bytes(), err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle writer outlived request")
+	}
+}
+
 func TestSpeechResponseControls(t *testing.T) {
 	want := errors.New("write failed")
 	w := &controlledSpeechWriter{ResponseRecorder: httptest.NewRecorder(), flushErr: want}

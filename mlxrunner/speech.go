@@ -3,8 +3,8 @@ package mlxrunner
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"sync"
@@ -24,7 +24,7 @@ func (r *Runner) speechHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var input llm.SpeechRequest
-	if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
+	if err := decodeMLXRequest(req, &input); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -39,7 +39,7 @@ func (r *Runner) speechHandler(w http.ResponseWriter, req *http.Request) {
 	written := make(chan struct{})
 	go func() {
 		defer close(written)
-		streaming, writeErr = writeAudio(w, queue)
+		streaming, writeErr = writeAudio(ctx, w, queue)
 		if writeErr != nil {
 			cancel()
 		}
@@ -50,6 +50,12 @@ func (r *Runner) speechHandler(w http.ResponseWriter, req *http.Request) {
 	err := r.mlxThread.Do(ctx, func() error {
 		defer mlx.ClearCache()
 		return speaker.Speak(ctx, input, func(samples []float32) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if len(samples) == 0 {
+				return nil
+			}
 			queue.push(pcm16(samples))
 			return nil
 		})
@@ -76,15 +82,18 @@ func (r *Runner) speechHandler(w http.ResponseWriter, req *http.Request) {
 
 // writeAudio streams queued audio until the queue is closed and reports
 // whether any audio was written.
-func writeAudio(w http.ResponseWriter, queue *audioQueue) (streaming bool, err error) {
+func writeAudio(ctx context.Context, w http.ResponseWriter, queue *audioQueue) (streaming bool, err error) {
 	controller := http.NewResponseController(w)
 	defer controller.SetWriteDeadline(time.Time{})
 	for {
-		chunks, ok := queue.next()
+		chunks, ok := queue.next(ctx)
 		if !ok {
-			return streaming, nil
+			return streaming, ctx.Err()
 		}
-		for _, pcm := range chunks {
+		for i, pcm := range chunks {
+			if err := ctx.Err(); err != nil {
+				return streaming, err
+			}
 			// A stalled reader must not hold the connection forever.
 			if err := controller.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
 				return streaming, err
@@ -93,11 +102,19 @@ func writeAudio(w http.ResponseWriter, queue *audioQueue) (streaming bool, err e
 				w.Header().Set("Content-Type", "audio/pcm")
 				streaming = true
 			}
-			if _, err := w.Write(pcm); err != nil {
+			if n, err := w.Write(pcm); err != nil {
 				return streaming, err
+			} else if n != len(pcm) {
+				return streaming, io.ErrShortWrite
 			}
+			// The writer owns this batch. Release played chunks immediately
+			// while the next write may be waiting on a slow reader.
+			chunks[i] = nil
 		}
 		if err := controller.Flush(); err != nil {
+			return streaming, err
+		}
+		if err := controller.SetWriteDeadline(time.Time{}); err != nil {
 			return streaming, err
 		}
 	}
@@ -135,7 +152,7 @@ func (q *audioQueue) wake() {
 
 // next waits for queued audio. It returns false once the queue is closed and
 // empty.
-func (q *audioQueue) next() ([][]byte, bool) {
+func (q *audioQueue) next(ctx context.Context) ([][]byte, bool) {
 	for {
 		q.mu.Lock()
 		pending, closed := q.pending, q.closed
@@ -144,7 +161,11 @@ func (q *audioQueue) next() ([][]byte, bool) {
 		if len(pending) > 0 || closed {
 			return pending, len(pending) > 0
 		}
-		<-q.ready
+		select {
+		case <-q.ready:
+		case <-ctx.Done():
+			return nil, false
+		}
 	}
 }
 

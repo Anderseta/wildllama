@@ -224,12 +224,33 @@ func TestSpeechScheduleErrors(t *testing.T) {
 // FlushError so a failed write stops the producer immediately.
 type speechFlushErrorWriter struct {
 	*httptest.ResponseRecorder
-	err error
+	err      error
+	deadline time.Time
 }
 
-func (w *speechFlushErrorWriter) SetWriteDeadline(time.Time) error { return nil }
-func (w *speechFlushErrorWriter) FlushError() error                { return w.err }
-func (w *speechFlushErrorWriter) Flush()                           { _ = w.FlushError() }
+func (w *speechFlushErrorWriter) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
+func (w *speechFlushErrorWriter) FlushError() error                  { return w.err }
+func (w *speechFlushErrorWriter) Flush()                             { _ = w.FlushError() }
+
+func TestSpeechWriteTimeoutDoesNotIncludeNextGeneration(t *testing.T) {
+	w := &speechFlushErrorWriter{ResponseRecorder: httptest.NewRecorder()}
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+	streamSpeech(c, speechFunc(func(_ context.Context, _ llm.SpeechRequest, emit func([]byte) error) error {
+		for range 2 {
+			if err := emit([]byte{1, 0}); err != nil {
+				t.Fatal(err)
+			}
+			if !w.deadline.IsZero() {
+				t.Fatal("idle model still has an active write deadline")
+			}
+		}
+		return nil
+	}), llm.SpeechRequest{}, "pcm")
+	if w.Body.Len() != 4 {
+		t.Fatalf("wrote %d bytes", w.Body.Len())
+	}
+}
 
 func TestSpeechFlushErrorStopsProducer(t *testing.T) {
 	want := errors.New("connection write failed")

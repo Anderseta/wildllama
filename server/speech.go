@@ -96,7 +96,6 @@ func streamSpeech(c *gin.Context, speaker llm.Speaker, req llm.SpeechRequest, fo
 		writer = w.Unwrap()
 	}
 	controller := http.NewResponseController(writer)
-	defer controller.SetWriteDeadline(time.Time{})
 	started, clientGone := false, false
 	partialSample := false
 	err := speaker.Speech(c.Request.Context(), req, func(pcm []byte) (err error) {
@@ -114,6 +113,8 @@ func streamSpeech(c *gin.Context, speaker llm.Speaker, req llm.SpeechRequest, fo
 		if err := controller.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
 			return err
 		}
+		// A long delay computing the next chunk is not a blocked write.
+		defer controller.SetWriteDeadline(time.Time{})
 		if !started {
 			started = true
 			c.Header("Content-Type", "audio/"+format)

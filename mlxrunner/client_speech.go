@@ -5,12 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net/http"
-	"strings"
 
-	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/llm"
 )
 
@@ -21,36 +18,23 @@ func (c *Client) Speech(ctx context.Context, input llm.SpeechRequest, fn func([]
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/v1/audio/speech", c.port), bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := c.client.Do(req)
-	if err != nil {
-		return c.transportError(ctx, err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		body, err := io.ReadAll(res.Body)
-		if err != nil {
-			return err
-		}
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: strings.TrimSpace(string(body))}
-	}
-
-	buf := make([]byte, 32<<10)
-	for {
-		n, err := res.Body.Read(buf)
-		if n > 0 {
-			if err := fn(buf[:n]); err != nil {
+	return c.request(ctx, "/v1/audio/speech", "application/json", bytes.NewReader(data), func(ctx context.Context, source io.Reader) error {
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := streamio.ReadSome(source, buf)
+			if e := ctx.Err(); e != nil {
+				return e
+			}
+			if n > 0 {
+				if err := fn(buf[:n]); err != nil {
+					return err
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			} else if err != nil {
 				return err
 			}
 		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-	}
+	})
 }

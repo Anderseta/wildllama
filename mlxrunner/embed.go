@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
+	"slices"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/model"
@@ -56,14 +59,15 @@ func (r *Runner) handleEmbed(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "model not loaded", http.StatusServiceUnavailable)
 		return
 	}
-	if _, ok := r.Model.(interface{ EmbeddingDim() int }); !ok {
+	em, ok := r.Model.(interface{ EmbeddingDim() int })
+	if !ok {
 		// Mirrors the old ollamarunner's pooling_type gate.
 		http.Error(w, "this model does not support embeddings", http.StatusNotImplemented)
 		return
 	}
 
 	var wire embedWireRequest
-	if err := json.NewDecoder(req.Body).Decode(&wire); err != nil {
+	if err := decodeMLXRequest(req, &wire); err != nil {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -73,29 +77,19 @@ func (r *Runner) handleEmbed(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Matryoshka dimension validation against the model's declared set.
-	if wire.Dimensions > 0 {
-		em := r.Model.(interface {
-			EmbeddingDim() int
-			EmbeddingDimensions() []int
-		})
-		valid := em.EmbeddingDimensions()
-		if len(valid) > 0 {
-			ok := false
-			for _, d := range valid {
-				if wire.Dimensions == d {
-					ok = true
-					break
-				}
-			}
-			if !ok {
+	// Full width never requires a Matryoshka truncation. Older models
+	// may advertise their width without implementing EmbeddingDimensions.
+	width := em.EmbeddingDim()
+	if wire.Dimensions < 0 || wire.Dimensions > width {
+		http.Error(w, fmt.Sprintf("dimensions must be between 0 and %d", width), http.StatusBadRequest)
+		return
+	}
+	if wire.Dimensions > 0 && wire.Dimensions < width {
+		if trained, ok := em.(interface{ EmbeddingDimensions() []int }); ok {
+			if valid := trained.EmbeddingDimensions(); len(valid) > 0 && !slices.Contains(valid, wire.Dimensions) {
 				http.Error(w, fmt.Sprintf("dimensions %d not supported; valid values are %v", wire.Dimensions, valid), http.StatusBadRequest)
 				return
 			}
-		}
-		if wire.Dimensions >= em.EmbeddingDim() {
-			http.Error(w, fmt.Sprintf("dimensions %d exceeds the model's embedding dimension %d", wire.Dimensions, em.EmbeddingDim()), http.StatusBadRequest)
-			return
 		}
 	}
 
@@ -114,6 +108,10 @@ func (r *Runner) handleEmbed(w http.ResponseWriter, req *http.Request) {
 				http.Error(w, fmt.Sprintf("media[%d]: %v", i, err), http.StatusBadRequest)
 				return
 			}
+			if len(raw) == 0 {
+				http.Error(w, fmt.Sprintf("media[%d] is empty", i), http.StatusBadRequest)
+				return
+			}
 			request.Media[i] = raw
 		}
 	}
@@ -128,7 +126,13 @@ func (r *Runner) handleEmbed(w http.ResponseWriter, req *http.Request) {
 	select {
 	case <-req.Context().Done():
 		return
-	case resp = <-request.EmbedResponses:
+	case resp, ok = <-request.EmbedResponses:
+		if !ok {
+			if req.Context().Err() == nil {
+				http.Error(w, "embedding request ended without a response", http.StatusInternalServerError)
+			}
+			return
+		}
 	}
 
 	if resp.Error != nil {
@@ -136,6 +140,18 @@ func (r *Runner) handleEmbed(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if len(resp.Embedding) == 0 || resp.PromptEvalCount < 0 || request.Dimensions > len(resp.Embedding) {
+		http.Error(w, "invalid embedding response", http.StatusInternalServerError)
+		return
+	}
+	if n := request.Dimensions; n > 0 && n < len(resp.Embedding) {
+		var err error
+		resp.Embedding, err = ml.NormalizeEmbeddingPrefix(resp.Embedding[:n:n], n)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 	if err := json.NewEncoder(w).Encode(embedWireResponse{
 		Embedding:       resp.Embedding,
 		PromptEvalCount: resp.PromptEvalCount,
@@ -156,15 +172,21 @@ const embedFallbackBudgetBytes = 1 << 30
 // allocations: the attention mask (L*L float32, worst case), the hidden
 // output [1, L, D] float32, and the token row.
 func PredictedEmbedAllocationBytes(tokens int, hidden int) int64 {
-	if tokens < 0 {
-		tokens = 0
+	if tokens <= 0 {
+		return 0
 	}
-	L := int64(tokens)
-	const f32 = 4
-	mask := L * L * f32
-	hiddenOut := L * int64(hidden) * f32
-	tokenRow := L * f32
-	return mask + hiddenOut + tokenRow
+	// Factor out the row count before multiplication. An overflow must
+	// never turn an oversized request into a negative admission estimate.
+	rows := int64(tokens)
+	width := int64(max(hidden, 0))
+	if rows >= math.MaxInt64 || width > math.MaxInt64-rows-1 {
+		return math.MaxInt64
+	}
+	perRow := rows + width + 1
+	if rows > math.MaxInt64/4/perRow {
+		return math.MaxInt64
+	}
+	return rows * perRow * 4
 }
 
 // EmbedCapacityBudget is the byte budget a single embed request's
@@ -194,6 +216,9 @@ func embedHiddenSize(m any) int {
 // deeper validation is the model's PrepareMedia.
 func (r *Runner) runEmbed(ctx context.Context, request EmbeddingRequest) error {
 	defer close(request.EmbedResponses)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	fail := func(code int, err error) error {
 		request.EmbedResponses <- EmbedResponse{Error: &api.StatusError{StatusCode: code, ErrorMessage: err.Error()}}
@@ -280,6 +305,9 @@ func (r *Runner) runEmbed(ctx context.Context, request EmbeddingRequest) error {
 		}
 	}
 
+	if len(tokens) == 0 {
+		return fail(http.StatusBadRequest, errors.New("empty tokenized embedding input"))
+	}
 	if maxLen := r.Model.MaxContextLength(); maxLen > 0 && len(tokens) > maxLen {
 		// 413 distinguishes "input too long" from other 400s so the server's
 		// truncate-and-retry path can tell a real length problem apart from
@@ -389,19 +417,17 @@ func looksLikeAudio(b []byte) bool {
 // row; seqLen is the row's real token count.
 func meanPoolAndNormalize(hidden *mlx.Array, seqLen int) []float32 {
 	L := hidden.Dim(0)
-	D := hidden.Dim(1)
-
-	maskVals := make([]float32, L)
-	for i := range maskVals {
-		if i < seqLen {
+	// The common single-row path has no padding. Multiplication by an
+	// all-ones mask would allocate another full float32 activation tensor.
+	h32 := hidden.AsType(mlx.DTypeFloat32)
+	if seqLen < L {
+		maskVals := make([]float32, L)
+		for i := range seqLen {
 			maskVals[i] = 1
 		}
+		h32 = h32.Multiply(mlx.FromValues(maskVals, L, 1))
 	}
-	mask := mlx.FromValues(maskVals, L, 1)
-
-	// Mean over real tokens only (compute in fp32).
-	h32 := hidden.AsType(mlx.DTypeFloat32)
-	sum := h32.Multiply(mask).SumAxis(0, false)
+	sum := h32.SumAxis(0, false)
 	count := mlx.FromValue(float32(seqLen))
 	pooled := sum.Divide(count)
 
@@ -411,10 +437,5 @@ func meanPoolAndNormalize(hidden *mlx.Array, seqLen int) []float32 {
 	normed := pooled.Divide(mlx.Maximum(norm, mlx.FromValue(float32(1e-12))))
 
 	mlx.Eval(normed)
-	vals := normed.Floats()
-	if len(vals) != D {
-		// Shouldn't happen; Floats returns the full flattened buffer.
-		return vals
-	}
-	return vals
+	return normed.Floats()
 }

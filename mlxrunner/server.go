@@ -16,11 +16,22 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxthread"
 	"github.com/ollama/ollama/mlxrunner/sample"
 )
+
+func decodeMLXRequest[T any](r *http.Request, value *T) error {
+	if err := streamio.NewDecoder(r.Body).DecodeOne(r.Context(), &value, "MLX request"); err != nil {
+		return err
+	}
+	if value == nil {
+		return errors.New("empty MLX request")
+	}
+	return nil
+}
 
 func Execute(args []string) error {
 	slog.SetDefault(logutil.NewLogger(os.Stderr, envconfig.LogLevel()))
@@ -133,7 +144,7 @@ func Execute(args []string) error {
 		}
 		request := Request{Responses: make(chan CompletionResponse)}
 
-		if err := json.NewDecoder(r.Body).Decode(&request.CompletionRequest); err != nil {
+		if err := decodeMLXRequest(r, &request.CompletionRequest); err != nil {
 			slog.Error("Failed to decode request", "error", err)
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
@@ -214,6 +225,9 @@ func Execute(args []string) error {
 		}
 
 		tokens := runner.Tokenizer.Encode(b.String(), runner.Tokenizer.AddBOS())
+		if tokens == nil {
+			tokens = []int32{}
+		}
 
 		if err := json.NewEncoder(w).Encode(tokens); err != nil {
 			slog.Error("Failed to encode response", "error", err)
@@ -228,7 +242,7 @@ func Execute(args []string) error {
 			return
 		}
 		var tokens []int32
-		if err := json.NewDecoder(r.Body).Decode(&tokens); err != nil {
+		if err := decodeMLXRequest(r, &tokens); err != nil {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
