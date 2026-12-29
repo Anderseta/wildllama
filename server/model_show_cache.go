@@ -181,6 +181,9 @@ func (c *modelShowCache) GetLocalContext(ctx context.Context, req api.ShowReques
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if !modelShowCacheable(req) {
+		return c.getModelInfo(req)
+	}
 	key, err := resolveShowLocalKey(req)
 	if err != nil {
 		return nil, err
@@ -269,6 +272,11 @@ func (c *modelShowCache) GetCloudSWR(ctx context.Context, req api.ShowRequest) (
 }
 
 func (c *modelShowCache) cloudResponse(ctx context.Context, req api.ShowRequest, onShared func(*api.ShowResponse) *api.ShowResponse) (*api.ShowResponse, bool) {
+	// Startup hydration and revalidation only fetch ordinary, unmodified
+	// metadata. Let the proxy request any additional fields from the source.
+	if !modelShowCacheable(req) || req.SpeculativeInfo || (ctx != nil && ctx.Err() != nil) {
+		return nil, false
+	}
 	key := modelShowCloudKeyForModel(req.Model, req.Verbose)
 	resp, ok := c.cloudSnapshot(key)
 	if !ok {

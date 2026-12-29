@@ -312,6 +312,37 @@ func TestModelShowCacheLocalAndCloudSameBaseDoNotCollide(t *testing.T) {
 	}
 }
 
+func TestShowCacheDoesNotMixRequestOverrides(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	cache := newModelShowCache()
+	const name = "request-specific"
+	writeShowManifestVariant(t, name, manifest.RunnerGGML, manifest.FormatGGUF, modelpkg.ConfigV2{ModelFormat: manifest.FormatGGUF}, map[string]any{"general.architecture": "test"})
+	overlaid, err := cache.GetLocal(api.ShowRequest{Model: name, System: "only this request", Options: map[string]any{"num_ctx": 321}})
+	if err != nil || overlaid.System != "only this request" || !strings.Contains(overlaid.Parameters, "321") {
+		t.Fatalf("overlaid result: %v, %v", overlaid, err)
+	}
+	plain, err := cache.GetLocal(api.ShowRequest{Model: name})
+	if err != nil || plain.System != "" || strings.Contains(plain.Parameters, "321") {
+		t.Errorf("ordinary caller received overrides: %v, %v", plain, err)
+	}
+
+	key := modelShowCloudKeyForModel(name, false)
+	cache.setCloud(key, &api.ShowResponse{})
+	cache.beginCloudReadRefresh(key) // Prevent background I/O in this fixture.
+	defer cache.endCloudReadRefresh(key)
+	for _, req := range []api.ShowRequest{
+		{Model: name, SpeculativeInfo: true}, {Model: name, System: "different"},
+		{Model: name, Options: map[string]any{"num_ctx": 100}},
+	} {
+		if _, hit := cache.GetCloudSWR(t.Context(), req); hit {
+			t.Errorf("unexpected cloud hit for %+v", req)
+		}
+	}
+	if _, hit := cache.GetCloudSWR(t.Context(), api.ShowRequest{Model: name}); !hit {
+		t.Error("ordinary cloud entry lost")
+	}
+}
+
 func TestModelShowCacheCloudWarmHitReturnsStaleAndRefreshes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())
