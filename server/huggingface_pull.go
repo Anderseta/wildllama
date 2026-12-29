@@ -76,31 +76,37 @@ func isHuggingFaceProjector(filename string) bool {
 	return strings.HasPrefix(strings.ToLower(name), "mmproj") || huggingFaceProjectorMarker.MatchString(name)
 }
 
-// Some GGUF repositories publish a separate multi-token prediction head for
-// each quantization. Main models with embedded MTP also use MTP in their name.
+// Reserve only a standalone directory or filename prefix for draft heads.
+// Main models with embedded MTP also use MTP in the middle of their name.
+var huggingFaceDraftMarker = regexp.MustCompile(`(?i)(?:^|/)(?:mtp|dflash(?:[-_. ]?2)?|dspark|eagle[-_. ]?3)(?:/|[-_. ][^/]*$|$)`)
+
 func isHuggingFaceDraftHead(filename string) bool {
-	dir, base := path.Split(strings.ToLower(filename))
-	if i := strings.IndexAny(base, "-_. "); i >= 0 {
-		base = base[:i]
-	}
-	return base == "mtp" || base == "dflash" || base == "dflash2" ||
-		strings.Contains("/"+dir, "/mtp/") ||
-		strings.Contains("/"+dir, "/dflash/") || strings.Contains("/"+dir, "/dflash2/")
+	return huggingFaceDraftMarker.MatchString(filename)
 }
+
+var huggingFaceLoRAMarker = regexp.MustCompile(`(?i)(?:^|[-_. ])(?:(?:(with|merged)[-_. ])?lora|adapter_model)(?:[-_. ](?:` + huggingFaceQuantPattern + `))?$`)
 
 func isHuggingFaceLoRA(filename string) bool {
-	base := strings.ToLower(path.Base(filename))
+	base := path.Base(filename)
 	if prefix, _, _, split := splitGGUFName(base); split {
-		base = prefix + ".gguf"
+		base = prefix
+	} else {
+		base = strings.TrimSuffix(base, path.Ext(base))
 	}
-	return strings.HasSuffix(base, "-lora.gguf") || base == "lora.gguf"
+	// A standalone adapter marker can be followed by a quantization.
+	// Retain full models explicitly named "with LoRA" or "merged LoRA".
+	match := huggingFaceLoRAMarker.FindStringSubmatch(base)
+	return match != nil && match[1] == ""
 }
 
+var museAssistantMarker = regexp.MustCompile(`(?i)^dflash(?:[-_. ]?2)?[-_. ]muse[-_ ]?glimmer[-_. ]`)
+
 func isMuseAssistantFile(filename string) bool {
-	base := strings.ToLower(path.Base(filename))
+	if !museAssistantMarker.MatchString(path.Base(filename)) || !strings.EqualFold(path.Ext(filename), ".gguf") || isHuggingFaceLoRA(filename) {
+		return false
+	}
 	_, _, _, split := splitGGUFName(filename)
-	return !split && strings.HasSuffix(base, ".gguf") && (strings.HasPrefix(base, "dflash-muse-glimmer-") ||
-		strings.HasPrefix(base, "dflash2-muse-glimmer-"))
+	return !split
 }
 
 func validateHuggingFaceProjector(files []huggingFaceFile) error {
@@ -134,8 +140,10 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 		if !strings.HasSuffix(strings.ToLower(file.Filename), ".gguf") {
 			continue
 		}
-		if err := validateCreateFilePath(file.Filename); err != nil || strings.Contains(file.Filename, "\\") {
-			return nil, fmt.Errorf("invalid Hugging Face GGUF path: %q", file.Filename)
+		if !validHuggingFaceGGUFPath(file.Filename) {
+			// The catalog ignores unsupported siblings. Never download one or
+			// let it prevent selection of a different, valid file.
+			continue
 		}
 		if isHuggingFaceProjector(file.Filename) {
 			key := huggingFaceFileGroup(file.Filename)

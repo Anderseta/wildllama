@@ -2,6 +2,7 @@ package llm
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -94,7 +95,7 @@ func MuseGlimmerEffort(arch, template string) bool {
 // The primary engine accepts Qwen's selector head as draft-dflash. Do not
 // change that contract just because both files have architecture "dflash".
 func isMuseDFlash2(f *gguf.Model) bool {
-	if f.KV().Architecture() != "dflash" || !f.Tensors().Has("selector_hidden.weight") {
+	if f.KV().Architecture() != "dflash" || !f.Tensors().Has("selector_hidden.weight") || f.Tensors().Has("markov_w1.weight") {
 		return false
 	}
 	for _, key := range []string{"general.base_model.0.name", "general.name", "general.base_model.0.repo_url"} {
@@ -106,7 +107,7 @@ func isMuseDFlash2(f *gguf.Model) bool {
 	return false
 }
 
-var museRevision = regexp.MustCompile("(?i)muse[ _-]*glimmer[ _-]*v?([0-9]+[.][0-9]+)\\b")
+var museRevision = regexp.MustCompile(`(?i)muse[ _-]*glimmer[ _-]*v?([0-9]+[.][0-9]+)(?:\b|_)`)
 
 func museVersion(m *gguf.Metadata) string {
 	for _, key := range []string{"general.name", "general.base_model.0.name", "general.base_model.0.repo_url"} {
@@ -134,23 +135,40 @@ func ValidateMuseAssistant(target *gguf.Metadata, draft *gguf.Model, n int) erro
 	// Compare only GGUF headers, even for very large target vocabularies.
 	// The assistant borrows the target token embedding and output layer.
 	width := d.EmbeddingLength()
-	check := func(name string, rows, cols uint64) bool {
-		for _, tensor := range draft.Tensors().Items(name) {
-			if tensor.Name == name && len(tensor.Shape) >= 2 {
-				return tensor.Shape[0] == rows && tensor.Shape[1] == cols
+	matrix := func(shape []uint64, rows, cols uint64) bool {
+		if len(shape) < 2 || shape[0] != rows || shape[1] != cols {
+			return false
+		}
+		// GGUF writers may retain trailing unit dimensions.
+		for _, dim := range shape[2:] {
+			if dim != 1 {
+				return false
 			}
 		}
-		return false
+		return true
 	}
-	if !check("selector_hidden.weight", width, rank) || !check("fc.weight", d.BlockCount()*width, width) {
+	shape := func(name string) []uint64 {
+		for _, tensor := range draft.Tensors().Items(name) {
+			if tensor.Name == name {
+				return tensor.Shape
+			}
+		}
+		return nil
+	}
+	if d.BlockCount() > math.MaxUint64/width || !matrix(shape("selector_hidden.weight"), width, rank) ||
+		!matrix(shape("fc.weight"), d.BlockCount()*width, width) {
 		return fmt.Errorf("incompatible Muse Glimmer DFlash-2 feature projection")
 	}
+	// Metadata-only targets may omit the embedding tensor. Both selector
+	// tables still have to address the same vocabulary.
+	pre := shape("selector_predecessor.weight")
+	if len(pre) < 2 || !matrix(pre, rank, pre[1]) || d.Uint("selector_top_k") > pre[1] ||
+		!matrix(shape("selector_successor.weight"), rank, pre[1]) {
+		return fmt.Errorf("incompatible Muse Glimmer DFlash-2 vocabulary")
+	}
 	for _, tensor := range t.TensorInfos("token_embd.weight") {
-		if tensor.Name == "token_embd.weight" && len(tensor.Shape) >= 2 {
-			vocab := tensor.Shape[1]
-			if !check("selector_predecessor.weight", rank, vocab) || !check("selector_successor.weight", rank, vocab) {
-				return fmt.Errorf("incompatible Muse Glimmer DFlash-2 vocabulary")
-			}
+		if tensor.Name == "token_embd.weight" && !matrix(tensor.Shape, width, pre[1]) {
+			return fmt.Errorf("incompatible Muse Glimmer DFlash-2 token embedding")
 		}
 	}
 	indices := d.KeyValue("target_layers")

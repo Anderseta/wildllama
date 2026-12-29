@@ -74,6 +74,67 @@ func TestHuggingFaceDraftHeadIsNotASecondModelQuant(t *testing.T) {
 	}
 }
 
+func TestHuggingFaceMergedLoRAVariants(t *testing.T) {
+	for _, name := range []string{"Qwen4-Merged-LoRA-Q4_K_M.gguf", "Muse_with_LoRA_F16.gguf", "Qwen4-LoRA-merged-Q8_0.gguf"} {
+		file := huggingFaceTestFile(name)
+		got, err := selectHuggingFaceGGUF([]huggingFaceFile{file}, "latest")
+		if err != nil || len(got) != 1 || got[0].Filename != name {
+			t.Errorf("select merged %q: %v %v", name, got, err)
+		}
+	}
+}
+
+func TestHuggingFaceSidecarsAndNamedImports(t *testing.T) {
+	base := huggingFaceTestFile("Muse-Glimmer-LoRA-merged-Q4_K_M.gguf")
+	draft := huggingFaceTestFile("DFlash2_Muse_Glimmer_v1.5_Q4_0.gguf")
+	files := []huggingFaceFile{base, draft}
+	for _, name := range []string{"DSpark-Qwen4-Q4_K_M.gguf", "heads/EAGLE3/Model-Q4_K_M.gguf", "Eagle3.Q8_0.gguf",
+		"heads/Eagle-3/Model-Q4_K_M.gguf", "Eagle_3-Qwen4-Q4_K_M.gguf", "heads/DFlash-2/Model-Q8_0.gguf",
+		"Qwen4-LoRA-Training-LoRA-Q8_0.gguf",
+		"Muse_Glimmer_LoRA.gguf", "adapter_model.gguf", "lora_f16.gguf", "DFlash2-Muse-Glimmer-LoRA.gguf",
+		"Muse-Glimmer-LoRA-Q4_K_M-00001-of-00002.gguf", "Muse-Glimmer-LoRA-Q4_K_M-00002-of-00002.gguf"} {
+		files = append(files, huggingFaceTestFile(name))
+	}
+	catalog := huggingFaceVariants("org/model", huggingFaceRepository{Files: files})
+	if len(catalog.Variants) != 1 || catalog.Variants[0].Filename != base.Filename ||
+		len(catalog.Drafts) != 1 || catalog.Drafts[0].Filename != draft.Filename || catalog.UnsupportedFiles != len(files)-2 {
+		t.Errorf("unexpected catalog of %d models, %d drafts and %d unsupported files", len(catalog.Variants), len(catalog.Drafts), catalog.UnsupportedFiles)
+	}
+	for _, pair := range []struct {
+		choice huggingFaceSelection
+		want   string
+	}{
+		{huggingFaceSelection{}, base.Filename},
+		{huggingFaceSelection{File: files[2].Filename}, files[2].Filename},
+	} {
+		got, err := selectHuggingFaceGGUF(files, "latest", pair.choice)
+		if err != nil || len(got) != 1 || got[0].Filename != pair.want {
+			t.Errorf("select %q: %v %v", pair.want, got, err)
+		}
+	}
+	got, err := selectHuggingFaceGGUF(files, "Q4_K_M", huggingFaceSelection{Draft: draft.Filename})
+	if err != nil || len(got) != 2 || got[1].Filename != draft.Filename {
+		t.Errorf("assistant: %v %v", got, err)
+	}
+}
+
+func TestHuggingFaceSelectablePathsAgreeWithCatalog(t *testing.T) {
+	base := huggingFaceTestFile("model-Q4_K_M.gguf")
+	dup := huggingFaceTestFile("dflash-Muse-Glimmer-1.5.gguf")
+	files := []huggingFaceFile{base, dup, dup, huggingFaceTestFile("mmproj-#1.gguf"), huggingFaceTestFile("bad?name.gguf"), huggingFaceTestFile("unrelated:remote.gguf")}
+	catalog := huggingFaceVariants("org/model", huggingFaceRepository{Files: files})
+	if len(catalog.Variants) != 1 || len(catalog.Projectors) != 0 || len(catalog.Drafts) != 0 || catalog.UnsupportedFiles != len(files)-1 {
+		t.Errorf("invalid or duplicate entries offered in %+v", catalog)
+	}
+	got, err := selectHuggingFaceGGUF(files, "latest", huggingFaceSelection{File: base.Filename})
+	if err != nil || len(got) != 1 || got[0] != base {
+		t.Errorf("valid selection blocked: %v %v", got, err)
+	}
+	if _, err := selectHuggingFaceGGUF(files, "latest", huggingFaceSelection{Draft: dup.Filename}); err == nil {
+		t.Fatal("duplicate assistant accepted")
+	}
+}
+
 func TestHuggingFaceFilenameTagSelectsOnlyTheNamedFile(t *testing.T) {
 	for _, name := range []string{"model-Q4_K_M.gguf", "model-Q4_K_M-00001-of-00001.gguf"} {
 		want := huggingFaceTestFile(name)

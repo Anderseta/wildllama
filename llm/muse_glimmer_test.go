@@ -43,8 +43,19 @@ func TestMuseGlimmerDraftAndWindowPlan(t *testing.T) {
 		return []*gguftest.Tensor{
 			testGGUFTensor("selector_hidden.weight", gguf.TensorTypeF32, []uint64{64, 16}),
 			testGGUFTensor("fc.weight", gguf.TensorTypeF32, []uint64{320, 64}),
+			testGGUFTensor("selector_predecessor.weight", gguf.TensorTypeF32, []uint64{16, 32}),
+			testGGUFTensor("selector_successor.weight", gguf.TensorTypeF32, []uint64{16, 32}),
 		}
 	}
+	t.Run("incomplete selector with metadata-only target", func(t *testing.T) {
+		for _, parts := range [][]*gguftest.Tensor{head()[:2], head()[:3], append(head()[:3],
+			testGGUFTensor("selector_successor.weight", gguf.TensorTypeF32, []uint64{16, 31}))} {
+			_, draft := writeTestGGUF(t, dmeta, parts)
+			if err := ValidateMuseAssistant(target.KV(), draft, 15); err == nil {
+				t.Errorf("accepted inconsistent draft with %d tensors", len(parts))
+			}
+		}
+	})
 	path, _ := writeTestGGUF(t, dmeta, head())
 	t.Run("packed target only admits automatic speculation with space", func(t *testing.T) {
 		_, packed := writeTestGGUF(t, meta, []*gguftest.Tensor{
@@ -142,6 +153,45 @@ func TestMuseGlimmerDraftAndWindowPlan(t *testing.T) {
 	opts.SpeculativeType = "none"
 	if p, err := cfg.PrepareDraft(target, opts); err != nil || p.model != nil || cfg.DraftModelPath != "" {
 		t.Fatal("disabled draft retained", err)
+	}
+}
+
+func TestMuseAssistantMatchesPackedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, revision           string
+		width, depth, candidates uint32
+		markov, valid            bool
+	}{
+		{"compatible", "1.5", 64, 1, 16, false, true},
+		{"different version", "1.4", 64, 1, 16, false, false},
+		{"inconsistent embedding", "1.5", 32, 1, 16, false, false},
+		{"stacked matrices", "1.5", 64, 2, 16, false, false},
+		{"too many candidates", "1.5", 64, 1, 33, false, false},
+		{"Markov head", "1.5", 64, 1, 16, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main := gguftest.KV{"general.architecture": "muse-glimmer", "general.name": "Muse-Glimmer-1.5-30B",
+				"muse-glimmer.block_count": uint32(4), "muse-glimmer.embedding_length": uint32(64)}
+			_, target := writeTestGGUF(t, main, []*gguftest.Tensor{
+				testGGUFTensor("token_embd.weight", gguf.TensorTypeF32, []uint64{uint64(tc.width), 32}),
+			})
+			meta := gguftest.KV{"general.architecture": "dflash", "general.name": "DFlash2_Muse_Glimmer_v" + tc.revision + "_Q4_0",
+				"dflash.embedding_length": uint32(64), "dflash.block_count": uint32(2), "dflash.block_size": uint32(16),
+				"dflash.selector_top_k": tc.candidates, "dflash.selector_rank": uint32(8), "dflash.target_layers": []uint32{1, 3}}
+			parts := []*gguftest.Tensor{
+				testGGUFTensor("selector_hidden.weight", gguf.TensorTypeF32, []uint64{64, 8, uint64(tc.depth), 1}),
+				testGGUFTensor("fc.weight", gguf.TensorTypeF32, []uint64{128, 64}),
+				testGGUFTensor("selector_predecessor.weight", gguf.TensorTypeF32, []uint64{8, 32}),
+				testGGUFTensor("selector_successor.weight", gguf.TensorTypeF32, []uint64{8, 32}),
+			}
+			if tc.markov {
+				parts = append(parts, testGGUFTensor("markov_w1.weight", gguf.TensorTypeF32, []uint64{8, 8}))
+			}
+			_, draft := writeTestGGUF(t, meta, parts)
+			if err := ValidateMuseAssistant(target.KV(), draft, 15); (err == nil) != tc.valid {
+				t.Fatalf("valid=%t error=%v", tc.valid, err)
+			}
+		})
 	}
 }
 

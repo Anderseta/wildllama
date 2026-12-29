@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +16,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/gin-gonic/gin"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -28,7 +28,10 @@ func (s huggingFaceSelection) explicit() bool {
 
 var huggingFaceRevision = regexp.MustCompile(`^[0-9a-fA-F]{40,64}$`)
 var huggingFaceRepositoryID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$`)
-var huggingFaceQuantization = regexp.MustCompile(`(?i)(?:^|[-_.])(IQ[1-4]_[A-Z0-9_]+|Q[0-9](?:_[A-Z0-9_]+)?|TQ[12]_0|TQ1_G|BF16|FP16|F16|F32|(?:MX|NV)FP4(?:_MOE)?)(?:[-.]|$)`)
+
+const huggingFaceQuantPattern = `IQ[1-4]_[A-Z0-9_]+|Q[0-9](?:_[A-Z0-9_]+)?|TQ[12]_0|TQ1_G|BF16|FP16|F16|F32|(?:MX|NV)FP4(?:_MOE)?`
+
+var huggingFaceQuantization = regexp.MustCompile(`(?i)(?:^|[-_.])(` + huggingFaceQuantPattern + `)(?:[-.]|$)`)
 
 // Use the same label for listing and resolving a tag. Some repositories
 // put the quantization in the directory only. An explicit filename wins.
@@ -45,6 +48,19 @@ func isHuggingFaceName(name model.Name) bool {
 	return strings.EqualFold(name.Host, "huggingface.co") || strings.EqualFold(name.Host, "hf.co")
 }
 
+// Match the desktop client's UTF-16 limit so every listed path can also
+// be persisted in the origin sidecar and resumed.
+func validHuggingFaceGGUFPath(filename string) bool {
+	units := 0
+	for _, r := range filename {
+		units += utf16.RuneLen(r)
+		if units > 1024 || r < 32 || r == 127 || r == '?' || r == '#' {
+			return false
+		}
+	}
+	return strings.EqualFold(path.Ext(filename), ".gguf") && validateCreateFilePath(filename) == nil
+}
+
 func (s huggingFaceSelection) validate() error {
 	projector := valueOrEmpty(s.Projector)
 	if projector == "none" {
@@ -54,16 +70,7 @@ func (s huggingFaceSelection) validate() error {
 		if filename == "" {
 			continue
 		}
-		// Keep resolved selections resumable by the desktop client and bounded
-		// in the origin sidecar, even after JSON escaping.
-		units := 0
-		for _, r := range filename {
-			units += utf16.RuneLen(r)
-			if units > 1024 || r < 32 || r == 127 || r == '?' || r == '#' {
-				return errors.New("invalid Hugging Face GGUF path")
-			}
-		}
-		if err := validateCreateFilePath(filename); err != nil || !strings.HasSuffix(strings.ToLower(filename), ".gguf") {
+		if !validHuggingFaceGGUFPath(filename) {
 			return fmt.Errorf("invalid Hugging Face GGUF selection: %q", filename)
 		}
 	}
@@ -107,7 +114,7 @@ func readHuggingFaceJSON(ctx context.Context, target *url.URL, options *registry
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("incomplete Hugging Face metadata response: HTTP %d", response.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, (8<<20)+1))
+	data, err := streamio.ReadPrefix(response.Body, (8<<20)+1)
 	if err != nil {
 		return err
 	}
@@ -178,6 +185,7 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 	result := huggingFaceCatalog{Repository: repository, Revision: source.SHA, Variants: []huggingFaceVariant{}, Projectors: []huggingFaceCatalogFile{}}
 	groups := map[string][]huggingFaceFile{}
 	projectorGroups := map[string][]huggingFaceFile{}
+	drafts := map[string]huggingFaceFile{}
 	for _, file := range source.Files {
 		file = normalizeHuggingFaceFile(file)
 		if !strings.HasSuffix(strings.ToLower(file.Filename), ".gguf") {
@@ -185,7 +193,8 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 			result.Safetensors = result.Safetensors || isHuggingFaceSafetensors(file.Filename)
 			continue
 		}
-		if err := validateCreateFilePath(file.Filename); err != nil || strings.Contains(file.Filename, "\\") {
+		if !validHuggingFaceGGUFPath(file.Filename) {
+			result.UnsupportedFiles++
 			continue
 		}
 		if isHuggingFaceProjector(file.Filename) {
@@ -193,8 +202,14 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 			projectorGroups[key] = append(projectorGroups[key], file)
 			continue
 		}
-		if isMuseAssistantFile(file.Filename) && validateHuggingFaceFile(file) == nil {
-			result.Drafts = append(result.Drafts, huggingFaceCatalogFile{Filename: file.Filename, Size: file.Size})
+		if isMuseAssistantFile(file.Filename) {
+			// Selection rejects duplicate assistants even if only one had a valid digest.
+			if _, seen := drafts[file.Filename]; seen {
+				drafts[file.Filename] = huggingFaceFile{}
+				result.UnsupportedFiles++
+			} else {
+				drafts[file.Filename] = file
+			}
 			continue
 		}
 		if isHuggingFaceDraftHead(file.Filename) || isHuggingFaceLoRA(file.Filename) {
@@ -203,6 +218,13 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 		}
 		key := huggingFaceFileGroup(file.Filename)
 		groups[key] = append(groups[key], file)
+	}
+	for _, file := range drafts {
+		if file.Filename == "" || validateHuggingFaceFile(file) != nil {
+			result.UnsupportedFiles++
+			continue
+		}
+		result.Drafts = append(result.Drafts, huggingFaceCatalogFile{Filename: file.Filename, Size: file.Size})
 	}
 	for _, files := range projectorGroups {
 		slices.SortFunc(files, func(a, b huggingFaceFile) int { return strings.Compare(a.Filename, b.Filename) })
