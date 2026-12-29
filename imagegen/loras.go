@@ -71,6 +71,39 @@ func prepareRunnerLoRAs(ctx context.Context, loras []LoRA, modelsDir, jobDir str
 
 // A cross-volume adapter can be larger than the image itself. Reserve space
 // for the copy and reject replacements before the runner consumes its alias.
+func stageJobLoRA(ctx context.Context, path, target string) error {
+	// Linking a relative symlink would rebase its target into the job
+	// directory. Link the actual adapter and keep the selected tag name.
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		info, err = os.Stat(path)
+		if err != nil {
+			return err
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("LoRA must be a regular file")
+	}
+	if err := os.Link(path, target); err != nil {
+		return copyJobLoRA(ctx, path, target)
+	}
+	linked, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if !linked.Mode().IsRegular() || !os.SameFile(info, linked) || linked.Size() != info.Size() || !linked.ModTime().Equal(info.ModTime()) {
+		return errors.New("LoRA changed while preparing the job")
+	}
+	return nil
+}
+
 func copyJobLoRA(ctx context.Context, path, target string) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err

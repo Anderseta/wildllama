@@ -122,16 +122,6 @@ func projectVideoStrip(data []byte) *ProjectionStrip {
 	if n > (len(data)-projectionHeader)/(24*4) {
 		return nil
 	}
-	f32 := func(offset int) float32 { return math.Float32frombits(binary.LittleEndian.Uint32(data[offset:])) }
-	// Use the exact projection coefficients and bias from the running engine.
-	// Packed video is planar. The sampler never publishes the audio planes.
-	var weights [24][3]float32
-	for c := range weights {
-		for k := range weights[c] {
-			weights[c][k] = f32(64 + 4*(c*3+k))
-		}
-	}
-	bias := [3]float32{f32(352), f32(356), f32(360)}
 	// Every native window ends at 5 + 17*k except the last, whose reported
 	// end is clipped to the requested duration. Drop sampled tail padding
 	// without changing the original plane stride or removing the last view.
@@ -142,9 +132,25 @@ func projectVideoStrip(data []byte) *ProjectionStrip {
 	}
 	count := frame.Width * frame.Height * frame.Frames
 	frame.RGB = make([]byte, count*3)
+	// A single call for all complete SIMD blocks. The native mapping is
+	// still held by Next; the synchronous projection never retains it.
+	first := projectVideoBlocks(frame.RGB, data, n)
+	if first == count {
+		return frame
+	}
+	f32 := func(offset int) float32 { return math.Float32frombits(binary.LittleEndian.Uint32(data[offset:])) }
+	// Use the exact projection coefficients and bias from the running engine.
+	// Packed video is planar. The sampler never publishes the audio planes.
+	var weights [24][3]float32
+	for c := range weights {
+		for k := range weights[c] {
+			weights[c][k] = f32(64 + 4*(c*3+k))
+		}
+	}
+	bias := [3]float32{f32(352), f32(356), f32(360)}
 	// Adjacent pixels share weights and the plane stride per channel.
 	// Accumulate in the original channel order, also for an odd last pixel.
-	for i := 0; i < count; i += 2 {
+	for i := first; i < count; i += 2 {
 		var r0, g0, b0, r1, g1, b1 float32
 		pos := projectionHeader + 4*i
 		delta := 4

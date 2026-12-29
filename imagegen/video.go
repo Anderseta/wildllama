@@ -360,23 +360,35 @@ func webmVint(r io.ByteReader, id bool) (int64, bool, error) {
 }
 
 func checkWebM(path string, frames, width, height int, requireAudio bool) error {
+	return checkWebMContext(context.Background(), path, frames, width, height, requireAudio)
+}
+
+func checkWebMContext(ctx context.Context, path string, frames, width, height int, requireAudio bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	return scanVideoWebM(file, frames, width, height, requireAudio, nil, nil)
+	return scanVideoWebM(ctx, file, frames, width, height, requireAudio, nil, nil)
 }
 
 // Wan writes independently decodable VP8 keyframes at constant FPS. Rewrap
 // the compressed center frame as WebP without decoding or transcoding it.
 func MiddleVideoWebP(file *os.File, frames int) ([]byte, error) {
+	return MiddleVideoWebPContext(context.Background(), file, frames)
+}
+
+// MiddleVideoWebPContext allows the caller to cancel a long poster scan.
+func MiddleVideoWebPContext(ctx context.Context, file *os.File, frames int) ([]byte, error) {
 	if frames < 1 {
 		return nil, errors.New("invalid frame count")
 	}
 	var poster []byte
-	err := scanVideoWebM(file, frames, 0, 0, false, func(offset, size int64) error {
-		if size < 10 || size > 32<<20 {
+	err := scanVideoWebM(ctx, file, frames, 0, 0, false, func(offset, size int64) error {
+		if size < videoKeyframeHeaderBytes || size > 32<<20 {
 			return errors.New("invalid VP8 frame size")
 		}
 		poster = make([]byte, 20+size+(size&1))
@@ -400,20 +412,23 @@ func MiddleVideoWebP(file *os.File, frames int) ([]byte, error) {
 
 // Read the native writer's COMMENT only for historical records without job metadata.
 func EmbeddedVideoParameters(file *os.File, frames int) ([]byte, error) {
+	return EmbeddedVideoParametersContext(context.Background(), file, frames)
+}
+
+// EmbeddedVideoParametersContext stops looking for the comment on cancellation.
+func EmbeddedVideoParametersContext(ctx context.Context, file *os.File, frames int) ([]byte, error) {
 	var data []byte
-	err := scanVideoWebM(file, frames, 0, 0, false, nil, &data)
+	err := scanVideoWebM(ctx, file, frames, 0, 0, false, nil, &data)
 	return data, err
 }
 
+const videoKeyframeHeaderBytes = 10
+
 // Native output uses independently decodable VP8 keyframes. Check the fixed
 // header and the declared partition extent without decoding the whole clip.
-func checkVideoKeyframe(r io.Reader, size int64, width, height int) error {
-	var header [10]byte
-	if size < int64(len(header)) {
+func checkVideoKeyframe(header []byte, size int64, width, height int) error {
+	if size < videoKeyframeHeaderBytes || len(header) < videoKeyframeHeaderBytes {
 		return io.ErrUnexpectedEOF
-	}
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return err
 	}
 	// VP8 frame tag: keyframe, version 0..3 and show_frame set.
 	if header[0]&0x19 != 0x10 || string(header[3:6]) != "\x9d\x01\x2a" {
@@ -424,24 +439,29 @@ func checkVideoKeyframe(r io.Reader, size int64, width, height int) error {
 	if w != width || h != height {
 		return fmt.Errorf("invalid VP8 frame: expected %dx%d, found %dx%d", width, height, w, h)
 	}
-	partition := int64(binary.LittleEndian.Uint32(header[:])&0xffffff) >> 5
+	partition := int64(binary.LittleEndian.Uint32(header)&0xffffff) >> 5
 	// At least one token partition must follow the control partition.
-	if partition == 0 || partition >= size-int64(len(header)) {
+	if partition == 0 || partition >= size-videoKeyframeHeaderBytes {
 		return errors.New("invalid VP8 first partition size")
 	}
 	return nil
 }
 
-func scanVideoWebM(file *os.File, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte) error {
-	return inspectVideoWebM(file, frames, width, height, requireAudio, middle, comment, nil)
+func scanVideoWebM(ctx context.Context, file *os.File, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte) error {
+	_, err := inspectVideoWebM(ctx, file, frames, width, height, requireAudio, middle, comment, false)
+	return err
 }
 
-// With a non-nil import context, also require a regular 24 fps timeline
-// in a container previously probed as having millisecond ticks.
-func inspectVideoWebM(file *os.File, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte, importing context.Context) error {
+// At import, count the actual pictures and require a regular 24 fps timeline
+// in a container previously probed as having millisecond ticks. For output
+// validation require the caller's exact frame count, independent of cadence.
+func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte, importing bool) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var header, audioPacket bool
 	var clusterMS, firstMS int64
@@ -457,8 +477,8 @@ func inspectVideoWebM(file *os.File, frames, width, height int, requireAudio boo
 		var tagName string
 		var tagText []byte
 		for start < end {
-			if importing != nil && importing.Err() != nil {
-				return importing.Err()
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			delta := start - position()
 			if delta >= 0 && delta <= int64(r.Buffered()) {
@@ -493,21 +513,24 @@ func inspectVideoWebM(file *os.File, frames, width, height int, requireAudio boo
 			case parent == 0 && id == 0x18538067 && header,
 				parent == 0x18538067 && (id == 0x1f43b675 || id == 0x1654ae6b),
 				parent == 0x1654ae6b && id == 0xae, parent == 0xae && id == 0xe0:
-				if importing != nil && id == 0x1f43b675 {
+				if importing && id == 0x1f43b675 {
 					clusterMS = -1
 				}
 				if err := walk(pos, pos+size, id); err != nil {
 					return err
 				}
-			case importing != nil && parent == 0x1f43b675 && id == 0xe7:
+			case importing && parent == 0x1f43b675 && id == 0xe7:
 				if size < 1 || size > 8 {
 					return errors.New("invalid WebM cluster time")
 				}
-				var clock [8]byte
-				if _, err := io.ReadFull(r, clock[8-size:]); err != nil {
+				clock, err := r.Peek(int(size))
+				if err != nil {
 					return err
 				}
-				clusterMS = int64(binary.BigEndian.Uint64(clock[:]))
+				clusterMS = 0
+				for _, b := range clock {
+					clusterMS = clusterMS<<8 | int64(b)
+				}
 			case comment != nil && (parent == 0x18538067 && id == 0x1254c367 || parent == 0x1254c367 && id == 0x7373 || parent == 0x7373 && id == 0x67c8):
 				if err := walk(pos, pos+size, id); err != nil {
 					return err
@@ -551,7 +574,8 @@ func inspectVideoWebM(file *os.File, frames, width, height int, requireAudio boo
 				if err != nil {
 					return err
 				}
-				if position()+3 >= pos+size {
+				offset := position() + 3
+				if offset >= pos+size {
 					return io.ErrUnexpectedEOF
 				}
 				if track != 1 {
@@ -562,18 +586,22 @@ func inspectVideoWebM(file *os.File, frames, width, height int, requireAudio boo
 				}
 				extract := middle != nil && count == frames/2
 				if width > 0 || extract {
-					var h [3]byte
-					if _, err = io.ReadFull(r, h[:]); err != nil {
+					// Inspect the two headers in the read-ahead buffer. The next
+					// iteration advances past the complete block, including payload.
+					if pos+size-offset < videoKeyframeHeaderBytes {
+						return io.ErrUnexpectedEOF
+					}
+					h, err := r.Peek(3 + videoKeyframeHeaderBytes)
+					if err != nil {
 						return err
 					}
-					offset := position()
 					if h[2]&6 != 0 {
 						return errors.New("unsupported laced video frame")
 					}
 					if h[2]&8 != 0 {
 						return errors.New("unexpected invisible video frame")
 					}
-					if importing != nil {
+					if importing {
 						// Opus preroll can offset the first video packet by a
 						// few ms. The remaining offsets must match every frame.
 						ms := clusterMS + int64(int16(binary.BigEndian.Uint16(h[:2])))
@@ -591,7 +619,7 @@ func inspectVideoWebM(file *os.File, frames, width, height int, requireAudio boo
 						}
 						return found
 					}
-					if err := checkVideoKeyframe(r, pos+size-offset, width, height); err != nil {
+					if err := checkVideoKeyframe(h[3:], pos+size-offset, width, height); err != nil {
 						return fmt.Errorf("video frame %d: %w", count+1, err)
 					}
 				}
@@ -607,20 +635,20 @@ func inspectVideoWebM(file *os.File, frames, width, height int, requireAudio boo
 	}
 	if err = walk(0, info.Size(), 0); err != nil {
 		if err == found {
-			return nil
+			return 0, nil
 		}
-		return err
+		return 0, err
 	}
 	if width > 0 && (pixelWidth != width || pixelHeight != height) {
-		return fmt.Errorf("invalid WebM: expected %dx%d, found %dx%d", width, height, pixelWidth, pixelHeight)
+		return 0, fmt.Errorf("invalid WebM: expected %dx%d, found %dx%d", width, height, pixelWidth, pixelHeight)
 	}
 	if requireAudio && !audioPacket {
-		return errors.New("MiniMax H3 output has no audio packets")
+		return 0, errors.New("MiniMax H3 output has no audio packets")
 	}
-	if count != frames {
-		return fmt.Errorf("invalid WebM: expected %d video frames, found %d", frames, count)
+	if !importing && count != frames {
+		return 0, fmt.Errorf("invalid WebM: expected %d video frames, found %d", frames, count)
 	}
-	return nil
+	return count, nil
 }
 
 func publishWebM(partial, target string, frames, width, height int, requireAudio bool) error {

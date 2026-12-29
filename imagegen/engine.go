@@ -2,6 +2,7 @@ package imagegen
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -690,6 +691,23 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if err != nil {
 		return Result{}, err
 	}
+	if r.CPUOnly {
+		// Reject an unsupported backend before preparing references or staging adapters.
+		if r.VideoCheckpoint.Step() > 0 && !r.Video.LongResume() {
+			return Result{}, errors.New("Libere VRAM para retomar o passo que foi calculado na GPU.")
+		}
+		if cpuErr := r.Video.CPUFallbackError(); cpuErr != nil {
+			return Result{}, cpuErr
+		}
+	}
+	prompt, negativePrompt := r.Prompt, r.NegativePrompt
+	var timeline string
+	if r.Video != nil && p.IsMiniMaxVideo() {
+		prompt, timeline, err = r.miniMaxVideoPrompts()
+		if err != nil {
+			return Result{}, err
+		}
+	}
 	var original image.Point
 	if r.Inpaint != nil && r.Inpaint.Crop {
 		cfg, err := referenceImageConfig(r.ReferenceImages[0])
@@ -806,7 +824,6 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		defer pinnedLoRA.Close()
 		r.loraDir = filepath.Dir(pinnedLoRA.Name())
 	}
-	prompt, negativePrompt := r.Prompt, r.NegativePrompt
 	if r.Video == nil {
 		if r.Series != nil || len(r.ReferenceImages) > 0 && p.StageComponents && p.OffloadToCPU {
 			p = p.withReferenceProbe()
@@ -817,11 +834,6 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			if err := prepareHistory(ctx, jobDir, r.HistoryFile, r.Video.History, p.Width, p.Height); err != nil {
 				return Result{}, err
 			}
-		}
-		var timeline string
-		prompt, timeline, err = r.miniMaxVideoPrompts()
-		if err != nil {
-			return Result{}, err
 		}
 		if r.VoiceReference != nil {
 			if err := os.WriteFile(filepath.Join(jobDir, "voice.wav"), r.VoiceReference, 0600); err != nil {
@@ -842,11 +854,6 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	seed := r.Seed
 	if r.VideoCheckpoint.Step() > 0 {
-		// Wan only passes recovery state to CUDA children. H3 uses the same
-		// host mapping on both backends, including an allowed CPU retry.
-		if r.CPUOnly && !r.Video.LongResume() {
-			return Result{}, errors.New("Libere VRAM para retomar o passo que foi calculado na GPU.")
-		}
 		seed = r.VideoCheckpoint.seed
 	}
 	seed = ResolveSeed(seed)
@@ -895,9 +902,6 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	mode := imageGPUResident
 	residentFailedAt := max(0, r.GPUResidentFailedAtMiB)
 	if r.CPUOnly {
-		if cpuErr := r.Video.CPUFallbackError(); cpuErr != nil {
-			return Result{}, cpuErr
-		}
 		mode = imageRAMCPU
 	} else if p.OffloadToCPU && p.MaxVRAMMiB > 0 && p.MaxVRAMMiB <= residentFailedAt {
 		mode = imageRAMGPU
@@ -1020,7 +1024,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			break
 		}
 		if r.Video != nil {
-			if checkWebM(output, r.Video.OutputFrames()-r.Video.omittedHistory(runnerStatus), p.Width, p.Height, p.IsMiniMaxVideo()) == nil {
+			if checkWebMContext(ctx, output, r.Video.OutputFrames()-r.Video.omittedHistory(runnerStatus), p.Width, p.Height, p.IsMiniMaxVideo()) == nil || ctx.Err() != nil {
 				break
 			}
 		} else if r.seriesRun == nil {
@@ -1034,6 +1038,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		// The failed process and its CPU/GPU resources have been fully closed.
 		// A saved PNG, cancellation, and unrelated errors must never trigger a
 		// second generation. Both recoveries keep the seed and image settings.
+		if err := ctx.Err(); err != nil {
+			break
+		}
 		if removeErr := os.Remove(output); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			return Result{}, fmt.Errorf("remove incomplete GPU attempt: %w", removeErr)
 		}
@@ -1160,6 +1167,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 }
 
 func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, output string, seed int64, mode imageMemoryMode, eagerCUDA bool, status RunnerStatus, log *progressLog, reference, checkpoint wanReference) error {
+	// A retry in this run may already have committed a motion window,
+	// before the caller's checkpoint is updated at the end of Run.
+	reuseHistory := r.historyInCheckpoint(status, checkpoint, p.Steps)
 	args := status.buildArgumentsForMode(p, r, jobDir, output, seed, mode)
 	if mode == imageRAMCPU {
 		// CPU conditioning gets a separate exact cache namespace. The saved
@@ -1218,7 +1228,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		if r.Video.LongEnabled() {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOWS="+r.Video.WindowsSpec())
 			if r.Video.History != nil {
-				if !r.resumeHasHistory(status) {
+				if !reuseHistory {
 					cmd.Env = append(cmd.Env, "WILDLLAMA_H3_HISTORY_RGB=history.rgb", "WILDLLAMA_H3_HISTORY_PCM=history.pcm")
 				}
 				if omit := r.Video.omittedHistory(status); omit > 0 {
@@ -1259,7 +1269,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		}
 		if cacheErr == nil {
 			cmd.Env = append(cmd.Env, cacheEnv...)
-			if status.MiniMaxHistoryCache && len(cacheEnv) > 0 && r.VideoHistoryCache != nil {
+			if !reuseHistory && status.MiniMaxHistoryCache && len(cacheEnv) > 0 && r.VideoHistoryCache != nil {
 				if release := r.VideoHistoryCache.bind(ctx, cmd, p, r, e.config, mode); release != nil {
 					defer release()
 				}
@@ -1523,10 +1533,8 @@ func prepareLoRAs(ctx context.Context, loras []LoRA, jobDir string) (string, err
 		// Same-volume links avoid duplicating selected local adapters. A bounded
 		// streaming copy handles cross-volume profiles; it is job-local and never
 		// changes the original LoRA or quantized base model.
-		if err := os.Link(lora.Path, target); err != nil {
-			if err := copyJobLoRA(ctx, lora.Path, target); err != nil {
-				return "", err
-			}
+		if err := stageJobLoRA(ctx, lora.Path, target); err != nil {
+			return "", err
 		}
 		fmt.Fprintf(&tags, "\n<lora:%s:%s>", name, strconv.FormatFloat(lora.Scale, 'g', -1, 64))
 	}
@@ -1572,7 +1580,33 @@ func isolatedEnvironment(config Config, jobDir string) []string {
 	return env
 }
 
-var stepPattern = regexp.MustCompile(`(?:^|[^0-9])([0-9]{1,9})/([0-9]{1,9})(?:[^0-9]|$)`)
+// Native events use decimal counters. Stay within the same nine-digit
+// bounds as the native progress protocol without allocating regex captures per tile/segment.
+func progressCounter(line string) (int, int) {
+	for offset := 0; offset < len(line); {
+		slash := strings.IndexByte(line[offset:], '/')
+		if slash < 0 {
+			break
+		}
+		slash += offset
+		offset = slash + 1
+		begin, end := slash, slash+1
+		for begin > 0 && line[begin-1] >= '0' && line[begin-1] <= '9' {
+			begin--
+		}
+		for end < len(line) && line[end] >= '0' && line[end] <= '9' {
+			end++
+		}
+		if begin == slash || end == slash+1 || slash-begin > 9 || end-slash > 10 {
+			continue
+		}
+		n, _ := strconv.Atoi(line[begin:slash])
+		total, _ := strconv.Atoi(line[slash+1 : end])
+		return n, total
+	}
+	return 0, 0
+}
+
 var byteRatePattern = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:[kmgt]i?)?b/s\b`)
 
 type progressLog struct {
@@ -1581,16 +1615,16 @@ type progressLog struct {
 	series         *imageSeriesRun
 	wan            wanProgress
 	mu             sync.Mutex
-	pending        string
+	pending        []byte
+	suffix         uint16
+	overlong       bool
 	lines          []string
 	callback       func(Progress)
 	start          time.Time
 	pid            int
 	peakWorkingSet func() uint64
 	peakRSSBytes   uint64
-	lastPhase      string
-	lastCurrent    int
-	lastTotal      int
+	lastProgress   Progress
 	lastEmit       time.Time
 	counterPhase   string
 	loadPhase      string
@@ -1598,49 +1632,59 @@ type progressLog struct {
 	video          bool
 }
 
+const progressLineLimit = 1024
+
 func (p *progressLog) Write(data []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.pending += string(data)
-	for at := 0; at < len(p.pending); {
-		next := strings.IndexAny(p.pending[at:], "\r\n\x1b")
-		if next < 0 {
-			break
-		}
-		i := at + next
-		width := 1
-		// Native bars start with CR and end with erase-to-EOL, without a
-		// trailing newline until the final step. Consume the completed bar
-		// now, not when the next step (or unrelated log) finally arrives.
-		if p.pending[i] == '\x1b' {
-			if !strings.HasPrefix(p.pending[i:], "\x1b[K") {
-				at = i + 1
-				continue
+	// Stdout and stderr can split a bar anywhere, including inside ESC[K.
+	// Visit each input byte once. Never treat the tail of an oversized
+	// diagnostic as a new progress event or a checkpoint notification.
+	for _, b := range data {
+		erase := b == 'K' && p.suffix == 0x1b5b
+		if b == '\r' || b == '\n' || erase {
+			if erase && !p.overlong {
+				p.pending = p.pending[:len(p.pending)-2]
 			}
-			width = 3
+			p.finishLine()
+			continue
 		}
-		line := p.pending[:i]
-		p.pending = p.pending[i+width:]
-		p.line(line)
-		at = 0
-	}
-	if len(p.pending) > 65536 {
-		p.line(p.pending[:65536])
-		p.pending = ""
+		if len(p.pending) == 0 && (b == ' ' || b == '\t' || b == '\v' || b == '\f') {
+			continue
+		}
+		p.suffix = p.suffix<<8 | uint16(b)
+		// The UI and classifier only use the first KiB. Keep two more
+		// bytes for an erase sequence split at the truncation boundary.
+		if len(p.pending) < progressLineLimit+2 {
+			p.pending = append(p.pending, b)
+		} else {
+			p.overlong = true
+		}
 	}
 	return len(data), nil
+}
+
+func (p *progressLog) finishLine() {
+	p.suffix, p.overlong = 0, false
+	if len(p.pending) > 0 {
+		line := bytes.TrimSpace(p.pending)
+		p.line(string(line[:min(len(line), progressLineLimit)]))
+		p.pending = p.pending[:0]
+	}
 }
 func (p *progressLog) line(line string) {
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return
 	}
-	if len(line) > 1024 {
-		line = line[:1024]
+	if len(line) > progressLineLimit {
+		line = line[:progressLineLimit]
 	}
-	p.lines = append(p.lines, line)
-	if len(p.lines) > 16 {
-		p.lines = p.lines[len(p.lines)-16:]
+	if len(p.lines) == 16 {
+		copy(p.lines, p.lines[1:])
+		p.lines[15] = line
+	} else {
+		p.lines = append(p.lines, line)
 	}
 	if p.series != nil && p.series.notice(line) {
 		if len(p.series.plan.Prompts) > 0 && strings.HasPrefix(line, "WILDIMAGE_GROUP ") {
@@ -1662,6 +1706,7 @@ func (p *progressLog) line(line string) {
 			}
 		}
 		if update, ok := p.wan.observe(lower, p.expectedSteps); ok {
+			update.VideoHostWeights = update.VideoHostWeights || p.wan.hostWeights
 			p.emit(update, false)
 		}
 		return
@@ -1726,40 +1771,36 @@ func (p *progressLog) line(line string) {
 	case "sampling", "encoding", "decoding", "saving":
 		p.counterPhase = update.Phase
 	}
-	if match := stepPattern.FindStringSubmatch(line); match != nil && !imageBatchHeader {
-		current, _ := strconv.Atoi(match[1])
-		total, _ := strconv.Atoi(match[2])
-		if total > 0 && current <= total {
-			// Native tensor transfers and denoising both print unlabelled N/M
-			// bars. Byte rates identify transfers; VAE tiles retain their semantic
-			// phase even when loading weights interrupted the preceding message.
-			if update.Phase == "" {
-				if byteRatePattern.MatchString(line) {
-					update.Phase = p.loadPhase
-					if update.Phase == "" {
-						update.Phase = "loading"
-					}
-					update.Message = "Loading image model components"
-				} else if p.counterPhase == "decoding" {
-					update.Phase = "decoding"
-					update.Message = "Decoding the image"
-				} else if p.counterPhase == "encoding" {
-					update.Phase = "encoding"
-					update.Message = "Encoding the prompt and reference images"
-				} else if p.counterPhase == "saving" {
-					update.Phase = "saving"
-					update.Message = "Saving the image"
-				} else {
-					update.Phase = "sampling"
-					update.Message = "Generating image"
+	if current, total := progressCounter(line); !imageBatchHeader && total > 0 && current <= total {
+		// Native tensor transfers and denoising both print unlabelled N/M
+		// bars. Byte rates identify transfers; VAE tiles retain their semantic
+		// phase even when loading weights interrupted the preceding message.
+		if update.Phase == "" {
+			if strings.Contains(lower, "b/s") && byteRatePattern.MatchString(line) {
+				update.Phase = p.loadPhase
+				if update.Phase == "" {
+					update.Phase = "loading"
 				}
+				update.Message = "Loading image model components"
+			} else if p.counterPhase == "decoding" {
+				update.Phase = "decoding"
+				update.Message = "Decoding the image"
+			} else if p.counterPhase == "encoding" {
+				update.Phase = "encoding"
+				update.Message = "Encoding the prompt and reference images"
+			} else if p.counterPhase == "saving" {
+				update.Phase = "saving"
+				update.Message = "Saving the image"
+			} else {
+				update.Phase = "sampling"
+				update.Message = "Generating image"
 			}
-			update.Current, update.Total = current, total
-			if strings.Contains(lower, "tensors from") {
-				// "loading 128/238 tensors from ..." selects 128 tensors out
-				// of the file's 238; none has been transferred yet.
-				update.Current, update.Total = 0, current
-			}
+		}
+		update.Current, update.Total = current, total
+		if strings.Contains(lower, "tensors from") {
+			// "loading 128/238 tensors from ..." selects 128 tensors out
+			// of the file's 238; none has been transferred yet.
+			update.Current, update.Total = 0, current
 		}
 	}
 	if update.Phase != "" {
@@ -1770,12 +1811,19 @@ func (p *progressLog) emit(v Progress, force bool) {
 	if p.callback == nil {
 		return
 	}
-	if !force && v.BatchIndex == 0 && v.VideoAttempt == 0 && v.Phase == p.lastPhase && v.Current == p.lastCurrent && v.Total == p.lastTotal && time.Since(p.lastEmit) < 500*time.Millisecond {
-		return
+	if !force && v.BatchIndex == 0 && time.Since(p.lastEmit) < 500*time.Millisecond {
+		// Preserve changes within a video step (window, tile, percentage,
+		// ETA, placement and retry). Identical events need no process query.
+		prev := p.lastProgress
+		if v.VideoAttempt > 0 {
+			if v == prev {
+				return
+			}
+		} else if v.Phase == prev.Phase && v.Current == prev.Current && v.Total == prev.Total {
+			return
+		}
 	}
-	p.lastPhase = v.Phase
-	p.lastCurrent = v.Current
-	p.lastTotal = v.Total
+	p.lastProgress = v
 	p.lastEmit = time.Now()
 	v.PID = p.pid
 	p.sampleWorkingSet()
@@ -1789,7 +1837,7 @@ func (p *progressLog) sampleWorkingSet() {
 		p.peakRSSBytes = max(p.peakRSSBytes, p.peakWorkingSet())
 	}
 }
-func (p *progressLog) flush() { p.mu.Lock(); defer p.mu.Unlock(); p.line(p.pending); p.pending = "" }
+func (p *progressLog) flush() { p.mu.Lock(); defer p.mu.Unlock(); p.finishLine() }
 func (p *progressLog) tail() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()

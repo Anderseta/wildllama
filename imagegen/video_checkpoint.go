@@ -2,6 +2,7 @@ package imagegen
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -127,8 +128,17 @@ func (c *VideoCheckpoint) Save(path string) error {
 		if err := binary.Write(f, order, h); err != nil {
 			return err
 		}
-		if _, err := f.Write(payload); err != nil {
-			return err
+		// Check ownership between bounded writes, too. Slow disks can lag a
+		// full window behind the writer. Keep the previous durable file.
+		for len(payload) > 0 {
+			if publication(data) != h.Step {
+				return errors.New("o gerador publicou um estado mais recente durante a gravação")
+			}
+			n := min(len(payload), 4<<20)
+			if _, err := f.Write(payload[:n]); err != nil {
+				return err
+			}
+			payload = payload[n:]
 		}
 		// No third latent buffer and no blocking the GPU. If a newer unit
 		// was published during the read, this slot may already be recycled.
@@ -153,9 +163,9 @@ func (c *VideoCheckpoint) Save(path string) error {
 // Include the seed and schedule metadata in the checksum as well as the payload.
 func checkpointCRC(h checkpointHeader, payload []byte) uint32 {
 	h.Checksum = 0
-	var header bytes.Buffer
-	_ = binary.Write(&header, binary.LittleEndian, h)
-	return crc32.Update(crc32.ChecksumIEEE(header.Bytes()), crc32.IEEETable, payload)
+	var header [32]byte
+	encoded, _ := binary.Append(header[:0], binary.LittleEndian, h)
+	return crc32.Update(crc32.ChecksumIEEE(encoded), crc32.IEEETable, payload)
 }
 
 func openVideoCheckpoint(path string, size int64, steps int) (*os.File, checkpointHeader, error) {
@@ -236,23 +246,46 @@ func (c *VideoCheckpoint) VerifySaved(path string, size int64, steps int) error 
 		}
 		// The validated handle can outlive its name. Do not discard a RAM
 		// fallback if the saved file was swapped or removed during the read.
-		current, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-		if !filesnapshot.Same(opened, current) {
-			return errors.New("o arquivo de retomada mudou durante a verificação")
-		}
-		return nil
+		return checkCheckpointIdentity(path, opened)
 	})
 }
 
+func checkCheckpointIdentity(path string, opened os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !filesnapshot.Same(opened, current) {
+		return errors.New("o arquivo de retomada mudou durante a verificação")
+	}
+	return nil
+}
+
 func LoadVideoCheckpoint(path string, size int64, steps int) (*VideoCheckpoint, error) {
+	return LoadVideoCheckpointForJob(context.Background(), path, size, steps, 0, -1)
+}
+
+// LoadVideoCheckpointForJob validates the job before reserving both latent slots.
+// A zero expected step or a negative seed skips that check for legacy callers.
+func LoadVideoCheckpointForJob(ctx context.Context, path string, size int64, steps, expectedStep int, seed int64) (*VideoCheckpoint, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, h, err := openVideoCheckpoint(path, size, steps)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if expectedStep != 0 && int(h.Step) != expectedStep || seed >= 0 && h.Seed != seed {
+		return nil, errors.New("o passo salvo ou a seed não corresponde à geração original")
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	mapped := 16 + 2*size
 	m := newWanReference(mapped)
 	if m.view == nil {
@@ -261,10 +294,27 @@ func LoadVideoCheckpoint(path string, size int64, steps int) (*VideoCheckpoint, 
 	err = m.view(int(mapped), func(data []byte) error {
 		offset := 16 + int64(h.Step%2)*size
 		payload := data[offset : offset+size]
-		if _, err := io.ReadFull(f, payload); err != nil {
+		// Update the checksum while bytes are still hot and bound the work
+		// left on cancellation to one chunk. Read straight into the final slot.
+		crc := checkpointCRC(h, nil)
+		for len(payload) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			chunk := payload[:min(len(payload), 1<<20)]
+			if _, err := io.ReadFull(f, chunk); err != nil {
+				return err
+			}
+			crc = crc32.Update(crc, crc32.IEEETable, chunk)
+			payload = payload[len(chunk):]
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if checkpointCRC(h, payload) != h.Checksum {
+		if err := checkCheckpointIdentity(path, opened); err != nil {
+			return err
+		}
+		if crc != h.Checksum {
 			return errors.New("o passo de vídeo salvo está corrompido")
 		}
 		binary.LittleEndian.PutUint32(data[4:], h.Signature)

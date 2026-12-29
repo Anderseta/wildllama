@@ -40,6 +40,37 @@ func (w *wanProgress) startH3(video VideoOptions, status RunnerStatus) {
 	w.motion = video.LongEnabled() && video.Long.Method == "motion"
 }
 
+func h3Pair(pair string) (n, total int, ok bool) {
+	a, b, ok := strings.Cut(pair, "/")
+	if !ok || len(a) < 1 || len(a) > 9 || len(b) < 1 || len(b) > 9 || a[0] < '0' || b[0] < '0' {
+		return 0, 0, false
+	}
+	n, e1 := strconv.Atoi(a)
+	total, e2 := strconv.Atoi(b)
+	return n, total, e1 == nil && e2 == nil && n > 0 && n <= total
+}
+
+func h3WindowStep(event string) (i, count, step, steps int, motion, ok bool) {
+	windows, rest, found := strings.Cut(event, " step ")
+	if !found {
+		return
+	}
+	pair, mode, found := strings.Cut(rest, " motion ")
+	if !found {
+		return
+	}
+	i, count, found = h3Pair(windows)
+	if !found || count > 500 {
+		return
+	}
+	step, steps, found = h3Pair(pair)
+	if !found {
+		return
+	}
+	mode, _, _ = strings.Cut(mode, " ")
+	return i, count, step, steps, mode == "1", mode == "0" || mode == "1"
+}
+
 func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	if w.attempt == 0 {
 		w.restart(1)
@@ -89,15 +120,13 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		return Progress{}, false
 	}
 	steps = max(1, steps)
-	rawBar := strings.HasPrefix(line, "|") && !byteRatePattern.MatchString(line)
+	rawBar := strings.HasPrefix(line, "|") && !(strings.ContainsAny(line, "bB") && byteRatePattern.MatchString(line))
 	var n, total int
-	if rawBar || event >= 0 {
-		if match := stepPattern.FindStringSubmatch(line); match != nil {
-			n, _ = strconv.Atoi(match[1])
-			total, _ = strconv.Atoi(match[2])
-			if total <= 0 || n > total {
-				return Progress{}, false
-			}
+	window, isWindow := strings.CutPrefix(line, "wildvideo h3 window ")
+	if rawBar || event >= 0 && !isWindow {
+		n, total = progressCounter(line)
+		if n > total {
+			return Progress{}, false
 		}
 	}
 	switch {
@@ -130,16 +159,15 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		w.high = max(w.high, 86)
 		return Progress{Phase: "preparing", Message: "Geração já concluída · retomando a decodificação do vídeo",
 			VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
-	case strings.Contains(line, "wildvideo h3 window "):
-		var i, count, j, size, method int
-		k, _ := fmt.Sscanf(line[strings.Index(line, "wildvideo h3 window "):], "wildvideo h3 window %d/%d step %d/%d motion %d", &i, &count, &j, &size, &method)
-		if k != 5 || i <= 0 || i > count || j <= 0 || j > size || size != steps || count > 500 || (method != 0 && method != 1) {
+	case isWindow:
+		i, count, j, size, motion, ok := h3WindowStep(window)
+		if !ok || size != steps {
 			return Progress{}, false
 		}
 		if w.windows == 0 {
 			w.samplingSince = time.Now()
 		}
-		w.stage, w.window, w.windows, w.windowStep, w.windowSteps, w.motion = "sample", i, count, j, size, method == 1
+		w.stage, w.window, w.windows, w.windowStep, w.windowSteps, w.motion = "sample", i, count, j, size, motion
 		w.segment, w.segments, w.evaluation = 0, 0, 0
 	case n > 0 && strings.Contains(line, "wildvideo saved step ") && (total == steps || w.motion && total == w.windows):
 		w.savedStep = max(w.savedStep, n)
@@ -198,6 +226,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		return Progress{Phase: "decoding", Message: "Decodificando o áudio do vídeo", VideoPercent: w.high, VideoAttempt: w.attempt}, true
 	case w.h3Blocks > 0 && strings.Contains(line, "decoding audio latent completed"):
 		w.stage, w.tile, w.tiles, w.h3Block = "decode", 0, 1, 0
+		w.chunk, w.chunks = 0, 0
 	case strings.Contains(line, "generating latent video completed"):
 		w.stage, w.tile, w.tiles, w.chunk, w.chunks = "decode", 0, 1, 0, 0
 	case strings.Contains(line, "decode_first_stage completed"), strings.Contains(line, "save result video to"):
@@ -284,7 +313,6 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		eval := min(float64(w.evaluations), float64(w.evaluation)+float64(w.segment)/float64(max(1, w.segments)))
 		f := min(1., (float64(w.stepsDone)+eval/float64(w.evaluations))/float64(steps))
 		p.Phase, p.Current, p.Total = "sampling", w.stepsDone, steps
-		p.Message = fmt.Sprintf("Difusão · passo %d/%d", min(steps, w.stepsDone+1), steps)
 		if w.windows > 0 {
 			completed := (w.windowStep-1)*w.windows + w.window - 1
 			if w.motion {
@@ -293,8 +321,11 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 			p.Current, p.Total = completed, w.windowSteps*w.windows
 			f = (float64(completed) + eval/float64(w.evaluations)) / float64(p.Total)
 			p.Message = fmt.Sprintf("Janela %d/%d · passo %d/%d", w.window, w.windows, w.windowStep, w.windowSteps)
-		} else if w.segments > 0 {
-			p.Message += fmt.Sprintf(" · segmentos concluídos %d/%d", w.segment, w.segments)
+		} else {
+			p.Message = fmt.Sprintf("Difusão · passo %d/%d", min(steps, w.stepsDone+1), steps)
+			if w.segments > 0 {
+				p.Message += fmt.Sprintf(" · segmentos concluídos %d/%d", w.segment, w.segments)
+			}
 		}
 		local = 30 + 56*f
 		newWork := f - float64(w.resumedStep)/float64(max(1, w.resumedUnits))

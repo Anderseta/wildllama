@@ -137,8 +137,13 @@ func probeSource(ctx context.Context, path string) (VideoSource, float64, bool, 
 		}
 		return VideoSource{}, 0, false, errors.New("não foi possível ler o vídeo com FFprobe")
 	}
+	return data.inspectSource(ctx, path)
+}
+
+func (data mediaProbe) inspectSource(ctx context.Context, path string) (VideoSource, float64, bool, error) {
 	w, h := 0, 0
 	duration, _ := strconv.ParseFloat(data.Format.Duration, 64)
+	var videoSeconds float64
 	audio, direct := false, false
 	for i, stream := range data.Streams {
 		if stream.Type == "audio" {
@@ -148,7 +153,8 @@ func probeSource(ctx context.Context, path string) (VideoSource, float64, bool, 
 			continue
 		}
 		w, h = stream.Width, stream.Height
-		if videoSeconds, _ := strconv.ParseFloat(stream.Duration, 64); videoSeconds > 0 && videoSeconds <= 86400 {
+		videoSeconds, _ = strconv.ParseFloat(stream.Duration, 64)
+		if videoSeconds > 0 && videoSeconds <= 86400 {
 			duration = videoSeconds
 		}
 		direct = i == 0 && data.Format.Kind == "matroska,webm" && stream.Codec == "vp8" &&
@@ -165,7 +171,7 @@ func probeSource(ctx context.Context, path string) (VideoSource, float64, bool, 
 	}
 	s, err := sourceDimensions(w, h)
 	s.Audio = audio
-	if err != nil || !direct || s.Width != w || s.Height != h || !(duration > 0 && duration <= 86400) {
+	if err != nil || !direct || s.Width != w || s.Height != h || duration > 86400 {
 		return s, duration, false, err
 	}
 	// Average fps alone also matches variable-rate clips. Check the actual
@@ -175,8 +181,15 @@ func probeSource(ctx context.Context, path string) (VideoSource, float64, bool, 
 		return s, duration, false, openErr
 	}
 	defer file.Close()
-	frames := int(math.Round(duration * 24))
-	direct = frames >= 5 && inspectVideoWebM(file, frames, w, h, audio, nil, nil, ctx) == nil
+	// Matroska's container duration may be missing or include an audio tail.
+	// Use the verified picture count for both packet copy and Opus trimming.
+	// An explicit, conflicting video duration still needs the fps filter.
+	frames, scanErr := inspectVideoWebM(ctx, file, 0, w, h, audio, nil, nil, true)
+	direct = scanErr == nil && frames >= 5 && frames <= 86400*24 &&
+		(videoSeconds == 0 || math.Round(videoSeconds*24) == float64(frames))
+	if direct {
+		duration = float64(frames) / 24
+	}
 	return s, duration, direct, ctx.Err()
 }
 
@@ -190,38 +203,47 @@ func (d *videoDiagnostics) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 func mediaConvert(ctx context.Context, progress func(string), args ...string) error {
-	c := videoCommand(ctx, "ffmpeg", append([]string{"-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-filter_threads", "2", "-threads", "3"}, args...)...)
-	pipe, err := c.StdoutPipe()
-	if err != nil {
-		return err
+	flags := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-filter_threads", "2", "-threads", "3"}
+	// History extraction, audio alignment and the final mux have no progress
+	// consumer. Leave stdout disconnected instead of creating another pipe.
+	if progress != nil {
+		flags = append(flags, "-progress", "pipe:1")
 	}
+	c := videoCommand(ctx, "ffmpeg", append(flags, args...)...)
 	var details videoDiagnostics
 	c.Stderr = &details
-	if err = c.Start(); err != nil {
-		return err
-	}
-	scan := bufio.NewScanner(pipe)
-	for scan.Scan() {
-		if progress != nil {
+	var runErr, scanErr error
+	if progress == nil {
+		runErr = c.Run()
+	} else {
+		pipe, err := c.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		if err := c.Start(); err != nil {
+			return err
+		}
+		scan := bufio.NewScanner(pipe)
+		for scan.Scan() {
 			progress(scan.Text())
 		}
-	}
-	// If a malformed progress line exceeded the scanner limit, unblock
-	// the writer before waiting for the child to exit.
-	if scan.Err() != nil {
-		_ = pipe.Close()
-	}
-	if err = c.Wait(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		// Unblock the writer on a malformed or oversized progress record.
+		if scanErr = scan.Err(); scanErr != nil {
+			_ = pipe.Close()
 		}
+		runErr = c.Wait()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if runErr != nil {
 		msg := strings.TrimSpace(details.msg.String())
 		if len(msg) > 520 {
 			msg = msg[:520]
 		}
-		return fmt.Errorf("FFmpeg: %w (%s)", err, msg)
+		return fmt.Errorf("FFmpeg: %w (%s)", runErr, msg)
 	}
-	return scan.Err()
+	return scanErr
 }
 
 func PrepareVideoSource(ctx context.Context, input, output string, update func(int)) (VideoSource, error) {
@@ -391,7 +413,7 @@ func convertSource(ctx context.Context, input, output string, s VideoSource, dur
 	if s.Frames < 5 {
 		return s, errors.New("o vídeo precisa de pelo menos 5 quadros a 24 FPS")
 	}
-	if err := checkWebM(output, s.Frames, s.Width, s.Height, true); err != nil {
+	if err := checkWebMContext(ctx, output, s.Frames, s.Width, s.Height, true); err != nil {
 		return s, err
 	}
 	progress(99)
@@ -402,8 +424,16 @@ func convertSource(ctx context.Context, input, output string, s VideoSource, dur
 // slots. A compatible runner validates the saved layout and schedule before
 // using those latents. Earlier versions still read the raw files on resume.
 func (r Request) resumeHasHistory(status RunnerStatus) bool {
+	return r.canResumeHistory(status) && r.VideoCheckpoint.Step() > 0
+}
+
+func (r Request) historyInCheckpoint(status RunnerStatus, checkpoint wanReference, steps int) bool {
+	return r.canResumeHistory(status) && (r.VideoCheckpoint.Step() > 0 || checkpoint.publishedStep(r.Video.CheckpointUnits(steps)) > 0)
+}
+
+func (r Request) canResumeHistory(status RunnerStatus) bool {
 	return r.Video != nil && r.Video.History != nil && status.MiniMaxVideoHistory && status.MiniMaxHistoryResume &&
-		r.Video.LongResume() && r.Video.Long.Method == "motion" && r.VideoCheckpoint.Step() > 0
+		r.Video.LongResume() && r.Video.Long.Method == "motion"
 }
 
 // prepareHistory keeps both files until publication. Use the same 40 Hz
@@ -466,7 +496,7 @@ func finishHistory(ctx context.Context, file, generated string, v VideoOptions, 
 	if h == nil || (omitted != 0 && (omitted != h.Prefix-5 || omitted < 17 || omitted > 51 || omitted%17 != 0)) {
 		return "", errors.New("sobreposição de vídeo inconsistente")
 	}
-	if err := checkWebM(generated, v.OutputFrames()-omitted, w, height, true); err != nil {
+	if err := checkWebMContext(ctx, generated, v.OutputFrames()-omitted, w, height, true); err != nil {
 		return "", err
 	}
 	dir := filepath.Dir(generated)

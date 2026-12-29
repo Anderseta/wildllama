@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -99,17 +100,36 @@ func (c *VideoHistoryCache) done(slot *historySlot) {
 	slot.idle = t
 }
 
-// The key for the visual latents is independent of text, seed, or storyboard. Check the actual
-// RGB bytes after ffmpeg and the identities of the VAE, adapters and runtime.
+// Match the native H3 video encoder switches in the child's environment.
+// Its convolution and fusion choices can change even with the same VAE file.
+func historyEncoderSettings(env []string) map[string]string {
+	var settings map[string]string
+	for _, entry := range env {
+		name, value, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(name) {
+		case "WILDIMAGE_H3_ENCODER_BORDER", "WILDIMAGE_H3_FRAME_GROUPS", "WILDIMAGE_H3_FRAME_FUSION",
+			"WILDIMAGE_H3_FRAME_CONV", "GGML_CUDA_DISABLE_FUSION", "CUDA_VISIBLE_DEVICES":
+			if settings == nil {
+				settings = make(map[string]string)
+			}
+			settings[name] = value
+		}
+	}
+	return settings
+}
+
+// The key for the visual latents is independent of text, seed or storyboard.
+// Check the actual RGB bytes and the identities of the VAE, adapters and runtime.
 // Unsupported layouts or a tight budget always fall back to live encoding.
 func (c *VideoHistoryCache) bind(ctx context.Context, cmd *exec.Cmd, p Profile, r Request, cfg Config, mode imageMemoryMode) func() {
 	if c == nil || r.Video == nil || r.Video.History == nil || !p.IsMiniMaxVideo() || !r.Video.LongEnabled() ||
+		r.Video.Long.Method != "motion" ||
 		cfg.ConditioningCacheMiB <= 0 || cfg.ConditioningCacheMiB > 8192 || r.VideoCheckpoint.Step() > 0 ||
 		r.VoiceReference != nil || p.VAEOnCPU || r.CPUOnly || mode == imageRAMCPU {
 		return nil
 	}
 	h := r.Video.History
-	if h.ID == "" || h.Prefix < 5 || h.Prefix > 56 || h.Prefix%17 != 5 || p.Width < 32 || p.Height < 32 ||
+	if h.ID == "" || h.Frames < h.Prefix || h.Prefix < 5 || h.Prefix > 56 || h.Prefix%17 != 5 || p.Width < 32 || p.Height < 32 ||
 		p.Width > 8192 || p.Height > 8192 || p.Width%32 != 0 || p.Height%32 != 0 {
 		return nil
 	}
@@ -118,20 +138,34 @@ func (c *VideoHistoryCache) bind(ctx context.Context, cmd *exec.Cmd, p Profile, 
 		(p.MaxRAMMiB > 0 && int64(p.MaxRAMMiB)<<20 < r.Video.frameWorkingBytes(p)+size+(256<<20)) {
 		return nil
 	}
-	data, err := json.Marshal([]any{h.Prefix, p.Width, p.Height, p.VAETiling, p.FlashAttention, p.OffloadToCPU, p.CPUThreads, mode, p.LoRAs})
+	// Avoid re-reading a large RGB tail when another child holds the only
+	// mapping. lease still checks exclusivity after the files are hashed.
+	c.mu.Lock()
+	busy := c.entry != nil && c.entry.busy
+	c.mu.Unlock()
+	if busy {
+		return nil
+	}
+	// Match the active order used by the runner. Notes, presets and disabled
+	// adapters must not force another video VAE pass.
+	var adapters []LoRA
+	files := []string{filepath.Join(cmd.Dir, "history.rgb"), filepath.Join(filepath.Dir(cfg.RunnerPath), "wildimage-runtime.json"), p.VAE}
+	for _, adapter := range p.requestLoRAs(r.ReferenceImages) {
+		if adapter.Scale != 0 {
+			adapter.Description, adapter.Preset = "", ""
+			adapters = append(adapters, adapter)
+			files = append(files, adapter.Path)
+		}
+	}
+	data, err := json.Marshal([]any{h.Prefix, p.Width, p.Height, p.VAETiling, p.FlashAttention,
+		p.OffloadToCPU, p.CPUThreads, mode, cfg.cudaCC, historyEncoderSettings(cmd.Env), adapters})
 	if err != nil {
 		return nil
 	}
 	hash := sha256.New()
 	hash.Write(data)
-	files := []string{filepath.Join(cmd.Dir, "history.rgb"), filepath.Join(filepath.Dir(cfg.RunnerPath), "wildimage-runtime.json"), p.VAE}
-	for _, adapter := range p.requestLoRAs(r.ReferenceImages) {
-		if adapter.Scale != 0 {
-			files = append(files, adapter.Path)
-		}
-	}
 	for i, path := range files {
-		s, err := conditioningFileIdentity(ctx, path, i == 0)
+		s, err := conditioningFileIdentity(ctx, path, i < 2)
 		if err != nil || s == "" {
 			return nil
 		}

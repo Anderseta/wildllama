@@ -67,16 +67,17 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	r := Request{Video: v}
 	var c VideoHistoryCache
 	defer c.Forget("")
+	var env []string
 	run := func(hit bool) {
 		t.Helper()
-		cmd := &exec.Cmd{Dir: dir}
+		cmd := &exec.Cmd{Dir: dir, Env: env}
 		done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident)
 		if done == nil {
 			t.Fatal("expected a mapping")
 		}
 		defer done()
 		m := c.entry.memory
-		if len(cmd.Env) != 1 || !strings.HasPrefix(cmd.Env[0], "WILDLLAMA_H3_HISTORY_CACHE=") || m.size != 1+int64(p.Width/16*p.Height/16*(2+5*((v.History.Prefix-5)/17))*24*4) {
+		if len(cmd.Env) != len(env)+1 || !strings.HasPrefix(cmd.Env[len(env)], "WILDLLAMA_H3_HISTORY_CACHE=") || m.size != 1+int64(p.Width/16*p.Height/16*(2+5*((v.History.Prefix-5)/17))*24*4) {
 			t.Fatal("incorrect mapping", m.size)
 		}
 		err := m.view(1, func(data []byte) error {
@@ -93,6 +94,25 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	run(false)
 	r.Seed, r.Prompt = 42, "A new shot"
 	run(true)
+	p.LoRAs = []LoRA{{Path: "missing", Scale: 0}}
+	run(true)
+	p.LoRAs = append(p.LoRAs, LoRA{Path: put("adapter", "a"), Scale: 0.5})
+	run(false)
+	p.LoRAs[1].Description, p.LoRAs[1].Preset = "updated note", "preset"
+	run(true)
+	if p.LoRAs[1].Description == "" || p.LoRAs[1].Preset == "" {
+		t.Fatal("cache changed profile notes")
+	}
+	p.LoRAs[1].Scale = 0.75
+	run(false)
+	cfg.cudaCC = 120
+	run(false)
+	env = []string{"WILDIMAGE_H3_FRAME_CONV=0"}
+	run(false)
+	env = append(env, "WILDIMAGE_CONDITION_NAMESPACE=new-prompt")
+	run(true)
+	env = nil
+	run(false)
 	put("history.rgb", "dcba")
 	run(false)
 	run(true)
@@ -135,6 +155,12 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	bypass()
 	v.Long.Resume = false
 	p.MaxRAMMiB = 0
+	v.Long.Method = "context"
+	bypass()
+	v.Long.Method = "motion"
+	v.History.Frames = 5
+	bypass()
+	v.History.Frames = 100
 	r.VoiceReference = []byte{1}
 	bypass()
 	r.VoiceReference = nil

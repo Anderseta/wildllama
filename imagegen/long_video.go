@@ -146,11 +146,10 @@ func (v VideoOptions) validateTimeline(p Profile) error {
 	}
 	// Keep the original format for existing jobs, retries and older clients.
 	if v.Story != "" {
-		lines := strings.Split(v.Story, "\n")
-		if len(lines) > min(32, v.Windows()) || len(v.Story) > 16384 || strings.ContainsAny(v.Story, "\x00\r") {
+		if len(v.Story) > 16384 || strings.ContainsAny(v.Story, "\x00\r") || strings.Count(v.Story, "\n") >= min(32, v.Windows()) {
 			return errors.New("o roteiro deve ter até uma etapa por janela, no máximo 32 etapas e 16 KiB")
 		}
-		for _, line := range lines {
+		for line := range strings.SplitSeq(v.Story, "\n") {
 			if strings.TrimSpace(line) == "" {
 				return errors.New("remova as etapas vazias do roteiro")
 			}

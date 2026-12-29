@@ -393,7 +393,7 @@ func TestWanVideoRejectsInvalidFrameBeforePublication(t *testing.T) {
 func TestWanVideoRejectsMissingTokenPartition(t *testing.T) {
 	// A VP8 header followed by only the first partition has no token data.
 	frame := []byte{0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0}
-	require.Error(t, checkVideoKeyframe(bytes.NewReader(frame), int64(len(frame)), 64, 64))
+	require.Error(t, checkVideoKeyframe(frame, int64(len(frame)), 64, 64))
 }
 
 func TestWanVideoOnlyPublishesCompleteOutput(t *testing.T) {

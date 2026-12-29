@@ -4,8 +4,10 @@ package imagegen
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"os"
 	"path/filepath"
@@ -410,5 +412,64 @@ func TestWanRecoveryPrefersCheckpointAndLeavesRGBRoom(t *testing.T) {
 	defer step2.release()
 	if err != nil || ref2.size != 0 || step2.size != 0 {
 		t.Fatalf("optional data crowded out RGB: %v %v %v", ref2.size, step2.size, err)
+	}
+}
+
+func TestVideoCheckpointEarlyAdmissionAndChunkedRead(t *testing.T) {
+	const size = 4<<20 + 17
+	path := filepath.Join(t.TempDir(), "video.wanstep")
+	data := make([]byte, 16+size*2)
+	binary.LittleEndian.PutUint32(data, 1)
+	data[len(data)-1] = 77
+	c := &VideoCheckpoint{step: 1, size: int64(len(data)), seed: 912}
+	c.memory.view = func(n int, use func([]byte) error) error { return use(data[:n]) }
+	if err := c.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	// Independently verify that on-disk headers remain compatible with older builds.
+	f, h, err := openVideoCheckpoint(path, size, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	want := h.Checksum
+	h.Checksum = 0
+	sum := crc32.NewIEEE()
+	if err := binary.Write(sum, binary.LittleEndian, h); err != nil {
+		t.Fatal(err)
+	}
+	sum.Write(data[16+size:])
+	if sum.Sum32() != want {
+		t.Fatal("checksum format changed")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := LoadVideoCheckpointForJob(ctx, path, size, 8, 1, 912); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	loaded, err := LoadVideoCheckpointForJob(t.Context(), path, size, 8, 1, 912)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.Close()
+	// Corrupt just the end. A mismatched job must be rejected at the header.
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteAt([]byte{1}, 32+size-1)
+	file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		step int
+		seed int64
+		msg  string
+	}{{2, 912, "seed"}, {1, 42, "seed"}, {1, 912, "corrompido"}} {
+		loaded, err := LoadVideoCheckpointForJob(t.Context(), path, size, 8, test.step, test.seed)
+		if loaded != nil || err == nil || !strings.Contains(err.Error(), test.msg) {
+			t.Fatalf("got %v for %+v", err, test)
+		}
 	}
 }

@@ -3,8 +3,10 @@ package imagegen
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +25,115 @@ func TestHistoryDimensions(t *testing.T) {
 		if c[0]%32 == 0 && c[1]%32 == 0 && (s.CropWidth != c[0] || s.CropHeight != c[1]) {
 			t.Fatal("cropped aligned input")
 		}
+	}
+}
+
+// Header-only EBML fixture. No block contains decodable media.
+func historyPacketHeaders(groups int) []byte {
+	data := []byte{
+		0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff,
+		0x16, 0x54, 0xae, 0x6b, 0x8a, 0xae, 0x88, 0xe0, 0x86, 0xb0, 0x81, 64, 0xba, 0x81, 64,
+	}
+	for i := range groups {
+		start := (i*5000 + 12) / 24
+		data = append(data, 0x1f, 0x43, 0xb6, 0x75, 0xe6, 0xe7, 0x83, byte(start>>16), byte(start>>8), byte(start),
+			0xa3, 0x85, 0x82, 0, 0, 0x80, 42)
+		for _, ms := range []byte{0, 42, 83, 125, 167} {
+			data = append(data, 0xa3, 0x90, 0x81, 0, ms, 0x80, 0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0, 0)
+		}
+	}
+	return data
+}
+
+func BenchmarkHistoryImportScan(b *testing.B) {
+	const frames = 7200
+	path := filepath.Join(b.TempDir(), "headers")
+	if err := os.WriteFile(path, historyPacketHeaders(frames/5), 0600); err != nil {
+		b.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer file.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		if n, err := inspectVideoWebM(b.Context(), file, 0, 64, 64, true, nil, nil, true); err != nil || n != frames {
+			b.Fatalf("scan: frames=%d err=%v", n, err)
+		}
+	}
+}
+
+func TestHistoryImportPacketCount(t *testing.T) {
+	var probe mediaProbe
+	if err := json.Unmarshal([]byte(`{
+		"format":{"format_name":"matroska,webm"},
+		"streams":[
+			{"codec_type":"video","codec_name":"vp8","width":64,"height":64,
+			 "pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","avg_frame_rate":"24/1","time_base":"1/1000"},
+			{"codec_type":"audio"}
+		]
+	}`), &probe); err != nil {
+		t.Fatal(err)
+	}
+	data := historyPacketHeaders(1)
+	path := filepath.Join(t.TempDir(), "headers")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, duration := range []string{"", "N/A", "0.208", "35.0"} {
+		probe.Format.Duration = duration
+		s, seconds, direct, err := probe.inspectSource(t.Context(), path)
+		if err != nil || !direct || seconds != 5.0/24 || !s.Audio {
+			t.Fatalf("duration %q: direct=%t, seconds=%g, metadata=%+v, err=%v", duration, direct, seconds, s, err)
+		}
+	}
+	probe.Streams[0].Duration = "1.0"
+	if _, _, direct, err := probe.inspectSource(t.Context(), path); direct || err != nil {
+		t.Fatalf("contradictory stream duration: direct=%t err=%v", direct, err)
+	}
+	probe.Streams[0].Duration = ""
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, direct, err := probe.inspectSource(ctx, path); direct || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled import: direct=%t err=%v", direct, err)
+	}
+	if err := checkWebMContext(ctx, path, 5, 64, 64, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled output validation: %v", err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MiddleVideoWebPContext(ctx, f, 5); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled poster scan: %v", err)
+	}
+	if _, err := EmbeddedVideoParametersContext(ctx, f, 5); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled comment scan: %v", err)
+	}
+	f.Close()
+	if err := checkWebMContext(t.Context(), path, 6, 64, 64, true); err == nil {
+		t.Fatal("output validation ignored expected frame count")
+	}
+	for _, index := range []int{4, 6} { // final packet timestamp, then keyframe flag
+		changed := bytes.Clone(data)
+		changed[len(data)-18+index] ^= 0x11
+		if err := os.WriteFile(path, changed, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, direct, err := probe.inspectSource(t.Context(), path); direct || err != nil {
+			t.Fatalf("packet byte %d: direct=%t err=%v", index, direct, err)
+		}
+	}
+	// A complete EBML block can still end before the fixed VP8 header.
+	// Shorten both its declared size and the enclosing cluster by 3 bytes.
+	data[len(data)-17] -= 3
+	data[len(data)-103] -= 3
+	if err := os.WriteFile(path, data[:len(data)-3], 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWebMContext(t.Context(), path, 5, 64, 64, true); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated keyframe passed validation: %v", err)
 	}
 }
 
