@@ -327,21 +327,24 @@ func TestWriteWithBackup_PermissionDenied(t *testing.T) {
 }
 
 func TestWriteWithBackup_UnchangedContentIsNoOp(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("permission tests unreliable on Windows")
-	}
-
 	tmpDir := isolatedTempDir(t)
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
 	path := filepath.Join(tmpDir, "unchanged-noop.json")
 	data := []byte(`{"same":true}`)
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := os.Chmod(tmpDir, 0o555); err != nil {
+	locked := tmpDir
+	if runtime.GOOS == "windows" {
+		// The read-only attribute applies to files on Windows.
+		locked = path
+	}
+	if err := os.Chmod(locked, 0o555); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(tmpDir, 0o755)
+	defer os.Chmod(locked, 0o755)
 
 	if err := WriteWithBackup(path, data); err != nil {
 		t.Fatalf("expected unchanged write to be a no-op, got %v", err)
@@ -519,6 +522,8 @@ func TestWriteWithBackup_FileUnreadableButDirWritable(t *testing.T) {
 // within the same second (timestamp collision scenario).
 func TestWriteWithBackup_RapidSuccessiveWrites(t *testing.T) {
 	tmpDir := isolatedTempDir(t)
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
 	path := filepath.Join(tmpDir, "rapid.json")
 
 	// Create initial file
@@ -538,90 +543,109 @@ func TestWriteWithBackup_RapidSuccessiveWrites(t *testing.T) {
 		t.Errorf("expected final content {\"v\": 3}, got %s", string(content))
 	}
 
-	// Verify at least one backup exists
-	entries, _ := os.ReadDir(BackupDir())
-	var backupCount int
-	for _, e := range entries {
-		if len(e.Name()) > len("rapid.json.") && e.Name()[:len("rapid.json.")] == "rapid.json." {
-			backupCount++
+	versions, err := filepath.Glob(filepath.Join(BackupDir(), "rapid.json.*"))
+	if err != nil || len(versions) != 3 {
+		t.Fatalf("expected three distinct backups, got %v: %v", versions, err)
+	}
+	for i, path := range versions {
+		b, err := os.ReadFile(path)
+		if err != nil || string(b) != fmt.Sprintf(`{"v": %d}`, i) {
+			t.Fatalf("wrong backup %d: %s, %v", i, b, err)
 		}
 	}
-	if backupCount == 0 {
-		t.Error("expected at least one backup file from rapid writes")
+}
+
+func TestWriteWithBackup_ConcurrentVersions(t *testing.T) {
+	root := isolatedTempDir(t)
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	path := filepath.Join(root, "parallel.json")
+	if err := os.WriteFile(path, []byte("0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, maxBackupsPerFile)
+	for i := range maxBackupsPerFile {
+		go func() {
+			<-start
+			results <- WriteWithBackup(path, []byte(fmt.Sprint(i+1)))
+		}()
+	}
+	close(start)
+	for range maxBackupsPerFile {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	versions, err := filepath.Glob(filepath.Join(BackupDir(), "parallel.json.*"))
+	if err != nil || len(versions) != maxBackupsPerFile {
+		t.Fatalf("unexpected history: %v %v", versions, err)
+	}
+	seen := make(map[string]bool)
+	for _, filename := range append(versions, path) {
+		data, err := os.ReadFile(filename)
+		if err != nil || seen[string(data)] {
+			t.Fatalf("missing or duplicate version: %q, %v", data, err)
+		}
+		seen[string(data)] = true
+	}
+	for n := range maxBackupsPerFile + 1 {
+		if !seen[fmt.Sprint(n)] {
+			t.Errorf("missing version %d", n)
+		}
 	}
 }
 
 // TestWriteWithBackup_BackupDirIsFile verifies error when backup directory path is a file.
 func TestWriteWithBackup_BackupDirIsFile(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("test modifies system temp directory")
-	}
-
-	tmpDir := isolatedTempDir(t)
-	// Create a file at the backup directory path
+	root := isolatedTempDir(t)
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	backupPath := BackupDir()
-	// Clean up any existing directory first
-	os.RemoveAll(backupPath)
-	// Create a file instead of directory
-	os.WriteFile(backupPath, []byte("not a directory"), 0o644)
-	defer func() {
-		os.Remove(backupPath)
-		os.MkdirAll(backupPath, 0o755)
-	}()
-
-	path := filepath.Join(tmpDir, "test.json")
-	os.WriteFile(path, []byte(`{"original": true}`), 0o644)
-
-	err := WriteWithBackup(path, []byte(`{"updated": true}`))
-	if err == nil {
-		t.Error("expected error when backup dir is a file, got nil")
+	if err := os.MkdirAll(filepath.Dir(backupPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backupPath, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "test.json")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteWithBackup(path, []byte("updated")); err == nil {
+		t.Fatal("expected error when backup dir is a file")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "original" {
+		t.Fatalf("failed backup changed the file: %q, %v", data, err)
 	}
 }
 
-// TestWriteWithBackup_NoOrphanTempFiles verifies temp files are cleaned up on failure.
 func TestWriteWithBackup_NoOrphanTempFiles(t *testing.T) {
+	root := isolatedTempDir(t)
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	path := filepath.Join(root, "blocked")
 	if runtime.GOOS == "windows" {
-		t.Skip("permission tests unreliable on Windows")
-	}
-
-	tmpDir := isolatedTempDir(t)
-
-	// Count existing temp files
-	countTempFiles := func() int {
-		entries, _ := os.ReadDir(tmpDir)
-		count := 0
-		for _, e := range entries {
-			if len(e.Name()) > 4 && e.Name()[:4] == ".tmp" {
-				count++
-			}
+		// Temp file creation succeeds, replacement of a read-only file fails.
+		if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+			t.Fatal(err)
 		}
-		return count
+		if err := os.Chmod(path, 0400); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(path, 0600)
+	} else if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
 	}
-
-	before := countTempFiles()
-
-	// Create a file, then make directory read-only to cause rename failure
-	path := filepath.Join(tmpDir, "orphan.json")
-	os.WriteFile(path, []byte(`{"v": 1}`), 0o644)
-
-	// Make a subdirectory and try to write there after making parent read-only
-	subDir := filepath.Join(tmpDir, "subdir")
-	os.MkdirAll(subDir, 0o755)
-	subPath := filepath.Join(subDir, "config.json")
-	os.WriteFile(subPath, []byte(`{"v": 1}`), 0o644)
-
-	// Make subdir read-only after creating temp file would succeed but rename would fail
-	// This is tricky to test - the temp file is created in the same dir, so if we can't
-	// rename, we also couldn't create. Let's just verify normal failure cleanup works.
-
-	// Force a failure by making the target a directory
-	badPath := filepath.Join(tmpDir, "isdir")
-	os.MkdirAll(badPath, 0o755)
-
-	_ = WriteWithBackup(badPath, []byte(`{"test": true}`))
-
-	after := countTempFiles()
-	if after > before {
-		t.Errorf("orphan temp files left behind: before=%d, after=%d", before, after)
+	if err := WriteWithBackup(path, []byte("updated")); err == nil {
+		t.Fatal("expected write to fail")
+	}
+	if runtime.GOOS == "windows" {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "original" {
+			t.Fatalf("failed replacement changed the original: %q, %v", data, err)
+		}
+	}
+	if files, err := filepath.Glob(filepath.Join(root, ".tmp-*")); err != nil || len(files) > 0 {
+		t.Fatalf("unexpected temporary files: %v %v", files, err)
 	}
 }

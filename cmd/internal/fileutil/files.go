@@ -11,12 +11,17 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Keep a bounded number of backups per file so config backups do not grow
 // without limit. We keep the 5 most recent backups and do not pin the oldest.
 const maxBackupsPerFile = 5
+
+// Keep the read, backup and replacement of a configuration in one operation
+// when multiple launch requests arrive in the same process.
+var configWrite sync.Mutex
 
 // ReadJSON reads a JSON object file into a generic map.
 func ReadJSON(path string) (map[string]any, error) {
@@ -40,7 +45,20 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, info.Mode().Perm())
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
+	}
+	return err
 }
 
 // BackupDir returns the shared backup root used before overwriting files.
@@ -58,35 +76,44 @@ func writeBackupCopy(srcPath string, integration string) (string, error) {
 		dir = filepath.Join(dir, integration)
 	}
 
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 
-	backupPath := filepath.Join(dir, fmt.Sprintf("%s.%d", name, time.Now().Unix()))
-	if err := copyFile(srcPath, backupPath); err != nil {
-		return "", err
+	// The suffix stays numeric for pruning existing second-resolution
+	// backups. Exclusive creation also covers clocks with coarse resolution.
+	stamp := time.Now().UnixNano()
+	for range 64 {
+		backupPath := filepath.Join(dir, fmt.Sprintf("%s.%d", name, stamp))
+		if err := copyFile(srcPath, backupPath); os.IsExist(err) {
+			stamp++
+			continue
+		} else if err != nil {
+			return "", err
+		}
+		pruneOldBackups(dir, name, maxBackupsPerFile)
+		return backupPath, nil
 	}
-	pruneOldBackups(dir, name, maxBackupsPerFile)
-	return backupPath, nil
+	return "", fmt.Errorf("could not reserve a unique backup for %s", name)
 }
 
 // WriteWithBackup writes data to path via temp file + rename, backing up any
 // existing file first. Callers may optionally pass one integration name to
 // store backups under BackupDir()/.../<integration>/.
 func WriteWithBackup(path string, data []byte, integration ...string) error {
+	configWrite.Lock()
+	defer configWrite.Unlock()
 	backupIntegration := ""
 	if len(integration) > 0 {
 		backupIntegration = integration[0]
 	}
 
-	var backupPath string
 	// backup must be created before any writes to the target file
 	if existingContent, err := os.ReadFile(path); err == nil {
 		if bytes.Equal(existingContent, data) {
 			return nil
 		}
-		backupPath, err = writeBackupCopy(path, backupIntegration)
-		if err != nil {
+		if _, err := writeBackupCopy(path, backupIntegration); err != nil {
 			return fmt.Errorf("backup failed: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
@@ -116,10 +143,9 @@ func WriteWithBackup(path string, data []byte, integration ...string) error {
 	}
 
 	if err := os.Rename(tmpPath, path); err != nil {
+		// The original was never removed. Rewriting it here could truncate
+		// a valid file or undo a concurrent editor's change.
 		_ = os.Remove(tmpPath)
-		if backupPath != "" {
-			_ = copyFile(backupPath, path)
-		}
 		return fmt.Errorf("rename failed: %w", err)
 	}
 
@@ -144,7 +170,7 @@ func pruneOldBackups(dir, name string, keep int) {
 	prefix := name + "."
 	backups := make([]backupEntry, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+		if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), prefix) {
 			continue
 		}
 
