@@ -181,11 +181,9 @@ func getAllManifestsInfo(ctx context.Context, req api.ShowRequest, localOnly boo
 				return nil, err
 			}
 			child := &variants[i]
-			var cfg model.ConfigV2
-			if child.Config.Digest != "" {
-				if err := child.Config.DecodeJSON(&cfg); err != nil {
-					return nil, err
-				}
+			cfg, err := readModelListConfig(child)
+			if err != nil {
+				return nil, err
 			}
 			if cfg.RemoteHost == "" {
 				local = append(local, *child)

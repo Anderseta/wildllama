@@ -71,7 +71,8 @@ func parseFromModel(parent model.Name, m *manifest.Manifest) ([]*modelLayer, mod
 	if m.Config.Digest == "" {
 		return nil, config, fmt.Errorf("model %s is missing its config", name.DisplayShortest())
 	}
-	if err := m.Config.DecodeJSON(&config); err != nil {
+	config, err := m.ModelConfig()
+	if err != nil {
 		return nil, config, fmt.Errorf("decode config for %s: %w", name.DisplayShortest(), err)
 	}
 
@@ -112,7 +113,7 @@ func parseFromModel(parent model.Name, m *manifest.Manifest) ([]*modelLayer, mod
 		}
 	}
 
-	layers, err := groupManifestSplitGGUFLayers(layers)
+	layers, err = groupManifestSplitGGUFLayers(layers)
 	return layers, config, err
 }
 

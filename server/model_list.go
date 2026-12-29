@@ -3,7 +3,6 @@ package server
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"log/slog"
 	"slices"
 	"strings"
@@ -65,7 +64,10 @@ func describeModelRow(name model.Name, mf *manifest.Manifest) (api.ListModelResp
 		slog.Warn("could not load model to describe it", "model", name.String(), "error", err)
 		cfg, err = readModelListConfig(mf)
 		if err != nil {
-			return api.ListModelResponse{}, err
+			// Preserve the identity and size for removal, without advertising
+			// capabilities or partial metadata from a damaged config.
+			cfg = model.ConfigV2{}
+			m = nil
 		}
 	}
 	runner := mf.SelectedRunner()
@@ -144,17 +146,7 @@ func readModelListConfig(mf *manifest.Manifest) (model.ConfigV2, error) {
 		return cfg, nil
 	}
 
-	f, err := mf.Config.Open()
-	if err != nil {
-		return cfg, err
-	}
-	defer f.Close()
-
-	if err := json.NewDecoder(f).Decode(&cfg); err != nil {
-		return cfg, err
-	}
-
-	return cfg, nil
+	return mf.ModelConfig()
 }
 
 func isUnknownQuantization(quantization string) bool {

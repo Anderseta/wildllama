@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -796,6 +797,62 @@ func TestParseNamedManifestResolvesManifestList(t *testing.T) {
 	}
 	if !bytes.Equal(selected, llamacppData) {
 		t.Fatal("ReadSelectedManifestData did not return the selected child manifest")
+	}
+}
+
+func TestReferencedVariantUsesVerifiedDigest(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	claimed := "sha256:" + strings.Repeat("a", 64)
+	data := []byte(fmt.Sprintf(`{"digest":%q,"config":{"digest":%q}}`, claimed, claimed))
+	digest := writeManifestBlobForTest(t, data)
+	ref, err := NewManifestReference(digest, RunnerGGML, FormatGGUF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := model.ParseName("verified-child")
+	if _, err := WriteManifestList(name, []Manifest{ref}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	variants, err := m.LocalVariants()
+	if err != nil || len(variants) != 1 {
+		t.Fatalf("variants = %v, err = %v", variants, err)
+	}
+	for _, child := range []*Manifest{m, &variants[0]} {
+		if !SameDigest(child.SelectedDigest(), digest) {
+			t.Errorf("selected digest = %q, want verified digest %q", child.SelectedDigest(), digest)
+		}
+	}
+}
+
+func TestRegistryValidatesAllInlineVariants(t *testing.T) {
+	ref, err := NewManifestReference("sha256:"+strings.Repeat("a", 64), RunnerGGML, FormatGGUF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inline := createManifestForTest("sha256:"+strings.Repeat("b", 64), "sha256:"+strings.Repeat("c", 64), RunnerLlamaCPP)
+	if _, err := ParseRegistryManifest(createManifestListData(t, ref, inline)); err != nil {
+		t.Fatal(err)
+	}
+	inline.Layers[0].Digest = "invalid"
+	for _, malformed := range []Manifest{inline, {Runner: RunnerLlamaCPP}} {
+		if _, err := ParseRegistryManifest(createManifestListData(t, ref, malformed)); err == nil {
+			t.Errorf("accepted invalid inline variant %+v", malformed)
+		}
+	}
+}
+
+func TestTotalSizeRejectsInvalidVariantSizes(t *testing.T) {
+	first := Manifest{Runner: RunnerGGML, Config: Layer{Digest: "sha256:" + strings.Repeat("a", 64), Size: 1}}
+	second := Manifest{Runner: RunnerLlamaCPP, Config: Layer{Digest: "sha256:" + strings.Repeat("b", 64)}}
+	for _, size := range []int64{-1, math.MaxInt64} {
+		second.Config.Size = size
+		if got, err := totalSizeForManifestData(createManifestListData(t, first, second)); err == nil {
+			t.Errorf("accepted invalid size %d, total %d", size, got)
+		}
 	}
 }
 

@@ -145,9 +145,17 @@ func (m *Manifest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// Size reports the selected variant's declared size. A damaged local
+// descriptor has unknown size but must remain visible for repair.
 func (m *Manifest) Size() (size int64) {
 	size = m.Config.Size
+	if size < 0 {
+		return 0
+	}
 	for _, layer := range m.Layers {
+		if layer.Size < 0 || layer.Size > math.MaxInt64-size {
+			return 0
+		}
 		size += layer.Size
 	}
 
@@ -673,35 +681,38 @@ func referencedBlobDigestsForData(manifestDigest string, data []byte) ([]string,
 
 func totalSizeForManifestData(data []byte) (int64, error) {
 	seen := make(map[string]struct{})
+	var size int64
 
-	addLayer := func(layer Layer) (int64, error) {
+	addLayer := func(layer Layer) error {
+		if layer.Size < 0 {
+			return fmt.Errorf("negative size for blob %q", layer.Digest)
+		}
 		if layer.Digest == "" {
-			return 0, nil
+			return nil
 		}
 
 		digest, err := canonicalBlobDigest(layer.Digest)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		if _, ok := seen[digest]; ok {
-			return 0, nil
+			return nil
+		}
+		if layer.Size > math.MaxInt64-size {
+			return fmt.Errorf("total model size overflows at blob %q", digest)
 		}
 		seen[digest] = struct{}{}
-
-		return layer.Size, nil
+		size += layer.Size
+		return nil
 	}
 
-	addManifest := func(m *Manifest) (int64, error) {
-		var size int64
-		for _, layer := range append(m.Layers, m.Config) {
-			layerSize, err := addLayer(layer)
-			if err != nil {
-				return 0, err
+	addManifest := func(m *Manifest) error {
+		for _, layer := range m.Layers {
+			if err := addLayer(layer); err != nil {
+				return err
 			}
-			size += layerSize
 		}
-
-		return size, nil
+		return addLayer(m.Config)
 	}
 
 	m, err := parseManifest(data)
@@ -709,7 +720,6 @@ func totalSizeForManifestData(data []byte) (int64, error) {
 		return 0, err
 	}
 	if m.MediaType == MediaTypeManifestList {
-		var size int64
 		for i := range m.Manifests {
 			child := &m.Manifests[i]
 			if child.isReference() {
@@ -723,17 +733,14 @@ func totalSizeForManifestData(data []byte) (int64, error) {
 				child = resolved
 			}
 
-			childSize, err := addManifest(child)
-			if err != nil {
+			if err := addManifest(child); err != nil {
 				return 0, err
 			}
-			size += childSize
 		}
-
-		return size, nil
+	} else if err := addManifest(m); err != nil {
+		return 0, err
 	}
-
-	return addManifest(m)
+	return size, nil
 }
 
 // RemoveUnreferencedBlobs removes the candidate blobs that no other manifest
@@ -978,9 +985,9 @@ func resolveLocalManifestReference(child *Manifest) (*Manifest, bool, error) {
 		if resolved.Format == "" {
 			resolved.Format = child.Format
 		}
-		if resolved.digest == "" {
-			resolved.digest = childDigest
-		}
+		// Only the reference digest was verified against the blob bytes.
+		// A digest field inside the document cannot identify those bytes.
+		resolved.digest = childDigest
 		child = resolved
 	}
 	child.Runner = canonicalRunner(child.Runner)
@@ -1107,15 +1114,29 @@ func FillMetadata(m *Manifest) error {
 	return nil
 }
 
+// ModelConfig reads the same complete configuration for loading, deriving
+// and comparing variants. Reuse the runner selection's parsed configuration.
+func (m *Manifest) ModelConfig() (model.ConfigV2, error) {
+	if cfg, ok := m.ParsedConfig(); ok {
+		return cfg, nil
+	}
+	return readConfigV2(m.Config.Digest)
+}
+
 func readConfigV2(digest string) (model.ConfigV2, error) {
-	var config model.ConfigV2
 	if digest == "" {
-		return config, errors.New("manifest is missing config digest")
+		return model.ConfigV2{}, errors.New("manifest is missing config digest")
 	}
 
 	layer := Layer{Digest: digest}
-	err := layer.DecodeJSON(&config)
-	return config, err
+	var config *model.ConfigV2
+	if err := layer.DecodeJSON(&config); err != nil {
+		return model.ConfigV2{}, err
+	}
+	if config == nil {
+		return model.ConfigV2{}, errors.New("model configuration must be a JSON object")
+	}
+	return *config, nil
 }
 
 func parseManifest(data []byte) (*Manifest, error) {
@@ -1139,6 +1160,11 @@ func parseManifest(data []byte) (*Manifest, error) {
 			}
 			if m.Manifests[i].isReference() {
 				continue
+			}
+			// Assigning a synthetic digest to an empty entry would turn it
+			// into a reference to a blob the registry never advertised.
+			if m.Manifests[i].Config.Digest == "" && len(m.Manifests[i].Layers) == 0 {
+				return nil, fmt.Errorf("empty manifest list entry %d", i)
 			}
 
 			canonical, err := json.Marshal(m.Manifests[i])
@@ -1178,6 +1204,15 @@ func (m *Manifest) ValidatePullMetadata() error {
 	}
 	if m.Config.Digest == "" && len(m.Layers) == 0 && len(m.Manifests) == 0 {
 		return errors.New("empty model manifest")
+	}
+	// All inline entries become local at publication, even if a different
+	// runner was selected. Bare references can remain remote.
+	for i := range m.Manifests {
+		if child := &m.Manifests[i]; !child.isReference() {
+			if err := child.ValidatePullMetadata(); err != nil {
+				return fmt.Errorf("invalid manifest list entry %d: %w", i, err)
+			}
+		}
 	}
 	total := m.Config.Size
 	if total < 0 || (total > 0 && m.Config.Digest == "") {

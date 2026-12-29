@@ -1,9 +1,22 @@
 package manifest
 
 import (
+	"math"
 	"sync"
 	"testing"
 )
+
+func TestManifestSizeDoesNotPublishInvalidTotals(t *testing.T) {
+	for _, m := range []*Manifest{
+		{Config: Layer{Size: -1}, Layers: []Layer{{Size: 1024}}},
+		{Config: Layer{Size: 1}, Layers: []Layer{{Size: -2}}},
+		{Config: Layer{Size: 1}, Layers: []Layer{{Size: math.MaxInt64}}},
+	} {
+		if size := m.Size(); size != 0 {
+			t.Errorf("published %d bytes for invalid layer sizes", size)
+		}
+	}
+}
 
 func TestManifestSizeDoesNotModifyLayerBackingArray(t *testing.T) {
 	backing := []Layer{{Size: 2}, {Size: 3}, {Size: 4}, {Digest: "sentinel", Size: 99}}

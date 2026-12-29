@@ -752,13 +752,11 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 	}
 
 	if mf.Config.Digest != "" {
-		if parsed, ok := mf.ParsedConfig(); ok {
-			m.Config = parsed
-		} else {
-			if err := mf.Config.DecodeJSON(&m.Config); err != nil {
-				return nil, err
-			}
+		cfg, err := mf.ModelConfig()
+		if err != nil {
+			return nil, err
 		}
+		m.Config = cfg
 		m.GenerationDefaults = m.Config.GenerationDefaults
 	}
 

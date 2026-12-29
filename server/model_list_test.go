@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,6 +183,28 @@ func TestListModelsSkipsConversationPayloads(t *testing.T) {
 	}
 	if _, err := modelFromManifest(name, mf); err == nil {
 		t.Fatal("full model load accepted missing payloads")
+	}
+}
+
+func TestListModelsDamagedConfigRetainsIdentityOnly(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	name := model.ParseName("broken-config")
+	for _, content := range []string{"null", `{"model_family":"invalid"}{}`, `{"model_family":`} {
+		cfg, err := manifest.NewLayer(strings.NewReader(content), manifest.MediaTypeImageConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mf := &manifest.Manifest{Config: cfg}
+		if _, err := modelFromManifest(name, mf); err == nil {
+			t.Errorf("loaded invalid config %s", content)
+		}
+		if _, err := readModelListConfig(mf); err == nil {
+			t.Errorf("accepted invalid config %s for variant comparison", content)
+		}
+		got, err := describeModelRow(name, mf)
+		if err != nil || got.Name != name.DisplayShortest() || got.Size != cfg.Size || got.Details.Family != "" || len(got.Capabilities) != 0 {
+			t.Errorf("listing invalid config %s: %+v, %v", content, got, err)
+		}
 	}
 }
 

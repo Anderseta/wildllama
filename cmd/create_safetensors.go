@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -268,9 +267,9 @@ func createModelFromBaseWithDraft(ctx context.Context, opts createOptions, draft
 		return err
 	}
 
-	baseConfig, err := readConfigV2(baseManifest)
+	baseConfig, err := baseManifest.ModelConfig()
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to read base config: %w", err)
 	}
 	if opts.Modelfile.Requires != "" {
 		baseConfig.Requires = opts.Modelfile.Requires
@@ -313,7 +312,7 @@ func createModelFromBaseWithDraft(ctx context.Context, opts createOptions, draft
 		ctx,
 		opts.ModelName,
 		create.ManifestInfo{
-			ModelConfig: *baseConfig,
+			ModelConfig: baseConfig,
 			ConfigLayer: create.LayerInfo{
 				Digest:    configLayer.Digest,
 				Size:      configLayer.Size,
@@ -329,20 +328,6 @@ func isDraftLayer(layer manifest.Layer) bool {
 	return layer.MediaType == manifest.MediaTypeImageDraft ||
 		strings.HasPrefix(layer.Name, "draft.") ||
 		strings.HasPrefix(layer.Name, "draft/")
-}
-
-func readConfigV2(m *manifest.Manifest) (*model.ConfigV2, error) {
-	f, err := m.Config.Open()
-	if err != nil {
-		return nil, fmt.Errorf("failed to open base config: %w", err)
-	}
-	defer f.Close()
-
-	var cfg model.ConfigV2
-	if err := json.NewDecoder(f).Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse base config: %w", err)
-	}
-	return &cfg, nil
 }
 
 func validateDistinctSafetensorsSources(modelDir string, modelfile *modelfileConfig) error {
