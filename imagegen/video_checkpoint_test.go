@@ -82,6 +82,39 @@ func TestLongVideoWriterCoalescesAndPreservesLastGoodFile(t *testing.T) {
 	}
 }
 
+func TestResumeRejectsIncompatibleStepWithoutDroppingCheckpoint(t *testing.T) {
+	engine, p, r, log := longVideoEngine(t)
+	r.Video.Long.Resume = true
+	r.Video.Long.Overlap = 22
+	step := r.Video.CheckpointUnits(p.Steps)
+	size := r.Video.RecoveryBytes(p.Width, p.Height)
+	cp := &VideoCheckpoint{memory: newWanReference(size), size: size, step: step, seed: 42}
+	defer cp.Close()
+	if cp.memory.view == nil {
+		t.Fatal("shared mapping unavailable")
+	}
+	if err := cp.memory.view(4, func(data []byte) error {
+		binary.LittleEndian.PutUint32(data, uint32(step))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.VideoCheckpoint = cp
+	t.Setenv("WILDIMAGE_FAKE_CHILD", "invalid-model")
+	// A smaller overlap reduces the number of windows without changing
+	// the size of either slot. This step still belongs to the original plan.
+	r.Video.Long.Overlap = 5
+	if _, err := engine.Run(t.Context(), p, r, nil); err == nil {
+		t.Fatal("accepted a saved step beyond the last window")
+	}
+	if cp.Step() != step || cp.memory.publishedStep(step) != step || cp.Seed() != 42 {
+		t.Fatalf("lost checkpoint after rejected resume: got step %d, want %d", cp.Step(), step)
+	}
+	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("incompatible checkpoint reached the runner: %v", err)
+	}
+}
+
 func TestLongVideoCheckpointCallbackPanic(t *testing.T) {
 	dir := t.TempDir()
 	exe, err := os.Executable()
@@ -336,10 +369,16 @@ func TestWanRecoveryPrefersCheckpointAndLeavesRGBRoom(t *testing.T) {
 	if ref.size != 0 || step.size == 0 {
 		t.Fatalf("reference=%d checkpoint=%d", ref.size, step.size)
 	}
+	if err := step.view(4, func(data []byte) error {
+		binary.LittleEndian.PutUint32(data, 1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	r.VideoCheckpoint = &VideoCheckpoint{memory: step, step: 1, size: step.size, seed: 42}
 	p.MaxRAMMiB = 51
-	if _, _, err := prepareWanRecovery(p, r); err == nil || r.VideoCheckpoint.Step() != 1 {
-		t.Fatal("resume must retain the saved step when the cap is too low")
+	if _, _, err := prepareWanRecovery(p, r); err == nil || !strings.Contains(err.Error(), "RAM") || r.VideoCheckpoint.Step() != 1 {
+		t.Fatalf("resume must retain the saved step when the cap is too low: %v", err)
 	}
 	p.MaxRAMMiB = 49
 	r.VideoCheckpoint = nil

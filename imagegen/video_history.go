@@ -242,6 +242,19 @@ func PrepareVideoSource(ctx context.Context, input, output string, update func(i
 	if err != nil {
 		return s, err
 	}
+	// FFmpeg can leave a playable but incomplete file on cancellation or
+	// validation failure. Keep both conversion and audio repair private.
+	work, err := os.MkdirTemp(filepath.Dir(output), ".prepare-video-*")
+	if err != nil {
+		return s, err
+	}
+	defer os.Remove(work)
+	staged := filepath.Join(work, "source.webm")
+	defer os.Remove(staged)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var progressErr error
+	update = guardImageCallback(update, "video preparation", cancel, &progressErr)
 	// Minimal FFmpeg distributions may lack the timestamp filter. Keep the
 	// general encoder available if packet copy fails before creating a file.
 	last := 0
@@ -251,16 +264,25 @@ func PrepareVideoSource(ctx context.Context, input, output string, update func(i
 			update(percent)
 		}
 	}
-	result, err := convertSource(ctx, input, output, s, duration, direct, progress)
+	result, err := convertSource(ctx, input, staged, s, duration, direct, progress)
 	if err != nil && direct && ctx.Err() == nil {
 		var processErr *exec.ExitError
 		if errors.As(err, &processErr) {
-			if _, statErr := os.Lstat(output); errors.Is(statErr, os.ErrNotExist) {
-				return convertSource(ctx, input, output, s, duration, false, progress)
+			if _, statErr := os.Lstat(staged); errors.Is(statErr, os.ErrNotExist) {
+				result, err = convertSource(ctx, input, staged, s, duration, false, progress)
 			}
 		}
 	}
-	return result, err
+	if progressErr != nil {
+		return result, progressErr
+	}
+	if err != nil {
+		return result, err
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	return result, publishOutput(staged, output)
 }
 
 const (

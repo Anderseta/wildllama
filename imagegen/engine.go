@@ -741,12 +741,14 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		plan.Outputs = slices.Clone(plan.Outputs)
 		plan.Prompts = slices.Clone(plan.Prompts)
 		r.Series = &plan
-		r.ReferenceImages = slices.Clone(r.ReferenceImages)
-		p.LoRAs = slices.Clone(p.LoRAs)
-		if p.MOSSEditLoRA != nil {
-			adapter := *p.MOSSEditLoRA
-			p.MOSSEditLoRA = &adapter
-		}
+	}
+	// Retries rebuild the arguments and cache key. Keep the validated inputs
+	// even if a progress callback edits the caller's next image or video.
+	r.ReferenceImages = slices.Clone(r.ReferenceImages)
+	p.LoRAs = slices.Clone(p.LoRAs)
+	if p.MOSSEditLoRA != nil {
+		adapter := *p.MOSSEditLoRA
+		p.MOSSEditLoRA = &adapter
 	}
 	if err := CheckGenerationSpace(ctx, filepath.Dir(output), e.config.WorkDir, p, r); err != nil {
 		return Result{}, err

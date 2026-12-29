@@ -237,9 +237,15 @@ func TestClassifiedGPUFailureRetriesOnCPUWithSameSeedReferencesAndQuality(t *tes
 			t.Setenv("WILDIMAGE_FAKE_ATTEMPTS", attemptPath)
 			t.Setenv("WILDIMAGE_FAKE_CHILD", "gpu-oom-then-cpu")
 			request := Request{Prompt: "literal --prompt ; & unchanged", NegativePrompt: "unchanged negative", Seed: -1,
-				ReferenceImages: refs, OutputPath: filepath.Join(dir, "outputs", "image.png")}
+				ReferenceImages: slices.Clone(refs), OutputPath: filepath.Join(dir, "outputs", "image.png")}
 			var phases []string
-			result, err := engine.Run(t.Context(), profile, request, func(progress Progress) { phases = append(phases, progress.Phase) })
+			result, err := engine.Run(t.Context(), profile, request, func(progress Progress) {
+				phases = append(phases, progress.Phase)
+				if progress.Phase == "ram_offload" {
+					// The caller can start editing its next request between attempts.
+					request.ReferenceImages[0] = filepath.Join(dir, "next.png")
+				}
+			})
 			if err != nil || result.Path != request.OutputPath || result.Seed < 0 {
 				t.Fatalf("CPU recovery failed: %#v, %v", result, err)
 			}

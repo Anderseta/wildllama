@@ -3,11 +3,13 @@ package imagegen
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -102,6 +104,66 @@ func TestImportIntraVideo(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+func TestPrepareVideoSourcePublishesOnlyCompleteClips(t *testing.T) {
+	for _, name := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skip(name)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "input.mkv"), filepath.Join(dir, "ready.webm")
+	makeClip := func(frames int) {
+		t.Helper()
+		if err := mediaConvert(ctx, nil, "-y", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=24",
+			"-frames:v", strconv.Itoa(frames), "-c:v", "libvpx", "-g", "1", "-threads:v", "1", in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeClip(3)
+	if _, err := PrepareVideoSource(ctx, in, out, nil); err == nil {
+		t.Fatal("accepted fewer than five frames")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("failed preparation left artifacts: %v, %v", entries, err)
+	}
+	makeClip(6)
+	if _, err := PrepareVideoSource(ctx, in, out, func(int) { panic("progress failed") }); err == nil || !strings.Contains(err.Error(), "progress failed") {
+		t.Fatalf("expected progress callback error, got %v", err)
+	}
+	attempt, stop := context.WithCancel(ctx)
+	defer stop()
+	if _, err := PrepareVideoSource(attempt, in, out, func(int) { stop() }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancelled preparation, got %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("cancelled preparation left artifacts: %v, %v", entries, err)
+	}
+	if _, err := PrepareVideoSource(ctx, in, out, nil); err != nil {
+		t.Fatalf("could not retry preparation: %v", err)
+	}
+	if err := checkWebM(out, 6, 96, 64, true); err != nil {
+		t.Fatal(err)
+	}
+	conflict := filepath.Join(dir, "other.webm")
+	claimed := false
+	_, err := PrepareVideoSource(ctx, in, conflict, func(int) {
+		if !claimed {
+			claimed = true
+			if err := os.WriteFile(conflict, []byte("claimed"), 0600); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected concurrent publication conflict, got %v", err)
+	}
+	if data, err := os.ReadFile(conflict); err != nil || string(data) != "claimed" {
+		t.Fatalf("concurrent output changed: %q, %v", data, err)
 	}
 }
 
