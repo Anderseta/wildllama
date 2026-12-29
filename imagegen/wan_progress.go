@@ -16,6 +16,9 @@ type wanProgress struct {
 	vramShortfall, ramShortfall                            string
 	window, windows, windowStep, windowSteps, resumedUnits int
 	h3Block, h3Blocks                                      int
+	decodeStartBlock, previousGrid                         int
+	lastArea                                               videoArea
+	areaLabel                                              string
 	h3Input, h3Inputs                                      int
 	h3ExplicitBlocks                                       bool
 	motion                                                 bool
@@ -41,14 +44,72 @@ func (w *wanProgress) startH3(video VideoOptions, status RunnerStatus) {
 	w.motion = video.LongEnabled() && video.Long.Method == "motion"
 }
 
-func h3Pair(pair string) (n, total int, ok bool) {
+type videoArea struct {
+	decode                                    bool
+	block, blocks, tile, tiles, chunk, chunks int
+}
+
+// Native tile notices and progress bars often describe the same area.
+// Cache just the displayed counters, never the timing or work fraction.
+func (w *wanProgress) videoAreaLabel() string {
+	a := videoArea{decode: w.stage == "decode", block: w.h3Input, blocks: w.h3Inputs,
+		tile: min(w.tile+1, w.tiles), tiles: w.tiles, chunk: min(w.chunk+1, w.chunks), chunks: w.chunks}
+	if a.decode {
+		a.block, a.blocks = max(1, w.h3Block), w.h3Blocks
+	}
+	if a == w.lastArea && w.areaLabel != "" {
+		return w.areaLabel
+	}
+	var b strings.Builder
+	b.Grow(112)
+	switch {
+	case a.decode:
+		b.WriteString("Convertendo o vídeo em quadros com o VAE")
+	case a.blocks > 0:
+		b.WriteString("Codificando o vídeo de referência")
+	default:
+		b.WriteString("Codificando a referência com o VAE")
+	}
+	if a.blocks > 0 {
+		fmt.Fprintf(&b, " · bloco temporal %d/%d", a.block, a.blocks)
+	}
+	if a.tiles > 1 || a.blocks == 0 {
+		fmt.Fprintf(&b, " · área %d/%d", a.tile, a.tiles)
+	}
+	if a.chunks > 1 {
+		fmt.Fprintf(&b, " · bloco temporal %d/%d", a.chunk, a.chunks)
+	}
+	w.lastArea, w.areaLabel = a, b.String()
+	return w.areaLabel
+}
+
+func videoPair(pair string) (n, total int, ok bool) {
 	a, b, ok := strings.Cut(pair, "/")
 	if !ok || len(a) < 1 || len(a) > 9 || len(b) < 1 || len(b) > 9 || a[0] < '0' || b[0] < '0' {
 		return 0, 0, false
 	}
 	n, e1 := strconv.Atoi(a)
 	total, e2 := strconv.Atoi(b)
-	return n, total, e1 == nil && e2 == nil && n > 0 && n <= total
+	return n, total, e1 == nil && e2 == nil && total > 0 && n <= total
+}
+
+// Match the entire name before the first fraction. A malformed native
+// counter must not be replaced by an unrelated fraction in a log suffix.
+func nativeVideoCounter(message string) (string, int, int) {
+	slash := strings.IndexByte(message, '/')
+	if slash < 0 {
+		return "", 0, 0
+	}
+	space := strings.LastIndexByte(message[:slash], ' ')
+	if space < 0 {
+		return "", 0, 0
+	}
+	pair, _, _ := strings.Cut(message[space+1:], " ")
+	n, total, ok := videoPair(pair)
+	if !ok {
+		return "", 0, 0
+	}
+	return message[:space], n, total
 }
 
 func h3WindowStep(event string) (i, count, step, steps int, motion, ok bool) {
@@ -60,12 +121,12 @@ func h3WindowStep(event string) (i, count, step, steps int, motion, ok bool) {
 	if !found {
 		return
 	}
-	i, count, found = h3Pair(windows)
-	if !found || count > 500 {
+	i, count, found = videoPair(windows)
+	if !found || i == 0 || count > 500 {
 		return
 	}
-	step, steps, found = h3Pair(pair)
-	if !found {
+	step, steps, found = videoPair(pair)
+	if !found || step == 0 {
 		return
 	}
 	mode, _, _ = strings.Cut(mode, " ")
@@ -123,15 +184,32 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	steps = max(1, steps)
 	rawBar := strings.HasPrefix(line, "|") && !(strings.ContainsAny(line, "bB") && byteRatePattern.MatchString(line))
 	var n, total int
+	var counter string
 	window, isWindow := strings.CutPrefix(line, "wildvideo h3 window ")
-	if rawBar || event >= 0 && !isWindow {
+	if rawBar {
 		n, total = progressCounter(line)
 		if n > total {
 			return Progress{}, false
 		}
+	} else if event >= 0 && !isWindow {
+		counter, n, total = nativeVideoCounter(line[len("wildvideo "):])
 	}
 	switch {
-	case w.h3Blocks > 0 && strings.HasPrefix(line, "wildvideo h3 input "):
+	case counter == "segment" && w.stage == "sample":
+		if n == 0 && w.segments > 0 && w.segment == w.segments {
+			w.evaluation++
+		}
+		w.segment, w.segments = n, total
+	case counter == "tile" && (w.stage == "reference" || w.stage == "decode" || w.stage == "audio"):
+		w.previousGrid = 0
+		if w.h3Blocks > 0 && !w.h3ExplicitBlocks && n == 0 && w.stage != "reference" {
+			w.stage = "decode"
+			w.h3Block = min(w.h3Blocks, w.h3Block+1)
+		}
+		w.tile, w.tiles, w.chunk, w.chunks = n, total, 0, 0
+	case counter == "chunk" && (w.stage == "reference" || w.stage == "decode"):
+		w.chunk, w.chunks = n, total
+	case counter == "h3 input" && w.h3Blocks > 0:
 		if n < 1 || total > 4 || w.stage == "decode" || w.stage == "resume" {
 			return Progress{}, false
 		}
@@ -147,7 +225,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		w.high = max(w.high, 24)
 		return Progress{Phase: "encoding", Message: "Codificando o áudio do vídeo de referência",
 			VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
-	case strings.HasPrefix(line, "wildvideo h3 prompt "):
+	case counter == "h3 prompt":
 		if n < 1 || total > 500 || w.stage != "text" {
 			return Progress{}, false
 		}
@@ -175,10 +253,10 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		}
 		w.stage, w.window, w.windows, w.windowStep, w.windowSteps, w.motion = "sample", i, count, j, size, motion
 		w.segment, w.segments, w.evaluation = 0, 0, 0
-	case n > 0 && strings.Contains(line, "wildvideo saved step ") && (total == steps || w.motion && total == w.windows):
+	case counter == "saved step" && n > 0 && (total == steps || w.motion && total == w.windows):
 		w.savedStep = max(w.savedStep, n)
 		return Progress{}, false
-	case n > 0 && (total == steps || w.motion) && strings.Contains(line, "wildvideo resumed step "):
+	case counter == "resumed step" && n > 0 && (total == steps || w.motion):
 		w.resumedUnits = total
 		if w.stage == "resume" && n == total && w.h3Blocks > 0 {
 			w.resumedStep = n
@@ -233,40 +311,36 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	case w.h3Blocks > 0 && strings.Contains(line, "decoding audio latent completed"):
 		w.stage, w.tile, w.tiles, w.h3Block = "decode", 0, 1, 0
 		w.chunk, w.chunks = 0, 0
+		w.decodeSince, w.previousGrid, w.h3ExplicitBlocks = time.Time{}, 0, false
 	case strings.Contains(line, "generating latent video completed"):
 		w.stage, w.tile, w.tiles, w.chunk, w.chunks = "decode", 0, 1, 0, 0
 	case strings.Contains(line, "decode_first_stage completed"), strings.Contains(line, "save result video to"):
 		w.stage = "save"
-	case total > 0 && strings.Contains(line, "wildvideo segment ") && w.stage == "sample":
-		if n == 0 && w.segments > 0 && w.segment == w.segments {
-			w.evaluation++
+	case counter == "h3 block" && w.h3Blocks > 0 && n > 0 && (w.stage == "decode" || w.stage == "audio"):
+		// Chained spatial readback announces the next block before it
+		// prints the final bar for the previous grid (native patch 0131).
+		w.previousGrid = 0
+		if n == w.h3Block+1 && w.tiles > 1 && w.tile+1 == w.tiles {
+			w.previousGrid = w.tiles
 		}
-		w.segment, w.segments = n, total
-	case w.h3Blocks > 0 && total > 0 && n > 0 && strings.Contains(line, "wildvideo h3 block ") && (w.stage == "decode" || w.stage == "audio"):
-		// Spatial tiling can restart when a block needs smaller tiles. Only
-		// the decoder knows the temporal block, including during retries.
-		// Exclude decoder startup, which includes the VAE upload. Relearn
-		// timing when the native decoder restarts with a smaller tile size.
-		if n == 1 || n <= w.h3Block || total != w.h3Blocks {
+		// Exclude the initial VAE upload and relearn the timing when
+		// the decoder retries a block with a smaller spatial grid.
+		if n == 1 {
 			w.decodeSince = time.Time{}
-		}
-		if n == 2 {
-			w.decodeSince = time.Now()
+		} else if w.decodeSince.IsZero() || n <= w.h3Block || total != w.h3Blocks {
+			w.decodeSince, w.decodeStartBlock = time.Now(), n
 		}
 		w.h3ExplicitBlocks = true
 		w.stage, w.h3Block, w.h3Blocks = "decode", n, total
 		w.tile, w.tiles, w.chunk, w.chunks = 0, 1, 0, 0
-	case total > 0 && strings.Contains(line, "wildvideo tile ") && (w.stage == "reference" || w.stage == "decode" || w.stage == "audio"):
-		if w.h3Blocks > 0 && !w.h3ExplicitBlocks && n == 0 && w.stage != "reference" {
-			w.stage = "decode"
-			w.h3Block = min(w.h3Blocks, w.h3Block+1)
-		}
-		w.tile, w.tiles, w.chunk, w.chunks = n, total, 0, 0
-	case total > 0 && strings.Contains(line, "wildvideo chunk ") && (w.stage == "reference" || w.stage == "decode"):
-		w.chunk, w.chunks = n, total
 	case rawBar && total > 0 && w.stage == "sample" && w.windows == 0 && total == steps:
 		w.stepsDone, w.evaluation, w.segment, w.segments = n, 0, 0, 0
 	case rawBar && total > 0 && (w.stage == "reference" || w.stage == "decode"):
+		previous := w.previousGrid
+		w.previousGrid = 0
+		if n == total && total == previous {
+			return Progress{}, false
+		}
 		w.tile, w.tiles, w.chunk, w.chunks = n, total, 0, 0
 	default:
 		return Progress{}, false
@@ -286,35 +360,26 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		}
 	case "reference", "decode":
 		f := float64(w.tile) + float64(w.chunk)/float64(max(1, w.chunks))
-		p.Phase, p.Message, local = "encoding", "Codificando a referência com o VAE", 4+21*f/float64(w.tiles)
+		p.Phase, local = "encoding", 4+21*f/float64(w.tiles)
 		if w.stage == "decode" {
-			p.Phase, p.Message, local = "decoding", "Convertendo o vídeo em quadros com o VAE", 86+12*f/float64(w.tiles)
+			p.Phase, local = "decoding", 86+12*f/float64(w.tiles)
 		}
 		if w.stage == "reference" && w.h3Inputs > 0 {
 			fraction := (float64(w.h3Input-1) + f/float64(w.tiles)) / float64(w.h3Inputs)
 			local = 4 + 20*fraction
-			p.Message = fmt.Sprintf("Codificando o vídeo de referência · bloco temporal %d/%d", w.h3Input, w.h3Inputs)
 		}
 		if w.stage == "decode" && w.h3Blocks > 0 {
 			fraction := (float64(max(0, w.h3Block-1)) + f/float64(w.tiles)) / float64(w.h3Blocks)
 			local = 87 + 11*fraction
 			if !w.decodeSince.IsZero() {
 				elapsed := time.Since(w.decodeSince).Seconds()
-				done := float64(w.h3Block-2) + f/float64(w.tiles)
-				if remaining := float64(w.h3Blocks-1) - done; done >= 1 && remaining > 0 && elapsed >= 2 {
+				done := float64(w.h3Block-w.decodeStartBlock) + f/float64(w.tiles)
+				if remaining := float64(w.h3Blocks-w.decodeStartBlock+1) - done; done >= 1 && remaining > 0 && elapsed >= 2 {
 					p.VideoETASeconds = int(math.Ceil(elapsed / done * remaining))
 				}
 			}
-			p.Message += fmt.Sprintf(" · bloco temporal %d/%d", max(1, w.h3Block), w.h3Blocks)
 		}
-		// Decoder startup only declares the temporal block. The spatial
-		// grid arrives later and may change if the decoder retries.
-		if w.tiles > 1 || w.stage == "reference" && w.h3Inputs == 0 || w.stage == "decode" && w.h3Blocks == 0 {
-			p.Message += fmt.Sprintf(" · área %d/%d", min(w.tile+1, w.tiles), w.tiles)
-		}
-		if w.chunks > 1 {
-			p.Message += fmt.Sprintf(" · bloco temporal %d/%d", min(w.chunk+1, w.chunks), w.chunks)
-		}
+		p.Message = w.videoAreaLabel()
 	case "sample":
 		eval := min(float64(w.evaluations), float64(w.evaluation)+float64(w.segment)/float64(max(1, w.segments)))
 		f := min(1., (float64(w.stepsDone)+eval/float64(w.evaluations))/float64(steps))

@@ -157,6 +157,33 @@ func TestLiveProjectionPlanarRGBWithTrimmedTail(t *testing.T) {
 	require.Equal(t, want[:13*11*3], last.RGB)
 }
 
+func TestLiveProjectionLastVectorAndTail(t *testing.T) {
+	// An unpaired four-pixel vector, with zero to three scalar pixels.
+	for stride := 68; stride <= 71; stride++ {
+		data := make([]byte, projectionHeader+24*stride*4)
+		put := func(pos int, x float32) { binary.LittleEndian.PutUint32(data[pos:], math.Float32bits(x)) }
+		put(64+4*23*3, 1)
+		for i := range stride {
+			put(projectionHeader+4*(23*stride+i), float32(i-34)/36)
+		}
+		var dst [3 * 72]byte
+		for i := range dst {
+			dst[i] = 123
+		}
+		used := projectVideoBlocks(dst[:3*stride], data, stride)
+		if used == 0 {
+			t.Skip("portable projection")
+		}
+		require.Equal(t, 68, used)
+		for i := range used {
+			require.Equal(t, [3]byte{projectionByte(float32(i-34) / 36), 127, 127}, [3]byte(dst[i*3:]))
+		}
+		for _, b := range dst[3*used:] {
+			require.Equal(t, byte(123), b)
+		}
+	}
+}
+
 func BenchmarkLiveProjection(b *testing.B) {
 	data := make([]byte, projectionBytes)
 	projectionFixture(data, 48, 36, 12)
