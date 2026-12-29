@@ -10,14 +10,15 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 )
 
 const maxSafetensorsHeaderSize = 100 << 20
 
-// tensorInfo holds tensor metadata from safetensors headers.
-type tensorInfo struct {
+// TensorInfo holds tensor metadata from safetensors headers.
+type TensorInfo struct {
 	Dtype       string  `json:"dtype"`
 	Shape       []int32 `json:"shape"`
 	DataOffsets []int64 `json:"data_offsets"`
@@ -30,7 +31,7 @@ type TensorExtractor struct {
 	file       *os.File
 	fileSize   int64
 	dataOffset int64 // Start of tensor data region
-	header     map[string]tensorInfo
+	header     map[string]TensorInfo
 }
 
 // TensorData holds tensor metadata and a reader for its raw bytes.
@@ -64,44 +65,19 @@ func (td *TensorData) Reader() io.Reader {
 	return td.open()
 }
 
-// safetensorsHeader builds the JSON header for a minimal safetensors blob
-// containing a single tensor keyed by its name.
-func (td *TensorData) safetensorsHeader() []byte {
-	header := map[string]any{
-		td.Name: tensorInfo{
-			Dtype:       td.Dtype,
-			Shape:       td.Shape,
-			DataOffsets: []int64{0, td.Size},
-		},
-	}
-	headerJSON, _ := json.Marshal(header)
-
-	// Pad header to 8-byte alignment
-	padding := (8 - len(headerJSON)%8) % 8
-	headerJSON = append(headerJSON, bytes.Repeat([]byte(" "), padding)...)
-	return headerJSON
-}
-
-// SafetensorsReader returns a reader that outputs the tensor wrapped in
-// minimal safetensors format. This allows using mlx_load_safetensors on
-// individual tensor blobs for native zero-copy loading.
-// The tensor is keyed by its name in the safetensors header.
+// SafetensorsReader returns a reader that outputs a single tensor in the same
+// format used by packed expert banks, including scalar shape encoding.
 func (td *TensorData) SafetensorsReader() io.Reader {
-	headerJSON := td.safetensorsHeader()
-
-	// Build header with size prefix
-	headerBuf := new(bytes.Buffer)
-	binary.Write(headerBuf, binary.LittleEndian, uint64(len(headerJSON)))
-	headerBuf.Write(headerJSON)
-
-	// Return multi-reader: header + tensor data
-	return io.MultiReader(headerBuf, td.Reader())
+	return BuildPackedSafetensorsReader([]*TensorData{td})
 }
 
-// SafetensorsSize returns the total size of the safetensors-wrapped tensor.
+// SafetensorsSize returns the total wrapped size, or zero for invalid input.
 func (td *TensorData) SafetensorsSize() int64 {
-	headerJSON := td.safetensorsHeader()
-	return 8 + int64(len(headerJSON)) + td.Size
+	header, err := packedHeader([]*TensorData{td}, nil)
+	if err != nil {
+		return 0
+	}
+	return int64(len(header)) + td.Size
 }
 
 // NewTensorDataFromBytes creates a TensorData from raw tensor bytes.
@@ -230,40 +206,73 @@ func validateHeaderSize(headerSize uint64) error {
 // outputs a valid safetensors file containing multiple tensors and optional
 // metadata.
 func BuildPackedSafetensorsReaderWithMetadata(tensors []*TensorData, metadata map[string]string) io.Reader {
-	// Build the header with sequential data offsets
+	raw, err := packedHeader(tensors, metadata)
+	if err != nil {
+		return invalidTensorReader{err}
+	}
+	readers := make([]io.Reader, 1, 1+len(tensors))
+	readers[0] = bytes.NewReader(raw)
+	for _, td := range tensors {
+		readers = append(readers, td.Reader())
+	}
+	return io.MultiReader(readers...)
+}
+
+type invalidTensorReader struct{ err error }
+
+func (r invalidTensorReader) Read([]byte) (int, error) { return 0, r.err }
+
+// Validate transformed layouts before emitting any bytes. In particular,
+// duplicate keys used to overwrite an offset but leave both payloads behind.
+func packedHeader(tensors []*TensorData, metadata map[string]string) ([]byte, error) {
 	header := make(map[string]any, len(tensors)+1)
 	var offset int64
-	for _, td := range tensors {
-		header[td.Name] = tensorInfo{
-			Dtype:       td.Dtype,
-			Shape:       td.Shape,
-			DataOffsets: []int64{offset, offset + td.Size},
+	for i, td := range tensors {
+		if td == nil || td.open == nil {
+			return nil, fmt.Errorf("packed tensor %d has no data source", i)
 		}
-		offset += td.Size
+		if td.Name == "" || td.Name == "__metadata__" || !utf8.ValidString(td.Name) {
+			return nil, fmt.Errorf("invalid packed tensor name %q", td.Name)
+		}
+		if _, exists := header[td.Name]; exists {
+			return nil, fmt.Errorf("duplicate packed tensor %q", td.Name)
+		}
+		size, err := tensorByteSize(td.Dtype, td.Shape)
+		if err != nil {
+			return nil, fmt.Errorf("packed tensor %q: %w", td.Name, err)
+		}
+		if td.Size != size || size > maxInt64-offset {
+			return nil, fmt.Errorf("packed tensor %q has invalid extent: %d bytes at %d, layout requires %d", td.Name, td.Size, offset, size)
+		}
+		shape := td.Shape
+		if shape == nil {
+			shape = []int32{}
+		}
+		header[td.Name] = TensorInfo{Dtype: td.Dtype, Shape: shape, DataOffsets: []int64{offset, offset + size}}
+		offset += size
 	}
 	if len(metadata) > 0 {
 		header["__metadata__"] = metadata
 	}
-
-	headerJSON, _ := json.Marshal(header)
-
-	// Pad header to 8-byte alignment
-	padding := (8 - len(headerJSON)%8) % 8
-	headerJSON = append(headerJSON, bytes.Repeat([]byte(" "), padding)...)
-
-	// Build header with size prefix
-	headerBuf := new(bytes.Buffer)
-	binary.Write(headerBuf, binary.LittleEndian, uint64(len(headerJSON)))
-	headerBuf.Write(headerJSON)
-
-	// Build multi-reader: header + all tensor data readers
-	readers := make([]io.Reader, 0, 1+len(tensors))
-	readers = append(readers, headerBuf)
-	for _, td := range tensors {
-		readers = append(readers, td.Reader())
+	raw, err := json.Marshal(header)
+	if err != nil {
+		return nil, err
 	}
-
-	return io.MultiReader(readers...)
+	padding := (8 - len(raw)%8) % 8
+	n := len(raw) + padding
+	if err := validateHeaderSize(uint64(n)); err != nil {
+		return nil, err
+	}
+	if offset > maxInt64-int64(8+n) {
+		return nil, fmt.Errorf("packed tensor file exceeds maximum size")
+	}
+	b := make([]byte, 8+n)
+	binary.LittleEndian.PutUint64(b, uint64(n))
+	copy(b[8:], raw)
+	for i := 8 + len(raw); i < len(b); i++ {
+		b[i] = ' '
+	}
+	return b, nil
 }
 
 // OpenForExtraction opens a safetensors file for tensor extraction.
@@ -280,33 +289,8 @@ func OpenForExtraction(path string) (*TensorExtractor, error) {
 		return nil, err
 	}
 
-	var header map[string]tensorInfo
-	err = json.Unmarshal(headerBytes, &header)
-	if typeErr, ok := err.(*json.UnmarshalTypeError); ok {
-		// __metadata__ is a string dictionary. Its keys can legally be called
-		// "shape" or "data_offsets". Only retry if the type error came from
-		// that dictionary; real tensor descriptors must still decode strictly.
-		value, kind, end, lookupErr := jsonparser.Get(headerBytes, "__metadata__")
-		if lookupErr == nil && kind == jsonparser.Object && typeErr.Offset > int64(end-len(value)) && typeErr.Offset <= int64(end) {
-			// The header buffer belongs to this reader. Leave an empty object
-			// in place so even a large header needs no second byte buffer.
-			for i := 1; i < len(value)-1; i++ {
-				value[i] = ' '
-			}
-			err = json.Unmarshal(headerBytes, &header)
-		}
-	}
+	header, err := DecodeHeader(headerBytes, dataSize)
 	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("failed to parse header: %w", err)
-	}
-
-	if err := checkTensorNames(headerBytes, len(header)); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("invalid safetensors header: %w", err)
-	}
-	delete(header, "__metadata__")
-	if err := validateTensorHeader(header, dataSize); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -319,12 +303,47 @@ func OpenForExtraction(path string) (*TensorExtractor, error) {
 	}, nil
 }
 
+// DecodeHeader validates a safetensors JSON header against its payload length.
+// It leaves the supplied bytes unchanged and excludes __metadata__ from the result.
+func DecodeHeader(headerBytes []byte, dataSize int64) (map[string]TensorInfo, error) {
+	var header map[string]TensorInfo
+	err := json.Unmarshal(headerBytes, &header)
+	if typeErr, ok := err.(*json.UnmarshalTypeError); ok {
+		// __metadata__ is a string dictionary. Its keys can legally be called
+		// "shape" or "data_offsets". Only retry if the type error came from
+		// that dictionary; real tensor descriptors must still decode strictly.
+		value, kind, end, lookupErr := jsonparser.Get(headerBytes, "__metadata__")
+		if lookupErr == nil && kind == jsonparser.Object && typeErr.Offset > int64(end-len(value)) && typeErr.Offset <= int64(end) {
+			// Copy only on this unusual path. Callers may still need the
+			// original metadata to interpret an adapter.
+			headerBytes = bytes.Clone(headerBytes)
+			value = headerBytes[end-len(value) : end]
+			for i := 1; i < len(value)-1; i++ {
+				value[i] = ' '
+			}
+			err = json.Unmarshal(headerBytes, &header)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse header: %w", err)
+	}
+
+	if err := checkTensorNames(headerBytes, len(header)); err != nil {
+		return nil, fmt.Errorf("invalid safetensors header: %w", err)
+	}
+	delete(header, "__metadata__")
+	if err := validateTensorHeader(header, dataSize); err != nil {
+		return nil, err
+	}
+	return header, nil
+}
+
 type tensorRange struct {
 	name       string
 	start, end int64
 }
 
-func validateTensorHeader(header map[string]tensorInfo, dataSize int64) error {
+func validateTensorHeader(header map[string]TensorInfo, dataSize int64) error {
 	ranges := make([]tensorRange, 0, len(header))
 	for name, info := range header {
 		if name == "" {

@@ -1522,41 +1522,7 @@ func prepareLoRAs(ctx context.Context, loras []LoRA, jobDir string) (string, err
 		// streaming copy handles cross-volume profiles; it is job-local and never
 		// changes the original LoRA or quantized base model.
 		if err := os.Link(lora.Path, target); err != nil {
-			source, err := os.Open(lora.Path)
-			if err != nil {
-				return "", err
-			}
-			output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-			if err != nil {
-				source.Close()
-				return "", err
-			}
-			buffer := make([]byte, 1<<20)
-			for {
-				if err := ctx.Err(); err != nil {
-					source.Close()
-					output.Close()
-					return "", err
-				}
-				n, readErr := source.Read(buffer)
-				if n > 0 {
-					if _, err := output.Write(buffer[:n]); err != nil {
-						source.Close()
-						output.Close()
-						return "", err
-					}
-				}
-				if readErr == io.EOF {
-					break
-				}
-				if readErr != nil {
-					source.Close()
-					output.Close()
-					return "", readErr
-				}
-			}
-			source.Close()
-			if err := output.Close(); err != nil {
+			if err := copyJobLoRA(ctx, lora.Path, target); err != nil {
 				return "", err
 			}
 		}

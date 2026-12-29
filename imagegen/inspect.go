@@ -12,14 +12,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/buger/jsonparser"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/fs/safetensors"
 )
-
-type tensorDescriptor struct {
-	DType   string  `json:"dtype"`
-	Shape   []int64 `json:"shape"`
-	Offsets []int64 `json:"data_offsets"`
-}
 
 type inspectionKey struct{ path, role, stamp string }
 
@@ -98,6 +94,19 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 		if err != nil {
 			return result, fmt.Errorf("invalid image GGUF metadata: %w", err)
 		}
+		if metadata.NumTensors() == 0 || metadata.Uint("split.count") > 1 {
+			result.Hint = "Expected a complete single-file GGUF image component"
+			return result, nil
+		}
+		adapter := metadata.ExactKeyValue("adapter.type").String()
+		if role == "lora" && adapter != "lora" {
+			result.Hint = "GGUF file does not declare adapter.type=lora"
+			return result, nil
+		}
+		if role != "lora" && (metadata.Kind() == "adapter" || adapter != "") {
+			result.Hint = "A GGUF adapter cannot be used as a base image component"
+			return result, nil
+		}
 		patch, merger := false, false
 		for name, storage := range metadata.TensorTypes() {
 			result.TensorCount++
@@ -124,32 +133,15 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 	if _, err := io.ReadFull(f, header); err != nil {
 		return result, err
 	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(header, &raw); err != nil {
+	tensors, err := safetensors.DecodeHeader(header, info.Size()-8-int64(size))
+	if err != nil {
 		return result, err
 	}
-	if len(raw) > 65536 {
+	if len(tensors) > 65536 {
 		return result, errors.New("too many safetensors metadata entries")
 	}
-	tensors := map[string]tensorDescriptor{}
-	for name, value := range raw {
-		if name == "__metadata__" {
-			continue
-		}
-		var tensor tensorDescriptor
-		if err := json.Unmarshal(value, &tensor); err != nil {
-			return result, fmt.Errorf("invalid tensor %s: %w", name, err)
-		}
-		if len(tensor.Offsets) != 2 || tensor.Offsets[0] < 0 || tensor.Offsets[1] < tensor.Offsets[0] || tensor.Offsets[1] > info.Size()-8-int64(size) {
-			return result, errors.New("tensor offsets exceed local file")
-		}
-		for _, dimension := range tensor.Shape {
-			if dimension < 0 {
-				return result, errors.New("negative tensor dimension")
-			}
-		}
-		tensors[name] = tensor
-		result.DTypes[tensor.DType]++
+	for _, tensor := range tensors {
+		result.DTypes[tensor.Dtype]++
 		result.TensorCount++
 	}
 	if len(tensors) == 0 {
@@ -167,27 +159,27 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 	}
 	formats := map[string]bool{}
 	for name, tensor := range tensors {
-		switch tensor.DType {
+		switch tensor.Dtype {
 		case "F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "I32", "I64", "U8":
 		case "I8":
 		default:
-			result.Hint = "Unsupported safetensors dtype: " + tensor.DType
+			result.Hint = "Unsupported safetensors dtype: " + tensor.Dtype
 			return result, nil
 		}
-		if tensor.DType == "F8_E4M3" || tensor.DType == "F8_E5M2" {
+		if tensor.Dtype == "F8_E4M3" || tensor.Dtype == "F8_E5M2" {
 			formats["FP8"] = true
 		}
-		if tensor.DType != "I8" {
+		if tensor.Dtype != "I8" {
 			continue
 		}
 		base := strings.TrimSuffix(name, ".weight")
 		meta, ok := tensors[base+".comfy_quant"]
-		if !ok || meta.DType != "U8" || meta.Offsets[1]-meta.Offsets[0] > 65536 || meta.Offsets[1] == meta.Offsets[0] {
+		if !ok || meta.Dtype != "U8" || meta.DataOffsets[1]-meta.DataOffsets[0] > 65536 || meta.DataOffsets[1] == meta.DataOffsets[0] {
 			result.Hint = "I8 weights require recognized Comfy quantization metadata"
 			return result, nil
 		}
-		data := make([]byte, int(meta.Offsets[1]-meta.Offsets[0]))
-		if _, err := f.ReadAt(data, 8+int64(size)+meta.Offsets[0]); err != nil {
+		data := make([]byte, int(meta.DataOffsets[1]-meta.DataOffsets[0]))
+		if _, err := f.ReadAt(data, 8+int64(size)+meta.DataOffsets[0]); err != nil {
 			return result, err
 		}
 		var quant struct {
@@ -204,7 +196,7 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 			for g > 1 && g%4 == 0 {
 				g /= 4
 			}
-			if g != 1 || quant.Group <= 0 || len(tensor.Shape) < 2 || tensor.Shape[len(tensor.Shape)-1]%quant.Group != 0 {
+			if g != 1 || quant.Group <= 0 || len(tensor.Shape) < 2 || int64(tensor.Shape[len(tensor.Shape)-1])%quant.Group != 0 {
 				result.Hint = "Unsupported ConvRot group shape"
 				return result, nil
 			}
@@ -213,7 +205,7 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 			formats["INT8 tensorwise"] = true
 		}
 		scale, ok := tensors[base+".weight_scale"]
-		if !ok || scale.DType != "F32" {
+		if !ok || scale.Dtype != "F32" {
 			result.Hint = "Packed I8 weights require F32 weight_scale"
 			return result, nil
 		}
@@ -227,30 +219,38 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 			Version int                        `json:"format_version"`
 			Modules map[string]json.RawMessage `json:"modules"`
 		}
-		result.MOSSEdit = json.Unmarshal(raw["__metadata__"], &metadata) == nil &&
+		raw, _, _, _ := jsonparser.Get(header, "__metadata__")
+		result.MOSSEdit = json.Unmarshal(raw, &metadata) == nil &&
 			json.Unmarshal([]byte(metadata.AdapterConfig), &mossConfig) == nil &&
 			mossConfig.Format == "moss-edit-lora" && mossConfig.Version == 1 && len(mossConfig.Modules) > 0
-		pairs := 0
+		pairs, up := 0, 0
 		for name, a := range tensors {
 			var bName string
 			switch {
-			case strings.Contains(name, ".lora_A.default.weight"):
-				bName = strings.Replace(name, ".lora_A.default.weight", ".lora_B.default.weight", 1)
-			case strings.Contains(name, ".lora_A.weight"):
-				bName = strings.Replace(name, ".lora_A.weight", ".lora_B.weight", 1)
-			case strings.Contains(name, ".lora_down.weight"):
-				bName = strings.Replace(name, ".lora_down.weight", ".lora_up.weight", 1)
+			case strings.HasSuffix(name, ".lora_A.default.weight"):
+				bName = strings.TrimSuffix(name, ".lora_A.default.weight") + ".lora_B.default.weight"
+			case strings.HasSuffix(name, ".lora_A.weight"):
+				bName = strings.TrimSuffix(name, ".lora_A.weight") + ".lora_B.weight"
+			case strings.HasSuffix(name, ".lora_down.weight"):
+				bName = strings.TrimSuffix(name, ".lora_down.weight") + ".lora_up.weight"
 			case result.MOSSEdit && strings.HasSuffix(name, ".lora_A"):
 				bName = strings.TrimSuffix(name, ".lora_A") + ".lora_B"
+			case strings.HasSuffix(name, ".lora_B.default.weight"), strings.HasSuffix(name, ".lora_B.weight"), strings.HasSuffix(name, ".lora_up.weight"), result.MOSSEdit && strings.HasSuffix(name, ".lora_B"):
+				up++
+				continue
 			default:
 				continue
 			}
 			b, ok := tensors[bName]
-			if !ok || len(a.Shape) != 2 || len(b.Shape) != 2 || a.Shape[0] <= 0 || a.Shape[0] != b.Shape[1] {
+			if !ok || len(a.Shape) != 2 || len(b.Shape) != 2 || a.Shape[0] <= 0 || a.Shape[1] <= 0 || b.Shape[0] <= 0 || a.Shape[0] != b.Shape[1] {
 				result.Hint = "LoRA factor pair is missing or has incompatible rank"
 				return result, nil
 			}
 			pairs++
+		}
+		if pairs != up {
+			result.Hint = "LoRA has unpaired output factors"
+			return result, nil
 		}
 		if pairs == 0 {
 			result.Compatibility = "conversion_required"

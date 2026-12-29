@@ -12,6 +12,12 @@ import (
 	"time"
 )
 
+type tensorDescriptor struct {
+	DType   string  `json:"dtype"`
+	Shape   []int64 `json:"shape"`
+	Offsets []int64 `json:"data_offsets"`
+}
+
 type fixtureTensor struct {
 	name, dtype string
 	shape       []int64
@@ -131,9 +137,13 @@ func TestInspectionCacheInvalidationAndOwnership(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "encoder.safetensors")
 	makeFixture := func(path, dtype string) {
+		count := int64(1)
+		if dtype == "F16" {
+			count = 2
+		}
 		writeSafeFixture(t, path, []fixtureTensor{
-			{"visual.patch_embed", dtype, []int64{1}, []byte{0, 0}},
-			{"visual.merger.linear_fc2", dtype, []int64{1}, []byte{0, 0}},
+			{"visual.patch_embed", dtype, []int64{count}, make([]byte, 4)},
+			{"visual.merger.linear_fc2", dtype, []int64{count}, make([]byte, 4)},
 		})
 	}
 	makeFixture(path, "F16")

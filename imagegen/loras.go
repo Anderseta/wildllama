@@ -2,7 +2,6 @@ package imagegen
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,7 @@ import (
 )
 
 const loraManifestName = "wildimage-lora.json"
+const maxLoRARecordSize = 64 << 10
 
 type LoRAAsset struct {
 	ID       string `json:"id"`
@@ -67,6 +67,61 @@ func prepareRunnerLoRAs(ctx context.Context, loras []LoRA, modelsDir, jobDir str
 	}
 	tags, err := prepareLoRAs(ctx, loras, jobDir)
 	return tags, nil, err
+}
+
+// A cross-volume adapter can be larger than the image itself. Reserve space
+// for the copy and reject replacements before the runner consumes its alias.
+func copyJobLoRA(ctx context.Context, path, target string) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source, info, err := openModelFile(path)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	if err := CheckDiskSpace(ctx, target, info.Size()); err != nil {
+		return err
+	}
+	stamp, reliable := conditioningFileStamp(source, info)
+	output, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := output.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			os.Remove(target)
+		}
+	}()
+	buf := make([]byte, min(1<<20, info.Size()))
+	for left := info.Size(); left > 0; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := io.ReadFull(source, buf[:min(int64(len(buf)), left)])
+		if err != nil {
+			return err
+		}
+		if _, err := output.Write(buf[:n]); err != nil {
+			return err
+		}
+		left -= int64(n)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	after, ok := conditioningFileStamp(source, current)
+	if !os.SameFile(info, current) || current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) || reliable && (!ok || after != stamp) {
+		return errors.New("LoRA changed while preparing the job")
+	}
+	return nil
 }
 
 // WithDownloadToken carries an ephemeral HF credential; it is never placed in
@@ -183,15 +238,6 @@ func installLoRA(ctx context.Context, modelsDir string, c Component, progress fu
 		asset.Error = inspection.Hint
 		return asset, errors.New(inspection.Hint)
 	}
-	if ext == ".gguf" {
-		if ok, err := ggufLoRAMetadata(component.Path); err != nil || !ok {
-			if err == nil {
-				err = errors.New("GGUF file does not declare adapter.type=lora")
-			}
-			asset.Error = err.Error()
-			return asset, err
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return asset, err
 	}
@@ -219,6 +265,9 @@ func writeLoRAAsset(path string, asset LoRAAsset) error {
 	data, err := json.MarshalIndent(asset, "", "  ")
 	if err != nil {
 		return err
+	}
+	if len(data) > maxLoRARecordSize {
+		return errors.New("LoRA record exceeds 64 KiB")
 	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".lora-record-")
 	if err != nil {
@@ -260,16 +309,20 @@ func LoRALibrary(modelsDir string) ([]LoRAAsset, error) {
 		if err != nil {
 			continue
 		}
-		var asset LoRAAsset
-		err = json.NewDecoder(io.LimitReader(file, 65536)).Decode(&asset)
+		data, err := io.ReadAll(io.LimitReader(file, maxLoRARecordSize+1))
 		file.Close()
-		if err != nil {
+		var asset LoRAAsset
+		if err != nil || len(data) > maxLoRARecordSize || json.Unmarshal(data, &asset) != nil {
 			continue
 		}
-		if asset.ID != entry.Name() || len(asset.ID) != 64 {
+		ext := strings.ToLower(filepath.Ext(asset.Filename))
+		if asset.ID != entry.Name() || len(asset.ID) != 64 || !strings.EqualFold(asset.SHA256, asset.ID) || asset.Size <= 0 || (ext != ".gguf" && ext != ".safetensors") {
 			continue
 		}
-		expected := filepath.Join(library, entry.Name(), "adapter"+strings.ToLower(filepath.Ext(asset.Filename)))
+		if _, err := hex.DecodeString(asset.ID); err != nil {
+			continue
+		}
+		expected := filepath.Join(library, entry.Name(), "adapter"+ext)
 		if filepath.Clean(expected) != filepath.Clean(asset.Path) {
 			continue
 		}
@@ -285,101 +338,7 @@ func LoRALibrary(modelsDir string) ([]LoRAAsset, error) {
 			asset.Ready = true
 			asset.MOSSEdit = inspection.MOSSEdit
 		}
-		if asset.Ready && strings.EqualFold(filepath.Ext(asset.Path), ".gguf") {
-			if ok, err := ggufLoRAMetadata(asset.Path); err != nil || !ok {
-				asset.Ready = false
-				asset.Error = "GGUF LoRA adapter metadata is invalid"
-			}
-		}
 		assets = append(assets, asset)
 	}
 	return assets, nil
-}
-
-func ggufLoRAMetadata(path string) (bool, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return false, err
-	}
-	defer file.Close()
-	r := io.LimitReader(file, 16<<20)
-	var header struct {
-		Magic   [4]byte
-		Version uint32
-		Tensors uint64
-		Keys    uint64
-	}
-	if err := binary.Read(r, binary.LittleEndian, &header); err != nil {
-		return false, err
-	}
-	if string(header.Magic[:]) != "GGUF" || (header.Version != 2 && header.Version != 3) || header.Keys > 65536 {
-		return false, errors.New("invalid GGUF adapter metadata")
-	}
-	readString := func() (string, error) {
-		var n uint64
-		if err := binary.Read(r, binary.LittleEndian, &n); err != nil {
-			return "", err
-		}
-		if n > 16<<20 {
-			return "", errors.New("GGUF metadata string exceeds limit")
-		}
-		data := make([]byte, int(n))
-		_, err := io.ReadFull(r, data)
-		return string(data), err
-	}
-	var skip func(uint32) error
-	skip = func(kind uint32) error {
-		width := map[uint32]int64{0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-		if n, ok := width[kind]; ok {
-			_, err := io.CopyN(io.Discard, r, n)
-			return err
-		}
-		if kind == 8 {
-			_, err := readString()
-			return err
-		}
-		if kind == 9 {
-			var element uint32
-			var count uint64
-			if err := binary.Read(r, binary.LittleEndian, &element); err != nil {
-				return err
-			}
-			if err := binary.Read(r, binary.LittleEndian, &count); err != nil {
-				return err
-			}
-			if count > 65536 || element == 9 {
-				return errors.New("unsupported GGUF metadata array")
-			}
-			for range count {
-				if err := skip(element); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		return errors.New("unsupported GGUF metadata type")
-	}
-	adapter := false
-	for range header.Keys {
-		key, err := readString()
-		if err != nil {
-			return false, err
-		}
-		var kind uint32
-		if err := binary.Read(r, binary.LittleEndian, &kind); err != nil {
-			return false, err
-		}
-		if kind == 8 {
-			value, err := readString()
-			if err != nil {
-				return false, err
-			}
-			if key == "adapter.type" && value == "lora" {
-				adapter = true
-			}
-		} else if err := skip(kind); err != nil {
-			return false, err
-		}
-	}
-	return adapter, nil
 }

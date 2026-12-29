@@ -22,7 +22,7 @@ func createTestSafetensors(t *testing.T, path string, tensors map[string]struct 
 ) {
 	t.Helper()
 
-	header := make(map[string]tensorInfo)
+	header := make(map[string]TensorInfo)
 	var offset int
 	var allData []byte
 
@@ -35,7 +35,7 @@ func createTestSafetensors(t *testing.T, path string, tensors map[string]struct 
 
 	for _, name := range names {
 		info := tensors[name]
-		header[name] = tensorInfo{
+		header[name] = TensorInfo{
 			Dtype:       info.dtype,
 			Shape:       info.shape,
 			DataOffsets: []int64{int64(offset), int64(offset + len(info.data))},
@@ -135,7 +135,7 @@ func TestFileReaderPreservesValidatedExtent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "weights.safetensors")
 	createRawSafetensors(t, path, map[string]any{
 		"__metadata__": map[string]string{"shape": "producer shape"},
-		"a":            tensorInfo{"U8", []int32{4}, []int64{0, 4}},
+		"a":            TensorInfo{"U8", []int32{4}, []int64{0, 4}},
 	}, []byte{1, 2, 3, 4})
 	want, err := os.ReadFile(path)
 	if err != nil {
@@ -239,7 +239,7 @@ func TestOpenForExtractionRejectsInvalidTensorMetadata(t *testing.T) {
 		},
 		{
 			name: "negative offset",
-			header: map[string]any{"weight": tensorInfo{
+			header: map[string]any{"weight": TensorInfo{
 				Dtype: "F32", Shape: []int32{1}, DataOffsets: []int64{-1, 4},
 			}},
 			data: make([]byte, 4),
@@ -247,7 +247,7 @@ func TestOpenForExtractionRejectsInvalidTensorMetadata(t *testing.T) {
 		},
 		{
 			name: "reversed offsets",
-			header: map[string]any{"weight": tensorInfo{
+			header: map[string]any{"weight": TensorInfo{
 				Dtype: "F32", Shape: []int32{1}, DataOffsets: []int64{4, 0},
 			}},
 			data: make([]byte, 4),
@@ -255,7 +255,7 @@ func TestOpenForExtractionRejectsInvalidTensorMetadata(t *testing.T) {
 		},
 		{
 			name: "offset beyond file",
-			header: map[string]any{"weight": tensorInfo{
+			header: map[string]any{"weight": TensorInfo{
 				Dtype: "F32", Shape: []int32{2}, DataOffsets: []int64{0, 8},
 			}},
 			data: make([]byte, 4),
@@ -263,7 +263,7 @@ func TestOpenForExtractionRejectsInvalidTensorMetadata(t *testing.T) {
 		},
 		{
 			name: "unsupported dtype",
-			header: map[string]any{"weight": tensorInfo{
+			header: map[string]any{"weight": TensorInfo{
 				Dtype: "BAD", Shape: []int32{4}, DataOffsets: []int64{0, 4},
 			}},
 			data: make([]byte, 4),
@@ -271,7 +271,7 @@ func TestOpenForExtractionRejectsInvalidTensorMetadata(t *testing.T) {
 		},
 		{
 			name: "negative shape",
-			header: map[string]any{"weight": tensorInfo{
+			header: map[string]any{"weight": TensorInfo{
 				Dtype: "F32", Shape: []int32{-1}, DataOffsets: []int64{0, 0},
 			}},
 			data: nil,
@@ -279,7 +279,7 @@ func TestOpenForExtractionRejectsInvalidTensorMetadata(t *testing.T) {
 		},
 		{
 			name: "shape byte mismatch",
-			header: map[string]any{"weight": tensorInfo{
+			header: map[string]any{"weight": TensorInfo{
 				Dtype: "F32", Shape: []int32{2}, DataOffsets: []int64{0, 4},
 			}},
 			data: make([]byte, 4),
@@ -288,8 +288,8 @@ func TestOpenForExtractionRejectsInvalidTensorMetadata(t *testing.T) {
 		{
 			name: "overlapping offsets",
 			header: map[string]any{
-				"a": tensorInfo{Dtype: "F32", Shape: []int32{1}, DataOffsets: []int64{0, 4}},
-				"b": tensorInfo{Dtype: "F32", Shape: []int32{1}, DataOffsets: []int64{2, 6}},
+				"a": TensorInfo{Dtype: "F32", Shape: []int32{1}, DataOffsets: []int64{0, 4}},
+				"b": TensorInfo{Dtype: "F32", Shape: []int32{1}, DataOffsets: []int64{2, 6}},
 			},
 			data: make([]byte, 6),
 			want: "overlap",
@@ -459,6 +459,35 @@ func TestNewTensorDataFromBytes(t *testing.T) {
 	}
 }
 
+func TestPackedTensorRejectsAmbiguousOrInconsistentOutputs(t *testing.T) {
+	td := NewTensorDataFromBytes("w", "U8", []int32{2}, []byte{1, 2})
+	for name, tensors := range map[string][]*TensorData{
+		"duplicate":    {td, td.WithName("w")},
+		"reserved":     {td.WithName("__metadata__")},
+		"empty name":   {td.WithName("")},
+		"invalid text": {td.WithName("\xff")},
+		"short tensor": {NewTensorDataFromBytes("w", "F32", []int32{2}, []byte{1, 2})},
+		"oversized":    {NewTensorDataFromBytes("w", "U8", []int32{1}, []byte{1, 2})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := BuildPackedSafetensorsReaderWithMetadata(tensors, map[string]string{"format": "test"})
+			if b, err := io.ReadAll(r); err == nil || len(b) != 0 {
+				t.Fatalf("wrote %d bytes, err %v", len(b), err)
+			}
+		})
+	}
+}
+
+func TestPackedScalarUsesEmptyShape(t *testing.T) {
+	td := NewTensorDataFromBytes("scale", "F32", nil, make([]byte, 4))
+	for _, r := range []io.Reader{td.SafetensorsReader(), BuildPackedSafetensorsReader([]*TensorData{td})} {
+		b, err := io.ReadAll(r)
+		if err != nil || int64(len(b)) != td.SafetensorsSize() || !bytes.Contains(b, []byte(`"shape":[]`)) {
+			t.Fatalf("invalid scalar blob %q, %v", b, err)
+		}
+	}
+}
+
 func TestBuildPackedSafetensorsReader(t *testing.T) {
 	data1 := []byte{1, 2, 3, 4}
 	data2 := []byte{5, 6, 7, 8, 9, 10, 11, 12}
@@ -479,7 +508,7 @@ func TestBuildPackedSafetensorsReader(t *testing.T) {
 	}
 
 	headerJSON := packedBytes[8 : 8+headerSize]
-	var header map[string]tensorInfo
+	var header map[string]TensorInfo
 	if err := json.Unmarshal(headerJSON, &header); err != nil {
 		t.Fatalf("failed to parse header: %v", err)
 	}
@@ -563,7 +592,7 @@ func TestStackedAndRenamedTensorReadersAreIndependent(t *testing.T) {
 
 func TestStackedFileTensorReportsTruncation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "weights.safetensors")
-	createRawSafetensors(t, path, map[string]any{"a": tensorInfo{"U8", []int32{4}, []int64{0, 4}}}, []byte{1, 2, 3, 4})
+	createRawSafetensors(t, path, map[string]any{"a": TensorInfo{"U8", []int32{4}, []int64{0, 4}}}, []byte{1, 2, 3, 4})
 	extractor, err := OpenForExtraction(path)
 	if err != nil {
 		t.Fatal(err)
@@ -711,7 +740,7 @@ func TestOpenForExtraction_MetadataIgnored(t *testing.T) {
 	// Manually create a safetensors file with __metadata__
 	header := map[string]any{
 		"__metadata__": map[string]string{"format": "pt", "shape": "original shape", "data_offsets": "producer information"},
-		"weight": tensorInfo{
+		"weight": TensorInfo{
 			Dtype:       "F32",
 			Shape:       []int32{2},
 			DataOffsets: []int64{0, 8},
