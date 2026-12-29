@@ -13,6 +13,27 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+func TestPrefillStateFollowsNativeLaunch(t *testing.T) {
+	launch := llamaServerLaunchConfig{opts: api.DefaultOptions()}
+	launch.opts.NumBatch = 0
+	launch.opts.RunnerEnv = map[string]string{"LLAMA_ARG_BATCH": "2048", "LLAMA_ARG_UBATCH": "256"}
+	r := &llamaServerRunner{launch: launch}
+	if got := r.PrefillState(); got != (PrefillState{Microbatch: 256}) {
+		t.Fatalf("native environment lost: %+v", got)
+	}
+	r.launch.opts.NumBatch = 32
+	r.launch.opts.NumUbatch = 64
+	r.launch.opts.HostKVRecovery = true
+	r.launch.opts.OriginalUbatch = new(int)
+	if got := r.PrefillState(); got != (PrefillState{Microbatch: 32, HostKV: true, Reduced: true}) {
+		t.Fatalf("launch limits lost: %+v", got)
+	}
+	r.launch.decision = true
+	if r.PrefillState().Microbatch != 0 {
+		t.Fatal("whole-prompt model cannot shrink the microbatch")
+	}
+}
+
 func TestRuntimeMemoryErrorsAreFramedAndRequestScoped(t *testing.T) {
 	status := NewStatusWriter(io.Discard)
 	runner := &llamaServerRunner{status: status}

@@ -30,6 +30,9 @@ func TestHostKVReplayStopsAtFirstModelOutput(t *testing.T) {
 		{"content", llm.ChatResponse{Message: api.Message{Content: "partial"}}, false},
 		{"tool", llm.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{{}}}}, false},
 		{"thinking", llm.ChatResponse{Message: api.Message{Thinking: "partial"}}, false},
+		{"generation", llm.ChatResponse{PromptProgress: &api.PromptProgress{}, GenerationProgress: &api.GenerationProgress{}}, false},
+		{"sampled", llm.ChatResponse{PromptProgress: &api.PromptProgress{}, EvalCount: 1}, false},
+		{"probabilities", llm.ChatResponse{PromptProgress: &api.PromptProgress{}, Logprobs: []llm.Logprob{{}}}, false},
 		{"done", llm.ChatResponse{Done: true}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -82,11 +85,11 @@ func TestPrefillRecoveryUsesSmallerWorkspaceWhenWholeCacheCannotFit(t *testing.T
 		"Out of memory while expanding KV cache within GPU and host memory budgets.",
 		"chat stream ended without a completion marker: CUDA error: out of memory",
 	} {
-		next, ok := prefillMemoryRecovery(opts, errors.New(message), mem, system, "")
+		next, ok := prefillMemoryRecovery(opts, errors.New(message), mem, system, "", llm.PrefillState{Microbatch: 256})
 		if !ok || next.NumCtx != opts.NumCtx || next.NumBatch != 512 || next.NumUbatch != 64 || next.HostKVRecovery || *next.OriginalUbatch != 256 {
 			t.Fatalf("%s: invalid bounded recovery %+v", message, next.Runner)
 		}
-		if _, again := prefillMemoryRecovery(next, errors.New(message), mem, system, ""); again {
+		if _, again := prefillMemoryRecovery(next, errors.New(message), mem, system, "", llm.PrefillState{Microbatch: 64, Reduced: true}); again {
 			t.Fatal("same failed fallback must not repeat")
 		}
 		model := &Model{}
@@ -101,8 +104,53 @@ func TestPrefillRecoveryUsesSmallerWorkspaceWhenWholeCacheCannotFit(t *testing.T
 			t.Fatal("different profile reused fallback")
 		}
 	}
-	if _, ok := prefillMemoryRecovery(opts, errors.New("model compute failed: Compute error."), mem, system, ""); ok {
+	if _, ok := prefillMemoryRecovery(opts, errors.New("model compute failed: Compute error."), mem, system, "", llm.PrefillState{Microbatch: 256}); ok {
 		t.Fatal("unrelated compute error replayed")
+	}
+}
+
+func TestPrefillRecoveryPreservesLivePlacementAcrossTurns(t *testing.T) {
+	opts := api.DefaultOptions()
+	opts.NumCtx, opts.NumBatch, opts.NumUbatch = 65536, 512, 0
+	mem := api.RuntimeMemory{GPU: api.RuntimeMemoryBuffers{KVBytes: 1 << 30}, KVCapacityBytes: 2 << 30}
+	system := ml.SystemInfo{FreeMemory: 12 << 30}
+	kv := errors.New("KV growth: cannot commit 10240 cells within GPU and host memory budgets")
+	const warning = "KV growth: keeping 128 MiB for measured transient allocations\n"
+	for _, message := range []string{
+		"GPU memory budget exhausted while growing compute pool",
+		"GPU memory budget exhausted while growing CUDA VMM compute pool",
+		warning + "CUDA compute pool exhausted its device and host memory budgets",
+	} {
+		err := errors.New(message)
+		for _, onHost := range []bool{true, false} {
+			live := llm.PrefillState{Microbatch: 512, HostKV: onHost}
+			next, ok := prefillMemoryRecovery(opts, err, mem, system, "", live)
+			if !ok || next.HostKVRecovery != onHost || next.NumUbatch != 64 || next.NumCtx != opts.NumCtx || next.OriginalUbatch == nil || *next.OriginalUbatch != 0 {
+				t.Fatalf("compute fallback changed placement or context: %s %+v", message, next.Runner)
+			}
+			live.Microbatch, live.Reduced = 64, true
+			if _, ok := prefillMemoryRecovery(opts, err, mem, system, "", live); ok {
+				t.Fatal("follow-up with original profile retried an identical layout")
+			}
+		}
+	}
+	live := llm.PrefillState{Microbatch: 64, Reduced: true}
+	if _, ok := prefillMemoryRecovery(opts, kv, mem, system, "1024", live); ok {
+		t.Fatal("recovery exceeded host limit")
+	}
+	next, ok := prefillMemoryRecovery(opts, kv, mem, system, "2048", live)
+	if !ok || !next.HostKVRecovery || next.NumUbatch != 64 || next.OriginalUbatch == nil || *next.OriginalUbatch != 0 {
+		t.Fatalf("KV fallback lost previous microbatch reduction: %+v", next.Runner)
+	}
+	model := &Model{}
+	r := &runnerRef{Options: &next, llama: &kvTestRunner{}}
+	r.model.Store(model)
+	if !r.matchesRequestLocked(&LlmRequest{model: model, opts: opts}) {
+		t.Fatal("unchanged profile did not reuse combined recovery")
+	}
+	live.HostKV = true
+	if _, ok := prefillMemoryRecovery(opts, kv, mem, system, "2048", live); ok {
+		t.Fatal("exhausted both recovery options")
 	}
 }
 

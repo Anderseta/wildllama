@@ -8,6 +8,24 @@ type RuntimeMemoryReporter interface {
 	RuntimeMemory() api.RuntimeMemory
 }
 
+// PrefillState describes the loaded runner. A follow-up request can use a
+// recovered runner even though its profile still has the original settings.
+type PrefillState struct {
+	Microbatch int
+	HostKV     bool
+	Reduced    bool
+}
+
+func (s *llamaServerRunner) PrefillState() PrefillState {
+	opts := s.launch.opts
+	state := PrefillState{HostKV: opts.HostKVRecovery, Reduced: opts.OriginalUbatch != nil}
+	// Only causal generation can shrink its physical batch independently.
+	if !s.launch.decision && !s.launch.embedding {
+		state.Microbatch = physicalGenerationBatch(opts)
+	}
+	return state
+}
+
 // Rebuild this summary only when native buffers change. Reading the live
 // target KV commitment must never overwrite the startup or draft banks.
 type bufferTotals struct {

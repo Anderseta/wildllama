@@ -52,7 +52,10 @@ func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Dura
 			return nil, err
 		}
 		policy, policyErr := api.ResolveGPUExecution(*opts)
-		reporter, ok := current.(llm.RuntimeMemoryReporter)
+		reporter, ok := current.(interface {
+			llm.RuntimeMemoryReporter
+			PrefillState() llm.PrefillState
+		})
 		limit, specified := opts.RunnerEnv["WILDLLAMA_KV_HOST_MIB"]
 		if !specified {
 			limit = os.Getenv("WILDLLAMA_KV_HOST_MIB")
@@ -60,7 +63,7 @@ func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Dura
 		if policyErr != nil || policy.Exclusive || !ok {
 			return nil, err
 		}
-		fallback, changed := prefillMemoryRecovery(*opts, err, reporter.RuntimeMemory(), s.sched.getSystemInfoFn(), limit)
+		fallback, changed := prefillMemoryRecovery(*opts, err, reporter.RuntimeMemory(), s.sched.getSystemInfoFn(), limit, reporter.PrefillState())
 		if !changed {
 			return nil, err
 		}
@@ -82,29 +85,37 @@ func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Dura
 	}
 }
 
-func prefillMemoryRecovery(opts api.Options, err error, mem api.RuntimeMemory, system ml.SystemInfo, limit string) (api.Options, bool) {
+func prefillMemoryRecovery(opts api.Options, err error, mem api.RuntimeMemory, system ml.SystemInfo, limit string, live llm.PrefillState) (api.Options, bool) {
 	if opts.HostKVRecovery || opts.OriginalUbatch != nil || !llm.IsOutOfMemory(err) {
 		return opts, false
 	}
 	msg := strings.ToLower(err.Error())
-	kv := strings.Contains(msg, "kv growth: cannot commit ") || strings.Contains(msg, "kv growth: keeping ") || strings.Contains(msg, "out of memory while expanding kv")
-	cuda := strings.Contains(msg, "cuda error: out of memory") || strings.Contains(msg, "cuda compute pool exhausted")
+	pool := strings.Contains(msg, "cuda compute pool exhausted") ||
+		strings.Contains(msg, "gpu memory budget exhausted while growing compute pool") ||
+		strings.Contains(msg, "gpu memory budget exhausted while growing cuda vmm compute pool")
+	kv := strings.Contains(msg, "kv growth: cannot commit ") || strings.Contains(msg, "out of memory while expanding kv") ||
+		!pool && strings.Contains(msg, "kv growth: keeping ")
+	cuda := pool || strings.Contains(msg, "cuda error: out of memory")
 	if !kv && !cuda {
 		return opts, false
 	}
-	if kv && hostKVFits(mem, system, limit) {
+	// Preserve the previous turn's recovery when a different resource runs
+	// out. Never release the runner just to request the same layout again.
+	if kv && !live.HostKV && hostKVFits(mem, system, limit) {
+		if live.Reduced {
+			original := opts.NumUbatch
+			opts.OriginalUbatch = &original
+			opts.NumUbatch = live.Microbatch
+		}
 		opts.HostKVRecovery = true
 		return opts, true
 	}
 	// The host-only cache reserves the full context. When that would not fit,
 	// keep the incremental GPU/RAM placement and free prompt workspace instead.
-	width := opts.NumBatch
-	if opts.NumUbatch > 0 && (width <= 0 || opts.NumUbatch < width) {
-		width = opts.NumUbatch
-	}
-	if width <= 64 || mem.KVCommitted == nil && !mem.KVGrowthObserved && mem.GPU.KVBytes == 0 {
+	if live.Reduced || live.Microbatch <= 64 || mem.KVCommitted == nil && !mem.KVGrowthObserved && mem.GPU.KVBytes == 0 && !live.HostKV {
 		return opts, false
 	}
+	opts.HostKVRecovery = live.HostKV
 	original := opts.NumUbatch
 	opts.OriginalUbatch = &original
 	opts.NumUbatch = 64
