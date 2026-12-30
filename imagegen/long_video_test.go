@@ -410,6 +410,21 @@ func longVideoEngine(t *testing.T) (*Engine, Profile, Request, string) {
 	return engine, p, r, log
 }
 
+func TestMiniMaxCancellationAtStartAvoidsChild(t *testing.T) {
+	engine, p, r, log := longVideoEngine(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result, err := engine.Run(ctx, p, r, func(report Progress) {
+		if report.Phase == "starting" {
+			cancel()
+		}
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Positive(t, result.DurationSeconds)
+	require.Empty(t, result.Path)
+	require.NoFileExists(t, log)
+}
+
 func TestMiniMaxLongResumeOnCPU(t *testing.T) {
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
 		t.Skip("shared video mappings")
@@ -430,8 +445,9 @@ func TestMiniMaxLongResumeOnCPU(t *testing.T) {
 	require.NoFileExists(t, log)
 	r.Video.AllowCPUFallback = true
 	// A later child failure must leave the original recovery mapping intact.
-	_, err = engine.Run(t.Context(), p, r, nil)
+	interrupted, err := engine.Run(t.Context(), p, r, nil)
 	require.ErrorContains(t, err, "managed RAM budget exhausted")
+	require.Positive(t, interrupted.DurationSeconds)
 	attempts := imageAttempts(t, log)
 	require.Len(t, attempts, 1)
 	require.Equal(t, "cpu", imageArgument(t, attempts[0], "--backend"))

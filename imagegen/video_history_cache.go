@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -106,7 +107,10 @@ func historyEncoderSettings(env []string) map[string]string {
 	var settings map[string]string
 	for _, entry := range env {
 		name, value, _ := strings.Cut(entry, "=")
-		switch strings.ToUpper(name) {
+		if runtime.GOOS == "windows" {
+			name = strings.ToUpper(name)
+		}
+		switch name {
 		case "WILDIMAGE_H3_ENCODER_BORDER", "WILDIMAGE_H3_FRAME_GROUPS", "WILDIMAGE_H3_FRAME_FUSION",
 			"WILDIMAGE_H3_FRAME_CONV", "GGML_CUDA_DISABLE_FUSION", "CUDA_VISIBLE_DEVICES":
 			if settings == nil {
@@ -149,7 +153,7 @@ func (c *VideoHistoryCache) bind(ctx context.Context, cmd *exec.Cmd, p Profile, 
 	// Match the active order used by the runner. Notes, presets and disabled
 	// adapters must not force another video VAE pass.
 	var adapters []LoRA
-	files := []string{filepath.Join(cmd.Dir, "history.rgb"), filepath.Join(filepath.Dir(cfg.RunnerPath), "wildimage-runtime.json"), p.VAE}
+	files := []string{filepath.Join(filepath.Dir(cfg.RunnerPath), "wildimage-runtime.json"), p.VAE}
 	for _, adapter := range p.requestLoRAs(r.ReferenceImages) {
 		if adapter.Scale != 0 {
 			adapter.Description, adapter.Preset = "", ""
@@ -164,8 +168,11 @@ func (c *VideoHistoryCache) bind(ctx context.Context, cmd *exec.Cmd, p Profile, 
 	}
 	hash := sha256.New()
 	hash.Write(data)
+	// Check the small manifest and weight identities first. A missing
+	// dependency should not force a full read of the decoded RGB tail.
+	files = append(files, filepath.Join(cmd.Dir, "history.rgb"))
 	for i, path := range files {
-		s, err := conditioningFileIdentity(ctx, path, i < 2)
+		s, err := conditioningFileIdentity(ctx, path, i == 0 || i == len(files)-1)
 		if err != nil || s == "" {
 			return nil
 		}

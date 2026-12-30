@@ -490,8 +490,24 @@ func (r Request) resumeHasHistory(status RunnerStatus) bool {
 	return r.canResumeHistory(status) && r.VideoCheckpoint.Step() > 0
 }
 
-func (r Request) historyInCheckpoint(status RunnerStatus, checkpoint wanReference, steps int) bool {
-	return r.canResumeHistory(status) && (r.VideoCheckpoint.Step() > 0 || checkpoint.publishedStep(r.Video.CheckpointUnits(steps)) > 0)
+// The same shared slot is visible to retries before Run hands it back to
+// the caller. Inspect the publication once for both history and conditioning.
+// A completed motion plan counts windows; a context plan counts sampler steps.
+type miniMaxResumePlan struct {
+	reuseHistory bool
+	decodeOnly   bool
+}
+
+func (r Request) miniMaxResume(status RunnerStatus, checkpoint wanReference, steps int) miniMaxResumePlan {
+	if !r.Video.LongResume() || !status.MiniMaxHistoryResume {
+		return miniMaxResumePlan{}
+	}
+	units := r.Video.CheckpointUnits(steps)
+	published := checkpoint.publishedStep(units)
+	return miniMaxResumePlan{
+		reuseHistory: r.canResumeHistory(status) && (published > 0 || r.VideoCheckpoint.Step() > 0),
+		decodeOnly:   units > 0 && published == units,
+	}
 }
 
 func (r Request) canResumeHistory(status RunnerStatus) bool {

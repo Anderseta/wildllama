@@ -879,6 +879,11 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	log.callback = guardImageCallback(progress, "image progress", cancel, &progressErr)
 	r.SaveVideoCheckpoint = guardImageCallback(r.SaveVideoCheckpoint, "video checkpoint", cancel, &saveErr)
 	defer func() {
+		// Count interrupted attempts from the same point as successful
+		// ones. A resumed video should not charge the wait for other models.
+		if r.Video != nil && result.DurationSeconds == 0 {
+			result.DurationSeconds = time.Since(start).Seconds()
+		}
 		if progressErr != nil || saveErr != nil {
 			runErr = errors.Join(progressErr, saveErr, runErr)
 		}
@@ -1196,7 +1201,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, output string, seed int64, mode imageMemoryMode, eagerCUDA bool, status RunnerStatus, log *progressLog, reference, checkpoint wanReference) error {
 	// A retry in this run may already have committed a motion window,
 	// before the caller's checkpoint is updated at the end of Run.
-	reuseHistory := r.historyInCheckpoint(status, checkpoint, p.Steps)
+	resume := r.miniMaxResume(status, checkpoint, p.Steps)
 	args := status.buildArgumentsForMode(p, r, jobDir, output, seed, mode)
 	if mode == imageRAMCPU {
 		// CPU conditioning gets a separate exact cache namespace. The saved
@@ -1255,7 +1260,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		if r.Video.LongEnabled() {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOWS="+r.Video.WindowsSpec())
 			if r.Video.History != nil {
-				if !reuseHistory {
+				if !resume.reuseHistory {
 					cmd.Env = append(cmd.Env, "WILDLLAMA_H3_HISTORY_RGB=history.rgb", "WILDLLAMA_H3_HISTORY_PCM=history.pcm")
 				}
 				if omit := r.Video.omittedHistory(status); omit > 0 {
@@ -1287,7 +1292,10 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	}
 	// Each H3 window is keyed by the final chapter text and the exact input
 	// tensors in the runner. Do not persist conditioning for voice jobs.
-	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && status.MiniMaxVideoStaging && r.VoiceReference == nil &&
+	// A final committed H3 slot bypasses the encoders completely. Avoid
+	// hashing multi-GB weights just to configure an unused prompt cache.
+	// Native validation of the checkpoint layout and schedule is unchanged.
+	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && !resume.decodeOnly && status.MiniMaxVideoStaging && r.VoiceReference == nil &&
 		(!r.Video.LongEnabled() || status.MiniMaxWindowCache))
 	if cacheable && status.ConditioningCacheSupported && e.config.ConditioningCacheMiB > 0 {
 		cacheEnv, cacheErr := conditioningCacheEnvironment(ctx, e.config, p, r, status.Revision, log.callback)
@@ -1296,12 +1304,17 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		}
 		if cacheErr == nil {
 			cmd.Env = append(cmd.Env, cacheEnv...)
-			if !reuseHistory && status.MiniMaxHistoryCache && len(cacheEnv) > 0 && r.VideoHistoryCache != nil {
+			if !resume.reuseHistory && status.MiniMaxHistoryCache && len(cacheEnv) > 0 && r.VideoHistoryCache != nil {
 				if release := r.VideoHistoryCache.bind(ctx, cmd, p, r, e.config, mode); release != nil {
 					defer release()
 				}
 			}
 		}
+	}
+	// Hashing the imported frames may have observed cancellation after
+	// the prompt lookup. Do not reset the preview or announce a new try.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	prepareCommand(cmd)
 	cmd.Stdout, cmd.Stderr = log, log
@@ -1342,6 +1355,9 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	log.lines = log.lines[:0]
 	log.emit(Progress{Phase: "starting", Message: message, VideoAttempt: log.wan.attempt}, true)
 	log.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.Video.LongResume() && r.SaveVideoCheckpoint != nil && checkpoint.view != nil {
 		wake, join := checkpoint.startVideoWriter(seed, r.Video.CheckpointUnits(p.Steps), r.SaveVideoCheckpoint)
 		log.checkpointReady = wake

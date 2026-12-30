@@ -132,25 +132,12 @@ func (c InstalledComponent) RecordedDownload() bool {
 // The size and modification time alone survive a same-size file replacement.
 func (c InstalledComponent) matchesReceipt(forReuse bool) bool {
 	info, err := os.Lstat(c.Path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != c.Size {
-		return false
-	}
-	meta, err := os.Lstat(c.Path + ".verified.json")
-	if err != nil || !meta.Mode().IsRegular() || meta.Size() > 4096 {
-		return false
-	}
-	record, err := os.Open(c.Path + ".verified.json")
 	if err != nil {
 		return false
 	}
-	defer record.Close()
-	data, err := io.ReadAll(io.LimitReader(record, 4097))
-	var r receipt
-	if err != nil || len(data) > 4096 || json.Unmarshal(data, &r) != nil || !strings.EqualFold(r.SHA256, c.SHA256) || r.Size != c.Size || r.Modified != info.ModTime().UnixNano() {
-		return false
-	}
-	if r.Stamp == "" {
-		return !forReuse
+	expected, valid := c.receiptStamp(info)
+	if !valid || expected == "" {
+		return valid && !forReuse
 	}
 	file, err := os.Open(c.Path)
 	if err != nil {
@@ -162,7 +149,30 @@ func (c InstalledComponent) matchesReceipt(forReuse bool) bool {
 		return false
 	}
 	stamp, reliable := conditioningFileStamp(file, current)
-	return reliable && stamp == r.Stamp && (!forReuse || conditioningStampCanReuse(stamp))
+	return reliable && stamp == expected && (!forReuse || conditioningStampCanReuse(stamp))
+}
+
+// The caller must also compare the returned stamp to its open file before
+// reusing a digest. Legacy receipts only establish download provenance.
+func (c InstalledComponent) receiptStamp(info os.FileInfo) (string, bool) {
+	if !info.Mode().IsRegular() || info.Size() != c.Size {
+		return "", false
+	}
+	meta, err := os.Lstat(c.Path + ".verified.json")
+	if err != nil || !meta.Mode().IsRegular() || meta.Size() > 4096 {
+		return "", false
+	}
+	record, err := os.Open(c.Path + ".verified.json")
+	if err != nil {
+		return "", false
+	}
+	defer record.Close()
+	data, err := io.ReadAll(io.LimitReader(record, 4097))
+	var r receipt
+	if err != nil || len(data) > 4096 || json.Unmarshal(data, &r) != nil || !strings.EqualFold(r.SHA256, c.SHA256) || r.Size != c.Size || r.Modified != info.ModTime().UnixNano() {
+		return "", false
+	}
+	return r.Stamp, true
 }
 
 func wanComponents() []Component {

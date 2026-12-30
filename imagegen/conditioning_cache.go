@@ -63,6 +63,14 @@ func (memo *conditioningDigestMemo) fileIdentity(ctx context.Context, path strin
 			rememberConditioningDigest(path, stamp, digest, memo.root.Name())
 			return digest, nil
 		}
+		if memo != nil && memo.root != nil && memo.encoder != nil && path == memo.encoder.Path {
+			if digest := memo.encoder.verifiedEncoderDigest(info, stamp); digest != "" {
+				// A receipt can warm only this library's conditioning cache.
+				// Never use it to verify an executable or another installation.
+				rememberConditioningDigest(path, stamp, digest, memo.root.Name())
+				return digest, nil
+			}
+		}
 	}
 	hash := sha256.New()
 	// Small manifests and references need only their own size. Keep a
@@ -124,6 +132,35 @@ func (memo *conditioningDigestMemo) fileIdentity(ctx context.Context, path strin
 	return digest, nil
 }
 
+// Only the built-in H3 encoder in one of its two managed locations is
+// eligible. External encoders still follow the ordinary content-hash path.
+func miniMaxManagedEncoder(modelsDir, path string) *InstalledComponent {
+	if !filepath.IsAbs(modelsDir) || !filepath.IsAbs(path) {
+		return nil
+	}
+	encoder := miniMaxVideoEncoder()
+	if !sameComponentPath(path, SharedMiniMaxEncoder(modelsDir)) &&
+		!sameComponentPath(path, VideoComponentPath(modelsDir, MiniMaxVideoPackageID, encoder)) {
+		return nil
+	}
+	return &InstalledComponent{Component: encoder, Path: path}
+}
+
+func (c InstalledComponent) verifiedEncoderDigest(opened os.FileInfo, stamp string) string {
+	if opened.Size() != c.Size || stamp == "" {
+		return ""
+	}
+	want, valid := c.receiptStamp(opened)
+	if !valid || want != stamp {
+		return ""
+	}
+	current, err := os.Lstat(c.Path)
+	if err != nil || !filesnapshot.Same(opened, current) {
+		return ""
+	}
+	return c.SHA256
+}
+
 func conditioningCacheEnvironment(ctx context.Context, config Config, profile Profile, request Request, runtimeRevision string, reports ...func(Progress)) ([]string, error) {
 	if config.ConditioningCacheMiB <= 0 || config.ConditioningCacheMiB > 8192 {
 		return nil, nil
@@ -145,6 +182,9 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 		return nil, errors.New("conditioning cache resolves outside the work directory")
 	}
 	memo := &conditioningDigestMemo{directory: root}
+	if profile.IsMiniMaxVideo() {
+		memo.encoder = miniMaxManagedEncoder(config.ModelsDir, profile.TextEncoder)
+	}
 	defer memo.close(ctx)
 	components := make(map[string]string)
 	if config.RunnerPath != "" {
@@ -309,7 +349,7 @@ func rememberConditioningDigest(path, stamp, digest, scope string) {
 	conditioningDigests.Lock()
 	conditioningDigests.clock++
 	conditioningDigests.entries[path] = conditioningDigestEntry{stamp: stamp, hash: digest, scope: scope, used: conditioningDigests.clock}
-	if len(conditioningDigests.entries) > 64 {
+	if len(conditioningDigests.entries) > conditioningDigestLimit {
 		oldest, used := "", ^uint64(0)
 		for name, entry := range conditioningDigests.entries {
 			if entry.used < used {

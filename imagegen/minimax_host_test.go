@@ -201,12 +201,26 @@ func TestMiniMaxRetryUsesCommittedHistory(t *testing.T) {
 	slot := wanReference{view: func(n int, use func([]byte) error) error { return use(data[:n]) }}
 	for _, step := range []uint32{0, 1, 2, 3, 99} {
 		binary.LittleEndian.PutUint32(data, step)
-		if got := r.historyInCheckpoint(status, slot, 8); got != (step > 0 && step <= 3) {
-			t.Fatalf("step %d: %v", step, got)
+		plan := r.miniMaxResume(status, slot, 8)
+		if plan.reuseHistory != (step > 0 && step <= 3) || plan.decodeOnly != (step == 3) {
+			t.Fatalf("step %d: %+v", step, plan)
 		}
-		if r.historyInCheckpoint(RunnerStatus{MiniMaxVideoHistory: true}, slot, 8) {
+		if r.miniMaxResume(RunnerStatus{MiniMaxVideoHistory: true}, slot, 8) != (miniMaxResumePlan{}) {
 			t.Fatal("older runner requires RGB and PCM")
 		}
+	}
+	r.Video.History = nil
+	r.Video.Long.Method = "context"
+	for _, step := range []uint32{0, 3, 7, 8, 9} {
+		binary.LittleEndian.PutUint32(data, step)
+		if plan := r.miniMaxResume(status, slot, 8); plan.reuseHistory || plan.decodeOnly != (step == 8) {
+			t.Fatalf("context step %d: %+v", step, plan)
+		}
+	}
+	binary.LittleEndian.PutUint32(data, 8)
+	r.Video.Long.Resume = false
+	if r.miniMaxResume(status, slot, 8).decodeOnly {
+		t.Fatal("disabled recovery must prepare the encoder")
 	}
 }
 

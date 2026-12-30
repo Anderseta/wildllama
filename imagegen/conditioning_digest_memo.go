@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 const (
@@ -29,6 +30,7 @@ type conditioningDigestMemo struct {
 	scratch   []byte
 	root      *os.Root
 	entries   []conditioningDigestRecord
+	encoder   *InstalledComponent
 	dirty     bool
 }
 
@@ -114,11 +116,39 @@ func (memo *conditioningDigestMemo) put(path, stamp, digest string) {
 			return
 		}
 	}
-	memo.entries = append(memo.entries, conditioningDigestRecord{Key: key, Digest: digest})
-	if len(memo.entries) > conditioningDigestLimit {
-		memo.entries = memo.entries[len(memo.entries)-conditioningDigestLimit:]
+	if len(memo.entries) == conditioningDigestLimit {
+		i := memo.evictionIndex()
+		memo.entries = slices.Delete(memo.entries, i, i+1)
 	}
+	memo.entries = append(memo.entries, conditioningDigestRecord{Key: key, Digest: digest})
 	memo.dirty = true
+}
+
+// Evict cold entries first so adding a LoRA doesn't discard a frequently
+// used multi-GB encoder merely because it was installed first. Consult the
+// process LRU only on overflow. A hit alone never opens or rewrites the index.
+func (memo *conditioningDigestMemo) evictionIndex() int {
+	scope := memo.root.Name()
+	recent := make(map[string]uint64, conditioningDigestLimit)
+	conditioningDigests.Lock()
+	for path, entry := range conditioningDigests.entries {
+		if entry.scope == "" || entry.scope == scope {
+			key := conditioningDigestString([]byte(path + "\x00" + entry.stamp))
+			recent[key] = entry.used
+		}
+	}
+	conditioningDigests.Unlock()
+	oldest, used := 0, ^uint64(0)
+	for i, record := range memo.entries {
+		last := recent[record.Key]
+		if last == 0 {
+			return i
+		}
+		if last < used {
+			oldest, used = i, last
+		}
+	}
+	return oldest
 }
 
 func (memo *conditioningDigestMemo) close(ctx context.Context) {

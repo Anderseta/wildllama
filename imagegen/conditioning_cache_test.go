@@ -317,6 +317,32 @@ func TestConditioningDigestMemoReusesVerifiedStampAcrossCacheInstances(t *testin
 	}
 }
 
+func TestConditioningDigestKeepsActiveEncoderAtCapacity(t *testing.T) {
+	dir := t.TempDir()
+	encoder := filepath.Join(dir, "encoder")
+	other := filepath.Join(dir, "other")
+	digest := conditioningDigestString([]byte("model"))
+	memo := openConditioningDigestMemo(dir)
+	memo.put(encoder, "current", digest)
+	memo.put(encoder, "previous", digest)
+	memo.put(other, "current", digest)
+	for i := 3; i < conditioningDigestLimit; i++ {
+		memo.put(fmt.Sprint(i), "stamp", digest)
+	}
+	rememberConditioningDigest(encoder, "current", digest, dir)
+	rememberConditioningDigest(other, "current", digest, filepath.Join(dir, "different-library"))
+	memo.put("adapter", "one", digest)
+	memo.put("adapter", "two", digest)
+	memo.close(t.Context())
+	reopened := openConditioningDigestMemo(dir)
+	defer reopened.close(t.Context())
+	if len(reopened.entries) != conditioningDigestLimit || reopened.get(encoder, "current") != digest ||
+		reopened.get(encoder, "previous") != "" || reopened.get(other, "current") != "" ||
+		reopened.get("adapter", "two") != digest {
+		t.Fatal("expected to evict the stale and unrelated entries first")
+	}
+}
+
 func TestConditioningDigestMemoBoundsStorageAndIgnoresCorruption(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()

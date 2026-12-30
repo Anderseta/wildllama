@@ -111,6 +111,10 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	run(false)
 	env = append(env, "WILDIMAGE_CONDITION_NAMESPACE=new-prompt")
 	run(true)
+	env = append(env, "wildimage_h3_frame_conv=1")
+	run(runtime.GOOS != "windows")
+	env = append(env, "WILDIMAGE_H3_FRAME_CONV=0")
+	run(runtime.GOOS != "windows")
 	env = nil
 	run(false)
 	put("history.rgb", "dcba")
