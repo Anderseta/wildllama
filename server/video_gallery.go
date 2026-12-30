@@ -276,6 +276,39 @@ func (j *imageJob) checkRecoveredVideo(r videoRecord) error {
 	return checkVideoOutput(j.ID, r)
 }
 
+// Resumes reuse a job ID. Before attaching a clip or copying a private
+// storyboard into an older record, check the available publication and
+// generation metadata. Old records may have only the file summary.
+func (j *imageJob) checkGalleryPublication(r storedVideo) error {
+	if j.VideoFile != nil && videoDeletionKey(*j.VideoFile) != videoDeletionKey(r.videoRecord) {
+		return errors.New("O registro pertence a outro vídeo.")
+	}
+	d := r.Details
+	if g := j.Generation; g != nil && d != nil {
+		p := &g.Profile
+		if d.Width != 0 && p.Width != 0 && d.Width != p.Width ||
+			d.Height != 0 && p.Height != 0 && d.Height != p.Height ||
+			d.Steps != 0 && p.Steps != 0 && d.Steps != p.Steps ||
+			d.Prompt != "" && g.Prompt != "" && d.Prompt != g.Prompt ||
+			d.Negative != "" && g.NegativePrompt != "" && d.Negative != g.NegativePrompt ||
+			d.Model != "" && p.DiffusionModel != "" && d.Model != filepath.Base(p.DiffusionModel) {
+			return errors.New("Os dados do vídeo salvo não correspondem à geração original.")
+		}
+	}
+	if video := j.Video; video != nil && d != nil {
+		if d.Timeline != nil && d.Timeline.Enabled && (!video.LongEnabled() || *d.Timeline != *video.Long) ||
+			d.Story != "" && d.Story != video.Story ||
+			len(d.WindowPrompts) != 0 && !slices.Equal(d.WindowPrompts, video.WindowPrompts) {
+			return errors.New("O roteiro do vídeo salvo não corresponde à geração original.")
+		}
+		h := video.History
+		if d.ImportedFrames != 0 && (h == nil || d.ImportedFrames != h.Frames || d.PrefixFrames != h.Prefix || d.IncludeSource != h.Include) {
+			return errors.New("A continuação do vídeo salvo não corresponde à geração original.")
+		}
+	}
+	return j.checkRecoveredVideo(r.videoRecord)
+}
+
 // A clip's record is committed before the job history. On restart, reconnect
 // published clips and copy details that older records kept only in the job.
 func (v *imageService) preserveVideoDetails() {
@@ -336,24 +369,24 @@ func (v *imageService) preserveVideoDetails() {
 			}
 			continue
 		}
-		if recoverOutput {
-			if err := j.checkRecoveredVideo(r.videoRecord); err != nil {
-				// A stale catalog entry must not cause discoverSavedStep to
-				// discard a valid checkpoint or its original voice sample.
-				j.PersistenceError = err.Error()
+		fillDetails := r.Details == nil && j.Generation != nil
+		fillTimeline := r.Details != nil && r.Details.Timeline == nil && j.Video.LongEnabled()
+		if recoverOutput || j.VideoRecordPending || fillDetails || fillTimeline {
+			// A stale catalog entry must not cause discoverSavedStep to
+			// discard a valid checkpoint or its original voice sample.
+			if err := j.checkGalleryPublication(r); err != nil {
+				if j.VideoRecordPending {
+					j.CheckpointError = err.Error() + " O ponto de retomada foi preservado."
+				} else {
+					j.PersistenceError = err.Error()
+				}
 				continue
 			}
+		}
+		if recoverOutput {
 			j.VideoFile = &r.videoRecord
 		}
 		if j.VideoRecordPending && j.VideoFile != nil {
-			if videoDeletionKey(r.videoRecord) != videoDeletionKey(*j.VideoFile) {
-				j.CheckpointError = "O registro pertence a outro vídeo. O ponto de retomada foi preservado."
-				continue
-			}
-			if err := j.checkRecoveredVideo(r.videoRecord); err != nil {
-				j.CheckpointError = err.Error()
-				continue
-			}
 			// Interrupted history only has partial timings. Preserve details
 			// that already reached the gallery before the process stopped.
 			if !interrupted || r.Details == nil {
@@ -362,7 +395,7 @@ func (v *imageService) preserveVideoDetails() {
 			}
 			j.VideoRecordPending, j.CheckpointError = false, ""
 		}
-		if (r.Details == nil && j.Generation != nil) || (r.Details != nil && r.Details.Timeline == nil && j.Video.LongEnabled()) {
+		if fillDetails || fillTimeline {
 			if r.Details == nil {
 				r.fromJob(j)
 			} else {

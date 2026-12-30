@@ -263,7 +263,6 @@ func (s *Server) registerVideoRoutes(r *gin.Engine) {
 	r.HEAD("/api/videos/files/:id", s.videoFileHandler)
 }
 
-// Inspect the unsaved profile without reading model weights or acquiring the generation gate.
 // Seconds and an explicit window count can describe the same H3 latent
 // grid. Keep the decode, overlap, reference and recovery settings identical.
 func comparableVideoLayout(a, b *imagegen.VideoOptions) bool {
@@ -278,6 +277,7 @@ func comparableVideoLayout(a, b *imagegen.VideoOptions) bool {
 	return x == y && a.NativeFrames() == b.NativeFrames()
 }
 
+// Inspect the unsaved profile without reading model weights or acquiring the generation gate.
 func (s *Server) videoMemoryHandler(c *gin.Context) {
 	mode, recipe, ok := videoSelection(c)
 	if !ok {
@@ -308,20 +308,22 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	}
 	v := s.imageService()
 	profile := p.runtimeProfile(mode)
-	latentFrames := 1 + (p.Frames-1)/4
-	// Wan Rapid 14B has width 5120 and three F32 Q/K/V projections. Its
-	// spatial VAE stride is 8 and its transformer uses 2x2 latent patches.
-	tokens := int64(p.Width/16) * int64(p.Height/16) * int64(latentFrames)
-	result := gin.H{"rgb_float_bytes": p.RGBFloatBytes(p.Width, p.Height), "frame_buffer_bytes": p.FrameBufferBytes(profile.Profile), "latent_frames": latentFrames,
-		"wan14b_qkv_bytes": tokens * 5120 * 3 * 4}
-	if profile.IsMiniMaxVideo() {
-		delete(result, "wan14b_qkv_bytes")
+	miniMax := profile.IsMiniMaxVideo()
+	result := gin.H{"rgb_float_bytes": p.RGBFloatBytes(p.Width, p.Height), "frame_buffer_bytes": p.FrameBufferBytes(profile.Profile)}
+	if miniMax {
 		result["latent_frames"] = 2 + 5*((p.NativeFrames()-5)/17)
 		if p.LongEnabled() {
 			result["window_count"] = p.Windows()
 			result["window_latent_bytes"] = p.LongLatentBytes(p.Width, p.Height)
 			result["recovery_bytes"] = p.RecoveryBytes(p.Width, p.Height)
 		}
+	} else {
+		// Wan Rapid 14B has width 5120 and three F32 Q/K/V projections. Its
+		// spatial VAE stride is 8 and its transformer uses 2x2 latent patches.
+		latentFrames := 1 + (p.Frames-1)/4
+		tokens := int64(p.Width/16) * int64(p.Height/16) * int64(latentFrames)
+		result["latent_frames"] = latentFrames
+		result["wan14b_qkv_bytes"] = tokens * 5120 * 3 * 4
 	}
 	var totalPhysical uint64
 	if mem, err := discover.GetCPUMem(); err == nil {
@@ -334,14 +336,22 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	if err := p.CheckFrameMemory(profile.Profile, totalPhysical); err != nil {
 		result["frame_memory_error"] = err.Error()
 	}
-	v.mu.Lock()
+	frames := p.OutputFrames()
+	attention := p.AttentionPreferenceFor(profile.Profile)
+	allowCPU := p.AllowCPUFallback && p.CPUFallbackError() == nil
+	var previousFrames int
+	var peakRSS uint64
+	var previousBackend string
 	nearest := math.MaxInt
+	v.mu.Lock()
 	for i := len(v.jobs) - 1; i >= 0; i-- {
 		job := v.jobs[i]
 		if job.Status != "completed" || job.Video == nil || job.Generation == nil || job.Memory == nil || job.Memory.PeakRSSBytes == 0 {
 			continue
 		}
-		if !comparableVideoLayout(job.Video, &p.VideoOptions) {
+		previous := &job.Generation.Profile
+		if previous.ModelID != profile.ModelID || previous.Width != p.Width || previous.Height != p.Height ||
+			!comparableVideoLayout(job.Video, &p.VideoOptions) {
 			continue
 		}
 		// Imported history allocates a separate RGB prefix and changes
@@ -351,37 +361,39 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 			continue
 		}
 		backend := job.ComputeBackend
-		if profile.IsMiniMaxVideo() && job.VideoFile != nil {
+		if miniMax && job.VideoFile != nil {
 			// A fallback to a different attention implementation must not
 			// become the memory measurement of the requested GPU kernel.
 			switch used := job.VideoFile.AttentionUsed; used {
 			case "cpu":
 				backend = "cpu"
-			case "", p.MiniMaxAttentionPreference():
+			case "", attention:
 			default:
 				continue
 			}
 		}
-		if backend == "cpu" && p.CPUFallbackError() != nil {
+		if backend == "cpu" && !allowCPU {
 			continue
 		}
-		previous := job.Generation.Profile
-		if previous.ModelID != profile.ModelID || previous.Width != p.Width || previous.Height != p.Height ||
-			previous.DiffusionModel != p.Diffusion || previous.TextEncoder != p.Encoder || previous.VAE != p.VAE ||
+		if previous.DiffusionModel != p.Diffusion || previous.TextEncoder != p.Encoder || previous.VAE != p.VAE ||
 			previous.AudioVAE != p.AudioVAE || previous.VisionEncoder != profile.VisionEncoder || previous.Tokenizer != profile.Tokenizer || previous.MaxRAMMiB != p.RAM ||
-			previous.VRAMReserveMiB != p.Reserve || previous.CFGScale != p.CFG || job.Video.AttentionPreferenceFor(profile.Profile) != p.AttentionPreferenceFor(profile.Profile) {
+			previous.VRAMReserveMiB != p.Reserve || previous.CFGScale != p.CFG || job.Video.AttentionPreferenceFor(profile.Profile) != attention {
 			continue
 		}
-		distance := max(job.Video.OutputFrames()-p.OutputFrames(), p.OutputFrames()-job.Video.OutputFrames())
+		n := job.Video.OutputFrames()
+		distance := max(n-frames, frames-n)
 		if distance < nearest {
 			nearest = distance
-			result["previous_run"] = gin.H{"frames": job.Video.OutputFrames(), "peak_rss_bytes": job.Memory.PeakRSSBytes, "backend": backend}
+			previousFrames, peakRSS, previousBackend = n, job.Memory.PeakRSSBytes, backend
 			if distance == 0 {
 				break
 			}
 		}
 	}
 	v.mu.Unlock()
+	if peakRSS != 0 {
+		result["previous_run"] = gin.H{"frames": previousFrames, "peak_rss_bytes": peakRSS, "backend": previousBackend}
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 	defer cancel()
 	if free, err := v.text.FreeVRAM(ctx); err == nil {
@@ -416,7 +428,9 @@ func (v *imageService) videoProfileSnapshot(mode, recipe string, expected []stri
 	if err := writeImageJSON(v.videoProfilePath(mode, recipe), *update); err != nil {
 		return videoProfile{}, err
 	}
-	return v.loadVideoRecipe(mode, recipe)
+	// PUT already normalized the attention preference. The committed profile
+	// is complete, including Tiny's initial settings inherited from H3.
+	return *update, nil
 }
 
 func videoProfileError(err error) (int, gin.H) {
@@ -486,7 +500,7 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		response["long_video_supported"] = runtime.MiniMaxVideoWindows
 		response["window_count_supported"] = runtime.MiniMaxVideoWindows
 		response["long_video_autosave"] = runtime.MiniMaxVideoWindows
-		response["window_prompts_supported"] = runtime.MiniMaxWindowPrompts
+		response["window_prompts_supported"] = runtime.MiniMaxVideoWindows && runtime.MiniMaxWindowPrompts
 		response["attention_backends"] = runtime.MiniMaxAttentionBackends()
 		response["components"] = files
 		configured := map[string]string{"diffusion": profile.Diffusion, "text_encoder": profile.Encoder, "vae": profile.VAE, "audio_vae": profile.AudioVAE}
