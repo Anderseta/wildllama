@@ -61,7 +61,7 @@ func (r *storedVideo) fromJob(j *imageJob) {
 		r.Details.addTimeline(j.Video)
 	}
 	if r.GenerationSeconds <= 0 && r.Details.Timings != nil {
-		r.GenerationSeconds = r.Details.Timings.RunSeconds
+		r.GenerationSeconds = j.cumulativeVideoSeconds()
 	}
 }
 

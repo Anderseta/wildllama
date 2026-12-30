@@ -920,6 +920,14 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			return err
 		}
 		result, generationErr := v.runMedia(job, engine, runtimeProfile, input)
+		if job.Video != nil {
+			v.mu.Lock()
+			if job.Timings != nil {
+				elapsed := result.DurationSeconds
+				job.Timings.VideoEngineSeconds = &elapsed
+			}
+			v.mu.Unlock()
+		}
 		if result.Path != "" {
 			var saveErr error
 			if job.Video != nil {

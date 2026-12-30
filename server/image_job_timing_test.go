@@ -8,6 +8,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestVideoResumeTimeCountsOnlyRunner(t *testing.T) {
+	start := time.Now()
+	job := &imageJob{CreatedAt: start, Video: &imagegen.VideoOptions{}, PriorVideoSeconds: 11}
+	job.startImageTiming(start)
+	require.Equal(t, 11.0, job.cumulativeVideoSeconds())
+	*job.Timings.VideoEngineSeconds = 6
+	job.finishImageTiming(start.Add(90 * time.Second))
+	snapshot := job.imageTimingSnapshot(start.Add(95 * time.Second))
+	*snapshot.VideoEngineSeconds = 0
+	require.Equal(t, 17.0, job.cumulativeVideoSeconds())
+	require.Equal(t, 90.0, job.Timings.RunSeconds)
+	job.Timings.VideoEngineSeconds = nil
+	require.Equal(t, 101.0, job.cumulativeVideoSeconds(), "legacy job")
+	job.Timings = nil
+	require.Equal(t, 11.0, job.cumulativeVideoSeconds(), "paused before start")
+}
+
 func TestImageJobElapsedTimeIndependentOfWallTimestamp(t *testing.T) {
 	start := time.Now()
 	adjusted := start.UTC().Add(time.Minute)

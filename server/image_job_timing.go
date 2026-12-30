@@ -8,6 +8,7 @@ import (
 type imageJobTimings struct {
 	QueueSeconds         float64            `json:"queue_seconds"`
 	RunSeconds           float64            `json:"run_seconds"`
+	VideoEngineSeconds   *float64           `json:"video_engine_seconds,omitempty"`
 	TotalSeconds         float64            `json:"total_seconds"`
 	FirstSamplingSeconds *float64           `json:"first_sampling_seconds,omitempty"`
 	PhaseSeconds         map[string]float64 `json:"phase_seconds,omitempty"`
@@ -49,6 +50,10 @@ func (job *imageJob) imageTimingSnapshot(now time.Time) *imageJobTimings {
 	}
 	result := *job.Timings
 	result.PhaseSeconds = maps.Clone(result.PhaseSeconds)
+	if result.VideoEngineSeconds != nil {
+		value := *result.VideoEngineSeconds
+		result.VideoEngineSeconds = &value
+	}
 	if result.FirstSamplingSeconds != nil {
 		value := *result.FirstSamplingSeconds
 		result.FirstSamplingSeconds = &value
@@ -73,7 +78,22 @@ func (job *imageJob) startImageTiming(now time.Time) {
 		QueueSeconds: max(0, now.Sub(queued).Seconds()),
 		PhaseSeconds: make(map[string]float64),
 	}
+	if job.Video != nil {
+		// A pause before the engine starts contributes zero seconds.
+		job.Timings.VideoEngineSeconds = new(float64)
+	}
 	job.timingPhase, job.timingPhaseStarted = "preparing", now
+}
+
+func (job *imageJob) cumulativeVideoSeconds() float64 {
+	if job.Timings == nil {
+		return job.PriorVideoSeconds
+	}
+	if elapsed := job.Timings.VideoEngineSeconds; elapsed != nil {
+		return job.PriorVideoSeconds + *elapsed
+	}
+	// Older saved jobs only tracked the whole worker lifetime.
+	return job.PriorVideoSeconds + job.Timings.RunSeconds
 }
 
 func (job *imageJob) finishImageTiming(now time.Time) {

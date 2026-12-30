@@ -648,9 +648,7 @@ func (v *imageService) resumeVideoContext(ctx context.Context, id string) (int, 
 		next.Error, next.PersistenceError, next.VideoMemoryIssue = "", "", ""
 		next.CheckpointError = ""
 		next.RestoreErrors = nil
-		if job.Timings != nil {
-			next.PriorVideoSeconds += job.Timings.RunSeconds
-		}
+		next.PriorVideoSeconds = job.cumulativeVideoSeconds()
 		queued := time.Now().UTC()
 		next.RequeuedAt = &queued
 		next.StartedAt, next.FinishedAt, next.Timings = nil, nil, nil
