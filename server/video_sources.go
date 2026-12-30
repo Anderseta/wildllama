@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/imagegen"
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 func (v *imageService) sourcePath(id string) string {
@@ -88,15 +90,31 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 	// Join the callback before Gin can reuse its response writer.
 	ctx, cancel := context.WithCancel(imagegen.WithDiskReserve(c.Request.Context(), reserve))
 	defer cancel()
-	body, controller := c.Request.Body, http.NewResponseController(c.Writer)
+	// Gin accounts for the bytes we write, but its Flush discards errors.
+	// Reach the underlying FlushError before starting a long conversion.
+	var writer http.ResponseWriter = c.Writer
+	if w, ok := writer.(interface{ Unwrap() http.ResponseWriter }); ok {
+		writer = w.Unwrap()
+	}
+	body, controller := c.Request.Body, http.NewResponseController(writer)
 	stopShutdown := context.AfterFunc(parent, cancel)
 	defer stopShutdown()
 	defer guardRequestUpload(ctx, controller, body)()
 	id := newImageID()
 	dest := v.sourcePath(id)
 	dir := filepath.Dir(dest)
+	if err := imageWriteAllowed(dir); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	// Do not receive up to 16 GiB into a redirected directory that would
+	// be rejected later by both preview and cleanup.
+	if info, err := os.Lstat(dir); err != nil || !validVideoSourceDir(info) {
+		c.JSON(500, gin.H{"error": "Pasta de preparação de vídeos inválida."})
 		return
 	}
 	if err := imagegen.CheckDiskSpace(ctx, dir, n+(64<<20)); err != nil {
@@ -108,9 +126,17 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	defer os.Remove(f.Name())
 	err = receiveVideoUpload(ctx, controller, body, f, n)
+	// Pin the upload by its open handle. Windows may finalize modification
+	// times on close, so take the cleanup stamp afterwards and check the ID.
+	written, statErr := f.Stat()
 	closed := f.Close()
+	stamp, stampErr := os.Lstat(f.Name())
+	owned := statErr == nil && stampErr == nil && stamp.Mode().IsRegular() &&
+		written.Size() == stamp.Size() && os.SameFile(written, stamp)
+	if owned {
+		defer removeCheckedImagePath(dir, filepath.Base(f.Name()), false, stamp)
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -122,54 +148,83 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 		c.JSON(http.StatusRequestTimeout, gin.H{"error": "O envio do vídeo ficou sem progresso. Selecione o arquivo novamente."})
 		return
 	}
-	if err != nil || closed != nil {
+	if err != nil || closed != nil || !owned {
 		c.JSON(400, gin.H{"error": "Falha ao receber o vídeo."})
 		return
 	}
 	c.Header("Content-Type", "application/x-ndjson")
 	enc := json.NewEncoder(c.Writer)
+	send := func(message gin.H) error {
+		// Limit the individual write, never the interval between updates.
+		_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		defer controller.SetWriteDeadline(time.Time{})
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := enc.Encode(message); err != nil {
+			return err
+		}
+		return controller.Flush()
+	}
 	progress := func(p int) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := enc.Encode(gin.H{"progress": p}); err != nil {
+		if err := send(gin.H{"progress": p}); err != nil {
 			cancel()
-			return
 		}
-		c.Writer.Flush()
 	}
 	progress(0)
 	if ctx.Err() != nil {
 		return
 	}
 	meta, err := imagegen.PrepareVideoSource(ctx, f.Name(), dest, progress)
-	meta.ID = id
-	if err == nil {
-		err = ctx.Err()
-	}
-	if err == nil {
-		var info os.FileInfo
-		if info, err = os.Lstat(dest); err == nil {
-			if !info.Mode().IsRegular() || info.Size() == 0 {
-				err = errors.New("a preparação não produziu um arquivo de vídeo válido")
-			} else {
-				err = writeImageJSON(dest+".json", storedVideoSource{VideoSource: meta, Bytes: info.Size(), ModifiedNS: info.ModTime().UnixNano()})
-			}
-		}
-	}
 	if err != nil {
-		if !errors.Is(err, os.ErrExist) {
-			os.Remove(dest)
-		}
+		// Preparation publishes exclusively on success. A failed conversion
+		// never owns an existing file at the destination.
 		if ctx.Err() == nil {
-			_ = enc.Encode(gin.H{"error": err.Error()})
+			_ = send(gin.H{"error": err.Error()})
 		}
 		return
 	}
-	if ctx.Err() != nil || enc.Encode(gin.H{"source": meta}) != nil {
-		os.Remove(dest)
-		os.Remove(dest + ".json")
+	meta.ID = id
+	if err := v.publishVideoSource(ctx, meta, send); err != nil && ctx.Err() == nil {
+		_ = send(gin.H{"error": err.Error()})
 	}
+}
+
+func validVideoSourceDir(info os.FileInfo) bool {
+	return info.IsDir() && info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0
+}
+
+// Only a successfully prepared copy reaches this point. An acknowledgement
+// may reach a client even when flushing it fails, so a concurrent submission
+// can already own the clip. Use the same detach protocol as a removed draft.
+func (v *imageService) publishVideoSource(ctx context.Context, meta imagegen.VideoSource, send func(gin.H) error) error {
+	dest := v.sourcePath(meta.ID)
+	info, err := os.Lstat(dest)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return errors.New("a preparação não produziu um arquivo de vídeo válido")
+	}
+	info, err = filesnapshot.Capture(dest, info)
+	if err != nil {
+		return err
+	}
+	if err = ctx.Err(); err == nil {
+		err = writeImageJSON(dest+".json", storedVideoSource{VideoSource: meta, Bytes: info.Size(), ModifiedNS: info.ModTime().UnixNano()})
+	}
+	if err != nil {
+		return errors.Join(err, removeCheckedImagePath(filepath.Dir(dest), filepath.Base(dest), false, info))
+	}
+	if ctx.Err() != nil || send(gin.H{"source": meta}) != nil {
+		if err := v.detachVideoSource(meta.ID); err != nil {
+			slog.Warn("video source cleanup pending", "error", err)
+		}
+	}
+	return nil
 }
 
 func (v *imageService) applyVideoSource(p *videoProfile, mode, id string, include bool) error {
@@ -204,7 +259,7 @@ func (v *imageService) inspectVideoSource(id string, cleanup bool) (imagegen.Vid
 		return imagegen.VideoSource{}, nil, errors.New("identificador de vídeo inválido")
 	}
 	file := v.sourcePath(id)
-	if dir, err := os.Lstat(filepath.Dir(file)); err != nil || !dir.IsDir() || dir.Mode()&os.ModeSymlink != 0 {
+	if dir, err := os.Lstat(filepath.Dir(file)); err != nil || !validVideoSourceDir(dir) {
 		if cleanup && os.IsNotExist(err) {
 			return imagegen.VideoSource{}, nil, nil
 		}
@@ -253,7 +308,7 @@ func (j *imageJob) retainsVideoSource() bool {
 }
 
 func (v *imageService) releaseVideoSourceLocked(id string) {
-	if !imageSafeID(id) || v.jobHistoryError != nil {
+	if !imageSafeID(id) || v.jobHistoryError != nil || v.videoDeleteOpen {
 		return
 	}
 	for _, j := range v.jobs {
@@ -288,7 +343,7 @@ func (v *imageService) recoverDetachedVideoSources() {
 		return
 	}
 	dir := filepath.Join(v.root, "video-inputs")
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	if info, err := os.Lstat(dir); err != nil || !validVideoSourceDir(info) {
 		return
 	}
 	entries, err := os.ReadDir(dir)
@@ -342,9 +397,7 @@ func (v *imageService) detachVideoSource(id string) error {
 	}
 	// A blocked deletion may still be recovering job ownership. The marker
 	// blocks new submissions now, and journal recovery retries the unlink.
-	if !v.videoDeleteOpen {
-		v.releaseVideoSourceLocked(id)
-	}
+	v.releaseVideoSourceLocked(id)
 	return nil
 }
 
@@ -375,9 +428,7 @@ func (s *Server) videoSourceHandler(c *gin.Context) {
 			if _, err := os.Lstat(f + ".detached"); err == nil {
 				v.mu.Lock()
 				defer v.mu.Unlock()
-				if !v.videoDeleteOpen {
-					v.releaseVideoSourceLocked(id)
-				}
+				v.releaseVideoSourceLocked(id)
 			}
 		}()
 	}

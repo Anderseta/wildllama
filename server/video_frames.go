@@ -16,7 +16,11 @@ func (v *imageService) releaseVideoFramesLocked(released ...string) {
 	}
 	candidates := make(map[string]imageAssetRecord)
 	add := func(id string, asset imageAssetRecord) {
+		// A direct upload never has ancestors. The image deletion journal
+		// would follow them and could collect an unrelated input if a
+		// damaged catalog wrongly marked a derived asset as a private frame.
 		if asset.Input && asset.VideoFrame && asset.SessionID == "" && asset.RequestID != "" &&
+			asset.ParentAssetID == "" && len(asset.ReferenceAssetIDs) == 0 &&
 			strings.HasPrefix(asset.JobID, "input-") && asset.AssetID == id && validImageDeletionAsset(asset) {
 			candidates[id] = asset
 		}
@@ -49,21 +53,22 @@ func (v *imageService) releaseVideoFramesLocked(released ...string) {
 			return
 		}
 	}
+	// Check in-memory shares before a potentially cold scan of all clips.
+	for _, asset := range v.assets {
+		delete(candidates, asset.ParentAssetID)
+		for _, ref := range asset.ReferenceAssetIDs {
+			delete(candidates, ref)
+		}
+		if len(candidates) == 0 {
+			return
+		}
+	}
 	// Finished clips can outlive the bounded job history.
 	if err := v.loadVideoGalleryLocked(); err != nil || v.badVideoRecords {
 		return
 	}
 	for _, clip := range v.videoArchive {
 		delete(candidates, clip.FrameAssetID)
-		if len(candidates) == 0 {
-			return
-		}
-	}
-	for _, asset := range v.assets {
-		delete(candidates, asset.ParentAssetID)
-		for _, ref := range asset.ReferenceAssetIDs {
-			delete(candidates, ref)
-		}
 		if len(candidates) == 0 {
 			return
 		}

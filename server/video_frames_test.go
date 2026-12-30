@@ -69,11 +69,31 @@ func TestVideoFrameDraftGraceAndImageSharing(t *testing.T) {
 	v.assets[saved.AssetID] = saved
 	v.releaseVideoFramesLocked()
 	require.FileExists(t, frame.Path)
+	require.Nil(t, v.videoArchive, "an image owner already rules out deletion")
 	saved.ReferenceAssetIDs = nil
 	v.assets[saved.AssetID] = saved
 	v.releaseVideoFramesLocked()
 	require.NoFileExists(t, frame.Path)
 	require.FileExists(t, saved.Path)
+}
+
+func TestVideoFrameCleanupNeverFollowsUnexpectedAncestors(t *testing.T) {
+	_, v, _, _, _ := newImageTestService(t)
+	input := deletionFixture(t, v, "input-original", "image.png", true)
+	frame := deletionFixture(t, v, "input-private", "image.png", true)
+	frame.SessionID, frame.RequestID, frame.VideoFrame = "", "uploaded", true
+	frame.ParentAssetID = input.AssetID
+	v.assets[frame.AssetID] = frame
+	v.releaseVideoFramesLocked(frame.AssetID)
+	require.FileExists(t, input.Path)
+	require.FileExists(t, frame.Path)
+	frame.ParentAssetID = ""
+	frame.ReferenceAssetIDs = []string{input.AssetID}
+	v.assets[frame.AssetID] = frame
+	v.releaseVideoFramesLocked(frame.AssetID)
+	require.FileExists(t, input.Path)
+	require.FileExists(t, frame.Path)
+	require.Empty(t, v.assetDeletions)
 }
 
 func TestVideoFrameRetainedByPendingPublication(t *testing.T) {
