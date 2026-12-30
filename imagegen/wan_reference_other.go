@@ -2,4 +2,4 @@
 
 package imagegen
 
-func openWanReference(size int64) wanReference { return wanReference{} }
+func openWanReference(size int64, keepView bool) wanReference { return wanReference{} }

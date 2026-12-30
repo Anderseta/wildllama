@@ -14,7 +14,7 @@ type wanProgress struct {
 	attentionUsed                                          string
 	windowLabel                                            string
 	vramShortfall, ramShortfall                            string
-	window, windows, windowStep, windowSteps, resumedUnits int
+	window, windows, windowStep, windowSteps, sampleOffset int
 	h3Block, h3Blocks                                      int
 	decodeStartBlock, previousGrid                         int
 	lastArea                                               videoArea
@@ -41,7 +41,9 @@ func (w *wanProgress) restart(cfg float64) {
 // for a single window. The decoder pads the shortest clip to one block.
 func (w *wanProgress) startH3(video VideoOptions, status RunnerStatus) {
 	w.h3Blocks = max(1, (video.NativeFrames()-video.omittedHistory(status)-5)/17)
-	w.motion = video.LongEnabled() && video.Long.Method == "motion"
+	if video.LongEnabled() {
+		w.windows, w.motion = video.Windows(), video.Long.Method == "motion"
+	}
 }
 
 type videoArea struct {
@@ -133,6 +135,40 @@ func h3WindowStep(event string) (i, count, step, steps int, motion, ok bool) {
 	return i, count, step, steps, mode == "1", mode == "0" || mode == "1"
 }
 
+func (w *wanProgress) pastSampling() bool {
+	return w.stage == "audio" || w.stage == "decode" || w.stage == "save"
+}
+
+// Context visits every window per step. Motion finishes all steps in a
+// window first. Only restart can begin a new pass over completed work.
+func (w *wanProgress) advanceWindow(event string, steps int) bool {
+	i, count, j, size, motion, ok := h3WindowStep(event)
+	if !ok || size != steps || w.stage == "resume" || w.pastSampling() {
+		return false
+	}
+	if w.windows > 0 && (count != w.windows || motion != w.motion) {
+		return false
+	}
+	unit, within, width := j, i, count
+	if motion {
+		unit, within, width = i, j, size
+	}
+	completed := (unit-1)*width + within - 1
+	if unit <= w.resumedStep || w.window > 0 && completed <= w.stepsDone {
+		return false
+	}
+	if w.window == 0 {
+		// Even when the resume notice or first few windows were lost,
+		// the clock only measures work following this first observation.
+		w.samplingSince, w.sampleOffset = time.Now(), completed
+	}
+	w.stage, w.stepsDone = "sample", completed
+	w.window, w.windows, w.windowStep, w.windowSteps, w.motion = i, count, j, size, motion
+	w.windowLabel = fmt.Sprintf("Janela %d/%d · passo %d/%d", i, count, j, size)
+	w.segment, w.segments, w.evaluation = 0, 0, 0
+	return true
+}
+
 func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	if w.attempt == 0 {
 		w.restart(1)
@@ -195,7 +231,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		counter, n, total = nativeVideoCounter(line[len("wildvideo "):])
 	}
 	switch {
-	case counter == "segment" && w.stage == "sample":
+	case counter == "segment" && w.stage == "sample" && (w.windows == 0 || w.window > 0):
 		if n == 0 && w.segments > 0 && w.segment == w.segments {
 			w.evaluation++
 		}
@@ -210,17 +246,23 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	case counter == "chunk" && (w.stage == "reference" || w.stage == "decode"):
 		w.chunk, w.chunks = n, total
 	case counter == "h3 input" && w.h3Blocks > 0:
-		if n < 1 || total > 4 || w.stage == "decode" || w.stage == "resume" {
+		if n < 1 || total > 4 || w.pastSampling() || w.stage == "resume" || w.window > 0 {
 			return Progress{}, false
 		}
 		w.stage, w.h3Input, w.h3Inputs = "reference", n, total
 		w.tile, w.tiles, w.chunk, w.chunks = 0, 1, 0, 0
 	case w.h3Blocks > 0 && strings.HasPrefix(line, "wildvideo h3 history reused"):
+		if w.pastSampling() || w.stage == "resume" || w.window > 0 {
+			return Progress{}, false
+		}
 		w.h3Input, w.h3Inputs = 1, 1
 		w.stage = "reference"
 		w.high = max(w.high, 23)
 		return Progress{Phase: "encoding", Message: "Quadros de referência recuperados da RAM", VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
 	case w.h3Inputs > 0 && strings.HasPrefix(line, "wildvideo h3 history audio"):
+		if w.pastSampling() || w.stage == "resume" || w.window > 0 {
+			return Progress{}, false
+		}
 		w.stage = "history_audio"
 		w.high = max(w.high, 24)
 		return Progress{Phase: "encoding", Message: "Codificando o áudio do vídeo de referência",
@@ -234,32 +276,40 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		return Progress{Phase: "encoding", Message: fmt.Sprintf("Preparando roteiro · trecho %d/%d", n, total),
 			Current: n - 1, Total: total, VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
 	case strings.HasPrefix(line, "wildvideo h3 resume decode"):
+		if w.window > 0 || w.resumedStep > 0 || w.pastSampling() {
+			return Progress{}, false
+		}
 		w.stage = "resume"
 		w.high = max(w.high, 86)
 		return Progress{Phase: "preparing", Message: "Geração já concluída · retomando a decodificação do vídeo",
 			VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
 	case isWindow:
-		i, count, j, size, motion, ok := h3WindowStep(window)
-		if !ok || size != steps {
+		if !w.advanceWindow(window, steps) {
 			return Progress{}, false
 		}
-		if w.windows == 0 {
-			w.samplingSince = time.Now()
+	case counter == "saved step" || counter == "resumed step":
+		units := steps
+		if w.motion {
+			units = w.windows
+			if units == 0 && total <= 500 && counter == "resumed step" {
+				units = total
+			}
 		}
-		// Many segment notices can refer to the very same window and
-		// denoising step. Keep the label until either counter changes.
-		if w.window != i || w.windows != count || w.windowStep != j || w.windowSteps != size {
-			w.windowLabel = fmt.Sprintf("Janela %d/%d · passo %d/%d", i, count, j, size)
+		if n == 0 || total != units {
+			return Progress{}, false
 		}
-		w.stage, w.window, w.windows, w.windowStep, w.windowSteps, w.motion = "sample", i, count, j, size, motion
-		w.segment, w.segments, w.evaluation = 0, 0, 0
-	case counter == "saved step" && n > 0 && (total == steps || w.motion && total == w.windows):
-		w.savedStep = max(w.savedStep, n)
-		return Progress{}, false
-	case counter == "resumed step" && n > 0 && (total == steps || w.motion):
-		w.resumedUnits = total
-		if w.stage == "resume" && n == total && w.h3Blocks > 0 {
-			w.resumedStep = n
+		if counter == "saved step" {
+			w.savedStep = max(w.savedStep, n)
+			return Progress{}, false
+		}
+		if w.window > 0 || w.resumedStep > 0 || w.pastSampling() {
+			return Progress{}, false
+		}
+		if w.stage == "resume" && n != total {
+			return Progress{}, false
+		}
+		w.resumedStep = n
+		if w.stage == "resume" && w.h3Blocks > 0 {
 			if !w.motion {
 				w.stepsDone = n
 			}
@@ -267,11 +317,12 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 				Current: n, Total: total, VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
 		}
 		if w.motion {
-			w.resumedStep, w.samplingSince = n, time.Now()
+			w.windows = total
 			w.high = max(w.high, 30+56*n/total)
 			return Progress{Phase: "sampling", Message: fmt.Sprintf("Retomado · %d/%d janelas já concluídas", n, total), Current: n, Total: total, VideoPercent: w.high, VideoAttempt: w.attempt}, true
 		}
-		w.stepsDone, w.resumedStep, w.stage, w.samplingSince = n, n, "sample", time.Now()
+		w.stepsDone, w.sampleOffset = n, n
+		w.stage, w.samplingSince = "sample", time.Now()
 		w.high = max(w.high, 30+56*n/steps)
 		return Progress{Phase: "sampling", Message: fmt.Sprintf("Retomado da RAM · %d/%d passos já concluídos", n, steps), Current: n, Total: steps, VideoPercent: w.high, VideoAttempt: w.attempt}, true
 	case strings.Contains(line, "auto-fit: --backend") && strings.Contains(line, "--params-backend") && strings.Contains(line, "=cpu"):
@@ -300,7 +351,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		return Progress{Phase: "encoding", Message: "Codificação do prompt recuperada do cache", VideoPercent: w.high, VideoAttempt: w.attempt}, true
 	case strings.Contains(line, "generate_video ") && !strings.Contains(line, "completed"):
 		// The native dimensions banner is also printed on decode-only recovery.
-		if w.stage == "resume" {
+		if steps <= 0 || w.stage == "resume" || w.pastSampling() || w.window > 0 || w.resumedStep > 0 {
 			return Progress{}, false
 		}
 		w.stage, w.samplingSince = "sample", time.Now()
@@ -381,38 +432,33 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		}
 		p.Message = w.videoAreaLabel()
 	case "sample":
+		if steps <= 0 {
+			return Progress{}, false
+		}
 		eval := min(float64(w.evaluations), float64(w.evaluation)+float64(w.segment)/float64(max(1, w.segments)))
-		f := min(1., (float64(w.stepsDone)+eval/float64(w.evaluations))/float64(steps))
 		p.Phase, p.Current, p.Total = "sampling", w.stepsDone, steps
-		if w.windows > 0 {
-			completed := (w.windowStep-1)*w.windows + w.window - 1
-			if w.motion {
-				completed = (w.window-1)*w.windowSteps + w.windowStep - 1
-			}
-			p.Current, p.Total = completed, w.windowSteps*w.windows
-			f = (float64(completed) + eval/float64(w.evaluations)) / float64(p.Total)
-			p.Message = w.windowLabel
+		if w.window > 0 {
+			p.Total, p.Message = w.windowSteps*w.windows, w.windowLabel
 		} else {
 			p.Message = fmt.Sprintf("Difusão · passo %d/%d", min(steps, w.stepsDone+1), steps)
 			if w.segments > 0 {
 				p.Message += fmt.Sprintf(" · segmentos concluídos %d/%d", w.segment, w.segments)
 			}
 		}
-		local = 30 + 56*f
-		resumed := float64(w.resumedStep) / float64(max(1, w.resumedUnits))
-		newWork := f - resumed
-		// On a late resume the entire remaining clip can be under 5% of
-		// the original. Warm up the estimate against unfinished work only.
-		threshold := 0.05
-		if w.windows > 0 && w.resumedUnits > 0 && w.resumedStep > 0 && p.Total%w.resumedUnits == 0 {
-			// Subtract whole steps before dividing. Subtracting fractions
-			// near 1 can round the first complete step below the threshold.
-			offset := w.resumedStep * (p.Total / w.resumedUnits)
-			newWork = (float64(p.Current-offset) + eval/float64(w.evaluations)) / float64(p.Total)
-			threshold = max(float64(p.Total-offset)*0.05, 1) / float64(p.Total)
+		done := min(float64(p.Total), float64(p.Current)+eval/float64(w.evaluations))
+		local = 30 + 56*done/float64(p.Total)
+		// Keep work in whole step units until the final division. On late
+		// resumes warm up against only the remaining part of the timeline.
+		measured := done - float64(w.sampleOffset)
+		threshold := float64(p.Total) * 0.05
+		if w.window > 0 && w.sampleOffset > 0 {
+			threshold = max(float64(p.Total-w.sampleOffset)*0.05, 1)
 		}
-		if elapsed := time.Since(w.samplingSince).Seconds(); newWork >= threshold && elapsed >= 4 {
-			p.VideoETASeconds = int(math.Ceil(elapsed / newWork * ((1 - f) + 12./56)))
+		if measured >= threshold {
+			if elapsed := time.Since(w.samplingSince).Seconds(); elapsed >= 4 {
+				remaining := float64(p.Total) - done + float64(p.Total)*12/56
+				p.VideoETASeconds = int(math.Ceil(elapsed / measured * remaining))
+			}
 		}
 	case "save":
 		p.Phase, p.Message, local = "saving", "Finalizando e gravando o arquivo WebM", 99

@@ -3,14 +3,12 @@ package imagegen
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
-	"os"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func openWanReference(size int64) wanReference {
+func openWanReference(size int64, keepView bool) wanReference {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return wanReference{}
@@ -24,19 +22,10 @@ func openWanReference(size int64) wanReference {
 		}
 		return wanReference{}
 	}
-	return wanReference{size: size, name: name, close: func() { windows.CloseHandle(h) }, view: func(length int, use func([]byte) error) (err error) {
-		if length <= 0 || int64(length) > size || use == nil {
-			return os.ErrInvalid
-		}
-		view, err := mapWanView(h, length)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if unmapErr := windows.UnmapViewOfFile(uintptr(unsafe.Pointer(unsafe.SliceData(view)))); unmapErr != nil {
-				err = errors.Join(err, unmapErr)
-			}
-		}()
-		return use(view)
-	}}
+	m := wanReference{size: size, name: name, close: func() { windows.CloseHandle(h) }}
+	return m.withViews(keepView, func(length int) ([]byte, error) {
+		return mapWanView(h, length)
+	}, func(view []byte) error {
+		return windows.UnmapViewOfFile(uintptr(unsafe.Pointer(unsafe.SliceData(view))))
+	})
 }

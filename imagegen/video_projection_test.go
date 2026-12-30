@@ -3,6 +3,7 @@ package imagegen
 import (
 	"encoding/binary"
 	"math"
+	"os"
 	"os/exec"
 	"testing"
 
@@ -20,6 +21,72 @@ func projectionFixture(data []byte, w, h, n int) {
 	put(projectionHeader, 2)
 	put(projectionHeader+4, -1)
 	put(projectionHeader+4*(w*h*n*23+1), 1)
+}
+
+func TestVideoProjectionViewLifetime(t *testing.T) {
+	var maps, unmaps, closes int
+	m := wanReference{size: projectionBytes, close: func() {
+		require.Equal(t, 1, unmaps)
+		closes++
+	}}
+	m = m.withViews(true, func(n int) ([]byte, error) {
+		maps++
+		require.Equal(t, projectionBytes, n)
+		if maps == 1 {
+			return nil, os.ErrInvalid
+		}
+		return make([]byte, n), nil
+	}, func(data []byte) error {
+		require.Len(t, data, projectionBytes)
+		unmaps++
+		return nil
+	})
+	p := &VideoProjection{memory: m}
+	p.resetAttempt()
+	require.Zero(t, maps)
+	require.Nil(t, p.Next(true)) // A failed map can be retried.
+	require.Nil(t, p.Next(false))
+	for range 10 {
+		require.Nil(t, p.Next(false))
+	}
+	p.resetAttempt()
+	require.NoError(t, m.view(4, func(data []byte) error {
+		require.Zero(t, binary.LittleEndian.Uint32(data))
+		require.Equal(t, 4, cap(data))
+		return nil
+	}))
+	require.Nil(t, p.Next(false))
+	require.Equal(t, 2, maps)
+	require.Zero(t, unmaps)
+	p.Close()
+	m.release()
+	require.Equal(t, 1, unmaps)
+	require.Equal(t, 1, closes)
+}
+
+func TestVideoProjectionConcurrentReaders(t *testing.T) {
+	data := make([]byte, projectionHeader+24*4*2)
+	projectionFixture(data, 1, 1, 2)
+	p := &VideoProjection{memory: wanReference{view: func(_ int, use func([]byte) error) error {
+		return use(data)
+	}}}
+	start := make(chan struct{})
+	results := make(chan *ProjectionStrip, 8)
+	for range cap(results) {
+		go func() {
+			<-start
+			results <- p.Next(false)
+		}()
+	}
+	close(start)
+	received := 0
+	for range cap(results) {
+		if <-results != nil {
+			received++
+		}
+	}
+	require.Equal(t, 1, received)
+	require.Equal(t, uint32(1), binary.LittleEndian.Uint32(data))
 }
 
 func TestLiveVideoProjectionMailbox(t *testing.T) {

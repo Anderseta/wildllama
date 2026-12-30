@@ -6,7 +6,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func openWanReference(size int64) wanReference {
+func openWanReference(size int64, keepView bool) wanReference {
 	fd, err := unix.MemfdCreate("wildllama-wan", unix.MFD_CLOEXEC)
 	if err != nil {
 		return wanReference{}
@@ -17,12 +17,8 @@ func openWanReference(size int64) wanReference {
 		return wanReference{}
 	}
 	// os/exec installs the first ExtraFiles entry at descriptor 3 in the child.
-	return wanReference{size: size, name: "fd:3", file: file, close: func() { file.Close() }, view: func(length int, use func([]byte) error) error {
-		data, err := unix.Mmap(fd, 0, length, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-		if err != nil {
-			return err
-		}
-		defer unix.Munmap(data)
-		return use(data)
-	}}
+	m := wanReference{size: size, name: "fd:3", file: file, close: func() { file.Close() }}
+	return m.withViews(keepView, func(length int) ([]byte, error) {
+		return unix.Mmap(fd, 0, length, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	}, unix.Munmap)
 }

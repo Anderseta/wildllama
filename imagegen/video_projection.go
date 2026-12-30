@@ -15,8 +15,9 @@ const projectionBytes = 2 << 20
 const projectionHeader = 384
 
 type VideoProjection struct {
-	mu     sync.Mutex
-	memory wanReference
+	mu        sync.Mutex
+	memory    wanReference
+	requested bool
 }
 
 type ProjectionStrip struct {
@@ -32,7 +33,9 @@ type ProjectionStrip struct {
 }
 
 func NewVideoProjection() *VideoProjection {
-	m := newWanReference(projectionBytes)
+	// Keep the reader's view from the first poll until Close. Idle polls
+	// only need to check the publication word, not remap the entire buffer.
+	m := openWanReference(projectionBytes, true)
 	if m.view == nil {
 		m.release()
 		return nil
@@ -64,9 +67,12 @@ func (p *VideoProjection) resetAttempt() {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.memory.view != nil {
+	// Without a request the worker cannot have published anything. Leave
+	// the reader unmapped across retries if the viewer was never opened.
+	if p.requested && p.memory.view != nil {
 		_ = p.memory.view(4, func(data []byte) error {
 			atomic.StoreUint32((*uint32)(unsafe.Pointer(&data[0])), 0)
+			p.requested = false
 			return nil
 		})
 	}
@@ -88,6 +94,7 @@ func (p *VideoProjection) Next(fresh bool) *ProjectionStrip {
 	}
 	var result *ProjectionStrip
 	_ = p.memory.view(projectionBytes, func(data []byte) error {
+		p.requested = true
 		state := (*uint32)(unsafe.Pointer(&data[0]))
 		switch atomic.LoadUint32(state) {
 		case 2:

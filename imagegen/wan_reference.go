@@ -17,37 +17,67 @@ type wanReference struct {
 	view  func(int, func([]byte) error) error
 }
 
-// Checkpoints and cache leases copy references by value. All copies must
-// stop using the handle before the OS can assign it to another mapping.
 func newWanReference(size int64) wanReference {
 	if size <= 0 {
 		return wanReference{}
 	}
-	m := openWanReference(size)
-	if m.close == nil {
-		return wanReference{}
-	}
+	return openWanReference(size, false)
+}
+
+// Checkpoints and cache leases copy references by value. All copies must
+// stop using the handle before the OS can assign it to another mapping.
+// Only the fixed-size preview mailbox keeps a view between callbacks.
+func (m wanReference) withViews(keepView bool, mapView func(int) ([]byte, error), unmapView func([]byte) error) wanReference {
 	var mu sync.RWMutex
-	closeMapping, view := m.close, m.view
+	var shared []byte
+	closeMapping, size := m.close, m.size
 	m.close = func() {
 		mu.Lock()
 		defer mu.Unlock()
 		if closeMapping != nil {
+			if shared != nil {
+				_ = unmapView(shared)
+				shared = nil
+			}
 			closeMapping()
 			closeMapping = nil
 		}
 	}
-	m.view = func(length int, use func([]byte) error) error {
+	m.view = func(length int, use func([]byte) error) (err error) {
 		// On Linux mmap can succeed even past the end of the memfd.
 		if length <= 0 || int64(length) > size || use == nil {
 			return os.ErrInvalid
+		}
+		if keepView {
+			mu.Lock()
+			defer mu.Unlock()
+			if closeMapping == nil {
+				return os.ErrClosed
+			}
+			if shared == nil {
+				data, err := mapView(int(size))
+				if err != nil {
+					return err
+				}
+				shared = data
+			}
+			return use(shared[:length:length])
 		}
 		mu.RLock()
 		defer mu.RUnlock()
 		if closeMapping == nil {
 			return os.ErrClosed
 		}
-		return view(length, use)
+		data, err := mapView(length)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if unmapErr := unmapView(data); unmapErr != nil {
+				err = errors.Join(err, unmapErr)
+			}
+		}()
+		return use(data)
 	}
 	return m
 }
