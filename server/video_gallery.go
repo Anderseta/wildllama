@@ -248,10 +248,15 @@ func (v *imageService) finalizeVideoRecordLocked(job *imageJob) {
 	stored.fromJob(job)
 	if err := v.writeVideoRecordLocked(stored); err != nil {
 		slog.Warn("save final video timings", "id", job.ID, "error", err)
-		existing, readErr := v.readVideoFile(job.ID, v.videoRecordPath(job.ID))
-		if readErr != nil || videoDeletionKey(existing.videoRecord) != videoDeletionKey(stored.videoRecord) || checkVideoOutput(job.ID, existing.videoRecord) != nil {
+		// A matching file alone cannot confirm the storyboard or duration.
+		// Apply the same checks as restart before releasing the saved step.
+		existing, readErr := v.readVideo(job.ID)
+		if readErr == nil {
+			readErr = job.checkGalleryPublication(existing)
+		}
+		if readErr != nil {
 			job.VideoRecordPending = true
-			job.CheckpointError = "Registro do vídeo pendente. O ponto de retomada foi preservado. " + err.Error()
+			job.CheckpointError = "Registro do vídeo pendente. O ponto de retomada foi preservado. " + errors.Join(err, readErr).Error()
 			return
 		}
 	}
@@ -265,6 +270,9 @@ func (v *imageService) finalizeVideoRecordLocked(job *imageJob) {
 // Check the request as well as the file before treating an interrupted
 // generation as published. Older records may lack timing or a resolved seed.
 func (j *imageJob) checkRecoveredVideo(r videoRecord) error {
+	if r.FrameAssetID != "" && j.ParentAssetID != "" && r.FrameAssetID != j.ParentAssetID {
+		return errors.New("A imagem inicial do vídeo salvo não corresponde à geração original.")
+	}
 	if j.Video != nil && (r.Frames != 0 && r.Frames != j.Video.PublishedFrames() || r.FPS != 0 && r.FPS != j.Video.FPS) {
 		return errors.New("A duração ou a taxa de quadros do vídeo salvo não corresponde à geração original.")
 	}
@@ -289,6 +297,9 @@ func (j *imageJob) checkGalleryPublication(r storedVideo) error {
 		if d.Width != 0 && p.Width != 0 && d.Width != p.Width ||
 			d.Height != 0 && p.Height != 0 && d.Height != p.Height ||
 			d.Steps != 0 && p.Steps != 0 && d.Steps != p.Steps ||
+			d.CFG != 0 && p.CFGScale != 0 && d.CFG != p.CFGScale ||
+			d.Sampler != "" && p.Sampler != "" && d.Sampler != p.Sampler ||
+			d.Scheduler != "" && p.Scheduler != "" && d.Scheduler != p.Scheduler ||
 			d.Prompt != "" && g.Prompt != "" && d.Prompt != g.Prompt ||
 			d.Negative != "" && g.NegativePrompt != "" && d.Negative != g.NegativePrompt ||
 			d.Model != "" && p.DiffusionModel != "" && d.Model != filepath.Base(p.DiffusionModel) {
@@ -297,6 +308,7 @@ func (j *imageJob) checkGalleryPublication(r storedVideo) error {
 	}
 	if video := j.Video; video != nil && d != nil {
 		if d.Timeline != nil && d.Timeline.Enabled && (!video.LongEnabled() || *d.Timeline != *video.Long) ||
+			d.Windows != 0 && d.Windows != video.Windows() ||
 			d.Story != "" && d.Story != video.Story ||
 			len(d.WindowPrompts) != 0 && !slices.Equal(d.WindowPrompts, video.WindowPrompts) {
 			return errors.New("O roteiro do vídeo salvo não corresponde à geração original.")
