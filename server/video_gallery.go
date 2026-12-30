@@ -741,7 +741,19 @@ func (s *Server) videoPosterHandler(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	data, err := imagegen.MiddleVideoWebPContext(ctx, f, r.Frames)
+	var content io.ReadSeeker
+	var err error
+	if c.Request.Method == http.MethodHead {
+		// With an explicit MIME type, ServeContent only seeks to compute
+		// the response length and ranges for HEAD. No payload is needed.
+		var size int64
+		size, err = imagegen.MiddleVideoWebPSizeContext(ctx, f, r.Frames)
+		content = io.NewSectionReader(bytes.NewReader(nil), 0, size)
+	} else {
+		var data []byte
+		data, err = imagegen.MiddleVideoWebPContext(ctx, f, r.Frames)
+		content = bytes.NewReader(data)
+	}
 	// The WebP owns its bytes. A slow viewer must not keep the original
 	// clip locked against deletion after extraction on Windows.
 	f.Close()
@@ -754,7 +766,7 @@ func (s *Server) videoPosterHandler(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "private, max-age=86400, immutable")
 	c.Header("Content-Type", "image/webp")
-	http.ServeContent(c.Writer, c.Request, "poster.webp", info.ModTime(), bytes.NewReader(data))
+	http.ServeContent(c.Writer, c.Request, "poster.webp", info.ModTime(), content)
 }
 
 func legacyVideoDetails(ctx context.Context, r videoRecord) *videoDetails {

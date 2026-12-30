@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -544,6 +545,49 @@ func (w videoJSONWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type videoJobsResponse struct {
+	GalleryRevision uint64      `json:"gallery_revision"`
+	Jobs            []*imageJob `json:"jobs"`
+}
+
+type videoQueueResponse struct {
+	videoJobsResponse
+	MediaBusy     bool                      `json:"media_busy"`
+	Projection    *imagegen.ProjectionStrip `json:"projection,omitempty"`
+	ProjectionID  string                    `json:"projection_id,omitempty"`
+	QueueComplete bool                      `json:"queue_complete"`
+}
+
+// An Encoder buffers its entire argument. Paused H3 jobs can each retain a
+// 256 KiB storyboard, so encode the history one detached job at a time.
+func (r videoJobsResponse) writeHistory(ctx context.Context, w io.Writer) error {
+	if len(r.Jobs) < 2 {
+		return json.NewEncoder(videoJSONWriter{w}).Encode(r)
+	}
+	out := bufio.NewWriter(w)
+	if _, err := fmt.Fprintf(out, `{"gallery_revision":%d,"jobs":[`, r.GalleryRevision); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(videoJSONWriter{out})
+	for i, job := range r.Jobs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if i > 0 {
+			if err := out.WriteByte(','); err != nil {
+				return err
+			}
+		}
+		if err := enc.Encode(job); err != nil {
+			return err
+		}
+	}
+	if _, err := out.WriteString("]}"); err != nil {
+		return err
+	}
+	return out.Flush()
+}
+
 func (s *Server) videoJobsHandler(c *gin.Context) {
 	v := s.imageService()
 	ctx := c.Request.Context()
@@ -585,20 +629,22 @@ func (s *Server) videoJobsHandler(c *gin.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	response := gin.H{"jobs": jobs, "gallery_revision": revision}
-	if queueOnly {
-		response["queue_complete"] = requestID == ""
-		response["media_busy"] = busy
-	}
-	if preview != nil {
-		c.Header("Cache-Control", "no-store")
-		if strip := preview.Next(c.Query("projection_start") == "1"); strip != nil {
-			response["projection"] = strip
-			response["projection_id"] = requested
-		}
-	}
 	c.Header("Content-Type", "application/json; charset=utf-8")
-	if err := json.NewEncoder(videoJSONWriter{c.Writer}).Encode(response); err != nil {
+	response := videoJobsResponse{GalleryRevision: revision, Jobs: jobs}
+	var err error
+	if queueOnly {
+		queue := videoQueueResponse{videoJobsResponse: response, QueueComplete: requestID == "", MediaBusy: busy}
+		if preview != nil {
+			c.Header("Cache-Control", "no-store")
+			if strip := preview.Next(c.Query("projection_start") == "1"); strip != nil {
+				queue.Projection, queue.ProjectionID = strip, requested
+			}
+		}
+		err = json.NewEncoder(videoJSONWriter{c.Writer}).Encode(queue)
+	} else {
+		err = response.writeHistory(ctx, c.Writer)
+	}
+	if err != nil {
 		_ = c.Error(err)
 		c.Abort()
 	}
