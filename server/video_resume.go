@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -118,7 +119,8 @@ func (s *Server) videoPauseHandler(c *gin.Context) {
 // A draft is mutable. Bind each resumable video to its own validated sample,
 // never to whichever audio is currently selected in the desktop editor.
 func videoVoiceDigest(wav []byte) string {
-	return fmt.Sprintf("%x", sha256.Sum256(wav))
+	sum := sha256.Sum256(wav)
+	return hex.EncodeToString(sum[:])
 }
 
 func (j *imageJob) resumeVoice() ([]byte, error) {
@@ -135,15 +137,14 @@ func (j *imageJob) resumeVoice() ([]byte, error) {
 	if path == "" {
 		return nil, errors.New("local de retomada indisponível")
 	}
-	return j.readStoredVoice(path + ".voice")
+	return j.readStoredVoice(path+".voice", true)
 }
 
-// When the validated sample is still in RAM, compare it in bounded chunks
-// instead of allocating another copy during each pause or shutdown.
-func (j *imageJob) readStoredVoice(path string) ([]byte, error) {
-	// Ten seconds of mono PCM16 at 32 kHz plus the WAV header.
+// Only a manual resume needs the entire sample. Check the digest at startup
+// and compare to a validated RAM copy on pause or shutdown in bounded chunks.
+func (j *imageJob) readStoredVoice(path string, load bool) ([]byte, error) {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 640044 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > imagegen.MaxVideoVoiceBytes {
 		return nil, errors.New("amostra de voz original indisponível")
 	}
 	f, err := os.Open(path)
@@ -157,7 +158,13 @@ func (j *imageJob) readStoredVoice(path string) ([]byte, error) {
 	}
 	sample := j.voiceReference
 	mismatch := errors.New("a amostra de voz salva não corresponde a este vídeo")
-	if sample == nil {
+	if sample == nil && !load {
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(f, opened.Size()))
+		if err != nil || n != opened.Size() || hex.EncodeToString(h.Sum(nil)) != j.VoiceDigest {
+			return nil, mismatch
+		}
+	} else if sample == nil {
 		sample = make([]byte, opened.Size())
 		if _, err := io.ReadFull(f, sample); err != nil || videoVoiceDigest(sample) != j.VoiceDigest {
 			return nil, mismatch
@@ -207,7 +214,7 @@ func (j *imageJob) saveVoiceWithCheckpointReserve(path string, checkpointBytes i
 	if path == "" || j.voiceReference == nil || videoVoiceDigest(j.voiceReference) != j.VoiceDigest {
 		return errors.New("amostra de voz de retomada inconsistente")
 	}
-	if _, err := j.readStoredVoice(path + ".voice"); err == nil {
+	if _, err := j.readStoredVoice(path+".voice", false); err == nil {
 		if checkpointBytes > 0 {
 			return j.checkResumeWrite(path, checkpointBytes)
 		}
@@ -272,6 +279,14 @@ func (j *imageJob) discoverSavedStep() {
 	// Keep its inputs even if power fails while it waits for the worker.
 	// Never silently replace a missing or damaged committed step with zero.
 	preserveRetry := j.ResumeFromStart || j.unreadableStep
+	// The first durable write can be the voice alone, before either the
+	// first checkpoint or the paused history is committed. Recover a manual
+	// retry only when the sidecar belongs to this exact request.
+	if j.Status == "interrupted" && !preserveRetry && n == 0 && j.Video.LongResume() && j.VoiceDigest != "" {
+		if _, err := j.readStoredVoice(path+".voice", false); err == nil {
+			j.ResumeFromStart, preserveRetry = true, true
+		}
+	}
 	if j.Status == "interrupted" && (preserveRetry || n > 0 && j.Video.LongResume()) {
 		j.markVideoPaused()
 	}

@@ -14,20 +14,36 @@ const (
 	miniMaxPictureTag = "<Picture 1>"
 )
 
+// MiniMax voice references are mono PCM16, 32 kHz, with a canonical WAV header.
+const (
+	voiceBytesPerSecond = 32000 * 2
+	MinVideoVoiceBytes  = 44 + voiceBytesPerSecond
+	MaxVideoVoiceBytes  = 44 + 10*voiceBytesPerSecond
+)
+
+var errInvalidVideoVoice = errors.New("amostra de voz inválida: use WAV PCM de 16 bits, mono, 32 kHz, de 1 a 10 segundos")
+
+// CheckVideoVoiceSize rejects impossible samples before fingerprinting a request.
+func CheckVideoVoiceSize(size int) error {
+	if size < MinVideoVoiceBytes || size > MaxVideoVoiceBytes || size%2 != 0 {
+		return errInvalidVideoVoice
+	}
+	return nil
+}
+
 // Accept only the canonical format produced by the desktop importer. Keeping
 // the input bounded also bounds the number of audio tokens in every DiT step.
 func validateVoiceReference(wav []byte) error {
-	const bytesPerSecond = 32000 * 2
 	n := len(wav) - 44
 	le := binary.LittleEndian
-	if n < bytesPerSecond || n > 10*bytesPerSecond || n%2 != 0 ||
+	if CheckVideoVoiceSize(len(wav)) != nil ||
 		string(wav[:4]) != "RIFF" || le.Uint32(wav[4:]) != uint32(n+36) ||
 		string(wav[8:16]) != "WAVEfmt " || le.Uint32(wav[16:]) != 16 ||
 		le.Uint16(wav[20:]) != 1 || le.Uint16(wav[22:]) != 1 ||
-		le.Uint32(wav[24:]) != 32000 || le.Uint32(wav[28:]) != bytesPerSecond ||
+		le.Uint32(wav[24:]) != 32000 || le.Uint32(wav[28:]) != voiceBytesPerSecond ||
 		le.Uint16(wav[32:]) != 2 || le.Uint16(wav[34:]) != 16 ||
 		string(wav[36:40]) != "data" || le.Uint32(wav[40:]) != uint32(n) {
-		return errors.New("amostra de voz inválida: use WAV PCM de 16 bits, mono, 32 kHz, de 1 a 10 segundos")
+		return errInvalidVideoVoice
 	}
 	return nil
 }

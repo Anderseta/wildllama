@@ -777,6 +777,14 @@ func videoJobConfig(config imageConfig) imageConfig {
 // Keep a prepared source attached through enqueue. A slow client reading the
 // acknowledgement must not block detaching or submitting other videos.
 func (v *imageService) submitVideoJob(mode, recipe string, revision []string, req videoJobRequest) (int, gin.H) {
+	// omitempty fingerprints an explicit empty sample exactly like a request
+	// without a voice. Reject impossible sizes before replay lookup or another
+	// base64 encoding. ValidateRequest still checks the complete WAV header.
+	if req.VoiceReference != nil {
+		if err := imagegen.CheckVideoVoiceSize(len(req.VoiceReference)); err != nil {
+			return http.StatusBadRequest, gin.H{"error": err.Error()}
+		}
+	}
 	fingerprint := req.fingerprint(mode, recipe)
 	v.mu.Lock()
 	for _, job := range v.jobs {
