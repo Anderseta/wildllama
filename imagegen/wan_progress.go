@@ -309,7 +309,11 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 			return Progress{}, false
 		}
 		w.resumedStep = n
-		if w.stage == "resume" && w.h3Blocks > 0 {
+		// A successful full restore also confirms decode-only recovery
+		// when the earlier H3 preflight notice was lost.
+		if w.h3Blocks > 0 && n == total {
+			w.stage, w.samplingSince = "resume", time.Time{}
+			w.high = max(w.high, 86)
 			if !w.motion {
 				w.stepsDone = n
 			}
@@ -356,10 +360,16 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		}
 		w.stage, w.samplingSince = "sample", time.Now()
 	case w.h3Blocks > 0 && strings.Contains(line, "generating latent video completed"):
+		if w.pastSampling() {
+			return Progress{}, false
+		}
 		w.stage = "audio"
 		w.high = max(w.high, 86)
 		return Progress{Phase: "decoding", Message: "Decodificando o áudio do vídeo", VideoPercent: w.high, VideoAttempt: w.attempt}, true
 	case w.h3Blocks > 0 && strings.Contains(line, "decoding audio latent completed"):
+		if w.stage == "decode" || w.stage == "save" {
+			return Progress{}, false
+		}
 		w.stage, w.tile, w.tiles, w.h3Block = "decode", 0, 1, 0
 		w.chunk, w.chunks = 0, 0
 		w.decodeSince, w.previousGrid, w.h3ExplicitBlocks = time.Time{}, 0, false
@@ -367,11 +377,17 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		w.stage, w.tile, w.tiles, w.chunk, w.chunks = "decode", 0, 1, 0, 0
 	case strings.Contains(line, "decode_first_stage completed"), strings.Contains(line, "save result video to"):
 		w.stage = "save"
-	case counter == "h3 block" && w.h3Blocks > 0 && n > 0 && (w.stage == "decode" || w.stage == "audio"):
+	case counter == "h3 block" && w.h3Blocks > 0 && n > 0:
+		// The packed video decoder alone emits H3 block counters. If
+		// both audio handoff lines were lost, require the expected grid.
+		handoff := total == w.h3Blocks && (w.stage == "sample" || w.stage == "resume")
+		if w.stage != "decode" && w.stage != "audio" && !handoff {
+			return Progress{}, false
+		}
 		// Chained spatial readback announces the next block before it
 		// prints the final bar for the previous grid (native patch 0131).
 		w.previousGrid = 0
-		if n == w.h3Block+1 && w.tiles > 1 && w.tile+1 == w.tiles {
+		if w.h3Block > 0 && n == w.h3Block+1 && w.tiles > 1 && w.tile+1 == w.tiles {
 			w.previousGrid = w.tiles
 		}
 		// Exclude the initial VAE upload and relearn the timing when
