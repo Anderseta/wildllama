@@ -159,7 +159,7 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	}
 	p.MaxRAMMiB -= int((v.RecoveryBytes(p.Width, p.Height) + (1 << 20) - 1) >> 20)
 	run(false)
-	if int64(p.MaxRAMMiB)<<20 >= v.frameWorkingBytes(p)+c.entry.memory.size+(256<<20) {
+	if int64(p.MaxRAMMiB)<<20 >= (RunnerStatus{}).frameWorkingBytes(*v, p)+c.entry.memory.size+(256<<20) {
 		t.Fatal("fixture no longer exercises the previous cache refusal")
 	}
 	run(true)
@@ -205,12 +205,55 @@ func TestMiniMaxHistoryCacheShortDecode(t *testing.T) {
 	// For a short continuation, the padded encoder group is larger than
 	// all 29 decoded frames. Its RGB read strip is capped at 64 Ki pixels.
 	want := int64(640*480*17*12+3*65536) + v.LongLatentBytes(640, 480)
-	if got := s.historyCacheWorkingBytes(v, p); got != want {
+	if got := s.frameWorkingBytes(v, p); got != want {
 		t.Fatalf("short history estimate = %d, want %d", got, want)
 	}
 	s.MiniMaxHistoryCache = false
-	if got := s.historyCacheWorkingBytes(v, p); got != v.frameWorkingBytes(p) {
+	if got := s.frameWorkingBytes(v, p); got != (RunnerStatus{}).frameWorkingBytes(v, p) {
 		t.Fatalf("legacy estimate changed to %d", got)
+	}
+}
+
+func TestMiniMaxStreamedHistoryAdmission(t *testing.T) {
+	p := testProfile(t, t.TempDir())
+	p.Width, p.Height, p.MaxRAMMiB = 320, 256, 32
+	p.AudioVAE, p.Sampler, p.Scheduler, p.Sigmas, p.Steps = p.VAE, "euler", "discrete", "", 8
+	v := VideoOptions{Frames: 56, FPS: 24, Long: &LongVideoOptions{
+		Enabled: true, Method: "motion", Seconds: 3, Window: 141, Overlap: 56, Resume: true,
+	}}
+	if err := v.WithSource(VideoSource{ID: "test", Frames: 99}, true); err != nil {
+		t.Fatal(err)
+	}
+	r := Request{Video: &v, Prompt: "river"}
+	s := RunnerStatus{MiniMaxVideoHistory: true, MiniMaxHistoryCache: true, MiniMaxHistoryTrim: true}
+	for _, model := range []string{MiniMaxVideoT2V, MiniMaxTinyT2V} {
+		p.ModelID = model
+		if err := s.ValidateRequest(p, r); err != nil {
+			t.Fatal(model, err)
+		}
+		total := uint64(320*256*3*77 + v.LongLatentBytes(320, 256) + v.RecoveryBytes(320, 256))
+		if s.CheckFrameMemory(v, p, total) != nil || s.CheckFrameMemory(v, p, total-1) == nil {
+			t.Fatal("wrong physical boundary including recovery")
+		}
+		if ValidateRequest(p, r) == nil {
+			t.Fatal("unknown runner accepted a streaming-only budget")
+		}
+		noTrim := s
+		noTrim.MiniMaxHistoryTrim = false
+		if noTrim.ValidateRequest(p, r) == nil {
+			t.Fatal("untrimmed decode was not charged")
+		}
+		if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+			_, cp, err := s.prepareWanRecovery(p, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			size := cp.size
+			cp.release()
+			if size != v.RecoveryBytes(320, 256) {
+				t.Fatal("missing recovery reserve")
+			}
+		}
 	}
 }
 

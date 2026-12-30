@@ -91,7 +91,7 @@ func (m *wanReference) release() {
 
 // Prioritize a resumable step over caching the VAE reference. Optional recovery
 // buffers must leave room for the native RGB clip within an explicit job cap.
-func prepareWanRecovery(p Profile, r Request) (reference, checkpoint wanReference, err error) {
+func (s RunnerStatus) prepareWanRecovery(p Profile, r Request) (reference, checkpoint wanReference, err error) {
 	// A different step count or window overlap can keep the same buffer
 	// size. Reject incompatible state before the runner takes ownership
 	// and its cleanup can discard the original job's committed step.
@@ -100,7 +100,7 @@ func prepareWanRecovery(p Profile, r Request) (reference, checkpoint wanReferenc
 		return reference, checkpoint, errors.New("O passo salvo é incompatível com os parâmetros do vídeo.")
 	}
 	if r.Video.LongResume() {
-		return prepareLongRecovery(p, r)
+		return s.prepareLongRecovery(p, r)
 	}
 	resuming := r.VideoCheckpoint.Step() > 0
 	if r.Video == nil || r.CPUOnly || !p.OffloadToCPU || p.ModelID != WanRapidI2V {

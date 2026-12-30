@@ -604,8 +604,12 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		file.Close()
 		input.ReferenceImages = append(input.ReferenceImages, filepath.Join(asset.OutputRoot, asset.relativePath()))
 	}
-	if err := imagegen.ValidateRequest(profile, input); err != nil {
-		return err
+	// Continuations depend on the selected runner's history layout. Validate
+	// them once we know it, still before suspending any resident model.
+	if input.Video == nil || input.Video.History == nil {
+		if err := imagegen.ValidateRequest(profile, input); err != nil {
+			return err
+		}
 	}
 	v.mu.Lock()
 	job.Generation = generation
@@ -731,6 +735,11 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	}
 	if !status.Ready {
 		return fmt.Errorf("image runtime is not ready: %s", status.Error)
+	}
+	if input.Video != nil && input.Video.History != nil {
+		if err := status.ValidateRequest(profile, input); err != nil {
+			return err
+		}
 	}
 	// The image plugin and text plugin may target different GPU generations.
 	// Check before releasing text or creating a video checkpoint.

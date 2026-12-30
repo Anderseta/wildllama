@@ -96,6 +96,13 @@ func (v VideoOptions) WindowsSpec() string {
 	return fmt.Sprintf("%d,%d,%d,%d", v.OutputFrames(), v.Long.Window, v.Long.Overlap, how)
 }
 
+// H3 reads the legacy story one line at a time. A single final line ending
+// terminates the last chapter. Keep the caller's text intact for retries,
+// and leave newlines inside individual window prompts untouched.
+func (v VideoOptions) storyText() string {
+	return strings.TrimSuffix(strings.ReplaceAll(v.Story, "\r\n", "\n"), "\n")
+}
+
 func (v VideoOptions) validateTimeline(p Profile) error {
 	if h := v.History; h != nil && (!v.LongEnabled() || v.Long.Method != "motion" || v.Long.Window <= h.Prefix || h.Prefix < 5 || h.Prefix > 56 || h.Prefix%17 != 5 || h.Frames < h.Prefix || h.ID == "") {
 		return errors.New("sobreposição de vídeo inválida")
@@ -142,7 +149,7 @@ func (v VideoOptions) validateTimeline(p Profile) error {
 		bytes := 0
 		for i, text := range v.WindowPrompts {
 			if len(text) > miniMaxWindowPromptBytes-bytes {
-				return errors.New("o roteiro por janela ultrapassa 256 KiB")
+				return fmt.Errorf("o roteiro ultrapassa 256 KiB na janela %d", i+1)
 			}
 			if strings.TrimSpace(text) == "" || strings.ContainsRune(text, '\x00') {
 				return fmt.Errorf("preencha o roteiro da janela %d com texto válido", i+1)
@@ -150,14 +157,18 @@ func (v VideoOptions) validateTimeline(p Profile) error {
 			bytes += len(text)
 		}
 	}
-	// Keep the original format for existing jobs, retries and older clients.
 	if v.Story != "" {
-		if len(v.Story) > miniMaxStoryBytes || strings.ContainsAny(v.Story, "\x00\r") || strings.Count(v.Story, "\n") >= min(32, v.Windows()) {
-			return errors.New("o roteiro deve ter até uma etapa por janela, no máximo 32 etapas e 16 KiB")
+		if len(v.Story) > miniMaxStoryBytes {
+			return errors.New("o roteiro ultrapassa 16 KiB")
 		}
-		for line := range strings.SplitSeq(v.Story, "\n") {
-			if strings.TrimSpace(line) == "" {
-				return errors.New("remova as etapas vazias do roteiro")
+		limit, chapter := min(32, v.Windows()), 0
+		for line := range strings.SplitSeq(v.storyText(), "\n") {
+			chapter++
+			if chapter > limit {
+				return fmt.Errorf("o roteiro excede o limite de etapas deste vídeo (%d)", limit)
+			}
+			if strings.TrimSpace(line) == "" || strings.ContainsAny(line, "\x00\r") {
+				return fmt.Errorf("preencha a etapa %d do roteiro com texto válido", chapter)
 			}
 		}
 	}
@@ -175,13 +186,13 @@ func (v VideoOptions) validateTimeline(p Profile) error {
 
 func (v *VideoOptions) LongResume() bool { return v.LongEnabled() && v.Long.Resume }
 
-func prepareLongRecovery(p Profile, r Request) (wanReference, wanReference, error) {
+func (s RunnerStatus) prepareLongRecovery(p Profile, r Request) (wanReference, wanReference, error) {
 	var empty wanReference
 	bytes := r.Video.RecoveryBytes(p.Width, p.Height)
 	if p.Sampler != "euler" || bytes <= 16 || bytes > 16+2*(128<<20) {
 		return empty, empty, errors.New("a retomada de vídeo longo exige Euler e estado de até 128 MiB")
 	}
-	if r.Video.CheckFrameMemory(p, 0) != nil {
+	if s.CheckFrameMemory(*r.Video, p, 0) != nil {
 		return empty, empty, errors.New("o limite de RAM não comporta o vídeo e a retomada")
 	}
 	if r.VideoCheckpoint.Step() > 0 {

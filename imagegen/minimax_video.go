@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 )
@@ -79,16 +80,16 @@ func (v VideoOptions) pictureTimelineSize() (timelineSize, error) {
 		size.bytes += len(text) + markers*(len(miniMaxPictureTag)-len(miniMaxImageTag))
 	}
 	if v.WindowPrompts == nil {
-		add(v.Story)
+		add(v.storyText())
 		if size.bytes > miniMaxStoryBytes {
 			return timelineSize{}, errors.New("o roteiro com as referências de imagem ultrapassa 16 KiB")
 		}
 		return size, nil
 	}
-	for _, text := range v.WindowPrompts {
+	for i, text := range v.WindowPrompts {
 		add(text)
 		if size.bytes > miniMaxWindowPromptBytes {
-			return timelineSize{}, errors.New("o roteiro com as referências de imagem ultrapassa 256 KiB")
+			return timelineSize{}, fmt.Errorf("o roteiro com as referências de imagem ultrapassa 256 KiB na janela %d", i+1)
 		}
 	}
 	size.bytes += max(0, len(v.WindowPrompts)-1)
@@ -110,10 +111,10 @@ func (v VideoOptions) miniMaxTimeline(sharedPicture bool) (string, error) {
 		if v.WindowPrompts != nil {
 			return strings.Join(v.WindowPrompts, "\x00"), nil
 		}
-		return v.Story, nil
+		return v.storyText(), nil
 	}
 	if v.WindowPrompts == nil {
-		return strings.ReplaceAll(v.Story, miniMaxImageTag, miniMaxPictureTag), nil
+		return strings.ReplaceAll(v.storyText(), miniMaxImageTag, miniMaxPictureTag), nil
 	}
 	// Write directly into the final buffer, without joining the original
 	// script first or allocating a formatted string for each marker.

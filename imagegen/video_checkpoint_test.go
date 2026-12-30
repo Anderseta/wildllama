@@ -427,7 +427,7 @@ func TestWanRecoveryBudgetAndTerminalHostShortfall(t *testing.T) {
 func TestWanRecoveryPrefersCheckpointAndLeavesRGBRoom(t *testing.T) {
 	p := Profile{ModelID: WanRapidI2V, Width: 256, Height: 256, Steps: 4, Sampler: "euler_a", OffloadToCPU: true, MaxRAMMiB: 52}
 	r := Request{Video: &VideoOptions{Frames: 65}}
-	ref, step, err := prepareWanRecovery(p, r)
+	ref, step, err := (RunnerStatus{}).prepareWanRecovery(p, r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,12 +445,12 @@ func TestWanRecoveryPrefersCheckpointAndLeavesRGBRoom(t *testing.T) {
 	}
 	r.VideoCheckpoint = &VideoCheckpoint{memory: step, step: 1, size: step.size, seed: 42}
 	p.MaxRAMMiB = 51
-	if _, _, err := prepareWanRecovery(p, r); err == nil || !strings.Contains(err.Error(), "RAM") || r.VideoCheckpoint.Step() != 1 {
+	if _, _, err := (RunnerStatus{}).prepareWanRecovery(p, r); err == nil || !strings.Contains(err.Error(), "RAM") || r.VideoCheckpoint.Step() != 1 {
 		t.Fatalf("resume must retain the saved step when the cap is too low: %v", err)
 	}
 	p.MaxRAMMiB = 49
 	r.VideoCheckpoint = nil
-	ref2, step2, err := prepareWanRecovery(p, r)
+	ref2, step2, err := (RunnerStatus{}).prepareWanRecovery(p, r)
 	defer ref2.release()
 	defer step2.release()
 	if err != nil || ref2.size != 0 || step2.size != 0 {

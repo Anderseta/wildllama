@@ -310,7 +310,14 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 	v := s.imageService()
 	profile := p.runtimeProfile(mode)
 	miniMax := profile.IsMiniMaxVideo()
-	result := gin.H{"rgb_float_bytes": p.RGBFloatBytes(p.Width, p.Height), "frame_buffer_bytes": p.FrameBufferBytes(profile.Profile)}
+	var layout imagegen.RunnerStatus
+	if p.History != nil {
+		v.mu.Lock()
+		cfg := v.config.Config
+		v.mu.Unlock()
+		layout = cfg.VideoMemoryCapabilities(&p.VideoOptions)
+	}
+	result := gin.H{"rgb_float_bytes": p.RGBFloatBytes(p.Width, p.Height), "frame_buffer_bytes": layout.FrameBufferBytes(p.VideoOptions, profile.Profile)}
 	if miniMax {
 		result["latent_frames"] = 2 + 5*((p.NativeFrames()-5)/17)
 		if p.LongEnabled() {
@@ -334,7 +341,7 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 			result["available_commit_bytes"] = mem.CommitAvailable
 		}
 	}
-	if err := p.CheckFrameMemory(profile.Profile, totalPhysical); err != nil {
+	if err := layout.CheckFrameMemory(p.VideoOptions, profile.Profile, totalPhysical); err != nil {
 		result["frame_memory_error"] = err.Error()
 	}
 	frames := p.OutputFrames()
@@ -827,8 +834,9 @@ func (v *imageService) submitVideoJob(mode, recipe string, revision []string, re
 		return 400, gin.H{"error": err.Error()}
 	}
 	profile := p.runtimeProfile(mode)
+	layout := config.VideoMemoryCapabilities(&p.VideoOptions)
 	mem, _ := discover.GetCPUMem()
-	if err := p.CheckFrameMemory(profile.Profile, mem.TotalMemory); err != nil {
+	if err := layout.CheckFrameMemory(p.VideoOptions, profile.Profile, mem.TotalMemory); err != nil {
 		return http.StatusBadRequest, gin.H{"error": err.Error()}
 	}
 	if req.PreparedFrame && (mode != "i2v" || !exists || asset.Width != p.Width || asset.Height != p.Height) {
@@ -849,7 +857,7 @@ func (v *imageService) submitVideoJob(mode, recipe string, revision []string, re
 		handle.Close()
 		probe.ReferenceImages = []string{filepath.Join(asset.OutputRoot, asset.relativePath())}
 	}
-	if err = imagegen.ValidateRequest(profile.Profile, probe); err != nil {
+	if err = layout.ValidateRequest(profile.Profile, probe); err != nil {
 		return 400, gin.H{"error": err.Error()}
 	}
 	generation, err := imageGenerationFor(request, profile)

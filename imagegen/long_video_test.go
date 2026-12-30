@@ -153,6 +153,65 @@ func TestMiniMaxSharedTimelineMarkers(t *testing.T) {
 	}
 }
 
+func TestMiniMaxStoryLineEndings(t *testing.T) {
+	const raw = "Ação <image1>\r\n  Virar devagar  \nFim\r\n"
+	v := &VideoOptions{Frames: 56, FPS: 24, Story: raw, Long: &LongVideoOptions{
+		Enabled: true, Method: "motion", WindowCount: 3, Window: 39, Overlap: 22,
+	}}
+	r := Request{Prompt: "Cena", Video: v, ReferenceImages: []string{"still.png"}}
+	for _, model := range []string{MiniMaxVideoI2V, MiniMaxTinyI2V} {
+		p := Profile{ModelID: model, Width: 320, Height: 256}
+		for _, shared := range []bool{false, true} {
+			v.Long.KeepReference = shared
+			require.NoError(t, validateVideoMode(p, r))
+			_, text, err := r.miniMaxVideoPrompts()
+			require.NoError(t, err)
+			want := "Ação <image1>\n  Virar devagar  \nFim"
+			if shared {
+				want = "Ação <Picture 1>\n  Virar devagar  \nFim"
+			}
+			require.Equal(t, want, text)
+			require.Equal(t, raw, v.Story)
+		}
+	}
+
+	// In the array format, even a final CRLF is part of the prompt.
+	v.Story = ""
+	v.WindowPrompts = []string{"Ação\r\n", "Virar\r\ndevagar", "Fim\n"}
+	_, text, err := r.miniMaxVideoPrompts()
+	require.NoError(t, err)
+	require.Equal(t, "Ação\r\n\x00Virar\r\ndevagar\x00Fim\n", text)
+}
+
+func TestMiniMaxStoryAdmission(t *testing.T) {
+	p := Profile{ModelID: MiniMaxTinyI2V, Width: 320, Height: 256}
+	v := &VideoOptions{Frames: 56, FPS: 24, Long: &LongVideoOptions{
+		Enabled: true, Method: "context", WindowCount: 3, Window: 39, Overlap: 22, KeepReference: true,
+	}}
+	r := Request{Prompt: "Cena", Video: v, ReferenceImages: []string{"still.png"}}
+	for _, story := range []string{"\r\n", "a\r\n\r\n", "a\n \r\nb", "a\rb", "a\nb\r", "a\r\nb\x00", "a\r\nb\nc\nd\r\n"} {
+		v.Story = story
+		require.Error(t, validateVideoMode(p, r), "%q", story)
+	}
+	v.Long.WindowCount = 33
+	v.Story = strings.Repeat("ação\r\n", 32)
+	require.NoError(t, validateVideoMode(p, r))
+	v.Story += "fim"
+	require.ErrorContains(t, validateVideoMode(p, r), "32")
+
+	// Count the canonical LF and expanded marker in the runner's byte limit.
+	v.Story = strings.Repeat("a", miniMaxStoryBytes-len("\n<Picture 1>")) + "\r\n<image1>"
+	require.NoError(t, validateVideoMode(p, r))
+	_, text, err := r.miniMaxVideoPrompts()
+	require.NoError(t, err)
+	require.Len(t, text, miniMaxStoryBytes)
+	v.Story += "b"
+	require.NoError(t, v.ValidateFor(p))
+	require.ErrorContains(t, validateVideoMode(p, r), "16 KiB")
+	v.Story = strings.Repeat("a", miniMaxStoryBytes) + "\n"
+	require.ErrorContains(t, v.ValidateFor(p), "16 KiB")
+}
+
 func TestMiniMaxWindowReferenceLimits(t *testing.T) {
 	v := &VideoOptions{Long: &LongVideoOptions{Enabled: true, KeepReference: true}}
 	r := Request{ReferenceImages: []string{"still.png"}, Video: v}
@@ -190,12 +249,14 @@ func TestMiniMaxWindowPictureAdmission(t *testing.T) {
 	// push it over the byte limit, which must fail before enqueue.
 	v.WindowPrompts[1] += "a"
 	require.NoError(t, v.ValidateFor(p))
-	require.ErrorContains(t, validateVideoMode(p, r), "256 KiB")
+	require.ErrorContains(t, validateVideoMode(p, r), "256 KiB na janela 3")
 	v.Long.KeepReference = false
 	require.NoError(t, validateVideoMode(p, r))
 	_, timeline, err = r.miniMaxVideoPrompts()
 	require.NoError(t, err)
 	require.Equal(t, strings.Join(v.WindowPrompts, "\x00"), timeline)
+	v.WindowPrompts[1] = strings.Repeat("a", miniMaxWindowPromptBytes)
+	require.ErrorContains(t, validateVideoMode(p, r), "256 KiB na janela 2")
 
 	v.Long.KeepReference = true
 	v.WindowPrompts = nil
@@ -399,7 +460,7 @@ func TestMiniMaxLongRecoveryOnAllowedCPU(t *testing.T) {
 	require.Error(t, v.CPUFallbackError())
 	v.AllowCPUFallback = true
 	require.NoError(t, v.CPUFallbackError())
-	_, cp, err := prepareWanRecovery(p, r)
+	_, cp, err := (RunnerStatus{}).prepareWanRecovery(p, r)
 	require.NoError(t, err)
 	defer cp.release()
 	require.Equal(t, int64(16+2*20*16*22*26*4), cp.size)

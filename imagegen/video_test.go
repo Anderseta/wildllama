@@ -120,7 +120,7 @@ func TestWanVideoLateFailurePreservesCompletedFile(t *testing.T) {
 	require.NoError(t, checkWebM(result.Path, 5, 64, 64, false))
 	require.Len(t, imageAttempts(t, log), 1)
 	p.Width, p.Height, p.MaxRAMMiB, r.Video.Frames = 480, 832, 512, 221
-	require.ErrorContains(t, validateImageInputs(p, r), "tensor RGB")
+	require.ErrorContains(t, (RunnerStatus{}).validateImageInputs(p, r), "tensor RGB")
 }
 
 func TestWanVideoNativeProgress(t *testing.T) {

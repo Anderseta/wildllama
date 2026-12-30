@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -226,21 +227,60 @@ func (v VideoOptions) FrameBufferBytes(p Profile) int64 {
 	return bytes
 }
 
-// frameWorkingBytes excludes the two recovery slots held by the parent.
-// The native runner's budget already has their size subtracted.
-func (v VideoOptions) frameWorkingBytes(p Profile) int64 {
-	required := v.FrameBufferBytes(p)
-	if v.LongEnabled() {
-		if v.History != nil {
-			required += int64(v.History.Prefix) * int64(p.Width*p.Height) * 12
-		}
-		required += v.LongLatentBytes(p.Width, p.Height)
+// VideoMemoryCapabilities reads only the layout flags needed before a runner
+// has been selected. Never probe a GPU just to update the editor estimate.
+// A missing or unreadable manifest keeps the conservative legacy estimate.
+// The worker repeats admission with the actual runner before suspending text.
+func (c Config) VideoMemoryCapabilities(v *VideoOptions) RunnerStatus {
+	if !v.LongEnabled() || v.History == nil || v.Long.Method != "motion" || !filepath.IsAbs(c.RunnerPath) {
+		return RunnerStatus{}
 	}
-	return required
+	manifest, err := readRuntimeManifest(filepath.Join(filepath.Dir(c.RunnerPath), "wildimage-runtime.json"))
+	if err != nil {
+		return RunnerStatus{}
+	}
+	f := manifest.Features
+	return RunnerStatus{MiniMaxVideoHistory: f.MiniMaxVideoHistory, MiniMaxHistoryCache: f.MiniMaxHistoryCache, MiniMaxHistoryTrim: f.MiniMaxHistoryTrim}
+}
+
+// FrameBufferBytes counts only the packed frames actually requested from the
+// decoder. The imported clip still retains its original duration and audio.
+func (s RunnerStatus) FrameBufferBytes(v VideoOptions, p Profile) int64 {
+	n := v.FrameBufferBytes(p)
+	if p.IsMiniMaxVideo() {
+		n -= int64(p.Width) * int64(p.Height) * 3 * int64(v.omittedHistory(s))
+	}
+	return n
+}
+
+// Only the parent owns the two recovery slots. The child's cap already
+// excludes them. Use the same working set for admission and cache sizing.
+func (s RunnerStatus) frameWorkingBytes(v VideoOptions, p Profile) int64 {
+	required := v.FrameBufferBytes(p)
+	if !v.LongEnabled() {
+		return required
+	}
+	if v.History != nil {
+		pixels := int64(p.Width) * int64(p.Height)
+		if s.MiniMaxHistoryCache && s.MiniMaxVideoHistory && v.Long.Method == "motion" && p.IsMiniMaxVideo() {
+			// Patch 0123 introduced the streaming VAE and history cache
+			// together. The encoder reads one padded group of 17 RGB float
+			// frames plus a strip, before the RGB8 decoder starts.
+			encode := pixels*17*3*4 + 3*min(pixels, 65536)
+			required = max(encode, s.FrameBufferBytes(v, p))
+		} else {
+			required += int64(v.History.Prefix) * pixels * 12
+		}
+	}
+	return required + v.LongLatentBytes(p.Width, p.Height)
 }
 
 func (v VideoOptions) CheckFrameMemory(p Profile, totalPhysical uint64) error {
-	required := v.frameWorkingBytes(p) + v.RecoveryBytes(p.Width, p.Height)
+	return (RunnerStatus{}).CheckFrameMemory(v, p, totalPhysical)
+}
+
+func (s RunnerStatus) CheckFrameMemory(v VideoOptions, p Profile, totalPhysical uint64) error {
+	required := s.frameWorkingBytes(v, p) + v.RecoveryBytes(p.Width, p.Height)
 	label := "o tensor RGB do vídeo"
 	if v.LongEnabled() {
 		label = "o vídeo longo com seu estado temporal"

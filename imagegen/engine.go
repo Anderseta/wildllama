@@ -305,7 +305,11 @@ func ResolveSeed(seed int64) int64 {
 }
 
 func ValidateRequest(p Profile, r Request) error {
-	_, _, err := prepareImageRequest(p, r)
+	return (RunnerStatus{}).ValidateRequest(p, r)
+}
+
+func (s RunnerStatus) ValidateRequest(p Profile, r Request) error {
+	_, _, err := s.prepareImageRequest(p, r)
 	return err
 }
 
@@ -346,7 +350,7 @@ func (status RunnerStatus) ValidateCapabilities(p Profile, r Request) error {
 	return nil
 }
 
-func prepareImageRequest(p Profile, r Request) (Profile, *image.Gray, error) {
+func (s RunnerStatus) prepareImageRequest(p Profile, r Request) (Profile, *image.Gray, error) {
 	if r.Series != nil {
 		if err := r.Series.validateCounts(); err != nil {
 			return p, nil, err
@@ -375,7 +379,7 @@ func prepareImageRequest(p Profile, r Request) (Profile, *image.Gray, error) {
 		return p, nil, errors.New("CPU image admission requires enabled RAM offload")
 	}
 	p = p.WithLoRASampling()
-	return p, mask, validateImageInputs(p, r)
+	return p, mask, s.validateImageInputs(p, r)
 }
 
 func ValidateImagePrompts(prompt, negative string) error {
@@ -391,12 +395,12 @@ func ValidateImagePrompts(prompt, negative string) error {
 	return nil
 }
 
-func validateImageInputs(p Profile, r Request) error {
+func (s RunnerStatus) validateImageInputs(p Profile, r Request) error {
 	if err := ValidateProfile(p); err != nil {
 		return err
 	}
 	if r.Video != nil {
-		if err := r.Video.CheckFrameMemory(p, 0); err != nil {
+		if err := s.CheckFrameMemory(*r.Video, p, 0); err != nil {
 			return err
 		}
 	}
@@ -696,7 +700,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if err := runnerStatus.ValidateCapabilities(p, r); err != nil {
 		return Result{}, err
 	}
-	p, mask, err := prepareImageRequest(p, r)
+	p, mask, err := runnerStatus.prepareImageRequest(p, r)
 	if err != nil {
 		return Result{}, err
 	}
@@ -931,7 +935,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 		mode = imageRAMGPU
 		log.emit(Progress{Phase: "ram_offload", Message: "O modelo já excedeu esse limite de VRAM neste lote. Tentando a GPU com apoio da RAM."}, true)
 	}
-	reference, checkpoint, err := prepareWanRecovery(p, r)
+	reference, checkpoint, err := runnerStatus.prepareWanRecovery(p, r)
 	if err != nil {
 		return Result{}, err
 	}

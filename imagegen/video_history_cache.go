@@ -122,21 +122,6 @@ func historyEncoderSettings(env []string) map[string]string {
 	return settings
 }
 
-// The H3 history cache arrived with the streaming VAE (patch 0123). It
-// reads one padded group of 17 RGB float frames and one strip before
-// sampling. The later decoder packs RGB8 and can omit imported groups.
-// Count the larger stage, retaining the entire temporal latent allowance.
-// The parent already deducted both recovery slots from this child's cap.
-func (s RunnerStatus) historyCacheWorkingBytes(v VideoOptions, p Profile) int64 {
-	if !s.MiniMaxHistoryCache || !s.MiniMaxVideoHistory || v.History == nil || !v.LongEnabled() || v.Long.Method != "motion" || !p.IsMiniMaxVideo() {
-		return v.frameWorkingBytes(p)
-	}
-	pixels := int64(p.Width) * int64(p.Height)
-	encode := pixels*17*3*4 + 3*min(pixels, 65536)
-	decode := pixels * 3 * int64(v.OutputFrames()-v.omittedHistory(s))
-	return max(encode, decode) + v.LongLatentBytes(p.Width, p.Height)
-}
-
 // The key for the visual latents is independent of text, seed or storyboard.
 // Check the actual RGB bytes and the identities of the VAE, adapters and runtime.
 // Unsupported layouts or a tight budget always fall back to live encoding.
@@ -155,7 +140,7 @@ func (c *VideoHistoryCache) bind(ctx context.Context, cmd *exec.Cmd, p Profile, 
 	}
 	size := 1 + int64(p.Width/16)*int64(p.Height/16)*24*4*int64(2+5*((h.Prefix-5)/17))
 	if size > min(int64(8<<20), int64(cfg.ConditioningCacheMiB)<<20) ||
-		(p.MaxRAMMiB > 0 && int64(p.MaxRAMMiB)<<20 < status.historyCacheWorkingBytes(*r.Video, p)+size+(256<<20)) {
+		(p.MaxRAMMiB > 0 && int64(p.MaxRAMMiB)<<20 < status.frameWorkingBytes(*r.Video, p)+size+(256<<20)) {
 		return nil
 	}
 	// Avoid re-reading a large RGB tail when another child holds the only

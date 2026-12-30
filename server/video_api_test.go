@@ -112,6 +112,40 @@ func TestVideoMemoryUsesEffectiveMiniMaxHistory(t *testing.T) {
 	require.NotContains(t, get(), "previous_run")
 }
 
+func TestMiniMaxMemoryUsesInstalledLayout(t *testing.T) {
+	_, svc, router, _, _ := newImageTestService(t)
+	dir := t.TempDir()
+	svc.config.RunnerPath = filepath.Join(dir, "runner")
+	p := defaultMiniMaxVideoProfile()
+	p.History = &imagegen.VideoHistory{ID: "clip"}
+	p.Long = &imagegen.LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 141, Overlap: 56, Resume: true}
+	p.RAM = 128
+	path := preparedVideoFixture(t, svc.root, "clip")
+	require.NoError(t, writeImageJSON(path+".json", imagegen.VideoSource{ID: "clip", Frames: 120, Width: p.Width, Height: p.Height}))
+	payload, err := json.Marshal(p)
+	require.NoError(t, err)
+	get := func() map[string]any {
+		res := imageTestHTTP(router, "POST", "/api/videos/memory?mode=i2v&recipe="+p.Recipe, payload, "application/json")
+		require.Equal(t, 200, res.Code, res.Body.String())
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(res.Body.Bytes(), &result))
+		return result
+	}
+	legacy := get()
+	require.Contains(t, legacy, "frame_memory_error")
+	require.Equal(t, float64(p.Width*p.Height*3*128), legacy["frame_buffer_bytes"])
+	manifest := filepath.Join(dir, "wildimage-runtime.json")
+	require.NoError(t, os.WriteFile(manifest, []byte(`{"features":{"minimax_video_history":true,"minimax_history_trim":true,"minimax_history_cache":true}}`), 0600))
+	streamed := get()
+	require.NotContains(t, streamed, "frame_memory_error")
+	require.Equal(t, float64(p.Width*p.Height*3*77), streamed["frame_buffer_bytes"])
+	for _, key := range []string{"window_count", "window_latent_bytes", "recovery_bytes", "rgb_float_bytes"} {
+		require.Equal(t, legacy[key], streamed[key], key)
+	}
+	require.NoError(t, os.WriteFile(manifest, []byte("{"), 0600))
+	require.Contains(t, get(), "frame_memory_error")
+}
+
 func TestMiniMaxMemoryMatchesSameTemporalGrid(t *testing.T) {
 	x := imagegen.VideoOptions{Long: &imagegen.LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 39, Overlap: 22}}
 	y := imagegen.VideoOptions{Long: &imagegen.LongVideoOptions{Enabled: true, Method: "motion", WindowCount: 3, Window: 39, Overlap: 22}}
