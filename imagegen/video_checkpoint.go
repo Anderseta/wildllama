@@ -127,6 +127,24 @@ func (c *VideoCheckpoint) SaveLatest(path string, limit int) (int, error) {
 	}
 }
 
+// The mapping always reserves two slots for the runner. Go only needs a
+// view through the end of the selected slot, which halves the payload range
+// mapped for even steps. Callers validate the checkpoint size and step first.
+func (c *VideoCheckpoint) viewSlot(use func(header, payload []byte) error) error {
+	if c.memory.size > 0 && c.memory.size < c.size {
+		return io.ErrUnexpectedEOF
+	}
+	size := int((c.size - 16) / 2)
+	offset := 16 + (c.step%2)*size
+	end := offset + size
+	return c.memory.view(end, func(data []byte) error {
+		if len(data) != end {
+			return io.ErrUnexpectedEOF
+		}
+		return use(data[:16:16], data[offset:end:end])
+	})
+}
+
 func (c *VideoCheckpoint) Save(path string) error {
 	if c.Step() <= 0 || c.memory.view == nil {
 		return errors.New("nenhum passo completo para salvar")
@@ -140,10 +158,7 @@ func (c *VideoCheckpoint) Save(path string) error {
 	// One writer per job. A power failure may leave this file behind. Its
 	// exact name lets recovery remove only this job's unpublished payload.
 	var f *os.File
-	err := c.memory.view(int(c.size), func(data []byte) error {
-		if int64(len(data)) != c.size {
-			return io.ErrUnexpectedEOF
-		}
+	err := c.viewSlot(func(data, payload []byte) error {
 		order := binary.LittleEndian
 		n := int(publication(data))
 		if n > c.step {
@@ -159,10 +174,7 @@ func (c *VideoCheckpoint) Save(path string) error {
 		if err != nil {
 			return err
 		}
-		size := (len(data) - 16) / 2
-		offset := 16 + (n%2)*size
-		payload := data[offset : offset+size]
-		h := checkpointHeader{Seed: c.seed, Step: uint32(n), Signature: order.Uint32(data[4:]), Bytes: uint32(size)}
+		h := checkpointHeader{Seed: c.seed, Step: uint32(n), Signature: order.Uint32(data[4:]), Bytes: uint32(len(payload))}
 		copy(h.Magic[:], checkpointMagic)
 		// The partial file is private until Sync + rename. Reserve the
 		// header, then hash each block just before its write instead of
@@ -210,7 +222,14 @@ func checkpointCRC(h checkpointHeader, payload []byte) uint32 {
 	return crc32.Update(crc32.ChecksumIEEE(encoded), crc32.IEEETable, payload)
 }
 
-func openVideoCheckpoint(path string, size int64, steps int) (*os.File, checkpointHeader, error) {
+// Retain the handle identity from before the header read. A second Stat
+// afterwards could accept a change between reading the header and payload.
+type checkpointReader struct {
+	*os.File
+	opened os.FileInfo
+}
+
+func openVideoCheckpoint(path string, size int64, steps int) (*checkpointReader, checkpointHeader, error) {
 	var h checkpointHeader
 	// Discovery runs during startup and under the queue lock. Reject pipes
 	// before opening them, and never admit a link to another job's file.
@@ -239,7 +258,7 @@ func openVideoCheckpoint(path string, size int64, steps int) (*os.File, checkpoi
 		f.Close()
 		return nil, h, err
 	}
-	return f, h, nil
+	return &checkpointReader{File: f, opened: info}, h, nil
 }
 
 func SavedVideoStep(path string, size int64, steps int) (int, error) {
@@ -274,13 +293,7 @@ func (c *VideoCheckpoint) VerifySaved(path string, size int64, steps int) error 
 	if c.Step() != int(h.Step) || c.seed != h.Seed || c.size != 16+2*size || c.memory.view == nil {
 		return errors.New("o passo salvo ou a seed não corresponde à geração original")
 	}
-	opened, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	return c.memory.view(int(c.size), func(data []byte) error {
-		offset := 16 + int64(h.Step%2)*size
-		payload := data[offset : offset+size]
+	return c.viewSlot(func(data, payload []byte) error {
 		if publication(data) != h.Step || binary.LittleEndian.Uint32(data[4:]) != h.Signature {
 			return errors.New("o estado salvo do vídeo difere da etapa em memória")
 		}
@@ -304,16 +317,16 @@ func (c *VideoCheckpoint) VerifySaved(path string, size int64, steps int) error 
 		}
 		// The validated handle can outlive its name. Do not discard a RAM
 		// fallback if the saved file was swapped or removed during the read.
-		return checkCheckpointIdentity(path, opened)
+		return f.checkIdentity()
 	})
 }
 
-func checkCheckpointIdentity(path string, opened os.FileInfo) error {
-	current, err := os.Lstat(path)
+func (f *checkpointReader) checkIdentity() error {
+	current, err := os.Lstat(f.Name())
 	if err != nil {
 		return err
 	}
-	if !filesnapshot.Same(opened, current) {
+	if !filesnapshot.Same(f.opened, current) {
 		return errors.New("o arquivo de retomada mudou durante a verificação")
 	}
 	return nil
@@ -337,10 +350,6 @@ func LoadVideoCheckpointForJob(ctx context.Context, path string, size int64, ste
 	if expectedStep != 0 && int(h.Step) != expectedStep || seed >= 0 && h.Seed != seed {
 		return nil, errors.New("o passo salvo ou a seed não corresponde à geração original")
 	}
-	opened, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -349,9 +358,8 @@ func LoadVideoCheckpointForJob(ctx context.Context, path string, size int64, ste
 	if m.view == nil {
 		return nil, errors.New("RAM indisponível para carregar o passo do vídeo")
 	}
-	err = m.view(int(mapped), func(data []byte) error {
-		offset := 16 + int64(h.Step%2)*size
-		payload := data[offset : offset+size]
+	c := &VideoCheckpoint{memory: m, step: int(h.Step), size: mapped, seed: h.Seed}
+	err = c.viewSlot(func(data, payload []byte) error {
 		// Update the checksum while bytes are still hot and bound the work
 		// left on cancellation to one chunk. Read straight into the final slot.
 		crc := checkpointCRC(h, nil)
@@ -369,7 +377,7 @@ func LoadVideoCheckpointForJob(ctx context.Context, path string, size int64, ste
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := checkCheckpointIdentity(path, opened); err != nil {
+		if err := f.checkIdentity(); err != nil {
 			return err
 		}
 		if crc != h.Checksum {
@@ -383,5 +391,5 @@ func LoadVideoCheckpointForJob(ctx context.Context, path string, size int64, ste
 		m.close()
 		return nil, err
 	}
-	return &VideoCheckpoint{memory: m, step: int(h.Step), size: mapped, seed: h.Seed}, nil
+	return c, nil
 }
