@@ -58,7 +58,7 @@ func publication(data []byte) uint32 {
 
 func (m wanReference) publishedStep(limit int) int {
 	var n int
-	if m.view != nil {
+	if limit > 0 && m.view != nil {
 		_ = m.view(4, func(data []byte) error {
 			step := publication(data)
 			if step > 0 && uint64(step) <= uint64(limit) {
@@ -79,8 +79,19 @@ func (m wanReference) startVideoWriter(seed int64, limit int, save func(*VideoCh
 		defer close(done)
 		for {
 			_, running := <-wake
-			if n := m.publishedStep(limit); n > 0 {
+			for n := m.publishedStep(limit); n > 0; {
 				save(&VideoCheckpoint{memory: m, step: n, size: m.size, seed: seed})
+				// SaveLatest guards the payload read. A later publication
+				// during Sync or rename can still lose its notice. Catch up
+				// here so each new save gets its own disk budget check.
+				if !running || n == limit || len(wake) != 0 {
+					break
+				}
+				next := m.publishedStep(limit)
+				if next <= n {
+					break
+				}
+				n = next
 			}
 			// Recheck after child exit even if it died before logging its commit.
 			if !running {
