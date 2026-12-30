@@ -59,14 +59,20 @@ func (j *imageJob) needsVideoInputs() bool {
 
 func (j *imageJob) finishVideoInterruption(shutdown bool) {
 	pause := j.pauseRequested || shutdown && j.Phase != "cancelling"
-	j.Status, j.Phase = "cancelled", "cancelled"
-	j.Progress.VideoETASeconds = 0
 	if pause && j.VideoFile == nil && j.videoCheckpointPath() != "" {
 		// Before the first commit there is still a valid original request,
 		// including its resolved seed. Never invent a completed step.
-		j.Status, j.Phase = "paused", "paused"
-		j.Error = ""
+		j.markVideoPaused()
+		return
 	}
+	j.Status, j.Phase = "cancelled", "cancelled"
+	j.Progress.VideoETASeconds = 0
+}
+
+// Automatic pauses can bypass the live pause handler on shutdown or restart.
+func (j *imageJob) markVideoPaused() {
+	j.Status, j.Error = "paused", ""
+	j.stopMediaProgress("paused")
 }
 
 func (s *Server) videoPauseHandler(c *gin.Context) {
@@ -267,7 +273,7 @@ func (j *imageJob) discoverSavedStep() {
 	// Never silently replace a missing or damaged committed step with zero.
 	preserveRetry := j.ResumeFromStart || j.unreadableStep
 	if j.Status == "interrupted" && (preserveRetry || n > 0 && j.Video.LongResume()) {
-		j.Status, j.Phase, j.Error = "paused", "paused", ""
+		j.markVideoPaused()
 	}
 	j.releaseAbandonedResumeVoice()
 }
@@ -572,9 +578,11 @@ func (v *imageService) resumeVideoContext(ctx context.Context, id string) (int, 
 		if !job.canResumeVideo() {
 			return 409, gin.H{"error": "Nenhum passo completo disponível para retomar."}
 		}
-		v.compactImageQueueLocked()
 		if len(v.queue) == cap(v.queue) {
-			return 409, gin.H{"error": errImageGPUQueueFull.Error()}
+			v.compactImageQueueLocked()
+			if len(v.queue) == cap(v.queue) {
+				return 409, gin.H{"error": errImageGPUQueueFull.Error()}
+			}
 		}
 		profile := job.Generation.Profile
 		if history := job.Video.History; history != nil {
@@ -599,12 +607,14 @@ func (v *imageService) resumeVideoContext(ctx context.Context, id string) (int, 
 			f.Close()
 		}
 		next := *job
-		// Discovery can be stale. When the worker needs the disk copy, check
-		// its header before replacing the paused job and its recovery record.
-		// Loading and validating the payload still belongs to the worker.
-		if job.unreadableStep || job.diskStep > job.checkpoint.Step() {
+		// A checkpoint can reappear after startup. Before starting at zero,
+		// check its header just as for a known disk step. Only the worker
+		// loads and validates the payload.
+		ramStep := job.checkpoint.Step()
+		if ramStep == 0 || job.unreadableStep || job.diskStep > ramStep {
 			n, err := job.savedVideoStep()
-			if err != nil {
+			expected := job.unreadableStep || job.diskStep > 0 || job.CheckpointStep > 0
+			if err != nil && (expected || !errors.Is(err, os.ErrNotExist)) {
 				return 409, gin.H{"error": "Não foi possível ler o passo salvo para retomar o vídeo: " + err.Error()}
 			}
 			if job.diskStep > 0 && n != job.diskStep {
