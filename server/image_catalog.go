@@ -246,8 +246,7 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 	if job.Video != nil {
 		job.CheckpointStep = max(job.CheckpointStep, job.resumableStep())
 	}
-	releaseInputs := imageTerminal(job.Status) && !job.canResumeVideo() && !job.VideoRecordPending
-	if releaseInputs {
+	if imageTerminal(job.Status) && !job.canResumeVideo() && !job.VideoRecordPending {
 		job.voiceReference = nil
 		job.VoiceDigest = ""
 	}
@@ -257,11 +256,17 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 	// unexpected restart can still reconstruct the original request.
 	if job.Status == "paused" && job.resumableStep() == 0 && job.VoiceDigest != "" {
 		if err := job.saveResumeVoice(); err != nil {
-			job.PersistenceError = "Não foi possível guardar a voz para retomada: " + err.Error()
+			job.PersistenceError = resumeVoiceErrorPrefix + err.Error()
 		}
 	}
+	v.finishImageJobWriteLocked(job, v.persistJobsLocked())
+}
+
+// A single history snapshot covers every pending job. Each independent
+// recovery record and its input ownership still have to be settled separately.
+func (v *imageService) finishImageJobWriteLocked(job *imageJob, err error) {
 	path := filepath.Join(v.root, "job-state", job.ID+".json")
-	if err := v.persistJobsLocked(); err != nil {
+	if err != nil {
 		// Keep the failed history write visible to the caller. The independent
 		// record must retain only diagnostics that still apply after recovery,
 		// such as a missing voice sample. A stale error can pin a detached clip.
@@ -287,7 +292,7 @@ func (v *imageService) persistImageJobStateLocked(job *imageJob) {
 	}
 	// Both writes can fail while cancelling a queued resume. The last
 	// durable attempt still owns its detached clip until that state changes.
-	if releaseInputs && !job.historyPending {
+	if !job.historyPending && imageTerminal(job.Status) && !job.canResumeVideo() && !job.VideoRecordPending {
 		v.releaseFinishedVideoInputsLocked(job)
 	}
 }

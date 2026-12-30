@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -200,6 +201,8 @@ func (j *imageJob) checkResumeWrite(path string, incoming int64) error {
 	ctx := imagegen.WithDiskReserve(context.Background(), j.Config.MinFreeDiskMiB)
 	return imagegen.CheckDiskSpace(ctx, path, incoming)
 }
+
+const resumeVoiceErrorPrefix = "Não foi possível guardar a voz para retomada: "
 
 func (j *imageJob) saveResumeVoice() error {
 	if j.VoiceDigest == "" || j.voiceReference == nil {
@@ -469,11 +472,23 @@ func (v *imageService) saveVideoCheckpoints() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	var failures error
+	var pending []*imageJob
 	for _, job := range v.jobs {
+		// A prior shutdown may have saved the pause but failed to save
+		// its voice. Only a live sample can repair that diagnostic.
+		retryVoice := job.voiceReference != nil && strings.HasPrefix(job.PersistenceError, resumeVoiceErrorPrefix)
+		retryHistory := imageTerminal(job.Status) && (job.historyPending || retryVoice)
+		if retryHistory {
+			job.PersistenceError, job.historyWriteError = "", ""
+			pending = append(pending, job)
+		}
 		if !job.canResumeVideo() && !job.VideoRecordPending {
 			continue
 		}
 		if err := job.saveResumeVoice(); err != nil {
+			if retryHistory {
+				job.PersistenceError = resumeVoiceErrorPrefix + err.Error()
+			}
 			failures = errors.Join(failures, fmt.Errorf("salvar a voz de retomada: %w", err))
 			continue
 		}
@@ -506,16 +521,14 @@ func (v *imageService) saveVideoCheckpoints() error {
 		job.checkpoint.Close()
 		job.checkpoint = nil
 	}
-	// A checkpoint alone cannot recover a pause before the first step, or
-	// recreate the request that owns it. Retry only double write failures.
-	if failures == nil {
-		for _, job := range v.jobs {
-			if !job.historyPending || !imageTerminal(job.Status) {
-				continue
-			}
-			v.persistImageJobStateLocked(job)
+	// A failed checkpoint must not strand unrelated pauses or cancellations.
+	// Try the shared snapshot once, then every independent record if needed.
+	if len(pending) > 0 {
+		err := v.persistJobsLocked()
+		for _, job := range pending {
+			v.finishImageJobWriteLocked(job, err)
 			if job.historyPending {
-				return fmt.Errorf("não foi possível salvar o histórico de mídia: %s", job.PersistenceError)
+				failures = errors.Join(failures, fmt.Errorf("não foi possível salvar o histórico de mídia (%s): %s", job.ID, job.PersistenceError))
 			}
 		}
 	}
@@ -643,7 +656,7 @@ func (v *imageService) resumeVideoContext(ctx context.Context, id string) (int, 
 		// remains usable even while storage is unavailable.
 		if next.voiceReference != nil && next.VoiceDigest != "" && (next.diskStep > 0 || next.checkpoint.Step() == 0) {
 			if err := next.saveResumeVoice(); err != nil {
-				return 409, gin.H{"error": "Não foi possível guardar a voz para retomada: " + err.Error()}
+				return 409, gin.H{"error": resumeVoiceErrorPrefix + err.Error()}
 			}
 		} else {
 			sample, err := job.resumeVoice()
