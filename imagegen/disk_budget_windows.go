@@ -4,8 +4,9 @@ package imagegen
 
 import (
 	"errors"
-	"golang.org/x/sys/windows"
 	"strings"
+
+	"golang.org/x/sys/windows"
 )
 
 func isDiskFullError(err error) bool {
@@ -16,6 +17,12 @@ func diskFilesystem(path string) (string, error) {
 	source, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return "", err
+	}
+	// Keep the full long-path fallback without allocating 64 KiB on
+	// every query for a short drive or mounted folder.
+	var short [261]uint16
+	if len(path) < len(short)-1 && windows.GetVolumePathName(source, &short[0], uint32(len(short))) == nil {
+		return strings.ToLower(windows.UTF16ToString(short[:])), nil
 	}
 	volume := make([]uint16, 32768)
 	if err = windows.GetVolumePathName(source, &volume[0], uint32(len(volume))); err != nil {

@@ -76,6 +76,9 @@ func (s RunnerStatus) historyScratchBytes(p Profile, r Request) int64 {
 // When both directories share a volume the writes coexist and only the
 // headroom is shared. Separate checks can otherwise spend the same bytes twice.
 func checkGenerationVolumes(outputDir, workDir string, outputBytes, workBytes, reserve int64, volume func(string) (string, error), available func(string) (uint64, error)) error {
+	if outputBytes < 0 || workBytes < 0 {
+		return errors.New("invalid combined disk space reservation")
+	}
 	outputVolume, err := volume(outputDir)
 	if err != nil {
 		return err
@@ -85,7 +88,7 @@ func checkGenerationVolumes(outputDir, workDir string, outputBytes, workBytes, r
 		return err
 	}
 	if outputVolume == workVolume {
-		if outputBytes < 0 || workBytes < 0 || outputBytes > math.MaxInt64-workBytes {
+		if outputBytes > math.MaxInt64-workBytes {
 			return errors.New("invalid combined disk space reservation")
 		}
 		outputBytes += workBytes
@@ -154,21 +157,46 @@ func checkDiskSpace(path string, incoming, reserve int64, available func(string)
 	return nil
 }
 
+// A long H3 run normally uses two directories on one volume. Keep the
+// free-space sampling interval, but issue just one query per tick there.
+// If mount identity is unavailable keep probing both paths.
+func imageDiskWatchPaths(paths []string, volume func(string) (string, error)) []string {
+	if len(paths) != 2 {
+		return paths
+	}
+	if paths[0] == paths[1] {
+		return paths[:1]
+	}
+	a, err := volume(paths[0])
+	if err != nil || a == "" {
+		return paths
+	}
+	if b, err := volume(paths[1]); err == nil && a == b {
+		return paths[:1]
+	}
+	return paths
+}
+
 // monitorImageDisks stops the child before it can continue writing after free
 // headroom disappears. OS allocation and concurrent programs can race polling;
 // this intentionally does not claim to be a hard disk quota.
 func monitorImageDisks(ctx context.Context, cancel context.CancelFunc, paths []string) <-chan error {
 	result := make(chan error, 1)
+	if mib, _ := ctx.Value(diskReserveKey{}).(int); mib <= 0 || ctx.Err() != nil {
+		close(result)
+		return result
+	}
 	go func() {
 		defer close(result)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		watched := imageDiskWatchPaths(paths, DiskFilesystem)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				for _, path := range paths {
+				for _, path := range watched {
 					if err := CheckDiskSpace(ctx, path, 0); err != nil && ctx.Err() == nil {
 						result <- err
 						cancel()

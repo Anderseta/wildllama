@@ -46,6 +46,37 @@ func TestImageDiskBudgetAccountsForSharedAndSeparateVolumes(t *testing.T) {
 	require.Error(t, check(math.MaxInt64, 1))
 }
 
+func TestMiniMaxVideoDiskWatchKeepsSeparateVolumes(t *testing.T) {
+	paths := []string{"scratch", "render"}
+	for _, test := range []struct {
+		first, second string
+		want          int
+	}{
+		{"F", "F", 1}, {"F", "G", 2}, {"", "", 2}, {"F", "error", 2}, {"error", "F", 2},
+	} {
+		watched := imageDiskWatchPaths(paths, func(path string) (string, error) {
+			vol := test.first
+			if path == "render" {
+				vol = test.second
+			}
+			if vol == "error" {
+				return "", os.ErrPermission
+			}
+			return vol, nil
+		})
+		require.Equal(t, paths[:test.want], watched)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	select {
+	case _, open := <-monitorImageDisks(ctx, cancel, paths):
+		require.False(t, open)
+	default:
+		t.Fatal("started a disk monitor with no configured reserve")
+	}
+	require.NoError(t, ctx.Err())
+}
+
 func TestImageDiskBudgetChecksIncludedVideoBeforeGeneration(t *testing.T) {
 	root := t.TempDir()
 	out, work := filepath.Join(root, "out"), filepath.Join(root, "work")
