@@ -214,6 +214,7 @@ type imageJob struct {
 
 type imageService struct {
 	videoArchive      map[string]videoRecord
+	videoPlayback     videoPlaybackCache
 	badVideoRecords   bool
 	videoRevision     uint64
 	videoDeleteOpen   bool

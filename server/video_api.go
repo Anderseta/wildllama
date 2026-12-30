@@ -264,6 +264,20 @@ func (s *Server) registerVideoRoutes(r *gin.Engine) {
 }
 
 // Inspect the unsaved profile without reading model weights or acquiring the generation gate.
+// Seconds and an explicit window count can describe the same H3 latent
+// grid. Keep the decode, overlap, reference and recovery settings identical.
+func comparableVideoLayout(a, b *imagegen.VideoOptions) bool {
+	if a.LongEnabled() != b.LongEnabled() {
+		return false
+	}
+	if !a.LongEnabled() {
+		return true
+	}
+	x, y := *a.Long, *b.Long
+	x.Seconds, x.WindowCount, y.Seconds, y.WindowCount = 0, 0, 0, 0
+	return x == y && a.NativeFrames() == b.NativeFrames()
+}
+
 func (s *Server) videoMemoryHandler(c *gin.Context) {
 	mode, recipe, ok := videoSelection(c)
 	if !ok {
@@ -327,7 +341,7 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 		if job.Status != "completed" || job.Video == nil || job.Generation == nil || job.Memory == nil || job.Memory.PeakRSSBytes == 0 {
 			continue
 		}
-		if job.Video.LongEnabled() != p.LongEnabled() || (p.LongEnabled() && *job.Video.Long != *p.Long) {
+		if !comparableVideoLayout(job.Video, &p.VideoOptions) {
 			continue
 		}
 		// Imported history allocates a separate RGB prefix and changes
@@ -336,20 +350,32 @@ func (s *Server) videoMemoryHandler(c *gin.Context) {
 			a != nil && (a.Prefix != b.Prefix || a.Include != b.Include) {
 			continue
 		}
-		if job.ComputeBackend == "cpu" && p.CPUFallbackError() != nil {
+		backend := job.ComputeBackend
+		if profile.IsMiniMaxVideo() && job.VideoFile != nil {
+			// A fallback to a different attention implementation must not
+			// become the memory measurement of the requested GPU kernel.
+			switch used := job.VideoFile.AttentionUsed; used {
+			case "cpu":
+				backend = "cpu"
+			case "", p.MiniMaxAttentionPreference():
+			default:
+				continue
+			}
+		}
+		if backend == "cpu" && p.CPUFallbackError() != nil {
 			continue
 		}
 		previous := job.Generation.Profile
 		if previous.ModelID != profile.ModelID || previous.Width != p.Width || previous.Height != p.Height ||
 			previous.DiffusionModel != p.Diffusion || previous.TextEncoder != p.Encoder || previous.VAE != p.VAE ||
-			previous.AudioVAE != p.AudioVAE || previous.VisionEncoder != profile.VisionEncoder || previous.Tokenizer != p.Vocabulary || previous.MaxRAMMiB != p.RAM ||
+			previous.AudioVAE != p.AudioVAE || previous.VisionEncoder != profile.VisionEncoder || previous.Tokenizer != profile.Tokenizer || previous.MaxRAMMiB != p.RAM ||
 			previous.VRAMReserveMiB != p.Reserve || previous.CFGScale != p.CFG || job.Video.AttentionPreferenceFor(profile.Profile) != p.AttentionPreferenceFor(profile.Profile) {
 			continue
 		}
 		distance := max(job.Video.OutputFrames()-p.OutputFrames(), p.OutputFrames()-job.Video.OutputFrames())
 		if distance < nearest {
 			nearest = distance
-			result["previous_run"] = gin.H{"frames": job.Video.OutputFrames(), "peak_rss_bytes": job.Memory.PeakRSSBytes, "backend": job.ComputeBackend}
+			result["previous_run"] = gin.H{"frames": job.Video.OutputFrames(), "peak_rss_bytes": job.Memory.PeakRSSBytes, "backend": backend}
 			if distance == 0 {
 				break
 			}
@@ -464,31 +490,12 @@ func (s *Server) videoConfigHandler(c *gin.Context) {
 		response["attention_backends"] = runtime.MiniMaxAttentionBackends()
 		response["components"] = files
 		configured := map[string]string{"diffusion": profile.Diffusion, "text_encoder": profile.Encoder, "vae": profile.VAE, "audio_vae": profile.AudioVAE}
-		if configured["text_encoder"] == "" {
-			configured["text_encoder"] = imagegen.SharedMiniMaxEncoder(modelsDir)
-		}
 		var remaining int64
 		for _, file := range files {
-			target := imagegen.VideoComponentPath(modelsDir, recipe, file)
-			local := false
-			for i, path := range []string{configured[file.Role], target} {
-				if path == "" || i == 1 && path == configured[file.Role] {
-					continue
-				}
-				if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == file.Size {
-					local = true
-					break
-				}
-			}
+			needed, local := imagegen.VideoComponentRemaining(modelsDir, recipe, file, configured[file.Role])
+			remaining += needed
 			if file.Role == "text_encoder" {
 				response["local_encoder"] = local
-			}
-			if !local {
-				needed := file.Size
-				if info, err := os.Stat(target + ".part"); err == nil && info.Mode().IsRegular() && info.Size() < file.Size {
-					needed -= info.Size()
-				}
-				remaining += needed
 			}
 		}
 		response["estimated_download_bytes"] = remaining
@@ -810,20 +817,12 @@ func (s *Server) videoCancelHandler(c *gin.Context) {
 }
 
 func (s *Server) videoFileHandler(c *gin.Context) {
-	id := c.Param("id")
-	v := s.imageService()
-	record, err := v.readVideoFile(id, v.videoRecordPath(id))
-	if err != nil {
-		c.Status(404)
-		return
-	}
-	file, info, err := openVideoOutput(record.videoRecord)
-	if err != nil {
-		c.Status(404)
+	record, file, info := s.openVideoPlayback(c)
+	if file == nil {
 		return
 	}
 	defer file.Close()
 	c.Header("Content-Type", "video/webm")
 	c.Header("X-Content-Type-Options", "nosniff")
-	http.ServeContent(c.Writer, c.Request, fmt.Sprintf("%s_%d.webm", id, record.Seed), info.ModTime(), file)
+	http.ServeContent(c.Writer, c.Request, fmt.Sprintf("%s_%d.webm", record.ID, record.Seed), info.ModTime(), file)
 }

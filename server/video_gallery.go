@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -82,16 +84,30 @@ func (v *imageService) videoRecordPath(id string) string {
 }
 
 func (v *imageService) readVideo(id string) (storedVideo, error) {
-	return v.decodeVideoFile(id, v.videoRecordPath(id), true)
+	return v.decodeVideoFile(id, v.videoRecordPath(id), true, nil)
 }
 
 // Playback, gallery lists and deletion only need the file record. Avoid
 // allocating the window scripts and prompts on every HTTP range request.
 func (v *imageService) readVideoFile(id, path string) (storedVideo, error) {
-	return v.decodeVideoFile(id, path, false)
+	return v.decodeVideoFile(id, path, false, nil)
 }
 
-func (v *imageService) decodeVideoFile(id, path string, details bool) (storedVideo, error) {
+// A player often asks for several ranges of one clip. Keep just its validated
+// summary and a scrubbed read buffer. Concurrent requests can always fall back
+// to an independent read without waiting for disk I/O or the generation queue.
+type videoPlaybackCache struct {
+	mu      sync.Mutex
+	scratch []byte
+	digest  [sha256.Size]byte
+	record  videoRecord
+}
+
+func (v *imageService) readVideoPlayback(id string) (storedVideo, error) {
+	return v.decodeVideoFile(id, v.videoRecordPath(id), false, &v.videoPlayback)
+}
+
+func (v *imageService) decodeVideoFile(id, path string, details bool, cache *videoPlaybackCache) (storedVideo, error) {
 	var r storedVideo
 	if !imageSafeID(id) {
 		return r, fs.ErrNotExist
@@ -111,13 +127,34 @@ func (v *imageService) decodeVideoFile(id, path string, details bool) (storedVid
 	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 4<<20 {
 		return r, errors.New("tamanho de registro de vídeo inválido")
 	}
-	data := make([]byte, info.Size()+1)
+	var data []byte
+	size := int(info.Size()) + 1
+	if cache != nil && info.Size() >= 16<<10 && cache.mu.TryLock() {
+		defer cache.mu.Unlock()
+		if cap(cache.scratch) < size {
+			cache.scratch = make([]byte, size)
+		}
+		data = cache.scratch[:size]
+		defer clear(data)
+	} else {
+		cache = nil
+		data = make([]byte, size)
+	}
 	n, err := f.ReadAt(data, 0)
 	if err != nil && err != io.EOF {
 		return r, err
 	}
 	if int64(n) != info.Size() {
 		return r, errors.New("o registro de vídeo mudou durante a leitura")
+	}
+	var digest [sha256.Size]byte
+	if cache != nil {
+		// A replacement can have the same size and modification time. Check
+		// every byte, including any trailing garbage, and bind to this ID.
+		digest = sha256.Sum256(data[:n])
+		if cache.record.ID == id && cache.digest == digest {
+			return storedVideo{videoRecord: cache.record}, nil
+		}
 	}
 	var target any = &r.videoRecord
 	if details {
@@ -128,6 +165,10 @@ func (v *imageService) decodeVideoFile(id, path string, details bool) (storedVid
 	}
 	if !validVideoPath(id, r.videoRecord) {
 		return r, errors.New("registro de vídeo inválido")
+	}
+	// A malformed summary can itself contain megabytes of strings.
+	if cache != nil && len(r.Path)+len(r.FrameAssetID)+len(r.AttentionUsed) <= 16<<10 {
+		cache.record, cache.digest = r.videoRecord, digest
 	}
 	return r, nil
 }
@@ -619,7 +660,7 @@ func (v *imageService) videoDetail(ctx context.Context, id string, remove bool) 
 	}
 	// A legacy storyboard may use a different schema. Deleting an owned
 	// clip, like playback, needs only its validated file record.
-	r, err := v.decodeVideoFile(id, v.videoRecordPath(id), !remove)
+	r, err := v.decodeVideoFile(id, v.videoRecordPath(id), !remove, nil)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return 404, nil
@@ -637,17 +678,33 @@ func (v *imageService) videoDetail(ctx context.Context, id string, remove bool) 
 	}
 	return 200, r
 }
-func (s *Server) videoPosterHandler(c *gin.Context) {
-	v := s.imageService()
-	id := c.Param("id")
-	r, err := v.readVideoFile(id, v.videoRecordPath(id))
+
+// Only the metadata can be reused. Reopen and verify the actual output even
+// on a cache hit, including HEAD and range requests.
+func (s *Server) openVideoPlayback(c *gin.Context) (videoRecord, *os.File, os.FileInfo) {
+	ctx := c.Request.Context()
+	if ctx.Err() != nil {
+		return videoRecord{}, nil, nil
+	}
+	r, err := s.imageService().readVideoPlayback(c.Param("id"))
+	if ctx.Err() != nil {
+		return videoRecord{}, nil, nil
+	}
 	if err != nil {
 		c.Status(404)
-		return
+		return videoRecord{}, nil, nil
 	}
 	f, info, err := openVideoOutput(r.videoRecord)
 	if err != nil {
 		c.Status(404)
+		return videoRecord{}, nil, nil
+	}
+	return r.videoRecord, f, info
+}
+
+func (s *Server) videoPosterHandler(c *gin.Context) {
+	r, f, info := s.openVideoPlayback(c)
+	if f == nil {
 		return
 	}
 	ctx := c.Request.Context()

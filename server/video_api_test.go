@@ -102,8 +102,26 @@ func TestVideoMemoryUsesEffectiveMiniMaxHistory(t *testing.T) {
 	require.NotContains(t, get(), "previous_run")
 	p.History = nil
 	require.Equal(t, map[string]any{"frames": float64(168), "peak_rss_bytes": float64(999), "backend": "gpu"}, get()["previous_run"])
+	picture.VideoFile = &videoRecord{AttentionUsed: imagegen.MiniMaxAttentionCuDNN}
+	require.NotContains(t, get(), "previous_run")
+	picture.VideoFile.AttentionUsed = "cpu"
+	require.NotContains(t, get(), "previous_run")
+	picture.VideoFile.AttentionUsed = imagegen.MiniMaxAttentionFlash
+	require.Contains(t, get(), "previous_run")
 	picture.ComputeBackend = "cpu"
 	require.NotContains(t, get(), "previous_run")
+}
+
+func TestMiniMaxMemoryMatchesSameTemporalGrid(t *testing.T) {
+	x := imagegen.VideoOptions{Long: &imagegen.LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 39, Overlap: 22}}
+	y := imagegen.VideoOptions{Long: &imagegen.LongVideoOptions{Enabled: true, Method: "motion", WindowCount: 3, Window: 39, Overlap: 22}}
+	require.True(t, comparableVideoLayout(&x, &y))
+	require.Equal(t, 72, x.OutputFrames())
+	require.Equal(t, 73, y.OutputFrames())
+	y.Long.Resume = true
+	require.False(t, comparableVideoLayout(&x, &y))
+	y.Long.Resume, y.Long.WindowCount = false, 4
+	require.False(t, comparableVideoLayout(&x, &y))
 }
 
 func TestWanVideoRepairsMeasuredHistoricalFailure(t *testing.T) {
