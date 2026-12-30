@@ -159,13 +159,23 @@ func probeSource(ctx context.Context, path string) (VideoSource, float64, bool, 
 	return data.inspectSource(ctx, path)
 }
 
+// FFprobe may omit a timestamp or return N/A. ParseFloat also accepts
+// non-finite values, which would suppress a valid per-track duration.
+func probeSeconds(value string) (float64, bool) {
+	n, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, false
+	}
+	return n, true
+}
+
 func (data mediaProbe) inspectSource(ctx context.Context, path string) (VideoSource, float64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return VideoSource{}, 0, false, err
 	}
 	w, h := 0, 0
-	duration, _ := strconv.ParseFloat(data.Format.Duration, 64)
-	start, startErr := strconv.ParseFloat(data.Format.Start, 64)
+	duration, _ := probeSeconds(data.Format.Duration)
+	start, haveStart := probeSeconds(data.Format.Start)
 	var videoSeconds float64
 	audio, video, direct := false, false, false
 	for i, stream := range data.Streams {
@@ -181,10 +191,11 @@ func (data mediaProbe) inspectSource(ctx context.Context, path string) (VideoSou
 		// fps=start_time=0 includes the lead-in when the audio starts first.
 		// Packet copy resets video timestamps and cannot add those frames.
 		var offset float64
-		if t, err := strconv.ParseFloat(stream.Start, 64); err == nil && startErr == nil {
+		t, haveVideoStart := probeSeconds(stream.Start)
+		if haveVideoStart && haveStart {
 			offset = t - start
 		}
-		videoSeconds, _ = strconv.ParseFloat(stream.Duration, 64)
+		videoSeconds, _ = probeSeconds(stream.Duration)
 		if end := videoSeconds + offset; videoSeconds > 0 && end > 0 && end <= 86400 {
 			duration = end
 		} else if data.Format.Kind == "matroska,webm" && stream.Tags.Duration != "" {
@@ -198,7 +209,12 @@ func (data mediaProbe) inspectSource(ctx context.Context, path string) (VideoSou
 				}
 			}
 		}
-		direct = i == 0 && math.Abs(offset)*24 < 0.5 && data.Format.Kind == "matroska,webm" && stream.Codec == "vp8" &&
+		// With both starts omitted the packet scan still checks the origin.
+		// A one-sided timestamp cannot establish the audio lead-in. Even a
+		// sub-frame lead-in can move the end across a rounding boundary.
+		knownOrigin := haveVideoStart && haveStart || stream.Start == "" && data.Format.Start == ""
+		sameLength := videoSeconds == 0 || math.Round(videoSeconds*24) == math.Round((videoSeconds+offset)*24)
+		direct = i == 0 && knownOrigin && sameLength && math.Abs(offset)*24 < 0.5 && data.Format.Kind == "matroska,webm" && stream.Codec == "vp8" &&
 			stream.Pixel == "yuv420p" && stream.SAR == "1:1" && stream.Rate == "24/1" &&
 			stream.TimeBase == "1/1000" && stream.Tags.Alpha == "" && len(stream.Side) == 0
 		for _, side := range stream.Side {
@@ -210,9 +226,7 @@ func (data mediaProbe) inspectSource(ctx context.Context, path string) (VideoSou
 	if !video {
 		return VideoSource{}, 0, false, errors.New("o arquivo não contém uma faixa de vídeo")
 	}
-	if math.IsInf(duration, 0) || math.IsNaN(duration) || duration < 0 {
-		duration = 0
-	}
+	duration = max(0, duration)
 	s, err := sourceDimensions(w, h)
 	s.Audio = audio
 	if err != nil || !direct || s.Width != w || s.Height != h || duration > 86400 {

@@ -48,39 +48,53 @@ func (r Request) miniMaxSharedPicture() bool {
 	return len(r.ReferenceImages) == 1 && (r.VoiceReference != nil || r.Video.LongEnabled() && r.Video.Long.KeepReference)
 }
 
+type timelineSize struct {
+	bytes   int
+	markers int
+}
+
 // Check the actual UTF-8 size at admission, before queuing a job or loading
 // models. Only the on-disk representation counts the NUL between windows.
-func (v VideoOptions) pictureTimelineSize() (int, error) {
-	size := func(text string) int {
-		return len(text) + strings.Count(text, miniMaxImageTag)*(len(miniMaxPictureTag)-len(miniMaxImageTag))
+func (v VideoOptions) pictureTimelineSize() (timelineSize, error) {
+	var size timelineSize
+	add := func(text string) {
+		markers := strings.Count(text, miniMaxImageTag)
+		size.markers += markers
+		size.bytes += len(text) + markers*(len(miniMaxPictureTag)-len(miniMaxImageTag))
 	}
 	if v.WindowPrompts == nil {
-		n := size(v.Story)
-		if n > miniMaxStoryBytes {
-			return 0, errors.New("o roteiro com as referências de imagem ultrapassa 16 KiB")
+		add(v.Story)
+		if size.bytes > miniMaxStoryBytes {
+			return timelineSize{}, errors.New("o roteiro com as referências de imagem ultrapassa 16 KiB")
 		}
-		return n, nil
+		return size, nil
 	}
-	n := 0
 	for _, text := range v.WindowPrompts {
-		n += size(text)
-		if n > miniMaxWindowPromptBytes {
-			return 0, errors.New("o roteiro com as referências de imagem ultrapassa 256 KiB")
+		add(text)
+		if size.bytes > miniMaxWindowPromptBytes {
+			return timelineSize{}, errors.New("o roteiro com as referências de imagem ultrapassa 256 KiB")
 		}
 	}
-	return n + max(0, len(v.WindowPrompts)-1), nil
+	size.bytes += max(0, len(v.WindowPrompts)-1)
+	return size, nil
 }
 
 func (v VideoOptions) miniMaxTimeline(sharedPicture bool) (string, error) {
-	if !sharedPicture {
+	var size timelineSize
+	if sharedPicture {
+		var err error
+		size, err = v.pictureTimelineSize()
+		if err != nil {
+			return "", err
+		}
+	}
+	// A shared picture is often mentioned only in the main prompt. In that
+	// case no chapter needs a second search for a marker.
+	if size.markers == 0 {
 		if v.WindowPrompts != nil {
 			return strings.Join(v.WindowPrompts, "\x00"), nil
 		}
 		return v.Story, nil
-	}
-	n, err := v.pictureTimelineSize()
-	if err != nil {
-		return "", err
 	}
 	if v.WindowPrompts == nil {
 		return strings.ReplaceAll(v.Story, miniMaxImageTag, miniMaxPictureTag), nil
@@ -88,20 +102,22 @@ func (v VideoOptions) miniMaxTimeline(sharedPicture bool) (string, error) {
 	// Write directly into the final buffer, without joining the original
 	// script first or allocating a formatted string for each marker.
 	var timeline strings.Builder
-	timeline.Grow(n)
+	timeline.Grow(size.bytes)
 	for i, text := range v.WindowPrompts {
 		if i > 0 {
 			timeline.WriteByte(0)
 		}
-		for {
+		for size.markers > 0 {
 			part, rest, found := strings.Cut(text, miniMaxImageTag)
-			timeline.WriteString(part)
 			if !found {
 				break
 			}
+			timeline.WriteString(part)
 			timeline.WriteString(miniMaxPictureTag)
+			size.markers--
 			text = rest
 		}
+		timeline.WriteString(text)
 	}
 	return timeline.String(), nil
 }

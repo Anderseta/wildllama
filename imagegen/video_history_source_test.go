@@ -31,6 +31,11 @@ func TestHistoryProbeTracks(t *testing.T) {
 		}
 	}
 	check(62.125)
+	for _, invalid := range []string{"NaN", "+Inf", "N/A"} {
+		probe.Format.Duration = invalid
+		check(62.125) // The track still has a valid end timestamp.
+	}
+	probe.Format.Duration = "90"
 	probe.Format.Start = "1.000"
 	probe.Streams[2].Start = "1.250"
 	check(61.125) // Matroska records the end timestamp.
@@ -44,6 +49,34 @@ func TestHistoryProbeTracks(t *testing.T) {
 	probe.Streams = probe.Streams[:2]
 	if _, _, _, err := probe.inspectSource(t.Context(), ""); err == nil {
 		t.Fatal("cover art was treated as a movie")
+	}
+}
+
+func TestHistoryProbeCopyBoundaries(t *testing.T) {
+	var probe mediaProbe
+	if err := json.Unmarshal([]byte(`{
+		"format":{"format_name":"matroska,webm","start_time":"-0.010"},
+		"streams":[
+			{"codec_type":"video","codec_name":"vp8","width":64,"height":64,
+			 "start_time":"0","duration":"0.220","pix_fmt":"yuv420p","sample_aspect_ratio":"1:1",
+			 "avg_frame_rate":"24/1","time_base":"1/1000"},
+			{"codec_type":"audio"}
+		]
+	}`), &probe); err != nil {
+		t.Fatal(err)
+	}
+	// Five frames become six when the 10 ms lead-in is included. Reject
+	// packet copy before trying to open the (deliberately absent) file.
+	_, seconds, direct, err := probe.inspectSource(t.Context(), "")
+	if err != nil || direct || math.Round(seconds*24) != 6 {
+		t.Fatalf("duration=%g direct=%v err=%v", seconds, direct, err)
+	}
+	probe.Streams[0].Duration = "0.208"
+	for _, missing := range []string{"", "N/A", "NaN", "+Inf"} {
+		probe.Streams[0].Start = missing
+		if _, _, direct, err := probe.inspectSource(t.Context(), ""); err != nil || direct {
+			t.Fatalf("video start %q: direct=%v err=%v", missing, direct, err)
+		}
 	}
 }
 

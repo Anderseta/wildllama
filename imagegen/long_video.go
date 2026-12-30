@@ -50,11 +50,12 @@ func (v VideoOptions) Windows() int {
 	if !v.LongEnabled() || v.Long.Window <= v.Long.Overlap {
 		return 1
 	}
-	if v.NativeFrames() <= v.Long.Window {
+	remaining := v.NativeFrames() - v.Long.Window
+	if remaining <= 0 {
 		return 1
 	}
 	stride := v.Long.Window - v.Long.Overlap
-	return 1 + (v.NativeFrames()-v.Long.Window+stride-1)/stride
+	return 1 + (remaining+stride-1)/stride
 }
 
 func (v *VideoOptions) CheckpointUnits(steps int) int {
@@ -135,8 +136,8 @@ func (v VideoOptions) validateTimeline(p Profile) error {
 		if v.Story != "" {
 			return errors.New("escolha somente um formato de roteiro")
 		}
-		if len(v.WindowPrompts) != v.Windows() {
-			return fmt.Errorf("preencha as %d janelas do roteiro ou desative o roteiro", v.Windows())
+		if count := v.Windows(); len(v.WindowPrompts) != count {
+			return fmt.Errorf("preencha as %d janelas do roteiro ou desative o roteiro", count)
 		}
 		bytes := 0
 		for i, text := range v.WindowPrompts {

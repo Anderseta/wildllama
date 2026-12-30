@@ -132,6 +132,27 @@ func TestMiniMaxContinuationReference(t *testing.T) {
 	require.Empty(t, text)
 }
 
+func TestMiniMaxSharedTimelineMarkers(t *testing.T) {
+	for _, prompts := range [][]string{
+		{"Sem marcador"},
+		{"Ação\nlenta", "<image2>", "Fim"},
+		{"<image1><image1> após", "<image01>", "Fim"},
+		{"Início", "Olhe <image1>", "Fim <image1>"},
+	} {
+		v := VideoOptions{WindowPrompts: prompts}
+		original := strings.Join(prompts, "\x00")
+		want := strings.ReplaceAll(original, miniMaxImageTag, miniMaxPictureTag)
+		size, err := v.pictureTimelineSize()
+		require.NoError(t, err)
+		require.Equal(t, len(want), size.bytes)
+		require.Equal(t, strings.Count(original, miniMaxImageTag), size.markers)
+		actual, err := v.miniMaxTimeline(true)
+		require.NoError(t, err)
+		require.Equal(t, want, actual)
+		require.Equal(t, original, strings.Join(prompts, "\x00"))
+	}
+}
+
 func TestMiniMaxWindowReferenceLimits(t *testing.T) {
 	v := &VideoOptions{Long: &LongVideoOptions{Enabled: true, KeepReference: true}}
 	r := Request{ReferenceImages: []string{"still.png"}, Video: v}
