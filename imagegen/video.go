@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"regexp"
 	"slices"
@@ -348,22 +349,18 @@ func validateVideoMode(p Profile, r Request) error {
 
 // Skip encoded payloads with Seek. The native writer produces one video track
 // with one non-laced SimpleBlock per frame. Validate the container before rename.
-func webmVint(r io.ByteReader, id bool) (int64, bool, error) {
+func webmVint(r *bufio.Reader, id bool) (int64, bool, error) {
 	b, err := r.ReadByte()
 	if err != nil || b == 0 {
 		return 0, false, io.ErrUnexpectedEOF
 	}
-	mask, width := byte(128), 1
-	for b&mask == 0 {
-		mask >>= 1
-		width++
-	}
+	width := bits.LeadingZeros8(b) + 1
 	if id && width > 4 {
 		return 0, false, errors.New("invalid EBML element ID")
 	}
 	n := int64(b)
 	if !id {
-		n = int64(b & (mask - 1))
+		n = int64(b & (0xff >> width))
 	}
 	for i := 1; i < width; i++ {
 		b, err = r.ReadByte()
@@ -399,44 +396,16 @@ func MiddleVideoWebP(file *os.File, frames int) ([]byte, error) {
 
 // MiddleVideoWebPContext allows the caller to cancel a long poster scan.
 func MiddleVideoWebPContext(ctx context.Context, file *os.File, frames int) ([]byte, error) {
-	if frames < 1 {
-		return nil, errors.New("invalid frame count")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
+	var data []byte
+	err := readVideoPoster(ctx, file, frames, func(packet videoPacket, length int64) error {
+		var err error
+		data, err = packet.webp(ctx, file, length)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	stamp, reliable := conditioningFileStamp(file, info)
-	if reliable && conditioningStampCanReuse(stamp) {
-		if hit, ok := posterPacket(stamp, frames); ok {
-			data, err := hit.webp(ctx, file, info.Size())
-			if err == nil || ctx.Err() != nil {
-				return data, err
-			}
-			// A hint cannot make a previously readable video unavailable.
-		}
-	}
-	var packet videoPacket
-	err = scanVideoWebM(ctx, file, frames, 0, 0, false, func(offset, size int64) error {
-		packet = videoPacket{offset, size}
-		return nil
-	}, nil)
-	if err != nil {
-		return nil, err
-	}
-	if packet.size == 0 {
-		return nil, errors.New("middle frame unavailable")
-	}
-	data, err := packet.webp(ctx, file, info.Size())
-	if err == nil && reliable {
-		if now, ok := conditioningFileStamp(file, info); ok && now == stamp {
-			packet.remember(stamp, frames)
-		}
-	}
-	return data, err
+	return data, nil
 }
 
 // Read the native writer's COMMENT only for historical records without job metadata.
@@ -496,17 +465,17 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 }
 
 // H3 writes alternating large VP8 and uncompressed PCM blocks. On this
-// layout every seek discards almost the entire bufio buffer. Limit physical
-// read requests only for those clusters. Opus, tags and compact records
-// benefit from keeping the normal read-ahead for adjacent elements.
+// layout every seek discards almost the entire bufio buffer. One cache line
+// fits the block header, track, flags and VP8 header. Peek can still refill
+// across boundaries. Keep normal read-ahead for compact Opus records.
 type webMHeaderReader struct {
 	*io.SectionReader
 	sparse bool
 }
 
 func (r *webMHeaderReader) Read(p []byte) (int, error) {
-	if r.sparse && len(p) > 256 {
-		p = p[:256]
+	if r.sparse && len(p) > 64 {
+		p = p[:64]
 	}
 	return r.SectionReader.Read(p)
 }
@@ -532,8 +501,8 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 	position := func() int64 { n, _ := section.Seek(0, io.SeekCurrent); return n - int64(r.Buffered()) }
 	var walk func(int64, int64, int64) error
 	walk = func(start, end, parent int64) error {
-		var tagName string
-		var tagText []byte
+		var isComment bool
+		var textOffset, textSize int64
 		for start < end {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -574,6 +543,7 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 			case metadataOnly && parent == 0x18538067 && (id == 0x1f43b675 || id == 0x1654ae6b):
 				// COMMENT lives in Segment/Tags. A legacy details lookup
 				// needs neither packet counts nor individual track fields.
+				section.sparse = size > int64(r.Size())
 			case parent == 0 && id == 0x18538067 && header,
 				parent == 0x18538067 && (id == 0x1f43b675 || id == 0x1654ae6b),
 				parent == 0x1654ae6b && id == 0xae, parent == 0xae && id == 0xe0:
@@ -631,16 +601,19 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 				if err := walk(pos, pos+size, id); err != nil {
 					return err
 				}
-			case comment != nil && parent == 0x67c8 && (id == 0x45a3 || id == 0x4487) && size > 0 && size <= 1<<20:
-				value := make([]byte, size)
-				if _, err := io.ReadFull(r, value); err != nil {
-					return err
+			case comment != nil && parent == 0x67c8 && id == 0x45a3:
+				isComment = false
+				if size == int64(len("COMMENT")) {
+					name, err := r.Peek(int(size))
+					if err != nil {
+						return err
+					}
+					isComment = string(name) == "COMMENT"
 				}
-				if id == 0x45a3 {
-					tagName = string(value)
-				} else {
-					tagText = value
-				}
+			case comment != nil && parent == 0x67c8 && id == 0x4487:
+				// TagString may precede TagName. Skip unrelated strings,
+				// even when they are much larger than the header buffer.
+				textOffset, textSize = pos, size
 			case parent == 0xe0 && (id == 0xb0 || id == 0xba):
 				if size < 1 || size > 4 {
 					return errors.New("invalid video track dimensions")
@@ -669,6 +642,9 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 				track, _, err := webmVint(r, false)
 				if err != nil {
 					return err
+				}
+				if track == 0 {
+					return errors.New("invalid WebM block track number")
 				}
 				offset := position() + 3
 				if offset >= pos+size {
@@ -757,9 +733,22 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 				audioTrack = true
 			}
 		}
-		if comment != nil && tagName == "COMMENT" && len(tagText) > 0 {
-			*comment = tagText
-			return found
+		if isComment && textSize > 0 && textSize <= 1<<20 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			value := make([]byte, textSize)
+			if textOffset == position() {
+				if _, err := io.ReadFull(r, value); err != nil {
+					return err
+				}
+			} else if _, err := file.ReadAt(value, textOffset); err != nil {
+				return err
+			}
+			*comment = value
+			if metadataOnly {
+				return found
+			}
 		}
 		return nil
 	}
@@ -784,12 +773,32 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 	return count, nil
 }
 
+// Keep the file identity and, where available, its change time. A clip
+// edited in place can retain both its size and its modification time.
+type videoFileSnapshot struct {
+	info  os.FileInfo
+	stamp string
+}
+
+func snapshotOpenVideo(f *os.File) (videoFileSnapshot, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return videoFileSnapshot{}, err
+	}
+	stamp, _ := conditioningFileStamp(f, info)
+	return videoFileSnapshot{info, stamp}, nil
+}
+
+func (s videoFileSnapshot) same(next videoFileSnapshot) bool {
+	return filesnapshot.Same(s.info, next.info) && (s.stamp == "" || s.stamp == next.stamp)
+}
+
 func publishWebM(partial, target string, frames, width, height int, requireAudio bool) error {
 	f, err := os.Open(partial)
 	if err != nil {
 		return fmt.Errorf("incomplete generated video: %w", err)
 	}
-	info, err := f.Stat()
+	before, err := snapshotOpenVideo(f)
 	var packet videoPacket
 	if err == nil {
 		var capture func(int64, int64) error
@@ -799,7 +808,14 @@ func publishWebM(partial, target string, frames, width, height int, requireAudio
 				return nil
 			}
 		}
-		err = scanVideoWebM(context.Background(), f, frames, width, height, requireAudio, capture, nil)
+		_, err = inspectVideoPackets(context.Background(), f, before.info.Size(), frames, width, height, requireAudio, capture, nil, false)
+	}
+	if err == nil {
+		var after videoFileSnapshot
+		after, err = snapshotOpenVideo(f)
+		if err == nil && !before.same(after) {
+			err = errors.New("generated video changed during validation")
+		}
 	}
 	_ = f.Close()
 	if err != nil {
@@ -809,14 +825,14 @@ func publishWebM(partial, target string, frames, width, height int, requireAudio
 	if err != nil {
 		return err
 	}
-	if !filesnapshot.Same(info, current) {
+	if !filesnapshot.Same(before.info, current) {
 		return errors.New("generated video changed during validation")
 	}
 	if err := publishOutput(partial, target); err != nil {
 		return err
 	}
 	if packet.size != 0 {
-		packet.rememberPublished(target, info, frames)
+		packet.rememberPublished(target, before.info, frames)
 	}
 	return nil
 }

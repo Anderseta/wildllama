@@ -301,10 +301,14 @@ func TestAlignPreparedAudio(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		source, err := snapshotVideoSource(in)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var first []byte
 		for i, estimate := range []float64{5.0 / 24, 0, 3.0 / 24, 1} {
 			out := filepath.Join(dir, fmt.Sprintf("out-%d.webm", i))
-			s, err := convertSource(ctx, in, out, src, estimate, false, func(int) {})
+			s, err := convertSource(ctx, source, out, src, estimate, false, nil)
 			if err != nil || s.Frames != 5 {
 				t.Fatalf("audio=%v estimate=%v result=%+v: %v", audio, estimate, s, err)
 			}

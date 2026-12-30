@@ -11,11 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 // VideoSource describes the prepared clip, never a caller-supplied path.
@@ -354,18 +353,24 @@ func PrepareVideoSource(ctx context.Context, input, output string, update func(i
 	// Minimal FFmpeg distributions may lack the timestamp filter. Keep the
 	// general encoder available if packet copy fails before creating a file.
 	last := 0
-	progress := func(percent int) {
-		if update != nil && percent > last && ctx.Err() == nil {
-			last = percent
-			update(percent)
+	var progress func(int)
+	if update != nil {
+		progress = func(percent int) {
+			if percent > last && ctx.Err() == nil {
+				last = percent
+				update(percent)
+			}
 		}
 	}
-	result, err := convertSource(ctx, input, staged, s, duration, direct, progress)
+	result, err := convertSource(ctx, source, staged, s, duration, direct, progress)
 	if err != nil && direct && ctx.Err() == nil {
 		var processErr *exec.ExitError
 		if errors.As(err, &processErr) {
 			if _, statErr := os.Lstat(staged); errors.Is(statErr, os.ErrNotExist) {
-				result, err = convertSource(ctx, input, staged, s, duration, false, progress)
+				if changed := source.check(); changed != nil {
+					return s, changed
+				}
+				result, err = convertSource(ctx, source, staged, s, duration, false, progress)
 			}
 		}
 	}
@@ -429,8 +434,44 @@ func alignPreparedAudio(ctx context.Context, input, output string, s VideoSource
 	return mediaConvert(ctx, nil, args...)
 }
 
-func convertSource(ctx context.Context, input, output string, s VideoSource, duration float64, direct bool, progress func(int)) (VideoSource, error) {
-	args := []string{"-n", "-protocol_whitelist", "file", "-format_whitelist", videoInputFormats, "-i", input}
+// The direct path already knows the frame count. Only a re-encode must
+// consume progress records when the caller has no progress listener.
+func sourceProgress(s *VideoSource, duration float64, direct bool, progress func(int)) func(string) {
+	if direct && (progress == nil || duration <= 0) {
+		return nil
+	}
+	return func(line string) {
+		var seconds float64
+		if direct {
+			us, ok := strings.CutPrefix(line, "out_time_us=")
+			if !ok {
+				return
+			}
+			n, err := strconv.ParseInt(strings.TrimSpace(us), 10, 64)
+			if err != nil {
+				return
+			}
+			seconds = float64(n) / 1e6
+		} else {
+			n, ok := strings.CutPrefix(line, "frame=")
+			if !ok {
+				return
+			}
+			frames, err := strconv.Atoi(strings.TrimSpace(n))
+			if err != nil || frames < 0 {
+				return
+			}
+			s.Frames = frames
+			seconds = float64(frames) / 24
+		}
+		if progress != nil && duration > 0 && seconds > 0 {
+			progress(min(99, int(seconds*100/duration)))
+		}
+	}
+}
+
+func convertSource(ctx context.Context, source historySource, output string, s VideoSource, duration float64, direct bool, progress func(int)) (VideoSource, error) {
+	args := []string{"-n", "-protocol_whitelist", "file", "-format_whitelist", videoInputFormats, "-i", source.path}
 	predicted := 0
 	if duration > 0 && duration <= 86400 {
 		predicted = int(math.Round(duration * 24))
@@ -459,23 +500,14 @@ func convertSource(ctx context.Context, input, output string, s VideoSource, dur
 	convert, cancel := context.WithCancel(ctx)
 	defer cancel()
 	guard := monitorImageDisks(convert, cancel, []string{output})
-	err := mediaConvert(convert, func(line string) {
-		var seconds float64
-		if us, ok := strings.CutPrefix(line, "out_time_us="); direct && ok {
-			n, _ := strconv.ParseInt(strings.TrimSpace(us), 10, 64)
-			seconds = float64(n) / 1e6
-		} else if n, ok := strings.CutPrefix(line, "frame="); !direct && ok {
-			if frames, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
-				s.Frames = frames
-				seconds = float64(frames) / 24
-			}
-		}
-		if duration > 0 && seconds > 0 {
-			progress(min(99, int(seconds*100/duration)))
-		}
-	}, args...)
+	err := mediaConvert(convert, sourceProgress(&s, duration, direct, progress), args...)
 	if err == nil && s.Frames >= 5 && predicted != s.Frames {
-		err = alignPreparedAudio(convert, input, output, s)
+		if s.Audio {
+			err = source.check()
+		}
+		if err == nil {
+			err = alignPreparedAudio(convert, source.path, output, s)
+		}
 	}
 	cancel()
 	if diskErr := <-guard; diskErr != nil {
@@ -493,7 +525,9 @@ func convertSource(ctx context.Context, input, output string, s VideoSource, dur
 	if err := checkWebMContext(ctx, output, s.Frames, s.Width, s.Height, true); err != nil {
 		return s, err
 	}
-	progress(99)
+	if progress != nil {
+		progress(99)
+	}
 	return s, nil
 }
 
@@ -542,7 +576,7 @@ func (h VideoHistory) scratchBytes(width, height int) int64 {
 // Do not splice a replacement file onto the continuation of a different clip.
 type historySource struct {
 	path string
-	info os.FileInfo
+	videoFileSnapshot
 }
 
 func (r Request) captureHistorySource(status RunnerStatus) (historySource, error) {
@@ -553,25 +587,38 @@ func (r Request) captureHistorySource(status RunnerStatus) (historySource, error
 }
 
 func snapshotVideoSource(path string) (historySource, error) {
-	info, err := filesnapshot.Stat(path)
+	// Avoid blocking on a FIFO before the regular-file check.
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(path); err != nil {
+			return historySource{}, err
+		} else if !info.Mode().IsRegular() {
+			return historySource{}, errors.New("vídeo de referência vazio ou inválido")
+		}
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return historySource{}, err
 	}
-	if !info.Mode().IsRegular() || info.Size() == 0 {
+	defer f.Close()
+	snap, err := snapshotOpenVideo(f)
+	if err != nil {
+		return historySource{}, err
+	}
+	if !snap.info.Mode().IsRegular() || snap.info.Size() == 0 {
 		return historySource{}, errors.New("vídeo de referência vazio ou inválido")
 	}
-	return historySource{path, info}, nil
+	return historySource{path, snap}, nil
 }
 
 func (s historySource) check() error {
 	if s.info == nil {
 		return nil
 	}
-	now, err := filesnapshot.Stat(s.path)
+	now, err := snapshotVideoSource(s.path)
 	if err != nil {
 		return err
 	}
-	if !filesnapshot.Same(s.info, now) {
+	if !s.same(now.videoFileSnapshot) {
 		return errors.New("o vídeo de referência foi alterado durante a geração")
 	}
 	return nil

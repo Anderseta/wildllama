@@ -58,7 +58,7 @@ func TestMiniMaxNativePacketReadAhead(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, frames, n)
 	require.LessOrEqual(t, rd.calls, frames*2)
-	require.LessOrEqual(t, rd.read, 4096+256*(frames*2-1))
+	require.LessOrEqual(t, rd.read, 4096+64*(frames*2-1))
 	t.Logf("headers: %d bytes, %d reads for %d packets", rd.read, rd.calls, 2*frames)
 	// Corruption in the very last picture must still be caught.
 	raw[bytes.LastIndex(raw, []byte{0x9d, 1, 0x2a})] = 0
@@ -107,6 +107,62 @@ func TestVideoSnapshotRejectsReplacedSource(t *testing.T) {
 	stamp := first.info.ModTime()
 	require.NoError(t, os.Chtimes(path, stamp, stamp))
 	require.Error(t, first.check())
+}
+
+func TestVideoCommentLookupSkipsOtherStrings(t *testing.T) {
+	element := videoTestElement
+	tag := func(name string, value []byte) []byte {
+		// The string is deliberately before the name.
+		return element([]byte{0x67, 0xc8}, element([]byte{0x44, 0x87}, value), element([]byte{0x45, 0xa3}, []byte(name)))
+	}
+	tags := element([]byte{0x12, 0x54, 0xc3, 0x67}, element([]byte{0x73, 0x73},
+		tag("OTHER", make([]byte, 1<<20)), tag("COMMENT", []byte("saved"))))
+	raw := append(videoTestHeaders(2, "A_PCM/INT/LIT", 12), tags...)
+	var value []byte
+	rd := &packetReadCounter{Reader: bytes.NewReader(raw)}
+	_, err := inspectVideoPackets(t.Context(), rd, int64(len(raw)), 12, 0, 0, false, nil, &value, false)
+	require.NoError(t, err)
+	require.Equal(t, "saved", string(value))
+	require.Less(t, rd.read, 10<<10)
+	t.Logf("tag lookup: %d bytes, %d reads", rd.read, rd.calls)
+	// Finding the metadata does not stand in for validating the stream.
+	_, err = inspectVideoPackets(t.Context(), bytes.NewReader(raw), int64(len(raw)), 13, 64, 64, true, nil, &value, false)
+	require.ErrorContains(t, err, "expected 13")
+}
+
+func TestVideoHistoryChangeStamp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reference")
+	require.NoError(t, os.WriteFile(path, []byte("first"), 0600))
+	src, err := snapshotVideoSource(path)
+	require.NoError(t, err)
+	require.NoError(t, src.check())
+	// Simulate the same inode, size and mtime after another write, without
+	// depending on the filesystem's timestamp granularity.
+	changed := src
+	changed.stamp = "different-change-time"
+	require.ErrorContains(t, changed.check(), "alterado")
+	src.stamp = ""
+	require.NoError(t, src.check())
+}
+
+func TestMiniMaxSourceProgress(t *testing.T) {
+	s := VideoSource{Frames: 48}
+	require.Nil(t, sourceProgress(&s, 2, true, nil))
+	var percent int
+	notify := func(p int) { percent = p }
+	direct := sourceProgress(&s, 2, true, notify)
+	direct("frame=3")
+	direct("out_time_us=1000000")
+	require.Equal(t, 50, percent)
+	require.Equal(t, 48, s.Frames)
+	count := sourceProgress(&s, 0, false, nil)
+	count("frame=  24")
+	count("frame=N/A")
+	count("frame=-1")
+	require.Equal(t, 24, s.Frames)
+	sourceProgress(&s, 2, false, notify)("frame=49")
+	require.Equal(t, 99, percent)
+	require.Equal(t, 49, s.Frames)
 }
 
 func TestVideoMetadataCaptureBounds(t *testing.T) {
