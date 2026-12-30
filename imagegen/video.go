@@ -492,12 +492,41 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 	if err != nil {
 		return 0, err
 	}
+	return inspectVideoPackets(ctx, file, info.Size(), frames, width, height, requireAudio, middle, comment, importing)
+}
+
+// H3 writes alternating large VP8 and uncompressed PCM blocks. On this
+// layout every seek discards almost the entire bufio buffer. Limit physical
+// read requests only for those clusters. Opus, tags and compact records
+// benefit from keeping the normal read-ahead for adjacent elements.
+type webMHeaderReader struct {
+	*io.SectionReader
+	sparse bool
+}
+
+func (r *webMHeaderReader) Read(p []byte) (int, error) {
+	if r.sparse && len(p) > 256 {
+		p = p[:256]
+	}
+	return r.SectionReader.Read(p)
+}
+
+type webMTrack struct {
+	number, kind  uint64
+	codec         string
+	width, height int
+}
+
+func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte, importing bool) (int, error) {
+	var entry webMTrack
+	var numbered, videoTrack, audioTrack, pcm bool
+	metadataOnly := comment != nil && middle == nil && width == 0 && !requireAudio && !importing
 	var header, audioPacket bool
 	var clusterMS, firstMS int64
 	var pixelWidth, pixelHeight int
 	count := 0
 	found := errors.New("requested WebM data found")
-	section := io.NewSectionReader(file, 0, info.Size())
+	section := &webMHeaderReader{SectionReader: io.NewSectionReader(file, 0, length)}
 	r := bufio.NewReader(section)
 	// Keep the read-ahead for adjacent EBML headers; seek over large blocks.
 	position := func() int64 { n, _ := section.Seek(0, io.SeekCurrent); return n - int64(r.Buffered()) }
@@ -536,18 +565,56 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 			if pos > end || size > end-pos {
 				return io.ErrUnexpectedEOF
 			}
+			if parent == 0x18538067 && id != 0x1f43b675 {
+				section.sparse = false
+			}
 			switch {
 			case parent == 0 && start == 0 && id == 0x1a45dfa3:
 				header = true
+			case metadataOnly && parent == 0x18538067 && (id == 0x1f43b675 || id == 0x1654ae6b):
+				// COMMENT lives in Segment/Tags. A legacy details lookup
+				// needs neither packet counts nor individual track fields.
 			case parent == 0 && id == 0x18538067 && header,
 				parent == 0x18538067 && (id == 0x1f43b675 || id == 0x1654ae6b),
 				parent == 0x1654ae6b && id == 0xae, parent == 0xae && id == 0xe0:
+				if id == 0xae {
+					entry = webMTrack{}
+				}
 				if importing && id == 0x1f43b675 {
 					clusterMS = -1
 				}
 				if err := walk(pos, pos+size, id); err != nil {
 					return err
 				}
+			case parent == 0xae && (id == 0xd7 || id == 0x83):
+				if size < 1 || size > 8 {
+					return errors.New("invalid WebM track field")
+				}
+				var value uint64
+				for range size {
+					b, err := r.ReadByte()
+					if err != nil {
+						return err
+					}
+					value = value<<8 | uint64(b)
+				}
+				if value == 0 {
+					return errors.New("invalid WebM track value")
+				}
+				if id == 0xd7 {
+					entry.number = value
+				} else {
+					entry.kind = value
+				}
+			case parent == 0xae && id == 0x86:
+				if size == 0 || size > 128 {
+					return errors.New("invalid WebM codec identifier")
+				}
+				codec, err := r.Peek(int(size))
+				if err != nil {
+					return err
+				}
+				entry.codec = string(codec)
 			case importing && parent == 0x1f43b675 && id == 0xe7:
 				if size < 1 || size > 8 {
 					return errors.New("invalid WebM cluster time")
@@ -587,9 +654,9 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 					n = n<<8 | int(b)
 				}
 				if id == 0xb0 {
-					pixelWidth = n
+					entry.width = n
 				} else {
-					pixelHeight = n
+					entry.height = n
 				}
 			case parent == 0x1f43b675 && id == 0xa0:
 				if err := walk(pos, pos+size, id); err != nil {
@@ -606,6 +673,9 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 				offset := position() + 3
 				if offset >= pos+size {
 					return io.ErrUnexpectedEOF
+				}
+				if pcm && size >= int64(r.Size()) {
+					section.sparse = true
 				}
 				if track != 1 {
 					// The native muxer writes video on track 1 and H3 PCM on track 2.
@@ -660,25 +730,55 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 			}
 			start = pos + size
 		}
+		if parent == 0xae && entry.number == 2 {
+			pcm = entry.codec == "A_PCM/INT/LIT"
+		}
+		if parent == 0xae && (width > 0 || requireAudio) {
+			// Validate each TrackEntry as a unit: dimensions from an additional
+			// track cannot complete or override the selected video track.
+			if entry.number != 0 {
+				numbered = true
+			}
+			switch entry.number {
+			case 0: // Older unnumbered headers carry only Video dimensions.
+				if !numbered && (entry.width != 0 || entry.height != 0) {
+					pixelWidth, pixelHeight = entry.width, entry.height
+				}
+			case 1:
+				if videoTrack || entry.kind != 1 || entry.codec != "V_VP8" {
+					return errors.New("expected one VP8 video track on WebM track 1")
+				}
+				videoTrack = true
+				pixelWidth, pixelHeight = entry.width, entry.height
+			case 2:
+				if requireAudio && (audioTrack || entry.kind != 2 || !strings.HasPrefix(entry.codec, "A_")) {
+					return errors.New("expected an audio stream on WebM track 2")
+				}
+				audioTrack = true
+			}
+		}
 		if comment != nil && tagName == "COMMENT" && len(tagText) > 0 {
 			*comment = tagText
 			return found
 		}
 		return nil
 	}
-	if err = walk(0, info.Size(), 0); err != nil {
+	if err := walk(0, length, 0); err != nil {
 		if err == found {
 			return 0, nil
 		}
 		return 0, err
 	}
+	if numbered && !videoTrack {
+		return 0, errors.New("missing WebM video track 1")
+	}
 	if width > 0 && (pixelWidth != width || pixelHeight != height) {
 		return 0, fmt.Errorf("invalid WebM: expected %dx%d, found %dx%d", width, height, pixelWidth, pixelHeight)
 	}
-	if requireAudio && !audioPacket {
+	if requireAudio && (!audioPacket || numbered && !audioTrack) {
 		return 0, errors.New("MiniMax H3 output has no audio packets")
 	}
-	if !importing && count != frames {
+	if !importing && !metadataOnly && count != frames {
 		return 0, fmt.Errorf("invalid WebM: expected %d video frames, found %d", frames, count)
 	}
 	return count, nil

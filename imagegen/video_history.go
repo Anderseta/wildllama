@@ -142,11 +142,18 @@ func probeSource(ctx context.Context, path string) (VideoSource, float64, bool, 
 		"stream=codec_type,codec_name,width,height,pix_fmt,sample_aspect_ratio,avg_frame_rate,time_base,start_time,duration:" +
 		"stream_disposition=attached_pic:stream_side_data=rotation:stream_tags=alpha_mode,DURATION"
 	c := videoCommand(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", videoInputFormats, "-show_entries", fields, "-of", "json", path)
-	b, err := c.Output()
-	if err != nil || json.Unmarshal(b, &data) != nil {
-		if ctx.Err() != nil {
-			return VideoSource{}, 0, false, ctx.Err()
-		}
+	// Only a few fields per stream are requested. Keep unusually large tags
+	// from consuming unbounded RAM, and never accept a truncated JSON prefix.
+	out := videoDiagnostics{limit: 2 << 20}
+	c.Stdout = &out
+	err := c.Run()
+	if ctx.Err() != nil {
+		return VideoSource{}, 0, false, ctx.Err()
+	}
+	if out.truncated {
+		return VideoSource{}, 0, false, errors.New("os metadados do vídeo são grandes demais para a preparação")
+	}
+	if err != nil || json.Unmarshal(out.msg.Bytes(), &data) != nil {
 		return VideoSource{}, 0, false, errors.New("não foi possível ler o vídeo com FFprobe")
 	}
 	return data.inspectSource(ctx, path)
@@ -231,12 +238,16 @@ func (data mediaProbe) inspectSource(ctx context.Context, path string) (VideoSou
 }
 
 // Avoid an unbounded error log for a damaged input stream.
-type videoDiagnostics struct{ msg bytes.Buffer }
+type videoDiagnostics struct {
+	msg       bytes.Buffer
+	limit     int
+	truncated bool
+}
 
 func (d *videoDiagnostics) Write(b []byte) (int, error) {
-	if left := 2048 - d.msg.Len(); left > 0 {
-		_, _ = d.msg.Write(b[:min(left, len(b))])
-	}
+	n := min(len(b), d.limit-d.msg.Len())
+	d.truncated = d.truncated || n < len(b)
+	_, _ = d.msg.Write(b[:n])
 	return len(b), nil
 }
 func mediaConvert(ctx context.Context, progress func(string), args ...string) error {
@@ -247,7 +258,7 @@ func mediaConvert(ctx context.Context, progress func(string), args ...string) er
 		flags = append(flags, "-progress", "pipe:1")
 	}
 	c := videoCommand(ctx, "ffmpeg", append(flags, args...)...)
-	var details videoDiagnostics
+	details := videoDiagnostics{limit: 2048}
 	c.Stderr = &details
 	var runErr, scanErr error
 	if progress == nil {
@@ -300,8 +311,17 @@ func PrepareVideoSource(ctx context.Context, input, output string, update func(i
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return VideoSource{}, err
 	}
+	// The probe, conversion and any audio repair open the input separately.
+	// Do not publish a mix of two files if the source was replaced.
+	source, err := snapshotVideoSource(input)
+	if err != nil {
+		return VideoSource{}, err
+	}
 	s, duration, direct, err := probeSource(ctx, input)
 	if err != nil {
+		return s, err
+	}
+	if err := source.check(); err != nil {
 		return s, err
 	}
 	// FFmpeg can leave a playable but incomplete file on cancellation or
@@ -342,6 +362,9 @@ func PrepareVideoSource(ctx context.Context, input, output string, update func(i
 		return result, err
 	}
 	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if err := source.check(); err != nil {
 		return result, err
 	}
 	return result, publishOutput(staged, output)
@@ -496,14 +519,18 @@ func (r Request) captureHistorySource(status RunnerStatus) (historySource, error
 	if r.Video == nil || r.Video.History == nil || (!r.Video.History.Include && r.resumeHasHistory(status)) {
 		return historySource{}, nil
 	}
-	info, err := filesnapshot.Stat(r.HistoryFile)
+	return snapshotVideoSource(r.HistoryFile)
+}
+
+func snapshotVideoSource(path string) (historySource, error) {
+	info, err := filesnapshot.Stat(path)
 	if err != nil {
 		return historySource{}, err
 	}
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return historySource{}, errors.New("vídeo de referência vazio ou inválido")
 	}
-	return historySource{r.HistoryFile, info}, nil
+	return historySource{path, info}, nil
 }
 
 func (s historySource) check() error {
