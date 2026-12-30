@@ -555,15 +555,18 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	if job.Video != nil && job.Video.History != nil {
 		// A queued job may start long after admission. Check the prepared clip
 		// again before changing the resident text model or allocating a runner.
-		meta, info, err := v.inspectVideoSource(job.Video.History.ID, false)
+		src, err := v.openVideoSource(job.Video.History.ID, false)
 		if err != nil {
 			return err
 		}
+		src.file.Close()
+		meta := src.meta
 		if meta.Width != profile.Width || meta.Height != profile.Height || meta.Frames != job.Video.History.Frames {
 			return errors.New("O vídeo preparado não corresponde à referência original.")
 		}
 		input.HistoryFile = v.sourcePath(job.Video.History.ID)
-		historyInfo = info // inspectVideoSource captured the open file's identity.
+		input.HistorySilent = src.syntheticAudio
+		historyInfo = src.info
 		input.VideoHistoryCache = &v.videoHistoryCache
 	}
 	budgetCtx := imagegen.WithDiskReserve(job.ctx, job.Config.MinFreeDiskMiB)

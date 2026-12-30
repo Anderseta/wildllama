@@ -107,6 +107,7 @@ type LocalInspection struct {
 
 type Request struct {
 	HistoryFile       string       `json:"-"`
+	HistorySilent     bool         `json:"-"` // Verified prepared source with a synthesized silent track.
 	Series            *ImageSeries `json:"-"`
 	seriesRun         *imageSeriesRun
 	loraDir           string

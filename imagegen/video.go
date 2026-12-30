@@ -523,14 +523,22 @@ func (r *webMHeaderReader) Read(p []byte) (int, error) {
 type webMTrack struct {
 	number, kind    uint64
 	channels, depth uint64
+	rate            float64
 	codec           string
 	width, height   int
 }
 
 func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte, importing bool) (int, error) {
+	out := webMOutput{frames: frames, width: width, height: height, audio: requireAudio}
+	return inspectWebMStream(ctx, file, length, out, middle, comment, importing)
+}
+
+func inspectWebMStream(ctx context.Context, file io.ReaderAt, length int64, out webMOutput, middle func(int64, int64) error, comment *[]byte, importing bool) (int, error) {
+	frames, width, height, requireAudio := out.frames, out.width, out.height, out.audio
 	var entry webMTrack
 	var numbered, videoTrack, audioTrack, pcm bool
-	var pcmStride int64
+	var pcmStride, pcmBytes int64
+	var checkPCM, unmeasurable bool
 	metadataOnly := comment != nil && middle == nil && width == 0 && !requireAudio && !importing
 	var header, audioPacket bool
 	var clusterMS, firstMS int64
@@ -624,6 +632,17 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 				case 0x6264:
 					entry.depth = value
 				}
+			case parent == 0xe1 && id == 0xb5 && out.pcmFrames > 0 && (size == 4 || size == 8):
+				// Matroska SamplingFrequency is a big-endian float.
+				b, err := r.Peek(int(size))
+				if err != nil {
+					return err
+				}
+				if size == 4 {
+					entry.rate = float64(math.Float32frombits(binary.BigEndian.Uint32(b)))
+				} else {
+					entry.rate = math.Float64frombits(binary.BigEndian.Uint64(b))
+				}
 			case parent == 0xae && id == 0x86:
 				if size == 0 || size > 128 {
 					return errors.New("invalid WebM codec identifier")
@@ -705,13 +724,17 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 					// The native muxer writes video on track 1 and H3 PCM on track 2.
 					// A full EBML block can still end mid-sample. Laced blocks
 					// include additional headers and do not follow this rule.
-					if track == 2 && pcmStride != 0 && (pos+size-offset)%pcmStride != 0 {
+					if track == 2 && pcmStride != 0 && (checkPCM || (pos+size-offset)%pcmStride != 0) {
 						h, err := r.Peek(3)
 						if err != nil {
 							return err
 						}
-						if h[2]&6 == 0 {
+						if h[2]&6 != 0 {
+							unmeasurable = true
+						} else if (pos+size-offset)%pcmStride != 0 {
 							return errors.New("incomplete MiniMax PCM audio sample")
+						} else {
+							pcmBytes += pos + size - offset
 						}
 					}
 					audioPacket = audioPacket || track == 2
@@ -769,6 +792,7 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 			pcm = entry.codec == "A_PCM/INT/LIT"
 			if pcm && entry.depth == 16 && (entry.channels == 1 || entry.channels == 2) {
 				pcmStride = 2 * int64(entry.channels)
+				checkPCM = entry.rate == 32000 && out.pcmFrames > 0 && !audioPacket
 			}
 		}
 		if parent == 0xae && (width > 0 || requireAudio) {
@@ -829,6 +853,13 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 	if requireAudio && (!audioPacket || numbered && !audioTrack) {
 		return 0, errors.New("MiniMax H3 output has no audio packets")
 	}
+	// The H3 writer keeps the whole 32 kHz soundtrack even when the VAE
+	// skips old pictures. Allow one 40 Hz audio unit for end rounding, but
+	// never let the join's apad hide a truncated native track. Imported clips,
+	// Opus and layouts without a known PCM stride keep their existing checks.
+	if checkPCM && !unmeasurable && pcmBytes/pcmStride+800 < int64(out.pcmFrames)*32000/24 {
+		return 0, errors.New("incomplete MiniMax PCM audio track")
+	}
 	if !importing && !metadataOnly && count != frames {
 		return 0, fmt.Errorf("invalid WebM: expected %d video frames, found %d", frames, count)
 	}
@@ -862,6 +893,16 @@ type webMOutput struct {
 	path                  string
 	frames, width, height int
 	audio                 bool
+	pcmFrames             int // Full native H3 timeline before optional RGB trimming.
+}
+
+func (v VideoOptions) nativeVideoOutput(path string, width, height, omitted int, h3 bool) webMOutput {
+	frames := v.OutputFrames()
+	out := webMOutput{path: path, frames: frames - omitted, width: width, height: height, audio: h3}
+	if h3 {
+		out.pcmFrames = frames
+	}
+	return out
 }
 
 type webMCheck struct {
@@ -926,7 +967,7 @@ func (c *webMCheck) validate(ctx context.Context, out webMOutput) error {
 			return nil
 		}
 	}
-	if _, err := inspectVideoPackets(ctx, f, before.info.Size(), out.frames, out.width, out.height, out.audio, capture, nil, false); err != nil {
+	if _, err := inspectWebMStream(ctx, f, before.info.Size(), out, capture, nil, false); err != nil {
 		return err
 	}
 	after, err := snapshotOpenVideo(f)

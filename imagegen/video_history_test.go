@@ -440,7 +440,7 @@ func TestVideoContinuation(t *testing.T) {
 				t.Fatal(err)
 			}
 			var check webMCheck
-			path, err := check.finishHistory(ctx, src, gen, v, s.Width, s.Height, 0)
+			path, err := check.finishHistory(ctx, src, gen, v, s.Width, s.Height, 0, !s.Audio)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -468,7 +468,7 @@ func TestVideoContinuation(t *testing.T) {
 			if err := mediaConvert(ctx, nil, "-i", gen, "-map", "0", "-c", "copy", "-bsf:v", "noise=drop=lt(n\\,17)", "-f", "matroska", trimmed); err != nil {
 				t.Fatal(err)
 			}
-			path, err = check.finishHistory(ctx, src, trimmed, v, s.Width, s.Height, 17)
+			path, err = check.finishHistory(ctx, src, trimmed, v, s.Width, s.Height, 17, !s.Audio)
 			if err != nil {
 				t.Fatal(err)
 			}

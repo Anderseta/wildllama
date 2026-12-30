@@ -13,12 +13,12 @@ import (
 
 func publishWebM(partial, target string, frames, width, height int, audio bool) error {
 	var check webMCheck
-	return check.publish(webMOutput{partial, frames, width, height, audio}, target)
+	return check.publish(webMOutput{partial, frames, width, height, audio, 0}, target)
 }
 
 func TestMiniMaxRecoveryOutputHandoff(t *testing.T) {
 	dir := t.TempDir()
-	out := webMOutput{filepath.Join(dir, "generated.webm"), 12, 64, 64, true}
+	out := webMOutput{filepath.Join(dir, "generated.webm"), 12, 64, 64, true, 12}
 	target := filepath.Join(dir, "final.webm")
 	raw := videoTestHeaders(2, "A_PCM/INT/LIT", out.frames)
 	require.NoError(t, os.WriteFile(out.path, raw, 0600))
@@ -43,7 +43,7 @@ func TestMiniMaxRecoveryOutputHandoff(t *testing.T) {
 
 func TestMiniMaxRecoveryRevalidatesOutput(t *testing.T) {
 	dir := t.TempDir()
-	out := webMOutput{filepath.Join(dir, "generated.webm"), 8, 64, 64, true}
+	out := webMOutput{filepath.Join(dir, "generated.webm"), 8, 64, 64, true, 8}
 	target := filepath.Join(dir, "published.webm")
 	raw := videoTestHeaders(2, "A_PCM/INT/LIT", out.frames)
 	require.NoError(t, os.WriteFile(out.path, raw, 0600))
@@ -86,7 +86,7 @@ func TestMiniMaxRecoveryRevalidatesOutput(t *testing.T) {
 }
 
 func TestMiniMaxRecoveryRechecksRequiredAudio(t *testing.T) {
-	out := webMOutput{filepath.Join(t.TempDir(), "partial"), 5, 64, 64, false}
+	out := webMOutput{filepath.Join(t.TempDir(), "partial"), 5, 64, 64, false, 0}
 	data := videoTestHeaders(17, "S_TEXT/UTF8", out.frames)
 	require.NoError(t, os.WriteFile(out.path, data, 0600))
 	var check webMCheck

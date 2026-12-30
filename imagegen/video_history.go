@@ -712,7 +712,7 @@ func historyConcatList(file, generated string) ([]byte, error) {
 // re-encoding either picture stream or relying on millisecond seek rounding.
 // The short equal-gain audio blend occupies the *end* of the original,
 // using the decoded history immediately before the new section.
-func (c *webMCheck) finishHistory(ctx context.Context, file, generated string, v VideoOptions, w, height, omitted int) (string, error) {
+func (c *webMCheck) finishHistory(ctx context.Context, file, generated string, v VideoOptions, w, height, omitted int, silent bool) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -720,7 +720,7 @@ func (c *webMCheck) finishHistory(ctx context.Context, file, generated string, v
 	if h == nil || (omitted != 0 && (omitted != h.Prefix-5 || omitted < 17 || omitted > 51 || omitted%17 != 0)) {
 		return "", errors.New("sobreposição de vídeo inconsistente")
 	}
-	if err := c.validate(ctx, webMOutput{generated, v.OutputFrames() - omitted, w, height, true}); err != nil {
+	if err := c.validate(ctx, v.nativeVideoOutput(generated, w, height, omitted, true)); err != nil {
 		return "", err
 	}
 	dir := filepath.Dir(generated)
@@ -744,26 +744,38 @@ func (c *webMCheck) finishHistory(ctx context.Context, file, generated string, v
 		// excluded, one input provides both tracks, including its audio.
 		args = append(args, "-i", generated)
 	}
-	// 48 kHz is exactly 2000 samples/frame at 24 fps. Avoid time-base drift.
-	fade := 0
-	if h.Include {
-		fade = 1440
-	}
-	cut := h.Prefix*2000 - fade
-	stream := 0
-	if h.Include {
-		args = append(args, "-vn", "-i", file, "-vn", "-i", generated)
-		stream = 2
-	}
-	filter := fmt.Sprintf("[%d:a]aresample=48000,apad,atrim=start_sample=%d:end_sample=%d,asetpts=N/SR/TB", stream, cut, v.OutputFrames()*2000)
-	if h.Include {
-		filter += fmt.Sprintf("[new];[1:a]aresample=48000,apad,atrim=end_sample=%d,asetpts=N/SR/TB[old];[old][new]acrossfade=ns=%d", int64(keep)*2000, fade)
-	}
-	filter += "[sound]"
+	args = appendHistorySound(args, file, generated, keep, h.Prefix, v.OutputFrames(), silent)
 	bsf := fmt.Sprintf("noise=drop=between(n\\,%d\\,%d),%s", keep, keep+h.Prefix-omitted-1, copyAt24FPS)
-	args = append(args, "-filter_complex", filter, "-map", "0:v:0", "-map", "[sound]", "-map_metadata", "-1", "-c:v", "copy", "-bsf:v", bsf, "-c:a", "libopus", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-f", "webm", out)
+	args = append(args, "-map", "0:v:0", "-map", "[sound]", "-map_metadata", "-1", "-c:v", "copy", "-bsf:v", bsf, "-c:a", "libopus", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-f", "webm", out)
 	if err := mediaConvert(ctx, nil, args...); err != nil {
 		return "", err
 	}
 	return out, nil
+}
+
+// 48 kHz is exactly 2000 samples/frame at 24 fps. The native soundtrack
+// includes all prefix frames even when the decoder drops their RGB packets.
+func appendHistorySound(args []string, file, generated string, keep, prefix, frames int, silent bool) []string {
+	fade := 0
+	stream := 0
+	old := "[1:a]aresample=48000,apad"
+	if keep > 0 {
+		fade = 1440
+		stream = 1
+		if silent {
+			// The importer generated the silence. Recreate it rather than
+			// demux the entire prepared clip again for its empty soundtrack.
+			old = "anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp"
+		} else {
+			args = append(args, "-vn", "-i", file)
+			stream++
+		}
+		args = append(args, "-vn", "-i", generated)
+	}
+	cut := prefix*2000 - fade
+	filter := fmt.Sprintf("[%d:a]aresample=48000,apad,atrim=start_sample=%d:end_sample=%d,asetpts=N/SR/TB", stream, cut, frames*2000)
+	if keep > 0 {
+		filter += fmt.Sprintf("[new];%s,atrim=end_sample=%d,asetpts=N/SR/TB[old];[old][new]acrossfade=ns=%d", old, int64(keep)*2000, fade)
+	}
+	return append(args, "-filter_complex_threads", "2", "-filter_complex", filter+"[sound]")
 }

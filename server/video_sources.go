@@ -26,9 +26,10 @@ func (v *imageService) sourcePath(id string) string {
 // the embedded fields and remain readable. Nothing extra goes over the wire.
 type storedVideoSource struct {
 	imagegen.VideoSource
-	Bytes      int64  `json:"bytes,omitempty"`
-	ModifiedNS int64  `json:"modified_ns,omitempty"`
-	Stamp      string `json:"file_stamp,omitempty"`
+	Bytes          int64  `json:"bytes,omitempty"`
+	ModifiedNS     int64  `json:"modified_ns,omitempty"`
+	Stamp          string `json:"file_stamp,omitempty"`
+	SyntheticAudio bool   `json:"synthetic_audio,omitempty"`
 }
 
 // This service accepts a single preparation at a time. Renew the deadline
@@ -226,7 +227,8 @@ func (v *imageService) publishVideoSource(ctx context.Context, meta imagegen.Vid
 		return err
 	}
 	if err = ctx.Err(); err == nil {
-		err = writeImageJSON(dest+".json", storedVideoSource{VideoSource: meta, Bytes: info.Size(), ModifiedNS: info.ModTime().UnixNano(), Stamp: stamp})
+		err = writeImageJSON(dest+".json", storedVideoSource{VideoSource: meta, Bytes: info.Size(),
+			ModifiedNS: info.ModTime().UnixNano(), Stamp: stamp, SyntheticAudio: !meta.Audio})
 	}
 	if err != nil {
 		return errors.Join(err, removeCheckedImagePath(filepath.Dir(dest), filepath.Base(dest), false, info))
@@ -264,9 +266,10 @@ func (v *imageService) preparedVideoSource(id string) (imagegen.VideoSource, err
 var errChangedVideoSource = errors.New("vídeo preparado indisponível ou alterado. Selecione o arquivo novamente")
 
 type openedVideoSource struct {
-	meta imagegen.VideoSource
-	file *os.File
-	info os.FileInfo
+	meta           imagegen.VideoSource
+	file           *os.File
+	info           os.FileInfo
+	syntheticAudio bool
 }
 
 func (v *imageService) inspectVideoSource(id string, cleanup bool) (imagegen.VideoSource, os.FileInfo, error) {
@@ -330,7 +333,10 @@ func (v *imageService) openVideoSource(id string, cleanup bool) (openedVideoSour
 		f.Close()
 		return openedVideoSource{}, errChangedVideoSource
 	}
-	return openedVideoSource{meta.VideoSource, f, pinned}, nil
+	// A missing "audio" field in an old sidecar is not proof of silence.
+	// Require an explicit preparation marker bound to this exact copy.
+	silent := meta.SyntheticAudio && !meta.Audio && meta.Stamp != "" && meta.Bytes == pinned.Size()
+	return openedVideoSource{meta: meta.VideoSource, file: f, info: pinned, syntheticAudio: silent}, nil
 }
 
 func (j *imageJob) videoSourceID() string {

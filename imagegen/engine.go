@@ -1054,7 +1054,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			break
 		}
 		if r.Video != nil {
-			native := webMOutput{output, r.Video.OutputFrames() - r.Video.omittedHistory(runnerStatus), p.Width, p.Height, p.IsMiniMaxVideo()}
+			native := r.Video.nativeVideoOutput(output, p.Width, p.Height, r.Video.omittedHistory(runnerStatus), p.IsMiniMaxVideo())
 			if videoCheck.probe(ctx, native) == nil || ctx.Err() != nil {
 				break
 			}
@@ -1137,7 +1137,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				}
 			}
 			log.emit(Progress{Phase: "saving", Message: "Unindo vídeo e áudio sem repetir a sobreposição"}, true)
-			output, err = videoCheck.finishHistory(ctx, r.HistoryFile, output, *r.Video, p.Width, p.Height, r.Video.omittedHistory(runnerStatus))
+			output, err = videoCheck.finishHistory(ctx, r.HistoryFile, output, *r.Video, p.Width, p.Height, r.Video.omittedHistory(runnerStatus), r.HistorySilent)
 			if err != nil {
 				return Result{}, errors.Join(runErr, err)
 			}
@@ -1147,7 +1147,10 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				}
 			}
 		}
-		final := webMOutput{output, r.Video.PublishedFrames(), p.Width, p.Height, p.IsMiniMaxVideo()}
+		final := r.Video.nativeVideoOutput(output, p.Width, p.Height, 0, p.IsMiniMaxVideo())
+		if r.Video.History != nil {
+			final.frames, final.pcmFrames = r.Video.PublishedFrames(), 0 // The join produces Opus.
+		}
 		if err := videoCheck.publish(final, finalPath); err != nil {
 			if runErr != nil {
 				return Result{}, runErr
