@@ -847,6 +847,9 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			if err := prepareHistory(ctx, jobDir, r.HistoryFile, r.Video.History, p.Width, p.Height); err != nil {
 				return Result{}, err
 			}
+			// Only retries of this job can reuse the decoded file. Do not
+			// let unique temporary names evict hot weight identities.
+			defer forgetConditioningDigest(filepath.Join(jobDir, "history.rgb"))
 			if err := source.check(); err != nil {
 				return Result{}, err
 			}
@@ -1259,7 +1262,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 					cmd.Env = append(cmd.Env, "WILDLLAMA_H3_ATTENTION="+choice)
 				}
 			}
-			r.VideoProjection.pass(cmd)
+			r.VideoProjection.pass(cmd, r.Video.History)
 		}
 		if r.Video.LongEnabled() {
 			cmd.Env = append(cmd.Env, "WILDLLAMA_H3_WINDOWS="+r.Video.WindowsSpec())
@@ -1309,7 +1312,7 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 		if cacheErr == nil {
 			cmd.Env = append(cmd.Env, cacheEnv...)
 			if !resume.reuseHistory && status.MiniMaxHistoryCache && len(cacheEnv) > 0 && r.VideoHistoryCache != nil {
-				if release := r.VideoHistoryCache.bind(ctx, cmd, p, r, e.config, mode); release != nil {
+				if release := r.VideoHistoryCache.bind(ctx, cmd, p, r, e.config, mode, status); release != nil {
 					defer release()
 				}
 			}

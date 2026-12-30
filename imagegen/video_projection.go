@@ -18,6 +18,7 @@ type VideoProjection struct {
 	mu        sync.Mutex
 	memory    wanReference
 	requested bool
+	prefix    int
 }
 
 type ProjectionStrip struct {
@@ -43,10 +44,14 @@ func NewVideoProjection() *VideoProjection {
 	return &VideoProjection{memory: m}
 }
 
-func (p *VideoProjection) pass(cmd *exec.Cmd) {
+func (p *VideoProjection) pass(cmd *exec.Cmd, history *VideoHistory) {
 	if p != nil {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		p.prefix = 0
+		if history != nil {
+			p.prefix = history.Prefix
+		}
 		p.memory.pass(cmd, "WILDLLAMA_H3_PREVIEW")
 	}
 }
@@ -99,7 +104,7 @@ func (p *VideoProjection) Next(fresh bool) *ProjectionStrip {
 		switch atomic.LoadUint32(state) {
 		case 2:
 			if !fresh {
-				result = projectVideoStrip(data)
+				result = projectVideoStripWithHistory(data, p.prefix)
 			}
 			atomic.StoreUint32(state, 1)
 		case 0:
@@ -110,13 +115,18 @@ func (p *VideoProjection) Next(fresh bool) *ProjectionStrip {
 	return result
 }
 
-func projectVideoStrip(data []byte) *ProjectionStrip {
+func projectVideoStripWithHistory(data []byte, prefix int) *ProjectionStrip {
 	if len(data) < projectionHeader {
 		return nil
 	}
 	u32 := func(offset int) int { return int(binary.LittleEndian.Uint32(data[offset:])) }
 	frame := &ProjectionStrip{Width: u32(4), Height: u32(8), Frames: u32(12), Window: u32(16),
 		Step: u32(20), Steps: u32(24), Start: u32(28), End: u32(32)}
+	// Older workers skip imported latents but report the first window's
+	// start as zero. Trim padding against the sampled interval only.
+	if frame.Window == 1 && frame.Start == 0 {
+		frame.Start = prefix
+	}
 	// The native timeline includes up to 56 imported frames in addition
 	// to the 300 seconds of new material.
 	if frame.Width < 1 || frame.Width > 48 || frame.Height < 1 || frame.Height > 48 ||

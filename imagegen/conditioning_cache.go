@@ -247,8 +247,11 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	if !request.crop.Empty() {
 		components["reference-crop"] = request.crop.String()
 	}
+	// Reuse the weight reader's scratch buffer for all references, without
+	// giving private inputs access to the persistent weight digest index.
+	references := conditioningDigestMemo{scratch: memo.scratch}
 	for i, path := range request.ReferenceImages {
-		identity, err := conditioningFileIdentity(ctx, path, true, report)
+		identity, err := references.fileIdentity(ctx, path, true, report)
 		if err != nil {
 			return nil, err
 		}
@@ -343,6 +346,12 @@ func (memo *conditioningDigestMemo) cachedDigest(path, stamp string) string {
 	entry.used = conditioningDigests.clock
 	conditioningDigests.entries[path] = entry
 	return entry.hash
+}
+
+func forgetConditioningDigest(path string) {
+	conditioningDigests.Lock()
+	delete(conditioningDigests.entries, path)
+	conditioningDigests.Unlock()
 }
 
 func rememberConditioningDigest(path, stamp, digest, scope string) {

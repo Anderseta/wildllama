@@ -10,6 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func projectVideoStrip(data []byte) *ProjectionStrip {
+	return projectVideoStripWithHistory(data, 0)
+}
+
 func projectionFixture(data []byte, w, h, n int) {
 	for i, value := range []uint32{2, uint32(w), uint32(h), uint32(n), 3, 5, 8, 255, 379} {
 		binary.LittleEndian.PutUint32(data[i*4:], value)
@@ -180,12 +184,12 @@ func TestLiveProjectionCloseDuringHandoff(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		p.pass(&exec.Cmd{})
+		p.pass(&exec.Cmd{}, nil)
 	}()
 	p.Close()
 	<-done
 	cmd := &exec.Cmd{}
-	p.pass(cmd)
+	p.pass(cmd, nil)
 	require.Empty(t, cmd.Env)
 	require.Empty(t, cmd.ExtraFiles)
 }

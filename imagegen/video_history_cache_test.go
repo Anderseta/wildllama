@@ -65,13 +65,14 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	cfg := Config{RunnerPath: filepath.Join(dir, "sd-cli"), ConditioningCacheMiB: 8}
 	v := &VideoOptions{Frames: 90, Long: &LongVideoOptions{Enabled: true, Seconds: 3, Window: 90, Overlap: 56, Method: "motion"}, History: &VideoHistory{ID: "a", Frames: 100, Prefix: 56}}
 	r := Request{Video: v}
+	status := RunnerStatus{MiniMaxHistoryCache: true, MiniMaxVideoHistory: true, MiniMaxHistoryTrim: true}
 	var c VideoHistoryCache
 	defer c.Forget("")
 	var env []string
 	run := func(hit bool) {
 		t.Helper()
 		cmd := &exec.Cmd{Dir: dir, Env: env}
-		done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident)
+		done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident, status)
 		if done == nil {
 			t.Fatal("expected a mapping")
 		}
@@ -135,7 +136,7 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	bypass := func() {
 		t.Helper()
 		cmd := &exec.Cmd{Dir: dir}
-		if done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident); done != nil {
+		if done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident, status); done != nil {
 			done()
 			t.Fatal("unexpected mapping")
 		}
@@ -149,12 +150,30 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	bypass()
 	// Run passes the *child's* remaining budget after subtracting the two
 	// recovery slots. Admit a cached edit at the actual RGB8 boundary.
+	v.History.Prefix = 56
+	v.Long.Window = 141
 	v.Long.Resume = true
+	p.MaxRAMMiB = 1024
+	if err := v.CheckFrameMemory(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	p.MaxRAMMiB -= int((v.RecoveryBytes(p.Width, p.Height) + (1 << 20) - 1) >> 20)
+	run(false)
+	if int64(p.MaxRAMMiB)<<20 >= v.frameWorkingBytes(p)+c.entry.memory.size+(256<<20) {
+		t.Fatal("fixture no longer exercises the previous cache refusal")
+	}
+	run(true)
 	pixels := int64(p.Width * p.Height)
-	child := pixels*int64(3*v.OutputFrames()+12*v.History.Prefix) +
+	child := pixels*int64(3*(v.OutputFrames()-51)) +
 		v.LongLatentBytes(p.Width, p.Height) + c.entry.memory.size + (256 << 20)
 	p.MaxRAMMiB = int((child + (1 << 20) - 1) >> 20)
 	run(true)
+	status.MiniMaxHistoryTrim = false
+	bypass()
+	status.MiniMaxHistoryTrim = true
+	status.MiniMaxHistoryCache = false
+	bypass()
+	status.MiniMaxHistoryCache = true
 	p.MaxRAMMiB--
 	bypass()
 	v.Long.Resume = false
@@ -177,6 +196,22 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	run(true)
 	r.Video = nil
 	bypass()
+}
+
+func TestMiniMaxHistoryCacheShortDecode(t *testing.T) {
+	v := VideoOptions{Long: &LongVideoOptions{Enabled: true, Seconds: 1, Window: 39, Method: "motion"}, History: &VideoHistory{Prefix: 5}}
+	p := Profile{ModelID: MiniMaxVideoI2V, Width: 640, Height: 480}
+	s := RunnerStatus{MiniMaxVideoHistory: true, MiniMaxHistoryCache: true}
+	// For a short continuation, the padded encoder group is larger than
+	// all 29 decoded frames. Its RGB read strip is capped at 64 Ki pixels.
+	want := int64(640*480*17*12+3*65536) + v.LongLatentBytes(640, 480)
+	if got := s.historyCacheWorkingBytes(v, p); got != want {
+		t.Fatalf("short history estimate = %d, want %d", got, want)
+	}
+	s.MiniMaxHistoryCache = false
+	if got := s.historyCacheWorkingBytes(v, p); got != v.frameWorkingBytes(p) {
+		t.Fatalf("legacy estimate changed to %d", got)
+	}
 }
 
 func TestHistoryCacheProgress(t *testing.T) {
