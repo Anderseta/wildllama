@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +22,79 @@ func VideoComponentPath(modelsDir, packageID string, part Component) string {
 		packageID = MiniMaxVideoPackageID
 	}
 	return filepath.Join(modelsDir, "videos", packageID, filepath.Base(part.Filename))
+}
+
+// Try an explicit choice first. If it moved, MiniMax can still use the
+// image pipeline's encoder before downloading another copy.
+func videoComponentCandidates(modelsDir, packageID string, c Component, configured, target string) []string {
+	var paths []string
+	if filepath.IsAbs(configured) {
+		paths = append(paths, configured)
+	}
+	if c.Role == "text_encoder" && IsMiniMaxVideoRecipe(packageID) {
+		if shared := SharedMiniMaxEncoder(modelsDir); !sameComponentPath(shared, configured) {
+			paths = append(paths, shared)
+		}
+	}
+	if !sameComponentPath(target, configured) {
+		paths = append(paths, target)
+	}
+	return paths
+}
+
+// VideoComponentRemaining estimates transfer bytes using metadata only.
+// A full .part needs verification but no transfer. It is not an installed file.
+func VideoComponentRemaining(modelsDir, packageID string, c Component, configured string) (remaining int64, local bool) {
+	target := VideoComponentPath(modelsDir, packageID, c)
+	for _, path := range videoComponentCandidates(modelsDir, packageID, c, configured, target) {
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == c.Size {
+			return 0, true
+		}
+	}
+	if info, err := os.Lstat(target + ".part"); err == nil && info.Mode().IsRegular() && info.Size() <= c.Size {
+		return c.Size - info.Size(), false
+	}
+	return c.Size, false
+}
+
+// Check all missing weights before starting the first transfer. Tiny's
+// diffusion and shared H3 files may be on different filesystems. The regular
+// per-transfer checks still cover failed reuse and changes in free space.
+func checkVideoPackageSpace(ctx context.Context, modelsDir, packageID string, configured map[string]string, components []Component, volume func(string) (string, error), available func(string) (uint64, error)) error {
+	reserve, _ := ctx.Value(diskReserveKey{}).(int)
+	if reserve <= 0 {
+		return ctx.Err()
+	}
+	type budget struct {
+		path      string
+		remaining int64
+	}
+	volumes := make(map[string]budget)
+	for _, c := range components {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		needed, _ := VideoComponentRemaining(modelsDir, packageID, c, configured[c.Role])
+		if needed == 0 {
+			continue
+		}
+		target := VideoComponentPath(modelsDir, packageID, c)
+		id, err := volume(target)
+		if err != nil {
+			return err
+		}
+		b := volumes[id]
+		if needed < 0 || needed > math.MaxInt64-b.remaining {
+			return errors.New("invalid video package download size")
+		}
+		volumes[id] = budget{path: target, remaining: b.remaining + needed}
+	}
+	for _, b := range volumes {
+		if err := checkDiskSpace(b.path, b.remaining, int64(reserve)<<20, available); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 // VideoPackageFiles lists the managed targets without touching model weights.
@@ -164,6 +238,9 @@ func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, conf
 	if err := validateWritePath(dir); err != nil {
 		return nil, err
 	}
+	if err := checkVideoPackageSpace(ctx, modelsDir, packageID, configured, components, DiskFilesystem, availableDiskSpace); err != nil {
+		return nil, err
+	}
 	paths := make(map[string]string, len(components))
 	for i, c := range components {
 		if err := ctx.Err(); err != nil {
@@ -176,26 +253,40 @@ func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, conf
 				progress(p)
 			}
 		}
-		if existing := configured[c.Role]; filepath.IsAbs(existing) && !sameComponentPath(existing, target) {
+		for _, existing := range videoComponentCandidates(modelsDir, packageID, c, configured[c.Role], target) {
+			info, err := os.Stat(existing)
+			if err != nil || !info.Mode().IsRegular() || info.Size() != c.Size {
+				continue
+			}
+			if sameComponentPath(existing, target) {
+				break // downloadComponent also records verification for managed files.
+			}
 			candidate := InstalledComponent{Component: c, Path: existing}
-			if info, err := os.Stat(existing); err == nil && info.Mode().IsRegular() && info.Size() == c.Size && validateBundleComponent(candidate) == nil {
-				// A shared encoder already installed by another managed pipeline
-				// can reuse a matching verification receipt without rereading GBs.
-				reusable := within(modelsDir, existing) && candidate.matchesReceipt(true)
-				if reusable || VerifyComponentFile(ctx, existing, c.Size, c.SHA256, func(n int64) {
-					report(DownloadProgress{Phase: "verifying", Message: "Verificando componente já configurado", Completed: n, Total: c.Size})
-				}) == nil {
-					report(DownloadProgress{Phase: "completed", Message: "Componente configurado verificado", Completed: c.Size, Total: c.Size})
-					if err := ctx.Err(); err != nil {
-						return nil, err
+			if validateBundleComponent(candidate) != nil {
+				continue
+			}
+			// Reuse a managed pipeline's receipt without rereading GBs.
+			if !within(modelsDir, existing) || !candidate.matchesReceipt(true) {
+				verifying := func(n int64) {
+					report(DownloadProgress{Phase: "verifying", Message: "Verificando componente local", Completed: n, Total: c.Size})
+				}
+				verifying(0)
+				if err := VerifyComponentFile(ctx, existing, c.Size, c.SHA256, verifying); err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
 					}
-					paths[c.Role] = existing
 					continue
 				}
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
 			}
+			report(DownloadProgress{Phase: "completed", Message: "Componente local verificado", Completed: c.Size, Total: c.Size})
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			paths[c.Role] = existing
+			break
+		}
+		if paths[c.Role] != "" {
+			continue
 		}
 		if err := downloadComponent(ctx, client, base, InstalledComponent{Component: c, Path: target}, report); err != nil {
 			return nil, fmt.Errorf("%s: %w", filepath.Base(c.Filename), err)

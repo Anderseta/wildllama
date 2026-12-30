@@ -167,9 +167,5 @@ func InstallMiniMaxVideo(ctx context.Context, modelsDir string, p Profile, progr
 	if len(files) == 0 {
 		return nil, errors.New("unknown MiniMax video package")
 	}
-	encoder := p.TextEncoder
-	if encoder == "" {
-		encoder = SharedMiniMaxEncoder(modelsDir)
-	}
-	return downloadVideoPackage(ctx, modelsDir, p.MiniMaxVideoRecipe(), map[string]string{"diffusion": p.DiffusionModel, "text_encoder": encoder, "vae": p.VAE, "audio_vae": p.AudioVAE}, files, downloadClient, "https://huggingface.co", progress)
+	return downloadVideoPackage(ctx, modelsDir, p.MiniMaxVideoRecipe(), map[string]string{"diffusion": p.DiffusionModel, "text_encoder": p.TextEncoder, "vae": p.VAE, "audio_vae": p.AudioVAE}, files, downloadClient, "https://huggingface.co", progress)
 }

@@ -121,3 +121,79 @@ func TestMiniMaxTinyResumesOnlyDiffusionAndSharesVerifiedFiles(t *testing.T) {
 	require.Equal(t, "original", string(original))
 	require.NoFileExists(t, target+".part")
 }
+
+func TestMiniMaxVideoPackageRemainingPerVolume(t *testing.T) {
+	root := t.TempDir()
+	const pkg = MiniMaxTinyPackageID
+	files := MiniMaxVideoComponentsFor(pkg)
+	for i := range files {
+		files[i].Size = 16
+	}
+	// Eight diffusion bytes and sixteen audio VAE bytes are still missing.
+	// The encoder is shared, and the video VAE only needs verification.
+	putModel(t, VideoComponentPath(root, pkg, files[0])+".part", make([]byte, 8))
+	putModel(t, SharedMiniMaxEncoder(root), make([]byte, 16))
+	putModel(t, VideoComponentPath(root, pkg, files[2])+".part", make([]byte, 16))
+	configured := map[string]string{"text_encoder": filepath.Join(root, "moved.gguf")}
+	for i, want := range []int64{8, 0, 0, 16} {
+		c := files[i]
+		remaining, local := VideoComponentRemaining(root, pkg, c, configured[c.Role])
+		require.Equal(t, want, remaining, c.Role)
+		require.Equal(t, c.Role == "text_encoder", local, c.Role)
+	}
+
+	ctx := WithDiskReserve(t.Context(), 1)
+	check := func(free uint64, volume func(string) (string, error)) error {
+		return checkVideoPackageSpace(ctx, root, pkg, configured, files, volume, func(string) (uint64, error) {
+			return (1 << 20) + free, nil
+		})
+	}
+	require.NoError(t, check(24, DiskFilesystem))
+	require.ErrorIs(t, check(23, DiskFilesystem), ErrInsufficientDiskSpace)
+	separate := func(path string) (string, error) { return filepath.Dir(path), nil }
+	require.NoError(t, check(16, separate))
+	require.ErrorIs(t, check(15, separate), ErrInsufficientDiskSpace)
+}
+
+func TestMiniMaxVideoEncoderFallbackAndCancellation(t *testing.T) {
+	root := t.TempDir()
+	data := modelBytes()
+	c := miniMaxVideoEncoder()
+	c.Size, c.SHA256 = int64(len(data)), digest(data)
+	custom := filepath.Join(root, "custom.gguf")
+	shared := SharedMiniMaxEncoder(root)
+	target := VideoComponentPath(root, MiniMaxTinyPackageID, c)
+	putModel(t, shared, data)
+	client := &http.Client{Transport: testRoundTrip(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("unexpected network request")
+	})}
+	install := func(ctx context.Context, configured string, progress func(DownloadProgress)) (map[string]string, error) {
+		return downloadVideoPackage(ctx, root, MiniMaxTinyPackageID, map[string]string{c.Role: configured}, []Component{c}, client, "https://test.invalid", progress)
+	}
+	for _, missing := range []string{custom, target} {
+		paths, err := install(t.Context(), missing, nil)
+		require.NoError(t, err)
+		require.Equal(t, shared, paths[c.Role])
+	}
+	putModel(t, custom, data)
+	paths, err := install(t.Context(), custom, nil)
+	require.NoError(t, err)
+	require.Equal(t, custom, paths[c.Role])
+
+	// A matching header and size alone cannot authorize reuse.
+	data[22] ^= 1
+	putModel(t, custom, data)
+	paths, err = install(t.Context(), custom, nil)
+	require.NoError(t, err)
+	require.Equal(t, shared, paths[c.Role])
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	paths, err = install(ctx, custom, func(p DownloadProgress) {
+		require.Equal(t, "verifying", p.Phase)
+		require.Zero(t, p.Completed)
+		cancel()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, paths)
+	require.NoFileExists(t, target)
+}
