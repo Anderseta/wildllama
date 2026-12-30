@@ -439,7 +439,8 @@ func TestVideoContinuation(t *testing.T) {
 			if err := mediaConvert(ctx, nil, "-f", "lavfi", "-i", "testsrc2=size=352x256:rate=24", "-f", "lavfi", "-i", "sine=frequency=400:sample_rate=32000:duration=3", "-frames:v", "70", "-c:v", "libvpx", "-threads", "2", "-g", "1", "-c:a", "pcm_s16le", "-ac", "2", "-f", "matroska", gen); err != nil {
 				t.Fatal(err)
 			}
-			path, err := finishHistory(ctx, src, gen, v, s.Width, s.Height, 0)
+			var check webMCheck
+			path, err := check.finishHistory(ctx, src, gen, v, s.Width, s.Height, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -467,7 +468,7 @@ func TestVideoContinuation(t *testing.T) {
 			if err := mediaConvert(ctx, nil, "-i", gen, "-map", "0", "-c", "copy", "-bsf:v", "noise=drop=lt(n\\,17)", "-f", "matroska", trimmed); err != nil {
 				t.Fatal(err)
 			}
-			path, err = finishHistory(ctx, src, trimmed, v, s.Width, s.Height, 17)
+			path, err = check.finishHistory(ctx, src, trimmed, v, s.Width, s.Height, 17)
 			if err != nil {
 				t.Fatal(err)
 			}

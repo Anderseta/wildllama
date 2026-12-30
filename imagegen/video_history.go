@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 // VideoSource describes the prepared clip, never a caller-supplied path.
@@ -579,6 +581,20 @@ type historySource struct {
 	videoFileSnapshot
 }
 
+// InspectPreparedVideo captures a file ID before returning it to the queue.
+// The optional stamp belongs only in the private sidecar. Filesystems
+// without change stamps still get the size, modification time and file ID.
+func InspectPreparedVideo(f *os.File, expected os.FileInfo) (os.FileInfo, string, error) {
+	s, err := snapshotOpenVideo(f)
+	if err != nil {
+		return nil, "", err
+	}
+	if !filesnapshot.Same(expected, s.info) {
+		return nil, "", errors.New("o vídeo preparado foi alterado")
+	}
+	return s.info, s.stamp, nil
+}
+
 func (r Request) captureHistorySource(status RunnerStatus) (historySource, error) {
 	if r.Video == nil || r.Video.History == nil || (!r.Video.History.Include && r.resumeHasHistory(status)) {
 		return historySource{}, nil
@@ -696,7 +712,7 @@ func historyConcatList(file, generated string) ([]byte, error) {
 // re-encoding either picture stream or relying on millisecond seek rounding.
 // The short equal-gain audio blend occupies the *end* of the original,
 // using the decoded history immediately before the new section.
-func finishHistory(ctx context.Context, file, generated string, v VideoOptions, w, height, omitted int) (string, error) {
+func (c *webMCheck) finishHistory(ctx context.Context, file, generated string, v VideoOptions, w, height, omitted int) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -704,7 +720,7 @@ func finishHistory(ctx context.Context, file, generated string, v VideoOptions, 
 	if h == nil || (omitted != 0 && (omitted != h.Prefix-5 || omitted < 17 || omitted > 51 || omitted%17 != 0)) {
 		return "", errors.New("sobreposição de vídeo inconsistente")
 	}
-	if err := checkWebMContext(ctx, generated, v.OutputFrames()-omitted, w, height, true); err != nil {
+	if err := c.validate(ctx, webMOutput{generated, v.OutputFrames() - omitted, w, height, true}); err != nil {
 		return "", err
 	}
 	dir := filepath.Dir(generated)

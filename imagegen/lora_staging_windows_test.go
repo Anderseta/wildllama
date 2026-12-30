@@ -43,7 +43,7 @@ func TestManagedLoRAAndConditioningCacheRespectJunctions(t *testing.T) {
 		}
 	})
 	alias := filepath.Join(link, strings.TrimPrefix(adapter, target))
-	if pin := pinRunnerLoRA(alias); pin != nil {
+	if pin := pinRunnerFile(alias); pin != nil {
 		pin.Close()
 		t.Fatal("pinned adapter through a redirectable directory")
 	}

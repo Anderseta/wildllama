@@ -481,14 +481,16 @@ func (r *webMHeaderReader) Read(p []byte) (int, error) {
 }
 
 type webMTrack struct {
-	number, kind  uint64
-	codec         string
-	width, height int
+	number, kind    uint64
+	channels, depth uint64
+	codec           string
+	width, height   int
 }
 
 func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, frames, width, height int, requireAudio bool, middle func(int64, int64) error, comment *[]byte, importing bool) (int, error) {
 	var entry webMTrack
 	var numbered, videoTrack, audioTrack, pcm bool
+	var pcmStride int64
 	metadataOnly := comment != nil && middle == nil && width == 0 && !requireAudio && !importing
 	var header, audioPacket bool
 	var clusterMS, firstMS int64
@@ -546,7 +548,8 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 				section.sparse = size > int64(r.Size())
 			case parent == 0 && id == 0x18538067 && header,
 				parent == 0x18538067 && (id == 0x1f43b675 || id == 0x1654ae6b),
-				parent == 0x1654ae6b && id == 0xae, parent == 0xae && id == 0xe0:
+				parent == 0x1654ae6b && id == 0xae, parent == 0xae && id == 0xe0,
+				requireAudio && parent == 0xae && id == 0xe1:
 				if id == 0xae {
 					entry = webMTrack{}
 				}
@@ -556,7 +559,7 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 				if err := walk(pos, pos+size, id); err != nil {
 					return err
 				}
-			case parent == 0xae && (id == 0xd7 || id == 0x83):
+			case parent == 0xae && (id == 0xd7 || id == 0x83), parent == 0xe1 && (id == 0x9f || id == 0x6264):
 				if size < 1 || size > 8 {
 					return errors.New("invalid WebM track field")
 				}
@@ -571,10 +574,15 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 				if value == 0 {
 					return errors.New("invalid WebM track value")
 				}
-				if id == 0xd7 {
+				switch id {
+				case 0xd7:
 					entry.number = value
-				} else {
+				case 0x83:
 					entry.kind = value
+				case 0x9f:
+					entry.channels = value
+				case 0x6264:
+					entry.depth = value
 				}
 			case parent == 0xae && id == 0x86:
 				if size == 0 || size > 128 {
@@ -655,6 +663,17 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 				}
 				if track != 1 {
 					// The native muxer writes video on track 1 and H3 PCM on track 2.
+					// A full EBML block can still end mid-sample. Laced blocks
+					// include additional headers and do not follow this rule.
+					if track == 2 && pcmStride != 0 && (pos+size-offset)%pcmStride != 0 {
+						h, err := r.Peek(3)
+						if err != nil {
+							return err
+						}
+						if h[2]&6 == 0 {
+							return errors.New("incomplete MiniMax PCM audio sample")
+						}
+					}
 					audioPacket = audioPacket || track == 2
 					start = pos + size
 					continue
@@ -708,6 +727,9 @@ func inspectVideoPackets(ctx context.Context, file io.ReaderAt, length int64, fr
 		}
 		if parent == 0xae && entry.number == 2 {
 			pcm = entry.codec == "A_PCM/INT/LIT"
+			if pcm && entry.depth == 16 && (entry.channels == 1 || entry.channels == 2) {
+				pcmStride = 2 * int64(entry.channels)
+			}
 		}
 		if parent == 0xae && (width > 0 || requireAudio) {
 			// Validate each TrackEntry as a unit: dimensions from an additional
@@ -793,46 +815,111 @@ func (s videoFileSnapshot) same(next videoFileSnapshot) bool {
 	return filesnapshot.Same(s.info, next.info) && (s.stamp == "" || s.stamp == next.stamp)
 }
 
-func publishWebM(partial, target string, frames, width, height int, requireAudio bool) error {
-	f, err := os.Open(partial)
-	if err != nil {
-		return fmt.Errorf("incomplete generated video: %w", err)
+// A child can fail while shutting down after writing a complete video.
+// Keep only one successful inspection for the current Run. The joined clip
+// is a different file and always needs its own packet and audio checks.
+type webMOutput struct {
+	path                  string
+	frames, width, height int
+	audio                 bool
+}
+
+type webMCheck struct {
+	output   webMOutput
+	snapshot videoFileSnapshot
+	packet   videoPacket
+	pin      *os.File
+}
+
+func (c *webMCheck) release() {
+	if c.pin != nil {
+		c.pin.Close()
+		c.pin = nil
 	}
-	before, err := snapshotOpenVideo(f)
-	var packet videoPacket
-	if err == nil {
-		var capture func(int64, int64) error
-		if width > 0 {
-			capture = func(offset, size int64) error {
-				packet = videoPacket{offset, size}
-				return nil
-			}
+}
+
+// Only probe on a retryable failure. A fresh NTFS output cannot rely on
+// timestamps alone. Keep a read-only handle until the immediate handoff.
+func (c *webMCheck) probe(ctx context.Context, out webMOutput) error {
+	pin := pinRunnerFile(out.path)
+	if err := c.validate(ctx, out); err != nil {
+		if pin != nil {
+			pin.Close()
 		}
-		_, err = inspectVideoPackets(context.Background(), f, before.info.Size(), frames, width, height, requireAudio, capture, nil, false)
+		return err
 	}
-	if err == nil {
-		var after videoFileSnapshot
-		after, err = snapshotOpenVideo(f)
-		if err == nil && !before.same(after) {
-			err = errors.New("generated video changed during validation")
-		}
+	c.pin = pin
+	return nil
+}
+
+func (c *webMCheck) validate(ctx context.Context, out webMOutput) error {
+	previous := *c
+	*c = webMCheck{}
+	held := previous.pin != nil
+	if held {
+		defer previous.release()
 	}
-	_ = f.Close()
-	if err != nil {
-		return fmt.Errorf("incomplete generated video: %w", err)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	current, err := os.Lstat(partial)
+	f, err := os.Open(out.path)
 	if err != nil {
 		return err
 	}
-	if !filesnapshot.Same(before.info, current) {
+	defer f.Close()
+	before, err := snapshotOpenVideo(f)
+	if err != nil {
+		return err
+	}
+	// Only reuse an exact match. If pinning failed, a recent change stamp
+	// can still be ambiguous and calls for another inspection.
+	if previous.output == out && previous.snapshot.stamp != "" &&
+		previous.snapshot.same(before) && (held || conditioningStampCanReuse(before.stamp)) {
+		c.output, c.snapshot, c.packet = out, before, previous.packet
+		return ctx.Err()
+	}
+	var packet videoPacket
+	var capture func(int64, int64) error
+	if out.width > 0 {
+		capture = func(offset, size int64) error {
+			packet = videoPacket{offset, size}
+			return nil
+		}
+	}
+	if _, err := inspectVideoPackets(ctx, f, before.info.Size(), out.frames, out.width, out.height, out.audio, capture, nil, false); err != nil {
+		return err
+	}
+	after, err := snapshotOpenVideo(f)
+	if err != nil {
+		return err
+	}
+	if !before.same(after) {
 		return errors.New("generated video changed during validation")
 	}
-	if err := publishOutput(partial, target); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if packet.size != 0 {
-		packet.rememberPublished(target, before.info, frames)
+	*c = webMCheck{output: out, snapshot: before, packet: packet}
+	return nil
+}
+
+func (c *webMCheck) publish(out webMOutput, target string) error {
+	// A late cancellation must not discard a complete output.
+	if err := c.validate(context.Background(), out); err != nil {
+		return fmt.Errorf("incomplete generated video: %w", err)
+	}
+	current, err := os.Lstat(out.path)
+	if err != nil {
+		return err
+	}
+	if !filesnapshot.Same(c.snapshot.info, current) {
+		return errors.New("generated video changed during validation")
+	}
+	if err := publishOutput(out.path, target); err != nil {
+		return err
+	}
+	if c.packet.size != 0 {
+		c.packet.rememberPublished(target, c.snapshot.info, out.frames)
 	}
 	return nil
 }

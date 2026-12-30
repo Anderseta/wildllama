@@ -59,7 +59,7 @@ func prepareRunnerLoRAs(ctx context.Context, loras []LoRA, modelsDir, jobDir str
 		if (name == "adapter.safetensors" || name == "adapter.gguf") && sameComponentPath(filepath.Dir(dir), filepath.Join(modelsDir, "loras")) {
 			id, err := hex.DecodeString(filepath.Base(dir))
 			if err == nil && len(id) == 32 {
-				if pin := pinRunnerLoRA(path); pin != nil {
+				if pin := pinRunnerFile(path); pin != nil {
 					return "\n<lora:" + name + ":" + strconv.FormatFloat(selected.Scale, 'g', -1, 64) + ">", pin, nil
 				}
 			}

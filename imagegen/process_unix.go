@@ -13,7 +13,7 @@ import (
 func prepareCommand(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
 
 // An open POSIX descriptor does not pin the name the native loader reopens.
-func pinRunnerLoRA(string) *os.File { return nil }
+func pinRunnerFile(string) *os.File { return nil }
 
 type childGroup struct {
 	mu  sync.Mutex

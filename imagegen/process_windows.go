@@ -15,9 +15,9 @@ import (
 
 func prepareCommand(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true} }
 
-func pinRunnerLoRA(path string) *os.File {
-	// A directly addressed adapter must keep its name and contents through
-	// retries. Fall back to staging for redirected paths or active writers.
+// Deny writes and renames while the native loader or recovery code may
+// reopen the path. Decline redirected paths and files with active writers.
+func pinRunnerFile(path string) *os.File {
 	real, err := ResolveMediaPath(path)
 	if err != nil || !sameComponentPath(real, path) {
 		return nil

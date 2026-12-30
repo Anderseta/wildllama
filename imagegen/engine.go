@@ -948,6 +948,8 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	}
 	var decoded image.Image
 	pngValidated := false
+	var videoCheck webMCheck
+	defer videoCheck.release()
 	eagerCUDA := false
 	retriedStep := false
 	retriedSeries := false
@@ -1045,7 +1047,8 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 			break
 		}
 		if r.Video != nil {
-			if checkWebMContext(ctx, output, r.Video.OutputFrames()-r.Video.omittedHistory(runnerStatus), p.Width, p.Height, p.IsMiniMaxVideo()) == nil || ctx.Err() != nil {
+			native := webMOutput{output, r.Video.OutputFrames() - r.Video.omittedHistory(runnerStatus), p.Width, p.Height, p.IsMiniMaxVideo()}
+			if videoCheck.probe(ctx, native) == nil || ctx.Err() != nil {
 				break
 			}
 		} else if r.seriesRun == nil {
@@ -1127,7 +1130,7 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				}
 			}
 			log.emit(Progress{Phase: "saving", Message: "Unindo vídeo e áudio sem repetir a sobreposição"}, true)
-			output, err = finishHistory(ctx, r.HistoryFile, output, *r.Video, p.Width, p.Height, r.Video.omittedHistory(runnerStatus))
+			output, err = videoCheck.finishHistory(ctx, r.HistoryFile, output, *r.Video, p.Width, p.Height, r.Video.omittedHistory(runnerStatus))
 			if err != nil {
 				return Result{}, errors.Join(runErr, err)
 			}
@@ -1137,7 +1140,8 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 				}
 			}
 		}
-		if err := publishWebM(output, finalPath, r.Video.PublishedFrames(), p.Width, p.Height, p.IsMiniMaxVideo()); err != nil {
+		final := webMOutput{output, r.Video.PublishedFrames(), p.Width, p.Height, p.IsMiniMaxVideo()}
+		if err := videoCheck.publish(final, finalPath); err != nil {
 			if runErr != nil {
 				return Result{}, runErr
 			}
