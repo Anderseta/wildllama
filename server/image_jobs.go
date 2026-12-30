@@ -563,10 +563,7 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			return errors.New("O vídeo preparado não corresponde à referência original.")
 		}
 		input.HistoryFile = v.sourcePath(job.Video.History.ID)
-		historyInfo, err = filesnapshot.Capture(input.HistoryFile, info)
-		if err != nil {
-			return errChangedVideoSource
-		}
+		historyInfo = info // inspectVideoSource captured the open file's identity.
 		input.VideoHistoryCache = &v.videoHistoryCache
 	}
 	budgetCtx := imagegen.WithDiskReserve(job.ctx, job.Config.MinFreeDiskMiB)

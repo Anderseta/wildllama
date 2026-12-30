@@ -26,8 +26,9 @@ func (v *imageService) sourcePath(id string) string {
 // the embedded fields and remain readable. Nothing extra goes over the wire.
 type storedVideoSource struct {
 	imagegen.VideoSource
-	Bytes      int64 `json:"bytes,omitempty"`
-	ModifiedNS int64 `json:"modified_ns,omitempty"`
+	Bytes      int64  `json:"bytes,omitempty"`
+	ModifiedNS int64  `json:"modified_ns,omitempty"`
+	Stamp      string `json:"file_stamp,omitempty"`
 }
 
 // This service accepts a single preparation at a time. Renew the deadline
@@ -148,7 +149,7 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 		c.JSON(http.StatusRequestTimeout, gin.H{"error": "O envio do vídeo ficou sem progresso. Selecione o arquivo novamente."})
 		return
 	}
-	if err != nil || closed != nil || !owned {
+	if err != nil || closed != nil || !owned || stamp.Size() != n {
 		c.JSON(400, gin.H{"error": "Falha ao receber o vídeo."})
 		return
 	}
@@ -176,6 +177,12 @@ func (s *Server) videoPrepareHandler(c *gin.Context) {
 	}
 	progress(0)
 	if ctx.Err() != nil {
+		return
+	}
+	// The first flush can stall. Bind the converter's input to the upload
+	// we closed, even when a replacement has the same size and timestamp.
+	if current, err := os.Lstat(f.Name()); err != nil || !filesnapshot.Same(stamp, current) {
+		_ = send(gin.H{"error": errChangedVideoSource.Error()})
 		return
 	}
 	meta, err := imagegen.PrepareVideoSource(ctx, f.Name(), dest, progress)
@@ -209,18 +216,23 @@ func (v *imageService) publishVideoSource(ctx context.Context, meta imagegen.Vid
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return errors.New("a preparação não produziu um arquivo de vídeo válido")
 	}
-	info, err = filesnapshot.Capture(dest, info)
+	f, err := os.Open(dest)
+	if err != nil {
+		return err
+	}
+	info, stamp, err := imagegen.InspectPreparedVideo(f, info)
+	f.Close()
 	if err != nil {
 		return err
 	}
 	if err = ctx.Err(); err == nil {
-		err = writeImageJSON(dest+".json", storedVideoSource{VideoSource: meta, Bytes: info.Size(), ModifiedNS: info.ModTime().UnixNano()})
+		err = writeImageJSON(dest+".json", storedVideoSource{VideoSource: meta, Bytes: info.Size(), ModifiedNS: info.ModTime().UnixNano(), Stamp: stamp})
 	}
 	if err != nil {
 		return errors.Join(err, removeCheckedImagePath(filepath.Dir(dest), filepath.Base(dest), false, info))
 	}
 	if ctx.Err() != nil || send(gin.H{"source": meta}) != nil {
-		if err := v.detachVideoSource(meta.ID); err != nil {
+		if err := v.detachVideoSourceIfSame(meta.ID, info); err != nil {
 			slog.Warn("video source cleanup pending", "error", err)
 		}
 	}
@@ -251,48 +263,74 @@ func (v *imageService) preparedVideoSource(id string) (imagegen.VideoSource, err
 
 var errChangedVideoSource = errors.New("vídeo preparado indisponível ou alterado. Selecione o arquivo novamente")
 
+type openedVideoSource struct {
+	meta imagegen.VideoSource
+	file *os.File
+	info os.FileInfo
+}
+
+func (v *imageService) inspectVideoSource(id string, cleanup bool) (imagegen.VideoSource, os.FileInfo, error) {
+	src, err := v.openVideoSource(id, cleanup)
+	if src.file != nil {
+		src.file.Close()
+	}
+	return src.meta, src.info, err
+}
+
 // Cleanup can resume after deleting the video or its sidecar. Never treat a
 // surviving file with missing or mismatched metadata as an abandoned draft.
-func (v *imageService) inspectVideoSource(id string, cleanup bool) (imagegen.VideoSource, os.FileInfo, error) {
+func (v *imageService) openVideoSource(id string, cleanup bool) (openedVideoSource, error) {
 	var meta storedVideoSource
 	if !imageSafeID(id) {
-		return imagegen.VideoSource{}, nil, errors.New("identificador de vídeo inválido")
+		return openedVideoSource{}, errors.New("identificador de vídeo inválido")
 	}
 	file := v.sourcePath(id)
 	if dir, err := os.Lstat(filepath.Dir(file)); err != nil || !validVideoSourceDir(dir) {
 		if cleanup && os.IsNotExist(err) {
-			return imagegen.VideoSource{}, nil, nil
+			return openedVideoSource{}, nil
 		}
-		return imagegen.VideoSource{}, nil, errChangedVideoSource
+		return openedVideoSource{}, errChangedVideoSource
 	}
 	sidecar, err := os.Lstat(file + ".json")
 	if cleanup && os.IsNotExist(err) {
 		if _, err := os.Lstat(file); os.IsNotExist(err) {
-			return imagegen.VideoSource{}, nil, nil
+			return openedVideoSource{}, nil
 		}
 	}
-	if err != nil || !sidecar.Mode().IsRegular() {
-		return imagegen.VideoSource{}, nil, errChangedVideoSource
+	const maxMetadata = 64 << 10
+	if err != nil || !sidecar.Mode().IsRegular() || sidecar.Size() > maxMetadata {
+		return openedVideoSource{}, errChangedVideoSource
 	}
 	metadata, err := os.Open(file + ".json")
 	if err != nil {
-		return imagegen.VideoSource{}, nil, errChangedVideoSource
+		return openedVideoSource{}, errChangedVideoSource
 	}
 	defer metadata.Close()
-	if readImageLibraryRecord(metadata, 64<<10, &meta) != nil || meta.ID != id ||
+	if readImageLibraryRecord(metadata, maxMetadata, &meta) != nil || meta.ID != id ||
 		(!cleanup && (meta.Frames < 5 || meta.Width <= 0 || meta.Height <= 0)) {
-		return imagegen.VideoSource{}, nil, errChangedVideoSource
+		return openedVideoSource{}, errChangedVideoSource
 	}
 	info, err := os.Lstat(file)
 	if cleanup && os.IsNotExist(err) {
-		return meta.VideoSource, nil, nil
+		return openedVideoSource{meta: meta.VideoSource}, nil
 	}
 	if err != nil || !info.Mode().IsRegular() || (!cleanup && info.Size() == 0) ||
 		(meta.Bytes != 0 && meta.Bytes != info.Size()) ||
 		(meta.ModifiedNS != 0 && meta.ModifiedNS != info.ModTime().UnixNano()) {
-		return imagegen.VideoSource{}, nil, errChangedVideoSource
+		return openedVideoSource{}, errChangedVideoSource
 	}
-	return meta.VideoSource, info, nil
+	// Validate the handle used for playback, not just the name. A queued
+	// or paused job may have outlived the process that prepared the file.
+	f, err := os.Open(file)
+	if err != nil {
+		return openedVideoSource{}, errChangedVideoSource
+	}
+	pinned, stamp, err := imagegen.InspectPreparedVideo(f, info)
+	if err != nil || (meta.Stamp != "" && stamp != meta.Stamp) {
+		f.Close()
+		return openedVideoSource{}, errChangedVideoSource
+	}
+	return openedVideoSource{meta.VideoSource, f, pinned}, nil
 }
 
 func (j *imageJob) videoSourceID() string {
@@ -325,14 +363,19 @@ func (v *imageService) removeDetachedVideoSource(id string) {
 	if marker, err := os.Lstat(f + ".detached"); err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
 		return
 	}
-	if _, _, err := v.inspectVideoSource(id, true); err != nil {
+	_, info, err := v.inspectVideoSource(id, true)
+	if err != nil {
 		return
 	}
 	v.videoHistoryCache.Forget(id)
-	if err := os.Remove(f); err == nil || os.IsNotExist(err) {
-		if err := os.Remove(f + ".json"); err == nil || os.IsNotExist(err) {
-			os.Remove(f + ".detached")
-		}
+	if info != nil && removeCheckedImagePath(filepath.Dir(f), filepath.Base(f), false, info) != nil {
+		return
+	}
+	if _, err := os.Lstat(f); !os.IsNotExist(err) {
+		return
+	}
+	if err := os.Remove(f + ".json"); err == nil || os.IsNotExist(err) {
+		os.Remove(f + ".detached")
 	}
 }
 
@@ -373,14 +416,23 @@ func (v *imageService) recoverDetachedVideoSources() {
 }
 
 func (v *imageService) detachVideoSource(id string) error {
+	return v.detachVideoSourceIfSame(id, nil)
+}
+
+// A failed acknowledgement only authorizes detaching the copy just published.
+// Recheck under the same locks as submission, after any wait for the client.
+func (v *imageService) detachVideoSourceIfSame(id string, expected os.FileInfo) error {
 	v.videoSourceMu.Lock()
 	defer v.videoSourceMu.Unlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	f := v.sourcePath(id)
-	meta, _, err := v.inspectVideoSource(id, true)
+	meta, info, err := v.inspectVideoSource(id, true)
 	if err != nil {
 		return err
+	}
+	if expected != nil && !filesnapshot.Same(expected, info) {
+		return errChangedVideoSource
 	}
 	if meta.ID != "" {
 		marker, err := os.OpenFile(f+".detached", os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
@@ -401,7 +453,35 @@ func (v *imageService) detachVideoSource(id string) error {
 	return nil
 }
 
+// Bound stalled writes, not total playback time. A preview holding an open
+// source handle can otherwise block a detached upload's cleanup on Windows.
+type videoPreviewWriter struct {
+	http.ResponseWriter
+	controller *http.ResponseController
+	request    context.Context
+	service    context.Context
+	renew      time.Time
+}
+
+func (w *videoPreviewWriter) Write(data []byte) (int, error) {
+	if err := w.request.Err(); err != nil {
+		return 0, err
+	}
+	if err := w.service.Err(); err != nil {
+		return 0, err
+	}
+	if now := time.Now(); !now.Before(w.renew) {
+		_ = w.controller.SetWriteDeadline(now.Add(30 * time.Second))
+		w.renew = now.Add(5 * time.Second)
+	}
+	return w.ResponseWriter.Write(data)
+}
+
 func (s *Server) videoSourceHandler(c *gin.Context) {
+	ctx := c.Request.Context()
+	if c.Request.Method != http.MethodDelete && ctx.Err() != nil {
+		return
+	}
 	v := s.imageService()
 	id := c.Param("id")
 	if !imageSafeID(id) {
@@ -421,6 +501,10 @@ func (s *Server) videoSourceHandler(c *gin.Context) {
 		c.Status(204)
 		return
 	}
+	if v.ctx.Err() != nil {
+		c.Status(http.StatusServiceUnavailable)
+		return
+	}
 	if runtime.GOOS == "windows" {
 		// An open preview or sidecar can prevent detach from unlinking the
 		// source. Retry after both handles close, keeping all job checks.
@@ -432,23 +516,25 @@ func (s *Server) videoSourceHandler(c *gin.Context) {
 			}
 		}()
 	}
-	_, before, err := v.inspectVideoSource(id, false)
+	src, err := v.openVideoSource(id, false)
 	if err != nil {
 		c.Status(404)
 		return
 	}
-	file, err := os.Open(f)
-	if err != nil {
-		c.Status(404)
-		return
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !os.SameFile(before, info) || before.Size() != info.Size() || !before.ModTime().Equal(info.ModTime()) {
-		c.Status(404)
+	defer src.file.Close()
+	if ctx.Err() != nil || v.ctx.Err() != nil {
 		return
 	}
 	c.Header("Content-Type", "video/webm")
 	c.Header("Cache-Control", "no-store")
-	http.ServeContent(c.Writer, c.Request, filepath.Base(f), info.ModTime(), file)
+	w := &videoPreviewWriter{
+		ResponseWriter: c.Writer, controller: http.NewResponseController(c.Writer),
+		request: ctx, service: v.ctx,
+	}
+	defer func() {
+		if !w.renew.IsZero() {
+			_ = w.controller.SetWriteDeadline(time.Time{})
+		}
+	}()
+	http.ServeContent(w, c.Request, filepath.Base(f), src.info.ModTime(), src.file)
 }
