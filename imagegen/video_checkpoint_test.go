@@ -84,6 +84,49 @@ func TestLongVideoWriterCoalescesAndPreservesLastGoodFile(t *testing.T) {
 	}
 }
 
+func TestMiniMaxLatestCheckpointWithoutSecondNotice(t *testing.T) {
+	const size = 512
+	data := make([]byte, 16+2*size)
+	path := filepath.Join(t.TempDir(), "slots.wanstep")
+	cp := &VideoCheckpoint{step: 1, seed: 77, size: int64(len(data))}
+	views := 0
+	cp.memory.view = func(n int, read func([]byte) error) error {
+		views++
+		return read(data[:n])
+	}
+	binary.LittleEndian.PutUint32(data, 1)
+	if err := cp.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	// The first notification was delayed until the second slot was
+	// visible. There is no new progress message to wake the writer.
+	data[16] = 72
+	binary.LittleEndian.PutUint32(data, 2)
+	if step, err := cp.SaveLatest(path, 3); err != nil || step != 2 || cp.Step() != 1 {
+		t.Fatalf("saved=%d original=%d error=%v", step, cp.Step(), err)
+	}
+	if saved, err := os.ReadFile(path); err != nil || len(saved) != 32+size || saved[32] != 72 {
+		t.Fatalf("wrong slot: %v", err)
+	}
+	for _, invalid := range []uint32{0, 4} {
+		binary.LittleEndian.PutUint32(data, invalid)
+		if step, err := cp.SaveLatest(path, 3); err == nil || step != 0 {
+			t.Fatalf("invalid publication %d accepted", invalid)
+		}
+	}
+	binary.LittleEndian.PutUint32(data, 3)
+	if err := os.WriteFile(path+".partial", []byte("busy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	views = 0
+	if _, err := cp.SaveLatest(path, 3); !errors.Is(err, os.ErrExist) || views != 3 {
+		t.Fatalf("unexpected disk retry: views=%d err=%v", views, err)
+	}
+	if step, err := SavedVideoStepForSeed(path, size, 3, 77); err != nil || step != 2 {
+		t.Fatalf("lost the last good copy: step=%d err=%v", step, err)
+	}
+}
+
 func TestResumeRejectsIncompatibleStepWithoutDroppingCheckpoint(t *testing.T) {
 	engine, p, r, log := longVideoEngine(t)
 	r.Video.Long.Resume = true

@@ -217,17 +217,8 @@ func (j *imageJob) saveVoiceWithCheckpointReserve(path string, checkpointBytes i
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(j.voiceReference); err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path+".voice")
+	_, err = f.Write(j.voiceReference)
+	return filesnapshot.CommitPartial(f, path+".voice", int64(len(j.voiceReference)), err)
 }
 
 func (j *imageJob) savedVideoStep() (int, error) {
@@ -386,6 +377,7 @@ func (v *imageService) longVideoSaver(job *imageJob) func(*imagegen.VideoCheckpo
 	v.mu.Unlock()
 	path := original.videoCheckpointPath()
 	checkpointBytes := original.latentSize() + 32
+	units := original.Video.CheckpointUnits(original.Generation.Profile.Steps)
 	voiceReady := original.VoiceDigest == ""
 	last := original.diskStep
 	return func(cp *imagegen.VideoCheckpoint) {
@@ -399,8 +391,9 @@ func (v *imageService) longVideoSaver(job *imageJob) func(*imagegen.VideoCheckpo
 			err = original.saveVoiceWithCheckpointReserve(path, checkpointBytes)
 			voiceReady = err == nil
 		}
+		var saved int
 		if err == nil {
-			err = cp.Save(path)
+			saved, err = cp.SaveLatest(path, units)
 		}
 		v.mu.Lock()
 		defer v.mu.Unlock()
@@ -408,7 +401,7 @@ func (v *imageService) longVideoSaver(job *imageJob) func(*imagegen.VideoCheckpo
 			job.CheckpointError = "Não foi possível atualizar a retomada no disco. A geração continua. " + err.Error()
 			return
 		}
-		last, job.diskStep, job.CheckpointError = cp.Step(), cp.Step(), ""
+		last, job.diskStep, job.CheckpointError = saved, saved, ""
 		job.CheckpointStep, job.ResumeFromStart = job.diskStep, false
 	}
 }

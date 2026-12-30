@@ -99,25 +99,65 @@ type checkpointHeader struct {
 	Step, Signature, Bytes, Checksum uint32
 }
 
+var errVideoCheckpointAdvanced = errors.New("o gerador publicou um estado mais recente durante a gravação")
+
+// SaveLatest is for the single live writer only. A slow write can lose a
+// race with the next publication even if its progress notification never
+// arrives. Follow strictly newer, in-range units without mutating the caller's
+// snapshot. A disk error or an invalid publication is never retried here.
+func (c *VideoCheckpoint) SaveLatest(path string, limit int) (int, error) {
+	if c.Step() <= 0 || c.Step() > limit {
+		return 0, errors.New("passo de vídeo fora do intervalo previsto")
+	}
+	pending := *c
+	for {
+		err := pending.Save(path)
+		if err == nil {
+			return pending.step, nil
+		}
+		// A joined error includes a failed close, unmap or cleanup.
+		if err != errVideoCheckpointAdvanced {
+			return 0, err
+		}
+		step := pending.memory.publishedStep(limit)
+		if step <= pending.step {
+			return 0, err
+		}
+		pending.step = step
+	}
+}
+
 func (c *VideoCheckpoint) Save(path string) error {
-	if c.Step() == 0 || c.memory.view == nil {
+	if c.Step() <= 0 || c.memory.view == nil {
 		return errors.New("nenhum passo completo para salvar")
+	}
+	if c.seed < 0 || c.size <= 16 || c.size > 16+2*(128<<20) || c.size%2 != 0 {
+		return errors.New("estado de retomada do vídeo inválido")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
 	// One writer per job. A power failure may leave this file behind. Its
 	// exact name lets recovery remove only this job's unpublished payload.
-	f, err := os.OpenFile(path+".partial", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	err = c.memory.view(int(c.size), func(data []byte) error {
+	var f *os.File
+	err := c.memory.view(int(c.size), func(data []byte) error {
+		if int64(len(data)) != c.size {
+			return io.ErrUnexpectedEOF
+		}
 		order := binary.LittleEndian
 		n := int(publication(data))
+		if n > c.step {
+			return errVideoCheckpointAdvanced
+		}
 		if n != c.step {
 			return errors.New("passo de vídeo inconsistente")
+		}
+		// Avoid creating and immediately deleting an empty partial on
+		// every superseded wake-up.
+		var err error
+		f, err = os.OpenFile(path+".partial", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
 		}
 		size := (len(data) - 16) / 2
 		offset := 16 + (n%2)*size
@@ -133,7 +173,7 @@ func (c *VideoCheckpoint) Save(path string) error {
 		h.Checksum = checkpointCRC(h, nil)
 		for len(payload) > 0 {
 			if publication(data) != h.Step {
-				return errors.New("o gerador publicou um estado mais recente durante a gravação")
+				return errVideoCheckpointAdvanced
 			}
 			chunk := payload[:min(len(payload), 1<<20)]
 			h.Checksum = crc32.Update(h.Checksum, crc32.IEEETable, chunk)
@@ -145,24 +185,21 @@ func (c *VideoCheckpoint) Save(path string) error {
 		// No third latent buffer and no blocking the GPU. If a newer unit
 		// was published during the read, this slot may already be recycled.
 		// Never replace the previous durable file with a mixed payload.
-		if publication(data) != uint32(n) || order.Uint32(data[4:]) != h.Signature {
-			return errors.New("o gerador publicou um estado mais recente durante a gravação")
+		if order.Uint32(data[4:]) != h.Signature {
+			return errors.New("a assinatura de retomada do vídeo mudou durante a gravação")
+		}
+		if publication(data) != uint32(n) {
+			return errVideoCheckpointAdvanced
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
 		return binary.Write(f, order, h)
 	})
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
+	if f == nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	return filesnapshot.CommitPartial(f, path, (c.size-16)/2+int64(binary.Size(checkpointHeader{})), err)
 }
 
 // Include the seed and schedule metadata in the checksum as well as the payload.
