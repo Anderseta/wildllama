@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/imagegen"
 	"github.com/ollama/ollama/internal/cudaload"
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 type imageAssetRecord struct {
@@ -404,9 +406,6 @@ func (v *imageService) workQueue(transfer bool) {
 			err = v.install(job)
 		} else {
 			err = v.generate(job)
-			if job.Kind == "video" && job.VideoFile == nil {
-				v.releaseSavedVideoCheckpoint(job)
-			}
 		}
 		v.mu.Lock()
 		job.executing = false
@@ -528,6 +527,16 @@ func (v *imageService) recordBundle(bundle imagegen.Bundle) error {
 }
 
 func (v *imageService) generate(job *imageJob) (runErr error) {
+	// Release durable checkpoints even on early failure or cancellation.
+	// On a text restore, do it once before the large reload instead.
+	checkpointChecked := false
+	if job.Kind == "video" {
+		defer func() {
+			if !checkpointChecked && job.VideoFile == nil {
+				v.releaseSavedVideoCheckpoint(job)
+			}
+		}()
+	}
 	request := job.Request
 	generation, err := imageGenerationFor(request, job.Profile)
 	if err != nil {
@@ -542,10 +551,11 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		return err
 	}
 	input := imagegen.Request{Video: job.Video, Inpaint: request.Inpaint, Prompt: generation.Prompt, NegativePrompt: generation.NegativePrompt, Width: profile.Width, Height: profile.Height, Seed: seed}
+	var historyInfo os.FileInfo
 	if job.Video != nil && job.Video.History != nil {
 		// A queued job may start long after admission. Check the prepared clip
 		// again before changing the resident text model or allocating a runner.
-		meta, err := v.preparedVideoSource(job.Video.History.ID)
+		meta, info, err := v.inspectVideoSource(job.Video.History.ID, false)
 		if err != nil {
 			return err
 		}
@@ -553,6 +563,10 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 			return errors.New("O vídeo preparado não corresponde à referência original.")
 		}
 		input.HistoryFile = v.sourcePath(job.Video.History.ID)
+		historyInfo, err = filesnapshot.Capture(input.HistoryFile, info)
+		if err != nil {
+			return errChangedVideoSource
+		}
 		input.VideoHistoryCache = &v.videoHistoryCache
 	}
 	budgetCtx := imagegen.WithDiskReserve(job.ctx, job.Config.MinFreeDiskMiB)
@@ -684,9 +698,9 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 		}
 		if restoreText && needsRestore && !shuttingDown && !restoreDeferred && restoreParent.Err() == nil {
 			v.update(job, "restoring_text", "Restoring previously resident text models and profiles", 0, 0)
-			// The output is registered, but final verification waits until after
-			// restoration. Avoid pinning both H3 slots during a large text load.
-			if job.Video.LongResume() && job.VideoFile != nil {
+			// A failed window may still have a verified recovery point.
+			if job.Video.LongResume() {
+				checkpointChecked = true
 				v.releaseSavedVideoCheckpoint(job)
 			}
 			cleanup, cancel := context.WithTimeout(restoreParent, 10*time.Minute)
@@ -742,22 +756,23 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	if err := status.ValidateCapabilities(profile, input); err != nil {
 		return err
 	}
+	v.mu.Lock()
+	job.EffectiveMode = mode
+	v.mu.Unlock()
+	v.update(job, "waiting_for_text", "Waiting for active text and RAG requests to finish", 0, 0)
+	transition, stopWait := context.WithTimeout(job.ctx, 10*time.Minute)
+	release, err = v.gate.exclusive(transition, job.ID)
+	stopWait()
+	if err != nil {
+		return err
+	}
+	// A lease can take minutes to acquire. Keep disk-backed motion slots
+	// and the live preview unallocated until chat/RAG has drained. Validate
+	// the checkpoint and the current scratch budget before unloading text.
 	if job.Video != nil {
-		if profile.IsMiniMaxVideo() && status.MiniMaxLiveProjection &&
-			(job.Video.LongEnabled() || status.MiniMaxNormalProjection) {
-			// Optional, independent from the checkpoint. If shared memory is
-			// unavailable keep running the original generation without a viewer.
-			if preview := imagegen.NewVideoProjection(); preview != nil {
-				input.VideoProjection = preview
-				v.mu.Lock()
-				job.projection = preview
-				v.mu.Unlock()
-				defer func() {
-					v.mu.Lock()
-					job.projection = nil
-					v.mu.Unlock()
-					preview.Close()
-				}()
+		if historyInfo != nil {
+			if current, err := os.Lstat(input.HistoryFile); err != nil || !filesnapshot.Same(historyInfo, current) {
+				return errChangedVideoSource
 			}
 		}
 		if profile.ModelID == imagegen.WanRapidI2V || job.Video.LongResume() {
@@ -769,20 +784,11 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 				input.SaveVideoCheckpoint = v.longVideoSaver(job)
 			}
 		}
-	}
-	if deferredSpaceCheck {
 		if err := status.CheckGenerationSpace(budgetCtx, job.Config.OutputDir, job.Config.WorkDir, profile, input); err != nil {
 			return err
 		}
 	}
-	v.mu.Lock()
-	job.EffectiveMode = mode
-	v.mu.Unlock()
-	v.update(job, "waiting_for_text", "Waiting for active text and RAG requests to finish", 0, 0)
-	transition, stopWait := context.WithTimeout(job.ctx, 10*time.Minute)
-	release, err = v.gate.exclusive(transition, job.ID)
-	stopWait()
-	if err != nil {
+	if err := job.ctx.Err(); err != nil {
 		return err
 	}
 	// Make sure a single PNG or a whole series can be registered before
@@ -820,6 +826,23 @@ func (v *imageService) generate(job *imageJob) (runErr error) {
 	if mode == "simultaneous" {
 		if err = v.gate.coexist(job.ID); err != nil {
 			return err
+		}
+	}
+	if job.Video != nil && profile.IsMiniMaxVideo() && status.MiniMaxLiveProjection &&
+		(job.Video.LongEnabled() || status.MiniMaxNormalProjection) {
+		// Optional, independent from the checkpoint. If shared memory is
+		// unavailable keep running the original generation without a viewer.
+		if preview := imagegen.NewVideoProjection(); preview != nil {
+			input.VideoProjection = preview
+			v.mu.Lock()
+			job.projection = preview
+			v.mu.Unlock()
+			defer func() {
+				v.mu.Lock()
+				job.projection = nil
+				v.mu.Unlock()
+				preview.Close()
+			}()
 		}
 	}
 	v.mu.Lock()

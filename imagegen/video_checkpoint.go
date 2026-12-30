@@ -175,13 +175,22 @@ func checkpointCRC(h checkpointHeader, payload []byte) uint32 {
 
 func openVideoCheckpoint(path string, size int64, steps int) (*os.File, checkpointHeader, error) {
 	var h checkpointHeader
+	// Discovery runs during startup and under the queue lock. Reject pipes
+	// before opening them, and never admit a link to another job's file.
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, h, err
+	}
+	if !before.Mode().IsRegular() || size <= 0 || size > 128<<20 || before.Size() != size+int64(binary.Size(h)) {
+		return nil, h, errors.New("tamanho inválido do passo de vídeo salvo")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, h, err
 	}
 	info, err := f.Stat()
-	if err == nil && (!info.Mode().IsRegular() || size <= 0 || size > 128<<20 || info.Size() != size+int64(binary.Size(h))) {
-		err = errors.New("tamanho inválido do passo de vídeo salvo")
+	if err == nil && !filesnapshot.Same(info, before) {
+		err = errors.New("o arquivo de retomada mudou durante a verificação")
 	}
 	if err == nil {
 		err = binary.Read(f, binary.LittleEndian, &h)

@@ -428,6 +428,10 @@ func (v *imageService) releaseSavedVideoCheckpoint(job *imageJob) {
 	path, size, steps := job.videoCheckpointPath(), job.latentSize(), job.Video.CheckpointUnits(job.Generation.Profile.Steps)
 	v.mu.Unlock()
 
+	// The writer saves the voice once, possibly hours before the last unit.
+	// Repair a lost sample before publishing the pause. A failed voice write
+	// only needs the original sample in RAM, not both latent slots.
+	voiceErr := job.saveResumeVoice()
 	err := cp.VerifySaved(path, size, steps)
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -440,6 +444,9 @@ func (v *imageService) releaseSavedVideoCheckpoint(job *imageJob) {
 	}
 	cp.Close()
 	job.checkpoint = nil
+	if voiceErr != nil {
+		job.CheckpointError = "A voz de retomada foi preservada na RAM. " + voiceErr.Error()
+	}
 }
 
 // Called on shutdown after all workers join. Also covers short clips, pauses
@@ -535,13 +542,24 @@ func (s *Server) videoShutdownHandler(c *gin.Context) {
 }
 
 func (s *Server) videoResumeHandler(c *gin.Context) {
-	status, result := s.imageService().resumeVideo(c.Param("id"))
+	ctx := c.Request.Context()
+	status, result := s.imageService().resumeVideoContext(ctx, c.Param("id"))
+	if ctx.Err() != nil {
+		return
+	}
 	c.JSON(status, result)
 }
 
 func (v *imageService) resumeVideo(id string) (int, gin.H) {
+	return v.resumeVideoContext(context.Background(), id)
+}
+
+func (v *imageService) resumeVideoContext(ctx context.Context, id string) (int, gin.H) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if ctx.Err() != nil {
+		return http.StatusRequestTimeout, nil
+	}
 	if v.jobHistoryError != nil {
 		return 500, gin.H{"error": v.jobHistoryError.Error()}
 	}
@@ -553,6 +571,9 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 			return 409, gin.H{"error": "O Wildllama está encerrando."}
 		}
 		if !imageTerminal(job.Status) && job.isResume {
+			if job.ctx.Err() != nil {
+				return 409, gin.H{"error": "Aguarde a conclusão da pausa ou do cancelamento para retomar o vídeo."}
+			}
 			return 202, gin.H{"job": cloneImageJobLocked(job)}
 		}
 		if !job.canResumeVideo() {
@@ -612,6 +633,11 @@ func (v *imageService) resumeVideo(id string) (int, gin.H) {
 				return 409, gin.H{"error": err.Error()}
 			}
 			next.voiceReference = sample
+		}
+		// Admission can wait on source and checkpoint I/O. Once the retry
+		// commits, its lifetime belongs to the service, not the HTTP client.
+		if ctx.Err() != nil {
+			return http.StatusRequestTimeout, nil
 		}
 		next.pauseRequested = false
 		next.Config.WorkDir = job.VideoWorkDir

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/imagegen"
 	"github.com/stretchr/testify/require"
@@ -228,8 +229,15 @@ func (r *checkpointRestoreText) Restore(ctx context.Context, states []imageTextS
 	return r.imageTestText.Restore(ctx, states)
 }
 
+type failedMotionRunner struct{ *videoTestRunner }
+
+func (r failedMotionRunner) Run(context.Context, imagegen.Profile, imagegen.Request, func(imagegen.Progress)) (imagegen.Result, error) {
+	return imagegen.Result{}, os.ErrInvalid
+}
+
 func TestMiniMaxReleaseVerifiedCheckpointBeforeTextRestore(t *testing.T) {
-	for _, damaged := range []bool{false, true} {
+	for _, scenario := range []string{"complete", "damaged", "failed", "waiting"} {
+		damaged := scenario == "damaged"
 		_, v, _, _, runner := newImageTestService(t)
 		runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxVideoWindows: true}
 		mock := &videoTestRunner{imageTestRunner: runner, payload: []byte("fixture")}
@@ -249,6 +257,32 @@ func TestMiniMaxReleaseVerifiedCheckpointBeforeTextRestore(t *testing.T) {
 		job.Config.RestoreTextModels = true
 		writeQueueHistoryStep(t, job)
 		path := job.videoCheckpointPath()
+		if scenario == "waiting" {
+			release, err := v.gate.reader(t.Context())
+			require.NoError(t, err)
+			defer release()
+			ctx, cancel := context.WithCancel(v.ctx)
+			defer cancel()
+			job.ctx = ctx
+			done := make(chan error, 1)
+			go func() { done <- v.generate(job) }()
+			require.Eventually(t, func() bool {
+				v.gate.mu.Lock()
+				defer v.gate.mu.Unlock()
+				return len(v.gate.writers) == 1
+			}, 3*time.Second, time.Millisecond)
+			v.mu.Lock()
+			loaded := job.checkpoint != nil || job.projection != nil
+			v.mu.Unlock()
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+			require.False(t, loaded)
+			require.FileExists(t, path)
+			continue
+		}
+		if scenario == "failed" {
+			v.newEngine = func(imagegen.Config) (imagegen.Runner, error) { return failedMotionRunner{mock}, nil }
+		}
 		checkpoint, err := v.prepareVideoCheckpoint(job)
 		require.NoError(t, err)
 		defer checkpoint.Close()
@@ -258,7 +292,7 @@ func TestMiniMaxReleaseVerifiedCheckpointBeforeTextRestore(t *testing.T) {
 		restored := false
 		v.text = &checkpointRestoreText{v.text.(*imageTestText), func() {
 			restored = true
-			require.NotNil(t, job.VideoFile)
+			require.Equal(t, scenario != "failed", job.VideoFile != nil)
 			require.FileExists(t, path)
 			if damaged {
 				require.Equal(t, 1, job.checkpoint.Step())
@@ -268,7 +302,11 @@ func TestMiniMaxReleaseVerifiedCheckpointBeforeTextRestore(t *testing.T) {
 				require.Zero(t, checkpoint.Step())
 			}
 		}}
-		require.NoError(t, v.generate(job))
+		if scenario == "failed" {
+			require.ErrorIs(t, v.generate(job), os.ErrInvalid)
+		} else {
+			require.NoError(t, v.generate(job))
+		}
 		require.True(t, restored)
 	}
 }
