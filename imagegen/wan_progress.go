@@ -230,6 +230,9 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	} else if event >= 0 && !isWindow {
 		counter, n, total = nativeVideoCounter(line[len("wildvideo "):])
 	}
+	// The dimensions banner or a restored checkpoint ends input preparation.
+	// Delayed encoder logs must not take over sampling or decode on this attempt.
+	preparing := w.stage != "sample" && w.stage != "resume" && !w.pastSampling()
 	switch {
 	case counter == "segment" && w.stage == "sample" && (w.windows == 0 || w.window > 0):
 		if n == 0 && w.segments > 0 && w.segment == w.segments {
@@ -238,7 +241,9 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		w.segment, w.segments = n, total
 	case counter == "tile" && (w.stage == "reference" || w.stage == "decode" || w.stage == "audio"):
 		w.previousGrid = 0
-		if w.h3Blocks > 0 && !w.h3ExplicitBlocks && n == 0 && w.stage != "reference" {
+		// Older decoders start a grid with tile zero. If that notice or
+		// the audio handoff was lost, the first tile still belongs to block 1.
+		if w.h3Blocks > 0 && !w.h3ExplicitBlocks && w.stage != "reference" && (w.h3Block == 0 || n == 0) {
 			w.stage = "decode"
 			w.h3Block = min(w.h3Blocks, w.h3Block+1)
 		}
@@ -246,13 +251,13 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 	case counter == "chunk" && (w.stage == "reference" || w.stage == "decode"):
 		w.chunk, w.chunks = n, total
 	case counter == "h3 input" && w.h3Blocks > 0:
-		if n < 1 || total > 4 || w.pastSampling() || w.stage == "resume" || w.window > 0 {
+		if n < 1 || total > 4 || !preparing {
 			return Progress{}, false
 		}
 		w.stage, w.h3Input, w.h3Inputs = "reference", n, total
 		w.tile, w.tiles, w.chunk, w.chunks = 0, 1, 0, 0
 	case w.h3Blocks > 0 && strings.HasPrefix(line, "wildvideo h3 history reused"):
-		if w.pastSampling() || w.stage == "resume" || w.window > 0 {
+		if !preparing {
 			return Progress{}, false
 		}
 		w.h3Input, w.h3Inputs = 1, 1
@@ -260,7 +265,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		w.high = max(w.high, 23)
 		return Progress{Phase: "encoding", Message: "Quadros de referência recuperados da RAM", VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
 	case w.h3Inputs > 0 && strings.HasPrefix(line, "wildvideo h3 history audio"):
-		if w.pastSampling() || w.stage == "resume" || w.window > 0 {
+		if !preparing {
 			return Progress{}, false
 		}
 		w.stage = "history_audio"
@@ -276,7 +281,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		return Progress{Phase: "encoding", Message: fmt.Sprintf("Preparando roteiro · trecho %d/%d", n, total),
 			Current: n - 1, Total: total, VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
 	case strings.HasPrefix(line, "wildvideo h3 resume decode"):
-		if w.window > 0 || w.resumedStep > 0 || w.pastSampling() {
+		if w.window > 0 || w.stepsDone > 0 || w.resumedStep > 0 || w.pastSampling() {
 			return Progress{}, false
 		}
 		w.stage = "resume"
@@ -302,7 +307,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 			w.savedStep = max(w.savedStep, n)
 			return Progress{}, false
 		}
-		if w.window > 0 || w.resumedStep > 0 || w.pastSampling() {
+		if w.window > 0 || w.stepsDone > 0 || w.resumedStep > 0 || w.pastSampling() {
 			return Progress{}, false
 		}
 		if w.stage == "resume" && n != total {
@@ -321,7 +326,7 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 				Current: n, Total: total, VideoPercent: w.high, VideoAttempt: w.attempt, VideoHostWeights: w.hostWeights}, true
 		}
 		if w.motion {
-			w.windows = total
+			w.windows, w.stage = total, "sample"
 			w.high = max(w.high, 30+56*n/total)
 			return Progress{Phase: "sampling", Message: fmt.Sprintf("Retomado · %d/%d janelas já concluídas", n, total), Current: n, Total: total, VideoPercent: w.high, VideoAttempt: w.attempt}, true
 		}
@@ -339,25 +344,21 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		w.hostWeights = true
 	case strings.Contains(line, "sampling using ") && w.stage == "":
 		w.stage = "prepare"
-	case strings.Contains(line, "img2vid"):
+	case preparing && strings.Contains(line, "img2vid"):
 		w.stage = "vision"
-	case strings.Contains(line, "get_clip_vision_output completed"):
+	case preparing && strings.Contains(line, "get_clip_vision_output completed"):
 		w.stage = "reference"
-	case strings.Contains(line, "encode_first_stage completed"), strings.Contains(line, "wildvideo stage text"):
+	case preparing && (strings.Contains(line, "encode_first_stage completed") || strings.Contains(line, "wildvideo stage text")):
 		w.stage = "text"
-	case strings.Contains(line, "wildvideo reference reused"):
+	case preparing && strings.Contains(line, "wildvideo reference reused"):
 		w.stage = "text"
 		w.high = max(w.high, 25)
 		return Progress{Phase: "encoding", Message: "Referência recuperada da tentativa anterior", VideoPercent: w.high, VideoAttempt: w.attempt}, true
-	case strings.Contains(line, "wildvideo stage negative"):
+	case preparing && strings.Contains(line, "wildvideo stage negative"):
 		w.stage = "negative"
-	case strings.Contains(line, "conditioning disk cache hit"):
+	case preparing && strings.Contains(line, "conditioning disk cache hit"):
 		return Progress{Phase: "encoding", Message: "Codificação do prompt recuperada do cache", VideoPercent: w.high, VideoAttempt: w.attempt}, true
-	case strings.Contains(line, "generate_video ") && !strings.Contains(line, "completed"):
-		// The native dimensions banner is also printed on decode-only recovery.
-		if steps <= 0 || w.stage == "resume" || w.pastSampling() || w.window > 0 || w.resumedStep > 0 {
-			return Progress{}, false
-		}
+	case preparing && strings.Contains(line, "generate_video ") && !strings.Contains(line, "completed"):
 		w.stage, w.samplingSince = "sample", time.Now()
 	case w.h3Blocks > 0 && strings.Contains(line, "generating latent video completed"):
 		if w.pastSampling() {
@@ -400,13 +401,20 @@ func (w *wanProgress) observe(line string, steps int) (Progress, bool) {
 		w.h3ExplicitBlocks = true
 		w.stage, w.h3Block, w.h3Blocks = "decode", n, total
 		w.tile, w.tiles, w.chunk, w.chunks = 0, 1, 0, 0
-	case rawBar && total > 0 && w.stage == "sample" && w.windows == 0 && total == steps:
+	case rawBar && w.stage == "sample" && w.windows == 0 && total == steps:
+		// A repeated bar can arrive after the next evaluation has begun.
+		if n <= w.stepsDone {
+			return Progress{}, false
+		}
 		w.stepsDone, w.evaluation, w.segment, w.segments = n, 0, 0, 0
 	case rawBar && total > 0 && (w.stage == "reference" || w.stage == "decode"):
 		previous := w.previousGrid
 		w.previousGrid = 0
 		if n == total && total == previous {
 			return Progress{}, false
+		}
+		if w.stage == "decode" && w.h3Blocks > 0 && w.h3Block == 0 && n > 0 {
+			w.h3Block = 1
 		}
 		w.tile, w.tiles, w.chunk, w.chunks = n, total, 0, 0
 	default:
