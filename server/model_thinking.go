@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/thinking"
 	"github.com/ollama/ollama/types/model"
@@ -135,6 +138,29 @@ func (m *Model) genericThinking(capabilities []model.Capability) *model.Thinking
 // local renderers or declared native-template controls. Other models retain the
 // existing protocol conversions.
 func (s *Server) lookupThinking(name string) *model.Thinking {
+	return s.resolveChatThinking(nil, name)
+}
+
+// Named efforts require knowing the selected model during protocol
+// conversion. Carry that descriptor only as far as this request's handler.
+const chatSelectionKey = "wildllama.chatSelection"
+
+type chatSelection struct {
+	name     model.Name
+	model    *Model
+	caps     []model.Capability
+	thinking *model.Thinking
+}
+
+func (s *Server) chatAdapter(adapter func(...middleware.ThinkingLookup) gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		adapter(func(name string) *model.Thinking {
+			return s.resolveChatThinking(c, name)
+		})(c)
+	}
+}
+
+func (s *Server) resolveChatThinking(c *gin.Context, name string) *model.Thinking {
 	ref, err := parseAndValidateModelRef(name)
 	if err != nil || ref.Source == modelSourceCloud {
 		return nil
@@ -145,5 +171,25 @@ func (s *Server) lookupThinking(name string) *model.Thinking {
 	if err != nil {
 		return nil
 	}
-	return m.genericThinking(nil)
+	if c == nil || m.Config.RemoteHost != "" || m.ManifestDigest == "" || m.ManifestDigest != m.Digest || manifest.IsDigestReferenceName(ref.Name) {
+		return m.genericThinking(nil)
+	}
+	caps := m.Capabilities()
+	controls := m.genericThinking(caps)
+	c.Set(chatSelectionKey, &chatSelection{ref.Name, m, caps, controls})
+	return controls.Clone()
+}
+
+func (s *Server) chatModel(c *gin.Context, name model.Name, runner string) (*Model, *chatSelection, error) {
+	if cached, ok := c.Get(chatSelectionKey); ok {
+		c.Set(chatSelectionKey, nil)
+		picked, _ := cached.(*chatSelection)
+		// A pull or profile edit may have replaced the tag while parsing a
+		// large history. Recheck it without reopening every layer or shard.
+		if runner == "" && picked != nil && picked.name == name && picked.model.matchesVerifiedTag(model.ParseName(picked.model.Name)) {
+			return picked.model, picked, nil
+		}
+	}
+	m, err := s.getExistingModelForRunner(name.String(), runner)
+	return m, nil, err
 }

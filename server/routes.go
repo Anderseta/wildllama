@@ -2776,7 +2776,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	// Inference (OpenAI compatibility)
 	// TODO(cloud-stage-a): apply Modelfile overlay deltas for local models with cloud
 	// parents on v1 request families while preserving this explicit :cloud passthrough.
-	r.POST("/v1/chat/completions", s.withInferenceRequestLogging("/v1/chat/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, middleware.ChatMiddleware(s.lookupThinking), s.ChatHandler)...)
+	r.POST("/v1/chat/completions", s.withInferenceRequestLogging("/v1/chat/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, s.chatAdapter(middleware.ChatMiddleware), s.ChatHandler)...)
 	r.POST("/v1/completions", s.withInferenceRequestLogging("/v1/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareInferencePayload, middleware.CompletionsMiddleware(), s.GenerateHandler)...)
 	r.POST("/v1/embeddings", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareInferencePayload, middleware.EmbeddingsMiddleware(), s.EmbedHandler)
 	r.GET("/v1/models", middleware.ListMiddleware(), s.ListHandler)
@@ -2784,14 +2784,14 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	for _, path := range []string{"/:model", "/:model/:second", "/:model/:second/:third"} {
 		modelDetails.GET(path, s.ShowHandler)
 	}
-	r.POST("/v1/responses", s.withInferenceRequestLogging("/v1/responses", s.responsesCompactionMiddleware(), cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, middleware.ResponsesMiddleware(s.lookupThinking), s.ChatHandler)...)
+	r.POST("/v1/responses", s.withInferenceRequestLogging("/v1/responses", s.responsesCompactionMiddleware(), cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, s.chatAdapter(middleware.ResponsesMiddleware), s.ChatHandler)...)
 	r.POST("/v1/responses/compact", s.ResponsesCompactHandler)
 	// OpenAI-compatible audio endpoints
 	r.POST("/v1/audio/transcriptions", middleware.ShareChatPayload, middleware.TranscriptionMiddleware(), s.ChatHandler)
 	r.POST("/v1/audio/speech", s.SpeechHandler)
 
 	// Inference (Anthropic compatibility)
-	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, middleware.AnthropicMessagesMiddleware(s.lookupThinking), s.ChatHandler)...)
+	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, s.chatAdapter(middleware.AnthropicMessagesMiddleware), s.ChatHandler)...)
 
 	return r, nil
 }
@@ -3560,7 +3560,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		req.Runner = runner
 	}
 
-	m, err := s.getExistingModelForRunner(modelRef.Name.String(), req.Runner)
+	m, selection, err := s.chatModel(c, modelRef.Name, req.Runner)
 	if err != nil {
 		switch {
 		case errors.Is(err, os.ErrNotExist):
@@ -3682,8 +3682,14 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
-	modelCaps := m.Capabilities()
-	thinking := m.genericThinking(modelCaps)
+	var modelCaps []model.Capability
+	var thinking *model.Thinking
+	if selection != nil {
+		modelCaps, thinking = selection.caps, selection.thinking
+	} else {
+		modelCaps = m.Capabilities()
+		thinking = m.genericThinking(modelCaps)
+	}
 	if thinking == nil {
 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
