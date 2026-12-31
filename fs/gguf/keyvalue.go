@@ -23,6 +23,18 @@ func (v Value) Any() any {
 	return v.value
 }
 
+// ArrayLen returns the original GGUF array length even when the parser
+// skipped its contents. Scalars and missing values have no array length.
+func (v Value) ArrayLen() (int, bool) {
+	if a, ok := v.value.(skippedArray); ok {
+		return a.size, true
+	}
+	if a := reflect.ValueOf(v.value); a.Kind() == reflect.Slice {
+		return a.Len(), true
+	}
+	return 0, false
+}
+
 func value[T any](v Value, kinds ...reflect.Kind) (t T) {
 	if exact, ok := v.value.(T); ok {
 		return exact

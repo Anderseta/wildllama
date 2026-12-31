@@ -92,6 +92,17 @@ func TestReadFileMetadataSkipsLargeArrays(t *testing.T) {
 	if got := metadata.KeyValue("tokenizer.ggml.tokens").Strings(); got != nil {
 		t.Fatalf("tokens = %v, want omitted", got)
 	}
+	if n, ok := metadata.KeyValue("tokenizer.ggml.tokens").ArrayLen(); !ok || n != 3 {
+		t.Fatalf("omitted token count = %d, %t", n, ok)
+	}
+	if n, ok := metadata.KeyValue("attention.head_count").ArrayLen(); !ok || n != 2 {
+		t.Fatalf("retained layer count = %d, %t", n, ok)
+	}
+	for _, key := range []string{"missing", "tokenizer.ggml.model", "context_length"} {
+		if _, ok := metadata.KeyValue(key).ArrayLen(); ok {
+			t.Fatalf("%s has no array length", key)
+		}
+	}
 	if got := metadata.KeyValue("tokenizer.ggml.scores").Floats(); got != nil {
 		t.Fatalf("scores = %v, want omitted", got)
 	}

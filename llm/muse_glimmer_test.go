@@ -110,7 +110,7 @@ func TestMuseGlimmerDraftAndWindowPlan(t *testing.T) {
 	if other := plan.EstimateServerVRAM("", target, opts, 1); other.KV != expected+39*256*2*128*2 {
 		t.Fatalf("target batch leaked into DFlash-2 cache: %+v", other)
 	}
-	for _, kind := range []string{"draft-dflash", "draft-mtp", "draft-eagle3"} {
+	for _, kind := range []string{"draft-dflash", "draft-mtp", "draft-eagle3", "draft-simple"} {
 		opts.SpeculativeType = kind
 		if _, err := cfg.PrepareDraft(target, opts); err == nil {
 			t.Errorf("accepted %s", kind)

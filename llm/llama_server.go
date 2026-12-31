@@ -656,11 +656,14 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer, port *runne
 		if launch.modelArch != "qwen4exp" || !NativeRuntimeSupportsEnvironment(exe, launch.gpuLibs, "WILDLLAMA_QWEN4_LOOP") {
 			return nil, fmt.Errorf("Looped T3 requires a compatible Qwen4-35B-A3B model and native runner")
 		}
-		adapter := filepath.Join(envconfig.Models(), "mods", "qwen4-loop-t3.gguf")
-		if _, err := os.Stat(adapter); err != nil {
+		adapter, info, err := qwen4LoopFile()
+		if err != nil {
 			return nil, fmt.Errorf("Looped T3 adapter: %w", err)
 		}
 		childEnvs["WILDLLAMA_QWEN4_LOOP_FILE"] = adapter
+		if launch.handoff != nil {
+			launch.handoff.bindLoopAdapter(adapter, info)
+		}
 	}
 	launch.setBackendEnvironment(childEnvs)
 	if launch.handoff != nil {
@@ -1340,7 +1343,7 @@ func externalDraftType(f *gguf.Model) string {
 }
 
 func hasMTPDraft(f *gguf.Model) bool {
-	return HasEmbeddedMTP(f.KV(), f.Tensors())
+	return f != nil && HasEmbeddedMTP(f.KV(), f.Tensors())
 }
 
 // HasEmbeddedMTP checks GGUF metadata without loading weights.
@@ -1390,9 +1393,14 @@ func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (
 			return DraftPlan{}, fmt.Errorf("load draft model metadata: %w", err)
 		}
 		plan = DraftPlan{kind: externalDraftType(model), model: model}
-		// An explicit simple draft uses its own trunk even if the GGUF
-		// also contains optional MTP layers.
+		// A full model can use its own trunk even with optional MTP layers.
+		// Feature-conditioned heads need their native algorithm and cannot
+		// serve as independent draft models.
 		if mode == draftTypeSimple {
+			switch plan.kind {
+			case draftTypeDFlash, draftTypeDFlash2, draftTypeDSpark, draftTypeEagle3:
+				return DraftPlan{}, fmt.Errorf("%s cannot use a %s draft model", mode, plan.kind)
+			}
 			plan.kind = draftTypeSimple
 		}
 		if mode == draftTypeMTP && plan.kind != draftTypeMTP && hasMTPDraft(f) {
@@ -1418,6 +1426,11 @@ func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (
 	if mode == draftTypeDSpark && plan.kind != draftTypeDSpark {
 		return DraftPlan{}, fmt.Errorf("draft-dspark requires a separate DFlash GGUF with a Markov head")
 	}
+	if plan.kind == draftTypeDFlash && f != nil {
+		if err := validateDFlashBlockDraft(f.KV(), plan.model.KV(), opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] == "t3"); err != nil {
+			return DraftPlan{}, err
+		}
+	}
 	if config.DraftModelPath == "" {
 		if mode == draftTypeEagle3 || mode == draftTypeSimple {
 			return DraftPlan{}, fmt.Errorf("%s requires a separate DRAFT GGUF", mode)
@@ -1425,6 +1438,10 @@ func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (
 		if config.EnableMTP || hasMTPDraft(f) {
 			config.EnableMTP = true
 			plan.kind = draftTypeMTP
+		} else if mode == draftTypeMTP {
+			// appendDraftArgs forwards explicit modes even when the automatic
+			// plan is empty. Fail before allocating an unusable target context.
+			return DraftPlan{}, fmt.Errorf("draft-mtp requires an embedded MTP head or a separate matching DRAFT GGUF")
 		}
 	}
 	return plan, nil
@@ -1506,23 +1523,9 @@ func NewLlamaServerRunner(
 	// exist yet, upstream's clip loader sees un-translated Ollama tensors
 	// and aborts model load. So gate on an explicit allowlist that mirrors
 	// the compat layer's clip-side coverage in llama/compat/.
-	compatClipArches := map[string]bool{
-		"gemma3":          true,
-		"gemma4":          true,
-		"qwen35":          true,
-		"qwen35moe":       true,
-		"qwen25vl":        true,
-		"qwen3vl":         true,
-		"qwen3vlmoe":      true,
-		"mistral3":        true,
-		"deepseekocr":     true,
-		"glmocr":          true,
-		"llama4":          true,
-		"nemotron_h_omni": true,
-		// Add entries as llama/compat grows clip handlers.
-	}
-	if len(projectors) == 0 && compatClipArches[arch] && f.Tensors().HasPrefix("v.") {
+	if len(projectors) == 0 && InlineVisionProjectorType(arch) != "" && f.Tensors().HasPrefix("v.") {
 		projectors = []string{modelPath}
+		config.ContextShift = false
 	}
 	mmprojMemory, err := mmprojMemoryRequirement(modelPath, f, projectors)
 	if err != nil {

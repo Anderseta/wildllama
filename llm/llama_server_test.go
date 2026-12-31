@@ -3334,10 +3334,12 @@ func TestDraftRequiresMatchingAuxiliary(t *testing.T) {
 	header := gguftest.KV{"general.architecture": "dflash"}
 	df, _ := writeTestGGUF(t, header, []*gguftest.Tensor{testGGUFTensor("markov_w1.weight.extra", gguf.TensorTypeF32, []uint64{1})})
 	ds, _ := writeTestGGUF(t, header, []*gguftest.Tensor{testGGUFTensor("markov_w1.weight", gguf.TensorTypeF32, []uint64{1})})
+	eagle, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "eagle3"}, nil)
 	opts := api.DefaultOptions()
 	opts.DraftNumPredict = 2
 	for _, tc := range []struct{ path, mode string }{
 		{ds, draftTypeMTP}, {ds, draftTypeDFlash}, {ds, draftTypeEagle3}, {df, draftTypeDSpark},
+		{ds, draftTypeSimple}, {df, draftTypeSimple}, {eagle, draftTypeSimple},
 		{"", draftTypeDSpark}, {"", draftTypeEagle3}, {"", "draft-simple"},
 	} {
 		cfg := LlamaServerConfig{DraftModelPath: tc.path}
@@ -3385,6 +3387,27 @@ func TestResolveDraftConfigForProfileSwitch(t *testing.T) {
 	}
 	if kind, err := resolveDraftConfig(embedded, opts, &cfg); err != nil || kind != draftTypeMTP || !cfg.EnableMTP || cfg.DraftModelPath != "" || cfg.DraftRevision != "" {
 		t.Fatal("embedded MTP fallback", kind, err)
+	}
+}
+
+func TestExplicitMTPRequiresPredictionWeights(t *testing.T) {
+	meta := qwen4MemoryMetadata()
+	delete(meta, "qwen4exp.nextn_predict_layers")
+	target := loadTestGGUF(t, meta)
+	opts := api.DefaultOptions()
+	opts.DraftNumPredict, opts.SpeculativeType = 2, draftTypeMTP
+	cfg := LlamaServerConfig{}
+	if _, err := cfg.PrepareDraft(target, opts); err == nil || !strings.Contains(err.Error(), "draft-mtp") {
+		t.Fatalf("missing embedded head and no sidecar: %v", err)
+	}
+	opts.SpeculativeType = "auto"
+	if plan, err := cfg.PrepareDraft(target, opts); err != nil || plan.kind != "" || cfg.EnableMTP {
+		t.Fatalf("auto enabled missing MTP: %+v %v", plan, err)
+	}
+	opts.SpeculativeType = draftTypeMTP
+	cfg.DraftModelPath, _ = writeTestGGUF(t, qwen4MemoryMetadata(), nil)
+	if plan, err := cfg.PrepareDraft(target, opts); err != nil || plan.kind != draftTypeMTP || plan.model == nil {
+		t.Fatalf("failed to select Qwen4 sidecar: %+v %v", plan, err)
 	}
 }
 

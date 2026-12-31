@@ -33,6 +33,7 @@ type imageHandoffConfig struct {
 	directRestore   bool
 	checkpointProbe bool
 	checkpointAsync bool
+	loopDigest      func() ([32]byte, error)
 }
 
 func newImageHandoff(launch llamaServerLaunchConfig, unstableSplit bool) *imageHandoffConfig {
@@ -187,7 +188,15 @@ func (s *llamaServerRunner) imageKey() ([32]byte, nativeRuntimeFeatureIdentity, 
 	for _, gpu := range s.launch.gpus {
 		devices = append(devices, gpu.Library+"/"+gpu.ID)
 	}
-	data, err := json.Marshal([]any{config, s.launch.opts.Runner, args, env, devices})
+	fields := []any{config, s.launch.opts.Runner, args, env, devices}
+	if cfg := s.launch.handoff; cfg != nil && cfg.loopDigest != nil {
+		digest, err := cfg.loopDigest()
+		if err != nil {
+			return zero, id, err
+		}
+		fields = append(fields, digest)
+	}
+	data, err := json.Marshal(fields)
 	return sha256.Sum256(data), id, err
 }
 
