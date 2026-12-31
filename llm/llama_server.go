@@ -3545,6 +3545,14 @@ func encodeLlamaServerChatRequest(data *nativeChatRequest) (*bytes.Buffer, error
 	buffer := &bytes.Buffer{}
 	encoder := json.NewEncoder(buffer)
 	encoder.SetEscapeHTML(false)
+	if history, ok := data.Messages.(nativeTextHistory); ok {
+		header := *data
+		header.Messages = nil
+		if err := encoder.Encode(&header); err != nil {
+			return nil, err
+		}
+		return history.withOptions(buffer.Bytes())
+	}
 	if history, ok := data.Messages.(*nativeImageHistory); ok {
 		header := *data
 		header.Messages = history.messages
@@ -3662,8 +3670,17 @@ type nativeChatMessage[C any] struct {
 // Only multimodal conversations need a union of strings and content arrays.
 // In text and tool histories, avoid reflection and boxing for every turn.
 func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, error) {
+	plain := len(messages) >= 32
+	textBytes := 0
 	for i := range messages {
-		if len(messages[i].Images) != 0 {
+		m := &messages[i]
+		if len(m.ToolCalls) != 0 {
+			plain = false
+		}
+		if plain {
+			textBytes += len(m.Role) + len(m.Content) + len(m.Thinking) + len(m.ToolName) + len(m.ToolCallID)
+		}
+		if len(m.Images) != 0 {
 			mixed := make([]nativeChatMessage[any], len(messages))
 			var images [][]byte
 			for j := range messages {
@@ -3678,6 +3695,11 @@ func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, er
 			}
 			return mixed, nil
 		}
+	}
+	// The copied structs dominate for many short turns. For large documents
+	// and code prefer encoding/json's reusable scratch and exact-size copy.
+	if plain && textBytes <= 128*len(messages) {
+		return nativeTextHistory(messages), nil
 	}
 	text := make([]nativeChatMessage[string], len(messages))
 	for i := range messages {

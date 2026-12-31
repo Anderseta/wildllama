@@ -107,6 +107,69 @@ func TestNativeChatTextAndMixedHistoryWire(t *testing.T) {
 	}
 }
 
+func TestNativeChatLongTextWire(t *testing.T) {
+	const marker = `,"messages":null,"n_predict":123,`
+	history := make([]api.Message, 256)
+	for i := range history {
+		history[i] = api.Message{
+			Role:     []string{"user", "assistant", "system", "tool"}[i%4],
+			Content:  marker + "x\t\"\\\r\nação <&> 🙂" + string([]byte{byte(i)}) + "fim",
+			Thinking: "reason\n\"<>&",
+		}
+	}
+	history[1].ToolName = "name\u2028"
+	history[2].ToolCallID = "call\u2029"
+	history[3].Role = "role\"\\\t"
+	history[4].Content = ""
+	history[5].Thinking = "a\ufffdb"
+	args := api.NewToolCallFunctionArguments()
+	args.Set("arg", "olá")
+	for _, mode := range []string{"text", "tools", "media"} {
+		if mode == "tools" {
+			history[253].ToolCalls = []api.ToolCall{{Function: api.ToolCallFunction{Name: "read", Arguments: args}}}
+		}
+		if mode == "media" {
+			history[253].ToolCalls = nil
+			history[252].Images = []api.ImageData{{1, 2, 3}}
+		}
+		body, err := (&llamaServerRunner{}).llamaServerChatRequest(ChatRequest{
+			Messages: history, Think: &api.ThinkValue{Value: marker},
+			Format: json.RawMessage(`{"properties":{},"messages":null,"n_predict":123}`),
+		}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body.CountTokens = true
+		ref := *body
+		want := make([]nativeChatMessage[any], len(history))
+		for i := range history {
+			want[i], err = llamaServerChatMessage(&history[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		ref.Messages = want
+		var expected bytes.Buffer
+		enc := json.NewEncoder(&expected)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(&ref); err != nil {
+			t.Fatal(err)
+		}
+		wire, err := encodeLlamaServerChatRequest(body)
+		if err != nil || !bytes.Equal(wire.Bytes(), expected.Bytes()) {
+			t.Fatalf("%s history differs from typed wire: %v", mode, err)
+		}
+		direct, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reference, err := json.Marshal(&ref)
+		if err != nil || !bytes.Equal(direct, reference) {
+			t.Fatalf("%s history differs under json.Marshal: %v", mode, err)
+		}
+	}
+}
+
 func TestNativeChatLargeImageWire(t *testing.T) {
 	// Use the same marker in untrusted text, arguments and raw JSON. Include
 	// both sides of the size threshold and all three base64 padding cases.
