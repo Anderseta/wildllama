@@ -199,7 +199,7 @@ func splitNativeMedia(prompt any) (any, [][]byte) {
 		for _, data := range p.MultimodalData {
 			size += len(data)
 			// Avoid copying a much longer text prompt for a small attachment.
-			if size >= 4096 && size >= len(p.PromptString) {
+			if size >= deferredMediaSize && size >= len(p.PromptString) {
 				media := p.MultimodalData
 				p.MultimodalData = nil
 				return p, media
@@ -207,6 +207,34 @@ func splitNativeMedia(prompt any) (any, [][]byte) {
 		}
 	}
 	return prompt, nil
+}
+
+const deferredMediaSize = 4096
+
+// During one encoding, repeated attachments can copy an earlier base64
+// span from the same wire buffer. Keep only a few source views and offsets.
+// Every occurrence still gets its own bytes and its own position on the wire.
+type nativeMediaEncoder struct {
+	recent [4]struct {
+		source []byte
+		offset int
+	}
+	next int
+}
+
+func (e *nativeMediaEncoder) appendBase64(wire, data []byte) []byte {
+	if len(data) >= deferredMediaSize {
+		for _, prev := range e.recent {
+			if bytes.Equal(data, prev.source) {
+				end := prev.offset + base64.StdEncoding.EncodedLen(len(data))
+				return append(wire, wire[prev.offset:end]...)
+			}
+		}
+		e.recent[e.next].source = data
+		e.recent[e.next].offset = len(wire)
+		e.next = (e.next + 1) % len(e.recent)
+	}
+	return base64.StdEncoding.AppendEncode(wire, data)
 }
 
 func encodeNativeMedia(header []byte, media [][]byte) ([]byte, error) {
@@ -229,6 +257,7 @@ func encodeNativeMedia(header []byte, media [][]byte) ([]byte, error) {
 	wire = append(wire, head...)
 	wire = append(wire, key...)
 	wire = append(wire, '[')
+	var enc nativeMediaEncoder
 	for i, data := range media {
 		if i != 0 {
 			wire = append(wire, ',')
@@ -238,39 +267,64 @@ func encodeNativeMedia(header []byte, media [][]byte) ([]byte, error) {
 			continue
 		}
 		wire = append(wire, '"')
-		wire = base64.StdEncoding.AppendEncode(wire, data)
+		wire = enc.appendBase64(wire, data)
 		wire = append(wire, '"')
 	}
 	wire = append(wire, ']')
 	return append(wire, tail...), nil
 }
 
-// Encode large images directly into the final wire body. The JSON encoder
-// handles all text and MIME prefixes, but need not copy or escape base64.
-type nativeImageHistory struct {
-	messages []nativeChatMessage[any]
-	images   [][]byte
+type nativeChatAttachment struct {
+	data  []byte
+	audio bool
 }
 
-func (h *nativeImageHistory) MarshalJSON() ([]byte, error) {
+// Encode large attachments directly into the final wire body. The JSON
+// encoder handles text, audio formats and image MIME prefixes.
+type nativeMediaHistory struct {
+	messages []nativeChatMessage[any]
+	media    []nativeChatAttachment
+}
+
+func (h *nativeMediaHistory) MarshalJSON() ([]byte, error) {
 	header, err := json.Marshal(h.messages)
 	if err != nil {
 		return nil, err
 	}
-	return h.withImages(header)
+	return h.withMedia(header)
 }
 
-func (h *nativeImageHistory) withImages(header []byte) ([]byte, error) {
+func (h *nativeMediaHistory) withMedia(header []byte) ([]byte, error) {
 	size := len(header)
-	for _, data := range h.images {
-		size += 1 + base64.StdEncoding.EncodedLen(len(data))
+	for _, part := range h.media {
+		size += base64.StdEncoding.EncodedLen(len(part.data))
+		if part.audio {
+			size += 2 - len("null") // quoted data replaces null
+		} else {
+			size++ // comma in the data URL
+		}
 	}
 	wire := make([]byte, 0, size)
-	// Only deferred URLs omit the comma. The raw closing quotes and keys
-	// cannot occur inside escaped text or tool arguments. Arbitrary JSON
-	// (schema and tool definitions) always follows the typed message list.
+	// Only deferred media has a null audio payload or a data URL without
+	// its comma. Escaped text and tool arguments cannot contain these raw
+	// keys. Arbitrary JSON schemas always follow the typed message list.
 	const marker = `;base64"},"type":"image_url"}`
-	for _, data := range h.images {
+	const audio = `"input_audio":{"data":`
+	var enc nativeMediaEncoder
+	for _, part := range h.media {
+		if part.audio {
+			head, tail, ok := bytes.Cut(header, []byte(audio+"null"))
+			if !ok {
+				return nil, errors.New("missing native chat audio data")
+			}
+			wire = append(wire, head...)
+			wire = append(wire, audio...)
+			wire = append(wire, '"')
+			wire = enc.appendBase64(wire, part.data)
+			wire = append(wire, '"')
+			header = tail
+			continue
+		}
 		pos := bytes.Index(header, []byte(marker))
 		if pos < 0 {
 			return nil, errors.New("missing native chat image URL")
@@ -278,7 +332,7 @@ func (h *nativeImageHistory) withImages(header []byte) ([]byte, error) {
 		pos += len(";base64")
 		wire = append(wire, header[:pos]...)
 		wire = append(wire, ',')
-		wire = base64.StdEncoding.AppendEncode(wire, data)
+		wire = enc.appendBase64(wire, part.data)
 		header = header[pos:]
 	}
 	return append(wire, header...), nil

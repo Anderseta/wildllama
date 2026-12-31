@@ -3764,13 +3764,13 @@ func encodeLlamaServerChatRequest(data *nativeChatRequest) (*bytes.Buffer, error
 		}
 		return history.withOptions(buffer.Bytes())
 	}
-	if history, ok := data.Messages.(*nativeImageHistory); ok {
+	if history, ok := data.Messages.(*nativeMediaHistory); ok {
 		header := *data
 		header.Messages = history.messages
 		if err := encoder.Encode(&header); err != nil {
 			return nil, err
 		}
-		wire, err := history.withImages(buffer.Bytes())
+		wire, err := history.withMedia(buffer.Bytes())
 		return bytes.NewBuffer(wire), err
 	}
 	return buffer, encoder.Encode(data)
@@ -3895,16 +3895,16 @@ func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, er
 		}
 		if len(m.Images) != 0 {
 			mixed := make([]nativeChatMessage[any], len(messages))
-			var images [][]byte
+			var media []nativeChatAttachment
 			for j := range messages {
-				entry, err := chatMessageWithMedia(&messages[j], &images, reuse, &tools)
+				entry, err := chatMessageWithMedia(&messages[j], &media, reuse, &tools)
 				if err != nil {
 					return nil, err
 				}
 				mixed[j] = entry
 			}
-			if len(images) != 0 {
-				return &nativeImageHistory{mixed, images}, nil
+			if len(media) != 0 {
+				return &nativeMediaHistory{mixed, media}, nil
 			}
 			return mixed, nil
 		}
@@ -3958,7 +3958,7 @@ func llamaServerChatMessage(msg *api.Message) (nativeChatMessage[any], error) {
 	return chatMessageWithMedia(msg, nil, nil, &tools)
 }
 
-func chatMessageWithMedia(msg *api.Message, images *[][]byte, reuse *nativeMediaReuse, tools **nativeToolEncoder) (nativeChatMessage[any], error) {
+func chatMessageWithMedia(msg *api.Message, media *[]nativeChatAttachment, reuse *nativeMediaReuse, tools **nativeToolEncoder) (nativeChatMessage[any], error) {
 	converted, err := chatMessageWithContent[any](msg, &msg.Content, tools)
 	if err != nil || len(msg.Images) == 0 {
 		return converted, err
@@ -3969,9 +3969,15 @@ func chatMessageWithMedia(msg *api.Message, images *[][]byte, reuse *nativeMedia
 		parts = append(parts, nativeChatContentPart{Text: msg.Content, Type: "text"})
 	}
 	for _, data := range msg.Images {
-		part, err := llamaServerChatMediaPart(data, images, reuse)
+		part, err := llamaServerChatMediaPart(data, media, reuse)
 		if err != nil {
 			return nativeChatMessage[any]{}, err
+		}
+		// A single audio input is already encoded efficiently by encoding/json.
+		// Defer it only when it can share framing with other attachments.
+		if part.InputAudio != nil && media != nil && len(data) >= deferredMediaSize && (len(msg.Images) > 1 || len(*media) != 0) {
+			*media = append(*media, nativeChatAttachment{data: data, audio: true})
+			part.InputAudio.Data = nil
 		}
 		parts = append(parts, part)
 	}
@@ -3995,7 +4001,7 @@ type nativeChatInputAudio struct {
 	Format string `json:"format"`
 }
 
-func llamaServerChatMediaPart(data []byte, images *[][]byte, reuse *nativeMediaReuse) (nativeChatContentPart, error) {
+func llamaServerChatMediaPart(data []byte, media *[]nativeChatAttachment, reuse *nativeMediaReuse) (nativeChatContentPart, error) {
 	if format, ok := AudioFormat(data); ok {
 		return nativeChatContentPart{Type: "input_audio", InputAudio: &nativeChatInputAudio{Data: data, Format: format}}, nil
 	}
@@ -4008,8 +4014,8 @@ func llamaServerChatMediaPart(data []byte, images *[][]byte, reuse *nativeMediaR
 	if !strings.HasPrefix(mime, "image/") {
 		mime = "image/jpeg"
 	}
-	if images != nil && len(data) >= 4096 {
-		*images = append(*images, data)
+	if media != nil && len(data) >= deferredMediaSize {
+		*media = append(*media, nativeChatAttachment{data: data})
 		return nativeChatContentPart{Type: "image_url", ImageURL: &nativeChatImageURL{URL: "data:" + mime + ";base64"}}, nil
 	}
 	return nativeChatContentPart{Type: "image_url", ImageURL: &nativeChatImageURL{URL: imageDataURL(mime, data)}}, nil
