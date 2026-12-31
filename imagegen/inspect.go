@@ -41,6 +41,48 @@ func rememberInspection(key inspectionKey, value LocalInspection) {
 	inspections.order = append(inspections.order, key)
 }
 
+type embeddedVision struct{ patch, merger bool }
+
+// Ignore biases, quantization sidecars and LoRA factors that mention these
+// layers but cannot replace the actual weights of an embedded vision tower.
+func (v *embeddedVision) observe(name string) {
+	if v.patch && v.merger {
+		return
+	}
+	switch {
+	case strings.HasPrefix(name, "visual."):
+		name = strings.TrimPrefix(name, "visual.")
+	default:
+		var ok bool
+		if _, name, ok = strings.Cut(name, ".visual."); !ok {
+			return
+		}
+	}
+	switch strings.TrimSuffix(name, ".weight") {
+	case "patch_embed", "patch_embed.proj":
+		v.patch = true
+	case "merger.linear_fc2", "merger.mlp.2":
+		v.merger = true
+	}
+}
+
+// A factor's partner name is meaningful only for the down (A) projection.
+func loRAFactor(name string, moss bool) (partner string, up bool) {
+	switch {
+	case strings.HasSuffix(name, ".lora_A.default.weight"):
+		return strings.TrimSuffix(name, ".lora_A.default.weight") + ".lora_B.default.weight", false
+	case strings.HasSuffix(name, ".lora_A.weight"):
+		return strings.TrimSuffix(name, ".lora_A.weight") + ".lora_B.weight", false
+	case strings.HasSuffix(name, ".lora_down.weight"):
+		return strings.TrimSuffix(name, ".lora_down.weight") + ".lora_up.weight", false
+	case moss && strings.HasSuffix(name, ".lora_A"):
+		return strings.TrimSuffix(name, ".lora_A") + ".lora_B", false
+	case strings.HasSuffix(name, ".lora_B.default.weight"), strings.HasSuffix(name, ".lora_B.weight"), strings.HasSuffix(name, ".lora_up.weight"), moss && strings.HasSuffix(name, ".lora_B"):
+		return "", true
+	}
+	return "", false
+}
+
 // InspectLocalComponent reads bounded headers and tiny quantization metadata,
 // never tensor weight payloads. Compatibility describes the pinned runner's
 // recognized storage/key layout, not an empirical full-model generation test.
@@ -94,7 +136,12 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 		if err != nil {
 			return result, fmt.Errorf("invalid image GGUF metadata: %w", err)
 		}
-		if metadata.NumTensors() == 0 || metadata.Uint("split.count") > 1 {
+		parts, err := metadata.SplitCount()
+		if err != nil {
+			result.Hint = "Invalid GGUF image component: " + err.Error()
+			return result, nil
+		}
+		if metadata.NumTensors() == 0 || parts > 1 {
 			result.Hint = "Expected a complete single-file GGUF image component"
 			return result, nil
 		}
@@ -107,16 +154,15 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 			result.Hint = "A GGUF adapter cannot be used as a base image component"
 			return result, nil
 		}
-		patch, merger := false, false
+		var vision embeddedVision
 		for name, storage := range metadata.TensorTypes() {
 			result.TensorCount++
 			result.DTypes[storage.String()]++
-			if strings.Contains(name, "visual.") {
-				patch = patch || strings.Contains(name, "patch_embed")
-				merger = merger || strings.Contains(name, "merger.linear_fc2") || strings.Contains(name, "merger.mlp.2")
+			if role == "text_encoder" {
+				vision.observe(name)
 			}
 		}
-		result.SupportsEditing = role == "text_encoder" && patch && merger
+		result.SupportsEditing = vision.patch && vision.merger
 		result.Compatibility = "supported"
 		result.Hint = "GGUF container recognized; the runner validates architecture and tensor shapes when used"
 		return result, nil
@@ -140,22 +186,29 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 	if len(tensors) > 65536 {
 		return result, errors.New("too many safetensors metadata entries")
 	}
-	for _, tensor := range tensors {
-		result.DTypes[tensor.Dtype]++
-		result.TensorCount++
-	}
 	if len(tensors) == 0 {
 		return result, errors.New("safetensors contains no tensors")
 	}
-	if role == "text_encoder" {
-		patch, merger := false, false
-		for name := range tensors {
-			if strings.Contains(name, "visual.") {
-				patch = patch || strings.Contains(name, "patch_embed")
-				merger = merger || strings.Contains(name, "merger.linear_fc2") || strings.Contains(name, "merger.mlp.2")
+	var vision embeddedVision
+	var factors, other bool
+	for name, tensor := range tensors {
+		result.DTypes[tensor.Dtype]++
+		result.TensorCount++
+		if role == "text_encoder" {
+			vision.observe(name)
+		}
+		if role != "lora" && !other && !strings.HasSuffix(name, ".alpha") {
+			partner, up := loRAFactor(name, true)
+			if partner != "" || up {
+				factors = true
+			} else {
+				other = true
 			}
 		}
-		result.SupportsEditing = patch && merger
+	}
+	if factors && !other {
+		result.Hint = "A safetensors LoRA cannot be used as a base image component"
+		return result, nil
 	}
 	formats := map[string]bool{}
 	for name, tensor := range tensors {
@@ -225,20 +278,11 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 			mossConfig.Format == "moss-edit-lora" && mossConfig.Version == 1 && len(mossConfig.Modules) > 0
 		pairs, up := 0, 0
 		for name, a := range tensors {
-			var bName string
-			switch {
-			case strings.HasSuffix(name, ".lora_A.default.weight"):
-				bName = strings.TrimSuffix(name, ".lora_A.default.weight") + ".lora_B.default.weight"
-			case strings.HasSuffix(name, ".lora_A.weight"):
-				bName = strings.TrimSuffix(name, ".lora_A.weight") + ".lora_B.weight"
-			case strings.HasSuffix(name, ".lora_down.weight"):
-				bName = strings.TrimSuffix(name, ".lora_down.weight") + ".lora_up.weight"
-			case result.MOSSEdit && strings.HasSuffix(name, ".lora_A"):
-				bName = strings.TrimSuffix(name, ".lora_A") + ".lora_B"
-			case strings.HasSuffix(name, ".lora_B.default.weight"), strings.HasSuffix(name, ".lora_B.weight"), strings.HasSuffix(name, ".lora_up.weight"), result.MOSSEdit && strings.HasSuffix(name, ".lora_B"):
+			bName, isUp := loRAFactor(name, result.MOSSEdit)
+			if isUp {
 				up++
-				continue
-			default:
+			}
+			if bName == "" {
 				continue
 			}
 			b, ok := tensors[bName]
@@ -263,6 +307,7 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 		return result, nil
 	}
 	result.Format = "safetensors"
+	result.SupportsEditing = vision.patch && vision.merger
 	for _, name := range []string{"FP8", "INT8 ConvRot", "INT8 tensorwise"} {
 		if formats[name] {
 			result.Format += " · " + name

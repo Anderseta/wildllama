@@ -455,6 +455,9 @@ func (s RunnerStatus) validateImageInputs(p Profile, r Request) error {
 			if err != nil {
 				return err
 			}
+			if inspection.Compatibility != "supported" {
+				return errors.New("shared encoder: " + inspection.Hint)
+			}
 			if !inspection.SupportsEditing {
 				return errors.New("the shared encoder file has no recognized embedded vision tower")
 			}

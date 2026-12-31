@@ -196,4 +196,53 @@ func TestMiniMaxVideoEncoderFallbackAndCancellation(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, paths)
 	require.NoFileExists(t, target)
+
+	// The configured path may itself be the default location. A stale
+	// managed file must not hide an intact image pipeline's encoder.
+	putModel(t, target, data)
+	paths, err = install(t.Context(), target, nil)
+	require.NoError(t, err)
+	require.Equal(t, shared, paths[c.Role])
+	unchanged, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, data, unchanged)
+	require.NoError(t, os.Remove(shared))
+	paths, err = install(t.Context(), target, nil)
+	require.ErrorIs(t, err, errComponentChecksum)
+	require.Nil(t, paths)
+}
+
+func TestMiniMaxVideoPackageRejectsLateReplacement(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("managed=%v", managed), func(t *testing.T) {
+			root := t.TempDir()
+			data := modelBytes()
+			first := miniMaxVideoEncoder()
+			first.Size, first.SHA256 = int64(len(data)), digest(data)
+			second := first
+			second.Role, second.Filename = "vae", "vae.gguf"
+			path := SharedMiniMaxEncoder(root)
+			if managed {
+				path = VideoComponentPath(root, MiniMaxTinyPackageID, first)
+			}
+			putModel(t, path, data)
+			putModel(t, VideoComponentPath(root, MiniMaxTinyPackageID, second), data)
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			replaced := false
+			paths, err := downloadVideoPackage(t.Context(), root, MiniMaxTinyPackageID, nil,
+				[]Component{first, second}, http.DefaultClient, "", func(p DownloadProgress) {
+					if p.Role == second.Role && p.Phase == "completed" {
+						data[200] ^= 1
+						putModel(t, path+".new", data)
+						require.NoError(t, os.Chtimes(path+".new", info.ModTime(), info.ModTime()))
+						require.NoError(t, os.Rename(path+".new", path))
+						replaced = true
+					}
+				})
+			require.True(t, replaced)
+			require.ErrorContains(t, err, "changed after verification")
+			require.Nil(t, paths)
+		})
+	}
 }

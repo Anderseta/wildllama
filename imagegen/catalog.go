@@ -164,6 +164,8 @@ func readBundle(path string) (Bundle, error) {
 
 func bindProfile(b *Bundle) {
 	b.Profile.ModelID = b.ID
+	embedded := b.Profile.VisionEncoder != "" && sameComponentPath(b.Profile.VisionEncoder, b.Profile.TextEncoder)
+	explicitVision := false
 	for i := range b.Profile.LoRAs {
 		if b.Profile.LoRAs[i].Path != "" && !filepath.IsAbs(b.Profile.LoRAs[i].Path) {
 			b.Profile.LoRAs[i].Path = filepath.Join(b.Directory, b.Profile.LoRAs[i].Path)
@@ -178,13 +180,16 @@ func bindProfile(b *Bundle) {
 		case "vae":
 			b.Profile.VAE = c.Path
 		case "vision_encoder":
+			explicitVision = true
 			b.Profile.VisionEncoder = c.Path
 		case "tokenizer":
 			b.Profile.Tokenizer = c.Path
 		}
 	}
-	// This pinned encoder contains its vision tower; never download or load it twice.
-	if (b.RecipeID == MiniMaxH3RecipeID || b.RecipeID == OmniFP8RecipeID) && b.Profile.VisionEncoder == "" {
+	// Follow a relocated text encoder if the old profile used its embedded
+	// tower. An explicitly listed standalone projector always takes priority.
+	integratedRecipe := b.RecipeID == MiniMaxH3RecipeID || b.RecipeID == OmniFP8RecipeID
+	if !explicitVision && (embedded || b.Profile.VisionEncoder == "" && integratedRecipe) {
 		b.Profile.VisionEncoder = b.Profile.TextEncoder
 	}
 }
@@ -308,6 +313,25 @@ func reserveBundle(directory string) (func(), error) {
 	return func() { bundleWriters.Delete(key) }, nil
 }
 
+func snapshotModelComponent(path string) (videoFileSnapshot, error) {
+	// Check before opening a path that could have been replaced by a FIFO.
+	if info, err := os.Stat(path); err != nil {
+		return videoFileSnapshot{}, err
+	} else if !info.Mode().IsRegular() {
+		return videoFileSnapshot{}, errors.New("expected a regular model component")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return videoFileSnapshot{}, err
+	}
+	defer f.Close()
+	snap, err := snapshotOpenVideo(f)
+	if err == nil && !snap.info.Mode().IsRegular() {
+		return videoFileSnapshot{}, errors.New("expected a regular model component")
+	}
+	return snap, err
+}
+
 // ImportLocal validates an explicit bundle manifest and registers immutable
 // component references. Existing large weights are not copied or moved.
 func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, error) {
@@ -325,27 +349,40 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 	if err != nil {
 		return b, err
 	}
+	checked := make([]videoFileSnapshot, len(b.Components))
+	verified := make(map[string]videoFileSnapshot)
 	for i := range b.Components {
 		c := &b.Components[i]
 		if err := ctx.Err(); err != nil {
 			return b, err
 		}
-		if err := validateBundleComponent(*c); err != nil {
+		snap, err := snapshotModelComponent(c.Path)
+		if err == nil {
+			err = validateBundleComponent(*c)
+		}
+		if err != nil {
 			if c.Required {
 				return b, fmt.Errorf("%s: %w", c.Role, err)
 			}
 			continue
 		}
+		if c.Size < 0 || c.Size > 0 && c.Size != snap.info.Size() {
+			return b, fmt.Errorf("%s: component size mismatch", c.Role)
+		}
+		c.Size = snap.info.Size()
 		if c.SHA256 != "" {
-			if err := VerifyComponentFile(ctx, c.Path, c.Size, c.SHA256, nil); err != nil {
-				return b, fmt.Errorf("%s: %w", c.Role, err)
+			// Embedded vision often lists the exact same multi-GB file for
+			// both roles. Reuse a digest only within this import and only
+			// for a stable identity with the same declared hash.
+			key := strings.ToLower(c.SHA256)
+			if prev, ok := verified[key]; !ok || prev.stamp == "" || !prev.same(snap) || !conditioningStampCanReuse(snap.stamp) {
+				if err := VerifyComponentFile(ctx, c.Path, c.Size, c.SHA256, nil); err != nil {
+					return b, fmt.Errorf("%s: %w", c.Role, err)
+				}
+				verified[key] = snap
 			}
 		}
-		info, err := os.Stat(c.Path)
-		if err != nil {
-			return b, err
-		}
-		c.Size = info.Size()
+		checked[i] = snap
 	}
 	directory := filepath.Join(modelsDir, b.ID)
 	if err := validateWritePath(directory); err != nil {
@@ -379,6 +416,15 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 	b.Directory = directory
 	// Imported components are verified above and need no sidecars.
 	refreshBundleState(&b, false)
+	for i, c := range b.Components {
+		if checked[i].info == nil && !c.Ready {
+			continue // Unavailable optional projector.
+		}
+		current, err := snapshotModelComponent(c.Path)
+		if !c.Ready || err != nil || !checked[i].same(current) {
+			return b, fmt.Errorf("%s: component changed during import", c.Role)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return b, err
 	}

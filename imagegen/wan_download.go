@@ -252,6 +252,7 @@ func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, conf
 		return nil, err
 	}
 	paths := make(map[string]string, len(components))
+	reused := make(map[string]videoFileSnapshot)
 	for i, c := range components {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -263,13 +264,25 @@ func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, conf
 				progress(p)
 			}
 		}
+		var targetErr error
 		for _, existing := range videoComponentCandidates(modelsDir, packageID, c, configured[c.Role], target) {
-			info, err := os.Stat(existing)
-			if err != nil || !info.Mode().IsRegular() || info.Size() != c.Size {
+			snap, err := snapshotModelComponent(existing)
+			if err != nil || snap.info.Size() != c.Size {
 				continue
 			}
 			if sameComponentPath(existing, target) {
-				break // downloadComponent also records verification for managed files.
+				// A configured managed encoder can have the expected size but
+				// the wrong hash. Still try the shared H3 image encoder, without
+				// overwriting the suspect file or hashing it twice.
+				targetErr = downloadComponent(ctx, client, base, InstalledComponent{Component: c, Path: target}, report)
+				if targetErr != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					continue
+				}
+				paths[c.Role] = target
+				break
 			}
 			candidate := InstalledComponent{Component: c, Path: existing}
 			if validateBundleComponent(candidate) != nil {
@@ -293,15 +306,35 @@ func downloadVideoPackage(ctx context.Context, modelsDir, packageID string, conf
 				return nil, err
 			}
 			paths[c.Role] = existing
+			reused[c.Role] = snap
 			break
 		}
 		if paths[c.Role] != "" {
 			continue
 		}
+		if targetErr != nil {
+			return nil, fmt.Errorf("%s: %w", filepath.Base(c.Filename), targetErr)
+		}
 		if err := downloadComponent(ctx, client, base, InstalledComponent{Component: c, Path: target}, report); err != nil {
 			return nil, fmt.Errorf("%s: %w", filepath.Base(c.Filename), err)
 		}
 		paths[c.Role] = target
+	}
+	// An earlier file can move or change during a later multi-GB transfer.
+	// Check the verified identity again without re-reading any weights.
+	for _, c := range components {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		path := paths[c.Role]
+		if snap, ok := reused[c.Role]; ok {
+			if current, err := snapshotModelComponent(path); err == nil && snap.same(current) {
+				continue
+			}
+		} else if (InstalledComponent{Component: c, Path: path}).RecordedDownload() {
+			continue
+		}
+		return nil, fmt.Errorf("%s: video component changed after verification", filepath.Base(c.Filename))
 	}
 	return paths, nil
 }
