@@ -4230,7 +4230,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			return nil, nil, err
 		}
 	}
-	historySizer := promptSizer{allowMediaWindows: !hasMediaCounter}
+	historySizer := promptSizer{allowMediaWindows: !hasMediaCounter, media: mediaBudget}
 	currMsgIdx, err := historySizer.fittingStart(ctx, req.Messages, opts.NumCtx, func(valid []bool) int {
 		limit := historySizer.monotonicLimit(m, req.Messages, true, valid)
 		if limit >= 0 && hasMediaCounter && len(req.Messages[limit].Images) != 0 {

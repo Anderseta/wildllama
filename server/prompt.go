@@ -61,7 +61,7 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 		}
 		var scratch []api.Message
 		var keepFit bool
-		sizer := promptSizer{allowMediaWindows: true}
+		sizer := promptSizer{allowMediaWindows: true, media: budget}
 		currMsgIdx, err = sizer.fittingStart(ctx, msgs, opts.NumCtx, func(valid []bool) int {
 			return sizer.monotonicLimit(m, msgs, false, valid)
 		}, func(i int) (int, error) {

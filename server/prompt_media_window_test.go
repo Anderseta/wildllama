@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"slices"
 	"testing"
@@ -124,6 +125,91 @@ func TestPromptMediaWindowsStopOnCounterError(t *testing.T) {
 	_, _, err := chatPrompt(t.Context(), m, count, opts, msgs, nil, nil, true)
 	if !errors.Is(err, stop) || calls != 4 {
 		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
+func imageToolHistory(t testing.TB) (*Model, []api.Message) {
+	t.Helper()
+	m, msgs := windowHistory(t, 24, true, true)
+	m.projectorMetadata = projectorModel("qwen2vl", nil).projectorMetadata
+	image := budgetPNG(t, 3584, 2)
+	for i := range msgs {
+		switch msgs[i].Role {
+		case "user":
+			msgs[i].Images = []api.ImageData{image}
+		case "tool":
+			msgs[i].Content = "ok"
+		}
+	}
+	return m, msgs
+}
+
+func TestPromptMediaAdmission(t *testing.T) {
+	m, msgs := imageToolHistory(t)
+	media, err := estimateChatMedia(t.Context(), m, msgs, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A zero text count must allow an exact media-only fit, including
+	// the tool group immediately after the last discarded picture.
+	cut := len(msgs) - 6
+	opts := &api.Options{Runner: api.Runner{NumCtx: media.at(cut)}}
+	want := promptMessagesFrom(msgs, cut)
+	rendered, err := renderPrompt(m, want, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	count := func(context.Context, string) (int, error) { calls++; return 0, nil }
+	got, images, err := chatPrompt(t.Context(), m, count, opts, msgs, nil, nil, true)
+	if err != nil || got != rendered || len(images) != 2 || calls != 2 {
+		t.Fatalf("exact media fit: calls=%d images=%d err=%v", calls, len(images), err)
+	}
+	// If even the newest picture is too large, still count the last
+	// legal candidate and retain the pinned instructions.
+	opts.NumCtx = media.at(len(msgs)-1) - 1
+	r := &windowSizingRunner{model: m}
+	selected, _, err := truncateNativeChatMessages(t.Context(), m, r, opts, &llm.ChatRequest{Messages: msgs}, true, "", nil)
+	if err != nil || !reflect.DeepEqual(selected, promptMessagesFrom(msgs, len(msgs)-1)) || r.calls != 2 {
+		t.Fatalf("oversized final image: calls=%d selected=%d err=%v", r.calls, len(selected), err)
+	}
+}
+
+func BenchmarkPromptMediaAdmission(b *testing.B) {
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	b.Cleanup(func() { slog.SetDefault(previous) })
+	m, msgs := imageToolHistory(b)
+	media, err := estimateChatMedia(b.Context(), m, msgs, false, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cut  int
+	}{{"recent", len(msgs) - 4}, {"half", 37}, {"fits", 0}} {
+		b.Run(tc.name, func(b *testing.B) {
+			want := promptMessagesFrom(msgs, tc.cut)
+			p, err := renderPrompt(m, want, nil, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			opts := &api.Options{Runner: api.Runner{NumCtx: len(p) + media.at(tc.cut)}}
+			r := &windowSizingRunner{model: m}
+			req := &llm.ChatRequest{Messages: msgs}
+			var got []api.Message
+			b.ReportAllocs()
+			for b.Loop() {
+				got, _, err = truncateNativeChatMessages(b.Context(), m, r, opts, req, true, "", nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			if !reflect.DeepEqual(got, want) {
+				b.Fatal("wrong retained history")
+			}
+			b.ReportMetric(float64(r.calls)/float64(b.N), "probes/op")
+		})
 	}
 }
 

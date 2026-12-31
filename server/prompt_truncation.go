@@ -273,6 +273,7 @@ func (s *promptArgumentSize) add(v any, depth int) {
 // and tools with no arguments need no scratch allocation.
 type promptSizer struct {
 	args              *promptArgumentSize
+	media             chatMediaBudget
 	retainThinking    bool
 	allowMediaWindows bool
 	splitMedia        bool
@@ -404,6 +405,14 @@ func (sizer *promptSizer) fittingStart(ctx context.Context, messages []api.Messa
 		return size, err
 	}
 	next := 1
+	if sizer.splitMedia && monotonicLimit > 0 && len(starts) > 2 && sizer.media.at(0) > budget {
+		// Text counts need not be monotonic across image boundaries, but
+		// the retained media cost can only decrease. Skip cuts that cannot
+		// fit even with zero text. Always probe the final legal fallback.
+		next = sort.Search(len(starts), func(i int) bool {
+			return i == len(starts)-1 || starts[i] >= monotonicLimit || sizer.media.at(starts[i]) <= budget
+		})
+	}
 	if monotonicLimit > 0 && !sizer.splitMedia && len(starts) > 2 {
 		high := sort.Search(len(starts), func(i int) bool { return starts[i] > monotonicLimit }) - 1
 		group, weights, uniform := sizer.probeHints(messages, starts, high)
