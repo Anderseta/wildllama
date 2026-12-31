@@ -11,6 +11,14 @@ import (
 
 var qwenXMLTagRegex = regexp.MustCompile(qwenXMLTagPattern)
 
+func referenceQwenTags(s string) [][2]int {
+	var result [][2]int
+	for _, loc := range qwenXMLTagRegex.FindAllStringIndex(s, -1) {
+		result = append(result, [2]int(loc))
+	}
+	return result
+}
+
 func TestQwenXMLTagIndexes(t *testing.T) {
 	for _, raw := range []string{
 		"if x < y && a > b { return \"<p>hi</p>\" }",
@@ -23,7 +31,7 @@ func TestQwenXMLTagIndexes(t *testing.T) {
 	} {
 		for end := range len(raw) + 1 {
 			got := qwenXMLTagIndexes(raw[:end])
-			want := qwenXMLTagRegex.FindAllStringIndex(raw[:end], -1)
+			want := referenceQwenTags(raw[:end])
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("input %q: tags %v, want %v", raw[:end], got, want)
 			}
@@ -691,7 +699,7 @@ func FuzzQwenFunctionMatchesXML(f *testing.F) {
 	f.Fuzz(func(t *testing.T, name, key, value string) {
 		raw := "<function=" + name + ">\n<parameter=" + key + ">" + value +
 			"</parameter>\n<parameter=other>ok</parameter></function>"
-		tags := qwenXMLTagRegex.FindAllStringIndex(raw, -1)
+		tags := referenceQwenTags(raw)
 		if indexes := qwenXMLTagIndexes(raw); !reflect.DeepEqual(indexes, tags) {
 			t.Fatalf("input %q: tags=%v want=%v", raw, indexes, tags)
 		}
@@ -1408,7 +1416,7 @@ celsius
 	}
 
 	for _, tc := range cases {
-		got := transformToXML(tc.raw, qwenXMLTagRegex.FindAllStringIndex(tc.raw, -1))
+		got := transformToXML(tc.raw, referenceQwenTags(tc.raw))
 		if got != tc.want {
 			t.Errorf("got %q, want %q", got, tc.want)
 		}

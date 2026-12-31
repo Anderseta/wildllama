@@ -238,7 +238,7 @@ type qwenEvent interface {
 
 type qwenEventRawToolCall struct {
 	raw  string
-	tags [][]int
+	tags [][2]int
 }
 
 type qwenEventContent struct {
@@ -382,7 +382,7 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 // pairs. Use the same tag boundaries as the XML converter to copy their
 // text directly. Leave nested examples, XML attributes and malformed
 // characters to the full decoder.
-func decodeQwenFunction(raw string, tags [][]int) (XMLFunctionCall, error) {
+func decodeQwenFunction(raw string, tags [][2]int) (XMLFunctionCall, error) {
 	if tags == nil {
 		tags = qwenXMLTagIndexes(raw)
 	}
@@ -392,7 +392,7 @@ func decodeQwenFunction(raw string, tags [][]int) (XMLFunctionCall, error) {
 	return decodeQwenXML(transformToXML(raw, tags))
 }
 
-func flatQwenFunction(raw string, tags [][]int) (XMLFunctionCall, bool) {
+func flatQwenFunction(raw string, tags [][2]int) (XMLFunctionCall, bool) {
 	if len(tags) < 2 || len(tags)%2 != 0 {
 		return XMLFunctionCall{}, false
 	}
@@ -624,8 +624,9 @@ var qwenXMLTagAtStart = regexp.MustCompile("^" + qwenXMLTagPattern)
 
 // Code arguments often contain many comparisons or HTML tags. Only run
 // the structural expression at possible function and parameter tags.
-func qwenXMLTagIndexes(raw string) [][]int {
-	var tags [][]int
+// Keep both offsets inline to avoid a heap allocation for every tag.
+func qwenXMLTagIndexes(raw string) [][2]int {
+	var tags [][2]int
 	for pos := 0; pos < len(raw); {
 		i := strings.IndexByte(raw[pos:], '<')
 		if i < 0 {
@@ -653,13 +654,12 @@ func qwenXMLTagIndexes(raw string) [][]int {
 		}
 		if strings.HasPrefix(tail, ">") {
 			pos = len(raw) - len(tail) + 1
-			tags = append(tags, []int{i, pos})
+			tags = append(tags, [2]int{i, pos})
 			continue
 		}
 		if loc := qwenXMLTagAtStart.FindStringIndex(raw[i:]); loc != nil {
-			loc[0], loc[1] = i, i+loc[1]
-			tags = append(tags, loc)
-			pos = loc[1]
+			pos = i + loc[1]
+			tags = append(tags, [2]int{i, pos})
 		}
 	}
 	return tags
@@ -677,7 +677,7 @@ func qwenParameterDepth(depth int, tag string) int {
 
 // Only structural Qwen tags become XML. Code inside a parameter can include
 // literal tag examples and expressions such as <x=value>.
-func transformToXML(raw string, tags [][]int) string {
+func transformToXML(raw string, tags [][2]int) string {
 	var out strings.Builder
 	last, depth := 0, 0
 	for _, loc := range tags {

@@ -68,6 +68,71 @@ func TestQwen35TerminalThinkingTail(t *testing.T) {
 	}
 }
 
+func TestQwen35ReasoningDeltaOwnership(t *testing.T) {
+	var p Qwen35Parser
+	p.Init(nil, nil, nil)
+	for i, step := range []struct {
+		chunk, thinking, content string
+	}{
+		{" \t<thi", "", ""},
+		{"nk>\n", "", ""},
+		{"  ação  </th", "ação", ""},
+		{"ink>\n", "", ""},
+		{"\u2003", "", ""},
+		{"  ok", "", "ok"},
+	} {
+		c, th, calls, err := p.Add(step.chunk, false)
+		if err != nil || c != step.content || th != step.thinking || len(calls) != 0 {
+			t.Fatalf("chunk %d: content=%q thinking=%q calls=%v err=%v", i, c, th, calls, err)
+		}
+	}
+	p.Init(nil, nil, nil)
+	_, _, _, _ = p.Add("  <th", false)
+	c, th, calls, err := p.Add("esis>\ntext </think> done", true)
+	if err != nil || th != "  <thesis>\ntext" || c != "done" || len(calls) != 0 {
+		t.Fatalf("literal opener: content=%q thinking=%q calls=%v err=%v", c, th, calls, err)
+	}
+}
+
+func BenchmarkQwenReasoningBoundary(b *testing.B) {
+	const open, close = "<think>\n", "\n</think>\n"
+	const xml = "<tool_call><function=write><parameter=value>literal </think></parameter></function></tool_call>"
+	long := strings.Repeat("Ação e lógica. ", 2048)
+	for _, tc := range []struct {
+		name                   string
+		chunks                 []string
+		wantText, wantThinking string
+		wantCalls              int
+	}{
+		{"short", []string{open + "plan" + close + "ok"}, "ok", "plan", 0},
+		{"long", []string{open + long + "plan" + close + long + "ok"}, long + "ok", long + "plan", 0},
+		{"split", []string{"<th", "ink> ", "plan ", "</th", "ink>", "  ", "ok"}, "ok", "plan", 0},
+		{"tool", []string{open + "plan " + xml}, "", "plan", 1},
+		{"plain", []string{"plan", " result", " yet", " more"}, "", "plan result yet more", 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var p Qwen35Parser
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(nil, nil, nil)
+				var c, th, n int
+				for i, chunk := range tc.chunks {
+					text, thought, calls, err := p.Add(chunk, i == len(tc.chunks)-1)
+					if err != nil {
+						b.Fatal(err)
+					}
+					c += len(text)
+					th += len(thought)
+					n += len(calls)
+				}
+				if c != len(tc.wantText) || th != len(tc.wantThinking) || n != tc.wantCalls {
+					b.Fatalf("got text bytes=%d thinking bytes=%d calls=%d", c, th, n)
+				}
+			}
+		})
+	}
+}
+
 func TestQwen35MissingThinkingCloseWithTruncatedTool(t *testing.T) {
 	const thought = "Vou gravar"
 	const partial = "<tool_call>\r\n  <function=write><parameter=content>literal <"
