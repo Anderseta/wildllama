@@ -96,6 +96,8 @@ func (glm46EventContent) isGLM46Event() {}
 
 type glm46EventRawToolCall struct {
 	raw string
+	// A call with an inferred outer close has already passed strict decoding.
+	parsed *GLMToolCallXML
 }
 
 func (glm46EventRawToolCall) isGLM46Event() {}
@@ -183,9 +185,8 @@ func (p *GLM46Parser) finalizeToolCall() (glm46EventRawToolCall, error) {
 		raw = strings.TrimRightFunc(raw[:len(raw)-overlapLen], unicode.IsSpace)
 	}
 
-	escaped := escapeGLM46Content(raw)
-	var parsed GLMToolCallXML
-	if err := xml.Unmarshal([]byte("<tool_call>"+escaped+"</tool_call>"), &parsed); err != nil {
+	parsed, err := decodeGLM46ToolCall(raw, false)
+	if err != nil {
 		return glm46EventRawToolCall{}, err
 	}
 	if err := validateFinalGLM46ToolCall(parsed, p.tools); err != nil {
@@ -194,7 +195,7 @@ func (p *GLM46Parser) finalizeToolCall() (glm46EventRawToolCall, error) {
 
 	p.buffer.Reset()
 	p.state = glm46ParserState_CollectingContent
-	return glm46EventRawToolCall{raw: raw}, nil
+	return glm46EventRawToolCall{parsed: &parsed}, nil
 }
 
 // validateFinalGLM46ToolCall is intentionally stricter than normal GLM parsing.
@@ -382,6 +383,63 @@ const (
 	phaseCount                          // number of phases
 )
 
+var glm46TagCycle = [phaseCount]string{glm46ArgKeyOpenTag, glm46ArgKeyCloseTag, glm46ArgValueOpenTag, glm46ArgValueCloseTag}
+
+// Match only the four tags preserved by escapeGLM46Content. Stop at the
+// first one even when a later tag is missing throughout a long argument list.
+func nextGLM46Tag(s string) (int, string) {
+	for pos := 0; pos < len(s); {
+		i := strings.IndexByte(s[pos:], '<')
+		if i < 0 {
+			break
+		}
+		i += pos
+		for _, tag := range glm46TagCycle {
+			if strings.HasPrefix(s[i:], tag) {
+				return i, tag
+			}
+		}
+		pos = i + 1
+	}
+	return -1, ""
+}
+
+// Flat calls consist of a name and alternating key/value elements. The XML
+// decoder concatenates text outside elements into the name, so only skip
+// whitespace between pairs. Defer nested or irregular input to that decoder.
+func flatGLM46ToolCall(raw string) (GLMToolCallXML, bool) {
+	if !validToolXMLText(raw) {
+		return GLMToolCallXML{}, false
+	}
+	end, _ := nextGLM46Tag(raw)
+	if end < 0 {
+		end = len(raw)
+	}
+	call := GLMToolCallXML{Content: cloneToolXMLText(strings.TrimSpace(raw[:end]))}
+	raw = raw[end:]
+	for raw != "" {
+		for _, expected := range glm46TagCycle {
+			i, tag := nextGLM46Tag(raw)
+			if tag != expected {
+				return GLMToolCallXML{}, false
+			}
+			switch tag {
+			case glm46ArgKeyCloseTag:
+				call.Keys = append(call.Keys, cloneToolXMLText(raw[:i]))
+			case glm46ArgValueCloseTag:
+				call.Values = append(call.Values, cloneToolXMLText(raw[:i]))
+			default:
+				if strings.TrimSpace(raw[:i]) != "" {
+					return GLMToolCallXML{}, false
+				}
+			}
+			raw = raw[i+len(tag):]
+		}
+		raw = strings.TrimLeftFunc(raw, unicode.IsSpace)
+	}
+	return call, true
+}
+
 // repairGLM46XML reconstructs well-formed XML from GLM model output that may
 // have missing or mismatched tags. The expected structure is:
 //
@@ -394,25 +452,9 @@ const (
 // the expected tag cycle, scanning forward for each expected tag in sequence.
 // When a tag is missing, it inserts the tag and consumes any text in between.
 func repairGLM46XML(s string) string {
-	// tagCycle is the repeating sequence of tags after the function name.
-	tagCycle := [phaseCount]string{glm46ArgKeyOpenTag, glm46ArgKeyCloseTag, glm46ArgValueOpenTag, glm46ArgValueCloseTag}
-
-	// findNextTag returns the index and identity of the earliest known tag in s.
-	findNextTag := func(s string) (int, string) {
-		bestIdx := -1
-		bestTag := ""
-		for _, tag := range tagCycle {
-			if idx := strings.Index(s, tag); idx != -1 && (bestIdx == -1 || idx < bestIdx) {
-				bestIdx = idx
-				bestTag = tag
-			}
-		}
-		return bestIdx, bestTag
-	}
-
 	// tagIndex returns the phase corresponding to the given tag.
 	tagIndex := func(tag string) repairPhase {
-		for i, t := range tagCycle {
+		for i, t := range glm46TagCycle {
 			if t == tag {
 				return repairPhase(i)
 			}
@@ -422,7 +464,7 @@ func repairGLM46XML(s string) string {
 
 	var result strings.Builder
 
-	idx, firstTag := findNextTag(s)
+	idx, firstTag := nextGLM46Tag(s)
 	if idx == -1 {
 		return s
 	}
@@ -451,8 +493,8 @@ func repairGLM46XML(s string) string {
 	// expected tag. If a different tag appears first, emit the missing
 	// tags to catch up, then continue.
 	for len(s) > 0 {
-		idx, found := findNextTag(s)
-		expected := tagCycle[phase]
+		idx, found := nextGLM46Tag(s)
+		expected := glm46TagCycle[phase]
 		isOpen := phase%2 == 0 // even phases are opening tags
 
 		if idx == -1 {
@@ -497,7 +539,7 @@ func repairGLM46XML(s string) string {
 
 		// Emit missing tags to advance from current phase to the found tag's phase
 		for phase != foundIdx {
-			tag := tagCycle[phase]
+			tag := glm46TagCycle[phase]
 			if phase%2 == 0 {
 				result.WriteString(tag)
 			} else {
@@ -539,10 +581,11 @@ func glm46CrossesCallBoundary(raw string) bool {
 	return found && strings.Contains(rest, glm46ToolOpenTag)
 }
 
-func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
-	// Escape any unescaped entities in text content
-	// We need to escape text between tags, but not the tags themselves
-	escaped := escapeGLM46Content(raw.raw)
+func decodeGLM46ToolCall(raw string, allowRepair bool) (GLMToolCallXML, error) {
+	if call, ok := flatGLM46ToolCall(raw); ok {
+		return call, nil
+	}
+	escaped := escapeGLM46Content(raw)
 
 	// Wrap the content in a root element to make it valid XML
 	xmlString := "<tool_call>" + escaped + "</tool_call>"
@@ -550,14 +593,29 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCa
 	// Parse XML into struct, retrying once with repaired XML if it fails
 	var parsed GLMToolCallXML
 	if err := xml.Unmarshal([]byte(xmlString), &parsed); err != nil {
-		if glm46CrossesCallBoundary(raw.raw) {
-			return api.ToolCall{}, fmt.Errorf("ambiguous GLM tool calls in malformed XML: %w", err)
+		if !allowRepair {
+			return GLMToolCallXML{}, err
+		}
+		if glm46CrossesCallBoundary(raw) {
+			return GLMToolCallXML{}, fmt.Errorf("ambiguous GLM tool calls in malformed XML: %w", err)
 		}
 		parsed = GLMToolCallXML{}
 		repaired := "<tool_call>" + repairGLM46XML(escaped) + "</tool_call>"
 		if err2 := xml.Unmarshal([]byte(repaired), &parsed); err2 != nil {
-			return api.ToolCall{}, fmt.Errorf("failed to parse XML: %w", err)
+			return GLMToolCallXML{}, fmt.Errorf("failed to parse XML: %w", err)
 		}
+	}
+	return parsed, nil
+}
+
+func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
+	parsed := raw.parsed
+	if parsed == nil {
+		call, err := decodeGLM46ToolCall(raw.raw, true)
+		if err != nil {
+			return api.ToolCall{}, err
+		}
+		parsed = &call
 	}
 
 	// Extract and trim function name

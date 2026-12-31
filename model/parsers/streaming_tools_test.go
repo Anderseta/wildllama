@@ -419,6 +419,7 @@ func BenchmarkStreamedCodeTool(b *testing.B) {
 	body := strings.Repeat("if x < limit && y > 0 { return GetValue(x) }\n", 1536)
 	for _, test := range []struct{ name, input string }{
 		{"qwen3.5", "<tool_call><function=write><parameter=content>\n" + body + "\n</parameter></function></tool_call>"},
+		{"glm-4.7", "<tool_call>write<arg_key>content</arg_key><arg_value>\n" + body + "\n</arg_value></tool_call>"},
 		{"glimmer", " to=write<|message|>" + glimmerTestATEM("write", "<atem:parameter name=\"content\">"+body+"</atem:parameter>")},
 	} {
 		b.Run(test.name, func(b *testing.B) {

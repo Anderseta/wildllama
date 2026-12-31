@@ -389,12 +389,8 @@ func flatQwenFunction(raw string, tags [][]int) (XMLFunctionCall, bool) {
 		strings.TrimSpace(raw[:first[0]]) != "" || strings.TrimSpace(raw[last[1]:]) != "" {
 		return XMLFunctionCall{}, false
 	}
-	// The converter replaces malformed UTF-8 before decoding, and
-	// encoding/xml rejects non-XML characters.
-	for _, r := range raw {
-		if (r < ' ' && r != '\t' && r != '\n' && r != '\r') || r == utf8.RuneError || r == '\ufffe' || r == '\uffff' {
-			return XMLFunctionCall{}, false
-		}
+	if !validToolXMLText(raw) {
+		return XMLFunctionCall{}, false
 	}
 	var params []XMLParameter
 	if len(tags) > 2 {
@@ -408,32 +404,13 @@ func flatQwenFunction(raw string, tags [][]int) (XMLFunctionCall, bool) {
 			return XMLFunctionCall{}, false
 		}
 		// Keep small arguments and names independent of the stream buffer.
-		params = append(params, XMLParameter{Name: strings.Clone(key), Value: cloneQwenValue(raw[open[1]:close[0]])})
+		params = append(params, XMLParameter{Name: strings.Clone(key), Value: cloneToolXMLText(raw[open[1]:close[0]])})
 		end = close[1]
 	}
 	if strings.TrimSpace(raw[end:last[0]]) != "" {
 		return XMLFunctionCall{}, false
 	}
 	return XMLFunctionCall{Name: strings.Clone(name), Parameters: params}, true
-}
-
-// encoding/xml folds CR and CRLF in text to LF. Names go through
-// xml.EscapeText as attributes, so their carriage returns stay literal.
-func cloneQwenValue(s string) string {
-	i := strings.IndexByte(s, '\r')
-	if i < 0 {
-		return strings.Clone(s)
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for i >= 0 {
-		b.WriteString(s[:i])
-		b.WriteByte('\n')
-		s = strings.TrimPrefix(s[i+1:], "\n")
-		i = strings.IndexByte(s, '\r')
-	}
-	b.WriteString(s)
-	return b.String()
 }
 
 func decodeQwenXML(raw string) (XMLFunctionCall, error) {

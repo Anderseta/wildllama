@@ -1059,6 +1059,70 @@ line3</arg_value>`,
 	}
 }
 
+func TestGLM46XMLTextParity(t *testing.T) {
+	for _, raw := range []string{
+		"w\rrite\r\n<arg_key>co\r\nde</arg_key>\u2003<arg_value>\r\ncafé 🙂\r\r\nif a < b && b > 0 { return \"&amp;\" }\r\n</arg_value>",
+		"run<arg_key>x</arg_key><arg_value>]]><html></arg_value>\n<arg_key>y</arg_key><arg_value></arg_value>",
+		"run<arg_key>x</arg_key><arg_value>a<arg_value>nested</arg_value>b</arg_value>",
+		"run<arg_key>x</arg_key> extra <arg_value>x</arg_value>tail",
+		"run<arg_value>first</arg_value><arg_key>x</arg_key>",
+		"run<arg_key>x</arg_key><arg_value>\ufffd</arg_value>",
+	} {
+		var want GLMToolCallXML
+		if err := xml.Unmarshal([]byte("<tool_call>"+escapeGLM46Content(raw)+"</tool_call>"), &want); err != nil {
+			t.Fatal(err)
+		}
+		declared := tool(strings.TrimSpace(want.Content), nil)
+		for _, close := range []string{"</tool_call>", ""} {
+			input := "<tool_call>" + raw + close
+			for split := 0; split <= len(input); split++ {
+				var p GLM46Parser
+				p.Init([]api.Tool{declared}, nil, nil)
+				c, th, calls := lagunaParseChunks(t, &p, input[:split], input[split:])
+				if c+th != "" || len(calls) != 1 || calls[0].Function.Name != declared.Function.Name || calls[0].Function.Arguments.Len() != len(want.Keys) {
+					t.Fatalf("split %d of %q: content=%q calls=%v, want %#v", split, input, c+th, calls, want)
+				}
+				for i, k := range want.Keys {
+					v, ok := calls[0].Function.Arguments.Get(strings.TrimSpace(k))
+					if !ok || v != parseValue(want.Values[i], nil) {
+						t.Fatalf("split %d of %q: argument %q = %q, XML text %q", split, input, k, v, want.Values[i])
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestGLM46InvalidXMLText(t *testing.T) {
+	for _, invalid := range []string{"\x00", "\x01", "\xff", "\uFFFE", "\uFFFF"} {
+		raw := "run<arg_key>x</arg_key><arg_value>" + invalid + "</arg_value>"
+		var ref GLMToolCallXML
+		err := xml.Unmarshal([]byte("<tool_call>"+escapeGLM46Content(raw)+"</tool_call>"), &ref)
+		if err == nil {
+			t.Fatalf("expected invalid XML for %q", invalid)
+		}
+		for close, prefix := range map[string]string{"</tool_call>": "failed to parse XML: ", "": "incomplete GLM tool call: "} {
+			var p GLM46Parser
+			p.Init([]api.Tool{tool("run", nil)}, nil, nil)
+			c, th, calls, got := p.Add("<tool_call>"+raw+close, true)
+			if got == nil || got.Error() != prefix+err.Error() || c+th != "" || len(calls) != 0 {
+				t.Fatalf("%q: got %q/%q %v, %v, want %s%v", invalid, c, th, calls, got, prefix, err)
+			}
+		}
+	}
+}
+
+func BenchmarkGLM46RepairMissingTags(b *testing.B) {
+	input := "write" + strings.Repeat("<arg_key>k<arg_value>text", 512)
+	want := "write" + strings.Repeat("<arg_key>k</arg_key><arg_value>text</arg_value>", 512)
+	b.ReportAllocs()
+	for b.Loop() {
+		if repaired := repairGLM46XML(input); repaired != want {
+			b.Fatal("unexpected repair")
+		}
+	}
+}
+
 func TestRepairGLM46XML(t *testing.T) {
 	cases := []struct {
 		name  string

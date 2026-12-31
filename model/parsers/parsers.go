@@ -185,6 +185,36 @@ func keepParserSuffix(buf *strings.Builder, suffix string) {
 	}
 }
 
+// Leave invalid UTF-8, replacement runes and non-XML characters to each
+// format's full decoder. Qwen and GLM handle malformed text differently.
+func validToolXMLText(s string) bool {
+	for _, r := range s {
+		if (r < ' ' && r != '\t' && r != '\n' && r != '\r') || r == utf8.RuneError || r == '\ufffe' || r == '\uffff' {
+			return false
+		}
+	}
+	return true
+}
+
+// Detach a field from the stream buffer, folding CR and CRLF in character
+// data to LF as encoding/xml does. This does not apply to escaped attributes.
+func cloneToolXMLText(s string) string {
+	i := strings.IndexByte(s, '\r')
+	if i < 0 {
+		return strings.Clone(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i >= 0 {
+		b.WriteString(s[:i])
+		b.WriteByte('\n')
+		s = strings.TrimPrefix(s[i+1:], "\n")
+		i = strings.IndexByte(s, '\r')
+	}
+	b.WriteString(s)
+	return b.String()
+}
+
 // appendToolDelta appends a chunk and reports whether the parser is still
 // waiting for a closing tag. The old bytes were already scanned in the
 // preceding Add; only their last len(tag)-1 bytes can start a split tag.
