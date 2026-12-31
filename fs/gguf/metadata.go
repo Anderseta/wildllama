@@ -17,9 +17,22 @@ type Metadata struct {
 	values         map[string]Value
 	tensors        []TensorInfo
 	omitted        []string
+	limits         arrayLimits
 	parameterCount uint64
 	fileInfo       os.FileInfo
 	tensorBytes    uint64
+}
+
+// Every positive limit from the largest retained array up to (but not
+// including) the smallest omitted array gives exactly the same metadata.
+// Zero means no array on that side. Only the primary supplies arrays to a
+// logical model, since secondary shards always use a fixed limit.
+type arrayLimits struct {
+	retained, omitted int
+}
+
+func (a arrayLimits) matches(limit int) bool {
+	return limit >= a.retained && (a.omitted == 0 || limit < a.omitted)
 }
 
 // TensorTypes iterates names and storage types in file order without exposing
@@ -103,8 +116,13 @@ func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, me
 			return nil, fmt.Errorf("%w duplicate GGUF metadata key %q", ErrUnsupported, kv.Key)
 		}
 		m.values[kv.Key] = kv.Value
-		if _, ok := kv.Value.value.(skippedArray); ok {
+		if skipped, ok := kv.Value.value.(skippedArray); ok {
 			m.omitted = append(m.omitted, kv.Key)
+			if m.limits.omitted == 0 || skipped.size < m.limits.omitted {
+				m.limits.omitted = skipped.size
+			}
+		} else if n, ok := kv.ArrayLen(); ok {
+			m.limits.retained = max(m.limits.retained, n)
 		}
 	}
 	// Both the scheduler and the runner convert the training context to int.

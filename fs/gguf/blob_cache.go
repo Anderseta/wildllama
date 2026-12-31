@@ -1,6 +1,7 @@
 package gguf
 
 import (
+	"maps"
 	"os"
 	"reflect"
 	"strconv"
@@ -24,9 +25,10 @@ type BlobCache struct {
 const blobHeaderBudget = 4 << 20
 
 type blobHeader struct {
-	key   string
-	model *Model
-	cost  int64
+	key    string
+	model  *Model
+	cost   int64
+	limits arrayLimits
 }
 
 // ReadModel checks all parts, in order, even on a cache hit. A replaced
@@ -44,8 +46,7 @@ func (c *BlobCache) ReadModel(path string, limit int, shards ...string) (*Model,
 			return nil, os.ErrInvalid
 		}
 	}
-	key := strconv.Itoa(limit) + "\x00" + strings.Join(paths, "\x00")
-	return c.lookup(key, func() (*Model, error) {
+	return c.lookup("model", strings.Join(paths, "\x00"), limit, func() (*Model, error) {
 		return readModel(paths, limit)
 	})
 }
@@ -63,8 +64,7 @@ func (c *BlobCache) ReadFileMetadata(path string, limit int) (*Metadata, error) 
 	if strings.IndexByte(path, 0) >= 0 {
 		return nil, os.ErrInvalid
 	}
-	key := "part\x00" + strconv.Itoa(limit) + "\x00" + path
-	m, err := c.lookup(key, func() (*Model, error) {
+	m, err := c.lookup("part", path, limit, func() (*Model, error) {
 		md, err := ReadFileMetadata(path, limit)
 		if err != nil {
 			return nil, err
@@ -80,19 +80,24 @@ func (c *BlobCache) ReadFileMetadata(path string, limit int) (*Metadata, error) 
 	return m.kv, nil
 }
 
-func (c *BlobCache) lookup(key string, read func() (*Model, error)) (*Model, error) {
-	result, err, _ := c.flights.Do(key, func() (any, error) {
-		entry := c.take(key)
+func (c *BlobCache) lookup(kind, paths string, limit int, read func() (*Model, error)) (*Model, error) {
+	// A cold read cannot know yet which other limits it can satisfy.
+	// Keep the limit in the flight key only, sharing the same string.
+	prefix := strconv.Itoa(limit)
+	flightKey := prefix + "\x00" + kind + "\x00" + paths
+	key := flightKey[len(prefix)+1:]
+	result, err, _ := c.flights.Do(flightKey, func() (any, error) {
+		entry := c.take(key, limit)
 		if entry == nil || !entry.current() {
 			m, err := read()
 			if err != nil {
 				return nil, err
 			}
-			cost := blobHeaderCost(m, len(key))
+			cost := blobHeaderCost(m, len(flightKey))
 			if cost == 0 {
 				return m, nil
 			}
-			entry = &blobHeader{key: key, model: m, cost: cost}
+			entry = &blobHeader{key: key, model: m, cost: cost, limits: m.kv.limits}
 		}
 		c.remember(entry)
 		return entry.model, nil
@@ -108,8 +113,19 @@ func (c *BlobCache) remember(entry *blobHeader) {
 	defer c.mu.Unlock()
 	remaining := blobHeaderBudget - entry.cost
 	n := 0
-	for n < len(c.recent)-1 && c.recent[n] != nil && c.recent[n].cost <= remaining {
-		remaining -= c.recent[n].cost
+	for n < len(c.recent)-1 && c.recent[n] != nil {
+		old := c.recent[n]
+		// Concurrent cold reads at different limits can produce the same
+		// view. Charge and retain it only once.
+		if old.key == entry.key && old.limits == entry.limits {
+			copy(c.recent[n:], c.recent[n+1:])
+			c.recent[len(c.recent)-1] = nil
+			continue
+		}
+		if old.cost > remaining {
+			break
+		}
+		remaining -= old.cost
 		n++
 	}
 	copy(c.recent[1:], c.recent[:n])
@@ -119,14 +135,14 @@ func (c *BlobCache) remember(entry *blobHeader) {
 
 // Singleflight serializes one key. Leave the lock free for other models
 // while validating or reading the files.
-func (c *BlobCache) take(key string) *blobHeader {
+func (c *BlobCache) take(key string, limit int) *blobHeader {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, e := range c.recent {
 		if e == nil {
 			break
 		}
-		if e.key == key {
+		if e.key == key && e.limits.matches(limit) {
 			copy(c.recent[i:], c.recent[i+1:])
 			c.recent[len(c.recent)-1] = nil
 			return e
@@ -195,14 +211,19 @@ func blobHeaderCost(m *Model, keyLen int) int64 {
 func (m *Model) privateView() *Model {
 	view, kv := *m, *m.kv
 	view.kv = &kv
-	kv.values = make(map[string]Value, len(m.kv.values))
+	// Scalar values and zero-capacity empty arrays are immutable. Values()
+	// builds its own map, so no caller can change the shared key table.
+	if kv.limits.retained == 0 {
+		return &view
+	}
+	kv.values = maps.Clone(m.kv.values)
 	for k, v := range m.kv.values {
 		if r := reflect.ValueOf(v.value); r.Kind() == reflect.Slice {
 			cloned := reflect.MakeSlice(r.Type(), r.Len(), r.Len())
 			reflect.Copy(cloned, r)
 			v.value = cloned.Interface()
+			kv.values[k] = v
 		}
-		kv.values[k] = v
 	}
 	return &view
 }

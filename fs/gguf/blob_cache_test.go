@@ -4,12 +4,86 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
+
+// Draft identification reads up to one element, then launch uses the
+// scheduler's default. The vocabulary is omitted in both views.
+func BenchmarkBlobCacheDraftCatalog(b *testing.B) {
+	const count = 8
+	tensors := make([]*gguftest.Tensor, 2048)
+	for i := range tensors {
+		tensors[i] = &gguftest.Tensor{Name: fmt.Sprintf("blk.%d.attn_q.weight", i),
+			Type: gguf.TensorTypeF32, Shape: []uint64{2, 2}, WriterTo: bytes.NewReader(make([]byte, 16))}
+	}
+	path := writeMetadataFixture(b, gguftest.KV{
+		"general.architecture": "dflash", "tokenizer.ggml.tokens": make([]string, 4096),
+	}, tensors)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	dir := b.TempDir()
+	var paths [count]string
+	for i := range paths {
+		paths[i] = filepath.Join(dir, fmt.Sprintf("draft-%d.gguf", i))
+		if err := os.WriteFile(paths[i], data, 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, limit := range []int{1, 1024} {
+		b.Run(fmt.Sprintf("secondLimit=%d", limit), func(b *testing.B) {
+			var cache gguf.BlobCache
+			read := func(path string) {
+				for _, size := range []int{1, limit} {
+					m, err := cache.ReadModel(path, size)
+					if err != nil || m.Tensors().Len() != len(tensors) {
+						b.Fatal(err)
+					}
+				}
+			}
+			for _, path := range paths {
+				read(path)
+			}
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				read(paths[i%count])
+				i++
+			}
+		})
+	}
+}
+
+func TestBlobCacheArrayLimitRanges(t *testing.T) {
+	path := writeMetadataFixture(t, gguftest.KV{
+		"general.architecture":          "qwen4exp",
+		"qwen4exp.attention.head_count": []uint32{8, 4, 16},
+		"tokenizer.ggml.tokens":         []string{"a", "b", "c", "d", "e"},
+	}, nil)
+	var cache gguf.BlobCache
+	for _, limit := range []int{1, 2, 4, 3, 5, 1024, 3, 1, 5} {
+		m, err := cache.ReadModel(path, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kv := m.KV()
+		heads, h := kv.KeyValue("attention.head_count").Any().([]uint32)
+		tokens, v := kv.KeyValue("tokenizer.ggml.tokens").Any().([]string)
+		if h != (limit >= 3) || v != (limit >= 5) || kv.HeadCountMax() != 16 ||
+			h && heads[0] != 8 || v && tokens[0] != "a" {
+			t.Fatalf("limit %d returned the wrong view: %v", limit, kv.Values())
+		}
+		clear(heads)
+		clear(tokens)
+		clear(kv.Values())
+	}
+}
 
 func BenchmarkBlobCacheWorkingSet(b *testing.B) {
 	for _, size := range [][2]int{{1, 1024}, {13, 1024}, {1, 4096}} {
@@ -76,11 +150,11 @@ func TestBlobCacheShardIdentity(t *testing.T) {
 	if err := os.Rename(replacement, b); err != nil {
 		t.Fatal(err)
 	}
-	md, err := cache.ReadFileMetadata(b, 0)
+	md, err := cache.ReadFileMetadata(b, 1)
 	if err != nil || len(md.TensorInfos("new")) != 1 {
 		t.Fatalf("stale physical shard: %v", err)
 	}
-	m, err := cache.ReadModel(a, 0, b)
+	m, err := cache.ReadModel(a, 1, b)
 	if err != nil || !m.Tensors().HasPrefix("new") {
 		t.Fatal("reused same-size replacement", err)
 	}
@@ -136,11 +210,18 @@ func TestBlobCacheConcurrentReaders(t *testing.T) {
 		"tokenizer.ggml.tokens": []string{"one", "two"},
 	}, nil)
 	var wg sync.WaitGroup
-	for range 24 {
+	for i := range 24 {
 		wg.Go(func() {
-			m, err := cache.ReadModel(path, 0)
+			limit := []int{1, 2, 1024}[i%3]
+			m, err := cache.ReadModel(path, limit)
 			if err != nil {
 				t.Error(err)
+				return
+			}
+			if limit == 1 {
+				if len(m.KV().OmittedKeys()) != 2 {
+					t.Error("concurrent lookup ignored the smaller array limit")
+				}
 				return
 			}
 			used := m.KV().KeyValue("expert_used_count").Any().([]uint32)

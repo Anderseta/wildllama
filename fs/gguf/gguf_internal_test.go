@@ -19,7 +19,7 @@ func TestBlobCacheBudgetAndRecency(t *testing.T) {
 	for i := range 13 {
 		cache.remember(&blobHeader{key: key(i), cost: blobHeaderBudget / 16})
 	}
-	old := cache.take(key(0))
+	old := cache.take(key(0), 1)
 	if old == nil {
 		t.Fatal("oldest small model was evicted under budget")
 	}
@@ -41,7 +41,7 @@ func TestBlobCacheBudgetAndRecency(t *testing.T) {
 	for i := range 50 {
 		cache.remember(&blobHeader{key: key(i + 100), cost: 1})
 	}
-	if cache.take("large") != nil || cache.take(key(149)) == nil {
+	if cache.take("large", 1) != nil || cache.take(key(149), 1) == nil {
 		t.Fatal("entry limit not enforced")
 	}
 }
@@ -59,6 +59,20 @@ func TestBlobCacheLargerDescriptorBudgetOnly(t *testing.T) {
 	m.kv.values["tokenizer.chat_template"] = Value{strings.Repeat("a", 512<<10)}
 	if blobHeaderCost(m, 16) != 0 {
 		t.Fatal("over-budget template retained")
+	}
+}
+
+func TestBlobCacheRetainsOneEntryPerArrayRange(t *testing.T) {
+	var cache BlobCache
+	small := &blobHeader{key: "model", limits: arrayLimits{omitted: 8}, cost: 100}
+	large := &blobHeader{key: "model", limits: arrayLimits{retained: 8, omitted: 128}, cost: 120}
+	cache.remember(small)
+	cache.remember(large)
+	duplicate := *small
+	cache.remember(&duplicate)
+	if cache.take("model", 128) != nil || cache.take("model", 8) != large ||
+		cache.take("model", 7) != &duplicate || cache.take("model", 1) != nil {
+		t.Fatal("cache duplicated or crossed array retention boundaries")
 	}
 }
 
