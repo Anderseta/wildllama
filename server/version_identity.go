@@ -64,7 +64,7 @@ func (s *Server) versionHandler(c *gin.Context) {
 			check["error"] = "invalid_model"
 		} else if ref.Source == modelSourceCloud {
 			check["error"] = "model_unavailable"
-		} else if mf, err := manifest.ParseNamedManifestForRunner(ref.Name, runner); err == nil {
+		} else if mf, err := existingManifestForRunner(ref.Name, runner); err == nil {
 			check["digest"] = strings.TrimPrefix(mf.SelectedDigest(), "sha256:")
 		} else {
 			check["error"] = "model_unavailable"

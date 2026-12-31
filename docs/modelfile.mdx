@@ -146,6 +146,8 @@ PARAMETER draft_num_predict 3
 
 The target verifies the proposed tokens. Set `draft_num_predict` to `0` to run the target alone. Loading a draft uses additional memory for its weights, context and captured target features.
 
+Use `auto` for detection. For explicit selection, `draft-dspark` requires a DFlash model with a Markov head, and `draft-simple` requires a separate standalone model. A standalone draft must use a compatible vocabulary. The server checks the draft layout before allocating a runner. For Muse Glimmer use `draft-dflash2` with its matching assistant.
+
 ### PARAMETER
 
 The `PARAMETER` instruction defines a parameter that can be set when the model is run.

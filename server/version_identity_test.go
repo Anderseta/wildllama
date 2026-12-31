@@ -159,6 +159,22 @@ func TestVersionProfileProbeInvalidAndMissingPreserveVersionResponse(t *testing.
 	}
 }
 
+func TestVersionProfileProbeMatchesStoredSpellingAndWarmSelection(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	writeShowManifestVariant(t, "MixedCase:Q4", manifest.RunnerGGML, manifest.FormatGGUF, model.ConfigV2{ModelFormat: manifest.FormatGGUF}, map[string]any{"general.architecture": "llama"})
+	s := &Server{sched: &Scheduler{loaded: make(map[string]*runnerRef)}}
+	explicit, err := s.getExistingModelForRunner("mixedcase:q4", manifest.RunnerGGML)
+	require.NoError(t, err)
+	s.sched.loaded["first"] = withModel(&runnerRef{}, explicit)
+	probe := versionProbe(t, s, "?model=MIXEDCASE:q4&runner=ggml")["profile_check"].(map[string]any)
+	require.Equal(t, strings.TrimPrefix(explicit.selectedDigest(), "sha256:"), probe["digest"])
+	warm, err := s.getExistingModelForRunner("mixedcase:q4", "")
+	require.NoError(t, err)
+	require.Empty(t, warm.runnerSelection)
+	require.Equal(t, manifest.RunnerGGML, explicit.runnerSelection)
+	require.Equal(t, explicit.selectedDigest(), warm.selectedDigest())
+}
+
 func TestVersionProfileHeaderProbeReturnsFreshNamedDigest(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	name := model.ParseName("header-profile:latest")

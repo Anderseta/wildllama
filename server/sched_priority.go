@@ -45,7 +45,9 @@ func modelAffinity(req *LlmRequest) pendingModelAffinity {
 	if m.profileDraft != nil {
 		// Only the sidecar identity belongs here. The binding's base would
 		// keep the full previous model alive after it was unloaded.
-		draft = &profileDraftBinding{file: m.profileDraft.file}
+		snapshot := *m.profileDraft
+		snapshot.base = nil
+		draft = &snapshot
 	}
 	return pendingModelAffinity{
 		key: schedulerModelKey(m), runner: m.Runner, draftPath: m.DraftPath, profileDraft: draft,

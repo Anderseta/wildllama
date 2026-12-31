@@ -380,7 +380,11 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		}
 
 		if len(draftLayers) > 0 {
-			if err := validateAttachedDraft(baseLayers, draftLayers[0], "auto"); err != nil {
+			mode, _ := r.Parameters["speculative_type"].(string)
+			if !strings.HasPrefix(mode, "draft-") {
+				mode = "auto"
+			}
+			if err := validateAttachedDraft(baseLayers, draftLayers[0], mode); err != nil {
 				send(createGGUFErrorResponse(err))
 				return
 			}
@@ -764,11 +768,11 @@ func convertDraftModelFromFiles(ctx context.Context, files map[string]string, fn
 	return convertModelFromFilesWithMediaType(ctx, files, manifest.MediaTypeImageDraft, false, fn)
 }
 
-// Validate an attached DFlash head before replacing a working profile. The
+// Validate an attached DFlash or MTP head before replacing a working profile. The
 // target's output table and the assistant's selector can be in later shards,
 // so pass the same logical GGUFs as at launch, without loading any weights.
 func validateAttachedDraft(layers []*modelLayer, draft *modelLayer, mode string) error {
-	if mode == "auto" && draft.GGUF.Architecture() != "dflash" {
+	if mode == "auto" && draft.GGUF.Architecture() != "dflash" && draft.GGUF.Uint("nextn_predict_layers") == 0 {
 		return nil
 	}
 	i := slices.IndexFunc(layers, func(l *modelLayer) bool { return l.MediaType == manifest.MediaTypeImageModel })

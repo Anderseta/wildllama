@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
 
@@ -26,6 +27,10 @@ func TestDFlashIDOnlySidecar(t *testing.T) {
 		{"past loop", "dflash.target_layers", []uint32{2, 73}, true, false},
 		{"prediction layer", "dflash.target_layers", []int32{2, 41}, false, false},
 		{"negative tap", "dflash.target_layers", []int32{-1, 2}, false, false},
+		{"missing taps", "dflash.target_layers", nil, false, false},
+		{"scalar tap", "dflash.target_layers", uint32(3), false, false},
+		{"empty taps", "dflash.target_layers", []int32{}, false, false},
+		{"too many candidates", "dflash.selector_top_k", uint32(2049), false, false},
 		{"wrong width", "dflash.embedding_length", uint32(1024), false, false},
 		{"wrong vocabulary", "dflash.vocab_size", uint32(2049), false, false},
 		{"out of range mask", "tokenizer.ggml.mask_token_id", uint32(2048), false, false},
@@ -56,6 +61,51 @@ func TestDFlashIDOnlySidecar(t *testing.T) {
 				if _, err := cfg.PrepareDraft(target, opts); (err == nil) != tc.valid {
 					t.Errorf("mode %s: %v, want valid=%t", mode, err, tc.valid)
 				}
+			}
+		})
+	}
+}
+
+func TestDFlashSelectorTables(t *testing.T) {
+	// The number of feature taps can differ from the number of draft blocks.
+	// Both selector tables must have a row for every target token.
+	target := loadTestGGUF(t, gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.block_count": uint32(40),
+		"qwen4exp.embedding_length": uint32(8), "tokenizer.ggml.tokens": make([]string, 32),
+	})
+	meta := gguftest.KV{
+		"general.architecture": "dflash", "dflash.embedding_length": uint32(8),
+		"dflash.block_count": uint32(1), "dflash.target_layers": []int32{2, 40},
+		"dflash.selector_top_k": uint32(8), "dflash.selector_rank": uint32(4),
+		"dflash.vocab_size": uint32(32), "tokenizer.ggml.mask_token_id": uint32(31),
+	}
+	for _, tc := range []struct {
+		name                 string
+		fc, rank, prev, next uint64
+		valid                bool
+	}{
+		{"two taps", 16, 4, 32, 32, true},
+		{"one tap projection", 8, 4, 32, 32, false},
+		{"wrong selector width", 16, 8, 32, 32, false},
+		{"smaller predecessor", 16, 4, 31, 32, false},
+		{"smaller successor", 16, 4, 32, 31, false},
+		{"missing successor", 16, 4, 32, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tensors := []*gguftest.Tensor{
+				testGGUFTensor("fc.weight", gguf.TensorTypeF32, []uint64{tc.fc, 8}),
+				testGGUFTensor("selector_hidden.weight", gguf.TensorTypeF32, []uint64{8, tc.rank}),
+				testGGUFTensor("selector_predecessor.weight", gguf.TensorTypeF32, []uint64{4, tc.prev}),
+			}
+			if tc.next != 0 {
+				tensors = append(tensors, testGGUFTensor("selector_successor.weight", gguf.TensorTypeF32, []uint64{4, tc.next, 1}))
+			}
+			path, _ := writeTestGGUF(t, meta, tensors)
+			cfg := LlamaServerConfig{DraftModelPath: path}
+			opts := api.DefaultOptions()
+			opts.SpeculativeType, opts.DraftNumPredict = draftTypeDFlash, 3
+			if _, err := cfg.PrepareDraft(target, opts); (err == nil) != tc.valid {
+				t.Errorf("PrepareDraft: %v, want valid=%v", err, tc.valid)
 			}
 		})
 	}

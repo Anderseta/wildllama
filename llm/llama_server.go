@@ -1308,7 +1308,9 @@ func ExternalDraftType(path string, shards ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("load draft model metadata: %w", err)
 	}
-	return draftLaunchType(externalDraftType(f), shards), nil
+	// Report the actual algorithm to /api/show. Only the launch path can
+	// omit --spec-type when native detection already sees the Markov head.
+	return externalDraftType(f), nil
 }
 
 // Native DSpark detection reads only the first GGUF. For split drafts,
@@ -1371,18 +1373,52 @@ type DraftPlan struct {
 	model *gguf.Model
 }
 
+// Qwen4 and NemoChonk consume a family-specific hidden state. Do not
+// impose their contract on architectures with trained projection bridges.
+func validatePairedMTP(target, draft *gguf.Metadata) error {
+	arch, head := target.Architecture(), draft.Architecture()
+	paired := func(a string) bool { return a == "qwen4exp" || a == NemoChonkArchitecture }
+	if !paired(arch) && !paired(head) {
+		return nil
+	}
+	if arch != head {
+		return fmt.Errorf("%s MTP head is incompatible with %s target", head, arch)
+	}
+	if blocks, ok := draft.UintOK("block_count"); ok && draft.Uint("nextn_predict_layers") > blocks {
+		return fmt.Errorf("%s MTP prediction layers exceed block count", arch)
+	}
+	for _, key := range []string{"embedding_length", "hyper_connection.count"} {
+		t, tok := target.UintOK(key)
+		d, dok := draft.UintOK(key)
+		if (target.Has(key) && (!tok || t == 0)) || (draft.Has(key) && (!dok || d == 0)) {
+			return fmt.Errorf("invalid %s MTP %s", arch, key)
+		}
+		if tok && dok && t != d {
+			return fmt.Errorf("%s MTP %s %d does not match target %d", arch, key, d, t)
+		}
+	}
+	t, tok := target.KeyValue("tokenizer.ggml.tokens").ArrayLen()
+	d, dok := draft.KeyValue("tokenizer.ggml.tokens").ArrayLen()
+	if tok && dok && t != d {
+		return fmt.Errorf("%s MTP vocabulary size %d does not match target %d", arch, d, t)
+	}
+	return nil
+}
+
 // PrepareDraft resolves the same sidecar for admission and launch. Disabled
 // and self-speculative profiles must work even after the file was removed.
 func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (DraftPlan, error) {
 	mode := opts.SpeculativeType
 	var plan DraftPlan
+	// This is a result of resolving the current target. A prior admission
+	// pass cannot supply evidence of an embedded head for another GGUF.
+	config.EnableMTP = false
 	clearExternal := func() {
 		config.DraftModelPath, config.DraftModelShardPaths, config.DraftRevision = "", nil, ""
 		plan = DraftPlan{}
 	}
 	if opts.DraftNumPredict <= 0 || mode == "none" || strings.HasPrefix(mode, "ngram-") {
 		clearExternal()
-		config.EnableMTP = false
 		return plan, nil
 	}
 	if config.DraftModelPath != "" {
@@ -1400,13 +1436,25 @@ func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (
 			switch plan.kind {
 			case draftTypeDFlash, draftTypeDFlash2, draftTypeDSpark, draftTypeEagle3:
 				return DraftPlan{}, fmt.Errorf("%s cannot use a %s draft model", mode, plan.kind)
+			case draftTypeMTP:
+				if layers, mtp, _, known := estimateMemoryLayers(model.KV()); known && layers == mtp {
+					return DraftPlan{}, fmt.Errorf("%s requires a standalone model with a trunk", mode)
+				}
 			}
 			plan.kind = draftTypeSimple
 		}
 		if mode == draftTypeMTP && plan.kind != draftTypeMTP && hasMTPDraft(f) {
 			clearExternal()
-		} else if (mode == draftTypeMTP || mode == draftTypeEagle3) && plan.kind != "" && mode != plan.kind {
+		} else if (mode == draftTypeMTP || mode == draftTypeEagle3) && mode != plan.kind {
+			if plan.kind == "" {
+				return DraftPlan{}, fmt.Errorf("%s requires a matching draft head, missing from %s GGUF", mode, model.KV().Architecture())
+			}
 			return DraftPlan{}, fmt.Errorf("%s cannot use a %s draft model", mode, plan.kind)
+		}
+		if plan.kind == draftTypeMTP && f != nil {
+			if err := validatePairedMTP(f.KV(), model.KV()); err != nil {
+				return DraftPlan{}, err
+			}
 		}
 	}
 	if plan.kind == draftTypeDFlash2 || mode == draftTypeDFlash2 || (plan.kind == draftTypeDFlash && f != nil && f.KV().Architecture() == MuseGlimmerArchitecture) {
@@ -1435,7 +1483,7 @@ func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (
 		if mode == draftTypeEagle3 || mode == draftTypeSimple {
 			return DraftPlan{}, fmt.Errorf("%s requires a separate DRAFT GGUF", mode)
 		}
-		if config.EnableMTP || hasMTPDraft(f) {
+		if hasMTPDraft(f) {
 			config.EnableMTP = true
 			plan.kind = draftTypeMTP
 		} else if mode == draftTypeMTP {
@@ -1447,11 +1495,11 @@ func (config *LlamaServerConfig) PrepareDraft(f *gguf.Model, opts api.Options) (
 	return plan, nil
 }
 
-// The native context counter is 32-bit. Check the product before building
-// -c or the embedding batch, so a wrap cannot turn it into -c 0 (automatic).
+// The native context counter is 32-bit. Include per-slot KV padding as in
+// EstimateServerVRAM, even if the unpadded -c argument itself fits.
 func validNativeContext(tokens, parallel int) bool {
 	return parallel > 0 && parallel <= math.MaxInt32 && tokens >= 0 &&
-		uint64(tokens) <= uint64(math.MaxUint32)/uint64(parallel) && tokens <= math.MaxInt/parallel
+		vramRoundUp(uint64(tokens), 256) <= uint64(math.MaxUint32)/uint64(parallel) && tokens <= math.MaxInt/parallel
 }
 
 // NewLlamaServerRunner creates a new llama-server runner that wraps the upstream llama-server binary.

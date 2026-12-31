@@ -172,6 +172,35 @@ func TestEstimateServerVRAMQwen4ExternalDraft(t *testing.T) {
 	}
 }
 
+func TestEstimateQwen4StandaloneMTPHead(t *testing.T) {
+	clearEstimateCacheEnvironment(t)
+	opts := api.DefaultOptions()
+	opts.SpeculativeType, opts.DraftNumPredict, opts.NumCtx = draftTypeMTP, 2, 8192
+	target := loadTestGGUF(t, qwen4MemoryMetadata())
+	header := qwen4MemoryMetadata()
+	header["qwen4exp.block_count"] = uint32(1)
+	header["qwen4exp.attention.recurrent_layers"] = []bool{false}
+	header["qwen4exp.attention.compress_ratios"] = []uint32{4}
+	path, head := writeTestGGUF(t, header, nil)
+	cfg := LlamaServerConfig{DraftModelPath: path}
+	plan, err := cfg.PrepareDraft(target, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	embedded := EstimateServerVRAM("", target, opts, 1)
+	got := plan.EstimateServerVRAM("", target, opts, 1)
+	if !embedded.Valid || !got.Valid || got.KV != embedded.KV || got.Recurrent != embedded.Recurrent {
+		t.Errorf("the same head must cost the same cache: %+v vs %+v", embedded, got)
+	}
+	if EstimateServerVRAM("", head, opts, 1).Valid {
+		t.Fatal("a standalone MTP head has no target trunk")
+	}
+	opts.SpeculativeType = draftTypeSimple
+	if _, err := cfg.PrepareDraft(target, opts); err == nil {
+		t.Fatal("a standalone MTP head cannot draft independently")
+	}
+}
+
 func TestEstimateMoEWithAuxiliaryCache(t *testing.T) {
 	clearEstimateCacheEnvironment(t)
 	kv := qwen4MemoryMetadata()
@@ -573,7 +602,7 @@ func TestEstimateServerVRAMNativeContextLimit(t *testing.T) {
 	}
 	f := loadTestGGUF(t, qwen35MemoryMetadata())
 	opts := api.DefaultOptions()
-	for _, dimensions := range [][2]int{{-1, 1}, {131072, 0}, {131072, 32768}, {8192, math.MaxInt}} {
+	for _, dimensions := range [][2]int{{-1, 1}, {131072, 0}, {131072, 32768}, {131071, 32768}, {8192, math.MaxInt}} {
 		opts.NumCtx = dimensions[0]
 		parallel := dimensions[1]
 		if validNativeContext(opts.NumCtx, parallel) || EstimateServerVRAM("", f, opts, parallel).Valid {
@@ -663,6 +692,13 @@ func TestEstimateServerVRAMNemoChonk(t *testing.T) {
 			if !got.Valid || got.Weights != e.Weights+aux.FileSize() || got.KV != e.KV+extraMiB<<20 ||
 				got.InitialKV != got.KV || got.Recurrent != 2*e.Recurrent {
 				t.Fatalf("NemoChonk paired %d-layer header, %s: %+v", n, format, got)
+			}
+			embedded := EstimateServerVRAM("", aux, opts, 1)
+			if n == 1 && embedded.Valid {
+				t.Fatal("NemoChonk head cannot be loaded alone as a complete model")
+			}
+			if n == 41 && (!embedded.Valid || embedded.KV != got.KV || embedded.Recurrent != got.Recurrent) {
+				t.Errorf("NemoChonk embedded %s: %+v, external: %+v", format, embedded, got)
 			}
 		}
 	}

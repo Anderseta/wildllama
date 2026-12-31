@@ -3236,9 +3236,10 @@ func TestExternalDraftType(t *testing.T) {
 			want: draftTypeDFlash,
 		},
 		{
-			name:    "DSpark retains native detection",
+			name:    "single-file DSpark advertises the Markov head",
 			kv:      gguftest.KV{"general.architecture": "dflash"},
 			tensors: []*gguftest.Tensor{testGGUFTensor("markov_w1.weight", gguf.TensorTypeF32, []uint64{1})},
+			want:    draftTypeDSpark,
 		},
 		{
 			name: "eagle3",
@@ -3388,6 +3389,13 @@ func TestResolveDraftConfigForProfileSwitch(t *testing.T) {
 	if kind, err := resolveDraftConfig(embedded, opts, &cfg); err != nil || kind != draftTypeMTP || !cfg.EnableMTP || cfg.DraftModelPath != "" || cfg.DraftRevision != "" {
 		t.Fatal("embedded MTP fallback", kind, err)
 	}
+	if _, err := resolveDraftConfig(target, opts, &cfg); err == nil {
+		t.Fatal("stale MTP flag accepted a model without prediction weights")
+	}
+	opts.SpeculativeType = "auto"
+	if kind, err := resolveDraftConfig(target, opts, &cfg); err != nil || kind != "" || cfg.EnableMTP {
+		t.Fatal("MTP leaked to another target", kind, err)
+	}
 }
 
 func TestExplicitMTPRequiresPredictionWeights(t *testing.T) {
@@ -3400,6 +3408,13 @@ func TestExplicitMTPRequiresPredictionWeights(t *testing.T) {
 	if _, err := cfg.PrepareDraft(target, opts); err == nil || !strings.Contains(err.Error(), "draft-mtp") {
 		t.Fatalf("missing embedded head and no sidecar: %v", err)
 	}
+	for _, mode := range []string{draftTypeMTP, draftTypeEagle3} {
+		opts.SpeculativeType = mode
+		plain := LlamaServerConfig{DraftModelPath: target.Files()[0]}
+		if _, err := plain.PrepareDraft(target, opts); err == nil || !strings.Contains(err.Error(), mode) {
+			t.Errorf("%s accepted a regular Qwen4 trunk as its sidecar: %v", mode, err)
+		}
+	}
 	opts.SpeculativeType = "auto"
 	if plan, err := cfg.PrepareDraft(target, opts); err != nil || plan.kind != "" || cfg.EnableMTP {
 		t.Fatalf("auto enabled missing MTP: %+v %v", plan, err)
@@ -3408,6 +3423,44 @@ func TestExplicitMTPRequiresPredictionWeights(t *testing.T) {
 	cfg.DraftModelPath, _ = writeTestGGUF(t, qwen4MemoryMetadata(), nil)
 	if plan, err := cfg.PrepareDraft(target, opts); err != nil || plan.kind != draftTypeMTP || plan.model == nil {
 		t.Fatalf("failed to select Qwen4 sidecar: %+v %v", plan, err)
+	}
+}
+
+func TestQwen4MTPCompatibility(t *testing.T) {
+	meta := qwen4MemoryMetadata()
+	meta["tokenizer.ggml.tokens"] = []string{"a", "b", "c"}
+	target := loadTestGGUF(t, meta)
+	for _, key := range []string{"qwen4exp.embedding_length", "qwen4exp.hyper_connection.count", "qwen4exp.nextn_predict_layers", "tokenizer.ggml.tokens"} {
+		bad := qwen4MemoryMetadata()
+		bad[key] = uint32(128)
+		if key == "tokenizer.ggml.tokens" {
+			bad[key] = []string{"a", "b"}
+		}
+		path, _ := writeTestGGUF(t, bad, nil)
+		for _, mode := range []string{"auto", draftTypeMTP} {
+			cfg := LlamaServerConfig{DraftModelPath: path}
+			opts := api.DefaultOptions()
+			opts.SpeculativeType, opts.DraftNumPredict = mode, 2
+			if _, err := cfg.PrepareDraft(target, opts); err == nil {
+				t.Errorf("%s accepted incompatible Qwen4 head: %s", mode, key)
+			}
+		}
+	}
+}
+
+func TestMTPRejectsUnrelatedPredictionHeads(t *testing.T) {
+	qwen := loadTestGGUF(t, qwen4MemoryMetadata())
+	nemo := loadTestGGUF(t, gguftest.KV{
+		"general.architecture": NemoChonkArchitecture, "nemochonk.embedding_length": uint32(3072),
+		"nemochonk.block_count": uint32(41), "nemochonk.nextn_predict_layers": uint32(1),
+	})
+	opts := api.DefaultOptions()
+	opts.SpeculativeType, opts.DraftNumPredict = "auto", 2
+	for _, pair := range [][2]*gguf.Model{{nemo, qwen}, {qwen, nemo}} {
+		cfg := LlamaServerConfig{DraftModelPath: pair[1].Files()[0]}
+		if _, err := cfg.PrepareDraft(pair[0], opts); err == nil || !strings.Contains(err.Error(), "incompatible") {
+			t.Fatalf("cross-family MTP: %v", err)
+		}
 	}
 }
 

@@ -54,6 +54,34 @@ func TestResidentDrafterDoesNotBecomeManifestDefault(t *testing.T) {
 	if err != nil || !r.matchesRequestLocked(&LlmRequest{model: same, opts: opts}) {
 		t.Fatal("unchanged binding should be reused", err)
 	}
+	initial := llamaServerConfigForModel(bound).DraftRevision
+	if initial == "" || (!bound.profileDraft.volatile && initial != llamaServerConfigForModel(same).DraftRevision) ||
+		!sameProfileDraft(modelAffinity(pending).profileDraft, same.profileDraft) {
+		t.Fatal("unchanged sidecar lost its revision")
+	}
+	replacement := filepath.Join(dir, "replacement")
+	if err := os.WriteFile(replacement, []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mtime := bound.profileDraft.file.ModTime()
+	if err := os.Chtimes(replacement, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := resolveProfileDrafter(bound, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.matchesRequestLocked(&LlmRequest{model: replaced, opts: opts}) || pending.checkStartupSidecars() == nil {
+		t.Fatal("reused a replaced sidecar with the same length and mtime")
+	}
+	if llamaServerConfigForModel(replaced).DraftRevision == initial {
+		t.Error("placement and checkpoint keys retained the previous sidecar revision")
+	}
+	pending.model = replaced
+	r.model.Store(replaced)
 	if err := os.WriteFile(path, []byte("updated-sidecar"), 0600); err != nil {
 		t.Fatal(err)
 	}

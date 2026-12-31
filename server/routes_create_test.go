@@ -717,6 +717,39 @@ func TestCreateFromModelReplacesInheritedGGUFDraft(t *testing.T) {
 	}
 }
 
+func TestCreateRejectsIncompatibleMTPBeforeReplacingModel(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, target := createBinFile(t, gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.embedding_length": uint32(2048),
+	}, nil)
+	_, draft := createBinFile(t, gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.embedding_length": uint32(1024),
+		"qwen4exp.nextn_predict_layers": uint32(1),
+	}, nil)
+	var s Server
+	req := api.CreateRequest{Model: "keep-profile", Stream: &stream, Files: map[string]string{"model.gguf": target}}
+	if w := createRequest(t, s.CreateHandler, req); w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	old, err := GetModel(req.Model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Files, req.From = nil, req.Model
+	req.DraftFiles = map[string]string{"wrong-head.gguf": draft}
+	if w := createRequest(t, s.CreateHandler, req); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "embedding_length") {
+		t.Fatalf("incompatible head: %d %s", w.Code, w.Body.String())
+	}
+	req.DraftFiles = map[string]string{"plain.gguf": target}
+	req.Parameters = map[string]any{"speculative_type": "draft-dspark"}
+	if w := createRequest(t, s.CreateHandler, req); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Markov") {
+		t.Fatalf("DSpark without a Markov head: %d %s", w.Code, w.Body.String())
+	}
+	if current, err := GetModel(req.Model); err != nil || current.Digest != old.Digest || current.DraftPath != "" {
+		t.Fatalf("failed edit changed the working profile: %v", err)
+	}
+}
+
 func TestCreateModelDoesNotGroupSplitGGUFsAcrossDirectories(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	firstDigest := createSplitGGUFShard(t, 0, 2, 2, "blk.0.attn_q.weight")

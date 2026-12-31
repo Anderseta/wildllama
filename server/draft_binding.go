@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/filesnapshot"
@@ -17,8 +18,10 @@ import (
 // A resident model holds the effective sidecar. Resolve later requests from
 // the immutable manifest, including its original draft and any shards.
 type profileDraftBinding struct {
-	base *Model
-	file os.FileInfo
+	base     *Model
+	file     os.FileInfo
+	revision string
+	volatile bool
 }
 
 func (m *Model) manifestModel() *Model {
@@ -32,7 +35,38 @@ func sameProfileDraft(a, b *profileDraftBinding) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return filesnapshot.Same(a.file, b.file)
+	return (a.revision == b.revision || a.volatile && b.volatile) && filesnapshot.Same(a.file, b.file)
+}
+
+// Capture the change stamp and file ID on one handle. Size and mtime alone
+// can survive replacing a sidecar, including restoring an older backup.
+func snapshotProfileDraft(path string) (*profileDraftBinding, error) {
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, errors.New("invalid local draft binding, expected a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !filesnapshot.Same(before, info) {
+		return nil, errors.New("profile draft changed during inspection")
+	}
+	revision, ok := filesnapshot.Stamp(f, info)
+	if !ok {
+		// Without a reliable change stamp, limit reuse to the resident
+		// file ID. Never restore a persisted checkpoint from size/mtime.
+		revision = uuid.NewString()
+	}
+	return &profileDraftBinding{file: info, revision: revision, volatile: !ok}, nil
 }
 
 func sameLoopAdapter(a, b os.FileInfo) bool {
@@ -52,11 +86,11 @@ func (req *LlmRequest) checkStartupSidecars() error {
 		}
 	}
 	if bound := req.model.profileDraft; bound != nil {
-		current, err := filesnapshot.Stat(req.model.DraftPath)
+		current, err := snapshotProfileDraft(req.model.DraftPath)
 		if err != nil {
 			return fmt.Errorf("profile draft: %w", err)
 		}
-		if !filesnapshot.Same(bound.file, current) {
+		if !sameProfileDraft(bound, current) {
 			return errors.New("profile draft changed while loading the model, retry the request")
 		}
 	}
@@ -78,27 +112,16 @@ func resolveProfileDrafter(m *Model, opts api.Options) (*Model, error) {
 		return m, nil
 	}
 	binding := filepath.Join(root, "drafts", "bindings", digest, mode+".gguf")
-	info, err := os.Lstat(binding)
+	snapshot, err := snapshotProfileDraft(binding)
 	if errors.Is(err, os.ErrNotExist) {
 		return m, nil
 	}
 	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("invalid local %s binding for target %s", mode, blob)
-	}
-	// Windows may lazily resolve a path-based FileInfo's file ID. Capture it
-	// from a handle now so a later replacement at the same path is detectable.
-	info, err = filesnapshot.Capture(binding, info)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("invalid local %s binding for target %s", mode, blob)
+		return nil, fmt.Errorf("invalid local %s binding for target %s: %w", mode, blob, err)
 	}
 	selected := *m
-	selected.profileDraft = &profileDraftBinding{base: m, file: info}
+	snapshot.base = m
+	selected.profileDraft = snapshot
 	selected.DraftPath = binding
 	selected.DraftShardPaths = nil
 	return &selected, nil

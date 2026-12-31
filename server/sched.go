@@ -890,6 +890,12 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, s *Scheduler) bool
 	}
 	runner.refCount++
 	pending.assigned = runner
+	// Several tags or profile revisions can share the same loaded GGUF.
+	// Publish the latest compatible selection for /api/ps and media
+	// suspension. In-flight requests keep their own immutable Model.
+	if pending.model.Name != "" && runner.model.Load() != pending.model {
+		runner.model.Store(pending.model)
+	}
 	runner.lastUsed = time.Now()
 	runner.useCount++
 	if runner.expireTimer != nil {

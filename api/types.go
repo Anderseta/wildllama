@@ -1365,7 +1365,7 @@ func (opts *Options) FromMap(m map[string]any) error {
 		}
 		if key == "speculative_type" && val != nil {
 			value, ok := val.(string)
-			if !ok || !slices.Contains([]string{"", "auto", "none", "draft-mtp", "draft-eagle3", "draft-dflash", "draft-dflash2", "ngram-simple", "ngram-mod", "ngram-cache"}, value) {
+			if !ok || !slices.Contains([]string{"", "auto", "none", "draft-simple", "draft-mtp", "draft-eagle3", "draft-dflash", "draft-dflash2", "draft-dspark", "ngram-simple", "ngram-mod", "ngram-cache"}, value) {
 				return fmt.Errorf("unsupported speculative_type")
 			}
 		}

@@ -98,7 +98,7 @@ func (d DraftPlan) EstimateServerVRAM(modelPath string, f *gguf.Model, opts api.
 		kv := d.model.KV()
 		switch d.kind {
 		case draftTypeMTP:
-			if (embeddedMTPLayout(kv.Architecture()) || kv.Architecture() == NemoChonkArchitecture) &&
+			if embeddedMTPLayout(kv.Architecture()) &&
 				!e.addModelCache(kv, opts, parallel, context, context, externalMTP) {
 				return e
 			}
@@ -151,7 +151,9 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 		opts.SpeculativeType = draftTypeMTP
 	}
 	layers, mtpLayers, headOverride, ok := estimateMemoryLayers(kv)
-	if !ok {
+	// A separate MTP GGUF may describe just the prediction head, or the
+	// full layout including its trunk. A target or independent draft needs a trunk.
+	if !ok || (mtpLayers == layers && role != externalMTP) {
 		return false
 	}
 	trunkLayers := layers - mtpLayers
@@ -167,15 +169,6 @@ func (e *ServerVRAMEstimate) addModelCache(kv *gguf.Metadata, opts api.Options, 
 	case targetWithSidecar:
 		mtpLayers = 0 // a selected external draft replaces the embedded head
 	case externalMTP:
-		// Count the prediction layers only. NemoChonk can describe either
-		// just the paired head or the full layout including its trunk.
-		if kv.Architecture() == NemoChonkArchitecture {
-			mtpLayers = kv.Uint("nextn_predict_layers")
-			if mtpLayers > layers {
-				return false
-			}
-			trunkLayers = layers - mtpLayers
-		}
 		if mtpLayers == 0 {
 			return false
 		}
@@ -405,7 +398,7 @@ func physicalGenerationBatch(opts api.Options) int {
 }
 
 func embeddedMTPLayout(arch string) bool {
-	return qwenMTPLayout(arch) || arch == "deepseek2" || arch == "glm4moelite"
+	return qwenMTPLayout(arch) || arch == "deepseek2" || arch == "glm4moelite" || arch == NemoChonkArchitecture
 }
 
 func qwenMTPLayout(arch string) bool {
@@ -451,7 +444,7 @@ func estimateMemoryLayers(kv *gguf.Metadata) (layers, mtp, headOverride uint64, 
 			}
 		}
 	}
-	return layers, mtp, headOverride, layers <= 4096 && mtp < layers
+	return layers, mtp, headOverride, layers <= 4096 && mtp <= layers
 }
 
 // Mirror collapse_u32_array_to_max in llama-ollama-compat.cpp. Only a

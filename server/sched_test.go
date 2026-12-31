@@ -20,6 +20,7 @@ import (
 	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
 )
@@ -880,6 +881,35 @@ func TestSchedUseLoadedRunner(t *testing.T) {
 	done()
 	fin := <-finished
 	require.Equal(t, req, fin)
+}
+
+func TestSchedWarmProfileTracksLatestManifestForMediaRestore(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	name := model.ParseName("warm-profile")
+	write := func(data string) *Model {
+		t.Helper()
+		require.NoError(t, manifest.WriteManifestData(name, []byte(data)))
+		m, err := loadExistingModelForRunner(name.String(), "")
+		require.NoError(t, err)
+		m.ModelPath = "identical.gguf"
+		return m
+	}
+	old := write(`{"schemaVersion":2,"layers":[]}`)
+	current := write(`{"schemaVersion":2,"layers":[],"updated":true}`)
+	require.NotEqual(t, old.Digest, current.Digest)
+	opts := api.DefaultOptions()
+	req := &LlmRequest{ctx: ctx, model: current, opts: opts, successCh: make(chan *runnerRef, 1)}
+	r := withModel(&runnerRef{llama: &mockLlm{}, Options: &opts, contextShift: true}, old)
+	s := &Scheduler{finishedReqCh: make(chan *LlmRequest, 1)}
+	require.True(t, req.useLoadedRunner(r, s))
+	require.Same(t, current, r.status.Load().model)
+	saved := imageTextState{model: r.model.Load(), options: opts}
+	restored, err := saved.restoreModel()
+	require.NoError(t, err)
+	require.Same(t, current, restored)
+	require.NotEqual(t, current.Digest, old.Digest)
 }
 
 func TestSchedUpdateFreeSpace(t *testing.T) {

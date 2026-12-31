@@ -1795,6 +1795,13 @@ func (s *Server) getExistingModelForRunner(name, runner string) (*Model, error) 
 					continue
 				}
 			}
+			if loaded.runnerSelection != runner {
+				// A warm hit may change the explicit/default selection. Keep
+				// the request's intent for a later media restore.
+				selected := *loaded
+				selected.runnerSelection = runner
+				return &selected, nil
+			}
 			return loaded, nil
 		}
 	}
@@ -1810,15 +1817,25 @@ func (s *Server) getExistingModelForRunner(name, runner string) (*Model, error) 
 // stored spelling of a model.
 func loadExistingModelForRunner(name, runner string) (*Model, error) {
 	n := model.ParseName(name)
-	if !n.IsValid() || manifest.IsDigestReferenceName(n) {
+	if !n.IsValid() {
 		return GetModelForRunner(name, runner)
 	}
 
-	selected, err := manifest.FindNamedManifestForRunner(n, runner)
+	selected, err := existingManifestForRunner(n, runner)
 	if err != nil {
 		return nil, err
 	}
-	return modelFromManifest(selected.Name(), selected)
+	if !manifest.IsDigestReferenceName(n) {
+		n = selected.Name()
+	}
+	return modelFromManifest(n, selected)
+}
+
+func existingManifestForRunner(n model.Name, runner string) (*manifest.Manifest, error) {
+	if manifest.IsDigestReferenceName(n) {
+		return manifest.ParseNamedManifestForRunner(n, runner)
+	}
+	return manifest.FindNamedManifestForRunner(n, runner)
 }
 
 // getExistingName searches the models directory for the longest prefix match of
@@ -3348,7 +3365,7 @@ func llamaServerConfigForModel(m *Model) llm.LlamaServerConfig {
 	if d := m.profileDraft; d != nil {
 		// Mutable profile bindings are outside the manifest digest. Include
 		// the revision in the checkpoint and placement fingerprints.
-		cfg.DraftRevision = fmt.Sprintf("%d:%d", d.file.Size(), d.file.ModTime().UnixNano())
+		cfg.DraftRevision = d.revision
 	}
 	return cfg
 }

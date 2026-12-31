@@ -56,6 +56,16 @@ func TestMuseGlimmerDraftAndWindowPlan(t *testing.T) {
 			}
 		}
 	})
+	t.Run("token count must match shared vocabulary", func(t *testing.T) {
+		_, draft := writeTestGGUF(t, dmeta, head())
+		m := loadTestGGUF(t, gguftest.KV{
+			"general.architecture": "muse-glimmer", "muse-glimmer.block_count": uint32(52),
+			"muse-glimmer.embedding_length": uint32(64), "tokenizer.ggml.tokens": make([]string, 33),
+		})
+		if err := ValidateMuseAssistant(m.KV(), draft, 15); err == nil {
+			t.Fatal("accepted selector with fewer rows than target tokens")
+		}
+	})
 	path, _ := writeTestGGUF(t, dmeta, head())
 	t.Run("packed target only admits automatic speculation with space", func(t *testing.T) {
 		_, packed := writeTestGGUF(t, meta, []*gguftest.Tensor{

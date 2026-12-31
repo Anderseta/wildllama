@@ -2,7 +2,6 @@ package llm
 
 import (
 	"fmt"
-	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -127,55 +126,30 @@ func ValidateMuseAssistant(target *gguf.Metadata, draft *gguf.Model, n int) erro
 	if a, b := museVersion(t), museVersion(d); a != "" && b != "" && a != b {
 		return fmt.Errorf("Muse Glimmer %s cannot use a DFlash-2 assistant for Muse Glimmer %s", a, b)
 	}
-	rank := d.Uint("selector_rank")
-	if rank == 0 || d.EmbeddingLength() == 0 || d.EmbeddingLength() != t.EmbeddingLength() || d.Uint("selector_top_k") == 0 ||
+	if d.EmbeddingLength() != t.EmbeddingLength() || d.Uint("selector_top_k") == 0 ||
 		d.Uint("block_size") < 2 || d.BlockCount() == 0 || d.BlockCount() > t.BlockCount() {
 		return fmt.Errorf("incompatible Muse Glimmer DFlash-2 assistant dimensions")
 	}
-	// Compare only GGUF headers, even for very large target vocabularies.
-	// The assistant borrows the target token embedding and output layer.
-	width := d.EmbeddingLength()
-	matrix := func(shape []uint64, rows, cols uint64) bool {
-		if len(shape) < 2 || shape[0] != rows || shape[1] != cols {
-			return false
-		}
-		// GGUF writers may retain trailing unit dimensions.
-		for _, dim := range shape[2:] {
-			if dim != 1 {
-				return false
-			}
-		}
-		return true
+	indices := d.KeyValue("target_layers")
+	if count, ok := indices.ArrayLen(); !ok || uint64(count) != d.BlockCount() {
+		return fmt.Errorf("invalid Muse Glimmer DFlash-2 target layer array")
 	}
-	shape := func(name string) []uint64 {
-		for _, tensor := range draft.Tensors().Items(name) {
-			if tensor.Name == name {
-				return tensor.Shape
-			}
-		}
-		return nil
+	vocab, err := dflashSelectorVocab(d, d.BlockCount())
+	if err != nil {
+		return fmt.Errorf("Muse Glimmer DFlash-2: %w", err)
 	}
-	if d.BlockCount() > math.MaxUint64/width || !matrix(shape("selector_hidden.weight"), width, rank) ||
-		!matrix(shape("fc.weight"), d.BlockCount()*width, width) {
-		return fmt.Errorf("incompatible Muse Glimmer DFlash-2 feature projection")
-	}
-	// Metadata-only targets may omit the embedding tensor. Both selector
-	// tables still have to address the same vocabulary.
-	pre := shape("selector_predecessor.weight")
-	if len(pre) < 2 || !matrix(pre, rank, pre[1]) || d.Uint("selector_top_k") > pre[1] ||
-		!matrix(shape("selector_successor.weight"), rank, pre[1]) {
-		return fmt.Errorf("incompatible Muse Glimmer DFlash-2 vocabulary")
+	if count, ok := t.KeyValue("tokenizer.ggml.tokens").ArrayLen(); ok && uint64(count) != vocab {
+		return fmt.Errorf("Muse Glimmer DFlash-2 vocabulary size %d does not match target %d", vocab, count)
 	}
 	// A tied target has no output.weight. An independent output head must
 	// accept exactly the same token IDs as the embedding and both tables.
 	for _, name := range []string{"token_embd.weight", "output.weight"} {
 		for _, tensor := range t.TensorInfos(name) {
-			if tensor.Name == name && !matrix(tensor.Shape, width, pre[1]) {
+			if tensor.Name == name && !dflashMatrix(tensor.Shape, d.EmbeddingLength(), vocab) {
 				return fmt.Errorf("incompatible Muse Glimmer DFlash-2 target tensor %s", name)
 			}
 		}
 	}
-	indices := d.KeyValue("target_layers")
 	var previous uint64
 	for i := uint64(0); i < d.BlockCount(); i++ {
 		layer, ok := indices.LayerUint(i, d.BlockCount())
