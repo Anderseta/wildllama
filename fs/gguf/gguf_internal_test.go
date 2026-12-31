@@ -31,6 +31,29 @@ func TestExpertTensorSnapshotIsolation(t *testing.T) {
 	}
 }
 
+func TestSparseExpertPrefixIsolation(t *testing.T) {
+	tensors := Tensors{items: []TensorInfo{
+		{Name: "blk.0.a", Shape: []uint64{1, 2}},
+		{Name: "output.weight", Shape: []uint64{2}},
+		{Name: "blk.1.b", Shape: []uint64{3}},
+	}}
+	if tensors.Items("no.match") != nil {
+		t.Fatal("expected a nil slice for a missing prefix")
+	}
+	if !tensors.HasPrefix("") || tensors.HasPrefix("blk.1.b.long") || len(tensors.Items("")) != 3 {
+		t.Fatal("empty or overlong prefix changed matching behavior")
+	}
+	items := tensors.Items("blk.")
+	if len(items) != 2 || items[0].Name != "blk.0.a" || items[1].Name != "blk.1.b" {
+		t.Fatalf("unexpected matching tensors: %v", items)
+	}
+	items[0].Shape[0] = 42
+	items[0].Shape = append(items[0].Shape, 43)
+	if tensors.items[0].Shape[0] != 1 || items[1].Shape[0] != 3 {
+		t.Fatal("shape mutation escaped a prefix snapshot")
+	}
+}
+
 func BenchmarkExpertTensorSnapshot(b *testing.B) {
 	tensors := Tensors{items: make([]TensorInfo, 1024)}
 	for i := range tensors.items {

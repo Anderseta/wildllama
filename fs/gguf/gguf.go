@@ -84,7 +84,12 @@ func Open(path string) (*File, error) {
 }
 
 func (f *File) readHeader() (err error) {
-	f.reader = newBufferedReader(f.file, 32<<10)
+	if f.reader == nil {
+		f.reader = newBufferedReader(f.file, 32<<10)
+	} else {
+		f.reader.Reset(f.file)
+		f.reader.offset = 0
+	}
 
 	if _, err := io.ReadFull(f.reader, f.Magic[:]); err != nil {
 		return err
@@ -551,6 +556,9 @@ func readArrayString(f *File, n uint64) (any, error) {
 	}
 
 	little := f.byteOrder == binary.LittleEndian
+	if !keep && little && f.Version > 1 && f.reader.Size() <= MaxStringLength {
+		return skipStringArrayLE(f, size)
+	}
 	for left := size; left > 0; {
 		// Tokenizer vocabularies contain many short strings. Consume complete
 		// records from the existing buffer together, without reading ahead of
@@ -617,6 +625,34 @@ func readArrayString(f *File, n uint64) (any, error) {
 		return skippedArray{size: size}, nil
 	}
 	return values, nil
+}
+
+// The scheduler normally omits the tokenizer. Walk only complete
+// length-prefixed records in the window, which fits MaxStringLength.
+// Use the checked scalar path at boundaries, including oversized values.
+func skipStringArrayLE(f *File, size int) (any, error) {
+	for left := size; left > 0; {
+		buf, _ := f.reader.Peek(f.reader.Buffered())
+		used := 0
+		for left > 0 && used <= len(buf)-8 {
+			n := binary.LittleEndian.Uint64(buf[used:])
+			if n > uint64(len(buf)-used-8) {
+				break
+			}
+			used += 8 + int(n)
+			left--
+		}
+		if used != 0 {
+			_ = f.reader.discard(used)
+		}
+		if left > 0 {
+			if err := skipString(f); err != nil {
+				return nil, err
+			}
+			left--
+		}
+	}
+	return skippedArray{size: size}, nil
 }
 
 func skipString(f *File) error {

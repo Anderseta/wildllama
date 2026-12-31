@@ -141,6 +141,24 @@ func BenchmarkMoEScalarHeader(b *testing.B) {
 	}
 }
 
+func BenchmarkMoELayerDimensions(b *testing.B) {
+	path := writeMetadataFixture(b, gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(256),
+		"qwen4exp.block_count": uint32(40), "qwen4exp.context_length": uint32(65536),
+		"qwen4exp.embedding_length": uint32(2048),
+	}, nil)
+	m, err := gguf.ReadFileMetadata(path, 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if m.ExpertCount() != 256 || m.BlockCount() != 40 || m.ContextLength() != 65536 || m.EmbeddingLength() != 2048 {
+			b.Fatal("incorrect model dimensions")
+		}
+	}
+}
+
 func BenchmarkMoEHeaderScan(b *testing.B) {
 	tokens := make([]string, 248320)
 	for i := range tokens {
@@ -171,6 +189,95 @@ func BenchmarkReadExpertMetadata(b *testing.B) {
 		if err != nil || model.KV().NumTensors() != len(tensors) {
 			b.Fatal(err)
 		}
+	}
+}
+
+func expertShardFixture(t testing.TB, shards, perShard int) []string {
+	t.Helper()
+	paths := make([]string, shards)
+	for part := range paths {
+		tensors := make([]*gguftest.Tensor, perShard)
+		for i := range tensors {
+			idx := part*perShard + i
+			tensors[i] = &gguftest.Tensor{
+				Name: fmt.Sprintf("blk.%06d.ffn_down_exps.weight", idx), Type: gguf.TensorTypeF32,
+				Shape: []uint64{2, 2, 2}, WriterTo: bytes.NewReader(make([]byte, 32)),
+			}
+		}
+		paths[part] = writeMetadataFixture(t, gguftest.KV{
+			"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(2),
+			"split.no": uint16(part), "split.count": uint16(shards), "split.tensors.count": int32(shards * perShard),
+		}, tensors)
+	}
+	return paths
+}
+
+func BenchmarkReadExpertShards(b *testing.B) {
+	const parts, count = 8, 512
+	paths := expertShardFixture(b, parts, count)
+	b.ReportAllocs()
+	for b.Loop() {
+		m, err := gguf.ReadModel(paths[0], 1, paths[1:]...)
+		if err != nil || m.KV().NumTensors() != parts*count {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestReadExpertShardsPreservesDescriptors(t *testing.T) {
+	const parts, count = 3, 347
+	paths := expertShardFixture(t, parts, count)
+	m, err := gguf.ReadModel(paths[0], 1, paths[1:]...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Tensors().Len() != parts*count || m.Tensors().Size() != parts*count*32 {
+		t.Fatalf("got %d tensors, %d bytes", m.Tensors().Len(), m.Tensors().Size())
+	}
+	for _, items := range [][]gguf.TensorInfo{m.KV().TensorInfos("blk."), m.Tensors().Items("blk.")} {
+		if len(items) != parts*count {
+			t.Fatalf("got %d matching descriptors", len(items))
+		}
+		for i, item := range items {
+			if item.Name != fmt.Sprintf("blk.%06d.ffn_down_exps.weight", i) || item.Offset != uint64(i%count)*32 ||
+				!slices.Equal(item.Shape, []uint64{2, 2, 2}) || cap(item.Shape) != 3 {
+				t.Fatalf("tensor %d changed: %+v", i, item)
+			}
+			item.Shape[0] = 0
+		}
+	}
+	if m.Tensors().Size("blk.") != parts*count*32 {
+		t.Fatal("prefix snapshots changed the model")
+	}
+}
+
+func TestReadExpertShardsBeyondReservation(t *testing.T) {
+	const count = 4097
+	paths := expertShardFixture(t, 2, count)
+	m, err := gguf.ReadModel(paths[0], 1, paths[1:]...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := m.Tensors().Items("blk.008193.")
+	if m.Tensors().Len() != 2*count || len(last) != 1 || last[0].Offset != (count-1)*32 ||
+		!m.Tensors().Has("blk.000000.ffn_down_exps.weight") {
+		t.Fatal("large shard did not retain both descriptor tables")
+	}
+}
+
+func BenchmarkExpertPrefix(b *testing.B) {
+	paths := expertShardFixture(b, 1, 2048)
+	m, err := gguf.ReadModel(paths[0], 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, prefix := range []string{"blk.000", "blk.000017.", "v."} {
+		b.Run(prefix, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				m.KV().TensorInfos(prefix)
+			}
+		})
 	}
 }
 

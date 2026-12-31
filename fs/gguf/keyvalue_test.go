@@ -41,6 +41,9 @@ func TestLayerUintRange(t *testing.T) {
 		lo, hi uint64
 	}{
 		{[]uint32{8, 0, 4}, 0, 8},
+		{[]uint32{4294967295, 4}, 4, 4294967295},
+		{[]uint32{}, 9, 9},
+		{[]int32{-1}, 9, 9},
 		{[]int32{2, 8, 1}, 1, 8},
 		{[]uint64{0, ^uint64(0)}, 0, ^uint64(0)},
 		{[]named{0, 2}, 0, 2},

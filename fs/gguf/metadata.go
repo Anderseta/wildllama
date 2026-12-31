@@ -27,8 +27,8 @@ type Metadata struct {
 func (m *Metadata) TensorTypes() iter.Seq2[string, TensorType] {
 	return func(yield func(string, TensorType) bool) {
 		if m != nil {
-			for _, tensor := range m.tensors {
-				if !yield(tensor.Name, tensor.Type) {
+			for i := range m.tensors {
+				if !yield(m.tensors[i].Name, m.tensors[i].Type) {
 					return
 				}
 			}
@@ -43,7 +43,15 @@ func ReadFileMetadata(path string, maxArraySize int) (*Metadata, error) {
 	return readFileMetadata(path, maxArraySize, nil)
 }
 
-func readFileMetadata(path string, maxArraySize int, names map[string]struct{}) (_ *Metadata, err error) {
+// Shards are scanned sequentially. Reuse the input window and decode each
+// part into the tail of the final table, keeping offsets local to that part.
+type shardScan struct {
+	reader *bufferedReader
+	names  map[string]struct{}
+	items  []TensorInfo
+}
+
+func readFileMetadata(path string, maxArraySize int, shards *shardScan) (_ *Metadata, err error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -54,7 +62,7 @@ func readFileMetadata(path string, maxArraySize int, names map[string]struct{}) 
 		}
 	}()
 
-	return readMetadataFromFile(file, maxArraySize, names, false)
+	return readMetadataFromFile(file, maxArraySize, shards, false)
 }
 
 // ReadMetadataFromFile consumes the GGUF header from a regular file positioned
@@ -69,11 +77,14 @@ func ReadDiffusionMetadata(file *os.File, maxArraySize int) (*Metadata, error) {
 	return readMetadataFromFile(file, maxArraySize, nil, true)
 }
 
-func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]struct{}, media bool) (*Metadata, error) {
+func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, media bool) (*Metadata, error) {
 	if maxArraySize == 0 {
 		maxArraySize = defaultMetadataArraySize
 	}
 	f := &File{file: file, maxArraySize: maxArraySize, media: media}
+	if shards != nil {
+		f.reader = shards.reader
+	}
 	defer f.stopReading()
 	if err := f.readHeader(); err != nil {
 		return nil, err
@@ -114,8 +125,30 @@ func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]stru
 	// Only reserve space when even the shortest possible descriptors
 	// (name length, rank, type and offset) can fit. Never trust an
 	// unbounded count from the header.
+	var names map[string]struct{}
+	capacity := 0
 	if remaining := info.Size() - f.reader.offset; remaining >= 0 && f.tensors.count <= uint64(remaining)/24 {
-		f.tensors.values = make([]TensorInfo, 0, min(f.NumTensors(), 4096))
+		capacity = min(f.NumTensors(), 4096)
+	}
+	if shards != nil {
+		shards.reader = f.reader
+		if shards.names == nil {
+			// split.tensors.count is a hint, not a trusted allocation size.
+			// Limit even a well-formed hint to the usual descriptor budget.
+			if total, ok := m.ExactKeyValue("split.tensors.count").nonnegativeUint(); ok && capacity > 0 {
+				capacity = max(capacity, int(min(total, 4096)))
+			}
+			shards.names = make(map[string]struct{}, capacity)
+		}
+		names = shards.names
+	}
+	// If the part exceeds the reservation limit, let it grow independently.
+	// Otherwise its first growth would abandon space in the shared table.
+	if shards != nil && f.tensors.count <= uint64(capacity) {
+		shards.items = slices.Grow(shards.items, capacity)
+		f.tensors.values = shards.items[len(shards.items):]
+	} else if capacity > 0 {
+		f.tensors.values = make([]TensorInfo, 0, capacity)
 	}
 	f.tensors.rest()
 	if err := f.Err(); err != nil {
@@ -130,6 +163,15 @@ func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]stru
 	m.tensorBytes, m.parameterCount, err = f.validateTensorTable(info.Size(), names)
 	if err != nil {
 		return nil, err
+	}
+	if shards != nil {
+		// No copy is needed for the first part. For later parts append is
+		// safe even when the descriptors already occupy the reserved tail.
+		if len(shards.items) == 0 {
+			shards.items = m.tensors
+		} else {
+			shards.items = append(shards.items, m.tensors...)
+		}
 	}
 	// Standalone models bypass shard grouping. Check both routing metadata
 	// and the packed expert descriptors before memory planning.
@@ -281,20 +323,34 @@ func (m *Metadata) FileType() FileType {
 	return FileType(n)
 }
 
+// The scheduler queries the same dimensions for each layer. Keep the
+// qualified key local to the lookup when the caller only needs its value.
+func (m *Metadata) architectureValue(key string) Value {
+	if m == nil {
+		return Value{}
+	}
+	return m.values[m.Architecture()+"."+key]
+}
+
+func (m *Metadata) architectureUint(key string) uint64 {
+	n, _ := m.architectureValue(key).nonnegativeUint()
+	return n
+}
+
 func (m *Metadata) BlockCount() uint64 {
-	return m.Uint("block_count")
+	return m.architectureUint("block_count")
 }
 
 func (m *Metadata) ExpertCount() uint64 {
-	return m.Uint("expert_count")
+	return m.architectureUint("expert_count")
 }
 
 func (m *Metadata) EmbeddingLength() uint64 {
-	return m.Uint("embedding_length")
+	return m.architectureUint("embedding_length")
 }
 
 func (m *Metadata) ContextLength() uint64 {
-	return m.Uint("context_length")
+	return m.architectureUint("context_length")
 }
 
 func (m *Metadata) ChatTemplate() string {
@@ -302,17 +358,13 @@ func (m *Metadata) ChatTemplate() string {
 }
 
 func (m *Metadata) HeadCountMax() uint64 {
-	_, maximum := m.uintRange("attention.head_count", 1)
+	_, maximum := m.architectureValue("attention.head_count").uintRange(1)
 	return maximum
 }
 
 func (m *Metadata) HeadCountKVMin() uint64 {
-	minimum, _ := m.uintRange("attention.head_count_kv", 1)
+	minimum, _ := m.architectureValue("attention.head_count_kv").uintRange(1)
 	return minimum
-}
-
-func (m *Metadata) uintRange(key string, defaultValue uint64) (uint64, uint64) {
-	return m.KeyValue(key).uintRange(defaultValue)
 }
 
 func (m *Metadata) ParameterCount() uint64 {
@@ -337,13 +389,7 @@ func (m *Metadata) TensorInfos(prefix ...string) []TensorInfo {
 	if len(prefix) == 0 {
 		return cloneTensorInfos(m.tensors)
 	}
-	var tensors []TensorInfo
-	for _, tensor := range m.tensors {
-		if strings.HasPrefix(tensor.Name, prefix[0]) {
-			tensors = append(tensors, cloneTensorInfo(tensor))
-		}
-	}
-	return tensors
+	return cloneTensorPrefix(m.tensors, prefix[0])
 }
 
 func (m *Metadata) Values() map[string]any {

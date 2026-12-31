@@ -159,8 +159,16 @@ func (v Value) LayerUint(layer, layers uint64) (uint64, bool) {
 // uintRange visits the original table once. Values returned by Uints and
 // Ints must otherwise be independently owned, even for read-only queries.
 func (v Value) uintRange(fallback uint64) (uint64, uint64) {
-	if a, ok := v.value.(skippedArray); ok && a.signature != nil {
-		return a.signature.low, a.signature.high
+	switch a := v.value.(type) {
+	case skippedArray:
+		if a.signature != nil {
+			return a.signature.low, a.signature.high
+		}
+		return fallback, fallback
+	case []uint32:
+		return headRange(a, fallback)
+	case []int32:
+		return headRange(a, fallback)
 	}
 	layers := uint64(1)
 	if r := reflect.ValueOf(v.value); r.Kind() == reflect.Slice {
@@ -179,6 +187,22 @@ func (v Value) uintRange(fallback uint64) (uint64, uint64) {
 		lo, hi = min(lo, n), max(hi, n)
 	}
 	return lo, hi
+}
+
+// Most model head tables use 32-bit integers. Dispatch once per table,
+// preserving the all-or-default behavior for negative or missing entries.
+func headRange[T int32 | uint32](a []T, fallback uint64) (uint64, uint64) {
+	if len(a) == 0 {
+		return fallback, fallback
+	}
+	lo, hi := a[0], a[0]
+	for _, n := range a[1:] {
+		lo, hi = min(lo, n), max(hi, n)
+	}
+	if lo < 0 {
+		return fallback, fallback
+	}
+	return uint64(lo), uint64(hi)
 }
 
 // Uints returns Value as a unsigned integer slice. If it is not a unsigned integer slice, it returns nil.

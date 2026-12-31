@@ -409,9 +409,9 @@ func readModel(paths []string, maxArraySize int) (*Model, error) {
 	var kv *Metadata
 	var tensors []TensorInfo
 	var fileSize, parameterCount, tensorBytes uint64
-	var tensorNames map[string]struct{}
+	var shards *shardScan
 	if len(paths) > 1 {
-		tensorNames = make(map[string]struct{})
+		shards = &shardScan{}
 	}
 	var layout SplitLayout
 	var expectedTensors uint64
@@ -424,7 +424,7 @@ func readModel(paths []string, maxArraySize int) (*Model, error) {
 			// scalar layout field and tensor descriptor in the other parts.
 			limit = 1
 		}
-		metadata, err := readFileMetadata(path, limit, tensorNames)
+		metadata, err := readFileMetadata(path, limit, shards)
 		if err != nil {
 			return nil, fmt.Errorf("read GGUF metadata %q: %w", path, err)
 		}
@@ -481,12 +481,11 @@ func readModel(paths []string, maxArraySize int) (*Model, error) {
 			return nil, fmt.Errorf("%w GGUF parameter count overflows", ErrUnsupported)
 		}
 		parameterCount += metadata.parameterCount
-
-		if i > 0 {
-			tensors = append(tensors, metadata.tensors...)
-		}
 	}
 
+	if shards != nil {
+		tensors = shards.items
+	}
 	if hasTensorCount && expectedTensors != uint64(len(tensors)) {
 		return nil, fmt.Errorf("%w split GGUF contains %d tensors, expected %d", ErrUnsupported, len(tensors), expectedTensors)
 	}
@@ -543,12 +542,39 @@ type Tensors struct {
 
 // Has checks the exact name across all shards without cloning descriptors.
 func (t Tensors) Has(name string) bool {
-	return slices.ContainsFunc(t.items, func(item TensorInfo) bool { return item.Name == name })
+	for i := range t.items {
+		if t.items[i].Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // HasPrefix reports whether a matching tensor exists without copying its shape.
 func (t Tensors) HasPrefix(prefix string) bool {
-	return slices.ContainsFunc(t.items, func(item TensorInfo) bool { return strings.HasPrefix(item.Name, prefix) })
+	for i := range t.items {
+		if tensorHasPrefix(t.items[i].Name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// Most tensors start with blk. For a layer prefix like blk.17. check
+// the last layer digit first. For an auxiliary name check the first byte.
+func tensorHasPrefix(name, prefix string) bool {
+	n := len(prefix)
+	if n == 0 {
+		return true
+	}
+	if len(name) < n {
+		return false
+	}
+	i := 0
+	if n > 1 && prefix[n-1] == '.' {
+		i = n - 2
+	}
+	return name[i] == prefix[i] && strings.HasPrefix(name, prefix)
 }
 
 // Items returns all tensors, or tensors whose names start with prefix.
@@ -557,13 +583,7 @@ func (t Tensors) Items(prefix ...string) []TensorInfo {
 		return cloneTensorInfos(t.items)
 	}
 
-	var items []TensorInfo
-	for _, tensor := range t.items {
-		if strings.HasPrefix(tensor.Name, prefix[0]) {
-			items = append(items, cloneTensorInfo(tensor))
-		}
-	}
-	return items
+	return cloneTensorPrefix(t.items, prefix[0])
 }
 
 // Size returns the total tensor data size. When prefixes are supplied, each
@@ -574,10 +594,10 @@ func (t Tensors) Size(prefixes ...string) uint64 {
 	}
 
 	var size uint64
-	for _, tensor := range t.items {
+	for i := range t.items {
 		for _, prefix := range prefixes {
-			if strings.HasPrefix(tensor.Name, prefix) {
-				size += uint64(tensor.NumBytes())
+			if tensorHasPrefix(t.items[i].Name, prefix) {
+				size += uint64(t.items[i].NumBytes())
 				break
 			}
 		}
@@ -631,13 +651,46 @@ func (t Tensors) All() iter.Seq2[int, TensorInfo] {
 func cloneTensorInfos(tensors []TensorInfo) []TensorInfo {
 	cloned := make([]TensorInfo, len(tensors))
 	copy(cloned, tensors)
+	cloneShapes(cloned)
+	return cloned
+}
+
+// A prefix often identifies a contiguous block. Count matches without
+// copying descriptors, then share the same bounded slabs as a full snapshot.
+func cloneTensorPrefix(tensors []TensorInfo, prefix string) []TensorInfo {
+	first, last, count := -1, 0, 0
+	for i := range tensors {
+		if tensorHasPrefix(tensors[i].Name, prefix) {
+			if first < 0 {
+				first = i
+			}
+			last, count = i+1, count+1
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	span := tensors[first:last]
+	if len(span) == count {
+		return cloneTensorInfos(span)
+	}
+	cloned := make([]TensorInfo, 0, count)
+	for i := range span {
+		if tensorHasPrefix(span[i].Name, prefix) {
+			cloned = append(cloned, span[i])
+		}
+	}
+	cloneShapes(cloned)
+	return cloned
+}
+
+func cloneShapes(cloned []TensorInfo) {
 	for group := range slices.Chunk(cloned, tensorShapeGroup) {
 		shapes := newShapeSlab(group)
 		for i := range group {
 			group[i].Shape = shapes.clone(group[i].Shape)
 		}
 	}
-	return cloned
 }
 
 func cloneTensorInfo(tensor TensorInfo) TensorInfo {
