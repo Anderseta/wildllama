@@ -29,6 +29,7 @@ func TestDispatchResponsesCompactionFields(t *testing.T) {
 		`"extra":  [1.23e-5, "a\"b}", {"x":-1}] , "n": null, "flag": true, "num": -1.5E+2`,
 		`"input": [], "\u0069nput": "é\t雪", "Input": "other", "model": "b\\c"`,
 		`"emoji\ud83e\udd86": "", "emoji🦆": false, "\ud800": 3`,
+		`"custom\ud800xxdc00": 1, "custom\ud800\udc00": 2`,
 		"\"invalid\xff\": 1",
 	} {
 		body := []byte(" \t" + `{"model":"m", "input":"` + strings.Repeat("xyz", 2048) + `",` + extra + "}\r\n")

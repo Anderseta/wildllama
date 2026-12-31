@@ -274,8 +274,13 @@ func responsesRequestFields(body []byte) (map[string]json.RawMessage, error) {
 		if data[0] == '{' {
 			fields := make(map[string]json.RawMessage)
 			err := jsonparser.ObjectEach(data, func(key, value []byte, kind jsonparser.ValueType, end int) error {
-				if !utf8.Valid(key) {
-					return jsonparser.MalformedStringEscapeError
+				// The protocol's field names are ASCII. For extension keys
+				// let encoding/json handle invalid UTF-8 and unpaired UTF-16
+				// escapes exactly as it does in smaller requests.
+				for _, c := range key {
+					if c >= utf8.RuneSelf {
+						return jsonparser.MalformedStringEscapeError
+					}
 				}
 				if kind == jsonparser.String {
 					// ObjectEach strips only the surrounding quotes.
