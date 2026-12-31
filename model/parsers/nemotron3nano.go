@@ -85,7 +85,13 @@ func (p *Nemotron3NanoParser) Add(s string, done bool) (content string, thinking
 		return p.toolParser.Add(s, done)
 	}
 
-	// Nemotron3NanoCollectingThinking - buffer and look for end markers
+	// Once the optional opener is resolved, only a tag can end thinking.
+	if !p.maybeThinkingOpenAtBOL && !p.skipThinkingLeadingWS {
+		if text, ok := splitQwenTextDelta(&p.buffer, s, done); ok {
+			return "", text, nil, nil
+		}
+	}
+
 	p.buffer.WriteString(s)
 	if p.skipThinkingLeadingWS {
 		trimmed := strings.TrimLeftFunc(p.buffer.String(), unicode.IsSpace)
@@ -146,43 +152,15 @@ func (p *Nemotron3NanoParser) Add(s string, done bool) (content string, thinking
 		return content, thinking, calls, err
 	}
 
-	// No end marker - emit unambiguous thinking
-	thinking = p.emitThinking(bufStr)
+	// Keep spaces before a partial closing marker until the next delta.
 	if done {
-		thinking += p.buffer.String()
 		p.buffer.Reset()
+		return "", bufStr, nil, nil
 	}
-	return "", thinking, nil, nil
-}
-
-// emitThinking returns unambiguous thinking content, keeping potential partial tags in buffer
-func (p *Nemotron3NanoParser) emitThinking(bufStr string) string {
-	// Check for partial </think> or <tool_call> at end
-	thinkOverlap := overlap(bufStr, nemotronThinkClose)
-	toolOverlap := overlap(bufStr, nemotronToolCallOpen)
-	maxOverlap := max(thinkOverlap, toolOverlap)
-
-	if maxOverlap > 0 {
-		beforePartialTag := bufStr[:len(bufStr)-maxOverlap]
-		ambiguousStart := len(beforePartialTag) - trailingWhitespaceLen(beforePartialTag)
-		unambiguous := bufStr[:ambiguousStart]
-		p.buffer.Reset()
-		p.buffer.WriteString(bufStr[ambiguousStart:])
-		return unambiguous
-	}
-
-	// No partial tags - emit all but trailing whitespace
-	wsLen := trailingWhitespaceLen(bufStr)
-	if wsLen > 0 {
-		unambiguous := bufStr[:len(bufStr)-wsLen]
-		p.buffer.Reset()
-		p.buffer.WriteString(bufStr[len(bufStr)-wsLen:])
-		return unambiguous
-	}
-
-	// Nothing to hold back
-	p.buffer.Reset()
-	return bufStr
+	end := len(bufStr) - max(overlap(bufStr, nemotronThinkClose), overlap(bufStr, nemotronToolCallOpen))
+	end -= trailingWhitespaceLen(bufStr[:end])
+	keepParserSuffix(&p.buffer, bufStr[end:])
+	return "", bufStr[:end], nil, nil
 }
 
 func (p *Nemotron3NanoParser) stripOpeningThinkTag() bool {

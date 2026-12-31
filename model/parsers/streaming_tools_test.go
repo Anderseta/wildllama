@@ -114,6 +114,8 @@ func TestBatchedToolsAfterThinkingAtEverySplit(t *testing.T) {
 	for _, tc := range []struct{ name, reasoning, call, value string }{
 		{"qwen3-thinking", "why\u2003</think>", jsonCall, "ação </tool_call> 🌍"},
 		{"qwen3-vl-thinking", "why\u2003</think>", jsonCall, "ação </tool_call> 🌍"},
+		{"glm-4.7", "why\u2003</think>", "<tool_call> \nwrite<arg_key>value</arg_key><arg_value>ação </tool_call> 🌍</arg_value></tool_call>", "ação </tool_call> 🌍"},
+		{"nemotron-3-nano", "<think>\nwhy\u2003</think>", "<tool_call><function=write><parameter=value>ação </tool_call> 🌍</parameter></function></tool_call>", "ação </tool_call> 🌍"},
 		{"gemma4", "<|channel>thought\nwhy\u2003<channel|>", gemmaCall + "\n<tool_call|> <|tool_response>", "ação 🌍"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,10 +148,79 @@ func TestBatchedToolsAfterThinkingAtEverySplit(t *testing.T) {
 	}
 }
 
+func TestReasoningDeltasAroundTags(t *testing.T) {
+	for _, name := range []string{"glm-4.7", "nemotron-3-nano"} {
+		t.Run(name, func(t *testing.T) {
+			p := ParserForName(name)
+			p.Init(nil, nil, nil)
+			steps := []struct{ input, text, thinking string }{
+				{"one ", "", "one"},
+				{"\t", "", ""},
+				{"\u2003", "", ""},
+				{"two\n", "", " \t\u2003two"},
+				{"</th", "", ""},
+				{"ree ", "", "\n</three"},
+				{"\t</th", "", ""},
+				{"ink>\n", "", ""},
+				{"  answer ", "answer", ""},
+				{" \u2003", "", ""},
+				{"<tool_", "", ""},
+				{"example> ", "  \u2003<tool_example>", ""},
+				{"done\n", " done\n", ""},
+			}
+			for i, step := range steps {
+				text, thinking, calls, err := p.Add(step.input, i == len(steps)-1)
+				if text != step.text || thinking != step.thinking || len(calls) != 0 || err != nil {
+					t.Fatalf("delta %d: got text %q, thinking %q, calls %v, error %v", i, text, thinking, calls, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkReasoningStream(b *testing.B) {
+	for _, name := range []string{"glm-4.7", "nemotron-3-nano"} {
+		b.Run(name+"/text", func(b *testing.B) {
+			p := ParserForName(name)
+			chunks := []string{"a", " small", " step", " ", "🌍", "\n"}
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(nil, nil, nil)
+				n := 0
+				for range 128 {
+					for _, chunk := range chunks {
+						_, reasoning, _, _ := p.Add(chunk, false)
+						n += len(reasoning)
+					}
+				}
+				text, reasoning, calls, err := p.Add("</think>done", true)
+				if n != 128*len("a small step 🌍\n")-1 || text != "done" || reasoning != "" || len(calls) != 0 || err != nil {
+					b.Fatalf("got %d reasoning bytes, %q/%q, %v, %v", n, text, reasoning, calls, err)
+				}
+			}
+		})
+		b.Run(name+"/spaces", func(b *testing.B) {
+			p := ParserForName(name)
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(nil, nil, nil)
+				p.Add("begin", false)
+				for range 512 {
+					p.Add("    ", false)
+				}
+				text, reasoning, calls, err := p.Add("</think>done", true)
+				if text != "done" || reasoning != "" || len(calls) != 0 || err != nil {
+					b.Fatalf("got %q/%q, %v, %v", text, reasoning, calls, err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkParserToolBatch(b *testing.B) {
 	for _, f := range streamedToolFormats {
 		switch f.parser {
-		case "qwen3", "qwen3-vl-instruct", "gemma4":
+		case "qwen3", "qwen3-vl-instruct", "gemma4", "glm-4.7":
 		default:
 			continue
 		}
@@ -157,9 +228,13 @@ func BenchmarkParserToolBatch(b *testing.B) {
 			call := f.prefix + strings.Repeat("abcdefgh", 128) + f.suffix + f.close
 			input := strings.Repeat(call+"\n", 32)
 			p := ParserForName(f.parser)
+			var think *api.ThinkValue
+			if f.parser == "glm-4.7" {
+				think = &api.ThinkValue{Value: false}
+			}
 			b.ReportAllocs()
 			for b.Loop() {
-				p.Init(nil, nil, nil)
+				p.Init(nil, nil, think)
 				c, th, calls, err := p.Add(input, true)
 				if err != nil || len(calls) != 32 || c != "" || th != "" {
 					b.Fatalf("got %d calls, %q/%q, %v", len(calls), c, th, err)
