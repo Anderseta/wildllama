@@ -1,0 +1,176 @@
+package llm
+
+import (
+	"bytes"
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/ollama/ollama/internal/streamio"
+)
+
+const (
+	compactCompletionFixture = `{"index":0,"content":"olá 文","tokens":[56],"stop":false,"id_slot":0,"tokens_predicted":128,"tokens_evaluated":12}`
+	compactChatFixture       = `{"choices":[{"finish_reason":null,"index":0,"delta":{"content":"olá 文"}}],"created":1795000000,"id":"chatcmpl-f","model":"fixture","system_fingerprint":"b1234","object":"chat.completion.chunk"}`
+)
+
+func TestNativeTokenFrameParity(t *testing.T) {
+	check := func(s string, wantCompact bool) {
+		t.Helper()
+		var decode func([]byte) bool
+		var got, want any
+		if strings.HasPrefix(s, `{"index"`) {
+			var event nativeCompletionEvent
+			decode = event.DecodeCompactEvent
+			got, want = &event.llamaServerCompletionResponse, &llamaServerCompletionResponse{}
+		} else {
+			var event nativeChatEvent
+			decode = event.DecodeCompactEvent
+			got, want = &event.llamaServerChatResponse, &llamaServerChatResponse{}
+		}
+		line := []byte(s)
+		compact := decode(line)
+		if compact != wantCompact {
+			t.Fatalf("compact=%v for %q", compact, s)
+		}
+		if !compact && !reflect.DeepEqual(got, want) {
+			t.Fatalf("changed destination before fallback for %q", s)
+		}
+		var err error
+		if !compact {
+			err = json.Unmarshal(line, got)
+		}
+		refErr := json.Unmarshal(line, want)
+		clear(line) // scanner storage can be overwritten before callbacks release text
+		if (err == nil) != (refErr == nil) || err == nil && !reflect.DeepEqual(got, want) {
+			t.Fatalf("frame %q changed result: got %+v (%v), want %+v (%v)", s, got, err, want, refErr)
+		}
+	}
+	for _, frame := range []string{compactCompletionFixture, compactChatFixture, strings.Replace(compactChatFixture, "content", "reasoning_content", 1)} {
+		check(frame, true)
+		check(strings.Replace(frame, "olá 文", "", 1), true)
+		for _, token := range []string{`"hi\n\"!"`, `"\ud83d\ude80"`, `null`, "\"\xff\"", "\"\t\"", `"text","error":"bad"`, `"old","content":"new"`, `"text","tool_calls":[]`} {
+			check(strings.Replace(frame, `"olá 文"`, token, 1), false)
+		}
+		for _, tail := range []string{`,"error":"bad"}`, `,"new_field":true}`, `} {}`, ``} {
+			check(frame[:len(frame)-1]+tail, false)
+		}
+	}
+	for _, counter := range []string{"00", "01", "1.0", "1e2", "-1", "1x", "", "𝟘"} {
+		check(strings.Replace(compactCompletionFixture, "56", counter, 1), false)
+		check(strings.Replace(compactChatFixture, "1795000000", counter, 1), false)
+	}
+	check(strings.Replace(compactChatFixture, "fixture", `m\"x`, 1), false)
+	check(strings.Replace(compactChatFixture, "null", `"stop"`, 1), false)
+	check(strings.Replace(compactCompletionFixture, "false", "true", 1), false)
+}
+
+func TestNativeTokenEventFraming(t *testing.T) {
+	thinking := strings.Replace(compactChatFixture, "content", "reasoning_content", 1)
+	body := "data: " + thinking + "\n" + "data: " + compactChatFixture + "\n" + "event: error\ndata: " + compactChatFixture + "\n"
+	scanner := streamio.NewLineScanner(strings.NewReader(body), 32, 512)
+	var events streamio.EventDecoder
+	var first [1]llamaServerChatChoice
+	var retained []string
+	var dst nativeChatEvent
+	for scanner.Scan() {
+		first[0] = llamaServerChatChoice{}
+		dst.llamaServerChatResponse = llamaServerChatResponse{Choices: first[:0]}
+		line, failed, err := events.Read(t.Context(), scanner, &dst, 512)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(line) == 0 {
+			continue
+		}
+		if failed {
+			if !bytes.Equal(line, []byte(compactChatFixture)) || len(dst.Choices) != 0 {
+				t.Fatal("explicit SSE error reached normal decoder")
+			}
+			retained = append(retained, "error")
+			continue
+		}
+		delta := dst.Choices[0].Delta
+		retained = append(retained, delta.Content, delta.ReasoningContent)
+	}
+	if scanner.Err() != nil || !reflect.DeepEqual(retained, []string{"", "olá 文", "olá 文", "", "error"}) {
+		t.Fatal(retained, scanner.Err())
+	}
+}
+
+func TestNativeTokenStreamRetainedText(t *testing.T) {
+	// Cross several scanner and text block boundaries, including a long
+	// unescaped token and a standard JSON escape between compact frames.
+	var stream strings.Builder
+	var want, got []string
+	for i := range 80 {
+		text := strings.Repeat(string(rune('A'+i%26)), 64+i)
+		if i == 40 {
+			text = strings.Repeat("δ", 300)
+		} else if i%7 == 0 {
+			text += "\n\t"
+		}
+		wire, _ := json.Marshal(text)
+		stream.WriteString("data: " + strings.Replace(compactCompletionFixture, `"olá 文"`, string(wire), 1) + "\n\n")
+		want = append(want, text)
+	}
+	stream.WriteString("data: {\"stop\":true}\n\n")
+	runner, _, _ := terminalTestRunner(t, stream.String(), nil)
+	err := runner.Completion(t.Context(), CompletionRequest{Prompt: "fixture"}, func(resp CompletionResponse) {
+		if !resp.Done {
+			got = append(got, resp.Content)
+		}
+	})
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("retained text changed across token frames: count=%d, err=%v", len(got), err)
+	}
+}
+
+// Compare the two destinations on the same stream without HTTP variance.
+// BenchmarkNativeTokenStream separately includes loopback and callbacks.
+func BenchmarkNativeTokenEventDecode(b *testing.B) {
+	for _, tc := range []struct{ name, frame string }{
+		{"completion", compactCompletionFixture}, {"chat", compactChatFixture},
+	} {
+		body := strings.Repeat("data: "+tc.frame+"\n\n", 1024)
+		for _, mode := range []string{"json", "compact"} {
+			b.Run(tc.name+"/"+mode, func(b *testing.B) {
+				var completion nativeCompletionEvent
+				var chat nativeChatEvent
+				var choices [1]llamaServerChatChoice
+				var dst any = &completion.llamaServerCompletionResponse
+				if mode == "compact" {
+					dst = &completion
+				}
+				if tc.name == "chat" {
+					dst = &chat.llamaServerChatResponse
+					if mode == "compact" {
+						dst = &chat
+					}
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					chat.text.Reset()
+					completion.text.Reset()
+					var events streamio.EventDecoder
+					scanner := streamio.NewLineScanner(strings.NewReader(body), llamaServerStreamInitialBufferSize, llamaServerStreamMaxBufferSize)
+					for scanner.Scan() {
+						if tc.name == "chat" {
+							choices[0] = llamaServerChatChoice{}
+							chat.llamaServerChatResponse = llamaServerChatResponse{Choices: choices[:0]}
+						} else {
+							completion.llamaServerCompletionResponse = llamaServerCompletionResponse{}
+						}
+						if _, failed, err := events.Read(b.Context(), scanner, dst, llamaServerStreamMaxBufferSize); failed || err != nil {
+							b.Fatal(err)
+						}
+					}
+					if scanner.Err() != nil {
+						b.Fatal(scanner.Err())
+					}
+				}
+			})
+		}
+	}
+}

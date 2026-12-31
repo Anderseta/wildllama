@@ -2696,7 +2696,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	var finalResp CompletionResponse
 	var hasFinalResp bool
 	var progress llamaServerProgressEmitter
-	var lsResp llamaServerCompletionResponse
+	var lsResp nativeCompletionEvent
 	var events streamio.EventDecoder
 
 	for ctx.Err() == nil && scanner.Scan() {
@@ -2704,7 +2704,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			lsResp = llamaServerCompletionResponse{}
+			lsResp.llamaServerCompletionResponse = llamaServerCompletionResponse{}
 			evt, failed, err := events.Read(ctx, scanner, &lsResp, llamaServerStreamMaxBufferSize)
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)
@@ -3166,7 +3166,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	var hasFinalResp bool
 	var progress llamaServerProgressEmitter
 	var generationProgress GenerationProgressEmitter
-	var lsResp llamaServerChatResponse
+	var lsResp nativeChatEvent
 	var firstChoice [1]llamaServerChatChoice
 	var events streamio.EventDecoder
 
@@ -3178,7 +3178,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			// Native chat normally streams one choice per token. Reuse that slot
 			// within this request, clearing omitted fields before each decode.
 			firstChoice[0] = llamaServerChatChoice{}
-			lsResp = llamaServerChatResponse{Choices: firstChoice[:0]}
+			lsResp.llamaServerChatResponse = llamaServerChatResponse{Choices: firstChoice[:0]}
 			evt, failed, err := events.Read(ctx, scanner, &lsResp, llamaServerStreamMaxBufferSize)
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)

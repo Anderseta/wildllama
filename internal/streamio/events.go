@@ -37,6 +37,13 @@ type EventDecoder struct {
 	errorEvent bool
 }
 
+// A destination may recognize a complete, common single-line JSON frame.
+// It must leave itself untouched on a miss so the normal decoder can handle
+// alternate layouts, syntax errors and continuations.
+type compactEventDecoder interface {
+	DecodeCompactEvent([]byte) bool
+}
+
 // Read decodes the current line, joining only unfinished SSE data fields.
 // The returned bytes are valid until the next Scan. The bool marks an
 // explicit error event. The caller must also check the scanner's final error.
@@ -49,6 +56,8 @@ func (d *EventDecoder) Read(ctx context.Context, scanner *bufio.Scanner, dst any
 	if failed {
 		// Keep native diagnostics in their original envelope.
 		dst = &struct{}{}
+	} else if compact, ok := dst.(compactEventDecoder); ok && compact.DecodeCompactEvent(event) {
+		return event, false, nil
 	}
 	err := d.Decode(event, dst)
 	syntax, ok := err.(*json.SyntaxError)
