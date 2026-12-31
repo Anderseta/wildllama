@@ -2,7 +2,9 @@ package middleware
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -54,6 +56,69 @@ func TestResponsesDeltaWireMatchesMapEvents(t *testing.T) {
 		if rec.Body.String() != want.String() {
 			t.Fatalf("SSE changed after %+v\ngot %s\nwant %s", frame, rec.Body.String(), want.String())
 		}
+	}
+}
+
+func TestResponsesDeltaSequenceAndEscaping(t *testing.T) {
+	for _, id := range []string{"msg_🚀\"<&>\x00", strings.Repeat("m", 129)} {
+		newConverter := func() *openai.ResponsesStreamConverter {
+			return openai.NewResponsesStreamConverter("resp_1", id, "model", openai.ResponsesRequest{})
+		}
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		w := &ResponsesWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, stream: true, converter: newConverter()}
+		ref := newConverter()
+		for i := range 1010 {
+			chunk := api.ChatResponse{CreatedAt: time.Unix(942, 0), Done: i == 1009}
+			text := fmt.Sprintf("ação %d <&>\"\\\n", i)
+			switch i {
+			case 77:
+				text = strings.Repeat("<", 256)
+			case 88:
+				text = strings.Repeat("a", maxRetainedEventFrame+1)
+			case 98:
+				text = "\u2029\xff"
+			}
+			if i < 84 {
+				chunk.Message.Thinking = text
+			} else {
+				chunk.Message.Content = text
+			}
+			var want strings.Builder
+			for _, event := range ref.Process(chunk) {
+				body, err := json.Marshal(event.Data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprintf(&want, "event: %s\ndata: %s\n\n", event.Event, body)
+			}
+			rec.Body.Reset()
+			if err := w.WriteModelResponse(chunk); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Body.String() != want.String() || cap(w.frames.scratch) > maxRetainedEventFrame {
+				t.Fatalf("mismatch at chunk %d, retained %d bytes", i, cap(w.frames.scratch))
+			}
+		}
+	}
+}
+
+func TestResponsesDeltaStopsOnShortWrite(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	w := &ResponsesWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, stream: true,
+		converter: openai.NewResponsesStreamConverter("resp", "msg", "model", openai.ResponsesRequest{})}
+	// Force a short write on a continuing token, after the initial events.
+	frame := api.ChatResponse{Message: api.Message{Content: "ação"}}
+	if err := w.WriteModelResponse(frame); err != nil {
+		t.Fatal(err)
+	}
+	dst := &deltaShortWriter{ResponseWriter: ctx.Writer, writes: 2}
+	w.ResponseWriter = dst
+	if err := w.WriteModelResponse(frame); !errors.Is(err, io.ErrShortWrite) || !w.streamClosed {
+		t.Fatalf("err=%v closed=%v", err, w.streamClosed)
+	}
+	if err := w.WriteModelResponse(frame); err != nil || dst.writes != 3 {
+		t.Fatalf("late write %d: %v", dst.writes, err)
 	}
 }
 

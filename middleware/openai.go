@@ -192,16 +192,13 @@ func (w *BaseWriter) writeDelta(value any, model, field, lead string, token *str
 		return w.writeFrame("", value)
 	}
 	if !jsontext.Plain(text) {
-		// Code and markup often need escaping. Keep the envelope and use
-		// the same encoder for just this string. Avoid a second large copy.
+		// Keep short escaped code tokens on the stack. Large deltas use
+		// the generic encoder to avoid a second large copy.
 		if len(text) > 256 {
 			return w.writeFrame("", value)
 		}
-		quoted, err := json.Marshal(token)
-		if err != nil {
-			return w.writeFrame("", value)
-		}
-		text = string(quoted[1 : len(quoted)-1])
+		var scratch [64]byte
+		text = string(jsontext.AppendEscaped(scratch[:0], *token))
 	}
 	f := &w.frames
 	span := &f.delta
@@ -254,7 +251,6 @@ func setEventStreamHeader(w gin.ResponseWriter) {
 }
 
 func (w *eventFrameWriter) Write(payload []byte) (int, error) {
-	w.delta = deltaSpan{}
 	const prefix = "data: "
 	size := len(prefix) + len(payload) + 1
 	if w.event != "" {
@@ -272,18 +268,26 @@ func (w *eventFrameWriter) Write(payload []byte) (int, error) {
 	frame = append(frame, prefix...)
 	frame = append(frame, payload...)
 	frame = append(frame, '\n')
-	w.scratch = w.scratch[:0]
-	if size <= maxRetainedEventFrame {
-		w.scratch = frame
-	}
-	n, err := w.dst.Write(frame)
-	if err != nil {
+	if err := w.send(w.dst, frame); err != nil {
 		return 0, err
 	}
-	if n != len(frame) {
-		return 0, io.ErrShortWrite
-	}
 	return len(payload), nil
+}
+
+func (w *eventFrameWriter) send(dst io.Writer, frame []byte) error {
+	w.delta = deltaSpan{}
+	w.scratch = w.scratch[:0]
+	if cap(frame) <= maxRetainedEventFrame {
+		w.scratch = frame
+	}
+	n, err := dst.Write(frame)
+	if err != nil {
+		return err
+	}
+	if n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
@@ -768,6 +772,21 @@ type ResponsesWriter struct {
 }
 
 func (w *ResponsesWriter) writeEvent(eventType string, data any) error {
+	// The converter lends these two high-frequency payloads only until
+	// this call returns. Emit them directly into the bounded SSE buffer.
+	if delta, ok := data.(interface{ AppendDeltaJSON([]byte) ([]byte, bool) }); ok {
+		frame := append(w.frames.scratch[:0], "event: "...)
+		frame = append(frame, eventType...)
+		frame = append(frame, "\ndata: "...)
+		if frame, ok := delta.AppendDeltaJSON(frame); ok {
+			if err := w.frames.send(w.ResponseWriter, append(frame, '\n', '\n')); err != nil {
+				w.streamClosed = true
+				return err
+			}
+			w.Flush()
+			return nil
+		}
+	}
 	return w.writeSSE(eventType, data)
 }
 
