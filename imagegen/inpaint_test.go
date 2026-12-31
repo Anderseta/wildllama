@@ -271,6 +271,38 @@ func TestOverlayInpaintMatchesFullCanvas(t *testing.T) {
 	}
 }
 
+func TestInpaintNativeCropMatchesBilinear(t *testing.T) {
+	crop := image.Rect(101, 73, 174, 152)
+	area := crop.Inset(5)
+	bounds := crop.Sub(image.Pt(90, 60))
+	mask := image.NewGray(image.Rectangle{Max: crop.Size()})
+	draw.Draw(mask, area.Sub(crop.Min), image.White, image.Point{}, draw.Src)
+	// Nonzero source origin, padded stride, and transparency outside the
+	// selection must not shift pixels or change the compositing rules.
+	for _, edit := range []draw.Image{
+		image.NewRGBA(bounds.Inset(-3)).SubImage(bounds).(*image.RGBA),
+		image.NewNRGBA(bounds.Inset(-3)).SubImage(bounds).(*image.NRGBA),
+	} {
+		for _, alpha := range []uint8{255, 137, 0} {
+			for y := area.Min.Y; y < area.Max.Y; y++ {
+				for x := area.Min.X; x < area.Max.X; x++ {
+					p := image.Pt(x, y).Sub(crop.Min).Add(bounds.Min)
+					edit.Set(p.X, p.Y, color.NRGBA{uint8(x + y), uint8(x * y), uint8(x), alpha})
+				}
+			}
+			want := image.NewNRGBA(crop)
+			xdraw.BiLinear.Scale(want, crop, edit, bounds, draw.Src, nil)
+			got := image.NewNRGBA(crop)
+			if err := overlayInpaintRegion(t.Context(), got, edit, mask, crop); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Pix, want.Pix) {
+				t.Fatalf("native crop differs for %T at alpha %d", edit, alpha)
+			}
+		}
+	}
+}
+
 func TestClippedInpaintScalePreservesSamples(t *testing.T) {
 	for _, size := range [][4]int{
 		{161, 113, 161, 113}, {192, 120, 128, 80}, {128, 80, 192, 120},

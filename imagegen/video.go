@@ -504,7 +504,7 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 	return inspectVideoPackets(ctx, file, info.Size(), frames, width, height, requireAudio, middle, comment, importing)
 }
 
-// H3 writes alternating large VP8 and uncompressed PCM blocks. On this
+// Silent videos and H3's alternating VP8 and PCM use large blocks. On this
 // layout every seek discards almost the entire bufio buffer. One cache line
 // fits the block header, track, flags and VP8 header. Peek can still refill
 // across boundaries. Keep normal read-ahead for compact Opus records.
@@ -717,8 +717,12 @@ func inspectWebMStream(ctx context.Context, file io.ReaderAt, length int64, out 
 				if offset >= pos+size {
 					return io.ErrUnexpectedEOF
 				}
-				if pcm && size >= int64(r.Size()) {
-					section.sparse = true
+				// Keep normal read-ahead for compact interleaved audio,
+				// even when a poster lookup does not require sound.
+				if pcm {
+					section.sparse = section.sparse || size >= int64(r.Size())
+				} else {
+					section.sparse = !requireAudio && !audioTrack && !audioPacket && track == 1 && size >= int64(r.Size())
 				}
 				if track != 1 {
 					// The native muxer writes video on track 1 and H3 PCM on track 2.

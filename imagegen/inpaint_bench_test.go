@@ -12,6 +12,25 @@ import (
 	"testing"
 )
 
+// A small selection gets a native-resolution crop with extra context.
+func BenchmarkInpaintNativeCrop(b *testing.B) {
+	dst := image.NewNRGBA(image.Rect(0, 0, 1024, 768))
+	mask := image.NewGray(dst.Bounds())
+	draw.Draw(mask, image.Rect(251, 197, 507, 453), image.White, image.Point{}, draw.Src)
+	crop, canvas := planInpaintCrop(mask, dst.Rect.Size(), dst.Rect.Size())
+	if crop.Empty() || crop.Size() != canvas {
+		b.Fatal("expected an unscaled crop")
+	}
+	edit := image.NewRGBA(image.Rectangle{Max: canvas})
+	draw.Draw(edit, edit.Bounds(), image.White, image.Point{}, draw.Src)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := overlayInpaintRegion(b.Context(), dst, edit, mask, crop); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // Include encoding and writing the same mask file consumed by the runner.
 func BenchmarkWriteInpaintMask(b *testing.B) {
 	mask := image.NewGray(image.Rect(0, 0, 192, 128))

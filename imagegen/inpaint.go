@@ -280,16 +280,7 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 		if !rect.In(crop) || !crop.In(b) {
 			return errors.New("inpaint crop no longer matches the reference")
 		}
-		scaled := image.NewNRGBA(rect)
-		// BiLinear sizes its horizontal pass for the entire transform,
-		// even when the writable destination covers only the mask.
-		src := edited.Bounds()
-		dx0, dx1, sx0, sx1 := inpaintScaleAxis(crop.Dx(), src.Dx(), rect.Min.X-crop.Min.X, rect.Max.X-crop.Min.X)
-		dy0, dy1, sy0, sy1 := inpaintScaleAxis(crop.Dy(), src.Dy(), rect.Min.Y-crop.Min.Y, rect.Max.Y-crop.Min.Y)
-		dr := image.Rect(dx0, dy0, dx1, dy1).Add(crop.Min)
-		sr := image.Rect(sx0, sy0, sx1, sy1).Add(src.Min)
-		xdraw.BiLinear.Scale(scaled, dr, edited, sr, draw.Src, nil)
-		edited = scaled
+		edited = inpaintCropPixels(edited, crop, rect)
 	} else {
 		region = image.Rect(0, 0, mw, mh)
 	}
@@ -318,6 +309,38 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 		}
 	}
 	return ctx.Err()
+}
+
+func inpaintCropPixels(edited image.Image, crop, rect image.Rectangle) image.Image {
+	src := edited.Bounds()
+	if src.Size() == crop.Size() {
+		// An unscaled, opaque edit needs only a translated view. Check
+		// opacity within the selection bounds because bilinear conversion
+		// can change RGB values for translucent or fully clear pixels.
+		var view image.NRGBA
+		switch img := edited.(type) {
+		case *image.RGBA:
+			view = image.NRGBA{Pix: img.Pix, Stride: img.Stride, Rect: crop}
+		case *image.NRGBA:
+			view = *img
+			view.Rect = crop
+		}
+		if view.Pix != nil {
+			selection := view.SubImage(rect).(*image.NRGBA)
+			if selection.Opaque() {
+				return selection
+			}
+		}
+	}
+	// BiLinear sizes its horizontal pass for the entire transform,
+	// even when the writable destination covers only the mask.
+	scaled := image.NewNRGBA(rect)
+	dx0, dx1, sx0, sx1 := inpaintScaleAxis(crop.Dx(), src.Dx(), rect.Min.X-crop.Min.X, rect.Max.X-crop.Min.X)
+	dy0, dy1, sy0, sy1 := inpaintScaleAxis(crop.Dy(), src.Dy(), rect.Min.Y-crop.Min.Y, rect.Max.Y-crop.Min.Y)
+	dr := image.Rect(dx0, dy0, dx1, dy1).Add(crop.Min)
+	sr := image.Rect(sx0, sy0, sx1, sy1).Add(src.Min)
+	xdraw.BiLinear.Scale(scaled, dr, edited, sr, draw.Src, nil)
+	return scaled
 }
 
 // Clip to whole periods of the original pixel ratio, with one period of

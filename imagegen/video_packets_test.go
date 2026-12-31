@@ -26,13 +26,16 @@ func videoTestHeaders(audioKind byte, codec string, frames int) []byte {
 	video := videoTestElement([]byte{0xae},
 		[]byte{0xd7, 0x81, 1, 0x83, 0x81, 1, 0xe0, 0x86, 0xb0, 0x81, 64, 0xba, 0x81, 64},
 		videoTestElement([]byte{0x86}, []byte("V_VP8")))
-	audio := videoTestElement([]byte{0xae},
-		[]byte{0xd7, 0x81, 2, 0x83, 0x81, audioKind},
-		videoTestElement([]byte{0x86}, []byte(codec)))
+	var audio, sound []byte
+	if codec != "" {
+		audio = videoTestElement([]byte{0xae},
+			[]byte{0xd7, 0x81, 2, 0x83, 0x81, audioKind},
+			videoTestElement([]byte{0x86}, []byte(codec)))
+		sound = videoTestElement([]byte{0xa3}, []byte{0x82, 0, 0, 0x80}, make([]byte, 5332))
+	}
 	header := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff}
 	header = append(header, videoTestElement([]byte{0x16, 0x54, 0xae, 0x6b}, video, audio)...)
 	packet := videoTestElement([]byte{0xa3}, []byte{0x81, 0, 0, 0x80, 0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0}, make([]byte, 8192))
-	sound := videoTestElement([]byte{0xa3}, []byte{0x82, 0, 0, 0x80}, make([]byte, 5332))
 	cluster := videoTestElement([]byte{0x1f, 0x43, 0xb6, 0x75}, bytes.Repeat(append(packet, sound...), frames))
 	return append(header, cluster...)
 }
@@ -48,6 +51,33 @@ func (r *packetReadCounter) ReadAt(p []byte, off int64) (int, error) {
 	r.calls++
 	r.read += n
 	return n, err
+}
+
+func TestSilentVideoPacketReadAhead(t *testing.T) {
+	const frames = 48
+	raw := videoTestHeaders(0, "", frames)
+	rd := &packetReadCounter{Reader: bytes.NewReader(raw)}
+	n, err := inspectVideoPackets(t.Context(), rd, int64(len(raw)), frames, 64, 64, false, nil, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, frames, n)
+	require.LessOrEqual(t, rd.calls, frames)
+	require.LessOrEqual(t, rd.read, 4096+64*(frames-1))
+	raw[bytes.LastIndex(raw, []byte{0x9d, 1, 0x2a})] = 0
+	_, err = inspectVideoPackets(t.Context(), rd, int64(len(raw)), frames, 64, 64, false, nil, nil, false)
+	require.ErrorContains(t, err, "frame 48")
+}
+
+func BenchmarkSilentVideoPacketScan(b *testing.B) {
+	const frames = 128
+	raw := videoTestHeaders(0, "", frames)
+	rd := &packetReadCounter{Reader: bytes.NewReader(raw)}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := inspectVideoPackets(b.Context(), rd, int64(len(raw)), frames, 64, 64, false, nil, nil, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(rd.read)/float64(b.N), "read-B/op")
 }
 
 func TestMiniMaxNativePacketReadAhead(t *testing.T) {
