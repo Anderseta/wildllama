@@ -282,6 +282,7 @@ func TestMuseProfileOwnsNativeInputs(t *testing.T) {
 	child := func() map[string]string {
 		env := cloneStringMap(launch.opts.RunnerEnv)
 		launch.setMuseEnvironment(env)
+		launch.setBackendEnvironment(env)
 		cmd := &exec.Cmd{}
 		SetupLlamaServerCommandEnv(cmd, "llama-server", nil, env)
 		result := map[string]string{}

@@ -20,8 +20,14 @@ func ValidateGPUExecution(opts api.Options, gpus []ml.DeviceInfo, modelLayers ui
 
 func validateGPUExecution(opts api.Options, gpus []ml.DeviceInfo, modelLayers uint64, hostExperts bool) error {
 	cfg, err := api.ResolveGPUExecution(opts)
-	if err != nil || !cfg.Exclusive {
+	if err != nil {
 		return err
+	}
+	if cfg.VRAMLimitMiB > 0 && CPUOnlyRequested(opts) {
+		return fmt.Errorf("gpu_vram_limit_mib conflicts with CPU-only placement (zero GPU layers)")
+	}
+	if !cfg.Exclusive {
+		return nil
 	}
 	if len(gpus) == 0 {
 		return fmt.Errorf("gpu_exclusive requires an available CUDA device; CPU fallback is disabled")
@@ -37,7 +43,7 @@ func validateGPUExecution(opts api.Options, gpus []ml.DeviceInfo, modelLayers ui
 	if opts.MainGPU != nil && (*opts.MainGPU < 0 || *opts.MainGPU >= len(gpus)) {
 		return fmt.Errorf("gpu_exclusive main_gpu is outside the selected CUDA device group")
 	}
-	if raw := gpuNativeEnvironment(opts, "LLAMA_ARG_N_GPU_LAYERS"); raw != "" && raw != "auto" && raw != "all" && raw != "-1" {
+	if raw := gpuNativeEnvironment(opts, "LLAMA_ARG_N_GPU_LAYERS"); opts.NumGPU < 0 && raw != "" && raw != "auto" && raw != "all" && raw != "-1" {
 		n, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil || n == 0 || (modelLayers > 0 && n < modelLayers) {
 			return fmt.Errorf("gpu_exclusive conflicts with LLAMA_ARG_N_GPU_LAYERS=%q; use all", raw)
@@ -75,9 +81,23 @@ func explicitHostExperts(opts api.Options, kv *gguf.Metadata) bool {
 	if all, _ := strconv.ParseBool(gpuNativeEnvironment(opts, "LLAMA_ARG_CPU_MOE")); all {
 		return true
 	}
-	n, err := strconv.ParseInt(gpuNativeEnvironment(opts, "LLAMA_ARG_N_CPU_MOE"), 10, 32)
-	if err != nil || n <= 0 {
-		return false
+	raw := gpuNativeEnvironment(opts, "LLAMA_ARG_N_CPU_MOE")
+	var n uint64
+	if raw == "" {
+		// The primary parser applies its host override to all expert blocks
+		// for a positive weight budget unless --n-cpu-moe was supplied.
+		// A companion's host limit does not imply the same placement.
+		limit, err := strconv.ParseUint(moeRAMLimitSetting(opts), 10, 32)
+		if err != nil || limit == 0 || nativeEngineDirectory(kv.Architecture()) != "" {
+			return false
+		}
+		n = kv.BlockCount()
+	} else {
+		count, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || count <= 0 {
+			return false
+		}
+		n = uint64(count)
 	}
 	for name := range kv.TensorTypes() {
 		rest, ok := strings.CutPrefix(name, "blk.")
@@ -85,7 +105,7 @@ func explicitHostExperts(opts api.Options, kv *gguf.Metadata) bool {
 			continue
 		}
 		index, _, _ := strings.Cut(rest, ".")
-		if block, err := strconv.ParseUint(index, 10, 32); err == nil && block < uint64(n) {
+		if block, err := strconv.ParseUint(index, 10, 32); err == nil && block < n {
 			return true
 		}
 	}
@@ -97,6 +117,21 @@ func gpuNativeEnvironment(opts api.Options, key string) string {
 		return value
 	}
 	return envconfig.Var(key)
+}
+
+// CPUOnlyRequested reports whether a GGUF launch explicitly requests CPU
+// placement. An explicit num_gpu wins over the profile's native layer count,
+// which in turn can override or clear the inherited environment.
+func CPUOnlyRequested(opts api.Options) bool {
+	if opts.NumGPU >= 0 {
+		return opts.NumGPU == 0
+	}
+	raw := gpuNativeEnvironment(opts, "LLAMA_ARG_N_GPU_LAYERS")
+	if raw == "" || raw == "auto" || raw == "all" {
+		return false
+	}
+	n, err := strconv.ParseInt(raw, 10, 32)
+	return err == nil && n == 0
 }
 
 func setMOERuntimeEnvironment(environment map[string]string, enabled bool) {

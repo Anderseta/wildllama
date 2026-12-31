@@ -26,6 +26,9 @@ import (
 // working CUDA backend for the primary server doesn't prove it can use the GPU.
 func CompanionDevices(arch string, gpus []ml.DeviceInfo, opts api.Options) ([]ml.DeviceInfo, error) {
 	if runtime.GOOS != "windows" || nativeEngineDirectory(arch) == "" {
+		if CPUOnlyRequested(opts) {
+			return nil, nil
+		}
 		return gpus, nil
 	}
 	choice, err := selectCompanion(arch, gpus, opts)
@@ -46,6 +49,17 @@ func (choice companionChoice) launchOptions(opts api.Options) api.Options {
 }
 
 func (launch llamaServerLaunchConfig) setBackendEnvironment(env map[string]string) {
+	// The native parser reads its environment before the CLI. Some settings
+	// append to the argument list, and a disabled sidecar has no CLI argument
+	// to override an inherited file. Only load the inputs planned for this job.
+	for _, key := range []string{
+		"LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_SHARD", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE",
+		"LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL",
+		"LLAMA_ARG_SPEC_DRAFT_MODEL", "LLAMA_ARG_SPEC_DRAFT_HF_REPO", "LLAMA_ARG_SPEC_TYPE",
+		"LLAMA_ARG_DRAFT_MIN", "LLAMA_ARG_DRAFT_MAX", // removed by the native parser
+	} {
+		env[key] = ""
+	}
 	// The GGML ABI belongs to the selected engine, even when the primary
 	// CUDA runtime directory supplies cuBLAS and cudart.
 	if nativeEngineDirectory(launch.modelArch) != "" || launch.opts.NumGPU == 0 {
@@ -55,12 +69,10 @@ func (launch llamaServerLaunchConfig) setBackendEnvironment(env map[string]strin
 		env["CUDA_VISIBLE_DEVICES"] = "-1"
 		env["LLAMA_ARG_N_GPU_LAYERS"] = ""
 		env["LLAMA_ARG_N_GPU_LAYERS_DRAFT"] = "0"
-		if launch.usesNemoChonkRunner() {
-			// The GPU expert cache has no CPU role. The independent host
-			// weight limit remains enforced by the companion loader.
-			env["LLAMA_ARG_MOE_CACHE_FIT"] = ""
-			env["LLAMA_ARG_MOE_CACHE_MIB"] = ""
-		}
+		// A CPU-only launch has no GPU expert cache. Keep the independent
+		// host weight limit and the CPU expert placement.
+		env["LLAMA_ARG_MOE_CACHE_FIT"] = ""
+		env["LLAMA_ARG_MOE_CACHE_MIB"] = ""
 	}
 }
 
@@ -144,7 +156,7 @@ func (r companionReceipt) supports(gpus []ml.DeviceInfo, exact bool) bool {
 func chooseCompanion(exe, arch string, gpus []ml.DeviceInfo, opts api.Options) (companionChoice, error) {
 	cpu := companionChoice{exe: exe}
 	layers := gpuNativeEnvironment(opts, "LLAMA_ARG_N_GPU_LAYERS")
-	if opts.NumGPU == 0 || opts.NumGPU < 0 && layers == "0" {
+	if CPUOnlyRequested(opts) {
 		return cpu, nil
 	}
 	dir := filepath.Dir(exe)

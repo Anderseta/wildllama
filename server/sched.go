@@ -299,6 +299,14 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 	var policy api.GPUExecutionConfig
 	var policyErr error
 	opts, policy, policyErr = api.NormalizeGPUExecution(opts)
+	// Resolve a native zero-layer override before queue affinity, discovery
+	// or eviction. The same request must not reserve a CUDA device first.
+	if policyErr == nil && m.isGGUF() && m.ModelPath != "" && llm.CPUOnlyRequested(opts) {
+		opts.NumGPU = 0
+		if policy.Exclusive || policy.VRAMLimitMiB > 0 {
+			policyErr = errors.New("gpu_exclusive and gpu_vram_limit_mib conflict with CPU-only placement (zero GPU layers)")
+		}
+	}
 	if policyErr == nil && !policy.Exclusive && policy.VRAMLimitMiB > 0 && m.IsMLX() {
 		policyErr = errors.New("gpu_vram_limit_mib requires a GGUF CUDA runner; MLX is not supported")
 	}

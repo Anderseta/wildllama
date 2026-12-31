@@ -1478,6 +1478,8 @@ func NewLlamaServerRunner(
 		}
 		gpus = companion.gpus
 		opts = companion.launchOptions(opts)
+	} else if CPUOnlyRequested(opts) {
+		gpus, opts.NumGPU, opts.MainGPU = nil, 0, nil
 	}
 	isEmbedding := f.KV().Has("pooling_type")
 	ternaryGains := arch == MuseGlimmerArchitecture && hasTernaryGains(f.KV())

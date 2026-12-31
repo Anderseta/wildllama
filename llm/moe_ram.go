@@ -104,17 +104,21 @@ func setExpertReadEnvironment(env map[string]string, mode string) {
 	env["LLAMA_ARG_MOE_RAM_LIMIT_MIB"] = ""
 }
 
-func appendMoeRAMLimitArgs(args []string, opts api.Options, experts uint64) ([]string, error) {
-	raw := envconfig.Var("OLLAMA_MOE_RAM_LIMIT_MIB")
-	if raw == "" {
-		raw = envconfig.Var("LLAMA_ARG_MOE_RAM_LIMIT_MIB")
+func moeRAMLimitSetting(opts api.Options) string {
+	if opts.MoeRAMLimitMiB != nil {
+		return strconv.Itoa(*opts.MoeRAMLimitMiB)
 	}
 	if value, exists := opts.RunnerEnv["LLAMA_ARG_MOE_RAM_LIMIT_MIB"]; exists {
-		raw = value
+		return value
 	}
-	if opts.MoeRAMLimitMiB != nil {
-		raw = strconv.Itoa(*opts.MoeRAMLimitMiB)
+	if raw := envconfig.Var("OLLAMA_MOE_RAM_LIMIT_MIB"); raw != "" {
+		return raw
 	}
+	return envconfig.Var("LLAMA_ARG_MOE_RAM_LIMIT_MIB")
+}
+
+func appendMoeRAMLimitArgs(args []string, opts api.Options, experts uint64) ([]string, error) {
+	raw := moeRAMLimitSetting(opts)
 	if raw == "" {
 		return args, nil
 	}

@@ -205,18 +205,7 @@ func (launch llamaServerLaunchConfig) validateMuseOptions(moeArgs []string) erro
 }
 
 func (launch llamaServerLaunchConfig) setMuseEnvironment(env map[string]string) {
-	// The companion reads its environment before the CLI and appends spec
-	// types and shards. Only the files selected and checked for this launch
-	// may participate, including a profile with no draft or no projector.
-	for _, key := range []string{
-		"LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_SHARD", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE",
-		"LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL",
-		"LLAMA_ARG_SPEC_DRAFT_MODEL", "LLAMA_ARG_SPEC_DRAFT_HF_REPO", "LLAMA_ARG_SPEC_TYPE",
-		"LLAMA_ARG_DRAFT_MIN", "LLAMA_ARG_DRAFT_MAX", // removed by the companion
-		"WILDLLAMA_MUSE_DRAFT_RESERVED", // set only after accounting for the assistant below
-	} {
-		env[key] = ""
-	}
+	env["WILDLLAMA_MUSE_DRAFT_RESERVED"] = "" // set only after accounting for the assistant below
 	// Muse is dense. The companion parses the numeric cache size even for
 	// a dense target, where an inherited "auto" would abort startup.
 	for _, key := range []string{

@@ -356,6 +356,85 @@ func TestCompanionCPUProfilePreservesHostBudget(t *testing.T) {
 	}
 }
 
+func TestPrimaryCPUPlacementMatchesNativeLayerCount(t *testing.T) {
+	_, _, devices, opts := companionFixture(t)
+	t.Setenv("LLAMA_ARG_N_GPU_LAYERS", "0")
+	for _, tc := range []struct {
+		name, raw string
+		numGPU    int
+		cpu       bool
+	}{
+		{"inherited zero", "inherit", -1, true},
+		{"profile zero", "0", -1, true},
+		{"padded zero", "000", -1, true},
+		{"profile cleared", "", -1, false},
+		{"partial", "3", -1, false},
+		{"all", "all", -1, false},
+		{"automatic", "auto", -1, false},
+		{"explicit CPU", "all", 0, true},
+		{"explicit GPU", "0", 4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := opts
+			local.NumGPU = tc.numGPU
+			if tc.raw != "inherit" {
+				local.RunnerEnv = map[string]string{"LLAMA_ARG_N_GPU_LAYERS": tc.raw}
+			}
+			got, err := CompanionDevices("qwen4exp", devices, local)
+			if err != nil || (len(got) == 0) != tc.cpu {
+				t.Fatalf("devices=%v error=%v, want CPU=%t", got, err, tc.cpu)
+			}
+			limit := 4096
+			local.GPUVRAMLimitMiB = &limit
+			if err := ValidateGPUExecution(local, devices, 12); (err != nil) != tc.cpu {
+				t.Fatalf("unexpected managed VRAM policy, error=%v", err)
+			}
+		})
+	}
+}
+
+func TestModelLaunchOwnsNativeInputs(t *testing.T) {
+	stale := []string{
+		"LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_SHARD",
+		"LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL", "LLAMA_ARG_SPEC_TYPE", "LLAMA_ARG_SPEC_DRAFT_MODEL",
+		"LLAMA_ARG_SPEC_DRAFT_HF_REPO", "LLAMA_ARG_DRAFT_MAX", "LLAMA_ARG_DRAFT_MIN",
+	}
+	for _, key := range stale {
+		t.Setenv(key, "unrelated")
+	}
+	t.Setenv("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K", "q8_0")
+	t.Setenv("LLAMA_ARG_N_GPU_LAYERS_DRAFT", "all")
+	for _, arch := range []string{"qwen4exp", "llama", inkling2Architecture, NemoChonkArchitecture} {
+		for _, gpu := range []int{-1, 0} {
+			opts := api.DefaultOptions()
+			opts.NumGPU = gpu
+			env := map[string]string{"LLAMA_ARG_CPU_MOE": "1", "LLAMA_ARG_MOE_CACHE_MIB": "128", "LLAMA_ARG_FIT_TARGET": "512"}
+			launch := llamaServerLaunchConfig{modelArch: arch, opts: opts}
+			launch.setBackendEnvironment(env)
+			cmd := &exec.Cmd{}
+			SetupLlamaServerCommandEnv(cmd, "llama-server", nil, env)
+			got := map[string]string{}
+			for _, entry := range cmd.Env {
+				key, value, _ := strings.Cut(entry, "=")
+				got[strings.ToUpper(key)] = value
+			}
+			for _, key := range stale {
+				if _, exists := got[key]; exists || os.Getenv(key) != "unrelated" {
+					t.Errorf("model selection leaked across processes: %s, %s", arch, key)
+				}
+			}
+			if got["LLAMA_ARG_FIT_TARGET"] != "512" || got["LLAMA_ARG_CPU_MOE"] != "1" || got["LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"] != "q8_0" {
+				t.Errorf("%s changed independent memory options", arch)
+			}
+			cache, draft := got["LLAMA_ARG_MOE_CACHE_MIB"], got["LLAMA_ARG_N_GPU_LAYERS_DRAFT"]
+			if gpu == 0 && (cache != "" || draft != "0" || got["CUDA_VISIBLE_DEVICES"] != "-1") ||
+				gpu != 0 && (cache != "128" || draft != "all") {
+				t.Errorf("%s num_gpu=%d got expert cache %q, draft layers %q", arch, gpu, cache, draft)
+			}
+		}
+	}
+}
+
 func TestCompanionRevalidatesReplacedDLL(t *testing.T) {
 	root, _, devices, opts := companionFixture(t)
 	dir := filepath.Join(root, "nemochonk")

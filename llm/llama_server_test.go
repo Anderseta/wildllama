@@ -4585,10 +4585,7 @@ func writeTestGGUF(t testing.TB, kv gguftest.KV, tensors []*gguftest.Tensor) (st
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := gguftest.Write(f, kv, tensors); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
+	if err := errors.Join(gguftest.Write(f, kv, tensors), f.Close()); err != nil {
 		t.Fatal(err)
 	}
 

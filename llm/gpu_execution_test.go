@@ -25,7 +25,7 @@ func gpuExclusiveOptions(t *testing.T) api.Options {
 
 func TestGPUExclusiveBackendAndPlacementValidation(t *testing.T) {
 	cuda := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA"}, ComputeMajor: 8}
-	for _, name := range []string{"no CUDA", "other backend", "CPU request", "partial layers", "partial environment", "unsupported FA", "uncached CPU experts", "cached CPU experts", "automatic expert cache", "normal", "all"} {
+	for _, name := range []string{"no CUDA", "other backend", "CPU request", "partial layers", "partial environment", "unsupported FA", "uncached CPU experts", "cached CPU experts", "automatic expert cache", "normal", "all", "explicit layers override CPU default"} {
 		t.Run(name, func(t *testing.T) {
 			opts := gpuExclusiveOptions(t)
 			gpus := []ml.DeviceInfo{cuda}
@@ -56,6 +56,10 @@ func TestGPUExclusiveBackendAndPlacementValidation(t *testing.T) {
 				failure = false
 			case "automatic expert cache":
 				opts.RunnerEnv = map[string]string{"LLAMA_ARG_MOE_CACHE_MIB": "auto"}
+			case "explicit layers override CPU default":
+				opts.NumGPU = 4
+				t.Setenv("LLAMA_ARG_N_GPU_LAYERS", "0")
+				failure = false
 			case "all":
 				failure = false
 			}
@@ -108,6 +112,8 @@ func TestHostExpertLayerPlacement(t *testing.T) {
 		testGGUFTensor("blk.1.ffn_up_exps.weight", gguf.TensorTypeF32, []uint64{2, 2, 2}),
 	})
 	gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, ComputeMajor: 8}}
+	t.Setenv("OLLAMA_MOE_RAM_LIMIT_MIB", "")
+	t.Setenv("LLAMA_ARG_MOE_RAM_LIMIT_MIB", "")
 	for _, tc := range []struct {
 		name, all, layers string
 		host              bool
@@ -153,6 +159,48 @@ func TestHostExpertLayerPlacement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHostExpertPlacementFromWeightLimit(t *testing.T) {
+	opts := gpuExclusiveOptions(t)
+	t.Setenv("OLLAMA_MOE_RAM_LIMIT_MIB", "4096")
+	t.Setenv("LLAMA_ARG_N_CPU_MOE", "")
+	experts := func(arch string) *gguf.Metadata {
+		t.Helper()
+		_, m := writeTestGGUF(t, gguftest.KV{
+			"general.architecture": arch, arch + ".block_count": uint32(3), arch + ".expert_count": uint32(2),
+		}, []*gguftest.Tensor{testGGUFTensor("blk.1.ffn_gate_up_exps.weight", gguf.TensorTypeF32, []uint64{2, 2, 2})})
+		return m.KV()
+	}
+	target := experts("qwen4exp")
+	if explicitHostExperts(opts, experts(NemoChonkArchitecture)) {
+		t.Fatal("native weight override leaked to companion")
+	}
+	gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, ComputeMajor: 8}}
+	check := func(wantHost bool) {
+		t.Helper()
+		host := explicitHostExperts(opts, target)
+		if host != wantHost {
+			t.Fatalf("host experts=%v, want %v", host, wantHost)
+		}
+		if err := validateGPUExecution(opts, gpus, 4, host); (err != nil) != wantHost {
+			t.Fatalf("exclusive execution without a GPU cache, got %v", err)
+		}
+	}
+	check(true)
+	opts.RunnerEnv = map[string]string{"LLAMA_ARG_MOE_RAM_LIMIT_MIB": ""}
+	check(false)
+	opts.RunnerEnv["LLAMA_ARG_MOE_RAM_LIMIT_MIB"] = "1024"
+	check(true)
+	opts.RunnerEnv["LLAMA_ARG_N_CPU_MOE"] = "0"
+	check(false)
+	opts.RunnerEnv["LLAMA_ARG_N_CPU_MOE"] = "1" // dense prefix
+	check(false)
+	opts.RunnerEnv["LLAMA_ARG_N_CPU_MOE"] = ""
+	check(true)
+	zero := 0
+	opts.MoeRAMLimitMiB = &zero
+	check(false)
 }
 
 func TestGPUVRAMLimitWithoutExclusiveMode(t *testing.T) {

@@ -6,7 +6,43 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/types/model"
 )
+
+func TestSchedulerNativeCPUPlacementBeforeDiscovery(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_QUEUE", "3")
+	t.Setenv("LLAMA_ARG_N_GPU_LAYERS", "0")
+	for _, tc := range []struct {
+		name, format string
+		layers       int
+		env          map[string]string
+		want         int
+	}{
+		{"inherited", "gguf", -1, nil, 0},
+		{"cleared", "gguf", -1, map[string]string{"LLAMA_ARG_N_GPU_LAYERS": ""}, -1},
+		{"explicit", "gguf", 12, nil, 12},
+		{"profile", "gguf", -1, map[string]string{"LLAMA_ARG_N_GPU_LAYERS": "0"}, 0},
+		{"mlx", "safetensors", -1, nil, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := InitScheduler(t.Context())
+			opts := api.DefaultOptions()
+			opts.NumGPU, opts.RunnerEnv = tc.layers, tc.env
+			m := &Model{ModelPath: "fixture", Config: model.ConfigV2{ModelFormat: tc.format}}
+			_, failure := s.getRunner(t.Context(), m, opts, nil, false, false, nil)
+			select {
+			case queued := <-s.pendingReqCh:
+				if queued.opts.NumGPU != tc.want {
+					t.Fatalf("queued num_gpu %d, want %d", queued.opts.NumGPU, tc.want)
+				}
+			case err := <-failure:
+				t.Fatal(err)
+			default:
+				t.Fatal("request not queued")
+			}
+		})
+	}
+}
 
 func TestGPUExclusiveSchedulingPreservesContextAndMmap(t *testing.T) {
 	opts := api.DefaultOptions()
