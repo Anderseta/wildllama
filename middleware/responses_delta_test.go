@@ -53,6 +53,118 @@ func TestResponsesDeltaWireMatchesMapEvents(t *testing.T) {
 	}
 }
 
+func TestChatDeltaWireMatchesStreamChunks(t *testing.T) {
+	stamp := time.Unix(123, 0)
+	frames := []api.ChatResponse{
+		{Model: "one", Message: api.Message{Thinking: "olá 🌍"}},
+		{Model: "two", Message: api.Message{Content: "é<&>\n\u2028"}},
+		{Model: "three", Message: api.Message{Thinking: "plan", Content: "answer"}},
+		{Message: api.Message{ToolCalls: []api.ToolCall{{ID: "c", Function: api.ToolCallFunction{Name: "read"}}}}},
+		{Message: api.Message{Content: "token"}, Logprobs: []api.Logprob{{}}},
+		{},
+		{Message: api.Message{Thinking: "more"}},
+		{Model: "last", Message: api.Message{Content: "end"}, Done: true, DoneReason: "stop"},
+	}
+	// Exercise both an ordinary opening and a first chunk that splits into
+	// separate reasoning and content events before any delta can be reused.
+	for _, start := range []int{0, 2} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		w := &ChatWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, stream: true, id: "chat_1"}
+		var want strings.Builder
+		appendFrame := func(chunk openai.ChatCompletionChunk) {
+			data, err := json.Marshal(chunk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(&want, "data: %s\n\n", data)
+		}
+		for i, frame := range frames[start:] {
+			frame.CreatedAt = stamp.Add(time.Duration(i) * time.Second)
+			if err := w.WriteModelResponse(frame); err != nil {
+				t.Fatal(err)
+			}
+			frame.CreatedAt = stamp
+			for _, chunk := range openai.ToStreamChunks(w.id, frame, i == 0) {
+				appendFrame(chunk)
+			}
+			if frame.Done {
+				appendFrame(openai.FinishChunk(w.id, frame, true))
+				want.WriteString("data: [DONE]\n\n")
+			}
+			if got := rec.Body.String(); got != want.String() {
+				t.Fatalf("start %d frame %d: got %s, want %s", start, i, got, want.String())
+			}
+		}
+	}
+}
+
+func BenchmarkChatDeltaStream(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		msg  api.Message
+	}{
+		{"text", api.Message{Content: " ação"}},
+		{"reasoning", api.Message{Thinking: " ação"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			rec := httptest.NewRecorder()
+			rec.Body = nil
+			ctx, _ := gin.CreateTestContext(rec)
+			chunk := api.ChatResponse{CreatedAt: time.Unix(123, 0), Model: "model", Message: tc.msg}
+			b.ReportAllocs()
+			for b.Loop() {
+				w := ChatWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, stream: true, id: "chat_1"}
+				for range 512 {
+					if err := w.WriteModelResponse(chunk); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := w.WriteModelResponse(api.ChatResponse{Done: true}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkResponsesDynamicToolStream(b *testing.B) {
+	rec := httptest.NewRecorder()
+	rec.Body = nil
+	ctx, _ := gin.CreateTestContext(rec)
+	var output openai.ResponsesToolSearchOutput
+	for i := range 8 {
+		ns := openai.ResponsesTool{Type: "namespace", Name: fmt.Sprintf("files%d", i)}
+		for j := range 8 {
+			ns.Tools = append(ns.Tools, openai.ResponsesTool{Type: "function", Name: fmt.Sprintf("read%d", j),
+				Parameters: map[string]any{"type": "object", "properties": map[string]any{"path": map[string]string{"type": "string"}}}})
+		}
+		raw, err := json.Marshal(ns)
+		if err != nil {
+			b.Fatal(err)
+		}
+		output.Tools = append(output.Tools, raw)
+	}
+	req := openai.ResponsesRequest{Input: openai.ResponsesInput{Items: []openai.ResponsesInputItem{output}}}
+	var frames []api.ChatResponse
+	for i := range 8 {
+		frames = append(frames, api.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{{
+			ID: fmt.Sprint(i), Function: api.ToolCallFunction{Name: fmt.Sprintf("files%d.read1", i)},
+		}}}})
+	}
+	frames = append(frames, api.ChatResponse{Done: true})
+	b.ReportAllocs()
+	for b.Loop() {
+		w := ResponsesWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, stream: true,
+			converter: openai.NewResponsesStreamConverter("resp_1", "msg_1", "model", req)}
+		for _, frame := range frames {
+			if err := w.WriteModelResponse(frame); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
 func BenchmarkResponsesDeltaStream(b *testing.B) {
 	for _, tc := range []struct {
 		name string

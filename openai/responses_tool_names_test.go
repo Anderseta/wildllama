@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -34,6 +35,38 @@ func TestResponsesToolNameAliases(t *testing.T) {
 		if ns != tc.ns || member != tc.member {
 			t.Errorf("%q resolved to (%q, %q), want (%q, %q)", tc.call, ns, member, tc.ns, tc.member)
 		}
+	}
+}
+
+func TestResponsesSearchNamesAcrossChunks(t *testing.T) {
+	output := ResponsesToolSearchOutput{Tools: []json.RawMessage{
+		// Invalid declarations still fail full decoding even if the name is usable.
+		json.RawMessage(`{"type":"namespace","name":"bad","tools":[{"name":"read","parameters":false}]}`),
+		json.RawMessage(`{"type":"namespace","name":"files","tools":[{"name":"_find"},{"name":"read","parameters":{"type":"object"}}]}`),
+	}}
+	req := ResponsesRequest{
+		Tools: []ResponsesTool{{Type: "namespace", Name: "files", Tools: []ResponsesTool{{Name: "files_find"}}}},
+		Input: ResponsesInput{Items: []ResponsesInputItem{output}},
+	}
+	c := NewResponsesStreamConverter("r", "i", "m", req)
+	for i, tc := range []struct{ input, namespace, name string }{
+		{"files_find", "files", "files_find"}, // static declaration wins
+		{"files.read", "files", "read"},
+		{"bad.read", "", "bad.read"},
+		{"files:_find", "files", "_find"},
+	} {
+		call := api.ToolCall{ID: fmt.Sprint(i), Function: api.ToolCallFunction{Name: tc.input}}
+		events := c.EmitFunctionCallItems([]api.ToolCall{call})
+		data := events[len(events)-1].Data.(map[string]any)
+		item := data["item"].(map[string]any)
+		namespace, _ := item["namespace"].(string)
+		if item["name"] != tc.name || namespace != tc.namespace || data["output_index"] != i {
+			t.Fatalf("call %d: %#v", i, data)
+		}
+	}
+	c.Process(api.ChatResponse{Done: true})
+	if c.availableTools != nil || len(c.request.Input.Items) != 0 || len(req.Input.Items) != 1 {
+		t.Fatal("converter retained search data or changed the original request")
 	}
 }
 

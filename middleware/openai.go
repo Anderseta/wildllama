@@ -88,6 +88,8 @@ type ChatWriter struct {
 	// createdAt pins the shared timestamp for every chunk in the stream,
 	// captured from the first response.
 	createdAt time.Time
+	textChunk *openai.ChatCompletionChunk
+	text      string
 	BaseWriter
 }
 
@@ -233,6 +235,25 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 	return len(data), nil
 }
 
+// A text-only or reasoning-only delta always has one choice. Reuse its
+// envelope while the stream ID and timestamp are fixed. The encoder runs
+// synchronously, so no field needs to retain the model's text after Write.
+func (w *ChatWriter) writeTextChunk(r api.ChatResponse) error {
+	if w.textChunk == nil {
+		w.textChunk = &openai.ToStreamChunks(w.id, r, !w.firstChunkSent)[0]
+		// Delta.Content is an interface. Keep even empty text explicit on
+		// the wire without boxing a new string for every token.
+		w.textChunk.Choices[0].Delta.Content = &w.text
+	}
+	delta := &w.textChunk.Choices[0].Delta
+	w.textChunk.Model = r.Model
+	w.text = r.Message.Content
+	delta.Reasoning = r.Message.Thinking
+	err := w.writeFrame("", w.textChunk)
+	w.textChunk.Model, w.text, delta.Reasoning, delta.Role = "", "", "", ""
+	return err
+}
+
 func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 	// chat chunk
 	if w.stream {
@@ -248,11 +269,11 @@ func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 
 		// OpenAI stamps one created value on every chunk in a stream; pin the
 		// timestamp from the first response (the server stamps each response).
-		if chatResponse.CreatedAt.IsZero() {
-			chatResponse.CreatedAt = time.Now().UTC()
-		}
 		if w.createdAt.IsZero() {
 			w.createdAt = chatResponse.CreatedAt
+			if w.createdAt.IsZero() {
+				w.createdAt = time.Now().UTC()
+			}
 		}
 		chatResponse.CreatedAt = w.createdAt
 
@@ -267,7 +288,14 @@ func (w *ChatWriter) WriteModelResponse(chatResponse api.ChatResponse) error {
 			len(chatResponse.Message.ToolCalls) == 0 &&
 			len(chatResponse.Logprobs) == 0
 
-		if !isEmptyTrailer {
+		msg := &chatResponse.Message
+		if !isEmptyTrailer && len(msg.ToolCalls) == 0 && len(chatResponse.Logprobs) == 0 &&
+			(msg.Content == "" || msg.Thinking == "") {
+			if err := w.writeTextChunk(chatResponse); err != nil {
+				return err
+			}
+			w.firstChunkSent = true
+		} else if !isEmptyTrailer {
 			includeRole := !w.firstChunkSent
 			chunks := openai.ToStreamChunks(w.id, chatResponse, includeRole)
 			for _, c := range chunks {

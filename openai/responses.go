@@ -714,7 +714,7 @@ func responsesMessageCapacity(r ResponsesRequest) int {
 // An optional thinking descriptor preserves model-defined effort names for rendering.
 func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api.ChatRequest, error) {
 	var messages []api.Message
-	availableTools := responsesRequestTools(r)
+	var availableTools []ResponsesTool
 	if count := responsesMessageCapacity(r); count > 0 {
 		messages = make([]api.Message, 0, count)
 	}
@@ -848,6 +848,9 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 			}
 			namespace, name := v.Namespace, v.Name
 			if namespace == "" {
+				if availableTools == nil {
+					availableTools = responsesRequestTools(r)
+				}
 				if matchedNamespace, matchedName := responsesToolCallName(availableTools, name); matchedNamespace != "" {
 					namespace, name = matchedNamespace, matchedName
 				}
@@ -1192,6 +1195,11 @@ func responsesRequestTools(r ResponsesRequest) []ResponsesTool {
 	// Consumers read the catalog. Appending a dynamic definition must give it
 	// separate storage even if the caller reserved capacity for more tools.
 	tools := r.Tools[:len(r.Tools):len(r.Tools)]
+	// A non-nil result distinguishes an empty catalog from a pending lookup.
+	// Otherwise a history with no tool declarations is rescanned per call.
+	if tools == nil {
+		tools = []ResponsesTool{}
+	}
 	for _, item := range r.Input.Items {
 		output, ok := item.(ResponsesToolSearchOutput)
 		if !ok {
@@ -1199,9 +1207,15 @@ func responsesRequestTools(r ResponsesRequest) []ResponsesTool {
 		}
 		for _, raw := range output.Tools {
 			var tool ResponsesTool
-			if err := json.Unmarshal(raw, &tool); err == nil {
-				tools = append(tools, tool)
+			if err := json.Unmarshal(raw, &tool); err != nil || tool.Type != "namespace" || tool.Name == "" {
+				continue
 			}
+			// Only namespace and member names participate in alias resolution.
+			// Validate the full declaration as before, but don't keep its schemas.
+			for i, member := range tool.Tools {
+				tool.Tools[i] = ResponsesTool{Type: member.Type, Name: member.Name}
+			}
+			tools = append(tools, ResponsesTool{Type: tool.Type, Name: tool.Name, Tools: tool.Tools})
 		}
 	}
 	return tools
@@ -1656,11 +1670,14 @@ type responsesReasoningDelta struct {
 // streaming events. It maintains state across multiple calls to handle the
 // streaming event sequence correctly.
 type ResponsesStreamConverter struct {
-	// Configuration (immutable until termination)
+	// Configuration. Raw input can be dropped once tool names are resolved.
 	responseID string
 	itemID     string
 	model      string
 	request    ResponsesRequest
+
+	// Tool catalog for the remainder of the stream, resolved on demand.
+	availableTools []ResponsesTool
 
 	// State tracking (mutated across Process calls)
 	firstWrite      bool
@@ -1768,6 +1785,7 @@ func (c *ResponsesStreamConverter) process(r api.ChatResponse, wire bool) []Resp
 func (c *ResponsesStreamConverter) terminate() {
 	c.terminated = true
 	c.completedItems = nil
+	c.availableTools = nil
 	c.request = ResponsesRequest{}
 	c.webSearchCall = nil
 }
@@ -1984,7 +2002,6 @@ func (c *ResponsesStreamConverter) EmitFunctionCallItems(toolCalls []api.ToolCal
 func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCall) []ResponsesStreamEvent {
 	var events []ResponsesStreamEvent
 	converted := ToToolCalls(toolCalls)
-	availableTools := responsesRequestTools(c.request)
 
 	for i, tc := range converted {
 		outputIndex := c.outputIndex + i
@@ -2020,7 +2037,13 @@ func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCa
 			continue
 		}
 		fcItemID := fmt.Sprintf("fc_%s_%d", c.responseID, outputIndex)
-		namespace, name := responsesToolCallName(availableTools, tc.Function.Name)
+		// Each native chunk may carry a separate parallel call. Resolve the
+		// same immutable search results once and release their raw JSON.
+		if c.availableTools == nil {
+			c.availableTools = responsesRequestTools(c.request)
+			c.request.Input = ResponsesInput{}
+		}
+		namespace, name := responsesToolCallName(c.availableTools, tc.Function.Name)
 
 		toolCallItem := map[string]any{
 			"id":        fcItemID,
