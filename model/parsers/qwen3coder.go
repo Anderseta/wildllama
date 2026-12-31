@@ -364,8 +364,7 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 
 // The usual Qwen form has one <function=name> and flat <parameter=name>
 // pairs. Use the same tag boundaries as the XML converter to copy their
-// text directly. Leave nested examples, XML attributes and malformed
-// characters to the full decoder.
+// text directly. Leave XML attributes and malformed input to the full decoder.
 func decodeQwenFunction(raw string, tags [][2]int) (XMLFunctionCall, error) {
 	if tags == nil {
 		tags = qwenXMLTagIndexes(raw)
@@ -377,7 +376,7 @@ func decodeQwenFunction(raw string, tags [][2]int) (XMLFunctionCall, error) {
 }
 
 func flatQwenFunction(raw string, tags [][2]int) (XMLFunctionCall, bool) {
-	if len(tags) < 2 || len(tags)%2 != 0 {
+	if len(tags) < 2 {
 		return XMLFunctionCall{}, false
 	}
 	first, last := tags[0], tags[len(tags)-1]
@@ -391,15 +390,27 @@ func flatQwenFunction(raw string, tags [][2]int) (XMLFunctionCall, bool) {
 	}
 	var params []XMLParameter
 	if len(tags) > 2 {
-		params = make([]XMLParameter, 0, len(tags)/2-1)
+		// A long example in one value may contain many more tags than keys.
+		params = make([]XMLParameter, 0, min(len(tags)/2-1, 16))
 	}
 	end := first[1]
-	for i := 1; i < len(tags)-1; i += 2 {
-		open, close := tags[i], tags[i+1]
+	for i := 1; i < len(tags)-1; i++ {
+		open := tags[i]
 		key, ok := strings.CutPrefix(raw[open[0]:open[1]-1], "<parameter=")
-		if !ok || raw[close[0]:close[1]] != "</parameter>" || strings.TrimSpace(raw[end:open[0]]) != "" {
+		if !ok || strings.TrimSpace(raw[end:open[0]]) != "" {
 			return XMLFunctionCall{}, false
 		}
+		// transformToXML escapes every tag that stays inside a parameter.
+		// Keep those examples as literal text until the matching close.
+		for depth := 1; depth > 0; {
+			i++
+			if i >= len(tags)-1 {
+				return XMLFunctionCall{}, false
+			}
+			tag := tags[i]
+			depth = qwenParameterDepth(depth, raw[tag[0]:tag[1]])
+		}
+		close := tags[i]
 		// Keep small arguments and names independent of the stream buffer.
 		params = append(params, XMLParameter{Name: strings.Clone(key), Value: cloneToolXMLText(raw[open[1]:close[0]])})
 		end = close[1]

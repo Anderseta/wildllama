@@ -73,6 +73,87 @@ func TestQwenToolLineEndings(t *testing.T) {
 	}
 }
 
+func TestQwenEmbeddedToolText(t *testing.T) {
+	const example = "<tool_call><function=demo><parameter=arg>ação 🙂\r\n" +
+		`<parameter name="inner">a < b && c > d</parameter></parameter></function></tool_call>`
+	for _, value := range []string{example, "literal </function>", "<parameter=x>1</parameter> &amp; " + example} {
+		raw := "<function=write><parameter=text>" + value + "</parameter><parameter=path>doc.md</parameter></function>"
+		tags := referenceQwenTags(raw)
+		want, err := decodeQwenXML(transformToXML(raw, tags))
+		got, ok := flatQwenFunction(raw, tags)
+		if !ok || err != nil || got.Name != want.Name || !reflect.DeepEqual(got.Parameters, want.Parameters) {
+			t.Fatalf("direct=%#v XML=%#v err=%v", got, want, err)
+		}
+
+		input := toolOpenTag + raw + toolCloseTag
+		for split := range len(input) {
+			p := &Qwen35Parser{}
+			p.Init(nil, nil, nil)
+			if c, th, calls, err := p.Add(input[:split], false); err != nil || c+th != "" || len(calls) != 0 {
+				t.Fatalf("split %d: early output %q %q %#v err=%v", split, c, th, calls, err)
+			}
+			c, th, calls, err := p.Add(input[split:], true)
+			if err != nil || c+th != "" || len(calls) != 1 || calls[0].Function.Name != "write" {
+				t.Fatalf("split %d: output %q %q %#v err=%v", split, c, th, calls, err)
+			}
+			args := calls[0].Function.Arguments
+			text, _ := args.Get("text")
+			path, _ := args.Get("path")
+			if args.Len() != 2 || text != want.Parameters[0].Value || path != "doc.md" {
+				t.Fatalf("split %d: args=%v", split, args)
+			}
+		}
+	}
+}
+
+func TestQwenRejectMalformedEmbeddedToolText(t *testing.T) {
+	for _, body := range []string{
+		"<parameter=text><parameter=x>unclosed</parameter>",
+		"<parameter=text></function></parameter>stray",
+		"<parameter=text><function=demo></function></parameter></parameter>",
+		"<parameter=text><function=demo></function></parameter><parameter=text>duplicate</parameter>",
+	} {
+		raw := "<function=write>" + body + "</function>"
+		if _, err := parseToolCall(qwenEventRawToolCall{raw: raw}, nil); err == nil {
+			t.Fatalf("accepted malformed call %q", raw)
+		}
+	}
+}
+
+func BenchmarkQwenEmbeddedToolText(b *testing.B) {
+	const example = "<tool_call><function=demo><parameter=arg>42</parameter></function></tool_call>"
+	for _, tc := range []struct{ name, value string }{
+		{"Plain", "simple text"},
+		{"Example", example},
+		{"Source", strings.Repeat("if x < y && y > 0 { return x }\n", 256) + example},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			input := "<tool_call><function=write><parameter=text>" + tc.value + "</parameter></function></tool_call>"
+			p := &Qwen35Parser{}
+			b.SetBytes(int64(len(input)))
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(nil, nil, nil)
+				for start := 0; start < len(input); start += 32 {
+					end := min(start+32, len(input))
+					_, _, calls, err := p.Add(input[start:end], end == len(input))
+					if err != nil || (len(calls) != 0 && end != len(input)) {
+						b.Fatalf("unexpected calls=%d err=%v", len(calls), err)
+					}
+					if end == len(input) {
+						if len(calls) != 1 {
+							b.Fatalf("got %d calls", len(calls))
+						}
+						if text, _ := calls[0].Function.Arguments.Get("text"); text != tc.value {
+							b.Fatal("changed argument")
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkQwenToolLineEndings(b *testing.B) {
 	for _, tc := range []struct{ name, newline string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
 		b.Run(tc.name, func(b *testing.B) {
