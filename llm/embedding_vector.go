@@ -32,6 +32,10 @@ func (v *nativeEmbeddingVector) UnmarshalJSON(data []byte) error {
 		encoded = bytes.ReplaceAll([]byte(unescaped), []byte{'\n'}, nil)
 		encoded = bytes.ReplaceAll(encoded, []byte{'\r'}, nil)
 	}
+	return v.decodeBase64(encoded)
+}
+
+func (v *nativeEmbeddingVector) decodeBase64(encoded []byte) error {
 	size := base64.StdEncoding.DecodedLen(len(encoded))
 	if bytes.HasSuffix(encoded, []byte("==")) {
 		size -= 2

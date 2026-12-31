@@ -3981,9 +3981,11 @@ func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
 			vector = nested[0]
 		}
 	} else {
-		var response nativeEmbeddingResponse
-		if err := json.Unmarshal(body, &response); err != nil {
-			return nil, 0, fmt.Errorf("unmarshal embedding response: %w", err)
+		response, packed := compactEmbeddingReply(body, 1)
+		if !packed {
+			if err := json.Unmarshal(body, &response); err != nil {
+				return nil, 0, fmt.Errorf("unmarshal embedding response: %w", err)
+			}
 		}
 		if len(response.Data) != 1 {
 			return nil, 0, fmt.Errorf("expected one embedding result, got %d", len(response.Data))

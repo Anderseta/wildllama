@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 
 	"github.com/ollama/ollama/api"
 )
@@ -27,13 +28,15 @@ func (*nativeEmbeddingError) UnmarshalJSON(raw []byte) error {
 	return status
 }
 
+const maxNativeEmbeddingRows = 32
+
 func (s *llamaServerRunner) EmbeddingBatchLimits() (int, int) {
 	if !s.launch.embedding {
 		return 1, 0
 	}
 	// Match the actual -b and -ub passed to llama-server. A single slot
 	// cannot batch rows, but still has a physical limit for 413 retries.
-	return min(max(s.launch.numParallel, 1), 32), embeddingBatchSize(s.launch.opts, s.launch.numParallel)
+	return min(max(s.launch.numParallel, 1), maxNativeEmbeddingRows), embeddingBatchSize(s.launch.opts, s.launch.numParallel)
 }
 
 func (s *llamaServerRunner) batchJSON(ctx context.Context, route string, input any, decode func(*http.Response) error) error {
@@ -152,17 +155,75 @@ func compactTokenBatch(data []byte, count int) ([][]int, bool) {
 	return result, bytes.Equal(rows, []byte("]}"))
 }
 
+type nativeEmbeddingRow struct {
+	Error           *nativeEmbeddingError `json:"error"`
+	Embedding       nativeEmbeddingVector `json:"embedding"`
+	Index           *int                  `json:"index"`
+	TokensEvaluated *int                  `json:"tokens_evaluated"`
+}
+
 type nativeEmbeddingResponse struct {
 	Error *nativeEmbeddingError `json:"error"`
-	Data  []struct {
-		Error           *nativeEmbeddingError `json:"error"`
-		Embedding       nativeEmbeddingVector `json:"embedding"`
-		Index           *int                  `json:"index"`
-		TokensEvaluated *int                  `json:"tokens_evaluated"`
-	} `json:"data"`
+	Data  []nativeEmbeddingRow  `json:"data"`
 	Usage struct {
 		PromptTokens int `json:"prompt_tokens"`
 	} `json:"usage"`
+}
+
+func (f *nativeTokenFrame) readEmbeddingCount(dst *int) bool {
+	start := *f
+	if !f.number() {
+		return false
+	}
+	n, err := strconv.Atoi(string(start[:len(start)-len(*f)]))
+	*dst = n
+	return err == nil
+}
+
+// Match only the ordered base64 envelope from format_embeddings_response_oaicompat.
+// Locate the quoted vectors without scanning every base64 character as JSON.
+// Unknown fields (including errors) or incomplete frames use the regular decoder.
+func compactEmbeddingReply(body []byte, rows int) (nativeEmbeddingResponse, bool) {
+	f := nativeTokenFrame(body)
+	if rows < 1 || rows > maxNativeEmbeddingRows ||
+		!f.take(`{"model":`) || f.text(nil) == nil ||
+		!f.take(`,"object":"list","usage":{"prompt_tokens":`) {
+		return nativeEmbeddingResponse{}, false
+	}
+	var res nativeEmbeddingResponse
+	if !f.readEmbeddingCount(&res.Usage.PromptTokens) || !f.take(`,"total_tokens":`) || !f.number() || !f.take(`},"data":[`) {
+		return nativeEmbeddingResponse{}, false
+	}
+	var vectors [maxNativeEmbeddingRows][]byte
+	res.Data = make([]nativeEmbeddingRow, rows)
+	for i := range res.Data {
+		if (i != 0 && !f.take(",")) || !f.take(`{"embedding":"`) {
+			return nativeEmbeddingResponse{}, false
+		}
+		end := bytes.IndexByte(f, '"')
+		if end < 0 {
+			return nativeEmbeddingResponse{}, false
+		}
+		vectors[i], f = f[:end], f[end+1:]
+		var counts struct{ index, tokens int }
+		if !f.take(`,"index":`) || !f.readEmbeddingCount(&counts.index) ||
+			!f.take(`,"object":"embedding","encoding_format":"base64","tokens_evaluated":`) ||
+			!f.readEmbeddingCount(&counts.tokens) || !f.take("}") {
+			return nativeEmbeddingResponse{}, false
+		}
+		res.Data[i].Index, res.Data[i].TokensEvaluated = &counts.index, &counts.tokens
+	}
+	if !f.take("]}") || len(f) != 0 {
+		return nativeEmbeddingResponse{}, false
+	}
+	for i, raw := range vectors[:rows] {
+		// The base64 decoder accepts raw line breaks, which JSON forbids.
+		if bytes.IndexByte(raw, '\r') >= 0 || bytes.IndexByte(raw, '\n') >= 0 ||
+			res.Data[i].Embedding.decodeBase64(raw) != nil {
+			return nativeEmbeddingResponse{}, false
+		}
+	}
+	return res, true
 }
 
 func (r *nativeEmbeddingResponse) tokenCount() (int, error) {
@@ -205,6 +266,10 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 		batch, err := readNativeBatch(r)
 		if err != nil {
 			return err
+		}
+		if packed, ok := compactEmbeddingReply(batch.body, len(inputs)); ok {
+			response = packed
+			return nil
 		}
 		return batch.decode(&response, "embedding batch")
 	}); err != nil {
