@@ -13,7 +13,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/buger/jsonparser"
 	"github.com/ollama/ollama/api"
 )
 
@@ -263,9 +265,40 @@ func expandResponsesCompactionInput(req rawResponsesRequest, items []json.RawMes
 	return rewritten, true, err
 }
 
-func decodeRawResponsesRequest(body []byte, standalone bool) (rawResponsesRequest, []json.RawMessage, error) {
+// Compaction dispatch reads fields synchronously. Borrow large values such as
+// tool output and inline images until we decide whether to rewrite the body.
+// No borrowed slice is stored in a compaction plan.
+func responsesRequestFields(body []byte) (map[string]json.RawMessage, error) {
+	if len(body) >= 4096 && json.Valid(body) {
+		data := bytes.TrimSpace(body)
+		if data[0] == '{' {
+			fields := make(map[string]json.RawMessage)
+			err := jsonparser.ObjectEach(data, func(key, value []byte, kind jsonparser.ValueType, end int) error {
+				if !utf8.Valid(key) {
+					return jsonparser.MalformedStringEscapeError
+				}
+				if kind == jsonparser.String {
+					// ObjectEach strips only the surrounding quotes.
+					value = data[end-len(value)-2 : end]
+				}
+				fields[string(key)] = value[:len(value):len(value)]
+				return nil
+			})
+			if err == nil {
+				return fields, nil
+			}
+		}
+	}
+	// Preserve encoding/json errors and its treatment of unpaired surrogates.
+	// Use a fresh map so decoding cannot write into the borrowed slices.
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
+	err := json.Unmarshal(body, &fields)
+	return fields, err
+}
+
+func decodeRawResponsesRequest(body []byte, standalone bool) (rawResponsesRequest, []json.RawMessage, error) {
+	fields, err := responsesRequestFields(body)
+	if err != nil {
 		return rawResponsesRequest{}, nil, fmt.Errorf("invalid Responses request: %w", err)
 	}
 
@@ -287,7 +320,7 @@ func decodeRawResponsesRequest(body []byte, standalone bool) (rawResponsesReques
 		}
 	}
 
-	// The enclosing Unmarshal has already validated the JSON. String input
+	// The enclosing request has already been validated. String input
 	// cannot carry a control item. In arrays the discriminator values contain
 	// literal "compaction" unless one of its lowercase ASCII letters is
 	// escaped. Escapes for HTML in tool output, such as \u003c, cannot

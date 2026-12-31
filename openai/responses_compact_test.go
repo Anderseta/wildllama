@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +20,26 @@ func BenchmarkResponsesCompactionDispatch(b *testing.B) {
 	for b.Loop() {
 		if plan, rewritten, err := DispatchResponsesCompaction(body); err != nil || plan != nil || rewritten != nil {
 			b.Fatal(plan, rewritten, err)
+		}
+	}
+}
+
+func TestDispatchResponsesCompactionFields(t *testing.T) {
+	for _, extra := range []string{
+		`"extra":  [1.23e-5, "a\"b}", {"x":-1}] , "n": null, "flag": true, "num": -1.5E+2`,
+		`"input": [], "\u0069nput": "é\t雪", "Input": "other", "model": "b\\c"`,
+		`"emoji\ud83e\udd86": "", "emoji🦆": false, "\ud800": 3`,
+		"\"invalid\xff\": 1",
+	} {
+		body := []byte(" \t" + `{"model":"m", "input":"` + strings.Repeat("xyz", 2048) + `",` + extra + "}\r\n")
+		original := bytes.Clone(body)
+		var want map[string]json.RawMessage
+		if err := json.Unmarshal(body, &want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := responsesRequestFields(body)
+		if err != nil || !maps.EqualFunc(got, want, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) || !bytes.Equal(original, body) {
+			t.Fatalf("raw fields differ for %q, err=%v", extra, err)
 		}
 	}
 }
@@ -56,17 +77,19 @@ func TestDispatchResponsesCompaction(t *testing.T) {
 		{name: "last type trigger", body: `{"model":"m","input":[{"type":"message","TYPe":"compaction_trigger"}]}`, err: "compaction_trigger requires stream=true"},
 		{name: "wrong role type", body: `{"model":"m","input":[{"type":"compaction_trigger","role":7}]}`},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			plan, rewritten, err := DispatchResponsesCompaction([]byte(tc.body))
-			if (plan != nil) != tc.plan || (rewritten != nil) != tc.rewritten ||
-				(err != nil) != (tc.err != "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
-				t.Fatalf("plan=%v, rewritten=%s, err=%v", plan, rewritten, err)
-			}
-			if tc.rewritten && (!bytes.Contains(rewritten, []byte(`"custom":9`)) ||
-				!bytes.Contains(rewritten, []byte("<x>&")) || bytes.Contains(rewritten, []byte("foreign"))) {
-				t.Fatalf("unexpected rewrite: %s", rewritten)
-			}
-		})
+		for _, padding := range []int{0, 4096} {
+			t.Run(fmt.Sprintf("%s/padding=%d", tc.name, padding), func(t *testing.T) {
+				plan, rewritten, err := DispatchResponsesCompaction([]byte(strings.Repeat(" ", padding) + tc.body))
+				if (plan != nil) != tc.plan || (rewritten != nil) != tc.rewritten ||
+					(err != nil) != (tc.err != "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
+					t.Fatalf("plan=%v, rewritten=%s, err=%v", plan, rewritten, err)
+				}
+				if tc.rewritten && (!bytes.Contains(rewritten, []byte(`"custom":9`)) ||
+					!bytes.Contains(rewritten, []byte("<x>&")) || bytes.Contains(rewritten, []byte("foreign"))) {
+					t.Fatalf("unexpected rewrite: %s", rewritten)
+				}
+			})
+		}
 	}
 }
 
