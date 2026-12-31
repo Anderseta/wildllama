@@ -1666,6 +1666,22 @@ type responsesReasoningDelta struct {
 	Type           string `json:"type"`
 }
 
+type deltaEncoding uint8
+
+const (
+	mapDeltas deltaEncoding = iota
+	wireDeltas
+	borrowedWireDeltas
+)
+
+// A continuing token usually emits one event. A single input can contain
+// both thinking and text, so each payload needs its own storage.
+type responsesWireBuffer struct {
+	events    [1]ResponsesStreamEvent
+	text      responsesTextDelta
+	reasoning responsesReasoningDelta
+}
+
 // ResponsesStreamConverter converts api.ChatResponse objects to Responses API
 // streaming events. It maintains state across multiple calls to handle the
 // streaming event sequence correctly.
@@ -1688,6 +1704,7 @@ type ResponsesStreamConverter struct {
 	accumulatedText strings.Builder
 	sequenceNumber  int
 	terminated      bool
+	wire            responsesWireBuffer
 
 	// Reasoning/thinking state
 	accumulatedThinking strings.Builder
@@ -1734,20 +1751,37 @@ func NewResponsesStreamConverter(responseID, itemID, model string, request Respo
 // Events are returned in order. The caller is responsible for serializing
 // and sending these events.
 func (c *ResponsesStreamConverter) Process(r api.ChatResponse) []ResponsesStreamEvent {
-	return c.process(r, false)
+	return c.process(r, mapDeltas)
 }
 
 // ProcessForWire produces the same JSON as Process for immediate serialization.
 // Callers inspecting the event data as maps should use Process.
 func (c *ResponsesStreamConverter) ProcessForWire(r api.ChatResponse) []ResponsesStreamEvent {
-	return c.process(r, true)
+	return c.process(r, wireDeltas)
 }
 
-func (c *ResponsesStreamConverter) process(r api.ChatResponse, wire bool) []ResponsesStreamEvent {
+// WriteForWire sends events synchronously and reports whether it sent any.
+// The writer must not retain the data or reenter the converter. Callers that
+// need to keep events should use ProcessForWire instead.
+func (c *ResponsesStreamConverter) WriteForWire(r api.ChatResponse, write func(string, any) error) (bool, error) {
+	events := c.process(r, borrowedWireDeltas)
+	defer func() { c.wire = responsesWireBuffer{} }()
+	for i, event := range events {
+		if err := write(event.Event, event.Data); err != nil {
+			return i > 0, err
+		}
+	}
+	return len(events) != 0, nil
+}
+
+func (c *ResponsesStreamConverter) process(r api.ChatResponse, encoding deltaEncoding) []ResponsesStreamEvent {
 	if c.terminated {
 		return nil
 	}
 	var events []ResponsesStreamEvent
+	if encoding == borrowedWireDeltas {
+		events = c.wire.events[:0]
+	}
 
 	// First chunk - emit initial events
 	if c.firstWrite {
@@ -1762,10 +1796,10 @@ func (c *ResponsesStreamConverter) process(r api.ChatResponse, wire bool) []Resp
 	}
 
 	if r.Message.Thinking != "" {
-		events = c.processThinking(events, r.Message.Thinking, wire)
+		events = c.processThinking(events, r.Message.Thinking, encoding)
 	}
 	if r.Message.Content != "" {
-		events = c.processTextContent(events, r.Message.Content, wire)
+		events = c.processTextContent(events, r.Message.Content, encoding)
 	}
 	if len(r.Message.ToolCalls) > 0 {
 		events = append(events, c.EmitFunctionCallItems(r.Message.ToolCalls)...)
@@ -1896,7 +1930,7 @@ func (c *ResponsesStreamConverter) createResponseInProgressEvent() ResponsesStre
 	})
 }
 
-func (c *ResponsesStreamConverter) processThinking(events []ResponsesStreamEvent, thinking string, wire bool) []ResponsesStreamEvent {
+func (c *ResponsesStreamConverter) processThinking(events []ResponsesStreamEvent, thinking string, encoding deltaEncoding) []ResponsesStreamEvent {
 	// Start reasoning item if not started
 	if !c.reasoningStarted {
 		events = append(events, c.FinishMessageItem()...)
@@ -1923,11 +1957,16 @@ func (c *ResponsesStreamConverter) processThinking(events []ResponsesStreamEvent
 
 	// Emit delta
 	const eventType = "response.reasoning_summary_text.delta"
-	if wire {
-		return append(events, ResponsesStreamEvent{Event: eventType, Data: responsesReasoningDelta{
+	if encoding != mapDeltas {
+		delta := responsesReasoningDelta{
 			Delta: thinking, ItemID: c.reasoningItemID, OutputIndex: c.outputIndex,
 			SequenceNumber: c.nextSequenceNumber(), Type: eventType,
-		}})
+		}
+		if encoding == borrowedWireDeltas {
+			c.wire.reasoning = delta
+			return append(events, ResponsesStreamEvent{Event: eventType, Data: &c.wire.reasoning})
+		}
+		return append(events, ResponsesStreamEvent{Event: eventType, Data: delta})
 	}
 	events = append(events, c.newEvent(eventType, map[string]any{
 		"item_id":       c.reasoningItemID,
@@ -2243,7 +2282,7 @@ func (c *ResponsesStreamConverter) finishMessageItem(status string) []ResponsesS
 	}
 }
 
-func (c *ResponsesStreamConverter) processTextContent(events []ResponsesStreamEvent, content string, wire bool) []ResponsesStreamEvent {
+func (c *ResponsesStreamConverter) processTextContent(events []ResponsesStreamEvent, content string, encoding deltaEncoding) []ResponsesStreamEvent {
 	// Finish reasoning first if it was started
 	events = append(events, c.finishReasoning("completed")...)
 
@@ -2282,11 +2321,16 @@ func (c *ResponsesStreamConverter) processTextContent(events []ResponsesStreamEv
 
 	// Emit content delta
 	const eventType = "response.output_text.delta"
-	if wire {
-		return append(events, ResponsesStreamEvent{Event: eventType, Data: responsesTextDelta{
+	if encoding != mapDeltas {
+		delta := responsesTextDelta{
 			Delta: content, ItemID: c.itemID, OutputIndex: c.outputIndex,
 			SequenceNumber: c.nextSequenceNumber(), Type: eventType,
-		}})
+		}
+		if encoding == borrowedWireDeltas {
+			c.wire.text = delta
+			return append(events, ResponsesStreamEvent{Event: eventType, Data: &c.wire.text})
+		}
+		return append(events, ResponsesStreamEvent{Event: eventType, Data: delta})
 	}
 	events = append(events, c.newEvent(eventType, map[string]any{
 		"item_id":       c.itemID,

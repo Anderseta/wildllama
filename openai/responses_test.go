@@ -2,6 +2,7 @@ package openai
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -9,6 +10,46 @@ import (
 
 	"github.com/ollama/ollama/api"
 )
+
+func TestResponsesWriteForWireOwnership(t *testing.T) {
+	c := NewResponsesStreamConverter("resp", "msg", "model", ResponsesRequest{})
+	saved := c.ProcessForWire(api.ChatResponse{Message: api.Message{Thinking: "old", Content: "first"}})
+	before, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	failed := errors.New("write failed")
+	for _, tc := range []struct {
+		message api.Message
+		failAt  int
+		sent    bool
+	}{
+		{api.Message{}, 0, false},
+		{api.Message{Content: "next"}, 1, false},
+		{api.Message{Thinking: "plan", Content: "answer"}, 2, true},
+		{api.Message{Content: "final"}, 0, true},
+	} {
+		calls := 0
+		sent, err := c.WriteForWire(api.ChatResponse{Message: tc.message}, func(string, any) error {
+			calls++
+			if calls == tc.failAt {
+				return failed
+			}
+			return nil
+		})
+		if sent != tc.sent || (tc.failAt == 0 && err != nil) || (tc.failAt != 0 && (err != failed || calls != tc.failAt)) {
+			t.Fatalf("message %+v: sent=%t, err=%v, calls=%d", tc.message, sent, err, calls)
+		}
+		if !reflect.DeepEqual(c.wire, responsesWireBuffer{}) {
+			t.Fatal("converter retained an event after the writer returned")
+		}
+	}
+	after, err := json.Marshal(saved)
+	if err != nil || string(before) != string(after) {
+		t.Fatalf("ProcessForWire events changed after subsequent writes: %v", err)
+	}
+}
 
 func TestResponsesTerminalReleasesPayloads(t *testing.T) {
 	req := ResponsesRequest{Instructions: "keep", Tools: []ResponsesTool{{Type: "function", Name: "read"}}}

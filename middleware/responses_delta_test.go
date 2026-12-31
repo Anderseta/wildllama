@@ -30,6 +30,10 @@ func TestResponsesDeltaWireMatchesMapEvents(t *testing.T) {
 		{Message: api.Message{Content: "ç \"quoted\" \\ \n <&>"}},
 		{Message: api.Message{ToolCalls: []api.ToolCall{{ID: "c", Function: api.ToolCallFunction{Name: "read"}}}}},
 		{Message: api.Message{Content: "second"}},
+		{Message: api.Message{Content: "bad utf-8 \xff"}},
+		{Message: api.Message{Thinking: "again"}},
+		{Message: api.Message{Thinking: "\u2029"}},
+		{},
 		{Message: api.Message{Thinking: "again", Content: "result"}, Done: true, DoneReason: "length"},
 		{Message: api.Message{Content: "late"}},
 	} {
@@ -95,6 +99,73 @@ func TestChatDeltaWireMatchesStreamChunks(t *testing.T) {
 			if got := rec.Body.String(); got != want.String() {
 				t.Fatalf("start %d frame %d: got %s, want %s", start, i, got, want.String())
 			}
+		}
+	}
+}
+
+func TestCompleteDeltaWireMatchesStreamChunks(t *testing.T) {
+	frames := []api.GenerateResponse{
+		{Model: "one", Response: "olá 🌍"},
+		{Model: "two", Logprobs: []api.Logprob{{TokenLogprob: api.TokenLogprob{Bytes: []int{0xc3}}}}},
+		{Model: "three", Response: "a<&>\n\u2028"},
+		{Logprobs: []api.Logprob{{TokenLogprob: api.TokenLogprob{Bytes: []int{0xa9}}}, {TokenLogprob: api.TokenLogprob{Token: "!"}}}},
+		{Response: "x", DoneReason: "length"},
+		{},
+		{Response: "\xff"},
+		{Model: "last", Response: "end", Done: true, DoneReason: "stop", Metrics: api.Metrics{EvalCount: 9}},
+	}
+	// Exercise streams that establish the timestamp with and without logprobs.
+	for _, start := range []int{0, 1} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		w := CompleteWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, stream: true, id: "cmpl_1",
+			streamOptions: &openai.StreamOptions{IncludeUsage: true}}
+		var state openai.CompletionStreamState
+		var want strings.Builder
+		appendFrame := func(chunk openai.CompletionChunk) {
+			data, err := json.Marshal(chunk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(&want, "data: %s\n\n", data)
+		}
+		for i, frame := range frames[start:] {
+			frame.CreatedAt = time.Unix(int64(123+i), 0)
+			if err := w.WriteModelResponse(frame); err != nil {
+				t.Fatal(err)
+			}
+			chunk := state.Chunk(w.id, frame)
+			appendFrame(chunk)
+			if frame.Done {
+				u := openai.ToUsageGenerate(frame)
+				chunk.Usage = &u
+				chunk.Timings = openai.ToTimings(frame.Metrics)
+				chunk.Choices = []openai.CompleteChunkChoice{}
+				appendFrame(chunk)
+				want.WriteString("data: [DONE]\n\n")
+			}
+			if got := rec.Body.String(); got != want.String() {
+				t.Fatalf("start %d frame %d: got %s, want %s", start, i, got, want.String())
+			}
+		}
+	}
+}
+
+func BenchmarkCompleteDeltaStream(b *testing.B) {
+	rec := httptest.NewRecorder()
+	rec.Body = nil
+	ctx, _ := gin.CreateTestContext(rec)
+	chunk := api.GenerateResponse{CreatedAt: time.Unix(123, 0), Model: "model", Response: " ação"}
+	b.ReportAllocs()
+	for b.Loop() {
+		w := CompleteWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, stream: true, id: "cmpl_1"}
+		for range 512 {
+			if err := w.WriteModelResponse(chunk); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := w.WriteModelResponse(api.GenerateResponse{Done: true}); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

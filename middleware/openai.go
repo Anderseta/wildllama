@@ -96,6 +96,7 @@ type ChatWriter struct {
 type CompleteWriter struct {
 	stream        bool
 	state         openai.CompletionStreamState
+	textChunk     *openai.CompletionChunk
 	streamOptions *openai.StreamOptions
 	id            string
 	BaseWriter
@@ -378,6 +379,20 @@ func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateRespons
 		if generateResponse.PromptProgress != nil && !generateResponse.Done && generateResponse.Response == "" &&
 			generateResponse.Thinking == "" && len(generateResponse.ToolCalls) == 0 && len(generateResponse.Logprobs) == 0 {
 			return w.writeGenerationProgressComment()
+		}
+		// A plain completion delta changes only model and text. Let Chunk
+		// establish the stream timestamp and handle every token with logprobs
+		// so its UTF-8 offset state is always up to date.
+		if !generateResponse.Done && generateResponse.DoneReason == "" && len(generateResponse.Logprobs) == 0 {
+			if w.textChunk == nil {
+				chunk := w.state.Chunk(w.id, generateResponse)
+				w.textChunk = &chunk
+			}
+			w.textChunk.Model = generateResponse.Model
+			w.textChunk.Choices[0].Text = generateResponse.Response
+			err := w.writeFrame("", w.textChunk)
+			w.textChunk.Model, w.textChunk.Choices[0].Text = "", ""
+			return err
 		}
 		c := w.state.Chunk(w.id, generateResponse)
 		if err := w.writeFrame("", c); err != nil {
@@ -707,13 +722,8 @@ func (w *ResponsesWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 			return w.writeGenerationProgressComment()
 		}
 
-		events := w.converter.ProcessForWire(chatResponse)
-		for _, event := range events {
-			if err := w.writeEvent(event.Event, event.Data); err != nil {
-				return err
-			}
-		}
-		return nil
+		_, err := w.converter.WriteForWire(chatResponse, w.writeEvent)
+		return err
 	}
 
 	// Non-streaming response
@@ -1151,13 +1161,11 @@ func (w *WebSearchResponsesWriter) callFollowUpStream(ctx context.Context, messa
 		streamed.Message.ToolCalls = nil
 		streamed.Done = false
 		if streamed.Message.Content != "" || streamed.Message.Thinking != "" {
-			events := w.inner.converter.ProcessForWire(streamed)
-			for _, event := range events {
-				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return err
-				}
+			sent, err := w.inner.converter.WriteForWire(streamed, w.inner.writeEvent)
+			if err != nil {
+				return err
 			}
-			outputStreamed = outputStreamed || len(events) > 0
+			outputStreamed = outputStreamed || sent
 		}
 
 		var otherToolCalls []api.ToolCall
