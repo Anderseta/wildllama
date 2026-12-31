@@ -59,42 +59,56 @@ func ReadInventory(dir string) (Inventory, error) {
 		return Inventory{}, err
 	}
 
-	tensors := make(map[string]SourceTensor)
+	var tensors map[string]SourceTensor
 	for _, file := range files {
-		ext, err := safetensors.OpenForExtraction(filepath.Join(dir, file))
+		header, err := inventoryHeader(filepath.Join(dir, file))
 		if err != nil {
 			if len(index) > 0 {
 				return Inventory{}, fmt.Errorf("source model is incomplete: open indexed shard %s: %w", file, err)
 			}
 			return Inventory{}, fmt.Errorf("open %s: %w", file, err)
 		}
-		for _, name := range ext.ListTensors() {
+		if tensors == nil {
+			// An index can claim missing weights. Reserve from validated
+			// descriptors only, and skip unindexed sidecar tensors.
+			count := len(header)
+			if len(index) > 0 {
+				count = min(count, len(index))
+			}
+			tensors = make(map[string]SourceTensor, count)
+		}
+		var shapes []int32
+		for name, td := range header {
 			if expectedFile, indexed := index[name]; len(index) > 0 {
 				if !indexed {
 					continue
 				}
 				if expectedFile != file {
-					ext.Close()
 					return Inventory{}, fmt.Errorf("source model is incomplete: tensor %s is indexed in %q but found in %q", name, expectedFile, file)
 				}
 			}
-			td, err := ext.GetTensor(name)
-			if err != nil {
-				ext.Close()
-				return Inventory{}, fmt.Errorf("read tensor %s from %s: %w", name, file, err)
-			}
 			if prev, ok := tensors[name]; ok {
-				ext.Close()
 				return Inventory{}, fmt.Errorf("duplicate tensor %s: found in both %s and %s", name, prev.File, file)
+			}
+			// Keep dimensions without retaining the decoder's offset tables.
+			// Cap each shape so an append cannot overwrite a neighbor.
+			shape := td.Shape
+			if n := len(shape); n > 0 {
+				if n > len(shapes) {
+					shapes = make([]int32, max(n, 2*min(len(header), 512)))
+				}
+				copy(shapes, shape)
+				shape, shapes = shapes[:n:n], shapes[n:]
+			} else if shape != nil {
+				shape = []int32{}
 			}
 			tensors[name] = SourceTensor{
 				Name:  name,
 				Dtype: td.Dtype,
-				Shape: td.Shape,
+				Shape: shape,
 				File:  file,
 			}
 		}
-		ext.Close()
 	}
 
 	// Completeness: every tensor named in the shard index must actually be
@@ -114,6 +128,18 @@ func ReadInventory(dir string) (Inventory, error) {
 	}
 
 	return Inventory{Dir: dir, Config: cfg, RawConfig: rawConfig, Tensors: tensors}, nil
+}
+
+// The inventory only needs validated descriptors. Sorting names and opening
+// individual payload readers are deferred to planning and writing.
+func inventoryHeader(path string) (map[string]safetensors.TensorInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	header, _, _, err := safetensors.ReadHeaderFromFile(f)
+	return header, err
 }
 
 // SafetensorsWeightFiles returns the source shards and supported sidecars for
@@ -276,6 +302,9 @@ func inventoryShardFiles(dir string, index map[string]string) ([]string, error) 
 	if len(index) > 0 {
 		files := make(map[string]struct{})
 		for _, file := range index {
+			if _, checked := files[file]; checked {
+				continue
+			}
 			if file == "" || filepath.Base(file) != file || !strings.HasSuffix(file, ".safetensors") {
 				return nil, fmt.Errorf("tensor index contains invalid shard path %q", file)
 			}

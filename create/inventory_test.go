@@ -1,6 +1,7 @@
 package create
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,11 +11,76 @@ import (
 	st "github.com/ollama/ollama/fs/safetensors"
 )
 
-func writeConfigJSON(t *testing.T, dir, content string) {
+func writeConfigJSON(t testing.TB, dir, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestInventoryShapeOwnership(t *testing.T) {
+	dir := t.TempDir()
+	writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
+	var tensors []*st.TensorData
+	for i := range 1025 {
+		tensors = append(tensors, st.NewTensorDataFromBytes(fmt.Sprint(i), "U8", []int32{2, 3}, make([]byte, 6)))
+	}
+	tensors = append(tensors, st.NewTensorDataFromBytes("scalar", "U8", []int32{}, []byte{1}))
+	createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), tensors)
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scalar := inv.Tensors["scalar"]; scalar.Shape == nil || len(scalar.Shape) != 0 {
+		t.Fatalf("scalar shape changed: %#v", scalar)
+	}
+	for i := range 1025 {
+		shape := inv.Tensors[fmt.Sprint(i)].Shape
+		if !slices.Equal(shape, []int32{2, 3}) || cap(shape) != len(shape) {
+			t.Fatalf("tensor %d has shape %v, capacity %d", i, shape, cap(shape))
+		}
+		shape[0] = 4
+	}
+}
+
+func BenchmarkExpertImport(b *testing.B) {
+	const layers, experts = 4, 128
+	dir := b.TempDir()
+	writeConfigJSON(b, dir, `{"architectures":["TestModel"]}`)
+	var tensors []*st.TensorData
+	for layer := range layers {
+		for expert := range experts {
+			for _, proj := range []string{"gate", "up", "down"} {
+				name := fmt.Sprintf("model.layers.%d.mlp.experts.%d.%s_proj.weight", layer, expert, proj)
+				tensors = append(tensors,
+					st.NewTensorDataFromBytes(name, "F8_E4M3", []int32{2, 4}, make([]byte, 8)),
+					st.NewTensorDataFromBytes(name+"_scale_inv", "F32", []int32{1, 1}, make([]byte, 4)))
+			}
+		}
+	}
+	createTestSafetensors(b, filepath.Join(dir, "model.safetensors"), tensors)
+	b.Run("inventory", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			inv, err := ReadInventory(dir)
+			if err != nil || len(inv.Tensors) != len(tensors) {
+				b.Fatalf("inventory: %d tensors, %v", len(inv.Tensors), err)
+			}
+		}
+	})
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("blockFP8", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			plan, err := Plan(inv, Classification{Kind: SourceBlockFP8}, defaultQuantPolicy{})
+			if err != nil || len(plan) != layers || len(plan[0].Tensors[0].Sources) != experts*2 {
+				b.Fatalf("plan: %d blobs, %v", len(plan), err)
+			}
+		}
+	})
 }
 
 func TestReadInventory(t *testing.T) {

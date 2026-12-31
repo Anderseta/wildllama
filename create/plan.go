@@ -181,32 +181,17 @@ func planFloat(inv Inventory, quantize string, policy quantizePolicy) ([]BlobSpe
 // precisions use one blob per projection so safetensors quantization metadata
 // always describes the entire blob.
 func planExpertGroup(groupPrefix string, tensors []SourceTensor, quantize string, policy quantizePolicy) ([]BlobSpec, error) {
-	byProj := make(map[string]map[int]SourceTensor)
-	for _, t := range tensors {
-		idx, proj, err := parseExpertTensor(groupPrefix, t.Name)
-		if err != nil {
-			return nil, err
-		}
-		if byProj[proj] == nil {
-			byProj[proj] = make(map[int]SourceTensor)
-		}
-		if _, ok := byProj[proj][idx]; ok {
-			return nil, fmt.Errorf("expert group %s projection %s has duplicate expert index %d", groupPrefix, proj, idx)
-		}
-		byProj[proj][idx] = t
-	}
-
-	expertCount, err := validateExpertProjections(groupPrefix, byProj)
+	byProj, expertCount, err := indexExpertProjections(groupPrefix, tensors)
 	if err != nil {
 		return nil, err
 	}
 	var tensorSpecs []TensorSpec
 	for _, proj := range sortedKeys(byProj) {
 		experts := byProj[proj]
-		base := experts[0]
+		base := tensors[experts[0]]
 		sources := make([]SourceTensor, expertCount)
 		for i := range expertCount {
-			e := experts[i]
+			e := tensors[experts[i]]
 			if e.Dtype != base.Dtype || !slices.Equal(e.Shape, base.Shape) {
 				return nil, fmt.Errorf("expert group %s projection %s has mismatched expert layout (%s %v vs %s %v)",
 					groupPrefix, proj, base.Dtype, base.Shape, e.Dtype, e.Shape)
@@ -255,11 +240,11 @@ func homogeneousExpertBlobs(groupPrefix string, tensors []TensorSpec) []BlobSpec
 // "<groupPrefix>.<index>.<projection>.weight" into its expert index and
 // projection name.
 func parseExpertTensor(groupPrefix, name string) (idx int, proj string, err error) {
-	rest, ok := strings.CutPrefix(name, groupPrefix+".")
-	if !ok {
+	rest, ok := strings.CutPrefix(name, groupPrefix)
+	if !ok || !strings.HasPrefix(rest, ".") {
 		return 0, "", fmt.Errorf("expert tensor %q is not under group %q", name, groupPrefix)
 	}
-	rest, ok = strings.CutSuffix(rest, ".weight")
+	rest, ok = strings.CutSuffix(rest[1:], ".weight")
 	if !ok {
 		return 0, "", fmt.Errorf("expert tensor %q does not end in .weight", name)
 	}
@@ -277,27 +262,40 @@ func parseExpertTensor(groupPrefix, name string) (idx int, proj string, err erro
 	return idx, proj, nil
 }
 
-// validateExpertProjections ensures source indices map directly to runtime
-// slots. Every projection in a group must cover the same contiguous 0..N-1
-// expert set; otherwise stacking would silently renumber or misalign experts.
-func validateExpertProjections[T any](groupPrefix string, byProjection map[string]map[int]T) (int, error) {
+// Index positions in the existing group instead of copying weight and scale
+// descriptors into temporary maps. Never size a slice from an expert ID:
+// validate the contiguous 0..N-1 set before allocating the packed sources.
+func indexExpertProjections(groupPrefix string, tensors []SourceTensor) (map[string]map[int]int, int, error) {
+	byProjection := make(map[string]map[int]int)
+	for pos, t := range tensors {
+		idx, proj, err := parseExpertTensor(groupPrefix, t.Name)
+		if err != nil {
+			return nil, 0, err
+		}
+		experts := byProjection[proj]
+		if experts == nil {
+			experts = make(map[int]int)
+			byProjection[proj] = experts
+		}
+		if _, ok := experts[idx]; ok {
+			return nil, 0, fmt.Errorf("expert group %s projection %s has duplicate expert index %d", groupPrefix, proj, idx)
+		}
+		experts[idx] = pos
+	}
 	expectedCount := -1
 	for _, projection := range sortedKeys(byProjection) {
 		experts := byProjection[projection]
 		for index := range len(experts) {
 			if _, ok := experts[index]; !ok {
-				return 0, fmt.Errorf("expert group %s projection %s is missing expert index %d", groupPrefix, projection, index)
+				return nil, 0, fmt.Errorf("expert group %s projection %s is missing expert index %d", groupPrefix, projection, index)
 			}
 		}
 		if expectedCount >= 0 && len(experts) != expectedCount {
-			return 0, fmt.Errorf("expert group %s projection %s has %d experts, want %d to match the other projections", groupPrefix, projection, len(experts), expectedCount)
+			return nil, 0, fmt.Errorf("expert group %s projection %s has %d experts, want %d to match the other projections", groupPrefix, projection, len(experts), expectedCount)
 		}
 		expectedCount = len(experts)
 	}
-	if expectedCount < 0 {
-		return 0, nil
-	}
-	return expectedCount, nil
+	return byProjection, max(0, expectedCount), nil
 }
 
 // perExpertGroup reports whether name is a per-expert weight that must be
@@ -311,10 +309,7 @@ func perExpertGroup(name string) (string, bool) {
 	if gp == "" {
 		return "", false
 	}
-	rest, ok := strings.CutPrefix(name, gp+".")
-	if !ok {
-		return "", false
-	}
+	rest := name[len(gp)+1:] // ExpertGroupPrefix matched the trailing dot.
 	idx, _, ok := strings.Cut(rest, ".")
 	if !ok {
 		return "", false

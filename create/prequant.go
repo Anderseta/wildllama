@@ -94,7 +94,8 @@ var prequantPatterns = []prequantPattern{
 func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 	fused := make(map[string]BlobSpec)
 	consumed := make(map[string]bool)
-	for _, name := range sortedTensorNames(inv) {
+	names := sortedTensorNames(inv)
+	for _, name := range names {
 		spec, sources, ok := matchPrequant(name, inv)
 		if !ok {
 			if strings.HasSuffix(name, ".weight_packed") || isFP8Weight(inv, name) {
@@ -148,7 +149,7 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 	// Stack its packed words and calibrated scales without requantizing them.
 	expertGroups := make(map[string][]SourceTensor)
 	if slices.Contains(inv.Config.Architectures, "FlintForCausalLM") {
-		for _, name := range sortedTensorNames(inv) {
+		for _, name := range names {
 			if group, ok := perExpertGroup(name); ok && strings.HasSuffix(name, ".weight") {
 				expertGroups[group] = append(expertGroups[group], inv.Tensors[name])
 			}
@@ -182,7 +183,7 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 		}
 	}
 
-	for _, name := range sortedTensorNames(inv) {
+	for _, name := range names {
 		if consumed[name] {
 			continue
 		}

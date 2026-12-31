@@ -1,10 +1,53 @@
 package create
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestPlanBlockFP8ExpertSourceOrder(t *testing.T) {
+	const count = 16
+	inv := Inventory{Tensors: make(map[string]SourceTensor)}
+	for i := range count {
+		for _, proj := range []string{"up", "down"} {
+			name := fmt.Sprintf("model.layers.0.mlp.experts.%d.%s_proj.weight", i, proj)
+			file := fmt.Sprintf("part-%d", i%3)
+			inv.Tensors[name] = SourceTensor{Name: name, Dtype: "F8_E4M3", Shape: []int32{256, 256}, File: file}
+			scale := name + "_scale"
+			if i%2 == 0 {
+				scale += "_inv"
+			}
+			inv.Tensors[scale] = SourceTensor{Name: scale, Dtype: "F32", Shape: []int32{2, 2}, File: file}
+		}
+	}
+	plan, err := Plan(inv, Classification{Kind: SourceBlockFP8, Quantize: "mxfp8"}, defaultQuantPolicy{})
+	if err != nil || len(plan) != 1 || len(plan[0].Tensors) != 2 {
+		t.Fatalf("expert plan: %v, %v", plan, err)
+	}
+	for p, proj := range []string{"down", "up"} {
+		sources := plan[0].Tensors[p].Sources
+		if len(sources) != 2*count {
+			t.Fatalf("%s: got %d sources", proj, len(sources))
+		}
+		for i := range count {
+			name := fmt.Sprintf("model.layers.0.mlp.experts.%d.%s_proj.weight", i, proj)
+			scale := name + "_scale"
+			if i%2 == 0 {
+				scale += "_inv"
+			}
+			if sources[i].Name != name || sources[count+i].Name != scale || sources[i].File != sources[count+i].File {
+				t.Fatalf("expert %d: %+v, %+v", i, sources[i], sources[count+i])
+			}
+		}
+	}
+	scale := "model.layers.0.mlp.experts.10.down_proj.weight_scale_inv"
+	inv.Tensors[scale].Shape[0]++
+	if _, err := Plan(inv, Classification{Kind: SourceBlockFP8}, defaultQuantPolicy{}); err == nil || !strings.Contains(err.Error(), "mismatched scale layout") {
+		t.Fatalf("invalid scale layout: %v", err)
+	}
+}
 
 func blockFP8(tensors map[string]string) Inventory {
 	// Block-fp8 sources are routed to planBlockFP8 by kind; the config is not
@@ -39,6 +82,27 @@ func TestPlanBlockFP8MissingScale(t *testing.T) {
 				t.Fatalf("Plan() error = %v, want missing scale for %s", err, name)
 			}
 		})
+	}
+}
+
+func TestPlanBlockFP8ScalePreference(t *testing.T) {
+	const weight = "model.layers.0.self_attn.q_proj.weight"
+	inv := blockFP8(map[string]string{
+		weight: "F8_E4M3", weight + "_scale": "F32", weight + "_scale_inv": "F32",
+		"model.norm.weight": "BF16", "model.norm.weight_scale_inv": "F32",
+	})
+	specs, err := Plan(inv, Classification{Kind: SourceBlockFP8}, defaultQuantPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, ok := specByName(specs, weight)
+	if !ok || len(blob.Tensors[0].Sources) != 2 || blob.Tensors[0].Sources[1].Name != weight+"_scale_inv" {
+		t.Fatalf("incorrect preferred scale: %+v", blob)
+	}
+	for _, name := range []string{weight + "_scale", "model.norm.weight_scale_inv"} {
+		if _, ok := specByName(specs, name); !ok {
+			t.Fatalf("unconsumed tensor %s missing", name)
+		}
 	}
 }
 

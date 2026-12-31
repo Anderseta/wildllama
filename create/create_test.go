@@ -155,7 +155,7 @@ func TestIsSafetensorsModelDir_NonexistentDir(t *testing.T) {
 	}
 }
 
-func createTestSafetensors(t *testing.T, path string, tensors []*st.TensorData) {
+func createTestSafetensors(t testing.TB, path string, tensors []*st.TensorData) {
 	t.Helper()
 
 	data, err := io.ReadAll(st.BuildPackedSafetensorsReader(tensors))

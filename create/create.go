@@ -277,7 +277,7 @@ func ExpertGroupPrefix(tensorName string) string {
 			continue
 		}
 
-		return layerPrefix + strings.TrimSuffix(marker, ".")
+		return tensorName[:idx+len(marker)-1]
 	}
 
 	return ""
