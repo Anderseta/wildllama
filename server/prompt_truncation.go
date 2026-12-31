@@ -217,6 +217,32 @@ func checkStrictInputBudget(ctx context.Context, window, size int) error {
 	return nil
 }
 
+// A pasted file or a large tool result can account for most of a chat.
+// Interpolating by turn count alone then repeatedly sends the same file to
+// the tokenizer. Use text length only to choose a probe, never as a token
+// count. The two exact counts must still bracket the earliest fitting cut.
+func dominantPromptGroup(messages []api.Message, starts []int, low, high int) int {
+	if high-low < 32 {
+		return -1
+	}
+	begin, end := starts[low], starts[high]
+	var total, largest int64
+	var index int
+	for i := begin; i < end; i++ {
+		size := int64(len(messages[i].Content))
+		total += size + 48 // allow for the role and delimiters of short turns
+		if size > largest {
+			largest, index = size, i
+		}
+	}
+	if largest < 16<<10 || largest < total-total/4 {
+		return -1
+	}
+	// A tool result may not be a legal cut. Find its group, including the
+	// assistant call, rather than probing the result in isolation.
+	return low + sort.Search(high-low, func(i int) bool { return starts[low+i] > index }) - 1
+}
+
 func fittingPromptStart(ctx context.Context, messages []api.Message, budget int, limit func([]bool) int, count func(int) (int, error)) (int, error) {
 	if len(messages) == 0 || ctx.Err() != nil {
 		return 0, ctx.Err()
@@ -275,6 +301,24 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 				return 0, err
 			}
 			if highTokens <= budget {
+				if group := dominantPromptGroup(messages, starts, low, high); group >= 0 {
+					// Probe the smaller suffix first. If it is still too
+					// large, no need to send the file again at all.
+					for _, mid := range [...]int{group + 1, group} {
+						if mid <= low || mid >= high {
+							continue
+						}
+						tokens, err := countAt(mid)
+						if err != nil {
+							return 0, err
+						}
+						if tokens <= budget {
+							high, highTokens = mid, tokens
+						} else {
+							low, lowTokens = mid, tokens
+						}
+					}
+				}
 				// Estimate the next legal cut from the two exact counts. Halve the
 				// maximum remaining span on every probe: even one enormous tool
 				// reply or a long plateau costs at most one extra bisection probe.
