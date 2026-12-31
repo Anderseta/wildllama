@@ -21,7 +21,7 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-func newCheckpointStorage(t *testing.T, handle func(http.ResponseWriter, *http.Request, string)) (*llamaServerRunner, *chatCheckpoint) {
+func newCheckpointStorage(t testing.TB, handle func(http.ResponseWriter, *http.Request, string)) (*llamaServerRunner, *chatCheckpoint) {
 	t.Helper()
 	t.Setenv(checkpointBudgetEnv, "1")
 	t.Setenv(checkpointDeltaEnv, "1")
@@ -47,7 +47,7 @@ func newCheckpointStorage(t *testing.T, handle func(http.ResponseWriter, *http.R
 	return runner, c
 }
 
-func storeCheckpointTurn(t *testing.T, c *chatCheckpoint, data []byte, age time.Duration) string {
+func storeCheckpointTurn(t testing.TB, c *chatCheckpoint, data []byte, age time.Duration) string {
 	t.Helper()
 	path := filepath.Join(c.directory, fmt.Sprintf("%s%x.slot", c.prefix(), sha256.Sum256(data)))
 	if err := os.WriteFile(path, data, 0600); err != nil {
@@ -58,6 +58,101 @@ func storeCheckpointTurn(t *testing.T, c *chatCheckpoint, data []byte, age time.
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestCheckpointSizesBeforeEviction(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		base, needed    int
+		delta, wantSave bool
+	}{
+		{"fits free space", 220, 130, false, true},
+		{"preserve only keyframe", 220, 160, false, false},
+		{"replace delta", 130, 160, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes, saves atomic.Int32
+			s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, scratch string) {
+				var fields struct {
+					Probe  bool `json:"checkpoint_probe"`
+					Budget int  `json:"image_budget"`
+					Target int  `json:"checkpoint_target"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&fields); err != nil || fields.Target != 120 {
+					t.Errorf("unexpected sizing request: %+v, %v", fields, err)
+					return
+				}
+				if fields.Probe {
+					if probes.Add(1) == 1 && fields.Budget != 240 {
+						t.Errorf("initial probe budget = %d, want full cap", fields.Budget)
+					}
+					if fields.Budget < tc.needed {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+				} else {
+					saves.Add(1)
+					if fields.Budget != tc.needed {
+						t.Errorf("save budget = %d, want %d", fields.Budget, tc.needed)
+					}
+					if err := os.WriteFile(scratch, make([]byte, tc.needed), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+				fmt.Fprintf(w, `{"n_written":%d}`, tc.needed)
+			})
+			s.launch.handoff.checkpointAsync = true
+			c.budget, c.maxFile = 360, 240
+			base := storeCheckpointTurn(t, c, bytes.Repeat([]byte("x"), tc.base), time.Hour)
+			if tc.delta {
+				header := []byte(deltaMagic + filepath.Base(base)[130:194])
+				storeCheckpointTurn(t, c, append(append(header, copyRecord(40, 0)...), 0), time.Minute)
+			}
+			save := &checkpointWrite{fullOnly: true, target: 120, captured: make(chan struct{})}
+			s.writeChatCheckpoint(t.Context(), c, save)
+			if _, err := os.Stat(base); err != nil {
+				t.Fatal("lost independent keyframe", err)
+			}
+			files, used, err := c.files()
+			if err != nil || used > c.budget || len(files) != 1+int(saves.Load()) || probes.Load() == 0 ||
+				(saves.Load() == 1) != tc.wantSave || save.published.IsZero() == tc.wantSave || save.fullTooLarge == tc.wantSave {
+				t.Fatalf("files=%d bytes=%d probes=%d saves=%d state=%+v err=%v", len(files), used, probes.Load(), saves.Load(), save, err)
+			}
+		})
+	}
+}
+
+func BenchmarkCheckpointFullSaveWithFreeSpace(b *testing.B) {
+	next := make([]byte, 4096)
+	s, c := newCheckpointStorage(b, func(w http.ResponseWriter, req *http.Request, scratch string) {
+		var fields struct {
+			Probe bool `json:"checkpoint_probe"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&fields); err != nil {
+			b.Error(err)
+			return
+		}
+		if !fields.Probe {
+			if err := os.WriteFile(scratch, next, 0600); err != nil {
+				b.Error(err)
+			}
+		}
+		fmt.Fprintf(w, `{"n_written":%d}`, len(next))
+	})
+	s.launch.handoff.checkpointAsync = true
+	c.budget, c.maxFile = 12<<20, 8<<20
+	// Keep the large keyframe newest while replacing the same small turn
+	// so each iteration has identical candidates and free space.
+	storeCheckpointTurn(b, c, make([]byte, 7<<20), -time.Hour)
+	storeCheckpointTurn(b, c, next, time.Hour)
+	b.ReportAllocs()
+	for b.Loop() {
+		save := &checkpointWrite{fullOnly: true, target: c.budget / 3, captured: make(chan struct{})}
+		s.writeChatCheckpoint(b.Context(), c, save)
+		if save.published.IsZero() {
+			b.Fatal("full save failed")
+		}
+	}
 }
 
 func TestCheckpointRejectsBrokenIncrementalSave(t *testing.T) {

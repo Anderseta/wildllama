@@ -571,8 +571,20 @@ func (s *llamaServerRunner) writeChatCheckpoint(ctx context.Context, c *chatChec
 			return
 		}
 		if saveLimit < c.maxFile && cfg.checkpointProbe {
-			keep, key, retained := c.protectedCheckpoint(files)
-			limit := min(c.maxFile, c.budget-retained)
+			var keep, key string
+			limit := c.maxFile
+			protect := func() {
+				var retained int64
+				keep, key, retained = c.protectedCheckpoint(files)
+				limit = min(c.maxFile, c.budget-retained)
+			}
+			// Async-capable runners cap optional rewind points at target. If
+			// that fits, a read-only probe can size the full state before
+			// hashing potentially GiB of old slots to plan an eviction.
+			probeFirst := cfg.checkpointAsync && save.target > 0 && saveLimit >= save.target
+			if !probeFirst {
+				protect()
+			}
 			var needed int64
 			var probeErr error
 			probe := func() bool {
@@ -587,7 +599,13 @@ func (s *llamaServerRunner) writeChatCheckpoint(ctx context.Context, c *chatChec
 				}
 				return release && probeErr == nil && needed > 0 && needed <= limit
 			}
-			if !probe() && release && key != "" && (limit <= 0 || errors.Is(probeErr, errCheckpointBudget)) {
+			if probe() && probeFirst && needed > saveLimit {
+				// Only mandatory state can exceed the target. Test it against
+				// the verified retention limit before reserving any space.
+				protect()
+				save.fullTooLarge = needed > limit
+			}
+			if save.fullTooLarge && key != "" {
 				// A large delta plus its base can otherwise stop rotation forever.
 				// Probe again with only the verified independent keyframe protected.
 				// Never evict the delta on a failed probe or a transport error.
