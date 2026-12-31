@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Prepared submissions retain only their wire body. Render that exact body so
@@ -55,11 +56,62 @@ func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire nat
 	return s.tokenize(ctx, *rendered.Prompt, true)
 }
 
+const checkpointProbeBytes = 4096
+
+// On a long hit, double the read window up to the size of a delta record.
+// Keep the first probe small for unrelated branches. Short reads (including
+// unaligned delta spans) still go through bufio's normal word assembly.
+type checkpointWindow struct {
+	src  io.Reader
+	buf  *bufio.Reader
+	left int64
+	step int
+}
+
+var checkpointWindows sync.Pool
+
+func acquireCheckpointWindow(src io.Reader) *checkpointWindow {
+	w, _ := checkpointWindows.Get().(*checkpointWindow)
+	if w == nil {
+		w = new(checkpointWindow)
+		w.buf = bufio.NewReaderSize(w, 64<<10)
+	}
+	w.src, w.step, w.left = src, checkpointProbeBytes, -1
+	return w
+}
+
+func (w *checkpointWindow) Read(p []byte) (int, error) {
+	if w.left < 0 { // header or encoded delta stream, not yet comparing IDs
+		return w.src.Read(p[:min(len(p), checkpointProbeBytes)])
+	}
+	if w.left == 0 {
+		return 0, io.EOF
+	}
+	n, err := w.src.Read(p[:min(int64(len(p)), int64(w.step), w.left)])
+	w.left -= int64(n)
+	if n == w.step && w.step < w.buf.Size() {
+		w.step *= 2
+	}
+	return n, err
+}
+
+func (w *checkpointWindow) release() {
+	w.src = nil
+	w.buf.Reset(w)
+	checkpointWindows.Put(w)
+}
+
 // Inspect only the serialized token prefix. Comparing token IDs directly avoids
 // collisions and needs no persistent index or additional user data on disk.
 // The native loader still validates and restores every selected state.
 func checkpointMatch(input io.Reader, prompt []int, saved *uint32) (int, bool, error) {
-	r := bufio.NewReaderSize(input, 4096)
+	w := acquireCheckpointWindow(input)
+	defer w.release()
+	return w.match(prompt, saved)
+}
+
+func (w *checkpointWindow) match(prompt []int, saved *uint32) (int, bool, error) {
+	r := w.buf
 	word := func() (uint32, error) {
 		b, err := r.Peek(4)
 		if err != nil {
@@ -111,6 +163,8 @@ func checkpointMatch(input io.Reader, prompt []int, saved *uint32) (int, bool, e
 		*saved = count
 	}
 	limit := int(min(uint64(count), uint64(len(prompt))))
+	// Never grow into the KV payload or beyond the prompt being compared.
+	w.left = max(0, int64(limit-matched)*4-int64(r.Buffered()))
 	for matched < limit {
 		_, err := r.Peek(4)
 		if err != nil {
@@ -120,14 +174,14 @@ func checkpointMatch(input io.Reader, prompt []int, saved *uint32) (int, bool, e
 		// block up front would turn an early mismatch into an EOF error.
 		n := min(r.Buffered()/4, limit-matched)
 		block, _ := r.Peek(4 * n)
-		for i := range n {
+		for i, expected := range prompt[matched : matched+n] {
 			tok := int32(binary.LittleEndian.Uint32(block[4*i:]))
-			if tok < 0 || int(tok) != prompt[matched] {
+			if tok < 0 || int(tok) != expected {
 				_, _ = r.Discard(4 * (i + 1))
-				return matched, false, nil
+				return matched + i, false, nil
 			}
-			matched++
 		}
+		matched += n
 		_, _ = r.Discard(4 * n)
 	}
 	return matched, uint64(matched) == uint64(count), nil
@@ -142,7 +196,9 @@ func (c *chatCheckpoint) match(f checkpointFile, tokens []int, saved *uint32) (i
 		return 0, false, err
 	}
 	defer src.Close()
-	r := bufio.NewReaderSize(src, 4096)
+	w := acquireCheckpointWindow(src)
+	defer w.release()
+	r := w.buf
 	header, err := r.Peek(72)
 	if err != nil && err != io.EOF {
 		return 0, false, err
@@ -152,7 +208,7 @@ func (c *chatCheckpoint) match(f checkpointFile, tokens []int, saved *uint32) (i
 		return 0, false, err
 	}
 	if digest == "" {
-		return checkpointMatch(r, tokens, saved)
+		return w.match(tokens, saved)
 	}
 	basePath := filepath.Join(c.directory, c.prefix()+digest+".slot")
 	info, err := os.Lstat(basePath)
