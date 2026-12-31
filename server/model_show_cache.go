@@ -19,7 +19,6 @@ import (
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/internal/streamio"
-	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
 	"golang.org/x/sync/singleflight"
@@ -83,7 +82,7 @@ type modelShowCache struct {
 
 	once   sync.Once
 	client *http.Client
-	// Like GetModelInfo, the loader returns fresh, caller-owned mutable fields.
+	// Optional loader override. The default consumes the verified selection.
 	getModelInfo func(api.ShowRequest) (*api.ShowResponse, error)
 }
 
@@ -134,7 +133,6 @@ func newModelShowCache() *modelShowCache {
 		cloudRefreshing:           make(map[modelShowCloudKey]bool),
 		cloudNextReadRefreshAfter: make(map[modelShowCloudKey]time.Time),
 		client:                    http.DefaultClient,
-		getModelInfo:              GetModelInfo,
 	}
 }
 
@@ -183,22 +181,31 @@ func (c *modelShowCache) GetLocalContext(ctx context.Context, req api.ShowReques
 		return nil, err
 	}
 	if !modelShowCacheable(req) {
-		return c.getModelInfo(req)
+		if c.getModelInfo != nil {
+			return c.getModelInfo(req)
+		}
+		return getModelInfo(ctx, req)
 	}
-	key, err := resolveShowLocalKey(req)
+	runner, err := normalizeRunner(req.Runner)
 	if err != nil {
 		return nil, err
 	}
-	return c.localResponse(ctx, req, key, cloneShowResponse)
+	req.Runner = runner
+	selected, err := selectShowManifest(model.ParseName(req.Model), runner)
+	if err != nil {
+		return nil, err
+	}
+	return c.localResponse(ctx, req, selected, cloneShowResponse)
 }
 
 // onShared runs only for cache-owned or coalesced results. A sole caller
 // on a cache miss already owns its result.
-func (c *modelShowCache) localResponse(ctx context.Context, req api.ShowRequest, key modelShowLocalKey, onShared func(*api.ShowResponse) *api.ShowResponse) (*api.ShowResponse, error) {
+func (c *modelShowCache) localResponse(ctx context.Context, req api.ShowRequest, selected showSelection, onShared func(*api.ShowResponse) *api.ShowResponse) (*api.ShowResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	digest, err := key.currentDigest()
+	key := localShowVariant(selected.name.String(), req.Runner, req)
+	digest, err := selected.mf.LocalRevision()
 	if err != nil {
 		return nil, err
 	}
@@ -223,13 +230,20 @@ func (c *modelShowCache) localResponse(ctx context.Context, req api.ShowRequest,
 			return response, nil
 		}
 		req.Model = key.Model
-		response, err := c.getModelInfo(req)
+		// Read the same selection that supplied the flight key. Reopening
+		// the tag here could mix two revisions during replacement.
+		var response *api.ShowResponse
+		if c.getModelInfo != nil {
+			response, err = c.getModelInfo(req)
+		} else {
+			response, err = selected.info(context.Background(), req)
+		}
 		if err != nil {
 			return nil, err
 		}
 		// An older parse must not evict a newer manifest's cache entry.
-		_, current, lookupError := modelShowLocalKeyForRequest(req)
-		if response.RemoteHost == "" && lookupError == nil && current == digest {
+		currentKey, current, lookupError := modelShowLocalKeyForRequest(req)
+		if response.RemoteHost == "" && lookupError == nil && currentKey == key && current == digest {
 			c.setLocal(key, digest, response)
 		}
 		return response, nil
@@ -669,43 +683,19 @@ func modelShowStatusError(resp *http.Response, body []byte) error {
 // on-disk model name and returns the current manifest digest used to validate
 // the cached entry.
 func modelShowLocalKeyForRequest(req api.ShowRequest) (modelShowLocalKey, string, error) {
-	key, err := resolveShowLocalKey(req)
-	if err != nil {
-		return modelShowLocalKey{}, "", err
-	}
-	digest, err := key.currentDigest()
-	if err != nil {
-		return modelShowLocalKey{}, "", err
-	}
-	return key, digest, nil
-}
-
-func resolveShowLocalKey(req api.ShowRequest) (modelShowLocalKey, error) {
 	runner, err := normalizeRunner(req.Runner)
 	if err != nil {
-		return modelShowLocalKey{}, err
+		return modelShowLocalKey{}, "", err
 	}
-
-	name := model.ParseName(req.Model)
-	if !name.IsValid() {
-		return modelShowLocalKey{}, model.Unqualified(name)
-	}
-	name, err = getExistingName(name)
+	selected, err := selectShowManifest(model.ParseName(req.Model), runner)
 	if err != nil {
-		return modelShowLocalKey{}, err
+		return modelShowLocalKey{}, "", err
 	}
-
-	return localShowVariant(name.String(), runner, req), nil
-}
-
-// The HTTP handler has already verified the spelling and selected the runner.
-// Reuse that name, but still verify the current manifest on each cache hit.
-func (key modelShowLocalKey) currentDigest() (string, error) {
-	mf, err := manifest.ParseNamedManifestForRunner(model.ParseName(key.Model), key.Runner)
+	digest, err := selected.mf.LocalRevision()
 	if err != nil {
-		return "", err
+		return modelShowLocalKey{}, "", err
 	}
-	return mf.LocalRevision()
+	return localShowVariant(selected.name.String(), runner, req), digest, nil
 }
 
 func modelShowCloudKeyForModel(modelName string, verbose bool) modelShowCloudKey {

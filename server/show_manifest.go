@@ -118,6 +118,48 @@ func GetAllManifestsInfo(req api.ShowRequest) (*api.ShowManifestsResponse, error
 	return getAllManifestsInfo(context.Background(), req, false)
 }
 
+// Resolve the stored spelling and the selected runner together. Show never
+// creates a new tag, so a miss needs no prefix search through the catalog.
+// A digest names a blob directly and has no stored tag to substitute.
+type showSelection struct {
+	name model.Name
+	mf   *manifest.Manifest
+}
+
+func selectShowManifest(name model.Name, runner string) (showSelection, error) {
+	if !name.IsValid() {
+		return showSelection{}, model.Unqualified(name)
+	}
+	mf, err := existingManifestForRunner(name, runner)
+	if manifest.IsDigestReferenceName(name) {
+		return showSelection{name, mf}, err
+	}
+	// Older clients still send the registry that originally served the
+	// download. A present but incompatible runner must not fall through.
+	if errors.Is(err, os.ErrNotExist) && !name.LocalName().EqualFold(name) {
+		mf, err = existingManifestForRunner(name.LocalName(), runner)
+	}
+	if err != nil {
+		return showSelection{}, err
+	}
+	return showSelection{mf.Name(), mf}, nil
+}
+
+func (s showSelection) info(ctx context.Context, req api.ShowRequest) (*api.ShowResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var variants []manifest.Manifest
+	if !manifest.IsDigestReferenceName(s.name) {
+		var err error
+		variants, err = s.mf.LocalVariants()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return modelInfoForManifest(ctx, req, s.name, s.mf, variants)
+}
+
 func getAllManifestsInfo(ctx context.Context, req api.ShowRequest, localOnly bool) (*api.ShowManifestsResponse, error) {
 	runner, err := normalizeRunner(req.Runner)
 	if err != nil {
@@ -134,20 +176,19 @@ func getAllManifestsInfo(ctx context.Context, req api.ShowRequest, localOnly boo
 		}
 	}
 
-	name := model.ParseName(req.Model)
-	if !name.IsValid() {
-		return nil, model.Unqualified(name)
-	}
-	name, err = getExistingName(name)
+	selected, err := selectShowManifest(model.ParseName(req.Model), req.Runner)
 	if err != nil {
 		return nil, err
 	}
-	req.Model = name.String()
+	return selected.all(ctx, req, localOnly)
+}
 
-	mf, err := manifest.ParseNamedManifest(name)
-	if err != nil {
+func (s showSelection) all(ctx context.Context, req api.ShowRequest, localOnly bool) (*api.ShowManifestsResponse, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	name, mf := s.name, s.mf
+	req.Model = name.String()
 
 	variants, err := mf.LocalVariants()
 	if err != nil {

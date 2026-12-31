@@ -2056,17 +2056,16 @@ func (s *Server) ShowHandler(c *gin.Context) {
 		return
 	}
 
-	name := modelRef.Name
-	name, err = getExistingName(name)
+	selected, err := selectShowManifest(modelRef.Name, req.Runner)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		writeShowError(c, modelRef.Name.DisplayShortest(), err)
 		return
 	}
-	req.Model = name.DisplayShortest()
+	req.Model = selected.name.DisplayShortest()
 
 	var resp *api.ShowResponse
 	if req.AllManifests {
-		resp, err := getAllManifestsInfo(ctx, req, modelRef.Source == modelSourceLocal)
+		resp, err := selected.all(ctx, req, modelRef.Source == modelSourceLocal)
 		if ctx.Err() != nil {
 			c.AbortWithStatus(499)
 			return
@@ -2081,10 +2080,9 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	}
 
 	if modelShowCacheable(req) && s.modelCaches != nil && s.modelCaches.show != nil {
-		key := localShowVariant(name.String(), req.Runner, req)
-		resp, err = s.modelCaches.show.localResponse(ctx, req, key, sharedShowResponseFor(c.Writer))
+		resp, err = s.modelCaches.show.localResponse(ctx, req, selected, sharedShowResponseFor(c.Writer))
 	} else {
-		resp, err = getModelInfo(ctx, req)
+		resp, err = selected.info(ctx, req)
 	}
 	if ctx.Err() != nil {
 		c.AbortWithStatus(499)
@@ -2132,27 +2130,11 @@ func getModelInfo(ctx context.Context, req api.ShowRequest) (*api.ShowResponse, 
 	}
 	req.Runner = runner
 
-	name := model.ParseName(req.Model)
-	if !name.IsValid() {
-		return nil, model.Unqualified(name)
-	}
-	name, err = getExistingName(name)
+	selected, err := selectShowManifest(model.ParseName(req.Model), req.Runner)
 	if err != nil {
 		return nil, err
 	}
-
-	mf, err := manifest.ParseNamedManifestForRunner(name, req.Runner)
-	if err != nil {
-		return nil, err
-	}
-	var variants []manifest.Manifest
-	if !manifest.IsDigestReferenceName(name) {
-		variants, err = mf.LocalVariants()
-		if err != nil {
-			return nil, err
-		}
-	}
-	return modelInfoForManifest(ctx, req, name, mf, variants)
+	return selected.info(ctx, req)
 }
 
 func modelInfoForManifest(ctx context.Context, req api.ShowRequest, name model.Name, mf *manifest.Manifest, variants []manifest.Manifest) (*api.ShowResponse, error) {
