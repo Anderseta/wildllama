@@ -560,12 +560,15 @@ func streamOperation[T any](ctx context.Context, client *Client, path string, re
 		return fmt.Errorf("%s requires a response callback", path)
 	}
 	var response T
+	var text streamTextDecoder
 	err := client.streamFrames(ctx, http.MethodPost, path, request, func(frame []byte) error {
-		if err := json.Unmarshal(frame, &response); err != nil {
-			if !json.Valid(frame) {
-				return fmt.Errorf("invalid JSON response: %w", err)
+		if !text.decode(frame, &response) {
+			if err := json.Unmarshal(frame, &response); err != nil {
+				if !json.Valid(frame) {
+					return fmt.Errorf("invalid JSON response: %w", err)
+				}
+				return err
 			}
-			return err
 		}
 		if err := visit(response); err != nil {
 			return err
