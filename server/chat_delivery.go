@@ -15,6 +15,22 @@ func ensureToolCallIDs(calls []api.ToolCall, history []api.Message) []api.ToolCa
 	if len(calls) == 0 {
 		return calls
 	}
+	// A single call is the common interactive case. Check its one ID
+	// directly instead of indexing the entire conversation at every turn.
+	if len(calls) == 1 {
+		id := calls[0].ID
+		if strings.TrimSpace(id) != "" && !historyContainsCallID(history, id) {
+			return calls
+		}
+		for {
+			id = toolCallId()
+			if !historyContainsCallID(history, id) {
+				calls = slices.Clone(calls)
+				calls[0].ID = id
+				return calls
+			}
+		}
+	}
 	// Reserve even the IDs later in the batch before generating any.
 	// A reused ID makes a result ambiguous and prevents compaction.
 	used := make(map[string]bool, len(calls))
@@ -48,6 +64,20 @@ func ensureToolCallIDs(calls []api.ToolCall, history []api.Message) []api.ToolCa
 		used[id] = true
 	}
 	return calls
+}
+
+func historyContainsCallID(history []api.Message, id string) bool {
+	for i := range history {
+		if history[i].ToolCallID == id {
+			return true
+		}
+		for j := range history[i].ToolCalls {
+			if history[i].ToolCalls[j].ID == id {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Both chat paths may parse calls before the last argument or the final

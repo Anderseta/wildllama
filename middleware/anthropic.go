@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,7 +15,6 @@ import (
 	"github.com/ollama/ollama/api"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/modelref"
-	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/logutil"
 )
 
@@ -827,13 +825,10 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 		// Set think to nil when being used with Anthropic API to connect to tools like claude code
 		c.Set("relax_thinking", true)
 
-		var b bytes.Buffer
-		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
+		if err := writeChatBody(c, chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, anthropic.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
-
-		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		messageID := anthropic.GenerateMessageID()
 

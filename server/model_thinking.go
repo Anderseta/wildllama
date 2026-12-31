@@ -39,10 +39,8 @@ func (s *Server) thinkingInputError(ctx context.Context, name string, inputErr e
 			cache.setCloud(key, info)
 		}
 		thinking = info.Thinking
-	} else if name, err := getExistingName(ref.Name); err == nil {
-		if m, err := GetModel(name.String()); err == nil {
-			thinking = m.Thinking()
-		}
+	} else if m, err := s.getExistingModelForRunner(ref.Name.String(), ""); err == nil {
+		thinking = m.Thinking()
 	}
 	if !thinking.Valid() {
 		return inputErr
@@ -136,16 +134,14 @@ func (m *Model) genericThinking(capabilities []model.Capability) *model.Thinking
 // lookupThinking lets compatibility middleware preserve named efforts only for
 // local renderers or declared native-template controls. Other models retain the
 // existing protocol conversions.
-func lookupThinking(name string) *model.Thinking {
+func (s *Server) lookupThinking(name string) *model.Thinking {
 	ref, err := parseAndValidateModelRef(name)
 	if err != nil || ref.Source == modelSourceCloud {
 		return nil
 	}
-	canonical, err := getExistingName(ref.Name)
-	if err != nil {
-		return nil
-	}
-	m, err := GetModel(canonical.String())
+	// Use the same verified tag and default runner selection as ChatHandler.
+	// Loading the entire model descriptor again can reopen every GGUF shard.
+	m, err := s.getExistingModelForRunner(ref.Name.String(), "")
 	if err != nil {
 		return nil
 	}

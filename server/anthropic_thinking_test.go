@@ -63,7 +63,7 @@ func TestAnthropicWebSearchThinking(t *testing.T) {
 {{ end }}`, info)
 				followUps := make(chan api.ChatRequest, 1)
 				router := gin.New()
-				router.POST("/v1/messages", middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)
+				router.POST("/v1/messages", middleware.AnthropicMessagesMiddleware(s.lookupThinking), s.ChatHandler)
 				router.POST("/api/chat", func(c *gin.Context) {
 					var body bytes.Buffer
 					var req api.ChatRequest

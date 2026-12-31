@@ -303,9 +303,9 @@ func TestThinkingLookupModelReferences(t *testing.T) {
 		name, fields string
 		middleware   gin.HandlerFunc
 	}{
-		{"chat", `"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"`, middleware.ChatMiddleware(lookupThinking)},
-		{"responses", `"input":"hi","reasoning":{"effort":"xhigh"}`, middleware.ResponsesMiddleware(lookupThinking)},
-		{"anthropic", `"messages":[{"role":"user","content":"hi"}],"max_tokens":64,"output_config":{"effort":"xhigh"}`, middleware.AnthropicMessagesMiddleware(lookupThinking)},
+		{"chat", `"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"`, middleware.ChatMiddleware(s.lookupThinking)},
+		{"responses", `"input":"hi","reasoning":{"effort":"xhigh"}`, middleware.ResponsesMiddleware(s.lookupThinking)},
+		{"anthropic", `"messages":[{"role":"user","content":"hi"}],"max_tokens":64,"output_config":{"effort":"xhigh"}`, middleware.AnthropicMessagesMiddleware(s.lookupThinking)},
 	} {
 		for _, name := range []string{"thinking-qwen", "thinking-qwen:local", " THINKING-QWEN ", "thinking-harmony"} {
 			t.Run(protocol.name+"/"+name, func(t *testing.T) {
@@ -335,7 +335,7 @@ func TestThinkingLookupModelReferences(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"thinking-qwen:cloud", "missing", ""} {
-		if got := lookupThinking(name); got != nil {
+		if got := s.lookupThinking(name); got != nil {
 			t.Errorf("%q lookup=%+v, want no local metadata", name, got)
 		}
 	}

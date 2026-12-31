@@ -188,13 +188,23 @@ func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts
 }
 
 func shouldApplyEmbeddingBatchDefault(m *Model, requestOpts map[string]any) bool {
+	return embeddingBatchDefaultFor(m, requestOpts, nil)
+}
+
+func embeddingBatchDefaultFor(m *Model, requestOpts map[string]any, available []model.Capability) bool {
 	if m == nil || hasOption(m.Options, "num_batch") || hasOption(requestOpts, "num_batch") {
 		return false
 	}
 	if slices.Contains(m.Config.Capabilities, string(model.CapabilityEmbedding)) {
 		return true
 	}
-	return m.ModelPath != "" && slices.Contains(m.Capabilities(), model.CapabilityEmbedding)
+	if m.ModelPath == "" {
+		return false
+	}
+	if available == nil {
+		available = m.Capabilities()
+	}
+	return slices.Contains(available, model.CapabilityEmbedding)
 }
 
 func hasOption(opts map[string]any, name string) bool {
@@ -257,6 +267,12 @@ func (s *Server) scheduleRunner(ctx context.Context, name, selectedRunner string
 // scheduleRunnerForModel retains the request's resolved model, including its selected
 // manifest-list child, without repeating model lookup and metadata loading.
 func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []model.Capability, requestOpts map[string]any, keepAlive *api.Duration, shift *bool) (llm.LlamaServer, *Model, *api.Options, error) {
+	return s.scheduleWithCapabilities(ctx, m, nil, caps, requestOpts, keepAlive, shift)
+}
+
+// Chat and generation inspect the selected template before scheduling. Use
+// that same result within this request, never across runner or tag changes.
+func (s *Server) scheduleWithCapabilities(ctx context.Context, m *Model, available, caps []model.Capability, requestOpts map[string]any, keepAlive *api.Duration, shift *bool) (llm.LlamaServer, *Model, *api.Options, error) {
 	// TODO: enable compatibility migration
 	// selectedName := model.ParseName(m.Name)
 	// if !manifest.IsDigestReferenceName(selectedName) {
@@ -273,12 +289,17 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, fmt.Errorf("'llama3.2-vision' is no longer compatible with your version of Ollama and has been replaced by a newer version. To re-download, run 'ollama pull llama3.2-vision'")
 	}
 
-	if err := m.CheckCapabilities(caps...); err != nil {
-		return nil, nil, nil, fmt.Errorf("%s %w", m.Name, err)
+	if len(caps) != 0 {
+		if available == nil {
+			available = m.Capabilities()
+		}
+		if err := m.checkCapabilities(available, caps); err != nil {
+			return nil, nil, nil, fmt.Errorf("%s %w", m.Name, err)
+		}
 	}
 
 	numCtxAuto := usesAutomaticNumCtx(m, requestOpts)
-	embeddingBatchDefault := shouldApplyEmbeddingBatchDefault(m, requestOpts)
+	embeddingBatchDefault := embeddingBatchDefaultFor(m, requestOpts, available)
 	numBatchAuto := usesAutomaticNumBatch(m, requestOpts) && !embeddingBatchDefault
 	opts, err := s.modelOptionsWithEmbeddingBatchDefault(m, requestOpts, embeddingBatchDefault)
 	if err != nil {
@@ -570,7 +591,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 
 	leaseCtx, releaseLease := context.WithCancel(c.Request.Context())
 	defer releaseLease()
-	r, m, opts, err := s.scheduleRunnerForModel(leaseCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
+	r, m, opts, err := s.scheduleWithCapabilities(leaseCtx, m, modelCaps, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support generate", req.Model)})
 		return
@@ -2747,7 +2768,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	// Inference (OpenAI compatibility)
 	// TODO(cloud-stage-a): apply Modelfile overlay deltas for local models with cloud
 	// parents on v1 request families while preserving this explicit :cloud passthrough.
-	r.POST("/v1/chat/completions", s.withInferenceRequestLogging("/v1/chat/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ChatMiddleware(lookupThinking), s.ChatHandler)...)
+	r.POST("/v1/chat/completions", s.withInferenceRequestLogging("/v1/chat/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, middleware.ChatMiddleware(s.lookupThinking), s.ChatHandler)...)
 	r.POST("/v1/completions", s.withInferenceRequestLogging("/v1/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.CompletionsMiddleware(), s.GenerateHandler)...)
 	r.POST("/v1/embeddings", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.EmbeddingsMiddleware(), s.EmbedHandler)
 	r.GET("/v1/models", middleware.ListMiddleware(), s.ListHandler)
@@ -2755,14 +2776,14 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	for _, path := range []string{"/:model", "/:model/:second", "/:model/:second/:third"} {
 		modelDetails.GET(path, s.ShowHandler)
 	}
-	r.POST("/v1/responses", s.withInferenceRequestLogging("/v1/responses", s.responsesCompactionMiddleware(), cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ResponsesMiddleware(lookupThinking), s.ChatHandler)...)
+	r.POST("/v1/responses", s.withInferenceRequestLogging("/v1/responses", s.responsesCompactionMiddleware(), cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, middleware.ResponsesMiddleware(s.lookupThinking), s.ChatHandler)...)
 	r.POST("/v1/responses/compact", s.ResponsesCompactHandler)
 	// OpenAI-compatible audio endpoints
 	r.POST("/v1/audio/transcriptions", middleware.TranscriptionMiddleware(), s.ChatHandler)
 	r.POST("/v1/audio/speech", s.SpeechHandler)
 
 	// Inference (Anthropic compatibility)
-	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)...)
+	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, middleware.AnthropicMessagesMiddleware(s.lookupThinking), s.ChatHandler)...)
 
 	return r, nil
 }
@@ -3466,6 +3487,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	if !bindInferenceJSON(c, &body) {
 		return
 	}
+	if err := middleware.RestoreChatPayload(c, req.Messages); err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	for i := range req.Messages {
 		if !validInferenceImages(c, req.Messages[i].Images) {
 			return
@@ -3680,7 +3705,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 	leaseCtx, releaseLease := context.WithCancel(c.Request.Context())
 	defer releaseLease()
-	r, m, opts, err := s.scheduleRunnerForModel(leaseCtx, m, caps, req.Options, req.KeepAlive, req.Shift)
+	r, m, opts, err := s.scheduleWithCapabilities(leaseCtx, m, modelCaps, caps, req.Options, req.KeepAlive, req.Shift)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support chat", req.Model)})
 		return
@@ -4089,10 +4114,15 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	fullCounter, hasFullCounter := r.(interface {
 		CountChatInput(context.Context, llm.ChatRequest) (int, bool, error)
 	})
+	// Non-strict prepared requests are text-only.
+	hasMedia := (strict > 0 || prepareKey == "") && countChatImages(req.Messages) > 0
+	if hasMedia && llm.IsLlamaCPP(r) {
+		req.EnableMediaReuse()
+	}
 	// In strict mode the only admissible candidate is the entire input.
 	// Ask the native multimodal parser first, even if the projector is
 	// internal or a separate media-only counter is also available.
-	if strict > 0 && hasFullCounter && countChatImages(req.Messages) > 0 {
+	if strict > 0 && hasFullCounter && hasMedia {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}

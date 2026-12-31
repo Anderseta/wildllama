@@ -616,8 +616,6 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
-		var b bytes.Buffer
-
 		thinking := modelThinking(thinkingLookup, req.Model, needsOpenAIThinking(req.RequestedReasoningEffort(), nil))
 		chatReq, err := openai.FromChatRequest(req, thinking)
 		if err != nil {
@@ -625,12 +623,10 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
-		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
+		if err := writeChatBody(c, chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
-
-		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		w := &ChatWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
@@ -1328,13 +1324,10 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		chatReq.Stream = &streamRequested
 		req.ReleaseInputMessages()
 
-		var b bytes.Buffer
-		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
+		if err := writeChatBody(c, chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
-
-		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		suffix := rand.Text()
 		responseID := "resp_" + suffix

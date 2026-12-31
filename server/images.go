@@ -627,7 +627,10 @@ func (m *Model) CheckCapabilities(want ...model.Capability) error {
 	if len(want) == 0 {
 		return nil
 	}
-	available := m.Capabilities()
+	return m.checkCapabilities(m.Capabilities(), want)
+}
+
+func (m *Model) checkCapabilities(available, want []model.Capability) error {
 	var errs []error
 	for _, cap := range want {
 		err, ok := capabilityErrors[cap]
