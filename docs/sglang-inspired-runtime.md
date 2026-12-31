@@ -265,6 +265,33 @@ in-memory output. They measure host processing only.
 go test -run '^$' -bench 'Benchmark(PromptMediaAdmission|NativeBatchTokenPrefixes|MinistralDeltas|ChatDeltaStream|CompleteDeltaStream|ChangingDeltas|ResponsesDeltaStream)$' -benchmem ./server ./llm ./model/parsers ./middleware
 ```
 
+## Native text streams and parallel tool histories
+
+* [Typed stream events](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/entrypoints/openai/sse_utils.py#L62-L130)
+  and [fast event decoding](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/entrypoints/openai/serving_chat.py#L1229-L1247)
+  inspired two native NDJSON paths. The server reuses the validated model
+  header and escapes short code fragments directly. The Go client decodes
+  compact chat and generate deltas, including thinking. Both keep the
+  standard JSON path for extensions, tools, errors and final counters.
+* The [Qwen tool detector](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/function_call/qwen3_coder_detector.py#L481-L560)
+  keeps partial calls across deltas. WildLlama consumes complete XML calls
+  from the incoming string and retains the unfinished suffix. Parameter
+  depth still protects closing tags embedded in code.
+* [Tool call ID lookup](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/parser/muse_spark_chat_template.py#L338-L363)
+  informs truncation of parallel tool histories. In-order results need
+  only a positional check. Reordered results can use a small index for
+  one assistant turn. Delayed or ambiguous results use the full history.
+* [Prefix matching](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/managers/schedule_policies/planner.py#L475-L485)
+  also applies to interleaved tokenizer rows. Compare at most eight earlier
+  rows of the same response and copy only validated IDs up to a comma.
+  No document data survives in a cross-request cache.
+
+These benchmarks measure host processing in isolation. They exclude inference.
+
+```sh
+go test -run '^$' -bench 'Benchmark(ClientNativeDeltas|ClientTextOperation|StreamTextDeltas|NativeInterleavedTokenPrefixes|PromptParallelToolBoundaries|QwenToolBatch)$' -benchmem ./server ./llm ./model/parsers ./api
+```
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
