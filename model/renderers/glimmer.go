@@ -1,7 +1,6 @@
 package renderers
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -111,16 +110,11 @@ func glimmerNamespaces(tools []api.Tool) []string {
 	return namespaces
 }
 
-// writeGlimmerJSON reproduces the Transformers 5.x tojson filter.
-func writeGlimmerJSON(sb *promptBuilder, v any) error {
-	var buf bytes.Buffer
-	encoder := json.NewEncoder(&buf)
+// glimmerJSONEncoder reproduces the Transformers 5.x tojson filter.
+func glimmerJSONEncoder(sb *promptBuilder) *json.Encoder {
+	encoder := json.NewEncoder(&spacedPromptWriter{dst: sb})
 	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(v); err != nil {
-		return err
-	}
-	sb.Write(AddJSONSpaces(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))))
-	return nil
+	return encoder
 }
 
 func writeGlimmerToolDefinitions(sb *promptBuilder, tools []api.Tool, namespaces []string) error {
@@ -131,8 +125,9 @@ func writeGlimmerToolDefinitions(sb *promptBuilder, tools []api.Tool, namespaces
 		Parameters  *api.ToolFunctionParameters `json:"parameters,omitempty"`
 	}
 	sb.WriteString(glimmerToolDefinitionsPrefix)
+	encoder := glimmerJSONEncoder(sb)
 	for _, namespace := range namespaces {
-		if err := writeGlimmerJSON(sb, definition{Name: namespace}); err != nil {
+		if err := encoder.Encode(definition{Name: namespace}); err != nil {
 			return err
 		}
 		sb.WriteByte('\n')
@@ -142,7 +137,7 @@ func writeGlimmerToolDefinitions(sb *promptBuilder, tools []api.Tool, namespaces
 	for i := range tools {
 		fn := &tools[i].Function
 		sb.WriteByte('\n')
-		if err := writeGlimmerJSON(sb, definition{fn.Name, fn.Description, &fn.Parameters}); err != nil {
+		if err := encoder.Encode(definition{fn.Name, fn.Description, &fn.Parameters}); err != nil {
 			return err
 		}
 	}
@@ -278,7 +273,7 @@ func writeGlimmerATEM(sb *promptBuilder, call api.ToolCall) error {
 			sb.writeContent(v)
 		default:
 			if glimmerCompositeValue(value) {
-				if err := writeGlimmerJSON(sb, value); err != nil {
+				if err := glimmerJSONEncoder(sb).Encode(value); err != nil {
 					return err
 				}
 			} else {

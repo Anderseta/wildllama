@@ -7,7 +7,62 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/ollama/ollama/api"
 )
+
+// Feed the compact JSON encoder directly into the prompt. Only separator
+// whitespace changes. Keep quote and escape state even across short writes.
+type spacedPromptWriter struct {
+	dst             *promptBuilder
+	quoted, escaped bool
+}
+
+func (w *spacedPromptWriter) Write(data []byte) (int, error) {
+	start := 0
+	w.dst.Grow(len(data) + len(data)/8)
+	for i := 0; i < len(data); i++ {
+		if data[i] == '"' || w.quoted {
+			if !w.quoted || w.escaped {
+				i++
+			}
+			w.quoted, w.escaped = true, false
+			for ; i < len(data); i++ {
+				if data[i] == '"' {
+					w.quoted = false
+					break
+				}
+				if data[i] == '\\' {
+					i++
+					if i == len(data) {
+						w.escaped = true
+					}
+				}
+			}
+			continue
+		}
+		switch data[i] {
+		case ':', ',':
+			w.dst.Write(data[start : i+1])
+			w.dst.WriteByte(' ')
+			start = i + 1
+		case '\n': // Encoder.Encode appends a newline.
+			w.dst.Write(data[start:i])
+			start = i + 1
+		}
+	}
+	w.dst.Write(data[start:])
+	return len(data), nil
+}
+
+func writeQwenToolSchemas(sb *promptBuilder, tools []api.Tool) {
+	enc := json.NewEncoder(&spacedPromptWriter{dst: sb})
+	for i := range tools {
+		sb.WriteByte('\n')
+		// As with the previous marshal path, omit unencodable schemas.
+		_ = enc.Encode(&tools[i])
+	}
+}
 
 // marshalWithSpaces marshals v to JSON and adds a space after each ':' and ','
 // that appears outside of string values. This matches the formatting expected

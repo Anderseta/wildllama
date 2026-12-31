@@ -93,6 +93,9 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 				}
 				sb.WriteString("\n<parameters>")
 
+				// A scalar property's type and description are already rendered.
+				// Do not encode and parse them again just to discard both fields.
+				simpleSchema := true
 				for name, prop := range tool.Function.Parameters.Properties.All() {
 					sb.WriteString("\n<parameter>")
 					sb.WriteString("\n<name>" + name + "</name>")
@@ -105,22 +108,27 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 						sb.WriteString("\n<description>" + prop.Description + "</description>")
 					}
 
-					// Render any additional keys not already handled
-					handledKeys := map[string]bool{
-						"type":        true,
-						"description": true,
+					if len(prop.AnyOf) > 0 || prop.Items != nil || len(prop.Enum) > 0 ||
+						prop.Properties != nil || len(prop.Required) > 0 {
+						simpleSchema = false
+						sb.writeContent(renderAdditionalKeys(prop, map[string]bool{"type": true, "description": true}))
 					}
-					sb.WriteString(renderAdditionalKeys(prop, handledKeys))
 
 					sb.WriteString("\n</parameter>")
 				}
 
-				// Render extra keys for parameters (everything except 'type' and 'properties')
-				paramHandledKeys := map[string]bool{
-					"type":       true,
-					"properties": true,
+				params := tool.Function.Parameters
+				if simpleSchema && params.Defs == nil && params.Items == nil {
+					// In this layout the only remaining field is a string list.
+					if len(params.Required) > 0 {
+						data, _ := json.Marshal(params.Required)
+						sb.WriteString("\n<required>")
+						sb.Write(data)
+						sb.WriteString("</required>")
+					}
+				} else {
+					sb.writeContent(renderAdditionalKeys(params, map[string]bool{"type": true, "properties": true}))
 				}
-				sb.WriteString(renderAdditionalKeys(tool.Function.Parameters, paramHandledKeys))
 
 				sb.WriteString("\n</parameters>")
 				sb.WriteString("\n</function>")

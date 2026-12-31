@@ -29,7 +29,7 @@ func (r *Gemma4Renderer) LeadingBOS() string {
 }
 
 func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkValue *api.ThinkValue) (string, error) {
-	var sb strings.Builder
+	var sb promptBuilder
 	imageOffset := 0
 
 	// BOS token: Gemma 4 models have add_bos_token=false in their tokenizer
@@ -55,10 +55,10 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 			sb.WriteString("<|think|>\n")
 		}
 		if systemMessage != "" {
-			sb.WriteString(strings.TrimSpace(systemMessage))
+			sb.writeContent(strings.TrimSpace(systemMessage))
 		}
 		for _, tool := range tools {
-			sb.WriteString(r.renderToolDeclaration(tool))
+			sb.writeContent(r.renderToolDeclaration(tool))
 		}
 		sb.WriteString("<turn|>\n")
 	}
@@ -93,7 +93,7 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 
 		if message.Role == "assistant" && message.Thinking != "" && i > lastUserIdx {
 			sb.WriteString("<|channel>thought\n")
-			sb.WriteString(message.Thinking)
+			sb.writeContent(message.Thinking)
 			sb.WriteString("\n<channel|>")
 		}
 
@@ -109,7 +109,7 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 
 		if len(message.ToolCalls) > 0 {
 			for _, tc := range message.ToolCalls {
-				sb.WriteString(r.formatToolCall(tc))
+				sb.writeContent(r.formatToolCall(tc))
 			}
 			prevMessageType = "tool_call"
 		}
@@ -117,8 +117,13 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 		toolResponsesEmitted := false
 		if len(message.ToolCalls) > 0 {
 			for k := i + 1; k < len(loopMessages) && loopMessages[k].Role == "tool"; k++ {
-				response := r.renderToolResponseContent(loopMessages[k], &imageOffset)
-				sb.WriteString(r.formatToolResponseBlock(r.toolResponseName(loopMessages[k], message.ToolCalls), response))
+				// Tool output is always a string. Keep it separate from its
+				// delimiters so even a large file enters the prompt only once.
+				sb.WriteString("<|tool_response>response:")
+				sb.WriteString(r.toolResponseName(loopMessages[k], message.ToolCalls))
+				sb.WriteString("{value:" + g4Q)
+				r.renderContent(&sb, loopMessages[k], &imageOffset)
+				sb.WriteString(g4Q + "}<tool_response|>")
 				toolResponsesEmitted = true
 				prevMessageType = "tool_response"
 			}
@@ -159,6 +164,9 @@ func stripThinking(text string) string {
 	for {
 		start := strings.Index(text, "<|channel>")
 		if start == -1 {
+			if result.Len() == 0 {
+				return strings.TrimSpace(text)
+			}
 			result.WriteString(text)
 			break
 		}
@@ -173,39 +181,26 @@ func stripThinking(text string) string {
 }
 
 // renderMessageContent writes a message's content and reports whether it had any.
-func (r *Gemma4Renderer) renderMessageContent(sb *strings.Builder, message api.Message, role string, imageOffset *int) bool {
+func (r *Gemma4Renderer) renderMessageContent(sb *promptBuilder, message api.Message, role string, imageOffset *int) bool {
 	if role == "model" {
 		if message.Content == "" && len(message.Images) == 0 {
 			return false
 		}
 		message.Content = stripThinking(message.Content)
-		r.renderContent(sb, message, imageOffset, false)
-		return r.messageHasContent(message)
+	} else {
+		message.Content = strings.TrimSpace(message.Content)
 	}
-
-	r.renderContent(sb, message, imageOffset, true)
-	message.Content = strings.TrimSpace(message.Content)
-	return r.messageHasContent(message)
+	r.renderContent(sb, message, imageOffset)
+	return message.Content != "" || len(message.Images) > 0
 }
 
 // renderContent writes a message's content, interleaving [img-N] tags for images.
-// When trim is true, leading/trailing whitespace is stripped (matching the Jinja2
-// template's | trim filter applied to non-model content).
-func (r *Gemma4Renderer) renderContent(sb *strings.Builder, msg api.Message, imageOffset *int, trim bool) {
+func (r *Gemma4Renderer) renderContent(sb *promptBuilder, msg api.Message, imageOffset *int) {
 	content := msg.Content
-	if trim {
-		content = strings.TrimSpace(content)
-	}
 	if len(msg.Images) > 0 && r.useImgTags {
 		content, *imageOffset = renderContentWithImageTags(content, len(msg.Images), *imageOffset)
 	}
-	sb.WriteString(content)
-}
-
-func (r *Gemma4Renderer) renderToolResponseContent(msg api.Message, imageOffset *int) string {
-	var sb strings.Builder
-	r.renderContent(&sb, msg, imageOffset, false)
-	return sb.String()
+	sb.writeContent(content)
 }
 
 func (r *Gemma4Renderer) nextNonToolRole(messages []api.Message, idx int) string {
@@ -215,10 +210,6 @@ func (r *Gemma4Renderer) nextNonToolRole(messages []api.Message, idx int) string
 		}
 	}
 	return ""
-}
-
-func (r *Gemma4Renderer) messageHasContent(message api.Message) bool {
-	return strings.TrimSpace(message.Content) != "" || len(message.Images) > 0
 }
 
 func (r *Gemma4Renderer) toolResponseName(message api.Message, toolCalls []api.ToolCall) string {
@@ -718,10 +709,6 @@ func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 
 	sb.WriteString("}<tool_call|>")
 	return sb.String()
-}
-
-func (r *Gemma4Renderer) formatToolResponseBlock(toolName, response string) string {
-	return "<|tool_response>response:" + toolName + "{value:" + r.formatArgValue(response) + "}<tool_response|>"
 }
 
 func (r *Gemma4Renderer) formatArgValue(value any) string {

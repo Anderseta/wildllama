@@ -240,12 +240,7 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 			sb.WriteString(reasoningInstructions + "\n\n")
 		}
 		sb.WriteString("# Tools\n\nYou have access to the following functions:\n\n<tools>")
-		for _, tool := range tools {
-			sb.WriteString("\n")
-			if b, err := marshalWithSpaces(tool); err == nil {
-				sb.Write(b)
-			}
-		}
+		writeQwenToolSchemas(&sb, tools)
 		sb.WriteString(qwen35ToolPostamble)
 		if len(messages) > 0 && messages[0].Role == "system" {
 			systemContent, _ := qwenVisionContent(messages[0], 0, r.useImgTags)
