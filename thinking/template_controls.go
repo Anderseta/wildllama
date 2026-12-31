@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ollama/ollama/types/model"
 )
@@ -23,6 +24,15 @@ var (
 	thinkingCondition = regexp.MustCompile(`^(?:if|elif)\s+.*\benable_thinking\b`)
 )
 
+// Only the static analysis depends exclusively on the exact template source.
+// Keep a single bounded entry, never a model's effective settings or probes.
+type templateAnalysis struct {
+	source   string
+	controls *model.Thinking
+}
+
+var lastTemplateAnalysis atomic.Pointer[templateAnalysis]
+
 // TemplateControls discovers controls explicitly declared by a native Jinja
 // template. It never executes template code and does not infer effort levels from
 // model names or prompt prose. Unrecognized contracts remain unknown.
@@ -31,9 +41,20 @@ var (
 // branch that actually uses the resolved value. This handles newer templates
 // without tying support to an architecture or a particular quantization.
 func TemplateControls(source string) *model.Thinking {
-	if len(source) > 1<<20 {
+	if len(source) == 0 || len(source) > 1<<20 {
 		return nil
 	}
+	if prev := lastTemplateAnalysis.Load(); prev != nil && prev.source == source {
+		return prev.controls.Clone()
+	}
+	// A template can be a substring of a much larger metadata buffer.
+	owned := strings.Clone(source)
+	controls := parseTemplateControls(owned)
+	lastTemplateAnalysis.Store(&templateAnalysis{source: owned, controls: controls})
+	return controls.Clone()
+}
+
+func parseTemplateControls(source string) *model.Thinking {
 	// DavidAU's Qwen4 Turbo Brilliance wrapper saves and restores the API
 	// effort around its prompt presets. A user tag may still override it.
 	// Pin the reviewed template instead of trusting its marker or model name:

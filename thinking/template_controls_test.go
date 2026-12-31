@@ -69,6 +69,31 @@ func TestQwen4EffortControls(t *testing.T) {
 	}
 }
 
+func TestTemplateControlsIsolation(t *testing.T) {
+	data, err := os.ReadFile("../model/renderers/testdata/qwen38_chat_template.jinja")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(data)
+	changed := source + "{% set reasoning_effort = 'low' %}"
+	for i := range 8 {
+		t.Run(string(rune('a'+i)), func(t *testing.T) {
+			t.Parallel()
+			for range 4 {
+				for _, text := range []string{source, source, changed} {
+					got := TemplateControls(text)
+					if !reflect.DeepEqual(got, parseTemplateControls(text)) {
+						t.Fatal("stale or shared controls")
+					}
+					if got.Valid() {
+						got.Values[0], got.Default = "modified", "modified"
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestTemplateControlsPublishedQwenTemplates(t *testing.T) {
 	for _, tc := range []struct {
 		file string
