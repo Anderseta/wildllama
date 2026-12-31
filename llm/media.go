@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
 	"net/http"
 	"regexp"
 	"slices"
@@ -101,14 +102,22 @@ func completionMediaPrompt(prompt, marker string, media []MediaData) (llamaServe
 }
 
 // The same attachment can be sent to /apply-template several times and
-// finally to /chat/completions. Convert WebP once for that request only.
+// finally to /chat/completions. Reuse WebP conversions for that request only.
 // Count both the original byte key and the PNG buffer's full capacity.
-const maxNativeMediaReuse = 4 << 20
+const (
+	maxNativeMediaReuse   = 4 << 20
+	maxNativeMediaEntries = 8
+)
+
+var mediaAdmissionSeed = maphash.MakeSeed()
 
 type nativeMediaReuse struct {
 	mu     sync.Mutex
 	images map[string][]byte
 	size   int
+	order  []string // oldest first, shares the map's owned keys
+	recent [maxNativeMediaEntries]uint64
+	next   int
 }
 
 // EnableMediaReuse lets sizing and submission share converted attachments
@@ -124,18 +133,61 @@ func (c *nativeMediaReuse) imageBytes(data []byte) ([]byte, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	slot := c.next
+	c.next = (slot + 1) % len(c.recent)
 	if png, ok := c.images[string(data)]; ok {
+		c.recent[slot] = 0
+		if len(c.order) <= 1 {
+			return png, nil
+		}
+		for i, key := range c.order {
+			if key == string(data) {
+				copy(c.order[i:], c.order[i+1:])
+				c.order[len(c.order)-1] = key
+				break
+			}
+		}
 		return png, nil
 	}
 	png, err := llamaServerMediaBytes(data)
-	if err == nil && len(c.images) < 8 && len(data)+cap(png) <= maxNativeMediaReuse-c.size {
-		if c.images == nil {
-			c.images = make(map[string][]byte)
-		}
-		c.images[string(data)] = png
-		c.size += len(data) + cap(png)
+	size := len(data) + len(png)
+	if err != nil || size > maxNativeMediaReuse {
+		c.recent[slot] = 0
+		return png, err
 	}
-	return png, err
+	// A full-history scan should not displace the whole cache. When a
+	// smaller window repeats, admit its overflow and retire older turns.
+	// Hashes only guide admission. Lookups always compare the full bytes.
+	if len(c.images) >= maxNativeMediaEntries || size > maxNativeMediaReuse-c.size {
+		tag := maphash.Bytes(mediaAdmissionSeed, data) | 1
+		repeated := slices.Contains(c.recent[:], tag)
+		c.recent[slot] = tag
+		if !repeated || len(c.order) == 0 {
+			return png, nil
+		}
+		for len(c.images) >= maxNativeMediaEntries || size > maxNativeMediaReuse-c.size {
+			old := c.order[0]
+			c.order = slices.Delete(c.order, 0, 1)
+			c.size -= len(old) + cap(c.images[old])
+			delete(c.images, old)
+		}
+	}
+	c.recent[slot] = 0
+	if len(data)+cap(png) > maxNativeMediaReuse-c.size {
+		// Drop the encoder buffer's spare capacity if only the payload fits.
+		compact := make([]byte, len(png))
+		copy(compact, png)
+		png = compact
+	}
+	if c.images == nil {
+		c.images = make(map[string][]byte)
+		c.order = make([]string, 0, maxNativeMediaEntries)
+	}
+	key := string(data)
+	c.images[key] = png
+	c.order = append(c.order, key)
+	c.size += len(data) + cap(png)
+	return png, nil
 }
 
 // Completion and embedding prompts carry a single array of base64 strings.
