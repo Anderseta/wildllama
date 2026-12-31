@@ -18,6 +18,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/auth"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/internal/jsontext"
 	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/types/model"
@@ -92,27 +93,44 @@ type MessageParam struct {
 	Content []ContentBlock `json:"content"` // always []ContentBlock; plain strings are normalized on unmarshal
 }
 
+// Decode the union directly while encoding/json lends us the validated
+// bytes. A RawMessage would copy the entire turn, including large results.
+type messageContent struct {
+	blocks []ContentBlock
+	err    error
+}
+
+func (c *messageContent) UnmarshalJSON(raw []byte) error {
+	// A repeated content field replaces the previous value, including its
+	// error. Do not reuse block elements that can retain tool IDs or inputs.
+	var blocks []ContentBlock
+	if raw[0] == '"' || raw[0] == 'n' {
+		// JSON null historically normalizes to empty text.
+		var text string
+		c.err = jsontext.DecodeString(raw, &text)
+		blocks = []ContentBlock{{Type: "text", Text: &text}}
+	} else {
+		c.err = json.Unmarshal(raw, &blocks)
+	}
+	c.blocks = blocks
+	return nil
+}
+
 func (m *MessageParam) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role    string         `json:"role"`
+		Content messageContent `json:"content"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var blocks []ContentBlock
-	// A missing field is invalid. JSON null historically normalizes to empty text.
-	if len(raw.Content) != 0 && (raw.Content[0] == '"' || raw.Content[0] == 'n') {
-		var text string
-		if err := json.Unmarshal(raw.Content, &text); err != nil {
-			return err
-		}
-		blocks = []ContentBlock{{Type: "text", Text: &text}}
-	} else if err := json.Unmarshal(raw.Content, &blocks); err != nil {
-		return err
+	if raw.Content.err != nil {
+		return raw.Content.err
 	}
-	// Unmarshalling into reused slice elements can carry a prior tool ID or input.
-	*m = MessageParam{Role: raw.Role, Content: blocks}
+	if raw.Content.blocks == nil {
+		return json.Unmarshal(nil, &raw.Content.blocks) // missing field
+	}
+	*m = MessageParam{Role: raw.Role, Content: raw.Content.blocks}
 	return nil
 }
 
@@ -331,6 +349,13 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 	}
 
 	var messages []api.Message
+	if len(r.Messages) > 1 {
+		n := len(r.Messages)
+		if r.System != nil {
+			n++
+		}
+		messages = make([]api.Message, 0, n)
+	}
 
 	if r.System != nil {
 		switch sys := r.System.(type) {
@@ -340,18 +365,18 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 			}
 		case []any:
 			// System can be an array of content blocks
-			var content strings.Builder
+			parts := make([]string, 0, 4)
 			for _, block := range sys {
 				if blockMap, ok := block.(map[string]any); ok {
 					if blockMap["type"] == "text" {
-						if text, ok := blockMap["text"].(string); ok {
-							content.WriteString(text)
+						if text, ok := blockMap["text"].(string); ok && text != "" {
+							parts = append(parts, text)
 						}
 					}
 				}
 			}
-			if content.Len() > 0 {
-				messages = append(messages, api.Message{Role: "system", Content: content.String()})
+			if len(parts) > 0 {
+				messages = append(messages, api.Message{Role: "system", Content: strings.Join(parts, "")})
 			}
 		}
 	}
@@ -365,6 +390,9 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 		}
 	}
 
+	if len(messages) == 0 {
+		messages = nil
+	}
 	options := make(map[string]any)
 
 	options["num_predict"] = r.MaxTokens
@@ -386,6 +414,9 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 	}
 
 	var tools api.Tools
+	if len(r.Tools) > 1 {
+		tools = make(api.Tools, 0, len(r.Tools))
+	}
 	hasBuiltinWebSearch := false
 	for _, t := range r.Tools {
 		if strings.HasPrefix(t.Type, "web_search") {
@@ -464,7 +495,6 @@ func appendConvertedMessage(messages []api.Message, msg MessageParam) ([]api.Mes
 	thinkingParts := make([]string, 0, 2)
 	var images []api.ImageData
 	var toolCalls []api.ToolCall
-	var userResults []api.Message
 	flushMessage := func() {
 		if len(textParts) == 0 && len(images) == 0 && len(toolCalls) == 0 && len(thinkingParts) == 0 {
 			return
@@ -480,13 +510,11 @@ func appendConvertedMessage(messages []api.Message, msg MessageParam) ([]api.Mes
 		images, toolCalls = nil, nil
 	}
 	appendResult := func(result api.Message) {
-		if role == "user" {
-			// Client tool results precede any new user text.
-			userResults = append(userResults, result)
-			return
+		// Client results precede the pending user text, which is only
+		// flushed at the end. Other roles interleave results and text.
+		if role != "user" {
+			flushMessage()
 		}
-		// An assistant turn can interleave searches, results and a final answer.
-		flushMessage()
 		messages = append(messages, result)
 	}
 	textBlocks := 0
@@ -498,7 +526,8 @@ func appendConvertedMessage(messages []api.Message, msg MessageParam) ([]api.Mes
 	thinkingBlocks := 0
 	unknownBlocks := 0
 
-	for _, block := range msg.Content {
+	for i := range msg.Content {
+		block := &msg.Content[i]
 		switch block.Type {
 		case "text":
 			textBlocks++
@@ -581,7 +610,6 @@ func appendConvertedMessage(messages []api.Message, msg MessageParam) ([]api.Mes
 		}
 	}
 
-	messages = append(messages, userResults...)
 	flushMessage()
 	if logutil.TraceEnabled(context.Background()) {
 		logutil.Trace("anthropic: converted block message",
@@ -788,6 +816,8 @@ type StreamConverter struct {
 	openBlock            string // "text", "thinking", or empty; tool blocks are emitted atomically
 	toolCallsSent        map[string]bool
 	terminated           bool
+	wireDelta            ContentBlockDeltaEvent
+	wireEvents           [3]StreamEvent // close, start, delta when switching blocks
 }
 
 func NewStreamConverter(id, model string, estimatedInputTokens int) *StreamConverter {
@@ -818,12 +848,48 @@ func (c *StreamConverter) closeBlock(events []StreamEvent) []StreamEvent {
 	return events
 }
 
+// WriteForWire sends events synchronously. The callback must not reenter
+// the converter or retain data. Process returns independently owned events.
+func (c *StreamConverter) WriteForWire(r api.ChatResponse, write func(string, any) error) (int, error) {
+	defer func() {
+		clear(c.wireEvents[:])
+		c.wireDelta = ContentBlockDeltaEvent{}
+	}()
+	events := c.process(r, true)
+	for _, e := range events {
+		if err := write(e.Event, e.Data); err != nil {
+			return len(events), err
+		}
+	}
+	return len(events), nil
+}
+
 // Process converts an Ollama ChatResponse to Anthropic streaming events
 func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
+	return c.process(r, false)
+}
+
+func (c *StreamConverter) process(r api.ChatResponse, wire bool) []StreamEvent {
 	if c.terminated {
 		return nil
 	}
 	var events []StreamEvent
+	if wire {
+		events = c.wireEvents[:0]
+	}
+	appendDelta := func(delta Delta) {
+		d := ContentBlockDeltaEvent{Type: "content_block_delta", Index: c.contentIndex, Delta: delta}
+		// A chunk can contain both reasoning and visible text. Lend
+		// storage to the first delta only so the second cannot replace it.
+		var data any
+		if wire && c.wireDelta.Type == "" {
+			c.wireDelta = d
+			data = &c.wireDelta
+		} else {
+			data = d
+		}
+		events = append(events, StreamEvent{Event: d.Type, Data: data})
+	}
 
 	if c.firstWrite {
 		c.firstWrite = false
@@ -872,17 +938,7 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 			})
 		}
 
-		events = append(events, StreamEvent{
-			Event: "content_block_delta",
-			Data: ContentBlockDeltaEvent{
-				Type:  "content_block_delta",
-				Index: c.contentIndex,
-				Delta: Delta{
-					Type:     "thinking_delta",
-					Thinking: r.Message.Thinking,
-				},
-			},
-		})
+		appendDelta(Delta{Type: "thinking_delta", Thinking: r.Message.Thinking})
 	}
 
 	if r.Message.Content != "" {
@@ -902,17 +958,7 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 			})
 		}
 
-		events = append(events, StreamEvent{
-			Event: "content_block_delta",
-			Data: ContentBlockDeltaEvent{
-				Type:  "content_block_delta",
-				Index: c.contentIndex,
-				Delta: Delta{
-					Type: "text_delta",
-					Text: r.Message.Content,
-				},
-			},
-		})
+		appendDelta(Delta{Type: "text_delta", Text: r.Message.Content})
 	}
 
 	for _, tc := range r.Message.ToolCalls {
@@ -1042,13 +1088,14 @@ func convertToolResultContent(content any) (string, []api.ImageData, error) {
 	case string:
 		return c, nil, nil
 	case []ContentBlock:
-		var text strings.Builder
+		parts := make([]string, 0, 4)
 		var images []api.ImageData
-		for _, block := range c {
+		for i := range c {
+			block := &c[i]
 			switch block.Type {
 			case "text":
-				if block.Text != nil {
-					text.WriteString(*block.Text)
+				if block.Text != nil && *block.Text != "" {
+					parts = append(parts, *block.Text)
 				}
 			case "image":
 				if block.Source == nil {
@@ -1061,9 +1108,9 @@ func convertToolResultContent(content any) (string, []api.ImageData, error) {
 				images = append(images, img)
 			}
 		}
-		return text.String(), images, nil
+		return strings.Join(parts, ""), images, nil
 	case []any:
-		var text strings.Builder
+		parts := make([]string, 0, 4)
 		var images []api.ImageData
 
 		for _, cb := range c {
@@ -1074,8 +1121,8 @@ func convertToolResultContent(content any) (string, []api.ImageData, error) {
 
 			switch cbMap["type"] {
 			case "text":
-				if t, ok := cbMap["text"].(string); ok {
-					text.WriteString(t)
+				if t, ok := cbMap["text"].(string); ok && t != "" {
+					parts = append(parts, t)
 				}
 			case "image":
 				rawSource, ok := cbMap["source"].(map[string]any)
@@ -1102,7 +1149,7 @@ func convertToolResultContent(content any) (string, []api.ImageData, error) {
 			}
 		}
 
-		return text.String(), images, nil
+		return strings.Join(parts, ""), images, nil
 	default:
 		return "", nil, nil
 	}

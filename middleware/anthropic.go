@@ -87,16 +87,11 @@ func (w *AnthropicWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 			return w.writeEvent("ping", anthropic.PingEvent{Type: "ping"})
 		}
 
-		events := w.converter.Process(chatResponse)
+		count, err := w.converter.WriteForWire(chatResponse, w.writeEvent)
 		if logutil.TraceEnabled(context.Background()) {
-			logutil.Trace("anthropic middleware: stream chunk", "resp", anthropic.TraceChatResponse(chatResponse), "events", len(events))
+			logutil.Trace("anthropic middleware: stream chunk", "resp", anthropic.TraceChatResponse(chatResponse), "events", count)
 		}
-		for _, event := range events {
-			if err := w.writeEvent(event.Event, event.Data); err != nil {
-				return err
-			}
-		}
-		return nil
+		return err
 	}
 
 	w.ResponseWriter.Header().Set("Content-Type", "application/json")
@@ -559,34 +554,32 @@ func (w *WebSearchAnthropicWriter) callFollowUpChat(ctx context.Context, message
 func (w *WebSearchAnthropicWriter) writePassthroughStreamChunk(chatResponse api.ChatResponse) error {
 	setEventStreamHeader(w.ResponseWriter)
 	w.usage.apply(&chatResponse.Metrics)
-	events := w.inner.converter.Process(chatResponse)
-	for _, event := range events {
-		switch e := event.Data.(type) {
-		case anthropic.MessageStartEvent:
-			w.streamMessageStarted = true
-		case anthropic.ContentBlockStartEvent:
-			w.streamHasOpenBlock = true
-			w.streamOpenBlockIndex = e.Index
-			if e.Index+1 > w.streamNextIndex {
-				w.streamNextIndex = e.Index + 1
-			}
-		case anthropic.ContentBlockStopEvent:
-			if w.streamHasOpenBlock && w.streamOpenBlockIndex == e.Index {
-				w.streamHasOpenBlock = false
-			}
-			if e.Index+1 > w.streamNextIndex {
-				w.streamNextIndex = e.Index + 1
-			}
-		case anthropic.MessageStopEvent:
-			w.terminalSent = true
-		}
+	_, err := w.inner.converter.WriteForWire(chatResponse, w.writePassthroughEvent)
+	return err
+}
 
-		if err := w.writeSSE(event.Event, event.Data); err != nil {
-			return err
+func (w *WebSearchAnthropicWriter) writePassthroughEvent(event string, data any) error {
+	switch e := data.(type) {
+	case anthropic.MessageStartEvent:
+		w.streamMessageStarted = true
+	case anthropic.ContentBlockStartEvent:
+		w.streamHasOpenBlock = true
+		w.streamOpenBlockIndex = e.Index
+		if e.Index+1 > w.streamNextIndex {
+			w.streamNextIndex = e.Index + 1
 		}
+	case anthropic.ContentBlockStopEvent:
+		if w.streamHasOpenBlock && w.streamOpenBlockIndex == e.Index {
+			w.streamHasOpenBlock = false
+		}
+		if e.Index+1 > w.streamNextIndex {
+			w.streamNextIndex = e.Index + 1
+		}
+	case anthropic.MessageStopEvent:
+		w.terminalSent = true
 	}
 
-	return nil
+	return w.writeSSE(event, data)
 }
 
 func (w *WebSearchAnthropicWriter) ensureStreamMessageStart(usage anthropic.Usage) error {
