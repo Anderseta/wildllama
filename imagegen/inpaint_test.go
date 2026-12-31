@@ -136,6 +136,67 @@ func encodedInpaintPNG(t *testing.T, img image.Image) []byte {
 	return buf.Bytes()
 }
 
+func TestIndexedInpaintMask(t *testing.T) {
+	palette := make(color.Palette, 256)
+	for i := range palette {
+		palette[i] = color.NRGBA{byte(i * 3), byte(i * 5), byte(i * 7), byte(i)}
+	}
+	palette[0], palette[1] = color.NRGBA{255, 255, 255, 127}, color.NRGBA{255, 255, 255, 128}
+	for _, count := range []int{2, 4, 16, 256} {
+		src := image.NewPaletted(image.Rect(0, 0, 37, 11), palette[:count])
+		for i := range src.Pix {
+			src.Pix[i] = byte(i % count)
+		}
+		want := image.NewGray(src.Bounds())
+		draw.Draw(want, want.Bounds(), src, image.Point{}, draw.Src)
+		for i, y := range want.Pix {
+			want.Pix[i] = (y >> 7) * 255
+		}
+		mask := InpaintMask{AssetID: "fixture", PNG: base64.StdEncoding.EncodeToString(encodedInpaintPNG(t, src))}
+		got, err := mask.bitmap()
+		if err != nil || !bytes.Equal(got.Pix, want.Pix) {
+			t.Fatalf("palette of %d colors changed threshold or alpha: %v", count, err)
+		}
+	}
+	empty := image.NewPaletted(image.Rect(0, 0, 17, 3), palette[:2])
+	mask := InpaintMask{AssetID: "empty", PNG: base64.StdEncoding.EncodeToString(encodedInpaintPNG(t, empty))}
+	if err := mask.Validate(); err == nil {
+		t.Fatal("accepted empty indexed mask")
+	}
+}
+
+func TestReducedInpaintCropCoverage(t *testing.T) {
+	mask := image.NewGray(image.Rect(0, 0, 23, 19))
+	original := image.Pt(271, 205)
+	crop := image.Rect(17, 29, 256, 193)
+	work := image.Pt(96, 64)
+	want := image.NewGray(image.Rectangle{Max: work})
+	for y := range mask.Rect.Dy() {
+		for x := range mask.Rect.Dx() {
+			if (x+3*y)%7 > 2 {
+				continue
+			}
+			mask.SetGray(x, y, color.Gray{255})
+			r := maskRasterRect(image.Rect(x, y, x+1, y+1), mask.Rect.Size(), original).Intersect(crop)
+			if r.Empty() {
+				continue
+			}
+			r = r.Sub(crop.Min)
+			area := image.Rect(r.Min.X*work.X/crop.Dx(), r.Min.Y*work.Y/crop.Dy(),
+				(r.Max.X*work.X+crop.Dx()-1)/crop.Dx(), (r.Max.Y*work.Y+crop.Dy()-1)/crop.Dy())
+			draw.Draw(want, area, image.White, image.Point{}, draw.Src)
+		}
+	}
+	dir := t.TempDir()
+	if err := writeInpaintMask(mask, dir, work.X, work.Y, crop, original); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "mask.png"))
+	if err != nil || !bytes.Equal(got, encodedInpaintPNG(t, want)) {
+		t.Fatalf("cropped mask differs from per-cell coverage: %v", err)
+	}
+}
+
 func TestInpaintColorMaskMatchesGray(t *testing.T) {
 	for _, transparent := range []bool{false, true} {
 		src := image.NewNRGBA(image.Rect(0, 0, 256, 256))

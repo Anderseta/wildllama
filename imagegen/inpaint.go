@@ -43,6 +43,17 @@ func (m *InpaintMask) bitmap() (*image.Gray, error) {
 	switch src := img.(type) {
 	case *image.Gray:
 		mask = src
+	case *image.Paletted:
+		// The decoder owns a tightly packed byte per index. Convert each
+		// palette color once, including alpha, then reuse the index raster.
+		var gray [256]byte
+		for i, c := range src.Palette {
+			gray[i] = color.GrayModel.Convert(c).(color.Gray).Y
+		}
+		for i, index := range src.Pix {
+			src.Pix[i] = gray[index]
+		}
+		mask = &image.Gray{Pix: src.Pix, Stride: src.Stride, Rect: src.Rect}
 	case *image.RGBA:
 		mask = grayMaskFromPNG(src.Bounds(), src.Pix, false)
 	case *image.NRGBA:
@@ -185,7 +196,14 @@ func writeInpaintMask(mask *image.Gray, dir string, w, h int, crop image.Rectang
 					xBasis, yBasis := int64(crop.Dx()), int64(crop.Dy())
 					rect := image.Rect(int(int64(r.Min.X)*int64(w)/xBasis), int(int64(r.Min.Y)*int64(h)/yBasis),
 						int((int64(r.Max.X)*int64(w)+xBasis-1)/xBasis), int((int64(r.Max.Y)*int64(h)+yBasis-1)/yBasis))
-					draw.Draw(scaled, rect, image.White, image.Point{}, draw.Src)
+					// The crop intersection bounds every projected row. Write
+					// the binary selection without converting white per pixel.
+					for y := rect.Min.Y; y < rect.Max.Y; y++ {
+						row := scaled.Pix[y*scaled.Stride+rect.Min.X : y*scaled.Stride+rect.Max.X]
+						for i := range row {
+							row[i] = 255
+						}
+					}
 				}
 				x = end
 			}

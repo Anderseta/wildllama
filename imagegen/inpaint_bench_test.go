@@ -12,6 +12,40 @@ import (
 	"testing"
 )
 
+func BenchmarkIndexedInpaintMask(b *testing.B) {
+	src := image.NewPaletted(image.Rect(0, 0, 1024, 768), color.Palette{
+		color.Black, color.White, color.NRGBA{255, 255, 255, 127}, color.NRGBA{255, 255, 255, 128},
+	})
+	for i := range src.Pix {
+		src.Pix[i] = byte(i/47+i/src.Stride) & 3
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, src); err != nil {
+		b.Fatal(err)
+	}
+	mask := InpaintMask{AssetID: "fixture", PNG: base64.StdEncoding.EncodeToString(buf.Bytes())}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := mask.bitmap(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCroppedInpaintMask(b *testing.B) {
+	mask := image.NewGray(image.Rect(0, 0, 512, 384))
+	draw.Draw(mask, image.Rect(144, 96, 368, 288), image.White, image.Point{}, draw.Src)
+	original := image.Pt(4096, 3072)
+	crop, work := planInpaintCrop(mask, original, image.Pt(1024, 768))
+	dir := b.TempDir()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := writeInpaintMask(mask, dir, work.X, work.Y, crop, original); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkInpaintColorMask(b *testing.B) {
 	for _, name := range []string{"RGB", "RGBA"} {
 		b.Run(name, func(b *testing.B) {
