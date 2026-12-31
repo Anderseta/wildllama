@@ -745,6 +745,11 @@ func ThinkingFromReasoningEffort(effort string, thinking ...*model.Thinking) (*a
 // An optional thinking descriptor preserves model-defined effort names for rendering.
 func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api.ChatRequest, error) {
 	var messages []api.Message
+	// Most inputs produce one message. Reserve once for the history, leaving
+	// room to grow when images split a multipart message.
+	if len(r.Messages) > 0 {
+		messages = make([]api.Message, 0, len(r.Messages))
+	}
 	callNames := make(map[string]string)
 	for _, msg := range r.Messages {
 		base := api.Message{Role: msg.Role, ToolCallID: msg.ToolCallID}
@@ -801,6 +806,9 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 		}
 	}
 
+	if len(messages) == 0 {
+		messages = nil
+	}
 	options := make(map[string]any)
 
 	if err := setStopSequences(options, r.Stop); err != nil {

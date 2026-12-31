@@ -591,11 +591,43 @@ type ResponsesRequest struct {
 	Stream *bool `json:"stream,omitempty"`
 }
 
+// Estimate the transcript size without reserving a full message for each
+// parallel tool call, reasoning summary or web search metadata item.
+func responsesMessageCapacity(r ResponsesRequest) int {
+	count := 0
+	if r.Instructions != "" {
+		count++
+	}
+	if r.Input.Text != "" {
+		count++
+	}
+	assistant := false
+	for _, item := range r.Input.Items {
+		switch v := item.(type) {
+		case ResponsesFunctionCall, ResponsesToolSearchCall:
+			if !assistant {
+				count++
+			}
+			assistant = true
+		case ResponsesInputMessage:
+			assistant = v.Role == "assistant"
+			count++
+		case ResponsesAgentMessageInput, ResponsesFunctionCallOutput, ResponsesToolSearchOutput:
+			assistant = false
+			count++
+		}
+	}
+	return count
+}
+
 // FromResponsesRequest converts a ResponsesRequest to api.ChatRequest.
 // An optional thinking descriptor preserves model-defined effort names for rendering.
 func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api.ChatRequest, error) {
 	var messages []api.Message
 	availableTools := responsesRequestTools(r)
+	if count := responsesMessageCapacity(r); count > 0 {
+		messages = make([]api.Message, 0, count)
+	}
 
 	// Add instructions as system message if present
 	if r.Instructions != "" {
@@ -700,10 +732,11 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 						if call.ID != outputCallID {
 							continue
 						}
-						if lastMsg.Content != "" && msg.Content != "" {
-							lastMsg.Content += "\n"
+						if lastMsg.Content == "" {
+							lastMsg.Content = msg.Content
+						} else if msg.Content != "" {
+							lastMsg.Content = lastMsg.Content + "\n" + msg.Content
 						}
-						lastMsg.Content += msg.Content
 						lastMsg.Images = append(lastMsg.Images, msg.Images...)
 						attached = len(reasoning)
 						merged = true
