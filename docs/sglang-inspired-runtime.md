@@ -207,6 +207,32 @@ and the runner.
 go test -run '^$' -bench 'Benchmark(PromptWindowReuse|NativeDocumentWire|QwenReasoningBoundary|QwenToolParameters|QwenToolLineEndings|ChangingDeltas|ChatDeltaStream|CompleteDeltaStream)$' -benchmem ./server ./llm ./model/parsers ./middleware
 ```
 
+## Tool-heavy chats and pending requests
+
+* Following [SGLang's assembly of assistant turns](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/parser/minimax_m3_chat_template.py#L317-L346),
+  long native chats with short turns can write tool calls into the request
+  buffer directly. Arguments are still ordered JSON strings. Media and long
+  documents retain the existing encoder.
+* The [typed argument renderer](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/parser/muse_spark_chat_template.py#L212-L242)
+  inspired a shared XML writer for Qwen3 Coder and Qwen 3.5/3.8. Each
+  template controls its own separators. The size estimate counts call
+  tags without serializing the parameters twice.
+* SGLang [tracks which adapters are already eligible](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/managers/scheduler.py#L6552-L6575).
+  WildLlama tracks background queue depth to avoid searching for a missing
+  priority class. A matching model key at the head ends the affinity scan.
+  Runner compatibility, priority aging and cancellation checks still apply.
+* Adapting the [deduplication of pending encodes](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/managers/mm_schedule.py#L863-L946)
+  to text, single-slot embedding runners can share a result within one
+  eight-row tokenizer window when both texts require truncation and all
+  retained IDs match. Each caller receives a separate vector and its own
+  token count. Raw texts that fit and media retain their existing rules.
+
+These CPU benchmarks use synthetic requests. They do not measure GPU throughput.
+
+```sh
+go test -run '^$' -bench 'Benchmark(NativeToolReplay|NativeToolResults|NativeToolHistoryWire|NativeChatHistoryEncoding|QwenToolCalls|SchedulerPendingDispatch|SchedulerRequestRouting|EmbeddingSinglePrefix)$' -benchmem ./server ./llm ./model/renderers
+```
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
