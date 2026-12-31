@@ -39,8 +39,15 @@ func (m *InpaintMask) bitmap() (*image.Gray, error) {
 	if err != nil {
 		return nil, err
 	}
-	mask, ok := img.(*image.Gray)
-	if !ok {
+	var mask *image.Gray
+	switch src := img.(type) {
+	case *image.Gray:
+		mask = src
+	case *image.RGBA:
+		mask = grayMaskFromPNG(src.Bounds(), src.Pix, false)
+	case *image.NRGBA:
+		mask = grayMaskFromPNG(src.Bounds(), src.Pix, true)
+	default:
 		mask = image.NewGray(img.Bounds())
 		draw.Draw(mask, mask.Bounds(), img, img.Bounds().Min, draw.Src)
 	}
@@ -58,6 +65,24 @@ func (m *InpaintMask) bitmap() (*image.Gray, error) {
 	}
 	return mask, nil
 }
+
+// The PNG decoder supplies tightly packed RGB(A) rasters. Match
+// image.Gray.SetRGBA64, including its rounding and premultiplied samples,
+// without calling two image interfaces for every mask pixel.
+func grayMaskFromPNG(bounds image.Rectangle, pixels []byte, straight bool) *image.Gray {
+	mask := image.NewGray(bounds)
+	for i := range mask.Pix {
+		p := pixels[i*4:][:4]
+		r, g, b := uint32(p[0])*257, uint32(p[1])*257, uint32(p[2])*257
+		if straight && p[3] != 255 {
+			a := uint32(p[3])
+			r, g, b = r*a/255, g*a/255, b*a/255
+		}
+		mask.Pix[i] = byte((19595*r + 38470*g + 7471*b + 1<<15) >> 24)
+	}
+	return mask
+}
+
 func (m *InpaintMask) Validate() error { _, err := m.bitmap(); return err }
 func selectedMaskBounds(mask *image.Gray) image.Rectangle {
 	var selected image.Rectangle
@@ -284,6 +309,15 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 	} else {
 		region = image.Rect(0, 0, mw, mh)
 	}
+	// An unscaled RGB edit decodes as RGBA. Only check the marked
+	// spans for opacity, so a tiny selection never scans the full image.
+	// Opaque RGBA and NRGBA have identical bytes and can use draw's row copy.
+	var view *image.NRGBA
+	if _, ok := dst.(*image.NRGBA); ok {
+		if src, ok := edited.(*image.RGBA); ok {
+			view = &image.NRGBA{Pix: src.Pix, Stride: src.Stride, Rect: src.Rect}
+		}
+	}
 	for y := region.Min.Y; y < region.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -304,7 +338,14 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 				end = x + gap
 			}
 			rect := image.Rect(maskEdge(x, mw, b.Dx()), y0, maskEdge(end, mw, b.Dx()), y1).Add(b.Min)
-			draw.Draw(dst, rect, edited, rect.Min, draw.Src)
+			src := edited
+			if view != nil && !rect.Empty() {
+				span := image.NRGBA{Pix: view.Pix[view.PixOffset(rect.Min.X, rect.Min.Y):], Stride: view.Stride, Rect: rect}
+				if span.Opaque() {
+					src = view
+				}
+			}
+			draw.Draw(dst, rect, src, rect.Min, draw.Src)
 			x = end
 		}
 	}

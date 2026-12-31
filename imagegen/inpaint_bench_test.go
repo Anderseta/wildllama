@@ -12,6 +12,47 @@ import (
 	"testing"
 )
 
+func BenchmarkInpaintColorMask(b *testing.B) {
+	for _, name := range []string{"RGB", "RGBA"} {
+		b.Run(name, func(b *testing.B) {
+			img := image.NewNRGBA(image.Rect(0, 0, 1024, 768))
+			if name == "RGB" {
+				draw.Draw(img, img.Bounds(), image.Black, image.Point{}, draw.Src)
+			}
+			draw.Draw(img, image.Rect(127, 193, 749, 507), image.White, image.Point{}, draw.Src)
+			var buf bytes.Buffer
+			if err := png.Encode(&buf, img); err != nil {
+				b.Fatal(err)
+			}
+			mask := InpaintMask{AssetID: "fixture", PNG: base64.StdEncoding.EncodeToString(buf.Bytes())}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := mask.bitmap(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkInpaintSameSizeOverlay(b *testing.B) {
+	dst := image.NewNRGBA(image.Rect(0, 0, 1024, 768))
+	edit := image.NewRGBA(dst.Bounds())
+	draw.Draw(edit, edit.Bounds(), image.White, image.Point{}, draw.Src)
+	for _, side := range []int{32, 512} {
+		mask := image.NewGray(dst.Bounds())
+		draw.Draw(mask, image.Rect(127, 123, 127+side, 123+side), image.White, image.Point{}, draw.Src)
+		b.Run(image.Pt(side, side).String(), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := overlayInpaint(b.Context(), dst, edit, mask); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // A small selection gets a native-resolution crop with extra context.
 func BenchmarkInpaintNativeCrop(b *testing.B) {
 	dst := image.NewNRGBA(image.Rect(0, 0, 1024, 768))

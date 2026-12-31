@@ -136,6 +136,59 @@ func encodedInpaintPNG(t *testing.T, img image.Image) []byte {
 	return buf.Bytes()
 }
 
+func TestInpaintColorMaskMatchesGray(t *testing.T) {
+	for _, transparent := range []bool{false, true} {
+		src := image.NewNRGBA(image.Rect(0, 0, 256, 256))
+		for y := range 256 {
+			for x := range 256 {
+				alpha := byte(255)
+				if transparent {
+					alpha = byte(y)
+				}
+				src.SetNRGBA(x, y, color.NRGBA{R: byte(x), G: byte(x + 3*y), B: byte(x ^ y), A: alpha})
+			}
+		}
+		want := image.NewGray(src.Bounds())
+		draw.Draw(want, want.Bounds(), src, image.Point{}, draw.Src)
+		for i, v := range want.Pix {
+			if v < 128 {
+				want.Pix[i] = 0
+			} else {
+				want.Pix[i] = 255
+			}
+		}
+		mask := InpaintMask{AssetID: "source", PNG: base64.StdEncoding.EncodeToString(encodedInpaintPNG(t, src))}
+		got, err := mask.bitmap()
+		if err != nil || !bytes.Equal(got.Pix, want.Pix) {
+			t.Fatalf("color threshold mismatch (transparent=%v): %v", transparent, err)
+		}
+	}
+}
+
+func TestInpaintSameSizeRGBASpans(t *testing.T) {
+	b := image.Rect(3, 5, 34, 22)
+	src := image.NewRGBA(b.Inset(-2)).SubImage(b).(*image.RGBA)
+	draw.Draw(src, b, image.NewUniform(color.RGBA{R: 201, G: 69, B: 199, A: 255}), image.Point{}, draw.Src)
+	src.SetRGBA(17, 9, color.RGBA{R: 71, G: 32, B: 21, A: 97})
+	mask := image.NewGray(image.Rect(0, 0, 11, 4))
+	for _, area := range []image.Rectangle{image.Rect(0, 0, 2, 4), image.Rect(4, 0, 11, 4)} {
+		draw.Draw(mask, area, image.White, image.Point{}, draw.Src)
+	}
+	want := image.NewNRGBA(b)
+	got := image.NewNRGBA(b)
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			if mask.GrayAt((2*x+1)*11/(2*b.Dx()), (2*y+1)*4/(2*b.Dy())).Y == 255 {
+				p := b.Min.Add(image.Pt(x, y))
+				want.SetRGBA64(p.X, p.Y, src.RGBA64At(p.X, p.Y))
+			}
+		}
+	}
+	if err := overlayInpaint(t.Context(), got, src, mask); err != nil || !bytes.Equal(got.Pix, want.Pix) {
+		t.Fatalf("same-size masked copy differs from RGBA conversion: %v", err)
+	}
+}
+
 func TestUncroppedInpaintReductionPreservesTinySelection(t *testing.T) {
 	// Neither mark is a nearest-neighbor sample on the reduced work canvas.
 	mask := image.NewGray(image.Rect(0, 0, 128, 128))
