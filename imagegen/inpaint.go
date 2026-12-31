@@ -323,7 +323,11 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 		if !rect.In(crop) || !crop.In(b) {
 			return errors.New("inpaint crop no longer matches the reference")
 		}
-		edited = inpaintCropPixels(edited, crop, rect)
+		var err error
+		edited, err = inpaintCropPixels(ctx, edited, crop, rect)
+		if err != nil {
+			return err
+		}
 	} else {
 		region = image.Rect(0, 0, mw, mh)
 	}
@@ -370,7 +374,7 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 	return ctx.Err()
 }
 
-func inpaintCropPixels(edited image.Image, crop, rect image.Rectangle) image.Image {
+func inpaintCropPixels(ctx context.Context, edited image.Image, crop, rect image.Rectangle) (image.Image, error) {
 	src := edited.Bounds()
 	if src.Size() == crop.Size() {
 		// An unscaled, opaque edit needs only a translated view. Check
@@ -387,19 +391,25 @@ func inpaintCropPixels(edited image.Image, crop, rect image.Rectangle) image.Ima
 		if view.Pix != nil {
 			selection := view.SubImage(rect).(*image.NRGBA)
 			if selection.Opaque() {
-				return selection
+				return selection, nil
 			}
 		}
 	}
-	// BiLinear sizes its horizontal pass for the entire transform,
-	// even when the writable destination covers only the mask.
+	// The runner's 8-bit PNGs can be resized directly from their scanlines.
+	// Retain the general scaler for other color models.
+	switch img := edited.(type) {
+	case *image.RGBA:
+		return scaleInpaintRegion(ctx, inpaintRaster{img.Pix, img.Stride, src.Size(), false}, crop, rect)
+	case *image.NRGBA:
+		return scaleInpaintRegion(ctx, inpaintRaster{img.Pix, img.Stride, src.Size(), true}, crop, rect)
+	}
 	scaled := image.NewNRGBA(rect)
 	dx0, dx1, sx0, sx1 := inpaintScaleAxis(crop.Dx(), src.Dx(), rect.Min.X-crop.Min.X, rect.Max.X-crop.Min.X)
 	dy0, dy1, sy0, sy1 := inpaintScaleAxis(crop.Dy(), src.Dy(), rect.Min.Y-crop.Min.Y, rect.Max.Y-crop.Min.Y)
 	dr := image.Rect(dx0, dy0, dx1, dy1).Add(crop.Min)
 	sr := image.Rect(sx0, sy0, sx1, sy1).Add(src.Min)
 	xdraw.BiLinear.Scale(scaled, dr, edited, sr, draw.Src, nil)
-	return scaled
+	return scaled, nil
 }
 
 // Clip to whole periods of the original pixel ratio, with one period of

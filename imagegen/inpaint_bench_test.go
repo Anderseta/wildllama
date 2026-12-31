@@ -3,6 +3,7 @@ package imagegen
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -185,6 +186,54 @@ func BenchmarkFinalizeInpaint(b *testing.B) {
 					b.Fatal(err)
 				}
 				if _, err := composeInpaint(b.Context(), bitmap, source, decoded, out, image.Rectangle{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// A non-integer scale at a far corner previously expanded the horizontal
+// scratch image to the full width, even for a small localized selection.
+func BenchmarkInpaintRegion(b *testing.B) {
+	bounds := image.Rect(0, 0, 769, 513)
+	edit := image.NewRGBA(image.Rect(0, 0, 512, 384))
+	draw.Draw(edit, edit.Bounds(), image.White, image.Point{}, draw.Src)
+	for _, tc := range []struct {
+		name string
+		rect image.Rectangle
+	}{
+		{"corner", image.Rect(705, 449, 769, 513)},
+		{"full", bounds},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			dst := image.NewNRGBA(bounds)
+			mask := image.NewGray(bounds)
+			draw.Draw(mask, tc.rect, image.White, image.Point{}, draw.Src)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := overlayInpaint(b.Context(), dst, edit, mask); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkInpaintDownscale(b *testing.B) {
+	src := image.NewNRGBA(image.Rect(0, 0, 1280, 960))
+	for i := range src.Pix {
+		src.Pix[i] = byte(i*31 + i/73)
+	}
+	for _, w := range []int{639, 151} {
+		b.Run(fmt.Sprint(w), func(b *testing.B) {
+			rect := image.Rect(0, 0, w, w*3/4)
+			dst := image.NewNRGBA(rect)
+			mask := image.NewGray(rect)
+			draw.Draw(mask, rect, image.White, image.Point{}, draw.Src)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := overlayInpaint(b.Context(), dst, src, mask); err != nil {
 					b.Fatal(err)
 				}
 			}
