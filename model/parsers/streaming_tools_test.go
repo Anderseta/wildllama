@@ -179,13 +179,14 @@ func TestReasoningDeltasAroundTags(t *testing.T) {
 }
 
 func BenchmarkReasoningStream(b *testing.B) {
-	for _, name := range []string{"glm-4.7", "nemotron-3-nano"} {
+	enabled := &api.ThinkValue{Value: true}
+	for _, name := range []string{"glm-4.7", "nemotron-3-nano", "deepseek3", "cogito"} {
 		b.Run(name+"/text", func(b *testing.B) {
 			p := ParserForName(name)
 			chunks := []string{"a", " small", " step", " ", "🌍", "\n"}
 			b.ReportAllocs()
 			for b.Loop() {
-				p.Init(nil, nil, nil)
+				p.Init(nil, nil, enabled)
 				n := 0
 				for range 128 {
 					for _, chunk := range chunks {
@@ -203,7 +204,7 @@ func BenchmarkReasoningStream(b *testing.B) {
 			p := ParserForName(name)
 			b.ReportAllocs()
 			for b.Loop() {
-				p.Init(nil, nil, nil)
+				p.Init(nil, nil, enabled)
 				p.Add("begin", false)
 				for range 512 {
 					p.Add("    ", false)
@@ -523,6 +524,79 @@ func TestNestedToolDelimitersAndReuse(t *testing.T) {
 			c, _, _, _ := p.Add("after", true)
 			if result.String() != f.visibleOutput || c != "after" {
 				t.Fatalf("tool output or trailing text: %q, %q", result.String(), c)
+			}
+		})
+	}
+}
+
+func TestNestedToolsAfterThinkingAtEverySplit(t *testing.T) {
+	for _, f := range nestedTools {
+		t.Run(f.parser, func(t *testing.T) {
+			p := ParserForName(f.parser)
+			value := "ação " + deepseekToolCallsEndTag + " 🌍 " + deepseekToolCallEndTag
+			item := f.callOpen + value + f.callArgsEnd + deepseekToolCallEndTag
+			batch := deepseekToolCallsBeginTag + item + "\n" + item + deepseekToolCallsEndTag
+			input := "why\u2003</think>first" + batch + f.outputsOpen + "result" + f.outputsClose + "next" + batch + "end<"
+			for i := 0; i <= len(input); i++ {
+				p.Init(nil, nil, &api.ThinkValue{Value: true})
+				var text, thought string
+				var calls []api.ToolCall
+				for j, part := range []string{input[:i], input[i:], ""} {
+					c, th, got, err := p.Add(part, j == 2)
+					if err != nil {
+						t.Fatalf("split %d: %v", i, err)
+					}
+					text += c
+					thought += th
+					calls = append(calls, got...)
+				}
+				if text != "first"+f.visibleOutput+"nextend<" || thought != "why" || len(calls) != 4 {
+					t.Fatalf("split %d: %q/%q, %d calls", i, text, thought, len(calls))
+				}
+				for j, call := range calls {
+					v, _ := call.Function.Arguments.Get("value")
+					if call.Function.Name != "write" || call.Function.Index != j || v != value {
+						t.Fatalf("split %d, call %d: %+v", i, j, call)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestNestedReasoningWhitespace(t *testing.T) {
+	for _, f := range nestedTools {
+		t.Run(f.parser, func(t *testing.T) {
+			p := ParserForName(f.parser)
+			p.Init(nil, nil, &api.ThinkValue{Value: true})
+			steps := []struct{ chunk, want string }{
+				{"begin ", "begin"}, {"\t", ""}, {"\u2003", ""}, {"", ""},
+				{"step\n", " \t\u2003step"}, {"</thi", ""}, {"s", "\n</this"},
+				{"last ", "last"},
+			}
+			for i, step := range steps {
+				c, th, calls, err := p.Add(step.chunk, i == len(steps)-1)
+				if c != "" || th != step.want || len(calls) != 0 || err != nil {
+					t.Fatalf("step %d: got %q/%q, %v, %v", i, c, th, calls, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkNestedToolBatch(b *testing.B) {
+	for _, f := range nestedTools {
+		b.Run(f.parser, func(b *testing.B) {
+			item := f.callOpen + strings.Repeat("abcd", 256) + f.callArgsEnd + deepseekToolCallEndTag
+			input := deepseekToolCallsBeginTag + strings.Repeat(item+"\n", 32) + deepseekToolCallsEndTag
+			p := ParserForName(f.parser)
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(nil, nil, nil)
+				c, th, calls, err := p.Add(input, true)
+				if err != nil || c != "" || th != "" || len(calls) != 32 {
+					b.Fatalf("%q/%q, %d calls, %v", c, th, len(calls), err)
+				}
 			}
 		})
 	}

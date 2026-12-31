@@ -105,189 +105,105 @@ func (p *CogitoParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVal
 	return tools
 }
 
-type cogitoEvent interface {
-	isCogitoEvent()
-}
-
-type cogitoEventThinkingContent struct {
-	content string
-}
-
-type cogitoEventContent struct {
-	content string
-}
-
-type cogitoEventToolCall struct {
-	toolCall api.ToolCall
-}
-
-func (cogitoEventThinkingContent) isCogitoEvent() {}
-func (cogitoEventContent) isCogitoEvent()         {}
-func (cogitoEventToolCall) isCogitoEvent()        {}
-
 func (p *CogitoParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
+	if s == "" && !done {
+		return "", "", nil, nil
+	}
+	switch p.state {
+	case CogitoCollectingThinking:
+		if text, ok := splitQwenTextDelta(&p.buffer, s, false); ok {
+			return "", text, nil, nil
+		}
+	case CogitoCollectingContent:
+		if p.buffer.Len() == 0 && strings.IndexByte(s, '<') < 0 {
+			return s, "", nil, nil
+		}
+	}
 	waiting := !done && (p.state == CogitoCollectingToolCalls || p.state == CogitoCollectingToolOutput)
 	if appendToolDelta(&p.buffer, s, waiting, nestedToolEndSuffix) {
 		return "", "", nil, nil
 	}
-	events := p.parseEvents(done)
 
-	var toolCalls []api.ToolCall
-	var contentSb strings.Builder
-	var thinkingSb strings.Builder
-	for _, event := range events {
-		switch event := event.(type) {
-		case cogitoEventToolCall:
-			toolCalls = append(toolCalls, event.toolCall)
-		case cogitoEventThinkingContent:
-			thinkingSb.WriteString(event.content)
-		case cogitoEventContent:
-			contentSb.WriteString(event.content)
-		}
-	}
-
-	for i := range toolCalls {
-		toolCalls[i].Function.Index = p.callIndex
-		p.callIndex++
-	}
-
-	return contentSb.String(), thinkingSb.String(), toolCalls, nil
-}
-
-func (p *CogitoParser) parseEvents(done bool) []cogitoEvent {
-	var all []cogitoEvent
-
-	keepLooping := true
-	for keepLooping {
-		var events []cogitoEvent
-		events, keepLooping = p.eat(done)
-		if len(events) > 0 {
-			all = append(all, events...)
-		}
-	}
-
-	return all
-}
-
-func (p *CogitoParser) eat(done bool) ([]cogitoEvent, bool) {
-	var events []cogitoEvent
-	bufStr := p.buffer.String()
-	if bufStr == "" {
-		return events, false
-	}
-
-	switch p.state {
-	case CogitoCollectingThinking:
-		if strings.Contains(bufStr, cogitoThinkingCloseTag) { // thinking[</think>] -> content
-			split := strings.SplitN(bufStr, cogitoThinkingCloseTag, 2)
-			thinking := split[0]
-			thinking = strings.TrimRightFunc(thinking, unicode.IsSpace)
-
-			remaining := split[1]
-			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+	var text strings.Builder
+	remaining := p.buffer.String()
+parse:
+	for remaining != "" {
+		switch p.state {
+		case CogitoCollectingThinking:
+			var closed bool
+			thinking, closed = takeNestedThinking(&remaining, cogitoThinkingCloseTag)
+			if !closed {
+				break parse
+			}
 			p.state = CogitoCollectingContent
 
-			if len(thinking) > 0 {
-				events = append(events, cogitoEventThinkingContent{content: thinking})
+		case CogitoCollectingContent:
+			part, tag := takeNestedToolContent(&remaining, cogitoToolCallsBeginTag, cogitoToolOutputsBeginTag, done)
+			switch tag {
+			case cogitoToolCallsBeginTag:
+				p.state = CogitoCollectingToolCalls
+			case cogitoToolOutputsBeginTag:
+				p.state = CogitoCollectingToolOutput
 			}
-			return events, true
-		} else if overlapLen := overlap(bufStr, cogitoThinkingCloseTag); overlapLen > 0 { // partial </think>
-			beforePartialTag := bufStr[:len(bufStr)-overlapLen]
-			trailingLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingLen
-
-			unambiguous := bufStr[:ambiguousStart]
-			ambiguous := bufStr[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, cogitoEventThinkingContent{content: unambiguous})
+			if tag != "" {
+				part = strings.TrimRightFunc(part, unicode.IsSpace)
 			}
-			return events, false
-		} else { // otherwise its thinking content
-			whitespaceLen := trailingWhitespaceLen(bufStr)
-			ambiguousStart := len(bufStr) - whitespaceLen
-
-			unambiguous := bufStr[:ambiguousStart]
-			ambiguous := bufStr[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, cogitoEventThinkingContent{content: unambiguous})
+			text.WriteString(part)
+			if tag == "" {
+				break parse
 			}
-			return events, false
-		}
 
-	case CogitoCollectingContent:
-		content, tag := takeNestedToolContent(&p.buffer, cogitoToolCallsBeginTag, cogitoToolOutputsBeginTag, done)
-		switch tag {
-		case cogitoToolCallsBeginTag:
-			p.state = CogitoCollectingToolCalls
-		case cogitoToolOutputsBeginTag:
-			p.state = CogitoCollectingToolOutput
-		}
-		if tag != "" {
-			content = strings.TrimRightFunc(content, unicode.IsSpace)
-		}
-		if content != "" {
-			events = append(events, cogitoEventContent{content: content})
-		}
-		return events, tag != ""
-
-	case CogitoCollectingToolCalls:
-		item, found, closed := takeNestedCall(&p.buffer, &p.callScan)
-		if found {
-			toolCall, err := p.parseToolCallContent(item)
+		case CogitoCollectingToolCalls:
+			item, found, closed := takeNestedCall(&remaining, &p.callScan)
+			if closed {
+				p.state = CogitoCollectingContent
+				continue
+			}
+			if !found {
+				break parse
+			}
+			call, err := p.parseToolCallContent(item)
 			if err != nil {
 				slog.Warn("cogito tool call parsing failed", "error", err)
-				return events, true
+				continue
 			}
-			events = append(events, cogitoEventToolCall{toolCall: toolCall})
-			return events, true
-		}
+			call.Function.Index = p.callIndex
+			p.callIndex++
+			calls = append(calls, call)
 
-		if closed {
-			p.state = CogitoCollectingContent
-			return events, true
-		}
-
-		return events, false
-
-	case CogitoCollectingToolOutput:
-		// Output items are hidden. Discard complete ones incrementally
-		// without crossing the end of this output block.
-		block, after, complete := strings.Cut(bufStr, cogitoToolOutputsEndTag)
-		if complete {
-			p.buffer.Reset()
-			p.buffer.WriteString(strings.TrimLeftFunc(after, unicode.IsSpace))
-			p.state = CogitoCollectingContent
-			return events, true
-		}
-		if _, body, ok := strings.Cut(block, cogitoToolOutputBeginTag); ok {
-			if _, rest, ok := strings.Cut(body, cogitoToolOutputEndTag); ok {
-				p.buffer.Reset()
-				p.buffer.WriteString(strings.TrimLeftFunc(rest, unicode.IsSpace))
-				return events, true
+		case CogitoCollectingToolOutput:
+			// Cogito hides outputs. Discard complete items incrementally
+			// without crossing the end of the current output block.
+			if _, after, ok := strings.Cut(remaining, cogitoToolOutputsEndTag); ok {
+				remaining = strings.TrimLeftFunc(after, unicode.IsSpace)
+				p.state = CogitoCollectingContent
+				continue
 			}
-		}
+			_, body, ok := strings.Cut(remaining, cogitoToolOutputBeginTag)
+			if !ok {
+				break parse
+			}
+			_, after, ok := strings.Cut(body, cogitoToolOutputEndTag)
+			if !ok {
+				break parse
+			}
+			remaining = strings.TrimLeftFunc(after, unicode.IsSpace)
 
-		return events, false
+		default:
+			panic("unreachable")
+		}
 	}
-
-	return events, false
+	keepParserSuffix(&p.buffer, remaining)
+	return text.String(), thinking, calls, nil
 }
 
 func (p *CogitoParser) parseToolCallContent(content string) (api.ToolCall, error) {
 	// Expected format: function<｜tool▁sep｜>tool_name\n```json\n{args}\n```
-	parts := strings.SplitN(content, cogitoToolSepTag, 2)
-	if len(parts) < 2 {
+	_, nameAndArgs, ok := strings.Cut(content, cogitoToolSepTag)
+	if !ok {
 		return api.ToolCall{}, errors.New("invalid format")
 	}
-	nameAndArgs := parts[1]
 
 	jsonStart := strings.Index(nameAndArgs, "\n```json\n")
 	if jsonStart == -1 {
@@ -309,7 +225,7 @@ func (p *CogitoParser) parseToolCallContent(content string) (api.ToolCall, error
 
 	return api.ToolCall{
 		Function: api.ToolCallFunction{
-			Name:      toolName,
+			Name:      strings.Clone(toolName),
 			Arguments: args,
 		},
 	}, nil
