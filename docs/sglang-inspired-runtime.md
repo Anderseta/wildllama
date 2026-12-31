@@ -292,6 +292,41 @@ These benchmarks measure host processing in isolation. They exclude inference.
 go test -run '^$' -bench 'Benchmark(ClientNativeDeltas|ClientTextOperation|StreamTextDeltas|NativeInterleavedTokenPrefixes|PromptParallelToolBoundaries|QwenToolBatch)$' -benchmem ./server ./llm ./model/parsers ./api
 ```
 
+## Multimodal history, log probabilities and embedding requests
+
+* SGLang [finds the relevant range of media spans](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/managers/mm_schedule.py#L1435-L1463)
+  before processing groups. For reviewed multimodal chat templates,
+  WildLlama checks the first legal cut, then probes the shortest history
+  of each remaining fixed-media interval. An over-budget minimum rules
+  out that interval. Search never crosses an image renumbering boundary.
+* Following [SGLang's raw probability handling](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/entrypoints/openai/serving_chat.py#L5004-L5068),
+  compact single-token replies preserve the actual token bytes independently
+  of their display text. Up to 20 alternatives fit the specialized reader.
+  Unsupported shapes and invalid fields still go through the JSON decoder.
+* The [Qwen detector](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/function_call/qwen4_detector.py#L398-L436)
+  distinguishes nested examples from actual arguments. The local Qwen Coder
+  parser tracks parameter depth and copies literal examples directly. The
+  XML decoder handles ambiguous input with the original rules.
+* Inspired by [deduplicating pending encodes](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/managers/mm_schedule.py#L863-L946)
+  and [admitting on reuse](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/multimodal/cache/preprocess_cache.py#L425-L447),
+  single-slot embedding requests can reuse truncated rows across tokenizer
+  windows after an exact repetition. Up to eight source indices share a
+  16,384-ID budget. Parallel runners can look up additional prefixes inside
+  one 64-row window with up to 256 KiB of extra decoded text. Reuse always
+  checks the full retained IDs. Raw inputs that fit, media, ordering,
+  per-path usage accounting and independent output vectors are preserved.
+  No cache survives a request.
+* The [OpenAI binary embedding layout](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/entrypoints/openai/serving_embedding.py#L268-L279)
+  already matches native float32 storage on little-endian hosts. Base64
+  encoding can read those bytes synchronously without a staging copy.
+  Other hosts retain explicit little-endian packing.
+
+Measure these CPU paths separately from inference with synthetic inputs.
+
+```sh
+go test -run '^$' -bench 'Benchmark(PromptMediaWindowEdges|NativeStreamLogprobs|QwenEmbeddedToolText|EmbeddingSinglePrefix|EmbeddingPrefixWindow|FloatsToBase64)$' -benchmem ./server ./llm ./model/parsers ./openai
+```
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
