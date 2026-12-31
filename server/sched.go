@@ -2262,6 +2262,7 @@ func (s *Scheduler) updateFreeSpace(ctx, requestCtx context.Context, allGpus []m
 // TODO consolidate sched_types.go
 type runnerRef struct {
 	activity     *runnerActivityEntry // immutable; readable without the load/unload lock
+	health       runnerHealth
 	lastUsed     time.Time
 	loadDuration time.Duration
 	useCount     uint64
@@ -2340,7 +2341,7 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool 
 	// proceed while it waits; validate again before granting a reference.
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if llama.Ping(ctx) != nil || !runner.refMu.lockContext(ctx, ctx) {
+	if !runner.health.check(ctx, llama) || !runner.refMu.lockContext(ctx, ctx) {
 		return true
 	}
 	defer runner.refMu.Unlock()
