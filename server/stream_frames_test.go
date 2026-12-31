@@ -137,7 +137,7 @@ func (w *textDeltaSink) Write(data []byte) (int, error) {
 
 func BenchmarkStreamTextDeltas(b *testing.B) {
 	gin.SetMode(gin.TestMode)
-	for _, kind := range []string{"chat", "generate", "mixed"} {
+	for _, kind := range []string{"chat", "generate", "mixed", "code", "long-model"} {
 		b.Run(kind, func(b *testing.B) {
 			const count = 512
 			frames := make([]any, count)
@@ -148,6 +148,12 @@ func BenchmarkStreamTextDeltas(b *testing.B) {
 					continue
 				}
 				r := &api.ChatResponse{Model: "fixture", CreatedAt: at, Message: api.Message{Role: "assistant", Content: "word"}}
+				if kind == "long-model" {
+					r.Model = "huggingface.co/author/" + strings.Repeat("long-name-", 8) + "gguf:q4_k_m"
+				}
+				if kind == "code" {
+					r.Message.Content = []string{"\t", "if a < b && c > d", " {\n", "\t\t", `fmt.Println("ok")`, "\n", "}\n"}[i%7]
+				}
 				if kind == "mixed" {
 					switch i % 4 {
 					case 0:

@@ -8,9 +8,11 @@ import (
 )
 
 // The native chat and generate producers lend the HTTP consumer a pointer
-// for each token. Keep one bounded buffer per stream for plain text deltas.
-// Return nil to leave escaping, diagnostics and full responses to encoding/json.
+// for each token. Keep one bounded buffer per stream for short text and
+// code fragments. Leave diagnostics and full responses to encoding/json.
 type streamTextEncoder struct {
+	// Retain just the encoded header through the opening timestamp quote.
+	// It owns the model bytes without borrowing the request or response.
 	buf []byte
 }
 
@@ -43,16 +45,30 @@ func (e *streamTextEncoder) encode(frame any) []byte {
 	}
 
 	n := len(model) + len(content) + len(thinking)
-	if n > 2048 || !jsontext.Plain(model) || !jsontext.Plain(content) || !jsontext.Plain(thinking) {
+	if n > 2048 {
 		return nil
 	}
+	// Even a six-byte JSON escape for every input byte must fit the
+	// existing 2048-byte payload budget. Long plain text still fits.
+	plain := jsontext.Plain(content) && jsontext.Plain(thinking)
+	if !plain && len(model)+6*(len(content)+len(thinking)) > 2048 {
+		return nil
+	}
+	const prefix = `{"model":"`
+	const date = `","created_at":"`
+	end := len(prefix) + len(model)
 	if cap(e.buf) < n+160 {
 		e.buf = make([]byte, 0, max(256, n+160))
 	}
-	b := append(e.buf[:0], `{"model":"`...)
-	b = append(b, model...)
-	b = append(b, `","created_at":"`...)
-	b, err := at.AppendText(b)
+	if len(e.buf) != end+len(date) || string(e.buf[len(prefix):end]) != model {
+		if !jsontext.Plain(model) {
+			return nil
+		}
+		e.buf = append(e.buf[:0], prefix...)
+		e.buf = append(e.buf, model...)
+		e.buf = append(e.buf, date...)
+	}
+	b, err := at.AppendText(e.buf)
 	if err != nil {
 		return nil
 	}
@@ -61,16 +77,28 @@ func (e *streamTextEncoder) encode(frame any) []byte {
 	} else {
 		b = append(b, `","response":"`...)
 	}
-	b = append(b, content...)
+	if plain {
+		b = append(b, content...)
+	} else {
+		b = jsontext.AppendEscaped(b, content)
+	}
 	if thinking != "" {
 		b = append(b, `","thinking":"`...)
-		b = append(b, thinking...)
+		if plain {
+			b = append(b, thinking...)
+		} else {
+			b = jsontext.AppendEscaped(b, thinking)
+		}
 	}
 	b = append(b, '"')
 	if chat {
 		b = append(b, '}')
 	}
-	return append(b, ",\"done\":false}\n"...)
+	b = append(b, ",\"done\":false}\n"...)
+	if cap(b) <= 2048+160 {
+		e.buf = b[:end+len(date)]
+	}
+	return b
 }
 
 func emptyStreamMetrics(m *api.Metrics) bool {
