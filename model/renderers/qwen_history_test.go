@@ -46,8 +46,15 @@ func TestQwen3CoderAdditionalKeysPreserveNumbersAndOrder(t *testing.T) {
 		Required: []string{"id"},
 	}
 	const want = "\n<items>{\"type\":\"integer\"}</items>\n<enum>[9007199254740993]</enum>\n<required>[\"id\"]</required>"
+	properties := testPropsMap(map[string]api.ToolProperty{"value": prop})
+	tools := []api.Tool{{Function: api.ToolFunction{Parameters: api.ToolFunctionParameters{Properties: properties}}}}
 	for range 10 {
-		if got := renderAdditionalKeys(prop, map[string]bool{"type": true}); got != want {
+		prompt, err := (&Qwen3CoderRenderer{}).Render(nil, tools, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, after, _ := strings.Cut(prompt, "<type>array</type>")
+		if got, _, ok := strings.Cut(after, "\n</parameter>"); !ok || got != want {
 			t.Fatalf("got %q, want %q", got, want)
 		}
 	}

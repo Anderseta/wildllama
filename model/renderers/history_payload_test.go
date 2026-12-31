@@ -24,10 +24,92 @@ func TestQwenCoderSimpleSchemaMatchesGeneric(t *testing.T) {
 		return got
 	}
 	for _, required := range [][]string{nil, {}, {"file", "a\nb", "<&>\"ç"}} {
-		// Null keys require the generic path but are skipped in its output.
+		// Explicit JSON nulls and omitted fields have identical output.
 		if got, want := render(required, nil), render(required, json.RawMessage("null")); got != want {
 			t.Fatalf("different prompt for required %q\n%s\nwant\n%s", required, got, want)
 		}
+	}
+}
+
+func TestQwenCoderNestedSchema(t *testing.T) {
+	nested := api.NewToolPropertiesMap()
+	nested.Set("z", api.ToolProperty{Type: api.PropertyType{"string"}, Description: "a<&b"})
+	nested.Set("a", api.ToolProperty{Type: api.PropertyType{"integer"}})
+	prop := api.ToolProperty{
+		AnyOf:       []api.ToolProperty{{Type: api.PropertyType{"object"}}, {Type: api.PropertyType{"null"}}},
+		Description: "value <&>",
+		Items:       json.RawMessage("\"<item>\\n\""),
+		Enum:        []any{json.Number("9007199254740993"), nil},
+		Properties:  nested, Required: []string{"a", "z"},
+	}
+	props := api.NewToolPropertiesMap()
+	props.Set("data", prop)
+	params := api.ToolFunctionParameters{
+		Properties: props, Required: []string{"data"},
+		Defs: map[string]any{"value": nested}, Items: "name & path",
+	}
+	tools := []api.Tool{{Function: api.ToolFunction{Parameters: params}}}
+	prompt, err := (&Qwen3CoderRenderer{}).Render(nil, tools, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const object = `{"z":{"type":"string","description":"a\u003c\u0026b"},"a":{"type":"integer"}}`
+	want := "<parameters>\n<parameter>\n<name>data</name>\n<description>value <&></description>" +
+		"\n<anyOf>[{\"type\":\"object\"},{\"type\":\"null\"}]</anyOf>" +
+		"\n<items><item>\n</items>\n<enum>[9007199254740993,null]</enum>" +
+		"\n<properties>" + object + "</properties>\n<required>[\"a\",\"z\"]</required>\n</parameter>" +
+		"\n<$defs>{\"value\":" + object + "}</$defs>\n<items>name & path</items>" +
+		"\n<required>[\"data\"]</required>\n</parameters>"
+	if !strings.Contains(prompt, want) {
+		t.Fatalf("missing ordered schema %q in %q", want, prompt)
+	}
+}
+
+func TestQwenCoderUnencodableSchema(t *testing.T) {
+	props := api.NewToolPropertiesMap()
+	props.Set("bad", api.ToolProperty{Items: "omit", Enum: []any{make(chan int)}, Required: []string{"x"}})
+	props.Set("good", api.ToolProperty{Enum: []any{"keep"}})
+	params := api.ToolFunctionParameters{Properties: props, Defs: "omit", Required: []string{"good"}}
+	tools := []api.Tool{{Function: api.ToolFunction{Parameters: params}}}
+	prompt, err := (&Qwen3CoderRenderer{}).Render(nil, tools, nil)
+	want := "<parameters>\n<parameter>\n<name>bad</name>\n</parameter>" +
+		"\n<parameter>\n<name>good</name>\n<enum>[\"keep\"]</enum>\n</parameter>\n</parameters>"
+	if err != nil || !strings.Contains(prompt, want) {
+		t.Fatalf("unexpected schema for invalid enum: %q, %v", prompt, err)
+	}
+}
+
+func BenchmarkQwen3CoderToolSchemas(b *testing.B) {
+	for _, kind := range []string{"enum", "nested"} {
+		b.Run(kind, func(b *testing.B) {
+			tools := make([]api.Tool, 32)
+			for i := range tools {
+				props := api.NewToolPropertiesMap()
+				for j := range 8 {
+					prop := api.ToolProperty{
+						Type: api.PropertyType{"string"}, Description: "Choose a supported file format.",
+						Enum: []any{"csv", "json", "xml"},
+					}
+					if kind == "nested" {
+						prop = api.ToolProperty{
+							Type: api.PropertyType{"object"}, Description: "File settings.",
+							Properties: testPropsMap(map[string]api.ToolProperty{"format": prop}),
+							Required:   []string{"format"},
+						}
+					}
+					props.Set(fmt.Sprintf("arg%d", j), prop)
+				}
+				tools[i].Function = api.ToolFunction{Name: fmt.Sprintf("tool%d", i),
+					Parameters: api.ToolFunctionParameters{Type: "object", Properties: props, Required: []string{"arg1"}}}
+			}
+			r := &Qwen3CoderRenderer{}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := r.Render(nil, tools, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

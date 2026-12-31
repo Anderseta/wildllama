@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/internal/orderedmap"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -20,41 +19,57 @@ func (r *Qwen3CoderRenderer) LeadingBOS() string {
 	return ""
 }
 
-// renderAdditionalKeys renders all JSON fields except the ones in handledKeys
-// This follows the same approach from the reference implementation, which gives
-// a particular key ordering
-func renderAdditionalKeys(obj any, handledKeys map[string]bool) string {
-	data, err := json.Marshal(obj)
+// Encode only the fields emitted as XML, in the order declared by the API.
+// Stage them together so a failed encoding still omits all extra fields
+// of that object, as when marshaling the entire schema.
+type coderSchemaFields struct {
+	strings.Builder
+	failed bool
+}
+
+func (f *coderSchemaFields) add(key string, value any) {
+	if f.failed || value == nil {
+		return
+	}
+	data, err := json.Marshal(value)
 	if err != nil {
-		return ""
+		f.failed = true
+		return
 	}
-
-	// Keep schema order and the original numeric literals in nested values.
-	var m orderedmap.Map[string, json.RawMessage]
-	if err := json.Unmarshal(data, &m); err != nil {
-		return ""
+	if string(data) == "null" {
+		return
 	}
-
-	var sb strings.Builder
-	for key, value := range m.All() {
-		if handledKeys[key] || string(value) == "null" {
-			continue
+	f.WriteString("\n<" + key + ">")
+	if data[0] == '"' {
+		// String-valued items and definitions are raw text in this template.
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			f.failed = true
+			return
 		}
-
-		sb.WriteString("\n<" + key + ">")
-		if len(value) > 0 && value[0] == '"' {
-			var s string
-			if err := json.Unmarshal(value, &s); err != nil {
-				return ""
-			}
-			sb.WriteString(s)
-		} else {
-			sb.Write(value)
-		}
-		sb.WriteString("</" + key + ">")
+		f.WriteString(s)
+	} else {
+		f.Write(data)
 	}
+	f.WriteString("</" + key + ">")
+}
 
-	return sb.String()
+func (f *coderSchemaFields) writeTo(dst *promptBuilder, required []string) bool {
+	if f.failed {
+		return false
+	}
+	if f.Len() > 0 {
+		dst.writeContent(f.String())
+	}
+	// Both schema levels end with a string list. This cannot fail to
+	// encode and is often the only extra field, so write it directly.
+	if len(required) > 0 {
+		data, _ := json.Marshal(required)
+		dst.WriteString("\n<required>")
+		dst.Write(data)
+		dst.WriteString("</required>")
+	}
+	return true
 }
 
 type Qwen3CoderRenderer struct{}
@@ -89,14 +104,15 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 				sb.WriteString("<function>\n")
 				sb.WriteString("<name>" + tool.Function.Name + "</name>")
 				if tool.Function.Description != "" {
-					sb.WriteString("\n<description>" + tool.Function.Description + "</description>")
+					sb.WriteString("\n<description>")
+					sb.writeContent(tool.Function.Description)
+					sb.WriteString("</description>")
 				}
 				sb.WriteString("\n<parameters>")
 
-				// A scalar property's type and description are already rendered.
-				// Do not encode and parse them again just to discard both fields.
-				simpleSchema := true
-				for name, prop := range tool.Function.Parameters.Properties.All() {
+				params := tool.Function.Parameters
+				validProperties := true
+				for name, prop := range params.Properties.All() {
 					sb.WriteString("\n<parameter>")
 					sb.WriteString("\n<name>" + name + "</name>")
 
@@ -105,29 +121,36 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 					}
 
 					if prop.Description != "" {
-						sb.WriteString("\n<description>" + prop.Description + "</description>")
+						sb.WriteString("\n<description>")
+						sb.writeContent(prop.Description)
+						sb.WriteString("</description>")
 					}
 
-					if len(prop.AnyOf) > 0 || prop.Items != nil || len(prop.Enum) > 0 ||
-						prop.Properties != nil || len(prop.Required) > 0 {
-						simpleSchema = false
-						sb.writeContent(renderAdditionalKeys(prop, map[string]bool{"type": true, "description": true}))
+					var fields coderSchemaFields
+					if len(prop.AnyOf) > 0 {
+						fields.add("anyOf", prop.AnyOf)
+					}
+					fields.add("items", prop.Items)
+					if len(prop.Enum) > 0 {
+						fields.add("enum", prop.Enum)
+					}
+					if prop.Properties != nil {
+						fields.add("properties", prop.Properties)
+					}
+					if !fields.writeTo(&sb, prop.Required) {
+						validProperties = false
 					}
 
 					sb.WriteString("\n</parameter>")
 				}
 
-				params := tool.Function.Parameters
-				if simpleSchema && params.Defs == nil && params.Items == nil {
-					// In this layout the only remaining field is a string list.
-					if len(params.Required) > 0 {
-						data, _ := json.Marshal(params.Required)
-						sb.WriteString("\n<required>")
-						sb.Write(data)
-						sb.WriteString("</required>")
-					}
-				} else {
-					sb.writeContent(renderAdditionalKeys(params, map[string]bool{"type": true, "properties": true}))
+				// A bad property also prevented the enclosing parameters from
+				// encoding. Otherwise we can skip re-encoding all properties.
+				if validProperties {
+					var fields coderSchemaFields
+					fields.add("$defs", params.Defs)
+					fields.add("items", params.Items)
+					fields.writeTo(&sb, params.Required)
 				}
 
 				sb.WriteString("\n</parameters>")
