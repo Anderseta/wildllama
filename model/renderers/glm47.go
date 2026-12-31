@@ -3,7 +3,6 @@ package renderers
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
@@ -44,25 +43,11 @@ func (r *GLM47Renderer) LeadingBOS() string {
 }
 
 func (r *GLM47Renderer) Render(messages []api.Message, tools []api.Tool, thinkValue *api.ThinkValue) (string, error) {
-	var sb strings.Builder
+	var sb promptBuilder
 
 	sb.WriteString("[gMASK]<sop>")
 
-	if len(tools) > 0 {
-		sb.WriteString("<|system|>\n")
-		sb.WriteString("# Tools\n\n")
-		sb.WriteString("You may call one or more functions to assist with the user query.\n\n")
-		sb.WriteString("You are provided with function signatures within <tools></tools> XML tags:\n")
-		sb.WriteString("<tools>\n")
-		for _, tool := range tools {
-			d, _ := json.Marshal(tool)
-			sb.WriteString(formatGLM47ToolJSON(d))
-			sb.WriteString("\n")
-		}
-		sb.WriteString("</tools>\n\n")
-		sb.WriteString("For each function call, output the function name and arguments within the following XML format:\n")
-		sb.WriteString("<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>")
-	}
+	writeGLMToolHeader(&sb, tools)
 
 	think := true
 	if thinkValue != nil && !thinkValue.Bool() {
@@ -73,21 +58,23 @@ func (r *GLM47Renderer) Render(messages []api.Message, tools []api.Tool, thinkVa
 		switch message.Role {
 		case "user":
 			sb.WriteString("<|user|>")
-			sb.WriteString(message.Content)
+			sb.writeContent(message.Content)
 		case "assistant":
 			sb.WriteString("<|assistant|>")
 			if message.Thinking != "" {
-				sb.WriteString("<think>" + message.Thinking + "</think>")
+				sb.WriteString("<think>")
+				sb.writeContent(message.Thinking)
+				sb.WriteString("</think>")
 			} else {
 				sb.WriteString("</think>")
 			}
 			if message.Content != "" {
-				sb.WriteString(message.Content)
+				sb.writeContent(message.Content)
 			}
 			if len(message.ToolCalls) > 0 {
 				for _, toolCall := range message.ToolCalls {
 					sb.WriteString("<tool_call>" + toolCall.Function.Name)
-					sb.WriteString(renderGLM47ToolArguments(toolCall.Function.Arguments))
+					writeGLMToolArguments(&sb, toolCall.Function.Arguments)
 					sb.WriteString("</tool_call>")
 				}
 			}
@@ -96,11 +83,11 @@ func (r *GLM47Renderer) Render(messages []api.Message, tools []api.Tool, thinkVa
 				sb.WriteString("<|observation|>")
 			}
 			sb.WriteString("<tool_response>")
-			sb.WriteString(message.Content)
+			sb.writeContent(message.Content)
 			sb.WriteString("</tool_response>")
 		case "system":
 			sb.WriteString("<|system|>")
-			sb.WriteString(message.Content)
+			sb.writeContent(message.Content)
 		}
 	}
 
@@ -114,64 +101,34 @@ func (r *GLM47Renderer) Render(messages []api.Message, tools []api.Tool, thinkVa
 	return sb.String(), nil
 }
 
-func renderGLM47ToolArguments(args api.ToolCallFunctionArguments) string {
-	var sb strings.Builder
-	for key, value := range args.All() {
-		sb.WriteString("<arg_key>" + key + "</arg_key>")
-		var valueStr string
-		if str, ok := value.(string); ok {
-			valueStr = str
-		} else {
-			jsonBytes, err := json.Marshal(value)
-			if err != nil {
-				valueStr = fmt.Sprintf("%v", value)
-			} else {
-				valueStr = string(jsonBytes)
-			}
-		}
-
-		sb.WriteString("<arg_value>" + valueStr + "</arg_value>")
+func writeGLMToolHeader(sb *promptBuilder, tools []api.Tool) {
+	if len(tools) > 0 {
+		sb.WriteString("<|system|>\n")
+		sb.WriteString("# Tools\n\n")
+		sb.WriteString("You may call one or more functions to assist with the user query.\n\n")
+		sb.WriteString("You are provided with function signatures within <tools></tools> XML tags:\n")
+		sb.WriteString("<tools>\n")
+		writeToolSchemaLines(sb, tools, true)
+		sb.WriteString("</tools>\n\n")
+		sb.WriteString("For each function call, output the function name and arguments within the following XML format:\n")
+		sb.WriteString("<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>")
 	}
-
-	return sb.String()
 }
 
-func formatGLM47ToolJSON(raw []byte) string {
-	var sb strings.Builder
-	sb.Grow(len(raw) + len(raw)/10)
-
-	inString := false
-	escaped := false
-	for i := range raw {
-		ch := raw[i]
-		sb.WriteByte(ch)
-
-		if inString {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				inString = false
-			}
-			continue
+func writeGLMToolArguments(sb *promptBuilder, args api.ToolCallFunctionArguments) {
+	for key, value := range args.All() {
+		sb.WriteString("<arg_key>")
+		sb.writeContent(key)
+		sb.WriteString("</arg_key><arg_value>")
+		if str, ok := value.(string); ok {
+			sb.writeContent(str)
+		} else if data, err := json.Marshal(value); err == nil {
+			sb.Write(data)
+		} else {
+			sb.writeContent(fmt.Sprintf("%v", value))
 		}
-
-		if ch == '"' {
-			inString = true
-			continue
-		}
-
-		if ch == ':' || ch == ',' {
-			sb.WriteByte(' ')
-		}
+		sb.WriteString("</arg_value>")
 	}
-
-	return sb.String()
 }
 
 func (r *GLM47Renderer) Thinking() *model.Thinking {

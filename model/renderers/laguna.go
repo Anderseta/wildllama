@@ -24,9 +24,19 @@ func (r *LagunaRenderer) LeadingBOS() string {
 	return lagunaBOS
 }
 
-func (r *LagunaRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
-	var sb strings.Builder
+func startLagunaPrompt(sb *promptBuilder, messages []api.Message) (string, bool) {
+	system := lagunaDefaultSystem
+	explicit := len(messages) > 0 && messages[0].Role == "system"
+	if explicit {
+		system = messages[0].Content
+	}
+	sb.Grow(len(lagunaBOS+"<system>\n\n\n</system>\n<assistant>\n</think>") + inlinePromptBytes(system))
 	sb.WriteString(lagunaBOS)
+	return system, explicit
+}
+
+func (r *LagunaRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
+	var sb promptBuilder
 
 	// The template signals thinking through the generation-prompt token
 	// (<think> vs </think>), not through the system message. It defaults off.
@@ -36,29 +46,20 @@ func (r *LagunaRenderer) Render(messages []api.Message, tools []api.Tool, think 
 	// The template seeds a default system message and lets an explicit leading
 	// system message override it. The header is emitted whenever there is a
 	// system message or tools to advertise.
-	systemMessage := lagunaDefaultSystem
-	firstMessageIsSystem := len(messages) > 0 && messages[0].Role == "system"
-	if firstMessageIsSystem {
-		systemMessage = messages[0].Content
-	}
+	systemMessage, firstMessageIsSystem := startLagunaPrompt(&sb, messages)
 
 	if strings.TrimSpace(systemMessage) != "" || len(tools) > 0 {
 		sb.WriteString("<system>\n")
 		if strings.TrimSpace(systemMessage) != "" {
 			sb.WriteByte('\n')
-			sb.WriteString(strings.TrimRightFunc(systemMessage, unicode.IsSpace))
+			sb.writeContent(strings.TrimRightFunc(systemMessage, unicode.IsSpace))
 		}
 		if len(tools) > 0 {
 			sb.WriteString("\n\n### Tools\n\n")
 			sb.WriteString("You may call functions to assist with the user query.\n")
 			sb.WriteString("All available function signatures are listed below:\n")
 			sb.WriteString("<available_tools>\n")
-			for _, tool := range tools {
-				if b, err := marshalWithSpaces(tool); err == nil {
-					sb.Write(b)
-					sb.WriteByte('\n')
-				}
-			}
+			writeToolSchemaLines(&sb, tools, false)
 			sb.WriteString("</available_tools>\n\n")
 			if thinkingEnabled {
 				sb.WriteString("Wrap your thinking in '<think>', '</think>' tags, followed by a function call. For each function call, return an unescaped XML-like object with function name and arguments within '<tool_call>' and '</tool_call>' tags, like here:\n")
@@ -80,7 +81,7 @@ func (r *LagunaRenderer) Render(messages []api.Message, tools []api.Tool, think 
 		switch message.Role {
 		case "user":
 			sb.WriteString("<user>\n")
-			sb.WriteString(content)
+			sb.writeContent(content)
 			sb.WriteString("\n</user>\n")
 		case "assistant":
 			content, reasoning := lagunaV2AssistantContent(message.Content, message.Thinking)
@@ -94,14 +95,14 @@ func (r *LagunaRenderer) Render(messages []api.Message, tools []api.Tool, think 
 			// </think> marking the turn as direct.
 			if reasoning := strings.TrimSpace(reasoning); reasoning != "" {
 				sb.WriteString("<think>\n")
-				sb.WriteString(reasoning)
+				sb.writeContent(reasoning)
 				sb.WriteString("\n</think>\n")
 			} else {
 				sb.WriteString("</think>\n")
 			}
 
 			if strings.TrimSpace(content) != "" {
-				sb.WriteString(strings.TrimSpace(content))
+				sb.writeContent(strings.TrimSpace(content))
 				sb.WriteByte('\n')
 			}
 
@@ -114,7 +115,7 @@ func (r *LagunaRenderer) Render(messages []api.Message, tools []api.Tool, think 
 					sb.WriteString(name)
 					sb.WriteString("</arg_key>\n")
 					sb.WriteString("<arg_value>")
-					sb.WriteString(formatLagunaToolCallArgument(value))
+					sb.writeContent(formatLagunaToolCallArgument(value))
 					sb.WriteString("</arg_value>\n")
 				}
 				sb.WriteString("</tool_call>\n")
@@ -125,11 +126,11 @@ func (r *LagunaRenderer) Render(messages []api.Message, tools []api.Tool, think 
 			}
 		case "tool":
 			sb.WriteString("<tool_response>\n")
-			sb.WriteString(content)
+			sb.writeContent(content)
 			sb.WriteString("\n</tool_response>\n")
 		case "system":
 			sb.WriteString("<system>\n")
-			sb.WriteString(content)
+			sb.writeContent(content)
 			sb.WriteString("\n</system>\n")
 		}
 	}
@@ -150,21 +151,23 @@ func (r *LagunaRenderer) Render(messages []api.Message, tools []api.Tool, think 
 }
 
 func lagunaV2AssistantContent(content, reasoning string) (string, string) {
-	parts := strings.Split(content, lagunaThoughtClose)
-	if len(parts) == 1 {
+	before, after, found := strings.Cut(content, lagunaThoughtClose)
+	if !found {
 		return content, reasoning
 	}
 
 	if reasoning == "" {
-		before := strings.TrimRight(parts[0], "\n")
+		before = strings.TrimRight(before, "\n")
 		if i := strings.LastIndex(before, lagunaThoughtOpen); i >= 0 {
 			before = before[i+len(lagunaThoughtOpen):]
 		}
 		reasoning = strings.TrimLeft(before, "\n")
 	}
 
-	content = strings.TrimLeft(parts[len(parts)-1], "\n")
-	return content, reasoning
+	if last := strings.LastIndex(after, lagunaThoughtClose); last >= 0 {
+		after = after[last+len(lagunaThoughtClose):]
+	}
+	return strings.TrimLeft(after, "\n"), reasoning
 }
 
 type LagunaV8Renderer struct{}
@@ -174,22 +177,17 @@ func (r *LagunaV8Renderer) LeadingBOS() string {
 }
 
 func (r *LagunaV8Renderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
-	var sb strings.Builder
-	sb.WriteString(lagunaBOS)
+	var sb promptBuilder
 
 	thinkingEnabled := think != nil && think.Bool()
 
-	systemMessage := lagunaDefaultSystem
-	firstMessageIsSystem := len(messages) > 0 && messages[0].Role == "system"
-	if firstMessageIsSystem {
-		systemMessage = messages[0].Content
-	}
+	systemMessage, firstMessageIsSystem := startLagunaPrompt(&sb, messages)
 
 	hasSystem := strings.TrimSpace(systemMessage) != ""
 	if hasSystem || len(tools) > 0 || thinkingEnabled {
 		sb.WriteString("<system>")
 		if hasSystem {
-			sb.WriteString(strings.TrimRightFunc(systemMessage, unicode.IsSpace))
+			sb.writeContent(strings.TrimRightFunc(systemMessage, unicode.IsSpace))
 			if len(tools) > 0 {
 				sb.WriteString("\n\n")
 			}
@@ -199,12 +197,7 @@ func (r *LagunaV8Renderer) Render(messages []api.Message, tools []api.Tool, thin
 			sb.WriteString("You may call functions to assist with the user query.\n")
 			sb.WriteString("All available function signatures are listed below:\n")
 			sb.WriteString("<available_tools>\n")
-			for _, tool := range tools {
-				if b, err := marshalWithSpaces(tool); err == nil {
-					sb.Write(b)
-					sb.WriteByte('\n')
-				}
-			}
+			writeToolSchemaLines(&sb, tools, false)
 			sb.WriteString("</available_tools>")
 		}
 		sb.WriteString("</system>\n")
@@ -218,19 +211,19 @@ func (r *LagunaV8Renderer) Render(messages []api.Message, tools []api.Tool, thin
 		switch message.Role {
 		case "user":
 			sb.WriteString("<user>")
-			sb.WriteString(content)
+			sb.writeContent(content)
 			sb.WriteString("</user>\n")
 		case "assistant":
 			sb.WriteString("<assistant>")
 			if thinkingEnabled {
 				sb.WriteString(lagunaThoughtOpen)
-				sb.WriteString(message.Thinking)
+				sb.writeContent(message.Thinking)
 				sb.WriteString(lagunaThoughtClose)
 			} else {
 				sb.WriteString(lagunaThoughtClose)
 			}
 			if content != "" {
-				sb.WriteString(content)
+				sb.writeContent(content)
 			}
 			for _, toolCall := range message.ToolCalls {
 				sb.WriteString("<tool_call>")
@@ -240,7 +233,7 @@ func (r *LagunaV8Renderer) Render(messages []api.Message, tools []api.Tool, thin
 					sb.WriteString(name)
 					sb.WriteString("</arg_key>")
 					sb.WriteString("<arg_value>")
-					sb.WriteString(formatLagunaToolCallArgument(value))
+					sb.writeContent(formatLagunaToolCallArgument(value))
 					sb.WriteString("</arg_value>")
 				}
 				sb.WriteString("</tool_call>")
@@ -248,11 +241,11 @@ func (r *LagunaV8Renderer) Render(messages []api.Message, tools []api.Tool, thin
 			sb.WriteString("</assistant>\n")
 		case "tool":
 			sb.WriteString("<tool_response>")
-			sb.WriteString(content)
+			sb.writeContent(content)
 			sb.WriteString("</tool_response>\n")
 		case "system":
 			sb.WriteString("<system>")
-			sb.WriteString(content)
+			sb.writeContent(content)
 			sb.WriteString("</system>\n")
 		}
 	}

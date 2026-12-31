@@ -144,6 +144,12 @@ func TestLargeToolHistoryMatchesInlineLayout(t *testing.T) {
 		&Qwen3VLRenderer{isThinking: true, useImgTags: true},
 		&Gemma4Renderer{useImgTags: true},
 		&Gemma4Renderer{useImgTags: true, contentBeforeToolCalls: true},
+		&GLM47Renderer{},
+		&GlmOcrRenderer{useImgTags: true},
+		&LagunaRenderer{},
+		&LagunaV8Renderer{},
+		&Nemotron3NanoRenderer{},
+		&Nemotron3NanoRenderer{v35: true, imageLabels: true},
 	} {
 		render := func(count int) string {
 			text := func(tag string) string { return strings.Repeat(tag, count) }
@@ -168,6 +174,82 @@ func TestLargeToolHistoryMatchesInlineLayout(t *testing.T) {
 		if got := render(256); got != want {
 			t.Fatalf("%T changed the layout for long messages", renderer)
 		}
+	}
+}
+
+func TestToolSchemaLinesPreserveMissingEntries(t *testing.T) {
+	tools := []api.Tool{
+		{Type: "function", Function: api.ToolFunction{Name: "first", Description: "olá, \"a:b\" <&> \\"}},
+		{Type: "function", Items: make(chan int)},
+		{Type: "function", Function: api.ToolFunction{Name: "last", Parameters: api.ToolFunctionParameters{Required: []string{"a", "b"}}}},
+	}
+	for _, name := range []string{"glm-4.7", "glm-ocr", "laguna", "poolside-v1"} {
+		keepBlank := strings.HasPrefix(name, "glm")
+		tag := "available_tools"
+		if keepBlank {
+			tag = "tools"
+		}
+		want := "<" + tag + ">\n"
+		for _, tool := range tools {
+			data, err := marshalWithSpaces(tool)
+			if err == nil || keepBlank {
+				want += string(data) + "\n"
+			}
+		}
+		want += "</" + tag + ">"
+		got, err := RenderWithRenderer(name, nil, tools, nil)
+		if err != nil || !strings.Contains(got, want) {
+			t.Fatalf("%s: missing schema block %q in %q (%v)", name, want, got, err)
+		}
+	}
+}
+
+func TestNemotronHistoricalReasoningBoundaries(t *testing.T) {
+	for _, name := range []string{"nemotron-3-nano", "nemotron-3.5-nano", "nemotron-3.5-super"} {
+		for _, tc := range []struct{ content, want string }{
+			{"  answer  ", "  answer"},
+			{"prefix</think>first</think> last  ", " last"},
+		} {
+			messages := []api.Message{
+				{Role: "assistant", Thinking: "old</think><think>notes", Content: tc.content},
+				{Role: "user", Content: "new query"},
+				{Role: "assistant", Thinking: "current", Content: "final"},
+			}
+			want := tc.want
+			if name == "nemotron-3-nano" && !strings.Contains(tc.content, "</think>") {
+				want = "\n" + want
+			}
+			got, err := RenderWithRenderer(name, messages, nil, nil)
+			if err != nil || !strings.Contains(got, "<think></think>"+want+"<|im_end|>") ||
+				strings.Contains(got, "notes") || !strings.Contains(got, "current") {
+				t.Fatalf("%s: historical reasoning changed in %q (%v)", name, got, err)
+			}
+		}
+	}
+}
+
+func BenchmarkSegmentedToolHistory(b *testing.B) {
+	var msgs []api.Message
+	for range 16 {
+		args := testArgsOrdered([]orderedArg{{Key: "patch", Value: strings.Repeat("if a < b { return x }\n", 128)}})
+		msgs = append(msgs,
+			api.Message{Role: "user", Content: "Revise as mudanças."},
+			api.Message{Role: "assistant", Thinking: strings.Repeat("Consider the implementation.\n", 256),
+				ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: "verify", Arguments: args}}}},
+			api.Message{Role: "tool", Content: strings.Repeat("resultado da ferramenta\n", 256)},
+			api.Message{Role: "assistant", Content: "Pronto."})
+	}
+	for _, name := range []string{"glm-4.7", "glm-ocr", "laguna", "poolside-v1", "nemotron-3-nano", "nemotron-3.5-super"} {
+		b.Run(name, func(b *testing.B) {
+			r := rendererForName(name)
+			think := &api.ThinkValue{Value: true}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := r.Render(msgs, nil, think); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

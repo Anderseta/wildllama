@@ -23,7 +23,7 @@ func (r *Nemotron3NanoRenderer) LeadingBOS() string {
 }
 
 func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool, thinkValue *api.ThinkValue) (string, error) {
-	var sb strings.Builder
+	var sb promptBuilder
 	imageOffset := 0
 
 	enableThinking := r.resolveThinking(messages, thinkValue)
@@ -49,32 +49,32 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 
 	sb.WriteString("<|im_start|>system\n")
 	if systemMessage != "" {
-		sb.WriteString(systemMessage)
+		sb.writeContent(systemMessage)
 	}
 
 	if len(tools) > 0 {
 		if systemMessage != "" {
 			sb.WriteString("\n\n")
 		}
-		sb.WriteString(r.renderTools(tools))
+		sb.writeContent(r.renderTools(tools))
 	}
 	sb.WriteString("<|im_end|>\n")
 
 	for i, message := range loopMessages {
 		switch message.Role {
 		case "assistant":
-			content := r.buildContent(message)
 			shouldTruncate := i < lastUserIdx
+			content := r.buildContent(message, shouldTruncate)
 
 			if len(message.ToolCalls) > 0 {
 				sb.WriteString("<|im_start|>assistant\n")
-				sb.WriteString(r.formatToolCallContent(content, shouldTruncate))
+				sb.writeContent(r.formatToolCallContent(content, shouldTruncate))
 				r.writeToolCalls(&sb, message.ToolCalls)
 				sb.WriteString("<|im_end|>\n")
 			} else {
 				formatted := r.formatAssistantContent(content, shouldTruncate)
 				sb.WriteString("<|im_start|>assistant\n")
-				sb.WriteString(formatted)
+				sb.writeContent(formatted)
 				sb.WriteString("<|im_end|>\n")
 			}
 
@@ -83,10 +83,11 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 			content := r.renderMessageContent(message, imageOffset)
 			if !r.v35 {
 				content = strings.TrimSpace(stripThinkToggles(content))
-			} else if message.Role == "user" && i == lastUserIdx && mediumEffort {
-				content += "\n\n{reasoning effort: efficient}"
 			}
-			sb.WriteString(content)
+			sb.writeContent(content)
+			if message.Role == "user" && i == lastUserIdx && mediumEffort {
+				sb.WriteString("\n\n{reasoning effort: efficient}")
+			}
 			imageOffset += len(message.Images)
 			sb.WriteString("<|im_end|>\n")
 
@@ -102,7 +103,7 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 				sb.WriteString("<|im_start|>user\n")
 			}
 			sb.WriteString("<tool_response>\n")
-			sb.WriteString(content)
+			sb.writeContent(content)
 			sb.WriteString("\n</tool_response>\n")
 
 			if !nextIsTool {
@@ -110,7 +111,9 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 			}
 
 		default:
-			sb.WriteString("<|im_start|>" + message.Role + "\n" + message.Content + "<|im_end|>\n")
+			sb.WriteString("<|im_start|>" + message.Role + "\n")
+			sb.writeContent(message.Content)
+			sb.WriteString("<|im_end|>\n")
 		}
 	}
 
@@ -182,9 +185,15 @@ func (r *Nemotron3NanoRenderer) renderTools(tools []api.Tool) string {
 	return sb.String()
 }
 
-func (r *Nemotron3NanoRenderer) buildContent(message api.Message) string {
+func (r *Nemotron3NanoRenderer) buildContent(message api.Message, truncate bool) string {
 	content := nemotron3NanoRenderContent(message.Content)
 	if message.Thinking != "" {
+		// The template keeps only text after the last </think> in old
+		// turns. Preserve the surrounding tags and version-specific newlines
+		// without concatenating reasoning that will immediately be discarded.
+		if truncate {
+			message.Thinking = ""
+		}
 		if r.v35 {
 			return "<think>\n" + message.Thinking + "</think>" + content
 		}
@@ -202,9 +211,8 @@ func (r *Nemotron3NanoRenderer) formatAssistantContent(content string, truncate 
 	}
 
 	c := content
-	if strings.Contains(c, "<think>") && strings.Contains(c, "</think>") {
-		parts := strings.Split(c, "</think>")
-		c = "<think></think>" + parts[len(parts)-1]
+	if end := strings.LastIndex(c, "</think>"); end >= 0 && strings.Contains(c, "<think>") {
+		c = "<think></think>" + c[end+len("</think>"):]
 	}
 	return strings.TrimSpace(c)
 }
@@ -219,23 +227,23 @@ func (r *Nemotron3NanoRenderer) formatToolCallContent(content string, truncate b
 	}
 
 	c := content
-	if strings.Contains(c, "</think>") {
-		parts := strings.Split(c, "</think>")
-		c = parts[len(parts)-1]
-	} else if strings.Contains(c, "<think>") {
-		parts := strings.Split(c, "<think>")
-		c = parts[0]
+	if end := strings.LastIndex(c, "</think>"); end >= 0 {
+		c = c[end+len("</think>"):]
+	} else if start := strings.Index(c, "<think>"); start >= 0 {
+		c = c[:start]
 	}
 	c = "<think></think>" + strings.TrimSpace(c)
 
 	return strings.TrimSpace(c) + "\n"
 }
 
-func (r *Nemotron3NanoRenderer) writeToolCalls(sb *strings.Builder, toolCalls []api.ToolCall) {
+func (r *Nemotron3NanoRenderer) writeToolCalls(sb *promptBuilder, toolCalls []api.ToolCall) {
 	for _, tc := range toolCalls {
 		sb.WriteString("<tool_call>\n<function=" + tc.Function.Name + ">\n")
 		for name, value := range tc.Function.Arguments.All() {
-			sb.WriteString("<parameter=" + name + ">\n" + r.formatArgValue(value) + "\n</parameter>\n")
+			sb.WriteString("<parameter=" + name + ">\n")
+			sb.writeContent(r.formatArgValue(value))
+			sb.WriteString("\n</parameter>\n")
 		}
 		sb.WriteString("</function>\n</tool_call>\n")
 	}
@@ -252,6 +260,9 @@ func (r *Nemotron3NanoRenderer) formatArgValue(value any) string {
 func (r *Nemotron3NanoRenderer) templateValue(value any) string {
 	if value == nil {
 		return "None"
+	}
+	if text, ok := value.(string); ok {
+		return text
 	}
 
 	b, err := json.Marshal(value)

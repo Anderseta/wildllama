@@ -63,6 +63,17 @@ func newToJSONEncoder(sb *promptBuilder) *json.Encoder {
 	return encoder
 }
 
+// Write one schema per line. GLM preserves a blank line when encoding
+// fails, while Laguna omits that schema and its trailing newline.
+func writeToolSchemaLines(sb *promptBuilder, tools []api.Tool, keepBlank bool) {
+	enc := json.NewEncoder(&spacedPromptWriter{dst: sb})
+	for i := range tools {
+		if err := enc.Encode(&tools[i]); err == nil || keepBlank {
+			sb.WriteByte('\n')
+		}
+	}
+}
+
 func writeQwenToolSchemas(sb *promptBuilder, tools []api.Tool) {
 	enc := json.NewEncoder(&spacedPromptWriter{dst: sb})
 	for i := range tools {

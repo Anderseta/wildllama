@@ -1,8 +1,6 @@
 package renderers
 
 import (
-	"encoding/json"
-	"fmt"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -26,25 +24,11 @@ func (r *GlmOcrRenderer) renderContent(message api.Message, imageOffset int) (st
 }
 
 func (r *GlmOcrRenderer) Render(messages []api.Message, tools []api.Tool, thinkValue *api.ThinkValue) (string, error) {
-	var sb strings.Builder
+	var sb promptBuilder
 
 	sb.WriteString("[gMASK]<sop>")
 
-	if len(tools) > 0 {
-		sb.WriteString("<|system|>\n")
-		sb.WriteString("# Tools\n\n")
-		sb.WriteString("You may call one or more functions to assist with the user query.\n\n")
-		sb.WriteString("You are provided with function signatures within <tools></tools> XML tags:\n")
-		sb.WriteString("<tools>\n")
-		for _, tool := range tools {
-			d, _ := json.Marshal(tool)
-			sb.WriteString(formatGLM47ToolJSON(d))
-			sb.WriteString("\n")
-		}
-		sb.WriteString("</tools>\n\n")
-		sb.WriteString("For each function call, output the function name and arguments within the following XML format:\n")
-		sb.WriteString("<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>")
-	}
+	writeGLMToolHeader(&sb, tools)
 
 	enableThinking := false
 	thinkingExplicitlySet := false
@@ -60,24 +44,27 @@ func (r *GlmOcrRenderer) Render(messages []api.Message, tools []api.Tool, thinkV
 			sb.WriteString("<|user|>\n")
 			content, nextOffset := r.renderContent(message, imageOffset)
 			imageOffset = nextOffset
-			sb.WriteString(content)
+			sb.writeContent(content)
 			if thinkingExplicitlySet && !enableThinking && !strings.HasSuffix(message.Content, "/nothink") {
 				sb.WriteString("/nothink")
 			}
 		case "assistant":
 			sb.WriteString("<|assistant|>\n")
 			if message.Thinking != "" {
-				sb.WriteString("<think>" + strings.TrimSpace(message.Thinking) + "</think>")
+				sb.WriteString("<think>")
+				sb.writeContent(strings.TrimSpace(message.Thinking))
+				sb.WriteString("</think>")
 			} else {
 				sb.WriteString("<think></think>")
 			}
 			if message.Content != "" {
-				sb.WriteString("\n" + strings.TrimSpace(message.Content))
+				sb.WriteString("\n")
+				sb.writeContent(strings.TrimSpace(message.Content))
 			}
 			if len(message.ToolCalls) > 0 {
 				for _, toolCall := range message.ToolCalls {
 					sb.WriteString("\n<tool_call>" + toolCall.Function.Name)
-					sb.WriteString(renderGlmOcrToolArguments(toolCall.Function.Arguments))
+					writeGLMToolArguments(&sb, toolCall.Function.Arguments)
 					sb.WriteString("</tool_call>")
 				}
 			}
@@ -89,11 +76,11 @@ func (r *GlmOcrRenderer) Render(messages []api.Message, tools []api.Tool, thinkV
 			content, nextOffset := r.renderContent(message, imageOffset)
 			imageOffset = nextOffset
 			sb.WriteString("\n<tool_response>\n")
-			sb.WriteString(content)
+			sb.writeContent(content)
 			sb.WriteString("\n</tool_response>\n")
 		case "system":
 			sb.WriteString("<|system|>\n")
-			sb.WriteString(message.Content)
+			sb.writeContent(message.Content)
 			sb.WriteString("\n")
 		}
 	}
@@ -104,28 +91,6 @@ func (r *GlmOcrRenderer) Render(messages []api.Message, tools []api.Tool, thinkV
 	}
 
 	return sb.String(), nil
-}
-
-func renderGlmOcrToolArguments(args api.ToolCallFunctionArguments) string {
-	var sb strings.Builder
-	for key, value := range args.All() {
-		sb.WriteString("<arg_key>" + key + "</arg_key>")
-		var valueStr string
-		if str, ok := value.(string); ok {
-			valueStr = str
-		} else {
-			jsonBytes, err := json.Marshal(value)
-			if err != nil {
-				valueStr = fmt.Sprintf("%v", value)
-			} else {
-				valueStr = string(jsonBytes)
-			}
-		}
-
-		sb.WriteString("<arg_value>" + valueStr + "</arg_value>")
-	}
-
-	return sb.String()
 }
 
 func (r *GlmOcrRenderer) Thinking() *model.Thinking {
