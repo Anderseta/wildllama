@@ -2542,7 +2542,7 @@ func (t llamaServerTimings) promptEvalCount() int {
 }
 
 type llamaServerApplyTemplateResponse struct {
-	requestBody []byte            // owned by the request, only for accepted native preparations
+	requestBody []byte            // immutable streaming body used for sizing
 	Prompt      *string           `json:"prompt"`
 	TokenCount  *int              `json:"token_count"`
 	Prepared    bool              `json:"prepared"`
@@ -3037,11 +3037,14 @@ func cappedPreparedBody(body []byte, requested, capped int) []byte {
 	if !ok || !bytes.HasPrefix(tail, []byte(`,"presence_penalty":`)) {
 		return nil
 	}
-	out := make([]byte, 0, len(body)-len(count))
+	// Expanding -1 to an explicit token budget can add digits. Size the
+	// replacement exactly so appending the tail never copies the history again.
+	replacement := strconv.AppendInt(digits[:0], int64(capped), 10)
+	out := make([]byte, 0, len(before)+len(middle)+len(predict)+len(replacement)+len(tail))
 	out = append(out, before...)
 	out = append(out, middle...)
 	out = append(out, predict...)
-	out = strconv.AppendInt(out, int64(capped), 10)
+	out = append(out, replacement...)
 	return append(out, tail...)
 }
 
@@ -3057,10 +3060,12 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 	if err != nil {
 		return llamaServerApplyTemplateResponse{}, err
 	}
-	if countTokens {
-		data.CountTokens = true
-	}
+	data.CountTokens = countTokens
+	return s.applyNativeChatTemplate(ctx, data, key, prepareBudget)
+}
 
+func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *nativeChatRequest, key string, prepareBudget int) (llamaServerApplyTemplateResponse, error) {
+	prepare := prepareBudget > 0 && key != ""
 	body, err := encodeLlamaServerChatRequest(data)
 	if err != nil {
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("failed to marshal chat template request: %v", err)
@@ -3092,6 +3097,11 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 		return llamaServerApplyTemplateResponse{}, api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes, memoryVersion)}
 	}
 
+	if !prepare && data.Stream {
+		if count, ok := directChatTokenCount(bodyBytes); ok {
+			return llamaServerApplyTemplateResponse{requestBody: wire, TokenCount: &count}, nil
+		}
+	}
 	var lsResp llamaServerApplyTemplateResponse
 	if err := json.Unmarshal(bodyBytes, &lsResp); err != nil {
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("error unmarshalling llama-server template response: %w", err)
@@ -3102,11 +3112,45 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 		return llamaServerApplyTemplateResponse{}, errors.New("llama-server template response missing prompt")
 	}
 
-	if prepare && lsResp.Prepared && lsResp.TokenCount != nil && len(wire) <= 1<<20 {
+	if !prepare && data.Stream {
+		// Direct no-shift chat reuses this immediately, without a cache key.
+		lsResp.requestBody = wire
+	} else if prepare && lsResp.Prepared && lsResp.TokenCount != nil && len(wire) <= 1<<20 {
 		// Same upper bound as the native prepared-chat store.
 		lsResp.requestBody = wire
 	}
 	return lsResp, nil
+}
+
+func (f *nativeTokenFrame) readCount(dst *int) bool {
+	start := *f
+	if !f.number() {
+		return false
+	}
+	n, err := strconv.Atoi(string(start[:len(start)-len(*f)]))
+	*dst = n
+	return err == nil
+}
+
+// Direct no-shift chat only needs the count. Validate the prompt as one
+// complete string without allocating a decoded copy of the entire history.
+// Older replies and other shapes use the regular template decoder.
+func directChatTokenCount(body []byte) (int, bool) {
+	const prefix, marker = `{"prompt":`, `,"token_count":`
+	rest, ok := bytes.CutPrefix(body, []byte(prefix))
+	if !ok || len(rest) == 0 || rest[0] != '"' {
+		return 0, false
+	}
+	i := bytes.LastIndex(rest, []byte(marker))
+	if i < 2 || rest[i-1] != '"' || !json.Valid(rest[:i]) {
+		return 0, false
+	}
+	frame := nativeTokenFrame(rest[i+len(marker):])
+	var count int
+	if !frame.readCount(&count) || !frame.take("}") || len(frame) != 0 {
+		return 0, false
+	}
+	return count, true
 }
 
 func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(ChatResponse)) error {
@@ -3136,29 +3180,40 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 
 	if wire == nil {
 		req.Options = s.boundedChatOptions(req.Options)
-		if s.requestDisablesShift(req.Shift) {
-			_, count, err := s.ApplyChatTemplateWithTokenCount(ctx, req)
+		noShift := s.requestDisablesShift(req.Shift)
+		// As with PrepareChatSnapshot, count the streaming request whenever
+		// the native template endpoint supports this combination of options.
+		stream := !noShift || !req.Logprobs || len(req.Tools) == 0
+		data, err := s.llamaServerChatRequest(req, stream)
+		if err != nil {
+			return err
+		}
+		if noShift {
+			data.CountTokens = true
+			response, err := s.applyNativeChatTemplate(ctx, data, "", 0)
 			if err != nil {
 				return err
 			}
-			req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, count)
+			count, err := s.chatTemplateTokenCount(ctx, response)
+			if err != nil {
+				return err
+			}
+			capped, err := noShiftNumPredict(data.NPredict, s.options.NumCtx, count)
 			if err != nil {
 				return err
 			}
 			key = "" // a previously prepared request could have a different budget
+			wire = cappedPreparedBody(response.requestBody, data.NPredict, capped)
+			data.NPredict, data.Stream, data.ReturnProgress = capped, true, true
 		}
-		data, err := s.llamaServerChatRequest(req, true)
-		if err != nil {
-			return err
+		if wire == nil {
+			data.CountTokens = key != ""
+			buffer, err := encodeLlamaServerChatRequest(data)
+			if err != nil {
+				return fmt.Errorf("failed to marshal chat request: %w", err)
+			}
+			wire = buffer.Bytes()
 		}
-		if key != "" {
-			data.CountTokens = true
-		}
-		buffer, err := encodeLlamaServerChatRequest(data)
-		if err != nil {
-			return fmt.Errorf("failed to marshal chat request: %w", err)
-		}
-		wire = buffer.Bytes()
 	}
 
 	// Restoration may replace the native slot even if generation later

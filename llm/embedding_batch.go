@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"strconv"
 
 	"github.com/ollama/ollama/api"
 )
@@ -170,16 +169,6 @@ type nativeEmbeddingResponse struct {
 	} `json:"usage"`
 }
 
-func (f *nativeTokenFrame) readEmbeddingCount(dst *int) bool {
-	start := *f
-	if !f.number() {
-		return false
-	}
-	n, err := strconv.Atoi(string(start[:len(start)-len(*f)]))
-	*dst = n
-	return err == nil
-}
-
 // Match only the ordered base64 envelope from format_embeddings_response_oaicompat.
 // Locate the quoted vectors without scanning every base64 character as JSON.
 // Unknown fields (including errors) or incomplete frames use the regular decoder.
@@ -191,7 +180,7 @@ func compactEmbeddingReply(body []byte, rows int) (nativeEmbeddingResponse, bool
 		return nativeEmbeddingResponse{}, false
 	}
 	var res nativeEmbeddingResponse
-	if !f.readEmbeddingCount(&res.Usage.PromptTokens) || !f.take(`,"total_tokens":`) || !f.number() || !f.take(`},"data":[`) {
+	if !f.readCount(&res.Usage.PromptTokens) || !f.take(`,"total_tokens":`) || !f.number() || !f.take(`},"data":[`) {
 		return nativeEmbeddingResponse{}, false
 	}
 	var vectors [maxNativeEmbeddingRows][]byte
@@ -206,9 +195,9 @@ func compactEmbeddingReply(body []byte, rows int) (nativeEmbeddingResponse, bool
 		}
 		vectors[i], f = f[:end], f[end+1:]
 		var counts struct{ index, tokens int }
-		if !f.take(`,"index":`) || !f.readEmbeddingCount(&counts.index) ||
+		if !f.take(`,"index":`) || !f.readCount(&counts.index) ||
 			!f.take(`,"object":"embedding","encoding_format":"base64","tokens_evaluated":`) ||
-			!f.readEmbeddingCount(&counts.tokens) || !f.take("}") {
+			!f.readCount(&counts.tokens) || !f.take("}") {
 			return nativeEmbeddingResponse{}, false
 		}
 		res.Data[i].Index, res.Data[i].TokensEvaluated = &counts.index, &counts.tokens
