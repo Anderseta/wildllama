@@ -40,7 +40,7 @@ func (sizer *promptSizer) monotonicLimit(m *Model, messages []api.Message, nativ
 		case "qwen3.8", "d3":
 			requireQuery = true
 			sizer.retainThinking = true
-		case "qwen3.5", "tev1":
+		case "qwen3.5", "tev1", "qwen3-vl-instruct", "qwen3-vl-thinking":
 		default:
 			return -1
 		}
@@ -72,14 +72,18 @@ func (sizer *promptSizer) monotonicLimit(m *Model, messages []api.Message, nativ
 		sizer.retainThinking = strings.Contains(source, "preserve_thinking is undefined or preserve_thinking is true")
 	}
 	// The last query is present at every probe. Attachments on that query
-	// keep the same positions, numbering and media budget. Cutting earlier
-	// media can renumber placeholders, so keep that case on the general path.
-	fixedMedia := !native || strings.HasPrefix(arch, "qwen") || arch == "muse-glimmer"
+	// keep the same numbering and media budget. For earlier Qwen attachments
+	// we can only search within windows of identical retained media.
+	qwen := !native || strings.HasPrefix(arch, "qwen")
+	fixedMedia := qwen || arch == "muse-glimmer"
 	plainText := arch == "gemma4" || arch == "nemochonk"
 	for i := range messages {
 		message := &messages[i]
 		if len(message.Images) > 0 && (!fixedMedia || i != lastQuery) {
-			return -1
+			if !sizer.allowMediaWindows || !qwen || i >= lastQuery || message.Role != "user" || !starts[i] {
+				return -1
+			}
+			sizer.splitMedia = true
 		}
 		// Gemma folds consecutive assistant messages together. NemoChonk's
 		// text template only defines user and assistant turns.
@@ -88,8 +92,10 @@ func (sizer *promptSizer) monotonicLimit(m *Model, messages []api.Message, nativ
 			return -1
 		}
 		switch message.Role {
-		case "system":
-			if i != 0 {
+		case "system", "developer":
+			// Go Qwen renderers retain the same leading instructions at
+			// every cut. Interleaved instructions need the linear fallback.
+			if native && (i != 0 || message.Role != "system") || i > 0 && !promptInstruction(messages[i-1].Role) {
 				return -1
 			}
 		case "tool":
@@ -266,8 +272,10 @@ func (s *promptArgumentSize) add(v any, depth int) {
 // Reuse one ordered-map visitor for the entire search. Text-only histories
 // and tools with no arguments need no scratch allocation.
 type promptSizer struct {
-	args           *promptArgumentSize
-	retainThinking bool
+	args              *promptArgumentSize
+	retainThinking    bool
+	allowMediaWindows bool
+	splitMedia        bool
 }
 
 // A call and its results are indivisible. Several medium payloads in one
@@ -396,7 +404,7 @@ func (sizer *promptSizer) fittingStart(ctx context.Context, messages []api.Messa
 		return size, err
 	}
 	next := 1
-	if monotonicLimit > 0 && len(starts) > 2 {
+	if monotonicLimit > 0 && !sizer.splitMedia && len(starts) > 2 {
 		high := sort.Search(len(starts), func(i int) bool { return starts[i] > monotonicLimit }) - 1
 		group, weights, uniform := sizer.probeHints(messages, starts, high)
 		if high > 1 && (len(starts) >= promptSearchThreshold || group >= 0) {
@@ -499,6 +507,41 @@ func (sizer *promptSizer) fittingStart(ctx context.Context, messages []api.Messa
 		if err != nil || tokens <= budget {
 			return starts[i], err
 		}
+		if !sizer.splitMedia || starts[i] >= monotonicLimit {
+			continue
+		}
+		// Cutting past a picture can renumber every later placeholder.
+		// Bracket each fixed-media window independently, including the
+		// last cut that still keeps its first attachment. Never bisect
+		// across the transition, even if the next budget looks smaller.
+		end := i
+		for end+1 < len(starts) && starts[end+1] <= monotonicLimit && len(messages[starts[end]].Images) == 0 {
+			end++
+		}
+		if end-i < 2 {
+			continue
+		}
+		tokens, err = countAt(end)
+		if err != nil {
+			return 0, err
+		}
+		if tokens > budget {
+			i = end
+			continue
+		}
+		for end-i > 1 {
+			mid := i + (end-i)/2
+			tokens, err := countAt(mid)
+			if err != nil {
+				return 0, err
+			}
+			if tokens <= budget {
+				end = mid
+			} else {
+				i = mid
+			}
+		}
+		return starts[end], nil
 	}
 	// An oversized final tool group must retain the assistant that called it.
 	return starts[len(starts)-1], nil
