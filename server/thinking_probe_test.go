@@ -2,7 +2,11 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -68,6 +72,52 @@ func TestCachedThinkingResultIndependentFromReport(t *testing.T) {
 	cached, hit := loadThinkingProbe(path)
 	if !hit || !cached.Valid() || !cached.Supports("high") {
 		t.Fatalf("progress modified cached result: %#v", cached)
+	}
+}
+
+func TestThinkingProbeRotation(t *testing.T) {
+	var cache thinkingProbeCache
+	result := &model.Thinking{Values: []any{false, "high"}, Default: "high"}
+	cache.put("no-controls", nil, true)
+	for i := range len(cache.entries) - 1 {
+		cache.put(fmt.Sprint(i), result, true)
+	}
+	if got, ok := cache.lookup("no-controls"); !ok || got != nil {
+		t.Fatal("lost negative probe during model rotation")
+	}
+	if got := cache.put("0", nil, false); got != result {
+		t.Fatal("late disk result replaced a newer probe")
+	}
+	cache.put("0", nil, true)
+	if got, ok := cache.lookup("0"); !ok || got != nil {
+		t.Fatal("replacement ignored")
+	}
+	cache.put("last", result, true)
+	if _, ok := cache.lookup("no-controls"); ok {
+		t.Fatal("cache grew beyond the entry limit")
+	}
+}
+
+func TestThinkingProbeFileValidity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "controls.json")
+	for _, data := range []string{"{", "null" + strings.Repeat(" ", 4093), `{"values":["high"],"default":"off"}`} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := loadThinkingProbe(path); ok {
+			t.Fatal("invalid probe was retained")
+		}
+	}
+	if err := os.WriteFile(path, []byte(`{"values":[false,"high"],"default":"high"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, ok := loadThinkingProbe(path)
+	if !ok || !a.Supports("high") {
+		t.Fatal("valid probe ignored")
+	}
+	a.Values[1] = "changed"
+	if b, ok := loadThinkingProbe(path); !ok || !b.Supports("high") {
+		t.Fatal("caller changed cached result")
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,12 +23,50 @@ const thinkingProbeSchema = "thinking-v1"
 
 var (
 	thinkingProbeGate   = make(chan struct{}, 1)
-	thinkingProbeRecent = struct {
-		sync.Mutex
+	thinkingProbeRecent thinkingProbeCache
+)
+
+// Probe paths include the store, schema and exact template digest. Keep nil
+// results too: rotating between models must not keep spawning a failed helper.
+type thinkingProbeCache struct {
+	sync.Mutex
+	entries [32]struct {
 		path   string
 		result *model.Thinking
-	}{}
-)
+	}
+	next int
+}
+
+func (c *thinkingProbeCache) lookup(path string) (*model.Thinking, bool) {
+	c.Lock()
+	defer c.Unlock()
+	for i := range c.entries {
+		if c.entries[i].path == "" {
+			break
+		}
+		if c.entries[i].path == path {
+			return c.entries[i].result, true
+		}
+	}
+	return nil, false
+}
+
+// Stored values are immutable. A slow disk read never replaces a newer probe.
+func (c *thinkingProbeCache) put(path string, controls *model.Thinking, replace bool) *model.Thinking {
+	c.Lock()
+	defer c.Unlock()
+	for i := range c.entries {
+		if c.entries[i].path == path {
+			if replace {
+				c.entries[i].result = controls
+			}
+			return c.entries[i].result
+		}
+	}
+	c.entries[c.next].path, c.entries[c.next].result = path, controls
+	c.next = (c.next + 1) % len(c.entries)
+	return controls
+}
 
 func (m *Model) nativeThinkingSource() string {
 	if m.Config.RemoteHost != "" || !m.HasChatTemplate || usesOllamaRenderedChat(m) || resolveRendererName(m) != "" || shouldUseHarmony(m) {
@@ -53,34 +92,31 @@ func thinkingProbePath(source string) string {
 }
 
 func loadThinkingProbe(path string) (*model.Thinking, bool) {
-	thinkingProbeRecent.Lock()
-	if thinkingProbeRecent.path == path {
-		result := thinkingProbeRecent.result
-		thinkingProbeRecent.Unlock()
+	if result, ok := thinkingProbeRecent.lookup(path); ok {
 		return result.Clone(), true
 	}
-	thinkingProbeRecent.Unlock()
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
 		return nil, false
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(data) > 4096 {
 		return nil, false
 	}
 	var controls *model.Thinking
 	if json.Unmarshal(data, &controls) != nil || (controls != nil && !controls.Valid()) {
 		return nil, false
 	}
-	rememberThinkingProbe(path, controls)
-	return controls.Clone(), true
+	return thinkingProbeRecent.put(path, controls, false).Clone(), true
 }
 
 func rememberThinkingProbe(path string, controls *model.Thinking) {
-	thinkingProbeRecent.Lock()
-	thinkingProbeRecent.path = path
-	thinkingProbeRecent.result = controls.Clone()
-	thinkingProbeRecent.Unlock()
+	thinkingProbeRecent.put(path, controls.Clone(), true)
 }
 
 func saveThinkingProbe(path string, controls *model.Thinking) {

@@ -25,13 +25,46 @@ var (
 )
 
 // Only the static analysis depends exclusively on the exact template source.
-// Keep a single bounded entry, never a model's effective settings or probes.
+// A catalog scan or a model switch must not repeatedly run the Jinja analysis.
+// Retain at most 1 MiB of exact template sources across the immutable snapshot.
+// Effective settings and dynamic probes are never part of this cache.
 type templateAnalysis struct {
 	source   string
 	controls *model.Thinking
 }
 
-var lastTemplateAnalysis atomic.Pointer[templateAnalysis]
+const templateSourceLimit = 1 << 20
+
+type templateAnalyses [16]*templateAnalysis
+
+var recentAnalyses atomic.Pointer[templateAnalyses]
+
+func (a *templateAnalyses) find(source string) *templateAnalysis {
+	if a != nil {
+		for _, entry := range a {
+			if entry == nil || entry.source == source {
+				return entry
+			}
+		}
+	}
+	return nil
+}
+
+func (a *templateAnalyses) prepend(entry *templateAnalysis) *templateAnalyses {
+	next := &templateAnalyses{entry}
+	if a == nil {
+		return next
+	}
+	remaining := templateSourceLimit - len(entry.source)
+	for i, old := range a[:len(a)-1] {
+		if old == nil || len(old.source) > remaining {
+			break
+		}
+		next[i+1] = old
+		remaining -= len(old.source)
+	}
+	return next
+}
 
 // TemplateControls discovers controls explicitly declared by a native Jinja
 // template. It never executes template code and does not infer effort levels from
@@ -41,16 +74,23 @@ var lastTemplateAnalysis atomic.Pointer[templateAnalysis]
 // branch that actually uses the resolved value. This handles newer templates
 // without tying support to an architecture or a particular quantization.
 func TemplateControls(source string) *model.Thinking {
-	if len(source) == 0 || len(source) > 1<<20 {
+	if len(source) == 0 || len(source) > templateSourceLimit {
 		return nil
 	}
-	if prev := lastTemplateAnalysis.Load(); prev != nil && prev.source == source {
+	snapshot := recentAnalyses.Load()
+	if prev := snapshot.find(source); prev != nil {
 		return prev.controls.Clone()
 	}
 	// A template can be a substring of a much larger metadata buffer.
 	owned := strings.Clone(source)
 	controls := parseTemplateControls(owned)
-	lastTemplateAnalysis.Store(&templateAnalysis{source: owned, controls: controls})
+	entry := &templateAnalysis{source: owned, controls: controls}
+	for !recentAnalyses.CompareAndSwap(snapshot, snapshot.prepend(entry)) {
+		snapshot = recentAnalyses.Load()
+		if snapshot.find(source) != nil {
+			break
+		}
+	}
 	return controls.Clone()
 }
 
