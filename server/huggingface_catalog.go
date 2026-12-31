@@ -183,8 +183,8 @@ type huggingFaceCatalog struct {
 
 func huggingFaceVariants(repository string, source huggingFaceRepository) huggingFaceCatalog {
 	result := huggingFaceCatalog{Repository: repository, Revision: source.SHA, Variants: []huggingFaceVariant{}, Projectors: []huggingFaceCatalogFile{}}
-	groups := map[string][]huggingFaceFile{}
-	projectorGroups := map[string][]huggingFaceFile{}
+	groups := map[huggingFaceGroupKey][]huggingFaceFile{}
+	projectorGroups := map[huggingFaceGroupKey][]huggingFaceFile{}
 	drafts := map[string]huggingFaceFile{}
 	for _, file := range source.Files {
 		file = normalizeHuggingFaceFile(file)
@@ -244,7 +244,7 @@ func huggingFaceVariants(repository string, source huggingFaceRepository) huggin
 	for key, files := range groups {
 		slices.SortFunc(files, func(a, b huggingFaceFile) int { return strings.Compare(a.Filename, b.Filename) })
 		variant := huggingFaceVariant{Filename: files[0].Filename, Quantization: "GGUF", Shards: len(files), Files: []huggingFaceCatalogFile{}}
-		if label := huggingFaceQuantLabel(key); label != "" {
+		if label := huggingFaceQuantLabel(key.name); label != "" {
 			variant.Quantization = label
 		}
 		variant.Size, _ = huggingFaceDownloadSize(files)

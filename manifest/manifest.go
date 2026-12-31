@@ -827,10 +827,14 @@ func ReadManifestData(n model.Name) ([]byte, error) {
 type SourceRevision struct {
 	name   model.Name
 	digest string
+	// The same child can be advertised under multiple runners. Both
+	// fields identify the entry being edited within an unchanged list.
+	selectedDigest string
+	selectedRunner string
 }
 
 func (m *Manifest) SourceRevision() SourceRevision {
-	return SourceRevision{m.name, m.digest}
+	return SourceRevision{name: m.name, digest: m.digest, selectedDigest: m.selectedDigest, selectedRunner: m.selectedRunner}
 }
 
 func ReadManifestSource(n model.Name) ([]byte, SourceRevision, error) {
@@ -850,7 +854,7 @@ func readManifestSourceLocked(n model.Name) ([]byte, SourceRevision, error) {
 	}
 
 	data, _, digest, err := readVerifiedManifestLocked(p, root)
-	return data, SourceRevision{n, digest}, err
+	return data, SourceRevision{name: n, digest: digest}, err
 }
 
 // ReadManifestSnapshot returns a verified manifest and its original bytes from
@@ -1427,6 +1431,9 @@ func publishInstalled(ctx context.Context, name model.Name, m *Manifest, data []
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if m.MediaType == MediaTypeManifest && len(sources) == 1 && sources[0].selectedDigest != "" && SameLogicalName(name, sources[0].name) {
+		return editInstalledVariantLocked(ctx, name, sources[0], *m)
 	}
 	return writeManifestDataLocked(name, data, true)
 }

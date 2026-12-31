@@ -15,7 +15,6 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
-	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 )
@@ -60,11 +59,18 @@ func huggingFaceDownloadSize(files []huggingFaceFile) (int64, error) {
 	return total, nil
 }
 
-func huggingFaceFileGroup(filename string) string {
-	if prefix, _, _, split := splitGGUFName(filename); split {
-		return path.Join(path.Dir(filename), prefix)
+// Repositories may publish several shard layouts for one quantization.
+// Keep the part count in the key, out of the user-visible quantization.
+type huggingFaceGroupKey struct {
+	name  string
+	parts uint16
+}
+
+func huggingFaceFileGroup(filename string) huggingFaceGroupKey {
+	if prefix, _, count, split := splitGGUFName(filename); split {
+		return huggingFaceGroupKey{name: path.Join(path.Dir(filename), prefix), parts: count}
 	}
-	return filename
+	return huggingFaceGroupKey{name: filename}
 }
 
 var huggingFaceProjectorMarker = regexp.MustCompile(`(?i)(?:^|[-_. ])mmproj(?:[-_. ]|$)`)
@@ -132,8 +138,8 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 	if err := choice.validate(); err != nil {
 		return nil, err
 	}
-	groups := make(map[string][]huggingFaceFile)
-	projectorGroups := map[string][]huggingFaceFile{}
+	groups := make(map[huggingFaceGroupKey][]huggingFaceFile)
+	projectorGroups := map[huggingFaceGroupKey][]huggingFaceFile{}
 	var draft *huggingFaceFile
 	for _, file := range files {
 		file = normalizeHuggingFaceFile(file)
@@ -191,12 +197,12 @@ func selectHuggingFaceGGUF(files []huggingFaceFile, tag string, choices ...huggi
 			// Match the actual file, including a shard's index and count.
 			match = slices.ContainsFunc(group, func(file huggingFaceFile) bool { return strings.EqualFold(file.Filename, tag) })
 		case latest:
-			match = len(groups) == 1 || huggingFaceQuantLabel(key) == "Q4_K_M"
+			match = len(groups) == 1 || huggingFaceQuantLabel(key.name) == "Q4_K_M"
 		case byQuant:
-			actual := huggingFaceQuantLabel(key)
+			actual := huggingFaceQuantLabel(key.name)
 			match = actual == label || (shortQuant && strings.HasPrefix(actual, label+"_"))
 		default:
-			match = quant.MatchString(key)
+			match = quant.MatchString(key.name)
 		}
 		if !match {
 			continue
@@ -417,25 +423,11 @@ func importHuggingFaceFiles(ctx context.Context, name model.Name, files []huggin
 		return err
 	}
 	if len(draftFiles) > 0 {
-		// Verify the pair before replacing an existing manifest. A similarly
-		// named GGUF must not silently become another target model layer.
-		blob, err := manifest.BlobsPath(draftFiles[options.HuggingFace.Draft])
-		if err != nil {
-			return err
-		}
-		assistant, err := llm.LoadModel(blob, 1024)
-		if err != nil {
-			return err
-		}
-		i := slices.IndexFunc(layers, func(l *modelLayer) bool { return l.MediaType == manifest.MediaTypeImageModel })
-		if i < 0 {
-			return errors.New("missing Muse Glimmer target")
-		}
-		if err := llm.ValidateMuseAssistant(layers[i].GGUF, assistant, 0); err != nil {
-			return err
-		}
 		draft, err := convertDraftModelFromFiles(ctx, draftFiles, finishedDownload)
 		if err != nil {
+			return err
+		}
+		if err := validateAttachedDraft(layers, draft[0], "draft-dflash2"); err != nil {
 			return err
 		}
 		layers = append(layers, draft...)

@@ -33,6 +33,13 @@ func attachGGUFLoRA(layers []*modelLayer, files map[string]string) ([]*modelLaye
 		if err != nil {
 			return nil, err
 		}
+		// A complete LoRA can declare zero or one part. The adapter path
+		// bypasses the splitter, so validate its filename and totals here too.
+		if _, split, err := splitGGUFGroupKey(adapter[0]); err != nil {
+			return nil, fmt.Errorf("%w: %w", errAdaptersUnsupported, err)
+		} else if split {
+			return nil, fmt.Errorf("%w: split LoRA files are not supported", errAdaptersUnsupported)
+		}
 		if err := validateGGUFLoRA(base, adapter[0].GGUF); err != nil {
 			return nil, fmt.Errorf("%w: %w", errAdaptersUnsupported, err)
 		}
@@ -64,7 +71,7 @@ func validateGGUFLoRA(base, adapter *gguf.Metadata) error {
 		return fmt.Errorf("adapter architecture %q does not match base %q", adapter.Architecture(), base.Architecture())
 	}
 	if adapter.Kind() != "adapter" || adapter.ExactKeyValue("adapter.type").String() != "lora" ||
-		adapter.Has("adapter.alora.invocation_tokens") || adapter.Has("split.count") || adapter.NumTensors() == 0 {
+		adapter.Has("adapter.alora.invocation_tokens") || adapter.NumTensors() == 0 {
 		return fmt.Errorf("expected a single GGUF LoRA with weight pairs")
 	}
 	// The native loader reads alpha as float32. Zero selects unscaled LoRA.

@@ -149,6 +149,34 @@ func TestHuggingFaceFilenameTagSelectsOnlyTheNamedFile(t *testing.T) {
 	}
 }
 
+func TestHuggingFaceIndependentShardSetsWithSameStem(t *testing.T) {
+	// A publisher may repack a quantization into fewer files without
+	// retiring an earlier distribution. The filename pins the shard count.
+	const prefix = "Q4_K_M/model"
+	files := []huggingFaceFile{
+		huggingFaceTestFile(prefix + "-00001-of-00002.gguf"),
+		huggingFaceTestFile(prefix + "-00002-of-00002.gguf"),
+		huggingFaceTestFile(prefix + "-00001-of-00003.gguf"),
+		huggingFaceTestFile(prefix + "-00002-of-00003.gguf"),
+	}
+	catalog := huggingFaceVariants("owner/model", huggingFaceRepository{Files: files})
+	if len(catalog.Variants) != 2 || !catalog.Variants[0].Complete || catalog.Variants[1].Complete ||
+		catalog.Variants[0].Quantization != "Q4_K_M" || catalog.Variants[0].Size != 200 {
+		t.Fatalf("different layouts merged: %+v", catalog)
+	}
+	got, err := selectHuggingFaceGGUF(files, "latest", huggingFaceSelection{File: files[1].Filename})
+	if err != nil || !slices.Equal(got, files[:2]) {
+		t.Fatalf("explicit shard resolved to %v, %v", got, err)
+	}
+	if _, err := selectHuggingFaceGGUF(files, "latest", huggingFaceSelection{File: files[2].Filename}); !errors.Is(err, errInvalidSplitGGUF) {
+		t.Fatalf("incomplete set: %v", err)
+	}
+	files = append(files, huggingFaceTestFile(prefix+"-00003-of-00003.gguf"))
+	if _, err := selectHuggingFaceGGUF(files, "q4_k_m"); err == nil || !strings.Contains(err.Error(), "multiple") {
+		t.Fatalf("ambiguous layouts: %v", err)
+	}
+}
+
 func TestHuggingFaceMuseGlimmerAssistant(t *testing.T) {
 	const main = "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf"
 	const head = "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf"

@@ -380,6 +380,10 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		}
 
 		if len(draftLayers) > 0 {
+			if err := validateAttachedDraft(baseLayers, draftLayers[0], "auto"); err != nil {
+				send(createGGUFErrorResponse(err))
+				return
+			}
 			// DRAFT replaces the inherited GGUF, including all of its shards.
 			baseLayers = slices.DeleteFunc(baseLayers, func(layer *modelLayer) bool {
 				return layer.MediaType == manifest.MediaTypeImageDraft
@@ -758,6 +762,57 @@ func convertModelFromFiles(ctx context.Context, files map[string]string, fn func
 
 func convertDraftModelFromFiles(ctx context.Context, files map[string]string, fn func(resp api.ProgressResponse)) ([]*modelLayer, error) {
 	return convertModelFromFilesWithMediaType(ctx, files, manifest.MediaTypeImageDraft, false, fn)
+}
+
+// Validate an attached DFlash head before replacing a working profile. The
+// target's output table and the assistant's selector can be in later shards,
+// so pass the same logical GGUFs as at launch, without loading any weights.
+func validateAttachedDraft(layers []*modelLayer, draft *modelLayer, mode string) error {
+	if mode == "auto" && draft.GGUF.Architecture() != "dflash" {
+		return nil
+	}
+	i := slices.IndexFunc(layers, func(l *modelLayer) bool { return l.MediaType == manifest.MediaTypeImageModel })
+	if i < 0 {
+		return fmt.Errorf("%w: missing target for DRAFT", errInvalidGGUFInput)
+	}
+	paths := func(layer *modelLayer) ([]string, error) {
+		parts := layer.splitLayers
+		if len(parts) == 0 {
+			parts = []manifest.Layer{layer.Layer}
+		}
+		files := make([]string, len(parts))
+		for j, part := range parts {
+			file, err := manifest.BlobsPath(part.Digest)
+			if err != nil {
+				return nil, err
+			}
+			files[j] = file
+		}
+		return files, nil
+	}
+	target, err := paths(layers[i])
+	if err != nil {
+		return err
+	}
+	files, err := paths(draft)
+	if err != nil {
+		return err
+	}
+	base, err := llm.LoadModel(target[0], 1, target[1:]...)
+	if err != nil {
+		return err
+	}
+	config := llm.LlamaServerConfig{DraftModelPath: files[0], DraftModelShardPaths: files[1:]}
+	// Check compatibility with the supported layouts, without imposing a
+	// profile's depth or mod at import. Launch rechecks the actual profile.
+	options := api.Options{Runner: api.Runner{SpeculativeType: mode, DraftNumPredict: 1}}
+	if base.KV().Architecture() == "qwen4exp" {
+		options.RunnerEnv = map[string]string{"WILDLLAMA_QWEN4_LOOP": "t3"}
+	}
+	if _, err := config.PrepareDraft(base, options); err != nil {
+		return fmt.Errorf("%w: %w", errInvalidGGUFInput, err)
+	}
+	return nil
 }
 
 func convertModelFromFilesWithMediaType(ctx context.Context, files map[string]string, mediaType string, detectTemplate bool, fn func(resp api.ProgressResponse)) ([]*modelLayer, error) {
