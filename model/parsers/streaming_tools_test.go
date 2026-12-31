@@ -108,6 +108,92 @@ line2<|"|>},list:[<|"|>x<|"|>,"y"]}`
 	}
 }
 
+func TestBatchedToolsAfterThinkingAtEverySplit(t *testing.T) {
+	const jsonCall = "<tool_call> \n" + `{"name":"write","arguments":{"value":"ação </tool_call> 🌍"}}` + "\n </tool_call>"
+	const gemmaCall = `<|tool_call>call:write{value:<|"|>ação 🌍<|"|>}<tool_call|>`
+	for _, tc := range []struct{ name, reasoning, call, value string }{
+		{"qwen3-thinking", "why\u2003</think>", jsonCall, "ação </tool_call> 🌍"},
+		{"qwen3-vl-thinking", "why\u2003</think>", jsonCall, "ação </tool_call> 🌍"},
+		{"gemma4", "<|channel>thought\nwhy\u2003<channel|>", gemmaCall + "\n<tool_call|> <|tool_response>", "ação 🌍"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := tc.reasoning + "first" + tc.call + "\t" + tc.call + "middle" + tc.call + "end<"
+			p := ParserForName(tc.name)
+			for split := 0; split <= len(input); split++ {
+				p.Init(nil, nil, &api.ThinkValue{Value: true})
+				var text, thoughts string
+				var calls []api.ToolCall
+				for i, chunk := range []string{input[:split], input[split:], ""} {
+					c, th, batch, err := p.Add(chunk, i == 2)
+					if err != nil {
+						t.Fatalf("split %d: %v", split, err)
+					}
+					text += c
+					thoughts += th
+					calls = append(calls, batch...)
+				}
+				if text != "firstmiddleend<" || thoughts != "why" || len(calls) != 3 {
+					t.Fatalf("split %d: text %q, thinking %q, %d calls", split, text, thoughts, len(calls))
+				}
+				for i, call := range calls {
+					value, _ := call.Function.Arguments.Get("value")
+					if call.Function.Name != "write" || call.Function.Index != i || value != tc.value {
+						t.Fatalf("split %d, call %d: %+v", split, i, call)
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkParserToolBatch(b *testing.B) {
+	for _, f := range streamedToolFormats {
+		switch f.parser {
+		case "qwen3", "qwen3-vl-instruct", "gemma4":
+		default:
+			continue
+		}
+		b.Run(f.parser, func(b *testing.B) {
+			call := f.prefix + strings.Repeat("abcdefgh", 128) + f.suffix + f.close
+			input := strings.Repeat(call+"\n", 32)
+			p := ParserForName(f.parser)
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(nil, nil, nil)
+				c, th, calls, err := p.Add(input, true)
+				if err != nil || len(calls) != 32 || c != "" || th != "" {
+					b.Fatalf("got %d calls, %q/%q, %v", len(calls), c, th, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkGemma4TextStream(b *testing.B) {
+	for _, prefix := range []string{"", "<|channel>thought\n"} {
+		name := "content"
+		if prefix != "" {
+			name = "thinking"
+		}
+		b.Run(name, func(b *testing.B) {
+			p := ParserForName("gemma4")
+			enabled := &api.ThinkValue{Value: true}
+			chunks := []string{"a", " small", " step", " ", "🌍", "\n"}
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(nil, nil, enabled)
+				p.Add(prefix, false)
+				for range 128 {
+					for _, chunk := range chunks {
+						p.Add(chunk, false)
+					}
+				}
+				p.Add("", true)
+			}
+		})
+	}
+}
+
 func TestQwenTextSplitWithinRune(t *testing.T) {
 	for _, name := range []string{"qwen3.5", "qwen3-coder", "qwen3-thinking", "qwen3-vl-thinking"} {
 		t.Run(name, func(t *testing.T) {

@@ -101,71 +101,134 @@ func (p *Gemma4Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkVal
 	return tools
 }
 
-type gemma4Event interface {
-	isGemma4Event()
-}
-
-type gemma4EventThinkingContent struct {
-	content string
-}
-
-type gemma4EventContent struct {
-	content string
-}
-
-type gemma4EventToolCall struct {
-	toolCall api.ToolCall
-}
-
-func (gemma4EventThinkingContent) isGemma4Event() {}
-func (gemma4EventContent) isGemma4Event()         {}
-func (gemma4EventToolCall) isGemma4Event()        {}
-
 func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
+	if p.state == Gemma4CollectingContent && p.buffer.Len() == 0 && strings.IndexByte(s, '<') < 0 {
+		return s, "", nil, nil
+	}
+	if p.state == Gemma4CollectingThinking && !p.needsChannelNameStrip {
+		// Like Qwen, hold spaces until we know whether a closing tag follows.
+		if text, ok := splitQwenTextDelta(&p.buffer, s, done); ok {
+			if p.thinkingEnabled {
+				return "", text, nil, nil
+			}
+			return "", "", nil, nil
+		}
+	}
 	if appendToolDelta(&p.buffer, s, !done && p.state == Gemma4CollectingToolCall, gemma4ToolCallCloseTag) {
 		return "", "", nil, nil
 	}
-	events := p.parseEvents(done)
 
-	var toolCalls []api.ToolCall
-	var contentSb strings.Builder
-	var thinkingSb strings.Builder
-	for _, event := range events {
-		switch event := event.(type) {
-		case gemma4EventToolCall:
-			toolCalls = append(toolCalls, event.toolCall)
-		case gemma4EventThinkingContent:
-			if p.thinkingEnabled {
-				thinkingSb.WriteString(event.content)
+	// Consume a batch in place. Only the incomplete suffix needs to survive Add.
+	remaining := p.buffer.String()
+	var visible, thoughts strings.Builder
+	noMoreChannels := false
+parse:
+	for remaining != "" {
+		switch p.state {
+		case Gemma4CollectingContent:
+			// Preserve channel priority. Once no channel remains, a sequence of
+			// adjacent tool calls need not search the same suffix again.
+			if !noMoreChannels {
+				if before, after, ok := strings.Cut(remaining, gemma4ThinkingOpenTag); ok {
+					visible.WriteString(strings.TrimRightFunc(before, unicode.IsSpace))
+					remaining = after
+					p.state = Gemma4CollectingThinking
+					p.needsChannelNameStrip = true
+					continue
+				}
+				noMoreChannels = true
 			}
-			// When thinking is disabled, silently discard channel content
-		case gemma4EventContent:
-			contentSb.WriteString(event.content)
+			if before, after, ok := strings.Cut(remaining, gemma4ToolCallOpenTag); ok {
+				visible.WriteString(strings.TrimRightFunc(before, unicode.IsSpace))
+				remaining = after
+				p.state = Gemma4CollectingToolCall
+				continue
+			}
+			end := len(remaining)
+			if !done {
+				if k := longestOverlap(remaining, gemma4ThinkingOpenTag, gemma4ToolCallOpenTag); k > 0 {
+					end -= k
+					end -= trailingWhitespaceLen(remaining[:end])
+				}
+			}
+			visible.WriteString(remaining[:end])
+			remaining = remaining[end:]
+			break parse
+
+		case Gemma4CollectingThinking:
+			// "thought\n" may be split across deltas immediately after a channel.
+			if p.needsChannelNameStrip {
+				if !done && strings.HasPrefix("thought\n", remaining) && remaining != "thought\n" {
+					break parse
+				}
+				remaining = strings.TrimPrefix(remaining, "thought\n")
+				p.needsChannelNameStrip = false
+			}
+			if before, after, ok := strings.Cut(remaining, gemma4ThinkingCloseTag); ok {
+				if p.thinkingEnabled {
+					thoughts.WriteString(strings.TrimRightFunc(before, unicode.IsSpace))
+				}
+				remaining = strings.TrimLeftFunc(after, unicode.IsSpace)
+				p.state = Gemma4CollectingContent
+				continue
+			}
+			end := len(remaining)
+			if !done {
+				end -= overlap(remaining, gemma4ThinkingCloseTag)
+				end -= trailingWhitespaceLen(remaining[:end])
+			}
+			if p.thinkingEnabled {
+				thoughts.WriteString(remaining[:end])
+			}
+			remaining = remaining[end:]
+			break parse
+
+		case Gemma4CollectingToolCall:
+			body, after, closed := strings.Cut(remaining, gemma4ToolCallCloseTag)
+			if !closed && !done {
+				break parse
+			}
+			// A stop token can terminate the last call without its closing tag.
+			remaining = after
+			if closed {
+				p.state = Gemma4IgnoringPostToolCallNoise
+			} else {
+				p.state = Gemma4CollectingContent
+			}
+			call, err := parseGemma4ToolCall(body, p.tools)
+			if err != nil {
+				slog.Warn("gemma4 tool call parsing failed", "error", err, "content", body)
+				continue
+			}
+			call.Function.Index = p.callIndex
+			p.callIndex++
+			calls = append(calls, call)
+
+		case Gemma4IgnoringPostToolCallNoise:
+			// Gemma may repeat the closer or emit a response marker immediately
+			// after a call. Drop these only in this state, even across deltas.
+			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+			switch {
+			case remaining == "":
+				break parse
+			case strings.HasPrefix(remaining, gemma4ToolCallCloseTag):
+				remaining = remaining[len(gemma4ToolCallCloseTag):]
+			case strings.HasPrefix(remaining, gemma4ToolResponseTag):
+				remaining = remaining[len(gemma4ToolResponseTag):]
+			case strings.HasPrefix(gemma4ToolCallCloseTag, remaining) || strings.HasPrefix(gemma4ToolResponseTag, remaining):
+				if done {
+					remaining = ""
+					p.state = Gemma4CollectingContent
+				}
+				break parse
+			default:
+				p.state = Gemma4CollectingContent
+			}
 		}
 	}
-
-	for i := range toolCalls {
-		toolCalls[i].Function.Index = p.callIndex
-		p.callIndex++
-	}
-
-	return contentSb.String(), thinkingSb.String(), toolCalls, nil
-}
-
-func (p *Gemma4Parser) parseEvents(done bool) []gemma4Event {
-	var all []gemma4Event
-
-	keepLooping := true
-	for keepLooping {
-		var events []gemma4Event
-		events, keepLooping = p.eat(done)
-		if len(events) > 0 {
-			all = append(all, events...)
-		}
-	}
-
-	return all
+	keepParserSuffix(&p.buffer, remaining)
+	return visible.String(), thoughts.String(), calls, nil
 }
 
 // longestOverlap returns the longest overlap between the suffix of bufStr and
@@ -178,226 +241,6 @@ func longestOverlap(bufStr string, tags ...string) int {
 		}
 	}
 	return maxOverlap
-}
-
-func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
-	var events []gemma4Event
-	bufStr := p.buffer.String()
-	if bufStr == "" {
-		return events, false
-	}
-
-	switch p.state {
-	case Gemma4CollectingContent:
-		// Check for thinking open tag
-		if idx := strings.Index(bufStr, gemma4ThinkingOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ThinkingOpenTag):]
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-			p.state = Gemma4CollectingThinking
-			p.needsChannelNameStrip = true
-
-			if contentBefore = strings.TrimRightFunc(contentBefore, unicode.IsSpace); len(contentBefore) > 0 {
-				events = append(events, gemma4EventContent{content: contentBefore})
-			}
-			return events, true
-		}
-
-		// Check for tool call open tag
-		if idx := strings.Index(bufStr, gemma4ToolCallOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ToolCallOpenTag):]
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-			p.state = Gemma4CollectingToolCall
-
-			if contentBefore = strings.TrimRightFunc(contentBefore, unicode.IsSpace); len(contentBefore) > 0 {
-				events = append(events, gemma4EventContent{content: contentBefore})
-			}
-			return events, true
-		}
-
-		// Check for partial tag overlap
-		if !done {
-			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ToolCallOpenTag); overlapLen > 0 {
-				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
-				trailingLen := trailingWhitespaceLen(beforePartialTag)
-				ambiguousStart := len(beforePartialTag) - trailingLen
-
-				unambiguous := bufStr[:ambiguousStart]
-				ambiguous := bufStr[ambiguousStart:]
-				p.buffer.Reset()
-				p.buffer.WriteString(ambiguous)
-				if len(unambiguous) > 0 {
-					events = append(events, gemma4EventContent{content: unambiguous})
-				}
-				return events, false
-			}
-		}
-
-		// No tags found, emit all content
-		p.buffer.Reset()
-		if len(bufStr) > 0 {
-			events = append(events, gemma4EventContent{content: bufStr})
-		}
-		return events, false
-
-	case Gemma4CollectingThinking:
-		// Strip channel name (e.g., "thought\n") after <|channel>.
-		// Gemma 4 format: <|channel>thought\n...content...<channel|>
-		// In streaming mode, "thought" and "\n" may arrive in separate chunks.
-		if p.needsChannelNameStrip {
-			if strings.HasPrefix(bufStr, "thought\n") {
-				bufStr = bufStr[len("thought\n"):]
-				p.buffer.Reset()
-				p.buffer.WriteString(bufStr)
-				p.needsChannelNameStrip = false
-			} else if !done && (bufStr == "thought" || strings.HasPrefix("thought\n", bufStr)) {
-				// Partial match — wait for more data.
-				return events, false
-			} else {
-				// No match (different channel name or no newline) — don't strip.
-				p.needsChannelNameStrip = false
-			}
-		}
-
-		if strings.Contains(bufStr, gemma4ThinkingCloseTag) {
-			split := strings.SplitN(bufStr, gemma4ThinkingCloseTag, 2)
-			thinking := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			remaining := strings.TrimLeftFunc(split[1], unicode.IsSpace)
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-			p.state = Gemma4CollectingContent
-
-			if len(thinking) > 0 {
-				events = append(events, gemma4EventThinkingContent{content: thinking})
-			}
-			return events, true
-		}
-
-		// Check for partial close tag
-		if !done {
-			if overlapLen := overlap(bufStr, gemma4ThinkingCloseTag); overlapLen > 0 {
-				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
-				trailingLen := trailingWhitespaceLen(beforePartialTag)
-				ambiguousStart := len(beforePartialTag) - trailingLen
-
-				unambiguous := bufStr[:ambiguousStart]
-				ambiguous := bufStr[ambiguousStart:]
-				p.buffer.Reset()
-				p.buffer.WriteString(ambiguous)
-				if len(unambiguous) > 0 {
-					events = append(events, gemma4EventThinkingContent{content: unambiguous})
-				}
-				return events, false
-			}
-		}
-
-		// No close tag, emit thinking content (hold back trailing whitespace)
-		if !done {
-			whitespaceLen := trailingWhitespaceLen(bufStr)
-			ambiguousStart := len(bufStr) - whitespaceLen
-
-			unambiguous := bufStr[:ambiguousStart]
-			ambiguous := bufStr[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, gemma4EventThinkingContent{content: unambiguous})
-			}
-		} else {
-			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, gemma4EventThinkingContent{content: bufStr})
-			}
-		}
-		return events, false
-
-	case Gemma4CollectingToolCall:
-		if idx := strings.Index(bufStr, gemma4ToolCallCloseTag); idx != -1 {
-			toolCallContent := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ToolCallCloseTag):]
-			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-			p.state = Gemma4IgnoringPostToolCallNoise
-
-			if toolCall, err := parseGemma4ToolCall(toolCallContent, p.tools); err == nil {
-				events = append(events, gemma4EventToolCall{toolCall: toolCall})
-			} else {
-				slog.Warn("gemma4 tool call parsing failed", "error", err, "content", toolCallContent)
-			}
-			return events, true
-		}
-
-		// If done, flush any accumulated tool call content even without closing tag.
-		// The model may hit a stop token before emitting <tool_call|>.
-		if done && len(bufStr) > 0 {
-			p.buffer.Reset()
-			p.state = Gemma4CollectingContent
-			if toolCall, err := parseGemma4ToolCall(bufStr, p.tools); err == nil {
-				events = append(events, gemma4EventToolCall{toolCall: toolCall})
-			} else {
-				slog.Warn("gemma4 tool call flush on done failed", "error", err, "content", bufStr)
-			}
-			return events, false
-		}
-
-		// Wait for closing tag
-		return events, false
-
-	case Gemma4IgnoringPostToolCallNoise:
-		// We've observed Gemma 4 occasionally emitting extra <tool_call|> tags
-		// after a valid tool call. We suppress those leading control tags in this
-		// immediate post-tool-call state so they do not leak into assistant
-		// content. The tradeoff is that if the model intentionally begins its next
-		// content span with one of those literal strings, we will erroneously
-		// treat it as noise and drop it. We also suppress a leading
-		// <|tool_response> marker here because the updated upstream parser/template
-		// uses it as a post-tool-call boundary.
-		bufStr = strings.TrimLeftFunc(bufStr, unicode.IsSpace)
-		p.buffer.Reset()
-		p.buffer.WriteString(bufStr)
-
-		for {
-			switch {
-			case strings.HasPrefix(bufStr, gemma4ToolCallCloseTag):
-				bufStr = strings.TrimLeftFunc(bufStr[len(gemma4ToolCallCloseTag):], unicode.IsSpace)
-			case strings.HasPrefix(bufStr, gemma4ToolResponseTag):
-				bufStr = strings.TrimLeftFunc(bufStr[len(gemma4ToolResponseTag):], unicode.IsSpace)
-			default:
-				p.buffer.Reset()
-				p.buffer.WriteString(bufStr)
-				goto strippedPostToolCallNoise
-			}
-
-			p.buffer.Reset()
-			p.buffer.WriteString(bufStr)
-		}
-
-	strippedPostToolCallNoise:
-		if bufStr == "" {
-			return events, false
-		}
-
-		if strings.HasPrefix(gemma4ToolCallCloseTag, bufStr) || strings.HasPrefix(gemma4ToolResponseTag, bufStr) {
-			if done {
-				p.buffer.Reset()
-				p.state = Gemma4CollectingContent
-			}
-			return events, false
-		}
-
-		p.state = Gemma4CollectingContent
-		return events, true
-	}
-
-	return events, false
 }
 
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:

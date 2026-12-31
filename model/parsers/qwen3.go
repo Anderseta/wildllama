@@ -167,212 +167,114 @@ func (p *Qwen3Parser) Add(s string, done bool) (content string, thinking string,
 	return contentSb.String(), thinkingSb.String(), calls, nil
 }
 
+// splitQwenSection finds the next boundary in Qwen3 and Qwen3-VL text.
+// In thinking mode a tool call may start without an explicit </think>.
+// Without a full tag, retain its possible prefix and any preceding spaces.
+func splitQwenSection(s string, thinking bool) (text, tag, remaining string) {
+	idx := strings.Index(s, toolOpenTag)
+	tag = toolOpenTag
+	if thinking {
+		if close := strings.Index(s, thinkingCloseTag); close >= 0 && (idx < 0 || close < idx) {
+			idx, tag = close, thinkingCloseTag
+		}
+	}
+	if idx >= 0 {
+		return strings.TrimRightFunc(s[:idx], unicode.IsSpace), tag, s[idx+len(tag):]
+	}
+	k := overlap(s, toolOpenTag)
+	if thinking {
+		k = max(k, overlap(s, thinkingCloseTag))
+	}
+	end := len(s) - k
+	end -= trailingWhitespaceLen(s[:end])
+	return s[:end], "", s[end:]
+}
+
 func (p *Qwen3Parser) parseEvents() []qwen3Event {
 	var all []qwen3Event
-
-	keepLooping := true
-	for keepLooping {
-		var events []qwen3Event
-		events, keepLooping = p.eat()
-		if len(events) > 0 {
-			all = append(all, events...)
-		}
-	}
-
-	if len(all) > 0 {
-		slog.Log(context.TODO(), logutil.LevelTrace, "qwen3 events parsed", "events", all, "state", p.state, "buffer", p.buffer.String())
-	}
-
-	return all
-}
-
-func (p *Qwen3Parser) eatLeadingWhitespaceAndTransitionTo(nextState qwen3ParserState) ([]qwen3Event, bool) {
-	trimmed := strings.TrimLeftFunc(p.buffer.String(), unicode.IsSpace)
-	p.buffer.Reset()
-	if trimmed == "" {
-		return nil, false
-	}
-	p.state = nextState
-	p.buffer.WriteString(trimmed)
-	return nil, true
-}
-
-func (p *Qwen3Parser) splitAtTag(tag string, trimAfter bool) (string, string) {
-	return splitAtTag(&p.buffer, tag, trimAfter)
-}
-
-func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
-	var events []qwen3Event
-
-	switch p.state {
-	case qwen3ParserStateLookingForThinkingOpen:
-		trimmed := strings.TrimLeftFunc(p.buffer.String(), unicode.IsSpace)
-		if strings.HasPrefix(trimmed, qwen3ThinkingOpenTag) {
-			after := strings.TrimPrefix(trimmed, qwen3ThinkingOpenTag)
-			after = strings.TrimLeftFunc(after, unicode.IsSpace)
-			p.buffer.Reset()
-			p.buffer.WriteString(after)
-			if after == "" {
+	remaining := p.buffer.String()
+parse:
+	for remaining != "" {
+		switch p.state {
+		case qwen3ParserStateLookingForThinkingOpen:
+			trimmed := strings.TrimLeftFunc(remaining, unicode.IsSpace)
+			if after, ok := strings.CutPrefix(trimmed, qwen3ThinkingOpenTag); ok {
+				remaining = after
 				p.state = qwen3ParserStateThinkingStartedEatingWhitespace
-			} else {
-				p.state = qwen3ParserStateCollectingThinking
-			}
-			return events, true
-		} else if strings.HasPrefix(qwen3ThinkingOpenTag, trimmed) {
-			return events, false
-		} else if trimmed == "" {
-			return events, false
-		}
-		p.state = qwen3ParserStateCollectingContent
-		return events, true
-
-	case qwen3ParserStateThinkingStartedEatingWhitespace:
-		return p.eatLeadingWhitespaceAndTransitionTo(qwen3ParserStateCollectingThinking)
-
-	case qwen3ParserStateCollectingThinking:
-		acc := p.buffer.String()
-
-		// Some qwen3 checkpoints emit an explicit opening <think> tag even
-		// though the prompt already ended with <think>. Strip exactly one
-		// leading opening tag if present.
-		if p.maybeThinkingOpenAtBOL {
-			trimmed := strings.TrimLeftFunc(acc, unicode.IsSpace)
-			if strings.HasPrefix(trimmed, qwen3ThinkingOpenTag) {
-				after := strings.TrimPrefix(trimmed, qwen3ThinkingOpenTag)
-				after = strings.TrimLeftFunc(after, unicode.IsSpace)
-				p.buffer.Reset()
-				p.buffer.WriteString(after)
-				p.maybeThinkingOpenAtBOL = false
-				if after == "" {
-					p.state = qwen3ParserStateThinkingStartedEatingWhitespace
-					return events, false
-				}
-				return events, true
-			}
-			if strings.HasPrefix(qwen3ThinkingOpenTag, trimmed) {
-				return events, false
-			}
-			p.maybeThinkingOpenAtBOL = false
-		}
-
-		thinkingCloseIdx := strings.Index(acc, qwen3ThinkingCloseTag)
-		toolOpenIdx := strings.Index(acc, qwen3ToolOpenTag)
-
-		// If a tool call starts before </think>, treat that as the end of thinking
-		// for parsing purposes and continue in tool-call mode.
-		if toolOpenIdx != -1 && (thinkingCloseIdx == -1 || toolOpenIdx < thinkingCloseIdx) {
-			before, after := p.splitAtTag(qwen3ToolOpenTag, true)
-			if len(before) > 0 {
-				events = append(events, qwen3EventThinkingContent{content: before})
-			}
-			if after == "" {
-				p.state = qwen3ParserStateToolStartedEatingWhitespace
-			} else {
-				p.state = qwen3ParserStateCollectingToolContent
-			}
-			return events, true
-		}
-
-		if strings.Contains(acc, qwen3ThinkingCloseTag) {
-			thinking, remaining := p.splitAtTag(qwen3ThinkingCloseTag, true)
-			if len(thinking) > 0 {
-				events = append(events, qwen3EventThinkingContent{content: thinking})
-			}
-			if remaining == "" {
-				p.state = qwen3ParserStateBeforeContent
+			} else if strings.HasPrefix(qwen3ThinkingOpenTag, trimmed) {
+				break parse
 			} else {
 				p.state = qwen3ParserStateCollectingContent
 			}
-			return events, true
-		} else if overlapLen := max(overlap(acc, qwen3ThinkingCloseTag), overlap(acc, qwen3ToolOpenTag)); overlapLen > 0 {
-			beforePartialTag := acc[:len(acc)-overlapLen]
-			trailingWsLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWsLen
 
-			unambiguous := acc[:ambiguousStart]
-			ambiguous := acc[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwen3EventThinkingContent{content: unambiguous})
+		case qwen3ParserStateThinkingStartedEatingWhitespace, qwen3ParserStateBeforeContent, qwen3ParserStateToolStartedEatingWhitespace:
+			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+			if remaining == "" {
+				break parse
 			}
-			return events, false
-		}
-
-		whitespaceLen := trailingWhitespaceLen(acc)
-		ambiguousStart := len(acc) - whitespaceLen
-		unambiguous := acc[:ambiguousStart]
-		ambiguous := acc[ambiguousStart:]
-		p.buffer.Reset()
-		p.buffer.WriteString(ambiguous)
-		if len(unambiguous) > 0 {
-			events = append(events, qwen3EventThinkingContent{content: unambiguous})
-		}
-		return events, false
-
-	case qwen3ParserStateBeforeContent:
-		return p.eatLeadingWhitespaceAndTransitionTo(qwen3ParserStateCollectingContent)
-
-	case qwen3ParserStateCollectingContent:
-		acc := p.buffer.String()
-		if strings.Contains(acc, qwen3ToolOpenTag) {
-			before, after := p.splitAtTag(qwen3ToolOpenTag, true)
-			if len(before) > 0 {
-				events = append(events, qwen3EventContent{content: before})
-			}
-			if after == "" {
-				p.state = qwen3ParserStateToolStartedEatingWhitespace
-			} else {
+			switch p.state {
+			case qwen3ParserStateThinkingStartedEatingWhitespace:
+				p.state = qwen3ParserStateCollectingThinking
+			case qwen3ParserStateBeforeContent:
+				p.state = qwen3ParserStateCollectingContent
+			case qwen3ParserStateToolStartedEatingWhitespace:
 				p.state = qwen3ParserStateCollectingToolContent
 			}
-			return events, true
-		} else if overlapLen := overlap(acc, qwen3ToolOpenTag); overlapLen > 0 {
-			beforePartialTag := acc[:len(acc)-overlapLen]
-			trailingWsLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWsLen
 
-			unambiguous := acc[:ambiguousStart]
-			ambiguous := acc[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwen3EventContent{content: unambiguous})
+		case qwen3ParserStateCollectingThinking, qwen3ParserStateCollectingContent:
+			thinking := p.state == qwen3ParserStateCollectingThinking
+			if thinking && p.maybeThinkingOpenAtBOL {
+				// Some checkpoints repeat the opening tag already in the prompt.
+				trimmed := strings.TrimLeftFunc(remaining, unicode.IsSpace)
+				if strings.HasPrefix(qwen3ThinkingOpenTag, trimmed) && trimmed != qwen3ThinkingOpenTag {
+					break parse
+				}
+				p.maybeThinkingOpenAtBOL = false
+				if after, ok := strings.CutPrefix(trimmed, qwen3ThinkingOpenTag); ok {
+					remaining = after
+					p.state = qwen3ParserStateThinkingStartedEatingWhitespace
+					continue
+				}
 			}
-			return events, false
-		}
+			text, tag, after := splitQwenSection(remaining, thinking)
+			if text != "" {
+				if thinking {
+					all = append(all, qwen3EventThinkingContent{content: text})
+				} else {
+					all = append(all, qwen3EventContent{content: text})
+				}
+			}
+			remaining = after
+			switch tag {
+			case qwen3ToolOpenTag:
+				p.state = qwen3ParserStateToolStartedEatingWhitespace
+			case qwen3ThinkingCloseTag:
+				p.state = qwen3ParserStateBeforeContent
+			default:
+				break parse
+			}
 
-		whitespaceLen := trailingWhitespaceLen(acc)
-		ambiguousStart := len(acc) - whitespaceLen
-		unambiguous := acc[:ambiguousStart]
-		ambiguous := acc[ambiguousStart:]
-		p.buffer.Reset()
-		p.buffer.WriteString(ambiguous)
-		if len(unambiguous) > 0 {
-			events = append(events, qwen3EventContent{content: unambiguous})
-		}
-		return events, false
-
-	case qwen3ParserStateToolStartedEatingWhitespace:
-		return p.eatLeadingWhitespaceAndTransitionTo(qwen3ParserStateCollectingToolContent)
-
-	case qwen3ParserStateCollectingToolContent:
-		acc := p.buffer.String()
-		if index := p.toolScan.closeIndex(acc); index >= 0 {
-			toolContent := strings.TrimRightFunc(acc[:index], unicode.IsSpace)
-			p.buffer.Reset()
-			p.buffer.WriteString(acc[index+len(qwen3ToolCloseTag):])
+		case qwen3ParserStateCollectingToolContent:
+			index := p.toolScan.closeIndex(remaining)
+			if index < 0 {
+				break parse
+			}
+			toolContent := strings.TrimRightFunc(remaining[:index], unicode.IsSpace)
 			if len(toolContent) == 0 {
 				slog.Warn("qwen3 tool call closing tag found but no content before it")
 			}
-			events = append(events, qwen3EventRawToolCall{raw: toolContent})
+			all = append(all, qwen3EventRawToolCall{raw: toolContent})
+			remaining = remaining[index+len(qwen3ToolCloseTag):]
 			p.state = qwen3ParserStateBeforeContent
-			return events, true
+		default:
+			panic("unreachable")
 		}
-		return events, false
-
-	default:
-		panic("unreachable")
 	}
+	keepParserSuffix(&p.buffer, remaining)
+	if len(all) > 0 {
+		slog.Log(context.TODO(), logutil.LevelTrace, "qwen3 events parsed", "events", all, "state", p.state, "buffer", p.buffer.String())
+	}
+	return all
 }
 
 var errQwenUnclosedJSONTool = errors.New("qwen tool call ended without a closing marker outside its JSON strings")

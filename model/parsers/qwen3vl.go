@@ -147,150 +147,56 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 
 func (p *Qwen3VLParser) parseEvents() []qwenEvent {
 	var all []qwenEvent
-
-	keepLooping := true
-	for keepLooping {
-		var events []qwenEvent
-		events, keepLooping = p.eat()
-		if len(events) > 0 {
-			all = append(all, events...)
+	remaining := p.buffer.String()
+parse:
+	for remaining != "" {
+		switch p.state {
+		case CollectingContent, CollectingThinkingContent:
+			thinking := p.state == CollectingThinkingContent
+			text, tag, after := splitQwenSection(remaining, thinking)
+			if text != "" {
+				if thinking {
+					all = append(all, qwenEventThinkingContent{content: text})
+				} else {
+					all = append(all, qwenEventContent{content: text})
+				}
+			}
+			remaining = after
+			switch tag {
+			case toolOpenTag:
+				// Unlike Qwen3, VL preserves the raw JSON's surrounding spaces.
+				p.state = CollectingToolContent
+			case thinkingCloseTag:
+				p.state = ThinkingDoneEatingWhitespace
+			default:
+				break parse
+			}
+		case CollectingToolContent:
+			index := p.toolScan.closeIndex(remaining)
+			if index < 0 {
+				break parse
+			}
+			if index == 0 {
+				slog.Warn("qwen tool call closing tag found but no content before it")
+			}
+			all = append(all, qwenEventRawToolCall{raw: remaining[:index]})
+			remaining = remaining[index+len(toolCloseTag):]
+			p.state = ToolCallDoneEatingWhitespace
+		case ThinkingDoneEatingWhitespace, ToolCallDoneEatingWhitespace:
+			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+			if remaining == "" {
+				break parse
+			}
+			p.state = CollectingContent
+		default:
+			panic("unreachable")
 		}
 	}
-
+	keepParserSuffix(&p.buffer, remaining)
 	if len(all) > 0 {
 		slog.Log(context.TODO(), logutil.LevelTrace, "qwen events parsed", "events", all, "state", p.state, "buffer", p.buffer.String())
 	}
-
 	return all
-}
-
-func (p *Qwen3VLParser) eatLeadingWhitespaceAndTransitionTo(nextState qwenParserState) ([]qwenEvent, bool) {
-	trimmed := strings.TrimLeftFunc(p.buffer.String(), unicode.IsSpace)
-	p.buffer.Reset()
-	if trimmed == "" {
-		return nil, false
-	}
-	p.state = nextState
-	p.buffer.WriteString(trimmed)
-	return nil, true
-}
-
-func (p *Qwen3VLParser) eat() ([]qwenEvent, bool) {
-	var events []qwenEvent
-
-	switch p.state {
-	case CollectingContent:
-		if strings.Contains(p.buffer.String(), toolOpenTag) {
-			// events = emitContentBeforeTag(p, events, toolOpenTag)
-			before, _ := splitAtTag(&p.buffer, toolOpenTag, false)
-			if len(before) > 0 {
-				events = append(events, qwenEventContent{content: before})
-			}
-			p.state = CollectingToolContent
-			return events, true
-		} else if overlapLen := overlap(p.buffer.String(), toolOpenTag); overlapLen > 0 {
-			beforePartialTag := p.buffer.String()[:len(p.buffer.String())-overlapLen]
-			trailingWhitespaceLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWhitespaceLen
-
-			unambiguous := p.buffer.String()[:ambiguousStart]
-			ambiguous := p.buffer.String()[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventContent{content: unambiguous})
-			}
-			return events, false
-		} else {
-			whitespaceLen := trailingWhitespaceLen(p.buffer.String())
-			ambiguousStart := len(p.buffer.String()) - whitespaceLen
-
-			unambiguous := p.buffer.String()[:ambiguousStart]
-			ambiguous := p.buffer.String()[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventContent{content: unambiguous})
-			}
-			return events, false
-		}
-	case CollectingToolContent:
-		acc := p.buffer.String()
-		if index := p.toolScan.closeIndex(acc); index >= 0 {
-			before := acc[:index]
-			if len(before) == 0 {
-				slog.Warn("qwen tool call closing tag found but no content before it")
-			}
-
-			after := acc[index+len(toolCloseTag):]
-			events = append(events, qwenEventRawToolCall{raw: before})
-			p.buffer.Reset()
-			p.buffer.WriteString(after)
-			p.state = ToolCallDoneEatingWhitespace
-			return events, true
-		} else {
-			return events, false
-		}
-	case CollectingThinkingContent:
-		acc := p.buffer.String()
-		thinkingCloseIdx := strings.Index(acc, thinkingCloseTag)
-		toolOpenIdx := strings.Index(acc, toolOpenTag)
-
-		// If a tool call starts before </think>, treat that as the end of thinking
-		// for parsing purposes and continue in tool-call mode.
-		if toolOpenIdx != -1 && (thinkingCloseIdx == -1 || toolOpenIdx < thinkingCloseIdx) {
-			before, _ := splitAtTag(&p.buffer, toolOpenTag, false)
-			if len(before) > 0 {
-				events = append(events, qwenEventThinkingContent{content: before})
-			}
-			p.state = CollectingToolContent
-			return events, true
-		}
-
-		if strings.Contains(acc, thinkingCloseTag) {
-			thinking, remaining := splitAtTag(&p.buffer, thinkingCloseTag, true)
-			if len(thinking) > 0 {
-				events = append(events, qwenEventThinkingContent{content: thinking})
-			}
-			if remaining == "" {
-				p.state = ThinkingDoneEatingWhitespace
-			} else {
-				p.state = CollectingContent
-			}
-			return events, true
-		} else if overlapLen := max(overlap(acc, thinkingCloseTag), overlap(acc, toolOpenTag)); overlapLen > 0 {
-			beforePartialTag := acc[:len(acc)-overlapLen]
-			trailingWhitespaceLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWhitespaceLen
-
-			unambiguous := acc[:ambiguousStart]
-			ambiguous := acc[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventThinkingContent{content: unambiguous})
-			}
-			return events, false
-		} else {
-			whitespaceLen := trailingWhitespaceLen(acc)
-			ambiguousStart := len(acc) - whitespaceLen
-
-			unambiguous := acc[:ambiguousStart]
-			ambiguous := acc[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventThinkingContent{content: unambiguous})
-			}
-			return events, false
-		}
-	case ThinkingDoneEatingWhitespace:
-		return p.eatLeadingWhitespaceAndTransitionTo(CollectingContent)
-	case ToolCallDoneEatingWhitespace:
-		return p.eatLeadingWhitespaceAndTransitionTo(CollectingContent)
-	default:
-		panic("unreachable")
-	}
 }
 
 func parseJSONToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
