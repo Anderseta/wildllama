@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -163,6 +164,7 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 		sb.WriteString(imEndTag + "\n")
 	}
 
+	sb.Grow(qwenHistoryBytes(messages, false))
 	previousTool := false
 	for i := 0; i < len(messages); {
 		message := &messages[i]
@@ -185,15 +187,9 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 					sb.writeContent(message.Content)
 					sb.WriteByte('\n')
 				}
-				for _, toolCall := range message.ToolCalls {
-					sb.WriteString("\n<tool_call>\n<function=" + toolCall.Function.Name + ">")
-					for name, value := range toolCall.Function.Arguments.All() {
-						valueStr := formatToolCallArgument(value)
-						sb.WriteString("\n<parameter=" + name + ">\n")
-						sb.writeContent(valueStr)
-						sb.WriteString("\n</parameter>")
-					}
-					sb.WriteString("\n</function>\n</tool_call>")
+				for j := range message.ToolCalls {
+					sb.WriteByte('\n')
+					writeQwenXMLToolCall(&sb, &message.ToolCalls[j].Function)
 				}
 				sb.WriteString("<|im_end|>\n")
 			} else {
@@ -235,24 +231,49 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 	return sb.String(), nil
 }
 
-func formatToolCallArgument(value any) string {
-	if value == nil {
-		return "null"
+// Qwen3 Coder and Qwen3.5/3.8 share the call body, but differ in how
+// they separate calls from the assistant's text.
+func writeQwenXMLToolCall(sb *promptBuilder, fn *api.ToolCallFunction) {
+	sb.WriteString("<tool_call>\n<function=")
+	sb.WriteString(fn.Name)
+	sb.WriteString(">\n")
+	for name, value := range fn.Arguments.All() {
+		sb.WriteString("<parameter=")
+		sb.WriteString(name)
+		sb.WriteString(">\n")
+		if number, ok := value.(float64); ok {
+			// Most JSON numbers arrive as float64. Preserve fmt's %v notation
+			// without allocating a temporary string for each parameter.
+			var buf [32]byte
+			sb.Write(strconv.AppendFloat(buf[:0], number, 'g', -1, 64))
+		} else {
+			sb.writeContent(formatToolCallArgument(value))
+		}
+		sb.WriteString("\n</parameter>\n")
 	}
+	sb.WriteString("</function>\n</tool_call>")
+}
 
+func formatToolCallArgument(value any) string {
 	switch v := value.(type) {
+	case nil:
+		return "null"
 	case string:
 		return v
 	case []byte:
 		return string(v)
+	case bool:
+		return strconv.FormatBool(v)
+	case int:
+		return strconv.Itoa(v)
+	case json.Number:
+		return string(v)
 	}
 
-	if reflect.TypeOf(value) != nil {
-		kind := reflect.TypeOf(value).Kind()
-		if kind == reflect.Map || kind == reflect.Slice || kind == reflect.Array {
-			if marshalled, err := json.Marshal(value); err == nil {
-				return string(marshalled)
-			}
+	switch reflect.TypeOf(value).Kind() {
+	case reflect.Map, reflect.Slice, reflect.Array:
+		if marshalled, err := json.Marshal(value); err == nil {
+			return string(marshalled)
 		}
 	}
 

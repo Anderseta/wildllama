@@ -105,8 +105,17 @@ func qwenHistoryBytes(messages []api.Message, alwaysThinkBlock bool) int {
 		switch m.Role {
 		case "user", "assistant", "system":
 			size += len(imStartTag) + len(m.Role) + len(imEndTag) + 2
-			if m.Role == "assistant" && alwaysThinkBlock {
-				size += len("<think>\n\n</think>\n\n") + inlinePromptBytes(m.Thinking)
+			if m.Role == "assistant" {
+				if alwaysThinkBlock {
+					size += len("<think>\n\n</think>\n\n") + inlinePromptBytes(m.Thinking)
+				}
+				// Count the tags without walking the argument map or encoding
+				// nested values twice. VL uses a similar JSON envelope.
+				for j := range m.ToolCalls {
+					fn := &m.ToolCalls[j].Function
+					size += len("<tool_call>\n<function=>\n</function>\n</tool_call>\n") + len(fn.Name)
+					size += len("<parameter=argument>\nargument\n</parameter>\n") * fn.Arguments.Len()
+				}
 			}
 		case "tool":
 			size += len("\n<tool_response>\n\n</tool_response>")
@@ -402,7 +411,7 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 			sb.writeContent(content)
 
 			if len(message.ToolCalls) > 0 {
-				for j, toolCall := range message.ToolCalls {
+				for j := range message.ToolCalls {
 					if j == 0 {
 						if strings.TrimSpace(content) != "" {
 							sb.WriteString("\n\n")
@@ -411,13 +420,7 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 						sb.WriteString("\n")
 					}
 
-					sb.WriteString("<tool_call>\n<function=" + toolCall.Function.Name + ">\n")
-					for name, value := range toolCall.Function.Arguments.All() {
-						sb.WriteString("<parameter=" + name + ">\n")
-						sb.writeContent(formatToolCallArgument(value))
-						sb.WriteString("\n</parameter>\n")
-					}
-					sb.WriteString("</function>\n</tool_call>")
+					writeQwenXMLToolCall(&sb, &message.ToolCalls[j].Function)
 				}
 			}
 

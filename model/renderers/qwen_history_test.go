@@ -1,6 +1,7 @@
 package renderers
 
 import (
+	"encoding/json"
 	"reflect"
 	"slices"
 	"strings"
@@ -253,6 +254,72 @@ func BenchmarkQwenHistory(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					if _, err := model.renderer.Render(history.messages, nil, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestQwenXMLToolHistory(t *testing.T) {
+	var fn api.ToolCallFunction
+	fn.Name = "dispatch"
+	fn.Arguments.Set("body", strings.Repeat("a", promptSpanThreshold))
+	fn.Arguments.Set("flag", true)
+	fn.Arguments.Set("count", 3)
+	fn.Arguments.Set("score", 1.25e-7)
+	fn.Arguments.Set("seed", json.Number("18446744073709551616"))
+	fn.Arguments.Set("payload", []any{nil, "a&b", map[string]any{"k": "<ok>"}})
+	fn.Arguments.Set("empty", nil)
+	want := "<tool_call>\n<function=dispatch>\n" +
+		"<parameter=body>\n" + strings.Repeat("a", promptSpanThreshold) + "\n</parameter>\n" +
+		"<parameter=flag>\ntrue\n</parameter>\n" +
+		"<parameter=count>\n3\n</parameter>\n" +
+		"<parameter=score>\n1.25e-07\n</parameter>\n" +
+		"<parameter=seed>\n18446744073709551616\n</parameter>\n" +
+		"<parameter=payload>\n[null,\"a\\u0026b\",{\"k\":\"\\u003cok\\u003e\"}]\n</parameter>\n" +
+		"<parameter=empty>\nnull\n</parameter>\n</function>\n</tool_call>"
+	messages := []api.Message{
+		{Role: "user", Content: "go"},
+		{Role: "assistant", Content: "calling", ToolCalls: []api.ToolCall{
+			{Function: fn}, {Function: api.ToolCallFunction{Name: "next"}},
+		}},
+		{Role: "tool", Content: "done"},
+	}
+	for _, model := range []string{"qwen3.5", "qwen3.8", "qwen3-coder"} {
+		got, err := rendererForName(model).Render(messages, nil, nil)
+		if err != nil || !strings.Contains(got, "calling\n\n"+want+"\n<tool_call>\n<function=next>\n</function>\n</tool_call><|im_end|>") {
+			t.Errorf("%s: unexpected calls in %q, err = %v", model, got, err)
+		}
+	}
+}
+
+func BenchmarkQwenToolCalls(b *testing.B) {
+	for _, nested := range []bool{false, true} {
+		name := "Scalar"
+		var fn api.ToolCallFunction
+		fn.Name = "search_project_files"
+		fn.Arguments.Set("pattern", "context.WithCancel")
+		fn.Arguments.Set("recursive", true)
+		fn.Arguments.Set("limit", float64(50))
+		if nested {
+			name = "Structured"
+			fn.Arguments.Set("filters", map[string]any{"extensions": []string{"go", "py"}, "ignored": false})
+		}
+		messages := []api.Message{{Role: "system", Content: "Help with code."}, {Role: "user", Content: "Search the project."}}
+		for range 128 {
+			messages = append(messages,
+				api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{Function: fn}}},
+				api.Message{Role: "tool", Content: "No matches."},
+			)
+		}
+		for _, model := range []string{"qwen3.5", "qwen3.8", "qwen3-coder", "qwen3-vl-instruct"} {
+			b.Run(model+"/"+name, func(b *testing.B) {
+				r := rendererForName(model)
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := r.Render(messages, nil, nil); err != nil {
 						b.Fatal(err)
 					}
 				}
