@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
-	"reflect"
 	"runtime"
 	"slices"
 	"sort"
@@ -2377,7 +2377,32 @@ func (req *LlmRequest) canReuseSettings(optsExisting api.Runner, trainContext in
 		optsExisting.NumGPU = -1
 		optsNew.NumGPU = -1
 	}
-	return reflect.DeepEqual(optsExisting, optsNew)
+	return sameRunnerSettings(&optsExisting, &optsNew)
+}
+
+func sameRunnerOption[T bool | int](a, b *T) bool {
+	return a == b || a != nil && b != nil && *a == *b
+}
+
+// Reuse checks run under the runner lock before and after a health probe,
+// again when acquiring a slot, and also when grouping queued requests.
+// Compare values directly, including unset vs explicitly zero options.
+// TestSchedulerRunnerFields exercises each api.Runner field independently.
+func sameRunnerSettings(a, b *api.Runner) bool {
+	return a.NumCtx == b.NumCtx && a.NumBatch == b.NumBatch && a.NumUbatch == b.NumUbatch &&
+		a.NumGPU == b.NumGPU && a.NumThread == b.NumThread &&
+		a.SpeculativeType == b.SpeculativeType && a.DraftNumPredict == b.DraftNumPredict &&
+		a.HostKVRecovery == b.HostKVRecovery &&
+		sameRunnerOption(a.OriginalUbatch, b.OriginalUbatch) &&
+		sameRunnerOption(a.KVCacheInitialTokens, b.KVCacheInitialTokens) &&
+		sameRunnerOption(a.MOERuntime, b.MOERuntime) &&
+		sameRunnerOption(a.MoeRAMLimitMiB, b.MoeRAMLimitMiB) &&
+		sameRunnerOption(a.MainGPU, b.MainGPU) &&
+		sameRunnerOption(a.GPUExclusive, b.GPUExclusive) &&
+		sameRunnerOption(a.GPUDiagnostics, b.GPUDiagnostics) &&
+		sameRunnerOption(a.GPUVRAMLimitMiB, b.GPUVRAMLimitMiB) &&
+		sameRunnerOption(a.UseMMap, b.UseMMap) &&
+		(a.RunnerEnv == nil) == (b.RunnerEnv == nil) && maps.Equal(a.RunnerEnv, b.RunnerEnv)
 }
 
 // The caller holds refMu. The same validation runs after Ping and directly
