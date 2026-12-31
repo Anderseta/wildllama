@@ -161,14 +161,24 @@ func checkpointName(name string) bool {
 	if len(name) != 64*3+3+4 || !strings.HasSuffix(name, ".slot") || name[64] != '.' || name[129] != '.' {
 		return false
 	}
+	var digest [sha256.Size]byte
 	for _, part := range []string{name[:64], name[65:129], name[130:194]} {
-		if _, err := hex.DecodeString(part); err != nil {
+		if _, err := hex.Decode(digest[:], []byte(part)); err != nil {
 			return false
 		}
 	}
 	return true
 }
+
 func (c *chatCheckpoint) files() ([]checkpointFile, int64, error) {
+	// A save may evict any family, so it needs every file's identity.
+	return c.listFiles("")
+}
+
+// Restoring only touches the selected session and runtime. Capturing a file
+// identity opens a handle on Windows, so skip unrelated slots after counting
+// their bytes against the quota for legacy readers that expand deltas.
+func (c *chatCheckpoint) listFiles(prefix string) ([]checkpointFile, int64, error) {
 	info, err := os.Lstat(c.directory)
 	if err != nil {
 		return nil, 0, err
@@ -194,6 +204,9 @@ func (c *chatCheckpoint) files() ([]checkpointFile, int64, error) {
 			return nil, 0, fmt.Errorf("invalid checkpoint directory size")
 		}
 		total += info.Size()
+		if !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
 		identity, err := filesnapshot.Capture(filepath.Join(c.directory, entry.Name()), info)
 		if err != nil {
 			return nil, 0, err
@@ -289,7 +302,7 @@ func (s *llamaServerRunner) beginChatCheckpoint(ctx context.Context, id string, 
 			lock.Close()
 		}
 	}()
-	files, used, err := c.files()
+	files, used, err := c.listFiles(c.prefix())
 	if err != nil {
 		return c, nil
 	}
@@ -407,10 +420,10 @@ func (save *checkpointWrite) mayRestore(c *chatCheckpoint) bool {
 	if save.prefix == prefix {
 		return true
 	}
-	files, _, err := c.files()
+	files, _, err := c.listFiles(prefix)
 	if err == nil {
 		for _, f := range files {
-			if f.size > 0 && f.size <= c.maxFile && strings.HasPrefix(f.name, prefix) {
+			if f.size > 0 && f.size <= c.maxFile {
 				return true
 			}
 		}

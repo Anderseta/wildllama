@@ -295,6 +295,63 @@ func TestCheckpointDirectRestoreChecksLogicalSize(t *testing.T) {
 	}
 }
 
+func TestCheckpointRestoreCountsOtherSessions(t *testing.T) {
+	// A legacy reader must materialize its delta. Unrelated slots still
+	// count against that allocation, even when they cannot be restored.
+	base := bytes.Repeat([]byte("x"), 200)
+	delta := append([]byte(fmt.Sprintf("%s%x", deltaMagic, sha256.Sum256(base))), copyRecord(96, 0)...)
+	delta = append(delta, 0)
+	s, c := newCheckpointStorage(t, func(w http.ResponseWriter, req *http.Request, scratch string) {
+		data, err := os.ReadFile(scratch)
+		if err != nil || !bytes.Equal(data, base) || req.URL.Query().Get("action") != "restore" {
+			t.Errorf("expected independent keyframe, got %d bytes: %v", len(data), err)
+		}
+		fmt.Fprintf(w, `{"n_read":%d}`, len(data))
+	})
+	s.launch.handoff.directRestore = false
+	storeCheckpointTurn(t, c, base, time.Hour)
+	storeCheckpointTurn(t, c, delta, time.Minute)
+	other := make([]byte, c.budget-int64(len(base)+len(delta))-95)
+	storeCheckpointTurn(t, s.checkpoint("other"), other, 0)
+	restored, err := s.beginChatCheckpoint(t.Context(), "chat", nil)
+	if err != nil || restored == nil || !restored.restored {
+		t.Fatalf("missing keyframe fallback: %v", err)
+	}
+	if files, used, err := c.files(); err != nil || len(files) != 3 || used != c.budget-95 {
+		t.Fatalf("changed checkpoint inventory: files=%d bytes=%d err=%v", len(files), used, err)
+	}
+}
+
+func BenchmarkCheckpointSwitch(b *testing.B) {
+	for _, count := range []int{0, 16, 64} {
+		b.Run(fmt.Sprintf("other-%d", count), func(b *testing.B) {
+			s, chat := newCheckpointStorage(b, nil)
+			for i := range count {
+				storeCheckpointTurn(b, s.checkpoint(fmt.Sprint(i)), []byte("state"), time.Minute)
+			}
+			b.Run("new", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					c, err := s.beginChatCheckpoint(b.Context(), "new", nil)
+					if err != nil || c == nil || c.restored {
+						b.Fatal(c, err)
+					}
+				}
+			})
+			storeCheckpointTurn(b, chat, []byte("saved"), time.Minute)
+			b.Run("returning-during-save", func(b *testing.B) {
+				pending := checkpointWrite{prefix: s.checkpoint("other").prefix()}
+				b.ReportAllocs()
+				for b.Loop() {
+					if !pending.mayRestore(chat) {
+						b.Fatal("missed a restorable slot")
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestCheckpointResumesDeltasAfterFullRetryExceedsBudget(t *testing.T) {
 	// The streaming reader supports a keyframe larger than half the pool.
 	// Two full turns cannot coexist, but a replacement delta still fits.
