@@ -124,7 +124,7 @@ func embeddingGroupSize(jobs []embeddingJob, maxItems, maxTokens int) int {
 }
 
 // After sorting by length, some long inputs can end up alone even though
-// they fit alongside a short one. Compare both plans before changing order.
+// they fit alongside a short one. Compare the plans before changing order.
 // On a tie keep similar lengths together to minimize padding.
 func packEmbeddingJobs(jobs []embeddingJob, maxItems, maxTokens int) []embeddingJob {
 	slices.SortStableFunc(jobs, func(a, b embeddingJob) int { return a.cost - b.cost })
@@ -140,39 +140,57 @@ func packEmbeddingJobs(jobs []embeddingJob, maxItems, maxTokens int) []embedding
 		}
 		rest = rest[n:]
 	}
-	if groups == 1+(len(jobs)-1)/maxItems {
+	minGroups := 1 + (len(jobs)-1)/maxItems
+	if groups == minGroups || jobs[0].cost > maxTokens-jobs[1].cost {
 		return jobs
 	}
-	// Plan without allocating. Only materialize a strictly cheaper order.
-	var packed []embeddingJob
-	for {
-		left, right := 0, len(jobs)
-		calls, solo := 0, 0
-		for left < right {
-			right--
-			start := left
-			budget := maxTokens - jobs[right].cost
-			for left < right && left-start < maxItems-1 && jobs[left].cost <= budget {
-				budget -= jobs[left].cost
-				left++
-			}
-			calls++
-			if left == start {
-				solo++
-			}
-			if calls >= groups || solo > singles {
-				return jobs
-			}
-			if packed != nil {
-				packed = append(packed, jobs[right])
-				packed = append(packed, jobs[start:left]...)
-			}
-		}
-		if packed != nil {
-			return packed
-		}
-		packed = make([]embeddingJob, 0, len(jobs))
+	// Compare plans without allocating. A single long row plus many tiny
+	// ones can fill all slots with half the token budget still available.
+	// Also try fitting multiple long rows before filling the remaining gaps.
+	best, solo := planEmbeddingJobs(jobs, maxItems, maxTokens, false, nil)
+	if best >= groups || solo > singles {
+		best, solo = groups, singles
 	}
+	multi := false
+	if maxItems > 2 && best > minGroups && jobs[0].cost <= maxTokens-jobs[1].cost-jobs[2].cost {
+		if n, s := planEmbeddingJobs(jobs, maxItems, maxTokens, true, nil); n < best && s <= solo {
+			best, multi = n, true
+		}
+	}
+	if best == groups {
+		return jobs
+	}
+	packed := make([]embeddingJob, len(jobs))
+	planEmbeddingJobs(jobs, maxItems, maxTokens, multi, packed)
+	return packed
+}
+
+// Each group exhausts its slots or cannot fit even the shortest remaining
+// row, so replaying the flattened plan yields exactly the same boundaries.
+func planEmbeddingJobs(jobs []embeddingJob, items, tokens int, multi bool, out []embeddingJob) (calls, singles int) {
+	for left, right := 0, len(jobs); left < right; {
+		end := right
+		right--
+		budget := tokens - jobs[right].cost
+		for multi && left < right && end-right < items && jobs[right-1].cost <= budget {
+			right--
+			budget -= jobs[right].cost
+		}
+		start := left
+		for left < right && end-right+left-start < items && jobs[left].cost <= budget {
+			budget -= jobs[left].cost
+			left++
+		}
+		calls++
+		if end-right+left-start == 1 {
+			singles++
+		}
+		if out != nil {
+			out = out[copy(out, jobs[right:end]):]
+			out = out[copy(out, jobs[start:left]):]
+		}
+	}
+	return
 }
 
 func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs []embeddingInput,
@@ -189,8 +207,11 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 	}
 	defer releaseTokens()
 	texts := make([]string, 0, len(inputs))
-	positions := make(map[string][]int, min(len(inputs), 256))
+	// The ordinal follows texts through the tokenization windows. Hash the
+	// input only while deduplicating, never again to find its output row.
+	positions := make(map[string]int, min(len(inputs), 256))
 	first := make([]int, len(inputs))
+	var duplicates map[int][]int
 	for index, item := range inputs {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, true, err
@@ -201,13 +222,20 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		if len(item.text) > 16*1024*1024 {
 			return nil, 0, false, nil
 		}
-		if indices, seen := positions[item.text]; seen {
-			positions[item.text] = append(indices, index)
+		if ordinal, seen := positions[item.text]; seen {
+			if duplicates == nil {
+				duplicates = make(map[int][]int)
+			}
+			indices := duplicates[ordinal]
+			if indices == nil {
+				indices = first[ordinal : ordinal+1 : ordinal+1]
+			}
+			duplicates[ordinal] = append(indices, index)
 		} else {
+			ordinal = len(texts)
+			first[ordinal] = index
+			positions[item.text] = ordinal
 			texts = append(texts, item.text)
-			// A duplicate must not overwrite the next input's slot.
-			first[index] = index
-			positions[item.text] = first[index : index+1 : index+1]
 		}
 	}
 	jobs := make([]embeddingJob, 0, len(texts))
@@ -243,6 +271,12 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 			if err != nil {
 				return nil, 0, true, err
 			}
+			ordinal := offset + i
+			indices := duplicates[ordinal]
+			if len(indices) == 0 {
+				// A merged prefix must not overwrite the next input's slot.
+				indices = first[ordinal : ordinal+1 : ordinal+1]
+			}
 			// Original inputs are unique. Only truncation or another
 			// transformation can make two prepared strings coincide.
 			if byText == nil && text != original {
@@ -253,7 +287,7 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 			}
 			if byText != nil {
 				if existing, found := byText[text]; found {
-					jobs[existing].indices = append(jobs[existing].indices, positions[original]...)
+					jobs[existing].indices = append(jobs[existing].indices, indices...)
 					continue
 				}
 				byText[text] = len(jobs)
@@ -267,7 +301,7 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 					return nil, 0, true, err
 				}
 			}
-			jobs = append(jobs, embeddingJob{text: text, cost: len(tokenized) + 2, indices: positions[original]})
+			jobs = append(jobs, embeddingJob{text: text, cost: len(tokenized) + 2, indices: indices})
 		}
 		// Keep prepared text and exact costs for the global packer, but not all
 		// token arrays for a potentially huge indexing request. The single-item
@@ -278,11 +312,26 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 	jobs = packEmbeddingJobs(jobs, maxItems, maxTokens)
 	result := make([][]float32, len(inputs))
 	total, width := 0, 0
+	// Some runners reject pairs or triples even after advertising several
+	// slots. Remember only this request's rejected sizes. A cheaper group
+	// or a different row count may still fit.
+	var rejected [4]int
 	for offset := 0; offset < len(jobs); {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, true, err
 		}
-		end := offset + embeddingGroupSize(jobs[offset:], maxItems, maxTokens)
+		n := embeddingGroupSize(jobs[offset:], maxItems, maxTokens)
+		var cost int
+		if n == 2 || n == 3 {
+			for _, job := range jobs[offset : offset+n] {
+				cost += job.cost
+			}
+			for n > 1 && rejected[n] > 0 && cost >= rejected[n] {
+				n--
+				cost -= jobs[offset+n].cost
+			}
+		}
+		end := offset + n
 		group := jobs[offset:end]
 		var vectors [][]float32
 		var count int
@@ -294,12 +343,15 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 			}
 			vectors, count, err = batcher.EmbeddingBatch(ctx, values)
 		}
-		tooLarge := retryEmbeddingLimit(err)
+		tooLarge := err != nil && retryEmbeddingLimit(err)
 		if tooLarge && len(group) >= 4 {
 			// The runner can have a lower physical limit than it advertised.
 			// Repack from the same offset. Only successful work advances it.
 			maxItems = len(group) / 2
 			continue
+		}
+		if tooLarge {
+			rejected[n] = cost
 		}
 		if len(group) == 1 || tooLarge {
 			vectors, count, err = make([][]float32, len(group)), 0, nil
