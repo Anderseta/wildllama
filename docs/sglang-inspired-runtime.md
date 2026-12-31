@@ -117,6 +117,34 @@ Measure these CPU operations with `go test -run '^$' -bench
 -benchmem ./fs/gguf ./model/renderers ./llm ./server`. They exclude model
 inference and network transport.
 
+## Reasoning history and tool calls
+
+* [Template-specific reasoning history](https://github.com/sgl-project/sglang/blob/bddc76c2af401a7b18745da3f744b44cb686e2a7/python/sglang/srt/entrypoints/openai/serving_chat.py#L5366)
+  informs the order of context-fit probes for Qwen 3.8, D3 and reviewed
+  native templates that keep earlier reasoning. Counting still determines
+  the earliest fitting turn. A prompt that already fits needs no extra probe.
+* [Replaying native call names](https://github.com/sgl-project/sglang/blob/bddc76c2af401a7b18745da3f744b44cb686e2a7/python/sglang/srt/entrypoints/openai/serving_responses.py#L2274-L2286)
+  avoids decoding discovered schemas when resolving a namespace would leave
+  the call unchanged. Responses history decoding also reuses the native text
+  decoder on validated strings and reserves space for adjacent parallel calls.
+  Ambiguous aliases still resolve in declaration order.
+* [Qwen tool types](https://github.com/sgl-project/sglang/blob/bddc76c2af401a7b18745da3f744b44cb686e2a7/python/sglang/srt/function_call/qwen4_detector.py#L167-L195)
+  and [Glimmer tool registration](https://github.com/sgl-project/sglang/blob/bddc76c2af401a7b18745da3f744b44cb686e2a7/python/sglang/srt/function_call/muse_glimmer_detector.py#L87-L88)
+  inspired compact schema handling. Qwen, GLM, Laguna and Glimmer check
+  `anyOf` branches directly. Glimmer stores the parameter map for each
+  registered name. A tool without parameters remains registered.
+* [Skipping empty spans](https://github.com/sgl-project/sglang/blob/bddc76c2af401a7b18745da3f744b44cb686e2a7/python/sglang/srt/managers/detokenizer_manager.py#L229-L254)
+  and [incremental decoding](https://github.com/sgl-project/sglang/blob/bddc76c2af401a7b18745da3f744b44cb686e2a7/python/sglang/srt/managers/incremental_detokenize.py#L207-L257)
+  informed the native stream reader. Empty separators still reset SSE state.
+  Compact argument fragments go directly to the call buffer before the next
+  read. Only complete, validated tool calls reach the client.
+
+Run `go test -run '^$' -bench
+'PromptReasoningHistory|ResponsesCodingRequest|ResponsesReplay|StreamedToolSchema|NativeStreamChunks'
+-benchmem ./server ./openai ./model/parsers ./llm`. The prompt benchmark
+uses a synthetic token counter. The filtered completion benchmark applies
+only when the runner filters partial events.
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
