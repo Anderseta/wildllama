@@ -2673,12 +2673,10 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return fmt.Errorf("failed to marshal completion request: %v", err)
 	}
 
-	serverReq, err := s.newNativePost(ctx, "/completion", buffer.reader())
+	serverReq, err := s.newPromptPost(ctx, "/completion", buffer)
 	if err != nil {
 		return fmt.Errorf("error creating completion request: %w", err)
 	}
-	// net/http cannot infer a length for a segmented request body.
-	serverReq.ContentLength = int64(buffer.Len())
 
 	if s.launch.handoff != nil {
 		s.checkpointResident = ""
@@ -4486,24 +4484,52 @@ func decodeNativeTokens(body []byte, forward, countOnly bool) (nativeTokenReply,
 // writer consume both slices without first copying the entire prompt.
 type nativeCompletionBody struct {
 	head, tail []byte
+	text       string
 }
 
-func (b nativeCompletionBody) Len() int { return len(b.head) + len(b.tail) }
+func (b nativeCompletionBody) Len() int { return len(b.head) + len(b.text) + len(b.tail) }
 
-func (b nativeCompletionBody) Bytes() []byte { return append(b.head, b.tail...) }
+func (b nativeCompletionBody) Bytes() []byte {
+	if b.text != "" {
+		out := make([]byte, 0, b.Len())
+		out = append(out, b.head...)
+		out = append(out, b.text...)
+		return append(out, b.tail...)
+	}
+	return append(b.head, b.tail...)
+}
 
 func (b nativeCompletionBody) reader() io.Reader {
+	if b.text != "" {
+		return io.MultiReader(bytes.NewReader(b.head), strings.NewReader(b.text), bytes.NewReader(b.tail))
+	}
 	if len(b.tail) > cap(b.head)-len(b.head) {
 		return &net.Buffers{b.head, b.tail}
 	}
 	return bytes.NewReader(b.Bytes())
 }
 
+func (s *llamaServerRunner) newPromptPost(ctx context.Context, route string, body nativeCompletionBody) (nativeRequest, error) {
+	r, err := s.newNativePost(ctx, route, body.reader())
+	if err != nil {
+		return nativeRequest{}, err
+	}
+	// net/http cannot infer length or replay cursors for a segmented body.
+	r.ContentLength = int64(body.Len())
+	if body.text != "" {
+		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(body.reader()), nil }
+	}
+	return r, nil
+}
+
 func encodeNativeCompletion(req llamaServerCompletionRequest) (nativeCompletionBody, error) {
 	tokens, compact := req.Prompt.(compactCompletionTokens)
+	span := borrowNativePrompt(req.Prompt)
 	var media [][]byte
 	if compact {
 		req.Prompt = nil
+	} else if span.raw != "" {
+		req.Prompt = ""
 	} else {
 		req.Prompt, media = splitNativeMedia(req.Prompt)
 	}
@@ -4512,6 +4538,9 @@ func encodeNativeCompletion(req llamaServerCompletionRequest) (nativeCompletionB
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(req); err != nil {
 		return nativeCompletionBody{}, err
+	}
+	if span.raw != "" {
+		return span.frame(buf.Bytes(), `"prompt":""`)
 	}
 	if compact {
 		// "tokens" and "prompt" have the same width.
@@ -4560,6 +4589,10 @@ func (s *llamaServerRunner) requestTokens(ctx context.Context, content any, addS
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	span := borrowNativePrompt(content)
+	if span.raw != "" {
+		content = ""
+	}
 	req := struct {
 		Content    any  `json:"content"`
 		AddSpecial bool `json:"add_special,omitempty"`
@@ -4575,7 +4608,16 @@ func (s *llamaServerRunner) requestTokens(ctx context.Context, content any, addS
 		return nil, err
 	}
 
-	r, err := s.newNativePost(ctx, "/tokenize", data)
+	var r nativeRequest
+	if span.raw != "" {
+		body, frameErr := span.frame(data.Bytes(), `"content":""`)
+		if frameErr != nil {
+			return nil, frameErr
+		}
+		r, err = s.newPromptPost(ctx, "/tokenize", body)
+	} else {
+		r, err = s.newNativePost(ctx, "/tokenize", data)
+	}
 	if err != nil {
 		return nil, err
 	}
