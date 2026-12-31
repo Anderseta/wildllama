@@ -240,3 +240,39 @@ func BenchmarkInpaintDownscale(b *testing.B) {
 		})
 	}
 }
+
+// A few separated brush strokes can span almost the entire original raster.
+// Compare with a solid selection at exactly the same scale and bounds.
+func BenchmarkInpaintResizedMask(b *testing.B) {
+	edit := image.NewRGBA(image.Rect(0, 0, 768, 512))
+	for i := range edit.Pix {
+		edit.Pix[i] = byte(i*31 + i/73)
+		if i%4 == 3 {
+			edit.Pix[i] = 255
+		}
+	}
+	for _, name := range []string{"separated", "diagonal", "solid"} {
+		b.Run(name, func(b *testing.B) {
+			dst := image.NewNRGBA(image.Rect(0, 0, 1537, 1025))
+			mask := image.NewGray(image.Rect(0, 0, 768, 512))
+			switch name {
+			case "separated":
+				draw.Draw(mask, image.Rect(0, 0, 32, 32), image.White, image.Point{}, draw.Src)
+				draw.Draw(mask, image.Rect(736, 480, 768, 512), image.White, image.Point{}, draw.Src)
+			case "diagonal":
+				for y := range mask.Rect.Dy() {
+					x := y * 3 / 2
+					draw.Draw(mask, image.Rect(x-10, y, x+11, y+1), image.White, image.Point{}, draw.Src)
+				}
+			case "solid":
+				draw.Draw(mask, mask.Rect, image.White, image.Point{}, draw.Src)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := overlayInpaint(b.Context(), dst, edit, mask); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

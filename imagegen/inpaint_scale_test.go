@@ -68,6 +68,60 @@ func TestInpaintRegionRandomAlpha(t *testing.T) {
 	}
 }
 
+func TestInpaintResizedMaskMatchesFullCanvas(t *testing.T) {
+	rng := rand.New(rand.NewPCG(13, 75))
+	for i := range 90 {
+		b := image.Rect(-11, 7, 1+rng.IntN(1170), 9+rng.IntN(65))
+		mw, mh := 5+rng.IntN(103), 5+rng.IntN(93)
+		mask := image.NewGray(image.Rect(0, 0, mw+3, mh+4)).SubImage(image.Rect(2, 1, mw+2, mh+1)).(*image.Gray)
+		crop := b
+		cells := image.Rect(0, 0, mw, mh)
+		if i%3 == 0 {
+			cells = cells.Inset(1)
+			crop = maskRasterRect(cells, mask.Rect.Size(), b.Size()).Add(b.Min)
+		}
+		for y := cells.Min.Y; y < cells.Max.Y; y++ {
+			for x := cells.Min.X; x < cells.Max.X; x++ {
+				if rng.IntN(3) == 0 {
+					mask.Pix[y*mask.Stride+x] = 255
+				}
+			}
+		}
+		src := image.NewNRGBA(image.Rect(5, -3, 6+rng.IntN(900), 1+rng.IntN(73)))
+		for j := range src.Pix {
+			src.Pix[j] = byte(rng.Uint32())
+		}
+		var edit image.Image = src
+		if i%2 == 0 {
+			premultiplied := image.NewRGBA(src.Rect)
+			draw.Draw(premultiplied, src.Rect, src, src.Rect.Min, draw.Src)
+			edit = premultiplied
+		}
+		// Compare the complete padded storage, including protected pixels
+		// between strokes, against an independently resampled canvas.
+		got := image.NewNRGBA(b.Inset(-2))
+		want := image.NewNRGBA(got.Rect)
+		for j := range got.Pix {
+			got.Pix[j] = byte(rng.Uint32())
+		}
+		copy(want.Pix, got.Pix)
+		full := image.NewNRGBA(crop)
+		xdraw.BiLinear.Scale(full, crop, edit, edit.Bounds(), draw.Src, nil)
+		for y := range b.Dy() {
+			for x := range b.Dx() {
+				mx, my := (2*x+1)*mw/(2*b.Dx()), (2*y+1)*mh/(2*b.Dy())
+				if mask.Pix[my*mask.Stride+mx] == 255 {
+					p := b.Min.Add(image.Pt(x, y))
+					want.SetNRGBA(p.X, p.Y, full.NRGBAAt(p.X, p.Y))
+				}
+			}
+		}
+		if err := overlayInpaintRegion(t.Context(), got.SubImage(b).(*image.NRGBA), edit, mask, crop); err != nil || !bytes.Equal(want.Pix, got.Pix) {
+			t.Fatalf("case %d: %T %v to %v in %v, mask %v, err=%v", i, edit, src.Rect, crop, b, mask.Rect, err)
+		}
+	}
+}
+
 type cancelingInpaintContext struct {
 	context.Context
 	checks int

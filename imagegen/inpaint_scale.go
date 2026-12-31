@@ -52,6 +52,16 @@ type inpaintRaster struct {
 	straightAlpha bool
 }
 
+func inpaintSource(edited image.Image) (inpaintRaster, bool) {
+	switch img := edited.(type) {
+	case *image.RGBA:
+		return inpaintRaster{img.Pix, img.Stride, img.Rect.Size(), false}, true
+	case *image.NRGBA:
+		return inpaintRaster{img.Pix, img.Stride, img.Rect.Size(), true}, true
+	}
+	return inpaintRaster{}, false
+}
+
 func (src inpaintRaster) horizontalRow(row []inpaintPixel, y int, filters []inpaintFilter) {
 	scan := src.pix[y*src.stride:][:src.size.X*4]
 	for x, f := range filters {
@@ -78,18 +88,46 @@ func inpaintChannel(v, norm float64) uint16 {
 	return uint16(float64(65535*float64(v*norm)) + 0.5)
 }
 
+type inpaintSpan struct{ start, end int }
+
+func maskCell(pixel, pixels, cells int) int {
+	return int((2*int64(pixel) + 1) * int64(cells) / (2 * int64(pixels)))
+}
+
+// Map one strip of output pixel centers back into the original mask. Retain
+// holes between strokes and discard cells with no corresponding output pixel.
+func inpaintRowSpans(spans []inpaintSpan, mask *image.Gray, bounds image.Rectangle, left, y, n int) []inpaintSpan {
+	spans = spans[:0]
+	if mask == nil {
+		return append(spans, inpaintSpan{0, n})
+	}
+	mw, mh := mask.Rect.Dx(), mask.Rect.Dy()
+	x0 := left - bounds.Min.X
+	first := maskCell(x0, bounds.Dx(), mw)
+	end := maskCell(x0+n-1, bounds.Dx(), mw) + 1
+	my := maskCell(y-bounds.Min.Y, bounds.Dy(), mh)
+	row := mask.Pix[my*mask.Stride:][:end]
+	for x, last := nextMaskSpan(row, first); x < last; x, last = nextMaskSpan(row, last) {
+		lo := max(0, maskEdge(x, mw, bounds.Dx())-x0)
+		hi := min(n, maskEdge(last, mw, bounds.Dx())-x0)
+		if lo < hi {
+			spans = append(spans, inpaintSpan{lo, hi})
+		}
+	}
+	return spans
+}
+
 // The general scaler materializes 32 * crop.Width * src.Height bytes before
 // clipping its output. Bound the intermediate to a few rows of a strip,
 // independent of the full raster dimensions. Keep horizontal and vertical
 // normalization separate to preserve the same rounding at half samples.
-func scaleInpaintRegion(ctx context.Context, src inpaintRaster, crop, rect image.Rectangle) (image.Image, error) {
+func scaleInpaintRegion(ctx context.Context, src inpaintRaster, crop, rect image.Rectangle, dst *image.NRGBA, mask *image.Gray) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	b := image.Rectangle{Max: src.size}
-	dst := image.NewNRGBA(rect)
 	if b.Empty() || rect.Empty() {
-		return dst, nil
+		return nil
 	}
 	// Keep one filter footprint across adjacent output rows. For strong
 	// reductions, shrink the strip instead of evicting a row before its
@@ -101,8 +139,10 @@ func scaleInpaintRegion(ctx context.Context, src inpaintRaster, crop, rect image
 	xWeights := make([]float64, width*(1+2*((b.Dx()+crop.Dx()-1)/crop.Dx())))
 	var vertical inpaintFilter
 	cache := make([]inpaintPixel, rows*width)
-	cached := make([]int, rows)
+	type cachedRow struct{ index, start, end int }
+	cached := make([]cachedRow, rows)
 	sum := make([]inpaintPixel, width)
+	var spans []inpaintSpan
 	for left := rect.Min.X; left < rect.Max.X; left += width {
 		n := min(width, rect.Max.X-left)
 		scratch := xWeights
@@ -115,42 +155,49 @@ func scaleInpaintRegion(ctx context.Context, src inpaintRaster, crop, rect image
 		clear(cached)
 		for y := rect.Min.Y; y < rect.Max.Y; y++ {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return err
 			}
+			spans = inpaintRowSpans(spans, mask, dst.Rect, left, y, n)
+			if len(spans) == 0 {
+				continue
+			}
+			lo, hi := spans[0].start, spans[len(spans)-1].end
 			vertical = inpaintSample(y-crop.Min.Y, b.Dy(), crop.Dy(), vertical.weights)
-			clear(sum[:n])
+			clear(sum[lo:hi])
 			for k, weight := range vertical.weights {
 				if k > 0 && k%32 == 0 {
 					if err := ctx.Err(); err != nil {
-						return nil, err
+						return err
 					}
 				}
 				sy := vertical.first + k
 				slot := sy % rows
 				row := cache[slot*width:][:n]
-				if cached[slot] != sy+1 {
-					src.horizontalRow(row, sy, filters[:n])
-					cached[slot] = sy + 1
+				// Adjacent mask rows may need different parts of the same scanline.
+				if c := cached[slot]; c.index != sy || c.start > lo || c.end < hi {
+					src.horizontalRow(row[lo:hi], sy, filters[lo:hi])
+					cached[slot] = cachedRow{sy, lo, hi}
 				}
-				for i, p := range row {
+				for i := lo; i < hi; i++ {
+					p := row[i]
 					sum[i].r += float64(p.r * weight)
 					sum[i].g += float64(p.g * weight)
 					sum[i].b += float64(p.b * weight)
 					sum[i].a += float64(p.a * weight)
 				}
 			}
-			for i, p := range sum[:n] {
-				dst.SetRGBA64(left+i, y, color.RGBA64{
-					R: inpaintChannel(min(p.r, p.a), vertical.norm),
-					G: inpaintChannel(min(p.g, p.a), vertical.norm),
-					B: inpaintChannel(min(p.b, p.a), vertical.norm),
-					A: inpaintChannel(p.a, vertical.norm),
-				})
+			for _, span := range spans {
+				for i := span.start; i < span.end; i++ {
+					p := sum[i]
+					dst.SetRGBA64(left+i, y, color.RGBA64{
+						R: inpaintChannel(min(p.r, p.a), vertical.norm),
+						G: inpaintChannel(min(p.g, p.a), vertical.norm),
+						B: inpaintChannel(min(p.b, p.a), vertical.norm),
+						A: inpaintChannel(p.a, vertical.norm),
+					})
+				}
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return dst, nil
+	return ctx.Err()
 }

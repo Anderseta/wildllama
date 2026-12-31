@@ -106,6 +106,19 @@ func selectedMaskBounds(mask *image.Gray) image.Rectangle {
 	return selected
 }
 
+// nextMaskSpan returns the next selected run, or an empty span at row end.
+func nextMaskSpan(row []byte, start int) (int, int) {
+	offset := bytes.IndexByte(row[start:], 255)
+	if offset < 0 {
+		return len(row), len(row)
+	}
+	start += offset
+	if gap := bytes.IndexByte(row[start:], 0); gap >= 0 {
+		return start, start + gap
+	}
+	return start, len(row)
+}
+
 func maskRasterRect(cells image.Rectangle, mask, original image.Point) image.Rectangle {
 	return image.Rect(maskEdge(cells.Min.X, mask.X, original.X), maskEdge(cells.Min.Y, mask.Y, original.Y),
 		maskEdge(cells.Max.X, mask.X, original.X), maskEdge(cells.Max.Y, mask.Y, original.Y))
@@ -180,16 +193,7 @@ func writeInpaintMask(mask *image.Gray, dir string, w, h int, crop image.Rectang
 		// compositing still uses the original mask at original resolution.
 		for y := 0; y < mask.Rect.Dy(); y++ {
 			row := mask.Pix[y*mask.Stride : y*mask.Stride+mask.Rect.Dx()]
-			for x := 0; x < len(row); {
-				first := bytes.IndexByte(row[x:], 255)
-				if first < 0 {
-					break
-				}
-				x += first
-				end := len(row)
-				if gap := bytes.IndexByte(row[x:], 0); gap >= 0 {
-					end = x + gap
-				}
+			for x, end := nextMaskSpan(row, 0); x < end; x, end = nextMaskSpan(row, end) {
 				r := maskRasterRect(image.Rect(x, y, end, y+1), mask.Rect.Size(), original).Intersect(crop)
 				if !r.Empty() {
 					r = r.Sub(crop.Min)
@@ -205,7 +209,6 @@ func writeInpaintMask(mask *image.Gray, dir string, w, h int, crop image.Rectang
 						}
 					}
 				}
-				x = end
 			}
 		}
 	}
@@ -298,8 +301,8 @@ func inpaintCanvas(original image.Image) draw.Image {
 	return dst
 }
 
-// Keep the full bilinear coordinate transform. Restrict the destination
-// allocation and writes to the bounding rectangle of the selected mask cells.
+// Keep the full bilinear coordinate transform. The canvas and the runner's
+// decoded edit are independently owned, so resizing can write into the canvas.
 func overlayInpaint(ctx context.Context, dst draw.Image, edited image.Image, mask *image.Gray) error {
 	return overlayInpaintRegion(ctx, dst, edited, mask, image.Rectangle{})
 }
@@ -322,6 +325,11 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 		}
 		if !rect.In(crop) || !crop.In(b) {
 			return errors.New("inpaint crop no longer matches the reference")
+		}
+		if canvas, ok := dst.(*image.NRGBA); ok && edited.Bounds().Size() != crop.Size() {
+			if src, ok := inpaintSource(edited); ok {
+				return scaleInpaintRegion(ctx, src, crop, rect, canvas, mask)
+			}
 		}
 		var err error
 		edited, err = inpaintCropPixels(ctx, edited, crop, rect)
@@ -349,16 +357,7 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 			continue
 		}
 		row := mask.Pix[y*mask.Stride : y*mask.Stride+region.Max.X]
-		for x := region.Min.X; x < len(row); {
-			offset := bytes.IndexByte(row[x:], 255)
-			if offset < 0 {
-				break
-			}
-			x += offset
-			end := len(row)
-			if gap := bytes.IndexByte(row[x:], 0); gap >= 0 {
-				end = x + gap
-			}
+		for x, end := nextMaskSpan(row, region.Min.X); x < end; x, end = nextMaskSpan(row, end) {
 			rect := image.Rect(maskEdge(x, mw, b.Dx()), y0, maskEdge(end, mw, b.Dx()), y1).Add(b.Min)
 			src := edited
 			if view != nil && !rect.Empty() {
@@ -368,7 +367,6 @@ func overlayInpaintRegion(ctx context.Context, dst draw.Image, edited image.Imag
 				}
 			}
 			draw.Draw(dst, rect, src, rect.Min, draw.Src)
-			x = end
 		}
 	}
 	return ctx.Err()
@@ -395,15 +393,16 @@ func inpaintCropPixels(ctx context.Context, edited image.Image, crop, rect image
 			}
 		}
 	}
-	// The runner's 8-bit PNGs can be resized directly from their scanlines.
-	// Retain the general scaler for other color models.
-	switch img := edited.(type) {
-	case *image.RGBA:
-		return scaleInpaintRegion(ctx, inpaintRaster{img.Pix, img.Stride, src.Size(), false}, crop, rect)
-	case *image.NRGBA:
-		return scaleInpaintRegion(ctx, inpaintRaster{img.Pix, img.Stride, src.Size(), true}, crop, rect)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	scaled := image.NewNRGBA(rect)
+	if raster, ok := inpaintSource(edited); ok {
+		if err := scaleInpaintRegion(ctx, raster, crop, rect, scaled, nil); err != nil {
+			return nil, err
+		}
+		return scaled, nil
+	}
 	dx0, dx1, sx0, sx1 := inpaintScaleAxis(crop.Dx(), src.Dx(), rect.Min.X-crop.Min.X, rect.Max.X-crop.Min.X)
 	dy0, dy1, sy0, sy1 := inpaintScaleAxis(crop.Dy(), src.Dy(), rect.Min.Y-crop.Min.Y, rect.Max.Y-crop.Min.Y)
 	dr := image.Rect(dx0, dy0, dx1, dy1).Add(crop.Min)
