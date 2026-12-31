@@ -247,7 +247,7 @@ func TestInstallRecipeReservesOnlyItsOwnManifest(t *testing.T) {
 		putModel(t, filepath.Join(root, recipe.ID, c.Role, c.Filename), data)
 	}
 	source := t.TempDir()
-	p := testProfile(t, source)
+	p := testImportProfile(t, source)
 	local := Bundle{ID: "other", Profile: p, Components: []InstalledComponent{
 		{Component: Component{Role: "diffusion_model"}, Path: p.DiffusionModel},
 		{Component: Component{Role: "text_encoder"}, Path: p.TextEncoder},

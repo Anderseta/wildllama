@@ -164,12 +164,23 @@ func readBundle(path string) (Bundle, error) {
 
 func bindProfile(b *Bundle) {
 	b.Profile.ModelID = b.ID
-	embedded := b.Profile.VisionEncoder != "" && sameComponentPath(b.Profile.VisionEncoder, b.Profile.TextEncoder)
+	// Resolve profile-only references before moving the imported manifest.
+	// Declared components below remain authoritative.
+	resolve := func(path string) string {
+		if path != "" && !filepath.IsAbs(path) {
+			return filepath.Join(b.Directory, path)
+		}
+		return path
+	}
+	b.Profile.VisionEncoder = resolve(b.Profile.VisionEncoder)
+	b.Profile.Tokenizer = resolve(b.Profile.Tokenizer)
+	embedded := b.Profile.VisionEncoder != "" && sameComponentPath(b.Profile.VisionEncoder, resolve(b.Profile.TextEncoder))
 	explicitVision := false
 	for i := range b.Profile.LoRAs {
-		if b.Profile.LoRAs[i].Path != "" && !filepath.IsAbs(b.Profile.LoRAs[i].Path) {
-			b.Profile.LoRAs[i].Path = filepath.Join(b.Directory, b.Profile.LoRAs[i].Path)
-		}
+		b.Profile.LoRAs[i].Path = resolve(b.Profile.LoRAs[i].Path)
+	}
+	if b.Profile.MOSSEditLoRA != nil {
+		b.Profile.MOSSEditLoRA.Path = resolve(b.Profile.MOSSEditLoRA.Path)
 	}
 	for _, c := range b.Components {
 		switch c.Role {
@@ -332,6 +343,49 @@ func snapshotModelComponent(path string) (videoFileSnapshot, error) {
 	return snap, err
 }
 
+func inspectImportComponent(role, path string, p Profile) error {
+	if role == "tokenizer" {
+		return validateTokenizerFile(path)
+	}
+	inspection, err := InspectLocalComponent(path, role)
+	if err != nil {
+		return err
+	}
+	if inspection.Compatibility != "supported" {
+		return errors.New(inspection.Hint)
+	}
+	if role == "text_encoder" && sameComponentPath(p.VisionEncoder, path) && !inspection.SupportsEditing {
+		return errors.New("the shared encoder file has no recognized embedded vision tower")
+	}
+	return nil
+}
+
+// A profile can reference auxiliary files that are not declared components.
+// Pin these before inspecting them, then check again after long hash passes.
+type importSidecars map[string]videoFileSnapshot
+
+func (files importSidecars) capture(role, path string) error {
+	if _, ok := files[path]; ok {
+		return nil
+	}
+	snap, err := snapshotModelComponent(path)
+	if err != nil {
+		return fmt.Errorf("%s: %w", role, err)
+	}
+	files[path] = snap
+	return nil
+}
+
+func (files importSidecars) check() error {
+	for path, original := range files {
+		current, err := snapshotModelComponent(path)
+		if err != nil || !original.same(current) {
+			return fmt.Errorf("profile component %q changed during import", filepath.Base(path))
+		}
+	}
+	return nil
+}
+
 // ImportLocal validates an explicit bundle manifest and registers immutable
 // component references. Existing large weights are not copied or moved.
 func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, error) {
@@ -350,16 +404,15 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 		return b, err
 	}
 	checked := make([]videoFileSnapshot, len(b.Components))
-	verified := make(map[string]videoFileSnapshot)
+	var hasTokenizer, hasVision bool
 	for i := range b.Components {
 		c := &b.Components[i]
+		hasTokenizer = hasTokenizer || c.Role == "tokenizer"
+		hasVision = hasVision || c.Role == "vision_encoder"
 		if err := ctx.Err(); err != nil {
 			return b, err
 		}
 		snap, err := snapshotModelComponent(c.Path)
-		if err == nil {
-			err = validateBundleComponent(*c)
-		}
 		if err != nil {
 			if c.Required {
 				return b, fmt.Errorf("%s: %w", c.Role, err)
@@ -370,19 +423,51 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 			return b, fmt.Errorf("%s: component size mismatch", c.Role)
 		}
 		c.Size = snap.info.Size()
-		if c.SHA256 != "" {
-			// Embedded vision often lists the exact same multi-GB file for
-			// both roles. Reuse a digest only within this import and only
-			// for a stable identity with the same declared hash.
-			key := strings.ToLower(c.SHA256)
-			if prev, ok := verified[key]; !ok || prev.stamp == "" || !prev.same(snap) || !conditioningStampCanReuse(snap.stamp) {
-				if err := VerifyComponentFile(ctx, c.Path, c.Size, c.SHA256, nil); err != nil {
-					return b, fmt.Errorf("%s: %w", c.Role, err)
-				}
-				verified[key] = snap
-			}
+		// Magic bytes alone cannot distinguish a LoRA from a base model
+		// or a GGUF shard from a complete model. Inspect before hashing.
+		if err := inspectImportComponent(c.Role, c.Path, b.Profile); err != nil {
+			return b, fmt.Errorf("%s: %w", c.Role, err)
 		}
 		checked[i] = snap
+	}
+	// A local profile can also reference files outside the component list.
+	sidecars := make(importSidecars)
+	if !hasTokenizer && (b.Profile.Tokenizer != "" || b.Profile.ModelID == MOSSRecipeID) {
+		if err := sidecars.capture("tokenizer", b.Profile.Tokenizer); err != nil {
+			return b, err
+		}
+		if err := validateTokenizerFile(b.Profile.Tokenizer); err != nil {
+			return b, fmt.Errorf("tokenizer: %w", err)
+		}
+	}
+	if !hasVision && b.Profile.VisionEncoder != "" && !sameComponentPath(b.Profile.VisionEncoder, b.Profile.TextEncoder) {
+		if err := sidecars.capture("vision_encoder", b.Profile.VisionEncoder); err != nil {
+			return b, err
+		}
+		if err := inspectImportComponent("vision_encoder", b.Profile.VisionEncoder, b.Profile); err != nil {
+			return b, fmt.Errorf("vision_encoder: %w", err)
+		}
+	}
+	if err := b.Profile.validateLoRAs(true, sidecars); err != nil {
+		return b, err
+	}
+	// Only stream multi-GB files once all headers and active adapters pass.
+	// Embedded vision often lists the same file twice. Reuse a digest within
+	// this import only for a stable identity with the same declared hash.
+	verified := make(map[string]videoFileSnapshot)
+	for i, c := range b.Components {
+		snap := checked[i]
+		if c.SHA256 == "" || snap.info == nil {
+			continue
+		}
+		key := strings.ToLower(c.SHA256)
+		if prev, ok := verified[key]; ok && prev.stamp != "" && prev.same(snap) && conditioningStampCanReuse(snap.stamp) {
+			continue
+		}
+		if err := VerifyComponentFile(ctx, c.Path, c.Size, c.SHA256, nil); err != nil {
+			return b, fmt.Errorf("%s: %w", c.Role, err)
+		}
+		verified[key] = snap
 	}
 	directory := filepath.Join(modelsDir, b.ID)
 	if err := validateWritePath(directory); err != nil {
@@ -426,6 +511,9 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		return b, err
+	}
+	if err := sidecars.check(); err != nil {
 		return b, err
 	}
 	if err := writeBundle(filepath.Join(directory, ManifestName), b); err != nil {

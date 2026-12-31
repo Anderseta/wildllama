@@ -455,7 +455,7 @@ func TestCanceledVerificationResumesWithoutDownloadingAgain(t *testing.T) {
 }
 func TestImportAndReadOnlyStatus(t *testing.T) {
 	dir := t.TempDir()
-	p := testProfile(t, dir)
+	p := testImportProfile(t, dir)
 	b := Bundle{ID: "local-image", Name: "Local", Profile: p}
 	for role, path := range map[string]string{"diffusion_model": p.DiffusionModel, "text_encoder": p.TextEncoder, "vae": p.VAE} {
 		data, _ := os.ReadFile(path)

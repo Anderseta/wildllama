@@ -463,20 +463,8 @@ func (s RunnerStatus) validateImageInputs(p Profile, r Request) error {
 			}
 		}
 	}
-	for _, lora := range p.requestLoRAs(r.ReferenceImages) {
-		if lora.Scale == 0 {
-			continue
-		}
-		inspection, err := InspectLocalComponent(lora.Path, "lora")
-		if err != nil {
-			return fmt.Errorf("LoRA: %w", err)
-		}
-		if inspection.Compatibility != "supported" {
-			return errors.New("LoRA: " + inspection.Hint)
-		}
-		if p.UsesMOSSEdit() && sameComponentPath(lora.Path, p.MOSSEditLoRA.Path) && !inspection.MOSSEdit {
-			return errors.New("the MOSS edit adapter must carry moss-edit-lora metadata")
-		}
+	if err := p.validateLoRAs(len(r.ReferenceImages) > 0, nil); err != nil {
+		return err
 	}
 	if err := ValidateReferenceFocus(p.ModelID, len(r.ReferenceImages), r.ReferenceFocus, r.Inpaint != nil); err != nil {
 		return err
@@ -489,6 +477,42 @@ func (s RunnerStatus) validateImageInputs(p Profile, r Request) error {
 		if len(r.ReferenceFocus) > 0 && !r.ReferenceFocus[i].valid(cfg.Width, cfg.Height) {
 			return fmt.Errorf("Área de foco fora dos limites da imagem %d.", i+1)
 		}
+	}
+	return nil
+}
+
+func (p Profile) validateLoRAs(includeEdit bool, sidecars importSidecars) error {
+	check := func(lora LoRA, edit bool) error {
+		if lora.Scale == 0 {
+			return nil
+		}
+		if sidecars != nil {
+			if err := sidecars.capture("LoRA", lora.Path); err != nil {
+				return err
+			}
+		}
+		inspection, err := InspectLocalComponent(lora.Path, "lora")
+		if err != nil {
+			return fmt.Errorf("LoRA: %w", err)
+		}
+		if inspection.Compatibility != "supported" {
+			return errors.New("LoRA: " + inspection.Hint)
+		}
+		if edit && !inspection.MOSSEdit {
+			return errors.New("the MOSS edit adapter must carry moss-edit-lora metadata")
+		}
+		if !edit && inspection.MOSSEdit {
+			return errors.New("select the MOSS edit adapter only in its dedicated slot")
+		}
+		return nil
+	}
+	for _, lora := range p.LoRAs {
+		if err := check(lora, false); err != nil {
+			return err
+		}
+	}
+	if includeEdit && p.UsesMOSSEdit() {
+		return check(*p.MOSSEditLoRA, true)
 	}
 	return nil
 }

@@ -34,12 +34,42 @@ func TestCopyJobLoRARespectsReserveAndExistingFiles(t *testing.T) {
 	require.True(t, bytes.Equal(got, content))
 }
 
+// Bundle imports use the same header checks as independently selected files.
+// Runner mocks elsewhere only need magic bytes.
+func testImportProfile(t *testing.T, dir string) Profile {
+	t.Helper()
+	p := testProfile(t, dir)
+	ggufFile, _ := writeGGUFTensorFixture(t, []string{"visual.patch_embed.proj.weight", "visual.merger.linear_fc2.weight"})
+	data, err := os.ReadFile(ggufFile)
+	require.NoError(t, err)
+	putModel(t, p.DiffusionModel, data)
+	putModel(t, p.TextEncoder, data)
+	writeSafeFixture(t, p.VAE, []fixtureTensor{{"decoder.weight", "F16", []int64{1, 2}, make([]byte, 4)}})
+	return p
+}
+
+func TestImportLocalSidecarChangedDuringVerification(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "style.safetensors")
+	require.NoError(t, os.WriteFile(path, []byte("initial"), 0600))
+	files := make(importSidecars)
+	require.NoError(t, files.capture("LoRA", path))
+	require.NoError(t, files.check())
+	stamp := files[path].info.ModTime()
+	require.NoError(t, os.Rename(path, path+".previous"))
+	require.NoError(t, os.WriteFile(path, []byte("changed"), 0600))
+	require.NoError(t, os.Chtimes(path, stamp, stamp))
+	require.ErrorContains(t, files.check(), "changed during import")
+	require.NoError(t, os.Remove(path))
+	require.ErrorContains(t, files.check(), "changed during import")
+}
+
 func TestImportLocalComponentIdentityAndSize(t *testing.T) {
 	root := t.TempDir()
 	models := filepath.Join(root, "models")
 	manifest := filepath.Join(root, ManifestName)
-	p := testProfile(t, root)
-	data := modelBytes()
+	p := testImportProfile(t, root)
+	data, err := os.ReadFile(p.TextEncoder)
+	require.NoError(t, err)
 	p.VisionEncoder = p.TextEncoder
 	b := Bundle{ID: "local-integrated", Profile: p, Components: []InstalledComponent{
 		{Component: Component{Role: "diffusion_model", Size: int64(len(data)) + 1}, Path: p.DiffusionModel},
@@ -51,7 +81,7 @@ func TestImportLocalComponentIdentityAndSize(t *testing.T) {
 		require.NoError(t, writeBundle(manifest, b))
 		return ImportLocal(t.Context(), models, manifest)
 	}
-	_, err := try()
+	_, err = try()
 	require.ErrorContains(t, err, "component size mismatch")
 	b.Components[0].Size = 0
 	_, err = try()
@@ -59,7 +89,7 @@ func TestImportLocalComponentIdentityAndSize(t *testing.T) {
 	b.Components[3].SHA256 = digest(data)
 	// The same claimed hash cannot authorize another file.
 	b.Components[3].Path = filepath.Join(root, "unrelated.gguf")
-	data[100] ^= 1
+	data[len(data)-1] ^= 1
 	putModel(t, b.Components[3].Path, data)
 	_, err = try()
 	require.ErrorIs(t, err, errComponentChecksum)
@@ -69,6 +99,119 @@ func TestImportLocalComponentIdentityAndSize(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, got.Ready)
 	require.Equal(t, int64(len(data)), got.Components[0].Size)
+}
+
+func TestImportLocalValidatesWeightsAndActiveAdapters(t *testing.T) {
+	root := t.TempDir()
+	p := testImportProfile(t, root)
+	adapter := filepath.Join(root, "style.safetensors")
+	writeSafeFixture(t, adapter, []fixtureTensor{
+		{"x.lora_down.weight", "F16", []int64{1, 2}, make([]byte, 4)},
+		{"x.lora_up.weight", "F16", []int64{2, 1}, make([]byte, 4)},
+	})
+	broken, size := writeGGUFTensorFixture(t, []string{"x.weight"})
+	require.NoError(t, os.Truncate(broken, int64(size-1)))
+	for _, tc := range []struct {
+		name, base, lora, declared, wantErr string
+		disabled                            bool
+	}{
+		{name: "adapter-as-base", base: adapter, wantErr: "diffusion_model"},
+		{name: "truncated", base: broken, wantErr: "diffusion_model"},
+		{name: "base-as-adapter", declared: p.VAE, wantErr: "lora"},
+		{name: "unlisted-wrong-adapter", lora: p.VAE, wantErr: "LoRA"},
+		{name: "missing-active", lora: "gone.safetensors", wantErr: "LoRA"},
+		{name: "missing-disabled", lora: "gone.safetensors", disabled: true},
+		{name: "relative-active", lora: "style.safetensors", declared: adapter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			models := t.TempDir()
+			b := Bundle{ID: tc.name, Profile: p, Components: []InstalledComponent{
+				{Component: Component{Role: "diffusion_model"}, Path: p.DiffusionModel},
+				{Component: Component{Role: "text_encoder"}, Path: p.TextEncoder},
+				{Component: Component{Role: "vae"}, Path: p.VAE},
+			}}
+			if tc.base != "" {
+				b.Components[0].Path = tc.base
+			}
+			if tc.declared != "" {
+				b.Components = append(b.Components, InstalledComponent{Component: Component{Role: "lora"}, Path: tc.declared})
+			}
+			if tc.lora != "" {
+				b.Profile.LoRAs = []LoRA{{Path: tc.lora, Scale: 1}}
+				if tc.disabled {
+					b.Profile.LoRAs[0].Scale = 0
+				}
+			}
+			if tc.wantErr != "" {
+				// A later invalid component must fail before streaming the
+				// first large file for checksum verification.
+				b.Components[0].SHA256 = strings.Repeat("0", 64)
+			}
+			manifest := filepath.Join(root, ManifestName)
+			require.NoError(t, writeBundle(manifest, b))
+			got, err := ImportLocal(t.Context(), models, manifest)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.NotErrorIs(t, err, errComponentChecksum)
+				require.NoFileExists(t, filepath.Join(models, b.ID, ManifestName))
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, got.Ready)
+			require.Equal(t, filepath.Join(root, tc.lora), got.Profile.LoRAs[0].Path)
+		})
+	}
+}
+
+func TestImportLocalRelativeProfileFiles(t *testing.T) {
+	root, models := t.TempDir(), t.TempDir()
+	p := testImportProfile(t, root)
+	b := Bundle{ID: MOSSRecipeID, Profile: p, Components: []InstalledComponent{
+		{Component: Component{Role: "diffusion_model"}, Path: p.DiffusionModel},
+		{Component: Component{Role: "text_encoder"}, Path: p.TextEncoder},
+		{Component: Component{Role: "vae"}, Path: p.VAE},
+	}}
+	manifest := filepath.Join(root, ManifestName)
+	try := func() (Bundle, error) {
+		require.NoError(t, writeBundle(manifest, b))
+		return ImportLocal(t.Context(), models, manifest)
+	}
+	b.Profile.Tokenizer = "tokenizer.json"
+	_, err := try()
+	require.ErrorContains(t, err, "tokenizer")
+	tokenizer := filepath.Join(root, b.Profile.Tokenizer)
+	putModel(t, tokenizer, []byte(`{"model":{}}`))
+	adapter := filepath.Join(root, "edit.safetensors")
+	writeSafeFixture(t, adapter, []fixtureTensor{
+		{"x.lora_A", "F16", []int64{1, 2}, make([]byte, 4)},
+		{"x.lora_B", "F16", []int64{2, 1}, make([]byte, 4)},
+	}, map[string]string{"adapter_config": `{"format":"moss-edit-lora","format_version":1,"modules":{"x":{"rank":1}}}`})
+	b.Profile.LoRAs = []LoRA{{Path: "edit.safetensors", Scale: 1}}
+	_, err = try()
+	require.ErrorContains(t, err, "dedicated slot")
+	b.Profile.LoRAs = nil
+	b.Profile.MOSSEditLoRA = &LoRA{Path: "edit.safetensors", Scale: 1}
+	got, err := try()
+	require.NoError(t, err)
+	installed, err := readBundle(filepath.Join(got.Directory, ManifestName))
+	require.NoError(t, err)
+	require.Equal(t, tokenizer, installed.Profile.Tokenizer)
+	require.Equal(t, adapter, installed.Profile.MOSSEditLoRA.Path)
+
+	b.ID, b.Profile = "local-image", p
+	b.Profile.VisionEncoder = "edit.safetensors"
+	_, err = try()
+	require.ErrorContains(t, err, "vision_encoder")
+	textOnly, _ := writeGGUFTensorFixture(t, []string{"layer.weight"})
+	b.Components[1].Path = textOnly
+	b.Profile.TextEncoder = textOnly
+	b.Profile.VisionEncoder = textOnly
+	_, err = try()
+	require.ErrorContains(t, err, "embedded vision tower")
+	b.Profile.VisionEncoder = filepath.Base(p.TextEncoder)
+	got, err = try()
+	require.NoError(t, err)
+	require.Equal(t, p.TextEncoder, got.Profile.VisionEncoder)
 }
 
 func TestMiniMaxRecipeFollowsMovedEmbeddedTower(t *testing.T) {
