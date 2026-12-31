@@ -122,14 +122,8 @@ func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, me
 		return nil, fmt.Errorf("%w negative file size", ErrUnsupported)
 	}
 	m.fileInfo = info
-	// Only reserve space when even the shortest possible descriptors
-	// (name length, rank, type and offset) can fit. Never trust an
-	// unbounded count from the header.
 	var names map[string]struct{}
-	capacity := 0
-	if remaining := info.Size() - f.reader.offset; remaining >= 0 && f.tensors.count <= uint64(remaining)/24 {
-		capacity = min(f.NumTensors(), 4096)
-	}
+	capacity := f.tensorCapacity(info.Size())
 	if shards != nil {
 		shards.reader = f.reader
 		if shards.names == nil {

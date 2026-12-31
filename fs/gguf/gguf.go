@@ -823,8 +823,34 @@ func (f *File) NumTensors() int {
 // stores it after the tensor-info table.
 func (f *File) TensorDataOffset() int64 {
 	f.finishKeyValues()
-	f.tensors.rest()
+	f.finishTensors()
 	return f.offset
+}
+
+// Reserve only for callers that require the entire table. Early lookups
+// and partial iteration can still stop after the first descriptor.
+func (f *File) finishTensors() {
+	t := f.tensors
+	if t.read != nil && t.count >= 128 && cap(t.values) < min(f.NumTensors(), 4096) {
+		if info, err := f.file.Stat(); err == nil {
+			if capacity := f.tensorCapacity(info.Size()); capacity > cap(t.values) {
+				values := make([]TensorInfo, len(t.values), capacity)
+				copy(values, t.values)
+				t.values = values
+			}
+		}
+	}
+	t.rest()
+}
+
+// Even the shortest descriptor requires a name length, rank, type and
+// offset. Never reserve from an impossible or unbounded header count.
+func (f *File) tensorCapacity(size int64) int {
+	remaining := size - f.reader.offset
+	if remaining < 0 || f.tensors.count-uint64(len(f.tensors.values)) > uint64(remaining)/24 {
+		return 0
+	}
+	return min(f.NumTensors(), 4096)
 }
 
 // ReaderAt returns a re-readable reader over the whole file. Together with
@@ -899,7 +925,7 @@ func (f *File) TensorReader(name string) (TensorInfo, io.Reader, error) {
 		return TensorInfo{}, nil, fmt.Errorf("tensor %s not found", name)
 	}
 	// fast forward through tensor info if we haven't already
-	f.tensors.rest()
+	f.finishTensors()
 	if err := f.Err(); err != nil {
 		return TensorInfo{}, nil, err
 	}

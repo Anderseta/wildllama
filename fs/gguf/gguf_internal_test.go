@@ -825,6 +825,50 @@ func TestLazyGrowthRequiresDecodedRecords(t *testing.T) {
 	}
 }
 
+func TestFinishPartiallyReadTensorTable(t *testing.T) {
+	const count = 513
+	var b bytes.Buffer
+	b.WriteString("GGUF")
+	writeInternalRaw(t, &b, uint32(3))
+	writeInternalRaw(t, &b, uint64(count))
+	writeInternalRaw(t, &b, uint64(0))
+	for i := range count {
+		writeInternalString(t, &b, fmt.Sprintf("blk.%d.weight", i))
+		writeInternalRaw(t, &b, uint32(1))
+		writeInternalRaw(t, &b, uint64(8))
+		writeInternalRaw(t, &b, uint32(TensorTypeF32))
+		writeInternalRaw(t, &b, uint64(i*32))
+	}
+	b.Write(make([]byte, 31+count*32))
+	f, err := Open(writeTempFile(t, b.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if !f.HasTensor("blk.128.weight") || !f.HasTensor("blk.0.weight") || len(f.tensors.values) != 129 || cap(f.tensors.values) >= count {
+		t.Fatal("named lookup eagerly consumed or reserved the table")
+	}
+	if _, err := f.CheckedTensorDataOffset(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range count {
+		info := f.TensorInfo(fmt.Sprintf("blk.%d.weight", i))
+		if !info.Valid() || info.Offset != uint64(i*32) {
+			t.Fatalf("descriptor %d after completing table: %+v", i, info)
+		}
+	}
+
+	// A short file cannot substantiate its declared count.
+	short, err := Open(writeTempFile(t, b.Bytes()[:24]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer short.Close()
+	if _, err := short.CheckedTensorDataOffset(); !errors.Is(err, io.EOF) || cap(short.tensors.values) != 0 {
+		t.Fatalf("short table capacity %d, error %v", cap(short.tensors.values), err)
+	}
+}
+
 func TestReadFileMetadataDoesNotPreallocateDeclaredKeyValues(t *testing.T) {
 	var b bytes.Buffer
 	b.WriteString("GGUF")
