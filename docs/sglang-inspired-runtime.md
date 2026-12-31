@@ -7,6 +7,38 @@ and [post-verification graphs](https://github.com/sgl-project/sglang/blob/3b6c28
 to the existing GGML/llama.cpp runtime. The implementation preserves existing
 model formats, context capacity, sampling settings and saved profiles.
 
+## Host work on the request path
+
+These Go adaptations use the existing native protocol. They run automatically
+on eligible requests and require no Python service, CUDA rebuild or profile change.
+
+* [Incremental marker recognition](https://github.com/sgl-project/sglang/blob/37a2fb644647eb5817c8600410ff5759cd82ab92/python/sglang/srt/function_call/qwen4_detector.py#L892)
+  lets Qwen-family parsers emit comparisons and markup without sending every
+  angle bracket through the tool grammar. Each parser still owns its delimiters
+  and whitespace rules. [Poolside](https://github.com/sgl-project/sglang/blob/37a2fb644647eb5817c8600410ff5759cd82ab92/python/sglang/srt/function_call/poolside_v1_detector.py)
+  inspired scanning only the incoming fragment and possible marker overlap
+  while Laguna holds an ambiguous alias or JSON object.
+* [Dynamic tokenization](https://github.com/sgl-project/sglang/blob/37a2fb644647eb5817c8600410ff5759cd82ab92/python/sglang/srt/managers/async_dynamic_batch_tokenizer.py#L65)
+  separates tokenizer width from embedding slots. For a single-slot runner
+  with a physical token limit, up to eight pending texts from the same request
+  share a tokenizer call (256 KiB combined). Eight active rows can overlap
+  preparation. Each embedding still uses one slot. Media and large individual
+  texts keep their own tokenization. Unsupported or size-limited batches
+  fall back to individual calls. No inputs are shared between requests.
+* [Vision geometry reuse](https://github.com/sgl-project/sglang/blob/37a2fb644647eb5817c8600410ff5759cd82ab92/python/sglang/srt/multimodal/vision_geometry_cache.py#L90)
+  avoids reading headers for fixed visual budgets. Dynamic estimates can
+  reuse the last short header only when every byte requested by the decoder
+  matches and no read exceeded the available data. Each image still counts.
+* [Admission on reuse](https://github.com/sgl-project/sglang/blob/37a2fb644647eb5817c8600410ff5759cd82ab92/python/sglang/srt/multimodal/cache/preprocess_cache.py#L425)
+  lets a recurring WebP displace stale conversions after a context cut.
+  The per-request cache retains at most eight entries and 4 MiB of keys and
+  PNG buffers. A fingerprint informs admission only. Hits require identical bytes.
+
+To measure host costs independently of inference, run `go test -run '^$'
+-bench 'StreamedMarkup|LagunaPendingCode|EmbeddingSingleSlotWindows|ChatMediaGeometry|NativeMediaWindow'
+-benchmem ./model/parsers ./server ./llm`. The loopback fixture measures the
+tokenizer transport. The in-process control omits that cost.
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
