@@ -182,7 +182,12 @@ func splitAtTag(sb *strings.Builder, tag string, trimAfter bool) (string, string
 func appendToolDelta(buf *strings.Builder, s string, waiting bool, tag string) bool {
 	before := buf.Len()
 	buf.WriteString(s)
-	return waiting && !strings.Contains(buf.String()[max(0, before-len(tag)+1):], tag)
+	if !waiting || tag == "" {
+		return false
+	}
+	// A newly completed tag must end in this delta. Most tool arguments
+	// contain no such byte, so skip even the split-tag overlap search.
+	return strings.IndexByte(s, tag[len(tag)-1]) < 0 || !strings.Contains(buf.String()[max(0, before-len(tag)+1):], tag)
 }
 
 // valueTagScan recognizes wrapper endings outside a raw XML-like tool

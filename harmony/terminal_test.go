@@ -1,10 +1,36 @@
 package harmony
 
 import (
-	"github.com/ollama/ollama/api"
 	"strings"
 	"testing"
+
+	"github.com/ollama/ollama/api"
 )
+
+func TestHarmonyChannelDeltas(t *testing.T) {
+	h := NewHarmonyMessageHandler()
+	h.Init(nil, nil, nil)
+	for _, step := range []struct{ input, answer, thought, tool string }{
+		{"<|channel|>analysis<|message|>", "", "", ""},
+		{"consider ", "", "consider ", ""},
+		{"\xf0\x9f", "", "", ""},
+		{"\x99\x82", "", "🙂", ""},
+		{"<|en", "", "", ""},
+		{"d|><|start|>assistant<|channel|>final<|message|>", "", "", ""},
+		{"answer", "answer", "", ""},
+		{"<|en", "", "", ""},
+		{"ough", "<|enough", "", ""},
+		{"<|end|><|start|>assistant<|channel|>commentary to=functions.write<|message|>", "", "", ""},
+		{`{"text":"`, "", "", `{"text":"`},
+		{"private", "", "", "private"},
+		{`"}<|end|>`, "", "", `"}`},
+	} {
+		answer, thought, tool := h.AddContent(step.input, h.toolAccumulator)
+		if answer != step.answer || thought != step.thought || tool != step.tool {
+			t.Fatalf("chunk %q: answer %q, thought %q, tool %q", step.input, answer, thought, tool)
+		}
+	}
+}
 
 func TestHarmonyFinalAndReuse(t *testing.T) {
 	h := NewHarmonyMessageHandler()

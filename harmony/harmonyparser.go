@@ -1,6 +1,7 @@
 package harmony
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -267,6 +268,22 @@ func NewHarmonyMessageHandler() *HarmonyMessageHandler {
 // AddContent processes the content and returns the content, thinking, and tool content.
 // content and thinking are already fully parsed, but tool content still needs to be passed to the tool parser
 func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyToolCallAccumulator) (string, string, string) {
+	// Ordinary deltas belong entirely to the active channel. Keep the event
+	// path for pending UTF-8, possible end tags and detailed trace logging.
+	p := h.HarmonyParser
+	if p.state == harmonyParserState_ParsingContent && p.acc.Len() == 0 && p.MessageEndTag != "" &&
+		strings.IndexByte(content, p.MessageEndTag[0]) < 0 && streamio.CompleteUTF8Prefix(content) == len(content) &&
+		!logutil.TraceEnabled(context.Background()) {
+		switch h.state {
+		case harmonyMessageState_Normal:
+			return content, "", ""
+		case harmonyMessageState_Thinking:
+			return "", content, ""
+		case harmonyMessageState_ToolCalling:
+			return "", "", content
+		}
+	}
+
 	contentSb := strings.Builder{}
 	thinkingSb := strings.Builder{}
 	toolContentSb := strings.Builder{}

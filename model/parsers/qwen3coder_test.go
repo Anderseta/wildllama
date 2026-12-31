@@ -2,10 +2,31 @@ package parsers
 
 import (
 	"reflect"
+	"regexp"
 	"testing"
 
 	"github.com/ollama/ollama/api"
 )
+
+var qwenXMLTagRegex = regexp.MustCompile(qwenXMLTagPattern)
+
+func TestQwenXMLTagIndexes(t *testing.T) {
+	for _, raw := range []string{
+		"if x < y && a > b { return \"<p>hi</p>\" }",
+		`<function=write><parameter=body>if x < y { print("</tool_call>") }</parameter></function>`,
+		`<function name="a>b"><parameter name="x">😊<parameter=y>v</parameter></parameter></function>`,
+		`<<function=><parameter=a<b><parameter><not_a_tag></parameter></function>`,
+		"<function\nname=\"x\">\xff<parameter=name>\t</parameter></function>",
+	} {
+		for end := range len(raw) + 1 {
+			got := qwenXMLTagIndexes(raw[:end])
+			want := qwenXMLTagRegex.FindAllStringIndex(raw[:end], -1)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("input %q: tags %v, want %v", raw[:end], got, want)
+			}
+		}
+	}
+}
 
 // tool creates a test tool with the given name and properties
 func tool(name string, props map[string]api.ToolProperty) api.Tool {
