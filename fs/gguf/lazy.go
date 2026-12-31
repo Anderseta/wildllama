@@ -53,6 +53,14 @@ func (g *lazy[T]) next() (T, bool) {
 		g.read = nil
 		return zero, false
 	}
+	// Large expert tables otherwise copy the parsed descriptors through
+	// many intermediate slices. Grow only after another successful read,
+	// at most doubling the proven prefix, and stop at the declared count.
+	if index == cap(g.values) && index >= 128 {
+		next := make([]T, index, min(g.count, 2*uint64(index)))
+		copy(next, g.values)
+		g.values = next
+	}
 	g.values = append(g.values, value)
 	return value, true
 }

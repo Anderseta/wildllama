@@ -1,8 +1,11 @@
 package safetensors
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 )
@@ -28,6 +31,14 @@ func (m *weightMap) UnmarshalJSON(data []byte) error {
 	if *m != nil {
 		return fmt.Errorf("duplicate weight_map in safetensors index")
 	}
+	// The enclosing json.Unmarshal has already validated the syntax.
+	// Leave escapes and UTF-8 replacement to the standard decoder.
+	if len(data) >= 4096 && data[0] == '{' && bytes.IndexByte(data, '\\') < 0 && utf8.Valid(data) {
+		if files := compactWeightMap(data); files != nil {
+			*m = files
+			return nil
+		}
+	}
 	var files map[string]string
 	if err := json.Unmarshal(data, &files); err != nil {
 		return err
@@ -37,6 +48,37 @@ func (m *weightMap) UnmarshalJSON(data []byte) error {
 	}
 	*m = files
 	return nil
+}
+
+// Expert indexes repeat a handful of shard paths across thousands of
+// entries. Copy each common path once and pack names in bounded chunks.
+// Fall back on duplicates and non-strings to preserve the usual errors.
+func compactWeightMap(data []byte) map[string]string {
+	files := make(map[string]string, min(bytes.Count(data, []byte(":")), 4096))
+	shards := make(map[string]string)
+	var names strings.Builder
+	err := jsonparser.ObjectEach(data, func(key, raw []byte, kind jsonparser.ValueType, _ int) error {
+		if kind != jsonparser.String {
+			return jsonparser.MalformedObjectError
+		}
+		path, ok := shards[string(raw)]
+		if !ok {
+			path = string(raw)
+			if len(shards) < 256 {
+				shards[path] = path
+			}
+		}
+		count := len(files)
+		files[compactString(&names, key)] = path
+		if len(files) == count {
+			return jsonparser.MalformedObjectError
+		}
+		return nil
+	})
+	if err != nil {
+		return nil
+	}
+	return files
 }
 
 // encoding/json silently merges repeated keys. Count the original members

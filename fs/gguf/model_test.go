@@ -224,6 +224,34 @@ func BenchmarkReadExpertShards(b *testing.B) {
 	}
 }
 
+func BenchmarkExpertTable(b *testing.B) {
+	for _, count := range []int{2048, 8192} {
+		path := expertShardFixture(b, 1, count)[0]
+		b.Run(fmt.Sprintf("open/%d", count), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				f, err := gguf.Open(path)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_, err = f.CheckedTensorDataOffset()
+				if closeErr := f.Close(); err != nil || closeErr != nil || f.NumTensors() != count {
+					b.Fatal(err, closeErr)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("metadata/%d", count), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				m, err := gguf.ReadFileMetadata(path, 1)
+				if err != nil || m.NumTensors() != count {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestReadExpertShardsPreservesDescriptors(t *testing.T) {
 	const parts, count = 3, 347
 	paths := expertShardFixture(t, parts, count)

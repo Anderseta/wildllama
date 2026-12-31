@@ -807,6 +807,24 @@ func TestReadFileMetadataLegacyEncoding(t *testing.T) {
 	}
 }
 
+func TestLazyGrowthRequiresDecodedRecords(t *testing.T) {
+	// A header may claim far more records than the file contains.
+	for _, available := range []int{128, 129} {
+		g := lazy[int]{count: uint64(maxInt()), values: make([]int, 128)}
+		g.read = func() (int, error) {
+			if len(g.values) == available {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return len(g.values), nil
+		}
+		g.rest()
+		if !errors.Is(g.Err(), io.ErrUnexpectedEOF) || len(g.values) != available ||
+			cap(g.values) > 256 || (available == 128 && cap(g.values) != 128) {
+			t.Fatalf("available=%d, len=%d, cap=%d, err=%v", available, len(g.values), cap(g.values), g.Err())
+		}
+	}
+}
+
 func TestReadFileMetadataDoesNotPreallocateDeclaredKeyValues(t *testing.T) {
 	var b bytes.Buffer
 	b.WriteString("GGUF")
