@@ -131,7 +131,7 @@ func TestPromptTruncationKeepsRequiredQwenQueryWithFinalToolGroup(t *testing.T) 
 			runner := &mockRunner{TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
 				return renderPrompt(m, req.Messages, nil, nil)
 			}}
-			got, _, err := truncateNativeChatMessages(t.Context(), native, runner, opts, &llm.ChatRequest{Messages: history}, true, "")
+			got, _, err := truncateNativeChatMessages(t.Context(), native, runner, opts, &llm.ChatRequest{Messages: history}, true, "", nil)
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("oversized final tool group: history %+v, error %v", got, err)
 			}
@@ -222,13 +222,13 @@ func TestNativeLongTruncationMatchesLinearForReviewedTemplates(t *testing.T) {
 				}}
 				opts := &api.Options{Runner: api.Runner{NumCtx: budget}}
 				req := llm.ChatRequest{Messages: messages}
-				want, _, err := truncateNativeChatMessages(t.Context(), nil, runner, opts, &req, true, "")
+				want, _, err := truncateNativeChatMessages(t.Context(), nil, runner, opts, &req, true, "", nil)
 				if err != nil {
 					t.Fatal(err)
 				}
 				linear := counts
 				counts = 0
-				got, _, err := truncateNativeChatMessages(t.Context(), m, runner, opts, &req, true, "")
+				got, _, err := truncateNativeChatMessages(t.Context(), m, runner, opts, &req, true, "", nil)
 				if err != nil || !reflect.DeepEqual(got, want) {
 					t.Fatalf("budget=%d different retained history, err=%v", budget, err)
 				}
@@ -274,7 +274,7 @@ func TestUnknownTemplateKeepsEarliestNonMonotonicFit(t *testing.T) {
 	}}
 	for _, arch := range []string{"", "qwen4exp", "muse-glimmer"} {
 		m := &Model{metadata: ggufMetadata{KV: map[string]any{"general.architecture": arch, "tokenizer.chat_template": "custom non-monotonic template"}}}
-		got, _, err := truncateNativeChatMessages(t.Context(), m, runner, &api.Options{Runner: api.Runner{NumCtx: 4}}, &llm.ChatRequest{Messages: messages}, true, "")
+		got, _, err := truncateNativeChatMessages(t.Context(), m, runner, &api.Options{Runner: api.Runner{NumCtx: 4}}, &llm.ChatRequest{Messages: messages}, true, "", nil)
 		if err != nil || !reflect.DeepEqual(got, promptMessagesFrom(messages, 3)) {
 			t.Fatalf("%s must retain earliest fit in arbitrary template: err=%v length=%d", arch, err, len(got))
 		}
@@ -403,7 +403,7 @@ func TestNativeHistorySnapshotsSurviveBinarySizing(t *testing.T) {
 	r := &retainingHistoryRunner{}
 	req := llm.ChatRequest{Messages: longTruncationHistory()}
 	opts := &api.Options{Runner: api.Runner{NumCtx: 600}}
-	got, submit, err := truncateNativeChatMessages(t.Context(), m, r, opts, &req, true, "test")
+	got, submit, err := truncateNativeChatMessages(t.Context(), m, r, opts, &req, true, "test", nil)
 	if err != nil || len(got) != 600 || submit == nil || len(r.snapshots) < 2 {
 		t.Fatalf("selected %d messages, snapshots %d, error %v", len(got), len(r.snapshots), err)
 	}
@@ -429,7 +429,7 @@ func BenchmarkNativeHistorySelection(b *testing.B) {
 			runner := &countingHistoryRunner{}
 			b.ReportAllocs()
 			for b.Loop() {
-				got, _, err := truncateNativeChatMessages(b.Context(), nil, runner, opts, &req, true, "")
+				got, _, err := truncateNativeChatMessages(b.Context(), nil, runner, opts, &req, true, "", nil)
 				if err != nil || len(got) != tc.budget {
 					b.Fatalf("selected %d messages: %v", len(got), err)
 				}
@@ -466,7 +466,7 @@ func TestNativeQwenInstructionCompatibility(t *testing.T) {
 		{"qwen35", guard, true}, {"qwen35", guard + " {{ developer }}", false}, {"qwen35", "other template", false}, {"other", guard, false},
 	} {
 		m := &Model{metadata: ggufMetadata{KV: map[string]any{"general.architecture": tc.arch, "tokenizer.chat_template": tc.source}}}
-		req, _, err := prepareNativeChatRequest(t.Context(), m, nil, nil, llm.ChatRequest{Messages: history}, false, false)
+		req, _, err := prepareNativeChatRequest(t.Context(), m, nil, nil, llm.ChatRequest{Messages: history}, false, &nativePromptRender{})
 		if err != nil {
 			t.Fatal(err)
 		}

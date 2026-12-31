@@ -55,7 +55,7 @@ func TestNativeChatTruncationKeepsParallelToolsWithOwner(t *testing.T) {
 				}
 				return nativeChatQualityPrompt(req), nil
 			}}}
-			got, _, err := truncateNativeChatMessages(context.Background(), nil, runner, &api.Options{Runner: api.Runner{NumCtx: 6}}, &llm.ChatRequest{Messages: messages}, true, "")
+			got, _, err := truncateNativeChatMessages(context.Background(), nil, runner, &api.Options{Runner: api.Runner{NumCtx: 6}}, &llm.ChatRequest{Messages: messages}, true, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,7 +81,7 @@ func TestNativeChatOversizedLastToolGroupRetainsItsOwner(t *testing.T) {
 	runner := &mockRunner{TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
 		return nativeChatQualityPrompt(req), nil
 	}}
-	got, _, err := truncateNativeChatMessages(context.Background(), nil, runner, &api.Options{Runner: api.Runner{NumCtx: 2}}, &llm.ChatRequest{Messages: messages}, true, "")
+	got, _, err := truncateNativeChatMessages(context.Background(), nil, runner, &api.Options{Runner: api.Runner{NumCtx: 2}}, &llm.ChatRequest{Messages: messages}, true, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestNativeChatCountingIsLocalToOnePreparation(t *testing.T) {
 		return "always the same prompt", nil
 	}}}
 	for range 2 {
-		_, _, err := truncateNativeChatMessages(context.Background(), nil, runner, &api.Options{Runner: api.Runner{NumCtx: 1}}, &llm.ChatRequest{Messages: messages}, true, "")
+		_, _, err := truncateNativeChatMessages(context.Background(), nil, runner, &api.Options{Runner: api.Runner{NumCtx: 1}}, &llm.ChatRequest{Messages: messages}, true, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +132,7 @@ func (r *nativeChatSizer) ChatMediaTokenCount(_ context.Context, req llm.ChatReq
 func TestNativeChatSizerStillCountsMedia(t *testing.T) {
 	r := &nativeChatSizer{}
 	req := &llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "older"}, {Role: "user", Content: "latest", Images: []api.ImageData{{1}}}}}
-	msgs, _, err := truncateNativeChatMessages(t.Context(), nil, r, &api.Options{Runner: api.Runner{NumCtx: 7}}, req, true, "")
+	msgs, _, err := truncateNativeChatMessages(t.Context(), nil, r, &api.Options{Runner: api.Runner{NumCtx: 7}}, req, true, "", nil)
 	if err != nil || len(msgs) != 1 || msgs[0].Content != "latest" || r.probes == 0 || r.probes != r.media || r.countCalls != 0 {
 		t.Fatalf("retained=%v probes=%d media=%d full renders=%d err=%v", msgs, r.probes, r.media, r.countCalls, err)
 	}
@@ -149,7 +149,7 @@ func TestNativeChatUsesOptionalCombinedCount(t *testing.T) {
 		return "", nil
 	}}}
 	messages := []api.Message{{Role: "system", Content: "instructions"}, {Role: "user", Content: "hello"}}
-	got, _, err := truncateNativeChatMessages(context.Background(), nil, runner, &api.Options{Runner: api.Runner{NumCtx: 7}}, &llm.ChatRequest{Messages: messages}, true, "")
+	got, _, err := truncateNativeChatMessages(context.Background(), nil, runner, &api.Options{Runner: api.Runner{NumCtx: 7}}, &llm.ChatRequest{Messages: messages}, true, "", nil)
 	if err != nil || !reflect.DeepEqual(got, messages) || runner.countCalls != 1 {
 		t.Fatalf("got=%#v err=%v calls=%d; want one combined count and unchanged history", got, err, runner.countCalls)
 	}
@@ -162,7 +162,7 @@ func TestNativeChatTruncationStopsOnCancellation(t *testing.T) {
 		t.Error("canceled preparation must not render")
 		return "", nil
 	}}
-	_, _, err := truncateNativeChatMessages(ctx, nil, runner, &api.Options{Runner: api.Runner{NumCtx: 2}}, &llm.ChatRequest{Messages: []api.Message{{Role: "user"}, {Role: "assistant"}}}, true, "")
+	_, _, err := truncateNativeChatMessages(ctx, nil, runner, &api.Options{Runner: api.Runner{NumCtx: 2}}, &llm.ChatRequest{Messages: []api.Message{{Role: "user"}, {Role: "assistant"}}}, true, "", nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error=%v; want context cancellation", err)
 	}
@@ -194,7 +194,7 @@ func TestSingleMessageStrictBudgetReusesNativePreparation(t *testing.T) {
 	msgs := []api.Message{{Role: "user", Content: "large first prompt"}}
 	opts := &api.Options{Runner: api.Runner{NumCtx: 128}}
 	ctx := context.WithValue(t.Context(), strictBudgetKey{}, 64)
-	_, submit, err := prepareNativeChatRequest(ctx, nil, runner, opts, llm.ChatRequest{Messages: msgs}, false, true)
+	_, submit, err := prepareNativeChatRequest(ctx, nil, runner, opts, llm.ChatRequest{Messages: msgs}, false, nil)
 	if err != nil || runner.prepareCalls != 1 || runner.countCalls != 0 || submit == nil {
 		t.Fatalf("preparations=%d extra counts=%d submit=%t err=%v", runner.prepareCalls, runner.countCalls, submit != nil, err)
 	}
@@ -206,7 +206,7 @@ func TestNativeChatStrictPreparationUsesSingleSnapshot(t *testing.T) {
 		opts := &api.Options{Runner: api.Runner{NumCtx: tc.window}}
 		runner := &nativeChatPreparer{}
 		ctx := context.WithValue(t.Context(), strictBudgetKey{}, tc.budget)
-		req, submit, err := prepareNativeChatRequest(ctx, nil, runner, opts, llm.ChatRequest{Messages: msgs}, false, true)
+		req, submit, err := prepareNativeChatRequest(ctx, nil, runner, opts, llm.ChatRequest{Messages: msgs}, false, nil)
 		overflow := tc.budget == 2
 		if runner.prepareCalls != 1 || (err != nil) != overflow || (submit == nil) != overflow || (err == nil && !reflect.DeepEqual(req.Messages, msgs)) {
 			t.Fatalf("window=%d budget=%d calls=%d err=%v", tc.window, tc.budget, runner.prepareCalls, err)
@@ -223,7 +223,7 @@ func TestNativeChatKeepsOnlyWinningPreparedCandidate(t *testing.T) {
 		{Role: "user", Content: "latest"},
 	}
 	opts := &api.Options{Runner: api.Runner{NumCtx: 4}}
-	req, submit, err := prepareNativeChatRequest(t.Context(), nil, runner, opts, llm.ChatRequest{Messages: messages}, true, true)
+	req, submit, err := prepareNativeChatRequest(t.Context(), nil, runner, opts, llm.ChatRequest{Messages: messages}, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

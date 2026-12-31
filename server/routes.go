@@ -685,6 +685,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		if values.Messages != nil && values.Suffix == "" && req.Template == "" {
 			genTruncate := (req.Truncate == nil || *req.Truncate) && !m.IsMLX()
 			if m.HasChatTemplate && chatModeForModel(m) == chatExecutionModeNative {
+				var render nativePromptRender
 				nativeReq, _, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
 					Messages:    values.Messages,
 					Format:      req.Format,
@@ -693,7 +694,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					Shift:       resolveContextShift(req.Shift, m),
 					Logprobs:    req.Logprobs,
 					TopLogprobs: req.TopLogprobs,
-				}, genTruncate, false)
+				}, genTruncate, &render)
 				if err != nil {
 					slog.Error("chat template prompt error", "error", err)
 					var serr api.StatusError
@@ -704,12 +705,15 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					}
 					return
 				}
-				nativeReq.Messages, media, err = imageTaggedMessages(m, nativeReq.Messages, true)
-				if err != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-					return
+				media = nil
+				if countChatImages(nativeReq.Messages) != 0 {
+					nativeReq.Messages, media, err = imageTaggedMessages(m, nativeReq.Messages, true)
+					if err != nil {
+						c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+						return
+					}
 				}
-				prompt, err = r.ApplyChatTemplate(c.Request.Context(), nativeReq)
+				prompt, err = render.resolve(c.Request.Context(), r, nativeReq)
 				if err != nil {
 					var serr api.StatusError
 					if errors.As(err, &serr) {
@@ -4004,7 +4008,24 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	writeChatResponse(c, req, ch)
 }
 
-func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, nativeReq llm.ChatRequest, truncate, allowPrepared bool) (llm.ChatRequest, llm.PreparedChat, error) {
+// Generate and debug previews consume the rendered text. Ordinary native
+// chat instead reuses a prepared submission and never needs the text here.
+type nativePromptRender struct {
+	text  string
+	ready bool
+}
+
+func (p nativePromptRender) resolve(ctx context.Context, r llm.LlamaServer, req llm.ChatRequest) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if p.ready {
+		return p.text, nil
+	}
+	return r.ApplyChatTemplate(ctx, req)
+}
+
+func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, nativeReq llm.ChatRequest, truncate bool, render *nativePromptRender) (llm.ChatRequest, llm.PreparedChat, error) {
 	messages, err := nativeInstructionMessages(m, nativeReq.Messages)
 	if err != nil {
 		return nativeReq, nil, err
@@ -4014,16 +4035,20 @@ func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, 
 	// Reuse the normal render/tokenization and prepared submission. For a strict
 	// budget fittingPromptStart rejects overflow before selecting any suffix.
 	truncate = truncate || strictInputBudget(ctx) > 0
-	if allowPrepared && truncate && (len(nativeReq.Messages) > 1 || strictInputBudget(ctx) > 0) && countChatImages(nativeReq.Messages) == 0 {
+	if render == nil && truncate && (len(nativeReq.Messages) > 1 || strictInputBudget(ctx) > 0) && countChatImages(nativeReq.Messages) == 0 {
 		key = crand.Text()
 	}
-	messages, submit, err := truncateNativeChatMessages(ctx, m, r, optionsForPrompt(opts, r), &nativeReq, truncate, key)
+	messages, submit, err := truncateNativeChatMessages(ctx, m, r, optionsForPrompt(opts, r), &nativeReq, truncate, key, render)
 	nativeReq.Messages = messages
 	return nativeReq, submit, err
 }
 
 func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model, r llm.LlamaServer, opts *api.Options, msgs []api.Message, checkpointStart, checkpointLoaded time.Time, recovery recoverHostKV) {
 	truncate := req.Truncate == nil || *req.Truncate
+	var render *nativePromptRender
+	if req.DebugRenderOnly {
+		render = new(nativePromptRender)
+	}
 	nativeReq, prepared, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
 		CheckpointSession: localCheckpointSession(c, msgs),
 		Messages:          msgs,
@@ -4034,7 +4059,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		Shift:             resolveContextShift(req.Shift, m),
 		Logprobs:          req.Logprobs,
 		TopLogprobs:       req.TopLogprobs,
-	}, truncate, !req.DebugRenderOnly)
+	}, truncate, render)
 	if err != nil {
 		slog.Error("chat template prompt error", "error", err)
 		var serr api.StatusError
@@ -4047,7 +4072,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	}
 
 	if req.DebugRenderOnly {
-		prompt, err := r.ApplyChatTemplate(c.Request.Context(), nativeReq)
+		prompt, err := render.resolve(c.Request.Context(), r, nativeReq)
 		if err != nil {
 			var serr api.StatusError
 			if errors.As(err, &serr) {
@@ -4122,7 +4147,10 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	writeChatResponse(c, req, ch)
 }
 
-func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req *llm.ChatRequest, truncate bool, prepareKey string) ([]api.Message, llm.PreparedChat, error) {
+func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req *llm.ChatRequest, truncate bool, prepareKey string, render *nativePromptRender) ([]api.Message, llm.PreparedChat, error) {
+	if render != nil {
+		*render = nativePromptRender{}
+	}
 	strict := strictInputBudget(ctx)
 	if !truncate || opts == nil || (strict == 0 && (opts.NumCtx <= 0 || len(req.Messages) <= 1)) {
 		return req.Messages, nil, nil
@@ -4146,6 +4174,9 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	counter, canCount := r.(interface {
 		ApplyChatTemplateWithTokenCount(context.Context, llm.ChatRequest) (string, int, error)
 	})
+	fitting, canFit := r.(interface {
+		RenderFittingChatTemplate(context.Context, llm.ChatRequest, int) (string, int, error)
+	})
 	mediaCounter, hasMediaCounter := r.(interface {
 		ChatMediaTokenCount(context.Context, llm.ChatRequest) (int, error)
 	})
@@ -4154,6 +4185,14 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	})
 	// Non-strict prepared requests are text-only.
 	hasMedia := (strict > 0 || prepareKey == "") && countChatImages(req.Messages) > 0
+	// Generate replaces attachments with numbered placeholders after sizing.
+	// A multimodal probe is not the final template in that case.
+	if hasMedia || prepareKey != "" || (canSize && !canCount && !canFit) {
+		render = nil
+	}
+	budget := promptInputLimit(opts.NumCtx, strict)
+	renderStart := -1
+	var fit string
 	if hasMedia && native {
 		req.EnableMediaReuse()
 	}
@@ -4205,8 +4244,8 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			}
 		}
 		var ctxLen int
+		var rendered string
 		if canPrepare && prepareKey != "" {
-			budget := promptInputLimit(opts.NumCtx, strict)
 			count, prepared, err := preparer.PrepareChatSnapshot(ctx, renderReq, prepareKey, budget)
 			if err != nil {
 				return 0, err
@@ -4220,17 +4259,24 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 					scratch = nil
 				}
 			}
-		} else if canSize {
+		} else if canFit && render != nil {
+			prompt, count, err := fitting.RenderFittingChatTemplate(ctx, renderReq, budget)
+			if err != nil {
+				return 0, err
+			}
+			rendered, ctxLen = prompt, count
+		} else if canSize && render == nil {
 			count, err := sizer.ChatTemplateTokenCount(ctx, renderReq)
 			if err != nil {
 				return 0, err
 			}
 			ctxLen = count
 		} else if canCount {
-			_, count, err := counter.ApplyChatTemplateWithTokenCount(ctx, renderReq)
+			prompt, count, err := counter.ApplyChatTemplateWithTokenCount(ctx, renderReq)
 			if err != nil {
 				return 0, err
 			}
+			rendered = prompt
 			ctxLen = count
 		} else {
 			prompt, err := r.ApplyChatTemplate(ctx, renderReq)
@@ -4249,6 +4295,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 				haveTokenCount = true
 			}
 			ctxLen = previousTokenCount
+			rendered = prompt
 		}
 		mediaTokens := mediaBudget.at(i)
 		if hasMediaCounter {
@@ -4265,7 +4312,11 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			return math.MaxInt, nil
 		}
 		ctxLen += mediaTokens
-
+		// History search may end with a rejected probe. Retain only one
+		// bounded, fitting result and only until the selected index is known.
+		if render != nil && ctxLen <= budget && len(rendered) <= 1<<20 {
+			renderStart, fit = i, rendered
+		}
 		return ctxLen, nil
 	})
 	if err != nil {
@@ -4277,6 +4328,9 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	}
 	if currMsgIdx != preparedStart {
 		preparedSubmit = nil
+	}
+	if render != nil && currMsgIdx == renderStart {
+		render.text, render.ready = fit, true
 	}
 	if currMsgIdx == 0 {
 		return req.Messages, preparedSubmit, nil

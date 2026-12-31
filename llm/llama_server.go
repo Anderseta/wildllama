@@ -409,7 +409,13 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 		return prompt, nil
 	}
 
-	body, err := s.tokenizeReply(ctx, prompt, true, false)
+	resp, err := s.requestTokens(ctx, prompt, true, false)
+	if err != nil {
+		return nil, err
+	}
+	// Forwarded completions keep and modify the wire bytes after decoding.
+	// Use owned storage here, unlike counts and materialized ID lists.
+	body, err := readNativeResponse(ctx, resp)
 	if err != nil {
 		return nil, err
 	}
@@ -2949,11 +2955,20 @@ func (s *llamaServerRunner) CountChatInput(ctx context.Context, req ChatRequest)
 // BOS/special-token policy. Older payloads omit token_count and use /tokenize.
 // Media token accounting remains the caller's separate, model-aware concern.
 func (s *llamaServerRunner) ApplyChatTemplateWithTokenCount(ctx context.Context, req ChatRequest) (string, int, error) {
-	response, err := s.applyChatTemplate(ctx, req, renderAndCountTemplate, "", 0)
+	return s.RenderFittingChatTemplate(ctx, req, 0)
+}
+
+// RenderFittingChatTemplate returns an exact count but omits the prompt for a
+// rejected probe. A positive budget without a key is local to the decoder.
+func (s *llamaServerRunner) RenderFittingChatTemplate(ctx context.Context, req ChatRequest, budget int) (string, int, error) {
+	response, err := s.applyChatTemplate(ctx, req, renderAndCountTemplate, "", budget)
 	if err != nil {
 		return "", 0, err
 	}
 	count, err := s.chatTemplateTokenCount(ctx, response)
+	if budget > 0 && count > budget {
+		return "", count, err
+	}
 	return *response.Prompt, count, err
 }
 
@@ -3156,7 +3171,7 @@ func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *n
 	}
 
 	if data.CountTokens {
-		if prompt, count, ok := countedChatPrompt(bodyBytes, countOnly); ok {
+		if prompt, count, ok := countedChatPrompt(bodyBytes, countOnly, prepareBudget); ok {
 			if countOnly {
 				lsResp := llamaServerApplyTemplateResponse{TokenCount: &count}
 				if !prepare && data.Stream {
@@ -3202,7 +3217,7 @@ func (f *nativeTokenFrame) readCount(dst *int) bool {
 // A counted /apply-template reply can contain an entire rendered history.
 // Decode it once, or only check its syntax for sizing. Leave
 // any additional fields (especially errors) to the regular JSON decoder.
-func countedChatPrompt(body []byte, countOnly bool) (string, int, bool) {
+func countedChatPrompt(body []byte, countOnly bool, budget int) (string, int, bool) {
 	const prefix, marker = `{"prompt":`, `,"token_count":`
 	rest, ok := bytes.CutPrefix(body, []byte(prefix))
 	if !ok || len(rest) == 0 || rest[0] != '"' || bytes.HasSuffix(rest, []byte(`"}`)) {
@@ -3217,7 +3232,7 @@ func countedChatPrompt(body []byte, countOnly bool) (string, int, bool) {
 	if !frame.readCount(&count) || !frame.take("}") || len(frame) != 0 {
 		return "", 0, false
 	}
-	if countOnly {
+	if countOnly || (budget > 0 && count > budget) {
 		return "", count, validCountedString(rest[:i])
 	}
 	prompt, ok := nativeReplyText(rest[1 : i-1])
@@ -4500,11 +4515,12 @@ func decodeTokenizeResponse(body []byte) ([]int, error) {
 }
 
 func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecial bool) ([]int, error) {
-	body, err := s.tokenizeReply(ctx, content, addSpecial, false)
+	reply, err := s.transientTokenReply(ctx, content, addSpecial, false)
 	if err != nil {
 		return nil, err
 	}
-	return decodeTokenizeResponse(body)
+	defer reply.release()
+	return decodeTokenizeResponse(reply.body)
 }
 
 // Allow encodeNativeCompletion to append options to a large token list in place.
@@ -4512,7 +4528,15 @@ func readNativeReply(body io.Reader, length int64) ([]byte, error) {
 	return streamio.ReadReply(body, length, length >= 4096)
 }
 
-func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addSpecial, countOnly bool) ([]byte, error) {
+func (s *llamaServerRunner) transientTokenReply(ctx context.Context, content any, addSpecial, countOnly bool) (nativeBatch, error) {
+	resp, err := s.requestTokens(ctx, content, addSpecial, countOnly)
+	if err != nil {
+		return nativeBatch{}, err
+	}
+	return readTransientResponse(ctx, resp)
+}
+
+func (s *llamaServerRunner) requestTokens(ctx context.Context, content any, addSpecial, countOnly bool) (*http.Response, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -4539,16 +4563,14 @@ func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addS
 	if err != nil {
 		return nil, err
 	}
-	body, err := readNativeResponse(ctx, resp)
-	if err != nil {
-		return nil, err
-	}
-
 	if resp.StatusCode >= 400 {
+		body, err := readNativeResponse(ctx, resp)
+		if err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("tokenize error: %s", body)
 	}
-
-	return body, nil
+	return resp, nil
 }
 
 // Tokenize calls llama-server's /tokenize endpoint.

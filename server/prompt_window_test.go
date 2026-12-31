@@ -81,12 +81,12 @@ func TestNativeWindowMatchesEveryLinearBoundary(t *testing.T) {
 			}
 			for _, offset := range []int{-1, 0, 1} {
 				opts.NumCtx = len(p) + media.at(i) + offset
-				want, _, err := truncateNativeChatMessages(t.Context(), &slow, r, opts, req, true, "")
+				want, _, err := truncateNativeChatMessages(t.Context(), &slow, r, opts, req, true, "", nil)
 				if err != nil {
 					t.Fatal(err)
 				}
 				r.calls = 0
-				got, _, err := truncateNativeChatMessages(t.Context(), m, r, opts, req, true, "")
+				got, _, err := truncateNativeChatMessages(t.Context(), m, r, opts, req, true, "", nil)
 				if err != nil || !reflect.DeepEqual(got, want) {
 					t.Fatalf("case=%+v start=%d delta=%d got=%d want=%d err=%v", tc, i, offset, len(got), len(want), err)
 				}
@@ -114,7 +114,7 @@ func TestNativeWindowCustomMediaCounterKeepsFirstFit(t *testing.T) {
 	m, msgs := windowHistory(t, 24, false, true)
 	r := &variableMediaCost{windowSizingRunner{model: m}}
 	opts := &api.Options{Runner: api.Runner{NumCtx: 50000}}
-	got, _, err := truncateNativeChatMessages(t.Context(), m, r, opts, &llm.ChatRequest{Messages: msgs}, true, "")
+	got, _, err := truncateNativeChatMessages(t.Context(), m, r, opts, &llm.ChatRequest{Messages: msgs}, true, "", nil)
 	if err != nil || len(got) != 19 {
 		t.Fatalf("got=%d err=%v", len(got), err)
 	}
@@ -163,7 +163,7 @@ func BenchmarkNativeWindowSizing(b *testing.B) {
 			var got []api.Message
 			b.ReportAllocs()
 			for b.Loop() {
-				got, _, err = truncateNativeChatMessages(b.Context(), m, r, opts, req, true, "")
+				got, _, err = truncateNativeChatMessages(b.Context(), m, r, opts, req, true, "", nil)
 				if err != nil {
 					b.Fatal(err)
 				}

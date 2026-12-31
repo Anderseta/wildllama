@@ -90,7 +90,7 @@ func BenchmarkChatHistoryPreparation(b *testing.B) {
 				b.Fatal(err)
 			}
 			req.Messages = history
-			got, _, err := truncateNativeChatMessages(b.Context(), m, counter, opts, &req, true, "")
+			got, _, err := truncateNativeChatMessages(b.Context(), m, counter, opts, &req, true, "", nil)
 			if err != nil || len(got) != len(msgs) {
 				b.Fatal("bad history", err)
 			}

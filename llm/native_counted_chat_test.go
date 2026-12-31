@@ -37,6 +37,34 @@ func countedChatRunner(reply string, check func(*http.Request)) *llamaServerRunn
 	return r
 }
 
+func TestRenderFittingChatTemplate(t *testing.T) {
+	for _, wire := range []string{
+		`{"prompt":"café\n☁","token_count":64000}`,
+		`{"token_count":64000, "prompt":"café\n☁"}`,
+		`{"prompt":"café\n☁"}`,
+	} {
+		r := countedChatRunner(wire, func(req *http.Request) {
+			if req.Header.Get(preparedChatHeader) != "" || req.Header.Get("X-Wildllama-Chat-Token-Limit") != "" {
+				t.Fatal("local render budget leaked to runner")
+			}
+		})
+		for _, budget := range []int{63999, 64000, 0} {
+			want := "café\n☁"
+			if budget == 63999 {
+				want = ""
+			}
+			got, n, err := r.RenderFittingChatTemplate(t.Context(), ChatRequest{}, budget)
+			if err != nil || n != 64000 || got != want {
+				t.Fatalf("%s budget=%d prompt=%q count=%d err=%v", wire, budget, got, n, err)
+			}
+		}
+	}
+	r := countedChatRunner(`{"prompt":"broken\q","token_count":64000}`, nil)
+	if _, _, err := r.RenderFittingChatTemplate(t.Context(), ChatRequest{}, 99); err == nil {
+		t.Fatal("invalid oversized reply accepted")
+	}
+}
+
 func TestDirectCountedChatWire(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply       string
@@ -148,7 +176,7 @@ func TestDirectChatTokenCount(t *testing.T) {
 	} {
 		var ref llamaServerApplyTemplateResponse
 		wantErr := json.Unmarshal([]byte(raw), &ref)
-		if text, n, ok := countedChatPrompt([]byte(raw), true); ok {
+		if text, n, ok := countedChatPrompt([]byte(raw), true, 0); ok {
 			matches++
 			if wantErr != nil || ref.Prompt == nil || ref.TokenCount == nil || n != *ref.TokenCount || text != "" {
 				t.Errorf("invalid shortcut for %q: count=%d err=%v", raw, n, wantErr)
@@ -172,7 +200,7 @@ func TestCountedChatPromptOwnsText(t *testing.T) {
 		if err := json.Unmarshal(raw, &ref); err != nil {
 			t.Fatal(err)
 		}
-		got, n, ok := countedChatPrompt(raw, false)
+		got, n, ok := countedChatPrompt(raw, false, 0)
 		clear(raw) // released response buffers are cleared and reused
 		if !ok || got != *ref.Prompt || n != *ref.TokenCount {
 			t.Errorf("counted prompt changed after releasing reply for %q", part)

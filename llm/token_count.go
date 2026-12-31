@@ -18,11 +18,12 @@ func (s *llamaServerRunner) CompletionTokenCount(ctx context.Context, prompt, le
 }
 
 func (s *llamaServerRunner) tokenCount(ctx context.Context, text string, addSpecial bool) (int, error) {
-	body, err := s.tokenizeReply(ctx, text, addSpecial, true)
+	reply, err := s.transientTokenReply(ctx, text, addSpecial, true)
 	if err != nil {
 		return 0, err
 	}
-	return decodeTokenCount(body)
+	defer reply.release()
+	return decodeTokenCount(reply.body)
 }
 
 func decodeTokenCount(body []byte) (int, error) {

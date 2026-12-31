@@ -110,7 +110,7 @@ func (r *mediaCounterRunner) ChatMediaTokenCount(context.Context, llm.ChatReques
 func TestNativeMediaBudgetPrefersBackendCounter(t *testing.T) {
 	runner := &mediaCounterRunner{LlamaServer: &mockRunner{TemplateFn: func(context.Context, llm.ChatRequest) (string, error) { return "text", nil }}, count: 2100}
 	req := llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "old"}, {Role: "user", Content: "current"}}}
-	msgs, _, err := truncateNativeChatMessages(t.Context(), projectorModel("qwen2vl", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 2000}}, &req, true, "")
+	msgs, _, err := truncateNativeChatMessages(t.Context(), projectorModel("qwen2vl", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 2000}}, &req, true, "", nil)
 	if err != nil || len(msgs) != 1 || msgs[0].Content != "current" || runner.calls != 2 {
 		t.Fatalf("retained=%v calls=%d err=%v", msgs, runner.calls, err)
 	}
@@ -119,7 +119,7 @@ func TestNativeMediaBudgetPrefersBackendCounter(t *testing.T) {
 func TestNativeMediaRejectsNegativeTokenCount(t *testing.T) {
 	runner := &mediaCounterRunner{LlamaServer: &mockRunner{TemplateFn: func(context.Context, llm.ChatRequest) (string, error) { return "text", nil }}, count: -1}
 	req := llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "prior"}, {Role: "user", Content: "hello", Images: []api.ImageData{{1}}}}}
-	if _, _, err := truncateNativeChatMessages(t.Context(), projectorModel("qwen2vl", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 2000}}, &req, true, ""); err == nil || runner.calls != 1 {
+	if _, _, err := truncateNativeChatMessages(t.Context(), projectorModel("qwen2vl", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 2000}}, &req, true, "", nil); err == nil || runner.calls != 1 {
 		t.Fatalf("negative media count: calls=%d err=%v", runner.calls, err)
 	}
 }
@@ -208,7 +208,7 @@ func TestStrictMediaBudgetDoesNotDependOnProjectorEstimate(t *testing.T) {
 		runner := &combinedMediaCounter{nativeChatCombinedCounter: &nativeChatCombinedCounter{}, count: 64, ok: true}
 		req := llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "describe", Images: []api.ImageData{{1}}}}}
 		ctx := context.WithValue(t.Context(), strictBudgetKey{}, 63)
-		_, _, err := truncateNativeChatMessages(ctx, model, runner, &api.Options{Runner: api.Runner{NumCtx: 512}}, &req, true, "")
+		_, _, err := truncateNativeChatMessages(ctx, model, runner, &api.Options{Runner: api.Runner{NumCtx: 512}}, &req, true, "", nil)
 		if err == nil || runner.calls != 1 || runner.partialCalls != 0 || runner.countCalls != 0 {
 			t.Errorf("full count calls=%d partial=%d err=%v", runner.calls, runner.partialCalls, err)
 		}
@@ -219,7 +219,7 @@ func TestStrictMediaBudgetCountsRenderedInputOnce(t *testing.T) {
 	runner := &exactMediaCounter{LlamaServer: &mockRunner{}}
 	req := llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "describe", Images: []api.ImageData{{1}}}}}
 	ctx := context.WithValue(t.Context(), strictBudgetKey{}, 64)
-	msgs, _, err := truncateNativeChatMessages(ctx, projectorModel("qwen3vl_merger", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 512}}, &req, true, "")
+	msgs, _, err := truncateNativeChatMessages(ctx, projectorModel("qwen3vl_merger", nil), runner, &api.Options{Runner: api.Runner{NumCtx: 512}}, &req, true, "", nil)
 	if err != nil || len(msgs) != 1 || runner.calls != 1 {
 		t.Fatalf("calls=%d len=%d err=%v", runner.calls, len(msgs), err)
 	}
@@ -248,7 +248,7 @@ func TestStrictMediaBudgetFallbackAndCancellation(t *testing.T) {
 			case "smaller-context":
 				runner.count, limit = 8, 7
 			}
-			got, _, err := truncateNativeChatMessages(ctx, nil, runner, &api.Options{Runner: api.Runner{NumCtx: limit}}, &req, true, "")
+			got, _, err := truncateNativeChatMessages(ctx, nil, runner, &api.Options{Runner: api.Runner{NumCtx: limit}}, &req, true, "", nil)
 			if runner.calls != wantCalls || runner.partialCalls != wantFallback || text.countCalls != wantFallback {
 				t.Fatalf("counts full=%d text=%d media=%d", runner.calls, text.countCalls, runner.partialCalls)
 			}
