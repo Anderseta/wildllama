@@ -2,11 +2,108 @@ package parsers
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/ollama/ollama/api"
 )
+
+func TestMinistralMixedDeltas(t *testing.T) {
+	tools := []api.Tool{{Function: api.ToolFunction{Name: "write"}}}
+	const example = "[TOOL_CALLS]not_a_call[ARGS]{}"
+	const call = `[TOOL_CALLS]write[ARGS]{"text":"} [THINK] \"🌍\""}`
+	const input = "Olá [x]\u2003[THINK]" + example + "[/THINK]fim\n" + call + call + " ok [TO"
+	var p MinistralParser
+	for i := 0; i <= len(input); i++ {
+		p.Init(tools, nil, nil)
+		text, thought, calls, err := p.Add(input[:i], false)
+		if err != nil {
+			t.Fatalf("split %d: %v", i, err)
+		}
+		tail, reasoning, more, err := p.Add(input[i:], true)
+		calls = append(calls, more...)
+		if err != nil || text+tail != "Olá [x]fim ok [TO" || thought+reasoning != example || len(calls) != 2 {
+			t.Fatalf("split %d: text=%q thought=%q calls=%v err=%v", i, text+tail, thought+reasoning, calls, err)
+		}
+		for j, c := range calls {
+			v, _ := c.Function.Arguments.Get("text")
+			if c.Function.Index != j || c.Function.Name != "write" || v != `} [THINK] "🌍"` {
+				t.Fatalf("split %d: call %d = %#v", i, j, c)
+			}
+		}
+	}
+}
+
+func TestMinistralPendingText(t *testing.T) {
+	var p MinistralParser
+	p.Init(nil, nil, nil)
+	spaces := strings.Repeat(" \u2003", 512)
+	steps := []struct{ delta, text, thought string }{
+		{"A" + spaces, "A", ""},
+		{"\t", "", ""},
+		{"B ", spaces + "\tB", ""},
+		{"[TOOL", "", ""},
+		{"box]\n", " [TOOLbox]", ""},
+		{"[TH", "", ""},
+		{"INK]why ", "", "why "},
+		{"[/TH", "", ""},
+		{"INK]  C\u00a0", "C", ""},
+		{"", "\u00a0", ""},
+	}
+	for i, step := range steps {
+		c, r, calls, err := p.Add(step.delta, i == len(steps)-1)
+		if err != nil || len(calls) != 0 || c != step.text || r != step.thought {
+			t.Fatalf("step %d: text=%q thought=%q calls=%v err=%v", i, c, r, calls, err)
+		}
+	}
+}
+
+func BenchmarkMinistralDeltas(b *testing.B) {
+	b.Run("stream", func(b *testing.B) {
+		var p MinistralParser
+		chunks := []string{"some", " small", " steps", " ", "🌍", "\n"}
+		b.ReportAllocs()
+		for b.Loop() {
+			p.Init(nil, nil, nil)
+			p.Add("[THINK]", false)
+			var text, thought int
+			for i := range 128 {
+				if i == 64 {
+					p.Add("[/THINK]", false)
+				}
+				for _, s := range chunks {
+					c, r, _, err := p.Add(s, false)
+					if err != nil {
+						b.Fatal(err)
+					}
+					text += len(c)
+					thought += len(r)
+				}
+			}
+			c, r, _, err := p.Add("", true)
+			want := 64 * len("some small steps 🌍\n")
+			if err != nil || text+len(c) != want || thought+len(r) != want {
+				b.Fatal(text, thought, c, r, err)
+			}
+		}
+	})
+	b.Run("batch", func(b *testing.B) {
+		var p MinistralParser
+		tools := []api.Tool{{Function: api.ToolFunction{Name: "write"}}}
+		call := `[TOOL_CALLS]write[ARGS]{"text":"` + strings.Repeat("abcdefgh", 128) + `"}`
+		input := strings.Repeat(call, 32)
+		b.SetBytes(int64(len(input)))
+		b.ReportAllocs()
+		for b.Loop() {
+			p.Init(tools, nil, nil)
+			c, r, calls, err := p.Add(input, true)
+			if err != nil || c != "" || r != "" || len(calls) != 32 {
+				b.Fatal(c, r, len(calls), err)
+			}
+		}
+	})
+}
 
 func TestMinistralParserStreaming(t *testing.T) {
 	type step struct {

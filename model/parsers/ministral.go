@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 )
@@ -117,173 +118,134 @@ const (
 	ministralArgsTag      = "[ARGS]"
 )
 
-// eat consumes the parser's buffer, and returns a list of any unambiguous
-// events from the current parser state. The second return value indicates
-// whether to keep looping (true when state transitions, false when waiting
-// for more data).
-func (p *MinistralParser) eat() ([]ministralEvent, bool) {
-	var events []ministralEvent
-
-	switch p.state {
-	case ministralCollectingContent:
-		bufStr := p.buffer.String()
-
-		// A tool example in a thinking span cannot start a command,
-		// even when both markers arrive in the same delta.
-		toolStart := strings.Index(bufStr, ministralToolCallsTag)
-		thinkStart := strings.Index(bufStr, ministralThinkTag)
-		if toolStart >= 0 && (thinkStart < 0 || toolStart < thinkStart) {
-			split := strings.SplitN(bufStr, ministralToolCallsTag, 2)
-			before := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			if len(before) > 0 {
-				events = append(events, ministralEventContent{content: before})
-			}
-			after := split[1]
-			p.buffer.Reset()
-			p.buffer.WriteString(after)
-			p.state = ministralCollectingToolName
-			return events, true
+// Stop at the first marker. Looking for both tags across the entire batch
+// would scan all later arguments for [THINK] at every tool boundary.
+func splitMinistralContent(s string) (text, rest, tag string) {
+	for start := 0; start < len(s); {
+		i := strings.IndexByte(s[start:], '[')
+		if i < 0 {
+			break
 		}
-
-		// Check for [THINK] tag
-		if thinkStart >= 0 {
-			split := strings.SplitN(bufStr, ministralThinkTag, 2)
-			before := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			if len(before) > 0 {
-				events = append(events, ministralEventContent{content: before})
-			}
-			after := split[1]
-			p.buffer.Reset()
-			p.buffer.WriteString(after)
-			p.state = ministralCollectingThinkingContent
-			return events, true
+		i += start
+		tail := s[i:]
+		switch {
+		case strings.HasPrefix(tail, ministralToolCallsTag):
+			tag = ministralToolCallsTag
+		case strings.HasPrefix(tail, ministralThinkTag):
+			tag = ministralThinkTag
+		case strings.HasPrefix(ministralToolCallsTag, tail), strings.HasPrefix(ministralThinkTag, tail):
+			// Keep both the partial marker and any spaces before it.
+			end := i - trailingWhitespaceLen(s[:i])
+			return s[:end], s[end:], ""
+		default:
+			start = i + 1
+			continue
 		}
-
-		// Check for partial tag overlap with [TOOL_CALLS] or [THINK]
-		overlapToolCalls := overlap(bufStr, ministralToolCallsTag)
-		overlapThink := overlap(bufStr, ministralThinkTag)
-		maxOverlap := max(overlapToolCalls, overlapThink)
-
-		if maxOverlap > 0 {
-			// Withhold the potential partial tag
-			beforePartialTag := bufStr[:len(bufStr)-maxOverlap]
-			trailingWS := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWS
-			unambiguous := bufStr[:ambiguousStart]
-			ambiguous := bufStr[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, ministralEventContent{content: unambiguous})
-			}
-			return events, false
-		}
-
-		// No tag found: emit content but withhold trailing whitespace
-		whitespaceLen := trailingWhitespaceLen(bufStr)
-		ambiguousStart := len(bufStr) - whitespaceLen
-		unambiguous := bufStr[:ambiguousStart]
-		ambiguous := bufStr[ambiguousStart:]
-		p.buffer.Reset()
-		p.buffer.WriteString(ambiguous)
-		if len(unambiguous) > 0 {
-			events = append(events, ministralEventContent{content: unambiguous})
-		}
-		return events, false
-
-	case ministralCollectingThinkingContent:
-		bufStr := p.buffer.String()
-
-		if strings.Contains(bufStr, ministralThinkEndTag) {
-			split := strings.SplitN(bufStr, ministralThinkEndTag, 2)
-			thinkingContent := split[0]
-			after := strings.TrimLeftFunc(split[1], unicode.IsSpace)
-			p.buffer.Reset()
-			p.buffer.WriteString(after)
-			if len(thinkingContent) > 0 {
-				events = append(events, ministralEventThinking{thinking: thinkingContent})
-			}
-			p.state = ministralCollectingContent
-			return events, true
-		}
-
-		// Check for partial overlap with [/THINK]
-		if overlapLen := overlap(bufStr, ministralThinkEndTag); overlapLen > 0 {
-			unambiguous := bufStr[:len(bufStr)-overlapLen]
-			ambiguous := bufStr[len(bufStr)-overlapLen:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, ministralEventThinking{thinking: unambiguous})
-			}
-			return events, false
-		}
-
-		// No tag found: emit all thinking content
-		p.buffer.Reset()
-		if len(bufStr) > 0 {
-			events = append(events, ministralEventThinking{thinking: bufStr})
-		}
-		return events, false
-
-	case ministralCollectingToolName:
-		bufStr := p.buffer.String()
-
-		if strings.Contains(bufStr, ministralArgsTag) {
-			split := strings.SplitN(bufStr, ministralArgsTag, 2)
-			toolName := split[0]
-			after := split[1]
-			p.pendingToolName = toolName
-			p.buffer.Reset()
-			p.buffer.WriteString(after)
-			p.state = ministralCollectingToolArgs
-			return events, true
-		}
-		// Wait for more data
-		return events, false
-
-	case ministralCollectingToolArgs:
-		bufStr := p.buffer.String()
-		jsonEnd := p.argsEnd.find(bufStr)
-
-		if jsonEnd != -1 {
-			jsonStr := bufStr[:jsonEnd+1]
-			remaining := bufStr[jsonEnd+1:]
-
-			events = append(events, ministralEventToolCall{
-				name: p.pendingToolName,
-				args: jsonStr,
-			})
-
-			p.pendingToolName = ""
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-			p.state = ministralCollectingContent
-			return events, true
-		}
-		// Wait for more data
-		return events, false
-
-	default:
-		panic("unexpected ministral event")
+		return strings.TrimRightFunc(s[:i], unicode.IsSpace), tail[len(tag):], tag
 	}
+	end := len(s) - trailingWhitespaceLen(s)
+	return s[:end], s[end:], ""
 }
 
-// parseEvents loops calling eat() until it returns false
+// Advance through one immutable buffer. Only copy the pending suffix once,
+// even when a delta contains several complete calls.
 func (p *MinistralParser) parseEvents() []ministralEvent {
-	var all []ministralEvent
-	keepLooping := true
-	for keepLooping {
-		var events []ministralEvent
-		events, keepLooping = p.eat()
-		all = append(all, events...)
+	var events []ministralEvent
+	remaining := p.buffer.String()
+parse:
+	for remaining != "" {
+		switch p.state {
+		case ministralCollectingContent:
+			text, rest, tag := splitMinistralContent(remaining)
+			if text != "" {
+				events = append(events, ministralEventContent{content: text})
+			}
+			remaining = rest
+			switch tag {
+			case ministralToolCallsTag:
+				p.state = ministralCollectingToolName
+			case ministralThinkTag:
+				p.state = ministralCollectingThinkingContent
+			default:
+				break parse
+			}
+		case ministralCollectingThinkingContent:
+			thought, rest, closed := strings.Cut(remaining, ministralThinkEndTag)
+			if !closed {
+				end := len(remaining) - overlap(remaining, ministralThinkEndTag)
+				thought, rest = remaining[:end], remaining[end:]
+			}
+			if thought != "" {
+				events = append(events, ministralEventThinking{thinking: thought})
+			}
+			if !closed {
+				remaining = rest
+				break parse
+			}
+			remaining = strings.TrimLeftFunc(rest, unicode.IsSpace)
+			p.state = ministralCollectingContent
+		case ministralCollectingToolName:
+			name, rest, found := strings.Cut(remaining, ministralArgsTag)
+			if !found {
+				break parse
+			}
+			p.pendingToolName = name
+			remaining = rest
+			p.state = ministralCollectingToolArgs
+		case ministralCollectingToolArgs:
+			end := p.argsEnd.find(remaining)
+			if end < 0 {
+				break parse
+			}
+			events = append(events, ministralEventToolCall{name: p.pendingToolName, args: remaining[:end+1]})
+			p.pendingToolName = ""
+			remaining = remaining[end+1:]
+			p.state = ministralCollectingContent
+		default:
+			panic("unexpected ministral event")
+		}
 	}
-	return all
+	if p.state == ministralCollectingToolArgs && len(remaining) != p.buffer.Len() {
+		// A short name must not retain a batch of previous calls.
+		p.pendingToolName = strings.Clone(p.pendingToolName)
+	}
+	keepParserSuffix(&p.buffer, remaining)
+	return events
 }
 
 func (p *MinistralParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
-	p.buffer.WriteString(s)
+	// Content holds only whitespace or a partial marker. If the previous
+	// delta ended in whitespace, only a new '[' can start a marker.
+	switch p.state {
+	case ministralCollectingContent:
+		last, _ := utf8.DecodeLastRuneInString(p.buffer.String())
+		if (p.buffer.Len() == 0 || unicode.IsSpace(last)) && strings.IndexByte(s, '[') < 0 {
+			end := len(s)
+			if !done {
+				end -= trailingWhitespaceLen(s)
+			}
+			if end == 0 && !done {
+				p.buffer.WriteString(s)
+				return "", "", nil, nil
+			}
+			content = s[:end]
+			if p.buffer.Len() != 0 {
+				p.buffer.WriteString(content)
+				content = p.buffer.String()
+				p.buffer.Reset()
+			}
+			p.buffer.WriteString(s[end:])
+			return content, "", nil, nil
+		}
+	case ministralCollectingThinkingContent:
+		if p.buffer.Len() == 0 && strings.IndexByte(s, '[') < 0 {
+			return "", s, nil, nil
+		}
+	}
+	if appendToolDelta(&p.buffer, s, !done && p.state == ministralCollectingToolName, ministralArgsTag) {
+		return "", "", nil, nil
+	}
 
 	events := p.parseEvents()
 	if done && p.ToolCallOpen() {
