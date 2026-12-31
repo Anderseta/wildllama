@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -317,7 +318,20 @@ func (r invalidTensorReader) Read([]byte) (int, error) { return 0, r.err }
 // Validate transformed layouts before emitting any bytes. In particular,
 // duplicate keys used to overwrite an offset but leave both payloads behind.
 func packedHeader(tensors []*TensorData, metadata map[string]string) ([]byte, error) {
-	header := make(map[string]any, len(tensors)+1)
+	// Content-addressed blobs must keep encoding/json's lexical key order
+	// while their payload offsets follow the original tensor order.
+	type field struct {
+		name   string
+		tensor *TensorData
+		offset int64
+	}
+	// A single weight or an FP8 weight/scale pair, plus optional metadata.
+	fields := make([]field, 0, 3)
+	if len(tensors) > 2 {
+		fields = make([]field, 0, len(tensors)+1)
+	}
+	var seen map[string]struct{}
+	capacity := int64(8 + 2 + 7) // length, braces and up to seven spaces
 	var offset int64
 	for i, td := range tensors {
 		if td == nil || td.source == nil {
@@ -326,8 +340,19 @@ func packedHeader(tensors []*TensorData, metadata map[string]string) ([]byte, er
 		if td.Name == "" || td.Name == "__metadata__" || !utf8.ValidString(td.Name) {
 			return nil, fmt.Errorf("invalid packed tensor name %q", td.Name)
 		}
-		if _, exists := header[td.Name]; exists {
-			return nil, fmt.Errorf("duplicate packed tensor %q", td.Name)
+		// Strictly increasing keys already prove uniqueness. Only build
+		// an index if the payload order differs from JSON key order.
+		if seen == nil && i > 0 && tensors[i-1].Name >= td.Name {
+			seen = make(map[string]struct{}, len(tensors))
+			for _, prev := range tensors[:i] {
+				seen[prev.Name] = struct{}{}
+			}
+		}
+		if seen != nil {
+			if _, exists := seen[td.Name]; exists {
+				return nil, fmt.Errorf("duplicate packed tensor %q", td.Name)
+			}
+			seen[td.Name] = struct{}{}
 		}
 		size, err := tensorByteSize(td.Dtype, td.Shape)
 		if err != nil {
@@ -336,35 +361,82 @@ func packedHeader(tensors []*TensorData, metadata map[string]string) ([]byte, er
 		if td.Size != size || size > maxInt64-offset {
 			return nil, fmt.Errorf("packed tensor %q has invalid extent: %d bytes at %d, layout requires %d", td.Name, td.Size, offset, size)
 		}
-		shape := td.Shape
-		if shape == nil {
-			shape = []int32{}
-		}
-		header[td.Name] = TensorInfo{Dtype: td.Dtype, Shape: shape, DataOffsets: []int64{offset, offset + size}}
+		fields = append(fields, field{td.Name, td, offset})
+		// Reserve typical decimal offsets and dimensions. Longer fields
+		// and escaped names grow normally, with the exact limit checked below.
+		capacity += 64 + int64(len(td.Name)) + int64(len(td.Dtype)) + 6*int64(len(td.Shape))
 		offset += size
 	}
+	var meta []byte
 	if len(metadata) > 0 {
-		header["__metadata__"] = metadata
+		var err error
+		meta, err = json.Marshal(metadata)
+		if err != nil {
+			return nil, err
+		}
+		fields = append(fields, field{name: "__metadata__"})
+		capacity += int64(len(meta)) + 16
 	}
-	raw, err := json.Marshal(header)
-	if err != nil {
-		return nil, err
+	if seen != nil || len(meta) > 0 {
+		slices.SortFunc(fields, func(a, b field) int { return strings.Compare(a.name, b.name) })
 	}
-	padding := (8 - len(raw)%8) % 8
-	n := len(raw) + padding
+	// Write directly after the length prefix. Avoid interface boxing and
+	// a separate two-element offsets slice for every tensor in a bank.
+	b := make([]byte, 8, min(capacity, 8+maxSafetensorsHeaderSize))
+	b = append(b, '{')
+	for i, f := range fields {
+		if i != 0 {
+			b = append(b, ',')
+		}
+		b = appendPackedString(b, f.name)
+		b = append(b, ':')
+		if f.tensor == nil {
+			b = append(b, meta...)
+			continue
+		}
+		b = append(b, `{"dtype":`...)
+		b = appendPackedString(b, f.tensor.Dtype)
+		b = append(b, `,"shape":[`...)
+		for j, dim := range f.tensor.Shape {
+			if j != 0 {
+				b = append(b, ',')
+			}
+			b = strconv.AppendInt(b, int64(dim), 10)
+		}
+		b = append(b, `],"data_offsets":[`...)
+		b = strconv.AppendInt(b, f.offset, 10)
+		b = append(b, ',')
+		b = strconv.AppendInt(b, f.offset+f.tensor.Size, 10)
+		b = append(b, ']', '}')
+	}
+	b = append(b, '}')
+	for len(b)%8 != 0 {
+		b = append(b, ' ')
+	}
+	n := len(b) - 8
 	if err := validateHeaderSize(uint64(n)); err != nil {
 		return nil, err
 	}
 	if offset > maxInt64-int64(8+n) {
 		return nil, fmt.Errorf("packed tensor file exceeds maximum size")
 	}
-	b := make([]byte, 8+n)
 	binary.LittleEndian.PutUint64(b, uint64(n))
-	copy(b[8:], raw)
-	for i := 8 + len(raw); i < len(b); i++ {
-		b[i] = ' '
-	}
 	return b, nil
+}
+
+// Model keys and dtypes are usually plain ASCII. Delegate all escaping,
+// including HTML-sensitive characters and Unicode separators, to encoding/json.
+func appendPackedString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < ' ' || c >= utf8.RuneSelf || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			quoted, _ := json.Marshal(s)
+			return append(dst, quoted...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, s...)
+	return append(dst, '"')
 }
 
 // OpenForExtraction opens a safetensors file for tensor extraction.

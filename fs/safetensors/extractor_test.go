@@ -597,12 +597,13 @@ func TestNewTensorDataFromBytes(t *testing.T) {
 func TestPackedTensorRejectsAmbiguousOrInconsistentOutputs(t *testing.T) {
 	td := NewTensorDataFromBytes("w", "U8", []int32{2}, []byte{1, 2})
 	for name, tensors := range map[string][]*TensorData{
-		"duplicate":    {td, td.WithName("w")},
-		"reserved":     {td.WithName("__metadata__")},
-		"empty name":   {td.WithName("")},
-		"invalid text": {td.WithName("\xff")},
-		"short tensor": {NewTensorDataFromBytes("w", "F32", []int32{2}, []byte{1, 2})},
-		"oversized":    {NewTensorDataFromBytes("w", "U8", []int32{1}, []byte{1, 2})},
+		"duplicate":       {td, td.WithName("w")},
+		"repeated prefix": {td.WithName("a"), td, td.WithName("z"), td},
+		"reserved":        {td.WithName("__metadata__")},
+		"empty name":      {td.WithName("")},
+		"invalid text":    {td.WithName("\xff")},
+		"short tensor":    {NewTensorDataFromBytes("w", "F32", []int32{2}, []byte{1, 2})},
+		"oversized":       {NewTensorDataFromBytes("w", "U8", []int32{1}, []byte{1, 2})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := BuildPackedSafetensorsReaderWithMetadata(tensors, map[string]string{"format": "test"})
@@ -878,6 +879,68 @@ func BenchmarkPackExpertScales(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := io.ReadFull(BuildPackedSafetensorsReader(parts), buf); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Match the reference encoding, including sorted JSON keys but offsets in
+// payload order. Changing any byte would change the stored layer digest.
+func TestPackedHeaderMatchesJSON(t *testing.T) {
+	tensors := []*TensorData{
+		NewTensorDataFromBytes("z.weight", "BF16", []int32{1, 2, 2}, make([]byte, 8)),
+		NewTensorDataFromBytes("A.scalar", "f32", nil, make([]byte, 4)),
+		NewTensorDataFromBytes("ñ.\u2028\u2029\x01<>&\"\\", "U8", []int32{0}, nil),
+		NewTensorDataFromBytes("offsets", "U8", []int32{2, 3, 4, 5}, make([]byte, 120)),
+		NewTensorDataFromBytes("key<>&", "I32", []int32{1}, make([]byte, 4)),
+		NewTensorDataFromBytes("slash\\quote\"tab\t", "F16", []int32{1}, make([]byte, 2)),
+	}
+	// Exercise wide offsets without allocating tensor data.
+	wide := NewTensorDataFromBytes("weight", "F64", []int32{65536, 65536}, nil)
+	wide.Size = 1 << 35
+	tensors = append(tensors, wide, tensors[1].WithName("last"))
+	for n := range len(tensors) + 1 {
+		for _, meta := range []map[string]string{nil, {"format": "pt", "escapes": "\t<>&\"\\\xff"}} {
+			fields := map[string]any{}
+			if len(meta) > 0 {
+				fields["__metadata__"] = meta
+			}
+			var off int64
+			for _, td := range tensors[:n] {
+				shape := td.Shape
+				if shape == nil {
+					shape = []int32{}
+				}
+				fields[td.Name] = TensorInfo{td.Dtype, shape, []int64{off, off + td.Size}}
+				off += td.Size
+			}
+			raw, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = append(raw, bytes.Repeat([]byte(" "), (8-len(raw)%8)%8)...)
+			want := append(binary.LittleEndian.AppendUint64(nil, uint64(len(raw))), raw...)
+			got, err := packedHeader(tensors[:n], meta)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("packed %d tensors, meta=%v: err=%v\n got %q\nwant %q", n, meta, err, got, want)
+			}
+		}
+	}
+}
+
+func BenchmarkPackedHeader(b *testing.B) {
+	for _, count := range []int{1, 2, 256} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			var tensors []*TensorData
+			for i := range count {
+				name := fmt.Sprintf("model.layers.0.mlp.experts.%d.scale", i)
+				tensors = append(tensors, NewTensorDataFromBytes(name, "F32", []int32{1, 1}, make([]byte, 4)))
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := packedHeader(tensors, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
