@@ -49,6 +49,79 @@ func TestNativeToolArgumentWireParity(t *testing.T) {
 	}
 }
 
+func TestNativeToolArgumentReuse(t *testing.T) {
+	// Keep every returned string alive while later calls reuse the encoder.
+	// Include fallbacks between flat calls and an error in the last field.
+	enc := newNativeToolEncoder()
+	var got, want []string
+	for i, value := range []any{
+		"model.go", strings.Repeat("if a < b && c > 0 {\n    save(\"ação\")\n}\n", 128),
+		"plain !#$/~\x7f", "e\u2028\u2029", "bad\xff", []any{"nested", 1},
+		int64(math.MinInt64), uint64(math.MaxUint64), math.Copysign(0, -1),
+		0.0, -12.0, 123.0, 1.25, 1e-7, 1e21, float64(1<<53 - 1), float64(1 << 53),
+		float64(-1<<53 + 1), math.NaN(), math.Inf(1), false, "<", ">", "&",
+		json.Number("01"), json.Number("1.2300000000000000001e-200"), "", nil, true,
+	} {
+		args := api.NewToolCallFunctionArguments()
+		args.Set("position", i)
+		args.Set("value", value)
+		raw, wantErr := args.MarshalJSON()
+		text, err := enc.arguments(&args)
+		if wantErr != nil {
+			if err == nil || text != "" || err.Error() != wantErr.Error() {
+				t.Fatalf("call %d: got %q, %v, want error %v", i, text, err, wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		got, want = append(got, text), append(want, string(raw))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("reused encoder changed argument set %d", i)
+		}
+	}
+}
+
+func TestNativeToolHistoryDisjointCalls(t *testing.T) {
+	h, err := nativeChatHistory([]api.Message{
+		{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "first"}, {ID: "second"}}},
+		{Role: "tool", Content: "ok"},
+		{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "third"}}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := h.([]nativeChatMessage[string])
+	msgs[0].Calls = append(msgs[0].Calls, llamaServerChatToolCall{ID: "extra"})
+	if len(msgs[0].Calls) != 3 || msgs[0].Calls[1].ID != "second" || len(msgs[2].Calls) != 1 || msgs[2].Calls[0].ID != "third" {
+		t.Fatal("appending to one turn changed another turn's calls")
+	}
+}
+
+func BenchmarkNativeToolArguments(b *testing.B) {
+	for _, tc := range []struct{ name, input string }{
+		{"path", "src/model.go"},
+		{"code", strings.Repeat("if a < b && c > 0 {\n    save(\"ação\")\n}\n", 160)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			args := api.NewToolCallFunctionArguments()
+			args.Set("input", tc.input)
+			args.Set("line", float64(40))
+			args.Set("seed", int64(5232021495785965240))
+			enc := newNativeToolEncoder()
+			b.ReportAllocs()
+			for b.Loop() {
+				if text, err := enc.arguments(&args); err != nil || len(text) < len(tc.input) {
+					b.Fatal("invalid arguments", err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkNativeToolReplay(b *testing.B) {
 	for _, tc := range []struct {
 		name  string

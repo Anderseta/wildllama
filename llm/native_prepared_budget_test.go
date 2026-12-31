@@ -63,11 +63,12 @@ func TestNativeBudgetSnapshotIdentity(t *testing.T) {
 			data.NPredict = cap
 			data.CountTokens = false
 			expected, err := encodeLlamaServerChatRequest(data)
-			if err != nil || !bytes.Equal(wire, expected.Bytes()) || !bytes.Equal(counted.Bytes(), original) {
+			if err != nil || wire.size() != expected.Len() || !bytes.Equal(bytes.Join(wire[:], nil), expected.Bytes()) || !bytes.Equal(counted.Bytes(), original) {
 				t.Fatalf("size=%d cap=%d changed request: %v", size, cap, err)
 			}
 		}
-		if cappedPreparedBody(counted.Bytes(), 555, 3) != nil || cappedPreparedBody(nil, 0, 0) != nil {
+		mismatch, empty := cappedPreparedBody(counted.Bytes(), 555, 3), cappedPreparedBody(nil, 0, 0)
+		if !mismatch.empty() || !empty.empty() {
 			t.Error("accepted mismatched wire")
 		}
 	}

@@ -114,6 +114,30 @@ type nativeChatCombinedCounter struct {
 	countCalls int
 }
 
+type nativeChatSizer struct {
+	nativeChatCombinedCounter
+	probes, media int
+}
+
+func (r *nativeChatSizer) ChatTemplateTokenCount(_ context.Context, req llm.ChatRequest) (int, error) {
+	r.probes++
+	return len(req.Messages) * 3, nil
+}
+
+func (r *nativeChatSizer) ChatMediaTokenCount(_ context.Context, req llm.ChatRequest) (int, error) {
+	r.media++
+	return len(req.Messages[len(req.Messages)-1].Images) * 4, nil
+}
+
+func TestNativeChatSizerStillCountsMedia(t *testing.T) {
+	r := &nativeChatSizer{}
+	req := &llm.ChatRequest{Messages: []api.Message{{Role: "user", Content: "older"}, {Role: "user", Content: "latest", Images: []api.ImageData{{1}}}}}
+	msgs, _, err := truncateNativeChatMessages(t.Context(), nil, r, &api.Options{Runner: api.Runner{NumCtx: 7}}, req, true, "")
+	if err != nil || len(msgs) != 1 || msgs[0].Content != "latest" || r.probes == 0 || r.probes != r.media || r.countCalls != 0 {
+		t.Fatalf("retained=%v probes=%d media=%d full renders=%d err=%v", msgs, r.probes, r.media, r.countCalls, err)
+	}
+}
+
 func (r *nativeChatCombinedCounter) ApplyChatTemplateWithTokenCount(_ context.Context, req llm.ChatRequest) (string, int, error) {
 	r.countCalls++
 	return "native exact prompt", 7, nil

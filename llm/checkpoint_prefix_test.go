@@ -145,9 +145,43 @@ func TestCheckpointUsesPreparedWireTokens(t *testing.T) {
 	}))
 	defer server.Close()
 	runner := llamaServerRunner{port: server.Listener.Addr().(*net.TCPAddr).Port}
-	tokens, err := runner.checkpointPromptTokens(context.Background(), wire)
+	tokens, err := runner.checkpointPromptTokens(context.Background(), nativeChatWire{wire})
 	if err != nil || len(tokens) != 3 || tokens[2] != 3 {
 		t.Fatal(tokens, err)
+	}
+}
+
+func TestCheckpointUsesCappedChatBody(t *testing.T) {
+	runner := &llamaServerRunner{}
+	data, err := runner.llamaServerChatRequest(nativeBudgetRequest(1024, true), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data.CountTokens = true
+	counted, err := encodeLlamaServerChatRequest(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := cappedPreparedBody(counted.Bytes(), data.NPredict, 173)
+	data.NPredict, data.CountTokens = 173, false
+	want, err := encodeLlamaServerChatRequest(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(got, want.Bytes()) || r.ContentLength != int64(want.Len()) || len(r.TransferEncoding) != 0 {
+			t.Errorf("checkpoint body changed across HTTP, length=%d read=%d error=%v", r.ContentLength, len(got), err)
+		}
+		fmt.Fprint(w, `{"tokens":[1,2,3]}`)
+	}))
+	defer srv.Close()
+	runner.port = srv.Listener.Addr().(*net.TCPAddr).Port
+	for range 2 {
+		tokens, err := runner.checkpointPromptTokens(t.Context(), wire)
+		if err != nil || len(tokens) != 3 {
+			t.Fatal(tokens, err)
+		}
 	}
 }
 
@@ -165,7 +199,7 @@ func BenchmarkCheckpointPromptReply(b *testing.B) {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				tokens, err := runner.checkpointPromptTokens(b.Context(), []byte("{}"))
+				tokens, err := runner.checkpointPromptTokens(b.Context(), nativeChatWire{[]byte("{}")})
 				if err != nil || len(tokens) != count || tokens[count-1] != ids[count-1] {
 					b.Fatal(len(tokens), err)
 				}

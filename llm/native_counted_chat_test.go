@@ -84,7 +84,7 @@ func TestDirectCountedChatWire(t *testing.T) {
 	}
 }
 
-func TestUnlimitedChatBudgetSingleCopy(t *testing.T) {
+func TestUnlimitedChatBudgetReplay(t *testing.T) {
 	data, err := (&llamaServerRunner{}).llamaServerChatRequest(nativeBudgetRequest(2048, false), true)
 	if err != nil {
 		t.Fatal(err)
@@ -94,9 +94,34 @@ func TestUnlimitedChatBudgetSingleCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := cappedPreparedBody(wire.Bytes(), -1, 131072)
-	if len(got) == 0 || len(got) != cap(got) {
-		t.Fatalf("budget rewrite length %d, capacity %d", len(got), cap(got))
+	original := bytes.Clone(wire.Bytes())
+	parts := cappedPreparedBody(wire.Bytes(), -1, 131072)
+	if len(parts[1]) < wire.Len()/2 || &parts[1][0] != &wire.Bytes()[len(parts[0])+len(`,"count_tokens":true`)] {
+		t.Fatal("token cap copied the history")
+	}
+	data.NPredict, data.CountTokens = 131072, false
+	want, err := encodeLlamaServerChatRequest(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &llamaServerRunner{}
+	for _, path := range []string{"/apply-template", "/v1/chat/completions"} {
+		post, err := runner.newChatPost(t.Context(), path, parts)
+		if err != nil || post.ContentLength != int64(want.Len()) || post.GetBody == nil {
+			t.Fatalf("invalid post for %s: %v", path, err)
+		}
+		replay, err := post.GetBody()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, body := range []io.ReadCloser{post.Body, replay} {
+			var got bytes.Buffer
+			_, err := io.Copy(&got, body)
+			body.Close()
+			if err != nil || !bytes.Equal(got.Bytes(), want.Bytes()) || !bytes.Equal(wire.Bytes(), original) {
+				t.Fatalf("replaying %s changed the budget or history: %v", path, err)
+			}
+		}
 	}
 }
 
@@ -151,6 +176,47 @@ func TestCountedChatPromptOwnsText(t *testing.T) {
 		clear(raw) // released response buffers are cleared and reused
 		if !ok || got != *ref.Prompt || n != *ref.TokenCount {
 			t.Errorf("counted prompt changed after releasing reply for %q", part)
+		}
+	}
+}
+
+func TestNativeChatTemplateCountOnly(t *testing.T) {
+	for _, tc := range []struct {
+		reply           string
+		want, tokenizes int
+		failed          bool
+	}{
+		{`{"prompt":"Olá 🙂\n\"x\"","token_count":13}`, 13, 0, false},
+		{`{"token_count":13,"prompt":"\u0111"}`, 13, 0, false},
+		{`{"prompt":"exactly this"}`, 64000, 1, false},
+		{`{"prompt":"ok","token_count":-1}`, 0, 0, true},
+		{`{"prompt":"broken\q","token_count":17}`, 0, 0, true},
+		{`{"token_count":3}`, 0, 0, true},
+	} {
+		calls := 0
+		r := countedChatRunner(tc.reply, func(req *http.Request) {
+			if req.URL.Path == "/tokenize" {
+				calls++
+				var args struct{ Content string }
+				if err := json.NewDecoder(req.Body).Decode(&args); err != nil || args.Content != "exactly this" {
+					t.Fatalf("legacy tokenizer received %q (%v)", args.Content, err)
+				}
+			}
+		})
+		count, err := r.ChatTemplateTokenCount(t.Context(), ChatRequest{})
+		if (err != nil) != tc.failed || count != tc.want || calls != tc.tokenizes {
+			t.Errorf("reply=%q got count=%d err=%v calls=%d", tc.reply, count, err, calls)
+		}
+	}
+}
+
+func TestCountedChatPromptValidation(t *testing.T) {
+	for i := range 256 {
+		for _, prefix := range []string{`"a`, `"\\`, `"\`, `"\u1234`} {
+			quoted := append([]byte(prefix), byte(i), 'b', '"')
+			if validCountedString(quoted) != json.Valid(quoted) {
+				t.Fatalf("string validation mismatch %q", quoted)
+			}
 		}
 	}
 }

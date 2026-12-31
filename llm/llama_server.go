@@ -2887,8 +2887,16 @@ func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
 	return result
 }
 
+type nativeTemplateMode uint8
+
+const (
+	renderTemplate nativeTemplateMode = iota
+	renderAndCountTemplate
+	countTemplateOnly
+)
+
 func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatRequest) (string, error) {
-	response, err := s.applyChatTemplate(ctx, req, false, "", 0)
+	response, err := s.applyChatTemplate(ctx, req, renderTemplate, "", 0)
 	if err != nil {
 		return "", err
 	}
@@ -2941,12 +2949,22 @@ func (s *llamaServerRunner) CountChatInput(ctx context.Context, req ChatRequest)
 // BOS/special-token policy. Older payloads omit token_count and use /tokenize.
 // Media token accounting remains the caller's separate, model-aware concern.
 func (s *llamaServerRunner) ApplyChatTemplateWithTokenCount(ctx context.Context, req ChatRequest) (string, int, error) {
-	response, err := s.applyChatTemplate(ctx, req, true, "", 0)
+	response, err := s.applyChatTemplate(ctx, req, renderAndCountTemplate, "", 0)
 	if err != nil {
 		return "", 0, err
 	}
 	count, err := s.chatTemplateTokenCount(ctx, response)
 	return *response.Prompt, count, err
+}
+
+// ChatTemplateTokenCount needs no copy of a counted reply's rendered text.
+// Older runners still supply the prompt for the separate tokenizer call.
+func (s *llamaServerRunner) ChatTemplateTokenCount(ctx context.Context, req ChatRequest) (int, error) {
+	response, err := s.applyChatTemplate(ctx, req, countTemplateOnly, "", 0)
+	if err != nil {
+		return 0, err
+	}
+	return s.chatTemplateTokenCount(ctx, response)
 }
 
 // PrepareChatTemplateWithTokenCount supports existing callers that submit the
@@ -2961,18 +2979,18 @@ func (s *llamaServerRunner) PrepareChatTemplateWithTokenCount(ctx context.Contex
 // cache eviction because it retains the complete original request body.
 func (s *llamaServerRunner) PrepareChatSnapshot(ctx context.Context, req ChatRequest, key string, budget int) (int, PreparedChat, error) {
 	if req.Logprobs && len(req.Tools) > 0 {
-		_, count, err := s.ApplyChatTemplateWithTokenCount(ctx, req)
+		count, err := s.ChatTemplateTokenCount(ctx, req)
 		return count, nil, err
 	}
-	response, err := s.applyChatTemplate(ctx, req, true, key, budget)
+	response, err := s.applyChatTemplate(ctx, req, countTemplateOnly, key, budget)
 	if err != nil {
 		return 0, nil, err
 	}
 	count, err := s.chatTemplateTokenCount(ctx, response)
-	body := response.requestBody
-	if err != nil || body == nil {
+	if err != nil || response.requestBody == nil {
 		return count, nil, err
 	}
+	body := nativeChatWire{response.requestBody}
 	if s.requestDisablesShift(req.Shift) {
 		opts := s.boundedChatOptions(req.Options)
 		capped, err := noShiftNumPredict(opts.NumPredict, s.options.NumCtx, count)
@@ -2982,8 +3000,8 @@ func (s *llamaServerRunner) PrepareChatSnapshot(ctx context.Context, req ChatReq
 		}
 		if capped != opts.NumPredict {
 			key = "" // the budget differs from the native prepared snapshot
-			body = cappedPreparedBody(body, opts.NumPredict, capped)
-			if body == nil {
+			body = cappedPreparedBody(response.requestBody, opts.NumPredict, capped)
+			if body.empty() {
 				opts.NumPredict = capped
 				req.Options = opts
 				data, err := s.llamaServerChatRequest(req, true)
@@ -2994,14 +3012,14 @@ func (s *llamaServerRunner) PrepareChatSnapshot(ctx context.Context, req ChatReq
 				if err != nil {
 					return 0, nil, err
 				}
-				body = buffer.Bytes()
+				body = nativeChatWire{buffer.Bytes()}
 			}
 		}
 	}
 	// Capture the wire bytes and the decoding option, never the original history.
 	decode := ChatRequest{TopLogprobs: req.TopLogprobs, CheckpointSession: req.CheckpointSession}
 	submit := func(ctx context.Context, fn func(ChatResponse)) error {
-		slog.Debug("submitting prepared llama-server chat", "bytes", len(body))
+		slog.Debug("submitting prepared llama-server chat", "bytes", body.size())
 		return s.chat(ctx, decode, fn, key, body)
 	}
 	return count, submit, nil
@@ -3019,39 +3037,74 @@ func (s *llamaServerRunner) chatTemplateTokenCount(ctx context.Context, response
 
 const preparedChatHeader = "X-Wildllama-Chat-Preparation"
 
+// A submission can also be read by checkpoint restoration or replayed by
+// HTTP. Keep the encoded bytes immutable and give each reader its own cursor.
+// A normal request uses only the first span. Budget edits can use four.
+type nativeChatWire [4][]byte
+
+func (w *nativeChatWire) empty() bool { return w[0] == nil }
+
+func (w *nativeChatWire) size() int {
+	n := 0
+	for _, part := range w {
+		n += len(part)
+	}
+	return n
+}
+
+func (s *llamaServerRunner) newChatPost(ctx context.Context, route string, wire nativeChatWire) (nativeRequest, error) {
+	if wire[1] == nil {
+		return s.newNativePost(ctx, route, bytes.NewReader(wire[0]))
+	}
+	// net.Buffers consumes slice headers, never the shared history itself.
+	reader := func() *net.Buffers {
+		spans := wire
+		parts := net.Buffers(spans[:])
+		return &parts
+	}
+	req, err := s.newNativePost(ctx, route, reader())
+	if err != nil {
+		return nativeRequest{}, err
+	}
+	req.ContentLength = int64(wire.size())
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(reader()), nil }
+	return req, nil
+}
+
 // Only for the compact, typed nativeChatRequest emitted by this runner.
 // The first n_predict follows messages (tool arguments are escaped strings)
 // and precedes all user-supplied raw JSON schemas. Avoid re-rendering a long
 // history just to remove count_tokens and reduce the output budget. Keep
 // the original HTTP body immutable and fall back if the wire layout changes.
-func cappedPreparedBody(body []byte, requested, capped int) []byte {
+func cappedPreparedBody(body []byte, requested, capped int) nativeChatWire {
 	const count = `,"count_tokens":true`
 	const predict = `,"n_predict":`
 	before, after, ok := bytes.Cut(body, []byte(count))
 	if !ok || !bytes.HasPrefix(after, []byte(`,"frequency_penalty":`)) {
-		return nil
+		return nativeChatWire{}
 	}
 	middle, tail, ok := bytes.Cut(after, []byte(predict))
 	if !ok {
-		return nil
+		return nativeChatWire{}
 	}
 	var digits [24]byte
 	tail, ok = bytes.CutPrefix(tail, strconv.AppendInt(digits[:0], int64(requested), 10))
 	if !ok || !bytes.HasPrefix(tail, []byte(`,"presence_penalty":`)) {
-		return nil
+		return nativeChatWire{}
 	}
-	// Expanding -1 to an explicit token budget can add digits. Size the
-	// replacement exactly so appending the tail never copies the history again.
-	replacement := strconv.AppendInt(digits[:0], int64(capped), 10)
-	out := make([]byte, 0, len(before)+len(middle)+len(predict)+len(replacement)+len(tail))
-	out = append(out, before...)
-	out = append(out, middle...)
-	out = append(out, predict...)
-	out = append(out, replacement...)
-	return append(out, tail...)
+	// Expanding -1 can add digits. Splice around the original number without
+	// copying messages, attachments or schemas into a second large buffer.
+	middle = after[:len(middle)+len(predict)]
+	// For bodies within the HTTP writer's normal buffer, one small copy
+	// is cheaper than setting up multiple readers and replay state.
+	if len(body) <= 4096 {
+		replacement := strconv.AppendInt(digits[:0], int64(capped), 10)
+		return nativeChatWire{bytes.Join([][]byte{before, middle, replacement, tail}, nil)}
+	}
+	return nativeChatWire{before, middle, strconv.AppendInt(nil, int64(capped), 10), tail}
 }
 
-func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatRequest, countTokens bool, key string, prepareBudget int) (llamaServerApplyTemplateResponse, error) {
+func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatRequest, mode nativeTemplateMode, key string, prepareBudget int) (llamaServerApplyTemplateResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return llamaServerApplyTemplateResponse{}, err
 	}
@@ -3063,11 +3116,11 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 	if err != nil {
 		return llamaServerApplyTemplateResponse{}, err
 	}
-	data.CountTokens = countTokens
-	return s.applyNativeChatTemplate(ctx, data, key, prepareBudget)
+	data.CountTokens = mode != renderTemplate
+	return s.applyNativeChatTemplate(ctx, data, key, prepareBudget, mode == countTemplateOnly)
 }
 
-func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *nativeChatRequest, key string, prepareBudget int) (llamaServerApplyTemplateResponse, error) {
+func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *nativeChatRequest, key string, prepareBudget int, countOnly bool) (llamaServerApplyTemplateResponse, error) {
 	prepare := prepareBudget > 0 && key != ""
 	body, err := encodeLlamaServerChatRequest(data)
 	if err != nil {
@@ -3103,10 +3156,13 @@ func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *n
 	}
 
 	if data.CountTokens {
-		countOnly := !prepare && data.Stream
 		if prompt, count, ok := countedChatPrompt(bodyBytes, countOnly); ok {
 			if countOnly {
-				return llamaServerApplyTemplateResponse{requestBody: wire, TokenCount: &count}, nil
+				lsResp := llamaServerApplyTemplateResponse{TokenCount: &count}
+				if !prepare && data.Stream {
+					lsResp.requestBody = wire
+				}
+				return lsResp, nil
 			}
 			return llamaServerApplyTemplateResponse{Prompt: new(prompt), TokenCount: &count}, nil
 		}
@@ -3144,7 +3200,7 @@ func (f *nativeTokenFrame) readCount(dst *int) bool {
 }
 
 // A counted /apply-template reply can contain an entire rendered history.
-// Decode it once, or only check its syntax for direct no-shift chat. Leave
+// Decode it once, or only check its syntax for sizing. Leave
 // any additional fields (especially errors) to the regular JSON decoder.
 func countedChatPrompt(body []byte, countOnly bool) (string, int, bool) {
 	const prefix, marker = `{"prompt":`, `,"token_count":`
@@ -3162,19 +3218,42 @@ func countedChatPrompt(body []byte, countOnly bool) (string, int, bool) {
 		return "", 0, false
 	}
 	if countOnly {
-		// Direct no-shift chat does not consume the rendered text.
-		return "", count, json.Valid(rest[:i])
+		return "", count, validCountedString(rest[:i])
 	}
 	prompt, ok := nativeReplyText(rest[1 : i-1])
 	return prompt, count, ok
 }
 
-func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(ChatResponse)) error {
-	slog.Debug("llama-server chat request", "messages", len(req.Messages), "tools", len(req.Tools))
-	return s.chat(ctx, req, fn, req.PreparedChat, nil)
+// Both quotes were checked by countedChatPrompt. Skip the usual escaped
+// quotes and newlines without unescaping a whole history. Defer Unicode
+// escapes to encoding/json, including surrogate pairs.
+func validCountedString(quoted []byte) bool {
+	if bytes.IndexByte(quoted, '\\') < 0 {
+		return json.Valid(quoted)
+	}
+	for i := 1; i < len(quoted)-1; i++ {
+		switch c := quoted[i]; {
+		case c < ' ' || c == '"':
+			return false
+		case c == '\\':
+			i++
+			if i == len(quoted)-1 {
+				return false
+			}
+			if nativeSimpleEscapes[quoted[i]] == 0 {
+				return quoted[i] == 'u' && json.Valid(quoted)
+			}
+		}
+	}
+	return true
 }
 
-func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(ChatResponse), key string, wire []byte) error {
+func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(ChatResponse)) error {
+	slog.Debug("llama-server chat request", "messages", len(req.Messages), "tools", len(req.Tools))
+	return s.chat(ctx, req, fn, req.PreparedChat, nativeChatWire{})
+}
+
+func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(ChatResponse), key string, wire nativeChatWire) error {
 
 	if err := s.acquireSlots(ctx, 1); err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -3194,7 +3273,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		return fmt.Errorf("unexpected server status: %s", status)
 	}
 
-	if wire == nil {
+	if wire.empty() {
 		req.Options = s.boundedChatOptions(req.Options)
 		noShift := s.requestDisablesShift(req.Shift)
 		// As with PrepareChatSnapshot, count the streaming request whenever
@@ -3206,7 +3285,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		}
 		if noShift {
 			data.CountTokens = true
-			response, err := s.applyNativeChatTemplate(ctx, data, "", 0)
+			response, err := s.applyNativeChatTemplate(ctx, data, "", 0, true)
 			if err != nil {
 				return err
 			}
@@ -3222,13 +3301,13 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			wire = cappedPreparedBody(response.requestBody, data.NPredict, capped)
 			data.NPredict, data.Stream, data.ReturnProgress = capped, true, true
 		}
-		if wire == nil {
+		if wire.empty() {
 			data.CountTokens = key != ""
 			buffer, err := encodeLlamaServerChatRequest(data)
 			if err != nil {
 				return fmt.Errorf("failed to marshal chat request: %w", err)
 			}
-			wire = buffer.Bytes()
+			wire = nativeChatWire{buffer.Bytes()}
 		}
 	}
 
@@ -3243,7 +3322,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 	if err != nil {
 		return err
 	}
-	serverReq, err := s.newNativePost(ctx, "/v1/chat/completions", bytes.NewReader(wire))
+	serverReq, err := s.newChatPost(ctx, "/v1/chat/completions", wire)
 	if err != nil {
 		return fmt.Errorf("error creating chat request: %w", err)
 	}
@@ -3760,11 +3839,12 @@ type nativeChatMessage[C any] struct {
 func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, error) {
 	plain := len(messages) >= 32
 	var tools *nativeToolEncoder
-	textBytes := 0
+	textBytes, callCount := 0, 0
 	for i := range messages {
 		m := &messages[i]
 		if len(m.ToolCalls) != 0 {
 			plain = false
+			callCount += len(m.ToolCalls)
 		}
 		if plain {
 			textBytes += len(m.Role) + len(m.Content) + len(m.Thinking) + len(m.ToolName) + len(m.ToolCallID)
@@ -3789,6 +3869,12 @@ func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, er
 	// and code prefer encoding/json's reusable scratch and exact-size copy.
 	if plain && textBytes <= 128*len(messages) {
 		return nativeTextHistory(messages), nil
+	}
+	if callCount > 1 {
+		// Allocate all call descriptors together. Entries have disjoint,
+		// capacity-limited slices, so appending to one cannot alter the next.
+		tools = newNativeToolEncoder()
+		tools.remaining = make([]llamaServerChatToolCall, callCount)
 	}
 	text := make([]nativeChatMessage[string], len(messages))
 	for i := range messages {
@@ -3911,7 +3997,12 @@ func llamaServerChatToolCalls(tcs []api.ToolCall) ([]llamaServerChatToolCall, er
 }
 
 func (e *nativeToolEncoder) calls(tcs []api.ToolCall) ([]llamaServerChatToolCall, error) {
-	toolCalls := make([]llamaServerChatToolCall, len(tcs))
+	var toolCalls []llamaServerChatToolCall
+	if n := len(tcs); n > 0 && n <= len(e.remaining) {
+		toolCalls, e.remaining = e.remaining[:n:n], e.remaining[n:]
+	} else {
+		toolCalls = make([]llamaServerChatToolCall, n)
+	}
 	for i, tc := range tcs {
 		toolCalls[i].ID = tc.ID
 		toolCalls[i].Index = tc.Function.Index

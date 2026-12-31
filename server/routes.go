@@ -4140,6 +4140,9 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	preparer, canPrepare := r.(interface {
 		PrepareChatSnapshot(context.Context, llm.ChatRequest, string, int) (int, llm.PreparedChat, error)
 	})
+	sizer, canSize := r.(interface {
+		ChatTemplateTokenCount(context.Context, llm.ChatRequest) (int, error)
+	})
 	counter, canCount := r.(interface {
 		ApplyChatTemplateWithTokenCount(context.Context, llm.ChatRequest) (string, int, error)
 	})
@@ -4217,6 +4220,12 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 					scratch = nil
 				}
 			}
+		} else if canSize {
+			count, err := sizer.ChatTemplateTokenCount(ctx, renderReq)
+			if err != nil {
+				return 0, err
+			}
+			ctxLen = count
 		} else if canCount {
 			_, count, err := counter.ApplyChatTemplateWithTokenCount(ctx, renderReq)
 			if err != nil {

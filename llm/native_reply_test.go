@@ -35,7 +35,7 @@ func TestNativeAuxiliaryRequestsStopWithChild(t *testing.T) {
 			_, count := r.TokenCount(ctx, "text")
 			_, _, input := r.CountChatInput(ctx, ChatRequest{})
 			_, template := r.ApplyChatTemplate(ctx, ChatRequest{})
-			_, checkpoint := r.checkpointPromptTokens(ctx, []byte("{}"))
+			_, checkpoint := r.checkpointPromptTokens(ctx, nativeChatWire{[]byte("{}")})
 			_, grammar := r.convertSchemaGrammar(ctx, json.RawMessage("{}"))
 			r.launch.handoff = &imageHandoffConfig{}
 			_, slot := r.handoffAction(ctx, "save")
@@ -131,7 +131,7 @@ func TestNativeSuccessCancellationUnblocksRead(t *testing.T) {
 			return err
 		},
 		"checkpoint": func(ctx context.Context, s *llamaServerRunner) error {
-			_, err := s.checkpointPromptTokens(ctx, []byte("{}"))
+			_, err := s.checkpointPromptTokens(ctx, nativeChatWire{[]byte("{}")})
 			return err
 		},
 	} {
@@ -185,7 +185,7 @@ func TestNativeEnvelopeErrorsOverrideResults(t *testing.T) {
 		content, detokenize := r.Detokenize(ctx, []int{1})
 		n, count := r.TokenCount(ctx, "text")
 		m, ok, input := r.CountChatInput(ctx, ChatRequest{})
-		tokens, checkpoint := r.checkpointPromptTokens(ctx, []byte("{}"))
+		tokens, checkpoint := r.checkpointPromptTokens(ctx, nativeChatWire{[]byte("{}")})
 		prompt, template := r.ApplyChatTemplate(ctx, ChatRequest{})
 		rules, grammar := r.convertSchemaGrammar(ctx, json.RawMessage("{}"))
 		answers, usage, decision := r.SystemOne(ctx, []byte("{}"), []byte("{}"), nil)

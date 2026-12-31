@@ -2,7 +2,6 @@ package llm
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -17,8 +16,8 @@ import (
 
 // Prepared submissions retain only their wire body. Render that exact body so
 // tools, thinking settings and truncated messages match the generation request.
-func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire []byte) ([]int, error) {
-	req, err := s.newNativePost(ctx, "/apply-template", bytes.NewReader(wire))
+func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire nativeChatWire) ([]int, error) {
+	req, err := s.newChatPost(ctx, "/apply-template", wire)
 	if err != nil {
 		return nil, err
 	}
