@@ -192,7 +192,13 @@ func (c InstalledComponent) verifiedConditioningDigest(opened os.FileInfo, stamp
 	return c.SHA256
 }
 
-func conditioningCacheEnvironment(ctx context.Context, config Config, profile Profile, request Request, runtimeRevision string, reports ...func(Progress)) ([]string, error) {
+// A retry can change both placement and staged inputs. Keep the identities
+// local to one child, shared only with that child's visual history cache.
+type conditioningAttempt struct {
+	stagedDigests []string
+}
+
+func (attempt *conditioningAttempt) environment(ctx context.Context, config Config, profile Profile, request Request, runtimeRevision string, reports ...func(Progress)) ([]string, error) {
 	if config.ConditioningCacheMiB <= 0 || config.ConditioningCacheMiB > 8192 {
 		return nil, nil
 	}
@@ -281,6 +287,11 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 			return nil, err
 		}
 		components[fmt.Sprintf("lora-%d", i)] = identity
+		if request.loraAliases && request.Video != nil && request.Video.History != nil {
+			// Pass only content hashes, never a job-specific filename or the
+			// original path that may already point at a different adapter.
+			attempt.stagedDigests = append(attempt.stagedDigests, identity)
+		}
 	}
 	if !request.crop.Empty() {
 		components["reference-crop"] = request.crop.String()

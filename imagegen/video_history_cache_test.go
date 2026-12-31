@@ -72,7 +72,7 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	run := func(hit bool) {
 		t.Helper()
 		cmd := &exec.Cmd{Dir: dir, Env: env}
-		done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident, status)
+		done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident, status, nil)
 		if done == nil {
 			t.Fatal("expected a mapping")
 		}
@@ -136,7 +136,7 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	bypass := func() {
 		t.Helper()
 		cmd := &exec.Cmd{Dir: dir}
-		if done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident, status); done != nil {
+		if done := c.bind(context.Background(), cmd, p, r, cfg, imageGPUResident, status, nil); done != nil {
 			done()
 			t.Fatal("unexpected mapping")
 		}
@@ -196,6 +196,65 @@ func TestHistoryCacheReuseAndInvalidation(t *testing.T) {
 	run(true)
 	r.Video = nil
 	bypass()
+}
+
+func TestMiniMaxHistoryMatchesStagedAdapterContent(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("no anonymous video mapping")
+	}
+	dir := t.TempDir()
+	p := testProfile(t, dir)
+	p.ModelID = MiniMaxVideoI2V
+	p.LoRAs = []LoRA{{Path: filepath.Join(dir, "one.gguf"), Scale: 1}, {Path: "disabled"}, {Path: filepath.Join(dir, "two.gguf"), Scale: 0.25}}
+	cfg := Config{RunnerPath: filepath.Join(dir, "sd-cli"), WorkDir: dir, ConditioningCacheMiB: 8}
+	putModel(t, filepath.Join(dir, "wildimage-runtime.json"), []byte("manifest"))
+	status := RunnerStatus{MiniMaxHistoryCache: true, MiniMaxVideoHistory: true}
+	var cache VideoHistoryCache
+	defer cache.Forget("")
+	run := func(first, second string, hit bool) {
+		t.Helper()
+		job := t.TempDir()
+		r := Request{loraAliases: true, loraDir: filepath.Join(job, "loras"),
+			Video: &VideoOptions{Long: &LongVideoOptions{Enabled: true, Method: "motion", Seconds: 3, Window: 90, Overlap: 56},
+				History: &VideoHistory{ID: "river", Prefix: 5, Frames: 80}}}
+		putModel(t, filepath.Join(job, "history.rgb"), []byte("pixels"))
+		putModel(t, filepath.Join(r.loraDir, "lora-0.gguf"), []byte(first))
+		putModel(t, filepath.Join(r.loraDir, "lora-1.gguf"), []byte(second))
+		var attempt conditioningAttempt
+		env, err := attempt.environment(t.Context(), cfg, p, r, "native")
+		if err != nil || len(attempt.stagedDigests) != 2 || attempt.stagedDigests[0] != digest([]byte(first)) || attempt.stagedDigests[1] != digest([]byte(second)) {
+			t.Fatal("missing staged adapter fingerprints", attempt.stagedDigests, err)
+		}
+		cmd := &exec.Cmd{Dir: job, Env: env}
+		if release := cache.bind(t.Context(), cmd, p, r, cfg, imageGPUResident, status, attempt.stagedDigests[:1]); release != nil {
+			release()
+			t.Fatal("history accepted an incomplete set of adapter fingerprints")
+		}
+		release := cache.bind(t.Context(), cmd, p, r, cfg, imageGPUResident, status, attempt.stagedDigests)
+		if release == nil {
+			t.Fatal("history depended on library paths after staging")
+		}
+		defer release()
+		if err := cache.entry.memory.view(1, func(data []byte) error {
+			if (data[0] == 5) != hit {
+				t.Errorf("expected hit=%v, flag=%v", hit, data[0])
+			}
+			data[0] = 5
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("red", "blue", false)
+	// The library has changed while the job was enqueued. The actual
+	// staged bytes, ordering and scales must control reuse.
+	putModel(t, p.LoRAs[0].Path, []byte("pink"))
+	run("red", "blue", true)
+	run("pink", "blue", false)
+	run("blue", "pink", false)
+	run("blue", "pink", true)
+	p.LoRAs[0].Scale = 0.8
+	run("blue", "pink", false)
 }
 
 func TestMiniMaxHistoryCacheShortDecode(t *testing.T) {

@@ -17,6 +17,32 @@ import (
 	"time"
 )
 
+func TestImageSeriesOverridesMatchProfileValidation(t *testing.T) {
+	p := testProfile(t, t.TempDir())
+	p.ModelID, p.Steps, p.CFGScale, p.Sigmas = OmniFP8RecipeID, 8, 1, omniTurboSigmas(1024, 1024, 8)
+	good := SeriesPrompt{Prompt: "Nuvens <image1>", Steps: 8, CFGScale: 1}
+	for _, sigmas := range []string{p.Sigmas, ""} {
+		p.Sigmas = sigmas
+		for _, sample := range []SeriesPrompt{
+			good, {Steps: 8, CFGScale: 30}, {Steps: 1}, {Steps: 100}, {Steps: 0}, {Steps: 101},
+			{Steps: 8, CFGScale: -1}, {Steps: 8, CFGScale: 31}, {Steps: 8, CFGScale: math.NaN()}, {Steps: 8, CFGScale: math.Inf(1)},
+			{Steps: 8, Prompt: "céu <LoRA:a:1>"}, {Steps: 8, NegativePrompt: "<image1> Sol <LORA:a:1>"},
+		} {
+			if sample.Prompt == "" {
+				sample.Prompt = good.Prompt
+			}
+			r := Request{Prompt: good.Prompt, Series: &ImageSeries{Outputs: make([]SeriesOutput, 2), Prompts: []SeriesPrompt{good, sample}}}
+			individual := p
+			individual.Steps, individual.CFGScale = sample.Steps, sample.CFGScale
+			want := ValidateRequest(individual, Request{Prompt: sample.Prompt, NegativePrompt: sample.NegativePrompt})
+			got := ValidateRequest(p, r)
+			if want == nil && got != nil || want != nil && (got == nil || got.Error() != "image 2: "+want.Error()) {
+				t.Fatalf("series item %+v: got %v, individual %v", sample, got, want)
+			}
+		}
+	}
+}
+
 // Model a child that dies after rename but before notifying the parent.
 func fakeSeriesExit(mode string, args map[string]string) {
 	code := uint32(0xc0000005)

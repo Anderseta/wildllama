@@ -198,6 +198,16 @@ func (e *Engine) Close() error {
 	return nil
 }
 
+func validateImageSampling(steps int, cfg float64) error {
+	if steps < 1 || steps > 100 {
+		return errors.New("image steps must be between 1 and 100")
+	}
+	if math.IsNaN(cfg) || math.IsInf(cfg, 0) || cfg < 0 || cfg > 30 {
+		return errors.New("image CFG must be finite and between 0 and 30")
+	}
+	return nil
+}
+
 func ValidateProfile(p Profile) error {
 	alignment := 32
 	if p.IsWanRapid() {
@@ -206,11 +216,8 @@ func ValidateProfile(p Profile) error {
 	if p.Width < 64 || p.Width > 4096 || p.Width%alignment != 0 || p.Height < 64 || p.Height > 4096 || p.Height%alignment != 0 {
 		return fmt.Errorf("dimensions must be multiples of %d between 64 and 4096", alignment)
 	}
-	if p.Steps < 1 || p.Steps > 100 {
-		return errors.New("image steps must be between 1 and 100")
-	}
-	if math.IsNaN(p.CFGScale) || math.IsInf(p.CFGScale, 0) || p.CFGScale < 0 || p.CFGScale > 30 {
-		return errors.New("image CFG must be finite and between 0 and 30")
+	if err := validateImageSampling(p.Steps, p.CFGScale); err != nil {
+		return err
 	}
 	if p.Sampler != "euler" && !(p.ModelID == OmniFP8RecipeID && p.Sampler == "er_sde") &&
 		!(p.IsWanRapid() && p.Sampler == "euler_a") {
@@ -389,7 +396,12 @@ func ValidateImagePrompts(prompt, negative string) error {
 	if strings.IndexByte(prompt, 0) >= 0 || strings.IndexByte(negative, 0) >= 0 {
 		return errors.New("image prompts cannot contain NUL")
 	}
-	if strings.Contains(strings.ToLower(prompt), "<lora:") || strings.Contains(strings.ToLower(negative), "<lora:") {
+	// Most prompts have no markup. Don't lowercase the whole text of
+	// every positive and negative prompt in a series just to reject tags.
+	hasLoRA := func(s string) bool {
+		return strings.IndexByte(s, '<') >= 0 && strings.Contains(strings.ToLower(s), "<lora:")
+	}
+	if hasLoRA(prompt) || hasLoRA(negative) {
 		return errors.New("select LoRAs explicitly in the image profile instead of embedding loader tags in the prompt")
 	}
 	return nil
@@ -414,10 +426,13 @@ func (s RunnerStatus) validateImageInputs(p Profile, r Request) error {
 			if err := ValidateImagePrompts(item.Prompt, item.NegativePrompt); err != nil {
 				return fmt.Errorf("image %d: %w", i+1, err)
 			}
-			profile := p
-			profile.Steps, profile.CFGScale = item.Steps, item.CFGScale
-			if err := ValidateProfile(profile); err != nil {
+			// All items share the already validated adapters and schedule.
+			// Only step count and guidance can differ in a SeriesPrompt.
+			if err := validateImageSampling(item.Steps, item.CFGScale); err != nil {
 				return fmt.Errorf("image %d: %w", i+1, err)
+			}
+			if p.Sigmas != "" && item.Steps != p.Steps {
+				return fmt.Errorf("image %d: sigma count must equal steps + 1, including final zero", i+1)
 			}
 		}
 	}
@@ -1348,14 +1363,15 @@ func (e *Engine) runChild(ctx context.Context, p Profile, r Request, jobDir, out
 	cacheable := r.Video == nil || (p.IsMiniMaxVideo() && !resume.decodeOnly && status.MiniMaxVideoStaging && r.VoiceReference == nil &&
 		(!r.Video.LongEnabled() || status.MiniMaxWindowCache))
 	if cacheable && status.ConditioningCacheSupported && e.config.ConditioningCacheMiB > 0 {
-		cacheEnv, cacheErr := conditioningCacheEnvironment(ctx, e.config, p, r, status.Revision, log.callback)
+		var attempt conditioningAttempt
+		cacheEnv, cacheErr := attempt.environment(ctx, e.config, p, r, status.Revision, log.callback)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if cacheErr == nil {
 			cmd.Env = append(cmd.Env, cacheEnv...)
 			if !resume.reuseHistory && status.MiniMaxHistoryCache && len(cacheEnv) > 0 && r.VideoHistoryCache != nil {
-				if release := r.VideoHistoryCache.bind(ctx, cmd, p, r, e.config, mode, status); release != nil {
+				if release := r.VideoHistoryCache.bind(ctx, cmd, p, r, e.config, mode, status, attempt.stagedDigests); release != nil {
 					defer release()
 				}
 			}

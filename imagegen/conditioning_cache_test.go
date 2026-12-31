@@ -9,6 +9,11 @@ import (
 	"testing"
 )
 
+func conditioningCacheEnvironment(ctx context.Context, config Config, profile Profile, request Request, runtimeRevision string, reports ...func(Progress)) ([]string, error) {
+	var attempt conditioningAttempt
+	return attempt.environment(ctx, config, profile, request, runtimeRevision, reports...)
+}
+
 func envValue(env []string, key string) string {
 	for _, entry := range env {
 		if value, ok := strings.CutPrefix(entry, key+"="); ok {

@@ -25,6 +25,27 @@ func referenceBenchmarkModels(b *testing.B) (safe, gguf string) {
 	return safe, gguf
 }
 
+func BenchmarkImageSeriesAdmission(b *testing.B) {
+	base := filepath.Join(b.TempDir(), "fixture.gguf")
+	putModel(b, base, modelBytes())
+	p := Profile{ModelID: OmniFP8RecipeID, DiffusionModel: base, VAE: base, TextEncoder: base,
+		Width: 1024, Height: 1024, Steps: 8, Sampler: "euler", CFGScale: 1, Sigmas: omniTurboSigmas(1024, 1024, 8)}
+	for _, count := range []int{10, MaxImageSeries} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			r := Request{Prompt: "Lago azul", Series: &ImageSeries{Prompts: make([]SeriesPrompt, count), Outputs: make([]SeriesOutput, count)}}
+			for i := range r.Series.Prompts {
+				r.Series.Prompts[i] = SeriesPrompt{Steps: 8, CFGScale: 1, Prompt: fmt.Sprintf("Tomada %d. ", i) + strings.Repeat("Água azul, nuvens e céu. ", 50), NegativePrompt: "Desfocado"}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := ValidateRequest(p, r); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkReferenceAdapterAcrossRuns(b *testing.B) {
 	safe, gguf := referenceBenchmarkModels(b)
 	// The NTFS change-time guard conservatively bypasses very recent files.

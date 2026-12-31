@@ -125,7 +125,7 @@ func historyEncoderSettings(env []string) map[string]string {
 // The key for the visual latents is independent of text, seed or storyboard.
 // Check the actual RGB bytes and the identities of the VAE, adapters and runtime.
 // Unsupported layouts or a tight budget always fall back to live encoding.
-func (c *VideoHistoryCache) bind(ctx context.Context, cmd *exec.Cmd, p Profile, r Request, cfg Config, mode imageMemoryMode, status RunnerStatus) func() {
+func (c *VideoHistoryCache) bind(ctx context.Context, cmd *exec.Cmd, p Profile, r Request, cfg Config, mode imageMemoryMode, status RunnerStatus, stagedDigests []string) func() {
 	if c == nil || ctx.Err() != nil || !status.MiniMaxHistoryCache || !status.MiniMaxVideoHistory ||
 		r.Video == nil || r.Video.History == nil || !p.IsMiniMaxVideo() || !r.Video.LongEnabled() ||
 		r.Video.Long.Method != "motion" ||
@@ -158,12 +158,24 @@ func (c *VideoHistoryCache) bind(ctx context.Context, cmd *exec.Cmd, p Profile, 
 	for _, adapter := range p.requestLoRAs(r.ReferenceImages) {
 		if adapter.Scale != 0 {
 			adapter.Description, adapter.Preset = "", ""
+			if r.loraAliases {
+				// Hard links change file stamps on each job, and cross-volume
+				// copies may outlive the selected library file. Reuse precisely
+				// the bytes verified by the prompt cache in this attempt.
+				if len(adapters) >= len(stagedDigests) || stagedDigests[len(adapters)] == "" {
+					return nil
+				}
+			} else {
+				files = append(files, adapter.Path)
+			}
 			adapters = append(adapters, adapter)
-			files = append(files, adapter.Path)
 		}
 	}
+	if r.loraAliases && len(adapters) != len(stagedDigests) {
+		return nil
+	}
 	data, err := json.Marshal([]any{h.Prefix, p.Width, p.Height, p.VAETiling, p.FlashAttention,
-		p.OffloadToCPU, p.CPUThreads, mode, cfg.cudaCC, historyEncoderSettings(cmd.Env), adapters})
+		p.OffloadToCPU, p.CPUThreads, mode, cfg.cudaCC, historyEncoderSettings(cmd.Env), adapters, stagedDigests})
 	if err != nil {
 		return nil
 	}
