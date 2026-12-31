@@ -311,6 +311,73 @@ func TestQwenToolStreamEmptyFinalChunk(t *testing.T) {
 	}
 }
 
+func TestQwenToolBatchBoundaries(t *testing.T) {
+	const first = "<tool_call><function=read><parameter=file>a.go</parameter></function></tool_call>"
+	const second = "<tool_call><function=write><parameter=text>\r\n東京 🙂\r\n</parameter></function></tool_call>"
+	const input = "before \n" + first + "\u3000between\t" + second + " after <tool_"
+	for split := 0; split <= len(input); split++ {
+		p := &Qwen3CoderParser{}
+		p.Init(nil, nil, nil)
+		var text string
+		var calls []api.ToolCall
+		for i, chunk := range []string{input[:split], input[split:], ""} {
+			content, thinking, batch, err := p.Add(chunk, i == 2)
+			if err != nil || thinking != "" {
+				t.Fatalf("split %d, chunk %d: thinking=%q err=%v", split, i, thinking, err)
+			}
+			text += content
+			calls = append(calls, batch...)
+		}
+		if text != "beforebetweenafter <tool_" || len(calls) != 2 || calls[0].Function.Name != "read" ||
+			calls[0].Function.Index != 0 || calls[1].Function.Name != "write" || calls[1].Function.Index != 1 {
+			t.Fatalf("split %d: text=%q calls=%v", split, text, calls)
+		}
+		if v, _ := calls[1].Function.Arguments.Get("text"); v != "東京 🙂" {
+			t.Fatalf("split %d: text argument=%q", split, v)
+		}
+	}
+	// A malformed later call must still suppress the complete batch.
+	p := &Qwen3CoderParser{}
+	p.Init(nil, nil, nil)
+	if c, _, calls, err := p.Add(first+"between<tool_call><function=bad></tool_call>", true); err == nil || calls != nil || c != "" {
+		t.Fatalf("partial batch escaped: text=%q calls=%v err=%v", c, calls, err)
+	}
+}
+
+func BenchmarkQwenToolBatch(b *testing.B) {
+	const call = "<tool_call><function=read><parameter=file>example.go</parameter></function></tool_call>"
+	for _, tc := range []struct {
+		name         string
+		input        string
+		count, chunk int
+	}{
+		{"Single", call, 1, len(call)},
+		{"Parallel", strings.Repeat(call+"\n", 8), 8, 8 * (len(call) + 1)},
+		{"Streamed", strings.Repeat(call+"\n", 8), 8, 16},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			p := &Qwen3CoderParser{}
+			b.SetBytes(int64(len(tc.input)))
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(nil, nil, nil)
+				count := 0
+				for start := 0; start < len(tc.input); start += tc.chunk {
+					end := min(start+tc.chunk, len(tc.input))
+					_, _, calls, err := p.Add(tc.input[start:end], end == len(tc.input))
+					if err != nil {
+						b.Fatal(err)
+					}
+					count += len(calls)
+				}
+				if count != tc.count {
+					b.Fatalf("got %d calls, want %d", count, tc.count)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkQwenStreamedToolCall(b *testing.B) {
 	for _, name := range []string{"qwen3-coder", "qwen3.5"} {
 		for _, size := range []int{8 << 10, 64 << 10, 256 << 10} {

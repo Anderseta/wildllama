@@ -157,13 +157,13 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 			return text, "", nil, nil
 		}
 	}
-	p.acc.WriteString(s)
 	if p.state == qwenParserState_CollectingToolContent && !done && strings.IndexByte(s, '>') < 0 {
+		p.acc.WriteString(s)
 		p.toolCloseSearchStart = max(p.toolCloseSearchStart, p.acc.Len()-len(toolCloseTag)+1)
 		return "", "", nil, nil
 	}
 
-	events := p.parseEvents()
+	events, numCalls := p.parseEvents(s)
 	if done {
 		switch p.state {
 		case qwenParserState_LookingForToolStart:
@@ -181,7 +181,9 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 		p.toolCloseSearchStart = 0
 	}
 
-	var toolCalls []api.ToolCall
+	if numCalls > 0 {
+		calls = make([]api.ToolCall, 0, numCalls)
+	}
 	var sb strings.Builder
 	for _, event := range events {
 		switch event := event.(type) {
@@ -193,7 +195,7 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 			}
 			toolCall.Function.Index = p.callIndex
 			p.callIndex++
-			toolCalls = append(toolCalls, toolCall)
+			calls = append(calls, toolCall)
 		case qwenEventContent:
 			// TODO(drifkin): if the same turn contains multiple interleaved content
 			// events, we naively append them together here. See the note below about
@@ -202,36 +204,10 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 		}
 	}
 
-	return sb.String(), "", toolCalls, nil
+	return sb.String(), "", calls, nil
 }
 
-func (p *Qwen3CoderParser) parseEvents() []qwenEvent {
-	var all []qwenEvent
-	remaining := p.acc.String()
-	keepLooping := true
-	for keepLooping {
-		var events []qwenEvent
-		events, keepLooping = p.eat(&remaining)
-		if len(events) > 0 {
-			all = append(all, events...)
-		}
-	}
-	keepParserSuffix(&p.acc, remaining)
-
-	if len(all) > 0 {
-		slog.Log(context.TODO(), logutil.LevelTrace, "qwen events parsed", "events", all, "state", p.state, "acc", p.acc.String())
-	}
-
-	return all
-}
-
-// we use some internal event types in order to communicate between `Add` and
-// `eat`. We do this to support interleaving content and parallel tool calls in
-// the parser, even though qwen3-coder isn't supposed to do this. Our API
-// doesn't currently support models outputting multiple messages in a turn, so
-// we wouldn't be able to represent it yet, but there's no reason to prevent the
-// parser from supporting it, especially for future models if they end up using
-// a similar format.
+// Preserve the order of interleaved content and parallel tool calls.
 type qwenEvent interface {
 	isQwenEvent()
 }
@@ -248,81 +224,89 @@ type qwenEventContent struct {
 func (qwenEventContent) isQwenEvent()     {}
 func (qwenEventRawToolCall) isQwenEvent() {}
 
-// eat consumes the parser's buffer, and returns a list of any unambiguous
-// events from the current parser state. If the parser transitions to another
-// state, it may have additional events to emit on the next call, which is what
-// the second return value indicates
-func (p *Qwen3CoderParser) eat(remaining *string) ([]qwenEvent, bool) {
-	var events []qwenEvent
-	acc := *remaining
-	switch p.state {
-	case qwenParserState_LookingForToolStart:
-		if before, after, ok := strings.Cut(acc, toolOpenTag); ok {
-			// we found a full tool open tag, so we can emit the content before the
-			// tag, being sure to trim any trailing whitespace
-			before = strings.TrimRightFunc(before, unicode.IsSpace)
-			if len(before) > 0 {
-				events = append(events, qwenEventContent{content: before})
-			}
-			*remaining = after
-			p.state = qwenParserState_CollectingToolContent
-			p.toolCloseSearchStart = 0
-			return events, true
-		}
-		// Withhold a possible partial opener and any preceding whitespace.
-		end := len(acc) - overlap(acc, toolOpenTag)
-		end -= trailingWhitespaceLen(acc[:end])
-		*remaining = acc[end:]
-		if end > 0 {
-			events = append(events, qwenEventContent{content: acc[:end]})
-		}
-		return events, false
-	case qwenParserState_AfterTool:
-		*remaining = strings.TrimLeftFunc(acc, unicode.IsSpace)
-		if *remaining == "" {
-			return events, false
-		}
-		p.state = qwenParserState_LookingForToolStart
-		return events, true
-	case qwenParserState_CollectingToolContent:
-		for {
-			index := strings.Index(acc[p.toolCloseSearchStart:], toolCloseTag)
-			if index < 0 {
-				p.toolCloseSearchStart = max(0, len(acc)-len(toolCloseTag)+1)
-				return events, false
-			}
-			index += p.toolCloseSearchStart
-			// Parameters can contain source code mentioning the closing tag.
-			// Only inspect newly completed spans when a candidate is present.
-			span := acc[p.parameterScanStart:index]
-			tags := qwenXMLTagIndexes(span)
-			for _, loc := range tags {
-				p.parameterDepth = qwenParameterDepth(p.parameterDepth, span[loc[0]:loc[1]])
-			}
-			if p.parameterDepth > 0 {
-				p.parameterScanStart = index + len(toolCloseTag)
-				p.toolCloseSearchStart = p.parameterScanStart
+// Consume complete calls directly from the input. Only an unfinished tag
+// or call from a previous delta needs to be joined with the new bytes.
+func (p *Qwen3CoderParser) parseEvents(acc string) (events []qwenEvent, numCalls int) {
+	if p.acc.Len() > 0 {
+		p.acc.WriteString(acc)
+		acc = p.acc.String()
+	}
+parse:
+	for acc != "" {
+		switch p.state {
+		case qwenParserState_LookingForToolStart:
+			if before, after, ok := strings.Cut(acc, toolOpenTag); ok {
+				// we found a full tool open tag, so we can emit the content before the
+				// tag, being sure to trim any trailing whitespace
+				before = strings.TrimRightFunc(before, unicode.IsSpace)
+				if len(before) > 0 {
+					events = append(events, qwenEventContent{content: before})
+				}
+				acc = after
+				p.state = qwenParserState_CollectingToolContent
+				p.toolCloseSearchStart = 0
 				continue
 			}
-			// Reuse these boundaries for decoding unless a literal closing
-			// marker in the payload split the scan into multiple spans.
-			if p.parameterScanStart != 0 {
-				tags = nil
+			// Withhold a possible partial opener and any preceding whitespace.
+			end := len(acc) - overlap(acc, toolOpenTag)
+			end -= trailingWhitespaceLen(acc[:end])
+			if end > 0 {
+				events = append(events, qwenEventContent{content: acc[:end]})
 			}
-			p.parameterScanStart = 0
-			before := acc[:index]
-			if len(before) == 0 {
-				slog.Warn("qwen tool call closing tag found but no content before it")
+			acc = acc[end:]
+			break parse
+		case qwenParserState_AfterTool:
+			acc = strings.TrimLeftFunc(acc, unicode.IsSpace)
+			if acc == "" {
+				break parse
 			}
-			*remaining = acc[index+len(toolCloseTag):]
-			events = append(events, qwenEventRawToolCall{raw: before, tags: tags})
-			p.state = qwenParserState_AfterTool
-			p.toolCloseSearchStart = 0
-			return events, true
+			p.state = qwenParserState_LookingForToolStart
+		case qwenParserState_CollectingToolContent:
+			for {
+				index := strings.Index(acc[p.toolCloseSearchStart:], toolCloseTag)
+				if index < 0 {
+					p.toolCloseSearchStart = max(0, len(acc)-len(toolCloseTag)+1)
+					break parse
+				}
+				index += p.toolCloseSearchStart
+				// Parameters can contain source code mentioning the closing tag.
+				// Only inspect newly completed spans when a candidate is present.
+				span := acc[p.parameterScanStart:index]
+				tags := qwenXMLTagIndexes(span)
+				for _, loc := range tags {
+					p.parameterDepth = qwenParameterDepth(p.parameterDepth, span[loc[0]:loc[1]])
+				}
+				if p.parameterDepth > 0 {
+					p.parameterScanStart = index + len(toolCloseTag)
+					p.toolCloseSearchStart = p.parameterScanStart
+					continue
+				}
+				// Reuse these boundaries for decoding unless a literal closing
+				// marker in the payload split the scan into multiple spans.
+				if p.parameterScanStart != 0 {
+					tags = nil
+				}
+				p.parameterScanStart = 0
+				before := acc[:index]
+				if len(before) == 0 {
+					slog.Warn("qwen tool call closing tag found but no content before it")
+				}
+				acc = acc[index+len(toolCloseTag):]
+				events = append(events, qwenEventRawToolCall{raw: before, tags: tags})
+				numCalls++
+				p.state = qwenParserState_AfterTool
+				p.toolCloseSearchStart = 0
+				break
+			}
+		default:
+			panic("unreachable")
 		}
-	default:
-		panic("unreachable")
 	}
+	keepParserSuffix(&p.acc, acc)
+	if len(events) > 0 {
+		slog.Log(context.TODO(), logutil.LevelTrace, "qwen events parsed", "events", events, "state", p.state, "acc", p.acc.String())
+	}
+	return events, numCalls
 }
 
 type XMLFunctionCall struct {

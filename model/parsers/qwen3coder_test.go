@@ -477,8 +477,7 @@ func TestQwenParserStreaming(t *testing.T) {
 			parser := Qwen3CoderParser{}
 
 			for i, step := range tc.steps {
-				parser.acc.WriteString(step.input)
-				gotEvents := parser.parseEvents()
+				gotEvents, _ := parser.parseEvents(step.input)
 
 				if len(gotEvents) == 0 && len(step.wantEvents) == 0 {
 					// avoid deep equal on empty vs. nil slices
