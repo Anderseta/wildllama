@@ -126,6 +126,15 @@ func compactTokenBatch(data []byte, count int) ([][]int, bool) {
 		return nil, false
 	}
 	result := make([][]int, count)
+	// Commas separate IDs or rows. One plus their count is exact for
+	// nonempty rows and reserves one extra slot for each empty row.
+	// Bound storage that a caller retaining just one row can keep live.
+	var flat []int
+	if count > 1 && len(rows) <= maxBatchScratch {
+		if n := 1 + bytes.Count(rows, []byte(",")); n <= 64<<10 && n <= len(rows)/2 {
+			flat = make([]int, 0, n)
+		}
+	}
 	for i := range result {
 		if i != 0 {
 			rows, ok = bytes.CutPrefix(rows, []byte(","))
@@ -140,8 +149,15 @@ func compactTokenBatch(data []byte, count int) ([][]int, bool) {
 		row := rows[:end+1]
 		if bytes.Equal(row, []byte("[]")) {
 			result[i] = []int{}
-		} else if result[i], ok = compactTokenIDs(row); !ok {
-			return nil, false
+		} else {
+			ids, _, ok := readCompactTokenIDsInto(row, false, flat)
+			if !ok {
+				return nil, false
+			}
+			result[i] = ids[:len(ids):len(ids)]
+			if flat != nil {
+				flat = ids[len(ids):]
+			}
 		}
 		rows = rows[end+1:]
 	}

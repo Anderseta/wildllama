@@ -2850,7 +2850,7 @@ func (s *llamaServerRunner) statusErrorMessage(body []byte, memoryVersion uint64
 	return errMsg
 }
 
-func (p llamaServerTokenProb) tokenLogprob() TokenLogprob {
+func (p *llamaServerTokenProb) tokenLogprob() TokenLogprob {
 	token := TokenLogprob{Token: p.Token, Bytes: p.Bytes}
 	switch {
 	case p.Logprob != nil:
@@ -2864,6 +2864,13 @@ func (p llamaServerTokenProb) tokenLogprob() TokenLogprob {
 	return token
 }
 
+func (p *llamaServerTokenProb) topAlternatives() []llamaServerTokenProb {
+	if len(p.TopLogprobs) != 0 {
+		return p.TopLogprobs
+	}
+	return p.TopProbs
+}
+
 // convertLogprobs converts llama-server's completion_probabilities to Ollama's Logprob format.
 // includeTop controls whether top alternatives are included in the output.
 func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
@@ -2871,23 +2878,30 @@ func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
 		return nil
 	}
 	result := make([]Logprob, len(probs))
-	for i, p := range probs {
-		result[i].TokenLogprob = p.tokenLogprob()
+	// Pack the alternatives for the whole event, including ragged rows.
+	var alternatives []TokenLogprob
+	if includeTop {
+		total := 0
+		for i := range probs {
+			total += len(probs[i].topAlternatives())
+		}
+		alternatives = make([]TokenLogprob, total)
+	}
+	for i := range probs {
+		result[i].TokenLogprob = probs[i].tokenLogprob()
 
 		if !includeTop {
 			continue
 		}
 
-		// Convert top logprobs (could be top_logprobs or top_probs depending on mode)
-		topProbs := p.TopLogprobs
-		if len(topProbs) == 0 {
-			topProbs = p.TopProbs
-		}
-		if len(topProbs) > 0 {
-			result[i].TopLogprobs = make([]TokenLogprob, len(topProbs))
-			for j, alternative := range topProbs {
-				result[i].TopLogprobs[j] = alternative.tokenLogprob()
+		top := probs[i].topAlternatives()
+		if n := len(top); n != 0 {
+			// Appending to one row must not overwrite the next.
+			result[i].TopLogprobs = alternatives[:n:n]
+			for j := range top {
+				alternatives[j] = top[j].tokenLogprob()
 			}
+			alternatives = alternatives[n:]
 		}
 	}
 	return result
@@ -4313,6 +4327,10 @@ func compactDigitRun(data []byte) int {
 
 // Keep the token array as validated wire bytes when the caller can forward it.
 func readCompactTokenIDs(data []byte, forward bool) ([]int, int, bool) {
+	return readCompactTokenIDsInto(data, forward, nil)
+}
+
+func readCompactTokenIDsInto(data []byte, forward bool, values []int) ([]int, int, bool) {
 	end := len(data) - 1
 	if end <= 1 || data[0] != '[' || data[end] != ']' || data[1]-'0' >= 10 {
 		return nil, 0, false
@@ -4330,12 +4348,14 @@ func readCompactTokenIDs(data []byte, forward bool) ([]int, int, bool) {
 		return nil, count, true
 	}
 
-	// Only materialized lists need the separate capacity pass.
-	n := 1 + bytes.Count(data, []byte(","))
-	if n > end/2 { // Each ID needs at least one digit between separators.
-		return nil, 0, false
+	// Batches can supply storage sized for all rows in one pass.
+	if values == nil {
+		n := 1 + bytes.Count(data, []byte(","))
+		if n > end/2 { // Each ID needs at least one digit between separators.
+			return nil, 0, false
+		}
+		values = make([]int, 0, n)
 	}
-	values := make([]int, 0, n)
 	for i := 1; i < end; {
 		start := i
 		value := 0
@@ -4349,7 +4369,7 @@ func readCompactTokenIDs(data []byte, forward bool) ([]int, int, bool) {
 		values = append(values, value)
 		i++
 	}
-	return values, n, true
+	return values, len(values), true
 }
 
 // Both scans stop at a non-digit, at latest the closing bracket. Leave
