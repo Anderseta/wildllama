@@ -360,14 +360,7 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 		Name: functionCall.Name,
 	}
 
-	// Find the matching tool to get parameter types
-	var matchedTool *api.Tool
-	for i := range tools {
-		if tools[i].Function.Name == functionCall.Name {
-			matchedTool = &tools[i]
-			break
-		}
-	}
+	properties := toolProperties(tools, functionCall.Name)
 
 	toolCall.Function.Arguments = api.NewToolCallFunctionArguments()
 	for _, parameter := range functionCall.Parameters {
@@ -378,22 +371,8 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 			return api.ToolCall{}, fmt.Errorf("duplicate parameter in qwen tool call")
 		}
 
-		// Look up the parameter type if we found the tool
-		var paramType api.PropertyType
-		if matchedTool != nil && matchedTool.Function.Parameters.Properties != nil {
-			if prop, ok := matchedTool.Function.Parameters.Properties.Get(parameter.Name); ok {
-				// Handle anyOf by collecting all types from the union
-				if len(prop.AnyOf) > 0 {
-					for _, anyOfProp := range prop.AnyOf {
-						paramType = append(paramType, anyOfProp.Type...)
-					}
-				} else {
-					paramType = prop.Type
-				}
-			}
-		}
-
-		toolCall.Function.Arguments.Set(parameter.Name, parseValue(parameter.Value, paramType))
+		prop, _ := properties.Get(parameter.Name)
+		toolCall.Function.Arguments.Set(parameter.Name, parseValue(parameter.Value, prop.Type, prop.AnyOf...))
 	}
 
 	return toolCall, nil
@@ -465,6 +444,17 @@ func decodeQwenXML(raw string) (XMLFunctionCall, error) {
 	return call, nil
 }
 
+// These XML formats use the first matching declaration. A nil properties
+// map has the same Get behavior as an undeclared parameter.
+func toolProperties(tools []api.Tool, name string) *api.ToolPropertiesMap {
+	for i := range tools {
+		if tools[i].Function.Name == name {
+			return tools[i].Function.Parameters.Properties
+		}
+	}
+	return nil
+}
+
 // parseValue converts a raw string value to the appropriate type based on the parameter type specification.
 //
 // For union types (multiple types in PropertyType, which we support but doesn't
@@ -481,15 +471,15 @@ func decodeQwenXML(raw string) (XMLFunctionCall, error) {
 // This precedence ensures we return the most specific type that successfully parses,
 // following the principle of least surprise. For example, with PropertyType{"string", "number"},
 // "123" becomes 123 (number), while "hello" becomes "hello" (string).
-func parseValue(raw string, paramType api.PropertyType) any {
+func parseValue(raw string, paramType api.PropertyType, anyOf ...api.ToolProperty) any {
 	// first remove a single leading newlines, and a single trailing newline (if
 	// they exist). This follows the reference implementation
 	raw = strings.TrimPrefix(raw, "\n")
 	raw = strings.TrimSuffix(raw, "\n")
-	return parseTypedToolValue(raw, paramType)
+	return parseTypedToolValue(raw, paramType, anyOf...)
 }
 
-func parseTypedToolValue(raw string, paramType api.PropertyType) any {
+func parseTypedToolValue(raw string, paramType api.PropertyType, anyOf ...api.ToolProperty) any {
 	// Null takes precedence over any type. Avoid case-converting an entire
 	// source file or JSON argument to check for a four-letter sentinel.
 	if strings.EqualFold(raw, "null") {
@@ -497,25 +487,37 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	}
 
 	// If no type is specified, default to string.
-	if len(paramType) == 0 || len(paramType) == 1 && paramType[0] == "string" {
+	if len(anyOf) == 0 && (len(paramType) == 0 || len(paramType) == 1 && paramType[0] == "string") {
 		return raw
 	}
 
-	// Check if any of the specified types match, using type precedence
-	// Order: boolean -> integer -> number -> array -> object -> string
+	// Reduce anyOf branches directly to the supported conversions. Avoid a
+	// temporary slice of all type names per argument. Count even duplicate
+	// and unknown types for the single-boolean fallback below.
 	var boolean, integer, number, array, object bool
-	for _, t := range paramType {
-		switch t {
-		case "boolean":
-			boolean = true
-		case "integer":
-			integer = true
-		case "number":
-			number = true
-		case "array":
-			array = true
-		case "object":
-			object = true
+	count := 0
+	include := func(types api.PropertyType) {
+		count += len(types)
+		for _, t := range types {
+			switch t {
+			case "boolean":
+				boolean = true
+			case "integer":
+				integer = true
+			case "number":
+				number = true
+			case "array":
+				array = true
+			case "object":
+				object = true
+			}
+		}
+	}
+	if len(anyOf) == 0 {
+		include(paramType)
+	} else {
+		for i := range anyOf {
+			include(anyOf[i].Type)
 		}
 	}
 
@@ -531,7 +533,7 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 			}
 		}
 		// If not a valid boolean but boolean is the only type, return false (matching reference)
-		if len(paramType) == 1 {
+		if count == 1 {
 			return false
 		}
 	}

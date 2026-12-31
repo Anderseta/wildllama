@@ -354,7 +354,7 @@ func TestGlimmerParserNamespacedSelfReference(t *testing.T) {
 func TestGlimmerParserNamespaceResolutionStaysStrict(t *testing.T) {
 	read := glimmerTestTool("read", nil)
 	repoRead := glimmerTestTool("repo.read", nil)
-	tools := map[string]api.Tool{"read": read, "repo.read": repoRead}
+	tools := glimmerToolsByName([]api.Tool{read, repoRead})
 
 	for _, tc := range []struct {
 		name, want string
@@ -386,6 +386,32 @@ func TestGlimmerParserRejectsMismatchedATEMInvoke(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("error = %v, want recipient mismatch", err)
+	}
+}
+
+func TestGlimmerToolRegistrationSnapshot(t *testing.T) {
+	tools := []api.Tool{
+		glimmerTestTool("read", map[string]api.ToolProperty{"n": {Type: api.PropertyType{"integer"}}}),
+		{Function: api.ToolFunction{Name: "  read  "}}, // last declaration wins, even without properties
+		{Function: api.ToolFunction{Name: " \t "}},
+	}
+	p := &GlimmerParser{}
+	p.Init(tools, nil, nil)
+	tools[1].Function = tools[0].Function
+	tools[1].Function.Name = "changed"
+	body := glimmerTestATEM("read", "<atem:parameter name=\"n\">007</atem:parameter>")
+	for _, header := range []string{" to=read.read", " to=user"} {
+		_, _, calls, err := p.Add(header+glimmerMessageTag+body+glimmerEndMessageTag, false)
+		if err != nil || len(calls) != 1 || calls[0].Function.Name != "read" {
+			t.Fatalf("header %q: calls=%v, err=%v", header, calls, err)
+		}
+		if n, _ := calls[0].Function.Arguments.Get("n"); n != "007" {
+			t.Fatalf("header %q: changed declaration, n=%#v", header, n)
+		}
+	}
+	p.Init(tools[2:], nil, nil)
+	if text, _, calls, err := p.Add(" to=user"+glimmerMessageTag+body, true); err != nil || len(calls) != 0 || text != body {
+		t.Fatalf("stale registration after Init: %q, %v, %v", text, calls, err)
 	}
 }
 

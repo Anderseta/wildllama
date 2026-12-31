@@ -93,6 +93,107 @@ func TestTypedToolUnionPrefixes(t *testing.T) {
 	}
 }
 
+func typedToolInput(model string, fields [][2]string) string {
+	var params strings.Builder
+	for _, kv := range fields {
+		switch model {
+		case "glimmer":
+			fmt.Fprintf(&params, "<atem:parameter name=\"%s\">%s</atem:parameter>", kv[0], kv[1])
+		case "glm-4.7", "laguna", "poolside-v1":
+			fmt.Fprintf(&params, "<arg_key>%s</arg_key><arg_value>%s</arg_value>", kv[0], kv[1])
+		default:
+			fmt.Fprintf(&params, "<parameter=%s>%s</parameter>", kv[0], kv[1])
+		}
+	}
+	switch model {
+	case "glimmer":
+		return " to=set<|message|>" + glimmerTestATEM("set", params.String())
+	case "glm-4.7", "laguna", "poolside-v1":
+		return "<tool_call>set" + params.String() + "</tool_call>"
+	default:
+		return "<tool_call><function=set>" + params.String() + "</function></tool_call>"
+	}
+}
+
+func TestStreamedToolSchemaBranches(t *testing.T) {
+	boolean := api.ToolProperty{Type: api.PropertyType{"boolean"}}
+	tools := []api.Tool{tool("set", map[string]api.ToolProperty{
+		"single": {AnyOf: []api.ToolProperty{{}, boolean}},
+		"twice":  {AnyOf: []api.ToolProperty{boolean, boolean}},
+		"text":   {Type: api.PropertyType{"integer"}, AnyOf: []api.ToolProperty{{}}},
+		"count":  {AnyOf: []api.ToolProperty{{Type: api.PropertyType{"string", "number"}}, boolean}},
+	})}
+	fields := [][2]string{{"single", "maybe"}, {"twice", "maybe"}, {"text", "007"}, {"count", "18446744073709551615"}, {"extra", "\nação 🌍\n"}}
+	for _, name := range []string{"qwen3.5", "qwen3-coder", "nemotron-3-nano", "glimmer", "glm-4.7", "laguna", "poolside-v1"} {
+		input := typedToolInput(name, fields)
+		for _, size := range []int{1, 7, len(input)} {
+			p := ParserForName(name)
+			p.Init(tools, nil, &api.ThinkValue{Value: false})
+			var calls []api.ToolCall
+			for start := 0; start < len(input); start += size {
+				end := min(start+size, len(input))
+				text, thought, batch, err := p.Add(input[start:end], end == len(input))
+				if err != nil || text+thought != "" {
+					t.Fatalf("%s, size %d: %q %q (%v)", name, size, text, thought, err)
+				}
+				calls = append(calls, batch...)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("%s, size %d: got %d calls", name, size, len(calls))
+			}
+			extra := "ação 🌍"
+			if name == "glimmer" {
+				extra = "\n" + extra + "\n"
+			}
+			for key, want := range map[string]any{"single": false, "twice": "maybe", "text": "007", "count": uint64(math.MaxUint64), "extra": extra} {
+				if got, ok := calls[0].Function.Arguments.Get(key); !ok || got != want {
+					t.Fatalf("%s, size %d, %s: got %#v, want %#v", name, size, key, got, want)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkStreamedToolSchema(b *testing.B) {
+	props := make(map[string]api.ToolProperty)
+	var fields [][2]string
+	for i := range 12 {
+		key := fmt.Sprintf("setting%d", i)
+		props[key] = api.ToolProperty{AnyOf: []api.ToolProperty{
+			{Type: api.PropertyType{"boolean"}}, {Type: api.PropertyType{"number"}},
+			{Type: api.PropertyType{"string"}}, {Type: api.PropertyType{"array"}}, {Type: api.PropertyType{"object"}},
+		}}
+		fields = append(fields, [2]string{key, []string{"false", "42", "auto"}[i%3]})
+	}
+	tools := []api.Tool{tool("set", props)}
+	for i := range 127 {
+		tools = append(tools, tool(fmt.Sprintf("service.action%d", i), props))
+	}
+	for _, tc := range []struct {
+		model string
+		count int
+	}{
+		{"qwen3.5", 1}, {"glm-4.7", 1}, {"laguna", 1}, {"glimmer", 1}, {"glimmer", len(tools)},
+	} {
+		b.Run(fmt.Sprintf("%s/tools%d", tc.model, tc.count), func(b *testing.B) {
+			input := typedToolInput(tc.model, fields)
+			p := ParserForName(tc.model)
+			off := &api.ThinkValue{Value: false}
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(tools[:tc.count], nil, off)
+				for start := 0; start < len(input); start += 16 {
+					end := min(start+16, len(input))
+					_, _, calls, err := p.Add(input[start:end], end == len(input))
+					if err != nil || end == len(input) && (len(calls) != 1 || calls[0].Function.Arguments.Len() != len(fields)) {
+						b.Fatalf("got %d calls, err=%v", len(calls), err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkStreamedToolUnion(b *testing.B) {
 	// A generic set operation can take a string or structured data. Exercise
 	// the complete parser, including XML and delivery of 16-byte deltas.

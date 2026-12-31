@@ -740,14 +740,6 @@ func parseLagunaToolCall(raw string, tools []api.Tool) (api.ToolCall, error) {
 		name = resolved
 	}
 
-	var matchedTool *api.Tool
-	for i := range tools {
-		if tools[i].Function.Name == name {
-			matchedTool = &tools[i]
-			break
-		}
-	}
-
 	call := api.ToolCall{
 		Function: api.ToolCallFunction{
 			Name:      name,
@@ -760,6 +752,7 @@ func parseLagunaToolCall(raw string, tools []api.Tool) (api.ToolCall, error) {
 		}
 		return call, nil
 	}
+	properties := toolProperties(tools, name)
 	for argsText != "" {
 		key, value, rest, ok := nextLagunaArgument(argsText)
 		if !ok {
@@ -769,19 +762,8 @@ func parseLagunaToolCall(raw string, tools []api.Tool) (api.ToolCall, error) {
 			return api.ToolCall{}, fmt.Errorf("duplicate Laguna tool argument")
 		}
 		argsText = rest
-		var paramType api.PropertyType
-		if matchedTool != nil && matchedTool.Function.Parameters.Properties != nil {
-			if prop, ok := matchedTool.Function.Parameters.Properties.Get(key); ok {
-				if len(prop.AnyOf) > 0 {
-					for _, anyOfProp := range prop.AnyOf {
-						paramType = append(paramType, anyOfProp.Type...)
-					}
-				} else {
-					paramType = prop.Type
-				}
-			}
-		}
-		call.Function.Arguments.Set(key, parseValue(value, paramType))
+		prop, _ := properties.Get(key)
+		call.Function.Arguments.Set(key, parseValue(value, prop.Type, prop.AnyOf...))
 	}
 	return call, nil
 }

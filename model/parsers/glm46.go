@@ -633,15 +633,7 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCa
 		return api.ToolCall{}, fmt.Errorf("mismatched arg_key and arg_value counts: %d keys, %d values", len(parsed.Keys), len(parsed.Values))
 	}
 
-	// Find the matching tool to get parameter types
-	var matchedTool *api.Tool
-	for i := range tools {
-		if tools[i].Function.Name == functionName {
-			matchedTool = &tools[i]
-			break
-		}
-	}
-
+	properties := toolProperties(tools, functionName)
 	// Build arguments map by pairing keys and values
 	toolCall := api.ToolCall{
 		Function: api.ToolCallFunction{
@@ -654,23 +646,8 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCa
 		key := strings.TrimSpace(parsed.Keys[i])
 		value := parsed.Values[i] // Don't trim here - parseValue handles it
 
-		// Look up parameter type
-		var paramType api.PropertyType
-		if matchedTool != nil && matchedTool.Function.Parameters.Properties != nil {
-			if prop, ok := matchedTool.Function.Parameters.Properties.Get(key); ok {
-				// Handle anyOf by collecting all types from the union
-				if len(prop.AnyOf) > 0 {
-					for _, anyOfProp := range prop.AnyOf {
-						paramType = append(paramType, anyOfProp.Type...)
-					}
-				} else {
-					paramType = prop.Type
-				}
-			}
-		}
-
-		// Parse value with type coercion
-		toolCall.Function.Arguments.Set(key, parseValue(value, paramType))
+		prop, _ := properties.Get(key)
+		toolCall.Function.Arguments.Set(key, parseValue(value, prop.Type, prop.AnyOf...))
 	}
 
 	return toolCall, nil

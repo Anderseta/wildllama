@@ -40,7 +40,7 @@ type GlimmerParser struct {
 	waitTag      string
 	toolScan     valueTagScan
 	recipient    string
-	tools        map[string]api.Tool
+	tools        map[string]*api.ToolPropertiesMap
 	callIndex    int
 	emitThinking bool
 
@@ -396,8 +396,7 @@ func (p *GlimmerParser) contentToolCallFallback(body string, complete bool) (api
 	if !ok {
 		return api.ToolCall{}, false
 	}
-	tool := p.tools[resolved]
-	if _, args, err := parseGlimmerATEM(trimmed, tool); err == nil {
+	if _, args, err := parseGlimmerATEM(trimmed, p.tools[resolved]); err == nil {
 		return p.newToolCall(resolved, args), true
 	}
 	return api.ToolCall{}, false
@@ -467,9 +466,7 @@ func (p *GlimmerParser) parseToolCall(body string) (api.ToolCall, error) {
 	if !ok {
 		return api.ToolCall{}, fmt.Errorf("undeclared Glimmer function %q", p.recipient)
 	}
-	tool := p.tools[recipient]
-
-	name, args, err := parseGlimmerATEM(body, tool)
+	name, args, err := parseGlimmerATEM(body, p.tools[recipient])
 	if err != nil {
 		return api.ToolCall{}, fmt.Errorf("parse Glimmer call to %s: %w", p.recipient, err)
 	}
@@ -485,12 +482,12 @@ func (p *GlimmerParser) parseToolCall(body string) (api.ToolCall, error) {
 // recipients "<ns>.*" to the model, so an undotted tool `read` is
 // legitimately addressable as `read.read`; resolve `ns.fn` to the declared
 // `fn` when ns is fn's own derived namespace.
-func glimmerResolveToolName(tools map[string]api.Tool, name string) (string, bool) {
-	if tools[name].Function.Name != "" {
+func glimmerResolveToolName(tools map[string]*api.ToolPropertiesMap, name string) (string, bool) {
+	if _, ok := tools[name]; ok {
 		return name, true
 	}
 	if ns, fn, ok := strings.Cut(name, "."); ok {
-		if tools[fn].Function.Name != "" {
+		if _, ok := tools[fn]; ok {
 			fnNS, _, _ := strings.Cut(fn, ".")
 			if ns == fnNS {
 				return fn, true
@@ -500,23 +497,26 @@ func glimmerResolveToolName(tools map[string]api.Tool, name string) (string, boo
 	return name, false
 }
 
-func glimmerToolsByName(tools []api.Tool) map[string]api.Tool {
+// A stream needs only the registered names and their parameter schemas.
+// A present key with a nil schema still declares a valid recipient.
+func glimmerToolsByName(tools []api.Tool) map[string]*api.ToolPropertiesMap {
 	if len(tools) == 0 {
 		return nil
 	}
 
-	byName := make(map[string]api.Tool, len(tools))
-	for _, tool := range tools {
-		name := strings.TrimSpace(tool.Function.Name)
+	byName := make(map[string]*api.ToolPropertiesMap, len(tools))
+	for i := range tools {
+		fn := &tools[i].Function
+		name := strings.TrimSpace(fn.Name)
 		if name == "" {
 			continue
 		}
-		byName[name] = tool
+		byName[name] = fn.Parameters.Properties
 	}
 	return byName
 }
 
-func parseGlimmerATEM(body string, tool api.Tool) (string, api.ToolCallFunctionArguments, error) {
+func parseGlimmerATEM(body string, properties *api.ToolPropertiesMap) (string, api.ToolCallFunctionArguments, error) {
 	body = strings.TrimSpace(body)
 	if !strings.HasPrefix(body, glimmerATEMCallsOpen) || !strings.HasSuffix(body, glimmerATEMCallsClose) {
 		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("missing ATEM function_calls wrapper")
@@ -561,19 +561,8 @@ func parseGlimmerATEM(body string, tool api.Tool) (string, api.ToolCallFunctionA
 		params = params[valueEnd+len(glimmerATEMParamClose):]
 		params = strings.TrimLeft(params, " \t\r\n")
 
-		var paramType api.PropertyType
-		if tool.Function.Parameters.Properties != nil {
-			if property, ok := tool.Function.Parameters.Properties.Get(paramName); ok {
-				if len(property.AnyOf) > 0 {
-					for _, option := range property.AnyOf {
-						paramType = append(paramType, option.Type...)
-					}
-				} else {
-					paramType = property.Type
-				}
-			}
-		}
-		args.Set(paramName, parseTypedToolValue(value, paramType))
+		prop, _ := properties.Get(paramName)
+		args.Set(paramName, parseTypedToolValue(value, prop.Type, prop.AnyOf...))
 	}
 
 	return name, args, nil
