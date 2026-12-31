@@ -63,7 +63,7 @@ func (r *oneSlotTokenizer) Embedding(_ context.Context, text string, _ [][]byte)
 	return []float32{float32(n), 1}, n, nil
 }
 
-func oneSlotServer(t testing.TB, runner *oneSlotTokenizer) *Server {
+func embeddingWindowServer(t testing.TB, runner llm.LlamaServer) *Server {
 	t.Helper()
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	writeShowManifestVariant(t, "embedding-window", manifest.RunnerGGML, manifest.FormatGGUF,
@@ -91,7 +91,7 @@ func TestEmbeddingSingleSlotWindows(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &oneSlotTokenizer{failure: tc.err}
-			s := oneSlotServer(t, r)
+			s := embeddingWindowServer(t, r)
 			var texts []string
 			for i := 1; i <= 17; i++ {
 				text := strings.Repeat("a ", i)
@@ -161,7 +161,7 @@ func benchmarkEmbeddingWindows(b *testing.B, remote bool) {
 		}))
 		b.Cleanup(r.tokenizer.Close)
 	}
-	s := oneSlotServer(b, r)
+	s := embeddingWindowServer(b, r)
 	texts := make([]string, 64)
 	for i := range texts {
 		texts[i] = fmt.Sprintf("passage %d %s", i, strings.Repeat("data ", 32))

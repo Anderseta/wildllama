@@ -21,6 +21,34 @@ type embeddingInput struct {
 	media [][]byte
 }
 
+// Different inputs can have identical retained tokens after truncation.
+// Borrow a few recent prefixes from the current sequential tokenizer window
+// only. Individual workers and physical-limit retries use a nil window.
+type embeddingPrefixWindow struct {
+	recent [4]struct {
+		ids  []int
+		text string
+	}
+	next int
+}
+
+func (w *embeddingPrefixWindow) detokenize(ctx context.Context, r llm.LlamaServer, ids []int) (string, error) {
+	if w == nil {
+		return r.Detokenize(ctx, ids)
+	}
+	for _, prefix := range w.recent {
+		if slices.Equal(prefix.ids, ids) {
+			return prefix.text, nil
+		}
+	}
+	text, err := r.Detokenize(ctx, ids)
+	if err == nil {
+		w.recent[w.next].ids, w.recent[w.next].text = ids, text
+		w.next = (w.next + 1) % len(w.recent)
+	}
+	return text, err
+}
+
 // A runner can report an allocation failure as 413. Repacking the same
 // work or shortening the input would hide the diagnostic from the caller.
 func retryEmbeddingLimit(err error) bool {

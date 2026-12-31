@@ -1344,7 +1344,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	bos := embeddingSpecialToken(m.metadata, "tokenizer.ggml.bos_token_id")
 	eos := embeddingSpecialToken(m.metadata, "tokenizer.ggml.eos_token_id")
 	truncate := req.Truncate == nil || *req.Truncate
-	prepareText := func(ctx context.Context, text string, tokens []int, limit int) (string, bool, error) {
+	prepareText := func(ctx context.Context, text string, tokens []int, limit int, prefixes *embeddingPrefixWindow) (string, bool, error) {
 		if err := ctx.Err(); err != nil {
 			return "", false, err
 		}
@@ -1371,7 +1371,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			return "", false, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "the input length exceeds the context length"}
 		}
 
-		truncated, err := r.Detokenize(ctx, tokens[:ctxLen])
+		truncated, err := prefixes.detokenize(ctx, r, tokens[:ctxLen])
 		if err != nil {
 			return "", false, err
 		}
@@ -1393,7 +1393,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 				}
 			}
 			var changed bool
-			text, changed, err = prepareText(ctx, text, tokens, 0)
+			text, changed, err = prepareText(ctx, text, tokens, 0, nil)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -1438,7 +1438,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 				return nil, 0, tokenErr
 			}
 		}
-		truncated, ok, terr := prepareText(ctx, text, retryTokens, physicalLimit)
+		truncated, ok, terr := prepareText(ctx, text, retryTokens, physicalLimit, nil)
 		if terr != nil {
 			return nil, 0, terr
 		}
@@ -1461,12 +1461,17 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return r.Embedding(ctx, truncated, item.media)
 	}
 
+	var prefixes embeddingPrefixWindow
+	releaseTokens := func() {
+		clear(tokenCache)
+		prefixes = embeddingPrefixWindow{}
+	}
 	prepareBatchText := func(text string) (string, bool, error) {
 		tokens, err := cachedTokenize(text)
 		if err != nil {
 			return "", false, err
 		}
-		return prepareText(ctx, text, tokens, 0)
+		return prepareText(ctx, text, tokens, 0, &prefixes)
 	}
 	// Batched jobs already passed the same validation/truncation. Their token
 	// arrays can be released before inference without tokenizing each one again.
@@ -1488,7 +1493,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		}
 		return finalizeEmbedding(vector, req.Dimensions, trainedDimensions)
 	}
-	embeddings, totalTokens, usedBatch, err := prepareEmbeddingBatch(ctx, r, input, rememberTokens, func() { clear(tokenCache) }, cachedTokenize, prepareBatchText, embedPrepared, finish)
+	embeddings, totalTokens, usedBatch, err := prepareEmbeddingBatch(ctx, r, input, rememberTokens, releaseTokens, cachedTokenize, prepareBatchText, embedPrepared, finish)
 	if err == nil && !usedBatch {
 		// Compare native dimensions before trimming. Two malformed results
 		// of different lengths can otherwise produce matching prefixes.
