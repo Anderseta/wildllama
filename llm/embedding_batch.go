@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 
@@ -91,24 +90,20 @@ func (s *llamaServerRunner) TokenizeBatch(ctx context.Context, inputs []string) 
 }
 
 func decodeBatchTokenIDs(r *http.Response, count int) ([][]int, error) {
-	var reader io.Reader = r.Body
-	// Small batches use exactly the same compact envelope as large ones.
-	if r.ContentLength > 0 {
-		body, err := readNativeReply(reader, r.ContentLength)
-		if err != nil {
-			return nil, err
-		}
-		if rows, ok := compactTokenBatch(body, count); ok {
-			return rows, nil
-		}
-		reader = bytes.NewReader(body)
+	batch, err := readNativeBatch(r)
+	if err != nil {
+		return nil, err
+	}
+	defer batch.release()
+	if rows, ok := compactTokenBatch(batch.body, count); ok {
+		return rows, nil
 	}
 	var response struct {
 		Tokens []nativeTokenIDs      `json:"tokens_batch"`
 		Legacy nativeTokenIDs        `json:"tokens"`
 		Error  *nativeEmbeddingError `json:"error"`
 	}
-	if err := decodeNativeReply(reader, &response, "tokenization batch"); err != nil {
+	if err := batch.decode(&response, "tokenization batch"); err != nil {
 		return nil, err
 	}
 	if response.Tokens == nil && response.Legacy != nil {
@@ -255,6 +250,7 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 		if err != nil {
 			return err
 		}
+		defer batch.release()
 		if packed, ok := compactEmbeddingReply(batch.body, len(inputs)); ok {
 			response = packed
 			return nil

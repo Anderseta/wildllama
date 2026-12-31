@@ -40,6 +40,93 @@ func (reply tokenBatchReply) RoundTrip(r *http.Request) (*http.Response, error) 
 	return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(reply)), Body: io.NopCloser(strings.NewReader(string(reply)))}, nil
 }
 
+func batchReplyTransport(wire string, chunked bool) nativeReplyFixture {
+	length := int64(len(wire))
+	if chunked {
+		length = -1
+	}
+	return func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, ContentLength: length, Body: io.NopCloser(strings.NewReader(wire))}, nil
+	}
+}
+
+func TestNativeBatchBufferOwnership(t *testing.T) {
+	r := packedReplyRunner(2, "")
+	inputs := []string{"a", "b"}
+	wire := packedReplyFixture(2, 768)
+	r.client.Transport = batchReplyTransport(wire, true)
+	vec, n, err := r.EmbeddingBatch(t.Context(), inputs)
+	if err != nil || n != 14 || len(vec) != 2 {
+		t.Fatalf("vectors=%d count=%d err=%v", len(vec), n, err)
+	}
+	row := "[" + strings.Repeat("1234,", 1024) + "9]"
+	tokens := `{"tokens_batch":[` + row + `,[3]]}`
+	r.client.Transport = batchReplyTransport(tokens, false)
+	ids, err := r.TokenizeBatch(t.Context(), inputs)
+	if err != nil || len(ids) != 2 || len(ids[0]) != 1025 {
+		t.Fatalf("token reply: %v", err)
+	}
+	for _, text := range []string{wire + "{}", wire[:len(wire)-1] + `,"error":"failed"}`} {
+		r.client.Transport = batchReplyTransport(text, true)
+		if got, n, err := r.EmbeddingBatch(t.Context(), inputs); err == nil || got != nil || n != 0 {
+			t.Fatal("accepted invalid embedding tail")
+		}
+	}
+	if vec[1][384] != 0.5 || ids[0][0] != 1234 || ids[0][1024] != 9 || ids[1][0] != 3 {
+		t.Fatal("later wire reads corrupted a returned batch")
+	}
+}
+
+func TestNativeChunkedBatchBoundaries(t *testing.T) {
+	const tokens = `{"tokens_batch":[[1,2]]}`
+	for _, padding := range []int{0, 1<<20 - len(tokens), 1<<20 + 17} {
+		wire := strings.Repeat(" ", padding) + tokens
+		for _, cause := range []error{io.EOF, io.ErrUnexpectedEOF} {
+			r := &http.Response{ContentLength: -1, Body: io.NopCloser(&finalNativeRead{data: wire, err: cause})}
+			rows, err := decodeBatchTokenIDs(r, 1)
+			if cause == io.EOF {
+				if err != nil || !reflect.DeepEqual(rows, [][]int{{1, 2}}) {
+					t.Fatalf("padding=%d rows=%v err=%v", padding, rows, err)
+				}
+			} else if rows != nil || !errors.Is(err, cause) {
+				t.Fatalf("padding=%d lost final read error: %v", padding, err)
+			}
+		}
+	}
+}
+
+func BenchmarkNativeBatchTransport(b *testing.B) {
+	const rows = 16
+	inputs := make([]string, rows)
+	row := "[" + strings.Repeat("12345,", 255) + "19]"
+	tokens := `{"tokens_batch":[` + strings.Repeat(row+",", rows-1) + row + "]}"
+	vectors := packedReplyFixture(rows, 768)
+	for _, framing := range []string{"sized", "chunked"} {
+		b.Run("tokens/"+framing, func(b *testing.B) {
+			r := packedReplyRunner(rows, "")
+			r.client.Transport = batchReplyTransport(tokens, framing == "chunked")
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := r.TokenizeBatch(b.Context(), inputs)
+				if err != nil || len(got) != rows || got[rows-1][255] != 19 {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("embeddings/"+framing, func(b *testing.B) {
+			r := packedReplyRunner(rows, "")
+			r.client.Transport = batchReplyTransport(vectors, framing == "chunked")
+			b.ReportAllocs()
+			for b.Loop() {
+				got, n, err := r.EmbeddingBatch(b.Context(), inputs)
+				if err != nil || n != rows*7 || len(got) != rows || got[rows-1][384] != rows-1.5 {
+					b.Fatal(n, err)
+				}
+			}
+		})
+	}
+}
+
 func TestNativeTokenizeBatchInvalidFrame(t *testing.T) {
 	for _, body := range []string{
 		`{"tokens_batch":[[1]]}{"error":"late"}`,

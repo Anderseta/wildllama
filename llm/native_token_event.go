@@ -8,6 +8,55 @@ import (
 	"github.com/buger/jsonparser"
 )
 
+// nativeReplyString handles a single string field from a complete local HTTP
+// reply. Decode escaped code directly into the result string, without a second
+// frame-sized scratch copy. Preserve the input for encoding/json on Unicode
+// escapes, invalid UTF-8, extra fields (including errors) or other layouts.
+func nativeReplyString(body []byte, prefix string) (string, bool) {
+	raw, ok := bytes.CutPrefix(body, []byte(prefix))
+	if !ok {
+		return "", false
+	}
+	raw, ok = bytes.CutSuffix(raw, []byte(`"}`))
+	if !ok || !utf8.Valid(raw) {
+		return "", false
+	}
+	var out strings.Builder
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < ' ' || c == '"' {
+			return "", false
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 == len(raw) {
+			return "", false
+		}
+		decoded := nativeSimpleEscapes[raw[i+1]]
+		if decoded == 0 {
+			return "", false
+		}
+		if start == 0 {
+			out.Grow(len(raw))
+		}
+		out.Write(raw[start:i])
+		out.WriteByte(decoded)
+		i++
+		start = i + 1
+	}
+	if start == 0 {
+		return string(raw), true
+	}
+	out.Write(raw[start:])
+	return out.String(), true
+}
+
+var nativeSimpleEscapes = [256]byte{
+	'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t',
+}
+
 type nativeChatEvent struct {
 	llamaServerChatResponse
 	text     nativeTokenText

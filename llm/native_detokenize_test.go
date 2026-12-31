@@ -28,6 +28,7 @@ func TestNativeDetokenizeWire(t *testing.T) {
 func TestNativeDetokenizeText(t *testing.T) {
 	for _, body := range []string{
 		`{"content":""}`, `{"content":"x\t\\\n\"Olá\""}`, `{"content":"\u1234\uD800"}`, `{"content":"a","content":"b"}`,
+		`{"content":"\n\b\f\/\\\"\r\t"}`, `{"content":"\nend\u00a9"}`, `{"content":"\n","content":"other"}`,
 		`{"content":"` + string([]byte{255}) + `"}`, `{"content":"` + strings.Repeat("a\\n", 64000) + `"}`,
 	} {
 		var expected struct{ Content string }
@@ -40,10 +41,47 @@ func TestNativeDetokenizeText(t *testing.T) {
 			t.Fatalf("len=%d got %d, %v", len(expected.Content), len(got), err)
 		}
 	}
-	for _, body := range []string{`{"content":"\x"}`, `{"content":"bad"}{}`, `{"content":"a\n","error":"failed"}`, `{"content":""}` + "oops"} {
+	for _, body := range []string{`{"content":"\x"}`, `{"content":"bad"}{}`, `{"content":"a\n","error":"failed"}`, `{"content":""}` + "oops",
+		`{"content":"\n\"}`, `{"content":"a` + "\n" + `b"}`, `{"content":"\n\0"}`} {
 		r := &llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(body)}}
 		if _, err := r.Detokenize(t.Context(), nil); err == nil {
 			t.Errorf("accepted %q", body)
+		}
+	}
+}
+
+func TestNativeTemplateAndTextOutliveReply(t *testing.T) {
+	text := strings.Repeat("Olá\\n", 8192)
+	r := &llamaServerRunner{port: 21434, client: &http.Client{Transport: tokenBatchReply(`{"prompt":"` + text + `"}`)}}
+	prompt, err := r.ApplyChatTemplate(t.Context(), ChatRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.client.Transport = tokenBatchReply(`{"content":"` + strings.Repeat("b", 8192) + `"}`)
+	got, err := r.Detokenize(t.Context(), []int{3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.client.Transport = tokenBatchReply(`{"content":"` + strings.Repeat("z", 8192) + `","error":"fail"}`)
+	if _, err := r.Detokenize(t.Context(), nil); err == nil {
+		t.Fatal("lost trailing error")
+	}
+	if prompt != strings.Repeat("Olá\n", 8192) || got != strings.Repeat("b", 8192) {
+		t.Fatal("runner reused a published string")
+	}
+	r.client.Transport = tokenBatchReply(`{"prompt":"a\n","error":"fail"}`)
+	if _, err := r.ApplyChatTemplate(t.Context(), ChatRequest{}); err == nil {
+		t.Fatal("lost trailing template error")
+	}
+}
+
+func BenchmarkNativeRenderedTemplate(b *testing.B) {
+	text := strings.Repeat("Olá\\n", 8192)
+	r := &llamaServerRunner{port: 21434, client: &http.Client{Transport: tokenBatchReply(`{"prompt":"` + text + `"}`)}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if prompt, err := r.ApplyChatTemplate(b.Context(), ChatRequest{}); err != nil || len(prompt) != 40960 {
+			b.Fatal(len(prompt), err)
 		}
 	}
 }
@@ -59,7 +97,7 @@ func BenchmarkNativeDetokenize(b *testing.B) {
 			for i := range ids {
 				ids[i] = (i * 7919) % 160000
 			}
-			r := &llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(`{"content":"` + strings.Repeat(tc.unit, tc.count) + `"}`)}}
+			r := &llamaServerRunner{port: 21434, client: &http.Client{Transport: tokenBatchReply(`{"content":"` + strings.Repeat(tc.unit, tc.count) + `"}`)}}
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := r.Detokenize(b.Context(), ids); err != nil {

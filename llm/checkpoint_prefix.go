@@ -35,6 +35,7 @@ func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire []b
 	if err != nil {
 		return nil, err
 	}
+	defer batch.release()
 	if reply, ok := compactNativeTokens(batch.body, false); ok {
 		return reply.ids, nil
 	}

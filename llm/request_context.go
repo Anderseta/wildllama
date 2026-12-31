@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -39,7 +40,10 @@ func (s *llamaServerRunner) newNativePost(ctx context.Context, route string, bod
 	if stopped {
 		return nativeRequest{}, errRunnerClosed
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", port, route), body)
+	var address [96]byte
+	url := append(address[:0], "http://127.0.0.1:"...)
+	url = strconv.AppendInt(url, int64(port), 10)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, string(append(url, route...)), body)
 	if err != nil {
 		return nativeRequest{}, err
 	}
@@ -189,20 +193,70 @@ func decodeNativeReply(reader io.Reader, dst any, kind string) error {
 	return streamio.NewDecoder(reader).DecodeOne(context.Background(), dst, kind)
 }
 
-// A sized native batch fits in one allocation. Validate the entire frame
-// before trying an exact compact format, then use the same bytes for older
-// JSON envelopes. Keep streaming when the length is absent or unusually large.
+// The decoders materialize independent token IDs or vectors. Keep at most
+// one cleared wire buffer across runners, without serializing requests.
+const maxBatchScratch = 1 << 20
+
+var batchScratch = make(chan []byte, 1)
+
 type nativeBatch struct {
 	body   []byte
 	stream io.Reader
 }
 
+func (batch nativeBatch) release() {
+	if cap(batch.body) < 4096 || cap(batch.body) > maxBatchScratch {
+		return
+	}
+	clear(batch.body)
+	select {
+	case batchScratch <- batch.body[:0]:
+	default:
+	}
+}
+
+// For replies decoded into independent values before returning. Never use
+// this on a token frame forwarded in place to the next HTTP request.
+func readTransientResponse(ctx context.Context, r *http.Response) (nativeBatch, error) {
+	if r.StatusCode == http.StatusOK && r.ContentLength >= 4096 && r.ContentLength <= maxBatchScratch {
+		defer r.Body.Close()
+		return readNativeBatch(r)
+	}
+	body, err := readNativeResponse(ctx, r)
+	return nativeBatch{body: body}, err
+}
+
 func readNativeBatch(r *http.Response) (nativeBatch, error) {
-	if r.ContentLength <= 0 || r.ContentLength > 8<<20 {
+	size := r.ContentLength
+	if size > 8<<20 {
 		return nativeBatch{stream: r.Body}, nil
 	}
-	body, err := streamio.ReadReply(r.Body, r.ContentLength, false)
-	return nativeBatch{body: body}, err
+	var body []byte
+	if size <= maxBatchScratch && (size <= 0 || size >= 4096) {
+		select {
+		case body = <-batchScratch:
+		default:
+		}
+	}
+	if size > 0 {
+		if int64(cap(body)) < size {
+			body = make([]byte, size)
+		}
+		body = body[:size]
+		return nativeBatch{body: body}, streamio.ReadExact(r.Body, body)
+	}
+	// Chunked replies can use the same compact decoders. Bound the prefix
+	// and replay it to the streaming decoder for unusually large results.
+	buf := bytes.NewBuffer(body)
+	reader := &streamio.Reader{Reader: r.Body}
+	n, err := buf.ReadFrom(io.LimitReader(reader, maxBatchScratch+1))
+	if err != nil {
+		return nativeBatch{}, err
+	}
+	if n > maxBatchScratch {
+		return nativeBatch{stream: io.MultiReader(buf, reader)}, nil
+	}
+	return nativeBatch{body: buf.Bytes()}, nil
 }
 
 func (batch nativeBatch) decode(dst any, kind string) error {

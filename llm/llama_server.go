@@ -3089,10 +3089,12 @@ func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *n
 		}
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("llama-server apply-template error: %w", err)
 	}
-	bodyBytes, err := readNativeResponse(ctx, res)
+	reply, err := readTransientResponse(ctx, res)
 	if err != nil {
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("failed reading llama-server template response: %w", err)
 	}
+	defer reply.release()
+	bodyBytes := reply.body
 	if res.StatusCode >= 400 {
 		return llamaServerApplyTemplateResponse{}, api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes, memoryVersion)}
 	}
@@ -3103,7 +3105,9 @@ func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *n
 		}
 	}
 	var lsResp llamaServerApplyTemplateResponse
-	if err := json.Unmarshal(bodyBytes, &lsResp); err != nil {
+	if prompt, ok := nativeReplyString(bodyBytes, `{"prompt":"`); ok {
+		lsResp.Prompt = &prompt
+	} else if err := json.Unmarshal(bodyBytes, &lsResp); err != nil {
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("error unmarshalling llama-server template response: %w", err)
 	}
 	// Preparations can return only a count, including when the candidate
@@ -3983,10 +3987,12 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	if err != nil {
 		return nil, 0, fmt.Errorf("do embedding request: %w", err)
 	}
-	body, err := readNativeResponse(ctx, resp)
+	reply, err := readTransientResponse(ctx, resp)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error reading embed response: %w", err)
 	}
+	defer reply.release()
+	body := reply.body
 
 	if resp.StatusCode >= 400 {
 		statusCode, errMsg := normalizeEmbeddingError(resp.StatusCode, body)
@@ -4462,26 +4468,19 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 	if err != nil {
 		return "", err
 	}
-	body, err := readNativeResponse(ctx, resp)
+	reply, err := readTransientResponse(ctx, resp)
 	if err != nil {
 		return "", err
 	}
+	defer reply.release()
+	body := reply.body
 
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("detokenize error: %s", body)
 	}
 
-	// Only accept the exact, single-field reply here. Additional fields
-	// (including native errors) must still go through encoding/json.
-	frame := nativeTokenFrame(body)
-	if frame.take(`{"content":`) {
-		var scratch []byte
-		if bytes.IndexByte(frame, '\\') >= 0 {
-			scratch = make([]byte, len(frame))
-		}
-		if text := frame.text(scratch); text != nil && frame.take("}") && len(frame) == 0 {
-			return string(text), nil
-		}
+	if text, ok := nativeReplyString(body, `{"content":"`); ok {
+		return text, nil
 	}
 	var result struct {
 		Error   *nativeReplyError `json:"error"`
