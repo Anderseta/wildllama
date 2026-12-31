@@ -1881,11 +1881,6 @@ func NamedManifestPointsToDigest(n model.Name, digest string) bool {
 	if err != nil {
 		return false
 	}
-	blobPath, err := BlobsPath("sha256:" + digest)
-	if err != nil {
-		return false
-	}
-
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
 
@@ -1897,7 +1892,41 @@ func NamedManifestPointsToDigest(n model.Name, digest string) bool {
 	if err != nil || !strings.EqualFold(filepath.Base(target), "sha256-"+digest) {
 		return false
 	}
-	return sameFile(target, blobPath)
+	blobPath, err := BlobsPath("sha256:" + digest)
+	return err == nil && sameFile(target, blobPath)
+}
+
+// VerifiedNamedCopy checks the bytes of a regular v2 tag against a loaded
+// manifest. Windows normally stores a copy, whose name, size and timestamps
+// alone cannot prove its identity. This only identifies the parent of a list.
+func VerifiedNamedCopy(n model.Name, digest string) bool {
+	if !n.IsFullyQualified() || IsDigestReferenceName(n) || ValidateDigest("sha256:"+digest) != nil {
+		return false
+	}
+	root, err := V2Path()
+	if err != nil {
+		return false
+	}
+	rel := v2NameFilepath(canonicalV2Name(n))
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+	// Keep resolution beneath the model store without repeatedly resolving
+	// both full paths. Content-addressed links still use the blob path checks.
+	fi, err := os.Lstat(filepath.Join(root, rel))
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > MaxMetadataBytes {
+		return false
+	}
+	f, err := os.OpenInRoot(root, rel)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(fi, opened) || !opened.Mode().IsRegular() {
+		return false
+	}
+	hash, err := (&unverifiedManifestFile{file: f}).verifiedDigest()
+	return err == nil && hash == digest
 }
 
 func openVerifiedManifestLocked(path, root string) (*os.File, string, error) {
@@ -1923,16 +1952,29 @@ func (m *unverifiedManifestFile) checkDigest(digest string) error {
 	return nil
 }
 
+// Do not materialize large tensor manifests just to compare their identities.
+var manifestHashBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
+func (m *unverifiedManifestFile) verifiedDigest() (string, error) {
+	h := sha256.New()
+	buf := manifestHashBuffers.Get().(*[32 << 10]byte)
+	n, err := io.CopyBuffer(h, io.LimitReader(m.file, MaxMetadataBytes+1), buf[:])
+	manifestHashBuffers.Put(buf)
+	if err != nil {
+		return "", err
+	}
+	if n > MaxMetadataBytes {
+		return "", ErrMetadataTooLarge
+	}
+	digest := fmt.Sprintf("%x", h.Sum(nil))
+	return digest, m.checkDigest(digest)
+}
+
 // verifiedFile returns a rewound file after checking all its bytes. The caller
 // owns the returned file.
 func (m *unverifiedManifestFile) verifiedFile() (*os.File, string, error) {
-	h := sha256.New()
-	if _, err := io.Copy(h, m.file); err != nil {
-		m.file.Close()
-		return nil, "", err
-	}
-	digest := fmt.Sprintf("%x", h.Sum(nil))
-	if err := m.checkDigest(digest); err != nil {
+	digest, err := m.verifiedDigest()
+	if err != nil {
 		m.file.Close()
 		return nil, "", err
 	}

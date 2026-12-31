@@ -182,9 +182,6 @@ func TestLoadedModelLookupConcurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !manifest.NamedManifestPointsToDigest(name, cached.Digest) {
-		t.Skip("v2 tag is a regular file on this platform or filesystem")
-	}
 	s.sched.loaded["cached"] = withModel(&runnerRef{}, cached)
 
 	var wg sync.WaitGroup
@@ -385,6 +382,12 @@ func TestLoadedModelLookupVerifiesRegularManifest(t *testing.T) {
 			if manifest.NamedManifestPointsToDigest(name, initial.Digest) {
 				t.Fatal("regular manifest used the symlink shortcut")
 			}
+			if !manifest.VerifiedNamedCopy(name, initial.Digest) || s.profileDigest(name, "") != initial.selectedDigest() {
+				t.Fatal("unchanged copy did not match the loaded manifest")
+			}
+			if initial.matchesVerifiedTag(name) != (tc.name == "manifest") {
+				t.Fatal("only a standalone verified tag may reuse parsed layers")
+			}
 			copyModel, err := s.getExistingModelForRunner(name.String(), "")
 			if err != nil {
 				t.Fatal(err)
@@ -413,6 +416,15 @@ func TestLoadedModelLookupVerifiesRegularManifest(t *testing.T) {
 			}
 			if updated.Digest == initial.Digest {
 				t.Fatal("modified regular manifest reused the loaded model")
+			}
+			if manifest.VerifiedNamedCopy(name, initial.Digest) || s.profileDigest(name, "") != updated.selectedDigest() {
+				t.Fatal("same-size rewrite with restored timestamp masked by loaded model")
+			}
+			if err := os.WriteFile(path, []byte("{"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.getExistingModelForRunner(name.String(), ""); err == nil || s.profileDigest(name, "") != "" {
+				t.Fatal("invalid tag resolved to a loaded model")
 			}
 		})
 	}
@@ -486,6 +498,45 @@ func TestLoadedExplicitRunnerDoesNotChangeDefaultSelection(t *testing.T) {
 	}
 }
 
+func BenchmarkLoadedGGUFCopy(b *testing.B) {
+	b.Setenv("OLLAMA_MODELS", b.TempDir())
+	params, err := manifest.NewLayer(strings.NewReader(`{"top_k":20,"temperature":0.9}`), manifest.MediaTypeImageParams)
+	if err != nil {
+		b.Fatal(err)
+	}
+	writeShowManifestVariant(b, "MyModel", manifest.RunnerLlamaCPP, manifest.FormatGGUF,
+		model.ConfigV2{ModelFormat: manifest.FormatGGUF}, map[string]any{
+			"general.architecture": "qwen4", "tokenizer.chat_template": "{% for m in messages %}{{m.content}}{% endfor %}",
+		}, params)
+	name := model.ParseName("MyModel")
+	data, err := manifest.ReadManifestData(name)
+	if err != nil {
+		b.Fatal(err)
+	}
+	path, err := manifest.V2PathForName(name)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		b.Fatal(err)
+	}
+	cached, err := loadExistingModelForRunner("mymodel", "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	s := &Server{sched: &Scheduler{loaded: map[string]*runnerRef{"cached": withModel(&runnerRef{}, cached)}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := s.getExistingModelForRunner("MYMODEL", "")
+		if err != nil || got.Digest != cached.Digest || got.Options["top_k"] != cached.Options["top_k"] {
+			b.Fatal("wrong model", err)
+		}
+	}
+}
+
 func BenchmarkModelLookup(b *testing.B) {
 	// Tensor manifests are large; lookup should only decode the requested model.
 	layers := make([]manifest.Layer, 512)
@@ -542,9 +593,6 @@ func BenchmarkModelLookup(b *testing.B) {
 				cached, err := loadExistingModelForRunner(name.String(), "")
 				if err != nil {
 					b.Fatal(err)
-				}
-				if !manifest.NamedManifestPointsToDigest(model.ParseName(cached.Name), cached.Digest) {
-					b.Skip("v2 tag is a regular file on this platform or filesystem")
 				}
 				s := &Server{sched: &Scheduler{loaded: map[string]*runnerRef{
 					"cached": withModel(&runnerRef{}, cached),
@@ -1669,7 +1717,7 @@ func TestShowTemplateUsesSelectedRuntimeTemplate(t *testing.T) {
 	}
 }
 
-func createShowSafetensorsLayer(t *testing.T, tensorName string, shape []int64) manifest.Layer {
+func createShowSafetensorsLayer(t testing.TB, tensorName string, shape []int64) manifest.Layer {
 	t.Helper()
 
 	header := map[string]any{
@@ -1699,7 +1747,7 @@ func createShowSafetensorsLayer(t *testing.T, tensorName string, shape []int64) 
 	return layer
 }
 
-func writeShowManifestVariant(t *testing.T, name, runner, format string, cfg model.ConfigV2, kv map[string]any, extraLayers ...manifest.Layer) {
+func writeShowManifestVariant(t testing.TB, name, runner, format string, cfg model.ConfigV2, kv map[string]any, extraLayers ...manifest.Layer) {
 	t.Helper()
 
 	configData, err := json.Marshal(cfg)

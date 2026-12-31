@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
 )
 
@@ -20,6 +21,25 @@ const expectedDigestHeader = "X-Wildllama-Expected-Digest"
 // adapters. Bind runtime state and client receipts to the same selected child.
 func (m *Model) selectedDigest() string {
 	return cmp.Or(m.ManifestDigest, m.Digest)
+}
+
+// The parent digest of a list is insufficient to identify its selected child.
+func (m *Model) matchesVerifiedTag(name model.Name) bool {
+	return m.ManifestDigest != "" && m.ManifestDigest == m.Digest && manifest.VerifiedNamedCopy(name, m.Digest)
+}
+
+func (s *Server) profileDigest(n model.Name, runner string) string {
+	if s.sched != nil && !manifest.IsDigestReferenceName(n) {
+		for _, loaded := range s.sched.loadedModelsForName(n, runner) {
+			if loaded.matchesVerifiedTag(model.ParseName(loaded.Name)) {
+				return loaded.Digest
+			}
+		}
+	}
+	if mf, err := existingManifestForRunner(n, runner); err == nil {
+		return strings.TrimPrefix(mf.SelectedDigest(), "sha256:")
+	}
+	return ""
 }
 
 func checkInferenceModelIdentity(c *gin.Context, m *Model) bool {
@@ -64,8 +84,8 @@ func (s *Server) versionHandler(c *gin.Context) {
 			check["error"] = "invalid_model"
 		} else if ref.Source == modelSourceCloud {
 			check["error"] = "model_unavailable"
-		} else if mf, err := existingManifestForRunner(ref.Name, runner); err == nil {
-			check["digest"] = strings.TrimPrefix(mf.SelectedDigest(), "sha256:")
+		} else if digest := s.profileDigest(ref.Name, runner); digest != "" {
+			check["digest"] = digest
 		} else {
 			check["error"] = "model_unavailable"
 		}

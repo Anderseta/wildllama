@@ -1776,14 +1776,15 @@ func (s *Server) PushHandler(c *gin.Context) {
 }
 
 // getExistingModelForRunner first tries the model retained by a loaded runner.
-// A link to a standalone manifest pins the selected model. For lists a
-// previously missing child can become available under the very same link.
+// A link pins a standalone manifest. Copies require a fresh digest check.
+// For lists a previously missing child can appear under the very same tag.
 func (s *Server) getExistingModelForRunner(name, runner string) (*Model, error) {
 	n := model.ParseName(name)
 	if s.sched != nil && n.IsValid() && !manifest.IsDigestReferenceName(n) {
 		for _, loaded := range s.sched.loadedModelsForName(n, runner) {
 			canonical := model.ParseName(loaded.Name)
-			if !manifest.NamedManifestPointsToDigest(canonical, loaded.Digest) {
+			linked := manifest.NamedManifestPointsToDigest(canonical, loaded.Digest)
+			if !linked && !loaded.matchesVerifiedTag(canonical) {
 				continue
 			}
 			if loaded.selectedDigest() != loaded.Digest {
@@ -1795,9 +1796,10 @@ func (s *Server) getExistingModelForRunner(name, runner string) (*Model, error) 
 					continue
 				}
 			}
-			if loaded.runnerSelection != runner {
+			if !linked || loaded.runnerSelection != runner {
 				// A warm hit may change the explicit/default selection. Keep
-				// the request's intent for a later media restore.
+				// the request's intent for a later media restore. Return a
+				// fresh view of copied tags, sharing immutable parsed layers.
 				selected := *loaded
 				selected.runnerSelection = runner
 				return &selected, nil
