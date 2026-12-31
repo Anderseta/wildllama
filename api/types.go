@@ -216,6 +216,10 @@ type Message struct {
 }
 
 func (m *Message) UnmarshalJSON(b []byte) error {
+	if plain, ok := plainMessage(b); ok {
+		*m = plain
+		return nil
+	}
 	type Alias Message
 	var a Alias
 	if err := json.Unmarshal(b, &a); err != nil {
@@ -225,6 +229,40 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 	*m = Message(a)
 	m.Role = strings.ToLower(m.Role)
 	return nil
+}
+
+// Most chat turns are just a standard role and text, in that order.
+// Recognize only the exact unescaped form. Any extension, invalid byte,
+// embedded quote or escape belongs to the standard decoder.
+func plainMessage(b []byte) (Message, bool) {
+	const user, assistant, system = `{"role":"user","content":"`, `{"role":"assistant","content":"`, `{"role":"system","content":"`
+	var role string
+	var content []byte
+	switch {
+	case bytes.HasPrefix(b, []byte(user)):
+		role, content = "user", b[len(user):]
+	case bytes.HasPrefix(b, []byte(assistant)):
+		role, content = "assistant", b[len(assistant):]
+	case bytes.HasPrefix(b, []byte(system)):
+		role, content = "system", b[len(system):]
+	default:
+		return Message{}, false
+	}
+	content, ok := bytes.CutSuffix(content, []byte(`"}`))
+	if !ok {
+		return Message{}, false
+	}
+	var high byte
+	for _, c := range content {
+		if c < 0x20 || c == '"' || c == '\\' {
+			return Message{}, false
+		}
+		high |= c
+	}
+	if high >= utf8.RuneSelf && !utf8.Valid(content) {
+		return Message{}, false
+	}
+	return Message{Role: role, Content: string(content)}, true
 }
 
 type ToolCall struct {

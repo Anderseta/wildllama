@@ -1,0 +1,81 @@
+package api
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestMessagePlainAndFallback(t *testing.T) {
+	type Alias Message
+	for _, s := range []string{
+		`{"role":"user","content":"texto acentuado 日 🔣"}`,
+		`{"role":"assistant","content":""}`, `{"role":"system","content":"ok"}`,
+		`{"role":"user","content":"first","content":"next"}`,
+		`{"role":"user","content":"bad` + "\x00" + `value"}`,
+		`{"role":"assistant","content":"bad"quote"}`,
+		`{"role":"user","content":"\\escaped\n\"text\""}`,
+		`{"role":"ASSISTANT","content":"ação 你好 🔣","thinking":"..."}`,
+		`{"role":"TOOL","tool_name":"find","content":"x\n\t\r\b\f\/\"\\","tool_call_id":"id"}`,
+		`{"role":"system","role":"USER","content":"a","content":"b"}`,
+		`{"role":"user","Content":"FOO","content":null}`,
+		`{"role":"assistant","thinking":"x","tool_calls":[{"function":{"name":"fn","arguments":{"x":[2]}}}]}`,
+		`{"role":"user","images":["YWJj"]}`,
+		`{"role":"tool","content":"\uD801\uDC00\uD801\u003c"}`,
+		`{"Role":"user","extra":{"v":"ignored"}}`,
+		`{"role":"user","content":"` + "\xff" + `"}`,
+		`{"role":"user","content":true}`, `{"role":"assistant","content":"\x"}`,
+		`{"role":`, `{}`, `null`, `[]`,
+	} {
+		wire := []byte(s)
+		var a Alias
+		wantErr := json.Unmarshal(wire, &a)
+		want := Message(a)
+		want.Role = strings.ToLower(want.Role)
+		prev := Message{Role: "old", Content: "old", Images: []ImageData{{1}}}
+		got := prev
+		gotErr := got.UnmarshalJSON(wire)
+		if wantErr != nil {
+			if gotErr == nil || gotErr.Error() != wantErr.Error() || !reflect.DeepEqual(got, prev) {
+				t.Fatalf("%q: error/target changed: %v vs %v, %#v", s, gotErr, wantErr, got)
+			}
+			continue
+		}
+		clear(wire)
+		if gotErr != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%q: %#v != %#v (%v)", s, got, want, gotErr)
+		}
+	}
+}
+
+func BenchmarkChatPlainReplay(b *testing.B) {
+	for _, tc := range []struct {
+		name, content string
+		count         int
+	}{
+		{"token", " mais", 1},
+		{"history", strings.Repeat("Conversa em português. ", 6), 256},
+		{"document", strings.Repeat("Resposta do documento. ", 1<<14), 1},
+		{"code", strings.Repeat("value := \"texto\"\n", 1<<14), 1},
+	} {
+		msg := Message{Role: "assistant", Content: tc.content}
+		messages := make([]Message, tc.count)
+		for i := range messages {
+			messages[i] = msg
+		}
+		wire, err := json.Marshal(ChatRequest{Model: "demo", Messages: messages})
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var req ChatRequest
+				if err := json.Unmarshal(wire, &req); err != nil || len(req.Messages) != tc.count || req.Messages[0].Content != tc.content {
+					b.Fatal("bad decode", err)
+				}
+			}
+		})
+	}
+}
