@@ -503,50 +503,86 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 
 	// Check if any of the specified types match, using type precedence
 	// Order: boolean -> integer -> number -> array -> object -> string
-	typeSet := make(map[string]bool)
+	var boolean, integer, number, array, object bool
 	for _, t := range paramType {
-		typeSet[t] = true
+		switch t {
+		case "boolean":
+			boolean = true
+		case "integer":
+			integer = true
+		case "number":
+			number = true
+		case "array":
+			array = true
+		case "object":
+			object = true
+		}
 	}
 
-	// Try boolean first (most restrictive)
-	if typeSet["boolean"] {
-		lower := strings.ToLower(raw)
-		switch lower {
-		case "true":
-			return true
-		case "false":
-			return false
+	if boolean {
+		// Lowercasing maps each rune to one rune. A boolean literal can
+		// have at most five, even when the input is not ASCII.
+		if len(raw) <= len("false")*utf8.UTFMax {
+			switch strings.ToLower(raw) {
+			case "true":
+				return true
+			case "false":
+				return false
+			}
 		}
 		// If not a valid boolean but boolean is the only type, return false (matching reference)
 		if len(paramType) == 1 {
 			return false
 		}
-		// Otherwise try other types
 	}
 
+	// strconv copies the whole argument into its errors. Skip it for text
+	// and structured values that cannot possibly be finite numbers.
+	if (integer || number) && len(raw) > 0 {
+		if ch := raw[0]; ch >= '0' && ch <= '9' || ch == '+' || ch == '-' || ch == '.' {
+			return parseToolNumber(raw, number)
+		}
+	}
+
+	// Only try the JSON decoder for a compatible container. A whitespace-
+	// padded JSON null also decodes into a typed nil slice or map, with
+	// arrays taking precedence as before.
+	if array || object {
+		token := strings.TrimLeft(raw, " \t\r\n")
+		if array && (strings.HasPrefix(token, "[") || strings.HasPrefix(token, "null")) {
+			var arr []any
+			if decodeTypedToolJSON(raw, &arr) {
+				return api.ToolArgumentNumbers(arr)
+			}
+		}
+		if object && (strings.HasPrefix(token, "{") || strings.HasPrefix(token, "null")) {
+			var obj map[string]any
+			if decodeTypedToolJSON(raw, &obj) {
+				return api.ToolArgumentNumbers(obj)
+			}
+		}
+	}
+	return raw
+}
+
+func parseToolNumber(raw string, allowFloat bool) any {
 	// Preserve integers before any conversion to binary64. Even an exactly
 	// representable power of two can be rounded on the wire by JSON's shortest
 	// float formatting when it exceeds int64.
-	if typeSet["integer"] || typeSet["number"] {
-		if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
-			// Return as int if it fits in int32, otherwise int64
-			if i >= math.MinInt32 && i <= math.MaxInt32 {
-				return int(i)
-			}
-			return i
+	if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		// Return as int if it fits in int32, otherwise int64
+		if i >= math.MinInt32 && i <= math.MaxInt32 {
+			return int(i)
 		}
-		if len(raw) >= 19 && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') &&
-			!strings.ContainsAny(raw, ".eE") && json.Valid([]byte(raw)) {
-			return api.ToolArgumentNumbers(json.Number(raw))
-		}
-		// If integer is the only type and parsing failed, fall back to string
-		if !typeSet["number"] && len(paramType) == 1 {
-			return raw
-		}
+		return i
+	}
+	if len(raw) >= 19 && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') &&
+		!strings.ContainsAny(raw, ".eE") && json.Valid([]byte(raw)) {
+		return api.ToolArgumentNumbers(json.Number(raw))
 	}
 
 	// Try number (float)
-	if typeSet["number"] {
+	if allowFloat {
 		if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			// Match the API's handling of long mantissas and underflow. Keep
 			// the usual coercion rules for short, ordinary decimal arguments.
@@ -567,45 +603,7 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 			}
 			return f
 		}
-		// If number is the only type and parsing failed, fall back to string
-		if len(paramType) == 1 {
-			return raw
-		}
 	}
-
-	// Try array
-	if typeSet["array"] {
-		var arr []any
-		if decodeTypedToolJSON(raw, &arr) {
-			return api.ToolArgumentNumbers(arr)
-		}
-		// If array is the only type and parsing failed, fall back to string
-		if len(paramType) == 1 {
-			return raw
-		}
-	}
-
-	// Try object
-	if typeSet["object"] {
-		var obj map[string]any
-		if decodeTypedToolJSON(raw, &obj) {
-			return api.ToolArgumentNumbers(obj)
-		}
-		// If object is the only type and parsing failed, fall back to string
-		if len(paramType) == 1 {
-			return raw
-		}
-	}
-
-	// String always succeeds (or if "string" is in the type set)
-	if typeSet["string"] {
-		return raw
-	}
-
-	// If we get here, none of the types matched and string wasn't an option
-	// We return string as a fallback. The reference implementation will attempt
-	// to parse the value as a python literal, but we purposefully don't support
-	// that
 	return raw
 }
 

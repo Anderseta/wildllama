@@ -55,6 +55,94 @@ func TestTypedToolJSONRequiresSingleValue(t *testing.T) {
 	}
 }
 
+func TestTypedToolUnionPrefixes(t *testing.T) {
+	types := api.PropertyType{"string", "boolean", "number", "array", "object"}
+	for _, tc := range []struct {
+		raw  string
+		want any
+	}{
+		{"", ""},
+		{"TrUe", true},
+		{"falſe", "falſe"},
+		{"NULL", nil},
+		{" \tnull\r", []any(nil)},
+		{"\u00a0[1]", "\u00a0[1]"},
+		{"\n [1]\t", []any{float64(1)}},
+		{" \r{\"key\":2}", map[string]any{"key": float64(2)}},
+		{" \t[1] trailing", " \t[1] trailing"},
+		{"nullify", "nullify"},
+		{" 42", " 42"},
+		{"+12", 12},
+		{"-.5", -0.5},
+		{".125", 0.125},
+		{"0x1p4", 16},
+		{"1_000.5", 1000.5},
+		{"-Inf", "-Inf"},
+		{"NaN", "NaN"},
+		{"\xff[1]", "\xff[1]"},
+	} {
+		if got := parseTypedToolValue(tc.raw, types); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("argument %q: got %#v, want %#v", tc.raw, got, tc.want)
+		}
+	}
+	if v := parseTypedToolValue(" null ", api.PropertyType{"object"}); !reflect.DeepEqual(v, map[string]any(nil)) {
+		t.Errorf("object null: got %#v", v)
+	}
+	if v := parseTypedToolValue(strings.Repeat("A", 512), api.PropertyType{"boolean"}); v != false {
+		t.Errorf("invalid boolean: got %#v", v)
+	}
+}
+
+func BenchmarkStreamedToolUnion(b *testing.B) {
+	// A generic set operation can take a string or structured data. Exercise
+	// the complete parser, including XML and delivery of 16-byte deltas.
+	tools := []api.Tool{tool("set", map[string]api.ToolProperty{
+		"value": {AnyOf: []api.ToolProperty{
+			{Type: api.PropertyType{"string"}}, {Type: api.PropertyType{"boolean"}},
+			{Type: api.PropertyType{"number"}}, {Type: api.PropertyType{"array"}}, {Type: api.PropertyType{"object"}},
+		}},
+	})}
+	text := strings.Repeat("const Name = 'ação';\n", 512) + "// end"
+	object := "{\"content\":\"" + strings.Repeat("ação ", 1536) + "\"}"
+	for _, tc := range []struct{ name, parser, input string }{
+		{"text", "qwen3.5", "<tool_call><function=set><parameter=value>" + text + "</parameter></function></tool_call>"},
+		{"object", "qwen3.5", "<tool_call><function=set><parameter=value>" + object + "</parameter></function></tool_call>"},
+		{"text", "glm-4.7", "<tool_call>set<arg_key>value</arg_key><arg_value>" + text + "</arg_value></tool_call>"},
+		{"text", "glimmer", " to=set<|message|>" + glimmerTestATEM("set", "<atem:parameter name=\"value\">"+text+"</atem:parameter>")},
+	} {
+		b.Run(tc.parser+"/"+tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.input)))
+			b.ReportAllocs()
+			for b.Loop() {
+				p := ParserForName(tc.parser)
+				p.Init(tools, nil, &api.ThinkValue{Value: false})
+				count := 0
+				for start := 0; start < len(tc.input); start += 16 {
+					end := min(len(tc.input), start+16)
+					_, _, calls, err := p.Add(tc.input[start:end], end == len(tc.input))
+					if err != nil {
+						b.Fatal(err)
+					}
+					for _, call := range calls {
+						count++
+						v, _ := call.Function.Arguments.Get("value")
+						if tc.name == "object" {
+							if _, ok := v.(map[string]any); !ok {
+								b.Fatalf("object decoded as %T", v)
+							}
+						} else if v != text {
+							b.Fatal("changed string argument")
+						}
+					}
+				}
+				if count != 1 {
+					b.Fatalf("got %d calls", count)
+				}
+			}
+		})
+	}
+}
+
 func TestQwenScalarArgumentsSurviveWireEncoding(t *testing.T) {
 	for _, raw := range []string{"18446744073709551615", "9223372036854775808", "-9223372036854777856", "18446744073709551616", "9.223372036854775808e18", "0.123456789012345678901", "1e-400"} {
 		types := []api.PropertyType{{"number"}, {"string", "number"}}
