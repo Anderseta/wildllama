@@ -84,6 +84,58 @@ func TestTruncatedCompletionTokenOrder(t *testing.T) {
 	}
 }
 
+func TestCompactKeepEndsBoundaries(t *testing.T) {
+	// Exercise blocks ending on a separator, spanning the middle of a
+	// nine-digit ID, and adjacent to the single removed token.
+	for _, pattern := range [][]int{{0, 9}, {100000000, 999999999}, {9, 10, 12345, 99, 123456789, 0}} {
+		ids := make([]int, 4097)
+		for i := range ids {
+			ids[i] = pattern[i%len(pattern)]
+		}
+		wire, err := json.Marshal(map[string][]int{"tokens": ids})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, keep := range []int{0, 1, 31, 32, 33, 1500, 4064, 4096} {
+			for _, tail := range []int{0, 1, 31, 32, 33, 1500, len(ids) - keep - 1} {
+				if keep+tail >= len(ids) {
+					continue
+				}
+				got := compactCompletionTokens(bytes.Clone(wire)).keepEnds(keep, tail)
+				retained := append(slices.Clone(ids[:keep:keep]), ids[len(ids)-tail:]...)
+				want, err := json.Marshal(map[string][]int{"tokens": retained})
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("pattern=%v keep=%d tail=%d changed token IDs: %v", pattern, keep, tail, err)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkNativeTruncationWire(b *testing.B) {
+	_, reply := completionTokenFixture(b, 65536)
+	for _, tc := range []struct{ keep, tail int }{{0, 4096}, {1000, 29196}, {59391, 0}} {
+		b.Run(fmt.Sprintf("keep%d-tail%d", tc.keep, tc.tail), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				body, err := readNativeReply(bytes.NewReader(reply), int64(len(reply)))
+				if err != nil {
+					b.Fatal(err)
+				}
+				parsed, err := parseTokenizeResponse(body, true)
+				if err != nil || parsed.count != 65536 || parsed.compact == nil {
+					b.Fatal("invalid token reply", err)
+				}
+				prompt := parsed.compact.keepEnds(tc.keep, tc.tail)
+				wire, err := encodeNativeCompletion(llamaServerCompletionRequest{Prompt: prompt, NPredict: 256})
+				if err != nil || wire.Len() <= len(prompt) {
+					b.Fatal("invalid completion request", err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkTruncatedCompletion(b *testing.B) {
 	previous := slog.SetLogLoggerLevel(slog.LevelError)
 	b.Cleanup(func() { slog.SetLogLoggerLevel(previous) })

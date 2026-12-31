@@ -3,7 +3,6 @@ package llm
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -42,11 +41,11 @@ func (s *llamaServerRunner) batchJSON(ctx context.Context, route string, input a
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	data, err := json.Marshal(input)
+	data, err := encodeNativeInput(input)
 	if err != nil {
 		return err
 	}
-	req, err := s.newNativePost(ctx, route, bytes.NewReader(data))
+	req, err := s.newNativePost(ctx, route, data)
 	if err != nil {
 		return err
 	}

@@ -4220,11 +4220,25 @@ type compactCompletionTokens []byte
 // keepEnds removes a nonempty middle span of a validated compact integer array.
 // Search inwards from the retained ends, leaving their original digits intact.
 func (tokens compactCompletionTokens) keepEnds(keep, tail int) compactCompletionTokens {
+	// Every two bytes contain at most one comma. Skip blocks that cannot
+	// include the target separator, even if a block ends inside an ID.
+	// Leave a few IDs for the exact search at each end.
+	const small = 32
 	front := len(nativeTokensPrefix) + 1 // skip the opening bracket
+	for keep >= small {
+		next := front + 2*(keep-1)
+		keep -= bytes.Count(tokens[front:next], []byte(","))
+		front = next
+	}
 	for range keep {
 		front += bytes.IndexByte(tokens[front:], ',') + 1
 	}
 	back := len(tokens) - 2 // keep both closing delimiters
+	for tail >= small {
+		next := back - 2*(tail-1)
+		tail -= bytes.Count(tokens[next:back], []byte(","))
+		back = next
+	}
 	for range tail {
 		back = bytes.LastIndexByte(tokens[:back], ',')
 	}
@@ -4271,7 +4285,8 @@ func compactNativeTokens(body []byte, forward bool) (nativeTokenReply, bool) {
 // IDs for a count-only request. When both fields are present, they must agree.
 func decodeNativeTokens(body []byte, forward, countOnly bool) (nativeTokenReply, error) {
 	// For short prompts the normal encoder is cheaper than splitting the body.
-	if len(body) < 4096 {
+	// Count-only callers never need the actual IDs, even for legacy replies.
+	if !countOnly && len(body) < 4096 {
 		forward = false
 	}
 	if reply, ok := compactNativeTokens(body, forward); ok {
@@ -4360,12 +4375,12 @@ func (s *llamaServerRunner) tokenizeReply(ctx context.Context, content any, addS
 		CountOnly:  countOnly,
 	}
 
-	data, err := json.Marshal(req)
+	data, err := encodeNativeInput(req)
 	if err != nil {
 		return nil, err
 	}
 
-	r, err := s.newNativePost(ctx, "/tokenize", bytes.NewBuffer(data))
+	r, err := s.newNativePost(ctx, "/tokenize", data)
 	if err != nil {
 		return nil, err
 	}
