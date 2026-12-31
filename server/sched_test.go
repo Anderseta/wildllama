@@ -1083,9 +1083,6 @@ func TestLaunchContextShift(t *testing.T) {
 }
 
 func TestSchedNeedsReloadShiftSettings(t *testing.T) {
-	ctx, done := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer done()
-
 	trueValue := true
 	falseValue := false
 	deepseek2 := model.ConfigV2{ModelFamily: "deepseek2"}
@@ -1126,7 +1123,9 @@ func TestSchedNeedsReloadShiftSettings(t *testing.T) {
 				shift: tt.shift,
 			}
 
-			require.Equal(t, tt.want, runner.needsReload(ctx, req))
+			// This table checks settings with a healthy mock. A shared wall
+			// clock deadline can cancel later cases before their first probe.
+			require.Equal(t, tt.want, runner.needsReload(t.Context(), req))
 		})
 	}
 }
