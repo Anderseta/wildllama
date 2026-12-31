@@ -214,8 +214,21 @@ func (f *nativeTokenFrame) escapedText(first int, scratch []byte) []byte {
 
 func (r *nativeCompletionEvent) DecodeCompactEvent(event []byte) bool {
 	f := nativeTokenFrame(event)
-	if len(f) > llamaServerStreamInitialBufferSize || !f.take(`{"index":0,"content":`) {
+	if len(f) > llamaServerStreamInitialBufferSize {
 		return false
+	}
+	if !f.take(`{"index":0,"content":`) {
+		// If response_fields also filters partial events, accept only
+		// a complete, nonterminal content projection.
+		if !f.take(`{"content":`) {
+			return false
+		}
+		text := f.text(r.text.scratch[:])
+		if text == nil || !f.take(`,"stop":false}`) || len(f) != 0 {
+			return false
+		}
+		r.Content = r.text.copyToken(text)
+		return true
 	}
 	text := f.text(r.text.scratch[:])
 	if text == nil || !f.take(`,"tokens":[`) || !f.number() ||
@@ -262,7 +275,9 @@ func (r *nativeChatEvent) DecodeCompactEvent(event []byte) bool {
 	if toolIndex >= 0 {
 		r.toolIndex = toolIndex
 		r.tool[0] = nativeToolCallDelta{Index: &r.toolIndex}
-		r.tool[0].Function.Arguments.text = r.text.copyToken(text)
+		// Only the complete call reaches a callback. Let the accumulator
+		// copy this fragment directly from the scanner or unescape scratch.
+		r.tool[0].Function.Arguments.fragment = text
 		r.Choices[0].Delta.ToolCalls = r.tool[:]
 	} else if thinking {
 		r.Choices[0].Delta.ReasoningContent = r.text.copyToken(text)

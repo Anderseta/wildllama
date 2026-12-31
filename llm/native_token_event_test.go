@@ -25,7 +25,7 @@ func TestNativeTokenFrameParity(t *testing.T) {
 		t.Helper()
 		var decode func([]byte) bool
 		var got, want any
-		if strings.HasPrefix(s, `{"index"`) {
+		if strings.HasPrefix(s, `{"index"`) || strings.HasPrefix(s, `{"content":`) {
 			var event nativeCompletionEvent
 			decode = event.DecodeCompactEvent
 			got, want = &event.llamaServerCompletionResponse, &llamaServerCompletionResponse{}
@@ -46,13 +46,23 @@ func TestNativeTokenFrameParity(t *testing.T) {
 		if !compact {
 			err = json.Unmarshal(line, got)
 		}
+		// Compact tool continuations are consumed before the next Scan.
+		// Compare the owned text, just as the accumulator sees it.
+		if chat, ok := got.(*llamaServerChatResponse); compact && ok && len(chat.Choices) > 0 {
+			for i := range chat.Choices[0].Delta.ToolCalls {
+				args := &chat.Choices[0].Delta.ToolCalls[i].Function.Arguments
+				if args.fragment != nil {
+					args.text, args.fragment = string(args.fragment), nil
+				}
+			}
+		}
 		refErr := json.Unmarshal(line, want)
 		clear(line) // scanner storage can be overwritten before callbacks release text
 		if (err == nil) != (refErr == nil) || err == nil && !reflect.DeepEqual(got, want) {
 			t.Fatalf("frame %q changed result: got %+v (%v), want %+v (%v)", s, got, err, want, refErr)
 		}
 	}
-	for _, frame := range []string{compactCompletionFixture, compactChatFixture, compactToolFixture, strings.Replace(compactChatFixture, "content", "reasoning_content", 1)} {
+	for _, frame := range []string{compactCompletionFixture, `{"content":"olá 文","stop":false}`, compactChatFixture, compactToolFixture, strings.Replace(compactChatFixture, "content", "reasoning_content", 1)} {
 		check(frame, true)
 		check(strings.Replace(frame, "olá 文", "", 1), true)
 		for _, token := range []string{`"hi\n\"!"`, `"é\/\t\r\b\f\\文"`, `"\\u\\n"`, `"` + strings.Repeat(`\n`, 64) + `"`} {

@@ -2713,7 +2713,11 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			lsResp.llamaServerCompletionResponse = llamaServerCompletionResponse{}
+			// A blank SSE line resets the decoder's event type, but cannot
+			// populate a response. Clear the destination only for actual lines.
+			if len(scanner.Bytes()) != 0 {
+				lsResp.llamaServerCompletionResponse = llamaServerCompletionResponse{}
+			}
 			evt, failed, err := events.Read(ctx, scanner, &lsResp, llamaServerStreamMaxBufferSize)
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)
@@ -3389,8 +3393,11 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		default:
 			// Native chat normally streams one choice per token. Reuse that slot
 			// within this request, clearing omitted fields before each decode.
-			firstChoice[0] = llamaServerChatChoice{}
-			lsResp.llamaServerChatResponse = llamaServerChatResponse{Choices: firstChoice[:0]}
+			// Empty SSE separators still go through Read to reset event:error.
+			if len(scanner.Bytes()) != 0 {
+				firstChoice[0] = llamaServerChatChoice{}
+				lsResp.llamaServerChatResponse = llamaServerChatResponse{Choices: firstChoice[:0]}
+			}
 			evt, failed, err := events.Read(ctx, scanner, &lsResp, llamaServerStreamMaxBufferSize)
 			if failed {
 				return s.runtimeStreamEventError(evt, memoryVersion)
@@ -3416,9 +3423,9 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 			}
 			// We request one streamed choice. Never join tool fragments from
 			// different choices or silently drop a non-streaming message.
-			var choice llamaServerChatChoice
+			var choice *llamaServerChatChoice
 			if len(lsResp.Choices) != 0 {
-				choice = lsResp.Choices[0]
+				choice = &lsResp.Choices[0]
 				if choice.Index != 0 {
 					return errors.New("llama-server returned an unexpected chat choice")
 				}
@@ -3436,7 +3443,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 					choice.FinishReason = nil
 				}
 			}
-			if choice.FinishReason == nil {
+			if choice == nil || choice.FinishReason == nil {
 				if p := progress.next(lsResp.PromptProgress); p != nil {
 					fn(ChatResponse{Message: api.Message{Role: "assistant"}, PromptProgress: p})
 					if err := ctx.Err(); err != nil {
@@ -3444,21 +3451,13 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 					}
 				}
 			}
-			if len(lsResp.Choices) == 0 {
+			if choice == nil {
 				continue
 			}
 
-			resp := ChatResponse{
-				Message: api.Message{
-					Role:     "assistant",
-					Content:  choice.Delta.Content,
-					Thinking: choice.Delta.ReasoningContent,
-				},
-				Logprobs: convertLogprobs(choice.Logprobs.Content, req.TopLogprobs > 0),
-			}
-
 			hasToolProgress := false
-			for _, tc := range choice.Delta.ToolCalls {
+			for i := range choice.Delta.ToolCalls {
+				tc := &choice.Delta.ToolCalls[i]
 				// A continuation can omit its type. Never reinterpret another
 				// kind of tool as an executable function.
 				if tc.Type != "" && tc.Type != "function" {
@@ -3478,10 +3477,36 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 					acc = &llamaServerToolCallAccumulator{index: index}
 					toolCalls[index] = acc
 				}
-				args := tc.Function.Arguments
+				args := &tc.Function.Arguments
+				if args.fragment != nil {
+					// A compact continuation has only an index and argument
+					// text. Own those bytes before the next scanner read.
+					acc.arguments.Write(args.fragment)
+					hasToolProgress = hasToolProgress || len(args.fragment) != 0
+					continue
+				}
 				acc.nullArguments = acc.nullArguments || args.null
 				acc.append(tc.ID, tc.Function.Name, args.text)
 				hasToolProgress = hasToolProgress || tc.ID != "" || tc.Function.Name != "" || args.text != ""
+			}
+
+			// Tool arguments stay private until final validation. Do not
+			// materialize a public response for an otherwise empty delta.
+			if choice.FinishReason == nil && choice.Delta.Content == "" && choice.Delta.ReasoningContent == "" && len(choice.Logprobs.Content) == 0 {
+				if hasToolProgress {
+					if p := generationProgress.Next("tool_call"); p != nil {
+						fn(ChatResponse{Message: api.Message{Role: "assistant"}, GenerationProgress: p})
+					}
+				}
+				continue
+			}
+			resp := ChatResponse{
+				Message: api.Message{
+					Role:     "assistant",
+					Content:  choice.Delta.Content,
+					Thinking: choice.Delta.ReasoningContent,
+				},
+				Logprobs: convertLogprobs(choice.Logprobs.Content, req.TopLogprobs > 0),
 			}
 
 			if choice.FinishReason != nil {
@@ -3518,16 +3543,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 				break
 			}
 
-			if resp.Message.Content != "" || resp.Message.Thinking != "" || len(resp.Logprobs) > 0 {
-				fn(resp)
-			} else if hasToolProgress {
-				// Tool arguments remain atomic until the final batch is validated.
-				// Report only real incoming fragments so a long call stays live
-				// without hiding an upstream stall or exposing executable tools.
-				if p := generationProgress.Next("tool_call"); p != nil {
-					fn(ChatResponse{Message: api.Message{Role: "assistant"}, GenerationProgress: p})
-				}
-			}
+			fn(resp)
 		}
 
 		if hasFinalResp {
@@ -3562,8 +3578,9 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 // argument list is allowed for legacy zero-argument calls, but an explicit
 // null must invalidate the batch even when a sibling is complete.
 type nativeToolArgumentDelta struct {
-	text string
-	null bool
+	text     string
+	null     bool
+	fragment []byte // compact events only, borrowed until the next Scan
 }
 
 func (a *nativeToolArgumentDelta) UnmarshalJSON(raw []byte) error {
