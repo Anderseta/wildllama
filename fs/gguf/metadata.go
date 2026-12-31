@@ -207,17 +207,24 @@ func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, me
 // aligned payload. Names are unique across shards, offsets restart per file.
 // Padding after the last tensor is optional and never counts as weight data.
 func (f *File) validateTensorTable(fileSize int64, names map[string]struct{}) (uint64, uint64, error) {
-	if names == nil {
+	// Single-file validation can reuse its uniqueness check for all later
+	// named reads. Shard scans still need their cross-file set.
+	if names == nil && len(f.tensors.values) >= tensorIndexThreshold {
+		f.indexOnce.Do(f.indexCompleteTable)
+	}
+	if names == nil && f.fullIndex.slots == nil && len(f.tensorIndex) != len(f.tensors.values) {
 		names = make(map[string]struct{}, len(f.tensors.values))
 	}
 	var next, tensorBytes, parameterCount uint64
 	mask := f.dataAlignment - 1
-	for _, tensor := range f.tensors.values {
-		// The set stores no payload. One insertion detects a duplicate
-		// without hashing each expert name twice, including across parts.
-		before := len(names)
-		names[tensor.Name] = struct{}{}
-		if len(names) == before {
+	for i, tensor := range f.tensors.values {
+		if names != nil {
+			before := len(names)
+			names[tensor.Name] = struct{}{}
+			if len(names) == before {
+				return 0, 0, fmt.Errorf("%w GGUF contains duplicate tensor %q", ErrUnsupported, tensor.Name)
+			}
+		} else if i > 0 && i == f.fullIndex.duplicate {
 			return 0, 0, fmt.Errorf("%w GGUF contains duplicate tensor %q", ErrUnsupported, tensor.Name)
 		}
 		if tensor.Offset != next {

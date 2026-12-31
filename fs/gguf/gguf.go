@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"iter"
+	"math/bits"
 	"os"
 	"slices"
 	"strings"
@@ -60,6 +62,7 @@ type File struct {
 	nameBuf      strings.Builder
 	indexOnce    sync.Once
 	tensorIndex  map[string]int
+	fullIndex    tensorNameIndex
 
 	maxArraySize int
 	byteOrder    binary.ByteOrder
@@ -764,12 +767,16 @@ func (f *File) finishKeyValues() {
 }
 
 func (f *File) TensorInfo(name string) TensorInfo {
-	return cloneTensorInfo(f.tensorInfo(name))
+	if i := f.tensorPosition(name); i >= 0 {
+		return cloneTensorInfo(f.tensors.values[i])
+	}
+	return TensorInfo{}
 }
 
 // HasTensor avoids copying the shape for migration capability checks.
 func (f *File) HasTensor(name string) bool {
-	return f.tensorInfo(name).Valid()
+	i := f.tensorPosition(name)
+	return i >= 0 && f.tensors.values[i].Valid()
 }
 
 // HasTensorPrefix scans only names, without copying descriptor shapes.
@@ -783,35 +790,97 @@ func (f *File) HasTensorPrefix(prefix string) bool {
 	return false
 }
 
-func (f *File) tensorInfo(name string) TensorInfo {
-	// Build an index only on named lookups in larger tables. Sequential
-	// metadata reads and small auxiliary heads need no additional map.
-	if len(f.tensors.values) >= 128 {
-		f.indexOnce.Do(func() {
-			f.tensorIndex = make(map[string]int, len(f.tensors.values))
-			for i, t := range f.tensors.values {
-				if _, found := f.tensorIndex[t.Name]; !found {
-					f.tensorIndex[t.Name] = i
-				}
-			}
-		})
-		if i, ok := f.tensorIndex[name]; ok {
-			return f.tensors.values[i]
+// For a complete table, index the existing names without copying string
+// headers into a second map. Each slot stores the descriptor number plus
+// one, with zero for empty. At most half the slots are occupied.
+type tensorNameIndex struct {
+	seed      maphash.Seed
+	slots     []uint32
+	mask      uint32
+	duplicate int
+}
+
+func (idx *tensorNameIndex) slot(items []TensorInfo, name string) (int, uint32) {
+	// Scale the hash into the exact slot range without rounding the
+	// allocation up to a power of two. Use spare bits in the slot for
+	// a fingerprint to avoid fetching unrelated names on collisions.
+	hash := maphash.String(idx.seed, name)
+	high, _ := bits.Mul64(hash, uint64(len(idx.slots)))
+	tag := uint32(hash) &^ idx.mask
+	pos := int(high)
+	for {
+		n := idx.slots[pos]
+		if n == 0 || (n&^idx.mask == tag && items[(n&idx.mask)-1].Name == name) {
+			return pos, tag
 		}
-	} else if index := slices.IndexFunc(f.tensors.values, func(t TensorInfo) bool {
-		return t.Name == name
-	}); index >= 0 {
-		return f.tensors.values[index]
+		pos++
+		if pos == len(idx.slots) {
+			pos = 0
+		}
+	}
+}
+
+const tensorIndexThreshold = 128
+
+func (f *File) indexCompleteTable() {
+	items := f.tensors.values
+	if len(items) > maxInt()/2 || uint64(len(items)) > 1<<32-1 {
+		f.indexLazyTable()
+		return
+	}
+	idx := &f.fullIndex
+	idx.seed = maphash.MakeSeed()
+	idx.mask = 1<<bits.Len(uint(len(items))) - 1
+	idx.slots = make([]uint32, 2*len(items))
+	for i := range items {
+		name := items[i].Name
+		pos, tag := idx.slot(items, name)
+		if idx.slots[pos] == 0 {
+			idx.slots[pos] = tag | uint32(i+1)
+		} else if idx.duplicate == 0 {
+			idx.duplicate = i
+		}
+	}
+}
+
+// Unchecked lookup can precede the end of the table. Use a growable
+// map, sized only from descriptors that have been decoded.
+func (f *File) indexLazyTable() {
+	items := f.tensors.values
+	f.tensorIndex = make(map[string]int, len(items))
+	for i, t := range items {
+		if _, found := f.tensorIndex[t.Name]; !found {
+			f.tensorIndex[t.Name] = i
+		}
+	}
+}
+
+func (f *File) tensorPosition(name string) int {
+	if len(f.tensors.values) >= tensorIndexThreshold {
+		f.indexOnce.Do(f.indexLazyTable)
+		if idx := &f.fullIndex; idx.slots != nil {
+			pos, _ := idx.slot(f.tensors.values, name)
+			return int(idx.slots[pos]&idx.mask) - 1
+		}
+		if i, ok := f.tensorIndex[name]; ok {
+			return i
+		}
+	} else {
+		for i := range f.tensors.values {
+			if f.tensors.values[i].Name == name {
+				return i
+			}
+		}
 	}
 
 	f.finishKeyValues()
 	for tensor, ok := f.tensors.next(); ok; tensor, ok = f.tensors.next() {
 		if tensor.Name == name {
-			return tensor
+			return len(f.tensors.values) - 1
 		}
 	}
 
-	return TensorInfo{}
+	return -1
 }
 
 func (f *File) NumTensors() int {

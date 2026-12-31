@@ -85,6 +85,113 @@ func BenchmarkExpertExists(b *testing.B) {
 	benchmarkExpertLookup(b, true)
 }
 
+func BenchmarkPackedExpertLayers(b *testing.B) {
+	var tensors []*gguftest.Tensor
+	for layer := range 64 {
+		for _, suffix := range []string{
+			"attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", "ffn_norm",
+			"ffn_gate_inp", "ffn_up_exps", "ffn_down_exps", "ffn_gate_exps", "ffn_up_shexp",
+		} {
+			shape := []uint64{2, 2}
+			if strings.HasSuffix(suffix, "_exps") {
+				shape = append(shape, 2)
+			}
+			tensors = append(tensors, &gguftest.Tensor{
+				Name: fmt.Sprintf("blk.%d.%s.weight", layer, suffix), Type: gguf.TensorTypeF32,
+				Shape: shape, WriterTo: bytes.NewReader(make([]byte, 4<<len(shape))),
+			})
+		}
+	}
+	path := writeMetadataFixture(b, gguftest.KV{
+		"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(2),
+		"qwen4exp.block_count": uint32(64), "qwen4exp.expert_used_count": uint32(1),
+	}, tensors)
+	b.ReportAllocs()
+	for b.Loop() {
+		m, err := gguf.ReadFileMetadata(path, 1)
+		if err != nil || m.NumTensors() != len(tensors) {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCheckedExpertIndex(b *testing.B) {
+	path := expertShardFixture(b, 1, 4096)[0]
+	b.ReportAllocs()
+	for b.Loop() {
+		f, err := gguf.Open(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := f.CheckedTensorDataOffset(); err != nil {
+			b.Fatal(err)
+		}
+		if !f.HasTensor("blk.004095.ffn_down_exps.weight") || f.HasTensor("missing") {
+			b.Fatal("incorrect expert lookup")
+		}
+		if err := f.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestCheckedIndexLookupAndTruncation(t *testing.T) {
+	const count = 1025
+	path := expertShardFixture(t, 1, count)[0]
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	offset, err := f.CheckedTensorDataOffset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range count {
+		name := fmt.Sprintf("blk.%06d.ffn_down_exps.weight", i)
+		got := f.TensorInfo(name)
+		if got.Name != name || got.Offset != uint64(i*32) || f.HasTensor(name+".extra") {
+			t.Fatalf("lookup %s: %+v", name, got)
+		}
+	}
+	if err := os.Truncate(path, offset+count*32-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.TensorReader("blk.000000.ffn_down_exps.weight"); !errors.Is(err, gguf.ErrUnsupported) {
+		t.Fatalf("read from a truncated table: %v", err)
+	}
+}
+
+func TestCheckedIndexDuplicateAndFirstLookup(t *testing.T) {
+	const count = 257
+	tensors := make([]*gguftest.Tensor, count)
+	for i := range tensors {
+		tensors[i] = &gguftest.Tensor{Name: fmt.Sprintf("blk.%03d.weight", i),
+			Type: gguf.TensorTypeF32, Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))}
+	}
+	tensors[count-1].Name = tensors[0].Name
+	path := writeMetadataFixture(t, gguftest.KV{"general.architecture": "llama"}, tensors)
+	if _, err := gguf.ReadFileMetadata(path, 1); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "duplicate tensor") {
+		t.Fatalf("metadata accepted a duplicate name: %v", err)
+	}
+	for _, partial := range []bool{false, true} {
+		f, err := gguf.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if partial && (!f.HasTensor(tensors[128].Name) || !f.HasTensor(tensors[0].Name)) {
+			t.Fatal("missing partial index entry")
+		}
+		if _, err := f.CheckedTensorDataOffset(); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "duplicate tensor") {
+			t.Fatalf("partial=%t: duplicate name: %v", partial, err)
+		}
+		if got := f.TensorInfo(tensors[0].Name); got.Name != tensors[0].Name || got.Offset != 0 {
+			t.Fatalf("partial=%t: lost first occurrence: %+v", partial, got)
+		}
+	}
+}
+
 func benchmarkExpertLookup(b *testing.B, existsOnly bool) {
 	const count = 1024
 	names := make([]string, count)

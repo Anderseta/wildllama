@@ -303,7 +303,8 @@ func (s *SplitLayout) checkExpertTensors(tensors []TensorInfo) error {
 	default:
 		return nil
 	}
-	for _, t := range tensors {
+	for i := range tensors {
+		t := &tensors[i]
 		if len(t.Shape) < 2 || !strings.HasPrefix(t.Name, "blk.") {
 			continue
 		}
@@ -333,14 +334,26 @@ func (s *SplitLayout) checkExpertTensors(tensors []TensorInfo) error {
 			continue
 		}
 		if s.expertLayers == nil {
-			s.expertLayers = make(map[string]expertShape)
+			// Estimate the number of banks from a projection actually present
+			// in this file, independent of an untrusted block_count. Only
+			// inspect names; other projections still undergo all checks below.
+			capacity := 0
+			if len(tensors) >= tensorIndexThreshold {
+				suffix := t.Name[len(layer):]
+				for j := i; j < len(tensors) && capacity < maxSignatureLayers; j++ {
+					if strings.HasSuffix(tensors[j].Name, suffix) {
+						capacity++
+					}
+				}
+			}
+			s.expertLayers = make(map[string]expertShape, capacity)
 		}
 		if old, found := s.expertLayers[layer]; found {
 			if old.count != shape.count || old.input != 0 && shape.input != 0 && old != shape {
 				return fmt.Errorf("%s conflicts with another expert projection or router in %s", t.Name, layer)
 			}
-			if shape.input == 0 {
-				continue // Keep the projection dimensions when the router arrives last.
+			if shape.input == 0 || old.input != 0 {
+				continue // Only replace a router with its first full projection.
 			}
 		}
 		s.expertLayers[layer] = shape
