@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -354,6 +355,47 @@ func TestChatOperationFrameValidation(t *testing.T) {
 				t.Errorf("%s: lost syntax error: %v", tc.frame, err)
 			}
 		}
+	}
+}
+
+func TestOperationFrameSyntaxError(t *testing.T) {
+	// A bad field followed by a syntax error must still produce the same
+	// syntax diagnostic as a raw stream and never reach either callback.
+	const wire = `{"done":"yes","message":false,}`
+	for _, raw := range []bool{false, true} {
+		body := &transportTestBody{reader: strings.NewReader(wire)}
+		client := transportTestClient(http.StatusOK, body)
+		called := false
+		var err error
+		if raw {
+			err = client.stream(t.Context(), http.MethodPost, "/api/chat", nil, func([]byte) error { called = true; return nil })
+		} else {
+			err = client.Chat(t.Context(), &ChatRequest{}, func(ChatResponse) error { called = true; return nil })
+		}
+		var syntax *json.SyntaxError
+		if called || !body.closed || !errors.As(err, &syntax) || syntax.Offset != int64(len(wire)) || !strings.HasPrefix(err.Error(), "invalid JSON response:") {
+			t.Errorf("raw=%v called=%v closed=%v err=%v", raw, called, body.closed, err)
+		}
+	}
+}
+
+func TestGenerateRetainedFrames(t *testing.T) {
+	const wire = `{"model":"local","response":"A","context":[1,2],"_debug_info":{"rendered_template":"first"}}
+{"context":[3],"_debug_info":{"rendered_template":"second"}}
+{"done":true}`
+	body := &transportTestBody{reader: strings.NewReader(wire)}
+	var got []GenerateResponse
+	err := transportTestClient(http.StatusOK, body).Generate(t.Context(), &GenerateRequest{}, func(r GenerateResponse) error {
+		got = append(got, r)
+		return nil
+	})
+	want := []GenerateResponse{
+		{Model: "local", Response: "A", Context: []int{1, 2}, DebugInfo: &DebugInfo{RenderedTemplate: "first"}},
+		{Context: []int{3}, DebugInfo: &DebugInfo{RenderedTemplate: "second"}},
+		{Done: true},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("retained frames changed: %+v, err=%v", got, err)
 	}
 }
 

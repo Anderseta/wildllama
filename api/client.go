@@ -385,6 +385,17 @@ func closeResponseOnCancel(ctx context.Context, resp *http.Response) func() {
 }
 
 func (c *Client) stream(ctx context.Context, method, path string, data any, fn func([]byte) error) error {
+	return c.streamFrames(ctx, method, path, data, func(frame []byte) error {
+		// Raw callbacks need a syntax check. Typed operations already get
+		// one from json.Unmarshal before they invoke the caller.
+		if !json.Valid(frame) {
+			return checkResultError(frame)
+		}
+		return fn(frame)
+	})
+}
+
+func (c *Client) streamFrames(ctx context.Context, method, path string, data any, fn func([]byte) error) error {
 	single, renderOnly := operationResponseMode(data)
 	accept := "application/x-ndjson"
 	if single || renderOnly {
@@ -436,9 +447,8 @@ func visitOperationFrame(frame []byte, fn func([]byte) error) error {
 		const previewLimit = 1024
 		return fmt.Errorf("expected a JSON object in response: %s", frame[:min(len(frame), previewLimit)])
 	}
-	// Keep malformed frames out of raw callbacks, but decode a separate
-	// envelope only for possible server errors or syntax diagnostics.
-	if mayContainResultError(frame) || !json.Valid(frame) {
+	// Server errors take precedence over errors decoding typed fields.
+	if mayContainResultError(frame) {
 		if err := checkResultError(frame); err != nil {
 			return err
 		}
@@ -549,9 +559,12 @@ func streamOperation[T any](ctx context.Context, client *Client, path string, re
 	if visit == nil {
 		return fmt.Errorf("%s requires a response callback", path)
 	}
-	err := client.stream(ctx, http.MethodPost, path, request, func(frame []byte) error {
-		var response T
+	var response T
+	err := client.streamFrames(ctx, http.MethodPost, path, request, func(frame []byte) error {
 		if err := json.Unmarshal(frame, &response); err != nil {
+			if !json.Valid(frame) {
+				return fmt.Errorf("invalid JSON response: %w", err)
+			}
 			return err
 		}
 		if err := visit(response); err != nil {
@@ -560,6 +573,10 @@ func streamOperation[T any](ctx context.Context, client *Client, path string, re
 		if complete(response) {
 			return errStreamComplete
 		}
+		// Reuse only the struct. Drop references before the next read so
+		// omitted fields stay zero and retained slices remain independent.
+		var zero T
+		response = zero
 		return nil
 	})
 	switch err {
