@@ -132,10 +132,49 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 
 // A tool response must retain the assistant call that produced it.
 func promptTruncationStarts(messages []api.Message) []bool {
+	// In ordinary histories each result immediately follows its assistant
+	// or another result in the same group. Only such results are illegal
+	// cut points. Defer the ownership index until an ambiguous boundary.
+	result := make([]bool, len(messages))
+	var group []api.ToolCall
+	for i := range messages {
+		msg := &messages[i]
+		if msg.Role == "tool" {
+			if !adjacentToolResult(group, msg.ToolCallID) {
+				return indexedPromptStarts(messages, result)
+			}
+			continue
+		}
+		result[i] = true
+		group = nil
+		if msg.Role == "assistant" {
+			group = msg.ToolCalls
+		}
+	}
+	return result
+}
+
+func adjacentToolResult(group []api.ToolCall, id string) bool {
+	if id == "" {
+		return len(group) > 0
+	}
+	// Avoid quadratic searches for large parallel call batches.
+	if len(group) <= 8 {
+		for i := range group {
+			if group[i].ID == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func indexedPromptStarts(messages []api.Message, result []bool) []bool {
 	var changes []int
 	owners := make(map[string]int)
 	lastOwner := -1
-	for index, message := range messages {
+	for index := range messages {
+		message := &messages[index]
 		if message.Role == "user" {
 			lastOwner = -1
 		}
@@ -163,7 +202,6 @@ func promptTruncationStarts(messages []api.Message) []bool {
 			}
 		}
 	}
-	result := make([]bool, len(messages))
 	if changes == nil {
 		for i := range result {
 			result[i] = true
@@ -227,7 +265,8 @@ func nativeInstructionMessages(m *Model, messages []api.Message) ([]api.Message,
 	if m == nil || !strings.HasPrefix(m.metadata.String("general.architecture"), "qwen") {
 		return messages, nil
 	}
-	for i, message := range messages {
+	for i := range messages {
+		message := &messages[i]
 		if message.Role == "developer" || (i > 0 && message.Role == "system") {
 			source := m.metadata.String("tokenizer.chat_template")
 			if strings.Contains(source, "raise_exception('System message must be at the beginning.')") && !strings.Contains(source, "developer") {

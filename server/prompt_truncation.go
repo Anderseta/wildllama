@@ -161,12 +161,8 @@ type promptHistory struct {
 	instructions []int
 }
 
-// Build a candidate from the original messages every time: a renderer can
-// edit the headers it receives. Index pinned instructions only after a cut.
-func (h *promptHistory) selectInto(dst []api.Message, start int) []api.Message {
-	if start == 0 {
-		return append(dst[:0], h.messages...)
-	}
+// Index pinned instructions only after a cut.
+func (h *promptHistory) hasPinnedPrefix(start int) bool {
 	if h.instructions == nil {
 		h.instructions = []int{}
 		for i := range h.messages {
@@ -174,6 +170,15 @@ func (h *promptHistory) selectInto(dst []api.Message, start int) []api.Message {
 				h.instructions = append(h.instructions, i)
 			}
 		}
+	}
+	return len(h.instructions) != 0 && h.instructions[0] < start
+}
+
+// Build a candidate from the original messages every time: a renderer can
+// edit the headers it receives.
+func (h *promptHistory) selectInto(dst []api.Message, start int) []api.Message {
+	if start == 0 || !h.hasPinnedPrefix(start) {
+		return append(dst[:0], h.messages[start:]...)
 	}
 	before, _ := slices.BinarySearch(h.instructions, start)
 	if size := len(h.messages) - start + before; cap(dst) < size {

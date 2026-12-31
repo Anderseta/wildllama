@@ -4096,6 +4096,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	var preparedSubmit llm.PreparedChat
 	history := promptHistory{messages: req.Messages}
 	var scratch []api.Message
+	native := llm.IsLlamaCPP(r)
 	preparer, canPrepare := r.(interface {
 		PrepareChatSnapshot(context.Context, llm.ChatRequest, string, int) (int, llm.PreparedChat, error)
 	})
@@ -4110,7 +4111,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	})
 	// Non-strict prepared requests are text-only.
 	hasMedia := (strict > 0 || prepareKey == "") && countChatImages(req.Messages) > 0
-	if hasMedia && llm.IsLlamaCPP(r) {
+	if hasMedia && native {
 		req.EnableMediaReuse()
 	}
 	// In strict mode the only admissible candidate is the entire input.
@@ -4135,7 +4136,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		}
 	}
 	var mediaBudget chatMediaBudget
-	if !hasMediaCounter {
+	if hasMedia && !hasMediaCounter {
 		var err error
 		mediaBudget, err = estimateChatMedia(ctx, m, req.Messages, false, opts)
 		if err != nil {
@@ -4153,8 +4154,12 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	}, func(i int) (int, error) {
 		renderReq := *req
 		if i > 0 {
-			scratch = history.selectInto(scratch, i)
-			renderReq.Messages = scratch
+			if native && !history.hasPinnedPrefix(i) {
+				renderReq.Messages = slices.Clip(req.Messages[i:])
+			} else {
+				scratch = history.selectInto(scratch, i)
+				renderReq.Messages = scratch
+			}
 		}
 		var ctxLen int
 		if canPrepare && prepareKey != "" {
@@ -4166,9 +4171,11 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			ctxLen = count
 			if prepared != nil {
 				preparedStart, preparedSubmit = i, prepared
-				// The submit function may retain this exact candidate while
-				// binary search tests a different cut.
-				scratch = nil
+				// llama.cpp keeps encoded bytes only. Other backends can
+				// retain the exact message slice across subsequent probes.
+				if !native {
+					scratch = nil
+				}
 			}
 		} else if canCount {
 			_, count, err := counter.ApplyChatTemplateWithTokenCount(ctx, renderReq)
@@ -4225,13 +4232,16 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	if currMsgIdx == 0 {
 		return req.Messages, preparedSubmit, nil
 	}
+	if native && !history.hasPinnedPrefix(currMsgIdx) {
+		return slices.Clip(req.Messages[currMsgIdx:]), preparedSubmit, nil
+	}
 	return history.selectInto(nil, currMsgIdx), preparedSubmit, nil
 }
 
 func countChatImages(msgs []api.Message) int {
 	var count int
-	for _, msg := range msgs {
-		count += len(msg.Images)
+	for i := range msgs {
+		count += len(msgs[i].Images)
 	}
 	return count
 }
@@ -4277,10 +4287,18 @@ func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Messa
 		return nil
 	}
 
+	// Native chat reads the request's turns without editing them. Keep a
+	// private copy for legacy filtering, renderers and model-owned prefixes.
+	addSystem := requestMessages[0].Role != "system" && m.System != ""
+	if !addSystem && len(m.Messages) == 0 && m.Config.RemoteHost == "" &&
+		!filtersThinkTags(m) && chatModeForModel(m) == chatExecutionModeNative {
+		return slices.Clip(requestMessages)
+	}
+
 	// Loaded runners retain m, so request messages must not share its backing slice.
 	n := len(m.Messages) + len(requestMessages)
 	var msgs []api.Message
-	if requestMessages[0].Role != "system" && m.System != "" {
+	if addSystem {
 		msgs = make([]api.Message, 0, n+1)
 		msgs = append(msgs, api.Message{Role: "system", Content: m.System})
 	} else {
@@ -4291,8 +4309,12 @@ func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Messa
 	return filterThinkTags(msgs, m)
 }
 
+func filtersThinkTags(m *Model) bool {
+	return m.Config.ModelFamily == "qwen3" || model.ParseName(m.Name).Model == "deepseek-r1"
+}
+
 func filterThinkTags(msgs []api.Message, m *Model) []api.Message {
-	if m.Config.ModelFamily == "qwen3" || model.ParseName(m.Name).Model == "deepseek-r1" {
+	if filtersThinkTags(m) {
 		end := len(msgs)
 		for end > 0 && msgs[end-1].Role != "user" {
 			end--
