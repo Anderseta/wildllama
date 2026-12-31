@@ -12,6 +12,8 @@ import (
 
 func prepareCommand(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
 
+type videoScanReader struct{ *os.File }
+
 // An open POSIX descriptor does not pin the name the native loader reopens.
 func pinRunnerFile(string) *os.File { return nil }
 

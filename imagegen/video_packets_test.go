@@ -80,6 +80,47 @@ func BenchmarkSilentVideoPacketScan(b *testing.B) {
 	b.ReportMetric(float64(rd.read)/float64(b.N), "read-B/op")
 }
 
+// Include the file open and both snapshots. A fresh check on every pass
+// forces the scanner to read each packet header from the real file handle.
+func BenchmarkValidateVideoPackets(b *testing.B) {
+	for _, tc := range []struct{ name, audio string }{
+		{"Wan", ""}, {"MiniMax", "A_PCM/INT/LIT"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			out := webMOutput{path: filepath.Join(b.TempDir(), "generated.webm"), frames: 128, width: 64, height: 64, audio: tc.audio != ""}
+			if err := os.WriteFile(out.path, videoTestHeaders(2, tc.audio, out.frames), 0600); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				var check webMCheck
+				if err := check.validate(b.Context(), out); err != nil || check.packet.size == 0 {
+					b.Fatalf("packet validation: %v, packet %+v", err, check.packet)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateVideoPacketOffsets(t *testing.T) {
+	for _, codec := range []string{"", "A_PCM/INT/LIT"} {
+		out := webMOutput{path: filepath.Join(t.TempDir(), "frames.webm"), frames: 32, width: 64, height: 64, audio: codec != ""}
+		raw := videoTestHeaders(2, codec, out.frames)
+		require.NoError(t, os.WriteFile(out.path, raw, 0600))
+		var check webMCheck
+		require.NoError(t, check.validate(t.Context(), out))
+		var expected videoPacket
+		_, err := inspectVideoPackets(t.Context(), bytes.NewReader(raw), int64(len(raw)), out.frames, 64, 64, out.audio,
+			func(off, size int64) error { expected = videoPacket{off, size}; return nil }, nil, false)
+		require.NoError(t, err)
+		require.Positive(t, expected.size)
+		require.Equal(t, expected, check.packet)
+		raw[bytes.LastIndex(raw, []byte{0x9d, 1, 0x2a})] = 0
+		require.NoError(t, os.WriteFile(out.path, raw, 0600))
+		require.ErrorContains(t, new(webMCheck).validate(t.Context(), out), "frame 32")
+	}
+}
+
 func TestMiniMaxNativePacketReadAhead(t *testing.T) {
 	const frames = 48
 	raw := videoTestHeaders(2, "A_PCM/INT/LIT", frames)

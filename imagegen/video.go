@@ -501,7 +501,11 @@ func inspectVideoWebM(ctx context.Context, file *os.File, frames, width, height 
 	if err != nil {
 		return 0, err
 	}
-	return inspectVideoPackets(ctx, file, info.Size(), frames, width, height, requireAudio, middle, comment, importing)
+	var reader io.ReaderAt = file
+	if importing || middle == nil && comment == nil {
+		reader = videoScanReader{file}
+	}
+	return inspectVideoPackets(ctx, reader, info.Size(), frames, width, height, requireAudio, middle, comment, importing)
 }
 
 // Silent videos and H3's alternating VP8 and PCM use large blocks. On this
@@ -971,7 +975,7 @@ func (c *webMCheck) validate(ctx context.Context, out webMOutput) error {
 			return nil
 		}
 	}
-	if _, err := inspectWebMStream(ctx, f, before.info.Size(), out, capture, nil, false); err != nil {
+	if _, err := inspectWebMStream(ctx, videoScanReader{f}, before.info.Size(), out, capture, nil, false); err != nil {
 		return err
 	}
 	after, err := snapshotOpenVideo(f)
