@@ -205,7 +205,7 @@ func TestReadHeaderFromFileLeavesPayloadUnread(t *testing.T) {
 	}
 }
 
-func createRawSafetensors(t *testing.T, path string, header map[string]any, data []byte) {
+func createRawSafetensors(t testing.TB, path string, header map[string]any, data []byte) {
 	t.Helper()
 
 	headerJSON, err := json.Marshal(header)
@@ -747,6 +747,102 @@ func TestStackedFileTensorReportsTruncation(t *testing.T) {
 	got, err := io.ReadAll(stack.Reader())
 	if !errors.Is(err, io.ErrUnexpectedEOF) || !bytes.Equal(got, []byte{1, 2}) {
 		t.Fatalf("short stack = %v, %v", got, err)
+	}
+}
+
+func expertScales(t testing.TB, count int, base byte) (string, []*TensorData) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scales.safetensors")
+	data := make([]byte, count*4)
+	header := make(map[string]any, count)
+	for i := range count {
+		header[fmt.Sprintf("expert.%03d.scale", i)] = TensorInfo{"F32", []int32{}, []int64{int64(4 * i), int64(4*i + 4)}}
+		binary.LittleEndian.PutUint32(data[4*i:], uint32(base)+uint32(i))
+	}
+	createRawSafetensors(t, path, header, data)
+	ext, err := OpenForExtraction(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ext.Close() })
+	all, err := ext.ExtractAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, all
+}
+
+func TestStackedExpertScales(t *testing.T) {
+	path, a := expertScales(t, 8, 0)
+	_, b := expertScales(t, 8, 10)
+	memory := NewTensorDataFromBytes("scale", "F32", nil, []byte{99, 0, 0, 0})
+	for _, tc := range []struct {
+		name  string
+		parts []*TensorData
+	}{
+		{"contiguous", []*TensorData{a[1], a[2].WithName("renamed"), a[3]}},
+		{"mixed", []*TensorData{a[1], a[2], b[3], b[4], b[6], b[6], memory, a[0]}},
+		{"reverse", []*TensorData{a[4], a[3], a[2]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var want bytes.Buffer
+			for _, td := range tc.parts {
+				if _, err := io.Copy(&want, td.Reader()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stack, err := StackTensorData("scales", "F32", []int32{int32(len(tc.parts))}, tc.parts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(tc.parts)
+			for range 2 {
+				got, err := io.ReadAll(stack.Reader())
+				if err != nil || !bytes.Equal(got, want.Bytes()) {
+					t.Fatalf("got %v, %v, want %v", got, err, want.Bytes())
+				}
+			}
+		})
+	}
+	stack, err := StackTensorData("scales", "F32", []int32{8}, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if span, ok := stack.Reader().(*io.SectionReader); !ok || span.Size() != 32 {
+		t.Fatal("adjacent scales did not form one bounded file section")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, info.Size()-2); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(stack.Reader()); !errors.Is(err, io.ErrUnexpectedEOF) || len(got) != 30 {
+		t.Fatalf("truncated stack read %d bytes, %v", len(got), err)
+	}
+}
+
+func BenchmarkStackExpertScales(b *testing.B) {
+	const count = 256
+	_, parts := expertScales(b, count, 0)
+	for _, order := range []string{"contiguous", "reversed"} {
+		if order == "reversed" {
+			slices.Reverse(parts)
+		}
+		b.Run(order, func(b *testing.B) {
+			buf := make([]byte, count*4)
+			b.ReportAllocs()
+			for b.Loop() {
+				stack, err := StackTensorData("scales", "F32", []int32{count}, parts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := io.ReadFull(stack.Reader(), buf); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
