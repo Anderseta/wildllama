@@ -140,6 +140,8 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 	return p, media, nil
 }
 
+const promptLinearToolLimit = 8
+
 // A tool response must retain the assistant call that produced it.
 func promptTruncationStarts(messages []api.Message) []bool {
 	// In ordinary histories each result immediately follows its assistant
@@ -147,18 +149,27 @@ func promptTruncationStarts(messages []api.Message) []bool {
 	// cut points. Defer the ownership index until an ambiguous boundary.
 	result := make([]bool, len(messages))
 	var group []api.ToolCall
+	var parallel promptToolGroup
 	for i := range messages {
 		msg := &messages[i]
 		if msg.Role == "tool" {
-			if !adjacentToolResult(group, msg.ToolCallID) {
-				return indexedPromptStarts(messages, result)
+			if len(group) > promptLinearToolLimit {
+				if msg.ToolCallID == "" || parallel.contains(group, i, msg.ToolCallID) {
+					continue
+				}
+			} else if adjacentToolResult(group, msg.ToolCallID) {
+				continue
 			}
-			continue
+			return indexedPromptStarts(messages, result)
 		}
 		result[i] = true
 		group = nil
 		if msg.Role == "assistant" {
 			group = msg.ToolCalls
+			if len(group) > promptLinearToolLimit {
+				parallel.start = i + 1
+				clear(parallel.ids)
+			}
 		}
 	}
 	return result
@@ -168,15 +179,39 @@ func adjacentToolResult(group []api.ToolCall, id string) bool {
 	if id == "" {
 		return len(group) > 0
 	}
-	// Avoid quadratic searches for large parallel call batches.
-	if len(group) <= 8 {
-		for i := range group {
-			if group[i].ID == id {
-				return true
-			}
+	for i := range group {
+		if group[i].ID == id {
+			return true
 		}
 	}
 	return false
+}
+
+type promptToolGroup struct {
+	start int
+	ids   map[string]struct{}
+}
+
+func (g *promptToolGroup) contains(group []api.ToolCall, index int, id string) bool {
+	// Parallel results often arrive in call order. On a mismatch, index
+	// only this assistant's calls. Cap the reusable map so clearing it
+	// stays cheap even after one unusually wide batch.
+	if offset := index - g.start; offset < len(group) && group[offset].ID == id {
+		return true
+	}
+	if len(group) > 128 {
+		return false
+	}
+	if len(g.ids) == 0 {
+		if g.ids == nil {
+			g.ids = make(map[string]struct{}, len(group))
+		}
+		for i := range group {
+			g.ids[group[i].ID] = struct{}{}
+		}
+	}
+	_, found := g.ids[id]
+	return found
 }
 
 func indexedPromptStarts(messages []api.Message, result []bool) []bool {
