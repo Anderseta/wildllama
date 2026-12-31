@@ -124,11 +124,26 @@ func TestNativeChatLongTextWire(t *testing.T) {
 	history[5].Thinking = "a\ufffdb"
 	args := api.NewToolCallFunctionArguments()
 	args.Set("arg", "olá")
-	for _, mode := range []string{"text", "tools", "media"} {
+	nested := api.NewToolCallFunctionArguments()
+	nested.Set("files", []any{"text\u2028", nil, map[string]any{"code": strings.Repeat("<á> \\\n\"", 512)}})
+	nested.Set("id", uint64(18446744073709551615))
+	for _, mode := range []string{"text", "tools", "parallel", "document", "media"} {
 		if mode == "tools" {
 			history[253].ToolCalls = []api.ToolCall{{Function: api.ToolCallFunction{Name: "read", Arguments: args}}}
 		}
+		if mode == "parallel" {
+			history[1].ToolCalls = []api.ToolCall{
+				{ID: "id\"<&\xff", Function: api.ToolCallFunction{Index: 7, Name: "<file>\n\u2029", Arguments: nested}},
+				{Function: api.ToolCallFunction{Index: -1}},
+			}
+			history[5].ToolCalls = []api.ToolCall{{ID: "id-2", Function: api.ToolCallFunction{Name: "read", Arguments: args}}}
+			history[6].Content = strings.Repeat("file <&> \n", 4096)
+		}
+		if mode == "document" {
+			history[6].Content = strings.Repeat("file <&> \n", 32768)
+		}
 		if mode == "media" {
+			history[6].Content = ""
 			history[253].ToolCalls = nil
 			history[252].Images = []api.ImageData{{1, 2, 3}}
 		}
@@ -167,6 +182,52 @@ func TestNativeChatLongTextWire(t *testing.T) {
 		if err != nil || !bytes.Equal(direct, reference) {
 			t.Fatalf("%s history differs under json.Marshal: %v", mode, err)
 		}
+	}
+}
+
+func TestNativeChatLongToolHistoryError(t *testing.T) {
+	history := make([]api.Message, 32)
+	args := api.NewToolCallFunctionArguments()
+	args.Set("bad", make(chan int))
+	history[31].ToolCalls = []api.ToolCall{
+		{Function: api.ToolCallFunction{Name: "first"}},
+		{Function: api.ToolCallFunction{Name: "second", Arguments: args}},
+	}
+	_, err := nativeChatHistory(history, nil)
+	if err == nil || !strings.Contains(err.Error(), `failed to marshal tool call arguments for "second"`) {
+		t.Fatalf("wrong tool argument error: %v", err)
+	}
+}
+
+func BenchmarkNativeToolResults(b *testing.B) {
+	runner := &llamaServerRunner{}
+	args := api.NewToolCallFunctionArguments()
+	args.Set("input", "model.go")
+	call := api.ToolCall{ID: "a", Function: api.ToolCallFunction{Name: "read", Arguments: args}}
+	for _, tc := range []struct {
+		name  string
+		lines int
+	}{{"snippet", 16}, {"page", 64}, {"document", 512}} {
+		b.Run(tc.name, func(b *testing.B) {
+			content := strings.Repeat("  if x == y { return true }\n", tc.lines)
+			history := ChatRequest{}
+			for range 64 {
+				history.Messages = append(history.Messages,
+					api.Message{Role: "assistant", ToolCalls: []api.ToolCall{call}},
+					api.Message{Role: "tool", ToolCallID: "a", Content: content})
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				req, err := runner.llamaServerChatRequest(history, true)
+				if err != nil {
+					b.Fatal(err)
+				}
+				wire, err := encodeLlamaServerChatRequest(req)
+				if err != nil || wire.Len() == 0 {
+					b.Fatalf("missing replay: %v", err)
+				}
+			}
+		})
 	}
 }
 

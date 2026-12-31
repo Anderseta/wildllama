@@ -3881,16 +3881,13 @@ type nativeChatMessage[C any] struct {
 // Only multimodal conversations need a union of strings and content arrays.
 // In text and tool histories, avoid reflection and boxing for every turn.
 func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, error) {
-	plain := len(messages) >= 32
+	long := len(messages) >= 32
 	var tools *nativeToolEncoder
 	textBytes, callCount := 0, 0
 	for i := range messages {
 		m := &messages[i]
-		if len(m.ToolCalls) != 0 {
-			plain = false
-			callCount += len(m.ToolCalls)
-		}
-		if plain {
+		callCount += len(m.ToolCalls)
+		if long {
 			textBytes += len(m.Role) + len(m.Content) + len(m.Thinking) + len(m.ToolName) + len(m.ToolCallID)
 		}
 		if len(m.Images) != 0 {
@@ -3909,10 +3906,17 @@ func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, er
 			return mixed, nil
 		}
 	}
-	// The copied structs dominate for many short turns. For large documents
-	// and code prefer encoding/json's reusable scratch and exact-size copy.
-	if plain && textBytes <= 128*len(messages) {
-		return nativeTextHistory(messages), nil
+	// Direct encoding saves a second set of descriptors in tool histories,
+	// so it also pays off for longer tool results. Keep encoding/json's
+	// reusable scratch and exact-size copy for document-sized turns.
+	if long {
+		limit := 128
+		if callCount > 0 {
+			limit = 1024
+		}
+		if textBytes <= limit*len(messages) {
+			return newNativeTextHistory(messages, callCount)
+		}
 	}
 	if callCount > 1 {
 		// Allocate all call descriptors together. Entries have disjoint,
@@ -4059,14 +4063,22 @@ func (e *nativeToolEncoder) calls(tcs []api.ToolCall) ([]llamaServerChatToolCall
 		toolCalls[i].Type = "function"
 		toolCalls[i].Function.Name = tc.Function.Name
 
-		args, err := e.arguments(&tc.Function.Arguments)
+		args, err := e.callArguments(&tc.Function)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal tool call arguments for %q: %w", tc.Function.Name, err)
+			return nil, err
 		}
 		toolCalls[i].Function.Arguments = args
 	}
 
 	return toolCalls, nil
+}
+
+func (e *nativeToolEncoder) callArguments(fn *api.ToolCallFunction) (string, error) {
+	args, err := e.arguments(&fn.Arguments)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal tool call arguments for %q: %w", fn.Name, err)
+	}
+	return args, nil
 }
 
 func llamaServerChatResponseFormat(format json.RawMessage) (map[string]any, error) {

@@ -4,14 +4,49 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 )
 
-// Long text-only histories can be emitted straight from the input messages.
-// The slice is only borrowed during encoding. Prepared chats retain wire bytes.
-type nativeTextHistory []api.Message
+// Borrow messages during encoding. Only the ordered argument objects need
+// conversion. Prepared chats retain wire bytes, not the input slices.
+type nativeTextHistory struct {
+	messages  []api.Message
+	arguments []string
+	callBytes int
+}
+
+func newNativeTextHistory(messages []api.Message, callCount int) (any, error) {
+	h := nativeTextHistory{messages: messages}
+	if callCount == 0 {
+		return h, nil
+	}
+	e := newNativeToolEncoder()
+	h.arguments = make([]string, 0, callCount)
+	for i := range messages {
+		calls := messages[i].ToolCalls
+		if len(calls) == 0 {
+			continue
+		}
+		h.callBytes += len(`,"tool_calls":[]`)
+		for j := range calls {
+			tc := &calls[j]
+			args, err := e.callArguments(&tc.Function)
+			if err != nil {
+				return nil, err
+			}
+			h.arguments = append(h.arguments, args)
+			// Even a single file edit can dominate a request. Account for
+			// the second escaping of quotes and backslashes in its JSON.
+			h.callBytes += len(`{"id":"","index":0,"type":"function","function":{"name":"","arguments":""}},`) +
+				len(tc.ID) + len(tc.Function.Name) + len(args) + strings.Count(args, `"`) + strings.Count(args, `\`)
+		}
+	}
+	return h, nil
+}
 
 func (h nativeTextHistory) MarshalJSON() ([]byte, error) {
 	return h.appendMessages(nil), nil
@@ -25,9 +60,9 @@ func (h nativeTextHistory) withOptions(options []byte) (*bytes.Buffer, error) {
 	if !ok {
 		return nil, errors.New("missing native chat messages field")
 	}
-	size := len(h) * len(`{"content":"","role":""},`)
-	for i := range h {
-		m := &h[i]
+	size := len(h.messages) * len(`{"content":"","role":""},`)
+	for i := range h.messages {
+		m := &h.messages[i]
 		size += len(m.Content) + len(m.Role)
 		if m.Role == "assistant" && m.Thinking != "" {
 			size += len(`,"reasoning_content":""`) + len(m.Thinking)
@@ -40,7 +75,7 @@ func (h nativeTextHistory) withOptions(options []byte) (*bytes.Buffer, error) {
 		}
 	}
 	// Allow for line breaks and escaped quotes in source code.
-	wire := make([]byte, 0, len(options)+size+size/8)
+	wire := make([]byte, 0, len(options)+size+size/8+h.callBytes)
 	wire = append(wire, head...)
 	wire = append(wire, key...)
 	wire = h.appendMessages(wire)
@@ -50,8 +85,9 @@ func (h nativeTextHistory) withOptions(options []byte) (*bytes.Buffer, error) {
 
 func (h nativeTextHistory) appendMessages(dst []byte) []byte {
 	dst = append(dst, '[')
-	for i := range h {
-		m := &h[i]
+	args := h.arguments
+	for i := range h.messages {
+		m := &h.messages[i]
 		if i != 0 {
 			dst = append(dst, ',')
 		}
@@ -66,7 +102,33 @@ func (h nativeTextHistory) appendMessages(dst []byte) []byte {
 		if m.ToolCallID != "" {
 			dst = appendNativeText(append(dst, `,"tool_call_id":`...), m.ToolCallID)
 		}
+		if n := len(m.ToolCalls); n != 0 {
+			dst = appendNativeCalls(dst, m.ToolCalls, args[:n])
+			args = args[n:]
+		}
 		dst = append(dst, '}')
+	}
+	return append(dst, ']')
+}
+
+// Match llamaServerChatToolCall, including its optional ID, index zero,
+// and arguments encoded as a string rather than an embedded JSON object.
+func appendNativeCalls(dst []byte, calls []api.ToolCall, arguments []string) []byte {
+	dst = append(dst, `,"tool_calls":[`...)
+	for i := range calls {
+		if i != 0 {
+			dst = append(dst, ',')
+		}
+		tc := &calls[i]
+		dst = append(dst, '{')
+		if tc.ID != "" {
+			dst = appendNativeText(append(dst, `"id":`...), tc.ID)
+			dst = append(dst, ',')
+		}
+		dst = strconv.AppendInt(append(dst, `"index":`...), int64(tc.Function.Index), 10)
+		dst = appendNativeText(append(dst, `,"type":"function","function":{"name":`...), tc.Function.Name)
+		dst = appendNativeText(append(dst, `,"arguments":`...), arguments[i])
+		dst = append(dst, '}', '}')
 	}
 	return append(dst, ']')
 }
