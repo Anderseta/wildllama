@@ -79,6 +79,30 @@ func TestVideoCheckpointRejectsLinkBeforeQueueing(t *testing.T) {
 	require.FileExists(t, path+".original")
 }
 
+func TestVideoResumeDuplicateWithoutWorkerContext(t *testing.T) {
+	job := &imageJob{ID: "resumed", Kind: "video", Video: &imagegen.VideoOptions{}, Status: "queued", isResume: true}
+	v := &imageService{jobs: []*imageJob{job}}
+	check := func(want int) {
+		t.Helper()
+		status, result := v.resumeVideo(job.ID)
+		require.Equal(t, want, status)
+		require.Same(t, job, v.jobs[0])
+		require.Empty(t, v.queue)
+		if want == http.StatusAccepted {
+			require.NotSame(t, job, result["job"])
+			require.Equal(t, job.ID, result["job"].(*imageJob).ID)
+		}
+	}
+	check(http.StatusAccepted)
+	job.pauseRequested = true
+	check(http.StatusConflict)
+	job.pauseRequested = false
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	job.ctx = ctx
+	check(http.StatusConflict)
+}
+
 func TestVideoResumeCancellationDuringAdmission(t *testing.T) {
 	_, v, router, _, _ := newImageTestService(t)
 	v.workerStarted = true

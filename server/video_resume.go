@@ -84,7 +84,7 @@ func (s *Server) videoPauseHandler(c *gin.Context) {
 		if job.ID != c.Param("id") || job.Kind != "video" || job.HistoryCleared {
 			continue
 		}
-		if (job.Status == "running" || job.Status == "queued") && job.cancel != nil && job.VideoFile == nil && job.videoCheckpointPath() != "" && !job.pauseRequested && job.ctx.Err() == nil {
+		if (job.Status == "running" || job.Status == "queued") && job.cancel != nil && job.ctx != nil && job.VideoFile == nil && job.videoCheckpointPath() != "" && !job.pauseRequested && job.ctx.Err() == nil {
 			job.pauseRequested = true
 			job.cancel()
 			if job.Status == "queued" {
@@ -598,7 +598,9 @@ func (v *imageService) resumeVideoContext(ctx context.Context, id string) (int, 
 			return 409, gin.H{"error": "O Wildllama está encerrando."}
 		}
 		if !imageTerminal(job.Status) && job.isResume {
-			if job.ctx.Err() != nil {
+			// A repeated resume only returns the existing job. Like the
+			// queue snapshot, it can be read without a live worker context.
+			if job.pauseRequested || (job.ctx != nil && job.ctx.Err() != nil) {
 				return 409, gin.H{"error": "Aguarde a conclusão da pausa ou do cancelamento para retomar o vídeo."}
 			}
 			return 202, gin.H{"job": cloneImageJobLocked(job)}
