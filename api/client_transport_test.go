@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -309,6 +310,49 @@ func TestClientErrorFrameWithoutMessage(t *testing.T) {
 		})
 		if err == nil || strings.TrimSpace(err.Error()) == "" || len(frames) != 1 || frames[0].Message.Content != "first" || !body.closed {
 			t.Errorf("frame %s: err=%v frames=%+v closed=%t", frame, err, frames, body.closed)
+		}
+	}
+}
+
+func TestChatOperationFrameValidation(t *testing.T) {
+	const first = `{"message":{"role":"ASSISTANT","content":"first"}}`
+	for _, tc := range []struct {
+		frame, want string
+	}{
+		{`{"message":false,"done":true,"ErRoR":"busy"}`, "busy"},
+		{`{"done":true,"erro\u0072":"stopped"}`, "stopped"},
+		{`{"\u0065rror":1,"done":true}`, "invalid JSON response:"},
+		{`{"done":true}{}`, "invalid JSON response:"},
+		{`{"done":true,}`, "invalid JSON response:"},
+		{`{"done":true`, "invalid JSON response:"},
+		{`{"done":"true"}`, "json: cannot unmarshal"},
+		{`{"error":null,"message":{"content":"error"},"done":true}`, ""},
+		{`{"message":{"error":"nested"},"done":true}`, ""},
+		{`{"done":true}`, ""},
+	} {
+		body := &transportTestBody{reader: strings.NewReader(first + "\n" + tc.frame)}
+		var frames []ChatResponse
+		err := transportTestClient(200, body).Chat(t.Context(), &ChatRequest{}, func(r ChatResponse) error {
+			frames = append(frames, r)
+			return nil
+		})
+		if !body.closed || len(frames) == 0 || frames[0].Message.Role != "assistant" || frames[0].Message.Content != "first" {
+			t.Fatalf("%s: lost first message or body not closed", tc.frame)
+		}
+		if tc.want == "" {
+			if err != nil || len(frames) != 2 || !frames[1].Done || frames[1].Message.Role != "" {
+				t.Errorf("%s: frames=%+v, err=%v", tc.frame, frames, err)
+			}
+			continue
+		}
+		if len(frames) != 1 || err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+			t.Errorf("%s: frames=%v, err=%v, want %s", tc.frame, len(frames), err, tc.want)
+		}
+		if !json.Valid([]byte(tc.frame)) {
+			var syntax *json.SyntaxError
+			if !errors.As(err, &syntax) {
+				t.Errorf("%s: lost syntax error: %v", tc.frame, err)
+			}
 		}
 	}
 }
@@ -702,6 +746,37 @@ func BenchmarkClientTransport(b *testing.B) {
 		})
 	}
 	b.Run("discard-8MiB", func(b *testing.B) { benchmarkClientTransport(b, strings.Repeat("x", 8<<20), false) })
+}
+
+func BenchmarkClientTextOperation(b *testing.B) {
+	b.Setenv("OLLAMA_AUTH", "")
+	const token = `{"model":"local","created_at":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":"text"},"done":false}` + "\n"
+	const done = `{"done":true}` + "\n"
+	for _, tc := range []struct {
+		name, payload string
+		stream        bool
+	}{
+		{"chat-tokens", strings.Repeat(token, 256) + done, true},
+		{"generate-large", `{"response":"` + strings.Repeat("x", 1<<20) + `","done":true}`, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.payload)))
+			b.ReportAllocs()
+			for b.Loop() {
+				body := &transportTestBody{reader: strings.NewReader(tc.payload)}
+				client := transportTestClient(http.StatusOK, body)
+				var err error
+				if tc.stream {
+					err = client.Chat(b.Context(), &ChatRequest{}, func(ChatResponse) error { return nil })
+				} else {
+					err = client.Generate(b.Context(), &GenerateRequest{Stream: &tc.stream}, func(GenerateResponse) error { return nil })
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestOperationStreamInterruptedTail(t *testing.T) {

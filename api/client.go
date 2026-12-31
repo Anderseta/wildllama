@@ -436,8 +436,12 @@ func visitOperationFrame(frame []byte, fn func([]byte) error) error {
 		const previewLimit = 1024
 		return fmt.Errorf("expected a JSON object in response: %s", frame[:min(len(frame), previewLimit)])
 	}
-	if err := checkResultError(frame); err != nil {
-		return err
+	// Keep malformed frames out of raw callbacks, but decode a separate
+	// envelope only for possible server errors or syntax diagnostics.
+	if mayContainResultError(frame) || !json.Valid(frame) {
+		if err := checkResultError(frame); err != nil {
+			return err
+		}
 	}
 	return fn(frame)
 }

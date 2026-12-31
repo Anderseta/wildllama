@@ -13,7 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/buger/jsonparser"
 	"github.com/google/uuid"
 
 	"github.com/ollama/ollama/envconfig"
@@ -298,6 +300,10 @@ func (t *ToolCallFunctionArguments) String() string {
 }
 
 func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
+	if args, ok := scalarToolArguments(data); ok {
+		t.om = args
+		return nil
+	}
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		t.om = orderedmap.New[string, any]()
 		return json.Unmarshal(data, t.om)
@@ -338,6 +344,45 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 	}
 	t.om = args
 	return nil
+}
+
+// Most replayed calls have only scalar arguments. Read those directly from
+// the validated input so each call doesn't need a streaming decoder and a
+// second buffer as large as its biggest argument. Keep encoding/json for
+// nested values, Unicode replacement semantics and all error diagnostics.
+func scalarToolArguments(data []byte) (*orderedmap.Map[string, any], bool) {
+	if len(data) < 2 || data[0] != '{' || bytes.IndexByte(data[1:], '{') >= 0 || bytes.IndexByte(data, '[') >= 0 ||
+		bytes.Contains(data, []byte(`\u`)) || !utf8.Valid(data) || !json.Valid(data) {
+		return nil, false
+	}
+
+	args := orderedmap.New[string, any]()
+	err := jsonparser.ObjectEach(data, func(key, raw []byte, kind jsonparser.ValueType, _ int) error {
+		name := string(key)
+		if _, exists := args.Get(name); exists {
+			return jsonparser.MalformedObjectError
+		}
+		var value any
+		switch kind {
+		case jsonparser.String:
+			s, err := jsonparser.ParseString(raw)
+			if err != nil {
+				return err
+			}
+			value = s
+		case jsonparser.Number:
+			value = ToolArgumentNumbers(json.Number(raw))
+		case jsonparser.Boolean:
+			value = raw[0] == 't'
+		case jsonparser.Null:
+			value = nil
+		default:
+			return jsonparser.MalformedObjectError
+		}
+		args.Set(name, value)
+		return nil
+	})
+	return args, err == nil
 }
 
 // ToolArgumentNumbers normalizes values decoded with json.Decoder.UseNumber

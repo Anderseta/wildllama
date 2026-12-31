@@ -989,6 +989,56 @@ func TestToolCallFunctionArgumentsPrecision(t *testing.T) {
 	assert.Equal(t, 0.125, v)
 }
 
+func TestToolArgumentReplay(t *testing.T) {
+	for _, input := range []string{
+		`{"z":"héllo\t\"\\","a":null,"b":true,"c":false,"":""}`,
+		`{"seed":5232021495785965240,"n":18446744073709551615,"x":1e-400,"big":1e400,"id":0.123456789012345678901,"v":-0}`,
+		`{"q\"":"x\/y","path":"C:\\tmp\\","a\n":"line\nnext"}`,
+		`{"\u0061":"\ud800","s":"\ud83c\udf0d"}`,
+		"{\"x\":\"\xff\"}",
+		`{"cmd":"echo [1]","env":{"n":123},"items":[2,3]}`,
+		`{"q":false,"q":true}`, `{"q":null,"\u0071":true}`, `{"q":1}{}`, `{"q":01}`, `null`,
+	} {
+		var got, want ToolCallFunctionArguments
+		// Leading whitespace forces the streaming decoder used for general
+		// argument objects. The fast path must own its strings after return.
+		wire := []byte(input)
+		gotErr := got.UnmarshalJSON(wire)
+		clear(wire)
+		wantErr := want.UnmarshalJSON([]byte(" " + input))
+		if wantErr != nil {
+			require.EqualError(t, gotErr, wantErr.Error(), input)
+			continue
+		}
+		require.NoError(t, gotErr, input)
+		assert.Equal(t, want.ToMap(), got.ToMap(), input)
+		assert.Equal(t, want.String(), got.String(), input)
+	}
+}
+
+func BenchmarkChatToolReplay(b *testing.B) {
+	for _, tc := range []struct {
+		name, args string
+		count      int
+	}{
+		{"shell", `{"cmd":"ls -a ./","timeout":2500,"cwd":"project","flag":true}`, 256},
+		{"edit", `{"path":"foo","replacement":"` + strings.Repeat(`inserted text\n`, 1<<15) + `"}`, 1},
+	} {
+		msg := `{"role":"assistant","content":"","tool_calls":[{"function":{"index":0,"name":"` + tc.name + `","arguments":` + tc.args + `}}]}`
+		wire := []byte(`{"model":"example","messages":[` + strings.Repeat(msg+",", tc.count-1) + msg + `]}`)
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(wire)))
+			b.ReportAllocs()
+			for b.Loop() {
+				var req ChatRequest
+				if err := json.Unmarshal(wire, &req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestToolCallFunctionArguments_ComplexValues(t *testing.T) {
 	t.Run("nested objects preserve order", func(t *testing.T) {
 		jsonData := `{"outer":{"z":1,"a":2},"simple":"value"}`
