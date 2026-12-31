@@ -3036,6 +3036,7 @@ func streamResponse(c *gin.Context, ch chan any) {
 	c.Header("Content-Type", "application/x-ndjson")
 	ctx := c.Request.Context()
 	encoder := json.NewEncoder(c.Writer)
+	var textEncoder streamTextEncoder
 	// Preserve wrappers and their write/error behavior. Only a matching
 	// protocol adapter knows how to render its native frame directly.
 	var chatWriter interface{ WriteModelResponse(api.ChatResponse) error }
@@ -3123,6 +3124,10 @@ func streamResponse(c *gin.Context, ch chan any) {
 			}
 		}
 
+		if data := textEncoder.encode(val); data != nil {
+			_, err := c.Writer.Write(data)
+			return wroteFrame(err)
+		}
 		return wroteFrame(encoder.Encode(val))
 	})
 }
