@@ -21,6 +21,11 @@ const promptSearchThreshold = 8
 // eligible for binary search. Only reviewed templates remove whole,
 // independently delimited message blocks. Others need the linear fallback.
 func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts []bool) int {
+	var sizer promptSizer
+	return sizer.monotonicLimit(m, messages, native, starts)
+}
+
+func (sizer *promptSizer) monotonicLimit(m *Model, messages []api.Message, native bool, starts []bool) int {
 	if m == nil {
 		return -1
 	}
@@ -34,6 +39,7 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 		switch resolveRendererName(m) {
 		case "qwen3.8", "d3":
 			requireQuery = true
+			sizer.retainThinking = true
 		case "qwen3.5", "tev1":
 		default:
 			return -1
@@ -57,8 +63,13 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 	if len(messages) < 3 || lastQuery < 0 {
 		return -1
 	}
-	if native && !knownHistorySource(source, arch) {
-		return -1
+	if native {
+		if !knownHistorySource(source, arch) {
+			return -1
+		}
+		// Only inspect reviewed templates. Some read reasoning_content
+		// exclusively after the last query, outside the removable history.
+		sizer.retainThinking = strings.Contains(source, "preserve_thinking is undefined or preserve_thinking is true")
 	}
 	// The last query is present at every probe. Attachments on that query
 	// keep the same positions, numbering and media budget. Cutting earlier
@@ -254,7 +265,10 @@ func (s *promptArgumentSize) add(v any, depth int) {
 
 // Reuse one ordered-map visitor for the entire search. Text-only histories
 // and tools with no arguments need no scratch allocation.
-type promptSizer struct{ args *promptArgumentSize }
+type promptSizer struct {
+	args           *promptArgumentSize
+	retainThinking bool
+}
 
 // A call and its results are indivisible. Several medium payloads in one
 // group can therefore dominate even when no single message does.
@@ -269,6 +283,11 @@ func (s *promptSizer) groupWeight(messages []api.Message) int64 {
 			continue
 		}
 		size += int64(len(msg.Content)) + 48 // role and delimiters
+		// Only some templates replay reasoning from before the last query.
+		// A short visible answer can follow a much larger reasoning block.
+		if s.retainThinking && msg.Role == "assistant" {
+			size += int64(len(msg.Thinking))
+		}
 		for j := range msg.ToolCalls {
 			values := &msg.ToolCalls[j].Function.Arguments
 			if values.Len() == 0 {
@@ -299,14 +318,13 @@ func (s *promptSizer) groupWeight(messages []api.Message) int64 {
 // Interpolating by turn count alone then repeatedly sends the same file to
 // the tokenizer. Use text length only to choose a probe, never as a token
 // count. The two exact counts must still bracket the earliest fitting cut.
-func promptProbeHints(messages []api.Message, starts []int, high int) (dominant int, weights []int64, uniform bool) {
+func (sizer *promptSizer) probeHints(messages []api.Message, starts []int, high int) (dominant int, weights []int64, uniform bool) {
 	if high < 2 {
 		return -1, nil, false
 	}
 	var total, largest int64
 	smallest := int64(math.MaxInt64)
 	var index int
-	var sizer promptSizer
 	for i := range high {
 		size := sizer.groupWeight(messages[starts[i]:starts[i+1]])
 		total += size
@@ -334,6 +352,11 @@ func promptProbeHints(messages []api.Message, starts []int, high int) (dominant 
 }
 
 func fittingPromptStart(ctx context.Context, messages []api.Message, budget int, limit func([]bool) int, count func(int) (int, error)) (int, error) {
+	var sizer promptSizer
+	return sizer.fittingStart(ctx, messages, budget, limit, count)
+}
+
+func (sizer *promptSizer) fittingStart(ctx context.Context, messages []api.Message, budget int, limit func([]bool) int, count func(int) (int, error)) (int, error) {
 	if len(messages) == 0 || ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -375,7 +398,7 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 	next := 1
 	if monotonicLimit > 0 && len(starts) > 2 {
 		high := sort.Search(len(starts), func(i int) bool { return starts[i] > monotonicLimit }) - 1
-		group, weights, uniform := promptProbeHints(messages, starts, high)
+		group, weights, uniform := sizer.probeHints(messages, starts, high)
 		if high > 1 && (len(starts) >= promptSearchThreshold || group >= 0) {
 			low, lowTokens := 0, size
 			var highTokens int
