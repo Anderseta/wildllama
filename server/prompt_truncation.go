@@ -221,26 +221,44 @@ func checkStrictInputBudget(ctx context.Context, window, size int) error {
 // Interpolating by turn count alone then repeatedly sends the same file to
 // the tokenizer. Use text length only to choose a probe, never as a token
 // count. The two exact counts must still bracket the earliest fitting cut.
-func dominantPromptGroup(messages []api.Message, starts []int, low, high int) int {
+func promptProbeHints(messages []api.Message, starts []int, low, high int) (dominant int, weights []int64) {
 	if high-low < 32 {
-		return -1
+		return -1, nil
 	}
 	begin, end := starts[low], starts[high]
 	var total, largest int64
 	var index int
 	for i := begin; i < end; i++ {
+		if promptInstruction(messages[i].Role) {
+			continue // pinned instructions contribute equally to both counts
+		}
 		size := int64(len(messages[i].Content))
 		total += size + 48 // allow for the role and delimiters of short turns
 		if size > largest {
 			largest, index = size, i
 		}
 	}
-	if largest < 16<<10 || largest < total-total/4 {
-		return -1
+	if largest >= 16<<10 && largest >= total-total/4 {
+		// A tool result may not be a legal cut. Find its group, including
+		// the assistant call, rather than probing the result in isolation.
+		return low + sort.Search(high-low, func(i int) bool { return starts[low+i] > index }) - 1, nil
 	}
-	// A tool result may not be a legal cut. Find its group, including the
-	// assistant call, rather than probing the result in isolation.
-	return low + sort.Search(high-low, func(i int) bool { return starts[low+i] > index }) - 1
+	// Several large results separated by short turns skew interpolation by
+	// turn count. Index cumulative bytes at legal cuts only for skewed inputs.
+	if largest < 4096 || total < 32<<10 || largest < 4*(total/int64(high-low)) || high > 65536 {
+		return -1, nil
+	}
+	weights = make([]int64, high+1)
+	for group := low; group < high; group++ {
+		weight := weights[group]
+		for i := starts[group]; i < starts[group+1]; i++ {
+			if !promptInstruction(messages[i].Role) {
+				weight += int64(len(messages[i].Content)) + 48
+			}
+		}
+		weights[group+1] = weight
+	}
+	return -1, weights
 }
 
 func fittingPromptStart(ctx context.Context, messages []api.Message, budget int, limit func([]bool) int, count func(int) (int, error)) (int, error) {
@@ -301,7 +319,8 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 				return 0, err
 			}
 			if highTokens <= budget {
-				if group := dominantPromptGroup(messages, starts, low, high); group >= 0 {
+				group, weights := promptProbeHints(messages, starts, low, high)
+				if group >= 0 {
 					// Probe the smaller suffix first. If it is still too
 					// large, no need to send the file again at all.
 					for _, mid := range [...]int{group + 1, group} {
@@ -330,7 +349,19 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 					// Probe one boundary toward the midpoint. If the estimate
 					// lies just short of a cut near an endpoint, this can
 					// bracket it there rather than retaining the whole interval.
-					if offset < gap/2 {
+					if weights != nil {
+						target := float64(weights[high]-weights[low]) * fraction
+						offset = sort.Search(gap, func(i int) bool {
+							return float64(weights[low+i]-weights[low]) >= target
+						})
+						// If the estimate lands inside a large late group,
+						// try its near edge first. When that group is too
+						// expensive the very next probe can omit it without
+						// being clamped back to the middle of a long history.
+						if offset > gap/2 && offset > 1 && weights[low+offset]-weights[low+offset-1] >= 4096 {
+							offset--
+						}
+					} else if offset < gap/2 {
 						offset++
 					} else if offset > gap/2 {
 						offset--
