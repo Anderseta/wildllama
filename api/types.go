@@ -220,6 +220,12 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 		*m = plain
 		return nil
 	}
+	if len(b) >= 4096 {
+		if turn, ok := imageTurn(b); ok {
+			*m = turn
+			return nil
+		}
+	}
 	if turn, ok := replayStringTurn(b); ok {
 		*m = turn
 		return nil
