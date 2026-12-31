@@ -56,14 +56,59 @@ func TestEmbeddingSinglePrefix(t *testing.T) {
 		}
 	}
 	t.Run("reuse", func(t *testing.T) {
-		if r.decodes.Load() != 10 || r.vectors.Load() != 10 {
-			t.Fatalf("want 3 + 2 distinct prefixes per request, got %d decodes and %d vectors", r.decodes.Load(), r.vectors.Load())
+		if r.decodes.Load() != 6 || r.vectors.Load() != 6 {
+			t.Fatalf("want 3 distinct prefixes per request, got %d decodes and %d vectors", r.decodes.Load(), r.vectors.Load())
 		}
 	})
 	truncate := false
 	res := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: "embedding-window", Input: texts, Truncate: &truncate})
 	if res.Code != http.StatusBadRequest {
 		t.Fatalf("truncate=false: %d %s", res.Code, res.Body)
+	}
+}
+
+func TestEmbeddingSingleWindowReuse(t *testing.T) {
+	r := &singlePrefixRunner{}
+	r.contextLength = 258
+	s := embeddingWindowServer(t, r)
+	texts := prefixWindowInputs(32, 4)
+	// Equal lengths, first, middle and last IDs are insufficient. One
+	// difference before the cutoff must still reach the runner.
+	texts[9] = texts[9][:200] + "X" + texts[9][201:]
+	texts[18] = texts[18][:256] // fits exactly, preserve the raw input
+	resp := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: "embedding-window", Input: texts})
+	var out api.EmbedResponse
+	if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &out) != nil || len(out.Embeddings) != 32 || out.PromptEvalCount != 32*256 {
+		t.Fatalf("response %d %s", resp.Code, resp.Body)
+	}
+	if r.decodes.Load() != 5 || r.vectors.Load() != 6 {
+		t.Fatalf("decodes=%d vectors=%d", r.decodes.Load(), r.vectors.Load())
+	}
+	for i, v := range out.Embeddings {
+		if len(v) != 2 || math.Abs(float64(v[0]/v[1])-float64(texts[i][128])) > 1e-4 {
+			t.Fatalf("row %d: %v", i, v)
+		}
+	}
+}
+
+func TestEmbeddingHotPrefixBudget(t *testing.T) {
+	var h embeddingHotPrefixes
+	ids := make([]int, 4096)
+	for i := range 24 {
+		ids[1] = i
+		h.admit(ids, i, len(ids))
+	}
+	h.admit(make([]int, 16385), 24, 16385)
+	var total int
+	for _, entry := range h.entries {
+		total += cap(entry.ids)
+	}
+	if total > 16384 {
+		t.Fatalf("retained %d IDs", total)
+	}
+	ids[1] = 21
+	if row, ok := h.lookup(ids); !ok || row != 21 {
+		t.Fatalf("stored prefix changed with tokenizer scratch: %d %v", row, ok)
 	}
 }
 

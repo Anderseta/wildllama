@@ -22,14 +22,19 @@ type embeddingInput struct {
 }
 
 // Different inputs can have identical retained tokens after truncation.
-// Borrow a few recent prefixes from the current sequential tokenizer window
-// only. Individual workers and physical-limit retries use a nil window.
+// Borrow IDs only from the current sequential tokenizer window. Keep four
+// recent results inline and a bounded overflow for interleaved documents.
+// Individual workers and physical-limit retries use a nil window.
+type embeddingPrefix struct {
+	ids  []int
+	text string
+}
+
 type embeddingPrefixWindow struct {
-	recent [4]struct {
-		ids  []int
-		text string
-	}
-	next int
+	recent [4]embeddingPrefix
+	next   int
+	older  []embeddingPrefix
+	bytes  int
 }
 
 func (w *embeddingPrefixWindow) detokenize(ctx context.Context, r llm.LlamaServer, ids []int) (string, error) {
@@ -41,12 +46,69 @@ func (w *embeddingPrefixWindow) detokenize(ctx context.Context, r llm.LlamaServe
 			return prefix.text, nil
 		}
 	}
+	for _, prefix := range w.older {
+		if len(prefix.ids) == len(ids) && prefix.ids[len(ids)-1] == ids[len(ids)-1] &&
+			prefix.ids[len(ids)/2] == ids[len(ids)/2] && slices.Equal(prefix.ids, ids) {
+			return prefix.text, nil
+		}
+	}
 	text, err := r.Detokenize(ctx, ids)
 	if err == nil {
-		w.recent[w.next].ids, w.recent[w.next].text = ids, text
+		// The rows themselves are already live until releaseTokens. Bound
+		// both the extra text retained and the worst-case comparison work.
+		old := w.recent[w.next]
+		const olderLimit = 64 - len(w.recent)
+		if len(old.ids) > 0 && len(w.older) < olderLimit && len(old.ids) <= 8192 && len(old.text) <= (256<<10)-w.bytes {
+			if w.older == nil {
+				w.older = make([]embeddingPrefix, 0, olderLimit)
+			}
+			w.older = append(w.older, old)
+			w.bytes += len(old.text)
+		}
+		w.recent[w.next] = embeddingPrefix{ids, text}
 		w.next = (w.next + 1) % len(w.recent)
 	}
 	return text, err
+}
+
+// Single-slot workers can overlap tokenizer windows. Admit only prefixes
+// already repeated in a window. Copy just the retained IDs so the tokenizer's
+// shared backing array can be released. Each entry points at a source row,
+// never a vector being written by a worker.
+type embeddingHotPrefixes struct {
+	entries [8]struct {
+		ids []int
+		row int
+	}
+	next int
+}
+
+func (h *embeddingHotPrefixes) lookup(ids []int) (int, bool) {
+	if h.entries[0].ids == nil {
+		return 0, false
+	}
+	for _, entry := range h.entries {
+		if len(entry.ids) != 0 && slices.Equal(entry.ids, ids) {
+			return entry.row, true
+		}
+	}
+	return 0, false
+}
+
+func (h *embeddingHotPrefixes) admit(ids []int, row, limit int) {
+	// At most 16K IDs per request. The model limit bounds every prefix
+	// even when BOS or EOS change the effective size by a token.
+	if len(ids) == 0 || len(ids) > limit || limit > 16<<10 {
+		return
+	}
+	entry := &h.entries[h.next]
+	if cap(entry.ids) < len(ids) {
+		entry.ids = make([]int, len(ids))
+	}
+	entry.ids = entry.ids[:len(ids)]
+	copy(entry.ids, ids)
+	entry.row = row
+	h.next = (h.next + 1) % min(len(h.entries), (16<<10)/limit)
 }
 
 // A runner can report an allocation failure as 413. Repacking the same
@@ -155,6 +217,7 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 		})
 	}
 	var pending [window]int
+	var hot embeddingHotPrefixes
 	var texts []string
 	var textBytes int
 	flush := func() error {
@@ -183,7 +246,7 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 		}
 		// Only truncated texts go through Detokenize. Equal token IDs do
 		// not imply identical raw strings for inputs that fit. Match before
-		// handing any rows to workers and retain no IDs across windows.
+		// handing any rows to workers. Never retain the original arrays.
 		if policy.truncate && len(rows) > 1 {
 			var prefixes [window][]int
 			for j, ids := range rows {
@@ -192,9 +255,16 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 					continue
 				}
 				prefixes[j] = ids[:n]
+				if source, found := hot.lookup(prefixes[j]); found {
+					reuse(source, pending[j])
+					continue
+				}
 				for k, prev := range prefixes[:j] {
 					if slices.Equal(prev, prefixes[j]) {
 						reuse(pending[k], pending[j])
+						if pending[len(rows)-1]+1 < len(inputs) {
+							hot.admit(prev, pending[k], policy.contextLimit)
+						}
 						break
 					}
 				}

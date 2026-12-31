@@ -106,6 +106,18 @@ func TestEmbeddingPrefixWindow(t *testing.T) {
 	})
 }
 
+func TestEmbeddingWidePrefixWindow(t *testing.T) {
+	r := &prefixWindowRunner{mockLlm: mockLlm{contextLength: 258}}
+	s := embeddingWindowServer(t, r)
+	texts := prefixWindowInputs(64, 12)
+	texts[32] = texts[32][:99] + "X" + texts[32][100:]
+	res := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: "embedding-window", Input: texts})
+	var out api.EmbedResponse
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &out) != nil || len(out.Embeddings) != 64 || out.PromptEvalCount != 13*256 || r.calls != 13 {
+		t.Fatalf("detokenizations=%d status=%d %s", r.calls, res.Code, res.Body)
+	}
+}
+
 func BenchmarkEmbeddingPrefixWindow(b *testing.B) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.DiscardHandler))
@@ -114,7 +126,7 @@ func BenchmarkEmbeddingPrefixWindow(b *testing.B) {
 		name            string
 		distinct, limit int
 	}{
-		{"shared", 1, 258}, {"interleaved", 4, 258}, {"distinct", 64, 258}, {"fits", 64, 512},
+		{"shared", 1, 258}, {"interleaved", 4, 258}, {"wide", 12, 258}, {"distinct", 64, 258}, {"fits", 64, 512},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			r := &prefixWindowRunner{mockLlm: mockLlm{contextLength: tc.limit}}
