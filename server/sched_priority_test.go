@@ -81,6 +81,110 @@ func TestSchedulerPriorityBoundedCompatibleGrouping(t *testing.T) {
 	require.Same(t, oldest, queue.take(now, resident), "an aged request may not be bypassed for cache affinity")
 }
 
+func TestSchedulerPriorityAfterCancellationsAndArrivals(t *testing.T) {
+	s := &Scheduler{pendingReqCh: make(chan *LlmRequest, 8)}
+	queue := &pendingModelQueue{}
+	defer s.discardPendingQueue(queue)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	now := time.Now()
+	add := func(ctx context.Context, name string, background bool, at time.Time) *LlmRequest {
+		req := priorityFixture(ctx, name, background, at)
+		require.True(t, s.reservePendingSlot(req))
+		s.pendingReqCh <- req
+		return req
+	}
+	pop := func(want *LlmRequest) {
+		t.Helper()
+		require.Same(t, want, s.nextPendingRequest(t.Context(), queue))
+		require.Equal(t, s.pendingOwned.Load(), s.pendingBacklog.Load())
+	}
+	a := add(t.Context(), "chat", false, now)
+	add(ctx, "cancelled", true, now)
+	b := add(t.Context(), "chat", false, now)
+	c := add(t.Context(), "chat", false, now)
+	pop(a)
+	cancel()
+	pop(b)
+	require.Equal(t, int64(1), s.pendingOwned.Load())
+	aged := add(t.Context(), "index", true, now.Add(-pendingAgingTime))
+	d := add(t.Context(), "index", true, now)
+	pop(aged)
+	pop(c)
+	e := add(t.Context(), "index", true, now)
+	f := add(t.Context(), "chat", false, now)
+	pop(f)
+	pop(d)
+	pop(e)
+	require.Zero(t, s.pendingOwned.Load())
+}
+
+func TestSchedulerPriorityHeadIsConfigurationFence(t *testing.T) {
+	now := time.Now()
+	resident := &loadedRunnerSnapshot{byKey: map[string]*runnerRef{"A": {}}}
+	first := priorityFixture(t.Context(), "A", false, now)
+	changed := priorityFixture(t.Context(), "A", false, now)
+	changed.opts.NumCtx *= 2
+	queue := &pendingModelQueue{previous: modelAffinity(first)}
+	queue.add(changed, now)
+	queue.add(first, now)
+	require.Same(t, changed, queue.take(now, resident))
+	require.Same(t, first, queue.take(now, resident))
+}
+
+// Measure dispatch after a load, with distinct waiting callers and profiles.
+// Admission and actual runner health/placement checks run outside this path.
+func BenchmarkSchedulerPendingDispatch(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		depth int
+		mixed bool
+	}{
+		{"one", 1, false},
+		{"chat", 32, false},
+		{"mixed", 32, true},
+		{"backlog", 128, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := b.Context()
+			s := &Scheduler{pendingReqCh: make(chan *LlmRequest, tc.depth)}
+			s.loadedSnapshot.Store(&loadedRunnerSnapshot{byKey: map[string]*runnerRef{"A": {}, "B": {}}})
+			queue := &pendingModelQueue{requests: make([]*LlmRequest, 0, tc.depth)}
+			waiting := make([]*LlmRequest, tc.depth)
+			for i := range waiting {
+				caller, cancel := context.WithCancel(ctx)
+				b.Cleanup(cancel)
+				background := tc.mixed && i%3 == 0
+				name := "A"
+				if tc.mixed && i%2 == 0 {
+					name = "B"
+				}
+				req := priorityFixture(caller, name, background, time.Now())
+				req.modelKey = name
+				req.opts.RunnerEnv = map[string]string{
+					"LLAMA_ARG_FLASH_ATTN": "on", "OLLAMA_NUM_PARALLEL": "1",
+					"WILDLLAMA_MOE_FILE_EXPERTS": "warm", "WILDLLAMA_MOE_PINNED_ROUTE": "1",
+					"WILDLLAMA_KV_CACHE_PAGING": "1", "WILDLLAMA_FP8_KV": "1",
+					"WILDLLAMA_MTP_SELECTIVE_CATCHUP": "1", "WILDLLAMA_MTP_BLOCK_VERIFY": "1",
+				}
+				waiting[i] = req
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, req := range waiting {
+					if !s.reservePendingSlot(req) {
+						b.Fatal("no pending slot")
+					}
+					s.pendingReqCh <- req
+				}
+				for range waiting {
+					queue.previous = modelAffinity(s.nextPendingRequest(ctx, queue))
+				}
+			}
+		})
+	}
+}
+
 func TestSchedulerPriorityAdmittedKeys(t *testing.T) {
 	for _, tc := range []struct {
 		name, key       string

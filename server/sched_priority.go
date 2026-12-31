@@ -19,6 +19,7 @@ const (
 // loading is not preempted and each request retains its own context/result pair.
 type pendingModelQueue struct {
 	requests         []*LlmRequest
+	backgroundCount  int
 	interactiveBurst int
 	groupedOvertakes int
 	previous         pendingModelAffinity
@@ -108,6 +109,7 @@ func (s *Scheduler) discardPendingQueue(queue *pendingModelQueue) {
 		s.rejectPendingRequest(req, context.Canceled)
 	}
 	queue.requests = nil
+	queue.backgroundCount = 0
 	s.pendingBacklog.Store(0)
 	// The listener/request contexts shut down with the scheduler. Release any
 	// arrivals already accepted while the active request was being cancelled.
@@ -151,17 +153,24 @@ func (s *Scheduler) collectPending(queue *pendingModelQueue) bool {
 		default:
 		}
 	}
-	kept := queue.requests[:0]
-	for _, req := range queue.requests {
+	kept := 0
+	for i, req := range queue.requests {
 		if req.ctx.Err() != nil {
 			s.releasePendingSlot(req)
-		} else {
-			kept = append(kept, req)
+			if req.background {
+				queue.backgroundCount--
+			}
+			continue
 		}
+		// Most passes have no cancellations. Avoid rewriting the live prefix.
+		if i != kept {
+			queue.requests[kept] = req
+		}
+		kept++
 	}
-	clear(queue.requests[len(kept):])
-	queue.requests = kept
-	s.pendingBacklog.Store(int64(len(kept)))
+	clear(queue.requests[kept:])
+	queue.requests = queue.requests[:kept]
+	s.pendingBacklog.Store(int64(kept))
 	return true
 }
 
@@ -206,34 +215,46 @@ func (queue *pendingModelQueue) add(req *LlmRequest, now time.Time) {
 	if req.queuedAt.IsZero() {
 		req.queuedAt = now
 	}
+	if req.background {
+		queue.backgroundCount++
+	}
 	queue.requests = append(queue.requests, req)
 }
 
+func (queue *pendingModelQueue) priorityHead(now time.Time) int {
+	// Bursts waiting for one model usually have a single priority. Don't scan
+	// the entire remaining queue for an absent class on every dispatch.
+	if queue.backgroundCount == 0 || queue.backgroundCount == len(queue.requests) {
+		return 0
+	}
+	headBackground := queue.requests[0].background
+	for i := 1; i < len(queue.requests); i++ {
+		if queue.requests[i].background == headBackground {
+			continue
+		}
+		interactive, background := 0, i
+		if headBackground {
+			interactive, background = i, 0
+		}
+		if queue.interactiveBurst >= pendingInteractiveBurst || queue.interactiveBurst > 0 && now.Sub(queue.requests[background].queuedAt) >= pendingAgingTime {
+			return background
+		}
+		return interactive
+	}
+	return 0
+}
+
 func (queue *pendingModelQueue) take(now time.Time, resident *loadedRunnerSnapshot) *LlmRequest {
-	interactive, background, agedBackground := -1, -1, false
-	for i, req := range queue.requests {
-		if req.background {
-			if background < 0 {
-				background = i
-				agedBackground = now.Sub(req.queuedAt) >= pendingAgingTime
-			}
-		} else if interactive < 0 {
-			interactive = i
-		}
-		if background >= 0 && interactive >= 0 {
-			break
-		}
-	}
-	selected := interactive
-	if background >= 0 && (interactive < 0 || queue.interactiveBurst >= pendingInteractiveBurst || agedBackground && queue.interactiveBurst > 0) {
-		selected = background
-	}
+	selected := queue.priorityHead(now)
 	oldest := queue.requests[selected]
 	// At most one compatible request can pass the oldest same-priority item,
 	// only while the previous model is still resident and the oldest is fresh.
 	// A queued configuration change for that same model is an ordering fence.
-	if queue.previous.key != "" && queue.groupedOvertakes < pendingGroupingOvertakes && now.Sub(oldest.queuedAt) < pendingAgingTime && resident != nil && resident.byKey[queue.previous.key] != nil {
-		for i := selected; i < len(queue.requests); i++ {
+	// If the oldest already has that key, it wins regardless of its options.
+	// The actual runner still checks the selected request before reuse.
+	if selected+1 < len(queue.requests) && queue.previous.key != "" && queue.groupedOvertakes < pendingGroupingOvertakes &&
+		oldest.routingKey() != queue.previous.key && now.Sub(oldest.queuedAt) < pendingAgingTime && resident != nil && resident.byKey[queue.previous.key] != nil {
+		for i := selected + 1; i < len(queue.requests); i++ {
 			candidate := queue.requests[i]
 			if candidate.background != oldest.background {
 				continue
@@ -256,6 +277,7 @@ func (queue *pendingModelQueue) take(now time.Time, resident *loadedRunnerSnapsh
 	queue.requests[len(queue.requests)-1] = nil
 	queue.requests = queue.requests[:len(queue.requests)-1]
 	if req.background {
+		queue.backgroundCount--
 		queue.interactiveBurst = 0
 	} else {
 		queue.interactiveBurst = min(pendingInteractiveBurst, queue.interactiveBurst+1)
