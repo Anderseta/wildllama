@@ -9,6 +9,8 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/filesnapshot"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 )
 
@@ -30,7 +32,35 @@ func sameProfileDraft(a, b *profileDraftBinding) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.file.Size() == b.file.Size() && a.file.ModTime().Equal(b.file.ModTime()) && os.SameFile(a.file, b.file)
+	return filesnapshot.Same(a.file, b.file)
+}
+
+func sameLoopAdapter(a, b os.FileInfo) bool {
+	return a == nil && b == nil || filesnapshot.Same(a, b)
+}
+
+// Managed sidecars can be replaced without changing the manifest or any
+// option. Check them again after native startup, outside the scheduler lock.
+func (req *LlmRequest) checkStartupSidecars() error {
+	if req.loopAdapter != nil {
+		current, err := llm.Qwen4LoopFile()
+		if err != nil {
+			return fmt.Errorf("Looped T3 adapter: %w", err)
+		}
+		if !sameLoopAdapter(req.loopAdapter, current) {
+			return errors.New("Looped T3 adapter changed while loading the model, retry the request")
+		}
+	}
+	if bound := req.model.profileDraft; bound != nil {
+		current, err := filesnapshot.Stat(req.model.DraftPath)
+		if err != nil {
+			return fmt.Errorf("profile draft: %w", err)
+		}
+		if !filesnapshot.Same(bound.file, current) {
+			return errors.New("profile draft changed while loading the model, retry the request")
+		}
+	}
+	return nil
 }
 
 // resolveProfileDrafter selects an independently installed local sidecar without
@@ -60,12 +90,7 @@ func resolveProfileDrafter(m *Model, opts api.Options) (*Model, error) {
 	}
 	// Windows may lazily resolve a path-based FileInfo's file ID. Capture it
 	// from a handle now so a later replacement at the same path is detectable.
-	f, err := os.Open(binding)
-	if err != nil {
-		return nil, err
-	}
-	info, err = f.Stat()
-	f.Close()
+	info, err = filesnapshot.Capture(binding, info)
 	if err != nil {
 		return nil, err
 	}

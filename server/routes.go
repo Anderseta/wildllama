@@ -269,7 +269,7 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	// 	}
 	// }
 
-	if slices.Contains(m.Config.ModelFamilies, "mllama") && len(m.ProjectorPaths) > 0 {
+	if m.hasFamily("mllama") && len(m.ProjectorPaths) > 0 {
 		return nil, nil, nil, fmt.Errorf("'llama3.2-vision' is no longer compatible with your version of Ollama and has been replaced by a newer version. To re-download, run 'ollama pull llama3.2-vision'")
 	}
 
@@ -563,7 +563,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
-	if slices.Contains(m.Config.ModelFamilies, "mllama") && len(req.Images) > 1 {
+	if m.hasFamily("mllama") && len(req.Images) > 1 {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "this model only supports one image while more than one image requested"})
 		return
 	}
@@ -3228,13 +3228,7 @@ func (s *Server) PsHandler(c *gin.Context) {
 		if normalized, err := normalizeRunner(runner); err == nil && normalized != "" {
 			runner = normalized
 		}
-		modelDetails := api.ModelDetails{
-			Format:            m.Config.ModelFormat,
-			Family:            m.Config.ModelFamily,
-			Families:          m.Config.ModelFamilies,
-			ParameterSize:     m.Config.ModelType,
-			QuantizationLevel: m.Config.FileType,
-		}
+		modelDetails := modelDetailsFor(m, m.Config, runner)
 
 		contextLength := v.contextLength
 		if slices.Contains(m.Config.Capabilities, "speech") {

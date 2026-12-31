@@ -111,6 +111,18 @@ func (m *Model) isGGUF() bool {
 	return m.Config.ModelFormat == "" || m.Config.ModelFormat == "gguf"
 }
 
+func (m *Model) hasFamily(family string) bool {
+	return m.Config.ModelFamily == family || slices.Contains(m.Config.ModelFamilies, family) ||
+		m.metadata.String("general.architecture") == family
+}
+
+func (m *Model) inlineProjector() string {
+	if len(m.ProjectorPaths) > 0 || m.ModelPath == "" || !m.isGGUF() || m.metadata.Int("vision.block_count") <= 0 {
+		return ""
+	}
+	return llm.InlineVisionProjectorType(m.metadata.String("general.architecture"))
+}
+
 func (m *Model) modelPaths() []string {
 	if m == nil || m.ModelPath == "" {
 		return nil
@@ -449,10 +461,8 @@ func (m *Model) projectorCapabilities(capabilities []model.Capability) []model.C
 	if m.hasVisionProjector() {
 		capabilities = appendCapability(capabilities, model.CapabilityVision)
 	}
-	for _, md := range m.projectorMetadata {
-		if projectorHasAudio(md) && !projectorSuppressesAudioCapability(md) {
-			capabilities = appendCapability(capabilities, model.CapabilityAudio)
-		}
+	if md := m.activeProjector(); projectorHasAudio(md) && !projectorSuppressesAudioCapability(md) {
+		capabilities = appendCapability(capabilities, model.CapabilityAudio)
 	}
 
 	return capabilities
@@ -566,27 +576,26 @@ func projectorFlag(md ggufMetadata, key string) (bool, bool) {
 	return b, ok
 }
 
+// The native launcher, memory estimator and /api/show all use only the
+// first projector, even for older manifests that list more than one.
+func (m *Model) activeProjector() ggufMetadata {
+	if len(m.projectorMetadata) > 0 {
+		return m.projectorMetadata[0]
+	}
+	return ggufMetadata{}
+}
+
 func (m *Model) hasVisionProjector() bool {
 	if len(m.ProjectorPaths) == 0 {
 		return false
 	}
+	md := m.activeProjector()
+	if vision, declared := projectorFlag(md, "has_vision_encoder"); declared {
+		return vision
+	}
 	// Retain the legacy default for projectors without modality metadata.
-	if len(m.projectorMetadata) < len(m.ProjectorPaths) {
-		return true
-	}
-	for _, md := range m.projectorMetadata {
-		if vision, declared := projectorFlag(md, "has_vision_encoder"); declared {
-			if vision {
-				return true
-			}
-			continue
-		}
-		if md.Int("vision.block_count") > 0 || md.String("vision.projector_type") != "" || !projectorHasAudio(md) {
-			return true
-		}
-	}
-
-	return false
+	return md.Int("vision.block_count") > 0 || md.String("vision.projector_type") != "" ||
+		md.String("projector_type") == "gemma3nv" || !projectorHasAudio(md)
 }
 
 func projectorHasAudio(md ggufMetadata) bool {
@@ -597,12 +606,7 @@ func projectorHasAudio(md ggufMetadata) bool {
 }
 
 func projectorSuppressesAudioCapability(md ggufMetadata) bool {
-	switch md.String("vision.projector_type") {
-	case "gemma3nv":
-		return true
-	}
-
-	return false
+	return md.String("vision.projector_type") == "gemma3nv" || md.String("projector_type") == "gemma3nv"
 }
 
 var capabilityErrors = map[model.Capability]error{
@@ -933,6 +937,9 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 			m.AdapterPaths = append(m.AdapterPaths, filename)
 		case "application/vnd.ollama.image.projector":
 			m.ProjectorPaths = append(m.ProjectorPaths, filename)
+			if len(m.ProjectorPaths) > 1 {
+				continue
+			}
 			if md, err := readGGUFMetadata(layer.Digest); err != nil {
 				if catalogOnly && m.isGGUF() && m.Config.RemoteHost == "" {
 					return nil, fmt.Errorf("projector metadata: %w", err)

@@ -21,7 +21,7 @@ type chatMediaBudget struct {
 
 func estimateChatMedia(ctx context.Context, m *Model, messages []api.Message, legacy bool, opts *api.Options) (chatMediaBudget, error) {
 	var budget chatMediaBudget
-	if m == nil || len(m.ProjectorPaths) == 0 {
+	if m == nil || len(m.ProjectorPaths) == 0 && m.inlineProjector() == "" {
 		return budget, nil
 	}
 	minimum := llm.QwenVisionMinTokens(m.metadata.String("general.architecture"), opts)
@@ -38,7 +38,7 @@ func estimateChatMedia(ctx context.Context, m *Model, messages []api.Message, le
 				return chatMediaBudget{}, err
 			}
 			cost := 768 // Legacy templates without projector metadata.
-			if !legacy || len(m.projectorMetadata) > 0 {
+			if !legacy || len(m.projectorMetadata) > 0 || len(m.ProjectorPaths) == 0 {
 				config, _, err := image.DecodeConfig(io.LimitReader(bytes.NewReader(data), 128<<10))
 				if err != nil {
 					config = image.Config{}
@@ -62,22 +62,22 @@ func (budget chatMediaBudget) at(start int) int {
 }
 
 func projectorImageTokens(m *Model, width, height, minTokens int) int {
-	var metadata ggufMetadata
-	for _, candidate := range m.projectorMetadata {
-		if candidate.Valid("vision.image_size") || candidate.Valid("vision.patch_size") || candidate.Valid("projector_type") || candidate.Valid("vision.projector_type") {
-			metadata = candidate
-			break
-		}
-	}
+	metadata := m.activeProjector()
 	projector := strings.ToLower(metadata.String("projector_type"))
 	if projector == "" {
 		projector = strings.ToLower(metadata.String("vision.projector_type"))
+	}
+	if embedded := m.inlineProjector(); embedded != "" {
+		metadata, projector = m.metadata, embedded
 	}
 	patch := int(metadata.Int("vision.patch_size"))
 	if patch <= 0 {
 		patch = 14
 	}
 	merge := int(metadata.Int("vision.spatial_merge_size"))
+	if merge <= 0 && projector == "pixtral" {
+		merge = int(metadata.Int("spatial_merge_size"))
+	}
 	if merge <= 0 {
 		merge = int(metadata.Int("vision.projector.scale_factor"))
 	}

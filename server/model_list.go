@@ -133,6 +133,17 @@ func modelDetailsFor(m *Model, cfg model.ConfigV2, runner string) api.ModelDetai
 	}
 	details.ParentModel = m.ParentModel
 	if m.ModelPath != "" && m.isGGUF() {
+		if arch := m.metadata.String("general.architecture"); arch != "" {
+			if details.Family == "" {
+				details.Family = arch
+			}
+			if len(details.Families) == 0 {
+				details.Families = []string{details.Family}
+			}
+			if details.Format == "" {
+				details.Format = manifest.FormatGGUF
+			}
+		}
 		if n := m.metadata.Int("context_length"); details.ContextLength == 0 && n > 0 && n <= math.MaxInt {
 			details.ContextLength = int(n)
 		}

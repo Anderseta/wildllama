@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"os"
 	"slices"
 	"time"
 
@@ -29,6 +30,7 @@ type pendingModelAffinity struct {
 	key, runner, draftPath                              string
 	adapterPaths, projectorPaths, draftShardPaths       []string
 	profileDraft                                        *profileDraftBinding
+	loopAdapter                                         os.FileInfo
 	options                                             api.Runner
 	numCtxAuto, numBatchAuto, useMMapAuto, contextShift bool
 	disableJinja                                        bool
@@ -47,6 +49,7 @@ func modelAffinity(req *LlmRequest) pendingModelAffinity {
 	}
 	return pendingModelAffinity{
 		key: schedulerModelKey(m), runner: m.Runner, draftPath: m.DraftPath, profileDraft: draft,
+		loopAdapter:  req.loopAdapter,
 		adapterPaths: m.AdapterPaths, projectorPaths: m.ProjectorPaths, draftShardPaths: m.DraftShardPaths,
 		options: req.opts.Runner, numCtxAuto: req.numCtxAuto, numBatchAuto: req.numBatchAuto,
 		useMMapAuto: req.useMMapAuto, contextShift: req.contextShift, disableJinja: req.disableJinja,
@@ -267,5 +270,6 @@ func (first *pendingModelAffinity) compatibleOptions(next *LlmRequest) bool {
 		first.draftPath == next.model.DraftPath &&
 		slices.Equal(first.draftShardPaths, next.model.DraftShardPaths) &&
 		sameProfileDraft(first.profileDraft, next.model.profileDraft) &&
+		sameLoopAdapter(first.loopAdapter, next.loopAdapter) &&
 		next.canReuseSettings(first.options, 0, first.numCtxAuto, first.numBatchAuto, first.useMMapAuto)
 }

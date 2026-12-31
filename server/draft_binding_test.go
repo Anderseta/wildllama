@@ -47,6 +47,10 @@ func TestResidentDrafterDoesNotBecomeManifestDefault(t *testing.T) {
 		}
 	}
 	same, err := resolveProfileDrafter(bound, opts)
+	pending := &LlmRequest{model: bound, opts: opts}
+	if err := pending.checkStartupSidecars(); err != nil {
+		t.Fatal(err)
+	}
 	if err != nil || !r.matchesRequestLocked(&LlmRequest{model: same, opts: opts}) {
 		t.Fatal("unchanged binding should be reused", err)
 	}
@@ -54,6 +58,9 @@ func TestResidentDrafterDoesNotBecomeManifestDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	changed, err := resolveProfileDrafter(bound, opts)
+	if pending.checkStartupSidecars() == nil {
+		t.Error("published a runner after its draft was replaced during startup")
+	}
 	if err != nil || r.matchesRequestLocked(&LlmRequest{model: changed, opts: opts}) {
 		t.Error("reused weights after draft was updated in place", err)
 	}

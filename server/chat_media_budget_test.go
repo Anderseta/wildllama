@@ -11,6 +11,8 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/types/model"
+	"github.com/stretchr/testify/require"
 )
 
 func projectorModel(kind string, values map[string]int) *Model {
@@ -40,6 +42,58 @@ func TestProjectorImageBudgetUsesDimensionsAndModel(t *testing.T) {
 	if value := projectorImageTokens(unknown, 0, 0, 0); value < 4096 {
 		t.Fatalf("unknown budget = %d", value)
 	}
+}
+
+func TestProjectorEmbeddedVisionUsesInputBudgetAndNoShift(t *testing.T) {
+	var pngData bytes.Buffer
+	require.NoError(t, png.Encode(&pngData, image.NewRGBA(image.Rect(0, 0, 256, 256))))
+	messages := []api.Message{{Role: "user", Images: []api.ImageData{pngData.Bytes()}}, {Role: "user", Content: "next"}}
+	for _, tc := range []struct {
+		arch string
+		want int
+	}{
+		{"qwen35moe", 66}, {"qwen3vl", 1026}, {"gemma3", 256}, {"gemma4", 72}, {"unsupported", 0},
+	} {
+		t.Run(tc.arch, func(t *testing.T) {
+			md := ggufMetadata{KV: map[string]any{
+				"general.architecture":          tc.arch,
+				tc.arch + ".vision.block_count": json.Number("1"),
+				tc.arch + ".vision.image_size":  json.Number("1024"),
+				tc.arch + ".vision.patch_size":  json.Number("16"),
+			}}
+			m := &Model{ModelPath: "inline.gguf", metadata: md}
+			for _, legacy := range []bool{false, true} {
+				budget, err := estimateChatMedia(t.Context(), m, messages, legacy, nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, budget.at(0))
+				require.Zero(t, budget.at(1))
+			}
+			require.Equal(t, tc.want == 0, launchContextShift(new(true), m))
+			delete(md.KV, tc.arch+".vision.block_count")
+			require.True(t, launchContextShift(nil, m))
+			budget, err := estimateChatMedia(t.Context(), m, messages, false, nil)
+			require.NoError(t, err)
+			require.Zero(t, budget.at(0))
+		})
+	}
+}
+
+func TestProjectorOnlyActiveFileContributesModalitiesAndBudget(t *testing.T) {
+	m := projectorModel("gemma3", map[string]int{"patch_size": 14, "image_size": 896})
+	m.ProjectorPaths = append(m.ProjectorPaths, "inactive.gguf")
+	m.projectorMetadata = append(m.projectorMetadata, ggufMetadata{KV: map[string]any{
+		"general.architecture": "clip", "clip.has_audio_encoder": true, "clip.has_vision_encoder": false,
+	}})
+	require.NoError(t, m.CheckCapabilities(model.CapabilityVision))
+	require.Error(t, m.CheckCapabilities(model.CapabilityAudio))
+	m.projectorMetadata[0], m.projectorMetadata[1] = m.projectorMetadata[1], m.projectorMetadata[0]
+	require.NoError(t, m.CheckCapabilities(model.CapabilityAudio))
+	require.Error(t, m.CheckCapabilities(model.CapabilityVision))
+	require.NotEqual(t, 256, projectorImageTokens(m, 224, 224, 0))
+	delete(m.projectorMetadata[0].KV, "clip.has_vision_encoder")
+	m.projectorMetadata[0].KV["clip.projector_type"] = "gemma3nv"
+	require.NoError(t, m.CheckCapabilities(model.CapabilityVision))
+	require.Error(t, m.CheckCapabilities(model.CapabilityAudio))
 }
 
 type mediaCounterRunner struct {

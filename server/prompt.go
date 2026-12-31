@@ -182,7 +182,7 @@ func numberPromptImages(msgs []api.Message) {
 
 func promptMedia(m *Model, msgs []api.Message) ([]llm.MediaData, error) {
 	var media []llm.MediaData
-	singleImage := slices.Contains(m.Config.ModelFamilies, "mllama")
+	singleImage := m.hasFamily("mllama")
 	for _, msg := range msgs {
 		if singleImage && len(msg.Images) > 1 {
 			return nil, errors.New("this model only supports one image while more than one image requested")

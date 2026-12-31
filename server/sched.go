@@ -34,6 +34,7 @@ type LlmRequest struct {
 	assigned        *runnerRef      // immutable once the request acquires a reference
 	ctx             context.Context //nolint:containedctx
 	model           *Model
+	loopAdapter     os.FileInfo
 	opts            api.Options
 	sessionDuration *api.Duration
 	successCh       chan *runnerRef
@@ -233,7 +234,7 @@ func schedulerModelKey(m *Model) string {
 }
 
 func resolveContextShift(shift *bool, m *Model) bool {
-	if m != nil && len(m.ProjectorPaths) != 0 {
+	if m != nil && (len(m.ProjectorPaths) != 0 || m.inlineProjector() != "") {
 		return false
 	}
 	if shift != nil {
@@ -253,11 +254,34 @@ func supportsContextShift(m *Model) bool {
 		return true
 	}
 
-	if m.Config.ModelFamily == "deepseek2" || slices.Contains(m.Config.ModelFamilies, "deepseek2") {
+	if m.hasFamily("deepseek2") {
 		return false
 	}
 
 	return true
+}
+
+// Direct GGUF imports can omit the primary family in their manifest.
+// Check the actual architecture and the legacy family list as well.
+func singleSequenceFamily(m *Model) string {
+	restricted := func(family string) bool {
+		switch family {
+		case "mllama", "qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe", "qwen3next",
+			"lfm2", "lfm2moe", "nemotron_h", "nemotron_h_moe", "nemotron_h_omni":
+			return true
+		}
+		return false
+	}
+	if arch := m.metadata.String("general.architecture"); restricted(arch) {
+		return arch
+	}
+	if restricted(m.Config.ModelFamily) {
+		return m.Config.ModelFamily
+	}
+	if i := slices.IndexFunc(m.Config.ModelFamilies, restricted); i >= 0 {
+		return m.Config.ModelFamilies[i]
+	}
+	return ""
 }
 
 func effectiveModelContext(numCtx int, f *gguf.Model) int {
@@ -299,6 +323,16 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 	var policy api.GPUExecutionConfig
 	var policyErr error
 	opts, policy, policyErr = api.NormalizeGPUExecution(opts)
+	var loopAdapter os.FileInfo
+	if policyErr == nil && opts.RunnerEnv["WILDLLAMA_QWEN4_LOOP"] == "t3" {
+		if m.IsMLX() || m.ModelPath == "" {
+			policyErr = errors.New("Looped T3 requires a Qwen4 GGUF model")
+		} else if info, err := llm.Qwen4LoopFile(); err != nil {
+			policyErr = fmt.Errorf("Looped T3 adapter: %w", err)
+		} else {
+			loopAdapter = info
+		}
+	}
 	// Resolve a native zero-layer override before queue affinity, discovery
 	// or eviction. The same request must not reserve a CUDA device first.
 	if policyErr == nil && m.isGGUF() && m.ModelPath != "" && llm.CPUOnlyRequested(opts) {
@@ -342,6 +376,7 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 	req := &LlmRequest{
 		ctx:             c,
 		model:           m,
+		loopAdapter:     loopAdapter,
 		opts:            opts,
 		sessionDuration: sessionDuration,
 		successCh:       make(chan *runnerRef, 1),
@@ -1092,9 +1127,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 	// Some architectures are not safe with num_parallel > 1.
 	// ref: https://github.com/ollama/ollama/issues/4165
-	if slices.Contains([]string{"mllama", "qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe", "qwen3next", "lfm2", "lfm2moe", "nemotron_h", "nemotron_h_moe", "nemotron_h_omni"}, req.model.Config.ModelFamily) && numParallel != 1 {
+	if family := singleSequenceFamily(req.model); family != "" && numParallel != 1 {
 		numParallel = 1
-		slog.Warn("model architecture does not currently support parallel requests", "architecture", req.model.Config.ModelFamily)
+		slog.Warn("model architecture does not currently support parallel requests", "architecture", family)
 	}
 
 	sessionDuration := envconfig.KeepAlive()
@@ -1412,6 +1447,7 @@ iGPUScan:
 	runnerOptions := req.opts
 	runner := &runnerRef{
 		modelPath:       req.model.ModelPath,
+		loopAdapter:     req.loopAdapter,
 		modelKey:        schedulerModelKey(req.model),
 		llama:           llama,
 		Options:         &runnerOptions,
@@ -1468,6 +1504,9 @@ iGPUScan:
 	go func() {
 		waitCtx, cancelWait := s.operationContext(req.ctx)
 		err := llama.WaitUntilRunning(waitCtx)
+		if err == nil && waitCtx.Err() == nil {
+			err = req.checkStartupSidecars()
+		}
 		if err == nil {
 			err = waitCtx.Err()
 		}
@@ -2232,6 +2271,7 @@ type runnerRef struct {
 
 	// model is atomic so lookups can read it without contending on refMu.
 	model        atomic.Pointer[Model]
+	loopAdapter  os.FileInfo
 	status       atomic.Pointer[loadedModel]
 	modelPath    string
 	modelKey     string
@@ -2343,6 +2383,7 @@ func (runner *runnerRef) matchesRequestLocked(req *LlmRequest) bool {
 	loaded := runner.model.Load()
 	if loaded == nil ||
 		loaded.IsMLX() != req.model.IsMLX() ||
+		!sameLoopAdapter(runner.loopAdapter, req.loopAdapter) ||
 		!slices.Equal(loaded.AdapterPaths, req.model.AdapterPaths) ||
 		!slices.Equal(loaded.ProjectorPaths, req.model.ProjectorPaths) ||
 		loaded.DraftPath != req.model.DraftPath || !slices.Equal(loaded.DraftShardPaths, req.model.DraftShardPaths) ||

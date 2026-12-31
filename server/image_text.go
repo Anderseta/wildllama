@@ -11,7 +11,9 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/discover"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/types/model"
 )
 
 var errImageResidentOnly = &api.StatusError{StatusCode: 503, Status: "503 Service Unavailable", ErrorMessage: "An image job is sharing the GPU. Only unchanged, already resident text models can run; retry after the image job finishes."}
@@ -156,6 +158,26 @@ func waitForImageTextLoaders(ctx context.Context, scheduler *Scheduler) error {
 	}
 }
 
+// A download, profile edit or deletion can finish while media owns the GPU.
+// Restore only the original selection. A sibling may change independently.
+func (state imageTextState) restoreModel() (*Model, error) {
+	m := state.model
+	if m == nil {
+		return nil, errors.New("missing suspended model")
+	}
+	if m.selectedDigest() != "" {
+		current, err := manifest.ParseNamedManifestForRunner(model.ParseName(m.Name), m.runnerSelection)
+		if err != nil {
+			return nil, fmt.Errorf("cannot resolve suspended model: %w", err)
+		}
+		if !manifest.SameDigest(current.SelectedDigest(), m.selectedDigest()) || current.SelectedRunner() != m.Runner {
+			return nil, errors.New("model changed during media generation, load the new profile on the next request")
+		}
+	}
+	// A local draft may have been updated or removed while text was idle.
+	return resolveProfileDrafter(m, state.options)
+}
+
 func (b *schedulerImageText) Restore(ctx context.Context, states []imageTextState) []string {
 	if b.server.sched == nil {
 		return nil
@@ -169,10 +191,16 @@ func (b *schedulerImageText) Restore(ctx context.Context, states []imageTextStat
 		if state.duration == 0 {
 			continue
 		}
-		// A local draft may have been updated or removed while text was idle.
-		model, err := resolveProfileDrafter(state.model, state.options)
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err.Error())
+			break
+		}
+		model, err := state.restoreModel()
 		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", state.model.Name, err))
+			if state.model != nil {
+				err = fmt.Errorf("%s: %w", state.model.Name, err)
+			}
+			failures = append(failures, err.Error())
 			continue
 		}
 		loadCtx, cancel := context.WithCancel(ctx)
