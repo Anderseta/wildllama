@@ -2,11 +2,90 @@ package llm
 
 import (
 	"encoding/json"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
 )
+
+func TestNativeToolArgumentWireParity(t *testing.T) {
+	check := func(args api.ToolCallFunctionArguments) {
+		t.Helper()
+		want, wantErr := args.MarshalJSON()
+		calls, err := llamaServerChatToolCalls([]api.ToolCall{{Function: api.ToolCallFunction{Name: "write", Arguments: args}}})
+		if wantErr != nil {
+			if err == nil || len(calls) != 0 || !strings.Contains(err.Error(), wantErr.Error()) {
+				t.Fatalf("argument error changed: got %v, want %v", err, wantErr)
+			}
+		} else if err != nil || len(calls) != 1 || calls[0].Function.Arguments != string(want) {
+			t.Fatalf("arguments differ from ordered JSON %q: %v %v", want, calls, err)
+		}
+	}
+	check(api.ToolCallFunctionArguments{})
+	args := api.NewToolCallFunctionArguments()
+	check(args)
+	for i, value := range []any{
+		"\x00\b\f\n\t\r\\\"<&>\u2028\u2029 ação 🙂\xff", int64(math.MinInt64), uint64(math.MaxUint64),
+		json.Number("1.2300000000000000001e-200"), true, nil, math.Copysign(0, -1), 7, "ninth field",
+	} {
+		args.Set("field_"+strconv.Itoa(9-i), value)
+		check(args)
+	}
+	for _, key := range []string{"", "a-b", "line\n", "a\b\f", "<tag>", "î", "\xff"} {
+		args := api.NewToolCallFunctionArguments()
+		args.Set(key, "ok")
+		check(args)
+	}
+	for _, value := range []any{
+		[]any{true, json.Number("123.40"), "<tag>"}, map[string]any{"b": 1, "a": 2},
+		json.RawMessage(`{"x":true}`), make(chan int), math.NaN(), json.Number("01"),
+	} {
+		args := api.NewToolCallFunctionArguments()
+		args.Set("first", "text")
+		args.Set("other", value)
+		check(args)
+	}
+}
+
+func BenchmarkNativeToolReplay(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"flat", "inspect model.go"},
+		{"mixed", "inspect model.go"},
+		{"nested", []any{"model.go", "README.md"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			runner := &llamaServerRunner{}
+			var history ChatRequest
+			if tc.name == "mixed" {
+				history.Messages = append(history.Messages, api.Message{Role: "user", Content: "Read the screenshot", Images: []api.ImageData{{1, 2, 3, 4}}})
+			}
+			for i := range 128 {
+				args := api.NewToolCallFunctionArguments()
+				args.Set("input", tc.value)
+				args.Set("line", i)
+				id := "call-" + strconv.Itoa(i)
+				call := api.ToolCall{ID: id, Function: api.ToolCallFunction{Name: "read", Arguments: args}}
+				history.Messages = append(history.Messages, api.Message{Role: "assistant", ToolCalls: []api.ToolCall{call}}, api.Message{Role: "tool", ToolCallID: id, Content: "done"})
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				req, err := runner.llamaServerChatRequest(history, true)
+				if err != nil {
+					b.Fatal(err)
+				}
+				wire, err := encodeLlamaServerChatRequest(req)
+				if err != nil || wire.Len() == 0 {
+					b.Fatal("missing replay", err)
+				}
+			}
+		})
+	}
+}
 
 func BenchmarkNativeToolHistoryWire(b *testing.B) {
 	runner := &llamaServerRunner{}

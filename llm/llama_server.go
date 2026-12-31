@@ -3743,6 +3743,7 @@ type nativeChatMessage[C any] struct {
 // In text and tool histories, avoid reflection and boxing for every turn.
 func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, error) {
 	plain := len(messages) >= 32
+	var tools *nativeToolEncoder
 	textBytes := 0
 	for i := range messages {
 		m := &messages[i]
@@ -3756,7 +3757,7 @@ func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, er
 			mixed := make([]nativeChatMessage[any], len(messages))
 			var images [][]byte
 			for j := range messages {
-				entry, err := chatMessageWithMedia(&messages[j], &images, reuse)
+				entry, err := chatMessageWithMedia(&messages[j], &images, reuse, &tools)
 				if err != nil {
 					return nil, err
 				}
@@ -3775,7 +3776,7 @@ func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, er
 	}
 	text := make([]nativeChatMessage[string], len(messages))
 	for i := range messages {
-		entry, err := chatMessageWithContent(&messages[i], messages[i].Content)
+		entry, err := chatMessageWithContent(&messages[i], messages[i].Content, &tools)
 		if err != nil {
 			return nil, err
 		}
@@ -3784,7 +3785,7 @@ func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, er
 	return text, nil
 }
 
-func chatMessageWithContent[C any](msg *api.Message, content C) (nativeChatMessage[C], error) {
+func chatMessageWithContent[C any](msg *api.Message, content C, tools **nativeToolEncoder) (nativeChatMessage[C], error) {
 	converted := nativeChatMessage[C]{Content: content, Role: msg.Role, Name: msg.ToolName, CallID: msg.ToolCallID}
 	// Native templates decide which assistant reasoning belongs in the history.
 	// Preserve it separately instead of changing content or thinking policy here.
@@ -3792,7 +3793,11 @@ func chatMessageWithContent[C any](msg *api.Message, content C) (nativeChatMessa
 		converted.Reasoning = msg.Thinking
 	}
 	if len(msg.ToolCalls) > 0 {
-		toolCalls, err := llamaServerChatToolCalls(msg.ToolCalls)
+		// One encoder per history, including calls after a media turn.
+		if *tools == nil {
+			*tools = newNativeToolEncoder()
+		}
+		toolCalls, err := (*tools).calls(msg.ToolCalls)
 		if err != nil {
 			return nativeChatMessage[C]{}, err
 		}
@@ -3803,11 +3808,12 @@ func chatMessageWithContent[C any](msg *api.Message, content C) (nativeChatMessa
 }
 
 func llamaServerChatMessage(msg *api.Message) (nativeChatMessage[any], error) {
-	return chatMessageWithMedia(msg, nil, nil)
+	var tools *nativeToolEncoder
+	return chatMessageWithMedia(msg, nil, nil, &tools)
 }
 
-func chatMessageWithMedia(msg *api.Message, images *[][]byte, reuse *nativeMediaReuse) (nativeChatMessage[any], error) {
-	converted, err := chatMessageWithContent[any](msg, &msg.Content)
+func chatMessageWithMedia(msg *api.Message, images *[][]byte, reuse *nativeMediaReuse, tools **nativeToolEncoder) (nativeChatMessage[any], error) {
+	converted, err := chatMessageWithContent[any](msg, &msg.Content, tools)
 	if err != nil || len(msg.Images) == 0 {
 		return converted, err
 	}
@@ -3885,6 +3891,10 @@ func llamaServerMediaBytes(data []byte) ([]byte, error) {
 }
 
 func llamaServerChatToolCalls(tcs []api.ToolCall) ([]llamaServerChatToolCall, error) {
+	return newNativeToolEncoder().calls(tcs)
+}
+
+func (e *nativeToolEncoder) calls(tcs []api.ToolCall) ([]llamaServerChatToolCall, error) {
 	toolCalls := make([]llamaServerChatToolCall, len(tcs))
 	for i, tc := range tcs {
 		toolCalls[i].ID = tc.ID
@@ -3892,11 +3902,11 @@ func llamaServerChatToolCalls(tcs []api.ToolCall) ([]llamaServerChatToolCall, er
 		toolCalls[i].Type = "function"
 		toolCalls[i].Function.Name = tc.Function.Name
 
-		args, err := tc.Function.Arguments.MarshalJSON()
+		args, err := e.arguments(&tc.Function.Arguments)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal tool call arguments for %q: %w", tc.Function.Name, err)
 		}
-		toolCalls[i].Function.Arguments = string(args)
+		toolCalls[i].Function.Arguments = args
 	}
 
 	return toolCalls, nil
