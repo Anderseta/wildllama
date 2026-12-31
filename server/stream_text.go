@@ -2,9 +2,9 @@ package server
 
 import (
 	"time"
-	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/jsontext"
 )
 
 // The native chat and generate producers lend the HTTP consumer a pointer
@@ -43,7 +43,7 @@ func (e *streamTextEncoder) encode(frame any) []byte {
 	}
 
 	n := len(model) + len(content) + len(thinking)
-	if n > 2048 || !plainStreamString(model) || !plainStreamString(content) || !plainStreamString(thinking) {
+	if n > 2048 || !jsontext.Plain(model) || !jsontext.Plain(content) || !jsontext.Plain(thinking) {
 		return nil
 	}
 	if cap(e.buf) < n+160 {
@@ -77,18 +77,4 @@ func emptyStreamMetrics(m *api.Metrics) bool {
 	return len(m.GPUFirst) == 0 && m.SpeculativeDraftTokens == nil && m.SpeculativeAcceptedTokens == nil &&
 		m.TotalDuration == 0 && m.LoadDuration == 0 && m.PromptEvalCount == 0 && m.PromptEvalCachedCount == nil &&
 		m.PromptCacheReuse == nil && m.PromptEvalDuration == 0 && m.EvalCount == 0 && m.EvalDuration == 0
-}
-
-// Reject anything encoding/json might escape, including malformed UTF-8.
-func plainStreamString(s string) bool {
-	for _, r := range s {
-		switch r {
-		case '"', '\\', '<', '>', '&', '\u2028', '\u2029', utf8.RuneError:
-			return false
-		}
-		if r < ' ' {
-			return false
-		}
-	}
-	return true
 }

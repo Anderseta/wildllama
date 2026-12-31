@@ -20,6 +20,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/jsontext"
 	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/openai"
 )
@@ -175,6 +176,71 @@ type eventFrameWriter struct {
 	dst     io.Writer
 	event   string
 	scratch []byte
+	delta   deltaSpan
+}
+
+// Only for simple continuations with a fixed stream ID and timestamp.
+// The offsets delimit the previous payload in the bounded SSE frame.
+type deltaSpan struct {
+	model, field string
+	start, end   int
+}
+
+func (w *BaseWriter) writeDelta(value any, model, field, lead string, token *string) error {
+	text := *token
+	if len(text) > 2048 || len(model) > 512 {
+		return w.writeFrame("", value)
+	}
+	if !jsontext.Plain(text) {
+		// Code and markup often need escaping. Keep the envelope and use
+		// the same encoder for just this string. Avoid a second large copy.
+		if len(text) > 256 {
+			return w.writeFrame("", value)
+		}
+		quoted, err := json.Marshal(token)
+		if err != nil {
+			return w.writeFrame("", value)
+		}
+		text = string(quoted[1 : len(quoted)-1])
+	}
+	f := &w.frames
+	span := &f.delta
+	buf := f.scratch
+	if span.field == field && span.model == model {
+		end := span.start + len(lead) + len(text)
+		size := end + len(buf) - span.end
+		if size <= cap(buf) {
+			// Move the suffix first. The two ranges can overlap.
+			out := buf[:size]
+			copy(out[end:], buf[span.end:])
+			copy(out[span.start:], lead)
+			copy(out[span.start+len(lead):end], text)
+			span.end, f.scratch = end, out
+			n, err := w.ResponseWriter.Write(out)
+			if err == nil && n != size {
+				err = io.ErrShortWrite
+			}
+			if err != nil {
+				w.streamClosed = true
+			}
+			return err
+		}
+	}
+	// Learn the exact envelope from a successful typed write. Quoted
+	// keys cannot match inside escaped IDs, model names or text.
+	if err := w.writeFrame("", value); err != nil {
+		return err
+	}
+	if at := bytes.Index(f.scratch, []byte(field)); at >= 0 {
+		start := at + len(field)
+		body := start + len(lead)
+		end := body + len(text)
+		if end < len(f.scratch) && f.scratch[end] == '"' &&
+			string(f.scratch[start:body]) == lead && string(f.scratch[body:end]) == text {
+			f.delta = deltaSpan{model: model, field: field, start: start, end: end}
+		}
+	}
+	return nil
 }
 
 // A large tool result must not raise the memory floor for a long-lived stream.
@@ -188,6 +254,7 @@ func setEventStreamHeader(w gin.ResponseWriter) {
 }
 
 func (w *eventFrameWriter) Write(payload []byte) (int, error) {
+	w.delta = deltaSpan{}
 	const prefix = "data: "
 	size := len(prefix) + len(payload) + 1
 	if w.event != "" {
@@ -196,9 +263,6 @@ func (w *eventFrameWriter) Write(payload []byte) (int, error) {
 	frame := w.scratch[:0]
 	if cap(frame) < size {
 		frame = make([]byte, 0, max(size, 256))
-		if size <= maxRetainedEventFrame {
-			w.scratch = frame
-		}
 	}
 	if w.event != "" {
 		frame = append(frame, "event: "...)
@@ -208,6 +272,10 @@ func (w *eventFrameWriter) Write(payload []byte) (int, error) {
 	frame = append(frame, prefix...)
 	frame = append(frame, payload...)
 	frame = append(frame, '\n')
+	w.scratch = w.scratch[:0]
+	if size <= maxRetainedEventFrame {
+		w.scratch = frame
+	}
 	n, err := w.dst.Write(frame)
 	if err != nil {
 		return 0, err
@@ -250,7 +318,18 @@ func (w *ChatWriter) writeTextChunk(r api.ChatResponse) error {
 	w.textChunk.Model = r.Model
 	w.text = r.Message.Content
 	delta.Reasoning = r.Message.Thinking
-	err := w.writeFrame("", w.textChunk)
+	var err error
+	if !w.firstChunkSent {
+		err = w.writeFrame("", w.textChunk)
+	} else {
+		// A reasoning-only chunk has explicit empty content followed by
+		// reasoning. Both forms share the prefix and the closing quote.
+		lead, text := "", &w.text
+		if delta.Reasoning != "" {
+			lead, text = `","reasoning":"`, &delta.Reasoning
+		}
+		err = w.writeDelta(w.textChunk, r.Model, `"content":"`, lead, text)
+	}
 	w.textChunk.Model, w.text, delta.Reasoning, delta.Role = "", "", "", ""
 	return err
 }
@@ -390,7 +469,7 @@ func (w *CompleteWriter) WriteModelResponse(generateResponse api.GenerateRespons
 			}
 			w.textChunk.Model = generateResponse.Model
 			w.textChunk.Choices[0].Text = generateResponse.Response
-			err := w.writeFrame("", w.textChunk)
+			err := w.writeDelta(w.textChunk, generateResponse.Model, `"text":"`, "", &w.textChunk.Choices[0].Text)
 			w.textChunk.Model, w.textChunk.Choices[0].Text = "", ""
 			return err
 		}
