@@ -160,6 +160,24 @@ func TestFittingPromptStartMatchesLinearWithFewerCounts(t *testing.T) {
 	}
 }
 
+func TestFittingUniformTurnsVerifiesBothBoundaries(t *testing.T) {
+	const turns = 257
+	msgs := make([]api.Message, turns)
+	for i := range msgs {
+		msgs[i] = api.Message{Role: "user", Content: "Continue"}
+	}
+	for budget := 7; budget < turns*7; budget++ {
+		calls := 0
+		got, err := fittingPromptStart(t.Context(), msgs, budget, func([]bool) int { return turns - 1 }, func(i int) (int, error) {
+			calls++
+			return (turns - i) * 7, nil
+		})
+		if want := turns - budget/7; err != nil || got != want || calls > 4 {
+			t.Fatalf("budget=%d cut=%d want=%d calls=%d err=%v", budget, got, want, calls, err)
+		}
+	}
+}
+
 func TestPromptSizingSkewAndPlateaus(t *testing.T) {
 	const turns = 257
 	messages := make([]api.Message, turns)

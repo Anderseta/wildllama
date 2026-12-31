@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -12,8 +13,8 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-// Below eight possible cuts a linear walk is already small. A conversation
-// with only a few tool exchanges can still contain megabytes of source.
+// Below eight possible cuts a linear walk is normally small. A dominant
+// payload can still justify a direct probe on either side of its group.
 const promptSearchThreshold = 8
 
 // Exclude starts rejected by the template, then report the last boundary
@@ -53,7 +54,7 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 		// question it answers instead of submitting an invalid query-less turn.
 		clear(starts[lastQuery+1:])
 	}
-	if len(messages) < promptSearchThreshold || lastQuery < 0 {
+	if len(messages) < 3 || lastQuery < 0 {
 		return -1
 	}
 	if native && !knownHistorySource(source, arch) {
@@ -298,33 +299,38 @@ func (s *promptSizer) groupWeight(messages []api.Message) int64 {
 // Interpolating by turn count alone then repeatedly sends the same file to
 // the tokenizer. Use text length only to choose a probe, never as a token
 // count. The two exact counts must still bracket the earliest fitting cut.
-func promptProbeHints(messages []api.Message, starts []int, low, high int) (dominant int, weights []int64) {
-	if high-low < 5 {
-		return -1, nil
+func promptProbeHints(messages []api.Message, starts []int, high int) (dominant int, weights []int64, uniform bool) {
+	if high < 2 {
+		return -1, nil, false
 	}
 	var total, largest int64
+	smallest := int64(math.MaxInt64)
 	var index int
 	var sizer promptSizer
-	for i := low; i < high; i++ {
+	for i := range high {
 		size := sizer.groupWeight(messages[starts[i]:starts[i+1]])
 		total += size
+		smallest = min(smallest, size)
 		if size > largest {
 			largest, index = size, i
 		}
 	}
 	if largest >= 16<<10 && largest >= total-total/4 {
-		return index, nil
+		return index, nil, false
+	}
+	if high >= 32 && largest-smallest <= smallest/4 {
+		return -1, nil, true
 	}
 	// Several large results separated by short turns skew interpolation by
 	// turn count. Index cumulative bytes at legal cuts only for skewed inputs.
-	if high-low < 32 || largest < 4096 || total < 32<<10 || largest < 4*(total/int64(high-low)) || high > 65536 {
-		return -1, nil
+	if high < 32 || largest < 4096 || total < 32<<10 || largest < 4*(total/int64(high)) || high > 65536 {
+		return -1, nil, false
 	}
 	weights = make([]int64, high+1)
-	for group := low; group < high; group++ {
+	for group := range high {
 		weights[group+1] = weights[group] + sizer.groupWeight(messages[starts[group]:starts[group+1]])
 	}
-	return -1, weights
+	return -1, weights, false
 }
 
 func fittingPromptStart(ctx context.Context, messages []api.Message, budget int, limit func([]bool) int, count func(int) (int, error)) (int, error) {
@@ -367,43 +373,48 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 		return size, err
 	}
 	next := 1
-	if len(starts) >= promptSearchThreshold {
+	if monotonicLimit > 0 && len(starts) > 2 {
 		high := sort.Search(len(starts), func(i int) bool { return starts[i] > monotonicLimit }) - 1
-		if high > 1 {
+		group, weights, uniform := promptProbeHints(messages, starts, high)
+		if high > 1 && (len(starts) >= promptSearchThreshold || group >= 0) {
 			low, lowTokens := 0, size
-			// Preserve the two-call path for short histories and fixed
-			// attachments if dropping a single turn suffices.
-			if len(starts) < 32 || len(messages[starts[high]].Images) != 0 {
+			var highTokens int
+			var highKnown bool
+			if group >= 0 {
+				// Try removing the large payload before probing other cuts.
+				// If it alone crosses the budget we can certify the cut
+				// without sending it with each preceding short turn.
+				for _, mid := range [...]int{group + 1, group} {
+					if mid == 0 {
+						break // Already counted the full history.
+					}
+					tokens, err := countAt(mid)
+					if err != nil {
+						return 0, err
+					}
+					if tokens > budget {
+						low, lowTokens = mid, tokens
+						break
+					}
+					high, highTokens, highKnown = mid, tokens, true
+				}
+			} else if len(starts) < 32 || len(messages[starts[high]].Images) != 0 {
+				// Keep the two-call path for small histories and fixed media.
 				low = 1
 				lowTokens, err = countAt(low)
 				if err != nil || lowTokens <= budget {
 					return starts[low], err
 				}
 			}
-			highTokens, err := countAt(high)
-			if err != nil {
-				return 0, err
+			if low == high {
+				highTokens = lowTokens
+			} else if !highKnown {
+				highTokens, err = countAt(high)
+				if err != nil {
+					return 0, err
+				}
 			}
 			if highTokens <= budget {
-				group, weights := promptProbeHints(messages, starts, low, high)
-				if group >= 0 {
-					// Probe the smaller suffix first. If it is still too
-					// large, no need to send the file again at all.
-					for _, mid := range [...]int{group + 1, group} {
-						if mid <= low || mid >= high {
-							continue
-						}
-						tokens, err := countAt(mid)
-						if err != nil {
-							return 0, err
-						}
-						if tokens <= budget {
-							high, highTokens = mid, tokens
-						} else {
-							low, lowTokens = mid, tokens
-						}
-					}
-				}
 				// Estimate the next legal cut from the two exact counts. Halve the
 				// maximum remaining span on every probe: even one enormous tool
 				// reply or a long plateau costs at most one extra bisection probe.
@@ -411,10 +422,7 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 				for high-low > 1 {
 					gap := high - low
 					fraction := float64(lowTokens-budget) / float64(lowTokens-highTokens)
-					offset := int(float64(gap)*fraction + 0.5)
-					// Probe one boundary toward the midpoint. If the estimate
-					// lies just short of a cut near an endpoint, this can
-					// bracket it there rather than retaining the whole interval.
+					var offset int
 					if weights != nil {
 						target := float64(weights[high]-weights[low]) * fraction
 						offset = sort.Search(gap, func(i int) bool {
@@ -427,10 +435,23 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 						if offset > gap/2 && offset > 1 && weights[low+offset]-weights[low+offset-1] >= 4096 {
 							offset--
 						}
-					} else if offset < gap/2 {
-						offset++
-					} else if offset > gap/2 {
-						offset--
+					} else if uniform {
+						// Try the estimated first fit on the left, or its
+						// predecessor on the right. For equal-sized turns
+						// the next probe then certifies the adjacent cut.
+						offset = int(math.Ceil(float64(gap) * float64(lowTokens-budget) / float64(lowTokens-highTokens)))
+						if fraction > 0.5 {
+							offset--
+						}
+					} else {
+						// For uneven costs bias toward the midpoint to avoid
+						// retaining a large interval on a near miss.
+						offset = int(float64(gap)*fraction + 0.5)
+						if offset < gap/2 {
+							offset++
+						} else if offset > gap/2 {
+							offset--
+						}
 					}
 					offset = min(max(offset, 1, gap-span), gap-1, span)
 					mid := low + offset
