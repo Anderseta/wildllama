@@ -177,26 +177,31 @@ func StackTensorData(name, dtype string, shape []int32, sources []*TensorData) (
 
 // Never sort by offset: source order determines the expert index. Gaps,
 // repeated tensors, and shard boundaries must remain separate reads.
+func takeTensorSpan(sources []*TensorData) (tensorSource, []*TensorData) {
+	part, sources := sources[0].source, sources[1:]
+	if span, ok := part.(fileSpan); ok {
+		end := span.end
+		for len(sources) > 0 {
+			next, ok := sources[0].source.(fileSpan)
+			if !ok || next.file != span.file || next.start != end {
+				break
+			}
+			end = next.end
+			sources = sources[1:]
+		}
+		if end != span.end {
+			span.end = end
+			part = span
+		}
+	}
+	return part, sources
+}
+
 func stackSources(sources []*TensorData) tensorSource {
 	var parts tensorStack
 	for len(sources) > 0 {
-		part := sources[0].source
-		sources = sources[1:]
-		if span, ok := part.(fileSpan); ok {
-			end := span.end
-			for len(sources) > 0 {
-				next, ok := sources[0].source.(fileSpan)
-				if !ok || next.file != span.file || next.start != end {
-					break
-				}
-				end = next.end
-				sources = sources[1:]
-			}
-			if end != span.end {
-				span.end = end
-				part = span
-			}
-		}
+		var part tensorSource
+		part, sources = takeTensorSpan(sources)
 		if parts == nil {
 			if len(sources) == 0 {
 				return part
@@ -286,10 +291,21 @@ func BuildPackedSafetensorsReaderWithMetadata(tensors []*TensorData, metadata ma
 	if err != nil {
 		return invalidTensorReader{err}
 	}
-	readers := make([]io.Reader, 1, 1+len(tensors))
-	readers[0] = bytes.NewReader(raw)
-	for _, td := range tensors {
-		readers = append(readers, td.Reader())
+	if len(tensors) == 0 {
+		return bytes.NewReader(raw)
+	}
+	// Header entries remain independent. Coalesce adjacent extents without
+	// wrapping interleaved sources in a second level of reader dispatch.
+	first, rest := takeTensorSpan(tensors)
+	if len(rest) == 0 {
+		return io.MultiReader(bytes.NewReader(raw), first.Reader())
+	}
+	readers := make([]io.Reader, 2, 2+len(rest))
+	readers[0], readers[1] = bytes.NewReader(raw), first.Reader()
+	for len(rest) != 0 {
+		var part tensorSource
+		part, rest = takeTensorSpan(rest)
+		readers = append(readers, part.Reader())
 	}
 	return io.MultiReader(readers...)
 }

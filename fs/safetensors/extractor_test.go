@@ -823,6 +823,68 @@ func TestStackedExpertScales(t *testing.T) {
 	}
 }
 
+func TestPackedExpertScales(t *testing.T) {
+	path, a := expertScales(t, 8, 0)
+	_, b := expertScales(t, 8, 10)
+	mem := NewTensorDataFromBytes("tiny", "U8", []int32{2}, []byte{11, 12})
+	for _, parts := range [][]*TensorData{
+		nil, a, {a[1], a[2], b[3], b[4], mem, a[7], a[5], a[5].WithName("copy")},
+	} {
+		metadata := map[string]string{"format": "pt"}
+		header, err := packedHeader(parts, metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := bytes.NewBuffer(header)
+		for _, td := range parts {
+			if _, err := io.Copy(want, td.Reader()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The reader must own the source order even if the caller reuses its slice.
+		input := slices.Clone(parts)
+		reader := BuildPackedSafetensorsReaderWithMetadata(input, metadata)
+		clear(input)
+		got, err := io.ReadAll(reader)
+		if err != nil || !bytes.Equal(got, want.Bytes()) {
+			t.Fatalf("packed %d tensors: different blob or read error %v", len(parts), err)
+		}
+	}
+	reader := BuildPackedSafetensorsReader(append(slices.Clone(a), mem))
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, info.Size()-2); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := ExtractRawFromSafetensors(reader); !errors.Is(err, io.ErrUnexpectedEOF) || len(raw) != 30 {
+		t.Fatalf("truncated payload read %d bytes, %v", len(raw), err)
+	}
+}
+
+func BenchmarkPackExpertScales(b *testing.B) {
+	_, parts := expertScales(b, 256, 0)
+	for _, order := range []string{"contiguous", "reversed"} {
+		if order == "reversed" {
+			slices.Reverse(parts)
+		}
+		b.Run(order, func(b *testing.B) {
+			header, err := packedHeader(parts, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			buf := make([]byte, len(header)+4*len(parts))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := io.ReadFull(BuildPackedSafetensorsReader(parts), buf); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkStackExpertScales(b *testing.B) {
 	const count = 256
 	_, parts := expertScales(b, count, 0)
