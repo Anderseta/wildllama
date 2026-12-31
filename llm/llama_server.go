@@ -3359,6 +3359,14 @@ func (a *nativeToolArgumentDelta) UnmarshalJSON(raw []byte) error {
 		a.null = true
 		return nil
 	}
+	// The stream decoder has already validated the surrounding frame.
+	// Decode common small string fragments without a second JSON decoder.
+	var scratch [128]byte
+	f := nativeTokenFrame(raw)
+	if text := f.text(scratch[:]); text != nil && len(f) == 0 {
+		a.text = string(text)
+		return nil
+	}
 	return json.Unmarshal(raw, &a.text)
 }
 
@@ -3366,14 +3374,14 @@ type llamaServerToolCallAccumulator struct {
 	index         int
 	id            strings.Builder
 	name          strings.Builder
-	arguments     strings.Builder
+	arguments     bytes.Buffer
 	nullArguments bool
 }
 
 func (a *llamaServerToolCallAccumulator) append(id, name, arguments string) {
 	// A tool argument can be an entire source file, delivered in token-sized
-	// fragments. Appending immutable strings recopies that growing file for every
-	// fragment. Builders keep total copying linear and remain request-local.
+	// fragments. Keep the JSON bytes ready for validation without copying
+	// the whole file from a completed string into another byte slice.
 	a.id.WriteString(id)
 	a.name.WriteString(name)
 	a.arguments.WriteString(arguments)
@@ -3432,17 +3440,17 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, allowMis
 		if acc.nullArguments {
 			return nil, fmt.Errorf("llama-server returned invalid tool call arguments for %q: unexpected null", acc.name.String())
 		}
-		arguments := strings.TrimSpace(acc.arguments.String())
-		if arguments == "" && !allowMissingArguments {
+		arguments := bytes.TrimSpace(acc.arguments.Bytes())
+		if len(arguments) == 0 && !allowMissingArguments {
 			// A length stop can cut the call before its arguments arrive. Only an
 			// explicit object (including {}) establishes a complete argument list.
 			return nil, fmt.Errorf("llama-server returned incomplete tool call arguments for %q", acc.name.String())
 		}
-		if arguments != "" {
+		if len(arguments) != 0 {
 			if arguments[0] != '{' {
 				return nil, fmt.Errorf("llama-server returned invalid tool call arguments for %q: expected an object", acc.name.String())
 			}
-			if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+			if err := json.Unmarshal(arguments, &args); err != nil {
 				return nil, fmt.Errorf("llama-server returned invalid tool call arguments for %q: %w", acc.name.String(), err)
 			}
 		}
@@ -3522,7 +3530,7 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 		req.Options = &opts
 	}
 
-	messages, err := nativeChatHistory(req.Messages)
+	messages, err := nativeChatHistory(req.Messages, req.mediaReuse)
 	if err != nil {
 		return nil, err
 	}
@@ -3620,13 +3628,13 @@ type nativeChatMessage[C any] struct {
 
 // Only multimodal conversations need a union of strings and content arrays.
 // In text and tool histories, avoid reflection and boxing for every turn.
-func nativeChatHistory(messages []api.Message) (any, error) {
+func nativeChatHistory(messages []api.Message, reuse *nativeMediaReuse) (any, error) {
 	for i := range messages {
 		if len(messages[i].Images) != 0 {
 			mixed := make([]nativeChatMessage[any], len(messages))
 			var images [][]byte
 			for j := range messages {
-				entry, err := chatMessageWithMedia(&messages[j], &images)
+				entry, err := chatMessageWithMedia(&messages[j], &images, reuse)
 				if err != nil {
 					return nil, err
 				}
@@ -3668,10 +3676,10 @@ func chatMessageWithContent[C any](msg *api.Message, content C) (nativeChatMessa
 }
 
 func llamaServerChatMessage(msg *api.Message) (nativeChatMessage[any], error) {
-	return chatMessageWithMedia(msg, nil)
+	return chatMessageWithMedia(msg, nil, nil)
 }
 
-func chatMessageWithMedia(msg *api.Message, images *[][]byte) (nativeChatMessage[any], error) {
+func chatMessageWithMedia(msg *api.Message, images *[][]byte, reuse *nativeMediaReuse) (nativeChatMessage[any], error) {
 	converted, err := chatMessageWithContent[any](msg, &msg.Content)
 	if err != nil || len(msg.Images) == 0 {
 		return converted, err
@@ -3682,7 +3690,7 @@ func chatMessageWithMedia(msg *api.Message, images *[][]byte) (nativeChatMessage
 		parts = append(parts, nativeChatContentPart{Text: msg.Content, Type: "text"})
 	}
 	for _, data := range msg.Images {
-		part, err := llamaServerChatMediaPart(data, images)
+		part, err := llamaServerChatMediaPart(data, images, reuse)
 		if err != nil {
 			return nativeChatMessage[any]{}, err
 		}
@@ -3708,12 +3716,12 @@ type nativeChatInputAudio struct {
 	Format string `json:"format"`
 }
 
-func llamaServerChatMediaPart(data []byte, images *[][]byte) (nativeChatContentPart, error) {
+func llamaServerChatMediaPart(data []byte, images *[][]byte, reuse *nativeMediaReuse) (nativeChatContentPart, error) {
 	if format, ok := AudioFormat(data); ok {
 		return nativeChatContentPart{Type: "input_audio", InputAudio: &nativeChatInputAudio{Data: data, Format: format}}, nil
 	}
 
-	data, err := llamaServerMediaBytes(data)
+	data, err := reuse.imageBytes(data)
 	if err != nil {
 		return nativeChatContentPart{}, err
 	}

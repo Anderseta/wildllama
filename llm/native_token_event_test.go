@@ -50,7 +50,13 @@ func TestNativeTokenFrameParity(t *testing.T) {
 	for _, frame := range []string{compactCompletionFixture, compactChatFixture, strings.Replace(compactChatFixture, "content", "reasoning_content", 1)} {
 		check(frame, true)
 		check(strings.Replace(frame, "olá 文", "", 1), true)
-		for _, token := range []string{`"hi\n\"!"`, `"\ud83d\ude80"`, `null`, "\"\xff\"", "\"\t\"", `"text","error":"bad"`, `"old","content":"new"`, `"text","tool_calls":[]`} {
+		for _, token := range []string{`"hi\n\"!"`, `"é\/\t\r\b\f\\文"`, `"\\u\\n"`, `"` + strings.Repeat(`\n`, 64) + `"`} {
+			check(strings.Replace(frame, `"olá 文"`, token, 1), true)
+		}
+		for _, token := range []string{
+			`"\ud83d\ude80"`, `"\ud800"`, `"\a"`, `"line\n\q"`, `"x\`, "\"\\n\xff\"", `"` + strings.Repeat(`\n`, 65) + `"`,
+			`null`, "\"\xff\"", "\"\t\"", `"text","error":"bad"`, `"old","content":"new"`, `"text","tool_calls":[]`,
+		} {
 			check(strings.Replace(frame, `"olá 文"`, token, 1), false)
 		}
 		for _, tail := range []string{`,"error":"bad"}`, `,"new_field":true}`, `} {}`, ``} {
@@ -64,6 +70,23 @@ func TestNativeTokenFrameParity(t *testing.T) {
 	check(strings.Replace(compactChatFixture, "fixture", `m\"x`, 1), false)
 	check(strings.Replace(compactChatFixture, "null", `"stop"`, 1), false)
 	check(strings.Replace(compactCompletionFixture, "false", "true", 1), false)
+}
+
+func TestNativeToolDeltaEscapes(t *testing.T) {
+	for _, s := range []string{
+		`"pt-br ação"`, `"\\\"\n\t"`, `"\ud83d\ude80"`, `"\ud801"`, `"x\q"`, `""`,
+		`"x" "y"`, `null`, `{}`, "\"\xff\"", `"` + strings.Repeat(`\t`, 65) + `"`,
+	} {
+		buf := []byte(s)
+		var argument nativeToolArgumentDelta
+		var expected string
+		want := json.Unmarshal(buf, &expected)
+		got := argument.UnmarshalJSON(buf)
+		clear(buf)
+		if (got == nil) != (want == nil) || got == nil && (argument.text != expected || argument.null != (s == "null")) {
+			t.Fatalf("mismatch %q: %#v %v, want %q %v", s, argument, got, expected, want)
+		}
+	}
 }
 
 func TestNativeTokenEventFraming(t *testing.T) {
@@ -132,6 +155,7 @@ func TestNativeTokenStreamRetainedText(t *testing.T) {
 func BenchmarkNativeTokenEventDecode(b *testing.B) {
 	for _, tc := range []struct{ name, frame string }{
 		{"completion", compactCompletionFixture}, {"chat", compactChatFixture},
+		{"chat-code", strings.Replace(compactChatFixture, "olá 文", `\n    \"x\" =`, 1)},
 	} {
 		body := strings.Repeat("data: "+tc.frame+"\n\n", 1024)
 		for _, mode := range []string{"json", "compact"} {
@@ -143,7 +167,7 @@ func BenchmarkNativeTokenEventDecode(b *testing.B) {
 				if mode == "compact" {
 					dst = &completion
 				}
-				if tc.name == "chat" {
+				if tc.name != "completion" {
 					dst = &chat.llamaServerChatResponse
 					if mode == "compact" {
 						dst = &chat
@@ -156,7 +180,7 @@ func BenchmarkNativeTokenEventDecode(b *testing.B) {
 					var events streamio.EventDecoder
 					scanner := streamio.NewLineScanner(strings.NewReader(body), llamaServerStreamInitialBufferSize, llamaServerStreamMaxBufferSize)
 					for scanner.Scan() {
-						if tc.name == "chat" {
+						if tc.name != "completion" {
 							choices[0] = llamaServerChatChoice{}
 							chat.llamaServerChatResponse = llamaServerChatResponse{Choices: choices[:0]}
 						} else {

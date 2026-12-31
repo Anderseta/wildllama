@@ -273,6 +273,8 @@ type ChatRequest struct {
 	// Native preparation key for callers using the count-and-key API.
 	PreparedChat string
 
+	mediaReuse *nativeMediaReuse
+
 	Logprobs    bool
 	TopLogprobs int
 }

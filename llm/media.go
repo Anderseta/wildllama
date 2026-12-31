@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 var numberedMediaTag = regexp.MustCompile(`\[img--?[0-9]+\]`)
@@ -97,6 +98,44 @@ func completionMediaPrompt(prompt, marker string, media []MediaData) (llamaServe
 		result.PromptString = out.String()
 	}
 	return result, nil
+}
+
+// The same attachment can be sent to /apply-template several times and
+// finally to /chat/completions. Convert WebP once for that request only.
+// Count both the original byte key and the PNG buffer's full capacity.
+const maxNativeMediaReuse = 4 << 20
+
+type nativeMediaReuse struct {
+	mu     sync.Mutex
+	images map[string][]byte
+	size   int
+}
+
+// EnableMediaReuse lets sizing and submission share converted attachments
+// without changing the caller's messages or the projector's token estimates.
+func (req *ChatRequest) EnableMediaReuse() {
+	req.mediaReuse = &nativeMediaReuse{}
+}
+
+func (c *nativeMediaReuse) imageBytes(data []byte) ([]byte, error) {
+	if c == nil || len(data) >= maxNativeMediaReuse || len(data) < 12 ||
+		!bytes.Equal(data[:4], []byte("RIFF")) || http.DetectContentType(data) != "image/webp" {
+		return llamaServerMediaBytes(data)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if png, ok := c.images[string(data)]; ok {
+		return png, nil
+	}
+	png, err := llamaServerMediaBytes(data)
+	if err == nil && len(c.images) < 8 && len(data)+cap(png) <= maxNativeMediaReuse-c.size {
+		if c.images == nil {
+			c.images = make(map[string][]byte)
+		}
+		c.images[string(data)] = png
+		c.size += len(data) + cap(png)
+	}
+	return png, err
 }
 
 // Encode large images directly into the final wire body. The JSON encoder
