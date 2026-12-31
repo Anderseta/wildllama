@@ -19,11 +19,10 @@ func TestBlobCacheBudgetAndRecency(t *testing.T) {
 	for i := range 13 {
 		cache.remember(&blobHeader{key: key(i), cost: blobHeaderBudget / 16})
 	}
-	old := cache.take(key(0), 1)
+	old := cache.touch(key(0), 1)
 	if old == nil {
 		t.Fatal("oldest small model was evicted under budget")
 	}
-	cache.remember(old)
 	cache.remember(&blobHeader{key: "large", cost: blobHeaderBudget / 2})
 	// The large model leaves room for eight promoted or recent models.
 	if cache.recent[0].key != "large" || cache.recent[1] != old || cache.recent[8].key != key(6) || cache.recent[9] != nil {
@@ -41,8 +40,59 @@ func TestBlobCacheBudgetAndRecency(t *testing.T) {
 	for i := range 50 {
 		cache.remember(&blobHeader{key: key(i + 100), cost: 1})
 	}
-	if cache.take("large", 1) != nil || cache.take(key(149), 1) == nil {
+	if cache.touch("large", 1) != nil || cache.touch(key(149), 1) == nil {
 		t.Fatal("entry limit not enforced")
+	}
+}
+
+func TestBlobCacheProtectedBudgetAndAging(t *testing.T) {
+	for _, cost := range []int64{1024, blobHeaderBudget / 8, blobHeaderBudget / 2} {
+		var cache BlobCache
+		put := func(key string, size int64) {
+			if cache.touch(key, 1) == nil {
+				cache.remember(&blobHeader{key: key, cost: size})
+			}
+			var held, hot int64
+			var count int
+			seen := map[string]bool{}
+			for _, entry := range cache.recent {
+				if entry == nil {
+					continue
+				}
+				if seen[entry.key] {
+					t.Fatalf("duplicate %q", entry.key)
+				}
+				seen[entry.key] = true
+				held += entry.cost
+				if entry.priority > 0 {
+					hot += entry.cost
+					count++
+				}
+			}
+			if held > blobHeaderBudget || hot > blobHeaderBudget/2 || count > len(cache.recent)/2 {
+				t.Fatalf("held=%d, protected=%d in %d entries", held, hot, count)
+			}
+		}
+		for i := range 40 {
+			name := fmt.Sprintf("old%d", i)
+			put(name, cost)
+			put(name, cost)
+		}
+		put("active", cost)
+		put("active", cost)
+		for i := range 40 {
+			put(fmt.Sprintf("scan%d", i), blobHeaderBudget/4)
+		}
+		hit := cache.touch("active", 1)
+		if hit == nil {
+			t.Fatal("scan evicted active header")
+		}
+		for i := range 100 {
+			put(fmt.Sprintf("next%d", i), blobHeaderBudget/4)
+		}
+		if cache.touch("active", 1) != nil {
+			t.Fatal("stale priority prevented turnover")
+		}
 	}
 }
 
@@ -70,9 +120,14 @@ func TestBlobCacheRetainsOneEntryPerArrayRange(t *testing.T) {
 	cache.remember(large)
 	duplicate := *small
 	cache.remember(&duplicate)
-	if cache.take("model", 128) != nil || cache.take("model", 8) != large ||
-		cache.take("model", 7) != &duplicate || cache.take("model", 1) != nil {
+	cache.discard(small) // a reader that started before replacement reports a stale file
+	if cache.touch("model", 128) != nil || cache.touch("model", 8) != large ||
+		cache.touch("model", 7) != &duplicate || cache.touch("model", 1) != &duplicate {
 		t.Fatal("cache duplicated or crossed array retention boundaries")
+	}
+	cache.discard(&duplicate)
+	if cache.touch("model", 1) != nil || cache.touch("model", 8) != large {
+		t.Fatal("stale removal kept a duplicate or removed a different view")
 	}
 }
 

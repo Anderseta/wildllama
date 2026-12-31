@@ -29,6 +29,9 @@ type blobHeader struct {
 	model  *Model
 	cost   int64
 	limits arrayLimits
+	// Cold admissions left before a reused header loses priority. Only
+	// accessed under BlobCache.mu.
+	priority uint8
 }
 
 // ReadModel checks all parts, in order, even on a cache hit. A replaced
@@ -87,20 +90,20 @@ func (c *BlobCache) lookup(kind, paths string, limit int, read func() (*Model, e
 	flightKey := prefix + "\x00" + kind + "\x00" + paths
 	key := flightKey[len(prefix)+1:]
 	result, err, _ := c.flights.Do(flightKey, func() (any, error) {
-		entry := c.take(key, limit)
-		if entry == nil || !entry.current() {
-			m, err := read()
-			if err != nil {
-				return nil, err
+		if entry := c.touch(key, limit); entry != nil {
+			if entry.current() {
+				return entry.model, nil
 			}
-			cost := blobHeaderCost(m, len(flightKey))
-			if cost == 0 {
-				return m, nil
-			}
-			entry = &blobHeader{key: key, model: m, cost: cost, limits: m.kv.limits}
+			c.discard(entry)
 		}
-		c.remember(entry)
-		return entry.model, nil
+		m, err := read()
+		if err != nil {
+			return nil, err
+		}
+		if cost := blobHeaderCost(m, len(flightKey)); cost > 0 {
+			c.remember(&blobHeader{key: key, model: m, cost: cost, limits: m.kv.limits})
+		}
+		return m, nil
 	})
 	if err != nil {
 		return nil, err
@@ -111,44 +114,97 @@ func (c *BlobCache) lookup(kind, paths string, limit int, read func() (*Model, e
 func (c *BlobCache) remember(entry *blobHeader) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	// A new header and the protected segment each cost at most half
+	// the cache. Fill spare space from the most recent cold entries.
+	older := c.recent
+	c.recent[0] = entry
 	remaining := blobHeaderBudget - entry.cost
-	n := 0
-	for n < len(c.recent)-1 && c.recent[n] != nil {
-		old := c.recent[n]
+	n, cold := 1, 0
+	for _, old := range older {
+		if old == nil {
+			break
+		}
 		// Concurrent cold reads at different limits can produce the same
 		// view. Charge and retain it only once.
 		if old.key == entry.key && old.limits == entry.limits {
-			copy(c.recent[n:], c.recent[n+1:])
-			c.recent[len(c.recent)-1] = nil
 			continue
 		}
-		if old.cost > remaining {
+		if old.priority > 0 {
+			old.priority--
+		}
+		if old.priority > 0 {
+			remaining -= old.cost
+			c.recent[n] = old
+			n++
+		} else {
+			older[cold] = old
+			cold++
+		}
+	}
+	for _, old := range older[:cold] {
+		if n == len(c.recent) {
 			break
 		}
-		remaining -= old.cost
-		n++
+		if old.cost <= remaining {
+			remaining -= old.cost
+			c.recent[n] = old
+			n++
+		}
 	}
-	copy(c.recent[1:], c.recent[:n])
-	c.recent[0] = entry
-	clear(c.recent[n+1:])
+	clear(c.recent[n:])
 }
 
-// Singleflight serializes one key. Leave the lock free for other models
-// while validating or reading the files.
-func (c *BlobCache) take(key string, limit int) *blobHeader {
+// Promote a reused header in place. Equivalent array limits have different
+// singleflight keys and should still see it while a reader checks the files.
+// Every reader validates the file identities outside the lock.
+func (c *BlobCache) touch(key string, limit int) *blobHeader {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for i, e := range c.recent {
+	for i, e := range c.recent[:] {
 		if e == nil {
 			break
 		}
 		if e.key == key && e.limits.matches(limit) {
-			copy(c.recent[i:], c.recent[i+1:])
-			c.recent[len(c.recent)-1] = nil
+			copy(c.recent[1:i+1], c.recent[:i])
+			c.recent[0] = e
+			// Bound the protected segment on promotion. Age priority on
+			// cold admissions to let a changed working set take over.
+			if e.priority == 0 {
+				slots, budget := len(c.recent)/2-1, blobHeaderBudget/2-e.cost
+				for _, other := range c.recent[1:] {
+					if other == nil {
+						break
+					}
+					if other.priority == 0 {
+						continue
+					}
+					if slots == 0 || other.cost > budget {
+						other.priority = 0
+						continue
+					}
+					slots--
+					budget -= other.cost
+				}
+			}
+			e.priority = uint8(2 * len(c.recent))
 			return e
 		}
 	}
 	return nil
+}
+
+func (c *BlobCache) discard(stale *blobHeader) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A concurrent lookup may already have replaced this exact entry.
+	for i, entry := range c.recent[:] {
+		if entry == stale {
+			copy(c.recent[i:], c.recent[i+1:])
+			c.recent[len(c.recent)-1] = nil
+			return
+		}
+	}
 }
 
 func (e *blobHeader) current() bool {

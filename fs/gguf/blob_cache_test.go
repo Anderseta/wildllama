@@ -60,6 +60,52 @@ func BenchmarkBlobCacheDraftCatalog(b *testing.B) {
 	}
 }
 
+// Compare two requests to the active model interleaved with a pass over
+// other model headers. Cover slot pressure and byte pressure separately.
+func BenchmarkBlobCacheCatalogScan(b *testing.B) {
+	for _, tc := range []struct {
+		name            string
+		others, tensors int
+	}{
+		{"fits", 4, 32}, {"slots", 36, 32}, {"bytes", 12, 1792},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			active := expertShardFixture(b, 1, 8192)[0]
+			src, err := os.ReadFile(expertShardFixture(b, 1, tc.tensors)[0])
+			if err != nil {
+				b.Fatal(err)
+			}
+			dir := b.TempDir()
+			paths := make([]string, tc.others)
+			for i := range paths {
+				paths[i] = filepath.Join(dir, fmt.Sprintf("part-%d.gguf", i))
+				if err := os.WriteFile(paths[i], src, 0600); err != nil {
+					b.Fatal(err)
+				}
+			}
+			var cache gguf.BlobCache
+			load := func(p string, expected int) {
+				m, err := cache.ReadModel(p, 1)
+				if err != nil || m.Tensors().Len() != expected {
+					b.Fatal("unexpected header", err)
+				}
+			}
+			cycle := func() {
+				load(active, 8192)
+				load(active, 8192)
+				for _, p := range paths {
+					load(p, tc.tensors)
+				}
+			}
+			cycle()
+			b.ReportAllocs()
+			for b.Loop() {
+				cycle()
+			}
+		})
+	}
+}
+
 func TestBlobCacheArrayLimitRanges(t *testing.T) {
 	path := writeMetadataFixture(t, gguftest.KV{
 		"general.architecture":          "qwen4exp",
