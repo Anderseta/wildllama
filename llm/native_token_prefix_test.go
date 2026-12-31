@@ -58,6 +58,88 @@ func TestNativeBatchTokenPrefixTail(t *testing.T) {
 	}
 }
 
+func TestNativeInterleavedTokenPrefixes(t *testing.T) {
+	// A row can match the next block of another group even when its first
+	// IDs differ. Include such decoys, short rows and several window wraps.
+	rows := make([][]int, 40)
+	for i := range rows {
+		switch i % 5 {
+		case 0:
+			rows[i] = []int{}
+		case 1:
+			rows[i] = []int{i}
+		default:
+			row := make([]int, 600)
+			for j := range row {
+				row[j] = 123456
+			}
+			if i%5 == 2 {
+				row[0] = 100000
+			}
+			if i%5 == 3 {
+				row[25] = 200000
+			}
+			row[len(row)-1] = i
+			rows[i] = row
+		}
+	}
+	wire, err := json.Marshal(map[string][][]int{"tokens_batch": rows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := compactTokenBatch(wire, len(rows))
+	clear(wire)
+	if !ok || !reflect.DeepEqual(got, rows) {
+		t.Fatal("interleaved prefixes changed token IDs or row order")
+	}
+	got[9][0] = -1
+	if got[4][0] != 123456 || got[14][0] != 123456 || cap(got[9]) != len(got[9]) {
+		t.Fatal("matching rows share writable storage")
+	}
+
+	prefix := "[" + strings.Repeat("123456,", 127)
+	for _, invalid := range []string{prefix + "01]", prefix + "]", prefix + "1,]", prefix + "1x]"} {
+		data := []byte(`{"tokens_batch":[` + prefix + "1],[],[3]," + invalid + "]}")
+		if _, ok := compactTokenBatch(data, 4); ok {
+			t.Fatalf("accepted invalid tail %q", invalid[len(prefix):])
+		}
+	}
+}
+
+func BenchmarkNativeInterleavedTokenPrefixes(b *testing.B) {
+	const rows, tokens = 8, 2048
+	for _, groups := range []int{1, 2, 4, rows} {
+		b.Run(fmt.Sprintf("groups=%d", groups), func(b *testing.B) {
+			batch := make([][]int, rows)
+			for i := range batch {
+				batch[i] = make([]int, tokens)
+				for j := range batch[i] {
+					// Common header, group instructions, unique document.
+					group := 0
+					if j >= 64 {
+						group = i % groups
+					}
+					if j >= 1536 {
+						group = i
+					}
+					batch[i][j] = (j*7919 + group*389) % 151000
+				}
+			}
+			wire, err := json.Marshal(map[string][][]int{"tokens_batch": batch})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				got, ok := compactTokenBatch(wire, rows)
+				if !ok || got[rows-1][1024] != batch[rows-1][1024] {
+					b.Fatal("wrong document prefix")
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkNativeBatchTokenPrefixes(b *testing.B) {
 	const rows, tokens = 8, 1024
 	for _, shared := range []int{0, 256, 768, 1023} {

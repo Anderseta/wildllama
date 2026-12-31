@@ -171,20 +171,33 @@ func decodeBatchTokenIDs(r *http.Response, count int) ([][]int, error) {
 	return result, nil
 }
 
-// Adjacent documents can share long instructions. Check complete blocks
-// against the previous validated row and stop at a comma, never mid-ID.
-// Unrelated rows pay for at most the first block comparison.
-func sharedTokenPrefix(row, previous []byte) int {
+// Interleaved documents can share different sets of instructions. Keep one
+// tokenizer window of validated rows, borrowing the wire only during decode.
+type tokenPrefixWindow [8][]byte
+
+func (w *tokenPrefixWindow) match(row []byte, index int) (source, start int) {
 	const block = 128
-	limit := min(len(row), len(previous))
 	matched := 0
-	for limit-matched >= block && bytes.Equal(row[matched:matched+block], previous[matched:matched+block]) {
-		matched += block
+	for i := index - 1; i >= max(0, index-len(w)) && len(row)-matched >= block; i-- {
+		prev := w[i%len(w)]
+		// Probe the first block past the best match. A candidate that
+		// extends it must also match every earlier byte, including '['.
+		next := matched + block
+		if len(prev) < next || !bytes.Equal(row[matched:next], prev[matched:next]) ||
+			!bytes.Equal(row[:matched], prev[:matched]) {
+			continue
+		}
+		source, matched = i, next
+		limit := min(len(row), len(prev))
+		for limit-matched >= block && bytes.Equal(row[matched:matched+block], prev[matched:matched+block]) {
+			matched += block
+		}
 	}
 	if matched == 0 {
-		return 1
+		return 0, 1
 	}
-	return bytes.LastIndexByte(row[:matched], ',') + 1
+	// Only reuse complete IDs, leaving any partial ID for validation.
+	return source, bytes.LastIndexByte(row[:matched], ',') + 1
 }
 
 func compactTokenBatch(data []byte, count int) ([][]int, bool) {
@@ -203,7 +216,7 @@ func compactTokenBatch(data []byte, count int) ([][]int, bool) {
 			flat = make([]int, 0, n)
 		}
 	}
-	var previous []byte
+	var recent tokenPrefixWindow
 	for i := range result {
 		if i != 0 {
 			rows, ok = bytes.CutPrefix(rows, []byte(","))
@@ -221,10 +234,11 @@ func compactTokenBatch(data []byte, count int) ([][]int, bool) {
 		} else {
 			start, dst := 1, flat
 			if flat != nil && i > 0 {
-				start = sharedTokenPrefix(row, previous)
+				var source int
+				source, start = recent.match(row, i)
 				if start > 1 {
 					n := bytes.Count(row[:start], []byte(","))
-					dst = append(dst, result[i-1][:n]...)
+					dst = append(dst, result[source][:n]...)
 				}
 			}
 			ids, _, ok := readCompactTokenIDsInto(row, false, start, dst)
@@ -236,7 +250,7 @@ func compactTokenBatch(data []byte, count int) ([][]int, bool) {
 				flat = ids[len(ids):]
 			}
 		}
-		previous = row
+		recent[i%len(recent)] = row
 		rows = rows[end+1:]
 	}
 	return result, bytes.Equal(rows, []byte("]}"))
