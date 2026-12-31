@@ -28,6 +28,7 @@ import (
 	"math"
 	"math/bits"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -2666,10 +2667,12 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return fmt.Errorf("failed to marshal completion request: %v", err)
 	}
 
-	serverReq, err := s.newNativePost(ctx, "/completion", buffer)
+	serverReq, err := s.newNativePost(ctx, "/completion", buffer.reader())
 	if err != nil {
 		return fmt.Errorf("error creating completion request: %w", err)
 	}
+	// net/http cannot infer a length for a segmented request body.
+	serverReq.ContentLength = int64(buffer.Len())
 
 	if s.launch.handoff != nil {
 		s.checkpointResident = ""
@@ -4343,7 +4346,25 @@ func decodeNativeTokens(body []byte, forward, countOnly bool) (nativeTokenReply,
 	return nativeTokenReply{ids: result.Tokens, count: len(result.Tokens)}, nil
 }
 
-func encodeNativeCompletion(req llamaServerCompletionRequest) (*bytes.Buffer, error) {
+// Forward the validated tokenizer reply in place. A grammar, schema or
+// long stop list can exceed its spare capacity. In that case let the HTTP
+// writer consume both slices without first copying the entire prompt.
+type nativeCompletionBody struct {
+	head, tail []byte
+}
+
+func (b nativeCompletionBody) Len() int { return len(b.head) + len(b.tail) }
+
+func (b nativeCompletionBody) Bytes() []byte { return append(b.head, b.tail...) }
+
+func (b nativeCompletionBody) reader() io.Reader {
+	if len(b.tail) > cap(b.head)-len(b.head) {
+		return &net.Buffers{b.head, b.tail}
+	}
+	return bytes.NewReader(b.Bytes())
+}
+
+func encodeNativeCompletion(req llamaServerCompletionRequest) (nativeCompletionBody, error) {
 	tokens, compact := req.Prompt.(compactCompletionTokens)
 	var media [][]byte
 	if compact {
@@ -4355,23 +4376,22 @@ func encodeNativeCompletion(req llamaServerCompletionRequest) (*bytes.Buffer, er
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(req); err != nil {
-		return nil, err
+		return nativeCompletionBody{}, err
 	}
 	if compact {
-		// "tokens" and "prompt" have the same width. Reuse the response buffer
-		// and append the encoded options, preserving a known HTTP Content-Length.
+		// "tokens" and "prompt" have the same width.
 		copy(tokens, `{"prompt":`)
 		tokens[len(tokens)-1] = ','
-		return bytes.NewBuffer(append(tokens, buf.Bytes()[1:]...)), nil
+		return nativeCompletionBody{head: tokens, tail: buf.Bytes()[1:]}, nil
 	}
 	if media != nil {
 		wire, err := encodeNativeMedia(buf.Bytes(), media)
 		if err != nil {
-			return nil, err
+			return nativeCompletionBody{}, err
 		}
-		return bytes.NewBuffer(wire), nil
+		return nativeCompletionBody{head: wire}, nil
 	}
-	return &buf, nil
+	return nativeCompletionBody{head: buf.Bytes()}, nil
 }
 
 func decodeTokenizeResponse(body []byte) ([]int, error) {

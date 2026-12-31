@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/ollama/ollama/api"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
@@ -29,6 +31,105 @@ func completionTokenFixture(tb testing.TB, count int) ([]int, []byte) {
 		tb.Fatal(err)
 	}
 	return ids, wire
+}
+
+func TestStructuredCompletionTokenForwarding(t *testing.T) {
+	const count = 8192
+	ids, reply := completionTokenFixture(t, count)
+	schema := `{"type":"object","description":"` + strings.Repeat("á <&> ", 1024) + `"}`
+	for _, tc := range []struct{ format, grammar, schema string }{
+		{"", "", ""},
+		{`"json"`, grammarJSON, ""},
+		{schema, "", schema},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				io.WriteString(w, `{"status":"ok"}`)
+			case "/tokenize":
+				w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
+				w.Write(reply)
+			case "/completion":
+				body, err := io.ReadAll(r.Body)
+				if err != nil || r.ContentLength != int64(len(body)) || len(r.TransferEncoding) != 0 {
+					t.Errorf("bad completion framing: length=%d bytes=%d transfer=%v err=%v", r.ContentLength, len(body), r.TransferEncoding, err)
+				}
+				var got struct {
+					Prompt   []int
+					NPredict int `json:"n_predict"`
+					Grammar  string
+					Schema   json.RawMessage `json:"json_schema"`
+					Stop     []string
+				}
+				if err := json.Unmarshal(body, &got); err != nil || !slices.Equal(got.Prompt, ids) || got.NPredict != 37 || !slices.Equal(got.Stop, []string{"<&>"}) {
+					t.Errorf("completion prompt or options changed: %v", err)
+				}
+				if got.Grammar != tc.grammar || string(got.Schema) != tc.schema {
+					t.Error("changed grammar or schema")
+				}
+				io.WriteString(w, "data: {\"stop\":true}\n\n")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		runner := llamaServerRunner{
+			port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client(), sem: semaphore.NewWeighted(1),
+			options: api.Options{Runner: api.Runner{NumCtx: count + 37}},
+			launch:  llamaServerLaunchConfig{config: LlamaServerConfig{ContextShift: true}},
+		}
+		opts := api.DefaultOptions()
+		opts.NumPredict, opts.Stop = 200, []string{"<&>"}
+		req := CompletionRequest{Prompt: "input", Options: &opts, Format: json.RawMessage(tc.format)}
+		err := runner.Completion(t.Context(), req, func(CompletionResponse) {})
+		srv.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStructuredCompletionForwarding(b *testing.B) {
+	const count = 65536
+	_, reply := completionTokenFixture(b, count)
+	transport := nativeReplyFixture(func(r *http.Request) (*http.Response, error) {
+		var body []byte
+		switch r.URL.Path {
+		case "/health":
+			body = []byte(`{"status":"ok"}`)
+		case "/tokenize":
+			body = reply
+		case "/completion":
+			n, err := io.Copy(io.Discard, io.LimitReader(r.Body, r.ContentLength+1))
+			if err != nil || n != r.ContentLength || n <= int64(len(reply)) {
+				b.Fatalf("length=%d bytes=%d err=%v", r.ContentLength, n, err)
+			}
+			body = []byte("data: {\"stop\":true}\n\n")
+		default:
+			b.Fatal(r.URL)
+		}
+		return &http.Response{StatusCode: 200, ContentLength: int64(len(body)), Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})
+	runner := llamaServerRunner{
+		client: &http.Client{Transport: transport}, sem: semaphore.NewWeighted(1),
+		options: api.Options{Runner: api.Runner{NumCtx: count + 37}},
+		launch:  llamaServerLaunchConfig{config: LlamaServerConfig{ContextShift: true}},
+	}
+	for _, tc := range []struct{ name, format string }{
+		{"plain", ""},
+		{"json", `"json"`},
+		{"schema", `{"type":"string","description":"` + strings.Repeat("x", 4096) + `"}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			opts := api.DefaultOptions()
+			req := CompletionRequest{Prompt: strings.Repeat("a ", count), Options: &opts, Format: json.RawMessage(tc.format)}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := runner.Completion(b.Context(), req, func(CompletionResponse) {}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestTruncatedCompletionTokenOrder(t *testing.T) {
