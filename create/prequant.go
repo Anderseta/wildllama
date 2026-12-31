@@ -147,11 +147,11 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 	// Model Optimizer keeps Flint's publisher-native per-expert tensor names.
 	// As with float imports, the Ollama artifact needs one bank per projection.
 	// Stack its packed words and calibrated scales without requantizing them.
-	expertGroups := make(map[string][]SourceTensor)
+	expertGroups := make(map[string][]string)
 	if slices.Contains(inv.Config.Architectures, "FlintForCausalLM") {
 		for _, name := range names {
 			if group, ok := perExpertGroup(name); ok && strings.HasSuffix(name, ".weight") {
-				expertGroups[group] = append(expertGroups[group], inv.Tensors[name])
+				expertGroups[group] = append(expertGroups[group], name)
 			}
 		}
 	}
@@ -159,8 +159,8 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 	for _, group := range sortedKeys(expertGroups) {
 		experts := expertGroups[group]
 		quantized := 0
-		for _, weight := range experts {
-			if _, ok := fused[weight.Name]; ok {
+		for _, name := range experts {
+			if _, ok := fused[name]; ok {
 				quantized++
 			}
 		}
@@ -170,16 +170,16 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 		var groupSpecs []BlobSpec
 		var err error
 		if quantized == 0 {
-			groupSpecs, err = planExpertGroup(group, experts, "", defaultQuantPolicy{})
+			groupSpecs, err = planExpertGroup(group, experts, inv, "", defaultQuantPolicy{})
 		} else {
-			groupSpecs, err = planPrequantExpertGroup(group, experts, fused)
+			groupSpecs, err = planPrequantExpertGroup(group, experts, inv, fused)
 		}
 		if err != nil {
 			return nil, err
 		}
 		specs = append(specs, groupSpecs...)
-		for _, weight := range experts {
-			consumed[weight.Name] = true
+		for _, name := range experts {
+			consumed[name] = true
 		}
 	}
 
@@ -197,11 +197,11 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 	return specs, nil
 }
 
-func planPrequantExpertGroup(group string, weights []SourceTensor, fused map[string]BlobSpec) ([]BlobSpec, error) {
+func planPrequantExpertGroup(group string, names []string, inv Inventory, fused map[string]BlobSpec) ([]BlobSpec, error) {
 	// The float importer's expert planner validates contiguous indices. Stacking
 	// copies the source bytes, so the output dtype and shape also perform the
 	// header-only U8 weight repack and FP8 scale relabeling.
-	specs, err := planExpertGroup(group, weights, "", defaultQuantPolicy{})
+	specs, err := planExpertGroup(group, names, inv, "", defaultQuantPolicy{})
 	if err != nil {
 		return nil, err
 	}

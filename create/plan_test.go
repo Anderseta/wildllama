@@ -1,11 +1,69 @@
 package create
 
 import (
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
 )
+
+func BenchmarkPlanExpertBanks(b *testing.B) {
+	const layers, experts = 8, 192
+	for _, kind := range []SourceKind{SourceFloat, SourceBlockFP8} {
+		b.Run(kind.String(), func(b *testing.B) {
+			inv := Inventory{Tensors: make(map[string]SourceTensor)}
+			for layer := range layers {
+				for i := range experts {
+					for _, proj := range []string{"up", "down", "gate"} {
+						name := fmt.Sprintf("model.layers.%d.mlp.experts.%d.%s_proj.weight", layer, i, proj)
+						t := SourceTensor{Name: name, Dtype: "BF16", Shape: []int32{1024, 2048}}
+						if kind == SourceBlockFP8 {
+							t.Dtype = "F8_E4M3"
+							scale := name + "_scale_inv"
+							inv.Tensors[scale] = SourceTensor{Name: scale, Dtype: "F32", Shape: []int32{8, 16}}
+						}
+						inv.Tensors[name] = t
+					}
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				plan, err := Plan(inv, Classification{Kind: kind}, defaultQuantPolicy{})
+				if err != nil || len(plan) != layers || len(plan[0].Tensors) != 3 {
+					b.Fatalf("planned %d banks: %v", len(plan), err)
+				}
+			}
+		})
+	}
+}
+
+func TestPlanMixedExpertAndPlainOrder(t *testing.T) {
+	const fp = "model.layers.0.mlp.experts"
+	const bf = "model.layers.1.mlp.experts"
+	inv := newInventory(sourceModelConfig{}, map[string]string{
+		"a.weight": "BF16", "z.weight": "F32",
+		"model.layers.0.norm.weight": "BF16",
+		fp + ".0.down.weight":        "F8_E4M3", fp + ".0.down.weight_scale": "F32",
+		bf + ".0.up.weight": "BF16",
+	})
+	plan, err := Plan(inv, Classification{Kind: SourceBlockFP8}, defaultQuantPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a.weight", "model.layers.0.norm.weight", "z.weight", bf, fp}
+	if len(plan) != len(want) {
+		t.Fatalf("planned %d blobs, want %d", len(plan), len(want))
+	}
+	for i, name := range want {
+		if plan[i].Name != name {
+			t.Fatalf("blob %d is %q, want %q", i, plan[i].Name, name)
+		}
+	}
+	if s := plan[4].Tensors[0].Sources; len(s) != 2 || s[0].Name != fp+".0.down.weight" || s[1].Name != fp+".0.down.weight_scale" {
+		t.Fatalf("wrong FP8 sources: %v", s)
+	}
+}
 
 func TestPlanRejectsOutputNameCollision(t *testing.T) {
 	// A source shipping both an MLX-pattern weight (foo.weight + foo.scales)
@@ -288,6 +346,16 @@ func TestPlanExpertGroupInvalidIndices(t *testing.T) {
 				"model.layers.0.mlp.experts.-1.gate_proj.weight": "BF16",
 			},
 			wantErr: `invalid expert index "-1"`,
+		},
+		{
+			name:    "signed zero",
+			tensors: map[string]string{"model.layers.0.mlp.experts.-0.gate_proj.weight": "BF16"},
+			wantErr: `invalid expert index "-0"`,
+		},
+		{
+			name:    "explicit positive",
+			tensors: map[string]string{"model.layers.0.mlp.experts.+1.gate_proj.weight": "BF16"},
+			wantErr: `invalid expert index "+1"`,
 		},
 		{
 			name: "projection count mismatch",

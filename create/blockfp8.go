@@ -23,23 +23,30 @@ func planBlockFP8(inv Inventory, target string, policy quantizePolicy) ([]BlobSp
 		}
 	}
 
-	groups := make(map[string][]SourceTensor)
-	fp8Groups := make(map[string][]SourceTensor)
-	specs := make([]BlobSpec, 0, len(inv.Tensors)-len(scales))
+	groups := make(map[string][]string)
+	fp8Groups := make(map[string][]string)
+	plain := names[:0]
 	for _, name := range names {
 		if weight, ok := fp8ScaleWeight(name); ok && scales[weight] == name {
 			continue
 		}
-		t := inv.Tensors[name]
-
-		if isFP8Weight(inv, name) {
-			// Disjoint per-expert FP8 weights are stacked, decoded, and
-			// quantized together by planFP8ExpertGroup; an already-stacked (3D)
-			// FP8 expert tensor falls through to the single-tensor decode below.
-			if gp, perExpert := perExpertGroup(name); perExpert {
-				fp8Groups[gp] = append(fp8Groups[gp], t)
-				continue
+		if gp, perExpert := perExpertGroup(name); perExpert {
+			if isFP8Weight(inv, name) {
+				fp8Groups[gp] = append(fp8Groups[gp], name)
+			} else {
+				groups[gp] = append(groups[gp], name)
 			}
+			continue
+		}
+		plain = append(plain, name)
+	}
+
+	// Hundreds of experts normally form one output blob per group.
+	// Already-stacked weights are still decoded individually.
+	specs := make([]BlobSpec, 0, len(plain)+len(groups)+len(fp8Groups))
+	for _, name := range plain {
+		t := inv.Tensors[name]
+		if strings.HasSuffix(name, ".weight") && isE4M3Dtype(t.Dtype) {
 			scaleName, ok := scales[name]
 			if !ok {
 				return nil, fmt.Errorf("fp8 weight %q has no scale companion", name)
@@ -58,11 +65,6 @@ func planBlockFP8(inv Inventory, target string, policy quantizePolicy) ([]BlobSp
 			continue
 		}
 
-		if gp, ok := perExpertGroup(name); ok {
-			groups[gp] = append(groups[gp], t)
-			continue
-		}
-
 		specs = append(specs, BlobSpec{
 			Name:    name,
 			Tensors: []TensorSpec{{Name: name, Sources: []SourceTensor{t}}},
@@ -70,7 +72,7 @@ func planBlockFP8(inv Inventory, target string, policy quantizePolicy) ([]BlobSp
 	}
 
 	for _, gp := range sortedKeys(groups) {
-		groupSpecs, err := planExpertGroup(gp, groups[gp], "", policy)
+		groupSpecs, err := planExpertGroup(gp, groups[gp], inv, "", policy)
 		if err != nil {
 			return nil, err
 		}
@@ -91,21 +93,21 @@ func planBlockFP8(inv Inventory, target string, policy quantizePolicy) ([]BlobSp
 // dequantized from FP8 with their block scales, and quantized per the policy.
 // The stacking, decode, and quantize all run on the MLX writer thread; the
 // planner only groups and orders the source weights and their scale companions.
-func planFP8ExpertGroup(groupPrefix string, tensors []SourceTensor, inv Inventory, scaleNames map[string]string, target string, policy quantizePolicy) ([]BlobSpec, error) {
-	byProj, expertCount, err := indexExpertProjections(groupPrefix, tensors)
+func planFP8ExpertGroup(groupPrefix string, names []string, inv Inventory, scaleNames map[string]string, target string, policy quantizePolicy) ([]BlobSpec, error) {
+	byProj, expertCount, err := indexExpertProjections(groupPrefix, names)
 	if err != nil {
 		return nil, err
 	}
-	var tensorSpecs []TensorSpec
+	tensorSpecs := make([]TensorSpec, 0, len(byProj))
 	for _, proj := range sortedKeys(byProj) {
 		experts := byProj[proj]
-		base := tensors[experts[0]]
+		base := inv.Tensors[names[experts[0]]]
 		// Sources are the N weights followed by the N scales, in expert order,
 		// matching what TransformDecodeStackFP8 expects.
 		sources := make([]SourceTensor, 2*expertCount)
 		weights, scales := sources[:expertCount], sources[expertCount:]
 		for i := range expertCount {
-			weight := tensors[experts[i]]
+			weight := inv.Tensors[names[experts[i]]]
 			scaleName, ok := scaleNames[weight.Name]
 			if !ok {
 				return nil, fmt.Errorf("fp8 expert weight %q has no scale companion", weight.Name)

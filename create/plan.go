@@ -143,11 +143,14 @@ func checkOutputCollisions(specs []BlobSpec) error {
 // per layer's expert group; every other tensor becomes its own blob, with the
 // quantization policy deciding which weights are quantized and to what.
 func planFloat(inv Inventory, quantize string, policy quantizePolicy) ([]BlobSpec, error) {
-	groups := make(map[string][]SourceTensor)
-	var plain []string
-	for _, name := range sortedTensorNames(inv) {
+	// Keep only names until the final sources are in expert order. Reuse
+	// the sorted slice's consumed prefix for non-expert weights.
+	groups := make(map[string][]string)
+	names := sortedTensorNames(inv)
+	plain := names[:0]
+	for _, name := range names {
 		if gp, ok := perExpertGroup(name); ok {
-			groups[gp] = append(groups[gp], inv.Tensors[name])
+			groups[gp] = append(groups[gp], name)
 		} else {
 			plain = append(plain, name)
 		}
@@ -167,7 +170,7 @@ func planFloat(inv Inventory, quantize string, policy quantizePolicy) ([]BlobSpe
 	}
 
 	for _, gp := range sortedKeys(groups) {
-		groupSpecs, err := planExpertGroup(gp, groups[gp], quantize, policy)
+		groupSpecs, err := planExpertGroup(gp, groups[gp], inv, quantize, policy)
 		if err != nil {
 			return nil, err
 		}
@@ -180,18 +183,18 @@ func planFloat(inv Inventory, quantize string, policy quantizePolicy) ([]BlobSpe
 // [experts, out, in] tensor. Uniform projections share one blob; mixed
 // precisions use one blob per projection so safetensors quantization metadata
 // always describes the entire blob.
-func planExpertGroup(groupPrefix string, tensors []SourceTensor, quantize string, policy quantizePolicy) ([]BlobSpec, error) {
-	byProj, expertCount, err := indexExpertProjections(groupPrefix, tensors)
+func planExpertGroup(groupPrefix string, names []string, inv Inventory, quantize string, policy quantizePolicy) ([]BlobSpec, error) {
+	byProj, expertCount, err := indexExpertProjections(groupPrefix, names)
 	if err != nil {
 		return nil, err
 	}
-	var tensorSpecs []TensorSpec
+	tensorSpecs := make([]TensorSpec, 0, len(byProj))
 	for _, proj := range sortedKeys(byProj) {
 		experts := byProj[proj]
-		base := tensors[experts[0]]
+		base := inv.Tensors[names[experts[0]]]
 		sources := make([]SourceTensor, expertCount)
 		for i := range expertCount {
-			e := tensors[experts[i]]
+			e := inv.Tensors[names[experts[i]]]
 			if e.Dtype != base.Dtype || !slices.Equal(e.Shape, base.Shape) {
 				return nil, fmt.Errorf("expert group %s projection %s has mismatched expert layout (%s %v vs %s %v)",
 					groupPrefix, proj, base.Dtype, base.Shape, e.Dtype, e.Shape)
@@ -256,7 +259,9 @@ func parseExpertTensor(groupPrefix, name string) (idx int, proj string, err erro
 	if err != nil {
 		return 0, "", fmt.Errorf("expert tensor %q has a non-numeric expert index %q", name, idxStr)
 	}
-	if idx < 0 || strconv.Itoa(idx) != idxStr {
+	// Atoi already checked the digits and range. Reject signs (including
+	// -0) and leading zeroes without formatting every index back to text.
+	if idxStr[0] == '-' || idxStr[0] == '+' || len(idxStr) > 1 && idxStr[0] == '0' {
 		return 0, "", fmt.Errorf("expert tensor %q has invalid expert index %q (must be a canonical non-negative integer)", name, idxStr)
 	}
 	return idx, proj, nil
@@ -265,10 +270,10 @@ func parseExpertTensor(groupPrefix, name string) (idx int, proj string, err erro
 // Index positions in the existing group instead of copying weight and scale
 // descriptors into temporary maps. Never size a slice from an expert ID:
 // validate the contiguous 0..N-1 set before allocating the packed sources.
-func indexExpertProjections(groupPrefix string, tensors []SourceTensor) (map[string]map[int]int, int, error) {
+func indexExpertProjections(groupPrefix string, names []string) (map[string]map[int]int, int, error) {
 	byProjection := make(map[string]map[int]int)
-	for pos, t := range tensors {
-		idx, proj, err := parseExpertTensor(groupPrefix, t.Name)
+	for pos, name := range names {
+		idx, proj, err := parseExpertTensor(groupPrefix, name)
 		if err != nil {
 			return nil, 0, err
 		}
