@@ -86,6 +86,32 @@ func BenchmarkNativeRenderedTemplate(b *testing.B) {
 	}
 }
 
+// Keep the request small to isolate decoding large /apply-template replies
+// from the cost of encoding the history in BenchmarkNativeCountedChat.
+func BenchmarkNativeCountedReply(b *testing.B) {
+	for _, tc := range []struct{ name, chunk string }{
+		{"prose", "A long history of questions and answers. "},
+		{"code", "func f() string { return \"Olá\" }\n"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			text := strings.Repeat(tc.chunk, 4096)
+			quoted, err := json.Marshal(text)
+			if err != nil {
+				b.Fatal(err)
+			}
+			r := countedChatRunner(`{"prompt":`+string(quoted)+`,"token_count":32768}`, nil)
+			b.SetBytes(int64(len(quoted)))
+			b.ReportAllocs()
+			for b.Loop() {
+				prompt, n, err := r.ApplyChatTemplateWithTokenCount(b.Context(), ChatRequest{})
+				if err != nil || n != 32768 || len(prompt) != len(text) {
+					b.Fatal(len(prompt), n, err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkNativeDetokenize(b *testing.B) {
 	for _, tc := range []struct {
 		name  string

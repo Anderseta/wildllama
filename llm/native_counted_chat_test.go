@@ -115,18 +115,43 @@ func TestDirectChatTokenCount(t *testing.T) {
 		`{"prompt":"bad","token_count":}`,
 		`{"prompt":"bad\q","token_count":1}`,
 		`{"prompt":"bad","token_count":1}{}`,
+		`{"prompt":"bad","error":"late","token_count":2}`,
+		`{"prompt":"x","prompt":"y","token_count":27}`,
+		`{"prompt":"bad\","token_count":7}`,
+		`{"prompt":"bad` + "\n" + `","token_count":1}`,
+		`{"prompt":"\ud83d\q","token_count":7}`,
 	} {
 		var ref llamaServerApplyTemplateResponse
 		wantErr := json.Unmarshal([]byte(raw), &ref)
-		if n, ok := directChatTokenCount([]byte(raw)); ok {
+		if text, n, ok := countedChatPrompt([]byte(raw), true); ok {
 			matches++
-			if wantErr != nil || ref.Prompt == nil || ref.TokenCount == nil || n != *ref.TokenCount {
+			if wantErr != nil || ref.Prompt == nil || ref.TokenCount == nil || n != *ref.TokenCount || text != "" {
 				t.Errorf("invalid shortcut for %q: count=%d err=%v", raw, n, wantErr)
 			}
+		}
+		runner := countedChatRunner(raw, nil)
+		prompt, count, err := runner.ApplyChatTemplateWithTokenCount(t.Context(), ChatRequest{})
+		if (err != nil) != (wantErr != nil) || err == nil && (prompt != *ref.Prompt || count != *ref.TokenCount) {
+			t.Errorf("counted template %q: prompt=%q count=%d err=%v, reference error=%v", raw, prompt, count, err, wantErr)
 		}
 	}
 	if matches != 5 {
 		t.Fatalf("matched %d standard replies, want 5", matches)
+	}
+}
+
+func TestCountedChatPromptOwnsText(t *testing.T) {
+	for _, part := range []string{`Olá 文`, `\t\\\"\r\n\/\b\f`} {
+		raw := []byte(`{"prompt":"` + strings.Repeat(part, 2048) + `","token_count":4096}`)
+		var ref llamaServerApplyTemplateResponse
+		if err := json.Unmarshal(raw, &ref); err != nil {
+			t.Fatal(err)
+		}
+		got, n, ok := countedChatPrompt(raw, false)
+		clear(raw) // released response buffers are cleared and reused
+		if !ok || got != *ref.Prompt || n != *ref.TokenCount {
+			t.Errorf("counted prompt changed after releasing reply for %q", part)
+		}
 	}
 }
 

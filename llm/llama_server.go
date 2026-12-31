@@ -3102,9 +3102,13 @@ func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *n
 		return llamaServerApplyTemplateResponse{}, api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes, memoryVersion)}
 	}
 
-	if !prepare && data.Stream {
-		if count, ok := directChatTokenCount(bodyBytes); ok {
-			return llamaServerApplyTemplateResponse{requestBody: wire, TokenCount: &count}, nil
+	if data.CountTokens {
+		countOnly := !prepare && data.Stream
+		if prompt, count, ok := countedChatPrompt(bodyBytes, countOnly); ok {
+			if countOnly {
+				return llamaServerApplyTemplateResponse{requestBody: wire, TokenCount: &count}, nil
+			}
+			return llamaServerApplyTemplateResponse{Prompt: new(prompt), TokenCount: &count}, nil
 		}
 	}
 	var lsResp llamaServerApplyTemplateResponse
@@ -3139,25 +3143,30 @@ func (f *nativeTokenFrame) readCount(dst *int) bool {
 	return err == nil
 }
 
-// Direct no-shift chat only needs the count. Validate the prompt as one
-// complete string without allocating a decoded copy of the entire history.
-// Older replies and other shapes use the regular template decoder.
-func directChatTokenCount(body []byte) (int, bool) {
+// A counted /apply-template reply can contain an entire rendered history.
+// Decode it once, or only check its syntax for direct no-shift chat. Leave
+// any additional fields (especially errors) to the regular JSON decoder.
+func countedChatPrompt(body []byte, countOnly bool) (string, int, bool) {
 	const prefix, marker = `{"prompt":`, `,"token_count":`
 	rest, ok := bytes.CutPrefix(body, []byte(prefix))
-	if !ok || len(rest) == 0 || rest[0] != '"' {
-		return 0, false
+	if !ok || len(rest) == 0 || rest[0] != '"' || bytes.HasSuffix(rest, []byte(`"}`)) {
+		return "", 0, false
 	}
 	i := bytes.LastIndex(rest, []byte(marker))
-	if i < 2 || rest[i-1] != '"' || !json.Valid(rest[:i]) {
-		return 0, false
+	if i < 2 || rest[i-1] != '"' {
+		return "", 0, false
 	}
 	frame := nativeTokenFrame(rest[i+len(marker):])
 	var count int
 	if !frame.readCount(&count) || !frame.take("}") || len(frame) != 0 {
-		return 0, false
+		return "", 0, false
 	}
-	return count, true
+	if countOnly {
+		// Direct no-shift chat does not consume the rendered text.
+		return "", count, json.Valid(rest[:i])
+	}
+	prompt, ok := nativeReplyText(rest[1 : i-1])
+	return prompt, count, ok
 }
 
 func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(ChatResponse)) error {

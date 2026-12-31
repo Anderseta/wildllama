@@ -18,7 +18,16 @@ func nativeReplyString(body []byte, prefix string) (string, bool) {
 		return "", false
 	}
 	raw, ok = bytes.CutSuffix(raw, []byte(`"}`))
-	if !ok || !utf8.Valid(raw) {
+	if !ok {
+		return "", false
+	}
+	return nativeReplyText(raw)
+}
+
+// raw excludes the enclosing quotes. The returned text must outlive the
+// response buffer, which can be released immediately after decoding.
+func nativeReplyText(raw []byte) (string, bool) {
+	if !utf8.Valid(raw) {
 		return "", false
 	}
 	var out strings.Builder
