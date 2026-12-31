@@ -10,7 +10,8 @@ import (
 
 type nativeChatEvent struct {
 	llamaServerChatResponse
-	text nativeTokenText
+	text     nativeTokenText
+	metadata []byte
 	// Tool continuations are consumed by the accumulator before the next
 	// frame. Only the assembled calls can reach a callback.
 	tool      [1]nativeToolCallDelta
@@ -168,12 +169,7 @@ func (r *nativeChatEvent) DecodeCompactEvent(event []byte) bool {
 		}
 	}
 	text := f.text(r.text.scratch[:])
-	if text == nil || toolIndex >= 0 && !f.take(`}}]`) ||
-		!f.take(`}}],"created":`) || !f.number() ||
-		!f.take(`,"id":`) || f.text(nil) == nil ||
-		!f.take(`,"model":`) || f.text(nil) == nil ||
-		!f.take(`,"system_fingerprint":`) || f.text(nil) == nil ||
-		!f.take(`,"object":"chat.completion.chunk"}`) || len(f) != 0 {
+	if text == nil || toolIndex >= 0 && !f.take(`}}]`) || !r.validMetadata(f) {
 		return false
 	}
 	r.Choices = append(r.Choices[:0], llamaServerChatChoice{})
@@ -186,6 +182,27 @@ func (r *nativeChatEvent) DecodeCompactEvent(event []byte) bool {
 		r.Choices[0].Delta.ReasoningContent = r.text.copyToken(text)
 	} else {
 		r.Choices[0].Delta.Content = r.text.copyToken(text)
+	}
+	return true
+}
+
+// A stream usually repeats the same timestamp, ID, model and fingerprint
+// after every delta. Remember only an exact, fully validated suffix. Copy it
+// before the scanner reuses the line, and never retain unusually large IDs.
+func (r *nativeChatEvent) validMetadata(f nativeTokenFrame) bool {
+	if len(r.metadata) != 0 && bytes.Equal(r.metadata, f) {
+		return true
+	}
+	wire := f
+	if !f.take(`}}],"created":`) || !f.number() ||
+		!f.take(`,"id":`) || f.text(nil) == nil ||
+		!f.take(`,"model":`) || f.text(nil) == nil ||
+		!f.take(`,"system_fingerprint":`) || f.text(nil) == nil ||
+		!f.take(`,"object":"chat.completion.chunk"}`) || len(f) != 0 {
+		return false
+	}
+	if len(wire) <= 512 {
+		r.metadata = append(r.metadata[:0], wire...)
 	}
 	return true
 }

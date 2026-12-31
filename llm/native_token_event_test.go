@@ -3,11 +3,15 @@ package llm
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/internal/streamio"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -78,6 +82,42 @@ func TestNativeTokenFrameParity(t *testing.T) {
 	check(strings.Replace(compactCompletionFixture, "false", "true", 1), false)
 }
 
+func BenchmarkNativeChatMetadata(b *testing.B) {
+	// Include scanner, callbacks and terminal validation without a network
+	// round trip. Alternate payloads and refresh the timestamp every 32 tokens.
+	base := strings.Replace(compactChatFixture, "fixture", "local-model-32B-Instruct-Q4_K_M", 1)
+	base = strings.Replace(base, "chatcmpl-f", "chatcmpl-eM52AYhQz0xwdM4U8qkEX4kL", 1)
+	var stream strings.Builder
+	for i := range 1024 {
+		frame := strings.Replace(base, "1795000000", strconv.Itoa(1795000000+i/32), 1)
+		if i%2 == 0 {
+			frame = strings.Replace(frame, "olá 文", `\n    \"code\"`, 1)
+		}
+		stream.WriteString("data: " + frame + "\n\n")
+	}
+	stream.WriteString("data: " + `{"choices":[{"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n")
+	runner := llamaServerRunner{sem: semaphore.NewWeighted(1)}
+	runner.client = &http.Client{Transport: nativeReplyFixture(func(req *http.Request) (*http.Response, error) {
+		body := stream.String()
+		if req.URL.Path == "/health" {
+			body = `{"status":"ok"}`
+		}
+		return &http.Response{StatusCode: 200, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	b.ReportAllocs()
+	for b.Loop() {
+		count := 0
+		err := runner.Chat(b.Context(), ChatRequest{}, func(resp ChatResponse) {
+			if resp.Message.Content != "" {
+				count++
+			}
+		})
+		if err != nil || count != 1024 {
+			b.Fatal(count, err)
+		}
+	}
+}
+
 func TestNativeToolDeltaEscapes(t *testing.T) {
 	for _, s := range []string{
 		`"pt-br ação"`, `"\\\"\n\t"`, `"\ud83d\ude80"`, `"\ud801"`, `"x\q"`, `""`,
@@ -93,6 +133,34 @@ func TestNativeToolDeltaEscapes(t *testing.T) {
 			t.Fatalf("mismatch %q: %#v %v, want %q %v", s, argument, got, expected, want)
 		}
 	}
+}
+
+func TestNativeChatRechecksChangedMetadata(t *testing.T) {
+	// Reuse the same line storage as an SSE scanner. A borrowed suffix
+	// would silently accept a same-length corruption of an earlier frame.
+	var event nativeChatEvent
+	var line [4096]byte
+	check := func(frame string, ok bool) {
+		t.Helper()
+		event.llamaServerChatResponse = llamaServerChatResponse{}
+		wire := line[:copy(line[:], frame)]
+		if event.DecodeCompactEvent(wire) != ok {
+			t.Fatalf("expected compact=%v for %q", ok, frame)
+		}
+		if !ok && len(event.Choices) != 0 {
+			t.Fatal("invalid frame published a choice")
+		}
+	}
+	check(compactChatFixture, true)
+	check(strings.Replace(compactChatFixture, "olá 文", "response", 1), true)
+	check(strings.Replace(compactChatFixture, "1795000000", "0795000000", 1), false)
+	check(strings.Replace(compactChatFixture, "fixture", `fix\qre`, 1), false)
+	check(strings.Replace(compactChatFixture, "chunk", "error", 1), false)
+	check(strings.Replace(compactChatFixture, "1795000000", "1795000001", 1), true)
+	check(compactToolFixture, true)
+	check(compactToolFixture[:len(compactToolFixture)-1]+`,"error":"late"}`, false)
+	check(strings.Replace(compactChatFixture, "fixture", strings.Repeat("model", 200), 1), true)
+	check(compactChatFixture, true)
 }
 
 func TestNativeTokenEventFraming(t *testing.T) {

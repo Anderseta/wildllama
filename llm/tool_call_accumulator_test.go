@@ -63,6 +63,31 @@ func TestAccumulatedToolCallsRequireCompleteArgumentsAtLimit(t *testing.T) {
 	}
 }
 
+func TestAccumulatedToolArgumentsParity(t *testing.T) {
+	for _, raw := range []string{
+		`{"name":"Olá\n\t!","seed":18446744073709551615,"opt":null,"enabled":true}`,
+		`{"a":"\ud801","b":"\ud83d\ude80"}`,
+		`{"key":"` + string([]byte{255}) + `"}`,
+		`{"a":"printf '[x] {y}'","b":[{"n":1}]}`,
+		`{"a":1,"\u0061":2}`, `{"a":1,"a":2}`, `{"a":1,}`, `{"a":01}`, `{"a":"\q"}`,
+		`{"a":1`, `{"a":}`, `{"a":1 "b":2}`, `{"a":2} trailing`, `{"a":1]}`,
+		`{"a":` + strings.Repeat("[", 10000) + "1" + strings.Repeat("]", 10000) + "}",
+	} {
+		var ref api.ToolCallFunctionArguments
+		wantErr := json.Unmarshal([]byte(raw), &ref)
+		acc := &llamaServerToolCallAccumulator{}
+		acc.append("call", "write", raw)
+		calls, err := accumulatedToolCalls(map[int]*llamaServerToolCallAccumulator{0: acc}, false)
+		if wantErr != nil {
+			if err == nil || !strings.Contains(err.Error(), wantErr.Error()) || len(calls) != 0 {
+				t.Fatalf("%.80q: got %v, want %v", raw, err, wantErr)
+			}
+		} else if err != nil || len(calls) != 1 || calls[0].Function.Arguments.String() != ref.String() {
+			t.Fatalf("%.80q: changed arguments, err=%v", raw, err)
+		}
+	}
+}
+
 func TestLlamaServerChatFragmentedToolCalls(t *testing.T) {
 	contents := []string{strings.Repeat("texto com ação, ", 4096), ""}
 	argumentRunes := make([][]rune, len(contents))

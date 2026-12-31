@@ -3469,11 +3469,16 @@ type llamaServerToolCallAccumulator struct {
 }
 
 func (a *llamaServerToolCallAccumulator) append(id, name, arguments string) {
+	// Most continuations have only argument text.
+	if id != "" {
+		a.id.WriteString(id)
+	}
+	if name != "" {
+		a.name.WriteString(name)
+	}
 	// A tool argument can be an entire source file, delivered in token-sized
 	// fragments. Keep the JSON bytes ready for validation without copying
 	// the whole file from a completed string into another byte slice.
-	a.id.WriteString(id)
-	a.name.WriteString(name)
 	a.arguments.WriteString(arguments)
 }
 
@@ -3540,7 +3545,7 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, allowMis
 			if arguments[0] != '{' {
 				return nil, fmt.Errorf("llama-server returned invalid tool call arguments for %q: expected an object", acc.name.String())
 			}
-			if err := json.Unmarshal(arguments, &args); err != nil {
+			if err := decodeNativeToolArguments(arguments, &args); err != nil {
 				return nil, fmt.Errorf("llama-server returned invalid tool call arguments for %q: %w", acc.name.String(), err)
 			}
 		}
@@ -3556,6 +3561,16 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, allowMis
 	}
 
 	return toolCalls, nil
+}
+
+// ToolCallFunctionArguments validates a complete object itself. Avoid an
+// extra JSON scan for flat calls. Keep the outer decoder's depth limit for
+// possible nested values and its error diagnostics for malformed input.
+func decodeNativeToolArguments(object []byte, args *api.ToolCallFunctionArguments) error {
+	if bytes.IndexByte(object[1:], '{') < 0 && bytes.IndexByte(object, '[') < 0 && args.UnmarshalJSON(object) == nil {
+		return nil
+	}
+	return json.Unmarshal(object, args)
 }
 
 func (s *llamaServerRunner) boundedChatOptions(options *api.Options) *api.Options {
