@@ -18,10 +18,11 @@ import (
 )
 
 type conditioningDigestEntry struct {
-	scope string
-	stamp string
-	hash  string
-	used  uint64
+	scope        string
+	stamp        string
+	hash         string
+	used         uint64
+	pendingIndex bool // verified before a conditioning work directory was selected
 }
 
 var conditioningDigests = struct {
@@ -374,14 +375,24 @@ func (memo *conditioningDigestMemo) cachedDigest(path, stamp string) string {
 		}
 	}
 	conditioningDigests.Lock()
-	defer conditioningDigests.Unlock()
 	entry, ok := conditioningDigests.entries[path]
 	if !ok || entry.stamp != stamp || entry.scope != "" && scope != entry.scope {
+		conditioningDigests.Unlock()
 		return ""
+	}
+	index := entry.pendingIndex && scope != ""
+	if index {
+		entry.pendingIndex = false
 	}
 	conditioningDigests.clock++
 	entry.used = conditioningDigests.clock
 	conditioningDigests.entries[path] = entry
+	conditioningDigests.Unlock()
+	if index {
+		// Persist on first use as if this request had read the weights.
+		// Disk access and index eviction must run outside the process lock.
+		memo.put(path, stamp, entry.hash)
+	}
 	return entry.hash
 }
 
@@ -392,9 +403,14 @@ func forgetConditioningDigest(path string) {
 }
 
 func rememberConditioningDigest(path, stamp, digest, scope string) {
+	rememberDigestEntry(path, conditioningDigestEntry{stamp: stamp, hash: digest, scope: scope})
+}
+
+func rememberDigestEntry(path string, entry conditioningDigestEntry) {
 	conditioningDigests.Lock()
 	conditioningDigests.clock++
-	conditioningDigests.entries[path] = conditioningDigestEntry{stamp: stamp, hash: digest, scope: scope, used: conditioningDigests.clock}
+	entry.used = conditioningDigests.clock
+	conditioningDigests.entries[path] = entry
 	if len(conditioningDigests.entries) > conditioningDigestLimit {
 		oldest, used := "", ^uint64(0)
 		for name, entry := range conditioningDigests.entries {

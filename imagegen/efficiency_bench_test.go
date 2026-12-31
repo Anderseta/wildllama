@@ -11,6 +11,58 @@ import (
 	"time"
 )
 
+func BenchmarkReferenceAdapterAcrossRuns(b *testing.B) {
+	const count = 2048
+	names := make([]string, count)
+	tensors := make([]fixtureTensor, count)
+	for i := range names {
+		names[i] = fmt.Sprintf("model.diffusion_model.transformer_blocks.%d.attn.to_q.weight", i)
+		tensors[i] = fixtureTensor{names[i], "F32", []int64{1}, make([]byte, 4)}
+	}
+	safe := filepath.Join(b.TempDir(), "model.safetensors")
+	writeSafeFixture(b, safe, tensors)
+	gguf, _ := writeGGUFTensorFixture(b, append(names, "video_patch_proj.weight", "condition_proj.weight"))
+	// The NTFS change-time guard conservatively bypasses very recent files.
+	time.Sleep(1100 * time.Millisecond)
+	for _, tc := range []struct{ format, path, want string }{
+		{"safetensors", safe, "<image1>"}, {"GGUF", gguf, "<Picture 1>"},
+	} {
+		b.Run(tc.format, func(b *testing.B) {
+			p := Profile{DiffusionModel: tc.path}
+			for b.Loop() {
+				got, _ := p.withReferenceProbe().runnerReferencePrompts(1, "<image1>", "")
+				if got != tc.want {
+					b.Fatal(got)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkVerifiedEncoderConditioning(b *testing.B) {
+	data := make([]byte, 32<<20)
+	path := filepath.Join(b.TempDir(), "encoder.gguf")
+	putModel(b, path, data)
+	want := digest(data)
+	time.Sleep(1100 * time.Millisecond)
+	var hashed int64
+	for b.Loop() {
+		forgetConditioningDigest(path)
+		if err := VerifyComponentFile(b.Context(), path, int64(len(data)), want, nil); err != nil {
+			b.Fatal(err)
+		}
+		got, err := conditioningFileIdentity(b.Context(), path, true, func(done, total int64) {
+			if done == total {
+				hashed += done
+			}
+		})
+		if err != nil || got != want {
+			b.Fatal(got, err)
+		}
+	}
+	b.ReportMetric(float64(hashed)/float64(b.N), "rehashed-B/op")
+}
+
 // Repeated inventory scans visit the same files in directory order.
 func BenchmarkLoRALibraryScan(b *testing.B) {
 	dir := b.TempDir()

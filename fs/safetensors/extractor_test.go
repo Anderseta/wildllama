@@ -70,6 +70,28 @@ func createTestSafetensors(t *testing.T, path string, tensors map[string]struct 
 	}
 }
 
+func TestReadHeaderFromFileLeavesPayloadUnread(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model.safetensors")
+	createRawSafetensors(t, path, map[string]any{
+		"tensor": TensorInfo{Dtype: "F32", Shape: []int32{1}, DataOffsets: []int64{0, 4}},
+	}, []byte("data"))
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	header, offset, size, err := ReadHeaderFromFile(f)
+	if err != nil || header["tensor"].Dtype != "F32" || size != 4 {
+		t.Fatal(header, size, err)
+	}
+	if pos, err := f.Seek(0, io.SeekCurrent); err != nil || pos != offset {
+		t.Fatal(pos, offset, err)
+	}
+	if data, err := io.ReadAll(f); err != nil || string(data) != "data" {
+		t.Fatal(string(data), err)
+	}
+}
+
 func createRawSafetensors(t *testing.T, path string, header map[string]any, data []byte) {
 	t.Helper()
 

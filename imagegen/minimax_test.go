@@ -63,7 +63,7 @@ func TestInspectGGUFCombinedEncoder(t *testing.T) {
 	}
 }
 
-func writeGGUFTensorFixture(t *testing.T, names []string) (string, int) {
+func writeGGUFTensorFixture(t testing.TB, names []string) (string, int) {
 	t.Helper()
 	var buf bytes.Buffer
 	put := func(v any) {

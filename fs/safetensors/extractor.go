@@ -283,13 +283,7 @@ func OpenForExtraction(path string) (*TensorExtractor, error) {
 		return nil, fmt.Errorf("failed to open file: %w", err)
 	}
 
-	headerBytes, dataOffset, dataSize, err := readHeaderBytes(f)
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-
-	header, err := DecodeHeader(headerBytes, dataSize)
+	header, dataOffset, dataSize, err := ReadHeaderFromFile(f)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -301,6 +295,21 @@ func OpenForExtraction(path string) (*TensorExtractor, error) {
 		dataOffset: dataOffset,
 		header:     header,
 	}, nil
+}
+
+// ReadHeaderFromFile validates a safetensors header on an already open file
+// positioned at its start. It returns the tensor index, data offset and
+// payload size. The caller retains ownership of the file.
+func ReadHeaderFromFile(f *os.File) (map[string]TensorInfo, int64, int64, error) {
+	data, offset, size, err := readHeaderBytes(f)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	header, err := DecodeHeader(data, size)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return header, offset, size, nil
 }
 
 // DecodeHeader validates a safetensors JSON header against its payload length.

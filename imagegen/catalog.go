@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ollama/ollama/internal/filesnapshot"
 )
 
 func miniMaxVideoEncoder() Component {
@@ -628,17 +630,19 @@ func VerifyComponentFile(ctx context.Context, path string, size int64, digest st
 		return err
 	}
 	defer f.Close()
-	info, err := f.Stat()
+	before, err := snapshotOpenVideo(f)
 	if err != nil {
 		return err
 	}
+	info := before.info
 	if size > 0 && info.Size() != size {
 		return errors.New("component size mismatch")
 	}
 	if !info.Mode().IsRegular() {
 		return errors.New("component must be a regular file")
 	}
-	stamp, reliable := conditioningFileStamp(f, info)
+	// Check before the read. A long pass may outlast the NTFS guard.
+	reusable := before.stamp != "" && conditioningStampCanReuse(before.stamp) && !strings.HasSuffix(path, ".part")
 	hash := sha256.New()
 	buffer := make([]byte, max(1, min(info.Size(), 4<<20)))
 	var total int64
@@ -675,13 +679,22 @@ func VerifyComponentFile(ctx context.Context, path string, size int64, digest st
 	if err != nil {
 		return err
 	}
-	after, ok := conditioningFileStamp(f, current)
-	if !os.SameFile(info, current) || total != info.Size() || current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) ||
-		reliable && (!ok || after != stamp) {
+	after, err := snapshotOpenVideo(f)
+	if err != nil {
+		return err
+	}
+	if !before.same(after) || total != info.Size() || !filesnapshot.Same(info, current) {
 		return errors.New("component changed during verification")
 	}
-	if !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), digest) {
+	computed := hex.EncodeToString(hash.Sum(nil))
+	if !strings.EqualFold(computed, digest) {
 		return errComponentChecksum
+	}
+	// A local import or shared video encoder may have no download receipt.
+	// Keep the actual verified digest for the first conditioning request.
+	// Never use this cache to bypass explicit component verification.
+	if reusable {
+		rememberDigestEntry(path, conditioningDigestEntry{stamp: before.stamp, hash: computed, pendingIndex: true})
 	}
 	return nil
 }

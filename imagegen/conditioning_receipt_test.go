@@ -1,6 +1,7 @@
 package imagegen
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,60 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestVerifiedEncoderConditioning(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
+	path := filepath.Join(root, "encoder.gguf")
+	data := modelBytes()
+	putModel(t, path, data)
+	putModel(t, path+".part", data)
+	part, err := snapshotModelComponent(path + ".part")
+	require.NoError(t, err)
+	snap, err := snapshotModelComponent(path)
+	require.NoError(t, err)
+	if snap.stamp == "" {
+		t.Skip("no stable file identity")
+	}
+	require.Eventually(t, func() bool { return conditioningStampCanReuse(part.stamp) }, 3*time.Second, 10*time.Millisecond)
+	size, want := int64(len(data)), digest(data)
+	require.NoError(t, VerifyComponentFile(ctx, path+".part", size, want, nil))
+	require.Empty(t, (*conditioningDigestMemo)(nil).cachedDigest(path+".part", part.stamp))
+
+	cancelled, cancel := context.WithCancel(ctx)
+	err = VerifyComponentFile(cancelled, path, size, want, func(int64) { cancel() })
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, VerifyComponentFile(ctx, path, size, strings.Repeat("0", 64), nil), errComponentChecksum)
+	require.Empty(t, (*conditioningDigestMemo)(nil).cachedDigest(path, snap.stamp))
+
+	// An explicit verification always streams the file, even if the cache
+	// contains a digest. A subsequent conditioning request needs no reread.
+	rememberConditioningDigest(path, snap.stamp, strings.Repeat("0", 64), "")
+	require.NoError(t, VerifyComponentFile(ctx, path, size, strings.ToUpper(want), nil))
+	memo := &conditioningDigestMemo{directory: root}
+	got, err := memo.fileIdentity(ctx, path, true, func(int64, int64) { t.Error("encoder reread after verification") })
+	memo.close(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	// First use must still populate the work directory's persistent index.
+	forgetConditioningDigest(path)
+	reopened := openConditioningDigestMemo(root)
+	defer reopened.close(ctx)
+	require.Equal(t, want, reopened.get(path, snap.stamp))
+	data[len(data)-1] ^= 1
+	putModel(t, path, data)
+	require.NoError(t, os.Chtimes(path, snap.info.ModTime(), snap.info.ModTime()))
+	got, err = reopened.fileIdentity(ctx, path, true)
+	require.NoError(t, err)
+	require.Equal(t, digest(data), got)
+
+	forgetConditioningDigest(path)
+	err = VerifyComponentFile(ctx, path, size, digest(data), func(done int64) {
+		if done == size {
+			require.NoError(t, os.Truncate(path, 0))
+		}
+	})
+	require.ErrorContains(t, err, "changed during verification")
+}
 
 func TestConditioningManagedRecipeComponents(t *testing.T) {
 	root := t.TempDir()

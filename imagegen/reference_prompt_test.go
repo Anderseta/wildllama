@@ -1,10 +1,63 @@
 package imagegen
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestReferenceProbeRechecksSameSizeFile(t *testing.T) {
+	h3, _ := writeGGUFTensorFixture(t, []string{"video_patch_proj.weight", "condition_proj.weight"})
+	other := filepath.Join(t.TempDir(), "other.safetensors")
+	writeSafeFixture(t, other, []fixtureTensor{
+		{"video_patch_proj.weight", "F32", []int64{1}, make([]byte, 4)},
+		{"different_proj.weight", "F32", []int64{1}, make([]byte, 4)},
+	})
+	bad := filepath.Join(t.TempDir(), "invalid.safetensors")
+	putModel(t, bad, []byte("invalid metadata"))
+	snap, err := snapshotModelComponent(bad)
+	require.NoError(t, err)
+	if snap.stamp == "" {
+		t.Skip("no stable file identity")
+	}
+	require.Eventually(t, func() bool { return conditioningStampCanReuse(snap.stamp) }, 3*time.Second, 10*time.Millisecond)
+	cached := func(path string) bool {
+		referenceProbes.Lock()
+		defer referenceProbes.Unlock()
+		for _, result := range referenceProbes.recent {
+			if result.path == path {
+				return true
+			}
+		}
+		return false
+	}
+	require.Nil(t, detectImageReferenceAdapter(bad))
+	require.False(t, cached(bad), "a read error must not be cached as a no-match")
+	for _, tc := range []struct {
+		path     string
+		match    bool
+		from, to string
+	}{
+		{h3, true, "condition_proj", "different_proj"},
+		{other, false, "different_proj", "condition_proj"},
+	} {
+		before, err := os.Stat(tc.path)
+		require.NoError(t, err)
+		for range 2 {
+			require.Equal(t, tc.match, detectImageReferenceAdapter(tc.path) != nil)
+		}
+		require.True(t, cached(tc.path))
+		data, err := os.ReadFile(tc.path)
+		require.NoError(t, err)
+		putModel(t, tc.path, bytes.Replace(data, []byte(tc.from), []byte(tc.to), 1))
+		require.NoError(t, os.Chtimes(tc.path, before.ModTime(), before.ModTime()))
+		require.Equal(t, !tc.match, detectImageReferenceAdapter(tc.path) != nil)
+	}
+}
 
 func TestRunnerReferencePrompts(t *testing.T) {
 	names := []string{"video_patch_proj.weight", "model.diffusion_model.condition_proj.weight"}

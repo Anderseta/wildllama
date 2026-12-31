@@ -59,7 +59,7 @@ func formatReferencePrompts(format string, count int, positive, negative string)
 }
 
 // An edit can need the same model header for its prompt, series and allocator.
-// Drop the lookup at the end of the run so model replacements take effect.
+// Recheck file identity on the next run so model replacements take effect.
 func (p Profile) withReferenceProbe() Profile {
 	path := p.DiffusionModel
 	p.lookupReferenceAdapter = sync.OnceValue(func() *imageReferenceAdapter {
@@ -82,8 +82,58 @@ func (p Profile) imageReferenceFormat() string {
 	return ""
 }
 
-// Read model headers only, never weight payloads.
+// Keep only the syntax decision, including a successful no-match for Qwen.
+// A new run must open the path again, even when its mtime hasn't changed.
+type referenceProbeResult struct {
+	path, stamp string
+	adapter     *imageReferenceAdapter
+}
+
+var referenceProbes struct {
+	sync.Mutex
+	recent [8]referenceProbeResult
+	next   int
+}
+
 func detectImageReferenceAdapter(path string) *imageReferenceAdapter {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != ".gguf" && ext != ".safetensors" {
+		return nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	before, err := snapshotOpenVideo(file)
+	reusable := err == nil && before.info.Mode().IsRegular() && before.stamp != "" && conditioningStampCanReuse(before.stamp)
+	if reusable {
+		referenceProbes.Lock()
+		for _, probe := range referenceProbes.recent {
+			if probe.path == path && probe.stamp == before.stamp {
+				referenceProbes.Unlock()
+				return probe.adapter
+			}
+		}
+		referenceProbes.Unlock()
+	}
+	adapter, err := readImageReferenceAdapter(file, ext)
+	if err != nil {
+		return nil
+	}
+	if reusable {
+		if after, err := snapshotOpenVideo(file); err == nil && before.same(after) {
+			referenceProbes.Lock()
+			referenceProbes.recent[referenceProbes.next] = referenceProbeResult{path, before.stamp, adapter}
+			referenceProbes.next = (referenceProbes.next + 1) % len(referenceProbes.recent)
+			referenceProbes.Unlock()
+		}
+	}
+	return adapter
+}
+
+// Read model headers only, never weight payloads.
+func readImageReferenceAdapter(file *os.File, ext string) (*imageReferenceAdapter, error) {
 	names := make(map[string]bool)
 	for _, adapter := range imageReferenceAdapters {
 		for _, name := range adapter.required {
@@ -93,16 +143,11 @@ func detectImageReferenceAdapter(path string) *imageReferenceAdapter {
 			names[name] = false
 		}
 	}
-	switch strings.ToLower(filepath.Ext(path)) {
+	switch ext {
 	case ".gguf":
-		file, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		defer file.Close()
 		metadata, err := gguf.ReadDiffusionMetadata(file, 32)
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		for name := range metadata.TensorTypes() {
 			name = strings.TrimPrefix(strings.TrimPrefix(name, "model."), "diffusion_model.")
@@ -111,16 +156,15 @@ func detectImageReferenceAdapter(path string) *imageReferenceAdapter {
 			}
 		}
 	case ".safetensors":
-		tensors, err := safetensors.OpenForExtraction(path)
+		tensors, _, _, err := safetensors.ReadHeaderFromFile(file)
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		defer tensors.Close()
-		// The extractor already indexed the names. Probe just the recognized
+		// The header already indexes names. Probe just the recognized
 		// spellings instead of sorting and copying the full tensor list.
 		for name := range names {
 			for _, prefix := range [...]string{"", "model.", "diffusion_model.", "model.diffusion_model."} {
-				if tensors.HasTensor(prefix + name) {
+				if _, found := tensors[prefix+name]; found {
 					names[name] = true
 					break
 				}
@@ -140,7 +184,7 @@ adapters:
 				continue adapters
 			}
 		}
-		return adapter
+		return adapter, nil
 	}
-	return nil
+	return nil, nil
 }
