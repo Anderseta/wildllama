@@ -145,6 +145,34 @@ Run `go test -run '^$' -bench
 uses a synthetic token counter. The filtered completion benchmark applies
 only when the runner filters partial events.
 
+## Reuse within a single request
+
+* Following SGLang's [instruction handling](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/parser/muse_spark_chat_template.py#L484-L515),
+  Qwen 3.5, 3.8 and VL render leading system and developer messages separately
+  from the history. Interleaved instructions retain the existing normalization.
+* The [Messages protocol](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/entrypoints/anthropic/protocol.py#L200)
+  and [streaming deltas](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/entrypoints/anthropic/serving.py#L2128-L2213)
+  inform the direct decoding of content blocks and synchronous event writes.
+  The writer borrows scratch space per stream, flushes each event as before
+  and releases references after the write. The public converter still returns
+  independently owned events.
+* Inspired by [per-image reuse](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/managers/mm_schedule.py#L863-L940)
+  and [media packing](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/utils/media_wire.py#L78-L154), the native request
+  encoder reuses base64 spans for byte-identical attachments of at least
+  4 KiB among four recent entries. Mixed audio can go directly into the
+  final request. All media still appear in their original order on the wire.
+* Adapting [prefix matching](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/mem_cache/radix_cache.py#L463)
+  to embedding batches, the sequential tokenizer window remembers up to four
+  truncated prefixes. All retained token IDs must match to reuse the decoded
+  text. The window is cleared before inference. Individual workers and
+  retries after a physical context limit bypass this lookup.
+
+Measure preparation and serialization separately from model throughput.
+
+```sh
+go test -run '^$' -bench 'Benchmark(QwenInstructionPrefix|MessagesWire|DecodeCodingMessages|MessagesHistoryConversion|MessagesToolResults|MessagesUserText|NativeMediaWire|EmbeddingPrefixWindow)$' -benchmem ./model/renderers ./anthropic ./middleware ./llm ./server
+```
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
