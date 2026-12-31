@@ -248,11 +248,17 @@ func TestReviewedHistoryTemplateBoundToFamily(t *testing.T) {
 	const qwen4 = "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"
 	const muse = "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
 	for _, tc := range []struct {
-		digest  string
-		glimmer bool
-	}{{qwen4, false}, {muse, true}} {
-		if !reviewedHistoryTemplate(tc.digest, tc.glimmer) || reviewedHistoryTemplate(tc.digest, !tc.glimmer) ||
-			reviewedHistoryTemplate(tc.digest[:63], tc.glimmer) {
+		digest      string
+		arch, other string
+	}{
+		{qwen4, "qwen4exp", "muse-glimmer"}, {muse, "muse-glimmer", "qwen4exp"},
+		{"cc1ede0b07bfb931eeafea64edd9d2e2018add2587aa5a491b8d48ff64f34a36", "nemochonk", "nanbeige"},
+		{"36e3a42e5cf14cd0020e72d92e1fdd9970f59b82170e421f0cbe1bb42bead3f0", "gemma4", "qwen35"},
+		{"480576bd2ef80726a0dba6406d72ca37f4f4f9ca747c7f1c8d159dbdf40f6929", "spark2_5", "gemma4"},
+		{"f2b1e2a1be25d277e8c903a2aa4d69ca5fd8a0fcb37d4792088e72426df5b91c", "nanbeige", "qwen35"},
+	} {
+		if !reviewedHistoryTemplate(tc.digest, tc.arch) || reviewedHistoryTemplate(tc.digest, tc.other) ||
+			reviewedHistoryTemplate(tc.digest[:63], tc.arch) {
 			t.Fatal("wrong family or partial fingerprint admitted")
 		}
 	}

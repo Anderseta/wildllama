@@ -7,9 +7,14 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/ollama/ollama/api"
 )
+
+// Below eight possible cuts a linear walk is already small. A conversation
+// with only a few tool exchanges can still contain megabytes of source.
+const promptSearchThreshold = 8
 
 // Exclude starts rejected by the template, then report the last boundary
 // eligible for binary search. Only reviewed templates remove whole,
@@ -18,17 +23,12 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 	if m == nil {
 		return -1
 	}
-	var source string
+	var source, arch string
 	var requireQuery bool
-	var muse bool
 	if native {
-		arch := m.metadata.String("general.architecture")
-		muse = arch == "muse-glimmer"
-		if !muse && !strings.HasPrefix(arch, "qwen") {
-			return -1
-		}
+		arch = m.metadata.String("general.architecture")
 		source = m.metadata.String("tokenizer.chat_template")
-		requireQuery = !muse && strings.Contains(source, "raise_exception('No user query found in messages.')")
+		requireQuery = strings.HasPrefix(arch, "qwen") && strings.Contains(source, "raise_exception('No user query found in messages.')")
 	} else {
 		switch resolveRendererName(m) {
 		case "qwen3.8", "d3":
@@ -53,17 +53,26 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 		// question it answers instead of submitting an invalid query-less turn.
 		clear(starts[lastQuery+1:])
 	}
-	if len(messages) < 32 {
+	if len(messages) < promptSearchThreshold || lastQuery < 0 {
 		return -1
 	}
-	if native {
-		source = strings.ReplaceAll(source, "\r\n", "\n")
-		if !reviewedHistoryTemplate(fmt.Sprintf("%x", sha256.Sum256([]byte(source))), muse) {
+	if native && !knownHistorySource(source, arch) {
+		return -1
+	}
+	// The last query is present at every probe. Attachments on that query
+	// keep the same positions, numbering and media budget. Cutting earlier
+	// media can renumber placeholders, so keep that case on the general path.
+	fixedMedia := !native || strings.HasPrefix(arch, "qwen") || arch == "muse-glimmer"
+	plainText := arch == "gemma4" || arch == "nemochonk"
+	for i := range messages {
+		message := &messages[i]
+		if len(message.Images) > 0 && (!fixedMedia || i != lastQuery) {
 			return -1
 		}
-	}
-	for i, message := range messages {
-		if len(message.Images) > 0 {
+		// Gemma folds consecutive assistant messages together. NemoChonk's
+		// text template only defines user and assistant turns.
+		if plainText && (len(message.ToolCalls) > 0 || message.Role == "tool" ||
+			message.Role == "assistant" && i > 0 && messages[i-1].Role == "assistant") {
 			return -1
 		}
 		switch message.Role {
@@ -74,7 +83,7 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 		case "tool":
 			// Muse can resolve tool names by scanning other messages.
 			// Keep the general path when the result has no explicit ID.
-			if muse && message.ToolCallID == "" {
+			if arch == "muse-glimmer" && message.ToolCallID == "" {
 				return -1
 			}
 		case "user", "assistant":
@@ -91,12 +100,45 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 	return lastQuery
 }
 
+// At most one normalized string per reviewed digest. Never cache unknown
+// templates or retain model buffers, rendered prompts or private messages.
+var knownHistoryDigests sync.Map
+
+func knownHistorySource(source, arch string) bool {
+	// The largest reviewed source is under 18 KiB, including CRLF.
+	if source == "" || len(source) > 32<<10 {
+		return false
+	}
+	source = strings.ReplaceAll(source, "\r\n", "\n")
+	if digest, ok := knownHistoryDigests.Load(source); ok {
+		return reviewedHistoryTemplate(digest.(string), arch)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(source)))
+	if !reviewedHistoryTemplate(digest, arch) {
+		return false
+	}
+	knownHistoryDigests.Store(strings.Clone(source), digest)
+	return true
+}
+
 // Match the exact embedded source, never a model name. The Qwen4 template
 // orders results within a tool group, so the caller must retain whole groups.
 // Muse chooses the end marker from the *next* role, unchanged by prefix cuts.
-func reviewedHistoryTemplate(digest string, muse bool) bool {
-	if muse {
+func reviewedHistoryTemplate(digest, arch string) bool {
+	switch arch {
+	case "muse-glimmer":
 		return digest == "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+	case "nemochonk":
+		return digest == "cc1ede0b07bfb931eeafea64edd9d2e2018add2587aa5a491b8d48ff64f34a36"
+	case "gemma4":
+		return digest == "36e3a42e5cf14cd0020e72d92e1fdd9970f59b82170e421f0cbe1bb42bead3f0"
+	case "spark2_5":
+		return digest == "480576bd2ef80726a0dba6406d72ca37f4f4f9ca747c7f1c8d159dbdf40f6929"
+	case "nanbeige":
+		return digest == "f2b1e2a1be25d277e8c903a2aa4d69ca5fd8a0fcb37d4792088e72426df5b91c"
+	}
+	if !strings.HasPrefix(arch, "qwen") {
+		return false
 	}
 	switch digest {
 	case "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715", // Qwen3.5
@@ -210,19 +252,28 @@ func fittingPromptStart(ctx context.Context, messages []api.Message, budget int,
 		return size, err
 	}
 	next := 1
-	if len(starts) >= 32 {
+	if len(starts) >= promptSearchThreshold {
 		high := sort.Search(len(starts), func(i int) bool { return starts[i] > monotonicLimit }) - 1
 		if high > 1 {
+			low, lowTokens := 0, size
+			// Preserve the two-call path for short histories and fixed
+			// attachments if dropping a single turn suffices.
+			if len(starts) < 32 || len(messages[starts[high]].Images) != 0 {
+				low = 1
+				lowTokens, err = countAt(low)
+				if err != nil || lowTokens <= budget {
+					return starts[low], err
+				}
+			}
 			highTokens, err := countAt(high)
 			if err != nil {
 				return 0, err
 			}
 			if highTokens <= budget {
-				low, lowTokens := 0, size
 				// Estimate the next legal cut from the two exact counts. Halve the
 				// maximum remaining span on every probe: even one enormous tool
 				// reply or a long plateau costs at most one extra bisection probe.
-				span := high
+				span := high - low
 				for high-low > 1 {
 					gap := high - low
 					fraction := float64(lowTokens-budget) / float64(lowTokens-highTokens)

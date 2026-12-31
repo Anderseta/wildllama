@@ -4119,7 +4119,13 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		}
 	}
 	currMsgIdx, err := fittingPromptStart(ctx, req.Messages, opts.NumCtx, func(valid []bool) int {
-		return monotonicPromptLimit(m, req.Messages, true, valid)
+		limit := monotonicPromptLimit(m, req.Messages, true, valid)
+		if limit >= 0 && hasMediaCounter && len(req.Messages[limit].Images) != 0 {
+			// A custom backend can price the same attachment differently
+			// as the prompt changes. Its counter need not be monotonic.
+			return -1
+		}
+		return limit
 	}, func(i int) (int, error) {
 		renderReq := *req
 		if i > 0 {
