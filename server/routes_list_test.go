@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -386,6 +387,40 @@ func TestListSelectsOneRunnerForSharedChild(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].Digest != child.Digest() || rows[0].Details.Runner != manifest.RunnerLlamaCPP {
 		t.Fatalf("expected one row for the selected reference and its runner, got %+v", rows)
+	}
+}
+
+func BenchmarkListRegularGGUFModels(b *testing.B) {
+	b.Setenv("OLLAMA_MODELS", b.TempDir())
+	for i := range 13 {
+		name := fmt.Sprintf("catalog-%02d", i)
+		writeShowManifestVariant(b, name, manifest.RunnerLlamaCPP, manifest.FormatGGUF,
+			model.ConfigV2{ModelFormat: manifest.FormatGGUF}, map[string]any{
+				"general.architecture": "qwen4exp", "tokenizer.chat_template": "{{ messages }}",
+				"qwen4exp.context_length": uint32(65536), "general.name": name,
+			})
+		n := model.ParseName(name)
+		data, err := manifest.ReadManifestData(n)
+		if err != nil {
+			b.Fatal(err)
+		}
+		path, err := manifest.V2PathForName(n)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		rows, err := listModels(b.Context())
+		if err != nil || len(rows) != 13 || rows[0].Details.ContextLength != 65536 {
+			b.Fatalf("unexpected catalog with %d rows: %v", len(rows), err)
+		}
 	}
 }
 

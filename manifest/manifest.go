@@ -1921,12 +1921,26 @@ func VerifiedNamedCopy(n model.Name, digest string) bool {
 		return false
 	}
 	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(fi, opened) || !opened.Mode().IsRegular() {
+	if checkRegularManifest(f, fi) != nil {
 		return false
 	}
 	hash, err := (&unverifiedManifestFile{file: f}).verifiedDigest()
 	return err == nil && hash == digest
+}
+
+// Check the opened file, including the size after a concurrent write.
+func checkRegularManifest(f *os.File, fi os.FileInfo) error {
+	opened, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(fi, opened) {
+		return errors.New("manifest changed while opening")
+	}
+	if opened.Size() > MaxMetadataBytes {
+		return ErrMetadataTooLarge
+	}
+	return nil
 }
 
 func openVerifiedManifestLocked(path, root string) (*os.File, string, error) {
@@ -2003,16 +2017,34 @@ func (m *unverifiedManifestFile) verifiedData() ([]byte, string, error) {
 // openManifestFileLocked checks the named path before opening its contents.
 // Only the verification methods expose the contents to callers.
 func openManifestFileLocked(path, root string) (*unverifiedManifestFile, error) {
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return nil, err
-	}
-
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
 
+	// A direct digest lookup must still verify the requested blob name.
+	var expected string
+	if filepath.Dir(path) == root && blobFilenamePattern.MatchString(filepath.Base(path)) {
+		expected = strings.ToLower(strings.TrimPrefix(filepath.Base(path), "sha256-"))
+	}
+	if info.Mode().IsRegular() {
+		if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) {
+			// Avoid walking both absolute paths for every regular tag.
+			if f, err := os.OpenInRoot(root, rel); err == nil {
+				if err := checkRegularManifest(f, info); err != nil {
+					f.Close()
+					return nil, err
+				}
+				return &unverifiedManifestFile{file: f, expectedDigest: expected}, nil
+			}
+		}
+	}
+	// Absolute directory links inside a store can require explicit
+	// resolution. A symlink tag must always point at a verified blob.
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
 	target, err := evalAbs(path)
 	if err != nil {
 		return nil, err
@@ -2067,12 +2099,6 @@ func openManifestFileLocked(path, root string) (*unverifiedManifestFile, error) 
 		return nil, err
 	}
 
-	// A direct digest or prefix lookup resolves to a regular blob. Check
-	// its original name just as we check a manifest symlink's target.
-	var expected string
-	if filepath.Dir(path) == root && blobFilenamePattern.MatchString(filepath.Base(path)) {
-		expected = strings.ToLower(strings.TrimPrefix(filepath.Base(path), "sha256-"))
-	}
 	return &unverifiedManifestFile{file: f, expectedDigest: expected}, nil
 }
 

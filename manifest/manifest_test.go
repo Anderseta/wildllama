@@ -1889,6 +1889,62 @@ func TestManifestDigestLookupRejectsSubstitutedContent(t *testing.T) {
 	}
 }
 
+func BenchmarkResolveRegularNamedManifest(b *testing.B) {
+	b.Setenv("OLLAMA_MODELS", b.TempDir())
+	n := model.ParseName("fixture/regular:latest")
+	path, err := V2PathForName(n)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got, err := ResolvePathForName(n); err != nil || got != path {
+			b.Fatalf("resolved %q: %v", got, err)
+		}
+	}
+}
+
+func TestRegularManifestRootAndIdentity(t *testing.T) {
+	root := t.TempDir()
+	inside, outside := filepath.Join(root, "tag"), filepath.Join(t.TempDir(), "tag")
+	for _, path := range []string{inside, outside} {
+		if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f, _, err := OpenVerifiedManifest(outside, root); err == nil {
+		f.Close()
+		t.Fatal("accepted a regular file outside the store")
+	}
+	fi, err := os.Lstat(inside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Open(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if checkRegularManifest(other, fi) == nil {
+		t.Fatal("accepted a different file with equal contents")
+	}
+	if err := os.Truncate(inside, MaxMetadataBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, err := OpenVerifiedManifest(inside, root); !errors.Is(err, ErrMetadataTooLarge) {
+		if f != nil {
+			f.Close()
+		}
+		t.Fatalf("expected oversized metadata error, got %v", err)
+	}
+}
+
 func TestBoundedMetadataRead(t *testing.T) {
 	for _, tc := range []struct {
 		size  int64

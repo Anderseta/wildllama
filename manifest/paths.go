@@ -76,16 +76,21 @@ func LegacyPathForName(n model.Name) (string, error) {
 }
 
 func V2PathForName(n model.Name) (string, error) {
+	path, _, err := v2PathAndRoot(n)
+	return path, err
+}
+
+func v2PathAndRoot(n model.Name) (string, string, error) {
 	if !n.IsValid() {
-		return "", os.ErrNotExist
+		return "", "", os.ErrNotExist
 	}
 
 	manifests, err := V2Path()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
-	return filepath.Join(manifests, v2NameFilepath(canonicalV2Name(n))), nil
+	return filepath.Join(manifests, v2NameFilepath(canonicalV2Name(n))), manifests, nil
 }
 
 func ResolvePathForName(n model.Name) (string, error) {
@@ -115,19 +120,28 @@ func resolveManifestPath(n model.Name) (string, string, error) {
 		return "", "", os.ErrNotExist
 	}
 
-	v2Path, err := V2PathForName(n)
+	v2Path, root, err := v2PathAndRoot(n)
 	if err != nil {
 		return "", "", err
 	}
-	// Resolve Windows links explicitly, preserving fallback for dangling links.
+	// A copied Windows tag needs only one lookup. Preserve explicit link
+	// resolution (including dangling-link fallback) for other entries.
+	// Opening and verifying the manifest still checks store containment.
 	if runtime.GOOS == "windows" {
-		_, err = filepath.EvalSymlinks(v2Path)
+		info, statErr := os.Lstat(v2Path)
+		if statErr == nil && info.Mode().IsRegular() {
+			return v2Path, root, nil
+		}
+		if os.IsNotExist(statErr) {
+			err = statErr
+		} else {
+			_, err = filepath.EvalSymlinks(v2Path)
+		}
 	} else {
 		_, err = os.Stat(v2Path)
 	}
 	if err == nil {
-		root, err := V2Path()
-		return v2Path, root, err
+		return v2Path, root, nil
 	} else if !os.IsNotExist(err) {
 		return "", "", err
 	}
