@@ -233,6 +233,38 @@ These CPU benchmarks use synthetic requests. They do not measure GPU throughput.
 go test -run '^$' -bench 'Benchmark(NativeToolReplay|NativeToolResults|NativeToolHistoryWire|NativeChatHistoryEncoding|QwenToolCalls|SchedulerPendingDispatch|SchedulerRequestRouting|EmbeddingSinglePrefix)$' -benchmem ./server ./llm ./model/renderers
 ```
 
+## Media budgets, token batches and streaming
+
+* SGLang [checks visual work before prefill](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/managers/scheduler_components/prefill_admission.py#L1150-L1163).
+  When a reviewed Qwen history needs truncation, WildLlama can skip
+  candidate cuts whose retained images alone exceed the same budget used
+  by the full counter. The initial count, pinned instructions, tool groups,
+  strict input check and final legal fallback are preserved. A runner that
+  counts media itself still controls the decision.
+* Inspired by [in-batch prefix sharing](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/managers/schedule_policies/planner.py#L457-L485)
+  and [block comparisons](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/mem_cache/radix_cache.py#L252-L283),
+  the native tokenizer client compares adjacent compact rows in 128-byte
+  blocks. Only complete IDs ending before a matched comma are copied.
+  The suffix still requires validation. Returned slices have independent
+  storage and retain no references to the response body.
+* The [Mistral detector](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/function_call/mistral_detector.py#L111-L157)
+  consumes consecutive calls from one input. The Ministral parser advances
+  through a single buffer and keeps only the incomplete suffix. Plain text
+  without possible tags can bypass event construction.
+* Following SGLang's [typed SSE writer](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/entrypoints/openai/sse_utils.py#L62-L130)
+  and [sequenced text events](https://github.com/sgl-project/sglang/blob/93baa0d901e9669120cba31e0d69c6ed0954d151/python/sglang/srt/entrypoints/openai/serving_responses.py#L4019-L4033),
+  the Responses API writes short text and reasoning deltas into a reusable
+  frame. The general encoder handles large and complex events. Short code
+  fragments in chat and completion streams reuse the same escaping rules.
+  Each event retains its original sequence number, framing and flush.
+
+These benchmarks use synthetic history, a mock tokenizer transport and
+in-memory output. They measure host processing only.
+
+```sh
+go test -run '^$' -bench 'Benchmark(PromptMediaAdmission|NativeBatchTokenPrefixes|MinistralDeltas|ChatDeltaStream|CompleteDeltaStream|ChangingDeltas|ResponsesDeltaStream)$' -benchmem ./server ./llm ./model/parsers ./middleware
+```
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
