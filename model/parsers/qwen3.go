@@ -118,7 +118,7 @@ func (qwen3EventThinkingContent) isQwen3Event() {}
 func (p *Qwen3Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
 	if p.state == qwen3ParserStateCollectingContent || (p.state == qwen3ParserStateCollectingThinking && !p.maybeThinkingOpenAtBOL) {
-		if text, ok := splitQwenTextDelta(&p.buffer, s, done); ok {
+		if text, ok := splitQwenMessageDelta(&p.buffer, s, done, p.state == qwen3ParserStateCollectingThinking); ok {
 			if p.state == qwen3ParserStateCollectingContent {
 				return text, "", nil, nil
 			}

@@ -448,6 +448,80 @@ func BenchmarkStreamedCodeTool(b *testing.B) {
 	}
 }
 
+func TestMarkupDeltasHoldOnlyPossibleControls(t *testing.T) {
+	for _, name := range []string{"qwen3.5", "qwen3-thinking", "qwen3-vl-thinking", "qwen3-coder", "glm-4.7", "nemotron-3-nano"} {
+		t.Run(name, func(t *testing.T) {
+			p := ParserForName(name)
+			p.Init(nil, nil, nil)
+			for _, step := range []struct{ chunk, emit string }{
+				{"start", "start"}, {" <div> ", " <div>"}, {"<", ""}, {" ", " <"},
+				{"x < y</div>\t<", " x < y</div>"}, {"<", "\t<"}, {"tag> ", "<tag>"},
+				{" <p>ação</p> <", "  <p>ação</p>"}, {"/tag>\n", " </tag>"},
+			} {
+				text, thought, calls, err := p.Add(step.chunk, false)
+				if err != nil || len(calls) != 0 || text+thought != step.emit || (name == "qwen3-coder" && thought != "") || (name != "qwen3-coder" && text != "") {
+					t.Fatalf("chunk %q: got %q/%q, calls=%v err=%v, want %q", step.chunk, text, thought, calls, err, step.emit)
+				}
+			}
+			if name != "qwen3-coder" {
+				for _, part := range []string{"</", "thi", "nk>"} {
+					if c, th, calls, err := p.Add(part, false); err != nil || c+th != "" || len(calls) != 0 {
+						t.Fatalf("split close %q: %q/%q %v %v", part, c, th, calls, err)
+					}
+				}
+			}
+			if c, th, calls, err := p.Add("next <tool_", true); err != nil || !strings.HasSuffix(c, "next <tool_") || th != "" || len(calls) != 0 {
+				t.Fatalf("partial opener at EOF: %q/%q %v %v", c, th, calls, err)
+			}
+		})
+	}
+}
+
+func TestGlimmerMarkupBeforeSplitChannel(t *testing.T) {
+	p := ParserForName("glimmer")
+	p.Init([]api.Tool{tool("write", nil)}, nil, nil)
+	for _, step := range []struct{ chunk, text, thought string }{
+		{" to=self<|message|>", "", ""}, {"x < y", "", "x < y"}, {" <b><", "", " <b>"},
+		{"|start|>assistant to=user<|message|>", "", ""}, {"<div>ção", "<div>ção", ""},
+		{"</div><", "</div>", ""}, {"|eot|>", "", ""},
+	} {
+		c, th, calls, err := p.Add(step.chunk, false)
+		if err != nil || len(calls) != 0 || c != step.text || th != step.thought {
+			t.Fatalf("chunk %q: got %q/%q, calls=%v err=%v", step.chunk, c, th, calls, err)
+		}
+	}
+}
+
+func BenchmarkStreamedMarkup(b *testing.B) {
+	chunks := []string{" <div", " class=", "\"abc\">", "x", " < ", "y", "</div>", "\n", "    ", "<", "p>", "Olá", "</p>"}
+	for _, name := range []string{"qwen3.5", "qwen3-coder", "qwen3-vl-instruct", "glm-4.7", "nemotron-3-nano", "glimmer"} {
+		b.Run(name, func(b *testing.B) {
+			p := ParserForName(name)
+			prefix := "begin"
+			if name == "glimmer" {
+				prefix = " to=user<|message|>begin"
+			}
+			want := len("begin") + 64*len(strings.Join(chunks, ""))
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(nil, nil, nil)
+				c, th, _, _ := p.Add(prefix, false)
+				n := len(c) + len(th)
+				for range 64 {
+					for _, chunk := range chunks {
+						c, th, _, _ := p.Add(chunk, false)
+						n += len(c) + len(th)
+					}
+				}
+				c, th, calls, err := p.Add("", true)
+				if err != nil || len(calls) != 0 || n+len(c)+len(th) != want {
+					b.Fatalf("unexpected markup output (bytes=%d, calls=%v, err=%v)", n, calls, err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkQwenTextDelta(b *testing.B) {
 	for _, name := range []string{"qwen3.5", "qwen3-coder", "qwen3", "qwen3-vl-instruct"} {
 		b.Run(name, func(b *testing.B) {

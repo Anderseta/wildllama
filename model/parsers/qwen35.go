@@ -111,7 +111,7 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 		return p.toolParser.Add(s, done)
 	}
 	if p.state == qwen35ParserStateCollectingThinking && !p.allowLeadingThinkOpenTag && !p.trimLeadingThinkingSpace {
-		if text, ok := splitQwenTextDelta(&p.buffer, s, done); ok {
+		if text, ok := splitQwenTextDelta(&p.buffer, s, done, qwen35ThinkingCloseTag, qwen35ToolCallOpenTag); ok {
 			return "", text, nil, nil
 		}
 	}

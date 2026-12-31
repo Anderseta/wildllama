@@ -44,6 +44,7 @@ type LagunaParser struct {
 	atContentStart        bool
 	context               lagunaContentContext
 	pendingJSON           bool
+	pendingAlias          bool
 	toolScan              lagunaToolScan
 }
 
@@ -139,6 +140,7 @@ func (p *LagunaParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVal
 	p.atContentStart = true
 	p.context = lagunaContentContext{}
 	p.pendingJSON = false
+	p.pendingAlias = false
 	p.trimThinkingStart = false
 	p.toolScan = lagunaToolScan{}
 
@@ -171,16 +173,31 @@ func (p *LagunaV8Parser) Init(tools []api.Tool, _ *api.Message, thinkValue *api.
 	return p.LagunaParser.Init(tools, nil, thinkValue)
 }
 
+// A held JSON object or <user> alias can only change interpretation at
+// a content boundary or EOF. Inspect the new bytes with just enough
+// overlap for split markers. A '>' in generated code isn't a boundary.
+func lagunaContentBoundary(buf string, start int) bool {
+	if strings.IndexByte(buf[start:], '>') < 0 {
+		return false
+	}
+	for _, tag := range []string{lagunaToolCallOpenTag, lagunaThinkingOpenTag, lagunaUserOpenTag, lagunaUserCloseTag} {
+		if strings.Contains(buf[max(0, start-len(tag)+1):], tag) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *LagunaParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
-	// A new tag can follow an ordinary object. Reconsider the buffered
-	// candidate on tag completion or finalization, not on every byte.
-	if p.pendingJSON && !done && !strings.Contains(s, ">") {
+	if p.pendingJSON || p.pendingAlias {
+		start := p.buffer.Len()
 		p.buffer.WriteString(s)
-		return "", "", nil, nil
-	}
-	p.pendingJSON = false
-	if appendToolDelta(&p.buffer, s, !done && p.state == lagunaParserStateTool, lagunaToolCallCloseTag) {
+		if !done && !lagunaContentBoundary(p.buffer.String(), start) {
+			return "", "", nil, nil
+		}
+		p.pendingJSON, p.pendingAlias = false, false
+	} else if appendToolDelta(&p.buffer, s, !done && p.state == lagunaParserStateTool, lagunaToolCallCloseTag) {
 		return "", "", nil, nil
 	}
 	var contentSB, thinkingSB strings.Builder
@@ -364,6 +381,7 @@ func (p *LagunaParser) consumeContent(done bool) (bool, string, []api.ToolCall, 
 				p.buffer.WriteString(acc[len(before):])
 				return true, before, nil, nil
 			}
+			p.pendingAlias = true
 			return false, "", nil, nil
 		}
 	}

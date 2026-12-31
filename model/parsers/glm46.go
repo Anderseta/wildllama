@@ -111,7 +111,11 @@ func (glm46EventThinkingContent) isGLM46Event() {}
 func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
 	if p.state == glm46ParserState_CollectingThinking || p.state == glm46ParserState_CollectingContent {
-		if text, ok := splitQwenTextDelta(&p.buffer, s, done); ok {
+		tag := glm46ToolOpenTag
+		if p.state == glm46ParserState_CollectingThinking {
+			tag = glm46ThinkingCloseTag
+		}
+		if text, ok := splitQwenTextDelta(&p.buffer, s, done, tag); ok {
 			if p.state == glm46ParserState_CollectingThinking {
 				return "", text, nil, nil
 			}

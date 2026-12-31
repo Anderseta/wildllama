@@ -87,10 +87,10 @@ func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVa
 
 func (p *GlimmerParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
-	// All control tokens start with '<'. When there is no pending fragment
-	// we can emit ordinary text directly, preserving leading whitespace for
-	// the possible content-position ATEM fallback.
-	if !done && p.buffer.Len() == 0 && s != "" && !strings.Contains(s, "<") {
+	// Channel markers begin with "<|". Only a trailing '<' could still
+	// become one across deltas. holdContent separately guards the ATEM
+	// fallback at the beginning of a message.
+	if !done && p.buffer.Len() == 0 && s != "" && !strings.HasSuffix(s, "<") && !strings.Contains(s, "<|") {
 		switch p.state {
 		case glimmerParserContent:
 			if !p.holdContent(s) {

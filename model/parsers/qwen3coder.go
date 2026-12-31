@@ -81,28 +81,55 @@ func plainQwenDelta(s string) bool {
 	return last != utf8.RuneError && !unicode.IsSpace(last) && !logutil.TraceEnabled(context.Background())
 }
 
-// Between plain text fragments these parsers retain only trailing whitespace
-// and, optionally, a partial tag. Every partial Qwen tag ends in a
-// non-whitespace byte. A new tag-free fragment can therefore resolve the
-// pending whitespace without scanning or copying that prefix a second time.
-func splitQwenTextDelta(buf *strings.Builder, chunk string, done bool) (string, bool) {
+// Between fragments keep only whitespace and a possible control prefix.
+// For formats with known literal tags, a '<' in code or markup does not
+// require the full event parser unless it completes a control token.
+func splitQwenTextDelta(buf *strings.Builder, chunk string, done bool, tags ...string) (string, bool) {
 	if buf.Len() == 0 && plainQwenDelta(chunk) {
 		return chunk, true
 	}
-	if chunk == "" || !utf8.RuneStart(chunk[0]) || strings.IndexByte(chunk, '<') >= 0 || logutil.TraceEnabled(context.Background()) {
+	if chunk == "" || !utf8.RuneStart(chunk[0]) || logutil.TraceEnabled(context.Background()) {
 		return "", false
 	}
+	releasePrefix := false
 	if previous := buf.String(); previous != "" {
 		last, _ := utf8.DecodeLastRuneInString(previous)
 		if !unicode.IsSpace(last) {
-			return "", false
+			// A partial tag followed by unrelated text becomes literal.
+			// A matching continuation still needs the state-specific parser.
+			i := strings.LastIndexByte(previous, '<')
+			if len(tags) == 0 || i < 0 {
+				return "", false
+			}
+			for _, tag := range tags {
+				if rest, ok := strings.CutPrefix(tag, previous[i:]); ok &&
+					(strings.HasPrefix(chunk, rest) || strings.HasPrefix(rest, chunk)) {
+					return "", false
+				}
+			}
+			releasePrefix = true
 		}
 	}
 	end := len(chunk)
-	if !done {
-		end -= trailingWhitespaceLen(chunk)
+	if i := strings.IndexByte(chunk, '<'); i >= 0 {
+		if len(tags) == 0 {
+			return "", false
+		}
+		// Each control starts with '<' and contains no other '<'.
+		last := strings.LastIndexByte(chunk, '<')
+		for _, tag := range tags {
+			if strings.Contains(chunk[i:], tag) {
+				return "", false
+			}
+			if !done && strings.HasPrefix(tag, chunk[last:]) {
+				end = last
+			}
+		}
 	}
-	if end == 0 {
+	if !done {
+		end -= trailingWhitespaceLen(chunk[:end])
+	}
+	if end == 0 && !releasePrefix {
 		buf.WriteString(chunk)
 		return "", true
 	}
@@ -116,10 +143,17 @@ func splitQwenTextDelta(buf *strings.Builder, chunk string, done bool) (string, 
 	return text, true
 }
 
+func splitQwenMessageDelta(buf *strings.Builder, chunk string, done, thinking bool) (string, bool) {
+	if thinking {
+		return splitQwenTextDelta(buf, chunk, done, toolOpenTag, thinkingCloseTag)
+	}
+	return splitQwenTextDelta(buf, chunk, done, toolOpenTag)
+}
+
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
 	if p.state == qwenParserState_LookingForToolStart {
-		if text, ok := splitQwenTextDelta(&p.acc, s, done); ok {
+		if text, ok := splitQwenTextDelta(&p.acc, s, done, toolOpenTag); ok {
 			return text, "", nil, nil
 		}
 	}

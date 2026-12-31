@@ -144,6 +144,52 @@ func TestLagunaPoolsideSignalOpenCall(t *testing.T) {
 	}
 }
 
+func TestLagunaHeldCandidateSplitMarkers(t *testing.T) {
+	for _, model := range []string{"laguna", "poolside-v1"} {
+		for _, tc := range []struct{ head, tail, marker, text, name string }{
+			{`<user>{"name":"get_weather","arguments":{"location":"a > b"}}`, "", "</user>", "", "get_weather"},
+			{`<user>ordinary > text`, "plain", "<think>", "<user>ordinary > text", ""},
+			{`<user>ordinary > text`, "get_weather</tool_call>", "<tool_call>", "<user>ordinary > text", "get_weather"},
+			{`{"name":"example","arguments":{"x":">"}}`, "get_weather</user>", "<user>", `{"name":"example","arguments":{"x":">"}}`, "get_weather"},
+		} {
+			for split := 0; split <= len(tc.marker); split++ {
+				p := ParserForName(model)
+				p.Init(lagunaTestTools(), nil, nil)
+				c, th, calls := lagunaParseChunks(t, p, tc.head[:9], tc.head[9:], tc.marker[:split], tc.marker[split:], tc.tail, "")
+				if c != tc.text || th != "" || (tc.name == "" && len(calls) != 0) ||
+					(tc.name != "" && (len(calls) != 1 || calls[0].Function.Name != tc.name)) {
+					t.Fatalf("%s %s split %d: got %q/%q calls=%v", model, tc.marker, split, c, th, calls)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkLagunaPendingCode(b *testing.B) {
+	tools := []api.Tool{tool("write", nil)}
+	code := strings.Repeat("if (x > y) return z; ", 1024)
+	for _, name := range []string{"bare", "alias"} {
+		b.Run(name, func(b *testing.B) {
+			input := `{"name":"write","arguments":{"content":"` + code + `"}}`
+			if name == "alias" {
+				input = "<user>" + input + "</user>"
+			}
+			p := ParserForName("poolside-v1")
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Init(tools, nil, nil)
+				for start := 0; start < len(input); start += 16 {
+					end := min(start+16, len(input))
+					c, th, calls, err := p.Add(input[start:end], end == len(input))
+					if c+th != "" || err != nil || (end == len(input) && len(calls) != 1) {
+						b.Fatal("unexpected tool output", err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestLagunaPoolsideMixedCallsAtTokenLimit(t *testing.T) {
 	const tag = "<tool_call>get_weather</tool_call>"
 	const call = `{"name":"get_weather","arguments":{"location":"Lima"}}`

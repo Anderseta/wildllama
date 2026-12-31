@@ -87,7 +87,7 @@ func (p *Nemotron3NanoParser) Add(s string, done bool) (content string, thinking
 
 	// Once the optional opener is resolved, only a tag can end thinking.
 	if !p.maybeThinkingOpenAtBOL && !p.skipThinkingLeadingWS {
-		if text, ok := splitQwenTextDelta(&p.buffer, s, done); ok {
+		if text, ok := splitQwenTextDelta(&p.buffer, s, done, nemotronThinkClose, nemotronToolCallOpen); ok {
 			return "", text, nil, nil
 		}
 	}
