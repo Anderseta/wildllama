@@ -1532,7 +1532,14 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		LoadDuration:    checkpointLoaded.Sub(checkpointStart),
 		PromptEvalCount: totalTokens,
 	}
-	writeModelResponse(c, resp)
+	writeEmbeddingResponse(c, resp)
+}
+
+// All vectors have passed finalizeEmbedding before sending the first byte.
+func writeEmbeddingResponse(c *gin.Context, resp api.EmbedResponse) {
+	if !middleware.WriteEmbeddingBatch(c, resp) {
+		writeModelResponse(c, resp)
+	}
 }
 
 func writeModelResponse[T any](c *gin.Context, resp T) {

@@ -677,22 +677,30 @@ func ToEmbeddingList(model string, r api.EmbedResponse, encodingFormat string) E
 
 // floatsToBase64 encodes a []float32 to a base64 string
 func floatsToBase64(floats []float32) string {
-	// Whole blocks contain a multiple of three bytes so only the last block
-	// needs base64 padding. The builder owns the returned string's storage.
-	var raw [768]byte
 	var encoded [1024]byte
 	var out strings.Builder
 	out.Grow(base64.StdEncoding.EncodedLen(len(floats) * 4))
+	for len(floats) > 0 {
+		n := min(len(floats), len(encoded)/16*3)
+		out.Write(AppendEmbeddingBase64(encoded[:0], floats[:n]))
+		floats = floats[n:]
+	}
+	return out.String()
+}
+
+// AppendEmbeddingBase64 appends little-endian float32s. When splitting a row,
+// pass multiples of three values until the last chunk to avoid padding mid-row.
+func AppendEmbeddingBase64(dst []byte, floats []float32) []byte {
+	var raw [768]byte
 	for len(floats) > 0 {
 		n := min(len(floats), len(raw)/4)
 		for i, v := range floats[:n] {
 			binary.LittleEndian.PutUint32(raw[4*i:], math.Float32bits(v))
 		}
-		base64.StdEncoding.Encode(encoded[:], raw[:4*n])
-		out.Write(encoded[:base64.StdEncoding.EncodedLen(4*n)])
+		dst = base64.StdEncoding.AppendEncode(dst, raw[:4*n])
 		floats = floats[n:]
 	}
-	return out.String()
+	return dst
 }
 
 // ToModel converts an api.ShowResponse to Model
