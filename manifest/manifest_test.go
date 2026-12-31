@@ -1644,6 +1644,9 @@ func TestNamedManifestSymlinkPointsToDigest(t *testing.T) {
 	if !NamedManifestPointsToDigest(name, selected.Digest()) {
 		t.Skip("v2 tag is a regular file on this platform or filesystem")
 	}
+	if MatchLoadedTag(name, selected.Digest()) != LinkedTag || VerifiedNamedCopy(name, selected.Digest()) {
+		t.Fatal("a matching symlink must only be reported as a link")
+	}
 	if NamedManifestPointsToDigest(name, strings.Repeat("a", 64)) {
 		t.Fatal("v2 tag matched an unrelated digest")
 	}
@@ -1653,6 +1656,9 @@ func TestNamedManifestSymlinkPointsToDigest(t *testing.T) {
 	}
 	if NamedManifestPointsToDigest(name, selected.Digest()) {
 		t.Fatal("repointed tag still matched the old digest")
+	}
+	if MatchLoadedTag(name, selected.Digest()) != NoTagMatch {
+		t.Fatal("repointed tag matched the old loaded model")
 	}
 }
 
@@ -1680,6 +1686,18 @@ func TestNamedManifestCopyDoesNotUseSymlinkShortcut(t *testing.T) {
 	}
 	if NamedManifestPointsToDigest(name, selected.Digest()) {
 		t.Fatal("regular-file manifest used the symlink shortcut")
+	}
+	if MatchLoadedTag(name, selected.Digest()) != VerifiedCopy {
+		t.Fatal("matching regular tag was not verified")
+	}
+	if MatchLoadedTag(name, strings.Repeat("a", 64)) != NoTagMatch {
+		t.Fatal("copied manifest matched an unrelated digest")
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if MatchLoadedTag(name, selected.Digest()) != NoTagMatch {
+		t.Fatal("invalid replacement matched the loaded model")
 	}
 }
 

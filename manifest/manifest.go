@@ -1874,58 +1874,81 @@ func OpenVerifiedManifest(path, root string) (*os.File, string, error) {
 // reading or hashing the blob. Legacy and copied manifests return false so
 // callers can use full validation instead.
 func NamedManifestPointsToDigest(n model.Name, digest string) bool {
-	if !n.IsFullyQualified() || ValidateDigest("sha256:"+digest) != nil {
-		return false
-	}
-	path, err := V2PathForName(n)
-	if err != nil {
-		return false
-	}
-	manifestStoreMu.Lock()
-	defer manifestStoreMu.Unlock()
-
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return false
-	}
-	target, err := evalAbs(path)
-	if err != nil || !strings.EqualFold(filepath.Base(target), "sha256-"+digest) {
-		return false
-	}
-	blobPath, err := BlobsPath("sha256:" + digest)
-	return err == nil && sameFile(target, blobPath)
+	return matchNamedTag(n, digest, LinkedTag) == LinkedTag
 }
 
 // VerifiedNamedCopy checks the bytes of a regular v2 tag against a loaded
 // manifest. Windows normally stores a copy, whose name, size and timestamps
 // alone cannot prove its identity. This only identifies the parent of a list.
 func VerifiedNamedCopy(n model.Name, digest string) bool {
-	if !n.IsFullyQualified() || IsDigestReferenceName(n) || ValidateDigest("sha256:"+digest) != nil {
-		return false
+	return matchNamedTag(n, digest, VerifiedCopy) == VerifiedCopy
+}
+
+// TagMatch distinguishes immutable blob links from regular tags whose
+// contents must be verified again on each request.
+type TagMatch uint8
+
+const (
+	NoTagMatch   TagMatch = 0
+	LinkedTag    TagMatch = 1
+	VerifiedCopy TagMatch = 2
+)
+
+// MatchLoadedTag resolves a warm model's tag once, regardless of how the
+// filesystem stores it. A match on a list does not identify its child.
+func MatchLoadedTag(n model.Name, digest string) TagMatch {
+	return matchNamedTag(n, digest, LinkedTag|VerifiedCopy)
+}
+
+func matchNamedTag(n model.Name, digest string, allow TagMatch) TagMatch {
+	if !n.IsFullyQualified() || ValidateDigest("sha256:"+digest) != nil {
+		return NoTagMatch
+	}
+	if IsDigestReferenceName(n) {
+		allow &^= VerifiedCopy
+		if allow == 0 {
+			return NoTagMatch
+		}
 	}
 	root, err := V2Path()
 	if err != nil {
-		return false
+		return NoTagMatch
 	}
 	rel := v2NameFilepath(canonicalV2Name(n))
+	path := filepath.Join(root, rel)
 	manifestStoreMu.Lock()
 	defer manifestStoreMu.Unlock()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return NoTagMatch
+	}
+	if allow&LinkedTag != 0 && fi.Mode()&os.ModeSymlink != 0 {
+		target, err := evalAbs(path)
+		if err == nil && strings.EqualFold(filepath.Base(target), "sha256-"+digest) {
+			if blob, err := BlobsPath("sha256:" + digest); err == nil && sameFile(target, blob) {
+				return LinkedTag
+			}
+		}
+		return NoTagMatch
+	}
 	// Keep resolution beneath the model store without repeatedly resolving
 	// both full paths. Content-addressed links still use the blob path checks.
-	fi, err := os.Lstat(filepath.Join(root, rel))
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > MaxMetadataBytes {
-		return false
+	if allow&VerifiedCopy == 0 || !fi.Mode().IsRegular() || fi.Size() > MaxMetadataBytes {
+		return NoTagMatch
 	}
 	f, err := os.OpenInRoot(root, rel)
 	if err != nil {
-		return false
+		return NoTagMatch
 	}
 	defer f.Close()
 	if checkRegularManifest(f, fi) != nil {
-		return false
+		return NoTagMatch
 	}
 	hash, err := (&unverifiedManifestFile{file: f}).verifiedDigest()
-	return err == nil && hash == digest
+	if err != nil || hash != digest {
+		return NoTagMatch
+	}
+	return VerifiedCopy
 }
 
 // Check the opened file, including the size after a concurrent write.

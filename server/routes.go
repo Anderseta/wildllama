@@ -1821,9 +1821,15 @@ func (s *Server) getExistingModelForRunner(name, runner string) (*Model, error) 
 	if s.sched != nil && n.IsValid() && !manifest.IsDigestReferenceName(n) {
 		for _, loaded := range s.sched.loadedModelsForName(n, runner) {
 			canonical := model.ParseName(loaded.Name)
-			linked := manifest.NamedManifestPointsToDigest(canonical, loaded.Digest)
-			if !linked && !loaded.matchesVerifiedTag(canonical) {
-				continue
+			linked := true
+			if loaded.ManifestDigest != "" && loaded.ManifestDigest == loaded.Digest {
+				match := manifest.MatchLoadedTag(canonical, loaded.Digest)
+				if match == manifest.NoTagMatch {
+					continue
+				}
+				linked = match == manifest.LinkedTag
+			} else if !manifest.NamedManifestPointsToDigest(canonical, loaded.Digest) {
+				continue // a copied parent alone cannot validate the selected child
 			}
 			if loaded.selectedDigest() != loaded.Digest {
 				// Recheck selection without decoding the model config,
