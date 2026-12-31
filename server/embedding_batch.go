@@ -107,6 +107,74 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, single 
 	return vectors, total, nil
 }
 
+type embeddingJob struct {
+	text    string
+	cost    int
+	indices []int
+}
+
+func embeddingGroupSize(jobs []embeddingJob, maxItems, maxTokens int) int {
+	n := 0
+	for n < len(jobs) && n < maxItems && jobs[n].cost <= maxTokens {
+		maxTokens -= jobs[n].cost
+		n++
+	}
+	// Let the single-input path handle an oversized row.
+	return max(1, n)
+}
+
+// After sorting by length, some long inputs can end up alone even though
+// they fit alongside a short one. Compare both plans before changing order.
+// On a tie keep similar lengths together to minimize padding.
+func packEmbeddingJobs(jobs []embeddingJob, maxItems, maxTokens int) []embeddingJob {
+	slices.SortStableFunc(jobs, func(a, b embeddingJob) int { return a.cost - b.cost })
+	if len(jobs) < 3 || jobs[0].cost == jobs[len(jobs)-1].cost {
+		return jobs
+	}
+	groups, singles := 0, 0
+	for rest := jobs; len(rest) > 0; {
+		n := embeddingGroupSize(rest, maxItems, maxTokens)
+		groups++
+		if n == 1 {
+			singles++
+		}
+		rest = rest[n:]
+	}
+	if groups == 1+(len(jobs)-1)/maxItems {
+		return jobs
+	}
+	// Plan without allocating. Only materialize a strictly cheaper order.
+	var packed []embeddingJob
+	for {
+		left, right := 0, len(jobs)
+		calls, solo := 0, 0
+		for left < right {
+			right--
+			start := left
+			budget := maxTokens - jobs[right].cost
+			for left < right && left-start < maxItems-1 && jobs[left].cost <= budget {
+				budget -= jobs[left].cost
+				left++
+			}
+			calls++
+			if left == start {
+				solo++
+			}
+			if calls >= groups || solo > singles {
+				return jobs
+			}
+			if packed != nil {
+				packed = append(packed, jobs[right])
+				packed = append(packed, jobs[start:left]...)
+			}
+		}
+		if packed != nil {
+			return packed
+		}
+		packed = make([]embeddingJob, 0, len(jobs))
+	}
+}
+
 func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs []embeddingInput,
 	remember func(string, []int), releaseTokens func(), tokens func(string) ([]int, error),
 	prepare func(string) (string, bool, error), single func(embeddingInput) ([]float32, int, error), finish func([]float32) ([]float32, error),
@@ -121,7 +189,8 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 	}
 	defer releaseTokens()
 	texts := make([]string, 0, len(inputs))
-	positions := make(map[string][]int)
+	positions := make(map[string][]int, min(len(inputs), 256))
+	first := make([]int, len(inputs))
 	for index, item := range inputs {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, true, err
@@ -132,18 +201,17 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		if len(item.text) > 16*1024*1024 {
 			return nil, 0, false, nil
 		}
-		if _, seen := positions[item.text]; !seen {
+		if indices, seen := positions[item.text]; seen {
+			positions[item.text] = append(indices, index)
+		} else {
 			texts = append(texts, item.text)
+			// A duplicate must not overwrite the next input's slot.
+			first[index] = index
+			positions[item.text] = first[index : index+1 : index+1]
 		}
-		positions[item.text] = append(positions[item.text], index)
 	}
-	type job struct {
-		text    string
-		cost    int
-		indices []int
-	}
-	jobs := make([]job, 0, len(texts))
-	byText := make(map[string]int)
+	jobs := make([]embeddingJob, 0, len(texts))
+	var byText map[string]int
 	for offset := 0; offset < len(texts); {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, true, err
@@ -167,7 +235,7 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		for i, value := range result {
 			remember(part[i], value)
 		}
-		for _, original := range part {
+		for i, original := range part {
 			if err := ctx.Err(); err != nil {
 				return nil, 0, true, err
 			}
@@ -175,16 +243,31 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 			if err != nil {
 				return nil, 0, true, err
 			}
-			if existing, found := byText[text]; found {
-				jobs[existing].indices = append(jobs[existing].indices, positions[original]...)
-				continue
+			// Original inputs are unique. Only truncation or another
+			// transformation can make two prepared strings coincide.
+			if byText == nil && text != original {
+				byText = make(map[string]int, len(jobs))
+				for i := range jobs {
+					byText[jobs[i].text] = i
+				}
 			}
-			tokenized, err := tokens(text)
-			if err != nil {
-				return nil, 0, true, err
+			if byText != nil {
+				if existing, found := byText[text]; found {
+					jobs[existing].indices = append(jobs[existing].indices, positions[original]...)
+					continue
+				}
+				byText[text] = len(jobs)
 			}
-			byText[text] = len(jobs)
-			jobs = append(jobs, job{text: text, cost: len(tokenized) + 2, indices: positions[original]})
+			// Avoid hashing the full string again just to retrieve the row
+			// we already have. A different prefix needs its own token count.
+			tokenized := result[i]
+			if text != original {
+				tokenized, err = tokens(text)
+				if err != nil {
+					return nil, 0, true, err
+				}
+			}
+			jobs = append(jobs, embeddingJob{text: text, cost: len(tokenized) + 2, indices: positions[original]})
 		}
 		// Keep prepared text and exact costs for the global packer, but not all
 		// token arrays for a potentially huge indexing request. The single-item
@@ -192,21 +275,14 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		releaseTokens()
 		offset = end
 	}
-	slices.SortStableFunc(jobs, func(a, b job) int { return a.cost - b.cost })
+	jobs = packEmbeddingJobs(jobs, maxItems, maxTokens)
 	result := make([][]float32, len(inputs))
 	total, width := 0, 0
 	for offset := 0; offset < len(jobs); {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, true, err
 		}
-		end, cost := offset, 0
-		for end < len(jobs) && end-offset < maxItems && jobs[end].cost <= maxTokens-cost {
-			cost += jobs[end].cost
-			end++
-		}
-		if end == offset {
-			end++
-		}
+		end := offset + embeddingGroupSize(jobs[offset:], maxItems, maxTokens)
 		group := jobs[offset:end]
 		var vectors [][]float32
 		var count int

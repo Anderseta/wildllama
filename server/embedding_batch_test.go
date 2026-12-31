@@ -81,6 +81,128 @@ func TestEmbeddingBatchGroupingDedupAndFallback(t *testing.T) {
 
 func rawEmbedding(v []float32) ([]float32, error) { return v, nil }
 
+// Two 6-token rows and two 4-token rows fit two ten-token batches.
+// The fixture tokenizer counts words and the packer reserves BOS/EOS.
+type mixedSizeEmbeddingRunner struct{ batchFixture }
+
+func (*mixedSizeEmbeddingRunner) EmbeddingBatchLimits() (int, int) { return 4, 10 }
+
+func runMixedEmbeddingBatch(t testing.TB, f *mixedSizeEmbeddingRunner, inputs []embeddingInput) int {
+	t.Helper()
+	cache := make(map[string][]int)
+	singles := 0
+	result, count, used, err := prepareEmbeddingBatch(t.Context(), f, inputs,
+		func(text string, tokens []int) { cache[text] = tokens }, func() { clear(cache) },
+		func(text string) ([]int, error) { return cache[text], nil },
+		func(text string) (string, bool, error) { return text, false, nil },
+		func(item embeddingInput) ([]float32, int, error) {
+			singles++
+			return []float32{float32(len(item.text)), 1}, 1, nil
+		}, rawEmbedding)
+	if err != nil || !used || count != len(inputs) || len(result) != len(inputs) {
+		t.Fatalf("count=%d used=%v err=%v", count, used, err)
+	}
+	for i, v := range result {
+		if v[0] != float32(len(inputs[i].text)) {
+			t.Fatal("embedding order changed")
+		}
+	}
+	return singles + len(f.groups)
+}
+
+func TestEmbeddingMixedLengths(t *testing.T) {
+	f := &mixedSizeEmbeddingRunner{}
+	inputs := []embeddingInput{{text: "one two three four"}, {text: "ab cd"}, {text: "a b"}, {text: "f g h i"}}
+	if calls := runMixedEmbeddingBatch(t, f, inputs); calls != 2 || len(f.groups) != 2 {
+		t.Fatalf("want two native batches, got %d calls, %v", calls, f.groups)
+	}
+}
+
+func TestEmbeddingPackingUsesPreparedCosts(t *testing.T) {
+	f := &mixedSizeEmbeddingRunner{}
+	inputs := []embeddingInput{{text: "a b"}, {text: "c d"}, {text: "e f g h i"}, {text: "e f g h"}, {text: "j k l m"}}
+	lookups := 0
+	cost := func(text string) ([]int, error) {
+		lookups++
+		if text != "e f g h" {
+			t.Fatal("looked up an unchanged row")
+		}
+		return []int{1, 2, 3, 4}, nil
+	}
+	prepare := func(text string) (string, bool, error) {
+		prefix, changed := strings.CutSuffix(text, " i")
+		return prefix, changed, nil
+	}
+	rows, count, used, err := prepareEmbeddingBatch(t.Context(), f, inputs,
+		func(string, []int) {}, func() {}, cost, prepare,
+		func(embeddingInput) ([]float32, int, error) { return nil, 0, errors.New("unexpected single") }, rawEmbedding)
+	if err != nil || !used || count != 4 || len(rows) != 5 || len(f.groups) != 2 || lookups != 1 {
+		t.Fatalf("used=%v count=%d groups=%v lookups=%d err=%v", used, count, f.groups, lookups, err)
+	}
+	rows[2][0] = 0
+	if rows[3][0] != 7 {
+		t.Fatal("truncated row overwrote another output")
+	}
+}
+
+func TestEmbeddingPackingLimits(t *testing.T) {
+	count := func(jobs []embeddingJob, items, budget int) (calls, solo int) {
+		for len(jobs) > 0 {
+			n := embeddingGroupSize(jobs, items, budget)
+			sum := 0
+			for _, j := range jobs[:n] {
+				sum += j.cost
+			}
+			if n > items || n > 1 && sum > budget {
+				t.Fatalf("invalid group: %v, limits %d, %d", jobs[:n], items, budget)
+			}
+			calls++
+			if n == 1 {
+				solo++
+			}
+			jobs = jobs[n:]
+		}
+		return
+	}
+	for items := 2; items <= 8; items++ {
+		for budget := 1; budget <= 48; budget++ {
+			for n := 0; n <= 32; n++ {
+				jobs := make([]embeddingJob, n)
+				for i := range jobs {
+					jobs[i] = embeddingJob{cost: 2 + i*17%23, indices: []int{i}}
+				}
+				packed := packEmbeddingJobs(jobs, items, budget)
+				before, singleBefore := count(jobs, items, budget) // sorted in-place
+				after, singleAfter := count(packed, items, budget)
+				if len(packed) != n || after > before || singleAfter > singleBefore {
+					t.Fatalf("packing regression for %d rows, limits %d, %d", n, items, budget)
+				}
+				seen := make([]bool, n)
+				for i, job := range packed {
+					id := job.indices[0]
+					if seen[id] || after == before && id != jobs[i].indices[0] {
+						t.Fatal("duplicate row or reordered tie")
+					}
+					seen[id] = true
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkEmbeddingMixedLengths(b *testing.B) {
+	inputs := make([]embeddingInput, 256)
+	for i := range inputs {
+		inputs[i].text = fmt.Sprintf("doc%d %s", i, strings.Repeat("word ", 1+2*(i%2)))
+	}
+	b.ReportAllocs()
+	var calls int
+	for b.Loop() {
+		calls = runMixedEmbeddingBatch(b, &mixedSizeEmbeddingRunner{}, inputs)
+	}
+	b.ReportMetric(float64(calls), "inference-calls/op")
+}
+
 type invalidUsageBatch struct {
 	batchFixture
 	count int
