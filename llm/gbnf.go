@@ -1,11 +1,16 @@
 package llm
 
 import (
+	"encoding/binary"
 	"fmt"
 	"slices"
 	"strings"
 	"unicode"
 )
+
+// Only the model's closing markers and the collision-free rule prefix
+// determine the automaton. Never retain a request's format or prompt here.
+var thinkingRuleCache = newSchemaGrammarCache(16, 64<<10)
 
 // thinkingGrammar returns a grammar that leaves the text before any of the
 // closings unconstrained, then constrains what follows the first complete
@@ -16,11 +21,49 @@ func thinkingGrammar(closings []string, format string) string {
 	// The rules added here take a prefix no rule of the format grammar starts
 	// with.
 	prefix := "ollama-"
-	for grammarHasRulePrefix(format, prefix) {
+	for strings.Contains(format, prefix) && grammarHasRulePrefix(format, prefix) {
 		prefix += "ollama-"
 	}
-	thinking, formatted := prefix+"thinking-", prefix+"format"
+	rules := thinkingRuleCache.thinkingRules(closings, prefix)
+	return joinGrammarRules(rules, format, "root", prefix+"format")
+}
 
+func (c *schemaGrammarCache) thinkingRules(closings []string, prefix string) string {
+	// The generated prefix never contains NUL. Markers can contain any
+	// byte, including NUL, so record their exact lengths and order.
+	const maxKey = 1024
+	if len(prefix) >= maxKey {
+		return buildThinkingRules(closings, prefix)
+	}
+	var scratch [128]byte
+	key := append(scratch[:0], prefix...)
+	key = append(key, 0)
+	for _, marker := range closings {
+		if len(key)+len(marker)+binary.MaxVarintLen16 > maxKey {
+			return buildThinkingRules(closings, prefix)
+		}
+		key = binary.AppendUvarint(key, uint64(len(marker)))
+		key = append(key, marker...)
+	}
+	k := schemaGrammarKey{schema: string(key)}
+	c.mu.Lock()
+	rules, ok := c.getLocked(k)
+	c.mu.Unlock()
+	if ok {
+		return rules
+	}
+
+	// Build outside the lock. Concurrent misses may insert equivalent
+	// immutable rules, which putLocked already accounts for once.
+	rules = buildThinkingRules(closings, prefix)
+	c.mu.Lock()
+	c.putLocked(k, rules)
+	c.mu.Unlock()
+	return rules
+}
+
+func buildThinkingRules(closings []string, prefix string) string {
+	thinking, formatted := prefix+"thinking-", prefix+"format"
 	a := newClosingAutomaton(closings)
 	var b strings.Builder
 	fmt.Fprintf(&b, "root ::= %s0\n", thinking)
@@ -51,7 +94,6 @@ func thinkingGrammar(closings []string, format string) string {
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString(renameGrammarRule(format, "root", formatted))
 	return b.String()
 }
 
@@ -122,8 +164,12 @@ func gbnfCharClass(rs []rune, negate bool) string {
 	return b.String()
 }
 
-func renameGrammarRule(grammar, from, to string) string {
+// Emit the two grammars into the same allocation. Rename only rule names
+// in the format grammar, never a reference in the generated prefix.
+func joinGrammarRules(prefix, grammar, from, to string) string {
 	var b strings.Builder
+	b.Grow(len(prefix) + len(grammar) + len(to))
+	b.WriteString(prefix)
 	scanGrammar(grammar, func(text string, name bool) {
 		if name && text == from {
 			text = to

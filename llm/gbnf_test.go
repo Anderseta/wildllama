@@ -14,8 +14,54 @@ func TestRenameGrammarRule(t *testing.T) {
 	want := "# root stays in a comment\n" +
 		"out ::= \"root\" | [root] | \"[\" out \"]\" | root-item\n" +
 		"root-item ::= \"\\\"root\\\"\" out\n"
-	if got := renameGrammarRule(grammar, "root", "out"); got != want {
+	if got := joinGrammarRules("", grammar, "root", "out"); got != want {
 		t.Errorf("renamed grammar:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestThinkingRuleCacheBoundaries(t *testing.T) {
+	cache := newSchemaGrammarCache(2, 2048)
+	const prefix = "ollama-"
+	for _, markers := range [][]string{
+		{"</think>"}, {"</think>", "終"}, {"a", "bc"}, {"ab", "c"},
+		{"x", "y"}, {"y", "x"}, {}, {""}, {"</think>"},
+	} {
+		want := buildThinkingRules(markers, prefix)
+		for range 2 {
+			if got := cache.thinkingRules(markers, prefix); got != want {
+				t.Fatalf("wrong rules for %q", markers)
+			}
+		}
+		assertSchemaCacheAccounting(t, cache)
+	}
+	if len(cache.entries) != 2 {
+		t.Fatalf("cache holds %d variants, want 2", len(cache.entries))
+	}
+	tiny := newSchemaGrammarCache(4, 16)
+	if got := tiny.thinkingRules([]string{"x"}, prefix); got == "" || len(tiny.entries) != 0 {
+		t.Fatal("oversized rules should be returned but not retained")
+	}
+	// Duplicated markers keep the automaton small while the key exceeds
+	// its independent admission limit.
+	long := newSchemaGrammarCache(4, 64<<10)
+	markers := make([]string, 1025)
+	if got := long.thinkingRules(markers, prefix); got != buildThinkingRules(markers, prefix) || len(long.entries) != 0 {
+		t.Fatal("oversized marker list should bypass the cache")
+	}
+}
+
+func TestThinkingRuleCacheConcurrent(t *testing.T) {
+	cache := newSchemaGrammarCache(4, 8192)
+	markers := []string{"</think>", "<|final|>"}
+	want := buildThinkingRules(markers, "ollama-")
+	for range 8 {
+		t.Run("same", func(t *testing.T) {
+			t.Parallel()
+			if got := cache.thinkingRules(markers, "ollama-"); got != want {
+				t.Fatal("concurrent grammar changed")
+			}
+			assertSchemaCacheAccounting(t, cache)
+		})
 	}
 }
 
