@@ -13,13 +13,16 @@ import (
 	"github.com/ollama/ollama/internal/streamio"
 )
 
-// Only install this between the raw proxy and a compatibility adapter whose
-// next handler is the native chat handler. Standalone adapters still produce
-// a complete JSON request for arbitrary downstream readers.
-func ShareChatPayload(c *gin.Context) {
+// ShareInferencePayload is only for an adapter immediately followed by its
+// native handler, after any raw proxy. Standalone adapters still produce a
+// complete JSON request for arbitrary downstream readers.
+func ShareInferencePayload(c *gin.Context) {
 	c.Set(chatPayloadKey, true)
 	c.Next()
 }
+
+// ShareChatPayload retains the existing entry point for chat routes.
+func ShareChatPayload(c *gin.Context) { ShareInferencePayload(c) }
 
 const chatPayloadKey = "wildllama_chat_payload"
 
@@ -32,6 +35,11 @@ type chatPayload struct {
 // message boundaries, tool arguments, roles and options on the normal wire
 // path so numeric conversions, validation and normalization stay identical.
 func writeChatBody(c *gin.Context, req *api.ChatRequest) error {
+	_, err := writeChatBodySize(c, req)
+	return err
+}
+
+func writeChatBodySize(c *gin.Context, req *api.ChatRequest) (int, error) {
 	var history []api.Message
 	if c.GetBool(chatPayloadKey) && shareableChatHistory(req.Messages) {
 		// Follow-up web searches retain the original request.
@@ -46,14 +54,14 @@ func writeChatBody(c *gin.Context, req *api.ChatRequest) error {
 	}
 	var b bytes.Buffer
 	if err := json.NewEncoder(&b).Encode(req); err != nil {
-		return err
+		return 0, err
 	}
 	body := streamio.NewBufferedBody(b.Bytes())
 	c.Request.Body = body
 	if history != nil {
 		c.Set(chatPayloadKey, &chatPayload{body: body, messages: history})
 	}
-	return nil
+	return b.Len(), nil
 }
 
 func shareableChatHistory(messages []api.Message) bool {

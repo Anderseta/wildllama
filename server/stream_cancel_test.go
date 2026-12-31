@@ -230,11 +230,15 @@ func TestGenerateContextAfterSuccessfulCompletion(t *testing.T) {
 				CompletionFn: func(_ context.Context, _ llm.CompletionRequest, emit func(llm.CompletionResponse)) error {
 					active.Store(true)
 					defer active.Store(false)
+					emit(llm.CompletionResponse{Content: "first-piece:"})
 					emit(llm.CompletionResponse{Content: "last-piece", Done: true, DoneReason: llm.DoneReasonStop})
 					return tc.completion
 				},
 				TokenizeFn: func(_ context.Context, text string) ([]int, error) {
 					if strings.HasSuffix(text, "last-piece") {
+						if !strings.HasSuffix(text, "first-piece:last-piece") {
+							t.Errorf("incomplete continuation context: %q", text)
+						}
 						tokenizations.Add(1)
 						if active.Load() {
 							t.Error("requested continuation tokens before releasing the inference slot")

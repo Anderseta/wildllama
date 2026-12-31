@@ -80,11 +80,47 @@ func historyContainsCallID(history []api.Message, id string) bool {
 	return false
 }
 
+// A non-streaming client only observes the confirmed terminal frame. Join
+// deltas in the runner callback rather than boxing and synchronizing each
+// token with the HTTP goroutine. Only the producer touches these builders.
+type responseParts struct {
+	content, thinking strings.Builder
+	logprobs          []api.Logprob
+}
+
+func collectResponse(stream *bool) *responseParts {
+	if stream != nil && !*stream {
+		return &responseParts{}
+	}
+	return nil
+}
+
+func (p *responseParts) append(text, thinking string, probs []api.Logprob) {
+	p.content.WriteString(text)
+	p.thinking.WriteString(thinking)
+	p.logprobs = append(p.logprobs, probs...)
+}
+
+func (p *responseParts) finish(text, thinking *string, probs *[]api.Logprob) {
+	if p.content.Len() != 0 {
+		p.content.WriteString(*text)
+		*text = p.content.String()
+	}
+	if p.thinking.Len() != 0 {
+		p.thinking.WriteString(*thinking)
+		*thinking = p.thinking.String()
+	}
+	if len(p.logprobs) != 0 {
+		*probs = append(p.logprobs, (*probs)...)
+	}
+}
+
 // Both chat paths may parse calls before the last argument or the final
 // transport status arrives. Stream text immediately, keep just the calls and
 // one terminal frame until the runner has returned successfully.
 type chatDelivery struct {
 	history   []api.Message
+	parts     *responseParts
 	progress  llm.GenerationProgressEmitter
 	pending   []api.ToolCall
 	truncated bool
@@ -103,6 +139,9 @@ func (d *chatDelivery) emit(ctx context.Context, ch chan<- any, r *api.ChatRespo
 		d.pending = append(d.pending, r.Message.ToolCalls...)
 		r.Message.ToolCalls = nil
 		if r.Message.Content == "" && r.Message.Thinking == "" && len(r.Logprobs) == 0 && r.PromptProgress == nil && r.GenerationProgress == nil {
+			if d.parts != nil {
+				return
+			}
 			r.GenerationProgress = d.progress.Next("tool_call")
 			if r.GenerationProgress == nil {
 				return
@@ -115,6 +154,12 @@ func (d *chatDelivery) emit(ctx context.Context, ch chan<- any, r *api.ChatRespo
 		d.final = *r
 		return
 	}
+	if d.parts != nil {
+		if ctx.Err() == nil {
+			d.parts.append(r.Message.Content, r.Message.Thinking, r.Logprobs)
+		}
+		return
+	}
 	sendResponse(ctx, ch, *r)
 }
 
@@ -123,9 +168,12 @@ func (d *chatDelivery) finish(ctx context.Context, ch chan<- any, success bool) 
 		return
 	}
 	if success && d.final.DoneReason != "" {
+		if d.parts != nil {
+			d.parts.finish(&d.final.Message.Content, &d.final.Message.Thinking, &d.final.Logprobs)
+		}
 		d.final.Message.ToolCalls = ensureToolCallIDs(d.final.Message.ToolCalls, d.history)
 		sendResponse(ctx, ch, d.final)
-	} else if d.final.Message.Content != "" || d.final.Message.Thinking != "" {
+	} else if d.parts == nil && (d.final.Message.Content != "" || d.final.Message.Thinking != "") {
 		// Preserve the final piece of visible output on a late failure.
 		// The caller reports the error or closes the incomplete stream.
 		r := api.ChatResponse{Model: d.final.Model, CreatedAt: d.final.CreatedAt, Message: d.final.Message}

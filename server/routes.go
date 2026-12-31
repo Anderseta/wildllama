@@ -351,6 +351,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	if !bindInferenceJSON(c, &body) || !validInferenceImages(c, req.Images) {
 		return
 	}
+	if err := middleware.RestoreCompletionPayload(c, &req); err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 
 	if len(body.Think) > 0 {
 		if err := json.Unmarshal(body.Think, &req.Think); err != nil {
@@ -790,6 +794,11 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		var thinkingClose []string
 		var parsedCalls []api.ToolCall
 		var final api.GenerateResponse
+		parts := collectResponse(req.Stream)
+		// Without a parser, the joined response is also the original text
+		// needed for continuation IDs. Keep a separate copy only when the
+		// API is streaming or the parser may have removed tags or calls.
+		keepOriginal := returnContext && (parts == nil || builtinParser != nil || thinkTagParser != nil)
 		if !req.Raw {
 			thinkingClose = thinkingCloseForCompletion(builtinParser, thinkTagParser)
 		}
@@ -831,7 +840,11 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			}
 
 			if cr.PromptProgress != nil && cr.Content == "" && !cr.Done {
-				sendResponse(ctx, ch, res)
+				if parts == nil {
+					sendResponse(ctx, ch, res)
+				} else if len(res.Logprobs) != 0 {
+					parts.append("", "", res.Logprobs)
+				}
 				return
 			}
 			if builtinParser != nil {
@@ -857,7 +870,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.Response = content
 			}
 
-			if returnContext {
+			if keepOriginal {
 				sb.WriteString(cr.Content)
 			}
 
@@ -866,6 +879,12 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.TotalDuration = time.Since(checkpointStart)
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 				final = res
+				return
+			}
+			if parts != nil {
+				if ctx.Err() == nil {
+					parts.append(res.Response, res.Thinking, res.Logprobs)
+				}
 				return
 			}
 			if builtinParser != nil {
@@ -886,11 +905,18 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			return
 		}
 		if final.Done && err == nil && final.DoneReason != "" {
+			if parts != nil {
+				parts.finish(&final.Response, &final.Thinking, &final.Logprobs)
+			}
 			// Completion still owns the inference slot during its callback
 			// and may fail while reading the tail. Only tokenize a confirmed
 			// turn, on the runner selected by any prefill recovery.
 			if returnContext && streamCtx.Err() == nil {
-				final.Context, err = r.Tokenize(streamCtx, prompt+sb.String())
+				suffix := final.Response
+				if keepOriginal {
+					suffix = sb.String()
+				}
+				final.Context, err = r.Tokenize(streamCtx, prompt+suffix)
 			}
 			if err == nil {
 				final.ToolCalls = ensureToolCallIDs(final.ToolCalls, nil)
@@ -898,7 +924,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				return
 			}
 		}
-		if final.Response != "" || final.Thinking != "" {
+		if parts == nil && (final.Response != "" || final.Thinking != "") {
 			sendResponse(streamCtx, ch, api.GenerateResponse{Model: final.Model, CreatedAt: final.CreatedAt, Response: final.Response, Thinking: final.Thinking})
 		}
 		if err != nil {
@@ -909,9 +935,6 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 
 	if req.Stream != nil && !*req.Stream {
 		var r api.GenerateResponse
-		var allLogprobs []api.Logprob
-		var sbThinking strings.Builder
-		var sbContent strings.Builder
 		for {
 			var rr any
 			var ok bool
@@ -925,13 +948,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			}
 			switch t := rr.(type) {
 			case api.GenerateResponse:
-				sbThinking.WriteString(t.Thinking)
-				sbContent.WriteString(t.Response)
 				r = t
-				// Accumulate logprobs from all chunks for non-streaming response
-				if len(t.Logprobs) > 0 {
-					allLogprobs = append(allLogprobs, t.Logprobs...)
-				}
 			case gin.H:
 				msg, ok := t["error"].(string)
 				if !ok {
@@ -955,10 +972,6 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			c.JSON(http.StatusBadGateway, gin.H{"error": incompleteResponseMessage})
 			return
 		}
-		r.Thinking = sbThinking.String()
-		r.Response = sbContent.String()
-		r.Logprobs = allLogprobs
-
 		writeModelResponse(c, r)
 		return
 	}
@@ -1177,6 +1190,10 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	checkpointStart := time.Now()
 	var req api.EmbedRequest
 	if !bindInferenceJSON(c, &req) {
+		return
+	}
+	if err := middleware.RestoreEmbeddingPayload(c, &req); err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	if req.Dimensions < 0 {
@@ -2751,8 +2768,8 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	// TODO(cloud-stage-a): apply Modelfile overlay deltas for local models with cloud
 	// parents on v1 request families while preserving this explicit :cloud passthrough.
 	r.POST("/v1/chat/completions", s.withInferenceRequestLogging("/v1/chat/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, middleware.ChatMiddleware(s.lookupThinking), s.ChatHandler)...)
-	r.POST("/v1/completions", s.withInferenceRequestLogging("/v1/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.CompletionsMiddleware(), s.GenerateHandler)...)
-	r.POST("/v1/embeddings", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.EmbeddingsMiddleware(), s.EmbedHandler)
+	r.POST("/v1/completions", s.withInferenceRequestLogging("/v1/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareInferencePayload, middleware.CompletionsMiddleware(), s.GenerateHandler)...)
+	r.POST("/v1/embeddings", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareInferencePayload, middleware.EmbeddingsMiddleware(), s.EmbedHandler)
 	r.GET("/v1/models", middleware.ListMiddleware(), s.ListHandler)
 	modelDetails := r.Group("/v1/models", cloudModelPathPassthroughMiddleware(cloudErrRemoteModelDetailsUnavailable), middleware.RetrieveMiddleware())
 	for _, path := range []string{"/:model", "/:model/:second", "/:model/:second/:third"} {
@@ -2761,7 +2778,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.POST("/v1/responses", s.withInferenceRequestLogging("/v1/responses", s.responsesCompactionMiddleware(), cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ShareChatPayload, middleware.ResponsesMiddleware(s.lookupThinking), s.ChatHandler)...)
 	r.POST("/v1/responses/compact", s.ResponsesCompactHandler)
 	// OpenAI-compatible audio endpoints
-	r.POST("/v1/audio/transcriptions", middleware.TranscriptionMiddleware(), s.ChatHandler)
+	r.POST("/v1/audio/transcriptions", middleware.ShareChatPayload, middleware.TranscriptionMiddleware(), s.ChatHandler)
 	r.POST("/v1/audio/speech", s.SpeechHandler)
 
 	// Inference (Anthropic compatibility)
@@ -3394,9 +3411,7 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 	if req.Stream != nil && !*req.Stream {
 		var resp api.ChatResponse
 		var toolCalls []api.ToolCall
-		var allLogprobs []api.Logprob
-		var sbThinking strings.Builder
-		var sbContent strings.Builder
+		var parts responseParts
 		for {
 			var rr any
 			var ok bool
@@ -3410,15 +3425,13 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 			}
 			switch t := rr.(type) {
 			case api.ChatResponse:
-				sbThinking.WriteString(t.Message.Thinking)
-				sbContent.WriteString(t.Message.Content)
-				resp = t
+				// Only copy a frame if another one follows it. The native
+				// and templated producers send a single confirmed response.
+				parts.append(resp.Message.Content, resp.Message.Thinking, resp.Logprobs)
 				if len(req.Tools) > 0 {
-					toolCalls = append(toolCalls, t.Message.ToolCalls...)
+					toolCalls = append(toolCalls, resp.Message.ToolCalls...)
 				}
-				if len(t.Logprobs) > 0 {
-					allLogprobs = append(allLogprobs, t.Logprobs...)
-				}
+				resp = t
 			case gin.H:
 				msg, ok := t["error"].(string)
 				if !ok {
@@ -3442,12 +3455,10 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 			c.JSON(http.StatusBadGateway, gin.H{"error": incompleteResponseMessage})
 			return
 		}
-		resp.Message.Content = sbContent.String()
-		resp.Message.Thinking = sbThinking.String()
-		resp.Logprobs = allLogprobs
+		parts.finish(&resp.Message.Content, &resp.Message.Thinking, &resp.Logprobs)
 
 		if len(toolCalls) > 0 {
-			resp.Message.ToolCalls = toolCalls
+			resp.Message.ToolCalls = append(toolCalls, resp.Message.ToolCalls...)
 		}
 
 		writeModelResponse(c, resp)
@@ -3807,7 +3818,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		defer cancel()
 
 		var parserErr error
-		delivery := chatDelivery{history: req.Messages}
+		delivery := chatDelivery{history: req.Messages, parts: collectResponse(req.Stream)}
 
 		err := recovery.completion(ctx, &r, llm.CompletionRequest{
 			Prompt:          prompt,
@@ -3849,7 +3860,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			// Keep the stream live on real incoming output without publishing an
 			// incomplete tool call or inventing model content/token counts.
 			sendBufferedProgress := func(phase string) {
-				if r.Done || r.Content == "" {
+				if delivery.parts != nil || r.Done || r.Content == "" {
 					return
 				}
 				if p := delivery.progress.Next(phase); p != nil {
@@ -3866,7 +3877,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 			}
 			if r.PromptProgress != nil && r.Content == "" && !r.Done {
-				sendResponse(ctx, ch, res)
+				delivery.emit(ctx, ch, &res)
 				return
 			}
 
@@ -3924,7 +3935,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 						logprobRes := res
 						logprobRes.Message.Content = ""
 						logprobRes.Message.ToolCalls = nil
-						sendResponse(streamCtx, ch, logprobRes)
+						delivery.emit(streamCtx, ch, &logprobRes)
 					} else {
 						sendBufferedProgress("tool_call")
 					}
@@ -4023,7 +4034,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	go func() {
 		defer close(ch)
 
-		delivery := chatDelivery{history: req.Messages}
+		delivery := chatDelivery{history: req.Messages, parts: collectResponse(req.Stream)}
 		onResponse := func(r llm.ChatResponse) {
 			res := api.ChatResponse{
 				PromptProgress:     r.PromptProgress,

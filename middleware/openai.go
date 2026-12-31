@@ -525,19 +525,16 @@ func CompletionsMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		var b bytes.Buffer
 		genReq, err := openai.FromCompleteRequest(req)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
 			return
 		}
 
-		if err := json.NewEncoder(&b).Encode(genReq); err != nil {
+		if err := writeCompletionBody(c, genReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
-
-		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		w := &CompleteWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
@@ -569,7 +566,7 @@ func EmbeddingsMiddleware() gin.HandlerFunc {
 		}
 
 		if req.Input == "" {
-			req.Input = []string{""}
+			req.Input = []any{""}
 		}
 
 		if req.Input == nil {
@@ -582,13 +579,10 @@ func EmbeddingsMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		var b bytes.Buffer
-		if err := json.NewEncoder(&b).Encode(api.EmbedRequest{Model: req.Model, Input: req.Input, Dimensions: req.Dimensions}); err != nil {
+		if err := writeEmbeddingBody(c, api.EmbedRequest{Model: req.Model, Input: req.Input, Dimensions: req.Dimensions}); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
-
-		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
 
 		w := &EmbedWriter{
 			BaseWriter:     BaseWriter{ResponseWriter: c.Writer},
@@ -1493,14 +1487,13 @@ func TranscriptionMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		var b bytes.Buffer
-		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
+		size, err := writeChatBodySize(c, chatReq)
+		if err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
 
-		c.Request.Body = streamio.NewBufferedBody(b.Bytes())
-		c.Request.ContentLength = int64(b.Len())
+		c.Request.ContentLength = int64(size)
 		c.Request.Header.Set("Content-Type", "application/json")
 
 		w := &TranscriptionWriter{
