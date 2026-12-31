@@ -24,11 +24,18 @@ func estimateChatMedia(ctx context.Context, m *Model, messages []api.Message, le
 	if m == nil || len(m.ProjectorPaths) == 0 && m.inlineProjector() == "" {
 		return budget, nil
 	}
-	minimum := llm.QwenVisionMinTokens(m.metadata.String("general.architecture"), opts)
+	var geometry projectorGeometry
+	var previous []byte
+	var previousCost int
 	var removable int64
 	for i, message := range messages {
 		if len(message.Images) > 0 && budget.removedBefore == nil {
 			budget.removedBefore = make([]int64, len(messages))
+			geometry.fixed = 768 // Legacy templates without projector metadata.
+			if !legacy || len(m.projectorMetadata) > 0 || len(m.ProjectorPaths) == 0 {
+				minimum := llm.QwenVisionMinTokens(m.metadata.String("general.architecture"), opts)
+				geometry = prepareProjectorGeometry(m, minimum)
+			}
 		}
 		if budget.removedBefore != nil {
 			budget.removedBefore[i] = removable
@@ -37,13 +44,23 @@ func estimateChatMedia(ctx context.Context, m *Model, messages []api.Message, le
 			if err := ctx.Err(); err != nil {
 				return chatMediaBudget{}, err
 			}
-			cost := 768 // Legacy templates without projector metadata.
-			if !legacy || len(m.projectorMetadata) > 0 || len(m.ProjectorPaths) == 0 {
-				config, _, err := image.DecodeConfig(io.LimitReader(bytes.NewReader(data), 128<<10))
-				if err != nil {
-					config = image.Config{}
+			cost := geometry.fixed
+			if geometry.dynamic != nil {
+				if len(previous) > 0 && bytes.HasPrefix(data, previous) {
+					cost = previousCost
+				} else {
+					header := imageBudgetHeader{data: data[:min(len(data), 128<<10)]}
+					config, _, err := image.DecodeConfig(&header)
+					if err != nil {
+						config = image.Config{}
+					}
+					cost = geometry.dynamic(config.Width, config.Height)
+					// Keep just the last successful short header for this request.
+					// Include all probes, and never reuse a result that saw EOF.
+					if err == nil && header.need <= min(len(header.data), 4096) {
+						previous, previousCost = header.data[:header.need], cost
+					}
 				}
-				cost = projectorImageTokens(m, config.Width, config.Height, minimum)
 			}
 			budget.total += int64(cost)
 			if !promptInstruction(message.Role) {
@@ -61,7 +78,45 @@ func (budget chatMediaBudget) at(start int) int {
 	return int(min(budget.total-budget.removedBefore[start], int64(math.MaxInt)))
 }
 
+// imageBudgetHeader lets image.DecodeConfig sniff directly from the bounded
+// input slice and records the furthest byte requested by a probe or decoder.
+type imageBudgetHeader struct {
+	data      []byte
+	pos, need int
+}
+
+func (r *imageBudgetHeader) Peek(n int) ([]byte, error) {
+	r.need = max(r.need, r.pos+n)
+	if n > len(r.data)-r.pos {
+		return r.data[r.pos:], io.EOF
+	}
+	return r.data[r.pos : r.pos+n], nil
+}
+
+func (r *imageBudgetHeader) Read(p []byte) (int, error) {
+	r.need = max(r.need, r.pos+len(p))
+	if r.pos == len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+type projectorGeometry struct {
+	fixed   int
+	dynamic func(width, height int) int
+}
+
 func projectorImageTokens(m *Model, width, height, minTokens int) int {
+	g := prepareProjectorGeometry(m, minTokens)
+	if g.dynamic == nil {
+		return g.fixed
+	}
+	return g.dynamic(width, height)
+}
+
+func prepareProjectorGeometry(m *Model, minTokens int) projectorGeometry {
 	metadata := m.activeProjector()
 	projector := strings.ToLower(metadata.String("projector_type"))
 	if projector == "" {
@@ -111,7 +166,7 @@ func projectorImageTokens(m *Model, width, height, minTokens int) int {
 		area := int64(step) * int64(step)
 		minPixels, maxPixels := metadata.Int("vision.image_min_pixels"), metadata.Int("vision.image_max_pixels")
 		if area > math.MaxInt32/4096 {
-			return 4098
+			return projectorGeometry{fixed: 4098}
 		}
 		if minTokens > 0 {
 			minPixels = int64(minTokens) * area
@@ -123,9 +178,11 @@ func projectorImageTokens(m *Model, width, height, minTokens int) int {
 		if maxPixels <= 0 || maxPixels < minPixels {
 			maxPixels = max(4096*area, minPixels)
 		}
-		return qwenImageGrid(width, height, step, minPixels, maxPixels) + 2
+		return projectorGeometry{dynamic: func(width, height int) int {
+			return qwenImageGrid(width, height, step, minPixels, maxPixels) + 2
+		}}
 	case projector == "gemma3n", projector == "gemma3nv":
-		return 256
+		return projectorGeometry{fixed: 256}
 	case projector == "gemma3":
 		if merge == 1 {
 			merge = 4
@@ -133,12 +190,14 @@ func projectorImageTokens(m *Model, width, height, minTokens int) int {
 		if size <= 0 {
 			size = 896
 		}
-		return grid(size, size, patch*merge)
+		return projectorGeometry{fixed: grid(size, size, patch*merge)}
 	case projector == "gemma4v", projector == "gemma4uv":
 		if merge == 1 {
 			merge = 3
 		}
-		return max(70, min(1120, grid(width, height, patch*merge))) + 2
+		return projectorGeometry{dynamic: func(width, height int) int {
+			return max(70, min(1120, grid(width, height, patch*merge))) + 2
+		}}
 	case strings.Contains(projector, "pixtral"):
 		if patch == 14 {
 			patch = 16
@@ -147,16 +206,18 @@ func projectorImageTokens(m *Model, width, height, minTokens int) int {
 		if edge <= 0 {
 			edge = 1024
 		}
-		step := patch * merge
-		if width <= 0 || height <= 0 {
-			width, height, step = edge, edge, patch
-		} else if longest := max(width, height); longest > edge {
-			scale := func(dim int) int {
-				return max(1, int(math.Ceil(float64(dim)*float64(edge)/float64(longest))))
+		return projectorGeometry{dynamic: func(width, height int) int {
+			step := patch * merge
+			if width <= 0 || height <= 0 {
+				width, height, step = edge, edge, patch
+			} else if longest := max(width, height); longest > edge {
+				scale := func(dim int) int {
+					return max(1, int(math.Ceil(float64(dim)*float64(edge)/float64(longest))))
+				}
+				width, height = scale(width), scale(height)
 			}
-			width, height = scale(width), scale(height)
-		}
-		return grid(width, height, step) + min(ceil(height, step), maxGrid) + 2
+			return grid(width, height, step) + min(ceil(height, step), maxGrid) + 2
+		}}
 	case size > 0:
 		cost := grid(size, size, patch*merge)
 		tiles := int(metadata.Int("vision.preproc_max_tiles"))
@@ -165,16 +226,21 @@ func projectorImageTokens(m *Model, width, height, minTokens int) int {
 		}
 		if tiles > 1 {
 			tiles = min(tiles, 256)
-			if width > 0 && height > 0 {
-				tiles = min(tiles, min(tiles, ceil(width, size))*min(tiles, ceil(height, size)))
-			}
-			cost *= tiles + 1 // Include the overview image.
+			return projectorGeometry{dynamic: func(width, height int) int {
+				n := tiles
+				if width > 0 && height > 0 {
+					n = min(tiles, min(tiles, ceil(width, size))*min(tiles, ceil(height, size)))
+				}
+				return min(cost*(n+1)+32, maxGrid) // Include the overview image.
+			}}
 		}
-		return min(cost+32, maxGrid)
+		return projectorGeometry{fixed: min(cost+32, maxGrid)}
 	default:
 		// Unknown projectors get a dimension-aware conservative estimate, never
 		// the old model-independent 768-token constant.
-		return min(max(768, grid(width, height, patch)), 16384) + 32
+		return projectorGeometry{dynamic: func(width, height int) int {
+			return min(max(768, grid(width, height, patch)), 16384) + 32
+		}}
 	}
 }
 

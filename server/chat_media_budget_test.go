@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"image"
+	"image/color"
+	"image/jpeg"
 	"image/png"
+	"io"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -299,5 +302,83 @@ func TestQwen4VisionGridMatchesNativeResize(t *testing.T) {
 	budget, err := estimateChatMedia(t.Context(), m, []api.Message{{Role: "user", Images: []api.ImageData{imageBytes.Bytes()}}}, false, opts)
 	if err != nil || budget.at(0) != 1026 {
 		t.Fatal(budget, err)
+	}
+}
+
+func budgetPNG(t testing.TB, width int, shade byte) api.ImageData {
+	t.Helper()
+	var buf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, width, 128))
+	img.SetRGBA(1, 2, color.RGBA{R: shade, A: 255})
+	require.NoError(t, png.Encode(&buf, img))
+	return buf.Bytes()
+}
+
+func TestChatMediaBudgetMixedGeometry(t *testing.T) {
+	first := budgetPNG(t, 224, 1)
+	second := budgetPNG(t, 224, 2)
+	require.NotEqual(t, first, second)
+	bad := bytes.Clone(first)
+	bad[32] ^= 1 // Break the IHDR checksum without changing dimensions.
+	var photo bytes.Buffer
+	require.NoError(t, jpeg.Encode(&photo, image.NewRGBA(image.Rect(0, 0, 347, 271)), nil))
+	input := []api.Message{
+		{Role: "user", Images: []api.ImageData{first, second}},
+		{Role: "developer", Images: []api.ImageData{bad, first[:32]}},
+		{Role: "user", Images: []api.ImageData{photo.Bytes(), photo.Bytes(), budgetPNG(t, 321, 7)}},
+		{Role: "user", Images: []api.ImageData{first, nil, second}},
+	}
+	for _, kind := range []string{"qwen2vl", "gemma3", "gemma3n", "gemma4v", "pixtral", "internvl", "future"} {
+		m := projectorModel(kind, map[string]int{"image_size": 224})
+		budget, err := estimateChatMedia(t.Context(), m, input, false, nil)
+		require.NoError(t, err)
+		for start := range input {
+			want := 0
+			for i, msg := range input {
+				if i < start && msg.Role != "developer" {
+					continue
+				}
+				for _, data := range msg.Images {
+					cfg, _, err := image.DecodeConfig(io.LimitReader(bytes.NewReader(data), 128<<10))
+					if err != nil {
+						cfg = image.Config{}
+					}
+					want += projectorImageTokens(m, cfg.Width, cfg.Height, 0)
+				}
+			}
+			require.Equal(t, want, budget.at(start), "kind=%s start=%d", kind, start)
+		}
+	}
+}
+
+func BenchmarkChatMediaGeometry(b *testing.B) {
+	for _, tc := range []struct {
+		name, kind string
+		count      int
+		vary       bool
+	}{
+		{"single", "qwen2vl", 1, false},
+		{"screenshots", "qwen2vl", 24, false},
+		{"mixed", "qwen2vl", 24, true},
+		{"fixed", "gemma3", 24, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			m := projectorModel(tc.kind, map[string]int{"patch_size": 14, "image_size": 896})
+			input := make([]api.Message, tc.count)
+			for i := range input {
+				width := 224
+				if tc.vary {
+					width += i * 11
+				}
+				input[i] = api.Message{Role: "user", Images: []api.ImageData{budgetPNG(b, width, byte(i))}}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				budget, err := estimateChatMedia(b.Context(), m, input, false, nil)
+				if err != nil || budget.at(0) <= 0 {
+					b.Fatalf("budget %v err %v", budget, err)
+				}
+			}
+		})
 	}
 }
