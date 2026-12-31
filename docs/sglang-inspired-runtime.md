@@ -64,6 +64,35 @@ To measure host costs independently of inference, run `go test -run '^$'
 -benchmem ./model/parsers ./server ./llm`. The loopback fixture measures the
 tokenizer transport. The in-process control omits that cost.
 
+## Tool history, reasoning and multimodal requests
+
+* [SGLang normalizes string arguments once](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/entrypoints/openai/serving_chat.py#L369).
+  WildLlama can hand decoded calls from a compatibility adapter to the native
+  chat handler in the same request. It copies mutable maps and lists, retains
+  argument order and applies native number handling. Complex values beyond
+  four levels, noncanonical types and invalid UTF-8 take the JSON path.
+  Standalone adapters still produce complete JSON for downstream readers.
+* [Prefix checks for union values](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/function_call/utils.py#L725)
+  let parsers sharing the Qwen tool argument reader skip impossible numeric
+  and container conversions. The original type precedence and precision rules
+  still apply, including whitespace around JSON null.
+* [Reasoning grammar variants](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/constrained/reasoner_grammar_backend.py#L799)
+  inspired a separate LRU for the rules that detect the end of reasoning.
+  Up to 16 entries share a 64 KiB key and rule budget. Ordered closing markers
+  and the generated rule prefix are the key. Each request supplies its own
+  output grammar. This cache stores neither the user prompt nor the schema.
+* [Deduplicating media encodes](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/managers/mm_schedule.py#L863)
+  saves repeated work within a single embedding request. The individual
+  runner path compares text and the exact bytes of one or two attachments
+  in order. A hash only chooses a candidate. Each output row gets independent
+  vector storage and its own token count. Unique rows pay for indexing.
+
+Run `go test -run '^$' -bench
+'ConvertedToolHistory|StreamedToolUnion|NativeThinkingGrammar|EmbeddingMediaReuse'
+-benchmem ./middleware ./model/parsers ./llm ./server` to measure these
+operations. The embedding fixture counts calls and encodes synthetic media
+without executing a model.
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
