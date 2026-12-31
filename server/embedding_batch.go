@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"net/http"
 	"slices"
@@ -35,8 +37,8 @@ func addEmbeddingTokens(total *int, n int) error {
 }
 
 // Each active input owns its tokenizer result through a possible retry.
-// Reuse the finished embedding for identical text. Media inputs can carry
-// different bytes for the same text and must be processed independently.
+// Only reuse a finished embedding within this request, for identical text
+// and the same ordered media payloads.
 func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher llm.EmbeddingBatchRunner, single func(context.Context, embeddingInput, []int) ([]float32, int, error)) ([][]float32, int, error) {
 	if len(inputs) == 1 {
 		if err := ctx.Err(); err != nil {
@@ -77,6 +79,12 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 	vectors := make([][]float32, len(inputs))
 	counts := make([]int, len(inputs))
 	first := make(map[string]int)
+	type mediaKey struct {
+		text        string
+		attachments [2]uint64 // image and audio, in runner order
+	}
+	var firstMedia map[mediaKey]int
+	var seed maphash.Seed
 	type duplicate struct{ from, to int }
 	var duplicates []duplicate
 	submit := func(i int, ids []int) {
@@ -93,7 +101,7 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 	}
 	var pending [window]int
 	var texts []string
-	var bytes int
+	var textBytes int
 	flush := func() error {
 		if len(texts) == 0 {
 			return nil
@@ -126,7 +134,7 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 			submit(pending[j], ids)
 		}
 		clear(texts)
-		texts, bytes = texts[:0], 0
+		texts, textBytes = texts[:0], 0
 		return nil
 	}
 	var prepErr error
@@ -142,10 +150,27 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 			first[item.text] = i
 		}
 		const windowBytes = 256 << 10
-		if len(texts) == window || len(item.text) > windowBytes-bytes || len(item.media) > 0 {
+		if len(texts) == window || len(item.text) > windowBytes-textBytes || len(item.media) > 0 {
 			if prepErr = flush(); prepErr != nil {
 				break
 			}
+		}
+		if len(item.media) > 0 && len(item.media) <= 2 {
+			if firstMedia == nil {
+				firstMedia = make(map[mediaKey]int)
+				seed = maphash.MakeSeed()
+			}
+			key := mediaKey{text: item.text}
+			for j, data := range item.media {
+				key.attachments[j] = maphash.Bytes(seed, data)
+			}
+			// A hash only selects a candidate. Verify every byte and each
+			// attachment boundary before reusing the original row.
+			if previous, found := firstMedia[key]; found && slices.EqualFunc(inputs[previous].media, item.media, bytes.Equal) {
+				duplicates = append(duplicates, duplicate{previous, i})
+				continue
+			}
+			firstMedia[key] = i
 		}
 		if batcher == nil || len(item.media) > 0 || len(item.text) > windowBytes {
 			submit(i, nil)
@@ -153,7 +178,7 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 		}
 		pending[len(texts)] = i
 		texts = append(texts, item.text)
-		bytes += len(item.text)
+		textBytes += len(item.text)
 	}
 	if prepErr == nil {
 		prepErr = flush()

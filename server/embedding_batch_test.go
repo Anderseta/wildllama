@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -357,6 +359,70 @@ func TestIndividualEmbeddingReuseExcludesMedia(t *testing.T) {
 	vectors[0][0] = 9
 	if vectors[1][0] != 2 || vectors[2][0] != 1 || vectors[3][0] != 4 {
 		t.Fatalf("media order or independence changed: %v", vectors)
+	}
+}
+
+func TestIndividualEmbeddingMediaIdentity(t *testing.T) {
+	input := []embeddingInput{
+		{text: "a", media: [][]byte{{1, 2}, {3}}},
+		{text: "a", media: [][]byte{{1}, {2, 3}}},
+		{text: "a", media: [][]byte{{3}, {1, 2}}},
+		{text: "b", media: [][]byte{{1, 2}, {3}}},
+		{text: "a", media: [][]byte{{1, 2}, {4}}},
+		{text: "a", media: [][]byte{{1, 2}, {3}}},
+		{text: "a", media: [][]byte{{1, 2}}},
+		{text: "a", media: [][]byte{{1, 2}}},
+		{text: "a"},
+	}
+	var calls atomic.Int32
+	rows, n, err := embedIndividualInputs(t.Context(), input, nil, func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
+		calls.Add(1)
+		v := int(item.text[0] - 'a')
+		for _, data := range item.media {
+			v = v*10 + int(data[0])
+		}
+		return []float32{float32(v)}, v, nil
+	})
+	want := []float32{13, 12, 31, 113, 14, 13, 1, 1, 0}
+	if err != nil || len(rows) != len(want) || n != 198 {
+		t.Fatalf("rows=%v n=%d err=%v", rows, n, err)
+	}
+	for i, v := range want {
+		if rows[i][0] != v {
+			t.Fatalf("row %d got %v want %v", i, rows[i], v)
+		}
+		rows[i][0] = -1 // Duplicates must have independent output storage.
+	}
+	if calls.Load() != 7 {
+		t.Fatalf("runner calls = %d, want 7 distinct inputs", calls.Load())
+	}
+}
+
+// Include the JSON encoding of media sent to the runner, with no inference.
+func BenchmarkEmbeddingMediaReuse(b *testing.B) {
+	for _, distinct := range []int{1, 4, 16} {
+		b.Run(fmt.Sprintf("distinct%d", distinct), func(b *testing.B) {
+			input := make([]embeddingInput, 16)
+			for i := range input {
+				data := make([]byte, 32<<10)
+				data[len(data)-1] = byte(i % distinct)
+				input[i] = embeddingInput{text: "document", media: [][]byte{data}}
+			}
+			var calls atomic.Int64
+			single := func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
+				calls.Add(1)
+				buf, err := json.Marshal(item.media)
+				return []float32{float32(len(buf))}, 1, err
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, n, err := embedIndividualInputs(b.Context(), input, nil, single)
+				if err != nil || n != len(input) || len(rows) != n {
+					b.Fatalf("rows=%d n=%d err=%v", len(rows), n, err)
+				}
+			}
+			b.ReportMetric(float64(calls.Load())/float64(b.N), "runner-calls/op")
+		})
 	}
 }
 
