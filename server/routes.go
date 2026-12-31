@@ -3909,7 +3909,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			}
 
 			if builtinParser != nil {
-				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
+				trace := logutil.TraceEnabled(ctx)
+				if trace {
+					slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
+				}
 
 				content, thinking, toolCalls, cut, err := parsers.AddWithLimit(builtinParser, r.Content, r.Done, r.DoneReason == llm.DoneReasonLength)
 				if err != nil {
@@ -3927,11 +3930,15 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.Message.ToolCalls = toolCalls
 
 				if content == "" && thinking == "" && len(toolCalls) == 0 && !r.Done && len(res.Logprobs) == 0 {
-					slog.Log(ctx, logutil.LevelTrace, "builtin parser empty output", "parser", parserName)
+					if trace {
+						slog.Log(ctx, logutil.LevelTrace, "builtin parser empty output", "parser", parserName)
+					}
 					sendBufferedProgress("buffered_output")
 					return
 				}
-				slog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
+				if trace {
+					slog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
+				}
 			} else if thinkTagParser != nil {
 				thinkingContent, remainingContent := thinkTagParser.AddChunk(res.Message.Content, r.Done)
 				if thinkingContent == "" && remainingContent == "" && !r.Done && len(res.Logprobs) == 0 {
