@@ -224,6 +224,66 @@ func BenchmarkReadExpertShards(b *testing.B) {
 	}
 }
 
+func BenchmarkReadWideExpertShards(b *testing.B) {
+	const parts, layers, experts = 4, 32, 192
+	const count = layers / parts * experts * 3
+	var paths [parts]string
+	for part := range paths {
+		tensors := make([]*gguftest.Tensor, count)
+		for i := range tensors {
+			idx := part*count + i
+			projection := []string{"up", "gate", "down"}[i%3]
+			tensors[i] = &gguftest.Tensor{
+				Name: fmt.Sprintf("blk.%d.ffn_%s.%d.weight", idx/(3*experts), projection, idx/3%experts),
+				Type: gguf.TensorTypeF32, Shape: []uint64{2, 4}, WriterTo: bytes.NewReader(make([]byte, 32)),
+			}
+		}
+		paths[part] = writeMetadataFixture(b, gguftest.KV{
+			"general.architecture": "qwen4exp", "qwen4exp.expert_count": uint32(experts),
+			"split.no": uint16(part), "split.count": uint16(parts), "split.tensors.count": int32(parts * count),
+		}, tensors)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		m, err := gguf.ReadModel(paths[0], 1, paths[1:]...)
+		if err != nil || m.KV().NumTensors() != parts*count || m.Tensors().Size() != parts*count*32 {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestReadUnevenShardsWithoutTotal(t *testing.T) {
+	const parts = 4
+	part := func(index, count int) string {
+		tensors := make([]*gguftest.Tensor, count)
+		for i := range tensors {
+			tensors[i] = &gguftest.Tensor{
+				Name: fmt.Sprintf("blk.%d.proj.%03d.weight", index, i), Type: gguf.TensorTypeF32,
+				Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4)),
+			}
+		}
+		return writeMetadataFixture(t, gguftest.KV{
+			"general.architecture": "llama", "split.no": uint16(index), "split.count": uint16(parts),
+		}, tensors)
+	}
+	first, empty, wide, last := part(0, 128), part(1, 0), part(2, 513), part(3, 1)
+	m, err := gguf.ReadModel(first, 1, empty, wide, last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 128 + 513 + 1
+	if m.Tensors().Len() != count || m.Tensors().Size() != count*4 || m.KV().ParameterCount() != count {
+		t.Fatal("missing descriptors after table growth")
+	}
+	for _, items := range [][]gguf.TensorInfo{m.KV().TensorInfos(), m.Tensors().Items()} {
+		if len(items) != count || items[127].Name != "blk.0.proj.127.weight" ||
+			items[128].Name != "blk.2.proj.000.weight" || items[128].Offset != 0 ||
+			items[count-2].Offset != 512*32 || items[count-1].Name != "blk.3.proj.000.weight" || items[count-1].Offset != 0 {
+			t.Fatal("incorrect shard order or local offsets after table growth")
+		}
+	}
+}
+
 func BenchmarkExpertTable(b *testing.B) {
 	for _, count := range []int{2048, 8192} {
 		path := expertShardFixture(b, 1, count)[0]

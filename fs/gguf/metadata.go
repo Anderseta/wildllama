@@ -62,6 +62,7 @@ type shardScan struct {
 	reader *bufferedReader
 	names  map[string]struct{}
 	items  []TensorInfo
+	total  uint64
 }
 
 func readFileMetadata(path string, maxArraySize int, shards *shardScan) (_ *Metadata, err error) {
@@ -141,6 +142,8 @@ func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, me
 	}
 	m.fileInfo = info
 	var names map[string]struct{}
+	var items []TensorInfo
+	total := f.tensors.count
 	capacity := f.tensorCapacity(info.Size())
 	if shards != nil {
 		shards.reader = f.reader
@@ -149,23 +152,33 @@ func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, me
 			// Limit even a well-formed hint to the usual descriptor budget.
 			if total, ok := m.ExactKeyValue("split.tensors.count").nonnegativeUint(); ok && capacity > 0 {
 				capacity = max(capacity, int(min(total, 4096)))
+				shards.total = total
 			}
 			shards.names = make(map[string]struct{}, capacity)
 		}
 		names = shards.names
+		items, total = shards.items, shards.total
 	}
-	// If the part exceeds the reservation limit, let it grow independently.
-	// Otherwise its first growth would abandon space in the shared table.
-	if shards != nil && f.tensors.count <= uint64(capacity) {
-		shards.items = slices.Grow(shards.items, capacity)
-		f.tensors.values = shards.items[len(shards.items):]
-	} else if capacity > 0 {
-		f.tensors.values = make([]TensorInfo, 0, capacity)
+	// Append directly to the combined table, even when a single shard is
+	// larger than the initial reservation. Grow only after decoding another
+	// descriptor, at most doubling the proven prefix across all parts.
+	if cap(items) == 0 && capacity > 0 {
+		items = make([]TensorInfo, 0, capacity)
 	}
-	f.tensors.rest()
-	if err := f.Err(); err != nil {
-		return nil, err
+	start := len(items)
+	for i := range f.NumTensors() {
+		tensor, err := f.readTensor()
+		if err != nil {
+			return nil, fmt.Errorf("error reading GGUF item %d: %w", i, err)
+		}
+		if n := len(items); n == cap(items) && n >= 128 && total > uint64(n) {
+			next := make([]TensorInfo, n, min(total, 2*uint64(n)))
+			copy(next, items)
+			items = next
+		}
+		items = append(items, tensor)
 	}
+	f.tensors.values = items[start:]
 	if err := f.finishTensorData(m.KeyValue("general.alignment")); err != nil {
 		return nil, err
 	}
@@ -177,13 +190,7 @@ func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, me
 		return nil, err
 	}
 	if shards != nil {
-		// No copy is needed for the first part. For later parts append is
-		// safe even when the descriptors already occupy the reserved tail.
-		if len(shards.items) == 0 {
-			shards.items = m.tensors
-		} else {
-			shards.items = append(shards.items, m.tensors...)
-		}
+		shards.items = items
 	}
 	// Standalone models bypass shard grouping. Check both routing metadata
 	// and the packed expert descriptors before memory planning.

@@ -407,7 +407,6 @@ func ReadModel(path string, maxArraySize int, shards ...string) (*Model, error) 
 func readModel(paths []string, maxArraySize int) (*Model, error) {
 	sources := SourceSnapshot{parts: make([]os.FileInfo, len(paths))}
 	var kv *Metadata
-	var tensors []TensorInfo
 	var fileSize, parameterCount, tensorBytes uint64
 	var shards *shardScan
 	if len(paths) > 1 {
@@ -474,7 +473,11 @@ func readModel(paths []string, maxArraySize int) (*Model, error) {
 		}
 		if i == 0 {
 			kv = metadata
-			tensors = metadata.tensors
+			if shards != nil {
+				// The shared table can move as later parts arrive. Do not
+				// retain the first allocation through the primary metadata.
+				kv.tensors = nil
+			}
 		}
 
 		if metadata.parameterCount > math.MaxUint64-parameterCount {
@@ -483,6 +486,7 @@ func readModel(paths []string, maxArraySize int) (*Model, error) {
 		parameterCount += metadata.parameterCount
 	}
 
+	tensors := kv.tensors
 	if shards != nil {
 		tensors = shards.items
 	}
