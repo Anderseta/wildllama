@@ -134,7 +134,7 @@ func generationDefaultsFromMetadata(md ggufMetadata) model.GenerationDefaults {
 			if err != nil {
 				return 0, false
 			}
-			return int64(value), true
+			return model.SamplerInteger(value)
 		},
 		func(key string) (float64, bool) {
 			n, ok := md.number(key)
@@ -179,7 +179,7 @@ func (m *Model) publicCapabilities() []model.Capability {
 	capabilities := m.Capabilities()
 	if slices.Contains(capabilities, model.CapabilityDecision) {
 		public := []model.Capability{model.CapabilityDecision}
-		if slices.Contains(m.Config.Capabilities, "vision") || len(m.ProjectorPaths) > 0 {
+		if slices.Contains(m.Config.Capabilities, "vision") || m.hasVisionProjector() {
 			public = append(public, model.CapabilityVision)
 		}
 		return public
@@ -230,10 +230,10 @@ func (m *Model) ggufCapabilities(capabilities []model.Capability, source templat
 		// Otherwise, assume the model supports completion.
 		capabilities = appendCapability(capabilities, model.CapabilityCompletion)
 	}
-	if m.metadata.Valid("vision.block_count") {
+	if m.metadata.Int("vision.block_count") > 0 {
 		capabilities = appendCapability(capabilities, model.CapabilityVision)
 	}
-	if m.metadata.Valid("audio.block_count") {
+	if m.metadata.Int("audio.block_count") > 0 {
 		capabilities = appendCapability(capabilities, model.CapabilityAudio)
 	}
 
@@ -446,7 +446,9 @@ func (m *Model) projectorCapabilities(capabilities []model.Capability) []model.C
 		return capabilities
 	}
 
-	capabilities = appendCapability(capabilities, model.CapabilityVision)
+	if m.hasVisionProjector() {
+		capabilities = appendCapability(capabilities, model.CapabilityVision)
+	}
 	for _, md := range m.projectorMetadata {
 		if projectorHasAudio(md) && !projectorSuppressesAudioCapability(md) {
 			capabilities = appendCapability(capabilities, model.CapabilityAudio)
@@ -550,17 +552,48 @@ func isNemotronSafetensorsConfig(cfg model.ConfigV2) bool {
 			slices.Contains(cfg.ModelFamilies, "nemotron_h_omni"))
 }
 
-func projectorHasAudio(md ggufMetadata) bool {
-	// read directly: Keys reports qualified keys, the accessors qualify theirs
-	for _, key := range md.Keys() {
-		if key == "has_audio_encoder" || strings.HasSuffix(key, ".has_audio_encoder") {
-			if b, ok := md.KV[key].(bool); ok && b {
+// Prefer the architecture's declaration over the legacy bare flag. Avoid
+// allocating a copy of all metadata keys during every capability check.
+func projectorFlag(md ggufMetadata, key string) (bool, bool) {
+	value, _ := md.lookup(key)
+	if b, ok := value.(bool); ok {
+		return b, true
+	}
+	if b, ok := md.KV[key].(bool); ok {
+		return b, true
+	}
+	b, ok := md.KV["clip."+key].(bool)
+	return b, ok
+}
+
+func (m *Model) hasVisionProjector() bool {
+	if len(m.ProjectorPaths) == 0 {
+		return false
+	}
+	// Retain the legacy default for projectors without modality metadata.
+	if len(m.projectorMetadata) < len(m.ProjectorPaths) {
+		return true
+	}
+	for _, md := range m.projectorMetadata {
+		if vision, declared := projectorFlag(md, "has_vision_encoder"); declared {
+			if vision {
 				return true
 			}
+			continue
+		}
+		if md.Int("vision.block_count") > 0 || md.String("vision.projector_type") != "" || !projectorHasAudio(md) {
+			return true
 		}
 	}
 
 	return false
+}
+
+func projectorHasAudio(md ggufMetadata) bool {
+	if audio, declared := projectorFlag(md, "has_audio_encoder"); declared {
+		return audio
+	}
+	return md.Int("audio.block_count") > 0
 }
 
 func projectorSuppressesAudioCapability(md ggufMetadata) bool {
@@ -818,7 +851,6 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 			return nil, err
 		}
 		m.Config = cfg
-		m.GenerationDefaults = m.Config.GenerationDefaults
 	}
 
 	modelHasPooling := false
@@ -873,6 +905,11 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 			if m.isGGUF() {
 				md, err := readGGUFMetadata(layer.Digest)
 				if err != nil {
+					if catalogOnly && m.Config.RemoteHost == "" {
+						// Preserve a repairable row, without inferring completion
+						// from an empty header for a broken embedding or chat model.
+						return nil, fmt.Errorf("model metadata: %w", err)
+					}
 					slog.Error("couldn't read model metadata", "error", err)
 					break
 				}
@@ -897,6 +934,9 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 		case "application/vnd.ollama.image.projector":
 			m.ProjectorPaths = append(m.ProjectorPaths, filename)
 			if md, err := readGGUFMetadata(layer.Digest); err != nil {
+				if catalogOnly && m.isGGUF() && m.Config.RemoteHost == "" {
+					return nil, fmt.Errorf("projector metadata: %w", err)
+				}
 				slog.Error("couldn't read projector metadata", "error", err)
 			} else {
 				m.projectorMetadata = append(m.projectorMetadata, md)
@@ -941,6 +981,7 @@ func loadManifestModel(n model.Name, mf *manifest.Manifest, catalogOnly bool) (*
 		slog.Warn("model is missing tokenizer.chat_template and Go TEMPLATE support is unavailable; chat responses may be poorly formatted", "model", m.Name, "env", "OLLAMA_GO_TEMPLATE=1")
 	}
 
+	m.GenerationDefaults = m.GenerationDefaults.WithConfig(m.Config.GenerationDefaults)
 	return m, nil
 }
 

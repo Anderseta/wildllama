@@ -2133,15 +2133,7 @@ func modelInfoForManifest(ctx context.Context, req api.ShowRequest, name model.N
 		}
 	}
 
-	modelDetails := api.ModelDetails{
-		ParentModel:       m.ParentModel,
-		Format:            m.Config.ModelFormat,
-		Family:            m.Config.ModelFamily,
-		Families:          m.Config.ModelFamilies,
-		ParameterSize:     m.Config.ModelType,
-		QuantizationLevel: m.Config.FileType,
-		Runner:            m.Runner,
-	}
+	modelDetails := modelDetailsFor(m, m.Config, m.Runner)
 
 	if req.System != "" {
 		m.System = req.System

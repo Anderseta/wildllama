@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -102,16 +103,7 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner st
 		Size:         mf.Size(),
 		Digest:       strings.TrimPrefix(mf.SelectedDigest(), "sha256:"),
 		ModifiedAt:   modified,
-		Details: api.ModelDetails{
-			Format:            cfg.ModelFormat,
-			Family:            cfg.ModelFamily,
-			Families:          append([]string(nil), cfg.ModelFamilies...),
-			ParameterSize:     cfg.ModelType,
-			QuantizationLevel: cfg.FileType,
-			ContextLength:     cfg.ContextLen,
-			EmbeddingLength:   cfg.EmbedLen,
-			Runner:            runner,
-		},
+		Details:      modelDetailsFor(m, cfg, runner),
 	}
 
 	// A model that will not load is the one a user most needs to see, in
@@ -119,25 +111,45 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner st
 	if m == nil {
 		return summary
 	}
-	summary.Details.ParentModel = m.ParentModel
 	summary.Capabilities = m.publicCapabilities()
+	return summary
+}
 
+// Keep /api/tags and /api/show in sync, including older GGUF manifests
+// without dimension fields. These describe the model, not the live slot.
+func modelDetailsFor(m *Model, cfg model.ConfigV2, runner string) api.ModelDetails {
+	details := api.ModelDetails{
+		Format:            cfg.ModelFormat,
+		Family:            cfg.ModelFamily,
+		Families:          append([]string(nil), cfg.ModelFamilies...),
+		ParameterSize:     cfg.ModelType,
+		QuantizationLevel: cfg.FileType,
+		ContextLength:     max(0, cfg.ContextLen),
+		EmbeddingLength:   max(0, cfg.EmbedLen),
+		Runner:            runner,
+	}
+	if m == nil {
+		return details
+	}
+	details.ParentModel = m.ParentModel
 	if m.ModelPath != "" && m.isGGUF() {
-		if summary.Details.ContextLength == 0 {
-			summary.Details.ContextLength = int(m.metadata.Int("context_length"))
+		if n := m.metadata.Int("context_length"); details.ContextLength == 0 && n > 0 && n <= math.MaxInt {
+			details.ContextLength = int(n)
 		}
-		if summary.Details.EmbeddingLength == 0 {
-			summary.Details.EmbeddingLength = int(m.metadata.Int("embedding_length"))
+		if n := m.metadata.Int("embedding_length"); details.EmbeddingLength == 0 && n > 0 && n <= math.MaxInt {
+			details.EmbeddingLength = int(n)
 		}
-		if m.metadata.Valid("general.file_type") {
-			fileType := gguf.FileType(m.metadata.Int("general.file_type")).String()
-			if isUnknownQuantization(summary.Details.QuantizationLevel) && !isUnknownQuantization(fileType) {
-				summary.Details.QuantizationLevel = fileType
+		// Zero is a real file type (F32). Do not turn an invalid value
+		// into zero or narrow an oversized integer to a different format.
+		if value, ok := m.metadata.number("general.file_type"); ok && isUnknownQuantization(details.QuantizationLevel) {
+			if n, err := value.Int64(); err == nil && n >= 0 && n <= math.MaxUint32 {
+				if fileType := gguf.FileType(n).String(); !isUnknownQuantization(fileType) {
+					details.QuantizationLevel = fileType
+				}
 			}
 		}
 	}
-
-	return summary
+	return details
 }
 
 func readModelListConfig(mf *manifest.Manifest) (model.ConfigV2, error) {

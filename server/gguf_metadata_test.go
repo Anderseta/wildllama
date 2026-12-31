@@ -285,7 +285,7 @@ func TestGGUFMetadataKeysIncludesOmitted(t *testing.T) {
 	}
 }
 
-// Projector audio detection reads through Keys(), including prefixed forms.
+// Both current and legacy projector flags identify audio encoders.
 func TestProjectorAudioFromMetadata(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 

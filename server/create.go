@@ -1304,8 +1304,14 @@ func isProjectorGGUF(metadata *gguf.Metadata) bool {
 		return true
 	}
 
-	return metadata.Architecture() == "clip" && metadata.BlockCount() == 0 &&
-		(metadata.Bool("has_vision_encoder") || metadata.Bool("has_audio_encoder"))
+	if metadata.Architecture() != "clip" || metadata.BlockCount() != 0 {
+		return false
+	}
+	// Older CLIP exports can use unqualified flags. Audio-only projectors
+	// may have an encoder block count but no general.type.
+	return metadata.Bool("has_vision_encoder", metadata.ExactKeyValue("has_vision_encoder").Bool()) ||
+		metadata.Bool("has_audio_encoder", metadata.ExactKeyValue("has_audio_encoder").Bool()) ||
+		metadata.Uint("audio.block_count") > 0
 }
 
 func createConfigLayer(config model.ConfigV2) (*manifest.Layer, error) {

@@ -2,6 +2,23 @@ package model
 
 import "testing"
 
+func TestParseHFGenerationDefaultsAbsentAndInvalid(t *testing.T) {
+	defaults, err := ParseHFGenerationDefaults([]byte(`{
+		"temperature": null, "top_k": 1.5, "top_p": 1e78,
+		"min_p": 0, "repeat_last_n": null, "penalty_last_n": 32,
+		"repetition_penalty": null, "repeat_penalty": 1.25
+	}`))
+	if err != nil || len(defaults) != 3 || defaults["min_p"] != float64(0) ||
+		defaults["repeat_last_n"] != int64(32) || defaults["repeat_penalty"] != float64(1.25) {
+		t.Fatalf("defaults: %#v, error: %v", defaults, err)
+	}
+	for _, invalid := range []string{"null", "1e90", "9223372036854775808", "-3.25"} {
+		if _, ok := intGenerationDefault([]byte(invalid)); ok {
+			t.Errorf("accepted invalid integer %s", invalid)
+		}
+	}
+}
+
 func TestParseHFGenerationDefaults(t *testing.T) {
 	defaults, err := ParseHFGenerationDefaults([]byte(`{
 		"top_k": 40.0,

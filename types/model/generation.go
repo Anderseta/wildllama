@@ -1,6 +1,9 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"math"
+)
 
 // GenerationDefaults contains model-authored sampler defaults keyed by Ollama
 // option names.
@@ -99,11 +102,11 @@ func ParseGGUFGenerationDefaults(intValue func(string) (int64, bool), floatValue
 		for _, key := range mapping.ggufKeys {
 			switch mapping.kind {
 			case generationDefaultInt:
-				if value, ok := intValue(key); ok {
+				if value, ok := intValue(key); ok && value >= math.MinInt && value <= math.MaxInt {
 					defaults[mapping.option] = value
 				}
 			case generationDefaultFloat:
-				if value, ok := floatValue(key); ok {
+				if value, ok := floatValue(key); ok && validSamplerFloat(value) {
 					defaults[mapping.option] = value
 				}
 			}
@@ -124,7 +127,7 @@ func ParseGGUFGenerationDefaults(intValue func(string) (int64, bool), floatValue
 func intGenerationDefault(data json.RawMessage) (int64, bool) {
 	var value int64
 	if err := json.Unmarshal(data, &value); err == nil {
-		return value, true
+		return value, string(data) != "null" && value >= math.MinInt && value <= math.MaxInt
 	}
 
 	var f float64
@@ -132,15 +135,66 @@ func intGenerationDefault(data json.RawMessage) (int64, bool) {
 		return 0, false
 	}
 
-	// Match api.Options.FromMap; rounding may be better for near-integers.
-	return int64(f), true
+	return SamplerInteger(f)
+}
+
+// SamplerInteger accepts whole floating-point values (e.g. 40.0) under
+// the same rules as Options.FromMap. Do not silently truncate a fraction.
+func SamplerInteger(value float64) (int64, bool) {
+	if value >= math.MinInt && value < -float64(math.MinInt) && value == math.Trunc(value) {
+		return int64(value), true
+	}
+	return 0, false
+}
+
+func validSamplerFloat(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(float64(float32(value)), 0)
 }
 
 func floatGenerationDefault(data json.RawMessage) (float64, bool) {
 	var value float64
-	if err := json.Unmarshal(data, &value); err != nil {
+	if err := json.Unmarshal(data, &value); err != nil || string(data) == "null" {
 		return 0, false
 	}
 
-	return value, true
+	return value, validSamplerFloat(value)
+}
+
+// WithConfig fills gaps in the GGUF sampler from the manifest. Only
+// known sampling fields belong here, never runner or placement options.
+// Neither the GGUF values nor the manifest are modified.
+func (d GenerationDefaults) WithConfig(config GenerationDefaults) GenerationDefaults {
+	if len(config) == 0 {
+		return d
+	}
+	var merged GenerationDefaults
+	for _, mapping := range generationDefaultMappings {
+		v, ok := d[mapping.option]
+		if !ok {
+			v = config[mapping.option]
+		}
+		switch n := v.(type) {
+		case float64:
+			if mapping.kind == generationDefaultInt {
+				if v, ok = SamplerInteger(n); !ok {
+					continue
+				}
+			} else if !validSamplerFloat(n) {
+				continue
+			}
+		case int64:
+			if mapping.kind == generationDefaultFloat {
+				v = float64(n)
+			} else if n < math.MinInt || n > math.MaxInt {
+				continue
+			}
+		default:
+			continue
+		}
+		if merged == nil {
+			merged = make(GenerationDefaults)
+		}
+		merged[mapping.option] = v
+	}
+	return merged
 }
