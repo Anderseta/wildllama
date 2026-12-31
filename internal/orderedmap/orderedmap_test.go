@@ -1,10 +1,56 @@
 package orderedmap
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"math"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
+
+type countedField int
+
+func (c *countedField) MarshalJSON() ([]byte, error) {
+	*c++
+	return []byte(`{ "id":9007199254740993, "text":"<&>" }`), nil
+}
+
+func TestStringFieldsMatchReference(t *testing.T) {
+	for _, key := range []string{"", "normal-key_1", "é", "<&>", "\b\f\n", "x\u2028y", "\xff", `\"`} {
+		var calls countedField
+		m := New[string, any]()
+		m.Set("first", &calls)
+		m.Set(key, []any{json.Number("9007199254740993"), "json\t\n<>", nil, map[string]bool{"ok": true}})
+		m.Set("last", json.RawMessage(`[ true , false, "a<&>" ]`))
+		got, err := m.MarshalJSON()
+		if err != nil || calls != 1 {
+			t.Fatalf("key %q: calls %d, error %v", key, calls, err)
+		}
+		want, err := json.Marshal(m.om)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("key %q: got %s want %s: %v", key, got, want, err)
+		}
+		saved := bytes.Clone(got)
+		m.Set("first", strings.Repeat("a", 4096))
+		_, _ = m.MarshalJSON()
+		if !bytes.Equal(got, saved) {
+			t.Fatal("previous output was mutated")
+		}
+	}
+	for _, v := range []any{math.Inf(1), json.Number("nan"), json.RawMessage(`{"a":`), make(chan int)} {
+		m := New[string, any]()
+		m.Set("bad", v)
+		_, want := json.Marshal(m.om)
+		data, err := m.MarshalJSON()
+		var wrapped *json.MarshalerError
+		if data != nil || !errors.As(err, &wrapped) || wrapped.Type != reflect.TypeOf(m.om) || err.Error() != want.Error() {
+			t.Fatalf("error mismatch: %v, want %v", err, want)
+		}
+	}
+}
 
 func TestMap_BasicOperations(t *testing.T) {
 	m := New[string, int]()

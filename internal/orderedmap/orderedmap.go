@@ -3,8 +3,10 @@
 package orderedmap
 
 import (
+	"bytes"
 	"encoding/json"
 	"iter"
+	"reflect"
 
 	orderedmap "github.com/wk8/go-ordered-map/v2"
 )
@@ -83,7 +85,42 @@ func (m *Map[K, V]) MarshalJSON() ([]byte, error) {
 	if m == nil || m.om == nil {
 		return []byte("null"), nil
 	}
+	if fields, ok := any(m.om).(*orderedmap.OrderedMap[string, V]); ok {
+		return marshalFields(fields)
+	}
 	return json.Marshal(m.om)
+}
+
+// Model tools and schemas use plain string keys. Encode their values directly
+// into one result, avoiding a temporary JSON document per field and a second
+// full marshal of the ordered map. Check keys before invoking any user
+// marshaler: the compatibility path must never evaluate a value twice.
+func marshalFields[V any](fields *orderedmap.OrderedMap[string, V]) ([]byte, error) {
+	for p := fields.Oldest(); p != nil; p = p.Next() {
+		for i := range len(p.Key) {
+			c := p.Key[i]
+			if c < ' ' || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+				return json.Marshal(fields)
+			}
+		}
+	}
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	out.WriteByte('{')
+	for p := fields.Oldest(); p != nil; p = p.Next() {
+		if out.Len() > 1 {
+			out.WriteByte(',')
+		}
+		out.WriteByte('"')
+		out.WriteString(p.Key)
+		out.WriteString(`":`)
+		if err := enc.Encode(p.Value); err != nil {
+			return nil, &json.MarshalerError{Type: reflect.TypeOf(fields), Err: err}
+		}
+		out.Truncate(out.Len() - 1) // Encoder terminates each field with a newline.
+	}
+	out.WriteByte('}')
+	return out.Bytes(), nil
 }
 
 // UnmarshalJSON implements json.Unmarshaler. The insertion order matches the
