@@ -679,7 +679,7 @@ func (w *ResponsesWriter) WriteModelResponse(chatResponse api.ChatResponse) erro
 			return w.writeGenerationProgressComment()
 		}
 
-		events := w.converter.Process(chatResponse)
+		events := w.converter.ProcessForWire(chatResponse)
 		for _, event := range events {
 			if err := w.writeEvent(event.Event, event.Data); err != nil {
 				return err
@@ -942,7 +942,7 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 
 	// Emit response.created / response.in_progress once, before the loop.
 	if w.inner.stream {
-		for _, event := range w.inner.converter.Process(api.ChatResponse{}) {
+		for _, event := range w.inner.converter.ProcessForWire(api.ChatResponse{}) {
 			if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
 				return api.ChatResponse{}, nil, usage, err
 			}
@@ -962,7 +962,7 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		// web_search) as a completed message item before the search events.
 		if current.Message.Thinking != "" && w.inner.stream && !currentOutputStreamed {
 			thinkingResponse := api.ChatResponse{Message: api.Message{Role: "assistant", Thinking: current.Message.Thinking}}
-			for _, event := range w.inner.converter.Process(thinkingResponse) {
+			for _, event := range w.inner.converter.ProcessForWire(thinkingResponse) {
 				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
 					return api.ChatResponse{}, nil, usage, err
 				}
@@ -970,7 +970,7 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		}
 		if current.Message.Content != "" && w.inner.stream && !currentOutputStreamed {
 			contentResponse := api.ChatResponse{Message: api.Message{Role: "assistant", Content: current.Message.Content}}
-			for _, event := range w.inner.converter.Process(contentResponse) {
+			for _, event := range w.inner.converter.ProcessForWire(contentResponse) {
 				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
 					return api.ChatResponse{}, nil, usage, err
 				}
@@ -1123,7 +1123,7 @@ func (w *WebSearchResponsesWriter) callFollowUpStream(ctx context.Context, messa
 		streamed.Message.ToolCalls = nil
 		streamed.Done = false
 		if streamed.Message.Content != "" || streamed.Message.Thinking != "" {
-			events := w.inner.converter.Process(streamed)
+			events := w.inner.converter.ProcessForWire(streamed)
 			for _, event := range events {
 				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
 					return err
@@ -1206,7 +1206,7 @@ func (w *WebSearchResponsesWriter) writeWebSearchStream(final api.ChatResponse, 
 	}
 	final.Metrics = usage
 	final.Done = true
-	for _, event := range w.inner.converter.Process(final) {
+	for _, event := range w.inner.converter.ProcessForWire(final) {
 		if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
 			return err
 		}
@@ -1329,19 +1329,20 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 
 		w := &ResponsesWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},
-			converter:  openai.NewResponsesStreamConverter(responseID, itemID, req.Model, req),
 			model:      req.Model,
 			stream:     streamRequested,
 			responseID: responseID,
 			itemID:     itemID,
-			request:    req,
 		}
 
-		// Set headers based on streaming mode
+		// Only the converter needs the request metadata during streaming.
 		if streamRequested {
+			w.converter = openai.NewResponsesStreamConverter(responseID, itemID, req.Model, req)
 			c.Writer.Header().Set("Content-Type", "text/event-stream")
 			c.Writer.Header().Set("Cache-Control", "no-cache")
 			c.Writer.Header().Set("Connection", "keep-alive")
+		} else {
+			w.request = req
 		}
 
 		hasWebSearch := openai.HasWebSearchTool(req.Tools)
@@ -1350,7 +1351,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			c.Writer = &WebSearchResponsesWriter{
 				BaseWriter: BaseWriter{ResponseWriter: c.Writer},
 				inner:      w,
-				req:        req,
+				req:        w.request,
 				chat:       chatReq,
 				newContext: func() (context.Context, context.CancelFunc) {
 					return context.WithTimeout(requestCtx, 5*time.Minute)

@@ -10,6 +10,47 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestResponsesTerminalReleasesPayloads(t *testing.T) {
+	req := ResponsesRequest{Instructions: "keep", Tools: []ResponsesTool{{Type: "function", Name: "read"}}}
+	text := strings.Repeat("ação", 2048)
+	for _, status := range []string{"completed", "incomplete", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			c := NewResponsesStreamConverter("resp", "msg", "model", req)
+			c.ProcessForWire(api.ChatResponse{Message: api.Message{Thinking: "plan", Content: text}})
+			var events []ResponsesStreamEvent
+			if status == "failed" {
+				events = c.ResponseFailed(nil)
+			} else {
+				done := api.ChatResponse{Done: true}
+				if status == "incomplete" {
+					done.DoneReason = "length"
+				}
+				events = c.ProcessForWire(done)
+			}
+			if c.completedItems != nil || !reflect.DeepEqual(c.request, ResponsesRequest{}) {
+				t.Fatal("terminal converter retained request or output")
+			}
+			final := events[len(events)-1]
+			data, err := json.Marshal(final.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded struct {
+				Response ResponsesResponse `json:"response"`
+			}
+			if err := json.Unmarshal(data, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			got := decoded.Response
+			if got.Status != status || !reflect.DeepEqual(got.Tools, req.Tools) || got.Instructions == nil ||
+				*got.Instructions != req.Instructions || len(got.Output) != 2 || got.Output[0].EncryptedContent != "plan" ||
+				len(got.Output[1].Content) != 1 || got.Output[1].Content[0].Text != text {
+				t.Fatal("terminal event lost output or echoed settings")
+			}
+		})
+	}
+}
+
 func TestResponsesMixedOutputPreservesOrder(t *testing.T) {
 	call := api.ToolCall{ID: "call_1", Function: api.ToolCallFunction{Name: "date", Arguments: testArgs(nil)}}
 	converter := NewResponsesStreamConverter("resp_test", "msg_first", "test", ResponsesRequest{})

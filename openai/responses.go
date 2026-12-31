@@ -1540,11 +1540,33 @@ type ResponsesStreamEvent struct {
 	Data  any    // The event payload (will be JSON-marshaled)
 }
 
+// Deltas dominate long streams. Keep the fields in the same order as
+// encoding/json's sorted map keys, without allocating and sorting a map for
+// every token. The zero-length array encodes as [] even on the first delta.
+type responsesTextDelta struct {
+	ContentIndex   int    `json:"content_index"`
+	Delta          string `json:"delta"`
+	ItemID         string `json:"item_id"`
+	Logprobs       [0]any `json:"logprobs"`
+	OutputIndex    int    `json:"output_index"`
+	SequenceNumber int    `json:"sequence_number"`
+	Type           string `json:"type"`
+}
+
+type responsesReasoningDelta struct {
+	Delta          string `json:"delta"`
+	ItemID         string `json:"item_id"`
+	OutputIndex    int    `json:"output_index"`
+	SequenceNumber int    `json:"sequence_number"`
+	SummaryIndex   int    `json:"summary_index"`
+	Type           string `json:"type"`
+}
+
 // ResponsesStreamConverter converts api.ChatResponse objects to Responses API
 // streaming events. It maintains state across multiple calls to handle the
 // streaming event sequence correctly.
 type ResponsesStreamConverter struct {
-	// Configuration (immutable after creation)
+	// Configuration (immutable until termination)
 	responseID string
 	itemID     string
 	model      string
@@ -1573,11 +1595,16 @@ type ResponsesStreamConverter struct {
 	webSearchOutputIndex int
 }
 
+func (c *ResponsesStreamConverter) nextSequenceNumber() int {
+	n := c.sequenceNumber
+	c.sequenceNumber++
+	return n
+}
+
 // newEvent creates a ResponsesStreamEvent with the sequence number included in the data.
 func (c *ResponsesStreamConverter) newEvent(eventType string, data map[string]any) ResponsesStreamEvent {
 	data["type"] = eventType
-	data["sequence_number"] = c.sequenceNumber
-	c.sequenceNumber++
+	data["sequence_number"] = c.nextSequenceNumber()
 	return ResponsesStreamEvent{
 		Event: eventType,
 		Data:  data,
@@ -1600,6 +1627,16 @@ func NewResponsesStreamConverter(responseID, itemID, model string, request Respo
 // Events are returned in order. The caller is responsible for serializing
 // and sending these events.
 func (c *ResponsesStreamConverter) Process(r api.ChatResponse) []ResponsesStreamEvent {
+	return c.process(r, false)
+}
+
+// ProcessForWire produces the same JSON as Process for immediate serialization.
+// Callers inspecting the event data as maps should use Process.
+func (c *ResponsesStreamConverter) ProcessForWire(r api.ChatResponse) []ResponsesStreamEvent {
+	return c.process(r, true)
+}
+
+func (c *ResponsesStreamConverter) process(r api.ChatResponse, wire bool) []ResponsesStreamEvent {
 	if c.terminated {
 		return nil
 	}
@@ -1618,10 +1655,10 @@ func (c *ResponsesStreamConverter) Process(r api.ChatResponse) []ResponsesStream
 	}
 
 	if r.Message.Thinking != "" {
-		events = append(events, c.processThinking(r.Message.Thinking)...)
+		events = c.processThinking(events, r.Message.Thinking, wire)
 	}
 	if r.Message.Content != "" {
-		events = append(events, c.processTextContent(r.Message.Content)...)
+		events = c.processTextContent(events, r.Message.Content, wire)
 	}
 	if len(r.Message.ToolCalls) > 0 {
 		events = append(events, c.EmitFunctionCallItems(r.Message.ToolCalls)...)
@@ -1630,10 +1667,19 @@ func (c *ResponsesStreamConverter) Process(r api.ChatResponse) []ResponsesStream
 	// Done - emit closing events
 	if r.Done {
 		events = append(events, c.processCompletion(r)...)
-		c.terminated = true
+		c.terminate()
 	}
 
 	return events
+}
+
+// Terminal events own the final output and echoed settings. Drop the
+// converter's references without modifying data still awaiting serialization.
+func (c *ResponsesStreamConverter) terminate() {
+	c.terminated = true
+	c.completedItems = nil
+	c.request = ResponsesRequest{}
+	c.webSearchCall = nil
 }
 
 // buildResponseObject creates a full response object with all required fields for streaming events.
@@ -1742,12 +1788,10 @@ func (c *ResponsesStreamConverter) createResponseInProgressEvent() ResponsesStre
 	})
 }
 
-func (c *ResponsesStreamConverter) processThinking(thinking string) []ResponsesStreamEvent {
-	var events []ResponsesStreamEvent
-
+func (c *ResponsesStreamConverter) processThinking(events []ResponsesStreamEvent, thinking string, wire bool) []ResponsesStreamEvent {
 	// Start reasoning item if not started
 	if !c.reasoningStarted {
-		events = c.FinishMessageItem()
+		events = append(events, c.FinishMessageItem()...)
 		c.reasoningStarted = true
 		c.reasoningItemID = fmt.Sprintf("rs_%s_%d", c.responseID, c.outputIndex)
 
@@ -1770,7 +1814,14 @@ func (c *ResponsesStreamConverter) processThinking(thinking string) []ResponsesS
 	c.accumulatedThinking.WriteString(thinking)
 
 	// Emit delta
-	events = append(events, c.newEvent("response.reasoning_summary_text.delta", map[string]any{
+	const eventType = "response.reasoning_summary_text.delta"
+	if wire {
+		return append(events, ResponsesStreamEvent{Event: eventType, Data: responsesReasoningDelta{
+			Delta: thinking, ItemID: c.reasoningItemID, OutputIndex: c.outputIndex,
+			SequenceNumber: c.nextSequenceNumber(), Type: eventType,
+		}})
+	}
+	events = append(events, c.newEvent(eventType, map[string]any{
 		"item_id":       c.reasoningItemID,
 		"output_index":  c.outputIndex,
 		"summary_index": 0,
@@ -2004,7 +2055,7 @@ func (c *ResponsesStreamConverter) ResponseFailed(details map[string]any) []Resp
 		response[key] = value
 	}
 	response["output"] = output
-	c.terminated = true
+	c.terminate()
 	return append(events, c.newEvent("response.failed", map[string]any{"response": response}))
 }
 
@@ -2079,9 +2130,7 @@ func (c *ResponsesStreamConverter) finishMessageItem(status string) []ResponsesS
 	}
 }
 
-func (c *ResponsesStreamConverter) processTextContent(content string) []ResponsesStreamEvent {
-	var events []ResponsesStreamEvent
-
+func (c *ResponsesStreamConverter) processTextContent(events []ResponsesStreamEvent, content string, wire bool) []ResponsesStreamEvent {
 	// Finish reasoning first if it was started
 	events = append(events, c.finishReasoning("completed")...)
 
@@ -2119,7 +2168,14 @@ func (c *ResponsesStreamConverter) processTextContent(content string) []Response
 	c.accumulatedText.WriteString(content)
 
 	// Emit content delta
-	events = append(events, c.newEvent("response.output_text.delta", map[string]any{
+	const eventType = "response.output_text.delta"
+	if wire {
+		return append(events, ResponsesStreamEvent{Event: eventType, Data: responsesTextDelta{
+			Delta: content, ItemID: c.itemID, OutputIndex: c.outputIndex,
+			SequenceNumber: c.nextSequenceNumber(), Type: eventType,
+		}})
+	}
+	events = append(events, c.newEvent(eventType, map[string]any{
 		"item_id":       c.itemID,
 		"output_index":  c.outputIndex,
 		"content_index": 0,
