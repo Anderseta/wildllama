@@ -10,6 +10,7 @@ import (
 	"hash/crc32"
 	"image"
 	"image/png"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,6 +55,82 @@ func runnerPNGFixture(t testing.TB, width, height int, change func([]byte)) []by
 	chunk("IDAT", compressed.Bytes())
 	chunk("IEND", nil)
 	return out
+}
+
+// Exercise actual IDAT I/O. A repeating color ramp compresses to a few
+// kilobytes and doesn't represent the output size of a detailed scene.
+func noisyRunnerPNG(t testing.TB, width, height int) []byte {
+	rng := rand.NewPCG(123, 456)
+	return runnerPNGFixture(t, width, height, func(data []byte) {
+		for y := range height {
+			i := y*(1+3*width) + 1
+			for end := i + 3*width; i+8 <= end; i += 8 {
+				binary.LittleEndian.PutUint64(data[i:i+8], rng.Uint64()&0x1f1f1f1f1f1f1f1f)
+			}
+		}
+	})
+}
+
+func TestLargeRunnerPNGAcrossFiles(t *testing.T) {
+	const width, height = 320, 256
+	path := filepath.Join(t.TempDir(), "runner.png")
+	large := noisyRunnerPNG(t, width, height)
+	want, err := png.Decode(bytes.NewReader(large))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCRC := bytes.Clone(large)
+	badCRC[len(badCRC)-13] ^= 1 // Last byte of IDAT checksum.
+	badRows := bytes.Clone(large)
+	badRows[len(badRows)/2] ^= 1
+	var v pngValidator
+	for _, tc := range []struct {
+		data []byte
+		ok   bool
+	}{
+		{runnerPNGFixture(t, width, height, nil), true},
+		{badRows, false},
+		{badCRC, false},
+		{append(bytes.Clone(large), 0), false},
+		{large, true},
+	} {
+		if err := os.WriteFile(path, tc.data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, pixels := range []bool{false, true} {
+			got, err := v.readOutput(path, width, height, pixels)
+			if (err == nil) != tc.ok || (got != nil) != (tc.ok && pixels) {
+				t.Fatalf("size=%d pixels=%t valid=%t got %T, %v", len(tc.data), pixels, tc.ok, got, err)
+			}
+			if got != nil && bytes.Equal(tc.data, large) && !bytes.Equal(got.(*image.RGBA).Pix, want.(*image.RGBA).Pix) {
+				t.Fatal("decoded pixels differ from image/png")
+			}
+		}
+	}
+}
+
+func BenchmarkNoisyRunnerPNG(b *testing.B) {
+	const width, height = 1536, 1024
+	path := filepath.Join(b.TempDir(), "output.png")
+	data := noisyRunnerPNG(b, width, height)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		b.Fatal(err)
+	}
+	for _, series := range []bool{false, true} {
+		b.Run(fmt.Sprintf("series=%t", series), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			var v pngValidator
+			for b.Loop() {
+				if !series {
+					v = pngValidator{}
+				}
+				if _, err := v.readOutput(path, width, height, false); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkValidateSeriesPNG(b *testing.B) {

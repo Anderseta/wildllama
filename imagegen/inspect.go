@@ -1,6 +1,8 @@
 package imagegen
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -9,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -245,6 +248,10 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result inspectedComponent)
 		return result, nil
 	}
 	formats := map[string]bool{}
+	var sidecars []comfySidecar
+	if n := result.DTypes["I8"]; n > 0 {
+		sidecars = make([]comfySidecar, 0, n)
+	}
 	for name, tensor := range tensors {
 		switch tensor.Dtype {
 		case "F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "I32", "I64", "U8":
@@ -261,40 +268,25 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result inspectedComponent)
 		}
 		base := strings.TrimSuffix(name, ".weight")
 		meta, ok := tensors[base+".comfy_quant"]
-		if !ok || meta.Dtype != "U8" || meta.DataOffsets[1]-meta.DataOffsets[0] > 65536 || meta.DataOffsets[1] == meta.DataOffsets[0] {
+		if !ok || meta.Dtype != "U8" || meta.DataOffsets[1]-meta.DataOffsets[0] > maxComfyQuantBytes || meta.DataOffsets[1] == meta.DataOffsets[0] {
 			result.Hint = "I8 weights require recognized Comfy quantization metadata"
 			return result, nil
-		}
-		data := make([]byte, int(meta.DataOffsets[1]-meta.DataOffsets[0]))
-		if _, err := f.ReadAt(data, 8+int64(size)+meta.DataOffsets[0]); err != nil {
-			return result, err
-		}
-		var quant struct {
-			Format  string `json:"format"`
-			ConvRot bool   `json:"convrot"`
-			Group   int64  `json:"convrot_groupsize"`
-		}
-		if json.Unmarshal(data, &quant) != nil || quant.Format != "int8_tensorwise" {
-			result.Hint = "Unsupported packed I8 quantization format"
-			return result, nil
-		}
-		if quant.ConvRot {
-			g := quant.Group
-			for g > 1 && g%4 == 0 {
-				g /= 4
-			}
-			if g != 1 || quant.Group <= 0 || len(tensor.Shape) < 2 || int64(tensor.Shape[len(tensor.Shape)-1])%quant.Group != 0 {
-				result.Hint = "Unsupported ConvRot group shape"
-				return result, nil
-			}
-			formats["INT8 ConvRot"] = true
-		} else {
-			formats["INT8 tensorwise"] = true
 		}
 		scale, ok := tensors[base+".weight_scale"]
 		if !ok || scale.Dtype != "F32" {
 			result.Hint = "Packed I8 weights require F32 weight_scale"
 			return result, nil
+		}
+		var cols int32 = -1
+		if len(tensor.Shape) >= 2 {
+			cols = tensor.Shape[len(tensor.Shape)-1]
+		}
+		sidecars = append(sidecars, comfySidecar{meta.DataOffsets[0], meta.DataOffsets[1], cols})
+	}
+	if len(sidecars) != 0 {
+		if hint, err := inspectComfyQuant(f, 8+int64(size), sidecars, formats); err != nil || hint != "" {
+			result.Hint = hint
+			return result, err
 		}
 	}
 	if role == "lora" {
@@ -353,4 +345,64 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result inspectedComponent)
 	result.Compatibility = "supported"
 	result.Hint = "Storage and quantization metadata supported by pinned image runner; no weight conversion required"
 	return result, nil
+}
+
+const maxComfyQuantBytes = 64 << 10
+
+type comfySidecar struct {
+	start, end int64
+	cols       int32 // -1 for weights with fewer than two dimensions
+}
+
+type comfyQuant struct {
+	Format  string `json:"format"`
+	ConvRot bool   `json:"convrot"`
+	Group   int64  `json:"convrot_groupsize"`
+}
+
+// Packed encoders often store hundreds of identical JSON records together.
+// Read them in file order, never crossing into intervening tensor weights.
+func inspectComfyQuant(f io.ReaderAt, base int64, records []comfySidecar, formats map[string]bool) (string, error) {
+	slices.SortFunc(records, func(a, b comfySidecar) int { return cmp.Compare(a.start, b.start) })
+	var buf, last []byte
+	var quant comfyQuant
+	for len(records) > 0 {
+		start, end := records[0].start, records[0].end
+		n := 1
+		for n < len(records) && records[n].start == end && records[n].end-start <= maxComfyQuantBytes {
+			end = records[n].end
+			n++
+		}
+		if cap(buf) < int(end-start) {
+			buf = make([]byte, end-start)
+		}
+		if _, err := f.ReadAt(buf[:end-start], base+start); err != nil {
+			return "", err
+		}
+		for _, record := range records[:n] {
+			data := buf[record.start-start : record.end-start]
+			if !bytes.Equal(data, last) {
+				quant = comfyQuant{}
+				if json.Unmarshal(data, &quant) != nil || quant.Format != "int8_tensorwise" {
+					return "Unsupported packed I8 quantization format", nil
+				}
+				last = append(last[:0], data...)
+			}
+			// Even byte-identical records describe different matrices.
+			if quant.ConvRot {
+				g := quant.Group
+				for g > 1 && g%4 == 0 {
+					g /= 4
+				}
+				if g != 1 || record.cols < 0 || int64(record.cols)%quant.Group != 0 {
+					return "Unsupported ConvRot group shape", nil
+				}
+				formats["INT8 ConvRot"] = true
+			} else {
+				formats["INT8 tensorwise"] = true
+			}
+		}
+		records = records[n:]
+	}
+	return "", nil
 }

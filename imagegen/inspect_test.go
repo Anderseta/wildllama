@@ -1,6 +1,7 @@
 package imagegen
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -76,6 +77,102 @@ func writeSafeFixture(t testing.TB, path string, items []fixtureTensor, metadata
 	data = append(data, payload...)
 	putModel(t, path, data)
 }
+
+type comfyTestReader struct {
+	*bytes.Reader
+	reads [][2]int64
+}
+
+func (r *comfyTestReader) ReadAt(p []byte, off int64) (int, error) {
+	r.reads = append(r.reads, [2]int64{off, int64(len(p))})
+	return r.Reader.ReadAt(p, off)
+}
+
+func TestInspectComfyQuantRanges(t *testing.T) {
+	const rotated = `{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}`
+	const plain = `{"format":"int8_tensorwise"}`
+	const gap = "tensor weights"
+	const prefix = "header"
+	const payload = rotated + rotated + gap + plain
+	const plainOffset = int64(2*len(rotated) + len(gap))
+	const start = int64(len(prefix))
+	const size = int64(len(rotated))
+	file := &comfyTestReader{Reader: bytes.NewReader([]byte(prefix + payload))}
+	records := []comfySidecar{
+		{plainOffset, int64(len(payload)), -1},
+		{size, 2 * size, 512},
+		{0, size, 256},
+	}
+	formats := map[string]bool{}
+	hint, err := inspectComfyQuant(file, start, records, formats)
+	if err != nil || hint != "" || !formats["INT8 ConvRot"] || !formats["INT8 tensorwise"] {
+		t.Fatalf("mixed records: formats %v hint %q err %v", formats, hint, err)
+	}
+	if len(file.reads) != 2 || file.reads[0] != [2]int64{start, 2 * size} ||
+		file.reads[1] != [2]int64{start + plainOffset, int64(len(plain))} {
+		t.Fatalf("unexpected read ranges %v", file.reads)
+	}
+	// Identical metadata must not waive the shape check for another weight.
+	records[1].cols = 255
+	if hint, err := inspectComfyQuant(file, start, records, formats); err != nil || hint != "Unsupported ConvRot group shape" {
+		t.Fatalf("invalid second shape: hint %q err %v", hint, err)
+	}
+}
+
+func TestInspectComfyQuantWindow(t *testing.T) {
+	const plain = `{"format":"int8_tensorwise"}`
+	const n = maxComfyQuantBytes
+	first := plain + strings.Repeat(" ", n-len(plain))
+	file := &comfyTestReader{Reader: bytes.NewReader([]byte(first + first + "{}"))}
+	records := []comfySidecar{{0, n, 1}, {n, 2 * n, 1}, {2 * n, 2*n + 2, 1}}
+	hint, err := inspectComfyQuant(file, 0, records, map[string]bool{})
+	if err != nil || hint != "Unsupported packed I8 quantization format" {
+		t.Fatalf("missing format after valid record: hint %q err %v", hint, err)
+	}
+	if len(file.reads) != 3 || file.reads[0][1] != n || file.reads[1][1] != n || file.reads[2][1] != 2 {
+		t.Fatalf("unexpected read sizes %v", file.reads)
+	}
+}
+
+func BenchmarkInspectConvRotEncoder(b *testing.B) {
+	for _, layout := range []string{"packed", "interleaved"} {
+		b.Run(layout, func(b *testing.B) {
+			path := filepath.Join(b.TempDir(), "encoder.safetensors")
+			var items, sidecars []fixtureTensor
+			data := []byte(`{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}`)
+			for i := range 384 {
+				base := "model.layers." + strconv.Itoa(i) + ".mlp.down_proj"
+				items = append(items,
+					fixtureTensor{base + ".weight", "I8", []int64{2, 256}, make([]byte, 512)},
+					fixtureTensor{base + ".weight_scale", "F32", []int64{2, 1}, make([]byte, 8)})
+				meta := fixtureTensor{base + ".comfy_quant", "U8", []int64{int64(len(data))}, data}
+				if layout == "packed" {
+					sidecars = append(sidecars, meta)
+				} else {
+					items = append(items, meta)
+				}
+			}
+			writeSafeFixture(b, path, append(items, sidecars...))
+			f, info, err := openModelFile(path)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer f.Close()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := f.Seek(0, 0); err != nil {
+					b.Fatal(err)
+				}
+				initial := LocalInspection{Role: "text_encoder", DTypes: map[string]int{}}
+				result, err := inspectModelHeader(f, info, inspectedComponent{LocalInspection: initial})
+				if err != nil || result.Compatibility != "supported" {
+					b.Fatal(result, err)
+				}
+			}
+		})
+	}
+}
+
 func TestInspectPackedConvRotAndEmbeddedVision(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "encoder.safetensors")
 	for _, group := range []int{256, 3} {
