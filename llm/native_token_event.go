@@ -3,6 +3,8 @@ package llm
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -132,7 +134,7 @@ func (t *nativeTokenText) copyToken(text []byte) string {
 
 // The native server repeats the same envelope for every ordinary text token.
 // Match the entire compact form emitted by server_task_result_cmpl_partial.
-// Leave Unicode escapes, extra fields (including errors and logprobs), tool headers,
+// Leave Unicode escapes, extra fields (including errors), tool headers,
 // progress, terminal events and other runner versions to encoding/json.
 type nativeTokenFrame []byte
 
@@ -212,6 +214,66 @@ func (f *nativeTokenFrame) escapedText(first int, scratch []byte) []byte {
 	return nil
 }
 
+// probs_vector_to_json sends one sampled token and a flat list of alternatives
+// per partial event. Size both arrays once. The count is only a sizing hint:
+// check every field and delimiter before publishing any of the row.
+func (f *nativeTokenFrame) logprobRow() []llamaServerTokenProb {
+	n := bytes.Count(*f, []byte(`{"id":`))
+	if n < 2 || n > 21 || !f.take("[") {
+		return nil
+	}
+	row := make([]llamaServerTokenProb, n)
+	scores := make([]float64, n)
+	if !f.logprobToken(&row[0], &scores[0], ',') || !f.take(`,"top_logprobs":[`) {
+		return nil
+	}
+	for i := 1; i < n; i++ {
+		if (i > 1 && !f.take(",")) || !f.logprobToken(&row[i], &scores[i], '}') || !f.take("}") {
+			return nil
+		}
+	}
+	if !f.take("]}]") {
+		return nil
+	}
+	row[0].TopLogprobs = row[1:]
+	return row[:1:1]
+}
+
+func (f *nativeTokenFrame) logprobToken(dst *llamaServerTokenProb, score *float64, delim byte) bool {
+	if !f.take(`{"id":`) || !f.number() || !f.take(`,"token":`) {
+		return false
+	}
+	var scratch [128]byte
+	label := f.text(scratch[:])
+	if label == nil || !f.take(`,"bytes":`) {
+		return false
+	}
+	// A token may be only part of a UTF-8 character. Its vocabulary bytes
+	// must be owned by the callback and can differ from its display label.
+	end := bytes.IndexByte(*f, ']')
+	if end < 0 {
+		return false
+	}
+	raw, _, ok := readCompactTokenIDs((*f)[:end+1], false)
+	*f = (*f)[end+1:]
+	if !ok || !f.take(`,"logprob":`) {
+		return false
+	}
+	end = bytes.IndexByte(*f, delim)
+	// ParseFloat also accepts non-JSON forms such as NaN and hexadecimal.
+	if end < 1 || end > 32 || !json.Valid((*f)[:end]) {
+		return false
+	}
+	value, err := strconv.ParseFloat(string((*f)[:end]), 64)
+	if err != nil {
+		return false
+	}
+	*f = (*f)[end:]
+	*score = value
+	*dst = llamaServerTokenProb{Token: string(label), Bytes: raw, Logprob: score}
+	return true
+}
+
 func (r *nativeCompletionEvent) DecodeCompactEvent(event []byte) bool {
 	f := nativeTokenFrame(event)
 	if len(f) > llamaServerStreamInitialBufferSize {
@@ -234,10 +296,19 @@ func (r *nativeCompletionEvent) DecodeCompactEvent(event []byte) bool {
 	if text == nil || !f.take(`,"tokens":[`) || !f.number() ||
 		!f.take(`],"stop":false,"id_slot":`) || !f.number() ||
 		!f.take(`,"tokens_predicted":`) || !f.number() ||
-		!f.take(`,"tokens_evaluated":`) || !f.number() ||
-		!f.take("}") || len(f) != 0 {
+		!f.take(`,"tokens_evaluated":`) || !f.number() {
 		return false
 	}
+	var probs []llamaServerTokenProb
+	if f.take(`,"completion_probabilities":`) {
+		if probs = f.logprobRow(); probs == nil {
+			return false
+		}
+	}
+	if !f.take("}") || len(f) != 0 {
+		return false
+	}
+	r.CompletionProbabilities = probs
 	r.Content = r.text.copyToken(text)
 	return true
 }
@@ -247,9 +318,10 @@ func (r *nativeChatEvent) DecodeCompactEvent(event []byte) bool {
 	if len(f) > llamaServerStreamInitialBufferSize || !f.take(`{"choices":[{"finish_reason":null,"index":0,"delta":{`) {
 		return false
 	}
-	thinking := f.take(`"reasoning_content":`)
+	content := f.take(`"content":`)
+	thinking := !content && f.take(`"reasoning_content":`)
 	toolIndex := -1
-	if !thinking && !f.take(`"content":`) {
+	if !content && !thinking {
 		// server_chat_msg_diff_to_json_oaicompat emits just the index
 		// and arguments for each token following the function header.
 		if !f.take(`"tool_calls":[{"index":`) {
@@ -268,10 +340,24 @@ func (r *nativeChatEvent) DecodeCompactEvent(event []byte) bool {
 		}
 	}
 	text := f.text(r.text.scratch[:])
-	if text == nil || toolIndex >= 0 && !f.take(`}}]`) || !r.validMetadata(f) {
+	if text == nil || toolIndex >= 0 && !f.take(`}}]`) {
 		return false
 	}
+	var probs []llamaServerTokenProb
+	// Plain text, reasoning and tool fragments usually match the cached
+	// metadata suffix. Inspect the optional scores only on a miss.
+	if !r.validMetadata(f) {
+		if !f.take(`},"logprobs":{"content":`) {
+			return false
+		}
+		if probs = f.logprobRow(); probs == nil || !r.validMetadata(f) {
+			return false
+		}
+	}
 	r.Choices = append(r.Choices[:0], llamaServerChatChoice{})
+	if probs != nil {
+		r.Choices[0].Logprobs.Content = probs
+	}
 	if toolIndex >= 0 {
 		r.toolIndex = toolIndex
 		r.tool[0] = nativeToolCallDelta{Index: &r.toolIndex}
