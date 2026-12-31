@@ -1,13 +1,60 @@
 package imagegen
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+// Repeated inventory scans visit the same files in directory order.
+func BenchmarkLoRALibraryScan(b *testing.B) {
+	dir := b.TempDir()
+	var pairs []fixtureTensor
+	for i := range 64 {
+		name := fmt.Sprintf("transformer_blocks.%d.attn.to_q", i)
+		pairs = append(pairs,
+			fixtureTensor{name + ".lora_A.weight", "BF16", []int64{2, 4}, make([]byte, 16)},
+			fixtureTensor{name + ".lora_B.weight", "BF16", []int64{4, 2}, make([]byte, 16)})
+	}
+	const count = 80
+	for i := range count {
+		id := fmt.Sprintf("%064x", i)
+		folder := filepath.Join(dir, "loras", id)
+		path := filepath.Join(folder, "adapter.safetensors")
+		writeSafeFixture(b, path, pairs)
+		info, err := os.Stat(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		record, err := json.Marshal(LoRAAsset{ID: id, SHA256: id, Filename: "test.safetensors", Path: path, Size: info.Size()})
+		if err != nil {
+			b.Fatal(err)
+		}
+		putModel(b, filepath.Join(folder, loraManifestName), record)
+	}
+	// Wait out the conservative NTFS stamp guard before warming the cache.
+	time.Sleep(1100 * time.Millisecond)
+	scan := func() {
+		library, err := LoRALibrary(dir)
+		if err != nil || len(library) != count {
+			b.Fatalf("got %d adapters: %v", len(library), err)
+		}
+		for _, c := range library {
+			if !c.Ready {
+				b.Fatal(c.Error)
+			}
+		}
+	}
+	scan()
+	for b.Loop() {
+		scan()
+	}
+}
 
 // Set WILDLLAMA_BENCH_ENCODER to measure repeated validation of an installed encoder.
 func BenchmarkInspectInstalledEncoder(b *testing.B) {

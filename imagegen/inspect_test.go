@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,13 +19,40 @@ type tensorDescriptor struct {
 	Offsets []int64 `json:"data_offsets"`
 }
 
+func TestInspectionCacheFullLibraryAndEviction(t *testing.T) {
+	cache := inspectionCache{entries: make(map[inspectionKey]LocalInspection)}
+	key := func(i int) inspectionKey { return inspectionKey{path: strconv.Itoa(i), role: "lora", stamp: "stable"} }
+	for i := range maxLoRALibraryEntries {
+		cache.remember(key(i), LocalInspection{Size: 16})
+	}
+	for i := range maxLoRALibraryEntries {
+		if cache.entries[key(i)].Size != 16 {
+			t.Fatal("full library evicted a still-active adapter")
+		}
+	}
+	// Repeated hits must not occupy more slots. Exercise two wraps.
+	total := 3*maxCachedInspections + 7
+	for i := range total {
+		cache.remember(key(i), LocalInspection{Size: 16})
+		cache.remember(key(i), LocalInspection{Size: 32})
+	}
+	if len(cache.entries) != maxCachedInspections || len(cache.order) != maxCachedInspections {
+		t.Fatal("inspection cache exceeded its bound")
+	}
+	for i := total - maxCachedInspections; i < total; i++ {
+		if cache.entries[key(i)].Size != 16 {
+			t.Fatal("incorrect eviction after wrapping the inspection cache")
+		}
+	}
+}
+
 type fixtureTensor struct {
 	name, dtype string
 	shape       []int64
 	data        []byte
 }
 
-func writeSafeFixture(t *testing.T, path string, items []fixtureTensor, metadata ...map[string]string) {
+func writeSafeFixture(t testing.TB, path string, items []fixtureTensor, metadata ...map[string]string) {
 	t.Helper()
 	header := map[string]any{}
 	if len(metadata) > 0 {

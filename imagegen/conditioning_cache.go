@@ -63,12 +63,14 @@ func (memo *conditioningDigestMemo) fileIdentity(ctx context.Context, path strin
 			rememberConditioningDigest(path, stamp, digest, memo.root.Name())
 			return digest, nil
 		}
-		if memo != nil && memo.root != nil && memo.encoder != nil && path == memo.encoder.Path {
-			if digest := memo.encoder.verifiedEncoderDigest(info, stamp); digest != "" {
-				// A receipt can warm only this library's conditioning cache.
-				// Never use it to verify an executable or another installation.
-				rememberConditioningDigest(path, stamp, digest, memo.root.Name())
-				return digest, nil
+		// Consult download receipts only on a cold miss in this library's
+		// conditioning cache. Executables and private inputs never use them.
+		if memo != nil && memo.root != nil && memo.managed != nil {
+			if c := memo.managed(path, info.Size()); c != nil && c.Path == path {
+				if digest := c.verifiedConditioningDigest(info, stamp); digest != "" {
+					rememberConditioningDigest(path, stamp, digest, memo.root.Name())
+					return digest, nil
+				}
 			}
 		}
 	}
@@ -132,26 +134,54 @@ func (memo *conditioningDigestMemo) fileIdentity(ctx context.Context, path strin
 	return digest, nil
 }
 
-// Only the built-in H3 encoder in one of its two managed locations is
-// eligible. External encoders still follow the ordinary content-hash path.
-func miniMaxManagedEncoder(modelsDir, path string) *InstalledComponent {
-	if !filepath.IsAbs(modelsDir) || !filepath.IsAbs(path) {
-		return nil
+// Recipes pin the expected digests independently of the receipt. Match the
+// same relative paths as installRecipe and VideoComponentPath, including
+// the H3 image encoder shared with the video pipeline.
+var conditioningComponents = sync.OnceValue(func() []InstalledComponent {
+	var components []InstalledComponent
+	for _, recipe := range Recipes() {
+		for _, c := range recipe.Components {
+			switch c.Role {
+			case "text_encoder", "vision_encoder", "tokenizer", "lora":
+				components = append(components, InstalledComponent{Component: c, Path: filepath.Join(recipe.ID, c.Role, filepath.Base(c.Filename))})
+			}
+		}
 	}
 	encoder := miniMaxVideoEncoder()
-	if !sameComponentPath(path, SharedMiniMaxEncoder(modelsDir)) &&
-		!sameComponentPath(path, VideoComponentPath(modelsDir, MiniMaxVideoPackageID, encoder)) {
+	return append(components, InstalledComponent{Component: encoder, Path: VideoComponentPath("", MiniMaxVideoPackageID, encoder)})
+})
+
+type conditioningLibrary string
+
+func (library conditioningLibrary) component(path string, size int64) *InstalledComponent {
+	modelsDir := string(library)
+	if !filepath.IsAbs(modelsDir) || !filepath.IsAbs(path) || size <= 0 {
 		return nil
 	}
-	return &InstalledComponent{Component: encoder, Path: path}
+	if digest := managedLoRADigest(modelsDir, path); digest != "" {
+		return &InstalledComponent{Component: Component{Role: "lora", SHA256: digest, Size: size}, Path: path}
+	}
+	relative, err := filepath.Rel(modelsDir, path)
+	if err != nil {
+		return nil
+	}
+	for _, c := range conditioningComponents() {
+		if c.Size == size && sameComponentPath(relative, c.Path) {
+			return &InstalledComponent{Component: c.Component, Path: path}
+		}
+	}
+	return nil
 }
 
-func (c InstalledComponent) verifiedEncoderDigest(opened os.FileInfo, stamp string) string {
+func (c InstalledComponent) verifiedConditioningDigest(opened os.FileInfo, stamp string) string {
 	if opened.Size() != c.Size || stamp == "" {
 		return ""
 	}
 	want, valid := c.receiptStamp(opened)
 	if !valid || want != stamp {
+		return ""
+	}
+	if real, err := ResolveMediaPath(c.Path); err != nil || !sameComponentPath(real, c.Path) {
 		return ""
 	}
 	current, err := os.Lstat(c.Path)
@@ -181,10 +211,7 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	if err != nil || !within(root, resolved) {
 		return nil, errors.New("conditioning cache resolves outside the work directory")
 	}
-	memo := &conditioningDigestMemo{directory: root}
-	if profile.IsMiniMaxVideo() {
-		memo.encoder = miniMaxManagedEncoder(config.ModelsDir, profile.TextEncoder)
-	}
+	memo := &conditioningDigestMemo{directory: root, managed: conditioningLibrary(config.ModelsDir).component}
 	defer memo.close(ctx)
 	components := make(map[string]string)
 	if config.RunnerPath != "" {

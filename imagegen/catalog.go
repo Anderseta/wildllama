@@ -273,7 +273,8 @@ func refreshBundleState(b *Bundle, requireReceipts bool) {
 	for i := range b.Components {
 		c := &b.Components[i]
 		err := validateBundleComponent(*c)
-		if info, statErr := os.Stat(c.Path); err == nil && (statErr != nil || c.Size > 0 && info.Size() != c.Size) {
+		info, statErr := os.Stat(c.Path)
+		if err == nil && (statErr != nil || c.Size > 0 && info.Size() != c.Size) {
 			err = errors.New("component size differs from its manifest")
 		}
 		pending := err == nil && requireReceipts && !c.RecordedDownload()
@@ -292,7 +293,7 @@ func refreshBundleState(b *Bundle, requireReceipts bool) {
 		c.Error = ""
 		c.DownloadedBytes = 0
 		c.DownloadState = "missing"
-		if info, statErr := os.Stat(c.Path); statErr == nil && info.Mode().IsRegular() {
+		if statErr == nil && info.Mode().IsRegular() {
 			c.DownloadedBytes = info.Size()
 			if c.Ready {
 				c.DownloadState = "ready"

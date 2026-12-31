@@ -16,6 +16,7 @@ import (
 
 const loraManifestName = "wildimage-lora.json"
 const maxLoRARecordSize = 64 << 10
+const maxLoRALibraryEntries = 1024
 
 type LoRAAsset struct {
 	ID       string `json:"id"`
@@ -33,6 +34,24 @@ type LoRAAsset struct {
 }
 
 type downloadTokenKey struct{}
+
+// Library downloads are named after their SHA256. The name identifies
+// the expected digest, not whether these bytes were actually verified.
+func managedLoRADigest(modelsDir, path string) string {
+	name, dir := filepath.Base(path), filepath.Dir(path)
+	if (name != "adapter.safetensors" && name != "adapter.gguf") ||
+		!filepath.IsAbs(modelsDir) || !sameComponentPath(filepath.Dir(dir), filepath.Join(modelsDir, "loras")) {
+		return ""
+	}
+	id := filepath.Base(dir)
+	if len(id) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		return ""
+	}
+	return strings.ToLower(id)
+}
 
 // Creating and removing a job hard link changes the original adapter's NTFS
 // change time. The next prompt-cache check would rehash every weight. Use the
@@ -53,16 +72,9 @@ func prepareRunnerLoRAs(ctx context.Context, loras []LoRA, modelsDir, jobDir str
 		}
 		selected = &loras[i]
 	}
-	if selected != nil && filepath.IsAbs(modelsDir) {
-		path := selected.Path
-		name, dir := filepath.Base(path), filepath.Dir(path)
-		if (name == "adapter.safetensors" || name == "adapter.gguf") && sameComponentPath(filepath.Dir(dir), filepath.Join(modelsDir, "loras")) {
-			id, err := hex.DecodeString(filepath.Base(dir))
-			if err == nil && len(id) == 32 {
-				if pin := pinRunnerFile(path); pin != nil {
-					return "\n<lora:" + name + ":" + strconv.FormatFloat(selected.Scale, 'g', -1, 64) + ">", pin, nil
-				}
-			}
+	if selected != nil && managedLoRADigest(modelsDir, selected.Path) != "" {
+		if pin := pinRunnerFile(selected.Path); pin != nil {
+			return "\n<lora:" + filepath.Base(selected.Path) + ":" + strconv.FormatFloat(selected.Scale, 'g', -1, 64) + ">", pin, nil
 		}
 	}
 	tags, err := prepareLoRAs(ctx, loras, jobDir)
@@ -338,7 +350,7 @@ func LoRALibrary(modelsDir string) ([]LoRAAsset, error) {
 	}
 	assets := []LoRAAsset{}
 	for _, entry := range entries {
-		if len(assets) >= 1024 {
+		if len(assets) >= maxLoRALibraryEntries {
 			break
 		}
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
@@ -371,6 +383,8 @@ func LoRALibrary(modelsDir string) ([]LoRAAsset, error) {
 			asset.Error = "LoRA file is missing or has changed size"
 		} else if inspection, err := InspectLocalComponent(asset.Path, "lora"); err != nil {
 			asset.Error = err.Error()
+		} else if inspection.Size != asset.Size {
+			asset.Error = "LoRA file changed during inspection"
 		} else if inspection.Compatibility != "supported" {
 			asset.Error = inspection.Hint
 		} else {

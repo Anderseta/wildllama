@@ -30,7 +30,7 @@ type conditioningDigestMemo struct {
 	scratch   []byte
 	root      *os.Root
 	entries   []conditioningDigestRecord
-	encoder   *InstalledComponent
+	managed   func(string, int64) *InstalledComponent
 	dirty     bool
 }
 

@@ -269,7 +269,7 @@ func modelBytes() []byte {
 	}
 	return data
 }
-func putModel(t *testing.T, path string, data []byte) {
+func putModel(t testing.TB, path string, data []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)

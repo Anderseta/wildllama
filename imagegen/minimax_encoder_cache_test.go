@@ -19,20 +19,21 @@ func TestMiniMaxManagedEncoderLocations(t *testing.T) {
 		VideoComponentPath(root, MiniMaxTinyPackageID, encoder),
 		SharedMiniMaxEncoder(root),
 	} {
-		c := miniMaxManagedEncoder(root, path)
+		c := conditioningLibrary(root).component(path, encoder.Size)
 		require.NotNil(t, c)
 		require.Equal(t, encoder, c.Component)
 		require.Equal(t, path, c.Path)
-		require.Nil(t, miniMaxManagedEncoder(filepath.Join(root, "other"), path))
+		require.Nil(t, conditioningLibrary(filepath.Join(root, "other")).component(path, encoder.Size))
 	}
-	require.Nil(t, miniMaxManagedEncoder(root, filepath.Join(root, filepath.Base(encoder.Filename))))
-	require.Nil(t, miniMaxManagedEncoder("", SharedMiniMaxEncoder(root)))
+	require.Nil(t, conditioningLibrary(root).component(filepath.Join(root, filepath.Base(encoder.Filename)), encoder.Size))
+	require.Nil(t, conditioningLibrary("").component(SharedMiniMaxEncoder(root), encoder.Size))
 }
 
 func TestMiniMaxEncoderReceiptColdCache(t *testing.T) {
 	root := t.TempDir()
 	// Exercise the same binding as the managed encoder with a tiny local fixture.
-	c := miniMaxManagedEncoder(root, SharedMiniMaxEncoder(root))
+	c := conditioningLibrary(root).component(SharedMiniMaxEncoder(root), miniMaxVideoEncoder().Size)
+	require.NotNil(t, c)
 	data := modelBytes()
 	c.Size, c.SHA256 = int64(len(data)), conditioningDigestString(data)
 	putModel(t, c.Path, data)
@@ -46,11 +47,11 @@ func TestMiniMaxEncoderReceiptColdCache(t *testing.T) {
 		t.Skip("no stable file identity")
 	}
 	require.NoError(t, writeReceipt(*c, info))
-	require.Equal(t, c.SHA256, c.verifiedEncoderDigest(info, stamp))
+	require.Equal(t, c.SHA256, c.verifiedConditioningDigest(info, stamp))
 	// Windows deliberately distrusts the current change-time tick.
 	require.Eventually(t, func() bool { return conditioningStampCanReuse(stamp) }, 3*time.Second, 10*time.Millisecond)
 	ctx := t.Context()
-	memo := &conditioningDigestMemo{directory: root, encoder: c}
+	memo := &conditioningDigestMemo{directory: root, managed: func(string, int64) *InstalledComponent { return c }}
 	defer memo.close(ctx)
 	calls := 0
 	digest, err := memo.fileIdentity(ctx, c.Path, true, func(int64, int64) { calls++ })
@@ -65,7 +66,7 @@ func TestMiniMaxEncoderReceiptColdCache(t *testing.T) {
 	data[100] ^= 1
 	putModel(t, c.Path, data)
 	require.NoError(t, os.Chtimes(c.Path, info.ModTime(), info.ModTime()))
-	require.Empty(t, c.verifiedEncoderDigest(info, stamp))
+	require.Empty(t, c.verifiedConditioningDigest(info, stamp))
 	digest, err = memo.fileIdentity(ctx, c.Path, true, func(int64, int64) { calls++ })
 	require.NoError(t, err)
 	require.Positive(t, calls)
@@ -79,7 +80,7 @@ func TestMiniMaxEncoderReceiptRejectsUnverifiedIdentity(t *testing.T) {
 	putModel(t, c.Path, data)
 	info, err := filesnapshot.Stat(c.Path)
 	require.NoError(t, err)
-	require.Empty(t, c.verifiedEncoderDigest(info, "current"))
+	require.Empty(t, c.verifiedConditioningDigest(info, "current"))
 	for _, r := range []receipt{
 		{SHA256: c.SHA256, Size: c.Size, Modified: info.ModTime().UnixNano()},
 		{SHA256: c.SHA256, Size: c.Size, Modified: info.ModTime().UnixNano(), Stamp: "previous"},
@@ -88,6 +89,6 @@ func TestMiniMaxEncoderReceiptRejectsUnverifiedIdentity(t *testing.T) {
 		meta, err := json.Marshal(r)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(c.Path+".verified.json", meta, 0600))
-		require.Empty(t, c.verifiedEncoderDigest(info, "current"))
+		require.Empty(t, c.verifiedConditioningDigest(info, "current"))
 	}
 }

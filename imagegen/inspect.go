@@ -19,26 +19,35 @@ import (
 
 type inspectionKey struct{ path, role, stamp string }
 
-// Retain compact reports only. File change stamps invalidate edits and replacements.
-var inspections = struct {
+// A directory-order scan of 65 adapters used to evict every inspection
+// before the next scan could reuse it. Keep room for one full library and
+// ordinary pipeline reports. No tensor headers or weights are retained.
+const maxCachedInspections = maxLoRALibraryEntries + 64
+
+type inspectionCache struct {
 	sync.Mutex
 	entries map[inspectionKey]LocalInspection
 	order   []inspectionKey
-}{entries: make(map[inspectionKey]LocalInspection)}
+	next    int
+}
 
-func rememberInspection(key inspectionKey, value LocalInspection) {
-	inspections.Lock()
-	defer inspections.Unlock()
-	if _, ok := inspections.entries[key]; ok {
+var inspections = inspectionCache{entries: make(map[inspectionKey]LocalInspection)}
+
+func (cache *inspectionCache) remember(key inspectionKey, value LocalInspection) {
+	cache.Lock()
+	defer cache.Unlock()
+	if _, ok := cache.entries[key]; ok {
 		return
 	}
-	if len(inspections.order) == 64 {
-		delete(inspections.entries, inspections.order[0])
-		inspections.order = append(inspections.order[:0], inspections.order[1:]...)
+	if len(cache.order) == maxCachedInspections {
+		delete(cache.entries, cache.order[cache.next])
+		cache.order[cache.next] = key
+		cache.next = (cache.next + 1) % maxCachedInspections
+	} else {
+		cache.order = append(cache.order, key)
 	}
 	value.DTypes = maps.Clone(value.DTypes)
-	inspections.entries[key] = value
-	inspections.order = append(inspections.order, key)
+	cache.entries[key] = value
 }
 
 type embeddedVision struct{ patch, merger bool }
@@ -122,7 +131,7 @@ func InspectLocalComponent(path, role string) (LocalInspection, error) {
 		return result, errors.New("image component changed during inspection")
 	}
 	if conditioningStampCanReuse(stamp) {
-		rememberInspection(key, result)
+		inspections.remember(key, result)
 	}
 	return result, nil
 }
