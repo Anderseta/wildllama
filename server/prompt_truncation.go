@@ -512,25 +512,24 @@ func (sizer *promptSizer) fittingStart(ctx context.Context, messages []api.Messa
 		}
 	}
 	for i := next; i < len(starts); i++ {
-		tokens, err := countAt(i)
-		if err != nil || tokens <= budget {
-			return starts[i], err
-		}
-		if !sizer.splitMedia || starts[i] >= monotonicLimit {
+		// Keep the first possible cut cheap, including after media pruning.
+		// Outside reviewed windows we still need to check every cut.
+		if i == next || !sizer.splitMedia || starts[i] >= monotonicLimit {
+			tokens, err := countAt(i)
+			if err != nil || tokens <= budget {
+				return starts[i], err
+			}
 			continue
 		}
 		// Cutting past a picture can renumber every later placeholder.
-		// Bracket each fixed-media window independently, including the
-		// last cut that still keeps its first attachment. Never bisect
-		// across the transition, even if the next budget looks smaller.
+		// Probe the shortest history retaining these same attachments
+		// first. If it is too large, skip the entire window without
+		// rendering its longer candidates.
 		end := i
 		for end+1 < len(starts) && starts[end+1] <= monotonicLimit && len(messages[starts[end]].Images) == 0 {
 			end++
 		}
-		if end-i < 2 {
-			continue
-		}
-		tokens, err = countAt(end)
+		tokens, err := countAt(end)
 		if err != nil {
 			return 0, err
 		}
@@ -538,7 +537,7 @@ func (sizer *promptSizer) fittingStart(ctx context.Context, messages []api.Messa
 			i = end
 			continue
 		}
-		for end-i > 1 {
+		for i < end {
 			mid := i + (end-i)/2
 			tokens, err := countAt(mid)
 			if err != nil {
@@ -547,7 +546,7 @@ func (sizer *promptSizer) fittingStart(ctx context.Context, messages []api.Messa
 			if tokens <= budget {
 				end = mid
 			} else {
-				i = mid
+				i = mid + 1
 			}
 		}
 		return starts[end], nil

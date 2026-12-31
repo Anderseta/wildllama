@@ -128,6 +128,80 @@ func TestPromptMediaWindowsStopOnCounterError(t *testing.T) {
 	}
 }
 
+func TestPromptMediaWindowEdges(t *testing.T) {
+	// Counts fall within a window but can jump up when images are
+	// renumbered. Equal counts must favor the earliest legal cut.
+	counts := []int{90, 80, 70, 85, 70, 60, 80, 50, 50, 65, 30}
+	msgs := make([]api.Message, len(counts))
+	for i := range msgs {
+		msgs[i] = api.Message{Role: "user", Content: "question"}
+		if i%3 == 2 {
+			msgs[i].Images = []api.ImageData{[]byte("picture")}
+		}
+	}
+	m := &Model{Config: testConfigWithRenderer("qwen3.5")}
+	for budget := 29; budget <= 90; budget++ {
+		want := 0
+		for want < len(counts)-1 && counts[want] > budget {
+			want++
+		}
+		sizer := promptSizer{allowMediaWindows: true}
+		got, err := sizer.fittingStart(t.Context(), msgs, budget, func(valid []bool) int {
+			return sizer.monotonicLimit(m, msgs, false, valid)
+		}, func(i int) (int, error) {
+			if budget < counts[5] && (i == 3 || i == 4) {
+				t.Fatalf("budget %d: rendered unnecessary cut %d", budget, i)
+			}
+			return counts[i], nil
+		})
+		if err != nil || got != want {
+			t.Fatalf("budget %d: cut %d, want %d, err %v", budget, got, want, err)
+		}
+	}
+}
+
+func BenchmarkPromptMediaWindowEdges(b *testing.B) {
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	b.Cleanup(func() { slog.SetDefault(previous) })
+	for _, tc := range []struct {
+		name         string
+		spacing, cut int
+	}{{"every-turn", 1, 40}, {"every-third", 3, 40}, {"one-cut", 1, 2}, {"fits", 1, 0}} {
+		b.Run(tc.name, func(b *testing.B) {
+			m, msgs := windowHistory(b, 24, true, true)
+			// Each round contains a user, a tool call and its result.
+			for i := 1; i < len(msgs)-1; i += 3 * tc.spacing {
+				msgs[i].Images = []api.ImageData{[]byte("picture")}
+			}
+			want, err := renderPrompt(m, promptMessagesFrom(msgs, tc.cut), nil, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			opts := &api.Options{}
+			media, err := estimateChatMedia(b.Context(), m, msgs, true, opts)
+			if err != nil {
+				b.Fatal(err)
+			}
+			opts.NumCtx = len(want) + media.at(tc.cut)
+			calls := 0
+			count := func(_ context.Context, p string) (int, error) { calls++; return len(p), nil }
+			var got string
+			b.ReportAllocs()
+			for b.Loop() {
+				got, _, err = chatPrompt(b.Context(), m, count, opts, msgs, nil, nil, true)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			if got != want {
+				b.Fatal("wrong retained history")
+			}
+			b.ReportMetric(float64(calls)/float64(b.N), "probes/op")
+		})
+	}
+}
+
 func imageToolHistory(t testing.TB) (*Model, []api.Message) {
 	t.Helper()
 	m, msgs := windowHistory(t, 24, true, true)
