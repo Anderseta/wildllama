@@ -122,7 +122,8 @@ type Server struct {
 	imagesOnce    sync.Once
 	images        *imageService
 	identityOnce  sync.Once
-	instanceID    string
+	versionReply  versionResponse
+	versionJSON   []byte
 }
 
 func init() {
@@ -794,6 +795,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		var thinkingClose []string
 		var parsedCalls []api.ToolCall
 		var final api.GenerateResponse
+		var frames streamFrames[api.GenerateResponse]
 		parts := collectResponse(req.Stream)
 		// Without a parser, the joined response is also the original text
 		// needed for continuation IDs. Keep a separate copy only when the
@@ -841,7 +843,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 
 			if cr.PromptProgress != nil && cr.Content == "" && !cr.Done {
 				if parts == nil {
-					sendResponse(ctx, ch, res)
+					frames.send(ctx, ch, &res)
 				} else if len(res.Logprobs) != 0 {
 					parts.append("", "", res.Logprobs)
 				}
@@ -892,13 +894,13 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				// visible content, otherwise generate logprobs disappear for models with
 				// builtin thinking/tool parsers.
 				if res.Response != "" || res.Thinking != "" || len(res.Logprobs) > 0 {
-					sendResponse(streamCtx, ch, res)
+					frames.send(streamCtx, ch, &res)
 				}
 
 				return
 			}
 
-			sendResponse(streamCtx, ch, res)
+			frames.send(streamCtx, ch, &res)
 		})
 		if parserErr != nil {
 			sendResponse(streamCtx, ch, gin.H{"error": parserErr.Error()})
@@ -3003,13 +3005,15 @@ func waitForStream(c *gin.Context, ch chan any) {
 // A response consumer may return before its producer (disconnect, write
 // failure or parser error). Never leave the producer holding a runner slot
 // while sending to an abandoned response channel.
-func sendResponse(ctx context.Context, ch chan<- any, value any) {
+func sendResponse(ctx context.Context, ch chan<- any, value any) bool {
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	select {
 	case ch <- value:
+		return true
 	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -3056,6 +3060,16 @@ func streamResponse(c *gin.Context, ch chan any) {
 			val = gin.H{"error": incompleteResponseMessage, "status": http.StatusBadGateway}
 		}
 		switch frame := val.(type) {
+		case *api.ChatResponse:
+			complete = complete || frame.Done
+			if chatWriter != nil && c.Writer.Status() == http.StatusOK {
+				return wroteFrame(chatWriter.WriteModelResponse(*frame))
+			}
+		case *api.GenerateResponse:
+			complete = complete || frame.Done
+			if generateWriter != nil && generateWriter.Status() == http.StatusOK {
+				return wroteFrame(generateWriter.WriteModelResponse(*frame))
+			}
 		case api.ChatResponse:
 			complete = complete || frame.Done
 			if chatWriter != nil && c.Writer.Status() == http.StatusOK {

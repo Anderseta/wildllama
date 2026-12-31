@@ -122,7 +122,12 @@ func BenchmarkCollectedResponse(b *testing.B) {
 				var receiver responseParts
 				var final api.ChatResponse
 				for val := range ch {
-					r := val.(api.ChatResponse)
+					var r api.ChatResponse
+					if ptr, ok := val.(*api.ChatResponse); ok {
+						r = *ptr
+					} else {
+						r = val.(api.ChatResponse)
+					}
 					if r.Done {
 						final = r
 					} else {

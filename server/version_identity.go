@@ -2,6 +2,8 @@ package server
 
 import (
 	"cmp"
+	"encoding/json"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -25,7 +27,7 @@ func (m *Model) selectedDigest() string {
 
 // The parent digest of a list is insufficient to identify its selected child.
 func (m *Model) matchesVerifiedTag(name model.Name) bool {
-	return m.ManifestDigest != "" && m.ManifestDigest == m.Digest && manifest.VerifiedNamedCopy(name, m.Digest)
+	return m.ManifestDigest != "" && m.ManifestDigest == m.Digest && manifest.MatchLoadedTag(name, m.Digest) != manifest.NoTagMatch
 }
 
 func (s *Server) profileDigest(n model.Name, runner string) string {
@@ -59,19 +61,46 @@ func checkInferenceModelIdentity(c *gin.Context, m *Model) bool {
 	return false
 }
 
+type versionResponse struct {
+	Capabilities []string `json:"capabilities"`
+	Version      string   `json:"version"`
+	Wildllama    gin.H    `json:"wildllama"`
+}
+
+// Capabilities, request admission limits and process identity are fixed for
+// the server lifetime. Never cache a profile selection or model digest.
+func (s *Server) prepareVersion() {
+	protocol := s.protocolCapabilities()
+	protocol["instance_id"] = uuid.NewString()
+	protocol["features"].(gin.H)["profile_identity"] = true
+	for _, key := range []string{"features", "limits"} {
+		if data, err := json.Marshal(protocol[key]); err == nil {
+			protocol[key] = json.RawMessage(data)
+		}
+	}
+	s.versionReply = versionResponse{
+		Capabilities: []string{"runner_env", "num_ubatch", "embedding_batch", "embedding_model_digest", "gpu_exclusive", "gpu_vram_limit_mib", "gpu_diagnostics", "live_activity", "moe_runtime", "kv_cache_initial_tokens", "kv_cache_reset", "reasoning_budget", "huggingface_catalog", "download_cleanup", "model_disk_headroom"},
+		Version:      version.Version,
+		Wildllama:    protocol,
+	}
+	s.versionJSON, _ = json.Marshal(s.versionReply)
+}
+
 // A fresh identity/digest probe lets clients reuse a confirmed profile without
 // enumerating every model or rediscovering the listener PID on every message.
 // The optional model lookup reads metadata only; it never starts a runner.
 func (s *Server) versionHandler(c *gin.Context) {
-	s.identityOnce.Do(func() { s.instanceID = uuid.NewString() })
-	protocol := s.protocolCapabilities()
-	protocol["instance_id"] = s.instanceID
-	protocol["features"].(gin.H)["profile_identity"] = true
-	requested := c.Query("model")
+	s.identityOnce.Do(s.prepareVersion)
+	requested, present := c.GetQuery("model")
 	if header := c.GetHeader("X-Wildllama-Profile-Model"); header != "" {
-		requested = header
+		requested, present = header, true
 	}
-	if requested != "" || c.Request.URL.Query().Has("model") {
+	if !present && s.versionJSON != nil {
+		c.Data(http.StatusOK, "application/json; charset=utf-8", s.versionJSON)
+		return
+	}
+	reply := s.versionReply
+	if present {
 		check := gin.H{"model": requested}
 		// Use the same local name and manifest-list child as inference.
 		// The platform default may be a different runner with other adapters.
@@ -89,7 +118,8 @@ func (s *Server) versionHandler(c *gin.Context) {
 		} else {
 			check["error"] = "model_unavailable"
 		}
-		protocol["profile_check"] = check
+		reply.Wildllama = maps.Clone(reply.Wildllama)
+		reply.Wildllama["profile_check"] = check
 	}
-	c.JSON(http.StatusOK, gin.H{"version": version.Version, "capabilities": []string{"runner_env", "num_ubatch", "embedding_batch", "embedding_model_digest", "gpu_exclusive", "gpu_vram_limit_mib", "gpu_diagnostics", "live_activity", "moe_runtime", "kv_cache_initial_tokens", "kv_cache_reset", "reasoning_budget", "huggingface_catalog", "download_cleanup", "model_disk_headroom"}, "wildllama": protocol})
+	c.JSON(http.StatusOK, reply)
 }

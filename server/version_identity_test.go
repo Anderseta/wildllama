@@ -45,6 +45,50 @@ func TestVersionProfileIdentityStableAndDistinct(t *testing.T) {
 	pending.Wait()
 }
 
+func TestVersionProfileDoesNotLeakBetweenConcurrentProbes(t *testing.T) {
+	s := &Server{}
+	s.requestAdmission().limits.EmbedItems = 17
+	plain := versionProbe(t, s, "")
+	require.Equal(t, float64(17), plain["limits"].(map[string]any)["embedding_items"])
+	var wg sync.WaitGroup
+	for i := range 24 {
+		wg.Go(func() {
+			name := strings.Repeat("q", i+1) + ":cloud"
+			result := versionProbe(t, s, "", name)
+			require.Equal(t, name, result["profile_check"].(map[string]any)["model"])
+			delete(result, "profile_check")
+			require.Equal(t, plain, result)
+			require.Equal(t, plain, versionProbe(t, s, ""))
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkVersionProfileProbe(b *testing.B) {
+	previous := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	b.Cleanup(func() { gin.SetMode(previous) })
+	for _, tc := range []struct{ name, query string }{
+		{"health", ""},
+		{"profile-metadata", "?model=example:cloud"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			s := &Server{}
+			router := gin.New()
+			router.GET("/api/version", s.versionHandler)
+			req := httptest.NewRequest("GET", "/api/version"+tc.query, nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+				if w.Code != 200 || w.Body.Len() == 0 {
+					b.Fatal("empty version response")
+				}
+			}
+		})
+	}
+}
+
 func TestChatProfileIdentityChecksSelectedManifest(t *testing.T) {
 	parent, child := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	selected := &Model{Digest: parent, ManifestDigest: "sha256:" + child}

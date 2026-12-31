@@ -142,6 +142,7 @@ func (p *responseParts) finish(text, thinking *string, probs *[]api.Logprob) {
 // transport status arrives. Stream text immediately, keep just the calls and
 // one terminal frame until the runner has returned successfully.
 type chatDelivery struct {
+	frames    streamFrames[api.ChatResponse]
 	history   []api.Message
 	parts     *responseParts
 	progress  llm.GenerationProgressEmitter
@@ -183,7 +184,36 @@ func (d *chatDelivery) emit(ctx context.Context, ch chan<- any, r *api.ChatRespo
 		}
 		return
 	}
-	sendResponse(ctx, ch, *r)
+	d.frames.send(ctx, ch, r)
+}
+
+// A stream has one producer and one synchronous HTTP consumer. On an
+// unbuffered channel, receiving the next frame guarantees that writing
+// the previous frame is done. Alternate between two request-local slots
+// instead of boxing a full response for every generated token. Consumers
+// must finish reading a borrowed frame before receiving the next one.
+type streamFrames[T api.ChatResponse | api.GenerateResponse] struct {
+	slots *[2]T
+	next  int
+}
+
+func (f *streamFrames[T]) send(ctx context.Context, ch chan<- any, frame *T) {
+	if cap(ch) != 0 {
+		sendResponse(ctx, ch, *frame)
+		return
+	}
+	if f.slots == nil {
+		f.slots = new([2]T)
+	}
+	slot := &f.slots[f.next]
+	*slot = *frame
+	if sendResponse(ctx, ch, slot) {
+		f.next ^= 1
+	}
+	// Only the delivered frame can still be in use. Do not pin earlier
+	// payloads (or a cancelled send) across a long wait for the next token.
+	var zero T
+	f.slots[f.next] = zero
 }
 
 func (d *chatDelivery) finish(ctx context.Context, ch chan<- any, success bool) {
