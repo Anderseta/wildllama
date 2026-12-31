@@ -260,6 +260,7 @@ func TestSplitModelAttentionLayout(t *testing.T) {
 	for _, name := range []string{
 		"attention.head_count", "attention.head_count_kv", "attention.key_length", "attention.value_length",
 		"attention.compress_ratios", "attention.recurrent_layers", "attention.sliding_window_pattern",
+		"feed_forward_length", "expert_feed_forward_length",
 	} {
 		t.Run(name, func(t *testing.T) {
 			key := "qwen4exp." + name
@@ -387,6 +388,9 @@ func TestSplitModelKinds(t *testing.T) {
 func TestSplitModelRejectsConflictingLayout(t *testing.T) {
 	for _, key := range []string{
 		"expert_count", "expert_used_count", "block_count", "embedding_length",
+		"expert_group_count", "expert_group_used_count", "expert_shared_count", "expert_shared_feed_forward_length",
+		"expert_latent_length", "ssm.time_step_rank", "attention.indexer.head_count", "hyper_connection.low_rank",
+		"ple.heads_per_ngram", "embedding_length_per_layer_input",
 		"context_length", "full_attention_interval", "nextn_predict_layers", "attention.sliding_window",
 		"attention.indexer.key_length", "attention.indexer.top_k", "hyper_connection.count",
 		"attention.kv_lora_rank", "rope.dimension_count", "attention.key_length_mla", "attention.value_length_mla",
@@ -407,6 +411,133 @@ func TestSplitModelRejectsConflictingLayout(t *testing.T) {
 			}
 			if _, err := gguf.ReadModel(a, 0, b, part(2, 128)); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestExpertGroupLayout(t *testing.T) {
+	missing := writeMetadataFixture(t, gguftest.KV{
+		"general.architecture": "nemochonk", "nemochonk.expert_count": uint32(8), "nemochonk.expert_group_count": uint32(4),
+	}, nil)
+	if _, err := gguf.ReadModel(missing, 1); !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "expert_group_used_count") {
+		t.Fatalf("accepted missing active group count: %v", err)
+	}
+	for _, tc := range []struct {
+		groups, used uint32
+		valid        bool
+	}{
+		{0, 0, true}, {1, 1, true}, {4, 2, true},
+		{3, 1, false}, {8, 2, false}, {4, 0, false}, {4, 4, false},
+	} {
+		base := gguftest.KV{
+			"general.architecture": "nemochonk", "nemochonk.expert_count": uint32(8),
+			"nemochonk.expert_group_count": tc.groups, "nemochonk.expert_group_used_count": tc.used,
+		}
+		single := writeMetadataFixture(t, base, nil)
+		delete(base, "nemochonk.expert_group_count")
+		base["split.count"], base["split.no"] = uint16(2), uint16(0)
+		first := writeMetadataFixture(t, base, nil)
+		second := writeMetadataFixture(t, gguftest.KV{
+			"general.architecture": "nemochonk", "split.count": uint16(2), "split.no": uint16(1),
+			"nemochonk.expert_group_count": tc.groups,
+		}, nil)
+		for _, files := range [][]string{{single}, {first, second}} {
+			_, err := gguf.ReadModel(files[0], 1, files[1:]...)
+			if tc.valid && err != nil || !tc.valid && (!errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "expert_group")) {
+				t.Fatalf("%d parts, %d groups, %d used: %v", len(files), tc.groups, tc.used, err)
+			}
+		}
+	}
+}
+
+func TestPackedExpertsWithTrailingCounts(t *testing.T) {
+	first := writeMetadataFixture(t, gguftest.KV{
+		"general.architecture": "nemochonk", "split.count": uint16(2), "split.no": uint16(0),
+	}, []*gguftest.Tensor{{Name: "blk.1.ffn_up_exps.weight", Type: gguf.TensorTypeF32, Shape: []uint64{2, 4, 8}}})
+	for _, tc := range []struct {
+		count, groups, used uint32
+		problem             string
+	}{
+		{8, 4, 2, ""}, {8, 4, 0, "expert_group_used_count"}, {16, 4, 2, "expert_count"},
+	} {
+		kv := gguftest.KV{"general.architecture": "nemochonk", "split.count": uint16(2), "split.no": uint16(1),
+			"nemochonk.expert_count": tc.count, "nemochonk.expert_group_count": tc.groups}
+		if tc.used > 0 {
+			kv["nemochonk.expert_group_used_count"] = tc.used
+		}
+		_, err := gguf.ReadModel(first, 1, writeMetadataFixture(t, kv, nil))
+		if tc.problem == "" && err != nil || tc.problem != "" && (!errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), tc.problem)) {
+			t.Fatalf("late declaration %+v: %v", tc, err)
+		}
+	}
+}
+
+func TestPackedExpertLimits(t *testing.T) {
+	for _, tc := range []struct {
+		arch, kind   string
+		count, width uint64
+		valid        bool
+	}{
+		{"qwen4exp", "model", 8, 7, false}, // fused gate and up must split evenly
+		{"qwen4exp", "model", 6, 8, false}, // all projections must agree with the declaration
+		{"qwen4exp", "adapter", 6, 8, true},
+		{"custom", "model", 6, 8, true},
+		{"nemotron_h_moe", "model", 2, 8, false}, // cannot route four experts into a bank of two
+		{"nemotron_h_moe", "model", 6, 8, true},
+	} {
+		kv := gguftest.KV{"general.architecture": tc.arch, "general.type": tc.kind,
+			tc.arch + ".expert_count": uint32(8), tc.arch + ".expert_used_count": uint32(4)}
+		path := writeMetadataFixture(t, kv, []*gguftest.Tensor{
+			{Name: "blk.0.ffn_gate_up_exps.weight", Type: gguf.TensorTypeF32, Shape: []uint64{2, tc.width, tc.count}},
+			{Name: "blk.1.ffn_down_exps.weight", Type: gguf.TensorTypeF32, Shape: []uint64{6, 2, 8}},
+		})
+		_, err := gguf.ReadModel(path, 1)
+		if tc.valid && err != nil || !tc.valid && (!errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "blk.0.")) {
+			t.Fatalf("layout %+v: %v", tc, err)
+		}
+	}
+}
+
+func TestPackedExpertsAcrossFiles(t *testing.T) {
+	tensor := func(name string, dims ...uint64) *gguftest.Tensor {
+		return &gguftest.Tensor{Name: name, Type: gguf.TensorTypeF32, Shape: dims}
+	}
+	for _, tc := range []struct {
+		name, arch string
+		down       []uint64
+		valid      bool
+	}{
+		{"fused", "qwen4exp", []uint64{4, 2, 8}, true},
+		{"wrong expert count", "qwen4exp", []uint64{4, 2, 7}, false},
+		{"wrong width", "qwen4exp", []uint64{8, 2, 8}, false},
+		{"wrong embedding", "qwen4exp", []uint64{4, 3, 8}, false},
+		{"projection uses latent width", "nemochonk", []uint64{4, 2, 8}, true},
+		{"pruned layer", "nemotron_h_moe", []uint64{4, 2, 6}, true},
+		{"pruned router mismatch", "nemotron_h_moe", []uint64{4, 2, 5}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kv := gguftest.KV{"general.architecture": tc.arch, tc.arch + ".expert_count": uint32(8)}
+			count := uint64(8)
+			if tc.arch == "nemotron_h_moe" {
+				count = 6
+			}
+			up := []*gguftest.Tensor{tensor("blk.3.ffn_gate_inp.weight", 3, count)}
+			if tc.arch == "qwen4exp" {
+				up = append(up, tensor("blk.3.ffn_gate_up_exps.weight", 2, 8, count))
+			} else {
+				up = append(up, tensor("blk.3.ffn_up_exps.weight", 2, 4, count))
+			}
+			down := []*gguftest.Tensor{tensor("blk.3.ffn_down_exps.weight", tc.down...)}
+			single := writeMetadataFixture(t, kv, append(up, down...))
+			kv["split.count"], kv["split.no"] = uint16(2), uint16(0)
+			first := writeMetadataFixture(t, kv, up)
+			last := writeMetadataFixture(t, gguftest.KV{"general.architecture": tc.arch, "split.count": uint16(2), "split.no": uint16(1)}, down)
+			for _, files := range [][]string{{single}, {first, last}} {
+				_, err := gguf.ReadModel(files[0], 1, files[1:]...)
+				if tc.valid && err != nil || !tc.valid && (!errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), "blk.3.")) {
+					t.Fatalf("%d parts: %v", len(files), err)
+				}
 			}
 		})
 	}

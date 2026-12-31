@@ -97,15 +97,6 @@ func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]stru
 			return nil, fmt.Errorf("%w invalid GGUF context_length, expected an integer from 0 through %d", ErrUnsupported, maxInt())
 		}
 	}
-	// A single GGUF never passes through shard grouping. Apply the same
-	// routing checks before its expert counts can drive memory planning.
-	// Split files need the primary's architecture and are checked together.
-	if (m.Has("expert_used_count") || m.Has("expert_count")) && m.Uint("split.count") <= 1 {
-		var layout SplitLayout
-		if err := layout.Check(m); err != nil {
-			return nil, fmt.Errorf("%w GGUF expert layout: %w", ErrUnsupported, err)
-		}
-	}
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
@@ -133,6 +124,14 @@ func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]stru
 	m.tensorBytes, m.parameterCount, err = f.validateTensorTable(info.Size(), names)
 	if err != nil {
 		return nil, err
+	}
+	// Standalone models bypass shard grouping. Check both routing metadata
+	// and the packed expert descriptors before memory planning.
+	if (m.Has("expert_used_count") || m.Has("expert_count") || m.Has("expert_group_count")) && m.Uint("split.count") <= 1 {
+		var layout SplitLayout
+		if err := layout.Check(m); err != nil {
+			return nil, fmt.Errorf("%w GGUF expert layout: %w", ErrUnsupported, err)
+		}
 	}
 	return m, nil
 }

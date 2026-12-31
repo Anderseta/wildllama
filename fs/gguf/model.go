@@ -53,6 +53,7 @@ type SplitLayout struct {
 	kind         string
 	fileType     FileType
 	hasType      bool
+	expertLayers map[string]expertShape
 	tables       [len(splitLayers)]*layerSignature
 	fields       [len(splitFields)]struct {
 		value uint64
@@ -60,13 +61,23 @@ type SplitLayout struct {
 	}
 }
 
+const (
+	expertCountField = iota
+	expertGroupField
+	expertGroupUsedField
+)
+
 var splitFields = [...]string{
-	"block_count", "embedding_length", "expert_count",
+	expertCountField:     "expert_count",
+	expertGroupField:     "expert_group_count",
+	expertGroupUsedField: "expert_group_used_count",
+	"block_count", "embedding_length", "expert_shared_count", "expert_shared_feed_forward_length", "expert_latent_length",
 	"context_length", "full_attention_interval", "nextn_predict_layers", "attention.sliding_window",
-	"attention.indexer.key_length", "attention.indexer.top_k", "hyper_connection.count",
+	"attention.indexer.key_length", "attention.indexer.top_k", "attention.indexer.head_count",
+	"hyper_connection.count", "hyper_connection.low_rank",
 	"attention.kv_lora_rank", "rope.dimension_count", "attention.key_length_mla", "attention.value_length_mla",
-	"ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count",
-	"ple.conv_kernel", "ple.ngram_size",
+	"ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count", "ssm.time_step_rank",
+	"ple.conv_kernel", "ple.ngram_size", "ple.heads_per_ngram", "embedding_length_per_layer_input",
 }
 
 // These values determine routing, KV and recurrent allocations. Splitters commonly
@@ -79,6 +90,7 @@ var splitLayers = [...]string{
 	"attention.head_count", "attention.head_count_kv",
 	"attention.key_length", "attention.value_length",
 	"attention.compress_ratios", "attention.recurrent_layers", "attention.sliding_window_pattern",
+	"feed_forward_length", "expert_feed_forward_length",
 }
 
 const maxSignatureLayers = 4096
@@ -190,7 +202,8 @@ func (s *SplitLayout) Check(m *Metadata) error {
 		}
 		return m.KeyValue(key)
 	}
-	split := m.Uint("split.count") > 1
+	parts := m.Uint("split.count")
+	split := parts > 1
 	for i, key := range splitLayers {
 		if !split && i != expertRoutingIndex {
 			continue
@@ -212,7 +225,7 @@ func (s *SplitLayout) Check(m *Metadata) error {
 		}
 	}
 	for i, key := range splitFields {
-		if !split && key != "block_count" && key != "embedding_length" && key != "expert_count" {
+		if !split && i > expertGroupUsedField && key != "block_count" && key != "embedding_length" {
 			continue
 		}
 		declaration := field(key)
@@ -243,6 +256,94 @@ func (s *SplitLayout) Check(m *Metadata) error {
 				return fmt.Errorf("expert_used_count %d exceeds expert_count %d", r.high, f.value)
 			}
 		}
+	}
+	// Match the native loader's grouped routing constraints. Partial shards
+	// can supply the group count and active group count independently.
+	experts, groups, used := s.fields[expertCountField], s.fields[expertGroupField], s.fields[expertGroupUsedField]
+	if groups.value > 0 && experts.set && (groups.value >= experts.value || experts.value%groups.value != 0) {
+		return fmt.Errorf("invalid expert_group_count %d for expert_count %d", groups.value, experts.value)
+	}
+	// Import and launch both check ordered parts. A late header can
+	// supply counts for a router or bank stored in an earlier part.
+	last := !split || m.Uint("split.no") == parts-1
+	requireActive := last && experts.set && s.architecture == "nemochonk"
+	if groups.value > 1 && (used.set || requireActive) && (used.value == 0 || used.value >= groups.value) {
+		return fmt.Errorf("invalid expert_group_used_count %d for expert_group_count %d", used.value, groups.value)
+	}
+	if s.kind != "adapter" && (split || experts.value > 0) {
+		if err := s.checkExpertTensors(m.tensors); err != nil {
+			return err
+		}
+		if last && experts.set {
+			// Pruned Nemotron layers may each retain a different subset.
+			pruned := s.architecture == "nemotron_h" || s.architecture == "nemotron_h_moe"
+			for layer, shape := range s.expertLayers {
+				if shape.count > experts.value || !pruned && shape.count != experts.value {
+					return fmt.Errorf("%s.ffn has %d experts, incompatible with expert_count %d", layer, shape.count, experts.value)
+				}
+				if routes := s.tables[expertRoutingIndex]; routes != nil && shape.count < routes.low {
+					return fmt.Errorf("%s.ffn has %d experts, below minimum expert_used_count %d", layer, shape.count, routes.low)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+type expertShape struct {
+	count, input, hidden uint64
+}
+
+// Check only native packed banks with a known orientation. Each layer can
+// span files, use a different intermediate width or project the input to a
+// latent space. The router's input dimension need not match the bank's.
+func (s *SplitLayout) checkExpertTensors(tensors []TensorInfo) error {
+	switch s.architecture {
+	case "qwen3moe", "qwen3vlmoe", "qwen3next", "qwen35moe", "qwen4exp", "nemochonk", "muse-spark", "nemotron_h", "nemotron_h_moe":
+	default:
+		return nil
+	}
+	for _, t := range tensors {
+		if len(t.Shape) < 2 || !strings.HasPrefix(t.Name, "blk.") {
+			continue
+		}
+		layer, projection, ok := strings.Cut(t.Name, ".ffn_")
+		if !ok {
+			continue
+		}
+		var shape expertShape
+		switch {
+		case projection == "gate_inp.weight" && len(t.Shape) == 2:
+			shape.count = t.Shape[1]
+		case len(t.Shape) == 3:
+			shape.input, shape.hidden, shape.count = t.Shape[0], t.Shape[1], t.Shape[2]
+			switch projection {
+			case "down_exps.weight":
+				shape.input, shape.hidden = shape.hidden, shape.input
+			case "gate_up_exps.weight":
+				if shape.hidden%2 != 0 {
+					return fmt.Errorf("%s has odd fused gate/up width %d", t.Name, shape.hidden)
+				}
+				shape.hidden /= 2
+			case "gate_exps.weight", "up_exps.weight":
+			default:
+				continue
+			}
+		default:
+			continue
+		}
+		if s.expertLayers == nil {
+			s.expertLayers = make(map[string]expertShape)
+		}
+		if old, found := s.expertLayers[layer]; found {
+			if old.count != shape.count || old.input != 0 && shape.input != 0 && old != shape {
+				return fmt.Errorf("%s conflicts with another expert projection or router in %s", t.Name, layer)
+			}
+			if shape.input == 0 {
+				continue // Keep the projection dimensions when the router arrives last.
+			}
+		}
+		s.expertLayers[layer] = shape
 	}
 	return nil
 }
