@@ -143,13 +143,22 @@ func testImageLocalCopySharedEncoder(t *testing.T, explicit bool) {
 		Job imageJob `json:"job"`
 	}
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &reply))
-	require.Eventually(t, func() bool {
-		service.mu.Lock()
-		defer service.mu.Unlock()
-		return len(service.jobs) > 0 && imageTerminal(service.jobs[0].Status)
-	}, 2*time.Second, 5*time.Millisecond)
+	var job *imageJob
 	service.mu.Lock()
-	job := service.jobs[0]
+	if len(service.jobs) == 1 {
+		job = service.jobs[0]
+	}
+	service.mu.Unlock()
+	require.NotNil(t, job)
+	require.Equal(t, reply.Job.ID, job.ID)
+	// The worker cancels this context under the service lock after setting
+	// the terminal status. Wait for that event, not a two-second I/O target.
+	select {
+	case <-job.ctx.Done():
+	case <-time.After(15 * time.Second):
+		t.Fatal("local import did not finish")
+	}
+	service.mu.Lock()
 	status, errorMessage, modelID := job.Status, job.Error, job.ModelID
 	config := cloneImageConfig(service.config)
 	service.mu.Unlock()
