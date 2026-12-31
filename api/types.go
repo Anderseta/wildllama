@@ -232,8 +232,8 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 }
 
 // Most chat turns are just a standard role and text, in that order.
-// Recognize only the exact unescaped form. Any extension, invalid byte,
-// embedded quote or escape belongs to the standard decoder.
+// Recognize only this exact layout. Extensions and uncommon escape
+// sequences belong to the standard decoder.
 func plainMessage(b []byte) (Message, bool) {
 	const user, assistant, system = `{"role":"user","content":"`, `{"role":"assistant","content":"`, `{"role":"system","content":"`
 	var role string
@@ -252,17 +252,54 @@ func plainMessage(b []byte) (Message, bool) {
 	if !ok {
 		return Message{}, false
 	}
-	var high byte
-	for _, c := range content {
-		if c < 0x20 || c == '"' || c == '\\' {
+	first := plainTextEnd(content)
+	if first != len(content) {
+		if content[first] != '\\' {
 			return Message{}, false
 		}
-		high |= c
+		return escapedPlainMessage(role, content, first)
 	}
-	if high >= utf8.RuneSelf && !utf8.Valid(content) {
+	if !utf8.Valid(content) {
 		return Message{}, false
 	}
 	return Message{Role: role, Content: string(content)}, true
+}
+
+func plainTextEnd(text []byte) int {
+	for i, c := range text {
+		if c < 0x20 || c == '"' || c == '\\' {
+			return i
+		}
+	}
+	return len(text)
+}
+
+// Code and multiline prompts often have hundreds of escaped quotes,
+// tabs and newlines. Check the entire string boundary before allocating
+// so that an extra field can never become part of the message text.
+func escapedPlainMessage(role string, content []byte, first int) (Message, bool) {
+	for i := first; i < len(content); i++ {
+		c := content[i]
+		if c < 0x20 || c == '"' {
+			return Message{}, false
+		}
+		if c == '\\' {
+			i++
+			if i == len(content) || content[i] == 'u' {
+				// Keep encoding/json's treatment of Unicode surrogate pairs.
+				return Message{}, false
+			}
+		}
+	}
+	if !utf8.Valid(content) {
+		return Message{}, false
+	}
+	var scratch [512]byte
+	text, err := jsonparser.Unescape(content, scratch[:])
+	if err != nil {
+		return Message{}, false
+	}
+	return Message{Role: role, Content: string(text)}, true
 }
 
 type ToolCall struct {

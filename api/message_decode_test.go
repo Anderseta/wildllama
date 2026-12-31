@@ -49,6 +49,36 @@ func TestMessagePlainAndFallback(t *testing.T) {
 	}
 }
 
+func TestMessageEscapedReplay(t *testing.T) {
+	type alias Message
+	check := func(wire []byte) {
+		t.Helper()
+		var want alias
+		expected := json.Unmarshal(wire, &want)
+		var got Message
+		err := got.UnmarshalJSON(wire)
+		clear(wire)
+		if expected != nil {
+			if err == nil || err.Error() != expected.Error() {
+				t.Fatalf("decoding error %v, want %v", err, expected)
+			}
+		} else if err != nil || !reflect.DeepEqual(got, Message(want)) {
+			t.Fatalf("unexpected output %+v, %v", got, err)
+		}
+	}
+	for c := range 256 {
+		for _, prefix := range []string{"a", "texto 日\\n", strings.Repeat("x", 513)} {
+			check([]byte(`{"role":"assistant","content":"` + prefix + "\\" + string([]byte{byte(c)}) + `tail"}`))
+		}
+	}
+	for _, suffix := range []string{
+		`\uD801\uDC00`, `\uD801`, `\u0000`, `\`, `\t\n\"\\\b\r\f\/`,
+		`","thinking":"other`, `","content":"replacement`, "\xff", "\x00",
+	} {
+		check([]byte(`{"role":"user","content":"ação\n` + suffix + `"}`))
+	}
+}
+
 func BenchmarkChatPlainReplay(b *testing.B) {
 	for _, tc := range []struct {
 		name, content string
@@ -56,6 +86,7 @@ func BenchmarkChatPlainReplay(b *testing.B) {
 	}{
 		{"token", " mais", 1},
 		{"history", strings.Repeat("Conversa em português. ", 6), 256},
+		{"multiline", strings.Repeat("código: \"texto\"\n\t", 8), 256},
 		{"document", strings.Repeat("Resposta do documento. ", 1<<14), 1},
 		{"code", strings.Repeat("value := \"texto\"\n", 1<<14), 1},
 	} {
