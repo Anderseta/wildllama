@@ -4125,13 +4125,30 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 		return nil, 0, fmt.Errorf("unexpected server status: %s", status)
 	}
 
+	// Single embeddings historically use json.Marshal with HTML escaping.
+	// Borrow the immutable text only when that representation is identical.
+	var span nativePromptSpan
+	if len(media) == 0 && len(input) >= 8192 && nativePlainText(input) &&
+		strings.IndexByte(input, '<') < 0 && strings.IndexByte(input, '>') < 0 && strings.IndexByte(input, '&') < 0 {
+		span.raw = input
+		prompt = ""
+	}
 	data, err := encodeNativeEmbedding(prompt, s.rawEmbeddings)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error marshaling embed data: %w", err)
 	}
 
 	// Use /v1/embeddings (OAI-compatible) to get tokens_evaluated in the response
-	r, err := s.newNativePost(ctx, "/v1/embeddings", bytes.NewBuffer(data))
+	var r nativeRequest
+	if span.raw != "" {
+		body, frameErr := span.frame(data, `"input":""`)
+		if frameErr != nil {
+			return nil, 0, frameErr
+		}
+		r, err = s.newPromptPost(ctx, "/v1/embeddings", body)
+	} else {
+		r, err = s.newNativePost(ctx, "/v1/embeddings", bytes.NewBuffer(data))
+	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("error creating embed request: %w", err)
 	}

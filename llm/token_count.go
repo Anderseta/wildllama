@@ -33,12 +33,17 @@ func borrowNativePrompt(input any) nativePromptSpan {
 		return nativePromptSpan{}
 	}
 	raw := text[lo:hi]
-	if strings.IndexByte(raw, '"') >= 0 || strings.IndexByte(raw, '\\') >= 0 ||
-		hasJSONControl([]byte(raw)) || !utf8.ValidString(raw) ||
-		strings.Contains(raw, "\u2028") || strings.Contains(raw, "\u2029") {
+	if !nativePlainText(raw) {
 		return nativePromptSpan{}
 	}
 	return nativePromptSpan{text[:lo], raw, text[hi:]}
+}
+
+// Matches strings that encoding/json writes unchanged with HTML escaping off.
+func nativePlainText(raw string) bool {
+	return strings.IndexByte(raw, '"') < 0 && strings.IndexByte(raw, '\\') < 0 &&
+		!hasJSONControl([]byte(raw)) && utf8.ValidString(raw) &&
+		!strings.Contains(raw, "\u2028") && !strings.Contains(raw, "\u2029")
 }
 
 func (p nativePromptSpan) frame(options []byte, field string) (nativeCompletionBody, error) {

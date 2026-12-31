@@ -36,11 +36,65 @@ func (s *llamaServerRunner) EmbeddingBatchLimits() (int, int) {
 	return min(max(s.launch.numParallel, 1), maxNativeEmbeddingRows), embeddingBatchSize(s.launch.opts, s.launch.numParallel)
 }
 
+type nativeTokenBatchRequest struct {
+	Contents []string `json:"contents"`
+}
+
+// For a large batch of plain documents the strings are already wire-ready.
+// Encode the small typed header as usual and copy the text just once. Keep
+// the standard encoder for small jobs, escapes and nonstandard inputs.
+func encodeNativeBatch(input any) (*bytes.Buffer, error) {
+	var texts []string
+	switch req := input.(type) {
+	case nativeTokenBatchRequest:
+		texts = req.Contents
+	case nativeEmbeddingRequest:
+		texts, _ = req.Input.([]string)
+	}
+	size := 0
+	for _, text := range texts {
+		size += len(text)
+	}
+	if size < 8192 {
+		return encodeNativeInput(input)
+	}
+	for _, text := range texts {
+		if !nativePlainText(text) {
+			return encodeNativeInput(input)
+		}
+	}
+	var header any = nativeTokenBatchRequest{}
+	if req, ok := input.(nativeEmbeddingRequest); ok {
+		req.Input = nil
+		header = req
+	}
+	frame, err := encodeNativeInput(header)
+	if err != nil {
+		return nil, err
+	}
+	prefix, ok := bytes.CutSuffix(frame.Bytes(), []byte(`null}`))
+	if !ok {
+		return encodeNativeInput(input)
+	}
+	buf := make([]byte, 0, len(prefix)+size+3*len(texts)+2)
+	buf = append(buf, prefix...)
+	buf = append(buf, '[')
+	for i, text := range texts {
+		if i != 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '"')
+		buf = append(buf, text...)
+		buf = append(buf, '"')
+	}
+	return bytes.NewBuffer(append(buf, ']', '}')), nil
+}
+
 func (s *llamaServerRunner) batchJSON(ctx context.Context, route string, input any, decode func(*http.Response) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	data, err := encodeNativeInput(input)
+	data, err := encodeNativeBatch(input)
 	if err != nil {
 		return err
 	}
@@ -69,9 +123,7 @@ func (s *llamaServerRunner) TokenizeBatch(ctx context.Context, inputs []string) 
 		return nil, fmt.Errorf("tokenization batch must contain 1 to 64 strings")
 	}
 	var result [][]int
-	err := s.batchJSON(ctx, "/tokenize", struct {
-		Contents []string `json:"contents"`
-	}{inputs}, func(r *http.Response) error {
+	err := s.batchJSON(ctx, "/tokenize", nativeTokenBatchRequest{inputs}, func(r *http.Response) error {
 		var err error
 		result, err = decodeBatchTokenIDs(r, len(inputs))
 		return err
