@@ -56,6 +56,9 @@ func TestSpacedPromptWriterMatchesToolEncoding(t *testing.T) {
 
 func TestLargeToolHistoryMatchesInlineLayout(t *testing.T) {
 	for _, renderer := range []Renderer{
+		&CogitoRenderer{isThinking: true},
+		&DeepSeek3Renderer{IsThinking: true},
+		&LFM2Renderer{IsThinking: true, useImgTags: true},
 		&Qwen3VLRenderer{isThinking: true, useImgTags: true},
 		&Gemma4Renderer{useImgTags: true},
 		&Gemma4Renderer{useImgTags: true, contentBeforeToolCalls: true},
@@ -86,6 +89,37 @@ func TestLargeToolHistoryMatchesInlineLayout(t *testing.T) {
 	}
 }
 
+func TestCombinedSystemToolPrompts(t *testing.T) {
+	system := strings.Repeat("instruções\n", 512)
+	messages := []api.Message{{Role: "system", Content: system}}
+	tools := []api.Tool{
+		{Type: "function", Function: api.ToolFunction{Name: "read", Description: "ç, <&> \"a:b\" \\"}},
+		{Type: "function", Items: make(chan int)}, // unencodable, keep the original empty entry
+		{Type: "function", Function: api.ToolFunction{Name: "save", Parameters: api.ToolFunctionParameters{Required: []string{"x", "y"}}}},
+	}
+
+	var blocks, schemas []string
+	for _, tool := range tools {
+		data, _ := json.MarshalIndent(tool, "", "    ")
+		blocks = append(blocks, "```json\n"+string(data)+"\n```\n")
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(lfm2ToolSchema(tool))
+		schemas = append(schemas, string(AddJSONSpaces(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))))
+	}
+	got, err := (&CogitoRenderer{isThinking: true}).Render(messages, tools, &api.ThinkValue{Value: true})
+	want := "\n\n" + system + "\n\n\nYou have the following functions available:\n" + strings.Join(blocks, "") + "<｜Assistant｜><think>\n"
+	if err != nil || !strings.HasSuffix(got, want) {
+		t.Fatalf("Cogito combined system and tool layout changed (error %v)", err)
+	}
+	got, err = (&LFM2Renderer{}).Render(messages, tools, nil)
+	want = "<|startoftext|><|im_start|>system\n" + system + "\nList of tools: <|tool_list_start|>[" + strings.Join(schemas, ", ") + "]<|tool_list_end|><|im_end|>\n<|im_start|>assistant\n"
+	if err != nil || got != want {
+		t.Fatalf("LFM2 combined system and tool layout changed (error %v)", err)
+	}
+}
+
 func BenchmarkToolHistoryPayload(b *testing.B) {
 	var messages []api.Message
 	for i := range 16 {
@@ -109,6 +143,11 @@ func BenchmarkToolHistoryPayload(b *testing.B) {
 		ms   []api.Message
 		ts   []api.Tool
 	}{
+		{"Cogito", &CogitoRenderer{}, messages, nil},
+		{"DeepSeek31", &DeepSeek3Renderer{}, messages, nil},
+		{"LFM2", &LFM2Renderer{}, messages, nil},
+		{"CogitoTools", &CogitoRenderer{}, messages[:1], tools},
+		{"LFM2Tools", &LFM2Renderer{}, messages[:1], tools},
 		{"Gemma4", &Gemma4Renderer{}, messages, nil},
 		{"Qwen3VL", &Qwen3VLRenderer{}, messages, nil},
 		{"CoderTools", &Qwen3CoderRenderer{}, messages[:1], tools},

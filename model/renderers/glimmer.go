@@ -1,7 +1,6 @@
 package renderers
 
 import (
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -110,13 +109,6 @@ func glimmerNamespaces(tools []api.Tool) []string {
 	return namespaces
 }
 
-// glimmerJSONEncoder reproduces the Transformers 5.x tojson filter.
-func glimmerJSONEncoder(sb *promptBuilder) *json.Encoder {
-	encoder := json.NewEncoder(&spacedPromptWriter{dst: sb})
-	encoder.SetEscapeHTML(false)
-	return encoder
-}
-
 func writeGlimmerToolDefinitions(sb *promptBuilder, tools []api.Tool, namespaces []string) error {
 	// The template includes empty descriptions, unlike api.ToolFunction.
 	type definition struct {
@@ -125,7 +117,7 @@ func writeGlimmerToolDefinitions(sb *promptBuilder, tools []api.Tool, namespaces
 		Parameters  *api.ToolFunctionParameters `json:"parameters,omitempty"`
 	}
 	sb.WriteString(glimmerToolDefinitionsPrefix)
-	encoder := glimmerJSONEncoder(sb)
+	encoder := newToJSONEncoder(sb)
 	for _, namespace := range namespaces {
 		if err := encoder.Encode(definition{Name: namespace}); err != nil {
 			return err
@@ -273,7 +265,7 @@ func writeGlimmerATEM(sb *promptBuilder, call api.ToolCall) error {
 			sb.writeContent(v)
 		default:
 			if glimmerCompositeValue(value) {
-				if err := glimmerJSONEncoder(sb).Encode(value); err != nil {
+				if err := newToJSONEncoder(sb).Encode(value); err != nil {
 					return err
 				}
 			} else {

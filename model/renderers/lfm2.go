@@ -1,7 +1,6 @@
 package renderers
 
 import (
-	"bytes"
 	"encoding/json"
 	"sort"
 	"strings"
@@ -57,55 +56,16 @@ func lfm2RenderSystemContent(content any) string {
 }
 
 func lfm2JSON(v any) string {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	var sb promptBuilder
+	writeLFM2JSON(&sb, v)
+	return sb.String()
+}
+
+func writeLFM2JSON(sb *promptBuilder, v any) {
+	if err := newToJSONEncoder(sb).Encode(v); err != nil {
 		fallback, _ := json.Marshal(v)
-		return string(fallback)
+		sb.Write(fallback)
 	}
-
-	encoded := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
-
-	// HF `tojson` defaults to `json.dumps(..., separators=None)`, which inserts
-	// a space after commas and colons.
-	var out strings.Builder
-	out.Grow(len(encoded) + len(encoded)/8)
-
-	inString := false
-	escaped := false
-	for i, b := range encoded {
-		out.WriteByte(b)
-
-		if inString {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if b == '\\' {
-				escaped = true
-				continue
-			}
-			if b == '"' {
-				inString = false
-			}
-			continue
-		}
-
-		if b == '"' {
-			inString = true
-			continue
-		}
-
-		if (b == ':' || b == ',') && i+1 < len(encoded) {
-			next := encoded[i+1]
-			if next != ' ' && next != '\n' && next != '\r' && next != '\t' {
-				out.WriteByte(' ')
-			}
-		}
-	}
-
-	return out.String()
 }
 
 func lfm2ImagePlaceholder(useImgTags bool) string {
@@ -158,12 +118,8 @@ func lfm2ToolSchema(tool api.Tool) any {
 	return tool.Function
 }
 
-func lfm2ToolCallArgument(v any) string {
-	return lfm2JSON(v)
-}
-
 func lfm2RenderToolCalls(calls []api.ToolCall) string {
-	var sb strings.Builder
+	var sb promptBuilder
 
 	sb.WriteString(lfm2ToolCallStartTag)
 	sb.WriteString("[")
@@ -188,7 +144,7 @@ func lfm2RenderToolCalls(calls []api.ToolCall) string {
 			value, _ := tc.Function.Arguments.Get(key)
 			sb.WriteString(key)
 			sb.WriteString("=")
-			sb.WriteString(lfm2ToolCallArgument(value))
+			writeLFM2JSON(&sb, value)
 		}
 
 		sb.WriteString(")")
@@ -223,7 +179,7 @@ func (r *LFM2Renderer) renderMessageContent(message api.Message, imageOffset int
 }
 
 func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkValue *api.ThinkValue) (string, error) {
-	var sb strings.Builder
+	var sb promptBuilder
 
 	// Follow Liquid tool-use formatting for LFM2 tool wrappers.
 	sb.WriteString(lfm2BOSToken)
@@ -236,28 +192,24 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 		startIdx = 1
 	}
 
-	// Append tools to first system content
-	if len(tools) > 0 {
-		if firstSystemContent != "" {
-			firstSystemContent += "\n"
-		}
-		firstSystemContent += "List of tools: "
-		firstSystemContent += lfm2ToolListStartTag
-		firstSystemContent += "["
-		for i, tool := range tools {
-			firstSystemContent += lfm2JSON(lfm2ToolSchema(tool))
-			if i < len(tools)-1 {
-				firstSystemContent += ", "
-			}
-		}
-		firstSystemContent += "]"
-		firstSystemContent += lfm2ToolListEndTag
-	}
-
-	// Output first system block if it has content
-	if firstSystemContent != "" {
+	// Write the combined system block once, without copying the preceding
+	// instructions and tool schemas for every function.
+	if firstSystemContent != "" || len(tools) > 0 {
 		sb.WriteString("<|im_start|>system\n")
-		sb.WriteString(firstSystemContent)
+		sb.writeContent(firstSystemContent)
+		if len(tools) > 0 {
+			if firstSystemContent != "" {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString("List of tools: " + lfm2ToolListStartTag + "[")
+			for i, tool := range tools {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				writeLFM2JSON(&sb, lfm2ToolSchema(tool))
+			}
+			sb.WriteString("]" + lfm2ToolListEndTag)
+		}
 		sb.WriteString("<|im_end|>\n")
 	}
 
@@ -313,10 +265,12 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 			}
 		}
 		if message.Role == "tool" && !strings.Contains(content, lfm2ToolResponseStartTag) {
-			content = lfm2ToolResponseStartTag + content + lfm2ToolResponseEndTag
+			sb.WriteString(lfm2ToolResponseStartTag)
+			sb.writeContent(content)
+			sb.WriteString(lfm2ToolResponseEndTag)
+		} else {
+			sb.writeContent(content)
 		}
-
-		sb.WriteString(content)
 		if !prefill {
 			sb.WriteString("<|im_end|>\n")
 		}

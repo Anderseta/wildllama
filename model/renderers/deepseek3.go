@@ -24,28 +24,24 @@ func (r *DeepSeek3Renderer) LeadingBOS() string {
 }
 
 func (r *DeepSeek3Renderer) Render(messages []api.Message, tools []api.Tool, thinkValue *api.ThinkValue) (string, error) {
-	var sb strings.Builder
+	var sb promptBuilder
 
 	// thinking is enabled: model must support it AND user must request it
 	thinking := r.IsThinking && (thinkValue != nil && thinkValue.Bool())
 
 	// extract system messages first
-	var systemPrompt strings.Builder
+	sb.WriteString(r.LeadingBOS())
 	isFirstSystemPrompt := true
 
 	for _, message := range messages {
 		if message.Role == "system" {
-			if isFirstSystemPrompt {
-				systemPrompt.WriteString(message.Content)
-				isFirstSystemPrompt = false
-			} else {
-				systemPrompt.WriteString("\n\n" + message.Content)
+			if !isFirstSystemPrompt {
+				sb.WriteString("\n\n")
 			}
+			sb.writeContent(message.Content)
+			isFirstSystemPrompt = false
 		}
 	}
-
-	sb.WriteString("<｜begin▁of▁sentence｜>")
-	sb.WriteString(systemPrompt.String())
 
 	// tool definitions
 	if len(tools) > 0 {
@@ -53,12 +49,15 @@ func (r *DeepSeek3Renderer) Render(messages []api.Message, tools []api.Tool, thi
 
 		for _, tool := range tools {
 			sb.WriteString("\n### " + tool.Function.Name)
-			sb.WriteString("\nDescription: " + tool.Function.Description)
+			sb.WriteString("\nDescription: ")
+			sb.writeContent(tool.Function.Description)
 
 			// parameters as JSON
 			parametersJSON, err := json.Marshal(tool.Function.Parameters)
 			if err == nil {
-				sb.WriteString("\n\nParameters: " + string(parametersJSON) + "\n")
+				sb.WriteString("\n\nParameters: ")
+				sb.Write(parametersJSON)
+				sb.WriteByte('\n')
 			}
 		}
 
@@ -89,7 +88,8 @@ func (r *DeepSeek3Renderer) Render(messages []api.Message, tools []api.Tool, thi
 		case "user":
 			isTool = false
 			isLastUser = true
-			sb.WriteString("<｜User｜>" + message.Content)
+			sb.WriteString("<｜User｜>")
+			sb.writeContent(message.Content)
 
 		case "assistant":
 			if len(message.ToolCalls) > 0 {
@@ -99,16 +99,14 @@ func (r *DeepSeek3Renderer) Render(messages []api.Message, tools []api.Tool, thi
 				isLastUser = false
 				isTool = false
 
-				if message.Content != "" {
-					sb.WriteString(message.Content)
-				}
+				sb.writeContent(message.Content)
 
 				sb.WriteString("<｜tool▁calls▁begin｜>")
 				for _, toolCall := range message.ToolCalls {
 					sb.WriteString("<｜tool▁call▁begin｜>" + toolCall.Function.Name + "<｜tool▁sep｜>")
 
 					argsJSON, _ := json.Marshal(toolCall.Function.Arguments)
-					sb.WriteString(string(argsJSON))
+					sb.Write(argsJSON)
 					sb.WriteString("<｜tool▁call▁end｜>")
 				}
 				sb.WriteString("<｜tool▁calls▁end｜><｜end▁of▁sentence｜>")
@@ -128,24 +126,22 @@ func (r *DeepSeek3Renderer) Render(messages []api.Message, tools []api.Tool, thi
 				isLastUser = false
 
 				content := message.Content
-				if isTool {
-					sb.WriteString(content + "<｜end▁of▁sentence｜>")
-					isTool = false
-				} else {
-					if strings.Contains(content, "</think>") {
-						parts := strings.SplitN(content, "</think>", 2)
-						if len(parts) > 1 {
-							content = parts[1]
-						}
+				if !isTool {
+					if _, answer, ok := strings.Cut(content, "</think>"); ok {
+						content = answer
 					}
-					sb.WriteString(content + "<｜end▁of▁sentence｜>")
 				}
+				sb.writeContent(content)
+				sb.WriteString("<｜end▁of▁sentence｜>")
+				isTool = false
 			}
 
 		case "tool":
 			isLastUser = false
 			isTool = true
-			sb.WriteString("<｜tool▁output▁begin｜>" + message.Content + "<｜tool▁output▁end｜>")
+			sb.WriteString("<｜tool▁output▁begin｜>")
+			sb.writeContent(message.Content)
+			sb.WriteString("<｜tool▁output▁end｜>")
 		}
 	}
 

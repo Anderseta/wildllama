@@ -2,7 +2,6 @@ package renderers
 
 import (
 	"encoding/json"
-	"strings"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
@@ -17,9 +16,9 @@ func (r *CogitoRenderer) LeadingBOS() string {
 }
 
 func (r *CogitoRenderer) Render(messages []api.Message, tools []api.Tool, thinkValue *api.ThinkValue) (string, error) {
-	var sb strings.Builder
+	var sb promptBuilder
 
-	defaultPrompt := "You are Cogito, an AI assistant created by Deep Cogito, which is an AI research lab based in San Francisco."
+	const defaultPrompt = "You are Cogito, an AI assistant created by Deep Cogito, which is an AI research lab based in San Francisco."
 
 	// thinking is enabled: model must support it AND user must request it (true)
 	enableThinking := r.isThinking && (thinkValue != nil && thinkValue.Bool())
@@ -34,33 +33,32 @@ func (r *CogitoRenderer) Render(messages []api.Message, tools []api.Tool, thinkV
 		conversationMessages = messages
 	}
 
-	var finalSystemPrompt string
+	sb.WriteString(r.LeadingBOS())
 	if enableThinking {
-		finalSystemPrompt = "Enable deep thinking subroutine.\n\n" + defaultPrompt
-		if systemPrompt != "" {
-			finalSystemPrompt += "\n\n" + systemPrompt + "\n\n"
-		}
-	} else {
-		finalSystemPrompt = defaultPrompt
-		if systemPrompt != "" {
-			finalSystemPrompt += "\n\n" + systemPrompt
+		sb.WriteString("Enable deep thinking subroutine.\n\n")
+	}
+	sb.WriteString(defaultPrompt)
+	if systemPrompt != "" {
+		sb.WriteString("\n\n")
+		sb.writeContent(systemPrompt)
+		if enableThinking {
+			sb.WriteString("\n\n")
 		}
 	}
 
 	if len(tools) > 0 {
-		if finalSystemPrompt != "" {
-			finalSystemPrompt += "\nYou have the following functions available:\n"
-		} else {
-			finalSystemPrompt = "You have the following functions available:\n"
-		}
-
-		for _, tool := range tools {
-			toolJSON, _ := json.MarshalIndent(tool, "", "    ") // TODO(gguo): double check json format
-			finalSystemPrompt += "```json\n" + string(toolJSON) + "\n```\n"
+		sb.WriteString("\nYou have the following functions available:\n")
+		enc := json.NewEncoder(&sb)
+		enc.SetIndent("", "    ")
+		for i := range tools {
+			sb.WriteString("```json\n")
+			// Encode supplies the newline. Preserve an empty block on error.
+			if err := enc.Encode(&tools[i]); err != nil {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString("```\n")
 		}
 	}
-
-	sb.WriteString("<｜begin▁of▁sentence｜>" + finalSystemPrompt)
 
 	outputsOpen := false
 	isLastUser := false
@@ -69,15 +67,15 @@ func (r *CogitoRenderer) Render(messages []api.Message, tools []api.Tool, thinkV
 		switch message.Role {
 		case "user":
 			isLastUser = true
-			sb.WriteString("<｜User｜>" + message.Content + "<｜Assistant｜>")
+			sb.WriteString("<｜User｜>")
+			sb.writeContent(message.Content)
+			sb.WriteString("<｜Assistant｜>")
 
 		case "assistant":
 			isLastUser = false
 
 			if len(message.ToolCalls) > 0 {
-				if message.Content != "" {
-					sb.WriteString(message.Content)
-				}
+				sb.writeContent(message.Content)
 
 				sb.WriteString("<｜tool▁calls▁begin｜>")
 
@@ -85,7 +83,9 @@ func (r *CogitoRenderer) Render(messages []api.Message, tools []api.Tool, thinkV
 					sb.WriteString("<｜tool▁call▁begin｜>function<｜tool▁sep｜>" + toolCall.Function.Name)
 
 					argsJSON, _ := json.Marshal(toolCall.Function.Arguments)
-					sb.WriteString("\n```json\n" + string(argsJSON) + "\n```")
+					sb.WriteString("\n```json\n")
+					sb.Write(argsJSON)
+					sb.WriteString("\n```")
 					sb.WriteString("<｜tool▁call▁end｜>")
 
 					if j < len(message.ToolCalls)-1 {
@@ -95,7 +95,8 @@ func (r *CogitoRenderer) Render(messages []api.Message, tools []api.Tool, thinkV
 
 				sb.WriteString("<｜tool▁calls▁end｜><｜end▁of▁sentence｜>")
 			} else {
-				sb.WriteString(message.Content + "<｜end▁of▁sentence｜>")
+				sb.writeContent(message.Content)
+				sb.WriteString("<｜end▁of▁sentence｜>")
 			}
 
 		case "tool":
@@ -106,7 +107,9 @@ func (r *CogitoRenderer) Render(messages []api.Message, tools []api.Tool, thinkV
 				outputsOpen = true
 			}
 
-			sb.WriteString("<｜tool▁output▁begin｜>" + message.Content + "<｜tool▁output▁end｜>")
+			sb.WriteString("<｜tool▁output▁begin｜>")
+			sb.writeContent(message.Content)
+			sb.WriteString("<｜tool▁output▁end｜>")
 
 			hasNextTool := i+1 < len(conversationMessages) && conversationMessages[i+1].Role == "tool"
 			if hasNextTool {

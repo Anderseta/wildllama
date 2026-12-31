@@ -55,6 +55,14 @@ func (w *spacedPromptWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+// newToJSONEncoder reproduces the Transformers 5.x tojson filter used by
+// Glimmer and LFM2. Qwen schemas keep the default HTML escaping.
+func newToJSONEncoder(sb *promptBuilder) *json.Encoder {
+	encoder := json.NewEncoder(&spacedPromptWriter{dst: sb})
+	encoder.SetEscapeHTML(false)
+	return encoder
+}
+
 func writeQwenToolSchemas(sb *promptBuilder, tools []api.Tool) {
 	enc := json.NewEncoder(&spacedPromptWriter{dst: sb})
 	for i := range tools {
