@@ -217,46 +217,112 @@ func checkStrictInputBudget(ctx context.Context, window, size int) error {
 	return nil
 }
 
+// Tool arguments can carry entire patches even when message.Content is
+// empty. Inspect only ordinary JSON values, never run a custom marshaler
+// or allocate a second copy of the patch just to choose a probe.
+type promptArgumentSize struct {
+	bytes     int64
+	remaining int
+	visit     func(string, any) bool
+}
+
+func (s *promptArgumentSize) add(v any, depth int) {
+	s.remaining--
+	if depth > 4 {
+		return
+	}
+	switch x := v.(type) {
+	case string:
+		s.bytes += int64(len(x))
+	case []any:
+		for _, item := range x {
+			if s.remaining == 0 {
+				return
+			}
+			s.add(item, depth+1)
+		}
+	case map[string]any:
+		for _, item := range x {
+			if s.remaining == 0 {
+				return
+			}
+			s.add(item, depth+1)
+		}
+	}
+}
+
+// Reuse one ordered-map visitor for the entire search. Text-only histories
+// and tools with no arguments need no scratch allocation.
+type promptSizer struct{ args *promptArgumentSize }
+
+// A call and its results are indivisible. Several medium payloads in one
+// group can therefore dominate even when no single message does.
+func (s *promptSizer) groupWeight(messages []api.Message) int64 {
+	var size int64
+	if s.args != nil {
+		s.args.bytes, s.args.remaining = 0, 257
+	}
+	for i := range messages {
+		msg := &messages[i]
+		if promptInstruction(msg.Role) {
+			continue
+		}
+		size += int64(len(msg.Content)) + 48 // role and delimiters
+		for j := range msg.ToolCalls {
+			values := &msg.ToolCalls[j].Function.Arguments
+			if values.Len() == 0 {
+				continue
+			}
+			if s.args == nil {
+				args := &promptArgumentSize{remaining: 257}
+				args.visit = func(_ string, v any) bool {
+					args.add(v, 0)
+					return args.remaining != 0
+				}
+				s.args = args
+			}
+			if s.args.remaining == 0 {
+				break
+			}
+			values.All()(s.args.visit)
+		}
+	}
+	// Discard partial totals to keep hints independent of map iteration order.
+	if s.args != nil && s.args.remaining > 0 {
+		size += s.args.bytes
+	}
+	return size
+}
+
 // A pasted file or a large tool result can account for most of a chat.
 // Interpolating by turn count alone then repeatedly sends the same file to
 // the tokenizer. Use text length only to choose a probe, never as a token
 // count. The two exact counts must still bracket the earliest fitting cut.
 func promptProbeHints(messages []api.Message, starts []int, low, high int) (dominant int, weights []int64) {
-	if high-low < 32 {
+	if high-low < 5 {
 		return -1, nil
 	}
-	begin, end := starts[low], starts[high]
 	var total, largest int64
 	var index int
-	for i := begin; i < end; i++ {
-		if promptInstruction(messages[i].Role) {
-			continue // pinned instructions contribute equally to both counts
-		}
-		size := int64(len(messages[i].Content))
-		total += size + 48 // allow for the role and delimiters of short turns
+	var sizer promptSizer
+	for i := low; i < high; i++ {
+		size := sizer.groupWeight(messages[starts[i]:starts[i+1]])
+		total += size
 		if size > largest {
 			largest, index = size, i
 		}
 	}
 	if largest >= 16<<10 && largest >= total-total/4 {
-		// A tool result may not be a legal cut. Find its group, including
-		// the assistant call, rather than probing the result in isolation.
-		return low + sort.Search(high-low, func(i int) bool { return starts[low+i] > index }) - 1, nil
+		return index, nil
 	}
 	// Several large results separated by short turns skew interpolation by
 	// turn count. Index cumulative bytes at legal cuts only for skewed inputs.
-	if largest < 4096 || total < 32<<10 || largest < 4*(total/int64(high-low)) || high > 65536 {
+	if high-low < 32 || largest < 4096 || total < 32<<10 || largest < 4*(total/int64(high-low)) || high > 65536 {
 		return -1, nil
 	}
 	weights = make([]int64, high+1)
 	for group := low; group < high; group++ {
-		weight := weights[group]
-		for i := starts[group]; i < starts[group+1]; i++ {
-			if !promptInstruction(messages[i].Role) {
-				weight += int64(len(messages[i].Content)) + 48
-			}
-		}
-		weights[group+1] = weight
+		weights[group+1] = weights[group] + sizer.groupWeight(messages[starts[group]:starts[group+1]])
 	}
 	return -1, weights
 }
