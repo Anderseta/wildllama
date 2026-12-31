@@ -2448,25 +2448,27 @@ type llamaServerCompletionResponse struct {
 	CompletionProbabilities []llamaServerTokenProb     `json:"completion_probabilities"`
 }
 
+type nativeToolCallDelta struct {
+	Error    *nativeReplyError `json:"error"`
+	Index    *int              `json:"index"`
+	ID       string            `json:"id"`
+	Type     string            `json:"type"`
+	Function struct {
+		Error     *nativeReplyError       `json:"error"`
+		Name      string                  `json:"name"`
+		Arguments nativeToolArgumentDelta `json:"arguments"`
+	} `json:"function"`
+}
+
 type llamaServerChatChoice struct {
 	Index   int               `json:"index"`
 	Error   *nativeReplyError `json:"error"`
 	Message *struct{}         `json:"message"` // non-streaming response
 	Delta   struct {
-		Error            *nativeReplyError `json:"error"`
-		Content          string            `json:"content"`
-		ReasoningContent string            `json:"reasoning_content"`
-		ToolCalls        []struct {
-			Error    *nativeReplyError `json:"error"`
-			Index    *int              `json:"index"`
-			ID       string            `json:"id"`
-			Type     string            `json:"type"`
-			Function struct {
-				Error     *nativeReplyError       `json:"error"`
-				Name      string                  `json:"name"`
-				Arguments nativeToolArgumentDelta `json:"arguments"`
-			} `json:"function"`
-		} `json:"tool_calls"`
+		Error            *nativeReplyError     `json:"error"`
+		Content          string                `json:"content"`
+		ReasoningContent string                `json:"reasoning_content"`
+		ToolCalls        []nativeToolCallDelta `json:"tool_calls"`
 	} `json:"delta"`
 	FinishReason *string `json:"finish_reason"`
 	Logprobs     struct {

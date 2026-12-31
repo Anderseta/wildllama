@@ -11,6 +11,10 @@ import (
 type nativeChatEvent struct {
 	llamaServerChatResponse
 	text nativeTokenText
+	// Tool continuations are consumed by the accumulator before the next
+	// frame. Only the assembled calls can reach a callback.
+	tool      [1]nativeToolCallDelta
+	toolIndex int
 }
 
 type nativeCompletionEvent struct {
@@ -41,7 +45,7 @@ func (t *nativeTokenText) copyToken(text []byte) string {
 
 // The native server repeats the same envelope for every ordinary text token.
 // Match the entire compact form emitted by server_task_result_cmpl_partial.
-// Leave Unicode escapes, extra fields (including errors and logprobs), tools,
+// Leave Unicode escapes, extra fields (including errors and logprobs), tool headers,
 // progress, terminal events and other runner versions to encoding/json.
 type nativeTokenFrame []byte
 
@@ -144,11 +148,28 @@ func (r *nativeChatEvent) DecodeCompactEvent(event []byte) bool {
 		return false
 	}
 	thinking := f.take(`"reasoning_content":`)
+	toolIndex := -1
 	if !thinking && !f.take(`"content":`) {
-		return false
+		// server_chat_msg_diff_to_json_oaicompat emits just the index
+		// and arguments for each token following the function header.
+		if !f.take(`"tool_calls":[{"index":`) {
+			return false
+		}
+		start := f
+		if !f.number() || len(start)-len(f) > 9 {
+			return false // larger indices need encoding/json's overflow checks
+		}
+		toolIndex = 0
+		for _, digit := range start[:len(start)-len(f)] {
+			toolIndex = toolIndex*10 + int(digit-'0')
+		}
+		if !f.take(`,"function":{"arguments":`) {
+			return false
+		}
 	}
 	text := f.text(r.text.scratch[:])
-	if text == nil || !f.take(`}}],"created":`) || !f.number() ||
+	if text == nil || toolIndex >= 0 && !f.take(`}}]`) ||
+		!f.take(`}}],"created":`) || !f.number() ||
 		!f.take(`,"id":`) || f.text(nil) == nil ||
 		!f.take(`,"model":`) || f.text(nil) == nil ||
 		!f.take(`,"system_fingerprint":`) || f.text(nil) == nil ||
@@ -156,7 +177,12 @@ func (r *nativeChatEvent) DecodeCompactEvent(event []byte) bool {
 		return false
 	}
 	r.Choices = append(r.Choices[:0], llamaServerChatChoice{})
-	if thinking {
+	if toolIndex >= 0 {
+		r.toolIndex = toolIndex
+		r.tool[0] = nativeToolCallDelta{Index: &r.toolIndex}
+		r.tool[0].Function.Arguments.text = r.text.copyToken(text)
+		r.Choices[0].Delta.ToolCalls = r.tool[:]
+	} else if thinking {
 		r.Choices[0].Delta.ReasoningContent = r.text.copyToken(text)
 	} else {
 		r.Choices[0].Delta.Content = r.text.copyToken(text)

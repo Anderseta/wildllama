@@ -13,6 +13,7 @@ import (
 const (
 	compactCompletionFixture = `{"index":0,"content":"olá 文","tokens":[56],"stop":false,"id_slot":0,"tokens_predicted":128,"tokens_evaluated":12}`
 	compactChatFixture       = `{"choices":[{"finish_reason":null,"index":0,"delta":{"content":"olá 文"}}],"created":1795000000,"id":"chatcmpl-f","model":"fixture","system_fingerprint":"b1234","object":"chat.completion.chunk"}`
+	compactToolFixture       = `{"choices":[{"finish_reason":null,"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"olá 文"}}]}}],"created":1795000000,"id":"chatcmpl-f","model":"fixture","system_fingerprint":"b1234","object":"chat.completion.chunk"}`
 )
 
 func TestNativeTokenFrameParity(t *testing.T) {
@@ -47,7 +48,7 @@ func TestNativeTokenFrameParity(t *testing.T) {
 			t.Fatalf("frame %q changed result: got %+v (%v), want %+v (%v)", s, got, err, want, refErr)
 		}
 	}
-	for _, frame := range []string{compactCompletionFixture, compactChatFixture, strings.Replace(compactChatFixture, "content", "reasoning_content", 1)} {
+	for _, frame := range []string{compactCompletionFixture, compactChatFixture, compactToolFixture, strings.Replace(compactChatFixture, "content", "reasoning_content", 1)} {
 		check(frame, true)
 		check(strings.Replace(frame, "olá 文", "", 1), true)
 		for _, token := range []string{`"hi\n\"!"`, `"é\/\t\r\b\f\\文"`, `"\\u\\n"`, `"` + strings.Repeat(`\n`, 64) + `"`} {
@@ -66,6 +67,11 @@ func TestNativeTokenFrameParity(t *testing.T) {
 	for _, counter := range []string{"00", "01", "1.0", "1e2", "-1", "1x", "", "𝟘"} {
 		check(strings.Replace(compactCompletionFixture, "56", counter, 1), false)
 		check(strings.Replace(compactChatFixture, "1795000000", counter, 1), false)
+		check(strings.Replace(compactToolFixture, `0,"function"`, counter+`,"function"`, 1), false)
+	}
+	check(strings.Replace(compactToolFixture, `0,"function"`, `18,"function"`, 1), true)
+	for _, extra := range []string{`null,`, `18446744073709551616,`, `0,"id":"start",`, `0,"type":"unknown",`, `0,"error":"bad",`, `0},{"index":1,`} {
+		check(strings.Replace(compactToolFixture, `0,"function"`, extra+`"function"`, 1), false)
 	}
 	check(strings.Replace(compactChatFixture, "fixture", `m\"x`, 1), false)
 	check(strings.Replace(compactChatFixture, "null", `"stop"`, 1), false)
@@ -156,6 +162,7 @@ func BenchmarkNativeTokenEventDecode(b *testing.B) {
 	for _, tc := range []struct{ name, frame string }{
 		{"completion", compactCompletionFixture}, {"chat", compactChatFixture},
 		{"chat-code", strings.Replace(compactChatFixture, "olá 文", `\n    \"x\" =`, 1)},
+		{"tool-arguments", strings.Replace(compactToolFixture, "olá 文", `\\n    \\\"x\\\" =`, 1)},
 	} {
 		body := strings.Repeat("data: "+tc.frame+"\n\n", 1024)
 		for _, mode := range []string{"json", "compact"} {
