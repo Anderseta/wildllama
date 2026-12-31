@@ -23,6 +23,35 @@ func BenchmarkStreamWithUnusedTools(b *testing.B) {
 	}
 }
 
+func BenchmarkNamedTools(b *testing.B) {
+	catalog := []api.Tool{{Function: api.ToolFunction{Name: "write_file"}}}
+	for _, n := range []int{1, 8, 64} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			var input strings.Builder
+			input.WriteString(`<tool_call>{"name":"write_file","arguments":{"path":"test.go"`)
+			for i := range n {
+				fmt.Fprintf(&input, `,"line%d":%d`, i, i)
+			}
+			input.WriteString(`}}</tool_call>`)
+			stream := input.String()
+			b.ReportAllocs()
+			for b.Loop() {
+				p := NewParserWithTag(catalog, "<tool_call>")
+				total := 0
+				for i := 0; i < len(stream); i += 16 {
+					calls, _ := p.Add(stream[i:min(i+16, len(stream))])
+					for j := range calls {
+						total += calls[j].Function.Arguments.Len()
+					}
+				}
+				if total != n+1 {
+					b.Fatal(total)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkStreamToolArguments(b *testing.B) {
 	catalog := []api.Tool{{Function: api.ToolFunction{Name: "write_file"}}, {Function: api.ToolFunction{Name: "list_files"}}, {Function: api.ToolFunction{Name: "read_file"}}}
 	for _, lines := range []int{1, 128, 512} {

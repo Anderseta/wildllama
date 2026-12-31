@@ -878,6 +878,44 @@ func TestInterruptedToolBatchAtEverySplit(t *testing.T) {
 	}
 }
 
+func TestStreamToolArgumentOrder(t *testing.T) {
+	catalog := []api.Tool{{Function: api.ToolFunction{Name: "write_file"}}}
+	const args = `{"z":"a,}[:\"\\","line":9007199254740993,"a":[1,false,null]}`
+	for _, call := range []string{
+		`{"name":"write_file","arguments":` + args + `}`,
+		`{ "parameters" : ` + args + ` , "name" : "write_file" }`,
+	} {
+		for _, tag := range []string{"{", "[", "<tool_call>"} {
+			input := call
+			if tag == "[" {
+				input = "[" + call + "]"
+			} else if tag != "{" {
+				input = tag + call + "</tool_call>"
+			}
+			for i := 0; i <= len(input); i++ {
+				p := NewParserWithTag(catalog, tag)
+				a, first := p.Add(input[:i])
+				b, last := p.Add(input[i:])
+				calls := append(a, b...)
+				if len(calls) != 1 || calls[0].Function.Name != "write_file" || calls[0].Function.Arguments.String() != args || first+last != "" {
+					t.Fatalf("%s split=%d calls=%+v text=%q", tag, i, calls, first+last)
+				}
+			}
+		}
+	}
+}
+
+func TestStreamNamedObjectFallback(t *testing.T) {
+	catalog := []api.Tool{{Function: api.ToolFunction{Name: "read"}}}
+	for _, input := range []string{`{"name":"read","arguments":{},"name":"write"}`, `{"name":"read","arguments":{"a":1},}`, `{"name":"read","arguments":{"a":1} {}}`, `{"name":"read","arguments":{},"extra":{broken}}`} {
+		p := NewParserWithTag(catalog, "{")
+		calls, text := p.Add(input)
+		if len(calls) != 0 || text+p.Content() != input {
+			t.Fatalf("invalid object %s emitted %+v, %q", input, calls, text+p.Content())
+		}
+	}
+}
+
 func TestToolIntegerPrecision(t *testing.T) {
 	catalog := []api.Tool{{Function: api.ToolFunction{Name: "lookup"}}}
 	for _, data := range []string{

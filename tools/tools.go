@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"text/template"
 
@@ -154,6 +155,15 @@ func (p *Parser) findTag() (int, bool) {
 func (p *Parser) parseToolCall() *api.ToolCall {
 	// Every supported argument form requires a complete JSON object. Wait for
 	// it before looking up tool names in a potentially long, partial argument.
+	if p.object.data == nil {
+		if !p.object.advance(p.buffer, '{', '}', true) {
+			return nil
+		}
+		body := p.buffer[p.object.start:p.object.next]
+		if tool, args := p.namedObject(body); tool != nil {
+			return p.completeCall(tool, args, p.object.next-1)
+		}
+	}
 	data := p.object.decodeObject(p.buffer)
 	if data == nil {
 		return nil
@@ -178,7 +188,10 @@ func (p *Parser) parseToolCall() *api.ToolCall {
 	for k, v := range argsMap {
 		args.Set(k, v)
 	}
+	return p.completeCall(tool, args, end)
+}
 
+func (p *Parser) completeCall(tool *api.Tool, args api.ToolCallFunctionArguments, end int) *api.ToolCall {
 	tc := &api.ToolCall{
 		Function: api.ToolCallFunction{
 			Name:      tool.Function.Name,
@@ -191,6 +204,63 @@ func (p *Parser) parseToolCall() *api.ToolCall {
 	p.buffer = p.buffer[end:]
 	p.object, p.ending = jsonSpan{}, jsonSpan{}
 	return tc
+}
+
+// The common two-field call can decode its arguments straight into the
+// ordered result. Going through two maps both copies the entire object and
+// randomizes the order of keys on replay. Leave nested function envelopes,
+// escaped names and additional fields to the general decoder.
+func (p *Parser) namedObject(body []byte) (*api.Tool, api.ToolCallFunctionArguments) {
+	var empty api.ToolCallFunctionArguments
+	// advance has already identified the opening and closing braces.
+	fields := bytes.Trim(body[1:len(body)-1], " \t\r\n")
+	// Split only at the outer separator. The other field is a plain name,
+	// so any commas inside the object or its strings stay in the argument.
+	var nameField, argField []byte
+	if bytes.HasPrefix(fields, []byte(`"name"`)) {
+		nameField, argField, _ = bytes.Cut(fields, []byte(","))
+	} else if i := bytes.LastIndexByte(fields, ','); i >= 0 {
+		argField, nameField = fields[:i], fields[i+1:]
+	} else {
+		return nil, empty
+	}
+	nameKey, name, ok := bytes.Cut(nameField, []byte(":"))
+	if !ok || !bytes.Equal(bytes.Trim(nameKey, " \t\r\n"), []byte(`"name"`)) {
+		return nil, empty
+	}
+	name = bytes.Trim(name, " \t\r\n")
+	if len(name) < 3 || name[0] != '"' || name[len(name)-1] != '"' {
+		return nil, empty
+	}
+	name = name[1 : len(name)-1]
+	for _, c := range name {
+		if c < ' ' || c >= 0x80 || c == '"' || c == '\\' {
+			return nil, empty
+		}
+	}
+	key, raw, ok := bytes.Cut(argField, []byte(":"))
+	key = bytes.Trim(key, " \t\r\n")
+	if !ok || !bytes.Equal(key, []byte(`"arguments"`)) && !bytes.Equal(key, []byte(`"parameters"`)) {
+		return nil, empty
+	}
+	raw = bytes.Trim(raw, " \t\r\n")
+	if len(raw) < 2 || raw[0] != '{' || raw[len(raw)-1] != '}' {
+		return nil, empty
+	}
+	// Preserve encoding/json's nesting limit, which includes the envelope.
+	if len(raw) >= 20000 && bytes.Count(raw, []byte("{"))+bytes.Count(raw, []byte("[")) >= 10000 && !json.Valid(body) {
+		return nil, empty
+	}
+	for i := range p.tools {
+		if string(name) == p.tools[i].Function.Name {
+			var args api.ToolCallFunctionArguments
+			if args.UnmarshalJSON(raw) == nil {
+				return &p.tools[i], args
+			}
+			break
+		}
+	}
+	return nil, empty
 }
 
 // A tool mentioned in an argument or in the next call must not override
