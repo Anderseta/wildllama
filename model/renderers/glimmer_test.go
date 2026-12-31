@@ -207,6 +207,40 @@ func TestGlimmerLongToolHistory(t *testing.T) {
 	}
 }
 
+func TestGlimmerSystemReasoningMatchesTemplate(t *testing.T) {
+	for _, input := range []string{
+		"", "Reasoning effort: medium.", "Reasoning Effort", "REASONING EFFORT",
+		"reasoning effort. ReASonING StReNgTh.", "ReaSONing effort", "rEASonİng strength",
+		"reaſoning strength", "reasoning streasoning strength", "\xffr", "R",
+		"effort without a label", strings.Repeat("instruções\n", 256) + "reasoning strength",
+	} {
+		want := glimmerSystemReasoningReplacer.Replace(input)
+		has := strings.Contains(strings.ToLower(want), "reasoning strength")
+		got := glimmerNormalizeSystemReasoning(input)
+		if got != want || glimmerHasSystemReasoning(got) != has {
+			t.Fatalf("system %q: got %q, want %q (has strength: %t)", input, got, want, has)
+		}
+	}
+}
+
+func BenchmarkGlimmerSystemPrompt(b *testing.B) {
+	r := &GlimmerRenderer{}
+	for _, tc := range []struct{ name, prefix string }{
+		{"default", ""}, {"explicit", "Reasoning strength: high.\n"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			system := tc.prefix + strings.Repeat("Read the requested files. Preserve os dados do usuário.\n", 1024)
+			messages := []api.Message{{Role: "system", Content: system}, {Role: "user", Content: "Review."}}
+			b.ReportAllocs()
+			for b.Loop() {
+				if prompt, err := r.Render(messages, nil, nil); err != nil || len(prompt) < len(system) {
+					b.Fatal("missing prompt", err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkGlimmerRender(b *testing.B) {
 	r := GlimmerRenderer{useImgTags: true, currentDate: glimmerRefCurrentDate}
 	tools := make([]api.Tool, 32)

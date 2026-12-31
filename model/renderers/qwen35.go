@@ -91,6 +91,37 @@ func qwenVisionContent(message api.Message, offset int, useImgTags bool) (string
 	return content.String(), offset
 }
 
+// Histories of short turns otherwise repeatedly grow and copy the inline
+// buffer. Long payloads already have their own spans in promptBuilder.
+func growQwenHistory(sb *promptBuilder, messages []api.Message, alwaysThinkBlock bool) {
+	if len(messages) <= 2 {
+		return
+	}
+	size := len(imStartTag + "assistant\n<think>\n\n</think>\n\n")
+	for i := range messages {
+		m := &messages[i]
+		if i == 0 && m.Role == "system" {
+			continue // already written
+		}
+		switch m.Role {
+		case "user", "assistant", "system":
+			size += len(imStartTag) + len(m.Role) + len(imEndTag) + 2
+			if m.Role == "assistant" && alwaysThinkBlock {
+				size += len("<think>\n\n</think>\n\n") + inlinePromptBytes(m.Thinking)
+			}
+		case "tool":
+			size += len("\n<tool_response>\n\n</tool_response>")
+			if i == 0 || messages[i-1].Role != "tool" {
+				size += len(imStartTag + "user" + imEndTag + "\n")
+			}
+		default:
+			continue
+		}
+		size += inlinePromptBytes(m.Content)
+	}
+	sb.Grow(size)
+}
+
 func splitQwen35ReasoningContent(content, messageThinking string, isThinking, extractTaggedReasoning bool) (reasoning string, remaining string) {
 	if isThinking && messageThinking != "" {
 		return strings.TrimSpace(messageThinking), content
@@ -256,7 +287,7 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 		systemContent = strings.TrimSpace(systemContent)
 		if r.variant != qwen35Renderer38 || systemContent != "" || reasoningInstructions != "" {
 			size := len(imStartTag+"system\n"+imEndTag+"\n") + len(reasoningInstructions) + inlinePromptBytes(systemContent) + len(replyPrefix)
-			if len(messages) > 1 && messages[1].Role == "user" {
+			if len(messages) == 2 && messages[1].Role == "user" {
 				size += len(imStartTag+"user\n"+imEndTag+"\n") + inlinePromptBytes(messages[1].Content)
 			}
 			sb.Grow(size)
@@ -272,10 +303,11 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 		}
 	} else if reasoningInstructions != "" {
 		sb.WriteString(imStartTag + "system\n" + reasoningInstructions + imEndTag + "\n")
-	} else if len(messages) > 0 && messages[0].Role == "user" {
+	} else if len(messages) > 0 && len(messages) <= 2 && messages[0].Role == "user" {
 		sb.Grow(len(imStartTag+"user\n"+imEndTag+"\n") + inlinePromptBytes(messages[0].Content) + len(replyPrefix))
 	}
 
+	growQwenHistory(&sb, messages, r.alwaysRenderAssistantThinkBlock)
 	imageOffset := 0
 	for i, message := range messages {
 		content, nextImageOffset := qwenVisionContent(message, imageOffset, r.useImgTags)

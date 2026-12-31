@@ -63,6 +63,7 @@ func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think
 		}
 	}
 
+	growQwenHistory(&sb, messages, false)
 	var toolArgs *json.Encoder
 	imageOffset := 0
 	for i, message := range messages {

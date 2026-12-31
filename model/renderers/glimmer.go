@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
@@ -82,11 +83,33 @@ var glimmerSystemReasoningReplacer = strings.NewReplacer(
 )
 
 func glimmerNormalizeSystemReasoning(content string) string {
+	// The general replacer builds a copy even when none of its rules apply.
+	if !strings.Contains(content, " effort") && !strings.Contains(content, " Effort") && !strings.Contains(content, " EFFORT") {
+		return content
+	}
 	return glimmerSystemReasoningReplacer.Replace(content)
 }
 
 func glimmerHasSystemReasoning(content string) bool {
-	return strings.Contains(strings.ToLower(content), "reasoning strength")
+	// Match the template's lowercase substring check without allocating a
+	// lowercase copy of the whole system prompt. EqualFold differs for e.g. İ.
+	const marker = "reasoning strength"
+	for start, r := range content {
+		if r != 'r' && r != 'R' {
+			continue
+		}
+		i := 1
+		for _, next := range content[start+1:] {
+			if unicode.ToLower(next) != rune(marker[i]) {
+				break
+			}
+			i++
+			if i == len(marker) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func glimmerNamespace(name string) string {

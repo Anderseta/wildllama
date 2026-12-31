@@ -110,6 +110,50 @@ func TestQwen3CoderIgnoresSystemTurnsInToolGroupsAndPrefill(t *testing.T) {
 	}
 }
 
+func TestQwenConversationLayout(t *testing.T) {
+	for _, r := range []Renderer{&Qwen35Renderer{}, newQwen38Renderer(), &Qwen3VLRenderer{}} {
+		msgs := []api.Message{{Role: "system", Content: "rules"}}
+		var want strings.Builder
+		want.WriteString("<|im_start|>system\nrules<|im_end|>\n")
+		for range 32 {
+			msgs = append(msgs, api.Message{Role: "user", Content: "pergunta"}, api.Message{Role: "assistant", Content: "resposta"})
+			want.WriteString("<|im_start|>user\npergunta<|im_end|>\n<|im_start|>assistant\n")
+			if q, ok := r.(*Qwen35Renderer); ok && q.alwaysRenderAssistantThinkBlock {
+				want.WriteString("<think>\n\n</think>\n\n")
+			}
+			want.WriteString("resposta<|im_end|>\n")
+		}
+		msgs = append(msgs, api.Message{Role: "assistant", Content: "prefix"})
+		want.WriteString("<|im_start|>assistant\n")
+		if q, ok := r.(*Qwen35Renderer); ok && q.alwaysRenderAssistantThinkBlock {
+			want.WriteString("<think>\n\n</think>\n\n")
+		}
+		want.WriteString("prefix")
+		if got, err := r.Render(msgs, nil, &api.ThinkValue{Value: false}); err != nil || got != want.String() {
+			t.Fatalf("%T: conversation layout changed (err=%v)", r, err)
+		}
+	}
+}
+
+func BenchmarkQwenConversation(b *testing.B) {
+	messages := []api.Message{{Role: "system", Content: "Answer in Portuguese."}}
+	for range 128 {
+		messages = append(messages, api.Message{Role: "user", Content: "Qual é o próximo passo?"},
+			api.Message{Role: "assistant", Content: strings.Repeat("Revise os resultados dos testes.\n", 16)})
+	}
+	for _, model := range []string{"qwen3.5", "qwen3.8", "qwen3-vl-instruct"} {
+		b.Run(model, func(b *testing.B) {
+			r := rendererForName(model)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := r.Render(messages, nil, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkQwenHistory(b *testing.B) {
 	transcript := []api.Message{{Role: "system", Content: "Answer in Portuguese."}}
 	toolOutput := strings.Repeat("resultado da ferramenta\n", 512)
