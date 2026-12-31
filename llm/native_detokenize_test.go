@@ -25,6 +25,46 @@ func TestNativeDetokenizeWire(t *testing.T) {
 	}
 }
 
+func TestNativeDetokenizeDecimalBoundaries(t *testing.T) {
+	// Exercise the leading and zero-padded groups independently, including
+	// transitions to values that require the general integer formatter.
+	ids := []int{math.MinInt, -9, 0, 9, 10, 99, 100, 999, 1000, 999999, 1000000, math.MaxInt}
+	for i := range 1000 {
+		ids = append(ids, i, i*1000, i*1000+7, i*1000+99, i*1000+999, 1000+i, 99000+i, 999000+i)
+	}
+	want, err := json.Marshal(map[string][]int{"tokens": ids})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := encodeNativeDetokenize(ids); !bytes.Equal(got, want) {
+		t.Fatal("changed token IDs in /detokenize request")
+	}
+}
+
+func BenchmarkNativeDetokenizeWire(b *testing.B) {
+	for _, tc := range []struct {
+		name         string
+		count, vocab int
+	}{
+		{"short", 16, 256},
+		{"32k-vocab", 8192, 32000},
+		{"256k-vocab", 32768, 256000},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ids := make([]int, tc.count)
+			for i := range ids {
+				ids[i] = i * 7919 % tc.vocab
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if len(encodeNativeDetokenize(ids)) == 0 {
+					b.Fatal("empty request")
+				}
+			}
+		})
+	}
+}
+
 func TestNativeDetokenizeText(t *testing.T) {
 	for _, body := range []string{
 		`{"content":""}`, `{"content":"x\t\\\n\"Olá\""}`, `{"content":"\u1234\uD800"}`, `{"content":"a","content":"b"}`,
@@ -46,6 +86,26 @@ func TestNativeDetokenizeText(t *testing.T) {
 		r := &llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(body)}}
 		if _, err := r.Detokenize(t.Context(), nil); err == nil {
 			t.Errorf("accepted %q", body)
+		}
+	}
+}
+
+func TestNativeReplyLongTextValidation(t *testing.T) {
+	for _, n := range []int{4095, 4096, 4103} {
+		raw := []byte(strings.Repeat(" ", n))
+		copy(raw[16:], "Português 日本語 👋")
+		for i := range 16 {
+			for _, pos := range []int{i, n - 1 - i} {
+				for c := range 128 {
+					raw[pos] = byte(c)
+					text, ok := nativeReplyText(raw)
+					want := c >= ' ' && c != '"' && c != '\\'
+					if ok != want || ok && text != string(raw) {
+						t.Fatalf("n=%d offset=%d byte=%#x accepted=%t", n, pos, c, ok)
+					}
+				}
+				raw[pos] = ' '
+			}
 		}
 	}
 }

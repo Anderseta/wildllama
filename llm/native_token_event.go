@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bytes"
+	"encoding/binary"
 	"strings"
 	"unicode/utf8"
 
@@ -29,6 +30,14 @@ func nativeReplyString(body []byte, prefix string) (string, bool) {
 func nativeReplyText(raw []byte) (string, bool) {
 	if !utf8.Valid(raw) {
 		return "", false
+	}
+	// Long prose commonly has no escapes. Check the JSON delimiters and
+	// controls in blocks before copying it into the caller's string.
+	if len(raw) >= 4096 && bytes.IndexByte(raw, '\\') < 0 {
+		if bytes.IndexByte(raw, '"') >= 0 || hasJSONControl(raw) {
+			return "", false
+		}
+		return string(raw), true
 	}
 	var out strings.Builder
 	start := 0
@@ -60,6 +69,25 @@ func nativeReplyText(raw []byte) (string, bool) {
 	}
 	out.Write(raw[start:])
 	return out.String(), true
+}
+
+func hasJSONControl(raw []byte) bool {
+	for len(raw) >= 8 {
+		// Subtracting a space sets the high bit of the first byte below
+		// 0x20. Ignore original high bits (UTF-8). A borrow to the next
+		// byte is possible only when a control has already been found.
+		x := binary.LittleEndian.Uint64(raw)
+		if (x-0x2020202020202020)&^x&0x8080808080808080 != 0 {
+			return true
+		}
+		raw = raw[8:]
+	}
+	for _, c := range raw {
+		if c < ' ' {
+			return true
+		}
+	}
+	return false
 }
 
 var nativeSimpleEscapes = [256]byte{

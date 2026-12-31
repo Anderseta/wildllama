@@ -4578,6 +4578,38 @@ func (s *llamaServerRunner) Tokenize(ctx context.Context, content string) ([]int
 	return s.tokenize(ctx, content, false)
 }
 
+// Native vocabularies usually use at most six decimal digits. Keep 000
+// through 999 so each ID needs at most two groups, including zero padding.
+var tokenDecimals = func() [1000][3]byte {
+	var table [1000][3]byte
+	for i := range table {
+		table[i] = [3]byte{'0' + byte(i/100), '0' + byte(i/10%10), '0' + byte(i%10)}
+	}
+	return table
+}()
+
+func appendTokenID(dst []byte, id int) []byte {
+	if uint(id) >= 1_000_000 {
+		return strconv.AppendInt(dst, int64(id), 10)
+	}
+	lead := id
+	if id >= 1000 {
+		lead = id / 1000
+	}
+	d := tokenDecimals[lead]
+	if lead >= 100 {
+		dst = append(dst, d[0], d[1], d[2])
+	} else if lead >= 10 {
+		dst = append(dst, d[1], d[2])
+	} else {
+		dst = append(dst, d[2])
+	}
+	if id >= 1000 {
+		dst = append(dst, tokenDecimals[id%1000][:]...)
+	}
+	return dst
+}
+
 // Avoid reflecting over every integer and copying the full token prefix
 // again for long generate contexts and truncated embedding inputs.
 func encodeNativeDetokenize(tokens []int) []byte {
@@ -4591,7 +4623,7 @@ func encodeNativeDetokenize(tokens []int) []byte {
 		if i > 0 {
 			out = append(out, ',')
 		}
-		out = strconv.AppendInt(out, int64(token), 10)
+		out = appendTokenID(out, token)
 	}
 	return append(out, ']', '}')
 }
