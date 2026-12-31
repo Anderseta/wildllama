@@ -93,6 +93,30 @@ Run `go test -run '^$' -bench
 operations. The embedding fixture counts calls and encodes synthetic media
 without executing a model.
 
+## Reuse across catalog scans and text requests
+
+* [Segmented eviction](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/mem_cache/evict_policy.py#L121-L138)
+  gives reused immutable GGUF headers priority over entries read once during
+  catalog scans. The protected entries share at most 16 slots and 2 MiB of
+  the existing 32-slot, 4 MiB budget. Priority expires after 64 cold
+  admissions. Every hit still checks all shards. This cache holds no weights.
+* [Segmented template rendering](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/parser/glm53_chat_template.py#L309-L448)
+  inspired direct writes of GLM, Laguna, Poolside and Nemotron history.
+  Each renderer still decides which previous reasoning and tools to include.
+* [Separating request metadata from the payload](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/managers/scheduler_components/request_frame.py#L75-L130)
+  lets native tokenization and completion borrow the middle of a prompt of
+  at least 8 KiB. The edges are escaped separately. A middle that needs JSON
+  escapes or contains invalid UTF-8 uses the original encoder for the request.
+* [Specialized streaming deltas](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/entrypoints/openai/sse_utils.py#L62-L130)
+  inspired a bounded buffer for plain native NDJSON chat and generation
+  updates. Escaped text, metrics, tools and final messages continue through
+  the standard encoder. Each update is still flushed immediately.
+
+Measure these CPU operations with `go test -run '^$' -bench
+'BlobCacheCatalogScan|BlobCacheWorkingSet|SegmentedToolHistory|NativePromptBody|StreamTextDeltas'
+-benchmem ./fs/gguf ./model/renderers ./llm ./server`. They exclude model
+inference and network transport.
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
