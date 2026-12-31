@@ -489,6 +489,35 @@ func TestReadExpertShardsBeyondReservation(t *testing.T) {
 	}
 }
 
+func TestShardNamesAcrossTableGrowth(t *testing.T) {
+	// Omit the total so the middle shard forces the descriptor table to grow.
+	part := func(index, first, count int) string {
+		tensors := make([]*gguftest.Tensor, count)
+		for i := range tensors {
+			tensors[i] = &gguftest.Tensor{
+				Name: fmt.Sprintf("blk.%05d.attn_q.weight", first+i),
+				Type: gguf.TensorTypeF32, Shape: []uint64{1},
+			}
+		}
+		return writeMetadataFixture(t, gguftest.KV{
+			"general.architecture": "llama", "split.no": uint16(index), "split.count": uint16(3),
+		}, tensors)
+	}
+	first := part(0, 0, 128)
+	middle := part(1, 128, 257)
+	if m, err := gguf.ReadModel(first, 1, middle, part(2, 385, 1)); err != nil || m.Tensors().Len() != 386 {
+		t.Fatalf("unique names after growth: %v", err)
+	}
+	// A duplicate at local position zero must still match either earlier file.
+	for _, duplicate := range []int{0, 127, 128, 384} {
+		_, err := gguf.ReadModel(first, 1, middle, part(2, duplicate, 1))
+		want := fmt.Sprintf("duplicate tensor \"blk.%05d.attn_q.weight\"", duplicate)
+		if !errors.Is(err, gguf.ErrUnsupported) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("duplicate %d after growth: %v", duplicate, err)
+		}
+	}
+}
+
 func BenchmarkExpertPrefix(b *testing.B) {
 	paths := expertShardFixture(b, 1, 2048)
 	m, err := gguf.ReadModel(paths[0], 1)

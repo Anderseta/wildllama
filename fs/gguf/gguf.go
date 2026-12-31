@@ -824,15 +824,24 @@ const tensorIndexThreshold = 128
 
 func (f *File) indexCompleteTable() {
 	items := f.tensors.values
-	if len(items) > maxInt()/2 || uint64(len(items)) > 1<<32-1 {
+	if !f.fullIndex.extend(items, 0, len(items)) {
 		f.indexLazyTable()
-		return
 	}
-	idx := &f.fullIndex
-	idx.seed = maphash.MakeSeed()
-	idx.mask = 1<<bits.Len(uint(len(items))) - 1
-	idx.slots = make([]uint32, 2*len(items))
-	for i := range items {
+}
+
+// Descriptor numbers survive relocation of the combined shard table. Only
+// rehash the prefix when the slot count or the fingerprint mask must grow.
+func (idx *tensorNameIndex) extend(items []TensorInfo, start, capacity int) bool {
+	if capacity > maxInt()/2 || uint64(capacity) > 1<<32-1 {
+		return false
+	}
+	if len(items) > len(idx.slots)/2 {
+		idx.seed = maphash.MakeSeed()
+		idx.mask = 1<<bits.Len(uint(capacity)) - 1
+		idx.slots = make([]uint32, 2*capacity)
+		start = 0
+	}
+	for i := start; i < len(items); i++ {
 		name := items[i].Name
 		pos, tag := idx.slot(items, name)
 		if idx.slots[pos] == 0 {
@@ -841,6 +850,7 @@ func (f *File) indexCompleteTable() {
 			idx.duplicate = i
 		}
 	}
+	return true
 }
 
 // Unchecked lookup can precede the end of the table. Use a growable

@@ -60,9 +60,23 @@ func ReadFileMetadata(path string, maxArraySize int) (*Metadata, error) {
 // part into the tail of the final table, keeping offsets local to that part.
 type shardScan struct {
 	reader *bufferedReader
+	index  tensorNameIndex
 	names  map[string]struct{}
 	items  []TensorInfo
 	total  uint64
+}
+
+func (s *shardScan) indexNames(start int) {
+	if s.names != nil || s.index.extend(s.items, start, cap(s.items)) {
+		return
+	}
+	// Beyond the compact index range, seed the fallback set with the
+	// already validated prefix. Validation inserts the current part.
+	s.index = tensorNameIndex{}
+	s.names = make(map[string]struct{}, len(s.items))
+	for i := range start {
+		s.names[s.items[i].Name] = struct{}{}
+	}
 }
 
 func readFileMetadata(path string, maxArraySize int, shards *shardScan) (_ *Metadata, err error) {
@@ -141,22 +155,19 @@ func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, me
 		return nil, fmt.Errorf("%w negative file size", ErrUnsupported)
 	}
 	m.fileInfo = info
-	var names map[string]struct{}
 	var items []TensorInfo
 	total := f.tensors.count
 	capacity := f.tensorCapacity(info.Size())
 	if shards != nil {
-		shards.reader = f.reader
-		if shards.names == nil {
+		if shards.reader == nil {
 			// split.tensors.count is a hint, not a trusted allocation size.
 			// Limit even a well-formed hint to the usual descriptor budget.
 			if total, ok := m.ExactKeyValue("split.tensors.count").nonnegativeUint(); ok && capacity > 0 {
 				capacity = max(capacity, int(min(total, 4096)))
 				shards.total = total
 			}
-			shards.names = make(map[string]struct{}, capacity)
 		}
-		names = shards.names
+		shards.reader = f.reader
 		items, total = shards.items, shards.total
 	}
 	// Append directly to the combined table, even when a single shard is
@@ -185,12 +196,12 @@ func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, me
 	// The file is private to this call. Its fully parsed table remains valid
 	// after Close and can be owned directly by Metadata.
 	m.tensors = f.tensors.values
-	m.tensorBytes, m.parameterCount, err = f.validateTensorTable(info.Size(), names)
-	if err != nil {
-		return nil, err
-	}
 	if shards != nil {
 		shards.items = items
+	}
+	m.tensorBytes, m.parameterCount, err = f.validateTensorTable(info.Size(), shards)
+	if err != nil {
+		return nil, err
 	}
 	// Standalone models bypass shard grouping. Check both routing metadata
 	// and the packed expert descriptors before memory planning.
@@ -206,14 +217,21 @@ func readMetadataFromFile(file *os.File, maxArraySize int, shards *shardScan, me
 // Native GGUF requires each tensor to start immediately after the previous
 // aligned payload. Names are unique across shards, offsets restart per file.
 // Padding after the last tensor is optional and never counts as weight data.
-func (f *File) validateTensorTable(fileSize int64, names map[string]struct{}) (uint64, uint64, error) {
-	// Single-file validation can reuse its uniqueness check for all later
-	// named reads. Shard scans still need their cross-file set.
-	if names == nil && len(f.tensors.values) >= tensorIndexThreshold {
-		f.indexOnce.Do(f.indexCompleteTable)
-	}
-	if names == nil && f.fullIndex.slots == nil && len(f.tensorIndex) != len(f.tensors.values) {
-		names = make(map[string]struct{}, len(f.tensors.values))
+func (f *File) validateTensorTable(fileSize int64, shards *shardScan) (uint64, uint64, error) {
+	var names map[string]struct{}
+	index, start := &f.fullIndex, 0
+	if shards != nil {
+		start = len(shards.items) - len(f.tensors.values)
+		shards.indexNames(start)
+		index, names = &shards.index, shards.names
+	} else {
+		// Single-file validation can reuse its uniqueness check for later named reads.
+		if len(f.tensors.values) >= tensorIndexThreshold {
+			f.indexOnce.Do(f.indexCompleteTable)
+		}
+		if f.fullIndex.slots == nil && len(f.tensorIndex) != len(f.tensors.values) {
+			names = make(map[string]struct{}, len(f.tensors.values))
+		}
 	}
 	var next, tensorBytes, parameterCount uint64
 	mask := f.dataAlignment - 1
@@ -224,7 +242,7 @@ func (f *File) validateTensorTable(fileSize int64, names map[string]struct{}) (u
 			if len(names) == before {
 				return 0, 0, fmt.Errorf("%w GGUF contains duplicate tensor %q", ErrUnsupported, tensor.Name)
 			}
-		} else if i > 0 && i == f.fullIndex.duplicate {
+		} else if index.duplicate != 0 && start+i == index.duplicate {
 			return 0, 0, fmt.Errorf("%w GGUF contains duplicate tensor %q", ErrUnsupported, tensor.Name)
 		}
 		if tensor.Offset != next {
