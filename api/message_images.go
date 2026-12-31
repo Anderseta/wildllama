@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"encoding/base64"
+
+	"github.com/ollama/ollama/internal/jsontext"
 )
 
 // The outer decoder has already scanned the entire request. Decode inline
@@ -44,7 +46,7 @@ func imageTurn(b []byte) (Message, bool) {
 		}
 		images = append(images, data)
 	}
-	text, err := replayText(b[:end])
+	text, err := jsontext.Unescape(b[:end])
 	if err != nil {
 		return Message{}, false
 	}

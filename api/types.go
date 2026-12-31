@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/jsontext"
 	"github.com/ollama/ollama/internal/orderedmap"
 	"github.com/ollama/ollama/types/model"
 )
@@ -308,17 +309,17 @@ func replayStringTurn(b []byte) (Message, bool) {
 	keys := string(name) + string(id)
 	m.ToolName, m.ToolCallID = keys[:len(name)], keys[len(name):]
 	var err error
-	if m.Content, err = replayText(content); err != nil {
+	if m.Content, err = jsontext.Unescape(content); err != nil {
 		return Message{}, false
 	}
-	if m.Thinking, err = replayText(thinking); err != nil {
+	if m.Thinking, err = jsontext.Unescape(thinking); err != nil {
 		return Message{}, false
 	}
 	return m, true
 }
 
 // Return the first unescaped quote or end of input, and reject text
-// outside the escape set that replayText supports.
+// outside the escape set that jsontext.Unescape supports.
 func replayStringEnd(b []byte, first int) int {
 	for i := first; i < len(b); i++ {
 		switch b[i] {
@@ -335,7 +336,7 @@ func replayStringEnd(b []byte, first int) int {
 			switch b[i] {
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 			case 'u':
-				if _, ok := replayHTMLByte(b[i+1:]); !ok {
+				if _, ok := jsontext.HTMLByte(b[i+1:]); !ok {
 					return -1
 				}
 				i += 4
@@ -418,80 +419,11 @@ func escapedPlainMessage(role string, content []byte, first int) (Message, bool)
 	if replayStringEnd(content, first) != len(content) {
 		return Message{}, false
 	}
-	text, err := replayText(content)
+	text, err := jsontext.Unescape(content)
 	if err != nil {
 		return Message{}, false
 	}
 	return Message{Role: role, Content: text}, true
-}
-
-// encoding/json escapes these ASCII characters even in ordinary code.
-// Leave other Unicode escapes, including surrogate pairs, to encoding/json.
-func replayHTMLByte(hex []byte) (byte, bool) {
-	if len(hex) >= 4 {
-		switch string(hex[:4]) {
-		case "003c", "003C":
-			return '<', true
-		case "003e", "003E":
-			return '>', true
-		case "0026":
-			return '&', true
-		}
-	}
-	return 0, false
-}
-
-// Both callers supply a checked string body with only common escapes.
-// Decode large patches directly into owned storage instead of allocating
-// a full scratch buffer and then copying the whole document into a string.
-func replayText(raw []byte) (string, error) {
-	if len(raw) == 0 {
-		return "", nil
-	}
-	if len(raw) <= 512 {
-		var scratch [512]byte
-		text, err := jsonparser.Unescape(raw, scratch[:])
-		return string(text), err
-	}
-	i := bytes.IndexByte(raw, '\\')
-	if i < 0 {
-		return string(raw), nil
-	}
-	var out strings.Builder
-	out.Grow(len(raw))
-	for i >= 0 {
-		if i+1 == len(raw) {
-			return "", jsonparser.MalformedStringEscapeError
-		}
-		out.Write(raw[:i])
-		switch c := raw[i+1]; c {
-		case '"', '/', '\\':
-			out.WriteByte(c)
-		case 'b':
-			out.WriteByte('\b')
-		case 'f':
-			out.WriteByte('\f')
-		case 'n':
-			out.WriteByte('\n')
-		case 'r':
-			out.WriteByte('\r')
-		case 't':
-			out.WriteByte('\t')
-		case 'u':
-			b, ok := replayHTMLByte(raw[i+2:])
-			if !ok {
-				return "", jsonparser.MalformedStringEscapeError
-			}
-			out.WriteByte(b)
-			i += 4
-		default:
-			return "", jsonparser.MalformedStringEscapeError
-		}
-		raw = raw[i+2:]
-		i = bytes.IndexByte(raw, '\\')
-	}
-	out.Write(raw)
-	return out.String(), nil
 }
 
 type ToolCall struct {
@@ -625,7 +557,7 @@ func replayToolArguments(data []byte) (*orderedmap.Map[string, any], bool) {
 	if start := bytes.Index(data, []byte(`\u`)); start >= 0 {
 		for i := start; i+1 < len(data); i++ {
 			if data[i] == '\\' && data[i+1] == 'u' {
-				if _, ok := replayHTMLByte(data[i+2:]); !ok {
+				if _, ok := jsontext.HTMLByte(data[i+2:]); !ok {
 					return nil, false
 				}
 				i += 5
@@ -657,7 +589,7 @@ func replayToolArguments(data []byte) (*orderedmap.Map[string, any], bool) {
 func replayToolValue(raw []byte, kind jsonparser.ValueType, depth int) (any, error) {
 	switch kind {
 	case jsonparser.String:
-		return replayText(raw)
+		return jsontext.Unescape(raw)
 	case jsonparser.Number:
 		// Short unsigned integer literals fit exactly in binary64. Avoid an
 		// owned json.Number for common offsets, counts and timeouts. Signed

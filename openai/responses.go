@@ -12,6 +12,7 @@ import (
 	"github.com/buger/jsonparser"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/jsontext"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -100,7 +101,7 @@ func (m *ResponsesInputMessage) decode(aux responsesMessageFields) error {
 		next.Content = content
 	default:
 		var text string
-		if err := json.Unmarshal(aux.Content, &text); err != nil {
+		if err := jsontext.DecodeString(aux.Content, &text); err != nil {
 			return fmt.Errorf("content must be a string or array: %w", err)
 		}
 		next.Content = []ResponsesContent{ResponsesTextContent{Type: "input_text", Text: text}}
@@ -232,7 +233,7 @@ func (o *ResponsesFunctionCallOutput) decode(aux responsesOutputFields) error {
 	}
 
 	if aux.Output[0] != '[' {
-		if err := json.Unmarshal(aux.Output, &next.Output); err != nil {
+		if err := jsontext.DecodeString(aux.Output, &next.Output); err != nil {
 			return fmt.Errorf("output must be a string or array: %w", err)
 		}
 		*o = next
@@ -495,7 +496,7 @@ func (r *ResponsesInput) UnmarshalJSON(data []byte) error {
 // second object decode nor a temporary RawMessage copy. Borrowed fields
 // are consumed synchronously. Only decoded values leave this function.
 func decodeResponsesHistoryItem(data []byte) (ResponsesInputItem, error) {
-	var typ, role, id, name, namespace, callID, content, output []byte
+	var typ, role, id, name, namespace, callID, content, output, arguments []byte
 	err := jsonparser.ObjectEach(data, func(key, value []byte, kind jsonparser.ValueType, end int) error {
 		raw := value
 		if kind == jsonparser.String {
@@ -516,6 +517,12 @@ func decodeResponsesHistoryItem(data []byte) (ResponsesInputItem, error) {
 			field = &namespace
 		case bytes.EqualFold(key, []byte("call_id")):
 			field = &callID
+		case bytes.EqualFold(key, []byte("arguments")):
+			if kind != jsonparser.String {
+				return jsonparser.UnknownValueTypeError
+			}
+			arguments = raw
+			return nil
 		case bytes.EqualFold(key, []byte("content")):
 			content = raw
 			return nil
@@ -538,6 +545,14 @@ func decodeResponsesHistoryItem(data []byte) (ResponsesInputItem, error) {
 	}
 	itemType := string(typ)
 	switch {
+	case itemType == "function_call":
+		call := ResponsesFunctionCall{ID: string(id), Type: itemType, CallID: string(callID), Name: string(name), Namespace: string(namespace)}
+		if arguments != nil {
+			if err := jsontext.DecodeString(arguments, &call.Arguments); err != nil {
+				return nil, err
+			}
+		}
+		return call, nil
 	case itemType == "message" || (itemType == "" && len(role) != 0):
 		msg := responsesMessageFields{Type: itemType, Role: string(role), Content: content}
 		var item ResponsesInputMessage
@@ -682,9 +697,9 @@ type ResponsesRequest struct {
 }
 
 // Estimate the transcript size without reserving a full message for each
-// parallel tool call, reasoning summary or web search metadata item.
-func responsesMessageCapacity(r ResponsesRequest) int {
-	count := 0
+// parallel tool call, reasoning summary or web search metadata item. Note
+// whether there are search results while we already have each item's type.
+func responsesHistorySize(r ResponsesRequest) (count int, discovered bool) {
 	if r.Instructions != "" {
 		count++
 	}
@@ -702,22 +717,42 @@ func responsesMessageCapacity(r ResponsesRequest) int {
 		case ResponsesInputMessage:
 			assistant = v.Role == "assistant"
 			count++
-		case ResponsesAgentMessageInput, ResponsesFunctionCallOutput, ResponsesToolSearchOutput:
+		case ResponsesToolSearchOutput:
+			discovered = true
+			assistant = false
+			count++
+		case ResponsesAgentMessageInput, ResponsesFunctionCallOutput:
 			assistant = false
 			count++
 		}
 	}
-	return count
+	return count, discovered
+}
+
+// Only look ahead at the first call in a group. Reserve a bounded number
+// of adjacent parallel calls and let append handle interleaved items.
+func parallelCallCapacity(items []ResponsesInputItem) int {
+	n := 1
+	for n < len(items) && n < 256 {
+		switch items[n].(type) {
+		case ResponsesFunctionCall, ResponsesToolSearchCall:
+			n++
+		default:
+			return n
+		}
+	}
+	return n
 }
 
 // FromResponsesRequest converts a ResponsesRequest to api.ChatRequest.
 // An optional thinking descriptor preserves model-defined effort names for rendering.
 func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api.ChatRequest, error) {
 	var messages []api.Message
-	var availableTools []ResponsesTool
-	if count := responsesMessageCapacity(r); count > 0 {
+	count, discovered := responsesHistorySize(r)
+	if count > 0 {
 		messages = make([]api.Message, 0, count)
 	}
+	availableTools := r.Tools
 
 	// Add instructions as system message if present
 	if r.Instructions != "" {
@@ -754,11 +789,14 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 		messages = append(messages, msg)
 		attached = len(reasoning)
 	}
-	appendToolCall := func(call api.ToolCall) {
+	appendToolCall := func(i int, call api.ToolCall) {
 		if len(messages) == 0 || messages[len(messages)-1].Role != "assistant" {
 			appendMessage(api.Message{Role: "assistant"})
 		}
 		last := &messages[len(messages)-1]
+		if last.ToolCalls == nil {
+			last.ToolCalls = make([]api.ToolCall, 0, parallelCallCapacity(r.Input.Items[i:]))
+		}
 		last.ToolCalls = append(last.ToolCalls, call)
 		attached = len(reasoning)
 	}
@@ -847,9 +885,10 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 				}
 			}
 			namespace, name := v.Namespace, v.Name
-			if namespace == "" {
-				if availableTools == nil {
+			if namespace == "" && (discovered || len(availableTools) != 0) && replayNameNeedsCatalog(name) {
+				if discovered {
 					availableTools = responsesRequestTools(r)
+					discovered = false
 				}
 				if matchedNamespace, matchedName := responsesToolCallName(availableTools, name); matchedNamespace != "" {
 					namespace, name = matchedNamespace, matchedName
@@ -863,7 +902,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 				},
 			}
 
-			appendToolCall(toolCall)
+			appendToolCall(i, toolCall)
 		case ResponsesFunctionCallOutput:
 			content := v.Output
 			var images []api.ImageData
@@ -885,7 +924,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 			}
 			appendMessage(message)
 		case ResponsesToolSearchCall:
-			appendToolCall(api.ToolCall{
+			appendToolCall(i, api.ToolCall{
 				ID: v.CallID,
 				Function: api.ToolCallFunction{
 					Name:      "tool_search",
@@ -1103,6 +1142,22 @@ func qualifyNamespaceToolName(namespace, member string) string {
 		return namespace + member
 	}
 	return namespace + "." + member
+}
+
+// A replay needs only the native name. An exact native alias already
+// round-trips by definition. Only the explicit "." and ":" forms can
+// change it. Skip loading all deferred tool schemas for ordinary names.
+func replayNameNeedsCatalog(name string) bool {
+	if strings.IndexByte(name, ':') >= 0 {
+		return true
+	}
+	ns, member, dotted := strings.Cut(name, ".")
+	if !dotted {
+		return false
+	}
+	// Multiple splits can match overlapping namespaces. A single split
+	// changes spelling for an empty, underscored or prequalified member.
+	return member == "" || member[0] == '_' || strings.IndexByte(member, '.') >= 0 || strings.HasPrefix(member, ns+"_")
 }
 
 func responsesToolCallName(tools []ResponsesTool, qualified string) (namespace, name string) {
