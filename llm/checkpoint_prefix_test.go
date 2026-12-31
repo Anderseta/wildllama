@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -147,5 +148,28 @@ func TestCheckpointUsesPreparedWireTokens(t *testing.T) {
 	tokens, err := runner.checkpointPromptTokens(context.Background(), wire)
 	if err != nil || len(tokens) != 3 || tokens[2] != 3 {
 		t.Fatal(tokens, err)
+	}
+}
+
+func BenchmarkCheckpointPromptReply(b *testing.B) {
+	for _, count := range []int{128, 32768} {
+		ids := make([]int, count)
+		for i := range ids {
+			ids[i] = (i * 73) % 151000
+		}
+		wire, err := json.Marshal(map[string][]int{"tokens": ids})
+		if err != nil {
+			b.Fatal(err)
+		}
+		runner := llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(wire)}}
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				tokens, err := runner.checkpointPromptTokens(b.Context(), []byte("{}"))
+				if err != nil || len(tokens) != count || tokens[count-1] != ids[count-1] {
+					b.Fatal(len(tokens), err)
+				}
+			}
+		})
 	}
 }

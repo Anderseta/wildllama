@@ -325,6 +325,24 @@ func TestNativeReplyPreservesTransportErrorAlongsideJSON(t *testing.T) {
 	}
 }
 
+func TestNativeBatchChecksFullFrameBeforeDecoding(t *testing.T) {
+	const data = `{"tokens_batch":[[1,2]]}`
+	for _, tc := range []struct {
+		length int64
+		err    error
+	}{
+		{int64(len(data)), io.ErrUnexpectedEOF},
+		{int64(len(data)), context.Canceled},
+		{int64(len(data)) - 1, nil},
+		{int64(len(data)) + 1, nil},
+	} {
+		r := &http.Response{Body: io.NopCloser(&finalNativeRead{data: data, err: tc.err}), ContentLength: tc.length}
+		if rows, err := decodeBatchTokenIDs(r, 1); err == nil || rows != nil || tc.err != nil && !errors.Is(err, tc.err) {
+			t.Errorf("length=%d read error=%v produced rows=%v error=%v", tc.length, tc.err, rows, err)
+		}
+	}
+}
+
 func TestNativeMissingPromptAndCountCannotSizeContext(t *testing.T) {
 	for _, reply := range []tokenBatchReply{`{}`, `null`, `{"prompt":null,"prepared":true}`, `{"tokens":null}`} {
 		r := &llamaServerRunner{client: &http.Client{Transport: reply}}

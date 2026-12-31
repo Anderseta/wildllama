@@ -91,9 +91,8 @@ func (s *llamaServerRunner) TokenizeBatch(ctx context.Context, inputs []string) 
 
 func decodeBatchTokenIDs(r *http.Response, count int) ([][]int, error) {
 	var reader io.Reader = r.Body
-	// Native replies have a compact envelope and a known length. For large
-	// batches, read once and parse each row with the single-request decoder.
-	if r.ContentLength >= 4096 {
+	// Small batches use exactly the same compact envelope as large ones.
+	if r.ContentLength > 0 {
 		body, err := readNativeReply(reader, r.ContentLength)
 		if err != nil {
 			return nil, err
@@ -206,7 +205,11 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 	}
 	var response nativeEmbeddingResponse
 	if err := s.batchJSON(ctx, "/v1/embeddings", request, func(r *http.Response) error {
-		return decodeNativeReply(r.Body, &response, "embedding batch")
+		batch, err := readNativeBatch(r)
+		if err != nil {
+			return err
+		}
+		return batch.decode(&response, "embedding batch")
 	}); err != nil {
 		return nil, 0, err
 	}

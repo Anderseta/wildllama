@@ -3472,32 +3472,32 @@ func (s *llamaServerRunner) boundedChatOptions(options *api.Options) *api.Option
 
 // Keep the sorted field order used by the native prepared-chat wire format.
 type nativeChatRequest struct {
-	BackendSampling     *bool               `json:"backend_sampling,omitempty"`
-	CachePrompt         bool                `json:"cache_prompt"`
-	ChatTemplateKwargs  map[string]any      `json:"chat_template_kwargs,omitempty"`
-	CountTokens         bool                `json:"count_tokens,omitempty"`
-	FrequencyPenalty    float32             `json:"frequency_penalty"`
-	Logprobs            bool                `json:"logprobs,omitempty"`
-	Messages            []nativeChatMessage `json:"messages"`
-	MinP                float32             `json:"min_p"`
-	NKeep               int                 `json:"n_keep"`
-	NPredict            int                 `json:"n_predict"`
-	PresencePenalty     float32             `json:"presence_penalty"`
-	ReasoningBudget     *int                `json:"reasoning_budget_tokens,omitempty"`
-	RepeatLastN         int                 `json:"repeat_last_n"`
-	RepeatPenalty       float32             `json:"repeat_penalty"`
-	ResponseFormat      map[string]any      `json:"response_format,omitempty"`
-	ReturnProgress      bool                `json:"return_progress"`
-	Seed                int                 `json:"seed"`
-	SpeculativeAdaptive *bool               `json:"speculative_adaptive,omitempty"`
-	Stop                []string            `json:"stop"`
-	Stream              bool                `json:"stream"`
-	Temperature         float32             `json:"temperature"`
-	Tools               api.Tools           `json:"tools,omitempty"`
-	TopK                int                 `json:"top_k"`
-	TopLogprobs         int                 `json:"top_logprobs,omitempty"`
-	TopP                float32             `json:"top_p"`
-	TypicalP            float32             `json:"typical_p"`
+	BackendSampling     *bool          `json:"backend_sampling,omitempty"`
+	CachePrompt         bool           `json:"cache_prompt"`
+	ChatTemplateKwargs  map[string]any `json:"chat_template_kwargs,omitempty"`
+	CountTokens         bool           `json:"count_tokens,omitempty"`
+	FrequencyPenalty    float32        `json:"frequency_penalty"`
+	Logprobs            bool           `json:"logprobs,omitempty"`
+	Messages            any            `json:"messages"`
+	MinP                float32        `json:"min_p"`
+	NKeep               int            `json:"n_keep"`
+	NPredict            int            `json:"n_predict"`
+	PresencePenalty     float32        `json:"presence_penalty"`
+	ReasoningBudget     *int           `json:"reasoning_budget_tokens,omitempty"`
+	RepeatLastN         int            `json:"repeat_last_n"`
+	RepeatPenalty       float32        `json:"repeat_penalty"`
+	ResponseFormat      map[string]any `json:"response_format,omitempty"`
+	ReturnProgress      bool           `json:"return_progress"`
+	Seed                int            `json:"seed"`
+	SpeculativeAdaptive *bool          `json:"speculative_adaptive,omitempty"`
+	Stop                []string       `json:"stop"`
+	Stream              bool           `json:"stream"`
+	Temperature         float32        `json:"temperature"`
+	Tools               api.Tools      `json:"tools,omitempty"`
+	TopK                int            `json:"top_k"`
+	TopLogprobs         int            `json:"top_logprobs,omitempty"`
+	TopP                float32        `json:"top_p"`
+	TypicalP            float32        `json:"typical_p"`
 }
 
 func encodeLlamaServerChatRequest(data *nativeChatRequest) (*bytes.Buffer, error) {
@@ -3513,13 +3513,9 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 		req.Options = &opts
 	}
 
-	messages := make([]nativeChatMessage, len(req.Messages))
-	for i := range req.Messages {
-		converted, err := llamaServerChatMessage(&req.Messages[i])
-		if err != nil {
-			return nil, err
-		}
-		messages[i] = converted
+	messages, err := nativeChatHistory(req.Messages)
+	if err != nil {
+		return nil, err
 	}
 
 	body := &nativeChatRequest{
@@ -3604,8 +3600,8 @@ func llamaServerChatTemplateKwargs(think *api.ThinkValue) map[string]any {
 }
 
 // Keep the original JSON key order for templates that iterate message fields.
-type nativeChatMessage struct {
-	Content   any                       `json:"content"`
+type nativeChatMessage[C any] struct {
+	Content   C                         `json:"content"`
 	Name      string                    `json:"name,omitempty"`
 	Reasoning string                    `json:"reasoning_content,omitempty"`
 	Role      string                    `json:"role"`
@@ -3613,8 +3609,35 @@ type nativeChatMessage struct {
 	Calls     []llamaServerChatToolCall `json:"tool_calls,omitempty"`
 }
 
-func llamaServerChatMessage(msg *api.Message) (nativeChatMessage, error) {
-	converted := nativeChatMessage{Role: msg.Role, Name: msg.ToolName, CallID: msg.ToolCallID}
+// Only multimodal conversations need a union of strings and content arrays.
+// In text and tool histories, avoid reflection and boxing for every turn.
+func nativeChatHistory(messages []api.Message) (any, error) {
+	for i := range messages {
+		if len(messages[i].Images) != 0 {
+			mixed := make([]nativeChatMessage[any], len(messages))
+			for j := range messages {
+				entry, err := llamaServerChatMessage(&messages[j])
+				if err != nil {
+					return nil, err
+				}
+				mixed[j] = entry
+			}
+			return mixed, nil
+		}
+	}
+	text := make([]nativeChatMessage[string], len(messages))
+	for i := range messages {
+		entry, err := chatMessageWithContent(&messages[i], messages[i].Content)
+		if err != nil {
+			return nil, err
+		}
+		text[i] = entry
+	}
+	return text, nil
+}
+
+func chatMessageWithContent[C any](msg *api.Message, content C) (nativeChatMessage[C], error) {
+	converted := nativeChatMessage[C]{Content: content, Role: msg.Role, Name: msg.ToolName, CallID: msg.ToolCallID}
 	// Native templates decide which assistant reasoning belongs in the history.
 	// Preserve it separately instead of changing content or thinking policy here.
 	if msg.Role == "assistant" && msg.Thinking != "" {
@@ -3623,16 +3646,18 @@ func llamaServerChatMessage(msg *api.Message) (nativeChatMessage, error) {
 	if len(msg.ToolCalls) > 0 {
 		toolCalls, err := llamaServerChatToolCalls(msg.ToolCalls)
 		if err != nil {
-			return nativeChatMessage{}, err
+			return nativeChatMessage[C]{}, err
 		}
 		converted.Calls = toolCalls
 	}
 
-	if len(msg.Images) == 0 {
-		// The message slice lives through encoding. Reuse its string header to
-		// avoid allocating a boxed string for every text turn.
-		converted.Content = &msg.Content
-		return converted, nil
+	return converted, nil
+}
+
+func llamaServerChatMessage(msg *api.Message) (nativeChatMessage[any], error) {
+	converted, err := chatMessageWithContent[any](msg, &msg.Content)
+	if err != nil || len(msg.Images) == 0 {
+		return converted, err
 	}
 
 	parts := make([]nativeChatContentPart, 0, len(msg.Images)+1)
@@ -3642,7 +3667,7 @@ func llamaServerChatMessage(msg *api.Message) (nativeChatMessage, error) {
 	for _, data := range msg.Images {
 		part, err := llamaServerChatMediaPart(data)
 		if err != nil {
-			return nativeChatMessage{}, err
+			return nativeChatMessage[any]{}, err
 		}
 		parts = append(parts, part)
 	}
@@ -4067,6 +4092,20 @@ func parseTokenizeResponse(body []byte, forward bool) (nativeTokenReply, error) 
 	return decodeNativeTokens(body, forward, false)
 }
 
+// The checkpoint route and /tokenize both return this exact envelope.
+// Any extra key (including an error) requires the full JSON decoder.
+func compactNativeTokens(body []byte, forward bool) (nativeTokenReply, bool) {
+	trimmed := bytes.Trim(body, " \r\n\t")
+	if !bytes.HasPrefix(trimmed, []byte(nativeTokensPrefix)) || trimmed[len(trimmed)-1] != '}' {
+		return nativeTokenReply{}, false
+	}
+	ids, n, ok := readCompactTokenIDs(trimmed[len(nativeTokensPrefix):len(trimmed)-1], forward)
+	if forward && ok {
+		return nativeTokenReply{compact: compactCompletionTokens(trimmed), count: n}, true
+	}
+	return nativeTokenReply{ids: ids, count: n}, ok
+}
+
 // Token counts and ID lists share one envelope. Legacy runners can return
 // IDs for a count-only request. When both fields are present, they must agree.
 func decodeNativeTokens(body []byte, forward, countOnly bool) (nativeTokenReply, error) {
@@ -4074,14 +4113,8 @@ func decodeNativeTokens(body []byte, forward, countOnly bool) (nativeTokenReply,
 	if len(body) < 4096 {
 		forward = false
 	}
-	trimmed := bytes.Trim(body, " \r\n\t")
-	if bytes.HasPrefix(trimmed, []byte(nativeTokensPrefix)) && trimmed[len(trimmed)-1] == '}' {
-		if ids, n, ok := readCompactTokenIDs(trimmed[len(nativeTokensPrefix):len(trimmed)-1], forward); ok {
-			if ids == nil {
-				return nativeTokenReply{compact: compactCompletionTokens(trimmed), count: n}, nil
-			}
-			return nativeTokenReply{ids: ids, count: n}, nil
-		}
+	if reply, ok := compactNativeTokens(body, forward); ok {
+		return reply, nil
 	}
 	var result struct {
 		Error  *nativeReplyError `json:"error"`

@@ -70,6 +70,43 @@ func TestNativeChatRequestWire(t *testing.T) {
 	}
 }
 
+func TestNativeChatTextAndMixedHistoryWire(t *testing.T) {
+	args := api.NewToolCallFunctionArguments()
+	args.Set("path", "<a&b>")
+	history := []api.Message{
+		{Role: "system", Content: "text\n<end>"},
+		{Role: "user", Content: "ação"},
+		{Role: "assistant", Thinking: "review\t", ToolCalls: []api.ToolCall{{
+			ID: "call", Function: api.ToolCallFunction{Name: "read", Arguments: args},
+		}}},
+		{Role: "tool", ToolName: "read", ToolCallID: "call", Content: "done"},
+	}
+	for _, images := range [][]api.ImageData{nil, {{1, 2, 3}}} {
+		history[1].Images = images
+		body, err := (&llamaServerRunner{}).llamaServerChatRequest(ChatRequest{Messages: history}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := encodeLlamaServerChatRequest(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Existing mixed-content conversion is the reference for every turn.
+		want := make([]nativeChatMessage[any], len(history))
+		for i := range history {
+			want[i], err = llamaServerChatMessage(&history[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		body.Messages = want
+		ref, err := encodeLlamaServerChatRequest(body)
+		if err != nil || !bytes.Equal(wire.Bytes(), ref.Bytes()) {
+			t.Fatalf("native history differs with %d images: %v", len(images), err)
+		}
+	}
+}
+
 func BenchmarkNativeChatRequestWire(b *testing.B) {
 	runner := &llamaServerRunner{}
 	image := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{0x7f}, 256<<10)...)

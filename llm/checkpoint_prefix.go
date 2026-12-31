@@ -31,12 +31,19 @@ func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire []b
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint tokenization returned %d", response.StatusCode)
 	}
+	batch, err := readNativeBatch(response)
+	if err != nil {
+		return nil, err
+	}
+	if reply, ok := compactNativeTokens(batch.body, false); ok {
+		return reply.ids, nil
+	}
 	var rendered struct {
 		Error  *nativeReplyError `json:"error"`
 		Tokens nativeTokenIDs
 		Prompt *string
 	}
-	if err = decodeNativeReply(response.Body, &rendered, "checkpoint tokens"); err != nil {
+	if err := batch.decode(&rendered, "checkpoint tokens"); err != nil {
 		return nil, err
 	}
 	if rendered.Tokens != nil {

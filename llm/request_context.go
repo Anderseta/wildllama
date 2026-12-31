@@ -189,6 +189,29 @@ func decodeNativeReply(reader io.Reader, dst any, kind string) error {
 	return streamio.NewDecoder(reader).DecodeOne(context.Background(), dst, kind)
 }
 
+// A sized native batch fits in one allocation. Validate the entire frame
+// before trying an exact compact format, then use the same bytes for older
+// JSON envelopes. Keep streaming when the length is absent or unusually large.
+type nativeBatch struct {
+	body   []byte
+	stream io.Reader
+}
+
+func readNativeBatch(r *http.Response) (nativeBatch, error) {
+	if r.ContentLength <= 0 || r.ContentLength > 8<<20 {
+		return nativeBatch{stream: r.Body}, nil
+	}
+	body, err := streamio.ReadReply(r.Body, r.ContentLength, false)
+	return nativeBatch{body: body}, err
+}
+
+func (batch nativeBatch) decode(dst any, kind string) error {
+	if batch.stream != nil {
+		return decodeNativeReply(batch.stream, dst, kind)
+	}
+	return json.Unmarshal(batch.body, dst)
+}
+
 // Counts and slot acknowledgements have a 64 KiB limit. Read one extra
 // byte to distinguish the end of the HTTP frame from a truncated prefix.
 func decodeNativeAcknowledgement(reader io.Reader, dst any, kind string) error {

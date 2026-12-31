@@ -371,6 +371,34 @@ func BenchmarkPackedEmbeddingDecode(b *testing.B) {
 	}
 }
 
+func BenchmarkNativeEmbeddingBatchReply(b *testing.B) {
+	const dims = 768
+	for _, rows := range []int{1, 16} {
+		inputs := make([]string, rows)
+		data := make([]map[string]any, rows)
+		for i := range data {
+			raw := make([]byte, dims*4)
+			binary.NativeEndian.PutUint32(raw, math.Float32bits(float32(i)))
+			data[i] = map[string]any{"index": i, "embedding": raw}
+		}
+		wire, err := json.Marshal(map[string]any{"data": data})
+		if err != nil {
+			b.Fatal(err)
+		}
+		runner := llamaServerRunner{client: &http.Client{Transport: tokenBatchReply(wire)},
+			sem: semaphore.NewWeighted(int64(rows)), launch: llamaServerLaunchConfig{embedding: true, numParallel: rows}}
+		b.Run(fmt.Sprintf("%dx%d", rows, dims), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				result, _, err := runner.EmbeddingBatch(b.Context(), inputs)
+				if err != nil || len(result) != rows || len(result[rows-1]) != dims || result[rows-1][0] != float32(rows-1) {
+					b.Fatal(len(result), err)
+				}
+			}
+		})
+	}
+}
+
 func TestNativeEmbeddingBatchRejectsAmbiguousResults(t *testing.T) {
 	for name, reply := range map[string]string{
 		"missing index":  `{"data":[{"embedding":[1]},{"index":1,"embedding":[2]}]}`,
