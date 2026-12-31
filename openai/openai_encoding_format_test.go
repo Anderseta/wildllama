@@ -156,6 +156,32 @@ func TestFloatsToBase64BlockBoundaries(t *testing.T) {
 	}
 }
 
+func TestAppendEmbeddingBase64ExactBits(t *testing.T) {
+	if len(AppendEmbeddingBase64(nil, nil)) != 0 {
+		t.Fatal("nonempty encoding for nil input")
+	}
+	for _, n := range []int{0, 1, 2, 3, 192, 193, 2048, 8193} {
+		values := make([]float32, n+1)
+		raw := make([]byte, n*4)
+		for i := range n {
+			bits := [...]uint32{0, 0x80000000, 1, 0x7f800000, 0xff800000, 0x7fc00003, 0x7f812345}[i%7]
+			values[i+1] = math.Float32frombits(bits)
+			binary.LittleEndian.PutUint32(raw[4*i:], bits)
+		}
+		want := "vector:" + base64.StdEncoding.EncodeToString(raw)
+		out := make([]byte, 0, len(want))
+		out = AppendEmbeddingBase64(append(out, "vector:"...), values[1:])
+		if string(out) != want {
+			t.Fatalf("incorrect encoding at width %d", n)
+		}
+		for i, v := range values[1:] {
+			if math.Float32bits(v) != binary.LittleEndian.Uint32(raw[4*i:]) {
+				t.Fatalf("input changed at offset %d of %d", i, n)
+			}
+		}
+	}
+}
+
 func TestFloatsToBase64_EmptySlice(t *testing.T) {
 	result := floatsToBase64([]float32{})
 

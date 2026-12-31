@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
@@ -691,6 +692,13 @@ func floatsToBase64(floats []float32) string {
 // AppendEmbeddingBase64 appends little-endian float32s. When splitting a row,
 // pass multiples of three values until the last chunk to avoid padding mid-row.
 func AppendEmbeddingBase64(dst []byte, floats []float32) []byte {
+	// The wire format is a contiguous array of little-endian float32s.
+	// Borrow its bytes only for the synchronous encode. AppendEncode reads
+	// the input without changing or retaining it, including NaN payloads.
+	if binary.NativeEndian.Uint16([]byte{1, 0}) == 1 {
+		raw := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(floats))), len(floats)*4)
+		return base64.StdEncoding.AppendEncode(dst, raw)
+	}
 	var raw [768]byte
 	for len(floats) > 0 {
 		n := min(len(floats), len(raw)/4)
