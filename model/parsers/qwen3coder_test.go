@@ -3,6 +3,7 @@ package parsers
 import (
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -17,6 +18,8 @@ func TestQwenXMLTagIndexes(t *testing.T) {
 		`<function name="a>b"><parameter name="x">😊<parameter=y>v</parameter></parameter></function>`,
 		`<<function=><parameter=a<b><parameter><not_a_tag></parameter></function>`,
 		"<function\nname=\"x\">\xff<parameter=name>\t</parameter></function>",
+		"<function=><parameter==><parameter=a\r\nb></parameter=é></function>",
+		"<parameter=unfinished<parameter>ok</parameter><function extra></function>",
 	} {
 		for end := range len(raw) + 1 {
 			got := qwenXMLTagIndexes(raw[:end])
@@ -24,6 +27,90 @@ func TestQwenXMLTagIndexes(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("input %q: tags %v, want %v", raw[:end], got, want)
 			}
+		}
+	}
+}
+
+func TestQwenToolLineEndings(t *testing.T) {
+	const body = "ação 🙂\r\nif x < y && y > 0 {\r\r\n\tlog(\"&amp;\")\n}\r"
+	raw := "\r\n<function=w\rrite>\r\n<parameter=co\r\nntent>\r\n" + body +
+		"\r\n</parameter>\r<parameter=other>\r\r\r\n</parameter>\r\n</function>\r\n"
+	tags := qwenXMLTagIndexes(raw)
+	got, ok := flatQwenFunction(raw, tags)
+	want, err := decodeQwenXML(transformToXML(raw, tags))
+	if !ok || err != nil || got.Name != want.Name || !reflect.DeepEqual(got.Parameters, want.Parameters) {
+		t.Fatalf("flat=%#v XML=%#v err=%v", got, want, err)
+	}
+
+	input := toolOpenTag + raw + toolCloseTag
+	for split := 0; split <= len(input); split++ {
+		p := &Qwen35Parser{}
+		p.Init(nil, nil, nil)
+		var calls []api.ToolCall
+		for i, part := range []string{input[:split], input[split:]} {
+			content, thinking, batch, err := p.Add(part, i == 1)
+			if err != nil || content != "" || thinking != "" {
+				t.Fatalf("split %d: content=%q thinking=%q err=%v", split, content, thinking, err)
+			}
+			calls = append(calls, batch...)
+		}
+		if len(calls) != 1 || calls[0].Function.Name != want.Name {
+			t.Fatalf("split %d: calls=%#v", split, calls)
+		}
+		for _, param := range want.Parameters {
+			if v, ok := calls[0].Function.Arguments.Get(param.Name); !ok || v != parseValue(param.Value, nil) {
+				t.Fatalf("split %d: argument %q = %q, reference %q", split, param.Name, v, param.Value)
+			}
+		}
+	}
+}
+
+func BenchmarkQwenToolLineEndings(b *testing.B) {
+	for _, tc := range []struct{ name, newline string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
+		b.Run(tc.name, func(b *testing.B) {
+			const line = "if a < b && b > 0 { return v }"
+			value := strings.Repeat(line+tc.newline, 2048)
+			want := strings.Repeat(line+"\n", 2048)
+			input := "<tool_call><function=write><parameter=content>" + tc.newline +
+				value + tc.newline + "</parameter></function></tool_call>"
+			b.ReportAllocs()
+			b.SetBytes(int64(len(input)))
+			for b.Loop() {
+				p := &Qwen35Parser{}
+				p.Init(nil, nil, &api.ThinkValue{Value: false})
+				for start := 0; start < len(input); start += 32 {
+					end := min(start+32, len(input))
+					_, _, calls, err := p.Add(input[start:end], end == len(input))
+					if err != nil {
+						b.Fatal(err)
+					}
+					if end == len(input) {
+						if len(calls) != 1 {
+							b.Fatalf("got %d calls", len(calls))
+						}
+						if v, _ := calls[0].Function.Arguments.Get("content"); v != want {
+							b.Fatal("tool argument changed")
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkQwenToolParameters(b *testing.B) {
+	input := "<tool_call><function=update>"
+	for _, key := range []string{"path", "type", "source", "tag", "prefix", "suffix", "name", "title"} {
+		input += "<parameter=" + key + ">example</parameter>"
+	}
+	input += "</function></tool_call>"
+	p := &Qwen3CoderParser{}
+	b.ReportAllocs()
+	for b.Loop() {
+		p.Init(nil, nil, nil)
+		_, _, calls, err := p.Add(input, true)
+		if err != nil || len(calls) != 1 || calls[0].Function.Arguments.Len() != 8 {
+			b.Fatalf("got %d calls, err=%v", len(calls), err)
 		}
 	}
 }
@@ -599,11 +686,15 @@ func FuzzQwenFunctionMatchesXML(f *testing.F) {
 		f.Add("write", "content", value)
 	}
 	f.Add("工具", "n=&\"'!", "]]> &amp;")
+	f.Add("w\rrite", "co\r\nntent", "\r\r\nfirst\r\nsecond\r")
 	f.Add(" ", "a", "value")
 	f.Fuzz(func(t *testing.T, name, key, value string) {
 		raw := "<function=" + name + ">\n<parameter=" + key + ">" + value +
 			"</parameter>\n<parameter=other>ok</parameter></function>"
 		tags := qwenXMLTagRegex.FindAllStringIndex(raw, -1)
+		if indexes := qwenXMLTagIndexes(raw); !reflect.DeepEqual(indexes, tags) {
+			t.Fatalf("input %q: tags=%v want=%v", raw, indexes, tags)
+		}
 		got, ok := flatQwenFunction(raw, tags)
 		if !ok {
 			return // The parser uses the XML decoder directly.

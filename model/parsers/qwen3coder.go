@@ -367,8 +367,8 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 
 // The usual Qwen form has one <function=name> and flat <parameter=name>
 // pairs. Use the same tag boundaries as the XML converter to copy their
-// text directly. Leave nested examples, XML attributes and any text that
-// XML would normalize or reject to the full decoder.
+// text directly. Leave nested examples, XML attributes and malformed
+// characters to the full decoder.
 func decodeQwenFunction(raw string, tags [][]int) (XMLFunctionCall, error) {
 	if tags == nil {
 		tags = qwenXMLTagIndexes(raw)
@@ -389,14 +389,17 @@ func flatQwenFunction(raw string, tags [][]int) (XMLFunctionCall, bool) {
 		strings.TrimSpace(raw[:first[0]]) != "" || strings.TrimSpace(raw[last[1]:]) != "" {
 		return XMLFunctionCall{}, false
 	}
-	// encoding/xml folds CR and CRLF, rejects non-XML characters, and
-	// the converter replaces malformed UTF-8 before decoding.
+	// The converter replaces malformed UTF-8 before decoding, and
+	// encoding/xml rejects non-XML characters.
 	for _, r := range raw {
-		if (r < ' ' && r != '\t' && r != '\n') || r == utf8.RuneError || r == '\ufffe' || r == '\uffff' {
+		if (r < ' ' && r != '\t' && r != '\n' && r != '\r') || r == utf8.RuneError || r == '\ufffe' || r == '\uffff' {
 			return XMLFunctionCall{}, false
 		}
 	}
 	var params []XMLParameter
+	if len(tags) > 2 {
+		params = make([]XMLParameter, 0, len(tags)/2-1)
+	}
 	end := first[1]
 	for i := 1; i < len(tags)-1; i += 2 {
 		open, close := tags[i], tags[i+1]
@@ -405,13 +408,32 @@ func flatQwenFunction(raw string, tags [][]int) (XMLFunctionCall, bool) {
 			return XMLFunctionCall{}, false
 		}
 		// Keep small arguments and names independent of the stream buffer.
-		params = append(params, XMLParameter{Name: strings.Clone(key), Value: strings.Clone(raw[open[1]:close[0]])})
+		params = append(params, XMLParameter{Name: strings.Clone(key), Value: cloneQwenValue(raw[open[1]:close[0]])})
 		end = close[1]
 	}
 	if strings.TrimSpace(raw[end:last[0]]) != "" {
 		return XMLFunctionCall{}, false
 	}
 	return XMLFunctionCall{Name: strings.Clone(name), Parameters: params}, true
+}
+
+// encoding/xml folds CR and CRLF in text to LF. Names go through
+// xml.EscapeText as attributes, so their carriage returns stay literal.
+func cloneQwenValue(s string) string {
+	i := strings.IndexByte(s, '\r')
+	if i < 0 {
+		return strings.Clone(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i >= 0 {
+		b.WriteString(s[:i])
+		b.WriteByte('\n')
+		s = strings.TrimPrefix(s[i+1:], "\n")
+		i = strings.IndexByte(s, '\r')
+	}
+	b.WriteString(s)
+	return b.String()
 }
 
 func decodeQwenXML(raw string) (XMLFunctionCall, error) {
@@ -601,7 +623,26 @@ func qwenXMLTagIndexes(raw string) [][]int {
 		i += pos
 		pos = i + 1
 		name := strings.TrimPrefix(raw[pos:], "/")
-		if !strings.HasPrefix(name, "function") && !strings.HasPrefix(name, "parameter") {
+		tail, ok := strings.CutPrefix(name, "function")
+		if !ok {
+			tail, ok = strings.CutPrefix(name, "parameter")
+		}
+		if !ok {
+			continue
+		}
+		// The standard opening and closing tags need no regular expression.
+		// An angle bracket inside a name invalidates the match, leaving
+		// the next '<' available to start a new tag.
+		if strings.HasPrefix(tail, "=") {
+			j := strings.IndexAny(tail, "<>")
+			if j <= 1 || tail[j] != '>' {
+				continue
+			}
+			tail = tail[j:]
+		}
+		if strings.HasPrefix(tail, ">") {
+			pos = len(raw) - len(tail) + 1
+			tags = append(tags, []int{i, pos})
 			continue
 		}
 		if loc := qwenXMLTagAtStart.FindStringIndex(raw[i:]); loc != nil {
