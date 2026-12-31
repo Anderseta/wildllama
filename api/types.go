@@ -231,11 +231,16 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// Most chat turns are just a standard role and text, in that order.
-// Recognize only this exact layout. Extensions and uncommon escape
+// Most chat turns are just a standard role and text. Some clients sort
+// object keys and emit content first. Extensions and uncommon escape
 // sequences belong to the standard decoder.
 func plainMessage(b []byte) (Message, bool) {
 	const user, assistant, system = `{"role":"user","content":"`, `{"role":"assistant","content":"`, `{"role":"system","content":"`
+	const prefix = `{"content":"`
+	b, ok := bytes.CutSuffix(b, []byte(`"}`))
+	if !ok {
+		return Message{}, false
+	}
 	var role string
 	var content []byte
 	switch {
@@ -245,11 +250,20 @@ func plainMessage(b []byte) (Message, bool) {
 		role, content = "assistant", b[len(assistant):]
 	case bytes.HasPrefix(b, []byte(system)):
 		role, content = "system", b[len(system):]
+	case bytes.HasPrefix(b, []byte(prefix)):
+		const userEnd, assistantEnd, systemEnd = `","role":"user`, `","role":"assistant`, `","role":"system`
+		text := b[len(prefix):]
+		switch {
+		case bytes.HasSuffix(text, []byte(userEnd)):
+			role, content = "user", text[:len(text)-len(userEnd)]
+		case bytes.HasSuffix(text, []byte(assistantEnd)):
+			role, content = "assistant", text[:len(text)-len(assistantEnd)]
+		case bytes.HasSuffix(text, []byte(systemEnd)):
+			role, content = "system", text[:len(text)-len(systemEnd)]
+		default:
+			return Message{}, false
+		}
 	default:
-		return Message{}, false
-	}
-	content, ok := bytes.CutSuffix(content, []byte(`"}`))
-	if !ok {
 		return Message{}, false
 	}
 	first := plainTextEnd(content)
@@ -294,12 +308,54 @@ func escapedPlainMessage(role string, content []byte, first int) (Message, bool)
 	if !utf8.Valid(content) {
 		return Message{}, false
 	}
-	var scratch [512]byte
-	text, err := jsonparser.Unescape(content, scratch[:])
+	text, err := replayText(content)
 	if err != nil {
 		return Message{}, false
 	}
-	return Message{Role: role, Content: string(text)}, true
+	return Message{Role: role, Content: text}, true
+}
+
+// Both callers supply a checked string body without Unicode escapes.
+// Decode large patches directly into owned storage instead of allocating
+// a full scratch buffer and then copying the whole document into a string.
+func replayText(raw []byte) (string, error) {
+	if len(raw) <= 512 {
+		var scratch [512]byte
+		text, err := jsonparser.Unescape(raw, scratch[:])
+		return string(text), err
+	}
+	i := bytes.IndexByte(raw, '\\')
+	if i < 0 {
+		return string(raw), nil
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	for i >= 0 {
+		if i+1 == len(raw) {
+			return "", jsonparser.MalformedStringEscapeError
+		}
+		out.Write(raw[:i])
+		switch c := raw[i+1]; c {
+		case '"', '/', '\\':
+			out.WriteByte(c)
+		case 'b':
+			out.WriteByte('\b')
+		case 'f':
+			out.WriteByte('\f')
+		case 'n':
+			out.WriteByte('\n')
+		case 'r':
+			out.WriteByte('\r')
+		case 't':
+			out.WriteByte('\t')
+		default:
+			return "", jsonparser.MalformedStringEscapeError
+		}
+		raw = raw[i+2:]
+		i = bytes.IndexByte(raw, '\\')
+	}
+	out.Write(raw)
+	return out.String(), nil
 }
 
 type ToolCall struct {
@@ -426,7 +482,10 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 // second buffer as large as its biggest argument. Keep encoding/json for
 // nested values, Unicode replacement semantics and all error diagnostics.
 func scalarToolArguments(data []byte) (*orderedmap.Map[string, any], bool) {
-	if len(data) < 2 || data[0] != '{' || bytes.IndexByte(data[1:], '{') >= 0 || bytes.IndexByte(data, '[') >= 0 ||
+	// Braces and brackets in a shell command or a patch are plain text.
+	// Skip common nested layouts early and use the parsed type below for
+	// whitespace variants. Never infer nesting from punctuation alone.
+	if len(data) < 2 || data[0] != '{' || bytes.Contains(data, []byte(`":{`)) || bytes.Contains(data, []byte(`":[`)) ||
 		bytes.Contains(data, []byte(`\u`)) || !utf8.Valid(data) || !json.Valid(data) {
 		return nil, false
 	}
@@ -440,7 +499,7 @@ func scalarToolArguments(data []byte) (*orderedmap.Map[string, any], bool) {
 		var value any
 		switch kind {
 		case jsonparser.String:
-			s, err := jsonparser.ParseString(raw)
+			s, err := replayText(raw)
 			if err != nil {
 				return err
 			}

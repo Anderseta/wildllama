@@ -997,6 +997,8 @@ func TestToolArgumentReplay(t *testing.T) {
 		`{"\u0061":"\ud800","s":"\ud83c\udf0d"}`,
 		"{\"x\":\"\xff\"}",
 		`{"cmd":"echo [1]","env":{"n":123},"items":[2,3]}`,
+		`{"code":"` + strings.Repeat(`if (a[0]) { x=\"ok\"; }\n\t\/\\\r\b\f`, 256) + `","size":9007199254740993}`,
+		`{"code":"[{}]","value": [true,"doc"]}`, `{"q":"{x}","q":"[1]"}`, `{"q":"abc[\u003c]"}`,
 		`{"q":false,"q":true}`, `{"q":null,"\u0071":true}`, `{"q":1}{}`, `{"q":01}`, `null`,
 	} {
 		var got, want ToolCallFunctionArguments

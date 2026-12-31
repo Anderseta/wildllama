@@ -12,6 +12,11 @@ func TestMessagePlainAndFallback(t *testing.T) {
 	for _, s := range []string{
 		`{"role":"user","content":"texto acentuado 日 🔣"}`,
 		`{"role":"assistant","content":""}`, `{"role":"system","content":"ok"}`,
+		`{"content":"","role":"assistant"}`, `{"content":"Olá\n\"世界\"","role":"user"}`,
+		`{"content":"instrução","role":"system"}`, `{"content":"text","thinking":"extra","role":"assistant"}`,
+		`{"content":"a","content":"b","role":"user"}`, `{"content":"\ud800","role":"user"}`,
+		`{"content":"a\n","role":"user","role":"assistant"}`, `{"content":"bad\","role":"user"}`,
+		`{"content":"` + strings.Repeat(`\t\n\"\\\b\r\f\/日`, 300) + `","role":"user"}`,
 		`{"role":"user","content":"first","content":"next"}`,
 		`{"role":"user","content":"bad` + "\x00" + `value"}`,
 		`{"role":"assistant","content":"bad"quote"}`,
@@ -105,6 +110,27 @@ func BenchmarkChatPlainReplay(b *testing.B) {
 				var req ChatRequest
 				if err := json.Unmarshal(wire, &req); err != nil || len(req.Messages) != tc.count || req.Messages[0].Content != tc.content {
 					b.Fatal("bad decode", err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkChatCodePayload(b *testing.B) {
+	source := strings.Repeat(`func f(a []int) { fmt.Print(\"ç\", a[0]) }\n\t`, 8192)
+	for _, tc := range []struct{ name, item string }{
+		{"sorted", `{"content":"` + source + `","role":"user"}`},
+		{"roleFirst", `{"role":"user","content":"` + source + `"}`},
+		{"patch", `{"role":"assistant","tool_calls":[{"function":{"name":"edit","arguments":{"path":"test.go","code":"` + source + `"}}}]}`},
+		{"nested", `{"role":"assistant","tool_calls":[{"function":{"name":"edit","arguments":{"files":[{"path":"test.go","code":"` + source + `"}]}}}]}`},
+	} {
+		wire := []byte(`{"model":"example","messages":[` + tc.item + `]}`)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var req ChatRequest
+				if err := json.Unmarshal(wire, &req); err != nil || len(req.Messages) != 1 {
+					b.Fatal("invalid replay", err)
 				}
 			}
 		})
