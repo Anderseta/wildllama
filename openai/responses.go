@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 
@@ -72,17 +73,22 @@ type ResponsesInputMessage struct {
 	Content []ResponsesContent `json:"content,omitempty"`
 }
 
-func (m *ResponsesInputMessage) UnmarshalJSON(data []byte) error {
-	var aux struct {
-		Type    string          `json:"type"`
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
-	}
+// Keep the wire structs anonymous in encoding/json type errors.
+type responsesMessageFields = struct {
+	Type    string          `json:"type"`
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
 
+func (m *ResponsesInputMessage) UnmarshalJSON(data []byte) error {
+	var aux responsesMessageFields
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
+	return m.decode(aux)
+}
 
+func (m *ResponsesInputMessage) decode(aux responsesMessageFields) error {
 	next := ResponsesInputMessage{Type: aux.Type, Role: aux.Role}
 	switch {
 	case len(aux.Content) == 0:
@@ -182,19 +188,24 @@ type ResponsesFunctionCallOutput struct {
 	OutputItems []ResponsesContent `json:"-"`
 }
 
+type responsesOutputFields = struct {
+	ID        string          `json:"id"`
+	Type      string          `json:"type"`
+	CallID    *string         `json:"call_id"`
+	Name      string          `json:"name"`
+	Namespace string          `json:"namespace"`
+	Output    json.RawMessage `json:"output"`
+}
+
 func (o *ResponsesFunctionCallOutput) UnmarshalJSON(data []byte) error {
-	var aux struct {
-		ID        string          `json:"id"`
-		Type      string          `json:"type"`
-		CallID    *string         `json:"call_id"`
-		Name      string          `json:"name"`
-		Namespace string          `json:"namespace"`
-		Output    json.RawMessage `json:"output"`
-	}
+	var aux responsesOutputFields
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
+	return o.decode(aux)
+}
 
+func (o *ResponsesFunctionCallOutput) decode(aux responsesOutputFields) error {
 	if aux.Type == "custom_tool_call_output" {
 		if aux.CallID == nil || strings.TrimSpace(*aux.CallID) == "" {
 			return errors.New("custom tool output requires a non-empty call_id")
@@ -355,6 +366,20 @@ func unmarshalResponsesInputItem(data []byte) (ResponsesInputItem, error) {
 			return nil, err
 		}
 		return msg, nil
+	case "function_call_output", "custom_tool_call_output":
+		var output ResponsesFunctionCallOutput
+		if err := output.UnmarshalJSON(data); err != nil {
+			return nil, err
+		}
+		output.Type = "function_call_output"
+		return output, nil
+	default:
+		return unmarshalOtherResponsesItem(data, itemType)
+	}
+}
+
+func unmarshalOtherResponsesItem(data []byte, itemType string) (ResponsesInputItem, error) {
+	switch itemType {
 	case "function_call":
 		var fc ResponsesFunctionCall
 		if err := json.Unmarshal(data, &fc); err != nil {
@@ -385,13 +410,6 @@ func unmarshalResponsesInputItem(data []byte) (ResponsesInputItem, error) {
 		call.Type = "function_call"
 		call.Arguments = string(arguments)
 		return call.ResponsesFunctionCall, nil
-	case "function_call_output", "custom_tool_call_output":
-		var output ResponsesFunctionCallOutput
-		if err := output.UnmarshalJSON(data); err != nil {
-			return nil, err
-		}
-		output.Type = "function_call_output"
-		return output, nil
 	case "tool_search_call":
 		var call ResponsesToolSearchCall
 		if err := json.Unmarshal(data, &call); err != nil {
@@ -464,12 +482,84 @@ func (r *ResponsesInput) UnmarshalJSON(data []byte) error {
 	if len(data) == 0 || data[0] != '[' || !json.Valid(data) {
 		return errors.New("input must be a string or array")
 	}
-	items, err := decodeResponsesArray(data, "input", unmarshalResponsesInputItem)
+	items, err := decodeResponsesArray(data, "input", decodeResponsesHistoryItem)
 	if err != nil {
 		return err
 	}
 	*r = ResponsesInput{Items: items}
 	return nil
+}
+
+// The enclosing array has already passed json.Valid. Read the discriminator
+// alongside the message or tool fields so large payloads need neither a
+// second object decode nor a temporary RawMessage copy. Borrowed fields
+// are consumed synchronously. Only decoded values leave this function.
+func decodeResponsesHistoryItem(data []byte) (ResponsesInputItem, error) {
+	var typ, role, id, name, namespace, callID, content, output []byte
+	err := jsonparser.ObjectEach(data, func(key, value []byte, kind jsonparser.ValueType, end int) error {
+		raw := value
+		if kind == jsonparser.String {
+			// ObjectEach omits the surrounding quotes.
+			raw = data[end-len(value)-2 : end]
+		}
+		var field *[]byte
+		switch {
+		case bytes.EqualFold(key, []byte("type")):
+			field = &typ
+		case bytes.EqualFold(key, []byte("role")):
+			field = &role
+		case bytes.EqualFold(key, []byte("id")):
+			field = &id
+		case bytes.EqualFold(key, []byte("name")):
+			field = &name
+		case bytes.EqualFold(key, []byte("namespace")):
+			field = &namespace
+		case bytes.EqualFold(key, []byte("call_id")):
+			field = &callID
+		case bytes.EqualFold(key, []byte("content")):
+			content = raw
+			return nil
+		case bytes.EqualFold(key, []byte("output")):
+			output = raw
+			return nil
+		default:
+			return nil
+		}
+		// Leave nulls, escapes, invalid UTF-8 and variant-specific metadata
+		// to encoding/json, including its duplicate field semantics.
+		if kind != jsonparser.String || bytes.IndexByte(value, '\\') >= 0 || !utf8.Valid(value) {
+			return jsonparser.UnknownValueTypeError
+		}
+		*field = value
+		return nil
+	})
+	if err != nil {
+		return unmarshalResponsesInputItem(data)
+	}
+	itemType := string(typ)
+	switch {
+	case itemType == "message" || (itemType == "" && len(role) != 0):
+		msg := responsesMessageFields{Type: itemType, Role: string(role), Content: content}
+		var item ResponsesInputMessage
+		if err := item.decode(msg); err != nil {
+			return nil, err
+		}
+		return item, nil
+	case itemType == "function_call_output" || itemType == "custom_tool_call_output":
+		out := responsesOutputFields{ID: string(id), Type: itemType, Name: string(name), Namespace: string(namespace), Output: output}
+		if callID != nil {
+			value := string(callID)
+			out.CallID = &value
+		}
+		var item ResponsesFunctionCallOutput
+		if err := item.decode(out); err != nil {
+			return nil, err
+		}
+		item.Type = "function_call_output"
+		return item, nil
+	default:
+		return unmarshalOtherResponsesItem(data, itemType)
+	}
 }
 
 // data is a validated JSON array. Decode each object while its source bytes
