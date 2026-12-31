@@ -2,8 +2,11 @@ package server
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"math"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +21,81 @@ import (
 )
 
 const loraTestWeight = "blk.0.attn_output.weight"
+
+func loraMetadata(t testing.TB, kv gguftest.KV, tensors []*gguftest.Tensor) *gguf.Metadata {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "*.gguf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(gguftest.Write(f, kv, tensors), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	m, err := gguf.ReadFileMetadata(f.Name(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestLoRAMultipleTargets(t *testing.T) {
+	const arch = "muse-glimmer"
+	kv, adapter := loraTestAdapter(arch)
+	const second = "blk.2.ffn_up.weight"
+	adapter = append(adapter,
+		loraTestTensor(second+".lora_b", gguf.TensorTypeF16, 4, 8, 1),
+		loraTestTensor(second+".lora_a", gguf.TensorTypeF16, 16, 4, 1, 1))
+	a := loraMetadata(t, kv, adapter)
+	for _, tc := range []struct {
+		name  string
+		shape []uint64
+		valid bool
+	}{
+		{"both", []uint64{16, 8, 1, 1}, true},
+		{"missing", nil, false},
+		{"expert bank", []uint64{16, 8, 2}, false},
+		{"vector", []uint64{16}, false},
+		{"mismatch", []uint64{16, 4}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := []*gguftest.Tensor{loraTestTensor(loraTestWeight, gguf.TensorTypeF32, 256, 8)}
+			if tc.shape != nil {
+				base = append(base, loraTestTensor(second, gguf.TensorTypeF32, tc.shape...))
+			}
+			m := loraMetadata(t, gguftest.KV{"general.architecture": arch}, base)
+			if err := validateGGUFLoRA(m, a); (err == nil) != tc.valid || (err != nil && !strings.Contains(err.Error(), second)) {
+				t.Fatalf("valid=%t: %v", tc.valid, err)
+			}
+		})
+	}
+}
+
+func BenchmarkLoRAProjectionCheck(b *testing.B) {
+	const arch = "muse-glimmer"
+	const n = 1024
+	var weights []*gguftest.Tensor
+	for i := range n {
+		weights = append(weights, loraTestTensor(fmt.Sprintf("blk.%d.attn_output.weight", i), gguf.TensorTypeF16, 4, 8))
+	}
+	base := loraMetadata(b, gguftest.KV{"general.architecture": arch}, weights)
+	for _, size := range []int{1, 32, 256} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			kv, _ := loraTestAdapter(arch)
+			var tensors []*gguftest.Tensor
+			for i := range size {
+				name := weights[n-1-i*n/size].Name
+				tensors = append(tensors, loraTestTensor(name+".lora_a", gguf.TensorTypeF16, 4, 2), loraTestTensor(name+".lora_b", gguf.TensorTypeF16, 2, 8))
+			}
+			adapter := loraMetadata(b, kv, tensors)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := validateGGUFLoRA(base, adapter); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func loraTestTensor(name string, typ gguf.TensorType, shape ...uint64) *gguftest.Tensor {
 	t := &gguftest.Tensor{Name: name, Type: typ, Shape: shape}

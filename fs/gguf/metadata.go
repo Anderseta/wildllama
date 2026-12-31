@@ -408,6 +408,42 @@ func (m *Metadata) OmittedKeys() []string {
 	return slices.Clone(m.omitted)
 }
 
+// TensorView exposes a tensor's storage type and dimensions without giving
+// callers a mutable slice into the shared metadata cache.
+type TensorView struct {
+	Type  TensorType
+	shape []uint64
+}
+
+// MatrixShape returns the two GGUF axes in file order. Leading vectors,
+// empty dimensions and higher-rank banks are not matrices. Some writers
+// retain trailing unit dimensions for ordinary projections.
+func (v TensorView) MatrixShape() [2]uint64 {
+	if len(v.shape) < 2 || v.shape[0] == 0 || v.shape[1] == 0 {
+		return [2]uint64{}
+	}
+	for _, d := range v.shape[2:] {
+		if d != 1 {
+			return [2]uint64{}
+		}
+	}
+	return [2]uint64{v.shape[0], v.shape[1]}
+}
+
+// TensorViews visits every descriptor, including non-matrices, in file order.
+func (m *Metadata) TensorViews() iter.Seq2[string, TensorView] {
+	return func(yield func(string, TensorView) bool) {
+		if m != nil {
+			for i := range m.tensors {
+				t := &m.tensors[i]
+				if !yield(t.Name, TensorView{Type: t.Type, shape: t.Shape}) {
+					return
+				}
+			}
+		}
+	}
+}
+
 func (m *Metadata) TensorInfos(prefix ...string) []TensorInfo {
 	if m == nil {
 		return nil

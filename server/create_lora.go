@@ -64,7 +64,7 @@ func supportsGGUFLoRA(base *gguf.Metadata) bool {
 	return false
 }
 
-var loraMatrixName = regexp.MustCompile(`^(blk\.[0-9]+\.[a-zA-Z0-9_]+\.weight)\.lora_([ab])$`)
+var loraMatrixName = regexp.MustCompile(`^blk\.[0-9]+\.[a-zA-Z0-9_]+\.weight\.lora_[ab]$`)
 
 func validateGGUFLoRA(base, adapter *gguf.Metadata) error {
 	if adapter.Architecture() != base.Architecture() {
@@ -80,37 +80,41 @@ func validateGGUFLoRA(base, adapter *gguf.Metadata) error {
 		return fmt.Errorf("adapter.lora.alpha must be a finite nonnegative float32")
 	}
 
-	weights := make(map[string][]uint64, base.NumTensors())
-	for _, t := range base.TensorInfos() {
-		weights[t.Name] = t.Shape
-	}
-	type pair struct{ a, b []uint64 }
-	pairs := make(map[string]pair)
-	for _, t := range adapter.TensorInfos() {
-		match := loraMatrixName.FindStringSubmatch(t.Name)
-		if match == nil || (t.Type != gguf.TensorTypeF16 && t.Type != gguf.TensorTypeF32) || !denseLoRAMatrix(t.Shape) {
-			return fmt.Errorf("unsupported LoRA tensor %q", t.Name)
+	// Index only adapter targets. A small adapter may touch a handful of
+	// projections in a base with thousands of unrelated descriptors.
+	type pair struct{ a, b [2]uint64 }
+	pairs := make(map[string]pair, adapter.NumTensors()/2)
+	for name, t := range adapter.TensorViews() {
+		shape := t.MatrixShape()
+		if !loraMatrixName.MatchString(name) || (t.Type != gguf.TensorTypeF16 && t.Type != gguf.TensorTypeF32) || shape[0] == 0 {
+			return fmt.Errorf("unsupported LoRA tensor %q", name)
 		}
-		p := pairs[match[1]]
-		if match[2] == "a" {
-			p.a = t.Shape
+		target := name[:len(name)-len(".lora_a")]
+		p := pairs[target]
+		if name[len(name)-1] == 'a' {
+			p.a = shape
 		} else {
-			p.b = t.Shape
+			p.b = shape
 		}
-		pairs[match[1]] = p
+		pairs[target] = p
 	}
-	for name, p := range pairs {
-		w := weights[name]
-		if !denseLoRAMatrix(w) || p.a == nil || p.b == nil ||
+	for name, t := range base.TensorViews() {
+		p, ok := pairs[name]
+		if !ok {
+			continue
+		}
+		w := t.MatrixShape()
+		if w[0] == 0 || p.a[0] == 0 || p.b[0] == 0 ||
 			w[0] != p.a[0] || w[1] != p.b[1] || p.a[1] != p.b[0] {
 			return fmt.Errorf("missing or incompatible LoRA weight pair for %q", name)
 		}
+		delete(pairs, name)
+		if len(pairs) == 0 {
+			return nil
+		}
+	}
+	for name := range pairs {
+		return fmt.Errorf("missing or incompatible LoRA weight pair for %q", name)
 	}
 	return nil
-}
-
-// GGUF may preserve trailing unit dimensions for ordinary 2D projections.
-func denseLoRAMatrix(shape []uint64) bool {
-	return len(shape) >= 2 && shape[0] > 0 && shape[1] > 0 &&
-		!slices.ContainsFunc(shape[2:], func(n uint64) bool { return n != 1 })
 }

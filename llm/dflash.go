@@ -9,36 +9,26 @@ import (
 
 // Selector tables index the target vocabulary directly. Check only GGUF
 // descriptors, including tensors from later shards, before fitting a runner.
-func dflashMatrix(shape []uint64, rows, cols uint64) bool {
-	if len(shape) < 2 || shape[0] != rows || shape[1] != cols {
-		return false
-	}
-	for _, dim := range shape[2:] {
-		if dim != 1 { // GGUF writers may retain trailing unit dimensions.
-			return false
-		}
-	}
-	return true
-}
-
 func dflashSelectorVocab(draft *gguf.Metadata, features uint64) (uint64, error) {
-	shape := func(name string) []uint64 {
-		for _, tensor := range draft.TensorInfos(name) {
-			if tensor.Name == name {
-				return tensor.Shape
-			}
+	var hidden, fc, pre, post [2]uint64
+	for name, t := range draft.TensorViews() {
+		switch name {
+		case "selector_hidden.weight":
+			hidden = t.MatrixShape()
+		case "fc.weight":
+			fc = t.MatrixShape()
+		case "selector_predecessor.weight":
+			pre = t.MatrixShape()
+		case "selector_successor.weight":
+			post = t.MatrixShape()
 		}
-		return nil
 	}
 	width, rank := draft.EmbeddingLength(), draft.Uint("selector_rank")
 	if width == 0 || rank == 0 || features == 0 || features > math.MaxUint64/width ||
-		!dflashMatrix(shape("selector_hidden.weight"), width, rank) ||
-		!dflashMatrix(shape("fc.weight"), features*width, width) {
+		hidden != [2]uint64{width, rank} || fc != [2]uint64{features * width, width} {
 		return 0, fmt.Errorf("incompatible DFlash feature projection")
 	}
-	pre := shape("selector_predecessor.weight")
-	if len(pre) < 2 || !dflashMatrix(pre, rank, pre[1]) || draft.Uint("selector_top_k") > pre[1] ||
-		!dflashMatrix(shape("selector_successor.weight"), rank, pre[1]) {
+	if pre[0] != rank || draft.Uint("selector_top_k") > pre[1] || post != pre {
 		return 0, fmt.Errorf("incompatible DFlash selector vocabulary")
 	}
 	return pre[1], nil

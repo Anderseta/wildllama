@@ -143,11 +143,10 @@ func ValidateMuseAssistant(target *gguf.Metadata, draft *gguf.Model, n int) erro
 	}
 	// A tied target has no output.weight. An independent output head must
 	// accept exactly the same token IDs as the embedding and both tables.
-	for _, name := range []string{"token_embd.weight", "output.weight"} {
-		for _, tensor := range t.TensorInfos(name) {
-			if tensor.Name == name && !dflashMatrix(tensor.Shape, d.EmbeddingLength(), vocab) {
-				return fmt.Errorf("incompatible Muse Glimmer DFlash-2 target tensor %s", name)
-			}
+	want := [2]uint64{d.EmbeddingLength(), vocab}
+	for name, tensor := range t.TensorViews() {
+		if (name == "token_embd.weight" || name == "output.weight") && tensor.MatrixShape() != want {
+			return fmt.Errorf("incompatible Muse Glimmer DFlash-2 target tensor %s", name)
 		}
 	}
 	var previous uint64

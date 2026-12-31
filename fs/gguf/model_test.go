@@ -38,6 +38,35 @@ func TestReadModelRejectsInvalidStandaloneSplitMetadata(t *testing.T) {
 	}
 }
 
+func TestTensorViewsReadOnly(t *testing.T) {
+	tensors := []*gguftest.Tensor{
+		{Name: "blk.0.vector", Type: gguf.TensorTypeF32, Shape: []uint64{4}, WriterTo: bytes.NewReader(make([]byte, 16))},
+		{Name: "blk.1.matrix", Type: gguf.TensorTypeF16, Shape: []uint64{4, 3, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 24))},
+		{Name: "blk.2.bank", Type: gguf.TensorTypeF16, Shape: []uint64{4, 3, 2}, WriterTo: bytes.NewReader(make([]byte, 48))},
+	}
+	path := writeMetadataFixture(t, gguftest.KV{"general.architecture": "llama"}, tensors)
+	m, err := gguf.ReadFileMetadata(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range m.TensorViews() {
+		v.Type = gguf.TensorTypeF16
+		break
+	}
+	want := [][2]uint64{{}, {4, 3}, {}}
+	i := 0
+	for name, v := range m.TensorViews() {
+		shape := v.MatrixShape()
+		if name != tensors[i].Name || v.Type != tensors[i].Type || shape != want[i] {
+			t.Fatalf("descriptor %s: type=%v, matrix=%v", name, v.Type, shape)
+		}
+		i++
+	}
+	if i != len(want) {
+		t.Fatalf("visited %d tensors", i)
+	}
+}
+
 func TestExpertIndexPartialIterationAndIsolation(t *testing.T) {
 	const count = 520
 	tensors := make([]*gguftest.Tensor, count)

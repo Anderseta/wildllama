@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -66,6 +67,32 @@ func TestDFlashIDOnlySidecar(t *testing.T) {
 	}
 }
 
+func BenchmarkDFlashSelectorVocab(b *testing.B) {
+	tensors := []*gguftest.Tensor{
+		testGGUFTensor("fc.weight", gguf.TensorTypeF32, []uint64{16, 8}),
+		testGGUFTensor("selector_hidden.weight", gguf.TensorTypeF32, []uint64{8, 4}),
+		testGGUFTensor("selector_predecessor.weight", gguf.TensorTypeF32, []uint64{4, 32}),
+		testGGUFTensor("selector_successor.weight", gguf.TensorTypeF32, []uint64{4, 32, 1}),
+	}
+	for i := range 128 {
+		tensors = append(tensors, testGGUFTensor(fmt.Sprintf("blk.%d.attn_norm.weight", i), gguf.TensorTypeF32, []uint64{8}))
+	}
+	path, _ := writeTestGGUF(b, gguftest.KV{
+		"general.architecture": "dflash", "dflash.embedding_length": uint32(8),
+		"dflash.selector_top_k": uint32(8), "dflash.selector_rank": uint32(4),
+	}, tensors)
+	draft, err := gguf.ReadFileMetadata(path, 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if vocab, err := dflashSelectorVocab(draft, 2); err != nil || vocab != 32 {
+			b.Fatal(vocab, err)
+		}
+	}
+}
+
 func TestDFlashSelectorTables(t *testing.T) {
 	// The number of feature taps can differ from the number of draft blocks.
 	// Both selector tables must have a row for every target token.
@@ -100,6 +127,8 @@ func TestDFlashSelectorTables(t *testing.T) {
 			if tc.next != 0 {
 				tensors = append(tensors, testGGUFTensor("selector_successor.weight", gguf.TensorTypeF32, []uint64{4, tc.next, 1}))
 			}
+			// A prefix match must neither fill in nor override a selector.
+			tensors = append(tensors, testGGUFTensor("selector_successor.weight.scale", gguf.TensorTypeF32, []uint64{4, 32}))
 			path, _ := writeTestGGUF(t, meta, tensors)
 			cfg := LlamaServerConfig{DraftModelPath: path}
 			opts := api.DefaultOptions()
