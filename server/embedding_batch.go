@@ -320,18 +320,28 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 	jobs := make([]embeddingJob, 0, len(texts))
 	var byText map[string]int
 	var prefixes []int
+	tokenizeRows := 64
 	for offset := 0; offset < len(texts); {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, true, err
 		}
 		end, size := offset, 0
-		for end < len(texts) && end-offset < 64 && len(texts[end]) <= 16*1024*1024-size {
+		for end < len(texts) && end-offset < tokenizeRows && len(texts[end]) <= 16*1024*1024-size {
 			size += len(texts[end])
 			end++
 		}
 		part := texts[offset:end]
 		result, err := batcher.TokenizeBatch(ctx, part)
+		if cause := ctx.Err(); cause != nil {
+			return nil, 0, true, cause
+		}
 		if err != nil {
+			// The tokenizer's HTTP body limit can be lower than our raw text
+			// window, especially after escaping. Retry only unprocessed rows.
+			if len(part) > 1 && retryEmbeddingLimit(err) {
+				tokenizeRows = len(part) / 2
+				continue
+			}
 			if errors.Is(err, llm.ErrTokenizationBatchUnsupported) {
 				return nil, 0, false, nil
 			}
@@ -442,6 +452,12 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		}
 		if tooLarge {
 			rejected[n] = cost
+			// With more work queued, try a pair immediately. Otherwise a
+			// refused triple wastes three single calls before learning that
+			// two rows fit. The final group keeps the direct fallback.
+			if n == 3 && end < len(jobs) {
+				continue
+			}
 		}
 		if len(group) == 1 || tooLarge {
 			vectors, count, err = make([][]float32, len(group)), 0, nil
@@ -504,12 +520,13 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 // distinct new texts after releasing the original token window. A runner
 // rejecting a combined request can still accept each prefix individually.
 func countEmbeddingPrefixes(ctx context.Context, batcher llm.EmbeddingBatchRunner, jobs []embeddingJob, pending []int, single func(string) ([]int, error)) error {
+	limit := 64
 	for len(pending) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		n, room := 0, 16<<20
-		for n < len(pending) && len(jobs[pending[n]].text) <= room {
+		for n < len(pending) && n < limit && len(jobs[pending[n]].text) <= room {
 			room -= len(jobs[pending[n]].text)
 			n++
 		}
@@ -519,6 +536,9 @@ func countEmbeddingPrefixes(ctx context.Context, batcher llm.EmbeddingBatchRunne
 				texts[i] = jobs[pos].text
 			}
 			rows, err := batcher.TokenizeBatch(ctx, texts)
+			if cause := ctx.Err(); cause != nil {
+				return cause
+			}
 			if err == nil {
 				if len(rows) != n {
 					return fmt.Errorf("invalid prefix tokenization batch length")
@@ -529,7 +549,13 @@ func countEmbeddingPrefixes(ctx context.Context, batcher llm.EmbeddingBatchRunne
 				pending = pending[n:]
 				continue
 			}
-			if !errors.Is(err, llm.ErrTokenizationBatchUnsupported) && !retryEmbeddingLimit(err) {
+			if retryEmbeddingLimit(err) {
+				// Prefixes can be numerous. A size refusal does not imply
+				// the runner needs a separate request for each prefix.
+				limit = n / 2
+				continue
+			}
+			if !errors.Is(err, llm.ErrTokenizationBatchUnsupported) {
 				return err
 			}
 		}

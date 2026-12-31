@@ -98,7 +98,7 @@ func TestEmbeddingCapacity(t *testing.T) {
 		t.Fatalf("mixed lengths took %d calls with %d refusals", r.calls, r.refusals)
 	}
 	for _, tc := range []struct{ slots, limit, calls, failures int }{
-		{2, 128, 73, 1}, {3, 128, 74, 2}, {3, 256, 39, 1},
+		{2, 128, 73, 1}, {3, 128, 74, 2}, {3, 256, 37, 1},
 	} {
 		r, inputs = capacityInputs([]int{128}, tc.slots, tc.limit)
 		r.run(t, inputs)
@@ -249,11 +249,13 @@ func TestEmbeddingPrefixCounts(t *testing.T) {
 					t.Fatalf("inference or fallback after invalid count: %+v, %v", r, err)
 				}
 			default:
-				want := 0
-				if tc.err != nil {
+				want, batches := 0, 4
+				if tc.name == "body limit" {
+					batches = 6 // one rejected window, two accepted halves
+				} else if tc.err != nil {
 					want = 64
 				}
-				if err != nil || r.calls != 29 || r.tokenCalls != 4 || r.singleCounts != want {
+				if err != nil || r.calls != 29 || r.tokenCalls != batches || r.singleCounts != want {
 					t.Fatalf("calls=%d token batches=%d singles=%d error=%v", r.calls, r.tokenCalls, r.singleCounts, err)
 				}
 			}
