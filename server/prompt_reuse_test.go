@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -71,6 +72,51 @@ func TestChatPromptReusesExactlyCountedText(t *testing.T) {
 
 func BenchmarkChatPromptPreparedText(b *testing.B) {
 	benchmarkChatPromptText(b, false)
+}
+
+func TestChatPromptKeepsFittingRenderAcrossOversizedProbe(t *testing.T) {
+	m := &Model{Config: testConfigWithRenderer("qwen3.5")}
+	renders, counts := 0, 0
+	args := api.NewToolCallFunctionArguments()
+	args.Set("payload", []any{promptRenderProbe{calls: &renders}})
+	messages := append(longTruncationHistory(), api.Message{Role: "assistant", ToolCalls: []api.ToolCall{
+		{Function: api.ToolCallFunction{Name: "lookup", Arguments: args}},
+	}})
+	opts := &api.Options{Runner: api.Runner{NumCtx: 1}}
+	var winner, last string
+	count := func(_ context.Context, text string) (int, error) {
+		counts++
+		last = text
+		if strings.Contains(text, "Answer") {
+			return 2, nil
+		}
+		winner = text
+		return 1, nil
+	}
+	prompt, _, err := chatPrompt(t.Context(), m, count, opts, messages, nil, nil, true)
+	if err != nil || winner == "" || winner == last || prompt != winner || renders != counts {
+		t.Fatalf("renders=%d counts=%d selected=%t last=%t error=%v", renders, counts, prompt == winner, winner == last, err)
+	}
+}
+
+func BenchmarkChatPromptTruncatedQwen(b *testing.B) {
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	b.Cleanup(func() { slog.SetDefault(previous) })
+	m := &Model{Config: testConfigWithRenderer("qwen3.5")}
+	messages := longTruncationHistory()
+	messages[len(messages)-1].Content += strings.Repeat("current document ", 4096)
+	opts := &api.Options{Runner: api.Runner{NumCtx: 512}}
+	count := func(_ context.Context, text string) (int, error) {
+		return strings.Count(text, "Question ") + strings.Count(text, "Answer") + 1, nil
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		prompt, _, err := chatPrompt(b.Context(), m, count, opts, messages, nil, nil, true)
+		if err != nil || !strings.Contains(prompt, "Latest question") {
+			b.Fatalf("prompt preparation failed: %v", err)
+		}
+	}
 }
 
 func BenchmarkChatPromptAlternatingText(b *testing.B) {

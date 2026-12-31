@@ -60,11 +60,16 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 			}
 		}
 		var scratch []api.Message
+		var keepFit bool
 		currMsgIdx, err = fittingPromptStart(ctx, msgs, opts.NumCtx, func(valid []bool) int {
 			return monotonicPromptLimit(m, msgs, false, valid)
 		}, func(i int) (int, error) {
-			// Retain only the latest candidate, never every truncation attempt.
-			countedPrompt, countedStart = "", -1
+			// A failed probe can be the last step of a binary search.
+			// Keep one fitting render across probes, bounded so large
+			// requests don't hold two huge prompt strings simultaneously.
+			if !keepFit {
+				countedPrompt, countedStart = "", -1
+			}
 			candidate := msgs
 			// Isolate custom renderers and number media on the selected copy.
 			if i > 0 || !textOnly || m.Config.Renderer != "" {
@@ -78,7 +83,6 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 			if err != nil {
 				return 0, err
 			}
-			countedPrompt, countedStart = p, i
 			textTokens, err := countTokens(ctx, p)
 			if err != nil {
 				return 0, err
@@ -87,10 +91,15 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 				return 0, errors.New("runner returned a negative chat token count")
 			}
 			mediaTokens := budget.at(i)
-			if mediaTokens > math.MaxInt-textTokens {
-				return math.MaxInt, nil
+			total := math.MaxInt
+			if mediaTokens <= math.MaxInt-textTokens {
+				total = textTokens + mediaTokens
 			}
-			return textTokens + mediaTokens, nil
+			if !keepFit || total <= opts.NumCtx {
+				countedPrompt, countedStart = p, i
+				keepFit = total <= opts.NumCtx && len(p) <= 1<<20
+			}
+			return total, nil
 		})
 		if err != nil {
 			return "", nil, err
