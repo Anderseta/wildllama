@@ -19,6 +19,9 @@ const (
 	MaxArraySize    = 64 << 20
 
 	MaxTensorDims = 4
+	// Video and image checkpoints can store 3D convolutions as five
+	// separate axes. Never pass those descriptors to the text backend.
+	maxMediaTensorDims = 5
 )
 
 const (
@@ -51,7 +54,8 @@ type File struct {
 
 	file         *os.File
 	reader       *bufferedReader
-	tensorFields [MaxTensorDims*8 + 12]byte
+	tensorFields [maxMediaTensorDims*8 + 12]byte
+	media        bool
 	shapeBuf     []uint64
 	nameBuf      strings.Builder
 	indexOnce    sync.Once
@@ -147,6 +151,10 @@ func tensorAlignment(value KeyValue) (int64, error) {
 }
 
 func (f *File) readTensor() (TensorInfo, error) {
+	limit := uint32(MaxTensorDims)
+	if f.media {
+		limit = maxMediaTensorDims
+	}
 	// Most expert descriptors fit entirely in the current input window.
 	// Keep the scalar reader for refill boundaries and legacy terminators.
 	if f.Version > 1 && f.reader.Buffered() >= 24 {
@@ -155,7 +163,7 @@ func (f *File) readTensor() (TensorInfo, error) {
 		if n <= MaxStringLength && n <= uint64(len(buf)-24) {
 			start := 12 + int(n)
 			dims := f.byteOrder.Uint32(buf[start-4:])
-			if dims <= MaxTensorDims {
+			if dims <= limit {
 				end := start + 8*int(dims) + 12
 				if end <= len(buf) {
 					tensor, err := f.decodeTensor(f.tensorName(buf[8:start-4]), dims, buf[start:end])
@@ -174,8 +182,8 @@ func (f *File) readTensor() (TensorInfo, error) {
 	if err != nil {
 		return TensorInfo{}, err
 	}
-	if dims > MaxTensorDims {
-		return TensorInfo{}, fmt.Errorf("%w tensor dimensions %d exceeds maximum %d", ErrUnsupported, dims, MaxTensorDims)
+	if dims > limit {
+		return TensorInfo{}, fmt.Errorf("%w tensor dimensions %d exceeds maximum %d", ErrUnsupported, dims, limit)
 	}
 
 	// The remaining fields have a bounded length. Decode them together
@@ -217,7 +225,7 @@ func (f *File) decodeTensor(name string, dims uint32, fields []byte) (TensorInfo
 	// Small, independent slabs avoid a heap object per expert tensor.
 	// Cap each slice so appending to a shape cannot change the next one.
 	if len(f.shapeBuf) < int(dims) {
-		f.shapeBuf = make([]uint64, min(f.tensors.count, 256)*MaxTensorDims)
+		f.shapeBuf = make([]uint64, max(uint64(dims), min(f.tensors.count, 256)*MaxTensorDims))
 	}
 	shape := f.shapeBuf[:dims:dims]
 	f.shapeBuf = f.shapeBuf[dims:]

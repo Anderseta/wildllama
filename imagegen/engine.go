@@ -867,6 +867,15 @@ func (e *Engine) Run(ctx context.Context, p Profile, r Request, progress func(Pr
 	if pinnedLoRA != nil {
 		defer pinnedLoRA.Close()
 		r.loraDir = filepath.Dir(pinnedLoRA.Name())
+	} else if loraTags != "" {
+		r.loraDir, r.loraAliases = filepath.Join(jobDir, "loras"), true
+		active := 0
+		for _, lora := range p.requestLoRAs(r.ReferenceImages) {
+			if lora.Scale != 0 {
+				defer forgetConditioningDigest(filepath.Join(r.loraDir, jobLoRAName(active, lora.Path)))
+				active++
+			}
+		}
 	}
 	if r.Video == nil {
 		if r.Series != nil || len(r.ReferenceImages) > 0 && p.StageComponents && p.OffloadToCPU {
@@ -1595,6 +1604,10 @@ func sameComponentPath(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
 }
 
+func jobLoRAName(index int, path string) string {
+	return fmt.Sprintf("lora-%d%s", index, strings.ToLower(filepath.Ext(path)))
+}
+
 func prepareLoRAs(ctx context.Context, loras []LoRA, jobDir string) (string, error) {
 	var tags strings.Builder
 	active := 0
@@ -1611,7 +1624,7 @@ func prepareLoRAs(ctx context.Context, loras []LoRA, jobDir string) (string, err
 		}
 		// Match the active order used by the conditioning cache, even if the
 		// user keeps disabled entries in the middle of the profile.
-		name := fmt.Sprintf("lora-%d%s", active, strings.ToLower(filepath.Ext(lora.Path)))
+		name := jobLoRAName(active, lora.Path)
 		active++
 		target := filepath.Join(directory, name)
 		// Same-volume links avoid duplicating selected local adapters. A bounded

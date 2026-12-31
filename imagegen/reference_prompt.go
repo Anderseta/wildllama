@@ -2,6 +2,7 @@ package imagegen
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -94,7 +95,12 @@ func detectImageReferenceAdapter(path string) *imageReferenceAdapter {
 	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".gguf":
-		metadata, err := gguf.ReadFileMetadata(path, 32)
+		file, err := os.Open(path)
+		if err != nil {
+			return nil
+		}
+		defer file.Close()
+		metadata, err := gguf.ReadDiffusionMetadata(file, 32)
 		if err != nil {
 			return nil
 		}

@@ -111,6 +111,7 @@ type Request struct {
 	Series            *ImageSeries `json:"-"`
 	seriesRun         *imageSeriesRun
 	loraDir           string
+	loraAliases       bool               // The runner reads job-local files in active adapter order.
 	Video             *VideoOptions      `json:"-"`
 	VoiceReference    []byte             `json:"-"` // Private, normalized WAV for a MiniMax video job.
 	VideoCheckpoint   *VideoCheckpoint   `json:"-"`

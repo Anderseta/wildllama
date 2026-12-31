@@ -274,6 +274,12 @@ func installLoRA(ctx context.Context, modelsDir string, c Component, progress fu
 	if err := ctx.Err(); err != nil {
 		return asset, err
 	}
+	// An adapter can be replaced between the transfer's final callback
+	// and inspection. A valid LoRA header does not prove the selected hash.
+	if !component.RecordedDownload() {
+		asset.Error = "LoRA changed after verification"
+		return asset, errors.New(asset.Error)
+	}
 	asset.Ready = true
 	asset.MOSSEdit = inspection.MOSSEdit
 	if err := writeLoRAAsset(filepath.Join(writeDir, loraManifestName), asset); err != nil {
@@ -356,7 +362,7 @@ func LoRALibrary(modelsDir string) ([]LoRAAsset, error) {
 			continue
 		}
 		expected := filepath.Join(library, entry.Name(), "adapter"+ext)
-		if filepath.Clean(expected) != filepath.Clean(asset.Path) {
+		if !sameComponentPath(expected, asset.Path) {
 			continue
 		}
 		asset.Ready = false

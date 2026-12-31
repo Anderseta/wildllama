@@ -237,8 +237,18 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	if len(request.ReferenceImages) == 0 || !profile.UsesMOSSEdit() {
 		conditioningProfile.MOSSEditLoRA = nil
 	}
+	// Reuse scratch space without putting private inputs or one-off job
+	// aliases into the persistent digest index.
+	jobFiles := conditioningDigestMemo{scratch: memo.scratch}
 	for i, lora := range conditioningProfile.requestLoRAs(request.ReferenceImages) {
-		identity, err := memo.fileIdentity(ctx, lora.Path, true, report)
+		reader, path := memo, lora.Path
+		if request.loraAliases {
+			// The library path may already point to the next adapter. Hash
+			// the bytes the child actually opens, keeping its ephemeral name
+			// out of the serialized profile and cache namespace.
+			reader, path = &jobFiles, filepath.Join(request.loraDir, jobLoRAName(i, lora.Path))
+		}
+		identity, err := reader.fileIdentity(ctx, path, true, report)
 		if err != nil {
 			return nil, err
 		}
@@ -247,11 +257,11 @@ func conditioningCacheEnvironment(ctx context.Context, config Config, profile Pr
 	if !request.crop.Empty() {
 		components["reference-crop"] = request.crop.String()
 	}
-	// Reuse the weight reader's scratch buffer for all references, without
-	// giving private inputs access to the persistent weight digest index.
-	references := conditioningDigestMemo{scratch: memo.scratch}
+	if cap(memo.scratch) > cap(jobFiles.scratch) {
+		jobFiles.scratch = memo.scratch
+	}
 	for i, path := range request.ReferenceImages {
-		identity, err := references.fileIdentity(ctx, path, true, report)
+		identity, err := jobFiles.fileIdentity(ctx, path, true, report)
 		if err != nil {
 			return nil, err
 		}

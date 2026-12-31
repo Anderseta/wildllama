@@ -132,7 +132,11 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 	result.Size = info.Size()
 	if strings.EqualFold(filepath.Ext(f.Name()), ".gguf") {
 		result.Format = "GGUF"
-		metadata, err := gguf.ReadMetadataFromFile(f, 32)
+		read := gguf.ReadMetadataFromFile
+		if role == "diffusion_model" || role == "vae" {
+			read = gguf.ReadDiffusionMetadata
+		}
+		metadata, err := read(f, 32)
 		if err != nil {
 			return result, fmt.Errorf("invalid image GGUF metadata: %w", err)
 		}

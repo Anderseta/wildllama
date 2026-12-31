@@ -1,6 +1,6 @@
 //go:build windows
 
-package imagegen
+package filesnapshot
 
 import (
 	"fmt"
@@ -13,7 +13,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func conditioningFileStamp(file *os.File, info os.FileInfo) (string, bool) {
+// Stamp captures file identity, change time, size and write time from the
+// same open file. It does not read the file's contents.
+func Stamp(file *os.File, info os.FileInfo) (string, bool) {
 	var id windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &id); err != nil {
 		return "", false
@@ -28,7 +30,7 @@ func conditioningFileStamp(file *os.File, info os.FileInfo) (string, bool) {
 	return fmt.Sprintf("%x:%x:%x:%d:%d:%d", id.VolumeSerialNumber, id.FileIndexHigh, id.FileIndexLow, basic.Change, info.Size(), info.ModTime().UnixNano()), true
 }
 
-func conditioningStampCanReuse(stamp string) bool {
+func CanReuseStamp(stamp string) bool {
 	parts := strings.Split(stamp, ":")
 	if len(parts) != 6 {
 		return false

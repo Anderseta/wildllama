@@ -54,20 +54,26 @@ func readFileMetadata(path string, maxArraySize int, names map[string]struct{}) 
 		}
 	}()
 
-	return readMetadataFromFile(file, maxArraySize, names)
+	return readMetadataFromFile(file, maxArraySize, names, false)
 }
 
 // ReadMetadataFromFile consumes the GGUF header from a regular file positioned
 // at its start. The caller retains ownership of the file.
 func ReadMetadataFromFile(file *os.File, maxArraySize int) (*Metadata, error) {
-	return readMetadataFromFile(file, maxArraySize, nil)
+	return readMetadataFromFile(file, maxArraySize, nil, false)
 }
 
-func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]struct{}) (*Metadata, error) {
+// ReadDiffusionMetadata inspects diffusion and VAE components, including 5D
+// convolution filters. Like ReadMetadataFromFile it does not own the file.
+func ReadDiffusionMetadata(file *os.File, maxArraySize int) (*Metadata, error) {
+	return readMetadataFromFile(file, maxArraySize, nil, true)
+}
+
+func readMetadataFromFile(file *os.File, maxArraySize int, names map[string]struct{}, media bool) (*Metadata, error) {
 	if maxArraySize == 0 {
 		maxArraySize = defaultMetadataArraySize
 	}
-	f := &File{file: file, maxArraySize: maxArraySize}
+	f := &File{file: file, maxArraySize: maxArraySize, media: media}
 	defer f.stopReading()
 	if err := f.readHeader(); err != nil {
 		return nil, err

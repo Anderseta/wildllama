@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -100,9 +101,14 @@ func readBundle(path string) (Bundle, error) {
 	}
 	defer f.Close()
 	var b Bundle
+	// Defer the profile until we know which recipe supplies missing settings.
+	manifest := struct {
+		*Bundle
+		Profile json.RawMessage `json:"profile"`
+	}{Bundle: &b}
 	reader := &io.LimitedReader{R: f, N: maxBundleBytes + 1}
 	decoder := json.NewDecoder(reader)
-	if err := decoder.Decode(&b); err != nil {
+	if err := decoder.Decode(&manifest); err != nil {
 		return b, fmt.Errorf("invalid image model manifest: %w", err)
 	}
 	var extra any
@@ -117,7 +123,6 @@ func readBundle(path string) (Bundle, error) {
 	}
 	b.Directory = filepath.Dir(path)
 	roles := map[string]bool{}
-	loras := map[string]bool{}
 	for i := range b.Components {
 		c := &b.Components[i]
 		switch c.Role {
@@ -134,10 +139,11 @@ func readBundle(path string) (Bundle, error) {
 		}
 		c.Path = filepath.Clean(c.Path)
 		if c.Role == "lora" {
-			if loras[c.Path] {
-				return b, errors.New("duplicate image LoRA component")
+			for _, previous := range b.Components[:i] {
+				if previous.Role == "lora" && sameComponentPath(previous.Path, c.Path) {
+					return b, errors.New("duplicate image LoRA component")
+				}
 			}
-			loras[c.Path] = true
 		}
 		if c.Role != "vision_encoder" {
 			c.Required = true
@@ -148,18 +154,61 @@ func readBundle(path string) (Bundle, error) {
 			return b, fmt.Errorf("missing %s component", role)
 		}
 	}
-	if b.Profile.Width == 0 {
-		profileID := b.ID
-		if b.RecipeID != "" {
-			profileID = b.RecipeID
-		}
-		b.Profile = DefaultProfile(profileID)
+	profileID := b.RecipeID
+	if profileID == "" {
+		profileID = b.ID
+	}
+	b.Profile, err = bundleProfile(manifest.Profile, profileID)
+	if err != nil {
+		return b, fmt.Errorf("invalid image model profile: %w", err)
 	}
 	bindProfile(&b)
 	if err := ValidateProfile(b.Profile); err != nil {
 		return b, err
 	}
 	return b, nil
+}
+
+// A manifest may specify only an adapter, a memory limit or another override.
+// Complete saved profiles keep the existing Profile.UnmarshalJSON semantics.
+func bundleProfile(data json.RawMessage, id string) (Profile, error) {
+	defaults := DefaultProfile(id)
+	if len(data) == 0 {
+		return defaults, nil
+	}
+	var shape struct {
+		Width, Height, Steps *int
+		Sampler              *string
+	}
+	if err := json.Unmarshal(data, &shape); err != nil {
+		return Profile{}, err
+	}
+	type fields Profile
+	if shape.Width != nil && shape.Height != nil && shape.Steps != nil && shape.Sampler != nil {
+		if *shape.Width == 0 {
+			// Legacy manifests also serialized a completely empty Profile{}.
+			var supplied fields
+			if err := json.Unmarshal(data, &supplied); err != nil {
+				return Profile{}, err
+			}
+			if reflect.ValueOf(supplied).IsZero() {
+				return defaults, nil
+			}
+		}
+		var p Profile
+		err := json.Unmarshal(data, &p)
+		return p, err
+	}
+	p := defaults
+	if shape.Steps != nil && *shape.Steps != defaults.Steps {
+		// The recipe's fixed schedule is valid only at its original step count.
+		p.Sigmas = ""
+	}
+	// Bypass the regular unmarshaler, which would zero unspecified fields.
+	if err := json.Unmarshal(data, (*fields)(&p)); err != nil {
+		return Profile{}, err
+	}
+	return p, nil
 }
 
 func bindProfile(b *Bundle) {
@@ -209,6 +258,12 @@ func refreshBundle(b *Bundle) {
 	// Files appearing later may have the right header and size even though
 	// their hash failed or the installer never reached them.
 	refreshBundleState(b, b.RecipeID != "" && !b.Ready)
+	if b.Ready {
+		if err := b.checkProfileFiles(nil); err != nil {
+			b.Ready = false
+			b.Missing = append(b.Missing, err.Error())
+		}
+	}
 }
 
 func refreshBundleState(b *Bundle, requireReceipts bool) {
@@ -386,6 +441,58 @@ func (files importSidecars) check() error {
 	return nil
 }
 
+// Profile-only files are not covered by the component loop. Check them both
+// at import and on later catalog reads, without rehashing installed weights.
+func (b Bundle) checkProfileFiles(files importSidecars) error {
+	declared := func(role, path string) bool {
+		for _, c := range b.Components {
+			if c.Role == role && sameComponentPath(c.Path, path) {
+				return true
+			}
+		}
+		return false
+	}
+	check := func(role, path string) error {
+		if declared(role, path) {
+			return nil
+		}
+		if files != nil {
+			if err := files.capture(role, path); err != nil {
+				return err
+			}
+		}
+		if err := inspectImportComponent(role, path, b.Profile); err != nil {
+			return fmt.Errorf("%s: %w", role, err)
+		}
+		return nil
+	}
+	p := b.Profile
+	if p.Tokenizer != "" || p.ModelID == MOSSRecipeID {
+		if err := check("tokenizer", p.Tokenizer); err != nil {
+			return err
+		}
+	}
+	if p.VisionEncoder != "" && !sameComponentPath(p.VisionEncoder, p.TextEncoder) {
+		if err := check("vision_encoder", p.VisionEncoder); err != nil {
+			return err
+		}
+	}
+	if files == nil && b.RecipeID != "" {
+		// Packaged adapters are checked with the recipe's other components.
+		// Imported profiles can point to mutable files outside our library.
+		p.LoRAs = nil
+		for _, lora := range b.Profile.LoRAs {
+			if lora.Scale != 0 && !declared("lora", lora.Path) {
+				p.LoRAs = append(p.LoRAs, lora)
+			}
+		}
+		if p.MOSSEditLoRA != nil && declared("lora", p.MOSSEditLoRA.Path) {
+			p.MOSSEditLoRA = nil
+		}
+	}
+	return p.validateLoRAs(true, files)
+}
+
 // ImportLocal validates an explicit bundle manifest and registers immutable
 // component references. Existing large weights are not copied or moved.
 func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, error) {
@@ -404,11 +511,8 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 		return b, err
 	}
 	checked := make([]videoFileSnapshot, len(b.Components))
-	var hasTokenizer, hasVision bool
 	for i := range b.Components {
 		c := &b.Components[i]
-		hasTokenizer = hasTokenizer || c.Role == "tokenizer"
-		hasVision = hasVision || c.Role == "vision_encoder"
 		if err := ctx.Err(); err != nil {
 			return b, err
 		}
@@ -432,23 +536,7 @@ func ImportLocal(ctx context.Context, modelsDir, bundlePath string) (Bundle, err
 	}
 	// A local profile can also reference files outside the component list.
 	sidecars := make(importSidecars)
-	if !hasTokenizer && (b.Profile.Tokenizer != "" || b.Profile.ModelID == MOSSRecipeID) {
-		if err := sidecars.capture("tokenizer", b.Profile.Tokenizer); err != nil {
-			return b, err
-		}
-		if err := validateTokenizerFile(b.Profile.Tokenizer); err != nil {
-			return b, fmt.Errorf("tokenizer: %w", err)
-		}
-	}
-	if !hasVision && b.Profile.VisionEncoder != "" && !sameComponentPath(b.Profile.VisionEncoder, b.Profile.TextEncoder) {
-		if err := sidecars.capture("vision_encoder", b.Profile.VisionEncoder); err != nil {
-			return b, err
-		}
-		if err := inspectImportComponent("vision_encoder", b.Profile.VisionEncoder, b.Profile); err != nil {
-			return b, fmt.Errorf("vision_encoder: %w", err)
-		}
-	}
-	if err := b.Profile.validateLoRAs(true, sidecars); err != nil {
+	if err := b.checkProfileFiles(sidecars); err != nil {
 		return b, err
 	}
 	// Only stream multi-GB files once all headers and active adapters pass.
