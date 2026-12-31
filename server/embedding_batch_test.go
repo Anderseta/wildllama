@@ -40,7 +40,7 @@ func TestEmbeddingSingleSlotErrorStopsWorkers(t *testing.T) {
 	for i := range inputs {
 		inputs[i].text = fmt.Sprint(i)
 	}
-	vec, n, err := embedIndividualInputs(ctx, inputs, r, func(ctx context.Context, _ embeddingInput, ids []int) ([]float32, int, error) {
+	vec, n, err := embedIndividualInputs(ctx, inputs, r, embeddingTruncation{}, func(ctx context.Context, _ embeddingInput, ids []int) ([]float32, int, error) {
 		if len(ids) != 1 {
 			return nil, 0, errors.New("unexpected individual fallback")
 		}
@@ -57,10 +57,34 @@ func TestEmbeddingSingleSlotErrorStopsWorkers(t *testing.T) {
 	}
 }
 
+func TestEmbeddingSingleSlotRetainedTokens(t *testing.T) {
+	// This tokenizer assigns identical IDs to any texts of equal length.
+	// Only the truncated ones will actually be sent as identical text.
+	inputs := []embeddingInput{{text: "a b"}, {text: "c d"}, {text: "e f g"}, {text: "h i j"}, {text: "h i j"}}
+	var calls atomic.Int32
+	rows, total, err := embedIndividualInputs(t.Context(), inputs, &oneSlotTokenizer{}, embeddingTruncation{contextLimit: 2, truncate: true},
+		func(_ context.Context, item embeddingInput, ids []int) ([]float32, int, error) {
+			calls.Add(1)
+			if len(ids) > 2 {
+				return []float32{42}, 2, nil
+			}
+			return []float32{float32(item.text[0])}, len(ids), nil
+		})
+	if err != nil || calls.Load() != 3 || total != 10 || len(rows) != 5 || rows[0][0] != 'a' || rows[1][0] != 'c' {
+		t.Fatalf("rows=%v count=%d calls=%d err=%v", rows, total, calls.Load(), err)
+	}
+	for i, v := range rows[2:] {
+		if len(v) != 1 || v[0] != 42 {
+			t.Fatalf("row %d shared storage or lost its source: %v", i+2, v)
+		}
+		v[0]++
+	}
+}
+
 func TestEmbeddingSingleSlotBypassesMediaAndLargeInputs(t *testing.T) {
 	r := &oneSlotTokenizer{}
 	inputs := []embeddingInput{{text: "alpha"}, {text: "beta"}, {text: "beta", media: [][]byte{{1}}}, {text: strings.Repeat("a", 256<<10+1)}, {text: "gamma"}, {text: "delta"}, {text: "alpha"}}
-	rows, n, err := embedIndividualInputs(t.Context(), inputs, r, func(_ context.Context, item embeddingInput, ids []int) ([]float32, int, error) {
+	rows, n, err := embedIndividualInputs(t.Context(), inputs, r, embeddingTruncation{}, func(_ context.Context, item embeddingInput, ids []int) ([]float32, int, error) {
 		individual := len(item.media) > 0 || len(item.text) > 256<<10
 		if (ids == nil) != individual {
 			return nil, 0, fmt.Errorf("wrong tokenization path for %d bytes, media=%d", len(item.text), len(item.media))
@@ -346,7 +370,7 @@ func TestEmbeddingMediaOrder(t *testing.T) {
 
 func TestIndividualEmbeddingReuseExcludesMedia(t *testing.T) {
 	input := []embeddingInput{{text: "same"}, {text: "same", media: [][]byte{{2}}}, {text: "same"}, {text: "same", media: [][]byte{{4}}}}
-	vectors, count, err := embedIndividualInputs(t.Context(), input, nil, func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
+	vectors, count, err := embedIndividualInputs(t.Context(), input, nil, embeddingTruncation{}, func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
 		val := 1
 		if len(item.media) != 0 {
 			val = int(item.media[0][0])
@@ -375,7 +399,7 @@ func TestIndividualEmbeddingMediaIdentity(t *testing.T) {
 		{text: "a"},
 	}
 	var calls atomic.Int32
-	rows, n, err := embedIndividualInputs(t.Context(), input, nil, func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
+	rows, n, err := embedIndividualInputs(t.Context(), input, nil, embeddingTruncation{}, func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
 		calls.Add(1)
 		v := int(item.text[0] - 'a')
 		for _, data := range item.media {
@@ -416,7 +440,7 @@ func BenchmarkEmbeddingMediaReuse(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				rows, n, err := embedIndividualInputs(b.Context(), input, nil, single)
+				rows, n, err := embedIndividualInputs(b.Context(), input, nil, embeddingTruncation{}, single)
 				if err != nil || n != len(input) || len(rows) != n {
 					b.Fatalf("rows=%d n=%d err=%v", len(rows), n, err)
 				}
@@ -538,7 +562,7 @@ func TestEmbeddingBatchRejectsLateCompletionAfterCancel(t *testing.T) {
 func TestIndividualEmbeddingIgnoresLateCompletionAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	rows, count, err := embedIndividualInputs(ctx, []embeddingInput{{text: "one"}}, nil, func(context.Context, embeddingInput, []int) ([]float32, int, error) {
+	rows, count, err := embedIndividualInputs(ctx, []embeddingInput{{text: "one"}}, nil, embeddingTruncation{}, func(context.Context, embeddingInput, []int) ([]float32, int, error) {
 		cancel()
 		return []float32{1}, 1, nil
 	})
@@ -561,7 +585,7 @@ func TestEmbeddingDimensionsMustMatchAcrossGroups(t *testing.T) {
 	if !used || err == nil || n != 0 || rows != nil {
 		t.Errorf("batch rows=%v count=%d used=%v err=%v", rows, n, used, err)
 	}
-	rows, n, err = embedIndividualInputs(t.Context(), input, nil, func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
+	rows, n, err = embedIndividualInputs(t.Context(), input, nil, embeddingTruncation{}, func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
 		if item.text == "four" {
 			return single(item)
 		}

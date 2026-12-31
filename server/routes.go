@@ -1339,35 +1339,26 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		contextLimit = window
 	}
 	// Keep the conservative defaults for GGUFs predating the tokenizer flags.
-	addBOS := m.metadata.Bool("tokenizer.ggml.add_bos_token", true)
-	addEOS := m.metadata.Bool("tokenizer.ggml.add_eos_token", true)
-	bos := embeddingSpecialToken(m.metadata, "tokenizer.ggml.bos_token_id")
-	eos := embeddingSpecialToken(m.metadata, "tokenizer.ggml.eos_token_id")
-	truncate := req.Truncate == nil || *req.Truncate
+	policy := embeddingTruncation{
+		contextLimit: contextLimit,
+		addBOS:       m.metadata.Bool("tokenizer.ggml.add_bos_token", true),
+		addEOS:       m.metadata.Bool("tokenizer.ggml.add_eos_token", true),
+		bos:          embeddingSpecialToken(m.metadata, "tokenizer.ggml.bos_token_id"),
+		eos:          embeddingSpecialToken(m.metadata, "tokenizer.ggml.eos_token_id"),
+		truncate:     req.Truncate == nil || *req.Truncate,
+	}
 	prepareText := func(ctx context.Context, text string, tokens []int, limit int, prefixes *embeddingPrefixWindow) (string, bool, error) {
 		if err := ctx.Err(); err != nil {
 			return "", false, err
 		}
-		ctxLen := contextLimit
-		if limit > 0 {
-			ctxLen = min(ctxLen, limit)
-		}
-		if len(tokens) > 0 && addBOS && tokens[0] != bos {
-			ctxLen--
-		}
-		// Reserve EOS for the prefix that will actually reach the runner.
-		// Truncation may discard a terminal EOS or expose one earlier.
-		if retained := min(len(tokens), ctxLen); addEOS && retained > 0 && tokens[retained-1] != eos {
-			ctxLen--
-		}
-
+		ctxLen := policy.capacity(tokens, limit)
 		if ctxLen <= 0 {
 			return "", false, fmt.Errorf("input after truncation exceeds maximum context length")
 		}
 		if len(tokens) <= ctxLen {
 			return text, false, nil
 		}
-		if !truncate {
+		if !policy.truncate {
 			return "", false, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "the input length exceeds the context length"}
 		}
 
@@ -1397,7 +1388,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			if err != nil {
 				return nil, 0, err
 			}
-			if truncate && !changed {
+			if policy.truncate && !changed {
 				retryTokens, reuseTokens = tokens, true
 			}
 		}
@@ -1416,7 +1407,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		// Only a runner 413 (input over context length) justifies a truncation
 		// retry. Everything else — 400 media validation, marker mismatches,
 		// malformed payloads — belongs to the caller unchanged.
-		if !truncate || !retryEmbeddingLimit(err) {
+		if !policy.truncate || !retryEmbeddingLimit(err) {
 			return nil, 0, err
 		}
 
@@ -1500,7 +1491,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		var widthOnce sync.Once
 		var nativeWidth int
 		batcher, _ := r.(llm.EmbeddingBatchRunner)
-		embeddings, totalTokens, err = embedIndividualInputs(ctx, input, batcher, func(ctx context.Context, item embeddingInput, tokens []int) ([]float32, int, error) {
+		embeddings, totalTokens, err = embedIndividualInputs(ctx, input, batcher, policy, func(ctx context.Context, item embeddingInput, tokens []int) ([]float32, int, error) {
 			vector, count, err := embedWithRetry(ctx, item, false, tokens)
 			if err != nil {
 				return nil, 0, err

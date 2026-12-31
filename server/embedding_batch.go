@@ -64,10 +64,30 @@ func addEmbeddingTokens(total *int, n int) error {
 	return nil
 }
 
+type embeddingTruncation struct {
+	contextLimit, bos, eos   int
+	addBOS, addEOS, truncate bool
+}
+
+// Planning and execution must agree on the exact prefix sent to Detokenize.
+func (p embeddingTruncation) capacity(tokens []int, limit int) int {
+	n := p.contextLimit
+	if limit > 0 {
+		n = min(n, limit)
+	}
+	if len(tokens) > 0 && p.addBOS && tokens[0] != p.bos {
+		n--
+	}
+	// Truncation may discard a terminal EOS or expose one earlier.
+	if retained := min(len(tokens), n); p.addEOS && retained > 0 && tokens[retained-1] != p.eos {
+		n--
+	}
+	return n
+}
+
 // Each active input owns its tokenizer result through a possible retry.
-// Only reuse a finished embedding within this request, for identical text
-// and the same ordered media payloads.
-func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher llm.EmbeddingBatchRunner, single func(context.Context, embeddingInput, []int) ([]float32, int, error)) ([][]float32, int, error) {
+// Reuse only within the request, with the same ordered media payloads.
+func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher llm.EmbeddingBatchRunner, policy embeddingTruncation, single func(context.Context, embeddingInput, []int) ([]float32, int, error)) ([][]float32, int, error) {
 	if len(inputs) == 1 {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
@@ -113,8 +133,15 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 	}
 	var firstMedia map[mediaKey]int
 	var seed maphash.Seed
-	type duplicate struct{ from, to int }
-	var duplicates []duplicate
+	// A raw duplicate may be discovered before its source gets folded into
+	// an earlier token prefix. Resolve in input order after all workers finish.
+	var duplicateOf []int
+	reuse := func(from, to int) {
+		if duplicateOf == nil {
+			duplicateOf = make([]int, len(inputs))
+		}
+		duplicateOf[to] = from + 1
+	}
 	submit := func(i int, ids []int) {
 		group.Go(func() error {
 			if err := workCtx.Err(); err != nil {
@@ -154,7 +181,29 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 				return fmt.Errorf("invalid tokenization batch length")
 			}
 		}
+		// Only truncated texts go through Detokenize. Equal token IDs do
+		// not imply identical raw strings for inputs that fit. Match before
+		// handing any rows to workers and retain no IDs across windows.
+		if policy.truncate && len(rows) > 1 {
+			var prefixes [window][]int
+			for j, ids := range rows {
+				n := policy.capacity(ids, 0)
+				if n <= 0 || len(ids) <= n {
+					continue
+				}
+				prefixes[j] = ids[:n]
+				for k, prev := range prefixes[:j] {
+					if slices.Equal(prev, prefixes[j]) {
+						reuse(pending[k], pending[j])
+						break
+					}
+				}
+			}
+		}
 		for j := range texts {
+			if duplicateOf != nil && duplicateOf[pending[j]] != 0 {
+				continue
+			}
 			var ids []int
 			if rows != nil {
 				ids = rows[j]
@@ -172,7 +221,7 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 		}
 		if len(item.media) == 0 {
 			if previous, found := first[item.text]; found {
-				duplicates = append(duplicates, duplicate{previous, i})
+				reuse(previous, i)
 				continue
 			}
 			first[item.text] = i
@@ -195,7 +244,7 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 			// A hash only selects a candidate. Verify every byte and each
 			// attachment boundary before reusing the original row.
 			if previous, found := firstMedia[key]; found && slices.EqualFunc(inputs[previous].media, item.media, bytes.Equal) {
-				duplicates = append(duplicates, duplicate{previous, i})
+				reuse(previous, i)
 				continue
 			}
 			firstMedia[key] = i
@@ -224,14 +273,17 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	for _, d := range duplicates {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		vectors[d.to], counts[d.to] = slices.Clone(vectors[d.from]), counts[d.from]
-	}
 	var total int
 	for i, n := range counts {
+		if duplicateOf != nil && duplicateOf[i] != 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			from := duplicateOf[i] - 1
+			vectors[i] = slices.Clone(vectors[from])
+			n = counts[from]
+			counts[i] = n
+		}
 		if len(vectors[i]) != len(vectors[0]) {
 			return nil, 0, fmt.Errorf("inconsistent embedding dimensions in response")
 		}
