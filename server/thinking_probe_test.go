@@ -22,7 +22,7 @@ func TestThinkingProbeCancellationDoesNotPoisonNextLookup(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		ctx, cancel := context.WithCancel(t.Context())
 		var states []string
-		analyzeNativeThinking(ctx, m, func(progress api.ThinkingProgress) {
+		analyzeNativeThinking(ctx, m, m.Capabilities(), func(progress api.ThinkingProgress) {
 			states = append(states, progress.State)
 			cancel()
 		})
@@ -52,7 +52,7 @@ func TestThinkingAnalysisDefersToKnownRunnerLevels(t *testing.T) {
 			t.Fatalf("fixture %s missing %s", spec.arch, spec.level)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
-		analyzeNativeThinking(ctx, m, func(p api.ThinkingProgress) {
+		analyzeNativeThinking(ctx, m, m.Capabilities(), func(p api.ThinkingProgress) {
 			t.Errorf("%s unnecessarily probed, got %s", spec.arch, p.State)
 			cancel()
 		})

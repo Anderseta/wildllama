@@ -289,10 +289,10 @@ func (s *Server) scheduleWithCapabilities(ctx context.Context, m *Model, availab
 		return nil, nil, nil, fmt.Errorf("'llama3.2-vision' is no longer compatible with your version of Ollama and has been replaced by a newer version. To re-download, run 'ollama pull llama3.2-vision'")
 	}
 
+	if available == nil {
+		available = m.Capabilities()
+	}
 	if len(caps) != 0 {
-		if available == nil {
-			available = m.Capabilities()
-		}
 		if err := m.checkCapabilities(available, caps); err != nil {
 			return nil, nil, nil, fmt.Errorf("%s %w", m.Name, err)
 		}
@@ -310,11 +310,11 @@ func (s *Server) scheduleWithCapabilities(ctx context.Context, m *Model, availab
 		return nil, nil, nil, err
 	}
 
-	return s.acquireInferenceRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+	return s.acquireInferenceRunner(ctx, m, available, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
 }
 
-func (s *Server) acquireInferenceRunner(ctx context.Context, m *Model, opts api.Options, keepAlive *api.Duration, numCtxAuto, numBatchAuto bool, shift *bool) (llm.LlamaServer, *Model, *api.Options, error) {
-	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+func (s *Server) acquireInferenceRunner(ctx context.Context, m *Model, available []model.Capability, opts api.Options, keepAlive *api.Duration, numCtxAuto, numBatchAuto bool, shift *bool) (llm.LlamaServer, *Model, *api.Options, error) {
+	runnerCh, errCh := s.sched.getRunnerForModel(ctx, m, available, opts, keepAlive, numCtxAuto, numBatchAuto, shift, false)
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
@@ -2189,13 +2189,14 @@ func modelInfoForManifest(ctx context.Context, req api.ShowRequest, name model.N
 		}
 	}
 
+	available := m.Capabilities()
 	resp := &api.ShowResponse{
 		License:      strings.Join(m.License, "\n"),
 		System:       m.System,
 		Template:     m.Template.String(),
 		Details:      modelDetails,
 		Messages:     m.Messages,
-		Capabilities: m.publicCapabilities(),
+		Capabilities: m.publicCapabilitiesFor(available),
 		ModifiedAt:   mf.FileInfo().ModTime(),
 		Requires:     m.Config.Requires,
 		// Several integrations crash on a nil/omitempty+empty ModelInfo, so by
@@ -2207,7 +2208,7 @@ func modelInfoForManifest(ctx context.Context, req api.ShowRequest, name model.N
 	resp.Parser = m.Config.Parser
 	resp.TemplateSource = m.templateSource()
 	if !slices.Contains(resp.Capabilities, model.CapabilityDecision) {
-		analyzeNativeThinking(ctx, m, nil)
+		analyzeNativeThinking(ctx, m, available, nil)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -2295,13 +2296,13 @@ func modelInfoForManifest(ctx context.Context, req api.ShowRequest, name model.N
 	}
 
 	// Image and embedding models have safetensors layers rather than a GGUF.
-	if slices.Contains(m.Capabilities(), model.CapabilityImage) {
+	if slices.Contains(available, model.CapabilityImage) {
 		if req.Verbose {
 			resp.Tensors = scanSafetensorsLayers(mf, true, false).tensors
 		}
 		return resp, nil
 	}
-	if m.IsMLX() && slices.Contains(m.Capabilities(), model.CapabilityEmbedding) {
+	if m.IsMLX() && slices.Contains(available, model.CapabilityEmbedding) {
 		info, tensors, _ := readSafetensorsModelInfo(mf, req.Verbose, false)
 		if info != nil {
 			resp.ModelInfo = info
@@ -3307,11 +3308,11 @@ func (s *Server) PsHandler(c *gin.Context) {
 
 func toolCallId() string {
 	const letterBytes = "abcdefghijklmnopqrstuvwxyz0123456789"
-	b := make([]byte, 8)
+	var b [8]byte
 	for i := range b {
 		b[i] = letterBytes[rand.Intn(len(letterBytes))]
 	}
-	return "call_" + strings.ToLower(string(b))
+	return "call_" + string(b[:])
 }
 
 func preservedTokensForCompletion(builtinParser parsers.Parser) []string {

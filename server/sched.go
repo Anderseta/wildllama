@@ -34,6 +34,7 @@ type LlmRequest struct {
 	assigned        *runnerRef      // immutable once the request acquires a reference
 	ctx             context.Context //nolint:containedctx
 	model           *Model
+	capabilities    []model.Capability // selected template, scoped to this request
 	loopAdapter     os.FileInfo
 	opts            api.Options
 	sessionDuration *api.Duration
@@ -314,12 +315,12 @@ func (req *LlmRequest) validateExclusiveContext(trainContext int) error {
 }
 
 func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
-	return s.getRunnerWithMmapOrigin(c, m, opts, sessionDuration, numCtxAuto, numBatchAuto, shift, false)
+	return s.getRunnerForModel(c, m, nil, opts, sessionDuration, numCtxAuto, numBatchAuto, shift, false)
 }
 
-// Internal image handoff retains the origin of the resolved mmap choice. Public
-// calls always use getRunner, so explicit user choices cannot become automatic.
-func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool, useMMapAuto bool) (chan *runnerRef, chan error) {
+// Reuse the serving capabilities resolved during request validation. Internal
+// image handoff also retains the origin of the resolved mmap choice.
+func (s *Scheduler) getRunnerForModel(c context.Context, m *Model, available []model.Capability, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool, useMMapAuto bool) (chan *runnerRef, chan error) {
 	var policy api.GPUExecutionConfig
 	var policyErr error
 	opts, policy, policyErr = api.NormalizeGPUExecution(opts)
@@ -350,8 +351,17 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 			policyErr = errors.New("gpu_exclusive requires a GGUF CUDA runner; MLX is not supported")
 		case opts.NumCtx < 4:
 			policyErr = errors.New("gpu_exclusive requires num_ctx >= 4; context will not be silently increased")
-		case m.CheckCapabilities(model.CapabilityVision) == nil && opts.NumCtx < 2048:
+		}
+	}
+	interactive, specified := api.RequestPriority(c)
+	if policyErr == nil && available == nil && (opts.NumCtx < 2048 || !specified) {
+		available = m.Capabilities()
+	}
+	if policyErr == nil && opts.NumCtx < 2048 && slices.Contains(available, model.CapabilityVision) {
+		if policy.Exclusive {
 			policyErr = errors.New("gpu_exclusive vision models require num_ctx >= 2048; context will not be silently increased")
+		} else {
+			opts.NumCtx = 2048
 		}
 	}
 	if policyErr != nil {
@@ -363,11 +373,6 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 		opts.NumCtx = 4
 	}
 
-	if m.CheckCapabilities(model.CapabilityVision) == nil {
-		// multimodal models require at least 2048 context
-		opts.NumCtx = max(opts.NumCtx, 2048)
-	}
-
 	contextShift := false
 	if m.ModelPath != "" {
 		contextShift = launchContextShift(shift, m)
@@ -376,6 +381,7 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 	req := &LlmRequest{
 		ctx:             c,
 		model:           m,
+		capabilities:    available,
 		loopAdapter:     loopAdapter,
 		opts:            opts,
 		sessionDuration: sessionDuration,
@@ -389,9 +395,8 @@ func (s *Scheduler) getRunnerWithMmapOrigin(c context.Context, m *Model, opts ap
 		useMMapAuto:     useMMapAuto && opts.UseMMap != nil,
 		queuedAt:        time.Now(),
 	}
-	interactive, specified := api.RequestPriority(c)
 	if !specified {
-		interactive = m.CheckCapabilities(model.CapabilityCompletion) == nil
+		interactive = slices.Contains(available, model.CapabilityCompletion)
 	}
 	req.background = !interactive
 
@@ -1124,7 +1129,11 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			numParallel = n
 		}
 	}
-	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
+	available := req.capabilities
+	if available == nil {
+		available = req.model.Capabilities()
+	}
+	completion := slices.Contains(available, model.CapabilityCompletion)
 
 	// Start conservatively; explicit noncausal GGUF pooling can opt into batching below.
 	if !completion {

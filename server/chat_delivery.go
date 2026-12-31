@@ -37,33 +37,56 @@ func ensureToolCallIDs(calls []api.ToolCall, history []api.Message) []api.ToolCa
 	for _, call := range calls {
 		used[call.ID] = false
 	}
-	for i := range history {
-		if id := history[i].ToolCallID; id != "" {
-			used[id] = true
+	cloned := false
+	replace := func(i int) {
+		if !cloned {
+			calls = slices.Clone(calls)
+			cloned = true
 		}
-		for _, call := range history[i].ToolCalls {
-			used[call.ID] = true
+		for {
+			id := toolCallId()
+			if _, reserved := used[id]; !reserved {
+				calls[i].ID = id
+				used[id] = true
+				return
+			}
 		}
 	}
-	cloned := false
 	for i := range calls {
 		id := calls[i].ID
 		if strings.TrimSpace(id) == "" || used[id] {
-			if !cloned {
-				calls = slices.Clone(calls)
-				cloned = true
-			}
-			for {
-				id = toolCallId()
-				if _, reserved := used[id]; !reserved {
-					break
-				}
-			}
-			calls[i].ID = id
+			replace(i)
+		} else {
+			used[id] = true
 		}
-		used[id] = true
+	}
+	// Index only this batch. A long agent conversation can have thousands
+	// of unrelated IDs. Recheck replacements only after a real collision.
+	for markHistoryConflicts(used, history) {
+		for i := range calls {
+			if !used[calls[i].ID] {
+				replace(i)
+			}
+		}
 	}
 	return calls
+}
+
+func markHistoryConflicts(used map[string]bool, history []api.Message) bool {
+	conflict := false
+	for i := range history {
+		if id := history[i].ToolCallID; id != "" && used[id] {
+			used[id] = false
+			conflict = true
+		}
+		for j := range history[i].ToolCalls {
+			if id := history[i].ToolCalls[j].ID; used[id] {
+				used[id] = false
+				conflict = true
+			}
+		}
+	}
+	return conflict
 }
 
 func historyContainsCallID(history []api.Message, id string) bool {

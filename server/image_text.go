@@ -206,7 +206,7 @@ func (b *schedulerImageText) Restore(ctx context.Context, states []imageTextStat
 		loadCtx, cancel := context.WithCancel(ctx)
 		keep := &api.Duration{Duration: state.duration}
 		shift := state.shift
-		success, failed := b.server.sched.getRunnerWithMmapOrigin(loadCtx, model, state.options, keep, state.numCtxAuto, state.numBatchAuto, &shift, state.useMMapAuto)
+		success, failed := b.server.sched.getRunnerForModel(loadCtx, model, nil, state.options, keep, state.numCtxAuto, state.numBatchAuto, &shift, state.useMMapAuto)
 		select {
 		case <-success:
 		case err := <-failed:

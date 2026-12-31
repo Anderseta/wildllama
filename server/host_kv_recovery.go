@@ -82,7 +82,7 @@ func (s *Server) hostKVRecovery(m *Model, opts *api.Options, keepAlive *api.Dura
 		slog.Info("recovering prefill after memory exhaustion", "model", m.Name, "context", fallback.NumCtx, "host_kv", fallback.HostKVRecovery, "batch", fallback.NumBatch, "microbatch", fallback.NumUbatch)
 		// Keep the fitted window on this replay and its automatic origin for
 		// later turns. Otherwise the next turn reloads the failed placement.
-		next, _, _, loadErr := s.acquireInferenceRunner(ctx, m, fallback, keepAlive, numCtxAuto, numBatchAuto, shift)
+		next, _, _, loadErr := s.acquireInferenceRunner(ctx, m, nil, fallback, keepAlive, numCtxAuto, numBatchAuto, shift)
 		if loadErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

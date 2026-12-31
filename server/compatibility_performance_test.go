@@ -104,6 +104,59 @@ func TestChatDeliverySingleCallHistory(t *testing.T) {
 	}
 }
 
+func TestChatDeliveryBatchHistory(t *testing.T) {
+	history := []api.Message{
+		{ToolCalls: []api.ToolCall{{ID: "a"}, {ID: "b"}}},
+		{ToolCallID: "c"}, {ToolCallID: "a"},
+	}
+	calls := []api.ToolCall{{ID: "fresh"}, {ID: "new"}}
+	if got := ensureToolCallIDs(calls, history); &got[0] != &calls[0] {
+		t.Fatal("copied batch with valid IDs")
+	}
+	original := []string{"", "a", "fresh", "b", "fresh", "c", " ", "new"}
+	calls = make([]api.ToolCall, len(original))
+	for i, id := range original {
+		calls[i].ID = id
+	}
+	got := ensureToolCallIDs(calls, history)
+	seen := map[string]bool{"a": true, "b": true, "c": true}
+	if len(got) != len(original) || got[2].ID != "fresh" || got[7].ID != "new" {
+		t.Fatal("lost unique call or changed order")
+	}
+	for i, id := range original {
+		if calls[i].ID != id || seen[got[i].ID] || strings.TrimSpace(got[i].ID) == "" {
+			t.Fatalf("ambiguous or mutated call at %d", i)
+		}
+		seen[got[i].ID] = true
+	}
+}
+
+func BenchmarkChatDeliveryBatchHistory(b *testing.B) {
+	var history []api.Message
+	for i := range 1024 {
+		id := fmt.Sprintf("call_%08d", i)
+		history = append(history, api.Message{ToolCalls: []api.ToolCall{{ID: id}}}, api.Message{ToolCallID: id})
+	}
+	for _, tc := range []struct {
+		name  string
+		calls []api.ToolCall
+	}{
+		{"unique", []api.ToolCall{{ID: "call_20000001"}, {ID: "call_20000002"}}},
+		{"missing", []api.ToolCall{{}, {}}},
+		{"conflict", []api.ToolCall{{ID: "call_00000101"}, {ID: "call_00000000"}}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				got := ensureToolCallIDs(tc.calls, history)
+				if got[0].ID == "" || got[0].ID == got[1].ID {
+					b.Fatal("bad batch")
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkChatDeliverySingleCall(b *testing.B) {
 	for _, pairs := range []int{0, 64, 1024} {
 		b.Run(fmt.Sprint(pairs), func(b *testing.B) {

@@ -170,12 +170,12 @@ func probeThinkingControls(attempts []llm.TemplateProbeAttempt, results []llm.Te
 
 // A download or the first metadata read runs the probe. Later requests only
 // read the result, so serving a chat never spawns a template analysis process.
-func analyzeNativeThinking(ctx context.Context, m *Model, report func(api.ThinkingProgress)) {
-	if ctx.Err() != nil {
+func analyzeNativeThinking(ctx context.Context, m *Model, available []model.Capability, report func(api.ThinkingProgress)) {
+	if ctx.Err() != nil || !slices.Contains(available, model.CapabilityThinking) {
 		return
 	}
 	source := m.nativeThinkingSource()
-	if !canProbeThinking(source) || !slices.Contains(m.Capabilities(), model.CapabilityThinking) {
+	if !canProbeThinking(source) {
 		return
 	}
 	static := m.nativeThinkingControls(source)
@@ -236,7 +236,11 @@ func reportDownloadedThinking(ctx context.Context, name model.Name, runner strin
 		return
 	}
 	m, err := GetModelForRunner(name.LocalName().String(), runner)
-	if err != nil || ctx.Err() != nil || !slices.Contains(m.publicCapabilities(), model.CapabilityCompletion) {
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	available := m.publicCapabilities()
+	if !slices.Contains(available, model.CapabilityCompletion) {
 		return
 	}
 	reported := false
@@ -251,8 +255,8 @@ func reportDownloadedThinking(ctx context.Context, name model.Name, runner strin
 		}
 		emit(api.ProgressResponse{Status: status, Thinking: &progress})
 	}
-	analyzeNativeThinking(ctx, m, report)
+	analyzeNativeThinking(ctx, m, available, report)
 	if !reported && ctx.Err() == nil {
-		report(api.ThinkingProgress{State: "complete", Checked: 1, Total: 1, Controls: m.Thinking()})
+		report(api.ThinkingProgress{State: "complete", Checked: 1, Total: 1, Controls: m.thinkingWithCapabilities(available)})
 	}
 }

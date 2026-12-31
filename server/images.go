@@ -188,7 +188,10 @@ func (m *Model) Capabilities() []model.Capability {
 // declare or ship a projector for, not vision inherited from a base model.
 // Serving still uses Capabilities.
 func (m *Model) publicCapabilities() []model.Capability {
-	capabilities := m.Capabilities()
+	return m.publicCapabilitiesFor(m.Capabilities())
+}
+
+func (m *Model) publicCapabilitiesFor(capabilities []model.Capability) []model.Capability {
 	if slices.Contains(capabilities, model.CapabilityDecision) {
 		public := []model.Capability{model.CapabilityDecision}
 		if slices.Contains(m.Config.Capabilities, "vision") || m.hasVisionProjector() {
