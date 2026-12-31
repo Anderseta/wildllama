@@ -997,6 +997,14 @@ func TestToolArgumentReplay(t *testing.T) {
 		`{"\u0061":"\ud800","s":"\ud83c\udf0d"}`,
 		"{\"x\":\"\xff\"}",
 		`{"cmd":"echo [1]","env":{"n":123},"items":[2,3]}`,
+		`{"files":[{"name":"a","code":"` + strings.Repeat(`if (a[0]) { x=\"ação 🌍\"; }\n\t`, 128) + `"}],"dry_run":false}`,
+		`{"z":[{}, [], null, true, false, ["[]", "}]\\", "", {"q\"":"\""}]],"a":{}}`,
+		`{"outer":{"same":{"a":1},"same":{"b":2},"line\nbreak":"ok"},"values":[5232021495785965240,18446744073709551615,1e-400,1e400,0.123456789012345678901]}`,
+		`{"deep":[[[[{"x":0.10}]]]],"keep":true}`, `{"nested":[{"x":"\ud800","\u0078":"\ud83c\udf0d"}]}`,
+		`{"files":[{"path":"first"}],"files":[]}`, `{"files":[{"path":1,}]}`, `{"files":[{"path":1}]}[]`,
+		`{"\u003Ckey\u003e":[{"\u0026":"` + strings.Repeat(`\u003c \u003E \u0026 \\u003c`, 128) + `"}]}`,
+		`{"\u003c":1,"<":2}`, `{"a":[{"\ud800\uffff":"\u003E"}]}`,
+		`{"offset":999999999999999,"counts":[0,-0,1,2500,1000000000000000,1e3,-12,1.25]}`,
 		`{"code":"` + strings.Repeat(`if (a[0]) { x=\"ok\"; }\n\t\/\\\r\b\f`, 256) + `","size":9007199254740993}`,
 		`{"code":"[{}]","value": [true,"doc"]}`, `{"q":"{x}","q":"[1]"}`, `{"q":"abc[\u003c]"}`,
 		`{"q":false,"q":true}`, `{"q":null,"\u0071":true}`, `{"q":1}{}`, `{"q":01}`, `null`,
@@ -1024,6 +1032,9 @@ func BenchmarkChatToolReplay(b *testing.B) {
 		count      int
 	}{
 		{"shell", `{"cmd":"ls -a ./","timeout":2500,"cwd":"project","flag":true}`, 256},
+		{"batch", `{"files":[{"path":"a","mode":"read"},{"path":"b","mode":"write"}],"options":{"recursive":false,"ids":[123,9007199254740993]}}`, 256},
+		{"edits", `{"edits":[` + strings.Repeat(`{"path":"foo","code":"`+strings.Repeat(`inserted text\n`, 1024)+`"},`, 31) + `{"path":"last","code":""}]}`, 1},
+		{"html", `{"files":[{"code":"` + strings.Repeat(`\u003cdiv id=\"x\"\u003eA \u0026 B\u003c/div\u003e\n`, 8192) + `"}]}`, 1},
 		{"edit", `{"path":"foo","replacement":"` + strings.Repeat(`inserted text\n`, 1<<15) + `"}`, 1},
 	} {
 		msg := `{"role":"assistant","content":"","tool_calls":[{"function":{"index":0,"name":"` + tc.name + `","arguments":` + tc.args + `}}]}`

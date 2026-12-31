@@ -299,9 +299,14 @@ func escapedPlainMessage(role string, content []byte, first int) (Message, bool)
 		}
 		if c == '\\' {
 			i++
-			if i == len(content) || content[i] == 'u' {
-				// Keep encoding/json's treatment of Unicode surrogate pairs.
+			if i == len(content) {
 				return Message{}, false
+			}
+			if content[i] == 'u' {
+				if _, ok := replayHTMLByte(content[i+1:]); !ok {
+					return Message{}, false
+				}
+				i += 4
 			}
 		}
 	}
@@ -315,7 +320,23 @@ func escapedPlainMessage(role string, content []byte, first int) (Message, bool)
 	return Message{Role: role, Content: text}, true
 }
 
-// Both callers supply a checked string body without Unicode escapes.
+// encoding/json escapes these ASCII characters even in ordinary code.
+// Leave other Unicode escapes, including surrogate pairs, to encoding/json.
+func replayHTMLByte(hex []byte) (byte, bool) {
+	if len(hex) >= 4 {
+		switch string(hex[:4]) {
+		case "003c", "003C":
+			return '<', true
+		case "003e", "003E":
+			return '>', true
+		case "0026":
+			return '&', true
+		}
+	}
+	return 0, false
+}
+
+// Both callers supply a checked string body with only common escapes.
 // Decode large patches directly into owned storage instead of allocating
 // a full scratch buffer and then copying the whole document into a string.
 func replayText(raw []byte) (string, error) {
@@ -348,6 +369,13 @@ func replayText(raw []byte) (string, error) {
 			out.WriteByte('\r')
 		case 't':
 			out.WriteByte('\t')
+		case 'u':
+			b, ok := replayHTMLByte(raw[i+2:])
+			if !ok {
+				return "", jsonparser.MalformedStringEscapeError
+			}
+			out.WriteByte(b)
+			i += 4
 		default:
 			return "", jsonparser.MalformedStringEscapeError
 		}
@@ -431,7 +459,7 @@ func (t *ToolCallFunctionArguments) String() string {
 }
 
 func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
-	if args, ok := scalarToolArguments(data); ok {
+	if args, ok := replayToolArguments(data); ok {
 		t.om = args
 		return nil
 	}
@@ -477,46 +505,106 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Most replayed calls have only scalar arguments. Read those directly from
-// the validated input so each call doesn't need a streaming decoder and a
-// second buffer as large as its biggest argument. Keep encoding/json for
-// nested values, Unicode replacement semantics and all error diagnostics.
-func scalarToolArguments(data []byte) (*orderedmap.Map[string, any], bool) {
-	// Braces and brackets in a shell command or a patch are plain text.
-	// Skip common nested layouts early and use the parsed type below for
-	// whitespace variants. Never infer nesting from punctuation alone.
-	if len(data) < 2 || data[0] != '{' || bytes.Contains(data, []byte(`":{`)) || bytes.Contains(data, []byte(`":[`)) ||
-		bytes.Contains(data, []byte(`\u`)) || !utf8.Valid(data) || !json.Valid(data) {
+// Read replayed arguments from validated input, including common batches of
+// edits such as {"files":[{"path":...,"code":...}]}. A streaming decoder
+// otherwise grows a second buffer as large as the entire batch. Keep
+// encoding/json for Unicode replacement semantics and all error diagnostics.
+func replayToolArguments(data []byte) (*orderedmap.Map[string, any], bool) {
+	if len(data) < 2 || data[0] != '{' || !utf8.Valid(data) || !json.Valid(data) {
 		return nil, false
+	}
+	// Check the keys too: ObjectEach unescapes them before the callback.
+	if start := bytes.Index(data, []byte(`\u`)); start >= 0 {
+		for i := start; i+1 < len(data); i++ {
+			if data[i] == '\\' && data[i+1] == 'u' {
+				if _, ok := replayHTMLByte(data[i+2:]); !ok {
+					return nil, false
+				}
+				i += 5
+			}
+		}
 	}
 
 	args := orderedmap.New[string, any]()
 	err := jsonparser.ObjectEach(data, func(key, raw []byte, kind jsonparser.ValueType, _ int) error {
-		name := string(key)
-		if _, exists := args.Get(name); exists {
+		value, err := replayToolValue(raw, kind, 0)
+		if err != nil {
+			return err
+		}
+		// The map is private until the entire call succeeds. Detect a
+		// duplicate from the insertion instead of looking up each key twice.
+		n := args.Len()
+		args.Set(string(key), value)
+		if args.Len() == n {
 			return jsonparser.MalformedObjectError
 		}
-		var value any
-		switch kind {
-		case jsonparser.String:
-			s, err := replayText(raw)
-			if err != nil {
-				return err
-			}
-			value = s
-		case jsonparser.Number:
-			value = ToolArgumentNumbers(json.Number(raw))
-		case jsonparser.Boolean:
-			value = raw[0] == 't'
-		case jsonparser.Null:
-			value = nil
-		default:
-			return jsonparser.MalformedObjectError
-		}
-		args.Set(name, value)
 		return nil
 	})
 	return args, err == nil
+}
+
+// jsonparser finds a container's end before visiting its members. Bound
+// rescanning and recursion, falling back to the regular decoder for deeper
+// values. Only top-level names are ordered and required to be unique.
+func replayToolValue(raw []byte, kind jsonparser.ValueType, depth int) (any, error) {
+	switch kind {
+	case jsonparser.String:
+		return replayText(raw)
+	case jsonparser.Number:
+		// Short unsigned integer literals fit exactly in binary64. Avoid an
+		// owned json.Number for common offsets, counts and timeouts. Signed
+		// zero, exponents and high precision still use the normal conversion.
+		if len(raw) < 16 {
+			var n uint64
+			for _, digit := range raw {
+				if digit < '0' || digit > '9' {
+					return ToolArgumentNumbers(json.Number(raw)), nil
+				}
+				n = n*10 + uint64(digit-'0')
+			}
+			return float64(n), nil
+		}
+		return ToolArgumentNumbers(json.Number(raw)), nil
+	case jsonparser.Boolean:
+		return raw[0] == 't', nil
+	case jsonparser.Null:
+		return nil, nil
+	}
+	if depth >= 4 {
+		return nil, jsonparser.MalformedObjectError
+	}
+	switch kind {
+	case jsonparser.Object:
+		fields := make(map[string]any)
+		err := jsonparser.ObjectEach(raw, func(key, value []byte, typ jsonparser.ValueType, _ int) error {
+			v, err := replayToolValue(value, typ, depth+1)
+			if err == nil {
+				fields[string(key)] = v
+			}
+			return err
+		})
+		return fields, err
+	case jsonparser.Array:
+		items := []any{}
+		var childErr error
+		_, err := jsonparser.ArrayEach(raw, func(value []byte, typ jsonparser.ValueType, _ int, _ error) {
+			if childErr != nil {
+				return
+			}
+			v, err := replayToolValue(value, typ, depth+1)
+			if err != nil {
+				childErr = err
+				return
+			}
+			items = append(items, v)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return items, childErr
+	default:
+		return nil, jsonparser.MalformedObjectError
+	}
 }
 
 // ToolArgumentNumbers normalizes values decoded with json.Decoder.UseNumber

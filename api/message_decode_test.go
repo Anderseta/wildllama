@@ -17,6 +17,9 @@ func TestMessagePlainAndFallback(t *testing.T) {
 		`{"content":"a","content":"b","role":"user"}`, `{"content":"\ud800","role":"user"}`,
 		`{"content":"a\n","role":"user","role":"assistant"}`, `{"content":"bad\","role":"user"}`,
 		`{"content":"` + strings.Repeat(`\t\n\"\\\b\r\f\/日`, 300) + `","role":"user"}`,
+		`{"content":"` + strings.Repeat(`if (a \u003c b \u0026\u0026 b \u003E 0) { print(\"\\u003c\"); }\n`, 128) + `","role":"user"}`,
+		`{"role":"user","content":"\u003C\u003e\u0026\u003c\u003E"}`,
+		`{"role":"user","content":"\u003c\ud800\u003e"}`, `{"role":"user","content":"\u003c\u00"}`,
 		`{"role":"user","content":"first","content":"next"}`,
 		`{"role":"user","content":"bad` + "\x00" + `value"}`,
 		`{"role":"assistant","content":"bad"quote"}`,
@@ -123,6 +126,7 @@ func BenchmarkChatCodePayload(b *testing.B) {
 		{"roleFirst", `{"role":"user","content":"` + source + `"}`},
 		{"patch", `{"role":"assistant","tool_calls":[{"function":{"name":"edit","arguments":{"path":"test.go","code":"` + source + `"}}}]}`},
 		{"nested", `{"role":"assistant","tool_calls":[{"function":{"name":"edit","arguments":{"files":[{"path":"test.go","code":"` + source + `"}]}}}]}`},
+		{"escaped", `{"role":"user","content":"` + strings.Repeat(`if i \u003c n \u0026\u0026 n \u003e 0 { run() }\n`, 8192) + `"}`},
 	} {
 		wire := []byte(`{"model":"example","messages":[` + tc.item + `]}`)
 		b.Run(tc.name, func(b *testing.B) {
