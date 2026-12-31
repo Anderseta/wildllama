@@ -8,9 +8,67 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 )
+
+type blockingWindowFixture struct {
+	oneSlotTokenizer
+	started chan struct{}
+}
+
+func (r *blockingWindowFixture) TokenizeBatch(ctx context.Context, texts []string) ([][]int, error) {
+	if r.batches.Load() == 0 {
+		return r.oneSlotTokenizer.TokenizeBatch(ctx, texts)
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-r.started:
+		return nil, api.StatusError{StatusCode: 413, ErrorMessage: "out of memory"}
+	}
+}
+
+func TestEmbeddingSingleSlotErrorStopsWorkers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r := &blockingWindowFixture{started: make(chan struct{}, 1)}
+	inputs := make([]embeddingInput, 16)
+	for i := range inputs {
+		inputs[i].text = fmt.Sprint(i)
+	}
+	vec, n, err := embedIndividualInputs(ctx, inputs, r, func(ctx context.Context, _ embeddingInput, ids []int) ([]float32, int, error) {
+		if len(ids) != 1 {
+			return nil, 0, errors.New("unexpected individual fallback")
+		}
+		select {
+		case r.started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, 0, ctx.Err()
+	})
+	var status api.StatusError
+	if !errors.As(err, &status) || status.ErrorMessage != "out of memory" || vec != nil || n != 0 || ctx.Err() != nil {
+		t.Fatalf("got vectors=%v count=%d err=%v ctx=%v", vec, n, err, ctx.Err())
+	}
+}
+
+func TestEmbeddingSingleSlotBypassesMediaAndLargeInputs(t *testing.T) {
+	r := &oneSlotTokenizer{}
+	inputs := []embeddingInput{{text: "alpha"}, {text: "beta"}, {text: "beta", media: [][]byte{{1}}}, {text: strings.Repeat("a", 256<<10+1)}, {text: "gamma"}, {text: "delta"}, {text: "alpha"}}
+	rows, n, err := embedIndividualInputs(t.Context(), inputs, r, func(_ context.Context, item embeddingInput, ids []int) ([]float32, int, error) {
+		individual := len(item.media) > 0 || len(item.text) > 256<<10
+		if (ids == nil) != individual {
+			return nil, 0, fmt.Errorf("wrong tokenization path for %d bytes, media=%d", len(item.text), len(item.media))
+		}
+		return []float32{float32(len(item.media))}, 1, nil
+	})
+	if err != nil || n != len(inputs) || r.batches.Load() != 2 || rows[2][0] != 1 || rows[1][0] != 0 {
+		t.Fatalf("rows=%v count=%d batches=%d err=%v", rows, n, r.batches.Load(), err)
+	}
+}
 
 type batchFixture struct {
 	mockLlm
@@ -286,7 +344,7 @@ func TestEmbeddingMediaOrder(t *testing.T) {
 
 func TestIndividualEmbeddingReuseExcludesMedia(t *testing.T) {
 	input := []embeddingInput{{text: "same"}, {text: "same", media: [][]byte{{2}}}, {text: "same"}, {text: "same", media: [][]byte{{4}}}}
-	vectors, count, err := embedIndividualInputs(t.Context(), input, func(_ context.Context, item embeddingInput) ([]float32, int, error) {
+	vectors, count, err := embedIndividualInputs(t.Context(), input, nil, func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
 		val := 1
 		if len(item.media) != 0 {
 			val = int(item.media[0][0])
@@ -414,7 +472,7 @@ func TestEmbeddingBatchRejectsLateCompletionAfterCancel(t *testing.T) {
 func TestIndividualEmbeddingIgnoresLateCompletionAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	rows, count, err := embedIndividualInputs(ctx, []embeddingInput{{text: "one"}}, func(context.Context, embeddingInput) ([]float32, int, error) {
+	rows, count, err := embedIndividualInputs(ctx, []embeddingInput{{text: "one"}}, nil, func(context.Context, embeddingInput, []int) ([]float32, int, error) {
 		cancel()
 		return []float32{1}, 1, nil
 	})
@@ -437,7 +495,7 @@ func TestEmbeddingDimensionsMustMatchAcrossGroups(t *testing.T) {
 	if !used || err == nil || n != 0 || rows != nil {
 		t.Errorf("batch rows=%v count=%d used=%v err=%v", rows, n, used, err)
 	}
-	rows, n, err = embedIndividualInputs(t.Context(), input, func(_ context.Context, item embeddingInput) ([]float32, int, error) {
+	rows, n, err = embedIndividualInputs(t.Context(), input, nil, func(_ context.Context, item embeddingInput, _ []int) ([]float32, int, error) {
 		if item.text == "four" {
 			return single(item)
 		}

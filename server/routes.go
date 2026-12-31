@@ -1380,14 +1380,17 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return truncated, true, ctx.Err()
 	}
 
-	embedWithRetry := func(ctx context.Context, item embeddingInput, prepared bool) ([]float32, int, error) {
+	embedWithRetry := func(ctx context.Context, item embeddingInput, prepared bool, tokens []int) ([]float32, int, error) {
 		text := item.text
 		var retryTokens []int
 		reuseTokens := false
 		if !prepared {
-			tokens, err := r.Tokenize(ctx, text)
-			if err != nil {
-				return nil, 0, err
+			var err error
+			if tokens == nil {
+				tokens, err = r.Tokenize(ctx, text)
+				if err != nil {
+					return nil, 0, err
+				}
 			}
 			var changed bool
 			text, changed, err = prepareText(ctx, text, tokens, 0)
@@ -1468,7 +1471,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	// Batched jobs already passed the same validation/truncation. Their token
 	// arrays can be released before inference without tokenizing each one again.
 	embedPrepared := func(item embeddingInput) ([]float32, int, error) {
-		return embedWithRetry(ctx, item, true)
+		return embedWithRetry(ctx, item, true, nil)
 	}
 	var trainedDimensions []int
 	if req.Dimensions > 0 {
@@ -1491,8 +1494,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		// of different lengths can otherwise produce matching prefixes.
 		var widthOnce sync.Once
 		var nativeWidth int
-		embeddings, totalTokens, err = embedIndividualInputs(ctx, input, func(ctx context.Context, item embeddingInput) ([]float32, int, error) {
-			vector, count, err := embedWithRetry(ctx, item, false)
+		batcher, _ := r.(llm.EmbeddingBatchRunner)
+		embeddings, totalTokens, err = embedIndividualInputs(ctx, input, batcher, func(ctx context.Context, item embeddingInput, tokens []int) ([]float32, int, error) {
+			vector, count, err := embedWithRetry(ctx, item, false, tokens)
 			if err != nil {
 				return nil, 0, err
 			}

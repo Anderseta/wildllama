@@ -37,12 +37,12 @@ func addEmbeddingTokens(total *int, n int) error {
 // Each active input owns its tokenizer result through a possible retry.
 // Reuse the finished embedding for identical text. Media inputs can carry
 // different bytes for the same text and must be processed independently.
-func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, single func(context.Context, embeddingInput) ([]float32, int, error)) ([][]float32, int, error) {
+func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, batcher llm.EmbeddingBatchRunner, single func(context.Context, embeddingInput, []int) ([]float32, int, error)) ([][]float32, int, error) {
 	if len(inputs) == 1 {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		vector, count, err := single(ctx, inputs[0])
+		vector, count, err := single(ctx, inputs[0], nil)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -56,12 +56,80 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, single 
 		return [][]float32{vector}, total, nil
 	}
 	group, workCtx := errgroup.WithContext(ctx)
-	group.SetLimit(16)
+	// Like SGLang's dynamic tokenizer, batch pending texts independently
+	// of inference capacity. Only combine work already in this request.
+	// Eight active rows plus one tokenization window stay within the
+	// original 16-row retention bound, without a timer or background queue.
+	const window = 8
+	if batcher != nil {
+		if slots, tokens := batcher.EmbeddingBatchLimits(); slots != 1 || tokens <= 0 {
+			batcher = nil
+		}
+	}
+	var stopWorkers context.CancelFunc
+	if batcher != nil {
+		workCtx, stopWorkers = context.WithCancel(workCtx)
+		defer stopWorkers()
+		group.SetLimit(window)
+	} else {
+		group.SetLimit(16)
+	}
 	vectors := make([][]float32, len(inputs))
 	counts := make([]int, len(inputs))
 	first := make(map[string]int)
 	type duplicate struct{ from, to int }
 	var duplicates []duplicate
+	submit := func(i int, ids []int) {
+		group.Go(func() error {
+			if err := workCtx.Err(); err != nil {
+				return err
+			}
+			vec, count, err := single(workCtx, inputs[i], ids)
+			if err == nil {
+				vectors[i], counts[i] = vec, count
+			}
+			return err
+		})
+	}
+	var pending [window]int
+	var texts []string
+	var bytes int
+	flush := func() error {
+		if len(texts) == 0 {
+			return nil
+		}
+		if err := workCtx.Err(); err != nil {
+			return err
+		}
+		var rows [][]int
+		if len(texts) > 1 {
+			var err error
+			rows, err = batcher.TokenizeBatch(workCtx, texts)
+			if cause := workCtx.Err(); cause != nil {
+				return cause
+			}
+			switch {
+			case errors.Is(err, llm.ErrTokenizationBatchUnsupported), err != nil && retryEmbeddingLimit(err):
+				// Old or size-limited endpoints still accept single texts.
+				batcher, rows = nil, nil
+			case err != nil:
+				return err
+			case len(rows) != len(texts):
+				return fmt.Errorf("invalid tokenization batch length")
+			}
+		}
+		for j := range texts {
+			var ids []int
+			if rows != nil {
+				ids = rows[j]
+			}
+			submit(pending[j], ids)
+		}
+		clear(texts)
+		texts, bytes = texts[:0], 0
+		return nil
+	}
+	var prepErr error
 	for i, item := range inputs {
 		if workCtx.Err() != nil {
 			break
@@ -73,16 +141,29 @@ func embedIndividualInputs(ctx context.Context, inputs []embeddingInput, single 
 			}
 			first[item.text] = i
 		}
-		group.Go(func() error {
-			if err := workCtx.Err(); err != nil {
-				return err
+		const windowBytes = 256 << 10
+		if len(texts) == window || len(item.text) > windowBytes-bytes || len(item.media) > 0 {
+			if prepErr = flush(); prepErr != nil {
+				break
 			}
-			vec, count, err := single(workCtx, item)
-			if err == nil {
-				vectors[i], counts[i] = vec, count
-			}
-			return err
-		})
+		}
+		if batcher == nil || len(item.media) > 0 || len(item.text) > windowBytes {
+			submit(i, nil)
+			continue
+		}
+		pending[len(texts)] = i
+		texts = append(texts, item.text)
+		bytes += len(item.text)
+	}
+	if prepErr == nil {
+		prepErr = flush()
+	}
+	if prepErr != nil && workCtx.Err() == nil {
+		// A tokenization error must also unblock a full set of workers.
+		// Do not queue cancellation behind an occupied inference slot.
+		stopWorkers()
+		_ = group.Wait()
+		return nil, 0, prepErr
 	}
 	if err := group.Wait(); err != nil {
 		return nil, 0, err
