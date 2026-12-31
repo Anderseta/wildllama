@@ -33,6 +33,31 @@ on eligible requests and require no Python service, CUDA rebuild or profile chan
   lets a recurring WebP displace stale conversions after a context cut.
   The per-request cache retains at most eight entries and 4 MiB of keys and
   PNG buffers. A fingerprint informs admission only. Hits require identical bytes.
+* [Request routing keys](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/managers/schedule_policies/rankers/cache_agnostic.py#L87)
+  let the scheduler reuse the admitted model identity when scanning the
+  queue and retrying placement. Shard order is significant. Priorities,
+  affinity checks and the maximum number of overtakes stay unchanged.
+* [Growing comparison windows](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/mem_cache/radix_cache.py#L252)
+  apply to saved chat branches. A 4 KiB probe handles early edits. Reads
+  then grow up to 64 KiB on matching prefixes. Each active probe borrows
+  a 64 KiB reader. Delta files can use a second reader for base spans.
+  Token comparison remains exact. The normal integrity checks still run
+  before a selected checkpoint can be restored.
+* [Flat token and candidate arrays](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/managers/io_struct.py#L1956)
+  pack native tokenizer rows and top log probabilities separately. Each
+  slice has its own capacity limit. Token batches share at most 65,536 IDs
+  before falling back to individual allocations.
+* [Simple completion chunks](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/entrypoints/openai/serving_completions.py#L382)
+  and [typed stream events](https://github.com/sgl-project/sglang/blob/59d352c8f45f7dbe1ce26663219679e6038f7486/python/sglang/srt/entrypoints/openai/sse_utils.py#L62)
+  reuse per-stream storage for synchronous writes. Retained Responses events
+  keep independent data. Log probabilities and final completion chunks
+  continue through the full encoder.
+
+To measure these paths, run `go test -run '^$' -bench
+'SchedulerRequestRouting|CheckpointPrefixWindow|NativeTokenizeBatchReply|NativeLogprobRows|CompleteDeltaStream|ResponsesDeltaStream'
+-benchmem ./server ./llm ./middleware ./openai`. These tests measure host
+work with fixtures, including file reads for checkpoints. They do not measure
+model inference or physical disk throughput.
 
 To measure host costs independently of inference, run `go test -run '^$'
 -bench 'StreamedMarkup|LagunaPendingCode|EmbeddingSingleSlotWindows|ChatMediaGeometry|NativeMediaWindow'
