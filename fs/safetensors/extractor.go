@@ -2,13 +2,13 @@ package safetensors
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -315,6 +315,21 @@ func ReadHeaderFromFile(f *os.File) (map[string]TensorInfo, int64, int64, error)
 // DecodeHeader validates a safetensors JSON header against its payload length.
 // It leaves the supplied bytes unchanged and excludes __metadata__ from the result.
 func DecodeHeader(headerBytes []byte, dataSize int64) (map[string]TensorInfo, error) {
+	header, ordered := compactHeader(headerBytes)
+	if header == nil {
+		var err error
+		header, err = decodeGenericHeader(headerBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := validateTensorHeader(header, dataSize, ordered); err != nil {
+		return nil, err
+	}
+	return header, nil
+}
+
+func decodeGenericHeader(headerBytes []byte) (map[string]TensorInfo, error) {
 	var header map[string]TensorInfo
 	err := json.Unmarshal(headerBytes, &header)
 	if typeErr, ok := err.(*json.UnmarshalTypeError); ok {
@@ -341,9 +356,6 @@ func DecodeHeader(headerBytes []byte, dataSize int64) (map[string]TensorInfo, er
 		return nil, fmt.Errorf("invalid safetensors header: %w", err)
 	}
 	delete(header, "__metadata__")
-	if err := validateTensorHeader(header, dataSize); err != nil {
-		return nil, err
-	}
 	return header, nil
 }
 
@@ -352,8 +364,11 @@ type tensorRange struct {
 	start, end int64
 }
 
-func validateTensorHeader(header map[string]TensorInfo, dataSize int64) error {
-	ranges := make([]tensorRange, 0, len(header))
+func validateTensorHeader(header map[string]TensorInfo, dataSize int64, ordered bool) error {
+	var ranges []tensorRange
+	if !ordered {
+		ranges = make([]tensorRange, 0, len(header))
+	}
 	for name, info := range header {
 		if name == "" {
 			return fmt.Errorf("safetensors header contains an empty tensor name")
@@ -379,14 +394,19 @@ func validateTensorHeader(header map[string]TensorInfo, dataSize int64) error {
 		if actualSize != expectedSize {
 			return fmt.Errorf("tensor %q byte length %d does not match dtype %s shape %v size %d", name, actualSize, info.Dtype, info.Shape, expectedSize)
 		}
-		ranges = append(ranges, tensorRange{name: name, start: start, end: end})
+		if !ordered {
+			ranges = append(ranges, tensorRange{name: name, start: start, end: end})
+		}
 	}
 
-	sort.Slice(ranges, func(i, j int) bool {
-		if ranges[i].start == ranges[j].start {
-			return ranges[i].end < ranges[j].end
+	if ordered {
+		return nil
+	}
+	slices.SortFunc(ranges, func(a, b tensorRange) int {
+		if a.start == b.start {
+			return cmp.Compare(a.end, b.end)
 		}
-		return ranges[i].start < ranges[j].start
+		return cmp.Compare(a.start, b.start)
 	})
 	for i := 1; i < len(ranges); i++ {
 		prev, cur := ranges[i-1], ranges[i]
@@ -491,7 +511,7 @@ func (te *TensorExtractor) ListTensors() []string {
 	for name := range te.header {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 

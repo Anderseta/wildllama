@@ -13,6 +13,55 @@ import (
 	"testing"
 )
 
+func TestBlobCacheBudgetAndRecency(t *testing.T) {
+	var cache BlobCache
+	key := func(i int) string { return fmt.Sprintf("model-%d", i) }
+	for i := range 13 {
+		cache.remember(&blobHeader{key: key(i), cost: blobHeaderBudget / 16})
+	}
+	old := cache.take(key(0))
+	if old == nil {
+		t.Fatal("oldest small model was evicted under budget")
+	}
+	cache.remember(old)
+	cache.remember(&blobHeader{key: "large", cost: blobHeaderBudget / 2})
+	// The large model leaves room for eight promoted or recent models.
+	if cache.recent[0].key != "large" || cache.recent[1] != old || cache.recent[8].key != key(6) || cache.recent[9] != nil {
+		t.Fatal("unexpected eviction order")
+	}
+	var retained int64
+	for _, e := range cache.recent {
+		if e != nil {
+			retained += e.cost
+		}
+	}
+	if retained != blobHeaderBudget {
+		t.Fatalf("charged %d bytes", retained)
+	}
+	for i := range 50 {
+		cache.remember(&blobHeader{key: key(i + 100), cost: 1})
+	}
+	if cache.take("large") != nil || cache.take(key(149)) == nil {
+		t.Fatal("entry limit not enforced")
+	}
+}
+
+func TestBlobCacheLargerDescriptorBudgetOnly(t *testing.T) {
+	m := &Model{files: []string{"part"}, kv: &Metadata{values: map[string]Value{}}, tensors: Tensors{items: make([]TensorInfo, 4096)}}
+	if cost := blobHeaderCost(m, 16); cost <= 512<<10 || cost > blobHeaderBudget/2 {
+		t.Fatalf("4096 descriptors cost %d", cost)
+	}
+	m.tensors.items = make([]TensorInfo, 1, blobHeaderBudget/2/128)
+	if blobHeaderCost(m, 16) != 0 {
+		t.Fatal("over-budget descriptor capacity retained")
+	}
+	m.tensors.items = nil
+	m.kv.values["tokenizer.chat_template"] = Value{strings.Repeat("a", 512<<10)}
+	if blobHeaderCost(m, 16) != 0 {
+		t.Fatal("over-budget template retained")
+	}
+}
+
 func TestExpertTensorSnapshotIsolation(t *testing.T) {
 	src := make([]TensorInfo, 513)
 	for i := range src {

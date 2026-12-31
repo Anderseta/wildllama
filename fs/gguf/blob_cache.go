@@ -16,12 +16,17 @@ import (
 type BlobCache struct {
 	flights singleflight.Group
 	mu      sync.Mutex
-	recent  [8]*blobHeader // enough for two targets, projectors and drafters
+	recent  [32]*blobHeader
 }
+
+// Share the previous eight 512 KiB slots. A catalog with more than eight
+// small targets, projectors and drafters otherwise misses on every pass.
+const blobHeaderBudget = 4 << 20
 
 type blobHeader struct {
 	key   string
 	model *Model
+	cost  int64
 }
 
 // ReadModel checks all parts, in order, even on a cache hit. A replaced
@@ -83,15 +88,13 @@ func (c *BlobCache) lookup(key string, read func() (*Model, error)) (*Model, err
 			if err != nil {
 				return nil, err
 			}
-			if !cacheableHeader(m, len(key)) {
+			cost := blobHeaderCost(m, len(key))
+			if cost == 0 {
 				return m, nil
 			}
-			entry = &blobHeader{key: key, model: m}
+			entry = &blobHeader{key: key, model: m, cost: cost}
 		}
-		c.mu.Lock()
-		copy(c.recent[1:], c.recent[:])
-		c.recent[0] = entry
-		c.mu.Unlock()
+		c.remember(entry)
 		return entry.model, nil
 	})
 	if err != nil {
@@ -100,13 +103,30 @@ func (c *BlobCache) lookup(key string, read func() (*Model, error)) (*Model, err
 	return result.(*Model).privateView(), nil
 }
 
+func (c *BlobCache) remember(entry *blobHeader) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	remaining := blobHeaderBudget - entry.cost
+	n := 0
+	for n < len(c.recent)-1 && c.recent[n] != nil && c.recent[n].cost <= remaining {
+		remaining -= c.recent[n].cost
+		n++
+	}
+	copy(c.recent[1:], c.recent[:n])
+	c.recent[0] = entry
+	clear(c.recent[n+1:])
+}
+
 // Singleflight serializes one key. Leave the lock free for other models
 // while validating or reading the files.
 func (c *BlobCache) take(key string) *blobHeader {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, e := range c.recent {
-		if e != nil && e.key == key {
+		if e == nil {
+			break
+		}
+		if e.key == key {
 			copy(c.recent[i:], c.recent[i+1:])
 			c.recent[len(c.recent)-1] = nil
 			return e
@@ -131,14 +151,10 @@ func (e *blobHeader) current() bool {
 	return true
 }
 
-// Conservatively charge descriptor storage, maps and primitive arrays. Skip
-// oversized headers rather than keeping megabytes of templates or names.
-func cacheableHeader(m *Model, keyLen int) bool {
-	const budget = 512 << 10
-	cost := 2*int64(keyLen) + 512*int64(len(m.files)) + 128*int64(cap(m.tensors.items)) + 192*int64(len(m.kv.values))
-	for _, t := range m.tensors.items {
-		cost += int64(len(t.Name))
-	}
+// Keep the old limit on keys, templates and arrays. Only descriptor-heavy
+// models can use more, and no single entry may occupy over half the cache.
+func blobHeaderCost(m *Model, keyLen int) int64 {
+	cost := 2*int64(keyLen) + 512*int64(len(m.files)) + 192*int64(len(m.kv.values))
 	for name, v := range m.kv.values {
 		cost += int64(len(name))
 		switch val := v.value.(type) {
@@ -154,11 +170,24 @@ func cacheableHeader(m *Model, keyLen int) bool {
 				cost += 8 * int64(r.Cap())
 			}
 		}
-		if cost > budget {
-			return false
+		if cost > 512<<10 {
+			return 0
 		}
 	}
-	return cost <= budget
+	if cost > 512<<10 {
+		return 0
+	}
+	cost += 128 * int64(cap(m.tensors.items))
+	if cost > blobHeaderBudget/2 {
+		return 0
+	}
+	for i := range m.tensors.items {
+		cost += int64(len(m.tensors.items[i].Name))
+		if cost > blobHeaderBudget/2 {
+			return 0
+		}
+	}
+	return cost
 }
 
 // Tensor accessors already return copies. Values and KeyValue.Any expose

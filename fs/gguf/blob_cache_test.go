@@ -2,6 +2,7 @@ package gguf_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -9,6 +10,30 @@ import (
 	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 )
+
+func BenchmarkBlobCacheWorkingSet(b *testing.B) {
+	for _, size := range [][2]int{{1, 1024}, {13, 1024}, {1, 4096}} {
+		b.Run(fmt.Sprintf("models=%d/tensors=%d", size[0], size[1]), func(b *testing.B) {
+			paths := make([]string, size[0])
+			var cache gguf.BlobCache
+			for i := range paths {
+				paths[i] = expertShardFixture(b, 1, size[1])[0]
+				if _, err := cache.ReadModel(paths[i], 1); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			n := 0
+			for b.Loop() {
+				m, err := cache.ReadModel(paths[n], 1)
+				if err != nil || m.Tensors().Len() != size[1] {
+					b.Fatal(err)
+				}
+				n = (n + 1) % len(paths)
+			}
+		})
+	}
+}
 
 func TestBlobCacheShardIdentity(t *testing.T) {
 	var cache gguf.BlobCache

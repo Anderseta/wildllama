@@ -5,13 +5,126 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func compactFixture(t testing.TB, count int, reverse bool) ([]byte, int64) {
+	t.Helper()
+	var out bytes.Buffer
+	out.WriteString(`{"__metadata__":{"format":"pt"}`)
+	for i := range count {
+		n := i
+		if reverse {
+			n = count - 1 - i
+		}
+		fmt.Fprintf(&out, `,"model.layers.%d.mlp.experts.%d.gate_proj.weight":{"dtype":"BF16","shape":[64,256],"data_offsets":[%d,%d]}`, i/64, i%64, n*32768, (n+1)*32768)
+	}
+	out.WriteString("}    ")
+	return out.Bytes(), int64(count * 32768)
+}
+
+func BenchmarkDecodeExpertHeader(b *testing.B) {
+	for _, reverse := range []bool{false, true} {
+		b.Run(fmt.Sprintf("reverse=%t", reverse), func(b *testing.B) {
+			data, size := compactFixture(b, 2048, reverse)
+			b.ReportAllocs()
+			for b.Loop() {
+				header, err := DecodeHeader(data, size)
+				if err != nil || len(header) != 2048 {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestCompactHeaderMatchesGeneric(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		data, size := compactFixture(t, 257, reverse)
+		// Exercise case preservation, escaped keys, ranks 0 through 5,
+		// empty tensors and offsets wider than uint32.
+		data = bytes.Replace(data, []byte(`"model.layers.0.`), []byte(`"ação\"0.`), 1)
+		data = append(bytes.TrimSuffix(data, []byte("}    ")), []byte(`,"scalar":{"dtype":"u8","shape":[],"data_offsets":[4294967297,4294967298]},"five":{"dtype":"I16","shape":[1,0,2,3,4],"data_offsets":[4294967298,4294967298]}}`)...)
+		size += 1 << 33
+		generic, err := decodeGenericHeader(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateTensorHeader(generic, size, false); err != nil {
+			t.Fatal(err)
+		}
+		if compact, ordered := compactHeader(data); compact == nil || ordered == reverse {
+			t.Fatalf("unexpected compact decision, reverse=%v, ordered=%v", reverse, ordered)
+		}
+		before := bytes.Clone(data)
+		got, err := DecodeHeader(data, size)
+		if err != nil || !bytes.Equal(data, before) {
+			t.Fatal("decode failed or mutated header", err)
+		}
+		clear(data)
+		if !reflect.DeepEqual(got, generic) {
+			t.Fatal("compact header differs from generic decoder")
+		}
+		for k, info := range got {
+			if cap(info.Shape) != len(info.Shape) || cap(info.DataOffsets) != 2 {
+				t.Fatalf("unbounded slab slice for %s", k)
+			}
+			_ = append(info.Shape, 42)
+			_ = append(info.DataOffsets, 43)
+		}
+		if !reflect.DeepEqual(got, generic) {
+			t.Fatal("append modified a neighboring tensor")
+		}
+	}
+}
+
+func TestCompactHeaderFallbackAndValidation(t *testing.T) {
+	data, size := compactFixture(t, 128, false)
+	const src = `"model.layers.0.mlp.experts.0.gate_proj.weight":{"dtype":"BF16","shape":[64,256],"data_offsets":[0,32768]}`
+	for _, tc := range []struct {
+		name, replacement string
+		valid             bool
+	}{
+		{"field-order", `"w":{"shape":[64,256],"dtype":"BF16","data_offsets":[0,32768]}`, true},
+		{"large-rank", `"w":{"dtype":"BF16","shape":[1,1,1,1,64,256],"data_offsets":[0,32768]}`, true},
+		{"unicode", `"\u0061":{"dtype":"BF16","shape":[64,256],"data_offsets":[0,32768]}`, true},
+		{"overlap", `"w":{"dtype":"BF16","shape":[64,256],"data_offsets":[1,32769]}`, false},
+		{"too-wide", `"w":{"dtype":"BF16","shape":[2147483648,256],"data_offsets":[0,32768]}`, false},
+		{"negative", `"w":{"dtype":"BF16","shape":[-64,256],"data_offsets":[0,32768]}`, false},
+		{"overflow", `"w":{"dtype":"BF16","shape":[64,256],"data_offsets":[0,9223372036854775808]}`, false},
+		{"length", `"w":{"dtype":"BF16","shape":[64,256],"data_offsets":[0,32767]}`, false},
+		{"duplicate", src + "," + src, false},
+		{"duplicate-metadata", src + `,"__metadata__":{}`, false},
+		{"invalid-number", `"w":{"dtype":"BF16","shape":[064,256],"data_offsets":[0,32768]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := bytes.Replace(data, []byte(src), []byte(tc.replacement), 1)
+			got, err := DecodeHeader(raw, size)
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%t, err=%v", tc.valid, err)
+			}
+			if tc.valid {
+				want, err := decodeGenericHeader(raw)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatal("fallback differs", err)
+				}
+			}
+		})
+	}
+	if _, err := DecodeHeader(data, size-1); err == nil {
+		t.Fatal("accepted truncated payload")
+	}
+	if _, err := DecodeHeader(append(data, '{'), size); err == nil {
+		t.Fatal("accepted trailing JSON")
+	}
+}
 
 // createTestSafetensors creates a minimal valid safetensors file with the given tensors.
 func createTestSafetensors(t *testing.T, path string, tensors map[string]struct {
