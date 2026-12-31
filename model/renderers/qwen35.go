@@ -3,7 +3,6 @@ package renderers
 import (
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -74,7 +73,7 @@ func (r *Qwen35Renderer) LeadingBOS() string {
 	return ""
 }
 
-func qwenVisionContent(message api.Message, offset int, useImgTags bool) (string, int) {
+func qwenVisionContent(message *api.Message, offset int, useImgTags bool) (string, int) {
 	if len(message.Images) == 0 {
 		return message.Content, offset
 	}
@@ -93,9 +92,9 @@ func qwenVisionContent(message api.Message, offset int, useImgTags bool) (string
 
 // Histories of short turns otherwise repeatedly grow and copy the inline
 // buffer. Long payloads already have their own spans in promptBuilder.
-func growQwenHistory(sb *promptBuilder, messages []api.Message, alwaysThinkBlock bool) {
+func qwenHistoryBytes(messages []api.Message, alwaysThinkBlock bool) int {
 	if len(messages) <= 2 {
-		return
+		return 0
 	}
 	size := len(imStartTag + "assistant\n<think>\n\n</think>\n\n")
 	for i := range messages {
@@ -119,7 +118,7 @@ func growQwenHistory(sb *promptBuilder, messages []api.Message, alwaysThinkBlock
 		}
 		size += inlinePromptBytes(m.Content)
 	}
-	sb.Grow(size)
+	return size
 }
 
 func splitQwen35ReasoningContent(content, messageThinking string, isThinking, extractTaggedReasoning bool) (reasoning string, remaining string) {
@@ -171,35 +170,92 @@ func qwen38ReasoningInstructions(think *api.ThinkValue) (string, error) {
 // Fold instruction messages from the effective history into that turn while
 // preserving instruction order and the order of all conversation messages.
 func NormalizeQwenInstructionMessages(messages []api.Message) ([]api.Message, error) {
-	var instructionCount int
+	system, turns, err := qwenRenderHistory(messages, true)
+	if err != nil || system == nil {
+		return turns, err
+	}
+	normalized := make([]api.Message, 1+len(turns))
+	normalized[0] = api.Message{Role: "system", Content: strings.Join(system, "\n\n")}
+	copy(normalized[1:], turns)
+	return normalized, nil
+}
+
+// A nil prefix means the returned history can be rendered as-is. A non-nil
+// prefix replaces a leading group of system/developer turns, even if all
+// their contents were blank.
+type qwenInstructionPrefix []string
+
+func (p qwenInstructionPrefix) inlineBytes() int {
+	size := 0
+	for i, s := range p {
+		if i != 0 {
+			size += len("\n\n")
+		}
+		size += inlinePromptBytes(s)
+	}
+	return size
+}
+
+func (p qwenInstructionPrefix) writeTo(sb *promptBuilder) {
+	for i, part := range p {
+		if i != 0 {
+			sb.WriteString("\n\n")
+		}
+		sb.writeContent(part)
+	}
+}
+
+// Qwen3.5 and VL accept interleaved system turns unless a developer turn
+// requires folding. Qwen3.8 always normalizes. For leading instructions,
+// borrow the rest of the history and write the pieces without joining them.
+func qwenRenderHistory(messages []api.Message, foldSystem bool) (qwenInstructionPrefix, []api.Message, error) {
+	count := 0
+	interleaved := false
+	var imageRole string
 	for i := range messages {
-		message := &messages[i]
-		if message.Role != "system" && message.Role != "developer" {
+		role := messages[i].Role
+		if role != "system" && role != "developer" {
 			continue
 		}
-		if len(message.Images) > 0 {
-			return nil, fmt.Errorf("%s message cannot contain images", message.Role)
+		foldSystem = foldSystem || role == "developer"
+		interleaved = interleaved || i != count
+		if len(messages[i].Images) != 0 && imageRole == "" {
+			imageRole = role
 		}
-		instructionCount++
+		count++
 	}
-
-	if instructionCount == 0 || (instructionCount == 1 && messages[0].Role == "system") {
-		return messages, nil
+	if !foldSystem || count == 0 {
+		return nil, messages, nil
 	}
-
-	normalized := make([]api.Message, 1, len(messages)-instructionCount+1)
-	var instructions []string
-	for _, message := range messages {
-		if message.Role == "system" || message.Role == "developer" {
-			if content := strings.TrimSpace(message.Content); content != "" {
-				instructions = append(instructions, content)
-			}
-		} else {
-			normalized = append(normalized, message)
+	if imageRole != "" {
+		return nil, nil, fmt.Errorf("%s message cannot contain images", imageRole)
+	}
+	if count == 1 && messages[0].Role == "system" {
+		return nil, messages, nil
+	}
+	parts := make(qwenInstructionPrefix, 0, count)
+	// Interleaved instructions must be removed to preserve tool groups and
+	// final prefills. Keep a system turn for instruction-only requests too,
+	// since it affects the reply prefix and last-query validation.
+	instructions, turns := messages[:count], messages[count:]
+	materialize := interleaved || count == len(messages)
+	if materialize {
+		instructions = messages
+		turns = make([]api.Message, 1, 1+len(messages)-count)
+	}
+	for i := range instructions {
+		m := &instructions[i]
+		if m.Role != "system" && m.Role != "developer" {
+			turns = append(turns, *m)
+		} else if text := strings.TrimSpace(m.Content); text != "" {
+			parts = append(parts, text)
 		}
 	}
-	normalized[0] = api.Message{Role: "system", Content: strings.Join(instructions, "\n\n")}
-	return normalized, nil
+	if materialize {
+		turns[0] = api.Message{Role: "system", Content: strings.Join(parts, "\n\n")}
+		return nil, turns, nil
+	}
+	return parts, turns, nil
 }
 
 func (r *Qwen35Renderer) lastQueryIndex(messages []api.Message) (int, error) {
@@ -210,7 +266,7 @@ func (r *Qwen35Renderer) lastQueryIndex(messages []api.Message) (int, error) {
 		if messages[i].Role != "user" {
 			continue
 		}
-		content, _ := qwenVisionContent(messages[i], 0, r.useImgTags)
+		content, _ := qwenVisionContent(&messages[i], 0, r.useImgTags)
 		content = strings.TrimSpace(content)
 		if !(strings.HasPrefix(content, "<tool_response>") && strings.HasSuffix(content, "</tool_response>")) {
 			return i, nil
@@ -223,14 +279,9 @@ func (r *Qwen35Renderer) lastQueryIndex(messages []api.Message) (int, error) {
 }
 
 func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
-	// Qwen3.5 can render interleaved system turns but has no developer role.
-	// Keep its existing layout unless instructions need to be folded together.
-	if r.variant == qwen35Renderer38 || slices.ContainsFunc(messages, func(m api.Message) bool { return m.Role == "developer" }) {
-		var err error
-		messages, err = NormalizeQwenInstructionMessages(messages)
-		if err != nil {
-			return "", err
-		}
+	system, messages, err := qwenRenderHistory(messages, r.variant == qwen35Renderer38)
+	if err != nil {
+		return "", err
 	}
 	lastQueryIndex, err := r.lastQueryIndex(messages)
 	if err != nil {
@@ -264,6 +315,16 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 		}
 	}
 
+	if len(messages) > 0 && messages[0].Role == "system" {
+		content, _ := qwenVisionContent(&messages[0], 0, r.useImgTags)
+		system = qwenInstructionPrefix{strings.TrimSpace(content)}
+		if system[0] == "" {
+			system = system[:0]
+		}
+	}
+	// Reserve the history together with the leading instructions. With
+	// tools, wait until the variable-size schema has been written.
+	historySize := qwenHistoryBytes(messages, r.alwaysRenderAssistantThinkBlock)
 	if len(tools) > 0 {
 		sb.Grow(len(qwen35ToolPostamble) + len(reasoningInstructions) + len(replyPrefix))
 		sb.WriteString(imStartTag + "system\n")
@@ -273,43 +334,42 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 		sb.WriteString("# Tools\n\nYou have access to the following functions:\n\n<tools>")
 		writeQwenToolSchemas(&sb, tools)
 		sb.WriteString(qwen35ToolPostamble)
-		if len(messages) > 0 && messages[0].Role == "system" {
-			systemContent, _ := qwenVisionContent(messages[0], 0, r.useImgTags)
-			systemContent = strings.TrimSpace(systemContent)
-			if systemContent != "" {
-				sb.WriteString("\n\n")
-				sb.writeContent(systemContent)
-			}
+		if len(system) != 0 {
+			sb.WriteString("\n\n")
+			system.writeTo(&sb)
 		}
 		sb.WriteString(imEndTag + "\n")
-	} else if len(messages) > 0 && messages[0].Role == "system" {
-		systemContent, _ := qwenVisionContent(messages[0], 0, r.useImgTags)
-		systemContent = strings.TrimSpace(systemContent)
-		if r.variant != qwen35Renderer38 || systemContent != "" || reasoningInstructions != "" {
-			size := len(imStartTag+"system\n"+imEndTag+"\n") + len(reasoningInstructions) + inlinePromptBytes(systemContent) + len(replyPrefix)
-			if len(messages) == 2 && messages[1].Role == "user" {
-				size += len(imStartTag+"user\n"+imEndTag+"\n") + inlinePromptBytes(messages[1].Content)
-			}
-			sb.Grow(size)
-			sb.WriteString(imStartTag + "system\n")
-			if reasoningInstructions != "" {
-				sb.WriteString(reasoningInstructions)
-				if systemContent != "" {
-					sb.WriteString("\n\n")
-				}
-			}
-			sb.writeContent(systemContent)
-			sb.WriteString(imEndTag + "\n")
+		sb.Grow(historySize)
+	} else if reasoningInstructions != "" || (system != nil && (r.variant != qwen35Renderer38 || len(system) != 0)) {
+		size := len(imStartTag+"system\n"+imEndTag+"\n") + len(reasoningInstructions) + system.inlineBytes() + historySize
+		if reasoningInstructions != "" && len(system) != 0 {
+			size += len("\n\n")
 		}
-	} else if reasoningInstructions != "" {
-		sb.WriteString(imStartTag + "system\n" + reasoningInstructions + imEndTag + "\n")
+		if len(messages) <= 2 {
+			size += len(replyPrefix)
+			if len(messages) != 0 && messages[len(messages)-1].Role == "user" {
+				size += len(imStartTag+"user\n"+imEndTag+"\n") + inlinePromptBytes(messages[len(messages)-1].Content)
+			}
+		}
+		sb.Grow(size)
+		sb.WriteString(imStartTag + "system\n")
+		if reasoningInstructions != "" {
+			sb.WriteString(reasoningInstructions)
+			if len(system) != 0 {
+				sb.WriteString("\n\n")
+			}
+		}
+		system.writeTo(&sb)
+		sb.WriteString(imEndTag + "\n")
 	} else if len(messages) > 0 && len(messages) <= 2 && messages[0].Role == "user" {
 		sb.Grow(len(imStartTag+"user\n"+imEndTag+"\n") + inlinePromptBytes(messages[0].Content) + len(replyPrefix))
+	} else {
+		sb.Grow(historySize)
 	}
 
-	growQwenHistory(&sb, messages, r.alwaysRenderAssistantThinkBlock)
 	imageOffset := 0
-	for i, message := range messages {
+	for i := range messages {
+		message := &messages[i]
 		content, nextImageOffset := qwenVisionContent(message, imageOffset, r.useImgTags)
 		imageOffset = nextImageOffset
 		content = strings.TrimSpace(content)

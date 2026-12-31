@@ -1,11 +1,88 @@
 package renderers
 
 import (
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
 )
+
+func TestQwenInstructionPrefix(t *testing.T) {
+	system, developer := strings.Repeat("ação ", 512), strings.Repeat("texto ", 256)
+	history := []api.Message{
+		{Role: "user", Content: "question [img]", Images: []api.ImageData{{1}}},
+		{Role: "assistant", Thinking: "plan", ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: "read"}}}},
+		{Role: "tool", Content: "one"}, {Role: "tool", Content: "two"},
+		{Role: "assistant", Content: "prefix"},
+	}
+	tools := []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "read"}}}
+	for _, tc := range []struct {
+		prefix []api.Message
+		want   string
+	}{
+		{[]api.Message{{Role: "developer", Content: " \t"}}, ""},
+		{[]api.Message{{Role: "developer", Content: " hi \n"}}, "hi"},
+		{[]api.Message{{Role: "system", Content: system}, {Role: "developer", Content: "\u3000"}, {Role: "developer", Content: developer}},
+			strings.TrimSpace(system) + "\n\n" + strings.TrimSpace(developer)},
+	} {
+		for _, n := range []int{0, 1, 4, 5} {
+			msgs := slices.Concat(tc.prefix, history[:n])
+			saved := slices.Clone(msgs)
+			want := append([]api.Message{{Role: "system", Content: tc.want}}, history[:n]...)
+			normalized, err := NormalizeQwenInstructionMessages(msgs)
+			if err != nil || !reflect.DeepEqual(normalized, want) {
+				t.Fatalf("normalized history differs (%v)", err)
+			}
+			if n > 0 {
+				normalized[1].Content = "independent"
+			}
+			for _, name := range []string{"qwen3.5", "qwen3.8", "qwen3-vl-thinking", "qwen3-vl-instruct", "ornith"} {
+				for _, catalog := range [][]api.Tool{nil, tools} {
+					r := rendererForName(name)
+					canonical, wantErr := r.Render(want, catalog, nil)
+					got, err := r.Render(msgs, catalog, nil)
+					if got != canonical || !reflect.DeepEqual(err, wantErr) {
+						t.Fatalf("%s with %d turns, %d tools: prompt or error changed (%v, want %v)", name, n, len(catalog), err, wantErr)
+					}
+				}
+			}
+			if !reflect.DeepEqual(msgs, saved) {
+				t.Fatal("caller history changed")
+			}
+		}
+	}
+}
+
+func BenchmarkQwenInstructionPrefix(b *testing.B) {
+	var history []api.Message
+	for range 128 {
+		history = append(history, api.Message{Role: "user", Content: "What is next?"},
+			api.Message{Role: "assistant", Content: "Confirm the results of the latest test."})
+	}
+	for _, tc := range []struct {
+		name          string
+		prefix, turns []api.Message
+	}{
+		{"turns", []api.Message{{Role: "developer", Content: "Reply in Portuguese."}}, history},
+		{"instructions", []api.Message{{Role: "system", Content: strings.Repeat("Project guidance. ", 2048)},
+			{Role: "developer", Content: strings.Repeat("Convenções do projeto. ", 2048)}}, history[:1]},
+	} {
+		msgs := slices.Concat(tc.prefix, tc.turns)
+		for _, name := range []string{"qwen3.5", "qwen3.8", "qwen3-vl-thinking"} {
+			b.Run(name+"/"+tc.name, func(b *testing.B) {
+				r := rendererForName(name)
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := r.Render(msgs, nil, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
 
 func TestQwen3VLDeveloperHistory(t *testing.T) {
 	msgs := []api.Message{

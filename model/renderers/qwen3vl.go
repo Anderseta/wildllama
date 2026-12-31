@@ -2,7 +2,6 @@ package renderers
 
 import (
 	"encoding/json"
-	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -21,12 +20,12 @@ func (r *Qwen3VLRenderer) LeadingBOS() string {
 }
 
 func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
-	if slices.ContainsFunc(messages, func(m api.Message) bool { return m.Role == "developer" }) {
-		var err error
-		messages, err = NormalizeQwenInstructionMessages(messages)
-		if err != nil {
-			return "", err
-		}
+	system, messages, err := qwenRenderHistory(messages, false)
+	if err != nil {
+		return "", err
+	}
+	if len(messages) > 0 && messages[0].Role == "system" {
+		system = qwenInstructionPrefix{messages[0].Content}
 	}
 	var sb promptBuilder
 
@@ -35,24 +34,29 @@ func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think
 		isThinking = think.Bool()
 	}
 
+	historySize := qwenHistoryBytes(messages, false)
 	if len(tools) > 0 {
 		sb.WriteString(imStartTag + "system\n")
-		if len(messages) > 0 && messages[0].Role == "system" {
-			sb.writeContent(messages[0].Content)
+		if system != nil {
+			system.writeTo(&sb)
 			sb.WriteString("\n\n")
 		}
 		sb.WriteString("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>")
 		writeQwenToolSchemas(&sb, tools)
 		sb.WriteString("\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n")
-	} else if len(messages) > 0 && messages[0].Role == "system" {
+		sb.Grow(historySize)
+	} else if system != nil {
+		sb.Grow(historySize + len(imStartTag+"system\n"+imEndTag+"\n") + system.inlineBytes())
 		sb.WriteString("<|im_start|>system\n")
-		sb.writeContent(messages[0].Content)
+		system.writeTo(&sb)
 		sb.WriteString("<|im_end|>\n")
+	} else {
+		sb.Grow(historySize)
 	}
 	lastQueryIndex := len(messages) - 1 // so this is the last user message
 
 	for i := len(messages) - 1; i >= 0; i-- {
-		message := messages[i]
+		message := &messages[i]
 		if message.Role == "user" {
 			// Check if content starts with <tool_response> and ends with </tool_response>
 			content, _ := qwenVisionContent(message, 0, r.useImgTags)
@@ -63,10 +67,10 @@ func (r *Qwen3VLRenderer) Render(messages []api.Message, tools []api.Tool, think
 		}
 	}
 
-	growQwenHistory(&sb, messages, false)
 	var toolArgs *json.Encoder
 	imageOffset := 0
-	for i, message := range messages {
+	for i := range messages {
+		message := &messages[i]
 		content, nextImageOffset := qwenVisionContent(message, imageOffset, r.useImgTags)
 		imageOffset = nextImageOffset
 
