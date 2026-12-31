@@ -31,7 +31,7 @@ type Qwen35Parser struct {
 
 	state    qwen35ParserState
 	buffer   strings.Builder
-	utf8Tail qwenUTF8Tail
+	utf8Tail streamUTF8Tail
 	// Some checkpoints may emit an explicit leading <think> even when the
 	// prompt already opened thinking. Strip at most one such tag.
 	allowLeadingThinkOpenTag bool

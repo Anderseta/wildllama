@@ -18,6 +18,7 @@ import (
 // <|START_TEXT|>content<|END_TEXT|> or an <|START_ACTION|>[...]<|END_ACTION|>
 // tool call array, then <|END_OF_TURN_TOKEN|>.
 type CohereParser struct {
+	utf8Tail   streamUTF8Tail
 	state      cohereParserState
 	buffer     strings.Builder
 	callIndex  int
@@ -73,6 +74,7 @@ func (p *CohereParser) PreservedTokens() []string {
 }
 
 func (p *CohereParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.buffer.Reset()
 	p.callIndex = 0
 	p.actionScan = qwenJSONToolScan{}
@@ -94,6 +96,7 @@ func (p *CohereParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVal
 }
 
 func (p *CohereParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	if appendToolDelta(&p.buffer, s, !done && p.state == cohereCollectingAction, cohereEndAction) {
 		return "", "", nil, nil
 	}

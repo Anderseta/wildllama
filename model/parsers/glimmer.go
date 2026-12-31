@@ -34,9 +34,11 @@ const (
 )
 
 type GlimmerParser struct {
+	utf8Tail     streamUTF8Tail
 	state        glimmerParserState
 	buffer       strings.Builder
 	waitTag      string
+	toolScan     valueTagScan
 	recipient    string
 	tools        map[string]api.Tool
 	callIndex    int
@@ -70,9 +72,11 @@ func (p *GlimmerParser) PreservedTokens() []string {
 }
 
 func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.state = glimmerParserHeader
 	p.buffer.Reset()
 	p.waitTag = ""
+	p.toolScan = valueTagScan{}
 	p.recipient = ""
 	p.tools = glimmerToolsByName(tools)
 	p.callIndex = 0
@@ -82,6 +86,7 @@ func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVa
 }
 
 func (p *GlimmerParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	// All control tokens start with '<'. When there is no pending fragment
 	// we can emit ordinary text directly, preserving leading whitespace for
 	// the possible content-position ATEM fallback.
@@ -142,6 +147,7 @@ func (p *GlimmerParser) Add(s string, done bool) (content string, thinking strin
 		}
 		if complete {
 			p.state = glimmerParserHeader
+			p.toolScan = valueTagScan{}
 			p.recipient = ""
 			p.contentStreamed = false
 		}
@@ -198,7 +204,7 @@ func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, comp
 	hold := p.state == glimmerParserTool || p.holdContent(acc)
 	controlStart := 0
 	if hold {
-		if close := strings.Index(acc, glimmerATEMCallsClose); close >= 0 {
+		if close := p.toolScan.closeIndex(acc, glimmerATEMParamOpen, glimmerATEMParamClose, glimmerATEMCallsClose); close >= 0 {
 			controlStart = close + len(glimmerATEMCallsClose)
 		} else {
 			if !done {
@@ -538,9 +544,9 @@ func parseGlimmerATEM(body string, tool api.Tool) (string, api.ToolCallFunctionA
 	if !ok || len(rest) < len(glimmerATEMInvokeClose) {
 		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM invoke name")
 	}
-	params := rest[:len(rest)-len(glimmerATEMInvokeClose)]
-	params = strings.TrimPrefix(params, "\n")
-	params = strings.TrimSuffix(params, "\n")
+	// Permit indentation and CRLF between parameters, preserving the
+	// contents of each value verbatim.
+	params := strings.TrimSpace(rest[:len(rest)-len(glimmerATEMInvokeClose)])
 
 	args := api.NewToolCallFunctionArguments()
 	for params != "" {
@@ -553,6 +559,12 @@ func parseGlimmerATEM(body string, tool api.Tool) (string, api.ToolCallFunctionA
 			return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM parameter name")
 		}
 		paramName := params[:paramNameEnd]
+		if strings.TrimSpace(paramName) == "" || strings.ContainsAny(paramName, `<>"`) {
+			return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM parameter name")
+		}
+		if _, exists := args.Get(paramName); exists {
+			return "", api.ToolCallFunctionArguments{}, fmt.Errorf("duplicate ATEM parameter %q", paramName)
+		}
 		params = params[paramNameEnd+2:]
 		valueEnd := strings.Index(params, glimmerATEMParamClose)
 		if valueEnd < 0 {
@@ -560,7 +572,7 @@ func parseGlimmerATEM(body string, tool api.Tool) (string, api.ToolCallFunctionA
 		}
 		value := params[:valueEnd]
 		params = params[valueEnd+len(glimmerATEMParamClose):]
-		params = strings.TrimPrefix(params, "\n")
+		params = strings.TrimLeft(params, " \t\r\n")
 
 		var paramType api.PropertyType
 		if tool.Function.Parameters.Properties != nil {

@@ -22,6 +22,7 @@ const (
 )
 
 type Nemotron3NanoParser struct {
+	utf8Tail               streamUTF8Tail
 	state                  Nemotron3NanoParserState
 	buffer                 strings.Builder
 	toolParser             *Qwen3CoderParser
@@ -49,6 +50,7 @@ func (p *Nemotron3NanoParser) PreservedTokens() []string {
 }
 
 func (p *Nemotron3NanoParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.toolParser = &Qwen3CoderParser{}
 	p.toolParser.Init(tools, nil, nil)
 	p.buffer.Reset()
@@ -69,6 +71,7 @@ func (p *Nemotron3NanoParser) Init(tools []api.Tool, lastMessage *api.Message, t
 }
 
 func (p *Nemotron3NanoParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	if p.state == Nemotron3NanoCollectingContent {
 		return p.toolParser.Add(s, done)
 	}
@@ -202,14 +205,12 @@ func (p *Nemotron3NanoParser) stripOpeningThinkTag() bool {
 		return true
 	}
 
-	if overlap(trimmed, nemotronThinkOpen) == len(trimmed) {
-		if len(trimmed) != len(bufStr) {
-			p.buffer.Reset()
-			p.buffer.WriteString(trimmed)
-		}
-		return false
+	// A primed answer may start with a newline in the same delta as
+	// the first word. Treat it like a standalone whitespace delta.
+	if len(trimmed) != len(bufStr) {
+		p.buffer.Reset()
+		p.buffer.WriteString(trimmed)
 	}
-
-	p.maybeThinkingOpenAtBOL = false
+	p.maybeThinkingOpenAtBOL = strings.HasPrefix(nemotronThinkOpen, trimmed)
 	return false
 }

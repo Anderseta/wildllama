@@ -33,7 +33,7 @@ const (
 type Qwen3CoderParser struct {
 	state                qwenParserState
 	acc                  strings.Builder
-	utf8Tail             qwenUTF8Tail
+	utf8Tail             streamUTF8Tail
 	tools                []api.Tool
 	callIndex            int
 	toolCloseSearchStart int
@@ -69,31 +69,6 @@ func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thin
 	p.tools = tools
 	p.callIndex = 0
 	return tools // Qwen doesn't modify tools
-}
-
-// JSON encodes each streamed delta separately, replacing split runes with
-// U+FFFD. Hold at most three bytes until the next chunk, before looking for
-// whitespace or tags. At EOF pass through any remaining bytes as before.
-type qwenUTF8Tail string
-
-func (tail *qwenUTF8Tail) complete(s string, done bool) string {
-	if *tail != "" {
-		s = string(*tail) + s
-		*tail = ""
-	}
-	if done || s == "" || s[len(s)-1] < utf8.RuneSelf {
-		return s
-	}
-	for i := len(s) - 1; i >= max(0, len(s)-utf8.UTFMax+1); i-- {
-		if utf8.RuneStart(s[i]) {
-			if !utf8.FullRuneInString(s[i:]) {
-				*tail = qwenUTF8Tail(strings.Clone(s[i:]))
-				return s[:i]
-			}
-			break
-		}
-	}
-	return s
 }
 
 // The Qwen formats can emit ordinary text directly when there is no pending

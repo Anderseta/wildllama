@@ -90,5 +90,6 @@ func (p *GlimmerParser) ToolCallOpen() bool {
 	if p.state != glimmerParserTool && !(p.holdContent(body) && strings.HasPrefix(strings.TrimSpace(body), glimmerATEMCallsOpen)) {
 		return false
 	}
-	return !strings.Contains(body, glimmerATEMCallsClose)
+	scan := p.toolScan
+	return scan.closeIndex(body, glimmerATEMParamOpen, glimmerATEMParamClose, glimmerATEMCallsClose) < 0
 }

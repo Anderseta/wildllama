@@ -34,8 +34,10 @@ const (
 )
 
 type DeepSeek3Parser struct {
+	utf8Tail           streamUTF8Tail
 	state              DeepSeek3ParserState
 	buffer             strings.Builder
+	callScan           qwenJSONToolScan
 	callIndex          int
 	hasThinkingSupport bool
 }
@@ -88,6 +90,8 @@ func (p *DeepSeek3Parser) setInitialState(lastMessage *api.Message, tools []api.
 }
 
 func (p *DeepSeek3Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
+	p.callScan = qwenJSONToolScan{}
 	p.buffer.Reset()
 	p.callIndex = 0
 	p.setInitialState(lastMessage, tools, thinkValue)
@@ -115,6 +119,7 @@ func (deepseekEventContent) isDeepSeekEvent()         {}
 func (deepseekEventToolCall) isDeepSeekEvent()        {}
 
 func (p *DeepSeek3Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	waiting := !done && (p.state == DeepSeekCollectingToolCalls || p.state == DeepSeekCollectingToolOutput)
 	if appendToolDelta(&p.buffer, s, waiting, nestedToolEndSuffix) {
 		return "", "", nil, nil
@@ -181,23 +186,30 @@ func takeNestedToolContent(buf *strings.Builder, calls, output string, done bool
 	return s[:i], tag
 }
 
-// A complete item can be emitted before the outer block closes. Never
-// consume an item from a later block, which would discard the text between.
-func takeNestedToolItem(buf *strings.Builder, begin, end, outerEnd string) (string, bool) {
+// DeepSeek and Cogito use the same nested delimiters. Both end markers
+// can occur inside a JSON string, so the first unquoted one decides
+// whether we have an item or the end of the entire batch.
+func takeNestedCall(buf *strings.Builder, scan *qwenJSONToolScan) (item string, found, closed bool) {
 	s := buf.String()
-	block, _, _ := strings.Cut(s, outerEnd)
-	i := strings.Index(block, begin)
-	if i == -1 {
-		return "", false
+	for {
+		idx := scan.closeTagIndex(s, nestedToolEndSuffix)
+		if idx < 0 {
+			return "", false, false
+		}
+		end := idx + len(nestedToolEndSuffix)
+		if strings.HasSuffix(s[:end], deepseekToolCallsEndTag) {
+			closed = true
+		} else if block, ok := strings.CutSuffix(s[:end], deepseekToolCallEndTag); ok {
+			_, item, found = strings.Cut(block, deepseekToolCallBeginTag)
+		}
+		if found || closed {
+			buf.Reset()
+			buf.WriteString(strings.TrimLeftFunc(s[end:], unicode.IsSpace))
+			return item, found, closed
+		}
+		// A different token with the same suffix is not a boundary.
+		scan.offset = end
 	}
-	start := i + len(begin)
-	j := strings.Index(block[start:], end)
-	if j == -1 {
-		return "", false
-	}
-	buf.Reset()
-	buf.WriteString(strings.TrimLeftFunc(s[start+j+len(end):], unicode.IsSpace))
-	return s[start : start+j], true
 }
 
 func (p *DeepSeek3Parser) eat(done bool) ([]deepseekEvent, bool) {
@@ -267,7 +279,8 @@ func (p *DeepSeek3Parser) eat(done bool) ([]deepseekEvent, bool) {
 		return events, tag != ""
 
 	case DeepSeekCollectingToolCalls:
-		if item, ok := takeNestedToolItem(&p.buffer, deepseekToolCallBeginTag, deepseekToolCallEndTag, deepseekToolCallsEndTag); ok {
+		item, found, closed := takeNestedCall(&p.buffer, &p.callScan)
+		if found {
 			toolCall, err := p.parseToolCallContent(item)
 			if err != nil {
 				slog.Warn("deepseek tool call parsing failed", "error", err)
@@ -277,14 +290,8 @@ func (p *DeepSeek3Parser) eat(done bool) ([]deepseekEvent, bool) {
 			return events, true
 		}
 
-		if idx := strings.Index(bufStr, deepseekToolCallsEndTag); idx != -1 {
-			remaining := bufStr[idx+len(deepseekToolCallsEndTag):]
-			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+		if closed {
 			p.state = DeepSeekCollectingContent
-
 			return events, true
 		}
 

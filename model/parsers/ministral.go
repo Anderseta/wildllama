@@ -41,6 +41,7 @@ func (ministralEventThinking) isMinistralEvent() {}
 func (ministralEventToolCall) isMinistralEvent() {}
 
 type MinistralParser struct {
+	utf8Tail           streamUTF8Tail
 	state              ministralParserState
 	buffer             strings.Builder
 	tools              []api.Tool
@@ -90,6 +91,7 @@ func (p *MinistralParser) setInitialState(lastMessage *api.Message) {
 }
 
 func (p *MinistralParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.buffer.Reset()
 	p.pendingToolName = ""
 	p.argsEnd = ministralJSONEnd{}
@@ -280,6 +282,7 @@ func (p *MinistralParser) parseEvents() []ministralEvent {
 }
 
 func (p *MinistralParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	p.buffer.WriteString(s)
 
 	events := p.parseEvents()

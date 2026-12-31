@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/streamio"
 	"github.com/ollama/ollama/logutil"
 )
 
@@ -125,7 +126,7 @@ parse:
 			if !found {
 				// Emit clear text immediately. Copy only the ambiguous suffix
 				// into the parser so it cannot retain a large input chunk.
-				end := len(content) - overlap(content, s.MessageEndTag)
+				end := streamio.CompleteUTF8Prefix(content[:len(content)-overlap(content, s.MessageEndTag)])
 				if end > 0 {
 					events = append(events, HarmonyEventContentEmitted{Content: content[:end]})
 					content = content[end:]

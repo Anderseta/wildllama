@@ -22,8 +22,9 @@ const (
 )
 
 type Olmo3ThinkParser struct {
-	state  olmo3ThinkParserState
-	buffer strings.Builder
+	utf8Tail streamUTF8Tail
+	state    olmo3ThinkParserState
+	buffer   strings.Builder
 }
 
 func (p *Olmo3ThinkParser) HasToolSupport() bool {
@@ -61,6 +62,7 @@ func (p *Olmo3ThinkParser) setInitialState(lastMessage *api.Message) {
 }
 
 func (p *Olmo3ThinkParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.buffer.Reset()
 	p.setInitialState(lastMessage)
 	return tools
@@ -83,6 +85,7 @@ func (olmo3EventThinkContent) isOlmo3Event() {}
 func (olmo3EventContent) isOlmo3Event()      {}
 
 func (p *Olmo3ThinkParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	p.buffer.WriteString(s)
 	events := p.parseEvents()
 

@@ -28,7 +28,7 @@ const (
 type Qwen3VLParser struct {
 	state              qwenParserState
 	buffer             strings.Builder
-	utf8Tail           qwenUTF8Tail
+	utf8Tail           streamUTF8Tail
 	toolScan           qwenJSONToolScan
 	tools              []api.Tool
 	callIndex          int

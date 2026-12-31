@@ -30,6 +30,7 @@ const (
 )
 
 type Gemma4Parser struct {
+	utf8Tail              streamUTF8Tail
 	state                 Gemma4ParserState
 	buffer                strings.Builder
 	tools                 []api.Tool
@@ -67,6 +68,7 @@ func (p *Gemma4Parser) PreservedTokens() []string {
 }
 
 func (p *Gemma4Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.buffer.Reset()
 	p.needsChannelNameStrip = false
 	p.tools = tools
@@ -120,6 +122,7 @@ func (gemma4EventContent) isGemma4Event()         {}
 func (gemma4EventToolCall) isGemma4Event()        {}
 
 func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	if appendToolDelta(&p.buffer, s, !done && p.state == Gemma4CollectingToolCall, gemma4ToolCallCloseTag) {
 		return "", "", nil, nil
 	}

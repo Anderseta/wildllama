@@ -32,6 +32,7 @@ const (
 )
 
 type LagunaParser struct {
+	utf8Tail              streamUTF8Tail
 	state                 lagunaParserState
 	buffer                strings.Builder
 	tools                 []api.Tool
@@ -39,6 +40,7 @@ type LagunaParser struct {
 	thinkingEnabled       bool
 	thinkingSuppressed    bool
 	allowLeadingThinkOpen bool
+	trimThinkingStart     bool
 	atContentStart        bool
 	context               lagunaContentContext
 	pendingJSON           bool
@@ -125,6 +127,7 @@ func (p *LagunaParser) PreservedTokens() []string {
 }
 
 func (p *LagunaParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.tools = tools
 	p.callIndex = 0
 	p.buffer.Reset()
@@ -136,6 +139,7 @@ func (p *LagunaParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVal
 	p.atContentStart = true
 	p.context = lagunaContentContext{}
 	p.pendingJSON = false
+	p.trimThinkingStart = false
 	p.toolScan = lagunaToolScan{}
 
 	// When the request ends with an assistant prefill, the renderer continues
@@ -168,6 +172,7 @@ func (p *LagunaV8Parser) Init(tools []api.Tool, _ *api.Message, thinkValue *api.
 }
 
 func (p *LagunaParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	// A new tag can follow an ordinary object. Reconsider the buffered
 	// candidate on tag completion or finalization, not on every byte.
 	if p.pendingJSON && !done && !strings.Contains(s, ">") {
@@ -227,8 +232,9 @@ func (p *LagunaParser) consumeThinking(done bool) (bool, string) {
 		if strings.HasPrefix(trimmed, lagunaThinkingOpenTag) {
 			// the model echoed the primed <think>; drop it
 			p.buffer.Reset()
-			p.buffer.WriteString(strings.TrimLeftFunc(strings.TrimPrefix(trimmed, lagunaThinkingOpenTag), unicode.IsSpace))
+			p.buffer.WriteString(trimmed[len(lagunaThinkingOpenTag):])
 			p.allowLeadingThinkOpen = false
+			p.trimThinkingStart = true
 			return true, ""
 		}
 		if strings.HasPrefix(lagunaThinkingOpenTag, trimmed) && !done {
@@ -245,20 +251,31 @@ func (p *LagunaParser) consumeThinking(done bool) (bool, string) {
 		acc = trimmed
 	}
 
-	if idx := strings.Index(acc, lagunaThinkingCloseTag); idx != -1 {
-		thinking := strings.TrimRightFunc(acc[:idx], unicode.IsSpace)
-		after := strings.TrimLeftFunc(acc[idx+len(lagunaThinkingCloseTag):], unicode.IsSpace)
+	if p.trimThinkingStart {
+		acc = strings.TrimLeftFunc(acc, unicode.IsSpace)
 		p.buffer.Reset()
-		p.buffer.WriteString(after)
-		p.state = lagunaParserStateContent
+		if acc == "" && !done {
+			return false, ""
+		}
+		p.buffer.WriteString(acc)
+		p.trimThinkingStart = false
+	}
+	// Reasoning may end directly in a tool call. A closing think tag
+	// after the opener belongs to the tool argument.
+	closeIdx := strings.Index(acc, lagunaThinkingCloseTag)
+	toolIdx := strings.Index(acc, lagunaToolCallOpenTag)
+	if toolIdx >= 0 && (closeIdx < 0 || toolIdx < closeIdx) {
+		thinking := strings.TrimRightFunc(acc[:toolIdx], unicode.IsSpace)
+		p.buffer.Reset()
+		p.buffer.WriteString(acc[toolIdx+len(lagunaToolCallOpenTag):])
+		p.state = lagunaParserStateTool
 		return true, thinking
 	}
-	if idx := strings.Index(acc, lagunaToolCallOpenTag); idx != -1 {
-		thinking := strings.TrimRightFunc(acc[:idx], unicode.IsSpace)
-		after := acc[idx+len(lagunaToolCallOpenTag):]
+	if closeIdx >= 0 {
+		thinking := strings.TrimRightFunc(acc[:closeIdx], unicode.IsSpace)
 		p.buffer.Reset()
-		p.buffer.WriteString(after)
-		p.state = lagunaParserStateTool
+		p.buffer.WriteString(strings.TrimLeftFunc(acc[closeIdx+len(lagunaThinkingCloseTag):], unicode.IsSpace))
+		p.state = lagunaParserStateContent
 		return true, thinking
 	}
 	if done {
@@ -269,9 +286,8 @@ func (p *LagunaParser) consumeThinking(done bool) (bool, string) {
 	}
 
 	overlapLen := max(overlap(acc, lagunaThinkingCloseTag), overlap(acc, lagunaToolCallOpenTag))
-	trailingLen := trailingWhitespaceLen(acc)
-	keep := max(overlapLen, trailingLen)
-	if keep > 0 && keep < len(acc) {
+	keep := overlapLen + trailingWhitespaceLen(acc[:len(acc)-overlapLen])
+	if keep < len(acc) {
 		emit := acc[:len(acc)-keep]
 		p.buffer.Reset()
 		p.buffer.WriteString(acc[len(acc)-keep:])
@@ -303,6 +319,7 @@ func (p *LagunaParser) consumeContent(done bool) (bool, string, []api.ToolCall, 
 			p.buffer.WriteString(after)
 			p.state = lagunaParserStateThinking
 			p.allowLeadingThinkOpen = false
+			p.trimThinkingStart = true
 			return true, content, nil, nil
 		}
 	}
@@ -604,9 +621,8 @@ func lagunaToolCallName(raw string) (string, bool) {
 }
 
 type lagunaToolScan struct {
-	json    qwenJSONToolScan
-	offset  int
-	inValue bool
+	json qwenJSONToolScan
+	xml  valueTagScan
 }
 
 func (s *lagunaToolScan) closeIndex(raw string) int {
@@ -618,23 +634,7 @@ func (s *lagunaToolScan) closeIndex(raw string) int {
 	}
 	// XML-like values are unescaped, including arbitrary quotes and
 	// literal tool markers. Resume after each marker already examined.
-	for {
-		idx := strings.Index(raw[s.offset:], lagunaToolCallCloseTag)
-		if idx < 0 {
-			return -1
-		}
-		idx += s.offset
-		chunk := raw[s.offset:idx]
-		open := strings.LastIndex(chunk, lagunaArgValueOpenTag)
-		close := strings.LastIndex(chunk, lagunaArgValueCloseTag)
-		if open >= 0 || close >= 0 {
-			s.inValue = open > close
-		}
-		if !s.inValue {
-			return idx
-		}
-		s.offset = idx + len(lagunaToolCallCloseTag)
-	}
+	return s.xml.closeIndex(raw, lagunaArgValueOpenTag, lagunaArgValueCloseTag, lagunaToolCallCloseTag)
 }
 
 func (p *LagunaParser) consumeTool(done bool) (bool, api.ToolCall, error) {

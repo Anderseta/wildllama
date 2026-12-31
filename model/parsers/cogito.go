@@ -33,8 +33,10 @@ const (
 )
 
 type CogitoParser struct {
+	utf8Tail  streamUTF8Tail
 	state     CogitoParserState
 	buffer    strings.Builder
+	callScan  qwenJSONToolScan
 	callIndex int
 }
 
@@ -95,6 +97,8 @@ func (p *CogitoParser) setInitialState(lastMessage *api.Message, tools []api.Too
 }
 
 func (p *CogitoParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
+	p.callScan = qwenJSONToolScan{}
 	p.buffer.Reset()
 	p.callIndex = 0
 	p.setInitialState(lastMessage, tools, thinkValue)
@@ -122,6 +126,7 @@ func (cogitoEventContent) isCogitoEvent()         {}
 func (cogitoEventToolCall) isCogitoEvent()        {}
 
 func (p *CogitoParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	waiting := !done && (p.state == CogitoCollectingToolCalls || p.state == CogitoCollectingToolOutput)
 	if appendToolDelta(&p.buffer, s, waiting, nestedToolEndSuffix) {
 		return "", "", nil, nil
@@ -234,7 +239,8 @@ func (p *CogitoParser) eat(done bool) ([]cogitoEvent, bool) {
 		return events, tag != ""
 
 	case CogitoCollectingToolCalls:
-		if item, ok := takeNestedToolItem(&p.buffer, cogitoToolCallBeginTag, cogitoToolCallEndTag, cogitoToolCallsEndTag); ok {
+		item, found, closed := takeNestedCall(&p.buffer, &p.callScan)
+		if found {
 			toolCall, err := p.parseToolCallContent(item)
 			if err != nil {
 				slog.Warn("cogito tool call parsing failed", "error", err)
@@ -244,33 +250,29 @@ func (p *CogitoParser) eat(done bool) ([]cogitoEvent, bool) {
 			return events, true
 		}
 
-		if idx := strings.Index(bufStr, cogitoToolCallsEndTag); idx != -1 {
-			remaining := bufStr[idx+len(cogitoToolCallsEndTag):]
-			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+		if closed {
 			p.state = CogitoCollectingContent
-
 			return events, true
 		}
 
 		return events, false
 
 	case CogitoCollectingToolOutput:
-		if _, ok := takeNestedToolItem(&p.buffer, cogitoToolOutputBeginTag, cogitoToolOutputEndTag, cogitoToolOutputsEndTag); ok {
+		// Output items are hidden. Discard complete ones incrementally
+		// without crossing the end of this output block.
+		block, after, complete := strings.Cut(bufStr, cogitoToolOutputsEndTag)
+		if complete {
+			p.buffer.Reset()
+			p.buffer.WriteString(strings.TrimLeftFunc(after, unicode.IsSpace))
+			p.state = CogitoCollectingContent
 			return events, true
 		}
-
-		if idx := strings.Index(bufStr, cogitoToolOutputsEndTag); idx != -1 {
-			remaining := bufStr[idx+len(cogitoToolOutputsEndTag):]
-			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-			p.state = CogitoCollectingContent
-
-			return events, true
+		if _, body, ok := strings.Cut(block, cogitoToolOutputBeginTag); ok {
+			if _, rest, ok := strings.Cut(body, cogitoToolOutputEndTag); ok {
+				p.buffer.Reset()
+				p.buffer.WriteString(strings.TrimLeftFunc(rest, unicode.IsSpace))
+				return events, true
+			}
 		}
 
 		return events, false

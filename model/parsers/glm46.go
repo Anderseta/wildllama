@@ -18,7 +18,7 @@ const (
 	glm46ParserState_LookingForThinkingOpen glm46ParserState = iota
 	glm46ParserState_ThinkingStartedEatingWhitespace
 	glm46ParserState_CollectingThinking
-	glm46ParserState_ThinkingDoneEatingWhitespace
+	glm46ParserState_EatingContentWhitespace
 	glm46ParserState_CollectingContent
 	glm46ParserState_ToolStartedEatingWhitespace
 	glm46ParserState_CollectingToolContent
@@ -36,8 +36,10 @@ const (
 )
 
 type GLM46Parser struct {
+	utf8Tail        streamUTF8Tail
 	state           glm46ParserState
 	buffer          strings.Builder
+	toolScan        valueTagScan
 	tools           []api.Tool
 	callIndex       int
 	thinkingEnabled bool
@@ -72,7 +74,9 @@ func (p *GLM46Parser) PreservedTokens() []string {
 }
 
 func (p *GLM46Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.buffer.Reset()
+	p.toolScan = valueTagScan{}
 	p.state = glm46ParserState_LookingForThinkingOpen
 	p.tools = tools
 	p.callIndex = 0
@@ -103,6 +107,7 @@ type glm46EventThinkingContent struct {
 func (glm46EventThinkingContent) isGLM46Event() {}
 
 func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	if appendToolDelta(&p.buffer, s, !done && p.state == glm46ParserState_CollectingToolContent, glm46ToolCloseTag) {
 		return "", "", nil, nil
 	}
@@ -156,7 +161,17 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 
 func (p *GLM46Parser) finalizeToolCall() (glm46EventRawToolCall, error) {
 	raw := p.buffer.String()
-	if overlapLen := overlap(raw, glm46ToolCloseTag); overlapLen > 0 {
+	scan := p.toolScan
+	p.toolScan = valueTagScan{}
+	// Preserve the existing repair for a missing final </arg_value>
+	// only if the turn ends normally immediately after </tool_call>.
+	// A token-limit stop checks ToolCallOpen before reaching this drain.
+	if scan.inValue && scan.offset == len(strings.TrimRightFunc(raw, unicode.IsSpace)) {
+		if glm46CrossesCallBoundary(raw) {
+			return glm46EventRawToolCall{}, fmt.Errorf("ambiguous GLM tool calls in an unclosed argument")
+		}
+		raw = strings.TrimRightFunc(raw[:scan.offset-len(glm46ToolCloseTag)], unicode.IsSpace) + glm46ArgValueCloseTag
+	} else if overlapLen := overlap(raw, glm46ToolCloseTag); overlapLen > 0 {
 		raw = strings.TrimRightFunc(raw[:len(raw)-overlapLen], unicode.IsSpace)
 	}
 
@@ -175,8 +190,8 @@ func (p *GLM46Parser) finalizeToolCall() (glm46EventRawToolCall, error) {
 }
 
 // validateFinalGLM46ToolCall is intentionally stricter than normal GLM parsing.
-// At end-of-stream only the outer closing tag may be missing; repairing a
-// truncated argument could turn partial model output into a mutating tool call.
+// An inferred closing tag must never turn a partial set of required
+// arguments into a mutating tool call.
 func validateFinalGLM46ToolCall(parsed GLMToolCallXML, tools []api.Tool) error {
 	functionName := strings.TrimSpace(parsed.Content)
 	if functionName == "" {
@@ -304,7 +319,7 @@ func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 				events = append(events, glm46EventThinkingContent{content: thinking})
 			}
 			if remaining == "" {
-				p.state = glm46ParserState_ThinkingDoneEatingWhitespace
+				p.state = glm46ParserState_EatingContentWhitespace
 			} else {
 				p.state = glm46ParserState_CollectingContent
 			}
@@ -338,7 +353,7 @@ func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 			return events, false
 		}
 
-	case glm46ParserState_ThinkingDoneEatingWhitespace:
+	case glm46ParserState_EatingContentWhitespace:
 		return p.eatLeadingWhitespaceAndTransitionTo(glm46ParserState_CollectingContent)
 
 	case glm46ParserState_CollectingContent:
@@ -385,13 +400,20 @@ func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 
 	case glm46ParserState_CollectingToolContent:
 		acc := p.buffer.String()
-		if strings.Contains(acc, glm46ToolCloseTag) {
-			toolContent, _ := glm46SplitAtTag(p, glm46ToolCloseTag, true)
+		if idx := p.toolScan.closeIndex(acc, glm46ArgValueOpenTag, glm46ArgValueCloseTag, glm46ToolCloseTag); idx >= 0 {
+			toolContent := strings.TrimRightFunc(acc[:idx], unicode.IsSpace)
+			p.toolScan = valueTagScan{}
+			p.buffer.Reset()
+			after := strings.TrimLeftFunc(acc[idx+len(glm46ToolCloseTag):], unicode.IsSpace)
+			p.buffer.WriteString(after)
 			if len(toolContent) == 0 {
 				slog.Warn("glm46 tool call closing tag found but no content before it")
 			}
 			events = append(events, glm46EventRawToolCall{raw: toolContent})
 			p.state = glm46ParserState_CollectingContent
+			if after == "" {
+				p.state = glm46ParserState_EatingContentWhitespace
+			}
 			return events, true
 		} else {
 			// Keep accumulating - tool calls are not streamed
@@ -613,6 +635,14 @@ func repairGLM46XML(s string) string {
 	return result.String()
 }
 
+// A complete value may contain literal examples of both wrappers. If the
+// XML needs repair, closing it across this boundary could instead merge
+// two actions and assign the second call's arguments to the first.
+func glm46CrossesCallBoundary(raw string) bool {
+	_, rest, found := strings.Cut(raw, glm46ToolCloseTag)
+	return found && strings.Contains(rest, glm46ToolOpenTag)
+}
+
 func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
 	// Escape any unescaped entities in text content
 	// We need to escape text between tags, but not the tags themselves
@@ -624,6 +654,9 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCa
 	// Parse XML into struct, retrying once with repaired XML if it fails
 	var parsed GLMToolCallXML
 	if err := xml.Unmarshal([]byte(xmlString), &parsed); err != nil {
+		if glm46CrossesCallBoundary(raw.raw) {
+			return api.ToolCall{}, fmt.Errorf("ambiguous GLM tool calls in malformed XML: %w", err)
+		}
 		parsed = GLMToolCallXML{}
 		repaired := "<tool_call>" + repairGLM46XML(escaped) + "</tool_call>"
 		if err2 := xml.Unmarshal([]byte(repaired), &parsed); err2 != nil {

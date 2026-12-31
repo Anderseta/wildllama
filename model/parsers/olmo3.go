@@ -21,6 +21,7 @@ const (
 )
 
 type Olmo3Parser struct {
+	utf8Tail  streamUTF8Tail
 	state     olmo3ParserState
 	buffer    strings.Builder
 	callIndex int
@@ -52,6 +53,7 @@ func (p *Olmo3Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValu
 }
 
 func (p *Olmo3Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	if p.state == olmo3StateContent && p.buffer.Len() == 0 && !strings.Contains(s, "<") {
 		return s, "", nil, nil
 	}

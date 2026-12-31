@@ -7,6 +7,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/harmony"
+	"github.com/ollama/ollama/internal/streamio"
 )
 
 type Parser interface {
@@ -113,14 +114,15 @@ func ParserForName(name string) Parser {
 	return p
 }
 
-type PassthroughParser struct{}
+type PassthroughParser struct{ utf8Tail streamUTF8Tail }
 
 func (p *PassthroughParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	return tools // passthrough doesn't modify tools
 }
 
 func (p *PassthroughParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	return s, "", nil, nil
+	return p.utf8Tail.complete(s, done), "", nil, nil
 }
 
 func (p *PassthroughParser) PreservedTokens() []string {
@@ -137,6 +139,25 @@ func (p *PassthroughParser) HasToolSupport() bool {
 
 func (p *PassthroughParser) HasThinkingSupport() bool {
 	return false
+}
+
+// JSON encodes each streamed delta separately, replacing split runes with
+// U+FFFD. Hold at most three bytes until the next chunk, before looking for
+// whitespace or tags. At EOF pass through any remaining bytes as before.
+type streamUTF8Tail string
+
+func (tail *streamUTF8Tail) complete(s string, done bool) string {
+	if *tail != "" {
+		s = string(*tail) + s
+		*tail = ""
+	}
+	if !done {
+		if i := streamio.CompleteUTF8Prefix(s); i < len(s) {
+			*tail = streamUTF8Tail(strings.Clone(s[i:]))
+			return s[:i]
+		}
+	}
+	return s
 }
 
 func splitAtTag(sb *strings.Builder, tag string, trimAfter bool) (string, string) {
@@ -162,6 +183,33 @@ func appendToolDelta(buf *strings.Builder, s string, waiting bool, tag string) b
 	before := buf.Len()
 	buf.WriteString(s)
 	return waiting && !strings.Contains(buf.String()[max(0, before-len(tag)+1):], tag)
+}
+
+// valueTagScan recognizes wrapper endings outside a raw XML-like tool
+// argument. Callers only need to scan when a possible ending arrives.
+type valueTagScan struct {
+	offset  int
+	inValue bool
+}
+
+func (s *valueTagScan) closeIndex(raw, valueOpen, valueClose, wrapperClose string) int {
+	for {
+		idx := strings.Index(raw[s.offset:], wrapperClose)
+		if idx < 0 {
+			return -1
+		}
+		idx += s.offset
+		chunk := raw[s.offset:idx]
+		open := strings.LastIndex(chunk, valueOpen)
+		close := strings.LastIndex(chunk, valueClose)
+		if open >= 0 || close >= 0 {
+			s.inValue = open > close
+		}
+		if !s.inValue {
+			return idx
+		}
+		s.offset = idx + len(wrapperClose)
+	}
 }
 
 // overlap returns the longest overlap between the suffix of s and the prefix of delim

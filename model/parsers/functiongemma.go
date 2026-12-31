@@ -24,6 +24,7 @@ const (
 
 // This format uses <start_function_call>call:name{args}<end_function_call> for tool calls.
 type FunctionGemmaParser struct {
+	utf8Tail  streamUTF8Tail
 	state     FunctionGemmaParserState
 	buffer    strings.Builder
 	tools     []api.Tool
@@ -44,6 +45,7 @@ func (p *FunctionGemmaParser) PreservedTokens() []string {
 }
 
 func (p *FunctionGemmaParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.buffer.Reset()
 	p.tools = tools
 	p.state = FunctionGemmaCollectingContent
@@ -68,6 +70,7 @@ func (FunctionGemmaEventContent) isFunctionGemmaEvent()  {}
 func (functionGemmaEventToolCall) isFunctionGemmaEvent() {}
 
 func (p *FunctionGemmaParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	if appendToolDelta(&p.buffer, s, !done && p.state == FunctionGemmaCollectingToolCalls, functionGemmaFunctionCallClose) {
 		return "", "", nil, nil
 	}

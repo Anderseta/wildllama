@@ -29,6 +29,7 @@ const (
 )
 
 type LFM2Parser struct {
+	utf8Tail                 streamUTF8Tail
 	state                    LFM2ParserState
 	buffer                   strings.Builder
 	callIndex                int
@@ -88,6 +89,7 @@ func (p *LFM2Parser) setInitialState(lastMessage *api.Message, thinkValue *api.T
 }
 
 func (p *LFM2Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.utf8Tail = ""
 	p.buffer.Reset()
 	p.needsThinkingLeadingTrim = false
 	p.needsContentLeadingTrim = false
@@ -126,6 +128,7 @@ func (lfm2EventContent) isLFM2Event()         {}
 func (lfm2EventToolCall) isLFM2Event()        {}
 
 func (p *LFM2Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	s = p.utf8Tail.complete(s, done)
 	p.buffer.WriteString(s)
 
 	// On the final chunk a partial "<think>" prefix can never complete, so commit
