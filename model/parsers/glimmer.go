@@ -112,10 +112,11 @@ func (p *GlimmerParser) Add(s string, done bool) (content string, thinking strin
 	}
 	p.waitTag = ""
 	var contentSB, thinkingSB strings.Builder
+	remaining := p.buffer.String()
 
 	for {
 		if p.state == glimmerParserHeader {
-			progress, fallback := p.consumeHeader(done)
+			progress, fallback := p.consumeHeader(&remaining, done)
 			contentSB.WriteString(fallback)
 			if !progress {
 				break
@@ -123,7 +124,7 @@ func (p *GlimmerParser) Add(s string, done bool) (content string, thinking strin
 			continue
 		}
 
-		progress, body, complete := p.consumeBody(done)
+		progress, body, complete := p.consumeBody(&remaining, done)
 		switch p.state {
 		case glimmerParserContent:
 			if call, ok := p.contentToolCallFallback(body, complete); ok {
@@ -140,6 +141,8 @@ func (p *GlimmerParser) Add(s string, done bool) (content string, thinking strin
 			if complete {
 				call, parseErr := p.parseToolCall(body)
 				if parseErr != nil {
+					p.toolScan = valueTagScan{}
+					keepParserSuffix(&p.buffer, remaining)
 					return contentSB.String(), thinkingSB.String(), calls, parseErr
 				}
 				calls = append(calls, call)
@@ -156,15 +159,15 @@ func (p *GlimmerParser) Add(s string, done bool) (content string, thinking strin
 		}
 	}
 
+	keepParserSuffix(&p.buffer, remaining)
 	return contentSB.String(), thinkingSB.String(), calls, nil
 }
 
-func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string) {
-	acc := p.buffer.String()
+func (p *GlimmerParser) consumeHeader(remaining *string, done bool) (progress bool, fallback string) {
+	acc := *remaining
 	if strings.HasPrefix(acc, glimmerAssistantHeaderPrefix) {
 		acc = acc[len(glimmerAssistantHeaderPrefix):]
-		p.buffer.Reset()
-		p.buffer.WriteString(acc)
+		*remaining = acc
 	} else if strings.HasPrefix(glimmerAssistantHeaderPrefix, acc) && strings.HasPrefix(acc, "<") && !done {
 		return false, ""
 	}
@@ -175,13 +178,12 @@ func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string
 			p.waitTag = glimmerMessageTag
 			return false, ""
 		}
-		p.buffer.Reset()
+		*remaining = ""
 		return acc != "", acc
 	}
 
 	header := strings.TrimSpace(acc[:idx])
-	p.buffer.Reset()
-	p.buffer.WriteString(acc[idx+len(glimmerMessageTag):])
+	*remaining = acc[idx+len(glimmerMessageTag):]
 	p.recipient = strings.TrimSpace(strings.TrimPrefix(header, "to="))
 	p.setStateForRecipient()
 	return true, ""
@@ -199,8 +201,8 @@ func (p *GlimmerParser) setStateForRecipient() {
 	}
 }
 
-func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, complete bool) {
-	acc := p.buffer.String()
+func (p *GlimmerParser) consumeBody(remaining *string, done bool) (progress bool, body string, complete bool) {
+	acc := *remaining
 	hold := p.state == glimmerParserTool || p.holdContent(acc)
 	controlStart := 0
 	if hold {
@@ -219,34 +221,24 @@ func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, comp
 		}
 	}
 
-	idx, markerLen := glimmerBodyTerminator(acc[controlStart:])
-	if idx >= 0 {
-		idx += controlStart
-	}
-	implicitIdx, waitForImplicit := p.implicitHeaderStart(acc, controlStart, done)
-	if implicitIdx >= 0 && !waitForImplicit && (idx < 0 || implicitIdx < idx) {
-		body = acc[:implicitIdx]
-		p.buffer.Reset()
-		p.buffer.WriteString(acc[implicitIdx:])
-		return true, body, true
-	}
-	if idx >= 0 {
-		body = acc[:idx]
-		p.buffer.Reset()
-		p.buffer.WriteString(acc[idx+markerLen:])
-		return true, body, true
+	idx, markerLen, pending := p.bodyBoundary(acc, controlStart, done)
+	if idx >= 0 && !pending {
+		*remaining = acc[idx+markerLen:]
+		return true, acc[:idx], true
 	}
 	if done {
-		p.buffer.Reset()
+		*remaining = ""
 		return acc != "" || p.state == glimmerParserTool, acc, true
 	}
 	if hold {
+		// The wrapper is complete. Resume at its end while waiting for the
+		// message boundary, including when the token budget runs out.
+		p.toolScan.offset = controlStart - len(glimmerATEMCallsClose)
 		return false, "", false
 	}
-	if waitForImplicit {
-		body = acc[:implicitIdx]
-		p.buffer.Reset()
-		p.buffer.WriteString(acc[implicitIdx:])
+	if pending {
+		body = acc[:idx]
+		*remaining = acc[idx:]
 		return body != "", body, false
 	}
 
@@ -258,36 +250,42 @@ func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, comp
 		return false, "", false
 	}
 	body = acc[:len(acc)-keep]
-	p.buffer.Reset()
-	p.buffer.WriteString(acc[len(acc)-keep:])
+	*remaining = acc[len(acc)-keep:]
 	return body != "", body, false
 }
 
-func (p *GlimmerParser) implicitHeaderStart(s string, search int, done bool) (idx int, wait bool) {
-	for {
-		i := strings.Index(s[search:], glimmerStartTag)
+// Find the first explicit terminator or implicit assistant header in one
+// pass, without scanning subsequent messages for the other possible markers.
+// An implicit header belongs to the next message and consumes zero bytes.
+func (p *GlimmerParser) bodyBoundary(s string, start int, done bool) (idx, markerLen int, pending bool) {
+	for search := start; search < len(s); {
+		i := strings.Index(s[search:], "<|")
 		if i < 0 {
 			break
 		}
 		i += search
-
-		switch p.assistantHeaderStatus(s[i:], done) {
-		case glimmerHeaderValid:
-			return i, false
-		case glimmerHeaderPending:
-			return i, true
+		switch {
+		case strings.HasPrefix(s[i:], glimmerEndMessageTag):
+			return i, len(glimmerEndMessageTag), false
+		case strings.HasPrefix(s[i:], glimmerEndTurnTag):
+			return i, len(glimmerEndTurnTag), false
+		case strings.HasPrefix(s[i:], glimmerStartTag):
+			switch p.assistantHeaderStatus(s[i:], done) {
+			case glimmerHeaderValid:
+				return i, 0, false
+			case glimmerHeaderPending:
+				return i, 0, true
+			}
 		}
-
-		search = i + len(glimmerStartTag)
+		search = i + len("<|")
 	}
 
-	if done {
-		return -1, false
+	if !done {
+		if keep := overlap(s[start:], glimmerAssistantHeaderPrefix); keep > 0 {
+			return len(s) - keep, 0, true
+		}
 	}
-	if keep := overlap(s[search:], glimmerAssistantHeaderPrefix); keep > 0 {
-		return len(s) - keep, true
-	}
-	return -1, false
+	return -1, 0, false
 }
 
 type glimmerHeaderStatus int
@@ -363,17 +361,6 @@ func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeader
 func (p *GlimmerParser) validAssistantRecipient(recipient string) bool {
 	_, tool := glimmerResolveToolName(p.tools, recipient)
 	return recipient == "self" || recipient == "user" || tool
-}
-
-func glimmerBodyTerminator(s string) (int, int) {
-	idx, markerLen := -1, 0
-	for _, marker := range []string{glimmerEndMessageTag, glimmerEndTurnTag} {
-		if i := strings.Index(s, marker); i >= 0 && (idx < 0 || i < idx) {
-			idx = i
-			markerLen = len(marker)
-		}
-	}
-	return idx, markerLen
 }
 
 // holdContent reports whether the content accumulated so far may be a fumbled

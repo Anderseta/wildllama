@@ -188,6 +188,68 @@ func BenchmarkChunkedToolArguments(b *testing.B) {
 	}
 }
 
+func TestBatchedToolsKeepIncompleteSuffix(t *testing.T) {
+	tools := []api.Tool{tool("write", map[string]api.ToolProperty{
+		"content": {Type: api.PropertyType{"string"}},
+	})}
+	for _, name := range []string{"qwen3.5", "glimmer"} {
+		t.Run(name, func(t *testing.T) {
+			p := ParserForName(name)
+			p.Init(tools, nil, &api.ThinkValue{Value: false})
+			block := func(value string) string {
+				if name == "glimmer" {
+					return "<|start|>assistant to=write<|message|>" + glimmerTestATEM("write", `<atem:parameter name="content">`+value+`</atem:parameter>`) + "<|eom|>"
+				}
+				return "<tool_call><function=write><parameter=content>" + value + "</parameter></function></tool_call>\n"
+			}
+			const literal = "literal </atem:function_calls> </tool_call> 👋"
+			last := block(literal)
+			split := strings.Index(last, "👋") + 1
+			first := block("a") + block("b") + last[:split]
+			text, thinking, calls, err := p.Add(first, false)
+			if err != nil || text != "" || thinking != "" || len(calls) != 2 {
+				t.Fatalf("first delta: %q %q %v %v", text, thinking, calls, err)
+			}
+			text, thinking, rest, err := p.Add(last[split:], true)
+			if err != nil || text != "" || thinking != "" || len(rest) != 1 {
+				t.Fatalf("second delta: %q %q %v %v", text, thinking, rest, err)
+			}
+			for i, call := range append(calls, rest...) {
+				want := []string{"a", "b", literal}[i]
+				value, ok := call.Function.Arguments.Get("content")
+				if !ok || value != want || call.Function.Index != i || call.Function.Name != "write" {
+					t.Fatalf("call %d: got %v, want write(%q)", i, call, want)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkBatchedToolCalls(b *testing.B) {
+	tools := []api.Tool{tool("write", map[string]api.ToolProperty{
+		"content": {Type: api.PropertyType{"string"}},
+	})}
+	value := strings.Repeat("abcd", 1024)
+	for _, test := range []struct{ name, block string }{
+		{"qwen3.5", "<tool_call><function=write><parameter=content>" + value + "</parameter></function></tool_call>\n"},
+		{"glimmer", "<|start|>assistant to=write<|message|>" + glimmerTestATEM("write", `<atem:parameter name="content">`+value+`</atem:parameter>`) + "<|eom|>"},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			const count = 16
+			input := strings.Repeat(test.block, count)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(input)))
+			for b.Loop() {
+				p := ParserForName(test.name)
+				p.Init(tools, nil, &api.ThinkValue{Value: false})
+				if _, _, calls, err := p.Add(input, true); err != nil || len(calls) != count {
+					b.Fatalf("got %d calls, err=%v", len(calls), err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkStreamedCodeTool(b *testing.B) {
 	tools := []api.Tool{tool("write", map[string]api.ToolProperty{
 		"content": {Type: api.PropertyType{"string"}},

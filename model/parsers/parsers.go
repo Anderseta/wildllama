@@ -175,6 +175,16 @@ func splitAtTag(sb *strings.Builder, tag string, trimAfter bool) (string, string
 	return before, after // return events
 }
 
+// Parse a batch by slicing the builder's immutable string. Copy the pending
+// suffix only once, after all complete messages in the delta are consumed.
+// When the whole buffer is pending, keep appending to it across deltas.
+func keepParserSuffix(buf *strings.Builder, suffix string) {
+	if len(suffix) != buf.Len() {
+		buf.Reset()
+		buf.WriteString(suffix)
+	}
+}
+
 // appendToolDelta appends a chunk and reports whether the parser is still
 // waiting for a closing tag. The old bytes were already scanned in the
 // preceding Add; only their last len(tag)-1 bytes can start a split tag.
@@ -205,10 +215,12 @@ func (s *valueTagScan) closeIndex(raw, valueOpen, valueClose, wrapperClose strin
 		}
 		idx += s.offset
 		chunk := raw[s.offset:idx]
-		open := strings.LastIndex(chunk, valueOpen)
-		close := strings.LastIndex(chunk, valueClose)
-		if open >= 0 || close >= 0 {
-			s.inValue = open > close
+		// Only an opener after the last closer can leave a value open.
+		// A large argument usually ends just before the wrapper closes.
+		if close := strings.LastIndex(chunk, valueClose); close >= 0 {
+			s.inValue = strings.Contains(chunk[close+1:], valueOpen)
+		} else if strings.Contains(chunk, valueOpen) {
+			s.inValue = true
 		}
 		if !s.inValue {
 			return idx
