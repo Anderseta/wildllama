@@ -2976,17 +2976,21 @@ func (s *llamaServerRunner) PrepareChatSnapshot(ctx context.Context, req ChatReq
 			return count, nil, nil
 		}
 		if capped != opts.NumPredict {
-			opts.NumPredict = capped
-			req.Options = opts
-			data, err := s.llamaServerChatRequest(req, true)
-			if err != nil {
-				return 0, nil, err
+			key = "" // the budget differs from the native prepared snapshot
+			body = cappedPreparedBody(body, opts.NumPredict, capped)
+			if body == nil {
+				opts.NumPredict = capped
+				req.Options = opts
+				data, err := s.llamaServerChatRequest(req, true)
+				if err != nil {
+					return 0, nil, err
+				}
+				buffer, err := encodeLlamaServerChatRequest(data)
+				if err != nil {
+					return 0, nil, err
+				}
+				body = buffer.Bytes()
 			}
-			buffer, err := encodeLlamaServerChatRequest(data)
-			if err != nil {
-				return 0, nil, err
-			}
-			body, key = buffer.Bytes(), "" // the budget differs from the prepared wire body
 		}
 	}
 	// Capture the wire bytes and the decoding option, never the original history.
@@ -3009,6 +3013,35 @@ func (s *llamaServerRunner) chatTemplateTokenCount(ctx context.Context, response
 }
 
 const preparedChatHeader = "X-Wildllama-Chat-Preparation"
+
+// Only for the compact, typed nativeChatRequest emitted by this runner.
+// The first n_predict follows messages (tool arguments are escaped strings)
+// and precedes all user-supplied raw JSON schemas. Avoid re-rendering a long
+// history just to remove count_tokens and reduce the output budget. Keep
+// the original HTTP body immutable and fall back if the wire layout changes.
+func cappedPreparedBody(body []byte, requested, capped int) []byte {
+	const count = `,"count_tokens":true`
+	const predict = `,"n_predict":`
+	before, after, ok := bytes.Cut(body, []byte(count))
+	if !ok || !bytes.HasPrefix(after, []byte(`,"frequency_penalty":`)) {
+		return nil
+	}
+	middle, tail, ok := bytes.Cut(after, []byte(predict))
+	if !ok {
+		return nil
+	}
+	var digits [24]byte
+	tail, ok = bytes.CutPrefix(tail, strconv.AppendInt(digits[:0], int64(requested), 10))
+	if !ok || !bytes.HasPrefix(tail, []byte(`,"presence_penalty":`)) {
+		return nil
+	}
+	out := make([]byte, 0, len(body)-len(count))
+	out = append(out, before...)
+	out = append(out, middle...)
+	out = append(out, predict...)
+	out = strconv.AppendInt(out, int64(capped), 10)
+	return append(out, tail...)
+}
 
 func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatRequest, countTokens bool, key string, prepareBudget int) (llamaServerApplyTemplateResponse, error) {
 	if err := ctx.Err(); err != nil {
@@ -4248,16 +4281,30 @@ func (s *llamaServerRunner) Tokenize(ctx context.Context, content string) ([]int
 	return s.tokenize(ctx, content, false)
 }
 
+// Avoid reflecting over every integer and copying the full token prefix
+// again for long generate contexts and truncated embedding inputs.
+func encodeNativeDetokenize(tokens []int) []byte {
+	if tokens == nil {
+		return []byte(`{"tokens":null}`)
+	}
+	// Vocabulary IDs typically take at most six digits plus a comma.
+	out := make([]byte, 0, len(`{"tokens":[]}`)+7*len(tokens))
+	out = append(out, `{"tokens":[`...)
+	for i, token := range tokens {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = strconv.AppendInt(out, int64(token), 10)
+	}
+	return append(out, ']', '}')
+}
+
 // Detokenize calls llama-server's /detokenize endpoint.
 func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	data, err := json.Marshal(map[string][]int{"tokens": tokens})
-	if err != nil {
-		return "", err
-	}
-
+	data := encodeNativeDetokenize(tokens)
 	r, err := s.newNativePost(ctx, "/detokenize", bytes.NewBuffer(data))
 	if err != nil {
 		return "", err
@@ -4275,6 +4322,18 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 		return "", fmt.Errorf("detokenize error: %s", body)
 	}
 
+	// Only accept the exact, single-field reply here. Additional fields
+	// (including native errors) must still go through encoding/json.
+	frame := nativeTokenFrame(body)
+	if frame.take(`{"content":`) {
+		var scratch []byte
+		if bytes.IndexByte(frame, '\\') >= 0 {
+			scratch = make([]byte, len(frame))
+		}
+		if text := frame.text(scratch); text != nil && frame.take("}") && len(frame) == 0 {
+			return string(text), nil
+		}
+	}
 	var result struct {
 		Error   *nativeReplyError `json:"error"`
 		Content *string           `json:"content"`
