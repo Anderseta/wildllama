@@ -121,13 +121,9 @@ func TestEmbeddingMixedLengths(t *testing.T) {
 func TestEmbeddingPackingUsesPreparedCosts(t *testing.T) {
 	f := &mixedSizeEmbeddingRunner{}
 	inputs := []embeddingInput{{text: "a b"}, {text: "c d"}, {text: "e f g h i"}, {text: "e f g h"}, {text: "j k l m"}}
-	lookups := 0
 	cost := func(text string) ([]int, error) {
-		lookups++
-		if text != "e f g h" {
-			t.Fatal("looked up an unchanged row")
-		}
-		return []int{1, 2, 3, 4}, nil
+		t.Fatalf("retokenized %q despite having its exact row in this window", text)
+		return nil, nil
 	}
 	prepare := func(text string) (string, bool, error) {
 		prefix, changed := strings.CutSuffix(text, " i")
@@ -136,8 +132,8 @@ func TestEmbeddingPackingUsesPreparedCosts(t *testing.T) {
 	rows, count, used, err := prepareEmbeddingBatch(t.Context(), f, inputs,
 		func(string, []int) {}, func() {}, cost, prepare,
 		func(embeddingInput) ([]float32, int, error) { return nil, 0, errors.New("unexpected single") }, rawEmbedding)
-	if err != nil || !used || count != 4 || len(rows) != 5 || len(f.groups) != 2 || lookups != 1 {
-		t.Fatalf("used=%v count=%d groups=%v lookups=%d err=%v", used, count, f.groups, lookups, err)
+	if err != nil || !used || count != 4 || len(rows) != 5 || len(f.groups) != 2 {
+		t.Fatalf("used=%v count=%d groups=%v err=%v", used, count, f.groups, err)
 	}
 	rows[2][0] = 0
 	if rows[3][0] != 7 {

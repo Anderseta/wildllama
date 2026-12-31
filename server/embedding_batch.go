@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"sort"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
@@ -154,7 +155,12 @@ func packEmbeddingJobs(jobs []embeddingJob, maxItems, maxTokens int) []embedding
 	multi := false
 	if maxItems > 2 && best > minGroups && jobs[0].cost <= maxTokens-jobs[1].cost-jobs[2].cost {
 		if n, s := planEmbeddingJobs(jobs, maxItems, maxTokens, true, nil); n < best && s <= solo {
-			best, multi = n, true
+			best, solo, multi = n, s, true
+		}
+	}
+	if maxItems > 2 && best > minGroups && tighterEmbeddingGroupsPossible(jobs, maxTokens, best) {
+		if packed := packLargestFitting(jobs, maxItems, maxTokens, best, solo); packed != nil {
+			return packed
 		}
 	}
 	if best == groups {
@@ -162,6 +168,79 @@ func packEmbeddingJobs(jobs []embeddingJob, maxItems, maxTokens int) []embedding
 	}
 	packed := make([]embeddingJob, len(jobs))
 	planEmbeddingJobs(jobs, maxItems, maxTokens, multi, packed)
+	return packed
+}
+
+// A row over half the token budget needs its own group of shorter rows.
+// Count capacity without summing possibly overflowing token counts. Skip
+// the extra planning pass when either lower bound is already attained.
+func tighterEmbeddingGroupsPossible(jobs []embeddingJob, tokens, best int) bool {
+	groups, room, long := 0, 0, 0
+	for _, job := range jobs {
+		if job.cost > tokens/2 {
+			long++
+		}
+		cost := min(tokens, job.cost)
+		if cost > room {
+			groups++
+			room = tokens - (cost - room)
+		} else {
+			room -= cost
+		}
+	}
+	return max(groups, long) < best
+}
+
+// Mixed RAG batches can fit a medium row alongside a large one while
+// consuming the shortest rows first leaves a gap. Pick the largest row
+// fitting each gap. A predecessor set skips used rows without shifting
+// slices or scanning the same gaps on every group. Index zero is empty.
+func packLargestFitting(jobs []embeddingJob, slots, tokens, best, solo int) []embeddingJob {
+	var small [257]int
+	scratch := small[:]
+	if size := len(jobs)*2 + 1; size > len(scratch) {
+		scratch = make([]int, size)
+	}
+	prev, order := scratch[:len(jobs)+1], scratch[len(jobs)+1:][:0]
+	for i := range prev {
+		prev[i] = i
+	}
+	find := func(i int) int {
+		for prev[i] != i {
+			prev[i] = prev[prev[i]]
+			i = prev[i]
+		}
+		return i
+	}
+	for len(order) < len(jobs) {
+		best--
+		if best <= 0 {
+			return nil // ties keep the existing plan
+		}
+		start, room := len(order), tokens
+		for i := find(len(jobs)); i != 0; {
+			order = append(order, i-1)
+			prev[i] = find(i - 1)
+			room -= jobs[i-1].cost
+			if len(order)-start == slots || room < jobs[0].cost {
+				break
+			}
+			i = prev[i]
+			if i != 0 && jobs[i-1].cost > room {
+				i = find(sort.Search(i, func(k int) bool { return jobs[k].cost > room }))
+			}
+		}
+		if len(order)-start == 1 {
+			solo--
+			if solo < 0 {
+				return nil
+			}
+		}
+	}
+	packed := make([]embeddingJob, len(jobs))
+	for i, j := range order {
+		packed[i] = jobs[j]
+	}
 	return packed
 }
 
@@ -240,6 +319,7 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 	}
 	jobs := make([]embeddingJob, 0, len(texts))
 	var byText map[string]int
+	var prefixes []int
 	for offset := 0; offset < len(texts); {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, true, err
@@ -263,6 +343,7 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		for i, value := range result {
 			remember(part[i], value)
 		}
+		prefixes = prefixes[:0]
 		for i, original := range part {
 			if err := ctx.Err(); err != nil {
 				return nil, 0, true, err
@@ -294,22 +375,35 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 			}
 			// Avoid hashing the full string again just to retrieve the row
 			// we already have. A different prefix needs its own token count.
-			tokenized := result[i]
+			cost := len(result[i]) + 2
 			if text != original {
-				tokenized, err = tokens(text)
-				if err != nil {
-					return nil, 0, true, err
+				if pos, known := positions[text]; known && pos >= offset && pos < end {
+					cost = len(result[pos-offset]) + 2
+				} else {
+					prefixes = append(prefixes, len(jobs))
 				}
 			}
-			jobs = append(jobs, embeddingJob{text: text, cost: len(tokenized) + 2, indices: indices})
+			jobs = append(jobs, embeddingJob{text: text, cost: cost, indices: indices})
 		}
 		// Keep prepared text and exact costs for the global packer, but not all
 		// token arrays for a potentially huge indexing request. The single-item
 		// fallback accepts already prepared text and only retokenizes on a 413.
 		releaseTokens()
+		if len(prefixes) != 0 {
+			if err := countEmbeddingPrefixes(ctx, batcher, jobs, prefixes, tokens); err != nil {
+				return nil, 0, true, err
+			}
+			releaseTokens()
+		}
 		offset = end
 	}
 	jobs = packEmbeddingJobs(jobs, maxItems, maxTokens)
+	// All tokenizer calls have returned. Reuse the text window for the
+	// final order. Each inference group gets a disjoint, capacity-limited
+	// view, including when a rejected group is split into smaller ones.
+	for i := range jobs {
+		texts[i] = jobs[i].text
+	}
 	result := make([][]float32, len(inputs))
 	total, width := 0, 0
 	// Some runners reject pairs or triples even after advertising several
@@ -337,11 +431,7 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		var count int
 		var err error
 		if len(group) > 1 {
-			values := make([]string, len(group))
-			for i, job := range group {
-				values[i] = job.text
-			}
-			vectors, count, err = batcher.EmbeddingBatch(ctx, values)
+			vectors, count, err = batcher.EmbeddingBatch(ctx, texts[offset:end:end])
 		}
 		tooLarge := err != nil && retryEmbeddingLimit(err)
 		if tooLarge && len(group) >= 4 {
@@ -408,4 +498,53 @@ func prepareEmbeddingBatch(ctx context.Context, runner llm.LlamaServer, inputs [
 		return nil, 0, true, err
 	}
 	return result, total, true, nil
+}
+
+// Detokenizing a prefix can change its exact token count. Recount only
+// distinct new texts after releasing the original token window. A runner
+// rejecting a combined request can still accept each prefix individually.
+func countEmbeddingPrefixes(ctx context.Context, batcher llm.EmbeddingBatchRunner, jobs []embeddingJob, pending []int, single func(string) ([]int, error)) error {
+	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, room := 0, 16<<20
+		for n < len(pending) && len(jobs[pending[n]].text) <= room {
+			room -= len(jobs[pending[n]].text)
+			n++
+		}
+		if n > 1 {
+			texts := make([]string, n)
+			for i, pos := range pending[:n] {
+				texts[i] = jobs[pos].text
+			}
+			rows, err := batcher.TokenizeBatch(ctx, texts)
+			if err == nil {
+				if len(rows) != n {
+					return fmt.Errorf("invalid prefix tokenization batch length")
+				}
+				for i, row := range rows {
+					jobs[pending[i]].cost = len(row) + 2
+				}
+				pending = pending[n:]
+				continue
+			}
+			if !errors.Is(err, llm.ErrTokenizationBatchUnsupported) && !retryEmbeddingLimit(err) {
+				return err
+			}
+		}
+		n = max(n, 1)
+		for _, pos := range pending[:n] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			row, err := single(jobs[pos].text)
+			if err != nil {
+				return err
+			}
+			jobs[pos].cost = len(row) + 2
+		}
+		pending = pending[n:]
+	}
+	return ctx.Err()
 }

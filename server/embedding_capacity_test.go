@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/llm"
 )
 
 type capacityRunner struct {
@@ -83,6 +85,13 @@ func capacityInputs(costs []int, slots, limit int) (*capacityRunner, []embedding
 }
 
 func TestEmbeddingCapacity(t *testing.T) {
+	// Each 1344-token row pairs exactly with a 704-token row. The 384s
+	// then fill five groups. Pairing with the shortest first takes 36.
+	mixed, rows := capacityInputs([]int{384, 704, 1344}, 8, 2048)
+	mixed.run(t, rows)
+	if mixed.calls != 29 || mixed.refusals != 0 {
+		t.Fatalf("mixed lengths took %d calls with %d refusals", mixed.calls, mixed.refusals)
+	}
 	r, inputs := capacityInputs([]int{64, 128, 768}, 8, 2048)
 	r.run(t, inputs)
 	if r.calls != 12 || r.refusals != 0 {
@@ -131,6 +140,7 @@ func BenchmarkEmbeddingCapacity(b *testing.B) {
 		slots, limit int
 	}{
 		{"mixed", []int{64, 128, 768}, 8, 2048},
+		{"medium-gaps", []int{384, 704, 1344}, 8, 2048},
 		{"clamped", []int{128}, 3, 256},
 		{"uniform", []int{128}, 8, 2048},
 	} {
@@ -144,4 +154,121 @@ func BenchmarkEmbeddingCapacity(b *testing.B) {
 			b.ReportMetric(float64(r.refusals), "413s/op")
 		})
 	}
+}
+
+type embeddingPrefixRunner struct {
+	*capacityRunner
+	tokenCalls, singleCounts int
+	retryErr                 error
+	shortReply               bool
+	cancel                   context.CancelFunc
+}
+
+func (r *embeddingPrefixRunner) TokenizeBatch(ctx context.Context, texts []string) ([][]int, error) {
+	r.tokenCalls++
+	if len(texts) > 64 {
+		return nil, fmt.Errorf("unexpected token count window")
+	}
+	if r.tokenCalls == 2 {
+		if r.cancel != nil {
+			r.cancel()
+		}
+		if r.shortReply || r.retryErr != nil {
+			return nil, r.retryErr
+		}
+	}
+	return r.capacityRunner.TokenizeBatch(ctx, texts)
+}
+
+func embeddingPrefixInputs() (*embeddingPrefixRunner, []embeddingInput) {
+	r, inputs := capacityInputs([]int{384, 704, 1344}, 8, 2048)
+	for i := range inputs {
+		inputs[i].text += "-long"
+		r.costs[inputs[i].text] = 2048
+	}
+	return &embeddingPrefixRunner{capacityRunner: r}, inputs
+}
+
+func (r *embeddingPrefixRunner) prefixes(ctx context.Context, input []embeddingInput) error {
+	r.calls, r.tokenCalls, r.singleCounts = 0, 0, 0
+	rows, n, used, err := prepareEmbeddingBatch(ctx, r, input, func(string, []int) {}, func() {},
+		func(text string) ([]int, error) {
+			r.singleCounts++
+			return make([]int, r.costs[text]-2), nil
+		}, func(text string) (string, bool, error) {
+			return strings.TrimSuffix(text, "-long"), true, nil
+		}, func(item embeddingInput) ([]float32, int, error) {
+			r.calls++
+			cost := r.costs[item.text]
+			return []float32{float32(cost), float32(item.text[0])}, cost, nil
+		}, rawEmbedding)
+	if err != nil {
+		return err
+	}
+	if !used || len(rows) != len(input) {
+		return fmt.Errorf("unexpected row count: %d", len(rows))
+	}
+	for i, item := range input {
+		cost := r.costs[strings.TrimSuffix(item.text, "-long")]
+		if !slices.Equal(rows[i], []float32{float32(cost), float32(item.text[0])}) {
+			return fmt.Errorf("incorrect embedding for row %d", i)
+		}
+		n -= cost
+	}
+	if n != 0 {
+		return fmt.Errorf("usage mismatch by %d tokens", n)
+	}
+	return nil
+}
+
+func TestEmbeddingPrefixCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"ok", nil},
+		{"legacy", llm.ErrTokenizationBatchUnsupported},
+		{"body limit", api.StatusError{StatusCode: 413, ErrorMessage: "text too large"}},
+		{"memory", api.StatusError{StatusCode: 413, ErrorMessage: "out of memory"}},
+		{"invalid length", nil},
+		{"cancel", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, input := embeddingPrefixInputs()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r.retryErr = tc.err
+			r.shortReply = tc.name == "invalid length"
+			if tc.name == "cancel" {
+				r.cancel = cancel
+			}
+			err := r.prefixes(ctx, input)
+			switch tc.name {
+			case "invalid length", "memory", "cancel":
+				if err == nil || r.calls != 0 || r.singleCounts != 0 {
+					t.Fatalf("inference or fallback after invalid count: %+v, %v", r, err)
+				}
+			default:
+				want := 0
+				if tc.err != nil {
+					want = 64
+				}
+				if err != nil || r.calls != 29 || r.tokenCalls != 4 || r.singleCounts != want {
+					t.Fatalf("calls=%d token batches=%d singles=%d error=%v", r.calls, r.tokenCalls, r.singleCounts, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkEmbeddingPrefixCounts(b *testing.B) {
+	r, inputs := embeddingPrefixInputs()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := r.prefixes(b.Context(), inputs); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(r.calls), "runner-calls/op")
+	b.ReportMetric(float64(r.tokenCalls+r.singleCounts), "tokenize-calls/op")
 }
