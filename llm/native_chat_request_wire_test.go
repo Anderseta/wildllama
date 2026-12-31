@@ -107,6 +107,54 @@ func TestNativeChatTextAndMixedHistoryWire(t *testing.T) {
 	}
 }
 
+func TestNativeChatLargeImageWire(t *testing.T) {
+	// Use the same marker in untrusted text, arguments and raw JSON. Include
+	// both sides of the size threshold and all three base64 padding cases.
+	const marker = `{"image_url":{"url":"data:image/png;base64"},"type":"image_url"}`
+	args := api.NewToolCallFunctionArguments()
+	args.Set("url", marker)
+	image := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{0xff, 0xef, 0xd0}, 2048)...)
+	messages := []api.Message{
+		{Role: "system", Content: marker + "<&\n"},
+		{Role: "assistant", ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: "inspect", Arguments: args}}}},
+		{Role: "user", Content: "ação", Images: []api.ImageData{nil, image[:4095], image[:4096], []byte("ID3x")}},
+		{Role: "user", Content: marker, Images: []api.ImageData{image[:4097], bytes.Repeat([]byte{1}, 4098)}},
+	}
+	body, err := (&llamaServerRunner{}).llamaServerChatRequest(ChatRequest{
+		Messages: messages, Format: json.RawMessage(marker), Think: &api.ThinkValue{Value: marker},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := *body
+	eager := make([]nativeChatMessage[any], len(messages))
+	for i := range messages {
+		eager[i], err = llamaServerChatMessage(&messages[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ref.Messages = eager
+	want, err := encodeLlamaServerChatRequest(&ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		wire, err := encodeLlamaServerChatRequest(body)
+		if err != nil || !bytes.Equal(wire.Bytes(), want.Bytes()) {
+			t.Fatalf("image request changed on the wire: %v", err)
+		}
+	}
+	direct, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference, err := json.Marshal(&ref)
+	if err != nil || !bytes.Equal(direct, reference) {
+		t.Fatalf("image request changed under json.Marshal: %v", err)
+	}
+}
+
 func BenchmarkNativeChatRequestWire(b *testing.B) {
 	runner := &llamaServerRunner{}
 	image := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{0x7f}, 256<<10)...)

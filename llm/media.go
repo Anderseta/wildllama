@@ -3,6 +3,8 @@ package llm
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"slices"
@@ -95,6 +97,45 @@ func completionMediaPrompt(prompt, marker string, media []MediaData) (llamaServe
 		result.PromptString = out.String()
 	}
 	return result, nil
+}
+
+// Encode large images directly into the final wire body. The JSON encoder
+// handles all text and MIME prefixes, but need not copy or escape base64.
+type nativeImageHistory struct {
+	messages []nativeChatMessage[any]
+	images   [][]byte
+}
+
+func (h *nativeImageHistory) MarshalJSON() ([]byte, error) {
+	header, err := json.Marshal(h.messages)
+	if err != nil {
+		return nil, err
+	}
+	return h.withImages(header)
+}
+
+func (h *nativeImageHistory) withImages(header []byte) ([]byte, error) {
+	size := len(header)
+	for _, data := range h.images {
+		size += 1 + base64.StdEncoding.EncodedLen(len(data))
+	}
+	wire := make([]byte, 0, size)
+	// Only deferred URLs omit the comma. The raw closing quotes and keys
+	// cannot occur inside escaped text or tool arguments. Arbitrary JSON
+	// (schema and tool definitions) always follows the typed message list.
+	const marker = `;base64"},"type":"image_url"}`
+	for _, data := range h.images {
+		pos := bytes.Index(header, []byte(marker))
+		if pos < 0 {
+			return nil, errors.New("missing native chat image URL")
+		}
+		pos += len(";base64")
+		wire = append(wire, header[:pos]...)
+		wire = append(wire, ',')
+		wire = base64.StdEncoding.AppendEncode(wire, data)
+		header = header[pos:]
+	}
+	return append(wire, header...), nil
 }
 
 // Write the prefix and encoded image into the same string allocation.
