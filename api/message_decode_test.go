@@ -11,6 +11,16 @@ func TestMessagePlainAndFallback(t *testing.T) {
 	type Alias Message
 	for _, s := range []string{
 		`{"role":"user","content":"texto acentuado 日 🔣"}`,
+		`{"role":"tool","tool_call_id":"call_1","content":"oi\n\r\t","tool_name":"f"}`,
+		`{"content":"Olá \\ \"\u003C\u0026","role":"tool","tool_call_id":"","tool_name":"a\/b"}`,
+		`{"content":"回答","thinking":"` + strings.Repeat(`ação\n \u003E / \\\"`, 100) + `","role":"assistant"}`,
+		`{"tool_name":"foo","role":"tool","tool_name":"bar"}`,
+		`{"role":"tool","content":"","content":"b"}`,
+		`{"role":"assistant","thinking":"\ud800","content":"answer"}`,
+		`{"role":"assistant","thinking":"\x","content":"answer"}`,
+		`{"role":"assistant","thinking":"\u003c","content":"x" "tool_name":"y"}`,
+		`{"role":"tool","content":"x","tool_name":"a\"}`,
+		`{"role":"tool","content":"x","tool_call_id":"` + "\xff" + `"}`,
 		`{"role":"assistant","content":""}`, `{"role":"system","content":"ok"}`,
 		`{"content":"","role":"assistant"}`, `{"content":"Olá\n\"世界\"","role":"user"}`,
 		`{"content":"instrução","role":"system"}`, `{"content":"text","thinking":"extra","role":"assistant"}`,
@@ -84,6 +94,36 @@ func TestMessageEscapedReplay(t *testing.T) {
 		`","thinking":"other`, `","content":"replacement`, "\xff", "\x00",
 	} {
 		check([]byte(`{"role":"user","content":"ação\n` + suffix + `"}`))
+	}
+}
+
+func BenchmarkChatStringTurns(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		msg   Message
+		count int
+	}{
+		{"tools", Message{Role: "tool", ToolCallID: "call_A", ToolName: "shell", Content: "linha 1\nlinha 2\n"}, 256},
+		{"file", Message{Role: "tool", ToolName: "read", ToolCallID: "x", Content: strings.Repeat("if a < 2 && b > 4 { return \"ação\" }\r\n", 8192)}, 1},
+		{"thinking", Message{Role: "assistant", Content: "ok", Thinking: strings.Repeat("verificar os testes\n", 40)}, 128},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			msgs := make([]Message, tc.count)
+			for i := range msgs {
+				msgs[i] = tc.msg
+			}
+			raw, err := json.Marshal(ChatRequest{Model: "test", Messages: msgs})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				var r ChatRequest
+				if err := json.Unmarshal(raw, &r); err != nil || len(r.Messages) != tc.count || r.Messages[0].Content != tc.msg.Content || r.Messages[0].Thinking != tc.msg.Thinking {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

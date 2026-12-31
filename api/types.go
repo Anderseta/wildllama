@@ -220,6 +220,10 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 		*m = plain
 		return nil
 	}
+	if turn, ok := replayStringTurn(b); ok {
+		*m = turn
+		return nil
+	}
 	type Alias Message
 	var a Alias
 	if err := json.Unmarshal(b, &a); err != nil {
@@ -229,6 +233,119 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 	*m = Message(a)
 	m.Role = strings.ToLower(m.Role)
 	return nil
+}
+
+// Tool results and retained reasoning can dominate the history in a coding
+// session. Read the compact string fields in any order, including sorted
+// clients. Defer allocating the message until the whole layout is known.
+// Nested calls, media, duplicate keys and other encodings use the decoder.
+func replayStringTurn(b []byte) (Message, bool) {
+	if len(b) < 4 || b[0] != '{' || b[len(b)-2] != '"' || b[len(b)-1] != '}' {
+		return Message{}, false
+	}
+	var role, content, thinking, name, id []byte
+	b = b[1 : len(b)-1]
+	for {
+		if len(b) < 5 || b[0] != '"' {
+			return Message{}, false
+		}
+		end := bytes.IndexByte(b[1:], '"') + 1
+		if end == 0 || end+2 >= len(b) || b[end+1] != ':' || b[end+2] != '"' {
+			return Message{}, false
+		}
+		var dst *[]byte
+		switch string(b[1:end]) {
+		case "role":
+			dst = &role
+		case "content":
+			dst = &content
+		case "thinking":
+			dst = &thinking
+		case "tool_name":
+			dst = &name
+		case "tool_call_id":
+			dst = &id
+		default:
+			return Message{}, false
+		}
+		if *dst != nil {
+			return Message{}, false
+		}
+		b = b[end+3:]
+		n := replayStringEnd(b, 0)
+		if n < 0 || n == len(b) {
+			return Message{}, false
+		}
+		*dst, b = b[:n], b[n+1:]
+		if len(b) == 0 {
+			break
+		}
+		if b[0] != ',' {
+			return Message{}, false
+		}
+		b = b[1:]
+	}
+	var m Message
+	switch string(role) {
+	case "tool":
+		m.Role = "tool"
+	case "assistant":
+		m.Role = "assistant"
+	default:
+		return Message{}, false
+	}
+	// Keep the two short identifiers together, separate from potentially
+	// large file contents. Unusual IDs use the standard string decoder.
+	if len(name)+len(id) > 512 || bytes.IndexByte(name, '\\') >= 0 || bytes.IndexByte(id, '\\') >= 0 {
+		return Message{}, false
+	}
+	keys := string(name) + string(id)
+	m.ToolName, m.ToolCallID = keys[:len(name)], keys[len(name):]
+	var err error
+	if m.Content, err = replayText(content); err != nil {
+		return Message{}, false
+	}
+	if m.Thinking, err = replayText(thinking); err != nil {
+		return Message{}, false
+	}
+	return m, true
+}
+
+// Return the first unescaped quote or end of input, and reject text
+// outside the escape set that replayText supports.
+func replayStringEnd(b []byte, first int) int {
+	for i := first; i < len(b); i++ {
+		switch b[i] {
+		case '"':
+			if utf8.Valid(b[:i]) {
+				return i
+			}
+			return -1
+		case '\\':
+			i++
+			if i == len(b) {
+				return -1
+			}
+			switch b[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				if _, ok := replayHTMLByte(b[i+1:]); !ok {
+					return -1
+				}
+				i += 4
+			default:
+				return -1
+			}
+		default:
+			if b[i] < ' ' {
+				return -1
+			}
+		}
+	}
+	if !utf8.Valid(b) {
+		return -1
+	}
+	return len(b)
 }
 
 // Most chat turns are just a standard role and text. Some clients sort
@@ -292,25 +409,7 @@ func plainTextEnd(text []byte) int {
 // tabs and newlines. Check the entire string boundary before allocating
 // so that an extra field can never become part of the message text.
 func escapedPlainMessage(role string, content []byte, first int) (Message, bool) {
-	for i := first; i < len(content); i++ {
-		c := content[i]
-		if c < 0x20 || c == '"' {
-			return Message{}, false
-		}
-		if c == '\\' {
-			i++
-			if i == len(content) {
-				return Message{}, false
-			}
-			if content[i] == 'u' {
-				if _, ok := replayHTMLByte(content[i+1:]); !ok {
-					return Message{}, false
-				}
-				i += 4
-			}
-		}
-	}
-	if !utf8.Valid(content) {
+	if replayStringEnd(content, first) != len(content) {
 		return Message{}, false
 	}
 	text, err := replayText(content)
@@ -340,6 +439,9 @@ func replayHTMLByte(hex []byte) (byte, bool) {
 // Decode large patches directly into owned storage instead of allocating
 // a full scratch buffer and then copying the whole document into a string.
 func replayText(raw []byte) (string, error) {
+	if len(raw) == 0 {
+		return "", nil
+	}
 	if len(raw) <= 512 {
 		var scratch [512]byte
 		text, err := jsonparser.Unescape(raw, scratch[:])
