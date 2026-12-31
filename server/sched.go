@@ -34,17 +34,17 @@ type LlmRequest struct {
 	assigned        *runnerRef      // immutable once the request acquires a reference
 	ctx             context.Context //nolint:containedctx
 	model           *Model
+	modelKey        string             // set once at admission, before publishing the request
 	capabilities    []model.Capability // selected template, scoped to this request
 	loopAdapter     os.FileInfo
 	opts            api.Options
 	sessionDuration *api.Duration
 	successCh       chan *runnerRef
 	errCh           chan error
-	schedAttempts   uint
 	sampledRunners  int // resident count used for this additional model's memory sample
-	background      bool
 	queuedAt        time.Time
 	queueOwned      atomic.Bool
+	background      bool
 	expireOnReady   *atomic.Bool // shared across startup stages and any retries of this request
 
 	// oomRetryAttempted is set after a llama-server load crash triggers an
@@ -215,7 +215,18 @@ func schedulerModelKey(m *Model) string {
 	if m.ModelPath != "" {
 		if len(m.ModelShardPaths) > 0 {
 			// NUL cannot appear in a file path, so it unambiguously separates shard paths.
-			return strings.Join(m.modelPaths(), "\x00")
+			n := len(m.ModelPath) + len(m.ModelShardPaths)
+			for _, path := range m.ModelShardPaths {
+				n += len(path)
+			}
+			var key strings.Builder
+			key.Grow(n)
+			key.WriteString(m.ModelPath)
+			for _, path := range m.ModelShardPaths {
+				key.WriteByte(0)
+				key.WriteString(path)
+			}
+			return key.String()
 		}
 		return m.ModelPath
 	}
@@ -232,6 +243,15 @@ func schedulerModelKey(m *Model) string {
 		return "short:" + m.ShortName
 	}
 	return ""
+}
+
+// Model identity is fixed while queued, even when placement retries adjust
+// launch options. Keep directly constructed requests usable without admission.
+func (req *LlmRequest) routingKey() string {
+	if req.modelKey != "" {
+		return req.modelKey
+	}
+	return schedulerModelKey(req.model)
 }
 
 func resolveContextShift(shift *bool, m *Model) bool {
@@ -404,10 +424,10 @@ func (s *Scheduler) getRunnerForModel(c context.Context, m *Model, available []m
 		req.errCh <- context.Canceled
 		return req.successCh, req.errCh
 	}
-	key := schedulerModelKey(req.model)
+	req.modelKey = schedulerModelKey(req.model)
 	var runner *runnerRef
 	if snapshot := s.loadedSnapshot.Load(); snapshot != nil {
-		runner = snapshot.byKey[key]
+		runner = snapshot.byKey[req.modelKey]
 	}
 	if c.Err() == nil && runner != nil {
 		if err := req.validateExclusiveContext(runner.trainContext); err != nil {
@@ -497,9 +517,6 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			slog.Debug("shutting down scheduler pending loop")
 			return
 		}
-		// Block other requests until we get this pending request running
-		pending.schedAttempts++
-
 		if pending.ctx.Err() != nil {
 			slog.Debug("pending request cancelled or timed out, skipping scheduling")
 			queue.previous = pendingModelAffinity{}
@@ -514,7 +531,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				break
 			}
 			var runnerToExpire *runnerRef
-			pendingKey := schedulerModelKey(pending.model)
+			pendingKey := pending.routingKey()
 			// Explicit CPU work must not wait on the GPU driver just to
 			// discover the default capacity. Defer the device count until
 			// the first GPU placement, keeping the CPU-only limit until then.
@@ -1463,7 +1480,7 @@ iGPUScan:
 	runner := &runnerRef{
 		modelPath:       req.model.ModelPath,
 		loopAdapter:     req.loopAdapter,
-		modelKey:        schedulerModelKey(req.model),
+		modelKey:        req.routingKey(),
 		llama:           llama,
 		Options:         &runnerOptions,
 		sessionDuration: sessionDuration,
@@ -2322,7 +2339,7 @@ func (runner *runnerRef) unload() {
 }
 
 func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool {
-	slog.Debug("evaluating already loaded", "model", schedulerModelKey(req.model))
+	slog.Debug("evaluating already loaded", "model", req.routingKey())
 	if !runner.refMu.lockContext(ctx, ctx) {
 		return true
 	}

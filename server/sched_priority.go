@@ -50,7 +50,7 @@ func modelAffinity(req *LlmRequest) pendingModelAffinity {
 		draft = &snapshot
 	}
 	return pendingModelAffinity{
-		key: schedulerModelKey(m), runner: m.Runner, draftPath: m.DraftPath, profileDraft: draft,
+		key: req.routingKey(), runner: m.Runner, draftPath: m.DraftPath, profileDraft: draft,
 		loopAdapter:  req.loopAdapter,
 		adapterPaths: m.AdapterPaths, projectorPaths: m.ProjectorPaths, draftShardPaths: m.DraftShardPaths,
 		options: req.opts.Runner, numCtxAuto: req.numCtxAuto, numBatchAuto: req.numBatchAuto,
@@ -238,7 +238,7 @@ func (queue *pendingModelQueue) take(now time.Time, resident *loadedRunnerSnapsh
 			if candidate.background != oldest.background {
 				continue
 			}
-			if schedulerModelKey(candidate.model) == queue.previous.key {
+			if candidate.routingKey() == queue.previous.key {
 				if queue.previous.compatibleOptions(candidate) {
 					selected = i
 				}

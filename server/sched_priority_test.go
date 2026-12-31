@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -78,6 +79,88 @@ func TestSchedulerPriorityBoundedCompatibleGrouping(t *testing.T) {
 	queue = &pendingModelQueue{previous: modelAffinity(first), requests: []*LlmRequest{oldest, second}}
 	oldest.queuedAt = now.Add(-pendingAgingTime)
 	require.Same(t, oldest, queue.take(now, resident), "an aged request may not be bypassed for cache affinity")
+}
+
+func TestSchedulerPriorityAdmittedKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, key       string
+		resident, other *Model
+	}{
+		{
+			"split", "first\x00second\x00third",
+			&Model{ModelPath: "first", ModelShardPaths: []string{"second", "third"}},
+			&Model{ModelPath: "first", ModelShardPaths: []string{"third", "second"}},
+		},
+		{
+			"manifest", "manifest:one",
+			&Model{ManifestDigest: "one", Digest: "shared"},
+			&Model{ManifestDigest: "two", Digest: "shared"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Scheduler{pendingReqCh: make(chan *LlmRequest, 4)}
+			ctx := api.WithRequestPriority(t.Context(), true)
+			opts := api.DefaultOptions()
+			opts.NumGPU, opts.NumCtx = 0, 4096
+			for _, m := range []*Model{tc.resident, tc.other, tc.resident, tc.resident} {
+				_, failed := s.getRunner(ctx, m, opts, nil, false, false, nil)
+				require.Empty(t, failed)
+			}
+			queue := &pendingModelQueue{}
+			first := s.nextPendingRequest(ctx, queue)
+			require.Equal(t, tc.key, modelAffinity(first).key)
+			s.loadedSnapshot.Store(&loadedRunnerSnapshot{byKey: map[string]*runnerRef{tc.key: {}}})
+			for _, want := range []*Model{tc.resident, tc.other, tc.resident} {
+				queue.previous = modelAffinity(first)
+				first = s.nextPendingRequest(ctx, queue)
+				require.Same(t, want, first.model)
+			}
+			require.Zero(t, s.pendingOwned.Load())
+		})
+	}
+}
+
+func BenchmarkSchedulerRequestRouting(b *testing.B) {
+	const depth = 32
+	ctx := api.WithRequestPriority(b.Context(), true)
+	opts := api.DefaultOptions()
+	opts.NumGPU, opts.NumCtx = 0, 4096
+	for _, kind := range []string{"single", "split", "manifest"} {
+		b.Run(kind, func(b *testing.B) {
+			s := &Scheduler{pendingReqCh: make(chan *LlmRequest, depth)}
+			resident := &loadedRunnerSnapshot{byKey: make(map[string]*runnerRef)}
+			var models [8]*Model
+			for i := range models {
+				m := &Model{ModelPath: fmt.Sprintf("blobs/sha256-%064x", i)}
+				switch kind {
+				case "split":
+					for j := 1; j < 8; j++ {
+						m.ModelShardPaths = append(m.ModelShardPaths, fmt.Sprintf("blobs/sha256-%064x", i*8+j+8))
+					}
+				case "manifest":
+					m.ModelPath, m.ManifestDigest = "", fmt.Sprintf("%064x", i)
+				}
+				models[i] = m
+				resident.byKey[schedulerModelKey(m)] = &runnerRef{}
+			}
+			queue := &pendingModelQueue{requests: make([]*LlmRequest, 0, depth)}
+			b.ReportAllocs()
+			for b.Loop() {
+				s.loadedSnapshot.Store(nil)
+				for i := range depth {
+					_, failed := s.getRunner(ctx, models[i%len(models)], opts, nil, false, false, nil)
+					if len(failed) != 0 {
+						b.Fatal(<-failed)
+					}
+				}
+				// The models become resident while requests wait for placement.
+				s.loadedSnapshot.Store(resident)
+				for range depth {
+					queue.previous = modelAffinity(s.nextPendingRequest(ctx, queue))
+				}
+			}
+		})
+	}
 }
 
 func TestSchedulerAffinityReleasesPreviousModel(t *testing.T) {
