@@ -4377,17 +4377,19 @@ func compactDigitRun(data []byte) int {
 
 // Keep the token array as validated wire bytes when the caller can forward it.
 func readCompactTokenIDs(data []byte, forward bool) ([]int, int, bool) {
-	return readCompactTokenIDsInto(data, forward, nil)
+	return readCompactTokenIDsInto(data, forward, 1, nil)
 }
 
-func readCompactTokenIDsInto(data []byte, forward bool, values []int) ([]int, int, bool) {
+// A batch may already have copied the validated IDs before offset. There
+// must still be an ID after the last separator, even on a prefix hit.
+func readCompactTokenIDsInto(data []byte, forward bool, offset int, values []int) ([]int, int, bool) {
 	end := len(data) - 1
-	if end <= 1 || data[0] != '[' || data[end] != ']' || data[1]-'0' >= 10 {
+	if end <= offset || data[0] != '[' || data[end] != ']' || data[offset]-'0' >= 10 {
 		return nil, 0, false
 	}
 	if forward {
 		count := 0
-		for i := 1; i < end; {
+		for i := offset; i < end; {
 			digits := compactDigitRun(data[i:])
 			if !validCompactToken(data, i, digits, end) {
 				return nil, 0, false
@@ -4406,7 +4408,7 @@ func readCompactTokenIDsInto(data []byte, forward bool, values []int) ([]int, in
 		}
 		values = make([]int, 0, n)
 	}
-	for i := 1; i < end; {
+	for i := offset; i < end; {
 		start := i
 		value := 0
 		for i < end && data[i]-'0' < 10 {
