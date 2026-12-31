@@ -189,6 +189,12 @@ func (w *tokenPrefixWindow) match(row []byte, index int) (source, start int) {
 		}
 		source, matched = i, next
 		limit := min(len(row), len(prev))
+		// Long instructions often span several KiB. Compare them in
+		// larger runs, then refine the first mismatch at block precision.
+		const run = 16 * block
+		for limit-matched >= run && bytes.Equal(row[matched:matched+run], prev[matched:matched+run]) {
+			matched += run
+		}
 		for limit-matched >= block && bytes.Equal(row[matched:matched+block], prev[matched:matched+block]) {
 			matched += block
 		}
