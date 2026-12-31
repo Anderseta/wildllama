@@ -37,6 +37,7 @@ func (m *mockParser) HasThinkingSupport() bool {
 }
 
 func TestRegisterCustomParser(t *testing.T) {
+	t.Cleanup(func() { delete(registry.constructors, "custom-parser") })
 	// Register a custom parser
 	Register("custom-parser", func() Parser {
 		return &mockParser{name: "custom"}
@@ -205,6 +206,7 @@ func TestParserPreservedTokensCoverKnownLlamaServerRegressions(t *testing.T) {
 }
 
 func TestOverrideBuiltInParser(t *testing.T) {
+	t.Cleanup(func() { delete(registry.constructors, "passthrough") })
 	// Override a built-in parser
 	Register("passthrough", func() Parser {
 		return &mockParser{name: "override"}
