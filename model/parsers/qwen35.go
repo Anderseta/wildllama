@@ -110,12 +110,14 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 	if p.state == qwen35ParserStateCollectingContent && p.buffer.Len() == 0 {
 		return p.toolParser.Add(s, done)
 	}
-	if p.state == qwen35ParserStateCollectingThinking && !p.allowLeadingThinkOpenTag && !p.trimLeadingThinkingSpace && p.buffer.Len() == 0 && plainQwenDelta(s) {
-		return "", s, nil, nil
+	if p.state == qwen35ParserStateCollectingThinking && !p.allowLeadingThinkOpenTag && !p.trimLeadingThinkingSpace {
+		if text, ok := splitQwenTextDelta(&p.buffer, s, done); ok {
+			return "", text, nil, nil
+		}
 	}
 
 	p.buffer.WriteString(s)
-	events := p.parseDelta(s)
+	events := p.parseEvents()
 	if done && p.state == qwen35ParserStateCollectingThinking && p.buffer.Len() > 0 {
 		// At EOF a partial delimiter can no longer become a control tag.
 		events = append(events, qwen35EventThinkingContent{content: p.buffer.String()})
@@ -142,18 +144,6 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 	}
 
 	return contentSb.String(), thinkingSb.String(), calls, nil
-}
-
-func (p *Qwen35Parser) parseDelta(chunk string) []qwen35Event {
-	if p.state == qwen35ParserStateCollectingThinking && !p.allowLeadingThinkOpenTag && !p.trimLeadingThinkingSpace {
-		if text, ok := splitQwenTextDelta(&p.buffer, chunk); ok {
-			if text == "" {
-				return nil
-			}
-			return []qwen35Event{qwen35EventThinkingContent{content: text}}
-		}
-	}
-	return p.parseEvents()
 }
 
 func (p *Qwen35Parser) parseEvents() []qwen35Event {

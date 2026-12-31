@@ -117,18 +117,18 @@ func (qwen3EventThinkingContent) isQwen3Event() {}
 
 func (p *Qwen3Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
-	if p.buffer.Len() == 0 && plainQwenDelta(s) {
-		if p.state == qwen3ParserStateCollectingContent {
-			return s, "", nil, nil
-		}
-		if p.state == qwen3ParserStateCollectingThinking && !p.maybeThinkingOpenAtBOL {
-			return "", s, nil, nil
+	if p.state == qwen3ParserStateCollectingContent || (p.state == qwen3ParserStateCollectingThinking && !p.maybeThinkingOpenAtBOL) {
+		if text, ok := splitQwenTextDelta(&p.buffer, s, done); ok {
+			if p.state == qwen3ParserStateCollectingContent {
+				return text, "", nil, nil
+			}
+			return "", text, nil, nil
 		}
 	}
 	if appendToolDelta(&p.buffer, s, !done && p.state == qwen3ParserStateCollectingToolContent, qwen3ToolCloseTag) {
 		return "", "", nil, nil
 	}
-	events := p.parseDelta(s)
+	events := p.parseEvents()
 	if done && (p.state == qwen3ParserStateCollectingToolContent || p.state == qwen3ParserStateToolStartedEatingWhitespace) {
 		return "", "", nil, errQwenUnclosedJSONTool
 	}
@@ -165,21 +165,6 @@ func (p *Qwen3Parser) Add(s string, done bool) (content string, thinking string,
 	}
 
 	return contentSb.String(), thinkingSb.String(), calls, nil
-}
-
-func (p *Qwen3Parser) parseDelta(chunk string) []qwen3Event {
-	if p.state == qwen3ParserStateCollectingContent || (p.state == qwen3ParserStateCollectingThinking && !p.maybeThinkingOpenAtBOL) {
-		if text, ok := splitQwenTextDelta(&p.buffer, chunk); ok {
-			if text == "" {
-				return nil
-			}
-			if p.state == qwen3ParserStateCollectingContent {
-				return []qwen3Event{qwen3EventContent{content: text}}
-			}
-			return []qwen3Event{qwen3EventThinkingContent{content: text}}
-		}
-	}
-	return p.parseEvents()
 }
 
 func (p *Qwen3Parser) parseEvents() []qwen3Event {

@@ -91,18 +91,18 @@ func (qwenEventThinkingContent) isQwenEvent() {}
 
 func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
-	if p.buffer.Len() == 0 && plainQwenDelta(s) {
-		switch p.state {
-		case CollectingContent:
-			return s, "", nil, nil
-		case CollectingThinkingContent:
-			return "", s, nil, nil
+	if p.state == CollectingContent || p.state == CollectingThinkingContent {
+		if text, ok := splitQwenTextDelta(&p.buffer, s, done); ok {
+			if p.state == CollectingContent {
+				return text, "", nil, nil
+			}
+			return "", text, nil, nil
 		}
 	}
 	if appendToolDelta(&p.buffer, s, !done && p.state == CollectingToolContent, toolCloseTag) {
 		return "", "", nil, nil
 	}
-	events := p.parseDelta(s)
+	events := p.parseEvents()
 	if done && p.state == CollectingToolContent {
 		return "", "", nil, errQwenUnclosedJSONTool
 	}
@@ -143,21 +143,6 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 	}
 
 	return contentSb.String(), thinkingSb.String(), calls, nil
-}
-
-func (p *Qwen3VLParser) parseDelta(chunk string) []qwenEvent {
-	if p.state == CollectingContent || (p.state == CollectingThinkingContent) {
-		if text, ok := splitQwenTextDelta(&p.buffer, chunk); ok {
-			if text == "" {
-				return nil
-			}
-			if p.state == CollectingContent {
-				return []qwenEvent{qwenEventContent{content: text}}
-			}
-			return []qwenEvent{qwenEventThinkingContent{content: text}}
-		}
-	}
-	return p.parseEvents()
 }
 
 func (p *Qwen3VLParser) parseEvents() []qwenEvent {

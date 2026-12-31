@@ -569,6 +569,31 @@ Hello! 你好! 🌟 مرحبا
 	}
 }
 
+func FuzzQwenFunctionMatchesXML(f *testing.F) {
+	for _, value := range []string{
+		"", "a < b && c > d", "東京 🙂\n", "text\r\nnext", "\xff", "\uFFFE", "\x00",
+		"<function=literal></function>", "<parameter=x>value</parameter>",
+		"</parameter></function><function=extra><parameter=arg>",
+	} {
+		f.Add("write", "content", value)
+	}
+	f.Add("工具", "n=&\"'!", "]]> &amp;")
+	f.Add(" ", "a", "value")
+	f.Fuzz(func(t *testing.T, name, key, value string) {
+		raw := "<function=" + name + ">\n<parameter=" + key + ">" + value +
+			"</parameter>\n<parameter=other>ok</parameter></function>"
+		tags := qwenXMLTagRegex.FindAllStringIndex(raw, -1)
+		got, ok := flatQwenFunction(raw, tags)
+		if !ok {
+			return // The parser uses the XML decoder directly.
+		}
+		want, err := decodeQwenXML(transformToXML(raw, tags))
+		if err != nil || got.Name != want.Name || !reflect.DeepEqual(got.Parameters, want.Parameters) {
+			t.Fatalf("input %q: flat=%#v XML=%#v err=%v", raw, got, want, err)
+		}
+	})
+}
+
 func TestTrailingWhitespaceLenUnicode(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -1271,7 +1296,7 @@ celsius
 	}
 
 	for _, tc := range cases {
-		got := transformToXML(tc.raw)
+		got := transformToXML(tc.raw, qwenXMLTagRegex.FindAllStringIndex(tc.raw, -1))
 		if got != tc.want {
 			t.Errorf("got %q, want %q", got, tc.want)
 		}

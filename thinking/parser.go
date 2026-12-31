@@ -98,6 +98,11 @@ func (s *Parser) AddContent(content string) (string, string) {
 		s.state = thinkingState_Thinking
 	}
 
+	// Ordinary reasoning chunks rarely contain even the first byte of a
+	// delimiter. Without it, neither a complete nor a split tag can start.
+	if s.ClosingTag != "" && strings.IndexByte(content, s.ClosingTag[0]) < 0 {
+		return content, ""
+	}
 	if before, after, found := cutTag(content, s.ClosingTag); found {
 		after = strings.TrimLeftFunc(after, unicode.IsSpace)
 		s.state = thinkingState_ThinkingDone

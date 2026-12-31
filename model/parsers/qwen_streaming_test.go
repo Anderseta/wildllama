@@ -179,6 +179,31 @@ func TestQwenWhitespaceAfterToolCall(t *testing.T) {
 	}
 }
 
+func TestQwenTerminalWhitespaceAfterBufferedText(t *testing.T) {
+	for _, name := range []string{"qwen3-coder", "qwen3.5", "qwen3", "qwen3-thinking", "qwen3-vl-instruct", "qwen3-vl-thinking"} {
+		t.Run(name, func(t *testing.T) {
+			p := ParserForName(name)
+			p.Init(nil, nil, nil)
+			for _, step := range []struct {
+				input, want string
+				done        bool
+			}{
+				{"first\n", "first", false},
+				{"  ", "", false},
+				{"next\u2003", "\n  next", false},
+				{"\t", "", false},
+				{"end \n", "\u2003\tend \n", true},
+				{"", "", true},
+			} {
+				c, th, calls, err := p.Add(step.input, step.done)
+				if c+th != step.want || err != nil || len(calls) != 0 || (p.HasThinkingSupport() && c != "") || (!p.HasThinkingSupport() && th != "") {
+					t.Fatalf("input %q: content=%q thinking=%q calls=%v err=%v", step.input, c, th, calls, err)
+				}
+			}
+		})
+	}
+}
+
 func TestQwenJSONFinalText(t *testing.T) {
 	for _, name := range []string{"qwen3", "qwen3-thinking", "qwen3-vl-instruct", "qwen3-vl-thinking"} {
 		t.Run(name, func(t *testing.T) {

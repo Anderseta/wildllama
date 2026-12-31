@@ -188,6 +188,41 @@ func BenchmarkChunkedToolArguments(b *testing.B) {
 	}
 }
 
+func BenchmarkStreamedCodeTool(b *testing.B) {
+	tools := []api.Tool{tool("write", map[string]api.ToolProperty{
+		"content": {Type: api.PropertyType{"string"}},
+	})}
+	body := strings.Repeat("if x < limit && y > 0 { return GetValue(x) }\n", 1536)
+	for _, test := range []struct{ name, input string }{
+		{"qwen3.5", "<tool_call><function=write><parameter=content>\n" + body + "\n</parameter></function></tool_call>"},
+		{"glimmer", " to=write<|message|>" + glimmerTestATEM("write", "<atem:parameter name=\"content\">"+body+"</atem:parameter>")},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(test.input)))
+			for b.Loop() {
+				p := ParserForName(test.name)
+				p.Init(tools, nil, &api.ThinkValue{Value: false})
+				var calls []api.ToolCall
+				for start := 0; start < len(test.input); start += 16 {
+					end := min(start+16, len(test.input))
+					_, _, got, err := p.Add(test.input[start:end], end == len(test.input))
+					if err != nil {
+						b.Fatal(err)
+					}
+					calls = append(calls, got...)
+				}
+				if len(calls) != 1 {
+					b.Fatalf("got %d tool calls", len(calls))
+				}
+				if value, ok := calls[0].Function.Arguments.Get("content"); !ok || value != body {
+					b.Fatal("tool argument changed")
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkQwenTextDelta(b *testing.B) {
 	for _, name := range []string{"qwen3.5", "qwen3-coder", "qwen3", "qwen3-vl-instruct"} {
 		b.Run(name, func(b *testing.B) {

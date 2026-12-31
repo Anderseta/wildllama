@@ -85,35 +85,47 @@ func plainQwenDelta(s string) bool {
 // and, optionally, a partial tag. Every partial Qwen tag ends in a
 // non-whitespace byte. A new tag-free fragment can therefore resolve the
 // pending whitespace without scanning or copying that prefix a second time.
-func splitQwenTextDelta(buf *strings.Builder, chunk string) (string, bool) {
+func splitQwenTextDelta(buf *strings.Builder, chunk string, done bool) (string, bool) {
+	if buf.Len() == 0 && plainQwenDelta(chunk) {
+		return chunk, true
+	}
 	if chunk == "" || !utf8.RuneStart(chunk[0]) || strings.IndexByte(chunk, '<') >= 0 || logutil.TraceEnabled(context.Background()) {
 		return "", false
 	}
-	all := buf.String()
-	if previous := all[:len(all)-len(chunk)]; previous != "" {
+	if previous := buf.String(); previous != "" {
 		last, _ := utf8.DecodeLastRuneInString(previous)
 		if !unicode.IsSpace(last) {
 			return "", false
 		}
 	}
-	tail := trailingWhitespaceLen(chunk)
-	if tail == len(chunk) {
+	end := len(chunk)
+	if !done {
+		end -= trailingWhitespaceLen(chunk)
+	}
+	if end == 0 {
+		buf.WriteString(chunk)
 		return "", true
 	}
-	end := len(all) - tail
-	buf.Reset()
-	buf.WriteString(all[end:])
-	return all[:end], true
+	text := chunk[:end]
+	if buf.Len() > 0 {
+		buf.WriteString(text)
+		text = buf.String()
+		buf.Reset()
+	}
+	buf.WriteString(chunk[end:])
+	return text, true
 }
 
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	s = p.utf8Tail.complete(s, done)
-	if p.state == qwenParserState_LookingForToolStart && p.acc.Len() == 0 && plainQwenDelta(s) {
-		return s, "", nil, nil
+	if p.state == qwenParserState_LookingForToolStart {
+		if text, ok := splitQwenTextDelta(&p.acc, s, done); ok {
+			return text, "", nil, nil
+		}
 	}
 	p.acc.WriteString(s)
 
-	events := p.parseDelta(s)
+	events := p.parseEvents()
 	if done {
 		switch p.state {
 		case qwenParserState_LookingForToolStart:
@@ -153,18 +165,6 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 	}
 
 	return sb.String(), "", toolCalls, nil
-}
-
-func (p *Qwen3CoderParser) parseDelta(chunk string) []qwenEvent {
-	if p.state == qwenParserState_LookingForToolStart {
-		if text, ok := splitQwenTextDelta(&p.acc, chunk); ok {
-			if text == "" {
-				return nil
-			}
-			return []qwenEvent{qwenEventContent{content: text}}
-		}
-	}
-	return p.parseEvents()
 }
 
 func (p *Qwen3CoderParser) parseEvents() []qwenEvent {
@@ -332,21 +332,9 @@ type XMLParameter struct {
 // </function>
 func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
 	toolCall := api.ToolCall{}
-
-	xmlString := strings.TrimSpace(transformToXML(raw.raw))
-
-	var functionCall XMLFunctionCall
-	decoder := xml.NewDecoder(strings.NewReader(xmlString))
-	if err := decoder.Decode(&functionCall); err != nil {
+	functionCall, err := decodeQwenFunction(raw.raw)
+	if err != nil {
 		return api.ToolCall{}, err
-	}
-	// Decode stops after the first element. Never dispatch a partial call
-	// when multiple functions or stray text share a single tool envelope.
-	if !strings.HasPrefix(xmlString, "<function") || decoder.InputOffset() != int64(len(xmlString)) || strings.TrimSpace(functionCall.Name) == "" {
-		return api.ToolCall{}, fmt.Errorf("expected one named function in qwen tool call")
-	}
-	if len(functionCall.Unexpected) != 0 || strings.TrimSpace(functionCall.Text) != "" {
-		return api.ToolCall{}, fmt.Errorf("expected only parameters in qwen function")
 	}
 
 	toolCall.Function = api.ToolCallFunction{
@@ -392,6 +380,71 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 	return toolCall, nil
 }
 
+// The usual Qwen form has one <function=name> and flat <parameter=name>
+// pairs. Use the same tag boundaries as the XML converter to copy their
+// text directly. Leave nested examples, XML attributes and any text that
+// XML would normalize or reject to the full decoder.
+func decodeQwenFunction(raw string) (XMLFunctionCall, error) {
+	tags := qwenXMLTagRegex.FindAllStringIndex(raw, -1)
+	if call, ok := flatQwenFunction(raw, tags); ok {
+		return call, nil
+	}
+	return decodeQwenXML(transformToXML(raw, tags))
+}
+
+func flatQwenFunction(raw string, tags [][]int) (XMLFunctionCall, bool) {
+	if len(tags) < 2 || len(tags)%2 != 0 {
+		return XMLFunctionCall{}, false
+	}
+	first, last := tags[0], tags[len(tags)-1]
+	name, ok := strings.CutPrefix(raw[first[0]:first[1]-1], "<function=")
+	if !ok || strings.TrimSpace(name) == "" || raw[last[0]:last[1]] != "</function>" ||
+		strings.TrimSpace(raw[:first[0]]) != "" || strings.TrimSpace(raw[last[1]:]) != "" {
+		return XMLFunctionCall{}, false
+	}
+	// encoding/xml folds CR and CRLF, rejects non-XML characters, and
+	// the converter replaces malformed UTF-8 before decoding.
+	for _, r := range raw {
+		if (r < ' ' && r != '\t' && r != '\n') || r == utf8.RuneError || r == '\ufffe' || r == '\uffff' {
+			return XMLFunctionCall{}, false
+		}
+	}
+	var params []XMLParameter
+	end := first[1]
+	for i := 1; i < len(tags)-1; i += 2 {
+		open, close := tags[i], tags[i+1]
+		key, ok := strings.CutPrefix(raw[open[0]:open[1]-1], "<parameter=")
+		if !ok || raw[close[0]:close[1]] != "</parameter>" || strings.TrimSpace(raw[end:open[0]]) != "" {
+			return XMLFunctionCall{}, false
+		}
+		// Keep small arguments and names independent of the stream buffer.
+		params = append(params, XMLParameter{Name: strings.Clone(key), Value: strings.Clone(raw[open[1]:close[0]])})
+		end = close[1]
+	}
+	if strings.TrimSpace(raw[end:last[0]]) != "" {
+		return XMLFunctionCall{}, false
+	}
+	return XMLFunctionCall{Name: strings.Clone(name), Parameters: params}, true
+}
+
+func decodeQwenXML(raw string) (XMLFunctionCall, error) {
+	xmlString := strings.TrimSpace(raw)
+	var call XMLFunctionCall
+	decoder := xml.NewDecoder(strings.NewReader(xmlString))
+	if err := decoder.Decode(&call); err != nil {
+		return XMLFunctionCall{}, err
+	}
+	// Decode stops after the first element. Never dispatch a partial call
+	// when multiple functions or stray text share a single tool envelope.
+	if !strings.HasPrefix(xmlString, "<function") || decoder.InputOffset() != int64(len(xmlString)) || strings.TrimSpace(call.Name) == "" {
+		return XMLFunctionCall{}, fmt.Errorf("expected one named function in qwen tool call")
+	}
+	if len(call.Unexpected) != 0 || strings.TrimSpace(call.Text) != "" {
+		return XMLFunctionCall{}, fmt.Errorf("expected only parameters in qwen function")
+	}
+	return call, nil
+}
+
 // parseValue converts a raw string value to the appropriate type based on the parameter type specification.
 //
 // For union types (multiple types in PropertyType, which we support but doesn't
@@ -417,13 +470,14 @@ func parseValue(raw string, paramType api.PropertyType) any {
 }
 
 func parseTypedToolValue(raw string, paramType api.PropertyType) any {
-	// Check for null first (case-insensitive) - this takes precedence over any type
-	if strings.ToLower(raw) == "null" {
+	// Null takes precedence over any type. Avoid case-converting an entire
+	// source file or JSON argument to check for a four-letter sentinel.
+	if strings.EqualFold(raw, "null") {
 		return nil
 	}
 
-	// If no type is specified, default to string
-	if len(paramType) == 0 {
+	// If no type is specified, default to string.
+	if len(paramType) == 0 || len(paramType) == 1 && paramType[0] == "string" {
 		return raw
 	}
 
@@ -558,10 +612,10 @@ func qwenParameterDepth(depth int, tag string) int {
 
 // Only structural Qwen tags become XML. Code inside a parameter can include
 // literal tag examples and expressions such as <x=value>.
-func transformToXML(raw string) string {
+func transformToXML(raw string, tags [][]int) string {
 	var out strings.Builder
 	last, depth := 0, 0
-	for _, loc := range qwenXMLTagRegex.FindAllStringIndex(raw, -1) {
+	for _, loc := range tags {
 		escapeTextNode(&out, raw[last:loc[0]])
 		tag := raw[loc[0]:loc[1]]
 		next := qwenParameterDepth(depth, tag)

@@ -28,6 +28,20 @@ func TestThinkingChunkBoundaries(t *testing.T) {
 	}
 }
 
+func TestReasoningCustomClosingTag(t *testing.T) {
+	for _, tag := range []string{"[[done]]", "終わり", "abab"} {
+		for split := 0; split <= len(tag); split++ {
+			p := Parser{OpeningTag: "[start]", ClosingTag: tag}
+			a, b := p.AddChunk("[start]one<two", false)
+			c, d := p.AddChunk(" three"+tag[:split], false)
+			e, f := p.AddChunk(tag[split:]+" answer", true)
+			if a+c+e != "one<two three" || b+d+f != "answer" {
+				t.Fatalf("tag %q split at %d: thought=%q answer=%q", tag, split, a+c+e, b+d+f)
+			}
+		}
+	}
+}
+
 func TestLastChunkKeepsAmbiguousTextInItsChannel(t *testing.T) {
 	for _, tc := range []struct{ input, thought, answer string }{
 		{"  <thi", "", "  <thi"},
