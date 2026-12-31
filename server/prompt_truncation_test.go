@@ -244,6 +244,20 @@ func TestNativeLongTruncationMatchesLinearForReviewedTemplates(t *testing.T) {
 	}
 }
 
+func TestReviewedHistoryTemplateBoundToFamily(t *testing.T) {
+	const qwen4 = "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"
+	const muse = "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+	for _, tc := range []struct {
+		digest  string
+		glimmer bool
+	}{{qwen4, false}, {muse, true}} {
+		if !reviewedHistoryTemplate(tc.digest, tc.glimmer) || reviewedHistoryTemplate(tc.digest, !tc.glimmer) ||
+			reviewedHistoryTemplate(tc.digest[:63], tc.glimmer) {
+			t.Fatal("wrong family or partial fingerprint admitted")
+		}
+	}
+}
+
 func TestUnknownTemplateKeepsEarliestNonMonotonicFit(t *testing.T) {
 	messages := longTruncationHistory()
 	runner := &mockRunner{TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
@@ -252,10 +266,12 @@ func TestUnknownTemplateKeepsEarliestNonMonotonicFit(t *testing.T) {
 		}
 		return strings.Repeat("too large ", 100), nil
 	}}
-	m := &Model{metadata: ggufMetadata{KV: map[string]any{"tokenizer.chat_template": "custom non-monotonic template"}}}
-	got, _, err := truncateNativeChatMessages(t.Context(), m, runner, &api.Options{Runner: api.Runner{NumCtx: 4}}, &llm.ChatRequest{Messages: messages}, true, "")
-	if err != nil || !reflect.DeepEqual(got, promptMessagesFrom(messages, 3)) {
-		t.Fatalf("must retain earliest fit in arbitrary template: err=%v length=%d", err, len(got))
+	for _, arch := range []string{"", "qwen4exp", "muse-glimmer"} {
+		m := &Model{metadata: ggufMetadata{KV: map[string]any{"general.architecture": arch, "tokenizer.chat_template": "custom non-monotonic template"}}}
+		got, _, err := truncateNativeChatMessages(t.Context(), m, runner, &api.Options{Runner: api.Runner{NumCtx: 4}}, &llm.ChatRequest{Messages: messages}, true, "")
+		if err != nil || !reflect.DeepEqual(got, promptMessagesFrom(messages, 3)) {
+			t.Fatalf("%s must retain earliest fit in arbitrary template: err=%v length=%d", arch, err, len(got))
+		}
 	}
 }
 

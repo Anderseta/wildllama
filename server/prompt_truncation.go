@@ -12,7 +12,7 @@ import (
 )
 
 // Exclude starts rejected by the template, then report the last boundary
-// eligible for binary search. Only reviewed ChatML renderers remove whole,
+// eligible for binary search. Only reviewed templates remove whole,
 // independently delimited message blocks. Others need the linear fallback.
 func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts []bool) int {
 	if m == nil {
@@ -20,12 +20,15 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 	}
 	var source string
 	var requireQuery bool
+	var muse bool
 	if native {
-		if !strings.HasPrefix(m.metadata.String("general.architecture"), "qwen") {
+		arch := m.metadata.String("general.architecture")
+		muse = arch == "muse-glimmer"
+		if !muse && !strings.HasPrefix(arch, "qwen") {
 			return -1
 		}
 		source = m.metadata.String("tokenizer.chat_template")
-		requireQuery = strings.Contains(source, "raise_exception('No user query found in messages.')")
+		requireQuery = !muse && strings.Contains(source, "raise_exception('No user query found in messages.')")
 	} else {
 		switch resolveRendererName(m) {
 		case "qwen3.8", "d3":
@@ -55,10 +58,7 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 	}
 	if native {
 		source = strings.ReplaceAll(source, "\r\n", "\n")
-		switch fmt.Sprintf("%x", sha256.Sum256([]byte(source))) {
-		case "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715", // Qwen3.5
-			"514d5304fcac63bda60e6faf860d5657010cf43cbc4c633c8bf678ee184e7a37": // Qwen3.8
-		default:
+		if !reviewedHistoryTemplate(fmt.Sprintf("%x", sha256.Sum256([]byte(source))), muse) {
 			return -1
 		}
 	}
@@ -71,7 +71,13 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 			if i != 0 {
 				return -1
 			}
-		case "user", "assistant", "tool":
+		case "tool":
+			// Muse can resolve tool names by scanning other messages.
+			// Keep the general path when the result has no explicit ID.
+			if muse && message.ToolCallID == "" {
+				return -1
+			}
+		case "user", "assistant":
 		default:
 			return -1
 		}
@@ -83,6 +89,25 @@ func monotonicPromptLimit(m *Model, messages []api.Message, native bool, starts 
 		}
 	}
 	return lastQuery
+}
+
+// Match the exact embedded source, never a model name. The Qwen4 template
+// orders results within a tool group, so the caller must retain whole groups.
+// Muse chooses the end marker from the *next* role, unchanged by prefix cuts.
+func reviewedHistoryTemplate(digest string, muse bool) bool {
+	if muse {
+		return digest == "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+	}
+	switch digest {
+	case "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715", // Qwen3.5
+		"c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", // Qwen3.5, reasoning instructions
+		"9dd2fbd270feaa1fbef2d4f634d7887c9c506e3bde140f8e7351c8944e8fd235", // Qwen3.5, preserved thinking
+		"514d5304fcac63bda60e6faf860d5657010cf43cbc4c633c8bf678ee184e7a37", // Qwen3.8
+		"fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f": // Qwen4
+		return true
+	default:
+		return false
+	}
 }
 
 func promptInstruction(role string) bool {

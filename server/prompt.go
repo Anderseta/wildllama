@@ -132,7 +132,7 @@ func chatPrompt(ctx context.Context, m *Model, countTokens tokenCountFunc, opts 
 
 // A tool response must retain the assistant call that produced it.
 func promptTruncationStarts(messages []api.Message) []bool {
-	changes := make([]int, len(messages)+1)
+	var changes []int
 	owners := make(map[string]int)
 	lastOwner := -1
 	for index, message := range messages {
@@ -155,12 +155,21 @@ func promptTruncationStarts(messages []api.Message) []bool {
 				}
 			}
 			if owner >= 0 && owner < index {
+				if changes == nil {
+					changes = make([]int, len(messages)+1)
+				}
 				changes[owner+1]++
 				changes[index+1]--
 			}
 		}
 	}
 	result := make([]bool, len(messages))
+	if changes == nil {
+		for i := range result {
+			result[i] = true
+		}
+		return result
+	}
 	active := 0
 	for index := range messages {
 		active += changes[index]
