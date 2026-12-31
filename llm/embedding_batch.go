@@ -199,10 +199,7 @@ func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string)
 	}
 	defer s.sem.Release(int64(len(inputs)))
 	defer s.status.beginRuntimeRequest(api.RequestID(ctx))()
-	request := map[string]any{"input": inputs, "encoding_format": "base64"}
-	if s.rawEmbeddings {
-		request["embd_normalize"] = -1
-	}
+	request := newNativeEmbeddingRequest(inputs, s.rawEmbeddings)
 	var response nativeEmbeddingResponse
 	if err := s.batchJSON(ctx, "/v1/embeddings", request, func(r *http.Response) error {
 		batch, err := readNativeBatch(r)

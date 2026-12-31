@@ -3886,13 +3886,7 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 		return nil, 0, fmt.Errorf("unexpected server status: %s", status)
 	}
 
-	// Use "input" field (not "content") to get the OAI-compatible response format
-	// which includes tokens_evaluated for prompt token counting
-	req := map[string]any{"input": prompt, "encoding_format": "base64"}
-	if s.rawEmbeddings {
-		req["embd_normalize"] = -1
-	}
-	data, err := json.Marshal(req)
+	data, err := encodeNativeEmbedding(prompt, s.rawEmbeddings)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error marshaling embed data: %w", err)
 	}
@@ -3918,6 +3912,30 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	}
 
 	return decodeEmbeddingResponse(body)
+}
+
+// The OpenAI-compatible "input" field requests prompt token counts.
+type nativeEmbeddingRequest struct {
+	Normalize int    `json:"embd_normalize,omitempty"`
+	Encoding  string `json:"encoding_format"`
+	Input     any    `json:"input"`
+}
+
+func newNativeEmbeddingRequest(input any, raw bool) nativeEmbeddingRequest {
+	req := nativeEmbeddingRequest{Input: input, Encoding: "base64"}
+	if raw {
+		req.Normalize = -1
+	}
+	return req
+}
+
+func encodeNativeEmbedding(prompt any, raw bool) ([]byte, error) {
+	prompt, media := splitNativeMedia(prompt)
+	header, err := json.Marshal(newNativeEmbeddingRequest(prompt, raw))
+	if err != nil || media == nil {
+		return header, err
+	}
+	return encodeNativeMedia(header, media)
 }
 
 func decodeEmbeddingResponse(body []byte) ([]float32, int, error) {
@@ -4222,8 +4240,11 @@ func decodeNativeTokens(body []byte, forward, countOnly bool) (nativeTokenReply,
 
 func encodeNativeCompletion(req llamaServerCompletionRequest) (*bytes.Buffer, error) {
 	tokens, compact := req.Prompt.(compactCompletionTokens)
+	var media [][]byte
 	if compact {
 		req.Prompt = nil
+	} else {
+		req.Prompt, media = splitNativeMedia(req.Prompt)
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -4237,6 +4258,13 @@ func encodeNativeCompletion(req llamaServerCompletionRequest) (*bytes.Buffer, er
 		copy(tokens, `{"prompt":`)
 		tokens[len(tokens)-1] = ','
 		return bytes.NewBuffer(append(tokens, buf.Bytes()[1:]...)), nil
+	}
+	if media != nil {
+		wire, err := encodeNativeMedia(buf.Bytes(), media)
+		if err != nil {
+			return nil, err
+		}
+		return bytes.NewBuffer(wire), nil
 	}
 	return &buf, nil
 }

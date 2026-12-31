@@ -138,6 +138,61 @@ func (c *nativeMediaReuse) imageBytes(data []byte) ([]byte, error) {
 	return png, err
 }
 
+// Completion and embedding prompts carry a single array of base64 strings.
+// Leave a null placeholder for large arrays so encoding/json never grows a
+// scratch buffer for their contents. Only change the local prompt copy.
+func splitNativeMedia(prompt any) (any, [][]byte) {
+	if p, ok := prompt.(llamaServerMultimodalPrompt); ok {
+		size := 0
+		for _, data := range p.MultimodalData {
+			size += len(data)
+			// Avoid copying a much longer text prompt for a small attachment.
+			if size >= 4096 && size >= len(p.PromptString) {
+				media := p.MultimodalData
+				p.MultimodalData = nil
+				return p, media
+			}
+		}
+	}
+	return prompt, nil
+}
+
+func encodeNativeMedia(header []byte, media [][]byte) ([]byte, error) {
+	// Only escaped prompt text and typed options can precede this field.
+	// In particular a raw completion schema always follows it.
+	const key = `,"multimodal_data":`
+	head, tail, ok := bytes.Cut(header, []byte(key+"null"))
+	if !ok {
+		return nil, errors.New("missing native multimodal data field")
+	}
+	size := len(header) - len("null") + len("[]") + len(media) - 1 // commas
+	for _, data := range media {
+		if data == nil {
+			size += len("null")
+		} else {
+			size += 2 + base64.StdEncoding.EncodedLen(len(data))
+		}
+	}
+	wire := make([]byte, 0, size)
+	wire = append(wire, head...)
+	wire = append(wire, key...)
+	wire = append(wire, '[')
+	for i, data := range media {
+		if i != 0 {
+			wire = append(wire, ',')
+		}
+		if data == nil {
+			wire = append(wire, "null"...)
+			continue
+		}
+		wire = append(wire, '"')
+		wire = base64.StdEncoding.AppendEncode(wire, data)
+		wire = append(wire, '"')
+	}
+	wire = append(wire, ']')
+	return append(wire, tail...), nil
+}
+
 // Encode large images directly into the final wire body. The JSON encoder
 // handles all text and MIME prefixes, but need not copy or escape base64.
 type nativeImageHistory struct {
