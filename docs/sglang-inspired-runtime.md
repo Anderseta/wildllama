@@ -173,6 +173,40 @@ Measure preparation and serialization separately from model throughput.
 go test -run '^$' -bench 'Benchmark(QwenInstructionPrefix|MessagesWire|DecodeCodingMessages|MessagesHistoryConversion|MessagesToolResults|MessagesUserText|NativeMediaWire|EmbeddingPrefixWindow)$' -benchmem ./model/renderers ./anthropic ./middleware ./llm ./server
 ```
 
+## Fewer prompt probes and smaller stream updates
+
+* SGLang [tracks multimodal spans](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/managers/mm_prefix_key.py#L19-L83)
+  and [separates initial instructions](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/parser/minimax_m3_chat_template.py#L381-L419).
+  WildLlama searches reviewed Qwen histories one interval at a time. It
+  bisects only among legal cuts with the same retained images, keeping
+  tool groups together. Custom native media counters and unknown templates
+  retain the general search for histories with earlier images.
+* Following [request framing](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/managers/io_struct.py#L3369-L3420),
+  native text-only embedding requests can borrow a large, unchanged input
+  through a replayable body. Tokenization and embedding batches of at least
+  8 KiB copy plain documents directly into the outgoing buffer. Inputs
+  needing JSON escapes use the existing encoder.
+* Following [incremental reasoning parsing](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/parser/reasoning_parser.py#L786-L817),
+  the local Qwen 3.5 parser returns slices on either side of the reasoning
+  boundary. It holds back incomplete delimiters and trailing whitespace.
+  The Coder tool parser stores each pair of XML offsets inline.
+* Inspired by [typed chat deltas](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/entrypoints/openai/sse_utils.py#L62-L130)
+  and [simple completion frames](https://github.com/sgl-project/sglang/blob/2405045ad70e69e1eec292ba8635d35e2a484ff8/python/sglang/srt/entrypoints/openai/serving_completions.py#L382-L409),
+  the OpenAI-compatible writers reuse the last successful frame for simple
+  continuations of the same model, including switches between reasoning
+  and visible text. Each event still gets one
+  synchronous write. Short strings needing escapes use the JSON encoder
+  for just that string. Complex frames and large payloads use the full
+  typed encoder. Retained scratch space remains capped at 4 KiB.
+
+These measurements cover CPU preparation and simulated transports. A probe
+counts one prompt sizing call. End-to-end latency depends on the tokenizer
+and the runner.
+
+```sh
+go test -run '^$' -bench 'Benchmark(PromptWindowReuse|NativeDocumentWire|QwenReasoningBoundary|QwenToolParameters|QwenToolLineEndings|ChangingDeltas|ChatDeltaStream|CompleteDeltaStream)$' -benchmem ./server ./llm ./model/parsers ./middleware
+```
+
 ## Exact prefix lookup
 
 Patch `025` indexes immutable cached token spans using sorted entries and
