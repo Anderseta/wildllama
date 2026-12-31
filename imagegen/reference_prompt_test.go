@@ -59,6 +59,46 @@ func TestReferenceProbeRechecksSameSizeFile(t *testing.T) {
 	}
 }
 
+func TestInspectedReferenceAdapter(t *testing.T) {
+	names := []string{"model.video_patch_proj.weight", "model.diffusion_model.condition_proj.weight"}
+	gguf, _ := writeGGUFTensorFixture(t, names)
+	safe := filepath.Join(t.TempDir(), "model.safetensors")
+	writeSafeFixture(t, safe, []fixtureTensor{
+		{names[0], "F32", []int64{1}, make([]byte, 4)},
+		{names[1], "F32", []int64{1}, make([]byte, 4)},
+		{"diffusion_model.audio_patch_proj.weight", "F32", []int64{1}, make([]byte, 4)},
+	})
+	for _, tc := range []struct {
+		path, from, to string
+		match          bool
+	}{
+		{gguf, "condition_proj", "different_proj", true},
+		{safe, "audio_patch", "other_patch", false},
+	} {
+		snap, err := snapshotModelComponent(tc.path)
+		require.NoError(t, err)
+		if snap.stamp == "" {
+			t.Skip("no stable file identity")
+		}
+		require.Eventually(t, func() bool { return conditioningStampCanReuse(snap.stamp) }, 3*time.Second, 10*time.Millisecond)
+		got, err := InspectLocalComponent(tc.path, "diffusion_model")
+		require.NoError(t, err)
+		require.Equal(t, "supported", got.Compatibility)
+		require.Equal(t, tc.match, detectImageReferenceAdapter(tc.path) != nil)
+		referenceProbes.Lock()
+		recent := referenceProbes.recent
+		referenceProbes.Unlock()
+		for _, probe := range recent {
+			require.NotEqual(t, tc.path, probe.path, "reparsed a previously inspected header")
+		}
+		data, err := os.ReadFile(tc.path)
+		require.NoError(t, err)
+		putModel(t, tc.path, bytes.Replace(data, []byte(tc.from), []byte(tc.to), 1))
+		require.NoError(t, os.Chtimes(tc.path, snap.info.ModTime(), snap.info.ModTime()))
+		require.Equal(t, !tc.match, detectImageReferenceAdapter(tc.path) != nil)
+	}
+}
+
 func TestRunnerReferencePrompts(t *testing.T) {
 	names := []string{"video_patch_proj.weight", "model.diffusion_model.condition_proj.weight"}
 	h3, _ := writeGGUFTensorFixture(t, names)

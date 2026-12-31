@@ -150,6 +150,40 @@ func TestManagedLoRAFallsBackToOrderedAliases(t *testing.T) {
 	}
 }
 
+func TestRecipeLoRAPinsOnlyInstalledNames(t *testing.T) {
+	root := t.TempDir()
+	for _, path := range []string{
+		filepath.Join(root, MOSSRecipeID, "lora", mossFocusedLoRA),
+		filepath.Join(root, MOSSRecipeID, "lora", mossOriginalLoRA),
+	} {
+		putModel(t, path, modelBytes())
+		active := []LoRA{{Path: path, Scale: 0.8}}
+		tags, pin, err := prepareRunnerLoRAs(t.Context(), active, root, t.TempDir())
+		if err != nil || pin == nil {
+			t.Fatal("failed to pin recipe adapter", err)
+		}
+		pin.Close()
+		if tags != "\n<lora:"+filepath.Base(path)+":0.8>" {
+			t.Fatal("wrong installed adapter tag", tags)
+		}
+	}
+	for _, path := range []string{
+		filepath.Join(root, "imported", "lora", mossFocusedLoRA),
+		filepath.Join(root, MOSSRecipeID, "lora", "private.gguf"),
+	} {
+		putModel(t, path, modelBytes())
+		active := []LoRA{{Path: path, Scale: 1}}
+		tags, pin, err := prepareRunnerLoRAs(t.Context(), active, root, t.TempDir())
+		if pin != nil {
+			pin.Close()
+			t.Fatal("exposed a non-recipe adapter")
+		}
+		if err != nil || tags != "\n<lora:lora-0.gguf:1>" {
+			t.Fatal(tags, err)
+		}
+	}
+}
+
 func BenchmarkManagedLoRAFingerprint(b *testing.B) {
 	for _, name := range []string{"staged", "pinned"} {
 		b.Run(name, func(b *testing.B) {
@@ -197,4 +231,48 @@ func BenchmarkManagedLoRAFingerprint(b *testing.B) {
 			b.ReportMetric(float64(hashed)/float64(b.N), "hashed-B/op")
 		})
 	}
+}
+
+func BenchmarkRecipeLoRAConditioning(b *testing.B) {
+	config := Config{WorkDir: b.TempDir(), ModelsDir: b.TempDir(), ConditioningCacheMiB: 32}
+	base := filepath.Join(config.ModelsDir, "model")
+	putModel(b, base, []byte("base"))
+	job := b.TempDir()
+	path := filepath.Join(config.ModelsDir, MOSSRecipeID, "lora", mossFocusedLoRA)
+	putModel(b, path, modelBytes())
+	if err := os.Truncate(path, 32<<20); err != nil {
+		b.Fatal(err)
+	}
+	profile := Profile{DiffusionModel: base, TextEncoder: base, VAE: base, LoRAs: []LoRA{{Path: path, Scale: 0.8}}}
+	time.Sleep(1100 * time.Millisecond)
+	first, err := conditioningCacheEnvironment(b.Context(), config, profile, Request{}, "test")
+	if err != nil {
+		b.Fatal(err)
+	}
+	var hashed int
+	b.ReportAllocs()
+	for b.Loop() {
+		_, pin, err := prepareRunnerLoRAs(b.Context(), profile.LoRAs, config.ModelsDir, job)
+		if err != nil {
+			b.Fatal(err)
+		}
+		request := Request{loraDir: filepath.Join(job, "loras"), loraAliases: pin == nil}
+		if pin != nil {
+			request.loraDir = filepath.Dir(pin.Name())
+		}
+		got, err := conditioningCacheEnvironment(b.Context(), config, profile, request, "test", func(p Progress) {
+			if p.Current == p.Total && p.Total == 32 {
+				hashed += p.Total
+			}
+		})
+		if pin != nil {
+			pin.Close()
+		} else if err := os.Remove(filepath.Join(request.loraDir, jobLoRAName(0, path))); err != nil {
+			b.Fatal(err)
+		}
+		if err != nil || !slices.Equal(first, got) {
+			b.Fatal("changed conditioning namespace", err)
+		}
+	}
+	b.ReportMetric(float64(hashed)/float64(b.N), "MiB-hashed/op")
 }

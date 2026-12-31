@@ -108,6 +108,11 @@ func detectImageReferenceAdapter(path string) *imageReferenceAdapter {
 	before, err := snapshotOpenVideo(file)
 	reusable := err == nil && before.info.Mode().IsRegular() && before.stamp != "" && conditioningStampCanReuse(before.stamp)
 	if reusable {
+		// Import and catalog checks use the same header readers. Reuse their
+		// decision only after opening and identifying the current file.
+		if report, ok := inspections.lookup(inspectionKey{path, "diffusion_model", before.stamp}); ok {
+			return report.adapter
+		}
 		referenceProbes.Lock()
 		for _, probe := range referenceProbes.recent {
 			if probe.path == path && probe.stamp == before.stamp {
@@ -134,7 +139,31 @@ func detectImageReferenceAdapter(path string) *imageReferenceAdapter {
 
 // Read model headers only, never weight payloads.
 func readImageReferenceAdapter(file *os.File, ext string) (*imageReferenceAdapter, error) {
-	names := make(map[string]bool)
+	switch ext {
+	case ".gguf":
+		metadata, err := gguf.ReadDiffusionMetadata(file, 32)
+		if err != nil {
+			return nil, err
+		}
+		names := newReferenceTensorNames()
+		for name := range metadata.TensorTypes() {
+			names.observe(name)
+		}
+		return names.adapter(), nil
+	case ".safetensors":
+		tensors, _, _, err := safetensors.ReadHeaderFromFile(file)
+		if err != nil {
+			return nil, err
+		}
+		return safetensorsReferenceAdapter(tensors), nil
+	}
+	return nil, nil
+}
+
+type referenceTensorNames map[string]bool
+
+func newReferenceTensorNames() referenceTensorNames {
+	names := make(referenceTensorNames)
 	for _, adapter := range imageReferenceAdapters {
 		for _, name := range adapter.required {
 			names[name] = false
@@ -143,34 +172,32 @@ func readImageReferenceAdapter(file *os.File, ext string) (*imageReferenceAdapte
 			names[name] = false
 		}
 	}
-	switch ext {
-	case ".gguf":
-		metadata, err := gguf.ReadDiffusionMetadata(file, 32)
-		if err != nil {
-			return nil, err
-		}
-		for name := range metadata.TensorTypes() {
-			name = strings.TrimPrefix(strings.TrimPrefix(name, "model."), "diffusion_model.")
-			if _, relevant := names[name]; relevant {
+	return names
+}
+
+func (names referenceTensorNames) observe(name string) {
+	name = strings.TrimPrefix(strings.TrimPrefix(name, "model."), "diffusion_model.")
+	if _, relevant := names[name]; relevant {
+		names[name] = true
+	}
+}
+
+func safetensorsReferenceAdapter(tensors map[string]safetensors.TensorInfo) *imageReferenceAdapter {
+	// The header already indexes names. Probe just the recognized
+	// spellings instead of sorting and copying the full tensor list.
+	names := newReferenceTensorNames()
+	for name := range names {
+		for _, prefix := range [...]string{"", "model.", "diffusion_model.", "model.diffusion_model."} {
+			if _, found := tensors[prefix+name]; found {
 				names[name] = true
-			}
-		}
-	case ".safetensors":
-		tensors, _, _, err := safetensors.ReadHeaderFromFile(file)
-		if err != nil {
-			return nil, err
-		}
-		// The header already indexes names. Probe just the recognized
-		// spellings instead of sorting and copying the full tensor list.
-		for name := range names {
-			for _, prefix := range [...]string{"", "model.", "diffusion_model.", "model.diffusion_model."} {
-				if _, found := tensors[prefix+name]; found {
-					names[name] = true
-					break
-				}
+				break
 			}
 		}
 	}
+	return names.adapter()
+}
+
+func (names referenceTensorNames) adapter() *imageReferenceAdapter {
 adapters:
 	for i := range imageReferenceAdapters {
 		adapter := &imageReferenceAdapters[i]
@@ -184,7 +211,7 @@ adapters:
 				continue adapters
 			}
 		}
-		return adapter, nil
+		return adapter
 	}
-	return nil, nil
+	return nil
 }

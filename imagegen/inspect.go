@@ -19,6 +19,13 @@ import (
 
 type inspectionKey struct{ path, role, stamp string }
 
+type inspectedComponent struct {
+	LocalInspection
+	// Diffusion headers also determine how to spell reference slots. A nil
+	// decision on a supported diffusion model is a successful no-match.
+	adapter *imageReferenceAdapter
+}
+
 // A directory-order scan of 65 adapters used to evict every inspection
 // before the next scan could reuse it. Keep room for one full library and
 // ordinary pipeline reports. No tensor headers or weights are retained.
@@ -26,14 +33,21 @@ const maxCachedInspections = maxLoRALibraryEntries + 64
 
 type inspectionCache struct {
 	sync.Mutex
-	entries map[inspectionKey]LocalInspection
+	entries map[inspectionKey]inspectedComponent
 	order   []inspectionKey
 	next    int
 }
 
-var inspections = inspectionCache{entries: make(map[inspectionKey]LocalInspection)}
+var inspections = inspectionCache{entries: make(map[inspectionKey]inspectedComponent)}
 
-func (cache *inspectionCache) remember(key inspectionKey, value LocalInspection) {
+func (cache *inspectionCache) lookup(key inspectionKey) (inspectedComponent, bool) {
+	cache.Lock()
+	defer cache.Unlock()
+	value, ok := cache.entries[key]
+	return value, ok
+}
+
+func (cache *inspectionCache) remember(key inspectionKey, value inspectedComponent) {
 	cache.Lock()
 	defer cache.Unlock()
 	if _, ok := cache.entries[key]; ok {
@@ -108,18 +122,16 @@ func InspectLocalComponent(path, role string) (LocalInspection, error) {
 	stamp, reliable := conditioningFileStamp(f, info)
 	key := inspectionKey{path, role, stamp}
 	if reliable && conditioningStampCanReuse(stamp) {
-		inspections.Lock()
-		cached, ok := inspections.entries[key]
-		inspections.Unlock()
-		if ok {
+		if cached, ok := inspections.lookup(key); ok {
 			cached.DTypes = maps.Clone(cached.DTypes)
-			return cached, nil
+			return cached.LocalInspection, nil
 		}
 	}
 	if err := validateModelHeader(f, info); err != nil {
 		return result, err
 	}
-	result, err = inspectModelHeader(f, info, result)
+	report, err := inspectModelHeader(f, info, inspectedComponent{LocalInspection: result})
+	result = report.LocalInspection
 	if err != nil || !reliable || result.Compatibility != "supported" {
 		return result, err
 	}
@@ -131,12 +143,12 @@ func InspectLocalComponent(path, role string) (LocalInspection, error) {
 		return result, errors.New("image component changed during inspection")
 	}
 	if conditioningStampCanReuse(stamp) {
-		inspections.remember(key, result)
+		inspections.remember(key, report)
 	}
 	return result, nil
 }
 
-func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (LocalInspection, error) {
+func inspectModelHeader(f *os.File, info os.FileInfo, result inspectedComponent) (inspectedComponent, error) {
 	role := result.Role
 	result.Size = info.Size()
 	if strings.EqualFold(filepath.Ext(f.Name()), ".gguf") {
@@ -168,12 +180,21 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 			return result, nil
 		}
 		var vision embeddedVision
+		var names referenceTensorNames
+		if role == "diffusion_model" {
+			names = newReferenceTensorNames()
+		}
 		for name, storage := range metadata.TensorTypes() {
 			result.TensorCount++
 			result.DTypes[storage.String()]++
 			if role == "text_encoder" {
 				vision.observe(name)
+			} else if names != nil {
+				names.observe(name)
 			}
+		}
+		if names != nil {
+			result.adapter = names.adapter()
 		}
 		result.SupportsEditing = vision.patch && vision.merger
 		result.Compatibility = "supported"
@@ -320,6 +341,9 @@ func inspectModelHeader(f *os.File, info os.FileInfo, result LocalInspection) (L
 		return result, nil
 	}
 	result.Format = "safetensors"
+	if role == "diffusion_model" {
+		result.adapter = safetensorsReferenceAdapter(tensors)
+	}
 	result.SupportsEditing = vision.patch && vision.merger
 	for _, name := range []string{"FP8", "INT8 ConvRot", "INT8 tensorwise"} {
 		if formats[name] {

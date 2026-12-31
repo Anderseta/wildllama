@@ -53,6 +53,23 @@ func managedLoRADigest(modelsDir, path string) string {
 	return strings.ToLower(id)
 }
 
+// Only expose names chosen by the installer in the native prompt and output
+// metadata. Imported paths keep their private, tag-safe job aliases.
+func installedLoRAName(modelsDir, path string) bool {
+	if managedLoRADigest(modelsDir, path) != "" {
+		return true
+	}
+	if !filepath.IsAbs(modelsDir) || !filepath.IsAbs(path) {
+		return false
+	}
+	for _, c := range conditioningComponents() {
+		if c.Role == "lora" && sameComponentPath(path, filepath.Join(modelsDir, c.Path)) {
+			return true
+		}
+	}
+	return false
+}
+
 // Creating and removing a job hard link changes the original adapter's NTFS
 // change time. The next prompt-cache check would rehash every weight. Use the
 // installed name only when we can pin that exact file against edits and removal.
@@ -72,7 +89,7 @@ func prepareRunnerLoRAs(ctx context.Context, loras []LoRA, modelsDir, jobDir str
 		}
 		selected = &loras[i]
 	}
-	if selected != nil && managedLoRADigest(modelsDir, selected.Path) != "" {
+	if selected != nil && installedLoRAName(modelsDir, selected.Path) {
 		if pin := pinRunnerFile(selected.Path); pin != nil {
 			return "\n<lora:" + filepath.Base(selected.Path) + ":" + strconv.FormatFloat(selected.Scale, 'g', -1, 64) + ">", pin, nil
 		}

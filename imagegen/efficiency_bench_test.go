@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func BenchmarkReferenceAdapterAcrossRuns(b *testing.B) {
+func referenceBenchmarkModels(b *testing.B) (safe, gguf string) {
 	const count = 2048
 	names := make([]string, count)
 	tensors := make([]fixtureTensor, count)
@@ -19,9 +19,14 @@ func BenchmarkReferenceAdapterAcrossRuns(b *testing.B) {
 		names[i] = fmt.Sprintf("model.diffusion_model.transformer_blocks.%d.attn.to_q.weight", i)
 		tensors[i] = fixtureTensor{names[i], "F32", []int64{1}, make([]byte, 4)}
 	}
-	safe := filepath.Join(b.TempDir(), "model.safetensors")
+	safe = filepath.Join(b.TempDir(), "model.safetensors")
 	writeSafeFixture(b, safe, tensors)
-	gguf, _ := writeGGUFTensorFixture(b, append(names, "video_patch_proj.weight", "condition_proj.weight"))
+	gguf, _ = writeGGUFTensorFixture(b, append(names, "video_patch_proj.weight", "condition_proj.weight"))
+	return safe, gguf
+}
+
+func BenchmarkReferenceAdapterAcrossRuns(b *testing.B) {
+	safe, gguf := referenceBenchmarkModels(b)
 	// The NTFS change-time guard conservatively bypasses very recent files.
 	time.Sleep(1100 * time.Millisecond)
 	for _, tc := range []struct{ format, path, want string }{
@@ -34,6 +39,44 @@ func BenchmarkReferenceAdapterAcrossRuns(b *testing.B) {
 				if got != tc.want {
 					b.Fatal(got)
 				}
+			}
+		})
+	}
+}
+
+// Rotate through more diffusion models than the small uninspected-file
+// probe cache holds. A catalog inspection has already validated each header.
+func BenchmarkReferenceAfterInspection(b *testing.B) {
+	safe, gguf := referenceBenchmarkModels(b)
+	for _, tc := range []struct{ format, path, want string }{
+		{"safetensors", safe, "<image1>"}, {"GGUF", gguf, "<Picture 1>"},
+	} {
+		b.Run(tc.format, func(b *testing.B) {
+			data, err := os.ReadFile(tc.path)
+			if err != nil {
+				b.Fatal(err)
+			}
+			paths := make([]string, len(referenceProbes.recent)+1)
+			for i := range paths {
+				paths[i] = filepath.Join(b.TempDir(), filepath.Base(tc.path))
+				putModel(b, paths[i], data)
+			}
+			time.Sleep(1100 * time.Millisecond)
+			for _, path := range paths {
+				got, err := InspectLocalComponent(path, "diffusion_model")
+				if err != nil || got.Compatibility != "supported" {
+					b.Fatal(got, err)
+				}
+			}
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				p := Profile{DiffusionModel: paths[i]}
+				got, _ := p.withReferenceProbe().runnerReferencePrompts(1, "<image1>", "")
+				if got != tc.want {
+					b.Fatal(got)
+				}
+				i = (i + 1) % len(paths)
 			}
 		})
 	}

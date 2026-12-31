@@ -20,10 +20,12 @@ type tensorDescriptor struct {
 }
 
 func TestInspectionCacheFullLibraryAndEviction(t *testing.T) {
-	cache := inspectionCache{entries: make(map[inspectionKey]LocalInspection)}
+	cache := inspectionCache{entries: make(map[inspectionKey]inspectedComponent)}
+	first := inspectedComponent{LocalInspection: LocalInspection{Size: 16}}
+	second := inspectedComponent{LocalInspection: LocalInspection{Size: 32}}
 	key := func(i int) inspectionKey { return inspectionKey{path: strconv.Itoa(i), role: "lora", stamp: "stable"} }
 	for i := range maxLoRALibraryEntries {
-		cache.remember(key(i), LocalInspection{Size: 16})
+		cache.remember(key(i), first)
 	}
 	for i := range maxLoRALibraryEntries {
 		if cache.entries[key(i)].Size != 16 {
@@ -33,8 +35,8 @@ func TestInspectionCacheFullLibraryAndEviction(t *testing.T) {
 	// Repeated hits must not occupy more slots. Exercise two wraps.
 	total := 3*maxCachedInspections + 7
 	for i := range total {
-		cache.remember(key(i), LocalInspection{Size: 16})
-		cache.remember(key(i), LocalInspection{Size: 32})
+		cache.remember(key(i), first)
+		cache.remember(key(i), second)
 	}
 	if len(cache.entries) != maxCachedInspections || len(cache.order) != maxCachedInspections {
 		t.Fatal("inspection cache exceeded its bound")
