@@ -135,7 +135,7 @@ func readGGUFMetadata(digest string) (ggufMetadata, error) {
 	}
 	// Normalize new values exactly as on a cache hit. Publish the same
 	// validated bytes without sorting and encoding the entire map again.
-	md, err := decodeGGUFMetadata(data)
+	md, err := recentGGUFMetadata.decode(data)
 	if err != nil {
 		return ggufMetadata{}, err
 	}
@@ -153,7 +153,7 @@ func loadGGUFMetadata(path string) (ggufMetadata, bool) {
 		return ggufMetadata{}, false
 	}
 
-	md, err := decodeGGUFMetadata(data)
+	md, err := recentGGUFMetadata.decode(data)
 	if err != nil {
 		slog.Debug("ignoring unusable gguf metadata file", "path", path, "error", err)
 		return ggufMetadata{}, false

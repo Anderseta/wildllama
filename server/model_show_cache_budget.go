@@ -13,6 +13,13 @@ func modelShowResponseBytes(response *api.ShowResponse, limit int) (int, bool) {
 	if response == nil || limit <= 0 {
 		return 0, false
 	}
+	return metadataValueBytes(response, limit)
+}
+
+func metadataValueBytes(response any, limit int) (int, bool) {
+	if limit <= 0 {
+		return 0, false
+	}
 	remaining := uint64(limit)
 	var visit func(reflect.Value, int) bool
 	add := func(size uint64) bool {
