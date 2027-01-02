@@ -6,15 +6,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
 // Borrow a long JSON-safe span directly from an immutable prompt. Template
 // delimiters, quotes and line breaks near either end are encoded separately.
-// Leave arbitrary code, malformed UTF-8 and JS line separators to encoding/json.
+// For code that needs escaping throughout, encode the full text in the
+// final frame instead of copying it through an intermediate JSON buffer.
 type nativePromptSpan struct {
 	before, raw, after string
 }
+
+func (p nativePromptSpan) active() bool { return p.raw != "" || p.before != "" }
 
 func borrowNativePrompt(input any) nativePromptSpan {
 	text, ok := input.(string)
@@ -34,7 +38,7 @@ func borrowNativePrompt(input any) nativePromptSpan {
 	}
 	raw := text[lo:hi]
 	if !nativePlainText(raw) {
-		return nativePromptSpan{}
+		return nativePromptSpan{before: text}
 	}
 	return nativePromptSpan{text[:lo], raw, text[hi:]}
 }
@@ -53,6 +57,18 @@ func (p nativePromptSpan) frame(options []byte, field string) (nativeCompletionB
 	if !ok {
 		return nativeCompletionBody{}, fmt.Errorf("missing native prompt field %s", field)
 	}
+	if p.raw == "" {
+		// Each ordinary line break, tab, quote or backslash expands by
+		// one byte. Less common controls can still grow the slice.
+		text := p.before
+		extra := strings.Count(text, "\n") + strings.Count(text, "\r") + strings.Count(text, "\t") +
+			strings.Count(text, `"`) + strings.Count(text, `\`)
+		frame := make([]byte, 0, len(options)+len(text)+extra)
+		frame = append(frame, head...)
+		frame = append(frame, field[:len(field)-2]...)
+		frame = appendNativeText(frame, text)
+		return nativeCompletionBody{head: append(frame, tail...)}, nil
+	}
 	start := make([]byte, 0, len(head)+len(field)+len(p.before)+32)
 	start = append(start, head...)
 	start = append(start, field[:len(field)-2]...)
@@ -70,6 +86,58 @@ func (s *llamaServerRunner) TokenCount(ctx context.Context, text string) (int, e
 // can supply a BOS that /completion will strip before adding special tokens.
 func (s *llamaServerRunner) CompletionTokenCount(ctx context.Context, prompt, leadingBOS string) (int, error) {
 	return s.tokenCount(ctx, s.completionPrompt(prompt, leadingBOS), true)
+}
+
+func (s *llamaServerRunner) needsCompletionTokens(prompt string, noShift, truncate bool) bool {
+	return noShift || (truncate && s.options.NumCtx > 1 && len(prompt) >= s.options.NumCtx)
+}
+
+// PreparedCompletionPrompt transfers an owned /tokenize reply exactly once.
+// Truncation and forwarding can both rewrite its bytes. Even copied requests
+// and retries must never see a reply that another submission already took.
+type PreparedCompletionPrompt struct {
+	owner *llamaServerRunner
+	text  string
+	reply atomic.Pointer[nativeTokenReply]
+}
+
+// PrepareCompletionPrompt sizes the full, locally rendered history. Only ask
+// for IDs when submission would otherwise request them immediately afterwards.
+// Oversized histories and subsequent truncation probes stay count-only.
+func (s *llamaServerRunner) PrepareCompletionPrompt(ctx context.Context, prompt, leadingBOS string, shift bool) (int, *PreparedCompletionPrompt, error) {
+	text := s.completionPrompt(prompt, leadingBOS)
+	// Five bytes per position is a transfer heuristic only. Admission always
+	// uses the exact count returned by the model's tokenizer.
+	if !s.needsCompletionTokens(text, s.requestDisablesShift(shift), true) ||
+		len(text) > 1<<20 || (len(text)+4)/5 > s.options.NumCtx {
+		n, err := s.tokenCount(ctx, text, true)
+		return n, nil, err
+	}
+	reply, err := s.completionTokens(ctx, text, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	prepared := &PreparedCompletionPrompt{owner: s, text: text}
+	prepared.reply.Store(&reply)
+	return reply.count, prepared, nil
+}
+
+func (s *llamaServerRunner) completionTokens(ctx context.Context, text string, prepared *PreparedCompletionPrompt) (nativeTokenReply, error) {
+	if prepared != nil && prepared.owner == s && prepared.text == text {
+		if reply := prepared.reply.Swap(nil); reply != nil {
+			return *reply, nil
+		}
+	}
+	resp, err := s.requestTokens(ctx, text, true, false)
+	if err != nil {
+		return nativeTokenReply{}, err
+	}
+	// The compact token envelope is edited in place at submission.
+	body, err := readNativeResponse(ctx, resp)
+	if err != nil {
+		return nativeTokenReply{}, err
+	}
+	return parseTokenizeResponse(body, true)
 }
 
 func (s *llamaServerRunner) tokenCount(ctx context.Context, text string, addSpecial bool) (int, error) {

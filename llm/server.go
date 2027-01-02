@@ -243,6 +243,8 @@ type CompletionRequest struct {
 	Format  json.RawMessage
 	Media   []MediaData
 	Options *api.Options
+	// PreparedPrompt belongs to a single, text-only history sizing pass.
+	PreparedPrompt *PreparedCompletionPrompt
 
 	Shift           bool
 	Truncate        bool

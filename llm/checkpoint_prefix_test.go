@@ -133,19 +133,21 @@ func BenchmarkCheckpointTokenPrefix(b *testing.B) {
 }
 
 func TestCheckpointUsesPreparedWireTokens(t *testing.T) {
+	const key = "checkpoint-key-1234"
 	// A prepared ChatRequest no longer owns its messages, tool schema or template parameters.
 	wire := []byte(`{"messages":[{"role":"user","content":"edited"}],"tools":[{"type":"function"}],"count_tokens":true}`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil || !bytes.Equal(body, wire) || r.URL.Path != "/apply-template" ||
-			r.Header.Get("X-WildLlama-Checkpoint-Tokens") != "1" || r.Header.Get(preparedChatHeader) != "" {
+			r.Header.Get("X-WildLlama-Checkpoint-Tokens") != "1" || r.Header.Get(preparedChatHeader) != key ||
+			r.Header.Get("X-Wildllama-Chat-Token-Limit") != "" {
 			t.Errorf("incorrect checkpoint template request: %s", body)
 		}
 		fmt.Fprint(w, `{"tokens":[1,2,3]}`)
 	}))
 	defer server.Close()
 	runner := llamaServerRunner{port: server.Listener.Addr().(*net.TCPAddr).Port}
-	tokens, err := runner.checkpointPromptTokens(context.Background(), nativeChatWire{wire})
+	tokens, err := runner.checkpointPromptTokens(context.Background(), nativeChatWire{wire}, key)
 	if err != nil || len(tokens) != 3 || tokens[2] != 3 {
 		t.Fatal(tokens, err)
 	}
@@ -170,7 +172,8 @@ func TestCheckpointUsesCappedChatBody(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, err := io.ReadAll(r.Body)
-		if err != nil || !bytes.Equal(got, want.Bytes()) || r.ContentLength != int64(want.Len()) || len(r.TransferEncoding) != 0 {
+		if err != nil || !bytes.Equal(got, want.Bytes()) || r.ContentLength != int64(want.Len()) || len(r.TransferEncoding) != 0 ||
+			r.Header.Get(preparedChatHeader) != "" {
 			t.Errorf("checkpoint body changed across HTTP, length=%d read=%d error=%v", r.ContentLength, len(got), err)
 		}
 		fmt.Fprint(w, `{"tokens":[1,2,3]}`)
@@ -178,7 +181,7 @@ func TestCheckpointUsesCappedChatBody(t *testing.T) {
 	defer srv.Close()
 	runner.port = srv.Listener.Addr().(*net.TCPAddr).Port
 	for range 2 {
-		tokens, err := runner.checkpointPromptTokens(t.Context(), wire)
+		tokens, err := runner.checkpointPromptTokens(t.Context(), wire, "")
 		if err != nil || len(tokens) != 3 {
 			t.Fatal(tokens, err)
 		}
@@ -199,7 +202,7 @@ func BenchmarkCheckpointPromptReply(b *testing.B) {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				tokens, err := runner.checkpointPromptTokens(b.Context(), nativeChatWire{[]byte("{}")})
+				tokens, err := runner.checkpointPromptTokens(b.Context(), nativeChatWire{[]byte("{}")}, "")
 				if err != nil || len(tokens) != count || tokens[count-1] != ids[count-1] {
 					b.Fatal(len(tokens), err)
 				}

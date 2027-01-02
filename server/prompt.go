@@ -16,6 +16,33 @@ import (
 
 type tokenCountFunc func(context.Context, string) (int, error)
 
+type completionSizing struct {
+	prepared *llm.PreparedCompletionPrompt
+}
+
+// The first candidate is always the complete history. Once it doesn't fit,
+// discard its IDs and keep the cheaper count-only path for all shorter probes.
+func (p *completionSizing) counter(r llm.LlamaServer, leadingBOS string, messages []api.Message, shift, prepare bool) tokenCountFunc {
+	count := completionTokenCounter(r, leadingBOS)
+	preparer, ok := r.(interface {
+		PrepareCompletionPrompt(context.Context, string, string, bool) (int, *llm.PreparedCompletionPrompt, error)
+	})
+	if !ok || !prepare || countChatImages(messages) != 0 {
+		return count
+	}
+	first := true
+	return func(ctx context.Context, prompt string) (int, error) {
+		if !first {
+			p.prepared = nil
+			return count(ctx, prompt)
+		}
+		first = false
+		n, prepared, err := preparer.PrepareCompletionPrompt(ctx, prompt, leadingBOS, shift)
+		p.prepared = prepared
+		return n, err
+	}
+}
+
 func completionTokenCounter(r llm.LlamaServer, leadingBOS string) tokenCountFunc {
 	if counter, ok := r.(interface {
 		CompletionTokenCount(context.Context, string, string) (int, error)

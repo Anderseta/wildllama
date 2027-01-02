@@ -2,8 +2,10 @@ package llm
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math/bits"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -136,32 +138,100 @@ func appendNativeCalls(dst []byte, calls []api.ToolCall, arguments []string) []b
 // Match encoding/json with HTML escaping disabled. Leave uncommon controls,
 // invalid UTF-8 and JavaScript line separators to the standard encoder.
 func appendNativeText(dst []byte, s string) []byte {
+	// Skip ordinary ASCII in blocks, keeping the scalar encoder for short
+	// fields, dense escapes and runs of multibyte characters.
+	if len(s) >= 16 {
+		if b, ok := appendNativeBlocks(dst, s); ok {
+			return b
+		}
+	}
+	return appendNativeScalar(dst, s)
+}
+
+var nativeShortEscape = [128]byte{'"': '"', '\\': '\\', '\n': 'n', '\r': 'r', '\t': 't', '\b': 'b', '\f': 'f'}
+
+func appendNativeScalar(dst []byte, s string) []byte {
 	original := len(dst)
 	dst = append(dst, '"')
 	start := 0
 	for i, r := range s {
-		if r >= ' ' && r != '"' && r != '\\' && r != utf8.RuneError && r != '\u2028' && r != '\u2029' {
+		if uint32(r) < utf8.RuneSelf {
+			if escape := nativeShortEscape[r]; escape != 0 {
+				dst = append(dst, s[start:i]...)
+				dst = append(dst, '\\', escape)
+				start = i + 1
+				continue
+			}
+			if r >= ' ' {
+				continue
+			}
+		} else if r != utf8.RuneError && r != '\u2028' && r != '\u2029' {
 			continue
 		}
-		dst = append(dst, s[start:i]...)
-		switch r {
-		case '"', '\\':
-			dst = append(dst, '\\', byte(r))
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		default:
-			b := bytes.NewBuffer(dst[:original])
-			enc := json.NewEncoder(b)
-			enc.SetEscapeHTML(false)
-			_ = enc.Encode(s) // a string and an in-memory buffer cannot fail
-			return b.Bytes()[:b.Len()-1]
-		}
-		start = i + 1
+		b := bytes.NewBuffer(dst[:original])
+		enc := json.NewEncoder(b)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(s) // a string and an in-memory buffer cannot fail
+		return b.Bytes()[:b.Len()-1]
 	}
 	dst = append(dst, s[start:]...)
 	return append(dst, '"')
+}
+
+// Most bytes in source files are unescaped ASCII. Skip eight at once,
+// stopping on quotes, backslashes, controls or non-ASCII. A subtract can
+// borrow from another byte only after the first special character.
+func appendNativeBlocks(dst []byte, s string) ([]byte, bool) {
+	const high = 0x8080808080808080
+	const one = 0x0101010101010101
+	dst = append(dst, '"')
+	start, i, special := 0, 0, 0
+	for i < len(s) {
+		for len(s)-i >= 8 {
+			x := binary.LittleEndian.Uint64([]byte(s[i : i+8]))
+			mask := (x | (x - 0x20*one) | ((x ^ (one * '"')) - one) | ((x ^ (one * '\\')) - one)) & high
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) / 8
+				break
+			}
+			i += 8
+		}
+		if i == len(s) {
+			break
+		}
+		special++
+		// Stop probing blocks if the first sixteen matches averaged
+		// fewer than five bytes apart. Escaped JSON and dense UTF-8
+		// are cheaper to check in one scalar pass.
+		if special == 16 && i < 80 {
+			if start == 0 && nativePlainText(s) {
+				dst = append(dst, s...)
+				return append(dst, '"'), true
+			}
+			return nil, false
+		}
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			r, n := utf8.DecodeRuneInString(s[i:])
+			if r != utf8.RuneError && r != '\u2028' && r != '\u2029' {
+				i += n
+				continue
+			}
+			return nil, false
+		}
+		escape := nativeShortEscape[c]
+		if escape == 0 {
+			if c < ' ' {
+				return nil, false
+			}
+			i++
+			continue
+		}
+		dst = append(dst, s[start:i]...)
+		dst = append(dst, '\\', escape)
+		i++
+		start = i
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"'), true
 }

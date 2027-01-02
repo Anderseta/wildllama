@@ -1,0 +1,976 @@
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 6b13fd5..bdd92af 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -8,12 +8,14 @@
+ #include "base64.hpp"
+ 
+ #include "server-common.h"
++#include "server-prefix-index.h"
+ 
+ #include <filesystem>
+ #include <random>
+ #include <sstream>
+ #include <fstream>
+ #include <limits>
++#include <numeric>
+ #include <cstring>
+ #include <type_traits>
+ #include <chrono>
+@@ -835,16 +837,8 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
+ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
+     const size_t max_idx = std::min(tokens.size(), b.tokens.size());
+ 
+-    if (!has_mtmd) {
+-        for (size_t i = 0; i < max_idx; ++i) {
+-            if (tokens[i] == b.tokens[i]) {
+-                continue;
+-            }
+-
+-            return i;
+-        }
+-
+-        return max_idx;
++    if (!has_media() && !b.has_media()) {
++        return server_text_prefix(tokens.data(), b.tokens.data(), 0, max_idx);
+     }
+ 
+     for (size_t i = 0; i < max_idx; ++i) {
+@@ -1372,7 +1366,8 @@ json oaicompat_chat_params_parse(
+ {
+     json llama_params;
+ 
+-    auto tools = json_value(body, "tools", json());
++    const json no_tools;
++    const auto & tools = body.contains("tools") ? body.at("tools") : no_tools;
+     auto has_tools = tools.is_array() && !tools.empty();
+     auto stream = json_value(body, "stream", false);
+     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
+@@ -1564,6 +1559,12 @@ json oaicompat_chat_params_parse(
+     // This allows user to use llama.cpp-specific params like "mirostat", ... via OAI endpoint.
+     // See "launch_slot_with_task()" for a complete list of params supported by llama.cpp
+     for (const auto & item : body.items()) {
++        // The template and session have consumed these trees. The task only
++        // needs the rendered prompt and sampler options. Do not keep copies
++        // of a long conversation or tool schemas in the preparation queue.
++        if (item.key() == "messages" || item.key() == "tools" || item.key() == "chat_template_kwargs") {
++            continue;
++        }
+         // Exception: if "n_predict" is present, we overwrite the value specified earlier by "max_tokens"
+         if (!llama_params.contains(item.key()) || item.key() == "n_predict") {
+             llama_params[item.key()] = item.value();
+@@ -1681,13 +1682,52 @@ json format_response_rerank(
+ //
+ 
+ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top, llama_token selected, float & selected_prob) {
+-    std::vector<llama_token_data> cur;
+-
+     const auto * logits = llama_get_logits_ith(ctx, idx);
+     const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx, idx);
+ 
+     const int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
++    return server_token_probabilities(logits, sampled_ids, n_logits, n_top, selected, selected_prob);
++}
++
++std::vector<llama_token_data> server_token_probabilities(const float * logits, const llama_token * sampled_ids,
++        int n_logits, size_t n_top, llama_token selected, float & selected_prob) {
++    if (n_logits <= 0) {
++        return {};
++    }
++    if (n_logits >= 65536 && n_top > 0 && n_top <= 128) {
++        // Preserve the partial-sort permutation (including ties) and FP32
++        // reduction order. Only top-k and the selected token need scores.
++        // The full row is borrowed and never rearranged in place.
++        std::vector<int32_t> order(n_logits);
++        std::iota(order.begin(), order.end(), 0);
++        std::partial_sort(order.begin(), order.begin() + n_top, order.end(), [logits](int32_t a, int32_t b) {
++            return logits[a] > logits[b];
++        });
++        const float max_l = logits[order.front()];
++        float sum = 0.0f;
++        for (const auto i : order) {
++            sum += expf(logits[i] - max_l);
++        }
++        const auto token = [sampled_ids](int32_t i) { return sampled_ids ? sampled_ids[i] : i; };
++        const auto probability = [&](int32_t i) { return expf(logits[i] - max_l) / sum; };
++        if (!sampled_ids && selected >= 0 && selected < n_logits) {
++            selected_prob = probability(selected);
++        } else if (sampled_ids) {
++            const auto chosen = std::find_if(order.begin(), order.end(), [&](int32_t i) { return token(i) == selected; });
++            if (chosen != order.end()) {
++                selected_prob = probability(*chosen);
++            }
++        }
++        std::vector<llama_token_data> top;
++        top.reserve(n_top);
++        for (size_t j = 0; j < n_top; ++j) {
++            const auto i = order[j];
++            top.push_back({token(i), logits[i], probability(i)});
++        }
++        return top;
++    }
+ 
++    std::vector<llama_token_data> cur;
+     cur.resize(n_logits);
+     if (sampled_ids) {
+         for (int i = 0; i < n_logits; i++) {
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 6df6f1a..5cec902 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -690,6 +690,8 @@ struct server_metrics {
+ //
+ 
+ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top, llama_token selected, float & selected_prob);
++std::vector<llama_token_data> server_token_probabilities(const float * logits, const llama_token * ids,
++        int count, size_t n_top, llama_token selected, float & selected_prob);
+ 
+ std::string safe_json_to_str(const json & data);
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 353bbb6..1f572bf 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -682,14 +682,14 @@ struct server_slot {
+         return task && task->params.sampling.temp > 0.0f;
+     }
+ 
+-    void add_token(const completion_token_output & token) {
++    void add_token(completion_token_output & token) {
+         if (!is_processing()) {
+             SLT_WRN(*this, "%s", "slot is not processing\n");
+             return;
+         }
+ 
+         if (!task->params.stream && task->params.sampling.n_probs > 0) {
+-            generated_token_probs.push_back(token);
++            generated_token_probs.push_back(token.take_probabilities());
+         }
+     }
+ 
+@@ -2390,7 +2390,7 @@ private:
+             slot.i_batch = -1;
+             slot.stats.update_prompt_start();
+             slot.state = SLOT_STATE_GENERATING;
+-            send_partial_response(slot, {}, 0, false, true);
++            send_partial_response(slot, nullptr, 0, false, true);
+         }
+ 
+         // reset server kill-switch counter
+@@ -2400,7 +2400,7 @@ private:
+         return true;
+     }
+ 
+-    bool process_token(const completion_token_output & result, server_slot & slot, size_t * deferred_bytes = nullptr,
++    bool process_token(completion_token_output & result, server_slot & slot, size_t * deferred_bytes = nullptr,
+             bool * deferred_stop_stats = nullptr, std::vector<server_task_result_ptr> * ready = nullptr) {
+         if (deferred_bytes) { *deferred_bytes = std::string::npos; }
+         if (deferred_stop_stats) { *deferred_stop_stats = false; }
+@@ -2451,7 +2451,7 @@ private:
+                     *deferred_bytes = visible_size;
+                     if (deferred_stop_stats) { *deferred_stop_stats = slot.stop != STOP_TYPE_NONE; }
+                 }
+-                else { send_partial_response(slot, result, visible_size, false, false, false, nullptr, ready); }
++                else { send_partial_response(slot, &result, visible_size, false, false, false, nullptr, ready); }
+             }
+         }
+ 
+@@ -2613,7 +2613,7 @@ private:
+         queue_results.send(std::move(res));
+     }
+ 
+-    void send_partial_response(server_slot & slot, const completion_token_output & tkn, size_t visible_size, bool is_progress, bool is_begin = false,
++    void send_partial_response(server_slot & slot, completion_token_output * tkn, size_t visible_size, bool is_progress, bool is_begin = false,
+             bool before_stop_checks = false, const server_response_overlap::entry * staged = nullptr,
+             std::vector<server_task_result_ptr> * ready = nullptr) {
+         auto res = std::make_unique<server_task_result_cmpl_partial>();
+@@ -2634,7 +2634,12 @@ private:
+         } else {
+             res->content = slot.generated.substr(staged ? staged->offset : slot.n_sent_text - visible_size,
+                     staged ? staged->size : visible_size);
+-            res->tokens.assign(1, tkn.tok);
++            // Only native JSON, verbose projections and explicit token
++            // consumers need a token vector for each partial response.
++            const auto & p = slot.task->params;
++            if (p.res_type == TASK_RESPONSE_TYPE_NONE || p.verbose || p.return_tokens) {
++                res->tokens.assign(1, tkn ? tkn->tok : 0);
++            }
+         }
+ 
+         res->n_decoded             = staged ? staged->decoded : slot.stats.n_gen;
+@@ -2648,8 +2653,8 @@ private:
+         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+ 
+         // populate res.probs_output
+-        if (slot.task->params.sampling.n_probs > 0) {
+-            res->prob_output = tkn; // copy the token probs
++        if (tkn && slot.task->params.sampling.n_probs > 0) {
++            res->prob_output = tkn->take_probabilities();
+         }
+ 
+         // populate timings if this is final response or timings_per_token is enabled
+@@ -4032,7 +4037,7 @@ private:
+                 }
+                 completion_token_output token;
+                 token.tok = saved.token;
+-                send_partial_response(*slot, token, saved.size, false, false, true, &saved,
++                send_partial_response(*slot, &token, saved.size, false, false, true, &saved,
+                         batch_send ? &ready : nullptr);
+             });
+         } catch (...) {
+@@ -4043,14 +4048,14 @@ private:
+         queue_results.send_batch(ready);
+     }
+ 
+-    void stage_response_overlap(server_slot & slot, const completion_token_output & token, size_t visible_size) {
++    void stage_response_overlap(server_slot & slot, completion_token_output & token, size_t visible_size) {
+         const server_response_overlap::entry entry{slot.id, slot.task->id, token.tok,
+             slot.n_sent_text-visible_size, visible_size, int64_t(slot.stats.n_gen)};
+         if (!response_overlap.add(entry)) {
+             flush_response_overlap();
+             // Capacity pressure publishes normally; it never drops text or
+             // grows an unbounded queue to wait for a speculative submission.
+-            send_partial_response(slot, token, visible_size, false, false, true);
++            send_partial_response(slot, &token, visible_size, false, false, true);
+         }
+     }
+ 
+@@ -5269,10 +5274,10 @@ private:
+                         if (slot.task->params.stream) {
+                             if (slot.task->params.return_progress) {
+                                 // send initial 0% progress update if needed
+-                                send_partial_response(slot, {}, 0, true);
++                                send_partial_response(slot, nullptr, 0, true);
+                             } else {
+                                 // otherwise, for streaming without progress, signal HTTP to send the headers (i.e. 200 status)
+-                                send_partial_response(slot, {}, 0, false, true);
++                                send_partial_response(slot, nullptr, 0, false, true);
+                             }
+                         }
+                     } // end of SLOT_STATE_STARTED
+@@ -5883,7 +5888,7 @@ private:
+                 const int64_t processed = slot.prompt.n_tokens();
+                 llama_runtime_activity::phase("prefill", total > 0 ? double(processed)/total : 1, processed, total);
+                 if (slot.task->params.stream && slot.task->params.return_progress) {
+-                    send_partial_response(slot, {}, 0, true);
++                    send_partial_response(slot, nullptr, 0, true);
+                 }
+             }
+ 
+@@ -6008,7 +6013,7 @@ private:
+                 if (staged_overlap && continues) { stage_response_overlap(slot, result, deferred_bytes); }
+                 else {
+                     if(staged_overlap) {flush_response_overlap();}
+-                    send_partial_response(slot, result, deferred_bytes, false, false, !deferred_stop_stats);
++                    send_partial_response(slot, &result, deferred_bytes, false, false, !deferred_stop_stats);
+                 }
+             }
+             if (!continues) {
+@@ -6203,7 +6208,7 @@ private:
+                         staged_overlap ? &staged_stop : nullptr, batch_stream ? &ready : nullptr);
+                 if (staged_bytes != std::string::npos) {
+                     if (continues) { stage_response_overlap(slot, result, staged_bytes); }
+-                    else { flush_response_overlap(); send_partial_response(slot, result, staged_bytes, false, false, !staged_stop); }
++                    else { flush_response_overlap(); send_partial_response(slot, &result, staged_bytes, false, false, !staged_stop); }
+                 }
+                 if (!continues) {
+                     queue_results.send_batch(ready);
+@@ -6522,15 +6527,53 @@ std::string prepared_chat_key(const server_http_req & req) {
+     return std::string(key);
+ }
+ 
+-size_t prepared_chat_limit(const server_http_req & req) {
+-    const auto value = prepared_chat_request_header(req, prepared_chat_limit_header);
++size_t prepared_chat_limit(const server_http_req & req, std::string_view name = prepared_chat_limit_header) {
++    const auto value = prepared_chat_request_header(req, name);
+     if (value.empty()) {
+         return 0;
+     }
+     size_t limit = 0;
+     const auto end = value.data() + value.size();
+     const auto parsed = std::from_chars(value.data(), end, limit);
+-    return parsed.ec == std::errc{} && parsed.ptr == end ? std::min(limit, prepared_chat_max_tokens) : 0;
++    return parsed.ec == std::errc{} && parsed.ptr == end ? limit : 0;
++}
++
++// A no-shift request can only choose its final output budget after sizing.
++// Prepare the exact wire representation the Go client will submit. Only
++// n_predict (a sampler option) and count_tokens (a sizing hint) may change.
++// If the layout differs, let the client send the ordinary capped request.
++int prepare_no_shift_chat(const server_http_req & req, size_t count, std::string & wire, json & data) {
++    const auto window = prepared_chat_limit(req, "x-wildllama-chat-no-shift");
++    if (window <= count || window > size_t(std::numeric_limits<int>::max()) ||
++            !data.contains("n_predict") || !data.at("n_predict").is_number_integer()) {
++        return 0;
++    }
++    const int requested = json_value(data, "n_predict", 0);
++    const int capped = int(window - count);
++    if (requested >= 0 && requested <= capped) {
++        return 0;
++    }
++    static constexpr std::string_view sizing = ",\"count_tokens\":true";
++    const auto at = wire.find(sizing);
++    const std::string number = std::to_string(requested);
++    static constexpr std::string_view field = ",\"n_predict\":";
++    const auto n = at == std::string::npos ? at : wire.find(field, at + sizing.size());
++    if (n == std::string::npos || wire.compare(n + field.size(), number.size(), number) != 0 ||
++            wire[n + field.size() + number.size()] != ',') {
++        return 0;
++    }
++    wire.replace(n + field.size(), number.size(), std::to_string(capped));
++    wire.erase(at, sizing.size());
++    // Validate top-level fields too. A similarly named nested tool argument
++    // or template parameter must never redefine the prepared request.
++    const auto check = json::parse(wire);
++    if (check.contains("count_tokens") || json_value(check, "n_predict", 0) != capped) {
++        wire = req.body;
++        return 0;
++    }
++    data.erase("count_tokens");
++    data["n_predict"] = capped;
++    return capped;
+ }
+ } // namespace
+ 
+@@ -7645,6 +7688,37 @@ void server_routes::init_routes() {
+     // same with handle_chat_completions, but without inference part
+     this->post_apply_template = [this](const server_http_req & req) {
+         auto res = create_response();
++        const auto key = prepared_chat_key(req);
++        const auto limit = key.empty() ? 0 : std::min(prepared_chat_limit(req), prepared_chat_max_tokens);
++        const bool checkpoint = !ctx_server.mctx &&
++            prepared_chat_request_header(req, "x-wildllama-checkpoint-tokens") == "1";
++        auto reply_tokens = [&](const llama_tokens & tokens) {
++            res->data = "{\"tokens\":";
++            append_token_ids_json(res->data, tokens);
++            res->data.push_back('}');
++        };
++        if (checkpoint && !limit && !key.empty() && req.body.size() <= prepared_chat_max_bytes) {
++            // A restore is a read, not the single-use submit. Copy only the
++            // bounded ID vector so serialization never blocks other requests.
++            std::optional<llama_tokens> cached;
++            {
++                std::lock_guard<std::mutex> lock(prepared_chat_mutex);
++                const auto now = std::chrono::steady_clock::now();
++                for (const auto & entry : prepared_chats) {
++                    if (entry.key == key && entry.expires > now && entry.body == req.body && entry.inputs.size() == 1) {
++                        if (const auto * text = entry.inputs.front().text_view()) {
++                            cached = *text;
++                        }
++                        break;
++                    }
++                }
++            }
++            if (cached) {
++                reply_tokens(*cached);
++                res->headers[prepared_chat_header] = "inspected";
++                return res;
++            }
++        }
+         std::vector<raw_buffer> files; // dummy, unused
+         common_chat_session session;   // dummy, unused
+         json body = json::parse(req.body);
+@@ -7654,8 +7728,6 @@ void server_routes::init_routes() {
+             meta->chat_params,
+             files,
+             session);
+-        const auto key = prepared_chat_key(req);
+-        const auto limit = key.empty() ? 0 : prepared_chat_limit(req);
+         if (limit && files.empty() && json_value(body, "count_tokens", false)) {
+             std::vector<server_tokens> inputs;
+             const auto & prompt = data.at("prompt").string_ref();
+@@ -7678,15 +7750,19 @@ void server_routes::init_routes() {
+             const bool prepared = count <= limit && !inputs.empty() && !req.should_stop() &&
+                 req.body.size() <= prepared_chat_max_bytes && prompt.size() <= prepared_chat_max_bytes &&
+                 session.grammar().size() <= prepared_chat_max_bytes;
++            json result = {{"token_count", count}, {"prepared", prepared}};
+             if (prepared) {
+-                remember_prepared_chat({key, req.body, {}, std::move(data), std::move(session), std::move(inputs)});
++                std::string wire = req.body;
++                if (const int capped = prepare_no_shift_chat(req, count, wire, data)) {
++                    result["prepared_n_predict"] = capped;
++                }
++                remember_prepared_chat({key, std::move(wire), {}, std::move(data), std::move(session), std::move(inputs)});
+             }
+-            res->ok({{"token_count", count}, {"prepared", prepared}});
++            res->ok(result);
+             return res;
+         }
+-        if (prepared_chat_request_header(req, "x-wildllama-checkpoint-tokens") == "1" &&
+-                files.empty() && ctx_server.mctx == nullptr) {
+-            res->ok({{"tokens", tokenize_mixed(ctx_server.vocab, data.at("prompt"), true, true)}});
++        if (checkpoint && files.empty()) {
++            reply_tokens(tokenize_mixed(ctx_server.vocab, data.at("prompt"), true, true));
+             return res;
+         }
+         json result = {{ "prompt", std::move(data.at("prompt")) }};
+@@ -8576,7 +8652,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+             meta->chat_params,
+             files,
+             session);
+-    json prompt = body_parsed.at("prompt");
++    const auto & prompt = body_parsed.at("prompt");
+     // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
+ 
+     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
+@@ -8585,7 +8661,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+         if (!prompt.is_string()) {
+             throw std::runtime_error("for mtmd, input prompt must be a string.");
+         }
+-        n_tokens = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, true).size();
++        n_tokens = process_mtmd_prompt(ctx_server.mctx, prompt.string_ref(), files, ctx_server.init_opt, true).size();
+     } else {
+         n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
+     }
+diff --git a/tools/server/server-prefix-index.h b/tools/server/server-prefix-index.h
+index 775eee8..eb0c61e 100644
+--- a/tools/server/server-prefix-index.h
++++ b/tools/server/server-prefix-index.h
+@@ -2,9 +2,58 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdint>
++#include <cstring>
+ #include <new>
++#include <type_traits>
+ #include <vector>
+ 
++// Gallop through long text histories, narrowing only the first unequal span.
++// Compare the actual token IDs. No hashes, slicing or extra storage.
++inline size_t server_long_text_prefix(const int32_t * a, const int32_t * b, size_t start, size_t end) {
++    size_t step = 32;
++    while (end - start >= 16) {
++        const size_t count = std::min(end - start, step);
++        if (std::memcmp(a + start, b + start, count * sizeof(*a)) != 0) {
++            end = start + count;
++            while (end - start > 8) {
++                const size_t n = (end - start) / 2;
++                if (std::memcmp(a + start, b + start, n * sizeof(*a)) == 0) {
++                    start += n;
++                } else {
++                    end = start + n;
++                }
++            }
++            break;
++        }
++        start += count;
++        step = std::min<size_t>(step * 2, 4096);
++    }
++    while (start < end && a[start] == b[start]) {
++        ++start;
++    }
++    return start;
++}
++
++template <typename Token>
++inline size_t server_text_prefix(const Token * a, const Token * b, size_t start, size_t end) {
++    if constexpr (std::is_same_v<Token, int32_t>) {
++        if (start < end && end - start >= 8) {
++            // A constant byte count keeps short histories on the inline path.
++            while (end - start >= 8 && std::memcmp(a + start, b + start, 8 * sizeof(Token)) == 0) {
++                start += 8;
++                if (end - start >= 32) {
++                    return server_long_text_prefix(a, b, start, end);
++                }
++            }
++        }
++    }
++    while (start < end && a[start] == b[start]) {
++        ++start;
++    }
++    return start;
++}
++
+ // Exact shared-prefix lookup over immutable, borrowed token spans. Sorted spans
+ // plus adjacent LCP lengths encode a compact radix index without copying a token
+ // or allocating a node per token. Owners must erase a key before moving/freeing
+@@ -34,9 +83,7 @@ class server_prefix_index {
+ 
+     static comparison compare(const Token * tokens, size_t count, const entry & other, size_t start = 0) {
+         const size_t end = std::min(count, other.count);
+-        while (start < end && tokens[start] == other.tokens[start]) {
+-            ++start;
+-        }
++        start = server_text_prefix(tokens, other.tokens, start, end);
+         if (start < end) {
+             return { tokens[start] < other.tokens[start] ? -1 : 1, start };
+         }
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index b0135d3..09d07b8 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -329,7 +329,7 @@ static std::string probability_token_label(const std::string & piece) {
+ json completion_token_output::to_json(bool post_sampling_probs) const {
+     json probs_for_token = json::array();
+     for (const auto & p : probs) {
+-        probs_for_token.push_back(json {
++        probs_for_token.push_back({
+             {"id",      p.tok},
+             {"token",   probability_token_label(p.txt)},
+             {"bytes",   str_to_bytes(p.txt)},
+@@ -342,22 +342,31 @@ json completion_token_output::to_json(bool post_sampling_probs) const {
+     return probs_for_token;
+ }
+ 
++// Build candidates only after the destination row is in place. In particular,
++// streaming a single token should not copy its top-k vector or a nested JSON
++// tree through temporary vectors, choices, and event arrays.
++static void append_probability_row(json & out, const completion_token_output & p, bool post_sampling_probs) {
++    const char * top = post_sampling_probs ? "top_probs" : "top_logprobs";
++    out.push_back({
++        {"id",    p.tok},
++        {"token", probability_token_label(p.text_to_send)},
++        {"bytes", completion_token_output::str_to_bytes(p.text_to_send)},
++        {post_sampling_probs ? "prob" : "logprob",
++            post_sampling_probs ? p.prob : completion_token_output::logarithm(p.prob)},
++    });
++    out.at(out.size() - 1)[top] = p.to_json(post_sampling_probs);
++}
++
++static json single_probability_row(const completion_token_output & p, bool post_sampling_probs) {
++    json out = json::array();
++    append_probability_row(out, p, post_sampling_probs);
++    return out;
++}
++
+ json completion_token_output::probs_vector_to_json(const std::vector<completion_token_output> & probs, bool post_sampling_probs) {
+     json out = json::array();
+     for (const auto & p : probs) {
+-        out.push_back(json {
+-            {"id",           p.tok},
+-            {"token",        probability_token_label(p.text_to_send)},
+-            {"bytes",        str_to_bytes(p.text_to_send)},
+-            {
+-                post_sampling_probs ? "prob" : "logprob",
+-                post_sampling_probs ? p.prob : logarithm(p.prob)
+-            },
+-            {
+-                post_sampling_probs ? "top_probs" : "top_logprobs",
+-                p.to_json(post_sampling_probs)
+-            },
+-        });
++        append_probability_row(out, p, post_sampling_probs);
+     }
+     return out;
+ }
+@@ -434,12 +443,6 @@ json server_task_result_cmpl_final::usage_json_oaicompat() {
+ 
+ json server_task_result_cmpl_final::to_json_oaicompat() {
+     std::time_t t = std::time(0);
+-    json logprobs = json(nullptr); // OAI default to null
+-    if (!stream && probs_output.size() > 0) {
+-        logprobs = json{
+-            {"content", completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs)},
+-        };
+-    }
+     json finish_reason = "length";
+     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+         finish_reason = "stop";
+@@ -449,7 +452,7 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
+             json{
+                 {"text",          content.text},
+                 {"index",         index},
+-                {"logprobs",      logprobs},
++                {"logprobs",      nullptr},
+                 {"finish_reason", finish_reason},
+             }
+         })},
+@@ -461,6 +464,11 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
+         {"id", oaicompat_cmpl_id}
+     };
+ 
++    if (!stream && !probs_output.empty()) {
++        res.at("choices").at(0)["logprobs"]["content"] =
++            completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
++    }
++
+     // extra fields for debugging purposes
+     if (verbose) {
+         res["__verbose"] = to_json_non_oaicompat();
+@@ -491,12 +499,6 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
+         {"message", msg.to_json_oaicompat()},
+     };
+ 
+-    if (!stream && probs_output.size() > 0) {
+-        choice["logprobs"] = json{
+-            {"content", completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs)},
+-        };
+-    }
+-
+     std::time_t t = std::time(0);
+ 
+     json res = json {
+@@ -508,6 +510,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
+         {"usage",              usage_json_oaicompat()},
+         {"id", oaicompat_cmpl_id}
+     };
++    if (!stream && !probs_output.empty()) {
++        res.at("choices").at(0)["logprobs"]["content"] =
++            completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
++    }
+ 
+     // extra fields for debugging purposes
+     if (verbose) {
+@@ -1137,34 +1143,31 @@ json server_task_result_cmpl_partial::to_json_non_oaicompat() {
+         res["prompt_progress"] = progress.to_json();
+     }
+     if (!prob_output.probs.empty()) {
+-        res["completion_probabilities"] = completion_token_output::probs_vector_to_json({prob_output}, post_sampling_probs);
++        res["completion_probabilities"] = single_probability_row(prob_output, post_sampling_probs);
+     }
+     return res;
+ }
+ 
+ json server_task_result_cmpl_partial::to_json_oaicompat() {
+     std::time_t t = std::time(0);
+-    json logprobs = json(nullptr); // OAI default to null
+-    if (prob_output.probs.size() > 0) {
+-        logprobs = json{
+-            {"content", completion_token_output::probs_vector_to_json({prob_output}, post_sampling_probs)},
+-        };
+-    }
+     json res = json {
+-        {"choices",            json::array({
+-            json{
+-                {"text",          content.text},
+-                {"index",         index},
+-                {"logprobs",      logprobs},
+-                {"finish_reason", nullptr},
+-            }
+-        })},
++        {"choices",            json::array()},
+         {"created",            t},
+         {"model",              oaicompat_model},
+         {"system_fingerprint", std::string(llama_build_info())},
+         {"object",             "text_completion"},
+         {"id",                 oaicompat_cmpl_id}
+     };
++    auto & choices = res.at("choices");
++    choices.push_back({
++        {"text",          content.text},
++        {"index",         index},
++        {"logprobs",      nullptr},
++        {"finish_reason", nullptr},
++    });
++    if (!prob_output.probs.empty()) {
++        choices.at(0)["logprobs"]["content"] = single_probability_row(prob_output, post_sampling_probs);
++    }
+ 
+     // extra fields for debugging purposes
+     if (verbose) {
+@@ -1183,24 +1186,19 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
+ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
+     bool first = n_decoded == 1;
+     std::time_t t = std::time(0);
+-    json choices;
+-
+-    std::vector<json> deltas;
+-    auto add_delta = [&](const json & delta) {
++    json deltas = json::array();
++    auto add_delta = [&](json delta) {
+         deltas.push_back({
+-            {"choices", json::array({
+-                json {
+-                    {"finish_reason", nullptr},
+-                    {"index", index},
+-                    {"delta", delta},
+-                },
+-            })},
++            {"choices", json::array()},
+             {"created", t},
+             {"id", oaicompat_cmpl_id},
+             {"model", oaicompat_model},
+             {"system_fingerprint", std::string(llama_build_info())},
+             {"object", "chat.completion.chunk"},
+         });
++        auto & choices = deltas.at(deltas.size() - 1).at("choices");
++        choices.push_back({{"finish_reason", nullptr}, {"index", index}});
++        choices.at(0)["delta"] = std::move(delta);
+     };
+     // We have to send an initial update to conform to openai behavior
+     if (first || is_progress) {
+@@ -1219,13 +1217,12 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
+         add_delta(json::object());
+     }
+     if (!deltas.empty()) {
+-        auto & last_json = deltas[deltas.size() - 1];
++        auto & last_json = deltas.at(deltas.size() - 1);
+         GGML_ASSERT(last_json.at("choices").size() >= 1);
+ 
+         if (prob_output.probs.size() > 0) {
+-            last_json.at("choices").at(0)["logprobs"] = json {
+-                {"content", completion_token_output::probs_vector_to_json({prob_output}, post_sampling_probs)},
+-            };
++            last_json.at("choices").at(0)["logprobs"]["content"] =
++                single_probability_row(prob_output, post_sampling_probs);
+         }
+ 
+         if (stats.is_set()) {
+@@ -1956,11 +1953,11 @@ size_t server_prompt_cache::n_tokens() const {
+ bool server_prompt_cache::prepare_prefix_lengths(const server_tokens & tokens) const {
+     // Tiny caches keep the simpler path. A missing index entry (capacity or
+     // allocation pressure) also preserves the original complete search.
+-    if (tokens.has_mtmd || states.size() < 4 || prefix_index.size() != states.size()) {
++    const auto * text = tokens.text_view();
++    if (!text || states.size() < 4 || prefix_index.size() != states.size()) {
+         return false;
+     }
+-    const auto & text = tokens.get_tokens();
+-    prefix_index.query(text.data(), text.size(), [](server_prompt_cache_state * state, size_t lcp) {
++    prefix_index.query(text->data(), text->size(), [](server_prompt_cache_state * state, size_t lcp) {
+         state->indexed_lcp = lcp;
+     });
+     return true;
+@@ -2075,11 +2072,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         prefix_index.clear();
+     } else {
+         const auto index_state = [&](server_prompt_cache_state & state) {
+-            if (!state.prompt.tokens.has_mtmd) {
+-                const auto & text = state.prompt.tokens.get_tokens();
++            // A projector on the runner does not imply that this particular
++            // prompt has media. Never flatten actual image/audio identities.
++            if (const auto * text = state.prompt.tokens.text_view()) {
+                 // Indexing is optional; failure retains the complete snapshot
+                 // and searches use the original exact linear path.
+-                prefix_index.insert(&state, text.data(), text.size());
++                prefix_index.insert(&state, text->data(), text->size());
+             }
+         };
+         if (states.size() == 4 && prefix_index.size() == 0) {
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 2b01867..0004ca7 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -401,6 +401,12 @@ struct completion_token_output {
+     };
+     std::vector<prob_info> probs;
+ 
++    // The slot may still need the sampled text for indentation and stop
++    // checks. Candidate strings have exactly one consumer.
++    completion_token_output take_probabilities() {
++        return {tok, prob, text_to_send, std::move(probs)};
++    }
++
+     json to_json(bool post_sampling_probs) const;
+ 
+     static json probs_vector_to_json(const std::vector<completion_token_output> & probs, bool post_sampling_probs);
+diff --git a/tools/server/tests/unit/test_template.py b/tools/server/tests/unit/test_template.py
+index bc624b2..ca766c8 100644
+--- a/tools/server/tests/unit/test_template.py
++++ b/tools/server/tests/unit/test_template.py
+@@ -162,6 +162,18 @@ def test_prepared_chat_reuses_only_one_exact_request(with_projector: bool):
+     assert counted.status_code == 200
+     assert counted.body == {"token_count": baseline.body["usage"]["prompt_tokens"], "prepared": True}
+ 
++    if not with_projector:
++        inspect = {**key, "X-Wildllama-Checkpoint-Tokens": "1"}
++        for probe in [body, {**body, "seed": 43}]:
++            looked_up = server.make_request("POST", "/apply-template", data=probe, headers=inspect)
++            fresh = server.make_request("POST", "/apply-template", data=probe, headers={
++                "X-Wildllama-Checkpoint-Tokens": "1",
++            })
++            assert looked_up.body == fresh.body
++            assert len(fresh.body["tokens"]) == counted.body["token_count"]
++            headers = {k.lower(): v for k, v in looked_up.headers.items()}
++            assert (headers.get("x-wildllama-chat-preparation") == "inspected") == (probe == body)
++
+     changed = server.make_request("POST", "/v1/chat/completions", data={**body, "seed": 43}, headers=key)
+     assert changed.status_code == 200
+     assert "x-wildllama-chat-preparation" not in {k.lower() for k in changed.headers}
+@@ -184,3 +196,36 @@ def test_prepared_chat_reuses_only_one_exact_request(with_projector: bool):
+     assert missed.status_code == 200
+     assert "x-wildllama-chat-preparation" not in {k.lower() for k in missed.headers}
+     assert missed.body["choices"] == baseline.body["choices"]
++
++
++def test_capped_preparation_matches_the_submitted_body():
++    import json
++    import requests
++
++    server.jinja = True
++    server.chat_template_file = '../../../models/templates/Qwen-Qwen3-0.6B.jinja'
++    server.start()
++    body = dict(cache_prompt=False, count_tokens=True, frequency_penalty=0,
++                messages=[dict(role="user", content="Spell árvore")],
++                n_predict=8, presence_penalty=0, seed=42, temperature=0)
++    key = {"X-Wildllama-Chat-Preparation": "PRIVATE_NO_SHIFT_FIXTURE"}
++
++    def post(path, value, headers):
++        response = requests.post(server.make_url(path), data=json.dumps(value, separators=(",", ":")).encode(),
++                                 headers={"Content-Type": "application/json", **headers}, timeout=30)
++        response.raise_for_status()
++        return response.json(), response.headers.get("x-wildllama-chat-preparation")
++
++    original, _ = post("/apply-template", body, {"X-Wildllama-Checkpoint-Tokens": "1"})
++    prepare = {**key, "X-Wildllama-Chat-Token-Limit": "1024",
++               "X-Wildllama-Chat-No-Shift": str(len(original["tokens"]) + 3)}
++    counted, _ = post("/apply-template", body, prepare)
++    assert counted["prepared"] and counted["prepared_n_predict"] == 3
++    capped = {**body, "n_predict": 3}
++    del capped["count_tokens"]
++    for prompt, marker in [(body, None), (capped, "inspected")]:
++        assert post("/apply-template", prompt, {**key, "X-Wildllama-Checkpoint-Tokens": "1"}) == (original, marker)
++    reused, marker = post("/v1/chat/completions", capped, key)
++    direct, miss = post("/v1/chat/completions", capped, key)
++    assert marker == "reused" and miss is None
++    assert reused["usage"] == direct["usage"] and reused["choices"] == direct["choices"]
+diff --git a/tests/test-prompt-prefix-index.cpp b/tests/test-prompt-prefix-index.cpp
+index 76b8202..4bf6861 100644
+--- a/tests/test-prompt-prefix-index.cpp
++++ b/tests/test-prompt-prefix-index.cpp
+@@ -260,8 +260,26 @@ static void benchmark_maintenance() {
+     }
+ }
+ 
++static void prefix_windows() {
++    for (size_t length : {0, 1, 4, 15, 16, 31, 32, 33, 64, 123, 256, 4095, 4096, 4097, 8199, 16384}) {
++        std::vector<int32_t> a(length + 3), b(length + 6);
++        std::iota(a.begin(), a.end(), -218);
++        std::copy(a.begin(), a.end(), b.begin() + 2);
++        const auto prefix = [&](size_t from) {
++            return server_text_prefix(a.data() + 1, b.data() + 3, from, length);
++        };
++        require(prefix(0) == length && prefix(length) == length, "equal range mismatch");
++        for (size_t i = 0; i < length; ++i) {
++            b[3+i] ^= 0x01010101;
++            require(prefix(0) == i && prefix(i/3) == i && prefix(i) == i, "range mismatch");
++            b[3+i] ^= 0x01010101;
++        }
++    }
++}
++
+ int main(int argc, char ** argv) {
+     try {
++        prefix_windows();
+         exhaustive_and_lifetimes();
+         random_branch_updates();
+         allocation_and_bounds();
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index b7d87a2..e500043 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -7,6 +7,8 @@
+ #include "../tools/server/server-schema.h"
+ 
+ #include <cstdlib>
++#include <cmath>
++#include <algorithm>
+ #include <regex>
+ #include <string>
+ #include <thread>
+@@ -683,6 +685,80 @@ static void test_grammar_first_request_contract(testing & t) {
+     t.assert_true("string cannot silently change order",rejected);
+ }
+ 
++static void test_compact_token_probabilities(testing & t) {
++    // Reference the previous full-row representation. The permutation of
++    // the unsorted tail affects the FP32 sum, especially with ties.
++    for (const int n : {65535, 65536, 131072}) {
++        std::vector<float> logits(n);
++        std::vector<llama_token> ids(n);
++        for (int i = 0; i < n; ++i) {
++            logits[i] = float((i * 131 + i / 32) % 739 - 369) / 16.0f;
++            ids[i] = (n - i - 1) / 2;
++        }
++        for (const bool mapped : {false, true}) {
++            for (const int k : {1, 5, 20, 128, 129}) {
++                std::vector<llama_token_data> ref(n);
++                for (int i = 0; i < n; ++i) {
++                    ref[i] = {mapped ? ids[i] : i, logits[i], 0};
++                }
++                std::partial_sort(ref.begin(), ref.begin() + k, ref.end(),
++                        [](const auto & a, const auto & b) { return a.logit > b.logit; });
++                float sum = 0.0f;
++                for (auto & x : ref) {
++                    x.p = expf(x.logit - ref[0].logit);
++                    sum += x.p;
++                }
++                for (const llama_token selected : {ref[0].id, n / 3, -1}) {
++                    float prob = -1.0f;
++                    auto top = server_token_probabilities(logits.data(), mapped ? ids.data() : nullptr, n, k, selected, prob);
++                    auto chosen = std::find_if(ref.begin(), ref.end(), [&](const auto & x) { return x.id == selected; });
++                    t.assert_true("selected probability", prob == (chosen == ref.end() ? -1.0f : chosen->p / sum));
++                    t.assert_true("same ordered top-k and FP32 normalization", top.size() == size_t(k) &&
++                        std::equal(top.begin(), top.end(), ref.begin(), [&](const auto & x, const auto & r) {
++                            return x.id == r.id && x.logit == r.logit && x.p == r.p / sum;
++                        }));
++                }
++            }
++        }
++    }
++}
++
++static void test_stream_probability_rows(testing & t) {
++    for (const bool post : {false, true}) {
++        for (const auto type : {TASK_RESPONSE_TYPE_NONE, TASK_RESPONSE_TYPE_OAI_CHAT, TASK_RESPONSE_TYPE_OAI_CMPL}) {
++            task_result_state state{};
++            server_task_result_cmpl_partial part{};
++            part.res_type = type;
++            part.n_decoded = 2;
++            part.post_sampling_probs = post;
++            auto & p = part.prob_output;
++            p.tok = 42;
++            p.prob = 0.5f;
++            p.text_to_send = "\xe2";
++            p.probs = {{42, "\xe2", 0.5f}, {55, "ação", 0.25f}, {74, "\xa2", 0.0f}};
++            part.update(state);
++            const json wire = part.to_json();
++            const json & rows = type == TASK_RESPONSE_TYPE_NONE ? wire.at("completion_probabilities") :
++                (type == TASK_RESPONSE_TYPE_OAI_CHAT ? wire.at(0) : wire).at("choices").at(0).at("logprobs").at("content");
++            const auto top = post ? "top_probs" : "top_logprobs";
++            const auto key = post ? "prob" : "logprob";
++            const json & row = rows.at(0);
++            t.assert_true("same row for streaming and final", rows == completion_token_output::probs_vector_to_json({p}, post));
++            t.assert_true("one row even before a full character is available", rows.size() == 1 && row.at("id") == 42);
++            t.assert_true("partial bytes survive JSON", row.at("token") == "\\xE2" && row.at("bytes") == json::array({226}));
++            t.assert_true("stable probabilities and order", row.contains(key) && row.at(top).size() == 3 &&
++                          row.at(top).at(1).at("token") == "ação" && row.at(top).at(2).at("bytes") == json::array({162}));
++            t.assert_true("scores encode as valid UTF-8", json::parse(wire.dump()) == wire);
++            const auto * original = p.probs.data();
++            auto saved = p.take_probabilities();
++            p.probs.clear();
++            t.assert_true("ownership transfers once, keeping the text for stop checks",
++                    saved.probs.data() == original && p.text_to_send == "\xe2" &&
++                    completion_token_output::probs_vector_to_json({saved}, post) == rows);
++        }
++    }
++}
++
+ static void test_stream_message_materialization(testing & t) {
+     for (const auto type : {TASK_RESPONSE_TYPE_NONE, TASK_RESPONSE_TYPE_OAI_CMPL,
+                             TASK_RESPONSE_TYPE_OAI_CHAT, TASK_RESPONSE_TYPE_OAI_RESP,
+@@ -773,6 +849,8 @@ int main(int argc, char ** argv) {
+     t.test("prompt_response_materialization", test_prompt_response_materialization);
+ 
+     t.test("stream_message_materialization", test_stream_message_materialization);
++    t.test("stream_probability_rows", test_stream_probability_rows);
++    t.test("compact_token_probabilities", test_compact_token_probabilities);
+     t.test("response_queue_batch", test_response_queue_batch);
+ 
+     return t.summary();
+diff --git a/tests/test-server-prefix-cache.cpp b/tests/test-server-prefix-cache.cpp
+index 3011244..59ef85c 100644
+--- a/tests/test-server-prefix-cache.cpp
++++ b/tests/test-server-prefix-cache.cpp
+@@ -126,8 +126,7 @@ static void selection_and_mutation() {
+ static void fallback_paths() {
+     server_prompt_cache cache(0, 0);
+     for (int i = 0; i < 8; ++i) {
+-        // Media-capable token containers use their original exact comparator.
+-        // Real media IDs and checkpoint serialization are not flattened by the index.
++        // Text-only histories can share the index even with a projector.
+         require(cache.alloc(make_prompt({1, 2, 3, llama_token(i + 10)}, i == 3), make_data(16)),
+                 "mixed cache insertion failed");
+     }
+@@ -137,6 +136,10 @@ static void fallback_paths() {
+             check_selection(cache, live, server_tokens({1, 2, 3, llama_token(i + 10), 22}, media));
+         }
+     }
++    for (const auto & state : cache.states) {
++        require(state.indexed_lcp == state.prompt.tokens.get_common_prefix(server_tokens({1, 2, 3, 17, 22}, true)),
++                "text-only projector index mismatch");
++    }
+     require(!cache.can_save(make_prompt({1, 2, 3}), 1), "fallback containment differs");
+     const size_t before = cache.states.size();
+     require(!cache.alloc(make_prompt({99}), {}), "empty capture published");

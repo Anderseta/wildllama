@@ -405,22 +405,15 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	noShift := s.requestDisablesShift(req.Shift)
 	// The native media processor needs the original placeholders and counts
 	// the projected embeddings itself. A text-only tokenization cannot do that.
-	if len(req.Media) > 0 || (!noShift && (!req.Truncate || s.options.NumCtx <= 1 || len(prompt) < s.options.NumCtx)) {
+	if len(req.Media) > 0 || !s.needsCompletionTokens(prompt, noShift, req.Truncate) {
 		return prompt, nil
 	}
 
-	resp, err := s.requestTokens(ctx, prompt, true, false)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Forwarded completions keep and modify the wire bytes after decoding.
-	// Use owned storage here, unlike counts and materialized ID lists.
-	body, err := readNativeResponse(ctx, resp)
-	if err != nil {
-		return nil, err
-	}
+	reply, err := s.completionTokens(ctx, prompt, req.PreparedPrompt)
 	fullPromptLimit := s.options.NumCtx - 1
-	reply, err := parseTokenizeResponse(body, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2549,11 +2542,12 @@ func (t llamaServerTimings) promptEvalCount() int {
 }
 
 type llamaServerApplyTemplateResponse struct {
-	requestBody []byte            // immutable streaming body used for sizing
-	Prompt      *string           `json:"prompt"`
-	TokenCount  *int              `json:"token_count"`
-	Prepared    bool              `json:"prepared"`
-	Error       *nativeReplyError `json:"error"`
+	requestBody      []byte            // immutable streaming body used for sizing
+	Prompt           *string           `json:"prompt"`
+	TokenCount       *int              `json:"token_count"`
+	Prepared         bool              `json:"prepared"`
+	PreparedNPredict int               `json:"prepared_n_predict"`
+	Error            *nativeReplyError `json:"error"`
 }
 
 type llamaServerTokenProb struct {
@@ -3030,8 +3024,13 @@ func (s *llamaServerRunner) PrepareChatSnapshot(ctx context.Context, req ChatReq
 			return count, nil, nil
 		}
 		if capped != opts.NumPredict {
-			key = "" // the budget differs from the native prepared snapshot
 			body = cappedPreparedBody(response.requestBody, opts.NumPredict, capped)
+			// Older runners prepare the original budget only. A new runner
+			// must acknowledge the exact independently computed cap. Always
+			// send the capped body itself, including on eviction or restart.
+			if body.empty() || response.PreparedNPredict != capped {
+				key = ""
+			}
 			if body.empty() {
 				opts.NumPredict = capped
 				req.Options = opts
@@ -3148,10 +3147,14 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 		return llamaServerApplyTemplateResponse{}, err
 	}
 	data.CountTokens = mode != renderTemplate
-	return s.applyNativeChatTemplate(ctx, data, key, prepareBudget, mode == countTemplateOnly)
+	window := 0
+	if prepare && s.requestDisablesShift(req.Shift) {
+		window = s.options.NumCtx
+	}
+	return s.applyNativeChatTemplate(ctx, data, key, prepareBudget, mode == countTemplateOnly, window)
 }
 
-func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *nativeChatRequest, key string, prepareBudget int, countOnly bool) (llamaServerApplyTemplateResponse, error) {
+func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *nativeChatRequest, key string, prepareBudget int, countOnly bool, window int) (llamaServerApplyTemplateResponse, error) {
 	prepare := prepareBudget > 0 && key != ""
 	body, err := encodeLlamaServerChatRequest(data)
 	if err != nil {
@@ -3166,6 +3169,9 @@ func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *n
 	if prepare {
 		serverReq.Header.Set(preparedChatHeader, key)
 		serverReq.Header.Set("X-Wildllama-Chat-Token-Limit", strconv.Itoa(prepareBudget))
+		if window > 0 {
+			serverReq.Header.Set("X-Wildllama-Chat-No-Shift", strconv.Itoa(window))
+		}
 	}
 
 	memoryVersion := s.status.memoryFailureVersion()
@@ -3316,7 +3322,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		}
 		if noShift {
 			data.CountTokens = true
-			response, err := s.applyNativeChatTemplate(ctx, data, "", 0, true)
+			response, err := s.applyNativeChatTemplate(ctx, data, "", 0, true, 0)
 			if err != nil {
 				return err
 			}
@@ -3348,7 +3354,7 @@ func (s *llamaServerRunner) chat(ctx context.Context, req ChatRequest, fn func(C
 		s.handoffBlocked = true
 	}
 	checkpoint, err := s.beginChatCheckpoint(ctx, req.CheckpointSession, func() ([]int, error) {
-		return s.checkpointPromptTokens(ctx, wire)
+		return s.checkpointPromptTokens(ctx, wire, key)
 	})
 	if err != nil {
 		return err
@@ -4582,7 +4588,7 @@ func encodeNativeCompletion(req llamaServerCompletionRequest) (nativeCompletionB
 	var media [][]byte
 	if compact {
 		req.Prompt = nil
-	} else if span.raw != "" {
+	} else if span.active() {
 		req.Prompt = ""
 	} else {
 		req.Prompt, media = splitNativeMedia(req.Prompt)
@@ -4593,7 +4599,7 @@ func encodeNativeCompletion(req llamaServerCompletionRequest) (nativeCompletionB
 	if err := enc.Encode(req); err != nil {
 		return nativeCompletionBody{}, err
 	}
-	if span.raw != "" {
+	if span.active() {
 		return span.frame(buf.Bytes(), `"prompt":""`)
 	}
 	if compact {
@@ -4644,7 +4650,7 @@ func (s *llamaServerRunner) requestTokens(ctx context.Context, content any, addS
 		return nil, err
 	}
 	span := borrowNativePrompt(content)
-	if span.raw != "" {
+	if span.active() {
 		content = ""
 	}
 	req := struct {
@@ -4663,7 +4669,7 @@ func (s *llamaServerRunner) requestTokens(ctx context.Context, content any, addS
 	}
 
 	var r nativeRequest
-	if span.raw != "" {
+	if span.active() {
 		body, frameErr := span.frame(data.Bytes(), `"content":""`)
 		if frameErr != nil {
 			return nil, frameErr

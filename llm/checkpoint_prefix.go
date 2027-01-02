@@ -15,14 +15,17 @@ import (
 	"sync"
 )
 
-// Prepared submissions retain only their wire body. Render that exact body so
-// tools, thinking settings and truncated messages match the generation request.
-func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire nativeChatWire) ([]int, error) {
+// The runner may inspect a matching preparation without consuming it. Always
+// include the full wire body for older runners, evictions and exact validation.
+func (s *llamaServerRunner) checkpointPromptTokens(ctx context.Context, wire nativeChatWire, key string) ([]int, error) {
 	req, err := s.newChatPost(ctx, "/apply-template", wire)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("X-WildLlama-Checkpoint-Tokens", "1")
+	if key != "" {
+		req.Header.Set(preparedChatHeader, key)
+	}
 	response, err := s.doNative(req)
 	if err != nil {
 		return nil, err

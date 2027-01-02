@@ -306,10 +306,11 @@ func TestNativeChatPreparedBodyMatchesGeneration(t *testing.T) {
 
 func TestNoShiftPreparedSnapshotUsesCountedHistory(t *testing.T) {
 	for _, tc := range []struct {
-		requested, promptTokens, expected int
-		useKey                            bool
-	}{{200, 17, 47, false}, {2, 17, 2, true}, {200, 64, 0, false}} {
-		t.Run(strconv.Itoa(tc.requested)+"-"+strconv.Itoa(tc.promptTokens), func(t *testing.T) {
+		requested, promptTokens, expected, acknowledged int
+		useKey                                          bool
+	}{{200, 17, 47, 0, false}, {2, 17, 2, 0, true}, {200, 64, 0, 0, false},
+		{200, 17, 47, 47, true}, {200, 17, 47, 48, false}} {
+		t.Run(strconv.Itoa(tc.requested)+"-"+strconv.Itoa(tc.promptTokens)+"-"+strconv.Itoa(tc.acknowledged), func(t *testing.T) {
 			const key = "prepared-no-shift"
 			var reqData struct {
 				NPredict int           `json:"n_predict"`
@@ -320,7 +321,14 @@ func TestNoShiftPreparedSnapshotUsesCountedHistory(t *testing.T) {
 				case "/health":
 					io.WriteString(w, `{"status":"ok"}`)
 				case "/apply-template":
-					json.NewEncoder(w).Encode(map[string]any{"token_count": tc.promptTokens, "prepared": true})
+					if r.Header.Get("X-Wildllama-Chat-No-Shift") != "64" {
+						t.Error("missing context limit in preparation")
+					}
+					reply := map[string]any{"token_count": tc.promptTokens, "prepared": true}
+					if tc.acknowledged != 0 {
+						reply["prepared_n_predict"] = tc.acknowledged
+					}
+					json.NewEncoder(w).Encode(reply)
 				case "/v1/chat/completions":
 					if err := json.NewDecoder(r.Body).Decode(&reqData); err != nil {
 						t.Error(err)

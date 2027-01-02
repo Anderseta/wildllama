@@ -626,6 +626,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 
 	prompt := req.Prompt
 	var leadingBOS string
+	var sizing completionSizing
+	shift := resolveContextShift(req.Shift, m)
 	if !req.Raw {
 		tmpl := m.Template
 		if req.Template != "" {
@@ -691,7 +693,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					Format:      req.Format,
 					Options:     opts,
 					Think:       req.Think,
-					Shift:       resolveContextShift(req.Shift, m),
+					Shift:       shift,
 					Logprobs:    req.Logprobs,
 					TopLogprobs: req.TopLogprobs,
 				}, genTruncate, &render)
@@ -730,7 +732,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				}
 			} else {
 				leadingBOS = leadingBOSForModel(m)
-				prompt, media, err = chatPrompt(c.Request.Context(), m, completionTokenCounter(r, leadingBOS), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
+				counter := sizing.counter(r, leadingBOS, values.Messages, shift, genTruncate && !req.DebugRenderOnly && req.Context == nil)
+				prompt, media, err = chatPrompt(c.Request.Context(), m, counter, optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
@@ -811,10 +814,11 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 
 		err := recovery.completion(ctx, &r, llm.CompletionRequest{
 			Prompt:          prompt,
+			PreparedPrompt:  sizing.prepared,
 			Media:           media,
 			Format:          req.Format,
 			Options:         opts,
-			Shift:           resolveContextShift(req.Shift, m),
+			Shift:           shift,
 			Truncate:        req.Truncate == nil || *req.Truncate,
 			Logprobs:        req.Logprobs,
 			TopLogprobs:     req.TopLogprobs,
@@ -3808,7 +3812,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 	promptOpts := optionsForPrompt(opts, r)
 	leadingBOS := leadingBOSForModel(m)
-	prompt, media, err := chatPrompt(c.Request.Context(), m, completionTokenCounter(r, leadingBOS), promptOpts, msgs, processedTools, req.Think, truncate || strictInputBudget(c.Request.Context()) > 0)
+	shift := resolveContextShift(req.Shift, m)
+	var sizing completionSizing
+	counter := sizing.counter(r, leadingBOS, msgs, shift, truncate && !req.DebugRenderOnly)
+	prompt, media, err := chatPrompt(c.Request.Context(), m, counter, promptOpts, msgs, processedTools, req.Think, truncate || strictInputBudget(c.Request.Context()) > 0)
 	if err != nil {
 		var status api.StatusError
 		if errors.As(err, &status) {
@@ -3865,10 +3872,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 		err := recovery.completion(ctx, &r, llm.CompletionRequest{
 			Prompt:          prompt,
+			PreparedPrompt:  sizing.prepared,
 			Media:           media,
 			Format:          req.Format,
 			Options:         opts,
-			Shift:           resolveContextShift(req.Shift, m),
+			Shift:           shift,
 			Truncate:        truncate,
 			Logprobs:        req.Logprobs,
 			TopLogprobs:     req.TopLogprobs,
