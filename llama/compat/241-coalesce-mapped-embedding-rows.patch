@@ -1,0 +1,235 @@
+diff --git a/src/llama-impl.cpp b/src/llama-impl.cpp
+index 4ca836c..1cc8789 100644
+--- a/src/llama-impl.cpp
++++ b/src/llama-impl.cpp
+@@ -27,16 +27,10 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
+     GGML_ASSERT(ggml_is_matrix(tensor));
+ 
+     const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
+-    const auto * base = (const char *) tensor->data;
+-
+-    std::vector<llama_memory_range> mr;
+-    mr.reserve(n_rows);
+     for (size_t i = 0; i < n_rows; ++i) {
+         GGML_ASSERT(rows[i] >= 0 && rows[i] < tensor->ne[1]);
+-        mr.push_back({ base + (size_t) rows[i] * tensor->nb[1], row_bytes });
+     }
+-
+-    llama_prefetch(std::move(mr));
++    llama_prefetch(tensor->data, tensor->nb[1], row_bytes, rows, n_rows);
+ }
+ 
+ time_meas::time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 348c1ba..28c96da 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-mmap.h"
++#include "llama-row-prefetch.h"
+ 
+ #include "llama-impl.h"
+ 
+@@ -890,9 +891,9 @@ const bool llama_mlock::SUPPORTED = true;
+ const bool llama_mlock::SUPPORTED = false;
+ #endif
+ 
+-void llama_prefetch(llama_memory_ranges mr) {
++void llama_prefetch(const void * base, size_t stride, size_t bytes, const int32_t * rows, size_t count) {
+ #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
+-    if (mr.empty()) {
++    if (!count) {
+         return;
+     }
+ 
+@@ -915,55 +916,45 @@ void llama_prefetch(llama_memory_ranges mr) {
+         return;
+     }
+ 
+-    const size_t page = (size_t) page_size;
+-    std::sort(mr.begin(), mr.end(), [](const llama_memory_range & a, const llama_memory_range & b) {
+-        return (uintptr_t) a.addr < (uintptr_t) b.addr;
+-    });
+-
+-    uintptr_t begin = 0, end = 0;
+-    size_t n_ranges = 0;
+-    for (const auto & range : mr) {
+-        if (!range.addr || range.size == 0) {
+-            continue;
+-        }
+-        const uintptr_t pointer = (uintptr_t) range.addr;
+-        const uintptr_t first = pointer / page * page;
+-        const uintptr_t last = (pointer + range.size + page - 1) / page * page;
+-        if (end && first > end) {
+-            mr[n_ranges++] = { (const void *) begin, end - begin };
+-            end = 0;
+-        }
+-        if (!end) {
+-            begin = first;
+-        }
+-        end = std::max(end, last);
+-    }
+-    if (end) {
+-        mr[n_ranges++] = { (const void *) begin, end - begin };
+-    }
+-    mr.resize(n_ranges);
+ #if defined(_WIN32)
+-    // prefetch the merged ranges in one call, so the reads can be issued concurrently
+-    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+-    entries.reserve(mr.size());
+-    for (const auto & range : mr) {
+-        entries.push_back({ const_cast<PVOID>(range.addr), (SIZE_T) range.size });
+-    }
+-    if (!entries.empty() && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
++    // One call for every range, with no allocations for a short decode.
++    std::array<WIN32_MEMORY_RANGE_ENTRY, 96> local;
++    std::vector<WIN32_MEMORY_RANGE_ENTRY> large;
++    size_t n = 0;
++    auto emit = [&](uintptr_t addr, size_t len) {
++        if (n < local.size()) {
++            local[n] = { reinterpret_cast<PVOID>(addr), len };
++        } else {
++            if (n == local.size()) {
++                large.reserve(count);
++                large.insert(large.end(), local.begin(), local.end());
++            }
++            large.push_back({ reinterpret_cast<PVOID>(addr), len });
++        }
++        ++n;
++        return true;
++    };
++    if (llama_row_prefetch_plan(uintptr_t(base), stride, bytes, rows, count, size_t(page_size), emit) && n &&
++        !pPrefetchVirtualMemory(GetCurrentProcess(), n, large.empty() ? local.data() : large.data(), 0)) {
+         LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
+                 llama_format_win_err(GetLastError()).c_str());
+     }
+ #else
+-    for (const auto & range : mr) {
+-        // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
+-        if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
++    llama_row_prefetch_plan(uintptr_t(base), stride, bytes, rows, count, size_t(page_size),
++            [](uintptr_t addr, size_t len) {
++        if (madvise(reinterpret_cast<void *>(addr), len, MADV_WILLNEED) != 0) {
+             LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
+-            return;
++            return false;
+         }
+-    }
++        return true;
++    });
+ #endif
+ #else
+-    GGML_UNUSED(mr);
++    GGML_UNUSED(base);
++    GGML_UNUSED(stride);
++    GGML_UNUSED(bytes);
++    GGML_UNUSED(rows);
++    GGML_UNUSED(count);
+ #endif
+ }
+ 
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index 29fb2ea..dc607b9 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -96,14 +96,7 @@ private:
+     std::unique_ptr<impl> pimpl;
+ };
+ 
+-struct llama_memory_range {
+-    const void * addr;
+-    size_t size;
+-};
+-
+-using llama_memory_ranges = std::vector<llama_memory_range>;
+-
+-// Prefetch the host pages covering these memory ranges.
+-void llama_prefetch(llama_memory_ranges mr);
++// Prefetch only pages touched by the supplied row IDs.
++void llama_prefetch(const void * base, size_t stride, size_t bytes, const int32_t * rows, size_t count);
+ 
+ size_t llama_path_max();
+diff --git a/src/llama-row-prefetch.h b/src/llama-row-prefetch.h
+new file mode 100644
+index 0000000..201e3de
+--- /dev/null
++++ b/src/llama-row-prefetch.h
+@@ -0,0 +1,78 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++// Sort wide prompts by byte. Both buffers together are half the size
++// of the old address/length array on a 64-bit host. The input is immutable.
++inline const int32_t * llama_order_prefetch_rows(const int32_t * rows, size_t count, int32_t * storage) {
++    int32_t * dst = storage;
++    uint32_t varying = 0;
++    for (size_t i = 1; i < count; ++i) {
++        varying |= uint32_t(rows[i]) ^ uint32_t(rows[0]);
++    }
++    for (unsigned shift = 0; shift < 32; shift += 8) {
++        if (!(varying & (255u << shift))) { continue; }
++        std::array<uint32_t, 256> bin{};
++        auto key = [shift](int32_t id) { return (uint32_t(id) >> shift) & 255u; };
++        for (size_t i = 0; i < count; ++i) { ++bin[key(rows[i])]; }
++        uint32_t start = 0;
++        for (auto & offset : bin) {
++            const uint32_t n = offset;
++            offset = start;
++            start += n;
++        }
++        for (size_t i = 0; i < count; ++i) { dst[bin[key(rows[i])]++] = rows[i]; }
++        rows = dst;
++        dst = dst == storage ? storage + count : storage;
++    }
++    return rows;
++}
++
++// Emit the exact page union for a row gather. Preserve the original tensor
++// order: only sort a private copy of the four-byte IDs when needed.
++template<class Emit>
++bool llama_row_prefetch_plan(uintptr_t base, size_t stride, size_t bytes,
++                             const int32_t * rows, size_t count, size_t page, Emit emit) {
++    if (!count) { return true; }
++    const uintptr_t mask = page - 1;
++    if (!base || !stride || !bytes || !page || (page & mask) || !rows ||
++            bytes > UINTPTR_MAX - base || mask > UINTPTR_MAX - base - bytes) {
++        return false;
++    }
++    const uintptr_t max_row = (UINTPTR_MAX - base - bytes - mask) / stride;
++    std::array<int32_t, 96> local;
++    std::vector<int32_t> extra;
++    if (!std::is_sorted(rows, rows + count)) {
++        if (count >= 1024 && count <= UINT32_MAX && count <= extra.max_size() / 2) {
++            extra.resize(count * 2);
++            rows = llama_order_prefetch_rows(rows, count, extra.data());
++        } else {
++            int32_t * ordered = local.data();
++            if (count > local.size()) {
++                extra.resize(count);
++                ordered = extra.data();
++            }
++            std::copy_n(rows, count, ordered);
++            std::sort(ordered, ordered + count);
++            rows = ordered;
++        }
++    }
++    if (rows[0] < 0 || rows[count - 1] < 0 || uintptr_t(rows[count - 1]) > max_row) { return false; }
++    uintptr_t begin = 0, end = 0;
++    for (size_t i = 0; i < count; ++i) {
++        const uintptr_t ptr = base + size_t(rows[i])*stride;
++        if (ptr + bytes <= end) { continue; }
++        const uintptr_t first = ptr & ~mask;
++        if (end && first > end) {
++            if (!emit(begin, end - begin)) { return false; }
++            end = 0;
++        }
++        if (!end) { begin = first; }
++        end = (ptr + bytes + mask) & ~mask;
++    }
++    return !end || emit(begin, end - begin);
++}

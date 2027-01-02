@@ -1,0 +1,468 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index 10bdcf8..cc5dd6c 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -52,6 +52,7 @@ namespace {
+ constexpr size_t page_size = 64 * 1024;
+ constexpr size_t io_size = 4 * 1024 * 1024;
+ constexpr size_t alignment = 4096;
++constexpr size_t engram_row_limit = alignment / 2;
+ #ifdef _WIN32
+ constexpr size_t io_depth = 4;
+ #else
+@@ -362,6 +363,24 @@ struct llama_model_ram_cache::impl {
+         byte_span request_span(size_t index) const {
+             return windows[index].requested_sectors(offset + index * page_size, bytes_at(index));
+         }
++        // Keep one contiguous published window. A second isolated row no
++        // longer forces a 64 KiB reread. Once a window spans multiple
++        // sectors, grow to the touched edge to bound sequential I/O.
++        struct expansion { byte_span loaded, read; };
++        expansion expand(size_t index, byte_span wanted) const {
++            const auto & w = windows[index];
++            const size_t lo = w.loaded_first, hi = size_t(w.loaded_last) + 1;
++            const bool left = wanted.offset < lo, right = wanted.offset + wanted.size > hi;
++            GGML_ASSERT(left || right);
++            const bool wide = hi - lo > alignment;
++            const size_t start = left  ? (wide ? 0 : wanted.offset) : lo;
++            const size_t end   = right ? (wide ? bytes_at(index) : wanted.offset + wanted.size) : hi;
++            // File sector boundaries need not coincide with virtual memory
++            // pages. For a one-sided expansion never reread a loaded sector.
++            const size_t read_first = left  ? start : hi;
++            const size_t read_end   = right ? end : lo;
++            return {{start, end - start}, {read_first, read_end - read_first}};
++        }
+         ~region() { if (data) { release(data, reserved); } }
+     };
+     size_t limit, resident = 0, peak = 0;
+@@ -991,7 +1010,9 @@ struct llama_model_ram_cache::impl {
+                         needed_bytes = existing;
+                     } else {
+                         promote = true;
+-                        missing += page_size - existing;
++                        const auto plan = r.expand(p->index, r.request_span(p->index));
++                        needed_bytes = r.commit_span(p->index, plan.loaded).size;
++                        missing = checked_add(missing, needed_bytes - existing);
+                     }
+                 }
+                 ++hits;
+@@ -1059,45 +1080,6 @@ struct llama_model_ram_cache::impl {
+                 allowance(resident + missing);
+             }
+         }
+-        if (promote) {
+-            for (page * p : needed) {
+-                auto & r = *p->owner;
+-                if (!p->resident || r.windows.empty()) { continue; }
+-                auto & w = r.windows[p->index];
+-                if (w.covers_request()) { continue; }
+-                const size_t base = p->index * page_size;
+-                const auto existing = r.resident_span(p->index);
+-                const size_t grow = page_size - existing.size;
+-#ifdef _WIN32
+-                if (grow) { reserve_direct_pages(required, pending); }
+-#endif
+-                const size_t n = r.bytes_at(p->index);
+-                const auto * src = staged_read(r.file, r.offset + base, n);
+-                // Fill the holes around the already locked mapping. If the
+-                // second allocation fails, the previously published sector
+-                // must remain readable and charged exactly once.
+-                auto * dst = r.data + base;
+-                const size_t suffix = existing.offset + existing.size;
+-                if (existing.offset) { commit_lock(dst, existing.offset); }
+-                try {
+-                    if (suffix < page_size) { commit_lock(dst + suffix, page_size - suffix); }
+-                } catch (...) {
+-                    try { if (existing.offset) { decommit(dst, existing.offset); } }
+-                    catch (...) { poisoned = true; }
+-                    throw;
+-                }
+-                std::memcpy(dst, src, n);
+-                w.loaded_first = 0;
+-                w.loaded_last = uint16_t(n - 1);
+-                resident += grow;
+-                peak = std::max(peak, resident);
+-                missing -= grow;
+-#ifdef _WIN32
+-                pending -= grow;
+-#endif
+-            }
+-        }
+-        if (!missing) { return; }
+         const auto file_order = [](const page * a, const page * b) {
+             if (a->owner->file != b->owner->file) { return a->owner->file < b->owner->file; }
+             return a->owner->offset + a->index*page_size < b->owner->offset + b->index*page_size;
+@@ -1115,6 +1097,7 @@ struct llama_model_ram_cache::impl {
+             size_t window_start = 0, window_bytes = 0;
+             byte_span locked = {};
+             early_row_read * early = nullptr;
++            page * growing = nullptr;
+         };
+         std::array<load_job, io_depth> jobs;
+         const bool coalesce = pooled && llama_moe_runtime::option("WILDLLAMA_MOE_READ_COALESCE");
+@@ -1132,7 +1115,8 @@ struct llama_model_ram_cache::impl {
+         auto submit = [&] {
+             while (i < needed.size()) {
+                 page * first = needed[i];
+-                if (first->resident) { ++i; continue; }
++                if (first->resident && (!promote || first->owner->windows.empty() ||
++                        first->owner->windows[first->index].covers_request())) { ++i; continue; }
+                 size_t slot = 0;
+                 while (jobs[slot].committed) { ++slot; }
+                 auto & job = jobs[slot];
+@@ -1142,6 +1126,23 @@ struct llama_model_ram_cache::impl {
+                 job.read = {};
+                 const size_t page_bytes = r.bytes_at(first->index);
+                 const byte_span slice = r.windows.empty() ? byte_span{0, page_bytes} : r.request_span(first->index);
++                if (first->resident) {
++                    // Queue promotions beside cold pages. Until completion
++                    // the old LRU entry and its locked range stay intact.
++                    const auto plan = r.expand(first->index, slice);
++                    if (!job.read.append(r.file, file_offset + plan.read.offset, plan.read.size,
++                            alignment, io_chunk + alignment, 0)) {
++                        throw std::runtime_error("MoE RAM cache: Engram sector expansion exceeds I/O capacity");
++                    }
++                    job.growing = first;
++                    job.window_start = plan.loaded.offset;
++                    job.window_bytes = plan.loaded.size;
++                    job.early = matching_early_row(job.read);
++                    if (!job.early) { start_read(slot, job.read); }
++                    job.committed = true;
++                    ++i;
++                    return true;
++                }
+                 const size_t start_in_page = slice.offset, wanted = slice.size;
+                 job.window_start = start_in_page;
+                 job.window_bytes = wanted != page_bytes ? wanted : 0;
+@@ -1243,7 +1244,44 @@ struct llama_model_ram_cache::impl {
+             llama_runtime_activity::ram(activity_id, resident, limit + mapped_charge, bytes_read, h2d_bytes);
+             if (got < job.read.required) { throw std::runtime_error("MoE RAM cache: truncated queued GGUF read"); }
+             start = clock();
+-            if (pooled) {
++            if (job.growing) {
++                const size_t idx = job.growing->index;
++                auto & r = *job.growing->owner;
++                const auto old = r.resident_span(idx);
++                const auto target = r.commit_span(idx, {job.window_start, job.window_bytes});
++                const size_t prefix = old.offset - target.offset;
++                const size_t suffix = old.offset + old.size;
++                const size_t tail = target.offset + target.size - suffix;
++                const size_t grow = prefix + tail;
++#ifdef _WIN32
++                if (grow) { reserve_direct_pages(required, pending); }
++#endif
++                // The published span is still valid on read or commit
++                // failure. Roll back only the new lock, never the old rows.
++                auto * dst = r.data + idx * page_size;
++                if (prefix) { commit_lock(dst + target.offset, prefix); }
++                try {
++                    if (tail) { commit_lock(dst + suffix, tail); }
++                } catch (...) {
++                    try { if (prefix) { decommit(dst + target.offset, prefix); } }
++                    catch (...) { poisoned = true; }
++                    throw;
++                }
++                elapsed(start, commit_us);
++                start = clock();
++                std::memcpy(dst + (job.read.first - r.offset - idx * page_size),
++                            input + (job.read.first - job.read.offset), job.read.payload);
++                auto & w = r.windows[idx];
++                w.loaded_first = uint16_t(job.window_start);
++                w.loaded_last = uint16_t(job.window_start + job.window_bytes - 1);
++                resident += grow;
++                peak = std::max(peak, resident);
++#ifdef _WIN32
++                pending -= grow;
++#endif
++                llama_runtime_activity::ram(activity_id, resident, limit + mapped_charge, bytes_read, h2d_bytes);
++                job.growing = nullptr;
++            } else if (pooled) {
+                 for (page * p : job.ready) {
+                     const size_t offset = p->index*page_size;
+                     const size_t bytes = std::min(page_size,p->owner->size-offset);
+@@ -1285,7 +1323,7 @@ struct llama_model_ram_cache::impl {
+             for (size_t j = 0; j < depth; ++j) { requests[j].drain(); }
+             clear_early_rows();
+             for (auto & job : jobs) {
+-                if (job.committed) {
++                if (job.committed && !job.growing) {
+                     try {
+                         if (pooled) { for (page * p : job.ready) { if (p->storage) { free_slots.push_back(p->storage); p->storage=nullptr; } } }
+                         else { decommit(job.dst + job.locked.offset, job.locked.size); resident -= job.locked.size; }
+@@ -1798,11 +1836,11 @@ void llama_model_ram_cache::bind(ggml_tensor * t, uint16_t file, size_t offset)
+     // Building a page table here would only discard it after lock_all_weights.
+     if (!p.resident_only) { r->pages.resize(r->reserved / page_size); }
+     // Keep expert I/O sequential, and leave pooled GPU uploads unchanged.
+-    // The directly addressable cache already reserves and bounds full pages;
+-    // only reduce the bytes read for a cold sparse lookup.
++    // The directly addressable cache can fill and extend narrower sector
++    // windows without giving up its bounded 64 KiB eviction units.
+     const char * sector_reads = std::getenv("WILDLLAMA_ENGRAM_SECTOR_READS");
+     if (!p.resident_only && !p.pooled && r->kind == impl::weight_kind::engram && bytes >= page_size &&
+-        ggml_is_matrix(t) && ggml_is_contiguous(t) && t->nb[1] <= alignment / 2 &&
++        ggml_is_matrix(t) && ggml_is_contiguous(t) && t->nb[1] <= engram_row_limit &&
+         (!sector_reads || std::strcmp(sector_reads, "0") != 0)) {
+         r->windows.resize(r->pages.size());
+         const char * sparse = std::getenv("WILDLLAMA_ENGRAM_SPARSE_COMMIT");
+@@ -1886,10 +1924,14 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                     p.ensure(needed, false, {}, true);
+                 }
+                 const size_t bytes = ggml_nbytes(ids);
+-                const bool reuse = p.reuse_routes && bytes <= llama_moe_runtime::route_snapshot_limit;
++                const bool host_rows = node->op == GGML_OP_GET_ROWS && ids->data &&
++                    ids->buffer && ggml_backend_buffer_is_host(ids->buffer);
++                const bool reuse = !host_rows && p.reuse_routes && bytes <= llama_moe_runtime::route_snapshot_limit;
+                 std::vector<uint8_t> temporary;
+                 auto & data = reuse ? p.route_snapshot : temporary;
+-                if (!reuse || p.route_indices != ids) {
++                // After the scheduler fence, consume host row indices
++                // synchronously, without copying or retaining their buffer.
++                if (!host_rows && (!reuse || p.route_indices != ids)) {
+                     data.resize(bytes);
+                     const auto phase = node->op == GGML_OP_GET_ROWS ? llama_moe_wait::row_indices : llama_moe_wait::managed_route;
+                     {
+@@ -1900,9 +1942,10 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                         p.route_indices = ids;
+                         p.route_first_touches.clear();
+                     }
+-                } else if (p.wait_sample) {
++                } else if (reuse && p.wait_sample) {
+                     ++p.wait_sample->route_reuses;
+                 }
++                const auto * index_bytes = host_rows ? static_cast<const uint8_t *>(ids->data) : data.data();
+                 const size_t expert_bytes = node->op == GGML_OP_MUL_MAT_ID ? ggml_nbytes(t) : 0;
+                 const size_t row_bytes = node->op == GGML_OP_MUL_MAT_ID ? 0 : ggml_row_size(t->type, t->ne[0]);
+                 // Only the set of host pages is shared. The actual graph still
+@@ -1913,7 +1956,7 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                     ggml_nelements(ids) >= 64) {
+                     auto & order = p.route_first_touches;
+                     if (order.empty()) {
+-                        llama_moe_route_plan::first_touches(data.data(), ids->ne[0], ids->ne[1],
++                        llama_moe_route_plan::first_touches(index_bytes, ids->ne[0], ids->ne[1],
+                             ids->nb[0], ids->nb[1], bank, order);
+                     }
+                     const size_t stride = t->nb[expert_bias ? 1 : 2];
+@@ -1930,7 +1973,7 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                     for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+                         for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+                             int32_t id;
+-                            memcpy(&id, data.data() + i0*ids->nb[0] + i1*ids->nb[1] + i2*ids->nb[2], sizeof(id));
++                            memcpy(&id, index_bytes + i0*ids->nb[0] + i1*ids->nb[1] + i2*ids->nb[2], sizeof(id));
+                             if (node->op == GGML_OP_MUL_MAT_ID) {
+                                 if (id < 0 || id >= t->ne[2]) { throw std::runtime_error("MoE RAM cache: invalid expert index"); }
+                                 const size_t offset = id*t->nb[2];
+@@ -2106,7 +2149,10 @@ size_t llama_model_ram_cache::finish_warm_spare(bool wanted) {
+ 
+ bool llama_model_ram_cache::can_prefetch_engram_rows(const ggml_tensor * tensor) const {
+     if constexpr (io_depth == 1) { return false; }
+-    if (!tensor || pimpl->pooled || !tensor->nb[1] || !ggml_is_matrix(tensor) || !ggml_is_contiguous(tensor)) { return false; }
++    // A reshaped view can reuse the same memory with a wider row than the
++    // original binding. The two-fragment bound must hold for this view.
++    if (!tensor || pimpl->pooled || !tensor->nb[1] || tensor->nb[1] > engram_row_limit ||
++            !ggml_is_matrix(tensor) || !ggml_is_contiguous(tensor)) { return false; }
+     const auto * r = pimpl->find(tensor);
+     return r && tensor->data == r->data && r->kind == impl::weight_kind::engram && !r->windows.empty() &&
+         r->size / tensor->nb[1] == size_t(tensor->ne[1]) && r->size % tensor->nb[1] == 0;
+@@ -2123,34 +2169,46 @@ void llama_model_ram_cache::prefetch_engram_rows(const ggml_tensor * tensor, con
+     const auto & r = *p.find(tensor);
+     const size_t row_bytes = tensor->nb[1];
+     struct fragment { size_t pos; uint16_t first, last; };
+-    std::vector<fragment> fragments;
++    // One decode or a short speculative group normally fits inline. A
++    // narrow row crosses at most one 64 KiB boundary.
++    std::array<fragment, 160> local;
++    std::vector<fragment> extra;
+     try {
+-        fragments.reserve(count);
++        if (count > local.size() / 2) { extra.resize(2 * count); }
++        fragment * fragments = extra.empty() ? local.data() : extra.data();
++        size_t n_fragments = 0;
+         for (size_t i = 0; i < count; ++i) {
+             if (rows[i] < 0 || rows[i] >= tensor->ne[1]) { return; }
+             const size_t from = size_t(rows[i]) * row_bytes;
+             const size_t last = from + row_bytes - 1;
+             for (size_t pos = from / page_size; pos <= last / page_size; ++pos) {
+-                if (r.pages[pos].resident) { continue; }
+                 const size_t base = pos * page_size;
+-                fragments.push_back({pos, uint16_t(std::max(from, base) - base),
+-                    uint16_t(std::min(last, base + page_size - 1) - base)});
++                const auto first_byte = uint16_t(std::max(from, base) - base);
++                const auto last_byte = uint16_t(std::min(last, base + page_size - 1) - base);
++                const auto & w = r.windows[pos];
++                if (r.pages[pos].resident && w.loaded_first <= first_byte && w.loaded_last >= last_byte) {
++                    continue;
++                }
++                fragments[n_fragments++] = {pos, first_byte, last_byte};
+             }
+         }
+-        if (fragments.empty()) { return; }
+-        std::sort(fragments.begin(), fragments.end(), [](const fragment & a, const fragment & b) { return a.pos < b.pos; });
++        if (!n_fragments) { return; }
++        std::sort(fragments, fragments + n_fragments, [](const fragment & a, const fragment & b) { return a.pos < b.pos; });
+ 
+         size_t used = 0;
+-        for (size_t i = 0; i < fragments.size() && p.active_early_rows < p.max_early_rows;) {
++        for (size_t i = 0; i < n_fragments && p.active_early_rows < p.max_early_rows;) {
+             const auto first = fragments[i++];
+             impl::row_window window{first.first, first.last, 0, 0};
+-            while (i < fragments.size() && fragments[i].pos == first.pos) {
++            while (i < n_fragments && fragments[i].pos == first.pos) {
+                 window.first = std::min(window.first, fragments[i].first);
+                 window.last = std::max(window.last, fragments[i].last);
+                 ++i;
+             }
+             const size_t file_offset = r.offset + first.pos * page_size;
+-            const auto span = window.requested_sectors(file_offset, r.bytes_at(first.pos));
++            auto span = window.requested_sectors(file_offset, r.bytes_at(first.pos));
++            if (r.pages[first.pos].resident) {
++                span = r.expand(first.pos, span).read;
++            }
+             llama_model_ram_read_plan plan;
+             if (!plan.append(r.file, file_offset + span.offset, span.size, alignment, p.max_early_bytes - used, 0)) { continue; }
+             if (!p.early_rows) { p.early_rows = std::make_unique<std::array<impl::early_row_read, impl::max_early_rows>>(); }
+@@ -2235,6 +2293,7 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+     ++p.epoch;
+     std::vector<impl::page *> needed;
+     bool has_mapped = false;
++    bool has_windows = false;
+     for (const auto & copy : copies) {
+         if (!copy.src || !copy.dst || contains(copy.dst) ||
+             checked_add(copy.src_offset, copy.size) > ggml_nbytes(copy.src) ||
+@@ -2249,6 +2308,7 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+             has_mapped = true;
+             continue;
+         }
++        has_windows |= !r->windows.empty();
+         p.range(needed, *r, copy.src, copy.src_offset, copy.size);
+         if (needed.size() > p.limit/page_size) { return false; }
+     }
+@@ -2359,8 +2419,15 @@ bool llama_model_ram_cache::copy_batch(ggml_backend_t backend, const std::vector
+             }
+         };
+         const int64_t start=p.clock();
+-        dispatch();
+-        p.ensure(needed,false,dispatch);
++        // Partial Engram windows can carry a resident page flag while
++        // some requested sectors are missing. Page-only readiness is safe
++        // for whole expert blocks but cannot start those copies early.
++        if (has_windows) {
++            p.ensure(needed);
++        } else {
++            dispatch();
++            p.ensure(needed,false,dispatch);
++        }
+         dispatch();
+         if (remaining || !api->end(upload->queue,backend)) { throw std::runtime_error("MoE upload: batch incomplete"); }
+         guard.finished=true;
+diff --git a/tests/test-moe-ram.cpp b/tests/test-moe-ram.cpp
+index f5783f0..872a027 100644
+--- a/tests/test-moe-ram.cpp
++++ b/tests/test-moe-ram.cpp
+@@ -244,6 +244,73 @@ static void test_engram_rows(const llama_files & files, ggml_context * ctx, cons
+                 (unsigned long long) first);
+ }
+ 
++static void test_engram_promotions(const llama_files & files, ggml_context * ctx, ggml_tensor * ids,
++                                   const std::vector<uint8_t> & raw) {
++    constexpr size_t page = 65536, sector = 4096, count = 16;
++    auto * table = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, page*count/256);
++    ggml_set_name(table, "per_layer_token_embd.weight");
++    llama_model_ram_cache cache(count*page, files);
++    cache.bind(table, 0, 0);
++    ggml_tensor wide = *table;
++    wide.ne[0] = page;
++    wide.ne[1] = count / 4;
++    wide.nb[1] = 4 * page;
++    require(ggml_is_contiguous(&wide) && ggml_nbytes(&wide) == ggml_nbytes(table) &&
++            !cache.can_prefetch_engram_rows(&wide), "wide alias admitted to narrow Engram prefetch");
++    ggml_tensor node{};
++    node.op = GGML_OP_GET_ROWS;
++    node.src[0] = table;
++    node.src[1] = ids;
++    const size_t stride = table->nb[1];
++    int32_t rows[count];
++    auto gather = [&](bool prefetch) {
++        ggml_backend_tensor_set(ids, rows, 0, sizeof(rows));
++        if (prefetch) { cache.prefetch_engram_rows(table, rows, count); }
++        require(cache.prepare(&node), "partial Engram prepare failed");
++        for (const auto id : rows) {
++            const size_t at = size_t(id)*stride;
++            require(!memcmp(static_cast<uint8_t *>(table->data) + at, raw.data() + at, stride),
++                    "promoted Engram row differs from GGUF bytes");
++        }
++        cache.end_evaluation();
++        require(cache.stats().peak <= count*page, "promotions exceeded RAM budget");
++    };
++    auto select = [&](int pass) {
++        for (size_t i = 0; i < count; ++i) {
++            rows[i] = int32_t((i*page + (7 + (i%2 ? pass : -pass))*sector)/stride);
++        }
++    };
++    select(0);
++    gather(true);
++    const auto cold = cache.stats();
++    select(1);
++    gather(true);
++    const auto adjacent = cache.stats();
++    const char * sectors = std::getenv("WILDLLAMA_ENGRAM_SECTOR_READS");
++    if (!sectors || std::strcmp(sectors, "0")) {
++        require(adjacent.bytes_read - cold.bytes_read == count*sector, "adjacent read fetched redundant sectors");
++        require(adjacent.read_calls - cold.read_calls == count, "early promotion reread a sector");
++        if (cold.resident == count*sector) {
++            require(adjacent.resident == 2*count*sector, "growth charged more than new VM pages");
++        }
++    }
++    select(0);
++    gather(false);
++    require(cache.stats().bytes_read == adjacent.bytes_read, "promotion dropped an old row");
++    // Both sides of a resident window are requested by one operation.
++    for (size_t i = 0; i < count; ++i) {
++        rows[i] = int32_t(((i/2)*page + (i%2 ? 13 : 1)*sector)/stride);
++    }
++    gather(true);
++    select(-3);
++    gather(false);
++    for (size_t i = 0; i < count; ++i) { rows[i] = int32_t((i*page + 7*sector)/stride); }
++    gather(false);
++    std::printf("PASS Engram queued expansion: %llu -> %llu resident, %llu new bytes, exact rows\n",
++                (unsigned long long) cold.resident, (unsigned long long) adjacent.resident,
++                (unsigned long long) (adjacent.bytes_read - cold.bytes_read));
++}
++
+ static void test_cache(const char * directory, bool gpu = false) {
+     constexpr size_t page = 65536;
+     struct fixture {
+@@ -277,6 +344,7 @@ static void test_cache(const char * directory, bool gpu = false) {
+     require(buf != nullptr, "cannot allocate test tensors");
+     test_binding_failures(files, tail, raw);
+     test_engram_rows(files, ctx.get(), raw);
++    test_engram_promotions(files, ctx.get(), ids_storage, raw);
+     llama_model_ram_cache cache(4*page, files);
+     // Exercise multiple staging-slot reuses, an unaligned tensor and a short
+     // final disk sector at EOF. Works with either backend selected by this test.
+@@ -399,7 +467,25 @@ static void test_cache(const char * directory, bool gpu = false) {
+     node.data = weights->data;
+     require(cache.needs_prepare(&node) && !cache.prepare(&node), "write to immutable weights accepted");
+     node.data = nullptr;
++    // A failed expansion must keep the old sector readable and its charge
++    // unchanged. Exercise a real short read, with no fault injection.
++    llama_model_ram_cache partial(page, files);
++    auto * narrow = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, page/256);
++    ggml_set_name(narrow, "per_layer_token_embd.weight");
++    partial.bind(narrow, 0, 0);
++    uint8_t kept[64];
++    partial.read(narrow, 8192, kept, sizeof(kept));
++    const auto charge = partial.stats().resident;
+     std::filesystem::resize_file(file.path, 31);
++    const char * sectors = std::getenv("WILDLLAMA_ENGRAM_SECTOR_READS");
++    if (!sectors || std::strcmp(sectors, "0")) {
++        rejected = false;
++        try { partial.read(narrow, 12288, kept, sizeof(kept)); }
++        catch (const std::exception &) { rejected = true; }
++        require(rejected && partial.stats().resident == charge, "failed expansion changed committed bytes");
++        partial.read(narrow, 8192, kept, sizeof(kept));
++        require(!memcmp(kept, raw.data() + 8192, sizeof(kept)), "failed expansion discarded valid rows");
++    }
+     rejected = false;
+     try { cache.load_device_tensor(load_target, 0, 17); } catch (const std::exception &) { rejected = true; }
+     require(rejected, "staged load accepted a shortened file");
