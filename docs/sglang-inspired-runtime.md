@@ -7,6 +7,60 @@ and [post-verification graphs](https://github.com/sgl-project/sglang/blob/3b6c28
 to the existing GGML/llama.cpp runtime. The implementation preserves existing
 model formats, context capacity, sampling settings and saved profiles.
 
+## Reusing work from tokenization through delivery
+
+The following paths run automatically with the corresponding native patches.
+They leave model files, KV precision, context limits and sampling settings alone.
+
+* The [segment encoder](https://github.com/sgl-project/sglang/blob/c6425616b3af6098272e165c2b05bbd5842e272d/python/sglang/srt/entrypoints/openai/parallel_prompt_encode.py#L28-L36)
+  motivates reuse at special-token boundaries. Patch `232` keeps matches
+  inside one tokenization call. It compares every byte before reusing IDs,
+  handles the initial metaspace separately and keeps the original precedence
+  of overlapping markers. BPE merges borrow immutable vocabulary storage.
+  Most splitters now recycle a single word buffer.
+* [Forwarding token IDs](https://github.com/sgl-project/sglang/blob/c6425616b3af6098272e165c2b05bbd5842e272d/python/sglang/srt/managers/tokenizer_manager.py#L1780-L1811)
+  avoids a second tokenizer pass when sizing a locally formatted text history.
+  The first full candidate can transfer its reply once to the same runner
+  for the same text. Media, shorter probes and oversized inputs keep the
+  count-only path. The independent input budget check still uses exact IDs.
+* Patch `233` applies [growing prefix comparisons](https://github.com/sgl-project/sglang/blob/c6425616b3af6098272e165c2b05bbd5842e272d/python/sglang/srt/mem_cache/radix_cache.py#L252-L292)
+  to cached text, including text sent to a vision-capable runner. Actual media
+  still requires matching chunks. Checkpoint inspection can read a matching
+  prepared chat without consuming its single submission. The preparation key,
+  exact body, expiry and output cap must agree. The client always sends the
+  complete bounded request if the runner loses its preparation.
+* [Compact score rows](https://github.com/sgl-project/sglang/blob/c6425616b3af6098272e165c2b05bbd5842e272d/python/sglang/srt/layers/logits_processor.py#L2380-L2418)
+  inspired ordering indices for large vocabularies. With at least 65,536
+  logits and 1–128 requested alternatives, the native response path builds
+  records only for the requested prefix. The sum still includes the full
+  row in the original partial-sort order. Streaming transfers the candidate
+  list once, preserves raw bytes of split characters and bounds Go scratch
+  to one row. Callback values remain valid after later events.
+* Patch `234` adapts [expert wave planning](https://github.com/sgl-project/sglang/blob/c6425616b3af6098272e165c2b05bbd5842e272d/python/sglang/srt/layers/moe/paged_experts/residency.py#L49-L67)
+  to the existing token-major prefill executor. It tracks up to 512 expert
+  tags in 1 KiB of local storage and allocates a table for larger pools.
+  It resets tags on wrap and preserves every window boundary, expert ID
+  and row order. The planner does not predict routes or load extra weights.
+* The [waiting queue](https://github.com/sgl-project/sglang/blob/c6425616b3af6098272e165c2b05bbd5842e272d/python/sglang/srt/managers/schedule_policies/planner.py#L350-L404)
+  and [embedding serializer](https://github.com/sgl-project/sglang/blob/c6425616b3af6098272e165c2b05bbd5842e272d/python/sglang/srt/entrypoints/openai/serving_embedding.py#L268-L302)
+  informed two Go changes. Dispatch slides the active queue and keeps the
+  existing age and priority rules. Float embeddings can reuse up to four
+  identical rows within a response block. Signed zeros remain distinct.
+
+To compare host work, run the following microbenchmarks on the same CPU.
+
+```sh
+go test -run '^$' -bench 'Benchmark(NativeHistoryText|NativeStreamLogprobs|SizedCompletion|NativePromptBody|SchedulerPendingDispatch|EmbeddingReuse)$' -benchmem ./llm ./server ./middleware
+```
+
+For tokenizer parity, compile `scripts/gpu-first/tests/test-tokenizer-reuse.cpp`
+against the llama.cpp headers and import library. Run the same executable with
+each library as `test-tokenizer-reuse MODEL.gguf out.ids 5` and compare the
+binary outputs. It opens only vocabulary metadata. Native regression tests
+cover the prefix index, server components, MoE partitions and expert plans.
+These measurements isolate parts of a request. They cannot establish GPU
+generation speed or memory savings for model weights.
+
 ## Host work on the request path
 
 These Go adaptations use the existing native protocol. They run automatically
