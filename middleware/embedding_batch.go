@@ -72,6 +72,25 @@ const embeddingBlockSize = 32 << 10
 
 var embeddingBlock = make(chan *[embeddingBlockSize]byte, 1)
 
+// Borrow completed float rows from the response block. No vectors or encoded
+// data are retained beyond this write. Bitwise equality preserves signed zero.
+type embeddingWireRow struct {
+	values []float32
+	wire   []byte
+}
+
+func (r embeddingWireRow) matches(row []float32) bool {
+	if len(r.values) != len(row) {
+		return false
+	}
+	for i, v := range row {
+		if math.Float32bits(v) != math.Float32bits(r.values[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // The local runner's vectors have already passed finite-value validation
 // during normalization. Keep only a small chunk of the encoded batch live.
 func writeEmbeddingRows(ctx context.Context, w io.Writer, prefix, suffix []byte, rows [][]float32, compat, asBase64 bool) error {
@@ -92,6 +111,8 @@ func writeEmbeddingRows(ctx context.Context, w io.Writer, prefix, suffix []byte,
 		}
 	}()
 	buf := block[:0]
+	var recent [4]embeddingWireRow
+	used := 0
 	flush := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -101,6 +122,7 @@ func writeEmbeddingRows(ctx context.Context, w io.Writer, prefix, suffix []byte,
 			err = io.ErrShortWrite
 		}
 		buf = buf[:0]
+		used = 0
 		return err
 	}
 	buf = append(buf, prefix...)
@@ -134,19 +156,44 @@ func writeEmbeddingRows(ctx context.Context, w io.Writer, prefix, suffix []byte,
 		case row == nil:
 			buf = append(buf, "null"...)
 		default:
-			buf = append(buf, '[')
-			for j, v := range row {
-				if cap(buf)-len(buf) < 96 {
+			var hit []byte
+			for i := 0; i < min(used, len(recent)); i++ {
+				if recent[i].matches(row) {
+					hit = recent[i].wire
+					break
+				}
+			}
+			start := len(buf)
+			if hit != nil {
+				if cap(buf)-len(buf) < len(hit)+64 {
 					if err := flush(); err != nil {
 						return err
 					}
+					start = 0
 				}
-				if j != 0 {
-					buf = append(buf, ',')
+				// Write cannot change the block, and append permits overlap
+				// when a flush moved the destination back to the start.
+				buf = append(buf, hit...)
+			} else {
+				buf = append(buf, '[')
+				for j, v := range row {
+					if cap(buf)-len(buf) < 96 {
+						if err := flush(); err != nil {
+							return err
+						}
+						start = -1 // the row spans multiple blocks
+					}
+					if j != 0 {
+						buf = append(buf, ',')
+					}
+					buf = appendEmbeddingFloat(buf, v)
 				}
-				buf = appendEmbeddingFloat(buf, v)
+				buf = append(buf, ']')
 			}
-			buf = append(buf, ']')
+			if start >= 0 && len(row) >= 16 && (hit == nil || used == 0) {
+				recent[used%len(recent)] = embeddingWireRow{row, buf[start:]}
+				used++
+			}
 		}
 		if compat {
 			buf = append(buf, `,"index":`...)
@@ -170,7 +217,13 @@ func writeEmbeddingRows(ctx context.Context, w io.Writer, prefix, suffix []byte,
 // Match encoding/json's float32 exponent boundaries and unpadded exponents.
 func appendEmbeddingFloat(dst []byte, v float32) []byte {
 	abs := float32(math.Abs(float64(v)))
-	if abs == 0 || (abs >= 1e-6 && abs < 1e21) {
+	if abs == 0 {
+		if math.Float32bits(v) != 0 {
+			dst = append(dst, '-')
+		}
+		return append(dst, '0')
+	}
+	if abs >= 1e-6 && abs < 1e21 {
 		return strconv.AppendFloat(dst, float64(v), 'f', -1, 32)
 	}
 	dst = strconv.AppendFloat(dst, float64(v), 'e', -1, 32)
