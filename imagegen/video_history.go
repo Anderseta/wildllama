@@ -215,7 +215,10 @@ func (data mediaProbe) inspectSource(ctx context.Context, path string) (VideoSou
 		// sub-frame lead-in can move the end across a rounding boundary.
 		knownOrigin := haveVideoStart && haveStart || stream.Start == "" && data.Format.Start == ""
 		sameLength := videoSeconds == 0 || math.Round(videoSeconds*24) == math.Round((videoSeconds+offset)*24)
-		direct = i == 0 && knownOrigin && sameLength && math.Abs(offset)*24 < 0.5 && data.Format.Kind == "matroska,webm" && stream.Codec == "vp8" &&
+		// The output -map puts video first even when a two-track source
+		// declares its audio first. The packet scan checks the actual roles.
+		supportedOrder := i == 0 || i == 1 && len(data.Streams) == 2 && data.Streams[0].Type == "audio"
+		direct = supportedOrder && knownOrigin && sameLength && math.Abs(offset)*24 < 0.5 && data.Format.Kind == "matroska,webm" && stream.Codec == "vp8" &&
 			stream.Pixel == "yuv420p" && stream.SAR == "1:1" && stream.Rate == "24/1" &&
 			stream.TimeBase == "1/1000" && stream.Tags.Alpha == "" && len(stream.Side) == 0
 		for _, side := range stream.Side {

@@ -236,8 +236,9 @@ func (r failedMotionRunner) Run(context.Context, imagegen.Profile, imagegen.Requ
 }
 
 func TestMiniMaxReleaseVerifiedCheckpointBeforeTextRestore(t *testing.T) {
-	for _, scenario := range []string{"complete", "damaged", "failed", "waiting"} {
-		damaged := scenario == "damaged"
+	for _, scenario := range []string{"complete", "damaged", "failed", "waiting", "pending", "pending-damaged"} {
+		damaged := strings.HasSuffix(scenario, "damaged")
+		pending := strings.HasPrefix(scenario, "pending")
 		_, v, _, _, runner := newImageTestService(t)
 		runner.status = &imagegen.RunnerStatus{Ready: true, MiniMaxVideoWindows: true}
 		mock := &videoTestRunner{imageTestRunner: runner, payload: []byte("fixture")}
@@ -254,7 +255,7 @@ func TestMiniMaxReleaseVerifiedCheckpointBeforeTextRestore(t *testing.T) {
 			Video: &p.VideoOptions, VideoWorkDir: v.root, Config: cloneImageConfig(v.config), Profile: profile,
 			Generation: &imageGenerationSummary{Profile: profile}, Request: imageJobRequest{Prompt: "river"},
 			ctx: v.ctx, isResume: true, diskStep: 1}
-		job.Config.RestoreTextModels = true
+		job.Config.RestoreTextModels = !pending
 		writeQueueHistoryStep(t, job)
 		path := job.videoCheckpointPath()
 		if scenario == "waiting" {
@@ -288,6 +289,24 @@ func TestMiniMaxReleaseVerifiedCheckpointBeforeTextRestore(t *testing.T) {
 		defer checkpoint.Close()
 		if damaged {
 			require.NoError(t, os.WriteFile(path, []byte("damaged"), 0600))
+		}
+		if pending {
+			// A blocked gallery can outlive the worker. Without text restore,
+			// release the two latent slots only if the saved file is intact.
+			require.NoError(t, os.MkdirAll(v.videoRecordPath(job.ID), 0700))
+			require.ErrorContains(t, v.generate(job), "galeria")
+			require.NotNil(t, job.VideoFile)
+			require.True(t, job.VideoRecordPending)
+			require.FileExists(t, path)
+			if damaged {
+				require.Equal(t, 1, job.checkpoint.Step())
+				require.NotEmpty(t, job.CheckpointError)
+			} else {
+				require.Nil(t, job.checkpoint)
+				require.Zero(t, checkpoint.Step())
+				require.Equal(t, 1, job.diskStep)
+			}
+			continue
 		}
 		restored := false
 		v.text = &checkpointRestoreText{v.text.(*imageTestText), func() {

@@ -527,12 +527,13 @@ func (v *imageService) recordBundle(bundle imagegen.Bundle) error {
 }
 
 func (v *imageService) generate(job *imageJob) (runErr error) {
-	// Release durable checkpoints even on early failure or cancellation.
+	// A blocked gallery can retain the job until restart. Release verified
+	// disk-backed slots on that path too, keeping the recovery files intact.
 	// On a text restore, do it once before the large reload instead.
 	checkpointChecked := false
 	if job.Kind == "video" {
 		defer func() {
-			if !checkpointChecked && job.VideoFile == nil {
+			if !checkpointChecked && (job.VideoFile == nil || job.VideoRecordPending) {
 				v.releaseSavedVideoCheckpoint(job)
 			}
 		}()

@@ -1,12 +1,71 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestMiniMaxGalleryStoryboardPublication(t *testing.T) {
+	v, job, record := miniMaxGalleryJob(t)
+	v.videoArchive = make(map[string]videoRecord)
+	record.Details.WindowPrompts = []string{strings.Repeat("<rio>\n& ", 32<<10)}
+	require.NoError(t, v.writeVideoRecordLocked(record))
+	revision := v.videoRevision
+	path := v.videoRecordPath(job.ID)
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	compact, err := json.Marshal(record)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(compact, saved))
+	got, err := v.readVideo(job.ID)
+	require.NoError(t, err)
+	require.Equal(t, record, got)
+
+	invalid := record
+	invalid.Seed++
+	invalid.Details = &videoDetails{CFG: math.NaN()}
+	require.Error(t, v.writeVideoRecordLocked(invalid))
+	require.Equal(t, revision, v.videoRevision)
+	require.Equal(t, record.videoRecord, v.videoArchive[job.ID])
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, saved, after)
+	files, err := os.ReadDir(filepath.Dir(path))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+}
+
+func BenchmarkMiniMaxGalleryPublication(b *testing.B) {
+	v := &imageService{root: b.TempDir()}
+	record := storedVideo{
+		videoRecord: videoRecord{ID: "clip", Path: filepath.Join(v.root, "clip", "video.webm")},
+		Details:     &videoDetails{WindowPrompts: []string{strings.Repeat("river at dawn.  ", 16<<10)}},
+	}
+	path := v.videoRecordPath(record.ID)
+	for _, tc := range []struct {
+		name  string
+		write func() error
+	}{
+		{"indented", func() error { return writeImageJSON(path, record) }},
+		{"gallery", func() error { return v.writeVideoRecordLocked(record) }},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := tc.write(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func TestMiniMaxGalleryFinalizationChecksPublicationBeforeDroppingCheckpoint(t *testing.T) {
 	for _, state := range []string{"matching", "legacy", "storyboard", "frames", "fps"} {

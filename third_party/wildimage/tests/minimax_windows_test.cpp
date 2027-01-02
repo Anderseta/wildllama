@@ -1,5 +1,5 @@
 // Standalone C++17 test with the patched WildImage src include directory.
-// No CUDA kernels or model files are needed.
+// Link src/core/parallel.cpp. No CUDA kernels or model files are needed.
 #define LOG_INFO(...) ((void)0)
 #define LOG_ERROR(...) ((void)0)
 #include "runtime/h3_windows.hpp"
@@ -252,7 +252,14 @@ static void check_restore(int motion) {
         const int committed = int(*reinterpret_cast<uint32_t*>(view));
         p.prepared_from = committed;
         calls = 0;
-        auto actual=sample(p,model,x,sigmas,p.full_a,visual_t,0.25f);
+        // The video pipeline skips noise allocation when only decoding
+        // remains and donates the original latent to the sampler.
+        const bool complete = committed == units;
+        Tensor input = complete ? Tensor(x.shape()) : Tensor(x);
+        float* original = input.data();
+        auto actual = sample(p, model, std::move(input), sigmas, p.full_a, visual_t, 0.25f,
+                             complete ? Tensor{} : Tensor(x.shape()));
+        if (complete) assert(actual.data() == original);
         assert(calls == (units-committed)*per);
         p.prepared_from = committed + 1;
         assert(sample(p,model,x,sigmas,p.full_a,visual_t,0.25f).empty() == (committed+1 != units));

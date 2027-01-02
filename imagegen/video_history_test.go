@@ -146,15 +146,17 @@ func TestImportIntraVideo(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	for _, tc := range []struct {
-		name               string
-		gop, fps           int
-		audio, passthrough bool
+		name                           string
+		gop, fps                       int
+		audio, audioFirst, passthrough bool
 	}{
-		{"already-compatible", 1, 24, true, true},
-		{"without-audio", 1, 24, false, true},
-		{"irregular-timestamps", 1, 24, true, false},
-		{"inter-frames", 12, 24, true, false},
-		{"different-rate", 1, 25, true, false},
+		{"already-compatible", 1, 24, true, false, true},
+		{"without-audio", 1, 24, false, false, true},
+		{"audio-first", 1, 24, true, true, true},
+		{"audio-first-inter-frames", 12, 24, true, true, false},
+		{"irregular-timestamps", 1, 24, true, false, false},
+		{"inter-frames", 12, 24, true, false, false},
+		{"different-rate", 1, 25, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -163,9 +165,15 @@ func TestImportIntraVideo(t *testing.T) {
 			if tc.audio {
 				args = append(args, "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=32000:duration=1.125", "-ac", "2", "-c:a", "pcm_s16le")
 			}
+			if tc.audioFirst {
+				args = append(args, "-map", "1:a:0", "-map", "0:v:0")
+			}
 			args = append(args, "-c:v", "libvpx", "-threads", "2", "-pix_fmt", "yuv420p", "-g", strconv.Itoa(tc.gop), "-f", "matroska", in)
 			if err := mediaConvert(ctx, nil, args...); err != nil {
 				t.Fatal(err)
+			}
+			if tc.audioFirst && checkWebM(in, 27, 320, 256, true) == nil {
+				t.Fatal("native output validation permitted audio on track 1")
 			}
 			if tc.name == "irregular-timestamps" {
 				// Shift a single interior packet. The nominal rate, total

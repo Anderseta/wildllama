@@ -541,6 +541,7 @@ func inspectWebMStream(ctx context.Context, file io.ReaderAt, length int64, out 
 	frames, width, height, requireAudio := out.frames, out.width, out.height, out.audio
 	var entry webMTrack
 	var numbered, videoTrack, audioTrack, pcm bool
+	videoNumber, audioNumber := uint64(1), uint64(2)
 	var pcmStride, pcmBytes int64
 	var checkPCM, unmeasurable bool
 	metadataOnly := comment != nil && middle == nil && width == 0 && !requireAudio && !importing
@@ -710,10 +711,11 @@ func inspectWebMStream(ctx context.Context, file io.ReaderAt, length int64, out 
 				if size <= 4 {
 					return io.ErrUnexpectedEOF
 				}
-				track, _, err := webmVint(r, false)
+				number, _, err := webmVint(r, false)
 				if err != nil {
 					return err
 				}
+				track := uint64(number)
 				if track == 0 {
 					return errors.New("invalid WebM block track number")
 				}
@@ -726,13 +728,12 @@ func inspectWebMStream(ctx context.Context, file io.ReaderAt, length int64, out 
 				if pcm {
 					section.sparse = section.sparse || size >= int64(r.Size())
 				} else {
-					section.sparse = !requireAudio && !audioTrack && !audioPacket && track == 1 && size >= int64(r.Size())
+					section.sparse = !requireAudio && !audioTrack && !audioPacket && track == videoNumber && size >= int64(r.Size())
 				}
-				if track != 1 {
-					// The native muxer writes video on track 1 and H3 PCM on track 2.
+				if track != videoNumber {
 					// A full EBML block can still end mid-sample. Laced blocks
 					// include additional headers and do not follow this rule.
-					if track == 2 && pcmStride != 0 && (checkPCM || (pos+size-offset)%pcmStride != 0) {
+					if track == audioNumber && pcmStride != 0 && (checkPCM || (pos+size-offset)%pcmStride != 0) {
 						h, err := r.Peek(3)
 						if err != nil {
 							return err
@@ -745,7 +746,7 @@ func inspectWebMStream(ctx context.Context, file io.ReaderAt, length int64, out 
 							pcmBytes += pos + size - offset
 						}
 					}
-					audioPacket = audioPacket || track == 2
+					audioPacket = audioPacket || track == audioNumber
 					start = pos + size
 					continue
 				}
@@ -796,7 +797,13 @@ func inspectWebMStream(ctx context.Context, file io.ReaderAt, length int64, out 
 			}
 			start = pos + size
 		}
-		if parent == 0xae && entry.number == 2 {
+		// Imported files can declare audio first. Choose the layout only
+		// before the first numbered track or packet. Native output always
+		// requires VP8 on track 1 and sound on track 2.
+		if importing && requireAudio && parent == 0xae && !numbered && count == 0 && !audioPacket && entry.number == 1 && entry.kind == 2 {
+			videoNumber, audioNumber = 2, 1
+		}
+		if parent == 0xae && entry.number == audioNumber {
 			pcm = entry.codec == "A_PCM/INT/LIT"
 			if pcm && entry.depth == 16 && (entry.channels == 1 || entry.channels == 2) {
 				pcmStride = 2 * int64(entry.channels)
@@ -814,15 +821,15 @@ func inspectWebMStream(ctx context.Context, file io.ReaderAt, length int64, out 
 				if !numbered && (entry.width != 0 || entry.height != 0) {
 					pixelWidth, pixelHeight = entry.width, entry.height
 				}
-			case 1:
+			case videoNumber:
 				if videoTrack || entry.kind != 1 || entry.codec != "V_VP8" {
-					return errors.New("expected one VP8 video track on WebM track 1")
+					return fmt.Errorf("expected one VP8 video track on WebM track %d", videoNumber)
 				}
 				videoTrack = true
 				pixelWidth, pixelHeight = entry.width, entry.height
-			case 2:
+			case audioNumber:
 				if requireAudio && (audioTrack || entry.kind != 2 || !strings.HasPrefix(entry.codec, "A_")) {
-					return errors.New("expected an audio stream on WebM track 2")
+					return fmt.Errorf("expected an audio stream on WebM track %d", audioNumber)
 				}
 				audioTrack = true
 			}
@@ -853,7 +860,7 @@ func inspectWebMStream(ctx context.Context, file io.ReaderAt, length int64, out 
 		return 0, err
 	}
 	if numbered && !videoTrack {
-		return 0, errors.New("missing WebM video track 1")
+		return 0, fmt.Errorf("missing WebM video track %d", videoNumber)
 	}
 	if width > 0 && (pixelWidth != width || pixelHeight != height) {
 		return 0, fmt.Errorf("invalid WebM: expected %dx%d, found %dx%d", width, height, pixelWidth, pixelHeight)

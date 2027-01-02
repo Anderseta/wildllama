@@ -1,0 +1,305 @@
+diff --git a/src/runtime/h3_step.hpp b/src/runtime/h3_step.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/runtime/h3_step.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++#include "core/tensor.hpp"
++
++namespace wild_h3 {
++// Preserve each float operation, in order. In particular, the final Euler
++// update is not equivalent bit for bit to assigning the denoised prediction.
++#if defined(_MSC_VER)
++#pragma float_control(precise, on, push)
++#pragma fp_contract(off)
++#endif
++inline void advance_range(float* state, const float* pred, int64_t n, float sigma, float delta) {
++    for (int64_t i = 0; i < n; ++i) {
++        const float d = (state[i] - pred[i]) / sigma;
++        state[i] += d * delta;
++    }
++}
++
++inline void advance_dense(float* state, const float* pred, int64_t n, float sigma, float delta) {
++    sd::parallel_for(0, n, 65536, [=](int64_t begin, int64_t end) {
++        advance_range(state + begin, pred + begin, end - begin, sigma, delta);
++    });
++}
++
++inline void predict_in_place(float* values, const float* skip, int64_t n, float scale) {
++    sd::parallel_for(0, n, 65536, [=](int64_t begin, int64_t end) {
++        for (int64_t i = begin; i < end; ++i) {
++            const float prediction = values[i] * scale;
++            values[i] = prediction + skip[i];
++        }
++    });
++}
++#if defined(_MSC_VER)
++#pragma float_control(pop)
++#endif
++} // namespace wild_h3
+diff --git a/src/runtime/denoiser.hpp b/src/runtime/denoiser.hpp
+--- a/src/runtime/denoiser.hpp
++++ b/src/runtime/denoiser.hpp
+@@ -20,6 +20,7 @@
+ #include "model.h"
+ #include "runtime/gits_noise.h"
+ #include "runtime/guidance.h"
++#include "runtime/h3_step.hpp"
+ #include "runtime/wan_step_checkpoint.hpp"
+ 
+ /*================================================= CompVisDenoiser ==================================================*/
+@@ -1885,7 +1886,8 @@
+ 
+ static sd::Tensor<float> sample_euler(denoise_cb_t model,
+                                       sd::Tensor<float> x,
+-                                      const std::vector<float>& sigmas) {
++                                      const std::vector<float>& sigmas,
++                                      bool packed_h3 = false) {
+     int steps = static_cast<int>(sigmas.size()) - 1;
+     for (int i = 0; i < steps; i++) {
+         float sigma = sigmas[i];
+@@ -1897,8 +1899,12 @@
+             return {};
+         }
+         sd::Tensor<float> denoised = std::move(denoised_opt.pred);
+-        sd::Tensor<float> d        = (x - denoised) / sigma;
+-        x += d * (sigmas[i + 1] - sigma);
++        if (packed_h3 && x.shape() == denoised.shape()) {
++            wild_h3::advance_dense(x.data(), denoised.data(), x.numel(), sigma, sigmas[i + 1] - sigma);
++        } else {
++            sd::Tensor<float> d = (x - denoised) / sigma;
++            x += d * (sigmas[i + 1] - sigma);
++        }
+     }
+     return x;
+ }
+@@ -3144,7 +3150,8 @@
+             return sample_euler_ancestral(model, std::move(x), sigmas, *noise_sampler, is_flow_denoiser, eta);
+         }
+         case EULER_SAMPLE_METHOD:
+-            return sample_euler(model, std::move(x), sigmas);
++            return sample_euler(model, std::move(x), sigmas,
++                                dynamic_cast<H3AVFlowDenoiser*>(denoiser_for_dispatch.get()) != nullptr);
+         case HEUN_SAMPLE_METHOD:
+             return sample_heun(model, std::move(x), sigmas);
+         case DPM2_SAMPLE_METHOD:
+diff --git a/src/runtime/h3_windows.hpp b/src/runtime/h3_windows.hpp
+--- a/src/runtime/h3_windows.hpp
++++ b/src/runtime/h3_windows.hpp
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <vector>
+ #include "runtime/wan_step_checkpoint.hpp"
++#include "runtime/h3_step.hpp"
+ 
+ // The packed host tensor is [width, height, time, 24 video planes + padding].
+ // Its tail contains 64 planar audio tracks sampled at 40 Hz. A model call sees
+@@ -203,9 +204,29 @@
+             fn(whole*24 + c*plan.full_a + s.a, part*24 + c*plan.local_a, plan.local_a, s.audio_left, int64_t(1));
+     }
+     void gather(const Span& s, const Tensor& src, Tensor& dst) const {
+-        ranges(s, [&](int64_t from, int64_t to, int n, int, int64_t axis) {
+-            std::memcpy(dst.data() + to, src.data() + from, n*axis*sizeof(float));
++        ranges(s, [&](int64_t from, int64_t to, int n, int common, int64_t axis) {
++            // The first effective motion step pins both prefixes before
++            // evaluation. Context sweeps still need every original value.
++            const int64_t skip = plan.motion ? common * axis : 0;
++            std::memcpy(dst.data() + to + skip, src.data() + from + skip, (n*axis-skip)*sizeof(float));
+         });
++    }
++    void advance_motion(const Span& s, float* state, const float* pred, float sigma, float delta) const {
++        // Schedule the 24 independent tails together. Never rewrite
++        // pinned history, audio prefixes or the unused packed padding.
++        const int64_t tail = part - s.left*plane;
++        if (tail > 0) {
++            sd::parallel_for(0, 24, 1 + 65535 / tail, [&](int64_t begin, int64_t end) {
++                for (int64_t c = begin; c < end; ++c) {
++                    const int64_t offset = part*c + s.left*plane;
++                    advance_range(state + offset, pred + offset, tail, sigma, delta);
++                }
++            });
++        }
++        for (int c = 0; c < 64; ++c) {
++            const int64_t offset = part*24 + c*plan.local_a + s.audio_left;
++            advance_range(state + offset, pred + offset, plan.local_a - s.audio_left, sigma, delta);
++        }
+     }
+     void scatter(const Span& s, const Tensor& src, Tensor& dst, bool locked) const {
+         ranges(s, [&](int64_t to, int64_t from, int n, int common, int64_t axis) {
+@@ -280,7 +301,7 @@
+ 
+ template<class F>
+ Tensor sample(Plan& p, F& model, Tensor x, const std::vector<float>& sigmas,
+-              int audio_length, float visual_t, float audio_shift_ratio) {
++              int audio_length, float visual_t, float audio_shift_ratio, Tensor next = {}) {
+     const auto& sh = x.shape();
+     if (sigmas.size() < 2 || sh.size() != 5 || sh[4] != 1 || sh[2] != p.full_t ||
+         sh[0] <= 0 || sh[1] <= 0 || p.full_a != audio_length) return {};
+@@ -314,7 +335,11 @@
+         return x;
+     }
+     Tensor local({sh[0],sh[1],p.local_t,channels,1});
+-    Tensor next(x.shape());
++    // The video pipeline can donate the original zero latent. Never
++    // accept a partial buffer and always initialize unused audio padding.
++    if (next.shape() != x.shape()) next = Tensor(x.shape());
++    else std::fill(next.data()+layout.whole*24+int64_t(p.full_a)*64, next.data()+next.numel(), 0.f);
++    p.index = 0; // Imported history always belongs to the first span.
+     int done = saved.restore(p.motion ? next : x, units);
+     if (done < p.prepared_from) return {};
+     if (!done && p.history) {
+@@ -356,16 +381,10 @@
+         const auto* pred = result.pred.data();
+         auto* a = local.data();
+         const float delta = sigmas[step+1] - sigma;
+-        auto update = [&](int64_t start, int64_t end) {
+-            for (int64_t i = start; i < end; ++i) a[i] += ((a[i]-pred[i])/sigma)*delta;
+-        };
+         if (p.video_prefix()) {
+-            // scatter never publishes history, and the model only reads it.
+-            layout.ranges(p.windows[w], [&](int64_t, int64_t to, int n, int common, int64_t axis) {
+-                update(to + common*axis, to + n*axis);
+-            });
++            layout.advance_motion(p.windows[w], a, pred, sigma, delta);
+         } else {
+-            update(0, layout.part*24 + int64_t(p.local_a)*64);
++            advance_dense(a, pred, layout.part*24 + int64_t(p.local_a)*64, sigma, delta);
+         }
+         return true;
+     };
+diff --git a/src/pipeline/diffusion_engine.h b/src/pipeline/diffusion_engine.h
+--- a/src/pipeline/diffusion_engine.h
++++ b/src/pipeline/diffusion_engine.h
+@@ -483,7 +483,8 @@
+                              const sd_cache_params_t* cache_params,
+                              bool preview_final_step,
+                              const sd::Tensor<float>& video_positions = {},
+-                             bool seed_group_owns_runner = false);
++                             bool seed_group_owns_runner = false,
++                             sd::Tensor<float>* h3_zero_input = nullptr);
+ 
+     int get_vae_scale_factor();
+ 
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -2335,7 +2335,10 @@
+                                                     static_cast<float>(request.fps),
+                                                     request.cache_params,
+                                                     plan.high_noise_sample_steps <= 0,
+-                                                    latents.video_positions);
++                                                    latents.video_positions,
++                                                    false,
++                                                    sd->version == VERSION_MINIMAX_H3 && !latent_upscale_enabled &&
++                                                        plan.high_noise_sample_steps <= 0 ? &x_t : nullptr);
+ 
+         h3_sampling.reset();
+         int64_t sampling_end = ggml_time_ms();
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2350,7 +2350,8 @@
+                                               const sd_cache_params_t* cache_params,
+                                               bool preview_final_step,
+                                               const sd::Tensor<float>& video_positions,
+-                                              bool seed_group_owns_runner) {
++                                              bool seed_group_owns_runner,
++                                              sd::Tensor<float>* h3_zero_input) {
+     struct RunnerEndOnExit {
+         GGMLRunner* runner = nullptr;
+         ~RunnerEndOnExit() {
+@@ -2458,16 +2459,30 @@
+     auto* h3 = version == VERSION_MINIMAX_H3
+                    ? dynamic_cast<H3AVFlowDenoiser*>(denoiser.get()) : nullptr;
+     WildH3Preview live_preview(version == VERSION_MINIMAX_H3 ? std::getenv("WILDLLAMA_H3_PREVIEW") : nullptr);
++    auto* timeline = wild_h3::active;
++    const bool donate = h3_zero_input == &init_latent;
++    // Only the regular video producer owns a disposable zero-filled input.
++    // A completed job has no RNG state. The window sampler still validates
++    // the checkpoint signature, completed unit and publication before use.
++    const bool restore_only = donate && timeline && noise.empty() && timeline->prepared_from > 0 &&
++                              timeline->prepared_from == int(timeline->motion ? timeline->windows.size() : sigmas.size()-1);
+     const bool packed_h3 = h3 && h3->video_channels == 24 && denoise_mask.empty() &&
+                            init_latent.dim() == 5 && init_latent.shape()[3] > 24 && init_latent.shape()[4] == 1 &&
+-                           !noise.empty() && noise.shape() == init_latent.shape();
++                           (restore_only || (!noise.empty() && noise.shape() == init_latent.shape()));
+     sd::Tensor<float> processed_init_latent = packed_h3 ? sd::Tensor<float>() : denoiser->process_latent_in(init_latent);
+     const sd::Tensor<float>& sampling_init_latent = processed_init_latent.empty()
+                                                         ? init_latent
+                                                         : processed_init_latent;
+     sd::Tensor<float> x_t;
+-    if (packed_h3) {
++    sd::Tensor<float> window_scratch;
++    if (packed_h3 && restore_only) {
++        x_t = std::move(*h3_zero_input);
++    } else if (packed_h3) {
+         x_t = wild_h3::initialize(init_latent, std::move(noise), sigmas[0], h3->shift / h3->audio_shift);
++        if (donate) {
++            if (timeline) window_scratch = std::move(*h3_zero_input);
++            else *h3_zero_input = {};
++        }
+     } else {
+         x_t = !noise.empty() ? denoiser->noise_scaling(sigmas[0], noise, sampling_init_latent) : sampling_init_latent;
+     }
+@@ -2522,7 +2537,9 @@
+         if (sd_version_is_ltxav(version) && !denoise_mask.empty()) {
+             timesteps_vec          = process_ltxav_video_timesteps(base_timesteps_vec, sampling_init_latent, denoise_mask);
+             audio_timesteps_tensor = sd::Tensor<float>({static_cast<int64_t>(base_timesteps_vec.size())}, base_timesteps_vec);
+-        } else {
++        } else if (!packed_h3) {
++            // Unmasked H3 uses the original timesteps. Its initial tensor
++            // has already been released or donated to the window sampler.
+             timesteps_vec = process_timesteps(timesteps_vec, sampling_init_latent, denoise_mask, step);
+         }
+         const std::vector<float>& scaling_timesteps_vec = (sd_version_is_ltxav(version) && !denoise_mask.empty())
+@@ -2909,7 +2926,15 @@
+         guidance_input.pred_uncond     = uncond_out.empty() ? nullptr : &uncond_out;
+         guidance_input.pred_img_uncond = img_uncond_out.empty() ? nullptr : &img_uncond_out;
+ 
+-        sd::guidance::GuiderOutput guided = primary_guidance.forward(guidance_input, {}, effective_guidance_scale);
++        sd::guidance::GuiderOutput guided;
++        if (packed_h3 && !use_apg_guidance && !has_skiplayer && !needs_uncond_denoised &&
++            uncond_out.empty() && img_uncond_out.empty()) {
++            // Plain CFG has only one prediction to return and no other
++            // consumer needs this conditional tensor.
++            guided.pred = std::move(cond_out);
++        } else {
++            guided = primary_guidance.forward(guidance_input, {}, effective_guidance_scale);
++        }
+         if (guided.pred.empty()) {
+             return {};
+         }
+@@ -2934,7 +2959,12 @@
+         {
+             sd::Tensor<float> skip_storage;
+             const auto& skip = scaled_or_original(x, c_skip, skip_storage);
+-            denoised = std::move(guided.pred) * c_out + skip;
++            if (packed_h3 && guided.pred.shape() == skip.shape()) {
++                denoised = std::move(guided.pred);
++                wild_h3::predict_in_place(denoised.data(), skip.data(), denoised.numel(), c_out);
++            } else {
++                denoised = std::move(guided.pred) * c_out + skip;
++            }
+             if (needs_uncond_denoised) {
+                 const auto& base = !img_uncond_out.empty() ? img_uncond_out : (!uncond_out.empty() ? uncond_out : cond_out);
+                 output.pred_uncond = base * c_out + skip;
+@@ -3006,15 +3036,15 @@
+                             (!cache_params || cache_params->mode == SD_CACHE_DISABLED) && !use_apg_guidance &&
+                             !has_skiplayer && std::none_of(generation_extensions.begin(), generation_extensions.end(),
+                                                           [](const auto& extension) { return extension->is_enabled(); });
+-    auto* timeline = wild_h3::active;
+     if (timeline && (!h3 || method != EULER_SAMPLE_METHOD ||
+                      !denoise_mask.empty() || (cache_params && cache_params->mode != SD_CACHE_DISABLED))) {
+         LOG_ERROR("H3 windows require Euler without a denoising mask or step caches");
+         return {};
+     }
+     auto x0_opt = timeline ? wild_h3::sample(*timeline, denoise, std::move(x_t), sigmas, audio_length,
+-                                              MiniMaxH3::VISUAL_COND_TIMESTEP, h3->audio_shift / h3->shift)
+-                           : sample_k_diffusion(method, denoise, x_t, sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser, wan_resume);
++                                              MiniMaxH3::VISUAL_COND_TIMESTEP, h3->audio_shift / h3->shift,
++                                              std::move(window_scratch))
++                           : sample_k_diffusion(method, denoise, std::move(x_t), sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser, wan_resume);
+     if (x0_opt.empty()) {
+         LOG_ERROR("Diffusion model sampling failed");
+         if (control_net) {

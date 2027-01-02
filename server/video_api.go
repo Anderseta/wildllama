@@ -169,7 +169,15 @@ func (v *imageService) registerVideoResult(job *imageJob, result imagegen.Result
 }
 
 func (v *imageService) writeVideoRecordLocked(stored storedVideo) error {
-	if err := writeImageJSON(v.videoRecordPath(stored.ID), stored); err != nil {
+	path := v.videoRecordPath(stored.ID)
+	if err := imageWriteAllowed(path); err != nil {
+		return err
+	}
+	// Both publication and the final timing update run under the queue
+	// lock. Avoid copying and indenting the entire escaped storyboard.
+	if err := writeMediaTemp(path, func(f *os.File) error {
+		return json.NewEncoder(videoJSONWriter{f}).Encode(stored)
+	}); err != nil {
 		return err
 	}
 	if v.videoArchive != nil {

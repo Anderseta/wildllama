@@ -751,3 +751,19 @@ matching `libwebp.dll` to compare encoded bytes. Run
 `minimax_decoder_projections_test.cpp` with `WILDLLAMA_VIDEO_PROGRESS=1`
 and `WILDLLAMA_H3_ATTENTION=flash` both with and without tiled transfers.
 Verify both audio and video with `minimax_video_parity.py`.
+
+### MiniMax H3 video in revision 93
+
+The packed H3 sampler updates the prediction and Euler state in place on
+the host. Plain single-prediction CFG can transfer ownership of its output.
+Other guidance modes keep their existing guidance calculation. Motion
+windows skip copying the prefix that the history pass replaces. The video
+pipeline can reuse its initial latent for window storage or for restoring
+a fully sampled clip. Checkpoint validation and the audio shift still apply.
+
+Build `minimax_packed_euler_test.cpp` and `minimax_windows_test.cpp`
+separately with C++17, assertions enabled, the prepared `src` include
+directory and `src/core/parallel.cpp`. Run both executables. On Windows
+the latter also tests shared-memory recovery. Pass `--bench` to the
+former to measure just the host prediction and Euler update against the
+original tensor expressions. These timings exclude inference and encoding.

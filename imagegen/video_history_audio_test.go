@@ -39,6 +39,34 @@ func TestMiniMaxHistoryAudioInputs(t *testing.T) {
 	}
 }
 
+func TestMiniMaxHistoryAudioFirstPackets(t *testing.T) {
+	// A source can use audio on track 1. Only the import scan may accept
+	// this order, and all five track 2 pictures must still pass inspection.
+	e := videoTestElement
+	audio := e([]byte{0xae}, []byte{0xd7, 0x81, 1, 0x83, 0x81, 2}, e([]byte{0x86}, []byte("A_OPUS")))
+	video := e([]byte{0xae}, []byte{0xd7, 0x81, 2, 0x83, 0x81, 1, 0xe0, 0x86, 0xb0, 0x81, 64, 0xba, 0x81, 64}, e([]byte{0x86}, []byte("V_VP8")))
+	tracks := e([]byte{0x16, 0x54, 0xae, 0x6b}, audio, video)
+	blocks := e([]byte{0xa3}, []byte{0x81, 0, 0, 0x80, 42})
+	for _, ms := range []byte{0, 42, 83, 125, 167} {
+		blocks = append(blocks, e([]byte{0xa3}, []byte{0x82, 0, ms, 0x80, 0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0, 0})...)
+	}
+	cluster := e([]byte{0x1f, 0x43, 0xb6, 0x75}, []byte{0xe7, 0x81, 0}, blocks)
+	raw := append([]byte{0x1a, 0x45, 0xdf, 0xa3, 0x80}, e([]byte{0x18, 0x53, 0x80, 0x67}, tracks, cluster)...)
+	scan := func(importing bool) error {
+		_, err := inspectVideoPackets(t.Context(), bytes.NewReader(raw), int64(len(raw)), 5, 64, 64, true, nil, nil, importing)
+		return err
+	}
+	require.NoError(t, scan(true))
+	require.ErrorContains(t, scan(false), "VP8 video track on WebM track 1")
+	last := bytes.LastIndex(raw, []byte{0x82, 0, 167, 0x80})
+	require.Positive(t, last)
+	raw[last+2]++
+	require.ErrorContains(t, scan(true), "timestamp conversion")
+	raw[last+2]--
+	raw[last+4] |= 1
+	require.ErrorContains(t, scan(true), "video frame 5")
+}
+
 // Only EBML headers and byte counters. No video or audio codec is used.
 func TestMiniMaxNativePCMExtent(t *testing.T) {
 	element := videoTestElement
