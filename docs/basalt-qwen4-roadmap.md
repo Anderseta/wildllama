@@ -4,6 +4,54 @@ This plan targets the Qwen4 35B A3B GGUF on a single 16 GiB RTX 5060 Ti with a b
 
 Basalt is a useful reference for scheduling and kernel design. Its published RTX 5090 runs use a model pack with different weight and activation formats, including NVFP4 experts, and report results separately for conversation, structured output and prose. Those numbers describe that setup. Use the same Q4_K_M file on both sides of a WildLlama comparison. [Basalt model formats and benchmarks](https://github.com/jesdga95/basalt/blob/d8b1b704/docs/models/qwen4-35b-a3b.md#L16-L34) · [Results by workload](https://github.com/jesdga95/basalt/blob/d8b1b704/docs/models/qwen4-35b-a3b.md#L131-L153)
 
+## Host optimizations for GGUF and Qwen4
+
+These paths are automatic on compatible inputs. Sampling parameters, expert
+selection, weight precision, context length and memory budgets stay under the
+existing profile. The implementation adapts ideas from [Basalt at
+8e8b8f31](https://github.com/jesdga95/basalt/tree/8e8b8f3146538d1c244111a3d6b32f2339480de9)
+to the native GGUF runner.
+
+| Area | WildLlama behavior | Basalt reference |
+| --- | --- | --- |
+| Expert routing | Plan evictions together and group top-8 routes while preserving the priority and tie order. Borrow a projection's slot map once per transfer after priming. | [Placement](https://github.com/jesdga95/basalt/blob/8e8b8f3146538d1c244111a3d6b32f2339480de9/src/core/expert_tier_fetch.cpp), [routing](https://github.com/jesdga95/basalt/blob/8e8b8f3146538d1c244111a3d6b32f2339480de9/src/models/qwen4exp/prefill/routing.cpp) |
+| Host weights | With locked weights, validate the maximum unsigned ID per supported route and recheck bounds for every alias. With partial residency, expand narrow Engram windows in the existing queue. File mappings coalesce identical page requests. | [Engram reads](https://github.com/jesdga95/basalt/blob/8e8b8f3146538d1c244111a3d6b32f2339480de9/src/ngram/ple_reader.cpp) |
+| Qwen4 history | Advance the n-gram predecessor cursor once per batch and compute exact row IDs. Rebuild fixed-rank indexer groups from the earliest modified position. Edits that move the sequence start rebuild the full index. | [PLE](https://github.com/jesdga95/basalt/blob/8e8b8f3146538d1c244111a3d6b32f2339480de9/src/models/qwen4exp/prefill/ple.cpp), [state](https://github.com/jesdga95/basalt/blob/8e8b8f3146538d1c244111a3d6b32f2339480de9/src/models/qwen4exp/serve/engine.hpp) |
+| Prompt masks | Fill each causal row from an advancing visibility boundary when the single-sequence layout is proven ordered. Holes, incompatible image positions, sliding windows and ALiBi keep the existing mask logic. | [Prompt blocks](https://github.com/jesdga95/basalt/blob/8e8b8f3146538d1c244111a3d6b32f2339480de9/src/models/qwen4exp/prefill/qsa.cpp) |
+| Host sampling | Preview the exact effects of sparse penalties and logit bias, keep a witness just beyond top-k and apply the sampler once to the original winners. Unsupported filters, ties, grammar, requested probabilities and backend sampling keep their existing handling. | [Compact sampling](https://github.com/jesdga95/basalt/blob/8e8b8f3146538d1c244111a3d6b32f2339480de9/src/kernels/cuda/sampler_compact.cuh) |
+| Chats and tools | Reuse encoded text only within one over-budget request. Each proposed cut still runs template rendering and token counting. Tool argument decoders share complete JSON validation. | [Prompt prefix](https://github.com/jesdga95/basalt/blob/8e8b8f3146538d1c244111a3d6b32f2339480de9/serve/prompt_prefix_cache.py), [output parser](https://github.com/jesdga95/basalt/blob/8e8b8f3146538d1c244111a3d6b32f2339480de9/serve/output_parser.py) |
+
+### Checking the host paths
+
+Use the same CPU toolchain and GGML backend on both builds. The reference
+revision is `505465c3` with native patches through 234. The script creates
+small fixtures in an existing scratch directory, compares exact token IDs,
+scores when requested, cache lengths and stop reasons, then removes its files.
+It uses NumPy and the pinned native tree's `gguf-py`.
+
+```sh
+python -B scripts/gpu-first/tests/test-qwen4-host.py \
+  --native-source <patched-source> --output <scratch> \
+  --baseline <previous-cpu-llama-server> --candidate <new-cpu-llama-server>
+```
+
+The test covers a dense control, Qwen4 with PLE, MTP and a larger vocabulary.
+Windows adds locked weights, partial sectors and full pages. For checkpoint
+restores use [the state-cache checks](state-cache-efficiency.md).
+
+The standalone C++ checks in `scripts/gpu-first/tests` use C++17 with assertions
+enabled. Build `test-moe-batched-routing`, `test-qwen4-pool-prefix`,
+`test-qwen4-ple-rows`, `test-ordered-prompt-mask` and `test-embedding-row-prefetch`
+with the patched source and GGML headers. Link `test-sparse-top-k` with matching
+llama, llama-common and GGML libraries. For the cache tests run
+`test-moe-copy-plan <scratch>` and `test-moe-ram --cache <scratch>` in the
+patched native tree.
+
+The component benchmarks measure CPU work and logical file reads. To measure
+GPU throughput separately, hold the GGUF, profile, prompt, cache state and
+draft settings constant and compare warm generation and prompt ingestion
+independently. The host paths require no new GPU buffers.
+
 ## Available for isolated testing
 
 - `WILDLLAMA_MOE_PACKED_ROUTE=1` removes the redundant CUDA lookup of slots for up to 32 routed entries in the normal expert cache. The existing bank uploads still finish before dependent compute. The CUDA fixture matched all 6,192 Qwen4 logits and all 6,216 Qwen3 MoE logits exactly, with the same expert-memory accounting.

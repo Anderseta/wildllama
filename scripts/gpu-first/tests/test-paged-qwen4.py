@@ -20,10 +20,12 @@ import time
 import urllib.request
 
 
-def fixture(path, source, gdn_width=16, looped=False):
+def fixture(path, source, gdn_width=16, looped=False, *, host=False, vocab_size=258):
     # Looped requires 40 physical layers. Shrink its expert banks to keep
     # the fixture small and leave different experts cold on each visit.
     layers, experts, active = (40, 32, 2) if looped else (4, 256, 8)
+    if host:
+        experts = 32
     sys.path.insert(0, str(source / "gguf-py"))
     import gguf
     import numpy as np
@@ -35,11 +37,11 @@ def fixture(path, source, gdn_width=16, looped=False):
     printable = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     extra = iter(range(256, 512))
     vocab = [chr(i if i in printable else next(extra)) for i in range(256)]
-    writer.add_token_list(vocab + ["aa", "<|endoftext|>"])
+    writer.add_token_list(vocab + ["aa", "<|endoftext|>"] + [f"t_{i}" for i in range(vocab_size - 258)])
     writer.add_token_merges(["a a"])
     writer.add_eos_token_id(257)
     for key, val in {
-        "block_count": layers, "context_length": 1024, "embedding_length": 256,
+        "block_count": layers, "context_length": 4096 if host else 1024, "embedding_length": 256,
         "attention.head_count": 16, "attention.head_count_kv": 2,
         "attention.key_length": 32, "attention.value_length": 32,
         "expert_count": experts, "expert_used_count": active,
@@ -81,8 +83,8 @@ def fixture(path, source, gdn_width=16, looped=False):
         else:
             writer.add_tensor(name, values)
 
-    tensor("output.weight", 258, 256)
-    tensor("token_embd.weight", 258, 256)
+    tensor("output.weight", vocab_size, 256)
+    tensor("token_embd.weight", vocab_size, 256)
     tensor("output_hc_down.weight", 32, 1024)
     tensor("output_hc_norm.weight", 1024)
     tensor("output_hc_up.weight", 1024, 32)
