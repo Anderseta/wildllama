@@ -1,0 +1,269 @@
+diff --git a/common/mtp-raw-top-k.h b/common/mtp-raw-top-k.h
+index 71ba279..3e82129 100644
+--- a/common/mtp-raw-top-k.h
++++ b/common/mtp-raw-top-k.h
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstdint>
+ #include <limits>
+ #include <vector>
+ 
+@@ -74,13 +75,24 @@ COMMON_MTP_AVX_FN inline bool scan_avx(const float * logits, int i, int end, lla
+     for (; i < end; i += 32) {
+         const __m256 threshold = _mm256_set1_ps(heap[0].logit);
+         const float * scores = logits + i;
+-        const __m256 left = _mm256_and_ps(below_threshold(scores, threshold, lowest),
+-                                          below_threshold(scores + 8, threshold, lowest));
+-        const __m256 right = _mm256_and_ps(below_threshold(scores + 16, threshold, lowest),
+-                                           below_threshold(scores + 24, threshold, lowest));
+-        const __m256 skip = _mm256_and_ps(left, right);
++        const __m256 a = below_threshold(scores, threshold, lowest);
++        const __m256 b = below_threshold(scores + 8, threshold, lowest);
++        const __m256 c = below_threshold(scores + 16, threshold, lowest);
++        const __m256 d = below_threshold(scores + 24, threshold, lowest);
++        const __m256 skip = _mm256_and_ps(_mm256_and_ps(a, b), _mm256_and_ps(c, d));
+         if (_mm256_movemask_ps(skip) == 255) { continue; }
+-        for (int j = i; j < i + 32; ++j) {
++        // The cutoff only rises. Process promising or non-finite lanes in
++        // token order instead of rescanning all 32 when a single one wins.
++        uint32_t mask = ~(uint32_t(_mm256_movemask_ps(a)) | (uint32_t(_mm256_movemask_ps(b)) << 8) |
++                          (uint32_t(_mm256_movemask_ps(c)) << 16) | (uint32_t(_mm256_movemask_ps(d)) << 24));
++        for (; mask; mask &= mask - 1) {
++#if defined(_MSC_VER) && !defined(__clang__)
++            unsigned long lane;
++            _BitScanForward(&lane, mask);
++#else
++            const int lane = __builtin_ctz(mask);
++#endif
++            const int j = i + int(lane);
+             if (!std::isfinite(logits[j])) { return false; }
+             consider(heap, k, j, logits[j]);
+         }
+@@ -89,31 +101,18 @@ COMMON_MTP_AVX_FN inline bool scan_avx(const float * logits, int i, int end, lla
+ }
+ #endif
+ 
+-} // namespace common_mtp_top_k_detail
+-
+-// Keep one witness beyond the cutoff; ties defer to the original sampler.
+-inline bool common_mtp_raw_top_k(const float * logits, int n, int k, std::vector<llama_token_data> & out) {
+-    if (!logits || k < 1 || k >= 128 || n < 4096) { return false; }
+-    const auto descending = [](const auto & a, const auto & b) { return a.logit > b.logit; };
+-    std::array<llama_token_data, 128> heap;
+-    const auto end = heap.begin() + k + 1;
+-    for (int i = 0; i <= k; ++i) {
+-        if (!std::isfinite(logits[i])) { return false; }
+-        heap[i] = {i, logits[i], 0.0f};
+-    }
+-    std::make_heap(heap.begin(), end, descending);
+-    int i = k + 1;
++inline bool scan(const float * logits, int i, int n, llama_token_data * heap, int k) {
+ #ifdef COMMON_MTP_AVX_FN
+-    if (common_mtp_top_k_detail::has_avx()) {
++    if (n - i >= 32 && has_avx()) {
+         const int end32 = n - (n - i) % 32;
+-        if (!common_mtp_top_k_detail::scan_avx(logits, i, end32, heap.data(), k)) { return false; }
++        if (!scan_avx(logits, i, end32, heap, k)) { return false; }
+         i = end32;
+     }
+ #endif
+ #ifdef COMMON_MTP_SSE2
+     const __m128 lowest = _mm_set1_ps(-std::numeric_limits<float>::max());
+     for (; i <= n - 16; i += 16) {
+-        const __m128 threshold = _mm_set1_ps(heap.front().logit);
++        const __m128 threshold = _mm_set1_ps(heap[0].logit);
+         const auto outside = [&](int offset) {
+             const __m128 v = _mm_loadu_ps(logits + i + offset);
+             return _mm_and_ps(_mm_cmple_ps(v, threshold), _mm_cmpge_ps(v, lowest));
+@@ -122,19 +121,59 @@ inline bool common_mtp_raw_top_k(const float * logits, int n, int k, std::vector
+         if (_mm_movemask_ps(all) == 15) { continue; }
+         for (int j = i; j < i + 16; ++j) {
+             if (!std::isfinite(logits[j])) { return false; }
+-            common_mtp_top_k_detail::consider(heap.data(), k, j, logits[j]);
++            consider(heap, k, j, logits[j]);
+         }
+     }
+ #endif
+     for (; i < n; ++i) {
+         if (!std::isfinite(logits[i])) { return false; }
+-        common_mtp_top_k_detail::consider(heap.data(), k, i, logits[i]);
++        consider(heap, k, i, logits[i]);
+     }
++    return true;
++}
++
++} // namespace common_mtp_top_k_detail
++
++// Keep one witness beyond the cutoff; ties defer to the original sampler.
++// Sparse corrections split the dense row into unmodified vectorizable spans.
++// This accounts even for promoted tokens far below the original cutoff.
++inline bool common_mtp_raw_top_k(const float * logits, int n, int k, std::vector<llama_token_data> & out,
++                                 const llama_token_data * changes = nullptr, size_t count = 0) {
++    if (!logits || k < 1 || k >= 128 || n < 4096 || count > 128 || (count && !changes)) { return false; }
++    for (size_t j = 0; j < count; ++j) {
++        if (changes[j].id < 0 || changes[j].id >= n || (j && changes[j].id <= changes[j - 1].id) ||
++                (!std::isfinite(changes[j].logit) && changes[j].logit != -std::numeric_limits<float>::infinity())) {
++            return false;
++        }
++    }
++    const auto descending = [](const auto & a, const auto & b) { return a.logit > b.logit; };
++    std::array<llama_token_data, 128> heap;
++    const auto end = heap.begin() + k + 1;
++    size_t pos = 0;
++    for (int i = 0; i <= k; ++i) {
++        if (!std::isfinite(logits[i])) { return false; }
++        const float value = pos < count && changes[pos].id == i ? changes[pos++].logit : logits[i];
++        heap[i] = {i, value, 0.0f};
++    }
++    std::make_heap(heap.begin(), end, descending);
++    int start = k + 1;
++    for (; pos < count; ++pos) {
++        const auto & change = changes[pos];
++        if (!common_mtp_top_k_detail::scan(logits, start, change.id, heap.data(), k)) { return false; }
++        common_mtp_top_k_detail::consider(heap.data(), k, change.id, change.logit);
++        start = change.id + 1;
++    }
++    if (!common_mtp_top_k_detail::scan(logits, start, n, heap.data(), k)) { return false; }
+     std::sort_heap(heap.begin(), end, descending);
+     for (int j = 1; j <= k; ++j) {
+         if (heap[j].logit == heap[j - 1].logit) { return false; }
+     }
+     out.assign(heap.begin(), end - 1);
++    // Let the normal chain perform its own filters once on the raw winners.
++    // The preview never writes through to the model's logits or advances RNG.
++    if (count) {
++        for (auto & token : out) { token.logit = logits[token.id]; }
++    }
+     return true;
+ }
+ 
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 381e0bc..ce60a5f 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -849,15 +849,20 @@ static bool try_raw_top_k(common_sampler * sampler, llama_context * ctx, const l
+             sampler->params.n_probs != 0 || common_reasoning_budget_get_state(sampler->rbudget) == REASONING_BUDGET_FORCING) {
+         return false;
+     }
+-    const int k = llama_sampler_leading_top_k(sampler->chain);
+-    if (k <= 0 || k >= 128) { return false; }
+     if (sampler->raw_top_k_retry) {
+         --sampler->raw_top_k_retry;
+         return false;
+     }
+     const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+     if (n < 4096) { return false; }
+-    if (!common_mtp_raw_top_k(output.raw_logits, n, k, sampler->cur)) {
++    std::array<llama_token_data, 128> changes;
++    size_t count = 0;
++    int k = llama_sampler_leading_top_k(sampler->chain);
++    if (k == 0) {
++        k = llama_sampler_sparse_top_k(sampler->chain, output.raw_logits, n, changes.data(), changes.size(), count);
++    }
++    if (k <= 0 || k >= 128) { return false; }
++    if (!common_mtp_raw_top_k(output.raw_logits, n, k, sampler->cur, changes.data(), count)) {
+         if (++sampler->raw_top_k_misses == 3) {
+             sampler->raw_top_k_misses = 0;
+             sampler->raw_top_k_retry = 16;
+@@ -865,7 +870,7 @@ static bool try_raw_top_k(common_sampler * sampler, llama_context * ctx, const l
+         return false;
+     }
+     sampler->raw_top_k_misses = 0;
+-    sampler->cur_p = {sampler->cur.data(), sampler->cur.size(), -1, true};
++    sampler->cur_p = {sampler->cur.data(), sampler->cur.size(), -1, count == 0};
+     ++sampler->candidate_rows;
+     return true;
+ }
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index 5bd07ea..d37a341 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -4510,6 +4510,71 @@ struct llama_sampler * llama_sampler_init_logit_bias(
+     );
+ }
+ 
++int32_t llama_sampler_sparse_top_k(const llama_sampler * sampler, const float * logits, int32_t n_vocab,
++                                   llama_token_data * changes, size_t capacity, size_t & count) {
++    count = 0;
++    // On small vocabularies sorting a sparse history can cost more than
++    // materializing the full row. The zero-correction path stays independent.
++    if (!sampler || !llama_sampler_is_chain(sampler) || !logits || !changes || n_vocab < 16384) { return 0; }
++    const auto & chain = *static_cast<const llama_sampler_chain *>(sampler->ctx);
++    if (chain.is_init || chain.guard_finite_sampling) { return 0; }
++
++    // Recognize the actual builtins on this invocation. A chain can change
++    // between calls, and user-defined filters may have identical names.
++    const llama_sampler_logit_bias * bias = nullptr;
++    llama_sampler * penalties = nullptr;
++    int32_t k = 0;
++    for (const auto & entry : chain.samplers) {
++        const auto * iface = entry.ptr->iface;
++        if (iface == &llama_sampler_empty_i) { continue; }
++        if (iface == &llama_sampler_top_k_i) {
++            k = static_cast<const llama_sampler_top_k *>(entry.ptr->ctx)->k;
++            break;
++        }
++        if (iface == &llama_sampler_logit_bias_i && !bias && !penalties) {
++            bias = static_cast<const llama_sampler_logit_bias *>(entry.ptr->ctx);
++        } else if ((iface == &llama_sampler_penalties_canonical_i || iface == &llama_sampler_penalties_i) && !penalties) {
++            penalties = entry.ptr;
++        } else {
++            return 0;
++        }
++    }
++    if (k <= 0 || k >= 128 || (!bias && !penalties)) { return 0; }
++    const auto by_id = [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; };
++    size_t used = 0;
++    if (bias) {
++        if (bias->n_vocab != n_vocab || bias->logit_bias.size() > capacity) { return 0; }
++        for (const auto & b : bias->logit_bias) {
++            if (b.token < 0 || b.token >= n_vocab || !std::isfinite(logits[b.token])) { return 0; }
++            changes[used++] = {b.token, logits[b.token] + b.bias, 0.f};
++        }
++        std::sort(changes, changes + used, by_id);
++        // On a reordered list the bias sampler handles the first matching
++        // entry. Duplicate biases must therefore stay on the original row.
++        for (size_t i = 1; i < used; ++i) {
++            if (changes[i-1].id == changes[i].id) { return 0; }
++        }
++    }
++    if (penalties) {
++        const auto * history = static_cast<const llama_sampler_penalties *>(penalties->ctx);
++        if (history->n_vocab != n_vocab || history->token_count.size() > capacity) { return 0; }
++        const size_t biased = used;
++        for (const auto & entry : history->token_count) {
++            const llama_token id = entry.first;
++            if (id < 0 || id >= n_vocab || !std::isfinite(logits[id])) { return 0; }
++            const llama_token_data token = {id, logits[id], 0.f};
++            if (biased && std::binary_search(changes, changes + biased, token, by_id)) { continue; }
++            if (used == capacity) { return 0; }
++            changes[used++] = token;
++        }
++        if (used != biased) { std::sort(changes, changes + used, by_id); }
++        llama_token_data_array view = {changes, used, -1, false};
++        llama_sampler_penalties_apply_general(penalties, &view);
++    }
++    count = used;
++    return k;
++}
++
+ // infill
+ 
+ //#define GGML_DEBUG_SAMPLER_INFILL
+diff --git a/src/llama-sampler.h b/src/llama-sampler.h
+index ea09227..5001f54 100644
+--- a/src/llama-sampler.h
++++ b/src/llama-sampler.h
+@@ -66,6 +66,10 @@ LLAMA_API bool llama_sampler_backend_selected_only(const llama_sampler * sampler
+ LLAMA_API bool llama_sampler_backend_selected_only_ready(const llama_sampler * sampler);
+ // Stateless top-k+1 with raw logits retained for grammar and budget fallback.
+ LLAMA_API int32_t llama_sampler_leading_top_k(const llama_sampler * chain);
++// Read-only CPU preview for a bias/penalty prefix followed by top-k. Write
++// corrections in ascending token order. Zero k requires the full row.
++LLAMA_API int32_t llama_sampler_sparse_top_k(const llama_sampler * chain, const float * logits, int32_t n_vocab,
++                                            llama_token_data * changes, size_t capacity, size_t & count);
+ LLAMA_API llama_sampler * llama_sampler_init_thinking_prefilter(const llama_sampler * chain, int32_t n_vocab);
+ LLAMA_API llama_sampler * llama_sampler_init_gpu_distribution(const llama_sampler * chain, int32_t n_vocab);
+ LLAMA_API bool llama_sampler_is_gpu_distribution(const llama_sampler * sampler);
