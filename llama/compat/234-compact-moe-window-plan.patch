@@ -1,0 +1,95 @@
+diff --git a/src/llama-moe-partition.h b/src/llama-moe-partition.h
+index 2fa97ef..9319ec3 100644
+--- a/src/llama-moe-partition.h
++++ b/src/llama-moe-partition.h
+@@ -27,18 +27,35 @@ inline std::vector<window> plan(const int32_t * ids, size_t tokens, size_t k,
+     }
+     if (!tokens) { return {}; }
+     if (!ids) { throw std::invalid_argument("expert partition IDs are missing"); }
+-    std::vector<uint32_t> seen(expert_count, 0);
++    // A generation tag counts each expert once in this window. Keep up
++    // to 512 tags in 1 KiB of local storage. Larger models use a single
++    // allocation, with the same wrap-around handling on both paths.
++    constexpr size_t local_capacity = 512;
++    uint16_t local[local_capacity];
++    std::vector<uint16_t> extra;
++    uint16_t * seen = local;
++    if (expert_count <= local_capacity) {
++        std::fill_n(local, expert_count, 0);
++    } else {
++        extra.resize(expert_count);
++        seen = extra.data();
++    }
+     std::vector<window> windows;
+-    windows.reserve(std::min<size_t>(tokens, 64));
+-    uint32_t generation = 1;
++    // Even fully disjoint routes fit floor(capacity / k) whole tokens.
++    // The earlier overflow check bounds tokens * k.
++    const size_t min_tokens = std::max<size_t>(1, slot_capacity / k);
++    const size_t max_windows = slot_capacity >= std::min(tokens * k, expert_count) ? 1 : 1 + (tokens - 1) / min_tokens;
++    windows.reserve(std::min<size_t>(max_windows, 64));
++    uint16_t generation = 1;
+     size_t begin = 0, unique = 0;
+     auto add = [&](size_t token) {
+         for (size_t selected = 0; selected < k; ++selected) {
+             const int32_t expert = ids[token * k + selected];
+-            if (expert < 0 || size_t(expert) >= expert_count) {
++            if (uint32_t(expert) >= uint32_t(expert_count)) {
+                 throw std::invalid_argument("expert partition contains an invalid expert ID");
+             }
+-            if (seen[expert] != generation) { seen[expert] = generation; ++unique; }
++            unique += size_t(seen[expert] != generation);
++            seen[expert] = generation;
+         }
+     };
+     for (size_t token = 0; token < tokens; ++token) {
+@@ -51,7 +68,7 @@ inline std::vector<window> plan(const int32_t * ids, size_t tokens, size_t k,
+         windows.push_back({ begin, token - begin, before });
+         begin = token;
+         unique = 0;
+-        if (++generation == 0) { std::fill(seen.begin(), seen.end(), 0); generation = 1; }
++        if (++generation == 0) { std::fill_n(seen, expert_count, 0); generation = 1; }
+         add(token);
+         if (unique > slot_capacity) {
+             throw std::invalid_argument("one token selects more experts than the cache can hold");
+diff --git a/tests/test-moe-partition.cpp b/tests/test-moe-partition.cpp
+index f158a66..46840de 100644
+--- a/tests/test-moe-partition.cpp
++++ b/tests/test-moe-partition.cpp
+@@ -60,6 +60,28 @@ void boundaries() {
+     require(exact.size() == 1 && exact[0].unique == 4, "exact-capacity token was rejected");
+ }
+ 
++void generation_wrap() {
++    // Keep expert zero untouched across the rollover. It had tag 1 in
++    // the original window and must count as a miss when tag 1 is reused.
++    const size_t last = std::numeric_limits<uint16_t>::max();
++    for (const int32_t experts : {512, 513, 2048}) {
++        std::vector<int32_t> ids(last + 3, 0);
++        for (size_t i = 1; i <= last; ++i) {
++            ids[i] = experts - 1 - int32_t(i % 2);
++        }
++        ids[last + 2] = experts - 1;
++        auto windows = llama_moe_partition::plan(ids.data(), ids.size(), 1, 1, experts);
++        require(windows.size() == ids.size(), "generation wrap lost a window");
++        for (size_t i = 0; i < windows.size(); ++i) {
++            require(windows[i].begin == i && windows[i].tokens == 1 && windows[i].unique == 1, "stale expert tag");
++        }
++        const int32_t invalid[] = {0, experts - 1, experts};
++        rejects([&] { llama_moe_partition::plan(invalid, 1, 3, experts, experts); });
++        const auto wide = llama_moe_partition::plan(ids.data(), ids.size(), 1, std::numeric_limits<size_t>::max(), experts);
++        require(wide.size() == 1 && wide[0].unique == 3, "wide expert budget");
++    }
++}
++
+ void randomized_maximality() {
+     std::mt19937 random(20261025);
+     for (int test = 0; test < 10000; ++test) {
+@@ -98,6 +120,7 @@ int main() {
+     try {
+         repeated_and_disjoint();
+         boundaries();
++        generation_wrap();
+         randomized_maximality();
+         std::puts("PASS: exact expert unions, maximal prompt windows and token-order preservation");
+         return 0;
