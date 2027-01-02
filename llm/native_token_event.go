@@ -116,6 +116,15 @@ type nativeCompletionEvent struct {
 type nativeTokenText struct {
 	strings.Builder
 	scratch [128]byte
+	scores  *nativeScoreScratch
+}
+
+// convertLogprobs copies the row and numbers into the callback's result.
+// Only the strings and vocabulary bytes must outlive the next event.
+// Allocate this scratch once, and only for streams that include scores.
+type nativeScoreScratch struct {
+	row    [21]llamaServerTokenProb
+	values [21]float64
 }
 
 func (t *nativeTokenText) copyToken(text []byte) string {
@@ -217,18 +226,24 @@ func (f *nativeTokenFrame) escapedText(first int, scratch []byte) []byte {
 // probs_vector_to_json sends one sampled token and a flat list of alternatives
 // per partial event. Size both arrays once. The count is only a sizing hint:
 // check every field and delimiter before publishing any of the row.
-func (f *nativeTokenFrame) logprobRow() []llamaServerTokenProb {
+func (f *nativeTokenFrame) logprobRow(text *nativeTokenText) []llamaServerTokenProb {
 	n := bytes.Count(*f, []byte(`{"id":`))
 	if n < 2 || n > 21 || !f.take("[") {
 		return nil
 	}
-	row := make([]llamaServerTokenProb, n)
-	scores := make([]float64, n)
-	if !f.logprobToken(&row[0], &scores[0], ',') || !f.take(`,"top_logprobs":[`) {
+	if text.scores == nil {
+		text.scores = new(nativeScoreScratch)
+	}
+	row := text.scores.row[:n:n]
+	scores := text.scores.values[:n]
+	// Typical candidates are one or two bytes. Each slice has a separate
+	// capacity boundary so appending to one token cannot change another.
+	storage := make([]int, 0, 2*n)
+	if !f.logprobToken(&row[0], &scores[0], ',', text, &storage) || !f.take(`,"top_logprobs":[`) {
 		return nil
 	}
 	for i := 1; i < n; i++ {
-		if (i > 1 && !f.take(",")) || !f.logprobToken(&row[i], &scores[i], '}') || !f.take("}") {
+		if (i > 1 && !f.take(",")) || !f.logprobToken(&row[i], &scores[i], '}', text, &storage) || !f.take("}") {
 			return nil
 		}
 	}
@@ -239,7 +254,7 @@ func (f *nativeTokenFrame) logprobRow() []llamaServerTokenProb {
 	return row[:1:1]
 }
 
-func (f *nativeTokenFrame) logprobToken(dst *llamaServerTokenProb, score *float64, delim byte) bool {
+func (f *nativeTokenFrame) logprobToken(dst *llamaServerTokenProb, score *float64, delim byte, text *nativeTokenText, storage *[]int) bool {
 	if !f.take(`{"id":`) || !f.number() || !f.take(`,"token":`) {
 		return false
 	}
@@ -254,14 +269,20 @@ func (f *nativeTokenFrame) logprobToken(dst *llamaServerTokenProb, score *float6
 	if end < 0 {
 		return false
 	}
-	raw, _, ok := readCompactTokenIDs((*f)[:end+1], false)
+	space := *storage
+	if end > 4*cap(space) {
+		// A byte uses at most three digits and a separator. Size an
+		// outlier exactly rather than repeatedly growing the shared tail.
+		space = nil
+	}
+	raw, _, ok := readCompactTokenIDsInto((*f)[:end+1], false, 1, space)
 	*f = (*f)[end+1:]
 	if !ok || !f.take(`,"logprob":`) {
 		return false
 	}
 	end = bytes.IndexByte(*f, delim)
 	// ParseFloat also accepts non-JSON forms such as NaN and hexadecimal.
-	if end < 1 || end > 32 || !json.Valid((*f)[:end]) {
+	if end < 1 || end > 32 || !validNativeScore((*f)[:end]) {
 		return false
 	}
 	value, err := strconv.ParseFloat(string((*f)[:end]), 64)
@@ -270,8 +291,40 @@ func (f *nativeTokenFrame) logprobToken(dst *llamaServerTokenProb, score *float6
 	}
 	*f = (*f)[end:]
 	*score = value
-	*dst = llamaServerTokenProb{Token: string(label), Bytes: raw, Logprob: score}
+	if space != nil {
+		*storage = raw[len(raw):]
+	}
+	*dst = llamaServerTokenProb{Token: text.copyToken(label), Bytes: raw[:len(raw):len(raw)], Logprob: score}
 	return true
+}
+
+// Fast validation for ordinary decimals. Leave exponents and other unusual
+// forms to the standard JSON scanner. ParseFloat still does all rounding.
+func validNativeScore(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	digits := raw
+	if raw[0] == '-' {
+		digits = raw[1:]
+	}
+	i := 0
+	for i < len(digits) && digits[i]-'0' < 10 {
+		i++
+	}
+	if i == 0 || i > 1 && digits[0] == '0' {
+		return false
+	}
+	if i < len(digits) && digits[i] == '.' {
+		i++
+		if i == len(digits) || digits[i]-'0' >= 10 {
+			return false
+		}
+		for i < len(digits) && digits[i]-'0' < 10 {
+			i++
+		}
+	}
+	return i == len(digits) || json.Valid(raw)
 }
 
 func (r *nativeCompletionEvent) DecodeCompactEvent(event []byte) bool {
@@ -301,7 +354,7 @@ func (r *nativeCompletionEvent) DecodeCompactEvent(event []byte) bool {
 	}
 	var probs []llamaServerTokenProb
 	if f.take(`,"completion_probabilities":`) {
-		if probs = f.logprobRow(); probs == nil {
+		if probs = f.logprobRow(&r.text); probs == nil {
 			return false
 		}
 	}
@@ -350,7 +403,7 @@ func (r *nativeChatEvent) DecodeCompactEvent(event []byte) bool {
 		if !f.take(`},"logprobs":{"content":`) {
 			return false
 		}
-		if probs = f.logprobRow(); probs == nil || !r.validMetadata(f) {
+		if probs = f.logprobRow(&r.text); probs == nil || !r.validMetadata(f) {
 			return false
 		}
 	}

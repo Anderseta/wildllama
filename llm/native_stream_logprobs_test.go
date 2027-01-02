@@ -82,6 +82,39 @@ func TestNativeStreamLogprobs(t *testing.T) {
 	}
 }
 
+func TestNativeScoreStorageAcrossEvents(t *testing.T) {
+	var event nativeCompletionEvent
+	var old []Logprob
+	for _, top := range []int{20, 1, 3, 20} {
+		raw := []byte(nativeScoreFixture(false, top))
+		if top == 1 {
+			raw = []byte(strings.ReplaceAll(string(raw), "[32,97]", "[1,2,3,4,5,6,7,8,9,10,11,12]"))
+		}
+		if !event.DecodeCompactEvent(raw) {
+			t.Fatalf("failed to read %d alternatives", top)
+		}
+		clear(raw)
+		got := convertLogprobs(event.CompletionProbabilities, true)
+		if len(got) != 1 || len(got[0].TopLogprobs) != top {
+			t.Fatal("incorrect row size")
+		}
+		if old == nil {
+			old = got
+			continue
+		}
+		for _, item := range append(got[0].TopLogprobs, got[0].TokenLogprob) {
+			if len(item.Bytes) != cap(item.Bytes) {
+				t.Fatal("overlapping byte capacity")
+			}
+			clear(item.Bytes)
+		}
+		if !reflect.DeepEqual(old[0].TopLogprobs[0], TokenLogprob{Token: " a", Bytes: []int{32, 97}, Logprob: -1.125}) ||
+			old[0].Logprob != -0.0025 || old[0].Bytes[0] != 240 {
+			t.Fatal("later event changed published probabilities")
+		}
+	}
+}
+
 func BenchmarkNativeStreamLogprobs(b *testing.B) {
 	const count = 256
 	for _, tc := range []struct {
