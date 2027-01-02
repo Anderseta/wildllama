@@ -1,0 +1,417 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 88f8d2e..6621d93 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-moe-cache.h"
+ #include "llama-moe-route-plan.h"
++#include "llama-moe-victims.h"
+ #include "llama-moe-prompt-admission.h"
+ #include "llama-moe-route-selection.h"
+ #include "models/models.h"
+@@ -78,11 +79,10 @@ struct moe_cache_slru {
+         history.resize(layers * n_expert);
+         period = uint32_t(std::max<size_t>(1, group_layers) * 128);
+     }
+-    void observe(int32_t layer, int32_t expert, bool anchor) {
++    void observe(int32_t layer, int32_t expert, bool anchor, uint32_t epoch) {
+         record(layer, expert);
+         if (history.empty()) { return; }
+         auto & h = history[size_t(layer)*n_expert + expert];
+-        const uint32_t epoch = seen_gen / period;
+         // The anchor is a committed token. Later speculative rows may be
+         // rejected. Never use this score to change the actual route.
+         h.score = uint16_t(std::min(65535, h.value(epoch) + (anchor ? 4 : 1)));
+@@ -115,7 +115,7 @@ struct moe_cache_slru {
+         horizon = uint32_t(group_layers) * 16;
+         // Scan metadata only on misses. With a larger bank increase the
+         // protected share, always retaining an entire layer for prefill.
+-        scan_limit = 64;
++        scan_limit = llama_moe_victims::max_scan;
+         if (uint64_t(n_slots) * 8 >= uint64_t(group_layers) * n_expert * 3) {
+             protected_limit = std::max(protected_limit,
+                 std::min(n_slots - n_expert, int32_t(int64_t(n_slots)*65/100)));
+@@ -143,8 +143,8 @@ struct moe_cache_slru {
+         r.last = seen_gen;
+     }
+ 
+-    uint32_t retention(uint32_t key) const {
+-        uint32_t value = history.empty() ? 0 : uint32_t(history[key].value(seen_gen / period)) * 16;
++    uint32_t retention(uint32_t key, uint32_t epoch) const {
++        uint32_t value = history.empty() ? 0 : uint32_t(history[key].value(epoch)) * 16;
+         if (timing.empty()) { return value; }
+         const auto & r = timing[key];
+         if (distance && r.gap) {
+@@ -213,7 +213,7 @@ struct moe_cache_slru {
+         }
+     }
+ 
+-    int32_t victim(int32_t il, bool probation_only) const {
++    int32_t victim(int32_t il, bool probation_only, uint32_t epoch) const {
+         const uint32_t base = uint32_t(il)*uint32_t(n_expert);
+         const int segments = probation_only ? 1 : 2;
+         for (int segment = 0; segment < segments; ++segment) {
+@@ -227,7 +227,7 @@ struct moe_cache_slru {
+                 if (key < 0) { return s; }
+                 if (expert < uint32_t(n_expert) && seen[expert] == seen_gen) { continue; }
+                 if ((history.empty() && timing.empty()) || probation_only) { return s; }
+-                const uint32_t cost = retention(key);
++                const uint32_t cost = retention(key, epoch);
+                 if (cost < minimum) { minimum = cost; chosen = s; }
+                 if (!cost || ++candidates == scan_limit) { break; }
+             }
+@@ -266,6 +266,7 @@ struct moe_cache_slru {
+             std::fill(seen.begin(), seen.end(), 0);
+             seen_gen = 1;
+         }
++        const uint32_t epoch = history.empty() ? 0 : seen_gen / period;
+         // Most warm decode routes need no uploads. Check the short route
+         // before mutating the SLRU. Preserve first-occurrence promotion order.
+         int32_t * slots = slot_map[il];
+@@ -276,7 +277,7 @@ struct moe_cache_slru {
+                 const int32_t e = ids[i];
+                 if (seen[e] != seen_gen) {
+                     seen[e] = seen_gen;
+-                    if (anchors) { observe(il, e, i < anchors); }
++                    if (anchors) { observe(il, e, i < anchors, epoch); }
+                     touch_hit(slots[e]);
+                     ++n_hit;
+                 }
+@@ -290,7 +291,7 @@ struct moe_cache_slru {
+             }
+             if (seen[ids[i]] != seen_gen) {
+                 seen[ids[i]] = seen_gen;
+-                if (anchors) { observe(il, ids[i], i < anchors); }
++                if (anchors) { observe(il, ids[i], i < anchors, epoch); }
+                 uniq.push_back(ids[i]);
+             }
+         }
+@@ -314,8 +315,12 @@ struct moe_cache_slru {
+         // Hits are already protected in seen. Only sort IDs that need uploading.
+         uniq.resize(misses);
+         std::sort(uniq.begin(), uniq.end());
++        const bool reuse = !probation_only && misses > 1 && !timing.empty() &&
++                           scan_limit > 0 && scan_limit <= llama_moe_victims::max_scan;
++        llama_moe_victims::cursor victims(head[0]);
+         for (int32_t e : uniq) {
+-            const int32_t s = victim(il, probation_only);
++            const int32_t s = reuse ? victims.take(*this, il, epoch) : victim(il, probation_only, epoch);
++            GGML_ASSERT(s >= 0);
+             if (capture_displaced) { displaced.push_back(key_of[s]); }
+             if (key_of[s] >= 0) {
+                 evictions++;
+diff --git a/src/llama-moe-expert-plan.h b/src/llama-moe-expert-plan.h
+index 23eeb5e..654a3ed 100644
+--- a/src/llama-moe-expert-plan.h
++++ b/src/llama-moe-expert-plan.h
+@@ -33,12 +33,36 @@ inline plan make(const int32_t * ids, size_t tokens, size_t k, size_t capacity,
+         throw std::invalid_argument("invalid expert-major route dimensions");
+     }
+     const size_t count = tokens*k;
+-    std::vector<size_t> offsets(expert_count+1,0);
+-    for (size_t entry=0; entry<count; ++entry) {
+-        if (ids[entry]<0 || size_t(ids[entry])>=expert_count) {
++    // A route contains at most INT32_MAX entries. Keep compact offsets
++    // on the stack for common banks, and one dynamic table for larger ones.
++    constexpr size_t local_experts = 512;
++    uint32_t local[local_experts+1];
++    uint32_t * offsets = local;
++    std::vector<uint32_t> extra;
++    if (expert_count <= local_experts) {
++        std::fill_n(local, expert_count+1, 0);
++    } else {
++        extra.resize(expert_count+1);
++        offsets = extra.data();
++    }
++    result.experts.reserve(std::min({count, expert_count, local_experts}));
++    // A bitwise union validates eight IDs at once for a power-of-two bank.
++    size_t checked = 0;
++    if ((expert_count & (expert_count-1)) == 0) {
++        for (; checked+8<=count; checked+=8) {
++            uint32_t bits = 0;
++            for (size_t j=0; j<8; ++j) { bits |= uint32_t(ids[checked+j]); }
++            if (bits >= expert_count) {
++                throw std::invalid_argument("invalid expert-major routed expert");
++            }
++            for (size_t j=0; j<8; ++j) { ++offsets[size_t(ids[checked+j])+1]; }
++        }
++    }
++    for (; checked<count; ++checked) {
++        if (uint32_t(ids[checked])>=uint32_t(expert_count)) {
+             throw std::invalid_argument("invalid expert-major routed expert");
+         }
+-        ++offsets[size_t(ids[entry])+1];
++        ++offsets[size_t(ids[checked])+1];
+     }
+     for (size_t expert=0; expert<expert_count; ++expert) {
+         if (offsets[expert+1]) { result.experts.push_back(int32_t(expert)); }
+@@ -56,17 +80,18 @@ inline plan make(const int32_t * ids, size_t tokens, size_t k, size_t capacity,
+     result.profitable = tokens>=32 && result.experts.size()>capacity &&
+                         result.window_uploads/result.experts.size()>=2;
+     if (!result.profitable) { return result; }
+-    result.entries.resize(count);
+-    auto cursor=offsets;
+-    for (size_t entry=0; entry<count; ++entry) {
+-        result.entries[cursor[size_t(ids[entry])]++]=int32_t(entry);
+-    }
++    // Resolve boundaries before consuming offsets as scatter cursors.
++    result.groups.reserve(1+(result.experts.size()-1)/capacity);
+     for (size_t begin=0; begin<result.experts.size(); begin+=capacity) {
+         const size_t end=std::min(begin+capacity,result.experts.size());
+         const size_t first=offsets[size_t(result.experts[begin])];
+         const size_t last=offsets[size_t(result.experts[end-1])+1];
+         result.groups.push_back({begin,end-begin,first,last-first});
+     }
++    result.entries.resize(count);
++    for (size_t entry=0; entry<count; ++entry) {
++        result.entries[offsets[size_t(ids[entry])]++]=int32_t(entry);
++    }
+     return result;
+ }
+ }
+diff --git a/src/llama-moe-prompt-admission.h b/src/llama-moe-prompt-admission.h
+index 802d8da..0fcc593 100644
+--- a/src/llama-moe-prompt-admission.h
++++ b/src/llama-moe-prompt-admission.h
+@@ -15,6 +15,7 @@ namespace llama_moe_prompt {
+ constexpr int experts = 256;
+ constexpr int top_k = 8;
+ constexpr size_t min_tokens = 128;
++constexpr size_t max_tokens = 512;
+ using plan = std::array<ggml_moe_fill, experts>;
+ 
+ // Keep hot decode slots through short prompts and the first long chunk.
+@@ -27,21 +28,23 @@ struct recent {
+ template<class Cache>
+ int prepare(const Cache & cache, int layer, size_t layers, const uint8_t * ids,
+             size_t tokens, size_t pitch, plan & out, recent & previous, uint64_t evaluation) {
+-    if (!ids || tokens < min_tokens || tokens > 512 || pitch < top_k*sizeof(int32_t) ||
++    if (!ids || tokens < min_tokens || tokens > max_tokens || pitch < top_k*sizeof(int32_t) ||
+             pitch > SIZE_MAX/tokens ||
+             !layers || cache.n_expert != experts || cache.n_slots < 2*experts) {
+         return 0;
+     }
+     const auto * slots = cache.slot_map[layer];
+     if (!slots) { return 0; }
++    static_assert((experts & (experts - 1)) == 0, "row IDs require a power-of-two expert count");
+     int count[experts] = {};
+     for (size_t t = 0; t < tokens; ++t) {
+-        for (int i = 0; i < top_k; ++i) {
+-            int32_t e;
+-            std::memcpy(&e, ids + t*pitch + i*sizeof(e), sizeof(e));
+-            if (uint32_t(e) >= experts) { return 0; }
+-            ++count[e];
+-        }
++        uint32_t row[top_k];
++        std::memcpy(row, ids + t*pitch, sizeof(row));
++        // 256 experts: a single upper-bit check also catches negative IDs.
++        uint32_t bits = 0;
++        for (auto id : row) { bits |= id; }
++        if (bits >= experts) { return 0; }
++        for (auto id : row) { ++count[id]; }
+     }
+ 
+     // Free slots are shared fairly. On full chunks we may also exchange an
+@@ -80,15 +83,40 @@ int prepare(const Cache & cache, int layer, size_t layers, const uint8_t * ids,
+     const int fresh = n;
+     for (int i = 0; n < candidates && i < available; ++i) { out[n++].slot = spare[i]; }
+     if (!n) { return 0; }
+-    std::partial_sort(missing, missing + n, missing + candidates, [&](int a, int b) {
+-        return count[a] > count[b] || (count[a] == count[b] && a < b);
+-    });
+-    // Avoid replacing a useful decode row for a one-off prompt outlier.
+-    while (n > fresh && count[missing[n-1]] < 3) { --n; }
+-    std::sort(missing, missing + fresh);
+-    std::sort(missing + fresh, missing + n);
+-    for (int i = 0; i < n; ++i) { out[i].expert = missing[i]; }
+-    return n;
++    const int peak = *std::max_element(count, count + experts);
++    // A router normally picks each expert at most once per token.
++    // Keep the original ordering for duplicate-heavy inputs too.
++    if (peak > int(max_tokens)) {
++        std::partial_sort(missing, missing + n, missing + candidates, [&](int a, int b) {
++            return count[a] > count[b] || (count[a] == count[b] && a < b);
++        });
++        // Avoid replacing a useful decode row for a one-off prompt outlier.
++        while (n > fresh && count[missing[n-1]] < 3) { --n; }
++        std::sort(missing, missing + fresh);
++        std::sort(missing + fresh, missing + n);
++        for (int i = 0; i < n; ++i) { out[i].expert = missing[i]; }
++        return n;
++    }
++    // Missing IDs are already ascending. Prefix sums give each count
++    // its exact rank, with ties consumed in ID order. Keep that order in
++    // each upload group and reject infrequent replacements as before.
++    uint16_t rank[max_tokens + 1];
++    std::fill_n(rank, peak + 1, uint16_t(0));
++    for (int i = 0; i < candidates; ++i) { ++rank[count[missing[i]]]; }
++    uint16_t earlier = 0;
++    for (int hits = peak; hits > 0; --hits) {
++        const uint16_t size = rank[hits];
++        rank[hits] = earlier;
++        earlier += size;
++    }
++    int free_row = 0, replacement = fresh;
++    for (int i = 0; i < candidates; ++i) {
++        const int e = missing[i];
++        const int pos = rank[count[e]]++;
++        if (pos < fresh) { out[free_row++].expert = e; }
++        else if (pos < n && count[e] >= 3) { out[replacement++].expert = e; }
++    }
++    return replacement;
+ }
+ 
+ template<class Cache, class Upload>
+diff --git a/src/llama-moe-route-plan.h b/src/llama-moe-route-plan.h
+index 6f9cee8..6232ca2 100644
+--- a/src/llama-moe-route-plan.h
++++ b/src/llama-moe-route-plan.h
+@@ -7,6 +7,9 @@
+ #include <cstring>
+ #include <stdexcept>
+ #include <vector>
++#if defined(_MSC_VER)
++#include <intrin.h>
++#endif
+ 
+ namespace llama_moe_route_plan {
+ 
+@@ -14,6 +17,36 @@ struct error : std::runtime_error { using std::runtime_error::runtime_error; };
+ 
+ constexpr size_t compact_limit = 1024;
+ 
++// Compact power-of-two banks have one common ID bound for all top-8
++// entries. The upper bits also reject negative signed IDs. Use memcpy for
++// unaligned rows. Validate the final row even if all IDs have been seen.
++template<class Use>
++inline void rows8(const uint8_t * data, size_t tokens, size_t pitch, uint32_t experts,
++                  const char * message, Use use) {
++    for (size_t t = 0; t < tokens; ++t) {
++        uint32_t row[8];
++        std::memcpy(row, data + t*pitch, sizeof(row));
++        const uint32_t bits = row[0] | row[1] | row[2] | row[3] | row[4] | row[5] | row[6] | row[7];
++        if (bits >= experts) { throw error(message); }
++        use(row[0]); use(row[1]); use(row[2]); use(row[3]);
++        use(row[4]); use(row[5]); use(row[6]); use(row[7]);
++    }
++}
++
++inline uint32_t first_bit(uint32_t word) {
++#if defined(_MSC_VER)
++    unsigned long index = 0;
++    _BitScanForward(&index, word);
++    return index;
++#elif defined(__GNUC__) || defined(__clang__)
++    return uint32_t(__builtin_ctz(word));
++#else
++    uint32_t index = 0;
++    while (!(word & 1u)) { ++index; word >>= 1; }
++    return index;
++#endif
++}
++
+ // Managed host pages use first-touch order for admission. Repeated tokens
+ // need the same plane, but every ID (including the final one) must be valid.
+ inline void first_touches(const uint8_t * data, size_t k, size_t tokens, size_t step, size_t pitch,
+@@ -47,8 +80,35 @@ inline void select(const uint8_t * data, size_t k, size_t tokens, size_t step, s
+     const size_t count = k * tokens;
+     const bool dense = count >= 64 && size_t(experts) <= capacity;
+     std::array<uint8_t, capacity> used;
+-    if (dense) { std::fill_n(used.data(), size_t(experts), uint8_t(0)); }
+     out.reserve(dense ? std::min(count, size_t(experts)) : count);
++    if (k == 8 && step == sizeof(int32_t) && experts <= int64_t(capacity) && (experts & (experts - 1)) == 0) {
++        if (dense && count >= size_t(experts)) {
++            std::fill_n(used.data(), size_t(experts), uint8_t(0));
++            rows8(data, tokens, pitch, uint32_t(experts), "MoE: invalid expert-copy index",
++                  [&](uint32_t id) { used[id] = 1; });
++            out.resize(size_t(experts));
++            size_t n = 0;
++            for (int32_t id = 0; id < experts; ++id) {
++                out[n] = id;
++                n += used[id];
++            }
++            out.resize(n);
++        } else {
++            // A compact bitset produces ascending IDs without sorting sparse routes.
++            uint32_t mask[capacity/32];
++            const size_t words = (size_t(experts) + 31) / 32;
++            std::fill_n(mask, words, 0);
++            rows8(data, tokens, pitch, uint32_t(experts), "MoE: invalid expert-copy index",
++                  [&](uint32_t id) { mask[id / 32] |= 1u << (id % 32); });
++            for (size_t i = 0; i < words; ++i) {
++                for (uint32_t word = mask[i]; word; word &= word - 1) {
++                    out.push_back(int32_t(i * 32 + first_bit(word)));
++                }
++            }
++        }
++        return;
++    }
++    if (dense) { std::fill_n(used.data(), size_t(experts), uint8_t(0)); }
+     for (size_t t = 0; t < tokens; ++t) {
+         for (size_t i = 0; i < k; ++i) {
+             int32_t id;
+diff --git a/src/llama-moe-victims.h b/src/llama-moe-victims.h
+new file mode 100644
+index 0000000..78223fc
+--- /dev/null
++++ b/src/llama-moe-victims.h
+@@ -0,0 +1,59 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace llama_moe_victims {
++
++// A route promotes every hit before replacing anything. The remaining
++// candidates keep the same scores and relative order until the route ends.
++// A fill moves its slot to the tail and marks it selected, so it can never
++// be a candidate again during this walk. Keep only the current scan window.
++constexpr int max_scan = 64;
++
++class cursor {
++    struct entry {
++        uint32_t score;
++        int32_t slot;
++    };
++    entry pending[max_scan];
++    int count = 0;
++    bool protected_list = false;
++    int32_t next;
++
++public:
++    explicit cursor(int32_t head) : next(head) {}
++
++    template<class Cache>
++    int32_t take(const Cache & cache, int32_t layer, uint32_t epoch) {
++        const uint32_t base = uint32_t(layer)*uint32_t(cache.n_expert);
++        for (;;) {
++            while (next >= 0 && count < cache.scan_limit) {
++                const int32_t slot = next;
++                next = cache.next[slot];
++                const int32_t key = cache.key_of[slot];
++                if (key < 0) { return slot; }
++                const uint32_t expert = uint32_t(key) - base;
++                if (expert < uint32_t(cache.n_expert) && cache.seen[expert] == cache.seen_gen) { continue; }
++                const uint32_t score = cache.retention(key, epoch);
++                if (!score) { return slot; }
++                pending[count++] = { score, slot };
++            }
++            if (count) {
++                // First minimum wins, including across consecutive misses.
++                auto * best = std::min_element(pending, pending + count, [](entry a, entry b) {
++                    return a.score < b.score;
++                });
++                const int32_t slot = best->slot;
++                std::move(best + 1, pending + count, best);
++                --count;
++                return slot;
++            }
++            if (protected_list) { return -1; }
++            protected_list = true;
++            next = cache.head[1];
++        }
++    }
++};
++
++} // namespace llama_moe_victims
