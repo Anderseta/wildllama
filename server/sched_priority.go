@@ -18,7 +18,10 @@ const (
 // Only the pending scheduler goroutine owns this bounded reorder window. Native
 // loading is not preempted and each request retains its own context/result pair.
 type pendingModelQueue struct {
-	requests         []*LlmRequest
+	requests []*LlmRequest
+	// When a prefix is retired the active slice slides forward. Keep a
+	// zero-length view of its allocation for reuse at the next refill.
+	front            []*LlmRequest
 	backgroundCount  int
 	interactiveBurst int
 	groupedOvertakes int
@@ -109,6 +112,7 @@ func (s *Scheduler) discardPendingQueue(queue *pendingModelQueue) {
 		s.rejectPendingRequest(req, context.Canceled)
 	}
 	queue.requests = nil
+	queue.front = nil
 	queue.backgroundCount = 0
 	s.pendingBacklog.Store(0)
 	// The listener/request contexts shut down with the scheduler. Release any
@@ -149,7 +153,7 @@ func (s *Scheduler) collectPending(queue *pendingModelQueue) bool {
 			if !open {
 				return false
 			}
-			queue.add(req, time.Now())
+			queue.add(req, time.Time{})
 		default:
 		}
 	}
@@ -190,7 +194,7 @@ func (s *Scheduler) nextPendingRequest(ctx context.Context, queue *pendingModelQ
 				if !open {
 					return nil
 				}
-				queue.add(req, time.Now())
+				queue.add(req, time.Time{})
 			case <-s.unloadedCh:
 				continue
 			}
@@ -213,10 +217,24 @@ func (s *Scheduler) nextPendingRequest(ctx context.Context, queue *pendingModelQ
 
 func (queue *pendingModelQueue) add(req *LlmRequest, now time.Time) {
 	if req.queuedAt.IsZero() {
+		if now.IsZero() {
+			now = time.Now()
+		}
 		req.queuedAt = now
 	}
 	if req.background {
 		queue.backgroundCount++
+	}
+	if queue.front != nil && (len(queue.requests) == 0 || len(queue.requests) == cap(queue.requests)) {
+		// Recover space in one move. Clear the obsolete tail even if the
+		// source and destination overlap.
+		n := len(queue.requests)
+		if n > 0 {
+			copy(queue.front[:n], queue.requests)
+			clear(queue.front[max(n, cap(queue.front)-n):cap(queue.front)])
+		}
+		queue.requests = queue.front[:n]
+		queue.front = nil
 	}
 	queue.requests = append(queue.requests, req)
 }
@@ -228,6 +246,10 @@ func (queue *pendingModelQueue) priorityHead(now time.Time) int {
 		return 0
 	}
 	headBackground := queue.requests[0].background
+	if !headBackground && queue.interactiveBurst == 0 || headBackground &&
+		(queue.interactiveBurst >= pendingInteractiveBurst || queue.interactiveBurst > 0 && now.Sub(queue.requests[0].queuedAt) >= pendingAgingTime) {
+		return 0
+	}
 	for i := 1; i < len(queue.requests); i++ {
 		if queue.requests[i].background == headBackground {
 			continue
@@ -273,9 +295,23 @@ func (queue *pendingModelQueue) take(now time.Time, resident *loadedRunnerSnapsh
 		queue.groupedOvertakes = 0
 	}
 	req := queue.requests[selected]
-	copy(queue.requests[selected:], queue.requests[selected+1:])
-	queue.requests[len(queue.requests)-1] = nil
-	queue.requests = queue.requests[:len(queue.requests)-1]
+	// Preserve order on both sides of an overtaking request. The common
+	// FIFO case retires a pointer without moving the remaining backlog.
+	if selected < len(queue.requests)/2 {
+		if queue.front == nil {
+			queue.front = queue.requests[:0]
+		}
+		if selected != 0 {
+			copy(queue.requests[1:selected+1], queue.requests[:selected])
+		}
+		queue.requests[0] = nil
+		queue.requests = queue.requests[1:]
+	} else {
+		last := len(queue.requests) - 1
+		copy(queue.requests[selected:], queue.requests[selected+1:])
+		queue.requests[last] = nil
+		queue.requests = queue.requests[:last]
+	}
 	if req.background {
 		queue.backgroundCount--
 		queue.interactiveBurst = 0
