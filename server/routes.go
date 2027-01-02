@@ -4178,9 +4178,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	history := promptHistory{messages: req.Messages}
 	var scratch []api.Message
 	native := llm.IsLlamaCPP(r)
-	preparer, canPrepare := r.(interface {
-		PrepareChatSnapshot(context.Context, llm.ChatRequest, string, int) (int, llm.PreparedChat, error)
-	})
+	preparer, canPrepare := r.(llm.ChatSnapshotPreparer)
 	sizer, canSize := r.(interface {
 		ChatTemplateTokenCount(context.Context, llm.ChatRequest) (int, error)
 	})
@@ -4239,6 +4237,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		}
 	}
 	historySizer := promptSizer{allowMediaWindows: !hasMediaCounter, media: mediaBudget}
+	probes := llm.ChatSnapshotProbes{Runner: preparer, Key: prepareKey, Budget: budget}
 	currMsgIdx, err := historySizer.fittingStart(ctx, req.Messages, opts.NumCtx, func(valid []bool) int {
 		limit := historySizer.monotonicLimit(m, req.Messages, true, valid)
 		if limit >= 0 && hasMediaCounter && len(req.Messages[limit].Images) != 0 {
@@ -4260,7 +4259,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		var ctxLen int
 		var rendered string
 		if canPrepare && prepareKey != "" {
-			count, prepared, err := preparer.PrepareChatSnapshot(ctx, renderReq, prepareKey, budget)
+			count, prepared, err := probes.Prepare(ctx, renderReq, i, history.instructions)
 			if err != nil {
 				return 0, err
 			}

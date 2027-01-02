@@ -1,7 +1,6 @@
 package parsers
 
 import (
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
@@ -219,7 +218,7 @@ func (p *CogitoParser) parseToolCallContent(content string) (api.ToolCall, error
 	argsJSON := jsonContent[:jsonEnd]
 
 	var args api.ToolCallFunctionArguments
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+	if err := args.UnmarshalJSON([]byte(argsJSON)); err != nil {
 		return api.ToolCall{}, err
 	}
 

@@ -975,6 +975,27 @@ func TestToolArgumentsRejectRepeatedNames(t *testing.T) {
 	}
 }
 
+func TestStandaloneToolArgumentsMatchJSON(t *testing.T) {
+	for _, raw := range []string{
+		`{"items":[{"file":"a","size":9007199254740993}],"args":{"text":"\\{}\n","key":2}}`,
+		" \n {\"ação\":\"\\ud83e\\udd8a\", \"x\": [null,true,-0]}\t ",
+		`{"key":2,"\u006bey":3}`, `{"key":"\ud800"}`, "{\"text\":\"\xff\"}",
+		"null", "", "[]", "42", `{"id":1}{}`, `{"a":3,}`, `{"a":false]`, "{\"a\":42}\u00a0",
+		`{"a":` + strings.Repeat("[", 10000) + strings.Repeat("]", 10000) + "}",
+	} {
+		data := []byte(raw)
+		want := NewToolCallFunctionArguments()
+		got := NewToolCallFunctionArguments()
+		want.Set("saved", "value")
+		got.Set("saved", "value")
+		expected := json.Unmarshal(data, &want)
+		actual := got.UnmarshalJSON(data)
+		clear(data)
+		require.Equal(t, expected, actual)
+		require.Equal(t, want.String(), got.String())
+	}
+}
+
 func TestToolCallFunctionArgumentsPrecision(t *testing.T) {
 	// A tool may write the same identifier in integer, decimal or
 	// scientific notation. Replay must not silently change its value.

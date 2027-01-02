@@ -499,6 +499,14 @@ func (t *ToolCallFunctionArguments) String() string {
 }
 
 func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
+	// Native streams, model parsers and replayed OpenAI requests already
+	// supply a complete byte slice. Let them call this method directly.
+	// Validate the entire object once, including the enclosing depth and
+	// trailing data. Only malformed input needs a second pass to recover
+	// encoding/json's exact syntax diagnostic.
+	if !json.Valid(data) {
+		return json.Unmarshal(data, new(json.RawMessage))
+	}
 	if args, ok := replayToolArguments(data); ok {
 		t.om = args
 		return nil
@@ -550,7 +558,7 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 // otherwise grows a second buffer as large as the entire batch. Keep
 // encoding/json for Unicode replacement semantics and all error diagnostics.
 func replayToolArguments(data []byte) (*orderedmap.Map[string, any], bool) {
-	if len(data) < 2 || data[0] != '{' || !utf8.Valid(data) || !json.Valid(data) {
+	if len(data) < 2 || data[0] != '{' || !utf8.Valid(data) {
 		return nil, false
 	}
 	// Check the keys too: ObjectEach unescapes them before the callback.

@@ -265,7 +265,7 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 	jsonStr := gemma4ArgsToJSON(argsStr)
 
 	var args api.ToolCallFunctionArguments
-	if err := json.Unmarshal([]byte(jsonStr), &args); err != nil {
+	if err := args.UnmarshalJSON([]byte(jsonStr)); err != nil {
 		repairedArgs, repairErr := repairGemma4ToolCallArgs(argsStr, toolName, tools)
 		if repairErr != nil {
 			return api.ToolCall{}, errors.Join(err, repairErr)
@@ -352,7 +352,7 @@ func repairGemma4ToolCallArgs(argsStr, toolName string, tools []api.Tool) (api.T
 		jsonStr := gemma4ArgsToJSON(candidate)
 
 		var args api.ToolCallFunctionArguments
-		if err := json.Unmarshal([]byte(jsonStr), &args); err == nil {
+		if err := args.UnmarshalJSON([]byte(jsonStr)); err == nil {
 			return args, nil
 		}
 	}

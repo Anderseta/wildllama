@@ -1,7 +1,6 @@
 package parsers
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode"
@@ -269,7 +268,7 @@ func (p *MinistralParser) Add(s string, done bool) (content string, thinking str
 			}
 			// Parse JSON arguments
 			var args api.ToolCallFunctionArguments
-			if jsonErr := json.Unmarshal([]byte(e.args), &args); jsonErr != nil {
+			if jsonErr := args.UnmarshalJSON([]byte(e.args)); jsonErr != nil {
 				return contentBuilder.String(), thinkingBuilder.String(), nil, jsonErr
 			}
 			toolCalls = append(toolCalls, api.ToolCall{

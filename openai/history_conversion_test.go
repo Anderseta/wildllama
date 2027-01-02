@@ -59,3 +59,26 @@ func BenchmarkResponsesHistoryConversion(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkResponsesFunctionReplay(b *testing.B) {
+	for _, tc := range []struct{ name, args string }{
+		{"shell", `{"cmd":"go test ./llm","timeout":30000}`},
+		{"edits", `{"files":[{"path":"example.go","code":"` + strings.Repeat(`if a[0] < b { return \"hello\" }\n`, 100) + `"}]}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var req ResponsesRequest
+			for range 64 {
+				req.Input.Items = append(req.Input.Items,
+					ResponsesFunctionCall{CallID: "write", Name: tc.name, Arguments: tc.args},
+					ResponsesFunctionCallOutput{CallID: "write", Output: "done"})
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				chat, err := FromResponsesRequest(req)
+				if err != nil || len(chat.Messages) != 128 || len(chat.Messages[126].ToolCalls) != 1 {
+					b.Fatal("incorrect history", err)
+				}
+			}
+		})
+	}
+}

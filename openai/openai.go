@@ -1029,7 +1029,7 @@ func FromCompletionToolCall(toolCalls []ToolCall) ([]api.ToolCall, error) {
 		apiToolCalls[i].ID = tc.ID
 		apiToolCalls[i].Function.Index = tc.Index
 		apiToolCalls[i].Function.Name = tc.Function.Name
-		err := json.Unmarshal([]byte(tc.Function.Arguments), &apiToolCalls[i].Function.Arguments)
+		err := apiToolCalls[i].Function.Arguments.UnmarshalJSON([]byte(tc.Function.Arguments))
 		if err != nil {
 			return nil, errors.New("invalid tool call arguments")
 		}

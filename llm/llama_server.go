@@ -2543,6 +2543,7 @@ func (t llamaServerTimings) promptEvalCount() int {
 
 type llamaServerApplyTemplateResponse struct {
 	requestBody      []byte            // immutable streaming body used for sizing
+	rejectedBody     []byte            // bounded text history for further sizing, never submit this
 	Prompt           *string           `json:"prompt"`
 	TokenCount       *int              `json:"token_count"`
 	Prepared         bool              `json:"prepared"`
@@ -3011,6 +3012,10 @@ func (s *llamaServerRunner) PrepareChatSnapshot(ctx context.Context, req ChatReq
 	if err != nil {
 		return 0, nil, err
 	}
+	return s.finishChatSnapshot(ctx, req, key, response)
+}
+
+func (s *llamaServerRunner) finishChatSnapshot(ctx context.Context, req ChatRequest, key string, response llamaServerApplyTemplateResponse) (int, PreparedChat, error) {
 	count, err := s.chatTemplateTokenCount(ctx, response)
 	if err != nil || response.requestBody == nil {
 		return count, nil, err
@@ -3155,14 +3160,16 @@ func (s *llamaServerRunner) applyChatTemplate(ctx context.Context, req ChatReque
 }
 
 func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *nativeChatRequest, key string, prepareBudget int, countOnly bool, window int) (llamaServerApplyTemplateResponse, error) {
-	prepare := prepareBudget > 0 && key != ""
 	body, err := encodeLlamaServerChatRequest(data)
 	if err != nil {
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("failed to marshal chat template request: %v", err)
 	}
+	return s.postNativeTemplate(ctx, data, nativeChatWire{body.Bytes()}, key, prepareBudget, countOnly, window)
+}
 
-	wire := body.Bytes() // the HTTP client consumes the buffer during sizing
-	serverReq, err := s.newNativePost(ctx, "/apply-template", body)
+func (s *llamaServerRunner) postNativeTemplate(ctx context.Context, data *nativeChatRequest, wire nativeChatWire, key string, prepareBudget int, countOnly bool, window int) (llamaServerApplyTemplateResponse, error) {
+	prepare := prepareBudget > 0 && key != ""
+	serverReq, err := s.newChatPost(ctx, "/apply-template", wire)
 	if err != nil {
 		return llamaServerApplyTemplateResponse{}, fmt.Errorf("error creating chat template request: %w", err)
 	}
@@ -3196,9 +3203,7 @@ func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *n
 		if prompt, count, ok := countedChatPrompt(bodyBytes, countOnly, prepareBudget); ok {
 			if countOnly {
 				lsResp := llamaServerApplyTemplateResponse{TokenCount: &count}
-				if !prepare && data.Stream {
-					lsResp.requestBody = wire
-				}
+				lsResp.keepNativeBody(wire, prepare, prepareBudget, data.Stream)
 				return lsResp, nil
 			}
 			return llamaServerApplyTemplateResponse{Prompt: new(prompt), TokenCount: &count}, nil
@@ -3216,14 +3221,21 @@ func (s *llamaServerRunner) applyNativeChatTemplate(ctx context.Context, data *n
 		return llamaServerApplyTemplateResponse{}, errors.New("llama-server template response missing prompt")
 	}
 
-	if !prepare && data.Stream {
-		// Direct no-shift chat reuses this immediately, without a cache key.
-		lsResp.requestBody = wire
-	} else if prepare && lsResp.Prepared && lsResp.TokenCount != nil && len(wire) <= 1<<20 {
-		// Same upper bound as the native prepared-chat store.
-		lsResp.requestBody = wire
-	}
+	lsResp.keepNativeBody(wire, prepare, prepareBudget, data.Stream)
 	return lsResp, nil
+}
+
+func (lsResp *llamaServerApplyTemplateResponse) keepNativeBody(wire nativeChatWire, prepare bool, budget int, stream bool) {
+	// Direct no-shift chat reuses the body immediately. Cached submissions
+	// share the native store's size limit. Join a split wire only on acceptance.
+	if (!prepare && stream) || (prepare && lsResp.Prepared && lsResp.TokenCount != nil && wire.size() <= 1<<20) {
+		lsResp.requestBody = wire[0]
+		if wire[1] != nil {
+			lsResp.requestBody = bytes.Join(wire[:], nil)
+		}
+	} else if prepare && lsResp.TokenCount != nil && *lsResp.TokenCount > budget && wire[1] == nil && cap(wire[0]) <= 1<<20 {
+		lsResp.rejectedBody = wire[0]
+	}
 }
 
 func (f *nativeTokenFrame) readCount(dst *int) bool {
@@ -3690,7 +3702,7 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, allowMis
 			if arguments[0] != '{' {
 				return nil, fmt.Errorf("llama-server returned invalid tool call arguments for %q: expected an object", acc.name.String())
 			}
-			if err := decodeNativeToolArguments(arguments, &args); err != nil {
+			if err := args.UnmarshalJSON(arguments); err != nil {
 				return nil, fmt.Errorf("llama-server returned invalid tool call arguments for %q: %w", acc.name.String(), err)
 			}
 		}
@@ -3706,16 +3718,6 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, allowMis
 	}
 
 	return toolCalls, nil
-}
-
-// ToolCallFunctionArguments validates a complete object itself. Avoid an
-// extra JSON scan for flat calls. Keep the outer decoder's depth limit for
-// possible nested values and its error diagnostics for malformed input.
-func decodeNativeToolArguments(object []byte, args *api.ToolCallFunctionArguments) error {
-	if bytes.IndexByte(object[1:], '{') < 0 && bytes.IndexByte(object, '[') < 0 && args.UnmarshalJSON(object) == nil {
-		return nil
-	}
-	return json.Unmarshal(object, args)
 }
 
 func (s *llamaServerRunner) boundedChatOptions(options *api.Options) *api.Options {

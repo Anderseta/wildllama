@@ -1,7 +1,6 @@
 package parsers
 
 import (
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
@@ -262,7 +261,7 @@ func (p *DeepSeek3Parser) parseToolCallContent(content string) (api.ToolCall, er
 	}
 
 	var args api.ToolCallFunctionArguments
-	if err := json.Unmarshal([]byte(strings.TrimSpace(argsJSON)), &args); err != nil {
+	if err := args.UnmarshalJSON([]byte(strings.TrimSpace(argsJSON))); err != nil {
 		return api.ToolCall{}, err
 	}
 

@@ -880,7 +880,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 			// Convert function call to assistant message with tool calls
 			var args api.ToolCallFunctionArguments
 			if v.Arguments != "" {
-				if err := json.Unmarshal([]byte(v.Arguments), &args); err != nil {
+				if err := args.UnmarshalJSON([]byte(v.Arguments)); err != nil {
 					return nil, fmt.Errorf("failed to parse function call arguments: %w", err)
 				}
 			}

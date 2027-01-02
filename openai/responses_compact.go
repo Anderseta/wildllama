@@ -139,7 +139,7 @@ type ResponsesCompactionResult struct {
 // retain_item_ids could silently replace an earlier selection on replay.
 func summaryArguments(raw string) (string, []string, error) {
 	var args api.ToolCallFunctionArguments
-	if err := json.Unmarshal([]byte(raw), &args); err != nil {
+	if err := args.UnmarshalJSON([]byte(raw)); err != nil {
 		return "", nil, err
 	}
 	text, _ := args.Get("summary")
@@ -724,7 +724,7 @@ func compactionMessage(item ResponsesInputItem) (api.Message, string, error) {
 	case ResponsesFunctionCall:
 		var arguments api.ToolCallFunctionArguments
 		if value.Arguments != "" {
-			if err := json.Unmarshal([]byte(value.Arguments), &arguments); err != nil {
+			if err := arguments.UnmarshalJSON([]byte(value.Arguments)); err != nil {
 				return api.Message{}, "", fmt.Errorf("invalid function arguments: %w", err)
 			}
 		}

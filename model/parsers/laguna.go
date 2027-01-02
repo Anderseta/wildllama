@@ -747,7 +747,7 @@ func parseLagunaToolCall(raw string, tools []api.Tool) (api.ToolCall, error) {
 		},
 	}
 	if strings.HasPrefix(strings.TrimSpace(argsText), "{") {
-		if err := json.Unmarshal([]byte(strings.TrimSpace(argsText)), &call.Function.Arguments); err != nil {
+		if err := call.Function.Arguments.UnmarshalJSON([]byte(strings.TrimSpace(argsText))); err != nil {
 			return api.ToolCall{}, fmt.Errorf("failed to parse Laguna JSON tool call arguments: %w", err)
 		}
 		return call, nil
